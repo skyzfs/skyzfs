@@ -8,7 +8,9 @@ name: skyzfs-mirror-canary
 # from and how long each step took. It judges nothing of the product.
 #
 # With the input `force`, the script is told that the image's mirrors
-# do not resolve, so the fallback can be tried on a healthy day.
+# do not resolve, so the fallback can be tried on a healthy day. The
+# script also sets the image's third-party apt sources aside (its
+# header says which); the job lists what it set aside.
 #
 # The job is red when a group the workflows need did not install. Two
 # groups can fail for reasons that are not the mirror's, and are then
@@ -94,8 +96,10 @@ jobs:
           t0=$(date +%s)
           bash tests/lib/apt-fallback.sh
           echo "The script took $(( $(date +%s) - t0 )) s." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "== the sources now"; ls -l /etc/apt/sources.list.d
+          echo "== set aside"; ls -l /etc/apt/sources.list.d.third-party 2>/dev/null || echo "none"
           if [ ! -e /etc/apt/apt-mirrors.txt ]; then
-            echo "The image has no mirror list; its sources are as they were." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "The image has no mirror list; its Ubuntu sources are as they were." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           echo "== the list now"; cat -A /etc/apt/apt-mirrors.txt

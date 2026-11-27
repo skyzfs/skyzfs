@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Before a workflow's first apt step: if the names of the runner
-# image's package mirrors do not resolve, use one mirror outside
-# ubuntu.com instead.
+# Before a workflow's first apt step: set the runner image's
+# third-party apt sources aside, and if the names of the image's
+# package mirrors do not resolve, use one mirror outside ubuntu.com
+# instead.
 #
 #   bash tests/lib/apt-fallback.sh
 #
@@ -23,6 +24,21 @@
 # the dead mirrors still in the list, `apt-get update` alone ran for
 # more than six minutes (run 43060459690), against 5 s with the
 # fallback alone.
+#
+# Third-party sources. The images also carry apt sources of other
+# vendors (packages.microsoft.com, PPAs). No job installs from them, but
+# `apt-get update` fails when one of them fails: on 2026-11-27
+# packages.microsoft.com answered 403 for its 26.04 suite over three
+# tries (the agent rig, job 140474514329), and the job ended as the
+# rig's own error before it ran. So every source file in a directory of
+# APT_SOURCES whose every URI names a host outside Ubuntu's archive
+# (ubuntu.com and its subdomains, and the fallback) is moved to the
+# directory beside it named DIR.third-party, which apt does not read,
+# and the job's summary names them. A file that names Ubuntu's archive
+# too, a mirror list, or a URI with no host is left as it is. The main
+# list (a file in APT_SOURCES, /etc/apt/sources.list) is never moved.
+# As for the mirrors, nothing is put back, and nothing is moved on a
+# runner that is not GitHub-hosted.
 #
 # Nothing here loosens apt's checks: no key is added and no option is
 # set. What the fallback serves is verified against the archive keys
@@ -72,6 +88,65 @@ mirror_hosts() {
     awk '!/^[[:space:]]*(#|$)/ { print $1 }' "$1" | sed -n 's|^[A-Za-z][A-Za-z0-9+.-]*://\([^/:]*\).*|\1|p'
 }
 
+# uri_hosts FILE: the host of each URI of an apt source file, one per
+# line: one-line form (`deb [options] URI suite...`) or deb822 (`URIs:`
+# fields). A URI with no `scheme://host` (mirror+file:, file:, cdrom:)
+# gives the word `-`, so that its file is never taken as third-party.
+uri_hosts() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*deb(-src)?[[:space:]]/ {
+            i = 2
+            if ($i ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
+            if (i <= NF) print $i
+            next
+        }
+        tolower($1) == "uris:" { for (i = 2; i <= NF; i++) print $i }
+    ' "$1" | sed 's|^[A-Za-z][A-Za-z0-9+.-]*://\([^/:]*\).*|\1|; t; s|.*|-|'
+}
+
+# ubuntu_host HOST: whether HOST serves Ubuntu's archive (ubuntu.com or
+# a subdomain of it, as the images' azure. and ec2. mirrors are, or the
+# fallback's host).
+ubuntu_host() {
+    case $1 in
+        ubuntu.com|*.ubuntu.com) return 0 ;;
+    esac
+    [ -n "${fb_host:-}" ] && [ "$1" = "$fb_host" ]
+}
+
+# set_aside: move each third-party source file aside (the header says
+# which), and say which in the job's summary.
+set_aside() {
+    local d f h aside moved="" kept="" as all_third where=""
+    for d in $APT_SOURCES; do
+        [ -d "$d" ] || continue
+        aside=$d.third-party
+        for f in "$d"/*.list "$d"/*.sources; do
+            [ -f "$f" ] || continue
+            all_third=no
+            while read -r h; do
+                if [ "$h" = - ] || ubuntu_host "$h"; then all_third=no; break; fi
+                all_third=yes
+            done < <(uri_hosts "$f")
+            [ "$all_third" = yes ] || continue
+            if [ -w "$d" ] && { [ ! -e "$aside" ] || [ -w "$aside" ]; }; then as=""; else as=sudo; fi
+            if $as mkdir -p "$aside" && $as mv "$f" "$aside/"; then
+                moved+="${moved:+, }$(basename "$f") ($(uri_hosts "$aside/$(basename "$f")" | sort -u | paste -sd ' ' -))"
+                case " $where " in *" $aside "*) ;; *) where+="${where:+ }$aside" ;; esac
+            else
+                kept+="${kept:+, }$(basename "$f")"
+            fi
+        done
+    done
+    if [ -n "$moved" ]; then
+        say "**Package sources:** the image's third-party apt sources were set aside, so that an outage of theirs does not fail apt-get update (no job installs from them): $moved. They are in $where."
+    else
+        echo "apt-fallback: no third-party apt source on this image"
+    fi
+    [ -z "$kept" ] || say "**Package sources:** these third-party apt sources could not be set aside, and apt-get update still reads them: $kept."
+}
+
 resolves() {
     if [ -n "${APT_FALLBACK_LOOKUP:-}" ]; then "$APT_FALLBACK_LOOKUP" "$1"; return; fi
     timeout "$LOOKUP_S" getent hosts "$1" > /dev/null 2>&1
@@ -97,6 +172,8 @@ main() {
         echo "apt-fallback: this runner is $RUNNER_ENVIRONMENT, not github-hosted, and keeps its apt configuration after the job; nothing changed"
         return 0
     fi
+    fb_host=$(printf '%s\n' "$APT_FALLBACK_MIRROR" | sed -n 's|^https://\([^/:]*\)/.*|\1|p')
+    set_aside
     if [ ! -f "$APT_MIRROR_LIST" ]; then
         echo "apt-fallback: no $APT_MIRROR_LIST on this machine; nothing changed"
         no_fallback "There is no $APT_MIRROR_LIST on this machine."
@@ -113,7 +190,6 @@ main() {
         echo "apt-fallback: no mirror in $APT_MIRROR_LIST; nothing changed"
         return 0
     fi
-    fb_host=$(printf '%s\n' "$APT_FALLBACK_MIRROR" | sed -n 's|^https://\([^/:]*\)/.*|\1|p')
     if [ -z "$fb_host" ]; then
         echo "apt-fallback: the fallback is not an https URL with a path: $APT_FALLBACK_MIRROR" >&2
         return 64
@@ -158,5 +234,6 @@ main() {
     return 0
 }
 
-# Sourced by the test for mirror_hosts; run by the workflows.
+# Sourced by the test for mirror_hosts and uri_hosts; run by the
+# workflows.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

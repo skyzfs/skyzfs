@@ -109,6 +109,79 @@ is "no list on the machine: exit 0" "$RC" 0
 has "no list on the machine: says so" "$OUT" "nothing changed"
 has "no list on the machine: the summary says there is no fallback" "$SUMMARY" "no fallback on this image"
 
+# Third-party sources: the hosts of a source file's URIs, both forms.
+printf '%s\n' '# deb https://commented.example/ubuntu noble main' \
+    'deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/26.04/prod resolute main' \
+    'deb-src http://ppa.example:8080/x noble main' 'deb mirror+file:/etc/apt/apt-mirrors.txt noble main' \
+    'deb [ trusted=no ] file:/srv/repo ./' > "$T/one.list"
+is "one-line form: options, deb-src, a port, a mirror list, a file, a comment" "$(uri_hosts "$T/one.list" | tr '\n' ' ')" \
+    "packages.microsoft.com ppa.example - - "
+printf 'Types: deb\nURIs: https://ppa.launchpadcontent.net/a/b/ubuntu/ http://b.example/x\nSuites: noble\n\n# URIs: https://c.example/\nuris: cdrom:[x]/\n' > "$T/two.sources"
+is "deb822: several URIs, a field in lower case, a comment" "$(uri_hosts "$T/two.sources" | tr '\n' ' ')" "ppa.launchpadcontent.net b.example - "
+
+# What is set aside: every file whose every URI names a host outside
+# Ubuntu's archive (as the 26.04 image's microsoft-prod.list,
+# job 140474514329); nothing else.
+third() { # the files of sources.d and of sources.d.third-party
+    names() { find "$1" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort | tr '\n' ' '; }
+    printf '%s | %s' "$(names "$T/sources.d")" "$(names "$T/sources.d.third-party")"
+}
+fresh() {
+    rm -rf "$T/sources.d" "$T/sources.d.third-party"; mkdir "$T/sources.d"
+    printf 'Types: deb\nURIs: mirror+file:%s\nSuites: noble\n' "$T/list" > "$T/sources.d/ubuntu.sources"
+    printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n' \
+        > "$T/sources.d/microsoft-prod.list"
+    printf 'Types: deb\nURIs: https://ppa.launchpadcontent.net/git-core/ppa/ubuntu/\nSuites: noble\n' > "$T/sources.d/git-core.sources"
+    printf 'deb http://archive.ubuntu.com/ubuntu noble main\ndeb https://vendor.example/apt noble main\n' > "$T/sources.d/mixed.list"
+    printf 'deb https://mirror.example/ubuntu/ noble main\n' > "$T/sources.d/fallback.list"
+    printf 'deb http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble main\n' > "$T/sources.d/ec2.list"
+    printf 'deb file:/srv/repo ./\n' > "$T/sources.d/local.list"
+    printf '# nothing\n' > "$T/sources.d/empty.list"
+    printf 'deb https://vendor.example/apt noble main\n' > "$T/sources.d/README"
+}
+image_list "$T/list"; fresh
+run ""
+is "third-party: exit 0" "$RC" 0
+is "third-party: microsoft and the PPA set aside, the rest kept" "$(third)" \
+    "README ec2.list empty.list fallback.list local.list mixed.list ubuntu.sources  | git-core.sources microsoft-prod.list "
+has "third-party: the summary names them and their hosts" "$SUMMARY" "microsoft-prod.list (packages.microsoft.com)"
+has "third-party: and the PPA" "$SUMMARY" "git-core.sources (ppa.launchpadcontent.net)"
+has "third-party: and where they are" "$SUMMARY" "$T/sources.d.third-party"
+is "third-party: the mirror list is as it was" "$(cmp -s "$T/list" "$T/before" && echo same)" same
+is "third-party: a file set aside is whole" "$(cat "$T/sources.d.third-party/microsoft-prod.list")" \
+    "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/26.04/prod resolute main"
+run ""
+is "third-party: a second run moves nothing more" "$(third)" \
+    "README ec2.list empty.list fallback.list local.list mixed.list ubuntu.sources  | git-core.sources microsoft-prod.list "
+is "third-party: a second run says nothing of sources" "$SUMMARY" ""
+
+fresh; run "archive.ubuntu.com security.ubuntu.com azure.archive.ubuntu.com"
+has "third-party and dead mirrors: both said" "$SUMMARY" "the fallback is in use"
+has "third-party and dead mirrors: both said (sources)" "$SUMMARY" "set aside"
+
+image_list "$T/list"; fresh
+RUNNER_ENV=self-hosted run ""
+is "a self-hosted runner: no source set aside" "$(third)" \
+    "README ec2.list empty.list fallback.list git-core.sources local.list microsoft-prod.list mixed.list ubuntu.sources  | "
+
+fresh; rm -f "$T/sources.d"/*.list "$T/sources.d/git-core.sources"
+run ""
+is "no third-party source: nothing in the summary" "$SUMMARY" ""
+has "no third-party source: the log says so" "$OUT" "no third-party apt source"
+
+# A file that cannot be moved, with no sudo that helps: it stays, and
+# the summary says apt still reads it.
+fresh; chmod a-w "$T/sources.d"
+if [ -w "$T/sources.d" ]; then
+    echo "skip a source that cannot be set aside: this user (root) can write anywhere"
+else
+    PATH="$T/bin:$PATH" run ""
+    is "a source that cannot be set aside: exit 0" "$RC" 0
+    has "a source that cannot be set aside: the summary says apt still reads it" "$SUMMARY" "could not be set aside"
+    has "a source that cannot be set aside: and names it" "$SUMMARY" "microsoft-prod.list"
+fi
+chmod u+w "$T/sources.d"
+
 # The script loosens nothing: no option of apt, no key.
 is "no option that switches a check off, no key" \
     "$(grep -v '^#' "$S" | grep -c -i -E 'trusted=|allow-unauth|AllowInsecure|AllowUnauth|apt-key|\.gpg|signed-by|apt\.conf')" 0
