@@ -1512,7 +1512,7 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
         abg() { c abg "$*"; [ -z "$name" ] || printf 'snap/%s ab\n' "$name" > "$CDIR/$1.out"; }
         acmd() { c acmd "$*"; }
         await_rounds() { c await_rounds "$*"; if [ "$2" = 4 ]; then return "${ok#*/}"; fi; return "${ok%/*}"; }
-        astamp() { c astamp "$*"; }
+        astamp() { c astamp "$*"; return "${ASTAMP_RC:-0}"; }
         await_agent() { c await_agent "$*"; }
         run_rounds_then_term() { c rrtt "$*"; }
         rt_rounds() { c rt_rounds "$1"; echo 1; }
@@ -1535,8 +1535,12 @@ is "K: no name in round 1 is the rig's error, and nothing is made" "$(rtscen kee
     "abg publish run --every-s 10 --keep 2 --trace-points x;await_rounds publish 1 120;case_error round 1 published no name: ; hold="
 is "K: no round 1" "$(rtscen keep 1/0 t1 --trace-points x)" \
     "abg publish run --every-s 10 --keep 2 --trace-points x;await_rounds publish 1 120;case_error round 1 published no name: ; hold="
-is "S: the hold after round 1, the looks after round 4, the release, seven rounds" "$(rtscen stuck 0/0 s1 --trace-points x)" \
-    "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;adump stuck-dump;snaps stuck-snaps;snaprow s1 stuck-row.txt;zfs release skz-rig skzcut/c1@s1;rt_rounds publish;rrtt publish 7; hold="
+is "S: the hold after round 1, the looks once round 4 is over and t2 retired, the release, seven rounds" \
+    "$(rtscen stuck 0/0 s1 --trace-points x)" \
+    "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;astamp publish 120 ^retired ;adump stuck-dump;snaps stuck-snaps;snaprow s1 stuck-row.txt;zfs release skz-rig skzcut/c1@s1;rt_rounds publish;rrtt publish 7; hold="
+is "S: no retire of t2 within its bound: the looks and the release all the same (the check judges)" \
+    "$(ASTAMP_RC=2 rtscen stuck 0/0 s1 --trace-points x)" \
+    "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;astamp publish 120 ^retired ;adump stuck-dump;snaps stuck-snaps;snaprow s1 stuck-row.txt;zfs release skz-rig skzcut/c1@s1;rt_rounds publish;rrtt publish 7; hold="
 is "S: no round 4 is a verdict, the hold left to rt_after" "$(rtscen stuck 0/1 s1 --trace-points x)" \
     "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;rt_rounds publish;verdict rounds; hold=skzcut/c1@s1"
 is "X: killed, the snapshots, run2 two rounds" "$(rtscen retkill 0/0 "" --trace-points x --kill-at retire:after:1)" \

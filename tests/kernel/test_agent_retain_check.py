@@ -559,17 +559,38 @@ class Stuck(unittest.TestCase):
             set_round(m, 'S', 'publish', 5, [('retired', 's1'), ('retired', 's2'), ('retired', 's3'), ('snap', 's5')])
         fails(self, ch, 'pin_S_others_go_on')
 
-    def test_retired_while_held(self):
+    def window(self, at, rounds=None):
+        # s1 said retired once, in round AT; all else as the model, so
+        # that only the window can fail pin_S_released (#181's T1).
         def ch(m):
-            set_round(m, 'S', 'publish', 3, [('snap', 's3'), ('retired', 's2'), ('retired', 's1')])
-            set_round(m, 'S', 'publish', 4, [('snap', 's4'), ('retired', 's3')])
-        fails(self, ch, 'pin_S_released')
+            runs = m['S']['runs']['publish']
+            for items in runs:
+                items[:] = [x for x in items if x != ('retired', 's1')]
+            for n in range(len(runs) + 1, (rounds or len(runs)) + 1):
+                runs.append([('retired', f's{n - 2}'), ('snap', f's{n}')])
+                m['S']['retired'].append(f's{n - 2}')
+                m['S']['retires'].append((f's{n - 2}', 'retired'))
+                m['S']['kept'] = [f's{n - 1}', f's{n}']
+            runs[at - 1].insert(0, ('retired', 's1'))
+        st, v, d = run(ch)
+        return st, v['pin_S_released'], d['pin_S_released'], v
+
+    def test_retired_in_the_window(self):
+        for at in (5, 6):
+            st, verdict, detail, _ = self.window(at, rounds=6)
+            self.assertEqual((st, verdict), (0, 'ok'), (at, detail))
+
+    def test_retired_while_held(self):
+        st, verdict, detail, v = self.window(4)
+        self.assertEqual((verdict, st), ('FAILED', 1), detail)
+        self.assertIn('said retired in rounds 4; the hold was let go after round 4', detail)
+        self.assertEqual([k for k, x in v.items() if x not in ('ok', 'INFO', 'CAUGHT')], ['pin_S_released'])
 
     def test_retired_three_rounds_after(self):
-        def ch(m):
-            set_round(m, 'S', 'publish', 4, [('snap', 's4'), ('retired', 's3')])
-            set_round(m, 'S', 'publish', 6, [('snap', 's6'), ('retired', 's5'), ('retired', 's1')])
-        fails(self, ch, 'pin_S_released')
+        st, verdict, detail, v = self.window(7, rounds=7)
+        self.assertEqual((verdict, st), ('FAILED', 1), detail)
+        self.assertIn('said retired in rounds 7; the hold was let go after round 4', detail)
+        self.assertEqual([k for k, x in v.items() if x not in ('ok', 'INFO', 'CAUGHT')], ['pin_S_released'])
 
     def test_retired_twice(self):
         def ch(m):
@@ -590,6 +611,40 @@ class Stuck(unittest.TestCase):
         def ch(m):
             m['S']['files']['released.rounds'] = '2\n'
         fails(self, ch, 'premise_S_held', 'ERROR', 2)
+
+    def test_a_settle_a_round_late(self):
+        # #181's F1: s3's publish settled in round 4, so s2 was due in
+        # round 5, after the hold was let go after round 4: the rig's
+        # error, not a verdict on the agent.
+        def ch(m):
+            set_round(m, 'S', 'publish', 3, [])
+            set_round(m, 'S', 'publish', 4, [('snap', 's3'), ('snap', 's4')])
+        _, d = fails(self, ch, 'premise_S_held', 'ERROR', 2)
+        self.assertIn('s2 was due in round 5 (s3 published in round 4), after the hold was let go after round 4',
+                      d['premise_S_held'])
+
+        def ch1(m):
+            set_round(m, 'S', 'publish', 2, [])
+            set_round(m, 'S', 'publish', 3, [('snap', 's2'), ('snap', 's3')])
+            m['S']['files']['released.rounds'] = '4\n'
+        st, v, d = run(ch1)
+        self.assertEqual(v['premise_S_held'], 'ok', d['premise_S_held'])
+
+        def ch2(m):
+            ch1(m)
+            m['S']['files']['held.rounds'] = '1\n'
+            set_round(m, 'S', 'publish', 3, [])
+            set_round(m, 'S', 'publish', 4, [('snap', 's2'), ('snap', 's3')])
+            set_round(m, 'S', 'publish', 5, [('retired', 's1'), ('retired', 's3'), ('snap', 's5')])
+            m['S']['files']['released.rounds'] = '4\n'
+        _, d = fails(self, ch2, 'premise_S_held', 'ERROR', 2)
+        self.assertIn('s1 was due in round 5 (s2 published in round 4)', d['premise_S_held'])
+
+    def test_two_names_published(self):
+        def ch(m):
+            m['S']['runs']['publish'] = [[('snap', 's1')], [('snap', 's2')], [], [], [], []]
+        _, d = fails(self, ch, 'premise_S_held', 'ERROR', 2)
+        self.assertIn('2 names published, not 3 or more', d['premise_S_held'])
 
 
 class Kill(unittest.TestCase):
