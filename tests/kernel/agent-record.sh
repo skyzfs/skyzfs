@@ -1529,7 +1529,10 @@ ret_aold() {
     fi
     run_rounds_then_term publish 4
 }
-# A-nothing, A-members: a person's give-up after the kill.
+# A-nothing, A-members: a person's give-up after the kill. A-members
+# first runs two rounds with the default --abandoned-keep-s (24 h), which
+# must leave the name as it is; the run with 5 s writes its points to
+# the case's trace (look-given-up before destroy-member).
 ret_aperson() {
     local t
     acmd publish publish --limit-s 600 "$@"
@@ -1541,7 +1544,13 @@ ret_aperson() {
     fi
     acmd giveup recover --name "$t" --give-up --limit-s 120
     adump given-up
-    abg run run --every-s "$RUN_EVERY" --abandoned-keep-s 5
+    if [ "${CDIR##*/}" = A-members ]; then
+        abg young run --every-s "$RUN_EVERY"
+        run_rounds_then_term young 2
+        rt_snaps young-snaps
+        adump young-dump
+    fi
+    abg run run --every-s "$RUN_EVERY" --abandoned-keep-s 5 --trace-points "$CDIR/trace.tsv"
     run_rounds_then_term run 3
 }
 rec_aretain() {

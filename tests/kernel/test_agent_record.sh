@@ -1503,9 +1503,9 @@ is "rt_after: the rig's hold, the names, the agent's hold" "$(rtafter skzcut/c1@
     "zfs release skz-rig skzcut/c1@t1;adump record-after;snaps snaps-after;status status-after;snaprow t1 row-t1.txt;snaprow t2 row-t2.txt;snaprow t3 row-t3.txt;snaprow t4 row-t4.txt;zfs release skyzfs-publish skzcut@t1; hold= [t1 t2 t3 t4 ] [skzcut@t1] [K	keep	-	0	-] [the rig's hold on skzcut/c1@t1 released]"
 is "rt_after: no hold of the rig's" "$(rtafter "" | cut -d';' -f1)" "adump record-after"
 # The scenarios with stand-ins: the calls in order.
-rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await: 0 came, 1 not)
+rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await: 0 came, 1 not); RS_CASE: the case
     (
-        CDIR=$T/rs; rm -rf "$CDIR"; mkdir -p "$CDIR"; : > "$CDIR/publish.err"
+        CDIR=$T/rs/${RS_CASE:-rs}; rm -rf "$T/rs"; mkdir -p "$CDIR"; : > "$CDIR/publish.err"
         POOL=skzcut RUN_EVERY=10 RIG_TAG=skz-rig RIG_HOLD=""
         scen=$1 ok=$2 name=$3; shift 3
         c() { echo "$*" >> "$CDIR/calls"; }
@@ -1551,8 +1551,12 @@ is "A-old: frozen, too old at 8 s, the thaw after round 1, the dump after the gi
     "freeze;abg publish run --every-s 10 --age-max-s 8 --abandoned-keep-s 5 --trace-points x;await_rounds publish 1 120;thaw;astamp publish 60 ^abandoned ;adump given-up;rrtt publish 4; hold="
 is "A-old: no round 1, no thaw (recover thaws)" "$(rtscen aold 1/0 "" --trace-points x)" \
     "freeze;abg publish run --every-s 10 --age-max-s 8 --abandoned-keep-s 5 --trace-points x;await_rounds publish 1 120;rrtt publish 4; hold="
-is "A-*: killed, given up, the dump, the run three rounds" "$(rtscen aperson 0/0 n1 --trace-points x --kill-at intent:after:1)" \
-    "acmd publish publish --limit-s 600 --trace-points x --kill-at intent:after:1;acmd giveup recover --name n1 --give-up --limit-s 120;adump given-up;abg run run --every-s 10 --abandoned-keep-s 5;rrtt run 3; names=n1 hold="
+is "A-nothing: killed, given up, the dump, the run three rounds, traced" \
+    "$(RS_CASE=A-nothing rtscen aperson 0/0 n1 --trace-points x --kill-at intent:after:1)" \
+    "acmd publish publish --limit-s 600 --trace-points x --kill-at intent:after:1;acmd giveup recover --name n1 --give-up --limit-s 120;adump given-up;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-nothing/trace.tsv;rrtt run 3; names=n1 hold="
+is "A-members: as A-nothing, with two rounds of the default keep first, the pool and the record read after them" \
+    "$(RS_CASE=A-members rtscen aperson 0/0 m1 --trace-points x --kill-at taken:after:1)" \
+    "acmd publish publish --limit-s 600 --trace-points x --kill-at taken:after:1;acmd giveup recover --name m1 --give-up --limit-s 120;adump given-up;abg young run --every-s 10;rrtt young 2;snaps young-snaps;adump young-dump;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-members/trace.tsv;rrtt run 3; names=m1 hold="
 is "A-*: no name before the kill" "$(rtscen aperson 0/0 "" --trace-points x --kill-at intent:after:1)" \
     "acmd publish publish --limit-s 600 --trace-points x --kill-at intent:after:1;case_error no name in the trace before the kill; names=- hold="
 

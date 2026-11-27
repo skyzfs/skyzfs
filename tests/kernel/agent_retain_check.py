@@ -132,6 +132,14 @@ taken:after:1, `recover --give-up`, then `run --abandoned-keep-s 5`):
   keeps no t: a give-up that left nothing leaves silently.
 - pin_A-members_retired: the run says `retired t` once, and no
   `forgotten t`; the record keeps no t (and pin_ID_retired_gone).
+- pin_A-members_kept_young (kernel and server): before that run, a run
+  of two rounds with the default --abandoned-keep-s (24 h) said nothing
+  of t, and after it the record still has t given up and the pool its
+  members' @t, as many as `left=members:N` (premise_A-members_young
+  where that run is missing).
+- pin_A-members_looked_first: in the trace of the run with 5 s, t's
+  look-given-up was answered before its first destroy-member (snap/t
+  is looked up before a person's give-up is destroyed).
 
 And the course's: pin_watcher_reads (agent_fail_check.judge_watcher),
 rig_error_in_the_course for DIR/rig-error.tsv, pin_ID_PIN for each
@@ -404,7 +412,7 @@ class Case:
 
 def read_case(c, instances):
     """-> the case's facts (agent-record.sh, rcase and rt_after)."""
-    runs = [lb for lb in ('publish', 'run2', 'run') if c.exists(f'{lb}.out')]
+    runs = [lb for lb in ('publish', 'run2', 'young', 'run') if c.exists(f'{lb}.out')]
     k = {'runs': runs, 'out': {}, 'err': {}, 'rc': {}}
     for lb in runs:
         k['out'][lb] = read_out(c.text(f'{lb}.out'))
@@ -672,6 +680,49 @@ def judge_a_person(c, k, j):
         bad += [f'forgotten {t} ({ln["why"]})' for ln in named(run, 'forgotten', t)]
         bad += [f'the record keeps {t} among the names {kind}' for kind in inrec]
         j.holds('pin_A-members_retired', bad, 'server', f"{t} retired in round {r[0]['round'] if r else '-'}")
+        judge_young(c, k, j, t, g)
+        pts = [(e, side) for _, e, side, n in read_trace(c.text('trace.tsv')) if n == t]
+        look = pts.index(('look-given-up', 'after')) if ('look-given-up', 'after') in pts else None
+        dest = pts.index(('destroy-member', 'before')) if ('destroy-member', 'before') in pts else None
+        bad = (['no look-given-up of it in the trace'] if look is None else []) + (
+            ['no destroy-member of it in the trace'] if dest is None else [])
+        if look is not None and dest is not None and dest < look:
+            bad.append('a destroy-member of it came before its look-given-up was answered')
+        j.holds('pin_A-members_looked_first', bad, 'server',
+                f'{t}: snap/{t} looked up before its first member was destroyed')
+
+
+def read_trace(text):
+    """--trace-points' lines -> [(ns, effect, side, name)]; a line of
+    another form is the rig's error."""
+    out = []
+    for ln in text.splitlines():
+        f = ln.split('\t')
+        if len(f) != 4 or not f[0].isdigit() or f[2] not in ('before', 'after'):
+            raise RigError(f'a trace line that is not ns, effect, side, name: {ln!r}')
+        out.append((int(f[0]), f[1], f[2], f[3]))
+    return out
+
+
+def judge_young(c, k, j, t, g):
+    """A-members' run with the default --abandoned-keep-s (24 h), two
+    rounds before the one with 5 s: it leaves T as it was given up."""
+    young = k['out'].get('young')
+    if not j.premise('premise_A-members_young', [] if young is not None else
+                     ['no run with the default --abandoned-keep-s (young.out)'], 'two rounds with the default keep'):
+        return
+    n = len(named(young, 'round'))
+    bad = [] if n >= 2 else [f'{n} rounds, not 2']
+    bad += [f"it said: {ln['kind']} {t}" for ln in young if ln.get('name') == t]
+    yd = read_dump(c.text('young-dump.txt'))
+    if t not in yd['abandoned']:
+        bad.append(f'the record no longer has {t} given up')
+    m = re.fullmatch(r'members:([0-9]+)', g.get('left', ''))
+    left = at(read_snaps(c.text('young-snaps.txt')), t)
+    if m and len(left) != int(m[1]):
+        bad.append(f'{len(left)} snapshots @{t} on the pool, not the {m[1]} it was given up with')
+    j.holds('pin_A-members_kept_young', bad, 'kernel and server',
+            f'{n} rounds with the default keep: {t} still given up, {len(left)} snapshots @{t} left')
 
 
 JUDGES = {'K': judge_k, 'S': judge_s, 'X-retire': judge_x, 'X-retain': judge_x, 'X-destroy': judge_x,

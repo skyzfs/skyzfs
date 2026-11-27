@@ -134,10 +134,25 @@ def model():
             'files': {'names.txt': f'{t}1\n', 'giveup.out': f'abandoned {t}1 person\n', 'giveup.rc': '3\n',
                       'given-up.txt': f'volume ab\nabandoned {t}1 why=person at_ms=1 left={left}\n'},
         }
+    # A-members: two rounds with the default keep first, then the run
+    # with 5 s, which looks snap/m1 up before it destroys m1's members.
+    a = m['A-members']
+    a['runs'] = {'publish': [], 'young': [[('snap', 'my1')], [('snap', 'my2')]], 'run': a['runs']['run']}
+    a['kept'] = ['my1', 'my2'] + a['kept']
+    a['files']['young-dump.txt'] = 'volume ab\nabandoned m1 why=person at_ms=1 left=members:4\n'
+    a['files']['young-snaps.txt'] = snaps_text(['m1', 'my1', 'my2'])
+    a['files']['trace.tsv'] = trace_text([('take', 'after', 'm1'), ('taken', 'before', 'm1'), ('taken', 'after', 'm1')]
+                                         + [('look-given-up', s, 'm1') for s in ('before', 'after')]
+                                         + [('destroy-member', s, 'm1') for _ in range(4) for s in ('before', 'after')])
     for c in m.values():
         c.setdefault('files', {})
         c.setdefault('err', {})
     return m
+
+
+def trace_text(points, ns=1000):
+    """[(effect, side, name)] -> --trace-points' text."""
+    return ''.join(f'{ns + 10 * i}\t{e}\t{s}\t{n}\n' for i, (e, s, n) in enumerate(points))
 
 
 def write(d, m, log_extra=(), watch='1\tok head 3\n'):
@@ -229,7 +244,8 @@ class Whole(unittest.TestCase):
                     'pin_X-retire_request_log', 'pin_X-retire_nothing_destroyed', 'pin_X-retain_said',
                     'pin_X-destroy_first_member', 'pin_B_kept_60', 'pin_B_retired', 'pin_B_steps', 'obs_B_rounds',
                     'pin_A-old_left', 'pin_A-old_retired', 'pin_A-nothing_left', 'pin_A-nothing_dropped',
-                    'pin_A-members_left', 'pin_A-members_retired', 'pin_watcher_reads'):
+                    'pin_A-members_left', 'pin_A-members_retired', 'pin_A-members_kept_young',
+                    'pin_A-members_looked_first', 'pin_watcher_reads'):
             self.assertIn(key, v)
         for cid in rc.CASES:
             for p in ('record_reads', 'retired_gone', 'kept', 'holds', 'status'):
@@ -645,6 +661,82 @@ class Stuck(unittest.TestCase):
             m['S']['runs']['publish'] = [[('snap', 's1')], [('snap', 's2')], [], [], [], []]
         _, d = fails(self, ch, 'premise_S_held', 'ERROR', 2)
         self.assertIn('2 names published, not 3 or more', d['premise_S_held'])
+
+
+class Young(unittest.TestCase):
+    """#181's G1 and G2: --abandoned-keep-s, and the look before a
+    person's give-up is destroyed."""
+    def test_destroyed_at_once(self):
+        def ch(m):
+            set_round(m, 'A-members', 'young', 1, [('retired', 'm1'), ('snap', 'my1')])
+        _, d = fails(self, ch, 'pin_A-members_kept_young')
+        self.assertIn('it said: retired m1', d['pin_A-members_kept_young'])
+
+    def test_forgotten_at_once(self):
+        def ch(m):
+            set_round(m, 'A-members', 'young', 2, [('forgotten', 'm1', 'why'), ('snap', 'my2')])
+        fails(self, ch, 'pin_A-members_kept_young')
+
+    def test_left_the_record(self):
+        def ch(m):
+            m['A-members']['files']['young-dump.txt'] = 'volume ab\n'
+        fails(self, ch, 'pin_A-members_kept_young')
+
+    def test_a_member_destroyed(self):
+        def ch(m):
+            m['A-members']['files']['young-snaps.txt'] = snaps_text(['m1', 'my1', 'my2'], less=(f'{POOL}/c1/g@m1',))
+        _, d = fails(self, ch, 'pin_A-members_kept_young')
+        self.assertIn('3 snapshots @m1 on the pool, not the 4', d['pin_A-members_kept_young'])
+
+    def test_one_round(self):
+        def ch(m):
+            m['A-members']['runs']['young'] = [[('snap', 'my1')]]
+            m['A-members']['kept'].remove('my2')
+            m['A-members']['files']['young-snaps.txt'] = snaps_text(['m1', 'my1'])
+        fails(self, ch, 'pin_A-members_kept_young')
+
+    def test_no_young_run(self):
+        def ch(m):
+            del m['A-members']['runs']['young']
+            for t in ('my1', 'my2'):
+                m['A-members']['kept'].remove(t)
+        fails(self, ch, 'premise_A-members_young', 'ERROR', 2)
+
+    def trace(self, points):
+        def ch(m):
+            m['A-members']['files']['trace.tsv'] = trace_text(points)
+        return ch
+
+    def test_destroyed_before_the_look(self):
+        pts = ([('destroy-member', 'before', 'm1'), ('destroy-member', 'after', 'm1')]
+               + [('look-given-up', s, 'm1') for s in ('before', 'after')])
+        _, d = fails(self, self.trace(pts), 'pin_A-members_looked_first')
+        self.assertIn('before its look-given-up was answered', d['pin_A-members_looked_first'])
+
+    def test_destroyed_while_the_look_is_asked(self):
+        pts = [('look-given-up', 'before', 'm1'), ('destroy-member', 'before', 'm1'),
+               ('look-given-up', 'after', 'm1')]
+        fails(self, self.trace(pts), 'pin_A-members_looked_first')
+
+    def test_not_looked_up(self):
+        pts = [('destroy-member', s, 'm1') for s in ('before', 'after')]
+        _, d = fails(self, self.trace(pts), 'pin_A-members_looked_first')
+        self.assertIn('no look-given-up', d['pin_A-members_looked_first'])
+
+    def test_a_look_of_another_name(self):
+        pts = [('look-given-up', 'after', 'm2'), ('destroy-member', 'before', 'm1')]
+        fails(self, self.trace(pts), 'pin_A-members_looked_first')
+
+    def test_no_destroy_traced(self):
+        pts = [('look-given-up', s, 'm1') for s in ('before', 'after')]
+        _, d = fails(self, self.trace(pts), 'pin_A-members_looked_first')
+        self.assertIn('no destroy-member', d['pin_A-members_looked_first'])
+
+    def test_a_trace_line_of_another_form(self):
+        def ch(m):
+            m['A-members']['files']['trace.tsv'] = 'x\tlook-given-up\tafter\tm1\n'
+        st, v, _ = run(ch)
+        self.assertEqual(st, 2)
 
 
 class Kill(unittest.TestCase):
