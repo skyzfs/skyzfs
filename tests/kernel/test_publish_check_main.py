@@ -241,9 +241,12 @@ COURSES = {
                  'e3-withdraw': 'withdrawn'},
         'requests': {'e1': (7, 50, 50), 'e2': (8, 51, 51), 'e3': (9, 1000052, 52)},
         'rows': {'e2': (9, 51)},
-        'log': [(PID, [(8, 50, True), (9, 51, True), ('publish', 'retire', 'e1 refused other'),
-                       ('publish', 'retire', 'e1 retired'), ('publish', 'retire', 'e1 gone'),
-                       ('publish', 'retire', 'e9 gone'), ('publish', 'retire', 'e3 refused asked'),
+        'log': [(PID, [(8, 50, True), (9, 51, True),
+                       ('publish', 'retire', f"e1 refused other commit={commit_of('e2')} found={commit_of('e1')}"),
+                       ('publish', 'retire', f"e1 retired commit={commit_of('e1')}"),
+                       ('publish', 'retire', f"e1 gone commit={commit_of('e1')}"),
+                       ('publish', 'retire', f"e9 gone commit={commit_of('e1')}"),
+                       ('publish', 'retire', f"e3 refused asked commit={commit_of('e1')}"),
                        ('publish', 'withdraw', 'e3 withdrawn')])],
         'files': {'refs-after.txt': f'head\t{"f" * 64}\t9\nsnap/e2\t{commit_of("e2")}\t3\n'},
     },
@@ -254,7 +257,7 @@ COURSES = {
                  'k1-look': 'absent'},
         'requests': {'k1': (7, 50, 50)},
         'rows': {},
-        'log': [(PID, [(8, 50, True)]), (PID2, [('publish', 'retire', 'k1 gone')])],
+        'log': [(PID, [(8, 50, True)]), (PID2, [('publish', 'retire', f"k1 gone commit={commit_of('k1')}")])],
         'files': {'kill.tsv': 'killed_rc\t137\n',
                   'serve.log': 'skyzfsd: test hook --kill-at-upload: killed after the transaction of retire 1 (k1) '
                                'landed, before the uploader knew it\n',
@@ -839,22 +842,21 @@ class Retire(unittest.TestCase):
     def test_retire_lines_other_than_these_end_1(self):
         def log(*instances):
             return write('requests.tsv', log_text(list(instances)))
-        swapped = [('publish', 'retire', 'e1 retired'), ('publish', 'retire', 'e1 refused other'),
-                   ('publish', 'retire', 'e1 gone'), ('publish', 'retire', 'e9 gone'),
-                   ('publish', 'retire', 'e3 refused asked')]
-        right = [('publish', 'retire', 'e1 refused other'), ('publish', 'retire', 'e1 retired'),
-                 ('publish', 'retire', 'e1 gone'), ('publish', 'retire', 'e9 gone'),
-                 ('publish', 'retire', 'e3 refused asked')]
+        e1, e2, k1 = commit_of('e1'), commit_of('e2'), commit_of('k1')
+        right = [('publish', 'retire', f'e1 refused other commit={e2} found={e1}'),
+                 ('publish', 'retire', f'e1 retired commit={e1}'), ('publish', 'retire', f'e1 gone commit={e1}'),
+                 ('publish', 'retire', f'e9 gone commit={e1}'), ('publish', 'retire', f'e3 refused asked commit={e1}')]
+        swapped = [right[1], right[0]] + right[2:]
         for name, change in (('pretire', log((PID, [(8, 50, True), (9, 51, True)] + right), (PID2, []))),
                              ('pretire', log((PID, swapped))),
                              ('pretire', log((PID, swapped[1:]))),
                              ('pretire', log((PID, right[:-1]))),
-                             ('pretire', log((PID, right[:-1] + [('publish', 'retire', 'e3 retired')]))),
+                             ('pretire', log((PID, right[:-1] + [('publish', 'retire', f'e3 retired commit={e1}')]))),
                              ('pretire', log((PID, []))),
-                             ('pkillret', log((PID, [('publish', 'retire', 'k1 retired')]),
-                                              (PID2, [('publish', 'retire', 'k1 gone')]))),
-                             ('pkillret', log((PID, []), (PID2, [('publish', 'retire', 'k1 retired')]))),
-                             ('pkillret', log((PID2, [('publish', 'retire', 'k1 gone')])))):
+                             ('pkillret', log((PID, [('publish', 'retire', f'k1 retired commit={k1}')]),
+                                              (PID2, [('publish', 'retire', f'k1 gone commit={k1}')]))),
+                             ('pkillret', log((PID, []), (PID2, [('publish', 'retire', f'k1 retired commit={k1}')]))),
+                             ('pkillret', log((PID2, [('publish', 'retire', f'k1 gone commit={k1}')])))):
             rc, lines = run_course(name, change)
             self.assertEqual((rc, lines['pin_retire_lines'][0]), (1, 'FAILED'), name)
 
@@ -878,7 +880,17 @@ class Retire(unittest.TestCase):
                                                (PID2, [('publish', 'retire', f'k1 gone commit={k1}')])))
         self.assertEqual((rc, lines['pin_retire_lines'][0]), (0, 'ok'))
         rc, lines = run_course('pretire')
-        self.assertIn('name no commit', lines['pin_retire_lines'][1])
+        self.assertEqual((rc, lines['pin_retire_lines'][0]), (0, 'ok'))
+        # A daemon from before M2.7b-2 names no commit: wrong since #179.
+        old = [ln.split(' commit=')[0] for ln in right]
+        for k in range(len(old)):
+            rc, lines = run_course('pretire', pretire(right[:k] + [old[k]] + right[k + 1:]))
+            self.assertEqual((rc, lines['pin_retire_lines'][0]), (1, 'FAILED'), old[k])
+            self.assertIn('names no commit', lines['pin_retire_lines'][1])
+        rc, lines = run_course('pretire', pretire(old))
+        self.assertEqual((rc, lines['pin_retire_lines'][0]), (1, 'FAILED'))
+        rc, lines = run_course('pkillret', log((PID, [(8, 50, True)]), (PID2, [('publish', 'retire', 'k1 gone')])))
+        self.assertEqual((rc, lines['pin_retire_lines'][0]), (1, 'FAILED'))
         for k, wrong in ((0, f'e1 refused other commit={e2}'),                    # found= missing
                          (0, f'e1 refused other commit={e1} found={e1}'),         # the commit asked was e2's
                          (0, f'e1 refused other commit={e2} found={e2}'),         # snap/e1 named e1's
