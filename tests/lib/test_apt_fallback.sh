@@ -113,11 +113,19 @@ has "no list on the machine: the summary says there is no fallback" "$SUMMARY" "
 printf '%s\n' '# deb https://commented.example/ubuntu noble main' \
     'deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/26.04/prod resolute main' \
     'deb-src http://ppa.example:8080/x noble main' 'deb mirror+file:/etc/apt/apt-mirrors.txt noble main' \
-    'deb [ trusted=no ] file:/srv/repo ./' > "$T/one.list"
-is "one-line form: options, deb-src, a port, a mirror list, a file, a comment" "$(uri_hosts "$T/one.list" | tr '\n' ' ')" \
-    "packages.microsoft.com ppa.example - - "
+    'deb [ trusted=no ] file:/srv/repo ./' 'deb [arch=amd64] file:///x stable main' \
+    'deb mirror+file:///etc/apt/apt-mirrors.txt noble main' 'deb https://user:pw@Vendor.Example/x noble main' \
+    'deb http://[::1]:8080/u noble main' > "$T/one.list"
+# #186's review: D1, the empty host of `file:///` and `mirror+file:///`;
+# D3, a user's part and capitals.
+is "one-line form: options, deb-src, a port, a mirror list, a file, a comment, no host, a user, IPv6" \
+    "$(uri_hosts "$T/one.list" | tr '\n' ' ')" "packages.microsoft.com ppa.example - - - - vendor.example - "
 printf 'Types: deb\nURIs: https://ppa.launchpadcontent.net/a/b/ubuntu/ http://b.example/x\nSuites: noble\n\n# URIs: https://c.example/\nuris: cdrom:[x]/\n' > "$T/two.sources"
 is "deb822: several URIs, a field in lower case, a comment" "$(uri_hosts "$T/two.sources" | tr '\n' ' ')" "ppa.launchpadcontent.net b.example - "
+# D2: a field's continuation lines (a space or a tab first) are its URIs
+# too; the next field's are not.
+printf 'Types: deb\nURIs: https://a.example/\n https://Archive.Ubuntu.com/ubuntu\nSuites: noble\n  more-suites\nURIs:\n\thttps://c.example/\n' > "$T/three.sources"
+is "deb822: continuation lines" "$(uri_hosts "$T/three.sources" | tr '\n' ' ')" "a.example archive.ubuntu.com c.example "
 
 # What is set aside: every file whose every URI names a host outside
 # Ubuntu's archive (as the 26.04 image's microsoft-prod.list,
@@ -138,21 +146,32 @@ fresh() {
     printf 'deb file:/srv/repo ./\n' > "$T/sources.d/local.list"
     printf '# nothing\n' > "$T/sources.d/empty.list"
     printf 'deb https://vendor.example/apt noble main\n' > "$T/sources.d/README"
+    # #186's review: D1 (no host, three slashes), D2 (continuation
+    # lines), D3 (capitals, a user's part).
+    printf 'Types: deb\nURIs: mirror+file:///etc/apt/apt-mirrors.txt\nSuites: noble\n' > "$T/sources.d/ubuntu3.sources"
+    printf 'deb [arch=amd64] file:///srv/repo ./\n' > "$T/sources.d/local3.list"
+    printf 'Types: deb\nURIs: https://packages.microsoft.com/x\n https://archive.ubuntu.com/ubuntu\nSuites: noble\n' \
+        > "$T/sources.d/cont.sources"
+    printf 'Types: deb\nURIs:\n https://a.example/\n\thttps://b.example/\nSuites: noble\n' > "$T/sources.d/vendor-cont.sources"
+    printf 'deb https://Archive.Ubuntu.com/ubuntu noble main\n' > "$T/sources.d/upper.list"
+    printf 'deb https://user:pw@vendor.example/apt noble main\n' > "$T/sources.d/userinfo.list"
 }
 image_list "$T/list"; fresh
 run ""
 is "third-party: exit 0" "$RC" 0
 is "third-party: microsoft and the PPA set aside, the rest kept" "$(third)" \
-    "README ec2.list empty.list fallback.list local.list mixed.list ubuntu.sources  | git-core.sources microsoft-prod.list "
+    "README cont.sources ec2.list empty.list fallback.list local.list local3.list mixed.list ubuntu.sources ubuntu3.sources upper.list  | git-core.sources microsoft-prod.list userinfo.list vendor-cont.sources "
 has "third-party: the summary names them and their hosts" "$SUMMARY" "microsoft-prod.list (packages.microsoft.com)"
 has "third-party: and the PPA" "$SUMMARY" "git-core.sources (ppa.launchpadcontent.net)"
+has "third-party: a user's part is not the host" "$SUMMARY" "userinfo.list (vendor.example)"
+has "third-party: continuation lines are read" "$SUMMARY" "vendor-cont.sources (a.example b.example)"
 has "third-party: and where they are" "$SUMMARY" "$T/sources.d.third-party"
 is "third-party: the mirror list is as it was" "$(cmp -s "$T/list" "$T/before" && echo same)" same
 is "third-party: a file set aside is whole" "$(cat "$T/sources.d.third-party/microsoft-prod.list")" \
     "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/26.04/prod resolute main"
 run ""
 is "third-party: a second run moves nothing more" "$(third)" \
-    "README ec2.list empty.list fallback.list local.list mixed.list ubuntu.sources  | git-core.sources microsoft-prod.list "
+    "README cont.sources ec2.list empty.list fallback.list local.list local3.list mixed.list ubuntu.sources ubuntu3.sources upper.list  | git-core.sources microsoft-prod.list userinfo.list vendor-cont.sources "
 is "third-party: a second run says nothing of sources" "$SUMMARY" ""
 
 fresh; run "archive.ubuntu.com security.ubuntu.com azure.archive.ubuntu.com"
@@ -162,9 +181,9 @@ has "third-party and dead mirrors: both said (sources)" "$SUMMARY" "set aside"
 image_list "$T/list"; fresh
 RUNNER_ENV=self-hosted run ""
 is "a self-hosted runner: no source set aside" "$(third)" \
-    "README ec2.list empty.list fallback.list git-core.sources local.list microsoft-prod.list mixed.list ubuntu.sources  | "
+    "README cont.sources ec2.list empty.list fallback.list git-core.sources local.list local3.list microsoft-prod.list mixed.list ubuntu.sources ubuntu3.sources upper.list userinfo.list vendor-cont.sources  | "
 
-fresh; rm -f "$T/sources.d"/*.list "$T/sources.d/git-core.sources"
+fresh; rm -f "$T/sources.d"/*.list "$T/sources.d/git-core.sources" "$T/sources.d/vendor-cont.sources"
 run ""
 is "no third-party source: nothing in the summary" "$SUMMARY" ""
 has "no third-party source: the log says so" "$OUT" "no third-party apt source"

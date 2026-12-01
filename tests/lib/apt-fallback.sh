@@ -89,20 +89,26 @@ mirror_hosts() {
 }
 
 # uri_hosts FILE: the host of each URI of an apt source file, one per
-# line: one-line form (`deb [options] URI suite...`) or deb822 (`URIs:`
-# fields). A URI with no `scheme://host` (mirror+file:, file:, cdrom:)
-# gives the word `-`, so that its file is never taken as third-party.
+# line, in lower case: one-line form (`deb [options] URI suite...`) or
+# deb822 (`URIs:` fields, with their continuation lines, which begin
+# with a space or a tab). A user's part (`user:password@`) is not the
+# host. A URI with no host (mirror+file:, file:, cdrom:, in any number
+# of slashes: `file:///x` has an empty one) or an IPv6 literal gives
+# the word `-`, so that its file is never taken as third-party.
 uri_hosts() {
     awk '
         /^[[:space:]]*#/ { next }
+        uris && /^[ \t]+[^ \t]/ { for (i = 1; i <= NF; i++) print $i; next }
+        { uris = 0 }
         /^[[:space:]]*deb(-src)?[[:space:]]/ {
             i = 2
             if ($i ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
             if (i <= NF) print $i
             next
         }
-        tolower($1) == "uris:" { for (i = 2; i <= NF; i++) print $i }
-    ' "$1" | sed 's|^[A-Za-z][A-Za-z0-9+.-]*://\([^/:]*\).*|\1|; t; s|.*|-|'
+        tolower($1) == "uris:" { uris = 1; for (i = 2; i <= NF; i++) print $i }
+    ' "$1" | sed 's|^[A-Za-z][A-Za-z0-9+.-]*://\([^/@]*@\)\{0,1\}\([^][/:@][^/:@]*\).*|\2|; t; s|.*|-|' |
+        tr '[:upper:]' '[:lower:]'
 }
 
 # ubuntu_host HOST: whether HOST serves Ubuntu's archive (ubuntu.com or
