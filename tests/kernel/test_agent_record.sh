@@ -1517,7 +1517,7 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
         run_rounds_then_term() { c rrtt "$*"; }
         rt_rounds() { c rt_rounds "$1"; echo 1; }
         case_name() { echo "$name"; }
-        zfs() { c zfs "$*"; [ "$1" != get ] || echo 300; }
+        zfs() { c zfs "$*"; [ "$1" != get ] || echo "${RS_GUID-300}"; }
         adump() { c adump "$1"; }; rt_snaps() { c snaps "$1"; }; snaprow() { c snaprow "$*"; }
         freeze() { c freeze; }; thaw() { c thaw; }
         case_error() { c case_error "$*"; }; verdict() { c verdict "$1"; }; rig_error() { c rig_error "$*"; }
@@ -1531,6 +1531,9 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
 }
 is "K: keep 2, the two snapshots under t1 not the agent's, seven rounds" "$(rtscen keep 0/0 t1 --trace-points x)" \
     "abg publish run --every-s 10 --keep 2 --trace-points x;await_rounds publish 1 120;zfs get -Hp -o value guid skzcut/c2@t1;zfs create skzcut/late;zfs snapshot skzcut/late@t1;zfs destroy skzcut/c2@t1;zfs snapshot skzcut/c2@t1;zfs get -Hp -o value guid skzcut/late@t1;zfs get -Hp -o value guid skzcut/c2@t1;rt_rounds publish;rrtt publish 7; [late skzcut/late@t1 - 300;remade skzcut/c2@t1 300 300;] hold="
+is "K: a GUID of c2@t1 that is not read is the rig's error" \
+    "$(RS_GUID="" rtscen keep 0/0 t1 --trace-points x | cut -d';' -f1-4)" \
+    "abg publish run --every-s 10 --keep 2 --trace-points x;await_rounds publish 1 120;zfs get -Hp -o value guid skzcut/c2@t1;rig_error zfs get guid of skzcut/c2@t1 gave '', not a number"
 is "K: no name in round 1 is the rig's error, and nothing is made" "$(rtscen keep 0/0 "" --trace-points x)" \
     "abg publish run --every-s 10 --keep 2 --trace-points x;await_rounds publish 1 120;case_error round 1 published no name: ; hold="
 is "K: no round 1" "$(rtscen keep 1/0 t1 --trace-points x)" \

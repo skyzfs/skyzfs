@@ -481,6 +481,8 @@ def judge_k(c, k, j):
         [f"made after {c.text('others.rounds').strip()} round lines, not 1"]
     if len(others) != 2 or any(len(o) != 4 for o in others):
         obad.append(f'others.tsv: not two lines of what, snapshot, guid before, guid after: {others!r}')
+    elif not all(g.isdigit() for g in (others[0][3], others[1][2], others[1][3])):
+        obad.append(f'others.tsv: a GUID that is not a number: {others!r}')
     elif others[1][2] == others[1][3]:
         obad.append(f'{others[1][1]} has the GUID it had before the rig destroyed it')
     if not j.premise('premise_K_others', obad, 'two snapshots under t1 not the agent\'s, made between rounds 1 and 2'):

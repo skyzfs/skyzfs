@@ -1349,7 +1349,8 @@ rec_afail() {
 # recorded destroyed, children first), and a name given up is kept for
 # --abandoned-keep-s and then destroyed (left=members), dropped
 # (left=nothing) or forgotten. The pool has three children under its
-# root (c1, c1/g, c2, rt_datasets), so that a name has four members.
+# root (c1, c1/g, c2, rt_datasets), so that a name has four members;
+# from K's POOL/late on (made in K's first round), five.
 # Each case has its own agent directory and runs at --every-s 10; its
 # files are in DIR/cases/ID, as the other courses', and besides:
 #
@@ -1460,7 +1461,10 @@ ret_keep() {
         case_error "round 1 published no name: $(tail -n 2 "$CDIR/publish.err")"
         return 0
     fi
-    g0=$(zfs get -Hp -o value guid "$POOL/c2@$t1")
+    g0=$(zfs get -Hp -o value guid "$POOL/c2@$t1") || g0=""
+    case $g0 in
+        '' | *[!0-9]*) rig_error "zfs get guid of $POOL/c2@$t1 gave '$g0', not a number" ;;
+    esac
     if ! { zfs create "$POOL/late" && zfs snapshot "$POOL/late@$t1" \
         && zfs destroy "$POOL/c2@$t1" && zfs snapshot "$POOL/c2@$t1"; }; then
         rig_error "the snapshots under $t1 that are not the agent's were not made"

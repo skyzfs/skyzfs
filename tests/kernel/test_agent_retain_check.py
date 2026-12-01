@@ -469,6 +469,13 @@ class Keep(unittest.TestCase):
             m['K']['files']['others.tsv'] = f'late\t{POOL}/late@k1\t-\t501\nremade\t{POOL}/c2@k1\t301\t301\n'
         fails(self, ch, 'premise_K_others', 'ERROR', 2)
 
+    def test_a_guid_not_read(self):
+        for line in (f'remade\t{POOL}/c2@k1\t\t301', f'remade\t{POOL}/c2@k1\t300\t-'):
+            with self.subTest(line=line):
+                def ch(m):
+                    m['K']['files']['others.tsv'] = f'late\t{POOL}/late@k1\t-\t501\n{line}\n'
+                fails(self, ch, 'premise_K_others', 'ERROR', 2)
+
     def test_too_few_names(self):
         def ch(m):
             m['K']['runs']['publish'] = [[('snap', 'k1')], [('snap', 'k2')], [('snap', 'k3'), ('retired', 'k1')]]
