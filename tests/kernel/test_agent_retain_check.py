@@ -122,15 +122,18 @@ def model():
         'kept': bs[11:], 'retired': bs[:11], 'retires': [(t, 'retired') for t in bs[:11]],
     }
     # Z: four names at --keep 60; the store down for run2's three rounds,
-    # each asking w1 once, refused store; then run retires w1 to w4.
+    # each asking w1 once, refused store, and a fourth round whose line
+    # came after the SIGTERM (as on the kernel: it asked nothing); then
+    # run retires w1 to w4.
     m['Z'] = {
         'runs': {'publish': [[('snap', 'w1')], [('snap', 'w2')], [('snap', 'w3')], [('snap', 'w4')]],
-                 'run2': [[], [], []],
+                 'run2': [[], [], [], []],
                  'run': [[('retired', 'w1'), ('retired', 'w2'), ('retired', 'w3')], [('snap', 'w5')],
                          [('retired', 'w4'), ('snap', 'w6')]]},
         'kept': ['w5', 'w6'], 'retired': ['w1', 'w2', 'w3', 'w4'],
         'retires': [(MARK, 'freeze-Z')] + [('w1', 'refused store')] * 3 + [(MARK, 'thaw-Z')]
         + [(t, 'retired') for t in ('w1', 'w2', 'w3', 'w4')],
+        'files': {'run2.rounds.tsv': '1\t100.5\n2\t110.7\n3\t125.0\n4\t125.3\n', 'run2.term-at': '125.1\n'},
     }
     m['A-old'] = {
         'runs': {'publish': [[('begun', 'a1')], [('abandoned', 'a1', 'too-old'), ('snap', 'a2')],
@@ -668,6 +671,13 @@ class Stuck(unittest.TestCase):
             m['S']['files']['released.rounds'] = '2\n'
         fails(self, ch, 'premise_S_held', 'ERROR', 2)
 
+    def test_released_not_read(self):
+        # #185's nit: no pin_S_rounds_held line ("rounds 2 to 0") then.
+        def ch(m):
+            m['S']['files']['released.rounds'] = '\n'
+        st, v, d = run(ch)
+        self.assertEqual((st, v['premise_S_held'], v.get('pin_S_rounds_held')), (2, 'ERROR', None))
+
     def test_rounds_failed_while_held(self):
         # #183's F1a: a stuck name that holds up the rounds (a destroy
         # refused taken as an error: the round fails and does not
@@ -913,6 +923,15 @@ class Young(unittest.TestCase):
         self.assertIn('skyzfs-agent record ended 6 after that run', d['pin_A-members_kept_young'])
         self.assertNotIn('no longer has', d['pin_A-members_kept_young'])
 
+    def test_the_young_dump_failed_unread(self):
+        # #185's nit: the status is read first, so a failed dump with a
+        # line the rig cannot read is still the verdict.
+        def ch(m):
+            m['A-members']['files']['young-dump.rc'] = '6\n'
+            m['A-members']['files']['young-dump.txt'] = 'abandoned m1 half\n'
+        _, d = fails(self, ch, 'pin_A-members_kept_young')
+        self.assertIn('skyzfs-agent record ended 6 after that run', d['pin_A-members_kept_young'])
+
 
 class StoreDown(unittest.TestCase):
     @staticmethod
@@ -927,10 +946,10 @@ class StoreDown(unittest.TestCase):
         # the round went on to the next name.
         v, d = fails(self, self.down([(t, 'refused store') for _ in range(3) for t in ('w1', 'w2', 'w3')]),
                      'pin_Z_one_a_round')
-        self.assertIn('9 retires asked while the store was down, over 3 rounds of run2', d['pin_Z_one_a_round'])
+        self.assertIn('9 retires asked while the store was down, over 4 rounds of run2', d['pin_Z_one_a_round'])
 
     def test_one_round_asks_two(self):
-        fails(self, self.down([('w1', 'refused store'), ('w2', 'refused store')] + [('w1', 'refused store')] * 2),
+        fails(self, self.down([('w1', 'refused store'), ('w2', 'refused store')] + [('w1', 'refused store')] * 3),
               'pin_Z_one_a_round')
 
     def test_refused_stopped(self):
@@ -939,8 +958,47 @@ class StoreDown(unittest.TestCase):
         self.assertIn('refused stopped 3', d['obs_Z_down'])
 
     def test_rounds_that_ask_nothing(self):
-        st, v, d = run(self.down([('w1', 'refused store')]))
+        # TG1 of #185's review: a refusal kept past its round (the reset
+        # of `refusing` removed) asks once over the whole outage.
+        for n in (1, 2):
+            with self.subTest(n=n):
+                _, d = fails(self, self.down([('w1', 'refused store')] * n), 'pin_Z_one_a_round')
+                self.assertIn(f'{n} retires asked while the store was down, over 3 ok rounds of run2 before the '
+                              'SIGTERM', d['pin_Z_one_a_round'])
+
+    def test_rounds_after_the_term_need_nothing(self):
+        # Round 3's line came after the SIGTERM too: two ok rounds before it.
+        def ch(m):
+            self.down([('w1', 'refused store')] * 2)(m)
+            m['Z']['files']['run2.term-at'] = '124.9\n'
+        st, v, d = run(ch)
         self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+
+    def test_a_failed_round_needs_nothing(self):
+        def ch(m):
+            self.down([('w1', 'refused store')] * 2)(m)
+            m['Z']['runs']['run2'][1] = [('failed',)]
+        st, v, d = run(ch)
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+
+    def test_no_answer_ends_a_round_too(self):
+        st, v, d = run(self.down([('w1', 'refused store'), ('w1', 'refused no-answer'), ('w1', 'refused store')]))
+        self.assertEqual((st, v['premise_Z_down'], v['pin_Z_one_a_round']), (0, 'ok', 'ok'), d['premise_Z_down'])
+
+    def test_an_answer_that_ends_nothing(self):
+        # TG2: after `refused ended` a correct agent asks the next name.
+        _, d = fails(self, self.down([('w1', 'refused store'), ('w1', 'refused ended'), ('w2', 'refused ended')]),
+                     'premise_Z_down', 'ERROR', 2)
+        self.assertIn("answered refused ended, which do not end a round's retires", d['premise_Z_down'])
+
+    def test_rounds_or_term_not_read(self):
+        for name, text in (('run2.rounds.tsv', '1\t100.5\n3\t110.7\n'), ('run2.term-at', 'x\n'),
+                           ('run2.rounds.tsv', None), ('run2.term-at', None)):
+            with self.subTest(name=name, text=text):
+                def ch(m):
+                    m['Z']['files'][name] = text
+                st, v, d = run(ch)
+                self.assertEqual(st, 2)
 
     def test_lines_after_the_thaw_are_not_counted(self):
         def ch(m):

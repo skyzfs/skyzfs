@@ -158,7 +158,7 @@
 # - afail (jobs f and fz): a volume that fails while `run` serves
 #   it (M2.7c), cases U and W; below, at rec_afail.
 # - aretain (job rt): retention (M2.7b-2), cases K, S, X-retire,
-#   X-retain, X-destroy, B, A-old, A-nothing and A-members; below, at
+#   X-retain, X-destroy, B, Z, A-old, A-nothing and A-members; below, at
 #   rec_aretain.
 #
 # A stall (eight asks with no cut counted, then given up) is left to the
@@ -1369,8 +1369,10 @@ rec_afail() {
 # files are in DIR/cases/ID, as the other courses', and besides:
 #
 # - publish.{out,err,rc} and, where the case starts a second run,
-#   run2.{out,err,rc} (or run.* after a give-up), with LABEL.rounds.tsv,
-#   LABEL.term-at and LABEL.ended-at (run_rounds_then_term);
+#   run2.{out,err,rc}; run.{out,err,rc} for the run after a give-up and
+#   for Z's third run; each with LABEL.rounds.tsv, LABEL.term-at and
+#   LABEL.ended-at (run_rounds_then_term, or rounds_then_term for Z's
+#   run2); Z's marks freeze-Z and thaw-Z are in DIR/marks.tsv;
 # - status-before.txt, status-after.txt: the daemon's status around the
 #   case (its retires counted: publish_retired, publish_retire_gone,
 #   publish_retire_other);
@@ -1540,7 +1542,6 @@ ret_retkill() {
     abg run2 run --every-s "$RUN_EVERY" --keep 1
     run_rounds_then_term run2 2
 }
-# B: ten names kept, then --keep 1.
 # Z: the retires of a round while object storage is down (#182): four
 # names published with --keep 60, then the store frozen (freeze-Z) and
 # `run --keep 1` (run2) for three rounds, three names marked and each
@@ -1557,6 +1558,7 @@ ret_storedown() {
     abg run run --every-s "$RUN_EVERY" --keep 1
     run_rounds_then_term run 3
 }
+# B: ten names kept, then --keep 1.
 ret_backlog() {
     abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
     run_rounds_then_term publish 10
@@ -1579,8 +1581,9 @@ ret_aold() {
 }
 # A-nothing, A-members: a person's give-up after the kill. A-members
 # first runs two rounds with --abandoned-keep-s 3600, which must leave
-# the name as it is (a keep given that the agent took as 0 would not); the run with 5 s writes its points to
-# the case's trace (look-given-up before destroy-member).
+# the name as it is (a keep given that the agent took as 0 would not);
+# the run with 5 s writes its points to the case's trace (look-given-up
+# before destroy-member).
 ret_aperson() {
     local t
     acmd publish publish --limit-s 600 "$@"

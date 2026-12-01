@@ -1057,7 +1057,7 @@ while True:
     nap(0.05)
 EOF
 chmod +x "$T/fake-agent"
-for f in await_rounds round_left run_rounds_then_term scen_run scen_runkill scen_runtwice scen_runheld scen_runbad other_remote rec_arun; do
+for f in await_rounds round_left run_rounds_then_term rounds_then_term rt_rounds scen_run scen_runkill scen_runtwice scen_runheld scen_runbad other_remote rec_arun; do
     is "$f is in the script" "$([ -n "$(fn "$f")" ] && echo yes)" yes
 done
 is "RUN_EVERY is 10" "$(grep -c '^RUN_EVERY=10$' "$SCRIPT")" 1
@@ -1085,7 +1085,8 @@ runt() {
             done
             return 1
         }
-        for f in verdict case_error acmd abg await_agent await_rounds round_left run_rounds_then_term other_remote \
+        for f in verdict case_error acmd abg await_agent await_rounds round_left run_rounds_then_term rounds_then_term \
+            rt_rounds other_remote \
             rewind_groups "scen_$1"; do
             eval "$(fn "$f")"
         done
@@ -1158,6 +1159,30 @@ FAKE_TERM_LINE=1 FAKE_LINGER=0.3 runt run rounds "3000 3000 3000"
 is "run: a round line after the signal is stamped, after it" \
     "$(seen publish) $(awk 'NR == FNR { t = $1; next } FNR == 4 { print ($2 >= t ? "after" : "before") }' "$T/rc/publish.term-at" "$T/rc/publish.rounds.tsv")" \
     "rc=0 rounds=1,2,3,4, ordered sig=SIGTERM, ended=after verdicts= after"
+# rounds_then_term (Z's second run, TG3 of #185's review): rounds that
+# fill their tick, as while the store is down, still get their SIGTERM
+# after the third line, and the end is read after it.
+RUNT_STUBS='scen_rtt() { shift; abg publish run --every-s "$RUN_EVERY" "$@"; rounds_then_term publish 3; }' \
+    runt rtt rounds "10500 10500 10500"
+is "rounds_then_term: rounds that fill their tick, SIGTERM after the third, ended after it" "$(seen publish)" \
+    "rc=0 rounds=1,2,3, ordered sig=SIGTERM, ended=after verdicts="
+RUNT_STUBS='scen_rtt() { shift; abg publish run --every-s "$RUN_EVERY" "$@"; rounds_then_term publish 3; }' \
+    runt rtt end "3000"
+is "rounds_then_term: a run that ends before its rounds is a verdict" \
+    "$(seen publish) $(cut -f2 "$T/rc/verdicts.tsv" | sed 's/: .*//')" \
+    "rc=3 rounds=1, ordered sig= ended=after verdicts=rounds, the run printed 1 round lines, not 3"
+# Its calls, in order: the first wait bounded at 120 s a round, the
+# verdict when it fails, the SIGTERM, a bounded wait for the end, then
+# the lines left.
+is "rounds_then_term: its waits, bounded, and the signal" \
+    "$(eval "$(fn rounds_then_term)"; CDIR=$T/rtt; mkdir -p "$CDIR"; : > "$CDIR/calls"; AGENT_PID=999999999
+       await_rounds() { echo "await_rounds $*" >> "$CDIR/calls"; [ "$2" != 3 ]; }
+       verdict() { echo "verdict $1" >> "$CDIR/calls"; }
+       rt_rounds() { echo 2; }
+       kill() { echo "kill $*" >> "$CDIR/calls"; }
+       await_agent() { echo "await_agent $*" >> "$CDIR/calls"; }
+       rounds_then_term x 3; tr '\n' ';' < "$CDIR/calls")" \
+    "await_rounds x 3 360;verdict rounds;kill -TERM 999999999;await_agent x 60;await_rounds x 1000000 0;"
 is "round_left: every less the last round's took and late" \
     "$(eval "$(fn round_left)"; CDIR=$T/rl RUN_EVERY=10; mkdir -p "$CDIR"
        printf 'round 1 ok took_ms=3000 late_ms=0 skipped=0 begun=a under_way=0\nsnap/a c\nround 2 ok took_ms=500 late_ms=1500 skipped=0 begun=b under_way=0 synced=0\n' > "$CDIR/x.out"

@@ -124,13 +124,22 @@ rounds; the store thawed, run --keep 1, three rounds). The retire lines
 "while the store was down" are those of the request log between the
 marks freeze-Z and thaw-Z (marks.tsv, the log's clock):
 - premise_Z_down: the first run published 4 names or more (3 marked in
-  run2), both marks are there, run2 printed 2 round lines or more, and
-  a retire while the store was down was refused `stopped` or `store`
-  (REFUSING): else the case shows nothing of #182.
+  run2), both marks are there, run2 printed 2 round lines or more, a
+  retire while the store was down was refused `stopped` or `store`
+  (REFUSING), and every one was refused `stopped`, `store` or
+  `no-answer` (ENDING, the answers that end a round's retires; after
+  another refusal, such as `refused ended`, a correct agent asks the
+  next name), or landed (pin_Z_none_while_down judges those): else the
+  case shows nothing of #182.
 - obs_Z_down: those lines' count and answers.
-- pin_Z_one_a_round: no more of them than run2's rounds: a retire
-  refused `stopped` or `store` ends the round's retires (#182; before
-  it, each name marked was asked in each round).
+- pin_Z_one_a_round: no more of them than run2's rounds, and no fewer
+  than its `ok` rounds whose line came before the rig's SIGTERM
+  (run2.rounds.tsv against run2.term-at, the rig's clock): a retire
+  refused `stopped` or `store` ends the round's retires and the next
+  round asks again (#182; before it, each name marked was asked in each
+  round; an agent that kept the refusal past its round would ask
+  fewer). An ok round runs its retention before its line, so each such
+  round asked one of the marked names.
 - pin_Z_none_while_down: none of them was answered retired or gone, and
   run2 said no name retired.
 - pin_Z_retired_after: across the case, the names published past the
@@ -156,9 +165,10 @@ taken:after:1, `recover --give-up`, then `run --abandoned-keep-s 5`):
 - pin_A-members_retired: the run says `retired t` once, and no
   `forgotten t`; the record keeps no t (and pin_ID_retired_gone).
 - pin_A-members_kept_young (kernel and server): before that run, a run
-  of two rounds with --abandoned-keep-s 3600 said nothing of t, and after it the record still has t given up and the pool its
-  members' @t, as many as `left=members:N` (premise_A-members_young
-  where that run is missing).
+  of two rounds with --abandoned-keep-s 3600 said nothing of t, and
+  after it the record still has t given up and the pool its members'
+  @t, as many as `left=members:N` (premise_A-members_young where that
+  run is missing).
 - pin_A-members_looked_first: in the trace of the run with 5 s, t's
   look-given-up was answered before its first destroy-member (snap/t
   is looked up before a person's give-up is destroyed).
@@ -559,8 +569,9 @@ def judge_s(c, k, j):
     rel = int(released) if released.isdigit() else 0
     failed = [ln['round'] for ln in named(k['lines'], 'round') if 1 < ln['round'] <= rel and not ln['ok']]
     t1 = names[0] if names else '-'
-    j.holds('pin_S_rounds_held', [f"round {', '.join(map(str, failed))} failed while {t1} was held"] if failed
-            else [], 'server', f'rounds 2 to {rel} ok while {t1} was held')
+    if released.isdigit():  # else premise_S_held's error
+        j.holds('pin_S_rounds_held', [f"round {', '.join(map(str, failed))} failed while {t1} was held"] if failed
+                else [], 'server', f'rounds 2 to {rel} ok while {t1} was held')
     if len(names) < 3:
         sbad.append(f'{len(names)} names published, not 3 or more')
     else:
@@ -675,6 +686,27 @@ def judge_b(c, k, j):
 # The answers that end a round's retires since #182: the uploader steps
 # no more, or object storage did not take the retire.
 REFUSING = ('refused stopped', 'refused store')
+ENDING = REFUSING + ('refused no-answer',)
+
+
+def rounds_before_term(c, label):
+    """-> how many of LABEL's round lines the rig saw before it sent the
+    SIGTERM (LABEL.rounds.tsv against LABEL.term-at, the rig's clock)."""
+    at = []
+    for n, ln in enumerate(c.text(f'{label}.rounds.tsv').splitlines(), 1):
+        f = ln.split('\t')
+        try:
+            if len(f) != 2 or int(f[0]) != n:
+                raise ValueError
+            at.append(float(f[1]))
+        except ValueError:
+            raise RigError(f'{label}.rounds.tsv: line {n} is not {n}, seconds: {ln!r}') from None
+    term = c.text(f'{label}.term-at').strip()
+    try:
+        t = float(term)
+    except ValueError:
+        raise RigError(f'{label}.term-at is not a time: {term!r}') from None
+    return sum(1 for a in at if a < t)
 
 
 def judge_z(c, k, j):
@@ -692,16 +724,25 @@ def judge_z(c, k, j):
     if not pbad and not any(a in REFUSING for _, a in down):
         pbad.append(f'no retire while the store was down was refused stopped or store (answers: {answers}): '
                     "the case shows nothing of a round's retires ended")
+    other = sorted({a for _, a in down if a not in ENDING + ('retired', 'gone')})  # those: pin_Z_none_while_down
+    if not pbad and other:
+        pbad.append(f"retires while the store was down answered {', '.join(other)}, which do not end a round's "
+                    f'retires (answers: {answers})')
     if not j.premise('premise_Z_down', pbad, f'{len(n1) - 1} names marked while the store was down, over '
                      f'{rounds2} rounds of run2; retires refused stopped or store'):
         return
+    before = rounds_before_term(c, 'run2')
+    oks = sum(1 for ln in named(run2, 'round')[:before] if ln['ok'])
     j.info('obs_Z_down', 'server', f'{len(down)} retire lines while the store was down, over {rounds2} rounds: '
            f'{answers}')
     judge_common('Z', k, j)
-    j.holds('pin_Z_one_a_round', [] if len(down) <= rounds2 else
-            [f'{len(down)} retires asked while the store was down, over {rounds2} rounds of run2: a retire refused '
-             f'stopped or store did not end the round\'s retires'], 'server',
-            f'{len(down)} retires asked over {rounds2} rounds while the store was down, at most one a round')
+    bad = [f'{len(down)} retires asked while the store was down, over {rounds2} rounds of run2: a retire refused '
+           "stopped or store did not end the round's retires"] if len(down) > rounds2 else []
+    bad += [f'{len(down)} retires asked while the store was down, over {oks} ok rounds of run2 before the SIGTERM: '
+            "a round asked none (a refusal kept past its round?)"] if len(down) < oks else []
+    j.holds('pin_Z_one_a_round', bad, 'server',
+            f'{len(down)} retires asked over {rounds2} rounds while the store was down, {oks} of them ok before the '
+            'SIGTERM: one a round')
     bad = [f'{t} answered {a} while the store was down' for t, a in down if a in ('retired', 'gone')]
     bad += [f"run2 said {ln['name']} retired" for ln in named(run2, 'retired')]
     j.holds('pin_Z_none_while_down', bad, 'server', 'no retire landed and none was said while the store was down')
@@ -796,10 +837,9 @@ def judge_young(c, k, j, t, g):
     bad = [] if n >= 2 else [f'{n} rounds, not 2']
     bad += [f"it said: {ln['kind']} {t}" for ln in young if ln.get('name') == t]
     rc = c.text('young-dump.rc').strip()
-    yd = read_dump(c.text('young-dump.txt'))
     if rc != '0':
         bad.append(f'skyzfs-agent record ended {rc or "-"} after that run')
-    elif t not in yd['abandoned']:
+    elif t not in read_dump(c.text('young-dump.txt'))['abandoned']:
         bad.append(f'the record no longer has {t} given up')
     m = re.fullmatch(r'members:([0-9]+)', g.get('left', ''))
     left = at(read_snaps(c.text('young-snaps.txt')), t)
