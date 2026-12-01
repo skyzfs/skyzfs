@@ -537,6 +537,11 @@ pub struct World {
     pub reopen_refused: bool,
     /// How many times the pool was reopened.
     pub reopens: u32,
+    /// The next reopens that export the pool: it reads not imported
+    /// after them, kept in [`World::exported`] for a test to import.
+    pub reopens_export: u32,
+    /// The pool a reopen of `reopens_export` exported.
+    pub exported: Option<Pool>,
     /// The device's number as the daemon's adapter reads it, where it is
     /// not [`DEVICE`] (a new device after a restart; M2.7c).
     pub device_now: Option<u64>,
@@ -604,6 +609,8 @@ impl World {
             suspends_after_ms: None,
             reopen_refused: false,
             reopens: 0,
+            reopens_export: 0,
+            exported: None,
             device_now: None,
             abandon_next: mode == Mode::Abandoned,
             err_low_next: false,
@@ -1799,6 +1806,10 @@ impl Zfs for FakeZfs {
         }
         if let (Some(after), None) = (world.suspends_after_ms, world.suspended_at) {
             world.suspended_at = Some(world.now_ms + after);
+        }
+        if world.reopens_export > 0 {
+            world.reopens_export -= 1;
+            world.exported = world.pool.take();
         }
         Ok(())
     }
