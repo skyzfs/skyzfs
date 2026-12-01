@@ -853,16 +853,25 @@ pub enum NotForgotten {
     #[error("not in the record")]
     Absent,
     /// A publish under way.
-    #[error("under way; `recover --give-up` or `--retry` decides it")]
+    #[error(
+        "under way; `run` or `settle` goes on with it, and `recover --give-up` or `--retry` \
+         decides it once it is stopped for a person"
+    )]
     UnderWay,
     /// Given up: retention lets it go.
-    #[error("given up; `run`'s retention lets it go after --abandoned-keep-s")]
+    #[error(
+        "given up; `run`'s retention lets it go after --abandoned-keep-s, or sooner when the \
+         names given up fill the room"
+    )]
     GivenUp,
     /// Its members' destroy failed: retention tries it again.
-    #[error("stuck: its members' destroy failed, and `run` tries it again each round")]
+    #[error(
+        "stuck: its members' destroy failed, and `run`'s retention tries it again (a few \
+         names stuck a round)"
+    )]
     Stuck,
-    /// Published and kept.
-    #[error("published and kept by `run`'s retention")]
+    /// Published and kept, or past `--keep` and not marked yet.
+    #[error("published and kept by `run`'s retention, or past --keep and not marked yet")]
     Kept,
     /// Published and being retired.
     #[error("published and being retired by `run`'s retention")]

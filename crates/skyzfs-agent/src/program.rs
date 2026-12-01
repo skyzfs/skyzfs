@@ -51,6 +51,9 @@
 //! for a person (`stopped <t> retire refused other`), once the person
 //! has settled it ([`forget`], [`crate::record::Retire::Other`]): the
 //! name leaves the record, and neither the pool nor the ref is touched.
+//! Whether the person keeps `snap/<t>` or deletes it, they destroy
+//! `pool@<t>` and every member's `@<t>` first, since the agent does not
+//! report them again (the lead's ruling on L1 of #184's review).
 //! It holds the directory as `run` does, so it exits 8 while `run` holds
 //! it: a person stops `run`, forgets, and starts it again. Each of these
 //! ends; `run` (below) runs until it is told to end.
@@ -366,7 +369,9 @@
 //! unsettled <t>                         still under way at the time limit
 //! retired <t>                           retired by `run`'s retention
 //! forgotten <t> (<why>)                 let go by `run`'s retention, its
-//!                                       local snapshot left for a person
+//!                                       local snapshot left for a person;
+//!                                       or by `forget`, its why naming the
+//!                                       commit published (`commit=<H>`)
 //! ```
 //!
 //! On standard error, each report as it is made, before the agent acts
@@ -388,8 +393,9 @@
 //! `record` of a directory with no record prints `absent` and exits 0;
 //! of a path that is not a directory it exits 1.
 //!
-//! `forget` prints `forgotten <t> (stopped other; forgotten by a person,
-//! ...)` and exits 0 where it let go of the name. It exits 1, saying
+//! `forget` prints `forgotten <t> (stopped other; commit=<H>; forgotten by
+//! a person, ...)`, `H` the commit this agent published under `t` (L2 of
+//! #184's review), and exits 0 where it let go of the name. It exits 1, saying
 //! where the name is, where the name is not stopped `other`: under way,
 //! given up, stuck, kept, being retired, or not in the record, which
 //! includes a name forgotten already, so that a mistyped name is not
@@ -462,7 +468,8 @@ pub mod exit {
     pub const PUBLISHED: i32 = 0;
     /// Any other error: ZFS, the daemon at `begin`, the file system, the
     /// record not saved, [`crate::record::UNDER_WAY_MAX`] publishes
-    /// under way, a name `recover` does not find under way.
+    /// under way, a name `recover` does not find under way, a name
+    /// `forget` does not find stopped `other`, no record for `forget`.
     pub const ERROR: i32 = 1;
     /// The command line is not one the program takes.
     pub const USAGE: i32 = 2;
@@ -637,8 +644,9 @@ where:
        default); a round retires before it settles its own publish,
        so N+1 are kept between rounds
   T    a name published (recover, forget); forget destroys nothing and
-       touches no ref: before it, a person settles T, and either
-       keeps snap/T and destroys the local @T snapshots, or deletes snap/T
+       touches no ref: before it, a person keeps snap/T or deletes it,
+       and either way destroys pool@T and every member's @T, which the
+       agent does not report again
 test hooks (a build with the feature test-hooks):
   --kill-at EFFECT:before|after[:N]  --trace-points FILE
   --assist-after-s S  --age-max-s S
@@ -1066,8 +1074,9 @@ fn not_whole(names: &[String]) -> String {
 }
 
 /// The words of `forget`'s line: `forgotten <t> (<these>)`.
+/// After `stopped other; commit=<H>; ` ([`forget`]).
 pub const FORGOTTEN_BY_A_PERSON: &str =
-    "stopped other; forgotten by a person, who settled snap/t and the local snapshot";
+    "forgotten by a person, who settled snap/t and destroyed the local snapshots";
 
 /// `skyzfs-agent forget --name T --dir DIR` ([module docs](self),
 /// "`forget`"): the name published `name` that retention stopped
@@ -1122,21 +1131,34 @@ pub fn forget(dir: &Path, name: &str, out: &mut dyn Write, err: &mut dyn Write) 
             return exit::ERROR;
         }
     };
-    if let Err(why) = record.forget(name) {
-        let _ = writeln!(
-            err,
-            "skyzfs-agent: forget {name}: {why}; forget takes only a name stopped `other`"
-        );
-        return exit::ERROR;
-    }
+    // The name as typed, its control characters escaped (N4 of #184's
+    // review).
+    let shown = name.escape_debug();
+    let forgotten = match record.forget(name) {
+        Ok(published) => published,
+        Err(why) => {
+            let _ = writeln!(
+                err,
+                "skyzfs-agent: forget {shown}: {why}; forget takes only a name stopped `other`"
+            );
+            return exit::ERROR;
+        }
+    };
     if let Err(e) = store.save(&record) {
-        let _ = writeln!(err, "skyzfs-agent: forget {name}: {e}");
+        let _ = writeln!(err, "skyzfs-agent: forget {shown}: {e}");
         return match e {
             SaveError::Corrupt(_) => exit::RECORD,
             SaveError::Rule(_) | SaveError::Io(_) => exit::ERROR,
         };
     }
-    let line = outcome_line(name, &Outcome::Forgotten(FORGOTTEN_BY_A_PERSON.into()));
+    // The commit this agent published under the name, which leaves the
+    // record here: in the line, so that it is not lost (L2 of #184's
+    // review).
+    let why = format!(
+        "stopped other; commit={}; {FORGOTTEN_BY_A_PERSON}",
+        hex(&forgotten.commit)
+    );
+    let line = outcome_line(name, &Outcome::Forgotten(why));
     let _ = out.write_all(line.as_bytes());
     let _ = out.flush();
     exit::PUBLISHED
