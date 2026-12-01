@@ -1,19 +1,34 @@
 # Review of #184 (M2.7b-3, `skyzfs-agent forget --name T --dir DIR`)
 
 Head at the start and the end: 748d57a (one commit on 5adeee1). The
-base `zfs-topology` has moved to 6a32bbc since: one commit, lines of
-`docs/skyzfs-impl-notes.md` only (the follow-ups of M2.7b-2 and the
-review record). It touches no file of this PR.
+base `zfs-topology` has moved since, by two commits that change lines
+of `docs/skyzfs-impl-notes.md` only: 6a32bbc (the follow-ups of
+M2.7b-2 and the review record) and eeb3562 (the retire loop with the
+store down). Neither touches a file of this PR, and the head merges
+with eeb3562 without a conflict.
 
 Line numbers are at 748d57a. The view below was formed from the diff,
 `engine/retain.rs`, `record.rs`, `program.rs`, `fs.rs`, the engine's
 `fresh_name`, `sweep` and `loaded`, and the daemon's `retire`, before
-the description was read. There were no comments on the PR when it was
-read.
+the description was read. The PR had no comments, review threads or
+reviews (Codex's included) when it was read, and none at the end.
 
 ## Verdict
 
-GATES_AND_CI_VERDICT
+It can merge; nothing blocks. The gates are clean at 748d57a, CI is
+green there, and the agent rig shows 0 FAIL and exit 0 in each of its
+eight parts. The answers to the four questions are below; they agree
+with the author's.
+
+Findings, none of which blocks:
+- Two low findings on the product. L1 is a question for the lead:
+  in the "drop" case, the agent's own local snapshot is left
+  untracked. L2: the line printed does not name the dropped commit.
+- One test defect, T1: the PR's new tests can fail at random (seen
+  once in about 60 runs). It is cheap to fix, and I would fix it
+  before the merge so that it does not turn CI red later on
+  unrelated pull requests.
+- Five test gaps and five nits.
 
 ## The four questions
 
@@ -153,6 +168,47 @@ output.
 
 **Fix.** Add `commit=<H>` to the line, or print it on standard error.
 
+### T1. The new forget tests can fail at random (a test defect; low, but worth fixing before the merge; certain about the mechanism, seen once)
+
+**Where.** Three places in `crates/skyzfs-agent/src/program/tests.rs`,
+`mod forget`, where a store is dropped and then opened again right
+away:
+- `saved()` (4179-4186), followed by `forget`, which opens the store
+  again;
+- `forget` followed by `Store::open(&dir)` at 4209;
+- `drop(held)` followed by `forget` at 4255-4256.
+
+These are the first such reopenings in the program tests; at 5adeee1
+that file had no `Store::open`.
+
+**Mechanism.** The lock is a `flock` on an open file. The same test
+binary runs, on other threads, the tests of `host.rs`, which spawn
+`sh` and `zfs` stand-ins (`Command::spawn`, host.rs:209-220). A child
+forked at that moment holds a copy of every open descriptor until it
+execs, the lock's included: `O_CLOEXEC` closes it only at the exec.
+So for a few microseconds after a store is dropped, the lock can still
+be held, and the next `Store::open` reads `Held`. The test then fails
+on "opened: Held" (at 4209), or `forget` exits 8 where 0 was expected.
+
+**Seen.** Once in about 60 runs of the crate's tests: the first run
+of plant R2 failed at 4209 with `opened: Held`, and R2 alone survived
+three runs after that. 30 baseline runs with nothing planted all
+passed (`flake-30-runs.txt`). The scratch test
+`review184_a_lock_held_by_a_child_between_spawn_and_exec` (3 threads
+spawning `sh -c true` while 3000 stores are opened and dropped)
+counted 15 of 3000 opens held.
+
+**No effect on the program.** `run` holds its store for its whole
+life, `forget` is a process of its own, and a child of `run` drops
+its copy when it execs.
+
+**Fix.** In the tests only, either of:
+- read with `record::peek` (record.rs:1081), which takes no lock;
+- retry an open that is meant to succeed a bounded number of times
+  while it reads `Held`.
+
+Not by weakening what the held test asserts.
+
 ### Nits
 
 - **N1. More than the record is written.** `Store::open` makes the
@@ -180,17 +236,115 @@ output.
     `RETIRING_MAX` names are being retired.
 - **N4.** A refusal echoes the name as given on standard error, so a
   name with a newline makes two lines. It is the person's own input.
-- **N5.** The description names the base as 5adeee1. It is 6a32bbc now
-  (docs only, no conflict).
+- **N5.** The description names the base as 5adeee1. The base is now
+  eeb3562 (two commits since, docs only, no conflict).
 
 ## Test gaps
 
-PLANT_SUMMARY
+Plants are one textual mutant at a time (`plant.py`, `plants.json`
+from `mk.py`, `runplants.sh`), run in a clean worktree of 748d57a with
+`cargo test -p skyzfs-agent -p skyzfs-agent-cli`, the files restored
+after each. The baseline passed 378 tests. Results are in
+`plants.out`.
+
+- **The author's 14 (A1-A14):** all killed, each by the test the
+  description names.
+- **My 12 (R1-R12):** R8, R10, R11 and R12 are killed by the PR's
+  tests. R2's first run failed at random (T1, not the plant), and it
+  survived three runs after that.
+
+| plant | what | PR's tests | with the scratch tests |
+|---|---|---|---|
+| R1 | every name stopped `other` dropped, not only the one named | survived | killed |
+| R2 | the record saved on a refusal too | survived | killed (version 2 record) |
+| R3 | the line printed before the save | survived | survived |
+| R4 | the binary passes stderr as stdout and stdout as stderr | survived | killed |
+| R5 | the binary's `forget` runs `record` instead | survived | killed |
+| R6 | the usage loses the line `forget` | survived | survived |
+| R7 | the usage loses the exit codes of `forget` | survived | survived |
+| R9 | `SaveError::Corrupt` mapped to 1 | survived | survived (equivalent under the lock) |
+
+The gaps, from these:
+
+- **G1. Every fixture has one name stopped `other`** (R1). Removing
+  all of them passes. A record with two such names, forgetting one,
+  kills it (`review184_one_name_stopped_other_leaves_and_no_other`).
+- **G2. That a refusal saves nothing is shown only by bytes of a
+  version 3 record** (R2). The save writes the same bytes back, so a
+  save on refusal passes. A record of version 2 shows it: the save
+  would write version 3
+  (`review184_a_refusal_writes_nothing_to_a_version_2_record`).
+- **G3. The binary's `forget` arm is not tested** (R4, R5).
+  `bins/skyzfs-agent/tests/program.rs` has no forget test. The
+  scratch test `review184_forget_through_the_binary` checks:
+  - exit 8 while held;
+  - exit 0, with the line on standard output and nothing on standard
+    error;
+  - exit 1 with "not in the record" the second time.
+- **G4. No test of what `run` does after a forget.** The scratch
+  retain tests show the next rounds leave `t` alone:
+  - no outcome for `t` (neither a stop nor a retire);
+  - `t`'s snapshots and `snap/t` are kept;
+  - other names still retire.
+
+  They also show that a forget frees one of the `RETIRING_MAX` marks
+  (`review184_after_forget_the_next_run_leaves_the_name_alone`,
+  `review184_a_forget_frees_one_mark`).
+- **G5. Untested, and minor:**
+  - a save that fails, so the line is not printed (R3);
+  - the usage's forget lines (R6, R7), as for the other commands.
+
+All the scratch tests pass at the head (`scratch.out`). They are
+review material, appended by `apply-scratch.sh` to a worktree, and are
+not proposed as written.
 
 ## Gates
 
-GATES_TABLE
+At 748d57a, after `rustup update stable` (rustc 1.100.1), with the
+three apt packages.
+
+| gate | result |
+|---|---|
+| `cargo fmt --check` | clean |
+| clippy `-D warnings`, workspace, all targets | clean |
+| the same, `-p skyzfsd --features test-hooks` | clean |
+| the same, `-p skyzfs-local --features test-hooks` | clean |
+| the same, `-p skyzfs-agent-cli --features test-hooks` | clean |
+| the same, `-p skyzfs-ublk-sys --features control-test-program` | clean |
+| `cargo test --workspace` | 2161 passed, 0 failed, 16 ignored (as the description says) |
+| `cargo test -p skyzfs-agent-cli --features test-hooks` | 7 passed |
+| `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps` | clean |
+| `cargo test -p skyzfs-agent -p skyzfs-agent-cli`, 30 times | 30 of 30 passed (`flake-30-runs.txt`) |
+
+The tests with `skyzfsd`'s or `skyzfs-local`'s hooks, or with
+`control-test-program`, were not run. The PR touches none of those
+crates, and clippy with each is clean.
 
 ## CI at 748d57a
 
-CI_TABLE
+Every check run at 748d57a is completed, and none failed:
+- `ci`: test, lint, unit-arm64, s3-backends and chart-lint passed.
+- `coverage` and `e2e` (e2e-tier-a) passed.
+- The k3s smoke tests (UDS and install) passed.
+- `skyzfs-ci`: gate passed. Its lint, test and unit-arm64 were
+  skipped, as expected with a pull request open.
+
+The agent rig (`skyzfs-agent-rig.yml`, run 46751273405) passed, and
+"the check's logic (no kernel)" passed. Its table, read from each
+job's log, on ubuntu-26.04:
+
+| part | ok | FAIL | INFO | CAUGHT | worst exit |
+|---|---|---|---|---|---|
+| a1 | 150 | 0 | 39 | 1 | 0 |
+| a2 | 149 | 0 | 39 | 1 | 0 |
+| d | 96 | 0 | 15 | 1 | 0 |
+| f | 21 | 0 | 7 | 0 | 0 |
+| fz | 21 | 0 | 7 | 0 | 0 |
+| k | 1066 | 0 | 112 | 1 | 0 |
+| r | 99 | 0 | 10 | 1 | 0 |
+| rt | 103 | 0 | 2 | 2 | 0 |
+
+No rig drives `forget`: its rows say nothing about the command, only
+that the rest of the agent is unchanged on a kernel. The daemon,
+replay, control and kernel probe rigs did not run, since the diff
+touches none of their paths. That is right for this diff.

@@ -1,0 +1,44 @@
+tree 748d57a449d434706f18055ee993c5a36775b730 0 changed
+base rc=0 378 passed 0 failed
+A1	KILLED	rc=101	25s	program::tests::forget::a_directory_held_by_another_agent_is_not_touched,program::tests::forget::a_name_stopped_other_leaves_the_record,record::tests::only_a_name_stopped_other_is_forgotten
+A2	KILLED	rc=101	23s	program::tests::forget::a_name_not_stopped_other_is_refused,record::tests::only_a_name_stopped_other_is_forgotten
+A3	KILLED	rc=101	23s	record::tests::only_a_name_stopped_other_is_forgotten
+A4	KILLED	rc=101	24s	program::tests::forget::a_name_not_stopped_other_is_refused,record::tests::only_a_name_stopped_other_is_forgotten
+A5	KILLED	rc=101	22s	record::tests::each_refusal_to_forget_is_told_apart
+A6	KILLED	rc=101	24s	program::tests::forget::a_name_not_stopped_other_is_refused,record::tests::each_refusal_to_forget_is_told_apart
+A7	KILLED	rc=101	25s	program::tests::forget::a_name_stopped_other_leaves_the_record
+A8	KILLED	rc=101	24s	program::tests::forget::no_record_or_a_corrupt_one_is_not_forgotten_from
+A9	KILLED	rc=101	24s	program::tests::forget::a_directory_held_by_another_agent_is_not_touched
+A10	KILLED	rc=101	24s	program::tests::forget::no_record_or_a_corrupt_one_is_not_forgotten_from
+A11	KILLED	rc=101	22s	program::tests::forget::no_record_or_a_corrupt_one_is_not_forgotten_from
+A12	KILLED	rc=101	23s	program::tests::forget::a_name_not_stopped_other_is_refused,program::tests::forget::a_name_stopped_other_leaves_the_record
+A13	KILLED	rc=101	24s	program::tests::forget::a_name_stopped_other_leaves_the_record
+A14	KILLED	rc=101	24s	program::tests::each_command_is_parsed_with_its_options
+R1	SURVIVED	rc=0	24s	
+R2	KILLED	rc=101	23s	program::tests::forget::a_name_stopped_other_leaves_the_record
+R3	SURVIVED	rc=0	25s	
+R4	SURVIVED	rc=0	4s	
+R5	SURVIVED	rc=0	1s	
+R6	SURVIVED	rc=0	25s	
+R7	SURVIVED	rc=0	27s	
+R8	KILLED	rc=101	26s	record::tests::only_a_name_stopped_other_is_forgotten
+R9	SURVIVED	rc=0	26s	
+R10	KILLED	rc=101	24s	program::tests::forget::a_name_not_stopped_other_is_refused,program::tests::forget::a_name_stopped_other_leaves_the_record
+R11	KILLED	rc=101	24s	program::tests::forget::a_name_stopped_other_leaves_the_record,record::tests::only_a_name_stopped_other_is_forgotten
+R12	KILLED	rc=101	25s	record::tests::only_a_name_stopped_other_is_forgotten
+after: 0 changed
+plants-done
+# again with the scratch tests appended (apply-scratch.sh)
+R1	KILLED	rc=101	25s	engine::retain::tests::review184_a_forget_frees_one_mark,program::tests::review184::review184_one_name_stopped_other_leaves_and_no_other
+R2	KILLED	rc=101	24s	program::tests::review184::review184_a_refusal_writes_nothing_to_a_version_2_record
+R3	SURVIVED	rc=0	24s	
+R4	KILLED	rc=101	4s	review184_forget_through_the_binary
+R5	KILLED	rc=101	1s	review184_forget_through_the_binary
+R6	SURVIVED	rc=0	23s	
+R7	SURVIVED	rc=0	24s	
+R9	SURVIVED	rc=0	25s	
+R11	KILLED	rc=101	26s	program::tests::forget::a_name_stopped_other_leaves_the_record,program::tests::review184::review184_one_name_stopped_other_leaves_and_no_other,record::tests::only_a_name_stopped_other_is_forgotten
+# R2 alone three more times, without the scratch tests
+R2	SURVIVED	rc=0	23s	
+R2	SURVIVED	rc=0	24s	
+R2	SURVIVED	rc=0	22s	

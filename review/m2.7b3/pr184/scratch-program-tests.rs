@@ -111,3 +111,46 @@ mod review184 {
         assert!(dir.join("agent").exists());
     }
 }
+
+/// Review of #184 (scratch): the mechanism of the flake seen once in
+/// the plant runs (`opened: Held` right after a `forget` returned). A
+/// child spawned by another thread holds a copy of the lock's file
+/// until it execs, so a store opened just after another was dropped can
+/// read as held. Counts how often in 3000 tries with a thread spawning
+/// `sh -c true` meanwhile; prints the count, asserts nothing.
+#[test]
+fn review184_a_lock_held_by_a_child_between_spawn_and_exec() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let root = tempfile::tempdir().expect("a directory");
+    let dir = root.path().join("vol");
+    drop(crate::record::Store::open(&dir).expect("opened"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawners: Vec<_> = (0..3)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    use std::os::unix::process::CommandExt as _;
+                    let _ = std::process::Command::new("sh")
+                        .args(["-c", "true"])
+                        .process_group(0)
+                        .status();
+                }
+            })
+        })
+        .collect();
+    let mut held = 0;
+    for _ in 0..3000 {
+        match crate::record::Store::open(&dir) {
+            Ok(store) => drop(store),
+            Err(crate::record::OpenError::Held(_)) => held += 1,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    for s in spawners {
+        let _ = s.join();
+    }
+    eprintln!("review184: held {held} of 3000 opens");
+}

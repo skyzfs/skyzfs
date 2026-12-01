@@ -1,0 +1,14 @@
+correct: one a round, the round after TERM asks none (tip): exit 0; obs_Z_down: 3 retire lines while the store was down, over 4 rounds: refused store 3
+correct: one a round, the round after TERM asks one: exit 0; obs_Z_down: 4 retire lines while the store was down, over 4 rounds: refused store 4
+correct: no-answer in round 2 (silent), store otherwise: exit 0; obs_Z_down: 3 retire lines while the store was down, over 3 rounds: refused no-answer 1, refused store 2
+before #182: every name each round, one in the round after TERM (control): exit 1; obs_Z_down: 10 retire lines while the store was down, over 4 rounds: refused store 10
+    pin_Z_one_a_round FAILED: [server] 10 retires asked while the store was down, over 4 rounds of run2: a retire refused stopped or store did not end the round's retires
+store does not end the retires (only stopped does): exit 1; obs_Z_down: 9 retire lines while the store was down, over 4 rounds: refused store 9
+    pin_Z_one_a_round FAILED: [server] 9 retires asked while the store was down, over 4 rounds of run2: a retire refused stopped or store did not end the round's retires
+broken: the flag never reset (round 1 asks one, then none): exit 0; obs_Z_down: 1 retire lines while the store was down, over 4 rounds: refused store 1
+broken: the flag reset every other round: exit 0; obs_Z_down: 2 retire lines while the store was down, over 4 rounds: refused store 2
+correct, the uploader ended in round 2 (`ended` sets no flag): exit 1; obs_Z_down: 7 retire lines while the store was down, over 3 rounds: refused ended 6, refused store 1
+    pin_Z_one_a_round FAILED: [server] 7 retires asked while the store was down, over 3 rounds of run2: a retire refused stopped or store did not end the round's retires
+every answer no-answer: before #182 asks one a round too: exit 2; obs_Z_down: 
+    premise_Z_down ERROR: [rig] no retire while the store was down was refused stopped or store (answers: refused no-answer 3): the case shows nothing of a round's retires ended
+before #182, rounds 1-3 no-answer, the round after TERM refused store: exit 0; obs_Z_down: 4 retire lines while the store was down, over 4 rounds: refused no-answer 3, refused store 1
