@@ -43,7 +43,10 @@ fn review182_a_stopped_or_silent_retire_leaves_the_members_destroys_on() {
         assert!(!snaps_of(&world, &second).is_empty());
         a.retain().expect("retained");
         assert_eq!(counted.get(), 1, "{code:?}");
-        assert!(snaps_of(&world, &second).is_empty(), "{code:?}: members kept");
+        assert!(
+            snaps_of(&world, &second).is_empty(),
+            "{code:?}: members kept"
+        );
         assert!(!a.record().names(&second), "{code:?}");
         assert!(!snaps_of(&world, &first).is_empty(), "{code:?}");
     }

@@ -1,0 +1,5 @@
+test engine::retain::tests::review182_a_stopped_or_silent_retire_leaves_the_members_destroys_on ... ok
+keep 1: (published, marked) after each round: [(1, 0), (2, 0), (2, 0), (2, 0), (2, 0), (2, 0), (2, 0), (2, 0)]
+keep 3: (published, marked) after each round: [(1, 0), (2, 0), (3, 0), (4, 0), (4, 0), (4, 0), (4, 0), (4, 0)]
+test program::tests::review182_keep_n_leaves_n_plus_one_between_rounds ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 362 filtered out; finished in 0.00s

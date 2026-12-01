@@ -1,0 +1,36 @@
+tree a034d39fb5bfc623220de973bcde610767b315c1 0 changed
+base -p skyzfs-agent --lib rc=0 362 passed 0 failed
+C1-other	KILLED	rc=101	36s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+C2-gone	KILLED	rc=101	44s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+C3-guard	KILLED	rc=101	27s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+C4-notfound	KILLED	rc=101	31s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+C5-anyok	KILLED	rc=101	40s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+C6-nounder	KILLED	rc=101	27s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+C7-noat	KILLED	rc=101	25s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+C8-novalid	KILLED	rc=101	39s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+C9-notfound-any	KILLED	rc=101	38s	zfs::cli::tests::the_destroy_of_one_member_is_zfs_destroy_without_r
+N1-a-unset	KILLED	rc=101	36s	engine::retain::tests::a_retire_refused_stopped_ends_the_round_s_retires,program::tests::retention_in_rounds::a_backlog_of_marked_names_does_not_starve_the_early_leave
+N1-b-noreset	KILLED	rc=101	29s	engine::retain::tests::a_retire_refused_stopped_ends_the_round_s_retires
+N1-c-anyrefusal	KILLED	rc=101	29s	engine::retain::tests::a_retire_refused_stopped_ends_the_round_s_retires
+N1-d-assilent	KILLED	rc=101	40s	program::tests::retention_in_rounds::a_backlog_of_marked_names_does_not_starve_the_early_leave
+N1-e-skipignores	KILLED	rc=101	45s	engine::retain::tests::a_retire_refused_stopped_ends_the_round_s_retires,program::tests::retention_in_rounds::a_backlog_of_marked_names_does_not_starve_the_early_leave
+N1-f-members	SURVIVED	rc=0	25s	
+N1-g-looks	KILLED	rc=101	26s	program::tests::retention_in_rounds::a_backlog_of_marked_names_does_not_starve_the_early_leave
+N1-h-giveups	KILLED	rc=101	24s	program::tests::retention_in_rounds::a_backlog_of_marked_names_does_not_starve_the_early_leave
+N1-i-stepcost	KILLED	rc=101	26s	program::tests::retention_in_rounds::a_backlog_of_marked_names_does_not_starve_the_early_leave
+N1-j-stoponly	KILLED	rc=101	37s	engine::retain::tests::a_retire_not_answered_by_an_error_ends_the_round_s_retires,program::tests::retention_in_rounds::a_retire_not_answered_ends_the_round_s_retires
+T2-silent-all	SURVIVED	rc=0	35s	
+T3-nr-turn	SURVIVED	rc=0	33s	
+T4-early-nofilter	SURVIVED	rc=0	28s	
+G1	KILLED	rc=101	30s	program::tests::failed_volume::a_step_that_failed_before_its_reopen_counts_for_no_cap
+G1b	SURVIVED	rc=0	36s	
+G3	KILLED	rc=101	43s	program::tests::failed_volume::reopens_that_leave_the_pool_online_are_capped
+G3b	KILLED	rc=101	25s	program::tests::failed_volume::reopens_that_leave_the_pool_online_are_capped
+G6	KILLED	rc=101	25s	program::tests::failed_volume::another_verdict_renews_the_quick_retries
+G12	KILLED	rc=101	38s	program::tests::failed_volume::another_note_starts_the_cap_and_the_quick_retries_again
+G12a	KILLED	rc=101	24s	program::tests::failed_volume::another_note_starts_the_cap_and_the_quick_retries_again
+G12b	SURVIVED	rc=0	23s	
+G12c	KILLED	rc=101	38s	program::tests::failed_volume::another_note_starts_the_cap_and_the_quick_retries_again
+K1	KILLED	rc=101	33s	program::tests::run_is_parsed_with_its_options
+after: 0 changed
+plants-done

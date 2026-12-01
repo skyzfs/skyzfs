@@ -1,0 +1,4 @@
+tree a034d39fb5bfc623220de973bcde610767b315c1 with the scratch tests appended:  M crates/skyzfs-agent/src/engine/retain/tests.rs  M crates/skyzfs-agent/src/program/tests.rs 
+N1-f-members	KILLED	rc=101	22s	engine::retain::tests::review182_a_stopped_or_silent_retire_leaves_the_members_destroys_on
+T2-silent-all	KILLED	rc=101	23s	engine::retain::tests::review182_a_stopped_or_silent_retire_leaves_the_members_destroys_on
+after restore: 0 changed
