@@ -1,7 +1,8 @@
-"""#183's plants that the head's text moved, adapted; plants in #185's new clauses, one at a time, each in a copy of
+"""#183's plants whose text the head changed (PLANT-ERROR in
+plants183-at-head.out), adapted, one at a time, each in a copy of
 tests/kernel (and tests/lib, and the agent's source that
 test_agent_check.py reads); the test aimed at it is run.
-Usage: python3 -I plants.py TESTS_DIR [TMP]"""
+Usage: python3 -I plants2.py TESTS_DIR [TMP]; env ONLY filters by name."""
 import os
 import shutil
 import subprocess
@@ -20,6 +21,10 @@ M = [
     ('183 rec S: wait bound 12 (adapted)', REC, "    if astamp publish 120 '^retired '; then", "    if astamp publish 12 '^retired '; then", TREC),
     ('183 young: record unread (adapted)', R, "    elif t not in yd['abandoned']:\n        bad.append", "    elif False:\n        bad.append", TR),
     ('183 rec A: young with 5 s (adapted)', REC, " --abandoned-keep-s 3600\n", " --abandoned-keep-s 5\n", TREC),
+    ('183 S premise: due one round early (adapted)', R, "released.isdigit() and when[after] + 1 > int(released):",
+     "released.isdigit() and when[after] > int(released):", TR),
+    ('183 S premise: due one round late (adapted)', R, "released.isdigit() and when[after] + 1 > int(released):",
+     "released.isdigit() and when[after] + 2 > int(released):", TR),
 ]
 only = os.environ.get('ONLY')
 for name, f, old, new, test in M:
