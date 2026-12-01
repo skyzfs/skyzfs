@@ -1475,14 +1475,14 @@ is "W: a run that ended before the failure" "$(fw 1)" \
     "freeze;frun publish --trace-points x;wait_point asked after 120;astamp publish 12;verdict publish_waiting;afinish publish 1;"
 
 # The retention course (aretain).
-for f in rt_datasets rt_snaps rt_status rt_first rt_rounds rcase rt_after ret_keep ret_stuck ret_retkill ret_backlog ret_storedown ret_aold ret_aperson rec_aretain; do
+for f in rt_datasets rt_snaps rt_status rt_first rt_nth rt_rounds rcase rt_after ret_keep ret_stuck ret_retkill ret_backlog ret_storedown ret_aold ret_aperson aforget ret_forget rec_aretain; do
     is "$f is in the script" "$([ -n "$(fn "$f")" ] && echo yes)" yes
 done
 is "aretain: the children, then its cases in order" "$(
     agent_begin() { printf 'begin|'; }; agent_end() { printf 'end|'; }; rt_datasets() { printf 'children|'; }
     rcase() { printf '%s|' "$*"; }
     eval "$(fn rec_aretain)"; rec_aretain)" \
-    "begin|children|K keep|S stuck|X-retire retkill retire:after:1|X-retain retkill retain:before:1|X-destroy retkill destroy-member:after:1|B backlog|Z storedown|A-old aold|A-nothing aperson intent:after:1|A-members aperson taken:after:1|end|"
+    "begin|children|K keep|S stuck|X-retire retkill retire:after:1|X-retain retkill retain:before:1|X-destroy retkill destroy-member:after:1|B backlog|Z storedown|A-old aold|A-nothing aperson intent:after:1|A-members aperson taken:after:1|O forget|end|"
 # rcase: its own directory, the status before, the scenario with the
 # trace and the kill, recover, then rt_after; CDIR emptied.
 rcases() { # KILL
@@ -1534,7 +1534,7 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
         POOL=skzcut RUN_EVERY=10 RIG_TAG=skz-rig RIG_HOLD=""
         scen=$1 ok=$2 name=$3; shift 3
         c() { echo "$*" >> "$CDIR/calls"; }
-        abg() { c abg "$*"; [ -z "$name" ] || printf 'snap/%s ab\n' "$name" > "$CDIR/$1.out"; }
+        abg() { local ns; c abg "$*"; read -ra ns <<< "$name"; [ -z "$name" ] || printf 'snap/%s ab\n' "${ns[@]}" > "$CDIR/$1.out"; }
         acmd() { c acmd "$*"; }
         await_rounds() { c await_rounds "$*"; if [ "$2" = 4 ]; then return "${ok#*/}"; fi; return "${ok%/*}"; }
         astamp() { c astamp "$*"; [ -z "${ASTAMP_OUT:-}" ] || printf '%b' "$ASTAMP_OUT" >> "$CDIR/publish.out"; return "${ASTAMP_RC:-0}"; }
@@ -1543,10 +1543,12 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
         rt_rounds() { c rt_rounds "$1"; echo 1; }
         case_name() { echo "$name"; }
         zfs() { c zfs "$*"; [ "$1" != get ] || echo "${RS_GUID-300}"; }
-        adump() { c adump "$1"; }; rt_snaps() { c snaps "$1"; }; snaprow() { c snaprow "$*"; }
+        adump() { c adump "$1"; [ "$1" != stopped-dump ] || printf '%b' "${RS_DUMP-}" > "$CDIR/$1.txt"; }
+        rt_snaps() { c snaps "$1"; }; snaprow() { c snaprow "$*"; }
+        nodeb() { c nodeb "$*"; return "${RS_NODEB_RC:-0}"; }; aforget() { c aforget "$*"; }
         freeze() { c freeze; }; thaw() { c thaw; }
         case_error() { c case_error "$*"; }; verdict() { c verdict "$1"; }; rig_error() { c rig_error "$*"; }
-        eval "$(fn rt_first)"; eval "$(fn "ret_$scen")"
+        eval "$(fn rt_first)"; eval "$(fn rt_nth)"; eval "$(fn "ret_$scen")"
         "ret_$scen" "$@"
         tr '\n' ';' < "$CDIR/calls"
         [ ! -e "$CDIR/others.tsv" ] || printf ' [%s]' "$(tr '\t\n' ' ;' < "$CDIR/others.tsv")"
@@ -1596,6 +1598,30 @@ is "A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool
     "acmd publish publish --limit-s 600 --trace-points x --kill-at taken:after:1;acmd giveup recover --name m1 --give-up --limit-s 120;adump given-up;abg young run --every-s 10 --abandoned-keep-s 3600;rrtt young 2;snaps young-snaps;adump young-dump;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-members/trace.tsv;rrtt run 3; names=m1 hold="
 is "A-*: no name before the kill" "$(rtscen aperson 0/0 "" --trace-points x --kill-at intent:after:1)" \
     "acmd publish publish --limit-s 600 --trace-points x --kill-at intent:after:1;case_error no name in the trace before the kill; names=- hold="
+O_DUMP='published o1 commit=ab group=1 members=4 at_ms=1 retire=other\npublished o6 commit=cd group=2 members=4 at_ms=2 retire=-\npublished o7 commit=ef group=3 members=4 at_ms=3 retire=-\n'
+is "O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person's destroy, the forget, run two rounds" \
+    "$(RS_DUMP=$O_DUMP rtscen forget 0/0 "o1 o2" --trace-points x)" \
+    "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 2;nodeb move-snap --snapshot o1 --to snap/o2;snaprow o1 row-moved.txt;abg run2 run --every-s 10 --keep 1;rrtt run2 3;abg held run --every-s 10 --keep 1;await_rounds held 1 120;aforget forget-held o1;rrtt held 2;adump stopped-dump;snaps person-snaps;aforget forget-absent skz-no-such-name;aforget forget-kept o7;zfs destroy -r skzcut@o1;aforget forget o1;adump forgotten-dump;abg run run --every-s 10 --keep 1;rrtt run 2; hold="
+is "O: one name published is the rig's error, and nothing is moved" "$(rtscen forget 0/0 o1 --trace-points x)" \
+    "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 2;case_error the first run published fewer than two names: ; hold="
+is "O: a move that fails is the rig's error" "$(RS_NODEB_RC=2 RS_DUMP=$O_DUMP rtscen forget 0/0 "o1 o2" | cut -d';' -f3-4)" \
+    "nodeb move-snap --snapshot o1 --to snap/o2;rig_error node B move-snap o1 to snap/o2 failed: "
+is "O: no round of the held run: a verdict, no forget while held, the rest as before" \
+    "$(RS_DUMP=$O_DUMP rtscen forget 1/0 "o1 o2" | cut -d';' -f7-12)" \
+    "abg held run --every-s 10 --keep 1;await_rounds held 1 120;verdict rounds;rrtt held 2;adump stopped-dump;snaps person-snaps"
+is "O: no name kept: no forget of one" "$(RS_DUMP='' rtscen forget 0/0 "o1 o2" | cut -d';' -f13-15)" \
+    "aforget forget-absent skz-no-such-name;zfs destroy -r skzcut@o1;aforget forget o1"
+is "O: the kept name written for the check" "$(RS_DUMP=$O_DUMP rtscen forget 0/0 "o1 o2" >/dev/null; cat "$T/rs/rs/kept-name.txt")" "o7"
+is "rt_nth: the second name, none past the last" "$(CDIR=$T/nth; mkdir -p "$CDIR"; printf 'snap/a x\nround 1 ok\nsnap/b y\nretired a\n' > "$CDIR/p.out"; eval "$(fn rt_nth)"; echo "$(rt_nth p 2)|$(rt_nth p 3)|$(rt_nth p 1)")" "b||a"
+# aforget: forget's --name and --dir alone, as a person types it; its
+# output and status kept.
+eval "$(fn aforget)"
+printf '#!/bin/bash\necho "$*"\necho "held" >&2\nexit 8\n' > "$T/agent8"
+chmod +x "$T/agent8"
+AGENT=$T/agent8 ADIR=$T/ad aforget forget-held o1
+is "aforget: the options, the output, the status" \
+    "$(cat "$CDIR/forget-held.out") | $(cat "$CDIR/forget-held.err") | $(cat "$CDIR/forget-held.rc")" \
+    "forget --name o1 --dir $T/ad | held | 8"
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))

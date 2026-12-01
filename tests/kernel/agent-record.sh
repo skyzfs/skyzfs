@@ -1369,8 +1369,9 @@ rec_afail() {
 # files are in DIR/cases/ID, as the other courses', and besides:
 #
 # - publish.{out,err,rc} and, where the case starts a second run,
-#   run2.{out,err,rc}; run.{out,err,rc} for the run after a give-up and
-#   for Z's third run; each with LABEL.rounds.tsv, LABEL.term-at and
+#   run2.{out,err,rc}; run.{out,err,rc} for the run after a give-up, for
+#   Z's third run and for O's after the forget; held.{out,err,rc} for O's
+#   third run; each with LABEL.rounds.tsv, LABEL.term-at and
 #   LABEL.ended-at (run_rounds_then_term, or rounds_then_term for Z's
 #   run2); Z's marks freeze-Z and thaw-Z are in DIR/marks.tsv;
 # - status-before.txt, status-after.txt: the daemon's status around the
@@ -1421,6 +1422,17 @@ rec_afail() {
 #   `run --abandoned-keep-s 3600` (young.*), two rounds, before it, and
 #   then lists the snapshots (young-snaps.txt) and dumps the record
 #   (young-dump.*).
+# - O (forget, #184): `run --keep 60`, two rounds or more; node B moves
+#   snap/t1 to t2's commit (move-snap: moved.txt, then row-moved.txt), as
+#   another writer that published t1 again would; run2 `--keep 1`, three
+#   rounds: t1's retire is refused other and the name stopped for a
+#   person. A third run (held, `--keep 1`, two rounds) holds the
+#   directory while `forget --name t1` is asked (forget-held.*); then
+#   stopped-dump.* and person-snaps.txt, `forget` of a name not in the
+#   record (forget-absent.*) and of the newest name kept (kept-name.txt,
+#   forget-kept.*); the person's part, `zfs destroy -r POOL@t1`
+#   (destroyed.err); `forget --name t1` (forget.*), forgotten-dump.*; and
+#   `run --keep 1` (run), two rounds.
 #
 # agent_retain_check.py judges the course.
 RIG_TAG=skz-rig
@@ -1441,7 +1453,9 @@ rt_status() {
         || rig_error "skyzfsd status failed: $(tail -n 2 "$CDIR/$1.txt")"
 }
 # LABEL: the first name CDIR/LABEL.out says published.
-rt_first() { awk '$1 ~ /^snap\// { sub(/^snap\//, "", $1); print $1; exit }' "$CDIR/$1.out" 2>/dev/null; }
+rt_first() { rt_nth "$1" 1; }
+# LABEL N: the Nth name CDIR/LABEL.out says published.
+rt_nth() { awk -v n="$2" '$1 ~ /^snap\// && ++k == n { sub(/^snap\//, "", $1); print $1; exit }' "$CDIR/$1.out" 2>/dev/null; }
 rt_rounds() { grep -c '^round ' "$CDIR/$1.out" 2>/dev/null || true; }
 # ID SCENARIO [KILL]: one case of the retention course.
 rcase() {
@@ -1604,6 +1618,49 @@ ret_aperson() {
     abg run run --every-s "$RUN_EVERY" --abandoned-keep-s 5 --trace-points "$CDIR/trace.tsv"
     run_rounds_then_term run 3
 }
+# LABEL NAME: `skyzfs-agent forget --name NAME` of the case's directory,
+# as a person runs it; its output in CDIR/LABEL.{out,err,rc}.
+aforget() {
+    local rc=0
+    timeout 60 "$AGENT" forget --name "$2" --dir "$ADIR" > "$CDIR/$1.out" 2> "$CDIR/$1.err" || rc=$?
+    echo "$rc" > "$CDIR/$1.rc"
+}
+# O: t1's retire refused other, the name stopped, and a person's forget.
+ret_forget() {
+    local t1 t2 kept
+    abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
+    run_rounds_then_term publish 2
+    t1=$(rt_nth publish 1)
+    t2=$(rt_nth publish 2)
+    if [ -z "$t1" ] || [ -z "$t2" ]; then
+        case_error "the first run published fewer than two names: $(tail -n 2 "$CDIR/publish.err")"
+        return 0
+    fi
+    nodeb move-snap --snapshot "$t1" --to "snap/$t2" > "$CDIR/moved.txt" 2> "$CDIR/moved.err" \
+        || rig_error "node B move-snap $t1 to snap/$t2 failed: $(tail -n 2 "$CDIR/moved.err")"
+    snaprow "$t1" row-moved.txt || true
+    abg run2 run --every-s "$RUN_EVERY" --keep 1
+    run_rounds_then_term run2 3
+    abg held run --every-s "$RUN_EVERY" --keep 1
+    if await_rounds held 1 120; then
+        aforget forget-held "$t1"
+    else
+        verdict rounds "the held run printed no round line in 120 s: $(tail -n 2 "$CDIR/held.err")"
+    fi
+    run_rounds_then_term held 2
+    adump stopped-dump
+    rt_snaps person-snaps
+    kept=$(awk '$1 == "published" && $NF == "retire=-" { t = $2 } END { print t }' "$CDIR/stopped-dump.txt" 2>/dev/null)
+    echo "${kept:--}" > "$CDIR/kept-name.txt"
+    aforget forget-absent skz-no-such-name
+    [ -z "$kept" ] || aforget forget-kept "$kept"
+    zfs destroy -r "$POOL@$t1" 2> "$CDIR/destroyed.err" \
+        || rig_error "the person's zfs destroy -r $POOL@$t1 failed: $(tail -n 2 "$CDIR/destroyed.err")"
+    aforget forget "$t1"
+    adump forgotten-dump
+    abg run run --every-s "$RUN_EVERY" --keep 1
+    run_rounds_then_term run 2
+}
 rec_aretain() {
     agent_begin
     rt_datasets
@@ -1617,5 +1674,6 @@ rec_aretain() {
     rcase A-old aold
     rcase A-nothing aperson intent:after:1
     rcase A-members aperson taken:after:1
+    rcase O forget
     agent_end
 }
