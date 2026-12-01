@@ -1349,7 +1349,8 @@ rec_afail() {
 # recorded destroyed, children first), and a name given up is kept for
 # --abandoned-keep-s and then destroyed (left=members), dropped
 # (left=nothing) or forgotten. The pool has three children under its
-# root (c1, c1/g, c2, rt_datasets), so that a name has four members.
+# root (c1, c1/g, c2, rt_datasets), so that a name has four members;
+# from K's POOL/late on (made in K's first round), five.
 # Each case has its own agent directory and runs at --every-s 10; its
 # files are in DIR/cases/ID, as the other courses', and besides:
 #
@@ -1460,7 +1461,10 @@ ret_keep() {
         case_error "round 1 published no name: $(tail -n 2 "$CDIR/publish.err")"
         return 0
     fi
-    g0=$(zfs get -Hp -o value guid "$POOL/c2@$t1")
+    g0=$(zfs get -Hp -o value guid "$POOL/c2@$t1") || g0=""
+    case $g0 in
+        '' | *[!0-9]*) rig_error "zfs get guid of $POOL/c2@$t1 gave '$g0', not a number" ;;
+    esac
     if ! { zfs create "$POOL/late" && zfs snapshot "$POOL/late@$t1" \
         && zfs destroy "$POOL/c2@$t1" && zfs snapshot "$POOL/c2@$t1"; }; then
         rig_error "the snapshots under $t1 that are not the agent's were not made"
@@ -1470,7 +1474,8 @@ ret_keep() {
     rt_rounds publish > "$CDIR/others.rounds"
     run_rounds_then_term publish 7
 }
-# S: t1's destroy fails at c1, held by the rig, until round 4 is over.
+# S: t1's destroy fails at c1, held by the rig until round 4 is over
+# and t2 is said retired.
 ret_stuck() {
     local t1
     abg publish run --every-s "$RUN_EVERY" --keep 1 "$@"
@@ -1485,6 +1490,11 @@ ret_stuck() {
         verdict rounds "the run printed $(rt_rounds publish) round lines, not 4: $(tail -n 2 "$CDIR/publish.err")"
         return 0
     fi
+    # t2's retire, the first while t1 is held, is due in round 4 when
+    # each round settles its own publish; a settle a round late moves it
+    # on, so the hold stays until it is said (bounded: the check judges
+    # what came, and calls a t2 not yet due the rig's error).
+    astamp publish 120 '^retired ' || true
     adump stuck-dump
     rt_snaps stuck-snaps
     snaprow "$t1" stuck-row.txt || true
@@ -1523,7 +1533,10 @@ ret_aold() {
     fi
     run_rounds_then_term publish 4
 }
-# A-nothing, A-members: a person's give-up after the kill.
+# A-nothing, A-members: a person's give-up after the kill. A-members
+# first runs two rounds with the default --abandoned-keep-s (24 h), which
+# must leave the name as it is; the run with 5 s writes its points to
+# the case's trace (look-given-up before destroy-member).
 ret_aperson() {
     local t
     acmd publish publish --limit-s 600 "$@"
@@ -1535,7 +1548,13 @@ ret_aperson() {
     fi
     acmd giveup recover --name "$t" --give-up --limit-s 120
     adump given-up
-    abg run run --every-s "$RUN_EVERY" --abandoned-keep-s 5
+    if [ "${CDIR##*/}" = A-members ]; then
+        abg young run --every-s "$RUN_EVERY"
+        run_rounds_then_term young 2
+        rt_snaps young-snaps
+        adump young-dump
+    fi
+    abg run run --every-s "$RUN_EVERY" --abandoned-keep-s 5 --trace-points "$CDIR/trace.tsv"
     run_rounds_then_term run 3
 }
 rec_aretain() {

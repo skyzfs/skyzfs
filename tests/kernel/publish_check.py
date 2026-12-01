@@ -433,8 +433,8 @@ KILLED_BY = {'pkillman': 'after the framed manifest PUT 1 landed',
 # None). A retire's line is written once the uploader has answered, so
 # the instance killed after its transaction landed has none (pkillret).
 # Since M2.7b-2 (#179) the line ends ` commit=H`, and ` found=H2` after
-# `refused other`; a daemon from before writes neither. Both forms are
-# read, the commits pinned where they are written (judge_retire_lines).
+# `refused other`, and every line must (judge_retire_lines): a daemon from
+# before M2.7b-2 writes neither and fails pin_retire_lines.
 RETIRES = {'pretire': [[('e1', 'refused other', 'e2', 'e1'), ('e1', 'retired', 'e1', None),
                          ('e1', 'gone', 'e1', None), ('e9', 'gone', 'e1', None),
                          ('e3', 'refused asked', 'e1', None)]],
@@ -475,8 +475,8 @@ def judge_retire_lines(seen, want, ends):
     """-> what differs between the retire lines seen and WANT, both per
     instance: T and the answer, in order; and, where the lines name
     commits (M2.7b-2), exactly `commit=` the commit asked and, only
-    after `refused other`, `found=` the commit snap/T named. One log is
-    all of one form: a line with commits beside one without is wrong."""
+    after `refused other`, `found=` the commit snap/T named. Every line
+    must name them: a line with no `commit=` is wrong."""
     if len(seen) != len(want):
         return [f'{len(seen)} instances in the request log, not {len(want)}']
     bad = [f'instance {k + 1}: {", ".join(f"{t} {a}" for t, a, _ in s) or "none"}, not '
@@ -484,11 +484,10 @@ def judge_retire_lines(seen, want, ends):
            for k, (s, w) in enumerate(zip(seen, want)) if [x[:2] for x in s] != [x[:2] for x in w]]
     if bad:
         return bad
-    if len({bool(f) for inst in seen for _, _, f in inst}) > 1:
-        return ['some retire lines name commits and some do not']
     for inst, wants in zip(seen, want):
         for (t, a, f), (_, _, asked, found) in zip(inst, wants):
             if not f:
+                bad.append(f'{t} {a}: names no commit (a daemon from before M2.7b-2)')
                 continue
             need = {'commit': done_commit(ends.get(asked, ''))}
             if found is not None:
@@ -1382,12 +1381,10 @@ def main():
                   'no snap/k1 and no row after the kill: the ref and its row went together')
         if name in RETIRES:
             seen = retire_lines(instances)
-            named = any(f for inst in seen for _, _, f in inst)
             holds('pin_retire_lines', judge_retire_lines(seen, RETIRES[name], ends), 'server',
                   'the request log\'s retire lines by instance: '
                   + ' | '.join(', '.join(f'{t} {a}' for t, a, _ in inst) or 'none' for inst in seen)
-                  + ('; each names the commit asked, and a refusal `other` the one snap/T named' if named else
-                     '; the lines name no commit (a daemon from before M2.7b-2)'))
+                  + '; each names the commit asked, and a refusal `other` the one snap/T named')
         if name == 'pretire':
             commit = done_commit(ends.get('e1', ''))
             other = re.findall(r'\b[0-9a-f]{64}\b', ends.get('e1-other', ''))

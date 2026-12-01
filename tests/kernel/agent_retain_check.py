@@ -66,13 +66,16 @@ K (--keep 2; two snapshots under t1 that are not the agent's):
   own lines; ctl_K_left: pin_ID_retired_gone's with POOL/c1@t1 added to
   the pool must catch it.
 
-S (--keep 1; POOL/c1@t1 held by the rig from round 1 to round 4: t1 is
-retired in round 3, when t2 is published, and t2 in round 4):
-- premise_S_held: the hold was placed before round 2's line, and let go
-  after round 4's or later.
-- pin_S_stuck: after round 4 the record has t1 among the names stuck
-  and not among those published; node B has no ref and no row of t1
-  (its ref was retired before the destroy failed).
+S (--keep 1; POOL/c1@t1 held by the rig from round 1 until t2 is said
+retired, round 4 at the earliest: t1 is due in round 3, the round after
+t2 was published, and t2 in round 4):
+- premise_S_held: the hold was placed before round 2's line and let go
+  after round 4's or later, and t1 and t2 were each due (by the round
+  of the `snap/` line of the name after it) before it was let go: a
+  settle that came a round late is the rig's error, not the agent's.
+- pin_S_stuck: before the hold was let go the record has t1 among the
+  names stuck and not among those published; node B has no ref and no
+  row of t1 (its ref was retired before the destroy failed).
 - pin_S_children_first (kernel and server): then POOL@t1 and POOL/c1@t1
   are there and POOL/c1/g@t1 is not: the children are destroyed before
   their parents, and the first failure stops the name's destroys.
@@ -80,14 +83,14 @@ retired in round 3, when t2 is published, and t2 in round 4):
   POOL/c1@t1`, and no report of t1 repeats the one before it (said once
   for each reason).
 - pin_S_others_go_on: t2 is said retired before the hold is let go: a
-  name stuck counts for no room.
+  name stuck does not hold up the retire of the names after it.
 - pin_S_released: t1 is said retired once, in one of the two rounds
   after the hold was let go, and not before.
 - pin_S_request_log: one `retire` line of t1, answered retired: a name
   stuck is not asked again.
 
 X-retire, X-retain, X-destroy (--keep 1, the run killed at
-retire:after:1, retain:before:1 or destroy-member:after:1, in round 2's
+retire:after:1, retain:before:1 or destroy-member:after:1, in round 3's
 retire of t1; then the next run, run2):
 - premise_ID_killed: the run's stderr has the hook's kill line for the
   case's point.
@@ -129,6 +132,14 @@ taken:after:1, `recover --give-up`, then `run --abandoned-keep-s 5`):
   keeps no t: a give-up that left nothing leaves silently.
 - pin_A-members_retired: the run says `retired t` once, and no
   `forgotten t`; the record keeps no t (and pin_ID_retired_gone).
+- pin_A-members_kept_young (kernel and server): before that run, a run
+  of two rounds with the default --abandoned-keep-s (24 h) said nothing
+  of t, and after it the record still has t given up and the pool its
+  members' @t, as many as `left=members:N` (premise_A-members_young
+  where that run is missing).
+- pin_A-members_looked_first: in the trace of the run with 5 s, t's
+  look-given-up was answered before its first destroy-member (snap/t
+  is looked up before a person's give-up is destroyed).
 
 And the course's: pin_watcher_reads (agent_fail_check.judge_watcher),
 rig_error_in_the_course for DIR/rig-error.tsv, pin_ID_PIN for each
@@ -401,7 +412,7 @@ class Case:
 
 def read_case(c, instances):
     """-> the case's facts (agent-record.sh, rcase and rt_after)."""
-    runs = [lb for lb in ('publish', 'run2', 'run') if c.exists(f'{lb}.out')]
+    runs = [lb for lb in ('publish', 'run2', 'young', 'run') if c.exists(f'{lb}.out')]
     k = {'runs': runs, 'out': {}, 'err': {}, 'rc': {}}
     for lb in runs:
         k['out'][lb] = read_out(c.text(f'{lb}.out'))
@@ -470,6 +481,8 @@ def judge_k(c, k, j):
         [f"made after {c.text('others.rounds').strip()} round lines, not 1"]
     if len(others) != 2 or any(len(o) != 4 for o in others):
         obad.append(f'others.tsv: not two lines of what, snapshot, guid before, guid after: {others!r}')
+    elif not all(g.isdigit() for g in (others[0][3], others[1][2], others[1][3])):
+        obad.append(f'others.tsv: a GUID that is not a number: {others!r}')
     elif others[1][2] == others[1][3]:
         obad.append(f'{others[1][1]} has the GUID it had before the rig destroyed it')
     if not j.premise('premise_K_others', obad, 'two snapshots under t1 not the agent\'s, made between rounds 1 and 2'):
@@ -508,16 +521,28 @@ def judge_s(c, k, j):
     sbad = [] if held == '1' else [f'the hold placed after {held} round lines, not 1']
     if not released.isdigit() or int(released) < 4:
         sbad.append(f'the hold let go after {released or "no"} round lines, not 4 or more')
-    if len(names) < 2:
-        sbad.append(f'{len(names)} names published, not 2 or more')
-    if not j.premise('premise_S_held', sbad, f'held after round 1, let go after round {released}'):
+    if len(names) < 3:
+        sbad.append(f'{len(names)} names published, not 3 or more')
+    else:
+        # With --keep 1 a name is due in the round after the one that
+        # published the name after it: t1 must be due while held (else
+        # the case shows no name stuck) and t2 too (else it cannot be
+        # retired before the release). A settle that came a round late
+        # moves them; the rig waits for t2's retire, bounded.
+        when = {ln['name']: ln['round'] for ln in named(k['lines'], 'snap')}
+        for t, after in ((names[0], names[1]), (names[1], names[2])):
+            if released.isdigit() and when[after] + 1 > int(released):
+                sbad.append(f'{t} was due in round {when[after] + 1} ({after} published in round '
+                            f'{when[after]}), after the hold was let go after round {released}')
+    if not j.premise('premise_S_held', sbad, f'held after round 1, let go after round {released}; '
+                     f'{names[0] if names else "-"} and {names[1] if len(names) > 1 else "-"} due while held'):
         return
     judge_common('S', k, j)
     t1, t2, rel = names[0], names[1], int(released)
     sd = read_dump(c.text('stuck-dump.txt'))
     bad = []
     if t1 not in sd['stuck'] or t1 in sd['published']:
-        bad.append(f"after round 4 the record has stuck {' '.join(sd['stuck']) or 'none'}, published "
+        bad.append(f"before the hold was let go the record has stuck {' '.join(sd['stuck']) or 'none'}, published "
                    f"{' '.join(sd['order']) or 'none'}")
     row = publish_check.read_snap_row(c.text('stuck-row.txt'))
     if row['ref'] is not None or row['row'] is not None:
@@ -657,6 +682,49 @@ def judge_a_person(c, k, j):
         bad += [f'forgotten {t} ({ln["why"]})' for ln in named(run, 'forgotten', t)]
         bad += [f'the record keeps {t} among the names {kind}' for kind in inrec]
         j.holds('pin_A-members_retired', bad, 'server', f"{t} retired in round {r[0]['round'] if r else '-'}")
+        judge_young(c, k, j, t, g)
+        pts = [(e, side) for _, e, side, n in read_trace(c.text('trace.tsv')) if n == t]
+        look = pts.index(('look-given-up', 'after')) if ('look-given-up', 'after') in pts else None
+        dest = pts.index(('destroy-member', 'before')) if ('destroy-member', 'before') in pts else None
+        bad = (['no look-given-up of it in the trace'] if look is None else []) + (
+            ['no destroy-member of it in the trace'] if dest is None else [])
+        if look is not None and dest is not None and dest < look:
+            bad.append('a destroy-member of it came before its look-given-up was answered')
+        j.holds('pin_A-members_looked_first', bad, 'server',
+                f'{t}: snap/{t} looked up before its first member was destroyed')
+
+
+def read_trace(text):
+    """--trace-points' lines -> [(ns, effect, side, name)]; a line of
+    another form is the rig's error."""
+    out = []
+    for ln in text.splitlines():
+        f = ln.split('\t')
+        if len(f) != 4 or not f[0].isdigit() or f[2] not in ('before', 'after'):
+            raise RigError(f'a trace line that is not ns, effect, side, name: {ln!r}')
+        out.append((int(f[0]), f[1], f[2], f[3]))
+    return out
+
+
+def judge_young(c, k, j, t, g):
+    """A-members' run with the default --abandoned-keep-s (24 h), two
+    rounds before the one with 5 s: it leaves T as it was given up."""
+    young = k['out'].get('young')
+    if not j.premise('premise_A-members_young', [] if young is not None else
+                     ['no run with the default --abandoned-keep-s (young.out)'], 'two rounds with the default keep'):
+        return
+    n = len(named(young, 'round'))
+    bad = [] if n >= 2 else [f'{n} rounds, not 2']
+    bad += [f"it said: {ln['kind']} {t}" for ln in young if ln.get('name') == t]
+    yd = read_dump(c.text('young-dump.txt'))
+    if t not in yd['abandoned']:
+        bad.append(f'the record no longer has {t} given up')
+    m = re.fullmatch(r'members:([0-9]+)', g.get('left', ''))
+    left = at(read_snaps(c.text('young-snaps.txt')), t)
+    if m and len(left) != int(m[1]):
+        bad.append(f'{len(left)} snapshots @{t} on the pool, not the {m[1]} it was given up with')
+    j.holds('pin_A-members_kept_young', bad, 'kernel and server',
+            f'{n} rounds with the default keep: {t} still given up, {len(left)} snapshots @{t} left')
 
 
 JUDGES = {'K': judge_k, 'S': judge_s, 'X-retire': judge_x, 'X-retain': judge_x, 'X-destroy': judge_x,

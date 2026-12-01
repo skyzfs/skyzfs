@@ -134,10 +134,25 @@ def model():
             'files': {'names.txt': f'{t}1\n', 'giveup.out': f'abandoned {t}1 person\n', 'giveup.rc': '3\n',
                       'given-up.txt': f'volume ab\nabandoned {t}1 why=person at_ms=1 left={left}\n'},
         }
+    # A-members: two rounds with the default keep first, then the run
+    # with 5 s, which looks snap/m1 up before it destroys m1's members.
+    a = m['A-members']
+    a['runs'] = {'publish': [], 'young': [[('snap', 'my1')], [('snap', 'my2')]], 'run': a['runs']['run']}
+    a['kept'] = ['my1', 'my2'] + a['kept']
+    a['files']['young-dump.txt'] = 'volume ab\nabandoned m1 why=person at_ms=1 left=members:4\n'
+    a['files']['young-snaps.txt'] = snaps_text(['m1', 'my1', 'my2'])
+    a['files']['trace.tsv'] = trace_text([('take', 'after', 'm1'), ('taken', 'before', 'm1'), ('taken', 'after', 'm1')]
+                                         + [('look-given-up', s, 'm1') for s in ('before', 'after')]
+                                         + [('destroy-member', s, 'm1') for _ in range(4) for s in ('before', 'after')])
     for c in m.values():
         c.setdefault('files', {})
         c.setdefault('err', {})
     return m
+
+
+def trace_text(points, ns=1000):
+    """[(effect, side, name)] -> --trace-points' text."""
+    return ''.join(f'{ns + 10 * i}\t{e}\t{s}\t{n}\n' for i, (e, s, n) in enumerate(points))
 
 
 def write(d, m, log_extra=(), watch='1\tok head 3\n'):
@@ -229,7 +244,8 @@ class Whole(unittest.TestCase):
                     'pin_X-retire_request_log', 'pin_X-retire_nothing_destroyed', 'pin_X-retain_said',
                     'pin_X-destroy_first_member', 'pin_B_kept_60', 'pin_B_retired', 'pin_B_steps', 'obs_B_rounds',
                     'pin_A-old_left', 'pin_A-old_retired', 'pin_A-nothing_left', 'pin_A-nothing_dropped',
-                    'pin_A-members_left', 'pin_A-members_retired', 'pin_watcher_reads'):
+                    'pin_A-members_left', 'pin_A-members_retired', 'pin_A-members_kept_young',
+                    'pin_A-members_looked_first', 'pin_watcher_reads'):
             self.assertIn(key, v)
         for cid in rc.CASES:
             for p in ('record_reads', 'retired_gone', 'kept', 'holds', 'status'):
@@ -285,9 +301,14 @@ class Common(unittest.TestCase):
         fails(self, ch, 'pin_X-retain_retired_gone')
 
     def test_a_kept_name_marked(self):
+        # b12 as it should be, b13 marked: only the mark is wrong (#181's T2).
         def ch(m):
-            m['B']['files']['record-after.txt'] = f'published b13 commit={commit_of("b13")} group=9 members=4 retire=ref\n'
-        fails(self, ch, 'pin_B_kept')
+            m['B']['files']['record-after.txt'] = (
+                'volume ab\nenrolled skzcut pool_guid=1 leaf_guid=2\n'
+                f'published b12 commit={commit_of("b12")} group=9 members=4 at_ms=3 retire=-\n'
+                f'published b13 commit={commit_of("b13")} group=9 members=4 at_ms=3 retire=ref\n')
+        _, d = fails(self, ch, 'pin_B_kept')
+        self.assertEqual(d['pin_B_kept'], '[server] b13 is kept and marked retire=ref')
 
     def test_a_kept_name_on_another_commit(self):
         def ch(m):
@@ -448,6 +469,13 @@ class Keep(unittest.TestCase):
             m['K']['files']['others.tsv'] = f'late\t{POOL}/late@k1\t-\t501\nremade\t{POOL}/c2@k1\t301\t301\n'
         fails(self, ch, 'premise_K_others', 'ERROR', 2)
 
+    def test_a_guid_not_read(self):
+        for line in (f'remade\t{POOL}/c2@k1\t\t301', f'remade\t{POOL}/c2@k1\t300\t-'):
+            with self.subTest(line=line):
+                def ch(m):
+                    m['K']['files']['others.tsv'] = f'late\t{POOL}/late@k1\t-\t501\n{line}\n'
+                fails(self, ch, 'premise_K_others', 'ERROR', 2)
+
     def test_too_few_names(self):
         def ch(m):
             m['K']['runs']['publish'] = [[('snap', 'k1')], [('snap', 'k2')], [('snap', 'k3'), ('retired', 'k1')]]
@@ -559,17 +587,38 @@ class Stuck(unittest.TestCase):
             set_round(m, 'S', 'publish', 5, [('retired', 's1'), ('retired', 's2'), ('retired', 's3'), ('snap', 's5')])
         fails(self, ch, 'pin_S_others_go_on')
 
-    def test_retired_while_held(self):
+    def window(self, at, rounds=None):
+        # s1 said retired once, in round AT; all else as the model, so
+        # that only the window can fail pin_S_released (#181's T1).
         def ch(m):
-            set_round(m, 'S', 'publish', 3, [('snap', 's3'), ('retired', 's2'), ('retired', 's1')])
-            set_round(m, 'S', 'publish', 4, [('snap', 's4'), ('retired', 's3')])
-        fails(self, ch, 'pin_S_released')
+            runs = m['S']['runs']['publish']
+            for items in runs:
+                items[:] = [x for x in items if x != ('retired', 's1')]
+            for n in range(len(runs) + 1, (rounds or len(runs)) + 1):
+                runs.append([('retired', f's{n - 2}'), ('snap', f's{n}')])
+                m['S']['retired'].append(f's{n - 2}')
+                m['S']['retires'].append((f's{n - 2}', 'retired'))
+                m['S']['kept'] = [f's{n - 1}', f's{n}']
+            runs[at - 1].insert(0, ('retired', 's1'))
+        st, v, d = run(ch)
+        return st, v['pin_S_released'], d['pin_S_released'], v
+
+    def test_retired_in_the_window(self):
+        for at in (5, 6):
+            st, verdict, detail, _ = self.window(at, rounds=6)
+            self.assertEqual((st, verdict), (0, 'ok'), (at, detail))
+
+    def test_retired_while_held(self):
+        st, verdict, detail, v = self.window(4)
+        self.assertEqual((verdict, st), ('FAILED', 1), detail)
+        self.assertIn('said retired in rounds 4; the hold was let go after round 4', detail)
+        self.assertEqual([k for k, x in v.items() if x not in ('ok', 'INFO', 'CAUGHT')], ['pin_S_released'])
 
     def test_retired_three_rounds_after(self):
-        def ch(m):
-            set_round(m, 'S', 'publish', 4, [('snap', 's4'), ('retired', 's3')])
-            set_round(m, 'S', 'publish', 6, [('snap', 's6'), ('retired', 's5'), ('retired', 's1')])
-        fails(self, ch, 'pin_S_released')
+        st, verdict, detail, v = self.window(7, rounds=7)
+        self.assertEqual((verdict, st), ('FAILED', 1), detail)
+        self.assertIn('said retired in rounds 7; the hold was let go after round 4', detail)
+        self.assertEqual([k for k, x in v.items() if x not in ('ok', 'INFO', 'CAUGHT')], ['pin_S_released'])
 
     def test_retired_twice(self):
         def ch(m):
@@ -590,6 +639,204 @@ class Stuck(unittest.TestCase):
         def ch(m):
             m['S']['files']['released.rounds'] = '2\n'
         fails(self, ch, 'premise_S_held', 'ERROR', 2)
+
+    def test_a_settle_a_round_late(self):
+        # #181's F1: s3's publish settled in round 4, so s2 was due in
+        # round 5, after the hold was let go after round 4: the rig's
+        # error, not a verdict on the agent.
+        def ch(m):
+            set_round(m, 'S', 'publish', 3, [])
+            set_round(m, 'S', 'publish', 4, [('snap', 's3'), ('snap', 's4')])
+        _, d = fails(self, ch, 'premise_S_held', 'ERROR', 2)
+        self.assertIn('s2 was due in round 5 (s3 published in round 4), after the hold was let go after round 4',
+                      d['premise_S_held'])
+
+        def ch1(m):
+            set_round(m, 'S', 'publish', 2, [])
+            set_round(m, 'S', 'publish', 3, [('snap', 's2'), ('snap', 's3')])
+            m['S']['files']['released.rounds'] = '4\n'
+        st, v, d = run(ch1)
+        self.assertEqual(v['premise_S_held'], 'ok', d['premise_S_held'])
+
+        def ch2(m):
+            ch1(m)
+            m['S']['files']['held.rounds'] = '1\n'
+            set_round(m, 'S', 'publish', 3, [])
+            set_round(m, 'S', 'publish', 4, [('snap', 's2'), ('snap', 's3')])
+            set_round(m, 'S', 'publish', 5, [('retired', 's1'), ('retired', 's3'), ('snap', 's5')])
+            m['S']['files']['released.rounds'] = '4\n'
+        _, d = fails(self, ch2, 'premise_S_held', 'ERROR', 2)
+        self.assertIn('s1 was due in round 5 (s2 published in round 4)', d['premise_S_held'])
+
+    def test_two_names_published(self):
+        def ch(m):
+            m['S']['runs']['publish'] = [[('snap', 's1')], [('snap', 's2')], [], [], [], []]
+        _, d = fails(self, ch, 'premise_S_held', 'ERROR', 2)
+        self.assertIn('2 names published, not 3 or more', d['premise_S_held'])
+
+
+class Clauses(unittest.TestCase):
+    """Clauses that no other test isolates (#181's T3 and T4)."""
+    def test_b_retired_twice(self):
+        def ch(m):
+            m['B']['runs']['run2'][2] = [('retired', 'b11'), ('retired', 'b11'), ('snap', 'b13')]
+        fails(self, ch, 'pin_B_retired')
+
+    def test_b_out_of_order(self):
+        def ch(m):
+            r = m['B']['runs']['run2'][0]
+            r[0], r[1] = r[1], r[0]
+        _, d = fails(self, ch, 'pin_B_retired')
+        self.assertIn('retired b2 b1 b3', d['pin_B_retired'])
+
+    def test_k_record_keeps_a_retired_name(self):
+        def ch(m):
+            m['K']['files']['record-after.txt'] = 'volume ab\n' + ''.join(
+                f'published {t} commit={commit_of(t)} group=9 members=4 at_ms=3 retire=-\n' for t in ('k5', 'k6'))
+        _, d = fails(self, ch, 'pin_K_retired')
+        self.assertIn('the record keeps published k5 k6', d['pin_K_retired'])
+
+    def test_k_record_has_a_name_stuck_or_given_up(self):
+        for extra in ('stuck k9 members=4 at_ms=2\n', 'abandoned k9 why=person at_ms=1 left=nothing\n'):
+            def ch(m, extra=extra):
+                m['K']['files']['record-after.txt'] = 'volume ab\n' + ''.join(
+                    f'published {t} commit={commit_of(t)} group=9 members=4 at_ms=3 retire=-\n'
+                    for t in m['K']['kept']) + extra
+            _, d = fails(self, ch, 'pin_K_retired')
+            self.assertIn('k9', d['pin_K_retired'])
+
+    def test_judge_keep_the_newest_said_retired(self):
+        lines = rc.read_out(out_text([[('snap', 'a')], [('snap', 'b')], [('retired', 'b'), ('snap', 'c')]]))
+        self.assertEqual(rc.judge_keep(lines, 2), ['b said retired with fewer than 2 names published after it'])
+
+    def test_ctl_k_keep_3_missed(self):
+        ks = [f'k{i}' for i in range(1, 8)]
+
+        def ch(m):
+            m['K']['runs']['publish'] = ([[('snap', t)] for t in ks[:4]]
+                                         + [[('retired', ks[i - 4]), ('snap', ks[i])] for i in range(4, 7)])
+        st, v, d = run(ch)
+        self.assertEqual(v['ctl_K_keep_3'], 'MISSED', d['ctl_K_keep_3'])
+        self.assertEqual(st, 1)
+
+    def test_a_old_retired_twice(self):
+        def ch(m):
+            set_round(m, 'A-old', 'publish', 4, [('retired', 'a1'), ('snap', 'a4')])
+        fails(self, ch, 'pin_A-old_retired')
+
+    def test_a_members_retired_twice(self):
+        def ch(m):
+            set_round(m, 'A-members', 'run', 3, [('retired', 'm1'), ('snap', 'm4')])
+        fails(self, ch, 'pin_A-members_retired')
+
+    def test_a_nothing_left_on_the_pool(self):
+        def ch(m):
+            m['A-nothing']['extra_snaps'] = [(f'{POOL}@n1', '99')]
+        _, d = fails(self, ch, 'pin_A-nothing_dropped')
+        self.assertIn('skzcut@n1 is on the pool', d['pin_A-nothing_dropped'])
+
+    def test_s_stuck_and_published(self):
+        def ch(m):
+            m['S']['files']['stuck-dump.txt'] += f'published s1 commit={commit_of("s1")} group=9 members=4 at_ms=3 retire=-\n'
+        fails(self, ch, 'pin_S_stuck')
+
+    def test_a_rig_error_in_the_course(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, model())
+            with open(os.path.join(d, 'rig-error.tsv'), 'w') as f:
+                f.write('B\tzfs list failed\n')
+            with contextlib.redirect_stdout(io.StringIO()):
+                st = rc.main(['aretain', d, os.path.join(d, 'requests.tsv')])
+            with open(os.path.join(d, 'results.tsv')) as f:
+                text = f.read()
+        self.assertEqual(st, 2)
+        self.assertIn('rig_error_in_the_course\tERROR\t[rig] in case B: zfs list failed', text)
+
+    def test_an_unexpected_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, model())
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                st = rc.main(['aretain', d, os.path.join(d, 'no-such-log.tsv')])
+            with open(os.path.join(d, 'results.tsv')) as f:
+                text = f.read()
+        self.assertEqual(st, 2)
+        self.assertIn('rig_error\tERROR\t[rig] FileNotFoundError', text)
+
+
+class Young(unittest.TestCase):
+    """#181's G1 and G2: --abandoned-keep-s, and the look before a
+    person's give-up is destroyed."""
+    def test_destroyed_at_once(self):
+        def ch(m):
+            set_round(m, 'A-members', 'young', 1, [('retired', 'm1'), ('snap', 'my1')])
+        _, d = fails(self, ch, 'pin_A-members_kept_young')
+        self.assertIn('it said: retired m1', d['pin_A-members_kept_young'])
+
+    def test_forgotten_at_once(self):
+        def ch(m):
+            set_round(m, 'A-members', 'young', 2, [('forgotten', 'm1', 'why'), ('snap', 'my2')])
+        fails(self, ch, 'pin_A-members_kept_young')
+
+    def test_left_the_record(self):
+        def ch(m):
+            m['A-members']['files']['young-dump.txt'] = 'volume ab\n'
+        fails(self, ch, 'pin_A-members_kept_young')
+
+    def test_a_member_destroyed(self):
+        def ch(m):
+            m['A-members']['files']['young-snaps.txt'] = snaps_text(['m1', 'my1', 'my2'], less=(f'{POOL}/c1/g@m1',))
+        _, d = fails(self, ch, 'pin_A-members_kept_young')
+        self.assertIn('3 snapshots @m1 on the pool, not the 4', d['pin_A-members_kept_young'])
+
+    def test_one_round(self):
+        def ch(m):
+            m['A-members']['runs']['young'] = [[('snap', 'my1')]]
+            m['A-members']['kept'].remove('my2')
+            m['A-members']['files']['young-snaps.txt'] = snaps_text(['m1', 'my1'])
+        fails(self, ch, 'pin_A-members_kept_young')
+
+    def test_no_young_run(self):
+        def ch(m):
+            del m['A-members']['runs']['young']
+            for t in ('my1', 'my2'):
+                m['A-members']['kept'].remove(t)
+        fails(self, ch, 'premise_A-members_young', 'ERROR', 2)
+
+    def trace(self, points):
+        def ch(m):
+            m['A-members']['files']['trace.tsv'] = trace_text(points)
+        return ch
+
+    def test_destroyed_before_the_look(self):
+        pts = ([('destroy-member', 'before', 'm1'), ('destroy-member', 'after', 'm1')]
+               + [('look-given-up', s, 'm1') for s in ('before', 'after')])
+        _, d = fails(self, self.trace(pts), 'pin_A-members_looked_first')
+        self.assertIn('before its look-given-up was answered', d['pin_A-members_looked_first'])
+
+    def test_destroyed_while_the_look_is_asked(self):
+        pts = [('look-given-up', 'before', 'm1'), ('destroy-member', 'before', 'm1'),
+               ('look-given-up', 'after', 'm1')]
+        fails(self, self.trace(pts), 'pin_A-members_looked_first')
+
+    def test_not_looked_up(self):
+        pts = [('destroy-member', s, 'm1') for s in ('before', 'after')]
+        _, d = fails(self, self.trace(pts), 'pin_A-members_looked_first')
+        self.assertIn('no look-given-up', d['pin_A-members_looked_first'])
+
+    def test_a_look_of_another_name(self):
+        pts = [('look-given-up', 'after', 'm2'), ('destroy-member', 'before', 'm1')]
+        fails(self, self.trace(pts), 'pin_A-members_looked_first')
+
+    def test_no_destroy_traced(self):
+        pts = [('look-given-up', s, 'm1') for s in ('before', 'after')]
+        _, d = fails(self, self.trace(pts), 'pin_A-members_looked_first')
+        self.assertIn('no destroy-member', d['pin_A-members_looked_first'])
+
+    def test_a_trace_line_of_another_form(self):
+        def ch(m):
+            m['A-members']['files']['trace.tsv'] = 'x\tlook-given-up\tafter\tm1\n'
+        st, v, _ = run(ch)
+        self.assertEqual(st, 2)
 
 
 class Kill(unittest.TestCase):

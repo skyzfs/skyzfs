@@ -719,6 +719,39 @@ def first_ask_cut(instances, name):
     return None
 
 
+def first_ask_answer(instances, name):
+    """The request log's first ask of NAME -> the daemon's answer (the
+    words after the name: `accepted`, `refused rewound`, ...), or None
+    where NAME was never asked."""
+    for inst in instances:
+        for ln in inst['lines']:
+            if ln['event'] == 'publish' and ln['op'] == 'asked' and ln['result'].split(' ', 1)[0] == name:
+                return ln['result'].partition(' ')[2]
+    return None
+
+
+def judge_first_ask(ask, answer, mark, nref):
+    """first_ask_cut and first_ask_answer of round 1's publish, the
+    daemon's rewind mark after the import (read_mark of rewind-cuts.txt)
+    and refused_rewound of the run's publishes -> [what is not so]:
+    round 1's first ask was accepted, from a count above the mark
+    (M2.7b-2's sync_past syncs until the newest cut opens as itself above
+    the mark, so a publish begun then is never refused `rewound`), and
+    no ask of the run's publishes was refused `rewound`."""
+    if mark is None:
+        return ['the cuts answer has no rewound= (a daemon of control protocol 2)']
+    if ask is None or answer is None:
+        return ['round 1 asked no publish']
+    bad = []
+    if answer != 'accepted':
+        bad.append(f'round 1\'s first ask was answered {answer!r}, not accepted')
+    if ask[0] <= mark:
+        bad.append(f'round 1 asked first from cut {ask[0]}, not above the rewind mark {mark} after the import')
+    if nref:
+        bad.append(f'{nref} asks of the run\'s publishes were refused rewound')
+    return bad
+
+
 def refused_rewound(instances, names):
     """The request log's asks of NAMES that the daemon refused `rewound`."""
     return sum(1 for inst in instances for ln in inst['lines']
@@ -826,9 +859,11 @@ def judge_run(cid, cd, scen, outs, holds, premise, text, instances=(), put=None)
                   f'cut {ask[0] if ask else "-"}, which opens as itself, published; {nref} asks of the run\'s '
                   'publishes refused rewound (rule R)')
             mark, (tg, _) = read_mark(text(at('rewind-cuts.txt'))), read_cuts(text(at('rewind-top.txt')))
-            put(f'obs_{cid}_mark', 'INFO', 'server',
-                'the cuts answer has no rewound= (a daemon of protocol 2)' if mark is None else
-                f"after the import the daemon's rewind mark is {mark}; its newest cut before it was of group {tg}")
+            answer = first_ask_answer(instances, first['begun']) if first.get('begun') else None
+            holds(f'pin_{cid}_first_ask_accepted', judge_first_ask(ask, answer, mark, nref), 'server',
+                  f'round 1 asked {first.get("begun")} first from cut {ask[0] if ask else "-"}, answered {answer}; '
+                  f'the rewind mark after the import was {mark} (the newest cut before it of group {tg}); '
+                  f'{nref} asks refused rewound')
         holds(f'pin_{cid}_rounds', judge_rounds(rounds, read_arrivals(text(at('publish.rounds.tsv'))), 2), 'server',
               f'{len(rounds)} rounds after the rewind import, each ok and beginning its own publish')
         ended('publish', 'sigterm')

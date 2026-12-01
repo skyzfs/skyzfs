@@ -1551,17 +1551,22 @@ class Run(unittest.TestCase):
 
 
 CUTS_TOP = 'cuts attachment=' + 'a' * 32 + ' state=' + 'b' * 32 + ' count=40 group=120 opens=itself'
-CUTS_AFTER = 'cuts attachment=' + 'a' * 32 + ' state=' + 'b' * 32 + ' count=42 group=114 opens=rewind'
-# Protocol 3 (M2.7b-1) ends the answer with the rewind mark.
-CUTS_TOP3, CUTS_AFTER3 = CUTS_TOP + ' rewound=0', CUTS_AFTER + ' rewound=120'
+CUTS_AFTER = 'cuts attachment=' + 'a' * 32 + ' state=' + 'b' * 32 + ' count=12 group=114 opens=rewind'
+# Protocol 3 (M2.7b-1) ends the answer with the rewind mark: after the
+# import, the count the daemon started with (as on the kernel, where run
+# 45998074504 read count=65 rewound=65).
+CUTS_TOP3, CUTS_AFTER3 = CUTS_TOP + ' rewound=0', CUTS_AFTER + ' rewound=12'
 
 
 # The request log of R-rewind's run: cut 17 opens only as a rewind, cut
-# 18 as itself, and round 1 asked r1 from it, refused rewound once (rule
-# R), then accepted; r2 refused once.
-REWIND_TAIL = [('cut', 17, 113, 'rewind'), ('cut', 18, 116, 'itself'), ('ask', 'r1', 116, 18, 'refused rewound'),
-               ('ask', 'r1', 116, 18, 'accepted'), ('ask', 'r2', 121, 19, 'refused rewound'),
-               ('ask', 'r2', 121, 19, 'accepted')]
+# 18 as itself, and round 1 asked r1 from it, accepted; then r2 from 19.
+REWIND_TAIL = [('cut', 17, 113, 'rewind'), ('cut', 18, 116, 'itself'), ('ask', 'r1', 116, 18, 'accepted'),
+               ('cut', 19, 121, 'itself'), ('ask', 'r2', 121, 19, 'accepted')]
+# As REWIND_TAIL, with each ask refused rewound once (rule R) before it
+# was accepted.
+REFUSED_TAIL = [('cut', 17, 113, 'rewind'), ('cut', 18, 116, 'itself'), ('ask', 'r1', 116, 18, 'refused rewound'),
+                ('ask', 'r1', 116, 18, 'accepted'), ('ask', 'r2', 121, 19, 'refused rewound'),
+                ('ask', 'r2', 121, 19, 'accepted')]
 
 
 class Rewind(unittest.TestCase):
@@ -1582,7 +1587,7 @@ class Rewind(unittest.TestCase):
 
     def test_read_mark(self):
         self.assertIsNone(ac.read_mark(CUTS_AFTER))
-        self.assertEqual(ac.read_mark(CUTS_AFTER3 + '\n'), 120)
+        self.assertEqual(ac.read_mark(CUTS_AFTER3 + '\n'), 12)
         self.assertEqual(ac.read_mark(CUTS_TOP3), 0)
         for bad in ('', 'refused gone x', CUTS_AFTER + ' rewound=x', CUTS_AFTER + ' rewound=-1'):
             with self.assertRaises(RigError, msg=bad):
@@ -1618,11 +1623,16 @@ class Rewind(unittest.TestCase):
             self.assertTrue(any(what in b for b in bad), (what, bad))
 
     def test_first_ask_cut(self):
-        inst = ac.cut_daemon_check.parse_log(log_text([], tail=REWIND_TAIL))
+        inst = ac.cut_daemon_check.parse_log(log_text([], tail=REFUSED_TAIL))
         self.assertEqual(ac.first_ask_cut(inst, 'r1'), (18, 'itself'))
         self.assertEqual(ac.first_ask_cut(inst, 'r9'), None)
+        self.assertEqual(ac.first_ask_answer(inst, 'r1'), 'refused rewound')
+        self.assertEqual(ac.first_ask_answer(inst, 'r9'), None)
         self.assertEqual(ac.refused_rewound(inst, {'r1', 'r2'}), 2)
         self.assertEqual(ac.refused_rewound(inst, {'r2'}), 1)
+        inst = ac.cut_daemon_check.parse_log(log_text([], tail=REWIND_TAIL))
+        self.assertEqual(ac.first_ask_answer(inst, 'r1'), 'accepted')
+        self.assertEqual(ac.refused_rewound(inst, {'r1', 'r2'}), 0)
         # A cut line numbered C after the ask, or of another number, is
         # not the cut it was asked from; the last one before it is.
         inst = ac.cut_daemon_check.parse_log(log_text([], tail=[
@@ -1637,8 +1647,8 @@ class Rewind(unittest.TestCase):
         lines = [rline(1, 'r1', took=14000, synced=6), rline(2, 'r2', late=4000, synced=0)]
         files = {'trace.tsv': trace('r2', *WHOLE), 'publish.out': run_out(lines, ('r1', 'r2')),
                  'publish.rounds.tsv': arrivals(1014.0, 1017.0), 'publish.term-at': '1018.0\n',
-                 'publish.ended-at': '1018.3\n', 'rewind-txg': '112\n', 'rewind-top.txt': CUTS_TOP + '\n',
-                 'rewind-cuts.txt': CUTS_AFTER + '\n'}
+                 'publish.ended-at': '1018.3\n', 'rewind-txg': '112\n', 'rewind-top.txt': CUTS_TOP3 + '\n',
+                 'rewind-cuts.txt': CUTS_AFTER3 + '\n'}
         files.update(change)
         c = with_run_case('R-rewind', 'runrewind', '-', '0', 'r2', files, pub=(('r1', 121), ('r2', 122)))
         c['tail'] = REWIND_TAIL if tail is None else tail
@@ -1651,22 +1661,38 @@ class Rewind(unittest.TestCase):
     def test_runrewind(self):
         rc, lines = self.judged(self.case())
         for k in ('premise_R-rewind_rewound', 'pin_R-rewind_synced_past', 'pin_R-rewind_rounds',
-                  'pin_R-rewind_ended_on_sigterm', 'pin_R-rewind_no_round_after_sigterm', 'pin_R-rewind_first_run', 'pin_R-rewind_outcome'):
+                  'pin_R-rewind_ended_on_sigterm', 'pin_R-rewind_no_round_after_sigterm', 'pin_R-rewind_first_run',
+                  'pin_R-rewind_outcome', 'pin_R-rewind_first_ask_accepted'):
             self.assertEqual(lines[k][0], 'ok', (k, lines))
         self.assertEqual(rc, 0, lines)
-        self.assertEqual(lines['obs_R-rewind_mark'][0], 'INFO', lines)
-        self.assertIn('no rewound=', lines['obs_R-rewind_mark'][1])
+        self.assertIn('from cut 18, answered accepted; the rewind mark after the import was 12 (the newest cut '
+                      'before it of group 120); 0 asks refused rewound', lines['pin_R-rewind_first_ask_accepted'][1])
+        self.assertNotIn('obs_R-rewind_mark', lines)
 
-    def test_runrewind_protocol_3(self):
-        rc, lines = self.judged(self.case(**{'rewind-top.txt': CUTS_TOP3 + '\n',
-                                             'rewind-cuts.txt': CUTS_AFTER3 + '\n'}))
-        for k in ('premise_R-rewind_rewound', 'pin_R-rewind_synced_past', 'pin_R-rewind_rounds',
-                  'pin_R-rewind_outcome'):
-            self.assertEqual(lines[k][0], 'ok', (k, lines))
-        self.assertEqual(lines['obs_R-rewind_mark'][0], 'INFO', lines)
-        self.assertIn("the daemon's rewind mark is 120; its newest cut before it was of group 120",
-                      lines['obs_R-rewind_mark'][1])
-        self.assertEqual(rc, 0, lines)
+    def test_judge_first_ask(self):
+        self.assertEqual(ac.judge_first_ask((18, 'itself'), 'accepted', 12, 0), [])
+        for args, what in [(((18, 'itself'), 'accepted', None, 0), 'no rewound='),
+                           ((None, None, 12, 0), 'asked no publish'),
+                           (((18, 'itself'), None, 12, 0), 'asked no publish'),
+                           (((18, 'itself'), 'refused rewound', 12, 0), "answered 'refused rewound'"),
+                           (((12, 'itself'), 'accepted', 12, 0), 'not above the rewind mark 12'),
+                           (((11, 'itself'), 'accepted', 12, 0), 'not above the rewind mark 12'),
+                           (((18, 'itself'), 'accepted', 12, 1), '1 asks')]:
+            bad = ac.judge_first_ask(*args)
+            self.assertEqual(len(bad), 1, (args, bad))
+            self.assertIn(what, bad[0], args)
+
+    def test_runrewind_first_ask_not_accepted(self):
+        # A daemon of protocol 2 (no mark), a first ask refused, a first
+        # ask from a count at the mark, a later ask refused rewound.
+        for change, tail in [({'rewind-top.txt': CUTS_TOP + '\n', 'rewind-cuts.txt': CUTS_AFTER + '\n'}, None),
+                             ({}, REFUSED_TAIL),
+                             ({'rewind-cuts.txt': CUTS_AFTER + ' rewound=18\n'}, None),
+                             ({}, REWIND_TAIL[:-1] + [('ask', 'r2', 121, 19, 'refused rewound'),
+                                                      ('ask', 'r2', 121, 19, 'accepted')])]:
+            rc, lines = self.judged(self.case(tail=tail, **change))
+            self.assertEqual(lines['pin_R-rewind_first_ask_accepted'][0], 'FAILED', (change, tail, lines))
+            self.assertEqual(rc, 1, (change, tail, lines))
 
     def test_runrewind_fails(self):
         for change, key in [
@@ -1697,7 +1723,7 @@ class Rewind(unittest.TestCase):
             rc, lines = self.judged(self.case(**change))
             self.assertEqual(lines['premise_R-rewind_rewound'][0], 'ERROR', (change, lines))
             self.assertNotIn('pin_R-rewind_synced_past', lines)
-            self.assertNotIn('obs_R-rewind_mark', lines)
+            self.assertNotIn('pin_R-rewind_first_ask_accepted', lines)
             self.assertEqual(rc, 2, (change, lines))
         rc, lines = self.judged(self.case(**{'rewind-cuts.txt': 'refused gone x\n'}))
         self.assertEqual(rc, 2, lines)
