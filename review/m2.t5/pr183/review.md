@@ -162,9 +162,11 @@ at once whatever the keep; destroy with no look) each fail; `g.py`,
 
 ## Plants in the new clauses
 
-`plants.py`, `plants.out`: 42 plants in copies of tests/ (and the agent's
-source, which test_agent_check.py reads), each base passing. 40 caught by
-the test aimed at them; 2 survive (N3, N4).
+`plants.py`, `plants.out`: 39 plants in copies of tests/ (and the agent's
+source, which test_agent_check.py reads), the four suites passing
+unplanted. 36 caught by the test aimed at them. 3 survive: N3, N4, and
+the recorder's `*[!0-9]*` arm for g0 (only the empty GUID is tested;
+premise_K_others' digit check backs it in the check).
 
 ## Gates run
 
