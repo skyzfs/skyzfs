@@ -1450,14 +1450,14 @@ is "W: a run that ended before the failure" "$(fw 1)" \
     "freeze;frun publish --trace-points x;wait_point asked after 120;astamp publish 12;verdict publish_waiting;afinish publish 1;"
 
 # The retention course (aretain).
-for f in rt_datasets rt_snaps rt_status rt_first rt_rounds rcase rt_after ret_keep ret_stuck ret_retkill ret_backlog ret_aold ret_aperson rec_aretain; do
+for f in rt_datasets rt_snaps rt_status rt_first rt_rounds rcase rt_after ret_keep ret_stuck ret_retkill ret_backlog ret_storedown ret_aold ret_aperson rec_aretain; do
     is "$f is in the script" "$([ -n "$(fn "$f")" ] && echo yes)" yes
 done
 is "aretain: the children, then its cases in order" "$(
     agent_begin() { printf 'begin|'; }; agent_end() { printf 'end|'; }; rt_datasets() { printf 'children|'; }
     rcase() { printf '%s|' "$*"; }
     eval "$(fn rec_aretain)"; rec_aretain)" \
-    "begin|children|K keep|S stuck|X-retire retkill retire:after:1|X-retain retkill retain:before:1|X-destroy retkill destroy-member:after:1|B backlog|A-old aold|A-nothing aperson intent:after:1|A-members aperson taken:after:1|end|"
+    "begin|children|K keep|S stuck|X-retire retkill retire:after:1|X-retain retkill retain:before:1|X-destroy retkill destroy-member:after:1|B backlog|Z storedown|A-old aold|A-nothing aperson intent:after:1|A-members aperson taken:after:1|end|"
 # rcase: its own directory, the status before, the scenario with the
 # trace and the kill, recover, then rt_after; CDIR emptied.
 rcases() { # KILL
@@ -1554,6 +1554,9 @@ is "S: no round 4 is a verdict, the hold left to rt_after" "$(rtscen stuck 0/1 s
     "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;rt_rounds publish;verdict rounds; hold=skzcut/c1@s1"
 is "X: killed, the snapshots, run2 two rounds" "$(rtscen retkill 0/0 "" --trace-points x --kill-at retire:after:1)" \
     "abg publish run --every-s 10 --keep 1 --trace-points x --kill-at retire:after:1;await_agent publish 120;snaps killed-snaps;abg run2 run --every-s 10 --keep 1;rrtt run2 2; hold="
+is "Z: keep 60 four rounds, the store frozen, keep 1 three rounds, the store thawed, keep 1 three rounds" \
+    "$(rtscen storedown 0/0 "" --trace-points x)" \
+    "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 4;freeze;abg run2 run --every-s 10 --keep 1;rrtt run2 3;thaw;abg run run --every-s 10 --keep 1;rrtt run 3; hold="
 is "B: keep 60 ten rounds, then keep 1 three" "$(rtscen backlog 0/0 "" --trace-points x)" \
     "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 10;abg run2 run --every-s 10 --keep 1;rrtt run2 3; hold="
 is "A-old: frozen, too old at 8 s, the thaw after round 1, the dump after the give-up, four rounds" "$(rtscen aold 0/0 "" --trace-points x)" \

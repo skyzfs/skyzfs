@@ -119,6 +119,24 @@ B (--keep 60, ten rounds; then run2 --keep 1):
   where no not-retired report came (premise_B_backlog otherwise).
 - obs_B_rounds: run2's retired count and took_ms by round.
 
+Z (#182: --keep 60, four rounds; the store frozen, run2 --keep 1, three
+rounds; the store thawed, run --keep 1, three rounds). The retire lines
+"while the store was down" are those of the request log between the
+marks freeze-Z and thaw-Z (marks.tsv, the log's clock):
+- premise_Z_down: the first run published 4 names or more (3 marked in
+  run2), both marks are there, run2 printed 2 round lines or more, and
+  a retire while the store was down was refused `stopped` or `store`
+  (REFUSING): else the case shows nothing of #182.
+- obs_Z_down: those lines' count and answers.
+- pin_Z_one_a_round: no more of them than run2's rounds: a retire
+  refused `stopped` or `store` ends the round's retires (#182; before
+  it, each name marked was asked in each round).
+- pin_Z_none_while_down: none of them was answered retired or gone, and
+  run2 said no name retired.
+- pin_Z_retired_after: across the case, the names published past the
+  newest are said retired once each, in order (due_retired with
+  --keep 1): the last run retires what the store's fault held up.
+
 A-old (store frozen; --age-max-s 8 --abandoned-keep-s 5):
 - premise_A-old_given_up: the first `abandoned` line is `abandoned t1
   too-old`, t1 the name round 1 began (the give-up comes in the round
@@ -150,6 +168,7 @@ rig_error_in_the_course for DIR/rig-error.tsv, pin_ID_PIN for each
 verdict the recorder wrote, premise_ID_rig for a case's rig-error.txt
 (that case not judged).
 """
+import collections
 import os
 import re
 import sys
@@ -169,7 +188,7 @@ STEPS_MAX = 8
 # The children the course makes under the pool's root before its cases.
 CHILDREN = ('c1', 'c1/g', 'c2')
 # The cases in the order the recorder runs them, and their kill points.
-CASES = ('K', 'S', 'X-retire', 'X-retain', 'X-destroy', 'B', 'A-old', 'A-nothing', 'A-members')
+CASES = ('K', 'S', 'X-retire', 'X-retain', 'X-destroy', 'B', 'Z', 'A-old', 'A-nothing', 'A-members')
 KILLS = {'X-retire': 'retire:after:1', 'X-retain': 'retain:before:1', 'X-destroy': 'destroy-member:after:1',
          'A-nothing': 'intent:after:1', 'A-members': 'taken:after:1'}
 # X: t1's retire lines in the request log, in order, and how often the
@@ -278,6 +297,14 @@ def retire_lines_of(instances, names):
     """The request log's retire lines of `names`, in order -> [(T, the
     answer, fields)]."""
     return [r for inst in publish_check.retire_lines(instances) for r in inst if r[0] in names]
+
+
+def retire_times_of(instances, names):
+    """The same lines with their times -> [(ns, (T, the answer, fields))],
+    on the clock of marks.tsv."""
+    return [(ln['ns'], r) for inst in instances for ln in inst['lines']
+            if ln['event'] == 'publish' and ln['op'] == 'retire'
+            for r in [publish_check.retire_line(ln['result'])] if r[0] in names]
 
 
 def judge_gone(names, snaps, rows, dump, allowed=()):
@@ -438,6 +465,7 @@ def read_case(c, instances):
     k['before'] = read_status(c.text('status-before.txt'))
     k['after'] = read_status(c.text('status-after.txt'))
     k['retires'] = retire_lines_of(instances, set(k['names']))
+    k['retire_times'] = retire_times_of(instances, set(k['names']))
     k['holds'] = [ln.split('\t') for ln in c.text('holds.txt', need=False).splitlines() if ln]
     k['recovered'] = c.text('recovered.txt', need=False)
     k['reports'] = [r for lb in runs for r in reports(k['err'][lb])]
@@ -644,6 +672,44 @@ def judge_b(c, k, j):
     j.holds('pin_B_steps', bad, 'server', f'at most {STEPS_MAX} a round; round 1 of run2 said {due}')
 
 
+# The answers that end a round's retires since #182: the uploader steps
+# no more, or object storage did not take the retire.
+REFUSING = ('refused stopped', 'refused store')
+
+
+def judge_z(c, k, j):
+    n1 = published_names(k['out'].get('publish', []))
+    run2 = k['out'].get('run2', [])
+    rounds2 = len(named(run2, 'round'))
+    fz, tz = k['marks'].get('freeze-Z'), k['marks'].get('thaw-Z')
+    down = [(t, a) for ns, (t, a, _) in k['retire_times'] if fz is not None and tz is not None and fz <= ns <= tz]
+    answers = ', '.join(f'{a} {n}' for a, n in sorted(collections.Counter(a for _, a in down).items())) or 'none'
+    pbad = [] if len(n1) >= 4 else [f'{len(n1)} names published by the first run, not 4']
+    if fz is None or tz is None:
+        pbad.append(f'marks freeze-Z and thaw-Z: {fz}, {tz}')
+    if rounds2 < 2:
+        pbad.append(f'run2 printed {rounds2} round lines, not 2 or more')
+    if not pbad and not any(a in REFUSING for _, a in down):
+        pbad.append(f'no retire while the store was down was refused stopped or store (answers: {answers}): '
+                    "the case shows nothing of a round's retires ended")
+    if not j.premise('premise_Z_down', pbad, f'{len(n1) - 1} names marked while the store was down, over '
+                     f'{rounds2} rounds of run2; retires refused stopped or store'):
+        return
+    j.info('obs_Z_down', 'server', f'{len(down)} retire lines while the store was down, over {rounds2} rounds: '
+           f'{answers}')
+    judge_common('Z', k, j)
+    j.holds('pin_Z_one_a_round', [] if len(down) <= rounds2 else
+            [f'{len(down)} retires asked while the store was down, over {rounds2} rounds of run2: a retire refused '
+             f'stopped or store did not end the round\'s retires'], 'server',
+            f'{len(down)} retires asked over {rounds2} rounds while the store was down, at most one a round')
+    bad = [f'{t} answered {a} while the store was down' for t, a in down if a in ('retired', 'gone')]
+    bad += [f"run2 said {ln['name']} retired" for ln in named(run2, 'retired')]
+    j.holds('pin_Z_none_while_down', bad, 'server', 'no retire landed and none was said while the store was down')
+    want = due_retired(k['lines'], 1)
+    j.holds('pin_Z_retired_after', judge_retired_once(k['lines'], want), 'server',
+            f'{len(want)} names retired once each, in order, after the store was back')
+
+
 def judge_a_old(c, k, j):
     out = k['out'].get('publish', [])
     ab = named(out, 'abandoned')
@@ -744,7 +810,7 @@ def judge_young(c, k, j, t, g):
 
 
 JUDGES = {'K': judge_k, 'S': judge_s, 'X-retire': judge_x, 'X-retain': judge_x, 'X-destroy': judge_x,
-          'B': judge_b, 'A-old': judge_a_old, 'A-nothing': judge_a_person, 'A-members': judge_a_person}
+          'B': judge_b, 'Z': judge_z, 'A-old': judge_a_old, 'A-nothing': judge_a_person, 'A-members': judge_a_person}
 
 
 class Judge(agent_fail_check.Judge):
@@ -782,6 +848,7 @@ def judge_course(rdir, log, j):
         j.put('rig_error_in_the_course', 'ERROR', 'rig', f'in case {c}: {m}; the cases before it are judged')
     with open(log, errors='replace') as f:
         instances = cut_daemon_check.parse_log(f.read())
+    marks = {m: ns for ns, m in cut_daemon_check.read_marks(text_of('marks.tsv', need=False))}
     done = {ln.split('\t')[0] for ln in text_of('cases.tsv').splitlines() if ln}
     for cid in CASES:
         c = Case(rdir, cid)
@@ -796,6 +863,7 @@ def judge_course(rdir, log, j):
             j.put(f'case_{cid}', 'INFO', 'rig', 'not ended (no line in cases.tsv): judged from what it left')
         try:
             k = read_case(c, instances)
+            k['marks'] = marks
             JUDGES[cid](c, k, j)
         except RigError as e:
             j.premise(f'premise_{cid}_files', [str(e)], '')

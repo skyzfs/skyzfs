@@ -19,6 +19,8 @@ POOL = rc.POOL
 PID = 4242
 KILLED = 'skyzfs-agent: test hook --kill-at: killed at {} {} ({})'
 CUT = 'killed here'
+# In a case's 'retires': a mark of the rig at that point of the log.
+MARK = 'mark'
 STUCK_SAID = ('skyzfs-agent: report s1 not-retired: tried again at the next round: zfs destroy skzcut/c1@s1: '
               'cannot destroy snapshot skzcut/c1@s1: dataset is busy')
 
@@ -119,6 +121,17 @@ def model():
                           [('retired', bs[10]), ('snap', bs[12])]]},
         'kept': bs[11:], 'retired': bs[:11], 'retires': [(t, 'retired') for t in bs[:11]],
     }
+    # Z: four names at --keep 60; the store down for run2's three rounds,
+    # each asking w1 once, refused store; then run retires w1 to w4.
+    m['Z'] = {
+        'runs': {'publish': [[('snap', 'w1')], [('snap', 'w2')], [('snap', 'w3')], [('snap', 'w4')]],
+                 'run2': [[], [], []],
+                 'run': [[('retired', 'w1'), ('retired', 'w2'), ('retired', 'w3')], [('snap', 'w5')],
+                         [('retired', 'w4'), ('snap', 'w6')]]},
+        'kept': ['w5', 'w6'], 'retired': ['w1', 'w2', 'w3', 'w4'],
+        'retires': [(MARK, 'freeze-Z')] + [('w1', 'refused store')] * 3 + [(MARK, 'thaw-Z')]
+        + [(t, 'retired') for t in ('w1', 'w2', 'w3', 'w4')],
+    }
     m['A-old'] = {
         'runs': {'publish': [[('begun', 'a1')], [('abandoned', 'a1', 'too-old'), ('snap', 'a2')],
                              [('retired', 'a1'), ('snap', 'a3')], [('snap', 'a4')]]},
@@ -162,6 +175,7 @@ def trace_text(points, ns=1000):
 def write(d, m, log_extra=(), watch='1\tok head 3\n'):
     """The course's files in D from the model M."""
     log = [f'1000\t{PID}\tstart\t0\t-\t-\t-\t64']
+    marks = []
     ns = 1000
     cases = []
     for cid in rc.CASES:
@@ -199,8 +213,12 @@ def write(d, m, log_extra=(), watch='1\tok head 3\n'):
         counts = {k: 0 for k in rc.STATUS_KEYS}
         for r in c['retires']:
             t, a = r[:2]
-            counts[rc.ANSWER_KEY[a]] += 1
             ns += 10
+            if t == MARK:
+                marks.append(f'{ns}\t{a}')
+                continue
+            if a in rc.ANSWER_KEY:
+                counts[rc.ANSWER_KEY[a]] += 1
             log.append(f'{ns}\t{PID}\tpublish\t-\tretire\t-\t-\t{t} {a} commit={r[2] if len(r) > 2 else commit_of(t)}')
         base = {'publish_retired': 7, 'publish_retire_gone': 2, 'publish_retire_other': 0}
         files.setdefault('status-before.txt', 'version 20\n' + ''.join(f'{k} {v}\n' for k, v in base.items()))
@@ -218,6 +236,8 @@ def write(d, m, log_extra=(), watch='1\tok head 3\n'):
         f.write(''.join(ln + '\n' for ln in log))
     with open(os.path.join(d, 'cases.tsv'), 'w') as f:
         f.write(''.join(ln + '\n' for ln in cases))
+    with open(os.path.join(d, 'marks.tsv'), 'w') as f:
+        f.write(''.join(ln + '\n' for ln in marks))
     with open(os.path.join(d, 'watch.log'), 'w') as f:
         f.write(watch)
 
@@ -249,7 +269,8 @@ class Whole(unittest.TestCase):
                     'pin_X-destroy_first_member', 'pin_B_kept_60', 'pin_B_retired', 'pin_B_steps', 'obs_B_rounds',
                     'pin_A-old_left', 'pin_A-old_retired', 'pin_A-nothing_left', 'pin_A-nothing_dropped',
                     'pin_A-members_left', 'pin_A-members_retired', 'pin_A-members_kept_young',
-                    'pin_A-members_looked_first', 'pin_watcher_reads'):
+                    'pin_A-members_looked_first', 'pin_Z_one_a_round', 'pin_Z_none_while_down', 'pin_Z_retired_after',
+                    'obs_Z_down', 'pin_watcher_reads'):
             self.assertIn(key, v)
         for cid in rc.CASES:
             for p in ('record_reads', 'retired_gone', 'kept', 'holds', 'status'):
@@ -893,6 +914,87 @@ class Young(unittest.TestCase):
         self.assertNotIn('no longer has', d['pin_A-members_kept_young'])
 
 
+class StoreDown(unittest.TestCase):
+    @staticmethod
+    def down(answers):
+        def ch(m):
+            m['Z']['retires'] = ([(MARK, 'freeze-Z')] + answers + [(MARK, 'thaw-Z')]
+                                 + [(t, 'retired') for t in ('w1', 'w2', 'w3', 'w4')])
+        return ch
+
+    def test_every_marked_name_asked_each_round(self):
+        # The agent before #182: each refused retire cost one step, and
+        # the round went on to the next name.
+        v, d = fails(self, self.down([(t, 'refused store') for _ in range(3) for t in ('w1', 'w2', 'w3')]),
+                     'pin_Z_one_a_round')
+        self.assertIn('9 retires asked while the store was down, over 3 rounds of run2', d['pin_Z_one_a_round'])
+
+    def test_one_round_asks_two(self):
+        fails(self, self.down([('w1', 'refused store'), ('w2', 'refused store')] + [('w1', 'refused store')] * 2),
+              'pin_Z_one_a_round')
+
+    def test_refused_stopped(self):
+        st, v, d = run(self.down([('w1', 'refused stopped')] * 3))
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+        self.assertIn('refused stopped 3', d['obs_Z_down'])
+
+    def test_rounds_that_ask_nothing(self):
+        st, v, d = run(self.down([('w1', 'refused store')]))
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+
+    def test_lines_after_the_thaw_are_not_counted(self):
+        def ch(m):
+            m['Z']['retires'][5:5] = [('w1', 'refused store')] * 3
+        st, v, d = run(ch)
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+
+    def test_no_refusal_while_down(self):
+        for answers in ([], [('w1', 'refused asked')] * 3):
+            with self.subTest(answers=answers):
+                _, d = fails(self, self.down(answers), 'premise_Z_down', 'ERROR', 2)
+                self.assertIn('no retire while the store was down was refused stopped or store', d['premise_Z_down'])
+
+    def test_no_marks(self):
+        for drop in ('freeze-Z', 'thaw-Z'):
+            with self.subTest(drop=drop):
+                def ch(m):
+                    m['Z']['retires'] = [r for r in m['Z']['retires'] if r != (MARK, drop)]
+                fails(self, ch, 'premise_Z_down', 'ERROR', 2)
+
+    def test_marks_the_wrong_way(self):
+        def ch(m):
+            r = m['Z']['retires']
+            r[0], r[4] = (MARK, 'thaw-Z'), (MARK, 'freeze-Z')
+        fails(self, ch, 'premise_Z_down', 'ERROR', 2)
+
+    def test_too_few_names_or_rounds(self):
+        def ch(m):
+            m['Z']['runs']['publish'] = m['Z']['runs']['publish'][:3]
+        fails(self, ch, 'premise_Z_down', 'ERROR', 2)
+
+        def ch1(m):
+            m['Z']['runs']['run2'] = [[]]
+            m['Z']['retires'][1:4] = [('w1', 'refused store')]
+        fails(self, ch1, 'premise_Z_down', 'ERROR', 2)
+
+    def test_a_retire_landed_while_down(self):
+        def ch(m):
+            m['Z']['retires'][3] = ('w1', 'gone')
+        v, d = fails(self, ch, 'pin_Z_none_while_down')
+        self.assertIn('w1 answered gone while the store was down', d['pin_Z_none_while_down'])
+
+    def test_run2_said_retired(self):
+        def ch(m):
+            m['Z']['runs']['run2'][1] = [('retired', 'w9')]
+        v, d = fails(self, ch, 'pin_Z_none_while_down')
+        self.assertIn('run2 said w9 retired', d['pin_Z_none_while_down'])
+
+    def test_not_retired_after(self):
+        def ch(m):
+            m['Z']['runs']['run'][2] = [('snap', 'w6')]
+        fails(self, ch, 'pin_Z_retired_after')
+
+
 class Kill(unittest.TestCase):
     def test_not_killed(self):
         def ch(m):
@@ -1178,11 +1280,13 @@ class Reading(unittest.TestCase):
 
     def test_the_tables(self):
         self.assertEqual(rc.STEPS_MAX, 8)
-        self.assertEqual(rc.CASES, ('K', 'S', 'X-retire', 'X-retain', 'X-destroy', 'B', 'A-old', 'A-nothing',
+        self.assertEqual(rc.CASES, ('K', 'S', 'X-retire', 'X-retain', 'X-destroy', 'B', 'Z', 'A-old', 'A-nothing',
                                     'A-members'))
+        self.assertEqual(rc.REFUSING, ('refused stopped', 'refused store'))
         self.assertEqual(rc.X_WANT, {'X-retire': (['retired', 'gone'], 0, 1), 'X-retain': (['retired'], 1, 1),
                                      'X-destroy': (['retired'], 0, 1)})
-        src = open(os.path.join(HERE, 'agent-record.sh')).read()
+        with open(os.path.join(HERE, 'agent-record.sh')) as f:
+            src = f.read()
         for cid in rc.CASES:
             self.assertIn(f'rcase {cid} ', src)
         for cid, kill in rc.KILLS.items():

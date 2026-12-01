@@ -1389,6 +1389,10 @@ rec_afail() {
 # - B (backlog): `run --keep 60`, ten rounds, SIGTERM; then run2 `--keep
 #   1`, three rounds: nine names or more to retire at once, at most
 #   eight a round.
+# - Z (storedown, #182): `run --keep 60`, four rounds; the store frozen
+#   (freeze; marks freeze-Z and thaw-Z), run2 `--keep 1`, three rounds,
+#   with three names marked and every retire refused; the store thawed,
+#   then run `--keep 1`, three rounds.
 # - A-old (aold): the store frozen; `run --age-max-s 8
 #   --abandoned-keep-s 5`: the store thaws after round 1, round 1's
 #   publish is given up as too old in the round after (given-up.* dumped
@@ -1522,6 +1526,21 @@ ret_retkill() {
     run_rounds_then_term run2 2
 }
 # B: ten names kept, then --keep 1.
+# Z: the retires of a round while object storage is down (#182): four
+# names published with --keep 60, then the store frozen (freeze-Z) and
+# `run --keep 1` (run2) for three rounds, three names marked and each
+# retire refused; then the store thawed (thaw-Z) and `run --keep 1`
+# (run) for three rounds, which retires them.
+ret_storedown() {
+    abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
+    run_rounds_then_term publish 4
+    freeze
+    abg run2 run --every-s "$RUN_EVERY" --keep 1
+    run_rounds_then_term run2 3
+    thaw
+    abg run run --every-s "$RUN_EVERY" --keep 1
+    run_rounds_then_term run 3
+}
 ret_backlog() {
     abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
     run_rounds_then_term publish 10
@@ -1575,6 +1594,7 @@ rec_aretain() {
     rcase X-retain retkill retain:before:1
     rcase X-destroy retkill destroy-member:after:1
     rcase B backlog
+    rcase Z storedown
     rcase A-old aold
     rcase A-nothing aperson intent:after:1
     rcase A-members aperson taken:after:1
