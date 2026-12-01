@@ -636,6 +636,9 @@ where:
   N    the names published that run keeps, from 1 to 1000 (60 by
        default); a round retires before it settles its own publish,
        so N+1 are kept between rounds
+  T    a name published (recover, forget); forget destroys nothing and
+       touches no ref: before it, a person settles T, and either
+       keeps snap/T and destroys the local @T snapshots, or deletes snap/T
 test hooks (a build with the feature test-hooks):
   --kill-at EFFECT:before|after[:N]  --trace-points FILE
   --assist-after-s S  --age-max-s S

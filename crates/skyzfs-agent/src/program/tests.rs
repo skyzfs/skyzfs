@@ -197,6 +197,18 @@ fn run_is_parsed_with_its_options() {
 }
 
 #[test]
+fn the_usage_says_forget_destroys_nothing() {
+    // `forget` changes the record alone; the usage says so, and that a
+    // person settles snap/T and the local snapshots before it (the
+    // lead's ruling on the readings of #184).
+    assert!(USAGE.contains("forget destroys nothing"), "{USAGE}");
+    assert!(
+        USAGE.contains("keeps snap/T and destroys the local @T snapshots, or deletes snap/T"),
+        "{USAGE}"
+    );
+}
+
+#[test]
 fn a_command_line_the_program_does_not_take_is_a_usage_error() {
     let rows = [
         ("", "no command"),
