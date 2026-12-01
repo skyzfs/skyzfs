@@ -306,3 +306,82 @@ fn the_agent_traces_a_point_then_dies_of_sigkill_there() {
         "{traced:?}"
     );
 }
+
+/// `forget` through the binary (G3 of #184's review, its scratch test):
+/// the line on standard output, a refusal on standard error, 8 while
+/// another agent holds the directory. Mutants: the streams swapped,
+/// another command run.
+#[test]
+fn forget_through_the_binary() {
+    use skyzfs_agent::record::{Member, Published, Record, Retire, Store};
+    let top = tempfile::tempdir().expect("tmp");
+    let dir = top.path().join("agent");
+    let name = "skz-20261125T005300Z";
+    let record = Record {
+        published: vec![Published {
+            name: name.into(),
+            commit: [0xc1; 32],
+            group: 30,
+            members: vec![Member {
+                name: "tank".into(),
+                snapshot_guid: 1,
+            }],
+            at_ms: 1,
+            retire: Some(Retire::Other),
+        }],
+        ..Record::new([0x0f; 16])
+    };
+    Store::open(&dir)
+        .expect("opened")
+        .save(&record)
+        .expect("saved");
+    let d = dir.display().to_string();
+    let args = ["forget", "--name", name, "--dir", &d];
+    {
+        // The store saved just above was let go, and a forked child can
+        // hold a copy of its lock for a moment (T1 of #184's review): a
+        // bounded number of tries to take it.
+        let mut held = Store::open(&dir);
+        for _ in 0..100 {
+            if !matches!(held, Err(skyzfs_agent::record::OpenError::Held(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            held = Store::open(&dir);
+        }
+        let _held = held.expect("held");
+        let out = agent(&args, None);
+        assert_eq!(out.status.code(), Some(8), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "");
+    }
+    // A child that another test forks holds a copy of the lock's file
+    // until it execs, so the directory let go just above can read as
+    // held for a moment (T1 of #184's review): a bounded number of
+    // tries while it does.
+    let forget = || {
+        let mut out = agent(&args, None);
+        for _ in 0..100 {
+            if out.status.code() != Some(8) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            out = agent(&args, None);
+        }
+        out
+    };
+    let out = forget();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "forgotten {name} (stopped other; commit={}; {})\n",
+            "c1".repeat(32),
+            skyzfs_agent::program::FORGOTTEN_BY_A_PERSON
+        )
+    );
+    assert_eq!(text(&out.stderr), "");
+    let out = forget();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "");
+    assert!(text(&out.stderr).contains("not in the record"));
+}

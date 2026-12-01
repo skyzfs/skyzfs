@@ -81,6 +81,13 @@ fn each_command_is_parsed_with_its_options() {
         parse(&args("record --dir /d"), false),
         Ok(Command::Record { dir: "/d".into() })
     );
+    assert_eq!(
+        parse(&args("forget --name skz-t --dir /d"), false),
+        Ok(Command::Forget {
+            dir: "/d".into(),
+            name: "skz-t".into()
+        })
+    );
     for help in ["--help", "-h", "help"] {
         assert_eq!(parse(&args(help), false), Ok(Command::Help));
     }
@@ -190,6 +197,25 @@ fn run_is_parsed_with_its_options() {
 }
 
 #[test]
+fn the_usage_says_forget_destroys_nothing() {
+    // `forget` changes the record alone; the usage says so, and that a
+    // person destroys the local snapshots before it whether snap/T is
+    // kept or deleted (the lead's rulings on #184's readings and its
+    // review's L1). Its command line and its exit line are there (G5).
+    assert!(USAGE.contains("forget destroys nothing"), "{USAGE}");
+    assert!(USAGE.contains("keeps snap/T or deletes it"), "{USAGE}");
+    assert!(
+        USAGE.contains("either way destroys pool@T and every member's @T"),
+        "{USAGE}"
+    );
+    assert!(
+        USAGE.contains("skyzfs-agent forget  --name T --dir DIR\n"),
+        "{USAGE}"
+    );
+    assert!(USAGE.contains("forget: 0 forgotten, 1 not"), "{USAGE}");
+}
+
+#[test]
 fn a_command_line_the_program_does_not_take_is_a_usage_error() {
     let rows = [
         ("", "no command"),
@@ -212,6 +238,16 @@ fn a_command_line_the_program_does_not_take_is_a_usage_error() {
         (
             "record --dir /d --pool tank",
             "record takes no option --pool",
+        ),
+        ("forget --dir /d", "--name is needed"),
+        ("forget --name t", "--dir is needed"),
+        (
+            "forget --name t --dir /d --pool tank",
+            "forget takes no option --pool",
+        ),
+        (
+            "forget --name t --dir /d --give-up",
+            "forget takes no option --give-up",
         ),
     ];
     for (line, want) in rows {
@@ -4112,5 +4148,299 @@ mod retention_in_rounds {
         let first = rounds(&out2);
         assert!(!first.is_empty(), "{out2}{err2}");
         assert_ne!(field(first[0], "begun"), "-", "{out2}{err2}");
+    }
+}
+
+/// `skyzfs-agent forget --name T --dir DIR` (the lead's ruling on
+/// decision 3 of #179's review): one-shot, on the record alone.
+mod forget {
+    use std::path::Path;
+
+    use super::*;
+    use crate::record::{Retire, Store};
+
+    const OTHER: &str = "skz-20261125T005300Z";
+
+    fn published(name: &str, retire: Option<Retire>) -> Published {
+        Published {
+            name: name.into(),
+            commit: [0xc1; 32],
+            group: 30,
+            members: vec![member("tank", 1), member("tank/db", 2)],
+            at_ms: 1_700_000_100_000,
+            retire,
+        }
+    }
+
+    /// A record with a name kept, one being retired and one stopped
+    /// `other`.
+    fn record() -> Record {
+        Record {
+            published: vec![
+                published("skz-20261125T005000Z", None),
+                published("skz-20261125T005100Z", Some(Retire::Ref)),
+                published(OTHER, Some(Retire::Other)),
+            ],
+            ..Record::new(VOLUME)
+        }
+    }
+
+    /// `forget` on `dir`, once: its exit code, standard output and
+    /// standard error.
+    fn forgotten_once(dir: &Path, name: &str) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = super::forget(dir, name, &mut out, &mut err);
+        let text = |b: Vec<u8>| String::from_utf8(b).expect("text");
+        (code, text(out), text(err))
+    }
+
+    /// `forget` on `dir` where no agent holds it. A child that another
+    /// test's thread forks holds a copy of the lock's file until it
+    /// execs, so a directory let go just before can read as held for a
+    /// moment (T1 of #184's review): a bounded number of tries, a
+    /// little apart, while it reads held.
+    fn forgotten(dir: &Path, name: &str) -> (i32, String, String) {
+        let mut got = forgotten_once(dir, name);
+        for _ in 0..100 {
+            if got.0 != exit::HELD {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            got = forgotten_once(dir, name);
+        }
+        got
+    }
+
+    /// The store of `dir`, let go just before: a bounded number of tries
+    /// while a forked child may hold a copy of its lock (T1 of #184's
+    /// review).
+    fn opened(dir: &Path) -> Store {
+        let mut got = Store::open(dir);
+        for _ in 0..100 {
+            if !matches!(got, Err(crate::record::OpenError::Held(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            got = Store::open(dir);
+        }
+        got.expect("opened")
+    }
+
+    /// The record in `dir`, read without its lock (T1 of #184's
+    /// review: an open just after `forget` let go could read as held).
+    fn peeked(dir: &Path) -> Loaded {
+        crate::record::peek(dir).expect("read")
+    }
+
+    /// The line `forget` prints for `name`, published with `commit`.
+    fn line(name: &str, commit: &[u8; 32]) -> String {
+        format!(
+            "forgotten {name} (stopped other; commit={}; {FORGOTTEN_BY_A_PERSON})\n",
+            hex(commit)
+        )
+    }
+
+    /// A directory with `record` saved in it, its lock let go.
+    fn saved(record: &Record) -> (tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().expect("a directory");
+        let dir = root.path().join("vol");
+        Store::open(&dir)
+            .expect("opened")
+            .save(record)
+            .expect("saved");
+        (root, dir)
+    }
+
+    fn bytes(dir: &Path) -> Vec<u8> {
+        std::fs::read(dir.join("record")).expect("the record")
+    }
+
+    /// The name stopped `other` leaves the record, and nothing else of
+    /// it changes; the line says so. Mutants: the record not saved,
+    /// another name dropped, nothing printed, a code other than 0.
+    #[test]
+    fn a_name_stopped_other_leaves_the_record() {
+        let (_root, dir) = saved(&record());
+        let (code, out, err) = forgotten(&dir, OTHER);
+        assert_eq!(code, exit::PUBLISHED, "{err}");
+        assert_eq!(out, line(OTHER, &[0xc1; 32]));
+        assert_eq!(err, "");
+        let mut want = record();
+        want.published.retain(|p| p.name != OTHER);
+        assert_eq!(peeked(&dir), Loaded::Present(want));
+        // Again: it is not there any more.
+        let before = bytes(&dir);
+        let (code, out, err) = forgotten(&dir, OTHER);
+        assert_eq!((code, out.as_str()), (exit::ERROR, ""));
+        assert!(err.contains("not in the record"), "{err}");
+        assert_eq!(bytes(&dir), before);
+    }
+
+    /// A name that is not stopped `other` is refused with where it is,
+    /// and the record's bytes stay as they were. Mutant: a name kept or
+    /// being retired forgotten, or a refusal that exits 0.
+    #[test]
+    fn a_name_not_stopped_other_is_refused() {
+        let (_root, dir) = saved(&record());
+        let before = bytes(&dir);
+        for (name, words) in [
+            ("skz-20261125T005000Z", "kept"),
+            ("skz-20261125T005100Z", "being retired"),
+            ("skz-20261125T999999Z", "not in the record"),
+        ] {
+            let (code, out, err) = forgotten(&dir, name);
+            assert_eq!((code, out.as_str()), (exit::ERROR, ""), "{name}");
+            assert!(
+                err.starts_with(&format!("skyzfs-agent: forget {name}: ")),
+                "{err}"
+            );
+            assert!(err.contains(words), "{name}: {err}");
+            assert!(err.contains("stopped `other`"), "{name}: {err}");
+            assert_eq!(bytes(&dir), before, "{name}");
+        }
+    }
+
+    /// While another agent (`run`) holds the directory, `forget` exits 8
+    /// and changes nothing. Mutant: the lock not taken.
+    #[test]
+    fn a_directory_held_by_another_agent_is_not_touched() {
+        let (_root, dir) = saved(&record());
+        let before = bytes(&dir);
+        let held = opened(&dir);
+        let (code, out, err) = forgotten_once(&dir, OTHER);
+        assert_eq!((code, out.as_str()), (exit::HELD, ""));
+        assert!(err.contains("another agent holds"), "{err}");
+        assert_eq!(bytes(&dir), before);
+        drop(held);
+        assert_eq!(forgotten(&dir, OTHER).0, exit::PUBLISHED);
+    }
+
+    /// A record that is corrupt is left for a person (6); a directory
+    /// with no record, a path that is no directory, or none, is an
+    /// error (1), and no record is made there (the lock's file is, as
+    /// by any agent that opens the directory; N1 of #184's review).
+    /// Mutants: a missing
+    /// directory made, a corrupt record written over, absent taken as
+    /// forgotten.
+    #[test]
+    fn no_record_or_a_corrupt_one_is_not_forgotten_from() {
+        let root = tempfile::tempdir().expect("a directory");
+        let missing = root.path().join("missing");
+        let (code, _, err) = forgotten(&missing, OTHER);
+        assert_eq!(code, exit::ERROR, "{err}");
+        assert!(!missing.exists());
+
+        let file = root.path().join("file");
+        std::fs::write(&file, b"x").expect("written");
+        let (code, _, err) = forgotten(&file, OTHER);
+        assert_eq!(code, exit::ERROR, "{err}");
+        assert!(err.contains("not a directory"), "{err}");
+
+        let empty = root.path().join("empty");
+        std::fs::create_dir(&empty).expect("made");
+        let (code, out, err) = forgotten(&empty, OTHER);
+        assert_eq!((code, out.as_str()), (exit::ERROR, ""));
+        assert!(err.contains("no record"), "{err}");
+        assert!(!empty.join("record").exists());
+
+        let (_root, dir) = saved(&record());
+        let mut corrupt = bytes(&dir);
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        std::fs::write(dir.join("record"), &corrupt).expect("written");
+        let (code, out, err) = forgotten(&dir, OTHER);
+        assert_eq!((code, out.as_str()), (exit::RECORD, ""));
+        assert!(err.contains("corrupt"), "{err}");
+        assert_eq!(bytes(&dir), corrupt);
+    }
+
+    /// Two names stopped `other` and one being retired: forgetting one
+    /// leaves the other two as they were, and the line names the commit
+    /// published under the one forgotten (G1 and L2 of #184's review;
+    /// G1 is the reviewer's scratch test). Mutants: every name stopped
+    /// `other` dropped, another's commit printed.
+    #[test]
+    fn one_name_stopped_other_leaves_and_no_other() {
+        let mut first = published("skz-20261125T005200Z", Some(Retire::Other));
+        first.commit = [0xa2; 32];
+        let mut second = published(OTHER, Some(Retire::Other));
+        second.commit = [0xa3; 32];
+        let record = Record {
+            published: vec![
+                published("skz-20261125T005100Z", Some(Retire::Ref)),
+                first,
+                second,
+            ],
+            ..Record::new(VOLUME)
+        };
+        let (_root, dir) = saved(&record);
+        let (code, out, err) = forgotten(&dir, OTHER);
+        assert_eq!(code, exit::PUBLISHED, "{err}");
+        assert_eq!(out, line(OTHER, &[0xa3; 32]));
+        let mut want = record.clone();
+        want.published.pop();
+        assert_eq!(peeked(&dir), Loaded::Present(want));
+    }
+
+    /// A record of version 2 (no name published): a refusal leaves its
+    /// bytes as version 2 wrote them, so a refusal saves nothing (G2 of
+    /// #184's review, its scratch test: a record of version 3 cannot
+    /// show it, since its save writes the same bytes). Mutant: the
+    /// record saved after a refusal.
+    #[test]
+    fn a_refusal_writes_nothing_to_a_version_2_record() {
+        let v2 = postcard::to_allocvec(&(
+            VOLUME,
+            None::<crate::record::Enrolled>,
+            Vec::<crate::record::Publish>::new(),
+            vec![("skz-20261125T005900Z".to_string(), Why::Person, 5u64)],
+        ))
+        .expect("a body");
+        let mut bytes = crate::record::frame(&v2);
+        bytes[4..6].copy_from_slice(&crate::record::VERSION_2.to_le_bytes());
+        let end = bytes.len() - 32;
+        let sum = blake3::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(sum.as_bytes());
+        let root = tempfile::tempdir().expect("a directory");
+        let dir = root.path().join("vol");
+        std::fs::create_dir(&dir).expect("made");
+        std::fs::write(dir.join("record"), &bytes).expect("written");
+        let (code, out, err) = forgotten(&dir, "skz-20261125T005900Z");
+        assert_eq!((code, out.as_str()), (exit::ERROR, ""));
+        assert!(err.contains("given up"), "{err}");
+        assert_eq!(std::fs::read(dir.join("record")).expect("read"), bytes);
+        assert!(!dir.join("agent").exists(), "a marker was written");
+    }
+
+    /// A save that fails: exit 1, no line printed, and the record as it
+    /// was (G5 of #184's review). The save's temporary file is made a
+    /// directory, so writing it fails. Mutants: the line printed before
+    /// the save, a failed save taken as forgotten.
+    #[test]
+    fn a_save_that_fails_forgets_nothing() {
+        let (_root, dir) = saved(&record());
+        let before = bytes(&dir);
+        std::fs::create_dir(dir.join(".record.tmp")).expect("in the way");
+        let (code, out, err) = forgotten(&dir, OTHER);
+        assert_eq!((code, out.as_str()), (exit::ERROR, ""), "{err}");
+        assert!(
+            err.starts_with(&format!("skyzfs-agent: forget {OTHER}: ")),
+            "{err}"
+        );
+        assert_eq!(bytes(&dir), before);
+    }
+
+    /// A name with a control character is shown escaped in the refusal
+    /// (N4 of #184's review).
+    #[test]
+    fn a_refused_name_is_shown_escaped() {
+        let (_root, dir) = saved(&record());
+        let (code, _, err) = forgotten(&dir, "skz\u{1b}[2Jx\n");
+        assert_eq!(code, exit::ERROR, "{err}");
+        assert!(
+            err.contains("forget skz\\u{1b}[2Jx\\n: not in the record"),
+            "{err}"
+        );
+        assert_eq!(err.matches('\n').count(), 1, "{err}");
     }
 }

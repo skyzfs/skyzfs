@@ -45,6 +45,9 @@ fn run() -> i32 {
             exit::PUBLISHED
         }
         Command::Record { dir } => dump(&dir),
+        Command::Forget { dir, name } => {
+            program::forget(&dir, &name, &mut io::stdout(), &mut io::stderr())
+        }
         Command::Publish(run) => settle(&run, &Task::Publish),
         Command::Settle(run) => settle(&run, &Task::Settle),
         Command::Recover { run, name, choice } => settle(&run, &Task::Recover(name, choice)),

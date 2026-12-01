@@ -128,15 +128,18 @@
 //! - the line `stopped <t> retire refused other: ...` says so, and the
 //!   daemon's request log line `<t> refused other commit=H found=H2`
 //!   names both commits;
-//! - to keep `snap/<t>` as it is, the local `pool@<t>` and its members'
-//!   `@<t>` are destroyed by hand where they are not wanted;
-//! - to drop it, `snap/<t>` is deleted with the tools of object storage;
-//! - either way the name then leaves the record with
-//!   `skyzfs-agent forget --name <t>`, which follows in a later pull
-//!   request: one-shot, refused while `run` holds the directory (exit
-//!   8), it drops the name from the record and touches neither the pool
-//!   nor the ref. Until it is there the name stays, one of the
-//!   [`RETIRING_MAX`] being retired.
+//! - the person keeps `snap/<t>` as it is, or drops it by deleting it
+//!   with the tools of object storage;
+//! - either way the person first destroys the local `pool@<t>` and
+//!   every member's `@<t>` by hand: once the name is forgotten the agent
+//!   does not report them again (the lead's ruling on L1 of #184's
+//!   review);
+//! - the name then leaves the record with
+//!   `skyzfs-agent forget --name <t> --dir DIR`
+//!   ([`crate::program::forget`], [`Record::forget`]): one-shot, refused
+//!   while `run` holds the directory (exit 8), it drops the name from
+//!   the record and touches neither the pool nor the ref. Until then the
+//!   name stays, one of the [`RETIRING_MAX`] being retired.
 //!
 //! **Names published before the record's version 3** (an agent of
 //! version 2, upgraded) are not in the record as published, so they
