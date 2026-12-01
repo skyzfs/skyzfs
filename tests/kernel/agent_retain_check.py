@@ -67,12 +67,17 @@ K (--keep 2; two snapshots under t1 that are not the agent's):
   the pool must catch it.
 
 S (--keep 1; POOL/c1@t1 held by the rig from round 1 until t2 is said
-retired, round 4 at the earliest: t1 is due in round 3, the round after
-t2 was published, and t2 in round 4):
+retired and that round has ended, round 4 at the earliest: t1 is due in
+round 3, the round after t2 was published, and t2 in round 4):
+- pin_S_rounds_held: every round from 2 to the one after which the hold
+  was let go is `ok`: a name stuck does not make the rounds fail (an
+  agent that takes a refused destroy for an error fails its rounds and
+  settles nothing while the name is held).
 - premise_S_held: the hold was placed before round 2's line and let go
   after round 4's or later, and t1 and t2 were each due (by the round
   of the `snap/` line of the name after it) before it was let go: a
-  settle that came a round late is the rig's error, not the agent's.
+  settle that came a round late in rounds that were `ok` is the rig's
+  error, not the agent's; after a failed round it is the pins' to judge.
 - pin_S_stuck: before the hold was let go the record has t1 among the
   names stuck and not among those published; node B has no ref and no
   row of t1 (its ref was retired before the destroy failed).
@@ -193,7 +198,7 @@ def read_out(text):
         m = ROUND.match(ln)
         if m:
             begun = [x[len('begun='):] for x in f if x.startswith('begun=')]
-            lines.append({'kind': 'round', 'name': None, 'round': k, 'n': int(m.group(1)),
+            lines.append({'kind': 'round', 'name': None, 'round': k, 'n': int(m.group(1)), 'ok': m.group(2) == 'ok',
                           'took_ms': int(m.group(3)), 'begun': begun[0] if begun else None})
             k += 1
         elif f[0].startswith('snap/') and len(f) == 2:
@@ -521,6 +526,14 @@ def judge_s(c, k, j):
     sbad = [] if held == '1' else [f'the hold placed after {held} round lines, not 1']
     if not released.isdigit() or int(released) < 4:
         sbad.append(f'the hold let go after {released or "no"} round lines, not 4 or more')
+    # A round that failed while t1 was held is the agent's (a stuck name
+    # that holds up the rounds, say), not the rig's: the pins judge what
+    # it did, and the due rounds it moved are not the premise's.
+    rel = int(released) if released.isdigit() else 0
+    failed = [ln['round'] for ln in named(k['lines'], 'round') if 1 < ln['round'] <= rel and not ln['ok']]
+    t1 = names[0] if names else '-'
+    j.holds('pin_S_rounds_held', [f"round {', '.join(map(str, failed))} failed while {t1} was held"] if failed
+            else [], 'server', f'rounds 2 to {rel} ok while {t1} was held')
     if len(names) < 3:
         sbad.append(f'{len(names)} names published, not 3 or more')
     else:
@@ -529,9 +542,10 @@ def judge_s(c, k, j):
         # the case shows no name stuck) and t2 too (else it cannot be
         # retired before the release). A settle that came a round late
         # moves them; the rig waits for t2's retire, bounded.
+        # Only a slip of rounds that went as they should is the rig's.
         when = {ln['name']: ln['round'] for ln in named(k['lines'], 'snap')}
         for t, after in ((names[0], names[1]), (names[1], names[2])):
-            if released.isdigit() and when[after] + 1 > int(released):
+            if not failed and released.isdigit() and when[after] + 1 > int(released):
                 sbad.append(f'{t} was due in round {when[after] + 1} ({after} published in round '
                             f'{when[after]}), after the hold was let go after round {released}')
     if not j.premise('premise_S_held', sbad, f'held after round 1, let go after round {released}; '

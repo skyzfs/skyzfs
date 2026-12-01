@@ -1477,7 +1477,7 @@ ret_keep() {
 # S: t1's destroy fails at c1, held by the rig until round 4 is over
 # and t2 is said retired.
 ret_stuck() {
-    local t1
+    local t1 r
     abg publish run --every-s "$RUN_EVERY" --keep 1 "$@"
     if ! await_rounds publish 1 120 || ! t1=$(rt_first publish) || [ -z "$t1" ]; then
         case_error "round 1 published no name: $(tail -n 2 "$CDIR/publish.err")"
@@ -1492,9 +1492,13 @@ ret_stuck() {
     fi
     # t2's retire, the first while t1 is held, is due in round 4 when
     # each round settles its own publish; a settle a round late moves it
-    # on, so the hold stays until it is said (bounded: the check judges
+    # on, so the hold stays until it is said and its round has ended
+    # (`retired` comes before the round's line; bounded: the check judges
     # what came, and calls a t2 not yet due the rig's error).
-    astamp publish 120 '^retired ' || true
+    if astamp publish 120 '^retired '; then
+        r=$(awk '/^round /{ n++ } /^retired /{ print n + 1; exit }' "$CDIR/publish.out" 2>/dev/null)
+        [ -z "$r" ] || await_rounds publish "$r" 60 || true
+    fi
     adump stuck-dump
     rt_snaps stuck-snaps
     snaprow "$t1" stuck-row.txt || true

@@ -1512,7 +1512,7 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
         abg() { c abg "$*"; [ -z "$name" ] || printf 'snap/%s ab\n' "$name" > "$CDIR/$1.out"; }
         acmd() { c acmd "$*"; }
         await_rounds() { c await_rounds "$*"; if [ "$2" = 4 ]; then return "${ok#*/}"; fi; return "${ok%/*}"; }
-        astamp() { c astamp "$*"; return "${ASTAMP_RC:-0}"; }
+        astamp() { c astamp "$*"; [ -z "${ASTAMP_OUT:-}" ] || printf '%b' "$ASTAMP_OUT" >> "$CDIR/publish.out"; return "${ASTAMP_RC:-0}"; }
         await_agent() { c await_agent "$*"; }
         run_rounds_then_term() { c rrtt "$*"; }
         rt_rounds() { c rt_rounds "$1"; echo 1; }
@@ -1541,6 +1541,12 @@ is "K: no round 1" "$(rtscen keep 1/0 t1 --trace-points x)" \
 is "S: the hold after round 1, the looks once round 4 is over and t2 retired, the release, seven rounds" \
     "$(rtscen stuck 0/0 s1 --trace-points x)" \
     "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;astamp publish 120 ^retired ;adump stuck-dump;snaps stuck-snaps;snaprow s1 stuck-row.txt;zfs release skz-rig skzcut/c1@s1;rt_rounds publish;rrtt publish 7; hold="
+is "S: the hold kept until the round of t2's retire has ended" \
+    "$(ASTAMP_OUT='round 1 ok\nround 2 ok\nround 3 ok\nround 4 ok\nretired s2\n' rtscen stuck 0/0 s1 --trace-points x | cut -d';' -f6-9)" \
+    "astamp publish 120 ^retired ;await_rounds publish 5 60;adump stuck-dump;snaps stuck-snaps"
+is "S: a retire said in round 6 is waited out to round 6" \
+    "$(ASTAMP_OUT='round 1 ok\nround 2 ok\nround 3 ok\nround 4 ok\nround 5 ok\nretired s2\n' rtscen stuck 0/0 s1 --trace-points x | cut -d';' -f6-8)" \
+    "astamp publish 120 ^retired ;await_rounds publish 6 60;adump stuck-dump"
 is "S: no retire of t2 within its bound: the looks and the release all the same (the check judges)" \
     "$(ASTAMP_RC=2 rtscen stuck 0/0 s1 --trace-points x)" \
     "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;astamp publish 120 ^retired ;adump stuck-dump;snaps stuck-snaps;snaprow s1 stuck-row.txt;zfs release skz-rig skzcut/c1@s1;rt_rounds publish;rrtt publish 7; hold="

@@ -44,15 +44,18 @@ def out_text(rounds):
     """[[item]] -> a run's stdout: each round's items, then its line. An
     item is ('snap', t), ('retired', t), ('abandoned', t, why),
     ('forgotten', t, why), or ('begun', t), which names the round line's
-    begun= and prints nothing (by default the round's last snap, or -);
-    a round whose last item is CUT was cut by a kill (no round line)."""
+    begun= and prints nothing (by default the round's last snap, or -),
+    or ('failed',), which makes the round line `failed`; a round whose
+    last item is CUT was cut by a kill (no round line)."""
     out = []
     for n, items in enumerate(rounds, 1):
-        begun = '-'
+        begun, how = '-', 'ok'
         for it in items:
             if it == CUT:
                 continue
-            if it[0] == 'begun':
+            if it[0] == 'failed':
+                how = 'failed'
+            elif it[0] == 'begun':
                 begun = it[1]
             elif it[0] == 'snap':
                 begun = it[1]
@@ -62,7 +65,7 @@ def out_text(rounds):
             else:
                 out.append(f'{it[0]} {it[1]} {it[2]}')
         if not items or items[-1] != CUT:
-            out.append(f'round {n} ok took_ms=1200 late_ms=0 skipped=0 begun={begun} under_way=0 synced=0 bound=0')
+            out.append(f'round {n} {how} took_ms=1200 late_ms=0 skipped=0 begun={begun} under_way=0 synced=0 bound=0')
     return ''.join(ln + '\n' for ln in out)
 
 
@@ -240,7 +243,7 @@ class Whole(unittest.TestCase):
         self.assertEqual(st, 0)
         for key in ('pin_K_retired', 'pin_K_keep', 'pin_K_retired_in_round', 'pin_K_others_kept', 'pin_K_request_log',
                     'ctl_K_keep_3', 'ctl_K_left', 'pin_S_stuck', 'pin_S_children_first', 'pin_S_said',
-                    'pin_S_others_go_on', 'pin_S_released', 'pin_S_request_log', 'pin_X-retire_said',
+                    'pin_S_rounds_held', 'pin_S_others_go_on', 'pin_S_released', 'pin_S_request_log', 'pin_X-retire_said',
                     'pin_X-retire_request_log', 'pin_X-retire_nothing_destroyed', 'pin_X-retain_said',
                     'pin_X-destroy_first_member', 'pin_B_kept_60', 'pin_B_retired', 'pin_B_steps', 'obs_B_rounds',
                     'pin_A-old_left', 'pin_A-old_retired', 'pin_A-nothing_left', 'pin_A-nothing_dropped',
@@ -639,6 +642,35 @@ class Stuck(unittest.TestCase):
         def ch(m):
             m['S']['files']['released.rounds'] = '2\n'
         fails(self, ch, 'premise_S_held', 'ERROR', 2)
+
+    def test_rounds_failed_while_held(self):
+        # #183's F1a: a stuck name that holds up the rounds (a destroy
+        # refused taken as an error: the round fails and does not
+        # settle) moves s2's due round past the release. That is the
+        # agent's doing: a verdict, not the rig's error.
+        def ch(m):
+            m['S']['runs']['publish'] = [[('snap', 's1')], [('snap', 's2')], [('failed',)], [('failed',)],
+                                         [('retired', 's1'), ('snap', 's3')], [('snap', 's4')],
+                                         [('retired', 's2'), ('retired', 's3'), ('snap', 's5')]]
+        v, d = fails(self, ch, 'pin_S_rounds_held')
+        self.assertIn('round 3, 4 failed while s1 was held', d['pin_S_rounds_held'])
+        self.assertEqual(v['premise_S_held'], 'ok', d['premise_S_held'])
+        self.assertEqual(v['pin_S_others_go_on'], 'FAILED', d['pin_S_others_go_on'])
+
+    def test_one_round_failed_while_held(self):
+        def ch(m):
+            m['S']['runs']['publish'][1] = [('snap', 's2'), ('failed',)]
+        v, d = fails(self, ch, 'pin_S_rounds_held')
+        self.assertIn('round 2 failed while s1 was held', d['pin_S_rounds_held'])
+
+    def test_a_round_failed_outside_the_hold(self):
+        for n in (1, 5):
+            with self.subTest(round=n):
+                def ch(m):
+                    m['S']['runs']['publish'][n - 1] = m['S']['runs']['publish'][n - 1] + [('failed',)]
+                st, v, d = run(ch)
+                self.assertEqual(v['pin_S_rounds_held'], 'ok', d['pin_S_rounds_held'])
+                self.assertEqual(st, 0, {k: x for k, x in v.items() if x not in ('ok', 'INFO', 'CAUGHT')})
 
     def test_a_settle_a_round_late(self):
         # #181's F1: s3's publish settled in round 4, so s2 was due in
@@ -1092,6 +1124,8 @@ class Reading(unittest.TestCase):
                           ('round', None, 2), ('forgotten', 't9', 3)])
         self.assertEqual(lines[-1]['why'], '(why so)')
         self.assertEqual(lines[4]['took_ms'], 7)
+        self.assertEqual([ln['ok'] for ln in rc.read_out('round 1 ok took_ms=5 late_ms=0\nround 2 failed took_ms=5 '
+                                                         'late_ms=0\n')], [True, False])
 
     def test_dump(self):
         d = rc.read_dump('volume ab\npublished t1 commit=ab group=3 members=4 at_ms=1 retire=-\n'
