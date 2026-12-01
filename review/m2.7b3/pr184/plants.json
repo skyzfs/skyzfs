@@ -1,0 +1,475 @@
+[
+ {
+  "id": "A1",
+  "what": "a name stopped other kept (refused)",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "                Some(Retire::Other) => Ok(self.published.remove(at)),",
+    "                Some(Retire::Other) => Err(NotForgotten::Retiring),"
+   ]
+  ]
+ },
+ {
+  "id": "A2",
+  "what": "a name at Retire::Ref forgotten",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "                Some(Retire::Ref | Retire::Members) => Err(NotForgotten::Retiring),",
+    "                Some(Retire::Ref) => Ok(self.published.remove(at)),\n                Some(Retire::Members) => Err(NotForgotten::Retiring),"
+   ]
+  ]
+ },
+ {
+  "id": "A3",
+  "what": "a name at Retire::Members forgotten",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "                Some(Retire::Ref | Retire::Members) => Err(NotForgotten::Retiring),",
+    "                Some(Retire::Members) => Ok(self.published.remove(at)),\n                Some(Retire::Ref) => Err(NotForgotten::Retiring),"
+   ]
+  ]
+ },
+ {
+  "id": "A4",
+  "what": "a name kept forgotten",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "                None => Err(NotForgotten::Kept),",
+    "                None => Ok(self.published.remove(at)),"
+   ]
+  ]
+ },
+ {
+  "id": "A5",
+  "what": "given up told as stuck",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "#[error(\"given up; `run`'s retention lets it go after --abandoned-keep-s\")]",
+    "#[error(\"stuck: its members' destroy failed, and `run` tries it again each round\")]"
+   ]
+  ]
+ },
+ {
+  "id": "A6",
+  "what": "kept told as being retired",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "#[error(\"published and kept by `run`'s retention\")]",
+    "#[error(\"published and being retired by `run`'s retention\")]"
+   ]
+  ]
+ },
+ {
+  "id": "A7",
+  "what": "the save skipped",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "    if let Err(e) = store.save(&record) {",
+    "    if let Err(e) = Ok::<(), SaveError>(()) {"
+   ]
+  ]
+ },
+ {
+  "id": "A8",
+  "what": "the directory check dropped",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "    match std::fs::metadata(dir) {",
+    "    match std::fs::metadata(std::path::Path::new(\"/\")) {"
+   ]
+  ]
+ },
+ {
+  "id": "A9",
+  "what": "held exits 1",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "                OpenError::Held(_) => exit::HELD,",
+    "                OpenError::Held(_) => exit::ERROR,"
+   ]
+  ]
+ },
+ {
+  "id": "A10",
+  "what": "a corrupt record exits 1",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "            return exit::RECORD;",
+    "            return exit::ERROR;"
+   ]
+  ]
+ },
+ {
+  "id": "A11",
+  "what": "no record exits 0",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "no record\", dir.display());\n            return exit::ERROR;",
+    "no record\", dir.display());\n            return exit::PUBLISHED;"
+   ]
+  ]
+ },
+ {
+  "id": "A12",
+  "what": "a refusal exits 0",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "forget takes only a name stopped `other`\"\n        );\n        return exit::ERROR;",
+    "forget takes only a name stopped `other`\"\n        );\n        return exit::PUBLISHED;"
+   ]
+  ]
+ },
+ {
+  "id": "A13",
+  "what": "no line printed",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "    let line = outcome_line(name, &Outcome::Forgotten(FORGOTTEN_BY_A_PERSON.into()));\n    let _ = out.write_all(line.as_bytes());",
+    "    let line = outcome_line(name, &Outcome::Forgotten(FORGOTTEN_BY_A_PERSON.into()));\n    let _ = line;"
+   ]
+  ]
+ },
+ {
+  "id": "A14",
+  "what": "--name and --dir swapped",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "            name: take.required(\"name\")?,\n            dir: take.required(\"dir\")?.into(),",
+    "            name: take.required(\"dir\")?,\n            dir: take.required(\"name\")?.into(),"
+   ]
+  ]
+ },
+ {
+  "id": "R1",
+  "what": "every name stopped other dropped with the one asked",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "                Some(Retire::Other) => Ok(self.published.remove(at)),",
+    "                Some(Retire::Other) => {\n                    let p = self.published.remove(at);\n                    self.published.retain(|q| q.retire != Some(Retire::Other));\n                    Ok(p)\n                }"
+   ]
+  ]
+ },
+ {
+  "id": "R2",
+  "what": "the record saved on a refusal too (the same bytes)",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "    if let Err(why) = record.forget(name) {",
+    "    if let Err(why) = record.forget(name) {\n        let _ = store.save(&record);"
+   ]
+  ]
+ },
+ {
+  "id": "R3",
+  "what": "the line printed before the save, so also where the save fails",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "    if let Err(e) = store.save(&record) {",
+    "    let _ = out.write_all(outcome_line(name, &Outcome::Forgotten(FORGOTTEN_BY_A_PERSON.into())).as_bytes());\n    if let Err(e) = store.save(&record) {"
+   ],
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "    let line = outcome_line(name, &Outcome::Forgotten(FORGOTTEN_BY_A_PERSON.into()));\n    let _ = out.write_all(line.as_bytes());",
+    "    let line = outcome_line(name, &Outcome::Forgotten(FORGOTTEN_BY_A_PERSON.into()));\n    let _ = line;"
+   ]
+  ]
+ },
+ {
+  "id": "R4",
+  "what": "the binary's forget with standard output and error swapped",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent-cli"
+  ],
+  "edits": [
+   [
+    "bins/skyzfs-agent/src/main.rs",
+    "program::forget(&dir, &name, &mut io::stdout(), &mut io::stderr())",
+    "program::forget(&dir, &name, &mut io::stderr(), &mut io::stdout())"
+   ]
+  ]
+ },
+ {
+  "id": "R5",
+  "what": "the binary's forget prints the record instead",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent-cli"
+  ],
+  "edits": [
+   [
+    "bins/skyzfs-agent/src/main.rs",
+    "            program::forget(&dir, &name, &mut io::stdout(), &mut io::stderr())",
+    "            { let _ = name; dump(&dir) }"
+   ]
+  ]
+ },
+ {
+  "id": "R6",
+  "what": "the usage's forget line dropped",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "-p",
+   "skyzfs-agent-cli"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "  skyzfs-agent record  --dir DIR\n  skyzfs-agent forget  --name T --dir DIR\nwhere:",
+    "  skyzfs-agent record  --dir DIR\nwhere:"
+   ]
+  ]
+ },
+ {
+  "id": "R7",
+  "what": "the usage's forget exit line dropped",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "-p",
+   "skyzfs-agent-cli"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "      skyzfsd's codes);\n      forget: 0 forgotten, 1 not (the name not stopped other, or no\n      record), 6 record corrupt, 8 as above\";",
+    "      skyzfsd's codes)\";"
+   ]
+  ]
+ },
+ {
+  "id": "R8",
+  "what": "a name under way read as given up or absent",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "        Err(if self.publish(name).is_some() {",
+    "        Err(if false {"
+   ]
+  ]
+ },
+ {
+  "id": "R9",
+  "what": "a save's corrupt refusal exits 1 (not 6)",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "            SaveError::Corrupt(_) => exit::RECORD,",
+    "            SaveError::Corrupt(_) => exit::ERROR,"
+   ]
+  ]
+ },
+ {
+  "id": "R10",
+  "what": "the refusal on standard output",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/program.rs",
+    "        let _ = writeln!(\n            err,\n            \"skyzfs-agent: forget {name}: {why}; forget takes only a name stopped `other`\"",
+    "        let _ = writeln!(\n            out,\n            \"skyzfs-agent: forget {name}: {why}; forget takes only a name stopped `other`\""
+   ]
+  ]
+ },
+ {
+  "id": "R11",
+  "what": "the name stopped other removed and another name's retirement cleared",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "                Some(Retire::Other) => Ok(self.published.remove(at)),",
+    "                Some(Retire::Other) => {\n                    let p = self.published.remove(at);\n                    for q in &mut self.published {\n                        if q.retire == Some(Retire::Ref) { q.retire = None; }\n                    }\n                    Ok(p)\n                }"
+   ]
+  ]
+ },
+ {
+  "id": "R12",
+  "what": "the stuck check removed (a stuck name read as absent)",
+  "cmd": [
+   "cargo",
+   "test",
+   "-p",
+   "skyzfs-agent",
+   "--lib"
+  ],
+  "edits": [
+   [
+    "crates/skyzfs-agent/src/record.rs",
+    "        } else if self.stuck.iter().any(|s| s.name == name) {\n            NotForgotten::Stuck",
+    "        } else if false {\n            NotForgotten::Stuck"
+   ]
+  ]
+ }
+]
