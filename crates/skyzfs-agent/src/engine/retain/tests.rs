@@ -1618,18 +1618,20 @@ impl super::super::Daemon for RetireRefused {
     }
 }
 
-/// A retire refused `stopped` ends the round's retires: of three names
-/// past `--keep`, one is asked a round, and the next round asks again; a
-/// retire refused for another reason does not (N1 of the review of
-/// #179; the lead's ruling). Nothing is destroyed and the names stay
-/// marked. Mutants: `stopped` that leaves the round's retires on; the
-/// flag not cleared at the next round; any refusal taken as `stopped`.
+/// A retire refused `stopped` or `store` ends the round's retires: of
+/// three names past `--keep`, one is asked a round, and the next round
+/// asks again; a retire refused for a reason of its name's own (`asked`)
+/// does not (N1 of the review of #179; the lead's rulings). Nothing is
+/// destroyed and the names stay marked. Mutants: `stopped` or `store`
+/// that leaves the round's retires on; the flag not cleared at the next
+/// round; any refusal taken so.
 #[test]
 fn a_retire_refused_stopped_ends_the_round_s_retires() {
     for (code, a_round) in [
         (skyzfs_control::Code::Stopped, 1),
-        (skyzfs_control::Code::Store, 3),
+        (skyzfs_control::Code::Store, 1),
         (skyzfs_control::Code::Asked, 3),
+        (skyzfs_control::Code::Rewound, 3),
     ] {
         let (world, keep, names) = published(4);
         let kept = snaps_of(&world, &names[0]);

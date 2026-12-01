@@ -98,8 +98,9 @@
 //! members destroyed by GUID. So the uploader stopped for hours, every
 //! publish given up, does not stop the publishes after it is back, even
 //! with names marked to be retired: the first `retire` refused `stopped`
-//! ends the round's retires, so they cost the round one step and the
-//! early leave keeps the rest (N1 of #179's review; the lead's ruling).
+//! or `store` ends the round's retires, so they cost the round one step
+//! and the early leave keeps the rest (N1 of #179's review; the lead's
+//! rulings).
 //! [`Left::Nothing`] leaves with no line and [`Left::Unknown`] with its
 //! `forgotten` line, as past their keep.
 //!
@@ -109,9 +110,10 @@
 //! or a `look` that the daemon does not answer (`no-answer`, or no
 //! answer at all) ends the round's asks of the daemon: the next round
 //! asks again, so that one round waits for at most one answer limit
-//! (L2 of #179's review). A `retire` refused `stopped` ends the round's
-//! retires the same way, but not its looks (N1). Before each step, each name stuck tried and
-//! each call to ZFS, the round asks whether an end was asked and
+//! (L2 of #179's review). A `retire` refused `stopped` (the uploader
+//! steps no more) or `store` (object storage did not take it) ends the
+//! round's retires the same way, but not its looks (N1). Before each
+//! step, each name stuck tried and each call to ZFS, the round asks whether an end was asked and
 //! whether the failure note has news, and ends quietly if so: a volume
 //! lost during retention is stepped on after the call under way, not
 //! after the round's steps (M2 of #179's review, and Codex's P1).
@@ -188,11 +190,12 @@ pub(super) struct Retention {
     /// In this round, a `retire` or a `look` the daemon did not answer:
     /// the round asks the daemon nothing more (L2 of #179's review).
     pub silent: bool,
-    /// In this round, a `retire` refused `stopped`: the uploader steps
-    /// no more, so the round asks no more retires, and the names marked
-    /// cost it one step and not [`STEPS_MAX`] (N1 of #179's review; the
-    /// lead's ruling). Its looks are still asked.
-    pub stopped: bool,
+    /// In this round, a `retire` refused `stopped` (the uploader steps no
+    /// more) or `store` (object storage did not take it): the rest of the
+    /// round's retires would be refused too, so the round asks no more,
+    /// and the names marked cost it one step and not [`STEPS_MAX`] (N1 of
+    /// #179's review; the lead's rulings). Its looks are still asked.
+    pub refusing: bool,
     /// In this round, an end was asked or the failure note had news:
     /// the round takes no further step (M2 of #179's review).
     pub halted: bool,
@@ -206,7 +209,7 @@ impl Default for Retention {
             told: BTreeMap::new(),
             stuck_last: None,
             silent: false,
-            stopped: false,
+            refusing: false,
             halted: false,
         }
     }
@@ -280,7 +283,7 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
     pub fn retain_while(&mut self, go: &mut dyn FnMut() -> bool) -> Result<(), Error> {
         self.at.clear();
         self.retention.silent = false;
-        self.retention.stopped = false;
+        self.retention.refusing = false;
         self.retention.halted = false;
         let result = self.retain_steps(go);
         self.at.clear();
@@ -313,7 +316,7 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
             match retire {
                 Retire::Other => self.say_other(&name, None),
                 _ if steps >= STEPS_MAX => {}
-                Retire::Ref if self.retention.silent || self.retention.stopped => {}
+                Retire::Ref if self.retention.silent || self.retention.refusing => {}
                 _ if self.halt(go) => return Ok(()),
                 Retire::Ref => {
                     steps += 1;
@@ -387,7 +390,7 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
             Ok(Reply::Refused(code, text)) => {
                 match code {
                     Code::NoAnswer => self.retention.silent = true,
-                    Code::Stopped => self.retention.stopped = true,
+                    Code::Stopped | Code::Store => self.retention.refusing = true,
                     _ => {}
                 }
                 self.say(
