@@ -2,3 +2,24 @@ head a034d39fb5bfc623220de973bcde610767b315c1 clean=0
 rustc 1.100.0 (0ef1bc386 2026-11-09)
 fmt rc=0
 clippy plain rc=0
+test plain rc=0 2152 passed 0 failed 16 ignored
+doc plain rc=0
+disk avail 9.6G
+clippy skyzfsd_test-hooks+skyzfs-local_test-hooks rc=0
+test skyzfsd_test-hooks+skyzfs-local_test-hooks rc=0 2211 passed 0 failed 16 ignored
+doc skyzfsd_test-hooks+skyzfs-local_test-hooks rc=0
+disk avail 9.5G
+clippy skyzfs-agent-cli_test-hooks rc=0
+test skyzfs-agent-cli_test-hooks rc=0 2152 passed 0 failed 16 ignored
+doc skyzfs-agent-cli_test-hooks rc=0
+disk avail 9.5G
+clippy skyzfs-ublk-sys_control-test-program rc=0
+test skyzfs-ublk-sys_control-test-program rc=0 2176 passed 0 failed 18 ignored
+doc skyzfs-ublk-sys_control-test-program rc=0
+disk avail 9.5G
+agent repeat 1 rc=0 369 passed 0 failed
+agent repeat 2 rc=0 369 passed 0 failed
+agent repeat 3 rc=0 369 passed 0 failed
+agent repeat 4 rc=0 369 passed 0 failed
+agent repeat 5 rc=0 369 passed 0 failed
+done
