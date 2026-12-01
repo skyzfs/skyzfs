@@ -3502,6 +3502,51 @@ mod failed_volume {
         assert!(!err.contains("reopens of this note"), "{err}");
     }
 
+    /// Nor does a reopen after which the pool reads not imported
+    /// (`verdict=failed`): ten rounds whose reopen exports the pool,
+    /// imported again before the next round, count for nothing, and the
+    /// eleventh round reopens too (G1b of the review of #182). Mutant:
+    /// every reopen counted, whatever its verdict.
+    #[test]
+    fn a_reopen_that_leaves_the_pool_not_imported_counts_for_no_cap() {
+        let world = lost_world(noted(Held::Yes));
+        {
+            let mut w = world.borrow_mut();
+            w.suspends_after_ms = None;
+            w.reopens_export = REOPEN_CAP as u32;
+        }
+        let keep = MemKeep::default();
+        let mut agent = agent_on(&world, FakeDaemon(world.clone()), &keep);
+        let start = mono(&world);
+        let watched = world.clone();
+        let mut go = until(&world, start + 630_000);
+        let mut asked = move || {
+            let mut w = watched.borrow_mut();
+            if w.pool.is_none() {
+                w.pool = w.exported.take();
+            }
+            drop(w);
+            go()
+        };
+        let (code, out, err) = scheduled(&mut agent, Duration::from_secs(60), &mut asked);
+        assert_eq!(code, exit::PUBLISHED, "{out}{err}");
+        let (steps, rounds) = steps_and_rounds(&out);
+        // A round a tick to 540 s, each reopened and found not imported
+        // (no quick retry); the eleventh at 600 s reopens and leaves the
+        // pool ONLINE.
+        assert!(rounds.len() >= 11, "{out}");
+        for step in &steps[..10] {
+            assert!(step.contains(" step=reopened "), "{out}");
+            assert!(step.ends_with(" verdict=failed"), "{out}");
+        }
+        assert!(
+            steps[10].contains(" step=reopened reopen=ok state=ONLINE "),
+            "{out}"
+        );
+        assert!(!out.contains("step=held"), "{out}");
+        assert!(!err.contains("reopens of this note"), "{err}");
+    }
+
     /// A round whose verdict is not `retry` ends a run of quick retries,
     /// so the next `retry` has its own: after a round and its three quick
     /// retries, a round on a pool not imported (`failed`), then a round
@@ -3604,6 +3649,73 @@ mod failed_volume {
                 .count(),
             1,
             "{err}"
+        );
+    }
+
+    /// Another note starts the rounds between reopens past the cap
+    /// again too: a note changed while the first note's cap was part-way
+    /// through its rounds held reaches its own cap and is then held for
+    /// nine rounds, not fewer, before its next reopen (G12b of the review
+    /// of #182). Mutant: `since_cap` kept across notes.
+    #[test]
+    fn another_note_counts_its_own_rounds_past_the_cap() {
+        let world = lost_world(noted(Held::Yes));
+        world.borrow_mut().suspends_after_ms = None;
+        let keep = MemKeep::default();
+        let mut agent = agent_on(&world, FakeDaemon(world.clone()), &keep);
+        let start = mono(&world);
+        let watched = world.clone();
+        let mut go = until(&world, start + 1_800_000);
+        let mut asked = move || {
+            // At 500 s, after two rounds held past the first note's cap
+            // (the 10th reopen at 360 s, held at 420 and 480 s), the note
+            // changes.
+            let now = mono(&watched);
+            if now >= start + 500_000 {
+                let mut w = watched.borrow_mut();
+                if w.noted == Some(noted(Held::Yes)) {
+                    w.noted = Some(Noted::Failed(Failure {
+                        held: Held::Yes,
+                        reason: Reason::ImageFailed,
+                        identity: [8; 16],
+                    }));
+                }
+            }
+            go()
+        };
+        let (code, out, err) = scheduled(&mut agent, Duration::from_secs(60), &mut asked);
+        assert_eq!(code, exit::PUBLISHED, "{out}{err}");
+        let (steps, _rounds) = steps_and_rounds(&out);
+        assert_eq!(
+            err.matches("10 reopens of this note left the pool unsuspended")
+                .count(),
+            2,
+            "{err}"
+        );
+        // The runs of rounds held, in order: two of the first note, then
+        // nine of the second, after which it reopens.
+        let mut runs: Vec<(usize, Option<&str>)> = Vec::new();
+        let mut held = 0;
+        for step in &steps {
+            if step.contains(" step=held ") {
+                held += 1;
+            } else if held > 0 {
+                runs.push((held, Some(step)));
+                held = 0;
+            }
+        }
+        assert!(runs.len() >= 2, "{out}");
+        assert_eq!(runs[0].0, 2, "{out}");
+        assert_eq!(
+            runs[1].0,
+            usize::try_from(REOPEN_CAP - 1).expect("small"),
+            "{out}"
+        );
+        assert!(
+            runs[1]
+                .1
+                .is_some_and(|s| s.contains(" step=reopened reopen=ok state=ONLINE ")),
+            "{out}"
         );
     }
 }

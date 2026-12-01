@@ -113,10 +113,11 @@
 //! (L2 of #179's review). A `retire` refused `stopped` (the uploader
 //! steps no more) or `store` (object storage did not take it) ends the
 //! round's retires the same way, but not its looks (N1). Before each
-//! step, each name stuck tried and each call to ZFS, the round asks whether an end was asked and
-//! whether the failure note has news, and ends quietly if so: a volume
-//! lost during retention is stepped on after the call under way, not
-//! after the round's steps (M2 of #179's review, and Codex's P1).
+//! step, each name stuck tried and each call to ZFS, the round asks
+//! whether an end was asked and whether the failure note has news, and
+//! ends quietly if so: a volume lost during retention is stepped on
+//! after the call under way, not after the round's steps (M2 of #179's
+//! review, and Codex's P1).
 //!
 //! **A name stopped as [`Retire::Other`]** stays in the record, counted
 //! among those being retired, until a person settles it; it is not asked
