@@ -4211,6 +4211,21 @@ mod forget {
         got
     }
 
+    /// The store of `dir`, let go just before: a bounded number of tries
+    /// while a forked child may hold a copy of its lock (T1 of #184's
+    /// review).
+    fn opened(dir: &Path) -> Store {
+        let mut got = Store::open(dir);
+        for _ in 0..100 {
+            if !matches!(got, Err(crate::record::OpenError::Held(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            got = Store::open(dir);
+        }
+        got.expect("opened")
+    }
+
     /// The record in `dir`, read without its lock (T1 of #184's
     /// review: an open just after `forget` let go could read as held).
     fn peeked(dir: &Path) -> Loaded {
@@ -4291,7 +4306,7 @@ mod forget {
     fn a_directory_held_by_another_agent_is_not_touched() {
         let (_root, dir) = saved(&record());
         let before = bytes(&dir);
-        let held = Store::open(&dir).expect("opened");
+        let held = opened(&dir);
         let (code, out, err) = forgotten_once(&dir, OTHER);
         assert_eq!((code, out.as_str()), (exit::HELD, ""));
         assert!(err.contains("another agent holds"), "{err}");

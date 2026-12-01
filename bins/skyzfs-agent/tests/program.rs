@@ -338,7 +338,18 @@ fn forget_through_the_binary() {
     let d = dir.display().to_string();
     let args = ["forget", "--name", name, "--dir", &d];
     {
-        let _held = Store::open(&dir).expect("held");
+        // The store saved just above was let go, and a forked child can
+        // hold a copy of its lock for a moment (T1 of #184's review): a
+        // bounded number of tries to take it.
+        let mut held = Store::open(&dir);
+        for _ in 0..100 {
+            if !matches!(held, Err(skyzfs_agent::record::OpenError::Held(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            held = Store::open(&dir);
+        }
+        let _held = held.expect("held");
         let out = agent(&args, None);
         assert_eq!(out.status.code(), Some(8), "{}", text(&out.stderr));
         assert_eq!(text(&out.stdout), "");
