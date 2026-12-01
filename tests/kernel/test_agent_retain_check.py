@@ -301,9 +301,14 @@ class Common(unittest.TestCase):
         fails(self, ch, 'pin_X-retain_retired_gone')
 
     def test_a_kept_name_marked(self):
+        # b12 as it should be, b13 marked: only the mark is wrong (#181's T2).
         def ch(m):
-            m['B']['files']['record-after.txt'] = f'published b13 commit={commit_of("b13")} group=9 members=4 retire=ref\n'
-        fails(self, ch, 'pin_B_kept')
+            m['B']['files']['record-after.txt'] = (
+                'volume ab\nenrolled skzcut pool_guid=1 leaf_guid=2\n'
+                f'published b12 commit={commit_of("b12")} group=9 members=4 at_ms=3 retire=-\n'
+                f'published b13 commit={commit_of("b13")} group=9 members=4 at_ms=3 retire=ref\n')
+        _, d = fails(self, ch, 'pin_B_kept')
+        self.assertEqual(d['pin_B_kept'], '[server] b13 is kept and marked retire=ref')
 
     def test_a_kept_name_on_another_commit(self):
         def ch(m):
@@ -661,6 +666,94 @@ class Stuck(unittest.TestCase):
             m['S']['runs']['publish'] = [[('snap', 's1')], [('snap', 's2')], [], [], [], []]
         _, d = fails(self, ch, 'premise_S_held', 'ERROR', 2)
         self.assertIn('2 names published, not 3 or more', d['premise_S_held'])
+
+
+class Clauses(unittest.TestCase):
+    """Clauses that no other test isolates (#181's T3 and T4)."""
+    def test_b_retired_twice(self):
+        def ch(m):
+            m['B']['runs']['run2'][2] = [('retired', 'b11'), ('retired', 'b11'), ('snap', 'b13')]
+        fails(self, ch, 'pin_B_retired')
+
+    def test_b_out_of_order(self):
+        def ch(m):
+            r = m['B']['runs']['run2'][0]
+            r[0], r[1] = r[1], r[0]
+        _, d = fails(self, ch, 'pin_B_retired')
+        self.assertIn('retired b2 b1 b3', d['pin_B_retired'])
+
+    def test_k_record_keeps_a_retired_name(self):
+        def ch(m):
+            m['K']['files']['record-after.txt'] = 'volume ab\n' + ''.join(
+                f'published {t} commit={commit_of(t)} group=9 members=4 at_ms=3 retire=-\n' for t in ('k5', 'k6'))
+        _, d = fails(self, ch, 'pin_K_retired')
+        self.assertIn('the record keeps published k5 k6', d['pin_K_retired'])
+
+    def test_k_record_has_a_name_stuck_or_given_up(self):
+        for extra in ('stuck k9 members=4 at_ms=2\n', 'abandoned k9 why=person at_ms=1 left=nothing\n'):
+            def ch(m, extra=extra):
+                m['K']['files']['record-after.txt'] = 'volume ab\n' + ''.join(
+                    f'published {t} commit={commit_of(t)} group=9 members=4 at_ms=3 retire=-\n'
+                    for t in m['K']['kept']) + extra
+            _, d = fails(self, ch, 'pin_K_retired')
+            self.assertIn('k9', d['pin_K_retired'])
+
+    def test_judge_keep_the_newest_said_retired(self):
+        lines = rc.read_out(out_text([[('snap', 'a')], [('snap', 'b')], [('retired', 'b'), ('snap', 'c')]]))
+        self.assertEqual(rc.judge_keep(lines, 2), ['b said retired with fewer than 2 names published after it'])
+
+    def test_ctl_k_keep_3_missed(self):
+        ks = [f'k{i}' for i in range(1, 8)]
+
+        def ch(m):
+            m['K']['runs']['publish'] = ([[('snap', t)] for t in ks[:4]]
+                                         + [[('retired', ks[i - 4]), ('snap', ks[i])] for i in range(4, 7)])
+        st, v, d = run(ch)
+        self.assertEqual(v['ctl_K_keep_3'], 'MISSED', d['ctl_K_keep_3'])
+        self.assertEqual(st, 1)
+
+    def test_a_old_retired_twice(self):
+        def ch(m):
+            set_round(m, 'A-old', 'publish', 4, [('retired', 'a1'), ('snap', 'a4')])
+        fails(self, ch, 'pin_A-old_retired')
+
+    def test_a_members_retired_twice(self):
+        def ch(m):
+            set_round(m, 'A-members', 'run', 3, [('retired', 'm1'), ('snap', 'm4')])
+        fails(self, ch, 'pin_A-members_retired')
+
+    def test_a_nothing_left_on_the_pool(self):
+        def ch(m):
+            m['A-nothing']['extra_snaps'] = [(f'{POOL}@n1', '99')]
+        _, d = fails(self, ch, 'pin_A-nothing_dropped')
+        self.assertIn('skzcut@n1 is on the pool', d['pin_A-nothing_dropped'])
+
+    def test_s_stuck_and_published(self):
+        def ch(m):
+            m['S']['files']['stuck-dump.txt'] += f'published s1 commit={commit_of("s1")} group=9 members=4 at_ms=3 retire=-\n'
+        fails(self, ch, 'pin_S_stuck')
+
+    def test_a_rig_error_in_the_course(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, model())
+            with open(os.path.join(d, 'rig-error.tsv'), 'w') as f:
+                f.write('B\tzfs list failed\n')
+            with contextlib.redirect_stdout(io.StringIO()):
+                st = rc.main(['aretain', d, os.path.join(d, 'requests.tsv')])
+            with open(os.path.join(d, 'results.tsv')) as f:
+                text = f.read()
+        self.assertEqual(st, 2)
+        self.assertIn('rig_error_in_the_course\tERROR\t[rig] in case B: zfs list failed', text)
+
+    def test_an_unexpected_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, model())
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                st = rc.main(['aretain', d, os.path.join(d, 'no-such-log.tsv')])
+            with open(os.path.join(d, 'results.tsv')) as f:
+                text = f.read()
+        self.assertEqual(st, 2)
+        self.assertIn('rig_error\tERROR\t[rig] FileNotFoundError', text)
 
 
 class Young(unittest.TestCase):
