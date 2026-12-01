@@ -1563,9 +1563,9 @@ is "A-old: no round 1, no thaw (recover thaws)" "$(rtscen aold 1/0 "" --trace-po
 is "A-nothing: killed, given up, the dump, the run three rounds, traced" \
     "$(RS_CASE=A-nothing rtscen aperson 0/0 n1 --trace-points x --kill-at intent:after:1)" \
     "acmd publish publish --limit-s 600 --trace-points x --kill-at intent:after:1;acmd giveup recover --name n1 --give-up --limit-s 120;adump given-up;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-nothing/trace.tsv;rrtt run 3; names=n1 hold="
-is "A-members: as A-nothing, with two rounds of the default keep first, the pool and the record read after them" \
+is "A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool and the record read after them" \
     "$(RS_CASE=A-members rtscen aperson 0/0 m1 --trace-points x --kill-at taken:after:1)" \
-    "acmd publish publish --limit-s 600 --trace-points x --kill-at taken:after:1;acmd giveup recover --name m1 --give-up --limit-s 120;adump given-up;abg young run --every-s 10;rrtt young 2;snaps young-snaps;adump young-dump;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-members/trace.tsv;rrtt run 3; names=m1 hold="
+    "acmd publish publish --limit-s 600 --trace-points x --kill-at taken:after:1;acmd giveup recover --name m1 --give-up --limit-s 120;adump given-up;abg young run --every-s 10 --abandoned-keep-s 3600;rrtt young 2;snaps young-snaps;adump young-dump;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-members/trace.tsv;rrtt run 3; names=m1 hold="
 is "A-*: no name before the kill" "$(rtscen aperson 0/0 "" --trace-points x --kill-at intent:after:1)" \
     "acmd publish publish --limit-s 600 --trace-points x --kill-at intent:after:1;case_error no name in the trace before the kill; names=- hold="
 

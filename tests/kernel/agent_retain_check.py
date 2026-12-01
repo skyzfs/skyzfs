@@ -138,8 +138,7 @@ taken:after:1, `recover --give-up`, then `run --abandoned-keep-s 5`):
 - pin_A-members_retired: the run says `retired t` once, and no
   `forgotten t`; the record keeps no t (and pin_ID_retired_gone).
 - pin_A-members_kept_young (kernel and server): before that run, a run
-  of two rounds with the default --abandoned-keep-s (24 h) said nothing
-  of t, and after it the record still has t given up and the pool its
+  of two rounds with --abandoned-keep-s 3600 said nothing of t, and after it the record still has t given up and the pool its
   members' @t, as many as `left=members:N` (premise_A-members_young
   where that run is missing).
 - pin_A-members_looked_first: in the trace of the run with 5 s, t's
@@ -721,11 +720,11 @@ def read_trace(text):
 
 
 def judge_young(c, k, j, t, g):
-    """A-members' run with the default --abandoned-keep-s (24 h), two
+    """A-members' run with --abandoned-keep-s 3600, two
     rounds before the one with 5 s: it leaves T as it was given up."""
     young = k['out'].get('young')
     if not j.premise('premise_A-members_young', [] if young is not None else
-                     ['no run with the default --abandoned-keep-s (young.out)'], 'two rounds with the default keep'):
+                     ['no run with --abandoned-keep-s 3600 (young.out)'], 'two rounds with a keep of 3600 s'):
         return
     n = len(named(young, 'round'))
     bad = [] if n >= 2 else [f'{n} rounds, not 2']
@@ -738,7 +737,7 @@ def judge_young(c, k, j, t, g):
     if m and len(left) != int(m[1]):
         bad.append(f'{len(left)} snapshots @{t} on the pool, not the {m[1]} it was given up with')
     j.holds('pin_A-members_kept_young', bad, 'kernel and server',
-            f'{n} rounds with the default keep: {t} still given up, {len(left)} snapshots @{t} left')
+            f'{n} rounds with a keep of 3600 s: {t} still given up, {len(left)} snapshots @{t} left')
 
 
 JUDGES = {'K': judge_k, 'S': judge_s, 'X-retire': judge_x, 'X-retain': judge_x, 'X-destroy': judge_x,

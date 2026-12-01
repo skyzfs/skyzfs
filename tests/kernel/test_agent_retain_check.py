@@ -137,7 +137,7 @@ def model():
             'files': {'names.txt': f'{t}1\n', 'giveup.out': f'abandoned {t}1 person\n', 'giveup.rc': '3\n',
                       'given-up.txt': f'volume ab\nabandoned {t}1 why=person at_ms=1 left={left}\n'},
         }
-    # A-members: two rounds with the default keep first, then the run
+    # A-members: two rounds with a keep of 3600 s first, then the run
     # with 5 s, which looks snap/m1 up before it destroys m1's members.
     a = m['A-members']
     a['runs'] = {'publish': [], 'young': [[('snap', 'my1')], [('snap', 'my2')]], 'run': a['runs']['run']}
