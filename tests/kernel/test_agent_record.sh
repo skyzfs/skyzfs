@@ -1450,14 +1450,14 @@ is "W: a run that ended before the failure" "$(fw 1)" \
     "freeze;frun publish --trace-points x;wait_point asked after 120;astamp publish 12;verdict publish_waiting;afinish publish 1;"
 
 # The retention course (aretain).
-for f in rt_datasets rt_snaps rt_status rt_first rt_rounds rcase rt_after ret_keep ret_stuck ret_retkill ret_backlog ret_aold ret_aperson rec_aretain; do
+for f in rt_datasets rt_snaps rt_status rt_first rt_rounds rcase rt_after ret_keep ret_stuck ret_retkill ret_backlog ret_storedown ret_aold ret_aperson rec_aretain; do
     is "$f is in the script" "$([ -n "$(fn "$f")" ] && echo yes)" yes
 done
 is "aretain: the children, then its cases in order" "$(
     agent_begin() { printf 'begin|'; }; agent_end() { printf 'end|'; }; rt_datasets() { printf 'children|'; }
     rcase() { printf '%s|' "$*"; }
     eval "$(fn rec_aretain)"; rec_aretain)" \
-    "begin|children|K keep|S stuck|X-retire retkill retire:after:1|X-retain retkill retain:before:1|X-destroy retkill destroy-member:after:1|B backlog|A-old aold|A-nothing aperson intent:after:1|A-members aperson taken:after:1|end|"
+    "begin|children|K keep|S stuck|X-retire retkill retire:after:1|X-retain retkill retain:before:1|X-destroy retkill destroy-member:after:1|B backlog|Z storedown|A-old aold|A-nothing aperson intent:after:1|A-members aperson taken:after:1|end|"
 # rcase: its own directory, the status before, the scenario with the
 # trace and the kill, recover, then rt_after; CDIR emptied.
 rcases() { # KILL
@@ -1512,9 +1512,9 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
         abg() { c abg "$*"; [ -z "$name" ] || printf 'snap/%s ab\n' "$name" > "$CDIR/$1.out"; }
         acmd() { c acmd "$*"; }
         await_rounds() { c await_rounds "$*"; if [ "$2" = 4 ]; then return "${ok#*/}"; fi; return "${ok%/*}"; }
-        astamp() { c astamp "$*"; return "${ASTAMP_RC:-0}"; }
+        astamp() { c astamp "$*"; [ -z "${ASTAMP_OUT:-}" ] || printf '%b' "$ASTAMP_OUT" >> "$CDIR/publish.out"; return "${ASTAMP_RC:-0}"; }
         await_agent() { c await_agent "$*"; }
-        run_rounds_then_term() { c rrtt "$*"; }
+        run_rounds_then_term() { c rrtt "$*"; }; rounds_then_term() { c rtt "$*"; }
         rt_rounds() { c rt_rounds "$1"; echo 1; }
         case_name() { echo "$name"; }
         zfs() { c zfs "$*"; [ "$1" != get ] || echo "${RS_GUID-300}"; }
@@ -1541,6 +1541,12 @@ is "K: no round 1" "$(rtscen keep 1/0 t1 --trace-points x)" \
 is "S: the hold after round 1, the looks once round 4 is over and t2 retired, the release, seven rounds" \
     "$(rtscen stuck 0/0 s1 --trace-points x)" \
     "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;astamp publish 120 ^retired ;adump stuck-dump;snaps stuck-snaps;snaprow s1 stuck-row.txt;zfs release skz-rig skzcut/c1@s1;rt_rounds publish;rrtt publish 7; hold="
+is "S: the hold kept until the round of t2's retire has ended" \
+    "$(ASTAMP_OUT='round 1 ok\nround 2 ok\nround 3 ok\nround 4 ok\nretired s2\n' rtscen stuck 0/0 s1 --trace-points x | cut -d';' -f6-9)" \
+    "astamp publish 120 ^retired ;await_rounds publish 5 60;adump stuck-dump;snaps stuck-snaps"
+is "S: a retire said in round 6 is waited out to round 6" \
+    "$(ASTAMP_OUT='round 1 ok\nround 2 ok\nround 3 ok\nround 4 ok\nround 5 ok\nretired s2\n' rtscen stuck 0/0 s1 --trace-points x | cut -d';' -f6-8)" \
+    "astamp publish 120 ^retired ;await_rounds publish 6 60;adump stuck-dump"
 is "S: no retire of t2 within its bound: the looks and the release all the same (the check judges)" \
     "$(ASTAMP_RC=2 rtscen stuck 0/0 s1 --trace-points x)" \
     "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;astamp publish 120 ^retired ;adump stuck-dump;snaps stuck-snaps;snaprow s1 stuck-row.txt;zfs release skz-rig skzcut/c1@s1;rt_rounds publish;rrtt publish 7; hold="
@@ -1548,6 +1554,9 @@ is "S: no round 4 is a verdict, the hold left to rt_after" "$(rtscen stuck 0/1 s
     "abg publish run --every-s 10 --keep 1 --trace-points x;await_rounds publish 1 120;zfs hold skz-rig skzcut/c1@s1;rt_rounds publish;await_rounds publish 4 240;rt_rounds publish;verdict rounds; hold=skzcut/c1@s1"
 is "X: killed, the snapshots, run2 two rounds" "$(rtscen retkill 0/0 "" --trace-points x --kill-at retire:after:1)" \
     "abg publish run --every-s 10 --keep 1 --trace-points x --kill-at retire:after:1;await_agent publish 120;snaps killed-snaps;abg run2 run --every-s 10 --keep 1;rrtt run2 2; hold="
+is "Z: keep 60 four rounds, the store frozen, keep 1 three rounds, the store thawed, keep 1 three rounds" \
+    "$(rtscen storedown 0/0 "" --trace-points x)" \
+    "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 4;freeze;abg run2 run --every-s 10 --keep 1;rtt run2 3;thaw;abg run run --every-s 10 --keep 1;rrtt run 3; hold="
 is "B: keep 60 ten rounds, then keep 1 three" "$(rtscen backlog 0/0 "" --trace-points x)" \
     "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 10;abg run2 run --every-s 10 --keep 1;rrtt run2 3; hold="
 is "A-old: frozen, too old at 8 s, the thaw after round 1, the dump after the give-up, four rounds" "$(rtscen aold 0/0 "" --trace-points x)" \
@@ -1557,9 +1566,9 @@ is "A-old: no round 1, no thaw (recover thaws)" "$(rtscen aold 1/0 "" --trace-po
 is "A-nothing: killed, given up, the dump, the run three rounds, traced" \
     "$(RS_CASE=A-nothing rtscen aperson 0/0 n1 --trace-points x --kill-at intent:after:1)" \
     "acmd publish publish --limit-s 600 --trace-points x --kill-at intent:after:1;acmd giveup recover --name n1 --give-up --limit-s 120;adump given-up;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-nothing/trace.tsv;rrtt run 3; names=n1 hold="
-is "A-members: as A-nothing, with two rounds of the default keep first, the pool and the record read after them" \
+is "A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool and the record read after them" \
     "$(RS_CASE=A-members rtscen aperson 0/0 m1 --trace-points x --kill-at taken:after:1)" \
-    "acmd publish publish --limit-s 600 --trace-points x --kill-at taken:after:1;acmd giveup recover --name m1 --give-up --limit-s 120;adump given-up;abg young run --every-s 10;rrtt young 2;snaps young-snaps;adump young-dump;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-members/trace.tsv;rrtt run 3; names=m1 hold="
+    "acmd publish publish --limit-s 600 --trace-points x --kill-at taken:after:1;acmd giveup recover --name m1 --give-up --limit-s 120;adump given-up;abg young run --every-s 10 --abandoned-keep-s 3600;rrtt young 2;snaps young-snaps;adump young-dump;abg run run --every-s 10 --abandoned-keep-s 5 --trace-points $T/rs/A-members/trace.tsv;rrtt run 3; names=m1 hold="
 is "A-*: no name before the kill" "$(rtscen aperson 0/0 "" --trace-points x --kill-at intent:after:1)" \
     "acmd publish publish --limit-s 600 --trace-points x --kill-at intent:after:1;case_error no name in the trace before the kill; names=- hold="
 

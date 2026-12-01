@@ -725,6 +725,20 @@ run_rounds_then_term() {
     await_rounds "$1" 1000000 0 || true
     echo "$EPOCHREALTIME" > "$CDIR/$1.ended-at"
 }
+# LABEL N: N round lines, then SIGTERM wherever the run is, for a run
+# whose rounds fill their tick (Z's run2: with the store down a settle
+# waits for the next tick), so that no time between two rounds comes.
+# The round under way ends with its line after the signal.
+rounds_then_term() {
+    if ! await_rounds "$1" "$2" $((120 * $2)); then
+        verdict rounds "the run printed $(rt_rounds "$1") round lines, not $2: $(tail -n 2 "$CDIR/$1.err")"
+    fi
+    kill -TERM "$AGENT_PID" 2>/dev/null || true
+    echo "$EPOCHREALTIME" > "$CDIR/$1.term-at"
+    await_agent "$1" 60
+    await_rounds "$1" 1000000 0 || true
+    echo "$EPOCHREALTIME" > "$CDIR/$1.ended-at"
+}
 # run: three rounds, then SIGTERM between two (exit 0).
 scen_run() {
     shift
@@ -1376,11 +1390,12 @@ rec_afail() {
 # - S (stuck): `run --keep 1`; after round 1 the rig holds POOL/c1@t1
 #   (tag skz-rig; held.rounds), so that t1's destroy fails at c1 once its
 #   ref is retired (round 3: a round retires before it settles, so t2
-#   counts from round 3 on); after round 4, in which t2 is retired while
-#   t1 is still stuck, the record is dumped (stuck-dump.*), the
-#   snapshots listed (stuck-snaps.txt) and node B asked (stuck-row.txt);
-#   then the hold is released (released.rounds) and the run goes on to
-#   round 7.
+#   counts from round 3 on); after round 4, once the first `retired`
+#   line (t2's, while t1 is still stuck) is out and its round's line
+#   too (each wait bounded: 120 s and 60 s), the record is dumped
+#   (stuck-dump.*), the snapshots listed (stuck-snaps.txt) and node B
+#   asked (stuck-row.txt); then the hold is released (released.rounds)
+#   and the run goes on to round 7.
 # - X-retire, X-retain, X-destroy (retkill): `run --keep 1` killed at
 #   retire:after:1, retain:before:1 or destroy-member:after:1 (round 3's
 #   retire of t1); killed-snaps.txt after the kill; then run2, two
@@ -1388,13 +1403,22 @@ rec_afail() {
 # - B (backlog): `run --keep 60`, ten rounds, SIGTERM; then run2 `--keep
 #   1`, three rounds: nine names or more to retire at once, at most
 #   eight a round.
+# - Z (storedown, #182): `run --keep 60`, four rounds; the store frozen
+#   (freeze; marks freeze-Z and thaw-Z), run2 `--keep 1`, three rounds,
+#   with three names marked and every retire refused, signalled after
+#   its third round line (rounds_then_term); the store thawed, then run
+#   `--keep 1`, three rounds.
 # - A-old (aold): the store frozen; `run --age-max-s 8
 #   --abandoned-keep-s 5`: the store thaws after round 1, round 1's
 #   publish is given up as too old in the round after (given-up.* dumped
 #   once its `abandoned` line is out), four rounds.
 # - A-nothing, A-members (aperson): `publish` killed at intent:after:1
 #   or taken:after:1, then `recover --name T --give-up` (giveup.*,
-#   given-up.*), then `run --abandoned-keep-s 5` (run.*), three rounds.
+#   given-up.*), then `run --abandoned-keep-s 5` (run.*), three rounds,
+#   with --trace-points into the case's trace.tsv. A-members runs
+#   `run --abandoned-keep-s 3600` (young.*), two rounds, before it, and
+#   then lists the snapshots (young-snaps.txt) and dumps the record
+#   (young-dump.*).
 #
 # agent_retain_check.py judges the course.
 RIG_TAG=skz-rig
@@ -1477,7 +1501,7 @@ ret_keep() {
 # S: t1's destroy fails at c1, held by the rig until round 4 is over
 # and t2 is said retired.
 ret_stuck() {
-    local t1
+    local t1 r
     abg publish run --every-s "$RUN_EVERY" --keep 1 "$@"
     if ! await_rounds publish 1 120 || ! t1=$(rt_first publish) || [ -z "$t1" ]; then
         case_error "round 1 published no name: $(tail -n 2 "$CDIR/publish.err")"
@@ -1492,9 +1516,13 @@ ret_stuck() {
     fi
     # t2's retire, the first while t1 is held, is due in round 4 when
     # each round settles its own publish; a settle a round late moves it
-    # on, so the hold stays until it is said (bounded: the check judges
+    # on, so the hold stays until it is said and its round has ended
+    # (`retired` comes before the round's line; bounded: the check judges
     # what came, and calls a t2 not yet due the rig's error).
-    astamp publish 120 '^retired ' || true
+    if astamp publish 120 '^retired '; then
+        r=$(awk '/^round /{ n++ } /^retired /{ print n + 1; exit }' "$CDIR/publish.out" 2>/dev/null)
+        [ -z "$r" ] || await_rounds publish "$r" 60 || true
+    fi
     adump stuck-dump
     rt_snaps stuck-snaps
     snaprow "$t1" stuck-row.txt || true
@@ -1513,6 +1541,22 @@ ret_retkill() {
     run_rounds_then_term run2 2
 }
 # B: ten names kept, then --keep 1.
+# Z: the retires of a round while object storage is down (#182): four
+# names published with --keep 60, then the store frozen (freeze-Z) and
+# `run --keep 1` (run2) for three rounds, three names marked and each
+# retire refused, signalled where it is (its rounds fill their tick: a
+# publish begun does not settle); then the store thawed (thaw-Z) and
+# `run --keep 1` (run) for three rounds, which retires them.
+ret_storedown() {
+    abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
+    run_rounds_then_term publish 4
+    freeze
+    abg run2 run --every-s "$RUN_EVERY" --keep 1
+    rounds_then_term run2 3
+    thaw
+    abg run run --every-s "$RUN_EVERY" --keep 1
+    run_rounds_then_term run 3
+}
 ret_backlog() {
     abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
     run_rounds_then_term publish 10
@@ -1534,8 +1578,8 @@ ret_aold() {
     run_rounds_then_term publish 4
 }
 # A-nothing, A-members: a person's give-up after the kill. A-members
-# first runs two rounds with the default --abandoned-keep-s (24 h), which
-# must leave the name as it is; the run with 5 s writes its points to
+# first runs two rounds with --abandoned-keep-s 3600, which must leave
+# the name as it is (a keep given that the agent took as 0 would not); the run with 5 s writes its points to
 # the case's trace (look-given-up before destroy-member).
 ret_aperson() {
     local t
@@ -1549,7 +1593,7 @@ ret_aperson() {
     acmd giveup recover --name "$t" --give-up --limit-s 120
     adump given-up
     if [ "${CDIR##*/}" = A-members ]; then
-        abg young run --every-s "$RUN_EVERY"
+        abg young run --every-s "$RUN_EVERY" --abandoned-keep-s 3600
         run_rounds_then_term young 2
         rt_snaps young-snaps
         adump young-dump
@@ -1566,6 +1610,7 @@ rec_aretain() {
     rcase X-retain retkill retain:before:1
     rcase X-destroy retkill destroy-member:after:1
     rcase B backlog
+    rcase Z storedown
     rcase A-old aold
     rcase A-nothing aperson intent:after:1
     rcase A-members aperson taken:after:1

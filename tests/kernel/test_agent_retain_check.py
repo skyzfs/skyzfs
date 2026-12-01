@@ -19,6 +19,8 @@ POOL = rc.POOL
 PID = 4242
 KILLED = 'skyzfs-agent: test hook --kill-at: killed at {} {} ({})'
 CUT = 'killed here'
+# In a case's 'retires': a mark of the rig at that point of the log.
+MARK = 'mark'
 STUCK_SAID = ('skyzfs-agent: report s1 not-retired: tried again at the next round: zfs destroy skzcut/c1@s1: '
               'cannot destroy snapshot skzcut/c1@s1: dataset is busy')
 
@@ -44,15 +46,18 @@ def out_text(rounds):
     """[[item]] -> a run's stdout: each round's items, then its line. An
     item is ('snap', t), ('retired', t), ('abandoned', t, why),
     ('forgotten', t, why), or ('begun', t), which names the round line's
-    begun= and prints nothing (by default the round's last snap, or -);
-    a round whose last item is CUT was cut by a kill (no round line)."""
+    begun= and prints nothing (by default the round's last snap, or -),
+    or ('failed',), which makes the round line `failed`; a round whose
+    last item is CUT was cut by a kill (no round line)."""
     out = []
     for n, items in enumerate(rounds, 1):
-        begun = '-'
+        begun, how = '-', 'ok'
         for it in items:
             if it == CUT:
                 continue
-            if it[0] == 'begun':
+            if it[0] == 'failed':
+                how = 'failed'
+            elif it[0] == 'begun':
                 begun = it[1]
             elif it[0] == 'snap':
                 begun = it[1]
@@ -62,7 +67,7 @@ def out_text(rounds):
             else:
                 out.append(f'{it[0]} {it[1]} {it[2]}')
         if not items or items[-1] != CUT:
-            out.append(f'round {n} ok took_ms=1200 late_ms=0 skipped=0 begun={begun} under_way=0 synced=0 bound=0')
+            out.append(f'round {n} {how} took_ms=1200 late_ms=0 skipped=0 begun={begun} under_way=0 synced=0 bound=0')
     return ''.join(ln + '\n' for ln in out)
 
 
@@ -116,6 +121,17 @@ def model():
                           [('retired', bs[10]), ('snap', bs[12])]]},
         'kept': bs[11:], 'retired': bs[:11], 'retires': [(t, 'retired') for t in bs[:11]],
     }
+    # Z: four names at --keep 60; the store down for run2's three rounds,
+    # each asking w1 once, refused store; then run retires w1 to w4.
+    m['Z'] = {
+        'runs': {'publish': [[('snap', 'w1')], [('snap', 'w2')], [('snap', 'w3')], [('snap', 'w4')]],
+                 'run2': [[], [], []],
+                 'run': [[('retired', 'w1'), ('retired', 'w2'), ('retired', 'w3')], [('snap', 'w5')],
+                         [('retired', 'w4'), ('snap', 'w6')]]},
+        'kept': ['w5', 'w6'], 'retired': ['w1', 'w2', 'w3', 'w4'],
+        'retires': [(MARK, 'freeze-Z')] + [('w1', 'refused store')] * 3 + [(MARK, 'thaw-Z')]
+        + [(t, 'retired') for t in ('w1', 'w2', 'w3', 'w4')],
+    }
     m['A-old'] = {
         'runs': {'publish': [[('begun', 'a1')], [('abandoned', 'a1', 'too-old'), ('snap', 'a2')],
                              [('retired', 'a1'), ('snap', 'a3')], [('snap', 'a4')]]},
@@ -134,12 +150,13 @@ def model():
             'files': {'names.txt': f'{t}1\n', 'giveup.out': f'abandoned {t}1 person\n', 'giveup.rc': '3\n',
                       'given-up.txt': f'volume ab\nabandoned {t}1 why=person at_ms=1 left={left}\n'},
         }
-    # A-members: two rounds with the default keep first, then the run
+    # A-members: two rounds with a keep of 3600 s first, then the run
     # with 5 s, which looks snap/m1 up before it destroys m1's members.
     a = m['A-members']
     a['runs'] = {'publish': [], 'young': [[('snap', 'my1')], [('snap', 'my2')]], 'run': a['runs']['run']}
     a['kept'] = ['my1', 'my2'] + a['kept']
     a['files']['young-dump.txt'] = 'volume ab\nabandoned m1 why=person at_ms=1 left=members:4\n'
+    a['files']['young-dump.rc'] = '0\n'
     a['files']['young-snaps.txt'] = snaps_text(['m1', 'my1', 'my2'])
     a['files']['trace.tsv'] = trace_text([('take', 'after', 'm1'), ('taken', 'before', 'm1'), ('taken', 'after', 'm1')]
                                          + [('look-given-up', s, 'm1') for s in ('before', 'after')]
@@ -158,6 +175,7 @@ def trace_text(points, ns=1000):
 def write(d, m, log_extra=(), watch='1\tok head 3\n'):
     """The course's files in D from the model M."""
     log = [f'1000\t{PID}\tstart\t0\t-\t-\t-\t64']
+    marks = []
     ns = 1000
     cases = []
     for cid in rc.CASES:
@@ -195,8 +213,12 @@ def write(d, m, log_extra=(), watch='1\tok head 3\n'):
         counts = {k: 0 for k in rc.STATUS_KEYS}
         for r in c['retires']:
             t, a = r[:2]
-            counts[rc.ANSWER_KEY[a]] += 1
             ns += 10
+            if t == MARK:
+                marks.append(f'{ns}\t{a}')
+                continue
+            if a in rc.ANSWER_KEY:
+                counts[rc.ANSWER_KEY[a]] += 1
             log.append(f'{ns}\t{PID}\tpublish\t-\tretire\t-\t-\t{t} {a} commit={r[2] if len(r) > 2 else commit_of(t)}')
         base = {'publish_retired': 7, 'publish_retire_gone': 2, 'publish_retire_other': 0}
         files.setdefault('status-before.txt', 'version 20\n' + ''.join(f'{k} {v}\n' for k, v in base.items()))
@@ -214,6 +236,8 @@ def write(d, m, log_extra=(), watch='1\tok head 3\n'):
         f.write(''.join(ln + '\n' for ln in log))
     with open(os.path.join(d, 'cases.tsv'), 'w') as f:
         f.write(''.join(ln + '\n' for ln in cases))
+    with open(os.path.join(d, 'marks.tsv'), 'w') as f:
+        f.write(''.join(ln + '\n' for ln in marks))
     with open(os.path.join(d, 'watch.log'), 'w') as f:
         f.write(watch)
 
@@ -240,12 +264,13 @@ class Whole(unittest.TestCase):
         self.assertEqual(st, 0)
         for key in ('pin_K_retired', 'pin_K_keep', 'pin_K_retired_in_round', 'pin_K_others_kept', 'pin_K_request_log',
                     'ctl_K_keep_3', 'ctl_K_left', 'pin_S_stuck', 'pin_S_children_first', 'pin_S_said',
-                    'pin_S_others_go_on', 'pin_S_released', 'pin_S_request_log', 'pin_X-retire_said',
+                    'pin_S_rounds_held', 'pin_S_others_go_on', 'pin_S_released', 'pin_S_request_log', 'pin_X-retire_said',
                     'pin_X-retire_request_log', 'pin_X-retire_nothing_destroyed', 'pin_X-retain_said',
                     'pin_X-destroy_first_member', 'pin_B_kept_60', 'pin_B_retired', 'pin_B_steps', 'obs_B_rounds',
                     'pin_A-old_left', 'pin_A-old_retired', 'pin_A-nothing_left', 'pin_A-nothing_dropped',
                     'pin_A-members_left', 'pin_A-members_retired', 'pin_A-members_kept_young',
-                    'pin_A-members_looked_first', 'pin_watcher_reads'):
+                    'pin_A-members_looked_first', 'pin_Z_one_a_round', 'pin_Z_none_while_down', 'pin_Z_retired_after',
+                    'obs_Z_down', 'pin_watcher_reads'):
             self.assertIn(key, v)
         for cid in rc.CASES:
             for p in ('record_reads', 'retired_gone', 'kept', 'holds', 'status'):
@@ -470,11 +495,14 @@ class Keep(unittest.TestCase):
         fails(self, ch, 'premise_K_others', 'ERROR', 2)
 
     def test_a_guid_not_read(self):
-        for line in (f'remade\t{POOL}/c2@k1\t\t301', f'remade\t{POOL}/c2@k1\t300\t-'):
-            with self.subTest(line=line):
+        for text in (f'late\t{POOL}/late@k1\t-\t501\nremade\t{POOL}/c2@k1\t\t301\n',
+                     f'late\t{POOL}/late@k1\t-\t501\nremade\t{POOL}/c2@k1\t300\t-\n',
+                     f'late\t{POOL}/late@k1\t-\t\nremade\t{POOL}/c2@k1\t300\t301\n'):
+            with self.subTest(text=text):
                 def ch(m):
-                    m['K']['files']['others.tsv'] = f'late\t{POOL}/late@k1\t-\t501\n{line}\n'
-                fails(self, ch, 'premise_K_others', 'ERROR', 2)
+                    m['K']['files']['others.tsv'] = text
+                _, d = fails(self, ch, 'premise_K_others', 'ERROR', 2)
+                self.assertIn('a GUID that is not a number', d['premise_K_others'])
 
     def test_too_few_names(self):
         def ch(m):
@@ -639,6 +667,35 @@ class Stuck(unittest.TestCase):
         def ch(m):
             m['S']['files']['released.rounds'] = '2\n'
         fails(self, ch, 'premise_S_held', 'ERROR', 2)
+
+    def test_rounds_failed_while_held(self):
+        # #183's F1a: a stuck name that holds up the rounds (a destroy
+        # refused taken as an error: the round fails and does not
+        # settle) moves s2's due round past the release. That is the
+        # agent's doing: a verdict, not the rig's error.
+        def ch(m):
+            m['S']['runs']['publish'] = [[('snap', 's1')], [('snap', 's2')], [('failed',)], [('failed',)],
+                                         [('retired', 's1'), ('snap', 's3')], [('snap', 's4')],
+                                         [('retired', 's2'), ('retired', 's3'), ('snap', 's5')]]
+        v, d = fails(self, ch, 'pin_S_rounds_held')
+        self.assertIn('round 3, 4 failed while s1 was held', d['pin_S_rounds_held'])
+        self.assertEqual(v['premise_S_held'], 'ok', d['premise_S_held'])
+        self.assertEqual(v['pin_S_others_go_on'], 'FAILED', d['pin_S_others_go_on'])
+
+    def test_one_round_failed_while_held(self):
+        def ch(m):
+            m['S']['runs']['publish'][1] = [('snap', 's2'), ('failed',)]
+        v, d = fails(self, ch, 'pin_S_rounds_held')
+        self.assertIn('round 2 failed while s1 was held', d['pin_S_rounds_held'])
+
+    def test_a_round_failed_outside_the_hold(self):
+        for n in (1, 5):
+            with self.subTest(round=n):
+                def ch(m):
+                    m['S']['runs']['publish'][n - 1] = m['S']['runs']['publish'][n - 1] + [('failed',)]
+                st, v, d = run(ch)
+                self.assertEqual(v['pin_S_rounds_held'], 'ok', d['pin_S_rounds_held'])
+                self.assertEqual(st, 0, {k: x for k, x in v.items() if x not in ('ok', 'INFO', 'CAUGHT')})
 
     def test_a_settle_a_round_late(self):
         # #181's F1: s3's publish settled in round 4, so s2 was due in
@@ -837,6 +894,105 @@ class Young(unittest.TestCase):
             m['A-members']['files']['trace.tsv'] = 'x\tlook-given-up\tafter\tm1\n'
         st, v, _ = run(ch)
         self.assertEqual(st, 2)
+
+    def test_a_trace_line_of_another_side(self):
+        # #183's N3: a line that is well formed but for its side.
+        def ch(m):
+            m['A-members']['files']['trace.tsv'] += '9000\tlook-given-up\tduring\tm1\n'
+        st, v, _ = run(ch)
+        self.assertEqual(st, 2)
+        with self.assertRaisesRegex(rc.RigError, 'not ns, effect, side, name'):
+            rc.read_trace('9000\tlook-given-up\tduring\tm1\n')
+
+    def test_the_young_dump_failed(self):
+        # #183's N5: a dump that failed says so, not "no longer given up".
+        def ch(m):
+            m['A-members']['files']['young-dump.rc'] = '6\n'
+            m['A-members']['files']['young-dump.txt'] = ''
+        _, d = fails(self, ch, 'pin_A-members_kept_young')
+        self.assertIn('skyzfs-agent record ended 6 after that run', d['pin_A-members_kept_young'])
+        self.assertNotIn('no longer has', d['pin_A-members_kept_young'])
+
+
+class StoreDown(unittest.TestCase):
+    @staticmethod
+    def down(answers):
+        def ch(m):
+            m['Z']['retires'] = ([(MARK, 'freeze-Z')] + answers + [(MARK, 'thaw-Z')]
+                                 + [(t, 'retired') for t in ('w1', 'w2', 'w3', 'w4')])
+        return ch
+
+    def test_every_marked_name_asked_each_round(self):
+        # The agent before #182: each refused retire cost one step, and
+        # the round went on to the next name.
+        v, d = fails(self, self.down([(t, 'refused store') for _ in range(3) for t in ('w1', 'w2', 'w3')]),
+                     'pin_Z_one_a_round')
+        self.assertIn('9 retires asked while the store was down, over 3 rounds of run2', d['pin_Z_one_a_round'])
+
+    def test_one_round_asks_two(self):
+        fails(self, self.down([('w1', 'refused store'), ('w2', 'refused store')] + [('w1', 'refused store')] * 2),
+              'pin_Z_one_a_round')
+
+    def test_refused_stopped(self):
+        st, v, d = run(self.down([('w1', 'refused stopped')] * 3))
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+        self.assertIn('refused stopped 3', d['obs_Z_down'])
+
+    def test_rounds_that_ask_nothing(self):
+        st, v, d = run(self.down([('w1', 'refused store')]))
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+
+    def test_lines_after_the_thaw_are_not_counted(self):
+        def ch(m):
+            m['Z']['retires'][5:5] = [('w1', 'refused store')] * 3
+        st, v, d = run(ch)
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+
+    def test_no_refusal_while_down(self):
+        for answers in ([], [('w1', 'refused asked')] * 3):
+            with self.subTest(answers=answers):
+                _, d = fails(self, self.down(answers), 'premise_Z_down', 'ERROR', 2)
+                self.assertIn('no retire while the store was down was refused stopped or store', d['premise_Z_down'])
+
+    def test_no_marks(self):
+        for drop in ('freeze-Z', 'thaw-Z'):
+            with self.subTest(drop=drop):
+                def ch(m):
+                    m['Z']['retires'] = [r for r in m['Z']['retires'] if r != (MARK, drop)]
+                fails(self, ch, 'premise_Z_down', 'ERROR', 2)
+
+    def test_marks_the_wrong_way(self):
+        def ch(m):
+            r = m['Z']['retires']
+            r[0], r[4] = (MARK, 'thaw-Z'), (MARK, 'freeze-Z')
+        fails(self, ch, 'premise_Z_down', 'ERROR', 2)
+
+    def test_too_few_names_or_rounds(self):
+        def ch(m):
+            m['Z']['runs']['publish'] = m['Z']['runs']['publish'][:3]
+        fails(self, ch, 'premise_Z_down', 'ERROR', 2)
+
+        def ch1(m):
+            m['Z']['runs']['run2'] = [[]]
+            m['Z']['retires'][1:4] = [('w1', 'refused store')]
+        fails(self, ch1, 'premise_Z_down', 'ERROR', 2)
+
+    def test_a_retire_landed_while_down(self):
+        def ch(m):
+            m['Z']['retires'][3] = ('w1', 'gone')
+        v, d = fails(self, ch, 'pin_Z_none_while_down')
+        self.assertIn('w1 answered gone while the store was down', d['pin_Z_none_while_down'])
+
+    def test_run2_said_retired(self):
+        def ch(m):
+            m['Z']['runs']['run2'][1] = [('retired', 'w9')]
+        v, d = fails(self, ch, 'pin_Z_none_while_down')
+        self.assertIn('run2 said w9 retired', d['pin_Z_none_while_down'])
+
+    def test_not_retired_after(self):
+        def ch(m):
+            m['Z']['runs']['run'][2] = [('snap', 'w6')]
+        fails(self, ch, 'pin_Z_retired_after')
 
 
 class Kill(unittest.TestCase):
@@ -1092,6 +1248,8 @@ class Reading(unittest.TestCase):
                           ('round', None, 2), ('forgotten', 't9', 3)])
         self.assertEqual(lines[-1]['why'], '(why so)')
         self.assertEqual(lines[4]['took_ms'], 7)
+        self.assertEqual([ln['ok'] for ln in rc.read_out('round 1 ok took_ms=5 late_ms=0\nround 2 failed took_ms=5 '
+                                                         'late_ms=0\n')], [True, False])
 
     def test_dump(self):
         d = rc.read_dump('volume ab\npublished t1 commit=ab group=3 members=4 at_ms=1 retire=-\n'
@@ -1122,11 +1280,13 @@ class Reading(unittest.TestCase):
 
     def test_the_tables(self):
         self.assertEqual(rc.STEPS_MAX, 8)
-        self.assertEqual(rc.CASES, ('K', 'S', 'X-retire', 'X-retain', 'X-destroy', 'B', 'A-old', 'A-nothing',
+        self.assertEqual(rc.CASES, ('K', 'S', 'X-retire', 'X-retain', 'X-destroy', 'B', 'Z', 'A-old', 'A-nothing',
                                     'A-members'))
+        self.assertEqual(rc.REFUSING, ('refused stopped', 'refused store'))
         self.assertEqual(rc.X_WANT, {'X-retire': (['retired', 'gone'], 0, 1), 'X-retain': (['retired'], 1, 1),
                                      'X-destroy': (['retired'], 0, 1)})
-        src = open(os.path.join(HERE, 'agent-record.sh')).read()
+        with open(os.path.join(HERE, 'agent-record.sh')) as f:
+            src = f.read()
         for cid in rc.CASES:
             self.assertIn(f'rcase {cid} ', src)
         for cid, kill in rc.KILLS.items():
