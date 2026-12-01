@@ -43,6 +43,26 @@ Publish rig, run 46726409903, ubuntu-26.04: 176 ok, 2 CAUGHT,
 `e3 refused asked`) and pkillret (`k1 gone`); each line names the commit
 asked, and the refusal `other` the commit snap/T named.
 
-## Daemon rig
+## Daemon rig (run 46726409872)
 
-DAEMON_PLACEHOLDER
+It ran because the pull request touches tests/kernel/: the daemon on
+24.04, 26.04 and 26.04-arm, and the stand-in on 24.04 and 26.04. Every
+job's summary says "Every pin and every control is as the table `EXPECTED`
+in `tests/kernel/daemon_check.py` has it".
+
+- Daemon, on each of the three images: 54 PASS, 13 WEAKER,
+  12 NOT_EXERCISED, 2 NA, 1 WAITING (pin_failed_volume_while_a_request_is_held,
+  as documented), and 5 FAIL. The 5 FAILs are the controls:
+  ctl_torn_overlapping_writes, ctl_kill_without_reissue,
+  ctl_volume_that_does_not_fail, ctl_hold_too_short and
+  ctl_g_old_content_after_good_sync.
+- Stand-in, on each of the two images: 31 PASS, 15 WEAKER,
+  10 NOT_EXERCISED, 26 WAITING, and 5 FAIL (the controls), all as
+  expected.
+
+## At the end
+
+Every check run at 95f1b01 had completed by 20:15 UTC: none failed, and
+none was still running. The cancelled runs are the first set's. There were
+no comments and no reviews on the pull request (Codex included) when it
+was read again at the end.

@@ -24,7 +24,9 @@ kernel run. T1 to T4: every plant of #181's review is now caught, each by
 the test aimed at it. pin_retire_lines' strictness cannot fail the head's
 daemon, and pin_R-rewind_first_ask_accepted is what `sync_past` does.
 Kernel runs at the head: agent rig rt 103 ok, 2 CAUGHT, exit 0; r 99 ok,
-exit 0; publish rig 176 ok, 2 CAUGHT, exit 0.
+exit 0; k 1067 ok; publish rig 176 ok, 2 CAUGHT, exit 0; the daemon rig,
+daemon and stand-in, as EXPECTED on every image. Every check is complete
+and green (`ci.md`).
 
 ## Findings, most severe first
 
