@@ -143,6 +143,7 @@ def model():
     a['runs'] = {'publish': [], 'young': [[('snap', 'my1')], [('snap', 'my2')]], 'run': a['runs']['run']}
     a['kept'] = ['my1', 'my2'] + a['kept']
     a['files']['young-dump.txt'] = 'volume ab\nabandoned m1 why=person at_ms=1 left=members:4\n'
+    a['files']['young-dump.rc'] = '0\n'
     a['files']['young-snaps.txt'] = snaps_text(['m1', 'my1', 'my2'])
     a['files']['trace.tsv'] = trace_text([('take', 'after', 'm1'), ('taken', 'before', 'm1'), ('taken', 'after', 'm1')]
                                          + [('look-given-up', s, 'm1') for s in ('before', 'after')]
@@ -473,11 +474,14 @@ class Keep(unittest.TestCase):
         fails(self, ch, 'premise_K_others', 'ERROR', 2)
 
     def test_a_guid_not_read(self):
-        for line in (f'remade\t{POOL}/c2@k1\t\t301', f'remade\t{POOL}/c2@k1\t300\t-'):
-            with self.subTest(line=line):
+        for text in (f'late\t{POOL}/late@k1\t-\t501\nremade\t{POOL}/c2@k1\t\t301\n',
+                     f'late\t{POOL}/late@k1\t-\t501\nremade\t{POOL}/c2@k1\t300\t-\n',
+                     f'late\t{POOL}/late@k1\t-\t\nremade\t{POOL}/c2@k1\t300\t301\n'):
+            with self.subTest(text=text):
                 def ch(m):
-                    m['K']['files']['others.tsv'] = f'late\t{POOL}/late@k1\t-\t501\n{line}\n'
-                fails(self, ch, 'premise_K_others', 'ERROR', 2)
+                    m['K']['files']['others.tsv'] = text
+                _, d = fails(self, ch, 'premise_K_others', 'ERROR', 2)
+                self.assertIn('a GUID that is not a number', d['premise_K_others'])
 
     def test_too_few_names(self):
         def ch(m):
@@ -869,6 +873,24 @@ class Young(unittest.TestCase):
             m['A-members']['files']['trace.tsv'] = 'x\tlook-given-up\tafter\tm1\n'
         st, v, _ = run(ch)
         self.assertEqual(st, 2)
+
+    def test_a_trace_line_of_another_side(self):
+        # #183's N3: a line that is well formed but for its side.
+        def ch(m):
+            m['A-members']['files']['trace.tsv'] += '9000\tlook-given-up\tduring\tm1\n'
+        st, v, _ = run(ch)
+        self.assertEqual(st, 2)
+        with self.assertRaisesRegex(rc.RigError, 'not ns, effect, side, name'):
+            rc.read_trace('9000\tlook-given-up\tduring\tm1\n')
+
+    def test_the_young_dump_failed(self):
+        # #183's N5: a dump that failed says so, not "no longer given up".
+        def ch(m):
+            m['A-members']['files']['young-dump.rc'] = '6\n'
+            m['A-members']['files']['young-dump.txt'] = ''
+        _, d = fails(self, ch, 'pin_A-members_kept_young')
+        self.assertIn('skyzfs-agent record ended 6 after that run', d['pin_A-members_kept_young'])
+        self.assertNotIn('no longer has', d['pin_A-members_kept_young'])
 
 
 class Kill(unittest.TestCase):

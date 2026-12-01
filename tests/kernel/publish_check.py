@@ -103,9 +103,9 @@ neither its ref nor its row between the kill and the take-over
 transaction landed, and one transaction deletes both, so either left,
 torn or whole, is a verdict and not the rig's error. The request log's
 `retire` lines, by instance, must be RETIRES: the killed instance wrote
-none for k1. Where the lines name commits (M2.7b-2), each must name the
-commit asked and, after `refused other`, the one snap/T named; a daemon
-from before writes neither, and both forms are read.
+none for k1. Each line must name the commit asked (` commit=H`, since
+M2.7b-2) and, after `refused other`, the one snap/T named (` found=H2`);
+a line that names no commit, a daemon's from before M2.7b-2, is wrong.
 
 A publish waiting for its cut across a rewind import (prewindf: the
 newest group's root block zeroed, then `zpool import -F`, which on this

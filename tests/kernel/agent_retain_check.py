@@ -729,8 +729,11 @@ def judge_young(c, k, j, t, g):
     n = len(named(young, 'round'))
     bad = [] if n >= 2 else [f'{n} rounds, not 2']
     bad += [f"it said: {ln['kind']} {t}" for ln in young if ln.get('name') == t]
+    rc = c.text('young-dump.rc').strip()
     yd = read_dump(c.text('young-dump.txt'))
-    if t not in yd['abandoned']:
+    if rc != '0':
+        bad.append(f'skyzfs-agent record ended {rc or "-"} after that run')
+    elif t not in yd['abandoned']:
         bad.append(f'the record no longer has {t} given up')
     m = re.fullmatch(r'members:([0-9]+)', g.get('left', ''))
     left = at(read_snaps(c.text('young-snaps.txt')), t)

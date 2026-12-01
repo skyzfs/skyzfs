@@ -1376,11 +1376,12 @@ rec_afail() {
 # - S (stuck): `run --keep 1`; after round 1 the rig holds POOL/c1@t1
 #   (tag skz-rig; held.rounds), so that t1's destroy fails at c1 once its
 #   ref is retired (round 3: a round retires before it settles, so t2
-#   counts from round 3 on); after round 4, in which t2 is retired while
-#   t1 is still stuck, the record is dumped (stuck-dump.*), the
-#   snapshots listed (stuck-snaps.txt) and node B asked (stuck-row.txt);
-#   then the hold is released (released.rounds) and the run goes on to
-#   round 7.
+#   counts from round 3 on); after round 4, once the first `retired`
+#   line (t2's, while t1 is still stuck) is out and its round's line
+#   too (each wait bounded: 120 s and 60 s), the record is dumped
+#   (stuck-dump.*), the snapshots listed (stuck-snaps.txt) and node B
+#   asked (stuck-row.txt); then the hold is released (released.rounds)
+#   and the run goes on to round 7.
 # - X-retire, X-retain, X-destroy (retkill): `run --keep 1` killed at
 #   retire:after:1, retain:before:1 or destroy-member:after:1 (round 3's
 #   retire of t1); killed-snaps.txt after the kill; then run2, two
@@ -1394,7 +1395,11 @@ rec_afail() {
 #   once its `abandoned` line is out), four rounds.
 # - A-nothing, A-members (aperson): `publish` killed at intent:after:1
 #   or taken:after:1, then `recover --name T --give-up` (giveup.*,
-#   given-up.*), then `run --abandoned-keep-s 5` (run.*), three rounds.
+#   given-up.*), then `run --abandoned-keep-s 5` (run.*), three rounds,
+#   with --trace-points into the case's trace.tsv. A-members runs
+#   `run --abandoned-keep-s 3600` (young.*), two rounds, before it, and
+#   then lists the snapshots (young-snaps.txt) and dumps the record
+#   (young-dump.*).
 #
 # agent_retain_check.py judges the course.
 RIG_TAG=skz-rig
