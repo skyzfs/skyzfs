@@ -1,0 +1,24 @@
+== head 95f1b01
+broken: stuck name stalls its rounds (no retires, no settles), released 16: exit 2
+    premise_S_held ERROR: [rig] s2 was due in round 18 (s3 published in round 17), after the hold was let go after round 16
+broken: the same, released 4 (the base recorder): exit 2
+    premise_S_held ERROR: [rig] s2 was due in round 6 (s3 published in round 5), after the hold was let go after round 4
+correct, round 3 slipped, released counted before round 5 line: exit 2
+    premise_S_held ERROR: [rig] s2 was due in round 5 (s3 published in round 4), after the hold was let go after round 4
+correct, round 3 slipped, released counted after round 5 line: exit 0
+correct, round 2 slipped (s1, s2 due in round 4): exit 0
+correct, rounds 2 and 3 slipped, released 4: exit 2
+    premise_S_held ERROR: [rig] s2 was due in round 5 (s3 published in round 4), after the hold was let go after round 4
+correct, rounds 2 and 3 slipped, released 5: exit 0
+broken: keeps N+2, astamp returns mid-round 5, released 4: exit 1
+    pin_S_others_go_on FAILED: [server] s2 said retired in round 5, not by round 4
+broken: keeps N+2, released 5: exit 0
+broken: stuck name blocks the others, released 16: exit 1
+    pin_S_others_go_on FAILED: [server] s2 said retired in round 17, not by round 16
+== base 4223317 (the check before #183)
+broken: stuck name stalls its rounds (no retires, no settles), released 16: exit 1
+    pin_S_others_go_on FAILED: [server] s2 said retired in round 18, not by round 16
+broken: the same, released 4 (the base recorder): exit 1
+    pin_S_others_go_on FAILED: [server] s2 said retired in round 6, not by round 4
+correct, round 3 slipped, released counted before round 5 line: exit 1
+    pin_S_others_go_on FAILED: [server] s2 said retired in round 5, not by round 4

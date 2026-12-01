@@ -1,0 +1,12 @@
+destroys at once, said: exit 1
+    pin_A-members_retired FAILED: [server] `retired m1` said 0 times
+    pin_A-members_kept_young FAILED: [kernel and server] it said: retired m1; the record no longer has m1 given up; 0 snapshots @m1 on the pool, not the 4 it was given up with
+    pin_A-members_looked_first FAILED: [server] no look-given-up of it in the trace; no destroy-member of it in the trace
+destroys at once, silently: exit 1
+    pin_A-members_retired FAILED: [server] `retired m1` said 0 times
+    pin_A-members_kept_young FAILED: [kernel and server] the record no longer has m1 given up; 0 snapshots @m1 on the pool, not the 4 it was given up with
+    pin_A-members_looked_first FAILED: [server] no look-given-up of it in the trace; no destroy-member of it in the trace
+destroys with no look: exit 1
+    pin_A-members_looked_first FAILED: [server] no look-given-up of it in the trace
+looks after the destroys: exit 1
+    pin_A-members_looked_first FAILED: [server] a destroy-member of it came before its look-given-up was answered
