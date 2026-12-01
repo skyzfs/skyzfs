@@ -14,6 +14,25 @@ Counts of the result lines in each job's log (ok / FAILED / ERROR / CAUGHT / INF
 46744512533  the agent through skyzfsd, rt, ubuntu-26.04      ok=113 FAILED=1 ERROR=0 CAUGHT=2 INFO=3 done: worst exit 1
 ```
 
+The pull request's own run at the head (46754256545, the same eight parts),
+counted with one pattern for every part (result lines `aPART: name: RESULT`;
+CAUGHT here counts CAUGHT, CAUGHT_AT_SNAPSHOT and CAUGHT_AT_FILES, where the
+table above counted `CAUGHT:` alone, so 3 here is the 1 above):
+
+```
+46754256545  a1   ok=150  FAILED=0 ERROR=0 CAUGHT=3 INFO=39  done: worst exit 0
+46754256545  a2   ok=148  FAILED=0 ERROR=0 CAUGHT=3 INFO=38  done: worst exit 0
+46754256545  d    ok=96   FAILED=0 ERROR=0 CAUGHT=3 INFO=15  done: worst exit 0
+46754256545  f    ok=21   FAILED=0 ERROR=0 CAUGHT=0 INFO=7   done: worst exit 0
+46754256545  fz   ok=21   FAILED=0 ERROR=0 CAUGHT=0 INFO=7   done: worst exit 0
+46754256545  r    ok=99   FAILED=0 ERROR=0 CAUGHT=3 INFO=10  done: worst exit 0
+46754256545  rt   ok=114  FAILED=0 ERROR=0 CAUGHT=2 INFO=3   done: worst exit 0
+46754256545  k    ok=1082 FAILED=0 ERROR=0 CAUGHT=3 INFO=114 done: worst exit 0
+```
+
+k's counts follow how many snapshots its time made (149 node-B pins here,
+151 at the tip's dispatch); nothing FAILED or ERROR in either.
+
 ## Z in the negative control (46744512533: the rig and check of 0587e42, the agent before #182)
 
 ```

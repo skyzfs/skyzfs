@@ -1,0 +1,43 @@
+passes BASE agent_retain_check.py (test_agent_retain_check.py)
+passes BASE agent_check.py (test_agent_check.py)
+passes BASE publish_check.py (test_publish_check_main.py)
+passes BASE agent-record.sh (test_agent_record.sh)
+caught S premise: no due check [agent_retain_check.py]: test_a_settle_a_round_late
+caught S premise: t2 only [agent_retain_check.py]: test_a_settle_a_round_late
+caught S premise: t1 only [agent_retain_check.py]: test_a_settle_a_round_late
+PLANT-ERROR S premise: due one round early: count=0
+PLANT-ERROR S premise: due one round late: count=0
+caught S premise: 2 names enough [agent_retain_check.py]: test_two_names_published
+caught young: lines unread [agent_retain_check.py]: test_destroyed_at_once | test_forgotten_at_once
+PLANT-ERROR young: record unread: count=0
+caught young: count unread [agent_retain_check.py]: test_a_member_destroyed
+caught young: one round enough [agent_retain_check.py]: test_one_round
+caught young: missing run passes [agent_retain_check.py]: test_no_young_run
+caught young: not called [agent_retain_check.py]: test_every_pin_holds | test_a_member_destroyed | test_destroyed_at_once
+caught look: order unchecked [agent_retain_check.py]: test_destroyed_before_the_look | test_destroyed_while_the_look_is_asked
+caught look: before side counts [agent_retain_check.py]: test_destroyed_while_the_look_is_asked
+caught look: any name [agent_retain_check.py]: test_a_look_of_another_name
+caught look: no destroy ok [agent_retain_check.py]: test_no_destroy_traced
+caught look: no look ok [agent_retain_check.py]: test_a_look_of_another_name | test_not_looked_up
+caught trace: any line read [agent_retain_check.py]: test_a_trace_line_of_another_side
+caught K others: GUIDs not numbers [agent_retain_check.py]: test_a_guid_not_read | test_a_guid_not_read | test_a_guid_not_read
+caught K others: late GUID unchecked [agent_retain_check.py]: test_a_guid_not_read
+caught retire lines: no commit ok [publish_check.py]: test_retire_lines_that_name_commits
+caught first ask: mark unchecked [agent_check.py]: test_judge_first_ask | test_runrewind_first_ask_not_accepted
+caught first ask: at the mark ok [agent_check.py]: test_judge_first_ask | test_runrewind_first_ask_not_accepted
+caught first ask: answer unchecked [agent_check.py]: test_judge_first_ask
+caught first ask: refusals unchecked [agent_check.py]: test_judge_first_ask | test_runrewind_first_ask_not_accepted
+caught first ask: no mark ok [agent_check.py]: test_judge_first_ask | test_runrewind_first_ask_not_accepted
+caught first ask: last ask read [agent_check.py]: test_first_ask_cut
+caught first ask: pin not put [agent_check.py]: test_runrewind | test_runrewind_first_ask_not_accepted
+PLANT-ERROR rec S: no wait for retired: count=0
+PLANT-ERROR rec S: wait bound 12: count=0
+caught rec A: young for both [agent-record.sh]: FAIL A-nothing: killed, given up, the dump, the run three rounds, traced: got 'acmd publish publish --limit-s 600 --trace-points x --kill-at
+caught rec A: young not run [agent-record.sh]: FAIL A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool and the record read after them: got 'acmd publish publish 
+PLANT-ERROR rec A: young with 5 s: count=0
+caught rec A: young one round [agent-record.sh]: FAIL A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool and the record read after them: got 'acmd publish publish 
+caught rec A: young snaps not read [agent-record.sh]: FAIL A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool and the record read after them: got 'acmd publish publish 
+caught rec A: young dump not read [agent-record.sh]: FAIL A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool and the record read after them: got 'acmd publish publish 
+caught rec A: run not traced [agent-record.sh]: FAIL A-nothing: killed, given up, the dump, the run three rounds, traced: got 'acmd publish publish --limit-s 600 --trace-points x --kill-at
+caught rec K: g0 unchecked [agent-record.sh]: FAIL K: a GUID of c2@t1 that is not read is the rig's error: got 'abg publish run --every-s 10 --keep 2 --trace-points x;await_rounds publis
+MISSED rec K: g0 only empty [agent-record.sh]

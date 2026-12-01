@@ -1,0 +1,50 @@
+passes BASE agent_retain_check.py (test_agent_retain_check.py)
+passes BASE agent-record.sh (test_agent_record.sh)
+caught Z: window open after thaw [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+MISSED Z: window open before freeze [agent_retain_check.py]
+caught Z: window all lines [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+caught Z: one extra a run allowed [agent_retain_check.py]: test_one_round_asks_two
+caught Z: fewer than rounds [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+caught Z: count unchecked [agent_retain_check.py]: test_every_marked_name_asked_each_round | test_one_round_asks_two
+caught Z: rounds of the last run [agent_retain_check.py]: test_too_few_names_or_rounds
+caught Z: rounds of the whole case [agent_retain_check.py]: test_every_marked_name_asked_each_round | test_one_round_asks_two | test_too_few_names_or_rounds
+caught Z: premise refusal unchecked [agent_retain_check.py]: test_marks_the_wrong_way | test_no_refusal_while_down | test_no_refusal_while_down
+caught Z: premise every line refusing [agent_retain_check.py]: test_a_retire_landed_while_down | test_marks_the_wrong_way | test_no_refusal_while_down
+caught Z: REFUSING without store [agent_retain_check.py]: test_lines_after_the_thaw_are_not_counted | test_rounds_that_ask_nothing | test_given_up_in_round_one
+caught Z: REFUSING without stopped [agent_retain_check.py]: test_refused_stopped | test_the_tables
+MISSED Z: premise marks unchecked [agent_retain_check.py]
+caught Z: premise 3 names enough [agent_retain_check.py]: test_too_few_names_or_rounds
+caught Z: premise 1 round enough [agent_retain_check.py]: test_too_few_names_or_rounds
+caught Z: gone while down ok [agent_retain_check.py]: test_a_retire_landed_while_down
+MISSED Z: retired while down ok [agent_retain_check.py]
+caught Z: run2 retired unchecked [agent_retain_check.py]: test_run2_said_retired
+caught Z: retired_after keep 2 [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+caught Z: retired_after unchecked [agent_retain_check.py]: test_not_retired_after
+caught Z: common pins not judged [agent_retain_check.py]: test_every_pin_holds
+caught Z: marks not handed on [agent_retain_check.py]: test_lines_after_the_thaw_are_not_counted | test_refused_stopped | test_rounds_that_ask_nothing
+MISSED Z: names unfiltered [agent_retain_check.py]
+MISSED Z: last mark of a name wins -> first [agent_retain_check.py]
+caught S held: round 1 counted [agent_retain_check.py]: test_a_round_failed_outside_the_hold
+caught S held: release round left out [agent_retain_check.py]: test_rounds_failed_while_held
+caught S held: round after release counted [agent_retain_check.py]: test_a_round_failed_outside_the_hold
+caught S held: ok unread [agent_retain_check.py]: test_one_round_failed_while_held | test_rounds_failed_while_held
+caught S held: pin always ok [agent_retain_check.py]: test_one_round_failed_while_held | test_rounds_failed_while_held
+caught S premise: slip judged after a failed round [agent_retain_check.py]: test_rounds_failed_while_held
+caught read_out: ok always [agent_retain_check.py]: test_lines_belong_to_the_round_after_them | test_one_round_failed_while_held | test_rounds_failed_while_held
+caught young: dump status unread [agent_retain_check.py]: test_the_young_dump_failed
+caught young: dump status and record both said [agent_retain_check.py]: test_the_young_dump_failed
+caught trace: side unchecked [agent_retain_check.py]: test_a_trace_line_of_another_side
+caught K others: late GUID unchecked [agent_retain_check.py]: test_a_guid_not_read
+caught rec S: no wait for the round [agent-record.sh]: FAIL S: the hold kept until the round of t2's retire has ended: got 'astamp publish 120 ^retired ;adump stuck-dump;snaps stuck-snaps;snaprow s1 stuck-row.txt', 
+caught rec S: the round before [agent-record.sh]: FAIL S: the hold kept until the round of t2's retire has ended: got 'astamp publish 120 ^retired ;await_rounds publish 4 60;adump stuck-dump;snaps stuck-snaps',
+caught rec S: wait 600 [agent-record.sh]: FAIL S: the hold kept until the round of t2's retire has ended: got 'astamp publish 120 ^retired ;await_rounds publish 5 600;adump stuck-dump;snaps stuck-snaps'
+caught rec S: wait for one round more [agent-record.sh]: FAIL S: the hold kept until the round of t2's retire has ended: got 'astamp publish 120 ^retired ;await_rounds publish 6 60;adump stuck-dump;snaps stuck-snaps',
+caught rec Z: not run [agent-record.sh]: FAIL aretain: the children, then its cases in order: got 'begin|children|K keep|S stuck|X-retire retkill retire:after:1|X-retain retkill retain:before:1|X-destr
+caught rec Z: run2 between rounds [agent-record.sh]: FAIL Z: keep 60 four rounds, the store frozen, keep 1 three rounds, the store thawed, keep 1 three rounds: got 'abg publish run --every-s 10 --keep 60 --trace-p
+caught rec Z: no freeze [agent-record.sh]: FAIL Z: keep 60 four rounds, the store frozen, keep 1 three rounds, the store thawed, keep 1 three rounds: got 'abg publish run --every-s 10 --keep 60 --trace-p
+caught rec Z: keep 60 in run2 [agent-record.sh]: FAIL Z: keep 60 four rounds, the store frozen, keep 1 three rounds, the store thawed, keep 1 three rounds: got 'abg publish run --every-s 10 --keep 60 --trace-p
+MISSED rec rtt: no SIGTERM [agent-record.sh]
+MISSED rec rtt: no verdict [agent-record.sh]
+MISSED rec rtt: no end awaited [agent-record.sh]
+MISSED rec rtt: unbounded rounds [agent-record.sh]
+caught rec young: default keep [agent-record.sh]: FAIL A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool and the record read after them: got 'acmd publish publish --limit-s 600 --trac

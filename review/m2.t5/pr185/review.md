@@ -14,8 +14,9 @@ View formed from the diff, `crates/skyzfs-agent/src/engine/retain.rs`
 (`schedule`), `bins/skyzfs-agent/src/main.rs` (the signal flag),
 `skyzfs-control` (`ask`, its limits), `bins/skyzfsd/src/record.rs` and
 `control/handler.rs` (when a `retire` line is written), and the kernel
-runs' artifacts, before the description was read. No comments on the pull
-request when read.
+runs' artifacts, before the description was read. No comments or reviews
+on the pull request when read at the start or at the end (Codex had not
+posted).
 
 ## Verdict
 
@@ -27,7 +28,9 @@ G1r and N1 to N5 are taken as described; the author's reason for leaving
 out F1a's second condition holds. Kernel: the tip's dispatch (46747769906)
 and the pull request's own run (46754256545) give rt 114 ok, 2 CAUGHT,
 3 INFO, exit 0, and Z 3 retires over 4 rounds each; every other part
-exit 0. CI: see `ci.md`.
+exit 0. CI: every check run at the head completed green (55 success,
+coverage's badge job skipped); the daemon rig's tables have only their
+controls failing, on all five jobs (`ci.md`).
 
 What I would take, none blocking: TG1 (Z bounds the retires from above
 only: an agent whose flag is never cleared passes it; #182's unit test
@@ -211,9 +214,34 @@ case's record_reads as well. One nit (above).
 
 ## Plants
 
-`plants.py`, `plants.out`: PLANTS_SUMMARY
+`plants.py`, `plants.out`: 48 plants, one at a time, in copies of tests/
+(and the agent's source, which test_agent_check.py reads), the suites
+passing unplanted. 39 caught by the test aimed at them: every plant in
+`pin_S_rounds_held`, the S premise's gate and `read_out`'s `ok` (F1a);
+S's wait for the round (F1b: none, the round before, one round more, a
+600 s bound); N3, N4 and N5's clauses; G1r (the young run back to the
+default keep); the recorder's Z (not run, run2 between rounds, no freeze,
+keep 60 in run2); and 19 of the 24 in Z's judge (`judge_z`, and the
+marks as `judge_course` reads them). 9 survive:
 
-#183's plants re-run at the head: `plants183-at-head.out`. PLANTS183_SUMMARY
+- Z's judge, five, none of them reachable on this rig: the window open
+  below freeze-Z (no test has a retire line before the freeze; the first
+  run, keep 60, asks none); the premise's "both marks" clause (equivalent:
+  with a mark missing the window is empty and the refusal clause fails);
+  `retired` in `pin_Z_none_while_down` (only `gone` is tested); the filter
+  to the case's names (no test has another name's line in the window; only
+  Z's agent runs then); the first of two marks of one name instead of the
+  last (one freeze-Z a course).
+- `rounds_then_term`, four (TG3): no SIGTERM, no `rounds` verdict, no
+  `await_agent`, an unbounded first wait.
+
+#183's 39 plants re-run at the head (`plants183-at-head.out`): 32 caught
+as written. 6 whose text the head changed (the S premise's due check, now
+behind `not failed`; judge_young's record clause, now an `elif`; S's wait,
+now an `if`; the young run's keep, now given) adapted in `plants2.py`: all
+6 caught (`plants2.out`). 1 survives as at #183: the recorder's
+`*[!0-9]*` arm for g0. N3's and N4's plants, which survived at #183, are
+now caught (`test_a_trace_line_of_another_side`, `test_a_guid_not_read`).
 
 ## Gates run
 

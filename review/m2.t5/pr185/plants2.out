@@ -1,0 +1,7 @@
+passes BASE agent_retain_check.py (test_agent_retain_check.py)
+caught 183 rec S: no wait for retired (adapted) [agent-record.sh]: FAIL S: the hold after round 1, the looks once round 4 is over and t2 retired, the release, seven rounds: got 'abg publish run --every-s 10 --keep 1 --trace-poi
+caught 183 rec S: wait bound 12 (adapted) [agent-record.sh]: FAIL S: the hold after round 1, the looks once round 4 is over and t2 retired, the release, seven rounds: got 'abg publish run --every-s 10 --keep 1 --trace-poi
+caught 183 young: record unread (adapted) [agent_retain_check.py]: test_left_the_record
+caught 183 rec A: young with 5 s (adapted) [agent-record.sh]: FAIL A-members: as A-nothing, with two rounds of a keep of 3600 s first, the pool and the record read after them: got 'acmd publish publish --limit-s 600 --trac
+caught 183 S premise: due one round early (adapted) [agent_retain_check.py]: test_a_settle_a_round_late
+caught 183 S premise: due one round late (adapted) [agent_retain_check.py]: test_retired_in_the_window | test_retired_three_rounds_after | test_retired_while_held
