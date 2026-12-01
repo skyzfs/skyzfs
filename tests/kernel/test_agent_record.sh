@@ -1514,7 +1514,7 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
         await_rounds() { c await_rounds "$*"; if [ "$2" = 4 ]; then return "${ok#*/}"; fi; return "${ok%/*}"; }
         astamp() { c astamp "$*"; [ -z "${ASTAMP_OUT:-}" ] || printf '%b' "$ASTAMP_OUT" >> "$CDIR/publish.out"; return "${ASTAMP_RC:-0}"; }
         await_agent() { c await_agent "$*"; }
-        run_rounds_then_term() { c rrtt "$*"; }
+        run_rounds_then_term() { c rrtt "$*"; }; rounds_then_term() { c rtt "$*"; }
         rt_rounds() { c rt_rounds "$1"; echo 1; }
         case_name() { echo "$name"; }
         zfs() { c zfs "$*"; [ "$1" != get ] || echo "${RS_GUID-300}"; }
@@ -1556,7 +1556,7 @@ is "X: killed, the snapshots, run2 two rounds" "$(rtscen retkill 0/0 "" --trace-
     "abg publish run --every-s 10 --keep 1 --trace-points x --kill-at retire:after:1;await_agent publish 120;snaps killed-snaps;abg run2 run --every-s 10 --keep 1;rrtt run2 2; hold="
 is "Z: keep 60 four rounds, the store frozen, keep 1 three rounds, the store thawed, keep 1 three rounds" \
     "$(rtscen storedown 0/0 "" --trace-points x)" \
-    "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 4;freeze;abg run2 run --every-s 10 --keep 1;rrtt run2 3;thaw;abg run run --every-s 10 --keep 1;rrtt run 3; hold="
+    "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 4;freeze;abg run2 run --every-s 10 --keep 1;rtt run2 3;thaw;abg run run --every-s 10 --keep 1;rrtt run 3; hold="
 is "B: keep 60 ten rounds, then keep 1 three" "$(rtscen backlog 0/0 "" --trace-points x)" \
     "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 10;abg run2 run --every-s 10 --keep 1;rrtt run2 3; hold="
 is "A-old: frozen, too old at 8 s, the thaw after round 1, the dump after the give-up, four rounds" "$(rtscen aold 0/0 "" --trace-points x)" \

@@ -725,6 +725,20 @@ run_rounds_then_term() {
     await_rounds "$1" 1000000 0 || true
     echo "$EPOCHREALTIME" > "$CDIR/$1.ended-at"
 }
+# LABEL N: N round lines, then SIGTERM wherever the run is, for a run
+# whose rounds fill their tick (Z's run2: with the store down a settle
+# waits for the next tick), so that no time between two rounds comes.
+# The round under way ends with its line after the signal.
+rounds_then_term() {
+    if ! await_rounds "$1" "$2" $((120 * $2)); then
+        verdict rounds "the run printed $(rt_rounds "$1") round lines, not $2: $(tail -n 2 "$CDIR/$1.err")"
+    fi
+    kill -TERM "$AGENT_PID" 2>/dev/null || true
+    echo "$EPOCHREALTIME" > "$CDIR/$1.term-at"
+    await_agent "$1" 60
+    await_rounds "$1" 1000000 0 || true
+    echo "$EPOCHREALTIME" > "$CDIR/$1.ended-at"
+}
 # run: three rounds, then SIGTERM between two (exit 0).
 scen_run() {
     shift
@@ -1391,8 +1405,9 @@ rec_afail() {
 #   eight a round.
 # - Z (storedown, #182): `run --keep 60`, four rounds; the store frozen
 #   (freeze; marks freeze-Z and thaw-Z), run2 `--keep 1`, three rounds,
-#   with three names marked and every retire refused; the store thawed,
-#   then run `--keep 1`, three rounds.
+#   with three names marked and every retire refused, signalled after
+#   its third round line (rounds_then_term); the store thawed, then run
+#   `--keep 1`, three rounds.
 # - A-old (aold): the store frozen; `run --age-max-s 8
 #   --abandoned-keep-s 5`: the store thaws after round 1, round 1's
 #   publish is given up as too old in the round after (given-up.* dumped
@@ -1529,14 +1544,15 @@ ret_retkill() {
 # Z: the retires of a round while object storage is down (#182): four
 # names published with --keep 60, then the store frozen (freeze-Z) and
 # `run --keep 1` (run2) for three rounds, three names marked and each
-# retire refused; then the store thawed (thaw-Z) and `run --keep 1`
-# (run) for three rounds, which retires them.
+# retire refused, signalled where it is (its rounds fill their tick: a
+# publish begun does not settle); then the store thawed (thaw-Z) and
+# `run --keep 1` (run) for three rounds, which retires them.
 ret_storedown() {
     abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
     run_rounds_then_term publish 4
     freeze
     abg run2 run --every-s "$RUN_EVERY" --keep 1
-    run_rounds_then_term run2 3
+    rounds_then_term run2 3
     thaw
     abg run run --every-s "$RUN_EVERY" --keep 1
     run_rounds_then_term run 3
