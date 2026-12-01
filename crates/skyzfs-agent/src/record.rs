@@ -605,6 +605,34 @@ impl Record {
             || self.stuck.iter().any(|s| s.name == name)
     }
 
+    /// Let go of the name published `name` that retention stopped as
+    /// [`Retire::Other`], once a person has settled it (`skyzfs-agent
+    /// forget`; the lead's ruling on decision 3 of #179's review): it
+    /// leaves the record, and nothing else changes. Neither the pool nor
+    /// the ref is touched; that was the person's to do. A name anywhere
+    /// else is refused with where it is, and the record is unchanged:
+    /// only a name stopped `other` waits for a person this way, and every
+    /// other has a way out of its own (a conservative reading: the
+    /// ruling names this case only).
+    pub fn forget(&mut self, name: &str) -> Result<Published, NotForgotten> {
+        if let Some(at) = self.published.iter().position(|p| p.name == name) {
+            return match self.published[at].retire {
+                Some(Retire::Other) => Ok(self.published.remove(at)),
+                Some(Retire::Ref | Retire::Members) => Err(NotForgotten::Retiring),
+                None => Err(NotForgotten::Kept),
+            };
+        }
+        Err(if self.publish(name).is_some() {
+            NotForgotten::UnderWay
+        } else if self.abandoned.iter().any(|a| a.name == name) {
+            NotForgotten::GivenUp
+        } else if self.stuck.iter().any(|s| s.name == name) {
+            NotForgotten::Stuck
+        } else {
+            NotForgotten::Absent
+        })
+    }
+
     /// Whether the record keeps its rules: at most [`UNDER_WAY_MAX`]
     /// under way, each with a name the protocol takes and given once, a
     /// snapshot with members and a manifest within the protocol's limit,
@@ -815,6 +843,30 @@ pub(crate) fn frame(body: &[u8]) -> Vec<u8> {
 /// protocol takes, and not `.` or `..` (which it takes).
 fn file_name(name: &str) -> bool {
     skyzfs_control::valid_name(name) && !name.starts_with('.')
+}
+
+/// Why [`Record::forget`] let go of no name: where the name is, each with
+/// its own way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NotForgotten {
+    /// In no list of the record.
+    #[error("not in the record")]
+    Absent,
+    /// A publish under way.
+    #[error("under way; `recover --give-up` or `--retry` decides it")]
+    UnderWay,
+    /// Given up: retention lets it go.
+    #[error("given up; `run`'s retention lets it go after --abandoned-keep-s")]
+    GivenUp,
+    /// Its members' destroy failed: retention tries it again.
+    #[error("stuck: its members' destroy failed, and `run` tries it again each round")]
+    Stuck,
+    /// Published and kept.
+    #[error("published and kept by `run`'s retention")]
+    Kept,
+    /// Published and being retired.
+    #[error("published and being retired by `run`'s retention")]
+    Retiring,
 }
 
 /// What the agent's directory of a volume holds of its record.

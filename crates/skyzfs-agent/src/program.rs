@@ -17,6 +17,7 @@
 //!                      [--every-s S] [--expiry-s E] [--keep N]
 //!                      [--abandoned-keep-s S]
 //! skyzfs-agent record  --dir DIR
+//! skyzfs-agent forget  --name T --dir DIR
 //! ```
 //!
 //! - `VOL` is the volume's directory, as `skyzfsd create` made it: the
@@ -46,8 +47,13 @@
 //! publish already made kept), and `--retry` clears a stop for a person
 //! ([`crate::record::Person::Stopped`]) so that it is planned again.
 //! `record` prints the record ([`dump`]) without its lock, and changes
-//! nothing. Each of these ends; `run` (below) runs until it is told to
-//! end.
+//! nothing. `forget` lets go of a name that `run`'s retention stopped
+//! for a person (`stopped <t> retire refused other`), once the person
+//! has settled it ([`forget`], [`crate::record::Retire::Other`]): the
+//! name leaves the record, and neither the pool nor the ref is touched.
+//! It holds the directory as `run` does, so it exits 8 while `run` holds
+//! it: a person stops `run`, forgets, and starts it again. Each of these
+//! ends; `run` (below) runs until it is told to end.
 //!
 //! # `run`
 //!
@@ -382,6 +388,16 @@
 //! `record` of a directory with no record prints `absent` and exits 0;
 //! of a path that is not a directory it exits 1.
 //!
+//! `forget` prints `forgotten <t> (stopped other; forgotten by a person,
+//! ...)` and exits 0 where it let go of the name. It exits 1, saying
+//! where the name is, where the name is not stopped `other`: under way,
+//! given up, stuck, kept, being retired, or not in the record, which
+//! includes a name forgotten already, so that a mistyped name is not
+//! taken for one forgotten (a conservative reading: the ruling names no
+//! output). It exits 1 too where there is no record or the path is not a
+//! directory, 6 where the record is corrupt, and 8 where another agent
+//! holds the directory.
+//!
 //! # Test hooks
 //!
 //! Options for the rigs, which a build without the feature `test-hooks`
@@ -412,7 +428,7 @@
 
 use std::fmt;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use skyzfs_control::{hex, EXPIRY_MAX};
@@ -422,7 +438,7 @@ use crate::engine::{
     Stuck, Verdict, QUICK_RETRIES, QUICK_RETRY, REOPEN_CAP,
 };
 use crate::plan::Report;
-use crate::record::{Keep, Left, Loaded, Person, Phase, Retire, Why};
+use crate::record::{Keep, Left, Loaded, OpenError, Person, Phase, Retire, SaveError, Store, Why};
 use crate::zfs::Zfs;
 
 /// How long `publish`, `settle` and `recover` settle where `--limit-s`
@@ -509,6 +525,14 @@ pub enum Command {
     Record {
         /// The agent's directory of the volume.
         dir: PathBuf,
+    },
+    /// Let go of the name `name` stopped `other`, in the record in `dir`
+    /// ([`forget`]).
+    Forget {
+        /// The agent's directory of the volume.
+        dir: PathBuf,
+        /// The name.
+        name: String,
     },
     /// Print the usage.
     Help,
@@ -601,6 +625,7 @@ usage:
                        [--every-s S] [--expiry-s E] [--keep N]
                        [--abandoned-keep-s S]
   skyzfs-agent record  --dir DIR
+  skyzfs-agent forget  --name T --dir DIR
 where:
   VOL  the volume's directory, as skyzfsd create made it
   RUN  the run directory of skyzfsd serve (its --run-dir, /run/skyzfsd by
@@ -623,7 +648,9 @@ exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       suspended (not to be started again before a reboot), 12 the device
       or the daemon's attachment changed (to be started again);
       publish, settle: 11 the volume lost (the agent's 11 and 12 are not
-      skyzfsd's codes)";
+      skyzfsd's codes);
+      forget: 0 forgotten, 1 not (the name not stopped other, or no
+      record), 6 record corrupt, 8 as above";
 
 /// Parse the arguments after the program's name. `hooks` says whether
 /// the build takes the test hooks.
@@ -701,6 +728,10 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
             Command::Recover { run, name, choice }
         }
         "record" => Command::Record {
+            dir: take.required("dir")?.into(),
+        },
+        "forget" => Command::Forget {
+            name: take.required("name")?,
             dir: take.required("dir")?.into(),
         },
         other => return usage(format!("no command {other:?}")),
@@ -1029,6 +1060,83 @@ fn not_whole(names: &[String]) -> String {
     } else {
         format!("not-whole: {given_up}; datasets: {shown}; and {more} more")
     }
+}
+
+/// The words of `forget`'s line: `forgotten <t> (<these>)`.
+pub const FORGOTTEN_BY_A_PERSON: &str =
+    "stopped other; forgotten by a person, who settled snap/t and the local snapshot";
+
+/// `skyzfs-agent forget --name T --dir DIR` ([module docs](self),
+/// "`forget`"): the name published `name` that retention stopped
+/// `other` leaves the record in `dir`, which `forget` holds as any agent
+/// does, so that it waits for no `run`: it exits [`exit::HELD`] while
+/// one holds it. The line of [`outcome_line`] on `out`; why not on
+/// `err`. The exit code: [`exit::PUBLISHED`] forgotten, [`exit::ERROR`]
+/// not (the name elsewhere or nowhere, no record, `dir` not a
+/// directory), [`exit::RECORD`] the record corrupt and kept for a
+/// person.
+pub fn forget(dir: &Path, name: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    // As `record`: a mistyped `--dir` is not made, nor read as "no
+    // record" (S2 of #149's review).
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            let _ = writeln!(err, "skyzfs-agent: {}: not a directory", dir.display());
+            return exit::ERROR;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "skyzfs-agent: {}: {e}", dir.display());
+            return exit::ERROR;
+        }
+    }
+    let store = match Store::open(dir) {
+        Ok(store) => store,
+        Err(e) => {
+            let _ = writeln!(err, "skyzfs-agent: {e}");
+            return match e {
+                OpenError::Held(_) => exit::HELD,
+                OpenError::Io(_) => exit::ERROR,
+            };
+        }
+    };
+    let mut record = match store.load() {
+        Ok(Loaded::Present(record)) => record,
+        Ok(Loaded::Absent) => {
+            let _ = writeln!(err, "skyzfs-agent: {}: no record", dir.display());
+            return exit::ERROR;
+        }
+        Ok(Loaded::Corrupt(why)) => {
+            let _ = writeln!(
+                err,
+                "skyzfs-agent: {}: the record is corrupt ({why}), and is kept for a person \
+                 to judge",
+                dir.display()
+            );
+            return exit::RECORD;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "skyzfs-agent: {}: {e}", dir.display());
+            return exit::ERROR;
+        }
+    };
+    if let Err(why) = record.forget(name) {
+        let _ = writeln!(
+            err,
+            "skyzfs-agent: forget {name}: {why}; forget takes only a name stopped `other`"
+        );
+        return exit::ERROR;
+    }
+    if let Err(e) = store.save(&record) {
+        let _ = writeln!(err, "skyzfs-agent: forget {name}: {e}");
+        return match e {
+            SaveError::Corrupt(_) => exit::RECORD,
+            SaveError::Rule(_) | SaveError::Io(_) => exit::ERROR,
+        };
+    }
+    let line = outcome_line(name, &Outcome::Forgotten(FORGOTTEN_BY_A_PERSON.into()));
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
+    exit::PUBLISHED
 }
 
 /// The exit code of one outcome; `None` is a publish still under way.

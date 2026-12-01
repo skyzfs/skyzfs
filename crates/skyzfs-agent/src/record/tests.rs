@@ -889,3 +889,64 @@ fn the_directory_synced_for_a_new_one_is_the_one_that_holds_it() {
     assert_eq!(parent_of(Path::new("/agent")), Some(Path::new("/")));
     assert_eq!(parent_of(Path::new("/")), None);
 }
+
+/// `forget` lets go of a name stopped `other` and of nothing else: the
+/// rest of the record stays as it was, and a name anywhere else is
+/// refused with where it is, the record unchanged. Mutants: another
+/// name dropped with it, a name not at [`Retire::Other`] forgotten, a
+/// refusal that names the wrong place.
+#[test]
+fn only_a_name_stopped_other_is_forgotten() {
+    let other = "skz-20261125T005300Z";
+    let mut record = full();
+    assert_eq!(
+        record.forget(other),
+        Ok(published(other, Some(Retire::Other)))
+    );
+    let mut want = full();
+    want.published.retain(|p| p.name != other);
+    assert_eq!(record, want);
+    assert_eq!(record.forget(other), Err(NotForgotten::Absent));
+    assert_eq!(record, want);
+    let cases = [
+        ("skz-20261125T005000Z", NotForgotten::Kept),
+        ("skz-20261125T005100Z", NotForgotten::Retiring),
+        ("skz-20261125T005200Z", NotForgotten::Retiring),
+        ("skz-20261125T010000Z", NotForgotten::UnderWay),
+        ("skz-20261125T010500Z", NotForgotten::UnderWay),
+        ("skz-20261125T010600Z", NotForgotten::UnderWay),
+        ("skz-20261125T005900Z", NotForgotten::GivenUp),
+        ("skz-20261125T005800Z", NotForgotten::GivenUp),
+        ("skz-20261125T004900Z", NotForgotten::Stuck),
+        ("skz-20261125T999999Z", NotForgotten::Absent),
+        ("", NotForgotten::Absent),
+    ];
+    for (name, why) in cases {
+        let mut record = full();
+        assert_eq!(record.forget(name), Err(why), "{name:?}");
+        assert_eq!(record, full(), "{name:?}");
+    }
+}
+
+/// Each refusal says where the name is, in words a person acts on.
+/// Mutant: two places told alike.
+#[test]
+fn each_refusal_to_forget_is_told_apart() {
+    let words: Vec<String> = [
+        NotForgotten::Absent,
+        NotForgotten::UnderWay,
+        NotForgotten::GivenUp,
+        NotForgotten::Stuck,
+        NotForgotten::Kept,
+        NotForgotten::Retiring,
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    for (i, a) in words.iter().enumerate() {
+        assert!(!a.is_empty());
+        for b in &words[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
