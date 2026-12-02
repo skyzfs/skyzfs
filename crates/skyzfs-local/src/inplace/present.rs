@@ -1,0 +1,815 @@
+//! The present map (M3 notes N1 and their amendments; work package
+//! M3.1a).
+//!
+//! A volume of the `cache` policy holds on local flash only some of its
+//! blocks; the others are its base's, in object storage, and are
+//! fetched when read. The present map says which blocks are local. It
+//! is kept for `cache` volumes only: a `complete` volume has none, and
+//! every block of it is local (N2).
+//!
+//! # Marks
+//!
+//! The unit is the volume's block, 4 KiB. Each block has two bits:
+//!
+//! - **tentative**: its data write has returned, and no sync of the
+//!   image has covered it yet;
+//! - **firm**: a completed sync of the image covered it.
+//!
+//! A block is **present** when either bit is set. In the boot that
+//! wrote them, tentative marks count as present: the data write
+//! returned, and a death of the daemon alone loses nothing the device
+//! was given. After a restart of the machine they count as absent: the
+//! device's cache may have lost the data ([`PresentMap::take_up`]).
+//! The header names the boot the marks were written in; the boot alone
+//! decides (amendment B1).
+//!
+//! A write into a present block changes no mark: the block holds its
+//! durable content or a later one whatever a power cut does, which is
+//! what rule R10 allows. Only a write into an absent block marks it,
+//! and the order is the store's:
+//!
+//! 1. the direct write of the image returns;
+//! 2. the tentative bits are set ([`PresentMap::mark`]) and the pages
+//!    written by direct I/O ([`PresentMap::write_begin`]), not synced;
+//! 3. only then does the completion leave.
+//!
+//! A flush that covers new marks takes the tentative bits as they are
+//! when the image's sync begins ([`PresentMap::firm_begin`]), makes
+//! those firm once it has ended ([`PresentMap::firm`]), writes the
+//! pages, syncs the map, and only then completes. Writes go on during
+//! the image's sync; a bit they set is not made firm by it (amendment
+//! B2).
+//!
+//! # The file
+//!
+//! [`PRESENT_NAME`] in the volume's directory, written by direct I/O as
+//! `intent.map` is. It is a table of **slots**, one for each 1 MiB
+//! chunk that has a mark: the chunk's number, its 256 firm bits, its
+//! 256 tentative bits and a word of flags (none is used yet), 80 bytes.
+//! A free slot's chunk number is [`FREE`]. Logical page 0 is the
+//! header; logical page *p* ≥ 1 holds slots `(p - 1) * SLOTS_PER_PAGE
+//! ..`.
+//!
+//! Every logical page is kept in [`COPIES`] places, one after another
+//! in the file: page *p*'s copy *c* is at `(p * COPIES + c) * PAGE`.
+//! Each copy begins with its logical page's number and a sequence
+//! number that each write of the page raises, and ends with a CRC-32C
+//! of the rest. A reader takes, for each page, the whole copy with the
+//! highest sequence number.
+//!
+//! There is no safe reading of a lost mark (a firm block read as absent
+//! is fetched from the base, which is older than what a flush
+//! promised), so a page cannot be allowed to tear. A write of a page
+//! never goes over the copy that holds its newest synced version, nor
+//! over the copy that the sync under way covers ([`PresentMap::target`]):
+//! a power cut that tears it leaves the newest synced version whole,
+//! and the newest version the sync in flight covers, which is the one a
+//! completed flush relies on once that sync ends. With two copies a
+//! write during a sync could only go over the covered one; the lead's
+//! ruling of 2026-12-02 amends N1's "twice" to three copies so that it
+//! never has to.
+//!
+//! The caller keeps the two rules `intent.map` keeps: a sync covers
+//! only the writes that have ended when it begins (the store writes the
+//! pages synchronously on its own thread), and two writes of one page
+//! are never in flight together.
+//!
+//! # Capacity
+//!
+//! The table's size is fixed when the volume is made. **Until work
+//! package M3.8 it is one slot for each chunk of the volume**
+//! ([`Shape::for_volume`]): the map is then in proportion to the
+//! volume, not to the cache, as N1's "sized from the cache bound" asks.
+//! This is temporary, by the lead's ruling, and [`Full`] is the error a
+//! bounded table will give.
+//!
+//! # Trust
+//!
+//! A map that cannot be read is not passed over: the start is refused
+//! ([`Unreadable`]), since the marks it held cannot be rebuilt and a
+//! block read as absent would be the base's, not the one written.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use skyzfs_blk::Buf;
+
+use super::Mutants;
+
+/// The present map's name in the volume's directory.
+pub(crate) const PRESENT_NAME: &str = "present.map";
+
+/// A page of the file.
+pub(crate) const PAGE: usize = 4096;
+
+/// The places each logical page is kept in (amendment of 2026-12-02 to
+/// N1: three, not two).
+pub(crate) const COPIES: u64 = 3;
+
+/// The blocks of a chunk: 1 MiB of 4 KiB blocks.
+pub(crate) const CHUNK_BLOCKS: u64 = 256;
+
+/// A free slot's chunk number.
+pub(crate) const FREE: u64 = u64::MAX;
+
+/// The header's magic, after the page's number and sequence number.
+const MAGIC: [u8; 8] = *b"SKZPRSNT";
+
+/// This format's version. A file of another is refused.
+pub(crate) const VERSION: u32 = 1;
+
+/// The words of one chunk's bits of one kind.
+const WORDS: usize = (CHUNK_BLOCKS / 64) as usize;
+
+/// A slot's bytes: chunk, firm bits, tentative bits, flags.
+const SLOT_BYTES: usize = 8 + 2 * WORDS * 8 + 8;
+
+/// Where a page's content begins: after its number and sequence number.
+const BODY_AT: usize = 16;
+
+/// Where every page's checksum lies: its last four bytes.
+const SUM_AT: usize = PAGE - 4;
+
+/// The slots one page holds.
+pub(crate) const SLOTS_PER_PAGE: u64 = ((SUM_AT - BODY_AT) / SLOT_BYTES) as u64;
+
+/// What a map is for: the volume, and its table's size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shape {
+    /// The volume's identity ([`crate::volume::Volume::identity`]).
+    pub identity: [u8; 16],
+    /// The volume's blocks.
+    pub blocks: u64,
+    /// The table's slots.
+    pub slots: u64,
+}
+
+impl Shape {
+    /// The shape of a volume's map until M3.8: a slot for each chunk
+    /// (see "Capacity" in the [module documentation](self)).
+    pub(crate) fn for_volume(identity: [u8; 16], blocks: u64) -> Self {
+        Self {
+            identity,
+            blocks,
+            slots: blocks.div_ceil(CHUNK_BLOCKS),
+        }
+    }
+
+    /// The volume's chunks, the last one perhaps short.
+    pub(crate) fn chunks(&self) -> u64 {
+        self.blocks.div_ceil(CHUNK_BLOCKS)
+    }
+
+    /// The pages of slots.
+    pub(crate) fn slot_pages(&self) -> u64 {
+        self.slots.div_ceil(SLOTS_PER_PAGE)
+    }
+
+    /// The logical pages: the header and the pages of slots.
+    pub(crate) fn pages(&self) -> u64 {
+        1 + self.slot_pages()
+    }
+
+    /// The file's length in bytes.
+    pub(crate) fn file_len(&self) -> u64 {
+        self.pages() * COPIES * PAGE as u64
+    }
+}
+
+/// Why a start cannot take up the map it found: the start is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unreadable {
+    /// There is no map, or it is shorter than its shape.
+    #[error("the present map is missing or short")]
+    Missing,
+    /// It could not be read.
+    #[error("the present map could not be read: {0}")]
+    Io(String),
+    /// No copy of a page is whole.
+    #[error("no copy of page {0} of the present map is whole")]
+    Torn(u64),
+    /// Another format, or content no write of this format makes.
+    #[error("the present map is not of this format: {0}")]
+    Format(String),
+    /// Another version of the format, read before the checksum.
+    #[error("the present map is of version {0}, and this daemon reads version {VERSION}")]
+    Version(u32),
+    /// Another volume's.
+    #[error("the present map is another volume's")]
+    Identity,
+    /// Another length of volume, or another table size.
+    #[error("the present map has another volume length or table size")]
+    Shape,
+}
+
+/// No slot is free for a chunk that a mark needs one for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the present map has no free slot for chunk {chunk}")]
+pub struct Full {
+    /// The first chunk without a slot.
+    pub chunk: u64,
+}
+
+/// One chunk's marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    chunk: u64,
+    firm: [u64; WORDS],
+    tentative: [u64; WORDS],
+    flags: u64,
+}
+
+impl Slot {
+    const EMPTY: Slot = Slot {
+        chunk: FREE,
+        firm: [0; WORDS],
+        tentative: [0; WORDS],
+        flags: 0,
+    };
+
+    fn is_empty(&self) -> bool {
+        self.firm == [0; WORDS] && self.tentative == [0; WORDS] && self.flags == 0
+    }
+
+    fn present(&self, bit: u64) -> bool {
+        let (word, mask) = place(bit);
+        (self.firm[word] | self.tentative[word]) & mask != 0
+    }
+}
+
+/// Where bit `bit` of a chunk lies.
+fn place(bit: u64) -> (usize, u64) {
+    ((bit / 64) as usize, 1 << (bit % 64))
+}
+
+/// Where a logical page's copies stand.
+#[derive(Debug, Clone, Copy, Default)]
+struct Copies {
+    /// The sequence number of the newest version written or read.
+    seq: u64,
+    /// The copy last written, or the one read.
+    last: Option<u64>,
+    /// The copy that holds the newest synced version.
+    synced: Option<u64>,
+}
+
+/// What a start does with the marks it found ([`PresentMap::take_up`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TakeUp {
+    /// The same boot: every tentative mark stands. The start's sync of
+    /// the image makes their blocks durable; the start then makes them
+    /// firm ([`PresentMap::firm_begin`], [`PresentMap::firm`]).
+    SameBoot,
+    /// Another boot: the tentative marks are dropped, and these runs of
+    /// blocks, `(first, count)`, held only tentative marks. Their
+    /// content is not known; the caller may deallocate them.
+    OtherBoot(Vec<(u64, u64)>),
+}
+
+/// The tentative bits as they were when an image's sync began
+/// ([`PresentMap::firm_begin`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Firming {
+    bits: BTreeMap<u64, [u64; WORDS]>,
+}
+
+impl Firming {
+    /// Whether no bit is to be made firm: the flush is one sync.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+}
+
+/// The present map in memory: see the [module documentation](self).
+#[derive(Debug, Clone)]
+pub(crate) struct PresentMap {
+    shape: Shape,
+    /// The boot the header names.
+    boot: [u8; 16],
+    /// The base commit the header names (amendment B3).
+    base: Option<[u8; 32]>,
+    slots: Vec<Slot>,
+    /// The slot of each chunk that has one.
+    by_chunk: BTreeMap<u64, usize>,
+    /// The slots with a tentative bit.
+    tentative: BTreeSet<usize>,
+    /// Logical pages to write.
+    dirty: BTreeSet<u64>,
+    copies: Vec<Copies>,
+    /// The copy each page was last written to since the last sync
+    /// began.
+    unsynced: BTreeMap<u64, u64>,
+    /// The copies the sync under way covers.
+    syncing: Option<BTreeMap<u64, u64>>,
+    mutants: Mutants,
+}
+
+impl PresentMap {
+    /// A new map: nothing present, written in `boot`. Every page is to
+    /// be written ([`PresentMap::write_begin`]), and the caller syncs
+    /// the file before it serves.
+    pub(crate) fn new(shape: Shape, boot: [u8; 16], mutants: Mutants) -> Self {
+        let mut map = Self::empty(shape, boot, mutants);
+        map.dirty = (0..shape.pages()).collect();
+        map
+    }
+
+    fn empty(shape: Shape, boot: [u8; 16], mutants: Mutants) -> Self {
+        Self {
+            shape,
+            boot,
+            base: None,
+            slots: vec![Slot::EMPTY; shape.slots as usize],
+            by_chunk: BTreeMap::new(),
+            tentative: BTreeSet::new(),
+            dirty: BTreeSet::new(),
+            copies: vec![Copies::default(); shape.pages() as usize],
+            unsynced: BTreeMap::new(),
+            syncing: None,
+            mutants,
+        }
+    }
+
+    /// The map in `bytes`, the whole file as read, checked against
+    /// `shape`. The copy read of each page is taken as synced: the
+    /// caller syncs the file before it relies on that (a page a dead
+    /// instance wrote by direct I/O can still be in the device's
+    /// cache).
+    pub(crate) fn read(bytes: &[u8], shape: Shape, mutants: Mutants) -> Result<Self, Unreadable> {
+        if (bytes.len() as u64) < shape.file_len() {
+            return Err(Unreadable::Missing);
+        }
+        if bytes.len() as u64 != shape.file_len() {
+            return Err(Unreadable::Shape);
+        }
+        let copy_of = |p: u64, c: u64| {
+            let at = ((p * COPIES + c) as usize) * PAGE;
+            &bytes[at..at + PAGE]
+        };
+        // The version before the checksum, as for `intent.map`: a copy
+        // that carries the header's magic and another version names a
+        // format this daemon does not read.
+        for c in 0..COPIES {
+            let page = copy_of(0, c);
+            if page[BODY_AT..BODY_AT + 8] == MAGIC {
+                let version = u32_at(page, BODY_AT + 8);
+                if version != VERSION {
+                    return Err(Unreadable::Version(version));
+                }
+            }
+        }
+        let mut map = Self::empty(shape, [0; 16], mutants);
+        let mut chosen = Vec::with_capacity(shape.pages() as usize);
+        for p in 0..shape.pages() {
+            let mut best: Option<(u64, u64)> = None;
+            for c in 0..COPIES {
+                let page = copy_of(p, c);
+                let whole = whole(page) || mutants.has(Mutants::PRESENT_TORN_TRUSTED);
+                if !whole || u64_at(page, 0) != p {
+                    continue;
+                }
+                let seq = u64_at(page, 8);
+                if best.is_none_or(|(s, _)| seq > s) {
+                    best = Some((seq, c));
+                }
+            }
+            let Some((seq, c)) = best else {
+                return Err(Unreadable::Torn(p));
+            };
+            map.copies[p as usize] = Copies {
+                seq,
+                last: Some(c),
+                synced: Some(c),
+            };
+            chosen.push(copy_of(p, c));
+        }
+        let header = chosen[0];
+        if header[BODY_AT..BODY_AT + 8] != MAGIC {
+            return Err(Unreadable::Format("the header has no magic".into()));
+        }
+        if header[32..48] != shape.identity {
+            return Err(Unreadable::Identity);
+        }
+        if u64_at(header, 48) != shape.blocks || u64_at(header, 56) != shape.slots {
+            return Err(Unreadable::Shape);
+        }
+        map.boot.copy_from_slice(&header[64..80]);
+        map.base = match header[80] {
+            0 => None,
+            1 => {
+                let mut base = [0; 32];
+                base.copy_from_slice(&header[88..120]);
+                Some(base)
+            }
+            other => return Err(Unreadable::Format(format!("base flag {other}"))),
+        };
+        let chunks = shape.chunks();
+        for (index, slot) in map.slots.iter_mut().enumerate() {
+            let p = index as u64 / SLOTS_PER_PAGE + 1;
+            let at = BODY_AT + (index as u64 % SLOTS_PER_PAGE) as usize * SLOT_BYTES;
+            *slot = slot_from(&chosen[p as usize][at..at + SLOT_BYTES]);
+        }
+        for (index, slot) in map.slots.iter().enumerate() {
+            if slot.chunk == FREE {
+                if !slot.is_empty() {
+                    return Err(Unreadable::Format(format!("free slot {index} has marks")));
+                }
+                continue;
+            }
+            if slot.chunk >= chunks {
+                return Err(Unreadable::Format(format!(
+                    "slot {index} names chunk {}, past the volume",
+                    slot.chunk
+                )));
+            }
+            let end = shape.blocks - slot.chunk * CHUNK_BLOCKS;
+            if end < CHUNK_BLOCKS && (end..CHUNK_BLOCKS).any(|bit| slot.present(bit)) {
+                return Err(Unreadable::Format(format!(
+                    "slot {index} marks blocks past the volume"
+                )));
+            }
+            if map.by_chunk.insert(slot.chunk, index).is_some() {
+                return Err(Unreadable::Format(format!(
+                    "chunk {} has two slots",
+                    slot.chunk
+                )));
+            }
+            if slot.tentative != [0; WORDS] {
+                map.tentative.insert(index);
+            }
+        }
+        Ok(map)
+    }
+
+    pub(crate) fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// The boot the header names.
+    pub(crate) fn boot(&self) -> [u8; 16] {
+        self.boot
+    }
+
+    /// The base commit the header names.
+    pub(crate) fn base(&self) -> Option<[u8; 32]> {
+        self.base
+    }
+
+    /// Name `base` as the commit the volume's absent blocks are read
+    /// from (amendment B3). The header is to be written.
+    pub(crate) fn set_base(&mut self, base: [u8; 32]) {
+        self.base = Some(base);
+        self.dirty.insert(0);
+    }
+
+    /// Take the marks found up in boot `now`, before the start serves:
+    /// see [`TakeUp`]. From here on the header names `now`, and it is to
+    /// be written and synced before the start serves, so that a death
+    /// of the daemon in this boot finds the tentative marks it wrote
+    /// trusted.
+    pub(crate) fn take_up(&mut self, now: [u8; 16]) -> TakeUp {
+        let same = self.boot == now;
+        self.boot = now;
+        if !self.mutants.has(Mutants::PRESENT_BOOT_UNRECORDED) {
+            self.dirty.insert(0);
+        }
+        if same || self.mutants.has(Mutants::PRESENT_TENTATIVE_TRUSTED) {
+            return TakeUp::SameBoot;
+        }
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for index in std::mem::take(&mut self.tentative) {
+            let slot = &mut self.slots[index];
+            let chunk = slot.chunk;
+            for bit in 0..CHUNK_BLOCKS {
+                let (word, mask) = place(bit);
+                if slot.tentative[word] & mask != 0 && slot.firm[word] & mask == 0 {
+                    let block = chunk * CHUNK_BLOCKS + bit;
+                    match runs.last_mut() {
+                        Some((first, count)) if *first + *count == block => *count += 1,
+                        _ => runs.push((block, 1)),
+                    }
+                }
+            }
+            slot.tentative = [0; WORDS];
+            self.dirty.insert(index as u64 / SLOTS_PER_PAGE + 1);
+            self.free_if_empty(index);
+        }
+        TakeUp::OtherBoot(runs)
+    }
+
+    /// Give slot `index` back if it holds no mark.
+    fn free_if_empty(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        if slot.chunk != FREE && slot.is_empty() {
+            self.by_chunk.remove(&slot.chunk);
+            slot.chunk = FREE;
+        }
+    }
+
+    /// Whether block `block` is present.
+    pub(crate) fn is_present(&self, block: u64) -> bool {
+        let chunk = block / CHUNK_BLOCKS;
+        self.by_chunk
+            .get(&chunk)
+            .is_some_and(|&index| self.slots[index].present(block % CHUNK_BLOCKS))
+    }
+
+    /// Blocks `first..first + count`, clipped to the volume, split into
+    /// runs `(first, count, present)`, in order.
+    pub(crate) fn runs(&self, first: u64, count: u64) -> Vec<(u64, u64, bool)> {
+        let end = first.saturating_add(count).min(self.shape.blocks);
+        let mut runs: Vec<(u64, u64, bool)> = Vec::new();
+        let mut block = first;
+        while block < end {
+            let chunk = block / CHUNK_BLOCKS;
+            let chunk_end = ((chunk + 1) * CHUNK_BLOCKS).min(end);
+            let slot = self.by_chunk.get(&chunk).map(|&index| &self.slots[index]);
+            while block < chunk_end {
+                let present = slot.is_some_and(|s| s.present(block % CHUNK_BLOCKS));
+                match runs.last_mut() {
+                    Some((f, n, p)) if *p == present && *f + *n == block => *n += 1,
+                    _ => runs.push((block, 1, present)),
+                }
+                block += 1;
+            }
+        }
+        runs
+    }
+
+    /// Whether every block of `first..first + count` is present.
+    pub(crate) fn all_present(&self, first: u64, count: u64) -> bool {
+        self.runs(first, count).iter().all(|&(_, _, present)| present)
+    }
+
+    /// How many blocks are present, and how many slots are in use.
+    pub(crate) fn figures(&self) -> (u64, u64) {
+        let blocks = self
+            .by_chunk
+            .values()
+            .map(|&index| {
+                let slot = &self.slots[index];
+                (0..WORDS)
+                    .map(|w| u64::from((slot.firm[w] | slot.tentative[w]).count_ones()))
+                    .sum::<u64>()
+            })
+            .sum();
+        (blocks, self.by_chunk.len() as u64)
+    }
+
+    /// Mark blocks `first..first + count` present, tentative: their data
+    /// write has returned. A block already present keeps its marks. The
+    /// pages that change are to be written before the write's
+    /// completion leaves. Where a chunk has no slot and none is free,
+    /// nothing is marked ([`Full`]). Whether a mark changed.
+    pub(crate) fn mark(&mut self, first: u64, count: u64) -> Result<bool, Full> {
+        let end = first.saturating_add(count).min(self.shape.blocks);
+        if first >= end {
+            return Ok(false);
+        }
+        let chunks = first / CHUNK_BLOCKS..(end - 1) / CHUNK_BLOCKS + 1;
+        let needed: Vec<u64> = chunks
+            .clone()
+            .filter(|chunk| !self.by_chunk.contains_key(chunk))
+            .collect();
+        let free = self.slots.iter().filter(|s| s.chunk == FREE).count();
+        if needed.len() > free {
+            let chunk = needed.get(free).copied().unwrap_or(first / CHUNK_BLOCKS);
+            return Err(Full { chunk });
+        }
+        let mut changed = false;
+        for chunk in chunks {
+            let index = match self.by_chunk.get(&chunk) {
+                Some(&index) => index,
+                None => {
+                    let Some(index) = self.free_slot(chunk) else {
+                        return Err(Full { chunk });
+                    };
+                    self.slots[index].chunk = chunk;
+                    self.by_chunk.insert(chunk, index);
+                    index
+                }
+            };
+            let from = first.max(chunk * CHUNK_BLOCKS) - chunk * CHUNK_BLOCKS;
+            let to = end.min((chunk + 1) * CHUNK_BLOCKS) - chunk * CHUNK_BLOCKS;
+            let slot = &mut self.slots[index];
+            let mut touched = false;
+            for bit in from..to {
+                if !slot.present(bit) {
+                    let (word, mask) = place(bit);
+                    slot.tentative[word] |= mask;
+                    touched = true;
+                }
+            }
+            if touched {
+                changed = true;
+                self.tentative.insert(index);
+                if !self.mutants.has(Mutants::PRESENT_MARK_UNWRITTEN) {
+                    self.dirty.insert(index as u64 / SLOTS_PER_PAGE + 1);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// A free slot for `chunk`: the chunk's own place where it is free
+    /// (neighbouring chunks then share a page), the first free one
+    /// otherwise.
+    fn free_slot(&self, chunk: u64) -> Option<usize> {
+        let own = usize::try_from(chunk).ok().filter(|&i| i < self.slots.len());
+        own.filter(|&i| self.slots[i].chunk == FREE)
+            .or_else(|| self.slots.iter().position(|s| s.chunk == FREE))
+    }
+
+    /// Whether a tentative mark waits to be made firm.
+    pub(crate) fn has_tentative(&self) -> bool {
+        !self.tentative.is_empty()
+    }
+
+    /// The tentative bits now: call when a sync of the image begins.
+    pub(crate) fn firm_begin(&self) -> Firming {
+        let bits = self
+            .tentative
+            .iter()
+            .map(|&index| (self.slots[index].chunk, self.slots[index].tentative))
+            .collect();
+        Firming { bits }
+    }
+
+    /// The sync of the image that began at `firming` has ended well:
+    /// make firm the bits that were tentative when it began, and only
+    /// those (amendment B2). The pages are to be written and synced
+    /// before the flush completes.
+    pub(crate) fn firm(&mut self, firming: Firming) {
+        if self.mutants.has(Mutants::PRESENT_FIRM_UNSNAPPED) {
+            let all = self.firm_begin();
+            return self.firm_bits(all);
+        }
+        self.firm_bits(firming);
+    }
+
+    fn firm_bits(&mut self, firming: Firming) {
+        for (chunk, bits) in firming.bits {
+            let Some(&index) = self.by_chunk.get(&chunk) else {
+                continue;
+            };
+            let slot = &mut self.slots[index];
+            for w in 0..WORDS {
+                let now = bits[w] & slot.tentative[w];
+                slot.firm[w] |= now;
+                slot.tentative[w] &= !now;
+            }
+            if slot.tentative == [0; WORDS] {
+                self.tentative.remove(&index);
+            }
+            self.dirty.insert(index as u64 / SLOTS_PER_PAGE + 1);
+        }
+    }
+
+    /// Whether a page is to be written.
+    pub(crate) fn has_dirty(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+
+    /// The copy a write of page `page` goes to: never the one that
+    /// holds its newest synced version, nor the one the sync under way
+    /// covers, and the one last written only where nothing else is
+    /// left.
+    fn target(&self, page: u64) -> u64 {
+        let at = &self.copies[page as usize];
+        if self.mutants.has(Mutants::PRESENT_TWO_COPIES) {
+            // N1 as first written: two copies, never over the newest
+            // synced one.
+            return match at.synced {
+                Some(0) => 1,
+                _ => 0,
+            };
+        }
+        let covered = self
+            .syncing
+            .as_ref()
+            .and_then(|syncing| syncing.get(&page).copied());
+        let allowed = |c: &u64| Some(*c) != at.synced && Some(*c) != covered;
+        (0..COPIES)
+            .filter(allowed)
+            .find(|c| Some(*c) != at.last)
+            .or_else(|| (0..COPIES).find(allowed))
+            .unwrap_or(0)
+    }
+
+    /// The pages to write now, as `(offset, image)`, the header first.
+    pub(crate) fn write_begin(&mut self) -> Vec<(u64, Buf)> {
+        let mut out = Vec::new();
+        for page in std::mem::take(&mut self.dirty) {
+            let copy = self.target(page);
+            let seq = self.copies[page as usize].seq + 1;
+            let mut image = Buf::zeroed(1);
+            image[..8].copy_from_slice(&page.to_le_bytes());
+            image[8..16].copy_from_slice(&seq.to_le_bytes());
+            if page == 0 {
+                self.header_into(&mut image);
+            } else {
+                let from = ((page - 1) * SLOTS_PER_PAGE) as usize;
+                let to = (from + SLOTS_PER_PAGE as usize).min(self.slots.len());
+                for (i, slot) in self.slots[from..to].iter().enumerate() {
+                    let at = BODY_AT + i * SLOT_BYTES;
+                    slot_into(slot, &mut image[at..at + SLOT_BYTES]);
+                }
+            }
+            seal(&mut image);
+            let copies = &mut self.copies[page as usize];
+            copies.seq = seq;
+            copies.last = Some(copy);
+            self.unsynced.insert(page, copy);
+            out.push(((page * COPIES + copy) * PAGE as u64, image));
+        }
+        out
+    }
+
+    fn header_into(&self, image: &mut [u8]) {
+        image[BODY_AT..BODY_AT + 8].copy_from_slice(&MAGIC);
+        image[24..28].copy_from_slice(&VERSION.to_le_bytes());
+        image[32..48].copy_from_slice(&self.shape.identity);
+        image[48..56].copy_from_slice(&self.shape.blocks.to_le_bytes());
+        image[56..64].copy_from_slice(&self.shape.slots.to_le_bytes());
+        image[64..80].copy_from_slice(&self.boot);
+        if let Some(base) = self.base {
+            image[80] = 1;
+            image[88..120].copy_from_slice(&base);
+        }
+    }
+
+    /// A sync of the file begins: it covers every write issued so far,
+    /// each of which the caller has seen end, and no later one.
+    pub(crate) fn sync_begin(&mut self) {
+        let covered = std::mem::take(&mut self.unsynced);
+        match &mut self.syncing {
+            // Not reached: one sync at a time. Kept whole all the same.
+            Some(syncing) => syncing.extend(covered),
+            None => self.syncing = Some(covered),
+        }
+    }
+
+    /// The sync under way has ended, well or not. Where it succeeded,
+    /// the copies it covered hold their pages' newest synced versions.
+    /// A failed sync fails the volume; the copies keep their record.
+    pub(crate) fn synced(&mut self, ok: bool) {
+        let Some(covered) = self.syncing.take() else {
+            return;
+        };
+        if !ok {
+            return;
+        }
+        for (page, copy) in covered {
+            self.copies[page as usize].synced = Some(copy);
+        }
+    }
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]))
+}
+
+fn slot_into(slot: &Slot, bytes: &mut [u8]) {
+    bytes[..8].copy_from_slice(&slot.chunk.to_le_bytes());
+    for w in 0..WORDS {
+        let firm = 8 + w * 8;
+        let tentative = 8 + WORDS * 8 + w * 8;
+        bytes[firm..firm + 8].copy_from_slice(&slot.firm[w].to_le_bytes());
+        bytes[tentative..tentative + 8].copy_from_slice(&slot.tentative[w].to_le_bytes());
+    }
+    let flags = 8 + 2 * WORDS * 8;
+    bytes[flags..flags + 8].copy_from_slice(&slot.flags.to_le_bytes());
+}
+
+fn slot_from(bytes: &[u8]) -> Slot {
+    let mut slot = Slot {
+        chunk: u64_at(bytes, 0),
+        ..Slot::EMPTY
+    };
+    for w in 0..WORDS {
+        slot.firm[w] = u64_at(bytes, 8 + w * 8);
+        slot.tentative[w] = u64_at(bytes, 8 + WORDS * 8 + w * 8);
+    }
+    slot.flags = u64_at(bytes, 8 + 2 * WORDS * 8);
+    slot
+}
+
+/// Whether a page's checksum holds.
+fn whole(page: &[u8]) -> bool {
+    let sum = u32::from_le_bytes(page[SUM_AT..].try_into().unwrap_or([0; 4]));
+    crc32c::crc32c(&page[..SUM_AT]) == sum
+}
+
+/// Put a page's checksum in place.
+fn seal(page: &mut [u8]) {
+    let sum = crc32c::crc32c(&page[..SUM_AT]);
+    page[SUM_AT..].copy_from_slice(&sum.to_le_bytes());
+}
+
+#[cfg(test)]
+mod model;
+#[cfg(test)]
+mod tests;

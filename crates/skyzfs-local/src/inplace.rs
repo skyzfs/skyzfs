@@ -514,6 +514,24 @@ impl Mutants {
     /// beside an overlapping write on the I/O threads, which it may see
     /// in part (work package M3.3).
     pub(crate) const VOLUME_READ_BESIDE_WRITE: u128 = 1 << 76;
+    /// The present map's reader takes a copy whose checksum does not
+    /// hold (work package M3.1a).
+    pub(crate) const PRESENT_TORN_TRUSTED: u128 = 1 << 77;
+    /// A start does not write the boot it takes the present map up in
+    /// into the header: a later death in the same boot finds an older
+    /// boot named, and drops the tentative marks of acknowledged writes.
+    pub(crate) const PRESENT_BOOT_UNRECORDED: u128 = 1 << 78;
+    /// Tentative marks are trusted after a restart of the machine.
+    pub(crate) const PRESENT_TENTATIVE_TRUSTED: u128 = 1 << 79;
+    /// A mark does not ask for its page to be written.
+    pub(crate) const PRESENT_MARK_UNWRITTEN: u128 = 1 << 80;
+    /// An image's sync makes firm every tentative bit when it ends, not
+    /// only those it began with (amendment B2 broken).
+    pub(crate) const PRESENT_FIRM_UNSNAPPED: u128 = 1 << 81;
+    /// The present map keeps two copies of a page, never over the
+    /// newest synced one: N1 as first written, which lets a write go
+    /// over the copy a sync under way covers.
+    pub(crate) const PRESENT_TWO_COPIES: u128 = 1 << 82;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -2226,6 +2244,7 @@ mod cuts;
 pub(crate) mod harness;
 pub(crate) mod intent;
 mod pool;
+pub(crate) mod present;
 mod start;
 pub(crate) mod state;
 /// The copies file: what the cut state keeps of a block a held cut
