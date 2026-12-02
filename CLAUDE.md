@@ -166,7 +166,14 @@ there, and the user decides when it merges.
   mirror outside `ubuntu.com` (named in the script) and says so in the
   job's summary; otherwise it changes nothing, and it does nothing on a
   runner that is not GitHub-hosted. apt's signature checks are not
-  touched. `skyzfs-mirror-canary.yml` (dispatch only; input `force`
+  touched. Since #186 the same script first sets aside each apt source
+  file of the image whose every URI names a host outside Ubuntu's
+  archive (`packages.microsoft.com` is one; the 2026-11-27 outage of
+  that host failed a job's `apt-get update` although the Ubuntu mirrors
+  answered): the file moves to `DIR.third-party`, the job's summary names
+  it, and nothing is changed on a runner that is not GitHub-hosted. No
+  job installs from such a source; a job that needs one says so and
+  keeps it. `skyzfs-mirror-canary.yml` (dispatch only; input `force`
   takes the fallback path on a healthy day) tries it for real. A job
   that still fails on an unresolved name is an outage, not the change:
   report it and do not rerun blind. On an arm64 image the fallback is a
