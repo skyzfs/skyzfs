@@ -5,7 +5,9 @@
 # minutes without object storage, under load with the `cache` policy,
 # produce no application error and no pool error"). It decides whether
 # the daemon needs more than waiting. Observations only: it judges
-# nothing and exits 0 unless it could not set up.
+# nothing. Exit 0 when at least one course ran; 2 when none did (each
+# course that could not run says why), or when the machine could not be
+# set up.
 #
 #   held-pool-obs.sh OUT WORK SKYZFSD [COURSES [HOLD_S]]
 #
@@ -21,8 +23,9 @@
 #          held; imported (a cold cache), and the file read. Like a
 #          read that misses the local store.
 #   write  the same pool, served again with the write of one uberblock
-#          slot of label 0 held, a dozen transaction groups after the
-#          import: the group's sync waits for it, which is where
+#          slot of label 0 held, that of the group a dozen after the
+#          export's (the import itself takes about six): the group's
+#          sync waits for it, which is where
 #          zfs_deadman_synctime_ms applies. Like a write held when the
 #          local store is full.
 #
@@ -83,9 +86,13 @@ VOL_BYTES=$((8 << 30))
 SLOG_MB=512
 SAMPLE_S=15
 # The uberblock ring of label 0: 128 KiB in, slots of 4 KiB at ashift
-# 12, 32 of them (vdev_impl.h: VDEV_UBERBLOCK_RING, MAX(ashift,
-# UBERBLOCK_SHIFT)). A slot's write is the first write covering its
-# first byte. AHEAD: how many groups after the export it is held.
+# 12, 32 of them (vdev_impl.h: VDEV_UBERBLOCK_RING; a slot is
+# 1 << MIN(MAX(ashift, 10), 13)), the slot of group G being G % 32. The
+# held write is the first write covering the slot's first byte; AHEAD:
+# how many groups after the export's that slot's group is. A group that
+# changes nothing writes no uberblock, and the slot's next write is then
+# 32 groups later: the writer keeps every group busy, and the block
+# trace says which request was held and when.
 UB_RING=$((128 << 10)); UB_SLOT=4096; UB_SLOTS=32; AHEAD=12
 # A data block's place on the device: the DVA's offset plus the two
 # front labels and the boot block (VDEV_LABEL_START_SIZE, 4 MiB).
@@ -177,7 +184,7 @@ pool_errors() { # "read r write w checksum c; errors: ..." or why not
          /^ *scan:/ { sub(/^ *scan: */, ""); scan = $0 }
          END { printf "state %s, vdev read %d write %d checksum %d; scan: %s; errors: %s", st, r, w, c, scan, err }' "$OUT/status.tmp"
 }
-events_count() { # pool: lines of `zpool events -H` for the pool, under a limit
+events_count() { # lines of `zpool events -H`, of every pool, under a limit
     local n
     n=$(lim 20 zpool events -H 2>/dev/null | head -n 100000 | wc -l)
     echo "${n:-none}"
@@ -186,7 +193,7 @@ events_count() { # pool: lines of `zpool events -H` for the pool, under a limit
 # fsynced, in a dataset of its own; one line per file that returned.
 writer() { # dir record log stop
     local n=0
-    while [ ! -e "$4" ]; do
+    while [ ! -e "$4" ] && [ ! -e "$WORK/stop-all" ]; do
         if "$DD" if=/dev/urandom of="$1/w.$((n % 32))" bs=1M count=1 conv=fsync status=none 2>> "$3"; then
             echo "$n $(date +%s)" >> "$2"
         else
@@ -255,7 +262,8 @@ prepare() {
     if ! { lim 60 zfs create "$POOL/data" && lim 60 zfs create "$POOL/load"; }; then rec "${name}_setup" "zfs create failed"; return 1; fi
     "$DD" if=/dev/urandom of="$WORK/$name.target" bs=1M count=16 status=none
     sha256sum < "$WORK/$name.target" | cut -d' ' -f1 > "$WORK/$name.sum"
-    if ! { cp "$WORK/$name.target" "$WORK/mnt/$POOL/data/target" && sync && lim 120 zpool sync "$POOL"; }; then
+    if ! { cp "$WORK/$name.target" "$WORK/mnt/$POOL/data/target" && lim 120 sync -f "$WORK/mnt/$POOL/data/target" &&
+           lim 120 zpool sync "$POOL"; }; then
         rec "${name}_setup" "the file was not written"; return 1
     fi
     OBJ=$(stat -c %i "$WORK/mnt/$POOL/data/target")
@@ -267,7 +275,10 @@ prepare() {
     return 0
 }
 
-# The byte whose first read is held: the target's first L0 block.
+# The byte whose first read is held: the target's first L0 block, its
+# second 4 KiB (zdb's offset is in bytes; + 4096 keeps the byte inside
+# the block whatever the request's alignment, and the block must be
+# larger than that: 128 KiB at the default recordsize).
 read_offset() {
     python3 -I - "$OUT/$1-zdb.txt" "$LABEL_START" <<'PY'
 import re, sys
@@ -276,6 +287,8 @@ for line in open(sys.argv[1], errors='replace'):
     if m:
         if m.group(1) != '0':
             sys.exit(f'the first L0 block is on vdev {m.group(1)}, not the data device')
+        if int(m.group(3), 16) <= 4096:
+            sys.exit(f'the first L0 block is {int(m.group(3), 16)} bytes: no second 4 KiB to hold')
         print(int(m.group(2), 16) + int(sys.argv[2]) + 4096)
         break
 else:
@@ -373,20 +386,23 @@ finish() {
     SLOG=""; POOL=""
 }
 
+RAN=0
 for c in $COURSES; do
     printf '\n######## %s\n' "$c"
     prepare "$c" || { rec "${c}_course" "not run: its setup failed"; finish; continue; }
     if [ "$c" = read ]; then
         off=$(read_offset read 2>&1) || { rec read_course "not run: $off"; finish; continue; }
         rec read_target "object $OBJ of $POOL/data, first L0 block's byte $off on the device"
-        course read "$HOLD_S:read:$off" || { rec read_course "ended early"; finish; }
+        if course read "$HOLD_S:read:$off"; then RAN=$((RAN + 1)); else rec read_course "ended early"; finish; fi
     else
         txg=$(ub_txg write)
         [ -n "$txg" ] || { rec write_course "not run: zdb -u named no txg"; finish; continue; }
         slot=$(( (txg + AHEAD) % UB_SLOTS ))
         off=$(( UB_RING + slot * UB_SLOT ))
         rec write_target "uberblock slot $slot of label 0 (byte $off), the slot of group $((txg + AHEAD)); the export's group was $txg"
-        course write "$HOLD_S:write:$off" || { rec write_course "ended early"; finish; }
+        if course write "$HOLD_S:write:$off"; then RAN=$((RAN + 1)); else rec write_course "ended early"; finish; fi
     fi
 done
+rec courses_run "$RAN of $(echo "$COURSES" | wc -w)"
+[ "$RAN" -gt 0 ] || exit 2
 exit 0
