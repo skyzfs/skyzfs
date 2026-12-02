@@ -955,12 +955,20 @@ fn open_channel(
 
 /// The channel's figures as the status shows them.
 fn channel_shown(state: ChannelStateShown, figures: ChannelFigures) -> ChannelShown {
+    // Every figure named, so that a new one does not build until it has
+    // its field in the status (G1 of #187's review).
+    let ChannelFigures {
+        answered,
+        peer,
+        malformed,
+        hung_up,
+    } = figures;
     ChannelShown {
         state,
-        answered: figures.answered,
-        peer: figures.peer,
-        malformed: figures.malformed,
-        hung_up: Some(figures.hung_up),
+        answered,
+        peer,
+        malformed,
+        hung_up: Some(hung_up),
     }
 }
 

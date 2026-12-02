@@ -1028,6 +1028,12 @@ pub fn report_line(name: &str, report: &Report) -> String {
              destroyed, and the name is forgotten after --abandoned-keep-s, or sooner when \
              the names given up alone fill the room"
             .to_string(),
+        Report::NotSent(ms) => format!(
+            "not-sent {ms}: its request was not sent, {ms} ms after its record's time, past \
+             the slack of {} ms (a slow save of the agent's record, or a stop); asked anew \
+             at a later round",
+            crate::plan::ASKING_SLACK.as_millis()
+        ),
     };
     format!("skyzfs-agent: report {name} {what}\n")
 }

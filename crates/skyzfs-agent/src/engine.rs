@@ -21,8 +21,12 @@
 //! 7. The members, the hold and `load_guid` seen as recorded: recorded
 //!    [`Phase::Held`].
 //! 8. `publish`: recorded [`Phase::Asked`] before it is sent, with
-//!    `held_until` from the send plus the channel's wait
-//!    ([`skyzfs_control::ASK_LIMIT`]); answered `accepted`, recorded again with
+//!    `held_until` from the time read before that record plus the slack
+//!    ([`plan::ASKING_SLACK`]) and the channel's wait
+//!    ([`skyzfs_control::ASK_LIMIT`]); sent only where the record was
+//!    saved within the slack, and otherwise left asked, told
+//!    ([`Report::NotSent`]) and asked anew at a later round; answered
+//!    `accepted`, recorded again with
 //!    `held_until` from the answer; refused with a code that says no
 //!    request of it pends, recorded back at [`Phase::Held`] (the lead's
 //!    decision on L1 of #149's review: "not recorded as asked" means no
@@ -1790,10 +1794,14 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         });
         // Recorded asked, and synced, before it is sent (the lead's
         // decision on L1 of #149's review): a publish recorded held has no
-        // request out. The request is sent within `ASKING_SLACK` of
-        // `sent` or not at all (below), and is accepted, if at all, within
-        // the channel's wait after that, so its expiry falls before this
-        // `held_until` by the hold's margin (C1 of #149's next look).
+        // request out. The request is sent only where the check below
+        // finds no more than `ASKING_SLACK` passed since `sent` (checked
+        // before the send, not at it: what passes after the check comes
+        // out of the margin), and is accepted, if at all, within the
+        // channel's wait after that, since skyzfsd drops a request whose
+        // client has hung up (F1(a), #166). So its expiry falls before
+        // this `held_until` by the hold's margin (C1 of #149's next look;
+        // `plan::ASKING_SLACK` gives both conditions).
         let sent = self.clock.now_ms();
         let sent_mono = self.clock.mono_ms();
         let asking_until = plan::held_until(
@@ -1824,8 +1832,12 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         // record's `held_until` would not cover a request sent now, and
         // none is. The publish stays recorded asked, as after a stop
         // before the send, and the next round finds no request and asks
-        // anew with a fresh time.
-        if self.clock.mono_ms().saturating_sub(sent_mono) > ms(plan::ASKING_SLACK) {
+        // anew with a fresh time. A person is told, so that the stalls
+        // this costs do not read as the daemon's (S10 of #149's look at
+        // 6ec5909).
+        let took = self.clock.mono_ms().saturating_sub(sent_mono);
+        if took > ms(plan::ASKING_SLACK) {
+            self.tell(&name, Report::NotSent(took));
             return Ok(Moved::No);
         }
         let answer = self.daemon.ask(&request, &bytes);
