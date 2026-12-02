@@ -2122,7 +2122,7 @@ channel_hello() {
     local g
     g=$(head -n 1 "$1" 2>/dev/null) || g=
     case $g in
-        'skyzfs-control 3' | 'skyzfs-control 2') echo "$g" ;;
+        'skyzfs-control 4' | 'skyzfs-control 3' | 'skyzfs-control 2') echo "$g" ;;
         *) echo 'skyzfs-control ?' ;;
     esac
 }

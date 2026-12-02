@@ -442,7 +442,7 @@ class Raw(unittest.TestCase):
                 self.assertEqual(f.read().split('\t')[2:], ['raw version', '1', 'refused version not 2\n'])
 
     def daemon(self, d, speaks, answers):
-        """A daemon of version SPEAKS (2 or 3) on D's socket that reads
+        """A daemon of version SPEAKS (2, 3 or 4) on D's socket that reads
         each request whole and answers ANSWERS[k] (bytes after its own
         greeting) to the kth, one connection each: what each was sent
         is returned in a list, filled as they come."""
@@ -473,8 +473,8 @@ class Raw(unittest.TestCase):
         th.start()
         return th, got
 
-    def test_either_greeting_is_read(self):
-        for speaks in (2, 3):
+    def test_each_greeting_is_read(self):
+        for speaks in (2, 3, 4):
             with tempfile.TemporaryDirectory() as d:
                 th, got = self.daemon(d, speaks, [f'cuts attachment={A} state=none count=0 group=none opens=none\n'
                                                   .encode()])
@@ -487,18 +487,30 @@ class Raw(unittest.TestCase):
                 self.assertEqual(got, [f'skyzfs-control {speaks}\ncuts\n'.encode()])
                 with open(out) as f:
                     self.assertEqual(f.read(), f'skyzfs-control {speaks}\n')
-        self.assertEqual(pa.answer_of(b'skyzfs-control 4\ncuts\n'), 'no answer line: skyzfs-control 4\\ncuts\\n')
+        self.assertEqual(pa.answer_of(b'skyzfs-control 9\ncuts\n'), 'no answer line: skyzfs-control 9\\ncuts\\n')
 
-    def test_an_offer_to_a_daemon_of_version_3_is_one_request(self):
+    def test_an_offer_to_a_daemon_of_version_4_is_one_request(self):
         with tempfile.TemporaryDirectory() as d:
-            th, got = self.daemon(d, 3, [b'refused malformed no key extra\n'])
+            th, got = self.daemon(d, 4, [b'refused malformed no key extra\n'])
             log = os.path.join(d, 'agent.tsv')
             self.assertEqual(pa.raw(d, log, 'malformed', b'skyzfs-control ?\ncuts extra=1\n'),
                              'refused malformed no key extra')
             th.join(10)
-            self.assertEqual(got, [b'skyzfs-control 3\ncuts extra=1\n'])
+            self.assertEqual(got, [b'skyzfs-control 4\ncuts extra=1\n'])
             with open(log) as f:
                 self.assertEqual(len(f.read().splitlines()), 1)
+
+    def test_an_offer_to_a_daemon_of_version_3_falls_back_on_a_new_connection(self):
+        with tempfile.TemporaryDirectory() as d:
+            th, got = self.daemon(d, 3, [b'refused version not 3\n', b'refused malformed no key extra\n'])
+            log = os.path.join(d, 'agent.tsv')
+            out = os.path.join(d, 'greeting')
+            self.assertEqual(pa.raw(d, log, 'malformed', b'skyzfs-control ?\ncuts extra=1\n', greeting_out=out),
+                             'refused malformed no key extra')
+            th.join(10)
+            self.assertEqual(got, [b'skyzfs-control 4\ncuts extra=1\n', b'skyzfs-control 3\ncuts extra=1\n'])
+            with open(out) as f:
+                self.assertEqual(f.read(), 'skyzfs-control 3\n')
 
     def test_an_offer_to_a_daemon_of_version_2_falls_back_on_a_new_connection(self):
         with tempfile.TemporaryDirectory() as d:
@@ -508,7 +520,8 @@ class Raw(unittest.TestCase):
             self.assertEqual(pa.raw(d, log, 'malformed', b'skyzfs-control ?\ncuts extra=1\n', greeting_out=out),
                              'refused malformed no key extra')
             th.join(10)
-            self.assertEqual(got, [b'skyzfs-control 3\ncuts extra=1\n', b'skyzfs-control 2\ncuts extra=1\n'])
+            # Straight to the version the daemon named: two requests, not three.
+            self.assertEqual(got, [b'skyzfs-control 4\ncuts extra=1\n', b'skyzfs-control 2\ncuts extra=1\n'])
             with open(log) as f:
                 self.assertEqual([ln.split('\t')[4] for ln in f.read().splitlines()],
                                  ['refused version not 2', 'refused malformed no key extra'])
@@ -516,17 +529,18 @@ class Raw(unittest.TestCase):
                 self.assertEqual(f.read(), 'skyzfs-control 2\n')
 
     def test_an_offer_refused_otherwise_is_not_sent_again(self):
-        """Only `version` with the greeting of version 2 is a fall back:
-        another refusal, or `version` from a daemon of version 3, is the
+        """Only `version` with the greeting of another version the
+        stand-in speaks is a fall back: another refusal, or `version`
+        from a daemon of version 4 (the version it was offered), is the
         answer."""
         for speaks, answer in ((2, b'refused peer this daemon answers its own user\n'),
-                               (3, b'refused version not 3\n')):
+                               (4, b'refused version not 4\n')):
             with tempfile.TemporaryDirectory() as d:
                 th, got = self.daemon(d, speaks, [answer, b'refused malformed x\n'])
                 log = os.path.join(d, 'agent.tsv')
                 self.assertEqual(pa.raw(d, log, 'peer', b'skyzfs-control ?\ncuts\n'), answer.decode().strip())
-                self.assertEqual(got, [b'skyzfs-control 3\ncuts\n'])
-                pa.raw(d, log, 'again', b'skyzfs-control 3\ncuts\n')
+                self.assertEqual(got, [b'skyzfs-control 4\ncuts\n'])
+                pa.raw(d, log, 'again', b'skyzfs-control 4\ncuts\n')
                 th.join(10)
 
     REQUEST = b'skyzfs-control 2\ncuts\n'

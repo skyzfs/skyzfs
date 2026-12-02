@@ -685,7 +685,8 @@ ch_of() { ( # the greeting file's text, or "-" for no file
 ) 2>&1; }
 is "channel_hello: version 3" "$(ch_of 'skyzfs-control 3\n')" "skyzfs-control 3"
 is "channel_hello: version 2" "$(ch_of 'skyzfs-control 2\n')" "skyzfs-control 2"
-is "channel_hello: another version offers" "$(ch_of 'skyzfs-control 4\n')" "skyzfs-control ?"
+is "channel_hello: version 4" "$(ch_of 'skyzfs-control 4\n')" "skyzfs-control 4"
+is "channel_hello: another version offers" "$(ch_of 'skyzfs-control 5\n')" "skyzfs-control ?"
 is "channel_hello: a version 3 with more after it offers" "$(ch_of 'skyzfs-control 30\n')" "skyzfs-control ?"
 is "channel_hello: an empty file offers" "$(ch_of '')" "skyzfs-control ?"
 is "channel_hello: no file offers" "$(ch_of -)" "skyzfs-control ?"
