@@ -230,14 +230,33 @@ round at the TERM counted; the numbering of `rounds.tsv` unchecked.
 
 - **`agent-record.sh`, O's sequence (`ret_forget`, 1629-1662).** The order is right: forget while held (exit 8); dump and snapshots after held ended; two refused forgets; the person's `zfs destroy -r`; the forget; the dump; the run after. Each failure has a rig error or a verdict.
 - **`kept`.** `kept` is the newest `published ... retire=-`; the plant "kept any" is equivalent on any real run.
-- **`rt_nth`, `aforget` and `rounds_then_term`.** All are tested in `test_agent_record.sh`. Shell plants (plants-sh.out): see that file for the count; one miss, "kept any", equivalent as above.
+- **`rt_nth`, `aforget` and `rounds_then_term`.** All are tested in `test_agent_record.sh`. Shell plants (plants-sh.out): 22, of which 19 are caught. The three missed:
+  - "kept any", equivalent as above;
+  - `aforget` without its `timeout 60`: untested, and a forget that hangs would hold the job until its timeout;
+  - `term-at` written before the SIGTERM with a pause: untested, but that only makes TG1's bound more lenient.
 - **The EXIT trap.** `test_agent_record.sh` keeps its guard `trap '[ "$BASHPID" != '"$$"' ] || rm -rf "$T"' EXIT`. The PR adds no trap.
 - **`EXPECTED` tables.** None changed. The rt summary's counts (131 ok, CAUGHT 3 for the three controls) are what the course gives.
 - **TG2.** The premise rejects an answer outside `ENDING`, `retired` and `gone`. `refused no-answer` ends a round. Plants are caught.
 - **TG3.** The guards are in place: `released.isdigit()` in `judge_s`, and `rc` read first in `judge_young`. Each has its test.
 - **`publish_check.py`.** Docstring only.
 
+## CI
+
+All 63 pull-request checks are green; ci.md has the tables. Highlights:
+
+| Job | Result |
+|---|---|
+| agent rt | ok 131, CAUGHT 3 |
+| agent k | ok 1082 |
+| daemon rig, three daemon jobs | 53 PASS, 1 NA, 1 WAITING (the known pin) |
+| daemon rig, two stand-in jobs | 30 PASS, 25 WAITING |
+| replay rig | 110/110 and 487/487 flush boundaries |
+
+The 5 cancelled checks are the push runs that the pull request's runs replaced. There are
+no reviews or comments yet, Codex's included.
+
 ## What I did not check
 
-- The k job and the daemon and replay rigs on this head ran long; ci.md has their state when I stopped.
 - I did not run the rig on a kernel myself.
+- I did not read the agent rig's parts a1, a2, d, f, fz and r line by line. They are
+  green, and they do not run O.

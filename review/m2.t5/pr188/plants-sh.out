@@ -1,0 +1,23 @@
+passes BASE agent-record.sh (test_agent_record.sh)
+caught rec O: not run [agent-record.sh]: FAIL aretain: the children, then its cases in order: got 'begin|children|K keep|S stuck|X-retire retkill retire:after:1|X-retain retkill retain:before:1|X-dest
+caught rec O: move to head [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person's destroy
+caught rec O: move failure ignored [agent-record.sh]: FAIL O: a move that fails is the rig's error: got 'nodeb move-snap --snapshot o1 --to snap/o2;case_error node B move-snap o1 to snap/o2 failed: ',
+caught rec O: forget after held ended [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the perso
+caught rec O: no held verdict [agent-record.sh]: FAIL O: no round of the held run: a verdict, no forget while held, the rest as before: got 'abg held run --every-s 10 --keep 1;await_rounds held 1 120;
+caught rec O: kept the first [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person's destr
+MISSED rec O: kept any [agent-record.sh]
+caught rec O: forget-kept always [agent-record.sh]: FAIL O: no name kept: no forget of one: got 'aforget forget-absent skz-no-such-name;aforget forget-kept ;zfs destroy -r skzcut@o1', want 'aforget fo
+caught rec O: no person destroy [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person's de
+caught rec O: destroy without -r [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person's d
+caught rec O: forget before destroy [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person'
+caught rec O: no forgotten dump [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person's de
+caught rec O: run2 two rounds [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person's dest
+caught rec O: last run keep 60 [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person's des
+MISSED rec aforget: no timeout [agent-record.sh]
+caught rec aforget: rc lost [agent-record.sh]: FAIL aforget: the options, the output, the status: got 'forget --name o1 --dir $T/ad | held | 0', want 'forget --name o1 --dir $T/...
+caught rec rt_nth: always the first [agent-record.sh]: FAIL O: keep 60 two rounds, node B's move, run2 three rounds, the held run with a forget, the dump and the pool, two forgets refused, the person'
+caught rec rtt: no SIGTERM [agent-record.sh]: FAIL rounds_then_term: rounds that fill their tick, SIGTERM after the third, ended after it: got 'rc=timeout rounds=1,2,3, ordered sig= ended=after verdic
+caught rec rtt: no verdict [agent-record.sh]: FAIL rounds_then_term: a run that ends before its rounds is a verdict: got 'rc=3 rounds=1, ordered sig= ended=after verdicts= ', want 'rc=3 rounds=1, orde
+caught rec rtt: no end awaited [agent-record.sh]: FAIL rounds_then_term: rounds that fill their tick, SIGTERM after the third, ended after it: got 'rc= rounds=1,2,3, ordered sig=SIGTERM, ended=after v
+caught rec rtt: unbounded rounds [agent-record.sh]: FAIL rounds_then_term: its waits, bounded, and the signal: got 'await_rounds x 3 1000000000;verdict rounds;kill -TERM 999999999;await_agent x 60;awa
+MISSED rec rtt: term-at before the kill [agent-record.sh]
