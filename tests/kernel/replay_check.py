@@ -49,7 +49,8 @@ nothing, so wrong replays are run through the same checks:
   intent    an intent-log write that a file's fsync depends on is never
             applied (only where the intent log is under test)
 The victims are picked by fixed rules (see controls()), not chosen to
-be caught. What each is expected to do, by the kind of write its rule
+be caught; `drop` and `reorder` pick only among writes that change the
+device (a write of the bytes it already held is no wrong replay). What each is expected to do, by the kind of write its rule
 happened to pick, is the table EXPECTED; the job fails when a result
 differs from it. A failure of the rig itself (a loop device, an export,
 a command that timed out) is never a verdict in either direction.
@@ -299,16 +300,24 @@ def intent_log_writes(log_path, records, lo, hi):
     return hits
 
 
-def controls(records, marks, find=None, intent=None):
+def controls(records, marks, find=None, intent=None, unchanged=None):
     """The wrong replays -> list of dicts with a schedule and the prefixes to check.
 
     `find(file number)` gives the write records that carry the first
     block of that file; without it the `data` control is not built.
+    `unchanged(record number)` says that a write's bytes are what the
+    device already held there (same_as_before): withholding such a write
+    changes no image, so `drop` and `reorder` pick among the other
+    writes only. Without it every write counts (a provider with no data).
     `intent(lo, hi)` gives the intent-log writes among records lo..hi-1;
     without it, or without one that fits, the `intent` control is not.
 
     Fixed rule, on the transaction group of the middle mark:
       A      the last flush before that group's first uberblock write
+      (`drop` and `reorder` pick among the data writes that change the
+      device; in run 46799695294's first attempt `reorder` picked a
+      write of the bytes the device already held, which nothing could
+      catch)
       drop   the median data write between the previous mark and A is
              left out for good. Checked from there to the mark after
              the middle one, so that the files of the group are due.
@@ -337,7 +346,7 @@ def controls(records, marks, find=None, intent=None):
     if not flushes:
         return []
     a = flushes[-1]
-    writes = data_writes(records, lo, a)
+    writes = [w for w in data_writes(records, lo, a) if not (unchanged and unchanged(w))]
     if not writes:
         return []
     end = marks[m + 1][0] if m + 1 < len(marks) else len(records)
@@ -984,6 +993,34 @@ def blocks_at(bps, lo, hi):
     return out
 
 
+def same_as_before(log_path, records, i, base_path=None):
+    """Whether write I's bytes are what the device held there just before
+    it -> True, False, or None where the log does not say: the last
+    earlier write over its place covers only part of it, or there is no
+    earlier write and no BASE_PATH (the device before the first record)."""
+    v = records[i]
+    if 'pos' not in v:
+        return None
+    lo, hi = v['offset'], v['offset'] + v['bytes']
+    e = None
+    for r in records[:i]:
+        if 'pos' in r and r['offset'] < hi and lo < r['offset'] + r['bytes']:
+            e = r
+    with open(log_path, 'rb') as f:
+        f.seek(v['pos'])
+        data = f.read(v['bytes'])
+        if e is not None:
+            if not (e['offset'] <= lo and hi <= e['offset'] + e['bytes']):
+                return None
+            f.seek(e['pos'] + lo - e['offset'])
+            return f.read(len(data)) == data
+    if not base_path:
+        return None
+    with open(base_path, 'rb') as b:
+        b.seek(lo)
+        return b.read(len(data)) == data
+
+
 def victim_facts(log_path, records, victim, base_path=None):
     """What can be said from the log alone about the block a control withholds.
 
@@ -1020,17 +1057,7 @@ def victim_facts(log_path, records, victim, base_path=None):
                 if not (r['i'] == victim and at == 0) and len(facts['copies']) < 16:
                     facts['copies'].append({'record': r['i'], 'offset': r['offset'] + at})
                 at = payload.find(data, at + len(data))
-        before = None
-        e = facts['earlier']
-        if e is not None and records[e]['offset'] <= lo and hi <= records[e]['offset'] + records[e]['bytes']:
-            f.seek(records[e]['pos'] + lo - records[e]['offset'])
-            before = f.read(len(data))
-        elif e is None and base_path:
-            with open(base_path, 'rb') as b:
-                b.seek(lo)
-                before = b.read(len(data))
-        if before is not None:
-            facts['same_as_before'] = before == data
+    facts['same_as_before'] = same_as_before(log_path, records, victim, base_path)
     return facts
 
 
@@ -1614,7 +1641,9 @@ def main():
     find, intent, absent = control_sources(args.log, records, bool(fmarks))
     for name, why in absent.items():
         print(f'control {name}: not built: {why}', flush=True)
-    for c in controls(records, marks, find, intent):
+    def unchanged(i):
+        return same_as_before(args.log, records, i, args.base) is True
+    for c in controls(records, marks, find, intent, unchanged):
         rig.reset(c['schedule'])
         # The transaction-group points of the wrong replay itself, inside the range the control checks.
         lo, hi = c['points'][0], c['points'][-1]

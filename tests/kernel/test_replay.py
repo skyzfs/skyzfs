@@ -235,6 +235,50 @@ class Log(unittest.TestCase):
         self.assertTrue(f['intent_log'])
         self.assertIn('intent-log block', replay_check.facts_text(f))
 
+    def test_same_as_before(self):
+        a, b = blk(0xA1), blk(0xB2)
+        logwrites.write_log(self.log, SS, [
+            ('write', 1 << 20, b),              # 0  over an empty device
+            ('write', 1 << 20, b),              # 1  the same bytes again
+            ('write', 1 << 20, a),              # 2  other bytes
+            ('write', 4 << 20, blk(0)),         # 3  zeros over an empty device
+            ('write', 8 << 20, b + b),          # 4  two blocks
+            ('write', (8 << 20) + 4096, a),     # 5  over the second half of 4
+            ('write', 8 << 20, b + a),          # 6  what 4 and 5 left, but 5 covers only part of it
+            ('flush',),
+        ])
+        recs = logwrites.index(self.log, DEV)['records']
+        same = lambda i, base=self.img: replay_check.same_as_before(self.log, recs, i, base)
+        self.assertEqual([same(i) for i in range(7)], [False, True, False, True, False, False, None])
+        self.assertIsNone(same(0, None))        # no earlier write and no base: the log does not say
+        self.assertIsNone(same(7))              # a flush carries no data
+        self.assertTrue(same(1, None))          # an earlier write is enough
+
+    def test_drop_and_reorder_pick_among_writes_that_change_the_device(self):
+        """A write of the bytes the device already held cannot be caught
+        by anything: in run 46799695294's first attempt `reorder` picked
+        one and the job failed on a control that could not fail."""
+        recs = self.idx['records']
+        marks = replay_check.parse_marks(recs)
+        plain = {c['name']: c for c in replay_check.controls(recs, marks)}
+        m = len(marks) // 2
+        lo, hi = marks[m - 1][0], marks[m][0] - 1
+        ubs = [i for i in range(lo, hi) if recs[i].get('ub')]
+        a = [i for i in range(lo, ubs[0]) if 'flush' in recs[i]['flags']][-1]
+        writes = replay_check.data_writes(recs, lo, a)
+        self.assertGreater(len(writes), 2)
+        self.assertEqual((plain['reorder']['victim'], plain['drop']['victim']), (writes[-1], writes[len(writes) // 2]))
+        # The last one changes nothing: reorder takes the one before it,
+        # and drop the median of the others.
+        skip = {writes[-1]}
+        ctl = {c['name']: c for c in replay_check.controls(recs, marks, unchanged=lambda i: i in skip)}
+        rest = [w for w in writes if w not in skip]
+        self.assertEqual((ctl['reorder']['victim'], ctl['drop']['victim']), (rest[-1], rest[len(rest) // 2]))
+        self.assertEqual(ctl['reorder']['points'], plain['reorder']['points'])
+        self.assertEqual(replay_check.controls(recs, marks, unchanged=lambda i: True), [])
+        # A provider that says nothing changes nothing.
+        self.assertEqual(replay_check.controls(recs, marks, unchanged=lambda i: False), list(plain.values()))
+
     def test_plan_is_repeatable(self):
         recs = self.idx['records']
         self.assertEqual(replay_check.plan(recs, 25, 3, seed=7, window=2), replay_check.plan(recs, 25, 3, seed=7, window=2))
