@@ -1,3 +1,4 @@
+# probe191.rs appended to engine/tests.rs at 339c64f; cargo test -p skyzfs-agent --lib zz_probe_restart_cost -- --nocapture
 PROBE A (daemon here): sweeps (tagged) 2; lines ["report skz-20261125T010000Z NoProgress(3)"]
 PROBE t1 skz-20261125T010000Z t2 skz-20261125T013001Z (t2 recorded stopped for a person)
 PROBE B round 1: begin Err(Daemon("the daemon is away")); restart Ok(()); settle Err(Unsettled(["skz-20261125T010000Z"]))

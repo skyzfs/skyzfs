@@ -27,7 +27,7 @@ I read the code before the description, built the head in a clean worktree on ru
 ### Test gaps (none blocks)
 
 - **T-a. The 10 s boundary is pinned only to the second.** Plants with the check 500 ms late (C1c3) and 999 ms late (C1c4) survive; 1 s late is killed (96 rows). The fake clock counts ms, so a row at 10 001 ms would pin the boundary exactly. The test doc's "the boundary at 10 s moved" is true only for moves of a second or more.
-- **T-b. The report's value, and how often it is told, are not pinned.** `NotSent(0)` (R4) survives. Each row has at most one skip, so no row can tell "told at each skip" from "told once a process". Under R4, a production run would print one line per publish however many skips there are.
+- **T-b. The report's value, and how often it is told, are not pinned.** `NotSent(0)` (R4) survives, and so does the wall clock's time in place of the steady clock's (R5). Each row has at most one skip, so no row can tell "told at each skip" from "told once a process". Under R4, a production run would print one line per publish however many skips there are.
 - **T-c. The wall-clock step lasts only until the first send of a row whose answer is lost.** `LostAnswer::ask` sets `agent_skew_ms = self.skew_ms` (`engine/tests.rs:3992`), which is 0 in `c1_run`, so it undoes the step. The kept rows, where a step would last, run only unstepped.
   - T3 is still met: each course kills C1e on its own. With the back rows turned forward (T1e), 72 rows fail; without the 2 h course (T2e), the 96 back rows fail.
   - But "stepped forward two hours" overstates the row. Say "until the first send", or run the kept rows stepped too.
@@ -67,7 +67,7 @@ I read the code before the description, built the head in a clean worktree on ru
 | R1, the skip not told | killed, 384 |
 | R2, told but sent all the same | killed, 384; 36 early releases |
 | R3, told at every ask | killed, across many engine tests |
-| R4, told as `NotSent(0)` | **survives** (T-b) |
+| R4, told as `NotSent(0)` / R5, told with the wall clock's time | **survive** (T-b) |
 | T1, the test's back course turned forward (head code) | passes, as it should |
 | T1e, the same with C1e / T2e, no two-hour course with C1e | killed, 72 / 96 (T-c) |
 

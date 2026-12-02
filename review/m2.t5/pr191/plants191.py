@@ -110,6 +110,10 @@ P = [
     ("R7", "told with the time past the slack, not the time since the record's",
      [told("took - ms(plan::ASKING_SLACK)")]),
     ("R8", "told rounded down to the second", [told("took / 1000 * 1000")]),
+    ("R9", "told at every skip, an exact repeat of the value too (no de-duplication)",
+     [(EN, TELL, "            if let Some(sink) = &mut self.sink {\n"
+       "                sink(&name, &Report::NotSent(took));\n            }\n"
+       "            self.reports.push((name.clone(), Report::NotSent(took)));\n")]),
     ("T1", "the C1 test's step-back course stepped forward instead (head code)",
      [(TE, BACK, BACK.replace("push(back)", "push(-back)"))]),
     ("T1e", "the step-back course stepped forward instead, with C1e",
