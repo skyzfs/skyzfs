@@ -24,8 +24,8 @@
 //! own, and one request per connection: the daemon answers and closes.
 //! A connection whose request (the greeting, the request line and the
 //! manifest) is not whole within [`REQUEST_LIMIT`] is closed, however
-//! its bytes come (F3 of the review of #127), and the answer is written
-//! with [`IO_LIMIT`] for each write.
+//! its bytes come (F3 of the review of #127), and its answer is given
+//! as long again, from its first write, however the peer takes it.
 //!
 //! # A client that hung up
 //!

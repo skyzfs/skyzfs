@@ -521,6 +521,26 @@ fn a_read_of_the_volume_past_its_end_is_refused() {
     }
 }
 
+/// A read of a failed volume is refused, as the kernel's reads are,
+/// once nothing of the failure is on the disk any more: what a failed
+/// write or sync left there is not given out as the volume's content.
+/// A range past the end is still refused as past the end.
+#[test]
+fn a_read_of_a_failed_volume_is_refused() {
+    let disk = created(1, 0);
+    let mut store = start(&disk, 0, false).unwrap();
+    let mut buf = Buf::filled(1, 0xEE);
+    assert!(store.read_volume(0, &mut buf).unwrap(), "read before");
+    store.fail_now();
+    let mut buf = Buf::filled(1, 0xEE);
+    let e = store.read_volume(0, &mut buf).unwrap_err();
+    assert_ne!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    assert!(buf.to_vec().iter().all(|&b| b == 0xEE), "nothing was read");
+    let blocks = 1024 * 1024 / BLOCK;
+    let e = store.read_volume(blocks, &mut buf).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+}
+
 /// Whether what an instance wrote by direct I/O and never flushed is
 /// still there after the next start, a power cut drawn from `seed`
 /// right after that start, and a third start. The writes reach the

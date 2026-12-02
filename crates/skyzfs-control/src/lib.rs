@@ -187,7 +187,7 @@
 //!   once that write is). O and L are multiples of [`READ_UNIT`] (4096),
 //!   and L is 1 to [`READ_MAX`] (1 MiB): any other is `malformed`. A
 //!   range not wholly inside the volume is refused `range`; a read the
-//!   disk failed, `disk`. The store's queue reads it between two of its
+//!   disk failed, or any read of a volume that has failed, `disk`. The store's queue reads it between two of its
 //!   turns, as it gives `cuts`: `ended` says that the store is no longer
 //!   served, and `no-answer` that the read was not made within
 //!   [`ANSWER_LIMIT`] (its queue took no turn, or writes kept
@@ -600,7 +600,8 @@ pub enum Code {
     Other,
     /// `read` (version 4): the range is not wholly inside the volume.
     Range,
-    /// `read` (version 4): the disk failed the read.
+    /// `read` (version 4): the disk failed the read, or the volume has
+    /// failed.
     Disk,
     /// A code this reader does not know (version 4's tolerance): a later
     /// version's. Its word is kept at the head of the refusal's text. No
@@ -680,33 +681,33 @@ pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 
 /// The `key=value` pairs after a verb, each key once and only `keys`.
 fn pairs<'a>(words: &[&'a str], keys: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {
-    let mut out: Vec<(&str, &str)> = Vec::new();
-    for word in words {
-        let (key, value) = word
-            .split_once('=')
-            .ok_or_else(|| format!("`{word}` is not key=value"))?;
-        if !keys.contains(&key) {
-            return Err(format!("`{key}` is not a key here"));
-        }
-        if out.iter().any(|(k, _)| *k == key) {
-            return Err(format!("`{key}` is given twice"));
-        }
-        out.push((key, value));
-    }
-    Ok(out)
+    pairs_of(words, keys, false)
 }
 
 /// The `key=value` pairs after an answer's verb, each of `keys` once: a
 /// pair of another key is a later version's and is left out (version
 /// 4's tolerance, [crate docs](crate)).
 fn answer_pairs<'a>(words: &[&'a str], keys: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {
+    pairs_of(words, keys, true)
+}
+
+/// The `key=value` pairs among `words`, each key once: a key not in
+/// `keys` is refused, or, with `later_keys`, left out.
+fn pairs_of<'a>(
+    words: &[&'a str],
+    keys: &[&str],
+    later_keys: bool,
+) -> Result<Vec<(&'a str, &'a str)>, String> {
     let mut out: Vec<(&str, &str)> = Vec::new();
     for word in words {
         let (key, value) = word
             .split_once('=')
             .ok_or_else(|| format!("`{word}` is not key=value"))?;
         if !keys.contains(&key) {
-            continue;
+            if later_keys {
+                continue;
+            }
+            return Err(format!("`{key}` is not a key here"));
         }
         if out.iter().any(|(k, _)| *k == key) {
             return Err(format!("`{key}` is given twice"));

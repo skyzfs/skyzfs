@@ -265,7 +265,7 @@ fn answer<R: RefStore>(
 /// The volume's bytes in `range`, read at the desk on the store's queue
 /// and waited for at most the waiter's limit. A range not wholly inside
 /// the volume is `range` and asks nothing of the store; a read the disk
-/// failed is `disk`; a closed desk is `ended`, as for `cuts`.
+/// failed, or one of a failed volume, is `disk`; a closed desk is `ended`, as for `cuts`.
 fn read(
     waiter: &Waiter<'_>,
     desk: &Desk,

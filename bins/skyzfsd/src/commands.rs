@@ -756,6 +756,12 @@ pub fn ask(ask: &Ask, asker: impl FnOnce(&Path, &Request, &[u8]) -> io::Result<R
             },
             None => Output::error("bytes were read and there is no file to write them to"),
         },
+        // A `read` answered with neither its bytes nor a refusal (a
+        // daemon that misbehaves) writes no file and does not end well.
+        Ok(reply) if ask.out.is_some() && !reply.refused() => Output::error(format!(
+            "the daemon answered `{}`, not the bytes asked for",
+            reply.line()
+        )),
         Ok(reply) => Output {
             exit: if reply.refused() {
                 Exit::Error

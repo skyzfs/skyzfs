@@ -3171,7 +3171,9 @@ impl<D: Dir> InPlace<D> {
     /// coding takes as the conservative reading: the design asks this
     /// read of a pool that nothing imports (§5.4). `Ok(true)`: `buf`
     /// holds the range. A range past the volume's end, and a buffer of
-    /// no block, are refused, and nothing is read.
+    /// no block, are refused (`InvalidInput`), and nothing is read. A
+    /// failed volume refuses every read, as it does the kernel's: what a
+    /// failed write or sync left on the image is not its content.
     ///
     /// The store holds the whole volume (design §5.1, `complete`): with
     /// the fetch of M3.1, a range that is not here goes through it.
@@ -3189,6 +3191,9 @@ impl<D: Dir> InPlace<D> {
                 io::ErrorKind::InvalidInput,
                 format!("blocks {first} and {len} after it lie past the volume's {blocks}"),
             ));
+        }
+        if self.failed {
+            return Err(io::Error::other("the volume has failed"));
         }
         let at = first * skyzfs_blk::BLOCK_SIZE;
         let end = at + len * skyzfs_blk::BLOCK_SIZE;

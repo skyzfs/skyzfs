@@ -165,6 +165,16 @@ struct Slot {
     answered: u64,
 }
 
+impl Slot {
+    /// Whether nothing waits to be answered.
+    fn is_idle(&self) -> bool {
+        self.call.is_none()
+            && self.syncing.is_none()
+            && self.counts.is_empty()
+            && self.reads.is_empty()
+    }
+}
+
 impl Desk {
     /// A desk whose calls `wake` the queue's thread.
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
@@ -191,6 +201,12 @@ impl Desk {
     /// Whether anything was done: a count given, a read made, a call
     /// taken, or a sync's end answered.
     pub fn answer(&self, store: &mut impl Store) -> bool {
+        // At most turns nothing waits: one look under the lock, not one
+        // for each kind of ask (the desk is there with or without an
+        // uploader since M3.3).
+        if self.slot().is_idle() {
+            return false;
+        }
         let counts = std::mem::take(&mut self.slot().counts);
         let mut done = !counts.is_empty();
         if done {
@@ -333,17 +349,16 @@ impl Desk {
     /// which is allocated here; a read it stops waiting for is not made.
     pub async fn read_now(&self, first: u64, blocks: usize) -> Option<io::Result<Buf>> {
         let (reply, answer) = oneshot::channel();
+        // Allocated before the lock, which the queue's thread takes at
+        // every turn: up to 1 MiB zeroed is not made while it waits.
+        let buf = Buf::zeroed(blocks);
         {
             let mut slot = self.slot();
             if slot.closed {
                 return None;
             }
             slot.reads.retain(|waiting| !waiting.reply.is_closed());
-            slot.reads.push(Reading {
-                first,
-                buf: Buf::zeroed(blocks),
-                reply,
-            });
+            slot.reads.push(Reading { first, buf, reply });
         }
         (self.wake)();
         answer.await.ok()
