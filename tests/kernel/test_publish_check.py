@@ -97,6 +97,7 @@ class Tables(unittest.TestCase):
                 'malformed': ('refused malformed',),
                 'name': ('refused name',),
                 'peer': ('refused peer',),
+                'hungup': ('hung up',),
                 'cuts': ('cuts ',),
             },
             'passist': {                              # the agent's assist on an idle pool (#144)
@@ -153,7 +154,8 @@ class Tables(unittest.TestCase):
         # publish:1 after it (snap/p1 must).
         self.assertEqual(pc.BETWEEN, {'pkillman': ('m1', False), 'pkillpub': ('p1', True)})
         # Exact: the peer's request is never read, so not answered.
-        self.assertEqual(pc.COUNTS, {'pchannel': {'control_answered': 4, 'control_peer': 1, 'control_malformed': 2}})
+        self.assertEqual(pc.COUNTS, {'pchannel': {'control_answered': 4, 'control_peer': 1, 'control_malformed': 2,
+                                                  'control_hung_up': 1}})
         self.assertEqual(pc.TW_STATUS, {'publish_withdrawn': 1, 'publish_pending': 0, 'publish_published': 0})
         self.assertEqual(pc.KILLED, {'pkillman': 'm1', 'pkillpub': 'p1', 'pkillret': 'k1'})
         self.assertEqual(set(pc.KILLED_BY), set(pc.KILLED))
