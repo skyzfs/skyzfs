@@ -100,7 +100,7 @@ P = [
     ("R1", "the skip not told",
      [(EN, TELL, "")], [LIB]),
     ("R2", "told, but the request sent all the same",
-     [(EN, RET, "        }\n")], [LIB]),
+     [(EN, TELL + RET, TELL + "        }\n")], [LIB]),
     ("R3", "told at every ask, sent or not",
      [(EN, IF, "        self.tell(&name, Report::NotSent(took));\n" + IF)], [LIB]),
     ("R4", "told with a constant value (0): one line per publish in a process",
