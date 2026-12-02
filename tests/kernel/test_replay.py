@@ -401,6 +401,24 @@ class Log(unittest.TestCase):
         # At the mark the later write has covered it: the effect there is none.
         self.assertFalse(replay_check.changes_at(self.log, recs, w[0], marks[3][0], self.img))
 
+    def test_image_bytes_refuses_a_log_cut_inside_data(self):
+        # The third Codex comment on #193: a short read of a record's
+        # payload was taken as the record's bytes. It must raise, as
+        # logwrites.advance does, and not change what a control picks.
+        logwrites.write_log(self.log, SS, [e for k in range(1, 4) for e in txg(k)])
+        recs = logwrites.index(self.log, DEV)['records']
+        w = next(r for r in recs if 'pos' in r and r['bytes'] >= 2 * SS)
+        lo, hi = w['offset'], w['offset'] + w['bytes']
+        whole = replay_check.image_bytes(self.log, recs, [w['i']], lo, hi)
+        self.assertEqual(whole[1], b'\x01' * (hi - lo))
+        with open(self.log, 'r+b') as f:
+            f.truncate(w['pos'] + SS)
+        with self.assertRaisesRegex(ValueError, f"log ends inside the data of record {w['i']}"):
+            replay_check.image_bytes(self.log, recs, [w['i']], lo, hi)
+        # A range that ends before the cut is still read.
+        part = replay_check.image_bytes(self.log, recs, [w['i']], lo, lo + SS)
+        self.assertEqual(part[0], whole[0][:SS])
+
     def test_a_control_not_built_fails_the_job(self):
         # E18 of #193's next look, the lead's decision: drop and reorder
         # not built fail the job even when every control that ran was
