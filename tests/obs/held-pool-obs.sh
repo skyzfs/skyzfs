@@ -332,7 +332,7 @@ course() {
     printf 't_s\tstate\theld\tin_flight\tevents\ttxg\twrites_done\twrite_errors\n' > "$OUT/$name-timeline.tsv"
     t0=$(now_ms); m0=$(mono_s)
     for i in $(seq 1 $(( (HOLD_S + 600) / SAMPLE_S ))); do
-        read -r is ds rq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0")
+        read -r is ds rq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0") || { is=-; ds=-; rq=-; }
         h=$(in_flight_now "$VOL"); st=$(pool_state "$POOL")
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' $(( ($(now_ms) - t0) / 1000 )) "$st" \
             "$( [ "$is" != - ] && [ "$ds" = - ] && echo 1 || echo 0)" "${h:-none}" "$(events_count)" \
@@ -343,9 +343,10 @@ course() {
         if [ "$is" = - ] && [ $(( $(now_ms) - t0 )) -gt 300000 ]; then break; fi
         sleep "$SAMPLE_S"
     done
-    # The last word on the hold, from the whole trace.
-    read -r is ds rq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0")
+    # The last word on the hold, from the whole trace, once the trace
+    # is off and what was still buffered is in the file.
     hold_trace_off
+    read -r is ds rq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0") || { is=-; ds=-; rq=-; }
     if [ "$is" = - ]; then
         rec "${name}_held" "never issued to the device in 300 s, by the block trace"
     elif [ "$ds" = - ]; then

@@ -107,7 +107,10 @@ delay() { # ms
 # (globals: the trap runs after probe has returned).
 PROBE_TMP=""; PROBE_PID=""
 probe_end() {
-    [ -z "$PROBE_PID" ] || kill "$PROBE_PID" 2> /dev/null || true
+    if [ -n "$PROBE_PID" ]; then
+        kill "$PROBE_PID" 2> /dev/null || true
+        wait "$PROBE_PID" 2> /dev/null || true # its port is free when probe returns
+    fi
     [ -z "$PROBE_TMP" ] || rm -rf -- "${PROBE_TMP:?}"
 }
 
