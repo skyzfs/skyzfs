@@ -530,15 +530,19 @@ class Raw(unittest.TestCase):
 
     def test_an_offer_refused_otherwise_is_not_sent_again(self):
         """Only `version` with the greeting of another version the
-        stand-in speaks is a fall back: another refusal, or `version`
-        from a daemon of version 4 (the version it was offered), is the
+        stand-in speaks is a fall back: another refusal, `version` from
+        a daemon of version 4 (the version it was offered), or `version`
+        with the greeting of a version it does not speak (9), is the
         answer."""
-        for speaks, answer in ((2, b'refused peer this daemon answers its own user\n'),
-                               (4, b'refused version not 4\n')):
+        for speaks, answer, want in (
+                (2, b'refused peer this daemon answers its own user\n', 'refused peer this daemon answers its own user'),
+                (4, b'refused version not 4\n', 'refused version not 4'),
+                # A greeting the stand-in does not read is no answer at all.
+                (9, b'refused version not 9\n', 'no answer line: skyzfs-control 9\\nrefused version not 9\\n')):
             with tempfile.TemporaryDirectory() as d:
                 th, got = self.daemon(d, speaks, [answer, b'refused malformed x\n'])
                 log = os.path.join(d, 'agent.tsv')
-                self.assertEqual(pa.raw(d, log, 'peer', b'skyzfs-control ?\ncuts\n'), answer.decode().strip())
+                self.assertEqual(pa.raw(d, log, 'peer', b'skyzfs-control ?\ncuts\n'), want)
                 self.assertEqual(got, [b'skyzfs-control 4\ncuts\n'])
                 pa.raw(d, log, 'again', b'skyzfs-control 4\ncuts\n')
                 th.join(10)
