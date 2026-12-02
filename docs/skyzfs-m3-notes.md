@@ -482,3 +482,15 @@ From memory of OpenZFS or Linux, not checked in this repository or on a kernel:
 
 Not found: a fuller wording of the owner's ask of 2026-11-15 than design §5.1's bullet; the
 row numbers 15 and 20 as the request used them.
+
+## Amendments after the coding session's read (2026-12-02)
+
+Ruled by the lead; they override the text above where they differ.
+
+- **B1 (trust).** For the present map the boot id alone decides whether tentative marks are trusted. The start token keeps its job for the cut state only. A refused start must not drop tentative marks of acknowledged writes (R9).
+- **B2 (firming).** At an image sync only the bits that were tentative when the sync began are made firm; writes go on during the sync (the intent map's rule, intent.rs).
+- **B3 (eviction base).** The commit that eviction relies on is stored in the present map's header, written and synced before any chunk is evicted against it. The intent header's unsynced base is not used for this.
+- **B4 (first upload of a clone).** A new kind of intent Base names a commit (the clone's base commit), with a new intent version and a new judge rule: a clone with no row and that base is not `NoRow`; its first cut is a delta onto the base commit. The mismatch list includes `RowV1` and `Unreadable`. A mismatch on a `cache` volume stops uploads and eviction and the status says why.
+- **Fills** do not go through `write()` (no intent bits, no base blocks in the open map). The read lane has its own wait set, not `waiting_ranges`. A 1 MiB chunk may span several intent regions. Eviction cannot free space off Linux (`deallocate` is Unsupported); `cache` is Linux-only until that is changed.
+- **N2 additions.** `InPlace::read_volume` is a twelfth place: on a `cache` volume a range not present goes through the fetch. `create --zero-fill` and base fill are refused for `cache`. Promotion rewrites the volume file by a procedure (new file, sync, rename, sync the directory), since the file is otherwise written once. Row 2 needs a skip path for an absent ring; row 5 changes `words_for`'s signature; row 6 is the new Base (B4); row 10 (`place`) is create-only and refuses a clone today, so it moves to M3.2.
+- **N4 corrections.** `Request::Read` exists (M3.3). `record.rs` `Enrolled` already holds pool_guid and leaf_guid. `contrib/skyzfs-reguid/` carries its own CDDL LICENSE; skyzfs-nvlist is added to workspace members by hand. CI's path filter treats contrib/** as code; testing is asked to narrow it.
