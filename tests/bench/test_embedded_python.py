@@ -33,8 +33,16 @@ class Embedded(unittest.TestCase):
     def test_summarize_runs_on_an_empty_output(self):
         with tempfile.TemporaryDirectory() as d:
             p = subprocess.run(['bash', SCRIPT, 'summarize', d], capture_output=True, text=True, timeout=120)
+            one = self.summarize_one_run(d)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         self.assertIn('## topology-bench', p.stdout)
+        # one run's summary with no row of the agent says nothing of its judge
+        self.assertEqual(one.returncode, 0, one.stderr[-2000:])
+        self.assertNotIn('M2.T4', one.stdout)
+
+    def summarize_one_run(self, out):
+        return subprocess.run(['bash', SCRIPT, 'summarize', out, 'one-run'], capture_output=True, text=True,
+                              timeout=120)
 
     def row(self, d, looks, env=None):
         """Run the row here-document on looks {suffix: text} in d; its JSON."""
@@ -416,6 +424,7 @@ class Embedded(unittest.TestCase):
                     json.dump(x, f)
             p = subprocess.run(['bash', SCRIPT, 'summarize', os.path.join(d, 'out')], capture_output=True, text=True,
                                timeout=120)
+            one = self.summarize_one_run(os.path.join(d, 'out', '2'))
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         self.assertIn('| workload | topology | tps | p50 | p99 | p99.9 | max | slowest 1 s tps | stalled s |', p.stdout)
         self.assertIn('| 2.00 | 4.00 | 12.50 | 80 | 100 | 0 |', p.stdout)
@@ -425,6 +434,14 @@ class Embedded(unittest.TestCase):
         # a 60 s window asks for one publish, which the row had
         self.assertIn('(b) row 2 (zfs-skyzfsd [x]): 2 rounds failed in its window; '
                       '2 rounds found the syncs at their bound.', p.stdout)
+        self.assertNotIn('is in the summary of the job', p.stdout)
+        self.assertEqual(one.returncode, 0, one.stderr[-2000:])
+        # The summary of one run of the script, one row of a sequence:
+        # no judge of a part of the job's rows, and where it is said.
+        self.assertIn('| workload | topology | tps | p50 | p99 | p99.9 | max | slowest 1 s tps | stalled s |', one.stdout)
+        self.assertNotIn('### A snapshot every minute against none', one.stdout)
+        self.assertNotIn('NO VERDICT', one.stdout)
+        self.assertIn('The judge of a snapshot every minute against none (M2.T4) is in the summary of the job', one.stdout)
 
     def test_a_row_after_a_failed_row_says_so(self):
         # The workflow sets TB_EARLIER_FAILED on the rows of a sequence

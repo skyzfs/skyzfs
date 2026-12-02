@@ -469,10 +469,15 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # there): a daemon newer than this branch has keys its copy does not
 # know. Default: the one beside this script.
 SKZ_TIME_DIR=${TB_SKZ_TIME_DIR:-$HERE}
-summarize() { # dir -> summary.md on stdout (all *.json under dir, any depth)
-    python3 - "$1" "$SKZ_TIME_DIR" "$HERE" <<'PY'
+# dir [one-run] -> summary.md on stdout (all *.json under dir, any depth).
+# one-run: the summary of one run of the script, which in a sequence is
+# one row of the job; the judge of M2.T4 is then left to the job's own
+# summary over all its rows.
+summarize() {
+    python3 - "$1" "$SKZ_TIME_DIR" "$HERE" "${2:-}" <<'PY'
 import glob, json, os, sys
 out = sys.argv[1]
+one_run = sys.argv[4] == 'one-run'
 sys.path.insert(0, sys.argv[2])
 import skz_time
 # The bracketed ratio is always this branch's (tested by
@@ -920,7 +925,10 @@ for r in runs:
           f"{tf(lat.get('stalled_s'), '.0f')} |")
 # A snapshot every minute against none (TB_SKZ_AGENT): the judge of
 # this job's rows, by the rule fixed before the round.
-if any(r.get('agent', {}).get('asked') for r in runs):
+if any(r.get('agent', {}).get('asked') for r in runs) and one_run:
+    print('\nThe judge of a snapshot every minute against none (M2.T4) is in the summary of the job, over all '
+          'its rows: one run of the script is one row of a sequence.')
+elif any(r.get('agent', {}).get('asked') for r in runs):
     import agent_noise
     print('\n'.join(agent_noise.render_job(agent_noise.judge_job(
         sorted(runs, key=lambda r: (r['_seq'] is None, r['_seq'] or 0))))))
@@ -1054,7 +1062,7 @@ if skz:
 PY
 }
 if [ "${1:-}" = summarize ]; then
-    summarize "${2:-$OUT}"
+    summarize "${2:-$OUT}" "${3:-}"
     exit 0
 fi
 
@@ -3487,6 +3495,6 @@ for TOPO in $TOPOLOGIES; do
     teardown_topology
 done
 
-summarize "$OUT" > "$OUT/summary.md"
+summarize "$OUT" one-run > "$OUT/summary.md"
 cat "$OUT/summary.md"
 echo "topology-bench OK — per-run JSON, snapshots and summary.md under $OUT"

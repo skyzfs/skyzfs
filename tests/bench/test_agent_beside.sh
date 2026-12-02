@@ -153,5 +153,7 @@ check "the window's start is marked before the measured pgbench, its end after" 
     'first "$rw" "echo \"start \$EPOCHREALTIME agents" "-T \$DURATION" && first "$rw" "-T \$DURATION" "echo \"end \$EPOCHREALTIME agents"'
 check "an earlier window's marks are removed first" 'first "$rw" "\"\$OUT/\$tag.window\" \\" "echo \"start \$EPOCHREALTIME"'
 check "the topology checks call skz_agent_check" '[ "$(grep -c "skz_agent_check || exit 64" "$script")" = 1 ]'
+check "a run's own summary leaves the judge to the job's" \
+    '[ "$(grep -c "^summarize \"\$OUT\" one-run > \"\$OUT/summary.md\"$" "$script")" = 1 ] && [ "$(grep -c "^summarize \"\$OUT\"" "$script")" = 1 ]'
 
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
