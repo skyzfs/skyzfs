@@ -1049,7 +1049,8 @@ def image_bytes(log_path, records, among, lo, hi, base_path=None, discard='zero'
     unknown without it. A discard makes its range zeros under DISCARD
     'zero' and leaves it under 'skip'; a write whose data the log does
     not give (no `pos`) leaves what it covers unknown. KNOWN[k] is 1
-    where byte lo + k is known."""
+    where byte lo + k is known. A log that ends inside a record's data
+    is a ValueError, as in logwrites.advance, not bytes taken short."""
     n = hi - lo
     data, known = bytearray(n), bytearray(n)
     if base_path:
@@ -1070,7 +1071,10 @@ def image_bytes(log_path, records, among, lo, hi, base_path=None, discard='zero'
                     known[a - lo:z - lo] = b'\x01' * (z - a)
             elif 'pos' in r:
                 f.seek(r['pos'] + a - r['offset'])
-                data[a - lo:z - lo] = f.read(z - a)
+                got = f.read(z - a)
+                if len(got) != z - a:
+                    raise ValueError(f"log ends inside the data of record {r.get('i', i)}")
+                data[a - lo:z - lo] = got
                 known[a - lo:z - lo] = b'\x01' * (z - a)
             elif is_write(r):
                 known[a - lo:z - lo] = bytes(z - a)
