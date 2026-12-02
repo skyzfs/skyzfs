@@ -27,10 +27,12 @@
 #          local store is full.
 #
 # Each course writes, in OUT/results.tsv ("key<TAB>value"): the
-# parameters in force, the held request (asked, held by the daemon's
-# own status, and as the application saw it), the application's exit
-# and errors and whether the data read back, the pool's state before,
-# during (OUT/<course>-timeline.tsv, every 15 s) and after, its error
+# parameters in force, the held request (asked; when the kernel issued
+# it to the device and when it completed, by the block trace,
+# OUT/<course>-ftrace.txt; and as the application saw it), the
+# application's exit and errors and whether the data read back, the
+# pool's state before, during (OUT/<course>-timeline.tsv, every 15 s)
+# and after, its error
 # counters, `zpool events` (OUT/<course>-events.txt, under a limit), a
 # scrub after, and the kernel log of the course (I/O errors, timeouts,
 # aborts, blocked tasks, ublk and deadman lines).
@@ -49,6 +51,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/../lib/net-try.sh"
 # shellcheck source=tests/kernel/klog.sh
 . "$HERE/../kernel/klog.sh"
+# shellcheck source=tests/kernel/blktrace.sh
+. "$HERE/../kernel/blktrace.sh"
 
 OUT=${1:?usage: held-pool-obs.sh OUT WORK SKYZFSD [COURSES [HOLD_S]]}
 WORK=${2:?work directory}
@@ -112,7 +116,55 @@ unserve() { # dir: stop the server, wait up to 60 s, detach the device
     fi
     lim 90 "$SKYZFSD" detach --dir "$1" --run-dir "$RUN_DIR" > /dev/null 2>&1
 }
-held_now() { lim 30 "$SKYZFSD" status --dir "$1" --run-dir "$RUN_DIR" 2>/dev/null | awk '$1 == "held" { print $2; exit }'; }
+# The daemon's `held` is every request fetched and not yet answered
+# (in_flight), not the one request held: the hold itself is read from
+# the block trace (hold_trace).
+in_flight_now() { lim 30 "$SKYZFSD" status --dir "$1" --run-dir "$RUN_DIR" 2>/dev/null | awk '$1 == "held" { print $2; exit }'; }
+mono_s() { python3 -I -c 'import time; print(f"{time.monotonic():.6f}")'; }
+# The block trace of one course: only the device's requests that start
+# in the 4 MiB up to the held sector (a filter on each event), so that
+# it stays small however long the load runs. dev is the kernel's
+# dev_t: major << 20 | minor.
+hold_trace_on() { # file bdev sector
+    local mm e lo
+    mm=$(cat "/sys/block/${2#/dev/}/dev") || return 1
+    lo=$(( $3 >= 8191 ? $3 - 8191 : 0 ))
+    for e in $BLKTRACE_EVENTS; do
+        echo "dev == $(( (${mm%%:*} << 20) | ${mm##*:} )) && sector >= $lo && sector <= $3" \
+            > "$BLKTRACE_T/events/block/$e/filter" || return 1
+    done
+    blktrace_on "$1"
+}
+hold_trace_off() {
+    local e
+    blktrace_off
+    for e in $BLKTRACE_EVENTS; do echo 0 > "$BLKTRACE_T/events/block/$e/filter" 2>/dev/null; done
+}
+# The held request in the trace: the first issue of the kind (R or W in
+# its rwbs) whose sectors cover the held one, and the first completion
+# of the same kind and sectors after it. Prints "ISSUE COMPLETE SECTORS" in
+# seconds from T0 (the trace's clock, mono), `-` for one not seen.
+hold_times() { # trace sector R|W t0
+    python3 -I - "$@" <<'PY'
+import re, sys
+path, sector, op, t0 = sys.argv[1], int(sys.argv[2]), sys.argv[3], float(sys.argv[4])
+pat = re.compile(r'\s(\d+\.\d+): (block_rq_issue|block_rq_complete): \d+,\d+ (\S+) .*?\(\S*\) (\d+) \+ (\d+)')
+issue = done = None
+for line in open(path, errors='replace'):
+    m = pat.search(line)
+    if not m:
+        continue
+    ts, ev, rwbs, start, n = float(m.group(1)), m.group(2), m.group(3), int(m.group(4)), int(m.group(5))
+    if issue is None:
+        if ev == 'block_rq_issue' and op in rwbs and start <= sector < start + n:
+            issue = (ts, start, n)
+    elif ev == 'block_rq_complete' and op in rwbs and (start, n) == issue[1:]:
+        done = ts
+        break
+fmt = lambda t: '-' if t is None else f'{t - t0:.1f}'
+print(fmt(issue and issue[0]), fmt(done), f'{issue[1]}+{issue[2]}' if issue else '-')
+PY
+}
 pool_state() { cat "/proc/spl/kstat/zfs/$1/state" 2>/dev/null || echo unknown; }
 pool_txg() { awk 'NR > 2 { t = $1 } END { print t + 0 }' "/proc/spl/kstat/zfs/$1/txgs" 2>/dev/null; }
 pool_errors() { # "read r write w checksum c; errors: ..." or why not
@@ -154,6 +206,7 @@ job_end() { # pid seconds: 1 if it did not end; it is then left behind
 # shellcheck disable=SC2317,SC2329  # reached through the trap
 cleanup() {
     set +e
+    hold_trace_off
     touch "$WORK/stop-all"
     [ -z "$POOL" ] || [ "$(pool_state "$POOL")" != ONLINE ] || lim 60 zpool export -f "$POOL" > /dev/null 2>&1
     [ -z "$SERVE_PID" ] || kill -TERM "$SERVE_PID" 2>/dev/null
@@ -234,17 +287,21 @@ ub_txg() { sed -n 's/^[[:space:]]*txg = \([0-9]*\).*/\1/p' "$OUT/$1-zdb-u.txt" |
 # course hold-argument: serve with the hold, import, run the load and
 # the application, sample, and record.
 course() {
-    local name=$1 hold=$2 t0 t_imp held_at=0 release_at=0 i h reader rc st writer_pid mark app_rc app_ms
+    local name=$1 hold=$2 t0 t_imp i h reader rc st writer_pid mark app_rc app_ms sector op m0 is=- ds=- rq=- why
     mark=$(klog_mark)
+    sector=$(( ${hold##*:} / 512 ))
+    op=$( [ "$name" = read ] && echo R || echo W )
     serve "$VOL" --hold-one-request "$hold" || return 1
     rec "${name}_hold" "--hold-one-request $hold on $BDEV, io_timeout $(cat "/sys/block/${BDEV#/dev/}/queue/io_timeout" 2>/dev/null || echo unreadable) ms"
+    why=$(blktrace_ready) || { rec "${name}_course" "no block trace: $why"; return 1; }
+    hold_trace_on "$OUT/$name-ftrace.txt" "$BDEV" "$sector" || { rec "${name}_course" "the block trace could not be set"; hold_trace_off; return 1; }
     lim 60 zpool events -c > /dev/null 2>&1
     t0=$(now_ms)
     # The import runs under its own limit: a write held during it holds it.
     lim $((HOLD_S + 300)) zpool import -d "$BDEV" -d "$SLOG" "$POOL" > "$OUT/$name-import.log" 2>&1; rc=$?
     t_imp=$(( $(now_ms) - t0 ))
     rec "${name}_import" "exit $rc after $t_imp ms; state $(pool_state "$POOL"); txg $(pool_txg "$POOL")"
-    [ "$rc" = 0 ] || return 1
+    [ "$rc" = 0 ] || { hold_trace_off; return 1; }
     rec "${name}_pool_before" "$(pool_errors "$POOL")"
     : > "$WORK/$name.wrec"; : > "$WORK/$name.wlog"; rm -f "$WORK/$name.stop"
     writer "$WORK/mnt/$POOL/load" "$WORK/$name.wrec" "$WORK/$name.wlog" "$WORK/$name.stop" &
@@ -257,21 +314,32 @@ course() {
     else
         reader=""
     fi
-    printf 't_s\tstate\theld\tevents\ttxg\twrites_done\twrite_errors\n' > "$OUT/$name-timeline.tsv"
-    t0=$(now_ms)
+    # held: the held request issued and not completed, by the trace;
+    # in_flight: the daemon's count of requests fetched and not answered.
+    printf 't_s\tstate\theld\tin_flight\tevents\ttxg\twrites_done\twrite_errors\n' > "$OUT/$name-timeline.tsv"
+    t0=$(now_ms); m0=$(mono_s)
     for i in $(seq 1 $(( (HOLD_S + 600) / SAMPLE_S ))); do
-        h=$(held_now "$VOL"); st=$(pool_state "$POOL")
-        [ "$held_at" = 0 ] && [ "${h:-0}" -ge 1 ] && held_at=$(( $(now_ms) - t0 ))
-        [ "$held_at" != 0 ] && [ "$release_at" = 0 ] && [ "${h:-1}" = 0 ] && release_at=$(( $(now_ms) - t0 ))
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' $(( ($(now_ms) - t0) / 1000 )) "$st" "${h:-none}" "$(events_count)" \
+        read -r is ds rq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0")
+        h=$(in_flight_now "$VOL"); st=$(pool_state "$POOL")
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' $(( ($(now_ms) - t0) / 1000 )) "$st" \
+            "$( [ "$is" != - ] && [ "$ds" = - ] && echo 1 || echo 0)" "${h:-none}" "$(events_count)" \
             "$(pool_txg "$POOL")" "$(wc -l < "$WORK/$name.wrec")" "$(grep -c failed "$WORK/$name.wlog")" >> "$OUT/$name-timeline.tsv"
-        # Done: released, and the application (if any) ended; or nothing
-        # was held within 300 s.
-        if [ "$release_at" != 0 ] && { [ -z "$reader" ] || ! kill -0 "$reader" 2>/dev/null; }; then break; fi
-        if [ "$held_at" = 0 ] && [ $(( $(now_ms) - t0 )) -gt 300000 ]; then break; fi
+        # Done: the held request completed, and the application (if any)
+        # ended; or nothing was held within 300 s.
+        if [ "$ds" != - ] && { [ -z "$reader" ] || ! kill -0 "$reader" 2>/dev/null; }; then break; fi
+        if [ "$is" = - ] && [ $(( $(now_ms) - t0 )) -gt 300000 ]; then break; fi
         sleep "$SAMPLE_S"
     done
-    rec "${name}_held" "$( [ "$held_at" = 0 ] && echo "never held in 300 s" || echo "held from $((held_at / 1000)) s to $( [ "$release_at" = 0 ] && echo 'the end of the sampling' || echo "$((release_at / 1000)) s") after the import, by the daemon's status (sampled every $SAMPLE_S s)")"
+    # The last word on the hold, from the whole trace.
+    read -r is ds rq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0")
+    hold_trace_off
+    if [ "$is" = - ]; then
+        rec "${name}_held" "never issued to the device in 300 s, by the block trace"
+    elif [ "$ds" = - ]; then
+        rec "${name}_held" "issued at $is s after the import (sectors $rq), not completed by the end of the sampling, by the block trace"
+    else
+        rec "${name}_held" "issued at $is s and completed at $ds s after the import (sectors $rq): $(python3 -I -c "print(f'{$ds - $is:.1f}')") s, by the block trace"
+    fi
     if [ -n "$reader" ]; then
         job_end "$reader" 120 || rec "${name}_app" "the reader had not ended 120 s after the sampling"
         read -r app_rc app_ms < "$WORK/$name.app" 2>/dev/null || { app_rc=none; app_ms=0; }
@@ -298,6 +366,7 @@ course() {
 # A course that ended early: its pool exported if it can be, its
 # server stopped, its log device let go.
 finish() {
+    hold_trace_off
     [ -z "$POOL" ] || [ "$(pool_state "$POOL")" != ONLINE ] || lim 120 zpool export -f "$POOL" > /dev/null 2>&1
     unserve "$VOL"
     [ -z "$SLOG" ] || losetup -d "$SLOG" 2>/dev/null
