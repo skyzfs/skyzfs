@@ -184,10 +184,13 @@ member's @t1 and forgets t1; run --keep 1, two rounds):
   (its ref names t2's commit, and the person destroyed its @t1).
 - pin_O_refused_other: one retire line of t1, `refused other` with
   commit= t1's and found= t2's: a name stopped is not asked again.
-- pin_O_stopped: run2 says `stopped t1 retire refused other: ...` once;
-  held, the next process, once again from its record (`snap/t1 names
-  another commit ...`); no run says t1 retired, forgotten, given up or
-  unsettled, and run (after the forget) says nothing of it.
+- pin_O_stopped: run2 says `stopped t1 retire refused other: ` and the
+  daemon's text, with t2's commit (other_said); held, the next process,
+  says it from its record (other_again); each says it once, and again
+  only after a round of its own that failed, from its record (a failed
+  round loads the agent anew and it forgets what it told: judge_stops);
+  no run says t1 retired, forgotten, given up or unsettled, and run
+  (after the forget) says nothing of it.
 - pin_O_kept_while_stopped (kernel and server): after held the record
   has t1 published on its commit, retire=other, and the pool has POOL@t1
   and as many @t1 as its members=N.
@@ -199,14 +202,16 @@ member's @t1 and forgets t1; run --keep 1, two rounds):
   still kept after them.
 - pin_O_forgotten: `forget --name t1` ended 0 and printed `forgotten t1
   (stopped other; commit=<t1's>; FORGOTTEN_BY_A_PERSON)`; the record
-  after it is the record after held less t1 (judge_forgotten).
+  after it is, line by line and in order, the record after held less
+  t1's `published` line, `publish` lines included (judge_forgotten).
   ctl_O_unforgotten: judge_forgotten with the record after held as the
   record after the forget must catch it.
 - pin_O_ref_untouched: at the case's end node B has snap/t1 and its row
   as it read them after the move: forget does not touch the ref.
 - pin_O_run_after: the run after the forget printed two rounds or more,
   all `ok`, and no line naming t1, on standard output or standard error
-  (a report such as `skyzfs-agent: report t1 ...`); the record after the
+  (a report such as `skyzfs-agent: report t1 ...`; lines_naming finds t1
+  at a name's bounds, `snap/t1` and `pool@t1` included); the record after the
   case has no t1 (a name forgotten is never reported again: the lead's
   ruling on L1 of #184).
 
@@ -897,20 +902,74 @@ def read_moved(text):
     return f[2], f[3], f[4]
 
 
+def lines_naming(t, text):
+    """-> the lines of TEXT that name T: T where the character before it
+    cannot be in a name and the one after it cannot either, nor `-` and
+    such a character (a name taken already gets `-N` after it,
+    names.rs). `snap/T`, `pool@T`, `T:`, `T.` and a quoted `T` name it;
+    `T0` and `T-1` do not."""
+    at_bounds = re.compile(rf'(?<![\w-]){re.escape(t)}(?!\w|-\w)')
+    return [ln for ln in text.splitlines() if at_bounds.search(ln)]
+
+
 def judge_forgotten(t, commit, rc, out, before, after):
     """-> what differs from `forget --name T` of a name stopped other:
     exit 0, its one line naming the commit published, and the record
-    after it the record before it less T (before, after: read_dump)."""
+    after it, line by line and in order, the record before it less T's
+    `published` line (before, after: the dumps' texts). Every other line
+    counts, `publish ... phase=` lines included: a field changed is a
+    line lost and a line new."""
     bad = [] if rc == '0' else [f'forget {t} ended {rc or "-"}']
     want = f'forgotten {t} (stopped other; commit={commit}; {FORGOTTEN_BY_A_PERSON})\n'
     if out != want:
         bad.append(f'it printed {flat(out)[:200]!r}, not {flat(want)!r}')
-    bad += [f'the record keeps {t} among the names {kind}' for kind in ('published', 'abandoned', 'stuck')
-            if t in after[kind]]
-    for kind in ('published', 'abandoned', 'stuck'):
-        lost = sorted(set(before[kind]) - set(after[kind]) - {t})
-        if lost:
-            bad.append(f"the record lost {' '.join(lost)} among the names {kind}")
+    old = before.splitlines()
+    rest = [ln for ln in old if ln.split(' ')[:2] != ['published', t]]
+    if len(old) - len(rest) != 1:
+        bad.append(f'the record before the forget had {len(old) - len(rest)} lines `published {t}`, not 1')
+    got = after.splitlines()
+    if got != rest:
+        want_n, got_n = collections.Counter(rest), collections.Counter(got)
+        lost, new = want_n - got_n, got_n - want_n
+        bad += [f'the record lost {ln[:160]!r}' for ln in sorted(lost.elements())[:4]]
+        bad += [f'the record has a new line {ln[:160]!r}' for ln in sorted(new.elements())[:4]]
+        if not lost and not new:
+            bad.append('the record has the lines it should have in another order')
+    return bad
+
+
+def other_said(found):
+    """The daemon's text of a retire refused other, as the agent says it
+    on its line `stopped` (control.rs, retired_reply): `snap/T` as it
+    is, and the commit found."""
+    return f"retire refused other: snap/T names commit {found}, not the request's; it is left as it is"
+
+
+def other_again(t):
+    """The agent's own text of a name stopped other, from its record
+    (retain.rs, say_other)."""
+    return f"retire refused other: snap/{t} names another commit than this publish's; the local snapshot is kept"
+
+
+def judge_stops(t, out, first, again, lb):
+    """-> what differs from a run that said `stopped T` once, as FIRST,
+    and again, as AGAIN, only after a round that failed: a failed round
+    loads the agent anew (Engine::restart), which forgets what it told.
+    OUT: the run's lines (read_out)."""
+    bad, said, failed = [], 0, False
+    for ln in out:
+        if ln['kind'] == 'round' and not ln['ok']:
+            failed = True
+        if ln['kind'] != 'stopped' or ln['name'] != t:
+            continue
+        if said and not failed:
+            bad.append(f'{lb} said `stopped {t}` again with no failed round since it said it')
+        want = again if said else first
+        if ln['why'] != want:
+            bad.append(f"{lb} said `stopped {t} {ln['why'][:160]}`, not {want!r}")
+        said, failed = said + 1, False
+    if not said:
+        bad.append(f'{lb} never said `stopped {t}`')
     return bad
 
 
@@ -939,21 +998,18 @@ def judge_o(c, k, j):
             for _, a, fields in mine if a == 'refused other' and fields.get('found') != pr[t2]]
     j.holds('pin_O_refused_other', bad, 'server',
             f'one retire of {t1}, refused other, commit={pr[t1][:12]} found={pr[t2][:12]}: not asked again')
-    said = {lb: named(k['out'].get(lb, []), 'stopped', t1) for lb in ('run2', 'held', 'run')}
-    bad = []
-    for lb, start in (('run2', 'retire refused other: '),
-                      ('held', f'retire refused other: snap/{t1} names another commit')):
-        if len(said[lb]) != 1 or not said[lb][0]['why'].startswith(start):
-            bad.append(f'{lb} said `stopped {t1}` {len(said[lb])} times'
-                       + (f": {said[lb][0]['why'][:120]!r}" if said[lb] else '') + f', not once as {start!r}')
+    again = other_again(t1)
+    bad = judge_stops(t1, k['out'].get('run2', []), other_said(pr[t2]), again, 'run2')
+    bad += judge_stops(t1, k['out'].get('held', []), again, again, 'held')
     bad += [f"{ln['run']} said: {ln['kind']} {t1}" for ln in k['lines']
             if ln['name'] == t1 and ln['kind'] in ('retired', 'forgotten', 'abandoned', 'unsettled')]
-    bad += [f"run said: stopped {t1}" for _ in said['run']]
+    bad += [f"run said: stopped {t1}" for _ in named(k['out'].get('run', []), 'stopped', t1)]
     j.holds('pin_O_stopped', bad, 'server',
             f'{t1} stopped by run2 with the daemon\'s text and by the next process from its record; never retired')
     rc = c.text('stopped-dump.rc').strip()
     bad = [] if rc == '0' else [f'skyzfs-agent record ended {rc or "-"} after the held run']
-    sd = read_dump(c.text('stopped-dump.txt')) if rc == '0' else read_dump('')
+    sd_text = c.text('stopped-dump.txt') if rc == '0' else ''
+    sd = read_dump(sd_text)
     p = sd['published'].get(t1)
     snaps = read_snaps(c.text('person-snaps.txt'))
     if p is None:
@@ -975,7 +1031,8 @@ def judge_o(c, k, j):
     if not j.premise('premise_O_kept', [] if kept and kept != '-' else ['no name kept before the forget'], kept):
         return
     rc_ok = c.text('forgotten-dump.rc').strip() == '0'
-    fd = read_dump(c.text('forgotten-dump.txt')) if rc_ok else read_dump('')
+    fd_text = c.text('forgotten-dump.txt') if rc_ok else ''
+    fd = read_dump(fd_text)
     bad = [] if rc_ok else ['skyzfs-agent record ended after the forget']
     for lb, t in (('forget-absent', 'skz-no-such-name'), ('forget-kept', kept)):
         rc, out = c.text(f'{lb}.rc').strip(), c.text(f'{lb}.out')
@@ -984,10 +1041,10 @@ def judge_o(c, k, j):
     if (fd['published'].get(kept) or {}).get('retire') != '-':
         bad.append(f'{kept} is not kept, unmarked, after the forgets')
     j.holds('pin_O_forget_refused', bad, 'server', f'forget of a name not in the record and of {kept} (kept): 1')
-    forgot = judge_forgotten(t1, pr[t1], c.text('forget.rc').strip(), c.text('forget.out'), sd, fd)
+    forgot = judge_forgotten(t1, pr[t1], c.text('forget.rc').strip(), c.text('forget.out'), sd_text, fd_text)
     j.holds('pin_O_forgotten', forgot + ([] if rc_ok else ['skyzfs-agent record ended after the forget']), 'server',
             f'forgotten {t1} with commit {pr[t1][:12]}; the record keeps the rest')
-    j.control('ctl_O_unforgotten', judge_forgotten(t1, pr[t1], '0', c.text('forget.out'), sd, sd),
+    j.control('ctl_O_unforgotten', judge_forgotten(t1, pr[t1], '0', c.text('forget.out'), sd_text, sd_text),
               'the record before the forget judged as the record after it')
     row = k['rows'].get(t1)
     bad = ['no row of it from node B after the case'] if row is None else []
@@ -998,9 +1055,9 @@ def judge_o(c, k, j):
     rounds = named(run, 'round')
     bad = [] if len(rounds) >= 2 else [f'{len(rounds)} rounds, not 2 or more']
     bad += [f"round {r['n']} failed" for r in rounds if not r['ok']]
-    bad += [f"it said: {ln['kind']} {t1}" for ln in run if ln['name'] == t1]
-    bad += [f'on standard error: {flat(ln)[:160]!r}' for ln in k['err'].get('run', '').splitlines()
-            if t1 in re.split(r'[\s:()]+', ln)]
+    bad += [f'on standard {side}: {flat(ln)[:160]!r}' for side, text in (('output', c.text('run.out')),
+                                                                       ('error', k['err'].get('run', '')))
+            for ln in lines_naming(t1, text)]
     bad += [f'the record after the case keeps {t1} among the names {kind}'
             for kind in ('published', 'abandoned', 'stuck') if t1 in k['dump'][kind]]
     j.holds('pin_O_run_after', bad, 'server',

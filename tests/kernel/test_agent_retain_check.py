@@ -2,6 +2,7 @@
 """Tests of agent_retain_check.py: a course whose every case holds, built
 in a temporary directory, and each pin made to fail by one change."""
 import contextlib
+import functools
 import hashlib
 import io
 import os
@@ -22,6 +23,7 @@ CUT = 'killed here'
 # In a case's 'retires': a mark of the rig at that point of the log.
 MARK = 'mark'
 OTHER_AGAIN = 'retire refused other: snap/o1 names another commit than this publish\'s; the local snapshot is kept'
+OTHER_SAID = "retire refused other: snap/T names commit {}, not the request's; it is left as it is"
 STUCK_SAID = ('skyzfs-agent: report s1 not-retired: tried again at the next round: zfs destroy skzcut/c1@s1: '
               'cannot destroy snapshot skzcut/c1@s1: dataset is busy')
 
@@ -48,7 +50,8 @@ def out_text(rounds):
     item is ('snap', t), ('retired', t), ('abandoned', t, why),
     ('forgotten', t, why), or ('begun', t), which names the round line's
     begun= and prints nothing (by default the round's last snap, or -),
-    or ('failed',), which makes the round line `failed`; a round whose
+    or ('failed',), which makes the round line `failed`, or ('line', x),
+    which prints x as it is; a round whose
     last item is CUT was cut by a kill (no round line)."""
     out = []
     for n, items in enumerate(rounds, 1):
@@ -65,6 +68,8 @@ def out_text(rounds):
                 out.append(f'snap/{it[1]} {commit_of(it[1])}')
             elif it[0] == 'retired':
                 out.append(f'retired {it[1]}')
+            elif it[0] == 'line':
+                out.append(it[1])
             else:
                 out.append(f'{it[0]} {it[1]} {it[2]}')
         if not items or items[-1] != CUT:
@@ -178,7 +183,7 @@ def model():
             + ('other' if t in other else '-') + '\n' for t in names)
     m['O'] = {
         'runs': {'publish': [[('snap', 'o1')], [('snap', 'o2')]],
-                 'run2': [[('stopped', 'o1', f'retire refused other: snap/o1 names commit {c2}, not {c1}'),
+                 'run2': [[('stopped', 'o1', OTHER_SAID.format(c2)),
                            ('snap', 'o3')], [('retired', 'o2'), ('snap', 'o4')], [('retired', 'o3'), ('snap', 'o5')]],
                  'held': [[('stopped', 'o1', OTHER_AGAIN), ('retired', 'o4'), ('snap', 'o6')],
                           [('retired', 'o5'), ('snap', 'o7')]],
@@ -1385,6 +1390,72 @@ class Forget(unittest.TestCase):
             m['O']['runs']['run2'][0][0] = ('stopped', 'o1', 'something else')
         fails(self, change, 'pin_O_stopped')
 
+    def test_the_daemons_text_exactly(self):
+        c1, c2 = commit_of('o1'), commit_of('o2')
+        for why in (OTHER_SAID.format(c1), OTHER_SAID.format(c2) + ' x',
+                    OTHER_SAID.format(c2).replace('snap/T', 'snap/o1'), 'retire refused other: ', OTHER_AGAIN):
+            with self.subTest(why=why):
+                def change(m):
+                    m['O']['runs']['run2'][0][0] = ('stopped', 'o1', why)
+                _, d = fails(self, change, 'pin_O_stopped')
+                self.assertIn('run2 said', d['pin_O_stopped'])
+
+    def test_said_otherwise_by_the_next_process(self):
+        for why in (OTHER_SAID.format(commit_of('o2')), OTHER_AGAIN + ' x', OTHER_AGAIN.replace('o1', 'o2')):
+            with self.subTest(why=why):
+                def change(m):
+                    m['O']['runs']['held'][0][0] = ('stopped', 'o1', why)
+                _, d = fails(self, change, 'pin_O_stopped')
+                self.assertIn('held said', d['pin_O_stopped'])
+
+    def stopped_again(self, lb, items, want='ok'):
+        def change(m):
+            m['O']['runs'][lb][1:1] = items
+        st, v, d = run(change)
+        self.assertEqual(v['pin_O_stopped'], want, d['pin_O_stopped'])
+        return d['pin_O_stopped']
+
+    def test_said_again_after_a_failed_round(self):
+        # R1 of #188's review: a failed round loads the agent anew, and
+        # the next round says the stop again from the record.
+        for lb in ('run2', 'held'):
+            with self.subTest(lb=lb):
+                self.stopped_again(lb, [[('failed',)], [('stopped', 'o1', OTHER_AGAIN)]])
+                self.stopped_again(lb, [[('failed',)], [('stopped', 'o1', OTHER_AGAIN)],
+                                        [('failed',)], [('stopped', 'o1', OTHER_AGAIN)]])
+                self.stopped_again(lb, [[('failed',)], [('snap', 'ox')], [('stopped', 'o1', OTHER_AGAIN)]])
+
+    def test_said_again_without_a_failed_round(self):
+        for lb in ('run2', 'held'):
+            with self.subTest(lb=lb):
+                d = self.stopped_again(lb, [[('stopped', 'o1', OTHER_AGAIN)]], 'FAILED')
+                self.assertIn('again with no failed round', d)
+                d = self.stopped_again(lb, [[('failed',)], [('stopped', 'o1', OTHER_AGAIN)],
+                                            [('stopped', 'o1', OTHER_AGAIN)]], 'FAILED')
+                self.assertIn('again with no failed round', d)
+
+    def test_the_round_of_the_stop_failed(self):
+        # Its round line comes after the stop: the agent is loaded anew
+        # after it and the next round may say it again.
+        for lb in ('run2', 'held'):
+            with self.subTest(lb=lb):
+                def change(m):
+                    m['O']['runs'][lb][0].append(('failed',))
+                    m['O']['runs'][lb][1].insert(0, ('stopped', 'o1', OTHER_AGAIN))
+                st, v, d = run(change)
+                self.assertEqual(v['pin_O_stopped'], 'ok', d['pin_O_stopped'])
+
+    def test_said_again_after_a_failed_round_with_the_daemons_text(self):
+        d = self.stopped_again('run2', [[('failed',)], [('stopped', 'o1', OTHER_SAID.format(commit_of('o2')))]],
+                               'FAILED')
+        self.assertIn('not ' + repr(OTHER_AGAIN), d)
+
+    def test_a_failed_round_before_the_first_stop(self):
+        def change(m):
+            m['O']['runs']['run2'].insert(0, [('failed',)])
+        st, v, d = run(change)
+        self.assertEqual(v['pin_O_stopped'], 'ok', d['pin_O_stopped'])
+
     def test_not_said_by_the_next_process(self):
         def change(m):
             del m['O']['runs']['held'][0][0]
@@ -1488,6 +1559,29 @@ class Forget(unittest.TestCase):
         st, v, d = run(change)
         self.assertEqual(v['pin_O_run_after'], 'ok', d['pin_O_run_after'])
 
+    def test_named_on_either_output_after_the_forget(self):
+        for side in ('out', 'err'):
+            for said in ('the ref snap/o1 is absent', 'zfs destroy skzcut@o1: no such snapshot', 'kept `o1`',
+                         'forgotten o1', 'looked at o1.', '(o1)', 'o1: x', 'o1'):
+                with self.subTest(side=side, said=said):
+                    def change(m):
+                        if side == 'err':
+                            m['O']['err']['run'] = f'skyzfs-agent: {said}\n'
+                        else:
+                            m['O']['runs']['run'][0].append(('line', said))
+                    _, d = fails(self, change, 'pin_O_run_after')
+                    self.assertIn(f"standard {'error' if side == 'err' else 'output'}", d['pin_O_run_after'])
+
+    def test_lines_naming(self):
+        t = 'skz-20261202T014700Z'
+        for said in (f'snap/{t}', f'skzcut@{t}', f'`{t}`', f'forgotten {t}', f'{t}.', f'{t}: x', f'"{t}"', t,
+                     f'{t}-', f'{t}-.'):
+            with self.subTest(said=said):
+                self.assertEqual(rc.lines_naming(t, f'a\nx {said} y\nb\n'), [f'x {said} y'])
+        for said in (f'{t}-1', f'{t}0', f'{t}_x', f'a{t}', f'-{t}', f'_{t}', 'skz-20261202T014700'):
+            with self.subTest(said=said):
+                self.assertEqual(rc.lines_naming(t, f'x {said} y\n'), [])
+
     def test_in_the_record_after_the_case(self):
         def change(m):
             m['O']['files']['record-after.txt'] = ('volume ab\n' + ''.join(
@@ -1496,15 +1590,32 @@ class Forget(unittest.TestCase):
         fails(self, change, 'pin_O_run_after')
 
     def test_the_forgotten_judge(self):
-        before = rc.read_dump(model()['O']['files']['stopped-dump.txt'])
-        after = rc.read_dump(model()['O']['files']['forgotten-dump.txt'])
+        under_way = ('publish o8 phase=asked count=5 group=41 stalls=0 attempts=1 held=yes asked_ms=2000 '
+                     'held_until_ms=3000 manifest=ab commit=- person=- begun_ms=1000\n')
+        before = model()['O']['files']['stopped-dump.txt'] + under_way
+        after = model()['O']['files']['forgotten-dump.txt'] + under_way
         line = f'forgotten o1 (stopped other; commit=ab; {rc.FORGOTTEN_BY_A_PERSON})\n'
-        self.assertEqual(rc.judge_forgotten('o1', 'ab', '0', line, before, after), [])
-        self.assertEqual(len(rc.judge_forgotten('o1', 'ab', '0', line + 'x\n', before, after)), 1)
-        self.assertEqual(len(rc.judge_forgotten('o1', 'ab', '8', line, before, after)), 1)
-        self.assertEqual(len(rc.judge_forgotten('o1', 'ab', '0', line, before, before)), 1)
-        less = rc.read_dump(model()['O']['files']['forgotten-dump.txt'].replace('published o6 ', 'stuck o6 '))
-        self.assertIn('lost o6', ' '.join(rc.judge_forgotten('o1', 'ab', '0', line, before, less)))
+        judge = functools.partial(rc.judge_forgotten, 'o1', 'ab')
+        self.assertEqual(judge('0', line, before, after), [])
+        self.assertEqual(len(judge('0', line + 'x\n', before, after)), 1)
+        self.assertEqual(len(judge('8', line, before, after)), 1)
+        self.assertIn("new line 'published o1 ", ' '.join(judge('0', line, before, before)))
+        # A field changed in a line kept: a line lost and a line new.
+        for old, new in (('published o6 ', 'stuck o6 '), ('retire=-\npublished o7', 'retire=ref\npublished o7'),
+                         ('phase=asked', 'phase=done'), ('held_until_ms=3000', 'held_until_ms=3001')):
+            with self.subTest(changed=new):
+                bad = judge('0', line, before, after.replace(old, new))
+                self.assertEqual([b.split(' ')[2] for b in bad], ['lost', 'has'], bad)
+        # The publish under way gone, or a second one: one line each.
+        self.assertIn('lost', ' '.join(judge('0', line, before, after.replace(under_way, ''))))
+        self.assertIn('new line', ' '.join(judge('0', line, before, after + under_way.replace('o8', 'o9'))))
+        # The same lines in another order.
+        lines = after.splitlines(keepends=True)
+        self.assertIn('another order', ' '.join(judge('0', line, before, ''.join([lines[0]] + lines[:0:-1]))))
+        # t1 had no line `published` before the forget, or two.
+        self.assertIn('0 lines', ' '.join(judge('0', line, after, after)))
+        two = before.replace('published o1 ', 'published o1 x=1 ', 1) + before.split('\n')[2] + '\n'
+        self.assertIn('2 lines', ' '.join(judge('0', line, two, after)))
 
     def test_moved_line(self):
         self.assertEqual(rc.read_moved('snap\tmoved\tt\tab\tcd\n'), ('t', 'ab', 'cd'))
