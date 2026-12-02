@@ -1606,6 +1606,9 @@ is "O: one name published is the rig's error, and nothing is moved" "$(rtscen fo
     "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 2;case_error the first run published fewer than two names: ; hold="
 is "O: a move that fails is the rig's error" "$(RS_NODEB_RC=2 RS_DUMP=$O_DUMP rtscen forget 0/0 "o1 o2" | cut -d';' -f3-4)" \
     "nodeb move-snap --snapshot o1 --to snap/o2;rig_error node B move-snap o1 to snap/o2 failed: "
+is "O: a ref absent at the move is a verdict, and the case stops" \
+    "$(RS_NODEB_RC=3 RS_DUMP=$O_DUMP rtscen forget 0/0 "o1 o2" | cut -d';' -f3-)" \
+    "nodeb move-snap --snapshot o1 --to snap/o2;verdict moved; hold="
 is "O: no round of the held run: a verdict, no forget while held, the rest as before" \
     "$(RS_DUMP=$O_DUMP rtscen forget 1/0 "o1 o2" | cut -d';' -f7-12)" \
     "abg held run --every-s 10 --keep 1;await_rounds held 1 120;verdict rounds;rrtt held 2;adump stopped-dump;snaps person-snaps"

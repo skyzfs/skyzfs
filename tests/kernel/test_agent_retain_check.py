@@ -1050,6 +1050,13 @@ class StoreDown(unittest.TestCase):
         st, v, d = run(ch)
         self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
 
+    def test_a_round_began_at_the_first_point_of_its_name(self):
+        # A publish under way has points in the rounds after the one that
+        # began it (look, ask): its round began at the first of them.
+        st, v, d = run(self.down([self.W1, self.W1 + [(BEGAN, 'z1')], self.W1 + [(BEGAN, 'z1'), (BEGAN, 'z2')], []]))
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+        self.assertIn('by round 1 1 1 0', d['pin_Z_one_a_round'])
+
     def test_a_retire_before_the_first_round_began(self):
         _, d = fails(self, self.down([[], self.W1, self.W1, []], before=self.W1), 'pin_Z_one_a_round')
         self.assertIn('before the first round of run2 began', d['pin_Z_one_a_round'])
@@ -1605,7 +1612,29 @@ class Forget(unittest.TestCase):
         self.assertEqual(v['pin_O_forgotten'], 'FAILED')
 
     def test_no_kept_name(self):
-        fails(self, set_file('O', 'kept-name.txt', '-\n'), 'premise_O_kept', 'ERROR', 2)
+        v, _ = fails(self, set_file('O', 'kept-name.txt', '-\n'), 'premise_O_kept', 'ERROR', 2)
+        # #188's nit: the pins that do not rest on a kept name are judged.
+        self.assertNotIn('pin_O_forget_refused', v)
+        for key in ('pin_O_forgotten', 'ctl_O_unforgotten', 'pin_O_ref_untouched', 'pin_O_run_after'):
+            self.assertIn(v.get(key), ('ok', 'CAUGHT'), key)
+
+    def test_no_kept_name_and_the_forget_failed(self):
+        def change(m):
+            m['O']['files']['kept-name.txt'] = '-\n'
+            m['O']['files']['forget.rc'] = '1\n'
+        fails(self, change, 'pin_O_forgotten')
+
+    def test_a_ref_absent_at_the_move(self):
+        def change(m, verdict=True):
+            m['O']['files']['moved.txt'] = 'snap\tnone\tsnap/o2\n'
+            if verdict:
+                m['O']['files']['verdicts.tsv'] = 'moved\tnode B found no snap/o2 after the agent printed both\n'
+        v, d = fails(self, change, 'pin_O_moved')
+        self.assertEqual(v.get('case_O'), 'INFO', d.get('case_O'))
+        self.assertNotIn('premise_O_moved', v)
+        self.assertNotIn('premise_O_files', v)
+        self.assertNotIn('pin_O_refused_other', v)
+        fails(self, lambda m: change(m, False), 'premise_O_moved', 'ERROR', 2)
 
     def test_forget_failed(self):
         fails(self, set_file('O', 'forget.rc', '1\n'), 'pin_O_forgotten')
@@ -1784,6 +1813,7 @@ class Reading(unittest.TestCase):
         self.assertEqual(rc.CASES, ('K', 'S', 'X-retire', 'X-retain', 'X-destroy', 'B', 'Z', 'A-old', 'A-nothing',
                                     'A-members', 'O'))
         self.assertEqual(rc.REFUSING, ('refused stopped', 'refused store'))
+        self.assertEqual(rc.ENDING, ('refused stopped', 'refused store', 'refused no-answer'))
         self.assertEqual(rc.X_WANT, {'X-retire': (['retired', 'gone'], 0, 1), 'X-retain': (['retired'], 1, 1),
                                      'X-destroy': (['retired'], 0, 1)})
         with open(os.path.join(HERE, 'agent-record.sh')) as f:

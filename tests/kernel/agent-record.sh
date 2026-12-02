@@ -158,8 +158,8 @@
 # - afail (jobs f and fz): a volume that fails while `run` serves
 #   it (M2.7c), cases U and W; below, at rec_afail.
 # - aretain (job rt): retention (M2.7b-2), cases K, S, X-retire,
-#   X-retain, X-destroy, B, Z, A-old, A-nothing and A-members; below, at
-#   rec_aretain.
+#   X-retain, X-destroy, B, Z, A-old, A-nothing, A-members and O; below,
+#   at rec_aretain.
 #
 # A stall (eight asks with no cut counted, then given up) is left to the
 # agent's fakes: on a real daemon a stall needs a cut that is not
@@ -1639,8 +1639,16 @@ ret_forget() {
         case_error "the first run published fewer than two names: $(tail -n 2 "$CDIR/publish.err")"
         return 0
     fi
-    nodeb move-snap --snapshot "$t1" --to "snap/$t2" > "$CDIR/moved.txt" 2> "$CDIR/moved.err" \
-        || rig_error "node B move-snap $t1 to snap/$t2 failed: $(tail -n 2 "$CDIR/moved.err")"
+    # Exit 3: snap/t1 or snap/t2 absent, which the agent printed as
+    # published: the daemon's finding, not the rig's.
+    local rc=0
+    nodeb move-snap --snapshot "$t1" --to "snap/$t2" > "$CDIR/moved.txt" 2> "$CDIR/moved.err" || rc=$?
+    case $rc in
+        0) ;;
+        3)  verdict moved "node B found no $(cut -f3 "$CDIR/moved.txt" 2>/dev/null) after the agent printed snap/$t1 and snap/$t2"
+            return 0 ;;
+        *) rig_error "node B move-snap $t1 to snap/$t2 failed: $(tail -n 2 "$CDIR/moved.err")" ;;
+    esac
     snaprow "$t1" row-moved.txt || true
     abg run2 run --every-s "$RUN_EVERY" --keep 1
     run_rounds_then_term run2 3

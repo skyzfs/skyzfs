@@ -185,7 +185,9 @@ which `forget --name t1` is asked; the person destroys POOL@t1 and every
 member's @t1 and forgets t1; run --keep 1, two rounds):
 - premise_O_names: the first run published two names or more;
   premise_O_moved: node B moved snap/t1 from t1's commit to t2's and
-  read it there (moved.txt, row-moved.txt).
+  read it there (moved.txt, row-moved.txt). A ref absent at the move
+  (move-snap's exit 3: the agent printed both as published) is the
+  recorder's verdict pin_O_moved, and the case stops there.
 - The pins of every case, t1 judged by the case's own and not as kept
   (its ref names t2's commit, and the person destroyed its @t1).
 - pin_O_refused_other: one retire line of t1, `refused other` with
@@ -202,7 +204,8 @@ member's @t1 and forgets t1; run --keep 1, two rounds):
   and as many @t1 as its members=N.
 - pin_O_forget_held: `forget` while held held the directory ended 8 and
   printed nothing.
-- premise_O_kept: a name kept (retire=-) after held, for the next pin.
+- premise_O_kept: a name kept (retire=-) after held, for the next pin
+  alone; the pins after it are judged without it.
 - pin_O_forget_refused: `forget` of a name not in the record and of
   that kept name each ended 1 and printed nothing, and the kept name is
   still kept after them.
@@ -1041,6 +1044,15 @@ def judge_o(c, k, j):
         return
     t1, t2 = first[:2]
     pr = k['printed']
+    if c.text('moved.txt', need=False).startswith('snap\tnone\t'):
+        # A ref absent at the move: the recorder's verdict pin_O_moved,
+        # and the case stopped there.
+        if any(ln.startswith('moved\t') for ln in c.text('verdicts.tsv', need=False).splitlines()):
+            j.info('case_O', 'rig', "stopped at node B's move: pin_O_moved is the verdict")
+        else:
+            j.premise('premise_O_moved', [f"node B said {flat(c.text('moved.txt'))!r} and the recorder wrote no "
+                                          'verdict moved'], '')
+        return
     moved = read_moved(c.text('moved.txt'))
     bad = [] if moved == (t1, pr[t1], pr[t2]) else \
         [f'node B moved {moved[0]} from {moved[1][:12]} to {moved[2][:12]}, not {t1} from {pr[t1][:12]} '
@@ -1088,19 +1100,20 @@ def judge_o(c, k, j):
                                                                      f'{rc or "-"} and printed {flat(out)[:120]!r}'],
             'server', 'refused 8 while a run held the directory')
     kept = c.text('kept-name.txt').strip()
-    if not j.premise('premise_O_kept', [] if kept and kept != '-' else ['no name kept before the forget'], kept):
-        return
     rc_ok = c.text('forgotten-dump.rc').strip() == '0'
     fd_text = c.text('forgotten-dump.txt') if rc_ok else ''
     fd = read_dump(fd_text)
-    bad = [] if rc_ok else ['skyzfs-agent record ended after the forget']
-    for lb, t in (('forget-absent', 'skz-no-such-name'), ('forget-kept', kept)):
-        rc, out = c.text(f'{lb}.rc').strip(), c.text(f'{lb}.out')
-        if rc != '1' or out:
-            bad.append(f'forget {t} ended {rc or "-"} and printed {flat(out)[:120]!r}')
-    if (fd['published'].get(kept) or {}).get('retire') != '-':
-        bad.append(f'{kept} is not kept, unmarked, after the forgets')
-    j.holds('pin_O_forget_refused', bad, 'server', f'forget of a name not in the record and of {kept} (kept): 1')
+    # Only pin_O_forget_refused rests on a name kept; the pins after it
+    # are judged without one.
+    if j.premise('premise_O_kept', [] if kept and kept != '-' else ['no name kept before the forget'], kept):
+        bad = [] if rc_ok else ['skyzfs-agent record ended after the forget']
+        for lb, t in (('forget-absent', 'skz-no-such-name'), ('forget-kept', kept)):
+            rc, out = c.text(f'{lb}.rc').strip(), c.text(f'{lb}.out')
+            if rc != '1' or out:
+                bad.append(f'forget {t} ended {rc or "-"} and printed {flat(out)[:120]!r}')
+        if (fd['published'].get(kept) or {}).get('retire') != '-':
+            bad.append(f'{kept} is not kept, unmarked, after the forgets')
+        j.holds('pin_O_forget_refused', bad, 'server', f'forget of a name not in the record and of {kept} (kept): 1')
     forgot = judge_forgotten(t1, pr[t1], c.text('forget.rc').strip(), c.text('forget.out'), sd_text, fd_text)
     j.holds('pin_O_forgotten', forgot + ([] if rc_ok else ['skyzfs-agent record ended after the forget']), 'server',
             f'forgotten {t1} with commit {pr[t1][:12]}; the record keeps the rest')
