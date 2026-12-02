@@ -48,6 +48,8 @@ WANT = "        want += steps.len() * 2 * 24;\n"
 ROWS = "    assert_eq!(rows, (2 + 3 * 6) * 2 * 24);\n"
 SKEW = "        skew_ms: step_ms,\n"
 MADE = "        .any(|(n, o)| *n == t && matches!(o, Outcome::Published(_)));\n"
+HOLD_NOW = "                asked_ms.saturating_add(self.clock.mono_ms().saturating_sub(mono))\n"
+HOLD_WALL = (EN, HOLD_NOW, "                wall.max(mono.min(0))\n")
 
 
 def late(ms):
@@ -121,6 +123,10 @@ P = [
       (TE, ROWS, ROWS.replace("* 2 * 24", "* 24")), WALL]),
     ("T4e", "the step undone at the lost answer (as at #189), with C1e",
      [(TE, SKEW, SKEW.replace("step_ms", "0")), WALL]),
+    ("H1", "the asking record's hold timed on the wall clock (`now_for` returns the wall clock)",
+     [HOLD_WALL]),
+    ("H1t", "H1, with the step undone at the lost answer (as at #189)",
+     [HOLD_WALL, (TE, SKEW, SKEW.replace("step_ms", "0"))]),
     ("TD", "the publish never counted made (the rows where T-d is checked)",
      [(TE, MADE, MADE.replace("Outcome::Published(_)))", "Outcome::Published(_)) && false)"))]),
 ]

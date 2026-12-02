@@ -1,0 +1,16 @@
+PROBE A (daemon here): sweeps (tagged) 2; lines ["report skz-20261125T010000Z NoProgress(3)"]
+PROBE t1 skz-20261125T010000Z t2 skz-20261125T013001Z (t2 recorded stopped for a person)
+PROBE B round 1: begin Err(Daemon("the daemon is away")); restart Ok(()); settle Err(Unsettled(["skz-20261125T010000Z"]))
+PROBE B round 1: sweeps (tagged) 2; lines ["report skz-20261125T010000Z HeldAway", "outcome skz-20261125T013001Z Stopped(\"stopped for a person earlier: the daemon said done, and look did not see it\")"]
+PROBE B round 2: begin Err(Daemon("the daemon is away")); restart Ok(()); settle Err(Unsettled(["skz-20261125T010000Z"]))
+PROBE B round 2: sweeps (tagged) 1; lines ["outcome skz-20261125T013001Z Stopped(\"stopped for a person earlier: the daemon said done, and look did not see it\")"]
+PROBE B round 3: begin Err(Daemon("the daemon is away")); restart Ok(()); settle Err(Unsettled(["skz-20261125T010000Z"]))
+PROBE B round 3: sweeps (tagged) 1; lines ["outcome skz-20261125T013001Z Stopped(\"stopped for a person earlier: the daemon said done, and look did not see it\")"]
+PROBE B round 4: begin Err(Daemon("the daemon is away")); restart Ok(()); settle Err(Unsettled(["skz-20261125T010000Z"]))
+PROBE B round 4: sweeps (tagged) 1; lines ["outcome skz-20261125T013001Z Stopped(\"stopped for a person earlier: the daemon said done, and look did not see it\")"]
+PROBE C settle Err(Unsettled(["skz-20261125T010000Z"]))
+PROBE C (daemon back, one restart): sweeps (tagged) 1; lines ["outcome skz-20261125T013001Z Stopped(\"stopped for a person earlier: the daemon said done, and look did not see it\")", "report skz-20261125T010000Z NoProgress(4)"]
+PROBE D settle Err(Unsettled(["skz-20261125T010000Z"])); stalls Some(4) -> Some(5); lines since 0
+PROBE D (no restart): sweeps (tagged) 0; lines []
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 380 filtered out; finished in 0.01s
+probe rc=0
