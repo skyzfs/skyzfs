@@ -3175,6 +3175,14 @@ impl<D: Dir> InPlace<D> {
     /// failed volume refuses every read, as it does the kernel's: what a
     /// failed write or sync left on the image is not its content.
     ///
+    /// "Never part of a write" holds within one instance of the store. A
+    /// write that a killed instance had applied in part stays so on the
+    /// image until the kernel issues it again to the next instance, whose
+    /// `busy` does not know of it: in that window after a take-over a
+    /// read may see part of it. Only a pool that something imports has
+    /// such a write, and M3's reader reads a pool that nothing imports
+    /// (design §5.4); F5 of the review of #195.
+    ///
     /// The store holds the whole volume (design §5.1, `complete`): with
     /// the fetch of M3.1, a range that is not here goes through it.
     pub fn read_volume(&mut self, first: u64, buf: &mut Buf) -> io::Result<bool> {

@@ -3943,6 +3943,9 @@ fn the_record_says_asked_before_the_request_is_sent() {
         (Code::Asked, true),
         (Code::Ended, true),
         (Code::NoAnswer, true),
+        // A code this agent does not know is read as the daemon's
+        // silence (F3 of #195's review; the lead's ruling (a)).
+        (Code::Unrecognized, true),
     ] {
         let world = World::new(Mode::Busy);
         world.borrow_mut().refuse_every_publish = Some(code);

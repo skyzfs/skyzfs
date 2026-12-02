@@ -1755,11 +1755,12 @@ fn a_publish_older_than_its_bound_is_given_up_once_no_request_can_pend() {
                     | Code::Peer
                     | Code::Store
                     | Code::Range
-                    | Code::Disk
-                    | Code::Unrecognized,
+                    | Code::Disk,
                 _
             )
         );
+        // A code this agent does not know is the daemon's silence, kept
+        // until `held_until` (F3 of #195's review, the lead's ruling (a)).
         let kind = match answer {
             Reply::Done(_) => "look",
             _ if ends => "end",

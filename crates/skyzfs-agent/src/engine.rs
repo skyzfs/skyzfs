@@ -1466,7 +1466,17 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
             }
             Action::Stop(stop) => {
                 let why = match stop {
-                    Stop::Refused(code) => format!("the daemon refused it: {}", code.word()),
+                    // With the refusal's text, which keeps an unknown
+                    // code's own word (N6 of #195's review).
+                    Stop::Refused(code) => match &seen.daemon {
+                        DaemonSeen::Here {
+                            answer: Reply::Refused(said, text),
+                            ..
+                        } if *said == code && !text.is_empty() => {
+                            format!("the daemon refused it: {} ({text})", code.word())
+                        }
+                        _ => format!("the daemon refused it: {}", code.word()),
+                    },
                     Stop::DoneNotSeen => {
                         // Recorded, so that the stop outlasts a restart
                         // (S5 of #144's third look).
@@ -2183,10 +2193,16 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
 /// The conservative reading: B1 of #149's review counts `no-upload` as
 /// silent in a give-up, since it is the answer of a daemon that may be
 /// another than the one that took an earlier request; to `publish` it is
-/// this daemon's own answer, and nothing was taken.
+/// this daemon's own answer, and nothing was taken. A code this agent
+/// does not know may come from a later daemon of the same greeting, and
+/// may mean that it took the request: it is read as silence, and may
+/// pend (F3 of #195's review, the lead's ruling (a)).
 fn may_pend(answer: &Reply) -> bool {
     match answer {
-        Reply::Refused(code, _) => matches!(code, Code::Asked | Code::Ended | Code::NoAnswer),
+        Reply::Refused(code, _) => matches!(
+            code,
+            Code::Asked | Code::Ended | Code::NoAnswer | Code::Unrecognized
+        ),
         Reply::Accepted
         | Reply::Pending
         | Reply::Done(_)

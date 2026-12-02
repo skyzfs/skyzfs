@@ -7,7 +7,7 @@
 //! `skyzfs_upload::publish`'s (M2.5-1); this module carries the requests
 //! to the uploader and its answers back; since M2.7b-1 it also asks the
 //! uploader to retire a published snapshot (`retire`). The protocol
-//! (version 3), its limits and the client are `skyzfs_control`'s
+//! (version 4), its limits and the client are `skyzfs_control`'s
 //! (M2.6a), so that the agent does not link the daemon; they are
 //! re-exported here.
 //!

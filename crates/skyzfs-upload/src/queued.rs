@@ -49,6 +49,10 @@
 //! channel asks one at a time. A read that a write still on the disk
 //! overlaps is not made, and stays at the desk for a later turn, so that
 //! it never sees a write in part. A closed desk answers it with nothing.
+//! That holds within one instance of the store: after a kill, a write
+//! the dead instance applied in part stays so until the kernel issues it
+//! again, and a read in that window may see it in part (the store's
+//! [`Store::read_volume`]); M3 reads a pool that nothing imports.
 
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
