@@ -616,7 +616,10 @@ pub fn plan(publish: &Publish, seen: &Seen) -> Action {
 /// `no-upload`) is read as one away, as the age bound reads it, until a
 /// withdraw of this agent's own has been answered: skyzfsd answers
 /// `progress` `refused no-answer` when its uploader is in a long step, and
-/// a request of the publish may still land (B1 of #149's review).
+/// a request of the publish may still land (B1 of #149's review). A code
+/// this agent does not know is read so too: a later daemon of the same
+/// greeting may mean by it that the request was taken (F3(a) and F7 of
+/// #195's review), as [`ends`] reads it at the age bound.
 fn given_up(publish: &Publish, seen: &Seen) -> Action {
     let pool = &seen.pool;
     let silent = match &seen.daemon {
@@ -625,7 +628,10 @@ fn given_up(publish: &Publish, seen: &Seen) -> Action {
             !seen.withdrawn
                 && matches!(
                     answer,
-                    Reply::Refused(Code::Ended | Code::NoAnswer | Code::NoUpload, _)
+                    Reply::Refused(
+                        Code::Ended | Code::NoAnswer | Code::NoUpload | Code::Unrecognized,
+                        _
+                    )
                 )
         }
     };
