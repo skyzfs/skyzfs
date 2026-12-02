@@ -368,6 +368,8 @@ class Embedded(unittest.TestCase):
                '1180.0 round 4 ok took_ms=900 late_ms=0 skipped=0 begun=- under_way=0 synced=0 bound=1\n'
                '1240.0 round 5 ok late_ms=0 skipped=0 begun=t4 under_way=0 synced=0 bound=0\n'
                '1250.0 stopped t5 retire refused other: snap/t5 names another commit\n'
+               '1255.0 retiredness of t5 unknown\n'                # not a `retired` line
+               '1256.0 rounds so far 5\n'                          # nor a `round` line
                '1300.0 round 6\n'
                'no stamp on this line\n'
                f'1601.0 snap/t9 {c}\n')
@@ -390,7 +392,8 @@ class Embedded(unittest.TestCase):
             self.assertEqual(a['took_ms_max'], 1200)
             self.assertEqual(a['published'], 1)
             self.assertEqual(a['retired'], 1)
-            self.assertEqual(a['other_lines'], ['stopped t5 retire refused other: snap/t5 names another commit'])
+            self.assertEqual(a['other_lines'], ['stopped t5 retire refused other: snap/t5 names another commit',
+                                                'retiredness of t5 unknown', 'rounds so far 5'])
             self.assertEqual((a['stderr_lines'], a['stderr_first']), (1, ['skyzfs-agent: round 2: a report']))
             # a row without the agent: its window's ends, no agent
             n = self.row(d, {**looks, '.window': 'start 1 agents 0\nend 2 agents 0\n'}, {'TB_ROW_AGENT': ''})
