@@ -2073,7 +2073,12 @@ rec_passist() {
 # `no-upload`. Then, served with the lease, requests that the daemon's
 # commands would not send: another greeting (`version`), a key the
 # request does not take (`malformed`), a name no publish can have
-# (`name`), a well-formed `cuts` (that the raw path works), and one from
+# (`name`), a `cuts` whose client hangs up before the daemon reads it
+# (`hungup`, #187: a connection holds the channel with a greeting that
+# never ends, the request queues behind it, is sent whole, and closes,
+# then the holder closes; the daemon must drop it unanswered and count
+# it in `control_hung_up`), a well-formed `cuts` (that the raw path
+# works, and that the channel answers after the hang-up), and one from
 # a peer of another user (`peer`: nobody, with the socket made 0666 and
 # the directories above it searchable for the request, and put back).
 # The status after them goes to DIR/channel-status.txt. The daemon's
@@ -2082,6 +2087,15 @@ rec_passist() {
 # sent in it: each is then one request, whichever the daemon speaks, and
 # the status's counts are the same. A greeting that is neither leaves
 # them to offer 3 and fall back to 2 (`skyzfs-control ?`).
+# LABEL BYTES: a request whose client hangs up before the daemon reads it
+# (publish_agent.py hangup); its end, `hung up`.
+phangup() {
+    local out rc=0
+    out=$(printf '%b' "$2" | python3 -I "$HERE/publish_agent.py" hangup "$RUN" "$RDIR/agent.tsv" "$1" \
+        2>> "$RDIR/agent.err") || rc=$?
+    [ "$rc" = 0 ] || rig_error "the hang-up $1 ended $rc: $(tail -n 2 "$RDIR/agent.err")"
+    pend "$1" "$out"
+}
 ppeer() {
     local sock dir tmp out rc=0 m modes=()
     sock=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import publish_agent as p; print(p.socket_path(sys.argv[2]))' \
@@ -2133,6 +2147,7 @@ rec_pchannel() {
     PCHANNEL_HELLO=$(channel_hello "$RDIR/channel-greeting.txt")
     praw malformed "$PCHANNEL_HELLO\ncuts extra=1\n"
     praw name "$PCHANNEL_HELLO\nprogress name=a/b\n"
+    phangup hungup "$PCHANNEL_HELLO\ncuts\n"
     praw cuts "$PCHANNEL_HELLO\ncuts\n"
     ppeer
     # The peer is the last connection counted, and each post holds every

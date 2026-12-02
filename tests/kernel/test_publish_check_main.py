@@ -220,11 +220,11 @@ COURSES = {
     'pchannel': {
         'ends': {'nu': 'refused no-upload', 'version': 'refused version not 2',
                  'malformed': 'refused malformed', 'name': 'refused name', 'peer': 'refused peer its own user',
-                 'cuts': 'cuts 3'},
+                 'hungup': 'hung up', 'cuts': 'cuts 3'},
         'requests': {},
         'rows': {},
         'log': [(PID, []), (PID2, [(4, 9, True)])],
-        'files': {'channel-status.txt': 'control_answered 4\ncontrol_peer 1\ncontrol_malformed 2\n',
+        'files': {'channel-status.txt': 'control_answered 4\ncontrol_peer 1\ncontrol_malformed 2\ncontrol_hung_up 1\n',
                   'socket-mode.txt': '600\n'},
     },
     # pretire: e1 and e2 published; e1 retired (refused with e2's commit
@@ -418,12 +418,31 @@ class Pins(unittest.TestCase):
         self.assertEqual(rc, 1)
 
     def test_pchannel_s_counts_are_exact(self):
-        for status, key in (('control_answered 5\ncontrol_peer 1\ncontrol_malformed 2\n', 'pin_status_control_answered'),
-                            ('control_answered 4\ncontrol_peer 2\ncontrol_malformed 2\n', 'pin_status_control_peer'),
-                            ('control_answered 4\ncontrol_peer 1\ncontrol_malformed 3\n',
-                             'pin_status_control_malformed')):
+        hung = 'control_hung_up 1\n'
+        for status, key in (('control_answered 5\ncontrol_peer 1\ncontrol_malformed 2\n' + hung,
+                             'pin_status_control_answered'),
+                            ('control_answered 4\ncontrol_peer 2\ncontrol_malformed 2\n' + hung, 'pin_status_control_peer'),
+                            ('control_answered 4\ncontrol_peer 1\ncontrol_malformed 3\n' + hung,
+                             'pin_status_control_malformed'),
+                            ('control_answered 4\ncontrol_peer 1\ncontrol_malformed 2\ncontrol_hung_up 2\n',
+                             'pin_status_control_hung_up')):
             rc, lines = run_course('pchannel', write('channel-status.txt', status))
             self.assertEqual((rc, lines[key][0]), (1, 'FAILED'), status)
+
+    def test_a_request_answered_after_its_client_hung_up_ends_1(self):
+        """A daemon that hands the request on although its client is gone
+        (#187's drop undone): it answers it, and counts no hang-up."""
+        rc, lines = run_course('pchannel', write('channel-status.txt', 'control_answered 5\ncontrol_peer 1\n'
+                                                 'control_malformed 2\ncontrol_hung_up 0\n'))
+        self.assertEqual(rc, 1)
+        self.assertEqual((lines['pin_status_control_answered'][0], lines['pin_status_control_hung_up'][0]),
+                         ('FAILED', 'FAILED'))
+
+    def test_a_status_from_before_the_hang_up_count_ends_1(self):
+        """Status version 20 has no control_hung_up: the pin is not met."""
+        rc, lines = run_course('pchannel', write('channel-status.txt', 'control_answered 4\ncontrol_peer 1\n'
+                                                 'control_malformed 2\n'))
+        self.assertEqual((rc, lines['pin_status_control_hung_up'][0]), (1, 'FAILED'))
 
     def test_a_socket_the_daemon_made_wider_ends_1(self):
         rc, lines = run_course('pchannel', write('socket-mode.txt', '666\n'))

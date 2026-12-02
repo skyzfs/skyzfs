@@ -81,6 +81,8 @@ Usage:
   publish_agent.py ask   SKYZFSD VOL RUN AGENT.tsv publish T A S C G MANIFEST [E]
   publish_agent.py raw   RUN AGENT.tsv LABEL [GREETING_OUT]  (stdin: the bytes to send,
                          as given, but for a first line `skyzfs-control ?`)
+  publish_agent.py hangup RUN AGENT.tsv LABEL  (stdin: the request whose
+                         client hangs up)
 
 `--group-plus K` asks with G+K in place of the snapshot's createtxg G
 (the rig's course on the group: no cut below G+K may be published);
@@ -96,7 +98,8 @@ line and exits 0, or 1 for a refusal; 2 when no answer came. `raw`
 prints the answer line and exits 0 whatever it says (the check judges
 it), `no answer within N s` among them when the daemon did not answer
 within the limit once connected; 2 when the socket could not be
-reached.
+reached. `hangup` prints `hung up` once both its connections are
+closed, and exits 0; 2 when the socket could not be reached.
 """
 import hashlib
 import os
@@ -344,6 +347,50 @@ def raw_once(run, log, label, data, clock, limit, greeting_out):
     return answer
 
 
+# The first bytes of a greeting with no end of line: what `hangup`'s
+# first connection sends, to hold the daemon's channel, which reads one
+# connection at a time, at its greeting.
+HOLD = b'skyzfs-control'
+
+
+def hangup(run, log, label, data, clock=time.monotonic_ns, limit=10):
+    """A request whose client hung up before the daemon read it
+    (`control_hung_up`, #187): a first connection holds the channel with
+    HOLD, a greeting the daemon reads and that never ends; a second
+    connects behind it in the socket's queue, sends DATA whole and closes
+    both ways without reading; then the first closes. The daemon, which
+    takes one connection at a time, reads the first's greeting to its
+    end with no line (counted in nothing), then the second's request
+    whole with its client gone: it must drop it unanswered and count it
+    in `control_hung_up`, which the check reads in the status. Nothing
+    comes back to be read, so the answer is `hung up` once both are
+    closed; AGENT.tsv records it. A socket it cannot connect to is the
+    rig's error (RigError)."""
+    path = socket_path(run)
+    t0 = clock()
+    hold = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    gone = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        hold.settimeout(limit)
+        gone.settimeout(limit)
+        hold.connect(path)
+        hold.sendall(HOLD)
+        gone.connect(path)
+        gone.sendall(data)
+    except OSError as e:
+        with open(log, 'a') as f:
+            f.write(f'{t0}\t{clock()}\traw {label}\t2\t{e}\n')
+        raise RigError(f'the socket {path}: {e}') from None
+    finally:
+        # The request's client first: the holder's close lets the daemon
+        # read the request, whose client must be gone by then.
+        gone.close()
+        hold.close()
+    with open(log, 'a') as f:
+        f.write(f'{t0}\t{clock()}\traw {label}\t0\thung up\n')
+    return 'hung up'
+
+
 def answer_of(got):
     """The bytes a daemon wrote -> the answer: the first whole line after
     the greeting, '' for nothing at all, and `no answer line: ...` for
@@ -504,6 +551,9 @@ def main(argv):
         if len(argv) >= 4 and argv[1] == 'raw':
             print(raw(argv[2], argv[3], argv[4] if len(argv) > 4 else 'raw', sys.stdin.buffer.read(),
                       greeting_out=argv[5] if len(argv) > 5 else None))
+            return 0
+        if len(argv) == 5 and argv[1] == 'hangup':
+            print(hangup(argv[2], argv[3], argv[4], sys.stdin.buffer.read()))
             return 0
         if len(argv) < 6:
             print(__doc__, file=sys.stderr)

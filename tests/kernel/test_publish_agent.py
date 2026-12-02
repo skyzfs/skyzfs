@@ -4,6 +4,7 @@ import contextlib
 import io
 import itertools
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -726,6 +727,120 @@ class Raw(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(pa.RigError):
                 pa.socket_path(d)
+
+
+class HangUp(unittest.TestCase):
+    """`hangup`: a request whose client is gone before the daemon reads it."""
+
+    def daemon(self, d):
+        """A daemon that takes one connection at a time, as skyzfsd's
+        channel does: it reads each to a whole request (two lines) or to
+        its end, and then looks whether its client has hung up (POLLHUP).
+        What each connection sent and whether its client had gone is
+        returned in a list, filled as they come."""
+        os.makedirs(os.path.join(d, 'vol-x'))
+        path = os.path.join(d, 'vol-x', 'control')
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(4)
+        srv.settimeout(10)
+        seen = []
+
+        def serve():
+            try:
+                for _ in range(2):
+                    c, _ = srv.accept()
+                    c.settimeout(10)
+                    data = b''
+                    while data.count(b'\n') < 2:
+                        b = c.recv(4096)
+                        if not b:
+                            break
+                        data += b
+                    p = select.poll()
+                    p.register(c, 0)
+                    gone = any(ev & (select.POLLHUP | select.POLLERR) for _, ev in p.poll(0))
+                    seen.append((data, gone))
+                    c.close()
+            finally:
+                srv.close()
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        return th, seen
+
+    def test_the_request_is_whole_and_its_client_gone_behind_a_held_greeting(self):
+        with tempfile.TemporaryDirectory() as d:
+            th, seen = self.daemon(d)
+            log = os.path.join(d, 'agent.tsv')
+            self.assertEqual(pa.hangup(d, log, 'hungup', b'skyzfs-control 3\ncuts\n'), 'hung up')
+            th.join(10)
+            self.assertFalse(th.is_alive())
+            # First the holder: a greeting with no end of line, read to its
+            # close; then the request, whole, and its client gone.
+            self.assertEqual(seen, [(b'skyzfs-control', True), (b'skyzfs-control 3\ncuts\n', True)])
+            with open(log) as f:
+                self.assertEqual(f.read().split('\t')[2:], ['raw hungup', '0', 'hung up\n'])
+
+    def test_the_holder_closes_only_after_the_request_has_gone(self):
+        """The order the daemon's count rests on: were the holder closed
+        first, the daemon could read the request while its client was
+        still there, and answer it."""
+        order = []
+        mod = types.ModuleType('socket')
+        mod.__dict__.update(socket.__dict__)
+
+        made = []
+
+        class Traced(socket.socket):
+            """Each socket named by the order it was made in: 0, 1."""
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.k = len(made)
+                made.append(self)
+
+            def connect(self, path):
+                order.append(('connect', self.k))
+                return super().connect(path)
+
+            def sendall(self, data, *args):
+                order.append(('send', self.k, bytes(data)))
+                return super().sendall(data, *args)
+
+            def close(self):
+                if self.fileno() != -1:
+                    order.append(('close', self.k))
+                return super().close()
+        mod.socket = Traced
+        with tempfile.TemporaryDirectory() as d:
+            th, _ = self.daemon(d)
+            with mock.patch.object(pa, 'socket', mod):
+                pa.hangup(d, os.path.join(d, 'agent.tsv'), 'hungup', b'R\n')
+            th.join(10)
+        holder = order[0][1]
+        req = 1 - holder
+        self.assertEqual(order, [('connect', holder), ('send', holder, pa.HOLD), ('connect', req),
+                                 ('send', req, b'R\n'), ('close', req), ('close', holder)])
+
+    def test_a_socket_that_is_not_there_is_the_rigs_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, 'vol-x'))
+            open(os.path.join(d, 'vol-x', 'control'), 'w').close()  # a file, not a socket
+            log = os.path.join(d, 'agent.tsv')
+            with self.assertRaises(pa.RigError):
+                pa.hangup(d, log, 'hungup', b'x\n')
+            with open(log) as f:
+                self.assertEqual(f.read().split('\t')[2:4], ['raw hungup', '2'])
+
+    def test_through_main(self):
+        with tempfile.TemporaryDirectory() as d:
+            th, seen = self.daemon(d)
+            out = io.StringIO()
+            with mock.patch.object(sys, 'stdin', types.SimpleNamespace(buffer=io.BytesIO(b'G\ncuts\n'))), \
+                    contextlib.redirect_stdout(out):
+                rc = pa.main(['publish_agent.py', 'hangup', d, os.path.join(d, 'agent.tsv'), 'hungup'])
+            th.join(10)
+        self.assertEqual((rc, out.getvalue()), (0, 'hung up\n'))
+        self.assertEqual(seen[1], (b'G\ncuts\n', True))
 
 
 if __name__ == '__main__':

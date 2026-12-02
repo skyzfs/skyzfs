@@ -380,6 +380,7 @@ EXPECTED = {
         'malformed': ('refused malformed',),
         'name': ('refused name',),
         'peer': ('refused peer',),
+        'hungup': ('hung up',),               # the stand-in's own word: nothing came back
         'cuts': ('cuts ',),
     },
 }
@@ -416,8 +417,10 @@ BETWEEN = {'pkillman': ('m1', False), 'pkillpub': ('p1', True)}
 # (pchannel), exactly: four requests answered (version, malformed, name,
 # cuts; the peer's is refused before it is read and is not one of them),
 # two of them malformed (another greeting is counted as one; a bad name
-# is not), one peer.
-COUNTS = {'pchannel': {'control_answered': 4, 'control_peer': 1, 'control_malformed': 2}}
+# is not), one peer, and one request dropped for a client that hung up
+# before it was read (#187; the connection that held the channel with a
+# greeting that never ended is counted in nothing).
+COUNTS = {'pchannel': {'control_answered': 4, 'control_peer': 1, 'control_malformed': 2, 'control_hung_up': 1}}
 # pkill's status after tw's withdrawal and the commit past its G, before
 # tk is asked (DIR/tw-status.txt), exactly.
 TW_STATUS = {'publish_withdrawn': 1, 'publish_pending': 0, 'publish_published': 0}
