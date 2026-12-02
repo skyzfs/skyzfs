@@ -323,10 +323,13 @@ class Log(unittest.TestCase):
                      [('write', p, x), ('write', p, x[:SS]), ('write', p + SS, x[SS:])],
                      [('write', p, x[:SS]), ('write', p + SS, x[SS:]), ('write', p, x)]):
             with self.subTest(case=len(case)):
-                built, unbuilt = self.built(self.group4(case))
+                built, unbuilt, counts = self.built(self.group4(case))
                 self.assertEqual(built, [])
                 self.assertEqual(set(unbuilt), {'drop', 'reorder'})
                 self.assertIn(nothing, unbuilt['drop'])
+                # The lead on #193: how many candidates, how many count.
+                want = {'candidates': len(case), 'qualified': 0, 'unsettled': 0}
+                self.assertEqual(counts, {'drop': want, 'reorder': want})
         # One write that counts among them: both take it, and say what they set aside.
         recs = self.group4([('write', p, x), ('write', p, x), ('write', q, y)])
         marks = replay_check.parse_marks(recs)
@@ -334,9 +337,11 @@ class Log(unittest.TestCase):
         w = replay_check.data_writes(recs, marks[2][0], plain['reorder']['points'][0])
         self.assertEqual(len(w), 3)
         self.assertEqual((plain['drop']['victim'], plain['reorder']['victim']), (w[1], w[2]))
-        built, unbuilt = self.built(recs)
+        built, unbuilt, counts = self.built(recs)
         ctl = {c['name']: c for c in built}
         self.assertEqual(unbuilt, {})
+        self.assertEqual(counts['drop'], {'candidates': 3, 'qualified': 1, 'unsettled': 0})
+        self.assertEqual(counts, {'drop': counts['drop'], 'reorder': counts['drop']})
         self.assertEqual((ctl['drop']['victim'], ctl['drop']['rule'], ctl['drop']['set_aside']), (w[2], w[1], [w[1]]))
         self.assertEqual((ctl['reorder']['victim'], ctl['reorder']['set_aside']), (w[2], []))
         self.assertEqual(ctl['reorder']['points'], plain['reorder']['points'])
@@ -360,6 +365,7 @@ class Log(unittest.TestCase):
         recs = self.group4([('write', p, blk(0))])
         self.assertEqual(set(self.built(recs)[1]), {'drop', 'reorder'})
         self.assertEqual(self.built(recs, base=False)[1], {})
+        self.assertEqual(self.built(recs, base=False)[2]['reorder'], {'candidates': 1, 'qualified': 0, 'unsettled': 1})
         # A discard after a write, before A: as the image makes it.
         recs = self.group4([('write', q, y), ('discard', q, SS)])
         self.assertEqual(set(self.built(recs)[1]), {'drop', 'reorder'})
@@ -375,7 +381,8 @@ class Log(unittest.TestCase):
         p = (1 << 20) + 4 * 8 * SS
         recs = self.group4([('write', p, x), ('write', p, x)])
         hit = replay_check.parse_marks(recs)[2][0]
-        built, unbuilt = self.built(recs, find=lambda n: [hit])
+        built, unbuilt, counts = self.built(recs, find=lambda n: [hit])
+        self.assertEqual(set(counts), {'drop', 'reorder'})
         self.assertEqual([c['name'] for c in built], ['data'])
         self.assertEqual(set(unbuilt), {'drop', 'reorder'})
         ran = [{'name': 'data', 'class': 'block', 'caught': True, 'failed_by': {'copies': 1}}]
@@ -389,14 +396,24 @@ class Log(unittest.TestCase):
         marks = replay_check.parse_marks(recs)
         lo, hi = marks[2][0], marks[3][0] - 1
         noub = [dict(r, ub=False) if lo <= r['i'] < hi else r for r in recs]
-        self.assertIn('has no uberblock write', dict((c['name'], c.get('not_built')) for c in
-                                                       replay_check.controls(noub, marks))['drop'])
+        got = {c['name']: c for c in replay_check.controls(noub, marks)}
+        self.assertIn('has no uberblock write', got['drop']['not_built'])
+        self.assertEqual((got['reorder']['candidates'], got['reorder']['qualified']), (0, 0))
+        # The summary gives the counts, built or not.
+        self.assertEqual(replay_check.candidates_text({'reorder': {'candidates': 4, 'qualified': 0, 'unsettled': 1},
+                                                       'drop': {'candidates': 4, 'qualified': 2, 'unsettled': 0}}),
+                         ['`drop` had 4 candidate write(s): 2 change the image at flush A, 0 the log does not settle.\n',
+                          '`reorder` had 4 candidate write(s): 0 change the image at flush A, 1 the log does not '
+                          'settle.\n'])
+        self.assertIn("out += candidates_text(res.get('control_candidates', {}))",
+                      inspect.getsource(replay_check.summary))
 
     def test_main_builds_its_controls_by_effect(self):
         # P8, P9 of #193's review: main takes its controls from
         # build_controls, with the base and the discard mode of the run.
         src = inspect.getsource(replay_check.main)
-        self.assertIn('build_controls(args.log, records, marks, find, intent, args.base, args.discard)', src)
+        self.assertIn("built, unbuilt, res['control_candidates'] = build_controls(args.log, records, marks, find, intent, "
+                      'args.base,\n                                                               args.discard)', src)
         self.assertNotIn('controls(records, marks', src)
         self.assertIn('judge_controls(ctl, absent=absent, unbuilt=unbuilt)', src)
 

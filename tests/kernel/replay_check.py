@@ -313,6 +313,10 @@ def controls(records, marks, find=None, intent=None, effect=None):
     there. Without it every write counts (a provider with no data). A
     control with no such write is returned as {'name', 'not_built'}
     with the reason, and the job fails on it as on one that did not run.
+    Both carry `candidates` (the data writes between the previous mark
+    and A), `qualified` (those whose effect at A is True) and
+    `unsettled` (None), so that how often a group has no write that
+    counts is known across runs.
     `intent(lo, hi)` gives the intent-log writes among records lo..hi-1;
     without it, or without one that fits, the `intent` control is not.
 
@@ -362,16 +366,20 @@ def controls(records, marks, find=None, intent=None, effect=None):
     else:
         why = None
     if why:
-        out += [{'name': 'drop', 'not_built': why}, {'name': 'reorder', 'not_built': why}]
+        none = {'candidates': 0, 'qualified': 0, 'unsettled': 0}
+        out += [dict(none, name='drop', not_built=why), dict(none, name='reorder', not_built=why)]
     else:
         a = flushes[-1]
+        effects = {w: (None if effect is None else effect(w, a)) for w in writes}
+        counts = {'candidates': len(writes), 'qualified': sum(1 for e in effects.values() if e is True),
+                  'unsettled': sum(1 for e in effects.values() if e is None)}
 
         def pick(order):
             """-> (the first write of ORDER whose effect at A is not False,
             the writes before it that change nothing at A)."""
             aside = []
             for w in order:
-                if effect is None or effect(w, a) is not False:
+                if effects[w] is not False:
                     return w, aside
                 aside.append(w)
             return None, aside
@@ -379,29 +387,30 @@ def controls(records, marks, find=None, intent=None, effect=None):
         mid = len(writes) // 2
         victim, aside = pick(writes[mid:] + writes[:mid][::-1])
         if victim is None:
-            out.append({'name': 'drop', 'not_built': f'none of the {len(writes)} data writes between record {lo} and '
-                                                     f'flush {a} changes the image at {a} when left out'})
+            out.append(dict(counts, name='drop', not_built=f'none of the {len(writes)} data writes between record {lo} '
+                                                          f'and flush {a} changes the image at {a} when left out'))
         else:
             sched = [i for i in natural if i != victim]
             pts = set(range(a, hi + 1))                 # around the group's own uberblocks
             pts.update(n for n in range(victim, end) if 'flush' in records[sched[n - 1]]['flags'])
             pts.update(spread(range(victim, end), 40))
             pts.add(end - 1)
-            out.append({'name': 'drop', 'victim': victim, 'schedule': sched,
+            out.append({**counts, 'name': 'drop', 'victim': victim, 'schedule': sched,
                         'points': sorted(p for p in pts if p >= victim), 'rule': writes[mid], 'set_aside': aside,
                         'what': f'record {victim} (a write of {records[victim]["bytes"]} bytes at byte '
                                 f'{records[victim]["offset"]}) is never applied'})
 
         victim, aside = pick(writes[::-1])
         if victim is None:
-            out.append({'name': 'reorder', 'not_built': f'none of the {len(writes)} data writes between record {lo} '
-                                                        f'and flush {a} changes the image at {a} when left out'})
+            out.append(dict(counts, name='reorder', not_built=f'none of the {len(writes)} data writes between record '
+                                                             f'{lo} and flush {a} changes the image at {a} when left out'))
         else:
             sched = [i for i in natural if i != victim]
             sched.insert(hi - 1, victim)                # just before the mark
             pts = sorted(range(a, hi + 1))
             last = 'the last data write' if not aside else 'the last data write that changes the image'
-            out.append({'name': 'reorder', 'victim': victim, 'schedule': sched, 'points': pts, 'rule': writes[-1],
+            out.append({**counts, 'name': 'reorder', 'victim': victim, 'schedule': sched, 'points': pts,
+                        'rule': writes[-1],
                         'set_aside': aside,
                         'what': f'record {victim} (a write of {records[victim]["bytes"]} bytes at byte '
                                 f'{records[victim]["offset"]}, {last} before flush {a}) is applied only after the '
@@ -1094,16 +1103,19 @@ def changes_at(log_path, records, w, at, base_path=None, discard='zero'):
 def build_controls(log_path, records, marks, find, intent, base_path, discard):
     """The controls of this log, each write's effect read from the log
     over BASE_PATH with discards as DISCARD makes them -> (the controls
-    built, {name: why not} for those controls() could not build)."""
+    built, {name: why not} for those controls() could not build,
+    {name: {candidates, qualified, unsettled}} for drop and reorder)."""
     def effect(w, at):
         return changes_at(log_path, records, w, at, base_path, discard)
-    built, unbuilt = [], {}
+    built, unbuilt, counts = [], {}, {}
     for c in controls(records, marks, find, intent, effect):
+        if 'candidates' in c:
+            counts[c['name']] = {k: c[k] for k in ('candidates', 'qualified', 'unsettled')}
         if 'not_built' in c:
             unbuilt[c['name']] = c['not_built']
         else:
             built.append(c)
-    return built, unbuilt
+    return built, unbuilt, counts
 
 
 def same_as_before(log_path, records, i, base_path=None, discard='zero'):
@@ -1742,7 +1754,11 @@ def main():
     find, intent, absent = control_sources(args.log, records, bool(fmarks))
     for name, why in absent.items():
         print(f'control {name}: not built: {why}', flush=True)
-    built, unbuilt = build_controls(args.log, records, marks, find, intent, args.base, args.discard)
+    built, unbuilt, res['control_candidates'] = build_controls(args.log, records, marks, find, intent, args.base,
+                                                               args.discard)
+    for name, n in res['control_candidates'].items():
+        print(f"control {name}: {n['candidates']} candidate write(s), {n['qualified']} change the image at flush A, "
+              f"{n['unsettled']} unsettled", flush=True)
     for name, why in unbuilt.items():
         print(f"::error title=replay rig::control {name}: not built: {why}", flush=True)
     for c in built:
@@ -1859,6 +1875,15 @@ def rig_lines(res):
     return out
 
 
+def candidates_text(counts):
+    """build_controls' counts -> the summary's lines: for drop and
+    reorder, how many data writes were candidates and how many of them
+    change the image at flush A (the lead on #193: how often a group has
+    none is learnt from these)."""
+    return [f"`{name}` had {n['candidates']} candidate write(s): {n['qualified']} change the image at flush A, "
+            f"{n['unsettled']} the log does not settle.\n" for name, n in sorted(counts.items())]
+
+
 def summary(res):
     pts = [p for p in res['points'] if p.get('kind') != 'calibration']
     out = ['## Power-cut replay\n']
@@ -1940,6 +1965,7 @@ def summary(res):
                    + '; '.join(f"prefix {w['n']} ({w.get('what', '')}): {'same image' if w['same'] else 'DIFFERENT'}"
                                for w in res['witness']) + '.')
     out.append('\n### Negative controls\n')
+    out += candidates_text(res.get('control_candidates', {}))
     if not res['controls']:
         out.append('**None could be built from this log.**')
         for r in res.get('control_rows', []):
