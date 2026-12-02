@@ -38,17 +38,23 @@ static unsigned long long now_ns(void)
 
 ssize_t write(int fd, const void *buf, size_t n)
 {
+    // Each process has its own copy of both (a child inherits LD_PRELOAD,
+    // not this memory); within one, threads may race here, so the stand
+    // is claimed with an atomic exchange and `real` read and set
+    // atomically (dlsym gives every thread the same value).
     static write_fn real;
-    if (!real) {
-        real = (write_fn)dlsym(RTLD_NEXT, "write");
-        if (!real) {
+    write_fn w = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+    if (!w) {
+        w = (write_fn)dlsym(RTLD_NEXT, "write");
+        if (!w) {
             errno = ENOSYS;
             return -1;
         }
+        __atomic_store_n(&real, w, __ATOMIC_RELEASE);
     }
     const char *match = getenv("SKZ_HOLD_MATCH");
-    if (!held && match && *match && buf && memmem(buf, n, match, strlen(match))) {
-        held = 1;
+    if (!__atomic_load_n(&held, __ATOMIC_ACQUIRE) && match && *match && buf && memmem(buf, n, match, strlen(match))
+        && !__atomic_exchange_n(&held, 1, __ATOMIC_ACQ_REL)) {
         int saved = errno;
         const char *s = getenv("SKZ_HOLD_S");
         unsigned secs = s ? (unsigned)strtoul(s, NULL, 10) : 0;
@@ -63,12 +69,12 @@ ssize_t write(int fd, const void *buf, size_t n)
             if (l >= 0) {
                 char line[128];
                 int k = snprintf(line, sizeof line, "held\t%llu\t%llu\t%u\n", t0, t1, secs);
-                if (k > 0)
-                    real(l, line, (size_t)k);
+                if (k > 0 && (size_t)k < sizeof line)
+                    w(l, line, (size_t)k);
                 close(l);
             }
         }
         errno = saved;
     }
-    return real(fd, buf, n);
+    return w(fd, buf, n);
 }

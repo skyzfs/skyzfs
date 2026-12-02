@@ -3,6 +3,7 @@
 
     python3 tests/kernel/test_replay.py
 """
+import inspect
 import os
 import sys
 import tempfile
@@ -244,40 +245,160 @@ class Log(unittest.TestCase):
             ('write', 4 << 20, blk(0)),         # 3  zeros over an empty device
             ('write', 8 << 20, b + b),          # 4  two blocks
             ('write', (8 << 20) + 4096, a),     # 5  over the second half of 4
-            ('write', 8 << 20, b + a),          # 6  what 4 and 5 left, but 5 covers only part of it
+            ('write', 8 << 20, b + a),          # 6  what 4 and 5 left: two writes give it
+            ('write', 2 << 20, b),              # 7
+            ('discard', 2 << 20, SS),           # 8
+            ('write', 2 << 20, blk(0)),         # 9  zeros where a discard was: the same under zero, not under skip
+            ('write', 2 << 20, blk(0, 2)),      # 10 its first block 9 gives; its second only the base
             ('flush',),
         ])
         recs = logwrites.index(self.log, DEV)['records']
-        same = lambda i, base=self.img: replay_check.same_as_before(self.log, recs, i, base)
-        self.assertEqual([same(i) for i in range(7)], [False, True, False, True, False, False, None])
+        same = lambda i, base=self.img, d='zero': replay_check.same_as_before(self.log, recs, i, base, d)
+        self.assertEqual([same(i) for i in range(7)], [False, True, False, True, False, False, True])
         self.assertIsNone(same(0, None))        # no earlier write and no base: the log does not say
-        self.assertIsNone(same(7))              # a flush carries no data
+        self.assertIsNone(same(11))             # a flush carries no data
         self.assertTrue(same(1, None))          # an earlier write is enough
+        self.assertTrue(same(6, None))          # and two that cover it together
+        # A discard counts as the image makes it (the automated comment on
+        # #193's line 1021).
+        self.assertEqual((same(9), same(9, d='skip')), (True, False))
+        self.assertEqual((same(9, None), same(9, None, 'skip')), (True, False))
+        # 10's second block was never written before: the base says.
+        self.assertEqual((same(10), same(10, None)), (True, None))
 
-    def test_drop_and_reorder_pick_among_writes_that_change_the_device(self):
-        """A write of the bytes the device already held cannot be caught
-        by anything: in run 46799695294's first attempt `reorder` picked
-        one and the job failed on a control that could not fail."""
-        recs = self.idx['records']
+    def group4(self, writes):
+        """The fixture's log with the data writes of group 4 (the middle
+        mark's group) replaced by WRITES -> the index's records."""
+        entries = [e for k in range(1, 7) for e in (txg(k) if k != 4 else list(writes) + txg(4)[3:])]
+        logwrites.write_log(self.log, SS, entries)
+        return logwrites.index(self.log, DEV)['records']
+
+    def built(self, recs, discard='zero', find=None, base=True):
+        marks = replay_check.parse_marks(recs)
+        return replay_check.build_controls(self.log, recs, marks, find, None, self.img if base else None, discard)
+
+    def test_changes_at(self):
+        x, y = blk(0xA1, 2), blk(0xB2)
+        p, q = 1 << 20, 3 << 20
+        logwrites.write_log(self.log, SS, [
+            ('write', p, x),                    # 0
+            ('write', p, x),                    # 1  0 again
+            ('write', p + SS, x[SS:]),          # 2  half of 0 again
+            ('write', p, y),                    # 3  other bytes over half of 0
+            ('write', q, y),                    # 4
+            ('discard', q, SS),                 # 5
+            ('flush',),
+        ])
+        recs = logwrites.index(self.log, DEV)['records']
+        ch = lambda w, at, base=self.img, d='zero': replay_check.changes_at(self.log, recs, w, at, base, d)
+        self.assertEqual((ch(0, 1), ch(0, 2), ch(1, 2)), (True, False, False))
+        self.assertEqual((ch(0, 3), ch(1, 3), ch(2, 3)), (False, False, False))
+        # 3 overwrites 0's first half and none puts it back: 0 and 1 are
+        # each put back by the other.
+        self.assertEqual((ch(0, 4), ch(3, 4)), (False, True))
+        # A discard that zeros 4's place: 4 changes nothing past it, under
+        # zero; under skip it does.
+        self.assertEqual((ch(4, 5), ch(4, 6), ch(4, 6, d='skip')), (True, False, True))
+        # Without a base: zeros or not where nothing wrote is unknown.
+        self.assertEqual((ch(4, 5, None), ch(4, 6, None)), (None, False))
+        self.assertIsNone(ch(4, 4))             # not yet applied at that prefix
+        # A later write whose data the log does not give: what it left is
+        # unknown, whatever came before.
+        nopos = [dict(r) for r in recs]
+        del nopos[3]['pos']
+        self.assertEqual((replay_check.changes_at(self.log, nopos, 0, 4, self.img),
+                          replay_check.changes_at(self.log, nopos, 0, 3, self.img)), (None, False))
+        self.assertIsNone(ch(6, 7))             # a flush carries no data
+
+    def test_drop_and_reorder_pick_by_effect(self):
+        """D3 of #193's review: a write whose bytes a later write before A
+        puts back cannot be caught either. In run 46799695294's first
+        attempt `reorder` picked a write of the bytes the device already
+        held, and the job failed on a control that could not fail."""
+        x, y = blk(0xA1, 2), blk(0xB2)
+        p, q = (1 << 20) + 4 * 8 * SS, (3 << 20) + 4 * 8 * SS
+        nothing = 'changes the image at'
+        # The review's three patterns: each write is put back by another.
+        for case in ([('write', p, x), ('write', p, x)],
+                     [('write', p, x), ('write', p, x[:SS]), ('write', p + SS, x[SS:])],
+                     [('write', p, x[:SS]), ('write', p + SS, x[SS:]), ('write', p, x)]):
+            with self.subTest(case=len(case)):
+                built, unbuilt = self.built(self.group4(case))
+                self.assertEqual(built, [])
+                self.assertEqual(set(unbuilt), {'drop', 'reorder'})
+                self.assertIn(nothing, unbuilt['drop'])
+        # One write that counts among them: both take it, and say what they set aside.
+        recs = self.group4([('write', p, x), ('write', p, x), ('write', q, y)])
         marks = replay_check.parse_marks(recs)
         plain = {c['name']: c for c in replay_check.controls(recs, marks)}
-        m = len(marks) // 2
-        lo, hi = marks[m - 1][0], marks[m][0] - 1
-        ubs = [i for i in range(lo, hi) if recs[i].get('ub')]
-        a = [i for i in range(lo, ubs[0]) if 'flush' in recs[i]['flags']][-1]
-        writes = replay_check.data_writes(recs, lo, a)
-        self.assertGreater(len(writes), 2)
-        self.assertEqual((plain['reorder']['victim'], plain['drop']['victim']), (writes[-1], writes[len(writes) // 2]))
-        # The last one changes nothing: reorder takes the one before it,
-        # and drop the median of the others.
-        skip = {writes[-1]}
-        ctl = {c['name']: c for c in replay_check.controls(recs, marks, unchanged=lambda i: i in skip)}
-        rest = [w for w in writes if w not in skip]
-        self.assertEqual((ctl['reorder']['victim'], ctl['drop']['victim']), (rest[-1], rest[len(rest) // 2]))
+        w = replay_check.data_writes(recs, marks[2][0], plain['reorder']['points'][0])
+        self.assertEqual(len(w), 3)
+        self.assertEqual((plain['drop']['victim'], plain['reorder']['victim']), (w[1], w[2]))
+        built, unbuilt = self.built(recs)
+        ctl = {c['name']: c for c in built}
+        self.assertEqual(unbuilt, {})
+        self.assertEqual((ctl['drop']['victim'], ctl['drop']['rule'], ctl['drop']['set_aside']), (w[2], w[1], [w[1]]))
+        self.assertEqual((ctl['reorder']['victim'], ctl['reorder']['set_aside']), (w[2], []))
         self.assertEqual(ctl['reorder']['points'], plain['reorder']['points'])
-        self.assertEqual(replay_check.controls(recs, marks, unchanged=lambda i: True), [])
+        # The one that counts first: reorder goes back past two.
+        recs = self.group4([('write', q, y), ('write', p, x), ('write', p, x)])
+        ctl = {c['name']: c for c in self.built(recs)[0]}
+        self.assertEqual((ctl['reorder']['victim'], ctl['reorder']['rule'], ctl['reorder']['set_aside']),
+                         (w[0], w[2], [w[2], w[1]]))
+        # drop goes on past the median, then back before it.
+        self.assertEqual((ctl['drop']['victim'], ctl['drop']['set_aside']), (w[0], [w[1], w[2]]))
+        self.assertIn('the last data write that changes the image before flush', ctl['reorder']['what'])
+        # drop takes, past the median, the first that counts, else the
+        # nearest before it.
+        r = (2 << 20) + 4 * 8 * SS
+        recs = self.group4([('write', q, y), ('write', r, y), ('write', p, x), ('write', p, x)])
+        w4 = replay_check.data_writes(recs, marks[2][0], plain['reorder']['points'][0] + 1)
+        ctl = {c['name']: c for c in self.built(recs)[0]}
+        self.assertEqual((ctl['drop']['victim'], ctl['drop']['set_aside']), (w4[1], [w4[2], w4[3]]))
+        # Zeros where the base holds zeros change nothing; without the
+        # base the log does not say, and the write counts.
+        recs = self.group4([('write', p, blk(0))])
+        self.assertEqual(set(self.built(recs)[1]), {'drop', 'reorder'})
+        self.assertEqual(self.built(recs, base=False)[1], {})
+        # A discard after a write, before A: as the image makes it.
+        recs = self.group4([('write', q, y), ('discard', q, SS)])
+        self.assertEqual(set(self.built(recs)[1]), {'drop', 'reorder'})
+        self.assertEqual({c['name'] for c in self.built(recs, 'skip')[0]}, {'drop', 'reorder'})
         # A provider that says nothing changes nothing.
-        self.assertEqual(replay_check.controls(recs, marks, unchanged=lambda i: False), list(plain.values()))
+        self.assertEqual(replay_check.controls(recs, replay_check.parse_marks(recs), effect=lambda w, at: None),
+                         replay_check.controls(recs, replay_check.parse_marks(recs)))
+
+    def test_controls_not_built_leave_the_others(self):
+        # The nit of #193's review: with drop and reorder not built, the
+        # data control is still built, and each says why.
+        x = blk(0xA1)
+        p = (1 << 20) + 4 * 8 * SS
+        recs = self.group4([('write', p, x), ('write', p, x)])
+        hit = replay_check.parse_marks(recs)[2][0]
+        built, unbuilt = self.built(recs, find=lambda n: [hit])
+        self.assertEqual([c['name'] for c in built], ['data'])
+        self.assertEqual(set(unbuilt), {'drop', 'reorder'})
+        ran = [{'name': 'data', 'class': 'block', 'caught': True, 'failed_by': {'copies': 1}}]
+        rows, _, ok = replay_check.judge_controls(ran, unbuilt=unbuilt)
+        self.assertFalse(ok)
+        got = {r['name']: r['observed'] for r in rows}
+        self.assertTrue(got['drop'].startswith('not built: none of the 2 data writes'), got)
+        self.assertEqual(got['intent'], 'not run')
+        # No uberblock in the group, no flush before it, no data write.
+        recs = self.idx['records']
+        marks = replay_check.parse_marks(recs)
+        lo, hi = marks[2][0], marks[3][0] - 1
+        noub = [dict(r, ub=False) if lo <= r['i'] < hi else r for r in recs]
+        self.assertIn('has no uberblock write', dict((c['name'], c.get('not_built')) for c in
+                                                       replay_check.controls(noub, marks))['drop'])
+
+    def test_main_builds_its_controls_by_effect(self):
+        # P8, P9 of #193's review: main takes its controls from
+        # build_controls, with the base and the discard mode of the run.
+        src = inspect.getsource(replay_check.main)
+        self.assertIn('build_controls(args.log, records, marks, find, intent, args.base, args.discard)', src)
+        self.assertNotIn('controls(records, marks', src)
+        self.assertIn('judge_controls(ctl, absent=absent, unbuilt=unbuilt)', src)
 
     def test_plan_is_repeatable(self):
         recs = self.idx['records']
