@@ -1522,6 +1522,32 @@ class Forget(unittest.TestCase):
                                             [('failed',)]], 'FAILED')
                 self.assertIn('again with no failed round', d)
 
+    def test_said_twice_in_one_round(self):
+        # A nit of #193's next look: retention runs once a round, so even
+        # a round that fails says the stop at most once.
+        for lb in ('run2', 'held'):
+            with self.subTest(lb=lb):
+                d = self.stopped_again(lb, [[('stopped', 'o1', OTHER_AGAIN), ('stopped', 'o1', OTHER_AGAIN),
+                                             ('failed',)]], 'FAILED')
+                self.assertIn('twice in one round', d)
+
+    def test_said_again_after_the_last_round_line(self):
+        # R5 of #193's next look: a stop after the run's last round line
+        # (a round the run ended in) has no round that fails after it.
+        for lb in ('run2', 'held'):
+            with self.subTest(lb=lb):
+                def cut_after(failed):
+                    def change(m):
+                        if failed:
+                            m['O']['runs'][lb][-1].append(('failed',))
+                        m['O']['runs'][lb].append([('stopped', 'o1', OTHER_AGAIN), CUT])
+                    return change
+                st, v, d = run(cut_after(False))
+                self.assertEqual(v['pin_O_stopped'], 'FAILED', d['pin_O_stopped'])
+                self.assertIn('again with no failed round', d['pin_O_stopped'])
+                st, v, d = run(cut_after(True))
+                self.assertNotIn('again with no failed round', d.get('pin_O_stopped', ''))
+
     def test_said_again_without_a_failed_round(self):
         for lb in ('run2', 'held'):
             with self.subTest(lb=lb):

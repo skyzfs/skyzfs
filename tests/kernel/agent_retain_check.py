@@ -1022,8 +1022,10 @@ def judge_stops(t, out, first, again, lb):
     error restarts it does so at once, before the same round's retention
     says `stopped T` again and before its `round N failed` line
     (program.rs; D2 of #193's review). A `stopped` line belongs to the
-    first round line after it. OUT: the run's lines (read_out)."""
+    first round line after it, and a round says it at most once (its
+    retention runs once). OUT: the run's lines (read_out)."""
     bad, said, failed = [], 0, False
+    rnd, last = 0, None
     fails = []
     for ln in reversed(out):
         if ln['kind'] == 'round':
@@ -1032,12 +1034,16 @@ def judge_stops(t, out, first, again, lb):
             fails.append(fails[-1] if fails else False)
     fails.reverse()
     for k, ln in enumerate(out):
-        if ln['kind'] == 'round' and not ln['ok']:
-            failed = True
+        if ln['kind'] == 'round':
+            rnd += 1
+            failed = failed or not ln['ok']
         if ln['kind'] != 'stopped' or ln['name'] != t:
             continue
-        if said and not failed and not fails[k]:
+        if said and last == rnd:
+            bad.append(f'{lb} said `stopped {t}` twice in one round')
+        elif said and not failed and not fails[k]:
             bad.append(f'{lb} said `stopped {t}` again with no failed round since it said it')
+        last = rnd
         want = again if said else first
         if ln['why'] != want:
             bad.append(f"{lb} said `stopped {t} {ln['why'][:160]}`, not {want!r}")

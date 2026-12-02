@@ -1260,8 +1260,15 @@ class NotSent(unittest.TestCase):
         # No `ask before` of T: the premise is unmet and nothing is judged.
         self.assertEqual(self.judge(tr=trace('n1', *upto('holding', 'after'))),
                          (['the trace has no `ask before` of n1'], []))
-        lack, _ = self.judge(tr=trace('n1', *upto('ask', 'before')))
+        lack, bad = self.judge(tr=trace('n1', *upto('ask', 'before')))
         self.assertEqual(lack, ['the trace ends at the first `ask before`'])
+        # The pin's reason, never printed (the premise fails first), names
+        # the end of the trace and not a missing `asking` line.
+        lines = notsent_trace('n1').splitlines(keepends=True)
+        cut = next(k for k, ln in enumerate(lines) if ln.endswith('\task\tbefore\tn1\n'))
+        lack, bad = self.judge(tr=''.join(lines[:cut + 1]))
+        self.assertEqual(lack, ['the trace ends at the first `ask before`'])
+        self.assertIn('`not-sent 12000`: the trace ends at its first `ask before`, so the time cannot be bounded', bad)
 
     def test_pin(self):
         _, bad = self.judge(tr=notsent_trace('n1', sent_early=True))
@@ -1280,11 +1287,13 @@ class NotSent(unittest.TestCase):
                          ['`not-sent 10001`: shorter than the stand of 12000 ms'])
         self.assertEqual(self.judge(err=NOTSENT_ERR.format(t='n1', ms=11999))[1],
                          ['`not-sent 11999`: shorter than the stand of 12000 ms'])
+        # The gap rounded up, and 1 ms for the engine's floored ms.
         self.assertEqual(self.judge(err=NOTSENT_ERR.format(t='n1', ms=12001))[1], [])
-        self.assertEqual(self.judge(err=NOTSENT_ERR.format(t='n1', ms=12002))[1],
-                         ['`not-sent 12002`: longer than the 12001 ms from `asking before` to the line after the '
+        self.assertEqual(self.judge(err=NOTSENT_ERR.format(t='n1', ms=12002))[1], [])
+        self.assertEqual(self.judge(err=NOTSENT_ERR.format(t='n1', ms=12003))[1],
+                         ['`not-sent 12003`: longer than the 12002 ms from `asking before` to the line after the '
                           'first `ask before`'])
-        self.assertIn('`not-sent 999999`: longer than the 12001 ms',
+        self.assertIn('`not-sent 999999`: longer than the 12002 ms',
                       self.judge(err=NOTSENT_ERR.format(t='n1', ms=999999))[1][0])
         # With no `asking before` of T before the stand, MS has no bound.
         tr = notsent_trace('n1').replace('\tasking\tbefore\tn1\n', '\tasking\tbefore\tn2\n', 1)
@@ -1297,8 +1306,9 @@ class NotSent(unittest.TestCase):
               '1841061847399\tasking\tbefore\tn1\n1841062232810\tasking\tafter\tn1\n'
               '1841062237617\task\tbefore\tn1\n1841062397407\task\tafter\tn1\n')
         self.assertEqual(self.judge(tr=tr, hold=held), ([], []))
-        self.assertEqual(self.judge(tr=tr, hold=held, err=NOTSENT_ERR.format(t='n1', ms=13079))[1],
-                         ['`not-sent 13079`: longer than the 13078 ms from `asking before` to the line after the '
+        self.assertEqual(self.judge(tr=tr, hold=held, err=NOTSENT_ERR.format(t='n1', ms=13079))[1], [])
+        self.assertEqual(self.judge(tr=tr, hold=held, err=NOTSENT_ERR.format(t='n1', ms=13080))[1],
+                         ['`not-sent 13080`: longer than the 13079 ms from `asking before` to the line after the '
                           'first `ask before`'])
 
     def test_through_the_course(self):

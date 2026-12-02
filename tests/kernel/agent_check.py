@@ -580,7 +580,8 @@ def not_sent(t, perr, trace, hold):
     the engine can have measured: `took` runs from before the `asking`
     commit to after the `ask before` point, so MS is at least the stand
     (whole ms) and at most the time from the `asking before` line that
-    precedes T's first `ask before` to the line after it (rounded up). A
+    precedes T's first `ask before` to the line after it (rounded up, and
+    1 ms more for the engine's own rounding). A
     trace with no `ask before` of T leaves the premise unmet. The caller
     judges the pin only where the premise holds: a shim that never stood
     leaves a correct agent sending at once and telling nothing."""
@@ -614,8 +615,15 @@ def not_sent(t, perr, trace, hold):
     if len(told) != 1:
         bad.append(f'{len(told)} `not-sent` reports, not 1')
     commit = [k for k in range(first) if trace[k][1:] == ('asking', 'before', t)]
-    most = (-(-(trace[first + 1][0] - trace[commit[-1]][0]) // 1_000_000)
+    # The engine's `took` is a difference of floored ms (mono_ms) and
+    # begins at `sent_mono`, read just before the `asking` line's time:
+    # it can exceed the lines' gap rounded up by 1 ms (the nit on G1 of
+    # #193's next look), so the bound allows that ms.
+    most = (-(-(trace[first + 1][0] - trace[commit[-1]][0]) // 1_000_000) + 1
             if commit and first + 1 < len(trace) else None)
+    unbounded = (None if most is not None else
+                 'the trace ends at its first `ask before`' if commit else
+                 f'the trace has no `asking before` of {t} before its first `ask before`')
     for name, ms in told:
         if name != t:
             bad.append(f'`not-sent` told for {name}, not {t}')
@@ -627,8 +635,7 @@ def not_sent(t, perr, trace, hold):
             bad.append(f'`not-sent {ms}`: longer than the {most} ms from `asking before` to the line '
                        'after the first `ask before`')
         if most is None:
-            bad.append(f'`not-sent {ms}`: the trace has no `asking before` of {t} before its first `ask before`, '
-                       'so the time cannot be bounded')
+            bad.append(f'`not-sent {ms}`: {unbounded}, so the time cannot be bounded')
     return lack, bad
 
 

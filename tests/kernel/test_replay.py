@@ -228,6 +228,12 @@ class Log(unittest.TestCase):
         f = replay_check.victim_facts(self.log, recs, 6, self.img)
         self.assertEqual((f['zeros'], f['same_as_before'], f['copies']), (True, True, []))
         self.assertIn('record 2 at byte', replay_check.facts_text(replay_check.victim_facts(self.log, recs, 1)))
+        # E19 of #193's next look: the discard mode reaches same_as_before.
+        logwrites.write_log(self.log, SS, [
+            ('write', 2 << 20, b), ('discard', 2 << 20, SS), ('write', 2 << 20, blk(0)), ('flush',)])
+        zrecs = logwrites.index(self.log, DEV)['records']
+        self.assertEqual([replay_check.victim_facts(self.log, zrecs, 2, self.img, d)['same_as_before']
+                          for d in ('zero', 'skip')], [True, False])
         self.assertFalse(f['intent_log'])
         zil = bytearray(blk(3))
         zil[144:152] = (0x210da7ab10c7a11).to_bytes(8, 'little')
@@ -373,6 +379,47 @@ class Log(unittest.TestCase):
         # A provider that says nothing changes nothing.
         self.assertEqual(replay_check.controls(recs, replay_check.parse_marks(recs), effect=lambda w, at: None),
                          replay_check.controls(recs, replay_check.parse_marks(recs)))
+
+    def test_effect_is_taken_at_flush_a(self):
+        # E6 of #193's next look: a write after A, before the mark, over a
+        # candidate's place does not take the candidate's effect away:
+        # both controls check the image at A, where it still shows.
+        x, y = blk(0xA1, 2), blk(0xB2, 2)
+        p = (1 << 20) + 4 * 8 * SS
+        t4 = txg(4)
+        entries = [e for k in range(1, 7) for e in
+                   (txg(k) if k != 4 else [('write', p, x)] + t4[3:-2] + [('write', p, y)] + t4[-2:])]
+        logwrites.write_log(self.log, SS, entries)
+        recs = logwrites.index(self.log, DEV)['records']
+        marks = replay_check.parse_marks(recs)
+        built, unbuilt, counts = self.built(recs)
+        self.assertEqual(unbuilt, {})
+        self.assertEqual(counts['drop'], {'candidates': 1, 'qualified': 1, 'unsettled': 0})
+        ctl = {c['name']: c for c in built}
+        w = replay_check.data_writes(recs, marks[2][0], ctl['reorder']['points'][0])
+        self.assertEqual((ctl['drop']['victim'], ctl['reorder']['victim']), (w[0], w[0]))
+        # At the mark the later write has covered it: the effect there is none.
+        self.assertFalse(replay_check.changes_at(self.log, recs, w[0], marks[3][0], self.img))
+
+    def test_a_control_not_built_fails_the_job(self):
+        # E18 of #193's next look, the lead's decision: drop and reorder
+        # not built fail the job even when every control that ran was
+        # caught as the table expects.
+        data = {'name': 'data', 'class': 'block', 'caught': True, 'failed_by': {'verify': 1}}
+        absent = {'intent': 'the intent log is not on the device under test'}
+        unbuilt = {'drop': 'none of the 2 data writes changes the image at flush 9',
+                   'reorder': 'none of the 2 data writes changes the image at flush 9'}
+        rows, _, ok = replay_check.judge_controls([data], absent=absent, unbuilt=unbuilt)
+        self.assertFalse(ok)
+        got = {r['name']: r for r in rows}
+        for name in ('drop', 'reorder'):
+            self.assertFalse(got[name]['match'])
+            self.assertEqual(got[name]['observed'], 'not built: ' + unbuilt[name])
+        self.assertTrue(got['data']['match'])
+        # The same run with both built and caught passes.
+        ran = [data, {'name': 'drop', 'class': 'block', 'caught': True, 'failed_by': {'copies': 1}},
+               {'name': 'reorder', 'class': 'block', 'caught': True, 'failed_by': {'copies': 1}}]
+        self.assertTrue(replay_check.judge_controls(ran, absent=absent)[2])
 
     def test_controls_not_built_leave_the_others(self):
         # The nit of #193's review: with drop and reorder not built, the
