@@ -1,0 +1,82 @@
+diff --git a/crates/skyzfs-local/src/inplace/tests.rs b/crates/skyzfs-local/src/inplace/tests.rs
+index 4512d60..a515d83 100644
+--- a/crates/skyzfs-local/src/inplace/tests.rs
++++ b/crates/skyzfs-local/src/inplace/tests.rs
+@@ -2347,3 +2347,77 @@ fn a_create_with_zeros_makes_the_volume_only_once_they_are_written() {
+ mod cuts;
+ mod ported;
+ mod recorded;
++
++/// REVIEW PROBE (not for commit): a read of the volume after the volume
++/// failed on a write that left part of itself on the image.
++#[test]
++fn review_probe_read_volume_after_a_failed_write() {
++    let (mut torn, mut answered, mut kernel_refused) = (0, 0, 0);
++    for seed in 1..60u64 {
++        let disk = created(seed, 0);
++        let mut store = start(&disk, 0, false).unwrap();
++        let old = run(
++            &mut store,
++            1,
++            Op::Write {
++                offset: 8 * BLOCK,
++                data: Buf::filled(8, 0x11),
++            },
++        );
++        assert!(old.result.is_ok());
++        disk.fail_write(0, false);
++        let new = run(
++            &mut store,
++            2,
++            Op::Write {
++                offset: 8 * BLOCK,
++                data: Buf::filled(8, 0x22),
++            },
++        );
++        assert!(new.result.is_err(), "seed {seed}: the write fails");
++        if read(&mut store, 8).is_err() {
++            kernel_refused += 1;
++        }
++        let mut buf = Buf::filled(8, 0xEE);
++        if let Ok(true) = store.read_volume(8, &mut buf) {
++            answered += 1;
++            let v = buf.to_vec();
++            if v.contains(&0x11) && v.contains(&0x22) {
++                torn += 1;
++            }
++        }
++    }
++    println!(
++        "REVIEW PROBE failed volume: kernel read refused {kernel_refused} of 59, \
++         read_volume answered {answered} of 59, torn (old and new bytes) {torn}"
++    );
++}
++
++/// REVIEW PROBE (not for commit): writes that straddle the read's end, or
++/// cover the whole read, while held on a thread.
++#[test]
++fn review_probe_read_volume_beside_writes_past_its_end() {
++    for (wfirst, wblocks, rfirst, rblocks) in [(5u64, 2usize, 4u64, 2usize), (3, 5, 4, 2), (4, 2, 5, 2), (6, 1, 4, 2)] {
++        let disk = created(3, 0);
++        let mut store = start_io(&disk, 0, false, IoMode::default()).unwrap();
++        disk.hold_direct_io(1);
++        let _release = Releases(&disk);
++        store
++            .submit(Request {
++                id: RequestId(1),
++                op: Op::Write {
++                    offset: wfirst * BLOCK,
++                    data: Buf::filled(wblocks, 0x44),
++                },
++            })
++            .unwrap();
++        until_held(&disk);
++        let mut buf = Buf::filled(rblocks, 0xEE);
++        let made = store.read_volume(rfirst, &mut buf).unwrap();
++        let mut done = Vec::new();
++        let _store = release_and_drain(&disk, store, &mut done);
++        println!(
++            "REVIEW PROBE write {wfirst}+{wblocks} read {rfirst}+{rblocks}: read made beside it: {made}"
++        );
++    }
++}
