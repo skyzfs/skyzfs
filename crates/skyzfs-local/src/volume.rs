@@ -20,10 +20,22 @@
 //!
 //! **Versions.** The magic names the version, and a file is read only if
 //! its length and its magic are exactly a version's, as the daemon's
-//! status file is. This is the first. A later version (M2's) adds its
-//! fields after these with a magic and a length of its own, and keeps
-//! reading this one. A daemon that meets a version it does not know
+//! status file is. A daemon that meets a version it does not know
 //! refuses the volume and says so; it does not guess.
+//!
+//! **Version 2** (`SKYZVOL2`, 64 bytes; work package M3.1a) has the
+//! fields above at the same offsets, then:
+//!
+//! | Offset | Bytes | Field |
+//! |---|---|---|
+//! | 56 | 4 | the policy ([`Policy`]): 0 `complete`, 1 `cache` |
+//! | 60 | 4 | CRC-32C of bytes 0 to 59 |
+//!
+//! A `complete` volume is written as version 1, so that every volume
+//! made before M3 and every one made since without a base reads the
+//! same to an older daemon; version 2 is written for `cache` volumes
+//! only, which an older daemon refuses as unknown rather than serving
+//! the image's holes as zeros (M3 notes, N2). Both versions are read.
 //!
 //! # The start token
 //!
@@ -99,6 +111,20 @@ pub fn write_start_token<D: Dir>(dir: &D, token: [u8; 16]) -> io::Result<()> {
 
 const MAGIC: &[u8; 8] = b"SKYZVOL1";
 const LEN: usize = 60;
+const MAGIC_2: &[u8; 8] = b"SKYZVOL2";
+const LEN_2: usize = 64;
+
+/// What the volume holds locally (design §5.1; M3 notes N1 and N2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Policy {
+    /// Every block is in the home image: a hole there reads as zeros.
+    #[default]
+    Complete,
+    /// Only the blocks the present map names are; the others are the
+    /// base's, in object storage, and are fetched when read
+    /// (`crate::inplace::present`).
+    Cache,
+}
 
 /// The smallest write unit: no page and no physical sector is smaller.
 pub const MIN_WRITE_UNIT: u32 = 4096;
@@ -119,6 +145,8 @@ pub struct Volume {
     pub write_unit: u32,
     /// The store's identity.
     pub identity: [u8; 16],
+    /// What the volume holds locally.
+    pub policy: Policy,
 }
 
 /// Why a directory's volume file cannot be read. None of these fails
@@ -202,21 +230,32 @@ impl Volume {
         Ok(())
     }
 
-    fn encode(&self) -> [u8; LEN] {
-        let mut bytes = [0u8; LEN];
-        bytes[..8].copy_from_slice(MAGIC);
+    /// The file's bytes: version 1 for a `complete` volume, version 2
+    /// for a `cache` one.
+    fn encode(&self) -> Vec<u8> {
+        let (magic, len) = match self.policy {
+            Policy::Complete => (MAGIC, LEN),
+            Policy::Cache => (MAGIC_2, LEN_2),
+        };
+        let mut bytes = vec![0u8; len];
+        bytes[..8].copy_from_slice(magic);
         bytes[8..24].copy_from_slice(&self.id);
         bytes[24..32].copy_from_slice(&self.size.to_le_bytes());
         bytes[32..36].copy_from_slice(&self.block_size.to_le_bytes());
         bytes[36..40].copy_from_slice(&self.write_unit.to_le_bytes());
         bytes[40..56].copy_from_slice(&self.identity);
-        let crc = crc32c::crc32c(&bytes[..56]);
-        bytes[56..60].copy_from_slice(&crc.to_le_bytes());
+        if self.policy == Policy::Cache {
+            bytes[56..60].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let crc = crc32c::crc32c(&bytes[..len - 4]);
+        bytes[len - 4..].copy_from_slice(&crc.to_le_bytes());
         bytes
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, VolumeError> {
-        if bytes.len() != LEN || &bytes[..8] != MAGIC {
+        let version_1 = bytes.len() == LEN && &bytes[..8] == MAGIC;
+        let version_2 = bytes.len() == LEN_2 && &bytes[..8] == MAGIC_2;
+        if !version_1 && !version_2 {
             let magic = bytes.get(..8).unwrap_or(bytes);
             return Err(VolumeError::Unknown {
                 magic: String::from_utf8_lossy(magic).into_owned(),
@@ -226,9 +265,15 @@ impl Volume {
         let u32_at = |at: usize| {
             u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         };
-        if u32_at(56) != crc32c::crc32c(&bytes[..56]) {
+        let sum_at = bytes.len() - 4;
+        if u32_at(sum_at) != crc32c::crc32c(&bytes[..sum_at]) {
             return Err(VolumeError::Damaged("its checksum does not match"));
         }
+        let policy = match (version_2, u32_at(56)) {
+            (false, _) | (true, 0) => Policy::Complete,
+            (true, 1) => Policy::Cache,
+            (true, _) => return Err(VolumeError::Damaged("the policy is not one a volume has")),
+        };
         let mut id = [0u8; 16];
         id.copy_from_slice(&bytes[8..24]);
         let mut size = [0u8; 8];
@@ -241,6 +286,7 @@ impl Volume {
             block_size: u32_at(32),
             write_unit: u32_at(36),
             identity,
+            policy,
         };
         volume.check()?;
         Ok(volume)

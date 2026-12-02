@@ -298,7 +298,10 @@ fn programs(seeds: std::ops::Range<u64>, mutants: u128) -> Result<(), String> {
             for (i, &step) in steps.iter().enumerate() {
                 run.step(step);
                 run.check(&mut rng, 3).map_err(|e| {
-                    format!("{} chunks, seed {seed}, after step {i} ({step:?}): {e}", volume.chunks)
+                    format!(
+                        "{} chunks, seed {seed}, after step {i} ({step:?}): {e}",
+                        volume.chunks
+                    )
                 })?;
             }
         }

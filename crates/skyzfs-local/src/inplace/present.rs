@@ -96,7 +96,7 @@ use skyzfs_blk::Buf;
 use super::Mutants;
 
 /// The present map's name in the volume's directory.
-pub(crate) const PRESENT_NAME: &str = "present.map";
+pub const PRESENT_NAME: &str = "present.map";
 
 /// A page of the file.
 pub(crate) const PAGE: usize = 4096;
@@ -440,13 +440,21 @@ impl PresentMap {
         Ok(map)
     }
 
+    #[cfg(test)]
     pub(crate) fn shape(&self) -> Shape {
         self.shape
     }
 
     /// The boot the header names.
+    #[cfg(test)]
     pub(crate) fn boot(&self) -> [u8; 16] {
         self.boot
+    }
+
+    /// Plant `mutants` in a map read before they were known (the
+    /// store's tests plant them at the start; the open reads the map).
+    pub(crate) fn plant(&mut self, mutants: Mutants) {
+        self.mutants = mutants;
     }
 
     /// The base commit the header names.
@@ -466,8 +474,17 @@ impl PresentMap {
     /// be written and synced before the start serves, so that a death
     /// of the daemon in this boot finds the tentative marks it wrote
     /// trusted.
+    #[cfg(test)]
     pub(crate) fn take_up(&mut self, now: [u8; 16]) -> TakeUp {
-        let same = self.boot == now;
+        self.take_up_as(now, true)
+    }
+
+    /// [`PresentMap::take_up`], where the marks of boot `now` itself are
+    /// trusted only if `same_boot_trusted`: not after a failure, whose
+    /// failed sync may have dropped the data of a tentative mark from
+    /// the kernel's cache without a power cut.
+    pub(crate) fn take_up_as(&mut self, now: [u8; 16], same_boot_trusted: bool) -> TakeUp {
+        let same = self.boot == now && same_boot_trusted;
         self.boot = now;
         if !self.mutants.has(Mutants::PRESENT_BOOT_UNRECORDED) {
             self.dirty.insert(0);
@@ -506,6 +523,7 @@ impl PresentMap {
     }
 
     /// Whether block `block` is present.
+    #[cfg(test)]
     pub(crate) fn is_present(&self, block: u64) -> bool {
         let chunk = block / CHUNK_BLOCKS;
         self.by_chunk
@@ -537,7 +555,9 @@ impl PresentMap {
 
     /// Whether every block of `first..first + count` is present.
     pub(crate) fn all_present(&self, first: u64, count: u64) -> bool {
-        self.runs(first, count).iter().all(|&(_, _, present)| present)
+        self.runs(first, count)
+            .iter()
+            .all(|&(_, _, present)| present)
     }
 
     /// How many blocks are present, and how many slots are in use.
@@ -614,12 +634,15 @@ impl PresentMap {
     /// (neighbouring chunks then share a page), the first free one
     /// otherwise.
     fn free_slot(&self, chunk: u64) -> Option<usize> {
-        let own = usize::try_from(chunk).ok().filter(|&i| i < self.slots.len());
+        let own = usize::try_from(chunk)
+            .ok()
+            .filter(|&i| i < self.slots.len());
         own.filter(|&i| self.slots[i].chunk == FREE)
             .or_else(|| self.slots.iter().position(|s| s.chunk == FREE))
     }
 
     /// Whether a tentative mark waits to be made firm.
+    #[cfg(test)]
     pub(crate) fn has_tentative(&self) -> bool {
         !self.tentative.is_empty()
     }
@@ -665,6 +688,7 @@ impl PresentMap {
     }
 
     /// Whether a page is to be written.
+    #[cfg(test)]
     pub(crate) fn has_dirty(&self) -> bool {
         !self.dirty.is_empty()
     }

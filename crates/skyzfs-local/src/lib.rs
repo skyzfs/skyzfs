@@ -55,6 +55,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod fetch;
 pub mod fs;
 pub mod inplace;
 pub mod io;

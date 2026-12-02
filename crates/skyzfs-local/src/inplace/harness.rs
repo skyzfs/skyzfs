@@ -51,6 +51,7 @@
 //! the cuts change nothing a client sees.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::Duration;
 
 use skyzfs_blk::conformance::{Capabilities, Harness, HarnessError, Spec};
@@ -59,7 +60,8 @@ use skyzfs_blk::{BlkError, BlockTarget, Buf, Completion, Geometry, Op, Request, 
 use skyzfs_uberblock::{State, ROOT_WORDS};
 
 use super::state::{self, MemRegion};
-use super::{create, lock, InPlace, Mutants, OpenOptions, Opened, VolumeConfig};
+use super::{create, create_cache, lock, InPlace, Mutants, OpenOptions, Opened, VolumeConfig};
+use crate::fetch::FakeFetch;
 use crate::sim::{SeededCut, SimDisk};
 use crate::store::HOME_NAME;
 
@@ -124,6 +126,18 @@ pub(crate) struct InPlaceHarness {
     /// cuts, cuts are abandoned at the bound, and a start after a kill
     /// takes up the cuts held before it.
     pub(crate) held_cuts: bool,
+    /// Whether the volume is a `cache` volume (M3.1a): made with no
+    /// block present, its base the spec's, read through a fake fetch
+    /// that ends each fetch at once. A start after a kill or a failure
+    /// is in the same boot; one after a power cut in the next.
+    pub(crate) cache: bool,
+}
+
+/// A `cache` volume's base and the boot its store runs in.
+#[derive(Debug, Clone, Copy)]
+struct CacheOn {
+    base: skyzfs_blk::Base,
+    boot: u8,
 }
 
 impl InPlaceHarness {
@@ -163,6 +177,9 @@ impl InPlaceHarness {
     /// Start on `disk` with the cut state in `region`: the open under
     /// the lock, then the start. A volume marked as failed is not served
     /// again: everything fails.
+    // What a start takes is what the conformance harness carries across
+    // its targets; a struct of it would only be unpacked here.
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
         disk: SimDisk,
@@ -171,12 +188,13 @@ impl InPlaceHarness {
         before: Option<Geometry>,
         settle_at_failure: bool,
         region: Option<MemRegion>,
+        cache: Option<CacheOn>,
     ) -> Result<OnSim, HarnessError> {
         disk.set_sync_delay(self.sync_delay);
         let options = self.options(read_only, acknowledge_failure, region.clone());
         let opened = lock(&disk)
             .and_then(|lock| Opened::open(disk.clone(), lock, options).map_err(|(e, _)| e));
-        let store = match opened {
+        let mut store = match opened {
             Ok(opened) => opened,
             // A volume marked as failed, or one whose start meets the
             // failed disk, is not served.
@@ -190,9 +208,16 @@ impl InPlaceHarness {
                     settle_at_failure,
                     region,
                     held_cuts: self.held_cuts,
+                    cache,
                 });
             }
         };
+        if let Some(CacheOn { base, boot }) = cache {
+            let (fetch, _) = FakeFetch::new(Arc::new(move |block, into: &mut [u8]| {
+                base.fill_block(block, into);
+            }));
+            store.serve_cache(Box::new(fetch), [boot; 16]);
+        }
         let geometry = store.geometry();
         let inner = match store.start_with(None, Mutants(self.mutants)) {
             Ok(store) => {
@@ -212,6 +237,7 @@ impl InPlaceHarness {
             settle_at_failure,
             region,
             held_cuts: self.held_cuts,
+            cache,
         })
     }
 }
@@ -228,6 +254,8 @@ pub(crate) struct OnSim {
     region: Option<MemRegion>,
     /// Whether each flush makes a cut ([`InPlaceHarness::held_cuts`]).
     held_cuts: bool,
+    /// A `cache` volume's base and boot ([`InPlaceHarness::cache`]).
+    cache: Option<CacheOn>,
 }
 
 enum Inner {
@@ -331,7 +359,20 @@ impl Harness for InPlaceHarness {
             base: spec.base,
             write_unit,
         };
-        create(&disk, &config).map_err(|e| HarnessError(format!("create: {e}")))?;
+        let cache = self.cache.then_some(CacheOn {
+            base: spec.base,
+            boot: 1,
+        });
+        if cache.is_some() {
+            let config = VolumeConfig {
+                base: skyzfs_blk::Base::Empty,
+                ..config
+            };
+            create_cache(&disk, &config, [0x5c; 32])
+        } else {
+            create(&disk, &config)
+        }
+        .map_err(|e| HarnessError(format!("create: {e}")))?;
         // A first instance that wrote and was lost: a megabyte of what
         // the volume holds anyway, and as many single blocks as the
         // seed decides, a flush among them, and the rest not flushed.
@@ -340,7 +381,7 @@ impl Harness for InPlaceHarness {
             mutants: 0,
             ..*self
         };
-        let mut first = plain.start(disk, false, false, None, false, self.new_region())?;
+        let mut first = plain.start(disk, false, false, None, false, self.new_region(), cache)?;
         let store = first
             .store()
             .ok_or_else(|| HarnessError("the first start did not serve".into()))?;
@@ -392,6 +433,7 @@ impl Harness for InPlaceHarness {
             None,
             settles_at_failure(spec.seed),
             region,
+            cache,
         )
     }
 
@@ -403,6 +445,7 @@ impl Harness for InPlaceHarness {
             geometry,
             settle_at_failure,
             region,
+            cache,
             ..
         } = target;
         if let Inner::Live(store) = inner {
@@ -416,6 +459,7 @@ impl Harness for InPlaceHarness {
             Some(geometry),
             settle_at_failure,
             region,
+            cache,
         )
     }
 
@@ -432,6 +476,7 @@ impl Harness for InPlaceHarness {
             disk,
             geometry,
             settle_at_failure,
+            cache,
             ..
         } = target;
         drop(inner);
@@ -443,6 +488,11 @@ impl Harness for InPlaceHarness {
             Some(geometry),
             settle_at_failure,
             self.new_region(),
+            // A power cut is a restart of the machine: another boot.
+            cache.map(|c| CacheOn {
+                boot: c.boot.wrapping_add(1),
+                ..c
+            }),
         )
     }
 
@@ -475,6 +525,7 @@ impl Harness for InPlaceHarness {
             disk,
             geometry,
             settle_at_failure,
+            cache,
             ..
         } = target;
         drop(inner);
@@ -487,6 +538,7 @@ impl Harness for InPlaceHarness {
             Some(geometry),
             settle_at_failure,
             self.new_region(),
+            cache,
         )
     }
 }

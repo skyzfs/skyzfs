@@ -26,7 +26,9 @@ use std::path::PathBuf;
 
 use skyzfs_blk::{Base, Geometry, BLOCK_SIZE, BLOCK_USIZE, SIZE_UNIT};
 
+use super::present::{PresentMap, Shape, Unreadable};
 use super::{InPlace, IoMode, MarkerWriter, Mutants, Parts, StartError};
+use crate::fetch::Fetch;
 use crate::io::{Dir, File};
 use crate::store::{stranger, FailureObserver, Waker, Zeroes, HOME_NAME, HOME_NEW_NAME};
 use crate::volume::{Volume, VolumeError, LEGACY_NAME, MARKER_NAME, VOLUME_NAME};
@@ -56,6 +58,7 @@ impl VolumeConfig {
             block_size: u32::try_from(BLOCK_SIZE).ok()?,
             write_unit: self.write_unit,
             identity,
+            policy: crate::volume::Policy::Complete,
         };
         volume.valid().then_some(volume)
     }
@@ -211,6 +214,10 @@ pub enum OpenError {
     /// refused it where one did. Nothing was written but the region.
     #[error("the region of the held cuts: {0}")]
     CutRegion(String),
+    /// A `cache` volume's present map cannot be read: the start is
+    /// refused (the lead's ruling on M3.1a), and nothing was written.
+    #[error("{0}")]
+    Present(String),
     /// The system's page is larger than the volume's write unit.
     /// Nothing was written.
     #[error(
@@ -322,7 +329,26 @@ pub fn create<D: Dir>(dir: &D, config: &VolumeConfig) -> Result<Volume, OpenErro
 /// or failed among them leaves no volume. With a base every block is
 /// written anyway, and this is [`create`].
 pub fn create_zero_filled<D: Dir>(dir: &D, config: &VolumeConfig) -> Result<Volume, OpenError> {
-    make(dir, config, true, Mutants::default())
+    make(dir, config, true, None, Mutants::default())
+}
+
+/// [`create`], of a `cache` volume (design §5.1; M3 notes N1): one that
+/// holds only the blocks read or written here, and reads the others
+/// from the base, the committed cut `base_commit` names, through a
+/// fetch ([`Opened::serve_cache`]). The home image is a hole, and the
+/// present map ([`PRESENT_NAME`](super::PRESENT_NAME)) names no block
+/// present; it is made and synced, with the base's commit in its
+/// header, after the image and before the volume file, so a creation
+/// cut off leaves no volume. The base must be
+/// [`Base::Empty`]: a `cache` volume's base is the committed cut's, and
+/// is never written at the creation; `create --zero-fill` is refused
+/// for the same reason (the lead's ruling on M3.1a).
+pub fn create_cache<D: Dir>(
+    dir: &D,
+    config: &VolumeConfig,
+    base_commit: [u8; 32],
+) -> Result<Volume, OpenError> {
+    make(dir, config, false, Some(base_commit), Mutants::default())
 }
 
 /// [`create`], with defects planted for the tests.
@@ -331,19 +357,27 @@ pub(crate) fn create_with<D: Dir>(
     config: &VolumeConfig,
     mutants: Mutants,
 ) -> Result<Volume, OpenError> {
-    make(dir, config, false, mutants)
+    make(dir, config, false, None, mutants)
 }
 
-/// [`create`], and with `zero_fill` [`create_zero_filled`].
+/// [`create`], and with `zero_fill` [`create_zero_filled`], and with
+/// `cache` the base commit of [`create_cache`].
 fn make<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     zero_fill: bool,
+    cache: Option<[u8; 32]>,
     mutants: Mutants,
 ) -> Result<Volume, OpenError> {
+    if cache.is_some() && (zero_fill || config.base != Base::Empty) {
+        return Err(OpenError::InvalidConfig);
+    }
     let mut identity = [0u8; 16];
     getrandom::fill(&mut identity).map_err(|_| OpenError::NoRandomness)?;
-    let volume = config.volume(identity).ok_or(OpenError::InvalidConfig)?;
+    let mut volume = config.volume(identity).ok_or(OpenError::InvalidConfig)?;
+    if cache.is_some() {
+        volume.policy = crate::volume::Policy::Cache;
+    }
     let unit = u64::from(volume.write_unit);
     // Before anything is made: every file of the volume is created in
     // this directory, under a name that did not exist, so it is on this
@@ -385,7 +419,7 @@ fn make<D: Dir>(
     // creation that was interrupted; nothing is removed under any
     // other name. (The volume file's own leftover is the volume file's
     // to replace.)
-    for name in [HOME_NEW_NAME, HOME_NAME] {
+    for name in [HOME_NEW_NAME, HOME_NAME, super::PRESENT_NAME] {
         if holds(&names, name) {
             dir.remove(name).map_err(io_error("removing leftovers"))?;
         }
@@ -411,10 +445,58 @@ fn make<D: Dir>(
     drop(home);
     dir.rename(HOME_NEW_NAME, HOME_NAME).map_err(&creating)?;
     dir.sync().map_err(&creating)?;
+    if let Some(commit) = cache {
+        create_present(dir, &volume, commit, mutants)
+            .map_err(io_error("creating the present map"))?;
+    }
     volume
         .create(dir)
         .map_err(io_error("creating the volume file"))?;
     Ok(volume)
+}
+
+/// A new `cache` volume's present map: no block present, made in no
+/// boot, with the base's commit; synced, and the directory synced.
+fn create_present<D: Dir>(
+    dir: &D,
+    volume: &Volume,
+    commit: [u8; 32],
+    mutants: Mutants,
+) -> io::Result<()> {
+    let shape = Shape::for_volume(volume.identity, volume.size / BLOCK_SIZE);
+    let mut map = PresentMap::new(shape, [0; 16], mutants);
+    map.set_base(commit);
+    let mut file = dir.create(super::PRESENT_NAME)?;
+    file.extend(shape.file_len())?;
+    for (at, page) in map.write_begin() {
+        file.write_at(at, &page)?;
+    }
+    file.sync()?;
+    dir.sync()
+}
+
+/// The map of a `cache` volume, read at the open: one that cannot be
+/// read refuses the start (the lead's ruling on M3.1a).
+fn read_present<D: Dir>(
+    dir: &D,
+    volume: &Volume,
+    mutants: Mutants,
+) -> Result<(PresentMap, D::File), Unreadable> {
+    let shape = Shape::for_volume(volume.identity, volume.size / BLOCK_SIZE);
+    let file = match dir.open(super::PRESENT_NAME) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Unreadable::Missing),
+        Err(e) => return Err(Unreadable::Io(e.to_string())),
+    };
+    let len = file.len().map_err(|e| Unreadable::Io(e.to_string()))?;
+    if len < shape.file_len() {
+        return Err(Unreadable::Missing);
+    }
+    let mut bytes = vec![0u8; usize::try_from(shape.file_len()).map_err(|_| Unreadable::Shape)?];
+    file.read_at(0, &mut bytes)
+        .map_err(|e| Unreadable::Io(e.to_string()))?;
+    let map = PresentMap::read(&bytes, shape, mutants)?;
+    Ok((map, file))
 }
 
 /// The failure marker's writer: [`MARKER_NAME`] made (or found),
@@ -440,6 +522,7 @@ type OpenedParts<D> = (
     Geometry,
     bool,
     Option<super::state::Taken>,
+    Option<(PresentMap, <D as Dir>::File)>,
 );
 
 /// A volume opened under its lock, and not yet started: the first
@@ -456,6 +539,11 @@ pub struct Opened<D: Dir> {
     cuts: Option<super::state::Taken>,
     /// Whether the device is one this instance took over.
     taken_over: bool,
+    /// A `cache` volume's present map, as the open read it, and its file.
+    present: Option<(PresentMap, D::File)>,
+    /// A `cache` volume's fetch and this boot's id
+    /// ([`Opened::serve_cache`]).
+    fetch: Option<(Box<dyn Fetch>, [u8; 16])>,
 }
 
 impl<D: Dir> std::fmt::Debug for Opened<D> {
@@ -494,7 +582,7 @@ impl<D: Dir> Opened<D> {
         mutants: Mutants,
     ) -> Result<Self, (OpenError, D::Lock)> {
         match Self::open_unlocked(&dir, &options, mutants) {
-            Ok((home, volume, geometry, acknowledged, cuts)) => Ok(Self {
+            Ok((home, volume, geometry, acknowledged, cuts, present)) => Ok(Self {
                 dir,
                 home,
                 lock,
@@ -504,6 +592,8 @@ impl<D: Dir> Opened<D> {
                 acknowledged,
                 cuts,
                 taken_over: false,
+                present,
+                fetch: None,
             }),
             Err(e) => Err((e, lock)),
         }
@@ -569,6 +659,14 @@ impl<D: Dir> Opened<D> {
             .map(|hold| super::state::Taken::open(hold, volume.size, volume.identity, found, start))
             .transpose()
             .map_err(OpenError::CutRegion)?;
+        // A `cache` volume's map, before the token and the marker too.
+        let present = match volume.policy {
+            crate::volume::Policy::Complete => None,
+            crate::volume::Policy::Cache => Some(
+                read_present(dir, &volume, mutants)
+                    .map_err(|e| OpenError::Present(e.to_string()))?,
+            ),
+        };
         let advance = options.hold_cuts.is_some() || !mutants.has(Mutants::START_KEPT_WITHOUT_CUTS);
         let after = mutants.has(Mutants::START_AFTER_ACKNOWLEDGING);
         if advance && !after {
@@ -587,7 +685,7 @@ impl<D: Dir> Opened<D> {
             crate::volume::write_start_token(dir, start)
                 .map_err(io_error("writing the start token"))?;
         }
-        Ok((home, volume, geometry, marked, cuts))
+        Ok((home, volume, geometry, marked, cuts, present))
     }
 
     /// The volume as its file says.
@@ -619,6 +717,16 @@ impl<D: Dir> Opened<D> {
         self.taken_over = true;
     }
 
+    /// A `cache` volume reads its absent blocks through `fetch`;
+    /// `boot` is this boot of the machine's id, which decides whether
+    /// the map's tentative marks are trusted (amendment B1). A `cache`
+    /// volume started without this call is refused
+    /// ([`StartError::Present`]); on a `complete` volume it does
+    /// nothing.
+    pub fn serve_cache(&mut self, fetch: Box<dyn Fetch>, boot: [u8; 16]) {
+        self.fetch = Some((fetch, boot));
+    }
+
     /// The second phase: sync the home image, drop the kernel's cache of
     /// it, and start the I/O threads. `waker`
     /// is called when a sync that a flush began ends on the file's
@@ -645,6 +753,24 @@ impl<D: Dir> Opened<D> {
         D::Lock: Send + 'static,
         D::File: Send + 'static,
     {
+        let cache = match (self.present, self.fetch) {
+            (None, _) => None,
+            (Some(_), None) => {
+                return Err(StartError::Present(
+                    "a cache volume is started with no fetch".to_owned(),
+                ))
+            }
+            (Some((mut map, file)), Some((fetch, boot))) => Some(super::cache::CacheStart {
+                map: {
+                    map.plant(mutants);
+                    map
+                },
+                file,
+                fetch,
+                boot,
+                acknowledged: self.options.acknowledge_failure,
+            }),
+        };
         let marker: MarkerWriter = {
             let dir = self.dir.clone();
             let unsynced = mutants.has(Mutants::MARKER_UNSYNCED);
@@ -666,6 +792,7 @@ impl<D: Dir> Opened<D> {
                     acknowledged: self.options.acknowledge_failure,
                     taken_over: self.taken_over,
                 }),
+                cache,
             },
             waker.map(Waker::into_call),
             mutants,

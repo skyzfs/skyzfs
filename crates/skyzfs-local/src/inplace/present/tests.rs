@@ -62,11 +62,18 @@ fn marks_are_read_back_and_runs_split_by_presence() {
     let mut map = PresentMap::new(shape, BOOT, Mutants::default());
     let mut bytes = file(shape, &map.write_begin());
     assert_eq!(map.mark(250, 20), Ok(true));
-    assert_eq!(map.mark(255, 3), Ok(false), "present blocks keep their marks");
+    assert_eq!(
+        map.mark(255, 3),
+        Ok(false),
+        "present blocks keep their marks"
+    );
     assert_eq!(map.mark(299 * CHUNK_BLOCKS + 8, 100), Ok(true));
     let writes = map.write_begin();
     // Chunks 0 and 1 share page 1; chunk 299 is on page 6.
-    let pages: Vec<u64> = writes.iter().map(|(at, _)| at / PAGE as u64 / COPIES).collect();
+    let pages: Vec<u64> = writes
+        .iter()
+        .map(|(at, _)| at / PAGE as u64 / COPIES)
+        .collect();
     assert_eq!(pages, vec![1, 6]);
     put(&mut bytes, &writes);
     let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
@@ -78,7 +85,10 @@ fn marks_are_read_back_and_runs_split_by_presence() {
         read.runs(240, 40),
         vec![(240, 10, false), (250, 20, true), (270, 10, false)]
     );
-    assert_eq!(read.runs(end - 4, 10), vec![(end - 4, 2, false), (end - 2, 2, true)]);
+    assert_eq!(
+        read.runs(end - 4, 10),
+        vec![(end - 4, 2, false), (end - 2, 2, true)]
+    );
     assert!(read.all_present(252, 18));
     assert!(!read.all_present(249, 2));
     assert_eq!(read.figures(), (22, 3));
@@ -330,7 +340,8 @@ fn another_version_identity_or_shape_is_refused() {
 #[test]
 fn content_no_write_makes_is_refused() {
     let shape = shape();
-    let cases: [(&str, fn(&mut Slot)); 3] = [
+    type Corrupt = (&'static str, fn(&mut Slot));
+    let cases: [Corrupt; 3] = [
         ("past the volume", |s| s.chunk = 300),
         ("marks past the end", |s| {
             s.chunk = 299;
