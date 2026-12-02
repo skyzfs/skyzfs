@@ -2349,6 +2349,32 @@ fn a_person_gives_up_in_the_order_of_every_give_up() {
                 .looked(SnapSeen::Absent),
             Action::Release,
         ),
+        // A code this agent does not know is silence too (F3(a) and F7
+        // of #195's review): a later daemon may have taken the request.
+        (
+            "asked, refused with an unknown code",
+            by(Person::GiveUp, asked()),
+            seen().refused(Code::Unrecognized).looked(SnapSeen::Absent),
+            Action::Wait,
+        ),
+        (
+            "asked, refused with an unknown code, at held_until",
+            by(Person::GiveUp, asked()),
+            seen()
+                .refused(Code::Unrecognized)
+                .looked(SnapSeen::Absent)
+                .at(UNTIL),
+            Action::Release,
+        ),
+        (
+            "asked, refused with an unknown code after a withdraw answered",
+            by(Person::GiveUp, asked()),
+            seen()
+                .refused(Code::Unrecognized)
+                .withdrawn()
+                .looked(SnapSeen::Absent),
+            Action::Release,
+        ),
         (
             "asked, refused busy",
             by(Person::GiveUp, asked()),

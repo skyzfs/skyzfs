@@ -5577,3 +5577,54 @@ fn a_begin_is_refused_when_the_give_ups_leave_no_room() {
     assert_eq!(a.record().under_way.len(), 1);
     assert!(matches!(a.begin(), Err(Error::Full)));
 }
+
+/// A stop on a refusal names the code and, where the daemon gave one,
+/// its text, with no space left over from a reader that kept an unknown
+/// code's word and an empty text (Gemini's look at #195's 83d8c34).
+#[test]
+fn a_stop_on_a_refusal_names_its_code_and_text() {
+    use skyzfs_control::{Code, CutsReply};
+    let here = |answer: Reply| DaemonSeen::Here {
+        cuts: CutsReply {
+            attachment: [1; 16],
+            state: None,
+            count: 0,
+            newest: None,
+            rewound: 0,
+        },
+        answer,
+    };
+    let cases = [
+        (
+            Code::Unrecognized,
+            here(Reply::Refused(Code::Unrecognized, "quota ".into())),
+            "the daemon refused it: unrecognized (quota)",
+        ),
+        (
+            Code::Unrecognized,
+            here(Reply::Refused(
+                Code::Unrecognized,
+                "quota over the bound".into(),
+            )),
+            "the daemon refused it: unrecognized (quota over the bound)",
+        ),
+        (
+            Code::Range,
+            here(Reply::Refused(Code::Range, String::new())),
+            "the daemon refused it: range",
+        ),
+        (
+            Code::Disk,
+            here(Reply::Refused(Code::Range, "not this one".into())),
+            "the daemon refused it: disk",
+        ),
+        (
+            Code::Other,
+            DaemonSeen::Away,
+            "the daemon refused it: other",
+        ),
+    ];
+    for (code, seen, want) in cases {
+        assert_eq!(refused_why(code, &seen), want, "{code:?} {seen:?}");
+    }
+}

@@ -83,10 +83,11 @@
 //!   what a `done`, `accepted` or any other answer means.
 //!
 //! An older reader still reads an unknown code with care: the agent
-//! takes it as the daemon's silence (`crates/skyzfs-agent`, `ends`). The
-//! word `unrecognized` is reserved on the wire: a refusal that names it
-//! reads as [`Code::Unrecognized`] with the text after it, and no
-//! version gives it a meaning.
+//! takes it as the daemon's silence, at the age bound and in a person's
+//! give-up alike (`crates/skyzfs-agent`, `plan::ends` and
+//! `plan::given_up`). The word `unrecognized` is reserved on the wire:
+//! a refusal that names it reads as [`Code::Unrecognized`] with the
+//! text after it, and no version gives it a meaning.
 //!
 //! | Request | Answers |
 //! |---|---|
@@ -475,7 +476,8 @@ pub struct VolumeReply {
     pub size: u64,
     /// Its block size in bytes, B.
     pub block: u32,
-    /// Whether the daemon has an uploader, U.
+    /// Whether the channel answers `publish`, U: `false` where it refuses
+    /// it `no-upload`, though an uploader may then still run.
     pub uploads: bool,
     /// The commit the volume was made from, X; `None` where it began
     /// empty.
