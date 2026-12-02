@@ -107,7 +107,26 @@ class Judge(unittest.TestCase):
         # under it. A rule that skipped it would read SAME.
         v, code, rows = run(probe(0.8), probe(10.4), probe(0.9))
         self.assertEqual(v['ctl_half_delay'], 'CAUGHT')
-        self.assertIn('small-reuse', dict((n, x) for n, _, x in rows)['ctl_half_delay'])
+        self.assertIn('(under 10 ms: small 0, small-reuse 4, large 0)',
+                      dict((n, x) for n, _, x in rows)['ctl_half_delay'])
+
+    def test_the_connecting_get_is_not_in_the_ceiling(self):
+        # The kept series' first GET opens the connection and pays the
+        # delay twice; the ceiling reads the others.
+        d = waits(10.4)
+        d['small-reuse'] = [25.0, 14.5, 14.5, 25.0]
+        v, code, rows = run(probe(0.8), probe(d), probe(0.9))
+        self.assertEqual((v['pin_delay_not_doubled'], code), ('PASS', 0))
+        self.assertIn('median 14.50 ms', dict((n, x) for n, _, x in rows)['pin_delay_not_doubled'])
+
+    def test_a_half_phase_with_no_delay_is_the_rigs_error(self):
+        for kept, want in ((0.8, 'DOES NOT HOLD'), (4.9, 'DOES NOT HOLD'), (5.0, 'HOLDS')):
+            with self.subTest(kept=kept):
+                half = {'small': [10.5] * N, 'small-reuse': [10.5] + [kept] * (N - 1), 'large': [10.8] * N}
+                v, code, _ = run(probe(0.8), probe(10.4), probe(0.9), half=probe(half))
+                self.assertEqual((v['premise_half_delayed'], code), (want, 2 if want != 'HOLDS' else 0))
+        v, code, _ = run(probe(0.8), probe(10.4), probe(0.9), half=probe(0.8))
+        self.assertEqual((v['premise_half_delayed'], code), ('DOES NOT HOLD', 2))
 
     def test_a_control_not_caught_is_exit_1(self):
         v, code, _ = run(probe(0.8), probe(10.4), probe(0.9), half=probe(10.1))
@@ -129,6 +148,13 @@ class Judge(unittest.TestCase):
             with self.subTest(connects=connects):
                 # 0: no connection at all; 1 on every GET: N connections.
                 v, code, _ = run(probe(0.8), probe(10.4, reuse_connects=connects), probe(0.9))
+                self.assertEqual((code, v['premise_reuse']), (2, 'DOES NOT HOLD'))
+        for phase in ('before', 'half', 'after'):
+            with self.subTest(phase=phase):
+                texts = {'before': probe(0.8), 'half': probe(HALF), 'delayed': probe(10.4), 'after': probe(0.9)}
+                w = {'before': 0.8, 'half': HALF, 'after': 0.9}[phase]
+                texts[phase] = probe(w, reuse_connects=1)
+                v, code, _ = run(texts['before'], texts['delayed'], texts['after'], half=texts['half'])
                 self.assertEqual((code, v['premise_reuse']), (2, 'DOES NOT HOLD'))
 
     def test_parse_refuses_what_is_not_a_probe_line(self):
@@ -168,11 +194,29 @@ class Main(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             paths = self.files(d)
             files = [x for ph in sdc.PHASES for x in (f'--{ph}', paths[ph])]
+            summ = os.path.join(d, 'summary.md')
             for bad, why in ((['--delay-ms', '1', '--count', str(N)], 'at least 2 ms'),
-                             (['--delay-ms', '10', '--count', '0'], 'count must be at least 1')):
+                             (['--delay-ms', '10', '--count', '2'], 'count must be at least 3')):
                 with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()) as err:
-                    self.assertEqual(sdc.main(bad + files), 2)
+                    self.assertEqual(sdc.main(bad + files + ['--summary', summ]), 2)
                 self.assertIn(why, err.getvalue())
+                with open(summ) as f:
+                    text = f.read()
+                self.assertIn('**Exit 2**: nothing judged: ', text)
+                self.assertIn(why, text)
+                os.remove(summ)
+
+    def test_a_file_that_cannot_be_read_is_in_the_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = self.files(d)
+            paths['half'] = os.path.join(d, 'missing')
+            summ = os.path.join(d, 'summary.md')
+            args = ['--delay-ms', '10', '--count', str(N), '--summary', summ] + \
+                [x for ph in sdc.PHASES for x in (f'--{ph}', paths[ph])]
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(sdc.main(args), 2)
+            with open(summ) as f:
+                self.assertIn('**Exit 2**: nothing judged', f.read())
 
 
 if __name__ == '__main__':

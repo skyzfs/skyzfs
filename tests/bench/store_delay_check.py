@@ -16,25 +16,31 @@ byte of the answer. The phases are MinIO with no delay, with MS // 2
 Lines (one per line on stdout, then the summary's table):
 - pin_every_get_waits (delayed): every GET of MinIO, on a new connection
   and on a kept one, small and large, waited at least MS.
-- pin_delay_not_doubled (delayed): the kept connection's median wait is
-  under 1.5 x MS: the delay is applied once and not twice or more. A new
-  connection is not held to it: docker's port proxy opens its own
-  connection to MinIO, which pays the delay too (about 2 x MS).
+- pin_delay_not_doubled (delayed): the kept connection's median wait,
+  without the GET that opened it, is under 1.5 x MS: the delay is
+  applied once and not twice or more. A new connection is not held to
+  it: docker's port proxy opens its own connection to MinIO, which pays
+  the delay too (about 2 x MS), and so does the kept series' first GET.
 - pin_host_not_delayed (delayed): the host's server, not MinIO, waited
   under MS/2 at the median: the delay is MinIO's alone.
 - pin_removed (after): MinIO's median wait is under MS/2 once the delay
   is taken off.
 - ctl_half_delay (half): the first pin's rule applied to MinIO at MS // 2
   must fail (CAUGHT): it shows that the rule measures the delay's size
-  and not only that there is one, and that it looks at the kept
-  connection (on a new connection MS // 2 is paid twice, about MS).
+  and not only that there is one. Its words count the GETs under MS of
+  each kind: on a new connection MS // 2 is paid twice, about MS, so it
+  is the kept connection that is under MS.
 - premise_*: what the run needs to say anything; any that does not
   hold is the rig's own error (exit 2): every transfer answered 200
   with its size, COUNT transfers of each kind in each phase, each kept
-  series opened exactly one connection, and MinIO with no delay faster
-  than MS/2 at the median. That last one also shows that the first
-  pin's rule rejects a store with no delay: under MS/2 at the median,
-  some GET waited under MS.
+  series opened exactly one connection, MinIO with no delay faster than
+  MS/2 at the median, and the half phase delayed: its kept connection's
+  median (without the GET that opened it) at least MS // 2, so the
+  control ran against a delay and not against none. The store being
+  fast with no delay also shows that the first pin's rule rejects a
+  store with no delay: under MS/2 at the median, some GET waited under
+  MS. COUNT must be at least 3, so that a kept series has GETs besides
+  the one that opened it.
 - obs_*: medians and the most of each kind in each phase, and the large
   GET's MiB/s; measurements, not judged.
 
@@ -110,6 +116,13 @@ def median(kinds, which):
     return statistics.median(ws) if ws else None
 
 
+def kept_median(kinds):
+    """The kept series' median wait without the GET that opened the
+    connection (it pays the connect: about 2 x the delay)."""
+    ws = [t['wait_ms'] for t in kinds['small-reuse'] if t['connects'] == 0]
+    return statistics.median(ws) if ws else None
+
+
 def judge(phases, ms, n):
     """phases {'before', 'half', 'delayed', 'after'} -> (rows, exit code);
     a row is (name, value, words)."""
@@ -118,9 +131,13 @@ def judge(phases, ms, n):
     slow = base is None or base >= ms / 2
     rows.append(('premise_store_fast', 'DOES NOT HOLD' if slow else 'HOLDS',
                  'no GET of MinIO' if base is None else f'median {base:.2f} ms with no delay, against {ms / 2:g}'))
+    half = kept_median(phases['half'])
+    rows.append(('premise_half_delayed', 'HOLDS' if half is not None and half >= ms // 2 else 'DOES NOT HOLD',
+                 'no kept GET' if half is None else
+                 f'kept connection median {half:.2f} ms at {ms // 2} ms, against {ms // 2}'))
     ok, words = every_get_waits(phases['delayed'], ms)
     rows.append(('pin_every_get_waits', 'PASS' if ok else 'FAIL', words))
-    kept = median(phases['delayed'], ('small-reuse',))
+    kept = kept_median(phases['delayed'])
     rows.append(('pin_delay_not_doubled', 'PASS' if kept is not None and kept < 1.5 * ms else 'FAIL',
                  'no kept GET' if kept is None else f'kept connection median {kept:.2f} ms, against {1.5 * ms:g}'))
     host = median(phases['delayed'], ('host',))
@@ -130,7 +147,8 @@ def judge(phases, ms, n):
     rows.append(('pin_removed', 'PASS' if after is not None and after < ms / 2 else 'FAIL',
                  'no GET of MinIO' if after is None else f'median {after:.2f} ms, against {ms / 2:g}'))
     ctl, words = every_get_waits(phases['half'], ms)
-    rows.append(('ctl_half_delay', 'SAME' if ctl else 'CAUGHT', f'at {ms // 2} ms: {words}'))
+    under = ', '.join(f'{k} {sum(t["wait_ms"] < ms for t in phases["half"][k])}' for k in STORE)
+    rows.append(('ctl_half_delay', 'SAME' if ctl else 'CAUGHT', f'at {ms // 2} ms: {words} (under {ms} ms: {under})'))
     for ph in PHASES:
         for k in KINDS:
             ws = [t['wait_ms'] for t in phases[ph][k]]
@@ -157,28 +175,34 @@ def table(rows, ms, code):
     return '\n'.join(out) + '\n'
 
 
+def refuse(summary, ms, why):
+    """The rig's own error before any judging: stderr, the summary, 2."""
+    print(f'store_delay_check: {why}', file=sys.stderr)
+    if summary:
+        with open(summary, 'a', encoding='utf-8') as f:
+            f.write(f'### MinIO at {ms} ms (N1)\n\n**Exit 2**: nothing judged: {why}.\n')
+    return 2
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--delay-ms', type=int, required=True)
-    ap.add_argument('--count', type=int, required=True, help='N given to minio.sh probe')
+    ap.add_argument('--count', type=int, required=True, help='N given to minio.sh probe, at least 3')
     for ph in PHASES:
         ap.add_argument(f'--{ph}', required=True)
     ap.add_argument('--summary', default='')
     a = ap.parse_args(argv)
     if a.delay_ms < 2:
-        print('the delay must be at least 2 ms (the control runs at half of it)', file=sys.stderr)
-        return 2
-    if a.count < 1:
-        print('the count must be at least 1', file=sys.stderr)
-        return 2
+        return refuse(a.summary, a.delay_ms, 'the delay must be at least 2 ms (the control runs at half of it)')
+    if a.count < 3:
+        return refuse(a.summary, a.delay_ms, 'the count must be at least 3 (a kept series needs GETs besides the one that opens it)')
     try:
         phases = {}
         for ph in PHASES:
             with open(getattr(a, ph), encoding='utf-8') as f:
                 phases[ph] = parse(f.read())
     except (OSError, ValueError) as e:
-        print(f'store_delay_check: {e}', file=sys.stderr)
-        return 2
+        return refuse(a.summary, a.delay_ms, str(e))
     rows, code = judge(phases, a.delay_ms, a.count)
     for n, v, w in rows:
         print(f'{n} {v}  ({w})')

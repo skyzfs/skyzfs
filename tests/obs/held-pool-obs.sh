@@ -151,25 +151,26 @@ hold_trace_off() {
 # its rwbs) whose sectors cover the held one, and the first completion
 # of the same kind and sectors after it. Prints "ISSUE COMPLETE SECTORS" in
 # seconds from T0 (the trace's clock, mono), `-` for one not seen.
-hold_times() { # trace sector R|W t0
+hold_times() { # trace sector R|W t0 -> "ISSUE COMPLETE SECTORS REQUESTS" (REQUESTS: issues in the trace)
     python3 -I - "$@" <<'PY'
 import re, sys
 path, sector, op, t0 = sys.argv[1], int(sys.argv[2]), sys.argv[3], float(sys.argv[4])
 pat = re.compile(r'\s(\d+\.\d+): (block_rq_issue|block_rq_complete): \d+,\d+ (\S+) .*?\(\S*\) (\d+) \+ (\d+)')
 issue = done = None
+issues = 0
 for line in open(path, errors='replace'):
     m = pat.search(line)
     if not m:
         continue
     ts, ev, rwbs, start, n = float(m.group(1)), m.group(2), m.group(3), int(m.group(4)), int(m.group(5))
+    issues += ev == 'block_rq_issue'
     if issue is None:
         if ev == 'block_rq_issue' and op in rwbs and start <= sector < start + n:
             issue = (ts, start, n)
-    elif ev == 'block_rq_complete' and op in rwbs and (start, n) == issue[1:]:
+    elif done is None and ev == 'block_rq_complete' and op in rwbs and (start, n) == issue[1:]:
         done = ts
-        break
 fmt = lambda t: '-' if t is None else f'{t - t0:.1f}'
-print(fmt(issue and issue[0]), fmt(done), f'{issue[1]}+{issue[2]}' if issue else '-')
+print(fmt(issue and issue[0]), fmt(done), f'{issue[1]}+{issue[2]}' if issue else '-', issues)
 PY
 }
 pool_state() { cat "/proc/spl/kstat/zfs/$1/state" 2>/dev/null || echo unknown; }
@@ -300,7 +301,7 @@ ub_txg() { sed -n 's/^[[:space:]]*txg = \([0-9]*\).*/\1/p' "$OUT/$1-zdb-u.txt" |
 # course hold-argument: serve with the hold, import, run the load and
 # the application, sample, and record.
 course() {
-    local name=$1 hold=$2 t0 t_imp i h reader rc st writer_pid mark app_rc app_ms sector op m0 is=- ds=- rq=- why
+    local name=$1 hold=$2 t0 t_imp i h reader rc st writer_pid mark app_rc app_ms sector op m0 is=- ds=- rq=- nreq=0 why ran=0
     mark=$(klog_mark)
     sector=$(( ${hold##*:} / 512 ))
     op=$( [ "$name" = read ] && echo R || echo W )
@@ -332,7 +333,7 @@ course() {
     printf 't_s\tstate\theld\tin_flight\tevents\ttxg\twrites_done\twrite_errors\n' > "$OUT/$name-timeline.tsv"
     t0=$(now_ms); m0=$(mono_s)
     for i in $(seq 1 $(( (HOLD_S + 600) / SAMPLE_S ))); do
-        read -r is ds rq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0") || { is=-; ds=-; rq=-; }
+        read -r is ds rq nreq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0") || { is=-; ds=-; rq=-; nreq=0; }
         h=$(in_flight_now "$VOL"); st=$(pool_state "$POOL")
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' $(( ($(now_ms) - t0) / 1000 )) "$st" \
             "$( [ "$is" != - ] && [ "$ds" = - ] && echo 1 || echo 0)" "${h:-none}" "$(events_count)" \
@@ -346,13 +347,18 @@ course() {
     # The last word on the hold, from the whole trace, once the trace
     # is off and what was still buffered is in the file.
     hold_trace_off
-    read -r is ds rq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0") || { is=-; ds=-; rq=-; }
-    if [ "$is" = - ]; then
-        rec "${name}_held" "never issued to the device in 300 s, by the block trace"
+    read -r is ds rq nreq < <(hold_times "$OUT/$name-ftrace.txt" "$sector" "$op" "$m0") || { is=-; ds=-; rq=-; nreq=0; }
+    if [ "${nreq:-0}" = 0 ]; then
+        # A trace with no request in its window says nothing about the
+        # hold: the course's own error, and the course does not count.
+        rec "${name}_held" "the block trace saw no request in its window: the course's own error, not counted as run"
+        ran=3
+    elif [ "$is" = - ]; then
+        rec "${name}_held" "never issued to the device in 300 s, by the block trace ($nreq requests traced)"
     elif [ "$ds" = - ]; then
-        rec "${name}_held" "issued at $is s after the import (sectors $rq), not completed by the end of the sampling, by the block trace"
+        rec "${name}_held" "issued at $is s after the sampling began (sectors $rq), not completed by its end, by the block trace ($nreq requests traced)"
     else
-        rec "${name}_held" "issued at $is s and completed at $ds s after the import (sectors $rq): $(python3 -I -c "print(f'{$ds - $is:.1f}')") s, by the block trace"
+        rec "${name}_held" "issued at $is s and completed at $ds s after the sampling began (sectors $rq): $(python3 -I -c "print(f'{$ds - $is:.1f}')") s, by the block trace ($nreq requests traced)"
     fi
     if [ -n "$reader" ]; then
         job_end "$reader" 120 || rec "${name}_app" "the reader had not ended 120 s after the sampling"
@@ -375,6 +381,7 @@ course() {
     lim 120 zpool export "$POOL" > /dev/null 2>&1 || rec "${name}_export" "export failed or did not answer"
     unserve "$VOL"
     losetup -d "$SLOG" 2>/dev/null; SLOG=""; POOL=""
+    return "$ran"
 }
 
 # A course that ended early: its pool exported if it can be, its
@@ -394,14 +401,16 @@ for c in $COURSES; do
     if [ "$c" = read ]; then
         off=$(read_offset read 2>&1) || { rec read_course "not run: $off"; finish; continue; }
         rec read_target "object $OBJ of $POOL/data, first L0 block's byte $off on the device"
-        if course read "$HOLD_S:read:$off"; then RAN=$((RAN + 1)); else rec read_course "ended early"; finish; fi
+        course read "$HOLD_S:read:$off"; rc=$?
+        case $rc in 0) RAN=$((RAN + 1)) ;; 3) ;; *) rec read_course "ended early"; finish ;; esac
     else
         txg=$(ub_txg write)
         [ -n "$txg" ] || { rec write_course "not run: zdb -u named no txg"; finish; continue; }
         slot=$(( (txg + AHEAD) % UB_SLOTS ))
         off=$(( UB_RING + slot * UB_SLOT ))
         rec write_target "uberblock slot $slot of label 0 (byte $off), the slot of group $((txg + AHEAD)); the export's group was $txg"
-        if course write "$HOLD_S:write:$off"; then RAN=$((RAN + 1)); else rec write_course "ended early"; finish; fi
+        course write "$HOLD_S:write:$off"; rc=$?
+        case $rc in 0) RAN=$((RAN + 1)) ;; 3) ;; *) rec write_course "ended early"; finish ;; esac
     fi
 done
 rec courses_run "$RAN of $(echo "$COURSES" | wc -w)"

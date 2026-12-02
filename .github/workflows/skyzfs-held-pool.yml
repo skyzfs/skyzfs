@@ -3,7 +3,9 @@ name: skyzfs-held-pool
 # What a pool does when one request on its device is held for a long
 # time (M3, design §5.1 and §9: the `cache` policy waits for object
 # storage, ten minutes or more). Observations only: the job is green
-# unless the script could not set up. All the logic is
+# when at least one course ran, and red when none did or the machine
+# could not be set up (a course whose block trace saw nothing does not
+# count). All the logic is
 # tests/obs/held-pool-obs.sh: a read of a file's block held (a miss
 # of the local store), and an uberblock write held (the group's sync
 # waits, where zfs_deadman_synctime_ms applies), each HOLD_S seconds on

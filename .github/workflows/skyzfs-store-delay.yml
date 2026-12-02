@@ -74,7 +74,7 @@ jobs:
       - name: MinIO
         run: |
           if ! [[ $DELAY_MS =~ ^[1-9][0-9]{0,2}$ ]] || [ "$DELAY_MS" -lt 2 ]; then echo "::error::delay_ms is 2 to 999: '$DELAY_MS'"; exit 64; fi
-          [[ $GETS =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::gets is 1 to 9999: '$GETS'"; exit 64; }
+          if ! [[ $GETS =~ ^[1-9][0-9]{0,3}$ ]] || [ "$GETS" -lt 3 ]; then echo "::error::gets is 3 to 9999: '$GETS'"; exit 64; fi
           mkdir -p "$OUT"
           bash tests/bench/minio.sh up "$RUNNER_TEMP/minio-data" probe || {
             echo "**Exit 2**: MinIO did not come up (the rig's own error)." >> "$GITHUB_STEP_SUMMARY"; exit 2; }
