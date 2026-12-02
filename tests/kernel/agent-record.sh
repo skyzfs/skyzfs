@@ -30,6 +30,7 @@
 #   with its status: a record that does not read (exit 6) is a verdict;
 # - first.{out,err,rc} (sweep): the publish that marks the directory;
 # - both-kill.tsv (both): the daemon's status after the rig's SIGKILL;
+# - hold.tsv (notsent): the stand at `ask before` (hold_write.c);
 # - snaprow.txt: node B's `snap-row` of T after the settle;
 # - snapshots-after.txt: the pool's snapshots after the last run (a take
 #   that the next start destroyed must be gone: pin_ID_moved);
@@ -158,8 +159,8 @@
 # - afail (jobs f and fz): a volume that fails while `run` serves
 #   it (M2.7c), cases U and W; below, at rec_afail.
 # - aretain (job rt): retention (M2.7b-2), cases K, S, X-retire,
-#   X-retain, X-destroy, B, Z, A-old, A-nothing and A-members; below, at
-#   rec_aretain.
+#   X-retain, X-destroy, B, Z, A-old, A-nothing, A-members and O; below,
+#   at rec_aretain.
 #
 # A stall (eight asks with no cut counted, then given up) is left to the
 # agent's fakes: on a real daemon a stall needs a cut that is not
@@ -183,6 +184,11 @@ AGENT_HOOKS="carry-put:1 carry-swap:1 manifest:1 publish:1"
 AGENT_BOTH="ask:after:1 asked:after:1 done:before:1"
 AGENT_RARE="restart assist destroy tooold sweep"
 HOLD_TAG=skyzfs-publish
+# notsent's stand at `ask before` (hold_write.c): past the agent's slack
+# of 10 s (plan::ASKING_SLACK), with room for the time read before it.
+NOTSENT_HOLD_S=12
+# The environment of acmd's agent: empty but for notsent.
+ACMD_ENV=()
 CDIR=""; ADIR=""; SERVE_K=1; SCEN=""; KILL=""
 [[ $AGENT_SHARD =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] \
     || { echo "CUT_AGENT_SHARD is K/N with 1 <= K <= N, not $AGENT_SHARD" >&2; exit 64; }
@@ -218,8 +224,8 @@ vrun() { printf '%s/v-%x-%x' "$RUN" "$(stat -c %d "$VOL")" "$(stat -c %i "$VOL")
 acmd() {
     local label=$1 cmd=$2 rc=0
     shift 2
-    timeout 900 "$AGENT" "$cmd" --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$ADIR" "$@" \
-        > "$CDIR/$label.out" 2> "$CDIR/$label.err" || rc=$?
+    timeout 900 env "${ACMD_ENV[@]}" "$AGENT" "$cmd" --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" \
+        --dir "$ADIR" "$@" > "$CDIR/$label.out" 2> "$CDIR/$label.err" || rc=$?
     echo "$rc" > "$CDIR/$label.rc"
 }
 # LABEL CMD [OPTION...]: acmd in the background (AGENT_PID), with no
@@ -573,6 +579,23 @@ scen_unmarked() {
     zfs holds -H "$POOL@skz-stray-$id" > "$CDIR/stray-holds.txt"
     # The rig's own hold: let go, so that the retry can publish.
     z 60 zfs release "$HOLD_TAG" "$POOL@skz-stray-$id"
+}
+# The agent stands NOTSENT_HOLD_S at `ask before`, its point between
+# reading its record's time and checking the slack before the send
+# (engine.rs `ask`): hold_write.so, preloaded, sleeps in the write of
+# that trace line, once. Past the slack the request is not sent, the
+# agent tells `not-sent MS` (#189), and a later round asks anew and
+# publishes. hold.tsv: the hold, on the trace's clock.
+scen_notsent() {
+    local so=$WORK/hold_write.so
+    shift
+    if [ ! -e "$so" ] && ! cc -shared -fPIC -O2 -o "$so" "$HERE/hold_write.c" -ldl > "$CDIR/hold-build.log" 2>&1; then
+        case_error "building hold_write.so failed: $(tail -n 2 "$CDIR/hold-build.log")"
+        return 0
+    fi
+    ACMD_ENV=(LD_PRELOAD="$so" SKZ_HOLD_MATCH=$'\task\tbefore\t' SKZ_HOLD_S="$NOTSENT_HOLD_S" SKZ_HOLD_LOG="$CDIR/hold.tsv")
+    acmd publish publish --limit-s 600 "$@"
+    ACMD_ENV=()
 }
 scen_dhook() {
     local hook=$1 killed=$SERVE_K
@@ -1053,6 +1076,7 @@ rec_arare() {
     done
     acase gone gone holding:before:1
     acase unmarked unmarked
+    acase notsent notsent
     agent_end
 }
 rec_arun() {
@@ -1409,7 +1433,10 @@ rec_afail() {
 # - Z (storedown, #182): `run --keep 60`, four rounds; the store frozen
 #   (freeze; marks freeze-Z and thaw-Z), run2 `--keep 1`, three rounds,
 #   with three names marked and every retire refused, signalled after
-#   its third round line (rounds_then_term); the store thawed, then run
+#   its third round line (rounds_then_term), its points in
+#   run2.trace.tsv (--trace-points: a round begins with the publish it
+#   begins, so the first point naming a round's begun= is where the
+#   round began, on the request log's clock); the store thawed, then run
 #   `--keep 1`, three rounds.
 # - A-old (aold): the store frozen; `run --age-max-s 8
 #   --abandoned-keep-s 5`: the store thaws after round 1, round 1's
@@ -1566,7 +1593,7 @@ ret_storedown() {
     abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
     run_rounds_then_term publish 4
     freeze
-    abg run2 run --every-s "$RUN_EVERY" --keep 1
+    abg run2 run --every-s "$RUN_EVERY" --keep 1 --trace-points "$CDIR/run2.trace.tsv"
     rounds_then_term run2 3
     thaw
     abg run run --every-s "$RUN_EVERY" --keep 1
@@ -1636,8 +1663,16 @@ ret_forget() {
         case_error "the first run published fewer than two names: $(tail -n 2 "$CDIR/publish.err")"
         return 0
     fi
-    nodeb move-snap --snapshot "$t1" --to "snap/$t2" > "$CDIR/moved.txt" 2> "$CDIR/moved.err" \
-        || rig_error "node B move-snap $t1 to snap/$t2 failed: $(tail -n 2 "$CDIR/moved.err")"
+    # Exit 3: snap/t1 or snap/t2 absent, which the agent printed as
+    # published: the daemon's finding, not the rig's.
+    local rc=0
+    nodeb move-snap --snapshot "$t1" --to "snap/$t2" > "$CDIR/moved.txt" 2> "$CDIR/moved.err" || rc=$?
+    case $rc in
+        0) ;;
+        3)  verdict moved "node B found no $(cut -f3 "$CDIR/moved.txt" 2>/dev/null) after the agent printed snap/$t1 and snap/$t2"
+            return 0 ;;
+        *) rig_error "node B move-snap $t1 to snap/$t2 failed: $(tail -n 2 "$CDIR/moved.err")" ;;
+    esac
     snaprow "$t1" row-moved.txt || true
     abg run2 run --every-s "$RUN_EVERY" --keep 1
     run_rounds_then_term run2 3

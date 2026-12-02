@@ -69,7 +69,10 @@ in DIR/cases.tsv. For each case:
   manifests directory is empty, and `skyzfs:assist` is set locally on
   the pool's root only.
 - Case-specific: unmarked, the publish refused (exit 6) and released
-  nothing; sweep, the publish that marks the directory ended 0
+  nothing; notsent, the agent stood past the slack at `ask before`
+  (premise_ID_held, the rig's: hold.tsv and the trace) and that request
+  was not sent, was told once as `not-sent MS` with MS past the slack,
+  and T was asked anew (pin_ID_not_sent, #189); sweep, the publish that marks the directory ended 0
   (pin_ID_first_publish) and the stray hold released by the case's
   publish; both, the daemon ended by the rig's SIGKILL (137) and not
   before it (pin_ID_daemon_killed, both-kill.tsv). The
@@ -213,6 +216,7 @@ FIRST_RC = {
     'destroy': '3',
     'tooold': '3',
     'sweep': '0',
+    'notsent': '0',
     'dhook': '0',
     'late': '0',
     'run': '0',
@@ -233,6 +237,7 @@ EXPECTED = {
     'sweep': 'published',
     'gone': 'abandoned destroyed',
     'unmarked': 'absent',
+    'notsent': 'published',
     'dhook': 'published',
     'late': 'published',
     'both': 'published',
@@ -557,6 +562,81 @@ def first_carrier(cuts, ask):
     _, g, c = ask
     ok = sorted((n, gr) for n, gr, itself, _, _ in cuts if n > c and gr >= g and itself)
     return ok[0] if ok else None
+
+
+ASKING_SLACK_MS = 10_000                 # crates/skyzfs-agent/src/plan.rs ASKING_SLACK
+NOT_SENT = re.compile(r'^skyzfs-agent: report (\S+) not-sent (\d+): ', re.M)
+
+
+def not_sent(t, perr, trace, hold):
+    """notsent's case -> (what its premise lacks, what its pin finds).
+
+    The premise, the rig's: hold.tsv has one stand of at least the slack,
+    and in the trace the line after T's first `ask before` came at least
+    the slack later (hold_write.c sleeps in the write of that line). The
+    pin, the agent's: no `ask after` between T's first `ask before` and
+    its second (that request was not sent, and T was asked anew), and
+    one `not-sent MS` told, for T, with MS past the slack and within what
+    the engine can have measured: `took` runs from before the `asking`
+    commit to after the `ask before` point, so MS is at least the stand
+    (whole ms) and at most the time from the `asking before` line that
+    precedes T's first `ask before` to the line after it (rounded up, and
+    1 ms more for the engine's own rounding). A
+    trace with no `ask before` of T leaves the premise unmet. The caller
+    judges the pin only where the premise holds: a shim that never stood
+    leaves a correct agent sending at once and telling nothing."""
+    lack, bad = [], []
+    stand = None
+    stands = [ln.split('\t') for ln in hold.splitlines() if ln]
+    if len(stands) != 1 or len(stands[0]) != 4 or not all(x.isdigit() for x in stands[0][1:]):
+        lack.append(f'hold.tsv has not one stand: {flat(hold)[:200]!r}')
+    elif int(stands[0][2]) - int(stands[0][1]) <= ASKING_SLACK_MS * 1_000_000:
+        lack.append(f'the stand lasted {(int(stands[0][2]) - int(stands[0][1])) // 1_000_000} ms, '
+                    f'not past the slack of {ASKING_SLACK_MS} ms')
+    else:
+        stand = (int(stands[0][2]) - int(stands[0][1])) // 1_000_000
+    asks = [k for k, (_, e, s, n) in enumerate(trace) if (e, s, n) == ('ask', 'before', t)]
+    if not asks:
+        lack.append(f'the trace has no `ask before` of {t or "T"}')
+        return lack, bad
+    first = asks[0]
+    if first + 1 >= len(trace):
+        lack.append('the trace ends at the first `ask before`')
+    elif trace[first + 1][0] - trace[first][0] <= ASKING_SLACK_MS * 1_000_000:
+        lack.append(f'the agent went on {(trace[first + 1][0] - trace[first][0]) // 1_000_000} ms after the first '
+                    '`ask before`, within the slack: it did not stand there')
+    if len(asks) < 2:
+        bad.append(f'{t} was not asked anew after the request not sent')
+    sent = [k for k, (_, e, s, n) in enumerate(trace) if (e, s, n) == ('ask', 'after', t)]
+    early = [k for k in sent if first < k < (asks[1] if len(asks) > 1 else len(trace))]
+    if early:
+        bad.append(f'the first request was sent: `ask after` at trace line {early[0] + 1}, before {t} was asked anew')
+    told = NOT_SENT.findall(perr)
+    if len(told) != 1:
+        bad.append(f'{len(told)} `not-sent` reports, not 1')
+    commit = [k for k in range(first) if trace[k][1:] == ('asking', 'before', t)]
+    # The engine's `took` is a difference of floored ms (mono_ms) and
+    # begins at `sent_mono`, read just before the `asking` line's time:
+    # it can exceed the lines' gap rounded up by 1 ms (the nit on G1 of
+    # #193's next look), so the bound allows that ms.
+    most = (-(-(trace[first + 1][0] - trace[commit[-1]][0]) // 1_000_000) + 1
+            if commit and first + 1 < len(trace) else None)
+    unbounded = (None if most is not None else
+                 'the trace ends at its first `ask before`' if commit else
+                 f'the trace has no `asking before` of {t} before its first `ask before`')
+    for name, ms in told:
+        if name != t:
+            bad.append(f'`not-sent` told for {name}, not {t}')
+        if int(ms) <= ASKING_SLACK_MS:
+            bad.append(f'`not-sent {ms}`: within the slack of {ASKING_SLACK_MS} ms')
+        if stand is not None and int(ms) < stand:
+            bad.append(f'`not-sent {ms}`: shorter than the stand of {stand} ms')
+        if most is not None and int(ms) > most:
+            bad.append(f'`not-sent {ms}`: longer than the {most} ms from `asking before` to the line '
+                       'after the first `ask before`')
+        if most is None:
+            bad.append(f'`not-sent {ms}`: {unbounded}, so the time cannot be bounded')
+    return lack, bad
 
 
 def late_premise(stopped, t, trace, continued):
@@ -1105,6 +1185,13 @@ def main():
                              and text_of(os.path.join(cd, 'record-before.rc')).strip() == '0'
                              else ['the refused run wrote a record']),
                           'server', 'a fresh directory with a hold of the tag: exit 6, nothing released, no record written')
+                if scen == 'notsent':
+                    lack, bad = not_sent(t, perr, trace, text_of(os.path.join(cd, 'hold.tsv'), need=False))
+                    if premise(f'premise_{cid}_held', lack, 'the agent stood at its first `ask before` past the '
+                               f'slack of {ASKING_SLACK_MS} ms'):
+                        holds(f'pin_{cid}_not_sent', bad, 'server',
+                              'the request asked past the slack was not sent, was told `not-sent` once, with the '
+                              'time it stood, and was asked anew')
                 if scen == 'sweep':
                     frc = text_of(os.path.join(cd, 'first.rc')).strip()
                     holds(f'pin_{cid}_first_publish', [] if frc == '0' else

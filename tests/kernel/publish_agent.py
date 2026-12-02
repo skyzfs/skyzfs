@@ -82,7 +82,8 @@ Usage:
   publish_agent.py raw   RUN AGENT.tsv LABEL [GREETING_OUT]  (stdin: the bytes to send,
                          as given, but for a first line `skyzfs-control ?`)
   publish_agent.py hangup RUN AGENT.tsv LABEL  (stdin: the request whose
-                         client hangs up)
+                         client hangs up, in a greeting of HELLOS: an offer,
+                         `skyzfs-control ?`, is the rig's error, exit 2)
 
 `--group-plus K` asks with G+K in place of the snapshot's createtxg G
 (the rig's course on the group: no cut below G+K may be published);
@@ -298,6 +299,13 @@ def raw(run, log, label, data, clock=time.monotonic_ns, limit=60, greeting_out=N
 last_greeting = {}
 
 
+def log_line(log, t0, t1, what, code, answer):
+    """One line of AGENT.tsv: the send's clock, the end's, what was
+    sent, 0 answered, 1 refused, 2 the rig's error, and the answer."""
+    with open(log, 'a') as f:
+        f.write(f'{t0}\t{t1}\t{what}\t{code}\t{answer}\n')
+
+
 def raw_once(run, log, label, data, clock, limit, greeting_out):
     """One request of `raw`, as given."""
     path = socket_path(run)
@@ -331,8 +339,7 @@ def raw_once(run, log, label, data, clock, limit, greeting_out):
         elif not got and err is not None:
             print(f'raw {label}: the daemon closed with nothing written: {err}', file=sys.stderr)
     except OSError as e:
-        with open(log, 'a') as f:
-            f.write(f'{t0}\t{clock()}\traw {label}\t2\t{e}\n')
+        log_line(log, t0, clock(), f'raw {label}', 2, e)
         raise RigError(f'the socket {path}: {e}') from None
     finally:
         s.close()
@@ -342,8 +349,7 @@ def raw_once(run, log, label, data, clock, limit, greeting_out):
     if greeting_out is not None:
         with open(greeting_out, 'w') as f:
             f.write(f'{said}\n' if said is not None else '')
-    with open(log, 'a') as f:
-        f.write(f'{t0}\t{clock()}\traw {label}\t{1 if answer.startswith("refused ") else 0}\t{answer}\n')
+    log_line(log, t0, clock(), f'raw {label}', 1 if answer.startswith('refused ') else 0, answer)
     return answer
 
 
@@ -368,6 +374,14 @@ def hangup(run, log, label, data, clock=time.monotonic_ns, limit=10):
     rig's error (RigError)."""
     path = socket_path(run)
     t0 = clock()
+    if data.startswith(OFFER):
+        # `raw` turns an offer into a greeting the daemon speaks by
+        # reading its answer; a hang-up reads nothing back, so it cannot,
+        # and the daemon would refuse the version unanswered and count
+        # the request in nothing: a count missed by the rig, not the server.
+        log_line(log, t0, clock(), f'hangup {label}', 2, 'offer')
+        raise RigError(f'hangup {label}: the request starts with {OFFER!r}, which a hang-up cannot negotiate; '
+                       'send a greeting of HELLOS')
     hold = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     gone = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -378,16 +392,14 @@ def hangup(run, log, label, data, clock=time.monotonic_ns, limit=10):
         gone.connect(path)
         gone.sendall(data)
     except OSError as e:
-        with open(log, 'a') as f:
-            f.write(f'{t0}\t{clock()}\traw {label}\t2\t{e}\n')
+        log_line(log, t0, clock(), f'hangup {label}', 2, e)
         raise RigError(f'the socket {path}: {e}') from None
     finally:
         # The request's client first: the holder's close lets the daemon
         # read the request, whose client must be gone by then.
         gone.close()
         hold.close()
-    with open(log, 'a') as f:
-        f.write(f'{t0}\t{clock()}\traw {label}\t0\thung up\n')
+    log_line(log, t0, clock(), f'hangup {label}', 0, 'hung up')
     return 'hung up'
 
 

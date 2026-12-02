@@ -260,8 +260,9 @@ async fn open(a: &Args) -> Result<(S3, Arc<ObjectRefStore<S3>>), String> {
         std::env::var("AWS_SECRET_ACCESS_KEY").map_err(|_| "AWS_SECRET_ACCESS_KEY is not set")?;
     let store =
         Arc::new(S3Store::new(&a.endpoint, &a.bucket, &key, &secret, "us-east-1", true).await);
-    // No owner: no lease is taken (node B only reads; the stand-in is
-    // the only writer of its volume).
+    // No owner: no lease is taken. What node B writes (move-head,
+    // set-row, move-snap) is guarded by the value it read, not by a
+    // lease, beside the writer that holds it (the stand-in, or skyzfsd).
     let refs = Arc::new(ObjectRefStore::new(Arc::clone(&store)));
     Ok((store, refs))
 }
@@ -961,22 +962,24 @@ enum SnapMove {
 
 async fn move_snap(a: &Args) -> Result<u8, String> {
     let (_, refs) = open(a).await?;
-    Ok(
-        match move_snap_on(&refs, volume_id(&a.volume), &a.snapshot, &a.to).await? {
-            SnapMove::Moved(from, to) => {
-                println!("snap\tmoved\t{}\t{}\t{}", a.snapshot, hex(&from), hex(&to));
-                0
-            }
-            SnapMove::Absent(name) => {
-                println!("snap\tnone\t{name}");
-                3
-            }
-            SnapMove::Raced => {
-                println!("snap\traced");
-                6
-            }
-        },
-    )
+    let done = move_snap_on(&refs, volume_id(&a.volume), &a.snapshot, &a.to).await?;
+    let (line, code) = move_snap_said(&a.snapshot, &done);
+    println!("{line}");
+    Ok(code)
+}
+
+/// The line move-snap prints for what it did to `snap/<snapshot>`, and
+/// its exit status: 0 moved (`snap moved T FROM TO`), 3 a ref absent,
+/// 6 raced.
+fn move_snap_said(snapshot: &str, done: &SnapMove) -> (String, u8) {
+    match done {
+        SnapMove::Moved(from, to) => (
+            format!("snap\tmoved\t{snapshot}\t{}\t{}", hex(from), hex(to)),
+            0,
+        ),
+        SnapMove::Absent(name) => (format!("snap\tnone\t{name}"), 3),
+        SnapMove::Raced => ("snap\traced".to_string(), 6),
+    }
 }
 
 /// move-snap on a volume's refs: `snap/<snapshot>` to the commit that
@@ -1835,7 +1838,21 @@ mod tests {
         let t = named(&refs, vol, "snap/t").await.expect("snap/t");
         let head = new_head(&store, vol, 900).await;
         assert_ne!(head, t);
+        // put_small writes no row of the snapshot: one is written here,
+        // so that "as it was" compares a row (G5 of #188's review).
+        let set = refs
+            .transact(
+                vol,
+                vec![RefOp::MetaPut {
+                    key: "skyzfs/snap/t".into(),
+                    value: b"the row of t".to_vec(),
+                }],
+            )
+            .await
+            .expect("transact");
+        assert!(matches!(set, TxnOutcome::Committed));
         let row = refs.meta_get(vol, "skyzfs/snap/t").await.expect("meta_get");
+        assert!(row.is_some(), "no row of snap/t before the move");
         let before = refs.list(vol).await.expect("list");
         let refs = ObjectRefStore::new(store.clone());
         assert_eq!(
@@ -1864,6 +1881,23 @@ mod tests {
         // Moved again to where it is: nothing would move.
         assert!(move_snap_on(&fresh, vol, "t", "head").await.is_err());
         assert_eq!(named(&fresh, vol, "snap/t").await, Some(head));
+    }
+
+    #[test]
+    fn move_snap_says_what_it_did() {
+        let (from, to) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(
+            move_snap_said("t", &SnapMove::Moved(from, to)),
+            (format!("snap\tmoved\tt\t{}\t{}", hex(&from), hex(&to)), 0)
+        );
+        assert_eq!(
+            move_snap_said("t", &SnapMove::Absent("snap/u".into())),
+            ("snap\tnone\tsnap/u".to_string(), 3)
+        );
+        assert_eq!(
+            move_snap_said("t", &SnapMove::Raced),
+            ("snap\traced".to_string(), 6)
+        );
     }
 
     #[tokio::test]

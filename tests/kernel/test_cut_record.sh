@@ -703,13 +703,28 @@ is "praw: no greeting file, no fourth argument" "$(praw_args cuts 'x\n')" "args:
 is "praw: the greeting file is the fourth argument" "$(praw_args version 'x\n' /g/greeting.txt)" \
     "args: /h/publish_agent.py raw /r RDIR/agent.tsv version /g/greeting.txt"
 is "pchannel learns the greeting from version, before the others" \
-    "$(sed -n '/^rec_pchannel() {$/,/^}$/p' "$SCRIPT" | grep -E '^    (praw|PCHANNEL_HELLO=|ppeer)' | sed 's/ *$//')" \
+    "$(sed -n '/^rec_pchannel() {$/,/^}$/p' "$SCRIPT" | grep -E '^    (praw|phangup|PCHANNEL_HELLO=|ppeer)' | sed 's/ *$//')" \
     "    praw version 'skyzfs-control 9\\ncuts\\n' \"\$RDIR/channel-greeting.txt\"
     PCHANNEL_HELLO=\$(channel_hello \"\$RDIR/channel-greeting.txt\")
     praw malformed \"\$PCHANNEL_HELLO\\ncuts extra=1\\n\"
     praw name \"\$PCHANNEL_HELLO\\nprogress name=a/b\\n\"
+    phangup hungup \"\$PCHANNEL_HELLO\\ncuts\\n\"
     praw cuts \"\$PCHANNEL_HELLO\\ncuts\\n\"
     ppeer"
+phangup_fn=$(sed -n '/^phangup() {$/,/^}$/p' "$SCRIPT")
+# shellcheck disable=SC2034,SC2317,SC2329  # the stubs and names are phangup's, run through eval
+phangup_with() { ( # what phangup hands publish_agent.py, and what it makes of the exit $1
+    HERE=/h; RUN=/r; RDIR=$(mktemp -d); stub_rc=$1; shift
+    python3() { shift; echo "args: $*" >&2; cat > /dev/null; echo 'hung up'; return "$stub_rc"; }
+    pend() { echo "pend $1 $2"; }; rig_error() { echo "error $*"; }
+    eval "$phangup_fn"
+    { phangup "$@" 2>&1; cat "$RDIR/agent.err"; } | sed "s|$RDIR|RDIR|g"; rm -rf "${RDIR:?}"
+) }
+is "phangup: its arguments, and the answer pended" "$(phangup_with 0 hungup 'x\n')" \
+    "pend hungup hung up
+args: /h/publish_agent.py hangup /r RDIR/agent.tsv hungup"
+is "phangup: an exit of 1 is the rig's error, not an answer" "$(phangup_with 1 hungup 'x\n' | head -n 1)" \
+    "error the hang-up hungup ended 1: args: /h/publish_agent.py hangup /r RDIR/agent.tsv hungup"
 is "the peer sends in the learned greeting" \
     "$(sed -n '/^ppeer() {$/,/^}$/p' "$SCRIPT" | grep -c "printf '%s\\\\ncuts\\\\n' \"\$PCHANNEL_HELLO\"")" 1
 

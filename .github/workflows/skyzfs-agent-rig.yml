@@ -24,7 +24,9 @@ name: skyzfs-agent-rig
 # publish, an answer lost to a stopped agent, both killed), k (arare: the
 # points only a restart, an assist, a destroyed snapshot, a publish too
 # old or a sweep reaches, a snapshot gone at a restart, a directory with
-# no marker), r (arun: `skyzfs-agent run`, M2.7a: rounds at --every-s,
+# no marker, and a request not sent past the slack: the agent made to
+# stand 12 s at `ask before` by tests/kernel/hold_write.c, preloaded,
+# tells `not-sent` and asks anew, #189), r (arun: `skyzfs-agent run`, M2.7a: rounds at --every-s,
 # SIGTERM between rounds exits 0, a second signal 1, `recover` and
 # `settle` beside it 8, a run killed and started again, a record corrupt
 # or another volume's at a restart 6, and M2.7d's syncs past a rewind
@@ -69,6 +71,7 @@ on:
   pull_request:
     paths:
       - tests/kernel/agent*
+      - tests/kernel/hold_write.c
       - tests/kernel/test_agent_*
       - tests/kernel/cut-record.sh
       - tests/kernel/nodeb_check.py
@@ -111,6 +114,7 @@ on:
     branches: ['skyzfs-testing*']
     paths:
       - tests/kernel/agent*
+      - tests/kernel/hold_write.c
       - .github/workflows/skyzfs-agent-rig.yml
 
 concurrency:

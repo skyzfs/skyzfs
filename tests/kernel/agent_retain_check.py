@@ -132,14 +132,20 @@ marks freeze-Z and thaw-Z (marks.tsv, the log's clock):
   next name), or landed (pin_Z_none_while_down judges those): else the
   case shows nothing of #182.
 - obs_Z_down: those lines' count and answers.
-- pin_Z_one_a_round: no more of them than run2's rounds, and no fewer
-  than its `ok` rounds whose line came before the rig's SIGTERM
-  (run2.rounds.tsv against run2.term-at, the rig's clock): a retire
-  refused `stopped` or `store` ends the round's retires and the next
-  round asks again (#182; before it, each name marked was asked in each
-  round; an agent that kept the refusal past its round would ask
+- pin_Z_one_a_round: each round of run2 asked one of them at most,
+  and each `ok` round whose line came before the rig's SIGTERM
+  (run2.rounds.tsv against run2.term-at, the rig's clock) asked one: a
+  retire refused `stopped` or `store` ends the round's retires and the
+  next round asks again (#182; before it, each name marked was asked in
+  each round; an agent that kept the refusal past its round would ask
   fewer). An ok round runs its retention before its line, so each such
-  round asked one of the marked names.
+  round asked one of the marked names. A retire belongs to the round
+  that began last before it: a round begins with the publish it begins
+  (program.rs: begin, then retain_while), and the first point of
+  run2.trace.tsv naming its begun= is on the request log's clock
+  (round_starts). A round that begun none (begun=-) shares the bound
+  of the round before it; a retire before run2's first round began is
+  one no round asked.
 - pin_Z_none_while_down: none of them was answered retired or gone, and
   run2 said no name retired.
 - pin_Z_retired_after: across the case, the names published past the
@@ -179,34 +185,42 @@ which `forget --name t1` is asked; the person destroys POOL@t1 and every
 member's @t1 and forgets t1; run --keep 1, two rounds):
 - premise_O_names: the first run published two names or more;
   premise_O_moved: node B moved snap/t1 from t1's commit to t2's and
-  read it there (moved.txt, row-moved.txt).
+  read it there (moved.txt, row-moved.txt). A ref absent at the move
+  (move-snap's exit 3: the agent printed both as published) is the
+  recorder's verdict pin_O_moved, and the case stops there.
 - The pins of every case, t1 judged by the case's own and not as kept
   (its ref names t2's commit, and the person destroyed its @t1).
 - pin_O_refused_other: one retire line of t1, `refused other` with
   commit= t1's and found= t2's: a name stopped is not asked again.
-- pin_O_stopped: run2 says `stopped t1 retire refused other: ...` once;
-  held, the next process, once again from its record (`snap/t1 names
-  another commit ...`); no run says t1 retired, forgotten, given up or
-  unsettled, and run (after the forget) says nothing of it.
+- pin_O_stopped: run2 says `stopped t1 retire refused other: ` and the
+  daemon's text, with t2's commit (other_said); held, the next process,
+  says it from its record (other_again); each says it once, and again
+  only after a round of its own that failed, from its record (a failed
+  round loads the agent anew and it forgets what it told: judge_stops);
+  no run says t1 retired, forgotten, given up or unsettled, and run
+  (after the forget) says nothing of it.
 - pin_O_kept_while_stopped (kernel and server): after held the record
   has t1 published on its commit, retire=other, and the pool has POOL@t1
   and as many @t1 as its members=N.
 - pin_O_forget_held: `forget` while held held the directory ended 8 and
   printed nothing.
-- premise_O_kept: a name kept (retire=-) after held, for the next pin.
+- premise_O_kept: a name kept (retire=-) after held, for the next pin
+  alone; the pins after it are judged without it.
 - pin_O_forget_refused: `forget` of a name not in the record and of
   that kept name each ended 1 and printed nothing, and the kept name is
   still kept after them.
 - pin_O_forgotten: `forget --name t1` ended 0 and printed `forgotten t1
   (stopped other; commit=<t1's>; FORGOTTEN_BY_A_PERSON)`; the record
-  after it is the record after held less t1 (judge_forgotten).
+  after it is, line by line and in order, the record after held less
+  t1's `published` line, `publish` lines included (judge_forgotten).
   ctl_O_unforgotten: judge_forgotten with the record after held as the
   record after the forget must catch it.
 - pin_O_ref_untouched: at the case's end node B has snap/t1 and its row
   as it read them after the move: forget does not touch the ref.
 - pin_O_run_after: the run after the forget printed two rounds or more,
   all `ok`, and no line naming t1, on standard output or standard error
-  (a report such as `skyzfs-agent: report t1 ...`); the record after the
+  (a report such as `skyzfs-agent: report t1 ...`; lines_naming finds t1
+  at a name's bounds, `snap/t1` and `pool@t1` included); the record after the
   case has no t1 (a name forgotten is never reported again: the lead's
   ruling on L1 of #184).
 
@@ -748,6 +762,60 @@ def rounds_before_term(c, label):
     return sum(1 for a in at if a < t)
 
 
+def round_starts(c, label, rounds):
+    """-> for each round line of LABEL (ROUNDS: its round lines, in
+    order), the ns where it began on the request log's clock: the first
+    point of LABEL.trace.tsv that names its begun= (a round begins with
+    the publish it begins); None for a round that begun none."""
+    first = {}
+    for ns, _, _, name in read_trace(c.text(f'{label}.trace.tsv')):
+        if name:
+            first[name] = min(ns, first.get(name, ns))
+    starts = []
+    for r in rounds:
+        b = r['begun']
+        if b in (None, '-'):
+            starts.append(None)
+        elif b not in first:
+            raise RigError(f"round {r['n']} of {label} began {b}, which no point of {label}.trace.tsv names")
+        else:
+            starts.append(first[b])
+    return starts
+
+
+def judge_one_a_round(times, starts, oks, before):
+    """-> (what differs from one retire a round, the count by round).
+    TIMES: the retires' ns; STARTS: round_starts; OKS: whether each
+    round was ok; BEFORE: the rounds whose line came before the
+    SIGTERM. A retire is the last round's that began before it; rounds
+    that begun none share the round before them (one bound for all,
+    and as many asked as they hold ok rounds before the SIGTERM)."""
+    groups = []
+    for i, s in enumerate(starts):
+        if s is not None or not groups:
+            groups.append({'start': s, 'rounds': []})
+        groups[-1]['rounds'].append(i)
+    count = [0] * len(groups)
+    bad = []
+    for ns in sorted(times):
+        g = [i for i, gr in enumerate(groups) if gr['start'] is None or gr['start'] <= ns]
+        if not g:
+            bad.append(f'a retire at {ns} ns, before the first round of run2 began')
+            continue
+        count[g[-1]] += 1
+    for gr, n in zip(groups, count):
+        rs = gr['rounds']
+        name = f'round {rs[0] + 1}' if len(rs) == 1 else f'rounds {rs[0] + 1} to {rs[-1] + 1}'
+        due = sum(1 for i in rs if i < before and oks[i])
+        if n > len(rs):
+            bad.append(f"{name} of run2 asked {n} retires while the store was down: a retire refused stopped or "
+                       "store did not end the round's retires")
+        elif n < due:
+            bad.append(f'{name} of run2 asked {n} retires while the store was down, over {due} ok rounds before the '
+                       'SIGTERM: a round asked none (a refusal kept past its round?)')
+    return bad, count
+
+
 def judge_z(c, k, j):
     n1 = published_names(k['out'].get('publish', []))
     run2 = k['out'].get('run2', [])
@@ -771,17 +839,17 @@ def judge_z(c, k, j):
                      f'{rounds2} rounds of run2; retires refused stopped or store'):
         return
     before = rounds_before_term(c, 'run2')
-    oks = sum(1 for ln in named(run2, 'round')[:before] if ln['ok'])
+    lines2 = named(run2, 'round')
+    oks = sum(1 for ln in lines2[:before] if ln['ok'])
+    starts = round_starts(c, 'run2', lines2)
     j.info('obs_Z_down', 'server', f'{len(down)} retire lines while the store was down, over {rounds2} rounds: '
            f'{answers}')
     judge_common('Z', k, j)
-    bad = [f'{len(down)} retires asked while the store was down, over {rounds2} rounds of run2: a retire refused '
-           "stopped or store did not end the round's retires"] if len(down) > rounds2 else []
-    bad += [f'{len(down)} retires asked while the store was down, over {oks} ok rounds of run2 before the SIGTERM: '
-            "a round asked none (a refusal kept past its round?)"] if len(down) < oks else []
+    bad, per = judge_one_a_round([ns for ns, _ in k['retire_times'] if fz <= ns <= tz], starts,
+                                 [ln['ok'] for ln in lines2], before)
     j.holds('pin_Z_one_a_round', bad, 'server',
             f'{len(down)} retires asked over {rounds2} rounds while the store was down, {oks} of them ok before the '
-            'SIGTERM: one a round')
+            f"SIGTERM, by round {' '.join(str(n) for n in per)}: one a round")
     bad = [f'{t} answered {a} while the store was down' for t, a in down if a in ('retired', 'gone')]
     bad += [f"run2 said {ln['name']} retired" for ln in named(run2, 'retired')]
     j.holds('pin_Z_none_while_down', bad, 'server', 'no retire landed and none was said while the store was down')
@@ -897,20 +965,91 @@ def read_moved(text):
     return f[2], f[3], f[4]
 
 
+def lines_naming(t, text):
+    """-> the lines of TEXT that name T: T where the character before it
+    cannot be in a name and the one after it cannot either, nor `-` and
+    such a character (a name taken already gets `-N` after it,
+    names.rs). `snap/T`, `pool@T`, `T:`, `T.` and a quoted `T` name it;
+    `T0` and `T-1` do not."""
+    at_bounds = re.compile(rf'(?<![\w-]){re.escape(t)}(?!\w|-\w)')
+    return [ln for ln in text.splitlines() if at_bounds.search(ln)]
+
+
 def judge_forgotten(t, commit, rc, out, before, after):
     """-> what differs from `forget --name T` of a name stopped other:
     exit 0, its one line naming the commit published, and the record
-    after it the record before it less T (before, after: read_dump)."""
+    after it, line by line and in order, the record before it less T's
+    `published` line (before, after: the dumps' texts). Every other line
+    counts, `publish ... phase=` lines included: a field changed is a
+    line lost and a line new."""
     bad = [] if rc == '0' else [f'forget {t} ended {rc or "-"}']
     want = f'forgotten {t} (stopped other; commit={commit}; {FORGOTTEN_BY_A_PERSON})\n'
     if out != want:
         bad.append(f'it printed {flat(out)[:200]!r}, not {flat(want)!r}')
-    bad += [f'the record keeps {t} among the names {kind}' for kind in ('published', 'abandoned', 'stuck')
-            if t in after[kind]]
-    for kind in ('published', 'abandoned', 'stuck'):
-        lost = sorted(set(before[kind]) - set(after[kind]) - {t})
-        if lost:
-            bad.append(f"the record lost {' '.join(lost)} among the names {kind}")
+    old = before.splitlines()
+    rest = [ln for ln in old if ln.split(' ')[:2] != ['published', t]]
+    if len(old) - len(rest) != 1:
+        bad.append(f'the record before the forget had {len(old) - len(rest)} lines `published {t}`, not 1')
+    got = after.splitlines()
+    if got != rest:
+        want_n, got_n = collections.Counter(rest), collections.Counter(got)
+        lost, new = want_n - got_n, got_n - want_n
+        bad += [f'the record lost {ln[:160]!r}' for ln in sorted(lost.elements())[:4]]
+        bad += [f'the record has a new line {ln[:160]!r}' for ln in sorted(new.elements())[:4]]
+        if not lost and not new:
+            bad.append('the record has the lines it should have in another order')
+    return bad
+
+
+def other_said(found):
+    """The daemon's text of a retire refused other, as the agent says it
+    on its line `stopped` (control.rs, retired_reply): `snap/T` as it
+    is, and the commit found."""
+    return f"retire refused other: snap/T names commit {found}, not the request's; it is left as it is"
+
+
+def other_again(t):
+    """The agent's own text of a name stopped other, from its record
+    (retain.rs, say_other)."""
+    return f"retire refused other: snap/{t} names another commit than this publish's; the local snapshot is kept"
+
+
+def judge_stops(t, out, first, again, lb):
+    """-> what differs from a run that said `stopped T` once, as FIRST,
+    and again, as AGAIN, only after a round that failed, or in a round
+    that fails: a failed round loads the agent anew (Engine::restart),
+    which forgets what it told, and a `sync_past` or a `begin` whose
+    error restarts it does so at once, before the same round's retention
+    says `stopped T` again and before its `round N failed` line
+    (program.rs; D2 of #193's review). A `stopped` line belongs to the
+    first round line after it, and a round says it at most once (its
+    retention runs once). OUT: the run's lines (read_out)."""
+    bad, said, failed = [], 0, False
+    rnd, last = 0, None
+    fails = []
+    for ln in reversed(out):
+        if ln['kind'] == 'round':
+            fails.append(not ln['ok'])
+        else:
+            fails.append(fails[-1] if fails else False)
+    fails.reverse()
+    for k, ln in enumerate(out):
+        if ln['kind'] == 'round':
+            rnd += 1
+            failed = failed or not ln['ok']
+        if ln['kind'] != 'stopped' or ln['name'] != t:
+            continue
+        if said and last == rnd:
+            bad.append(f'{lb} said `stopped {t}` twice in one round')
+        elif said and not failed and not fails[k]:
+            bad.append(f'{lb} said `stopped {t}` again with no failed round since it said it')
+        last = rnd
+        want = again if said else first
+        if ln['why'] != want:
+            bad.append(f"{lb} said `stopped {t} {ln['why'][:160]}`, not {want!r}")
+        said, failed = said + 1, False
+    if not said:
+        bad.append(f'{lb} never said `stopped {t}`')
     return bad
 
 
@@ -922,6 +1061,15 @@ def judge_o(c, k, j):
         return
     t1, t2 = first[:2]
     pr = k['printed']
+    if c.text('moved.txt', need=False).startswith('snap\tnone\t'):
+        # A ref absent at the move: the recorder's verdict pin_O_moved,
+        # and the case stopped there.
+        if any(ln.startswith('moved\t') for ln in c.text('verdicts.tsv', need=False).splitlines()):
+            j.info('case_O', 'rig', "stopped at node B's move: pin_O_moved is the verdict")
+        else:
+            j.premise('premise_O_moved', [f"node B said {flat(c.text('moved.txt'))!r} and the recorder wrote no "
+                                          'verdict moved'], '')
+        return
     moved = read_moved(c.text('moved.txt'))
     bad = [] if moved == (t1, pr[t1], pr[t2]) else \
         [f'node B moved {moved[0]} from {moved[1][:12]} to {moved[2][:12]}, not {t1} from {pr[t1][:12]} '
@@ -939,21 +1087,18 @@ def judge_o(c, k, j):
             for _, a, fields in mine if a == 'refused other' and fields.get('found') != pr[t2]]
     j.holds('pin_O_refused_other', bad, 'server',
             f'one retire of {t1}, refused other, commit={pr[t1][:12]} found={pr[t2][:12]}: not asked again')
-    said = {lb: named(k['out'].get(lb, []), 'stopped', t1) for lb in ('run2', 'held', 'run')}
-    bad = []
-    for lb, start in (('run2', 'retire refused other: '),
-                      ('held', f'retire refused other: snap/{t1} names another commit')):
-        if len(said[lb]) != 1 or not said[lb][0]['why'].startswith(start):
-            bad.append(f'{lb} said `stopped {t1}` {len(said[lb])} times'
-                       + (f": {said[lb][0]['why'][:120]!r}" if said[lb] else '') + f', not once as {start!r}')
+    again = other_again(t1)
+    bad = judge_stops(t1, k['out'].get('run2', []), other_said(pr[t2]), again, 'run2')
+    bad += judge_stops(t1, k['out'].get('held', []), again, again, 'held')
     bad += [f"{ln['run']} said: {ln['kind']} {t1}" for ln in k['lines']
             if ln['name'] == t1 and ln['kind'] in ('retired', 'forgotten', 'abandoned', 'unsettled')]
-    bad += [f"run said: stopped {t1}" for _ in said['run']]
+    bad += [f"run said: stopped {t1}" for _ in named(k['out'].get('run', []), 'stopped', t1)]
     j.holds('pin_O_stopped', bad, 'server',
             f'{t1} stopped by run2 with the daemon\'s text and by the next process from its record; never retired')
     rc = c.text('stopped-dump.rc').strip()
     bad = [] if rc == '0' else [f'skyzfs-agent record ended {rc or "-"} after the held run']
-    sd = read_dump(c.text('stopped-dump.txt')) if rc == '0' else read_dump('')
+    sd_text = c.text('stopped-dump.txt') if rc == '0' else ''
+    sd = read_dump(sd_text)
     p = sd['published'].get(t1)
     snaps = read_snaps(c.text('person-snaps.txt'))
     if p is None:
@@ -972,22 +1117,24 @@ def judge_o(c, k, j):
                                                                      f'{rc or "-"} and printed {flat(out)[:120]!r}'],
             'server', 'refused 8 while a run held the directory')
     kept = c.text('kept-name.txt').strip()
-    if not j.premise('premise_O_kept', [] if kept and kept != '-' else ['no name kept before the forget'], kept):
-        return
     rc_ok = c.text('forgotten-dump.rc').strip() == '0'
-    fd = read_dump(c.text('forgotten-dump.txt')) if rc_ok else read_dump('')
-    bad = [] if rc_ok else ['skyzfs-agent record ended after the forget']
-    for lb, t in (('forget-absent', 'skz-no-such-name'), ('forget-kept', kept)):
-        rc, out = c.text(f'{lb}.rc').strip(), c.text(f'{lb}.out')
-        if rc != '1' or out:
-            bad.append(f'forget {t} ended {rc or "-"} and printed {flat(out)[:120]!r}')
-    if (fd['published'].get(kept) or {}).get('retire') != '-':
-        bad.append(f'{kept} is not kept, unmarked, after the forgets')
-    j.holds('pin_O_forget_refused', bad, 'server', f'forget of a name not in the record and of {kept} (kept): 1')
-    forgot = judge_forgotten(t1, pr[t1], c.text('forget.rc').strip(), c.text('forget.out'), sd, fd)
+    fd_text = c.text('forgotten-dump.txt') if rc_ok else ''
+    fd = read_dump(fd_text)
+    # Only pin_O_forget_refused rests on a name kept; the pins after it
+    # are judged without one.
+    if j.premise('premise_O_kept', [] if kept and kept != '-' else ['no name kept before the forget'], kept):
+        bad = [] if rc_ok else ['skyzfs-agent record ended after the forget']
+        for lb, t in (('forget-absent', 'skz-no-such-name'), ('forget-kept', kept)):
+            rc, out = c.text(f'{lb}.rc').strip(), c.text(f'{lb}.out')
+            if rc != '1' or out:
+                bad.append(f'forget {t} ended {rc or "-"} and printed {flat(out)[:120]!r}')
+        if (fd['published'].get(kept) or {}).get('retire') != '-':
+            bad.append(f'{kept} is not kept, unmarked, after the forgets')
+        j.holds('pin_O_forget_refused', bad, 'server', f'forget of a name not in the record and of {kept} (kept): 1')
+    forgot = judge_forgotten(t1, pr[t1], c.text('forget.rc').strip(), c.text('forget.out'), sd_text, fd_text)
     j.holds('pin_O_forgotten', forgot + ([] if rc_ok else ['skyzfs-agent record ended after the forget']), 'server',
             f'forgotten {t1} with commit {pr[t1][:12]}; the record keeps the rest')
-    j.control('ctl_O_unforgotten', judge_forgotten(t1, pr[t1], '0', c.text('forget.out'), sd, sd),
+    j.control('ctl_O_unforgotten', judge_forgotten(t1, pr[t1], '0', c.text('forget.out'), sd_text, sd_text),
               'the record before the forget judged as the record after it')
     row = k['rows'].get(t1)
     bad = ['no row of it from node B after the case'] if row is None else []
@@ -998,9 +1145,9 @@ def judge_o(c, k, j):
     rounds = named(run, 'round')
     bad = [] if len(rounds) >= 2 else [f'{len(rounds)} rounds, not 2 or more']
     bad += [f"round {r['n']} failed" for r in rounds if not r['ok']]
-    bad += [f"it said: {ln['kind']} {t1}" for ln in run if ln['name'] == t1]
-    bad += [f'on standard error: {flat(ln)[:160]!r}' for ln in k['err'].get('run', '').splitlines()
-            if t1 in re.split(r'[\s:()]+', ln)]
+    bad += [f'on standard {side}: {flat(ln)[:160]!r}' for side, text in (('output', c.text('run.out')),
+                                                                       ('error', k['err'].get('run', '')))
+            for ln in lines_naming(t1, text)]
     bad += [f'the record after the case keeps {t1} among the names {kind}'
             for kind in ('published', 'abandoned', 'stuck') if t1 in k['dump'][kind]]
     j.holds('pin_O_run_after', bad, 'server',

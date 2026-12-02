@@ -49,7 +49,8 @@ nothing, so wrong replays are run through the same checks:
   intent    an intent-log write that a file's fsync depends on is never
             applied (only where the intent log is under test)
 The victims are picked by fixed rules (see controls()), not chosen to
-be caught. What each is expected to do, by the kind of write its rule
+be caught; `drop` and `reorder` pick only among writes that change the
+device (a write of the bytes it already held is no wrong replay). What each is expected to do, by the kind of write its rule
 happened to pick, is the table EXPECTED; the job fails when a result
 differs from it. A failure of the rig itself (a loop device, an export,
 a command that timed out) is never a verdict in either direction.
@@ -299,22 +300,42 @@ def intent_log_writes(log_path, records, lo, hi):
     return hits
 
 
-def controls(records, marks, find=None, intent=None):
+def controls(records, marks, find=None, intent=None, effect=None):
     """The wrong replays -> list of dicts with a schedule and the prefixes to check.
 
     `find(file number)` gives the write records that carry the first
     block of that file; without it the `data` control is not built.
+    `effect(record number, prefix)` says whether leaving that write out
+    changes the image of that prefix (changes_at): True, False, or None
+    where the log does not say. `drop` and `reorder` take, from their
+    rule's position on, the first write whose effect at A is not False:
+    leaving out a write that changes nothing at A cannot be caught
+    there. Without it every write counts (a provider with no data). A
+    control with no such write is returned as {'name', 'not_built'}
+    with the reason, and the job fails on it as on one that did not run.
+    Both carry `candidates` (the data writes between the previous mark
+    and A), `qualified` (those whose effect at A is True) and
+    `unsettled` (None), so that how often a group has no write that
+    counts is known across runs.
     `intent(lo, hi)` gives the intent-log writes among records lo..hi-1;
     without it, or without one that fits, the `intent` control is not.
 
     Fixed rule, on the transaction group of the middle mark:
       A      the last flush before that group's first uberblock write
-      drop   the median data write between the previous mark and A is
-             left out for good. Checked from there to the mark after
-             the middle one, so that the files of the group are due.
-      reorder  the last data write before A is moved to just before the
-             middle mark, after the group's uberblocks and flushes.
-             Checked at every prefix from A to the mark.
+      (`drop` and `reorder` pick by effect: in run 46799695294's first
+      attempt `reorder` picked a write of the bytes the device already
+      held, which nothing could catch; a write whose bytes a later
+      write before A puts back, or overwrites, is no better, #193's
+      review D3)
+      drop   the median data write between the previous mark and A, or
+             the first after it, else the last before it, that changes
+             the image at A, is left out for good. Checked from there to
+             the mark after the middle one, so that the files of the
+             group are due.
+      reorder  the last data write before A that changes the image at A
+             is moved to just before the middle mark, after the group's
+             uberblocks and flushes. Checked at every prefix from A to
+             the mark.
       data   the last write before the middle mark that carries the
              first block of the last file that mark promises is left
              out for good. A file's block has one copy, and the file is
@@ -330,36 +351,70 @@ def controls(records, marks, find=None, intent=None):
         return []
     m = len(marks) // 2
     lo, hi = marks[m - 1][0], marks[m][0] - 1          # record numbers of the group; hi is the mark
-    ubs = [i for i in range(lo, hi) if records[i].get('ub')]
-    if not ubs:
-        return []
-    flushes = [i for i in range(lo, ubs[0]) if 'flush' in records[i]['flags']]
-    if not flushes:
-        return []
-    a = flushes[-1]
-    writes = data_writes(records, lo, a)
-    if not writes:
-        return []
     end = marks[m + 1][0] if m + 1 < len(marks) else len(records)
     natural = list(range(len(records)))
     out = []
+    ubs = [i for i in range(lo, hi) if records[i].get('ub')]
+    flushes = [i for i in range(lo, ubs[0]) if 'flush' in records[i]['flags']] if ubs else []
+    writes = data_writes(records, lo, flushes[-1]) if flushes else []
+    if not ubs:
+        why = f'the middle mark\'s group (records {lo} to {hi}) has no uberblock write'
+    elif not flushes:
+        why = f'no flush comes before the first uberblock write of the middle mark\'s group (record {ubs[0]})'
+    elif not writes:
+        why = f'no data write comes between the previous mark (record {lo}) and flush {flushes[-1]}'
+    else:
+        why = None
+    if why:
+        none = {'candidates': 0, 'qualified': 0, 'unsettled': 0}
+        out += [dict(none, name='drop', not_built=why), dict(none, name='reorder', not_built=why)]
+    else:
+        a = flushes[-1]
+        effects = {w: (None if effect is None else effect(w, a)) for w in writes}
+        counts = {'candidates': len(writes), 'qualified': sum(1 for e in effects.values() if e is True),
+                  'unsettled': sum(1 for e in effects.values() if e is None)}
 
-    victim = writes[len(writes) // 2]
-    sched = [i for i in natural if i != victim]
-    pts = set(range(a, hi + 1))                         # around the group's own uberblocks
-    pts.update(n for n in range(victim, end) if 'flush' in records[sched[n - 1]]['flags'])
-    pts.update(spread(range(victim, end), 40))
-    pts.add(end - 1)
-    out.append({'name': 'drop', 'victim': victim, 'schedule': sched, 'points': sorted(p for p in pts if p >= victim),
-                'what': f'record {victim} (a write of {records[victim]["bytes"]} bytes at byte {records[victim]["offset"]}) is never applied'})
+        def pick(order):
+            """-> (the first write of ORDER whose effect at A is not False,
+            the writes before it that change nothing at A)."""
+            aside = []
+            for w in order:
+                if effects[w] is not False:
+                    return w, aside
+                aside.append(w)
+            return None, aside
 
-    victim = writes[-1]
-    sched = [i for i in natural if i != victim]
-    sched.insert(hi - 1, victim)                        # just before the mark
-    pts = sorted(range(a, hi + 1))
-    out.append({'name': 'reorder', 'victim': victim, 'schedule': sched, 'points': pts,
-                'what': f'record {victim} (a write of {records[victim]["bytes"]} bytes at byte {records[victim]["offset"]}, '
-                        f'the last data write before flush {a}) is applied only after the uberblocks of its transaction group'})
+        mid = len(writes) // 2
+        victim, aside = pick(writes[mid:] + writes[:mid][::-1])
+        if victim is None:
+            out.append(dict(counts, name='drop', not_built=f'none of the {len(writes)} data writes between record {lo} '
+                                                          f'and flush {a} changes the image at {a} when left out'))
+        else:
+            sched = [i for i in natural if i != victim]
+            pts = set(range(a, hi + 1))                 # around the group's own uberblocks
+            pts.update(n for n in range(victim, end) if 'flush' in records[sched[n - 1]]['flags'])
+            pts.update(spread(range(victim, end), 40))
+            pts.add(end - 1)
+            out.append({**counts, 'name': 'drop', 'victim': victim, 'schedule': sched,
+                        'points': sorted(p for p in pts if p >= victim), 'rule': writes[mid], 'set_aside': aside,
+                        'what': f'record {victim} (a write of {records[victim]["bytes"]} bytes at byte '
+                                f'{records[victim]["offset"]}) is never applied'})
+
+        victim, aside = pick(writes[::-1])
+        if victim is None:
+            out.append(dict(counts, name='reorder', not_built=f'none of the {len(writes)} data writes between record '
+                                                             f'{lo} and flush {a} changes the image at {a} when left out'))
+        else:
+            sched = [i for i in natural if i != victim]
+            sched.insert(hi - 1, victim)                # just before the mark
+            pts = sorted(range(a, hi + 1))
+            last = 'the last data write' if not aside else 'the last data write that changes the image'
+            out.append({**counts, 'name': 'reorder', 'victim': victim, 'schedule': sched, 'points': pts,
+                        'rule': writes[-1],
+                        'set_aside': aside,
+                        'what': f'record {victim} (a write of {records[victim]["bytes"]} bytes at byte '
+                                f'{records[victim]["offset"]}, {last} before flush {a}) is applied only after the '
+                                'uberblocks of its transaction group'})
 
     wanted = marks[m][2] - 1                            # the last file the middle mark promises
     hits = [i for i in find(wanted) if i < hi] if find and wanted >= 0 else []
@@ -812,13 +867,16 @@ def control_sources(log, records, fsync_check):
     return find, intent, absent
 
 
-def judge_controls(ctl, expected=None, absent=()):
+def judge_controls(ctl, expected=None, absent=(), unbuilt=None):
     """Compare the controls' results with the table -> (rows, gaps, all as expected).
 
     `absent` names controls that cannot be built here, with the reason
     when it is a dict; each gets a row that says so. Any other control
-    of the table that did not run fails the job.
+    of the table that did not run fails the job, and `unbuilt` gives
+    the reason for those that this log gave no victim for (controls'
+    `not_built`).
     """
+    unbuilt = unbuilt or {}
     expected = EXPECTED if expected is None else expected
     seen = {c['name']: c for c in ctl}
     rows, gaps, ok = [], [], True
@@ -827,7 +885,7 @@ def judge_controls(ctl, expected=None, absent=()):
         cls = c.get('class', 'block') if c else None
         want = expected.get(name, {}).get(cls) if c else None
         if c is None:
-            got = 'not run'
+            got = f'not built: {unbuilt[name]}' if name in unbuilt else 'not run'
         elif c.get('rig_errors'):
             e = c['rig_errors'][0]
             got = f"the rig failed at {len(c['rig_errors'])} prefix(es), first at {e['n']}: {e['failed']}"
@@ -984,7 +1042,99 @@ def blocks_at(bps, lo, hi):
     return out
 
 
-def victim_facts(log_path, records, victim, base_path=None):
+def image_bytes(log_path, records, among, lo, hi, base_path=None, discard='zero'):
+    """Device bytes [lo, hi) after the records AMONG (record numbers, in
+    the order applied) -> (bytes, known): as logwrites.advance builds
+    the image, from BASE_PATH (the device before the first record) or
+    unknown without it. A discard makes its range zeros under DISCARD
+    'zero' and leaves it under 'skip'; a write whose data the log does
+    not give (no `pos`) leaves what it covers unknown. KNOWN[k] is 1
+    where byte lo + k is known."""
+    n = hi - lo
+    data, known = bytearray(n), bytearray(n)
+    if base_path:
+        with open(base_path, 'rb') as b:
+            b.seek(lo)
+            got = b.read(n)
+        data[:len(got)] = got
+        known[:] = b'\x01' * n
+    with open(log_path, 'rb') as f:
+        for i in among:
+            r = records[i]
+            a, z = max(lo, r['offset']), min(hi, r['offset'] + r['bytes'])
+            if a >= z or 'mark' in r['flags']:
+                continue
+            if 'discard' in r['flags']:
+                if discard == 'zero':
+                    data[a - lo:z - lo] = bytes(z - a)
+                    known[a - lo:z - lo] = b'\x01' * (z - a)
+            elif 'pos' in r:
+                f.seek(r['pos'] + a - r['offset'])
+                data[a - lo:z - lo] = f.read(z - a)
+                known[a - lo:z - lo] = b'\x01' * (z - a)
+            elif is_write(r):
+                known[a - lo:z - lo] = bytes(z - a)
+    return data, known
+
+
+def compare(x, y):
+    """Two (bytes, known) of one range -> True where a byte known in both
+    differs, else None where a byte is unknown in either, else False."""
+    if not x[1].count(0) and not y[1].count(0):
+        return x[0] != y[0]
+    if any(p != q for p, q, kp, kq in zip(x[0], y[0], x[1], y[1]) if kp and kq):
+        return True
+    return None
+
+
+def changes_at(log_path, records, w, at, base_path=None, discard='zero'):
+    """Whether leaving write W out changes the image of prefix AT (records
+    0 to AT - 1 applied) -> True, False, or None where the log does not
+    say. Compared over W's own range only: nothing else differs."""
+    v = records[w]
+    if 'pos' not in v or w >= at:
+        return None
+    lo, hi = v['offset'], v['offset'] + v['bytes']
+    near = [i for i in range(at) if records[i]['offset'] < hi and lo < records[i]['offset'] + records[i]['bytes']]
+    return compare(image_bytes(log_path, records, near, lo, hi, base_path, discard),
+                   image_bytes(log_path, records, [i for i in near if i != w], lo, hi, base_path, discard))
+
+
+def build_controls(log_path, records, marks, find, intent, base_path, discard):
+    """The controls of this log, each write's effect read from the log
+    over BASE_PATH with discards as DISCARD makes them -> (the controls
+    built, {name: why not} for those controls() could not build,
+    {name: {candidates, qualified, unsettled}} for drop and reorder)."""
+    def effect(w, at):
+        return changes_at(log_path, records, w, at, base_path, discard)
+    built, unbuilt, counts = [], {}, {}
+    for c in controls(records, marks, find, intent, effect):
+        if 'candidates' in c:
+            counts[c['name']] = {k: c[k] for k in ('candidates', 'qualified', 'unsettled')}
+        if 'not_built' in c:
+            unbuilt[c['name']] = c['not_built']
+        else:
+            built.append(c)
+    return built, unbuilt, counts
+
+
+def same_as_before(log_path, records, i, base_path=None, discard='zero'):
+    """Whether write I's bytes are what the device held there just before
+    it -> True, False, or None where the log does not say: a byte of its
+    place that no earlier record nor BASE_PATH (the device before the
+    first record) gives, or a write with no data in the log. Every
+    earlier write and discard over its place counts (image_bytes)."""
+    v = records[i]
+    if 'pos' not in v:
+        return None
+    lo, hi = v['offset'], v['offset'] + v['bytes']
+    near = [k for k in range(i) if records[k]['offset'] < hi and lo < records[k]['offset'] + records[k]['bytes']]
+    own = image_bytes(log_path, records, [i], lo, hi)
+    differs = compare(image_bytes(log_path, records, near, lo, hi, base_path, discard), own)
+    return None if differs is None else not differs
+
+
+def victim_facts(log_path, records, victim, base_path=None, discard='zero'):
     """What can be said from the log alone about the block a control withholds.
 
     A control that is not caught needs explaining, and these are the
@@ -1020,17 +1170,7 @@ def victim_facts(log_path, records, victim, base_path=None):
                 if not (r['i'] == victim and at == 0) and len(facts['copies']) < 16:
                     facts['copies'].append({'record': r['i'], 'offset': r['offset'] + at})
                 at = payload.find(data, at + len(data))
-        before = None
-        e = facts['earlier']
-        if e is not None and records[e]['offset'] <= lo and hi <= records[e]['offset'] + records[e]['bytes']:
-            f.seek(records[e]['pos'] + lo - records[e]['offset'])
-            before = f.read(len(data))
-        elif e is None and base_path:
-            with open(base_path, 'rb') as b:
-                b.seek(lo)
-                before = b.read(len(data))
-        if before is not None:
-            facts['same_as_before'] = before == data
+    facts['same_as_before'] = same_as_before(log_path, records, victim, base_path, discard)
     return facts
 
 
@@ -1614,7 +1754,17 @@ def main():
     find, intent, absent = control_sources(args.log, records, bool(fmarks))
     for name, why in absent.items():
         print(f'control {name}: not built: {why}', flush=True)
-    for c in controls(records, marks, find, intent):
+    built, unbuilt, res['control_candidates'] = build_controls(args.log, records, marks, find, intent, args.base,
+                                                               args.discard)
+    for name, n in res['control_candidates'].items():
+        print(f"control {name}: {n['candidates']} candidate write(s), {n['qualified']} change the image at flush A, "
+              f"{n['unsettled']} unsettled", flush=True)
+    for name, why in unbuilt.items():
+        print(f"::error title=replay rig::control {name}: not built: {why}", flush=True)
+    for c in built:
+        if c.get('set_aside'):
+            print(f"control {c['name']}: {len(c['set_aside'])} write(s) set aside as changing nothing at flush A "
+                  f"({', '.join(map(str, c['set_aside'][:10]))}); the rule's position was record {c['rule']}", flush=True)
         rig.reset(c['schedule'])
         # The transaction-group points of the wrong replay itself, inside the range the control checks.
         lo, hi = c['points'][0], c['points'][-1]
@@ -1636,7 +1786,7 @@ def main():
                 o.write(f.read(v['bytes']))
         checked = len(results)
         by, rig_errors, first = tally_control(results)
-        facts = victim_facts(args.log, records, c['victim'], args.base) if 'pos' in v else None
+        facts = victim_facts(args.log, records, c['victim'], args.base, args.discard) if 'pos' in v else None
         # Which blocks the victim is, by the pool's own account: the
         # true image at the end of the control's range, listed by zdb.
         if facts is not None:
@@ -1659,14 +1809,14 @@ def main():
         ctl.append({'name': c['name'], 'what': c['what'], 'victim': c['victim'], 'points': checked, 'facts': facts,
                     'class': victim_class(records, c['victim'], facts) if facts is not None else 'unknown',
                     'deep_points': len(deep_at), 'copies_points': len(ctl_copies), 'caught': first is not None,
-                    'first': first, 'failed_by': by,
+                    'first': first, 'failed_by': by, 'rule': c.get('rule'), 'set_aside': c.get('set_aside', []),
                     'rig_errors': rig_errors})
         print(f"control {c['name']}: {'caught' if first else 'NOT CAUGHT'} over {checked} prefixes"
               + (f", first at {first['n']} by {first['failed']}" if first else '')
               + (f"; THE RIG FAILED at {len(rig_errors)} prefixes, first: {rig_errors[0]['failed']}" if rig_errors else ''),
               flush=True)
     res['controls'] = ctl
-    res['control_rows'], res['gaps'], controls_ok = judge_controls(ctl, absent=absent)
+    res['control_rows'], res['gaps'], controls_ok = judge_controls(ctl, absent=absent, unbuilt=unbuilt)
     for g in res['gaps']:
         print(f"::warning title=replay rig, known gap::control {g['name']} is not caught: {g['gap']}", flush=True)
     for r in res['control_rows']:
@@ -1723,6 +1873,15 @@ def rig_lines(res):
                    + f". The first at prefix {b['at']}: {held_text(b)}. "
                    'What was seen at each is in `replay-results.json`, `export_busy` and `export_forced`.\n')
     return out
+
+
+def candidates_text(counts):
+    """build_controls' counts -> the summary's lines: for drop and
+    reorder, how many data writes were candidates and how many of them
+    change the image at flush A (the lead on #193: how often a group has
+    none is learnt from these)."""
+    return [f"`{name}` had {n['candidates']} candidate write(s): {n['qualified']} change the image at flush A, "
+            f"{n['unsettled']} the log does not settle.\n" for name, n in sorted(counts.items())]
 
 
 def summary(res):
@@ -1806,8 +1965,12 @@ def summary(res):
                    + '; '.join(f"prefix {w['n']} ({w.get('what', '')}): {'same image' if w['same'] else 'DIFFERENT'}"
                                for w in res['witness']) + '.')
     out.append('\n### Negative controls\n')
+    out += candidates_text(res.get('control_candidates', {}))
     if not res['controls']:
         out.append('**None could be built from this log.**')
+        for r in res.get('control_rows', []):
+            out.append(f"\n`{r['name']}`: expected {r['expected']}, observed {r['observed']}"
+                       f"{'' if r['match'] else ' (**DIFFERS**)'}.")
     else:
         out.append('| control | what was done | prefixes checked (scrub, every-copy) | caught | first failure |')
         out.append('|---|---|---|---|---|')
@@ -1833,6 +1996,11 @@ def summary(res):
                 out.append(f"\n`{r['name']}` picked a write that is {r['class']}: not caught, and not a fault, because {r['note']}.")
         for g in res.get('gaps', []):
             out.append(f"\n> [!WARNING]\n> Known gap (`{g['name']}` is not caught): {g['gap']}")
+        for c in res['controls']:
+            if c.get('set_aside'):
+                out.append(f"\n`{c['name']}` set aside {len(c['set_aside'])} write(s) that change nothing at flush A "
+                           f"(records {', '.join(map(str, c['set_aside'][:10]))}"
+                           f"{', ...' if len(c['set_aside']) > 10 else ''}); its rule's position was record {c['rule']}.")
         for c in res['controls']:
             if c.get('facts'):
                 out.append(f"\nThe block withheld by `{c['name']}`: {facts_text(c['facts'])}.")

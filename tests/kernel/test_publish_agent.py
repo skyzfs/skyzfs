@@ -779,7 +779,7 @@ class HangUp(unittest.TestCase):
             # close; then the request, whole, and its client gone.
             self.assertEqual(seen, [(b'skyzfs-control', True), (b'skyzfs-control 3\ncuts\n', True)])
             with open(log) as f:
-                self.assertEqual(f.read().split('\t')[2:], ['raw hungup', '0', 'hung up\n'])
+                self.assertEqual(f.read().split('\t')[2:], ['hangup hungup', '0', 'hung up\n'])
 
     def test_the_holder_closes_only_after_the_request_has_gone(self):
         """The order the daemon's count rests on: were the holder closed
@@ -829,7 +829,22 @@ class HangUp(unittest.TestCase):
             with self.assertRaises(pa.RigError):
                 pa.hangup(d, log, 'hungup', b'x\n')
             with open(log) as f:
-                self.assertEqual(f.read().split('\t')[2:4], ['raw hungup', '2'])
+                self.assertEqual(f.read().split('\t')[2:4], ['hangup hungup', '2'])
+
+    def test_an_offer_is_the_rigs_error_and_nothing_is_sent(self):
+        """`skyzfs-control ?`, what cut-record.sh's channel_hello gives
+        for a greeting it does not know: a hang-up reads no answer, so it
+        cannot negotiate, and the daemon would refuse the version and
+        count the request in nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            th, seen = self.daemon(d)
+            log = os.path.join(d, 'agent.tsv')
+            with self.assertRaises(pa.RigError) as e:
+                pa.hangup(d, log, 'hungup', pa.OFFER + b'cuts\n')
+            self.assertIn('cannot negotiate', str(e.exception))
+            with open(log) as f:
+                self.assertEqual(f.read().split('\t')[2:], ['hangup hungup', '2', 'offer\n'])
+            self.assertEqual(seen, [])
 
     def test_through_main(self):
         with tempfile.TemporaryDirectory() as d:
