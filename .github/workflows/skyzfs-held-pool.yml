@@ -1,0 +1,84 @@
+name: skyzfs-held-pool
+
+# What a pool does when one request on its device is held for a long
+# time (M3, design §5.1 and §9: the `cache` policy waits for object
+# storage, ten minutes or more). Observations only: the job is green
+# unless the script could not set up. All the logic is
+# tests/obs/held-pool-obs.sh: a read of a file's block held (a miss
+# of the local store), and an uberblock write held (the group's sync
+# waits, where zfs_deadman_synctime_ms applies), each HOLD_S seconds on
+# a pool with a local log device and a small writer, served by skyzfsd
+# with its test hooks. Read the summary's table.
+#
+# Dispatch only, and once on a push of this file to a testing branch
+# (a workflow that has never run cannot be dispatched from a branch),
+# on Ubuntu 26.04 alone. About 45 minutes a job at the default hold.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04","ubuntu-24.04","ubuntu-26.04-arm"]'
+      courses:
+        description: "read write"
+        default: "read write"
+      hold_s:
+        description: "seconds the request is held"
+        default: "660"
+  push:
+    branches: ['skyzfs-testing*']
+    paths:
+      - .github/workflows/skyzfs-held-pool.yml
+
+concurrency:
+  group: held-pool-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    name: held ${{ inputs.hold_s || '660' }} s, ${{ matrix.image }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+    steps:
+      - uses: actions/checkout@v6
+      # While the names of the image's package mirrors do not resolve,
+      # use a mirror outside ubuntu.com (tests/lib/apt-fallback.sh).
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Build the daemon with its test hooks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdevmapper-dev libudev-dev libclang-dev
+          cargo build --release --locked -p skyzfsd --features test-hooks
+      - name: Observe
+        env:
+          COURSES: ${{ inputs.courses || 'read write' }}
+          HOLD_S: ${{ inputs.hold_s || '660' }}
+        run: |
+          [[ $COURSES =~ ^(read|write)(\ (read|write))*$ ]] || { echo "::error::courses are read and write: '$COURSES'"; exit 64; }
+          [[ $HOLD_S =~ ^[1-9][0-9]*$ ]] || { echo "::error::hold_s is a count of seconds: '$HOLD_S'"; exit 64; }
+          sudo tests/obs/held-pool-obs.sh "$PWD/obs-out" /mnt/skz-held-pool "$PWD/target/release/skyzfsd" "$COURSES" "$HOLD_S"
+      - name: Summary
+        if: always()
+        run: |
+          sudo chmod -R a+rX obs-out 2>/dev/null || true
+          {
+            echo "## One request held on a pool's device, ${{ matrix.image }}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            sed 's/|/\//g; s/\t/` | /; s/^/| `/; s/$/ |/' obs-out/results.tsv 2>/dev/null || echo "| no results | |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: held-pool-${{ matrix.image }}
+          path: obs-out/
+          retention-days: 90
