@@ -30,7 +30,38 @@ the base, and one for plants. rustc 1.100.1 (current stable).
 
 ## 2. The C1 test's rows and plants
 
-See `plants189.py` and `plants189.out`.
+`plants189.py`, results in `plants189.out` (R2 and R5 rerun with fixed
+anchors). 552 rows: past the slack 384 (11, 41, 81, 200 s x 4 courses x
+24), within 168.
+
+- C1e (wall clock, the look's plant): KILLED 144 = 48 two-hour rows at
+  0 and 10 s (never sent at the first record, so `sent != askings`) + 96
+  step-back rows past the slack (sent, not told); 12 of them release
+  the hold while a request pends.
+- C1a: 384; early releases 36, all at 200 s with uploads stuck (12 per
+  non-kept course; `c1a-full` breakdown), none at 81 s: nit 7's 90 s
+  holds.
+- C1b 552; C1c, C1c2 96 (11 s); C1c3 (+500 ms), C1c4 (+999 ms) SURVIVE:
+  the boundary is pinned to the second.
+- C1d (>=), C1d2 (half) 96 (10 s). C1e2, C1h 384. C1e3 (max of clocks)
+  48. C1e4 (min) 96. C1f 384. C1g survives (equivalent in production).
+- R1 (not told) 384. R2 (told, sent) 384, 36 early. R3 (told at every
+  ask) many engine tests. R4 (`NotSent(0)`) and R5 (wall-clock value)
+  SURVIVE: the value and the count of lines are not pinned.
+- T1 (back course turned forward, head code) passes; T1e (that with
+  C1e) 72; T2e (no two-hour course, with C1e) 96: each course kills C1e
+  alone.
+- The step is undone at the first lost answer: `LostAnswer::ask` sets
+  `agent_skew_ms = self.skew_ms` (tests.rs:3992; 0 in `c1_run`). Kept
+  rows run only with step 0.
+
+Probe (`probe189.rs`, `probe189.out`): every asking save slow, no
+request ever sent. Idle and Abandoned: 9 askings, NoProgress(3), then
+Abandoned(NoProgress). Busy: 600 askings (11 s) or 172 (41 s), no
+NoProgress, Abandoned(TooOld). One `not-sent` line in every case: the
+fake's ms repeat, so `tell`'s dedupe drops the rest. So `NotSent`'s doc
+("where each save is that slow, it ends NoProgress") holds only where no
+cut is counted.
 
 ## 3. `plan::ASKING_SLACK`'s doc: re-derived window
 
@@ -89,3 +120,44 @@ figure builds (plant G1b), which was the gap.
   the snapshots"). 3ea9be9 is #161 (holds -r and tagged.lua, R1-reach of
   #160's review) and aad248a is #159 (testing's recorder). The
   description's commits are off; the claim holds.
+
+## Gates (rustc 1.100.1)
+
+fmt clean; clippy -D warnings clean (workspace plain, skyzfsd
+test-hooks, skyzfs-ublk-sys control-test-program, skyzfs-agent-cli
+test-hooks); tests: skyzfs-agent 379, skyzfsd 149+3 plain and 205+3
+test-hooks, skyzfs-ublk 162+1+1, skyzfs-agent-cli test-hooks 8; doc -D
+warnings clean for skyzfs-agent, skyzfsd, skyzfs-agent-cli.
+
+Method note: the plant worktree and the head worktree shared one target
+directory. This cargo reuses a unit across worktree paths, judged by
+mtime, so a head run after a plant run can pick up the plant's build (a
+head `cargo test -p skyzfsd` replayed G1b's `fifth` warning). All head
+gates were rerun after touching the head's sources; the figures above
+are from that run, and `cargo build -p skyzfsd -v` then read Fresh with
+no `fifth` warning. Plants are unaffected (each edit is newer than any
+artifact, so it is rebuilt).
+
+## CI at fd1a89f (all 47 checks complete: 45 success, 2 skipped)
+
+- Daemon rig 24.04 / 26.04 / 26.04-arm: 53 PASS, 1 WAITING, 2 NA, 5
+  controls FAIL each, the expected table.
+- Agent rig: eight parts, worst exit 0, no FAIL; ok lines (pins +
+  premises) r 99, d 96, a1 150, a2 148, f 21, fz 21, rt 114, k 1086.
+- Publish rig 177 ok, worst exit 0; cut-daemon rig 3 jobs worst exit 0.
+- Replay through skyzfsd (PR budget): 0 failed (120/2082 on 26.04,
+  123/2197 on 24.04), controls as EXPECTED; write into a hole 0
+  violations, withheld caught, both images.
+- Skipped: the reference replay jobs (paths) and coverage's
+  "Publish badges".
+- Codex: nothing posted when looked.
+
+## Verdict
+
+Nothing blocks. D1 (the margin under F1(a) is 10 s plus unused slack,
+not HOLD_MARGIN; the docs claim it whole) should be fixed, preferably
+here. Gaps T-a (boundary to the second), T-b (value and count of
+`not-sent` unpinned), T-c (the step undone at the first lost answer),
+T-d (kept rows check no outcome). Nits N1 (`NotSent` doc: Busy ends
+too-old), N2 (dedupe per value), N3 (R1's commits). Text posted as
+`comment.md`.

@@ -106,7 +106,7 @@ P = [
     ("R4", "told with a constant value (0): one line per publish in a process",
      [(EN, TELL, TELL.replace("NotSent(took)", "NotSent(0)"))], [LIB]),
     ("R5", "told with the wall clock's time, the check on the steady clock",
-     [(EN, TELL, TELL.replace("NotSent(took)", "NotSent(self.clock.now_ms().saturating_sub(sent))"))], [LIB]),
+     [(EN, TELL, "            let wall = self.clock.now_ms().saturating_sub(sent);\n" + TELL.replace("NotSent(took)", "NotSent(wall)"))], [LIB]),
     ("T1", "the C1 test's step-back course stepped forward instead (head code)",
      [(TE, STEP_BACK, STEP_BACK.replace("-slow_ms", "slow_ms"))], [LIB]),
     ("T1e", "the C1 test's step-back course stepped forward instead, with C1e",

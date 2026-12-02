@@ -1,0 +1,8 @@
+# probe189.rs appended to engine/tests.rs at fd1a89f, run alone, then removed
+PROBE Idle slow=11: settled Ok(()); outcomes ["skz-20261125T010000Z Abandoned(NoProgress)"]; askings 9; sent 0; not-sent told 1 [11000]; other reports ["skz-20261125T010000Z NoProgress(3)"]
+PROBE Idle slow=41: settled Ok(()); outcomes ["skz-20261125T010000Z Abandoned(NoProgress)"]; askings 9; sent 0; not-sent told 1 [41000]; other reports ["skz-20261125T010000Z NoProgress(3)"]
+PROBE Abandoned slow=11: settled Ok(()); outcomes ["skz-20261125T010000Z Abandoned(NoProgress)"]; askings 9; sent 0; not-sent told 1 [11000]; other reports ["skz-20261125T010000Z NoProgress(3)"]
+PROBE Abandoned slow=41: settled Ok(()); outcomes ["skz-20261125T010000Z Abandoned(NoProgress)"]; askings 9; sent 0; not-sent told 1 [41000]; other reports ["skz-20261125T010000Z NoProgress(3)"]
+PROBE Busy slow=11: settled Ok(()); outcomes ["skz-20261125T010000Z Abandoned(TooOld)"]; askings 600; sent 0; not-sent told 1 [11000]; other reports []
+PROBE Busy slow=41: settled Ok(()); outcomes ["skz-20261125T010000Z Abandoned(TooOld)"]; askings 172; sent 0; not-sent told 1 [41000]; other reports []
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 379 filtered out; finished in 0.02s
