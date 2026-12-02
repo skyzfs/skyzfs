@@ -1,18 +1,9 @@
 use std::io;
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::*;
 
 const LIMIT: Duration = Duration::from_secs(10);
-
-/// Held by every test that runs a program, as the count of children
-/// left running ([`stuck`]) is the process's own.
-static RUNS: Mutex<()> = Mutex::new(());
-
-fn runs() -> MutexGuard<'static, ()> {
-    RUNS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn sh(script: &str, stdin: &[u8], limit: Duration) -> io::Result<Output> {
     let _runs = runs();
