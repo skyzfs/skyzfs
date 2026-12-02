@@ -39,6 +39,20 @@
 //! holds it back: a stalled PUT or a slow lookup does not hold up a
 //! `cuts` (F1 and F4 of the review of #127). A closed desk answers it
 //! with nothing, as every call after the close.
+//!
+//! **A read of the volume** (M3.3) is asked at the desk the same way, by
+//! the channel's `read` ([`Desk::read_now`]): a slot of its own, answered
+//! at the next turn after the count and before the uploader's call, from
+//! the store ([`Store::read_volume`]). It reads the disk on the queue's
+//! thread, as a slice of a cut does: at most the channel's limit of a
+//! read (`skyzfs_control::READ_MAX`, 1 MiB) a turn for each ask, and the
+//! channel asks one at a time. A read that a write still on the disk
+//! overlaps is not made, and stays at the desk for a later turn, so that
+//! it never sees a write in part. A closed desk answers it with nothing.
+//! That holds within one instance of the store: after a kill, a write
+//! the dead instance applied in part stays so until the kernel issues it
+//! again, and a read in that window may see it in part (the store's
+//! [`Store::read_volume`]); M3 reads a pool that nothing imports.
 
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -123,6 +137,14 @@ pub fn answer_from(store: &mut impl Store, call: Call) -> Answer {
     }
 }
 
+/// A read of the volume asked at the desk: its first block, the buffer
+/// it fills, and where the answer goes.
+struct Reading {
+    first: u64,
+    buf: Buf,
+    reply: oneshot::Sender<io::Result<Buf>>,
+}
+
 /// Where the uploader leaves its call and the queue's thread answers it.
 pub struct Desk {
     slot: Mutex<Slot>,
@@ -139,9 +161,22 @@ struct Slot {
     /// The asks of the count of cuts ([`Desk::cuts_now`]), answered
     /// together at the next turn.
     counts: Vec<oneshot::Sender<CutsNow>>,
+    /// The asks of a read of the volume ([`Desk::read_now`]), answered
+    /// at the next turn after the counts.
+    reads: Vec<Reading>,
     closed: bool,
     /// The calls answered, for the status and the tests.
     answered: u64,
+}
+
+impl Slot {
+    /// Whether nothing waits to be answered.
+    fn is_idle(&self) -> bool {
+        self.call.is_none()
+            && self.syncing.is_none()
+            && self.counts.is_empty()
+            && self.reads.is_empty()
+    }
 }
 
 impl Desk {
@@ -162,13 +197,20 @@ impl Desk {
 
     /// On the queue's thread, after a turn: answer the call waiting, if
     /// there is one, from `store`, without waiting on the disk. The asks
-    /// of the count of cuts are answered first, whatever the call waits
-    /// for. A sync of the copies under way is answered next, once it has
-    /// ended; until then a call waiting stays where it is. A sync of the
-    /// copies asked for is begun, and answered here at once only if it
-    /// has ended already. Whether anything was done: a count given, a
-    /// call taken, or a sync's end answered.
+    /// of the count of cuts are answered first, and the asks of a read of
+    /// the volume next, whatever the call waits for. A sync of the copies
+    /// under way is answered next, once it has ended; until then a call
+    /// waiting stays where it is. A sync of the copies asked for is
+    /// begun, and answered here at once only if it has ended already.
+    /// Whether anything was done: a count given, a read made, a call
+    /// taken, or a sync's end answered.
     pub fn answer(&self, store: &mut impl Store) -> bool {
+        // At most turns nothing waits: one look under the lock, not one
+        // for each kind of ask (the desk is there with or without an
+        // uploader since M3.3).
+        if self.slot().is_idle() {
+            return false;
+        }
         let counts = std::mem::take(&mut self.slot().counts);
         let mut done = !counts.is_empty();
         if done {
@@ -176,6 +218,37 @@ impl Desk {
             for reply in counts {
                 // An ask whose asker stopped waiting is not wanted.
                 let _ = reply.send(now);
+            }
+        }
+        let reads = std::mem::take(&mut self.slot().reads);
+        let mut later = Vec::new();
+        for Reading {
+            first,
+            mut buf,
+            reply,
+        } in reads
+        {
+            // A read whose asker stopped waiting is not made.
+            if reply.is_closed() {
+                continue;
+            }
+            match store.read_volume(first, &mut buf) {
+                // A write on the disk overlaps it: at a later turn, once
+                // that write's completion is taken back.
+                Ok(false) => later.push(Reading { first, buf, reply }),
+                read => {
+                    done = true;
+                    let _ = reply.send(read.map(|_| buf));
+                }
+            }
+        }
+        if !later.is_empty() {
+            let mut slot = self.slot();
+            // Put back ahead of those asked meanwhile; a desk closed
+            // meanwhile drops them, which answers them with nothing.
+            if !slot.closed {
+                later.append(&mut slot.reads);
+                slot.reads = later;
             }
         }
         let syncing = self.slot().syncing.take();
@@ -231,6 +304,7 @@ impl Desk {
         slot.call = None;
         slot.syncing = None;
         slot.counts.clear();
+        slot.reads.clear();
     }
 
     /// Whether the desk is closed.
@@ -262,6 +336,33 @@ impl Desk {
             // took no turn are dropped here, so that they do not pile up.
             slot.counts.retain(|waiting| !waiting.is_closed());
             slot.counts.push(reply);
+        }
+        (self.wake)();
+        answer.await.ok()
+    }
+
+    /// The volume from block `first` on, `blocks` blocks of it, as the
+    /// store holds it ([`Store::read_volume`]), for the daemon's channel
+    /// (`read`, M3.3): left at the desk, the queue's thread woken, and
+    /// read at its next turn, after the counts and before the uploader's
+    /// call ([module docs](self)). Every write acknowledged before the
+    /// ask is in it, and no write is in it in part: a read that one
+    /// still on the disk overlaps waits for a later turn. `None` where the desk is closed, or closes before
+    /// the answer; the store's refusal of a range past the volume's end
+    /// is the answer's error. The caller bounds the wait, and `blocks`,
+    /// which is allocated here; a read it stops waiting for is not made.
+    pub async fn read_now(&self, first: u64, blocks: usize) -> Option<io::Result<Buf>> {
+        let (reply, answer) = oneshot::channel();
+        // Allocated before the lock, which the queue's thread takes at
+        // every turn: up to 1 MiB zeroed is not made while it waits.
+        let buf = Buf::zeroed(blocks);
+        {
+            let mut slot = self.slot();
+            if slot.closed {
+                return None;
+            }
+            slot.reads.retain(|waiting| !waiting.reply.is_closed());
+            slot.reads.push(Reading { first, buf, reply });
         }
         (self.wake)();
         answer.await.ok()

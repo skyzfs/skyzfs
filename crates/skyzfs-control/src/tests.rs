@@ -47,6 +47,20 @@ fn retire() -> Request {
     })
 }
 
+fn volume(uploads: bool, base: Option<[u8; 32]>) -> Reply {
+    Reply::Volume(VolumeReply {
+        id: [0x1d; 16],
+        size: 64 << 20,
+        block: 4096,
+        uploads,
+        base,
+    })
+}
+
+fn read(offset: u64, len: usize) -> Request {
+    Request::Read(ReadRange::new(offset, len).expect("a range a request may name"))
+}
+
 const EVERY_UNREAD: [Unread; 4] = [
     Unread::NoRow,
     Unread::Version,
@@ -55,12 +69,30 @@ const EVERY_UNREAD: [Unread; 4] = [
 ];
 
 /// Mutant: any word of the protocol changed, the greeting's included
-/// (it is version 3's: a change is a new version).
+/// (it is version 4's: a change is a new version).
 #[test]
-fn the_lines_are_version_3s_words() {
+fn the_lines_are_version_4s_words() {
     let hex_a = "a1".repeat(16);
     let hex_s = "5e".repeat(16);
-    assert_eq!(HELLO, "skyzfs-control 3");
+    assert_eq!(HELLO, "skyzfs-control 4");
+    assert_eq!(read(8192, 4096).line(), "read off=8192 len=4096");
+    assert_eq!(Request::Volume.line(), "volume");
+    assert_eq!(Reply::Data(vec![7; 3]).line(), "data len=3");
+    assert_eq!(
+        volume(false, None).line(),
+        format!(
+            "volume id={} size=67108864 block=4096 uploads=no base=none",
+            "1d".repeat(16)
+        )
+    );
+    assert_eq!(
+        volume(true, Some([0xba; 32])).line(),
+        format!(
+            "volume id={} size=67108864 block=4096 uploads=yes base={}",
+            "1d".repeat(16),
+            "ba".repeat(32)
+        )
+    );
     assert_eq!(
         retire().line(),
         format!("retire name=pool-7.b_c commit={}", "c0".repeat(32))
@@ -167,7 +199,10 @@ fn the_lines_are_version_3s_words() {
             "ended",
             "no-answer",
             "store",
-            "other"
+            "other",
+            "range",
+            "disk",
+            "unrecognized"
         ]
     );
 }
@@ -183,6 +218,10 @@ fn every_line_reads_back_as_written() {
         Request::Withdraw("y".into()),
         Request::Look("z".into()),
         retire(),
+        read(0, 4096),
+        read(u64::MAX - 4095, READ_MAX),
+        read(1 << 40, 12288),
+        Request::Volume,
     ];
     for request in requests {
         assert_eq!(Request::parse(&request.line()), Ok(request));
@@ -203,6 +242,19 @@ fn every_line_reads_back_as_written() {
         // (T1 of the review of #140): the agent compares both with its
         // request.
         snap(3, 41, 19),
+        volume(false, None),
+        volume(true, Some([0xba; 32])),
+        Reply::Volume(VolumeReply {
+            id: [0; 16],
+            size: u64::MAX,
+            block: u32::MAX,
+            uploads: false,
+            base: Some([0; 32]),
+        }),
+        // The line alone: its bytes follow it, and `Reply::read` reads
+        // them (`a_data_answer_carries_its_bytes`).
+        Reply::Data(Vec::new()),
+        Reply::Data(vec![0; READ_MAX]),
     ];
     replies.extend(EVERY_UNREAD.map(unreadable));
     for state in [None, Some(S)] {
@@ -356,6 +408,187 @@ fn each_line_of_version_2_reads_the_same_in_version_3() {
     }
 }
 
+/// Each line that version 3 added reads the same in version 4 (those
+/// of versions 1 and 2 are the tests above's): the greeting changed for
+/// `read`, `volume` and their words, and no line of version 3 did.
+/// Mutant: a word of version 3 changed.
+#[test]
+fn each_line_of_version_3_reads_the_same_in_version_4() {
+    let hex_a = "a1".repeat(16);
+    let commit = "c0".repeat(32);
+    assert_eq!(
+        Request::parse(&format!("retire name=pool-7.b_c commit={commit}")),
+        Ok(retire())
+    );
+    let replies = [
+        ("retired".to_string(), Reply::Retired),
+        ("gone".to_string(), Reply::Gone),
+        (
+            format!("cuts attachment={hex_a} state=none count=7 group=none opens=none rewound=5"),
+            Reply::Cuts(CutsReply {
+                attachment: A,
+                state: None,
+                count: 7,
+                newest: None,
+                rewound: 5,
+            }),
+        ),
+        (
+            format!("refused other snap/T names commit {commit}"),
+            Reply::Refused(Code::Other, format!("snap/T names commit {commit}")),
+        ),
+    ];
+    for (line, reply) in replies {
+        assert_eq!(Reply::parse(&line), Ok(reply), "{line}");
+    }
+}
+
+/// What a reader of version 4 tolerates in an answer (the lead's ruling
+/// on protocol 4): a pair of a key it does not take is left out, and a
+/// refusal of a code it does not know is an unknown refusal, its word
+/// kept at the head of the text. A key it takes given twice, one it
+/// needs missing, and an answer verb it does not know are errors still.
+/// Requests stay strict: the same additions to a request do not parse.
+/// Mutants: an unknown key refused; an unknown code refused; the word
+/// dropped from the text; a duplicate of a known key let through.
+#[test]
+fn a_reader_of_an_answer_tolerates_what_a_later_version_adds() {
+    let a = "a1".repeat(16);
+    let commit = "0f".repeat(32);
+    for (line, reply) in [
+        (
+            format!("done commit={commit} at=9"),
+            Reply::Done([0x0f; 32]),
+        ),
+        ("accepted queue=3".into(), Reply::Accepted),
+        ("gone why=x z=y".into(), Reply::Gone),
+        (
+            format!("{} why=no-row", snap(3, 41, 19).line()),
+            snap(3, 41, 19),
+        ),
+        (
+            format!(
+                "cuts later=1 attachment={a} state=none count=7 group=none opens=none rewound=5"
+            ),
+            Reply::Cuts(CutsReply {
+                attachment: A,
+                state: None,
+                count: 7,
+                newest: None,
+                rewound: 5,
+            }),
+        ),
+        (
+            format!("{} encrypted=no", volume(true, None).line()),
+            volume(true, None),
+        ),
+        ("data len=2 crc=1".into(), Reply::Data(vec![0; 2])),
+        (
+            "refused quota the volume is over its quota".into(),
+            Reply::Refused(
+                Code::Unrecognized,
+                "quota the volume is over its quota".into(),
+            ),
+        ),
+        (
+            "refused quota".into(),
+            Reply::Refused(Code::Unrecognized, "quota ".into()),
+        ),
+    ] {
+        assert_eq!(Reply::parse(&line), Ok(reply), "{line}");
+    }
+    for bad in [
+        format!("done commit={commit} commit={commit}"),
+        "done at=9".into(),
+        "done now".into(),
+        "finished commit=00".into(),
+        "refused ".into(),
+        format!("{} size=1", volume(true, None).line()),
+    ] {
+        assert!(Reply::parse(&bad).is_err(), "`{bad}` parsed");
+    }
+    for bad in [
+        "cuts later=1",
+        "volume later=1",
+        "look name=t at=9",
+        "read off=0 len=4096 at=9",
+    ] {
+        assert!(Request::parse(bad).is_err(), "`{bad}` parsed");
+    }
+}
+
+/// A `data` answer carries its bytes after its line, exactly as many as
+/// it says: they are read whole, and a connection that ends before they
+/// do is an error and not a short answer. A `data` over [`READ_MAX`]
+/// does not parse, so a reader never allocates more. Mutants: the bytes
+/// left unread; a short read taken as the answer; the length unbounded.
+#[test]
+fn a_data_answer_carries_its_bytes() {
+    let bytes: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+    let mut wire = Reply::Data(bytes.clone()).line().into_bytes();
+    wire.push(b'\n');
+    wire.extend_from_slice(&bytes);
+    wire.extend_from_slice(b"after");
+    let mut reader = Cursor::new(wire.clone());
+    assert_eq!(
+        Reply::read(&mut reader).ok(),
+        Some(Reply::Data(bytes.clone()))
+    );
+    let mut rest = Vec::new();
+    io::Read::read_to_end(&mut reader, &mut rest).expect("read");
+    assert_eq!(rest, b"after", "the answer took more than its bytes");
+    assert_eq!(Reply::Data(bytes.clone()).payload(), &bytes[..]);
+    assert!(Reply::Accepted.payload().is_empty());
+    let short = &wire[..wire.len() - "after".len() - 1];
+    let e = Reply::read(&mut Cursor::new(short)).expect_err("a byte is missing");
+    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
+    assert!(Reply::parse(&format!("data len={}", READ_MAX + 1)).is_err());
+    assert!(Reply::parse("data len=18446744073709551616").is_err());
+    // An answer that is not `data` reads its line and nothing after it.
+    let mut reader = Cursor::new(b"accepted\nafter".to_vec());
+    assert_eq!(Reply::read(&mut reader).ok(), Some(Reply::Accepted));
+    assert_eq!(reader.position(), 9);
+}
+
+/// A `read` names a range of whole blocks of 1 to [`READ_MAX`] bytes;
+/// any other does not parse (and is `malformed` at the daemon), nor
+/// does `volume` with a key. Mutants: the alignment, the bound or the
+/// floor dropped.
+#[test]
+fn a_read_names_whole_blocks_within_the_limit() {
+    for (offset, len) in [(0, 4096), (4096, READ_MAX), (u64::MAX - 4095, 4096)] {
+        assert!(ReadRange::new(offset, len).is_ok(), "{offset} {len}");
+    }
+    for (offset, len) in [
+        (0, 0),
+        (0, 4095),
+        (0, 4097),
+        (1, 4096),
+        (2048, 4096),
+        (0, READ_MAX + 4096),
+        (u64::MAX, 4096),
+    ] {
+        assert!(ReadRange::new(offset, len).is_err(), "{offset} {len}");
+        assert!(
+            Request::parse(&format!("read off={offset} len={len}")).is_err(),
+            "{offset} {len}"
+        );
+    }
+    for bad in [
+        "read",
+        "read off=0",
+        "read len=4096",
+        "read off=0 len=4096 off=0",
+        "read off=x len=4096",
+        "read off=0 len=-4096",
+        "read off=0 len=18446744073709551616",
+        "volume id=1",
+        "volume ",
+    ] {
+        assert!(Request::parse(bad).is_err(), "`{bad}` parsed");
+    }
+}
+
 /// Mutant: a key taken twice, a key of another verb, or a value parsed
 /// loosely.
 #[test]
@@ -405,7 +638,6 @@ fn a_line_that_is_not_exactly_a_request_does_not_parse() {
         "accepted now",
         "done",
         "done commit=00",
-        "refused nope why",
         &format!("cuts attachment={a} state=none count=1 group=3 opens=none rewound=0"),
         // The `cuts` answer of version 2, which has no rewind mark.
         &format!("cuts attachment={a} state=none count=1 group=none opens=none"),
@@ -417,7 +649,6 @@ fn a_line_that_is_not_exactly_a_request_does_not_parse() {
         &snap_line.replace("number=3", "number=x"),
         &snap_line.replace("manifest-len=19", "manifest-len=4294967296"),
         &snap_line.replace("manifest-hash=40", "manifest-hash="),
-        &format!("{snap_line} why=no-row"),
         &unreadable_line.replace("no-row", "nope"),
         &unreadable_line.replace(" why=no-row", ""),
         &unreadable_line.replace("commit=0e", "commit="),
@@ -453,11 +684,12 @@ mod socket {
     /// A daemon of an earlier version greets with its own greeting, and
     /// its answer is not read, even one that would parse: the client
     /// gives an error that names both greetings and the deploy order
-    /// (version 3, M2.7b-1). Mutant: the greeting not compared.
+    /// (version 3, M2.7b-1; version 4, M3.3). Mutant: the greeting not
+    /// compared.
     #[test]
     fn a_daemon_of_an_earlier_version_is_not_read() {
         use std::io::{BufRead, Write};
-        for version in [1, 2] {
+        for version in [1, 2, 3] {
             let dir = dir();
             let path = dir.path().join("old.sock");
             let listener = UnixListener::bind(&path).expect("bound");
@@ -487,6 +719,45 @@ mod socket {
                     && why.contains("deploy them together"),
                 "{why}"
             );
+        }
+    }
+
+    /// The client reads a `data` answer's bytes after its line, and
+    /// refuses a `data` of another length than its `read` asked for
+    /// (M3.3). Mutants: the bytes left unread; the length not compared.
+    #[test]
+    fn a_read_is_answered_with_its_bytes_and_only_its_length() {
+        use std::io::{BufRead, Write};
+        let bytes: Vec<u8> = (0..8192u32).map(|i| (i % 253) as u8).collect();
+        for (asked, answered) in [(8192, 8192), (4096, 8192), (12288, 8192)] {
+            let dir = dir();
+            let path = dir.path().join("data.sock");
+            let listener = UnixListener::bind(&path).expect("bound");
+            let sent = bytes[..answered].to_vec();
+            let daemon = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accepted");
+                let mut reader = io::BufReader::new(stream.try_clone().expect("cloned"));
+                let (mut greeting, mut request) = (String::new(), String::new());
+                reader.read_line(&mut greeting).expect("read");
+                reader.read_line(&mut request).expect("read");
+                let mut stream = stream;
+                let answer = format!("{HELLO}\n{}\n", Reply::Data(sent.clone()).line());
+                stream.write_all(answer.as_bytes()).expect("written");
+                stream.write_all(&sent).expect("written");
+                request
+            });
+            let asked_for = read(4096, asked);
+            let answer = ask(&path, &asked_for, &[], Duration::from_secs(10));
+            assert_eq!(
+                daemon.join().ok(),
+                Some(format!("read off=4096 len={asked}\n"))
+            );
+            if asked == answered {
+                assert_eq!(answer.ok(), Some(Reply::Data(bytes.clone())));
+            } else {
+                let e = answer.expect_err("a data of another length");
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            }
         }
     }
 

@@ -1204,6 +1204,11 @@ fn the_other_refusals_wait_withdraw_or_stop() {
             Code::Malformed,
             Code::Peer,
             Code::Store,
+            // `read`'s refusals and a code this agent does not know
+            // (protocol 4, M3.3).
+            Code::Range,
+            Code::Disk,
+            Code::Unrecognized,
         ] {
             rows.push((
                 "stops",
@@ -1222,6 +1227,14 @@ fn the_other_refusals_wait_withdraw_or_stop() {
             Reply::Unreadable(UnreadableReply {
                 commit: COMMIT,
                 why: skyzfs_control::Unread::NoRow,
+            }),
+            Reply::Data(vec![0; 4096]),
+            Reply::Volume(skyzfs_control::VolumeReply {
+                id: [1; 16],
+                size: 1 << 20,
+                block: 4096,
+                uploads: true,
+                base: None,
             }),
         ] {
             rows.push((
@@ -1691,6 +1704,14 @@ fn a_publish_older_than_its_bound_is_given_up_once_no_request_can_pend() {
             commit: COMMIT,
             why: skyzfs_control::Unread::NoRow,
         }),
+        Reply::Data(vec![0; 4096]),
+        Reply::Volume(skyzfs_control::VolumeReply {
+            id: [1; 16],
+            size: 1 << 20,
+            block: 4096,
+            uploads: true,
+            base: None,
+        }),
     ];
     let codes = [
         Code::Name,
@@ -1710,6 +1731,9 @@ fn a_publish_older_than_its_bound_is_given_up_once_no_request_can_pend() {
         Code::Ended,
         Code::NoAnswer,
         Code::Store,
+        Code::Range,
+        Code::Disk,
+        Code::Unrecognized,
     ];
     answers.extend(codes.map(|code| Reply::Refused(code, String::new())));
     let mut wrong = Vec::new();
@@ -1729,10 +1753,14 @@ fn a_publish_older_than_its_bound_is_given_up_once_no_request_can_pend() {
                     | Code::Version
                     | Code::Malformed
                     | Code::Peer
-                    | Code::Store,
+                    | Code::Store
+                    | Code::Range
+                    | Code::Disk,
                 _
             )
         );
+        // A code this agent does not know is the daemon's silence, kept
+        // until `held_until` (F3 of #195's review, the lead's ruling (a)).
         let kind = match answer {
             Reply::Done(_) => "look",
             _ if ends => "end",
@@ -2317,6 +2345,32 @@ fn a_person_gives_up_in_the_order_of_every_give_up() {
             by(Person::GiveUp, asked()),
             seen()
                 .refused(Code::NoAnswer)
+                .withdrawn()
+                .looked(SnapSeen::Absent),
+            Action::Release,
+        ),
+        // A code this agent does not know is silence too (F3(a) and F7
+        // of #195's review): a later daemon may have taken the request.
+        (
+            "asked, refused with an unknown code",
+            by(Person::GiveUp, asked()),
+            seen().refused(Code::Unrecognized).looked(SnapSeen::Absent),
+            Action::Wait,
+        ),
+        (
+            "asked, refused with an unknown code, at held_until",
+            by(Person::GiveUp, asked()),
+            seen()
+                .refused(Code::Unrecognized)
+                .looked(SnapSeen::Absent)
+                .at(UNTIL),
+            Action::Release,
+        ),
+        (
+            "asked, refused with an unknown code after a withdraw answered",
+            by(Person::GiveUp, asked()),
+            seen()
+                .refused(Code::Unrecognized)
                 .withdrawn()
                 .looked(SnapSeen::Absent),
             Action::Release,

@@ -744,6 +744,24 @@ pub fn ask(ask: &Ask, asker: impl FnOnce(&Path, &Request, &[u8]) -> io::Result<R
         publish.manifest = manifest.len();
     }
     match asker(&socket, &request, &manifest) {
+        // `read`'s bytes go to its file, and its line is printed.
+        Ok(reply @ Reply::Data(_)) => match &ask.out {
+            Some(out) => match std::fs::write(out, reply.payload()) {
+                Ok(()) => Output {
+                    exit: Exit::Done,
+                    out: format!("{}\n", reply.line()),
+                    err: String::new(),
+                },
+                Err(e) => Output::error(format!("writing {}: {e}", out.display())),
+            },
+            None => Output::error("bytes were read and there is no file to write them to"),
+        },
+        // A `read` answered with neither its bytes nor a refusal (a
+        // daemon that misbehaves) writes no file and does not end well.
+        Ok(reply) if ask.out.is_some() && !reply.refused() => Output::error(format!(
+            "the daemon answered `{}`, not the bytes asked for",
+            reply.line()
+        )),
         Ok(reply) => Output {
             exit: if reply.refused() {
                 Exit::Error

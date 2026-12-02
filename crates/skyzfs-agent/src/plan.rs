@@ -616,7 +616,10 @@ pub fn plan(publish: &Publish, seen: &Seen) -> Action {
 /// `no-upload`) is read as one away, as the age bound reads it, until a
 /// withdraw of this agent's own has been answered: skyzfsd answers
 /// `progress` `refused no-answer` when its uploader is in a long step, and
-/// a request of the publish may still land (B1 of #149's review).
+/// a request of the publish may still land (B1 of #149's review). A code
+/// this agent does not know is read so too: a later daemon of the same
+/// greeting may mean by it that the request was taken (F3(a) and F7 of
+/// #195's review), as [`ends`] reads it at the age bound.
 fn given_up(publish: &Publish, seen: &Seen) -> Action {
     let pool = &seen.pool;
     let silent = match &seen.daemon {
@@ -625,7 +628,10 @@ fn given_up(publish: &Publish, seen: &Seen) -> Action {
             !seen.withdrawn
                 && matches!(
                     answer,
-                    Reply::Refused(Code::Ended | Code::NoAnswer | Code::NoUpload, _)
+                    Reply::Refused(
+                        Code::Ended | Code::NoAnswer | Code::NoUpload | Code::Unrecognized,
+                        _
+                    )
                 )
         }
     };
@@ -819,6 +825,15 @@ fn qualifies(cuts: &CutsReply, count: &Count, taken: &Taken) -> bool {
 /// `no-answer`, `no-upload`). skyzfsd gives `busy` only to a `publish`
 /// it did not accept; here it can only be an ask's answer kept for a
 /// round, and the next round reads `progress` (S7 of the fourth look).
+///
+/// `range` and `disk` answer only `read`: each says a daemon this agent
+/// does not understand, as `other` and `malformed` do, and ends the
+/// request. A code this agent does not know (`Unrecognized`, protocol
+/// 4's tolerance rule) can come from a later daemon of the same
+/// greeting, and the agent cannot tell what it means of the request: it
+/// is read as the daemon's silence, so that a publish past its bound
+/// keeps its hold until the request's own expiry (`held_until`) and is
+/// released only then (F3 of #195's review, the lead's ruling (a)).
 fn ends(code: Code) -> bool {
     match code {
         Code::Rewound
@@ -833,8 +848,15 @@ fn ends(code: Code) -> bool {
         | Code::Malformed
         | Code::Peer
         | Code::Store
-        | Code::Other => true,
-        Code::Asked | Code::Busy | Code::Ended | Code::NoAnswer | Code::NoUpload => false,
+        | Code::Other
+        | Code::Range
+        | Code::Disk => true,
+        Code::Asked
+        | Code::Busy
+        | Code::Ended
+        | Code::NoAnswer
+        | Code::NoUpload
+        | Code::Unrecognized => false,
     }
 }
 
@@ -1005,9 +1027,14 @@ fn onward(publish: &Publish, taken: &Taken, asked: Option<(u64, u64)>, seen: &Se
             | Code::Malformed
             | Code::Peer
             | Code::Store
-            // `retire`'s refusal: no answer about a publish, so the
-            // daemon is not one this agent understands.
-            | Code::Other => Action::Stop(Stop::Refused(*code)),
+            // `retire`'s refusal, `read`'s two, and a code this agent
+            // does not know: no answer about a publish, so the daemon is
+            // not one this agent understands. The stop releases nothing;
+            // past the bound an unknown code is silence (see `ends`).
+            | Code::Other
+            | Code::Range
+            | Code::Disk
+            | Code::Unrecognized => Action::Stop(Stop::Refused(*code)),
         },
         // Not an answer about a publish: the daemon is not one this agent
         // understands. Seen again later.
@@ -1017,7 +1044,9 @@ fn onward(publish: &Publish, taken: &Taken, asked: Option<(u64, u64)>, seen: &Se
         | Reply::Snap(_)
         | Reply::Unreadable(_)
         | Reply::Retired
-        | Reply::Gone => Action::Wait,
+        | Reply::Gone
+        | Reply::Data(_)
+        | Reply::Volume(_) => Action::Wait,
     }
 }
 

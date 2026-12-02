@@ -119,13 +119,23 @@ pub(super) fn wake(path: &Path) {
     let _ = rustix::net::connect(&socket, &address);
 }
 
+/// The most bytes one write of an answer hands the socket.
+const WRITE_PIECE: usize = 16 * 1024;
+
 /// A connection whose request is read against one deadline: each read
 /// waits at most the time left before it, so that a peer that trickles
 /// its bytes holds the thread no longer than [`REQUEST_LIMIT`] (F3 of
-/// the review of #127). Its writes wait [`IO_LIMIT`] each.
+/// the review of #127). Its answer is written against a deadline of its
+/// own, as long and set at its first write: a `data` of up to 1 MiB
+/// takes many writes, and a peer that takes it a little at a time holds
+/// the thread no longer than that either (Gemini's review of #195).
 struct Timed<'a> {
     stream: &'a UnixStream,
     until: Instant,
+    /// How long the answer is given, from its first write.
+    answer_limit: Duration,
+    /// The answer's deadline, once its first write is made.
+    answer_until: Option<Instant>,
 }
 
 impl Read for Timed<'_> {
@@ -144,7 +154,25 @@ impl Read for Timed<'_> {
 
 impl Write for Timed<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        (&mut &*self.stream).write(buf)
+        let limit = self.answer_limit;
+        let until = *self
+            .answer_until
+            .get_or_insert_with(|| Instant::now() + limit);
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the answer was not taken within its limit",
+            ));
+        }
+        self.stream.set_write_timeout(Some(left))?;
+        // At most a piece at a time: Linux bounds by `SO_SNDTIMEO` each
+        // buffer a write of a Unix stream allocates, not the write, so
+        // one write of 1 MiB to a peer that takes a little at a time
+        // can go on long past its timeout. A piece needs about one
+        // buffer, and the answer ends within about twice its limit.
+        let piece = &buf[..buf.len().min(WRITE_PIECE)];
+        (&mut &*self.stream).write(piece)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -329,6 +357,8 @@ fn serve(
         let mut timed = Timed {
             stream: &stream,
             until,
+            answer_limit: request_limit,
+            answer_until: None,
         };
         // Whether this request was dropped for its client: read from the
         // check itself, so that a socket error of the same kind is not

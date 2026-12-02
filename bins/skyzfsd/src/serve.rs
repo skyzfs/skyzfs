@@ -895,10 +895,11 @@ async fn lookup_of(remote: Remote) -> handler::Lookup<crate::upload::Refs> {
 
 /// Make the channel at `path` (M2.5-2): answered by the uploader through
 /// `requests` where `answers` holds the attachment it serves, with the
-/// count of cuts asked at the store's desk it holds and `look` asked of
-/// the refs of the volume's place in object storage it holds, through a
-/// client of the channel's own (M2.6a), and refused `no-upload` with
-/// `answers`' reason otherwise. A channel that cannot be
+/// count of cuts asked at the store's desk in `served` and `look` asked
+/// of the refs of the volume's place in object storage it holds, through
+/// a client of the channel's own (M2.6a), and refused `no-upload` with
+/// `answers`' reason otherwise. Either way it answers `read` at that
+/// desk and `volume` from `served` (protocol 4, M3.3). A channel that cannot be
 /// made is said, and the volume is served all the same: serving it comes
 /// before publishing it (this module's reading; the design leaves the
 /// channel to M2.5).
@@ -909,24 +910,30 @@ async fn lookup_of(remote: Remote) -> handler::Lookup<crate::upload::Refs> {
 /// with the test hooks).
 fn open_channel(
     path: &Path,
-    answers: Result<([u8; 16], Arc<Desk>, Remote), String>,
+    served: handler::Served,
+    answers: Result<([u8; 16], Remote), String>,
     requests: tokio::sync::mpsc::Sender<skyzfs_upload::Control>,
     post: ChannelPost,
     record: impl FnOnce(control::Handler) -> control::Handler,
 ) -> Option<Channel> {
     let no_upload = ChannelStateShown::NoUpload;
+    let limit = control::ANSWER_LIMIT;
     let (handler, state) = match answers {
-        Ok((attachment, desk, remote)) => {
+        Ok((attachment, remote)) => {
             let lookup = move || lookup_of(remote);
-            match handler::uploader(attachment, requests, desk, lookup, control::ANSWER_LIMIT) {
+            let again = handler::Served {
+                volume: served.volume,
+                desk: Arc::clone(&served.desk),
+            };
+            match handler::uploader(attachment, requests, served, lookup, limit) {
                 Ok(handler) => (handler, ChannelStateShown::Uploads),
                 Err(e) => (
-                    handler::no_upload(format!("the channel's runtime: {e}")),
+                    handler::no_upload(format!("the channel's runtime: {e}"), again, limit),
                     no_upload,
                 ),
             }
         }
-        Err(why) => (handler::no_upload(why), no_upload),
+        Err(why) => (handler::no_upload(why, served, limit), no_upload),
     };
     post(ChannelShown {
         state,
@@ -1132,6 +1139,16 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let _lock = ready.store.share_lock();
     let (number, shape) = (ready.number, ready.shape);
     let identity = ready.store.identity();
+    // What the channel's `volume` answers (protocol 4, M3.3). No volume
+    // is made from a commit before M3's clone: its base is none.
+    let volume_file = ready.store.volume();
+    let volume_shown = control::VolumeReply {
+        id: volume_file.id,
+        size: volume_file.size,
+        block: volume_file.block_size,
+        uploads: false,
+        base: None,
+    };
     // The attachment this instance serves, for the channel's answers and
     // the uploader's publishes (M2.5-2): the record's nonce, which the
     // start has just written or, at a take-over, kept.
@@ -1281,11 +1298,13 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let no_upload = no_upload_why(uploads.as_ref());
     let mut uploads = uploads.filter(|u| u.started().found().is_some_and(|(f, _)| f.uploads()));
     // The uploader's calls on the store, answered on the queue's thread
-    // between its turns (M2.4c, decision 8).
-    let desk = uploads.as_ref().map(|_| {
+    // between its turns (M2.4c, decision 8), and the channel's `cuts` and
+    // `read` (M3.3): made with or without an uploader, since a daemon
+    // with none answers `read`.
+    let desk = {
         let wake = wake.clone();
         Desk::new(move || wake.wake())
-    });
+    };
     let mut fail_after = serve.hooks.fail_log_after;
     let delay = serve.hooks.commit_delay_ms.map(Duration::from_millis);
     let hold = serve.hooks.hold;
@@ -1329,15 +1348,14 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                         again.wake();
                     }
                 }
-                // The uploader's call, if one waits, answered from the
-                // store; at the queue's end the desk is closed and a call
-                // that waits is dropped, with the upload under way.
-                if let Some(desk) = &desk {
-                    if ended {
-                        desk.close();
-                    } else {
-                        desk.answer(pump.target());
-                    }
+                // The uploader's call, if one waits, and the channel's
+                // asks, answered from the store; at the queue's end the
+                // desk is closed and a call that waits is dropped, with
+                // the upload under way.
+                if ended {
+                    desk.close();
+                } else {
+                    desk.answer(pump.target());
                 }
             })
         })
@@ -1511,7 +1529,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         // what the status shows of the upload, and the channel its own.
         let (requests, inbox) = tokio::sync::mpsc::channel(handler::INBOX);
         let mut answers = Err(no_upload);
-        if let (Some(begun), Some(desk)) = (uploads.take(), desk) {
+        if let Some(begun) = uploads.take() {
             let board = board.clone();
             let kill = serve.hooks.kill_at;
             #[cfg(feature = "test-hooks")]
@@ -1536,14 +1554,18 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 inbox,
                 told,
             };
-            // The channel asks the store's count of cuts at the desk, and
-            // looks snapshots up in the volume's place.
-            let counts = Arc::clone(&desk);
+            // The channel looks snapshots up in the volume's place.
             let remote = begun.remote().clone();
-            match begun.begin(desk, publishes, move |shown| board.post_upload(shown), kill) {
+            let calls = Arc::clone(&desk);
+            match begun.begin(
+                calls,
+                publishes,
+                move |shown| board.post_upload(shown),
+                kill,
+            ) {
                 Ok(thread) => {
                     uploading = Some(thread);
-                    answers = attachment.clone().map(|a| (a, counts, remote));
+                    answers = attachment.clone().map(|a| (a, remote));
                 }
                 Err(e) => {
                     say(format_args!(
@@ -1563,8 +1585,15 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         };
         #[cfg(not(feature = "test-hooks"))]
         let recorded = |handler: control::Handler| handler;
+        // The channel asks the store's count of cuts and its reads at
+        // the desk.
+        let served = handler::Served {
+            volume: volume_shown,
+            desk,
+        };
         channel = open_channel(
             &records.volume_run_dir().join(control::SOCKET),
+            served,
             answers,
             requests,
             Arc::new(move |shown| to_board.post_channel(shown)),
@@ -4475,8 +4504,20 @@ mod tests {
         let taken = || std::mem::take(&mut *posts.lock().expect("posts"));
         let why = no_upload_why(None);
         assert!(why.contains("no place in object storage"), "{why}");
+        let volume = skyzfs_control::VolumeReply {
+            id: [7; 16],
+            size: 1 << 30,
+            block: 4096,
+            uploads: true,
+            base: None,
+        };
+        let served = || handler::Served {
+            volume,
+            desk: Desk::new(|| {}),
+        };
         let channel = open_channel(
             &path,
+            served(),
             Err(why.clone()),
             requests.clone(),
             post.clone(),
@@ -4485,6 +4526,15 @@ mod tests {
         .expect("made");
         let reply = ask(&path, &Request::Cuts, &[], IO_LIMIT).expect("answered");
         assert_eq!(reply, Reply::Refused(Code::NoUpload, why));
+        // Without uploads the volume is still said (protocol 4, M3.3).
+        let reply = ask(&path, &Request::Volume, &[], IO_LIMIT).expect("answered");
+        assert_eq!(
+            reply,
+            Reply::Volume(skyzfs_control::VolumeReply {
+                uploads: false,
+                ..volume
+            })
+        );
         assert!(channel.close());
         let quiet = ChannelShown {
             state: ChannelStateShown::NoUpload,
@@ -4498,13 +4548,19 @@ mod tests {
                     answered: 1,
                     hung_up: Some(0),
                     ..quiet
+                },
+                ChannelShown {
+                    answered: 2,
+                    hung_up: Some(0),
+                    ..quiet
                 }
             ]
         );
 
         let channel = open_channel(
             &path,
-            Ok(([1; 16], Desk::new(|| {}), placed())),
+            served(),
+            Ok(([1; 16], placed())),
             requests.clone(),
             post.clone(),
             |h| h,
@@ -4522,7 +4578,8 @@ mod tests {
         let nowhere = keep.path().join("missing").join(SOCKET);
         assert!(open_channel(
             &nowhere,
-            Ok(([1; 16], Desk::new(|| {}), placed())),
+            served(),
+            Ok(([1; 16], placed())),
             requests,
             post,
             |h| h

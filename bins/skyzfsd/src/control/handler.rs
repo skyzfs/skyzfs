@@ -16,6 +16,12 @@
 //! uploader's own lookups are steps of its publishes, not answers to the
 //! agent. A look is answered while the uploader steps, after it has
 //! stopped, and after it has ended.
+//!
+//! Nor are `read` and `volume` (protocol 4, M3.3), which a daemon
+//! answers with or without an uploader ([`Served`]): `read` is asked at
+//! the store's desk as `cuts` is ([`Desk::read_now`]), and `volume` is
+//! what the daemon serves, known at its start. A daemon with no uploader
+//! refuses every other request `no-upload`.
 
 use std::future::Future;
 use std::io;
@@ -30,7 +36,8 @@ use skyzfs_upload::{Answer, Control};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    code_of, reply_of, retired_reply, seen_reply, Code, CutsReply, Handler, Reply, Request,
+    code_of, reply_of, retired_reply, seen_reply, Code, CutsReply, Handler, ReadRange, Reply,
+    Request, VolumeReply,
 };
 use crate::upload::Runtime;
 
@@ -39,9 +46,45 @@ use crate::upload::Runtime;
 /// the uploader then skips.
 pub const INBOX: usize = 16;
 
-/// A handler that refuses every request `no-upload`, saying `why`.
-pub fn no_upload(why: String) -> Handler {
-    Box::new(move |_: &Request, _: Vec<u8>| Reply::Refused(Code::NoUpload, why.clone()))
+/// What a daemon answers `read` and `volume` from, with or without an
+/// uploader.
+pub struct Served {
+    /// What `volume` answers but for `uploads`, which the handler sets:
+    /// the volume's id, size, block size and base.
+    pub volume: VolumeReply,
+    /// The store's desk, where `read` is asked (and, with an uploader,
+    /// `cuts`).
+    pub desk: Arc<Desk>,
+}
+
+/// A handler that answers `read` and `volume` from `served` and refuses
+/// every other request `no-upload`, saying `why`. Each read is waited
+/// for at most `limit`. Where the channel's runtime cannot be made,
+/// `read` is refused `ended`, saying so.
+pub fn no_upload(why: String, served: Served, limit: Duration) -> Handler {
+    let Served { volume, desk } = served;
+    let volume = VolumeReply {
+        uploads: false,
+        ..volume
+    };
+    let runtime = crate::upload::runtime().map_err(|e| format!("the channel's runtime: {e}"));
+    Box::new(move |request: &Request, _: Vec<u8>| match request {
+        Request::Volume => Reply::Volume(volume),
+        Request::Read(range) => match &runtime {
+            Ok(runtime) => {
+                let waiter = Waiter {
+                    runtime,
+                    limit,
+                    began: std::time::Instant::now(),
+                };
+                match read(&waiter, &desk, &volume, *range) {
+                    Ok(reply) | Err(reply) => reply,
+                }
+            }
+            Err(why) => Reply::Refused(Code::Ended, why.clone()),
+        },
+        _ => Reply::Refused(Code::NoUpload, why.clone()),
+    })
 }
 
 /// What `look` reads: the volume's refs object in object storage,
@@ -54,9 +97,10 @@ pub struct Lookup<R> {
 }
 
 /// A handler that asks the uploader through `inbox` (read by
-/// `Uploader::run_with`), the store's count of cuts at `desk`, and
-/// `look`s of what `lookup` makes, for the daemon that serves
-/// `attachment`. Each answer is waited for at most `limit`
+/// `Uploader::run_with`), the store's count of cuts and its reads at
+/// `served`'s desk, and `look`s of what `lookup` makes, for the daemon
+/// that serves `attachment`, and answers `volume` from `served`. Each
+/// answer is waited for at most `limit`
 /// ([`ANSWER_LIMIT`](super::ANSWER_LIMIT) in the daemon), and a
 /// `publish`, which asks the desk and then the uploader, waits for both
 /// within it. `lookup` is
@@ -65,7 +109,7 @@ pub struct Lookup<R> {
 pub fn uploader<R, F>(
     attachment: [u8; 16],
     inbox: mpsc::Sender<Control>,
-    desk: Arc<Desk>,
+    served: Served,
     lookup: impl FnOnce() -> F,
     limit: Duration,
 ) -> io::Result<Handler>
@@ -77,6 +121,11 @@ where
     // with time to limit the wait. The runtime's I/O is the lookup's
     // client, and its drop does not wait for a name lookup that hangs
     // (`crate::upload::Runtime`).
+    let Served { volume, desk } = served;
+    let volume = VolumeReply {
+        uploads: true,
+        ..volume
+    };
     let runtime = crate::upload::runtime()?;
     let lookup = runtime.block_on(lookup())?;
     Ok(Box::new(move |request: &Request, manifest: Vec<u8>| {
@@ -90,6 +139,7 @@ where
             desk: &desk,
             lookup: &lookup,
             attachment,
+            volume: &volume,
         };
         match answer(&waiter, &asked, request, manifest) {
             Ok(reply) | Err(reply) => reply,
@@ -124,6 +174,7 @@ struct Asked<'a, R> {
     desk: &'a Desk,
     lookup: &'a Lookup<R>,
     attachment: [u8; 16],
+    volume: &'a VolumeReply,
 }
 
 fn answer<R: RefStore>(
@@ -137,6 +188,7 @@ fn answer<R: RefStore>(
         desk,
         lookup,
         attachment,
+        volume,
     } = *asked;
     Ok(match request {
         Request::Cuts => {
@@ -205,7 +257,60 @@ fn answer<R: RefStore>(
             )?;
             retired_reply(&wait(waiter, rx, &RETIRE_AGAIN)?)
         }
+        Request::Read(range) => read(waiter, desk, volume, *range)?,
+        Request::Volume => Reply::Volume(*volume),
     })
+}
+
+/// The volume's bytes in `range`, read at the desk on the store's queue
+/// and waited for at most the waiter's limit. A range not wholly inside
+/// the volume is `range` and asks nothing of the store; a read the disk
+/// failed, or one of a failed volume, is `disk`; a closed desk is `ended`, as for `cuts`.
+fn read(
+    waiter: &Waiter<'_>,
+    desk: &Desk,
+    volume: &VolumeReply,
+    range: ReadRange,
+) -> Result<Reply, Reply> {
+    let len = u64::try_from(range.len).unwrap_or(u64::MAX);
+    if range
+        .offset
+        .checked_add(len)
+        .is_none_or(|end| end > volume.size)
+    {
+        return Err(Reply::Refused(
+            Code::Range,
+            format!(
+                "{len} bytes from {} are not inside the volume's {}",
+                range.offset, volume.size
+            ),
+        ));
+    }
+    let first = range.offset / skyzfs_blk::BLOCK_SIZE;
+    let blocks = range.len / skyzfs_blk::BLOCK_USIZE;
+    match waiter.within(desk.read_now(first, blocks))? {
+        Some(Some(Ok(buf))) => Ok(Reply::Data(buf.to_vec())),
+        // The range was checked against the volume above, so any error of
+        // the store, `InvalidInput` included, is one of its disk: an
+        // EINVAL of the direct read is the disk's and not the asker's
+        // (N4 of the review of #195).
+        Some(Some(Err(e))) => Err(Reply::Refused(
+            Code::Disk,
+            format!("the volume's disk failed the read: {e}"),
+        )),
+        Some(None) => Err(Reply::Refused(
+            Code::Ended,
+            "the store is no longer served".into(),
+        )),
+        None => Err(Reply::Refused(
+            Code::NoAnswer,
+            format!(
+                "the store did not read within what was left of the request's {} s: its \
+                 queue takes no turn, or writes keep overlapping the range",
+                waiter.limit.as_secs_f64()
+            ),
+        )),
+    }
 }
 
 /// What `snap/<name>` is in object storage, read within the waiter's

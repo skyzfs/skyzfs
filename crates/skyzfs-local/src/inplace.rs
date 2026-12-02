@@ -510,6 +510,10 @@ impl Mutants {
     /// highest group seen: M2.6a's first form, which a cut whose group
     /// errs low followed by a rewind by `-F` gets past.
     pub(crate) const REWIND_BY_PREVIOUS: u128 = 1 << 75;
+    /// A read of the volume for the channel (`read_volume`) is made
+    /// beside an overlapping write on the I/O threads, which it may see
+    /// in part (work package M3.3).
+    pub(crate) const VOLUME_READ_BESIDE_WRITE: u128 = 1 << 76;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -3140,6 +3144,80 @@ impl<D: Dir> InPlace<D> {
             next,
             copied,
         })
+    }
+
+    /// Read the volume from block `first` on, as many blocks as `buf`
+    /// holds, as the store holds it now: what the daemon's channel
+    /// answers to `read` (M3.3), outside the kernel's requests.
+    ///
+    /// It reads the home image, which is the volume in this store (a
+    /// hole reads as zeros, as it does to the kernel), by direct I/O
+    /// where the store's I/O is direct, on the caller's thread (the
+    /// queue's), so that no request is received while it reads. Every
+    /// write acknowledged before the call is in it: an acknowledged
+    /// write is on the image. It never sees part of a write: while a
+    /// write or a write-zeroes on the I/O threads overlaps the range
+    /// (one handed to them whose completion has not been taken back), it
+    /// reads nothing and answers `Ok(false)`, and the caller asks again
+    /// after its next turn; a direct read beside an overlapping direct
+    /// write may see part of it on a file system (the module's "How it
+    /// executes"). So the range is read as of an instant between the
+    /// kernel's requests, with each write in it whole or not at all: a
+    /// write received and not yet acknowledged is in it whole if it was
+    /// executed. A request waiting in the queue (behind a flush, or for
+    /// the intent map) has not touched the image and is not in it. Under
+    /// writes that keep overlapping the range the read waits as long as
+    /// they do (the channel's answer limit ends that wait), which
+    /// coding takes as the conservative reading: the design asks this
+    /// read of a pool that nothing imports (§5.4). `Ok(true)`: `buf`
+    /// holds the range. A range past the volume's end, and a buffer of
+    /// no block, are refused (`InvalidInput`), and nothing is read. A
+    /// failed volume refuses every read, as it does the kernel's: what a
+    /// failed write or sync left on the image is not its content.
+    ///
+    /// "Never part of a write" holds within one instance of the store. A
+    /// write that a killed instance had applied in part stays so on the
+    /// image until the kernel issues it again to the next instance, whose
+    /// `busy` does not know of it: in that window after a take-over a
+    /// read may see part of it. Only a pool that something imports has
+    /// such a write, and M3's reader reads a pool that nothing imports
+    /// (design §5.4); F5 of the review of #195.
+    ///
+    /// The store holds the whole volume (design §5.1, `complete`): with
+    /// the fetch of M3.1, a range that is not here goes through it.
+    pub fn read_volume(&mut self, first: u64, buf: &mut Buf) -> io::Result<bool> {
+        let blocks = self.geometry.size_bytes() / skyzfs_blk::BLOCK_SIZE;
+        let len = u64::try_from(buf.blocks()).unwrap_or(u64::MAX);
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the volume is read into a buffer of at least one block",
+            ));
+        }
+        if first.checked_add(len).is_none_or(|end| end > blocks) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("blocks {first} and {len} after it lie past the volume's {blocks}"),
+            ));
+        }
+        if self.failed {
+            return Err(io::Error::other("the volume has failed"));
+        }
+        let at = first * skyzfs_blk::BLOCK_SIZE;
+        let end = at + len * skyzfs_blk::BLOCK_SIZE;
+        let beside_a_write = self
+            .busy
+            .values()
+            .any(|&(from, to, write)| write && from < end && at < to);
+        if beside_a_write && !self.mutants.has(Mutants::VOLUME_READ_BESIDE_WRITE) {
+            return Ok(false);
+        }
+        if self.io.direct {
+            self.home.read_direct_at(at, buf)?;
+        } else {
+            self.home.read_at(at, buf)?;
+        }
+        Ok(true)
     }
 
     /// Read the blocks at `places` into `buf`, a block each, in order:

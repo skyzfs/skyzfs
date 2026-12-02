@@ -364,7 +364,11 @@ pub fn channel(mut handler: Handler, mut lines: Lines) -> Handler {
             Request::Retire(r) => {
                 lines.publish(PublishLine::Retire { commit: r.commit }, &r.name, &reply)
             }
-            Request::Cuts | Request::Progress(_) | Request::Look(_) => {}
+            Request::Cuts
+            | Request::Progress(_)
+            | Request::Look(_)
+            | Request::Read(_)
+            | Request::Volume => {}
         }
         reply
     })

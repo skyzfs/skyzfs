@@ -298,6 +298,13 @@ async fn a_closed_desk_answers_as_a_store_that_holds_nothing() {
         .expect("the ask of the count wakes the queue's thread")
         .expect("the ask of the count woke the queue's thread");
     assert!(!count.is_finished(), "nobody has given the count");
+    let reading = Arc::clone(&desk);
+    let read = tokio::spawn(async move { reading.read_now(0, 1).await.map(|r| r.is_ok()) });
+    tokio::time::timeout(Duration::from_secs(10), woken.recv())
+        .await
+        .expect("the ask of a read wakes the queue's thread")
+        .expect("the ask of a read woke the queue's thread");
+    assert!(!read.is_finished(), "nobody has read");
 
     desk.close();
     let answer = tokio::time::timeout(Duration::from_secs(10), call)
@@ -310,6 +317,11 @@ async fn a_closed_desk_answers_as_a_store_that_holds_nothing() {
         .expect("the ask of the count waiting ends at the close")
         .expect("the task");
     assert_eq!(counted, None, "no count: the store is no longer served");
+    let read = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("the read waiting ends at the close")
+        .expect("the task");
+    assert_eq!(read, None, "no read: the store is no longer served");
 
     let mut after = Queued::new(Arc::clone(&desk));
     assert!(after.uploadable().await.is_none());
@@ -367,6 +379,10 @@ impl Store for ClosingAtTheSync {
 
     fn cuts(&mut self) -> CutsNow {
         CutsNow::default()
+    }
+
+    fn read_volume(&mut self, _: u64, _: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
+        Err(std::io::Error::other("this store reads no volume"))
     }
 }
 
@@ -486,6 +502,133 @@ async fn the_count_of_cuts_is_read_through_the_desk_on_the_stores_thread() {
     );
     desk.close();
     let _ = queue.join();
+}
+
+/// A read of the volume through the desk (the channel's `read`, M3.3)
+/// is made on the store's thread at its next turn, with no call of the
+/// uploader waiting, and sees what was written; it is not a call. A
+/// range past the volume's end is the store's refusal, given as the
+/// answer. Once the desk is closed a read is answered with nothing, at
+/// once.
+#[tokio::test]
+async fn the_volume_is_read_through_the_desk_on_the_stores_thread() {
+    let mut fx = Fixture::new(59).await;
+    let mut store = fx.start();
+    fx.write(&mut store, 10, 0x10);
+    fx.write(&mut store, 255, 0xFF);
+
+    let (wake, woken) = std::sync::mpsc::channel();
+    let desk = Desk::new(move || {
+        let _ = wake.send(());
+    });
+    let queue = queue_thread(Arc::clone(&desk), store, woken);
+    let read = tokio::time::timeout(Duration::from_secs(5), desk.read_now(9, 3))
+        .await
+        .expect("the queue's thread reads at its next turn, with no call waiting")
+        .expect("the desk is open")
+        .expect("blocks 9 to 11 lie in the volume");
+    let block = 4096;
+    let mut want = vec![0u8; 3 * block];
+    want[block..2 * block].fill(0x10);
+    assert!(read.to_vec() == want, "blocks 9 to 11 read otherwise");
+    let last = tokio::time::timeout(Duration::from_secs(5), desk.read_now(255, 1))
+        .await
+        .expect("read at the next turn")
+        .expect("the desk is open")
+        .expect("block 255 is the volume's last");
+    assert!(last.to_vec() == vec![0xFF; block], "the last block");
+    let past = tokio::time::timeout(Duration::from_secs(5), desk.read_now(255, 2))
+        .await
+        .expect("read at the next turn")
+        .expect("the desk is open");
+    assert_eq!(
+        past.map(|_| ()).map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::InvalidInput),
+        "a range past the end is refused"
+    );
+    assert_eq!(desk.answered(), 0, "a read is not a call");
+    desk.close();
+    let _ = queue.join();
+    let after = tokio::time::timeout(Duration::from_secs(5), desk.read_now(0, 1)).await;
+    assert!(
+        matches!(after, Ok(None)),
+        "nothing, at once: the store is no longer served"
+    );
+}
+
+/// A read of the volume through the desk never sees a write in part
+/// (M3.3): while a write on the disk overlaps it, it stays at the desk
+/// turn after turn, and it is made at the turn after the write's
+/// completion is taken back, with the write in it whole. The queue's
+/// thread here takes completions and then answers the desk, as the
+/// daemon's does.
+#[tokio::test]
+async fn a_read_through_the_desk_waits_for_an_overlapping_write_on_the_disk() {
+    use skyzfs_blk::{BlockTarget, Op, Request, RequestId};
+
+    let fx = Fixture::new(61).await;
+    let mut store = fx.start();
+    fx.disk.hold_direct_io(1);
+    store
+        .submit(Request {
+            id: RequestId(1_000_000),
+            op: Op::Write {
+                offset: 10 * 4096,
+                data: Buf::filled(1, 0x5A),
+            },
+        })
+        .expect("the write is taken");
+    let began = Instant::now();
+    while fx.disk.held_waiters() == 0 {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "the write is held"
+        );
+        std::thread::yield_now();
+    }
+
+    let (wake, woken) = std::sync::mpsc::channel();
+    let desk = Desk::new(move || {
+        let _ = wake.send(());
+    });
+    let turns = Arc::new(AtomicU64::new(0));
+    let queue = std::thread::spawn({
+        let desk = Arc::clone(&desk);
+        let turns = Arc::clone(&turns);
+        move || {
+            let mut done = Vec::new();
+            loop {
+                let _ = woken.recv_timeout(Duration::from_millis(5));
+                if desk.closed() {
+                    return (store, done);
+                }
+                store.poll(&mut done);
+                desk.answer(&mut store);
+                turns.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let reading = Arc::clone(&desk);
+    let read = tokio::spawn(async move { reading.read_now(9, 3).await });
+    let waited = turns.load(Ordering::SeqCst);
+    while turns.load(Ordering::SeqCst) < waited + 20 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let early = read.is_finished();
+    fx.disk.release_direct_io();
+    let read = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the read is made once the write is taken back")
+        .expect("the task");
+    desk.close();
+    let (_store, done) = queue.join().expect("the queue's thread");
+    assert!(!early, "the read was made while the write was on the disk");
+    assert!(done.iter().all(|c| c.result.is_ok()) && done.len() == 1);
+    let read = read.expect("the desk is open").expect("blocks 9 to 11");
+    let block = 4096;
+    let mut want = vec![0u8; 3 * block];
+    want[block..2 * block].fill(0x5A);
+    assert!(read.to_vec() == want, "the write is in the read whole");
 }
 
 /// The count of cuts is given while the uploader's step waits on object

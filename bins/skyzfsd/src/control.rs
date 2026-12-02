@@ -7,7 +7,7 @@
 //! `skyzfs_upload::publish`'s (M2.5-1); this module carries the requests
 //! to the uploader and its answers back; since M2.7b-1 it also asks the
 //! uploader to retire a published snapshot (`retire`). The protocol
-//! (version 3), its limits and the client are `skyzfs_control`'s
+//! (version 4), its limits and the client are `skyzfs_control`'s
 //! (M2.6a), so that the agent does not link the daemon; they are
 //! re-exported here.
 //!
@@ -24,8 +24,8 @@
 //! own, and one request per connection: the daemon answers and closes.
 //! A connection whose request (the greeting, the request line and the
 //! manifest) is not whole within [`REQUEST_LIMIT`] is closed, however
-//! its bytes come (F3 of the review of #127), and the answer is written
-//! with [`IO_LIMIT`] for each write.
+//! its bytes come (F3 of the review of #127), and its answer is given
+//! as long again, from its first write, however the peer takes it.
 //!
 //! # A client that hung up
 //!
@@ -209,6 +209,8 @@ pub fn answer(
     };
     drop(reader);
     stream.write_all(format!("{HELLO}\n{}\n", reply.line()).as_bytes())?;
+    // A `data`'s bytes follow its line (protocol 4).
+    stream.write_all(reply.payload())?;
     stream.flush()?;
     Ok(reply)
 }
@@ -242,7 +244,7 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Result<(Request, Vec<u8
     // reads or records it: the request log writes names into lines of
     // tab-separated columns (a minor point of the review of #127).
     let name = match &request {
-        Request::Cuts => None,
+        Request::Cuts | Request::Read(_) | Request::Volume => None,
         Request::Publish(p) => Some(&p.name),
         Request::Progress(name) | Request::Withdraw(name) | Request::Look(name) => Some(name),
         Request::Retire(r) => Some(&r.name),

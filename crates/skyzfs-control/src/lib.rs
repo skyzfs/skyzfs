@@ -20,7 +20,15 @@
 //! the protocol's: the uploader's rule of a publish
 //! (`skyzfs_upload::publish`) applies these same ones, from here.
 //!
-//! # The protocol, version 3
+//! # The protocol, version 4
+//!
+//! Version 4 (work package M3.3) is version 3 with the verbs `read` and
+//! `volume`, the answers `data` and `volume`, the refusal codes `range`
+//! and `disk`, and a rule for what a reader does with what it does not
+//! know (below, "What a reader tolerates"). Every line of version 3
+//! reads the same in version 4, and the greeting changed: a daemon and
+//! an agent are deployed together, and each refuses a peer of version 3
+//! at the greeting (`version`), as at version 3.
 //!
 //! Version 3 (work package M2.7b) is version 2 with the verb `retire`,
 //! its answers `retired` and `gone`, the refusal code `other`, and the
@@ -44,10 +52,42 @@
 //! Lines end with `\n` and are UTF-8, at most [`LINE_MAX`] bytes. The
 //! client sends the greeting [`HELLO`], one request line, and for
 //! `publish` exactly the manifest's bytes after it. The daemon answers
-//! with the greeting and one answer line, and closes. A line is words
-//! separated by one space: the verb, then `key=value` pairs, each key at
-//! most once and in any order; a key the verb does not take, a missing
-//! one, or a value that does not parse is `malformed`.
+//! with the greeting and one answer line, for `data` exactly its bytes
+//! after it, and closes. A line is words separated by one space: the
+//! verb, then `key=value` pairs, each key at most once and in any order;
+//! in a request, a key the verb does not take, a missing one, or a value
+//! that does not parse is `malformed`.
+//!
+//! ## What a reader tolerates (from version 4)
+//!
+//! Requests stay strict, as above: the daemon answers a verb it does not
+//! know, or a key a verb does not take, `refused malformed`, which a
+//! client reads as "not supported by this daemon". A reader of an
+//! answer is tolerant of what a later version may add without a new
+//! greeting: it ignores a `key=value` pair whose key the answer does not
+//! take (each key it takes is still given once, and one it needs and
+//! does not find is an error), and it reads a refusal whose code it does
+//! not know as an unknown refusal ([`Code::Unrecognized`], the code's
+//! word kept at the head of the text). An answer verb it does not know
+//! is an error still. So a later version may add a key to an answer, a
+//! refusal code, or a verb (which an older daemon refuses `malformed`)
+//! and keep the greeting; anything else it changes needs a new one.
+//!
+//! What it adds carries two duties (F3 of #195's review, the lead's
+//! ruling (b)), so that an older reader's tolerance stays safe:
+//!
+//! - a refusal code added from version 4 on means that the request was
+//!   not taken, and nothing of it pends;
+//! - a key added to an answer must not change what an older reader
+//!   takes the answer to say: not how many bytes follow a `data`, nor
+//!   what a `done`, `accepted` or any other answer means.
+//!
+//! An older reader still reads an unknown code with care: the agent
+//! takes it as the daemon's silence, at the age bound and in a person's
+//! give-up alike (`crates/skyzfs-agent`, `plan::ends` and
+//! `plan::given_up`). The word `unrecognized` is reserved on the wire:
+//! a refusal that names it reads as [`Code::Unrecognized`] with the
+//! text after it, and no version gives it a meaning.
 //!
 //! | Request | Answers |
 //! |---|---|
@@ -57,6 +97,8 @@
 //! | `withdraw name=T` | as `progress`, as the publish stands after the withdrawal |
 //! | `look name=T` | `absent`, `snap commit=H state=S number=N group=G manifest-len=L manifest-hash=X`, `unreadable commit=H why=W` |
 //! | `retire name=T commit=H` | `retired`, `gone` |
+//! | `read off=O len=L` | `data len=L`, then L bytes |
+//! | `volume` | `volume id=V size=Z block=B uploads=U base=X` |
 //!
 //! Any request can be answered `refused CODE TEXT`: CODE is one word
 //! ([`Code`]) and TEXT says why in words, for a person.
@@ -153,6 +195,33 @@
 //!   T: `progress` then answers `unknown`, as a daemon started anew
 //!   would; a retire refused keeps it.
 //!
+//! - `read` (version 4, work package M3.3): the volume's bytes from
+//!   offset O, L of them, as the daemon's store holds them when it reads
+//!   (`skyzfs_upload::queued::Desk::read_now`): every write the daemon
+//!   acknowledged before the request is in them, and no write is in them
+//!   in part (a range that a write not yet completed overlaps is read
+//!   once that write is). O and L are multiples of [`READ_UNIT`] (4096),
+//!   and L is 1 to [`READ_MAX`] (1 MiB): any other is `malformed`. A
+//!   range not wholly inside the volume is refused `range`; a read the
+//!   disk failed, or any read of a volume that has failed, `disk`. The
+//!   store's queue reads it between two of its turns, as it gives
+//!   `cuts`: `ended` says that the store is no longer
+//!   served, and `no-answer` that the read was not made within
+//!   [`ANSWER_LIMIT`] (its queue took no turn, or writes kept
+//!   overlapping the range). A daemon answers `read` with or without an
+//!   uploader. The bytes are those of the pool's device: a pool imported
+//!   meanwhile may change them, and the reader of a pool that nothing
+//!   imports reads it as it stands (design §5.4).
+//! - `volume` (version 4): what the daemon serves. V is the volume's id
+//!   (32 hex digits, as its volume file holds it), Z its size in bytes,
+//!   B its block size in bytes (4096), U `yes` where the channel answers
+//!   `publish` and `no` where it refuses it `no-upload` (the daemon has
+//!   no uploader, or the channel could not be given one: an uploader may
+//!   then still run, with no way to ask it), and X the commit the volume
+//!   was made from (64 hex digits), or `none` where it began empty. No
+//!   volume is made from a commit before M3's clone; until then X is
+//!   `none`. A daemon answers `volume` with or without an uploader.
+//!
 //! A name T that no publish can have
 //! ([`valid_name`]) is refused `name` by each of
 //! `publish`, `progress`, `withdraw`, `look` and `retire`, before the
@@ -167,7 +236,8 @@
 //!
 //! A refusal of the channel itself, with no publish involved: `version`
 //! (the greeting is not [`HELLO`]), `malformed`, `peer`, `no-upload`
-//! (this daemon has no uploader, and the text says why), `ended` (its
+//! (this daemon has no uploader, and the text says why; never to `read`
+//! or `volume`), `ended` (its
 //! uploader has ended), and `no-answer`: the uploader did not answer
 //! within [`ANSWER_LIMIT`], since it answers between two of its steps
 //! and a step can wait on object storage. After `no-answer` a `publish`
@@ -247,8 +317,15 @@ pub fn socket_path(run_dir: &Path, volume_dir: &Path) -> io::Result<PathBuf> {
     Ok(volume_run_dir(run_dir, volume_dir)?.join(SOCKET))
 }
 
-/// The greeting of version 3, the first line each way.
-pub const HELLO: &str = "skyzfs-control 3";
+/// The greeting of version 4, the first line each way.
+pub const HELLO: &str = "skyzfs-control 4";
+
+/// The most bytes one `read` asks for: 1 MiB.
+pub const READ_MAX: usize = 1 << 20;
+
+/// What a `read`'s offset and length are multiples of: the volume's
+/// block, 4096 bytes.
+pub const READ_UNIT: u64 = 4096;
 
 /// The longest line, its `\n` included.
 pub const LINE_MAX: usize = 4096;
@@ -289,6 +366,38 @@ pub enum Request {
     Look(String),
     /// `retire name=T commit=H`.
     Retire(Retire),
+    /// `read off=O len=L` (version 4).
+    Read(ReadRange),
+    /// `volume` (version 4).
+    Volume,
+}
+
+/// What `read` names: a range of the volume, in bytes. A parsed request
+/// holds one whose offset and length are multiples of [`READ_UNIT`] and
+/// whose length is 1 to [`READ_MAX`] bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadRange {
+    /// Its first byte, O.
+    pub offset: u64,
+    /// How many bytes, L.
+    pub len: usize,
+}
+
+impl ReadRange {
+    /// The range from `offset`, `len` bytes, if a request may name it:
+    /// both multiples of [`READ_UNIT`], and `len` 1 to [`READ_MAX`].
+    pub fn new(offset: u64, len: usize) -> Result<Self, String> {
+        let unit = READ_UNIT as usize;
+        if !offset.is_multiple_of(READ_UNIT) || !len.is_multiple_of(unit) {
+            return Err(format!(
+                "`off={offset} len={len}` are not multiples of {READ_UNIT}"
+            ));
+        }
+        if len == 0 || len > READ_MAX {
+            return Err(format!("`len={len}` is not 1 to {READ_MAX} bytes"));
+        }
+        Ok(Self { offset, len })
+    }
 }
 
 /// What `retire` names: the published snapshot to delete in object
@@ -348,8 +457,31 @@ pub enum Reply {
     Retired,
     /// `retire`: there is no `snap/T`.
     Gone,
+    /// `read` (version 4): the bytes asked for, which follow the line
+    /// `data len=L` on the wire. [`Reply::parse`] of that line alone
+    /// gives L zeros, which [`Reply::read`] fills from what follows.
+    Data(Vec<u8>),
+    /// `volume` (version 4).
+    Volume(VolumeReply),
     /// Refused, and why.
     Refused(Code, String),
+}
+
+/// The answer to `volume`: what the daemon serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeReply {
+    /// The volume's id, V, as its volume file holds it.
+    pub id: [u8; 16],
+    /// Its size in bytes, Z.
+    pub size: u64,
+    /// Its block size in bytes, B.
+    pub block: u32,
+    /// Whether the channel answers `publish`, U: `false` where it refuses
+    /// it `no-upload`, though an uploader may then still run.
+    pub uploads: bool,
+    /// The commit the volume was made from, X; `None` where it began
+    /// empty.
+    pub base: Option<[u8; 32]>,
 }
 
 /// The answer to `look` where `snap/T` has its row: what the publish
@@ -486,9 +618,19 @@ pub enum Code {
     Store,
     /// `retire`: `snap/T` names another commit than the request's.
     Other,
+    /// `read` (version 4): the range is not wholly inside the volume.
+    Range,
+    /// `read` (version 4): the disk failed the read, or the volume has
+    /// failed.
+    Disk,
+    /// A code this reader does not know (version 4's tolerance): a later
+    /// version's. Its word is kept at the head of the refusal's text. No
+    /// daemon sends it; its own word is `unrecognized`, which no version
+    /// gives another code.
+    Unrecognized,
 }
 
-const CODES: [(Code, &str); 18] = [
+const CODES: [(Code, &str); 21] = [
     (Code::Name, "name"),
     (Code::Attachment, "attachment"),
     (Code::State, "state"),
@@ -507,6 +649,9 @@ const CODES: [(Code, &str); 18] = [
     (Code::NoAnswer, "no-answer"),
     (Code::Store, "store"),
     (Code::Other, "other"),
+    (Code::Range, "range"),
+    (Code::Disk, "disk"),
+    (Code::Unrecognized, "unrecognized"),
 ];
 
 impl Code {
@@ -556,12 +701,32 @@ pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 
 /// The `key=value` pairs after a verb, each key once and only `keys`.
 fn pairs<'a>(words: &[&'a str], keys: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {
+    pairs_of(words, keys, false)
+}
+
+/// The `key=value` pairs after an answer's verb, each of `keys` once: a
+/// pair of another key is a later version's and is left out (version
+/// 4's tolerance, [crate docs](crate)).
+fn answer_pairs<'a>(words: &[&'a str], keys: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {
+    pairs_of(words, keys, true)
+}
+
+/// The `key=value` pairs among `words`, each key once: a key not in
+/// `keys` is refused, or, with `later_keys`, left out.
+fn pairs_of<'a>(
+    words: &[&'a str],
+    keys: &[&str],
+    later_keys: bool,
+) -> Result<Vec<(&'a str, &'a str)>, String> {
     let mut out: Vec<(&str, &str)> = Vec::new();
     for word in words {
         let (key, value) = word
             .split_once('=')
             .ok_or_else(|| format!("`{word}` is not key=value"))?;
         if !keys.contains(&key) {
+            if later_keys {
+                continue;
+            }
             return Err(format!("`{key}` is not a key here"));
         }
         if out.iter().any(|(k, _)| *k == key) {
@@ -663,6 +828,17 @@ impl Request {
                     commit: hash(&p, "commit")?,
                 }))
             }
+            "read" => {
+                let p = pairs(rest, &["off", "len"])?;
+                let len = number(&p, "len")?;
+                let len =
+                    usize::try_from(len).map_err(|_| format!("`len` is out of range: {len}"))?;
+                Ok(Request::Read(ReadRange::new(number(&p, "off")?, len)?))
+            }
+            "volume" => {
+                pairs(rest, &[])?;
+                Ok(Request::Volume)
+            }
             other => Err(format!("`{other}` is not a request")),
         }
     }
@@ -690,6 +866,8 @@ impl Request {
             Request::Withdraw(name) => format!("withdraw name={name}"),
             Request::Look(name) => format!("look name={name}"),
             Request::Retire(r) => format!("retire name={} commit={}", r.name, hex(&r.commit)),
+            Request::Read(r) => format!("read off={} len={}", r.offset, r.len),
+            Request::Volume => "volume".into(),
         }
     }
 }
@@ -699,15 +877,21 @@ impl Reply {
     pub fn parse(line: &str) -> Result<Self, String> {
         if let Some(rest) = line.strip_prefix("refused ") {
             let (word, text) = rest.split_once(' ').unwrap_or((rest, ""));
-            let code = Code::from_word(word).ok_or_else(|| format!("`{word}` is not a code"))?;
-            return Ok(Reply::Refused(code, text.to_string()));
+            return Ok(match Code::from_word(word) {
+                Some(code) => Reply::Refused(code, text.to_string()),
+                // A later version's code (version 4's tolerance).
+                None if !word.is_empty() => {
+                    Reply::Refused(Code::Unrecognized, format!("{word} {text}"))
+                }
+                None => return Err("a refusal with no code".into()),
+            });
         }
         let words = words(line)?;
         let (verb, rest) = words.split_first().ok_or("an empty line")?;
-        let bare = |reply: Reply| pairs(rest, &[]).map(|_| reply);
+        let bare = |reply: Reply| answer_pairs(rest, &[]).map(|_| reply);
         match *verb {
             "cuts" => {
-                let p = pairs(
+                let p = answer_pairs(
                     rest,
                     &["attachment", "state", "count", "group", "opens", "rewound"],
                 )?;
@@ -740,11 +924,11 @@ impl Reply {
             "retired" => bare(Reply::Retired),
             "gone" => bare(Reply::Gone),
             "done" => {
-                let p = pairs(rest, &["commit"])?;
+                let p = answer_pairs(rest, &["commit"])?;
                 Ok(Reply::Done(hash(&p, "commit")?))
             }
             "snap" => {
-                let p = pairs(
+                let p = answer_pairs(
                     rest,
                     &[
                         "commit",
@@ -767,13 +951,40 @@ impl Reply {
                 }))
             }
             "unreadable" => {
-                let p = pairs(rest, &["commit", "why"])?;
+                let p = answer_pairs(rest, &["commit", "why"])?;
                 let word = take(&p, "why")?;
                 let why = Unread::from_word(word)
                     .ok_or_else(|| format!("`why` is not a reason: `{word}`"))?;
                 Ok(Reply::Unreadable(UnreadableReply {
                     commit: hash(&p, "commit")?,
                     why,
+                }))
+            }
+            "data" => {
+                let p = answer_pairs(rest, &["len"])?;
+                let len = number(&p, "len")?;
+                match usize::try_from(len) {
+                    Ok(len) if len <= READ_MAX => Ok(Reply::Data(vec![0; len])),
+                    _ => Err(format!("`len={len}` is over {READ_MAX}")),
+                }
+            }
+            "volume" => {
+                let p = answer_pairs(rest, &["id", "size", "block", "uploads", "base"])?;
+                let block = number(&p, "block")?;
+                Ok(Reply::Volume(VolumeReply {
+                    id: id(&p, "id")?,
+                    size: number(&p, "size")?,
+                    block: u32::try_from(block)
+                        .map_err(|_| format!("`block` is out of range: {block}"))?,
+                    uploads: match take(&p, "uploads")? {
+                        "yes" => true,
+                        "no" => false,
+                        other => return Err(format!("`uploads` is not yes or no: `{other}`")),
+                    },
+                    base: match take(&p, "base")? {
+                        "none" => None,
+                        _ => Some(hash(&p, "base")?),
+                    },
                 }))
             }
             other => Err(format!("`{other}` is not an answer")),
@@ -821,6 +1032,15 @@ impl Reply {
             Reply::Unreadable(r) => {
                 format!("unreadable commit={} why={}", hex(&r.commit), r.why.word())
             }
+            Reply::Data(bytes) => format!("data len={}", bytes.len()),
+            Reply::Volume(v) => format!(
+                "volume id={} size={} block={} uploads={} base={}",
+                hex(&v.id),
+                v.size,
+                v.block,
+                if v.uploads { "yes" } else { "no" },
+                v.base.map_or_else(|| "none".into(), |b| hex(&b))
+            ),
             Reply::Refused(code, text) => {
                 let text: String = text
                     .chars()
@@ -836,6 +1056,38 @@ impl Reply {
                 }
                 line
             }
+        }
+    }
+}
+
+impl Reply {
+    /// Read an answer from `reader`: its line, and for `data` the bytes
+    /// that follow it, exactly as many as it says. A line that does not
+    /// parse is `InvalidData`, and a connection that ends before the
+    /// bytes do, `UnexpectedEof`.
+    pub fn read(reader: &mut impl BufRead) -> io::Result<Self> {
+        let line = read_line(reader)?;
+        let mut reply = Reply::parse(&line).map_err(|why| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the answer `{line}`: {why}"),
+            )
+        })?;
+        if let Reply::Data(bytes) = &mut reply {
+            let len = bytes.len();
+            reader.read_exact(bytes).map_err(|e| {
+                io::Error::new(e.kind(), format!("the {len} bytes after `{line}`: {e}"))
+            })?;
+        }
+        Ok(reply)
+    }
+
+    /// The bytes that follow the answer's line on the wire: a `data`'s,
+    /// and none for any other.
+    pub fn payload(&self) -> &[u8] {
+        match self {
+            Reply::Data(bytes) => bytes,
+            _ => &[],
         }
     }
 }
