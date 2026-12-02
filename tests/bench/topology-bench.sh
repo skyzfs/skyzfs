@@ -321,7 +321,7 @@
 #                           node agent's `skyzfs-agent run` (TB_SKZ_AGENT_BIN,
 #                           which the workflow builds from the daemon's
 #                           commit, TB_SKZ_AGENT_REF) runs beside the
-#                           daemon, at its default tick of 60 s, with
+#                           daemon, with `--every-s 60` and
 #                           `--keep TB_SKZ_AGENT_KEEP` (default 2, the
 #                           lead's ruling: each round from the fourth
 #                           retires one name, so the window carries the
@@ -344,7 +344,12 @@
 #                           it by the rule fixed before the round.
 #                           Refused with a snapshot mode other than none,
 #                           and with a daemon of another commit than the
-#                           agent's
+#                           agent's. That check compares the two refs as
+#                           named (TB_SKZ_AGENT_REF, TB_SKYZFSD_REF), and
+#                           a sequence entry may set either: an entry that
+#                           sets both to another ref runs the agent built
+#                           from the job's commit beside that ref's
+#                           daemon. Set neither in an entry
 #   TB_SKYZFSD_COPY_LIMIT_S=600
 #                           seconds for each of the two steps that put the
 #                           pool image on the daemon's device: the copy
@@ -2004,13 +2009,15 @@ skz_agent_start() { # once per stack, before the first warm-up
     [ "$SKZ_AGENT" = 1 ] && [ -n "$SKZ_UP" ] && [ -z "$SKZ_AGENT_PID" ] || return 0
     lim 60 rm -rf -- "$SKZ_AGENT_DIR"
     mkdir -p "$SKZ_AGENT_DIR"
+    # The tick is the criterion's minute, set and not the agent's default
+    # (review of #190, G2).
     echo "agent keep $SKZ_AGENT_KEEP every_s 60 build ${TB_SKZ_AGENT_REF:-not said}" >> "$OUT/$TOPO.skzinfo"
     "$SKZ_AGENT_BIN" run --volume "$SKZ_DIR" --run "$SKZ_RUN" --device "$SKZ_DEV" --pool "$ZFS_POOL" \
-        --dir "$SKZ_AGENT_DIR" --keep "$SKZ_AGENT_KEEP" \
+        --dir "$SKZ_AGENT_DIR" --keep "$SKZ_AGENT_KEEP" --every-s 60 \
         > >(skz_stamp >> "$OUT/skz-agent.out") 2> >(skz_stamp >> "$OUT/skz-agent.err") &
     SKZ_AGENT_PID=$!
-    # Its first round ends at its second tick: the warm-up begins after
-    # it, with the agent at its ticks.
+    # Its first round runs at once (705 ms at rest on the check run): the
+    # warm-up begins after it ends, with the agent at its ticks.
     for i in $(seq 1 600); do
         grep -q '^[0-9.]* round 1 ' "$OUT/skz-agent.out" 2>/dev/null && break
         kill -0 "$SKZ_AGENT_PID" 2>/dev/null || break
@@ -2033,8 +2040,15 @@ skz_agent_stop() { # SIGTERM, a wait of 120 s, then SIGKILL; its record kept
     if kill -0 "$SKZ_AGENT_PID" 2>/dev/null; then
         log "WARNING: skyzfs-agent run did not end within 120 s of SIGTERM; killed"
         kill -9 "$SKZ_AGENT_PID" 2>/dev/null
+        # No wait without a limit (review of #190, N2).
+        for i in $(seq 1 120); do kill -0 "$SKZ_AGENT_PID" 2>/dev/null || break; sleep 0.25; done
     fi
-    wait "$SKZ_AGENT_PID" 2>/dev/null; rc=$?
+    if kill -0 "$SKZ_AGENT_PID" 2>/dev/null; then
+        rc="not ended 30 s after SIGKILL"
+    else
+        # Safe under set -e (review of #190, G3).
+        rc=0; wait "$SKZ_AGENT_PID" 2>/dev/null || rc=$?
+    fi
     echo "agent_exit $rc" >> "$OUT/$TOPO.skzinfo"
     [ "$rc" = 0 ] || log "WARNING: skyzfs-agent run ended with $rc"
     lim 60 "$SKZ_AGENT_BIN" record --dir "$SKZ_AGENT_DIR" > "$OUT/skz-agent.record" 2>&1 \

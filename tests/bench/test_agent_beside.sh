@@ -97,7 +97,7 @@ skz_agent_start
 pid=$SKZ_AGENT_PID
 check "start: the agent runs, its pid kept" '[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null'
 check "start: run with the volume, the run directory, the device, the pool, its own directory and the keep" \
-    '[ "$(head -n 1 "$tt/agent-args")" = "run --volume $WORK/vol --run $WORK/run --device /dev/ublkb3 --pool tbpool --dir $WORK/skz-agent --keep 2" ] && [ -d "$WORK/skz-agent" ]'
+    '[ "$(head -n 1 "$tt/agent-args")" = "run --volume $WORK/vol --run $WORK/run --device /dev/ublkb3 --pool tbpool --dir $WORK/skz-agent --keep 2 --every-s 60" ] && [ -d "$WORK/skz-agent" ]'
 check "start: it waited for the first round line, and not for long" \
     'grep -Eq "^[0-9.]+ round 1 ok " "$OUT/skz-agent.out" && [ $((SECONDS - t0)) -lt 20 ]'
 check "start: the log says the first round, and what it said on standard error" \
@@ -120,6 +120,12 @@ setup; echo 3 > "$tt/term-rc"
 skz_agent_start; skz_agent_stop
 check "stop: an exit other than 0 is said" \
     'grep -qx "agent_exit 3" "$OUT/zfs-skyzfsd.skzinfo" && grep -q "WARNING: skyzfs-agent run ended with 3" "$tt/log"'
+
+# The script runs these functions under set -e (review of #190, G3).
+setup; echo 3 > "$tt/term-rc"
+(set -e; skz_agent_start; skz_agent_stop; echo through > "$tt/through")
+check "stop: under set -e, an exit other than 0 is said and the shell goes on" \
+    'grep -qx "agent_exit 3" "$OUT/zfs-skyzfsd.skzinfo" && [ "$(cat "$tt/through" 2>/dev/null)" = through ]'
 
 # --- an agent that ends at once
 setup; touch "$tt/die"

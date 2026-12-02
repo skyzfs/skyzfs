@@ -13,7 +13,12 @@ rows (`summarize` imports this module).
 The rows judged are the job's `zfs-skyzfsd` rows of the workload
 `tpcb`. A row with the agent (TB_SKZ_AGENT=1: `skyzfs-agent run` beside
 the daemon, a snapshot published every 60 s) is an A row; one without it
-is an N row. Both kinds upload their cuts (TB_SKZ_UPLOAD=1).
+is an N row. Both kinds upload their cuts (TB_SKZ_UPLOAD=1): a row that
+does not, or whose window was not a window of one daemon that uploads
+(bracket.not_uploading: the same daemon at its two ends, the lease held
+under one epoch, an upload committed in it), is not one of the rows the
+rule speaks of, and the runner has NO VERDICT, naming it (review of
+#190, B1).
 
 The rule, fixed by the lead before the round ran (2026-12-02), for one
 runner r:
@@ -34,22 +39,37 @@ runner r:
       round of the window failed or found the syncs at their bound, or
       an agent was not running at both ends of its window;
   (c) an N row had an agent running at an end of its window;
-  (d) the rows of the job are not all of one machine (boot id and host).
+  (d) the rows of the job are not all of one machine (boot id and host);
+  (e) the rows differ in more than the agent: in their clients, measured
+      seconds or TB_MEM_LIMIT (bracket.SETTINGS), their daemon's build or
+      its serve arguments; or a row's daemon was traced or recorded
+      (slowed_by), or a row came after a failed row of its sequence
+      (earlier_failed: rows after a failure are not used); or a row does
+      not upload (above). The lead added (e) on #190's review (Q1).
   The plan's count is part of the premise: at least 4 N rows and 4 A
-  rows, each with a p99.9 and a window.
+  rows, each with a p99.9 and a window. A row that failed has none, and
+  no runner is judged on part of its rows.
 - Over several runners: the criterion is shown when it HOLDS on at
-  least two and on every one; it FAILS where it fails on any runner (a
-  finding with the figures, not a reason to run again); otherwise NO
-  VERDICT. A third runner is run only at the lead's word.
+  least two machines and on every runner; it FAILS where it fails on any
+  runner (a finding with the figures, not a reason to run again);
+  otherwise NO VERDICT. A runner is its machine, not its directory: a
+  job whose machine is counted already (the same artifact given twice,
+  or two jobs of one machine) adds no runner to those that hold, and
+  says so; one that fails there still fails (review of #190, B2). A
+  third runner is run only at the lead's word.
 
 Exit status: 0 whatever the verdict, as the benchmark records and does
 not judge its own job; 2 when a JOB_DIR holds no row to judge.
 """
 import glob
 import json
+import math
 import os
 import statistics
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bracket  # noqa: E402
 
 NOISE_MAX = 0.25
 ROWS_MIN = 4
@@ -85,17 +105,22 @@ def is_a(r):
 
 def p999(r):
     v = r.get('latency', {}).get('p999_ms')
-    return v if isinstance(v, (int, float)) else None
+    # bool is an int, and json reads NaN and Infinity (review of #190, N1).
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
 def name(r):
     return f"row {r.get('_seq')} ({r.get('label', r.get('topology'))})"
 
 
+EVERY_S = 60   # the criterion's minute
+
+
 def floor_published(r):
-    """The publishes an A row's window must hold: its ticks, less one."""
-    every = r.get('agent', {}).get('every_s') or 60
-    return max(1, int(r.get('duration_s', 0)) // int(every) - 1)
+    """The publishes an A row's window must hold: the criterion's
+    minutes in it, less one. Not from the row's own tick (review of
+    #190, G2): a slower tick would lower the floor."""
+    return max(1, int(r.get('duration_s', 0)) // EVERY_S - 1)
 
 
 def not_every_minute(r):
@@ -106,6 +131,9 @@ def not_every_minute(r):
         # judge_job says so for every row, A or N
         return None
     why = []
+    if a.get('every_s') != EVERY_S:
+        tick = f"{a['every_s']} s" if 'every_s' in a else 'not said'
+        why.append(f"its agent's tick was {tick}, not {EVERY_S} s")
     if 'rounds' not in a:
         why.append('no line of the agent was read')
     else:
@@ -119,6 +147,15 @@ def not_every_minute(r):
     if any(n < 1 for n in ends):
         why.append(f"agents running at its window's two ends: {ends[0]}, {ends[1]}")
     return f"{name(r)}: " + '; '.join(why) if why else None
+
+
+# What the rows of one runner share (premise (e)): bracket's settings,
+# and the daemon's build and serve arguments. `info.serve_args` is the
+# job's TB_SKZ_SERVE_ARGS; the row's `serve_args` adds its own volume.
+SAME = [(text, (lambda k: lambda r: r.get(k))(k)) for k, text in bracket.SETTINGS] + [
+    ("daemon's build", lambda r: (r.get('skyzfsd') or {}).get('build')),
+    ("daemon's serve arguments", lambda r: ((r.get('skyzfsd') or {}).get('info') or {}).get('serve_args')),
+]
 
 
 def judge_job(rows):
@@ -136,10 +173,34 @@ def judge_job(rows):
             j['why'].append(f'{name(r)} has no p99.9')
         if 'window' not in r:
             j['why'].append(f'{name(r)} has no window marks')
+    # (e) every row uploads, over a window of one daemon that uploads
+    for r in rows:
+        if not (r.get('skyzfsd') or {}).get('upload'):
+            j['why'].append(f'(e) {name(r)} does not upload (TB_SKZ_UPLOAD)')
+        else:
+            why = bracket.not_uploading(r)
+            if why:
+                j['why'].append(f'(e) {name(r)} was not a window of one daemon that uploads: {why}')
+    # (e) the rows differ in the agent alone
+    for what, value in SAME:
+        seen = {}
+        for r in rows:
+            seen.setdefault(value(r), []).append(str(r.get('_seq')))
+        if len(seen) > 1:
+            j['why'].append(f'(e) the rows differ in their {what}: '
+                            + '; '.join(f"{v!r} (rows {', '.join(ks)})" for v, ks in seen.items()))
+    for r in rows:
+        if r.get('slowed_by'):
+            j['why'].append(f"(e) {name(r)}'s daemon was traced or recorded ({', '.join(map(str, r['slowed_by']))})")
+        if r.get('earlier_failed'):
+            j['why'].append(f"(e) {name(r)} came after failed rows of its sequence "
+                            f"({', '.join(map(str, r['earlier_failed']))})")
     # (d) one machine
     machines = {r.get('machine') for r in rows}
     if len(machines) != 1 or None in machines:
         j['why'].append(f"(d) the rows are not all of one machine: {sorted(str(m) for m in machines)}")
+    else:
+        j['machine'] = next(iter(machines))
     # (c) no agent beside an N row
     for r in ns:
         ends = r.get('window', {}).get('agents')
@@ -169,13 +230,28 @@ def judge_job(rows):
 
 
 def judge_jobs(jobs):
-    """The criterion over several runners' verdicts."""
-    vs = [j['verdict'] for j in jobs]
+    """The criterion over several runners' verdicts -> (SHOWN, FAILS or
+    NO VERDICT, the reasons). A runner is its machine (judge_job's
+    'machine'): a job of a machine counted already has NO VERDICT."""
+    why, seen = [], {}
+    vs = []
+    for i, j in enumerate(jobs, 1):
+        title = j.get('title', f'job {i}')
+        m = j.get('machine')
+        if m is not None and m in seen:
+            why.append(f'{title} is of the machine of {seen[m]} ({m}): one runner counted twice')
+            # It adds no runner to those that hold; a failure on it is
+            # still a failure on that runner.
+            vs.append('FAILS' if j['verdict'] == 'FAILS' else 'NO VERDICT')
+            continue
+        if m is not None:
+            seen[m] = title
+        vs.append(j['verdict'])
     if 'FAILS' in vs:
-        return 'FAILS'
-    if len(vs) >= 2 and all(v == 'HOLDS' for v in vs):
-        return 'SHOWN'
-    return 'NO VERDICT'
+        return 'FAILS', why
+    if len(seen) >= 2 and all(v == 'HOLDS' for v in vs):
+        return 'SHOWN', why
+    return 'NO VERDICT', why
 
 
 def fmt(v, f='.2f'):
@@ -227,10 +303,13 @@ def main(argv):
             print(f'{d}: no {TOPOLOGY} row of {WORKLOAD}', file=sys.stderr)
             return 2
         j = judge_job(rows)
+        j['title'] = d
         jobs.append(j)
-        print('\n'.join(render_job(j, title=f'Runner of {d}')))
-    print(f'\n**Over {len(jobs)} runner{"s" if len(jobs) != 1 else ""}: {judge_jobs(jobs)}** '
-          '(shown when it holds on every runner and on at least two; fails where it fails on any).')
+        print('\n'.join(render_job(j, title=f"Runner of {d} (machine {j.get('machine', 'not one')})")))
+    verdict, why = judge_jobs(jobs)
+    print(f'\n**Over {len(jobs)} job{"s" if len(jobs) != 1 else ""}: {verdict}** '
+          '(shown when it holds on every runner and on at least two machines; fails where it fails on any)'
+          + ('' if not why else ': ' + ' '.join(f'{w}.' for w in why)))
     return 0
 
 

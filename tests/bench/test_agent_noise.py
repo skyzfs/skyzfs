@@ -20,8 +20,15 @@ N_HOLD = [10.0, 12.0, 11.0, 12.5]   # median 11.5, noise 2.5 (22%)
 def row(seq, a, p999, machine='boot host', agents=None, published=10, failed=0, bound=0, rounds=10,
         dur=600, window=True, topology='zfs-skyzfsd', workload='tpcb'):
     r = {'topology': topology, 'workload': workload, 'duration_s': dur, 'machine': machine,
+         'clients': 8, 'mem_limit': '1G',
          'label': f"zfs-skyzfsd [{'A' if a else 'N'}{seq}]", '_seq': seq, 'tps': 4000.0,
-         'latency': {'p999_ms': p999, 'p99_ms': 5.0, 'p50_ms': 2.0, 'max_ms': 90.0, 'min_tps_1s': 3000}}
+         'latency': {'p999_ms': p999, 'p99_ms': 5.0, 'p50_ms': 2.0, 'max_ms': 90.0, 'min_tps_1s': 3000},
+         # As a row of TB_SKZ_UPLOAD=1 has it (the check run of #190).
+         'skyzfsd': {'upload': {'endpoint': 'http://127.0.0.1:9000', 'bucket': 'tb', 'volume': f'tb-{seq}'},
+                     'before': {'pid': '4242', 'lease': 'held', 'lease_epoch': '1', 'uploaded': '3'},
+                     'after': {'pid': '4242', 'lease': 'held', 'lease_epoch': '1', 'uploaded': '13'},
+                     'pid_same': True, 'build': '869153a (status read by skyzfsd sha256:00)',
+                     'info': {'serve_args': ''}, 'serve_args': f' (uploads to tb-{seq})'}}
     if window:
         r['window'] = {'start': 100.0, 'end': 100.0 + dur, 'agents': agents or ([1, 1] if a else [0, 0])}
     if a:
@@ -106,6 +113,20 @@ class NoVerdict(unittest.TestCase):
         self.assertEqual(agent_noise.floor_published(row(1, True, 1.0, dur=120)), 1)
         self.assertEqual(agent_noise.floor_published(row(1, True, 1.0, dur=30)), 1)
 
+    def test_b_the_tick_is_the_minute(self):
+        # review of #190, G2: a slower tick neither lowers the floor nor passes
+        rows = job()
+        rows[1]['agent']['every_s'] = 120
+        rows[1]['agent']['published'] = 4
+        self.assertEqual(agent_noise.floor_published(rows[1]), 9)
+        j = agent_noise.judge_job(rows)
+        self.assertEqual(j['verdict'], 'NO VERDICT')
+        self.assertIn("(b) row 2 (zfs-skyzfsd [A2]): its agent's tick was 120 s, not 60 s; "
+                      "4 publishes landed in its window, fewer than 9", ' '.join(j['why']))
+        rows = job()
+        del rows[6]['agent']['every_s']
+        self.assertIn("its agent's tick was not said, not 60 s", ' '.join(agent_noise.judge_job(rows)['why']))
+
     def test_b_a_round_failed(self):
         rows = job()
         rows[2]['agent']['rounds_failed'] = 1
@@ -155,6 +176,10 @@ class NoVerdict(unittest.TestCase):
         rows = job()
         rows[4]['latency'] = {}
         self.nv(rows, 'has no p99.9')
+        for bad in (float('nan'), float('inf'), True, '12.0'):
+            rows = job()
+            rows[4]['latency']['p999_ms'] = bad
+            self.nv(rows, 'has no p99.9')
 
     def test_no_window(self):
         rows = job()
@@ -188,9 +213,102 @@ class Rows(unittest.TestCase):
         self.assertEqual(j['verdict'], 'HOLDS', j['why'])
 
 
+class Uploads(unittest.TestCase):
+    def test_a_row_that_does_not_upload(self):
+        for kind in (0, 1):
+            rows = job()
+            del rows[kind]['skyzfsd']['upload']
+            j = agent_noise.judge_job(rows)
+            self.assertEqual(j['verdict'], 'NO VERDICT')
+            label = f'{"N" if kind == 0 else "A"}{kind + 1}'
+            self.assertIn(f'row {kind + 1} (zfs-skyzfsd [{label}]) does not upload', ' '.join(j['why']))
+            rows = job()
+            del rows[kind]['skyzfsd']
+            self.assertEqual(agent_noise.judge_job(rows)['verdict'], 'NO VERDICT')
+
+    def test_a_window_of_two_daemons(self):
+        rows = job()
+        rows[3]['skyzfsd']['after']['pid'] = '5151'
+        rows[3]['skyzfsd']['pid_same'] = False
+        j = agent_noise.judge_job(rows)
+        self.assertEqual(j['verdict'], 'NO VERDICT')
+        self.assertIn('row 4 (zfs-skyzfsd [N4]) was not a window of one daemon that uploads: '
+                      'its daemon was not shown to be the same',
+                      ' '.join(j['why']))
+
+    def test_a_lease_lost_in_the_window(self):
+        rows = job()
+        rows[1]['skyzfsd']['after']['lease'] = 'lost'
+        j = agent_noise.judge_job(rows)
+        self.assertEqual(j['verdict'], 'NO VERDICT')
+        self.assertIn('row 2 (zfs-skyzfsd [A2]) was not a window of one daemon that uploads: it did not hold the lease',
+                      ' '.join(j['why']))
+
+    def test_status_not_read_at_an_end(self):
+        rows = job()
+        rows[6]['skyzfsd']['before'] = {'read_at_ns': '1'}
+        j = agent_noise.judge_job(rows)
+        self.assertEqual(j['verdict'], 'NO VERDICT')
+        self.assertIn("row 7 (zfs-skyzfsd [A7]) was not a window of one daemon that uploads: "
+                      "its daemon's status was not read",
+                      ' '.join(j['why']))
+
+
+class Alike(unittest.TestCase):
+    """Premise (e): the rows of a runner differ in the agent alone."""
+
+    def nv(self, rows, text):
+        j = agent_noise.judge_job(rows)
+        self.assertEqual(j['verdict'], 'NO VERDICT')
+        self.assertIn(text, ' '.join(j['why']))
+        return j
+
+    def test_the_rows_as_they_ran_hold(self):
+        # the row's own serve_args names its volume and differs per row
+        self.assertEqual(agent_noise.judge_job(job())['verdict'], 'HOLDS')
+
+    def test_settings(self):
+        for key, what, other in (('clients', 'clients', 16), ('duration_s', 'measured seconds', 300),
+                                 ('mem_limit', 'TB_MEM_LIMIT', '2G')):
+            rows = job()
+            rows[5][key] = other
+            self.nv(rows, f'(e) the rows differ in their {what}: ')
+            rows = job()
+            del rows[0][key]
+            self.nv(rows, f'(e) the rows differ in their {what}: ')
+
+    def test_the_daemons_build(self):
+        rows = job()
+        rows[2]['skyzfsd']['build'] = 'abcdef0 (status read by skyzfsd sha256:00)'
+        j = self.nv(rows, "(e) the rows differ in their daemon's build: "
+                          "'869153a (status read by skyzfsd sha256:00)' (rows 1, 2, 4, 5, 6, 7, 8); "
+                          "'abcdef0 (status read by skyzfsd sha256:00)' (rows 3)")
+        self.assertEqual(sum('(e)' in w for w in j['why']), 1, j['why'])
+
+    def test_the_serve_arguments(self):
+        rows = job()
+        rows[7]['skyzfsd']['info']['serve_args'] = '--no-intent-header-sync --hold-cuts'
+        self.nv(rows, "(e) the rows differ in their daemon's serve arguments: ")
+
+    def test_traced_or_recorded(self):
+        rows = job()
+        rows[3]['slowed_by'] = ['TB_SYSCALLS']
+        self.nv(rows, "(e) row 4 (zfs-skyzfsd [N4])'s daemon was traced or recorded (TB_SYSCALLS)")
+
+    def test_after_a_failed_row(self):
+        rows = job() + [row(9, False, 11.0)]      # a ninth row: four N rows are left
+        del rows[4]                                # row 5 failed: it wrote no row
+        for r in rows[4:]:
+            r['earlier_failed'] = [5]
+        j = self.nv(rows, '(e) row 6 (zfs-skyzfsd [A6]) came after failed rows of its sequence (5)')
+        self.assertEqual(sum('came after failed rows' in w for w in j['why']), 4, j['why'])
+        self.assertFalse(any('the plan needs' in w for w in j['why']), j['why'])
+
+
 class Jobs(unittest.TestCase):
     def test_over_runners(self):
-        v = lambda *xs: agent_noise.judge_jobs([{'verdict': x} for x in xs])
+        def v(*xs):
+            return agent_noise.judge_jobs([{'verdict': x, 'machine': f'm{k}'} for k, x in enumerate(xs)])[0]
         self.assertEqual(v('HOLDS', 'HOLDS'), 'SHOWN')
         self.assertEqual(v('HOLDS', 'HOLDS', 'HOLDS'), 'SHOWN')
         self.assertEqual(v('HOLDS'), 'NO VERDICT')
@@ -198,6 +316,29 @@ class Jobs(unittest.TestCase):
         self.assertEqual(v('HOLDS', 'FAILS'), 'FAILS')
         self.assertEqual(v('NO VERDICT', 'FAILS'), 'FAILS')
         self.assertEqual(v(), 'NO VERDICT')
+
+    def test_one_machine_is_one_runner(self):
+        jobs = [{'verdict': 'HOLDS', 'machine': 'boot host', 'title': 'a'},
+                {'verdict': 'HOLDS', 'machine': 'boot host', 'title': 'b'}]
+        verdict, why = agent_noise.judge_jobs(jobs)
+        self.assertEqual(verdict, 'NO VERDICT')
+        self.assertEqual(why, ['b is of the machine of a (boot host): one runner counted twice'])
+        jobs.append({'verdict': 'HOLDS', 'machine': 'boot2 host2', 'title': 'c'})
+        self.assertEqual(agent_noise.judge_jobs(jobs)[0], 'NO VERDICT')
+        jobs[1]['verdict'] = 'FAILS'      # a failure is a finding wherever it ran
+        self.assertEqual(agent_noise.judge_jobs(jobs)[0], 'FAILS')
+
+    def test_a_job_with_no_machine_counts_no_runner(self):
+        jobs = [{'verdict': 'HOLDS', 'machine': 'boot host'}, {'verdict': 'HOLDS'}]
+        self.assertEqual(agent_noise.judge_jobs(jobs)[0], 'NO VERDICT')
+
+    def test_the_job_names_its_machine(self):
+        self.assertEqual(agent_noise.judge_job(job())['machine'], 'boot host')
+        rows = job()
+        rows[2]['machine'] = 'boot2 host'
+        j = agent_noise.judge_job(rows)
+        self.assertNotIn('machine', j)
+        self.assertEqual(j['verdict'], 'NO VERDICT')
 
 
 class Main(unittest.TestCase):
@@ -223,7 +364,8 @@ class Main(unittest.TestCase):
             rc, out = self.run_main(a, b)
         self.assertEqual(rc, 0)
         self.assertEqual(out.count('**HOLDS**'), 2, out)
-        self.assertIn('Over 2 runners: SHOWN', out)
+        self.assertIn('Over 2 jobs: SHOWN', out)
+        self.assertIn('(machine boot2 host2)', out)
         self.assertIn('delta +0.25 ms', out)
         self.assertIn('noise 2.50 ms (22% of the median', out)
 
@@ -237,11 +379,29 @@ class Main(unittest.TestCase):
     def test_a_failure_on_one_runner(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             self.write(a, job())
-            self.write(b, job(as_=(20.0, 21.0, 22.0, 23.0)))
+            self.write(b, job(as_=(20.0, 21.0, 22.0, 23.0), machine='boot2 host2'))
             rc, out = self.run_main(a, b)
         self.assertEqual(rc, 0)
         self.assertIn('**FAILS**', out)
-        self.assertIn('Over 2 runners: FAILS', out)
+        self.assertIn('Over 2 jobs: FAILS', out)
+
+    def test_the_same_directory_twice(self):
+        with tempfile.TemporaryDirectory() as a:
+            self.write(a, job())
+            rc, out = self.run_main(a, a)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.count('**HOLDS**'), 2, out)
+        self.assertIn('Over 2 jobs: NO VERDICT', out)
+        self.assertIn('is of the machine of', out)
+
+    def test_two_directories_of_one_machine(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            self.write(a, job())
+            self.write(b, job())
+            rc, out = self.run_main(a, b)
+        self.assertEqual(rc, 0)
+        self.assertIn('Over 2 jobs: NO VERDICT', out)
+        self.assertIn(f'{b} is of the machine of {a} (boot host): one runner counted twice', out)
 
     def test_no_row(self):
         with tempfile.TemporaryDirectory() as a:

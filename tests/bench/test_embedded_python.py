@@ -412,9 +412,17 @@ class Embedded(unittest.TestCase):
             w = self.row(d, {k: v for k, v in looks.items() if k != '.window'}, {'TB_ROW_AGENT': '1'})
             self.assertNotIn('window', w)
             self.assertNotIn('rounds', w['agent'])
+            self.assertIs(w['agent']['asked'], True)
             # a torn window file is no window
             torn = self.row(d, {**looks, '.window': 'start 1 agents\nend x agents 0\n'}, {'TB_ROW_AGENT': ''})
             self.assertNotIn('window', torn)
+            # a line stamped at either edge of the window is in it, and
+            # one just outside is not (review of #190, G3)
+            with open(os.path.join(d, 'skz-agent.out'), 'w') as f:
+                f.write('1000.2499 retired e0\n1000.25 retired e1\n1600.5 retired e2\n1600.5001 retired e3\n')
+            edges = self.row(d, {**looks, '.window': 'start 1000.25 agents 1\nend 1600.5 agents 1\n'},
+                             {'TB_ROW_AGENT': '1'})
+            self.assertEqual(edges['agent']['retired'], 2)
             os.makedirs(os.path.join(d, 'out', '1'))
             os.makedirs(os.path.join(d, 'out', '2'))
             for k, x in (('1', n), ('2', r)):
