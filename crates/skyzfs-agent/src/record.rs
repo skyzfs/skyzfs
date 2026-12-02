@@ -326,7 +326,9 @@ pub enum Phase {
         /// channel's margin ([`crate::plan::held_until`]). Before one:
         /// `asked_ms` plus the slack and the channel's wait
         /// ([`crate::plan::ASKING_SLACK`], `ASK_LIMIT`), plus the expiry
-        /// and the margin, which covers a request sent within the slack.
+        /// and the margin, which covers a request sent within the slack
+        /// but in the cases [`crate::plan::ASKING_SLACK`] calls not
+        /// bounded (n3 of the review of #191).
         held_until_ms: u64,
     },
     /// Published: `snap/<name>` names `commit`, and `look` read it as this
