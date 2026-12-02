@@ -1,0 +1,108 @@
+name: skyzfs-store-delay
+
+# N1 of M3: MinIO at a distance. `tests/bench/minio.sh delay MS` puts
+# netem on MinIO's own interface, so that everything the store answers
+# waits MS and nothing else on the runner does; M3's restore and cache
+# courses (design §9 M3: tpcb at a 10 ms origin) stand on it. This job
+# holds it to that: MinIO is probed with no delay, with MS and with no
+# delay again (`minio.sh probe`: GETs of 4 KiB on new connections and on
+# one kept connection, of 4 MiB, and of a server on the host), and
+# tests/bench/store_delay_check.py judges every GET against MS. Exit 1
+# is a verdict against the delay, exit 2 the rig's own error, 64 a
+# kernel with no netem. Read the summary's table, not the colour.
+#
+# Runs on a pull request that touches its files (ubuntu-26.04 and
+# ubuntu-26.04-arm), on a push of them to a testing branch
+# (ubuntu-26.04), and by dispatch. A few minutes a job.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04","ubuntu-24.04","ubuntu-26.04-arm","ubuntu-24.04-arm"]'
+      delay_ms:
+        description: "the delay, whole milliseconds"
+        default: "10"
+      gets:
+        description: "GETs of each kind in each phase"
+        default: "20"
+  pull_request:
+    paths:
+      - tests/bench/minio.sh
+      - tests/bench/store_delay_check.py
+      - tests/bench/test_store_delay_check.py
+      - .github/workflows/skyzfs-store-delay.yml
+  push:
+    branches: ['skyzfs-testing*']
+    paths:
+      - tests/bench/minio.sh
+      - tests/bench/store_delay_check.py
+      - tests/bench/test_store_delay_check.py
+      - .github/workflows/skyzfs-store-delay.yml
+
+concurrency:
+  group: store-delay-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: the judge (no store)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 -I tests/bench/test_store_delay_check.py -v
+
+  delay:
+    name: MinIO at ${{ inputs.delay_ms || '10' }} ms, ${{ matrix.image }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images || (github.event_name == 'push' && '["ubuntu-26.04"]') || '["ubuntu-26.04","ubuntu-26.04-arm"]') }}
+    env:
+      DELAY_MS: ${{ inputs.delay_ms || '10' }}
+      GETS: ${{ inputs.gets || '20' }}
+      OUT: ${{ github.workspace }}/store-delay
+    steps:
+      - uses: actions/checkout@v6
+      - name: MinIO
+        run: |
+          mkdir -p "$OUT"
+          bash tests/bench/minio.sh up "$RUNNER_TEMP/minio-data" probe
+          { echo "kernel $(uname -r)"; echo "curl $(curl --version | head -n 1)"; } | tee "$OUT/machine.txt"
+      - name: Probe, with no delay, with the delay, with none again
+        run: |
+          set -o pipefail
+          bash tests/bench/minio.sh delay 0 | tee "$OUT/qdisc-before.txt"
+          bash tests/bench/minio.sh probe probe "$GETS" > "$OUT/before.txt"
+          rc=0
+          bash tests/bench/minio.sh delay "$DELAY_MS" 2>&1 | tee "$OUT/qdisc-delayed.txt" || rc=$?
+          if [ "$rc" = 64 ]; then
+            echo "::error title=store delay::no netem on this kernel (exit 64)"
+            echo "**Exit 64**: netem could not be set on MinIO's interface." >> "$GITHUB_STEP_SUMMARY"
+            exit 64
+          fi
+          [ "$rc" = 0 ] || exit 2
+          bash tests/bench/minio.sh probe probe "$GETS" > "$OUT/delayed.txt"
+          bash tests/bench/minio.sh delay 0 | tee "$OUT/qdisc-after.txt"
+          bash tests/bench/minio.sh probe probe "$GETS" > "$OUT/after.txt"
+      - name: Judge
+        run: |
+          python3 -I tests/bench/store_delay_check.py --delay-ms "$DELAY_MS" --count "$GETS" \
+            --before "$OUT/before.txt" --delayed "$OUT/delayed.txt" --after "$OUT/after.txt" \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Stop MinIO
+        if: always()
+        run: |
+          bash tests/bench/minio.sh delay 0 > /dev/null 2>&1 || true
+          bash tests/bench/minio.sh down "$RUNNER_TEMP/minio-data" || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: store-delay-${{ matrix.image }}
+          path: store-delay
+          if-no-files-found: ignore

@@ -10,6 +10,21 @@
 #                                         request in between waits, and
 #                                         the daemon's own limits end it
 #                                         (TB_SKZ_UPLOAD_FROM_LOAD)
+#   tests/bench/minio.sh delay MS         every packet MinIO sends waits
+#                                         MS ms (0: none), M3's store
+#                                         at a distance (N1, below)
+#   tests/bench/minio.sh probe BUCKET N   time N GETs of each kind, one
+#                                         line each, for
+#                                         store_delay_check.py
+#
+# The delay is netem on the container's own interface, in its network
+# namespace: everything MinIO answers waits MS, on a new connection and
+# on a kept one, a PUT's answer as a GET's, as a store MS away would,
+# and nothing else on the runner waits (postgres, the daemon's device,
+# a server on the host). The daemon's client and MinIO are not changed
+# and nothing sits in the data path. The delay is fixed, with no
+# jitter. A kernel with no netem is exit 64. skyzfs-store-delay.yml
+# holds a GET's time against the delay.
 #
 # The data is on DIR, a directory of the runner, so that what a row
 # left there is measured from outside the container and is gone with
@@ -46,6 +61,64 @@ up() { # dir bucket
     exit 2
 }
 
+S3=(--user minioadmin:minioadmin --aws-sigv4 "aws:amz:us-east-1:s3")
+
+# The container's network namespace, through its process.
+in_minio() { sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' minio)" -n "$@"; }
+
+delay() { # ms
+    local ms=$1 qd
+    [[ $ms =~ ^[0-9]+$ ]] || { echo "minio.sh delay takes whole milliseconds, not: $ms" >&2; exit 64; }
+    if [ "$ms" = 0 ]; then
+        in_minio tc qdisc del dev eth0 root 2> /dev/null || true
+    else
+        sudo modprobe sch_netem 2> /dev/null || true
+        # limit: packets held at once; netem's 1000 would drop a fast
+        # GET's packets at a few ms.
+        in_minio tc qdisc replace dev eth0 root netem delay "${ms}ms" limit 100000 ||
+            { echo "netem could not be set on MinIO's interface (no sch_netem in this kernel?)" >&2; exit 64; }
+    fi
+    qd=$(in_minio tc qdisc show dev eth0)
+    echo "minio_qdisc $qd"
+    if [ "$ms" = 0 ]; then
+        ! grep -q netem <<< "$qd" || { echo "the delay is still on MinIO's interface" >&2; exit 2; }
+    else
+        grep -q "netem.*delay ${ms}ms" <<< "$qd" || grep -q "netem.*delay ${ms}.0ms" <<< "$qd" ||
+            { echo "MinIO's interface does not show a delay of ${ms}ms" >&2; exit 2; }
+    fi
+}
+
+probe() { # bucket n
+    # One line per transfer: KIND connect pretransfer starttransfer
+    # total (s), bytes, http code, connections opened. KIND: small (4
+    # KiB, a new connection each), small-reuse (one connection for all
+    # N), large (4 MiB, new connections), host (4 KiB from a server on
+    # the host, not through MinIO: what must not wait).
+    local bucket=$1 n=$2 tmp o code spid
+    local w='%{time_connect} %{time_pretransfer} %{time_starttransfer} %{time_total} %{size_download} %{http_code} %{num_connects}\n'
+    local url=$ENDPOINT/$bucket/delay-probe
+    [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "minio.sh probe takes a count, not: $n" >&2; exit 64; }
+    tmp=$(mktemp -d)
+    head -c 4096 /dev/urandom > "$tmp/small"
+    head -c $((4 << 20)) /dev/urandom > "$tmp/large"
+    for o in small large; do
+        code=$(curl -s -o /dev/null -w '%{http_code}' -T "$tmp/$o" "${S3[@]}" "$url-$o")
+        [ "$code" = 200 ] || { echo "putting the probe's $o object answered $code" >&2; rm -rf -- "${tmp:?}"; exit 2; }
+    done
+    for _ in $(seq 1 "$n"); do curl -s -o /dev/null "${S3[@]}" -w "small $w" "$url-small"; done
+    local reuse=()
+    for _ in $(seq 1 "$n"); do reuse+=(-o /dev/null "$url-small"); done
+    curl -s "${S3[@]}" -w "small-reuse $w" "${reuse[@]}"
+    for _ in $(seq 1 "$n"); do curl -s -o /dev/null "${S3[@]}" -w "large $w" "$url-large"; done
+    python3 -I -m http.server 9099 --bind 127.0.0.1 --directory "$tmp" > /dev/null 2>&1 &
+    spid=$!
+    for _ in $(seq 1 50); do curl -sf -o /dev/null http://127.0.0.1:9099/small && break; sleep 0.2; done
+    for _ in $(seq 1 "$n"); do curl -s -o /dev/null -w "host $w" http://127.0.0.1:9099/small; done
+    kill "$spid" 2> /dev/null || true
+    wait "$spid" 2> /dev/null || true
+    rm -rf -- "${tmp:?}"
+}
+
 usage() { # dir bucket
     local dir=$1 bucket=$2 mib objects pending
     mib=$(sudo du -sm "$dir" | cut -f1)
@@ -70,5 +143,7 @@ case "${1:-}" in
     pause | unpause) docker "$1" minio > /dev/null ;;
     usage) usage "${2:?dir}" "${3:?bucket}" ;;
     down) down "${2:?dir}" ;;
-    *) echo "usage: $0 up DIR BUCKET | usage DIR BUCKET | down DIR | pause | unpause" >&2; exit 64 ;;
+    delay) delay "${2:?milliseconds}" ;;
+    probe) probe "${2:?bucket}" "${3:?count}" ;;
+    *) echo "usage: $0 up DIR BUCKET | usage DIR BUCKET | down DIR | pause | unpause | delay MS | probe BUCKET N" >&2; exit 64 ;;
 esac

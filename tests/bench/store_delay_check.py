@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""The judge of N1 (M3): does every GET from MinIO behind
+`minio.sh delay MS` take at least MS, and nothing else on the runner?
+
+    python3 -I tests/bench/store_delay_check.py --delay-ms 10 \\
+        --before before.txt --delayed delayed.txt --after after.txt \\
+        [--summary summary.md]
+
+Each file is `minio.sh probe` output: one line per transfer, `KIND
+connect pretransfer starttransfer total bytes code connects` (times in
+seconds). A transfer's wait is starttransfer - pretransfer: from the
+request about to go to the first byte of the answer. The phases are
+MinIO with no delay, with MS, and with no delay again.
+
+Lines (one per line on stdout, then the summary's table):
+- pin_every_get_waits (delayed): every GET of MinIO, on a new connection
+  and on a kept one, small and large, waited at least MS.
+- pin_host_not_delayed (delayed): the host's server, not MinIO, waited
+  under MS/2 at the median: the delay is MinIO's alone.
+- pin_removed (after): no GET of MinIO waited MS at the median once
+  the delay was taken off.
+- ctl_no_delay (before): the first pin's rule applied to MinIO with no
+  delay must fail (CAUGHT): it shows that the rule tells a delayed
+  store from one that is not.
+- premise_*: what the run needs to say anything; any that does not
+  hold is the rig's own error (exit 2): every transfer answered 200
+  with its size, N transfers of each kind in each phase, the kept
+  connection reused (one connect for N transfers), and MinIO with no
+  delay faster than MS/2 at the median (else the store is slow by
+  itself and the delay cannot be told from it).
+- obs_*: medians and the most of each kind in each phase, and the large
+  GET's MiB/s; measurements, not judged.
+
+Exit 0: every pin holds and the control is caught. Exit 1: a pin or the
+control does not. Exit 2: a premise does not hold, or a file cannot be
+read.
+"""
+import argparse
+import statistics
+import sys
+
+KINDS = ('small', 'small-reuse', 'large', 'host')
+STORE = ('small', 'small-reuse', 'large')
+SIZES = {'small': 4096, 'small-reuse': 4096, 'large': 4 << 20, 'host': 4096}
+
+
+def parse(text):
+    """`minio.sh probe` output -> {kind: [transfer]}; a line that is not
+    one is a ValueError."""
+    out = {k: [] for k in KINDS}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        f = line.split()
+        if len(f) != 8 or f[0] not in out:
+            raise ValueError(f'line {n} is not a probe line: {line!r}')
+        try:
+            c, p, s, t = (float(x) for x in f[1:5])
+            size, code, conns = int(f[5]), int(f[6]), int(f[7])
+        except ValueError:
+            raise ValueError(f'line {n} has a field that is not a number: {line!r}') from None
+        out[f[0]].append({'connect': c, 'pretransfer': p, 'start': s, 'total': t, 'bytes': size,
+                          'code': code, 'connects': conns, 'wait_ms': (s - p) * 1000})
+    return out
+
+
+def premises(phases, n):
+    """-> [(name, ok, words)] for what the run needs."""
+    bad_code, short = [], []
+    for ph, kinds in phases.items():
+        for k, ts in kinds.items():
+            for i, t in enumerate(ts):
+                if t['code'] != 200:
+                    bad_code.append(f'{ph} {k} #{i + 1} answered {t["code"]}')
+                elif t['bytes'] != SIZES[k]:
+                    short.append(f'{ph} {k} #{i + 1} had {t["bytes"]} bytes, not {SIZES[k]}')
+    count = [f'{ph} {k}: {len(ts)}' for ph, kinds in phases.items() for k, ts in kinds.items() if len(ts) != n]
+    reuse = [f'{ph}: {sum(t["connects"] for t in kinds["small-reuse"])} connects'
+             for ph, kinds in phases.items() if sum(t['connects'] for t in kinds['small-reuse']) != 1]
+    return [('premise_answers', not bad_code and not short, '; '.join((bad_code + short)[:4]) or 'all 200, whole'),
+            ('premise_counts', not count, '; '.join(count) or f'{n} of each kind in each phase'),
+            ('premise_reuse', not reuse, '; '.join(reuse) or 'one connect for each kept series')]
+
+
+def every_get_waits(kinds, ms):
+    """-> (ok, words): every GET of MinIO waited at least MS."""
+    short = [(k, i, t['wait_ms']) for k in STORE for i, t in enumerate(kinds[k]) if t['wait_ms'] < ms]
+    least = min((t['wait_ms'] for k in STORE for t in kinds[k]), default=None)
+    if least is None:
+        return False, 'no GET of MinIO'
+    if short:
+        k, i, w = min(short, key=lambda x: x[2])
+        return False, f'{len(short)} GET(s) waited under {ms} ms, the least {k} #{i + 1} at {w:.2f} ms'
+    return True, f'the least of {sum(len(kinds[k]) for k in STORE)} waited {least:.2f} ms'
+
+
+def median(kinds, which):
+    ws = [t['wait_ms'] for k in which for t in kinds[k]]
+    return statistics.median(ws) if ws else None
+
+
+def judge(phases, ms, n):
+    """phases {'before', 'delayed', 'after'} -> (rows, exit code); a row
+    is (name, value, words)."""
+    rows = [(name, 'HOLDS' if ok else 'DOES NOT HOLD', words) for name, ok, words in premises(phases, n)]
+    base = median(phases['before'], STORE)
+    slow = base is None or base >= ms / 2
+    rows.append(('premise_store_fast', 'DOES NOT HOLD' if slow else 'HOLDS',
+                 'no GET of MinIO' if base is None else f'median {base:.2f} ms with no delay, against {ms / 2:g}'))
+    ok, words = every_get_waits(phases['delayed'], ms)
+    rows.append(('pin_every_get_waits', 'PASS' if ok else 'FAIL', words))
+    host = median(phases['delayed'], ('host',))
+    rows.append(('pin_host_not_delayed', 'PASS' if host is not None and host < ms / 2 else 'FAIL',
+                 'no transfer' if host is None else f'median {host:.2f} ms, against {ms / 2:g}'))
+    after = median(phases['after'], STORE)
+    rows.append(('pin_removed', 'PASS' if after is not None and after < ms / 2 else 'FAIL',
+                 'no GET of MinIO' if after is None else f'median {after:.2f} ms, against {ms / 2:g}'))
+    ctl, words = every_get_waits(phases['before'], ms)
+    rows.append(('ctl_no_delay', 'SAME' if ctl else 'CAUGHT', words))
+    for ph in ('before', 'delayed', 'after'):
+        for k in KINDS:
+            ws = [t['wait_ms'] for t in phases[ph][k]]
+            if ws:
+                rows.append((f'obs_{ph}_{k}', f'{statistics.median(ws):.2f}',
+                             f'median ms of {len(ws)}, most {max(ws):.2f}'))
+        large = [t for t in phases[ph]['large'] if t['total'] > t['pretransfer']]
+        if large:
+            rate = statistics.median(t['bytes'] / (t['total'] - t['pretransfer']) / (1 << 20) for t in large)
+            rows.append((f'obs_{ph}_large_mib_s', f'{rate:.1f}', 'median MiB/s from request to last byte'))
+    if any(v == 'DOES NOT HOLD' for _, v, _ in rows):
+        return rows, 2
+    if any(v in ('FAIL', 'SAME') for _, v, _ in rows):
+        return rows, 1
+    return rows, 0
+
+
+def table(rows, ms, code):
+    head = {0: 'every GET of MinIO waited the delay, and nothing else did',
+            1: 'a pin or the control does not hold: a verdict against the delay',
+            2: "a premise does not hold: the rig's own error"}[code]
+    out = [f'### MinIO at {ms} ms (N1)', '', f'**Exit {code}**: {head}.', '', '| line | value | |', '|---|---|---|']
+    out += [f'| `{n}` | {v} | {w} |' for n, v, w in rows]
+    return '\n'.join(out) + '\n'
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--delay-ms', type=int, required=True)
+    ap.add_argument('--count', type=int, required=True, help='N given to minio.sh probe')
+    for ph in ('before', 'delayed', 'after'):
+        ap.add_argument(f'--{ph}', required=True)
+    ap.add_argument('--summary', default='')
+    a = ap.parse_args(argv)
+    if a.delay_ms < 1:
+        print('the delay must be at least 1 ms', file=sys.stderr)
+        return 2
+    try:
+        phases = {}
+        for ph in ('before', 'delayed', 'after'):
+            with open(getattr(a, ph), encoding='utf-8') as f:
+                phases[ph] = parse(f.read())
+    except (OSError, ValueError) as e:
+        print(f'store_delay_check: {e}', file=sys.stderr)
+        return 2
+    rows, code = judge(phases, a.delay_ms, a.count)
+    for n, v, w in rows:
+        print(f'{n} {v}  ({w})')
+    text = table(rows, a.delay_ms, code)
+    if a.summary:
+        with open(a.summary, 'a', encoding='utf-8') as f:
+            f.write(text)
+    print(f'exit {code}')
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
