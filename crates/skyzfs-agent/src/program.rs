@@ -1590,7 +1590,11 @@ pub fn round_line(round: &Round) -> String {
 ///   (a round whose syncs failed begins nothing), and at the next
 ///   round's beginning where the settling did. A restart that fails
 ///   is tried again at the next round, which settles nothing until it
-///   succeeds. An error that ends `run`
+///   succeeds. The cost, where every round fails so (the daemon is
+///   away): a restart forgets what the process swept and told, so each
+///   such round walks the pool's holds again (the sweep) and tells again
+///   every stop and report of the publishes under way, one set of lines
+///   a round (M2.7a's follow-up, #167). An error that ends `run`
 ///   (`ends_run`) ends it at once with [`exit::RECORD`].
 /// - **An end** is asked of `go` before each round, before each sync,
 ///   before a begin that follows syncs, between the engine's rounds

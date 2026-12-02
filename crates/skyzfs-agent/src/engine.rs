@@ -1795,13 +1795,12 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         // Recorded asked, and synced, before it is sent (the lead's
         // decision on L1 of #149's review): a publish recorded held has no
         // request out. The request is sent only where the check below
-        // finds no more than `ASKING_SLACK` passed since `sent` (checked
-        // before the send, not at it: what passes after the check comes
-        // out of the margin), and is accepted, if at all, within the
-        // channel's wait after that, since skyzfsd drops a request whose
-        // client has hung up (F1(a), #166). So its expiry falls before
-        // this `held_until` by the hold's margin (C1 of #149's next look;
-        // `plan::ASKING_SLACK` gives both conditions).
+        // finds no more than `ASKING_SLACK` passed since `sent`. How much
+        // of the hold's margin is then left before this `held_until`
+        // depends on when skyzfsd reads it: the whole margin on a free
+        // channel, 10 s on a busy one, and no bound where the agent is
+        // stopped while its connection waits (C1 of #149's next look; D1
+        // of the review of #189; `plan::ASKING_SLACK` gives the cases).
         let sent = self.clock.now_ms();
         let sent_mono = self.clock.mono_ms();
         let asking_until = plan::held_until(

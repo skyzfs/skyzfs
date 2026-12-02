@@ -4266,25 +4266,28 @@ fn a_withdraw_answered_does_not_count_for_the_request_asked_anew() {
     assert!(found.is_empty(), "{found:#?}");
 }
 
-/// One run of C1: the agent's first `asking` record takes `slow_s` to
-/// save (the clock moves on as it is saved); the first request sent is
+/// One run of C1: the agent's `asking` records take `slow_ms` to save,
+/// the first its first value and so on, the others no time (the clock
+/// moves on as each is saved); the first request sent is
 /// accepted and its answer lost (an `Err`, or `refused no-answer`), and
 /// the daemon goes away for 900 s; where `stuck`, no upload ever ends,
 /// so that a request accepted pends until it expires; where `give_up`, a
 /// person gives the
 /// publish up in the same process; a person destroys `pool@t` as soon as
 /// it is not held. The agent's wall clock steps by `step_ms` as the
-/// first `asking` record is saved (T3 of #149's look at 6ec5909); where
+/// first `asking` record is saved, and stays stepped for the rest of the
+/// row (T3 of #149's look at 6ec5909; T-c of the review of #189); where
 /// `kept`, no answer is lost and the daemon stays (T5 there). Whether a
 /// hold was released while a request pended, whether `snap/t` was made
 /// on a cut without `pool@t`, how many `asking` records were saved, how
-/// many requests sent, and how many sends skipped were told.
+/// many requests sent, the values of the sends skipped as they were
+/// told, and whether the publish was made.
 fn c1_run(
     mode: Mode,
     no_answer: bool,
     give_up: bool,
     stuck: bool,
-    slow_s: u64,
+    slow_ms: &[u64],
     step_ms: i64,
     kept: bool,
 ) -> C1Run {
@@ -4293,26 +4296,28 @@ fn c1_run(
         world.borrow_mut().lag_ms = 365 * 24 * 3_600_000;
     }
     let keep = MemKeep::default();
-    // A daemon that has already lost its one answer loses no other.
+    // A daemon that has already lost its one answer loses no other. The
+    // step is set again as the answer is lost, so that it lasts.
     let daemon = LostAnswer {
         world: world.clone(),
         lost: kept,
         no_answer,
         away_s: 900,
-        skew_ms: 0,
+        skew_ms: step_ms,
     };
     let name: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let early: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
     let askings = Rc::new(Cell::new(0_u32));
     let span = Rc::new(Cell::new(0_u64));
     let hook = {
-        let (world, name, early, askings, span, saved) = (
+        let (world, name, early, askings, span, saved, slows) = (
             world.clone(),
             name.clone(),
             early.clone(),
             askings.clone(),
             span.clone(),
             keep.clone(),
+            slow_ms.to_vec(),
         );
         move |p: Point, _: &str| {
             if p == (Point {
@@ -4320,6 +4325,11 @@ fn c1_run(
                 after: true,
             }) {
                 askings.set(askings.get() + 1);
+                let slow = usize::try_from(askings.get() - 1)
+                    .ok()
+                    .and_then(|i| slows.get(i).copied())
+                    .unwrap_or(0);
+                world.borrow_mut().advance(Duration::from_millis(slow));
                 if askings.get() == 1 {
                     let t = name.borrow().clone();
                     if let Ok(Loaded::Present(record)) = saved.load() {
@@ -4333,7 +4343,6 @@ fn c1_run(
                         }
                     }
                     let mut w = world.borrow_mut();
-                    w.advance(Duration::from_secs(slow_s));
                     w.agent_skew_ms = w.agent_skew_ms.saturating_add(step_ms);
                 }
             }
@@ -4371,11 +4380,17 @@ fn c1_run(
     }
     let settled = a.settle(LIMIT);
     let outcomes = a.outcomes().to_vec();
-    let not_sent = a
+    let not_sent: Vec<u64> = a
         .reports()
         .iter()
-        .filter(|(n, r)| *n == t && matches!(r, Report::NotSent(_)))
-        .count();
+        .filter_map(|(n, r)| match r {
+            Report::NotSent(ms) if *n == t => Some(*ms),
+            _ => None,
+        })
+        .collect();
+    let published = outcomes
+        .iter()
+        .any(|(n, o)| *n == t && matches!(o, Outcome::Published(_)));
     drop(a);
     world.borrow_mut().advance(Duration::from_secs(2 * 3600));
     let w = world.borrow();
@@ -4393,10 +4408,11 @@ fn c1_run(
         span_ms: span.get(),
         askings: askings.get(),
         sent,
-        not_sent,
+        not_sent: not_sent.clone(),
+        published,
         holds: holds(&w).len(),
         line: format!(
-            "{mode:?} no_answer={no_answer} give_up={give_up} stuck={stuck} slow={slow_s} s step={step_ms} ms kept={kept}: settled {settled:?}; outcomes {:?}; held for {} ms from asked; askings {}; sent {sent}; not-sent told {not_sent}; released while pending {early}; snap/t on {:?}; wrong {wrong}; holds {:?}",
+            "{mode:?} no_answer={no_answer} give_up={give_up} stuck={stuck} slow={slow_ms:?} ms step={step_ms} ms kept={kept}: settled {settled:?}; outcomes {:?}; held for {} ms from asked; askings {}; sent {sent}; not-sent told {not_sent:?}; released while pending {early}; snap/t on {:?}; wrong {wrong}; holds {:?}",
             outcomes.iter().map(|(n, o)| format!("{n} {o:?}")).collect::<Vec<_>>(),
             span.get(),
             askings.get(),
@@ -4414,8 +4430,11 @@ struct C1Run {
     span_ms: u64,
     askings: u32,
     sent: usize,
-    /// The reports [`Report::NotSent`] of the publish.
-    not_sent: usize,
+    /// The values of the reports [`Report::NotSent`] of the publish, as
+    /// told.
+    not_sent: Vec<u64>,
+    /// Whether the publish was made.
+    published: bool,
     holds: usize,
     line: String,
 }
@@ -4425,29 +4444,33 @@ struct C1Run {
 /// Codex's P2 there; the reviewer's probe, taken): with the save of the
 /// first `asking` record taking from 0 to 200 s, the answer to the first
 /// request sent lost and the daemon away for 900 s, with uploads that
-/// end or never do, alone or with a person's give-up, no hold is released while a request pends, `snap/t`
-/// is never made on a cut without `pool@t`, and no hold is left. The
-/// `asking` record holds for the slack, the channel's wait, the expiry
-/// and the margin from its `asked`. A save within the slack sends its
-/// request; a longer one sends none, and the publish is asked anew, or,
-/// where a person gives it up first, never sent; each send skipped is
-/// told ([`Report::NotSent`]: S10 of #149's look at 6ec5909), and none
-/// is told where every request was sent. Within the slack every `asking`
-/// record is followed by its send (T4 there). The rows are run with the
-/// agent's wall clock left alone, stepped back by the save's time (so
-/// that the wall clock sees no time pass), and stepped forward two hours
-/// (T3 there), and with no answer lost and the daemon present (T5
-/// there). Mutants: no check before the send (the rows past 90 s with
-/// uploads that never end release the hold early: the fake accepts at
-/// the send, so its threshold is the slack's 10 s plus the 80 s that
-/// remain of the record's span, and the rows at 81 s do not show it);
-/// the slack not counted in the record's `held_until` (the record's
-/// span); the check on the wall clock (the rows stepped); the boundary
-/// at 10 s moved (the rows at 10 s and 11 s); a send skipped and not
-/// told.
+/// end or never do, alone or with a person's give-up, no hold is
+/// released while a request pends, `snap/t` is never made on a cut
+/// without `pool@t`, and no hold is left. The `asking` record holds for
+/// the slack, the channel's wait, the expiry and the margin from its
+/// `asked`. A save within the slack sends its request; a longer one
+/// sends none, and the publish is asked anew, or, where a person gives
+/// it up first, never sent; the send skipped is told
+/// ([`Report::NotSent`], with the save's time: S10 of #149's look at
+/// 6ec5909), and none is told where every request was sent. Within the
+/// slack every `asking` record is followed by its send (T4 there). The
+/// rows are run with the agent's wall clock left alone, stepped back by
+/// the save's time (so that the wall clock sees no time pass), and
+/// stepped forward two hours, for the whole row (T3 there; T-c of the
+/// review of #189); and with no answer lost and the daemon present (T5
+/// there), where a publish neither given up nor on uploads that never
+/// end is made (T-d). The saves at 10 000 and 10 001 ms pin the
+/// boundary to the ms (T-a). Mutants: no check before the send (the rows
+/// past 90 s with uploads that never end release the hold early: the
+/// fake accepts at the send, so its threshold is the slack's 10 s plus
+/// the 80 s that remain of the record's span, and the rows at 81 s do
+/// not show it); the slack not counted in the record's `held_until`
+/// (the record's span); the check on the wall clock (the rows stepped);
+/// the boundary moved by a ms or more (the rows at 10 000 ms and
+/// 10 001 ms); a send skipped and not told, or told with another value.
 #[test]
 fn a_request_is_sent_within_the_slack_of_its_record_or_not_at_all() {
-    let slack = plan::ASKING_SLACK.as_secs();
+    let slack = u64::try_from(plan::ASKING_SLACK.as_millis()).expect("ms");
     let span = [
         plan::ASKING_SLACK,
         skyzfs_control::ASK_LIMIT,
@@ -4457,50 +4480,84 @@ fn a_request_is_sent_within_the_slack_of_its_record_or_not_at_all() {
     .iter()
     .map(|d| u64::try_from(d.as_millis()).expect("ms"))
     .sum::<u64>();
+    let slows = [0, slack, slack + 1, slack + 1000, 41_000, 81_000, 200_000];
     let mut found = Vec::new();
     let mut rows = 0;
-    for slow_s in [0, slack, slack + 1, 41, 81, 200] {
-        let slow_ms = i64::try_from(slow_s * 1000).expect("ms");
-        let mut courses = vec![(0, false), (7_200_000, false), (0, true)];
-        if slow_s > 0 {
-            courses.push((-slow_ms, false));
+    let mut want = 0;
+    for slow_ms in slows {
+        let back = -i64::try_from(slow_ms).expect("ms");
+        let mut steps = vec![0, 7_200_000];
+        if slow_ms > 0 {
+            steps.push(back);
         }
-        for (step_ms, kept) in courses {
-            for mode in [Mode::Idle, Mode::Abandoned, Mode::Busy] {
-                for no_answer in [false, true] {
-                    for (give_up, stuck) in
-                        [(false, false), (false, true), (true, false), (true, true)]
-                    {
-                        let run = c1_run(mode, no_answer, give_up, stuck, slow_s, step_ms, kept);
-                        rows += 1;
-                        let mut bad = run.early || run.wrong || run.holds > 0;
-                        bad |= run.span_ms != span;
-                        // The course: within the slack, every record's
-                        // request sent, and none told as not sent; past
-                        // it, the first record not sent and told, and one
-                        // sent from a record after it unless the person
-                        // gave the publish up first.
-                        if slow_s <= slack {
-                            bad |= run.sent == 0 || run.sent != run.askings as usize;
-                            bad |= run.not_sent != 0;
-                        } else {
-                            bad |= run.not_sent == 0;
-                            if give_up {
-                                bad |= run.sent != 0;
+        want += steps.len() * 2 * 24;
+        for step_ms in steps {
+            for kept in [false, true] {
+                for mode in [Mode::Idle, Mode::Abandoned, Mode::Busy] {
+                    for no_answer in [false, true] {
+                        for (give_up, stuck) in
+                            [(false, false), (false, true), (true, false), (true, true)]
+                        {
+                            let run =
+                                c1_run(mode, no_answer, give_up, stuck, &[slow_ms], step_ms, kept);
+                            rows += 1;
+                            let mut bad = run.early || run.wrong || run.holds > 0;
+                            bad |= run.span_ms != span;
+                            // The course: within the slack, every record's
+                            // request sent, and none told as not sent; past
+                            // it, the first record not sent and told with
+                            // the save's time, and one sent from a record
+                            // after it unless the person gave the publish
+                            // up first.
+                            if slow_ms <= slack {
+                                bad |= run.sent == 0 || run.sent != run.askings as usize;
+                                bad |= !run.not_sent.is_empty();
                             } else {
-                                bad |= run.sent == 0 || run.sent + 1 > run.askings as usize;
+                                bad |= run.not_sent != [slow_ms];
+                                if give_up {
+                                    bad |= run.sent != 0;
+                                } else {
+                                    bad |= run.sent == 0 || run.sent + 1 > run.askings as usize;
+                                }
                             }
-                        }
-                        if bad {
-                            found.push(run.line);
+                            if kept && !give_up && !stuck && mode != Mode::Abandoned {
+                                bad |= !run.published;
+                            }
+                            if bad {
+                                found.push(run.line);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    assert_eq!(rows, 6 * 24 * 3 + 5 * 24);
+    assert_eq!(rows, want);
+    assert_eq!(rows, (2 + 3 * 6) * 2 * 24);
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Each send skipped for the slack is told, with the time that passed
+/// since its record's time, at each skip, and not once a process (T-b of
+/// the review of #189): three saves in a row past the slack, of 11, 12
+/// and 13 s, tell three reports with those values, and the publish is
+/// then sent and made. Mutants: the report told with another value, or
+/// once in a process.
+#[test]
+fn each_send_skipped_for_the_slack_is_told_with_its_time() {
+    let run = c1_run(
+        Mode::Idle,
+        false,
+        false,
+        false,
+        &[11_000, 12_000, 13_000],
+        0,
+        true,
+    );
+    assert_eq!(run.not_sent, [11_000, 12_000, 13_000], "{}", run.line);
+    assert_eq!(run.sent + 3, run.askings as usize, "{}", run.line);
+    assert!(run.published, "{}", run.line);
+    assert!(!run.early && !run.wrong && run.holds == 0, "{}", run.line);
 }
 
 /// The world's pool read through the CLI adapter (B1 of #157's review):
