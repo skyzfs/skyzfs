@@ -542,6 +542,7 @@ fn each_outcome_report_and_exit_is_told_apart() {
             Report::Unreadable("zfs get: exit 1:\ncannot open 'x'\n\nmore".into()),
             "unreadable:",
         ),
+        (Report::NotSent(12_345), "not-sent 12345:"),
     ];
     for (report, word) in reports {
         let line = report_line("skz-t", &report);

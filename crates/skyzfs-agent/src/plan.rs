@@ -281,14 +281,33 @@ pub const AGE_MAX: Duration = Duration::from_secs(2 * 60 * 60);
 /// ([`ASK_LIMIT`], 40 s; the lead's Q8).
 pub const HOLD_MARGIN: Duration = ASK_LIMIT;
 
-/// The most the agent lets pass between the time it reads before it
-/// records a publish asked and the send of the request (C1 of #149's
-/// next look; Codex's P2 there). The record's `held_until` counts it, so
-/// that a request sent within it is accepted, if at all, by
-/// `ASK_LIMIT` after, and expires [`HOLD_MARGIN`] before the hold ends.
+/// The most the agent lets pass, on the clock that does not step,
+/// between the time it reads before it records a publish asked and its
+/// check just before the send of the request (C1 of #149's next look;
+/// Codex's P2 there). The record's `held_until` counts it, so that a
+/// request sent within it is accepted, if at all, by `ASK_LIMIT` after,
+/// and expires [`HOLD_MARGIN`] before the hold ends.
+///
+/// Two conditions hold that bound, and the docs say both (nits 3 and 4
+/// of #149's look at 6ec5909):
+///
+/// - The slack is checked before the send, not at it. What passes
+///   between the check and the request's arrival at skyzfsd (the
+///   connect, the write, a stop of the process between them) is not
+///   counted: that residual window comes out of the margin.
+/// - The daemon runs only a request whose client still waits for its
+///   answer: one whose client hung up by the time it is read whole is
+///   dropped before its handler is asked, and counted in
+///   `control_hung_up` (F1(a), #166; skyzfsd's control module, "A client
+///   that hung up"). So an accept falls within the channel's wait of the
+///   send, but for the handler's own time after that test. Without it, a
+///   request queued behind others could be made after the agent gave it
+///   up, and the margin would not bound it.
+///
 /// Where the save of the record, or a stop of the process, took longer,
 /// nothing is sent: the next round finds no request (`unknown`) and
-/// asks anew, with a fresh time.
+/// asks anew, with a fresh time, and a person is told
+/// ([`Report::NotSent`]).
 pub const ASKING_SLACK: Duration = Duration::from_secs(10);
 
 /// What the agent sees of the pool, for one publish.
@@ -481,6 +500,16 @@ pub enum Report {
     /// if any, is not destroyed, and the name is forgotten at the bound
     /// of `--abandoned-keep-s` (the ruling ?4). Told once in a process.
     NoGuids,
+    /// A request not sent: this many ms passed, on the clock that does
+    /// not step, between the time its `asking` record counts from and the
+    /// moment it would have been sent, more than [`ASKING_SLACK`] (the
+    /// record's save, or a stop of the process, was slow). The publish
+    /// stays recorded asked and is asked anew at a later round, with a
+    /// fresh time; where each save is that slow, it ends
+    /// [`Why::NoProgress`], and this says
+    /// why: the agent's own saves, not the daemon (S10 of #149's look at
+    /// 6ec5909).
+    NotSent(u64),
 }
 
 /// When a publish accepted at `asked_ms` with `expiry` stops being held

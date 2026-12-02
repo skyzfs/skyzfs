@@ -317,10 +317,16 @@ pub enum Phase {
     Asked {
         /// What was taken.
         taken: Taken,
-        /// When the daemon last answered `accepted`.
+        /// When the daemon last answered `accepted`; in the record made
+        /// before the send, and until an `accepted` is read, the time
+        /// read before that record (L1 of #149's review; nit 6 of its
+        /// look at 6ec5909).
         asked_ms: u64,
-        /// The last `accepted`, plus the expiry, plus the channel's
-        /// margin.
+        /// After an `accepted`: its time, plus the expiry, plus the
+        /// channel's margin ([`crate::plan::held_until`]). Before one:
+        /// `asked_ms` plus the slack and the channel's wait
+        /// ([`crate::plan::ASKING_SLACK`], `ASK_LIMIT`), plus the expiry
+        /// and the margin, which covers a request sent within the slack.
         held_until_ms: u64,
     },
     /// Published: `snap/<name>` names `commit`, and `look` read it as this
