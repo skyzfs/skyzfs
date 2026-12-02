@@ -1,0 +1,496 @@
+# M3 design notes N1 to N5
+
+For the lead, before M3.1a starts. Grounded in `zfs-topology` as checked out on 2026-12-02.
+File and function names were read in the tree. What rests on my memory of OpenZFS or the
+kernel, and not on this repository, is marked **unverified** and collected at the end.
+
+Words used below. **Base**: the commit a volume's absent blocks are read from (contract R3
+already has it: "a volume has a Base: empty, or a commit"). **Present**: the home image holds
+the block's content. **Chunk**: 1 MiB of the volume, 256 blocks. **`complete` / `cache`**: the
+two policies of design §5.1.
+
+---
+
+## N1. The present map
+
+**Decision.**
+
+1. The mark's unit is the block, 4 KiB. Marks are grouped in chunks of 1 MiB. The fetch unit
+   is a separate thing and is M3.1b's (64 KiB to 1 MiB around a miss); it never decides what
+   a write does.
+2. A write never waits for a fetch. A write into absent blocks writes them and marks them.
+   With a 4 KiB mark no write is smaller than the unit, so the question of sub-unit writes
+   does not arise.
+3. The map is one file on flash in the volume's directory (`present.map`), beside `intent.map`
+   and written like it (direct I/O, 4 KiB pages, checksummed). Nothing of it is in the tmpfs
+   region.
+4. Each block has two bits: **firm** (covered by a completed sync of the image) and
+   **tentative** (its data write has returned, no sync has covered it yet). In the boot that
+   wrote them, tentative counts as present. After a restart of the machine, tentative counts
+   as absent.
+5. The file is a table of chunk slots sized from the cache bound, not from the volume. A
+   `complete` volume has no present map at all (N2).
+
+**Reasoning.**
+
+- *4 KiB and not 64 KiB.* ZFS writes into free space all the time. With a larger unit, a
+  4 KiB write into an absent unit would have to fetch the unit's other blocks first, which
+  are dead data to ZFS. Writes would then stall on object storage, and the exit criterion
+  (ten minutes without storage, under load, no error) would rest on luck. Sub-unit marks are
+  the same thing as 4 KiB marks with more code.
+- *Two bits.* Three losses have to be right. After `kill -9`, an acknowledged write must be
+  there (R9), and ZFS, still imported, reads its own unflushed blocks back, so a mark that
+  only a flush sets would return the base for a block ZFS just wrote. After a power cut, a
+  block must hold its durable content or a version written since (R10): a durable mark over
+  data that never reached the disk reads as a hole's zeros, which is neither. The tentative
+  bit is written (not synced) before the acknowledgement, on the same footing as the data
+  write itself; the firm bit is set only behind the image's sync.
+- *On flash.* A mark lost within a boot loses acknowledged writes of a live pool. The cut
+  region's trust rules (boot, start token, "state elsewhere") can distrust the region within
+  a boot, and for cuts that costs one whole upload. For marks it would cost data.
+
+**Rejected.**
+
+- *A unit of 64 KiB to 1 MiB, writes wait for the fetch.* Above.
+- *Live marks in the mapped region, durable marks on flash at the flush.* No I/O on the write
+  path, but two structures and a trust rule whose failure is data loss. Kept as the fallback
+  if the bench row below shows the page write costs too much.
+- *Mark durable before the write, as the intent map does ("set before written"), and tell
+  torn blocks by SEEK_HOLE at the start.* A sync on the write path for every clean chunk, and
+  correctness would rest on how ext4 and XFS report an unwritten extent after a power cut,
+  which M1.T27 measured on those two only.
+- *A flat bitmap for the volume.* 32 MiB a TiB; 3.2 GiB for 100 TiB. Design §5.1's last bullet.
+
+**What the code must do.**
+
+*Durability order, a client write (or a fetch's fill) into absent blocks:*
+1. the direct write of the image returns;
+2. the tentative bits are set in memory and the chunk's page is written by direct I/O, not
+   synced (one page write carries every mark waiting for that page; two writes of one page
+   are never in flight together, as for `intent.map`);
+3. only then the completion goes to the transport. (The same place as the uberblock mark's
+   rule: in the state before the completion leaves.)
+
+*A flush that covers new marks:* sync the image; then rewrite the pages with tentative turned
+firm; sync the map; then complete the flush. A flush with no new marks is one sync, as today.
+A failed write or sync of the map fails the volume, as a failed write of `intent.map` does.
+
+*Eviction of a chunk:* clear its marks in memory (reads now fetch); write the page; sync the
+map; only then punch the hole (`File::deallocate`). The punch needs no sync. Requests that
+overlap the chunk wait from the decision to the punch's end, through the store's overlap rule.
+
+*A start:* same boot (the header names the boot id and the start token): the start's sync of
+the image has made every tentative block durable, so the start turns them firm and syncs the
+map before it serves. Another boot: tentative marks are dropped, their blocks deallocated,
+then the bits cleared; any order is safe, since both states mean absent.
+
+*Pages cannot be torn.* For `intent.map` an unreadable page has a safe reading (the whole
+volume changed). Here there is none. Each page is kept twice with a sequence number, written
+alternately, never over the copy that holds the newest synced version; the reader takes the
+newest copy whose checksum holds.
+
+*Invariants.*
+- **A fill never overwrites a present block.** It is a write in the store's overlap order
+  and tests the marks when it runs, not when the fetch was asked.
+- **Every block in any map of the cut state is present.** A block in the open map or a held
+  cut's map is never evicted. Where a state begins from the intent map, the blocks counted
+  as changed are the *present* blocks of the named regions, not the regions whole.
+- **A chunk is evictable only if** it is not pinned, its intent region's bit is clear (the
+  region equals the newest committed cut; "set before written" keeps later writes out), and
+  no request on it is in flight or waiting.
+- **The base is a commit hash**, the one head's row names (F1, row version 2), opened with
+  `Engine::open_at_commit`, never "head" by name. It moves forward with each commit of this
+  daemon. It must be pinned against garbage collection (the engine's `clone_volume` already
+  asks its caller for a pin, `clone:<name>`).
+- **No whole upload of a `cache` volume.** Every cut is a delta onto the base. Where
+  `check::judge` answers `Mismatch` (`NoRow`, `NotTheBase`, `HeadMoved`), today's answer is
+  "abandon, the next cut goes up whole"; a whole cut of a volume that is partly absent would
+  commit a volume with holes where the base has data. For `cache`: uploads and eviction stop,
+  the status says why, and an operator decides. **This needs the lead's word.**
+- A read waiting for a fetch, and a write held for space (N3), wait in a lane of their own,
+  as `Intent::waiting` does (`wait_for_intent`, `resume`, `must_wait`), not in `deferred`,
+  which makes everything received later wait. A write that overlaps a waiting read does not
+  wait for it: the read is then served as if received after the write (R3 allows either
+  content for each block of two operations in flight together).
+
+*Scale.* A slot is a chunk number, two bitmaps of 256 bits and a word of flags: 80 bytes. A
+TiB of cache at two slots per MiB (for chunks partly present) is 160 MiB in memory and twice
+that on flash. Neighbouring chunks share a page, so a metaslab's writes meet in few pages.
+The file is read whole at a start (in proportion to the cache). Slots that run out are part
+of "full" (N3).
+
+*Not solved by this note.* The cut state's flat maps (130 MiB a TiB, locked) and the hole
+trailer are still in proportion to the volume. `state/maps.rs` describes the pooled layout
+for M3; it is a package of its own (state version 4) and is needed before a volume larger
+than local flash is offered. The intent map is 3.2 MiB for 100 TiB and can stay.
+
+**A test or rig must show.**
+- On the simulated disk (`sim.rs`): a death after every store and every page write of the
+  three sequences above (write, flush, eviction), then a power cut after each, with the
+  model's answer being R9 and R10 against a base that is not zeros. Mutants: mark before the
+  data write returns; firm before the image's sync; punch before the map's sync; a fill over
+  a present block; tentative trusted in another boot.
+- The replay rig's daemon jobs on a `cache` volume whose base is a recorded pool: every
+  flush boundary as today, with absent blocks served from the base.
+- A bench row: a fresh clone under tpcb, with and without the page write, on one runner.
+  This is the figure that decides between the decision and the fallback.
+
+**Touches.** `crates/skyzfs-local/src/inplace.rs`: `execute` (reads split by presence),
+`write`, `write_zeroes`, `flush`/`begin_sync`/`synced` (the second sync), `must_wait`,
+`accept`, `take_up_cut_state` (present blocks instead of regions), `release_cut` and
+`intent_committed` (what becomes evictable). `inplace/pool.rs`: `Job` gets a fill.
+`inplace/start.rs`: the start's order. `inplace/intent.rs`: a map that names no region with a
+base, for a clone (today `IntentMap::new` names every region). `crates/skyzfs-local/src/io.rs`:
+`File::deallocate`, `File::data_from`. `crates/skyzfs-local/src/volume.rs`: the volume file
+gets the policy and the bound (a new version). `crates/skyzfs-upload/src/check.rs`: `judge`.
+`crates/skynbd-engine/src/lib.rs`: `open_at_commit`, `read`, `block_status`.
+
+---
+
+## N2. Holes
+
+**Decision.** The policy decides what a hole means, in one place. In `complete` there is no
+present map and a hole of the image reads as zeros, exactly as M2 built it; the image stays
+sparse (D6, and the decision of 2026-11-13). In `cache` the present map decides first: an
+absent block is the base's, and a present block is read from the image, where a hole still
+reads as zeros (a hydrated block whose base is a hole, for one). No code asks the file
+system "is this a hole" to learn whether a block is local.
+
+**Reasoning.** M2.4e's hole set says "this chunk held zeros when the state began and nothing
+wrote it". That is true of a `complete` volume and false of a clone on its first day. The two
+must not be told apart by a guess at the image.
+
+**Rejected.** *One mechanism for both* (a present map for `complete` too, all marks set):
+state and a page write on every `complete` volume for nothing, and M2's rigs would have to
+be shown again. *Reading the hole set as "absent"*: it is a snapshot at a state's begin,
+never refreshed, and dropped after the first commit.
+
+**Every place that takes a hole as zeros, and what becomes of it.**
+
+| # | Place | Today | `complete` | `cache` |
+|---|---|---|---|---|
+| 1 | `InPlace::execute`, `Op::Read`; `pool.rs` `Job::Read` | reads the image, a hole is zeros | unchanged | present blocks from the image; absent ones from the fetcher; the read waits in its own lane while the base is out of reach |
+| 2 | `InPlace::read_rings` (the labels' rings at a start) | "on a volume that holds no pool they read holes" | unchanged | the four labels are pinned and fetched by `skyzfsd clone` before the first serve. A ring that is absent at a start is *unknown* (`rings_unread`), never empty: an empty ring would make cuts open as themselves that do not |
+| 3 | `Copies::read_image`, called from `CutState::change` / `plan` | copies what the image holds, zeros for a hole | unchanged | only present blocks reach it (N1's invariant: every block in a map is present). A write into an absent block makes no copy: no held cut reads it |
+| 4 | `CutState::read` → `Read::Image` | the image, zeros for a hole | unchanged | as 3: asserted, not assumed. A block of a map that is absent is a defect and abandons the cut |
+| 5 | `CutState::read` → `Read::Zero`; `hole_of`, `reads_content`, `wanted`, `abandon_needing`, `in_hole`, `hole_run_end`, `slice_from`, `hole_reader`, `drop_unneeded_holes` (M2.4e) | a whole cut reads untouched hole chunks as zeros | unchanged | never reached: a `cache` state begins with `holes = None` and `changed = Some(..)`, so no cut is whole and `Holes::None` holds. `words_for` must not size a hole trailer for it |
+| 6 | `InPlace::image_holes`, called in `take_up_cut_state` when `changed` is `None` | records the hole set | unchanged | not called. A state that cannot be taken up and has no intent map counts every *present* block as changed |
+| 7 | `InPlace::read_cut_from` → `CutSlice::zeroes`; `skyzfs-upload/src/driver.rs` `write_slice` → `Remote::write_zeroes` → `Engine::write_zeroes` | zero runs go up as zero extents | unchanged | no zero runs (5) |
+| 8 | `InPlace::zero` (write-zeroes) | writes zeros by direct I/O; the buffered test mode deallocates | unchanged | writes zeros and marks present. R5: it hides the base |
+| 9 | `Op::Discard` | changes nothing | unchanged | unchanged. A discard is not an eviction and not a mark |
+| 10 | `bins/skyzfsd/src/upload.rs` `place`: the empty commit, "every shard a hole" | the remote volume reads as zeros | unchanged | the base's own holes: `Engine::read` answers zeros with no GET. A fill of such a run may mark it present with no write at all |
+| 11 | `InPlace::empty_cache` (the look at block 0) | reads a hole to test the cache drop | unchanged | unchanged: it tests the file, not the volume's content |
+
+`crates/skyzfs-local/src/fs.rs` (`data_from`, `deallocate`) and the simulated disk keep
+their meaning; N1 adds a reconcile that walks `data_from` over the image, whose cost is the
+image's extents and so the cache.
+
+**Promotion (M3.7).** When every block is present the map is all ones. Hydration ends by
+writing the policy `complete` into the volume file, syncing, and only then removing
+`present.map`; from then on rows 1 to 11 read their `complete` column. A death between
+leaves `complete` with a stale map file, which a start removes. Demotion (`complete` to
+`cache`) builds a map with every block present first.
+
+**A test or rig must show.**
+- Every M2 rig green and unchanged on a `complete` volume: the cut rig on the daemon
+  (`held_content`), the hole jobs of the replay rig, the node B rig. That is the proof that
+  the `complete` column says "unchanged" truthfully.
+- A store test for each row of the `cache` column with a base whose every block is non-zero,
+  so that any path that still reads a hole as zeros fails loudly. Mutants: row 1 reads the
+  image for an absent block; row 3 copies an absent block; row 6 records a hole set for a
+  clone; row 2 takes an absent ring for empty.
+- The node B rig, extended: node B's volume is a clone served by `skyzfsd` (not read through
+  the engine by `skyzfs-nodeb`), writes to it, uploads a delta, and a third reader of the
+  bucket sees base content wherever the clone did not write.
+
+---
+
+## N3. The `cache` policy's bound
+
+**Decision.**
+
+- *What counts.* The bytes on flash that belong to the volume: the image's present blocks
+  (a chunk in use counts at least 256 KiB, so slots cannot run out before bytes do),
+  `copies.img` up to D7's bound, `present.map`, `intent.map` and the small files. The cut
+  region is locked memory, not flash: the status shows it and the bound does not count it.
+  A bound below the pinned set plus the copies' bound plus the state is refused at `create`
+  and `clone`.
+- *Eviction order.* CLOCK over chunks: a reference bit a chunk, in memory only, set by a
+  read or a write. A background pass starts at 95% of the image's share and stops at 90%, so
+  a write rarely meets the bound. Only evictable chunks are candidates (N1).
+- *Pinned.* The four labels (the first and last 512 KiB). Nothing else is pinned in M3.
+- *Scrub.* While the agent says a scrub runs, a miss is passed through: fetched, returned,
+  not stored. The agent turns the distribution's periodic scrub off for a pool on a `cache`
+  volume.
+- *A held write* is held without limit and never turned into an error. The status says so at
+  the first held write. The agent reports to the user after 60 s, and again at 240 s.
+- *`complete` too.* The free-space check applies to both policies.
+
+**Reasoning.**
+
+- *Labels only.* The daemon cannot tell pool metadata from data at the block level, and ZFS
+  moves its metadata every transaction group, so a pinned "import set" goes stale in seconds.
+  What an import of a cold cache costs is a figure the rig should give first (below).
+- *Pass-through for a scrub.* A scrub through the cache would evict the working set for
+  blocks nobody will read again. Passed through, it still checks every block's checksum, the
+  copy in object storage included, which is worth having; it costs GETs, and that is said.
+- *60 s and 240 s.* Before the kernel's hung-task reports (120 s, measured in the daemon
+  rig) and before ZFS's slow-I/O deadman (`zfs_deadman_ziotime_ms`, 300 s by the design's
+  footnote), so the user hears it from the product before the logs do.
+- *`complete`.* The record of what the owner asked is design §5.1: "a full local store is a
+  wait and not a failure", with the reasons (ZFS retries a failed write without end, a
+  suspended pool was once seen not to come back). The sentence that follows says "with the
+  cache it must not". I read the ask as about the store, not the policy: failing a laptop's
+  volume for good because its disk filled is the data loss the ask is against. In `complete`
+  nothing can be evicted, so room comes from the operator or from copies freed at a release.
+  **I found no fuller wording of the ask in the notes; the lead should confirm this reading.**
+
+**Rejected.** *LRU*: a list update on every read. *Pin what an import reads*: above.
+*Refuse scrubs*: a root user starts one anyway, and the daemon must behave. *Answer a write
+with an error after a time*: design §5.1 already rules it out. *Check free space only in
+`cache`*: above.
+
+**What the code must do.**
+
+- *The check before a write.* Cheap while there is room: the store's own count against the
+  bound, and `fstatfs` of the image's file system against a reserve, read on a timer and not
+  per write. When either is short, a write is let through only if it allocates nothing: in
+  `cache`, all its blocks are present; in `complete`, `File::data_from` says the range is
+  data. Any other write is held in its own lane (N1). A flush is not held for space; it
+  waits only for writes on the threads, as today, not for held ones (R7 covers acknowledged
+  operations).
+- *ENOSPC from a direct write of the image* holds and retries the write instead of failing
+  the volume: other users of the file system make the count racy. Every other error of a
+  write, and every error of a sync, fails the volume as today.
+- *Going on by itself.* A release (`release_cut`) or an eviction's punch re-runs the held
+  lane; so does the timer when `fstatfs` shows room.
+- *The three regimes of §5.1 are in the status*: the bound and what is used by kind, what is
+  evictable now, writes held with the time of the oldest, reads waiting for the base with
+  the time of the oldest, misses and fills, and whether a scrub is passed through.
+- *A copy that cannot be made* still lets the cut go and not the write (the owner's ruling
+  in M2.2b). The copies keep their own bound inside the total.
+- *Failure cases.* Bound reached and nothing evictable (the uplink is gone): writes are held
+  and reads of present blocks go on. The base out of reach: reads of absent blocks wait,
+  writes go on while there is room. Both at once is the exit criterion's ten minutes.
+
+**What is established, and what is not.**
+
+Established in this repository: a ublk device added by root never times a request out
+(notes, "The states of a device"; the driver re-arms the timer). One read held 300 s on the
+stand-in completed with nothing in the kernel log. A device left 300 s without a server
+under a pool lost nothing; hung-task warnings came at about two minutes and nothing failed.
+With `zfs_deadman_failmode=wait`, the default, slow I/O is only reported (design footnote,
+read in the source).
+
+**Unverified, to pin on a kernel before M3.8 is built** (a probe or a daemon-rig check with a
+hold hook; the design's line 176 already assigns "longer holds, many at once, and the daemon
+itself" to M3):
+
+1. Writes, not one read, held for 15 minutes by the daemon under tpcb: past the 300 s of
+   `zfs_deadman_ziotime_ms` and the 600 s of `zfs_deadman_synctime_ms`. The exit criterion's
+   ten minutes sit exactly on the second. No application error, no pool error, work resumes;
+   which events ZFS posts; whether zed changes the vdev's state on `delay` events.
+2. Reads of local blocks complete while writes are held. ZFS limits the writes it keeps
+   outstanding per vdev (about ten of each class by default, from memory), so the queue's
+   depth should leave tags for reads; this must be seen, not reasoned.
+3. `zfs_deadman_failmode` is one value for the module; with `panic` a held write panics the
+   node. The agent should refuse as it does for `zfs_nocacheflush`. The same for
+   `kernel.hung_task_panic`.
+4. What a `zpool` or `zfs` command that needs the group sync does during a hold, and what a
+   shutdown does. The agent's steps have limits (`lim`); a reboot may hang.
+5. ext4 and XFS: a direct write that fails with ENOSPC leaves the file such that a retry
+   and the next sync succeed. A small file system filled to the brim, in the hole rig.
+6. Debian and Ubuntu's periodic scrub honours a user property (`org.debian:periodic-scrub`,
+   from memory).
+
+**A test or rig must show.** The exit criterion as a rig course: MinIO stopped for ten
+minutes under tpcb on a `cache` volume whose bound is below the working set's writes; no
+error in the application, `zpool status` clean, the pool's error counts zero, held writes
+and waiting reads shown in the status, and throughput back within a stated time. A control:
+the same course with the hold replaced by an error must be caught (the pool suspends). A
+figure for the lead, not a pin: blocks an import fetches on a cold cache, and its time at a
+10 ms origin.
+
+**Touches.** `inplace.rs`: `execute`, `write`, `must_wait`, `accept`, `mutated` (ENOSPC),
+`release_cut`. `io.rs` / `fs.rs`: a free-space call beside `block_size` (`fstatfs` is
+already used there). `state.rs`: `default_bound` (the copies' default, 1/256 of the volume and
+at least 256 MiB today, so in proportion to the volume) and `words_for`. `bins/skyzfsd/src/cli.rs`, `serve.rs` (status version
+18). `crates/skyzfs-control/src/lib.rs`: a request by which the agent says a scrub runs.
+`crates/skyzfs-agent/src/zfs.rs`: `Zfs` gets the module parameters and the scrub state.
+
+---
+
+## N4. The offline GUID tool
+
+**Decision.**
+
+- *Which libzpool:* built from a pinned OpenZFS tag, linked statically. Not the
+  distribution's.
+- *Language:* C. A small program in the manner of OpenZFS's `zhack`, not Rust over FFI.
+- *Licence and place:* CDDL-1.0, in `contrib/skyzfs-reguid/` with its own build, outside the
+  cargo workspace. The agent runs it as a process. No daemon or agent code is linked with it.
+- *Who parses labels:* the agent, with an XDR nvlist codec in Rust (a new crate,
+  `skyzfs-nvlist`). The tool is given a packed configuration the agent wrote and builds none
+  itself.
+- *Isolation:* a private mount namespace on a root of its own that holds the tool, the
+  configuration and one device node.
+
+**Reasoning.**
+
+- *Pinned.* Ubuntu 24.04 carries userland 2.2.2 beside a 2.4.1 module (the cut rig's notes),
+  26.04 differs, and libzpool has no stable interface: one behaviour needs one source. A
+  libzpool older than the module that wrote the pool may meet a feature it does not know.
+  From 2.3 on the GUID can be chosen by the caller (unverified, below), which N5 uses. M5
+  needs a pinned libzpool in any case, so the pin and its build are not thrown away.
+- *C.* The interface is kernel-style C behind macros and private headers. A binding would be
+  larger than the program and would link CDDL code into a Rust binary all the same.
+- *Separate program.* Design §10's licensing row already puts the tool under the rule for
+  the frontend: CDDL for what links CDDL code, and no daemon code in it. A process boundary
+  with a file format between is the plainest form of that. It is not a lawyer's opinion and
+  joins the review that row already owes.
+- *The Rust codec.* §5.4's first rule is that ZFS is never given a configuration the agent
+  did not write. If the tool rewrote the labels' paths with libnvpair, the configuration
+  would be written inside the program the rule is meant to guard. The codec is also what
+  the kernel import needs (a configuration the agent wrote) and what M5 needs where there is
+  no device node.
+
+**A finding the design should take in.** §5.4 says the agent "replaces the path, physical
+path and device id of every leaf but the clone's data device". As I read ZFS (unverified), a
+label holds only its own top-level vdev's tree, so the data device's labels do not name the
+log device at all; its path is in the pool's own configuration in the MOS, which ZFS reads
+after it has opened the pool and uses for vdevs the given configuration does not name. So
+the agent's configuration can keep ZFS from the log device's path only if it *adds* a leaf
+with the log device's GUID and a path that cannot resolve, and that GUID is not in the cut's
+labels. Two consequences: the publish manifest should record the pool's leaf GUIDs
+(`crates/skyzfs-agent/src/manifest.rs`, a new version), and for a recovery point with no
+manifest the namespace is the only guard. The design's "both are required" stands; the
+first rule is weaker than its sentence reads until the spike shows otherwise.
+
+**Rejected.** *The distribution's libzpool*: above; and its headers may not ship. *Rust over
+FFI*: above. *The tool reads the labels itself*: above. *`zpool import -d` on a directory
+with one link, and `zpool reguid` after*: the pool would be imported in the kernel under the
+original's GUID, which ZFS refuses on the node that holds the original. *Changing the GUID
+by editing labels and uberblocks in Rust*: the GUID sum and the MOS configuration change in
+a transaction; that is ZFS's work.
+
+**What the codec must cover.** Decode and encode of the XDR form with its four-byte header;
+the types a label and a cache file hold: uint64, string, boolean (the flag), boolean value,
+nvlist, nvlist array, uint64 array. Any other type is refused, never skipped. Encoding is
+canonical, and what it writes must be accepted by libnvpair. Reading: all four labels, the
+checksum of the nvlist's area (`skyzfs-uberblock` has `label_checksum_holds` for the rings;
+the same embedded checksum guards this area, unverified), agreement between the labels, and
+the fields `version`, `name`, `state`, `txg`, `pool_guid`, `top_guid`, `guid`,
+`vdev_children`, `vdev_tree`, `features_for_read`. Writing: the configuration for the tool
+and the one for the kernel import, each with `path` set by the agent on every leaf and
+`phys_path`, `devid` and the enclosure path removed.
+
+**What the tool does.** Arguments: the configuration file, the expected pool GUID, the new
+GUID, the new name. It imports in libzpool with the missing-log flag, removes the log
+device and any cache or spare, checks the root vdev is healthy, changes the GUID, waits for
+the sync, exports, and prints what it did as lines the agent parses. It refuses a pool with
+a checkpoint (design §6.2 leaves discarding it open; M3 refuses). Any failure leaves the
+clone to be deleted (N5), never repaired.
+
+**Isolation, and its proof.** The agent makes a tmpfs, puts in it the static tool, the
+configuration and a node for the clone's device, enters a new mount namespace, pivots into
+it, drops `CAP_MKNOD` and `CAP_SYS_ADMIN`, and runs the tool. No `/dev`, `/proc` or `/sys`
+of the host is inside. The rig, on one host with the original imported and writing to its
+log device:
+
+1. `strace -f` of the tool: every path it opened, compared with an allowed list of three.
+2. A kernel probe on the block layer's open, recording device number and process for the
+   whole session: the tool's processes opened the clone's device and no other. (The rigs
+   already keep an ftrace block trace on the daemon's clock.)
+3. The original's pool: `zpool status` clean and its error counts zero afterwards, its log
+   device's vdev GUID and the pool's GUID unchanged, and a scrub of the original clean.
+4. A control that must be caught: the tool run outside the namespace with a configuration
+   that names a sacrificial device by a path that resolves. Lines 1 and 2 must show the open.
+5. The source dataset with an absolute mount point (§5.4): nothing mounted over it.
+
+**The first spike, before the tool.** One workflow, by dispatch, on Ubuntu 24.04 and 26.04,
+amd64 and arm64, with `zhack`-style C of about a hundred lines:
+
+- the pinned tag builds its userland statically in CI, and how long that takes cached;
+- a pool made by the image's module, on a file copied from a cut of the cut rig's `life` and
+  `slog` recordings, opens in that libzpool with the log device absent;
+- removing the missing log device works there (§5.4: "that it works in this session is for
+  M3 to prove"), and the GUID change after it;
+- the kernel then imports the result with `-f -N -R`, by the new GUID, beside the original,
+  with no `-m`, from a cache file the spike wrote with libnvpair (the Rust codec comes after);
+- `strace` shows which paths libzpool tried for the log device, with and without a leaf for
+  it in the given configuration. That settles the finding above;
+- the transaction is seen by a daemon serving the clone as one cut (§5.4).
+
+**Touches.** New: `contrib/skyzfs-reguid/`, `crates/skyzfs-nvlist/`. `crates/skyzfs-agent`:
+`host.rs` (`Host` runs the isolated session), `zfs.rs` (`Zfs` gets import, the log device
+and rollback), `manifest.rs` (leaf GUIDs), `daemon.rs` and `crates/skyzfs-control/src/lib.rs`
+(a request that reads the labels through the daemon; `Request` has none today).
+`.github/workflows`: the spike, later a rig. The NOTICES task of §10 gains the tool.
+
+---
+
+## N5. Two short answers
+
+**(b) A restore that dies part way starts again from the clone.** The clone is constant
+time, the cache is empty in any case, and the steps after the import (holds released,
+renames, destroys, properties, rollback) change only the clone. Resuming would need each of
+them shown idempotent at every kill point, which for the publish took a record, a kill
+matrix and three rig courses. So the agent keeps a small record for cleaning up, not for
+resuming: written and synced before the clone is made, it names the new volume, the new
+pool name and the new GUID (chosen by the agent, which is why N4 wants a libzpool that takes
+one). A restore found begun and not done is undone by what the record names and nothing
+else: export the pool by that GUID if imported, detach the device, delete the volume's
+directory, its head and its pin; then start anew. The record is marked done, durably, before
+anything is mounted for use, so a death after that never deletes a volume someone has.
+Rejected: resuming from a step record, for the cost above against a saving of seconds.
+A rig must show a kill at each step followed by a second restore that ends as a first one
+does, with nothing of the first left in the bucket's refs or on the node.
+
+**(d) A recovery point from inside a `-T` window: refused in M3, by name.** (In my checkout
+this is the sixteenth row of §10's table, not the twentieth; the fifteenth and twentieth are
+the flush cost on real flash and licensing.) The exit criteria of M3 speak of published
+snapshots, and a published cut always opens as itself. The window closes in seconds, since
+the agent syncs the pool past the abandoned groups, so the case is a node lost within
+seconds of an expert's `zpool import -T`. A restore of such a recovery point says that it
+opens only with a rewind to group *N* and offers the newest published snapshot, which is a
+whole pool of the history from before the rewind; the message must say that too. For this
+the restore must be able to see the mark without the daemon: I found `itself` in the
+uploader's `Uploadable` (`crates/skyzfs-upload/src/local.rs`) and did not find it written
+into the commit or the row, so M3.2 should record it there. When it is built, later than
+M3, the offline session is the place and not a kernel `-T`: the tool imports at the recorded
+group and syncs until the labels' highest group is passed, so the kernel only ever sees a
+pool that opens as itself. The spike can note in passing whether libzpool honours a
+requested group; nothing else of it belongs in M3.
+
+---
+
+## Unverified
+
+From memory of OpenZFS or Linux, not checked in this repository or on a kernel:
+
+- A label's configuration holds only its own top-level vdev's tree; ZFS takes the paths of
+  vdevs the given configuration does not name from the MOS (N4's finding).
+- `zpool import -c` reads a cache file and does not scan; the cache file is an XDR nvlist;
+  the label's nvlist area carries the embedded checksum the rings do.
+- From OpenZFS 2.3 the GUID change takes a caller's GUID.
+- `zhack` as a model of a libzpool program that imports a pool from a configuration.
+- ZFS's defaults for outstanding writes per vdev, `zio_slow_io_ms`, the two deadman times,
+  and what zed does on `delay` events (N3, items 1 and 2).
+- `org.debian:periodic-scrub`.
+- That one map page written per first write into absent blocks is cheap enough: no figure
+  exists; N1 asks for the bench row.
+
+Not found: a fuller wording of the owner's ask of 2026-11-15 than design §5.1's bullet; the
+row numbers 15 and 20 as the request used them.
+
+## Amendments after the coding session's read (2026-12-02)
+
+Ruled by the lead; they override the text above where they differ.
+
+- **B1 (trust).** For the present map the boot id alone decides whether tentative marks are trusted. The start token keeps its job for the cut state only. A refused start must not drop tentative marks of acknowledged writes (R9).
+- **B2 (firming).** At an image sync only the bits that were tentative when the sync began are made firm; writes go on during the sync (the intent map's rule, intent.rs).
+- **B3 (eviction base).** The commit that eviction relies on is stored in the present map's header, written and synced before any chunk is evicted against it. The intent header's unsynced base is not used for this.
+- **B4 (first upload of a clone).** A new kind of intent Base names a commit (the clone's base commit), with a new intent version and a new judge rule: a clone with no row and that base is not `NoRow`; its first cut is a delta onto the base commit. The mismatch list includes `RowV1` and `Unreadable`. A mismatch on a `cache` volume stops uploads and eviction and the status says why.
+- **Fills** do not go through `write()` (no intent bits, no base blocks in the open map). The read lane has its own wait set, not `waiting_ranges`. A 1 MiB chunk may span several intent regions. Eviction cannot free space off Linux (`deallocate` is Unsupported); `cache` is Linux-only until that is changed.
+- **N2 additions.** `InPlace::read_volume` is a twelfth place: on a `cache` volume a range not present goes through the fetch. `create --zero-fill` and base fill are refused for `cache`. Promotion rewrites the volume file by a procedure (new file, sync, rename, sync the directory), since the file is otherwise written once. Row 2 needs a skip path for an absent ring; row 5 changes `words_for`'s signature; row 6 is the new Base (B4); row 10 (`place`) is create-only and refuses a clone today, so it moves to M3.2.
+- **N4 corrections.** `Request::Read` exists (M3.3). `record.rs` `Enrolled` already holds pool_guid and leaf_guid. `contrib/skyzfs-reguid/` carries its own CDDL LICENSE; skyzfs-nvlist is added to workspace members by hand. CI's path filter treats contrib/** as code; testing is asked to narrow it.
