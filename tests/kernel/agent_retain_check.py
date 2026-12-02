@@ -1016,16 +1016,27 @@ def other_again(t):
 
 def judge_stops(t, out, first, again, lb):
     """-> what differs from a run that said `stopped T` once, as FIRST,
-    and again, as AGAIN, only after a round that failed: a failed round
-    loads the agent anew (Engine::restart), which forgets what it told.
-    OUT: the run's lines (read_out)."""
+    and again, as AGAIN, only after a round that failed, or in a round
+    that fails: a failed round loads the agent anew (Engine::restart),
+    which forgets what it told, and a `sync_past` or a `begin` whose
+    error restarts it does so at once, before the same round's retention
+    says `stopped T` again and before its `round N failed` line
+    (program.rs; D2 of #193's review). A `stopped` line belongs to the
+    first round line after it. OUT: the run's lines (read_out)."""
     bad, said, failed = [], 0, False
-    for ln in out:
+    fails = []
+    for ln in reversed(out):
+        if ln['kind'] == 'round':
+            fails.append(not ln['ok'])
+        else:
+            fails.append(fails[-1] if fails else False)
+    fails.reverse()
+    for k, ln in enumerate(out):
         if ln['kind'] == 'round' and not ln['ok']:
             failed = True
         if ln['kind'] != 'stopped' or ln['name'] != t:
             continue
-        if said and not failed:
+        if said and not failed and not fails[k]:
             bad.append(f'{lb} said `stopped {t}` again with no failed round since it said it')
         want = again if said else first
         if ln['why'] != want:

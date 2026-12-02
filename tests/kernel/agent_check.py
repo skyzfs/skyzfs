@@ -576,15 +576,24 @@ def not_sent(t, perr, trace, hold):
     the slack later (hold_write.c sleeps in the write of that line). The
     pin, the agent's: no `ask after` between T's first `ask before` and
     its second (that request was not sent, and T was asked anew), and
-    one `not-sent MS` told, for T, with MS past the slack. A trace with
-    no `ask before` of T leaves the premise unmet."""
+    one `not-sent MS` told, for T, with MS past the slack and within what
+    the engine can have measured: `took` runs from before the `asking`
+    commit to after the `ask before` point, so MS is at least the stand
+    (whole ms) and at most the time from the `asking before` line that
+    precedes T's first `ask before` to the line after it (rounded up). A
+    trace with no `ask before` of T leaves the premise unmet. The caller
+    judges the pin only where the premise holds: a shim that never stood
+    leaves a correct agent sending at once and telling nothing."""
     lack, bad = [], []
+    stand = None
     stands = [ln.split('\t') for ln in hold.splitlines() if ln]
     if len(stands) != 1 or len(stands[0]) != 4 or not all(x.isdigit() for x in stands[0][1:]):
         lack.append(f'hold.tsv has not one stand: {flat(hold)[:200]!r}')
-    elif int(stands[0][2]) - int(stands[0][1]) < ASKING_SLACK_MS * 1_000_000:
+    elif int(stands[0][2]) - int(stands[0][1]) <= ASKING_SLACK_MS * 1_000_000:
         lack.append(f'the stand lasted {(int(stands[0][2]) - int(stands[0][1])) // 1_000_000} ms, '
                     f'not past the slack of {ASKING_SLACK_MS} ms')
+    else:
+        stand = (int(stands[0][2]) - int(stands[0][1])) // 1_000_000
     asks = [k for k, (_, e, s, n) in enumerate(trace) if (e, s, n) == ('ask', 'before', t)]
     if not asks:
         lack.append(f'the trace has no `ask before` of {t or "T"}')
@@ -592,7 +601,7 @@ def not_sent(t, perr, trace, hold):
     first = asks[0]
     if first + 1 >= len(trace):
         lack.append('the trace ends at the first `ask before`')
-    elif trace[first + 1][0] - trace[first][0] < ASKING_SLACK_MS * 1_000_000:
+    elif trace[first + 1][0] - trace[first][0] <= ASKING_SLACK_MS * 1_000_000:
         lack.append(f'the agent went on {(trace[first + 1][0] - trace[first][0]) // 1_000_000} ms after the first '
                     '`ask before`, within the slack: it did not stand there')
     if len(asks) < 2:
@@ -604,11 +613,22 @@ def not_sent(t, perr, trace, hold):
     told = NOT_SENT.findall(perr)
     if len(told) != 1:
         bad.append(f'{len(told)} `not-sent` reports, not 1')
+    commit = [k for k in range(first) if trace[k][1:] == ('asking', 'before', t)]
+    most = (-(-(trace[first + 1][0] - trace[commit[-1]][0]) // 1_000_000)
+            if commit and first + 1 < len(trace) else None)
     for name, ms in told:
         if name != t:
             bad.append(f'`not-sent` told for {name}, not {t}')
         if int(ms) <= ASKING_SLACK_MS:
             bad.append(f'`not-sent {ms}`: within the slack of {ASKING_SLACK_MS} ms')
+        if stand is not None and int(ms) < stand:
+            bad.append(f'`not-sent {ms}`: shorter than the stand of {stand} ms')
+        if most is not None and int(ms) > most:
+            bad.append(f'`not-sent {ms}`: longer than the {most} ms from `asking before` to the line '
+                       'after the first `ask before`')
+        if most is None:
+            bad.append(f'`not-sent {ms}`: the trace has no `asking before` of {t} before its first `ask before`, '
+                       'so the time cannot be bounded')
     return lack, bad
 
 
@@ -1160,10 +1180,11 @@ def main():
                           'server', 'a fresh directory with a hold of the tag: exit 6, nothing released, no record written')
                 if scen == 'notsent':
                     lack, bad = not_sent(t, perr, trace, text_of(os.path.join(cd, 'hold.tsv'), need=False))
-                    premise(f'premise_{cid}_held', lack, 'the agent stood at its first `ask before` past the slack '
-                            f'of {ASKING_SLACK_MS} ms')
-                    holds(f'pin_{cid}_not_sent', bad, 'server',
-                          'the request asked past the slack was not sent, was told `not-sent` once, and was asked anew')
+                    if premise(f'premise_{cid}_held', lack, 'the agent stood at its first `ask before` past the '
+                               f'slack of {ASKING_SLACK_MS} ms'):
+                        holds(f'pin_{cid}_not_sent', bad, 'server',
+                              'the request asked past the slack was not sent, was told `not-sent` once, with the '
+                              'time it stood, and was asked anew')
                 if scen == 'sweep':
                     frc = text_of(os.path.join(cd, 'first.rc')).strip()
                     holds(f'pin_{cid}_first_publish', [] if frc == '0' else

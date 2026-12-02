@@ -1501,6 +1501,27 @@ class Forget(unittest.TestCase):
                                         [('failed',)], [('stopped', 'o1', OTHER_AGAIN)]])
                 self.stopped_again(lb, [[('failed',)], [('snap', 'ox')], [('stopped', 'o1', OTHER_AGAIN)]])
 
+    def test_said_again_in_the_round_that_fails(self):
+        # D2 of #193's review: a `sync_past` or a `begin` whose error
+        # restarts the agent does so at once, and the same round's
+        # retention says the stop again before its `round N failed` line.
+        for lb in ('run2', 'held'):
+            with self.subTest(lb=lb):
+                self.stopped_again(lb, [[('stopped', 'o1', OTHER_AGAIN), ('failed',)]])
+                self.stopped_again(lb, [[('stopped', 'o1', OTHER_AGAIN), ('failed',)],
+                                        [('stopped', 'o1', OTHER_AGAIN), ('failed',)]])
+                # A round that fails after an ok round said it again does not
+                # excuse that round.
+                d = self.stopped_again(lb, [[('stopped', 'o1', OTHER_AGAIN)], [('failed',)]], 'FAILED')
+                self.assertIn('again with no failed round', d)
+                # The round after one that failed: loaded anew again.
+                self.stopped_again(lb, [[('stopped', 'o1', OTHER_AGAIN), ('failed',)],
+                                        [('stopped', 'o1', OTHER_AGAIN)], [('failed',)]])
+                d = self.stopped_again(lb, [[('stopped', 'o1', OTHER_AGAIN), ('failed',)],
+                                            [('stopped', 'o1', OTHER_AGAIN)], [('stopped', 'o1', OTHER_AGAIN)],
+                                            [('failed',)]], 'FAILED')
+                self.assertIn('again with no failed round', d)
+
     def test_said_again_without_a_failed_round(self):
         for lb in ('run2', 'held'):
             with self.subTest(lb=lb):
