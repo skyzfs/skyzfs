@@ -390,7 +390,7 @@ class Embedded(unittest.TestCase):
                 f.write(out)
             with open(os.path.join(d, 'skz-agent.err'), 'w') as f:
                 f.write(err)
-            r = self.row(d, looks, {'TB_ROW_AGENT': '1', 'TB_ROW_AGENT_KEEP': '2'})
+            r = self.row(d, looks, {'TB_ROW_AGENT': '1', 'TB_ROW_AGENT_KEEP': '2', 'TB_ROW_AGENT_EVERY': '60'})
             self.assertEqual(r['window'], {'start': 1000.000001, 'end': 1600.5, 'agents': [1, 1]})
             a = r['agent']
             self.assertEqual((a['asked'], a['keep'], a['every_s']), (True, 2, 60))
@@ -413,6 +413,8 @@ class Embedded(unittest.TestCase):
             self.assertNotIn('window', w)
             self.assertNotIn('rounds', w['agent'])
             self.assertIs(w['agent']['asked'], True)
+            # the tick as the script passed it, and 0 when it did not (N7)
+            self.assertEqual(w['agent']['every_s'], 0)
             # a torn window file is no window
             torn = self.row(d, {**looks, '.window': 'start 1 agents\nend x agents 0\n'}, {'TB_ROW_AGENT': ''})
             self.assertNotIn('window', torn)

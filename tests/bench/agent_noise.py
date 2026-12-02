@@ -16,9 +16,11 @@ the daemon, a snapshot published every 60 s) is an A row; one without it
 is an N row. Both kinds upload their cuts (TB_SKZ_UPLOAD=1): a row that
 does not, or whose window was not a window of one daemon that uploads
 (bracket.not_uploading: the same daemon at its two ends, the lease held
-under one epoch, an upload committed in it), is not one of the rows the
-rule speaks of, and the runner has NO VERDICT, naming it (review of
-#190, B1).
+under one epoch at both, or else a seed that committed inside the window
+under the lease it took there), or a seed row (bracket.seed_row: the
+window began with the volume's seed), is not one of the rows the rule
+speaks of, and the runner has NO VERDICT, naming it (review of #190, B1
+and G4).
 
 The rule, fixed by the lead before the round ran (2026-12-02), for one
 runner r:
@@ -41,11 +43,15 @@ runner r:
   (c) an N row had an agent running at an end of its window;
   (d) the rows of the job are not all of one machine (boot id and host);
   (e) the rows differ in more than the agent: in their clients, measured
-      seconds or TB_MEM_LIMIT (bracket.SETTINGS), their daemon's build or
-      its serve arguments; or a row's daemon was traced or recorded
-      (slowed_by), or a row came after a failed row of its sequence
-      (earlier_failed: rows after a failure are not used); or a row does
-      not upload (above). The lead added (e) on #190's review (Q1).
+      seconds or TB_MEM_LIMIT (bracket.SETTINGS), their daemon's build,
+      serve arguments, memory limit (TB_SKYZFSD_MEM), create arguments
+      or seed (TB_SKZ_UPLOAD_FROM_LOAD); or an A row's agent kept other
+      than 2 names (the lead's ruling, KEEP); or
+      a row took the benchmark's own snapshots (TB_SNAP_MODES), was a
+      seed row, had its daemon traced or recorded (slowed_by), or came
+      after a failed row of its sequence (earlier_failed: rows after a
+      failure are not used); or a row does not upload (above). The lead
+      added (e) on #190's review (Q1, and Q2 for the second look's G4).
   The plan's count is part of the premise: at least 4 N rows and 4 A
   rows, each with a p99.9 and a window. A row that failed has none, and
   no runner is judged on part of its rows.
@@ -72,6 +78,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bracket  # noqa: E402
 
 NOISE_MAX = 0.25
+KEEP = 2       # the A rows' --keep, the lead's ruling
 ROWS_MIN = 4
 TOPOLOGY = 'zfs-skyzfsd'
 WORKLOAD = 'tpcb'
@@ -155,6 +162,9 @@ def not_every_minute(r):
 SAME = [(text, (lambda k: lambda r: r.get(k))(k)) for k, text in bracket.SETTINGS] + [
     ("daemon's build", lambda r: (r.get('skyzfsd') or {}).get('build')),
     ("daemon's serve arguments", lambda r: ((r.get('skyzfsd') or {}).get('info') or {}).get('serve_args')),
+    ("daemon's memory limit", lambda r: ((r.get('skyzfsd') or {}).get('info') or {}).get('mem_max')),
+    ("daemon's create arguments", lambda r: ((r.get('skyzfsd') or {}).get('info') or {}).get('create_args')),
+    ("seed (TB_SKZ_UPLOAD_FROM_LOAD)", lambda r: ((r.get('skyzfsd') or {}).get('info') or {}).get('upload_from_load')),
 ]
 
 
@@ -181,6 +191,12 @@ def judge_job(rows):
             why = bracket.not_uploading(r)
             if why:
                 j['why'].append(f'(e) {name(r)} was not a window of one daemon that uploads: {why}')
+            why = bracket.seed_row(r)
+            if why:
+                j['why'].append(f'(e) {name(r)} is a seed row: {why}')
+        mode = (r.get('snap') or {}).get('mode', 'none')
+        if mode != 'none':
+            j['why'].append(f"(e) {name(r)} took the benchmark's own snapshots (mode {mode})")
     # (e) the rows differ in the agent alone
     for what, value in SAME:
         seen = {}
@@ -189,6 +205,10 @@ def judge_job(rows):
         if len(seen) > 1:
             j['why'].append(f'(e) the rows differ in their {what}: '
                             + '; '.join(f"{v!r} (rows {', '.join(ks)})" for v, ks in seen.items()))
+    for r in as_:
+        keep = r.get('agent', {}).get('keep')
+        if keep != KEEP or isinstance(keep, bool):
+            j['why'].append(f"(e) {name(r)}'s agent kept {keep!r} names, not {KEEP} (the lead's ruling)")
     for r in rows:
         if r.get('slowed_by'):
             j['why'].append(f"(e) {name(r)}'s daemon was traced or recorded ({', '.join(map(str, r['slowed_by']))})")

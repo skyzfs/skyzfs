@@ -59,7 +59,7 @@ setup() {
     WORK=$tt/work; OUT=$tt/out; rm -rf -- "$WORK" "$OUT"; mkdir -p "$WORK" "$OUT"
     SKZ_AGENT=1; SKZ_AGENT_KEEP=2; SKZ_AGENT_BIN=$tt/agent; SKZ_AGENT_PID=""; SKZ_AGENT_DIR=$WORK/skz-agent
     SKZ_UP=1; SKZ_UPLOAD=1; SNAP_MODES=none; SKZ_DIR=$WORK/vol; SKZ_RUN=$WORK/run; SKZ_DEV=/dev/ublkb3
-    ZFS_POOL=tbpool; TOPO=zfs-skyzfsd
+    ZFS_POOL=tbpool; TOPO=zfs-skyzfsd; SKZ_AGENT_EVERY=60
     TB_SKZ_AGENT_REF=abc; TB_SKYZFSD_REF=abc
     rm -f "$tt/agent-args" "$tt/die" "$tt/term-rc"; : > "$tt/log"
 }
@@ -136,6 +136,14 @@ check "start: the log says it had no round line and has ended, and why" \
     'grep -q "NO ROUND LINE in 150 s (IT HAS ENDED)" "$tt/log" && grep -q "2 top-level vdevs" "$tt/log"'
 skz_agent_stop
 check "stop: its status is still read" 'grep -qx "agent_exit 1" "$OUT/zfs-skyzfsd.skzinfo"'
+# The same under set -e (review of #190, N6): the kill of an agent that
+# has ended fails, and the stop goes on.
+setup; touch "$tt/die"
+(set -e; skz_agent_start; skz_agent_stop; echo through > "$tt/through-ended")
+check "stop: under set -e, an agent that has ended is still read" \
+    'grep -qx "agent_exit 1" "$OUT/zfs-skyzfsd.skzinfo" && [ "$(cat "$tt/through-ended" 2>/dev/null)" = through ]'
+check "the agent's tick is the criterion's minute, and the row is told it" \
+    'grep -qx "SKZ_AGENT_EVERY=60" "$script" && grep -q "TB_ROW_AGENT_EVERY=\"\$SKZ_AGENT_EVERY\"" "$script"'
 
 # --- nothing started where not asked
 setup; SKZ_AGENT=""

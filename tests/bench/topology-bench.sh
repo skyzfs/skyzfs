@@ -1155,6 +1155,9 @@ SKZ_UPLOAD_WAIT_S=${TB_SKZ_UPLOAD_WAIT_S:-900}
 SKZ_AGENT=${TB_SKZ_AGENT:-}
 [ -z "$SKZ_AGENT" ] || [ "$SKZ_AGENT" = 1 ] || { echo "TB_SKZ_AGENT is 1 or unset, not: $SKZ_AGENT" >&2; exit 64; }
 SKZ_AGENT_KEEP=${TB_SKZ_AGENT_KEEP:-2}
+# The criterion's minute: the agent's tick, and what the row says of it
+# (review of #190, N7). Not a setting.
+SKZ_AGENT_EVERY=60
 [[ $SKZ_AGENT_KEEP =~ ^[1-9][0-9]*$ ]] || { echo "TB_SKZ_AGENT_KEEP is a count of names from 1, not: $SKZ_AGENT_KEEP" >&2; exit 64; }
 SKZ_AGENT_BIN=${TB_SKZ_AGENT_BIN:-}
 skz_agent_check() { # -> 0, or 1 and why on stderr
@@ -2011,9 +2014,9 @@ skz_agent_start() { # once per stack, before the first warm-up
     mkdir -p "$SKZ_AGENT_DIR"
     # The tick is the criterion's minute, set and not the agent's default
     # (review of #190, G2).
-    echo "agent keep $SKZ_AGENT_KEEP every_s 60 build ${TB_SKZ_AGENT_REF:-not said}" >> "$OUT/$TOPO.skzinfo"
+    echo "agent keep $SKZ_AGENT_KEEP every_s $SKZ_AGENT_EVERY build ${TB_SKZ_AGENT_REF:-not said}" >> "$OUT/$TOPO.skzinfo"
     "$SKZ_AGENT_BIN" run --volume "$SKZ_DIR" --run "$SKZ_RUN" --device "$SKZ_DEV" --pool "$ZFS_POOL" \
-        --dir "$SKZ_AGENT_DIR" --keep "$SKZ_AGENT_KEEP" --every-s 60 \
+        --dir "$SKZ_AGENT_DIR" --keep "$SKZ_AGENT_KEEP" --every-s "$SKZ_AGENT_EVERY" \
         > >(skz_stamp >> "$OUT/skz-agent.out") 2> >(skz_stamp >> "$OUT/skz-agent.err") &
     SKZ_AGENT_PID=$!
     # Its first round runs at once (705 ms at rest on the check run): the
@@ -2035,11 +2038,12 @@ skz_agent_start() { # once per stack, before the first warm-up
 skz_agent_stop() { # SIGTERM, a wait of 120 s, then SIGKILL; its record kept
     local i rc
     [ -n "$SKZ_AGENT_PID" ] || return 0
-    kill -TERM "$SKZ_AGENT_PID" 2>/dev/null
+    # An agent that has ended already fails the kill (review of #190, N6).
+    kill -TERM "$SKZ_AGENT_PID" 2>/dev/null || true
     for i in $(seq 1 480); do kill -0 "$SKZ_AGENT_PID" 2>/dev/null || break; sleep 0.25; done
     if kill -0 "$SKZ_AGENT_PID" 2>/dev/null; then
         log "WARNING: skyzfs-agent run did not end within 120 s of SIGTERM; killed"
-        kill -9 "$SKZ_AGENT_PID" 2>/dev/null
+        kill -9 "$SKZ_AGENT_PID" 2>/dev/null || true
         # No wait without a limit (review of #190, N2).
         for i in $(seq 1 120); do kill -0 "$SKZ_AGENT_PID" 2>/dev/null || break; sleep 0.25; done
     fi
@@ -3053,7 +3057,7 @@ run_workload() { # topology workload [snapshot mode]
     # daemon), whatever the knob says.
     case $topo in zfs-loop|zfs-ublk|zfs-skyzfsd) i=0 ;; *) i=$ORIGIN_DELAY_MS ;; esac
     TB_ROW_SLOWED="$([ -z "$SKZ_UP" ] || { [ "$SYSCALLS" != 1 ] || printf 'TB_SYSCALLS '; [ "$PERF_RECORD" != 1 ] || printf 'TB_PERF_RECORD'; })" \
-    TB_ROW_MEM_LIMIT="$MEM_LIMIT" TB_ROW_AGENT="$([ -z "$SKZ_UP" ] || echo "$SKZ_AGENT")" TB_ROW_AGENT_KEEP="$SKZ_AGENT_KEEP" \
+    TB_ROW_MEM_LIMIT="$MEM_LIMIT" TB_ROW_AGENT="$([ -z "$SKZ_UP" ] || echo "$SKZ_AGENT")" TB_ROW_AGENT_KEEP="$SKZ_AGENT_KEEP" TB_ROW_AGENT_EVERY="$SKZ_AGENT_EVERY" \
     python3 - "$OUT/$tag" "$topo" "$wl" "$DURATION" "$mode" "$SNAP_INTERVAL" "$plog" "$OUT/$topo.fsync" "$LABEL" "$CLIENTS" "$i" "$SKZ_TIME_DIR" > "$OUT/$tag.json" <<'PY'
 import collections, glob, json, os, re, sys
 sys.path.insert(0, sys.argv[12])
@@ -3134,7 +3138,8 @@ def stamped(path, t0, t1):
         pass
     return got
 if os.environ.get('TB_ROW_AGENT') == '1':
-    ag = {'asked': True, 'keep': int(os.environ.get('TB_ROW_AGENT_KEEP') or 0), 'every_s': 60}
+    ag = {'asked': True, 'keep': int(os.environ.get('TB_ROW_AGENT_KEEP') or 0),
+          'every_s': int(os.environ.get('TB_ROW_AGENT_EVERY') or 0)}
     if 'window' in r:
         d_ = os.path.dirname(base)
         lines = stamped(os.path.join(d_, 'skz-agent.out'), win['start'], win['end'])

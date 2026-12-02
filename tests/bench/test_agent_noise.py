@@ -25,10 +25,14 @@ def row(seq, a, p999, machine='boot host', agents=None, published=10, failed=0, 
          'latency': {'p999_ms': p999, 'p99_ms': 5.0, 'p50_ms': 2.0, 'max_ms': 90.0, 'min_tps_1s': 3000},
          # As a row of TB_SKZ_UPLOAD=1 has it (the check run of #190).
          'skyzfsd': {'upload': {'endpoint': 'http://127.0.0.1:9000', 'bucket': 'tb', 'volume': f'tb-{seq}'},
-                     'before': {'pid': '4242', 'lease': 'held', 'lease_epoch': '1', 'uploaded': '3'},
-                     'after': {'pid': '4242', 'lease': 'held', 'lease_epoch': '1', 'uploaded': '13'},
+                     'before': {'pid': '4242', 'lease': 'held', 'lease_epoch': '1', 'uploaded': '3',
+                                'uploaded_whole': '1', 'upload_found_committed': '0'},
+                     'after': {'pid': '4242', 'lease': 'held', 'lease_epoch': '1', 'uploaded': '13',
+                               'uploaded_whole': '1'},
                      'pid_same': True, 'build': '869153a (status read by skyzfsd sha256:00)',
-                     'info': {'serve_args': ''}, 'serve_args': f' (uploads to tb-{seq})'}}
+                     'info': {'serve_args': '', 'mem_max': 'none', 'create_args': ''},
+                     'serve_args': f' (uploads to tb-{seq})'},
+         'snap': {'mode': 'none', 'interval_s': 60, 'ms': [], 'pre_ms': [], 'failed': 0}}
     if window:
         r['window'] = {'start': 100.0, 'end': 100.0 + dur, 'agents': agents or ([1, 1] if a else [0, 0])}
     if a:
@@ -289,6 +293,50 @@ class Alike(unittest.TestCase):
         rows = job()
         rows[7]['skyzfsd']['info']['serve_args'] = '--no-intent-header-sync --hold-cuts'
         self.nv(rows, "(e) the rows differ in their daemon's serve arguments: ")
+
+    def test_the_daemons_other_settings(self):
+        # review of #190's second look, G4, the lead's Q2
+        for key, what, other in (('mem_max', 'memory limit', '2G'), ('create_args', 'create arguments', '--zero-fill'),
+                                 ('upload_from_load', 'seed (TB_SKZ_UPLOAD_FROM_LOAD)', 'window')):
+            rows = job()
+            rows[7]['skyzfsd']['info'][key] = other
+            self.nv(rows, f"(e) the rows differ in their daemon's {what}: " if key != 'upload_from_load'
+                    else f'(e) the rows differ in their {what}: ')
+
+    def test_snapshots_of_the_benchmark(self):
+        rows = job()
+        rows[7]['snap']['mode'] = 'zfs'
+        self.nv(rows, "(e) row 8 (zfs-skyzfsd [N8]) took the benchmark's own snapshots (mode zfs)")
+        rows = job()
+        del rows[7]['snap']                       # a row that does not say: none
+        self.assertEqual(agent_noise.judge_job(rows)['verdict'], 'HOLDS')
+
+    def test_a_seed_row(self):
+        for before in ({'uploaded': '0'}, {'uploaded': '1', 'uploaded_whole': '1'}):
+            rows = job()
+            rows[0]['skyzfsd']['before'].update(before)
+            self.nv(rows, '(e) row 1 (zfs-skyzfsd [N1]) is a seed row: ')
+        # a daemon that found cuts committed at its start: not a seed row
+        rows = job()
+        rows[0]['skyzfsd']['before'].update({'uploaded': '0', 'upload_found_committed': '4'})
+        self.assertEqual(agent_noise.judge_job(rows)['verdict'], 'HOLDS')
+
+    def test_the_keep_of_the_agent(self):
+        rows = job()
+        for r in rows[5:7]:
+            r['agent']['keep'] = 60
+        j = self.nv(rows, "(e) row 6 (zfs-skyzfsd [A6])'s agent kept 60 names, not 2 (the lead's ruling)")
+        self.assertEqual(sum('names, not 2' in w for w in j['why']), 2, j['why'])
+        # alike but not the ruling's
+        rows = job()
+        for r in rows:
+            if 'agent' in r:
+                r['agent']['keep'] = 3
+        j = self.nv(rows, "(e) row 2 (zfs-skyzfsd [A2])'s agent kept 3 names, not 2")
+        self.assertEqual(sum('names, not 2' in w for w in j['why']), 4, j['why'])
+        rows = job()
+        del rows[1]['agent']['keep']
+        self.nv(rows, "(e) row 2 (zfs-skyzfsd [A2])'s agent kept None names, not 2")
 
     def test_traced_or_recorded(self):
         rows = job()
