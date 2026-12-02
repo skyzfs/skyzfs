@@ -34,11 +34,15 @@
 //! agent reports it as a failed call, and a later run tries again (the
 //! lead's L3 on #147). The cap is small and fixed: the agent runs one
 //! command at a time, so four held means the pool is not answering.
-//! The count is of this process only. `skyzfs-agent run` is one process
-//! for all its rounds, so it holds the count across ticks; a command
-//! that starts anew each time (`publish` or `settle` run by a timer)
-//! starts with none counted, while the children an earlier one left may
-//! still run (NL-D1 of #147's review).
+//! The count is of this process only, and is kept nowhere else (the
+//! lead's ruling: no count across processes). `skyzfs-agent run` is one
+//! process for all its rounds, so it holds the count across them, and a
+//! round neither starts it again nor gives it back (the test
+//! `run_holds_the_count_of_children_left_running_across_its_rounds`).
+//! `publish` or `settle` run by a timer is a new process each time, and
+//! each starts at 0, while the children an earlier one left may still
+//! run (NL-D1 of #147's review). The step's count ([`stuck_step`]) is
+//! held the same way.
 //!
 //! The step on a lost volume runs its commands with [`Host::run_step`],
 //! whose children left running are counted apart ([`stuck_step`], at
@@ -64,7 +68,8 @@ pub const STUCK_MAX: usize = 4;
 pub const STUCK: &str = "commands that did not end are still running";
 
 /// The children left running past their limit ([module docs](self)).
-static STUCK_NOW: AtomicUsize = AtomicUsize::new(0);
+/// Tests outside this module hold it with [`runs`] and change it.
+pub(crate) static STUCK_NOW: AtomicUsize = AtomicUsize::new(0);
 
 /// The children of [`Host::run_step`] left running past their limit
 /// ([module docs](self)).
@@ -80,6 +85,17 @@ pub fn stuck() -> usize {
 /// now.
 pub fn stuck_step() -> usize {
     STEP_STUCK_NOW.load(Ordering::SeqCst)
+}
+
+/// Held by every test that runs a program through [`System`] or changes
+/// the counts of children left running, as they are the process's own.
+#[cfg(test)]
+static RUNS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`RUNS`], taken.
+#[cfg(test)]
+pub(crate) fn runs() -> std::sync::MutexGuard<'static, ()> {
+    RUNS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The most of a program's standard output, or of its standard error,

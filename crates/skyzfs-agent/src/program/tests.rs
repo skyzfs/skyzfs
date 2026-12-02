@@ -1152,6 +1152,100 @@ fn field<'a>(line: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{key} in {line:?}"))
 }
 
+/// The count of children left running past their limit is the
+/// process's (the lead's ruling on the cap of #147's L3): `run` is one
+/// process for all its rounds, so a round neither starts the count again
+/// nor gives it back. With the count at its most, rounds 1 and 2 have
+/// their commands refused ([`STUCK`](crate::host::STUCK)); the count let
+/// go before round 3, round 3 runs its commands (on this machine they
+/// fail as they may: no pool is there). The agent here runs on the
+/// machine's own [`System`](crate::host::System), and only its daemon,
+/// record and clock are fakes.
+///
+/// Mutant: the count started again at each round.
+#[test]
+fn run_holds_the_count_of_children_left_running_across_its_rounds() {
+    use crate::host::{stuck, System, STUCK, STUCK_MAX, STUCK_NOW};
+    use crate::zfs::cli::{Limits, ZfsCli};
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    /// Gives the count back at its drop, should the test end before it
+    /// did, so that no other test meets it held.
+    struct Holding(Rc<Cell<bool>>);
+    impl Drop for Holding {
+        fn drop(&mut self) {
+            if !self.0.replace(true) {
+                STUCK_NOW.fetch_sub(STUCK_MAX, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let _runs = crate::host::runs();
+    // The children of the host's tests, killed, are reaped.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while stuck() != 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(stuck(), 0, "children of other tests left counted");
+    let world = World::new(Mode::Busy);
+    let mut agent = Agent::new(
+        ZfsCli::new(System, Limits::default()),
+        FakeDaemon(world.clone()),
+        MemKeep::default(),
+        FakeClock(world.clone()),
+        VOLUME,
+        POOL,
+    )
+    .expect("the agent");
+    STUCK_NOW.fetch_add(STUCK_MAX, Ordering::SeqCst);
+    let given_back = Rc::new(Cell::new(false));
+    let holding = Holding(given_back.clone());
+    // Rounds at 0, 60 and 120 s on the fake clock; the count given back
+    // between the second and the third.
+    let start = mono(&world);
+    let mut go = {
+        let world = world.clone();
+        move || {
+            let now = mono(&world) - start;
+            if now >= 90_000 && !given_back.replace(true) {
+                STUCK_NOW.fetch_sub(STUCK_MAX, Ordering::SeqCst);
+            }
+            now < 150_000
+        }
+    };
+    let (mut out, mut err) = (Shared::default(), Shared::default());
+    schedule(
+        &mut agent,
+        Duration::from_secs(60),
+        Kept::default(),
+        &mut go,
+        &mut out,
+        &mut err,
+    );
+    drop(holding);
+    let (out, err) = (out.text(), err.text());
+    assert_eq!(rounds(&out).len(), 3, "{out}{err}");
+    let said = |n: u32| -> Vec<&str> {
+        let head = format!("skyzfs-agent: round {n}: ");
+        err.lines().filter(|l| l.starts_with(&head)).collect()
+    };
+    for n in [1, 2] {
+        let lines = said(n);
+        assert!(!lines.is_empty(), "round {n}:\n{out}{err}");
+        assert!(
+            lines.iter().all(|l| l.contains(STUCK)),
+            "round {n}:\n{out}{err}"
+        );
+    }
+    let third = said(3);
+    assert!(!third.is_empty(), "round 3:\n{out}{err}");
+    assert!(
+        third.iter().all(|l| !l.contains(STUCK)),
+        "round 3:\n{out}{err}"
+    );
+}
+
 /// A round line's text. Mutant: a field left out or misnamed.
 #[test]
 fn a_round_line_says_what_the_round_did() {

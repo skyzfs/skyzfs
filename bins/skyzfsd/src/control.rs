@@ -38,8 +38,9 @@
 //! gave up (F1 of the review of #149). A request whose client has closed
 //! its end by the time the request is read whole is therefore dropped
 //! before the handler is asked: it is not answered, not counted in
-//! `control_answered`, and makes no line in the request log; the daemon
-//! writes a line to its standard error that names it. The test is
+//! `control_answered` but in `control_hung_up`, and makes no line in the
+//! request log; the daemon writes a line to its standard error that
+//! names it. The test is
 //! `POLLHUP` on the daemon's end, which Linux sets on a Unix stream
 //! socket once its peer has closed (both ways); a client that only shuts
 //! its writing down still waits for its answer and gets it.
@@ -56,8 +57,8 @@
 //! `status` says what the channel is (`control`: `uploads` where the
 //! uploader answers it, `no_upload` where every request is refused
 //! `no-upload`, `failed` where the socket could not be made) and what it
-//! has done (`control_answered`, `control_peer`, `control_malformed`:
-//! [`ChannelFigures`]), as of its last connection.
+//! has done (`control_answered`, `control_peer`, `control_malformed`,
+//! `control_hung_up`: [`ChannelFigures`]), as of its last connection.
 //!
 //! # The protocol
 //!

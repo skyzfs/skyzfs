@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1440
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1448
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,11 +18,19 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twentieth version (M2.7b-2). It adds, after the
+//! This is the file's twenty-first version. It adds, after the
+//! twentieth's fields, the requests the channel dropped, not handled,
+//! because their client had hung up by the time they were read whole
+//! (`control_hung_up`). Nothing is dropped or moved. The twentieth
+//! (`SKYZST20`, 1440 bytes) is still read, without it, and `status`
+//! prints no `control_hung_up` for it.
+//!
+//! The twentieth version (M2.7b-2) added, after the
 //! nineteenth's fields, the retires the uploader answered for the
 //! agent's retention: `snap/<t>` retired, gone already, or naming
 //! another commit. Nothing is dropped or moved. The nineteenth
-//! (`SKYZST19`, 1416 bytes) is still read, without them.
+//! (`SKYZST19`, 1416 bytes) is still read, without them or the requests
+//! dropped.
 //!
 //! The nineteenth version (M2.4f) added, after the
 //! eighteenth's fields, the uploader's whole cuts that went before their
@@ -180,6 +188,7 @@
 //! | 1384 | 24 | the channel's counts since this daemon started serving: requests answered, refusals included (`control_answered`); connections refused for their peer's user before they were read (`control_peer`); requests refused as `version` or `malformed` (`control_malformed`) |
 //! | 1408 | 8 | `upload_cuts_lost_whole`: among the cuts lost before their commit (`upload_cuts_lost`), those that held the whole volume, since this daemon started serving (M2.4f). Each left the segments it PUT in object storage, in no commit |
 //! | 1416 | 24 | the retires answered since this daemon started serving (M2.7b-2): `snap/<t>` retired (`publish_retired`), none there (`publish_retire_gone`), and naming another commit than the one asked, which is left (`publish_retire_other`). A retire that failed on object storage is in none: it counts as a step's error (`upload_errors`) |
+//! | 1440 | 8 | `control_hung_up`: the channel's requests dropped since this daemon started serving, not handled and not answered, because their client had closed its connection by the time the request was read whole (a client that gave up while its request waited in the socket's queue). They are not in `control_answered`; each also makes a line on the daemon's standard error |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -231,10 +240,15 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST20";
+const MAGIC: &[u8; 8] = b"SKYZST21";
 /// The version this crate writes.
-pub const VERSION: u32 = 20;
-const LEN: usize = 1440;
+pub const VERSION: u32 = 21;
+const LEN: usize = 1448;
+
+/// The twentieth version, still read: up to the requests dropped for a
+/// client that hung up, at the same places.
+const TWENTIETH_MAGIC: &[u8; 8] = b"SKYZST20";
+const TWENTIETH_LEN: usize = 1440;
 
 /// The nineteenth version, still read: up to the retires, at the same
 /// places.
@@ -749,6 +763,10 @@ pub struct ChannelShown {
     pub peer: u64,
     /// Requests refused as `version` or `malformed`.
     pub malformed: u64,
+    /// Requests dropped, not handled, because their client had hung up
+    /// by the time they were read whole. `None` in a file of a version
+    /// before the twenty-first.
+    pub hung_up: Option<u64>,
 }
 
 impl UploadShown {
@@ -1229,6 +1247,7 @@ fn encode(status: &Status) -> [u8; LEN] {
     {
         bytes[1416 + 8 * i..1424 + 8 * i].copy_from_slice(&field.to_le_bytes());
     }
+    bytes[1440..1448].copy_from_slice(&channel.hung_up.unwrap_or(0).to_le_bytes());
     bytes
 }
 
@@ -1263,6 +1282,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        21
+    } else if is(TWENTIETH_LEN, TWENTIETH_MAGIC) {
         20
     } else if is(NINETEENTH_LEN, NINETEENTH_MAGIC) {
         19
@@ -1410,6 +1431,7 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             answered: field(1384),
             peer: field(1392),
             malformed: field(1400),
+            hung_up: (version >= 21).then(|| field(1440)),
         });
         let shown = StoreShown {
             zeroes: ZeroesShown::of(field(136)),
@@ -2211,6 +2233,10 @@ pub fn report(
             lines.push(("control_answered", channel.answered.to_string()));
             lines.push(("control_peer", channel.peer.to_string()));
             lines.push(("control_malformed", channel.malformed.to_string()));
+            // From a file of the twenty-first version on.
+            if let Some(hung_up) = channel.hung_up {
+                lines.push(("control_hung_up", hung_up.to_string()));
+            }
         }
         let live = ours.is_some_and(|l| l.state == DeviceState::Live);
         if live {
