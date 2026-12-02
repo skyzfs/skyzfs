@@ -1,0 +1,14 @@
+run2: repeat in an ok round, no failed round since: pin_O_stopped=FAILED :: [server] run2 said `stopped o1` again with no failed round since it said it
+run2: repeat in an ok round, the next round fails: pin_O_stopped=FAILED :: [server] run2 said `stopped o1` again with no failed round since it said it
+run2: repeat in the round that fails (D2): pin_O_stopped=ok :: [server] o1 stopped by run2 with the daemon's text and by the next process from its record; never retired
+run2: repeat in the failing round, then in the next ok round: pin_O_stopped=ok :: [server] o1 stopped by run2 with the daemon's text and by the next process from its record; never retired
+run2: repeat in the failing round, then in the next two ok rounds: pin_O_stopped=FAILED :: [server] run2 said `stopped o1` again with no failed round since it said it
+run2: two repeats in one failing round: pin_O_stopped=ok :: [server] o1 stopped by run2 with the daemon's text and by the next process from its record; never retired
+run2: repeat after a failed round, in an ok round (R1): pin_O_stopped=ok :: [server] o1 stopped by run2 with the daemon's text and by the next process from its record; never retired
+held: repeat in an ok round, no failed round since: pin_O_stopped=FAILED :: [server] held said `stopped o1` again with no failed round since it said it
+held: repeat in an ok round, the next round fails: pin_O_stopped=FAILED :: [server] held said `stopped o1` again with no failed round since it said it
+held: repeat in the round that fails (D2): pin_O_stopped=ok :: [server] o1 stopped by run2 with the daemon's text and by the next process from its record; never retired
+held: repeat in the failing round, then in the next ok round: pin_O_stopped=ok :: [server] o1 stopped by run2 with the daemon's text and by the next process from its record; never retired
+held: repeat in the failing round, then in the next two ok rounds: pin_O_stopped=FAILED :: [server] held said `stopped o1` again with no failed round since it said it
+held: two repeats in one failing round: pin_O_stopped=ok :: [server] o1 stopped by run2 with the daemon's text and by the next process from its record; never retired
+held: repeat after a failed round, in an ok round (R1): pin_O_stopped=ok :: [server] o1 stopped by run2 with the daemon's text and by the next process from its record; never retired

@@ -1,0 +1,66 @@
+[zero] single rewrite:
+    drop victim 30 (rule 31, set aside [31, 32]) class 'block' in table True; differs at 19 of 20 points
+    reorder victim 30 (rule 32, set aside [32, 31]) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 3, 'qualified': 1, 'unsettled': 0}, 'reorder': {'candidates': 3, 'qualified': 1, 'unsettled': 0}}
+[zero] two half rewrites:
+    drop victim 30 (rule 32, set aside [32, 33, 31]) class 'block' in table True; differs at 20 of 21 points
+    reorder victim 30 (rule 33, set aside [33, 32, 31]) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 4, 'qualified': 1, 'unsettled': 0}, 'reorder': {'candidates': 4, 'qualified': 1, 'unsettled': 0}}
+[zero] rewrite over two earlier writes:
+    drop victim 32 (rule 32, set aside []) class 'block' in table True; differs at 18 of 19 points
+    reorder victim 32 (rule 33, set aside [33]) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 4, 'qualified': 1, 'unsettled': 0}, 'reorder': {'candidates': 4, 'qualified': 1, 'unsettled': 0}}
+[zero] partial overlap, the first write survives in part:
+    drop victim 31 (rule 31, set aside []) class 'block' in table True; differs at 18 of 19 points
+    reorder victim 32 (rule 32, set aside []) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 3, 'qualified': 3, 'unsettled': 0}, 'reorder': {'candidates': 3, 'qualified': 3, 'unsettled': 0}}
+[zero] partial overlap, the surviving part equals the base:
+    drop victim 32 (rule 31, set aside [31]) class 'block' in table True; differs at 17 of 18 points
+    reorder victim 32 (rule 32, set aside []) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 3, 'qualified': 2, 'unsettled': 0}, 'reorder': {'candidates': 3, 'qualified': 2, 'unsettled': 0}}
+[zero] a write then a discard of its place:
+    drop victim 30 (rule 31, set aside [31]) class 'block' in table True; differs at 19 of 20 points
+    reorder victim 30 (rule 31, set aside [31]) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 2, 'qualified': 1, 'unsettled': 0}, 'reorder': {'candidates': 2, 'qualified': 1, 'unsettled': 0}}
+[zero] a discard then the same bytes as before it:
+    drop victim 30 (rule 30, set aside []) class 'block' in table True; differs at 17 of 18 points
+    reorder victim 30 (rule 30, set aside []) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 2, 'qualified': 2, 'unsettled': 0}, 'reorder': {'candidates': 2, 'qualified': 2, 'unsettled': 0}}
+[zero] every write of the group the same as before:
+    drop: NOT BUILT: none of the 2 data writes between record 29 and flush 31 changes the image at 31 when left out
+    reorder: NOT BUILT: none of the 2 data writes between record 29 and flush 31 changes the image at 31 when left out
+    judge: drop expected to run observed not built: none of the 2 data writes bet match False; reorder expected to run observed not built: none of the 2 data writes bet match False -> ok False
+    counts {'drop': {'candidates': 2, 'qualified': 0, 'unsettled': 0}, 'reorder': {'candidates': 2, 'qualified': 0, 'unsettled': 0}}
+[skip] single rewrite:
+    drop victim 30 (rule 31, set aside [31, 32]) class 'block' in table True; differs at 19 of 20 points
+    reorder victim 30 (rule 32, set aside [32, 31]) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 3, 'qualified': 1, 'unsettled': 0}, 'reorder': {'candidates': 3, 'qualified': 1, 'unsettled': 0}}
+[skip] two half rewrites:
+    drop victim 30 (rule 32, set aside [32, 33, 31]) class 'block' in table True; differs at 20 of 21 points
+    reorder victim 30 (rule 33, set aside [33, 32, 31]) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 4, 'qualified': 1, 'unsettled': 0}, 'reorder': {'candidates': 4, 'qualified': 1, 'unsettled': 0}}
+[skip] rewrite over two earlier writes:
+    drop victim 32 (rule 32, set aside []) class 'block' in table True; differs at 18 of 19 points
+    reorder victim 32 (rule 33, set aside [33]) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 4, 'qualified': 1, 'unsettled': 0}, 'reorder': {'candidates': 4, 'qualified': 1, 'unsettled': 0}}
+[skip] partial overlap, the first write survives in part:
+    drop victim 31 (rule 31, set aside []) class 'block' in table True; differs at 18 of 19 points
+    reorder victim 32 (rule 32, set aside []) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 3, 'qualified': 3, 'unsettled': 0}, 'reorder': {'candidates': 3, 'qualified': 3, 'unsettled': 0}}
+[skip] partial overlap, the surviving part equals the base:
+    drop victim 32 (rule 31, set aside [31]) class 'block' in table True; differs at 17 of 18 points
+    reorder victim 32 (rule 32, set aside []) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 3, 'qualified': 2, 'unsettled': 0}, 'reorder': {'candidates': 3, 'qualified': 2, 'unsettled': 0}}
+[skip] a write then a discard of its place:
+    drop victim 31 (rule 31, set aside []) class 'block' in table True; differs at 18 of 19 points
+    reorder victim 31 (rule 31, set aside []) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 2, 'qualified': 2, 'unsettled': 0}, 'reorder': {'candidates': 2, 'qualified': 2, 'unsettled': 0}}
+[skip] a discard then the same bytes as before it:
+    drop victim 28 (rule 30, set aside [30]) class 'block' in table True; differs at 19 of 20 points
+    reorder victim 28 (rule 30, set aside [30]) class 'block' in table True; differs at 6 of 7 points
+    counts {'drop': {'candidates': 2, 'qualified': 1, 'unsettled': 0}, 'reorder': {'candidates': 2, 'qualified': 1, 'unsettled': 0}}
+[skip] every write of the group the same as before:
+    drop: NOT BUILT: none of the 2 data writes between record 29 and flush 31 changes the image at 31 when left out
+    reorder: NOT BUILT: none of the 2 data writes between record 29 and flush 31 changes the image at 31 when left out
+    judge: drop expected to run observed not built: none of the 2 data writes bet match False; reorder expected to run observed not built: none of the 2 data writes bet match False -> ok False
+    counts {'drop': {'candidates': 2, 'qualified': 0, 'unsettled': 0}, 'reorder': {'candidates': 2, 'qualified': 0, 'unsettled': 0}}

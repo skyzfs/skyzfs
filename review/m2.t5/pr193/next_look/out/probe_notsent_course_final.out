@@ -1,0 +1,2 @@
+the shim did not hold: no hold.tsv, a plain publish, no not-sent: exit 2; premise_notsent_held ERROR; pin_notsent_not_sent not put; FAILED lines: []
+the shim did not hold: hold.tsv absent: exit 2; premise_notsent_held ERROR; pin_notsent_not_sent not put; FAILED lines: []
