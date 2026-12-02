@@ -130,8 +130,12 @@
 //!   The rule is wide on purpose (the lead's D1 on #167), and it has a
 //!   cost while the daemon is down: each round that fails reads the
 //!   record again, walks the pool's holds again at its sweep, and tells
-//!   again every `stopped` line and every report of a stall that the
-//!   restart made it forget.
+//!   again every `stopped` line and retention's reports. A stall report
+//!   (`no-progress`) is not told again while the daemon is down: it is
+//!   told again at the first ask anew after a restart, which needs the
+//!   daemon's count. The other reports are kept across a restart and
+//!   not told again (`run`'s docs give the whole cost; n6 of the review
+//!   of #191).
 //!
 //! **Retention** (M2.7b-2): after its begin and before it settles, a
 //! round retires the names published past the newest `--keep`

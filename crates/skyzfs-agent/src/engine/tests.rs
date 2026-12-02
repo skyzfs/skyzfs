@@ -4551,8 +4551,8 @@ fn a_request_is_sent_within_the_slack_of_its_record_or_not_at_all() {
 /// and 13 s, tell three reports with those values, and the publish is
 /// then sent and made. A skip whose time is the same to the ms as an
 /// earlier one's is not told again (11, 11 and 12 s tell two), as the
-/// engine tells every report (`Report::NotSent`'s doc; the coverage note
-/// on #191). Mutants: the report told with another value, once in a
+/// engine's `tell` tells a report (`Report::NotSent`'s doc; the coverage
+/// note on #191). Mutants: the report told with another value, once in a
 /// process, or again at a repeat of its value.
 #[test]
 fn each_send_skipped_for_the_slack_is_told_with_its_time() {
