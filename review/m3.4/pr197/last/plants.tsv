@@ -1,0 +1,54 @@
+P1 pin threshold ms -> ms/2	CAUGHT	FAIL: test_a_delayed_store_passes (__main__.Judge.test_a_delayed_store_passes); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_erro
+P2 wait = total - pretransfer	CAUGHT	FAIL: test_a_delay_applied_twice_fails (__main__.Judge.test_a_delay_applied_twice_fails); FAIL: test_a_delay_left_on_fails_even_halved (__main__.Judge.test_a_delay_left_on_fails_even_halved) (after=4.
+P3 wait = start - connect	CAUGHT	FAIL: test_a_delay_applied_twice_fails (__main__.Judge.test_a_delay_applied_twice_fails); FAIL: test_a_delay_left_on_fails_even_halved (__main__.Judge.test_a_delay_left_on_fails_even_halved) (after=4.
+P4 STORE without large	CAUGHT	FAIL: test_one_get_under_the_delay_fails_whichever_kind (__main__.Judge.test_one_get_under_the_delay_fails_whichever_kind) (kind='large'); FAIL: test_the_control_is_caught_by_the_kept_series_alone (__
+P5 STORE without small-reuse	CAUGHT	FAIL: test_a_delayed_store_passes (__main__.Judge.test_a_delayed_store_passes); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_erro
+P6 host pin always PASS	CAUGHT	FAIL: test_the_host_is_held_under_half_the_delay (__main__.Judge.test_the_host_is_held_under_half_the_delay) (host=5.0); FAIL: test_the_host_is_held_under_half_the_delay (__main__.Judge.test_the_host_
+P7 host pin bound ms/2 -> ms	CAUGHT	FAIL: test_the_host_is_held_under_half_the_delay (__main__.Judge.test_the_host_is_held_under_half_the_delay) (host=5.0); FAIL: test_the_host_is_held_under_half_the_delay (__main__.Judge.test_the_host_
+P8 removed pin always PASS	CAUGHT	FAIL: test_a_delay_left_on_fails_even_halved (__main__.Judge.test_a_delay_left_on_fails_even_halved) (after=7.0); FAIL: test_a_delay_left_on_fails_even_halved (__main__.Judge.test_a_delay_left_on_fail
+P9 store_fast bound ms/2 -> ms	CAUGHT	FAIL: test_a_store_slow_by_itself_is_the_rigs_error (__main__.Judge.test_a_store_slow_by_itself_is_the_rigs_error) (before=5.0); FAIL: test_a_store_slow_by_itself_is_the_rigs_error (__main__.Judge.tes
+P10 store_fast always holds	CAUGHT	FAIL: test_a_store_slow_by_itself_is_the_rigs_error (__main__.Judge.test_a_store_slow_by_itself_is_the_rigs_error) (before=5.0); FAIL: test_a_store_slow_by_itself_is_the_rigs_error (__main__.Judge.tes
+P11 control always CAUGHT	CAUGHT	FAIL: test_a_control_not_caught_is_exit_1 (__main__.Judge.test_a_control_not_caught_is_exit_1)
+P12 control on the after phase	CAUGHT	FAIL: test_a_control_not_caught_is_exit_1 (__main__.Judge.test_a_control_not_caught_is_exit_1)
+P13 premise exit 2 -> 1	CAUGHT	FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_error) (kept=0.8); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__
+P14 reuse != 1 -> > 1	CAUGHT	FAIL: test_premises (__main__.Judge.test_premises) (connects=0)
+P15 no size premise	CAUGHT	FAIL: test_premises (__main__.Judge.test_premises)
+P16 no count premise	CAUGHT	FAIL: test_premises (__main__.Judge.test_premises)
+P17 control removed from exit 1	CAUGHT	FAIL: test_a_control_not_caught_is_exit_1 (__main__.Judge.test_a_control_not_caught_is_exit_1)
+P18 pin on medians not every GET	CAUGHT	FAIL: test_a_delayed_store_passes (__main__.Judge.test_a_delayed_store_passes); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_erro
+P19 premise store_fast off phase after	CAUGHT	FAIL: test_a_store_slow_by_itself_is_the_rigs_error (__main__.Judge.test_a_store_slow_by_itself_is_the_rigs_error) (before=5.0); FAIL: test_a_store_slow_by_itself_is_the_rigs_error (__main__.Judge.tes
+P20 premise_answers ignores code	CAUGHT	FAIL: test_premises (__main__.Judge.test_premises)
+P4b pin skips large GETs	CAUGHT	FAIL: test_one_get_under_the_delay_fails_whichever_kind (__main__.Judge.test_one_get_under_the_delay_fails_whichever_kind) (kind='large')
+P21 pin skips small (new-connection) GETs	CAUGHT	FAIL: test_one_get_under_the_delay_fails_whichever_kind (__main__.Judge.test_one_get_under_the_delay_fails_whichever_kind) (kind='small')
+P5b pin skips kept-connection GETs	CAUGHT	FAIL: test_a_delayed_store_passes (__main__.Judge.test_a_delayed_store_passes); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_erro
+C1 control on the before phase (the old control)	CAUGHT	FAIL: test_a_control_not_caught_is_exit_1 (__main__.Judge.test_a_control_not_caught_is_exit_1)
+C2 control on the delayed phase	CAUGHT	FAIL: test_a_delayed_store_passes (__main__.Judge.test_a_delayed_store_passes); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_erro
+C3 control judged against ms/2	CAUGHT	FAIL: test_a_delayed_store_passes (__main__.Judge.test_a_delayed_store_passes); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_erro
+C4 control inverted	CAUGHT	FAIL: test_a_control_not_caught_is_exit_1 (__main__.Judge.test_a_control_not_caught_is_exit_1); FAIL: test_a_delayed_store_passes (__main__.Judge.test_a_delayed_store_passes); FAIL: test_a_half_phase_
+K1 ceiling always PASS	CAUGHT	FAIL: test_a_delay_applied_twice_fails (__main__.Judge.test_a_delay_applied_twice_fails)
+K2 ceiling 1.5 -> 2 x ms	CAUGHT	FAIL: test_a_delay_applied_twice_fails (__main__.Judge.test_a_delay_applied_twice_fails)
+K3 ceiling 1.5 -> 1.6 x ms	CAUGHT	FAIL: test_a_delay_applied_twice_fails (__main__.Judge.test_a_delay_applied_twice_fails)
+K4 ceiling < -> <=	CAUGHT	FAIL: test_a_delay_applied_twice_fails (__main__.Judge.test_a_delay_applied_twice_fails)
+K5 ceiling over every store GET	CAUGHT	FAIL: test_as_the_runners_show_it_passes (__main__.Judge.test_as_the_runners_show_it_passes); FAIL: test_the_connecting_get_is_not_in_the_ceiling (__main__.Judge.test_the_connecting_get_is_not_in_the_
+K6 ceiling on new connections	CAUGHT	FAIL: test_as_the_runners_show_it_passes (__main__.Judge.test_as_the_runners_show_it_passes); FAIL: test_the_connecting_get_is_not_in_the_ceiling (__main__.Judge.test_the_connecting_get_is_not_in_the_
+K7 ceiling on the half phase	CAUGHT	FAIL: test_a_delay_applied_twice_fails (__main__.Judge.test_a_delay_applied_twice_fails); FAIL: test_the_connecting_get_is_not_in_the_ceiling (__main__.Judge.test_the_connecting_get_is_not_in_the_ceil
+K8 ceiling on the kept max not median	CAUGHT	FAIL: test_as_the_runners_show_it_passes (__main__.Judge.test_as_the_runners_show_it_passes); FAIL: test_the_connecting_get_is_not_in_the_ceiling (__main__.Judge.test_the_connecting_get_is_not_in_the_
+A1 delay_ms >= 1 accepted	CAUGHT	FAIL: test_arguments_that_cannot_be_used (__main__.Main.test_arguments_that_cannot_be_used)
+A2 count check removed	CAUGHT	FAIL: test_arguments_that_cannot_be_used (__main__.Main.test_arguments_that_cannot_be_used)
+A3 finite check removed	CAUGHT	FAIL: test_parse_refuses_what_is_not_a_probe_line (__main__.Judge.test_parse_refuses_what_is_not_a_probe_line) (bad='small nan 0 0 0 4096 200 1\n'); FAIL: test_parse_refuses_what_is_not_a_probe_line (
+A4 negative times accepted	CAUGHT	FAIL: test_parse_refuses_what_is_not_a_probe_line (__main__.Judge.test_parse_refuses_what_is_not_a_probe_line) (bad='small 0 -1 0 0 4096 200 1\n')
+R1 reuse premise only on the delayed phase	CAUGHT	FAIL: test_premises (__main__.Judge.test_premises) (phase='before'); FAIL: test_premises (__main__.Judge.test_premises) (phase='half'); FAIL: test_premises (__main__.Judge.test_premises) (phase='after
+R2 count premise skips the half phase	CAUGHT	FAIL: test_premises (__main__.Judge.test_premises)
+R3 removed pin bound ms/2 -> ms	CAUGHT	FAIL: test_a_delay_left_on_fails_even_halved (__main__.Judge.test_a_delay_left_on_fails_even_halved) (after=7.0)
+K9 ceiling includes the connecting GET (the old code)	CAUGHT	FAIL: test_the_connecting_get_is_not_in_the_ceiling (__main__.Judge.test_the_connecting_get_is_not_in_the_ceiling)
+M1 kept_median takes only the connecting GET	CAUGHT	FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_error) (kept=0.8); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__
+A5 count >= 1 accepted (the old check)	CAUGHT	FAIL: test_arguments_that_cannot_be_used (__main__.Main.test_arguments_that_cannot_be_used)
+A6 count >= 2 accepted	CAUGHT	FAIL: test_arguments_that_cannot_be_used (__main__.Main.test_arguments_that_cannot_be_used)
+H1 premise_half_delayed always HOLDS	CAUGHT	FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_error) (kept=0.8); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__
+H2 half bound ms//2 -> ms//4	CAUGHT	FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_error) (kept=4.9)
+H3 half bound >= -> >	CAUGHT	FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_error) (kept=5.0)
+H4 half premise read on the delayed phase	CAUGHT	FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__.Judge.test_a_half_phase_with_no_delay_is_the_rigs_error) (kept=0.8); FAIL: test_a_half_phase_with_no_delay_is_the_rigs_error (__main__
+H5 half premise includes the connecting GET	SURVIVED	
+W1 control words without per-kind counts	CAUGHT	FAIL: test_the_control_is_caught_by_the_kept_series_alone (__main__.Judge.test_the_control_is_caught_by_the_kept_series_alone)
+S1 refusal writes no summary	CAUGHT	ERROR: test_a_file_that_cannot_be_read_is_in_the_summary (__main__.Main.test_a_file_that_cannot_be_read_is_in_the_summary); ERROR: test_arguments_that_cannot_be_used (__main__.Main.test_arguments_that
+S2 unreadable file not through refuse	CAUGHT	ERROR: test_a_file_that_cannot_be_read_is_in_the_summary (__main__.Main.test_a_file_that_cannot_be_read_is_in_the_summary)
