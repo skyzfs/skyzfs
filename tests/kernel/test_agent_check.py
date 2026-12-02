@@ -1204,6 +1204,81 @@ class Main(unittest.TestCase):
         self.assertIn('the controls need two', lines['rig_error'][1])
 
 
+GAP = 12_000_000_000
+
+
+def notsent_trace(t, gap=GAP, sent_early=False, anew=True):
+    """notsent's trace: the points up to holding, the first `ask before`,
+    GAP ns of standing, then (ANEW) the round that asks anew and
+    publishes; SENT_EARLY puts an `ask after` of the first request
+    straight after its stand."""
+    head = upto('holding', 'after')
+    text = trace(t, *head, ('ask', 'before'))
+    ns = 1000 + 10 * (len(head) + 1) + gap
+    rest = ([('ask', 'after')] if sent_early else []) + (WHOLE[WHOLE.index(('ask', 'before')):] if anew else [])
+    return text + trace(t, *rest, ns=ns)
+
+
+NOTSENT_ERR = ('skyzfs-agent: report {t} not-sent {ms}: its request was not sent, {ms} ms after its record\'s '
+               'time, past the slack of 10000 ms (a slow save of the agent\'s record, or a stop); asked anew at a '
+               'later round\n')
+HELD = 'held\t5000\t12000005000\t12\n'
+
+
+class NotSent(unittest.TestCase):
+    """The notsent case: the agent stood at `ask before` past the slack
+    (#189's `not-sent`)."""
+
+    def judge(self, t='n1', err=None, tr=None, hold=HELD):
+        return ac.not_sent(t, NOTSENT_ERR.format(t=t, ms=12004) if err is None else err,
+                           ac.read_trace(notsent_trace(t) if tr is None else tr), hold)
+
+    def test_right(self):
+        self.assertEqual(self.judge(), ([], []))
+
+    def test_premise(self):
+        # No stand, two stands, a short one: the rig did not hold.
+        for hold in ('', HELD + HELD, 'held\t5000\t9000005000\t9\n', 'held\tx\ty\t12\n'):
+            lack, _ = self.judge(hold=hold)
+            self.assertTrue(lack, hold)
+        # The agent went on within the slack after the first `ask before`.
+        lack, _ = self.judge(tr=notsent_trace('n1', gap=9_000_000_000))
+        self.assertIn('within the slack', lack[0])
+        # No `ask before` of T: the premise is unmet and nothing is judged.
+        self.assertEqual(self.judge(tr=trace('n1', *upto('holding', 'after'))),
+                         (['the trace has no `ask before` of n1'], []))
+        lack, _ = self.judge(tr=trace('n1', *upto('ask', 'before')))
+        self.assertEqual(lack, ['the trace ends at the first `ask before`'])
+
+    def test_pin(self):
+        _, bad = self.judge(tr=notsent_trace('n1', sent_early=True))
+        self.assertTrue(any('the first request was sent' in b for b in bad), bad)
+        _, bad = self.judge(tr=notsent_trace('n1', anew=False))
+        self.assertTrue(any('not asked anew' in b for b in bad), bad)
+        self.assertIn('0 `not-sent` reports, not 1', self.judge(err='')[1])
+        self.assertIn('2 `not-sent` reports, not 1', self.judge(err=NOTSENT_ERR.format(t='n1', ms=12004) * 2)[1])
+        self.assertEqual(self.judge(err=NOTSENT_ERR.format(t='n2', ms=12004))[1], ['`not-sent` told for n2, not n1'])
+        self.assertEqual(self.judge(err=NOTSENT_ERR.format(t='n1', ms=10000))[1],
+                         ['`not-sent 10000`: within the slack of 10000 ms'])
+        self.assertEqual(self.judge(err=NOTSENT_ERR.format(t='n1', ms=10001))[1], [])
+
+    def test_through_the_course(self):
+        c = right()
+        c['cases'].append(('notsent', 'notsent', '-', '0', 'n1', {
+            'trace.tsv': notsent_trace('n1'), 'publish.out': f'snap/n1 {commit_of("n1")}\n',
+            'publish.err': NOTSENT_ERR.format(t='n1', ms=12004), 'hold.tsv': HELD}))
+        c['pub'].append(('notsent', 'n1', 95, 509, commit_of('n1')))
+        c['rows']['n1'] = (12, 96)
+        rc, lines = run_course(course=c)
+        self.assertEqual((rc, lines['pin_notsent_not_sent'][0], lines['premise_notsent_held'][0],
+                          lines['pin_notsent_first_run'][0]), (0, 'ok', 'ok', 'ok'), not_ok(lines))
+        rc, lines = run_course(course=c, change=case_file('notsent', 'publish.err', ''))
+        self.assertEqual((rc, lines['pin_notsent_not_sent'][0]), (1, 'FAILED'))
+        # The rig's stand missing: its error, exit 2, not a verdict.
+        rc, lines = run_course(course=c, change=remove(os.path.join('cases', 'notsent', 'hold.tsv')))
+        self.assertEqual((rc, lines['premise_notsent_held'][0]), (2, 'ERROR'))
+
+
 class Survivors(unittest.TestCase):
     """G9 of #158's review: the plants that no test killed."""
 

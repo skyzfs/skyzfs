@@ -69,7 +69,10 @@ in DIR/cases.tsv. For each case:
   manifests directory is empty, and `skyzfs:assist` is set locally on
   the pool's root only.
 - Case-specific: unmarked, the publish refused (exit 6) and released
-  nothing; sweep, the publish that marks the directory ended 0
+  nothing; notsent, the agent stood past the slack at `ask before`
+  (premise_ID_held, the rig's: hold.tsv and the trace) and that request
+  was not sent, was told once as `not-sent MS` with MS past the slack,
+  and T was asked anew (pin_ID_not_sent, #189); sweep, the publish that marks the directory ended 0
   (pin_ID_first_publish) and the stray hold released by the case's
   publish; both, the daemon ended by the rig's SIGKILL (137) and not
   before it (pin_ID_daemon_killed, both-kill.tsv). The
@@ -213,6 +216,7 @@ FIRST_RC = {
     'destroy': '3',
     'tooold': '3',
     'sweep': '0',
+    'notsent': '0',
     'dhook': '0',
     'late': '0',
     'run': '0',
@@ -233,6 +237,7 @@ EXPECTED = {
     'sweep': 'published',
     'gone': 'abandoned destroyed',
     'unmarked': 'absent',
+    'notsent': 'published',
     'dhook': 'published',
     'late': 'published',
     'both': 'published',
@@ -557,6 +562,54 @@ def first_carrier(cuts, ask):
     _, g, c = ask
     ok = sorted((n, gr) for n, gr, itself, _, _ in cuts if n > c and gr >= g and itself)
     return ok[0] if ok else None
+
+
+ASKING_SLACK_MS = 10_000                 # crates/skyzfs-agent/src/plan.rs ASKING_SLACK
+NOT_SENT = re.compile(r'^skyzfs-agent: report (\S+) not-sent (\d+): ', re.M)
+
+
+def not_sent(t, perr, trace, hold):
+    """notsent's case -> (what its premise lacks, what its pin finds).
+
+    The premise, the rig's: hold.tsv has one stand of at least the slack,
+    and in the trace the line after T's first `ask before` came at least
+    the slack later (hold_write.c sleeps in the write of that line). The
+    pin, the agent's: no `ask after` between T's first `ask before` and
+    its second (that request was not sent, and T was asked anew), and
+    one `not-sent MS` told, for T, with MS past the slack. A trace with
+    no `ask before` of T leaves the premise unmet."""
+    lack, bad = [], []
+    stands = [ln.split('\t') for ln in hold.splitlines() if ln]
+    if len(stands) != 1 or len(stands[0]) != 4 or not all(x.isdigit() for x in stands[0][1:]):
+        lack.append(f'hold.tsv has not one stand: {flat(hold)[:200]!r}')
+    elif int(stands[0][2]) - int(stands[0][1]) < ASKING_SLACK_MS * 1_000_000:
+        lack.append(f'the stand lasted {(int(stands[0][2]) - int(stands[0][1])) // 1_000_000} ms, '
+                    f'not past the slack of {ASKING_SLACK_MS} ms')
+    asks = [k for k, (_, e, s, n) in enumerate(trace) if (e, s, n) == ('ask', 'before', t)]
+    if not asks:
+        lack.append(f'the trace has no `ask before` of {t or "T"}')
+        return lack, bad
+    first = asks[0]
+    if first + 1 >= len(trace):
+        lack.append('the trace ends at the first `ask before`')
+    elif trace[first + 1][0] - trace[first][0] < ASKING_SLACK_MS * 1_000_000:
+        lack.append(f'the agent went on {(trace[first + 1][0] - trace[first][0]) // 1_000_000} ms after the first '
+                    '`ask before`, within the slack: it did not stand there')
+    if len(asks) < 2:
+        bad.append(f'{t} was not asked anew after the request not sent')
+    sent = [k for k, (_, e, s, n) in enumerate(trace) if (e, s, n) == ('ask', 'after', t)]
+    early = [k for k in sent if first < k < (asks[1] if len(asks) > 1 else len(trace))]
+    if early:
+        bad.append(f'the first request was sent: `ask after` at trace line {early[0] + 1}, before {t} was asked anew')
+    told = NOT_SENT.findall(perr)
+    if len(told) != 1:
+        bad.append(f'{len(told)} `not-sent` reports, not 1')
+    for name, ms in told:
+        if name != t:
+            bad.append(f'`not-sent` told for {name}, not {t}')
+        if int(ms) <= ASKING_SLACK_MS:
+            bad.append(f'`not-sent {ms}`: within the slack of {ASKING_SLACK_MS} ms')
+    return lack, bad
 
 
 def late_premise(stopped, t, trace, continued):
@@ -1105,6 +1158,12 @@ def main():
                              and text_of(os.path.join(cd, 'record-before.rc')).strip() == '0'
                              else ['the refused run wrote a record']),
                           'server', 'a fresh directory with a hold of the tag: exit 6, nothing released, no record written')
+                if scen == 'notsent':
+                    lack, bad = not_sent(t, perr, trace, text_of(os.path.join(cd, 'hold.tsv'), need=False))
+                    premise(f'premise_{cid}_held', lack, 'the agent stood at its first `ask before` past the slack '
+                            f'of {ASKING_SLACK_MS} ms')
+                    holds(f'pin_{cid}_not_sent', bad, 'server',
+                          'the request asked past the slack was not sent, was told `not-sent` once, and was asked anew')
                 if scen == 'sweep':
                     frc = text_of(os.path.join(cd, 'first.rc')).strip()
                     holds(f'pin_{cid}_first_publish', [] if frc == '0' else

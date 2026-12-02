@@ -30,6 +30,7 @@
 #   with its status: a record that does not read (exit 6) is a verdict;
 # - first.{out,err,rc} (sweep): the publish that marks the directory;
 # - both-kill.tsv (both): the daemon's status after the rig's SIGKILL;
+# - hold.tsv (notsent): the stand at `ask before` (hold_write.c);
 # - snaprow.txt: node B's `snap-row` of T after the settle;
 # - snapshots-after.txt: the pool's snapshots after the last run (a take
 #   that the next start destroyed must be gone: pin_ID_moved);
@@ -183,6 +184,11 @@ AGENT_HOOKS="carry-put:1 carry-swap:1 manifest:1 publish:1"
 AGENT_BOTH="ask:after:1 asked:after:1 done:before:1"
 AGENT_RARE="restart assist destroy tooold sweep"
 HOLD_TAG=skyzfs-publish
+# notsent's stand at `ask before` (hold_write.c): past the agent's slack
+# of 10 s (plan::ASKING_SLACK), with room for the time read before it.
+NOTSENT_HOLD_S=12
+# The environment of acmd's agent: empty but for notsent.
+ACMD_ENV=()
 CDIR=""; ADIR=""; SERVE_K=1; SCEN=""; KILL=""
 [[ $AGENT_SHARD =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] \
     || { echo "CUT_AGENT_SHARD is K/N with 1 <= K <= N, not $AGENT_SHARD" >&2; exit 64; }
@@ -218,8 +224,8 @@ vrun() { printf '%s/v-%x-%x' "$RUN" "$(stat -c %d "$VOL")" "$(stat -c %i "$VOL")
 acmd() {
     local label=$1 cmd=$2 rc=0
     shift 2
-    timeout 900 "$AGENT" "$cmd" --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$ADIR" "$@" \
-        > "$CDIR/$label.out" 2> "$CDIR/$label.err" || rc=$?
+    timeout 900 env "${ACMD_ENV[@]}" "$AGENT" "$cmd" --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" \
+        --dir "$ADIR" "$@" > "$CDIR/$label.out" 2> "$CDIR/$label.err" || rc=$?
     echo "$rc" > "$CDIR/$label.rc"
 }
 # LABEL CMD [OPTION...]: acmd in the background (AGENT_PID), with no
@@ -573,6 +579,23 @@ scen_unmarked() {
     zfs holds -H "$POOL@skz-stray-$id" > "$CDIR/stray-holds.txt"
     # The rig's own hold: let go, so that the retry can publish.
     z 60 zfs release "$HOLD_TAG" "$POOL@skz-stray-$id"
+}
+# The agent stands NOTSENT_HOLD_S at `ask before`, its point between
+# reading its record's time and checking the slack before the send
+# (engine.rs `ask`): hold_write.so, preloaded, sleeps in the write of
+# that trace line, once. Past the slack the request is not sent, the
+# agent tells `not-sent MS` (#189), and a later round asks anew and
+# publishes. hold.tsv: the hold, on the trace's clock.
+scen_notsent() {
+    local so=$WORK/hold_write.so
+    shift
+    if [ ! -e "$so" ] && ! cc -shared -fPIC -O2 -o "$so" "$HERE/hold_write.c" -ldl > "$CDIR/hold-build.log" 2>&1; then
+        case_error "building hold_write.so failed: $(tail -n 2 "$CDIR/hold-build.log")"
+        return 0
+    fi
+    ACMD_ENV=(LD_PRELOAD="$so" SKZ_HOLD_MATCH=$'\task\tbefore\t' SKZ_HOLD_S="$NOTSENT_HOLD_S" SKZ_HOLD_LOG="$CDIR/hold.tsv")
+    acmd publish publish --limit-s 600 "$@"
+    ACMD_ENV=()
 }
 scen_dhook() {
     local hook=$1 killed=$SERVE_K
@@ -1053,6 +1076,7 @@ rec_arare() {
     done
     acase gone gone holding:before:1
     acase unmarked unmarked
+    acase notsent notsent
     agent_end
 }
 rec_arun() {

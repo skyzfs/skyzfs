@@ -325,11 +325,68 @@ rare() { # ACHECK_FAILS_FOR
     )
 }
 is "arare: each point the check gives" "$(rare none)" \
-    "trace destroy K-destroy-withdraw-before-1@withdraw:before:1 K-destroy-look-before-7@look:before:7 sweep K-sweep-sweep-before-1@sweep:before:1 gone@holding:before:1 unmarked "
+    "trace destroy K-destroy-withdraw-before-1@withdraw:before:1 K-destroy-look-before-7@look:before:7 sweep K-sweep-sweep-before-1@sweep:before:1 gone@holding:before:1 unmarked notsent "
 is "arare: a trace that gives no points" "$(rare destroy)" \
-    "trace destroy sweep K-sweep-sweep-before-1@sweep:before:1 gone@holding:before:1 unmarked $(printf 'destroy\tthe trace reached no point ')"
+    "trace destroy sweep K-sweep-sweep-before-1@sweep:before:1 gone@holding:before:1 unmarked notsent $(printf 'destroy\tthe trace reached no point ')"
 is "arare: a scenario that adds no point is said" "$(rare none destroy)" \
-    "trace destroy sweep K-sweep-sweep-before-1@sweep:before:1 gone@holding:before:1 unmarked $(printf 'destroy\tits trace adds no kill point to the plain trace'"'"'s: no K-destroy case ran')"
+    "trace destroy sweep K-sweep-sweep-before-1@sweep:before:1 gone@holding:before:1 unmarked notsent $(printf 'destroy\tits trace adds no kill point to the plain trace'"'"'s: no K-destroy case ran')"
+
+# notsent (#189): acmd runs the agent under ACMD_ENV; scen_notsent
+# builds hold_write.so once, preloads it to stand at `ask before`, and
+# leaves ACMD_ENV empty after; a build that fails is the case's rig
+# error and runs no agent.
+printf '#!/bin/bash\necho "preload=${LD_PRELOAD:-} match=${SKZ_HOLD_MATCH:-} s=${SKZ_HOLD_S:-} log=${SKZ_HOLD_LOG:-} args=$*"\n' > "$T/agent-env"
+chmod +x "$T/agent-env"
+acmd_env() { # ENV...
+    # shellcheck disable=SC2034,SC2329
+    (
+        AGENT=$T/agent-env VOL=v RUN=r DEV=d POOL=p ADIR=a CDIR=$T/ae; rm -rf "$CDIR"; mkdir -p "$CDIR"
+        ACMD_ENV=("$@")
+        eval "$(fn acmd)"
+        acmd publish publish --limit-s 1
+        echo "$(cat "$CDIR/publish.out") rc=$(cat "$CDIR/publish.rc")"
+    )
+}
+is "acmd: no environment of its own" "$(acmd_env)" \
+    "preload= match= s= log= args=publish --volume v --run r --device d --pool p --dir a --limit-s 1 rc=0"
+is "acmd: ACMD_ENV reaches the agent" "$(acmd_env LD_PRELOAD=/x.so SKZ_HOLD_S=3)" \
+    "preload=/x.so match= s=3 log= args=publish --volume v --run r --device d --pool p --dir a --limit-s 1 rc=0"
+notsent() { # CC_FAILS
+    # shellcheck disable=SC2034,SC2329
+    (
+        WORK=$T/nw CDIR=$T/nc; rm -rf "$WORK" "$CDIR"; mkdir -p "$WORK" "$CDIR"
+        [ "$1" = yes ] && cc() { echo "cc: no compiler" >&2; return 1; }
+        case_error() { echo "error $*"; }
+        acmd() { printf 'acmd %s | %s\n' "$*" "$(printf '%q ' "${ACMD_ENV[@]}")"; }
+        eval "$(fn scen_notsent)"; eval "$(grep '^NOTSENT_HOLD_S=' "$SCRIPT")"
+        scen_notsent "" --trace-points "$CDIR/trace.tsv"
+        echo "after: ${#ACMD_ENV[@]} built: $([ -e "$WORK/hold_write.so" ] && echo yes || echo no)"
+    ) | sed "s|$T|T|g"
+}
+if command -v cc > /dev/null; then
+    is "scen_notsent: the shim built and preloaded, at ask before, then cleared" "$(notsent no)" \
+        "acmd publish publish --limit-s 600 --trace-points T/nc/trace.tsv | LD_PRELOAD=T/nw/hold_write.so \$'SKZ_HOLD_MATCH=\\task\\tbefore\\t' SKZ_HOLD_S=12 SKZ_HOLD_LOG=T/nc/hold.tsv 
+after: 0 built: yes"
+    # The shim itself: the first write that carries the line stands
+    # SKZ_HOLD_S, once; every write goes through, in order.
+    cc -shared -fPIC -O2 -o "$T/hw.so" "$HERE/hold_write.c" -ldl
+    hw_py='import os, sys, time
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+for ln in ("1\tasking\tafter\tt\n", "2\task\tbefore\tt\n", "3\task\tbefore\tt\n"):
+    t0 = time.monotonic(); os.write(fd, ln.encode()); print(round(time.monotonic() - t0))'
+    is "hold_write: one stand, at the first matching write" \
+        "$(LD_PRELOAD=$T/hw.so SKZ_HOLD_MATCH=$'\task\tbefore\t' SKZ_HOLD_S=1 SKZ_HOLD_LOG=$T/hw.log python3 -I -c "$hw_py" "$T/hw.trace" | tr '\n' ' ')" \
+        "0 1 0 "
+    is "hold_write: every line written" "$(cut -f 1-2 "$T/hw.trace" | tr '\t\n' ': ')" "1:asking 2:ask 3:ask "
+    is "hold_write: the stand logged" "$(awk -F '\t' '{ print $1, $4, ($3 - $2 >= 1e9) }' "$T/hw.log")" "held 1 1"
+    is "hold_write: no match set, no stand" \
+        "$(LD_PRELOAD=$T/hw.so SKZ_HOLD_S=1 python3 -I -c "$hw_py" "$T/hw2.trace" | tr '\n' ' ')" "0 0 0 "
+else
+    echo "skip scen_notsent and hold_write: no cc"
+fi
+is "scen_notsent: a build that fails is the case's rig error, and no agent runs" "$(notsent yes)" \
+    "error building hold_write.so failed: cc: no compiler
+after: 0 built: no"
 
 # G9 of #158's review: the shell plants that no test killed.
 # published: a snapshot of another name that holds T's, or T's name on a
