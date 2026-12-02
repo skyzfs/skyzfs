@@ -3972,14 +3972,16 @@ fn the_record_says_asked_before_the_request_is_sent() {
 
 /// A daemon that accepts the first `publish` and loses its answer (an
 /// `Err`, or `refused no-answer`); as it loses it, it goes away for
-/// `away_s`, and the agent's wall clock steps by `skew_ms`. Taken from
-/// the review of #149 (N5, its scratch daemon `LostAnswer`).
+/// `away_s`, and the agent's wall clock steps to `skew_ms` where that is
+/// given (with `None`, the skew is left as it is, so that a step a test
+/// made before lasts). Taken from the review of #149 (N5, its scratch
+/// daemon `LostAnswer`).
 struct LostAnswer {
     world: Rc<RefCell<World>>,
     lost: bool,
     no_answer: bool,
     away_s: u64,
-    skew_ms: i64,
+    skew_ms: Option<i64>,
 }
 
 impl Daemon for LostAnswer {
@@ -3989,7 +3991,9 @@ impl Daemon for LostAnswer {
             self.lost = true;
             let mut w = self.world.borrow_mut();
             w.away_until = w.now_ms + self.away_s * 1000;
-            w.agent_skew_ms = self.skew_ms;
+            if let Some(skew_ms) = self.skew_ms {
+                w.agent_skew_ms = skew_ms;
+            }
             w.log
                 .push(format!("publish answered {answer:?}; the answer is lost"));
             return if self.no_answer {
@@ -4034,7 +4038,7 @@ fn an_ask_whose_answer_is_lost_keeps_its_hold_on_the_clock_that_does_not_step() 
                         lost: false,
                         no_answer,
                         away_s: 900,
-                        skew_ms,
+                        skew_ms: Some(skew_ms),
                     };
                     let mut a = Agent::new(
                         FakeZfs(world.clone()),
@@ -4296,14 +4300,15 @@ fn c1_run(
         world.borrow_mut().lag_ms = 365 * 24 * 3_600_000;
     }
     let keep = MemKeep::default();
-    // A daemon that has already lost its one answer loses no other. The
-    // step is set again as the answer is lost, so that it lasts.
+    // A daemon that has already lost its one answer loses no other. It
+    // leaves the clock's skew alone, so that the step the hook makes at
+    // the first asking lasts the whole row.
     let daemon = LostAnswer {
         world: world.clone(),
         lost: kept,
         no_answer,
         away_s: 900,
-        skew_ms: step_ms,
+        skew_ms: None,
     };
     let name: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let early: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
@@ -4490,11 +4495,14 @@ fn a_request_is_sent_within_the_slack_of_its_record_or_not_at_all() {
         if slow_ms > 0 {
             steps.push(back);
         }
-        want += steps.len() * 2 * 24;
+        // A kept row loses no answer, so how it would have lost one
+        // (`no_answer`) is not read there and is run once.
+        want += steps.len() * (24 + 12);
         for step_ms in steps {
             for kept in [false, true] {
+                let ways: &[bool] = if kept { &[false] } else { &[false, true] };
                 for mode in [Mode::Idle, Mode::Abandoned, Mode::Busy] {
-                    for no_answer in [false, true] {
+                    for &no_answer in ways {
                         for (give_up, stuck) in
                             [(false, false), (false, true), (true, false), (true, true)]
                         {
@@ -4533,7 +4541,7 @@ fn a_request_is_sent_within_the_slack_of_its_record_or_not_at_all() {
         }
     }
     assert_eq!(rows, want);
-    assert_eq!(rows, (2 + 3 * 6) * 2 * 24);
+    assert_eq!(rows, (2 + 3 * 6) * (24 + 12));
     assert!(found.is_empty(), "{found:#?}");
 }
 
@@ -4541,8 +4549,11 @@ fn a_request_is_sent_within_the_slack_of_its_record_or_not_at_all() {
 /// since its record's time, at each skip, and not once a process (T-b of
 /// the review of #189): three saves in a row past the slack, of 11, 12
 /// and 13 s, tell three reports with those values, and the publish is
-/// then sent and made. Mutants: the report told with another value, or
-/// once in a process.
+/// then sent and made. A skip whose time is the same to the ms as an
+/// earlier one's is not told again (11, 11 and 12 s tell two), as the
+/// engine tells every report (`Report::NotSent`'s doc; the coverage note
+/// on #191). Mutants: the report told with another value, once in a
+/// process, or again at a repeat of its value.
 #[test]
 fn each_send_skipped_for_the_slack_is_told_with_its_time() {
     let run = c1_run(
@@ -4555,6 +4566,20 @@ fn each_send_skipped_for_the_slack_is_told_with_its_time() {
         true,
     );
     assert_eq!(run.not_sent, [11_000, 12_000, 13_000], "{}", run.line);
+    assert_eq!(run.sent + 3, run.askings as usize, "{}", run.line);
+    assert!(run.published, "{}", run.line);
+    assert!(!run.early && !run.wrong && run.holds == 0, "{}", run.line);
+
+    let run = c1_run(
+        Mode::Idle,
+        false,
+        false,
+        false,
+        &[11_000, 11_000, 12_000],
+        0,
+        true,
+    );
+    assert_eq!(run.not_sent, [11_000, 12_000], "{}", run.line);
     assert_eq!(run.sent + 3, run.askings as usize, "{}", run.line);
     assert!(run.published, "{}", run.line);
     assert!(!run.early && !run.wrong && run.holds == 0, "{}", run.line);

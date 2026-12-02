@@ -1591,10 +1591,15 @@ pub fn round_line(round: &Round) -> String {
 ///   round's beginning where the settling did. A restart that fails
 ///   is tried again at the next round, which settles nothing until it
 ///   succeeds. The cost, where every round fails so (the daemon is
-///   away): a restart forgets what the process swept and told, so each
-///   such round walks the pool's holds again (the sweep) and tells again
-///   every stop and report of the publishes under way, one set of lines
-///   a round (M2.7a's follow-up, #167). An error that ends `run`
+///   away, say): a restart forgets the sweep, the stops and which stall
+///   and retention reports were made ([`Agent::restart`]). So each such
+///   round walks the pool's holds again, tells again the stop of each
+///   publish stopped for a person, and tells again retention's reports,
+///   one set of lines a round. The other reports of a publish under way
+///   are kept across a restart and not told again. A stall report
+///   (`no-progress`) is told again at the first ask anew after each
+///   restart, which needs the daemon's count (M2.7a's follow-up, #167;
+///   P1 of the review of #191). An error that ends `run`
 ///   (`ends_run`) ends it at once with [`exit::RECORD`].
 /// - **An end** is asked of `go` before each round, before each sync,
 ///   before a begin that follows syncs, between the engine's rounds

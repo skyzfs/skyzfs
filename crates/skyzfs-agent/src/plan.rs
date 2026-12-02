@@ -519,10 +519,11 @@ pub enum Report {
     /// are counted it ends [`Why::TooOld`] after [`AGE_MAX`], with no
     /// `no-progress` report (N1 of the review of #189).
     ///
-    /// Told at each skip, as the engine tells every report: once in a
-    /// process for each value, so that a skip whose time is the same to
+    /// Told at each skip, as the engine's `tell` tells a report: once in
+    /// a process for each value, so that a skip whose time is the same to
     /// the ms as an earlier one's is not told again. At most one a round
-    /// for each publish, until it ends (N2 there).
+    /// for each publish, until it ends (N2 there; n1 of the review of
+    /// #191).
     NotSent(u64),
 }
 

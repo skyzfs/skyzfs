@@ -1798,9 +1798,10 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         // finds no more than `ASKING_SLACK` passed since `sent`. How much
         // of the hold's margin is then left before this `held_until`
         // depends on when skyzfsd reads it: the whole margin on a free
-        // channel, 10 s on a busy one, and no bound where the agent is
-        // stopped while its connection waits (C1 of #149's next look; D1
-        // of the review of #189; `plan::ASKING_SLACK` gives the cases).
+        // channel, at least 10 s on a busy one, and no bound where the
+        // agent is stopped before its client reads its deadline or while
+        // its connection waits (C1 of #149's next look; D1 of the review
+        // of #189; `plan::ASKING_SLACK` gives the cases).
         let sent = self.clock.now_ms();
         let sent_mono = self.clock.mono_ms();
         let asking_until = plan::held_until(
