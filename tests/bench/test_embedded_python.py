@@ -33,8 +33,16 @@ class Embedded(unittest.TestCase):
     def test_summarize_runs_on_an_empty_output(self):
         with tempfile.TemporaryDirectory() as d:
             p = subprocess.run(['bash', SCRIPT, 'summarize', d], capture_output=True, text=True, timeout=120)
+            one = self.summarize_one_run(d)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         self.assertIn('## topology-bench', p.stdout)
+        # one run's summary with no row of the agent says nothing of its judge
+        self.assertEqual(one.returncode, 0, one.stderr[-2000:])
+        self.assertNotIn('M2.T4', one.stdout)
+
+    def summarize_one_run(self, out):
+        return subprocess.run(['bash', SCRIPT, 'summarize', out, 'one-run'], capture_output=True, text=True,
+                              timeout=120)
 
     def row(self, d, looks, env=None):
         """Run the row here-document on looks {suffix: text} in d; its JSON."""
@@ -350,6 +358,100 @@ class Embedded(unittest.TestCase):
             k = rel(d, '', '', every='0')
             self.assertNotIn('release', k)
             self.assertEqual(k['serve_args'], '--hold-cuts')
+
+    def test_a_row_with_the_agent_beside_it(self):
+        """TB_SKZ_AGENT (M2.T4): a row reads the agent's stamped lines
+        inside its window only: its rounds, those not ok (a round line
+        that does not say ok included), those not at bound=0 (a line
+        with no bound included), the longest, the publishes landed and
+        the names retired; every row says the agents at its window's two
+        ends; and the summary judges the job's rows."""
+        c = 'c' * 64
+        out = ('999.5 round 1 ok took_ms=59000 late_ms=0 skipped=0 begun=t1 under_way=1 synced=0 bound=0\n'
+               f'999.9 snap/t1 {c}\n'
+               f'1001.0 snap/t2 {c}\n'
+               '1060.0 round 2 ok took_ms=1200 late_ms=0 skipped=0 begun=t3 under_way=0 synced=0 bound=0\n'
+               '1120.0 retired t0\n'
+               '1120.5 round 3 failed took_ms=400 late_ms=0 skipped=0 begun=- under_way=0 synced=0 bound=0\n'
+               '1180.0 round 4 ok took_ms=900 late_ms=0 skipped=0 begun=- under_way=0 synced=0 bound=1\n'
+               '1240.0 round 5 ok late_ms=0 skipped=0 begun=t4 under_way=0 synced=0 bound=0\n'
+               '1250.0 stopped t5 retire refused other: snap/t5 names another commit\n'
+               '1255.0 retiredness of t5 unknown\n'                # not a `retired` line
+               '1256.0 rounds so far 5\n'                          # nor a `round` line
+               '1300.0 round 6\n'
+               'no stamp on this line\n'
+               f'1601.0 snap/t9 {c}\n')
+        err = '1050.0 skyzfs-agent: round 2: a report\n900.0 skyzfs-agent: before the window\n'
+        devs = 'dev pool 0 0 0 0 0 0 0 0\ndev origin 0 0 0 0 0 0 0 0\n'
+        looks = {'.before': devs + 'clock now 1\n', '.after': devs + 'clock now 2\n', '.pgbench': '',
+                 '.window': 'start 1000.000001 agents 1\nend 1600.5 agents 1\n'}
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'skz-agent.out'), 'w') as f:
+                f.write(out)
+            with open(os.path.join(d, 'skz-agent.err'), 'w') as f:
+                f.write(err)
+            r = self.row(d, looks, {'TB_ROW_AGENT': '1', 'TB_ROW_AGENT_KEEP': '2', 'TB_ROW_AGENT_EVERY': '60'})
+            self.assertEqual(r['window'], {'start': 1000.000001, 'end': 1600.5, 'agents': [1, 1]})
+            a = r['agent']
+            self.assertEqual((a['asked'], a['keep'], a['every_s']), (True, 2, 60))
+            self.assertEqual(a['rounds'], 5)
+            self.assertEqual(a['rounds_failed'], 2)
+            self.assertEqual(a['rounds_bound'], 2)
+            self.assertEqual(a['took_ms_max'], 1200)
+            self.assertEqual(a['published'], 1)
+            self.assertEqual(a['retired'], 1)
+            self.assertEqual(a['other_lines'], ['stopped t5 retire refused other: snap/t5 names another commit',
+                                                'retiredness of t5 unknown', 'rounds so far 5'])
+            self.assertEqual((a['stderr_lines'], a['stderr_first']), (1, ['skyzfs-agent: round 2: a report']))
+            # a row without the agent: its window's ends, no agent
+            n = self.row(d, {**looks, '.window': 'start 1 agents 0\nend 2 agents 0\n'}, {'TB_ROW_AGENT': ''})
+            self.assertEqual(n['window']['agents'], [0, 0])
+            self.assertNotIn('agent', n)
+            # the agent asked, no window marks: nothing read
+            os.remove(os.path.join(d, 'r.window'))
+            w = self.row(d, {k: v for k, v in looks.items() if k != '.window'}, {'TB_ROW_AGENT': '1'})
+            self.assertNotIn('window', w)
+            self.assertNotIn('rounds', w['agent'])
+            self.assertIs(w['agent']['asked'], True)
+            # the tick as the script passed it, and 0 when it did not (N7)
+            self.assertEqual(w['agent']['every_s'], 0)
+            # a torn window file is no window
+            torn = self.row(d, {**looks, '.window': 'start 1 agents\nend x agents 0\n'}, {'TB_ROW_AGENT': ''})
+            self.assertNotIn('window', torn)
+            # a line stamped at either edge of the window is in it, and
+            # one just outside is not (review of #190, G3)
+            with open(os.path.join(d, 'skz-agent.out'), 'w') as f:
+                f.write('1000.2499 retired e0\n1000.25 retired e1\n1600.5 retired e2\n1600.5001 retired e3\n')
+            edges = self.row(d, {**looks, '.window': 'start 1000.25 agents 1\nend 1600.5 agents 1\n'},
+                             {'TB_ROW_AGENT': '1'})
+            self.assertEqual(edges['agent']['retired'], 2)
+            os.makedirs(os.path.join(d, 'out', '1'))
+            os.makedirs(os.path.join(d, 'out', '2'))
+            for k, x in (('1', n), ('2', r)):
+                x['latency'] = {'p999_ms': 12.5, 'p99_ms': 4.0, 'p50_ms': 2.0, 'max_ms': 80.0, 'min_tps_1s': 100,
+                                'stalled_s': 0}
+                with open(os.path.join(d, 'out', k, 'tpcb-zfs-skyzfsd.json'), 'w') as f:
+                    json.dump(x, f)
+            p = subprocess.run(['bash', SCRIPT, 'summarize', os.path.join(d, 'out')], capture_output=True, text=True,
+                               timeout=120)
+            one = self.summarize_one_run(os.path.join(d, 'out', '2'))
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        self.assertIn('| workload | topology | tps | p50 | p99 | p99.9 | max | slowest 1 s tps | stalled s |', p.stdout)
+        self.assertIn('| 2.00 | 4.00 | 12.50 | 80 | 100 | 0 |', p.stdout)
+        self.assertIn('### A snapshot every minute against none (M2.T4, design §9)', p.stdout)
+        self.assertIn('**NO VERDICT**: the plan needs at least 4 rows without the agent and 4 with it; '
+                      'the job has 1 and 1.', p.stdout)
+        # a 60 s window asks for one publish, which the row had
+        self.assertIn('(b) row 2 (zfs-skyzfsd [x]): 2 rounds failed in its window; '
+                      '2 rounds found the syncs at their bound.', p.stdout)
+        self.assertNotIn('is in the summary of the job', p.stdout)
+        self.assertEqual(one.returncode, 0, one.stderr[-2000:])
+        # The summary of one run of the script, one row of a sequence:
+        # no judge of a part of the job's rows, and where it is said.
+        self.assertIn('| workload | topology | tps | p50 | p99 | p99.9 | max | slowest 1 s tps | stalled s |', one.stdout)
+        self.assertNotIn('### A snapshot every minute against none', one.stdout)
+        self.assertNotIn('NO VERDICT', one.stdout)
+        self.assertIn('The judge of a snapshot every minute against none (M2.T4) is in the summary of the job', one.stdout)
 
     def test_a_row_after_a_failed_row_says_so(self):
         # The workflow sets TB_EARLIER_FAILED on the rows of a sequence
