@@ -73,6 +73,21 @@
 //! refusal code, or a verb (which an older daemon refuses `malformed`)
 //! and keep the greeting; anything else it changes needs a new one.
 //!
+//! What it adds carries two duties (F3 of #195's review, the lead's
+//! ruling (b)), so that an older reader's tolerance stays safe:
+//!
+//! - a refusal code added from version 4 on means that the request was
+//!   not taken, and nothing of it pends;
+//! - a key added to an answer must not change what an older reader
+//!   takes the answer to say: not how many bytes follow a `data`, nor
+//!   what a `done`, `accepted` or any other answer means.
+//!
+//! An older reader still reads an unknown code with care: the agent
+//! takes it as the daemon's silence (`crates/skyzfs-agent`, `ends`). The
+//! word `unrecognized` is reserved on the wire: a refusal that names it
+//! reads as [`Code::Unrecognized`] with the text after it, and no
+//! version gives it a meaning.
+//!
 //! | Request | Answers |
 //! |---|---|
 //! | `cuts` | `cuts attachment=A state=S count=C group=G opens=O rewound=R` |
@@ -187,8 +202,9 @@
 //!   once that write is). O and L are multiples of [`READ_UNIT`] (4096),
 //!   and L is 1 to [`READ_MAX`] (1 MiB): any other is `malformed`. A
 //!   range not wholly inside the volume is refused `range`; a read the
-//!   disk failed, `disk`. The store's queue reads it between two of its
-//!   turns, as it gives `cuts`: `ended` says that the store is no longer
+//!   disk failed, or any read of a volume that has failed, `disk`. The
+//!   store's queue reads it between two of its turns, as it gives
+//!   `cuts`: `ended` says that the store is no longer
 //!   served, and `no-answer` that the read was not made within
 //!   [`ANSWER_LIMIT`] (its queue took no turn, or writes kept
 //!   overlapping the range). A daemon answers `read` with or without an
@@ -197,8 +213,10 @@
 //!   imports reads it as it stands (design §5.4).
 //! - `volume` (version 4): what the daemon serves. V is the volume's id
 //!   (32 hex digits, as its volume file holds it), Z its size in bytes,
-//!   B its block size in bytes (4096), U `yes` where the daemon has an
-//!   uploader and `no` where it has none, and X the commit the volume
+//!   B its block size in bytes (4096), U `yes` where the channel answers
+//!   `publish` and `no` where it refuses it `no-upload` (the daemon has
+//!   no uploader, or the channel could not be given one: an uploader may
+//!   then still run, with no way to ask it), and X the commit the volume
 //!   was made from (64 hex digits), or `none` where it began empty. No
 //!   volume is made from a commit before M3's clone; until then X is
 //!   `none`. A daemon answers `volume` with or without an uploader.
@@ -600,7 +618,8 @@ pub enum Code {
     Other,
     /// `read` (version 4): the range is not wholly inside the volume.
     Range,
-    /// `read` (version 4): the disk failed the read.
+    /// `read` (version 4): the disk failed the read, or the volume has
+    /// failed.
     Disk,
     /// A code this reader does not know (version 4's tolerance): a later
     /// version's. Its word is kept at the head of the refusal's text. No
@@ -680,33 +699,33 @@ pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 
 /// The `key=value` pairs after a verb, each key once and only `keys`.
 fn pairs<'a>(words: &[&'a str], keys: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {
-    let mut out: Vec<(&str, &str)> = Vec::new();
-    for word in words {
-        let (key, value) = word
-            .split_once('=')
-            .ok_or_else(|| format!("`{word}` is not key=value"))?;
-        if !keys.contains(&key) {
-            return Err(format!("`{key}` is not a key here"));
-        }
-        if out.iter().any(|(k, _)| *k == key) {
-            return Err(format!("`{key}` is given twice"));
-        }
-        out.push((key, value));
-    }
-    Ok(out)
+    pairs_of(words, keys, false)
 }
 
 /// The `key=value` pairs after an answer's verb, each of `keys` once: a
 /// pair of another key is a later version's and is left out (version
 /// 4's tolerance, [crate docs](crate)).
 fn answer_pairs<'a>(words: &[&'a str], keys: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {
+    pairs_of(words, keys, true)
+}
+
+/// The `key=value` pairs among `words`, each key once: a key not in
+/// `keys` is refused, or, with `later_keys`, left out.
+fn pairs_of<'a>(
+    words: &[&'a str],
+    keys: &[&str],
+    later_keys: bool,
+) -> Result<Vec<(&'a str, &'a str)>, String> {
     let mut out: Vec<(&str, &str)> = Vec::new();
     for word in words {
         let (key, value) = word
             .split_once('=')
             .ok_or_else(|| format!("`{word}` is not key=value"))?;
         if !keys.contains(&key) {
-            continue;
+            if later_keys {
+                continue;
+            }
+            return Err(format!("`{key}` is not a key here"));
         }
         if out.iter().any(|(k, _)| *k == key) {
             return Err(format!("`{key}` is given twice"));

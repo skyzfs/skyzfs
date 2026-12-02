@@ -1345,4 +1345,27 @@ mod channel {
         assert_ne!(output.exit, Exit::Done);
         assert!(!out.exists());
     }
+
+    /// An answer to `read` that is neither its bytes nor a refusal, as
+    /// from a daemon that misbehaves, is an error: `read` never ends
+    /// well without its file.
+    ///
+    /// Mutant: such an answer printed and taken as done.
+    #[test]
+    fn a_read_answered_with_no_bytes_is_an_error() {
+        use crate::control::ReadRange;
+        let dirs = tempfile::tempdir().expect("a directory");
+        let volume = volume(&dirs);
+        let out = dirs.path().join("bytes");
+        let read = Ask {
+            volume,
+            request: Request::Read(ReadRange::new(0, 4096).expect("a range")),
+            manifest: None,
+            out: Some(out.clone()),
+        };
+        let output = ask(&read, |_, _, _| Ok(Reply::Pending));
+        assert_eq!(output.exit, Exit::Error, "{}", output.out);
+        assert!(output.err.contains("pending"), "{}", output.err);
+        assert!(!out.exists());
+    }
 }

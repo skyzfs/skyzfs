@@ -479,6 +479,16 @@ fn a_read_of_the_volume_waits_for_an_overlapping_write_on_the_threads() {
         // Blocks 5 and 6: the write's second block and the one after it.
         let mut beside = Buf::filled(2, 0xEE);
         let read_beside = store.read_volume(5, &mut beside).unwrap();
+        // Every other way a range can overlap the write (blocks 4 and 5):
+        // the write begins inside the read and ends past it (3 to 4), the
+        // write covers the read (4 alone, 5 alone), and the read covers
+        // the write (3 to 6). F4 of the review of #195.
+        let mut overlaps = Vec::new();
+        for (first, len) in [(3, 2), (4, 1), (5, 1), (3, 4)] {
+            let mut buf = Buf::filled(len, 0xEE);
+            let made = store.read_volume(first, &mut buf).unwrap();
+            overlaps.push((first, len, made, buf.to_vec()));
+        }
         // Blocks 2 and 3, which the write does not touch.
         let mut apart = Buf::filled(2, 0xEE);
         let read_apart = store.read_volume(2, &mut apart).unwrap();
@@ -492,8 +502,16 @@ fn a_read_of_the_volume_waits_for_an_overlapping_write_on_the_threads() {
                 beside.to_vec().iter().all(|&b| b == 0xEE),
                 "a read not made touched its buffer"
             );
+            for (first, len, made, buf) in &overlaps {
+                assert!(!made, "{len} blocks from {first}: read beside the write");
+                assert!(
+                    buf.iter().all(|&b| b == 0xEE),
+                    "{len} blocks from {first}: a read not made touched its buffer"
+                );
+            }
         } else {
             assert!(read_beside, "the defect is not noticed");
+            assert!(overlaps.iter().all(|o| o.2), "the defect is not noticed");
         }
         assert!(done.iter().all(|c| c.result.is_ok()) && done.len() == 1);
         let mut after = Buf::filled(2, 0xEE);
@@ -520,6 +538,26 @@ fn a_read_of_the_volume_past_its_end_is_refused() {
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{first} {len}");
         assert!(buf.to_vec().iter().all(|&b| b == 0xEE), "{first} {len}");
     }
+}
+
+/// A read of a failed volume is refused, as the kernel's reads are,
+/// once nothing of the failure is on the disk any more: what a failed
+/// write or sync left there is not given out as the volume's content.
+/// A range past the end is still refused as past the end.
+#[test]
+fn a_read_of_a_failed_volume_is_refused() {
+    let disk = created(1, 0);
+    let mut store = start(&disk, 0, false).unwrap();
+    let mut buf = Buf::filled(1, 0xEE);
+    assert!(store.read_volume(0, &mut buf).unwrap(), "read before");
+    store.fail_now();
+    let mut buf = Buf::filled(1, 0xEE);
+    let e = store.read_volume(0, &mut buf).unwrap_err();
+    assert_ne!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    assert!(buf.to_vec().iter().all(|&b| b == 0xEE), "nothing was read");
+    let blocks = 1024 * 1024 / BLOCK;
+    let e = store.read_volume(blocks, &mut buf).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
 }
 
 /// Whether what an instance wrote by direct I/O and never flushed is

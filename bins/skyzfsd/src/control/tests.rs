@@ -987,6 +987,57 @@ mod socket {
         assert!(channel.close());
     }
 
+    /// A peer that takes a long answer a little at a time holds the
+    /// thread no longer than the answer's own limit, from its first
+    /// write: the next peer is answered, and the slow one is cut off
+    /// before it has the whole answer. A `data` of 1 MiB is more than a
+    /// socket's buffer, so it is written in many writes, each of which
+    /// such a peer lets through within a write's limit.
+    ///
+    /// Mutant: each write given its own limit (the slow peer holds the
+    /// thread for as long as it reads, about 13 s here).
+    #[test]
+    fn an_answer_taken_slowly_holds_the_thread_no_longer_than_its_limit() {
+        let dir = dir();
+        let path = dir.path().join(SOCKET);
+        let asked = Arc::new(Asked::default());
+        let channel = Channel::answering(
+            UnixListener::bind(&path).expect("bound"),
+            &path,
+            recording(&asked, Reply::Data(vec![0x5a; READ_MAX])),
+            server::same_user_or_root,
+            quiet(),
+            Duration::from_millis(500),
+        )
+        .expect("open");
+        let mut slow = UnixStream::connect(&path).expect("connect");
+        slow.write_all(format!("{HELLO}\n{}\n", Request::Cuts.line()).as_bytes())
+            .expect("the request");
+        slow.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("a timeout");
+        let reader = std::thread::spawn(move || {
+            let mut got = 0;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match slow.read(&mut chunk) {
+                    Ok(0) | Err(_) => return got,
+                    Ok(n) => got += n,
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let began = std::time::Instant::now();
+        let reply = ask(&path, &Request::Cuts, &[], Duration::from_secs(20));
+        let took = began.elapsed();
+        assert!(matches!(reply, Ok(Reply::Data(_))), "after {took:?}");
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        let got = reader.join().expect("the reader");
+        assert!(got < READ_MAX, "the slow peer took the whole answer: {got}");
+        assert_eq!(asked.count.load(Ordering::SeqCst), 2);
+        assert!(channel.close());
+    }
+
     /// A peer that sends part of its request and then nothing holds the
     /// thread no longer than the request's limit either: the read that
     /// waits for the rest is given the time left, not a read's whole

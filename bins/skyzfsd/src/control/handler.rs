@@ -265,7 +265,7 @@ fn answer<R: RefStore>(
 /// The volume's bytes in `range`, read at the desk on the store's queue
 /// and waited for at most the waiter's limit. A range not wholly inside
 /// the volume is `range` and asks nothing of the store; a read the disk
-/// failed is `disk`; a closed desk is `ended`, as for `cuts`.
+/// failed, or one of a failed volume, is `disk`; a closed desk is `ended`, as for `cuts`.
 fn read(
     waiter: &Waiter<'_>,
     desk: &Desk,
@@ -290,9 +290,10 @@ fn read(
     let blocks = range.len / skyzfs_blk::BLOCK_USIZE;
     match waiter.within(desk.read_now(first, blocks))? {
         Some(Some(Ok(buf))) => Ok(Reply::Data(buf.to_vec())),
-        Some(Some(Err(e))) if e.kind() == io::ErrorKind::InvalidInput => {
-            Err(Reply::Refused(Code::Range, e.to_string()))
-        }
+        // The range was checked against the volume above, so any error of
+        // the store, `InvalidInput` included, is one of its disk: an
+        // EINVAL of the direct read is the disk's and not the asker's
+        // (N4 of the review of #195).
         Some(Some(Err(e))) => Err(Reply::Refused(
             Code::Disk,
             format!("the volume's disk failed the read: {e}"),
