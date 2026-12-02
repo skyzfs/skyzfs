@@ -34,6 +34,10 @@ pub struct ChannelFigures {
     pub peer: u64,
     /// Requests refused as `version` or `malformed`.
     pub malformed: u64,
+    /// Requests dropped, not handled, because their client had hung up
+    /// by the time they were read whole ([module docs](super), "A
+    /// client that hung up"). They are not in `answered`.
+    pub hung_up: u64,
 }
 
 #[derive(Default)]
@@ -41,6 +45,7 @@ struct Counts {
     answered: AtomicU64,
     peer: AtomicU64,
     malformed: AtomicU64,
+    hung_up: AtomicU64,
 }
 
 impl Counts {
@@ -49,6 +54,7 @@ impl Counts {
             answered: self.answered.load(Ordering::Relaxed),
             peer: self.peer.load(Ordering::Relaxed),
             malformed: self.malformed.load(Ordering::Relaxed),
+            hung_up: self.hung_up.load(Ordering::Relaxed),
         }
     }
 }
@@ -324,7 +330,15 @@ fn serve(
             stream: &stream,
             until,
         };
-        match answer(&mut timed, handler, || hung_up(&stream)) {
+        // Whether this request was dropped for its client: read from the
+        // check itself, so that a socket error of the same kind is not
+        // counted as one.
+        let mut dropped = false;
+        let answered = answer(&mut timed, handler, || {
+            dropped = hung_up(&stream);
+            dropped
+        });
+        match answered {
             Ok(reply) => {
                 counts.answered.fetch_add(1, Ordering::Relaxed);
                 if matches!(reply, Reply::Refused(Code::Malformed | Code::Version, _)) {
@@ -333,8 +347,11 @@ fn serve(
                 post(counts.figures());
             }
             // A request dropped for a client that hung up is told on
-            // standard error: it reached the daemon and was not handled.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
+            // standard error and counted: it reached the daemon and was
+            // not handled.
+            Err(e) if dropped => {
+                counts.hung_up.fetch_add(1, Ordering::Relaxed);
+                post(counts.figures());
                 eprintln!("skyzfsd: control: {e}");
             }
             Err(_) => {}

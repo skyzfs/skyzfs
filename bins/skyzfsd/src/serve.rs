@@ -934,14 +934,7 @@ fn open_channel(
     });
     let posting = {
         let post = Arc::clone(&post);
-        Box::new(move |figures: ChannelFigures| {
-            post(ChannelShown {
-                state,
-                answered: figures.answered,
-                peer: figures.peer,
-                malformed: figures.malformed,
-            })
-        })
+        Box::new(move |figures: ChannelFigures| post(channel_shown(state, figures)))
     };
     match Channel::open_posting(path, record(handler), posting) {
         Ok(channel) => Some(channel),
@@ -957,6 +950,17 @@ fn open_channel(
             });
             None
         }
+    }
+}
+
+/// The channel's figures as the status shows them.
+fn channel_shown(state: ChannelStateShown, figures: ChannelFigures) -> ChannelShown {
+    ChannelShown {
+        state,
+        answered: figures.answered,
+        peer: figures.peer,
+        malformed: figures.malformed,
+        hung_up: Some(figures.hung_up),
     }
 }
 
@@ -4484,6 +4488,7 @@ mod tests {
                 quiet,
                 ChannelShown {
                     answered: 1,
+                    hung_up: Some(0),
                     ..quiet
                 }
             ]
@@ -4527,6 +4532,31 @@ mod tests {
                     ..ChannelShown::default()
                 }
             ]
+        );
+    }
+
+    /// The channel's figures go to the status whole, each to its own
+    /// field: the requests dropped for a client that hung up as well as
+    /// the answers, the peers refused and the malformed.
+    ///
+    /// Mutant: a field left out, or put in another's place.
+    #[test]
+    fn the_channels_figures_go_to_the_status_each_to_its_field() {
+        let figures = ChannelFigures {
+            answered: 1,
+            peer: 2,
+            malformed: 3,
+            hung_up: 4,
+        };
+        assert_eq!(
+            channel_shown(ChannelStateShown::Uploads, figures),
+            ChannelShown {
+                state: ChannelStateShown::Uploads,
+                answered: 1,
+                peer: 2,
+                malformed: 3,
+                hung_up: Some(4),
+            }
         );
     }
 }

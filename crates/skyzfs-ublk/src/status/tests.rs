@@ -99,6 +99,7 @@ fn sample() -> Status {
                 answered: 70,
                 peer: 71,
                 malformed: 72,
+                hung_up: Some(82),
             }),
         },
     }
@@ -156,8 +157,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1440);
-    assert_eq!(&bytes[..8], b"SKYZST20");
+    assert_eq!(bytes.len(), 1448);
+    assert_eq!(&bytes[..8], b"SKYZST21");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -242,6 +243,7 @@ fn the_file_has_the_documented_layout() {
         (1416, 79),
         (1424, 80),
         (1432, 81),
+        (1440, 82),
     ]);
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
@@ -435,7 +437,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 13] = [
+    let versions: [(&[u8; 8], usize); 14] = [
+        (b"SKYZST21", 1448),
         (b"SKYZST20", 1440),
         (b"SKYZST19", 1416),
         (b"SKYZST18", 1408),
@@ -627,9 +630,68 @@ fn a_file_of_the_fourteenth_version_is_read_without_the_uploader() {
         .any(|(key, _)| key.starts_with("upload") || key.starts_with("lease")));
 }
 
+/// What a file before the twenty-first version does not say: the
+/// requests dropped for a client that hung up.
+fn without_hung_up(status: &mut Status) {
+    if let Some(channel) = &mut status.shown.channel {
+        channel.hung_up = None;
+    }
+}
+
+/// A file of the twentieth version (1440 bytes, `SKYZST20`): this
+/// version's fields up to the requests dropped, at the same places.
+fn twentieth_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..1440].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST20");
+    bytes
+}
+
+/// A file of the twentieth version is still read, with the retires and
+/// without the requests dropped for a client that hung up, whose key
+/// `status` does not print for it; a twenty-first prints it, after
+/// `control_malformed`. The value is the file's own, not a count kept
+/// elsewhere: a file that says 0 prints 0.
+///
+/// Mutants: the field read from a file of the twentieth version; the
+/// key printed for it; the field read from another place.
+#[test]
+fn a_file_of_the_twentieth_version_is_read_without_the_requests_dropped() {
+    let read = decode(&twentieth_file()).expect("a status");
+    let mut expected = sample();
+    expected.version = 20;
+    without_hung_up(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "publish_retired"), Some("79"));
+    assert_eq!(value(&lines, "control_malformed"), Some("72"));
+    assert_eq!(value(&lines, "control_hung_up"), None);
+    let twenty_first = decode(&encode(&sample())).expect("a status");
+    assert_eq!(twenty_first.version, 21);
+    let lines = lines_of(&twenty_first);
+    assert_eq!(value(&lines, "control_hung_up"), Some("82"));
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    assert_eq!(at("control_hung_up"), at("control_malformed") + 1);
+    let mut none = sample();
+    if let Some(channel) = &mut none.shown.channel {
+        channel.hung_up = Some(0);
+    }
+    let lines = lines_of(&decode(&encode(&none)).expect("a status"));
+    assert_eq!(value(&lines, "control_hung_up"), Some("0"));
+}
+
 /// What a file before the twentieth version does not say: the retires
-/// (M2.7b-2).
+/// (M2.7b-2), and what a file before the twenty-first does not say.
 fn without_retires(status: &mut Status) {
+    without_hung_up(status);
     if let Some(publish) = status
         .shown
         .upload
@@ -850,6 +912,7 @@ fn status_prints_the_publishes_and_the_channel() {
         ("control_answered", "70"),
         ("control_peer", "71"),
         ("control_malformed", "72"),
+        ("control_hung_up", "82"),
     ] {
         assert_eq!(value(&lines, key), Some(value_), "{key}");
     }
@@ -904,6 +967,7 @@ fn the_channels_post_is_kept_and_written_on_its_own() {
         answered: 1,
         peer: 0,
         malformed: 0,
+        hung_up: Some(0),
     };
     board.post_channel(channel);
     board.post_store(StoreShown::default());
@@ -1943,6 +2007,7 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "control_answered",
             "control_peer",
             "control_malformed",
+            "control_hung_up",
             "pid",
             "counters"
         ]
@@ -2353,7 +2418,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twentieth = encode(&sample()).to_vec();
+    let mut twenty_first = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -2368,6 +2433,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("18", b"SKYZST18"),
         ("19", b"SKYZST19"),
         ("20", b"SKYZST20"),
+        ("21", b"SKYZST21"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -2382,7 +2448,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "17" => seventeenth_file(),
             "18" => eighteenth_file(),
             "19" => nineteenth_file(),
-            _ => std::mem::take(&mut twentieth),
+            "20" => twentieth_file(),
+            _ => std::mem::take(&mut twenty_first),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -2397,7 +2464,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 20);
+    assert_eq!(VERSION, 21);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.

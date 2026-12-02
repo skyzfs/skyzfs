@@ -398,7 +398,8 @@ mod socket {
             ChannelFigures {
                 answered: 3,
                 peer: 0,
-                malformed: 1
+                malformed: 1,
+                hung_up: 0
             }
         );
         assert_eq!(asked.count.load(Ordering::SeqCst), 2);
@@ -479,17 +480,21 @@ mod socket {
     /// client queued behind it, still waiting, is answered, and the
     /// dropped one is not counted as answered.
     ///
-    /// The count is read from the channel's posts and not from its
+    /// The dropped request is counted on its own (`control_hung_up`),
+    /// and posted for the status like an answer.
+    ///
+    /// The counts are read from the channel's posts and not from its
     /// figures once the clients have their answers: the channel counts a
     /// connection after its answer is written, so a read of the figures
     /// as soon as the second client has its answer can come before the
     /// count (9 runs in 401 did, in the review of #166). The channel
-    /// posts after each count, so the test waits for the post of one and
-    /// then of two answered, and then for no third post: a dropped
-    /// request counted as answered would make one.
+    /// posts after each count, so the test waits for the posts of one
+    /// answered, one dropped, and two answered, in that order, and then
+    /// for no fourth post.
     ///
     /// Mutants: the client not looked at (the publish is handed on); a
-    /// dropped request counted as answered.
+    /// dropped request counted as answered; a dropped request not
+    /// counted, or counted and not posted.
     #[test]
     fn a_publish_whose_client_gave_up_in_the_queue_is_dropped() {
         let dir = dir();
@@ -531,15 +536,57 @@ mod socket {
             asked_at_least(&asked, 2),
             vec!["hold".to_string(), "waits".to_string()]
         );
-        let answered = |posts: &std::sync::mpsc::Receiver<ChannelFigures>| {
-            posts.recv_timeout(IO_LIMIT).map(|figures| figures.answered)
+        let counted = |posts: &std::sync::mpsc::Receiver<ChannelFigures>| {
+            posts
+                .recv_timeout(IO_LIMIT)
+                .map(|figures| (figures.answered, figures.hung_up))
         };
-        assert_eq!(answered(&posts), Ok(1));
-        assert_eq!(answered(&posts), Ok(2));
+        assert_eq!(counted(&posts), Ok((1, 0)));
+        assert_eq!(counted(&posts), Ok((1, 1)));
+        assert_eq!(counted(&posts), Ok((2, 1)));
         assert!(
             posts.recv_timeout(Duration::from_millis(300)).is_err(),
-            "a third connection was counted"
+            "a fourth connection was counted"
         );
+        assert_eq!(channel.figures().hung_up, 1);
+        assert!(channel.close());
+    }
+
+    /// A connection that ends before its request is whole is not a
+    /// request dropped for its client: it is in no count, and posts
+    /// nothing. `control_hung_up` counts the requests read whole that
+    /// the handler was not asked, and not every connection that failed.
+    ///
+    /// Mutant: every failed connection counted as hung up.
+    #[test]
+    fn a_connection_that_ends_before_its_request_is_whole_is_not_counted() {
+        let dir = dir();
+        let path = dir.path().join(SOCKET);
+        let asked = Arc::new(Asked::default());
+        let (posted, posts) = std::sync::mpsc::channel();
+        let channel = Channel::open_posting(
+            &path,
+            recording(&asked, Reply::Accepted),
+            Box::new(move |figures| {
+                let _ = posted.send(figures);
+            }),
+        )
+        .expect("open");
+        let mut cut = UnixStream::connect(&path).expect("connect");
+        cut.write_all(format!("{HELLO}\n").as_bytes())
+            .expect("write");
+        drop(cut);
+        ask(&path, &Request::Cuts, &[], IO_LIMIT).expect("answered");
+        assert_eq!(
+            posts.recv_timeout(IO_LIMIT),
+            Ok(ChannelFigures {
+                answered: 1,
+                peer: 0,
+                malformed: 0,
+                hung_up: 0,
+            })
+        );
+        assert_eq!(asked.count.load(Ordering::SeqCst), 1);
         assert!(channel.close());
     }
 
@@ -641,7 +688,8 @@ mod socket {
             ChannelFigures {
                 answered: 1,
                 peer: 0,
-                malformed: 0
+                malformed: 0,
+                hung_up: 0
             }
         );
         let mut stream = UnixStream::connect(&path).expect("connect");
@@ -657,7 +705,8 @@ mod socket {
             ChannelFigures {
                 answered: 2,
                 peer: 0,
-                malformed: 1
+                malformed: 1,
+                hung_up: 0
             }
         );
         assert_eq!(channel.figures(), second);
@@ -679,7 +728,8 @@ mod socket {
             ChannelFigures {
                 answered: 0,
                 peer: 1,
-                malformed: 0
+                malformed: 0,
+                hung_up: 0
             }
         );
         assert!(refusing.close());
