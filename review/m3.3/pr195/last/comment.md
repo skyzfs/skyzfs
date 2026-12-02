@@ -85,7 +85,38 @@ These ran on a clean tree with rustc 1.100.1, the current stable.
 
 ### CI on `6e1d7df` (from the tables, not the colours)
 
-CI_SECTION
+There are 51 check runs: 46 succeeded, 5 were skipped, and none failed.
+
+**The daemon rig** ([run](https://github.com/skyzfs/skyzfs/actions/runs/46993194212)), on 24.04, 26.04 and 26.04-arm: 55 pins on each image, the same as at `83d8c34`.
+- 53 PASS.
+- 1 NA, which is in the expected table: `pin_c_kill_with_applied_unacknowledged`.
+- 1 WAITING: `pin_failed_volume_while_a_request_is_held`.
+- No FAIL.
+
+**The replay rig through skyzfsd** ([run](https://github.com/skyzfs/skyzfs/actions/runs/46993194183)):
+
+| image | prefixes checked | flush boundaries | failed | `zdb -e -bcc` | base prefixes |
+|---|---|---|---|---|---|
+| 24.04 | 123 of 2209 | 81 of 82 | 0 | exit 0 | 4 of 4 |
+| 26.04 | 122 of 2132 | 83 of 84 | 0 | exit 0 | 2 of 2 |
+
+Every control is as expected. "Write into a hole", on both images: 0 violations in each of the six rows, and `withheld` caught in each.
+
+**The control rig** ([run](https://github.com/skyzfs/skyzfs/actions/runs/46993194216)): 41 PASS on each of 24.04, 26.04 and 26.04-arm. The four `ctl_` controls fail, as the table expects.
+
+**The cut-daemon rig** ([run](https://github.com/skyzfs/skyzfs/actions/runs/46993194320)):
+- worst exit 0 on 26.04, 26.04-arm and 26.04-upload;
+- 160, 160 and 79 PASS, and no FAIL;
+- of the controls, 342 were caught and 38 were the same, each as expected.
+
+**The publish rig** ([run](https://github.com/skyzfs/skyzfs/actions/runs/46993194392)):
+- worst exit 0;
+- 162 pins ok, and none otherwise;
+- the three controls caught.
+
+**The agent rig** ([run](https://github.com/skyzfs/skyzfs/actions/runs/46993194430)): a1, a2, d, f, fz, k, r and rt each end with worst exit 0. Every pin is ok, and every control is caught.
+
+**The rest:** `ci` (test, lint, unit-arm64, s3-backends, chart-lint), `coverage`, `e2e` and `k3s-smoke` all succeeded.
 
 ### What blocks
 
