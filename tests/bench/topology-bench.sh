@@ -316,6 +316,35 @@
 #                           line), and such a row gets no verdict.
 #                           Unset: cuts are held and never let go, as a
 #                           release build does before M2.4
+#   TB_SKZ_AGENT=1          zfs-skyzfsd with TB_SKZ_UPLOAD=1 only (M2.T4,
+#                           design §9's "a snapshot every minute"): the
+#                           node agent's `skyzfs-agent run` (TB_SKZ_AGENT_BIN,
+#                           which the workflow builds from the daemon's
+#                           commit, TB_SKZ_AGENT_REF) runs beside the
+#                           daemon, at its default tick of 60 s, with
+#                           `--keep TB_SKZ_AGENT_KEEP` (default 2, the
+#                           lead's ruling: each round from the fourth
+#                           retires one name, so the window carries the
+#                           retire and the `zfs destroy`, which the
+#                           agent's default keep of 60 would hide for an
+#                           hour). It is started before the first
+#                           warm-up, and the warm-up waits for its first
+#                           round line (up to 150 s), so that every
+#                           window has it at its ticks; it is stopped
+#                           with SIGTERM when the stack is torn down. Its
+#                           output, each line stamped with the time it
+#                           came, is skz-agent.out and skz-agent.err of
+#                           the row's output, its record at the end
+#                           skz-agent.record. Each window says the agent
+#                           processes running at its two ends (every
+#                           row, with or without the agent), and a row
+#                           with the agent says its rounds, publishes and
+#                           retires in the window. tests/bench/agent_noise.py
+#                           judges a job's rows against the rows without
+#                           it by the rule fixed before the round.
+#                           Refused with a snapshot mode other than none,
+#                           and with a daemon of another commit than the
+#                           agent's
 #   TB_SKYZFSD_COPY_LIMIT_S=600
 #                           seconds for each of the two steps that put the
 #                           pool image on the daemon's device: the copy
@@ -877,6 +906,24 @@ if drows:
                   f"{nf(tx.get('sync_ms_mean'), '.0f')} / {nf(tx.get('sync_ms_max'), '.0f')} | {nf(tx.get('dirty_mb_mean'), '.0f')} | "
                   f"{delayed} | {dl.get('arc.memory_throttle_count', 0)} | {dl.get('dmutx.dmu_tx_quota', 0)} | "
                   f"{nf(r.get('latency', {}).get('max_ms'), '.0f')} |")
+# The tail of the latency, every row: M2.T4's last line is judged on
+# p99.9 (tests/bench/agent_noise.py).
+print('\nThe latency over every transaction of the window (pgbench\'s log), ms; `slowest 1 s` is the fewest '
+      'transactions completed in a whole second of the window, `stalled s` the seconds with none:\n')
+print('| workload | topology | tps | p50 | p99 | p99.9 | max | slowest 1 s tps | stalled s |')
+print('|---|---|---|---|---|---|---|---|---|')
+def tf(v, f='.2f'): return 'n/a' if v is None else format(v, f)
+for r in runs:
+    lat = r.get('latency', {})
+    print(f"| {r['workload']} | {label(r)} | {r['tps'] or 0:.0f} | {tf(lat.get('p50_ms'))} | {tf(lat.get('p99_ms'))} | "
+          f"{tf(lat.get('p999_ms'))} | {tf(lat.get('max_ms'), '.0f')} | {tf(lat.get('min_tps_1s'), '.0f')} | "
+          f"{tf(lat.get('stalled_s'), '.0f')} |")
+# A snapshot every minute against none (TB_SKZ_AGENT): the judge of
+# this job's rows, by the rule fixed before the round.
+if any(r.get('agent', {}).get('asked') for r in runs):
+    import agent_noise
+    print('\n'.join(agent_noise.render_job(agent_noise.judge_job(
+        sorted(runs, key=lambda r: (r['_seq'] is None, r['_seq'] or 0))))))
 # Snapshots during the window. Phases of one topology ran on the same
 # stack and machine, in the order listed, so `vs none` compares like
 # with like; rows of different topologies are different machines.
@@ -1092,6 +1139,20 @@ SKZ_RELEASE=${TB_SKZ_RELEASE:-}
 SKZ_UPLOAD=${TB_SKZ_UPLOAD:-}
 [ -z "$SKZ_UPLOAD" ] || [ "$SKZ_UPLOAD" = 1 ] || { echo "TB_SKZ_UPLOAD is 1 or unset, not: $SKZ_UPLOAD" >&2; exit 64; }
 SKZ_UPLOAD_WAIT_S=${TB_SKZ_UPLOAD_WAIT_S:-900}
+SKZ_AGENT=${TB_SKZ_AGENT:-}
+[ -z "$SKZ_AGENT" ] || [ "$SKZ_AGENT" = 1 ] || { echo "TB_SKZ_AGENT is 1 or unset, not: $SKZ_AGENT" >&2; exit 64; }
+SKZ_AGENT_KEEP=${TB_SKZ_AGENT_KEEP:-2}
+[[ $SKZ_AGENT_KEEP =~ ^[1-9][0-9]*$ ]] || { echo "TB_SKZ_AGENT_KEEP is a count of names from 1, not: $SKZ_AGENT_KEEP" >&2; exit 64; }
+SKZ_AGENT_BIN=${TB_SKZ_AGENT_BIN:-}
+skz_agent_check() { # -> 0, or 1 and why on stderr
+    [ "$SKZ_AGENT" = 1 ] || return 0
+    [ "$SKZ_UPLOAD" = 1 ] || { echo "TB_SKZ_AGENT=1 needs TB_SKZ_UPLOAD=1: a publish lands only through an uploaded cut" >&2; return 1; }
+    [ "$SNAP_MODES" = none ] || { echo "TB_SKZ_AGENT=1 and TB_SNAP_MODES=$SNAP_MODES: the row would take two kinds of snapshot" >&2; return 1; }
+    { [ -n "$SKZ_AGENT_BIN" ] && [ -x "$SKZ_AGENT_BIN" ]; } \
+        || { echo "TB_SKZ_AGENT=1 needs TB_SKZ_AGENT_BIN, the skyzfs-agent binary: '$SKZ_AGENT_BIN' is not a program" >&2; return 1; }
+    [ -n "${TB_SKZ_AGENT_REF:-}" ] && [ "${TB_SKZ_AGENT_REF:-}" = "${TB_SKYZFSD_REF:-}" ] \
+        || { echo "TB_SKZ_AGENT=1: the agent is built from '${TB_SKZ_AGENT_REF:-}' and the daemon from '${TB_SKYZFSD_REF:-}', not one commit" >&2; return 1; }
+}
 [[ $SKZ_UPLOAD_WAIT_S =~ ^[0-9]+$ ]] || { echo "TB_SKZ_UPLOAD_WAIT_S is a number of seconds, not: $SKZ_UPLOAD_WAIT_S" >&2; exit 64; }
 SKZ_UPLOAD_FROM_LOAD=${TB_SKZ_UPLOAD_FROM_LOAD:-}
 if [ -n "$SKZ_UPLOAD_FROM_LOAD" ]; then
@@ -1183,6 +1244,7 @@ for t in $TOPOLOGIES; do
                 [ -z "$SKZ_COPY_REPEAT" ] || { echo "TB_SKZ_UPLOAD=1 and TB_SKYZFSD_COPY_REPEAT: each copy would upload during the next" >&2; exit 64; }
                 export AWS_ACCESS_KEY_ID="$TB_S3_KEY_ID" AWS_SECRET_ACCESS_KEY="$TB_S3_SECRET"
             fi
+            skz_agent_check || exit 64
             ;;
         *) echo "unknown topology: $t" >&2; exit 64 ;;
     esac
@@ -1197,6 +1259,8 @@ skz_upload_topologies() { # upload topologies -> 0, or 1 and why on stderr
     fi
 }
 skz_upload_topologies "$SKZ_UPLOAD" "$TOPOLOGIES" || exit 64
+[ "$SKZ_AGENT" != 1 ] || skz_upload_topologies 1 "$TOPOLOGIES" 2>/dev/null \
+    || { echo "TB_SKZ_AGENT=1 is for zfs-skyzfsd only, not: $TOPOLOGIES" >&2; exit 64; }
 if [ -n "$ANY_ZFS" ] && [ -z "$ZFS_ARC_MB" ] && [ -n "$MEM_LIMIT" ] && [ "$MEM_LIMIT" != max ]; then
     # The ARC is kernel memory outside postgres's cgroup. Give it what
     # the page cache can have in the other topologies: the cap minus
@@ -1352,6 +1416,7 @@ ZFS_UP=""; ZORIGIN_LOOP=""; ZSRC_LOOP=""; ZFS_WIN=""; ZFS_ARC_SAVED=""; SLOG_LOO
 SNAP_PID=""; SNAP_STOP=""; ZFS_RCACHE=""; ZFS_PARAMS_SAVED=""; UBLK_UP=""; SC_PID=""; PR_PID=""
 SKZ_MINIO_PAUSED=""
 SKZ_PID=""; SKZ_UP=""; SKZ_DEV=""; SKZ_SAMPLER=""; SKZ_SEED_WATCH=""; SKZ_SEED_T0=0; SKZ_SEED_INFO=/dev/null; SKZ_SEED_BEGAN=$WORK/skz-workload-began; SKZ_SEED_RELEASED=$WORK/skz-minio-released; SKZ_CGROUP=""; SKZ_RELEASER=""; SKZ_DIR=$WORK/skyzfsd-vol; SKZ_RUN=$WORK/skyzfsd-run
+SKZ_AGENT_PID=""; SKZ_AGENT_DIR=$WORK/skz-agent
 # MinIO frozen or let go (TB_SKZ_UPLOAD_FROM_LOAD).
 skz_minio() { # pause|unpause
     bash "$HERE/minio.sh" "$1"
@@ -1435,6 +1500,8 @@ teardown_topology() {
         wait "$bgp" 2>/dev/null || true
     done
     SC_PID=""; PR_PID=""
+    # Before the pool is touched: the agent snapshots it.
+    skz_agent_stop
     stop_pg
     if [ -n "$SKZ_UP" ]; then
         # The pool is on the daemon's device. If the daemon is gone the
@@ -1916,6 +1983,55 @@ skz_release_stop() {
     wait "$SKZ_RELEASER" 2>/dev/null; i=$?
     [ "$i" = 0 ] || log "WARNING: the releaser of held cuts ended with $i: $(tail -n 1 "$OUT/skz-releases.tsv" 2>/dev/null)"
     SKZ_RELEASER=""
+}
+# The node agent beside the row (TB_SKZ_AGENT, M2.T4). Each line it
+# prints is stamped with the time it came ($EPOCHREALTIME, the clock of
+# the windows' marks), so that the row reads its rounds in the window.
+skz_stamp() {
+    local l
+    while IFS= read -r l; do printf '%s %s\n' "$EPOCHREALTIME" "$l"; done
+}
+skz_agent_start() { # once per stack, before the first warm-up
+    local i first
+    [ "$SKZ_AGENT" = 1 ] && [ -n "$SKZ_UP" ] && [ -z "$SKZ_AGENT_PID" ] || return 0
+    lim 60 rm -rf -- "$SKZ_AGENT_DIR"
+    mkdir -p "$SKZ_AGENT_DIR"
+    echo "agent keep $SKZ_AGENT_KEEP every_s 60 build ${TB_SKZ_AGENT_REF:-not said}" >> "$OUT/$TOPO.skzinfo"
+    "$SKZ_AGENT_BIN" run --volume "$SKZ_DIR" --run "$SKZ_RUN" --device "$SKZ_DEV" --pool "$ZFS_POOL" \
+        --dir "$SKZ_AGENT_DIR" --keep "$SKZ_AGENT_KEEP" \
+        > >(skz_stamp >> "$OUT/skz-agent.out") 2> >(skz_stamp >> "$OUT/skz-agent.err") &
+    SKZ_AGENT_PID=$!
+    # Its first round ends at its second tick: the warm-up begins after
+    # it, with the agent at its ticks.
+    for i in $(seq 1 600); do
+        grep -q '^[0-9.]* round 1 ' "$OUT/skz-agent.out" 2>/dev/null && break
+        kill -0 "$SKZ_AGENT_PID" 2>/dev/null || break
+        sleep 0.25
+    done
+    # An agent that has ended: a moment for the stamps of its last lines.
+    kill -0 "$SKZ_AGENT_PID" 2>/dev/null || sleep 1
+    first=$(grep -m 1 '^[0-9.]* round 1 ' "$OUT/skz-agent.out" 2>/dev/null | cut -d' ' -f2- || true)
+    log "skyzfs-agent run, pid $SKZ_AGENT_PID, keep $SKZ_AGENT_KEEP: ${first:-NO ROUND LINE in 150 s}$(kill -0 "$SKZ_AGENT_PID" 2>/dev/null || echo ' (IT HAS ENDED)')"
+    if [ -s "$OUT/skz-agent.err" ]; then
+        log "skyzfs-agent said on standard error: $(head -n 5 "$OUT/skz-agent.err" | cut -d' ' -f2- | tr '\n' ';')"
+    fi
+    return 0
+}
+skz_agent_stop() { # SIGTERM, a wait of 120 s, then SIGKILL; its record kept
+    local i rc
+    [ -n "$SKZ_AGENT_PID" ] || return 0
+    kill -TERM "$SKZ_AGENT_PID" 2>/dev/null
+    for i in $(seq 1 480); do kill -0 "$SKZ_AGENT_PID" 2>/dev/null || break; sleep 0.25; done
+    if kill -0 "$SKZ_AGENT_PID" 2>/dev/null; then
+        log "WARNING: skyzfs-agent run did not end within 120 s of SIGTERM; killed"
+        kill -9 "$SKZ_AGENT_PID" 2>/dev/null
+    fi
+    wait "$SKZ_AGENT_PID" 2>/dev/null; rc=$?
+    echo "agent_exit $rc" >> "$OUT/$TOPO.skzinfo"
+    [ "$rc" = 0 ] || log "WARNING: skyzfs-agent run ended with $rc"
+    lim 60 "$SKZ_AGENT_BIN" record --dir "$SKZ_AGENT_DIR" > "$OUT/skz-agent.record" 2>&1 \
+        || log "WARNING: skyzfs-agent record did not read the agent's record"
+    SKZ_AGENT_PID=""
 }
 skz_stop() { # SIGTERM, a wait of 60 s, then SIGKILL; the device detached; the volume removed
     local i
@@ -2828,6 +2944,7 @@ run_workload() { # topology workload [snapshot mode]
     # The seed's watcher reads when the workload began (its first warm-up).
     if [ -n "$SKZ_SEED_WATCH" ] && [ ! -e "$SKZ_SEED_BEGAN" ]; then date +%s > "$SKZ_SEED_BEGAN"; fi
     [ "$SKZ_UPLOAD_FROM_LOAD" = window ] || skz_minio_resume
+    skz_agent_start
     log "$tag: warm-up ${WARMUP}s"
     as_pg "'$PGBENCH' -h '$SOCK' -T $WARMUP -c $CLIENTS -j $JOBS -b $builtin bench" >/dev/null 2>&1
     sync; sleep 2
@@ -2841,7 +2958,7 @@ run_workload() { # topology workload [snapshot mode]
     rm -f "$OUT/$tag.snaps"
     # An earlier row's trace or recording in the same directory must not
     # be read as this row's, whatever this row asks for.
-    rm -f "$OUT/$tag.syscalls" "$OUT/$tag.trace" "$OUT/$tag.threads" "$OUT/$tag.perfrec" "$OUT/$tag.perfscript.gz" \
+    rm -f "$OUT/$tag.syscalls" "$OUT/$tag.trace" "$OUT/$tag.threads" "$OUT/$tag.perfrec" "$OUT/$tag.perfscript.gz" "$OUT/$tag.window" \
         "$OUT/$tag.released"
     if [ "$mode" != none ]; then
         SNAP_STOP="$OUT/$tag.snapstop"; rm -f "$SNAP_STOP"
@@ -2866,7 +2983,12 @@ run_workload() { # topology workload [snapshot mode]
     # read (uploaded 0 at the start), so that the window pays for it.
     [ "$SKZ_UPLOAD_FROM_LOAD" != window ] || skz_minio_resume "$tag"
     log "$tag: measuring ${DURATION}s$([ "$mode" = none ] || echo ", a $mode snapshot every ${SNAP_INTERVAL}s, keeping $SNAP_KEEP")"
+    # The window's two ends, on the clock of the agent's stamps, and the
+    # agent processes running at each (every row: one without the agent
+    # must show none).
+    echo "start $EPOCHREALTIME agents $(pgrep -xc skyzfs-agent || true)" > "$OUT/$tag.window"
     as_pg "'$PGBENCH' -h '$SOCK' -T $DURATION -c $CLIENTS -j $JOBS -P 30 -l --log-prefix='$plog' -b $builtin bench" > "$OUT/$tag.pgbench" 2>&1
+    echo "end $EPOCHREALTIME agents $(pgrep -xc skyzfs-agent || true)" >> "$OUT/$tag.window"
     # The pressure and the cgroups' CPU at the end of the window, before
     # anything after it (the sync, the wait, the after-look) adds its own.
     pressure_look > "$OUT/$tag.pressure"
@@ -2909,7 +3031,8 @@ run_workload() { # topology workload [snapshot mode]
     # daemon), whatever the knob says.
     case $topo in zfs-loop|zfs-ublk|zfs-skyzfsd) i=0 ;; *) i=$ORIGIN_DELAY_MS ;; esac
     TB_ROW_SLOWED="$([ -z "$SKZ_UP" ] || { [ "$SYSCALLS" != 1 ] || printf 'TB_SYSCALLS '; [ "$PERF_RECORD" != 1 ] || printf 'TB_PERF_RECORD'; })" \
-    TB_ROW_MEM_LIMIT="$MEM_LIMIT" python3 - "$OUT/$tag" "$topo" "$wl" "$DURATION" "$mode" "$SNAP_INTERVAL" "$plog" "$OUT/$topo.fsync" "$LABEL" "$CLIENTS" "$i" "$SKZ_TIME_DIR" > "$OUT/$tag.json" <<'PY'
+    TB_ROW_MEM_LIMIT="$MEM_LIMIT" TB_ROW_AGENT="$([ -z "$SKZ_UP" ] || echo "$SKZ_AGENT")" TB_ROW_AGENT_KEEP="$SKZ_AGENT_KEEP" \
+    python3 - "$OUT/$tag" "$topo" "$wl" "$DURATION" "$mode" "$SNAP_INTERVAL" "$plog" "$OUT/$topo.fsync" "$LABEL" "$CLIENTS" "$i" "$SKZ_TIME_DIR" > "$OUT/$tag.json" <<'PY'
 import collections, glob, json, os, re, sys
 sys.path.insert(0, sys.argv[12])
 import skz_time
@@ -2959,6 +3082,58 @@ try:
     r['machine'] = open('/proc/sys/kernel/random/boot_id').read().strip() + ' ' + os.uname().nodename
 except OSError:
     pass
+# The window's two ends ($EPOCHREALTIME) and the agent processes
+# running at each (TB_SKZ_AGENT, M2.T4): every row says them, so that a
+# row without the agent shows that none ran.
+win = {}
+try:
+    for line in open(base + '.window'):
+        f = line.split()
+        if len(f) == 4 and f[0] in ('start', 'end') and f[2] == 'agents':
+            win[f[0]] = float(f[1]); win[f[0] + '_agents'] = int(f[3])
+except (OSError, ValueError):
+    win = {}
+if 'start' in win and 'end' in win:
+    r['window'] = {'start': win['start'], 'end': win['end'],
+                   'agents': [win['start_agents'], win['end_agents']]}
+def stamped(path, t0, t1):
+    # The lines of one of the agent's outputs stamped inside [t0, t1].
+    got = []
+    try:
+        for line in open(path, errors='replace'):
+            ts, _, rest = line.rstrip('\n').partition(' ')
+            try:
+                t = float(ts)
+            except ValueError:
+                continue
+            if t0 <= t <= t1:
+                got.append(rest)
+    except OSError:
+        pass
+    return got
+if os.environ.get('TB_ROW_AGENT') == '1':
+    ag = {'asked': True, 'keep': int(os.environ.get('TB_ROW_AGENT_KEEP') or 0), 'every_s': 60}
+    if 'window' in r:
+        d_ = os.path.dirname(base)
+        lines = stamped(os.path.join(d_, 'skz-agent.out'), win['start'], win['end'])
+        errs = stamped(os.path.join(d_, 'skz-agent.err'), win['start'], win['end'])
+        rounds = [x.split() for x in lines if x.startswith('round ')]
+        def kv(f, k):
+            return next((x.split('=', 1)[1] for x in f if x.startswith(k + '=')), None)
+        took = [int(kv(f, 'took_ms')) for f in rounds if (kv(f, 'took_ms') or '').isdigit()]
+        ag.update({
+            'rounds': len(rounds),
+            # a round line that does not say ok is not ok
+            'rounds_failed': sum(1 for f in rounds if len(f) < 3 or f[2] != 'ok'),
+            'rounds_bound': sum(1 for f in rounds if kv(f, 'bound') != '0'),
+            'took_ms_max': max(took, default=None),
+            'published': sum(1 for x in lines if x.startswith('snap/')),
+            'retired': sum(1 for x in lines if x.startswith('retired ')),
+            'other_lines': [x for x in lines if not x.startswith(('round ', 'snap/', 'retired '))][:5],
+            'stderr_lines': len(errs),
+            'stderr_first': errs[:3],
+        })
+    r['agent'] = ag
 for name in ad:
     d = [a - b for a, b in zip(ad[name], bd.get(name, [0]*len(ad[name])))]
     r['devices'][name] = {'read_ios': d[0], 'read_mb': d[1]*512/MB, 'write_ios': d[2],

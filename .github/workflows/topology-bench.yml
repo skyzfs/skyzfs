@@ -245,6 +245,15 @@ jobs:
           echo "TB_SKYZFSD=$PWD/target/release/skyzfsd" >> "$GITHUB_ENV"
           echo "TB_SKYZFSD_REF=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git rev-parse HEAD
+          # The node agent beside a row (TB_SKZ_AGENT=1, M2.T4), a
+          # release build of this commit like the daemon's: a row whose
+          # entry names another daemon (TB_SKYZFSD_REF) is refused by the
+          # script, so that the two are always one commit.
+          if grep -qE '(^|[ |])TB_SKZ_AGENT=1($|[ ;])' <<< "$TB_SEQUENCE"; then
+            cargo build --release --locked -p skyzfs-agent-cli
+            echo "TB_SKZ_AGENT_BIN=$PWD/target/release/skyzfs-agent" >> "$GITHUB_ENV"
+            echo "TB_SKZ_AGENT_REF=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          fi
           # A sequence entry may name another build with
           # TB_SKYZFSD_REF=<commit, short commit or branch>: each one
           # named is built here, from its own worktree, into a binary of

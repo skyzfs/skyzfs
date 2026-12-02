@@ -85,6 +85,7 @@ jobs:
       # the check it tests. Their tools are made up; nothing is set up.
       - run: sudo bash tests/lib/test_skz_store.sh
       - run: bash tests/bench/test_copy_limit.sh
+      - run: bash tests/bench/test_agent_beside.sh
       - run: bash tests/kernel/test_zfs_stuck.sh
       - run: bash tests/kernel/test_cut_record.sh
       - run: bash tests/kernel/test_zfs_cli_record.sh
@@ -109,6 +110,7 @@ jobs:
       - run: python3 tests/bench/test_syscalls.py
       - run: python3 tests/bench/test_perfcat.py
       - run: python3 tests/bench/test_embedded_python.py
+      - run: python3 tests/bench/test_agent_noise.py
       - name: shellcheck
         run: git ls-files '*.sh' | xargs -r shellcheck
       - uses: dtolnay/rust-toolchain@stable
