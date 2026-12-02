@@ -111,6 +111,7 @@ jobs:
       - run: python3 tests/bench/test_perfcat.py
       - run: python3 tests/bench/test_embedded_python.py
       - run: python3 tests/bench/test_agent_noise.py
+      - run: python3 tests/bench/test_store_delay_check.py
       - name: shellcheck
         run: git ls-files '*.sh' | xargs -r shellcheck
       - uses: dtolnay/rust-toolchain@stable

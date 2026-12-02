@@ -84,6 +84,7 @@ jobs:
       - run: python3 tests/bench/test_perfcat.py
       - run: python3 tests/bench/test_embedded_python.py
       - run: python3 tests/bench/test_agent_noise.py
+      - run: python3 tests/bench/test_store_delay_check.py
       # First: needs no toolchain or cache, and the shell harness is
       # ~4.6k lines nothing else lints. Preinstalled on ubuntu runners.
       # No blanket excludes — deliberate idioms carry a targeted

@@ -2,46 +2,55 @@
 """The judge of N1 (M3): does every GET from MinIO behind
 `minio.sh delay MS` take at least MS, and nothing else on the runner?
 
-    python3 -I tests/bench/store_delay_check.py --delay-ms 10 \\
-        --before before.txt --delayed delayed.txt --after after.txt \\
-        [--summary summary.md]
+    python3 -I tests/bench/store_delay_check.py --delay-ms 10 --count 20 \\
+        --before before.txt --half half.txt --delayed delayed.txt \\
+        --after after.txt [--summary summary.md]
 
 Each file is `minio.sh probe` output: one line per transfer, `KIND
 connect pretransfer starttransfer total bytes code connects` (times in
-seconds). A transfer's wait is starttransfer - pretransfer: from the
-request about to go to the first byte of the answer. The phases are
-MinIO with no delay, with MS, and with no delay again.
+seconds), COUNT transfers of each kind. A transfer's wait is
+starttransfer - pretransfer: from the request about to go to the first
+byte of the answer. The phases are MinIO with no delay, with MS // 2
+(the control's), with MS, and with no delay again.
 
 Lines (one per line on stdout, then the summary's table):
 - pin_every_get_waits (delayed): every GET of MinIO, on a new connection
   and on a kept one, small and large, waited at least MS.
+- pin_delay_not_doubled (delayed): the kept connection's median wait is
+  under 1.5 x MS: the delay is applied once and not twice or more. A new
+  connection is not held to it: docker's port proxy opens its own
+  connection to MinIO, which pays the delay too (about 2 x MS).
 - pin_host_not_delayed (delayed): the host's server, not MinIO, waited
   under MS/2 at the median: the delay is MinIO's alone.
-- pin_removed (after): no GET of MinIO waited MS at the median once
-  the delay was taken off.
-- ctl_no_delay (before): the first pin's rule applied to MinIO with no
-  delay must fail (CAUGHT): it shows that the rule tells a delayed
-  store from one that is not.
+- pin_removed (after): MinIO's median wait is under MS/2 once the delay
+  is taken off.
+- ctl_half_delay (half): the first pin's rule applied to MinIO at MS // 2
+  must fail (CAUGHT): it shows that the rule measures the delay's size
+  and not only that there is one, and that it looks at the kept
+  connection (on a new connection MS // 2 is paid twice, about MS).
 - premise_*: what the run needs to say anything; any that does not
   hold is the rig's own error (exit 2): every transfer answered 200
-  with its size, N transfers of each kind in each phase, the kept
-  connection reused (one connect for N transfers), and MinIO with no
-  delay faster than MS/2 at the median (else the store is slow by
-  itself and the delay cannot be told from it).
+  with its size, COUNT transfers of each kind in each phase, each kept
+  series opened exactly one connection, and MinIO with no delay faster
+  than MS/2 at the median. That last one also shows that the first
+  pin's rule rejects a store with no delay: under MS/2 at the median,
+  some GET waited under MS.
 - obs_*: medians and the most of each kind in each phase, and the large
   GET's MiB/s; measurements, not judged.
 
-Exit 0: every pin holds and the control is caught. Exit 1: a pin or the
-control does not. Exit 2: a premise does not hold, or a file cannot be
-read.
+Exit 0: every pin holds and the control is caught. Exit 1: a pin fails
+or the control is SAME. Exit 2: a premise does not hold, or an argument
+or a file cannot be used.
 """
 import argparse
+import math
 import statistics
 import sys
 
 KINDS = ('small', 'small-reuse', 'large', 'host')
 STORE = ('small', 'small-reuse', 'large')
 SIZES = {'small': 4096, 'small-reuse': 4096, 'large': 4 << 20, 'host': 4096}
+PHASES = ('before', 'half', 'delayed', 'after')
 
 
 def parse(text):
@@ -59,6 +68,8 @@ def parse(text):
             size, code, conns = int(f[5]), int(f[6]), int(f[7])
         except ValueError:
             raise ValueError(f'line {n} has a field that is not a number: {line!r}') from None
+        if not all(math.isfinite(x) and x >= 0 for x in (c, p, s, t)):
+            raise ValueError(f'line {n} has a time that is not a finite count of seconds: {line!r}')
         out[f[0]].append({'connect': c, 'pretransfer': p, 'start': s, 'total': t, 'bytes': size,
                           'code': code, 'connects': conns, 'wait_ms': (s - p) * 1000})
     return out
@@ -100,8 +111,8 @@ def median(kinds, which):
 
 
 def judge(phases, ms, n):
-    """phases {'before', 'delayed', 'after'} -> (rows, exit code); a row
-    is (name, value, words)."""
+    """phases {'before', 'half', 'delayed', 'after'} -> (rows, exit code);
+    a row is (name, value, words)."""
     rows = [(name, 'HOLDS' if ok else 'DOES NOT HOLD', words) for name, ok, words in premises(phases, n)]
     base = median(phases['before'], STORE)
     slow = base is None or base >= ms / 2
@@ -109,15 +120,18 @@ def judge(phases, ms, n):
                  'no GET of MinIO' if base is None else f'median {base:.2f} ms with no delay, against {ms / 2:g}'))
     ok, words = every_get_waits(phases['delayed'], ms)
     rows.append(('pin_every_get_waits', 'PASS' if ok else 'FAIL', words))
+    kept = median(phases['delayed'], ('small-reuse',))
+    rows.append(('pin_delay_not_doubled', 'PASS' if kept is not None and kept < 1.5 * ms else 'FAIL',
+                 'no kept GET' if kept is None else f'kept connection median {kept:.2f} ms, against {1.5 * ms:g}'))
     host = median(phases['delayed'], ('host',))
     rows.append(('pin_host_not_delayed', 'PASS' if host is not None and host < ms / 2 else 'FAIL',
                  'no transfer' if host is None else f'median {host:.2f} ms, against {ms / 2:g}'))
     after = median(phases['after'], STORE)
     rows.append(('pin_removed', 'PASS' if after is not None and after < ms / 2 else 'FAIL',
                  'no GET of MinIO' if after is None else f'median {after:.2f} ms, against {ms / 2:g}'))
-    ctl, words = every_get_waits(phases['before'], ms)
-    rows.append(('ctl_no_delay', 'SAME' if ctl else 'CAUGHT', words))
-    for ph in ('before', 'delayed', 'after'):
+    ctl, words = every_get_waits(phases['half'], ms)
+    rows.append(('ctl_half_delay', 'SAME' if ctl else 'CAUGHT', f'at {ms // 2} ms: {words}'))
+    for ph in PHASES:
         for k in KINDS:
             ws = [t['wait_ms'] for t in phases[ph][k]]
             if ws:
@@ -135,8 +149,8 @@ def judge(phases, ms, n):
 
 
 def table(rows, ms, code):
-    head = {0: 'every GET of MinIO waited the delay, and nothing else did',
-            1: 'a pin or the control does not hold: a verdict against the delay',
+    head = {0: 'every GET of MinIO waited the delay once, and nothing else did',
+            1: 'a pin fails or the control is SAME: a verdict against the delay',
             2: "a premise does not hold: the rig's own error"}[code]
     out = [f'### MinIO at {ms} ms (N1)', '', f'**Exit {code}**: {head}.', '', '| line | value | |', '|---|---|---|']
     out += [f'| `{n}` | {v} | {w} |' for n, v, w in rows]
@@ -147,16 +161,19 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--delay-ms', type=int, required=True)
     ap.add_argument('--count', type=int, required=True, help='N given to minio.sh probe')
-    for ph in ('before', 'delayed', 'after'):
+    for ph in PHASES:
         ap.add_argument(f'--{ph}', required=True)
     ap.add_argument('--summary', default='')
     a = ap.parse_args(argv)
-    if a.delay_ms < 1:
-        print('the delay must be at least 1 ms', file=sys.stderr)
+    if a.delay_ms < 2:
+        print('the delay must be at least 2 ms (the control runs at half of it)', file=sys.stderr)
+        return 2
+    if a.count < 1:
+        print('the count must be at least 1', file=sys.stderr)
         return 2
     try:
         phases = {}
-        for ph in ('before', 'delayed', 'after'):
+        for ph in PHASES:
             with open(getattr(a, ph), encoding='utf-8') as f:
                 phases[ph] = parse(f.read())
     except (OSError, ValueError) as e:
