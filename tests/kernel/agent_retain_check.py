@@ -132,14 +132,20 @@ marks freeze-Z and thaw-Z (marks.tsv, the log's clock):
   next name), or landed (pin_Z_none_while_down judges those): else the
   case shows nothing of #182.
 - obs_Z_down: those lines' count and answers.
-- pin_Z_one_a_round: no more of them than run2's rounds, and no fewer
-  than its `ok` rounds whose line came before the rig's SIGTERM
-  (run2.rounds.tsv against run2.term-at, the rig's clock): a retire
-  refused `stopped` or `store` ends the round's retires and the next
-  round asks again (#182; before it, each name marked was asked in each
-  round; an agent that kept the refusal past its round would ask
+- pin_Z_one_a_round: each round of run2 asked one of them at most,
+  and each `ok` round whose line came before the rig's SIGTERM
+  (run2.rounds.tsv against run2.term-at, the rig's clock) asked one: a
+  retire refused `stopped` or `store` ends the round's retires and the
+  next round asks again (#182; before it, each name marked was asked in
+  each round; an agent that kept the refusal past its round would ask
   fewer). An ok round runs its retention before its line, so each such
-  round asked one of the marked names.
+  round asked one of the marked names. A retire belongs to the round
+  that began last before it: a round begins with the publish it begins
+  (program.rs: begin, then retain_while), and the first point of
+  run2.trace.tsv naming its begun= is on the request log's clock
+  (round_starts). A round that begun none (begun=-) shares the bound
+  of the round before it; a retire before run2's first round began is
+  one no round asked.
 - pin_Z_none_while_down: none of them was answered retired or gone, and
   run2 said no name retired.
 - pin_Z_retired_after: across the case, the names published past the
@@ -753,6 +759,60 @@ def rounds_before_term(c, label):
     return sum(1 for a in at if a < t)
 
 
+def round_starts(c, label, rounds):
+    """-> for each round line of LABEL (ROUNDS: its round lines, in
+    order), the ns where it began on the request log's clock: the first
+    point of LABEL.trace.tsv that names its begun= (a round begins with
+    the publish it begins); None for a round that begun none."""
+    first = {}
+    for ns, _, _, name in read_trace(c.text(f'{label}.trace.tsv')):
+        if name:
+            first[name] = min(ns, first.get(name, ns))
+    starts = []
+    for r in rounds:
+        b = r['begun']
+        if b in (None, '-'):
+            starts.append(None)
+        elif b not in first:
+            raise RigError(f"round {r['n']} of {label} began {b}, which no point of {label}.trace.tsv names")
+        else:
+            starts.append(first[b])
+    return starts
+
+
+def judge_one_a_round(times, starts, oks, before):
+    """-> (what differs from one retire a round, the count by round).
+    TIMES: the retires' ns; STARTS: round_starts; OKS: whether each
+    round was ok; BEFORE: the rounds whose line came before the
+    SIGTERM. A retire is the last round's that began before it; rounds
+    that begun none share the round before them (one bound for all,
+    and as many asked as they hold ok rounds before the SIGTERM)."""
+    groups = []
+    for i, s in enumerate(starts):
+        if s is not None or not groups:
+            groups.append({'start': s, 'rounds': []})
+        groups[-1]['rounds'].append(i)
+    count = [0] * len(groups)
+    bad = []
+    for ns in sorted(times):
+        g = [i for i, gr in enumerate(groups) if gr['start'] is None or gr['start'] <= ns]
+        if not g:
+            bad.append(f'a retire at {ns} ns, before the first round of run2 began')
+            continue
+        count[g[-1]] += 1
+    for gr, n in zip(groups, count):
+        rs = gr['rounds']
+        name = f'round {rs[0] + 1}' if len(rs) == 1 else f'rounds {rs[0] + 1} to {rs[-1] + 1}'
+        due = sum(1 for i in rs if i < before and oks[i])
+        if n > len(rs):
+            bad.append(f"{name} of run2 asked {n} retires while the store was down: a retire refused stopped or "
+                       "store did not end the round's retires")
+        elif n < due:
+            bad.append(f'{name} of run2 asked {n} retires while the store was down, over {due} ok rounds before the '
+                       'SIGTERM: a round asked none (a refusal kept past its round?)')
+    return bad, count
+
+
 def judge_z(c, k, j):
     n1 = published_names(k['out'].get('publish', []))
     run2 = k['out'].get('run2', [])
@@ -776,17 +836,17 @@ def judge_z(c, k, j):
                      f'{rounds2} rounds of run2; retires refused stopped or store'):
         return
     before = rounds_before_term(c, 'run2')
-    oks = sum(1 for ln in named(run2, 'round')[:before] if ln['ok'])
+    lines2 = named(run2, 'round')
+    oks = sum(1 for ln in lines2[:before] if ln['ok'])
+    starts = round_starts(c, 'run2', lines2)
     j.info('obs_Z_down', 'server', f'{len(down)} retire lines while the store was down, over {rounds2} rounds: '
            f'{answers}')
     judge_common('Z', k, j)
-    bad = [f'{len(down)} retires asked while the store was down, over {rounds2} rounds of run2: a retire refused '
-           "stopped or store did not end the round's retires"] if len(down) > rounds2 else []
-    bad += [f'{len(down)} retires asked while the store was down, over {oks} ok rounds of run2 before the SIGTERM: '
-            "a round asked none (a refusal kept past its round?)"] if len(down) < oks else []
+    bad, per = judge_one_a_round([ns for ns, _ in k['retire_times'] if fz <= ns <= tz], starts,
+                                 [ln['ok'] for ln in lines2], before)
     j.holds('pin_Z_one_a_round', bad, 'server',
             f'{len(down)} retires asked over {rounds2} rounds while the store was down, {oks} of them ok before the '
-            'SIGTERM: one a round')
+            f"SIGTERM, by round {' '.join(str(n) for n in per)}: one a round")
     bad = [f'{t} answered {a} while the store was down' for t, a in down if a in ('retired', 'gone')]
     bad += [f"run2 said {ln['name']} retired" for ln in named(run2, 'retired')]
     j.holds('pin_Z_none_while_down', bad, 'server', 'no retire landed and none was said while the store was down')

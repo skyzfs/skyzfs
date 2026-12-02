@@ -1409,7 +1409,10 @@ rec_afail() {
 # - Z (storedown, #182): `run --keep 60`, four rounds; the store frozen
 #   (freeze; marks freeze-Z and thaw-Z), run2 `--keep 1`, three rounds,
 #   with three names marked and every retire refused, signalled after
-#   its third round line (rounds_then_term); the store thawed, then run
+#   its third round line (rounds_then_term), its points in
+#   run2.trace.tsv (--trace-points: a round begins with the publish it
+#   begins, so the first point naming a round's begun= is where the
+#   round began, on the request log's clock); the store thawed, then run
 #   `--keep 1`, three rounds.
 # - A-old (aold): the store frozen; `run --age-max-s 8
 #   --abandoned-keep-s 5`: the store thaws after round 1, round 1's
@@ -1566,7 +1569,7 @@ ret_storedown() {
     abg publish run --every-s "$RUN_EVERY" --keep 60 "$@"
     run_rounds_then_term publish 4
     freeze
-    abg run2 run --every-s "$RUN_EVERY" --keep 1
+    abg run2 run --every-s "$RUN_EVERY" --keep 1 --trace-points "$CDIR/run2.trace.tsv"
     rounds_then_term run2 3
     thaw
     abg run run --every-s "$RUN_EVERY" --keep 1
