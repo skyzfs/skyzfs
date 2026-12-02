@@ -2082,11 +2082,12 @@ rec_passist() {
 # a peer of another user (`peer`: nobody, with the socket made 0666 and
 # the directories above it searchable for the request, and put back).
 # The status after them goes to DIR/channel-status.txt. The daemon's
-# version (protocol 3 from M2.7b, 2 before) is read from the greeting it
-# answers the first with (DIR/channel-greeting.txt), and the others are
-# sent in it: each is then one request, whichever the daemon speaks, and
-# the status's counts are the same. A greeting that is neither leaves
-# them to offer 3 and fall back to 2 (`skyzfs-control ?`).
+# version (protocol 4 from M3.3, 3 from M2.7b, 2 before) is read from the
+# greeting it answers the first with (DIR/channel-greeting.txt), and the
+# others are sent in it: each is then one request, whichever the daemon
+# speaks, and the status's counts are the same. A greeting that is none
+# of these leaves them to offer 4 and fall back to the version the
+# daemon names (`skyzfs-control ?`).
 # LABEL BYTES: a request whose client hangs up before the daemon reads it
 # (publish_agent.py hangup); its end, `hung up`.
 phangup() {
@@ -2122,7 +2123,7 @@ channel_hello() {
     local g
     g=$(head -n 1 "$1" 2>/dev/null) || g=
     case $g in
-        'skyzfs-control 3' | 'skyzfs-control 2') echo "$g" ;;
+        'skyzfs-control 4' | 'skyzfs-control 3' | 'skyzfs-control 2') echo "$g" ;;
         *) echo 'skyzfs-control ?' ;;
     esac
 }

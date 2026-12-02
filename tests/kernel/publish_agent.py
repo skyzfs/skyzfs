@@ -53,16 +53,18 @@ names that commit: "snap/T names commit C, not the request's; it is
 left as it is").
 
 The versions (HELLOS). Version 3 is version 2 with `retire` and the
-store's rewind mark in the answer to `cuts` (`rewound=R`), and each
-side refuses the other version at the greeting (`version`). The
-stand-in reads the answers of either, so that one rig runs on the
-daemon before and after M2.7b: `cuts` with or without `rewound=`, and a
-raw request's answer after either greeting. Its requests through
-`skyzfsd`'s commands speak the version of that build. A raw request
-whose greeting is `skyzfs-control ?` offers version 3, and where the
-daemon refuses it `version` with the greeting of version 2, is sent
-again with that greeting on a new connection (two requests to such a
-daemon, each in AGENT.tsv); `raw`'s GREETING_OUT keeps the greeting
+store's rewind mark in the answer to `cuts` (`rewound=R`); version 4
+(M3.3) is version 3 with `read` and `volume`, which the stand-in does
+not ask. Each side refuses another version at the greeting
+(`version`). The stand-in reads the answers of any of them, so that
+one rig runs on the daemon before and after a change of version: `cuts`
+with or without `rewound=`, and a raw request's answer after any of
+the greetings. Its requests through `skyzfsd`'s commands speak the
+version of that build. A raw request whose greeting is
+`skyzfs-control ?` offers the newest version, and where the daemon
+refuses it `version` with the greeting of another version of HELLOS,
+is sent again with that greeting on a new connection (two requests to
+such a daemon, each in AGENT.tsv); `raw`'s GREETING_OUT keeps the greeting
 the daemon answered with, so that a course can learn the daemon's
 version from one request and send the next ones in it.
 
@@ -110,7 +112,7 @@ import sys
 import time
 
 # The greetings the stand-in reads, the one it offers first.
-HELLOS = ('skyzfs-control 3', 'skyzfs-control 2')
+HELLOS = ('skyzfs-control 4', 'skyzfs-control 3', 'skyzfs-control 2')
 HELLO = HELLOS[0]
 OFFER = b'skyzfs-control ?\n'
 CUTS_FIELDS = {'attachment', 'state', 'count', 'group', 'opens'}
@@ -262,8 +264,9 @@ def raw(run, log, label, data, clock=time.monotonic_ns, limit=60, greeting_out=N
     and read the answer: for the requests that `skyzfsd`'s commands would
     not send (another greeting, a malformed line). Data whose first line
     is `skyzfs-control ?` is sent with HELLO in its place, and once more,
-    on a new connection, with the greeting of version 2 where the daemon
-    refused it `version` with that greeting (the version it speaks). With
+    on a new connection, with the greeting of an older version of HELLOS
+    where the daemon refused it `version` with that greeting (the version
+    it speaks). With
     GREETING_OUT, the greeting the daemon answered the last request with
     is written there (nothing where it wrote no whole line).
 
@@ -274,7 +277,7 @@ def raw(run, log, label, data, clock=time.monotonic_ns, limit=60, greeting_out=N
     answer is read all the same.
 
     The answer is the whole line (ended by a newline) after the greeting
-    of HELLOS (`skyzfs-control 3` or `2`), as `ask` takes it: anything else the daemon wrote
+    of HELLOS (`skyzfs-control 4`, `3` or `2`), as `ask` takes it: anything else the daemon wrote
     before it closed, a line with no greeting before it among them, is
     answered `no answer line: ...`, which no course allows. Once the
     connection is made, a daemon that closes with nothing written (EOF,
@@ -287,12 +290,16 @@ def raw(run, log, label, data, clock=time.monotonic_ns, limit=60, greeting_out=N
     if not data.startswith(OFFER):
         return raw_once(run, log, label, data, clock, limit, greeting_out)
     rest = data[len(OFFER):]
-    for k, hello in enumerate(HELLOS):
+    hello, tried = HELLOS[0], set()
+    while True:
         answer = raw_once(run, log, label, hello.encode() + b'\n' + rest, clock, limit, greeting_out)
         said = last_greeting.get('said')
-        if not (answer.startswith('refused version') and said in HELLOS[k + 1:]):
+        tried.add(hello)
+        # Refused `version` by a daemon that named another version the
+        # stand-in speaks: once more, in that version.
+        if not (answer.startswith('refused version') and said in HELLOS and said not in tried):
             return answer
-    return answer
+        hello = said
 
 
 # The greeting the daemon wrote first, in raw_once's last request.
