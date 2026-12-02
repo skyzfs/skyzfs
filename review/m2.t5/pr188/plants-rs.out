@@ -1,0 +1,12 @@
+passes BASE
+caught no guard: expected None
+MISSED guard on the value now, read again
+caught lost race retried
+caught lost race said moved
+caught no same-commit refusal
+MISSED row deleted too
+caught absent target named as snap/T
+caught absent target moves to zero
+PLANT-ERROR moves another ref: count=2
+MISSED raced exit 0
+MISSED moved line FROM and TO swapped

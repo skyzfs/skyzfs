@@ -1,0 +1,63 @@
+passes BASE agent_retain_check.py (test_agent_retain_check.py)
+caught forgotten: line a prefix [agent_retain_check.py]: test_the_forgotten_judge
+caught forgotten: line unchecked [agent_retain_check.py]: test_forget_said_another_commit | test_the_forgotten_judge
+caught forgotten: commit not in the line [agent_retain_check.py]: test_forget_said_another_commit | test_the_forgotten_judge
+caught forgotten: rc 1 too [agent_retain_check.py]: test_forget_failed
+MISSED forgotten: t only looked for among published [agent_retain_check.py]
+caught forgotten: t not looked for [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+MISSED forgotten: lost only among published [agent_retain_check.py]
+caught forgotten: lost unchecked [agent_retain_check.py]: test_a_kept_name_dropped | test_the_forgotten_judge
+caught O premise: one name enough [agent_retain_check.py]: test_one_name_published_first
+MISSED O premise: FROM unchecked [agent_retain_check.py]
+caught O premise: TO unchecked [agent_retain_check.py]: test_moved_elsewhere
+caught O premise: node B read unchecked [agent_retain_check.py]: test_the_move_not_seen_by_node_b
+MISSED O premise: node B read absent only [agent_retain_check.py]
+caught O: common pins not judged [agent_retain_check.py]: test_asked_twice | test_every_pin_holds
+caught O refused: two lines allowed [agent_retain_check.py]: test_asked_twice
+caught O refused: found unchecked [agent_retain_check.py]: test_found_another_commit
+caught O stopped: once or more [agent_retain_check.py]: test_said_twice_by_run2
+MISSED O stopped: held text any refusal [agent_retain_check.py]
+caught O stopped: run2 text unchecked [agent_retain_check.py]: test_said_without_the_daemons_text
+caught O stopped: held not judged [agent_retain_check.py]: test_not_said_by_the_next_process
+MISSED O stopped: retired not looked for [agent_retain_check.py]
+MISSED O stopped: abandoned/unsettled not looked for [agent_retain_check.py]
+caught O stopped: run after unchecked [agent_retain_check.py]: test_said_after_the_forget
+MISSED O kept: commit unchecked [agent_retain_check.py]
+caught O kept: retire unchecked [agent_retain_check.py]: test_marked_otherwise
+caught O kept: count unchecked [agent_retain_check.py]: test_a_member_destroyed_while_stopped
+MISSED O kept: pool@t1 unchecked [agent_retain_check.py]
+caught O kept: dump status unread [agent_retain_check.py]: test_the_stopped_dump_failed
+MISSED O held: rc 1 too [agent_retain_check.py]
+caught O held: output unchecked [agent_retain_check.py]: test_held_and_printed
+caught O refused: absent not judged [agent_retain_check.py]: test_an_absent_name_forgotten
+caught O refused: kept not judged [agent_retain_check.py]: test_a_kept_name_forgotten
+MISSED O refused: output unchecked [agent_retain_check.py]
+MISSED O refused: any non-zero [agent_retain_check.py]
+caught O refused: kept after unchecked [agent_retain_check.py]: test_a_kept_name_dropped
+caught O refused: premise always [agent_retain_check.py]: test_no_kept_name
+caught O forgotten: after dump status unread [agent_retain_check.py]: test_the_forgotten_dump_failed
+caught O forgotten: commit found instead [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+caught O control: on the record after [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+caught O ref: row unchecked [agent_retain_check.py]: test_the_row_deleted
+caught O ref: ref unchecked [agent_retain_check.py]: test_the_ref_moved_back
+MISSED O ref: absent row ok [agent_retain_check.py]
+caught O run after: one round enough [agent_retain_check.py]: test_one_round_after
+caught O run after: failed rounds ok [agent_retain_check.py]: test_a_round_failed_after
+caught O run after: stdout unchecked [agent_retain_check.py]: test_said_after_the_forget
+caught O run after: stderr unchecked [agent_retain_check.py]: test_reported_after_the_forget
+caught O run after: stderr substring [agent_retain_check.py]: test_another_name_reported_after_the_forget
+caught O run after: record unchecked [agent_retain_check.py]: test_in_the_record_after_the_case
+caught O: runs held not read [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+caught O: not judged [agent_retain_check.py]: test_another_name_reported_after_the_forget | test_a_kept_name_dropped | test_a_kept_name_forgotten
+caught read_moved: four fields [agent_retain_check.py]: test_moved_line
+caught read_moved: any verb [agent_retain_check.py]: test_moved_line
+caught Z lower: off by one [agent_retain_check.py]: test_rounds_that_ask_nothing
+caught Z lower: none [agent_retain_check.py]: test_rounds_that_ask_nothing | test_rounds_that_ask_nothing
+caught Z lower: failed rounds counted [agent_retain_check.py]: test_a_failed_round_needs_nothing
+caught Z lower: every round counted [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+caught Z lower: round at the term counted [agent_retain_check.py]: test_given_up_in_round_one | test_given_up_not_the_one_round_one_began | test_no_name_before_the_kill
+caught Z lower: rounds.tsv numbering unchecked [agent_retain_check.py]: test_rounds_or_term_not_read
+MISSED Z upper: rounds before term [agent_retain_check.py]
+caught Z TG2: no-answer not ending [agent_retain_check.py]: test_no_answer_ends_a_round_too
+caught Z TG2: check removed [agent_retain_check.py]: test_an_answer_that_ends_nothing
+caught Z TG2: retired/gone into the premise [agent_retain_check.py]: test_a_retire_landed_while_down
