@@ -473,10 +473,9 @@ def retire_lines(instances):
 
 def judge_retire_lines(seen, want, ends):
     """-> what differs between the retire lines seen and WANT, both per
-    instance: T and the answer, in order; and, where the lines name
-    commits (M2.7b-2), exactly `commit=` the commit asked and, only
-    after `refused other`, `found=` the commit snap/T named. Every line
-    must name them: a line with no `commit=` is wrong."""
+    instance: T and the answer, in order; and exactly `commit=` the
+    commit asked and, only after `refused other`, `found=` the commit
+    snap/T named (M2.7b-2). A line with no `commit=` is wrong."""
     if len(seen) != len(want):
         return [f'{len(seen)} instances in the request log, not {len(want)}']
     bad = [f'instance {k + 1}: {", ".join(f"{t} {a}" for t, a, _ in s) or "none"}, not '

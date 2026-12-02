@@ -21,6 +21,7 @@ KILLED = 'skyzfs-agent: test hook --kill-at: killed at {} {} ({})'
 CUT = 'killed here'
 # In a case's 'retires': a mark of the rig at that point of the log.
 MARK = 'mark'
+OTHER_AGAIN = 'retire refused other: snap/o1 names another commit than this publish\'s; the local snapshot is kept'
 STUCK_SAID = ('skyzfs-agent: report s1 not-retired: tried again at the next round: zfs destroy skzcut/c1@s1: '
               'cannot destroy snapshot skzcut/c1@s1: dataset is busy')
 
@@ -122,15 +123,18 @@ def model():
         'kept': bs[11:], 'retired': bs[:11], 'retires': [(t, 'retired') for t in bs[:11]],
     }
     # Z: four names at --keep 60; the store down for run2's three rounds,
-    # each asking w1 once, refused store; then run retires w1 to w4.
+    # each asking w1 once, refused store, and a fourth round whose line
+    # came after the SIGTERM (as on the kernel: it asked nothing); then
+    # run retires w1 to w4.
     m['Z'] = {
         'runs': {'publish': [[('snap', 'w1')], [('snap', 'w2')], [('snap', 'w3')], [('snap', 'w4')]],
-                 'run2': [[], [], []],
+                 'run2': [[], [], [], []],
                  'run': [[('retired', 'w1'), ('retired', 'w2'), ('retired', 'w3')], [('snap', 'w5')],
                          [('retired', 'w4'), ('snap', 'w6')]]},
         'kept': ['w5', 'w6'], 'retired': ['w1', 'w2', 'w3', 'w4'],
         'retires': [(MARK, 'freeze-Z')] + [('w1', 'refused store')] * 3 + [(MARK, 'thaw-Z')]
         + [(t, 'retired') for t in ('w1', 'w2', 'w3', 'w4')],
+        'files': {'run2.rounds.tsv': '1\t100.5\n2\t110.7\n3\t125.0\n4\t125.3\n', 'run2.term-at': '125.1\n'},
     }
     m['A-old'] = {
         'runs': {'publish': [[('begun', 'a1')], [('abandoned', 'a1', 'too-old'), ('snap', 'a2')],
@@ -161,6 +165,33 @@ def model():
     a['files']['trace.tsv'] = trace_text([('take', 'after', 'm1'), ('taken', 'before', 'm1'), ('taken', 'after', 'm1')]
                                          + [('look-given-up', s, 'm1') for s in ('before', 'after')]
                                          + [('destroy-member', s, 'm1') for _ in range(4) for s in ('before', 'after')])
+    # O: o1 and o2 published; node B moved snap/o1 to o2's commit; run2
+    # asks o1's retire once (refused other) and stops it; held says it
+    # again from its record; the person destroys o1's @t and forgets it;
+    # run goes on.
+    c1, c2 = commit_of('o1'), commit_of('o2')
+    moved_row = f'ref\t{c2}\t7\nsnaprow\tpublished\t3\t40\t{c1}\to1\t10\t{"0" * 64}\n'
+
+    def dump(names, other=('o1',)):
+        return 'volume ab\nenrolled skzcut pool_guid=1 leaf_guid=2\n' + ''.join(
+            f'published {t} commit={commit_of(t)} group=9 members=4 at_ms=3 retire='
+            + ('other' if t in other else '-') + '\n' for t in names)
+    m['O'] = {
+        'runs': {'publish': [[('snap', 'o1')], [('snap', 'o2')]],
+                 'run2': [[('stopped', 'o1', f'retire refused other: snap/o1 names commit {c2}, not {c1}'),
+                           ('snap', 'o3')], [('retired', 'o2'), ('snap', 'o4')], [('retired', 'o3'), ('snap', 'o5')]],
+                 'held': [[('stopped', 'o1', OTHER_AGAIN), ('retired', 'o4'), ('snap', 'o6')],
+                          [('retired', 'o5'), ('snap', 'o7')]],
+                 'run': [[('retired', 'o6'), ('snap', 'o8')], [('retired', 'o7'), ('snap', 'o9')]]},
+        'kept': ['o8', 'o9'], 'retired': [f'o{i}' for i in range(2, 8)],
+        'retires': [('o1', 'refused other', c1, c2)] + [(f'o{i}', 'retired') for i in range(2, 8)],
+        'files': {'moved.txt': f'snap\tmoved\to1\t{c1}\t{c2}\n', 'row-moved.txt': moved_row, 'row-o1.txt': moved_row,
+                  'forget-held.out': '', 'forget-held.rc': '8\n', 'stopped-dump.txt': dump(['o1', 'o6', 'o7']),
+                  'stopped-dump.rc': '0\n', 'person-snaps.txt': snaps_text(['o1', 'o6', 'o7']), 'kept-name.txt': 'o7\n',
+                  'forget-absent.out': '', 'forget-absent.rc': '1\n', 'forget-kept.out': '', 'forget-kept.rc': '1\n',
+                  'forget.out': f'forgotten o1 (stopped other; commit={c1}; {rc.FORGOTTEN_BY_A_PERSON})\n',
+                  'forget.rc': '0\n', 'forgotten-dump.txt': dump(['o6', 'o7']), 'forgotten-dump.rc': '0\n'},
+    }
     for c in m.values():
         c.setdefault('files', {})
         c.setdefault('err', {})
@@ -219,7 +250,8 @@ def write(d, m, log_extra=(), watch='1\tok head 3\n'):
                 continue
             if a in rc.ANSWER_KEY:
                 counts[rc.ANSWER_KEY[a]] += 1
-            log.append(f'{ns}\t{PID}\tpublish\t-\tretire\t-\t-\t{t} {a} commit={r[2] if len(r) > 2 else commit_of(t)}')
+            log.append(f'{ns}\t{PID}\tpublish\t-\tretire\t-\t-\t{t} {a} commit={r[2] if len(r) > 2 else commit_of(t)}'
+                       + (f' found={r[3]}' if len(r) > 3 else ''))
         base = {'publish_retired': 7, 'publish_retire_gone': 2, 'publish_retire_other': 0}
         files.setdefault('status-before.txt', 'version 20\n' + ''.join(f'{k} {v}\n' for k, v in base.items()))
         files.setdefault('status-after.txt', 'version 20\n' + ''.join(
@@ -270,13 +302,17 @@ class Whole(unittest.TestCase):
                     'pin_A-old_left', 'pin_A-old_retired', 'pin_A-nothing_left', 'pin_A-nothing_dropped',
                     'pin_A-members_left', 'pin_A-members_retired', 'pin_A-members_kept_young',
                     'pin_A-members_looked_first', 'pin_Z_one_a_round', 'pin_Z_none_while_down', 'pin_Z_retired_after',
-                    'obs_Z_down', 'pin_watcher_reads'):
+                    'obs_Z_down', 'pin_watcher_reads', 'premise_O_names', 'premise_O_moved', 'pin_O_refused_other',
+                    'pin_O_stopped', 'pin_O_kept_while_stopped', 'pin_O_forget_held', 'premise_O_kept',
+                    'pin_O_forget_refused', 'pin_O_forgotten', 'pin_O_ref_untouched', 'pin_O_run_after',
+                    'ctl_O_unforgotten'):
             self.assertIn(key, v)
         for cid in rc.CASES:
             for p in ('record_reads', 'retired_gone', 'kept', 'holds', 'status'):
                 self.assertEqual(v[f'pin_{cid}_{p}'], 'ok', (cid, p))
         self.assertEqual(v['ctl_K_keep_3'], 'CAUGHT')
         self.assertEqual(v['ctl_K_left'], 'CAUGHT')
+        self.assertEqual(v['ctl_O_unforgotten'], 'CAUGHT')
 
     def test_agent_check_hands_it_on(self):
         m = model()
@@ -668,6 +704,13 @@ class Stuck(unittest.TestCase):
             m['S']['files']['released.rounds'] = '2\n'
         fails(self, ch, 'premise_S_held', 'ERROR', 2)
 
+    def test_released_not_read(self):
+        # #185's nit: no pin_S_rounds_held line ("rounds 2 to 0") then.
+        def ch(m):
+            m['S']['files']['released.rounds'] = '\n'
+        st, v, d = run(ch)
+        self.assertEqual((st, v['premise_S_held'], v.get('pin_S_rounds_held')), (2, 'ERROR', None))
+
     def test_rounds_failed_while_held(self):
         # #183's F1a: a stuck name that holds up the rounds (a destroy
         # refused taken as an error: the round fails and does not
@@ -913,6 +956,15 @@ class Young(unittest.TestCase):
         self.assertIn('skyzfs-agent record ended 6 after that run', d['pin_A-members_kept_young'])
         self.assertNotIn('no longer has', d['pin_A-members_kept_young'])
 
+    def test_the_young_dump_failed_unread(self):
+        # #185's nit: the status is read first, so a failed dump with a
+        # line the rig cannot read is still the verdict.
+        def ch(m):
+            m['A-members']['files']['young-dump.rc'] = '6\n'
+            m['A-members']['files']['young-dump.txt'] = 'abandoned m1 half\n'
+        _, d = fails(self, ch, 'pin_A-members_kept_young')
+        self.assertIn('skyzfs-agent record ended 6 after that run', d['pin_A-members_kept_young'])
+
 
 class StoreDown(unittest.TestCase):
     @staticmethod
@@ -927,10 +979,10 @@ class StoreDown(unittest.TestCase):
         # the round went on to the next name.
         v, d = fails(self, self.down([(t, 'refused store') for _ in range(3) for t in ('w1', 'w2', 'w3')]),
                      'pin_Z_one_a_round')
-        self.assertIn('9 retires asked while the store was down, over 3 rounds of run2', d['pin_Z_one_a_round'])
+        self.assertIn('9 retires asked while the store was down, over 4 rounds of run2', d['pin_Z_one_a_round'])
 
     def test_one_round_asks_two(self):
-        fails(self, self.down([('w1', 'refused store'), ('w2', 'refused store')] + [('w1', 'refused store')] * 2),
+        fails(self, self.down([('w1', 'refused store'), ('w2', 'refused store')] + [('w1', 'refused store')] * 3),
               'pin_Z_one_a_round')
 
     def test_refused_stopped(self):
@@ -939,8 +991,47 @@ class StoreDown(unittest.TestCase):
         self.assertIn('refused stopped 3', d['obs_Z_down'])
 
     def test_rounds_that_ask_nothing(self):
-        st, v, d = run(self.down([('w1', 'refused store')]))
+        # TG1 of #185's review: a refusal kept past its round (the reset
+        # of `refusing` removed) asks once over the whole outage.
+        for n in (1, 2):
+            with self.subTest(n=n):
+                _, d = fails(self, self.down([('w1', 'refused store')] * n), 'pin_Z_one_a_round')
+                self.assertIn(f'{n} retires asked while the store was down, over 3 ok rounds of run2 before the '
+                              'SIGTERM', d['pin_Z_one_a_round'])
+
+    def test_rounds_after_the_term_need_nothing(self):
+        # Round 3's line came after the SIGTERM too: two ok rounds before it.
+        def ch(m):
+            self.down([('w1', 'refused store')] * 2)(m)
+            m['Z']['files']['run2.term-at'] = '124.9\n'
+        st, v, d = run(ch)
         self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+
+    def test_a_failed_round_needs_nothing(self):
+        def ch(m):
+            self.down([('w1', 'refused store')] * 2)(m)
+            m['Z']['runs']['run2'][1] = [('failed',)]
+        st, v, d = run(ch)
+        self.assertEqual((st, v['pin_Z_one_a_round']), (0, 'ok'), d['pin_Z_one_a_round'])
+
+    def test_no_answer_ends_a_round_too(self):
+        st, v, d = run(self.down([('w1', 'refused store'), ('w1', 'refused no-answer'), ('w1', 'refused store')]))
+        self.assertEqual((st, v['premise_Z_down'], v['pin_Z_one_a_round']), (0, 'ok', 'ok'), d['premise_Z_down'])
+
+    def test_an_answer_that_ends_nothing(self):
+        # TG2: after `refused ended` a correct agent asks the next name.
+        _, d = fails(self, self.down([('w1', 'refused store'), ('w1', 'refused ended'), ('w2', 'refused ended')]),
+                     'premise_Z_down', 'ERROR', 2)
+        self.assertIn("answered refused ended, which do not end a round's retires", d['premise_Z_down'])
+
+    def test_rounds_or_term_not_read(self):
+        for name, text in (('run2.rounds.tsv', '1\t100.5\n3\t110.7\n'), ('run2.term-at', 'x\n'),
+                           ('run2.rounds.tsv', None), ('run2.term-at', None)):
+            with self.subTest(name=name, text=text):
+                def ch(m):
+                    m['Z']['files'][name] = text
+                st, v, d = run(ch)
+                self.assertEqual(st, 2)
 
     def test_lines_after_the_thaw_are_not_counted(self):
         def ch(m):
@@ -1239,6 +1330,190 @@ class Course(unittest.TestCase):
         self.assertEqual(st, 2)
 
 
+def set_file(cid, name, text):
+    def change(m):
+        m[cid]['files'][name] = text
+    return change
+
+
+class Forget(unittest.TestCase):
+    """O: a name stopped other, and a person's forget (#184)."""
+
+    def test_one_name_published_first(self):
+        def change(m):
+            m['O']['runs']['publish'] = [[('snap', 'o1')]]
+        fails(self, change, 'premise_O_names', 'ERROR', 2)
+
+    def test_moved_elsewhere(self):
+        fails(self, set_file('O', 'moved.txt', f'snap\tmoved\to1\t{commit_of("o1")}\t{commit_of("o9")}\n'),
+              'premise_O_moved', 'ERROR', 2)
+
+    def test_moved_line_unread(self):
+        fails(self, set_file('O', 'moved.txt', 'snap\traced\n'), 'premise_O_files', 'ERROR', 2)
+
+    def test_the_move_not_seen_by_node_b(self):
+        fails(self, set_file('O', 'row-moved.txt', 'ref\tnone\nsnaprow\tnone\n'), 'premise_O_moved', 'ERROR', 2)
+
+    def test_asked_twice(self):
+        def change(m):
+            m['O']['retires'].insert(1, ('o1', 'refused other', commit_of('o1'), commit_of('o2')))
+        v, _ = fails(self, change, 'pin_O_refused_other')
+        self.assertEqual(v['pin_O_status'], 'ok')
+
+    def test_retired_instead(self):
+        def change(m):
+            m['O']['retires'][0] = ('o1', 'retired')
+        fails(self, change, 'pin_O_refused_other')
+
+    def test_found_another_commit(self):
+        def change(m):
+            m['O']['retires'][0] = ('o1', 'refused other', commit_of('o1'), commit_of('o3'))
+        fails(self, change, 'pin_O_refused_other')
+
+    def test_not_said_by_run2(self):
+        def change(m):
+            m['O']['runs']['run2'][0] = [('snap', 'o3')]
+        fails(self, change, 'pin_O_stopped')
+
+    def test_said_twice_by_run2(self):
+        def change(m):
+            m['O']['runs']['run2'][1].insert(0, m['O']['runs']['run2'][0][0])
+        fails(self, change, 'pin_O_stopped')
+
+    def test_said_without_the_daemons_text(self):
+        def change(m):
+            m['O']['runs']['run2'][0][0] = ('stopped', 'o1', 'something else')
+        fails(self, change, 'pin_O_stopped')
+
+    def test_not_said_by_the_next_process(self):
+        def change(m):
+            del m['O']['runs']['held'][0][0]
+        fails(self, change, 'pin_O_stopped')
+
+    def test_said_after_the_forget(self):
+        def change(m):
+            m['O']['runs']['run'][0].insert(0, ('stopped', 'o1', OTHER_AGAIN))
+        v, _ = fails(self, change, 'pin_O_stopped')
+        self.assertEqual(v['pin_O_run_after'], 'FAILED')
+
+    def test_said_forgotten_by_a_run(self):
+        def change(m):
+            m['O']['runs']['held'][1].insert(0, ('forgotten', 'o1', '(x)'))
+        fails(self, change, 'pin_O_stopped')
+
+    def test_marked_otherwise(self):
+        fails(self, set_file('O', 'stopped-dump.txt', 'volume ab\n' + ''.join(
+            f'published {t} commit={commit_of(t)} group=9 members=4 at_ms=3 retire=ref\n' for t in ('o1', 'o6', 'o7'))),
+            'pin_O_kept_while_stopped')
+
+    def test_a_member_destroyed_while_stopped(self):
+        fails(self, set_file('O', 'person-snaps.txt', snaps_text(['o1', 'o6', 'o7'], less=(f'{POOL}/c2@o1',))),
+              'pin_O_kept_while_stopped')
+
+    def test_not_in_the_record_while_stopped(self):
+        fails(self, set_file('O', 'stopped-dump.txt', 'volume ab\n'), 'pin_O_kept_while_stopped')
+
+    def test_the_stopped_dump_failed(self):
+        _, d = fails(self, set_file('O', 'stopped-dump.rc', '6\n'), 'pin_O_kept_while_stopped')
+        self.assertIn('skyzfs-agent record ended 6 after the held run', d['pin_O_kept_while_stopped'])
+
+    def test_forgotten_while_held(self):
+        v, _ = fails(self, set_file('O', 'forget-held.rc', '0\n'), 'pin_O_forget_held')
+        self.assertEqual(v['pin_O_forgotten'], 'ok')
+
+    def test_held_and_printed(self):
+        fails(self, set_file('O', 'forget-held.out', 'forgotten o1 (x)\n'), 'pin_O_forget_held')
+
+    def test_an_absent_name_forgotten(self):
+        fails(self, set_file('O', 'forget-absent.rc', '0\n'), 'pin_O_forget_refused')
+
+    def test_a_kept_name_forgotten(self):
+        fails(self, set_file('O', 'forget-kept.rc', '0\n'), 'pin_O_forget_refused')
+
+    def test_a_kept_name_dropped(self):
+        def change(m):
+            m['O']['files']['forgotten-dump.txt'] = m['O']['files']['forgotten-dump.txt'].replace(
+                'published o7 ', 'published o7x ')
+        v, _ = fails(self, change, 'pin_O_forget_refused')
+        self.assertEqual(v['pin_O_forgotten'], 'FAILED')
+
+    def test_no_kept_name(self):
+        fails(self, set_file('O', 'kept-name.txt', '-\n'), 'premise_O_kept', 'ERROR', 2)
+
+    def test_forget_failed(self):
+        fails(self, set_file('O', 'forget.rc', '1\n'), 'pin_O_forgotten')
+
+    def test_forget_said_another_commit(self):
+        fails(self, set_file('O', 'forget.out', f'forgotten o1 (stopped other; commit={commit_of("o2")}; '
+                                                f'{rc.FORGOTTEN_BY_A_PERSON})\n'), 'pin_O_forgotten')
+
+    def test_still_in_the_record(self):
+        def change(m):
+            m['O']['files']['forgotten-dump.txt'] = m['O']['files']['stopped-dump.txt']
+        fails(self, change, 'pin_O_forgotten')
+
+    def test_the_forgotten_dump_failed(self):
+        _, d = fails(self, set_file('O', 'forgotten-dump.rc', '6\n'), 'pin_O_forgotten')
+        self.assertIn('skyzfs-agent record ended after the forget', d['pin_O_forgotten'])
+
+    def test_the_ref_deleted(self):
+        fails(self, set_file('O', 'row-o1.txt', 'ref\tnone\nsnaprow\tnone\n'), 'pin_O_ref_untouched')
+
+    def test_the_ref_moved_back(self):
+        fails(self, set_file('O', 'row-o1.txt', f'ref\t{commit_of("o1")}\t8\nsnaprow\tpublished\t3\t40\t'
+                                               f'{commit_of("o1")}\to1\t10\t{"0" * 64}\n'), 'pin_O_ref_untouched')
+
+    def test_the_row_deleted(self):
+        fails(self, set_file('O', 'row-o1.txt', f'ref\t{commit_of("o2")}\t7\nsnaprow\tnone\n'),
+              'pin_O_ref_untouched')
+
+    def test_a_round_failed_after(self):
+        def change(m):
+            m['O']['runs']['run'][1].append(('failed',))
+        fails(self, change, 'pin_O_run_after')
+
+    def test_one_round_after(self):
+        def change(m):
+            m['O']['runs']['run'] = [[('retired', 'o6'), ('retired', 'o7'), ('snap', 'o8'), ('snap', 'o9')]]
+        fails(self, change, 'pin_O_run_after')
+
+    def test_reported_after_the_forget(self):
+        def change(m):
+            m['O']['err']['run'] = 'skyzfs-agent: report o1 not-retired: tried again at the next round: x\n'
+        fails(self, change, 'pin_O_run_after')
+
+    def test_another_name_reported_after_the_forget(self):
+        def change(m):
+            m['O']['err']['run'] = 'skyzfs-agent: report o10 not-retired: x o1x\n'
+        st, v, d = run(change)
+        self.assertEqual(v['pin_O_run_after'], 'ok', d['pin_O_run_after'])
+
+    def test_in_the_record_after_the_case(self):
+        def change(m):
+            m['O']['files']['record-after.txt'] = ('volume ab\n' + ''.join(
+                f'published {t} commit={commit_of(t)} group=9 members=4 at_ms=3 retire=-\n' for t in ('o8', 'o9'))
+                + 'abandoned o1 why=person at_ms=1 left=nothing\n')
+        fails(self, change, 'pin_O_run_after')
+
+    def test_the_forgotten_judge(self):
+        before = rc.read_dump(model()['O']['files']['stopped-dump.txt'])
+        after = rc.read_dump(model()['O']['files']['forgotten-dump.txt'])
+        line = f'forgotten o1 (stopped other; commit=ab; {rc.FORGOTTEN_BY_A_PERSON})\n'
+        self.assertEqual(rc.judge_forgotten('o1', 'ab', '0', line, before, after), [])
+        self.assertEqual(len(rc.judge_forgotten('o1', 'ab', '0', line + 'x\n', before, after)), 1)
+        self.assertEqual(len(rc.judge_forgotten('o1', 'ab', '8', line, before, after)), 1)
+        self.assertEqual(len(rc.judge_forgotten('o1', 'ab', '0', line, before, before)), 1)
+        less = rc.read_dump(model()['O']['files']['forgotten-dump.txt'].replace('published o6 ', 'stuck o6 '))
+        self.assertIn('lost o6', ' '.join(rc.judge_forgotten('o1', 'ab', '0', line, before, less)))
+
+    def test_moved_line(self):
+        self.assertEqual(rc.read_moved('snap\tmoved\tt\tab\tcd\n'), ('t', 'ab', 'cd'))
+        for bad in ('snap\tnone\tsnap/t\n', 'snap\tmoved\tt\tab\n', '', 'snap\traced\tt\tab\tcd\n',
+                    'row\tmoved\tt\tab\tcd\n'):
+            with self.assertRaises(RigError):
+                rc.read_moved(bad)
+
+
 class Reading(unittest.TestCase):
     def test_lines_belong_to_the_round_after_them(self):
         lines = rc.read_out('snap/t1 ab\nround 1 ok took_ms=5 late_ms=0 skipped=0\nretired t0\nsnap/t2 cd\n'
@@ -1281,7 +1556,7 @@ class Reading(unittest.TestCase):
     def test_the_tables(self):
         self.assertEqual(rc.STEPS_MAX, 8)
         self.assertEqual(rc.CASES, ('K', 'S', 'X-retire', 'X-retain', 'X-destroy', 'B', 'Z', 'A-old', 'A-nothing',
-                                    'A-members'))
+                                    'A-members', 'O'))
         self.assertEqual(rc.REFUSING, ('refused stopped', 'refused store'))
         self.assertEqual(rc.X_WANT, {'X-retire': (['retired', 'gone'], 0, 1), 'X-retain': (['retired'], 1, 1),
                                      'X-destroy': (['retired'], 0, 1)})

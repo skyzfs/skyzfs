@@ -14,6 +14,7 @@
 //! skyzfs-nodeb move-head --endpoint URL --bucket B --volume NAME --at OFFSET --group G|none [--row ROW] [--expect-row ROW]
 //! skyzfs-nodeb set-row --endpoint URL --bucket B --volume NAME --row ROW [--expect-row ROW]
 //! skyzfs-nodeb snap-row --endpoint URL --bucket B --volume NAME --snapshot T [--out FILE]
+//! skyzfs-nodeb move-snap --endpoint URL --bucket B --volume NAME --snapshot T --to REF
 //! ```
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
@@ -84,6 +85,16 @@
 //!     from before F1);
 //!   - `none`: no row; `hex:BYTES`: BYTES as they are (a row the
 //!     uploader cannot read).
+//! - `move-snap` (M2.T5, the agent's `forget`): points the ref `snap/T`
+//!   at the commit the ref REF names (`snap/T2`, `head`), in one
+//!   compare-and-swap on the value it read, and prints `snap moved T
+//!   FROM TO`. Nothing else changes: the snapshot's row
+//!   `skyzfs/snap/T` still names FROM. A daemon asked to retire T on
+//!   FROM then finds that `snap/T` names another commit (`refused
+//!   other`), as when another writer has published T again. Where
+//!   `snap/T` or REF is not there, it prints `snap none NAME` and ends
+//!   with 3; where `snap/T` changed after the read, `snap raced` and 6;
+//!   where REF names FROM already, it is a usage error.
 //!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
@@ -96,7 +107,8 @@
 //! moved`, and ends with 6. The caller reads again and acts on what it
 //! finds (the review of #119, G2).
 //!
-//! Exit 0: done. Exit 6: `--expect-row` did not hold. Exit 3: `get` found no such ref. Exit 4: `get` found
+//! Exit 0: done. Exit 6: `--expect-row` did not hold, or `snap/T`
+//! moved under `move-snap`. Exit 3: `get` or `move-snap` found no such ref. Exit 4: `get` found
 //! the ref and the bucket does not hold its content: an object it needs
 //! is not there, does not decode, or is corrupt. For the rig that is a
 //! verdict against what put the volume there, not its own error. Exit
@@ -136,6 +148,7 @@ struct Args {
     group: String,
     row: String,
     expect_row: Option<String>,
+    to: String,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -162,6 +175,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--group" => a.group = v,
             "--row" => a.row = v,
             "--expect-row" => a.expect_row = Some(v),
+            "--to" => a.to = v,
             _ => return Err(format!("unknown option {k}")),
         }
     }
@@ -183,6 +197,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         "move-head" => &[("--at", &a.at), ("--group", &a.group)],
         "set-row" => &[("--row", &a.row)],
         "snap-row" => &[("--snapshot", &a.snapshot)],
+        "move-snap" => &[("--snapshot", &a.snapshot), ("--to", &a.to)],
         c => return Err(format!("unknown command {c}")),
     };
     for (name, v) in need {
@@ -933,6 +948,76 @@ async fn set_row_on<S: ObjectStore + Clone + 'static>(
     }
 }
 
+/// What `move-snap` did.
+#[derive(Debug, PartialEq, Eq)]
+enum SnapMove {
+    /// `snap/T` moved from the first commit to the second.
+    Moved([u8; 32], [u8; 32]),
+    /// No such ref: `snap/T`, or the one named to move it to.
+    Absent(String),
+    /// `snap/T` changed between node B's read and its write.
+    Raced,
+}
+
+async fn move_snap(a: &Args) -> Result<u8, String> {
+    let (_, refs) = open(a).await?;
+    Ok(
+        match move_snap_on(&refs, volume_id(&a.volume), &a.snapshot, &a.to).await? {
+            SnapMove::Moved(from, to) => {
+                println!("snap\tmoved\t{}\t{}\t{}", a.snapshot, hex(&from), hex(&to));
+                0
+            }
+            SnapMove::Absent(name) => {
+                println!("snap\tnone\t{name}");
+                3
+            }
+            SnapMove::Raced => {
+                println!("snap\traced");
+                6
+            }
+        },
+    )
+}
+
+/// move-snap on a volume's refs: `snap/<snapshot>` to the commit that
+/// the ref `to` names, guarded by the value read. An error where `to`
+/// names the commit `snap/<snapshot>` names already: nothing would move.
+async fn move_snap_on<S: ObjectStore + Clone + 'static>(
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+    snapshot: &str,
+    to: &str,
+) -> Result<SnapMove, String> {
+    let name = format!("snap/{snapshot}");
+    let get = |n: String| async move {
+        refs.get(vol, &n)
+            .await
+            .map_err(|e| format!("refs {n}: {e}"))
+    };
+    let Some(now) = get(name.clone()).await? else {
+        return Ok(SnapMove::Absent(name));
+    };
+    let Some(target) = get(to.to_string()).await? else {
+        return Ok(SnapMove::Absent(to.to_string()));
+    };
+    if target.commit == now.commit {
+        return Err(format!("{to} names the commit {name} names already"));
+    }
+    let ops = vec![RefOp::CasRef {
+        name,
+        expected: Some(now),
+        new_commit: Some(target.commit),
+    }];
+    match refs
+        .transact(vol, ops)
+        .await
+        .map_err(|e| format!("move {snapshot}: {e}"))?
+    {
+        TxnOutcome::Committed => Ok(SnapMove::Moved(now.commit, target.commit)),
+        TxnOutcome::Conflict { .. } => Ok(SnapMove::Raced),
+    }
+}
+
 /// What `get` found.
 #[derive(Debug, PartialEq, Eq)]
 enum Got {
@@ -1042,7 +1127,7 @@ async fn main() -> ExitCode {
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap (see the source's header)");
             return ExitCode::from(2);
         }
     };
@@ -1056,6 +1141,7 @@ async fn main() -> ExitCode {
         "move-head" => move_head(&a).await,
         "set-row" => set_row(&a).await,
         "snap-row" => snap_row(&a).await.map(|()| 0),
+        "move-snap" => move_snap(&a).await,
         _ => get(&a).await,
     };
     match r {
@@ -1722,6 +1808,177 @@ mod tests {
         ) -> skynbd_store::Result<String> {
             self.inner.put_if(key, data, pre).await
         }
+    }
+
+    /// The commit a ref names, where it is there.
+    async fn named<S: ObjectStore + Clone + 'static>(
+        refs: &ObjectRefStore<S>,
+        vol: VolumeId,
+        name: &str,
+    ) -> Option<[u8; 32]> {
+        refs.get(vol, name).await.expect("get").map(|v| v.commit)
+    }
+
+    /// A new head, made as `move-head` makes it, so that `head` names
+    /// another commit than `snap/t`.
+    async fn new_head(store: &skynbd_store::MemoryStore, vol: VolumeId, group: u64) -> [u8; 32] {
+        let refs = Arc::new(ObjectRefStore::new(store.clone()));
+        move_head_on(store.clone(), refs, vol, 0, Some(group), None, None)
+            .await
+            .expect("move-head")
+            .expect("its head")
+    }
+
+    #[tokio::test]
+    async fn move_snap_points_snap_t_at_another_ref_and_nothing_else() {
+        let (store, refs, vol, _) = put_small("move-snap").await;
+        let t = named(&refs, vol, "snap/t").await.expect("snap/t");
+        let head = new_head(&store, vol, 900).await;
+        assert_ne!(head, t);
+        let row = refs.meta_get(vol, "skyzfs/snap/t").await.expect("meta_get");
+        let before = refs.list(vol).await.expect("list");
+        let refs = ObjectRefStore::new(store.clone());
+        assert_eq!(
+            move_snap_on(&refs, vol, "t", "head").await,
+            Ok(SnapMove::Moved(t, head))
+        );
+        let fresh = ObjectRefStore::new(store.clone());
+        assert_eq!(named(&fresh, vol, "snap/t").await, Some(head));
+        // Every other ref, and the snapshot's row, as they were.
+        let after = fresh.list(vol).await.expect("list");
+        let others = |l: &[(String, skynbd_refs::RefValue)]| {
+            l.iter()
+                .filter(|(n, _)| n != "snap/t")
+                .map(|(n, v)| (n.clone(), v.commit))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(others(&after), others(&before));
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            fresh
+                .meta_get(vol, "skyzfs/snap/t")
+                .await
+                .expect("meta_get"),
+            row
+        );
+        // Moved again to where it is: nothing would move.
+        assert!(move_snap_on(&fresh, vol, "t", "head").await.is_err());
+        assert_eq!(named(&fresh, vol, "snap/t").await, Some(head));
+    }
+
+    #[tokio::test]
+    async fn move_snap_names_the_ref_that_is_not_there() {
+        let (store, refs, vol, _) = put_small("move-snap-none").await;
+        let t = named(&refs, vol, "snap/t").await.expect("snap/t");
+        new_head(&store, vol, 901).await;
+        let refs = ObjectRefStore::new(store.clone());
+        assert_eq!(
+            move_snap_on(&refs, vol, "u", "head").await,
+            Ok(SnapMove::Absent("snap/u".into()))
+        );
+        assert_eq!(
+            move_snap_on(&refs, vol, "t", "snap/u").await,
+            Ok(SnapMove::Absent("snap/u".into()))
+        );
+        assert_eq!(named(&refs, vol, "snap/t").await, Some(t));
+        assert_eq!(named(&refs, vol, "snap/u").await, None);
+    }
+
+    /// A store that, at the first conditional PUT of the refs object,
+    /// moves `snap/t` to `snap/u` through another node B first: the write
+    /// that follows was guarded by the value read before.
+    #[derive(Clone)]
+    struct MovesSnap {
+        inner: skynbd_store::MemoryStore,
+        vol: VolumeId,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for MovesSnap {
+        async fn put(&self, key: &str, data: bytes::Bytes) -> skynbd_store::Result<()> {
+            self.inner.put(key, data).await
+        }
+        async fn get(
+            &self,
+            key: &str,
+            range: Option<std::ops::Range<u64>>,
+        ) -> skynbd_store::Result<bytes::Bytes> {
+            self.inner.get(key, range).await
+        }
+        async fn exists(&self, key: &str) -> skynbd_store::Result<bool> {
+            self.inner.exists(key).await
+        }
+        async fn list(&self, prefix: &str) -> skynbd_store::Result<Vec<String>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> skynbd_store::Result<()> {
+            self.inner.delete(key).await
+        }
+        async fn list_with_mtime(
+            &self,
+            prefix: &str,
+        ) -> skynbd_store::Result<Vec<(String, Option<u64>)>> {
+            self.inner.list_with_mtime(prefix).await
+        }
+        async fn get_versioned(&self, key: &str) -> skynbd_store::Result<(bytes::Bytes, String)> {
+            self.inner.get_versioned(key).await
+        }
+        async fn put_if(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            pre: skynbd_store::Precondition,
+        ) -> skynbd_store::Result<String> {
+            if key == skynbd_refs::refs_key(self.vol)
+                && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let other = ObjectRefStore::new(self.inner.clone());
+                assert!(matches!(
+                    move_snap_on(&other, self.vol, "t", "snap/u").await,
+                    Ok(SnapMove::Moved(..))
+                ));
+            }
+            self.inner.put_if(key, data, pre).await
+        }
+    }
+
+    #[tokio::test]
+    async fn move_snap_that_lost_the_race_changes_nothing() {
+        // Three commits: snap/t's, snap/u's (a head made first) and head's.
+        let (store, refs, vol, _) = put_small("move-snap-race").await;
+        let t = named(&refs, vol, "snap/t").await.expect("snap/t");
+        let u = new_head(&store, vol, 902).await;
+        let r = ObjectRefStore::new(store.clone());
+        let made = r
+            .transact(
+                vol,
+                vec![RefOp::CasRef {
+                    name: "snap/u".into(),
+                    expected: None,
+                    new_commit: Some(u),
+                }],
+            )
+            .await
+            .expect("transact");
+        assert!(matches!(made, TxnOutcome::Committed));
+        let head = new_head(&store, vol, 903).await;
+        assert!(t != u && u != head && head != t);
+        // This node B reads snap/t on t and head; before it writes, the
+        // other moves snap/t to snap/u's commit.
+        let moves = MovesSnap {
+            inner: store.clone(),
+            vol,
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let refs = ObjectRefStore::new(moves.clone());
+        assert_eq!(
+            move_snap_on(&refs, vol, "t", "head").await,
+            Ok(SnapMove::Raced)
+        );
+        assert!(!moves.armed.load(std::sync::atomic::Ordering::SeqCst));
+        let fresh = ObjectRefStore::new(store.clone());
+        assert_eq!(named(&fresh, vol, "snap/t").await, Some(u));
     }
 
     #[tokio::test]
