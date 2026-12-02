@@ -1200,6 +1200,7 @@ mod channel {
                 expiry: None,
             }),
             manifest,
+            out: None,
         }
     }
 
@@ -1297,6 +1298,7 @@ mod channel {
             volume: volume.clone(),
             request: Request::Progress("t".into()),
             manifest: None,
+            out: None,
         };
         let output = ask(&progress, |path, request, bytes| {
             crate::control::ask(path, request, bytes, crate::control::IO_LIMIT)
@@ -1308,5 +1310,39 @@ mod channel {
             crate::control::ask(path, request, bytes, crate::control::IO_LIMIT)
         });
         assert_eq!(output.exit, Exit::Error);
+    }
+
+    /// `read` writes the bytes to `--out` and prints the answer's line; a
+    /// refusal writes no file.
+    ///
+    /// Mutants: the line printed with the bytes; the file written on a
+    /// refusal.
+    #[test]
+    fn a_read_writes_its_bytes_to_its_file() {
+        use crate::control::{Code, ReadRange};
+        let dirs = tempfile::tempdir().expect("a directory");
+        let volume = volume(&dirs);
+        let out = dirs.path().join("bytes");
+        let read = Ask {
+            volume,
+            request: Request::Read(ReadRange::new(4096, 8192).expect("a range")),
+            manifest: None,
+            out: Some(out.clone()),
+        };
+        let bytes: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let output = ask(&read, |_, request, _| {
+            assert_eq!(request, &read.request);
+            Ok(Reply::Data(bytes.clone()))
+        });
+        assert_eq!(output.exit, Exit::Done, "{}", output.err);
+        assert_eq!(output.out, "data len=8192\n");
+        assert_eq!(std::fs::read(&out).expect("the file"), bytes);
+
+        std::fs::remove_file(&out).expect("removed");
+        let output = ask(&read, |_, _, _| {
+            Ok(Reply::Refused(Code::Range, "past the end".into()))
+        });
+        assert_ne!(output.exit, Exit::Done);
+        assert!(!out.exists());
     }
 }

@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 use crate::{read_line, Reply, Request, HELLO};
 
 /// Ask the daemon behind the socket at `path`: `request`, with
-/// `manifest` after it for `publish`. The answer, or why none came.
+/// `manifest` after it for `publish`. The answer, or why none came; for
+/// `read`, the answer `data` holds its bytes, as many as asked for (any
+/// other number is `InvalidData`).
 ///
 /// `limit` is one deadline for the whole request: the connection, the
 /// write and the answer together (S4 of the review of #131). Each read
@@ -62,13 +64,22 @@ pub fn ask(path: &Path, request: &Request, manifest: &[u8], limit: Duration) -> 
             ),
         ));
     }
-    let line = read_line(&mut reader)?;
-    Reply::parse(&line).map_err(|why| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("the answer `{line}`: {why}"),
-        )
-    })
+    let reply = Reply::read(&mut reader)?;
+    // A `data` of another length than the `read` asked for is not its
+    // answer.
+    if let (Request::Read(range), Reply::Data(bytes)) = (request, &reply) {
+        if bytes.len() != range.len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the daemon answered {} bytes to a read of {}",
+                    bytes.len(),
+                    range.len
+                ),
+            ));
+        }
+    }
+    Ok(reply)
 }
 
 /// A stream whose reads and writes all end by `until`: each waits only

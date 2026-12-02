@@ -1346,6 +1346,8 @@ impl World {
             Request::Withdraw(_) => "withdraw",
             Request::Look(_) => "look",
             Request::Retire(_) => "retire",
+            Request::Read(_) => "read",
+            Request::Volume => "volume",
         });
         if *request == Request::Cuts {
             let k = self.cuts_read;
@@ -1435,6 +1437,10 @@ impl World {
                 };
                 self.daemon.ended.remove(&r.name);
                 reply
+            }
+            // The agent asks neither; the fake reads no volume.
+            Request::Read(_) | Request::Volume => {
+                Reply::Refused(Code::Malformed, "the fake daemon reads no volume".into())
             }
         })
     }

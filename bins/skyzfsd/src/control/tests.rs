@@ -256,11 +256,12 @@ fn a_request_that_cannot_be_taken_is_refused_without_asking() {
         // A client of an earlier version (each line of which reads the
         // same in this one) is refused at its greeting, before a word it
         // would not read; and so is one of a version after this one. The
-        // deploy order of version 3 rests on it: the daemon and the agent
-        // together (M2.7b-1).
+        // deploy order of versions 3 and 4 rests on it: the daemon and the
+        // agent together (M2.7b-1, M3.3).
         ("skyzfs-control 1\ncuts\n".to_string(), Code::Version),
         ("skyzfs-control 2\ncuts\n".to_string(), Code::Version),
-        ("skyzfs-control 4\ncuts\n".to_string(), Code::Version),
+        ("skyzfs-control 3\ncuts\n".to_string(), Code::Version),
+        ("skyzfs-control 5\ncuts\n".to_string(), Code::Version),
         (format!("cuts\n{HELLO}\n"), Code::Version),
         (format!("{}\ncuts\n", "h".repeat(LINE_MAX)), Code::Version),
         (format!("{HELLO}\n{long}\n"), Code::Malformed),
@@ -445,6 +446,8 @@ mod socket {
                     name.clone()
                 }
                 Request::Retire(r) => format!("retire {}", r.name),
+                Request::Read(r) => format!("read {}", r.offset),
+                Request::Volume => "volume".to_string(),
             };
             if let Ok(mut names) = asked.lock() {
                 names.push(name.clone());
@@ -803,7 +806,18 @@ mod socket {
     fn close_ends_the_thread_at_once() {
         let dir = dir();
         let path = dir.path().join(SOCKET);
-        let channel = Channel::open(&path, handler::no_upload("none".into())).expect("open");
+        let served = handler::Served {
+            volume: skyzfs_control::VolumeReply {
+                id: [0; 16],
+                size: 1 << 20,
+                block: 4096,
+                uploads: false,
+                base: None,
+            },
+            desk: skyzfs_upload::queued::Desk::new(|| {}),
+        };
+        let none = handler::no_upload("none".into(), served, Duration::from_secs(1));
+        let channel = Channel::open(&path, none).expect("open");
         let began = std::time::Instant::now();
         assert!(channel.close());
         assert!(began.elapsed() < server::CLOSE_LIMIT);
@@ -1086,6 +1100,50 @@ mod uploader {
         fn cuts(&mut self) -> CutsNow {
             NOW
         }
+
+        /// Each block reads as its number's low byte; block
+        /// [`FAILING`] fails, as a disk would.
+        fn read_volume(&mut self, first: u64, buf: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
+            let blocks = u64::try_from(buf.blocks()).unwrap_or(u64::MAX);
+            if (first..first + blocks).contains(&FAILING) {
+                return Err(std::io::Error::other("an I/O error"));
+            }
+            for (i, block) in buf.chunks_mut(skyzfs_blk::BLOCK_USIZE).enumerate() {
+                block.fill((first + i as u64) as u8);
+            }
+            Ok(true)
+        }
+    }
+
+    /// The block [`Counting`] fails to read.
+    const FAILING: u64 = 200;
+
+    /// What the handlers serve: a volume of 1 MiB (256 blocks), whose
+    /// `uploads` each handler sets.
+    const VOLUME: VolumeReply = VolumeReply {
+        id: [0x1d; 16],
+        size: 1 << 20,
+        block: 4096,
+        uploads: false,
+        base: None,
+    };
+
+    fn served(desk: Arc<Desk>) -> handler::Served {
+        handler::Served {
+            volume: VOLUME,
+            desk,
+        }
+    }
+
+    fn read(offset: u64, len: usize) -> Request {
+        Request::Read(ReadRange::new(offset, len).expect("a range a request may name"))
+    }
+
+    /// The bytes [`Counting`] holds from block `first`, `blocks` of them.
+    fn pattern(first: u64, blocks: u64) -> Vec<u8> {
+        (first..first + blocks)
+            .flat_map(|block| vec![block as u8; skyzfs_blk::BLOCK_USIZE])
+            .collect()
     }
 
     /// A desk whose queue's thread answers it from [`Counting`] at each
@@ -1124,8 +1182,8 @@ mod uploader {
             }
             seen
         });
-        let handler =
-            handler::uploader(A, tx, answered_desk(), no_snapshots, LIMIT).expect("a handler");
+        let handler = handler::uploader(A, tx, served(answered_desk()), no_snapshots, LIMIT)
+            .expect("a handler");
         (handler, thread)
     }
 
@@ -1271,7 +1329,7 @@ mod uploader {
         let mut handler = handler::uploader(
             A,
             tx,
-            answered_desk(),
+            served(answered_desk()),
             no_snapshots,
             Duration::from_millis(50),
         )
@@ -1311,7 +1369,8 @@ mod uploader {
             }
         });
         let (tx, rx) = mpsc::channel(handler::INBOX);
-        let mut handler = handler::uploader(A, tx, desk, no_snapshots, limit).expect("a handler");
+        let mut handler =
+            handler::uploader(A, tx, served(desk), no_snapshots, limit).expect("a handler");
         let began = std::time::Instant::now();
         let reply = handler(&publish(None), Vec::new());
         let took = began.elapsed();
@@ -1347,8 +1406,8 @@ mod uploader {
                 }
             }
         });
-        let mut handler =
-            handler::uploader(A, tx, answered_desk(), no_snapshots, limit).expect("a handler");
+        let mut handler = handler::uploader(A, tx, served(answered_desk()), no_snapshots, limit)
+            .expect("a handler");
         std::thread::sleep(limit * 2);
         assert_eq!(handler(&publish(None), Vec::new()), Reply::Accepted);
         drop(handler);
@@ -1364,7 +1423,8 @@ mod uploader {
         let (tx, mut rx) = mpsc::channel(handler::INBOX);
         let desk = answered_desk();
         desk.close();
-        let mut handler = handler::uploader(A, tx, desk, no_snapshots, LIMIT).expect("a handler");
+        let mut handler =
+            handler::uploader(A, tx, served(desk), no_snapshots, LIMIT).expect("a handler");
         let reply = handler(&publish(None), Vec::new());
         assert!(
             matches!(&reply, Reply::Refused(Code::Ended, why) if why.contains("store")),
@@ -1382,8 +1442,9 @@ mod uploader {
     fn a_store_whose_queue_takes_no_turn_reads_no_answer_for_cuts() {
         let (tx, rx) = mpsc::channel(handler::INBOX);
         let desk = Desk::new(|| {});
-        let mut handler = handler::uploader(A, tx, desk, no_snapshots, Duration::from_millis(50))
-            .expect("a handler");
+        let mut handler =
+            handler::uploader(A, tx, served(desk), no_snapshots, Duration::from_millis(50))
+                .expect("a handler");
         // On a thread of its own, so that a handler that waits for the
         // store with no limit fails the test and does not hang it.
         let (done, answer) = std::sync::mpsc::channel();
@@ -1409,7 +1470,8 @@ mod uploader {
         let (tx, rx) = mpsc::channel(handler::INBOX);
         let desk = answered_desk();
         desk.close();
-        let mut handler = handler::uploader(A, tx, desk, no_snapshots, LIMIT).expect("a handler");
+        let mut handler =
+            handler::uploader(A, tx, served(desk), no_snapshots, LIMIT).expect("a handler");
         let reply = handler(&Request::Cuts, Vec::new());
         assert!(
             matches!(&reply, Reply::Refused(Code::Ended, why) if why.contains("store")),
@@ -1423,8 +1485,8 @@ mod uploader {
     #[test]
     fn an_uploader_that_has_ended_reads_ended() {
         let (tx, rx) = mpsc::channel(handler::INBOX);
-        let mut handler =
-            handler::uploader(A, tx, answered_desk(), no_snapshots, LIMIT).expect("a handler");
+        let mut handler = handler::uploader(A, tx, served(answered_desk()), no_snapshots, LIMIT)
+            .expect("a handler");
         drop(rx);
         let reply = handler(&Request::Progress("t".into()), Vec::new());
         assert!(matches!(reply, Reply::Refused(Code::Ended, _)), "{reply:?}");
@@ -1478,7 +1540,7 @@ mod uploader {
         let mut handler = handler::uploader(
             A,
             tx.clone(),
-            answered_desk(),
+            served(answered_desk()),
             no_snapshots,
             Duration::from_secs(5),
         )
@@ -1512,21 +1574,121 @@ mod uploader {
         drop(rx);
     }
 
+    /// Without an uploader, `read` and `volume` are answered (protocol
+    /// 4, M3.3) and every other request is refused `no-upload`.
+    ///
+    /// Mutant: `read` or `volume` refused `no-upload`; `uploads` said yes.
     #[test]
-    fn without_an_uploader_every_request_is_refused_no_upload() {
-        let mut handler = handler::no_upload("no `remote` file".into());
+    fn without_an_uploader_only_read_and_volume_are_answered() {
+        let mut handler =
+            handler::no_upload("no `remote` file".into(), served(answered_desk()), LIMIT);
         for request in [
             Request::Cuts,
             publish(None),
             Request::Progress("t".into()),
             Request::Withdraw("t".into()),
             Request::Look("t".into()),
+            Request::Retire(Retire {
+                name: "t".into(),
+                commit: [0; 32],
+            }),
         ] {
             assert_eq!(
                 handler(&request, Vec::new()),
                 Reply::Refused(Code::NoUpload, "no `remote` file".into())
             );
         }
+        assert_eq!(
+            handler(&Request::Volume, Vec::new()),
+            Reply::Volume(VolumeReply {
+                uploads: false,
+                ..VOLUME
+            })
+        );
+        assert_eq!(
+            handler(&read(8192, 3 * 4096), Vec::new()),
+            Reply::Data(pattern(2, 3))
+        );
+    }
+
+    /// `read` answers the store's bytes from the desk, on either handler;
+    /// a range past the volume's end is refused `range` and asks nothing
+    /// of the store; a block the disk fails is `disk`; a closed desk is
+    /// `ended`. `volume` says the volume and whether this daemon uploads.
+    ///
+    /// Mutants: the offset taken as a block number, or the length as
+    /// blocks; the end check off by one; a disk error read as a range;
+    /// `uploads` not set by the handler.
+    #[test]
+    fn read_and_volume_answer_the_served_volume() {
+        let (tx, _rx) = mpsc::channel(handler::INBOX);
+        let uploading = handler::uploader(A, tx, served(answered_desk()), no_snapshots, LIMIT)
+            .expect("a handler");
+        let refusing = handler::no_upload("none".into(), served(answered_desk()), LIMIT);
+        for (mut handler, uploads) in [(uploading, true), (refusing, false)] {
+            assert_eq!(
+                handler(&Request::Volume, Vec::new()),
+                Reply::Volume(VolumeReply { uploads, ..VOLUME })
+            );
+            assert_eq!(
+                handler(&read(0, 4096), Vec::new()),
+                Reply::Data(pattern(0, 1))
+            );
+            assert_eq!(
+                handler(&read(4096 * 7, READ_MAX - 4096 * 64), Vec::new()),
+                Reply::Data(pattern(7, 192))
+            );
+            // The volume's last block, and one past it.
+            assert_eq!(
+                handler(&read((1 << 20) - 4096, 4096), Vec::new()),
+                Reply::Data(pattern(255, 1))
+            );
+            for range in [
+                read(1 << 20, 4096),
+                read((1 << 20) - 4096, 8192),
+                read(u64::MAX - 4095, 4096),
+            ] {
+                let reply = handler(&range, Vec::new());
+                assert!(
+                    matches!(reply, Reply::Refused(Code::Range, _)),
+                    "{range:?}: {reply:?}"
+                );
+            }
+            let reply = handler(&read(FAILING * 4096, 4096), Vec::new());
+            assert!(
+                matches!(reply, Reply::Refused(Code::Disk, ref why) if why.contains("an I/O error")),
+                "{reply:?}"
+            );
+        }
+        let desk = answered_desk();
+        let mut handler = handler::no_upload("none".into(), served(Arc::clone(&desk)), LIMIT);
+        desk.close();
+        let reply = handler(&read(0, 4096), Vec::new());
+        assert!(matches!(reply, Reply::Refused(Code::Ended, _)), "{reply:?}");
+    }
+
+    /// A read the store's queue does not make within the limit is
+    /// `no-answer`, and the read is not made after (the desk drops a read
+    /// whose asker stopped waiting).
+    ///
+    /// Mutant: a wait with no limit (the test would not end).
+    #[test]
+    fn a_read_the_queue_does_not_make_in_time_is_no_answer() {
+        // A desk no queue answers.
+        let desk = Desk::new(|| {});
+        let mut handler = handler::no_upload(
+            "none".into(),
+            served(Arc::clone(&desk)),
+            Duration::from_millis(50),
+        );
+        let reply = handler(&read(0, 4096), Vec::new());
+        assert!(
+            matches!(reply, Reply::Refused(Code::NoAnswer, _)),
+            "{reply:?}"
+        );
+        // The queue's next turn makes no read: its asker is gone.
+        let mut store = Counting;
+        assert!(!desk.answer(&mut store), "a read no one waits for was made");
     }
 
     fn row(commit: u8) -> SnapRow {
@@ -1584,7 +1746,7 @@ mod uploader {
             move || async move { handler::Lookup { vol: VOL, refs } }
         };
         let mut handler =
-            handler::uploader(A, tx, answered_desk(), lookup, LIMIT).expect("a handler");
+            handler::uploader(A, tx, served(answered_desk()), lookup, LIMIT).expect("a handler");
         let look =
             |handler: &mut Handler, name: &str| handler(&Request::Look(name.into()), Vec::new());
         assert_eq!(
@@ -1632,7 +1794,7 @@ mod uploader {
         let lookup = move || async move { handler::Lookup { vol: VOL, refs } };
         let (tx, rx) = mpsc::channel(handler::INBOX);
         let mut handler =
-            handler::uploader(A, tx, answered_desk(), lookup, LIMIT).expect("a handler");
+            handler::uploader(A, tx, served(answered_desk()), lookup, LIMIT).expect("a handler");
         assert!(matches!(
             handler(&Request::Look("t".into()), Vec::new()),
             Reply::Snap(_)
@@ -1718,9 +1880,14 @@ mod uploader {
             }
         };
         let (tx, rx) = mpsc::channel(handler::INBOX);
-        let mut handler =
-            handler::uploader(A, tx, answered_desk(), lookup, Duration::from_millis(50))
-                .expect("a handler");
+        let mut handler = handler::uploader(
+            A,
+            tx,
+            served(answered_desk()),
+            lookup,
+            Duration::from_millis(50),
+        )
+        .expect("a handler");
         // On a thread of its own, so that a look that waits with no
         // limit fails the test and does not hang it.
         let (done, answer) = std::sync::mpsc::channel();

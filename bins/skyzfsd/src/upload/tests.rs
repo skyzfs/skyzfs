@@ -1187,6 +1187,10 @@ impl Store for Empty {
     fn cuts(&mut self) -> skyzfs_upload::CutsNow {
         skyzfs_upload::CutsNow::default()
     }
+
+    fn read_volume(&mut self, _: u64, _: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
+        Err(std::io::Error::other("this store reads no volume"))
+    }
 }
 
 /// The queue's thread: answers after each wake until the desk closes.

@@ -744,6 +744,18 @@ pub fn ask(ask: &Ask, asker: impl FnOnce(&Path, &Request, &[u8]) -> io::Result<R
         publish.manifest = manifest.len();
     }
     match asker(&socket, &request, &manifest) {
+        // `read`'s bytes go to its file, and its line is printed.
+        Ok(reply @ Reply::Data(_)) => match &ask.out {
+            Some(out) => match std::fs::write(out, reply.payload()) {
+                Ok(()) => Output {
+                    exit: Exit::Done,
+                    out: format!("{}\n", reply.line()),
+                    err: String::new(),
+                },
+                Err(e) => Output::error(format!("writing {}: {e}", out.display())),
+            },
+            None => Output::error("bytes were read and there is no file to write them to"),
+        },
         Ok(reply) => Output {
             exit: if reply.refused() {
                 Exit::Error

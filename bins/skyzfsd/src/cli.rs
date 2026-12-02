@@ -126,6 +126,8 @@ pub const USAGE: &str = "usage:
   skyzfsd withdraw --dir DIR --name T [--run-dir DIR]
   skyzfsd look   --dir DIR --name T [--run-dir DIR]
   skyzfsd retire --dir DIR --name T --commit H [--run-dir DIR]
+  skyzfsd volume --dir DIR [--run-dir DIR]
+  skyzfsd read   --dir DIR --offset O --length L --out FILE [--run-dir DIR]
   skyzfsd help";
 
 /// The test hooks, which a build with the feature `test-hooks` takes and
@@ -344,6 +346,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
   skyzfsd withdraw --dir DIR --name T [--run-dir DIR]
   skyzfsd look --dir DIR --name T [--run-dir DIR]
   skyzfsd retire --dir DIR --name T --commit H [--run-dir DIR]
+  skyzfsd volume --dir DIR [--run-dir DIR]
+  skyzfsd read --dir DIR --offset O --length L --out FILE [--run-dir DIR]
       Ask the daemon serving the volume, through its channel (the socket
       control in the volume's run directory, made before the daemon
       prints ready; a daemon answers only its own user and root), and print
@@ -382,8 +386,18 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       stopped, and no answer while it is in a long step. A monitor
       treats `retired` as repeatable: asked again after its answer was
       lost, the same retire answers `gone`.
+      volume prints `volume id=V size=Z block=B uploads=U base=X`: the
+      volume's id, its size and block size in bytes, whether the daemon
+      uploads (yes or no), and the commit it was made from (none: it
+      began empty).
+      read writes the volume's L bytes from offset O to FILE, as the
+      daemon's store holds them, and prints `data len=L`. O and L are
+      multiples of 4096, and L is at most 1 MiB. Every write the daemon
+      acknowledged before is in them, and none in part. refused range:
+      not inside the volume; refused disk: the disk failed the read.
       A daemon with no place in object storage, or serving without
-      upload, refuses each request no-upload.
+      upload, answers volume and read, and refuses each other request
+      no-upload.
 
 Exit statuses: 0 done; 1 an error; 2 the command line is wrong;
 3 the volume failed while it was served, or at its start; 4 refused, the volume failed in this boot; 5 refused,
@@ -728,6 +742,8 @@ pub struct Ask {
     /// `--manifest FILE` of `publish`: the manifest's bytes. None: an
     /// empty manifest.
     pub manifest: Option<PathBuf>,
+    /// `--out FILE` of `read`: where the bytes read are written.
+    pub out: Option<PathBuf>,
 }
 
 impl Command {
@@ -745,6 +761,8 @@ impl Command {
                 crate::control::Request::Withdraw(_) => "withdraw",
                 crate::control::Request::Look(_) => "look",
                 crate::control::Request::Retire(_) => "retire",
+                crate::control::Request::Read(_) => "read",
+                crate::control::Request::Volume => "volume",
             },
             Command::Help => "help",
         }
@@ -820,6 +838,14 @@ const RETIRE: &[Opt] = &[
     opt("--run-dir", true, false),
     opt("--name", true, false),
     opt("--commit", true, false),
+];
+
+const READ: &[Opt] = &[
+    opt("--dir", true, false),
+    opt("--run-dir", true, false),
+    opt("--offset", true, false),
+    opt("--length", true, false),
+    opt("--out", true, false),
 ];
 
 const PUBLISH: &[Opt] = &[
@@ -1190,6 +1216,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             volume: volume(&Given::collect(VOLUME, args, hooks)?)?,
             request: crate::control::Request::Cuts,
             manifest: None,
+            out: None,
         })),
         "publish-progress" | "withdraw" | "look" => {
             let given = Given::collect(NAMED, args, hooks)?;
@@ -1202,6 +1229,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     _ => crate::control::Request::Progress(name),
                 },
                 manifest: None,
+                out: None,
             }))
         }
         "retire" => {
@@ -1220,6 +1248,36 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     commit,
                 }),
                 manifest: None,
+                out: None,
+            }))
+        }
+        "volume" => Ok(Command::Ask(Ask {
+            volume: volume(&Given::collect(VOLUME, args, hooks)?)?,
+            request: crate::control::Request::Volume,
+            manifest: None,
+            out: None,
+        })),
+        "read" => {
+            let given = Given::collect(READ, args, hooks)?;
+            let offset = given
+                .number("--offset")?
+                .ok_or(UsageError::Missing("--offset"))?;
+            let length = given
+                .number("--length")?
+                .ok_or(UsageError::Missing("--length"))?;
+            let out = given.get("--out").ok_or(UsageError::Missing("--out"))?;
+            let range = usize::try_from(length)
+                .ok()
+                .and_then(|length| crate::control::ReadRange::new(offset, length).ok())
+                .ok_or(UsageError::Value(
+                    "--offset and --length".into(),
+                    "not multiples of 4096, or a length not 4096 to 1048576",
+                ))?;
+            Ok(Command::Ask(Ask {
+                volume: volume(&given)?,
+                request: crate::control::Request::Read(range),
+                manifest: None,
+                out: Some(PathBuf::from(out)),
             }))
         }
         "publish" => {
@@ -1247,6 +1305,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     expiry: expiry.map(Duration::from_secs),
                 }),
                 manifest: given.get("--manifest").map(PathBuf::from),
+                out: None,
             }))
         }
         _ => Err(UsageError::Command),

@@ -819,6 +819,13 @@ fn qualifies(cuts: &CutsReply, count: &Count, taken: &Taken) -> bool {
 /// `no-answer`, `no-upload`). skyzfsd gives `busy` only to a `publish`
 /// it did not accept; here it can only be an ask's answer kept for a
 /// round, and the next round reads `progress` (S7 of the fourth look).
+///
+/// `range` and `disk` answer only `read`, and a code this agent does not
+/// know (`Unrecognized`, protocol 4's tolerance rule) cannot come from a
+/// daemon of the version both sides greeted with: each says a daemon this
+/// agent does not understand, as `other` and `malformed` do, and ends the
+/// request (this crate's reading for M3.3: the protocol says how such a
+/// code is read, not what an agent does on it).
 fn ends(code: Code) -> bool {
     match code {
         Code::Rewound
@@ -833,7 +840,10 @@ fn ends(code: Code) -> bool {
         | Code::Malformed
         | Code::Peer
         | Code::Store
-        | Code::Other => true,
+        | Code::Other
+        | Code::Range
+        | Code::Disk
+        | Code::Unrecognized => true,
         Code::Asked | Code::Busy | Code::Ended | Code::NoAnswer | Code::NoUpload => false,
     }
 }
@@ -1005,9 +1015,13 @@ fn onward(publish: &Publish, taken: &Taken, asked: Option<(u64, u64)>, seen: &Se
             | Code::Malformed
             | Code::Peer
             | Code::Store
-            // `retire`'s refusal: no answer about a publish, so the
-            // daemon is not one this agent understands.
-            | Code::Other => Action::Stop(Stop::Refused(*code)),
+            // `retire`'s refusal, `read`'s two, and a code this agent
+            // does not know: no answer about a publish, so the daemon is
+            // not one this agent understands (see `ends`).
+            | Code::Other
+            | Code::Range
+            | Code::Disk
+            | Code::Unrecognized => Action::Stop(Stop::Refused(*code)),
         },
         // Not an answer about a publish: the daemon is not one this agent
         // understands. Seen again later.
@@ -1017,7 +1031,9 @@ fn onward(publish: &Publish, taken: &Taken, asked: Option<(u64, u64)>, seen: &Se
         | Reply::Snap(_)
         | Reply::Unreadable(_)
         | Reply::Retired
-        | Reply::Gone => Action::Wait,
+        | Reply::Gone
+        | Reply::Data(_)
+        | Reply::Volume(_) => Action::Wait,
     }
 }
 

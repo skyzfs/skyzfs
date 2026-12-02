@@ -163,6 +163,15 @@ pub trait Store {
     /// beside them (`Desk::cuts_now`). It reads the store's state in
     /// memory, and waits on nothing.
     fn cuts(&mut self) -> CutsNow;
+    /// The volume from block `first` on, as many blocks as `buf` holds,
+    /// as the store holds it now, for the daemon's channel (`read`,
+    /// M3.3): not one of the uploader's calls, but asked at the desk
+    /// beside them (`Desk::read_now`). `Ok(false)`: nothing was read,
+    /// since a write not yet completed overlaps the range and the read
+    /// would see it in part; the desk asks again after the next turn
+    /// (`InPlace::read_volume`). A range past the volume's end, or a
+    /// buffer of no block, is refused with `InvalidInput`.
+    fn read_volume(&mut self, first: u64, buf: &mut Buf) -> io::Result<bool>;
 }
 
 /// A sync waited for that found none under way.
@@ -217,6 +226,10 @@ impl<D: Dir> Store for InPlace<D> {
 
     fn read(&mut self, number: u64, from: u64, buf: &mut Buf) -> io::Result<CutSlice> {
         self.read_cut_from(number, from, buf)
+    }
+
+    fn read_volume(&mut self, first: u64, buf: &mut Buf) -> io::Result<bool> {
+        InPlace::read_volume(self, first, buf)
     }
 
     fn begin_sync_copies(&mut self, number: u64) -> io::Result<()> {

@@ -820,6 +820,7 @@ fn the_channels_commands_name_a_volume_and_a_request() {
             volume: volume.clone(),
             request,
             manifest: manifest.map(PathBuf::from),
+            out: None,
         }))
     };
     assert_eq!(plain("cuts --dir /v/a"), ask(Request::Cuts, None));
@@ -919,4 +920,65 @@ fn the_channels_commands_name_a_volume_and_a_request() {
         assert!(plain(&bad).is_err(), "{bad}");
     }
     assert!(plain(&format!("withdraw --dir /v/a --name {}", &long[1..])).is_ok());
+}
+
+/// `volume` and `read` (protocol 4, M3.3): `read` names whole blocks
+/// within the protocol's limit and the file its bytes go to.
+///
+/// Mutants: the length's bound off by one; `--out` optional; the offset
+/// not checked to be whole blocks.
+#[test]
+fn volume_and_read_name_what_they_ask() {
+    use crate::control::{ReadRange, Request};
+    let volume = Volume {
+        dir: "/v/a".into(),
+        run_dir: "/run/skyzfsd".into(),
+    };
+    assert_eq!(
+        plain("volume --dir /v/a"),
+        Ok(Command::Ask(Ask {
+            volume: volume.clone(),
+            request: Request::Volume,
+            manifest: None,
+            out: None,
+        }))
+    );
+    let read = |offset, len, out: &str| {
+        Ok(Command::Ask(Ask {
+            volume: volume.clone(),
+            request: Request::Read(ReadRange::new(offset, len).expect("a range")),
+            manifest: None,
+            out: Some(PathBuf::from(out)),
+        }))
+    };
+    assert_eq!(
+        plain("read --dir /v/a --offset 8192 --length 4096 --out /o"),
+        read(8192, 4096, "/o")
+    );
+    assert_eq!(
+        plain("read --out /o --length 1048576 --offset 0 --dir /v/a"),
+        read(0, 1 << 20, "/o")
+    );
+    for (line, name) in [
+        ("volume --dir /v/a", "volume"),
+        ("read --dir /v/a --offset 0 --length 4096 --out /o", "read"),
+    ] {
+        assert_eq!(plain(line).map(|c| c.name()), Ok(name));
+    }
+    for bad in [
+        "volume",
+        "volume --dir /v/a --name t",
+        "read --dir /v/a --offset 0 --length 4096",
+        "read --dir /v/a --length 4096 --out /o",
+        "read --dir /v/a --offset 0 --out /o",
+        "read --offset 0 --length 4096 --out /o",
+        "read --dir /v/a --offset 512 --length 4096 --out /o",
+        "read --dir /v/a --offset 0 --length 512 --out /o",
+        "read --dir /v/a --offset 0 --length 0 --out /o",
+        "read --dir /v/a --offset 0 --length 1052672 --out /o",
+        "read --dir /v/a --offset -4096 --length 4096 --out /o",
+        "read --dir /v/a --offset 0 --length 4096 --out /o --manifest /m",
+    ] {
+        assert!(plain(bad).is_err(), "{bad}");
+    }
 }

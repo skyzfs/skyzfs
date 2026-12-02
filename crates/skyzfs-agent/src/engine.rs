@@ -2198,7 +2198,9 @@ fn may_pend(answer: &Reply) -> bool {
         | Reply::Snap(_)
         | Reply::Unreadable(_)
         | Reply::Retired
-        | Reply::Gone => true,
+        | Reply::Gone
+        | Reply::Data(_)
+        | Reply::Volume(_) => true,
     }
 }
 

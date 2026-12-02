@@ -542,6 +542,10 @@ impl Store for Offers {
     fn cuts(&mut self) -> CutsNow {
         CutsNow::default()
     }
+
+    fn read_volume(&mut self, _: u64, _: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
+        Err(std::io::Error::other("this store reads no volume"))
+    }
 }
 
 /// The uploader offers `cut` and begins its reading (a read from block
@@ -852,6 +856,10 @@ impl Store for Holds {
     }
     fn cuts(&mut self) -> CutsNow {
         CutsNow::default()
+    }
+
+    fn read_volume(&mut self, _: u64, _: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
+        Err(std::io::Error::other("this store reads no volume"))
     }
 }
 
@@ -1438,6 +1446,10 @@ impl Store for HoldsSaid {
     }
     fn cuts(&mut self) -> CutsNow {
         Store::cuts(&mut self.holds)
+    }
+
+    fn read_volume(&mut self, _: u64, _: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
+        Err(std::io::Error::other("this store reads no volume"))
     }
 }
 

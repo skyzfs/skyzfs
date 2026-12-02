@@ -1204,6 +1204,11 @@ fn the_other_refusals_wait_withdraw_or_stop() {
             Code::Malformed,
             Code::Peer,
             Code::Store,
+            // `read`'s refusals and a code this agent does not know
+            // (protocol 4, M3.3).
+            Code::Range,
+            Code::Disk,
+            Code::Unrecognized,
         ] {
             rows.push((
                 "stops",
@@ -1222,6 +1227,14 @@ fn the_other_refusals_wait_withdraw_or_stop() {
             Reply::Unreadable(UnreadableReply {
                 commit: COMMIT,
                 why: skyzfs_control::Unread::NoRow,
+            }),
+            Reply::Data(vec![0; 4096]),
+            Reply::Volume(skyzfs_control::VolumeReply {
+                id: [1; 16],
+                size: 1 << 20,
+                block: 4096,
+                uploads: true,
+                base: None,
             }),
         ] {
             rows.push((
@@ -1691,6 +1704,14 @@ fn a_publish_older_than_its_bound_is_given_up_once_no_request_can_pend() {
             commit: COMMIT,
             why: skyzfs_control::Unread::NoRow,
         }),
+        Reply::Data(vec![0; 4096]),
+        Reply::Volume(skyzfs_control::VolumeReply {
+            id: [1; 16],
+            size: 1 << 20,
+            block: 4096,
+            uploads: true,
+            base: None,
+        }),
     ];
     let codes = [
         Code::Name,
@@ -1710,6 +1731,9 @@ fn a_publish_older_than_its_bound_is_given_up_once_no_request_can_pend() {
         Code::Ended,
         Code::NoAnswer,
         Code::Store,
+        Code::Range,
+        Code::Disk,
+        Code::Unrecognized,
     ];
     answers.extend(codes.map(|code| Reply::Refused(code, String::new())));
     let mut wrong = Vec::new();
@@ -1729,7 +1753,10 @@ fn a_publish_older_than_its_bound_is_given_up_once_no_request_can_pend() {
                     | Code::Version
                     | Code::Malformed
                     | Code::Peer
-                    | Code::Store,
+                    | Code::Store
+                    | Code::Range
+                    | Code::Disk
+                    | Code::Unrecognized,
                 _
             )
         );
