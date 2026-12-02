@@ -128,4 +128,6 @@ All completed checks are green. Tables read:
 - **replay whole:** 489/489; fsync 381/381; drop and reorder caught by copies @2061; data and intent caught by fsync.
 - **replay through skyzfsd, 24.04 and 26.04:** 119 and 120 prefixes, 0 failed; withheld and stuck caught.
 - **daemon rig 24.04 daemon (143227815340):** pins PASS 53, NA 1 (pin_c_kill_with_applied_unacknowledged, in-place store), WAITING 1 (held request); 5 controls caught, 1 control NA; c: 26 cases ok.
-- **Other daemon rig jobs:** see comment.md.
+- **daemon rig 26.04 and 26.04-arm daemon:** the same counts as 24.04.
+- **daemon rig 24.04 and 26.04 stand-in:** PASS 30, WAITING 25 (the stand-in's reasons); 5 controls caught, 1 WAITING; c: 26 cases ok.
+- No check incomplete or failed at the end.
