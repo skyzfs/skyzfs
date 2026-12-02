@@ -284,29 +284,35 @@ pub const HOLD_MARGIN: Duration = ASK_LIMIT;
 /// The most the agent lets pass, on the clock that does not step,
 /// between the time it reads before it records a publish asked and its
 /// check just before the send of the request (C1 of #149's next look;
-/// Codex's P2 there). The record's `held_until` counts it, so that a
-/// request sent within it is accepted, if at all, by `ASK_LIMIT` after,
-/// and expires [`HOLD_MARGIN`] before the hold ends.
+/// Codex's P2 there). The record's `held_until` counts it, with the
+/// channel's wait ([`ASK_LIMIT`]), the expiry and [`HOLD_MARGIN`].
 ///
-/// Two conditions hold that bound, and the docs say both (nits 3 and 4
-/// of #149's look at 6ec5909):
+/// What is left of the margin depends on when skyzfsd reads the request
+/// (nits 3 and 4 of #149's look at 6ec5909; D1 of the review of #189):
 ///
-/// - The slack is checked before the send, not at it. What passes
-///   between the check and the request's arrival at skyzfsd (the
-///   connect, the write, a stop of the process between them) is not
-///   counted: that residual window comes out of the margin.
-/// - The daemon runs only a request whose client still waits for its
-///   answer: one whose client hung up by the time it is read whole is
-///   dropped before its handler is asked, and counted in
-///   `control_hung_up` (F1(a), #166; skyzfsd's control module, "A client
-///   that hung up"). So an accept falls within the channel's wait of the
-///   send, but for the handler's own time after that test. Without it, a
-///   request queued behind others could be made after the agent gave it
-///   up, and the margin would not bound it.
+/// - Where skyzfsd reads the request whole within
+///   [`skyzfs_control::IO_LIMIT`] of the check, it is accepted, if at
+///   all, within `ASK_LIMIT` of the check, and it expires at least
+///   [`HOLD_MARGIN`] before the hold ends, plus what the save left of the
+///   slack.
+/// - Where the channel is busy, the read waits in skyzfsd's queue.
+///   skyzfsd drops a request whose client has hung up by the time it is
+///   read whole, and counts it in `control_hung_up` (F1(a), #166;
+///   skyzfsd's control module, "A client that hung up"), so the read
+///   falls within the client's wait. But the handler may then take up to
+///   [`skyzfs_control::ANSWER_LIMIT`] (30 s), and the uploader accepts
+///   when it takes the ask, after the client may have given up. The
+///   expiry then falls at least `HOLD_MARGIN - ANSWER_LIMIT` (10 s)
+///   before the hold ends, plus what the save left of the slack.
+/// - Not bounded: a stop of the agent between the check and its client's
+///   deadline (a few instructions: the client reads its deadline before
+///   it connects, so the connect and the write are inside it), or while
+///   its connection waits in skyzfsd's queue (a stopped client does not
+///   hang up, so F1(a) does not drop its request).
 ///
-/// Where the save of the record, or a stop of the process, took longer,
-/// nothing is sent: the next round finds no request (`unknown`) and
-/// asks anew, with a fresh time, and a person is told
+/// Where the save of the record, or a stop of the process, took longer
+/// than the slack, nothing is sent: the next round finds no request
+/// (`unknown`) and asks anew, with a fresh time, and a person is told
 /// ([`Report::NotSent`]).
 pub const ASKING_SLACK: Duration = Duration::from_secs(10);
 
@@ -505,10 +511,19 @@ pub enum Report {
     /// moment it would have been sent, more than [`ASKING_SLACK`] (the
     /// record's save, or a stop of the process, was slow). The publish
     /// stays recorded asked and is asked anew at a later round, with a
-    /// fresh time; where each save is that slow, it ends
-    /// [`Why::NoProgress`], and this says
-    /// why: the agent's own saves, not the daemon (S10 of #149's look at
-    /// 6ec5909).
+    /// fresh time. This says that the agent's own saves, not the daemon,
+    /// held the publish back (S10 of #149's look at 6ec5909). Where every
+    /// save is that slow, a skip counts a stall only where no cut was
+    /// counted since its count ([`stalls`]): on a pool where no cut is
+    /// counted the publish ends [`Why::NoProgress`], and on one where cuts
+    /// are counted it ends [`Why::TooOld`] after [`AGE_MAX`], with no
+    /// `no-progress` report (N1 of the review of #189).
+    ///
+    /// Told at each skip, as the engine's `tell` tells a report: once in
+    /// a process for each value, so that a skip whose time is the same to
+    /// the ms as an earlier one's is not told again. At most one a round
+    /// for each publish, until it ends (N2 there; n1 of the review of
+    /// #191).
     NotSent(u64),
 }
 
