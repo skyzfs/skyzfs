@@ -1009,6 +1009,42 @@ fn the_status_shows_the_publishes() {
     );
 }
 
+/// A `cache` volume's cut that waits because head does not descend from
+/// the base: the status shows the whole reason, head, the base and the
+/// pending cut among it, with every number at ten digits (L1 of the next
+/// look at #207: the reason had been cut short after head).
+#[test]
+fn the_status_shows_why_a_cache_volumes_cut_waits_whole() {
+    let pending = skyzfs_local::inplace::CommittedCut {
+        state: [7; 16],
+        number: 4_000_000_001,
+        group: 9_999_999_999,
+    };
+    for (pending, end) in [
+        (Some(pending), "pending cut 4000000001 group 9999999999"),
+        (None, "no cut pending"),
+    ] {
+        let why = skyzfs_upload::no_descent_why(4_000_000_000, &[0xab; 32], &[0xcd; 32], pending);
+        let out = shown_of(
+            &Shown {
+                state: State::NoDescent(why.clone()),
+                lease: LeaseState::None("none".into()),
+                figures: Figures::default(),
+                publishes: Default::default(),
+            },
+            "node-a",
+        );
+        assert_eq!(out.state, UploadStateShown::NoDescent);
+        assert_eq!(out.why.said(), why, "whole");
+        assert_eq!(
+            out.why.said(),
+            format!(
+                "cut 4000000000 waits: head abababababababab not from base cdcdcdcdcdcdcdcd, {end}"
+            )
+        );
+    }
+}
+
 /// Each state, lease and figure of the uploader as the status file
 /// holds it.
 #[test]

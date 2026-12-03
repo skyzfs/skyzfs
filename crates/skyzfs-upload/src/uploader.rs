@@ -144,6 +144,7 @@ use crate::local::Local;
 use crate::publish::{Answer, Progress, PublishFigures, Publishing, Request};
 use crate::remote::{Remote, RemoteError, Retired};
 use skynbd_types::CommitHash;
+use skyzfs_local::inplace::CommittedCut;
 
 /// How long an idle uploader waits before it asks the store again for a
 /// cut: a round trip to the queue's thread four times a second.
@@ -254,7 +255,7 @@ pub enum State {
     Stopped,
     /// A `cache` volume's head does not descend from its base
     /// ([`Step::NoDescent`], M3.1c): nothing is uploaded nor evicted by
-    /// this instance. Why.
+    /// this instance. Why, as [`no_descent_why`] says it.
     NoDescent(String),
 }
 
@@ -342,11 +343,6 @@ pub enum RetireRefused {
     Store(String),
 }
 
-/// The text of a retire that failed for [`RetireRefused::Store`]. A
-/// conflict of a retire is `snap/T` moving under it at each try, not the
-/// head or a cut's row as for a publish ([`RemoteError::Conflict`]'s own
-/// text): [`crate::remote::Remote::retire`] gives a missing lease row as
-/// [`RemoteError::Volume`] (L5 of the next look at #175).
 /// `bytes` in lower-case hexadecimal, for a reason in the status.
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -356,6 +352,33 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Why a `cache` volume's cut waits ([`State::NoDescent`]), short enough
+/// for the status's text of 128 bytes (L1 of the next look at #207): the
+/// facts first, and head and the base by their first 16 hexadecimal
+/// digits. It fits while the cut's, the pending cut's and the group's
+/// numbers have ten digits or fewer; past that the status cuts its end.
+pub fn no_descent_why(
+    number: u64,
+    head: &CommitHash,
+    base: &CommitHash,
+    pending: Option<CommittedCut>,
+) -> String {
+    let pending = match pending {
+        Some(cut) => format!("pending cut {} group {}", cut.number, cut.group),
+        None => "no cut pending".to_string(),
+    };
+    format!(
+        "cut {number} waits: head {} not from base {}, {pending}",
+        hex(&head[..8]),
+        hex(&base[..8])
+    )
+}
+
+/// The text of a retire that failed for [`RetireRefused::Store`]. A
+/// conflict of a retire is `snap/T` moving under it at each try, not the
+/// head or a cut's row as for a publish ([`RemoteError::Conflict`]'s own
+/// text): [`crate::remote::Remote::retire`] gives a missing lease row as
+/// [`RemoteError::Volume`] (L5 of the next look at #175).
 fn retire_failed(e: &RemoteError) -> String {
     match e {
         RemoteError::Conflict => format!(
@@ -702,22 +725,7 @@ where
                 base,
                 pending,
             }) => {
-                let pending = match pending {
-                    Some(cut) => format!(
-                        ", with cut {} of group {} of state {} recorded as pending onto it",
-                        cut.number,
-                        cut.group,
-                        hex(&cut.state)
-                    ),
-                    None => ", with no cut recorded as pending onto it".to_string(),
-                };
-                self.state = State::NoDescent(format!(
-                    "cut {number} waits: head {} does not descend from the cache volume's \
-                     base {} as its present map records it{pending}, so nothing is uploaded \
-                     or evicted",
-                    hex(&head),
-                    hex(&base)
-                ));
+                self.state = State::NoDescent(no_descent_why(number, &head, &base, pending));
                 driver.publishing().stop();
                 AT_REST
             }

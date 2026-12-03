@@ -552,9 +552,24 @@ fn write_op(block: u64, byte: u8) -> Op {
 /// between the check that found it committed and its release. The
 /// writes in `at_release` are made just before the next release is
 /// answered; the test tells the fixture of them ([`Fixture::wrote`]).
+/// `eviction_at_release` records, at each release, whether the store
+/// let a `cache` volume's eviction go on as the release came (L2 of the
+/// next look at #207).
 pub struct Racing {
     pub store: InPlace<SimDisk>,
     pub at_release: Vec<(u64, u8)>,
+    pub eviction_at_release: Vec<Option<bool>>,
+}
+
+impl Racing {
+    /// `store` with no writes at its releases.
+    pub fn new(store: InPlace<SimDisk>) -> Self {
+        Self {
+            store,
+            at_release: Vec::new(),
+            eviction_at_release: Vec::new(),
+        }
+    }
 }
 
 impl Local for Racing {
@@ -571,6 +586,8 @@ impl Local for Racing {
     }
 
     async fn release(&mut self, number: u64) -> Released {
+        self.eviction_at_release
+            .push(self.store.cache_eviction_allowed());
         for (i, (block, byte)) in std::mem::take(&mut self.at_release).into_iter().enumerate() {
             run(
                 &mut self.store,

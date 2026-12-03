@@ -11,11 +11,11 @@ mod common;
 use common::*;
 use skynbd_store::{FaultOp, FaultWhen};
 use skyzfs_local::inplace::PRESENT_NAME;
-use skyzfs_upload::{Checked, Doing, Step};
+use skyzfs_upload::{Checked, Doing, Driver, Local, Step};
 
 /// Step `up` until its next step does `doing`, for at most a hundred
 /// steps.
-async fn step_until(up: &mut Up, doing: Doing) {
+async fn step_until<L: Local>(up: &mut Driver<L, Remote>, doing: Doing) {
     for _ in 0..100 {
         if up.doing() == doing {
             return;
@@ -300,9 +300,15 @@ async fn a_swap_whose_reply_was_lost_advances_the_base_when_found_landed() {
 /// The cut is let go, and eviction, which the first check allowed,
 /// stops: the cut's blocks are on a commit that is not the base.
 ///
+/// Eviction stops before the cut is let go, not after: once eviction
+/// runs beside the driver (M3.8), a block of the cut let go could
+/// otherwise be evicted and read back from the old base (L2 of the next
+/// look at #207). The store answers the driver through [`Racing`], which
+/// records the flag at each release.
+///
 /// Plants: a retried commit found landed advances whatever head's parent
 /// is; a cut let go with the base not advanced leaves eviction as it
-/// was.
+/// was; eviction stops only after the release.
 #[tokio::test]
 async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advance_it() {
     let mut fx = Fixture::cache(39).await;
@@ -310,12 +316,17 @@ async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advan
     let mut store = fx.start();
     fx.write(&mut store, 90, 0x90);
     fx.group(&mut store, 7);
-    let mut up = fx.driver(store, 8);
+    let mut up = Driver::with_slices(Racing::new(store), fx.remote(), 8);
     step_until(&mut up, Doing::Committing).await;
     fx.move_head().await;
     fx.move_head().await;
     assert!(up.step().await.is_err(), "the swap conflicts");
-    let pending = up.local().cache_pending().expect("the cut is pending");
+    assert!(up.local().eviction_at_release.is_empty(), "no release yet");
+    let pending = up
+        .local()
+        .store
+        .cache_pending()
+        .expect("the cut is pending");
     fx.put_row_on_head(pending.state, pending.number, pending.group)
         .await;
     let moved = fx.uploaded().await.head;
@@ -329,11 +340,16 @@ async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advan
         matches!(steps[..], [Step::Uploaded { number: 1, .. }]),
         "{steps:?}"
     );
-    assert_eq!(up.local().cache_base(), Some(base), "{steps:?}");
+    assert_eq!(up.local().store.cache_base(), Some(base), "{steps:?}");
     assert_eq!(up.figures().bases_advanced, 0, "{steps:?}");
     assert_eq!(up.figures().eviction, Some(false), "{steps:?}");
-    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
-    assert!(up.local().held_cuts().is_empty(), "the cut is let go");
+    assert_eq!(up.local().store.cache_eviction_allowed(), Some(false));
+    assert_eq!(
+        up.local().eviction_at_release,
+        [Some(false)],
+        "eviction had stopped when the cut was let go"
+    );
+    assert!(up.local().store.held_cuts().is_empty(), "the cut is let go");
     assert_eq!(fx.uploaded().await.head, moved, "nothing more committed");
 }
 

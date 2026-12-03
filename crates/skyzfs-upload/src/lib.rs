@@ -60,4 +60,6 @@ pub use publish::{Answer, Known, Progress, PublishFigures, Publishing, Refusal, 
 pub use queued::{Desk, Queued};
 pub use remote::{EngineRemote, Observed, Remote, RemoteError, Retired, RETIRE_TRIES};
 pub use row::{Named, Row, RowError, ROW_KEY, ROW_VERSION};
-pub use uploader::{Control, PublishesShown, RetireRefused, Shown, State, Uploader};
+pub use uploader::{
+    no_descent_why, Control, PublishesShown, RetireRefused, Shown, State, Uploader,
+};
