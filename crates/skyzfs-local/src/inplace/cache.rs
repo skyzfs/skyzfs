@@ -80,7 +80,7 @@ use std::io;
 use skyzfs_blk::{BlkError, Buf, Op, Request, BLOCK_SIZE};
 
 use super::present::{Firming, PresentMap, TakeUp, NO_BOOT};
-use super::{InPlace, Mutants, NotBegun};
+use super::{CommittedCut, InPlace, Mutants, NotBegun};
 use crate::fetch::Fetch;
 use crate::io::{Dir, File};
 
@@ -122,21 +122,60 @@ pub(crate) struct Cache<F> {
     /// that were waiting for its blocks when it ended, as it fails only
     /// the kernel's reads that wait for them; a read that comes later
     /// begins its own fetch (nit 1 of #198's review, and its next look's
-    /// answer (4)). The channel does not tell the store of a read whose
-    /// asker stopped waiting, so its range stays until it is asked again
-    /// or [`AWAITED_KEPT`] newer ones push it out: the one cost is that a
-    /// later read of exactly that range answers that fetch's error once,
-    /// which the store takes as the conservative reading over waiting
-    /// without a bound.
+    /// answer (4)). The channel's desk tells the store of a read whose
+    /// asker stopped waiting ([`InPlace::forget_volume_read`], M3.1c),
+    /// and its range goes; one that is never asked again nor dropped
+    /// stays until [`AWAITED_KEPT`] newer ones push it out.
     awaited: VecDeque<Awaited>,
     /// The reads that wait for blocks to be present, in the order they
     /// came.
     reads: VecDeque<Request>,
     /// The tentative bits the image's sync under way began with.
     firming: Option<Firming>,
-    /// Whether the map's sync for a flush is under way.
+    /// Whether the map's sync for a flush is under way, or waits for
+    /// the header's sync ([`Cache::flush_waits`]).
     pub(crate) syncing: bool,
+    /// A change of the base the uploader asked for (M3.1c): its header
+    /// written, its sync to come, under way or ended.
+    header: HeaderJob,
+    /// Whether a flush's map sync waits for the header's sync to end:
+    /// its pages are written, and the file takes one sync at a time.
+    flush_waits: bool,
+    /// Whether eviction may go on (M3.1c): set by the uploader's check,
+    /// false until a check found head descending from the base. M3.8's
+    /// eviction reads it.
+    eviction_allowed: bool,
     pub(crate) figures: CacheFigures,
+}
+
+/// A change of a `cache` volume's base, which the uploader asks for
+/// around each head swap (M3.1c; the module docs of `inplace::present`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseChange {
+    /// The cut about to be committed onto the base, recorded before the
+    /// head swap. It names the cut by its identity (state, number and
+    /// group), not the commit the swap will make: the row binds that
+    /// identity to a commit, and with one writer the two agree (S1 of
+    /// #207's review: two live instances sharing an identity do not).
+    Pending(CommittedCut),
+    /// The commit that the swap made: the base from now on, and no cut
+    /// pending.
+    Advance([u8; 32]),
+}
+
+/// The header's sync for a [`BaseChange`]. The present map's file takes
+/// one sync at a time, and a flush's map sync may be under way.
+#[derive(Debug, Default)]
+enum HeaderJob {
+    /// None asked, or its end taken.
+    #[default]
+    Idle,
+    /// Written; its sync begins when the flush's map sync ends.
+    Wanted,
+    /// Its sync is under way on the file's helper.
+    UnderWay,
+    /// Its sync has ended with this outcome, not yet taken.
+    Ended(io::Result<()>),
 }
 
 /// A `cache` volume's figures, for the status and the tests.
@@ -185,6 +224,9 @@ impl<F> Cache<F> {
             reads: VecDeque::new(),
             firming: None,
             syncing: false,
+            header: HeaderJob::Idle,
+            flush_waits: false,
+            eviction_allowed: false,
             figures: CacheFigures::default(),
         }
     }
@@ -583,6 +625,20 @@ impl<D: Dir> InPlace<D> {
             return false;
         }
         cache.map.firm(firming);
+        if matches!(cache.header, HeaderJob::UnderWay) {
+            // The header's sync holds the file: the pages are written
+            // now, and their sync begins when it ends
+            // (`InPlace::header_synced`).
+            cache.syncing = true;
+            if write_pages(cache, direct).is_err() {
+                cache.syncing = false;
+                self.fail();
+                self.settle_failed();
+                return true;
+            }
+            cache.flush_waits = true;
+            return true;
+        }
         let begun = write_pages(cache, direct).and_then(|()| {
             cache.map.sync_begin();
             cache.file.sync_begin(Box::new(move || {
@@ -612,18 +668,219 @@ impl<D: Dir> InPlace<D> {
         if !cache.syncing {
             return false;
         }
-        if let Some(result) = cache.file.sync_end(wait) {
-            self.cache_map_synced(result);
+        if cache.flush_waits {
+            // The header's sync first: its end begins the flush's.
+            if let Some(result) = cache.file.sync_end(wait) {
+                self.header_synced(result);
+            }
+            if !wait {
+                return true;
+            }
+        }
+        let Some(cache) = &mut self.cache else {
+            return true;
+        };
+        if cache.syncing {
+            if let Some(result) = cache.file.sync_end(wait) {
+                self.cache_map_synced(result);
+            }
         }
         true
+    }
+
+    /// Begin the flush's map sync, whose pages are written, now that
+    /// the file is free.
+    fn begin_flush_map_sync(&mut self) {
+        let wake = self.wake.clone();
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        cache.flush_waits = false;
+        cache.map.sync_begin();
+        let begun = cache.file.sync_begin(Box::new(move || {
+            if let Some(wake) = wake {
+                wake();
+            }
+        }));
+        match begun {
+            Ok(()) => {}
+            Err(e) if NotBegun::is(&e) => {
+                let synced = cache.file.sync();
+                self.cache_map_synced(synced);
+            }
+            Err(e) => self.cache_map_synced(Err(e)),
+        }
+    }
+
+    /// Record `change` in a `cache` volume's present map and begin the
+    /// sync of its header (M3.1c): the header's page is written now, and
+    /// its sync begins now or, where a flush's map sync is under way,
+    /// when that ends. [`InPlace::cache_base_changed`] is its end.
+    /// Refused on a volume that is not `cache`, that has failed, or
+    /// where the end of an earlier change has not been taken. A failed
+    /// write fails the volume.
+    pub fn change_cache_base(&mut self, change: BaseChange) -> io::Result<()> {
+        let direct = self.io.direct;
+        let keeps_pending = self.mutants.has(Mutants::CACHE_ADVANCE_KEEPS_PENDING);
+        let failed = self.failed;
+        let Some(cache) = &mut self.cache else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the volume is not a cache volume",
+            ));
+        };
+        if !matches!(cache.header, HeaderJob::Idle) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a change of the base is under way",
+            ));
+        }
+        if failed {
+            return Err(io::Error::other("the volume has failed"));
+        }
+        match change {
+            BaseChange::Pending(cut) => cache.map.set_pending(cut),
+            // The defect: the base moves and the pending cut stays.
+            BaseChange::Advance(commit) if keeps_pending => cache.map.set_base(commit),
+            BaseChange::Advance(commit) => cache.map.advance(commit),
+        }
+        let pages = cache.map.write_begin_header();
+        if let Err(e) = write_these(cache, direct, pages) {
+            self.fail();
+            self.settle_failed();
+            return Err(e);
+        }
+        if cache.syncing {
+            cache.header = HeaderJob::Wanted;
+        } else {
+            self.begin_header_sync();
+        }
+        Ok(())
+    }
+
+    /// Begin the header's sync, the file being free.
+    fn begin_header_sync(&mut self) {
+        let unsynced = self.mutants.has(Mutants::CACHE_BASE_UNSYNCED);
+        let wake = self.wake.clone();
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        if unsynced {
+            // The defect: the change is answered with no sync.
+            cache.header = HeaderJob::Ended(Ok(()));
+            return;
+        }
+        cache.map.sync_begin();
+        cache.header = HeaderJob::UnderWay;
+        let begun = cache.file.sync_begin(Box::new(move || {
+            if let Some(wake) = wake {
+                wake();
+            }
+        }));
+        match begun {
+            Ok(()) => {}
+            Err(e) if NotBegun::is(&e) => {
+                let synced = cache.file.sync();
+                self.header_synced(synced);
+            }
+            Err(e) => self.header_synced(Err(e)),
+        }
+    }
+
+    /// The header's sync has ended with `result`: a failure fails the
+    /// volume. A flush's map sync that waited for it begins.
+    fn header_synced(&mut self, result: io::Result<()>) {
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        cache.map.synced(result.is_ok());
+        let failed = result.is_err();
+        cache.header = HeaderJob::Ended(result);
+        let flush_waits = cache.flush_waits;
+        if failed {
+            if flush_waits {
+                cache.flush_waits = false;
+                cache.syncing = false;
+            }
+            self.fail();
+            self.settle_failed();
+            return;
+        }
+        if flush_waits {
+            self.begin_flush_map_sync();
+        }
+    }
+
+    /// The end of the change [`InPlace::change_cache_base`] began:
+    /// `None` while its sync has not ended (only `wait` false answers
+    /// so), and where none was begun; else its outcome, `Ok` once the
+    /// header is durable. With `wait`, a flush's map sync it waits
+    /// behind is waited for first.
+    pub fn cache_base_changed(&mut self, wait: bool) -> Option<io::Result<()>> {
+        loop {
+            let cache = self.cache.as_mut()?;
+            match std::mem::take(&mut cache.header) {
+                HeaderJob::Idle => return None,
+                HeaderJob::Ended(result) => return Some(result),
+                HeaderJob::Wanted => {
+                    cache.header = HeaderJob::Wanted;
+                    if !wait {
+                        return None;
+                    }
+                    // The flush's map sync first; its end begins this.
+                    if !self.settle_cache(true) {
+                        // Not reached: a wanted sync waits for a flush's.
+                        self.begin_header_sync();
+                    }
+                }
+                HeaderJob::UnderWay => {
+                    cache.header = HeaderJob::UnderWay;
+                    let ended = cache.file.sync_end(wait)?;
+                    self.header_synced(ended);
+                }
+            }
+        }
+    }
+
+    /// The pending cut a `cache` volume's map records (M3.1c).
+    pub fn cache_pending(&self) -> Option<CommittedCut> {
+        self.cache.as_ref().and_then(|cache| cache.map.pending())
+    }
+
+    /// Let a `cache` volume's eviction go on, or stop it (M3.1c): the
+    /// uploader's check says whether head descends from the base. Kept
+    /// in memory only, and false at each start until a check.
+    pub fn allow_cache_eviction(&mut self, allowed: bool) {
+        if let Some(cache) = &mut self.cache {
+            cache.eviction_allowed = allowed;
+        }
+    }
+
+    /// Whether a `cache` volume's eviction may go on; `None` for a
+    /// `complete` one.
+    pub fn cache_eviction_allowed(&self) -> Option<bool> {
+        self.cache.as_ref().map(|cache| cache.eviction_allowed)
     }
 
     /// The map's sync for a flush has ended with `result`: the flushes
     /// complete, or the volume fails.
     fn cache_map_synced(&mut self, result: io::Result<()>) {
+        let mut wanted = false;
         if let Some(cache) = &mut self.cache {
             cache.syncing = false;
             cache.map.synced(result.is_ok());
+            if matches!(cache.header, HeaderJob::Wanted) {
+                if result.is_ok() {
+                    wanted = true;
+                } else {
+                    cache.header =
+                        HeaderJob::Ended(Err(io::Error::other("the present map's sync failed")));
+                }
+            }
+        }
+        if wanted {
+            // The header's sync, which waited for the file.
+            self.begin_header_sync();
         }
         match result {
             Ok(()) => self.flushes_synced(),
@@ -652,6 +909,7 @@ impl<D: Dir> InPlace<D> {
     pub(super) fn take_up_marks(&mut self, boot: [u8; 16]) -> Result<(), String> {
         let wake = self.wake.clone();
         let firm_now = self.mutants.has(Mutants::CACHE_FIRM_BEFORE_START_SYNC);
+        let keep_blocks = self.mutants.has(Mutants::CACHE_TAKE_UP_KEEPS_BLOCKS);
         let direct = self.io.direct;
         let Some(cache) = &mut self.cache else {
             return Ok(());
@@ -688,6 +946,10 @@ impl<D: Dir> InPlace<D> {
                 let mut dropped = 0;
                 for (first, count) in runs {
                     dropped += count;
+                    if keep_blocks {
+                        // The defect: the blocks stay allocated.
+                        continue;
+                    }
                     match self.home.deallocate(first * BLOCK_SIZE, count * BLOCK_SIZE) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
@@ -807,6 +1069,23 @@ impl<D: Dir> InPlace<D> {
         }
         self.begin_fetches(absent);
         Ok(true)
+    }
+
+    /// The channel's read of `count` blocks from block `first` is no
+    /// longer wanted: its asker stopped waiting, and the desk dropped it
+    /// (M3.1c). Its range is let go, so that a fetch that fails later
+    /// does not answer a new read of the same range with its error. A
+    /// range not kept is nothing to forget.
+    pub fn forget_volume_read(&mut self, first: u64, count: u64) {
+        if self.mutants.has(Mutants::CACHE_READ_NOT_FORGOTTEN) {
+            // The defect: the range stays until it is asked again.
+            return;
+        }
+        if let Some(cache) = &mut self.cache {
+            cache
+                .awaited
+                .retain(|read| !(read.first == first && read.count == count));
+        }
     }
 
     /// The base commit a `cache` volume's map names: the committed cut

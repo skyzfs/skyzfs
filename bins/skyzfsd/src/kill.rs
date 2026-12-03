@@ -19,6 +19,14 @@
 //!   `snap/<name>` deleted with its row), before the uploader knows it
 //!   (M2.7b-1). A retire answered `gone` or `other` lands no
 //!   transaction and is not counted.
+//! - `pending:N`: on a `cache` volume (M3.1c), once the Nth change of
+//!   the base that records a cut as pending has been answered, that is
+//!   once the present map's header that records it is synced, and before
+//!   the commit that swaps head. Only a change answered `Ok` is counted.
+//! - `advance:N`: on a `cache` volume, once the Nth advance of the base to
+//!   a commit has been answered (the header synced), and before the cut
+//!   is let go. Every advance counts: the one after a commit, and the one
+//!   a check makes where it finds head to be the pending cut's commit.
 //! - `carry-put:N`: once the first PUT of a segment of the cut chosen to
 //!   carry publish N has landed (M2.6c-4).
 //! - `carry-swap:N`: once the commit of the cut chosen to carry publish N
@@ -122,7 +130,7 @@ use skynbd_refs::{ActingRefStore, RefStore};
 use skynbd_store::{ObjectStore, Precondition, Result};
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_blk::Buf;
-use skyzfs_local::inplace::{CommittedCut, CutSlice};
+use skyzfs_local::inplace::{BaseChange, CommittedCut, CutSlice};
 use skyzfs_upload::publish::{Found, Progress, Request, Snapshot};
 use skyzfs_upload::{
     Answer, Control, EngineRemote, Local, Observed, Queued, Released, Remote, RemoteError, Retired,
@@ -638,6 +646,14 @@ impl<L: Local> Local for KillLocal<L> {
     async fn abandon_all(&mut self) -> Vec<u64> {
         self.inner.abandon_all().await
     }
+
+    async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        self.inner.change_base(change).await
+    }
+
+    async fn allow_eviction(&mut self, allowed: bool) {
+        self.inner.allow_eviction(allowed).await
+    }
 }
 
 /// Which PUTs a [`KillStore`] counts.
@@ -893,6 +909,145 @@ impl<R: Remote> Remote for KillRemote<R> {
 
     fn reset(&mut self) {
         self.inner.reset();
+    }
+}
+
+/// Which changes of a `cache` volume's base a [`KillBases`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseAt {
+    /// `pending:N`: a cut recorded as pending.
+    Pending,
+    /// `advance:N`: the base advanced to a commit.
+    Advance,
+}
+
+/// `pending:N` and `advance:N`: the hook around the uploader's store
+/// that counts the changes of a `cache` volume's base answered `Ok`.
+pub struct KillBases {
+    at: BaseAt,
+    n: u64,
+    count: AtomicU64,
+    die: Die,
+}
+
+impl KillBases {
+    /// The hook of `kill`, killing with `die`; `None` where `kill` is
+    /// not `pending:N` or `advance:N`.
+    pub fn new(kill: Option<KillAt>, die: Die) -> Option<Arc<Self>> {
+        let (at, n) = match kill {
+            Some(KillAt::Pending(n)) => (BaseAt::Pending, n),
+            Some(KillAt::Advance(n)) => (BaseAt::Advance, n),
+            _ => return None,
+        };
+        Some(Arc::new(Self {
+            at,
+            n,
+            count: AtomicU64::new(0),
+            die,
+        }))
+    }
+
+    /// `change` was answered `Ok`.
+    fn changed(&self, change: &BaseChange) {
+        use std::fmt::Write as _;
+        let (n, reached) = match (self.at, change) {
+            (BaseAt::Pending, BaseChange::Pending(cut)) => {
+                let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    n,
+                    format!(
+                        "after pending record {n} (cut {} of group {}) was synced, before its \
+                     commit",
+                        cut.number, cut.group
+                    ),
+                )
+            }
+            (BaseAt::Advance, BaseChange::Advance(commit)) => {
+                let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+                let hex = commit.iter().fold(String::new(), |mut out, b| {
+                    let _ = write!(out, "{b:02x}");
+                    out
+                });
+                (
+                    n,
+                    format!(
+                        "after base advance {n} (to {hex}) was synced, before its cut was let go"
+                    ),
+                )
+            }
+            _ => return,
+        };
+        if n == self.n {
+            (self.die)(&reached);
+        }
+    }
+}
+
+impl crate::upload::Around for Arc<KillBases> {
+    type Local = BaseLocal<Queued>;
+
+    fn local(&self, queued: Queued) -> Self::Local {
+        BaseLocal {
+            inner: queued,
+            kill: Arc::clone(self),
+        }
+    }
+
+    fn inbox(&self, inbox: mpsc::Receiver<Control>) -> mpsc::Receiver<Control> {
+        inbox
+    }
+
+    fn posted(&self, _ended: &[(String, Progress)]) {}
+}
+
+/// The uploader's store, which tells [`KillBases`] of each change of the
+/// base answered `Ok`.
+pub struct BaseLocal<L> {
+    inner: L,
+    kill: Arc<KillBases>,
+}
+
+impl<L> BaseLocal<L> {
+    /// `inner`, told to `kill`.
+    #[cfg(test)]
+    pub fn new(inner: L, kill: Arc<KillBases>) -> Self {
+        Self { inner, kill }
+    }
+}
+
+impl<L: Local> Local for BaseLocal<L> {
+    async fn uploadable(&mut self) -> Option<Uploadable> {
+        self.inner.uploadable().await
+    }
+
+    async fn read(&mut self, number: u64, from: u64, buf: Buf) -> (Buf, io::Result<CutSlice>) {
+        self.inner.read(number, from, buf).await
+    }
+
+    async fn sync_copies(&mut self, number: u64) -> io::Result<()> {
+        self.inner.sync_copies(number).await
+    }
+
+    async fn release(&mut self, number: u64) -> Released {
+        self.inner.release(number).await
+    }
+
+    async fn name_committed(&mut self, number: u64, group: u64) -> bool {
+        self.inner.name_committed(number, group).await
+    }
+
+    async fn abandon_all(&mut self) -> Vec<u64> {
+        self.inner.abandon_all().await
+    }
+
+    async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        self.inner.change_base(change).await?;
+        self.kill.changed(&change);
+        Ok(())
+    }
+
+    async fn allow_eviction(&mut self, allowed: bool) {
+        self.inner.allow_eviction(allowed).await
     }
 }
 

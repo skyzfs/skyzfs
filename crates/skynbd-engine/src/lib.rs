@@ -936,6 +936,21 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         self.head_commit.group
     }
 
+    /// The parent the head's commit records; `None` for a volume's first
+    /// commit. SkyZFS's uploader reads it to know whether head descends
+    /// from a `cache` volume's base by one commit (M3.1c).
+    pub fn head_parent(&self) -> Option<CommitHash> {
+        self.head_commit.parent
+    }
+
+    /// The parent commit `hash` of this volume records, as
+    /// [`Engine::commit_group`] reads its group: one read of the commit's
+    /// object. A commit that is not there is an error.
+    pub async fn commit_parent(&self, hash: &CommitHash) -> Result<Option<CommitHash>> {
+        let bytes = self.resolver.get_commit(&self.store, hash).await?;
+        Ok(Commit::decode(&bytes)?.parent)
+    }
+
     /// The group commit `hash` of this volume records
     /// ([`Engine::set_group`]); `None` for a commit made with none. One
     /// read of the commit's object, found through the volume's base chain

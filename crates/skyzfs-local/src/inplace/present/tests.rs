@@ -381,7 +381,7 @@ fn content_no_write_makes_is_refused() {
     ));
 }
 
-/// Bytes version 1 leaves zero, in the header, after a page's last
+/// Bytes version 2 leaves zero, in the header, after a page's last
 /// slot, and in the slots past the table on its last page, are refused
 /// in every copy of their page (nit 4 of #198's review): a later
 /// version may give them a meaning.
@@ -398,10 +398,12 @@ fn bytes_this_version_leaves_zero_are_refused() {
         let past_table = BODY_AT + used_on_last as usize * SLOT_BYTES;
         let mut places = vec![
             (0, 28),
-            (0, 81),
+            (0, 82),
             (0, 88),
             (0, 119),
             (0, 120),
+            (0, 151),
+            (0, 152),
             (0, SUM_AT - 1),
             (
                 1,
@@ -437,7 +439,94 @@ fn bytes_this_version_leaves_zero_are_refused() {
         let mut based = bytes.clone();
         put(&mut based, &map.write_begin());
         PresentMap::read(&based, shape, Mutants::default()).unwrap();
+        for at in [120, 151, 152] {
+            let mut damaged = based.clone();
+            for c in 0..COPIES {
+                let copy = &mut damaged[c as usize * PAGE..(c as usize + 1) * PAGE];
+                copy[at] = 1;
+                seal(copy);
+            }
+            assert!(
+                matches!(
+                    PresentMap::read(&damaged, shape, Mutants::default()),
+                    Err(Unreadable::Format(_))
+                ),
+                "byte {at} with a base and no pending cut"
+            );
+        }
     }
+}
+
+/// Set `at` to `value` in every copy of the header, sealed again.
+fn damage_header(bytes: &mut [u8], at: usize, value: &[u8]) {
+    for c in 0..COPIES as usize {
+        let copy = &mut bytes[c * PAGE..(c + 1) * PAGE];
+        copy[at..at + value.len()].copy_from_slice(value);
+        seal(copy);
+    }
+}
+
+const CUT: CommittedCut = CommittedCut {
+    state: [0x5a; 16],
+    number: 7,
+    group: 0x0102_0304_0506_0708,
+};
+
+/// M3.1c: the pending cut is written in the header and read back, and
+/// the commit's arrival makes it the base and clears it, with the
+/// header alone to write.
+#[test]
+fn the_pending_cut_is_carried_in_the_header_and_cleared_by_the_advance() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    map.mark(0, 1).unwrap();
+    let mut bytes = file(shape, &map.write_begin());
+    map.set_base([0xab; 32]);
+    map.set_pending(CUT);
+    let writes = map.write_begin_header();
+    assert_eq!(writes.len(), 1, "the header alone");
+    assert!(!map.header_dirty());
+    put(&mut bytes, &writes);
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(read.base(), Some([0xab; 32]));
+    assert_eq!(read.pending(), Some(CUT));
+    assert_eq!(present(&read), vec![0], "the marks are kept");
+    map.advance([0xef; 32]);
+    assert!(map.header_dirty());
+    put(&mut bytes, &map.write_begin_header());
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(read.base(), Some([0xef; 32]));
+    assert_eq!(read.pending(), None);
+    // Nothing to write, nothing written.
+    assert!(map.write_begin_header().is_empty());
+}
+
+/// M3.1c: a file of version 1 is read as one that names no pending cut,
+/// and refused where its pending flag is not zero; a flag that is
+/// neither 0 nor 1 is refused in version 2.
+#[test]
+fn version_1_is_read_with_no_pending_cut_and_a_bad_flag_is_refused() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    map.set_base([0xab; 32]);
+    let bytes = file(shape, &map.write_begin());
+    let mut old = bytes.clone();
+    damage_header(&mut old, 24, &VERSION_NO_PENDING.to_le_bytes());
+    let read = PresentMap::read(&old, shape, Mutants::default()).unwrap();
+    assert_eq!(read.base(), Some([0xab; 32]));
+    assert_eq!(read.pending(), None);
+    let mut flagged = old.clone();
+    damage_header(&mut flagged, 81, &[1]);
+    assert!(matches!(
+        PresentMap::read(&flagged, shape, Mutants::default()),
+        Err(Unreadable::Format(_))
+    ));
+    let mut two = bytes.clone();
+    damage_header(&mut two, 81, &[2]);
+    assert!(matches!(
+        PresentMap::read(&two, shape, Mutants::default()),
+        Err(Unreadable::Format(_))
+    ));
 }
 
 #[test]

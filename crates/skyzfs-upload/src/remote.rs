@@ -123,6 +123,11 @@ pub struct Observed {
     /// and a writer that moves head alone leaves the row naming the
     /// commit it moved head from (F1).
     pub head: CommitHash,
+    /// The parent `head`'s commit records, read as `head_group` is;
+    /// `None` for a volume's first commit. The check of a `cache`
+    /// volume reads it to know whether head is the commit of the cut
+    /// recorded as pending onto its base (M3.1c, `check::descent`).
+    pub head_parent: Option<CommitHash>,
 }
 
 /// Object storage, as the uploader reaches it.
@@ -245,11 +250,13 @@ where
             Some(engine) if at_head(engine) => {}
             Some(engine) if !engine.is_clean() => {
                 let head_group = engine.commit_group(&head.commit).await?;
+                let head_parent = engine.commit_parent(&head.commit).await?;
                 return Ok(Observed {
                     row,
                     head_group,
                     current: false,
                     head: head.commit,
+                    head_parent,
                 });
             }
             _ => {
@@ -273,6 +280,7 @@ where
             head_group: engine.head_group(),
             current: engine.head_commit_hash() == head.commit,
             head: engine.head_commit_hash(),
+            head_parent: engine.head_parent(),
         })
     }
 

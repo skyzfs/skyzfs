@@ -882,11 +882,6 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
         .map_err(|e| format!("the uploader's runtime: {e}"))
 }
 
-/// Why a `cache` volume is served with no uploads: the channel refuses
-/// every cut command with it (`no-upload`).
-const CACHE_TAKES_NO_CUTS: &str = "a cache volume is served with no cuts held and no uploads \
-     until M3.1c (the delta rule) lands";
-
 /// The volume's policy, as its file says; `None` where the file cannot
 /// be read (the store's open then says why).
 fn policy_of(serve: &Serve) -> Option<Policy> {
@@ -894,40 +889,6 @@ fn policy_of(serve: &Serve) -> Option<Policy> {
         .ok()
         .and_then(|dir| skyzfs_local::volume::Volume::read(&dir).ok())
         .map(|volume| volume.policy)
-}
-
-/// The uploads of the volume in `serve.dir`, as [`uploads_of`], and
-/// none for a `cache` volume. Until M3.1c (the delta rule) lands, the
-/// daemon serves a `cache` volume with no cuts held and no uploads (M3
-/// notes, M3.1c; the review of #202): the store refuses an absent block
-/// in a cut's copies and would read one from the image in
-/// `read_cut_from`, which is safe only while nothing takes cuts of it.
-/// Its file `remote` is read for the fetch of its base alone. The
-/// options that ask for cuts or uploads are refused before anything is
-/// touched: `--hold-cuts`, and those of a lease (`--holder`,
-/// `--lease-ttl-s`, `--serve-without-upload`) and `--kill-at-upload`.
-/// The notes say serve "refuses an uploading `remote`"; a `cache`
-/// volume needs its `remote` to read its base, so the conservative
-/// reading taken is that it is served with that `remote` and never
-/// uploads, rather than refused whole.
-fn uploads_for(serve: &Serve) -> Result<Option<Uploads>, String> {
-    if policy_of(serve) != Some(Policy::Cache) {
-        return uploads_of(serve);
-    }
-    let asked = [
-        ("--hold-cuts", serve.hold_cuts),
-        ("--holder", serve.holder.is_some()),
-        ("--lease-ttl-s", serve.lease_ttl_s.is_some()),
-        ("--serve-without-upload", serve.serve_without_upload),
-        ("--kill-at-upload", serve.hooks.kill_at.is_some()),
-    ];
-    if let Some((option, _)) = asked.iter().find(|(_, given)| *given) {
-        return Err(format!(
-            "{} is a cache volume, and {CACHE_TAKES_NO_CUTS}: {option} is refused",
-            serve.dir.display()
-        ));
-    }
-    Ok(None)
 }
 
 /// The fetch of a `cache` volume's absent blocks (M3.1b): `None` for a
@@ -979,16 +940,6 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
 /// object storage, or another holder has its lease.
 fn no_upload_why(uploads: Option<&Uploads>) -> String {
     why_no_upload(uploads.map(|u| u.started().found().map(|(found, _)| found)))
-}
-
-/// [`no_upload_why`], and for a `cache` volume [`CACHE_TAKES_NO_CUTS`]:
-/// the channel refuses every cut command with it.
-fn no_upload_reason(cache: bool, uploads: Option<&Uploads>) -> String {
-    if cache {
-        CACHE_TAKES_NO_CUTS.into()
-    } else {
-        no_upload_why(uploads)
-    }
 }
 
 /// [`no_upload_why`] from what the lease's first look found: `None`
@@ -1124,19 +1075,13 @@ fn upload_ended_said(ended: &Ended) -> String {
 
 fn run(serve: &Serve) -> Result<Exit, String> {
     let boot = boot(serve).map_err(|e| format!("reading the boot id: {e}"))?;
-    // The refusals that build nothing come first: those of a cache
-    // volume's cut options before its fetcher's runtime is started, and
-    // `--read-ahead-kib` on any other volume before its uploader's is.
-    // Each reads the file `remote` only for the volume it builds for.
-    let (mut uploads, mut fetch) = if policy_of(serve) == Some(Policy::Cache) {
-        let uploads = uploads_for(serve)?;
-        (uploads, fetch_of(serve)?)
-    } else {
-        let fetch = fetch_of(serve)?;
-        (uploads_for(serve)?, fetch)
-    };
-    // A cache volume: its channel refuses the cut commands (M3.1c).
-    let fetch_given = fetch.is_some();
+    // The refusal that builds nothing comes first: `--read-ahead-kib` on
+    // a volume that is not a cache volume, before the uploader's runtime
+    // is started. A cache volume takes cuts and uploads like any other
+    // since M3.1c (the delta rule): a cut of it holds only present
+    // blocks, and goes onto head only where head descends from its base.
+    let mut fetch = fetch_of(serve)?;
+    let mut uploads = uploads_of(serve)?;
     // The test build's record of the requests (`--request-log`): opened
     // before the volume or a device is touched, so that a path that
     // cannot be written refuses the serve with nothing to undo.
@@ -1423,6 +1368,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 contents.clone(),
             ));
         }
+        // The read held in the store (`--hold-read-in-store`).
+        hold_in_store(&mut served, serve, Box::new(said_held));
         served
     };
     // Its `publish` lines: the channel's and the uploader's, each on a
@@ -1448,7 +1395,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     if let Some(shown) = uploads.as_ref().and_then(|u| u.started().shown()) {
         board.post_upload(shown);
     }
-    let no_upload = no_upload_reason(fetch_given, uploads.as_ref());
+    let no_upload = no_upload_why(uploads.as_ref());
     let mut uploads = uploads.filter(|u| u.started().found().is_some_and(|(f, _)| f.uploads()));
     // The uploader's calls on the store, answered on the queue's thread
     // between its turns (M2.4c, decision 8), and the channel's `cuts` and
@@ -1488,33 +1435,29 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             // The store goes back to the main thread with the
             // outcome: the volume's lock is held until the main
             // thread lets go of it.
-            pumped(
-                Pump::new(queue, served).with_stop_limit(stop_limit),
-                |pump, ended| {
-                    answer_if_failed(pump, &flags, &|| again.wake());
-                    post(&board, pump);
-                    if !ended {
-                        faults(pump, &flags, &mut fail_after);
-                        // A write of a held cut goes on at the next turn,
-                        // which an idle device would not give without the
-                        // wake.
-                        #[cfg(feature = "test-hooks")]
-                        if commands.turn(flags.command.swap(false, Ordering::SeqCst), pump.target())
-                        {
-                            again.wake();
-                        }
+            pumped(pump_for(queue, served, stop_limit), |pump, ended| {
+                answer_if_failed(pump, &flags, &|| again.wake());
+                post(&board, pump);
+                if !ended {
+                    faults(pump, &flags, &mut fail_after);
+                    // A write of a held cut goes on at the next turn,
+                    // which an idle device would not give without the
+                    // wake.
+                    #[cfg(feature = "test-hooks")]
+                    if commands.turn(flags.command.swap(false, Ordering::SeqCst), pump.target()) {
+                        again.wake();
                     }
-                    // The uploader's call, if one waits, and the channel's
-                    // asks, answered from the store; at the queue's end the
-                    // desk is closed and a call that waits is dropped, with
-                    // the upload under way.
-                    if ended {
-                        desk.close();
-                    } else {
-                        desk.answer(pump.target());
-                    }
-                },
-            )
+                }
+                // The uploader's call, if one waits, and the channel's
+                // asks, answered from the store; at the queue's end the
+                // desk is closed and a call that waits is dropped, with
+                // the upload under way.
+                if ended {
+                    desk.close();
+                } else {
+                    desk.answer(pump.target());
+                }
+            })
         })
     };
     // The test build's refused fetch (`--refuse-one-fetch`): tag 0's
@@ -1928,11 +1871,10 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         }
     }
     if why == Why::Stop {
-        stopper.stop();
         // The pump ends at its limit only at a turn, and a held request
         // may never wake its wait: once the limit has passed, the wait
         // is woken until the queue's thread has ended.
-        wait_for_stop(|| serving.is_finished(), || stopper.stop(), stop_limit);
+        stop_and_wait(|| serving.is_finished(), || stopper.stop(), serve);
     }
     // The store comes back with the outcome and is dropped when this
     // function returns. The volume's lock does not depend on it:
@@ -1967,6 +1909,56 @@ fn stop_limit_of(serve: &Serve) -> Duration {
     )
 }
 
+/// The test build's read held in the store, as `--hold-read-in-store`
+/// asks, if it does: `told` hears when it begins to be held. `run` and
+/// the test of a forced stop with a held read both arm it here.
+#[cfg(feature = "test-hooks")]
+fn hold_in_store<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+    told: skyzfs_local::inplace::OnHold,
+) {
+    if let Some(hold) = serve.hooks.hold_in_store {
+        served.hold_one_read(hold.offset, Duration::from_secs(hold.seconds), Some(told));
+    }
+}
+
+/// What the daemon says when the store begins to hold the read of
+/// `--hold-read-in-store`, on the queue's thread.
+#[cfg(feature = "test-hooks")]
+fn said_held(offset: u64, len: u64) {
+    say(format_args!(
+        "test hooks: the store holds a read of {len} bytes at {offset} (--hold-read-in-store)"
+    ));
+}
+
+/// The queue's pump, with the stop's `limit`, which both callers take
+/// from [`stop_limit_of`] the serve (`--stop-limit-s`). `run` and the
+/// test of a forced stop both build their pump here, so the test covers
+/// `run`'s wiring (R1 of #203's last look). It takes the limit and not
+/// the serve because `run` builds the pump on the queue's own thread.
+fn pump_for<Q, T>(queue: Q, target: T, limit: Duration) -> Pump<Q, T>
+where
+    Q: skyzfs_ublk::pump::Queue,
+    T: skyzfs_ublk::pump::PumpTarget,
+{
+    Pump::new(queue, target).with_stop_limit(limit)
+}
+
+/// Ask the queue's thread to stop (`stop`), then wait for it to end as
+/// [`waited_for_stop`] says, with `serve`'s limit, waking its wait with
+/// `stop` again. `run` and the test of a forced stop both stop through
+/// here.
+fn stop_and_wait(ended: impl Fn() -> bool, stop: impl Fn(), serve: &Serve) {
+    stopped_and_waited(ended, stop, serve, false);
+}
+
+/// [`stop_and_wait`]; with `never_wakes`, as [`waited_for_stop`].
+fn stopped_and_waited(ended: impl Fn() -> bool, stop: impl Fn(), serve: &Serve, never_wakes: bool) {
+    stop();
+    waited_for_stop(ended, stop, stop_limit_of(serve), never_wakes);
+}
+
 /// After a stop was asked of the queue's thread, wait until it has
 /// ended (`ended`), and once `limit` has passed since the call, wake
 /// its wait (`wake`) every [`STOP_LOOK`] until then: the pump ends a
@@ -1977,14 +1969,10 @@ fn stop_limit_of(serve: &Serve) -> Duration {
 /// most one look after the first wake that finds it passed. Before the
 /// limit nothing is woken: an orderly stop is woken by what it waits
 /// for. Looks at `ended` every [`STOP_LOOK`] throughout, so a stop that
-/// drains is seen within one look.
-fn wait_for_stop(ended: impl Fn() -> bool, wake: impl Fn(), limit: Duration) {
-    waited_for_stop(ended, wake, limit, false);
-}
-
-/// [`wait_for_stop`]; with `never_wakes`, the defect that its test
-/// shows it would notice: the wait is never woken, and a stop with a
-/// held request ends only when the queue's own idle time ends its wait.
+/// drains is seen within one look. With `never_wakes`, the defect that
+/// its test shows it would notice: the wait is never woken, and a stop
+/// with a held request ends only when the queue's own idle time ends
+/// its wait.
 fn waited_for_stop(ended: impl Fn() -> bool, wake: impl Fn(), limit: Duration, never_wakes: bool) {
     let asked = Instant::now();
     while !ended() {
@@ -2647,15 +2635,15 @@ mod tests {
         assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
     }
 
-    /// Until M3.1c, a `cache` volume is served with no cuts held and no
-    /// uploads (M3 notes, M3.1c): it has no uploader though it has a
-    /// place, the options that ask for cuts or uploads are refused, its
-    /// channel's refusal says why, and a `complete` volume with a place
-    /// still uploads.
+    /// Since M3.1c, a `cache` volume with a place in object storage is
+    /// served with uploads like a `complete` one: the options that ask for
+    /// cuts or uploads are taken, and the channel's refusal with no
+    /// uploader is the same as for any volume. This changes on purpose
+    /// the test of M3.1b that refused them until the delta rule landed.
     ///
-    /// Mutant: a `cache` volume given uploads, or `--hold-cuts` taken.
+    /// Mutant: a `cache` volume given no uploads, or an option refused.
     #[test]
-    fn a_cache_volume_holds_no_cuts_and_uploads_nothing_until_m3_1c() {
+    fn a_cache_volume_with_a_place_takes_cuts_and_uploads() {
         use skyzfs_local::volume::Volume;
         let keep = tempfile::tempdir().expect("a directory");
         let dir = keep.path();
@@ -2672,43 +2660,19 @@ mod tests {
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
         crate::remote::write(dir, &remote).expect("written");
-        assert!(uploads_for(&serving(dir, "")).expect("served").is_none());
-        #[allow(unused_mut)]
-        let mut options = vec![
+        for option in [
+            "",
             "--hold-cuts",
             "--holder node-a",
             "--lease-ttl-s 5",
             "--serve-without-upload",
-        ];
-        // The test build's option (N4 of the next look at #203).
-        #[cfg(feature = "test-hooks")]
-        options.push("--kill-at-upload put:1");
-        for option in options {
-            let refused = uploads_for(&serving(dir, option)).err().expect(option);
-            assert!(refused.contains("M3.1c"), "{option}: {refused}");
-            let name = option.split(' ').next().unwrap_or(option);
-            assert!(refused.contains(name), "{option}: {refused}");
+        ] {
+            assert!(
+                uploads_of(&serving(dir, option)).expect(option).is_some(),
+                "{option}"
+            );
         }
-        let why = no_upload_reason(true, None);
-        assert!(
-            why.contains("cache volume") && why.contains("M3.1c"),
-            "{why}"
-        );
-        assert_eq!(no_upload_reason(false, None), no_upload_why(None));
-
-        let keep = tempfile::tempdir().expect("a directory");
-        let dir = keep.path();
-        let fs = FsDir::new(dir).expect("a directory");
-        Volume {
-            policy: Policy::Complete,
-            ..volume
-        }
-        .create(&fs)
-        .expect("a volume file");
-        crate::remote::write(dir, &remote).expect("written");
-        assert!(uploads_for(&serving(dir, "--hold-cuts"))
-            .expect("served")
-            .is_some());
+        assert!(!no_upload_why(None).contains("cache"));
     }
 
     /// The lease's holder is `--holder`, or else the host's name and the
@@ -3385,15 +3349,23 @@ mod tests {
     /// queue's wait returns by itself only after 3 s, as the kernel's
     /// after its idle time (20 s there), so it is the wakes that end the
     /// stop in time. And the store, with its fetch still waiting, is
-    /// dropped at once. Mutant: the main thread never wakes the wait,
-    /// and the stop waits for the queue's idle time.
+    /// dropped at once. The pump and the stop go through `run`'s own
+    /// [`pump_for`] and [`stop_and_wait`], with a serve parsed from
+    /// `--stop-limit-s 1` (R1 of #203's last look), so a pump built
+    /// without its limit, the option ignored or the stop not waited for
+    /// all fail here. A stop that never ends fails the test after its
+    /// limit and 5 s more rather than holding it (R2). Mutant: the main
+    /// thread never wakes the wait, and the stop waits for the queue's
+    /// idle time.
     #[test]
     fn a_stop_with_a_read_waiting_for_storage_ends_within_its_limit() {
         use skyzfs_local::fetch::FakeFetch;
         use skyzfs_local::inplace::{create_cache, lock, OpenOptions, Opened, VolumeConfig};
         use skyzfs_local::sim::SimDisk;
-        const LIMIT: Duration = Duration::from_millis(200);
+        const LIMIT: Duration = Duration::from_secs(1);
         fn scenario(never_wakes: bool) -> Result<(), String> {
+            let keep = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let serve = serving(keep.path(), "--stop-limit-s 1");
             let disk = SimDisk::new(1);
             disk.set_write_unit(4096);
             disk.set_page_size(4096);
@@ -3430,17 +3402,15 @@ mod tests {
                 flushed: flushed.clone(),
             };
             let counters = Arc::new(std::sync::Mutex::new(None));
+            let pump = pump_for(queue, served, stop_limit_of(&serve));
             let thread = std::thread::spawn({
                 let counters = counters.clone();
                 move || {
-                    pumped(
-                        Pump::new(queue, served).with_stop_limit(LIMIT),
-                        |pump, ended| {
-                            if ended {
-                                *counters.lock().expect("lock") = Some(pump.counters());
-                            }
-                        },
-                    )
+                    pumped(pump, |pump, ended| {
+                        if ended {
+                            *counters.lock().expect("lock") = Some(pump.counters());
+                        }
+                    })
                 }
             });
             // The read is in the store, waiting for its fetch.
@@ -3452,14 +3422,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let asked = Instant::now();
-            stop_idle(&stop);
-            waited_for_stop(
-                || thread.is_finished(),
+            stopped_and_waited(
+                || thread.is_finished() || asked.elapsed() > LIMIT + Duration::from_secs(5),
                 || stop_idle(&stop),
-                LIMIT,
+                &serve,
                 never_wakes,
             );
             let took = asked.elapsed();
+            if !thread.is_finished() {
+                // The thread is left behind, holding the store.
+                return Err(format!("the stop had not ended after {took:?}"));
+            }
             let (stopped, store) = thread.join().map_err(|_| "the thread panicked")?;
             let dropped = Instant::now();
             drop(store);
@@ -3498,6 +3471,93 @@ mod tests {
             scenario(true).is_err(),
             "the defect, a wait never woken, was not noticed"
         );
+    }
+
+    /// A stop with the read of `--hold-read-in-store` held in the
+    /// store ends as forced, within its limit, with the read left
+    /// unanswered: the store holds it past the stop, which is what the
+    /// rig's course of exit 11 needs (the lead's (b) on #203's R1). The
+    /// hold is armed through `run`'s own [`hold_in_store`], from a serve
+    /// parsed from `--stop-limit-s 1 --hold-read-in-store 60:0`, and the
+    /// pump and the stop go through [`pump_for`] and
+    /// [`stopped_and_waited`] as in `run`.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_stop_with_a_read_held_in_the_store_ends_as_forced() {
+        use skyzfs_local::inplace::{create, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        const LIMIT: Duration = Duration::from_secs(1);
+        let keep = tempfile::tempdir().expect("a directory");
+        let serve = serving(keep.path(), "--stop-limit-s 1 --hold-read-in-store 60:0");
+        let disk = SimDisk::new(1);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"in-place volume.",
+            size_mib: 1,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        create(&disk, &config).expect("the volume");
+        let opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("the open");
+        let mut served = opened.start(None).expect("the start");
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        hold_in_store(
+            &mut served,
+            &serve,
+            Box::new({
+                let held = held.clone();
+                move |offset, len| held.lock().expect("lock").push((offset, len))
+            }),
+        );
+        let stop = Arc::new((
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        ));
+        let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushed = Arc::new(AtomicBool::new(false));
+        let queue = Idle {
+            waits: 0,
+            idle: Duration::from_secs(3),
+            stop: stop.clone(),
+            committed: committed.clone(),
+            flushed: flushed.clone(),
+        };
+        let pump = pump_for(queue, served, stop_limit_of(&serve));
+        let thread = std::thread::spawn(move || pumped(pump, |_, _| {}));
+        let until = Instant::now() + Duration::from_secs(5);
+        while held.lock().expect("lock").is_empty() {
+            assert!(Instant::now() < until, "the read was never held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*held.lock().expect("lock"), vec![(0, 4096)]);
+        let asked = Instant::now();
+        stopped_and_waited(
+            || thread.is_finished() || asked.elapsed() > LIMIT + Duration::from_secs(5),
+            || stop_idle(&stop),
+            &serve,
+            false,
+        );
+        let took = asked.elapsed();
+        assert!(
+            thread.is_finished(),
+            "the stop had not ended after {took:?}"
+        );
+        let (stopped, _store) = thread.join().expect("the queue's thread");
+        assert!(
+            took >= LIMIT && took <= LIMIT + Duration::from_secs(1),
+            "the stop took {took:?}, its limit is {LIMIT:?}"
+        );
+        assert_eq!(stopped, Some(Stopped::Forced { left: 1 }));
+        assert!(committed.lock().expect("lock").is_empty());
+        assert!(flushed.load(Ordering::SeqCst));
     }
 
     /// A queue that hands over three requests at its first wait and

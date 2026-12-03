@@ -247,9 +247,15 @@ pub enum State {
         /// The wait.
         wait: Duration,
     },
-    /// The store kept a committed cut ([`Step::Kept`]): nothing more is
-    /// uploaded by this instance.
+    /// The store kept a committed cut ([`Step::Kept`]), or a `cache`
+    /// volume's present map could not record a change of its base
+    /// ([`Step::BaseNotSynced`], M3.1c): nothing more is uploaded by this
+    /// instance.
     Stopped,
+    /// A `cache` volume's head does not descend from its base
+    /// ([`Step::NoDescent`], M3.1c): nothing is uploaded nor evicted by
+    /// this instance. Why.
+    NoDescent(String),
 }
 
 /// The uploader as the status shows it.
@@ -341,6 +347,15 @@ pub enum RetireRefused {
 /// head or a cut's row as for a publish ([`RemoteError::Conflict`]'s own
 /// text): [`crate::remote::Remote::retire`] gives a missing lease row as
 /// [`RemoteError::Volume`] (L5 of the next look at #175).
+/// `bytes` in lower-case hexadecimal, for a reason in the status.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
 fn retire_failed(e: &RemoteError) -> String {
     match e {
         RemoteError::Conflict => format!(
@@ -611,6 +626,10 @@ where
             driver.publishing().stop();
             return AT_REST;
         }
+        if driver.doing() == Doing::NoDescent {
+            driver.publishing().stop();
+            return AT_REST;
+        }
         // A retire asked is taken first, and alone in its turn: the agent
         // asks one at a time and waits for its answer.
         while let Some(ask) = self.retires.pop_front() {
@@ -672,8 +691,33 @@ where
                 self.state = State::Idle;
                 self.next_wait(now, ended + IDLE)
             }
-            Ok(Step::Kept { .. }) => {
+            Ok(Step::Kept { .. } | Step::BaseNotSynced { .. }) => {
                 self.state = State::Stopped;
+                driver.publishing().stop();
+                AT_REST
+            }
+            Ok(Step::NoDescent {
+                number,
+                head,
+                base,
+                pending,
+            }) => {
+                let pending = match pending {
+                    Some(cut) => format!(
+                        ", with cut {} of group {} of state {} recorded as pending onto it",
+                        cut.number,
+                        cut.group,
+                        hex(&cut.state)
+                    ),
+                    None => ", with no cut recorded as pending onto it".to_string(),
+                };
+                self.state = State::NoDescent(format!(
+                    "cut {number} waits: head {} does not descend from the cache volume's \
+                     base {} as its present map records it{pending}, so nothing is uploaded \
+                     or evicted",
+                    hex(&head),
+                    hex(&base)
+                ));
                 driver.publishing().stop();
                 AT_REST
             }

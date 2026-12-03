@@ -35,6 +35,9 @@
 //! is a usage error:
 //!
 //! - `create --base-pattern SEED`: a base that is not zeros;
+//! - `create --cache-of-head` (with `--endpoint --bucket --volume`): a
+//!   `cache` volume whose base is that volume's head in object storage,
+//!   which uploads to it (M3.1c's rigs);
 //! - `serve --fail-log-after N`: the volume fails, as after a failed
 //!   sync of its image, once N requests that change it are completed:
 //!   writes, write-zeroes and discards. Reads and flushes do not count.
@@ -42,6 +45,11 @@
 //! - `serve --hold-one-request SECONDS:read:OFFSET`,
 //!   `SECONDS:write:OFFSET` or `SECONDS:flush`: the first request of
 //!   that kind that covers that byte is held for so long;
+//! - `serve --hold-read-in-store SECONDS:OFFSET`: the first read that
+//!   covers that byte is held in the store for so long, and not let go
+//!   at a stop: an orderly stop waits for it up to `--stop-limit-s` and
+//!   then ends as forced (exit 11). The daemon says on stderr when it
+//!   begins to hold it (`skyzfs_local::inplace`'s `hold.rs`);
 //! - `serve --boot-id-file PATH`: read the boot id from this file and
 //!   not from the kernel;
 //! - `serve --commit-delay-ms N`: every request's result is given to
@@ -152,14 +160,16 @@ pub const USAGE: &str = "usage:
 /// the module documentation). The kernel rig reads this list to see
 /// what a build takes (`serve --help`, a usage error, prints it).
 pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
-  skyzfsd create ... [--base-pattern SEED]
+  skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]
                  [--refuse-one-commit read|write:OFFSET] [--refuse-one-commit flush]
                  [--refuse-one-fetch start|recovery]
                  [--kill-at-upload put:N|swap:N|manifest:N|publish:N|retire:N]
-                 [--kill-at-upload carry-put:N|carry-swap:N]";
+                 [--kill-at-upload carry-put:N|carry-swap:N]
+                 [--kill-at-upload pending:N|advance:N]
+                 [--hold-read-in-store SECONDS:OFFSET]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.
@@ -281,7 +291,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --depth N (1 to 4096, 64 unless given) is how many requests the
       queue of a device this serve adds takes at once; a device taken
       over keeps its own. On a cache volume it also bounds the memory
-      of the read-ahead: about 3 x depth x the read-ahead (below).
+      of the read-ahead: about 3 x depth x the read-ahead (below), with
+      the depth the device has, which after a take-over is its own.
       SIGTERM or SIGINT stops serve in order: nothing more is taken,
       what the store holds is completed and answered, and serve ends
       with status 0. A request the store holds may wait for long (a read
@@ -353,16 +364,18 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       it, as far as storage answers, the blocks around it: the aligned
       window of N KiB that holds the miss (--read-ahead-kib, 64 to 1024
       and a multiple of 4, 256 unless given). The blocks read so are held
-      in memory, at most about 3 x depth x N KiB for the queue (--depth,
-      64 unless given): 48 MiB at the defaults, and 12 GiB at --depth
+      in memory, at most about 3 x depth x N KiB for the queue (the
+      device's depth: --depth, 64 unless given, or a device's own after
+      a take-over): 48 MiB at the defaults, and 12 GiB at --depth
       4096 --read-ahead-kib 1024. A read waits while storage
       is out of reach; one the commit cannot answer (a block not there,
       or a commit or tree node that fails its hash check) fails, and the
       volume is served on. A block around a miss that cannot be read
-      fails no read but its own. A cache volume holds no cuts and
-      uploads nothing (until the delta rule lands): --hold-cuts,
-      --holder, --lease-ttl-s and --serve-without-upload are refused
-      (status 1) for it. --read-ahead-kib is refused (status 1) for a
+      fails no read but its own. A cache volume takes cuts and uploads
+      as any volume: a cut of it holds only the blocks it holds, and
+      goes onto head only where head descends from the commit it was
+      made from; where head does not, uploads stop and status says why
+      (no_descent). --read-ahead-kib is refused (status 1) for a
       volume that is not a cache volume, and a cache volume with no
       file remote is refused (status 1).
 
@@ -600,6 +613,11 @@ pub struct Create {
     /// `--endpoint --bucket --volume`: the volume's place in object
     /// storage (M2.4c), made there and written in the file `remote`.
     pub remote: Option<Remote>,
+    /// Test hook `--cache-of-head`: a `cache` volume (M3.1c) whose base
+    /// is the head of the volume at `remote`, which must exist, and
+    /// which it uploads to: for the rigs of M3.1c, until `clone` (M3.2)
+    /// makes cache volumes from published snapshots.
+    pub cache_of_head: bool,
 }
 
 /// `serve`: serve the volume until SIGTERM.
@@ -690,6 +708,18 @@ pub struct Hooks {
     pub refuse_fetch: Option<FetchRefusal>,
     /// Where the uploader's thread kills the daemon (`crate::kill`).
     pub kill_at: Option<KillAt>,
+    /// The read the store holds, past a stop.
+    pub hold_in_store: Option<HoldInStore>,
+}
+
+/// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
+/// byte OFFSET is held in the store for SECONDS, whatever a stop asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldInStore {
+    /// For how long.
+    pub seconds: u64,
+    /// The byte the read covers.
+    pub offset: u64,
 }
 
 /// `--kill-at-upload`: the point of an upload at which the uploader's
@@ -711,6 +741,12 @@ pub enum KillAt {
     /// `retire:N`: once the Nth retire's transaction has landed, before
     /// the uploader knows it.
     Retire(u64),
+    /// `pending:N`: on a `cache` volume, once the Nth record of a cut as
+    /// pending is synced, before the commit.
+    Pending(u64),
+    /// `advance:N`: on a `cache` volume, once the Nth advance of the base
+    /// is synced, before the cut is let go.
+    Advance(u64),
     /// `carry-put:N`: once the first segment PUT of the cut chosen to
     /// carry the Nth publish accepted has landed (`crate::kill` says
     /// which cut is chosen).
@@ -865,6 +901,7 @@ const CREATE: &[Opt] = &[
     opt("--endpoint", true, false),
     opt("--bucket", true, false),
     opt("--volume", true, false),
+    opt("--cache-of-head", false, true),
 ];
 
 const SERVE: &[Opt] = &[
@@ -894,6 +931,7 @@ const SERVE: &[Opt] = &[
     opt("--refuse-one-commit", true, true),
     opt("--refuse-one-fetch", true, true),
     opt("--kill-at-upload", true, true),
+    opt("--hold-read-in-store", true, true),
 ];
 
 const VOLUME: &[Opt] = &[opt("--dir", true, false), opt("--run-dir", true, false)];
@@ -1035,6 +1073,17 @@ fn hold(text: &str) -> Result<Hold, UsageError> {
     Ok(Hold { seconds, what })
 }
 
+/// `--hold-read-in-store`: `SECONDS:OFFSET`.
+fn hold_in_store(text: &str) -> Result<HoldInStore, UsageError> {
+    let name = "--hold-read-in-store";
+    let bad = || UsageError::Value(name.into(), "expected SECONDS:OFFSET");
+    let (seconds, offset) = text.split_once(':').ok_or_else(bad)?;
+    Ok(HoldInStore {
+        seconds: number(name, seconds).map_err(|_| bad())?,
+        offset: number(name, offset).map_err(|_| bad())?,
+    })
+}
+
 /// `--refuse-one-commit`: `read:OFFSET`, `write:OFFSET` or `flush`.
 fn refuse(text: &str) -> Result<Held, UsageError> {
     let name = "--refuse-one-commit";
@@ -1079,14 +1128,15 @@ fn refuse_fetch(text: &str) -> Result<FetchRefusal, UsageError> {
 }
 
 /// `--kill-at-upload`: `put:N`, `swap:N`, `manifest:N`, `publish:N`,
-/// `retire:N`, `carry-put:N` or `carry-swap:N`, N from 1.
+/// `retire:N`, `carry-put:N`, `carry-swap:N`, `pending:N` or
+/// `advance:N`, N from 1.
 fn kill_at(text: &str) -> Result<KillAt, UsageError> {
     let name = "--kill-at-upload";
     let bad = || {
         UsageError::Value(
             name.into(),
-            "expected put:N, swap:N, manifest:N, publish:N, retire:N, carry-put:N or carry-swap:N, \
-             N from 1",
+            "expected put:N, swap:N, manifest:N, publish:N, retire:N, carry-put:N, carry-swap:N, \
+             pending:N or advance:N, N from 1",
         )
     };
     let (kind, n) = text.split_once(':').ok_or_else(bad)?;
@@ -1099,6 +1149,8 @@ fn kill_at(text: &str) -> Result<KillAt, UsageError> {
         "retire" => Ok(KillAt::Retire(n)),
         "carry-put" => Ok(KillAt::CarryPut(n)),
         "carry-swap" => Ok(KillAt::CarrySwap(n)),
+        "pending" => Ok(KillAt::Pending(n)),
+        "advance" => Ok(KillAt::Advance(n)),
         _ => Err(bad()),
     }
 }
@@ -1181,13 +1233,31 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     "not a multiple of 1 MiB above zero",
                 ));
             }
+            let remote = remote(&given)?;
+            let cache_of_head = given.flag("--cache-of-head");
+            if cache_of_head && remote.is_none() {
+                return Err(UsageError::Refused(
+                    "--cache-of-head takes its base from object storage: it needs --endpoint, \
+                     --bucket and --volume"
+                        .into(),
+                ));
+            }
+            if cache_of_head && (given.flag("--zero-fill") || given.get("--base-pattern").is_some())
+            {
+                return Err(UsageError::Refused(
+                    "--cache-of-head makes a cache volume, whose blocks are its base's: it takes \
+                     neither --zero-fill nor --base-pattern"
+                        .into(),
+                ));
+            }
             Ok(Command::Create(Create {
                 dir,
                 size,
                 run_dir: run_dir(&given),
                 base_pattern: given.number("--base-pattern")?,
                 zero_fill: given.flag("--zero-fill"),
-                remote: remote(&given)?,
+                remote,
+                cache_of_head,
             }))
         }
         "serve" => {
@@ -1282,6 +1352,10 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .map(refuse_fetch)
                         .transpose()?,
                     kill_at: given.get("--kill-at-upload").map(kill_at).transpose()?,
+                    hold_in_store: given
+                        .get("--hold-read-in-store")
+                        .map(hold_in_store)
+                        .transpose()?,
                 },
             }))
         }
