@@ -1,6 +1,6 @@
 ## Review of #215 at 2f4879dd438b1848f6706b542b31a1644d31907d
 
-**Verdict: nothing blocks the merge.** I found no defect. There are two suggestions (S1, S2) and three nits.
+**Verdict: nothing blocks the merge.** I found no defect. There are two suggestions (S1, S2) and three nits, and none of them blocks.
 
 - **The turn works, and works for the reason given.** In all nine kernel runs I read (the eight dispatches and this head's own run), the group that was open at the raise closed empty on the old timer: 5.12 s open, 0 bytes written, no cut. C1 is the very next group, and it holds A and the kept files (about 441 MB).
 - **The wait cannot hide a split.** `premise_one_group` is computed from the request log alone, and nothing reads `txg-turn.txt`. A split after the turn still reads ERROR, exit 2. The ERROR / FAILED split is unchanged.
@@ -43,7 +43,7 @@
 - **Suggestions.**
   - Refuse an empty map once `c1` exists. The guard on `m1` seems to be there for `handover_blocks`' early returns, where a fault is already set.
   - Read `txg-turn.txt` into the premise's text, and check that C1's group (the cut line's group, which `records_of` already parses as `txg`) is the second group of the turn.
-  - Today the turn is only in the artifact. No job log line and no summary line shows it, so I read it from the artifacts.
+  - Today the turn is only in the artifact. No line of the check's results shows it, and so neither the job log nor the summary does; I read it from the artifacts.
 - **Certainty:** certain, from the made-up log.
 
 #### Nits
@@ -132,15 +132,52 @@ Yes.
 - **Still caught when planted.** Over 10 runs each of the early scenario:
   - the rig's lower bound (`ms >= limit`) replaced by `true`: the early stop read as PASS 10 of 10, so the harness line fails every time;
   - the old 250 ms slack put back: read as PASS 10 of 10, also caught.
-- **The loop.** `bash tests/kernel/test_daemon_forced.sh`, ten runs in a row: LOOP_RESULT.
-- **Under load:** LOAD_RESULT.
+- **The loop.** `bash tests/kernel/test_daemon_forced.sh`, ten runs in a row: 10 of 10 "all passed", about 215 s each, and "a stop that ends just under its limit fails" and "under the limit" ok in every run.
+- **Under load** (four busy loops on four CPUs, load average 4), 30 runs at each value:
+
+| sleep | the server ended | read at | margin before that look |
+|---|---|---|---|
+| `.65` | 1675 to 1704 ms | 1778 to 1796 ms (the eighth look, 30 of 30) | 76 to 117 ms |
+| `.55` | 1559 to 1607 ms | 1780 to 1788 ms (the eighth look, 30 of 30) | 176 to 229 ms |
+
+  No run reached the seventh or the ninth look, and the early stop was read as early 60 of 60. Under load the end spread over 48 ms, and the margin at `.55` stayed above 170 ms. This machine is not a runner, so the rate on CI is not measured here.
 - **On CI**, the daemon rig's no-kernel job ran the harness at this head: "a stop that ends just under its limit fails" ok, "under the limit" ok, all passed.
 
 ---
 
 ### CI on 2f4879d, job by job
 
-CI_RESULT
+75 check runs: 32 success, 1 skipped ("Publish badges") and 42 cancelled. I read the job logs, as the summaries are not served by the API.
+
+**Agent rig 47209684703 (pull request), every part on ubuntu-26.04:**
+
+| part | lines | FAILED / ERROR / MISSED / NA | worst exit |
+|---|---|---|---|
+| a1 | ok 151, INFO 40, the three controls caught | 0 | 0 |
+| a2 | ok 148, INFO 38, the controls caught | 0 | 0 |
+| b | ok 10, INFO 3 | 0 | 0 |
+| bd | ok 14, INFO 4 | 0 | 0 |
+| d | ok 96, INFO 15, the controls caught | 0 | 0 |
+| f | ok 21, INFO 8 | 0 | 0 |
+| fz | ok 21, INFO 8 | 0 | 0 |
+| k | ok 1077, INFO 114, the controls caught | 0 | 0 |
+| r | ok 99, INFO 10, the controls caught | 0 | 0 |
+| rt | ok 131, INFO 3, CAUGHT 3 | 0 | 0 |
+
+- In `bd`: `premise_one_group` held with 107670 blocks in cut 19's map against A's 106496; `txg-turn.txt` reads `42 43 4`, and cut 19 is of group 43 (the table under (1)).
+- `pin_delta` judged two commits with the new note; `pin_carried` held with 118133 blocks put against 116429 changed; `pin_handover` held at 42487 of 42487; `ctl_handover` was caught at copies.
+- The logic job ran `test_agent_bound_check.py` (80 tests) and `test_bound_record.sh`, both green.
+
+**Daemon rig 47209684682.** "the table and its judge (no kernel)" passed, and it runs `test_daemon_forced.sh`. The five kernel jobs were cancelled once it had passed, as the description says. This pull request changes no step of the rig itself, only its harness, so nothing is lost.
+
+**Cancelled, and why that is harmless.**
+- The replay rig 47209685018 and the kernel probe 47209684626 were cancelled about 40 s in. Neither runs nor sources a file this pull request changes.
+- The eight push runs of the branch (47209538953 to 47209539397) were cancelled. For the agent and cache rigs, the pull request's own runs cover the same tree.
+- The cut, cut-daemon, publish, restore and node B rigs source `bound-record.sh` through `cut-record.sh` on every course, but their pull-request paths list `cache-record.sh` and not `bound-record.sh`, so none ran here. This change adds only a constant and a function at the file's top level, and nothing runs when the file is sourced. The cache rig, which does list it, ran and passed on both images. The gap in those path lists is older than this pull request; it may be worth one line each some day.
+
+**Others:** ci (lint, shellcheck, test, unit-arm64, chart-lint, s3-backends), coverage and e2e-tier-a are green.
+
+**On GitHub:** #215 has no review and no comment yet, and no Codex finding.
 
 ---
 
