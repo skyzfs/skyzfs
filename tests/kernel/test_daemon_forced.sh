@@ -63,7 +63,7 @@ on_term() {
     # for one in full.
     if [ -n "$held_id" ] && { { [ "$where" = store ] && [ "$SCEN" != orderly ]; } || [ "$SCEN" = qforced ]; }; then
         # early ends just under the limit, beyond the poll of serve_wait.
-        case $SCEN in early) sleep "$((limit - 1)).65" ;; late) sleep $((limit + 6)) ;; *) sleep "$limit" ;; esac
+        case $SCEN in early) sleep "$((limit - 1)).55" ;; late) sleep $((limit + 6)) ;; *) sleep "$limit" ;; esac
         [ "$SCEN" != answered ] || echo done > "$T/done.$held_id"
         [ "$SCEN" = live ] || echo quiesced > "$T/state"
         [ "$SCEN" = noline ] || line
