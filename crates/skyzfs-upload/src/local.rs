@@ -53,7 +53,8 @@ pub struct Uploadable {
 pub struct CacheBase {
     /// The commit the volume's absent blocks are read from.
     pub base: CommitHash,
-    /// The cut recorded, synced, as about to be committed onto `base`,
+    /// The cut recorded, synced, as about to be committed onto `base`
+    /// (its identity, not a commit: the row binds the two),
     /// before its head swap; `None` where none is (none was recorded
     /// since the base last advanced).
     pub pending: Option<CommittedCut>,

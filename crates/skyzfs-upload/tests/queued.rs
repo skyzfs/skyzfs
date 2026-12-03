@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use skynbd_refs::ObjectRefStore;
 use skyzfs_blk::Buf;
-use skyzfs_local::inplace::{Cut, CutSlice, InPlace};
+use skyzfs_local::inplace::{BaseChange, Cut, CutSlice, InPlace, PRESENT_NAME};
 use skyzfs_local::sim::SimDisk;
 use skyzfs_upload::lease::Keeper;
 use skyzfs_upload::uploader::{State, Uploader};
@@ -265,6 +265,150 @@ async fn a_sync_of_the_copies_under_way_at_the_close_ends_as_failed() {
     .await
     .expect("the call ends at the close");
     let e = synced.expect_err("not synced");
+    assert!(e.to_string().contains("no longer served"), "{e}");
+    let store = queue.join().expect("the queue's thread ends");
+    disk.release_syncs();
+    drop(store);
+}
+
+/// The base a change through the desk advances to, in the tests below.
+const ADVANCED: [u8; 32] = [0xAB; 32];
+
+/// Wait, for at most ten seconds, until the present map's file has
+/// begun more than `before` syncs.
+async fn present_sync_begun(disk: &SimDisk, before: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while disk.syncs_of(PRESENT_NAME) == before {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the header's sync begins");
+}
+
+/// A change of a `cache` volume's base through the desk (M3.1c) is
+/// begun at one turn and answered only at the turn that finds the
+/// header's sync ended: while the disk holds that sync the reply waits,
+/// the queue's thread goes on turning, and no answer waits for the
+/// sync. Once it ends, the reply is `Ok` and the store holds the new
+/// base with no cut pending (B1 of #207's review: the desk's two-turn
+/// answer of the change is the path the daemon runs).
+///
+/// Plants: the desk answers the change as soon as it is begun; the desk
+/// takes the change's end from the copies' sync.
+#[tokio::test]
+async fn a_change_of_the_base_through_the_desk_is_answered_at_the_end_of_its_sync() {
+    const HELD: Duration = Duration::from_millis(400);
+    let fx = Fixture::cache(55).await;
+    let store = fx.start();
+    let disk = fx.disk.clone();
+    disk.hold_syncs_of(PRESENT_NAME);
+    let before = disk.syncs_of(PRESENT_NAME);
+    let (wake, woken) = std::sync::mpsc::channel();
+    let desk = Desk::new(move || {
+        let _ = wake.send(());
+    });
+    let (turns, longest) = (Arc::new(AtomicU64::new(0)), Arc::default());
+    let queue = timed_queue_thread(
+        Arc::clone(&desk),
+        store,
+        woken,
+        Arc::clone(&turns),
+        Arc::clone(&longest),
+    );
+    let mut up = Queued::new(Arc::clone(&desk));
+    let call = tokio::spawn(async move { up.change_base(BaseChange::Advance(ADVANCED)).await });
+    present_sync_begun(&disk, before).await;
+    let at_begin = turns.load(Ordering::SeqCst);
+    tokio::time::sleep(HELD).await;
+    assert!(
+        !call.is_finished(),
+        "the change is not answered while its sync is held"
+    );
+    let during = turns.load(Ordering::SeqCst) - at_begin;
+    assert!(
+        during >= 20,
+        "the queue's thread turned {during} times in {HELD:?} of the held sync"
+    );
+    assert_eq!(disk.held_waiters(), 0, "nobody waits at the held sync");
+    disk.release_syncs();
+    let changed = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the change is answered once its sync ends")
+        .expect("the task");
+    changed.expect("the header is durable");
+    let longest = *longest.lock().expect("the longest");
+    assert!(
+        longest < HELD / 4,
+        "no answer waited for the sync: the longest took {longest:?}"
+    );
+    desk.close();
+    let store = queue.join().expect("the queue's thread");
+    assert_eq!(store.cache_base(), Some(ADVANCED));
+    assert_eq!(store.cache_pending(), None);
+    assert!(!store.is_failed());
+}
+
+/// A change of the base whose header's sync fails, through the desk, is
+/// answered as failed at the turn that finds the sync's end, and the
+/// volume has failed (B1 of #207's review).
+///
+/// Plant: the desk takes the change's end from the copies' sync.
+#[tokio::test]
+async fn a_change_of_the_base_whose_sync_fails_through_the_desk_is_answered_as_failed() {
+    let fx = Fixture::cache(56).await;
+    let store = fx.start();
+    fx.disk.fail_sync_of(PRESENT_NAME);
+    let (wake, woken) = std::sync::mpsc::channel();
+    let desk = Desk::new(move || {
+        let _ = wake.send(());
+    });
+    let queue = queue_thread(Arc::clone(&desk), store, woken);
+    let mut up = Queued::new(Arc::clone(&desk));
+    let changed = tokio::time::timeout(
+        Duration::from_secs(10),
+        up.change_base(BaseChange::Advance(ADVANCED)),
+    )
+    .await
+    .expect("the change is answered at the sync's end");
+    changed.expect_err("the header's sync failed");
+    desk.close();
+    let store = queue.join().expect("the queue's thread");
+    assert!(
+        store.is_failed(),
+        "a failed sync of the header fails the volume"
+    );
+}
+
+/// A change of the base whose sync is under way when the desk closes is
+/// not answered by the store: the uploader's call ends at the close, as
+/// failed, and the queue's thread ends with the sync still held (B1 of
+/// #207's review).
+#[tokio::test]
+async fn a_change_of_the_base_under_way_at_the_close_ends_as_failed() {
+    let fx = Fixture::cache(57).await;
+    let store = fx.start();
+    let disk = fx.disk.clone();
+    disk.hold_syncs_of(PRESENT_NAME);
+    let before = disk.syncs_of(PRESENT_NAME);
+    let (wake, woken) = std::sync::mpsc::channel();
+    let desk = Desk::new(move || {
+        let _ = wake.send(());
+    });
+    let queue = queue_thread(Arc::clone(&desk), store, woken);
+    let mut up = Queued::new(Arc::clone(&desk));
+    let changing = async { up.change_base(BaseChange::Advance(ADVANCED)).await };
+    let closing = async {
+        present_sync_begun(&disk, before).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        desk.close();
+    };
+    let (changed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(changing, closing)
+    })
+    .await
+    .expect("the call ends at the close");
+    let e = changed.expect_err("not changed");
     assert!(e.to_string().contains("no longer served"), "{e}");
     let store = queue.join().expect("the queue's thread ends");
     disk.release_syncs();

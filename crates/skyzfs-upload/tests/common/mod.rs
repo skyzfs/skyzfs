@@ -37,7 +37,7 @@ use skyzfs_local::inplace::{
     CutSlice, HoldCuts, InPlace, Lost, MemRegion, OpenOptions, Opened, VolumeConfig,
 };
 use skyzfs_local::io::Dir;
-use skyzfs_local::sim::SimDisk;
+use skyzfs_local::sim::{LoseAll, SimDisk};
 use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
 use skyzfs_upload::{
     row, Doing, Driver, EngineRemote, Local, Named, Released, Uploadable, ROW_KEY,
@@ -223,6 +223,18 @@ impl Fixture {
         drop(driver);
         self.disk.kill();
         self.region.revive();
+    }
+
+    /// The host lost power: the daemon is gone, every write not yet
+    /// synced is lost ([`LoseAll`]), and the cut state's region on its
+    /// memory file system is lost, so that the next start begins a state
+    /// with a new state id. Only what was made durable is left of the
+    /// volume's directory (B1 of #207's review: a death with
+    /// [`Fixture::died`] loses nothing written, and shows no sync).
+    pub fn power_cut(&mut self, driver: Up) {
+        drop(driver);
+        self.disk.power_cut(LoseAll);
+        self.region = MemRegion::new(words_for(BLOCKS, records_for(BOUND)));
     }
 
     fn run(&mut self, store: &mut InPlace<SimDisk>, op: Op) {

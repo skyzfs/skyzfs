@@ -479,8 +479,12 @@ pub struct VolumeReply {
     /// Whether the channel answers `publish`, U: `false` where it refuses
     /// it `no-upload`, though an uploader may then still run.
     pub uploads: bool,
-    /// The commit the volume was made from, X; `None` where it began
-    /// empty.
+    /// The base the volume's present map recorded when this instance
+    /// started, X: the commit the volume was made from, or, once a cut
+    /// went up, the commit its base was last advanced to (M3.1c). It is
+    /// not kept current while the instance runs: after this instance's
+    /// first commit it is stale (D3 of #207's review). `None` where the
+    /// volume began empty.
     pub base: Option<[u8; 32]>,
 }
 

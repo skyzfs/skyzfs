@@ -347,6 +347,15 @@ pub enum RetireRefused {
 /// head or a cut's row as for a publish ([`RemoteError::Conflict`]'s own
 /// text): [`crate::remote::Remote::retire`] gives a missing lease row as
 /// [`RemoteError::Volume`] (L5 of the next look at #175).
+/// `bytes` in lower-case hexadecimal, for a reason in the status.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
 fn retire_failed(e: &RemoteError) -> String {
     match e {
         RemoteError::Conflict => format!(
@@ -687,10 +696,27 @@ where
                 driver.publishing().stop();
                 AT_REST
             }
-            Ok(Step::NoDescent { number }) => {
+            Ok(Step::NoDescent {
+                number,
+                head,
+                base,
+                pending,
+            }) => {
+                let pending = match pending {
+                    Some(cut) => format!(
+                        ", with cut {} of group {} of state {} recorded as pending onto it",
+                        cut.number,
+                        cut.group,
+                        hex(&cut.state)
+                    ),
+                    None => ", with no cut recorded as pending onto it".to_string(),
+                };
                 self.state = State::NoDescent(format!(
-                    "cut {number} waits: head does not descend from the cache volume's base \
-                     as its present map records it, so nothing is uploaded or evicted"
+                    "cut {number} waits: head {} does not descend from the cache volume's \
+                     base {} as its present map records it{pending}, so nothing is uploaded \
+                     or evicted",
+                    hex(&head),
+                    hex(&base)
                 ));
                 driver.publishing().stop();
                 AT_REST
