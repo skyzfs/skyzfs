@@ -191,7 +191,8 @@ class VerifyPaths(unittest.TestCase):
         nb.tool_run = lambda args, timeout=600: (0, 'snap/t\tc0\t0\nhead\tc1\t1\n' if args[0] == 'refs'
                                                  else 'read\tsnap/t\tc0\t512\n')
 
-        def files(snap, want, seen):
+        def files(snap, want, seen, hang_is_stage=False):
+            self.hang_is_stage = hang_is_stage
             seen.put('import', import_ok, 'stub')
             if import_ok:
                 seen.put('snapshot', True, 'stub')
@@ -248,9 +249,27 @@ class VerifyPaths(unittest.TestCase):
         seen = self.node(False, None).verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
         self.assertEqual(seen.failed(), 'import')
 
-    def test_userland_first_an_abort_on_an_undamaged_image_is_the_rigs(self):
-        with self.assertRaises(RigError):
-            self.node(True, nodeb_check.ZDB_ABORT).verify('v', 'snap/t', 's', {}, damaged=False, userland_first=True)
+    def test_userland_first_an_abort_on_a_published_image_is_its_verdict(self):
+        """A published cut and a control are judged alike on this path
+        (review of #201, B9): zdb's abort is the copies stage's failure."""
+        seen = self.node(True, nodeb_check.ZDB_ABORT).verify('v', 'snap/t', 's', {}, damaged=False, userland_first=True)
+        self.assertEqual(seen.failed(), 'copies')
+        self.assertNotIn('import', seen.stages)
+        self.assertIn('zdb aborted on the published image', seen.text())
+
+    def test_userland_first_another_zdb_error_stays_the_rigs(self):
+        for damaged in (False, True):
+            with self.assertRaises(RigError):
+                self.node(True, 'rig: zdb timed out').verify('v', 'snap/t', 's', {}, damaged=damaged,
+                                                             userland_first=True)
+            self.tearDown()
+
+    def test_only_userland_first_makes_a_hang_a_stage(self):
+        self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=False, userland_first=True)
+        self.assertTrue(self.hang_is_stage)
+        self.tearDown()
+        self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=False)
+        self.assertFalse(self.hang_is_stage)
 
     def test_a_clean_pass(self):
         seen = self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=False)
@@ -331,6 +350,40 @@ class SnapshotPaths(unittest.TestCase):
         self.assertIsNone(seen.failed())
         seen = self.reader((0, 'H\tf.0\t' + 'a' * 64 + '\n', ''), want)
         self.assertEqual(seen.failed(), 'files')
+
+    # verify's userland_first: a step that does not end on an image zdb
+    # found whole is its stage's failure, Seen.hung names it, and the pool
+    # is not touched again (review of #201, B9).
+    def hung(self, answers):
+        nb, seen = self.calls(answers)
+        touched = []
+        inner = nodeb_check.run
+
+        def run(cmd, timeout=None):
+            touched.append(cmd[0] if cmd[0] not in ('zpool', 'zfs') else f'{cmd[0]} {cmd[1]}')
+            return inner(cmd, timeout)
+        nodeb_check.run = run
+        nb.snapshot_files('s24', {}, seen, hang_is_stage=True)
+        return seen, touched
+
+    def test_a_hang_is_its_stage_with_hang_is_stage(self):
+        ok = (0, 'skzcut@s24\n', '')
+        for stage, answers in (('import', {'zpool import': (124, 'TIMEOUT after 180s; left behind', '')}),
+                               ('snapshot', {'zfs list': (124, '', '')}),
+                               ('mount', {'zfs list': ok, 'mount': (124, '', '')}),
+                               ('files', {'zfs list': ok, sys.executable: (124, '', '')})):
+            with self.subTest(stage):
+                seen, touched = self.hung(answers)
+                self.assertEqual((seen.failed(), seen.hung), (stage, stage))
+                self.assertIn('did not end', seen.text())
+                self.assertNotIn('umount', touched)
+                self.assertNotIn('zpool export', touched)
+
+    def test_a_command_that_cannot_start_stays_the_rigs_with_hang_is_stage(self):
+        nb, seen = self.calls({'zpool import': (127, 'zpool: not found', '')})
+        with self.assertRaises(RigError):
+            nb.snapshot_files('s24', {}, seen, hang_is_stage=True)
+        self.assertIsNone(seen.hung)
 
     def test_an_export_that_fails_after_the_rigs_error_keeps_both(self):
         with self.assertRaises(RigError) as e:

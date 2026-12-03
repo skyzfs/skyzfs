@@ -245,6 +245,9 @@ class Seen:
 
     def __init__(self):
         self.stages = {}
+        # The stage whose kernel step did not end (userland_first only):
+        # the machine is not clean after it.
+        self.hung = None
 
     def put(self, stage, ok, detail):
         self.stages[stage] = (ok, flat(detail))
@@ -330,7 +333,13 @@ class NodeB:
         the kernel sees the image, and an image it finds damaged is never
         imported. A damaged pool's import or read can park a kernel thread
         for good (run 47041021840: zdb aborts on that control's feature ZAP,
-        and node B's kernel steps did not return in two hours)."""
+        and node B's kernel steps did not return in two hours). On this
+        path a published cut and a control are judged alike (review of
+        #201, B9): zdb's abort is the copies stage's failure on either, and
+        a kernel step that does not end on an image zdb found whole is its
+        stage's failure, with Seen.hung naming it; the caller stops using
+        the machine after it. The kernel-first path keeps both as the rig's
+        error (review of #97)."""
         seen = Seen()
         rc, out = self.tool_run(['refs', '--volume', volume])
         if rc:
@@ -375,20 +384,33 @@ class NodeB:
         """verify()'s stages with zdb first: an image whose copies fail is not imported."""
         rc, text, _ = run(['zdb', '-e', '-p', self.img, '-bbbbb', POOL], 600)
         failed, d2, counts = replay_check.every_copy_verdict(rc, text, self.image)
-        if damaged and failed == ZDB_ABORT:
-            seen.put('copies', False, f'zdb aborted on the damaged image: {d2}; not imported')
+        if failed == ZDB_ABORT:
+            seen.put('copies', False, f"zdb aborted on the {'damaged' if damaged else 'published'} image: {d2}; "
+                     'not imported')
             return seen
         if failed and failed.startswith('rig:'):
             raise RigError(f'{failed}: {d2}')
         if failed:
             seen.put('copies', False, f'{failed}: {d2}; not imported')
             return seen
-        self.snapshot_files(snap, want, seen)
+        self.snapshot_files(snap, want, seen, hang_is_stage=True)
+        if seen.hung:
+            return seen
         seen.put('copies', True, f"{counts.get('blocks', 0)} blocks, {counts.get('copies', 0)} copies")
         return seen
 
-    def snapshot_files(self, snap, want, seen):
-        """Import read-only, mount POOL@snap, compare: the stages import, snapshot, files."""
+    def snapshot_files(self, snap, want, seen, hang_is_stage=False):
+        """Import read-only, mount POOL@snap, compare: the stages import, snapshot, files.
+        A step that does not end is the rig's error, or with hang_is_stage
+        (verify's userland_first) its stage's failure, with seen.hung, and
+        the pool is not touched again (no umount, no export)."""
+
+        def hung(stage, step, rc, out):
+            if not (hang_is_stage and rc == 124):
+                return False
+            seen.put(stage, False, f'{step} did not end: {flat(out)[-300:]}')
+            seen.hung = stage
+            return True
         rc, out, _ = run(['zpool', 'list', '-H', '-o', 'name', POOL], 60)
         if rc == 0:
             raise RigError(f'a pool named {POOL} is still imported')
@@ -401,6 +423,8 @@ class NodeB:
         try:
             rc, out, _ = run(['zpool', 'import', '-d', loop, '-o', 'readonly=on', '-o', 'cachefile=none', '-N', '-f',
                               '-R', self.alt] + (['-m'] if self.logdev else []) + [POOL], 180)
+            if hung('import', 'zpool import', rc, out):
+                return
             if rc in replay_check.RIG_RC:
                 raise RigError(f'zpool import: {replay_check.stage("import", rc)}')
             seen.put('import', rc == 0, flat(out)[:300] if rc else
@@ -411,6 +435,8 @@ class NodeB:
             rc, out, _ = run(['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name', POOL], 60)
             # An empty list is a pool without snapshots; a list that did
             # not come is the rig's error, not a missing snapshot.
+            if hung('snapshot', 'zfs list of the snapshots', rc, out):
+                return
             if rc:
                 raise RigError(f'zfs list of the snapshots: {replay_check.stage("zfs list", rc)}: {flat(out)[:200]}')
             have = out.split()
@@ -420,6 +446,8 @@ class NodeB:
                 return
             seen.put('snapshot', True, f'{POOL}@{snap} is listed')
             rc, out, _ = run(['mount', '-t', 'zfs', '-o', 'ro', f'{POOL}@{snap}', self.mnt], 60)
+            if hung('mount', f'mount of {POOL}@{snap}', rc, out):
+                return
             if rc in replay_check.RIG_RC:
                 raise RigError(f'mount of {POOL}@{snap}: {replay_check.stage("mount", rc)}')
             if rc:
@@ -431,6 +459,8 @@ class NodeB:
             # of a damaged pool can sleep in the kernel for good, and the
             # rig with it (run 47041021840, the power-cut rig's control).
             rc, out, _ = run([sys.executable, '-I', '-c', DIGEST, self.mnt], FILES_S)
+            if hung('files', f'the read of the files of {POOL}@{snap}', rc, out):
+                return
             if rc:
                 raise RigError(f'reading the files of {POOL}@{snap}: '
                                f'{replay_check.stage("files", rc) if rc in replay_check.RIG_RC else f"exit {rc}"}: '
@@ -447,6 +477,9 @@ class NodeB:
             pending = e
             raise
         finally:
+            if seen.hung:
+                # The pool is not touched again: a step on it did not end.
+                mounted = imported = False
             if mounted:
                 run(['umount', self.mnt], 60)
             if imported:

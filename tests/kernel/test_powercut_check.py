@@ -422,6 +422,8 @@ class Fake:
 
     def reset(self):
         self.resets += 1
+        if getattr(self, 'reset_raises', None):
+            raise self.reset_raises
 
 
 class OnePrefix(unittest.TestCase):
@@ -461,6 +463,43 @@ class OnePrefix(unittest.TestCase):
         self.assertEqual(results[1]['failed'], 'import')
         self.assertIn('left behind: zpool import: stat D; wchan spl_panic', results[1]['abort'])
         self.assertIsNone(ctl)
+
+
+class Later(unittest.TestCase):
+    """An error outside a prefix's make() keeps the verdicts reached before
+    it (second look at #201, D12)."""
+
+    def test_a_reset_that_fails_before_the_control_is_the_controls(self):
+        fake = Fake({10: ('files', '1 missing')})
+        fake.reset_raises = pc.RigError('cp of the frozen bucket: No space left on device')
+        results, ctl = pc.check_plan(fake, OnePrefix.PLAN, [])
+        self.assertEqual(len(results), 3)
+        self.assertTrue(ctl['rig'])
+        self.assertIn('No space left', ctl['abort'])
+        lines, code = pc.judge(results, ctl, Judge.COUNTS, Judge.OK)
+        d = {k: v for k, v, _, _ in lines}
+        self.assertEqual((d['pin_every_prefix'], d['rig_stopped'], d['ctl_map'], code), ('FAILED', 'ERROR', 'ERROR', 1))
+
+    def test_an_error_after_a_verdict_keeps_it(self):
+        results = [res(10, ok=False, failed='files', detail='1 missing'), res(11)]
+        lines, code = pc.judged_so_far(results, Judge.COUNTS, Judge.OK, 'OSError: No space left on device')
+        d = {k: (v, t) for k, v, _, t in lines}
+        self.assertEqual(code, 1)
+        self.assertEqual(d['pin_every_prefix'][0], 'FAILED')
+        self.assertEqual(d['rig'], ('ERROR', 'OSError: No space left on device'))
+        self.assertEqual(d['ctl_map'], ('ERROR', "not tried: the run ended in the rig's error"))
+        self.assertEqual([k for k, _, _, _ in lines].count('ctl_map'), 1)
+
+    def test_an_error_alone_is_the_rigs(self):
+        lines, code = pc.judged_so_far([res(10)], Judge.COUNTS, Judge.OK, 'boom')
+        self.assertEqual(code, 2)
+        lines, code = pc.judged_so_far([], None, None, 'no log')
+        self.assertEqual((lines, code), ([('rig', 'ERROR', 'rig', 'no log')], 2))
+
+    def test_a_failed_premise_still_makes_it_the_rigs(self):
+        results = [res(10, ok=False, failed='files', detail='1 missing')]
+        _, code = pc.judged_so_far(results, Judge.COUNTS, [('premise_delta', False, 'x')], 'boom')
+        self.assertEqual(code, 2)
 
 
 class Serve(unittest.TestCase):
@@ -505,6 +544,99 @@ class Serve(unittest.TestCase):
         self.assertRegex(b1, r'^[0-9a-f-]{36}$')
         # Gone after the prefix, as after a power cut.
         self.assertFalse(os.path.exists(r1) or os.path.exists(r1 + '.boot'))
+
+
+
+class Steps(unittest.TestCase):
+    """_steps with the daemon, the commands and node B stubbed: what is a
+    verdict on node A, and the path node B takes (plants of the second
+    look at #201, and B9)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        p = pc.PowerCut.__new__(pc.PowerCut)
+        p.a = types.SimpleNamespace(skyzfsd='skyzfsd', volume_name='cut-pc', pool_mnt='/skzcut')
+        p.alt = os.path.join(self.d, 'alt')
+        p.records, p.manifest = [], []
+        counters = {'intent_state': 'taken_up', 'upload_rule': 'delta', 'uploaded': '3', 'uploaded_whole': '0'}
+        p.status = lambda vol, run_dir, boot: dict(counters)
+        self.verify_args = []
+
+        class NodeB:
+            def __init__(nb, pdir, logdev):
+                pass
+
+            def verify(nb, volume, ref, snap, want, damaged, userland_first=False):
+                self.verify_args.append((damaged, userland_first))
+                seen = pc.nodeb_check.Seen()
+                seen.put('copies', True, 'stub')
+                seen.hung = self.hung
+                if self.hung:
+                    seen.put(self.hung, False, 'did not end')
+                return seen
+        self.hung = None
+        for mod, name, new in ((pc.nodeb_check, 'NodeB', NodeB), (pc, 'due_files', lambda records, n: 0),
+                               (pc.rd, 'ready_device', lambda text: ('/dev/null',)), (pc, 'run', self.fake_run)):
+            self.addCleanup(setattr, mod, name, getattr(mod, name))
+            setattr(mod, name, new)
+        self.answers, self.timeouts = {}, {}
+        self.p = p
+
+    def fake_run(self, cmd, timeout=300):
+        key = 'digest' if cmd[0] == sys.executable else 'publish' if cmd[0] == 'python3' else \
+            f'{cmd[0]} {cmd[1]}' if cmd[0] in ('zpool', 'zfs') else cmd[0]
+        if key == 'publish':
+            with open(cmd[cmd.index('--manifest-out') + 1], 'w') as f:
+                f.write('')
+        self.timeouts[key] = timeout
+        return self.answers.get(key, (0, 'done ok\n' if key == 'publish' else '', 0.0))
+
+    def steps(self, hooks=()):
+        pdir = os.path.join(self.d, 'p')
+        os.makedirs(pdir, exist_ok=True)
+        out, err = os.path.join(pdir, 'serve.out'), os.path.join(pdir, 'serve.err')
+        for f in (out, err):
+            open(f, 'w').close()
+        proc = types.SimpleNamespace(poll=lambda: None, send_signal=lambda s: None, wait=lambda t=None: 0,
+                                     returncode=None)
+        info = {'n': 7}
+        state = {'imported': False, 'boot': os.path.join(self.d, 'boot')}
+        got = self.p._steps(proc, 'vol', 'run', pdir, out, err, hooks, info, state)
+        return got, info
+
+    def test_a_prefix_and_the_control_take_one_node_b_path(self):
+        self.assertEqual(self.steps()[0], (None, ''))
+        self.assertEqual(self.steps((pc.CTL_HOOK,))[0], (None, ''))
+        self.assertEqual(self.verify_args, [(False, True), (True, True)])
+
+    def test_node_as_kernel_steps_have_their_limits(self):
+        self.steps()
+        self.assertEqual((self.timeouts['zpool import'], self.timeouts['digest']), (pc.IMPORT_S, pc.FILES_S))
+
+    def test_an_import_that_does_not_end_is_a_verdict(self):
+        self.answers['zpool import'] = (124, 'TIMEOUT after 300s', 0.0)
+        (failed, detail), _ = self.steps()
+        self.assertEqual(failed, 'import')
+        self.assertIn('did not return', detail)
+        self.answers['zpool import'] = (127, 'zpool: not found', 0.0)
+        self.assertEqual(self.steps()[0][0], 'rig: import')
+
+    def test_a_files_read_that_does_not_end_is_a_verdict(self):
+        self.answers['digest'] = (124, 'TIMEOUT after 600s', 0.0)
+        (failed, detail), _ = self.steps()
+        self.assertEqual(failed, 'files')
+        self.assertIn('did not return', detail)
+        self.answers['digest'] = (1, 'Traceback', 0.0)
+        self.assertEqual(self.steps()[0][0], 'rig: files')
+
+    def test_a_node_b_step_that_does_not_end_fails_the_prefix_and_stops_the_run(self):
+        self.hung = 'import'
+        (failed, _), info = self.steps()
+        self.assertEqual(failed, 'node B')
+        self.assertIn("node B's import did not end", info['abort'])
+        self.hung = None
+        self.assertNotIn('abort', self.steps()[1])
 
 
 if __name__ == '__main__':

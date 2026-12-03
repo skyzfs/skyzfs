@@ -15,11 +15,19 @@ DEV_BYTES is the volume's size (cut-record.sh's CUT_CHECK argument).
 Environment: as nodeb_check.py's. The volume in object storage is
 `cut-NAME`. Each line of results.tsv is KEY, VERDICT, [what it rests
 on] and the detail, as agent_check.py's. Exit 1 when the course itself
-saw the daemon or the agent fail (course_PIN); else 2 when a premise does
-not hold (the course did not make what it names, and the pins rest on
+saw the daemon or the agent fail (course_PIN) or one of pin_published,
+pin_nodeb and pin_no_mismatch FAILED (FREE_PINS: they judge what was
+published whatever the set-up was); else 2 when a premise does not hold
+(the course did not make what it names, and the other pins rest on
 nothing); else 1 when a line is FAILED (a verdict against the daemon or
 the agent, or a control missed, against the rig's check), even beside
 the rig's own error; else 2 for the rig's own error; else 0.
+
+Node B judges every image in userland first (nodeb_check's
+userland_first): zdb, which can be killed, before the kernel's import,
+and an image zdb finds damaged is never imported. A kernel step that
+does not end is the stage's failure; the controls after it are not
+tried (ERROR), as the pool may be parked in the kernel.
 
 Both courses:
 - course_PIN (server): what the course saw the agent or the daemon do
@@ -47,9 +55,9 @@ Both courses:
   the first commit: the uploader never found its row at odds with a cut,
   as it does when the abandoned map does not reach the cut after it.
 - pin_nodeb (kernel and server): node B, which has only the bucket,
-  imports snap/T read-only, finds pool@T, mounts it, compares T's files
-  with node A's digests and checks every copy of every block the pool
-  reaches (nodeb_check.py's stages).
+  checks every copy of every block the pool reaches with zdb, imports
+  snap/T read-only, finds pool@T, mounts it and compares T's files with
+  node A's digests (nodeb_check.py's stages).
 - ctl_digest: node B on snap/T with one of T's digests changed must fail
   at its files: the comparison is live. Missed, or caught at another
   stage, is a verdict against the rig's check (exit 1).
@@ -82,7 +90,12 @@ aboundd (the delta; K0 the base, C1 the cut abandoned, U as above):
   freeze and before the status read after it, and its map (the blocks
   the request log writes between K0's cut and C1's) holds at least A's
   blocks: A went in one group, so the copies that pass the bound are
-  C1's.
+  C1's. Where it fails, the line gives the dmu_tx counters that moved.
+- obs_dmu_tx (INFO): the kstat /proc/spl/kstat/zfs/dmu_tx before the
+  kept files and after A's sync: the transactions assigned, and the
+  counters of a wait for a later group that moved (dmu_tx_quota is the
+  space reservation, which bound-record.sh lifts with
+  spa_asize_inflation 1 for A's write; dmu_tx_dirty_* the dirty data).
 - pin_delta (server): no cut went up whole from the base to the first
   commit (`uploaded_whole` unchanged), and the first commit's rule is
   delta where the read counts one commit: U went up onto K0's row.
@@ -91,14 +104,23 @@ aboundd (the delta; K0 the base, C1 the cut abandoned, U as above):
   request log changes between K0's cut and U's: C1's blocks, which only
   the map U took from it names, among them. Where the read counts more
   than one commit, the sum is judged, and the line says so.
+- pin_handover (server): snap/T differs from the base in at least one of
+  the blocks only C1's map named (those of A and of the kept files, of
+  random data, that no later write changed until U). A snap/T with the
+  base's content in every one of them is what a map dropped at the
+  abandonment leaves (second look at #201, B8); the control is then not
+  built (INFO), as snap/T already is the image it would make.
 - ctl_handover: snap/T's image (from node B) with K0's content put back
   in the blocks C1's map names and no later write changed (C1's own,
   which U holds only through the handed map), put by the stand-in as
   `cut-NAME-handover` and its snap/T judged by node B with zdb first
   (userland_first; an image zdb finds damaged is never imported). It
   must fail at the import, the snapshot, the mount, the files or the
-  copies. Missed is a verdict against the rig's check (exit 1); a
-  control with no block to damage is not built (ERROR).
+  copies; caught at the refs or the content is the rig's error (the
+  stand-in's put went wrong). Missed is a verdict against the rig's
+  check (exit 1); where the later writes changed every block of C1's
+  map, no block tells a handed map from a dropped one: not built
+  (ERROR).
 - obs_handover (INFO): C1's blocks, those of them no later write
   changed, and those whose content the control changes.
 """
@@ -121,6 +143,14 @@ BLOCK = 4096
 # Where node B's control is caught (nodeb_check's stages past the get).
 CTL_STAGES = ('import', 'snapshot', 'mount', 'files', 'copies')
 MISMATCH_KEYS = ('upload_mismatches', 'upload_abandoned_at_mismatch')
+# Pins that hold for any publish, whatever the course set up: a premise
+# that fails does not make them rest on nothing (second look at #201,
+# D11). The others (pin_first_after, pin_held, pin_whole, pin_delta,
+# pin_carried, pin_handover, the controls) rest on the set-up.
+FREE_PINS = ('pin_published', 'pin_nodeb', 'pin_no_mismatch')
+# The dmu_tx kstat's counters of a transaction that waited for a later
+# group (dmu_tx_assign's ERESTART causes), read around A's write.
+DMU_TX = '/proc/spl/kstat/zfs/dmu_tx'
 
 
 def flat(text):
@@ -391,12 +421,14 @@ class Judge:
         self.failed = False
         self.error = False
         self.premise_failed = False
-        # A verdict the course itself saw (course_PIN) rests on no premise.
+        # A verdict the course itself saw (course_PIN), and a pin that holds
+        # for any publish whatever the set-up (FREE_PINS), rest on no premise.
         self.course_failed = False
+        self.free_failed = False
 
     @property
     def rc(self):
-        if self.course_failed:
+        if self.course_failed or self.free_failed:
             return 1
         if self.premise_failed:
             return 2
@@ -409,6 +441,8 @@ class Judge:
     def holds(self, key, bad, rests, good):
         if bad:
             self.failed = True
+            if key in FREE_PINS:
+                self.free_failed = True
             self.put(key, 'FAILED', rests, '; '.join(bad))
         else:
             self.put(key, 'ok', rests, good)
@@ -504,19 +538,48 @@ def published_pin(c, j, named, t):
     return j.holds('pin_published', bad, 'server', f'snap/{t} published after the thaw'), got
 
 
+def read_kstat(text):
+    """A kstat file (two header lines, then `name type value`) -> {name: int}."""
+    out = {}
+    for ln in text.splitlines()[2:]:
+        f = ln.split()
+        if len(f) == 3 and f[2].isdigit():
+            out[f[0]] = int(f[2])
+    return out
+
+
+def dmu_tx_delta(before, after):
+    """The dmu_tx kstat's counters that moved during A's write: which
+    limit made a write wait for a later group (dmu_tx_quota: the space
+    reservation, spa_asize_inflation's; dmu_tx_dirty_*: the dirty data
+    limits; dmu_tx_memory_*: the ARC)."""
+    b, a = read_kstat(before), read_kstat(after)
+    if not b or not a:
+        return 'not recorded'
+    moved = [f'{k} +{a[k] - b[k]}' for k in sorted(a) if k in b and a[k] != b[k] and k != 'dmu_tx_assigned']
+    return (f"{a.get('dmu_tx_assigned', 0) - b.get('dmu_tx_assigned', 0)} transactions assigned; "
+            + (', '.join(moved) if moved else 'no wait counted'))
+
+
 def nodeb_pins(c, j, nb, vol, t):
     """pin_nodeb and ctl_digest; T's digests."""
     want = nodeb_check.read_sums(c.text(os.path.join('..', f'snap-{t}.sha256')))
     if not want:
         raise RigError(f'snap-{t}.sha256 lists no file')
-    s = nb.verify(vol, f'snap/{t}', t, want, damaged=False)
+    # zdb before the kernel, as for the control (review of #201, B9): a
+    # damaged published cut is node B's failure and is never imported.
+    s = nb.verify(vol, f'snap/{t}', t, want, damaged=False, userland_first=True)
     failed = s.failed()
     j.holds('pin_nodeb', [f'node B failed at {failed}: {s.text()}'] if failed else [], 'kernel and server', s.text())
-    ctl = nb.verify(vol, f'snap/{t}', t, changed_digest(want), damaged=False)
+    if s.hung:
+        j.error = True
+        j.put('ctl_digest', 'ERROR', 'rig', f"not tried: node B's {s.hung} did not end on snap/{t}")
+        return want, s.hung
+    ctl = nb.verify(vol, f'snap/{t}', t, changed_digest(want), damaged=False, userland_first=True)
     st = ctl.failed()
     j.holds('ctl_digest', [] if st == 'files' else [f"{'missed' if st is None else 'caught at ' + st}: {ctl.text()}"],
             'shows that the check works', 'caught at files')
-    return want
+    return want, None
 
 
 def judge_abound(name, c, dev_bytes, j):
@@ -576,11 +639,14 @@ def judge_aboundd(name, c, dev_bytes, j):
     if len(fill) != 3 or not all(x.isdigit() for x in fill):
         raise RigError(f'b/fill.txt is not the available bytes, the filler and A in MiB: {fill!r}')
     a_blocks = int(fill[2]) << 20 >> 12
+    tx = dmu_tx_delta(c.text('dmu_tx-before.txt', need=False), c.text('dmu_tx-after.txt', need=False))
     if m1 and len(m1) < a_blocks:
-        one_f.append(f'cut {k0 + 1} names {len(m1)} blocks, fewer than A\'s {a_blocks}: A went in more than one group')
+        one_f.append(f'cut {k0 + 1} names {len(m1)} blocks, fewer than A\'s {a_blocks}: A went in more than one group '
+                     f'(dmu_tx during A: {tx})')
     j.premise('premise_one_group', one_f,
               f'cut {k0 + 1} after the freeze, {len(m1)} blocks in its map (A {a_blocks})' if m1 else
               f'cut {k0 + 1} after the freeze')
+    j.put('obs_dmu_tx', 'INFO', 'kernel', f'during A\'s write: {tx}')
     j.premise('premise_abandoned', judge_abandoned(frozen, num(base, 'cuts_abandoned') or 0, up0),
               f"{frozen.get('cuts_abandoned')} cut(s) abandoned at the bound in all, "
               f"{base.get('cuts_abandoned')} before the freeze; none uploaded while frozen")
@@ -612,8 +678,12 @@ def judge_aboundd(name, c, dev_bytes, j):
                     f'{put} blocks put, {len(upto_u)} changed from cut {k0} to cut {u}, {len(only1)} of them only '
                     f'in cut {k0 + 1}' + (' (more than one commit in the read: the sum judged)' if many else ''))
     nb = nodeb_check.NodeB(c.rdir, None)
-    want = nodeb_pins(c, j, nb, f'cut-{name}', t)
+    want, hung = nodeb_pins(c, j, nb, f'cut-{name}', t)
     if not seen:
+        return
+    if hung:
+        j.error = True
+        j.put('ctl_handover', 'ERROR', 'rig', f"not tried: node B's {hung} did not end on snap/{t}")
         return
     ctl = os.path.join(os.path.dirname(image), f'{name}-handover.img')
     try:
@@ -624,10 +694,20 @@ def judge_aboundd(name, c, dev_bytes, j):
         j.put('obs_handover', 'INFO', 'server',
               f'cut {k0 + 1} named {len(m1)} blocks, {len(only1)} of them changed by no later write until cut {u}; '
               f'the control puts back the base\'s content in {n} that differ')
-        if not n:
-            j.premise_failed = True
+        if not only1:
+            j.error = True
             j.put('ctl_handover', 'ERROR', 'rig',
-                  'not built: no block only the abandoned map names differs from the base')
+                  f'not built: no block of cut {k0 + 1}\'s map was left unchanged by the later writes')
+            return
+        # Blocks of A and of the kept files, random data: a snap/T that
+        # holds the base's content in every one of them is what a map
+        # dropped at the abandonment leaves (second look at #201, B8).
+        j.holds('pin_handover', [] if n else [
+            f'snap/{t} holds the base\'s content in every one of the {len(only1)} blocks only cut {k0 + 1}\'s '
+            f'map named: that map did not reach cut {u}'], 'server',
+            f'snap/{t} differs from the base in {n} of the {len(only1)} blocks only cut {k0 + 1}\'s map named')
+        if not n:
+            j.put('ctl_handover', 'INFO', 'rig', 'not built: snap/T is already what it would make (pin_handover)')
             return
         nb.put(f'cut-{name}-handover', ctl, t)
     finally:

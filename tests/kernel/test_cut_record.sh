@@ -273,11 +273,12 @@ is "a status older than its row five times is the rig's error" "$(looked 0 1 5)"
 # it has no holes and its first writes are copied; boundsparse's is not
 # (M2.4e). The course's settings, as record() has them, then the create.
 course=$(sed -n '/^record() {$/,/^}$/p' "$SCRIPT" | sed -n '/^    case \$1 in$/,/^    esac$/p')
-is "record() sets the courses' settings: bound's and abound's (the agent rig's bound course)" \
-    "$(grep -c 'CREATE_ARGS' <<< "$course")" 2
+is "record() sets the courses' settings: bound's, abound's and aboundd's (the agent rig's bound courses)" \
+    "$(grep -c 'CREATE_ARGS' <<< "$course")" 3
 args_for() { ( CREATE_ARGS=(); set -- "$1"; eval "$course"; echo "${CREATE_ARGS[*]}" ) 2>&1; }
 is "bound: --zero-fill" "$(args_for bound)" "--zero-fill"
 is "abound: --zero-fill" "$(args_for abound)" "--zero-fill"
+is "aboundd: --zero-fill" "$(args_for aboundd)" "--zero-fill"
 is "boundsparse: sparse" "$(args_for boundsparse)" ""
 is "life: sparse" "$(args_for life)" ""
 is "the create takes the course's arguments" \

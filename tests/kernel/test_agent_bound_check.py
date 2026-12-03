@@ -47,16 +47,23 @@ class FakeNodeB:
     calls = []
     raises = None
     ctl_stage = 'files'
+    hangs = None
+    userland = []
 
     def __init__(self, rdir, logdev):
         self.rdir, self.logdev = rdir, logdev
 
     def verify(self, volume, ref, snap, want, damaged, userland_first=False):
         FakeNodeB.calls.append((volume, ref, snap, damaged))
+        FakeNodeB.userland.append(userland_first)
         if FakeNodeB.raises:
             raise RigError(FakeNodeB.raises)
         s = nodeb_check.Seen()
         for st in nodeb_check.STAGES:
+            if st == FakeNodeB.hangs:
+                s.put(st, False, f'the {st} did not end')
+                s.hung = st
+                return s
             if st == FakeNodeB.broken:
                 s.put(st, False, 'broken')
                 return s
@@ -117,6 +124,8 @@ class Base(unittest.TestCase):
         FakeNodeB.calls = []
         FakeNodeB.raises = None
         FakeNodeB.ctl_stage = 'files'
+        FakeNodeB.hangs = None
+        FakeNodeB.userland = []
 
     def tearDown(self):
         abc.nodeb_check.NodeB = self.saved
@@ -341,8 +350,8 @@ class Pins(Base):
     def test_a_control_that_is_missed_fails(self):
         orig = FakeNodeB.verify
 
-        def blind(self, volume, ref, snap, want, damaged):
-            return orig(self, volume, ref, snap, FakeNodeB.truth, damaged)
+        def blind(self, volume, ref, snap, want, damaged, userland_first=False):
+            return orig(self, volume, ref, snap, FakeNodeB.truth, damaged, userland_first)
         FakeNodeB.verify = blind
         try:
             rc, lines = self.run_check()
@@ -363,6 +372,36 @@ class Precedence(Base):
         self.assertEqual(self.verdict(lines, 'pin_nodeb'), 'ok')
         self.assertEqual(self.verdict(lines, 'ctl_digest'), 'FAILED')
         self.assertIn('caught at import', lines['ctl_digest'][1])
+
+    def test_node_b_failing_beside_a_failed_premise_is_a_verdict(self):
+        """pin_nodeb judges the published cut whatever the set-up was
+        (second look at #201, D11): exit 1 beside a failed premise."""
+        self.c.files['status-leased.txt'] = self.c.files['status-leased.txt'].replace('cuts 0', 'cuts 3')
+        FakeNodeB.broken = 'copies'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'premise_first_cut'), 'ERROR')
+        self.assertEqual(self.verdict(lines, 'pin_nodeb'), 'FAILED')
+
+    def test_a_gated_pin_beside_a_failed_premise_is_still_the_rigs_error(self):
+        self.c.files['status-leased.txt'] = self.c.files['status-leased.txt'].replace('cuts 0', 'cuts 3')
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
+            'upload_rule=whole', 'upload_rule=delta')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+
+    def test_node_b_judges_in_userland_first(self):
+        self.run_check()
+        self.assertEqual(FakeNodeB.userland, [True, True])
+
+    def test_a_node_b_step_that_does_not_end_fails_and_tries_no_control(self):
+        FakeNodeB.hangs = 'import'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'pin_nodeb'), 'FAILED')
+        self.assertEqual(self.verdict(lines, 'ctl_digest'), 'ERROR')
+        self.assertIn('did not end', lines['ctl_digest'][1])
+        self.assertEqual(len(FakeNodeB.calls), 1)
 
     def test_a_verdict_beside_the_rigs_error_is_a_verdict(self):
         """B4 and D5 of #201's review: a FAILED line is exit 1 even when the
@@ -459,6 +498,7 @@ class DeltaNodeB(FakeNodeB):
     image it is given holds other than snap/T's."""
     put_diff = None
     caught = True
+    caught_at = 'copies'
 
     def tool_run(self, args, timeout=600):
         out = args[args.index('--out') + 1]
@@ -479,7 +519,7 @@ class DeltaNodeB(FakeNodeB):
             FakeNodeB.calls.append((volume, ref, snap, damaged, userland_first))
             s = nodeb_check.Seen()
             for st in nodeb_check.STAGES:
-                if st == 'copies' and DeltaNodeB.caught:
+                if st == DeltaNodeB.caught_at and DeltaNodeB.caught:
                     s.put(st, False, 'checksum errors')
                     return s
                 s.put(st, True, 'fine')
@@ -534,8 +574,11 @@ class Delta(unittest.TestCase):
         FakeNodeB.calls = []
         FakeNodeB.raises = None
         FakeNodeB.ctl_stage = 'files'
+        FakeNodeB.hangs = None
+        FakeNodeB.userland = []
         DeltaNodeB.put_diff = None
         DeltaNodeB.caught = True
+        DeltaNodeB.caught_at = 'copies'
 
     def tearDown(self):
         abc.nodeb_check.NodeB = self.saved
@@ -574,13 +617,98 @@ class Delta(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(lines['ctl_handover'][0], 'FAILED')
 
-    def test_a_control_with_nothing_to_damage_is_not_built(self):
+    def test_a_snapshot_with_the_base_in_every_block_only_c1_named_fails(self):
+        """What a dropped map leaves: the published image holds the base's
+        content where only the abandoned cut's map named a block. That is a
+        verdict on the daemon (pin_handover), and the control, which would
+        make the same image, is not built."""
         with open(self.c.image, 'wb') as f:
             for b in range(DDEV // 4096):
                 f.write((b'U' if b in UPTO_U else b'\0') * 4096)
         rc, lines = self.run_check()
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_handover'][0], 'FAILED')
+        self.assertIn('every one of the 6 blocks', lines['pin_handover'][1])
+        self.assertEqual(lines['ctl_handover'][0], 'INFO')
+        self.assertIsNone(DeltaNodeB.put_diff)
+
+    def test_the_handover_pin_holds_when_the_snapshot_differs_from_the_base(self):
+        rc, lines = self.run_check()
+        self.assertEqual(lines['pin_handover'][0], 'ok', lines)
+        self.assertIn('differs from the base in 6 of the 6 blocks', lines['pin_handover'][1])
+
+    def test_a_c1_map_wholly_overwritten_later_builds_no_control(self):
+        """Every block of cut 2's map is written again before U: no block
+        tells a dropped map from a handed one, so the control is not built
+        and the run is the rig's error."""
+        log = delta_log().replace(wr(210, 5, 20, 6), wr(210, 5, 20, 10) + wr(216, 7, 10, 2))
+        self.c.files['../requests.tsv'] = log.replace(cut(214, U_D, TXG + 5), cut(218, U_D, TXG + 5))
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2, lines)
         self.assertEqual(lines['ctl_handover'][0], 'ERROR')
+        self.assertIn("no block of cut 2's map was left unchanged", lines['ctl_handover'][1])
+        self.assertEqual(lines['pin_carried'][0], 'ok', lines)
+        self.assertIsNone(DeltaNodeB.put_diff)
+
+    def test_a_handover_control_caught_before_the_image_is_the_rigs_error(self):
+        for stage in ('refs', 'content'):
+            with self.subTest(stage=stage):
+                DeltaNodeB.caught_at = stage
+                rc, lines = self.run_check()
+                self.assertEqual(rc, 2)
+                self.assertEqual(lines['rig_error'][0], 'ERROR')
+                self.assertIn(f'failed at {stage}', lines['rig_error'][1])
+
+    def test_a_node_b_hang_on_snap_t_tries_no_control(self):
+        FakeNodeB.hangs = 'files'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_nodeb'][0], 'FAILED')
+        self.assertEqual(lines['ctl_handover'][0], 'ERROR')
+        self.assertIn('not tried', lines['ctl_handover'][1])
+        self.assertIsNone(DeltaNodeB.put_diff)
+
+    def test_the_rule_alone_fails_the_delta_pin(self):
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
+            'upload_rule=delta', 'upload_rule=whole')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_delta'][0], 'FAILED')
+        self.assertIn('by rule whole', lines['pin_delta'][1])
+
+    def test_the_whole_count_alone_fails_the_delta_pin(self):
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
+            'uploaded=2\tuploaded_whole=1', 'uploaded=2\tuploaded_whole=2')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_delta'][0], 'FAILED')
+        self.assertIn('went up whole', lines['pin_delta'][1])
+
+    def test_a_mismatch_in_a_read_after_the_thaw_fails(self):
+        rows = self.c.files['after-thaw.tsv'].split('\n')
+        rows[1] = rows[1].replace('upload_mismatches=0', 'upload_mismatches=1')
+        self.c.files['after-thaw.tsv'] = '\n'.join(rows)
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_no_mismatch'][0], 'FAILED')
+
+    def test_the_dmu_tx_counters_are_read_into_the_premise_and_a_line(self):
+        hdr = '12 1 0x01 13 3536 1 1\nname type data\n'
+        self.c.files['dmu_tx-before.txt'] = hdr + 'dmu_tx_assigned 4 100\ndmu_tx_quota 4 0\n'
+        self.c.files['dmu_tx-after.txt'] = hdr + 'dmu_tx_assigned 4 180\ndmu_tx_quota 4 3\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(lines['obs_dmu_tx'][0], 'INFO')
+        self.assertIn('80 transactions assigned; dmu_tx_quota +3', lines['obs_dmu_tx'][1])
+        self.c.files['../requests.tsv'] = delta_log(c1_split=True)
+        self.c.files['fill.txt'] = '1000000 10 1\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertIn('dmu_tx during A: 80 transactions assigned; dmu_tx_quota +3', lines['premise_one_group'][1])
+
+    def test_no_dmu_tx_counters_are_not_recorded(self):
+        rc, lines = self.run_check()
+        self.assertIn('not recorded', lines['obs_dmu_tx'][1])
 
     def test_fewer_blocks_put_than_the_log_changes_fails(self):
         """The heir without the abandoned map: a delta of the later blocks only."""
@@ -691,6 +819,16 @@ class Parts(unittest.TestCase):
         for text in ('x\tuploaded=0\n', '0\tuploaded\n'):
             with self.subTest(text=text), self.assertRaises(RigError):
                 abc.read_after_thaw(text)
+
+    def test_dmu_tx_delta(self):
+        hdr = '12 1 0x01 13 3536 1 1\nname type data\n'
+        b = hdr + 'dmu_tx_assigned 4 10\ndmu_tx_dirty_delay 4 2\ndmu_tx_quota 4 0\n'
+        self.assertEqual(abc.dmu_tx_delta(b, b), '0 transactions assigned; no wait counted')
+        a = hdr + 'dmu_tx_assigned 4 15\ndmu_tx_dirty_delay 4 7\ndmu_tx_quota 4 1\n'
+        self.assertEqual(abc.dmu_tx_delta(b, a),
+                         '5 transactions assigned; dmu_tx_dirty_delay +5, dmu_tx_quota +1')
+        self.assertEqual(abc.dmu_tx_delta('', a), 'not recorded')
+        self.assertEqual(abc.dmu_tx_delta(b, ''), 'not recorded')
 
     def test_changed_digest_changes_one_file_only(self):
         got = abc.changed_digest(SUMS)

@@ -39,9 +39,12 @@ carries on as an operator would:
   - a new file (written and fsynced by dd), then snapshot T published by the stand-in agent
     (publish_agent.py, `flow --sync`: the publish is not under test
     here), which ends once `snap/T` names a cut the uploader committed;
-  - the pool exported, and node B (nodeb_check.NodeB) imports `snap/T`
-    from the bucket alone: T's files, each as the source held it, and
-    every copy of every block;
+  - the pool exported, and node B (nodeb_check.NodeB) reads `snap/T`
+    from the bucket alone: every copy of every block, by zdb first, and
+    only then, on an image zdb found whole, the import and T's files,
+    each as the source held it. zdb's abort is node B's failure, and so
+    is a kernel step of node B that does not end, after which the run
+    stops (the machine is not clean);
   - the daemon stopped (SIGTERM, exit 0).
 
 So each prefix shows that the first commit after a power cut inside an
@@ -70,7 +73,8 @@ map named at least one region and that start took it up naming none
 (`intent_named_at_start` 0); otherwise it is the rig's error. Its
 image is damaged on purpose, and such an image can park a kernel
 thread for good (run 47041021840): node B judges it with zdb in
-userland first and imports it only if zdb finds every copy whole. The map's
+userland first and imports it only if zdb finds every copy whole, the
+path every real prefix takes too (review of #201, B9). The map's
 layout is the crate's (crates/skyzfs-local/src/inplace/intent.rs):
 pages of 4096 bytes, a header page, then bit pages that start with
 their page number (u64, little-endian), whose bits run from byte 8 to
@@ -89,8 +93,10 @@ Lines (results.tsv: KEY, VERDICT, BASIS, TEXT; the summary's table):
   rig_prefixes        (rig) prefixes that ended in the rig's own error;
                       the run goes on after one
   rig_stopped         (rig) the run stopped: a leftover of a prefix's
-                      set-up, or a command that SIGKILL did not end (left
-                      behind: the machine is not clean); no control then
+                      set-up, a command that SIGKILL did not end (left
+                      behind: the machine is not clean), a node B step
+                      that did not end, or an error before the control;
+                      no control then
   obs_rules           the starts that took the map up or began one, and
                       the commits by rule (delta, whole)
   ctl_map             (control) CAUGHT, where node B failed on the map
@@ -98,7 +104,9 @@ Lines (results.tsv: KEY, VERDICT, BASIS, TEXT; the summary's table):
 Exit: 0 every line holds; 1 a verdict against the daemon (a prefix
 failed, the control was missed), whatever else the lines say; 2 the
 rig's own error (a command of the rig, a control not built), and 2
-whenever a premise failed, since the lines then rest on nothing.
+whenever a premise failed, since the lines then rest on nothing. An
+error of the rig outside a prefix keeps the prefixes judged before it
+(their lines, then `rig`).
 
 Usage: powercut_check.py --work W --out OUT --log LOG --base BASE
     --skyzfsd SKYZFSD --volume vol --volume-name NAME --holder H
@@ -446,6 +454,21 @@ class PowerCut(rd.Daemon):
                 os.unlink(boot)
             shutil.rmtree(os.path.join(pdir, 'nodeb', 'img'), ignore_errors=True)
 
+    def nodeb(self, pdir, t, want, hooks, pc):
+        """Node B on snap/T -> Seen. zdb judges every published image
+        before the kernel sees it, and one it finds damaged is never
+        imported: a damaged pool's import or read can park a kernel thread
+        (B1 of the review of #201). The control and the real prefixes take
+        the same path (B9), so the fault the control shows caught is caught
+        alike on a real prefix: zdb's abort is a verdict on either, and a
+        kernel step that does not end on an image zdb found whole is node
+        B's failure, after which the run stops (pc['abort'])."""
+        seen = nodeb_check.NodeB(pdir, None).verify(self.a.volume_name, f'snap/{t}', t, want,
+                                                    damaged=CTL_HOOK in hooks, userland_first=True)
+        if seen.hung:
+            pc['abort'] = f"prefix {pc['n']}: node B's {seen.hung} did not end; the machine is not clean"
+        return seen
+
     def _steps(self, p, vol, run_dir, pdir, out_path, err_path, hooks, pc, state):
         n = pc['n']
         t0 = time.monotonic()
@@ -546,12 +569,7 @@ class PowerCut(rd.Daemon):
         with open(manifest) as f:
             want_b = nodeb_check.read_sums(f.read())
         t1 = time.monotonic()
-        # The control's image is damaged on purpose: zdb judges it before
-        # the kernel sees it, and a damaged one is never imported (B1 of
-        # the review of #201: its import or read can park a kernel thread).
-        ctl = CTL_HOOK in hooks
-        seen = nodeb_check.NodeB(pdir, None).verify(self.a.volume_name, f'snap/{t}', t, want_b, damaged=ctl,
-                                                    userland_first=ctl)
+        seen = self.nodeb(pdir, t, want_b, hooks, pc)
         pc['t_nodeb'] = time.monotonic() - t1
         pc['nodeb'] = seen.text()
         pc['nodeb_stage'] = seen.failed()
@@ -606,7 +624,13 @@ def check_plan(pc, plan, results):
     if at is None:
         return results, None
     print(f'[{time.strftime("%H:%M:%S")}] ctl_map at prefix {at}', file=sys.stderr, flush=True)
-    pc.reset()
+    try:
+        pc.reset()
+    except RigError as e:
+        # The control's own: the prefixes' verdicts stand (review of #201, D12).
+        said = f'the reset before the control: {e}'
+        return results, {'n': at, 'kind': 'control', 'ok': False, 'failed': 'rig', 'detail': said, 'rig': True,
+                         'abort': said}
     return results, one(pc, at, 'control', (CTL_HOOK,))
 
 
@@ -671,6 +695,21 @@ def judge(results, ctl, counts, premises):
     # A premise that fails means the recording is not the one the lines
     # rest on: no line is a verdict then.
     return lines, 2 if not all(ok for _, ok, _ in premises) else exit_code(lines)
+
+
+def judged_so_far(results, counts, premises, said):
+    """The lines of a run that ended in the rig's error outside a prefix ->
+    (lines, exit code): the prefixes checked so far judged as judge() does,
+    the error last, and the control not tried. A verdict already reached is
+    not lost to a later error (review of #201, D12)."""
+    lines = []
+    if results and counts is not None and premises is not None:
+        lines = [ln for ln in judge(results, None, counts, premises)[0] if ln[0] != 'ctl_map']
+        lines.append(('ctl_map', 'ERROR', 'rig', "not tried: the run ended in the rig's error"))
+    lines.append(('rig', 'ERROR', 'rig', said))
+    if premises is not None and not all(ok for _, ok, _ in premises):
+        return lines, 2
+    return lines, exit_code(lines)
 
 
 def exit_code(lines):
@@ -743,6 +782,7 @@ def main(argv=None):
     a.mount_opts = None
     os.makedirs(a.out, exist_ok=True)
     results, ctl, lines, code = [], None, [], 2
+    counts = premises = None
     try:
         idx = logwrites.index(a.log, 0)
         records = idx['records']
@@ -761,12 +801,10 @@ def main(argv=None):
             results, ctl = check_plan(pc, plan, results)
         lines, code = judge(results, ctl, counts, premises)
     except RigError as e:
-        lines.append(('rig', 'ERROR', 'rig', str(e)))
-        code = exit_code(lines)
+        lines, code = judged_so_far(results, counts, premises, str(e))
     except Exception as e:  # noqa: BLE001 - the rig's own fault, said as such
         traceback.print_exc()
-        lines.append(('rig', 'ERROR', 'rig', f'{type(e).__name__}: {e}'))
-        code = exit_code(lines)
+        lines, code = judged_so_far(results, counts, premises, f'{type(e).__name__}: {e}')
     with open(os.path.join(a.out, 'results.tsv'), 'w') as f:
         for key, v, basis, text in lines:
             f.write(f'{key}\t{v}\t{basis}\t{flat(text)}\n')

@@ -1221,31 +1221,94 @@ class Log(unittest.TestCase):
         # A child asleep in the kernel outlives SIGKILL (run 47041021840:
         # two hours in node B's read of a damaged pool). run() gives it
         # KILL_WAIT_S, then returns 124 with what it was doing.
-        killed = []
+        killed, waits = [], []
 
         class Unkillable:
-            def __init__(self, cmd, stdout, stderr):
+            def __init__(self, cmd, stdout, stderr, start_new_session=False):
                 stdout.write(b'partial\r\n')
                 stdout.flush()
                 self.pid, self.returncode = os.getpid(), None
 
             def wait(self, timeout=None):
+                waits.append(timeout)
                 raise subprocess.TimeoutExpired('x', timeout)
 
             def kill(self):
                 killed.append(True)
-        saved = (replay_check.subprocess.Popen, replay_check.KILL_WAIT_S)
+        saved = (replay_check.subprocess.Popen, replay_check.KILL_WAIT_S, replay_check.os.killpg,
+                 replay_check.group_left)
         replay_check.subprocess.Popen, replay_check.KILL_WAIT_S = Unkillable, 0
+        # The fake's pid is this process: its group is never signalled.
+        replay_check.os.killpg = lambda pgid, sig: (_ for _ in ()).throw(ProcessLookupError())
+        replay_check.group_left = lambda pgid: [pgid]
         try:
             rc, out, t = replay_check.run(['anything'], timeout=1)
         finally:
-            replay_check.subprocess.Popen, replay_check.KILL_WAIT_S = saved
+            (replay_check.subprocess.Popen, replay_check.KILL_WAIT_S, replay_check.os.killpg,
+             replay_check.group_left) = saved
         self.assertEqual((rc, killed), (124, [True]))
+        self.assertEqual(waits, [1, 0])         # the command's limit, then KILL_WAIT_S: never a wait with none
         self.assertEqual(replay_check.LEFT_BEHIND.pop()[0], 'anything')
         self.assertTrue(out.startswith('partial\n\nTIMEOUT after 1s; still there 0s after SIGKILL, left behind: '
                                        'stat R; wchan '), out)
         self.assertIn('; stack ', out)
         self.assertLess(t, 5)
+
+    def test_run_kills_what_a_timed_out_command_started(self):
+        # D13 of the second look at #201: the shell and the sleep it
+        # started are one group, killed together at the limit.
+        with tempfile.TemporaryDirectory() as d:
+            pidf = os.path.join(d, 'pid')
+            n = len(replay_check.LEFT_BEHIND)
+            rc, out, t = replay_check.run(['sh', '-c', f'sleep 60 & echo $! > {pidf}; wait'], timeout=1)
+            self.assertEqual(rc, 124)
+            self.assertLess(t, 5)
+            self.assertEqual(len(replay_check.LEFT_BEHIND), n)
+            with open(pidf) as f:
+                pid = int(f.read())
+        self.assertFalse(self.alive(pid), pid)
+
+    def test_run_records_what_of_the_group_a_kill_does_not_end(self):
+        saved = (replay_check.KILL_WAIT_S, replay_check.group_left, replay_check.stuck)
+        replay_check.KILL_WAIT_S = 1    # the shell itself ends at the kill; pid 999999 never does
+        replay_check.group_left = lambda pgid: [pgid, 999999]
+        replay_check.stuck = lambda pid: 'stat D; wchan txg_wait_synced'
+        try:
+            rc, out, _ = replay_check.run(['sh', '-c', 'sleep 60 & wait'], timeout=1)
+        finally:
+            replay_check.KILL_WAIT_S, replay_check.group_left, replay_check.stuck = saved
+        self.assertEqual(rc, 124)
+        cmd, said = replay_check.LEFT_BEHIND.pop()
+        self.assertEqual(cmd, 'sh -c sleep 60 & wait')
+        self.assertEqual(said, 'pid 999999 of its group: stat D; wchan txg_wait_synced')
+        self.assertIn('left behind: pid 999999 of its group', out)
+
+    def test_run_leaves_alone_what_a_command_that_ended_started(self):
+        # A set-up command may start a server in the background.
+        rc, out, _ = replay_check.run(['sh', '-c', 'sleep 30 > /dev/null 2>&1 & echo $!'], timeout=20)
+        self.assertEqual(rc, 0)
+        pid = int(out)
+        try:
+            self.assertTrue(self.alive(pid))
+        finally:
+            os.kill(pid, 9)
+
+    def test_group_left_counts_a_live_group_and_not_zombies(self):
+        p = subprocess.Popen(['sleep', '30'], start_new_session=True)
+        try:
+            self.assertEqual(replay_check.group_left(p.pid), [p.pid])
+        finally:
+            p.kill()
+        self.assertEqual(replay_check.group_left(p.pid), [])      # a zombie until reaped
+        p.wait()
+
+    @staticmethod
+    def alive(pid):
+        try:
+            with open(f'/proc/{pid}/stat') as f:
+                return f.read().rsplit(') ', 1)[-1][:1] != 'Z'
+        except OSError:
+            return False
 
     def test_stuck_says_what_it_could_not_read(self):
         self.assertEqual(replay_check.stuck(2 ** 31 - 1).count('unread'), 3)

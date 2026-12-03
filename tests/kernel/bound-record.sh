@@ -184,6 +184,7 @@ BOUNDD_KEPT=4
 BOUNDD_SPARE_MB=48
 BOUNDD_WRITES=13
 ZFS_PARAMS=/sys/module/zfs/parameters
+DMU_TX=/proc/spl/kstat/zfs/dmu_tx
 
 # PARAM VALUE: a ZFS module parameter set for the course; zfs_untune, or
 # the cleanup, puts back what it was. A parameter is set once a course.
@@ -253,10 +254,18 @@ rec_aboundd() {
         || rig_error "zfs_dirty_data_max is $dirty: A and the kept files would not fit in one group"
     zfs_tune zfs_txg_timeout 600
     zfs_tune zfs_dirty_data_sync_percent 100
+    # A group's space reservation is held to the free space over
+    # spa_asize_inflation (24 by default: about 20 MiB here), and a
+    # write past it waits for the next group (dmu_tx_assign's ERESTART,
+    # dmu_tx_quota in the kstat). 1 lets A's 416 MiB reserve within the
+    # A + 52 MiB left (second look at #201, B7).
+    zfs_tune spa_asize_inflation 1
+    cat "$DMU_TX" > "$CDIR/dmu_tx-before.txt" 2>&1 || true
     # shellcheck disable=SC2046 # the names are k1 to kM
     rfiles "$MNT" $(seq -f 'k%g' 1 "$BOUNDD_KEPT")
     dd if=/dev/urandom of="$MNT/A" bs=1M count="$BOUNDD_A_MB" status=none
     z 120 zpool sync "$POOL"
+    cat "$DMU_TX" > "$CDIR/dmu_tx-after.txt" 2>&1 || true
     zfs_untune
     cat "/proc/spl/kstat/zfs/$POOL/txgs" > "$CDIR/txgs-held.txt" 2>&1 || true
     ustatus b/status-held.txt
