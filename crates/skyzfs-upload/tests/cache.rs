@@ -296,11 +296,13 @@ async fn a_swap_whose_reply_was_lost_advances_the_base_when_found_landed() {
 }
 
 /// A commit that failed is looked for again, and the row names the cut
-/// on head, but head's parent is not the base: another writer's two
-/// commits onto the base, the second of which its row binds to this
-/// cut's identity. The commit found is not this cut's onto the base, so
-/// the base is not advanced to it (the retry path's parent condition,
-/// the gap under S1 of #207's review; one writer cannot make it false).
+/// on head under this instance's own token, but head's parent is not
+/// the base: another writer's two commits moved head, and this
+/// instance's own commit then landed onto the moved head with its reply
+/// lost (planted here: the engine's own swap expects the head the check
+/// judged, so it cannot make this case). The commit found is this cut's
+/// but not onto the base, so the base is not advanced to it (the retry
+/// path's parent condition, the gap under S1 of #207's review).
 /// The cut is let go, and eviction, which the first check allowed,
 /// stops: the cut's blocks are on a commit that is not the base.
 ///

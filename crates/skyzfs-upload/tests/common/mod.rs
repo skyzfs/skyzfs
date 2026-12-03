@@ -314,6 +314,15 @@ impl Fixture {
         }
     }
 
+    /// The row's bytes as object storage holds them, if there is one.
+    pub async fn row_bytes(&self) -> Option<Vec<u8>> {
+        let refs = ObjectRefStore::new(self.store.inner().clone());
+        refs.meta_get(self.vol, ROW_KEY)
+            .await
+            .expect("the row")
+            .map(|bytes| bytes.to_vec())
+    }
+
     /// The volume in object storage, read through an engine opened now
     /// on the store under the faults.
     pub async fn uploaded(&self) -> Uploaded {
