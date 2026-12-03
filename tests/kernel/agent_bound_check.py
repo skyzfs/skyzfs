@@ -104,12 +104,14 @@ aboundd (the delta; K0 the base, C1 the cut abandoned, U as above):
   request log changes between K0's cut and U's: C1's blocks, which only
   the map U took from it names, among them. Where the read counts more
   than one commit, the sum is judged, and the line says so.
-- pin_handover (server): snap/T differs from the base in at least one of
+- pin_handover (server): snap/T differs from the base in every one of
   the blocks only C1's map named (those of A and of the kept files, of
   random data, that no later write changed until U). A snap/T with the
-  base's content in every one of them is what a map dropped at the
-  abandonment leaves (second look at #201, B8); the control is then not
-  built (INFO), as snap/T already is the image it would make.
+  base's content in all of them is what a map dropped at the
+  abandonment leaves (second look at #201, B8), and in some of them
+  what a map handed over in part leaves (third look, N4). Where it holds
+  the base's content in all of them, the control is not built (INFO),
+  as snap/T already is the image it would make.
 - ctl_handover: snap/T's image (from node B) with K0's content put back
   in the blocks C1's map names and no later write changed (C1's own,
   which U holds only through the handed map), put by the stand-in as
@@ -702,9 +704,13 @@ def judge_aboundd(name, c, dev_bytes, j):
         # Blocks of A and of the kept files, random data: a snap/T that
         # holds the base's content in every one of them is what a map
         # dropped at the abandonment leaves (second look at #201, B8).
-        j.holds('pin_handover', [] if n else [
+        # Every one of them, not one: a map handed over in part loses
+        # blocks too (third look at #201, N4).
+        j.holds('pin_handover', [] if n == len(only1) else [
             f'snap/{t} holds the base\'s content in every one of the {len(only1)} blocks only cut {k0 + 1}\'s '
-            f'map named: that map did not reach cut {u}'], 'server',
+            f'map named: that map did not reach cut {u}' if not n else
+            f'snap/{t} holds the base\'s content in {len(only1) - n} of the {len(only1)} blocks only cut '
+            f'{k0 + 1}\'s map named: part of that map did not reach cut {u}'], 'server',
             f'snap/{t} differs from the base in {n} of the {len(only1)} blocks only cut {k0 + 1}\'s map named')
         if not n:
             j.put('ctl_handover', 'INFO', 'rig', 'not built: snap/T is already what it would make (pin_handover)')

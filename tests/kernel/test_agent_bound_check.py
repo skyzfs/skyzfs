@@ -5,6 +5,7 @@ fail by one change."""
 import contextlib
 import io
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -637,6 +638,20 @@ class Delta(unittest.TestCase):
         self.assertEqual(lines['pin_handover'][0], 'ok', lines)
         self.assertIn('differs from the base in 6 of the 6 blocks', lines['pin_handover'][1])
 
+    def test_a_map_handed_over_in_part_fails(self):
+        """Third look at #201, N4: snap/T with the base's content in one of
+        the blocks only cut 2's map named fails; the control is still built
+        over the others."""
+        with open(self.c.image, 'wb') as f:
+            for b in range(DDEV // 4096):
+                f.write((b'U' if b == 10 else b'\0') * 4096)
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_handover'][0], 'FAILED')
+        self.assertIn("base's content in 1 of the 6 blocks", lines['pin_handover'][1])
+        self.assertIn('part of that map', lines['pin_handover'][1])
+        self.assertEqual(DeltaNodeB.put_diff, ONLY_C1 - {10})
+
     def test_a_c1_map_wholly_overwritten_later_builds_no_control(self):
         """Every block of cut 2's map is written again before U: no block
         tells a dropped map from a handed one, so the control is not built
@@ -803,6 +818,36 @@ class Delta(unittest.TestCase):
             f.write('')
         records, cuts, _at = abc.read_log(self.c.d)
         self.assertEqual(abc.changed(records, cuts[1]['prefix'], cuts[2]['prefix']), {1, 2})
+
+
+class FreePins(unittest.TestCase):
+    """Third look at #201, N1: which lines a failed premise leaves a
+    verdict (exit 1) and which rest on it (exit 2), pin by pin."""
+    FREE = {'pin_published', 'pin_nodeb', 'pin_no_mismatch'}
+    GATED = {'pin_first_after', 'pin_held', 'pin_whole', 'pin_delta', 'pin_carried', 'pin_handover',
+             'ctl_digest', 'ctl_handover'}
+
+    def test_each_pin_beside_a_failed_premise(self):
+        for pin in sorted(self.FREE | self.GATED):
+            with self.subTest(pin=pin), contextlib.redirect_stdout(io.StringIO()):
+                j = abc.Judge('t')
+                j.premise('premise_x', ['not set up'], '')
+                j.holds(pin, ['wrong'], 'server', '')
+                self.assertEqual(j.rc, 1 if pin in self.FREE else 2)
+
+    def test_each_pin_alone_is_a_verdict(self):
+        for pin in sorted(self.FREE | self.GATED):
+            with self.subTest(pin=pin), contextlib.redirect_stdout(io.StringIO()):
+                j = abc.Judge('t')
+                j.holds(pin, ['wrong'], 'server', '')
+                self.assertEqual(j.rc, 1)
+
+    def test_the_table_names_every_pin_and_control_the_judge_gives(self):
+        with open(abc.__file__) as f:
+            src = f.read()
+        named = set(re.findall(r"'((?:pin|ctl)_[a-z_]+)'", src)) - {'ctl_' + 'stages'}
+        self.assertEqual(named, self.FREE | self.GATED)
+        self.assertEqual(set(abc.FREE_PINS), self.FREE)
 
 
 class Parts(unittest.TestCase):
