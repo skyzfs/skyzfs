@@ -35,6 +35,9 @@
 //! is a usage error:
 //!
 //! - `create --base-pattern SEED`: a base that is not zeros;
+//! - `create --cache-of-head` (with `--endpoint --bucket --volume`): a
+//!   `cache` volume whose base is that volume's head in object storage,
+//!   which uploads to it (M3.1c's rigs);
 //! - `serve --fail-log-after N`: the volume fails, as after a failed
 //!   sync of its image, once N requests that change it are completed:
 //!   writes, write-zeroes and discards. Reads and flushes do not count.
@@ -157,7 +160,7 @@ pub const USAGE: &str = "usage:
 /// the module documentation). The kernel rig reads this list to see
 /// what a build takes (`serve --help`, a usage error, prints it).
 pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
-  skyzfsd create ... [--base-pattern SEED]
+  skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]
@@ -165,6 +168,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--refuse-one-fetch start|recovery]
                  [--kill-at-upload put:N|swap:N|manifest:N|publish:N|retire:N]
                  [--kill-at-upload carry-put:N|carry-swap:N]
+                 [--kill-at-upload pending:N|advance:N]
                  [--hold-read-in-store SECONDS:OFFSET]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
@@ -609,6 +613,11 @@ pub struct Create {
     /// `--endpoint --bucket --volume`: the volume's place in object
     /// storage (M2.4c), made there and written in the file `remote`.
     pub remote: Option<Remote>,
+    /// Test hook `--cache-of-head`: a `cache` volume (M3.1c) whose base
+    /// is the head of the volume at `remote`, which must exist, and
+    /// which it uploads to: for the rigs of M3.1c, until `clone` (M3.2)
+    /// makes cache volumes from published snapshots.
+    pub cache_of_head: bool,
 }
 
 /// `serve`: serve the volume until SIGTERM.
@@ -732,6 +741,12 @@ pub enum KillAt {
     /// `retire:N`: once the Nth retire's transaction has landed, before
     /// the uploader knows it.
     Retire(u64),
+    /// `pending:N`: on a `cache` volume, once the Nth record of a cut as
+    /// pending is synced, before the commit.
+    Pending(u64),
+    /// `advance:N`: on a `cache` volume, once the Nth advance of the base
+    /// is synced, before the cut is let go.
+    Advance(u64),
     /// `carry-put:N`: once the first segment PUT of the cut chosen to
     /// carry the Nth publish accepted has landed (`crate::kill` says
     /// which cut is chosen).
@@ -886,6 +901,7 @@ const CREATE: &[Opt] = &[
     opt("--endpoint", true, false),
     opt("--bucket", true, false),
     opt("--volume", true, false),
+    opt("--cache-of-head", false, true),
 ];
 
 const SERVE: &[Opt] = &[
@@ -1112,14 +1128,15 @@ fn refuse_fetch(text: &str) -> Result<FetchRefusal, UsageError> {
 }
 
 /// `--kill-at-upload`: `put:N`, `swap:N`, `manifest:N`, `publish:N`,
-/// `retire:N`, `carry-put:N` or `carry-swap:N`, N from 1.
+/// `retire:N`, `carry-put:N`, `carry-swap:N`, `pending:N` or
+/// `advance:N`, N from 1.
 fn kill_at(text: &str) -> Result<KillAt, UsageError> {
     let name = "--kill-at-upload";
     let bad = || {
         UsageError::Value(
             name.into(),
-            "expected put:N, swap:N, manifest:N, publish:N, retire:N, carry-put:N or carry-swap:N, \
-             N from 1",
+            "expected put:N, swap:N, manifest:N, publish:N, retire:N, carry-put:N, carry-swap:N, \
+             pending:N or advance:N, N from 1",
         )
     };
     let (kind, n) = text.split_once(':').ok_or_else(bad)?;
@@ -1132,6 +1149,8 @@ fn kill_at(text: &str) -> Result<KillAt, UsageError> {
         "retire" => Ok(KillAt::Retire(n)),
         "carry-put" => Ok(KillAt::CarryPut(n)),
         "carry-swap" => Ok(KillAt::CarrySwap(n)),
+        "pending" => Ok(KillAt::Pending(n)),
+        "advance" => Ok(KillAt::Advance(n)),
         _ => Err(bad()),
     }
 }
@@ -1214,13 +1233,31 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     "not a multiple of 1 MiB above zero",
                 ));
             }
+            let remote = remote(&given)?;
+            let cache_of_head = given.flag("--cache-of-head");
+            if cache_of_head && remote.is_none() {
+                return Err(UsageError::Refused(
+                    "--cache-of-head takes its base from object storage: it needs --endpoint, \
+                     --bucket and --volume"
+                        .into(),
+                ));
+            }
+            if cache_of_head && (given.flag("--zero-fill") || given.get("--base-pattern").is_some())
+            {
+                return Err(UsageError::Refused(
+                    "--cache-of-head makes a cache volume, whose blocks are its base's: it takes \
+                     neither --zero-fill nor --base-pattern"
+                        .into(),
+                ));
+            }
             Ok(Command::Create(Create {
                 dir,
                 size,
                 run_dir: run_dir(&given),
                 base_pattern: given.number("--base-pattern")?,
                 zero_fill: given.flag("--zero-fill"),
-                remote: remote(&given)?,
+                remote,
+                cache_of_head,
             }))
         }
         "serve" => {

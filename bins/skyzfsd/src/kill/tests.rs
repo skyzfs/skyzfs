@@ -10,7 +10,7 @@ use bytes::Bytes;
 use skynbd_refs::{LeaseOutcome, ObjectRefStore, RefStore};
 use skynbd_store::{FaultOp, FaultStore, MemoryStore, ObjectStore, Precondition, Result};
 use skyzfs_blk::Buf;
-use skyzfs_local::inplace::CutSlice;
+use skyzfs_local::inplace::{BaseChange, CutSlice};
 use skyzfs_upload::publish::{Refusal, Request, EXPIRY_DEFAULT};
 use skyzfs_upload::{Answer, Control, CutsNow, Local, Progress, Released, Store, Uploadable};
 
@@ -1517,4 +1517,91 @@ fn carry_swap_at_the_release_fires_before_the_cut_is_let_go() {
         .position(|s| s == "release 7")
         .expect("cut 7 let go");
     assert!(kill < release, "killed before the cut was let go: {log:?}");
+}
+
+/// A store whose every change of the base fails where `fail` says,
+/// for [`BaseLocal`].
+struct Bases {
+    fail: bool,
+}
+
+impl Local for Bases {
+    async fn uploadable(&mut self) -> Option<Uploadable> {
+        None
+    }
+    async fn read(&mut self, _: u64, _: u64, buf: Buf) -> (Buf, std::io::Result<CutSlice>) {
+        (
+            buf,
+            Err(std::io::Error::other("nothing read in these tests")),
+        )
+    }
+    async fn sync_copies(&mut self, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+    async fn release(&mut self, _: u64) -> Released {
+        Released::LetGo
+    }
+    async fn name_committed(&mut self, _: u64, _: u64) -> bool {
+        false
+    }
+    async fn abandon_all(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+    async fn change_base(&mut self, _: BaseChange) -> std::io::Result<()> {
+        if self.fail {
+            Err(std::io::Error::other("the header's sync failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// `pending:N` falls once the Nth record of a cut as pending is
+/// answered, and `advance:N` once the Nth advance is: each counts only
+/// its own kind of change, a change that failed is not counted, and each
+/// falls once (M3.1c's rig course, the lead's N2).
+#[test]
+fn pending_n_and_advance_n_fall_once_the_nth_change_of_their_kind_is_synced() {
+    let pending = BaseChange::Pending(cut(7));
+    let advance = BaseChange::Advance([0xAB; 32]);
+    for (kill, at) in [
+        (
+            KillAt::Pending(2),
+            "after pending record 2 (cut 7 of group 7)",
+        ),
+        (KillAt::Advance(2), "after base advance 2 (to abab"),
+    ] {
+        let said = Said::default();
+        let hook = KillBases::new(Some(kill), noted(&said)).expect("a hook");
+        let mut failing = BaseLocal::new(Bases { fail: true }, Arc::clone(&hook));
+        let mut local = BaseLocal::new(Bases { fail: false }, hook);
+        block_on(async {
+            for change in [pending, advance] {
+                assert!(failing.change_base(change).await.is_err(), "{kill:?}");
+            }
+            assert!(
+                taken(&said).is_empty(),
+                "{kill:?}: a failed change is not counted"
+            );
+            for change in [pending, advance] {
+                local.change_base(change).await.expect("answered");
+            }
+            assert!(taken(&said).is_empty(), "{kill:?}: one of each so far");
+            for change in [pending, advance] {
+                local.change_base(change).await.expect("answered");
+            }
+            let fell = taken(&said);
+            assert_eq!(fell.len(), 1, "{kill:?}: {fell:?}");
+            assert!(
+                fell[0].starts_with(&format!("kill {at}")),
+                "{kill:?}: {fell:?}"
+            );
+            for change in [pending, advance, pending, advance] {
+                local.change_base(change).await.expect("answered");
+            }
+            assert!(taken(&said).is_empty(), "{kill:?}: it falls once");
+        });
+    }
+    assert!(KillBases::new(Some(KillAt::Swap(1)), noted(&Said::default())).is_none());
+    assert!(KillBases::new(None, noted(&Said::default())).is_none());
 }
