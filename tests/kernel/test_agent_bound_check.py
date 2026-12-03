@@ -550,6 +550,7 @@ class DeltaCourse(Course):
             'row-base2.txt': row,
             'base-image.txt': self.image + '\n',
             'fill.txt': '1000000 10 0\n',
+            'txg-turn.txt': '10 11\n',
             'status-frozen.txt': f'lease unsure\ncuts {U_D}\ncuts_abandoned 1\nuploaded 1\nuploaded_whole 1\n'
                                  + NO_MISMATCH,
             'after-thaw.tsv': '\n'.join([
@@ -715,7 +716,7 @@ class Delta(unittest.TestCase):
 
     def test_last_writes_gives_the_size_of_the_last_write(self):
         """The review of #206, S1: the size of the last record in (LO, HI]
-        that changed each block, a write or a discard; not its first, not
+        that changed each block, a write or a write-zeroes (a discard, trim, changes nothing); not its first, not
         its offset; records outside the range and flushes count for
         nothing."""
         def r(offset, size, flags=()):
@@ -808,6 +809,39 @@ class Delta(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(lines['premise_one_group'][0], 'ERROR')
         self.assertIn('more than one group', lines['premise_one_group'][1])
+
+    def test_c1_not_of_the_group_the_sync_left_open_is_the_rigs_error(self):
+        """Review of #215, S2: A goes in the group open after the sync."""
+        self.c.files['txg-turn.txt'] = '11 12\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['premise_one_group'][0], 'ERROR')
+        self.assertIn('cut 2 is of group 11, not 12, the one the sync left open for A (open at the raise: 11)',
+                      lines['premise_one_group'][1])
+
+    def test_the_turn_is_in_the_premises_text(self):
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 0, lines)
+        self.assertIn('of group 11 (the sync after the raise turned group 10 to 11)', lines['premise_one_group'][1])
+
+    def test_a_turn_that_does_not_read_is_the_rigs_error(self):
+        for bad in ('', '10\n', '11 10\n', '10 10\n', '10 x\n', '10 11 3\n'):
+            self.c.files['txg-turn.txt'] = bad
+            rc, lines = self.run_check()
+            self.assertEqual(rc, 2, bad)
+            self.assertNotIn('premise_one_group', lines, bad)
+
+    def test_an_empty_c1_is_the_rigs_error(self):
+        """Review of #215, S2: a cut with nothing written in it between the
+        freeze and A, A in the next: the premise fails and says so."""
+        log = delta_log().replace(wr(120, 3, 10, 2) + wr(122, 4, 20, 10) + cut(124, 2, 11),
+                                  cut(118, 2, 11) + wr(120, 3, 10, 2) + wr(122, 4, 20, 10) + cut(126, 9, 12))
+        self.c.files['../requests.tsv'] = log
+        self.c.files['fill.txt'] = '1000000 10 1\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['premise_one_group'][0], 'ERROR')
+        self.assertIn('cut 2 names no block', lines['premise_one_group'][1])
 
     def test_a_base_not_the_last_cut_before_the_freeze_is_the_rigs_error(self):
         row = self.c.files['row-base.txt'].replace(f'committed\t{K0}\t', 'committed\t0\t')
