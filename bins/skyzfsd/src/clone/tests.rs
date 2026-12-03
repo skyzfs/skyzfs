@@ -526,10 +526,12 @@ fn a_name_begun_as_another_clone_is_refused_with_no_pin() {
 
 /// An object store that answers that no key of `vol` exists, as a store
 /// read before another command wrote them would: the objects are there
-/// all the same for every other call.
+/// all the same for every other call. A read of the key `unread` fails,
+/// as a store that stops answering would.
 struct Blind {
     inner: Mem,
     vol: VolumeId,
+    unread: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -542,6 +544,11 @@ impl ObjectStore for Blind {
         key: &str,
         range: Option<std::ops::Range<u64>>,
     ) -> skynbd_store::Result<bytes::Bytes> {
+        if self.unread.as_deref() == Some(key) {
+            return Err(skynbd_store::StoreError::Backend(format!(
+                "{key}: the store stopped answering"
+            )));
+        }
         self.inner.get(key, range).await
     }
     async fn exists(&self, key: &str) -> skynbd_store::Result<bool> {
@@ -584,6 +591,7 @@ fn a_clone_refused_past_its_pin_releases_it() {
     let blind = Arc::new(Blind {
         inner: world.store.clone(),
         vol,
+        unread: None,
     });
     let refused = block_on(place(
         blind,
@@ -603,14 +611,90 @@ fn a_clone_refused_past_its_pin_releases_it() {
     );
 }
 
+/// A failure once the clone is in object storage, pinned (its labels
+/// unread), is told apart from one before it, which leaves nothing the
+/// same command needs (N4 of #210's review): only the first says that
+/// the clone is kept. A limit run out before the place is done says that
+/// the pin may be kept (S6).
+#[test]
+fn a_failure_past_the_place_is_told_apart_from_one_before_it() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let world = World::new();
+    let remote = clone_remote("unread");
+    let blind = Arc::new(Blind {
+        inner: world.store.clone(),
+        vol: clone_remote("nobody").id,
+        unread: Some(keys::superblock(remote.id, 0)),
+    });
+    let reached = Reached::default();
+    let failed = block_on(place_and_label(
+        blind,
+        world.refs(),
+        &remote,
+        &source("t"),
+        &reached.placed,
+    ))
+    .expect_err("the labels are not read");
+    assert!(failed.contains("opening the clone"), "{failed}");
+    assert!(world.head(remote.id).is_some(), "the clone is made");
+    assert!(world.pins("t").contains(&pin_holder("unread")));
+    reached.begun.store(true, Relaxed);
+    reached.ended.store(true, Relaxed);
+    assert_eq!(
+        not_cloned(failed.clone(), &reached, "clone:unread"),
+        NotCloned::Placed(failed)
+    );
+
+    let reached = Reached::default();
+    let refused = block_on(place_and_label(
+        world.store.clone(),
+        world.refs(),
+        &clone_remote("none"),
+        &source("no-such-snapshot"),
+        &reached.placed,
+    ))
+    .expect_err("no such snapshot");
+    reached.begun.store(true, Relaxed);
+    reached.ended.store(true, Relaxed);
+    assert_eq!(
+        not_cloned(refused.clone(), &reached, "clone:none"),
+        NotCloned::Refused(refused)
+    );
+
+    let cut_off = Reached::default();
+    cut_off.begun.store(true, Relaxed);
+    let NotCloned::Refused(why) = not_cloned("no answer".into(), &cut_off, "clone:slow") else {
+        panic!("refused before the place");
+    };
+    assert!(
+        why.starts_with("no answer, before the clone was made or found there")
+            && why.contains("the pin clone:slow on the snapshot may be kept"),
+        "{why}"
+    );
+    cut_off.placed.store(true, Relaxed);
+    assert_eq!(
+        not_cloned("no answer".into(), &cut_off, "clone:slow"),
+        NotCloned::Placed("no answer".into())
+    );
+    let never = Reached::default();
+    assert_eq!(
+        not_cloned("no runtime".into(), &never, "clone:slow"),
+        NotCloned::Refused("no runtime".into())
+    );
+}
+
 /// Refs that answer that the volume `vol` has no head and no lease the
 /// first time each is asked, as refs read before another clone of the
-/// name swapped its head in (and was served) would.
+/// name swapped its head in (and was served) would. With `swap_in`,
+/// another volume takes the name just before the clone's head swap: its
+/// superblock is written over the clone's and its head swapped in first,
+/// so that the clone's swap loses to it.
 struct Headless {
     inner: Arc<ObjectRefStore<Mem>>,
     vol: VolumeId,
     asked: std::sync::atomic::AtomicBool,
     leased: std::sync::atomic::AtomicBool,
+    swap_in: Option<(Mem, bytes::Bytes)>,
 }
 
 #[async_trait::async_trait]
@@ -635,6 +719,21 @@ impl RefStore for Headless {
         expected: Option<skynbd_refs::RefValue>,
         new_commit: Option<skynbd_types::CommitHash>,
     ) -> skynbd_refs::Result<skynbd_refs::CasOutcome> {
+        if let Some((store, superblock)) = self
+            .swap_in
+            .as_ref()
+            .filter(|_| vol == self.vol && name == "head" && expected.is_none())
+        {
+            store
+                .put(&keys::superblock(vol, 0), superblock.clone())
+                .await
+                .expect("the other volume's superblock");
+            let theirs = self
+                .inner
+                .compare_and_swap(vol, "head", None, Some([0xee; 32]))
+                .await?;
+            assert!(matches!(theirs, skynbd_refs::CasOutcome::Committed(_)));
+        }
         self.inner
             .compare_and_swap(vol, name, expected, new_commit)
             .await
@@ -742,6 +841,7 @@ fn a_clone_that_loses_the_head_swap_takes_the_others() {
             vol: remote.id,
             asked: std::sync::atomic::AtomicBool::new(false),
             leased: std::sync::atomic::AtomicBool::new(false),
+            swap_in: None,
         });
         let placed = block_on(place(world.store.clone(), racing, &remote, &source("t")));
         match after {
@@ -758,6 +858,49 @@ fn a_clone_that_loses_the_head_swap_takes_the_others() {
         assert_eq!(world.head(remote.id), Some(head), "{name}");
         assert!(world.pins("t").contains(&pin_holder(name)), "{name}");
     }
+}
+
+/// A clone whose head swap loses to another volume, not a clone of this
+/// snapshot (N3 of #210's review: a volume of another size, as one made
+/// again under the name after a delete would be): refused as another
+/// volume's, and the pin, this attempt's alone, is released with its row.
+#[test]
+fn a_clone_that_loses_the_head_swap_to_another_volume_releases_its_pin() {
+    let world = World::new();
+    let remote = clone_remote("lost");
+    let superblock = block_on(
+        world
+            .store
+            .get(&keys::superblock(source_remote().id, 0), None),
+    )
+    .expect("the source's superblock");
+    let mut theirs = Superblock::decode(&superblock).expect("decoded");
+    (theirs.vol_id, theirs.size) = (remote.id, 2 * SIZE);
+    let racing = Arc::new(Headless {
+        inner: world.refs(),
+        vol: remote.id,
+        asked: std::sync::atomic::AtomicBool::new(false),
+        leased: std::sync::atomic::AtomicBool::new(false),
+        swap_in: Some((
+            world.store.clone(),
+            theirs.encode().expect("encoded").into(),
+        )),
+    });
+    let refused =
+        block_on(place(world.store.clone(), racing, &remote, &source("t"))).expect_err("refused");
+    assert!(
+        refused.contains(&format!("holds {} bytes", 2 * SIZE)),
+        "{refused}"
+    );
+    assert!(refused.contains("another volume's"), "{refused}");
+    assert!(!refused.contains("could not be released"), "{refused}");
+    assert_eq!(world.head(remote.id), Some([0xee; 32]), "the other's head");
+    assert!(world.pins("t").is_empty(), "{:?}", world.pins("t"));
+    assert_eq!(
+        world.pin_row("t", "lost"),
+        None,
+        "the pin's row goes with it"
+    );
 }
 
 /// A name with a head whose clone base names the snapshot but whose

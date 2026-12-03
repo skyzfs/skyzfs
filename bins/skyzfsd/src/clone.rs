@@ -45,12 +45,16 @@
 //!    of this snapshot: the engine refuses a superblock or clone base
 //!    written since the look (`VolumeExists`), or the head another
 //!    command swapped in is of another size, not a clone, or of another
-//!    snapshot (D2 of #210's review). Where the name may be a clone of this snapshot (it was
-//!    served, or written since it was made) the pin may be that clone's
-//!    too, and is kept: a stray pin keeps blocks, and a released one could
-//!    lose them. A pin kept so, a stray one included, is released only
-//!    by M3.7's delete of the clone: nothing else in this version takes a
-//!    pin away. That delete should release every `clone:<name>` pin on
+//!    snapshot (D2 of #210's review). Where the name may be a clone of
+//!    this snapshot (it was served, or written since it was made) the pin
+//!    may be that clone's too, and is kept: a stray pin keeps blocks, and
+//!    a released one could lose them. A pin kept so, a stray one
+//!    included, is released by a later run of the same command that is
+//!    refused past its pin (the holder is the name's, not the run's), or
+//!    by M3.7's delete of the clone; nothing else in this version takes a
+//!    pin away (S8 of #210's review). Such a release is safe: in each of
+//!    those refusals no clone of that commit is under the name. That
+//!    delete should release every `clone:<name>` pin on
 //!    the source, not only the one on the snapshot it records, and
 //!    delete each pin's row (S5 of #210's review).
 //! 4. Where there is no volume under the name, it is made with
@@ -455,8 +459,9 @@ async fn checked_manifest<S: ObjectStore>(
 /// (`made` false) the pin may be that clone's, from the run that made
 /// it, and is kept, as is the pin where the ref could not be read again
 /// (a stray pin keeps blocks, a released one could lose them; the lead
-/// confirmed this reading). Such a pin is released only by M3.7's
-/// delete.
+/// confirmed this reading). Such a pin is released by a later run of
+/// the same command that is refused past its pin, or by M3.7's delete
+/// (the module's documentation, step 3).
 async fn pin<R: RefStore>(
     refs: &R,
     source: &Source,
@@ -665,40 +670,80 @@ pub enum NotCloned {
 /// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT): what `skyzfsd clone`
 /// calls. The labels are 1 MiB at most, read in the same limit. Where
 /// the limit runs out once the place is done, the error is
-/// [`NotCloned::Placed`]. `kill_at` is `--kill-at` (test hooks only):
-/// a step of the place is killed at as it lands (`kill`).
+/// [`NotCloned::Placed`] ([`not_cloned`]). `kill_at` is `--kill-at`
+/// (test hooks only): a step of the place is killed at as it lands
+/// (`kill`).
 pub fn place_within(
     remote: &Remote,
     source: &Source,
     kill_at: Option<Step>,
 ) -> Result<(Cloned, Labels), NotCloned> {
-    let placed = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
+    let reached = Reached::default();
     let done = crate::upload::within(crate::upload::PLACE_LIMIT, async {
+        reached.begun.store(true, Relaxed);
         let (objects, refs) = crate::upload::connect(remote).await;
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
-        if let Some(step) = kill_at {
-            let die = kill::sigkill();
-            let objects =
-                std::sync::Arc::new(kill::StepStore::new(objects, remote.id, step, die.clone()));
-            let refs = std::sync::Arc::new(kill::StepRefs::new(
-                refs,
-                remote.id,
-                &remote.name,
-                step,
-                die,
-            ));
-            return place_and_label(objects, refs, remote, source, &placed).await;
-        }
-        let _ = kill_at;
-        place_and_label(objects, refs, remote, source, &placed).await
+        let done = match kill_at {
+            Some(step) => {
+                let die = kill::sigkill();
+                let objects = std::sync::Arc::new(kill::StepStore::new(
+                    objects,
+                    remote.id,
+                    step,
+                    die.clone(),
+                ));
+                let refs = std::sync::Arc::new(kill::StepRefs::new(
+                    refs,
+                    remote.id,
+                    &remote.name,
+                    step,
+                    die,
+                ));
+                place_and_label(objects, refs, remote, source, &reached.placed).await
+            }
+            None => place_and_label(objects, refs, remote, source, &reached.placed).await,
+        };
+        #[cfg(not(all(target_os = "linux", feature = "test-hooks")))]
+        let done = {
+            let _ = kill_at;
+            place_and_label(objects, refs, remote, source, &reached.placed).await
+        };
+        reached.ended.store(true, Relaxed);
+        done
     });
-    done.map_err(|why| {
-        if placed.load(std::sync::atomic::Ordering::Relaxed) {
-            NotCloned::Placed(why)
-        } else {
-            NotCloned::Refused(why)
-        }
-    })
+    done.map_err(|why| not_cloned(why, &reached, &pin_holder(&remote.name)))
+}
+
+/// How far [`place_within`]'s work went: begun, the place done
+/// ([`place`] made or found the clone), and run to its end rather than
+/// cut off by the limit.
+#[derive(Debug, Default)]
+struct Reached {
+    begun: std::sync::atomic::AtomicBool,
+    placed: std::sync::atomic::AtomicBool,
+    ended: std::sync::atomic::AtomicBool,
+}
+
+/// Why [`place_within`] gave no clone, from its failure `why` and how far
+/// it had `reached` (S2 and N4 of #210's review). Past the place, the
+/// clone is in object storage, pinned: [`NotCloned::Placed`]. Cut off by
+/// the limit before that, the pin `holder` may have landed, and perhaps
+/// the clone's first objects with it: the refusal says so (S6), since
+/// the same command takes them up again. Otherwise the place refused, or
+/// the work never began, and what is there is as the refusal says.
+fn not_cloned(why: String, reached: &Reached, holder: &str) -> NotCloned {
+    use std::sync::atomic::Ordering::Relaxed;
+    if reached.placed.load(Relaxed) {
+        NotCloned::Placed(why)
+    } else if reached.begun.load(Relaxed) && !reached.ended.load(Relaxed) {
+        NotCloned::Refused(format!(
+            "{why}, before the clone was made or found there: the pin {holder} on the snapshot \
+             may be kept in object storage, and the same command takes it up again"
+        ))
+    } else {
+        NotCloned::Refused(why)
+    }
 }
 
 /// [`place`], then [`labels`]; `placed` is set once the place is done.

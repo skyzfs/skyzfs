@@ -888,3 +888,44 @@ fn a_name_published_again_after_its_retire_stays_in_view() {
     }
     assert_eq!(publishing.progress("t"), Progress::Refused(Refusal::Taken));
 }
+
+/// A pin's row of version 1, as literal bytes (N2 of #210's review): its
+/// key, the version little endian then the commit, and every row that is
+/// not exactly that refused, whatever else it holds. Changing what lands
+/// in object storage takes a new version and a test of reading the old
+/// one (CONTRIBUTING).
+///
+/// Plants: the version big-endian; version 2; the key's name and holder
+/// swapped; the commit taken from the first 32 bytes of a longer row.
+#[test]
+fn a_pin_row_of_version_1_is_these_bytes() {
+    assert_eq!(
+        pin_row_key("t.1", "clone:pg-clone"),
+        "skyzfs/pin/t.1/clone:pg-clone"
+    );
+    let commit: CommitHash = std::array::from_fn(|i| i as u8 + 0x40);
+    let mut bytes = vec![0x01, 0x00];
+    bytes.extend(0x40u8..0x60);
+    assert_eq!(encode_pin_row(&commit), bytes);
+    assert_eq!(decode_pin_row(&bytes), Some(commit));
+
+    let mut longer = bytes.clone();
+    longer.push(0);
+    let shorter = &bytes[..33];
+    let mut version_0 = bytes.clone();
+    version_0[..2].copy_from_slice(&[0, 0]);
+    let mut version_2 = bytes.clone();
+    version_2[..2].copy_from_slice(&[2, 0]);
+    let mut big_endian = bytes.clone();
+    big_endian[..2].copy_from_slice(&[0, 1]);
+    for (what, row) in [
+        ("35 bytes", &longer[..]),
+        ("33 bytes", shorter),
+        ("version 0", &version_0[..]),
+        ("version 2", &version_2[..]),
+        ("version 1 big-endian", &big_endian[..]),
+        ("nothing", &[][..]),
+    ] {
+        assert_eq!(decode_pin_row(row), None, "{what}");
+    }
+}

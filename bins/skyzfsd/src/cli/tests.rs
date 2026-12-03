@@ -1219,12 +1219,19 @@ fn create_cache_of_head_needs_a_place_and_no_pattern() {
 }
 
 /// `clone --kill-at STEP` (test hooks): each of the eight steps by its
-/// name, as the hooks' list names them; any other is a usage error.
+/// name, as the hooks' list names them; any other is a usage error, and
+/// so is `manifest` without `--manifest-out`, which no clone reaches (S7
+/// of #210's review).
 #[test]
 fn clone_kill_at_takes_each_step_by_its_name() {
     let line = "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t";
     for step in crate::clone::Step::ALL {
-        match hooked(&format!("{line} --kill-at {}", step.name())) {
+        let out = if step == crate::clone::Step::Manifest {
+            " --manifest-out /m"
+        } else {
+            ""
+        };
+        match hooked(&format!("{line}{out} --kill-at {}", step.name())) {
             Ok(Command::Clone(cloning)) => assert_eq!(cloning.kill_at, Some(step)),
             other => panic!("{other:?}"),
         }
@@ -1250,4 +1257,12 @@ fn clone_kill_at_takes_each_step_by_its_name() {
         );
     }
     assert!(hooked(&format!("{line} --kill-at")).is_err());
+    match hooked(&format!("{line} --kill-at manifest")) {
+        Err(UsageError::Value(name, why)) => {
+            assert_eq!(name, "--kill-at");
+            assert!(why.contains("without --manifest-out"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(HOOKS_USAGE.contains("(manifest with --manifest-out only)"));
 }

@@ -612,7 +612,7 @@ fn settle_exits_by_the_worst_outcome() {
         exit::PREMISE
     );
     assert_eq!(exit_of_error(&Error::Unsettled(vec![])), exit::UNSETTLED);
-    assert_eq!(exit_of_error(&Error::Full), exit::ERROR);
+    assert_eq!(exit_of_error(&Error::Full(None)), exit::ERROR);
     assert_eq!(exit_of_error(&Error::NotUnderWay("t".into())), exit::ERROR);
 }
 
@@ -1262,6 +1262,8 @@ fn a_round_line_says_what_the_round_did() {
         bound: false,
         early_ms: None,
         reopen_held: false,
+        pinned: 0,
+        marks_full: false,
     };
     assert_eq!(
         round_line(&round),
@@ -1272,7 +1274,7 @@ fn a_round_line_says_what_the_round_did() {
         failed: true,
         begun: None,
         bound: true,
-        ..round
+        ..round.clone()
     };
     assert_eq!(
         round_line(&failed),
@@ -1290,6 +1292,29 @@ fn a_round_line_says_what_the_round_did() {
         round_line(&early),
         "round 3 failed took_ms=3456 late_ms=0 skipped=2 begun=- under_way=1 synced=4 bound=1 \
          early_ms=55000 reopen=held\n"
+    );
+    // Names held by clones' pins, and every place for names being
+    // retired taken (the lead's rulings on N1 and L1 of #210's review):
+    // last, only where they apply.
+    let held = Round { pinned: 3, ..round };
+    assert_eq!(
+        round_line(&held),
+        "round 3 ok took_ms=3456 late_ms=12 skipped=2 begun=skz-20261126T120000Z under_way=1 \
+         synced=4 bound=0 pinned=3\n"
+    );
+    let full = Round {
+        marks_full: true,
+        ..early
+    };
+    assert_eq!(
+        round_line(&full),
+        "round 3 failed took_ms=3456 late_ms=0 skipped=2 begun=- under_way=1 synced=4 bound=1 \
+         early_ms=55000 reopen=held marks=full\n"
+    );
+    let text = marks_full(64);
+    assert!(
+        text.starts_with("marks full, 64 held by pins: ") && text.contains("1128 names"),
+        "{text}"
     );
 }
 
@@ -4243,6 +4268,89 @@ mod retention_in_rounds {
         let first = rounds(&out2);
         assert!(!first.is_empty(), "{out2}{err2}");
         assert_ne!(field(first[0], "begun"), "-", "{out2}{err2}");
+    }
+
+    /// The fake daemon, whose `retire` is refused `pinned` (a clone
+    /// holds the snapshot) while `on`.
+    struct AllPinned {
+        daemon: FakeDaemon,
+        on: Rc<Cell<bool>>,
+    }
+
+    impl Daemon for AllPinned {
+        fn ask(&mut self, request: &Request, manifest: &[u8]) -> io::Result<Reply> {
+            if self.on.get() && matches!(request, Request::Retire(_)) {
+                return Ok(Reply::Refused(Code::Pinned, "held by clone:c".into()));
+            }
+            self.daemon.ask(request, manifest)
+        }
+        fn device(&mut self) -> io::Result<u64> {
+            self.daemon.device()
+        }
+        fn failure(&mut self) -> io::Result<Option<Noted>> {
+            self.daemon.failure()
+        }
+    }
+
+    /// Names held by pins are told at each round (the lead's rulings on
+    /// N1 and L1 of #210's review): the round line's `pinned=` counts
+    /// those known so far, at most [`crate::engine::PINNED_STEPS`] more a
+    /// round, and once every place for a name being retired is taken
+    /// the line says `marks=full` and standard error says, at that
+    /// round, how many pins hold them. With [`RETIRING_MAX`] + 1 names
+    /// and `--keep 1`, all of them held, the count reaches
+    /// [`RETIRING_MAX`] by the eighth round.
+    ///
+    /// Plants: `pinned=` not written; `marks=full` not written; no line
+    /// on standard error.
+    #[test]
+    fn run_tells_the_names_held_by_pins_at_each_round() {
+        use crate::engine::PINNED_STEPS;
+        use crate::record::RETIRING_MAX;
+        let world = World::new(Mode::Idle);
+        let keep = MemKeep::default();
+        let on = Rc::new(Cell::new(false));
+        let daemon = AllPinned {
+            daemon: FakeDaemon(world.clone()),
+            on: on.clone(),
+        };
+        let mut agent = agent_on(&world, daemon, &keep);
+        for _ in 0..=RETIRING_MAX {
+            agent.begin().expect("begun");
+            agent.settle(LIMIT).expect("settled");
+            world.borrow_mut().advance(Duration::from_secs(3));
+        }
+        on.set(true);
+        let start = mono(&world);
+        let n = RETIRING_MAX / PINNED_STEPS;
+        let (_, out, err) = scheduled_kept(
+            &mut agent,
+            Duration::from_secs(60),
+            keep_one(),
+            &mut until(&world, start + (n as u64 - 1) * 60_000 + 1),
+        );
+        let rounds = rounds(&out);
+        assert_eq!(rounds.len(), n, "{out}");
+        let mut last = 0;
+        for (i, line) in rounds.iter().enumerate() {
+            let pinned: usize = field(line, "pinned").parse().expect("a count");
+            assert!(
+                pinned > last && pinned - last <= PINNED_STEPS,
+                "round {}: {out}",
+                i + 1
+            );
+            last = pinned;
+            assert_eq!(field(line, "marks"), "full", "{out}");
+            assert!(
+                err.contains(&format!(
+                    "skyzfs-agent: round {}: marks full, {pinned} held by pins: ",
+                    i + 1
+                )),
+                "{err}"
+            );
+        }
+        assert_eq!(last, RETIRING_MAX, "{out}");
+        assert!(!out.contains("retired "), "{out}");
     }
 }
 

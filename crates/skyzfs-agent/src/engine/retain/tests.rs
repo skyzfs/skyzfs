@@ -1812,3 +1812,275 @@ fn a_forget_frees_one_mark() {
     b.retain().expect("retained");
     assert_eq!(marks(&b), 1);
 }
+
+/// The fake daemon, whose `retire` of a name in `held` is refused
+/// `pinned` (a clone holds the snapshot) and of a name in `pending`
+/// refused `asked` (a publish of the name pends); `asked` counts each
+/// name's retires.
+struct SomePinned {
+    daemon: FakeDaemon,
+    held: Rc<RefCell<BTreeSet<String>>>,
+    pending: Rc<RefCell<BTreeSet<String>>>,
+    asked: Rc<RefCell<std::collections::BTreeMap<String, usize>>>,
+}
+
+impl super::super::Daemon for SomePinned {
+    fn ask(
+        &mut self,
+        request: &skyzfs_control::Request,
+        manifest: &[u8],
+    ) -> std::io::Result<skyzfs_control::Reply> {
+        if let skyzfs_control::Request::Retire(retire) = request {
+            *self
+                .asked
+                .borrow_mut()
+                .entry(retire.name.clone())
+                .or_default() += 1;
+            if self.held.borrow().contains(&retire.name) {
+                return Ok(skyzfs_control::Reply::Refused(
+                    skyzfs_control::Code::Pinned,
+                    "held by clone:c".into(),
+                ));
+            }
+            if self.pending.borrow().contains(&retire.name) {
+                return Ok(skyzfs_control::Reply::Refused(
+                    skyzfs_control::Code::Asked,
+                    "a publish of the name pends".into(),
+                ));
+            }
+        }
+        self.daemon.ask(request, manifest)
+    }
+    fn device(&mut self) -> std::io::Result<u64> {
+        self.daemon.device()
+    }
+    fn failure(&mut self) -> std::io::Result<Option<crate::engine::Noted>> {
+        self.daemon.failure()
+    }
+}
+
+/// Names held by clones do not keep the names marked behind them from
+/// being retired (N1 of #210's review): a `pinned` answer takes none of
+/// the round's [`STEPS_MAX`] steps, and a name known held is asked after
+/// the others, in turn, at most [`PINNED_STEPS`] a round, so that a
+/// round asks at most `STEPS_MAX + PINNED_STEPS` retires. With twice
+/// [`PINNED_STEPS`] of the oldest names held, the three behind them are
+/// retired by the third round, each held name is asked again within
+/// two rounds after that, and once the pins go every held name is
+/// retired in two rounds. With fewer held names than [`PINNED_STEPS`],
+/// the first round still retires [`STEPS_MAX`] of the others.
+///
+/// Plants: a known held name asked in its place (it is asked every
+/// round and the names behind it wait); a `pinned` answer counted as
+/// a step; the turn not kept.
+#[test]
+fn names_held_by_clones_do_not_keep_the_others_from_being_retired() {
+    use super::PINNED_STEPS;
+    let agent_of = |world: &Rc<RefCell<World>>, keep: &MemKeep, held: &Rc<RefCell<_>>, asked| {
+        Agent::new(
+            FakeZfs(world.clone()),
+            SomePinned {
+                daemon: FakeDaemon(world.clone()),
+                held: Rc::clone(held),
+                pending: Rc::default(),
+                asked,
+            },
+            keep.clone(),
+            FakeClock(world.clone()),
+            VOLUME,
+            POOL,
+        )
+        .expect("the agent")
+    };
+
+    let n_held = 2 * PINNED_STEPS;
+    let (world, keep, names) = published(n_held + 3 + 1);
+    let held = Rc::new(RefCell::new(
+        names[..n_held].iter().cloned().collect::<BTreeSet<_>>(),
+    ));
+    let asked: Rc<RefCell<std::collections::BTreeMap<String, usize>>> = Rc::default();
+    let mut a = agent_of(&world, &keep, &held, Rc::clone(&asked));
+    a.set_keep(1);
+    const { assert!(RETIRING_MAX >= 2 * PINNED_STEPS + 3) };
+    let mut total = 0;
+    let mut retired_names = BTreeSet::new();
+    for round in 0..3 {
+        a.retain().expect("retained");
+        retired_names.extend(retired(a.outcomes()));
+        let now: usize = asked.borrow().values().sum();
+        assert!(
+            now - total <= STEPS_MAX + PINNED_STEPS,
+            "round {round}: {} retires",
+            now - total
+        );
+        total = now;
+    }
+    assert_eq!(
+        retired_names.into_iter().collect::<Vec<_>>(),
+        names[n_held..n_held + 3].to_vec(),
+        "the names behind the held ones: {:?}",
+        a.outcomes()
+    );
+    for _ in 0..2 {
+        a.retain().expect("retained");
+    }
+    for name in &names[..n_held] {
+        assert!(
+            asked.borrow().get(name).copied().unwrap_or(0) >= 2,
+            "{name} asked again in turn: {:?}",
+            asked.borrow()
+        );
+    }
+    let marked = a
+        .record()
+        .published
+        .iter()
+        .filter(|p| p.retire == Some(Retire::Ref))
+        .count();
+    assert_eq!(marked, n_held, "the held names stay marked");
+    held.borrow_mut().clear();
+    let mut freed = BTreeSet::new();
+    for _ in 0..2 {
+        a.retain().expect("retained");
+        freed.extend(retired(a.outcomes()));
+    }
+    assert_eq!(
+        freed.into_iter().collect::<Vec<_>>(),
+        names[..n_held + 3].to_vec(),
+        "once the pins go"
+    );
+
+    // Fewer held names than PINNED_STEPS: the round's steps all go to
+    // the others.
+    let (world, keep, names) = published(4 + STEPS_MAX + 1);
+    let held = Rc::new(RefCell::new(
+        names[..4].iter().cloned().collect::<BTreeSet<_>>(),
+    ));
+    let mut a = agent_of(&world, &keep, &held, Rc::default());
+    a.set_keep(1);
+    a.retain().expect("retained");
+    assert_eq!(
+        retired(a.outcomes()),
+        names[4..4 + STEPS_MAX].to_vec(),
+        "{:?}",
+        a.outcomes()
+    );
+}
+
+/// The agent of [`SomePinned`] with `held` and `pending`.
+fn some_pinned(
+    world: &Rc<RefCell<World>>,
+    keep: &MemKeep,
+    held: &Rc<RefCell<BTreeSet<String>>>,
+    pending: &Rc<RefCell<BTreeSet<String>>>,
+) -> Agent<FakeZfs, SomePinned, MemKeep, FakeClock> {
+    Agent::new(
+        FakeZfs(world.clone()),
+        SomePinned {
+            daemon: FakeDaemon(world.clone()),
+            held: Rc::clone(held),
+            pending: Rc::clone(pending),
+            asked: Rc::default(),
+        },
+        keep.clone(),
+        FakeClock(world.clone()),
+        VOLUME,
+        POOL,
+    )
+    .expect("the agent")
+}
+
+/// What the agent says of pins (the lead's ruling on L1 of #210's
+/// review). [`Agent::held_by_pins`] counts the marked names whose last
+/// answer was `pinned`: a name answered anything else no longer counts,
+/// though it stays marked, and it is retired once the daemon lets it
+/// go. With every one of the [`RETIRING_MAX`] places held by a pin, the
+/// count reaches them all within `RETIRING_MAX / PINNED_STEPS` rounds
+/// (what a restarted agent takes to rebuild it), [`Agent::marks_full`]
+/// holds, the name behind them is not marked, and a begin refused for
+/// want of room says how many marks pins hold.
+///
+/// Plants: a name answered otherwise stays held; the count of every
+/// marked name; marks full never said; a full record that does not say
+/// the pins.
+#[test]
+fn the_names_held_by_pins_are_counted_and_a_full_record_says_so() {
+    use super::super::UNDER_WAY_MAX;
+    use super::PINNED_STEPS;
+    let marks = |a: &Agent<FakeZfs, SomePinned, MemKeep, FakeClock>| {
+        a.record()
+            .published
+            .iter()
+            .filter(|p| p.retire.is_some())
+            .count()
+    };
+
+    // A few held names: counted, and no longer once answered otherwise.
+    let (world, keep, names) = published(4 + 1);
+    let held = Rc::new(RefCell::new(
+        names[..4].iter().cloned().collect::<BTreeSet<_>>(),
+    ));
+    let pending: Rc<RefCell<BTreeSet<String>>> = Rc::default();
+    let mut a = some_pinned(&world, &keep, &held, &pending);
+    a.set_keep(1);
+    assert_eq!(a.held_by_pins(), 0);
+    a.retain().expect("retained");
+    assert_eq!(a.held_by_pins(), 4, "{:?}", a.outcomes());
+    assert!(!a.marks_full());
+    *pending.borrow_mut() = held.borrow().clone();
+    held.borrow_mut().clear();
+    a.retain().expect("retained");
+    assert_eq!(a.held_by_pins(), 0, "answered `asked`, not `pinned`");
+    assert_eq!(marks(&a), 4, "the names stay marked");
+    pending.borrow_mut().clear();
+    a.retain().expect("retained");
+    assert_eq!(retired(a.outcomes()), names[..4].to_vec());
+    assert_eq!(a.held_by_pins(), 0);
+
+    // Every place held: the count rebuilds within its rounds, the marks
+    // are full, and a full record says so.
+    let (world, keep, names) = published(RETIRING_MAX + 2);
+    let held = Rc::new(RefCell::new(
+        names[..RETIRING_MAX]
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+    ));
+    let mut a = some_pinned(&world, &keep, &held, &Rc::default());
+    a.set_keep(1);
+    let mut last = 0;
+    for round in 0..RETIRING_MAX / PINNED_STEPS {
+        a.retain().expect("retained");
+        let now = a.held_by_pins();
+        assert!(now >= last && now <= RETIRING_MAX, "round {round}: {now}");
+        last = now;
+    }
+    assert_eq!(a.held_by_pins(), RETIRING_MAX, "{:?}", a.outcomes());
+    assert!(a.marks_full());
+    assert_eq!(marks(&a), RETIRING_MAX);
+    assert!(
+        a.record()
+            .published
+            .iter()
+            .all(|p| p.retire.is_some() == held.borrow().contains(&p.name)),
+        "the name behind the held ones is not marked"
+    );
+    assert!(retired(a.outcomes()).is_empty());
+    assert_eq!(a.record().published.len(), RETIRING_MAX + 2);
+
+    world.borrow_mut().mode = Mode::Busy;
+    for _ in 0..UNDER_WAY_MAX {
+        a.begin().expect("begun");
+        world.borrow_mut().advance(Duration::from_secs(1));
+    }
+    let full = a.begin();
+    assert!(
+        matches!(full, Err(Error::Full(Some(RETIRING_MAX)))),
+        "{full:?}"
+    );
+    let text = full.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        text.contains(&format!("marks full, {RETIRING_MAX} held by pins")),
+        "{text}"
+    );
+}

@@ -166,6 +166,7 @@ pub const USAGE: &str = "usage:
 pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
   skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
   skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]
+                 (manifest with --manifest-out only)
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]
@@ -271,7 +272,12 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       and hash its row records. The snapshot is pinned for the clone
       (holder clone:NAME), in one step with a check that it was not
       withdrawn or published again meanwhile; nothing in this version
-      takes the pin away. NAME's first commit is the snapshot's data,
+      takes away the pin of a clone that was made (one left by a clone
+      that was refused past it is released by the same command run
+      again). A pin keeps T from being retired only where
+      every skyzfsd and skyzfs-agent that retires SOURCE's snapshots is
+      of this version or later: an older one retires T without looking
+      for pins. NAME's first commit is the snapshot's data,
       and the volume in DIR is made from it, with the pool's four labels
       read from it and held, so that the first serve reads them with no
       fetch. The size is SOURCE's. Where NAME is there already, clone
@@ -1356,6 +1362,27 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     "not 1 to 128 of A-Z, a-z, 0-9, '.', '-' and '_'",
                 ));
             }
+            let manifest_out = given.get("--manifest-out").map(PathBuf::from);
+            let kill_at = given
+                .get("--kill-at")
+                .map(|step| {
+                    crate::clone::Step::named(step).ok_or(UsageError::Value(
+                        "--kill-at".into(),
+                        "not pin, superblock, clone-base, commit, head, manifest, volume \
+                         or record",
+                    ))
+                })
+                .transpose()?;
+            // The manifest is written only to `--manifest-out`, so without
+            // it the step `manifest` is never reached, and the clone would
+            // run to its end as if it had been killed there and taken
+            // again (S7 of #210's review).
+            if kill_at == Some(crate::clone::Step::Manifest) && manifest_out.is_none() {
+                return Err(UsageError::Value(
+                    "--kill-at".into(),
+                    "manifest without --manifest-out, which no clone reaches",
+                ));
+            }
             Ok(Command::Clone(Cloning {
                 dir,
                 run_dir: run_dir(&given),
@@ -1366,17 +1393,8 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     snapshot: snapshot.to_owned(),
                     without_manifest: given.flag("--without-manifest"),
                 },
-                manifest_out: given.get("--manifest-out").map(PathBuf::from),
-                kill_at: given
-                    .get("--kill-at")
-                    .map(|step| {
-                        crate::clone::Step::named(step).ok_or(UsageError::Value(
-                            "--kill-at".into(),
-                            "not pin, superblock, clone-base, commit, head, manifest, volume \
-                             or record",
-                        ))
-                    })
-                    .transpose()?,
+                manifest_out,
+                kill_at,
             }))
         }
         "serve" => {

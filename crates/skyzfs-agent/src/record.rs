@@ -108,9 +108,13 @@ pub const KEEP_MAX: usize = 1000;
 /// The most names published that are being retired at once, or that
 /// retention stopped for a person ([`Retire`]). A name whose retire is
 /// refused `pinned` (a clone holds its snapshot, D1 of #210's review)
-/// stays marked and asked again each round, and takes one of these
-/// places until the clone lets its pin go: 64 snapshots held by clones
-/// stop further retires, and the names past `--keep` wait, kept.
+/// stays marked and is asked again, apart from the round's steps, so
+/// that the names marked behind it are retired all the same (N1 of
+/// #210's review); it keeps one of these places until the clone lets its
+/// pin go (M3.7's delete). Once all 64 places are held by clones' pins,
+/// no further name is marked: the names past `--keep` wait, kept, and
+/// once the record holds [`PUBLISHED_MAX`] names no publish is begun
+/// ([`Record::room`]) until a pin is let go.
 pub const RETIRING_MAX: usize = 64;
 
 /// The room the record keeps for names published above the newest
