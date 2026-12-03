@@ -617,6 +617,51 @@ fn the_tail_test_notices_a_read_widened_at_every_ask() {
     assert!(asked.len() > 2, "{asked:?}");
 }
 
+/// A read is widened when it comes, and only it: the reads that wait
+/// already are not widened again when another read comes (N1 of the
+/// next look at #203). In [`a_failed_tail`]'s setup, a read of block
+/// 300, in another window, comes while the read of 64 waits for its
+/// head. The tail 101..128 is not asked again; the read of 300 brings
+/// its own window. Gives the fetches asked until then.
+fn a_failed_tail_and_another_read(mutants: u128) -> Vec<(u64, u64)> {
+    let disk = cache_disk(64, 0);
+    let (mut store, control) =
+        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None).expect("starts");
+    assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+    control.hold_block(64, true);
+    control.fail(101, Some(io::ErrorKind::NotFound));
+    let mut done = Vec::new();
+    submit(&mut store, 2, read_op(64, 1));
+    for _ in 0..20 {
+        store.poll(&mut done);
+    }
+    let c = run(&mut store, 3, read_op(300, 1));
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    assert_eq!(c.buf.expect("a buffer").to_vec(), base_of(300));
+    let asked = control.asked();
+    control.hold(true);
+    control.hold_block(64, false);
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 2);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    asked
+}
+
+#[test]
+fn another_read_does_not_widen_the_reads_that_wait() {
+    let asked = a_failed_tail_and_another_read(0);
+    assert_eq!(asked, vec![(64, 36), (101, 27), (256, 64)]);
+}
+
+#[test]
+fn the_tail_test_notices_a_waiting_read_widened_at_each_arrival() {
+    // The defect: every waiting read is widened whenever a read comes.
+    let mutants = Mutants::CACHE_WIDEN_ON_ARRIVAL;
+    let asked = a_failed_tail_and_another_read(mutants);
+    let tails = asked.iter().filter(|&&a| a == (101, 27)).count();
+    assert!(tails > 1, "{asked:?}");
+}
+
 /// An answer for a fetch that is not under way is dropped: it fills
 /// nothing, and the fetch begun goes on (finding 2 of #202's review).
 /// The defect takes it as the answer of a fetch, and block 41 reads the
@@ -704,7 +749,9 @@ fn a_failed_fetch_fails_no_kernel_read_whose_shared_blocks_are_present() {
     assert!(
         done.iter().all(|c| c.id.0 != 2),
         "the read was answered while 301 was fetched: {:?}",
-        done.iter().map(|c| (c.id.0, c.result.clone())).collect::<Vec<_>>()
+        done.iter()
+            .map(|c| (c.id.0, c.result.clone()))
+            .collect::<Vec<_>>()
     );
     control.hold(false);
     let c = completed(&mut store, &mut done, 2);

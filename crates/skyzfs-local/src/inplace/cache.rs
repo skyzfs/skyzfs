@@ -270,12 +270,13 @@ impl<D: Dir> InPlace<D> {
         };
         let window = cache.read_ahead;
         let widen_every = self.mutants.has(Mutants::CACHE_WIDEN_EVERY_ASK);
+        let widen_all_at_arrival = self.mutants.has(Mutants::CACHE_WIDEN_ON_ARRIVAL);
         let last = cache.reads.len().saturating_sub(1);
         let mut wanted = Vec::new();
         for (at, request) in cache.reads.iter().enumerate() {
             if let Op::Read { offset, buf } = &request.op {
                 let (first, count) = blocks(*offset, buf.len() as u64);
-                let widen = widen_every || (widen_last && at == last);
+                let widen = widen_every || (widen_last && (at == last || widen_all_at_arrival));
                 let window = if widen { window } else { 1 };
                 let from = first - first % window;
                 let to = (first + count)

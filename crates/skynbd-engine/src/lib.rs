@@ -168,8 +168,8 @@ pub struct EngineConfig {
     /// (design D8: the read path checks commit and node hashes). `false`
     /// walks the tree instead, one GET per node as before D-M7, and each
     /// node is checked. The fetcher of a cache volume opens its base so
-    /// (finding 4 of the review of M3.1b: option (a), the conservative
-    /// reading, until the lead decides). Default `true`.
+    /// (finding 4 of the review of M3.1b: option (a), which the lead
+    /// chose). Default `true`.
     pub use_emap: bool,
 }
 

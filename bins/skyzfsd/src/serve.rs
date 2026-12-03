@@ -2673,12 +2673,17 @@ mod tests {
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
         crate::remote::write(dir, &remote).expect("written");
         assert!(uploads_for(&serving(dir, "")).expect("served").is_none());
-        for option in [
+        #[allow(unused_mut)]
+        let mut options = vec![
             "--hold-cuts",
             "--holder node-a",
             "--lease-ttl-s 5",
             "--serve-without-upload",
-        ] {
+        ];
+        // The test build's option (N4 of the next look at #203).
+        #[cfg(feature = "test-hooks")]
+        options.push("--kill-at-upload put:1");
+        for option in options {
             let refused = uploads_for(&serving(dir, option)).err().expect(option);
             assert!(refused.contains("M3.1c"), "{option}: {refused}");
             let name = option.split(' ').next().unwrap_or(option);

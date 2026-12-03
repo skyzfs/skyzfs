@@ -500,6 +500,47 @@ fn a_base_named_during_a_slow_fetch_reaches_only_the_fetches_begun_after_it() {
     assert_eq!(f.counters().now().failed, 0);
 }
 
+/// A fetch takes its base at its begin, and not when its task first
+/// runs (N2 of the next look at #203). With one worker held inside the
+/// first fetch's wake, the second fetch's task cannot run before the
+/// base becomes the second commit; it still reads the first commit's
+/// block 2. The defect takes the base in the task, and reads 0xee.
+#[test]
+fn a_fetch_takes_its_base_at_its_begin_and_not_when_its_task_first_runs() {
+    let v = volume();
+    let mut c = config();
+    c.threads = 1;
+    let (mut f, _wakes) = fetcher(&v, v.first, c);
+    let (woke_tx, woke) = mpsc::channel::<()>();
+    let woke_tx = Mutex::new(woke_tx);
+    let (go, go_rx) = mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    let holding = Arc::new(AtomicBool::new(true));
+    let held = holding.clone();
+    f.set_wake(Arc::new(move || {
+        let _ = lock(&woke_tx).send(());
+        // The first wake holds the only worker until the test lets go.
+        if held.swap(false, Ordering::SeqCst) {
+            let _ = lock(&go_rx).recv_timeout(Duration::from_secs(10));
+        }
+    }));
+    f.begin(1, 1);
+    woke.recv_timeout(Duration::from_secs(10))
+        .expect("the first fetch ended");
+    f.begin(2, 1);
+    f.set_base(v.second);
+    go.send(()).expect("the wake waits");
+    let mut got = ended(&mut f, &woke, 2);
+    got.sort_by_key(|g| g.first);
+    assert_eq!(got[0].data.as_ref().unwrap().to_vec(), first_content(1));
+    assert_eq!(
+        got[1].data.as_ref().unwrap().to_vec(),
+        first_content(2),
+        "the second fetch read the base named after its begin"
+    );
+    assert!(!holding.load(Ordering::SeqCst));
+}
+
 #[test]
 fn the_fetches_keep_no_more_data_gets_in_flight_than_the_cap() {
     let v = volume();

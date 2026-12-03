@@ -594,6 +594,11 @@ impl Mutants {
     /// bad block fails the reads of its whole window (B1 of #203's
     /// review).
     pub(crate) const CACHE_FAIL_ON_WINDOW: u128 = 1 << 98;
+    /// Every waiting read is widened to its window again whenever a new
+    /// read comes, and not only the one that came: a failed window's
+    /// tail is asked again at each arrival anywhere on the volume (N1 of
+    /// the next look at #203).
+    pub(crate) const CACHE_WIDEN_ON_ARRIVAL: u128 = 1 << 99;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
