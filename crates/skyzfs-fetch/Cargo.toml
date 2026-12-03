@@ -17,6 +17,7 @@ skynbd-types = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 skynbd-format = { workspace = true }
