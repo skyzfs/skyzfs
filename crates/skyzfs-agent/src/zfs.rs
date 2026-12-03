@@ -470,6 +470,12 @@ pub trait Zfs {
     /// other commands' errors are: a command on a suspended pool may
     /// not return.
     ///
+    /// It ends no later than the pool reads SUSPENDED: a reopen still
+    /// running then is given up and not waited for, as one past its
+    /// limit is, with an error that says so (the lead's follow-up to
+    /// M2.7c: on Ubuntu 24.04 the reopen hung on the pool it had
+    /// suspended in 2 of 4 runs, and the report waited for its limit).
+    ///
     /// It is asked without `-n`, so a scrub under way starts again (from
     /// reading OpenZFS's `zpool reopen`, not run; the review of #173).
     /// The design is silent; the reading taken: on a lost volume the

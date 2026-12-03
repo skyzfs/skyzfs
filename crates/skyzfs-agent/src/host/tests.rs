@@ -151,6 +151,66 @@ fn the_step_s_commands_are_counted_apart() {
     assert_eq!(other.expect("others beside the step's held").code, Some(0));
 }
 
+/// A step given up by its stop ends at once, and its child is left
+/// running as at the limit: killed, not waited for, and counted with the
+/// step's until it is reaped (the lead's follow-up to M2.7c: the lost
+/// volume's report does not wait for a hung `zpool reopen`). Mutant:
+/// the stop not asked, which waits for the child's 30 s.
+#[test]
+fn a_step_given_up_by_its_stop_does_not_wait_for_its_child() {
+    let _runs = runs();
+    assert!(soon(|| stuck_step() == 0), "left counted");
+    let mut asked = 0;
+    let began = Instant::now();
+    let got = System.run_step_until(
+        "sh",
+        &["-c", "exec sleep 30"],
+        &[],
+        Duration::from_secs(60),
+        &mut |_| {
+            asked += 1;
+            asked == 3
+        },
+    );
+    let took = began.elapsed();
+    assert!(matches!(got, Ok(None)), "{got:?}");
+    assert_eq!(asked, 3);
+    assert!(took < Duration::from_secs(5), "waited {took:?}");
+    assert!(
+        took >= 2 * STOP_EVERY,
+        "asked again before {STOP_EVERY:?}: {took:?}"
+    );
+    assert!(
+        soon(|| stuck_step() == 0),
+        "the child is reaped once killed"
+    );
+}
+
+/// A step whose stop never gives it up runs to its end and gives its
+/// output, and the stop is asked while it runs. Mutant: the stop asked
+/// only past the limit.
+#[test]
+fn a_step_its_stop_does_not_give_up_gives_its_output() {
+    let _runs = runs();
+    let mut asked = 0;
+    let got = System.run_step_until(
+        "sh",
+        &["-c", "sleep 0.5; echo done"],
+        &[],
+        LIMIT,
+        &mut |_| {
+            asked += 1;
+            false
+        },
+    );
+    let output = got.expect("ran").expect("not given up");
+    assert_eq!(
+        (output.code, output.stdout.as_slice()),
+        (Some(0), &b"done\n"[..])
+    );
+    assert!(asked >= 3, "asked {asked} times in 0.5 s");
+}
+
 /// A program that ends and leaves its output open to a child of its own
 /// is not waited for past the limit either. Mutant: the output read
 /// with no limit.

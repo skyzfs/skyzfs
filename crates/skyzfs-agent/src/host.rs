@@ -50,6 +50,14 @@
 //! held in the kernel by a pool that no longer answers do not keep the
 //! step from its `zpool reopen` (the lead's ruling on M2 of #179's
 //! review). Only the step's own commands left running hold it back.
+//!
+//! [`Host::run_step_until`] runs such a command and gives it up before
+//! its limit where the caller's `stop` says so, the child left running as
+//! at the limit: the step's `zpool reopen` is given up once the pool
+//! reads SUSPENDED, so that the volume's report does not wait for a
+//! reopen that the suspended pool holds (the lead's follow-up to M2.7c:
+//! on Ubuntu 24.04 the reopen hung in 2 of 4 runs, and the report came
+//! about 10.6 s after the note, its limit and a look).
 
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt as _;
@@ -149,6 +157,22 @@ pub trait Host {
     ) -> io::Result<Output> {
         self.run(program, args, stdin, limit)
     }
+    /// As [`Host::run_step`], and given up before its end where `stop`
+    /// answers `true`. `stop` is asked, with the host so that it can
+    /// read a file, as soon as the child has begun and then about every
+    /// [`STOP_EVERY`] while it runs. Given up: `Ok(None)` at once, the
+    /// child killed and not waited for, and counted with the step's
+    /// children left running, as at the limit ([module docs](self)).
+    fn run_step_until(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        limit: Duration,
+        stop: &mut dyn FnMut(&mut Self) -> bool,
+    ) -> io::Result<Option<Output>>
+    where
+        Self: Sized;
     /// The bytes of the file at `path`.
     fn read(&mut self, path: &Path) -> io::Result<Vec<u8>>;
     /// What `path` names.
@@ -162,6 +186,10 @@ pub struct System;
 /// The longest pause between two looks at a child that has not ended.
 const POLL_MAX: Duration = Duration::from_millis(20);
 
+/// How often [`Host::run_step_until`] asks its `stop` while the child
+/// runs.
+pub const STOP_EVERY: Duration = Duration::from_millis(100);
+
 impl Host for System {
     fn run(
         &mut self,
@@ -170,7 +198,7 @@ impl Host for System {
         stdin: &[u8],
         limit: Duration,
     ) -> io::Result<Output> {
-        run_counted(&STUCK_NOW, program, args, stdin, limit)
+        run_counted(&STUCK_NOW, program, args, stdin, limit, &mut || false).and_then(ran_to_its_end)
     }
 
     fn run_step(
@@ -180,7 +208,21 @@ impl Host for System {
         stdin: &[u8],
         limit: Duration,
     ) -> io::Result<Output> {
-        run_counted(&STEP_STUCK_NOW, program, args, stdin, limit)
+        run_counted(&STEP_STUCK_NOW, program, args, stdin, limit, &mut || false)
+            .and_then(ran_to_its_end)
+    }
+
+    fn run_step_until(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        limit: Duration,
+        stop: &mut dyn FnMut(&mut Self) -> bool,
+    ) -> io::Result<Option<Output>> {
+        run_counted(&STEP_STUCK_NOW, program, args, stdin, limit, &mut || {
+            stop(self)
+        })
     }
 
     fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
@@ -201,14 +243,23 @@ impl Host for System {
     }
 }
 
-/// [`System::run`], its children left running counted in `stuck`.
+/// The output of a run that no `stop` could give up.
+fn ran_to_its_end(output: Option<Output>) -> io::Result<Output> {
+    output.ok_or_else(|| io::Error::other("given up with no stop to give it up"))
+}
+
+/// [`System::run`], its children left running counted in `stuck`, and
+/// given up where `stop` says so, asked as soon as the child has begun
+/// and then every [`STOP_EVERY`] while it runs: `Ok(None)`, the child
+/// left running as at the limit.
 fn run_counted(
     stuck: &'static AtomicUsize,
     program: &str,
     args: &[&str],
     stdin: &[u8],
     limit: Duration,
-) -> io::Result<Output> {
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<Option<Output>> {
     let until = Instant::now().checked_add(limit).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -248,6 +299,7 @@ fn run_counted(
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let mut pause = Duration::from_millis(1);
+    let mut ask = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -256,6 +308,13 @@ fn run_counted(
                 abandon(child, stuck);
                 return Err(e);
             }
+        }
+        if Instant::now() >= ask {
+            if stop() {
+                abandon(child, stuck);
+                return Ok(None);
+            }
+            ask = Instant::now().checked_add(STOP_EVERY).unwrap_or(until);
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -285,11 +344,11 @@ fn run_counted(
     };
     let stdout = take(stdout, "standard output")?;
     let stderr = take(stderr, "standard error")?;
-    Ok(Output {
+    Ok(Some(Output {
         code: status.code(),
         stdout,
         stderr,
-    })
+    }))
 }
 
 /// Read `pipe` to its end on a thread, at most [`OUTPUT_MAX`] bytes.
