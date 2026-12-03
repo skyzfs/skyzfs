@@ -180,7 +180,9 @@ The existing power-cut tests pin these. They also catch the token being dropped 
 - `uploader.rs` merges cleanly. This change does not touch it, and `Step::NoDescent`'s `pending` is still a `CommittedCut`, so what `no_descent_why` takes is unchanged. #210 does not touch the present map's header or the row's layout, so the two format changes do not collide with it.
 - I resolved it as the union of both sides on `zfs-topology` (`a057245`) and built it. The results:
   - `cargo fmt --check` is clean;
-  - COMBO_RESULTS
+  - `clippy --all-targets -D warnings` of `skyzfs-upload`, `skyzfs-local` and `skyzfsd` is clean, both plain and with `test-hooks`;
+  - the tests of `skyzfs-upload` and `skyzfs-local`: 659 passed, 0 failed, 1 ignored. They include the tests the resolution touched: the moved-head test, both `another_instances_…`, and #210's `a_clones_first_cut_goes_up_as_a_delta_onto_its_first_commit`;
+  - `skyzfsd --features test-hooks`: 252 passed, 0 failed, #210's `clone` tests among them.
 
   So the conflict is only mechanical.
 
