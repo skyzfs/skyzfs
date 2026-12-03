@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""The clone courses' check (M3.2, design §5.4; the M3 notes' N2 list):
+one course of tests/kernel/clone-record.sh, called by cache_check.py
+(the cache rig's CUT_CHECK) for a clone course's name.
+
+Usage: clone_check.py NAME DIR LOG BASE DEV_BYTES
+
+What the course recorded is in DIR/k (clone-record.sh says each file).
+The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv. A clone is
+held against the published snapshot ct of cut-NAME: its row's commit,
+its manifest (the bytes the publish wrote), the source's id and size.
+
+clplain:
+- clone_made: the clone ended 0 and said it made the volume.
+- shape_plain: node B finds the clone as a clone is made: a superblock of
+  the source's size, a clone base that names the source and ct's commit,
+  head one commit with no parent; the file `clone` names cut-NAME, ct,
+  ct's commit, the manifest's length and hash as ct's row has them, and
+  head's commit as its base; snap/ct is pinned by clone:NAME;
+  --manifest-out holds the published manifest.
+- labels_present: serve 1 of the clone, started with object storage
+  down, came ready without saying it could not read the labels' rings:
+  the four labels were on this node before its first start.
+- ctl_labels_absent: a cache volume of the source's head (no labels
+  held), started the same way, said so or did not come ready: CAUGHT,
+  else FAILED (the line above could not tell the two).
+- reads_source: ct's files read through the clone (each block a fetch
+  but the labels) are the manifest's, name for name.
+- first_upload: serve 1 at rest uploaded at least one cut, none whole,
+  its last rule delta, nothing held, idle.
+- lineage: node B's log of the clone at the end runs from head down to
+  the clone's first commit (rig-first), through each parent, with at
+  least one commit above it: the first upload was a delta onto the
+  clone's first commit.
+- base_is_head: serve 2 says as its base the commit head names.
+- served_refused: the same clone command, run again once the clone had
+  been served, ended 1 and made nothing in its directory.
+- source_untouched: cut-NAME's head at the end is the seed's.
+- base_content: clend holds every file of ct the clone did not write
+  over, with ct's digest, and the file it wrote over with another.
+- nodeb_head: node B imports the clone's head read-only and finds clend
+  with its files; every copy of every block passes.
+- ctl_first: node B on rig-first (the clone's first commit) must not
+  find clend, while the pool imports whole: CAUGHT, else FAILED.
+
+clkill:
+- again_first, again_found: a clone made into one directory, removed
+  unserved, and the same command run into another, which ended 0 and
+  said it found the clone as a clone left it; shape_again and
+  reads_again as above for it.
+- With the daemon's `clone --kill-at`, for each STEP: kill_STEP (the
+  run ended 137 and its error names STEP), rerun_STEP (the same command
+  again ended 0), said_STEP (INFO: made or found), shape_STEP and
+  reads_STEP. Without it, kills WAITING.
+
+clrefuse: refused_LABEL for other (a name another volume's), self (the
+source's name), nosnap (no snap/nosuch), othersnap (a name that is a
+clone of ct, asked for ct2), manlen and manhash (ct's manifest spoiled
+in the bucket): the run ended 1, made nothing in its directory, and
+no pin of the snapshot names its holder. ctl_manifest_back: the
+manifest put back, a clone of ct ends 0 and holds the published
+manifest (the refusals above were the manifest's). empty_refused (ct0,
+published with an empty manifest, without --without-manifest: refused,
+the error names the option) and empty_best_effort (with it: made, the
+line says best effort, --manifest-out empty, snap/ct0 pinned).
+
+- clone_command WAITING: this skyzfsd has no clone command; nothing else.
+- course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
+
+Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
+FAILED. Exit 0 otherwise.
+"""
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import cache_check as cc  # noqa: E402 -- the readers and the report are the cache check's
+
+COURSES = ('clplain', 'clkill', 'clrefuse')
+STEPS = ('pin', 'superblock', 'clone-base', 'commit', 'head', 'manifest', 'volume', 'record')
+REFUSED = ('other', 'self', 'nosnap', 'othersnap', 'manlen', 'manhash')
+T = 'ct'
+HEX64 = cc.HEX64
+RigError = cc.RigError
+
+
+def read_run(cdir, label):
+    """A clone run's files -> {'rc', 'out', 'err', 'dir'} (dir None where absent), or None where it did not run."""
+    rc = cc.text(cdir, f'clone-{label}.rc', must=False)
+    if rc is None:
+        return None
+    if not rc.strip().lstrip('-').isdigit():
+        raise RigError(f'clone-{label}.rc is not a status: {rc!r}')
+    listing = cc.text(cdir, f'clone-{label}.dir').split()
+    return {'rc': int(rc), 'out': cc.text(cdir, f'clone-{label}.out'), 'err': cc.text(cdir, f'clone-{label}.err'),
+            'dir': None if listing == ['absent'] else listing}
+
+
+def read_of(text):
+    """node B's clone-of -> {'volume', 'superblock': (size, shard) | None, 'clone_base': (vol, commit) | None}."""
+    out = {}
+    for ln in text.splitlines():
+        f = ln.split('\t')
+        if f[0] == 'volume' and len(f) == 2:
+            out['volume'] = f[1]
+        elif f[0] == 'superblock' and f[1:] == ['none']:
+            out['superblock'] = None
+        elif f[0] == 'superblock' and len(f) == 3 and f[1].isdigit() and f[2].isdigit():
+            out['superblock'] = (int(f[1]), int(f[2]))
+        elif f[0] == 'clone_base' and f[1:] == ['none']:
+            out['clone_base'] = None
+        elif f[0] == 'clone_base' and len(f) == 3 and HEX64.fullmatch(f[2]):
+            out['clone_base'] = (f[1], f[2])
+        else:
+            raise RigError(f'a clone-of line that is not node B\'s: {ln!r}')
+    if set(out) != {'volume', 'superblock', 'clone_base'}:
+        raise RigError(f'clone-of said {sorted(out)}, not volume, superblock and clone_base')
+    return out
+
+
+def read_pins(text):
+    """node B's pins -> the holders."""
+    out = set()
+    for ln in text.splitlines():
+        f = ln.split('\t')
+        if len(f) != 2 or f[0] != 'pin':
+            raise RigError(f'a pins line that is not node B\'s: {ln!r}')
+        if f[1] != 'none':
+            out.add(f[1])
+    return out
+
+
+def read_snaprow(text):
+    """node B's snap-row of ct -> {'ref', 'commit', 'len', 'hash', 'manifest'}."""
+    out = {'ref': None, 'commit': None, 'manifest': None}
+    for ln in text.splitlines():
+        f = ln.split('\t')
+        if f[0] == 'ref' and len(f) == 3 and HEX64.fullmatch(f[1]):
+            out['ref'] = f[1]
+        elif f[0] == 'snaprow' and len(f) == 8 and HEX64.fullmatch(f[4]) and f[6].isdigit():
+            out.update(commit=f[4], len=int(f[6]), hash=f[7])
+        elif f[0] == 'manifest' and len(f) == 4:
+            out['manifest'] = f[3]
+    if out['commit'] is None:
+        raise RigError(f'node B finds no row of {T}: {cc.flat(text)[:200]!r}')
+    return out
+
+
+RECORD_KEYS = ('source', 'source-id', 'snapshot', 'commit', 'manifest-len', 'manifest-hash', 'base')
+
+
+def read_record(text):
+    """The file `clone` -> {key: value}; None where it is not exactly the version 1 lines."""
+    lines = text.split('\n')
+    if lines[-1] != '' or lines[0] != 'skyzfs-clone 1' or len(lines) != len(RECORD_KEYS) + 2:
+        return None
+    out = {}
+    for key, ln in zip(RECORD_KEYS, lines[1:-1]):
+        k, _, v = ln.partition(' ')
+        if k != key or not v:
+            return None
+        out[k] = v
+    return out
+
+
+def judge_run(key, run, placed):
+    """A clone that must have ended 0, saying PLACED ('made' or 'found as a clone left it')."""
+    if run is None:
+        return key, 'FAILED', 'the course did not run this clone'
+    said = cc.flat(run['out'])
+    if run['rc'] != 0:
+        return key, 'FAILED', f'ended {run["rc"]}: {cc.flat(run["err"])[-300:]}'
+    if f'({placed})' not in said:
+        return key, 'FAILED', f'ended 0 but did not say ({placed}): {said[:300]}'
+    return key, 'ok', f'ended 0: {said[:200]}'
+
+
+def judge_shape(label, f, g):
+    """The bucket, the file `clone` and --manifest-out of one clone made.
+    f: the course's facts (source_id, size, commit, len, hash, manifest,
+    name); g: the clone's (vol, of, log, pins, record, man_out)."""
+    wrong = []
+    of, log = g['of'], g['log']
+    if of['superblock'] is None or of['superblock'][0] != f['size']:
+        wrong.append(f'superblock {of["superblock"]}, not of {f["size"]} bytes')
+    if of['clone_base'] != (f['source_id'], f['commit']):
+        wrong.append(f'clone base {of["clone_base"]}, not ({f["source_id"]}, {cc.short(f["commit"])})')
+    if len(log) != 1 or log[0]['parent'] is not None:
+        wrong.append(f'head\'s log holds {len(log)} commits' + (f', the last with parent {cc.short(log[-1]["parent"])}'
+                                                                 if log and log[-1]['parent'] else ''))
+    holder = f'clone:{g["vol"]}'
+    if holder not in g['pins']:
+        wrong.append(f'snap/{T} is not pinned by {holder} (pins {sorted(g["pins"])})')
+    rec = g['record']
+    want = {'source': f'cut-{f["name"]}', 'source-id': f['source_id'], 'snapshot': T, 'commit': f['commit'],
+            'manifest-len': str(f['len']), 'manifest-hash': f['hash'], 'base': log[0]['commit'] if log else None}
+    if rec is None:
+        wrong.append('the file clone is not there or not of version 1')
+    else:
+        wrong += [f'clone says {k} {rec.get(k)}, not {v}' for k, v in want.items() if rec.get(k) != v]
+    if g['man_out'] is None:
+        wrong.append('no --manifest-out')
+    elif g['man_out'] != f['manifest']:
+        wrong.append(f'--manifest-out holds {len(g["man_out"])} bytes that are not the published manifest\'s')
+    if wrong:
+        return f'shape_{label}', 'FAILED', '; '.join(wrong)
+    return f'shape_{label}', 'ok', (f'{f["size"]} bytes, a clone of {cc.short(f["commit"])}, head '
+                                    f'{cc.short(log[0]["commit"])} with no parent and the base of the file clone, '
+                                    f'pinned by {holder}, the manifest written out')
+
+
+def judge_reads(key, got, err, want):
+    """ct's files read through a clone against the manifest's digests."""
+    if got is None:
+        return key, 'FAILED', 'ct\'s files were not read through the clone'
+    if err:
+        return key, 'FAILED', f'reading ct\'s files through the clone failed: {cc.flat(err)[:300]}'
+    same, d = cc.compare_sums(want, got)
+    if not same:
+        return key, 'FAILED', d.replace('in the seed', 'in the manifest').replace('cache volume', 'clone')
+    return key, 'ok', f'{len(want)} files, each as the manifest has it'
+
+
+def judge_refused(key, run, pins):
+    """A clone that must be refused: ended 1, nothing in its directory, its holder pinning nothing (PINS: the
+    holders of the snapshot it asked for)."""
+    if run is None:
+        return key, 'FAILED', 'the course did not run this clone'
+    wrong = []
+    if run['rc'] != 1:
+        wrong.append(f'ended {run["rc"]}, not 1')
+    if run['dir'] is not None:
+        wrong.append(f'its directory holds {run["dir"]}')
+    holder = f'clone:{run["vol"]}'
+    if holder in pins:
+        wrong.append(f'{holder} pins the snapshot')
+    if wrong:
+        return key, 'FAILED', '; '.join(wrong) + f': {cc.flat(run["out"] + run["err"])[:300]}'
+    return key, 'ok', f'ended 1, nothing made, no pin: {cc.flat(run["err"])[:200]}'
+
+
+def judge_kill(step, run):
+    key = f'kill_{step}'
+    if run is None:
+        return key, 'FAILED', 'the course did not run it'
+    if run['rc'] != 137 or step not in run['err']:
+        return key, 'FAILED', f'ended {run["rc"]} (137 is a kill at the hook): {cc.flat(run["err"])[-300:]}'
+    return key, 'ok', f'killed at {step}: {cc.flat(run["err"])[-200:]}'
+
+
+def judge_plain(f):
+    """clplain's lines but the node B ones."""
+    out = []
+    starts = {'ready': 'came ready and said nothing of the rings', 'rings': 'said it could not read the labels\' rings',
+              'none': 'was not ready in time', 'ended': 'ended'}
+    s1, sc = f['start_1'], f['start_ctl']
+    out.append(('labels_present', 'ok' if s1 == 'ready' else 'FAILED',
+                f'serve 1 of the clone, with object storage down, {starts.get(s1, s1)}'))
+    out.append(('ctl_labels_absent', 'FAILED' if sc == 'ready' else 'CAUGHT',
+                f'a cache volume of the source\'s head, with object storage down, {starts.get(sc, sc)}'
+                + (': the check cannot tell a start that needs the store' if sc == 'ready' else '')))
+    st = f['end']
+    up, whole = cc.num(st, 'uploaded'), cc.num(st, 'uploaded_whole')
+    ok = (up or 0) >= 1 and whole == 0 and st.get('upload_rule') == 'delta' and st.get('upload_state') == 'idle' \
+        and st.get('cuts_held') == '0'
+    out.append(('first_upload', 'ok' if ok else 'FAILED',
+                f'serve 1 uploaded {up}, {whole} whole, last rule {st.get("upload_rule")}, '
+                f'{st.get("upload_state")}, {st.get("cuts_held")} held'))
+    log, first = f['end_log'], f['first']
+    if not log or log[-1]['commit'] != first or len(log) < 2:
+        out.append(('lineage', 'FAILED', f'head\'s log holds {len(log)} commits, down to '
+                    f'{cc.short(log[-1]["commit"]) if log else "none"}, not above the first commit {cc.short(first)}'))
+    else:
+        out.append(('lineage', 'ok', f'{len(log) - 1} commits above the first commit {cc.short(first)}, '
+                                     f'the lowest one\'s parent'))
+    head = log[0]['commit'] if log else None
+    out.append(('base_is_head', 'ok' if f['vol2'] == head and head else 'FAILED',
+                f'serve 2\'s base {cc.short(f["vol2"])}, head {cc.short(head)}'))
+    out.append(judge_refused('served_refused', f['served'], set()))
+    out.append(('source_untouched', 'ok' if f['seed_head'] == f['source_end'] else 'FAILED',
+                f'cut-{f["name"]}\'s head {cc.short(f["source_end"])} at the end, the seed\'s {cc.short(f["seed_head"])}'))
+    want, clend, wrote = f['ct_sums'], f['clend'], f['wrote']
+    kept = [n for n in want if n != wrote]
+    wrong = [n for n in kept if clend.get(n) != want[n]]
+    if wrote not in want or wrote not in clend or clend[wrote] == want[wrote]:
+        wrong.append(f'{wrote} (written over)')
+    out.append(('base_content', 'FAILED' if wrong else 'ok',
+                f'not as they must be in clend: {wrong[:5]}' if wrong else
+                f'{len(kept)} files of ct as ct held them, {wrote} written over'))
+    return out
+
+
+def facts(rdir, cdir, name, dev_bytes):
+    row = read_snaprow(cc.text(cdir, 'snaprow-ct.txt'))
+    with open(os.path.join(cdir, 'manifest-ct.published'), 'rb') as fh:
+        manifest = fh.read()
+    of = read_of(cc.text(cdir, 'of-source.txt'))
+    if of['superblock'] is None or of['superblock'][0] != dev_bytes:
+        raise RigError(f'the source\'s superblock {of["superblock"]} is not of the device\'s {dev_bytes} bytes')
+    if row['ref'] != row['commit'] or row['manifest'] != 'matches':
+        raise RigError(f'snap/{T} names {cc.short(row["ref"])}, its row {cc.short(row["commit"])}, the manifest '
+                       f'{row["manifest"]}: the publish is not whole')
+    return {'name': name, 'source_id': of['volume'], 'size': dev_bytes, 'commit': row['commit'], 'len': row['len'],
+            'hash': row['hash'], 'manifest': manifest, 'ct_sums': cc.read_sums(manifest.decode(errors='replace'))}
+
+
+def clone_of(cdir, facts, label, vol):
+    """What node B found of VOL (of-, log-, pins-FACTS) and what the clone run LABEL wrote (record-, man-LABEL)."""
+    man = os.path.join(cdir, f'man-{label}.out')
+    man_out = None
+    if os.path.exists(man):
+        with open(man, 'rb') as fh:
+            man_out = fh.read()
+    rec = cc.text(cdir, f'record-{label}.txt', must=False)
+    return {'vol': vol, 'of': read_of(cc.text(cdir, f'of-{facts}.txt')),
+            'log': cc.read_log(cc.text(cdir, f'log-{facts}.txt')),
+            'pins': read_pins(cc.text(cdir, f'pins-{facts}.txt')),
+            'record': None if rec is None else read_record(rec), 'man_out': man_out}
+
+
+def run_vol(cdir, label):
+    run = read_run(cdir, label)
+    if run is not None:
+        run['vol'] = cc.text(cdir, f'clone-{label}.args').splitlines()[0]
+    return run
+
+
+def read_of_sums(cdir, label):
+    got = cc.text(cdir, f'read-{label}.sha256', must=False)
+    return (None if got is None else cc.read_sums(got)), (cc.text(cdir, f'read-{label}.err', must=False) or '').strip()
+
+
+def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
+    f = facts(rdir, cdir, name, dev_bytes)
+    if name == 'clplain':
+        run = run_vol(cdir, 'plain')
+        rep.put(*judge_run('clone_made', run, 'made'))
+        rep.put(*judge_shape('plain', f, clone_of(cdir, 'plain', 'plain', f'clone-{name}')))
+        st1 = cc.text(cdir, 'start-1.txt').strip()
+        f.update(start_1=st1, start_ctl=cc.text(cdir, 'start-ctl.txt').strip(),
+                 end=cc.read_status(cc.text(cdir, 'end-status.txt')),
+                 end_log=cc.read_log(cc.text(cdir, 'log-end.txt')),
+                 first=cc.read_copied(cc.text(cdir, 'first-ref.txt')),
+                 vol2=cc.read_volume(cc.text(cdir, 'volume-2.txt')), served=run_vol(cdir, 'served'),
+                 seed_head=cc.read_head(cc.text(cdir, 'seed-row.txt')),
+                 source_end=cc.read_head(cc.text(cdir, 'source-row-end.txt')),
+                 clend=cc.read_sums(cc.text(cdir, 'clend.sha256')), wrote=cc.text(cdir, 'wrote.txt').strip())
+        got, err = read_of_sums(cdir, 'plain')
+        rep.put(*judge_reads('reads_source', got, err, f['ct_sums']))
+        for line in judge_plain(f):
+            rep.put(*line)
+        if node_b is not None:
+            node_b(f, rep)
+    elif name == 'clkill':
+        rep.put(*judge_run('again_first', run_vol(cdir, 'again-1'), 'made'))
+        run = run_vol(cdir, 'again')
+        rep.put(*judge_run('again_found', run, 'found as a clone left it'))
+        rep.put(*judge_shape('again', f, clone_of(cdir, 'again', 'again', f'clk-again-{name}')))
+        got, err = read_of_sums(cdir, 'again')
+        rep.put(*judge_reads('reads_again', got, err, f['ct_sums']))
+        if cc.text(cdir, 'kill-hook.txt').strip() != 'yes':
+            rep.put('kills', 'WAITING', 'this skyzfsd has no clone --kill-at: no step was killed')
+            return
+        for step in STEPS:
+            rep.put(*judge_kill(step, run_vol(cdir, f'{step}-kill')))
+            run = run_vol(cdir, step)
+            if run is None or run['rc'] != 0:
+                rep.put(f'rerun_{step}', 'FAILED', 'the same command again did not run' if run is None else
+                        f'the same command again ended {run["rc"]}: {cc.flat(run["err"])[-300:]}')
+                continue
+            rep.put(f'rerun_{step}', 'ok', 'the same command again ended 0')
+            placed = 'made' if '(made)' in run['out'] else 'found' if '(found as a clone left it)' in run['out'] \
+                else 'neither'
+            rep.put(f'said_{step}', 'INFO', placed)
+            rep.put(*judge_shape(step, f, clone_of(cdir, step, step, f'clk-{step}-{name}')))
+            got, err = read_of_sums(cdir, step)
+            rep.put(*judge_reads(f'reads_{step}', got, err, f['ct_sums']))
+    else:
+        pins_ct = read_pins(cc.text(cdir, 'pins-refuse.txt'))
+        pins_ct2 = read_pins(cc.text(cdir, 'pins-refuse2.txt'))
+        pins_ct0 = read_pins(cc.text(cdir, 'pins-refuse0.txt'))
+        for label in REFUSED:
+            rep.put(*judge_refused(f'refused_{label}', run_vol(cdir, label),
+                                   pins_ct2 if label == 'othersnap' else pins_ct))
+        run = run_vol(cdir, 'manback')
+        line = judge_run('ctl_manifest_back', run, 'made')
+        if line[1] == 'ok':
+            line = ('ctl_manifest_back',) + judge_shape('manback', f, clone_of(cdir, 'refuse', 'manback',
+                                                                                f'clr-mb-{name}'))[1:]
+        rep.put(*line)
+        run = run_vol(cdir, 'empty')
+        line = judge_refused('empty_refused', run, pins_ct0)
+        if line[1] == 'ok' and '--without-manifest' not in run['err']:
+            line = (line[0], 'FAILED', f'refused without naming --without-manifest: {cc.flat(run["err"])[:300]}')
+        rep.put(*line)
+        run = run_vol(cdir, 'emptyok')
+        line = judge_run('empty_best_effort', run, 'made')
+        if line[1] == 'ok':
+            man = cc.text(cdir, 'man-emptyok.out', must=False)
+            pinned = f'clone:clr-e-{name}' in pins_ct0
+            if 'best effort' not in run['out'] or man != '' or not pinned:
+                line = (line[0], 'FAILED', f'made, but the line says best effort: {"best effort" in run["out"]}, '
+                                           f'--manifest-out {"absent" if man is None else f"{len(man)} bytes"}, '
+                                           f'pinned: {pinned}')
+        rep.put(*line)
+
+
+def judge_first(failed, imported, copies):
+    """ctl_first: node B on rig-first, the clone's first commit (ct as published), a whole pool without clend.
+    CAUGHT where it fails at the snapshot, with the import and every copy passing; else FAILED."""
+    if failed == 'snapshot' and imported and copies:
+        return 'CAUGHT', 'node B on rig-first imports a whole pool with no clend'
+    if failed is None:
+        return 'FAILED', ('node B on rig-first, the clone\'s first commit, passed every stage: the check cannot tell '
+                          'the first commit from head')
+    return 'FAILED', (f'node B on rig-first failed at {failed}' + ('' if imported else ', and did not import')
+                      + ('' if copies else ', and a copy failed') + ': the clone\'s first commit is not a whole pool')
+
+
+def node_b_lines(rdir):
+    def run(f, rep):
+        import nodeb_check
+        node = nodeb_check.NodeB(rdir, None)
+        vol = f'clone-{f["name"]}'
+        seen = node.verify(vol, 'head', 'clend', f['clend'], damaged=False, userland_first=True)
+        whole = all(seen.ok(s) for s in nodeb_check.STAGES)
+        rep.put('nodeb_head', 'ok' if whole else 'FAILED', seen.text())
+        if seen.hung:
+            raise RigError(f'node B\'s {seen.hung} on head did not end: the control is not run on this machine')
+        seen = node.verify(vol, 'rig-first', 'clend', f['clend'], damaged=False, userland_first=True)
+        verdict, d = judge_first(seen.failed(), seen.ok('import'), seen.ok('copies'))
+        rep.put('ctl_first', verdict, f'{d}: {seen.text()}')
+    return run
+
+
+def main():
+    if len(sys.argv) not in (6, 7):
+        sys.exit(__doc__)
+    name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
+    cdir = os.path.join(rdir, 'k')
+    t0 = time.monotonic()
+    rep = cc.Report(name)
+    try:
+        if name not in COURSES:
+            raise RigError(f'not a clone course: {name}')
+        if not re.fullmatch(r'\d+', sys.argv[5]):
+            raise RigError(f'DEV_BYTES is not a number: {sys.argv[5]!r}')
+        for pin, why in cc.read_verdicts(cc.text(cdir, 'verdicts.tsv', must=False) or ''):
+            rep.put(f'course_{pin}', 'FAILED', why)
+        if cc.text(cdir, 'clone-cmd.txt').strip() != 'yes':
+            rep.put('clone_command', 'WAITING', 'this skyzfsd has no clone command (M3.2, #210): nothing to judge')
+        else:
+            judge_course(name, rdir, cdir, int(sys.argv[5]), rep, node_b_lines(rdir))
+    except RigError as e:
+        rep.put('rig_error', 'ERROR', str(e))
+    except Exception as e:  # noqa: BLE001 -- anything else is the rig's too, not a verdict
+        rep.put('rig_error', 'ERROR', f'{type(e).__name__}: {e}')
+    rep.put('time', 'INFO', f'{time.monotonic() - t0:.0f} s')
+    with open(os.path.join(rdir, 'results.tsv'), 'a') as fh:
+        fh.write(''.join(ln + '\n' for ln in rep.lines))
+    return rep.rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

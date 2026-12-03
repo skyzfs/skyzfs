@@ -60,6 +60,9 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   descend from its base).
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
+The clone courses (clplain, clkill, clrefuse; clone-record.sh) are
+handed to clone_check.py, which says their lines.
+
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
 """
@@ -73,6 +76,8 @@ sys.path.insert(0, HERE)
 
 COURSES = {'cput': 'put:1', 'cpend': 'pending:1', 'cswap': 'swap:1', 'cadv': 'advance:1', 'ckill': 'kill',
            'cnodesc': 'none'}
+# clone-record.sh's courses, which clone_check.py judges (main hands them over).
+CLONE_COURSES = ('clplain', 'clkill', 'clrefuse')
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -436,6 +441,10 @@ def start_facts(rdir, cdir):
 def main():
     if len(sys.argv) not in (6, 7):
         sys.exit(__doc__)
+    if sys.argv[1] in CLONE_COURSES:
+        # The clone courses (M3.2) run under this rig as well: their check.
+        import clone_check
+        return clone_check.main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     cdir = os.path.join(rdir, 'c')
     t0 = time.monotonic()

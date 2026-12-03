@@ -17,6 +17,9 @@
 //! skyzfs-nodeb move-snap --endpoint URL --bucket B --volume NAME --snapshot T --to REF
 //! skyzfs-nodeb log  --endpoint URL --bucket B --volume NAME
 //! skyzfs-nodeb copy-ref --endpoint URL --bucket B --volume NAME --ref REF --to NAME2
+//! skyzfs-nodeb pins --endpoint URL --bucket B --volume NAME --ref REF
+//! skyzfs-nodeb clone-of --endpoint URL --bucket B --volume NAME
+//! skyzfs-nodeb put-manifest --endpoint URL --bucket B --volume NAME --snapshot T --file FILE
 //! ```
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
@@ -111,6 +114,20 @@
 //!   under a name of its own, for node B's control that reads the base
 //!   and not head. Where REF is not there, `ref none REF` and 3; where
 //!   NAME2 is there already, `ref there NAME2` and 6.
+//! - `pins` (M3.2, the clone course): the holders that pin REF, one
+//!   line each in sorted order, `pin HOLDER`, or `pin none`. A clone
+//!   pins its snapshot's ref as `clone:<name>`.
+//! - `clone-of` (M3.2): what the bucket holds of NAME as a volume, read
+//!   from the objects and not through the daemon's code: `volume ID`
+//!   (the id of NAME), `superblock SIZE SHARD_BYTES` or `superblock
+//!   none`, `clone_base VOLUME_ID COMMIT` or `clone_base none`. The
+//!   source's id is `volume` of `clone-of` on the source.
+//! - `put-manifest` (M3.2, another writer): puts FILE's bytes as the ZFS
+//!   manifest of snapshot T (the object snap-row reads, at the snapshot
+//!   id that T's row names), whatever its row records, and prints
+//!   `manifest put LEN BLAKE3`: the course spoils a published manifest
+//!   and puts it back. Where T has no row that reads, `snaprow none` or
+//!   the unreadable row's line, and 3.
 //!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
@@ -167,6 +184,7 @@ struct Args {
     row: String,
     expect_row: Option<String>,
     to: String,
+    file: String,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -194,6 +212,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--row" => a.row = v,
             "--expect-row" => a.expect_row = Some(v),
             "--to" => a.to = v,
+            "--file" => a.file = v,
             _ => return Err(format!("unknown option {k}")),
         }
     }
@@ -218,6 +237,9 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         "move-snap" => &[("--snapshot", &a.snapshot), ("--to", &a.to)],
         "log" => &[],
         "copy-ref" => &[("--ref", &a.reference), ("--to", &a.to)],
+        "pins" => &[("--ref", &a.reference)],
+        "clone-of" => &[],
+        "put-manifest" => &[("--snapshot", &a.snapshot), ("--file", &a.file)],
         c => return Err(format!("unknown command {c}")),
     };
     for (name, v) in need {
@@ -1317,13 +1339,124 @@ async fn copy_ref(a: &Args) -> Result<u8, String> {
     Ok(code)
 }
 
+/// `pins`' lines for `name` of `vol`, on any store's refs.
+async fn pins_lines<S: ObjectStore + Clone + 'static>(
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    let mut holders = refs
+        .pins(vol, name)
+        .await
+        .map_err(|e| format!("pins of {name}: {e}"))?;
+    holders.sort();
+    if holders.is_empty() {
+        return Ok(vec!["pin\tnone".to_string()]);
+    }
+    Ok(holders.iter().map(|h| format!("pin\t{h}")).collect())
+}
+
+async fn pins(a: &Args) -> Result<(), String> {
+    let (_, refs) = open(a).await?;
+    for line in pins_lines(&refs, volume_id(&a.volume), &a.reference).await? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `clone-of`'s lines for `vol`, on any store: its id, its superblock
+/// and its clone base, each `none` where the object is not there.
+async fn clone_of_lines<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<Vec<String>, String> {
+    use skynbd_format::{CloneBase, Codec, Superblock};
+    let mut lines = vec![format!("volume\t{vol}")];
+    let key = skynbd_engine::keys::superblock(vol, 0);
+    match store.get(&key, None).await {
+        Ok(b) => {
+            let sb = Superblock::decode(&b).map_err(|e| format!("{key}: {e}"))?;
+            if sb.vol_id != vol {
+                return Err(format!("{key} names volume {}, not {vol}", sb.vol_id));
+            }
+            lines.push(format!("superblock\t{}\t{}", sb.size, sb.shard_bytes));
+        }
+        Err(skynbd_store::StoreError::NotFound(_)) => lines.push("superblock\tnone".to_string()),
+        Err(e) => return Err(format!("{key}: {e}")),
+    }
+    let key = skynbd_engine::keys::clone_base(vol);
+    match store.get(&key, None).await {
+        Ok(b) => {
+            let cb = CloneBase::decode(&b).map_err(|e| format!("{key}: {e}"))?;
+            lines.push(format!(
+                "clone_base\t{}\t{}",
+                cb.base_vol,
+                hex(&cb.base_commit)
+            ));
+        }
+        Err(skynbd_store::StoreError::NotFound(_)) => lines.push("clone_base\tnone".to_string()),
+        Err(e) => return Err(format!("{key}: {e}")),
+    }
+    Ok(lines)
+}
+
+async fn clone_of(a: &Args) -> Result<(), String> {
+    let (store, _) = open(a).await?;
+    for line in clone_of_lines(&store, volume_id(&a.volume)).await? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `put-manifest` on any store: `bytes` as the manifest object of
+/// `snapshot`'s row, at the key snap-row reads -> its line and exit
+/// status.
+async fn put_manifest_on<S: ObjectStore + Clone + 'static>(
+    store: &S,
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+    snapshot: &str,
+    bytes: Vec<u8>,
+) -> Result<(String, u8), String> {
+    let key = format!("{SNAP_ROW_PREFIX}{snapshot}");
+    let b = refs
+        .meta_get(vol, &key)
+        .await
+        .map_err(|e| format!("meta {key}: {e}"))?;
+    let (line, read) = snap_row_line(b.as_deref());
+    let Some(r) = read else {
+        return Ok((line, 3));
+    };
+    let mkey = format!(
+        "{}skyzfs/manifest/{}",
+        skynbd_engine::keys::volume_prefix(vol),
+        r.snap
+    );
+    let said = format!(
+        "manifest\tput\t{}\t{}",
+        bytes.len(),
+        blake3::hash(&bytes).to_hex()
+    );
+    store
+        .put(&mkey, bytes.into())
+        .await
+        .map_err(|e| format!("{mkey}: {e}"))?;
+    Ok((said, 0))
+}
+
+async fn put_manifest(a: &Args) -> Result<u8, String> {
+    let (store, refs) = open(a).await?;
+    let bytes = std::fs::read(&a.file).map_err(|e| format!("{}: {e}", a.file))?;
+    let (line, code) =
+        put_manifest_on(&store, &refs, volume_id(&a.volume), &a.snapshot, bytes).await?;
+    println!("{line}");
+    Ok(code)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|log|copy-ref (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|log|copy-ref|pins|clone-of|put-manifest (see the source's header)");
             return ExitCode::from(2);
         }
     };
@@ -1340,6 +1473,9 @@ async fn main() -> ExitCode {
         "move-snap" => move_snap(&a).await,
         "log" => log(&a).await,
         "copy-ref" => copy_ref(&a).await,
+        "pins" => pins(&a).await.map(|()| 0),
+        "clone-of" => clone_of(&a).await.map(|()| 0),
+        "put-manifest" => put_manifest(&a).await,
         _ => get(&a).await,
     };
     match r {
@@ -2653,6 +2789,146 @@ mod tests {
 
     /// The volume put with an image of 1 MiB, its keys, and the ref
     /// store: for the tests that take objects away.
+    /// `pins` lists a ref's holders in order, and `pin none` for a ref
+    /// no one pins.
+    #[tokio::test]
+    async fn pins_lists_the_holders_of_a_ref() {
+        let (store, refs, vol, _) = put_small("pins").await;
+        assert_eq!(
+            pins_lines(&refs, vol, "snap/t").await,
+            Ok(vec!["pin\tnone".to_string()])
+        );
+        for holder in ["clone:b", "clone:a"] {
+            let ops = vec![RefOp::Pin {
+                name: "snap/t".to_string(),
+                holder: holder.to_string(),
+            }];
+            assert!(matches!(
+                refs.transact(vol, ops).await.expect("transact"),
+                TxnOutcome::Committed
+            ));
+        }
+        let fresh = ObjectRefStore::new(store.clone());
+        assert_eq!(
+            pins_lines(&fresh, vol, "snap/t").await,
+            Ok(vec!["pin\tclone:a".to_string(), "pin\tclone:b".to_string()])
+        );
+        assert_eq!(
+            pins_lines(&fresh, vol, "head").await,
+            Ok(vec!["pin\tnone".to_string()])
+        );
+    }
+
+    /// `clone-of` reads a volume's superblock and clone base where the
+    /// engine keeps them, and says `none` for each that is not there.
+    #[tokio::test]
+    async fn clone_of_reads_the_superblock_and_the_clone_base() {
+        use skynbd_format::{CloneBase, Codec};
+        let (store, _, vol, _) = put_small("cloneof").await;
+        let lines = clone_of_lines(&store, vol).await.expect("clone-of");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], format!("volume\t{vol}"));
+        assert!(
+            lines[1].starts_with(&format!("superblock\t{}\t", 1u64 << 20)),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], "clone_base\tnone");
+        let other = volume_id("cloneof-clone");
+        let cb = CloneBase {
+            base_vol: vol,
+            base_commit: [9u8; 32],
+            created_at_ms: 1,
+        };
+        store
+            .put(
+                &skynbd_engine::keys::clone_base(other),
+                cb.encode().expect("encode").into(),
+            )
+            .await
+            .expect("put");
+        assert_eq!(
+            clone_of_lines(&store, other).await.expect("clone-of"),
+            vec![
+                format!("volume\t{other}"),
+                "superblock\tnone".to_string(),
+                format!("clone_base\t{vol}\t{}", "09".repeat(32)),
+            ]
+        );
+    }
+
+    /// `put-manifest` puts bytes where snap-row reads the manifest of
+    /// T's row, and ends 3 where T has no row.
+    #[tokio::test]
+    async fn put_manifest_puts_where_snap_row_reads() {
+        use skyzfs_upload::publish::snap_row_key;
+        let (store, refs, vol, _) = put_small("putmanifest").await;
+        let m = b"0123  a/file\n".to_vec();
+        let mut row = a_snap_row();
+        row.manifest_len = m.len() as u32;
+        row.manifest_hash = *blake3::hash(&m).as_bytes();
+        let ops = vec![RefOp::MetaPut {
+            key: snap_row_key("t"),
+            value: row.encode(),
+        }];
+        assert!(matches!(
+            refs.transact(vol, ops).await.expect("transact"),
+            TxnOutcome::Committed
+        ));
+        let out =
+            std::env::temp_dir().join(format!("skyzfs-nodeb-putmanifest-{}.m", std::process::id()));
+        let out = out.to_str().expect("path").to_string();
+        for (bytes, ends) in [
+            (m.clone(), "\tmatches"),
+            ([&m[..], b"x"].concat(), "\tdiffers"),
+        ] {
+            let (line, code) = put_manifest_on(&store, &refs, vol, "t", bytes.clone())
+                .await
+                .expect("put-manifest");
+            assert_eq!(code, 0);
+            assert_eq!(
+                line,
+                format!(
+                    "manifest\tput\t{}\t{}",
+                    bytes.len(),
+                    blake3::hash(&bytes).to_hex()
+                )
+            );
+            let lines = snap_row_lines(&store, &refs, vol, "t", &out)
+                .await
+                .expect("snap-row");
+            assert!(lines[2].ends_with(ends), "{lines:?}");
+            assert_eq!(std::fs::read(&out).expect("written out"), bytes);
+        }
+        let _ = std::fs::remove_file(&out);
+        let (line, code) = put_manifest_on(&store, &refs, vol, "u", m)
+            .await
+            .expect("put-manifest");
+        assert_eq!((line.as_str(), code), ("snaprow\tnone", 3));
+    }
+
+    #[test]
+    fn the_clone_commands_take_their_options() {
+        let base = ["--endpoint", "e", "--bucket", "b", "--volume", "v"];
+        let with = |cmd: &str, rest: &[&str]| {
+            let argv: Vec<String> = std::iter::once(cmd)
+                .chain(base.iter().copied())
+                .chain(rest.iter().copied())
+                .map(String::from)
+                .collect();
+            parse(&argv)
+        };
+        assert!(with("pins", &[]).is_err());
+        assert_eq!(
+            with("pins", &["--ref", "snap/t"]).expect("pins").reference,
+            "snap/t"
+        );
+        assert!(with("clone-of", &[]).is_ok());
+        assert!(with("put-manifest", &["--snapshot", "t"]).is_err());
+        assert!(with("put-manifest", &["--file", "f"]).is_err());
+        let a = with("put-manifest", &["--snapshot", "t", "--file", "f"]).expect("put-manifest");
+        assert_eq!((a.snapshot.as_str(), a.file.as_str()), ("t", "f"));
+    }
+
     async fn put_small(
         name: &str,
     ) -> (
