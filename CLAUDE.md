@@ -89,6 +89,17 @@ Codex, and other people can take part.
 The lead's own changes to the design document, the implementation
 notes and this guide go straight to `zfs-topology`.
 
+**A design is vetted by review.** A change to `docs/skyzfs-design.md`, a
+design note (`docs/skyzfs-m3-notes.md`) or a decision (§10.1) is sent to
+the review session before anyone builds on it, as a digest with the commit
+and the question to judge. The review session posts its findings in a
+comment on the commit or in a pull request and says which ones block;
+the lead answers each (change the text, or say why not) and tells the
+review session what changed. A design decision that the user made is
+recorded at once and vetted afterwards, and the findings go to the user
+when they question the decision itself. Implementation notes that only
+record what was built or measured are not vetted this way.
+
 ### Between sessions: digests and pointers
 
 The pull request is the record. A message to another session points at
