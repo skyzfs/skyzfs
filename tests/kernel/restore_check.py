@@ -20,17 +20,22 @@ it lands):
 
 - course_PIN: what the course saw the agent or the daemon do wrong
   (DIR/r/verdicts.tsv: a publish that failed or did not end, a publish
-  that left no snap/T, a daemon that did not stop 0 on SIGTERM), each a
-  FAILED line;
+  that left no snap/T, a daemon that did not stop 0 on SIGTERM), each an
+  ERROR line;
 - cut_holds_t: snap/T has a row that reads, and its cut's group is at
-  or past T's createtxg (a cut published as T without T breaks design
-  §5.2: a verdict, exit 1);
-- premise_later_cut: the cut's group is at or past the group synced
-  after the newer snapshot and its hold, so the cut holds every change
-  (else the course did not test (d): exit 2);
+  or past T's createtxg; premise_later_cut: the cut's group is at or
+  past the group synced after the newer snapshot and its hold, so the
+  cut holds every change;
 - manifest_members: the manifest's members are node A's datasets at T,
   by the GUIDs of their @T, with their types, GUIDs and local
-  properties (a verdict on the agent's publish);
+  properties.
+
+These four are the input the restore's verdict needs, and where one
+does not hold it is the rig's error (exit 2), not a verdict: the
+publish, the cut and the daemon are judged by the agent, cut and publish
+rigs. A cut published as T without T breaks design §5.2 and the line
+says so; it is still exit 2 here.
+
 - a restore, under another pool name and an altroot, and its lines
   d_restore_exit, d_restore_steps (the `step` lines, in order, on one
   clock), d_restore_names (the datasets are the members, by their names
@@ -38,8 +43,11 @@ it lands):
   member's @T and nothing else: the newer snapshot rolled back),
   d_restore_holds (no hold left), d_restore_local (each member's local
   properties are its local properties at T, mountpoints as stored),
-  d_restore_mounts (each member mounted at its place at T under the
-  altroot, and nothing else of the pool mounted), d_restore_content
+  d_restore_early (nothing of the pool mounted before the mount step:
+  design §5.4's "before anything is mounted", looked at after each step
+  from the import to the rollback and after each `zfs set` and `zfs
+  inherit`), d_restore_mounts (each member mounted at its place at T
+  under the altroot, and nothing else of the pool mounted), d_restore_content
   (each member's files are its files at T; the line says how many were
   compared), d_restore_logs_removed (the log devices the rewrite removed
   are node A's), d_restore_log (one local log device, not node A's);
@@ -49,20 +57,27 @@ it lands):
   read-only at its place at T, and nothing else) and d_browse_content;
 - the controls: a restore with no rollback (ctl_rollback), no destroys
   (ctl_destroys), no renames back (ctl_renames), no properties
-  (ctl_properties), and a browse of the live datasets (ctl_head). Each
+  (ctl_properties), one that mounts the root right after the import
+  (ctl_early), and a browse of the live datasets (ctl_head). Each
   must make exactly the lines of the table EXPECTED fail, in either
   direction: a control that one line fewer or one line more catches is
   a FAILED line, so that each line is shown to work by a control and
-  changing what the rig catches means changing the table on purpose;
+  changing what the rig catches means changing the table on purpose.
+  d_restore_early is left out of the other restore controls' judgement:
+  whether the properties step mounts is the restore's own line, and
+  ctl_early is its control;
+- info_zfs_set_u: whether this zfs sets a property without mounting
+  (`zfs set -u`), from its usage text, for the ruling on
+  d_restore_early;
 - recorded and not judged: rec_a_restore and rec_a_browse (the steps'
   times; the clone is a full copy, criterion (a) needs the daemon's
   clone), rec_b (NA: no cache policy and no lazy fetch yet), rec_c (NA:
   the stand-in rewrites the GUID in the kernel, with the original
   exported), browse_overlay (NA until a daemon is under the clone).
 
-Exit: 0 when every line holds, 1 when a line is FAILED (a verdict on
-the publish, the cut or the restore), 2 for the rig's own error (an
-ERROR line).
+Exit: 0 when every line holds, 1 when a line is FAILED (a restore or a
+browse with a wrong result, or a control that differs from EXPECTED), 2
+for the rig's own error (an ERROR line).
 """
 import hashlib
 import os
@@ -79,20 +94,22 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
             ('ctl_destroys', 'restore', ['--skip', 'destroys']),
             ('ctl_renames', 'restore', ['--skip', 'renames']),
             ('ctl_properties', 'restore', ['--skip', 'properties']),
+            ('ctl_early', 'restore', ['--mount-early']),
             ('ctl_head', 'browse', ['--head']))
 # The lines each control must make fail, and no others, on the course's
 # pool (restore-record.sh): without the rollback the files and the newer
 # snapshot are the cut's; without the destroys a/c (gone aside with a
 # and back) and new stay, with their snapshots; without the renames the
 # members stay under their names aside, mounted there; without the
-# properties the local ones and m's and m/i's places are the cut's; a
-# browse of the heads mounts live datasets, whose GUIDs and files are
-# the cut's.
+# properties the local ones and m's and m/i's places are the cut's; the
+# root mounted after the import is mounted early; a browse of the heads
+# mounts live datasets, whose GUIDs and files are the cut's.
 EXPECTED = {
     'ctl_rollback': ('d_restore_content', 'd_restore_snapshots'),
     'ctl_destroys': ('d_restore_names', 'd_restore_snapshots'),
     'ctl_renames': ('d_restore_mounts', 'd_restore_names', 'd_restore_snapshots'),
     'ctl_properties': ('d_restore_local', 'd_restore_mounts'),
+    'ctl_early': ('d_restore_early',),
     'ctl_head': ('d_browse_content', 'd_browse_live', 'd_browse_mounts'),
 }
 
@@ -192,14 +209,15 @@ def snaprow_group(text):
 
 def judge_cut(g, f):
     """[(line, verdict, detail)] for the cut snap/T names, and whether
-    the restore is to be run: a cut without T is a verdict (design §5.2),
-    one with T but not every change is the course's (exit 2)."""
+    the restore is to be run. Either line not holding is the rig's error:
+    the input the restore's verdict needs is not there (a cut without T
+    breaks design §5.2, which the cut and agent rigs judge)."""
     t = f['t']
     if g is None:
-        return [('cut_holds_t', 'FAILED', f'node B finds no row of snap/{t} that reads')], False
+        return [('cut_holds_t', 'ERROR', f'node B finds no row of snap/{t} that reads')], False
     if g < f['t_txg']:
-        return [('cut_holds_t', 'FAILED', f'snap/{t} names a cut at group {g}, before {t}\'s createtxg '
-                 f'{f["t_txg"]}: published without {t}')], False
+        return [('cut_holds_t', 'ERROR', f'snap/{t} names a cut at group {g}, before {t}\'s createtxg '
+                 f'{f["t_txg"]}: published without {t} (design §5.2)')], False
     out = [('cut_holds_t', 'ok', f'snap/{t}\'s cut at group {g}, {t} created at {f["t_txg"]}')]
     if g < f['synced_txg']:
         out.append(('premise_later_cut', 'ERROR', f'snap/{t}\'s cut is at group {g}, before {f["synced_txg"]}, '
@@ -215,6 +233,8 @@ def judge_control(key, r, err, judged):
     """(verdict, detail) of a control against EXPECTED."""
     if r != 0:
         return 'ERROR', f'the control did not run: exit {r}: {flat(err)[-300:]}'
+    if key != 'ctl_early':
+        judged = {k: v for k, v in judged.items() if k != 'd_restore_early'}
     caught = tuple(sorted(k for k, b in judged.items() if b))
     want = tuple(sorted(EXPECTED[key]))
     if caught == want:
@@ -233,6 +253,52 @@ def logs_removed(out, f):
             return [] if got == sorted(f['logs']) else [f'removed {" ".join(got) or "none"}, '
                                                          f'node A had {" ".join(sorted(f["logs"])) or "none"}']
     return ['no fact logs_removed: the rewrite did not run']
+
+
+def mounted_early(out):
+    """The stand-in's `fact mounted_early N SRC=WHERE...` -> [SRC=WHERE]."""
+    for ln in out.splitlines():
+        p = ln.split()
+        if p[:2] == ['fact', 'mounted_early']:
+            return p[3:]
+    return ['no fact mounted_early: the restore did not reach its mount step']
+
+
+def zfs_set_u(usage):
+    """Whether `zfs set`'s usage text offers -u."""
+    return any(ln.split()[:2] == ['set', '[-u]'] for ln in usage.splitlines())
+
+
+class Report:
+    """The check's lines and its exit: 1 when a line is FAILED (a verdict
+    wins over the rig's error, as in cut-record.sh), else 2 when a line
+    is ERROR, else 0."""
+
+    def __init__(self, name):
+        self.name, self.lines, self.failed, self.error = name, [], False, False
+
+    def put(self, key, verdict, detail):
+        self.failed |= verdict == 'FAILED'
+        self.error |= verdict == 'ERROR'
+        self.lines.append(f'{key}\t{verdict}\t{flat(detail)}')
+        print(f'{self.name}: {key}: {verdict}: {flat(detail)}', flush=True)
+
+    def holds(self, key, bad, good, verdict='FAILED'):
+        """ok with GOOD when nothing is wrong, else VERDICT with what is."""
+        if bad:
+            self.put(key, verdict, '; '.join(bad))
+        else:
+            self.put(key, 'ok', good)
+
+    @property
+    def rc(self):
+        return 1 if self.failed else 2 if self.error else 0
+
+
+def course_lines(verdicts):
+    """The course's verdicts.tsv as lines: each the rig's error (the
+    input the restore's verdict needs is not there)."""
+    return [(f'course_{pin}', 'ERROR', text) for pin, text in verdicts]
 
 
 def read_verdicts(path):
@@ -285,6 +351,8 @@ def judge_restore(f, seen, pool, alt):
     bad = {}
     want = {mapped(n, f, pool): n for n in f['datasets']}
     have = set(seen['datasets'])
+    bad['d_restore_early'] = [f'mounted before the mount step (dataset=where first seen): {" ".join(seen["early"])}'] \
+        if seen.get('early') else []
     bad['d_restore_names'] = ([f'missing {x}' for x in sorted(set(want) - have)]
                               + [f'not a member {x}' for x in sorted(have - set(want))])
     wsnaps = {f'{x}@{f["t"]}' for x in want}
@@ -474,20 +542,8 @@ def main():
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     cdir = os.path.join(rdir, 'r')
     t0 = time.monotonic()
-    lines = []
-    rc = 0
-
-    def put(key, verdict, detail):
-        lines.append(f'{key}\t{verdict}\t{flat(detail)}')
-        print(f'{name}: {key}: {verdict}: {flat(detail)}', flush=True)
-
-    def holds(key, bad, good):
-        nonlocal rc
-        if bad:
-            rc = max(rc, 1)
-            put(key, 'FAILED', '; '.join(bad))
-        else:
-            put(key, 'ok', good)
+    rep = Report(name)
+    put, holds = rep.put, rep.holds
 
     def text_of(fn):
         p = os.path.join(cdir, fn)
@@ -499,17 +555,13 @@ def main():
     try:
         if name != 'rlater':
             raise RigError(f'not a restore course: {name}')
-        for pin, text in read_verdicts(os.path.join(cdir, 'verdicts.tsv')):
-            holds(f'course_{pin}', [text], '')
+        for line in course_lines(read_verdicts(os.path.join(cdir, 'verdicts.tsv'))):
+            put(*line)
         f = read_t(text_of)
         t = f['t']
         lines_cut, go_on = judge_cut(snaprow_group(text_of('snaprow.txt')), f)
-        for key, verdict, detail in lines_cut:
-            put(key, verdict, detail)
-            if verdict == 'FAILED':
-                rc = max(rc, 1)
-            elif verdict == 'ERROR':
-                rc = 2 if rc == 0 else rc
+        for line in lines_cut:
+            put(*line)
         if not go_on:
             raise RigError('')
         node = Node(cdir, name)
@@ -520,6 +572,8 @@ def main():
                 seen = node.seen_restore(pool, alt) if cmd == 'restore' else node.seen_browse(pool)
             finally:
                 node.clean(pool, work)
+            if cmd == 'restore':
+                seen['early'] = mounted_early(out)
             return r, out, err, alt, seen
 
         r, out, err, alt, seen = go('restore', 'restore', 'skzr', [])
@@ -530,12 +584,13 @@ def main():
                     manifest = restore_agent.parse_manifest(fh.read(), t)
                 except restore_agent.Refused as e:
                     manifest = None
-                    holds('manifest_members', [f'the manifest does not read: {e}'], '')
+                    holds('manifest_members', [f'the manifest does not read: {e}'], '', 'ERROR')
             if manifest is not None:
                 holds('manifest_members', manifest_members(f, manifest),
-                      f'{len(manifest["members"])} members, each @{t} node A\'s by GUID, local properties as at T')
+                      f'{len(manifest["members"])} members, each @{t} node A\'s by GUID, local properties as at T',
+                      'ERROR')
         else:
-            holds('manifest_members', ['no manifest: the restore did not resolve snap/' + t], '')
+            holds('manifest_members', ['no manifest: the restore did not resolve snap/' + t], '', 'ERROR')
         holds('d_restore_exit', [] if r == 0 else [f'exit {r}: {flat(err)[-300:]}'], 'exit 0')
         got, bad = steps(out, restore_agent.RESTORE_STEPS)
         holds('d_restore_steps', bad, f'{len(got)} steps in order')
@@ -556,28 +611,23 @@ def main():
         put('browse_overlay', 'NA', 'no daemon under the clone yet: nothing to overlay')
         put('rec_b', 'NA', 'no cache policy and no lazy fetch yet (M3.1)')
         put('rec_c', 'NA', 'the stand-in rewrites the GUID in the kernel, with the original exported (N4)')
+        usage = run(['zfs', 'set'], 60)[2]
+        put('info_zfs_set_u', 'INFO', f'zfs set takes -u: {"yes" if zfs_set_u(usage) else "no"} ({flat(usage)[:160]})')
 
         for i, (key, cmd, extra) in enumerate(CONTROLS):
             pool = f'skzc{i}'
             r, out, err, alt, seen = go(cmd, key, pool, extra)
             judged = judge_restore(f, seen, pool, alt)[0] if cmd == 'restore' else judge_browse(f, seen, pool, alt)
-            verdict, detail = judge_control(key, r, err, judged)
-            put(key, verdict, detail)
-            if verdict == 'FAILED':
-                rc = max(rc, 1)
-            elif verdict == 'ERROR':
-                rc = 2 if rc == 0 else rc
+            put(key, *judge_control(key, r, err, judged))
     except RigError as e:
         if str(e):
             put('rig_error', 'ERROR', str(e))
-            rc = 2
     except Exception as e:  # noqa: BLE001 -- anything else is the rig's too, not a verdict
         put('rig_error', 'ERROR', f'{type(e).__name__}: {e}')
-        rc = 2
     put('time', 'INFO', f'{time.monotonic() - t0:.0f} s')
     with open(os.path.join(rdir, 'results.tsv'), 'a') as fh:
-        fh.write(''.join(ln + '\n' for ln in lines))
-    return rc
+        fh.write(''.join(ln + '\n' for ln in rep.lines))
+    return rep.rc
 
 
 if __name__ == '__main__':

@@ -359,12 +359,14 @@ class StandTests(unittest.TestCase):
         self.assertEqual(self.fact('members_missing'), ['0'])
         self.assertFalse(os.path.exists('/alt/skzcut'), 'nothing outside the test\'s altroot')
 
-    def test_properties_mounts_are_undone_before_the_rollback(self):
+    def test_properties_mounts_are_named_and_undone_before_the_rollback(self):
         # m's mountpoint set and m/i's inherited mount them (the kernel's
-        # first run): the step unmounts them, and the mount step finds
-        # nothing mounted.
+        # first run, #200): each is named with the command that mounted it,
+        # the step unmounts them, and the mount step finds nothing mounted.
         self.stand().restore()
-        self.assertEqual(self.fact('properties_mounted'), ['2', 'skzr/m/i', 'skzr/m'])
+        self.assertEqual(self.fact('mounted_early'), ['2', 'skzr/m=set:mountpoint:skzr/m',
+                                                      'skzr/m/i=inherit:mountpoint:skzr/m/i'])
+        self.assertEqual(self.fact('unmounted_early'), ['2', 'skzr/m/i', 'skzr/m'])
         calls = [c[:2] for c in self.fake.calls if c[0] == 'zfs']
         first_rollback = calls.index(['zfs', 'rollback'])
         self.assertNotIn(['zfs', 'mount'], calls[:first_rollback])
@@ -402,17 +404,24 @@ class StandTests(unittest.TestCase):
                 s = ra.Stand(a)
                 s.restore() if cmd == 'restore' else s.browse()
                 if cmd == 'restore':
-                    judged = rc.judge_restore(f, self.fake.seen_restore(f), 'skzc', self.alt)[0]
+                    seen = self.fake.seen_restore(f)
+                    seen['early'] = rc.mounted_early('\n'.join(self.out))
+                    judged = rc.judge_restore(f, seen, 'skzc', self.alt)[0]
                 else:
                     judged = rc.judge_browse(f, self.fake.seen_browse(f), 'skzc', self.alt)
                 self.assertEqual(rc.judge_control(key, 0, '', judged), ('CAUGHT', f'by {" ".join(rc.EXPECTED[key])}'),
                                  {k: v for k, v in judged.items() if v})
 
     def test_the_restore_and_browse_hold_on_the_fake(self):
+        # Every line holds but d_restore_early: the fake mounts on a
+        # mountpoint change, as the kernel did in #200's first run.
         f = facts()
         self.stand().restore()
-        judged, note = rc.judge_restore(f, self.fake.seen_restore(f), 'skzr', self.alt)
-        self.assertEqual({k: v for k, v in judged.items() if v}, {})
+        seen = self.fake.seen_restore(f)
+        seen['early'] = rc.mounted_early('\n'.join(self.out))
+        judged, note = rc.judge_restore(f, seen, 'skzr', self.alt)
+        self.assertEqual(sorted(k for k, v in judged.items() if v), ['d_restore_early'])
+        self.assertIn('skzr/m=set:mountpoint:skzr/m', judged['d_restore_early'][0])
         self.assertEqual(note, '7 of the 7 members with a place compared')
         self.fake.__init__(self.work, self.alt)
         self.stand('browse', pool='skzr').browse()
@@ -466,6 +475,13 @@ class StandTests(unittest.TestCase):
         self.stand().restore()
         self.assertEqual(self.fact('holds_other'), ['1', 'skzr/a@' + T + ':person'])
         self.assertEqual(self.fake.holds['skzr/a@' + T], {'person'})
+
+    def test_mount_early_is_seen_at_the_import(self):
+        a = ra.parse(['restore', '--nodeb', '/x/skyzfs-nodeb', '--endpoint', 'e', '--bucket', 'b', '--volume', 'v',
+                      '--snapshot', T, '--pool', 'skzr', '--altroot', self.alt, '--work', self.work, '--mount-early'])
+        ra.Stand(a).restore()
+        self.assertEqual(self.fact('mounted_early')[:2], ['3', 'skzr=import'])
+        self.assertEqual(self.fact('mounted'), [str(len(AT_T))])
 
     def test_browse_mounts_each_t_read_only_at_its_place(self):
         self.stand('browse', pool='skzb').browse()
@@ -608,10 +624,12 @@ class PlanTests(unittest.TestCase):
         a = ra.parse(['restore'] + base + ['--skip', 'rollback'])
         self.assertEqual(a['skip'], ['rollback'])
         self.assertTrue(ra.parse(['browse'] + base + ['--head'])['head'])
+        self.assertTrue(ra.parse(['restore'] + base + ['--mount-early'])['mount_early'])
         self.assertEqual(ra.parse(['clean', '--pool', 'p', '--work', '/w'])['pool'], 'p')
         for bad in (['restore'] + base + ['--skip', 'resolve'], ['browse'] + base + ['--skip', 'rollback'],
                     ['restore'] + base + ['--skip', 'aside'],
-                    ['restore'] + base + ['--head'], ['restore'] + base[2:], ['other'], [],
+                    ['restore'] + base + ['--head'], ['browse'] + base + ['--mount-early'],
+                    ['restore'] + base[2:], ['other'], [],
                     ['restore'] + base + ['--pool', 'q']):
             with self.assertRaises(ValueError, msg=bad):
                 ra.parse(bad)
@@ -675,8 +693,8 @@ class JudgeTests(unittest.TestCase):
         f = facts()
         bad, note = rc.judge_restore(f, seen_restore(f), 'skzr', '/alt')
         self.assertEqual({k: v for k, v in bad.items() if v}, {})
-        self.assertEqual(sorted(bad), ['d_restore_content', 'd_restore_holds', 'd_restore_local', 'd_restore_log',
-                                       'd_restore_mounts', 'd_restore_names', 'd_restore_snapshots'])
+        self.assertEqual(sorted(bad), ['d_restore_content', 'd_restore_early', 'd_restore_holds', 'd_restore_local',
+                                       'd_restore_log', 'd_restore_mounts', 'd_restore_names', 'd_restore_snapshots'])
         self.assertEqual(note, '7 of the 7 members with a place compared')
         s = seen_restore(f)
         s['mounts'] = [m for m in s['mounts'] if m[0] != 'skzr/a']
@@ -694,6 +712,7 @@ class JudgeTests(unittest.TestCase):
             'd_restore_mounts': lambda s: s['mounts'].__setitem__(3, ('skzr/m', '/alt/skz-m2', ['rw'])),
             'd_restore_content': lambda s: s['digest']['skzr/a/b'].update(b1='other'),
             'd_restore_log': lambda s: s.update(logs=[]),
+            'd_restore_early': lambda s: s.update(early=['skzr/m=set:mountpoint:skzr/m']),
         }
         for line, plant in plants.items():
             with self.subTest(line=line):
@@ -774,9 +793,10 @@ class JudgeTests(unittest.TestCase):
     def test_judge_cut(self):
         f = facts()  # T created at 40; the newer snapshot at 48, synced with its hold by 49
         lines, go = rc.judge_cut(None, f)
-        self.assertEqual(([(k, v) for k, v, _d in lines], go), ([('cut_holds_t', 'FAILED')], False))
+        self.assertEqual(([(k, v) for k, v, _d in lines], go), ([('cut_holds_t', 'ERROR')], False))
         lines, go = rc.judge_cut(39, f)
-        self.assertEqual(([(k, v) for k, v, _d in lines], go), ([('cut_holds_t', 'FAILED')], False))
+        self.assertEqual(([(k, v) for k, v, _d in lines], go), ([('cut_holds_t', 'ERROR')], False))
+        self.assertIn('published without', lines[0][2])
         for g in (40, 48):
             lines, go = rc.judge_cut(g, f)
             self.assertEqual(([(k, v) for k, v, _d in lines], go),
@@ -797,6 +817,20 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(rc.judge_control('ctl_rollback', 0, '', {k: [] for k in judged}),
                          ('FAILED', 'not caught: no line differs'))
         self.assertEqual(rc.judge_control('ctl_rollback', 1, 'boom', judged)[0], 'ERROR')
+        # The early line is the restore's own and ctl_early's: left out of
+        # the others' judgement, and ctl_early's only line.
+        self.assertEqual(rc.judge_control('ctl_rollback', 0, '', dict(judged, d_restore_early=['x']))[0], 'CAUGHT')
+        early = {k: [] for k in judged}
+        early['d_restore_early'] = ['x']
+        self.assertEqual(rc.judge_control('ctl_early', 0, '', early), ('CAUGHT', 'by d_restore_early'))
+        self.assertEqual(rc.judge_control('ctl_early', 0, '', {k: [] for k in early})[0], 'FAILED')
+
+    def test_mounted_early_and_set_u(self):
+        self.assertEqual(rc.mounted_early('fact mounted_early 0\n'), [])
+        self.assertEqual(rc.mounted_early('fact mounted_early 1 p/m=set:mountpoint:p/m\n'), ['p/m=set:mountpoint:p/m'])
+        self.assertTrue(rc.mounted_early('step x 1 2\n'))
+        self.assertTrue(rc.zfs_set_u('usage:\n\tset [-u] <property=value> ... <filesystem|volume|snapshot> ...\n'))
+        self.assertFalse(rc.zfs_set_u('usage:\n\tset <property=value> ... <filesystem|volume|snapshot> ...\n'))
         self.assertEqual(sorted(rc.EXPECTED), sorted(k for k, _c, _e in rc.CONTROLS))
 
     def test_logs_removed(self):
@@ -807,6 +841,27 @@ class JudgeTests(unittest.TestCase):
         self.assertTrue(rc.logs_removed('step x 1 2\n', f))
         f['logs'] = []
         self.assertEqual(rc.logs_removed('fact logs_removed 0\n', f), [])
+
+    def test_report_exit(self):
+        r = rc.Report('x')
+        self.assertEqual(r.rc, 0)
+        r.holds('a', [], 'fine')
+        r.put('b', 'INFO', 'i')
+        self.assertEqual(r.rc, 0)
+        r.holds('c', ['wrong'], '', 'ERROR')
+        self.assertEqual(r.rc, 2)
+        r.holds('d', ['wrong'], '')
+        self.assertEqual(r.rc, 1, 'a verdict wins over the rig\'s error')
+        self.assertEqual([ln.split('\t')[1] for ln in r.lines], ['ok', 'INFO', 'ERROR', 'FAILED'])
+        r = rc.Report('x')
+        r.put('e', 'ERROR', 'e')
+        r.put('f', 'CAUGHT', 'by y')
+        self.assertEqual(r.rc, 2)
+
+    def test_course_lines_are_errors(self):
+        self.assertEqual(rc.course_lines([('daemon_stopped', 'ended 3'), ('publish_exit', 'ended 1')]),
+                         [('course_daemon_stopped', 'ERROR', 'ended 3'), ('course_publish_exit', 'ERROR', 'ended 1')])
+        self.assertEqual(rc.course_lines([]), [])
 
     def test_read_verdicts(self):
         d = tempfile.mkdtemp(prefix='restore-verdicts-')
@@ -874,9 +929,9 @@ class JudgeTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    """The check's main() as far as the cut: what the course saw read as
-    verdicts, a cut without T a verdict, a premise not met the rig's own,
-    and no restore run after either (no node B is reached)."""
+    """The check's main() as far as the cut: what the course saw, a cut
+    without T and a premise not met are the rig's error, and no restore
+    is run after any (no node B is reached)."""
 
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix='restore-main-')
@@ -917,20 +972,22 @@ class MainTests(unittest.TestCase):
             lines = {ln.split('\t')[0]: ln.split('\t')[1] for ln in fh if ln.strip()}
         return got, lines
 
-    def test_the_course_verdicts_fail(self):
+    def test_the_course_verdicts_are_the_rigs_error(self):
+        # The lead's ruling on #200: the input the restore's verdict needs
+        # not there is exit 2, and it is not dropped.
         self.put('verdicts.tsv', 'daemon_stopped\tskyzfsd serve ended with 3 on SIGTERM\n')
         self.put('snaprow.txt', 'ref\tnone\n')
         got, lines = self.main()
-        self.assertEqual(got, 1)
-        self.assertEqual(lines['course_daemon_stopped'], 'FAILED')
-        self.assertEqual(lines['cut_holds_t'], 'FAILED')
+        self.assertEqual(got, 2)
+        self.assertEqual(lines['course_daemon_stopped'], 'ERROR')
+        self.assertEqual(lines['cut_holds_t'], 'ERROR')
         self.assertNotIn('d_restore_exit', lines)
         self.assertNotIn('rig_error', lines)
 
-    def test_a_cut_without_t_is_a_verdict(self):
+    def test_a_cut_without_t_is_the_rigs_error(self):
         self.row(39)
         got, lines = self.main()
-        self.assertEqual((got, lines['cut_holds_t']), (1, 'FAILED'))
+        self.assertEqual((got, lines['cut_holds_t']), (2, 'ERROR'))
         self.assertNotIn('premise_later_cut', lines)
 
     def test_a_premise_not_met_is_the_rigs(self):

@@ -26,9 +26,12 @@
 # daemon serves and a local log device, which the cut does not hold, so
 # the restore's rewrite removes a log device that is missing.
 #
-# A publish that fails or does not end, and one that leaves node B no
-# snap/T, are verdicts (verdicts.tsv, which the check reads) and not
-# the rig's error: the check then judges what node B has.
+# A publish that fails or does not end, one that leaves node B no
+# snap/T, and a daemon that does not stop 0 at the end are written to
+# verdicts.tsv and the course goes on to its end: the check reads each
+# as the rig's error (exit 2; the input the restore's verdict needs is
+# not there, and the agent rig judges the publish) and the summary has
+# them.
 #
 # Its files are in DIR/r:
 # - agent/: the agent's directory of the volume; trace.tsv, the points
@@ -43,7 +46,8 @@
 # - later.tsv: the newer snapshot's name, its createtxg, and the last
 #   group committed after its hold and a sync; changes.txt, what was
 #   changed after T;
-# - verdicts.tsv: what the agent or the daemon did wrong (PIN, text);
+# - verdicts.tsv: what the agent or the daemon did wrong (PIN, text),
+#   the check's ERROR lines;
 # - snaprow.txt: node B's `snap-row` of T once the publish has ended.
 #
 # Needs CUT_AGENT, CUT_S3_DOWN and CUT_S3_UP, as the agent courses do.

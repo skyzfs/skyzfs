@@ -15,11 +15,13 @@ does. What it stands in for, and how:
   the original pool not imported on the same machine: the rig exports
   node A's pool before it runs. A browse rewrites the GUID too, as
   design §5.4 has it: its copy is the overlay that is never uploaded;
-- the properties are set and inherited with the CLI. Setting or
-  inheriting a mountpoint mounts the dataset (libzfs remounts what it
-  changes), which design §5.4's "before anything is mounted" does not
-  allow: the stand-in unmounts what the step mounted before the
-  rollback and says so (`fact properties_mounted`).
+- the properties are set and inherited with the CLI, as design §5.4
+  says. Whether that mounts a dataset that was not mounted is what the
+  rig pins: after each step from the import to the rollback, and after
+  each `zfs set` and `zfs inherit`, the stand-in looks at the mount
+  table, and before its mount step it names every dataset it found
+  mounted and where (`fact mounted_early`). It then unmounts them, so
+  that the rest of the restore can be judged.
 
 usage:
   restore_agent.py restore --nodeb TOOL --endpoint URL --bucket B --volume V
@@ -65,8 +67,9 @@ original needs another name). A browse mounts at the places the
 datasets had on node A at T, under the altroot.
 
 For the rig's controls only: `--skip STEP` leaves a step of a restore
-out (its line is not written), and `--head` mounts the live datasets of
-a browse and not their @T. Neither is the real agent's.
+out (its line is not written), `--mount-early` mounts the root right
+after the import, and `--head` mounts the live datasets of a browse and
+not their @T. None is the real agent's.
 
 Exit: 0 done; 1 refused (no such snapshot published, a manifest that
 does not match its row or does not read, the root's @T not on the
@@ -302,6 +305,7 @@ class Stand:
         self.log_loop_file = os.path.join(self.work, 'log-loop')
         self.skip = set(a.get('skip', ()))
         self.others = []
+        self.early, self.seen_early = [], set()
 
     def step(self, name, fn):
         if name in self.skip:
@@ -310,6 +314,14 @@ class Stand:
         r = fn()
         emit(f'step {name} {t0} {time.monotonic_ns()}')
         return r
+
+    def look(self, where):
+        """What of the pool is mounted now, kept with where it was first
+        seen (design §5.4: nothing before the mount step)."""
+        for src, _mp, _o in zfs_mounts(self.a['pool']):
+            if src not in self.seen_early:
+                self.seen_early.add(src)
+                self.early.append(f'{src}={where}')
 
     def nodeb(self, cmd, *args, timeout=600):
         a = self.a
@@ -492,17 +504,22 @@ class Stand:
             sets, inherit = property_plan(local[name], self.local(ds))
             for k, v in sets:
                 must(['zfs', 'set', f'{k}={v}', ds])
+                self.look(f'set:{k}:{ds}')
             for k in inherit:
                 must(['zfs', 'inherit', k, ds])
+                self.look(f'inherit:{k}:{ds}')
             nset += len(sets)
             ninh += len(inherit)
         fact('properties', 'set', nset, 'inherited', ninh)
-        # A mountpoint set or inherited mounts its dataset: unmounted
-        # here, so that nothing is mounted before the rollback.
+        self.unmount_early()
+
+    def unmount_early(self):
+        """What is mounted before the rollback unmounted (the stand-in's
+        own, so that the rest can be judged: mounted_early names it)."""
         up = zfs_mounts(self.a['pool'])
         for src, _mp, _o in up:
             must(['zfs', 'unmount', src])
-        fact('properties_mounted', len(up), *[src for src, _mp, _o in up])
+        fact('unmounted_early', len(up), *[src for src, _mp, _o in up])
 
     def rollback(self, at, snaps):
         for (name, ds) in at:
@@ -554,18 +571,31 @@ class Stand:
         self.step('clone', self.clone)
         guid = self.step('rewrite', lambda: self.rewrite(m))
         self.step('import', lambda: self.import_rw(guid))
+        if self.a.get('mount_early'):
+            must(['zfs', 'mount', self.a['pool']])
+        self.look('import')
         self.step('log', self.add_log)
+        self.look('log')
         self.step('holds', self.holds)
+        self.look('holds')
         found = self.step('members', lambda: self.members(m))
         snaps = {n: s.split('@', 1)[1] for n, _c, s in found}
         at = [(n, c) for n, c, _ in found]
         r = self.step('aside', lambda: self.aside(found))
         at = r if r is not None else at
+        self.look('aside')
         self.step('destroys', lambda: self.destroys(at))
+        self.look('destroys')
         r = self.step('renames', lambda: self.renames(m, at))
         at = r if r is not None else at
+        self.look('renames')
         self.step('properties', lambda: self.properties(m, at))
+        self.look('properties')
+        if 'properties' in self.skip:
+            self.unmount_early()
         self.step('rollback', lambda: self.rollback(at, snaps))
+        self.look('rollback')
+        fact('mounted_early', len(self.early), *self.early)
         self.step('mount', lambda: self.mount(at))
 
     def browse(self):
@@ -648,6 +678,10 @@ def parse(argv):
         k = argv[i]
         if k == '--head' and cmd == 'browse':
             a['head'] = True
+            i += 1
+            continue
+        if k == '--mount-early' and cmd == 'restore':
+            a['mount_early'] = True
             i += 1
             continue
         if not k.startswith('--') or i + 1 >= len(argv):
