@@ -37,11 +37,12 @@ pub struct Fetched {
 /// documentation](self).
 pub trait Fetch: Send {
     /// Be told the base: the commit the volume's present map names, whose
-    /// blocks every fetch brings. Once, at the start, before the first
-    /// [`Fetch::begin`]. The map is the one authority on it (design D8:
-    /// the fetch opens the base at that commit, never at the volume's
-    /// head or its row), so the fetch takes it from the store and is not
-    /// told it apart.
+    /// blocks every fetch brings. At the start, before the first
+    /// [`Fetch::begin`]. Told again, it applies to the fetches begun
+    /// after it, and one under way ends against the base it began with.
+    /// The map is the one authority on it (design D8: the fetch opens the
+    /// base at that commit, never at the volume's head or its row), so
+    /// the fetch takes it from the store and is not told it apart.
     fn set_base(&mut self, commit: [u8; 32]);
 
     /// Be told the store's wake, once, before the first

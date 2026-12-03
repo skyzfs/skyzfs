@@ -454,6 +454,52 @@ fn a_fetcher_never_told_its_base_reads_nothing() {
     );
 }
 
+/// A fetch reads the base named when it began: a later `set_base`
+/// changes only the fetches begun after it, and one under way ends
+/// against its own base (the lead's decision on N-2 of #203's review).
+/// Block 1 is 2s in the first commit and 0xee in the second, block 2
+/// 3s and 0xee.
+#[test]
+fn a_base_named_during_a_slow_fetch_reaches_only_the_fetches_begun_after_it() {
+    let v = volume();
+    let (mut f, wakes) = fetcher(&v, v.first, config());
+    // The open of the base waits: storage is out of reach. Meanwhile
+    // the base becomes the second commit and a second fetch begins.
+    v.store.out_of_reach(true);
+    f.begin(1, 1);
+    std::thread::sleep(Duration::from_millis(100));
+    f.set_base(v.second);
+    f.begin(2, 1);
+    std::thread::sleep(Duration::from_millis(100));
+    v.store.out_of_reach(false);
+    let mut got = ended(&mut f, &wakes, 2);
+    got.sort_by_key(|g| g.first);
+    assert_eq!(got[0].data.as_ref().unwrap().to_vec(), first_content(1));
+    assert_eq!(
+        got[1].data.as_ref().unwrap().to_vec(),
+        vec![0xee; BLOCK_USIZE]
+    );
+    // The read of a block is under way (each GET of a segment takes
+    // 300 ms) when the base becomes the first commit again.
+    *lock(&v.store.delay) = Duration::from_millis(300);
+    f.begin(3, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while v.store.segment_gets_now.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "no GET of a segment in 10 s");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    f.set_base(v.first);
+    f.begin(2, 1);
+    let mut got = ended(&mut f, &wakes, 2);
+    got.sort_by_key(|g| g.first);
+    assert_eq!(got[0].data.as_ref().unwrap().to_vec(), first_content(2));
+    assert_eq!(
+        got[1].data.as_ref().unwrap().to_vec(),
+        vec![0xee; BLOCK_USIZE]
+    );
+    assert_eq!(f.counters().now().failed, 0);
+}
+
 #[test]
 fn the_fetches_keep_no_more_data_gets_in_flight_than_the_cap() {
     let v = volume();

@@ -8,6 +8,12 @@
 //! and never at its head or its row (design D8): a block it brings is
 //! the block of that commit, whatever has been committed since.
 //!
+//! **Which base.** A fetch reads the base named when it began, and a
+//! later [`Fetch::set_base`] changes only the fetches begun after it:
+//! one under way ends against its own base (the lead's decision on N-2
+//! of #203's review). Each base is opened once, by the first fetch of
+//! it.
+//!
 //! **How it reads.** Through [`Engine::read`] alone: the engine resolves
 //! the commit, its shard index and the tree nodes to the segments that
 //! hold the blocks, and reads ranges of those. Every commit and node it
@@ -20,13 +26,12 @@
 //! end: it tries again, waiting longer each time up to a bound
 //! ([`FetchConfig::first_wait`], [`FetchConfig::last_wait`]), and the
 //! reads that wait for it go on waiting (M3 notes N1). The open of the
-//! base is tried again the same way. A fetch ends with an error only
-//! where trying again cannot help. A try that storage has not answered
-//! within [`FetchConfig::try_limit`] is given up and counted as one
-//! that could not reach it, so that a GET that hangs holds neither its
-//! fetch nor a place under the cap for ever (finding 5 of #203's
-//! review). It ends with an error only
-//! where trying again cannot help: an object that is not there
+//! base is tried again the same way. A try that storage has not
+//! answered within [`FetchConfig::try_limit`] is given up and counted
+//! as one that could not reach it, so that a GET that hangs holds
+//! neither its fetch nor a place under the cap for ever (finding 5 of
+//! #203's review). A fetch ends with an error only where trying again
+//! cannot help: an object that is not there
 //! ([`io::ErrorKind::NotFound`]), one whose bytes are not the ones its
 //! name says or do not decode, or content of a length other than the
 //! one asked for ([`io::ErrorKind::InvalidData`]), and a range outside
@@ -147,16 +152,21 @@ impl FetchCounters {
 
 type Base = Engine<Arc<dyn ObjectStore>, Arc<dyn RefStore>>;
 
+/// A base's engine, opened once by the first fetch that needs it.
+type BaseCell = Arc<OnceCell<Result<Arc<Base>, io::ErrorKind>>>;
+
 /// What every fetch shares.
 struct Shared {
     store: Arc<dyn ObjectStore>,
     refs: Arc<dyn RefStore>,
     volume: VolumeId,
     config: FetchConfig,
-    /// The commit [`Fetch::set_base`] named.
-    commit: Mutex<Option<CommitHash>>,
-    /// The base, opened at the first fetch; or why it cannot be.
-    base: OnceCell<Result<Arc<Base>, io::ErrorKind>>,
+    /// The base [`Fetch::set_base`] last named, and its engine, opened
+    /// at the first fetch begun while it is the base (or why it cannot
+    /// be). A fetch takes the cell at its begin and keeps it: a later
+    /// `set_base` puts a new cell here and changes only the fetches begun
+    /// after it, and one under way ends against its own base.
+    base: Mutex<Option<(CommitHash, BaseCell)>>,
     wake: Mutex<Option<Wake>>,
     ended: Mutex<Vec<Fetched>>,
     counters: Arc<FetchCounters>,
@@ -223,8 +233,7 @@ impl Fetcher {
                 refs,
                 volume,
                 config,
-                commit: Mutex::new(None),
-                base: OnceCell::new(),
+                base: Mutex::new(None),
                 wake: Mutex::new(None),
                 ended: Mutex::new(Vec::new()),
                 counters: Arc::new(FetchCounters::default()),
@@ -265,41 +274,44 @@ fn final_kind(error: &EngineError) -> Option<io::ErrorKind> {
 }
 
 impl Shared {
-    /// The base, opened once; an open that storage does not answer is tried
-    /// again until it does.
-    async fn base(&self) -> Result<Arc<Base>, io::ErrorKind> {
-        self.base
-            .get_or_init(|| async {
-                let Some(commit) = *lock(&self.commit) else {
-                    // The store names the base before its first fetch;
-                    // a fetcher not told one has nothing to read.
-                    return Err(io::ErrorKind::InvalidInput);
-                };
-                self.tried(|| {
-                    Engine::open_at_commit(
-                        self.store.clone(),
-                        self.refs.clone(),
-                        self.volume,
-                        commit,
-                        EngineConfig {
-                            // Every shard of the base is walked, so that
-                            // each node's hash is checked, whatever the
-                            // config says (`EngineConfig::use_emap`).
-                            use_emap: false,
-                            ..self.config.engine.clone()
-                        },
-                    )
-                })
-                .await
-                .map(Arc::new)
+    /// The engine of base `commit`, opened once in `cell`; an open that
+    /// storage does not answer is tried again until it does.
+    async fn base(&self, commit: CommitHash, cell: &BaseCell) -> Result<Arc<Base>, io::ErrorKind> {
+        cell.get_or_init(|| async {
+            self.tried(|| {
+                Engine::open_at_commit(
+                    self.store.clone(),
+                    self.refs.clone(),
+                    self.volume,
+                    commit,
+                    EngineConfig {
+                        // Every shard of the base is walked, so that
+                        // each node's hash is checked, whatever the
+                        // config says (`EngineConfig::use_emap`).
+                        use_emap: false,
+                        ..self.config.engine.clone()
+                    },
+                )
             })
             .await
-            .clone()
+            .map(Arc::new)
+        })
+        .await
+        .clone()
     }
 
-    /// Blocks `first..first + count` of the base.
-    async fn fetch(&self, first: u64, count: u64) -> Result<Buf, io::ErrorKind> {
-        let base = self.base().await?;
+    /// Blocks `first..first + count` of `base`, the base at the fetch's
+    /// begin; `None` where none had been named.
+    async fn fetch(
+        &self,
+        base: Option<(CommitHash, BaseCell)>,
+        first: u64,
+        count: u64,
+    ) -> Result<Buf, io::ErrorKind> {
+        // The store names the base before its first fetch; a fetcher not
+        // told one has nothing to read.
+        let (commit, cell) = base.ok_or(io::ErrorKind::InvalidInput)?;
+        let base = self.base(commit, &cell).await?;
         let (Some(offset), Some(len)) =
             (first.checked_mul(BLOCK_SIZE), count.checked_mul(BLOCK_SIZE))
         else {
@@ -354,8 +366,14 @@ impl Shared {
 }
 
 impl Fetch for Fetcher {
+    /// The fetches begun from now on read `commit`; those under way end
+    /// against the base they began with. The same commit again keeps the
+    /// engine already opened.
     fn set_base(&mut self, commit: [u8; 32]) {
-        *lock(&self.shared.commit) = Some(commit);
+        let mut base = lock(&self.shared.base);
+        if base.as_ref().map(|(now, _)| *now) != Some(commit) {
+            *base = Some((commit, Arc::new(OnceCell::new())));
+        }
     }
 
     fn set_wake(&mut self, wake: Wake) {
@@ -368,8 +386,11 @@ impl Fetch for Fetcher {
         };
         self.shared.counters.begun.fetch_add(1, Ordering::Relaxed);
         let shared = self.shared.clone();
+        // The base is taken here, at the begin, and not when the task
+        // first runs: a `set_base` after this call does not reach it.
+        let base = lock(&shared.base).clone();
         runtime.spawn(async move {
-            let data = shared.fetch(first, count).await;
+            let data = shared.fetch(base, first, count).await;
             shared.end(first, count, data);
         });
     }
