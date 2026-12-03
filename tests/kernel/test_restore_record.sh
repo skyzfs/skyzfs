@@ -38,6 +38,8 @@ is "rlater: the log device is let go after the export" \
     "$(order_of rec_rlater '^    (export_pool|losetup -d)')" "export_pool losetup "
 is "rlater: a failed publish and a missing snap/T go to verdicts.tsv for the check, not out of the course" \
     "$(body_of rec_rlater | grep -cE 'verdict publish_(exit|ref) ')$(body_of rec_rlater | grep -c 'rig_error "the agent.s publish')" 20
+is "restore_after: a quota set after T, which the restore cannot inherit away" \
+    "$(body_of restore_after | grep -c '^    z 60 zfs set quota=1G "\$POOL/a/b"$')" 1
 is "restore_after: the hold is the agent's tag" \
     "$(sed -n '/^restore_after() {$/,/^}$/p' "$SCRIPT" | grep -c 'zfs hold -r "\$HOLD_TAG"')" 1
 is "restore_facts reads each file through .zfs/snapshot/T" \

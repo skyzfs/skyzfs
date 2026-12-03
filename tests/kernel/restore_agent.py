@@ -15,13 +15,22 @@ does. What it stands in for, and how:
   the original pool not imported on the same machine: the rig exports
   node A's pool before it runs. A browse rewrites the GUID too, as
   design §5.4 has it: its copy is the overlay that is never uploaded;
-- the properties are set and inherited with the CLI, as design §5.4
-  says. Whether that mounts a dataset that was not mounted is what the
-  rig pins: after each step from the import to the rollback, and after
-  each `zfs set` and `zfs inherit`, the stand-in looks at the mount
-  table, and before its mount step it names every dataset it found
-  mounted and where (`fact mounted_early`). It then unmounts them, so
-  that the rest of the restore can be judged.
+- the properties are set and inherited with the CLI, by the lead's
+  ruling on design §5.4 (docs/skyzfs-m3-notes.md, from #200's kernel
+  run, where `zfs set mountpoint` and `zfs inherit mountpoint` mounted
+  at once): once the members are found each gets `canmount=off`; the
+  manifest's local properties are set with `zfs set -u` and the other
+  local ones inherited, but quota, refquota, reservation and
+  refreservation, which cannot be inherited, are set to `none`, and
+  canmount is left to the mount step; after `rollback -r` the mount step
+  sets each member's canmount to the manifest's value (`on` where it has
+  none), parents first, which mounts it, and mounts what that did not
+  (`fact mounted N by_canmount A explicit B`). Whether anything mounts
+  before then is what the rig pins: after each step from the import to
+  the rollback, and after each `zfs set` and `zfs inherit`, the
+  stand-in looks at the mount table, and before its mount step it names
+  every dataset it found mounted and where (`fact mounted_early`). It
+  then unmounts them, so that the rest of the restore can be judged.
 
 usage:
   restore_agent.py restore --nodeb TOOL --endpoint URL --bucket B --volume V
@@ -241,11 +250,21 @@ def destroy_plan(datasets, keep):
     return out
 
 
+# Local properties `zfs inherit` refuses: one the manifest lacks is set
+# to none. canmount is refused too; the mount step sets it.
+NOT_INHERITED = ('quota', 'refquota', 'refreservation', 'reservation')
+
+
 def property_plan(want, have):
     """(set [(prop, value)], inherit [prop]): the manifest's local
-    properties that differ, and the local ones it lacks."""
+    properties that differ, and the local ones it lacks; of those, the
+    ones that cannot be inherited are set to none. canmount is the mount
+    step's."""
+    want = {k: v for k, v in want.items() if k != 'canmount'}
+    have = {k: v for k, v in have.items() if k != 'canmount'}
     sets = [(k, v) for k, v in sorted(want.items()) if have.get(k) != v]
-    inherit = sorted(k for k in have if k not in want)
+    sets += [(k, 'none') for k in sorted(have) if k not in want and k in NOT_INHERITED]
+    inherit = sorted(k for k in have if k not in want and k not in NOT_INHERITED)
     return sets, inherit
 
 
@@ -457,6 +476,13 @@ class Stand:
             blocked = blocking_holds(self.others, snaps, out)
             if blocked:
                 raise Refused(f'holds of another tag on what the restore destroys: {" ".join(blocked)}')
+            # Nothing mounts from here to the mount step (the ruling on
+            # design §5.4): the mount step sets canmount back.
+            kinds = {n: k for n, k, _g, _s, _l in m['members']}
+            off = [c for n, c, _s in out if kinds[n] == 'filesystem']
+            for c in off:
+                must(['zfs', 'set', 'canmount=off', c])
+            fact('canmount_off', len(off))
         return out
 
     def datasets(self):
@@ -512,7 +538,7 @@ class Stand:
         for name, ds in at:
             sets, inherit = property_plan(local[name], self.local(ds))
             for k, v in sets:
-                must(['zfs', 'set', f'{k}={v}', ds])
+                must(['zfs', 'set', '-u', f'{k}={v}', ds])
                 self.look(f'set:{k}:{ds}')
             for k in inherit:
                 must(['zfs', 'inherit', k, ds])
@@ -536,20 +562,35 @@ class Stand:
             must(['zfs', 'rollback', '-r', f'{ds}@{snaps[name]}'], 600)
         fact('rolled_back', len(at))
 
-    def mount(self, at):
+    def mount(self, m, at):
+        """Each member's canmount set to the manifest's value (on where
+        it has none), parents first, which mounts it; what that did not
+        mount is mounted with `zfs mount`."""
+        want = {n: l.get('canmount', 'on') for n, k, _g, _s, l in m['members'] if k == 'filesystem'}
         todo = []
-        for _name, ds in at:
-            got = dict(ln.split('\t', 1) for ln in must(['zfs', 'get', '-H', '-o', 'property,value',
-                                                          'type,canmount,mountpoint', ds]).splitlines()
-                       if '\t' in ln)
-            kind, canmount, mp = (got.get(k, '') for k in ('type', 'canmount', 'mountpoint'))
-            if kind != 'filesystem' or canmount != 'on' or mp in ('none', 'legacy', '-'):
+        for name, ds in at:
+            if name not in want:
                 continue
-            todo.append((mp, ds))
-        # Shallowest place first: none mounts over another's.
-        for _mp, ds in sorted(todo, key=lambda x: (x[0].rstrip('/').count('/'), x[0])):
-            must(['zfs', 'mount', ds])
-        fact('mounted', len(todo))
+            got = dict(ln.split('\t', 1) for ln in must(['zfs', 'get', '-H', '-o', 'property,value',
+                                                          'mountpoint', ds]).splitlines()
+                       if '\t' in ln)
+            mp = got.get('mountpoint', '-')
+            mounts = want[name] == 'on' and mp.startswith('/')
+            todo.append((mounts, mp, ds, want[name]))
+        # Those that do not mount first, then the shallowest place first
+        # (a parent's before its children's): none mounts over another's.
+        todo.sort(key=lambda x: (x[0], x[1].rstrip('/').count('/') if x[0] else 0, x[1], x[2]))
+        by_cm = explicit = 0
+        for mounts, _mp, ds, cm in todo:
+            must(['zfs', 'set', f'canmount={cm}', ds])
+            if not mounts:
+                continue
+            if ds in {src for src, _p, _o in zfs_mounts(self.a['pool'])}:
+                by_cm += 1
+            else:
+                must(['zfs', 'mount', ds])
+                explicit += 1
+        fact('mounted', by_cm + explicit, 'by_canmount', by_cm, 'explicit', explicit)
 
     def browse_mount(self, m, found):
         where = places(m['members'], m['pool'])
@@ -589,6 +630,7 @@ class Stand:
         self.step('holds', self.holds)
         self.look('holds')
         found = self.step('members', lambda: self.members(m))
+        self.look('members')
         snaps = {n: s.split('@', 1)[1] for n, _c, s in found}
         at = [(n, c) for n, c, _ in found]
         r = self.step('aside', lambda: self.aside(found))
@@ -606,7 +648,7 @@ class Stand:
         self.step('rollback', lambda: self.rollback(at, snaps))
         self.look('rollback')
         fact('mounted_early', len(self.early), *self.early)
-        self.step('mount', lambda: self.mount(at))
+        self.step('mount', lambda: self.mount(m, at))
 
     def browse(self):
         m = self.step('resolve', self.resolve)

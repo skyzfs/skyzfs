@@ -116,6 +116,8 @@ restore_after() {
     rfiles "$MNT/a/c" c1
     z 60 zfs set compression=off "$POOL/a"
     z 60 zfs set compression=gzip "$POOL/a/b"
+    # A quota cannot be inherited: the restore sets it to none.
+    z 60 zfs set quota=1G "$POOL/a/b"
     z 60 zfs set skz:tag=later "$POOL"
     z 60 zfs set skz:new=1 "$POOL/r"
     z 60 zfs set mountpoint=/skz-m2 "$POOL/m"

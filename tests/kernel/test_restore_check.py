@@ -63,6 +63,13 @@ class FakeZfs:
         self.imported = False
         self.readonly = False
         self.fail_export = False
+        # zfs set canmount=on mounts the dataset (the lead's ruling says
+        # so); False makes the stand-in's mount step mount it itself.
+        self.canmount_mounts = True
+        # A zfs that mounts on any mountpoint change, -u and canmount=off
+        # notwithstanding: what the rig's pin d_restore_early is for.
+        self.mounts_regardless = False
+        self.manifest = AT_T
         self.mounted = {}  # source -> mount point (under the altroot)
         # name -> {'local': {}, 'snaps': [(snap, guid, content)], 'content': str}
         d = {}
@@ -73,7 +80,7 @@ class FakeZfs:
         add(POOL, {'mountpoint': '/skzcut', 'compression': 'off', 'skz:tag': 'later'},
             [(T, 1, 't:' + POOL), ('skz-later', 101, 'later')])
         add(POOL + '/a', {'compression': 'off'}, [(T, 2, 't:skzcut/a'), ('skz-later', 102, 'later')])
-        add(POOL + '/a/b', {'compression': 'gzip'}, [(T, 3, 't:skzcut/a/b'), ('skz-later', 103, 'later')])
+        add(POOL + '/a/b', {'compression': 'gzip', 'quota': '1073741824'}, [(T, 3, 't:skzcut/a/b'), ('skz-later', 103, 'later')])
         add(POOL + '/a/c', {}, [('skz-later', 108, 'later')])
         add(POOL + '/m', {'mountpoint': '/skz-m2'}, [(T, 4, 't:skzcut/m'), ('skz-later', 104, 'later')])
         add(POOL + '/m/i', {'mountpoint': '/skz-i'}, [(T, 5, 't:skzcut/m/i'), ('skz-later', 105, 'later')])
@@ -113,13 +120,18 @@ class FakeZfs:
                if src == pool or src.startswith(pool + '/') or src.startswith(pool + '@')]
         return sorted(out, key=lambda x: (-x[1].rstrip('/').count('/'), x[1]))
 
+    def canmount(self, name):
+        return self.ds[name]['local'].get('canmount', 'on')
+
     def remount(self, name):
-        """A mountpoint changed on name: it and those that inherit it mount."""
+        """A mountpoint changed on name: it and those that inherit it
+        mount, where canmount is on (libzfs's changelist)."""
         if self.readonly:
             return
         for k in sorted(self.ds):
             if k == name or (k.startswith(name + '/') and 'mountpoint' not in self.ds[k]['local']):
-                self.mounted[k] = self.place(k)
+                if self.canmount(k) == 'on' or self.mounts_regardless:
+                    self.mounted[k] = self.place(k)
 
     def run(self, cmd, timeout=300):
         self.calls.append(cmd)
@@ -146,7 +158,7 @@ class FakeZfs:
         if c[1] == 'snap-row':
             out = c[c.index('--out') + 1]
             with open(out, 'wb') as fh:
-                fh.write(manifest_bytes(AT_T))
+                fh.write(manifest_bytes(self.manifest))
             return 0, ('ref\tabcd\t3\nsnaprow\t' + 'aa' * 16 + '\t2\t50\t' + 'cc' * 32 + '\t' + 'dd' * 16
                        + '\t400\t' + 'ee' * 32 + '\nmanifest\t400\t' + 'ee' * 32 + '\tmatches\n'), ''
         if c[1] == 'get':
@@ -240,16 +252,27 @@ class FakeZfs:
             return 0, out, ''
         if c[0] == 'get':
             n = c[-1]
-            return 0, f'mountpoint\t{self.place(n)}\ntype\tfilesystem\ncanmount\ton\n', ''
+            return 0, f'mountpoint\t{self.place(n)}\ntype\tfilesystem\ncanmount\t{self.canmount(n)}\n', ''
         if c[0] == 'set':
             assert not ro
-            k, v = c[1].split('=', 1)
-            self.ds[c[2]]['local'][k] = v
-            if k == 'mountpoint':
-                self.remount(c[2])
+            args = [x for x in c[1:] if x != '-u']
+            k, v = args[0].split('=', 1)
+            ds = args[1]
+            if k in ra.NOT_INHERITED and v == 'none':
+                self.ds[ds]['local'].pop(k, None)  # 0, the default
+                return 0, '', ''
+            self.ds[ds]['local'][k] = v
+            if k == 'canmount' and v == 'off':
+                self.mounted.pop(ds, None)
+            elif k == 'canmount' and v == 'on' and self.canmount_mounts and ds not in self.mounted:
+                self.mounted[ds] = self.place(ds)
+            elif k == 'mountpoint' and ('-u' not in c or self.mounts_regardless):
+                self.remount(ds)
             return 0, '', ''
         if c[0] == 'inherit':
             assert not ro
+            if c[1] in ra.NOT_INHERITED + ('canmount',):
+                return 1, '', f"'{c[1]}' property cannot be inherited"
             del self.ds[c[2]]['local'][c[1]]
             if c[1] == 'mountpoint':
                 self.remount(c[2])
@@ -344,7 +367,9 @@ class StandTests(unittest.TestCase):
         self.assertEqual(sorted(f.ds), sorted('skzr' + m['name'][len(POOL):] for m in AT_T))
         for m in AT_T:
             n = 'skzr' + m['name'][len(POOL):]
-            self.assertEqual(f.ds[n]['local'], m['local'], n)
+            # canmount=on, which the mount step sets, is the one local
+            # property more than at T (the lead's ruling on design §5.4).
+            self.assertEqual(f.ds[n]['local'], dict(m['local'], canmount='on'), n)
             self.assertEqual(f.ds[n]['content'], 't:' + m['name'], n)
             self.assertEqual([s for s, _g, _c in f.ds[n]['snaps']], [T], n)
         self.assertEqual({k for k, v in f.holds.items() if v}, set())
@@ -359,18 +384,65 @@ class StandTests(unittest.TestCase):
         self.assertEqual(self.fact('members_missing'), ['0'])
         self.assertFalse(os.path.exists('/alt/skzcut'), 'nothing outside the test\'s altroot')
 
-    def test_properties_mounts_are_named_and_undone_before_the_rollback(self):
-        # m's mountpoint set and m/i's inherited mount them (the kernel's
-        # first run, #200): each is named with the command that mounted it,
-        # the step unmounts them, and the mount step finds nothing mounted.
+    def test_properties_under_canmount_off_mount_nothing(self):
+        # The lead's ruling on design §5.4 (#200's kernel run: a mountpoint
+        # set or inherited mounted at once): canmount=off on every member
+        # before any property, sets with -u, quota set to none (it cannot
+        # be inherited), canmount set back after the rollback, parents
+        # first, which mounts each.
+        self.stand().restore()
+        self.assertEqual(self.fact('canmount_off'), [str(len(AT_T))])
+        self.assertEqual(self.fact('mounted_early'), ['0'])
+        self.assertEqual(self.fact('unmounted_early'), ['0'])
+        calls = [c for c in self.fake.calls if c[0] == 'zfs']
+        offs = [i for i, c in enumerate(calls) if c[1:3] == ['set', 'canmount=off']]
+        props = [i for i, c in enumerate(calls) if c[1] in ('set', 'inherit') and 'canmount' not in c[-2]]
+        self.assertEqual(len(offs), len(AT_T))
+        self.assertLess(max(offs), min(props))
+        self.assertTrue(all(c[2] == '-u' for c in calls if c[1] == 'set' and not c[2].startswith('canmount=')))
+        self.assertIn(['zfs', 'set', '-u', 'quota=none', 'skzr/a/b'], calls)
+        self.assertFalse([c for c in calls if c[1] == 'inherit' and c[2] in ra.NOT_INHERITED + ('canmount',)])
+        rollback = max(i for i, c in enumerate(calls) if c[1] == 'rollback')
+        ons = [c[-1] for c in calls[rollback:] if c[1:3] == ['set', 'canmount=on']]
+        self.assertEqual(len(ons), len(AT_T))
+        self.assertLess(ons.index('skzr'), ons.index('skzr/a'))
+        self.assertLess(ons.index('skzr/a'), ons.index('skzr/a/b'))
+        self.assertLess(ons.index('skzr/m'), ons.index('skzr/m/i'))
+        self.assertNotIn(['zfs', 'mount'], [c[:2] for c in calls[:rollback]])
+        self.assertEqual(self.fact('mounted'), [str(len(AT_T)), 'by_canmount', str(len(AT_T)), 'explicit', '0'])
+
+    def test_a_zfs_that_mounts_regardless_is_named_and_undone(self):
+        # The pin: were a mountpoint set (even with -u) or inherited to
+        # mount under canmount=off, each is named with the command that
+        # mounted it, unmounted before the rollback, and d_restore_early
+        # fails.
+        self.fake.mounts_regardless = True
         self.stand().restore()
         self.assertEqual(self.fact('mounted_early'), ['2', 'skzr/m=set:mountpoint:skzr/m',
                                                       'skzr/m/i=inherit:mountpoint:skzr/m/i'])
         self.assertEqual(self.fact('unmounted_early'), ['2', 'skzr/m/i', 'skzr/m'])
-        calls = [c[:2] for c in self.fake.calls if c[0] == 'zfs']
-        first_rollback = calls.index(['zfs', 'rollback'])
-        self.assertNotIn(['zfs', 'mount'], calls[:first_rollback])
-        self.assertEqual(self.fact('mounted'), [str(len(AT_T))])
+        f = facts()
+        seen = self.fake.seen_restore(f)
+        seen['early'] = rc.mounted_early('\n'.join(self.out))
+        judged = rc.judge_restore(f, seen, 'skzr', self.alt)[0]
+        self.assertEqual(sorted(k for k, v in judged.items() if v), ['d_restore_early'])
+
+    def test_canmount_is_the_manifests(self):
+        # A member with canmount=noauto at T gets it back and is not
+        # mounted; the others get on.
+        self.fake.manifest = [dict(m, local=dict(m['local'], canmount='noauto')) if m['name'] == POOL + '/r' else m
+                              for m in AT_T]
+        self.stand().restore()
+        self.assertEqual(self.fake.ds['skzr/r']['local'].get('canmount'), 'noauto')
+        self.assertNotIn('skzr/r', self.fake.mounted)
+        self.assertEqual(self.fake.ds['skzr/a']['local'].get('canmount'), 'on')
+        self.assertEqual(self.fact('mounted')[0], str(len(AT_T) - 1))
+
+    def test_mount_step_mounts_what_canmount_did_not(self):
+        self.fake.canmount_mounts = False
+        self.stand().restore()
+        self.assertEqual(self.fact('mounted'), [str(len(AT_T)), 'by_canmount', '0', 'explicit', str(len(AT_T))])
+        self.assertEqual(len(self.fake.mounted), len(AT_T))
 
     def test_step_lines_are_monotonic(self):
         self.stand().restore()
@@ -382,7 +454,7 @@ class StandTests(unittest.TestCase):
         for skip, look in (('rollback', lambda f: f.ds['skzr/a']['content'] == 'later:skzcut/a'),
                            ('destroys', lambda f: 'skzr/new' in f.ds),
                            ('renames', lambda f: 'skzr/r' not in f.ds),
-                           ('properties', lambda f: f.ds['skzr/m']['local'] == {'mountpoint': '/skz-m2'})):
+                           ('properties', lambda f: f.ds['skzr/m']['local'].get('mountpoint') == '/skz-m2')):
             with self.subTest(skip=skip):
                 self.fake.__init__(self.work, self.alt)
                 self.out.clear()
@@ -417,16 +489,17 @@ class StandTests(unittest.TestCase):
                     self.assertEqual(seen['early'], ['skzc=import'])
 
     def test_the_restore_and_browse_hold_on_the_fake(self):
-        # Every line holds but d_restore_early: the fake mounts on a
-        # mountpoint change, as the kernel did in #200's first run.
+        # Every line holds: the fake mounts on a mountpoint change, as the
+        # kernel did in #200's first run, but not under canmount=off.
         f = facts()
         self.stand().restore()
         seen = self.fake.seen_restore(f)
         seen['early'] = rc.mounted_early('\n'.join(self.out))
         judged, note = rc.judge_restore(f, seen, 'skzr', self.alt)
-        self.assertEqual(sorted(k for k, v in judged.items() if v), ['d_restore_early'])
-        self.assertIn('skzr/m=set:mountpoint:skzr/m', judged['d_restore_early'][0])
+        self.assertEqual(sorted(k for k, v in judged.items() if v), [])
         self.assertEqual(note, '7 of the 7 members with a place compared')
+        self.assertEqual(len(rc.accepted_local(f, seen, 'skzr')), len(AT_T))
+        self.assertEqual(rc.mount_fact('\n'.join(self.out)), '7 mounted: 7 by setting canmount, 0 with zfs mount')
         self.fake.__init__(self.work, self.alt)
         self.stand('browse', pool='skzr').browse()
         judged = rc.judge_browse(f, self.fake.seen_browse(f), 'skzr', self.alt)
@@ -502,8 +575,10 @@ class StandTests(unittest.TestCase):
         a = ra.parse(['restore', '--nodeb', '/x/skyzfs-nodeb', '--endpoint', 'e', '--bucket', 'b', '--volume', 'v',
                       '--snapshot', T, '--pool', 'skzr', '--altroot', self.alt, '--work', self.work, '--mount-early'])
         ra.Stand(a).restore()
-        self.assertEqual(self.fact('mounted_early')[:2], ['3', 'skzr=import'])
-        self.assertEqual(self.fact('mounted'), [str(len(AT_T))])
+        # canmount=off unmounts it again at the members step.
+        self.assertEqual(self.fact('mounted_early'), ['1', 'skzr=import'])
+        self.assertEqual(self.fact('unmounted_early'), ['0'])
+        self.assertEqual(self.fact('mounted')[0], str(len(AT_T)))
 
     def test_browse_mounts_each_t_read_only_at_its_place(self):
         self.stand('browse', pool='skzb').browse()
@@ -627,6 +702,27 @@ class PlanTests(unittest.TestCase):
         sets, inherit = ra.property_plan({'a': '1', 'b': '2'}, {'a': '1', 'b': '3', 'c': '4'})
         self.assertEqual(sets, [('b', '2')])
         self.assertEqual(inherit, ['c'])
+        # What cannot be inherited is set to none; canmount is the mount
+        # step's, in the manifest or not.
+        sets, inherit = ra.property_plan({'canmount': 'noauto', 'refquota': '5'},
+                                         {'quota': '9', 'refquota': '5', 'reservation': '1', 'canmount': 'off',
+                                          'refreservation': '2', 'c': '4'})
+        self.assertEqual(sets, [('quota', 'none'), ('refreservation', 'none'), ('reservation', 'none')])
+        self.assertEqual(inherit, ['c'])
+
+    def test_local_as_restored(self):
+        self.assertEqual(rc.local_as_restored({'canmount': 'on', 'quota': '0', 'a': '1'}, {'a': '1'}),
+                         ({'a': '1'}, ['canmount=on', 'quota=0']))
+        # Only what T lacks, and only on and none.
+        self.assertEqual(rc.local_as_restored({'canmount': 'on'}, {'canmount': 'noauto'})[0], {'canmount': 'on'})
+        self.assertEqual(rc.local_as_restored({'canmount': 'noauto'}, {})[0], {'canmount': 'noauto'})
+        self.assertEqual(rc.local_as_restored({'quota': '9'}, {})[0], {'quota': '9'})
+        self.assertEqual(rc.local_as_restored({'refquota': 'none'}, {'refquota': '5'})[0], {'refquota': 'none'})
+
+    def test_mount_fact(self):
+        self.assertEqual(rc.mount_fact('fact mounted 7 by_canmount 5 explicit 2\n'),
+                         '7 mounted: 5 by setting canmount, 2 with zfs mount')
+        self.assertIn('did not reach', rc.mount_fact('fact mounted 7\n'))
 
     def test_strip_altroot(self):
         self.assertEqual(ra.strip_altroot('/alt/skz-m', '/alt'), '/skz-m')

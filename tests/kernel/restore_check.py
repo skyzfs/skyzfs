@@ -42,7 +42,11 @@ says so; it is still exit 2 here.
   at T: none renamed, moved or made after T), d_restore_snapshots (each
   member's @T and nothing else: the newer snapshot rolled back),
   d_restore_holds (no hold left), d_restore_local (each member's local
-  properties are its local properties at T, mountpoints as stored),
+  properties are its local properties at T, mountpoints as stored; by
+  the lead's ruling on design §5.4, a local canmount=on that T lacks,
+  which the mount step sets, and none of quota, refquota, reservation
+  or refreservation that T lacks, which cannot be inherited, are taken
+  as T's and named in info_local_accepted),
   d_restore_early (nothing of the pool mounted before the mount step:
   design §5.4's "before anything is mounted", looked at after each step
   from the import to the rollback and after each `zfs set` and `zfs
@@ -58,8 +62,9 @@ says so; it is still exit 2 here.
 - the controls: a restore with no rollback (ctl_rollback), no destroys
   (ctl_destroys), no renames back (ctl_renames), no properties
   (ctl_properties), one that mounts the root right after the import
-  and has no properties step (ctl_early: the step mounts on its own, so
-  without it the import's mount is the only one early), and a browse of the live datasets (ctl_head). Each
+  and has no properties step (ctl_early: on #200's first runs the step
+  mounted on its own, so without it the import's mount is the only one
+  early whatever the step does), and a browse of the live datasets (ctl_head). Each
   must make exactly the lines of the table EXPECTED fail, in either
   direction: a control that one line fewer or one line more catches is
   a FAILED line, so that each line is shown to work by a control and
@@ -67,6 +72,8 @@ says so; it is still exit 2 here.
   d_restore_early is left out of the other restore controls' judgement:
   whether the properties step mounts is the restore's own line, and
   ctl_early is its control;
+- info_mount: how the restore's mount step mounted the members: by
+  setting canmount, or with `zfs mount` where that did not mount;
 - info_zfs_set_u: whether this zfs sets a property without mounting
   (`zfs set -u`), from its usage text, for the ruling on
   d_restore_early;
@@ -105,7 +112,7 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
 # properties the local ones and m's and m/i's places are the cut's; the
 # root mounted after the import is mounted early (with the properties
 # left out as well, so that the import's mount is the only one early
-# while the properties step itself mounts: ctl_properties's lines, and
+# whatever the properties step does: ctl_properties's lines, and
 # d_restore_early); a browse of the heads
 # mounts live datasets, whose GUIDs and files are the cut's.
 EXPECTED = {
@@ -349,6 +356,41 @@ def mapped(name, f, pool):
     return restore_agent.mapped(name, f['pool'], pool)
 
 
+def local_as_restored(have, at_t):
+    """A member's local properties as the restore leaves them, held
+    against those at T: a canmount=on that T lacks (the mount step sets
+    it) and a none (0) of a property that cannot be inherited that T
+    lacks are T's. -> (local, [what was taken as T's])."""
+    out, took = dict(have), []
+    if out.get('canmount') == 'on' and 'canmount' not in at_t:
+        del out['canmount']
+        took.append('canmount=on')
+    for k in restore_agent.NOT_INHERITED:
+        if k in out and k not in at_t and out[k] in ('0', 'none'):
+            took.append(f'{k}={out.pop(k)}')
+    return out, took
+
+
+def accepted_local(f, seen, pool):
+    """[member: what local_as_restored took as T's], for an INFO line."""
+    out = []
+    for n in sorted(f['datasets']):
+        x = mapped(n, f, pool)
+        took = local_as_restored(seen['local'].get(x, {}), f['local'].get(n, {}))[1]
+        if took:
+            out.append(f'{x}: {" ".join(took)}')
+    return out
+
+
+def mount_fact(out):
+    """The stand-in's `fact mounted N by_canmount A explicit B`."""
+    for ln in out.splitlines():
+        p = ln.split()
+        if p[:2] == ['fact', 'mounted'] and len(p) == 7:
+            return f'{p[2]} mounted: {p[4]} by setting canmount, {p[6]} with zfs mount'
+    return 'no fact mounted: the restore did not reach its mount step'
+
+
 def judge_restore(f, seen, pool, alt):
     """seen -> ({line: [what is wrong]}, the content line's count) for a
     restore into pool under alt."""
@@ -371,8 +413,9 @@ def judge_restore(f, seen, pool, alt):
     for x, n in sorted(want.items()):
         if x not in have:
             continue
-        if seen['local'].get(x, {}) != f['local'].get(n, {}):
-            bl.append(f'{x}: {sorted(seen["local"].get(x, {}).items())}, at T {sorted(f["local"].get(n, {}).items())}')
+        loc = local_as_restored(seen['local'].get(x, {}), f['local'].get(n, {}))[0]
+        if loc != f['local'].get(n, {}):
+            bl.append(f'{x}: {sorted(loc.items())}, at T {sorted(f["local"].get(n, {}).items())}')
         if f['datasets'][n][0] != 'filesystem':
             continue
         place = place_at_t(f, n, pool)
@@ -603,6 +646,8 @@ def main():
         for k, b in judged.items():
             holds(k, b, f'as at {t}' + (f': {note}' if k == 'd_restore_content' else ''))
         put('rec_a_restore', 'INFO', f'not judged (a full copy stands in for the clone): {times(got)}')
+        put('info_local_accepted', 'INFO', '; '.join(accepted_local(f, seen, 'skzr')) or 'none')
+        put('info_mount', 'INFO', mount_fact(out))
 
         r, out, err, alt, seen = go('browse', 'browse', 'skzb', [])
         holds('d_browse_exit', [] if r == 0 else [f'exit {r}: {flat(err)[-300:]}'], 'exit 0')

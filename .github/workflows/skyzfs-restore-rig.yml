@@ -20,7 +20,10 @@ name: skyzfs-restore-rig
 # with no properties step, a browse of the live datasets) must each make exactly the lines of the
 # table EXPECTED in restore_check.py fail. d_restore_early pins design
 # §5.4's "before anything is mounted": the stand-in looks at the mount
-# table after each step and each `zfs set` and `zfs inherit`.
+# table after each step and each `zfs set` and `zfs inherit`. It works by
+# the lead's ruling (docs/skyzfs-m3-notes.md): canmount=off on every
+# member, the properties set with -u, quotas and reservations set to
+# none, and canmount set back after the rollback, which mounts.
 # The pool has a local log device (design §6.1), which the cut does not
 # hold: the restore removes it as missing and adds one of its own.
 #
