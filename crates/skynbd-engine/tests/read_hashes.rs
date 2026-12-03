@@ -139,3 +139,71 @@ async fn a_shard_index_whose_bytes_are_another_is_refused() {
         ),
     }
 }
+
+/// A shard of more extents than a leaf holds has an internal root whose
+/// leaves are read together (`fetch_nodes`). A leaf that holds another
+/// leaf's bytes decodes, and only the hash can tell (finding 7 of the
+/// review of M3.1b).
+#[tokio::test]
+async fn a_leaf_under_an_internal_root_whose_bytes_are_another_leafs_is_refused() {
+    const SHARD: u64 = 4 * 1024 * KIB;
+    let cfg = || EngineConfig {
+        shard_bytes: SHARD,
+        ..EngineConfig::default()
+    };
+    let mem = Arc::new(MemoryStore::new());
+    let refs: Arc<dyn RefStore> = Arc::new(MemoryRefStore::new());
+    let vol = VolumeId(ulid::Ulid::from(78u128));
+    let mut e = Engine::create_volume(
+        Arc::clone(&mem) as Arc<dyn ObjectStore>,
+        Arc::clone(&refs),
+        vol,
+        SHARD,
+        cfg(),
+    )
+    .await
+    .unwrap();
+    // Every other block: 300 extents that do not merge, two leaves.
+    const EXTENTS: u64 = 300;
+    let fill = |i: u64| (i % 250) as u8 + 1;
+    for i in 0..EXTENTS {
+        e.write(i * 8 * KIB, &[fill(i); 4096]).unwrap();
+    }
+    let at = e.commit(CommitKind::Flush).await.unwrap();
+    let root = shard_root(&mem, vol, &at).await;
+    let bytes = mem.get(&keys::node(vol, &root), None).await.unwrap();
+    let Node::Internal(leaves) = Node::decode(&bytes).unwrap() else {
+        panic!("shard 0's root is not an internal node");
+    };
+    assert_eq!(leaves.len(), 2, "{} extents in two leaves", EXTENTS);
+    let open = || {
+        Engine::open_at_commit(
+            Arc::clone(&mem) as Arc<dyn ObjectStore>,
+            Arc::clone(&refs),
+            vol,
+            at,
+            cfg(),
+        )
+    };
+    let last = (EXTENTS - 1) * 8 * KIB;
+    // Unchanged, the last block (in the second leaf) reads back.
+    let whole = open().await.unwrap();
+    assert_eq!(
+        whole.read(last, 4096).await.unwrap(),
+        vec![fill(EXTENTS - 1); 4096]
+    );
+    let first = mem.get(&keys::node(vol, &leaves[0].1), None).await.unwrap();
+    mem.put(&keys::node(vol, &leaves[1].1), first)
+        .await
+        .unwrap();
+    let e = open().await.unwrap();
+    match e.read(last, 4096).await {
+        Err(EngineError::Corrupt(why)) => assert!(why.contains("hash"), "{why}"),
+        Err(e) => panic!("another error: {e}"),
+        Ok(bytes) => panic!(
+            "read {:?} where the commit wrote {}s",
+            &bytes[..4],
+            fill(EXTENTS - 1)
+        ),
+    }
+}
