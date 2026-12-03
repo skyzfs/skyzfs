@@ -36,6 +36,7 @@ jobs:
               - "!docs/**"
               - "!**/*.md"
               - "!LICENSE"
+              - "!contrib/**"
 
   # Line coverage (cargo-llvm-cov). Two views: full workspace, and
   # "library" (bins excluded — exercised by e2e, uninstrumented — and

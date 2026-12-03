@@ -17,8 +17,10 @@ env:
 jobs:
   # Doc-only PR gate (same shape in e2e.yml and coverage.yml): `code` is
   # true when at least one changed file falls outside the documentation
-  # set (docs/, *.md, LICENSE), and every job below skips when a PR
-  # touches only docs. Skipped jobs report "skipped", which GitHub counts
+  # set (docs/, *.md, LICENSE) and contrib/ (programs with their own
+  # build and workflows, outside the cargo workspace, such as
+  # contrib/skyzfs-reguid), and every job below skips when a PR touches
+  # only those. Skipped jobs report "skipped", which GitHub counts
   # as passing for required status checks — a `paths-ignore` trigger
   # filter would instead leave required checks pending forever. Pushes to
   # main always run everything (the test job writes the shared dev cache).
@@ -41,6 +43,7 @@ jobs:
               - "!docs/**"
               - "!**/*.md"
               - "!LICENSE"
+              - "!contrib/**"
 
   lint:
     needs: changes

@@ -34,6 +34,7 @@ jobs:
               - "!docs/**"
               - "!**/*.md"
               - "!LICENSE"
+              - "!contrib/**"
 
   # Tier A E2E (design §14.3): real skynbdd + qemu-io/nbdinfo + MinIO.
   e2e-tier-a:
