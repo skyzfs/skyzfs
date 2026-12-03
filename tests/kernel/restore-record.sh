@@ -120,7 +120,7 @@ restore_after() {
     z 60 zfs set skz:new=1 "$POOL/r"
     z 60 zfs set mountpoint=/skz-m2 "$POOL/m"
     z 60 zfs set mountpoint=/skz-i "$POOL/m/i"
-    z 60 zfs rename "$POOL/r" "$POOL/r2"
+    z 60 zfs rename "$POOL/r" "$POOL/rr"
     z 60 zfs create "$POOL/new"
     z 60 zfs rename "$POOL/v" "$POOL/new/v"
     rfiles "$MNT/new/v" v2

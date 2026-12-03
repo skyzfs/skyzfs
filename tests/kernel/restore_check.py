@@ -58,7 +58,8 @@ says so; it is still exit 2 here.
 - the controls: a restore with no rollback (ctl_rollback), no destroys
   (ctl_destroys), no renames back (ctl_renames), no properties
   (ctl_properties), one that mounts the root right after the import
-  (ctl_early), and a browse of the live datasets (ctl_head). Each
+  and has no properties step (ctl_early: the step mounts on its own, so
+  without it the import's mount is the only one early), and a browse of the live datasets (ctl_head). Each
   must make exactly the lines of the table EXPECTED fail, in either
   direction: a control that one line fewer or one line more catches is
   a FAILED line, so that each line is shown to work by a control and
@@ -94,7 +95,7 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
             ('ctl_destroys', 'restore', ['--skip', 'destroys']),
             ('ctl_renames', 'restore', ['--skip', 'renames']),
             ('ctl_properties', 'restore', ['--skip', 'properties']),
-            ('ctl_early', 'restore', ['--mount-early']),
+            ('ctl_early', 'restore', ['--mount-early', '--skip', 'properties']),
             ('ctl_head', 'browse', ['--head']))
 # The lines each control must make fail, and no others, on the course's
 # pool (restore-record.sh): without the rollback the files and the newer
@@ -102,14 +103,17 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
 # and back) and new stay, with their snapshots; without the renames the
 # members stay under their names aside, mounted there; without the
 # properties the local ones and m's and m/i's places are the cut's; the
-# root mounted after the import is mounted early; a browse of the heads
+# root mounted after the import is mounted early (with the properties
+# left out as well, so that the import's mount is the only one early
+# while the properties step itself mounts: ctl_properties's lines, and
+# d_restore_early); a browse of the heads
 # mounts live datasets, whose GUIDs and files are the cut's.
 EXPECTED = {
     'ctl_rollback': ('d_restore_content', 'd_restore_snapshots'),
     'ctl_destroys': ('d_restore_names', 'd_restore_snapshots'),
     'ctl_renames': ('d_restore_mounts', 'd_restore_names', 'd_restore_snapshots'),
     'ctl_properties': ('d_restore_local', 'd_restore_mounts'),
-    'ctl_early': ('d_restore_early',),
+    'ctl_early': ('d_restore_early', 'd_restore_local', 'd_restore_mounts'),
     'ctl_head': ('d_browse_content', 'd_browse_live', 'd_browse_mounts'),
 }
 

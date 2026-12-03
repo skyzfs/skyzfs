@@ -411,6 +411,10 @@ class StandTests(unittest.TestCase):
                     judged = rc.judge_browse(f, self.fake.seen_browse(f), 'skzc', self.alt)
                 self.assertEqual(rc.judge_control(key, 0, '', judged), ('CAUGHT', f'by {" ".join(rc.EXPECTED[key])}'),
                                  {k: v for k, v in judged.items() if v})
+                if key == 'ctl_early':
+                    # Caught by the import's mount alone, not by the
+                    # properties step's own (which the fake makes too).
+                    self.assertEqual(seen['early'], ['skzc=import'])
 
     def test_the_restore_and_browse_hold_on_the_fake(self):
         # Every line holds but d_restore_early: the fake mounts on a
@@ -436,6 +440,24 @@ class StandTests(unittest.TestCase):
         self.assertEqual(self.fact('members_missing'), ['1', 'skzcut/v'])
         self.assertNotIn('skzr/v', self.fake.ds)
         self.assertNotIn('skzr/new', self.fake.ds)
+
+    def test_member_whose_parent_is_missing_is_refused(self):
+        # The parent's @T is not in the cut but its child's is: the child
+        # has nowhere to be renamed back to. Refused before any rename.
+        self.fake.ds[POOL + '/a']['snaps'] = self.fake.ds[POOL + '/a']['snaps'][1:]
+        with self.assertRaises(ra.Refused) as e:
+            self.stand().restore()
+        self.assertIn('skzcut/a/b:skzcut/a', str(e.exception))
+        self.assertFalse([c for c in self.fake.calls if c[:2] == ['zfs', 'rename']])
+
+    def test_unmount_early_takes_a_snapshot_mount(self):
+        s = self.stand()
+        s.restore()
+        self.fake.mounted = {'skzr/m': self.alt + '/m', 'skzr/a@' + T: self.alt + '/snap'}
+        s.unmount_early()
+        self.assertEqual(self.fake.mounted, {})
+        self.assertIn(['umount', self.alt + '/snap'], self.fake.calls)
+        self.assertNotIn(['zfs', 'unmount', 'skzr/a@' + T], self.fake.calls)
 
     def test_root_t_elsewhere_is_refused(self):
         d = self.fake.ds
@@ -519,6 +541,9 @@ class StandTests(unittest.TestCase):
             ra.under('/alt', '/../etc')
         self.assertEqual(ra.under('/alt/', '/skz-m/./i'), '/alt/skz-m/i')
         self.assertEqual(ra.under('/alt', '/'), '/alt')
+        for rel in ('skz-m', '', 'none'):
+            with self.subTest(place=rel), self.assertRaises(ra.Refused):
+                ra.under('/alt', rel)
 
     def test_clean_lets_go_when_the_export_fails(self):
         self.stand().restore()
@@ -528,6 +553,7 @@ class StandTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.work, 'loop')))
         self.assertFalse(os.path.exists(os.path.join(self.work, 'clone.img')))
         self.assertFalse(os.path.exists(os.path.join(self.work, 'log.img')))
+        self.assertEqual(os.listdir(os.path.join(self.work, 'dev')), [], 'no link to a loop left')
         self.assertEqual(len([c for c in self.fake.calls if c[:2] == ['losetup', '-d']]), 2)
 
     def test_an_error_of_the_system_is_exit_2(self):
@@ -646,6 +672,8 @@ class PlanTests(unittest.TestCase):
         found = [('q', 'p', 'p@t'), ('q/a', 'p/a', 'p/a@t')]
         others = [('p@t', 'k'), ('p@later', 'k'), ('p/a@early', 'k'), ('p/new@x', 'k')]
         self.assertEqual(ra.blocking_holds(others, snaps, found), ['p@later:k', 'p/new@x:k'])
+        # A held snapshot that is not in the list is not known to be kept.
+        self.assertEqual(ra.blocking_holds([('p/a@gone', 'k')], snaps, found), ['p/a@gone:k'])
 
 
 def facts():
@@ -818,12 +846,15 @@ class JudgeTests(unittest.TestCase):
                          ('FAILED', 'not caught: no line differs'))
         self.assertEqual(rc.judge_control('ctl_rollback', 1, 'boom', judged)[0], 'ERROR')
         # The early line is the restore's own and ctl_early's: left out of
-        # the others' judgement, and ctl_early's only line.
+        # the others' judgement, and judged in ctl_early's, whose table
+        # has it beside the lines of its properties left out.
         self.assertEqual(rc.judge_control('ctl_rollback', 0, '', dict(judged, d_restore_early=['x']))[0], 'CAUGHT')
         early = {k: [] for k in judged}
-        early['d_restore_early'] = ['x']
-        self.assertEqual(rc.judge_control('ctl_early', 0, '', early), ('CAUGHT', 'by d_restore_early'))
-        self.assertEqual(rc.judge_control('ctl_early', 0, '', {k: [] for k in early})[0], 'FAILED')
+        for k in ('d_restore_early', 'd_restore_local', 'd_restore_mounts'):
+            early[k] = ['x']
+        self.assertEqual(rc.judge_control('ctl_early', 0, '', early),
+                         ('CAUGHT', 'by d_restore_early d_restore_local d_restore_mounts'))
+        self.assertEqual(rc.judge_control('ctl_early', 0, '', dict(early, d_restore_early=[]))[0], 'FAILED')
 
     def test_mounted_early_and_set_u(self):
         self.assertEqual(rc.mounted_early('fact mounted_early 0\n'), [])

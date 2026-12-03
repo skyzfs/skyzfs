@@ -251,7 +251,10 @@ def property_plan(want, have):
 
 def under(alt, place):
     """PLACE (an absolute mountpoint as stored) under the altroot ALT;
-    one that leaves it (a `..` in a manifest's value) is refused."""
+    one that is not absolute, or leaves it (a `..` in a manifest's
+    value), is refused."""
+    if not place.startswith('/'):
+        raise Refused(f'the place {place!r} is not an absolute mountpoint')
     root = os.path.normpath(alt)
     p = os.path.normpath(os.path.join(root, place.lstrip('/')))
     if p != root and not p.startswith(root.rstrip('/') + '/'):
@@ -263,13 +266,14 @@ def blocking_holds(others, snaps, found):
     """The holds of another tag ([(snapshot, tag)]) on a snapshot the
     restore destroys: any of a dataset that is not a member, and a
     member's later than its @T (`zfs rollback -r` destroys those).
-    snaps: [(snapshot, guid, createtxg)]; found: [(name, dataset, @T)]."""
+    snaps: [(snapshot, guid, createtxg)]; found: [(name, dataset, @T)].
+    A held snapshot not in SNAPS blocks: what it is is not known."""
     txg = {s: t for s, _g, t in snaps}
     keep = {c: txg.get(s) for _n, c, s in found}
     out = []
     for s, tag in others:
         ds = s.split('@', 1)[0]
-        if ds not in keep or keep[ds] is None or txg.get(s, 0) > keep[ds]:
+        if ds not in keep or keep[ds] is None or s not in txg or txg[s] > keep[ds]:
             out.append(f'{s}:{tag}')
     return out
 
@@ -445,6 +449,11 @@ class Stand:
         fact('members', len(out), 'moved', len(moved), *moved)
         fact('members_missing', len(missing), *missing)
         if self.a['cmd'] == 'restore':
+            # A member is renamed back beneath its parent at T: a parent
+            # that is left out leaves it nowhere to go.
+            orphans = [f'{n}:{p}' for n, _c, _s in out for p in missing if n.startswith(p + '/')]
+            if orphans:
+                raise Refused(f'members whose parent at T has no @T in the cut: {" ".join(orphans)}')
             blocked = blocking_holds(self.others, snaps, out)
             if blocked:
                 raise Refused(f'holds of another tag on what the restore destroys: {" ".join(blocked)}')
@@ -517,8 +526,9 @@ class Stand:
         """What is mounted before the rollback unmounted (the stand-in's
         own, so that the rest can be judged: mounted_early names it)."""
         up = zfs_mounts(self.a['pool'])
-        for src, _mp, _o in up:
-            must(['zfs', 'unmount', src])
+        for src, mp, _o in up:
+            # zfs unmount refuses a snapshot's mount: umount takes both.
+            must(['umount', mp] if '@' in src else ['zfs', 'unmount', src])
         fact('unmounted_early', len(up), *[src for src, _mp, _o in up])
 
     def rollback(self, at, snaps):
@@ -607,8 +617,10 @@ class Stand:
         self.step('mount', lambda: self.browse_mount(m, found))
 
     def clean(self):
-        """The pool exported, then the loops and files let go, also
-        when the export fails (its error is then the result)."""
+        """The pool exported, then the loops, their links in dev/ and
+        the files let go, also when the export fails (its error is then
+        the result). A link left to a block device is an entry the run's
+        artifact cannot hold."""
         pool = self.a['pool']
         try:
             rc, _o, _e = run(['zpool', 'list', '-H', '-o', 'name', pool], 60)
@@ -626,6 +638,10 @@ class Stand:
                     os.unlink(lf)
                 if os.path.exists(img):
                     os.unlink(img)
+            if os.path.isdir(self.dev):
+                for name in os.listdir(self.dev):
+                    if os.path.islink(os.path.join(self.dev, name)):
+                        os.unlink(os.path.join(self.dev, name))
 
 
 def log_devices(status):
