@@ -63,9 +63,10 @@ class FakeZfs:
         self.imported = False
         self.readonly = False
         self.fail_export = False
-        # zfs set canmount=on mounts the dataset (the lead's ruling says
-        # so); False makes the stand-in's mount step mount it itself.
-        self.canmount_mounts = True
+        # zfs set canmount=on does not mount the dataset, as on ZFS 2.4.1
+        # (#200's kernel runs: 0 of 7 by canmount, 7 by zfs mount); True
+        # is a zfs that does, where the mount step has nothing left to do.
+        self.canmount_mounts = False
         # A zfs that mounts on any mountpoint change, -u and canmount=off
         # notwithstanding: what the rig's pin d_restore_early is for.
         self.mounts_regardless = False
@@ -389,7 +390,8 @@ class StandTests(unittest.TestCase):
         # set or inherited mounted at once): canmount=off on every member
         # before any property, sets with -u, quota set to none (it cannot
         # be inherited), canmount set back after the rollback, parents
-        # first, which mounts each.
+        # first, and each mounted with zfs mount (canmount=on mounts
+        # nothing).
         self.stand().restore()
         self.assertEqual(self.fact('canmount_off'), [str(len(AT_T))])
         self.assertEqual(self.fact('mounted_early'), ['0'])
@@ -409,7 +411,11 @@ class StandTests(unittest.TestCase):
         self.assertLess(ons.index('skzr/a'), ons.index('skzr/a/b'))
         self.assertLess(ons.index('skzr/m'), ons.index('skzr/m/i'))
         self.assertNotIn(['zfs', 'mount'], [c[:2] for c in calls[:rollback]])
-        self.assertEqual(self.fact('mounted'), [str(len(AT_T)), 'by_canmount', str(len(AT_T)), 'explicit', '0'])
+        self.assertEqual(self.fact('mounted'), [str(len(AT_T)), 'by_canmount', '0', 'explicit', str(len(AT_T))])
+        mounts = [c[-1] for c in calls[rollback:] if c[1] == 'mount']
+        self.assertEqual(len(mounts), len(AT_T))
+        self.assertLess(mounts.index('skzr'), mounts.index('skzr/a'))
+        self.assertLess(mounts.index('skzr/m'), mounts.index('skzr/m/i'))
 
     def test_a_zfs_that_mounts_regardless_is_named_and_undone(self):
         # The pin: were a mountpoint set (even with -u) or inherited to
@@ -438,11 +444,12 @@ class StandTests(unittest.TestCase):
         self.assertEqual(self.fake.ds['skzr/a']['local'].get('canmount'), 'on')
         self.assertEqual(self.fact('mounted')[0], str(len(AT_T) - 1))
 
-    def test_mount_step_mounts_what_canmount_did_not(self):
-        self.fake.canmount_mounts = False
+    def test_a_zfs_whose_canmount_mounts_leaves_the_mount_step_nothing(self):
+        self.fake.canmount_mounts = True
         self.stand().restore()
-        self.assertEqual(self.fact('mounted'), [str(len(AT_T)), 'by_canmount', '0', 'explicit', str(len(AT_T))])
+        self.assertEqual(self.fact('mounted'), [str(len(AT_T)), 'by_canmount', str(len(AT_T)), 'explicit', '0'])
         self.assertEqual(len(self.fake.mounted), len(AT_T))
+        self.assertFalse([c for c in self.fake.calls if c[:2] == ['zfs', 'mount']])
 
     def test_step_lines_are_monotonic(self):
         self.stand().restore()
@@ -484,13 +491,21 @@ class StandTests(unittest.TestCase):
                 self.assertEqual(rc.judge_control(key, 0, '', judged), ('CAUGHT', f'by {" ".join(rc.EXPECTED[key])}'),
                                  {k: v for k, v in judged.items() if v})
                 if key == 'ctl_early':
-                    # Caught by the import's mount alone, not by the
-                    # properties step's own (which the fake makes too).
+                    # Caught by the import's mount alone: canmount=off
+                    # unmounts it, and nothing else mounts early.
                     self.assertEqual(seen['early'], ['skzc=import'])
+                    self.assertEqual(self.fact('unmounted_early'), ['0'])
+                if key == 'ctl_unguarded':
+                    # Caught by the looks after a set and an inherit, on
+                    # the mounts the ruling is about (run 47012872868).
+                    self.assertEqual(seen['early'], ['skzc/m=set:mountpoint:skzc/m',
+                                                     'skzc/m/i=inherit:mountpoint:skzc/m/i'])
+                    self.assertEqual(self.fact('canmount_off'), ['0'])
 
     def test_the_restore_and_browse_hold_on_the_fake(self):
         # Every line holds: the fake mounts on a mountpoint change, as the
-        # kernel did in #200's first run, but not under canmount=off.
+        # kernel did in #200's first run, but not under canmount=off or
+        # with -u, and not on canmount=on.
         f = facts()
         self.stand().restore()
         seen = self.fake.seen_restore(f)
@@ -499,7 +514,7 @@ class StandTests(unittest.TestCase):
         self.assertEqual(sorted(k for k, v in judged.items() if v), [])
         self.assertEqual(note, '7 of the 7 members with a place compared')
         self.assertEqual(len(rc.accepted_local(f, seen, 'skzr')), len(AT_T))
-        self.assertEqual(rc.mount_fact('\n'.join(self.out)), '7 mounted: 7 by setting canmount, 0 with zfs mount')
+        self.assertEqual(rc.mount_fact('\n'.join(self.out)), '7 mounted: 0 by setting canmount, 7 with zfs mount')
         self.fake.__init__(self.work, self.alt)
         self.stand('browse', pool='skzr').browse()
         judged = rc.judge_browse(f, self.fake.seen_browse(f), 'skzr', self.alt)
@@ -747,10 +762,13 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(a['skip'], ['rollback'])
         self.assertTrue(ra.parse(['browse'] + base + ['--head'])['head'])
         self.assertTrue(ra.parse(['restore'] + base + ['--mount-early'])['mount_early'])
+        self.assertTrue(ra.parse(['restore'] + base + ['--unguarded'])['unguarded'])
+        self.assertNotIn('unguarded', ra.parse(['restore'] + base))
         self.assertEqual(ra.parse(['clean', '--pool', 'p', '--work', '/w'])['pool'], 'p')
         for bad in (['restore'] + base + ['--skip', 'resolve'], ['browse'] + base + ['--skip', 'rollback'],
                     ['restore'] + base + ['--skip', 'aside'],
                     ['restore'] + base + ['--head'], ['browse'] + base + ['--mount-early'],
+                    ['browse'] + base + ['--unguarded'],
                     ['restore'] + base[2:], ['other'], [],
                     ['restore'] + base + ['--pool', 'q']):
             with self.assertRaises(ValueError, msg=bad):
@@ -941,16 +959,17 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(rc.judge_control('ctl_rollback', 0, '', {k: [] for k in judged}),
                          ('FAILED', 'not caught: no line differs'))
         self.assertEqual(rc.judge_control('ctl_rollback', 1, 'boom', judged)[0], 'ERROR')
-        # The early line is the restore's own and ctl_early's: left out of
-        # the others' judgement, and judged in ctl_early's, whose table
-        # has it beside the lines of its properties left out.
+        # The early line is the restore's own and that of ctl_early and
+        # ctl_unguarded: left out of the others' judgement, and judged in
+        # theirs, where it is the only line.
         self.assertEqual(rc.judge_control('ctl_rollback', 0, '', dict(judged, d_restore_early=['x']))[0], 'CAUGHT')
-        early = {k: [] for k in judged}
-        for k in ('d_restore_early', 'd_restore_local', 'd_restore_mounts'):
-            early[k] = ['x']
-        self.assertEqual(rc.judge_control('ctl_early', 0, '', early),
-                         ('CAUGHT', 'by d_restore_early d_restore_local d_restore_mounts'))
-        self.assertEqual(rc.judge_control('ctl_early', 0, '', dict(early, d_restore_early=[]))[0], 'FAILED')
+        early = dict({k: [] for k in judged}, d_restore_early=['x'])
+        for key in ('ctl_early', 'ctl_unguarded'):
+            with self.subTest(control=key):
+                self.assertEqual(rc.judge_control(key, 0, '', early), ('CAUGHT', 'by d_restore_early'))
+                self.assertEqual(rc.judge_control(key, 0, '', dict(early, d_restore_early=[]))[0], 'FAILED')
+                self.assertEqual(rc.judge_control(key, 0, '', dict(early, d_restore_local=['x']))[0], 'FAILED')
+        self.assertEqual(rc.EARLY_CONTROLS, ('ctl_early', 'ctl_unguarded'))
 
     def test_mounted_early_and_set_u(self):
         self.assertEqual(rc.mounted_early('fact mounted_early 0\n'), [])

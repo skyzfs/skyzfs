@@ -24,7 +24,9 @@ does. What it stands in for, and how:
   refreservation, which cannot be inherited, are set to `none`, and
   canmount is left to the mount step; after `rollback -r` the mount step
   sets each member's canmount to the manifest's value (`on` where it has
-  none), parents first, which mounts it, and mounts what that did not
+  none), parents first, and mounts with `zfs mount` each member that
+  should be mounted and is not: on ZFS 2.4.1 setting canmount=on mounts
+  nothing (#200's kernel runs, both images), and `zfs mount` mounts all
   (`fact mounted N by_canmount A explicit B`). Whether anything mounts
   before then is what the rig pins: after each step from the import to
   the rollback, and after each `zfs set` and `zfs inherit`, the
@@ -77,8 +79,10 @@ datasets had on node A at T, under the altroot.
 
 For the rig's controls only: `--skip STEP` leaves a step of a restore
 out (its line is not written), `--mount-early` mounts the root right
-after the import, and `--head` mounts the live datasets of a browse and
-not their @T. None is the real agent's.
+after the import, `--unguarded` leaves the ruling's guards out of a
+restore (no canmount=off at the members step, no -u on the properties'
+sets), and `--head` mounts the live datasets of a browse and not their
+@T. None is the real agent's.
 
 Exit: 0 done; 1 refused (no such snapshot published, a manifest that
 does not match its row or does not read, the root's @T not on the
@@ -479,7 +483,7 @@ class Stand:
             # Nothing mounts from here to the mount step (the ruling on
             # design §5.4): the mount step sets canmount back.
             kinds = {n: k for n, k, _g, _s, _l in m['members']}
-            off = [c for n, c, _s in out if kinds[n] == 'filesystem']
+            off = [] if self.a.get('unguarded') else [c for n, c, _s in out if kinds[n] == 'filesystem']
             for c in off:
                 must(['zfs', 'set', 'canmount=off', c])
             fact('canmount_off', len(off))
@@ -535,10 +539,11 @@ class Stand:
     def properties(self, m, at):
         local = {n: l for n, _k, _g, _s, l in m['members']}
         nset = ninh = 0
+        u = [] if self.a.get('unguarded') else ['-u']
         for name, ds in at:
             sets, inherit = property_plan(local[name], self.local(ds))
             for k, v in sets:
-                must(['zfs', 'set', '-u', f'{k}={v}', ds])
+                must(['zfs', 'set'] + u + [f'{k}={v}', ds])
                 self.look(f'set:{k}:{ds}')
             for k in inherit:
                 must(['zfs', 'inherit', k, ds])
@@ -564,8 +569,9 @@ class Stand:
 
     def mount(self, m, at):
         """Each member's canmount set to the manifest's value (on where
-        it has none), parents first, which mounts it; what that did not
-        mount is mounted with `zfs mount`."""
+        it has none), parents first; each that should be mounted and is
+        not is mounted with `zfs mount` (on ZFS 2.4.1, all of them:
+        canmount=on mounts nothing)."""
         want = {n: l.get('canmount', 'on') for n, k, _g, _s, l in m['members'] if k == 'filesystem'}
         todo = []
         for name, ds in at:
@@ -738,8 +744,8 @@ def parse(argv):
             a['head'] = True
             i += 1
             continue
-        if k == '--mount-early' and cmd == 'restore':
-            a['mount_early'] = True
+        if k in ('--mount-early', '--unguarded') and cmd == 'restore':
+            a[k[2:].replace('-', '_')] = True
             i += 1
             continue
         if not k.startswith('--') or i + 1 >= len(argv):

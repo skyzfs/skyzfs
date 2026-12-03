@@ -40,6 +40,8 @@ is "rlater: a failed publish and a missing snap/T go to verdicts.tsv for the che
     "$(body_of rec_rlater | grep -cE 'verdict publish_(exit|ref) ')$(body_of rec_rlater | grep -c 'rig_error "the agent.s publish')" 20
 is "rlater: the thaw waits for a cut at or past the hold's synced group (later.tsv's third field)" \
     "$(body_of rec_rlater | grep -cE 'synced=\$\(cut -f 3 "\$CDIR/later.tsv"\)$|nudge_until restore-cut.txt cut_group "\$synced" 60')" 2
+is "rlater: no cut past the hold's group in 60 s is the rig's error, not a thaw on a cut too early" \
+    "$(body_of rec_rlater | grep -cE '^        \|\| rig_error "no cut at or past group \$synced, ')" 1
 is "restore_after: a quota set after T, which the restore cannot inherit away" \
     "$(body_of restore_after | grep -c '^    z 60 zfs set quota=1G "\$POOL/a/b"$')" 1
 is "restore_after: the hold is the agent's tag" \
