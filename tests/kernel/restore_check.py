@@ -18,11 +18,19 @@ On node B, once node A's pool is exported, it runs the stand-in
 (restore_agent.py; the real `skyzfs-agent restore` takes its place when
 it lands):
 
-- premise_later_cut: snap/T's row names a cut at or past the group of
-  the newer snapshot taken after the changes, so the cut holds them all
+- course_PIN: what the course saw the agent or the daemon do wrong
+  (DIR/r/verdicts.tsv: a publish that failed or did not end, a publish
+  that left no snap/T, a daemon that did not stop 0 on SIGTERM), each a
+  FAILED line;
+- cut_holds_t: snap/T has a row that reads, and its cut's group is at
+  or past T's createtxg (a cut published as T without T breaks design
+  §5.2: a verdict, exit 1);
+- premise_later_cut: the cut's group is at or past the group synced
+  after the newer snapshot and its hold, so the cut holds every change
   (else the course did not test (d): exit 2);
 - manifest_members: the manifest's members are node A's datasets at T,
-  by the GUIDs of their @T (a verdict on the agent's publish);
+  by the GUIDs of their @T, with their types, GUIDs and local
+  properties (a verdict on the agent's publish);
 - a restore, under another pool name and an altroot, and its lines
   d_restore_exit, d_restore_steps (the `step` lines, in order, on one
   clock), d_restore_names (the datasets are the members, by their names
@@ -31,16 +39,21 @@ it lands):
   d_restore_holds (no hold left), d_restore_local (each member's local
   properties are its local properties at T, mountpoints as stored),
   d_restore_mounts (each member mounted at its place at T under the
-  altroot), d_restore_content (each member's files are its files at T);
+  altroot, and nothing else of the pool mounted), d_restore_content
+  (each member's files are its files at T; the line says how many were
+  compared), d_restore_logs_removed (the log devices the rewrite removed
+  are node A's), d_restore_log (one local log device, not node A's);
 - a browse, read-only, and its lines d_browse_exit, d_browse_steps,
-  d_browse_readonly, d_browse_live (no live dataset mounted),
-  d_browse_mounts (each member's @T, by GUID, mounted read-only at its
-  place at T) and d_browse_content;
-- the controls, each of which a line above must catch: a restore with
-  no rollback (ctl_rollback), no destroys (ctl_destroys), no renames
-  back (ctl_renames), no properties (ctl_properties), and a browse of
-  the live datasets (ctl_head). One not caught is a FAILED line: the
-  check would not see what it names;
+  d_browse_logs_removed, d_browse_readonly, d_browse_live (no live
+  dataset mounted), d_browse_mounts (each member's @T, by GUID, mounted
+  read-only at its place at T, and nothing else) and d_browse_content;
+- the controls: a restore with no rollback (ctl_rollback), no destroys
+  (ctl_destroys), no renames back (ctl_renames), no properties
+  (ctl_properties), and a browse of the live datasets (ctl_head). Each
+  must make exactly the lines of the table EXPECTED fail, in either
+  direction: a control that one line fewer or one line more catches is
+  a FAILED line, so that each line is shown to work by a control and
+  changing what the rig catches means changing the table on purpose;
 - recorded and not judged: rec_a_restore and rec_a_browse (the steps'
   times; the clone is a full copy, criterion (a) needs the daemon's
   clone), rec_b (NA: no cache policy and no lazy fetch yet), rec_c (NA:
@@ -67,6 +80,21 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
             ('ctl_renames', 'restore', ['--skip', 'renames']),
             ('ctl_properties', 'restore', ['--skip', 'properties']),
             ('ctl_head', 'browse', ['--head']))
+# The lines each control must make fail, and no others, on the course's
+# pool (restore-record.sh): without the rollback the files and the newer
+# snapshot are the cut's; without the destroys a/c (gone aside with a
+# and back) and new stay, with their snapshots; without the renames the
+# members stay under their names aside, mounted there; without the
+# properties the local ones and m's and m/i's places are the cut's; a
+# browse of the heads mounts live datasets, whose GUIDs and files are
+# the cut's.
+EXPECTED = {
+    'ctl_rollback': ('d_restore_content', 'd_restore_snapshots'),
+    'ctl_destroys': ('d_restore_names', 'd_restore_snapshots'),
+    'ctl_renames': ('d_restore_mounts', 'd_restore_names', 'd_restore_snapshots'),
+    'ctl_properties': ('d_restore_local', 'd_restore_mounts'),
+    'ctl_head': ('d_browse_content', 'd_browse_live', 'd_browse_mounts'),
+}
 
 
 def flat(text):
@@ -91,23 +119,28 @@ def must(cmd, timeout=600):
 
 def digest_dir(top):
     """{path: SHA-256} of the regular files beneath top on top's own file
-    system (a child dataset's mount, or a snapshot's, is not walked)."""
+    system (a child dataset's mount, or a snapshot's, is not walked). The
+    working directory is as it was after, also when a read fails (it
+    would hold the mount busy)."""
+    prev = os.getcwd()
     os.chdir(top)  # a snapshot's directory mounts when entered
-    dev = os.stat('.').st_dev
-    out = {}
-    for d, dirs, files in os.walk('.'):
-        dirs[:] = sorted(x for x in dirs if os.lstat(os.path.join(d, x)).st_dev == dev)
-        for f in files:
-            p = os.path.join(d, f)
-            st = os.lstat(p)
-            if st.st_dev != dev or not (st.st_mode & 0o170000) == 0o100000:
-                continue
-            h = hashlib.sha256()
-            with open(p, 'rb') as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b''):
-                    h.update(chunk)
-            out[os.path.normpath(p)] = h.hexdigest()
-    os.chdir('/')
+    try:
+        dev = os.stat('.').st_dev
+        out = {}
+        for d, dirs, files in os.walk('.'):
+            dirs[:] = sorted(x for x in dirs if os.lstat(os.path.join(d, x)).st_dev == dev)
+            for f in files:
+                p = os.path.join(d, f)
+                st = os.lstat(p)
+                if st.st_dev != dev or not (st.st_mode & 0o170000) == 0o100000:
+                    continue
+                h = hashlib.sha256()
+                with open(p, 'rb') as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b''):
+                        h.update(chunk)
+                out[os.path.normpath(p)] = h.hexdigest()
+    finally:
+        os.chdir(prev)
     return out
 
 
@@ -137,29 +170,87 @@ def read_t(text_of):
     f['digest'] = {n: {} for n in f['datasets']}
     for ds, p, h in tsv(text_of('t-digest.tsv'), 3):
         f['digest'].setdefault(ds, {})[p] = h
-    later = tsv(text_of('later.tsv'), 2)
+    later = tsv(text_of('later.tsv'), 3)
     if not later:
-        raise RigError('no later.tsv')
-    f['later_txg'] = int(later[0][1])
+        raise RigError('no later.tsv of three fields')
+    f['later_txg'], f['synced_txg'] = int(later[0][1]), int(later[0][2])
+    try:
+        f['t_txg'] = int(text_of('t-txg.txt').strip())
+    except ValueError:
+        raise RigError('t-txg.txt holds no group')
+    f['logs'] = restore_agent.log_devices(text_of('t-status.txt'))
     return f
 
 
 def snaprow_group(text):
-    for ln in text.splitlines():
-        p = ln.split('\t')
-        if p[0] == 'snaprow' and len(p) == 8:
-            return int(p[3])
+    """The group of snap-row's row (field 3 of its 7), or None."""
+    row = restore_agent.parse_snaprow(text).get('snaprow', [])
+    if len(row) == 7 and row[2].isdigit():
+        return int(row[2])
     return None
+
+
+def judge_cut(g, f):
+    """[(line, verdict, detail)] for the cut snap/T names, and whether
+    the restore is to be run: a cut without T is a verdict (design §5.2),
+    one with T but not every change is the course's (exit 2)."""
+    t = f['t']
+    if g is None:
+        return [('cut_holds_t', 'FAILED', f'node B finds no row of snap/{t} that reads')], False
+    if g < f['t_txg']:
+        return [('cut_holds_t', 'FAILED', f'snap/{t} names a cut at group {g}, before {t}\'s createtxg '
+                 f'{f["t_txg"]}: published without {t}')], False
+    out = [('cut_holds_t', 'ok', f'snap/{t}\'s cut at group {g}, {t} created at {f["t_txg"]}')]
+    if g < f['synced_txg']:
+        out.append(('premise_later_cut', 'ERROR', f'snap/{t}\'s cut is at group {g}, before {f["synced_txg"]}, '
+                    f'the group synced after the newer snapshot ({f["later_txg"]}) and its hold: the course '
+                    f'did not publish from a cut that holds every change'))
+        return out, False
+    out.append(('premise_later_cut', 'ok', f'snap/{t}\'s cut at group {g}, the changes, the newer snapshot '
+                f'({f["later_txg"]}) and its hold synced by {f["synced_txg"]}'))
+    return out, True
+
+
+def judge_control(key, r, err, judged):
+    """(verdict, detail) of a control against EXPECTED."""
+    if r != 0:
+        return 'ERROR', f'the control did not run: exit {r}: {flat(err)[-300:]}'
+    caught = tuple(sorted(k for k, b in judged.items() if b))
+    want = tuple(sorted(EXPECTED[key]))
+    if caught == want:
+        return 'CAUGHT', f'by {" ".join(caught)}'
+    if not caught:
+        return 'FAILED', 'not caught: no line differs'
+    return 'FAILED', f'caught by {" ".join(caught)}, EXPECTED {" ".join(want)}'
+
+
+def logs_removed(out, f):
+    """The rewrite's `fact logs_removed` against node A's log devices."""
+    for ln in out.splitlines():
+        p = ln.split()
+        if p[:2] == ['fact', 'logs_removed']:
+            got = sorted(p[3:])
+            return [] if got == sorted(f['logs']) else [f'removed {" ".join(got) or "none"}, '
+                                                         f'node A had {" ".join(sorted(f["logs"])) or "none"}']
+    return ['no fact logs_removed: the rewrite did not run']
+
+
+def read_verdicts(path):
+    """[(pin, text)] of the course's verdicts.tsv, or []."""
+    if not os.path.exists(path):
+        return []
+    with open(path, errors='replace') as fh:
+        return [(p[0], p[1] if len(p) > 1 else '') for p in (ln.rstrip('\n').split('\t', 1) for ln in fh) if p[0]]
 
 
 def manifest_members(f, manifest):
     """The members by their @T's GUID against node A's."""
     bad = []
-    want = {n: f['snapguids'].get(n) for n in f['datasets']}
-    got = {n: sg for n, _k, _g, sg, _l in manifest['members']}
+    want = {n: (f['datasets'][n][0], f['datasets'][n][1], f['snapguids'].get(n)) for n in f['datasets']}
+    got = {n: (k, g, sg) for n, k, g, sg, _l in manifest['members']}
     for n in sorted(set(want) | set(got)):
         if want.get(n) != got.get(n):
-            bad.append(f'{n}: node A {want.get(n)}, manifest {got.get(n)}')
+            bad.append(f'{n}: node A (type, GUID, @T GUID) {want.get(n)}, manifest {got.get(n)}')
     for n, _k, _g, _sg, local in manifest['members']:
         if n in f['local'] and local != f['local'][n]:
             bad.append(f'{n}: local {sorted(local.items())} in the manifest, node A {sorted(f["local"][n].items())}')
@@ -171,7 +262,7 @@ def place_at_t(f, name, pool):
     mounts it: as at T, but under the pool's own name where the root's
     mountpoint was the default (a browse keeps node A's)."""
     v, src = f['mountpoints'].get(name, ('-', '-'))
-    if not v.startswith('/'):
+    if not v.startswith('/') or f['local'].get(name, {}).get('canmount', 'on') != 'on':
         return None
     root_v, root_src = f['mountpoints'].get(f['pool'], ('-', '-'))
     if pool and root_src == 'default' and src != 'local':
@@ -181,19 +272,7 @@ def place_at_t(f, name, pool):
     return v
 
 
-def under(alt, place):
-    return os.path.normpath(os.path.join(alt, place.lstrip('/')))
-
-
-def proc_mounts():
-    """[(source, mount point, options)] of the zfs mounts."""
-    out = []
-    with open('/proc/self/mounts') as fh:
-        for ln in fh:
-            p = ln.split()
-            if len(p) >= 4 and p[2] == 'zfs':
-                out.append((p[0], p[1].replace('\\040', ' '), p[3].split(',')))
-    return out
+under = restore_agent.under
 
 
 def mapped(name, f, pool):
@@ -201,7 +280,8 @@ def mapped(name, f, pool):
 
 
 def judge_restore(f, seen, pool, alt):
-    """seen -> {line: [what is wrong]} for a restore into pool under alt."""
+    """seen -> ({line: [what is wrong]}, the content line's count) for a
+    restore into pool under alt."""
     bad = {}
     want = {mapped(n, f, pool): n for n in f['datasets']}
     have = set(seen['datasets'])
@@ -214,6 +294,8 @@ def judge_restore(f, seen, pool, alt):
     bad['d_restore_holds'] = [f'{s} {tag}' for s, tag in seen['holds']]
     bl, bm, bc = [], [], []
     mounted = {src: mp for src, mp, _o in seen['mounts']}
+    bm += [f'not a member mounted: {src} at {mp}' for src, mp, _o in seen['mounts'] if src not in want]
+    compared, places = 0, 0
     for x, n in sorted(want.items()):
         if x not in have:
             continue
@@ -226,16 +308,21 @@ def judge_restore(f, seen, pool, alt):
             if x in mounted:
                 bm.append(f'{x} mounted at {mounted[x]}, at T nowhere')
             continue
+        places += 1
         if mounted.get(x) != under(alt, place):
             bm.append(f'{x} at {mounted.get(x)}, want {under(alt, place)}')
             continue
+        compared += 1
         got = seen['digest'].get(x)
         if got != f['digest'].get(n, {}):
             bc.append(f'{x}: {diff(f["digest"].get(n, {}), got or {})}')
     bad['d_restore_local'] = bl
     bad['d_restore_mounts'] = bm
     bad['d_restore_content'] = bc
-    return bad
+    logs = seen.get('logs', [])
+    bad['d_restore_log'] = ([] if len(logs) == 1 and logs[0] not in f['logs']
+                            else [f'log devices {" ".join(logs) or "none"}, want one of its own'])
+    return bad, f'{compared} of the {places} members with a place compared'
 
 
 def judge_browse(f, seen, pool, alt):
@@ -244,11 +331,13 @@ def judge_browse(f, seen, pool, alt):
     bad['d_browse_live'] = [f'{s} at {mp}' for s, mp, _o in seen['mounts'] if '@' not in s]
     by_mp = {mp: (s, o) for s, mp, o in seen['mounts']}
     bm, bc = [], []
+    expected = set()
     for n, (kind, _g) in sorted(f['datasets'].items()):
         place = place_at_t(f, n, None) if kind == 'filesystem' else None
         if place is None:
             continue
         mp = under(alt, place)
+        expected.add(mp)
         if mp not in by_mp:
             bm.append(f'{n}@{f["t"]}: nothing at {mp}')
             continue
@@ -259,6 +348,7 @@ def judge_browse(f, seen, pool, alt):
         got = seen['digest'].get(mp)
         if got != f['digest'].get(n, {}):
             bc.append(f'{mp}: {diff(f["digest"].get(n, {}), got or {})}')
+    bm += [f'not a member\'s place: {by_mp[mp][0]} at {mp}' for mp in sorted(set(by_mp) - expected)]
     bad['d_browse_mounts'] = bm
     bad['d_browse_content'] = bc
     return bad
@@ -338,7 +428,8 @@ class Node:
 
     def seen_restore(self, pool, alt):
         if run(['zpool', 'list', '-H', pool], 60)[0]:
-            return {'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'mounts': [], 'digest': {}}
+            return {'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'mounts': [], 'digest': {},
+                    'logs': []}
         s = {}
         s['datasets'] = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'filesystem,volume', '-r', pool]).split()
         s['snapshots'] = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'snapshot', '-r', pool]).split()
@@ -353,17 +444,18 @@ class Node:
                     '-o', 'name,property,value', 'all', pool])
         for n, k, v in tsv(out, 3):
             s['local'].setdefault(n, {})[k] = restore_agent.strip_altroot(v, alt) if k == 'mountpoint' else v
-        mine = set(s['datasets'])
-        s['mounts'] = [m for m in proc_mounts() if m[0] in mine]
-        s['digest'] = {src: digest_dir(mp) for src, mp, _o in s['mounts']}
+        # Every mount of the pool, snapshots too: one that is not a
+        # member is a line's to see.
+        s['mounts'] = restore_agent.zfs_mounts(pool)
+        s['digest'] = {src: digest_dir(mp) for src, mp, _o in s['mounts'] if '@' not in src}
+        s['logs'] = restore_agent.log_devices(must(['zpool', 'status', '-g', pool]))
         return s
 
     def seen_browse(self, pool):
         if run(['zpool', 'list', '-H', pool], 60)[0]:
             return {'readonly': 'not imported', 'mounts': [], 'guids': {}, 'digest': {}}
         s = {'readonly': must(['zpool', 'get', '-H', '-o', 'value', 'readonly', pool]).strip()}
-        s['mounts'] = [m for m in proc_mounts()
-                       if m[0] == pool or m[0].startswith(pool + '/') or m[0].startswith(pool + '@')]
+        s['mounts'] = restore_agent.zfs_mounts(pool)
         s['guids'] = {}
         for src, _mp, _o in s['mounts']:
             s['guids'][src] = int(must(['zfs', 'get', '-H', '-p', '-o', 'value', 'guid', src]).strip())
@@ -379,7 +471,7 @@ def main():
         return 0
     if len(sys.argv) not in (6, 7):
         sys.exit(__doc__)
-    name, rdir = sys.argv[1], sys.argv[2]
+    name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     cdir = os.path.join(rdir, 'r')
     t0 = time.monotonic()
     lines = []
@@ -407,14 +499,19 @@ def main():
     try:
         if name != 'rlater':
             raise RigError(f'not a restore course: {name}')
+        for pin, text in read_verdicts(os.path.join(cdir, 'verdicts.tsv')):
+            holds(f'course_{pin}', [text], '')
         f = read_t(text_of)
         t = f['t']
-        g = snaprow_group(text_of('snaprow.txt'))
-        if g is None or g < f['later_txg']:
-            put('premise_later_cut', 'ERROR', f'snap/{t}\'s cut is at group {g}, before the newer snapshot\'s '
-                f'{f["later_txg"]}: the course did not publish from a cut later than T')
-            raise RigError('premise_later_cut')
-        put('premise_later_cut', 'ok', f'snap/{t}\'s cut at group {g}, the changes synced by {f["later_txg"]}')
+        lines_cut, go_on = judge_cut(snaprow_group(text_of('snaprow.txt')), f)
+        for key, verdict, detail in lines_cut:
+            put(key, verdict, detail)
+            if verdict == 'FAILED':
+                rc = max(rc, 1)
+            elif verdict == 'ERROR':
+                rc = 2 if rc == 0 else rc
+        if not go_on:
+            raise RigError('')
         node = Node(cdir, name)
 
         def go(cmd, label, pool, extra):
@@ -442,14 +539,17 @@ def main():
         holds('d_restore_exit', [] if r == 0 else [f'exit {r}: {flat(err)[-300:]}'], 'exit 0')
         got, bad = steps(out, restore_agent.RESTORE_STEPS)
         holds('d_restore_steps', bad, f'{len(got)} steps in order')
-        for k, b in judge_restore(f, seen, 'skzr', alt).items():
-            holds(k, b, f'as at {t}')
+        holds('d_restore_logs_removed', logs_removed(out, f), f'node A\'s {len(f["logs"])} log device(s)')
+        judged, note = judge_restore(f, seen, 'skzr', alt)
+        for k, b in judged.items():
+            holds(k, b, f'as at {t}' + (f': {note}' if k == 'd_restore_content' else ''))
         put('rec_a_restore', 'INFO', f'not judged (a full copy stands in for the clone): {times(got)}')
 
         r, out, err, alt, seen = go('browse', 'browse', 'skzb', [])
         holds('d_browse_exit', [] if r == 0 else [f'exit {r}: {flat(err)[-300:]}'], 'exit 0')
         got, bad = steps(out, restore_agent.BROWSE_STEPS)
         holds('d_browse_steps', bad, f'{len(got)} steps in order')
+        holds('d_browse_logs_removed', logs_removed(out, f), f'node A\'s {len(f["logs"])} log device(s)')
         for k, b in judge_browse(f, seen, 'skzb', alt).items():
             holds(k, b, f'as at {t}')
         put('rec_a_browse', 'INFO', f'not judged (a full copy stands in for the clone): {times(got)}')
@@ -460,20 +560,17 @@ def main():
         for i, (key, cmd, extra) in enumerate(CONTROLS):
             pool = f'skzc{i}'
             r, out, err, alt, seen = go(cmd, key, pool, extra)
-            judged = judge_restore(f, seen, pool, alt) if cmd == 'restore' else judge_browse(f, seen, pool, alt)
-            caught = sorted(k for k, b in judged.items() if b)
-            if r != 0:
-                put(key, 'ERROR', f'the control did not run: exit {r}: {flat(err)[-300:]}')
-                rc = 2 if rc == 0 else rc
-            elif caught:
-                put(key, 'CAUGHT', f'by {" ".join(caught)}')
-            else:
+            judged = judge_restore(f, seen, pool, alt)[0] if cmd == 'restore' else judge_browse(f, seen, pool, alt)
+            verdict, detail = judge_control(key, r, err, judged)
+            put(key, verdict, detail)
+            if verdict == 'FAILED':
                 rc = max(rc, 1)
-                put(key, 'FAILED', 'not caught: no line differs')
+            elif verdict == 'ERROR':
+                rc = 2 if rc == 0 else rc
     except RigError as e:
-        if str(e) != 'premise_later_cut':
+        if str(e):
             put('rig_error', 'ERROR', str(e))
-        rc = 2
+            rc = 2
     except Exception as e:  # noqa: BLE001 -- anything else is the rig's too, not a verdict
         put('rig_error', 'ERROR', f'{type(e).__name__}: {e}')
         rc = 2

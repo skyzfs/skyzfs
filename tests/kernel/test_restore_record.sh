@@ -13,20 +13,31 @@ fails=0
 is() { # name got want
     if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
 }
-order_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT" | grep -nE "$2" | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' '; }
+order_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT" | grep -nE "$2" | cut -d: -f2- | sed 's/^ *//; s/^if ! //; s/ .*//' | tr '\n' ' '; }
+body_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT"; }
 
 # The cut that publishes T is later than T: the store frozen and a group
 # synced before the agent asks (the uploader held on a cut from before
 # T), node A's facts read at T before any change, the changes and the
 # newer snapshot before the thaw, and node B's row after the publish.
 is "rlater: freeze, a synced group, the publish asked, facts at T, the changes, thaw, the publish's end, node B's row, export" \
-    "$(order_of rec_rlater '^    (freeze|z 60 zpool sync|abg publish|wait_point|restore_facts|restore_after|thaw|await_agent|snaprow|export_pool)')" \
+    "$(order_of rec_rlater '^    (freeze|z 60 zpool sync|abg publish|wait_point|restore_facts|restore_after|thaw|await_agent|if ! snaprow|export_pool)')" \
     "z freeze z abg wait_point restore_facts restore_after thaw await_agent snaprow export_pool "
 is "rlater: the agent's publish is traced (wait_point and case_name read the trace)" \
     "$(sed -n '/^rec_rlater() {$/,/^}$/p' "$SCRIPT" | grep -c -- '--trace-points "\$CDIR/trace.tsv"')" 1
 is "restore_after: the newer snapshot is held with the agent's tag and synced, and its group recorded after" \
     "$(order_of restore_after '^    (z 60 zfs snapshot|z 60 zfs hold|z 60 zpool sync|printf)')" \
     "z z z printf "
+is "restore_after: later.tsv holds the last group committed after the hold's sync (the premise's bound)" \
+    "$(body_of restore_after | grep -c '"\$(committed | tail -n 1)" > "\$CDIR/later.tsv"')" 1
+is "restore_facts records T's createtxg and node A's log devices" \
+    "$(body_of restore_facts | grep -cE 'createtxg "\$POOL@\$t" > "\$CDIR/t-txg.txt"|zpool status -g "\$POOL" > "\$CDIR/t-status.txt"')" 2
+is "rlater: the pool has a local log device, the product's layout" \
+    "$(body_of rec_rlater | grep -c '"\$POOL" "\$DEV" log "\$SLOOP"$')" 1
+is "rlater: the log device is let go after the export" \
+    "$(order_of rec_rlater '^    (export_pool|losetup -d)')" "export_pool losetup "
+is "rlater: a failed publish and a missing snap/T are verdicts, not the rig's error" \
+    "$(body_of rec_rlater | grep -cE 'verdict publish_(exit|ref) ')$(body_of rec_rlater | grep -c 'rig_error "the agent.s publish')" 20
 is "restore_after: the hold is the agent's tag" \
     "$(sed -n '/^restore_after() {$/,/^}$/p' "$SCRIPT" | grep -c 'zfs hold -r "\$HOLD_TAG"')" 1
 is "restore_facts reads each file through .zfs/snapshot/T" \

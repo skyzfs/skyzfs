@@ -17,16 +17,21 @@ name: skyzfs-restore-rig
 # the mountpoints, the local properties, the snapshots and the holds
 # against node A's at T. Five controls (no rollback, no destroys, no
 # renames back, no properties, a browse of the live datasets) must each
-# be caught.
+# make exactly the lines of the table EXPECTED in restore_check.py fail.
+# The pool has a local log device (design §6.1), which the cut does not
+# hold: the restore removes it as missing and adds one of its own.
 #
 # The stand-in's clone is a full copy and it rewrites the pool's GUID in
 # the kernel with the original exported: criterion (a)'s times are
 # recorded and not judged, and (b), (c) and the browse's overlay are NA
 # until the daemon's clone, its cache policy and the GUID tool land.
 #
-# Exit 1 is a verdict (against the publish, the cut or the restore), exit
-# 2 the rig's own error, among them a cut that was not later than T (the
-# premise). Read the summary's table, not the colour.
+# Exit 1 is a verdict: against the publish (it failed, did not end, or
+# left no snap/T), the cut (snap/T names a cut without T), the daemon
+# (it did not stop 0 on SIGTERM), the restore or the browse, or a
+# control that differs from EXPECTED. Exit 2 is the rig's own error,
+# among them a cut that holds T but not every change made after it (the
+# course's premise). Read the summary's table, not the colour.
 #
 # Runs on a pull request that touches the rig's files, the agent, the
 # daemon, its uploader or node B (ubuntu-26.04 and ubuntu-26.04-arm), on
@@ -211,4 +216,5 @@ jobs:
           path: |
             restore-out/
             !restore-out/**/w-*/clone.img
+            !restore-out/**/w-*/log.img
           retention-days: 90

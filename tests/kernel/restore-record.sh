@@ -19,19 +19,31 @@
 # for the daemon to take its cut, and thaws the store (CUT_S3_UP). The
 # uploader commits the cut it held (before T: it publishes nothing) and
 # then the newest, past the changes, which publishes T. The check's
-# premise is that the row's group is at or past the newer snapshot's.
+# premise is that the row's group is at or past the group synced after
+# the newer snapshot and its hold.
+#
+# The pool has the product's layout (design §6.1): the data device the
+# daemon serves and a local log device, which the cut does not hold, so
+# the restore's rewrite removes a log device that is missing.
+#
+# A publish that fails or does not end, and one that leaves node B no
+# snap/T, are verdicts (verdicts.tsv, which the check reads) and not
+# the rig's error: the check then judges what node B has.
 #
 # Its files are in DIR/r:
 # - agent/: the agent's directory of the volume; trace.tsv, the points
 #   its publish reached; publish.{out,err,rc};
-# - name.txt: T;
+# - name.txt: T; t-txg.txt: T's createtxg;
 # - t-datasets.tsv, t-mountpoints.tsv, t-local.tsv, t-snapshots.tsv,
 #   t-digest.tsv: node A at T (`zfs list` name, type and guid; `zfs get`
 #   mountpoint with its source; the local properties, -p; every
 #   snapshot's name and guid; each filesystem's files, read through
-#   .zfs/snapshot/T: dataset, path, SHA-256);
-# - later.tsv: the newer snapshot's name and createtxg; changes.txt,
-#   what was changed after T;
+#   .zfs/snapshot/T: dataset, path, SHA-256); t-status.txt, `zpool
+#   status -g` (the log device's GUID);
+# - later.tsv: the newer snapshot's name, its createtxg, and the last
+#   group committed after its hold and a sync; changes.txt, what was
+#   changed after T;
+# - verdicts.tsv: what the agent or the daemon did wrong (PIN, text);
 # - snaprow.txt: node B's `snap-row` of T once the publish has ended.
 #
 # Needs CUT_AGENT, CUT_S3_DOWN and CUT_S3_UP, as the agent courses do.
@@ -74,6 +86,8 @@ restore_before() {
 # Node A at T, read through the snapshots and before any change.
 restore_facts() {
     local t=$1 ds mp
+    zfs get -H -p -o value createtxg "$POOL@$t" > "$CDIR/t-txg.txt" || rig_error "zfs get createtxg of $t failed"
+    zpool status -g "$POOL" > "$CDIR/t-status.txt" || rig_error "zpool status -g failed"
     zfs list -H -p -o name,type,guid -r "$POOL" > "$CDIR/t-datasets.tsv" || rig_error "zfs list at T failed"
     zfs get -r -H -t filesystem -o name,value,source mountpoint "$POOL" > "$CDIR/t-mountpoints.tsv" || rig_error "zfs get mountpoint at T failed"
     zfs get -r -H -p -s local -t filesystem,volume -o name,property,value all "$POOL" > "$CDIR/t-local.tsv" || rig_error "zfs get -s local at T failed"
@@ -109,7 +123,10 @@ restore_after() {
     z 60 zfs snapshot -r "$POOL@$RESTORE_LATER"
     z 60 zfs hold -r "$HOLD_TAG" "$POOL@$RESTORE_LATER"
     z 60 zpool sync "$POOL"
-    printf '%s\t%s\n' "$RESTORE_LATER" "$(zfs get -Hp -o value createtxg "$POOL@$RESTORE_LATER")" > "$CDIR/later.tsv"
+    # The hold is in a group after the snapshot's: the last committed
+    # once the sync has returned holds both.
+    printf '%s\t%s\t%s\n' "$RESTORE_LATER" "$(zfs get -Hp -o value createtxg "$POOL@$RESTORE_LATER")" \
+        "$(committed | tail -n 1)" > "$CDIR/later.tsv"
     zfs list -H -o name,mountpoint,compression -r "$POOL" > "$CDIR/changes.txt" 2>&1 || true
 }
 rec_rlater() {
@@ -118,7 +135,14 @@ rec_rlater() {
     CDIR=$RDIR/r; ADIR=$CDIR/agent
     mkdir -p "$ADIR"
     ON_DAEMON_WRONG=agent_daemon_wrong
-    create_pool
+    : > "$WORK/rlog.img"; truncate -s 256M "$WORK/rlog.img"
+    SLOOP=$(losetup --find --show "$WORK/rlog.img")
+    # create_pool's arguments go before the pool's name: the log device
+    # after its device, as rec_slog makes it.
+    session_begin
+    z 120 zpool create -f -o ashift=12 -o cachefile=none -O mountpoint="$MNT" -O atime=off -O compression=off \
+        "$POOL" "$DEV" log "$SLOOP"
+    mark "session-$SESSION-ready"
     restore_before
     z 60 zpool sync "$POOL"
     freeze
@@ -141,7 +165,17 @@ rec_rlater() {
     mark restore-thaw
     thaw
     await_agent publish 600
-    [ "$(cat "$CDIR/publish.rc")" = 0 ] || rig_error "the agent's publish of $t ended $(cat "$CDIR/publish.rc"): $(tail -n 2 "$CDIR/publish.err")"
-    snaprow "$t" snaprow.txt || rig_error "node B finds no snap/$t after the publish"
+    local prc
+    prc=$(cat "$CDIR/publish.rc")
+    # A publish that did not end has its verdict from await_agent.
+    case $prc in
+        0|timeout) ;;
+        *) verdict publish_exit "the agent's publish of $t ended $prc: $(tail -n 2 "$CDIR/publish.err")" ;;
+    esac
+    if ! snaprow "$t" snaprow.txt && [ "$prc" = 0 ]; then
+        verdict publish_ref "the agent's publish of $t ended 0 and node B finds no snap/$t"
+    fi
     export_pool
+    losetup -d "$SLOOP"; SLOOP=""
+    rm -f "$WORK/rlog.img"
 }

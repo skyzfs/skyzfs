@@ -13,7 +13,13 @@ does. What it stands in for, and how:
   (`zpool remove` of the missing log device, `zpool reguid`, export),
   where the GUID tool will do it offline before any import. So it needs
   the original pool not imported on the same machine: the rig exports
-  node A's pool before it runs.
+  node A's pool before it runs. A browse rewrites the GUID too, as
+  design §5.4 has it: its copy is the overlay that is never uploaded;
+- the properties are set and inherited with the CLI. Setting or
+  inheriting a mountpoint mounts the dataset (libzfs remounts what it
+  changes), which design §5.4's "before anything is mounted" does not
+  allow: the stand-in unmounts what the step mounted before the
+  rollback and says so (`fact properties_mounted`).
 
 usage:
   restore_agent.py restore --nodeb TOOL --endpoint URL --bucket B --volume V
@@ -38,16 +44,20 @@ Output, one line each, on standard output:
 
 The steps of a restore, in order: resolve (snap/T's row and manifest),
 clone, rewrite (the log device removed and the pool's GUID changed),
-import (`-N -R ALTROOT`, by the new GUID), holds (the agent's holds,
-tag skyzfs-publish, released on every snapshot), members (each member
-found by the GUID of its @T), aside (every member but the root renamed
-to a name of the restore's own, deepest first), destroys (every dataset
-that is not a member), renames (the members back to their names at T,
-parents first), properties (the manifest's local properties set, and
-the local ones it lacks inherited), rollback (`zfs rollback -r` to @T),
-mount. A browse: resolve, clone (read-only), import (read-only, `-N`),
-mount (each member's @T read-only at its place at T, the live datasets
-never mounted).
+import (`-N -R ALTROOT`, by the new GUID), log (a local log device
+added), holds (the agent's holds, tag skyzfs-publish, released on
+every snapshot), members (each member found by the GUID of its @T; a
+hold of another tag that the restore would have to destroy refuses
+it), aside (every member but the root renamed to a name of the
+restore's own, deepest first), destroys (every dataset that is not a
+member), renames (the members back to their names at T, parents
+first), properties (the manifest's local properties set, and the local
+ones it lacks inherited), rollback (`zfs rollback -r` to @T), mount. A
+browse: resolve, clone, rewrite, import (read-only, `-N`, by the new
+GUID), mount (each member's @T read-only at its place at T, the live
+datasets never mounted). A member whose @T is not in the cut (its
+dataset destroyed between T and the cut) is left out and named (`fact
+members_missing`), as design §5.4 says; the root's is required.
 
 The pool takes the name --pool; the manifest's names have the
 manifest's pool name, which the restore maps to it (a clone beside its
@@ -59,10 +69,11 @@ out (its line is not written), and `--head` mounts the live datasets of
 a browse and not their @T. Neither is the real agent's.
 
 Exit: 0 done; 1 refused (no such snapshot published, a manifest that
-does not match its row or does not read, a member whose @T is not
-there, a hold of another tag); 2 an error (a command that failed, a
-usage error). The pool is left as it is at the end of the failed step;
-`clean` exports it and lets the copy go.
+does not match its row or does not read, the root's @T not on the
+root, a hold of another tag where the restore destroys, a place
+outside the altroot); 2 an error (a command that failed, a usage
+error, any other error of the system). The pool is left as it is at
+the end of the failed step; `clean` exports it and lets the copy go.
 """
 
 import json
@@ -74,11 +85,15 @@ import time
 HOLD_TAG = 'skyzfs-publish'
 FORMAT = 'skyzfs-manifest'
 ASIDE = 'skz-restore-'
-RESTORE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'holds', 'members', 'aside', 'destroys',
+RESTORE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'log', 'holds', 'members', 'aside', 'destroys',
                  'renames', 'properties', 'rollback', 'mount')
-BROWSE_STEPS = ('resolve', 'clone', 'import', 'mount')
-# The steps a control may leave out: the rest are what the others stand on.
-SKIPPABLE = ('aside', 'destroys', 'renames', 'properties', 'rollback')
+BROWSE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'mount')
+# The steps a control may leave out: the rest are what the others stand
+# on (destroys stands on aside: a member beneath a dataset made after T
+# would go with it).
+SKIPPABLE = ('destroys', 'renames', 'properties', 'rollback')
+LOG_MB = 64
+MOUNTS = '/proc/self/mounts'
 
 
 class Refused(Exception):
@@ -149,18 +164,25 @@ def parse_manifest(data, snapshot):
         raise Refused(f'manifest version {m.get("version")}: the stand-in reads 1')
     if m.get('snapshot') != snapshot:
         raise Refused(f'the manifest is of {m.get("snapshot")!r}, not {snapshot!r}')
-    pool = m.get('pool')
+    try:
+        pool = m['pool']
+        pool_guid, createtxg = int(m['pool_guid']), int(m['createtxg'])
+        if not isinstance(pool, str) or not isinstance(m['members'], list):
+            raise TypeError('pool is not text, or members not a list')
+    except (KeyError, TypeError, ValueError) as e:
+        raise Refused(f'the manifest does not read: {e!r}')
     members = []
-    for x in m.get('members') or []:
+    for x in m['members']:
         try:
             local = {k: local_value(k, v) for k, v in x['local'].items()}
+            if not isinstance(x['name'], str) or not isinstance(x['type'], str):
+                raise TypeError('name or type is not text')
             members.append((x['name'], x['type'], int(x['guid']), int(x['snapshot_guid']), local))
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             raise Refused(f'a member of the manifest does not read: {e!r}')
     if not members or members[0][0] != pool:
         raise Refused('the manifest\'s first member is not its pool\'s root')
-    return {'pool': pool, 'pool_guid': int(m['pool_guid']), 'createtxg': int(m['createtxg']),
-            'members': members}
+    return {'pool': pool, 'pool_guid': pool_guid, 'createtxg': createtxg, 'members': members}
 
 
 def mapped(name, old, new):
@@ -177,7 +199,8 @@ def places(members, root_name):
     mountpoint, else the parent's place and the last component; the
     root's default is /ROOT_NAME (the pool's name where it is imported).
     none and legacy mount nowhere, nor do their descendants by
-    inheritance; canmount=off mounts nowhere but passes its place on."""
+    inheritance; canmount=off or noauto mounts nowhere but passes its
+    place on."""
     out, passed = {}, {}
     for name, kind, _g, _s, local in members:
         if kind != 'filesystem':
@@ -192,7 +215,7 @@ def places(members, root_name):
             pp = passed.get(parent)
             p = None if pp in (None, 'none', 'legacy') else pp.rstrip('/') + '/' + name.rsplit('/', 1)[1]
         passed[name] = p
-        mounts = p not in (None, 'none', 'legacy') and local.get('canmount', 'on') != 'off'
+        mounts = p not in (None, 'none', 'legacy') and local.get('canmount', 'on') == 'on'
         out[name] = p if mounts else None
     return out
 
@@ -223,6 +246,31 @@ def property_plan(want, have):
     return sets, inherit
 
 
+def under(alt, place):
+    """PLACE (an absolute mountpoint as stored) under the altroot ALT;
+    one that leaves it (a `..` in a manifest's value) is refused."""
+    root = os.path.normpath(alt)
+    p = os.path.normpath(os.path.join(root, place.lstrip('/')))
+    if p != root and not p.startswith(root.rstrip('/') + '/'):
+        raise Refused(f'the place {place!r} is not under the altroot {alt}')
+    return p
+
+
+def blocking_holds(others, snaps, found):
+    """The holds of another tag ([(snapshot, tag)]) on a snapshot the
+    restore destroys: any of a dataset that is not a member, and a
+    member's later than its @T (`zfs rollback -r` destroys those).
+    snaps: [(snapshot, guid, createtxg)]; found: [(name, dataset, @T)]."""
+    txg = {s: t for s, _g, t in snaps}
+    keep = {c: txg.get(s) for _n, c, s in found}
+    out = []
+    for s, tag in others:
+        ds = s.split('@', 1)[0]
+        if ds not in keep or keep[ds] is None or txg.get(s, 0) > keep[ds]:
+            out.append(f'{s}:{tag}')
+    return out
+
+
 def strip_altroot(value, altroot):
     """A mountpoint as zfs get gives it under an altroot, as stored."""
     alt = altroot.rstrip('/')
@@ -250,7 +298,10 @@ class Stand:
         self.dev = os.path.join(self.work, 'dev')
         self.image = os.path.join(self.work, 'clone.img')
         self.loop_file = os.path.join(self.work, 'loop')
+        self.log_image = os.path.join(self.work, 'log.img')
+        self.log_loop_file = os.path.join(self.work, 'log-loop')
         self.skip = set(a.get('skip', ()))
+        self.others = []
 
     def step(self, name, fn):
         if name in self.skip:
@@ -287,14 +338,14 @@ class Stand:
         fact('manifest', m['pool'], m['pool_guid'], m['createtxg'], len(m['members']))
         return m
 
-    def clone(self, readonly):
+    def clone(self):
         os.makedirs(self.dev, exist_ok=True)
         rc, out, err = self.nodeb('get', '--ref', 'snap/' + self.a['snapshot'], '--out', self.image)
         if rc == 3:
             raise Refused(f'no snap/{self.a["snapshot"]} to get')
         if rc:
             raise Failed(f'skyzfs-nodeb get: exit {rc}: {(err or out).strip()[-300:]}')
-        loop = must(['losetup', '--find', '--show'] + (['-r'] if readonly else []) + [self.image]).strip()
+        loop = must(['losetup', '--find', '--show', self.image]).strip()
         with open(self.loop_file, 'w') as f:
             f.write(loop + '\n')
         link = os.path.join(self.dev, os.path.basename(loop))
@@ -324,37 +375,49 @@ class Stand:
     def import_rw(self, guid):
         must(self.import_args() + ['-N', '-R', self.a['altroot'], guid, self.a['pool']], 600)
 
-    def import_ro(self, m):
-        must(self.import_args() + ['-o', 'readonly=on', '-N', '-m', '-f', '-R', self.a['altroot'],
-                                   str(m['pool_guid']), self.a['pool']], 600)
+    def import_ro(self, guid):
+        must(self.import_args() + ['-o', 'readonly=on', '-N', '-f', '-R', self.a['altroot'],
+                                   guid, self.a['pool']], 600)
+
+    def add_log(self):
+        """A local log device, as design §5.4's restore adds after the
+        import: a file of the restore's own on a loop device."""
+        with open(self.log_image, 'wb') as fh:
+            fh.truncate(LOG_MB << 20)
+        loop = must(['losetup', '--find', '--show', self.log_image]).strip()
+        with open(self.log_loop_file, 'w') as fh:
+            fh.write(loop + '\n')
+        must(['zpool', 'add', '-f', self.a['pool'], 'log', loop])
+        fact('log_added', loop)
 
     def snapshots(self):
-        """[(snapshot name, guid)] of the pool."""
-        out = must(['zfs', 'list', '-H', '-p', '-t', 'snapshot', '-o', 'name,guid', '-r', self.a['pool']])
-        return [(n, int(g)) for n, g in (ln.split('\t') for ln in out.splitlines() if ln)]
+        """[(snapshot name, guid, createtxg)] of the pool."""
+        out = must(['zfs', 'list', '-H', '-p', '-t', 'snapshot', '-o', 'name,guid,createtxg', '-r',
+                    self.a['pool']])
+        return [(n, int(g), int(t)) for n, g, t in (ln.split('\t') for ln in out.splitlines() if ln)]
 
     def holds(self):
-        names = [n for n, _ in self.snapshots()]
-        released, others = 0, []
+        """The agent's holds released; the others kept, for members() to
+        judge (a hold on @T or before it blocks nothing)."""
+        names = [n for n, _g, _t in self.snapshots()]
+        mine, others = [], []
         for i in range(0, len(names), 200):
-            out = must(['zfs', 'holds', '-H'] + names[i:i + 200]) if names[i:i + 200] else ''
+            out = must(['zfs', 'holds', '-H'] + names[i:i + 200])
             for ln in out.splitlines():
                 f = ln.split('\t')
-                if len(f) < 2:
-                    continue
-                if f[1] == HOLD_TAG:
-                    must(['zfs', 'release', HOLD_TAG, f[0]])
-                    released += 1
-                else:
-                    others.append(f'{f[0]}:{f[1]}')
-        fact('holds_released', released)
-        if others:
-            fact('holds_other', len(others), *others)
-            raise Refused(f'holds of another tag: {" ".join(others)}')
+                if len(f) >= 2:
+                    (mine if f[1] == HOLD_TAG else others).append((f[0], f[1]))
+        for s, _tag in mine:
+            must(['zfs', 'release', HOLD_TAG, s])
+        fact('holds_released', len(mine))
+        fact('holds_other', len(others), *[f'{s}:{tag}' for s, tag in others])
+        self.others = others
 
     def members(self, m):
-        """[(manifest name, current dataset, current snapshot)]."""
-        by_guid = {g: n for n, g in self.snapshots()}
+        """[(manifest name, current dataset, current snapshot)] of the
+        members whose @T the cut holds."""
+        snaps = self.snapshots()
+        by_guid = {g: n for n, g, _t in snaps}
         out, missing = [], []
         for name, _kind, _g, sguid, _l in m['members']:
             s = by_guid.get(sguid)
@@ -362,13 +425,17 @@ class Stand:
                 missing.append(name)
                 continue
             out.append((name, s.split('@', 1)[0], s))
-        if missing:
-            raise Refused(f'no snapshot of the GUID of @{self.a["snapshot"]} for {" ".join(missing)}')
         root = mapped(m['pool'], m['pool'], self.a['pool'])
-        if out[0][1] != root:
-            raise Refused(f'the root\'s @{self.a["snapshot"]} is on {out[0][1]}, not {root}')
+        if not out or out[0][0] != m['pool'] or out[0][1] != root:
+            where = out[0][1] if out and out[0][0] == m['pool'] else 'no dataset'
+            raise Refused(f'the root\'s @{self.a["snapshot"]} is on {where}, not {root}')
         moved = [f'{n}:{c}' for n, c, _ in out if mapped(n, m['pool'], self.a['pool']) != c]
         fact('members', len(out), 'moved', len(moved), *moved)
+        fact('members_missing', len(missing), *missing)
+        if self.a['cmd'] == 'restore':
+            blocked = blocking_holds(self.others, snaps, out)
+            if blocked:
+                raise Refused(f'holds of another tag on what the restore destroys: {" ".join(blocked)}')
         return out
 
     def datasets(self):
@@ -430,6 +497,12 @@ class Stand:
             nset += len(sets)
             ninh += len(inherit)
         fact('properties', 'set', nset, 'inherited', ninh)
+        # A mountpoint set or inherited mounts its dataset: unmounted
+        # here, so that nothing is mounted before the rollback.
+        up = zfs_mounts(self.a['pool'])
+        for src, _mp, _o in up:
+            must(['zfs', 'unmount', src])
+        fact('properties_mounted', len(up), *[src for src, _mp, _o in up])
 
     def rollback(self, at, snaps):
         for (name, ds) in at:
@@ -455,10 +528,19 @@ class Stand:
         where = places(m['members'], m['pool'])
         cur = {n: (c, s) for n, c, s in found}
         n = 0
-        for name in sorted((x for x in where if where[x]), key=lambda x: (where[x].rstrip('/').count('/'), x)):
+        for name in sorted((x for x in where if where[x] and x in cur),
+                           key=lambda x: (where[x].rstrip('/').count('/'), x)):
             c, s = cur[name]
-            target = os.path.join(self.a['altroot'], where[name].lstrip('/'))
-            os.makedirs(target, exist_ok=True)
+            target = under(self.a['altroot'], where[name])
+            try:
+                os.makedirs(target, exist_ok=True)
+            except OSError as e:
+                if not self.a.get('head'):
+                    raise Failed(f'no place for {name} at {target}: {e}')
+                # The control: the live parent, mounted read-only, need
+                # not have the directory it had at T.
+                fact('browse_unplaced', name, target)
+                continue
             # A live dataset whose mountpoint is not legacy mounts
             # through mount(8) only with zfsutil.
             src, opts = (c, 'ro,zfsutil') if self.a.get('head') else (s, 'ro')
@@ -469,9 +551,10 @@ class Stand:
 
     def restore(self):
         m = self.step('resolve', self.resolve)
-        self.step('clone', lambda: self.clone(False))
+        self.step('clone', self.clone)
         guid = self.step('rewrite', lambda: self.rewrite(m))
         self.step('import', lambda: self.import_rw(guid))
+        self.step('log', self.add_log)
         self.step('holds', self.holds)
         found = self.step('members', lambda: self.members(m))
         snaps = {n: s.split('@', 1)[1] for n, _c, s in found}
@@ -487,31 +570,38 @@ class Stand:
 
     def browse(self):
         m = self.step('resolve', self.resolve)
-        self.step('clone', lambda: self.clone(True))
-        self.step('import', lambda: self.import_ro(m))
+        self.step('clone', self.clone)
+        guid = self.step('rewrite', lambda: self.rewrite(m))
+        self.step('import', lambda: self.import_ro(guid))
         found = self.members(m)
         self.step('mount', lambda: self.browse_mount(m, found))
 
     def clean(self):
+        """The pool exported, then the loops and files let go, also
+        when the export fails (its error is then the result)."""
         pool = self.a['pool']
-        rc, _o, _e = run(['zpool', 'list', '-H', '-o', 'name', pool], 60)
-        if rc == 0:
-            # A browse's mounts are not the pool's own: unmounted first.
-            for mp in mounts_of(pool):
-                run(['umount', mp], 120)
-            must(['zpool', 'export', '-f', pool], 600)
-        if os.path.exists(self.loop_file):
-            with open(self.loop_file) as f:
-                loop = f.read().strip()
-            run(['losetup', '-d', loop], 60)
-            os.unlink(self.loop_file)
-        if os.path.exists(self.image):
-            os.unlink(self.image)
+        try:
+            rc, _o, _e = run(['zpool', 'list', '-H', '-o', 'name', pool], 60)
+            if rc == 0:
+                # A browse's mounts are not the pool's own: unmounted first.
+                for _src, mp, _o in zfs_mounts(pool):
+                    run(['umount', mp], 120)
+                must(['zpool', 'export', '-f', pool], 600)
+        finally:
+            for lf, img in ((self.loop_file, self.image), (self.log_loop_file, self.log_image)):
+                if os.path.exists(lf):
+                    with open(lf) as f:
+                        loop = f.read().strip()
+                    run(['losetup', '-d', loop], 60)
+                    os.unlink(lf)
+                if os.path.exists(img):
+                    os.unlink(img)
 
 
 def log_devices(status):
-    """`zpool status -g`'s top-level GUIDs under `logs` (a mirror's, not
-    its children's: removing it removes them)."""
+    """`zpool status -g`'s top-level vdevs under `logs`, as `zpool
+    remove` takes them: a leaf's GUID, or a mirror's GUID or `mirror-N`
+    (not its children: removing it removes them)."""
     out, inside, depth, top = [], False, 0, None
     for ln in status.expandtabs(8).splitlines():
         s = ln.strip()
@@ -528,21 +618,22 @@ def log_devices(status):
                 continue
             if top is None:
                 top = indent
-            if indent == top and word.isdigit():
+            if indent == top:
                 out.append(word)
     return out
 
 
-def mounts_of(pool):
-    """The mount points of a pool's datasets and snapshots, deepest first."""
+def zfs_mounts(pool):
+    """[(source, mount point, [options])] of a pool's datasets and
+    snapshots in the mount table, deepest mount point first."""
     out = []
-    with open('/proc/self/mounts') as f:
+    with open(MOUNTS) as f:
         for ln in f:
             p = ln.split()
-            if len(p) >= 3 and p[2] == 'zfs' and (p[0] == pool or p[0].startswith(pool + '/')
+            if len(p) >= 4 and p[2] == 'zfs' and (p[0] == pool or p[0].startswith(pool + '/')
                                                   or p[0].startswith(pool + '@')):
-                out.append(p[1].replace('\\040', ' '))
-    return sorted(out, key=lambda x: -x.count('/'))
+                out.append((p[0], p[1].replace('\\040', ' '), p[3].split(',')))
+    return sorted(out, key=lambda x: (-x[1].rstrip('/').count('/'), x[1]))
 
 
 def parse(argv):
@@ -596,6 +687,9 @@ def main(argv):
         return 1
     except Failed as e:
         print(f'error: {e}', file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f'error: {e!r}', file=sys.stderr)
         return 2
     return 0
 
