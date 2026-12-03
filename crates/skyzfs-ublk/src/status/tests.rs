@@ -119,6 +119,8 @@ fn sample_upload() -> UploadShown {
             zero_blocks: Some(62),
             not_offered: Some(64),
             lost_whole: Some(78),
+            bases_advanced: Some(84),
+            eviction: Some(EvictionShown::Stopped),
             ..UploadFigures::of(std::array::from_fn(|i| 50 + i as u64))
         },
         checked: CheckedShown::NotTheBase,
@@ -158,8 +160,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1456);
-    assert_eq!(&bytes[..8], b"SKYZST22");
+    assert_eq!(bytes.len(), 1472);
+    assert_eq!(&bytes[..8], b"SKYZST23");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -246,6 +248,8 @@ fn the_file_has_the_documented_layout() {
         (1432, 81),
         (1440, 82),
         (1448, 83),
+        (1456, 84),
+        (1464, 2),
     ]);
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
@@ -440,7 +444,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 15] = [
+    let versions: [(&[u8; 8], usize); 16] = [
+        (b"SKYZST23", 1472),
         (b"SKYZST22", 1456),
         (b"SKYZST21", 1448),
         (b"SKYZST20", 1440),
@@ -634,9 +639,118 @@ fn a_file_of_the_fourteenth_version_is_read_without_the_uploader() {
         .any(|(key, _)| key.starts_with("upload") || key.starts_with("lease")));
 }
 
+/// What a file before the twenty-third version does not say: the
+/// times a `cache` volume's base was advanced and whether its eviction
+/// may go on (M3.1c).
+fn without_base_or_eviction(status: &mut Status) {
+    if let Some(upload) = &mut status.shown.upload {
+        upload.figures.bases_advanced = None;
+        upload.figures.eviction = None;
+    }
+}
+
+/// A file of the twenty-second version (1456 bytes, `SKYZST22`): this
+/// version's fields up to the stop's requests left, at the same places.
+fn twenty_second_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..1456].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST22");
+    bytes
+}
+
+/// A file of the twenty-second version is still read, without the base
+/// advanced or the eviction, and `status` prints neither line for it; a
+/// twenty-third prints both, after the whole cuts lost and before the
+/// publishes. The uploader's state and its check say `no_descent` from
+/// this version on (M3.1c).
+///
+/// Mutants: the fields read from a file of the twenty-second version;
+/// the lines printed for it; the order of the lines; the codes of the
+/// new words.
+#[test]
+fn a_file_of_the_twenty_second_version_is_read_without_the_base_or_the_eviction() {
+    let read = decode(&twenty_second_file()).expect("a status");
+    let mut expected = sample();
+    expected.version = 22;
+    without_base_or_eviction(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "stop_left"), Some("83"));
+    assert_eq!(value(&lines, "upload_bases_advanced"), None);
+    assert_eq!(value(&lines, "upload_eviction"), None);
+
+    let twenty_third = decode(&encode(&sample())).expect("a status");
+    assert_eq!(twenty_third.version, 23);
+    let lines = lines_of(&twenty_third);
+    assert_eq!(value(&lines, "upload_bases_advanced"), Some("84"));
+    assert_eq!(value(&lines, "upload_eviction"), Some("stopped"));
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    assert_eq!(
+        at("upload_bases_advanced"),
+        at("upload_cuts_lost_whole") + 1
+    );
+    assert_eq!(at("upload_eviction"), at("upload_bases_advanced") + 1);
+    assert_eq!(at("publish_accepted"), at("upload_eviction") + 1);
+
+    // A complete volume's daemon writes zeros: none advanced, not told.
+    let mut complete = sample();
+    if let Some(upload) = &mut complete.shown.upload {
+        upload.figures.bases_advanced = Some(0);
+        upload.figures.eviction = Some(EvictionShown::NotTold);
+    }
+    let lines = lines_of(&decode(&encode(&complete)).expect("a status"));
+    assert_eq!(value(&lines, "upload_bases_advanced"), Some("0"));
+    assert_eq!(value(&lines, "upload_eviction"), Some("not_told"));
+
+    for (eviction, code, said) in [
+        (EvictionShown::NotTold, 0, "not_told"),
+        (EvictionShown::Allowed, 1, "allowed"),
+        (EvictionShown::Stopped, 2, "stopped"),
+    ] {
+        assert_eq!(eviction.code(), code);
+        assert_eq!(EvictionShown::of(code), eviction);
+        assert_eq!(eviction.said(), said);
+    }
+    assert_eq!(EvictionShown::of(3), EvictionShown::Unsaid);
+
+    // The words of a head that does not descend from the base.
+    assert_eq!(UploadStateShown::of(11), UploadStateShown::NoDescent);
+    assert_eq!(UploadStateShown::NoDescent.code(), 11);
+    assert_eq!(UploadStateShown::NoDescent.said(), "no_descent");
+    assert_eq!(UploadStateShown::of(12), UploadStateShown::Unsaid);
+    assert_eq!(CheckedShown::of(7), CheckedShown::NoDescent);
+    assert_eq!(CheckedShown::NoDescent.code(), 7);
+    assert_eq!(CheckedShown::NoDescent.said(), "no_descent");
+    assert_eq!(CheckedShown::of(8), CheckedShown::Unsaid);
+    let mut stopped = sample();
+    stopped.shown.upload = Some(UploadShown {
+        state: UploadStateShown::NoDescent,
+        checked: CheckedShown::NoDescent,
+        why: Text::new("head does not descend from the base"),
+        ..UploadShown::default()
+    });
+    let lines = lines_of(&decode(&encode(&stopped)).expect("a status"));
+    assert_eq!(value(&lines, "upload_state"), Some("no_descent"));
+    assert_eq!(value(&lines, "upload_checked"), Some("no_descent"));
+    assert_eq!(
+        value(&lines, "upload"),
+        Some("no descent: head does not descend from the base; an operator's way out is M3.8's")
+    );
+}
+
 /// What a file before the twenty-second version does not say: the
-/// requests a stop left when its limit had passed (M3.1b).
+/// requests a stop left when its limit had passed (M3.1b), and what a
+/// file before the twenty-third does not say.
 fn without_stop_left(status: &mut Status) {
+    without_base_or_eviction(status);
     status.counters.stop_left = 0;
 }
 
@@ -677,7 +791,7 @@ fn a_file_of_the_twenty_first_version_is_read_without_the_stops_requests() {
     assert_eq!(value(&lines, "control_hung_up"), Some("82"));
     assert_eq!(value(&lines, "stop_forced"), None);
     assert_eq!(value(&lines, "stop_left"), None);
-    let twenty_second = decode(&encode(&sample())).expect("a status");
+    let twenty_second = decode(&twenty_second_file()).expect("a status");
     assert_eq!(twenty_second.version, 22);
     let lines = lines_of(&twenty_second);
     assert_eq!(value(&lines, "stop_forced"), Some("1"));
@@ -906,7 +1020,7 @@ fn status_prints_the_whole_cuts_lost_and_the_wait_after_one() {
     );
     assert_eq!(UploadStateShown::of(10), UploadStateShown::WholeLost);
     assert_eq!(UploadStateShown::WholeLost.code(), 10);
-    assert_eq!(UploadStateShown::of(11), UploadStateShown::Unsaid);
+    assert_eq!(UploadStateShown::of(12), UploadStateShown::Unsaid);
 }
 
 /// A file of the seventeenth version (1032 bytes, `SKYZST17`): this
@@ -2056,6 +2170,8 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "upload_last_error",
             "upload_not_offered",
             "upload_cuts_lost_whole",
+            "upload_bases_advanced",
+            "upload_eviction",
             "publish_accepted",
             "publish_published",
             "publish_found",
@@ -2486,7 +2602,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twenty_second = encode(&sample()).to_vec();
+    let mut twenty_third = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -2503,6 +2619,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("20", b"SKYZST20"),
         ("21", b"SKYZST21"),
         ("22", b"SKYZST22"),
+        ("23", b"SKYZST23"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -2519,7 +2636,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "19" => nineteenth_file(),
             "20" => twentieth_file(),
             "21" => twenty_first_file(),
-            _ => std::mem::take(&mut twenty_second),
+            "22" => twenty_second_file(),
+            _ => std::mem::take(&mut twenty_third),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -2534,7 +2652,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 22);
+    assert_eq!(VERSION, 23);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.
