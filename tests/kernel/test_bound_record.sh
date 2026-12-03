@@ -50,13 +50,16 @@ is "aboundd: one sync between A and the untune" \
     "$(body_of rec_aboundd | sed -n '/^    dd if=\/dev\/urandom of="\$MNT\/A"/,/^    zfs_untune$/p' | grep -c 'zpool sync')" 1
 # B7 of the second look at #201: the reservation's cap lowered for A's
 # write only, and the dmu_tx kstat kept on each side of A's group.
-is "aboundd: tune, the open group turned, dmu_tx before, kept files, A, sync, dmu_tx after, untune" \
+is "aboundd: tune, open group, sync, open group, turn kept, dmu_tx before, kept files, A, sync, dmu_tx after, untune" \
     "$(body_of rec_aboundd | sed -n '/^    zfs_tune spa_asize_inflation 1$/,/^    zfs_untune$/p' \
-        | grep -E '^    (zfs_tune|txg_turn "/proc/spl/kstat/zfs/\$POOL/txgs" "\$TXG_TURN_S" > "\$CDIR/txg-turn.txt" \\$|cat "\$DMU_TX" > "\$CDIR/dmu_tx-(before|after).txt" 2>&1 \|\| true$|rfiles|dd |z 120 zpool sync|zfs_untune)' \
-        | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
-    "zfs_tune txg_turn cat rfiles dd z cat zfs_untune "
-is "aboundd: the three parameters are raised before the open group turns" \
-    "$(body_of rec_aboundd | sed -n '/^    zfs_tune zfs_txg_timeout 600$/,/^    txg_turn /p' | grep -c '^    zfs_tune ')" 3
+        | grep -E '^    (zfs_tune|g[01]=\$\(open_txg "/proc/spl/kstat/zfs/\$POOL/txgs"\) \|\| rig_error |z (60|120) zpool sync "\$POOL"$|\[ "\$g1" -gt "\$g0" \] \|\| rig_error |echo "\$g0 \$g1" > "\$CDIR/txg-turn.txt"$|cat "\$DMU_TX" > "\$CDIR/dmu_tx-(before|after).txt" 2>&1 \|\| true$|rfiles|dd )' \
+        | sed 's/^ *//; s/[ =].*//' | tr '\n' ' ')" \
+    "zfs_tune g0 z g1 [ echo cat rfiles dd z cat "
+is "aboundd: the three parameters are raised before the sync that turns the open group" \
+    "$(body_of rec_aboundd | sed -n '/^    zfs_tune zfs_txg_timeout 600$/,/^    z 60 zpool sync /p' | grep -c '^    zfs_tune ')" 3
+is "aboundd: each failure of the turn is the rig's error, and says which" \
+    "$(body_of rec_aboundd | grep -oE '(no open group in the txgs kstat of \$POOL after (zfs_txg_timeout was raised|zpool sync)|zpool sync of \$POOL left group \$g0 open)' | tr '\n' '|')" \
+    'no open group in the txgs kstat of $POOL after zfs_txg_timeout was raised|no open group in the txgs kstat of $POOL after zpool sync|zpool sync of $POOL left group $g0 open|'
 is "aboundd: the kstat read is /proc/spl/kstat/zfs/dmu_tx" "$(grep -c '^DMU_TX=/proc/spl/kstat/zfs/dmu_tx$' "$SCRIPT")" 1
 is "aboundd: the writes stop at the first abandonment after the base's" \
     "$(body_of rec_aboundd | grep -cE '^        \[\[ \$v =~ \^\[0-9\]\+\$ \]\] && \[ "\$v" -gt "\$a0" \] && break$')" 1
@@ -69,34 +72,21 @@ is "aboundd: the base image is removed at the end" \
 is "aboundd: A's frees made reusable with three synced groups before T is asked" \
     "$(body_of rec_aboundd | sed -n '/^    rm "\$MNT\/A"$/,/^    abg publish/p' | grep -cE 'for k in 1 2 3; do|z 60 zpool sync')" 2
 
-# txg_turn, run against a made-up txgs kstat: the open group gives way.
+# open_txg, run against a made-up txgs kstat.
 kstat_of() { # the open group: a txgs kstat with groups up to it
     printf '%s\n' '18 1 0x01 5 640 1234 5678' 'txg      birth            state ndirty       nread        nwritten     reads    writes   otime        qtime        wtime        stime'
     printf '%s 100 C 0 0 0 0 0 5119997521 7384 31129 44958\n' $(seq $(($1 - 2)) $(($1 - 1)))
     printf '%s 200 O 0 0 0 0 0 0 0 0 0\n' "$1"
 }
-turn=$(
-    eval "$(body_of txg_turn)"
-    k=$(mktemp); kstat_of 39 > "$k"
-    ( sleep 0.5; kstat_of 40 > "$k.new"; mv "$k.new" "$k" ) &
-    out=$(txg_turn "$k" 10); rc=$?; wait
-    rm -f "$k"; echo "$rc ${out% *}"
+opened=$(
+    eval "$(body_of open_txg)"
+    k=$(mktemp)
+    kstat_of 39 > "$k"; a=$(open_txg "$k"); ra=$?
+    kstat_of 39 | grep -v ' O ' > "$k"; b=$(open_txg "$k"); rb=$?
+    c=$(open_txg "$k.none" 2> /dev/null); rc=$?
+    rm -f "$k"; echo "$ra $a|$rb $b|$rc $c"
 )
-is "txg_turn: the open group 39 gives way to 40" "$turn" "0 39 40"
-still=$(
-    eval "$(body_of txg_turn)"
-    k=$(mktemp); kstat_of 39 > "$k"
-    txg_turn "$k" 1 > /dev/null; rc=$?
-    rm -f "$k"; echo "$rc"
-)
-is "txg_turn: a group that stays open is 1" "$still" 1
-none=$(
-    eval "$(body_of txg_turn)"
-    k=$(mktemp); kstat_of 39 | grep -v ' O ' > "$k"
-    txg_turn "$k" 5 > /dev/null; rc=$?
-    rm -f "$k"; echo "$rc"
-)
-is "txg_turn: no open group is 1 at once" "$none" 1
+is "open_txg: the group in state O, and 1 with none or no kstat" "$opened" "0 39|1 |1 "
 
 # zfs_tune and zfs_untune, run: each parameter put back as it was.
 # shellcheck disable=SC2329  # stubs that the eval'd function calls

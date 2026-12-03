@@ -201,6 +201,18 @@ class Steps(Fake):
         self.assertTrue(self.w.step())
         self.assertEqual(len(self.read('uploaded.tsv').splitlines()), 1)
 
+    def test_a_token_alone_that_moved_after_a_fetch_fetches_again(self):
+        """#214's review, S-2: a row rewritten under the same head, cut and
+        commit with another token is not the row fetched before: it is
+        fetched again, and the cut shows twice in uploaded.tsv."""
+        self.put('row.txt', row_text(1, 10, commit=HEAD, token='0f' * 16))
+        self.put('head.img', b'\1' * 4096)
+        self.assertTrue(self.w.step())
+        self.assertFalse(self.w.step())         # the same row
+        self.put('row.txt', row_text(1, 10, commit=HEAD, token='10' * 16))
+        self.assertTrue(self.w.step())
+        self.assertEqual([ln.split('\t')[0] for ln in self.read('uploaded.tsv').splitlines()], ['1', '1'])
+
     def test_head_moved_under_the_read(self):
         self.put('row.txt', row_text(1, 10))
         self.put('head.img', b'\1' * 4096)
