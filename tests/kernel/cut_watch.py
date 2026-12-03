@@ -14,8 +14,11 @@ does. Until the file STOP exists it loops, twice a second:
   commit that head swap installed; in row version 3, a cache volume's,
   also its pending cut's token) and the lease. Each line but the row's
   commit and token goes to OUT/rows.tsv with its time;
-- where head and the row have changed since the last cut fetched and
-  the row names a cut, `get --ref head` into a scratch image, then `row`
+- where head and the row have changed since the last cut fetched (its
+  commit and token included: a row rewritten under the same head with
+  another token alone is fetched again, and shows as the same cut
+  fetched twice) and the row names a cut, `get --ref head` into a
+  scratch image, then `row`
   again: where head and the row are what they were before the read, the
   image is the cut the row names. Every 4 KiB block of it is hashed,
   and what changed since the cut fetched before (a block now zeros has

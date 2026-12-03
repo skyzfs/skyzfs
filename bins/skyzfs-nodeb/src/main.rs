@@ -1837,6 +1837,7 @@ mod tests {
         for bad in [
             format!("{state}:1:1007:{commit}:{}", "0f".repeat(15)),
             format!("v1:{state}:1:1007:{commit}"),
+            format!("v1:{state}:1:1007:{commit}:{token}"),
             format!("{state}:1:1007:{commit}:{token}:00"),
         ] {
             assert!(row_spec(&bad).is_err(), "{bad}");
