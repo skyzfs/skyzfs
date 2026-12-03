@@ -147,9 +147,12 @@ CTL_STAGES = ('import', 'snapshot', 'mount', 'files', 'copies')
 MISMATCH_KEYS = ('upload_mismatches', 'upload_abandoned_at_mismatch')
 # Pins that hold for any publish, whatever the course set up: a premise
 # that fails does not make them rest on nothing (second look at #201,
-# D11). The others (pin_first_after, pin_held, pin_whole, pin_delta,
-# pin_carried, pin_handover, the controls) rest on the set-up.
+# D11). The others (GATED_PINS) rest on the set-up. Judge.holds refuses
+# a key in neither table (review of #205, R1): a new pin is classified
+# on purpose, whatever its spelling.
 FREE_PINS = ('pin_published', 'pin_nodeb', 'pin_no_mismatch')
+GATED_PINS = ('pin_first_after', 'pin_held', 'pin_whole', 'pin_delta', 'pin_carried', 'pin_handover',
+              'ctl_digest', 'ctl_handover')
 # The dmu_tx kstat's counters of a transaction that waited for a later
 # group (dmu_tx_assign's ERESTART causes), read around A's write.
 DMU_TX = '/proc/spl/kstat/zfs/dmu_tx'
@@ -317,7 +320,8 @@ def judge_delta(keys, base):
     if up == 1 and keys.get('upload_rule') != 'delta':
         bad.append(f"the first commit went up by rule {keys.get('upload_rule', 'not said')}, not delta")
     note = 'the first commit went up as a delta onto the base' if up == 1 else \
-        f'{up} commits in the first read that counts one, none whole (the rule of the last not judged)'
+        f'{up} commits in the first read that counts one; uploaded_whole unchanged across it, so each went up as a ' \
+        'delta (upload_rule, which names the last only, not read apart)'
     return bad, note
 
 
@@ -390,8 +394,9 @@ def read_row_text(text, what):
 
 
 def put_back(image, base, blocks):
-    """IMAGE with BASE's content in BLOCKS; the count of blocks it changed."""
-    n = 0
+    """IMAGE with BASE's content in BLOCKS; (the count of blocks it changed,
+    the blocks that already held the base's content, in order)."""
+    n, same = 0, []
     with open(image, 'r+b') as dst, open(base, 'rb') as src:
         for b in sorted(blocks):
             src.seek(b * BLOCK)
@@ -404,7 +409,30 @@ def put_back(image, base, blocks):
                 dst.seek(b * BLOCK)
                 dst.write(old)
                 n += 1
-    return n
+            else:
+                same.append(b)
+    return n, same
+
+
+def last_writes(records, lo, hi, blocks):
+    """{block: the size in bytes of the last record in (LO, HI] that
+    changed it}, for each of BLOCKS that one changed."""
+    want, out = set(blocks), {}
+    for r in records[lo + 1:hi + 1]:
+        f = r['flags']
+        if r['bytes'] and (f == [] or 'discard' in f):
+            for b in range(r['offset'] // BLOCK, (r['offset'] + r['bytes'] - 1) // BLOCK + 1):
+                if b in want:
+                    out[b] = r['bytes']
+    return out
+
+
+def equal_said(same, sizes, most=5):
+    """The first blocks of SAME, each with the size of the write in C1
+    that last wrote it: a lone metadata block told from a lost range."""
+    said = ', '.join(f'{b} ({sizes[b]} B write)' if b in sizes else f'{b} (no write of C1 found)'
+                     for b in same[:most])
+    return f"; the first equal: {said}{', ...' if len(same) > most else ''}"
 
 
 def changed_digest(want):
@@ -441,6 +469,8 @@ class Judge:
         print(f'{self.name}: {key}: {verdict}: [{rests}] {flat(detail)}', flush=True)
 
     def holds(self, key, bad, rests, good):
+        if key not in FREE_PINS and key not in GATED_PINS and not key.startswith('course_'):
+            raise ValueError(f'{key}: in neither FREE_PINS nor GATED_PINS')
         if bad:
             self.failed = True
             if key in FREE_PINS:
@@ -692,7 +722,7 @@ def judge_aboundd(name, c, dev_bytes, j):
         rc, out = nb.tool_run(['get', '--volume', f'cut-{name}', '--ref', f'snap/{t}', '--out', ctl])
         if rc:
             raise RigError(f'skyzfs-nodeb get snap/{t}: exit {rc}: {out.strip()[-300:]}')
-        n = put_back(ctl, image, only1)
+        n, same = put_back(ctl, image, only1)
         j.put('obs_handover', 'INFO', 'server',
               f'cut {k0 + 1} named {len(m1)} blocks, {len(only1)} of them changed by no later write until cut {u}; '
               f'the control puts back the base\'s content in {n} that differ')
@@ -706,11 +736,13 @@ def judge_aboundd(name, c, dev_bytes, j):
         # dropped at the abandonment leaves (second look at #201, B8).
         # Every one of them, not one: a map handed over in part loses
         # blocks too (third look at #201, N4).
+        eq = '' if n == len(only1) else \
+            equal_said(same, last_writes(records, cuts[k0]['prefix'], cuts[k0 + 1]['prefix'], same[:5]))
         j.holds('pin_handover', [] if n == len(only1) else [
             f'snap/{t} holds the base\'s content in every one of the {len(only1)} blocks only cut {k0 + 1}\'s '
-            f'map named: that map did not reach cut {u}' if not n else
+            f'map named: that map did not reach cut {u}{eq}' if not n else
             f'snap/{t} holds the base\'s content in {len(only1) - n} of the {len(only1)} blocks only cut '
-            f'{k0 + 1}\'s map named: part of that map did not reach cut {u}'], 'server',
+            f'{k0 + 1}\'s map named: part of that map did not reach cut {u}{eq}'], 'server',
             f'snap/{t} differs from the base in {n} of the {len(only1)} blocks only cut {k0 + 1}\'s map named')
         if not n:
             j.put('ctl_handover', 'INFO', 'rig', 'not built: snap/T is already what it would make (pin_handover)')

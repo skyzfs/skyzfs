@@ -630,6 +630,7 @@ class Delta(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(lines['pin_handover'][0], 'FAILED')
         self.assertIn('every one of the 6 blocks', lines['pin_handover'][1])
+        self.assertRegex(lines['pin_handover'][1], r'the first equal: (\d+ \(\d+ B write\), ){4}\d+ \(\d+ B write\), \.\.\.$')
         self.assertEqual(lines['ctl_handover'][0], 'INFO')
         self.assertIsNone(DeltaNodeB.put_diff)
 
@@ -650,6 +651,10 @@ class Delta(unittest.TestCase):
         self.assertEqual(lines['pin_handover'][0], 'FAILED')
         self.assertIn("base's content in 1 of the 6 blocks", lines['pin_handover'][1])
         self.assertIn('part of that map', lines['pin_handover'][1])
+        # Review of #205, R2: the equal block is named, with the size of
+        # the write of cut 2 that last wrote it.
+        self.assertIn('the first equal: 10 (', lines['pin_handover'][1])
+        self.assertRegex(lines['pin_handover'][1], r'the first equal: 10 \(\d+ B write\)$')
         self.assertEqual(DeltaNodeB.put_diff, ONLY_C1 - {10})
 
     def test_a_c1_map_wholly_overwritten_later_builds_no_control(self):
@@ -682,6 +687,17 @@ class Delta(unittest.TestCase):
         self.assertEqual(lines['ctl_handover'][0], 'ERROR')
         self.assertIn('not tried', lines['ctl_handover'][1])
         self.assertIsNone(DeltaNodeB.put_diff)
+
+    def test_two_commits_in_the_first_read_say_both_went_up_by_delta(self):
+        """Review of #205, R3: with uploaded_whole unchanged across a read
+        that counts two commits, the note says each went up as a delta."""
+        base = {'uploaded': '5', 'uploaded_whole': '1'}
+        bad, note = abc.judge_delta({'uploaded': '7', 'uploaded_whole': '1', 'upload_rule': 'delta'}, base)
+        self.assertEqual(bad, [])
+        self.assertIn('2 commits in the first read', note)
+        self.assertIn('each went up as a delta', note)
+        bad, _ = abc.judge_delta({'uploaded': '7', 'uploaded_whole': '2', 'upload_rule': 'delta'}, base)
+        self.assertEqual(bad, ['1 cut(s) went up whole between the base and the first commit'])
 
     def test_the_rule_alone_fails_the_delta_pin(self):
         self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
@@ -845,9 +861,24 @@ class FreePins(unittest.TestCase):
     def test_the_table_names_every_pin_and_control_the_judge_gives(self):
         with open(abc.__file__) as f:
             src = f.read()
-        named = set(re.findall(r"'((?:pin|ctl)_[a-z_]+)'", src)) - {'ctl_' + 'stages'}
+        # Either quote, digits too (review of #205, R1).
+        named = set(re.findall(r"""['"]((?:pin|ctl)_[a-z0-9_]+)['"]""", src))
         self.assertEqual(named, self.FREE | self.GATED)
         self.assertEqual(set(abc.FREE_PINS), self.FREE)
+        self.assertEqual(set(abc.GATED_PINS), self.GATED)
+        self.assertFalse(set(abc.FREE_PINS) & set(abc.GATED_PINS))
+        # No key built at run time, which the names above would not see.
+        self.assertEqual(re.findall(r"""f['"](?:pin|ctl)_""", src), [])
+        # FAILED is written in one place, holds(), which keeps the tables.
+        self.assertEqual(src.count("'FAILED'") + src.count('"FAILED"'), 1)
+
+    def test_a_key_in_neither_table_is_refused(self):
+        for key in ('pin_extra', 'pin_w2', 'ctl_new'):
+            with self.subTest(key=key), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    abc.Judge('t').holds(key, [], 'server', '')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(abc.Judge('t').holds('course_x', [], 'server', ''))
 
 
 class Parts(unittest.TestCase):

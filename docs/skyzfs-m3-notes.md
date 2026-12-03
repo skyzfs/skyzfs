@@ -526,3 +526,25 @@ A package of its own, after M3.1b and before M3.2: the rule of the amendments of
 
 - **An orderly stop with a read waiting for storage.** A read waiting for storage that is out of reach must not keep `skyzfsd` from stopping. Ruled: the stop waits for held requests for a bound (10 s by default, a parameter), then the daemon ends as after a `kill -9`, without answering them, so the device waits for a server as the rig's kill courses already show; the status records that the stop was forced and how many requests were left. This is M3.1b's, since it introduces the wait.
 - **The cache's memory** is bounded by about 3 × queues × depth × W: 16 MiB × 3 per queue at the defaults and 4 GiB × 3 per queue at `--depth 4096 --read-ahead-kib 1024` (from the review). Said in the daemon's help for the options.
+
+## M3.1c: rulings on the coding session's three questions (2026-12-03)
+
+**Descent (Q1).** The head descends from the base when the head is the row's commit (or, with no row, is the base) and walking the parents from the head reaches the base with every commit on the way a `Flush` commit of this volume's id; `flush_seq` gives the distance before any read. Where a commit records its writer (the holder), every commit on the walk must name this daemon's holder; where it does not, the gap stays: a `Flush` of another holder of the same volume's lease is not told apart, and the docs say so. This is not an acceptable end state for a volume that moves between nodes: it is named for M3.8 and for the review to judge. The epoch is not used.
+
+**The base advances (Q2), with a cap.** (a): after a cut's commit has been committed, the present map's base becomes that commit, written with the map's next sync. This is valid because a `cache` cut holds only present blocks, so the absent blocks of the new head still read as the old base's. The order is commit, then base (a crash between them leaves the older base, and the walk reaches it through this volume's own commits). The walk is capped as well (4096 commits); past the cap uploads stop with a reason, as for a head that does not descend.
+
+**The stop (Q3).** A new upload state, "the head does not descend from the cache's base", with the reason, in status version 23 (testing is told). "Eviction stops" is an in-memory flag on the store that M3.8 reads; a restart judges again at its next cut. Accepted.
+
+**Every present block.** The delta after a mismatch is of every present block, not the blocks the intent map names: the intent map narrows a mismatch only when what diverged is known, and a mismatch says it is not.
+
+These rulings amend this note, so they are sent to the review session before M3.8 builds on them; M3.1c may start now on the parts that depend on them, at the author's risk of a change.
+
+## M3.1c: the review's vet of the rulings above (2026-12-03, comment 213052078 on b557b740)
+
+The three rulings above are amended; where this section differs, it governs.
+
+**Exact descent replaces the walk (blocking finding 1).** A walk through "`Flush` commits of this volume's id" cannot tell this image's own commits from a history it did not make (a VM rolled back to a snapshot with the lease renewed at the same epoch would have its old image's present blocks committed onto the newer head, two histories merged block by block). The rule: the present map records the **pending cut** (the commit about to be made), written and synced **before** the swap; the head descends from the base when the head is the base, or the head is the row's commit that names that pending cut with the base as its parent. Anything else is a mismatch of history: uploads and eviction stop with the reason. The epoch check of `ActingRefStore` stays as it is. The other-holder gap of the first ruling is closed by this rule and no longer named. The fallback, if exact descent proves too hard, is M2's behaviour: commit the base's tree with every present block written over it.
+
+**The base is synced at each commit (blocking finding 2).** The map's header is written and synced at each commit, not with the next flush that covers new tentative bits: with a warm working set the base would advance in memory only, and a crash would leave the on-disk base further behind than any cap. With exact descent the 4096 cap goes away. The order is: pending cut recorded and synced, commit swap, base advanced and synced.
+
+Non-blocking points N-1 to N-5 of the comment are the author's to answer on the M3.1c pull request; the stop's missing operator exit (N-5) is for M3.8.
