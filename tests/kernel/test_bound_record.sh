@@ -39,6 +39,50 @@ is "bound_after_thaw: it ends at the read that names T published" \
 is "bound_after_thaw: a read the same as the one before is not written" \
     "$(body_of bound_after_thaw | grep -c '\[ "\$cur" = "\$prev" \] || printf')" 1
 
+# aboundd: the base committed and read before the freeze; A and the kept
+# files in one sync with the parameters raised, then put back; A removed
+# and its frees made reusable before T is asked; the writes stop at the
+# first abandonment after the base's count.
+is "aboundd: lease, pool, base, filler, base committed, row, base image, row, freeze, tune, kept files, A, sync, untune, rm A, publish asked, T's digests, writes, frozen status, thaw, reads, the publish's end, node B's row, export" \
+    "$(order_of rec_aboundd '^    (bound_until_word|bound_until_base|create_pool|rfiles|dd if=/dev/urandom of="\$MNT/(fill|A)"|nodeb (row|get)|freeze|zfs_tune zfs_txg_timeout|zfs_untune|rm "\$MNT/A"|abg publish|published|for k in \$\(seq|ustatus b/status-frozen|thaw|bound_after_thaw|await_agent|if ! snaprow|export_pool)')" \
+    "bound_until_word create_pool rfiles dd bound_until_base nodeb nodeb nodeb freeze zfs_tune rfiles dd zfs_untune rm abg published for ustatus thaw bound_after_thaw await_agent snaprow export_pool "
+is "aboundd: one sync between A and the untune" \
+    "$(body_of rec_aboundd | sed -n '/^    dd if=\/dev\/urandom of="\$MNT\/A"/,/^    zfs_untune$/p' | grep -c 'zpool sync')" 1
+is "aboundd: the writes stop at the first abandonment after the base's" \
+    "$(body_of rec_aboundd | grep -cE '^        \[\[ \$v =~ \^\[0-9\]\+\$ \]\] && \[ "\$v" -gt "\$a0" \] && break$')" 1
+is "aboundd: fill.txt holds the available bytes, the filler and A, as the check reads it" \
+    "$(body_of rec_aboundd | grep -cE '^    echo "\$avail \$fill \$BOUNDD_A_MB" > "\$CDIR/fill.txt"$')" 1
+is "aboundd: the base's abandonments read from the base's status" \
+    "$(body_of rec_aboundd | grep -cE '^    a0=\$\(skey b/status-base.txt cuts_abandoned\)$')" 1
+is "aboundd: the base image is removed at the end" \
+    "$(body_of rec_aboundd | grep -cE '^    RM_AT_END=\$WORK/aboundd-base.img$')" 1
+is "aboundd: A's frees made reusable with three synced groups before T is asked" \
+    "$(body_of rec_aboundd | sed -n '/^    rm "\$MNT\/A"$/,/^    abg publish/p' | grep -cE 'for k in 1 2 3; do|z 60 zpool sync')" 2
+
+# zfs_tune and zfs_untune, run: each parameter put back as it was.
+# shellcheck disable=SC2329  # stubs that the eval'd function calls
+tuned=$(
+    eval "$(body_of zfs_tune)"; eval "$(body_of zfs_untune)"
+    rig_error() { echo "rig_error $*"; exit 2; }; log() { :; }
+    ZFS_PARAMS=$(mktemp -d); ZFS_TUNED=""
+    echo 5 > "$ZFS_PARAMS/zfs_txg_timeout"; echo 20 > "$ZFS_PARAMS/zfs_dirty_data_sync_percent"
+    zfs_tune zfs_txg_timeout 600; zfs_tune zfs_dirty_data_sync_percent 100
+    printf '%s %s ' "$(cat "$ZFS_PARAMS/zfs_txg_timeout")" "$(cat "$ZFS_PARAMS/zfs_dirty_data_sync_percent")"
+    zfs_untune
+    printf '%s %s [%s]' "$(cat "$ZFS_PARAMS/zfs_txg_timeout")" "$(cat "$ZFS_PARAMS/zfs_dirty_data_sync_percent")" "$ZFS_TUNED"
+    rm -rf "${ZFS_PARAMS:?}"
+)
+is "zfs_tune sets, zfs_untune puts back and forgets" "$tuned" "600 100 5 20 []"
+# shellcheck disable=SC2329  # stubs that the eval'd function calls
+missing=$(
+    eval "$(body_of zfs_tune)"
+    rig_error() { echo "rig_error $*"; rm -rf "${ZFS_PARAMS:?}"; exit 2; }
+    ZFS_PARAMS=$(mktemp -d); ZFS_TUNED=""
+    zfs_tune zfs_nothing 1 2>/dev/null; echo "went on"
+    rm -rf "${ZFS_PARAMS:?}"
+)
+is "zfs_tune: a parameter that is not there is the rig's error" "$missing" "rig_error no ZFS module parameter zfs_nothing"
+
 # bound_until_word, run: the lease is a word (`held`), not a number.
 # shellcheck disable=SC2329  # stubs that the eval'd function calls
 words=$(
@@ -68,20 +112,26 @@ keys=$(
 )
 is "bound_keys: KEY=VALUE of each key, tab-separated, in BOUND_KEYS' order" "$keys" "$(printf 'uploaded=1\tupload_cut=7\tpublish_last=skz-1')"
 is "BOUND_KEYS has what the check reads" \
-    "$(for k in uploaded uploaded_whole upload_rule upload_blocks upload_zero_blocks upload_cut publish_last cuts_abandoned; do grep -c "^BOUND_KEYS=.*\b$k\b" "$SCRIPT"; done | tr -d '\n')" 11111111
+    "$(for k in uploaded uploaded_whole upload_rule upload_blocks upload_zero_blocks upload_cut publish_last cuts_abandoned upload_mismatches upload_abandoned_at_mismatch; do grep -c "^BOUND_KEYS=.*\b$k\b" "$SCRIPT"; done | tr -d '\n')" 1111111111
 
 # Wiring.
-is "cut-record.sh knows abound by name only, with the uploads" \
-    "$(grep -c '^BOUND_NAMED="abound"$' "$CUT")" 1
+is "cut-record.sh knows abound and aboundd by name only, with the uploads" \
+    "$(grep -c '^BOUND_NAMED="abound aboundd"$' "$CUT")" 1
+is "cut-record.sh serves aboundd as abound, on a volume of 1 GiB" \
+    "$(grep -cE '^ +aboundd\) SERVE_ARGS=\("\$\{AGENT_SERVE\[@\]\}"\); CREATE_ARGS=\(--zero-fill\); VDEV_MB=1024 ;;$' "$CUT")" 1
 is "cut-record.sh serves abound as the agent courses, on a volume with no holes" \
     "$(grep -cE '^ +abound\) SERVE_ARGS=\("\$\{AGENT_SERVE\[@\]\}"\); CREATE_ARGS=\(--zero-fill\) ;;$' "$CUT")" 1
 is "cut-record.sh sources the course" \
     "$(grep -c '^\. "\$HERE/bound-record.sh"$' "$CUT")" 1
 is "agent_check.py hands abound on" \
     "$(grep -c 'sys.exit(agent_bound_check.main(sys.argv\[1:3\] + sys.argv\[5:6\]))' "$HERE/agent_check.py")" 1
-is "the workflow's part b records abound" \
-    "$(grep -cE '^ +b\) rec=abound shard=1/1 ;;$' "$WF")" 1
-is "part b is among the default parts and the ones the plan takes" \
-    "$(grep -c '"rt","b"\]' "$WF")$(grep -c '"rt", "b") for x in w' "$WF")" 21
+is "the workflow's part b records abound, part bd aboundd" \
+    "$(grep -cE '^ +b\) rec=abound shard=1/1 ;;$' "$WF")$(grep -cE '^ +bd\) rec=aboundd shard=1/1 ;;$' "$WF")" 11
+is "parts b and bd are among the default parts and the ones the plan takes" \
+    "$(grep -c '"rt","b","bd"\]' "$WF")$(grep -c '"rt", "b", "bd") for x in w' "$WF")" 21
+is "rfiles is cut-record.sh's, which every rig that uses it triggers on" \
+    "$(grep -c '^rfiles() {$' "$CUT")$(grep -c '^rfiles() {$' "$HERE/restore-record.sh")" 10
+is "the cleanup puts tuned ZFS parameters back and removes the course's file" \
+    "$(grep -cE '^    \[ -z "\$ZFS_TUNED" \] \|\| zfs_untune$|^    \[ -z "\$RM_AT_END" \] \|\| rm -f -- "\$\{RM_AT_END:\?\}"$' "$CUT")" 2
 
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

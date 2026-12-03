@@ -115,10 +115,10 @@
 # The restore rig's course (skyzfs-restore-rig.yml, M3 N2; in
 # restore-record.sh) is made then too, by name only: rlater, with
 # restore_check.py as its CUT_CHECK.
-# The agent rig's bound course (skyzfs-agent-rig.yml, part b; in
-# bound-record.sh) is made then too, by name only: abound, with
-# agent_check.py as its CUT_CHECK (it hands abound to
-# agent_bound_check.py).
+# The agent rig's bound courses (skyzfs-agent-rig.yml, parts b and bd;
+# in bound-record.sh) are made then too, by name only: abound and aboundd
+# (on a volume of 1 GiB), with agent_check.py as their CUT_CHECK (it
+# hands them to agent_bound_check.py).
 # After each recording, CUT_CHECK (default: the check, cut_check.py)
 # runs as `$CUT_CHECK NAME DIR LOG BASE DEV_BYTES [LOG_DEVICE_IMAGE]`; CUT_CHECK=none
 # records only. Exit: 0 when every recording was made and checked, 1
@@ -200,7 +200,7 @@ AGENT_NAMED="aplain adaemon arare arun afail aretain"
 # The restore rig's (skyzfs-restore-rig.yml; restore-record.sh), by name only.
 RESTORE_NAMED="rlater"
 # The agent rig's bound course (part b; bound-record.sh), by name only.
-BOUND_NAMED="abound"
+BOUND_NAMED="abound aboundd"
 KNOWN=$ALL
 [ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED"; }
 RECS=${*:-$ALL}
@@ -246,6 +246,10 @@ S3_IS_DOWN=""
 # under it, which the cleanup does not export (an export of it would
 # wait its whole limit and leave a command that cannot be killed).
 DAEMON_GONE=""; POOL_LOST=""
+# ZFS module parameters a course changed, PARAM=OLD separated by spaces,
+# put back by zfs_untune (bound-record.sh) at the course's end or the
+# cleanup; and a file of the course's that the cleanup removes.
+ZFS_TUNED=""; RM_AT_END=""
 NOFLUSH=/sys/module/zfs/parameters/zfs_nocacheflush
 # One line in recordings.tsv whatever the message holds. A course may
 # set ON_RIG_ERROR to a function that is then given the message, once
@@ -313,6 +317,13 @@ create_pool() {
         "$@" "$POOL" "$DEV"
     mark "session-$SESSION-ready"
 }
+# DIR FILE...: 1 MiB of random bytes in each file (the restore and the
+# bound courses').
+rfiles() {
+    local d=$1 f
+    shift
+    for f in "$@"; do dd if=/dev/urandom of="$d/$f" bs=64K count=16 status=none; done
+}
 # K: K rounds of FILES files of 1 MiB each, a snapshot and a sync.
 # Each snapshot's group and session go to snaps.tsv, and the SHA-256 of
 # every file it holds, read through .zfs/snapshot, to snap-NAME.sha256:
@@ -358,6 +369,8 @@ cleanup() {
     [ -z "$AGENT_PID" ] || { kill -9 "$AGENT_PID" 2>/dev/null; wait "$AGENT_PID" 2>/dev/null; }
     [ -z "$S3_IS_DOWN" ] || bash -c "$S3_UP" > /dev/null 2>&1
     [ -z "$SERVE_PID" ] || kill -CONT "$SERVE_PID" 2>/dev/null
+    [ -z "$ZFS_TUNED" ] || zfs_untune
+    [ -z "$RM_AT_END" ] || rm -f -- "${RM_AT_END:?}"
     # lim and not timeout(1): timeout waits for a child that cannot be
     # killed, and an export of a pool whose device has no server is one
     # (run 45828678468 hung here until it was cancelled).
@@ -2206,6 +2219,8 @@ record() {
         pchannel) PRE_SERVE=ulease_other ;;
         aplain|adaemon|arare|arun|afail|aretain|rlater) SERVE_ARGS=("${AGENT_SERVE[@]}") ;;
         abound) SERVE_ARGS=("${AGENT_SERVE[@]}"); CREATE_ARGS=(--zero-fill) ;;
+        # A volume of 1 GiB: room for the base, A and A's blocks written again.
+        aboundd) SERVE_ARGS=("${AGENT_SERVE[@]}"); CREATE_ARGS=(--zero-fill); VDEV_MB=1024 ;;
         ulost) SERVE_ARGS=(--lease-ttl-s 3); DRAIN_STATE=lease_lost; DRAIN_HELD="" ;;
     esac
     if [ "$1" = stray ]; then begin "$1" delay-end; else begin "$1"; fi

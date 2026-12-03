@@ -46,7 +46,11 @@ name: skyzfs-agent-rig
 # commits, the seed abandoned at the bound on copies, and the first cut
 # committed after it publishes T; node B imports snap/T and checks its
 # files and every copy; tests/kernel/bound-record.sh records it and
-# tests/kernel/agent_bound_check.py judges it). A Stalled point has no daemon
+# tests/kernel/agent_bound_check.py judges it), bd (aboundd, the same gap
+# for a delta: a base committed, then a cut on it abandoned at the bound,
+# and the cut after it, which takes its map, committed onto the base and
+# publishing T; a control puts back the base's content in the blocks only
+# the abandoned cut's map named, and node B must catch it). A Stalled point has no daemon
 # hook to make it: the engine's fakes cover it (crates/skyzfs-agent),
 # and the power cut under the record is #144's model's.
 #
@@ -65,8 +69,8 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04"]'
       parts:
-        description: "a JSON list of parts: a1 a2 (aplain's two shards), d (adaemon), k (arare), r (arun), f and fz (afail without and with zed), rt (aretain), b (abound)"
-        default: '["a1","a2","d","k","r","f","fz","rt","b"]'
+        description: "a JSON list of parts: a1 a2 (aplain's two shards), d (adaemon), k (arare), r (arun), f and fz (afail without and with zed), rt (aretain), b (abound), bd (aboundd)"
+        default: '["a1","a2","d","k","r","f","fz","rt","b","bd"]'
       points:
         description: "aplain only: the points to kill at (EFFECT:before|after:N, separated by spaces) in place of those the trace reaches; empty: the trace's"
         default: ""
@@ -160,13 +164,13 @@ jobs:
           PARTS: ${{ inputs.parts || '' }}
         run: |
           i=${IMAGES:-'["ubuntu-26.04"]'}
-          p=${PARTS:-'["a1","a2","d","k","r","f","fz","rt","b"]'}
+          p=${PARTS:-'["a1","a2","d","k","r","f","fz","rt","b","bd"]'}
           python3 -c 'import json, sys
           v = json.loads(sys.argv[1])
           ok = {"ubuntu-26.04", "ubuntu-24.04", "ubuntu-26.04-arm", "ubuntu-24.04-arm"}
           assert isinstance(v, list) and v and all(x in ok for x in v), v
           w = json.loads(sys.argv[2])
-          assert isinstance(w, list) and w and len(set(w)) == len(w) and all(x in ("a1", "a2", "d", "k", "r", "f", "fz", "rt", "b") for x in w), w' "$i" "$p"
+          assert isinstance(w, list) and w and len(set(w)) == len(w) and all(x in ("a1", "a2", "d", "k", "r", "f", "fz", "rt", "b", "bd") for x in w), w' "$i" "$p"
           echo "images=$i" >> "$GITHUB_OUTPUT"
           echo "parts=$p" >> "$GITHUB_OUTPUT"
 
@@ -275,6 +279,7 @@ jobs:
             fz) rec=afail shard=1/1 zed=on ;;
             rt) rec=aretain shard=1/1 ;;
             b) rec=abound shard=1/1 ;;
+            bd) rec=aboundd shard=1/1 ;;
             *) echo "::error::not a part: $PART"; exit 64 ;;
           esac
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \

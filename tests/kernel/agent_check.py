@@ -11,9 +11,9 @@ Usage:
 The first form is cut-record.sh's CUT_CHECK after the agent rig's courses
 (aplain, adaemon, arare, arun; tests/kernel/agent-record.sh says what each
 does; the failure course afail is agent_fail_check.py's, the
-retention course aretain agent_retain_check.py's and the bound course
-abound (tests/kernel/bound-record.sh) agent_bound_check.py's, which this
-hands them to), recorded through the daemon with its uploads (CUT_UPLOAD=1). LOG
+retention course aretain agent_retain_check.py's and the bound courses
+abound and aboundd (tests/kernel/bound-record.sh) agent_bound_check.py's,
+which this hands them to), recorded through the daemon with its uploads (CUT_UPLOAD=1). LOG
 is the daemon's request log; BASE is `-`. Environment: as
 nodeb_check.py's. The volume in object storage is `cut-NAME`.
 

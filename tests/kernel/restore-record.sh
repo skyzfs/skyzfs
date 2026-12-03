@@ -61,12 +61,6 @@ for r in $RECS; do
     if [ -z "$S3_DOWN" ] || [ -z "$S3_UP" ]; then echo "$r needs CUT_S3_DOWN and CUT_S3_UP" >&2; exit 64; fi
 done
 
-# DIR NAME FILE...: 1 MiB of random bytes in each file.
-rfiles() {
-    local d=$1 f
-    shift
-    for f in "$@"; do dd if=/dev/urandom of="$d/$f" bs=64K count=16 status=none; done
-}
 # The datasets at T, beneath the root (mountpoint MNT, local):
 # a (compression local), a/b (inherits it), m (a local absolute
 # mountpoint), m/i (inherits m's), r (renamed after T), v (moved beneath

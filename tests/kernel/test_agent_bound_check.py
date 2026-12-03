@@ -22,12 +22,13 @@ COMMIT = 'c' * 64
 SUMS = {'t1': 'a' * 64, 't2': 'b' * 64}
 DEV = 512 << 20
 VOLUME_BLOCKS = DEV // 4096
+NO_MISMATCH = 'upload_mismatches 0\nupload_abandoned_at_mismatch 0\n'
 
 
 def keys_line(**kw):
     base = {'upload_state': '7', 'upload_cut': '0', 'uploaded': '0', 'uploaded_whole': '0', 'upload_rule': 'none',
-            'upload_blocks': '0', 'upload_zero_blocks': '0',
-            'cuts': '12', 'cuts_held': '2', 'cuts_abandoned': '1', 'cut_copied_bytes': '1000',
+            'upload_blocks': '0', 'upload_zero_blocks': '0', 'upload_mismatches': '0',
+            'upload_abandoned_at_mismatch': '0', 'cuts': '12', 'cuts_held': '2', 'cuts_abandoned': '1', 'cut_copied_bytes': '1000',
             'publish_last': '', 'publish_last_cut': '0'}
     base.update({k: str(v) for k, v in kw.items()})
     return '\t'.join(f'{k}={base[k]}' for k in abc_keys())
@@ -35,7 +36,7 @@ def keys_line(**kw):
 
 def abc_keys():
     return ('upload_state', 'upload_cut', 'uploaded', 'uploaded_whole', 'upload_rule', 'upload_blocks',
-            'upload_zero_blocks', 'cuts', 'cuts_held',
+            'upload_zero_blocks', 'upload_mismatches', 'upload_abandoned_at_mismatch', 'cuts', 'cuts_held',
             'cuts_abandoned', 'cut_copied_bytes', 'publish_last', 'publish_last_cut')
 
 
@@ -44,18 +45,22 @@ class FakeNodeB:
     truth = dict(SUMS)
     broken = None
     calls = []
+    raises = None
+    ctl_stage = 'files'
 
     def __init__(self, rdir, logdev):
         self.rdir, self.logdev = rdir, logdev
 
-    def verify(self, volume, ref, snap, want, damaged):
+    def verify(self, volume, ref, snap, want, damaged, userland_first=False):
         FakeNodeB.calls.append((volume, ref, snap, damaged))
+        if FakeNodeB.raises:
+            raise RigError(FakeNodeB.raises)
         s = nodeb_check.Seen()
         for st in nodeb_check.STAGES:
             if st == FakeNodeB.broken:
                 s.put(st, False, 'broken')
                 return s
-            if st == 'files' and want != FakeNodeB.truth:
+            if st == FakeNodeB.ctl_stage and want != FakeNodeB.truth:
                 s.put(st, False, 'a digest differs')
                 continue
             s.put(st, True, 'fine')
@@ -73,8 +78,8 @@ class Course:
             'name.txt': T + '\n',
             '../published.tsv': f'b\t{T}\t{TXG}\t123\t-\n',
             f'../snap-{T}.sha256': ''.join(f'{v}  {k}\n' for k, v in sorted(SUMS.items())),
-            'status-leased.txt': 'lease held\ncuts 0\nuploaded 0\n',
-            'status-frozen.txt': 'lease unsure\ncuts 12\ncuts_abandoned 1\nuploaded 0\n',
+            'status-leased.txt': 'lease held\ncuts 0\nuploaded 0\n' + NO_MISMATCH,
+            'status-frozen.txt': 'lease unsure\ncuts 12\ncuts_abandoned 1\nuploaded 0\n' + NO_MISMATCH,
             'writes.txt': '9\n',
             'status-write-9.txt': 'cut_copied_bytes 270000000\ncut_bound_bytes 268435456\ncuts_abandoned 1\n',
             'after-thaw.tsv': '\n'.join([
@@ -110,6 +115,8 @@ class Base(unittest.TestCase):
         FakeNodeB.truth = dict(SUMS)
         FakeNodeB.broken = None
         FakeNodeB.calls = []
+        FakeNodeB.raises = None
+        FakeNodeB.ctl_stage = 'files'
 
     def tearDown(self):
         abc.nodeb_check.NodeB = self.saved
@@ -132,9 +139,12 @@ class Holds(Base):
         rc, lines = self.run_check()
         self.assertEqual(rc, 0, lines)
         for k in ('premise_first_cut', 'premise_abandoned', 'premise_seen', 'pin_published', 'pin_first_after',
-                  'pin_whole', 'pin_carried', 'pin_nodeb', 'ctl_digest'):
+                  'pin_held', 'pin_no_mismatch', 'pin_whole', 'pin_nodeb', 'ctl_digest'):
             self.assertEqual(self.verdict(lines, k), 'ok', (k, lines[k]))
+        self.assertNotIn('pin_carried', lines)
         self.assertEqual(self.verdict(lines, 'obs_bound'), 'INFO')
+        self.assertEqual(self.verdict(lines, 'obs_read_whole'), 'INFO')
+        self.assertIn('every block', lines['obs_read_whole'][1])
         self.assertIn('9 files of 32 MiB', lines['obs_bound'][1])
         self.assertIn('66 s after the thaw', lines['obs_bound'][1])
 
@@ -195,7 +205,10 @@ class Pins(Base):
             '61\t' + keys_line(upload_state=5, upload_cut=U),
             '900\t' + keys_line(upload_state=8, upload_cut=0)]) + '\n'
         rc, lines = self.run_check()
-        self.assertEqual(rc, 2)  # the cut under way was never committed: premise_seen
+        # D5 of #201's review: no commit after the thaw is the daemon's
+        # verdict, not the rig's error.
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'premise_seen'), 'INFO')
         self.assertEqual(self.verdict(lines, 'pin_published'), 'FAILED')
         self.assertNotIn('pin_nodeb', lines)
 
@@ -249,40 +262,62 @@ class Pins(Base):
         self.assertEqual(rc, 1)
         self.assertEqual(self.verdict(lines, 'pin_whole'), 'FAILED')
 
-    def test_a_first_commit_of_only_the_blocks_after_the_seed_fails(self):
+    def test_a_whole_commit_that_read_part_of_the_volume_is_only_seen(self):
+        """B3 of #201's review: a whole cut reads every block whatever its
+        maps, so the blocks are an observation and not a pin of the map."""
         self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
             f'upload_blocks={VOLUME_BLOCKS - 10}', f'upload_blocks={VOLUME_BLOCKS // 2}')
         rc, lines = self.run_check()
-        self.assertEqual(rc, 1)
-        self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
-        self.assertIn('not carried', lines['pin_carried'][1])
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(self.verdict(lines, 'obs_read_whole'), 'INFO')
+        self.assertIn('not every block', lines['obs_read_whole'][1])
 
-    def test_a_first_commit_of_more_blocks_than_the_volume_fails(self):
-        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
-            f'upload_blocks={VOLUME_BLOCKS - 10}', f'upload_blocks={VOLUME_BLOCKS}')
+    def test_a_first_commit_of_a_cut_made_after_the_thaw_fails(self):
+        """The heir of a dropped map: the uploader gives its cuts up at a
+        mismatch and commits a later cut whole (#201's review, B3)."""
+        self.c.files['status-frozen.txt'] = self.c.files['status-frozen.txt'].replace('cuts 12', f'cuts {U - 1}')
         rc, lines = self.run_check()
         self.assertEqual(rc, 1)
-        self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
+        self.assertEqual(self.verdict(lines, 'pin_held'), 'FAILED')
+        self.assertIn(f'newer than the {U - 1} cuts', lines['pin_held'][1])
 
-    def test_two_commits_in_one_read_judge_at_least_the_volume(self):
-        t = self.c.files['after-thaw.tsv'].replace('uploaded=1\tuploaded_whole=1\tupload_rule=whole',
-                                                   'uploaded=2\tuploaded_whole=1\tupload_rule=delta')
-        self.c.files['after-thaw.tsv'] = t.replace(f'upload_blocks={VOLUME_BLOCKS - 10}',
-                                                   f'upload_blocks={VOLUME_BLOCKS + 50}')
+    def test_u_as_the_newest_cut_before_the_thaw_holds(self):
+        self.c.files['status-frozen.txt'] = self.c.files['status-frozen.txt'].replace('cuts 12', f'cuts {U}')
         rc, lines = self.run_check()
         self.assertEqual(rc, 0, lines)
-        self.assertIn('at least the volume judged', lines['pin_carried'][1])
-        self.c.files['after-thaw.tsv'] = t.replace(f'upload_blocks={VOLUME_BLOCKS - 10}', 'upload_blocks=100')
-        os.unlink(os.path.join(self.c.d, 'results.tsv'))
-        rc, lines = self.run_check()
-        self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
 
-    def test_a_read_without_the_block_counts_fails(self):
-        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
-            f'upload_blocks={VOLUME_BLOCKS - 10}', 'upload_blocks=')
+    def test_a_mismatch_before_the_first_commit_fails(self):
+        orig = self.c.files['after-thaw.tsv']
+        for k in ('upload_mismatches', 'upload_abandoned_at_mismatch'):
+            with self.subTest(key=k):
+                rows = orig.split('\n')
+                rows[1] = rows[1].replace(f'{k}=0', f'{k}=1')
+                self.c.files['after-thaw.tsv'] = '\n'.join(rows)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, 1)
+                self.assertEqual(self.verdict(lines, 'pin_no_mismatch'), 'FAILED')
+                self.assertIn(f'{k} 1 in the read 61 s', lines['pin_no_mismatch'][1])
+                os.unlink(os.path.join(self.c.d, 'results.tsv'))
+
+    def test_a_mismatch_with_the_store_frozen_fails(self):
+        self.c.files['status-frozen.txt'] = self.c.files['status-frozen.txt'].replace(
+            'upload_mismatches 0', 'upload_mismatches 2')
         rc, lines = self.run_check()
         self.assertEqual(rc, 1)
-        self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
+        self.assertIn('status-frozen.txt', lines['pin_no_mismatch'][1])
+
+    def test_a_mismatch_after_the_first_commit_is_not_judged(self):
+        self.c.files['after-thaw.tsv'] += '70\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1,
+                                                              upload_rule='whole', upload_mismatches=1,
+                                                              publish_last=T, publish_last_cut=U) + '\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 0, lines)
+
+    def test_a_status_without_the_mismatch_counts_is_the_rigs_error(self):
+        self.c.files['status-leased.txt'] = 'lease held\ncuts 0\nuploaded 0\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.verdict(lines, 'rig_error'), 'ERROR')
 
     def test_no_dev_bytes_is_a_usage_error(self):
         with self.assertRaises(SystemExit):
@@ -319,6 +354,56 @@ class Pins(Base):
         self.assertIn('missed', lines['ctl_digest'][1])
 
 
+class Precedence(Base):
+    def test_a_control_caught_at_another_stage_fails(self):
+        """A plant of #201's review: ctl_digest counted as caught anywhere."""
+        FakeNodeB.ctl_stage = 'import'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'pin_nodeb'), 'ok')
+        self.assertEqual(self.verdict(lines, 'ctl_digest'), 'FAILED')
+        self.assertIn('caught at import', lines['ctl_digest'][1])
+
+    def test_a_verdict_beside_the_rigs_error_is_a_verdict(self):
+        """B4 and D5 of #201's review: a FAILED line is exit 1 even when the
+        rig fails later (node B's tool here)."""
+        self.c.files['snaprow.txt'] = self.c.files['snaprow.txt'].replace(f'st\t{U}\t', f'st\t{U + 1}\t')
+        FakeNodeB.raises = 'skyzfs-nodeb refs: did not return in 600 s'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'pin_first_after'), 'FAILED')
+        self.assertEqual(self.verdict(lines, 'rig_error'), 'ERROR')
+
+    def test_the_rigs_error_alone_is_2(self):
+        FakeNodeB.raises = 'skyzfs-nodeb refs: did not return in 600 s'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+
+    def test_a_premise_that_fails_makes_the_verdicts_rest_on_nothing(self):
+        self.c.files['status-leased.txt'] = self.c.files['status-leased.txt'].replace('cuts 0', 'cuts 3')
+        self.c.files['snaprow.txt'] = self.c.files['snaprow.txt'].replace(f'st\t{U}\t', f'st\t{U + 1}\t')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.verdict(lines, 'pin_first_after'), 'FAILED')
+
+    def test_a_course_verdict_beside_a_failed_premise_is_a_verdict(self):
+        self.c.files['status-leased.txt'] = self.c.files['status-leased.txt'].replace('cuts 0', 'cuts 3')
+        self.c.files['verdicts.tsv'] = 'publish_exit\tthe agent\'s publish ended 4\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'premise_first_cut'), 'ERROR')
+
+    def test_u_from_the_frozen_status_when_the_first_read_counts_the_commit(self):
+        """Gemini on #201: the cut under way named before the thaw."""
+        self.c.files['after-thaw.tsv'] = '0\t' + keys_line(
+            upload_state=3, uploaded=1, uploaded_whole=1, upload_rule='whole', publish_last=T,
+            upload_blocks=VOLUME_BLOCKS) + '\n'
+        self.c.files['status-frozen.txt'] += f'upload_cut {U}\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 0, lines)
+        self.assertIn(f'cut {U} under way', lines['premise_seen'][1])
+
+
 class Rig(Base):
     def test_no_name_is_the_rigs_error(self):
         self.c.files['name.txt'] = None
@@ -335,6 +420,261 @@ class Rig(Base):
         self.c.files['verdicts.tsv'] = 'Not A Pin\n'
         rc, lines = self.run_check()
         self.assertEqual(rc, 2)
+
+
+PID = '4242'
+DDEV = 64 * 4096                    # the delta course's volume, 64 blocks
+K0, U_D = 1, 3                      # the base and the first commit; cut 2 is abandoned
+ONLY_C1 = {10, 11, 26, 27, 28, 29}  # cut 2's blocks no later write changes
+UPTO_U = {10, 11, 40} | set(range(20, 30))
+
+
+def wr(ns, tag, first, n):
+    """A write of N blocks from FIRST: its recv and applied lines."""
+    return (f'{ns}\t{PID}\trecv\t{tag}\twrite\t{first * 8}\t{n * 8}\t-\n'
+            f'{ns + 1}\t{PID}\tapplied\t{tag}\twrite\t-\t-\t-\n')
+
+
+def cut(ns, number, group):
+    return (f'{ns}\t{PID}\trecv\t1\tflush\t0\t0\t-\n{ns + 1}\t{PID}\tbarrier\t1\tflush\t-\t-\t-\n'
+            f'{ns + 2}\t{PID}\tcut\t1\tflush\titself\t{number}\t{group}\n')
+
+
+def delta_log(c1_split=False):
+    """The base (blocks 0-3, cut 1); after the freeze the kept files
+    (10-11) and A (20-29), cut 2 (or, c1_split, A after cut 2 in cut 2b);
+    after the read that follows, A's blocks 20-25 again and block 40,
+    cut 3 (U)."""
+    text = f'1\t{PID}\tstart\t0\t-\t-\t-\t64\n' + wr(2, 2, 0, 4) + cut(4, K0, 10)
+    if c1_split:
+        text += wr(120, 3, 10, 2) + cut(122, 2, 11) + wr(130, 4, 20, 10) + cut(132, 9, 12)
+    else:
+        text += wr(120, 3, 10, 2) + wr(122, 4, 20, 10) + cut(124, 2, 11)
+    return text + wr(210, 5, 20, 6) + wr(212, 6, 40, 1) + cut(214, U_D, TXG + 5)
+
+
+class DeltaNodeB(FakeNodeB):
+    """FakeNodeB with get (snap/T's image: blocks UPTO_U hold b'U', the
+    rest zeros) and the stand-in's put, which records the blocks the
+    image it is given holds other than snap/T's."""
+    put_diff = None
+    caught = True
+
+    def tool_run(self, args, timeout=600):
+        out = args[args.index('--out') + 1]
+        with open(out, 'wb') as f:
+            for b in range(DDEV // 4096):
+                f.write((b'U' if b in UPTO_U else b'\0') * 4096)
+        return 0, 'got'
+
+    def put(self, volume, image, snapshot, holes=()):
+        with open(image, 'rb') as f:
+            data = f.read()
+        DeltaNodeB.put_diff = {b for b in range(DDEV // 4096)
+                               if data[b * 4096:(b + 1) * 4096] != (b'U' if b in UPTO_U else b'\0') * 4096}
+        return 'put'
+
+    def verify(self, volume, ref, snap, want, damaged, userland_first=False):
+        if volume.endswith('-handover'):
+            FakeNodeB.calls.append((volume, ref, snap, damaged, userland_first))
+            s = nodeb_check.Seen()
+            for st in nodeb_check.STAGES:
+                if st == 'copies' and DeltaNodeB.caught:
+                    s.put(st, False, 'checksum errors')
+                    return s
+                s.put(st, True, 'fine')
+            return s
+        return super().verify(volume, ref, snap, want, damaged, userland_first)
+
+
+class DeltaCourse(Course):
+    def __init__(self, d):
+        super().__init__(d)
+        self.image = os.path.join(d, 'base.img')
+        with open(self.image, 'wb') as f:
+            f.write(b'\0' * DDEV)
+        st = 'lease held\nupload_state idle\ncuts_held 0\nuploaded 1\nuploaded_whole 1\nupload_blocks 64\n' \
+             'upload_zero_blocks 0\ncuts_abandoned 0\n' + NO_MISMATCH
+        row = f'head\t{"e" * 32}\t1\nrow\tcommitted\t{K0}\t10\nrow_commit\t{"f" * 64}\nlease\th\t1\t5\n'
+
+        def kl(**kw):
+            kw.setdefault('uploaded', 1)
+            kw.setdefault('uploaded_whole', 1)
+            kw.setdefault('upload_blocks', 64)
+            return keys_line(**kw)
+        self.files.update({
+            'status-base.txt': st,
+            'row-base.txt': row,
+            'row-base2.txt': row,
+            'base-image.txt': self.image + '\n',
+            'fill.txt': '1000000 10 0\n',
+            'status-frozen.txt': f'lease unsure\ncuts {U_D}\ncuts_abandoned 1\nuploaded 1\nuploaded_whole 1\n'
+                                 + NO_MISMATCH,
+            'after-thaw.tsv': '\n'.join([
+                '0\t' + kl(upload_state=8),
+                '61\t' + kl(upload_state=5, upload_cut=U_D),
+                '66\t' + kl(upload_state=3, uploaded=2, upload_rule='delta', upload_blocks=64 + len(UPTO_U),
+                            publish_last=T, publish_last_cut=U_D),
+            ]) + '\n',
+            'snaprow.txt': f'ref\t{COMMIT}\t1\nsnaprow\tst\t{U_D}\t{TXG + 5}\t{COMMIT}\t{T}\t100\t{"d" * 64}\n'
+                           f'manifest\t100\t{"d" * 64}\tmatches\n',
+            '../requests.tsv': delta_log(),
+            '../marks.tsv': '100\tboundd-base\n110\tfreeze-b\n200\tboundd-held\n',
+        })
+
+
+class Delta(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.c = DeltaCourse(self.tmp.name)
+        self.saved = nodeb_check.NodeB
+        abc.nodeb_check.NodeB = DeltaNodeB
+        FakeNodeB.truth = dict(SUMS)
+        FakeNodeB.broken = None
+        FakeNodeB.calls = []
+        FakeNodeB.raises = None
+        FakeNodeB.ctl_stage = 'files'
+        DeltaNodeB.put_diff = None
+        DeltaNodeB.caught = True
+
+    def tearDown(self):
+        abc.nodeb_check.NodeB = self.saved
+        self.tmp.cleanup()
+
+    def run_check(self):
+        self.c.write()
+        if os.path.exists(os.path.join(self.c.d, 'results.tsv')):
+            os.unlink(os.path.join(self.c.d, 'results.tsv'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = abc.main(['aboundd', self.c.d, str(DDEV)])
+        with open(os.path.join(self.c.d, 'results.tsv')) as f:
+            lines = {ln.split('\t')[0]: ln.split('\t')[1:] for ln in f.read().splitlines()}
+        return rc, lines
+
+    def test_a_course_that_holds_passes_every_line(self):
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 0, lines)
+        for k in ('premise_base', 'premise_one_group', 'premise_abandoned', 'premise_seen', 'pin_published',
+                  'pin_first_after', 'pin_held', 'pin_no_mismatch', 'pin_delta', 'pin_carried', 'pin_nodeb',
+                  'ctl_digest', 'ctl_handover'):
+            self.assertEqual(lines[k][0], 'ok', (k, lines[k]))
+        self.assertIn(f'{len(UPTO_U)} changed from cut {K0} to cut {U_D}, {len(ONLY_C1)} of them only',
+                      lines['pin_carried'][1])
+        self.assertIn('in 6 that differ', lines['obs_handover'][1])
+
+    def test_the_control_puts_back_only_the_blocks_only_the_abandoned_map_names(self):
+        self.run_check()
+        self.assertEqual(DeltaNodeB.put_diff, ONLY_C1)
+        self.assertIn(('cut-aboundd-handover', f'snap/{T}', T, True, True), FakeNodeB.calls)
+        self.assertFalse(os.path.exists(os.path.join(self.c.d, 'aboundd-handover.img')))
+
+    def test_a_missed_handover_control_fails(self):
+        DeltaNodeB.caught = False
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['ctl_handover'][0], 'FAILED')
+
+    def test_a_control_with_nothing_to_damage_is_not_built(self):
+        with open(self.c.image, 'wb') as f:
+            for b in range(DDEV // 4096):
+                f.write((b'U' if b in UPTO_U else b'\0') * 4096)
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['ctl_handover'][0], 'ERROR')
+
+    def test_fewer_blocks_put_than_the_log_changes_fails(self):
+        """The heir without the abandoned map: a delta of the later blocks only."""
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
+            f'upload_blocks={64 + len(UPTO_U)}', f'upload_blocks={64 + len(UPTO_U) - len(ONLY_C1)}')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_carried'][0], 'FAILED')
+
+    def test_a_whole_commit_after_the_base_fails(self):
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
+            'uploaded=2\tuploaded_whole=1\tupload_rule=delta', 'uploaded=2\tuploaded_whole=2\tupload_rule=whole')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_delta'][0], 'FAILED')
+
+    def test_the_abandoned_cut_committed_fails(self):
+        self.c.files['snaprow.txt'] = self.c.files['snaprow.txt'].replace(f'st\t{U_D}\t', 'st\t2\t')
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(f'upload_cut={U_D}', 'upload_cut=2')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertIn('not after 2, the cut abandoned', lines['pin_first_after'][1])
+
+    def test_a_split_a_is_the_rigs_error(self):
+        self.c.files['../requests.tsv'] = delta_log(c1_split=True)
+        self.c.files['fill.txt'] = '1000000 10 1\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['premise_one_group'][0], 'ERROR')
+        self.assertIn('more than one group', lines['premise_one_group'][1])
+
+    def test_a_base_not_the_last_cut_before_the_freeze_is_the_rigs_error(self):
+        row = self.c.files['row-base.txt'].replace(f'committed\t{K0}\t', 'committed\t0\t')
+        self.c.files['row-base.txt'] = self.c.files['row-base2.txt'] = row
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['premise_base'][0], 'ERROR')
+
+    def test_a_row_that_moved_during_the_get_is_the_rigs_error(self):
+        self.c.files['row-base2.txt'] = self.c.files['row-base.txt'].replace('\t10\n', '\t11\n')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertIn('moved during', lines['premise_base'][1])
+
+    def test_an_uploader_busy_at_the_base_is_the_rigs_error(self):
+        self.c.files['status-base.txt'] = self.c.files['status-base.txt'].replace('cuts_held 0', 'cuts_held 1')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['premise_base'][0], 'ERROR')
+
+    def test_a_short_base_image_is_the_rigs_error(self):
+        with open(self.c.image, 'wb') as f:
+            f.write(b'\0' * 4096)
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['premise_base'][0], 'ERROR')
+
+    def test_no_abandonment_after_the_base_is_the_rigs_error(self):
+        st = self.c.files['status-base.txt']
+        self.c.files['status-base.txt'] = st.replace('cuts_abandoned 0', 'cuts_abandoned 1')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['premise_abandoned'][0], 'ERROR')
+
+    def test_a_mismatch_fails(self):
+        self.c.files['status-frozen.txt'] = self.c.files['status-frozen.txt'].replace(
+            'upload_abandoned_at_mismatch 0', 'upload_abandoned_at_mismatch 1')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_no_mismatch'][0], 'FAILED')
+
+    def test_no_commit_after_the_thaw_fails_without_the_control(self):
+        self.c.files['after-thaw.tsv'] = '0\t' + keys_line(upload_state=8, uploaded=1, uploaded_whole=1) + '\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(lines['pin_published'][0], 'FAILED')
+        self.assertNotIn('ctl_handover', lines)
+
+    def test_two_instances_in_the_log_are_the_rigs_error(self):
+        self.c.files['../requests.tsv'] = delta_log() + '300\t999\tstart\t0\t-\t-\t-\t64\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['rig_error'][0], 'ERROR')
+
+    def test_changed_counts_write_zeroes_and_not_discards(self):
+        text = (f'1\t{PID}\tstart\t0\t-\t-\t-\t64\n' + cut(2, 1, 5)
+                + f'10\t{PID}\trecv\t7\twrite_zeroes\t8\t16\t-\n11\t{PID}\tcommit\t7\twrite_zeroes\t8\t16\t0\n'
+                + f'12\t{PID}\trecv\t8\tdiscard\t80\t8\t-\n' + cut(13, 2, 6))
+        with open(os.path.join(self.c.d, 'requests.tsv'), 'w') as f:
+            f.write(text)
+        with open(os.path.join(self.c.d, 'marks.tsv'), 'w') as f:
+            f.write('')
+        records, cuts, _at = abc.read_log(self.c.d)
+        self.assertEqual(abc.changed(records, cuts[1]['prefix'], cuts[2]['prefix']), {1, 2})
 
 
 class Parts(unittest.TestCase):
@@ -362,8 +702,9 @@ class Parts(unittest.TestCase):
 
     def test_the_agent_check_hands_abound_on(self):
         import agent_check
-        self.assertIn('abound', agent_check.agent_bound_check.COURSES)
-        self.assertNotIn('abound', agent_check.COURSES)
+        for c in ('abound', 'aboundd'):
+            self.assertIn(c, agent_check.agent_bound_check.COURSES)
+            self.assertNotIn(c, agent_check.COURSES)
 
 
 if __name__ == '__main__':
