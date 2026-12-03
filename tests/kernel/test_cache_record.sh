@@ -38,7 +38,7 @@ run_kill() { # point scen up1 up2 -> files in $T/k
         rig_error() { echo "$*" >> "$T/k/rig-error.txt"; exit 2; }
         cache_writer() { echo writer >> "$T/k/steps"; }
         cache_writer_end() { echo writer-end >> "$T/k/steps"; }
-        cache_volume() { echo "volume $1" >> "$T/k/steps"; }
+        cache_volume() { echo "volume $*" >> "$T/k/steps"; }
         cache_log() { echo "log $1" >> "$T/k/steps"; }
         nbrow() { : > "$RDIR/$1"; echo "row $1" >> "$T/k/steps"; }
         drain() { : > "$RDIR/$1"; echo "drain $1 $2 $3" >> "$T/k/steps"; }
@@ -55,6 +55,8 @@ run_kill() { # point scen up1 up2 -> files in $T/k
             SERVE_LOG=$T/k/serve-$k.log; : > "$SERVE_LOG"
             if [ "$k" = 2 ] && [ "${#SERVE_ARGS[@]}" -gt 0 ] && [ "$SCEN" = fires ]; then
                 bash -c 'sleep 0.5; kill -9 $$' &
+            elif [ "$k" = 2 ] && [ "$SCEN" = exits3 ]; then
+                bash -c 'sleep 0.5; exit 3' &
             else
                 command sleep 1000 &
             fi
@@ -81,7 +83,10 @@ is "a hook that fires: 137 by the hook" "$(cat "$T/k/c/kill.tsv")" "swap:1	137	h
 is "a hook that fires: no verdict" "$(pins)" ""
 is "a hook that fires: serve 1 uploads, its writer ends and it drains before its stop; serve 2's base read before its writer; the row and log after the kill, before serve 3" \
     "$(tr '\n' ' ' < "$T/k/steps")" \
-    "serve 1 writer status up-1.txt writer-end drain kill-pre-drain.txt idle 1 stop 1 serve 2 volume 2 writer row kill-row.txt log kill-log.txt serve 3 writer-end "
+    "serve 1 writer status up-1.txt writer-end drain kill-pre-drain.txt idle 1 stop 1 serve 2 volume 2 soft writer row kill-row.txt log kill-log.txt serve 3 writer-end "
+
+run_kill advance:1 exits3 1 1
+is "serve 2 that ends by itself with 3: kill.tsv has its status, not 137" "$(cat "$T/k/c/kill.tsv")" "advance:1	3	hook"
 
 run_kill pending:1 never 1 1
 is "a hook that never fires: the course goes on" "$(cat "$T/k/rc")" 0
@@ -115,6 +120,86 @@ is "serve 1 uploads nothing: a verdict, and the course goes on to its point" \
     echo "not reached"
 ) > "$T/vol.out" 2>&1
 is "cache_volume: soft goes on after a failed read, plain is the rig's error" "$(tr '\n' ' ' < "$T/vol.out")" "soft goes on rig_error "
+
+# cache_log: node B's log exit 0 and 4 are kept with their code; any
+# other is the rig's error.
+for want_rc in 0 4 5; do
+    (
+        RECS=""; UPLOAD=1
+        . "$SCRIPT"
+        CDIR=$T
+        nodeb() { echo "log line"; echo "err line" >&2; return "$want_rc"; }
+        rig_error() { echo "rig_error: $*"; exit 2; }
+        cache_log lg.txt
+        echo "rc $(cat "$T/lg.txt.rc") $(cat "$T/lg.txt")"
+    ) > "$T/lg.out" 2>&1
+    printf '%s|' "$(tr '\n' ' ' < "$T/lg.out")"
+done > "$T/lg.all"
+is "cache_log: 0 and 4 kept with their code, 5 the rig's error with node B's words" \
+    "$(cat "$T/lg.all")" "rc 0 log line |rc 4 log line |rig_error: node B's log failed (5): err line |"
+
+# cnodesc against fakes: node B's commit is taken again while the row
+# moves, the row is then put guarded by the row the commit read, and the
+# status is read until no_descent.
+run_nodesc() { # moves-failing setrow-rc status-reads-before-no_descent
+    rm -rf "${T:?}/n"; mkdir -p "$T/n"
+    (
+        set -euo pipefail
+        RECS=""; CACHE_NAMED=""; UPLOAD=1
+        . "$SCRIPT"
+        eval "$(sed -n '/^rowcut() {/p; /^skey() {/p' "$CUT")"
+        RDIR=$T/n; NAME=cnodesc; POOL=p
+        FAILS=$1; SETRC=$2; ND=$3; reads=0; rows=0
+        log() { :; }
+        rig_error() { echo "rig_error: $*" >> "$T/n/steps"; exit 2; }
+        step() { echo "$*" >> "$T/n/steps"; }
+        cache_seed() { step seed; }
+        cache_begin() { step begin; }
+        cache_writer() { step writer; }
+        cache_writer_end() { step writer-end; }
+        cache_uploaded() { step "uploaded $1"; }
+        cache_verdict() { step "verdict $1"; }
+        z() { step "z $2 $3"; }
+        drain() { : > "$RDIR/$1"; step "drain $1"; }
+        nbrow() { rows=$((rows + 1)); printf 'row\taaaa\t%s\t7\n' "$rows" > "$RDIR/$1"; step "row $1 $rows"; }
+        guarded() {
+            local f=$1 row=$2; shift 2
+            step "guarded $row $*"; : > "$RDIR/$f"
+            if [ "$1" = move-head ]; then
+                [ "$FAILS" -gt 0 ] || return 0
+                FAILS=$((FAILS - 1)); return 6
+            fi
+            return "$SETRC"
+        }
+        ustatus() {
+            reads=$((reads + 1)); step "status $reads"
+            if [ "$reads" -gt "$ND" ]; then echo "upload_state no_descent" > "$RDIR/$1"; else echo "upload_state uploading" > "$RDIR/$1"; fi
+        }
+        cache_log() { : > "$CDIR/$1"; step "log $1"; }
+        export_pool() { step export; }
+        sleep() { :; }
+        rec_cnodesc
+    ) > "$T/n/out" 2>&1
+    echo $? > "$T/n/rc"
+}
+run_nodesc 2 0 3
+is "cnodesc: node B's commit taken again while the row moves, each time on the row just read" \
+    "$(grep -E '^(row nodesc|guarded)' "$T/n/steps" | grep -v set-row | tr '\n' ' ')" \
+    "row nodesc-row.txt 1 guarded aaaa:1:7 move-head --at 0 --group 1007 row nodesc-row.txt 2 guarded aaaa:2:7 move-head --at 0 --group 1007 row nodesc-row.txt 3 guarded aaaa:3:7 move-head --at 0 --group 1007 "
+is "cnodesc: the row put once, guarded by the row the commit read, a foreign state, the commit's group" \
+    "$(grep set-row "$T/n/steps")" "guarded aaaa:3:7 set-row --row 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:1:1007"
+is "cnodesc: the status read until no_descent (4 reads), then once more after 20 s" \
+    "$(grep -c '^status' "$T/n/steps")|$(cat "$T/n/rc")" "5|0"
+is "cnodesc: the commit's, the row's and the put's files kept in c/" \
+    "$(for f in moved.txt nodesc-row.txt rowset.txt nodesc-status.txt row-after.txt nodesc-before.txt; do
+        [ -e "$T/n/c/$f" ] && printf '%s ' "$f" || printf 'no-%s ' "$f"; done)" \
+    "moved.txt nodesc-row.txt rowset.txt nodesc-status.txt row-after.txt nodesc-before.txt "
+run_nodesc 0 6 0
+is "cnodesc: a row that moved before its put is the rig's error, and nothing after it runs" \
+    "$(cat "$T/n/rc")|$(grep -c '^rig_error: the row moved between' "$T/n/steps")|$(grep -c '^status' "$T/n/steps")" "2|1|0"
+run_nodesc 5 0 0
+is "cnodesc: five moves in a row is the rig's error" \
+    "$(cat "$T/n/rc")|$(grep -c '^rig_error: node B.s commit found the row moved five times' "$T/n/steps")" "2|1"
 
 # The points.
 (

@@ -17,7 +17,9 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
 - create_base: the cache volume's base, as serve 1's `skyzfsd volume`
   says it, is the seed's head, and rig-base names it too.
 - killed_at_point (not cnodesc): serve 2 ended with SIGKILL (137), by
-  its hook at the course's point, or by the rig's kill -9 in ckill.
+  its hook at the course's point, or by the rig's kill -9 in ckill; at
+  a hook, serve 2's log has the hook's own line for the point, and at
+  advance:1 the commit it names is the head at the kill.
 - head_at_kill: node B's head right after the kill, against serve 2's
   base B2 (its `skyzfsd volume`). put:1 and pending:1: head is B2, as
   no commit of serve 2's had landed. swap:1 and advance:1: head is a
@@ -32,8 +34,30 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   found the cut committed and did not upload it again.
 - base_is_head: serve 4, started after the end, says as its base the
   commit head names: the base advanced with the last commit and was
-  synced.
+  written. Serve 4 follows a SIGTERM stop and the kills keep the page
+  cache, so no course here shows that the advance was synced: #207's
+  power-cut tests show that.
 - bases_advanced: serve 3's status counts at least one advance.
+- start_found (the review of #211, B1): what serve 3 found at its start,
+  from its status at the end (upload_bases_advanced A, uploaded U,
+  upload_found_committed F). put:1 and pending:1: A = U, F = 0 (the cut
+  is uploaded again). swap:1: A = U + 1, F = 1 (the pending record
+  names the commit, and the start's check advances the base).
+  advance:1: A = U, F = 1 (the advanced base was written: the start
+  opens on it). ckill: INFO. A daemon that answered the advance without
+  writing it reads as swap:1 at advance:1.
+- zero_blocks: serve 1 at rest and serve 3 at the end uploaded no block
+  as a hole's zeros (upload_zero_blocks 0): a cache volume's absent
+  blocks are holes of its image, and a cut that counted them would send
+  zeros over the base without moving upload_blocks.
+- delta_bound_serve1: serve 1's first cut is whole, of a volume created
+  with every block absent, so it holds serve 1's writes only: serve 1's
+  upload_blocks is at most the blocks its instance (instances.tsv's
+  first line) applied as writes. INFO where serve 1 uploaded no whole
+  cut.
+- handover: serve 1 came to rest before its stop (kill-pre-drain.txt:
+  idle, no cut held, within the drain's 300 s): the premise of the
+  kill's expectations. ERROR (the rig's) otherwise.
 - delta_only: serve 3 uploaded at least one cut; with no whole one
   among them, its last rule is delta. A whole cut is allowed: on a
   cache volume the first cut of a cut state begun anew (a start with
@@ -44,8 +68,12 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
 - delta_bound: no absent block was uploaded. serve 3's upload_blocks is
   at most the 4 KiB blocks the cache volume's instances applied as
   writes (the request log, counted with repeats), plus, for each whole
-  cut, the distinct blocks they read or wrote (the most a cut of the
-  present blocks can hold). Where serve 3 counted a mismatch, INFO.
+  cut, the distinct blocks they read or wrote. That term is a rough
+  one: a read that misses fills its whole read-ahead window, which it
+  does not count; no course has made serve 3 cut whole yet. Each of the
+  instances' writes counts, while only serve 3's uploads are judged, so
+  the line catches a gross leak (every block, every absent one), not a
+  few thousand blocks. Where serve 3 counted a mismatch, INFO.
 - at_rest: serve 3 at the end: upload_state idle, no cut held,
   upload_checked not no_descent, upload_eviction allowed.
 - nodeb_head: node B imports head read-only and finds the snapshot cend
@@ -53,7 +81,9 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
 - ctl_whole_base: node B on rig-base, the seed's head, must not find
   cend's files: CAUGHT, else FAILED (the check would pass a base read as
   head).
-- cnodesc: nodesc_moved (node B's commit onto C's head landed),
+- cnodesc: nodesc_moved (node B's commit onto C's head landed, and
+  node B's row then names it: the withdrawn walk from the row's commit
+  would descend, exact descent must not; ERROR where either did not),
   nodesc_state (the status says upload_state no_descent and
   upload_eviction stopped), nodesc_no_commit (head 20 s later is still
   node B's commit: C committed nothing onto a head that does not
@@ -194,11 +224,13 @@ def read_verdicts(text):
     return [(p[0], p[1] if len(p) > 1 else '') for p in (ln.split('\t', 1) for ln in text.splitlines()) if p[0]]
 
 
-def _committed(text):
-    """The request log -> (op, first block, last block) of each request
-    the cache volume's instances answered (its `commit` line, which
-    names the request's sectors; an `applied` line names none, only its
-    recv's tag)."""
+def _committed(text, dev_bytes):
+    """The request log -> (op, first block, last block, pid) of each
+    request the cache volume's instances answered (its `commit` line,
+    which names the request's sectors; an `applied` line names none, only
+    its recv's tag). A range that leaves the volume is the rig's error:
+    a line torn by a kill and joined to the next instance's start reads
+    as one (the review of #211, D2)."""
     out = []
     for k, ln in enumerate(text.splitlines()):
         f = ln.split('\t')
@@ -208,27 +240,42 @@ def _committed(text):
             raise RigError(f'request log line {k + 1}: a {f[4]} commit whose sector and count are not numbers: '
                            f'{ln[:120]!r}')
         lo, cnt = int(f[5]) * SECTOR, int(f[6]) * SECTOR
+        if lo + cnt > dev_bytes:
+            raise RigError(f'request log line {k + 1}: a {f[4]} commit of {cnt} bytes at {lo}, past the volume\'s '
+                           f'{dev_bytes} (a line torn by a kill?): {ln[:120]!r}')
         if cnt:
-            out.append((f[4], lo // BLOCK, (lo + cnt - 1) // BLOCK))
+            out.append((f[4], lo // BLOCK, (lo + cnt - 1) // BLOCK, f[1]))
     return out
 
 
-def applied_write_blocks(text):
+def applied_write_blocks(text, dev_bytes, pid=None):
     """The request log -> the 4 KiB blocks of the writes, write-zeroes
-    and discards its instances answered, counted with repeats: the bound
-    on what delta cuts of those writes can hold."""
-    return sum(hi - lo + 1 for op, lo, hi in _committed(text) if op in ('write', 'write_zeroes', 'discard'))
+    and discards its instances answered (only PID's, where given),
+    counted with repeats: the bound on what delta cuts of those writes
+    can hold."""
+    return sum(hi - lo + 1 for op, lo, hi, p in _committed(text, dev_bytes)
+               if op in ('write', 'write_zeroes', 'discard') and pid in (None, p))
 
 
-def touched_blocks(text):
+def touched_blocks(text, dev_bytes):
     """The request log -> the distinct 4 KiB blocks its instances
-    answered a read or a write of: every block that can be present on
-    the cache volume, so the most one cut of its present blocks can
-    hold."""
+    answered a read or a write of. Not every block that can be present:
+    a read that misses fills its whole read-ahead window, which the log
+    does not name."""
     seen = set()
-    for _op, lo, hi in _committed(text):
+    for _op, lo, hi, _pid in _committed(text, dev_bytes):
         seen.update(range(lo, hi + 1))
     return len(seen)
+
+
+def first_instance(text):
+    """instances.tsv -> the pid of its first line (serve 1)."""
+    for ln in text.splitlines():
+        f = ln.split('\t')
+        if f[0].isdigit():
+            return f[0]
+        raise RigError(f'instances.tsv: a first line with no pid: {ln!r}')
+    raise RigError('instances.tsv is empty')
 
 
 def num(st, key):
@@ -258,12 +305,27 @@ def judge_course(f):
         raise RigError(f'kill.tsv names {point}, the course {f["point"]}')
     want_how = 'rig' if point == 'kill' else 'hook'
     ok = rc == '137' and how == want_how
-    out.append(('killed_at_point', 'ok' if ok else 'FAILED',
-                f'serve 2 ended {rc} ({how}) at {point}' + ('' if ok else f'; wanted 137 ({want_how})')))
-    b2 = f['vol2']
+    said = ''
     kh = f['kill_head']
+    if ok and point in HOOK_LINES:
+        # The hook's own line (S1 of #211's review): a SIGKILL from
+        # elsewhere, or a hook at another point, does not say it.
+        m = HOOK_LINES[point].search(f.get('serve2_log', ''))
+        if not m:
+            ok, said = False, f'; serve 2\'s log has no line of the hook at {point}'
+        elif point == 'advance:1' and not (kh or '').startswith(m.group(1)):
+            ok, said = False, f'; the hook\'s advance names {short(m.group(1))}, head at the kill {short(kh)}'
+        else:
+            said = f'; its log: {flat(m.group(0))[:90]}'
+    out.append(('killed_at_point', 'ok' if ok else 'FAILED',
+                f'serve 2 ended {rc} ({how}) at {point}' + ('' if rc == '137' and how == want_how
+                                                             else f'; wanted 137 ({want_how})') + said))
+    b2 = f['vol2']
     by = {c['commit']: c for c in f['kill_log']}
-    if point in BEFORE_COMMIT:
+    if f.get('vol2_said') is not None:
+        out.append(('head_at_kill', 'ERROR', f'serve 2 said no base, so the head at the kill has nothing to be held '
+                                             f'against: {f["vol2_said"]}'))
+    elif point in BEFORE_COMMIT:
         ok = kh == b2
         out.append(('head_at_kill', 'ok' if ok else 'FAILED',
                     f'head {short(kh)} at the kill, serve 2\'s base {short(b2)}'
@@ -285,6 +347,9 @@ def judge_course(f):
     adv = num(st, 'upload_bases_advanced')
     out.append(('bases_advanced', 'ok' if adv and adv >= 1 else 'FAILED',
                 f'serve 3 advanced the base {st.get("upload_bases_advanced", "(not said)")} times'))
+    out.append(judge_start_found(point, st))
+    out.append(judge_zero_blocks(f.get('pre_drain', {}), st))
+    out.append(judge_serve1(f))
     up, whole, rule = num(st, 'uploaded'), num(st, 'uploaded_whole'), st.get('upload_rule')
     ok = bool(up) and whole is not None and (whole > 0 or rule == 'delta')
     out.append(('delta_only', 'ok' if ok else 'FAILED',
@@ -315,6 +380,68 @@ def judge_course(f):
                 '; '.join(bad) if bad else 'idle, nothing held, eviction allowed, upload_checked '
                 f'{st.get("upload_checked")}'))
     return out
+
+
+# The hook's line in serve 2's log at each point it fires (kill.rs); at
+# the advance it names the commit, which must be the head at the kill.
+HOOK_LINES = {'put:1': re.compile(r'after segment PUT 1 landed'),
+              'pending:1': re.compile(r'after pending record 1 \(cut '),
+              'swap:1': re.compile(r'after the swap of commit 1 \(group'),
+              'advance:1': re.compile(r'after base advance 1 \(to ([0-9a-f]{12,64})\) was synced')}
+# What serve 3 finds at its start, by point: upload_bases_advanced less
+# uploaded, and upload_found_committed (B1 of #211's review).
+START_FOUND = {'put:1': (0, 0), 'pending:1': (0, 0), 'swap:1': (1, 1), 'advance:1': (0, 1)}
+
+
+def judge_start_found(point, st):
+    adv, up, found = num(st, 'upload_bases_advanced'), num(st, 'uploaded'), num(st, 'upload_found_committed')
+    seen = f'bases_advanced {adv}, uploaded {up}, found_committed {found}'
+    if point not in START_FOUND:
+        return 'start_found', 'INFO', seen
+    if None in (adv, up, found):
+        return 'start_found', 'FAILED', f'serve 3\'s status does not say: {seen}'
+    want = START_FOUND[point]
+    ok = (adv - up, found) == want
+    return ('start_found', 'ok' if ok else 'FAILED',
+            f'{seen}: advanced less uploaded {adv - up}, found {found}'
+            + ('' if ok else f'; at {point} the start must find {want[0]} and {want[1]}'
+               + (' (the advance was not written: the start recovered through the pending record)'
+                  if point == 'advance:1' and (adv - up, found) == (1, 1) else '')))
+
+
+def judge_zero_blocks(pre, st):
+    """upload_zero_blocks of serve 1 at rest and serve 3 at the end: 0."""
+    got = {'serve 1': pre.get('upload_zero_blocks'), 'serve 3': st.get('upload_zero_blocks')}
+    bad = [f'{k} {v}' for k, v in got.items() if v not in (None, '0')]
+    if bad:
+        return 'zero_blocks', 'FAILED', f'{"; ".join(bad)} blocks uploaded as a hole\'s zeros: absent blocks went up'
+    if None in got.values():
+        return 'zero_blocks', 'INFO', f'not said by {[k for k, v in got.items() if v is None]} (a daemon from ' \
+            'before upload_zero_blocks)'
+    return 'zero_blocks', 'ok', 'serve 1 and serve 3 uploaded no block as a hole\'s zeros'
+
+
+def judge_serve1(f):
+    """delta_bound_serve1: serve 1's whole cut holds serve 1's writes only."""
+    pre = f.get('pre_drain', {})
+    blocks, whole = num(pre, 'upload_blocks'), num(pre, 'uploaded_whole')
+    if blocks is None or whole is None:
+        return 'delta_bound_serve1', 'ERROR', 'serve 1\'s status at rest says no upload_blocks or uploaded_whole'
+    if whole < 1:
+        return 'delta_bound_serve1', 'INFO', f'serve 1 uploaded no whole cut ({blocks} blocks): nothing to judge'
+    ok = blocks <= f['written_1']
+    return ('delta_bound_serve1', 'ok' if ok else 'FAILED',
+            f'serve 1 uploaded {blocks} blocks ({whole} whole), at most the {f["written_1"]} it applied as writes'
+            + ('' if ok else ': more, so blocks absent at the volume\'s creation went up'))
+
+
+def judge_handover(pre):
+    """The premise of the kill: serve 1 at rest before its stop."""
+    secs = num(pre, 'seconds')
+    ok = pre.get('upload_state') == 'idle' and pre.get('cuts_held') == '0' and secs is not None and secs < 300
+    return ('handover', 'ok' if ok else 'ERROR',
+            f'serve 1 before its stop: {pre.get("upload_state")}, {pre.get("cuts_held")} held, after {secs} s'
+            + ('' if ok else ': the handover was not at rest, and the kill\'s expectations rest on it'))
 
 
 def judge_start(f):
@@ -377,8 +504,13 @@ def judge_nodesc(f):
     commit), state (the status after), after_head."""
     out = judge_start(f)
     m = f['moved']
-    out.append(('nodesc_moved', 'ok' if m else 'ERROR', f'node B\'s commit {short(m)}' if m else
-                'node B\'s move-head said no head'))
+    if not m:
+        out.append(('nodesc_moved', 'ERROR', 'node B\'s move-head said no head'))
+    elif f.get('row_commit') != m:
+        out.append(('nodesc_moved', 'ERROR', f'node B\'s commit {short(m)}, but its row then names '
+                    f'{short(f.get("row_commit"))}: the course does not tell exact descent from the walk'))
+    else:
+        out.append(('nodesc_moved', 'ok', f'node B\'s commit {short(m)}, and its row names it'))
     st = f['state']
     bad = []
     if st.get('upload_state') != 'no_descent':
@@ -388,10 +520,14 @@ def judge_nodesc(f):
     out.append(('nodesc_state', 'FAILED' if bad else 'ok',
                 '; '.join(bad) + ', not no_descent and stopped' if bad else
                 f'no_descent, eviction stopped, upload_checked {st.get("upload_checked")}'))
-    ok = m is not None and f['after_head'] == m
-    out.append(('nodesc_no_commit', 'ok' if ok else 'FAILED',
-                f'head 20 s on {short(f["after_head"])}, node B\'s commit {short(m)}'
-                + ('' if ok else ': the cache volume committed onto a head not of its base')))
+    if m is None:
+        out.append(('nodesc_no_commit', 'ERROR', f'head 20 s on {short(f["after_head"])}, and node B made no commit '
+                                                 'to hold it against'))
+    else:
+        ok = f['after_head'] == m
+        out.append(('nodesc_no_commit', 'ok' if ok else 'FAILED',
+                    f'head 20 s on {short(f["after_head"])}, node B\'s commit {short(m)}'
+                    + ('' if ok else ': the cache volume committed onto a head not of its base')))
     return out
 
 
@@ -433,51 +569,95 @@ def start_facts(rdir, cdir):
             'read_sums': None if read is None or text(cdir, 'seed-read.err', must=False) else read_sums(read)}
 
 
-def main():
+def soft_volume(cdir, fn):
+    """A `skyzfsd volume` answer that may be missing (serve 2's, which a
+    hook can kill first) -> (base, None), or (None, what was said)."""
+    t = text(cdir, fn, must=False)
+    try:
+        return read_volume(t or ''), None
+    except RigError as e:
+        return None, str(e)
+
+
+def kill_facts(rdir, cdir, name, dev_bytes):
+    """A kill course's facts, read from DIR and DIR/c."""
+    f = start_facts(rdir, cdir)
+    vol2, vol2_said = soft_volume(cdir, 'volume-2.txt')
+    reqs = text(rdir, 'requests.tsv')
+    f.update(point=COURSES[name], vol2=vol2, vol2_said=vol2_said,
+             vol4=read_volume(text(cdir, 'volume-4.txt')), kill=read_kill(text(cdir, 'kill.tsv')),
+             kill_head=read_head(text(cdir, 'kill-row.txt')), kill_log=read_log(text(cdir, 'kill-log.txt')),
+             end_log=read_log(text(cdir, 'end-log.txt')),
+             end_log_rc=text(cdir, 'end-log.txt.rc').strip(),
+             end=read_status(text(cdir, 'end-status.txt')),
+             pre_drain=read_status(text(cdir, 'kill-pre-drain.txt')),
+             serve2_log=text(cdir, 'serve-2.log'),
+             written=applied_write_blocks(reqs, dev_bytes),
+             written_1=applied_write_blocks(reqs, dev_bytes, first_instance(text(rdir, 'instances.tsv'))),
+             touched=touched_blocks(reqs, dev_bytes))
+    return f
+
+
+def nodesc_facts(rdir, cdir):
+    f = start_facts(rdir, cdir)
+    moved = row_commit = None
+    for ln in text(cdir, 'moved.txt').splitlines():
+        p = ln.split('\t')
+        if p[0] == 'head' and len(p) == 2 and HEX64.fullmatch(p[1]):
+            moved = p[1]
+    for ln in (text(cdir, 'rowset.txt', must=False) or '').splitlines():
+        p = ln.split('\t')
+        if p[0] == 'row_commit' and len(p) == 2 and HEX64.fullmatch(p[1]):
+            row_commit = p[1]
+    f.update(moved=moved, row_commit=row_commit, state=read_status(text(cdir, 'nodesc-status.txt')),
+             after_head=read_head(text(cdir, 'row-after.txt')))
+    return f
+
+
+def judge(name, rdir, dev_bytes, rep, node_b):
+    """One course's lines into REP. node_b(rdir) -> an object with
+    nodeb_check.NodeB's verify (a stub in the tests)."""
+    cdir = os.path.join(rdir, 'c')
+    if name not in COURSES:
+        raise RigError(f'not a cache course: {name}')
+    for pin, why in read_verdicts(text(cdir, 'verdicts.tsv', must=False) or ''):
+        rep.put(f'course_{pin}', 'FAILED', why)
+    if name == 'cnodesc':
+        for line in judge_nodesc(nodesc_facts(rdir, cdir)):
+            rep.put(*line)
+        return
+    f = kill_facts(rdir, cdir, name, dev_bytes)
+    rep.put(*judge_handover(f['pre_drain']))
+    for line in judge_course(f):
+        rep.put(*line)
+    import nodeb_check
+    node = node_b(rdir)
+    want = read_sums(text(cdir, 'cend.sha256'))
+    seen = node.verify(f'cut-{name}', 'head', 'cend', want, damaged=False, userland_first=True)
+    whole = all(seen.ok(s) for s in nodeb_check.STAGES)
+    rep.put('nodeb_head', 'ok' if whole else 'FAILED', seen.text())
+    if seen.hung:
+        raise RigError(f'node B\'s {seen.hung} on head did not end: the control is not run on this machine')
+    seen = node.verify(f'cut-{name}', 'rig-base', 'cend', want, damaged=False, userland_first=True)
+    verdict, d = judge_control(seen.failed(), seen.ok('import'), seen.ok('copies'))
+    rep.put('ctl_whole_base', verdict, f'{d}: {seen.text()}')
+
+
+def real_node_b(rdir):
+    import nodeb_check
+    return nodeb_check.NodeB(rdir, None)
+
+
+def main(node_b=real_node_b):
     if len(sys.argv) not in (6, 7):
         sys.exit(__doc__)
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
-    cdir = os.path.join(rdir, 'c')
     t0 = time.monotonic()
     rep = Report(name)
     try:
-        if name not in COURSES:
-            raise RigError(f'not a cache course: {name}')
-        for pin, why in read_verdicts(text(cdir, 'verdicts.tsv', must=False) or ''):
-            rep.put(f'course_{pin}', 'FAILED', why)
-        f = start_facts(rdir, cdir)
-        if name == 'cnodesc':
-            moved = None
-            for ln in text(cdir, 'moved.txt').splitlines():
-                p = ln.split('\t')
-                if p[0] == 'head' and len(p) == 2 and HEX64.fullmatch(p[1]):
-                    moved = p[1]
-            f.update(moved=moved, state=read_status(text(cdir, 'nodesc-status.txt')),
-                     after_head=read_head(text(cdir, 'row-after.txt')))
-            for line in judge_nodesc(f):
-                rep.put(*line)
-        else:
-            f.update(point=COURSES[name], vol2=read_volume(text(cdir, 'volume-2.txt')),
-                     vol4=read_volume(text(cdir, 'volume-4.txt')), kill=read_kill(text(cdir, 'kill.tsv')),
-                     kill_head=read_head(text(cdir, 'kill-row.txt')), kill_log=read_log(text(cdir, 'kill-log.txt')),
-                     end_log=read_log(text(cdir, 'end-log.txt')),
-                     end_log_rc=text(cdir, 'end-log.txt.rc').strip(),
-                     end=read_status(text(cdir, 'end-status.txt')),
-                     written=applied_write_blocks(text(rdir, 'requests.tsv')),
-                     touched=touched_blocks(text(rdir, 'requests.tsv')))
-            for line in judge_course(f):
-                rep.put(*line)
-            import nodeb_check
-            node = nodeb_check.NodeB(rdir, None)
-            want = read_sums(text(cdir, 'cend.sha256'))
-            seen = node.verify(f'cut-{name}', 'head', 'cend', want, damaged=False, userland_first=True)
-            whole = all(seen.ok(s) for s in nodeb_check.STAGES)
-            rep.put('nodeb_head', 'ok' if whole else 'FAILED', seen.text())
-            if seen.hung:
-                raise RigError(f'node B\'s {seen.hung} on head did not end: the control is not run on this machine')
-            seen = node.verify(f'cut-{name}', 'rig-base', 'cend', want, damaged=False, userland_first=True)
-            verdict, d = judge_control(seen.failed(), seen.ok('import'), seen.ok('copies'))
-            rep.put('ctl_whole_base', verdict, f'{d}: {seen.text()}')
+        if not sys.argv[5].isdigit():
+            raise RigError(f'DEV_BYTES is not a number: {sys.argv[5]!r}')
+        judge(name, rdir, int(sys.argv[5]), rep, node_b)
     except RigError as e:
         rep.put('rig_error', 'ERROR', str(e))
     except Exception as e:  # noqa: BLE001 -- anything else is the rig's too, not a verdict

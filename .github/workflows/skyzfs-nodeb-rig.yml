@@ -32,6 +32,8 @@ on:
       - tests/kernel/nodeb*
       - tests/kernel/test_nodeb*
       - tests/kernel/cut*
+      # cut-record.sh sources it for every course.
+      - tests/kernel/cache-record.sh
       - tests/kernel/logwrites.py
       - tests/kernel/replay_check.py
       - tests/lib/**
