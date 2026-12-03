@@ -169,4 +169,11 @@ is "cut-record.sh sources clone-record.sh after cache-record.sh" \
 is "clone_check.py and cache_check.py name the same courses" \
     "$(python3 -I -c "import sys; sys.path.insert(0, '$HERE'); import cache_check, clone_check; print(cache_check.CLONE_COURSES == clone_check.COURSES == tuple('$(sed -n 's/^CLONE_NAMED="\(.*\)"$/\1/p' "$CUT")'.split()))")" True
 
+# A course's CDIR is set by clone_begin: no line of a course reads it
+# before (run 47180755813: clrefuse read /manifest-ct.bucket).
+for f in rec_clplain rec_clkill rec_clrefuse; do
+    printf '%s=%s ' "$f" "$(body_of "$f" | sed -n '2,/clone_begin/p' | grep -c 'CDIR')"
+done > "$T/cdir-early"
+is "no course reads CDIR before clone_begin sets it" "$(cat "$T/cdir-early")" "rec_clplain=0 rec_clkill=0 rec_clrefuse=0 "
+
 [ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

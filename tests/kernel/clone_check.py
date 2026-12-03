@@ -26,8 +26,11 @@ clplain:
   else FAILED (the line above could not tell the two).
 - reads_source: ct's files read through the clone (each block a fetch
   but the labels) are the manifest's, name for name.
-- first_upload: serve 1 at rest uploaded at least one cut, none whole,
-  its last rule delta, nothing held, idle.
+- first_upload: serve 1 at rest uploaded at least one cut, its last
+  rule delta, no block as a hole's zeros, nothing held, idle. A whole
+  cut is allowed: a clone serves as a cache volume, whose first cut of a
+  state is whole but holds only the present blocks and goes up as a
+  delta onto its base (lineage shows it did).
 - lineage: node B's log of the clone at the end runs from head down to
   the clone's first commit (rig-first), through each parent, with at
   least one commit above it: the first upload was a delta onto the
@@ -265,11 +268,12 @@ def judge_plain(f):
                 + (': the check cannot tell a start that needs the store' if sc == 'ready' else '')))
     st = f['end']
     up, whole = cc.num(st, 'uploaded'), cc.num(st, 'uploaded_whole')
-    ok = (up or 0) >= 1 and whole == 0 and st.get('upload_rule') == 'delta' and st.get('upload_state') == 'idle' \
-        and st.get('cuts_held') == '0'
+    zeros = st.get('upload_zero_blocks')
+    ok = (up or 0) >= 1 and st.get('upload_rule') == 'delta' and st.get('upload_state') == 'idle' \
+        and st.get('cuts_held') == '0' and zeros in (None, '0')
     out.append(('first_upload', 'ok' if ok else 'FAILED',
-                f'serve 1 uploaded {up}, {whole} whole, last rule {st.get("upload_rule")}, '
-                f'{st.get("upload_state")}, {st.get("cuts_held")} held'))
+                f'serve 1 uploaded {up}, {whole} whole (present blocks only), last rule {st.get("upload_rule")}, '
+                f'{st.get("upload_state")}, {st.get("cuts_held")} held, {zeros} zero blocks'))
     log, first = f['end_log'], f['first']
     if not log or log[-1]['commit'] != first or len(log) < 2:
         out.append(('lineage', 'FAILED', f'head\'s log holds {len(log)} commits, down to '

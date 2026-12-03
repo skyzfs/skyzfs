@@ -255,7 +255,7 @@ class Plain(unittest.TestCase):
             self.assertEqual(self.d.judge()['ctl_labels_absent'], 'CAUGHT')
 
     def test_first_upload(self):
-        for k, v in (('uploaded', '0'), ('uploaded_whole', '1'), ('upload_rule', 'whole'), ('upload_state', 'busy'),
+        for k, v in (('uploaded', '0'), ('upload_zero_blocks', '3'), ('upload_rule', 'whole'), ('upload_state', 'busy'),
                      ('cuts_held', '1')):
             d = plain()
             try:
@@ -265,6 +265,19 @@ class Plain(unittest.TestCase):
                 self.assertEqual([x for x, y in d.judge().items() if y == 'FAILED'], ['first_upload'], k)
             finally:
                 d.close()
+
+    def test_first_upload_whole_present_only(self):
+        # A clone serves as a cache volume: its first cut of a state is
+        # whole, of the present blocks, and goes up as a delta (run
+        # 47180755813: 6 uploaded, 1 whole, rule delta).
+        d = plain()
+        try:
+            st = cc.read_status(cc.text(d.k, 'end-status.txt'))
+            st.update(uploaded='6', uploaded_whole='1', upload_zero_blocks='0')
+            d.put('end-status.txt', ''.join(f'{a} {b}\n' for a, b in st.items()))
+            self.assertEqual(d.judge()['first_upload'], 'ok')
+        finally:
+            d.close()
 
     def test_lineage(self):
         self.d.put('log-end.txt', log_text([(H[1], None, None)]))

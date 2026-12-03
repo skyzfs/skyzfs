@@ -341,8 +341,9 @@ rec_clkill() {
     fi
 }
 rec_clrefuse() {
-    local good=$CDIR/manifest-ct.bucket
+    local good
     clone_begin || return 0
+    good=$CDIR/manifest-ct.bucket
     clone_seed refuse
     rm -rf "$WORK"/k-r-*
     timeout 90 "$SKYZFSD" create --dir "$WORK/k-r-oth" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
