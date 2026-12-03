@@ -352,6 +352,7 @@ async fn clone_snapshots_serve_via_open_at_commit() {
 #[tokio::test]
 async fn a_new_clone_writes_its_superblock_and_base_only_where_there_are_none() {
     use skynbd_engine::keys;
+    use skynbd_format::{CloneBase, Codec as _, Superblock};
     use skynbd_store::{ObjectStore, Precondition};
     let (mut rig, commit) = source_with_snapshot().await;
     rig.src_engine.write(0, &pattern(4096, 9)).unwrap();
@@ -422,8 +423,27 @@ async fn a_new_clone_writes_its_superblock_and_base_only_where_there_are_none() 
     )
     .await
     .unwrap();
-    let superblock = get(keys::superblock(fresh, 0)).await.unwrap();
-    let base = get(keys::clone_base(fresh)).await.unwrap();
+    // Each is given an old time, so that one written again by the re-run
+    // differs from it (S4 of #210's review): a re-run in the same
+    // millisecond would otherwise write the very same bytes.
+    let superblock = {
+        let mut old = Superblock::decode(&get(keys::superblock(fresh, 0)).await.unwrap()).unwrap();
+        old.created_at_ms = 1;
+        bytes::Bytes::from(old.encode().unwrap())
+    };
+    let base = {
+        let mut old = CloneBase::decode(&get(keys::clone_base(fresh)).await.unwrap()).unwrap();
+        old.created_at_ms = 1;
+        bytes::Bytes::from(old.encode().unwrap())
+    };
+    rig.store
+        .put(&keys::superblock(fresh, 0), superblock.clone())
+        .await
+        .unwrap();
+    rig.store
+        .put(&keys::clone_base(fresh), base.clone())
+        .await
+        .unwrap();
     let made = Engine::clone_volume_new(
         rig.store.clone(),
         rig.refs.clone(),

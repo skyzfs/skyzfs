@@ -462,3 +462,357 @@ fn a_snapshot_with_no_manifest_is_cloned_only_when_asked() {
     assert_eq!(world.pins("bare"), [pin_holder("pg-bare")]);
     assert_eq!(world.read(vol), world.at_snapshot);
 }
+
+/// Objects of a clone of `commit` under the name `name`, cut off before
+/// its head: its superblock and clone base, with no head (made under
+/// refs of their own, which are dropped).
+fn begun(world: &World, name: &str, commit: skynbd_types::CommitHash, size: u64) {
+    let vol = clone_remote(name).id;
+    let throwaway = Arc::new(ObjectRefStore::new(Arc::new(MemoryStore::new())));
+    block_on(Engine::clone_volume_new(
+        world.store.clone(),
+        throwaway,
+        vol,
+        size,
+        source_remote().id,
+        commit,
+        engine_config(0),
+    ))
+    .expect("the objects");
+    assert_eq!(world.head(vol), None);
+}
+
+/// A name with no head under which another clone was begun (a clone of
+/// another snapshot, or of another size) is refused before the pin, with
+/// nothing written and no pin left (D2 of #210's review).
+#[test]
+fn a_name_begun_as_another_clone_is_refused_with_no_pin() {
+    let world = World::new();
+    let other = world.write_source(9, 0x73);
+    world.publish("u", other, MANIFEST);
+    begun(&world, "cut-u", other, SIZE);
+    begun(&world, "cut-big", world.commit, 2 * SIZE);
+    for (name, says) in [
+        ("cut-u", "begun as a clone of another volume or snapshot"),
+        ("cut-big", "a superblock of"),
+    ] {
+        let vol = clone_remote(name).id;
+        let before = world.objects(vol);
+        let refused = world.clone(name, "t").expect_err(name);
+        assert!(refused.contains(says), "{name}: {refused}");
+        assert!(refused.contains("another volume's"), "{name}: {refused}");
+        assert_eq!(world.objects(vol), before, "{name}");
+        assert_eq!(world.head(vol), None, "{name}");
+        assert!(world.pins("t").is_empty(), "{name}: {:?}", world.pins("t"));
+    }
+}
+
+/// An object store that answers that no key of `vol` exists, as a store
+/// read before another command wrote them would: the objects are there
+/// all the same for every other call.
+struct Blind {
+    inner: Mem,
+    vol: VolumeId,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Blind {
+    async fn put(&self, key: &str, data: bytes::Bytes) -> skynbd_store::Result<()> {
+        self.inner.put(key, data).await
+    }
+    async fn get(
+        &self,
+        key: &str,
+        range: Option<std::ops::Range<u64>>,
+    ) -> skynbd_store::Result<bytes::Bytes> {
+        self.inner.get(key, range).await
+    }
+    async fn exists(&self, key: &str) -> skynbd_store::Result<bool> {
+        if key.starts_with(&keys::volume_prefix(self.vol)) {
+            return Ok(false);
+        }
+        self.inner.exists(key).await
+    }
+    async fn list(&self, prefix: &str) -> skynbd_store::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> skynbd_store::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn get_versioned(&self, key: &str) -> skynbd_store::Result<(bytes::Bytes, String)> {
+        self.inner.get_versioned(key).await
+    }
+    async fn put_if(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        pre: skynbd_store::Precondition,
+    ) -> skynbd_store::Result<String> {
+        self.inner.put_if(key, data, pre).await
+    }
+}
+
+/// Another clone begun under the name after `place` looked (its objects
+/// unseen by the look): the engine refuses it past the pin, and the pin
+/// is released, since the name is not a clone of this snapshot (D2 of
+/// #210's review).
+#[test]
+fn a_clone_refused_past_its_pin_releases_it() {
+    let world = World::new();
+    let other = world.write_source(9, 0x73);
+    world.publish("u", other, MANIFEST);
+    begun(&world, "raced", other, SIZE);
+    let vol = clone_remote("raced").id;
+    let before = world.objects(vol);
+    let blind = Arc::new(Blind {
+        inner: world.store.clone(),
+        vol,
+    });
+    let refused = block_on(place(
+        blind,
+        world.refs(),
+        &clone_remote("raced"),
+        &source("t"),
+    ))
+    .expect_err("refused");
+    assert!(refused.contains("another volume's"), "{refused}");
+    assert!(!refused.contains("could not be released"), "{refused}");
+    assert_eq!(world.objects(vol), before);
+    assert!(world.pins("t").is_empty(), "{:?}", world.pins("t"));
+}
+
+/// Refs that answer that the volume `vol` has no head and no lease the
+/// first time each is asked, as refs read before another clone of the
+/// name swapped its head in (and was served) would.
+struct Headless {
+    inner: Arc<ObjectRefStore<Mem>>,
+    vol: VolumeId,
+    asked: std::sync::atomic::AtomicBool,
+    leased: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RefStore for Headless {
+    async fn get(
+        &self,
+        vol: VolumeId,
+        name: &str,
+    ) -> skynbd_refs::Result<Option<skynbd_refs::RefValue>> {
+        if vol == self.vol
+            && name == "head"
+            && !self.asked.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(None);
+        }
+        self.inner.get(vol, name).await
+    }
+    async fn compare_and_swap(
+        &self,
+        vol: VolumeId,
+        name: &str,
+        expected: Option<skynbd_refs::RefValue>,
+        new_commit: Option<skynbd_types::CommitHash>,
+    ) -> skynbd_refs::Result<skynbd_refs::CasOutcome> {
+        self.inner
+            .compare_and_swap(vol, name, expected, new_commit)
+            .await
+    }
+    async fn list(
+        &self,
+        vol: VolumeId,
+    ) -> skynbd_refs::Result<Vec<(String, skynbd_refs::RefValue)>> {
+        self.inner.list(vol).await
+    }
+    fn watch(&self) -> tokio::sync::broadcast::Receiver<skynbd_refs::RefEvent> {
+        self.inner.watch()
+    }
+    async fn transact(&self, vol: VolumeId, ops: Vec<RefOp>) -> skynbd_refs::Result<TxnOutcome> {
+        self.inner.transact(vol, ops).await
+    }
+    async fn transact_as(
+        &self,
+        vol: VolumeId,
+        ops: Vec<RefOp>,
+        holder: &str,
+        epoch: u64,
+    ) -> skynbd_refs::Result<TxnOutcome> {
+        self.inner.transact_as(vol, ops, holder, epoch).await
+    }
+    async fn pins(&self, vol: VolumeId, name: &str) -> skynbd_refs::Result<Vec<String>> {
+        self.inner.pins(vol, name).await
+    }
+    async fn meta_get(&self, vol: VolumeId, key: &str) -> skynbd_refs::Result<Option<Vec<u8>>> {
+        self.inner.meta_get(vol, key).await
+    }
+    async fn meta_list(
+        &self,
+        vol: VolumeId,
+        prefix: &str,
+    ) -> skynbd_refs::Result<Vec<(String, Vec<u8>)>> {
+        self.inner.meta_list(vol, prefix).await
+    }
+    async fn lease_acquire(
+        &self,
+        vol: VolumeId,
+        holder: &str,
+        ttl_ms: u64,
+    ) -> skynbd_refs::Result<LeaseOutcome> {
+        self.inner.lease_acquire(vol, holder, ttl_ms).await
+    }
+    async fn lease_renew(
+        &self,
+        vol: VolumeId,
+        holder: &str,
+        epoch: u64,
+        ttl_ms: u64,
+    ) -> skynbd_refs::Result<skynbd_refs::RenewOutcome> {
+        self.inner.lease_renew(vol, holder, epoch, ttl_ms).await
+    }
+    async fn lease_release(&self, vol: VolumeId, holder: &str) -> skynbd_refs::Result<()> {
+        self.inner.lease_release(vol, holder).await
+    }
+    async fn lease_get(&self, vol: VolumeId) -> skynbd_refs::Result<Option<skynbd_refs::Lease>> {
+        if vol == self.vol && !self.leased.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.inner.lease_get(vol).await
+    }
+}
+
+/// Two clones of one name at once (S3 of #210's review): the one whose
+/// head swap loses looks at the head the other swapped in, and takes it
+/// as found where it is as a clone of the snapshot leaves it. Where the
+/// other has been served or written since, it is refused, and the pin,
+/// which may be the other's too, is kept.
+#[test]
+fn a_clone_that_loses_the_head_swap_takes_the_others() {
+    let world = World::new();
+    for (name, after) in [
+        ("twin", None),
+        ("twin-served", Some("has been served")),
+        ("twin-written", Some("holds data")),
+    ] {
+        let remote = clone_remote(name);
+        let made = world.clone(name, "t").expect("the other clone");
+        let mut head = made.base;
+        if name == "twin-served" {
+            let taken =
+                block_on(world.refs().lease_acquire(remote.id, "node-a", 30_000)).expect("taken");
+            assert!(matches!(taken, LeaseOutcome::Acquired(_)), "{taken:?}");
+        }
+        if name == "twin-written" {
+            head = block_on(async {
+                let mut engine = Engine::open(
+                    world.store.clone(),
+                    world.refs(),
+                    remote.id,
+                    engine_config(0),
+                )
+                .await
+                .expect("opened");
+                engine.write(0, &[0x99; BLOCK]).expect("a write");
+                engine.commit(CommitKind::Flush).await.expect("a commit");
+                engine.head_commit_hash()
+            });
+        }
+        let racing = Arc::new(Headless {
+            inner: world.refs(),
+            vol: remote.id,
+            asked: std::sync::atomic::AtomicBool::new(false),
+            leased: std::sync::atomic::AtomicBool::new(false),
+        });
+        let placed = block_on(place(world.store.clone(), racing, &remote, &source("t")));
+        match after {
+            Some(says) => {
+                let refused = placed.expect_err(name);
+                assert!(refused.contains(says), "{name}: {refused}");
+            }
+            None => {
+                let found = placed.expect(name);
+                assert_eq!(found.placed, Placed::Found, "{name}");
+                assert_eq!(found.base, made.base, "{name}: the other's head");
+            }
+        }
+        assert_eq!(world.head(remote.id), Some(head), "{name}");
+        assert!(world.pins("t").contains(&pin_holder(name)), "{name}");
+    }
+}
+
+/// A name with a head whose clone base names the snapshot but whose
+/// superblock is of another size is another volume's (S3 of #210's
+/// review): refused before the pin.
+#[test]
+fn a_clone_of_another_size_under_the_name_is_refused() {
+    let world = World::new();
+    world.clone("resized", "t").expect("made");
+    let vol = clone_remote("resized").id;
+    block_on(async {
+        let key = keys::superblock(vol, 0);
+        let mut superblock =
+            Superblock::decode(&world.store.get(&key, None).await.expect("read")).expect("decoded");
+        superblock.size = 2 * SIZE;
+        world
+            .store
+            .put(&key, superblock.encode().expect("encoded").into())
+            .await
+            .expect("written");
+    });
+    block_on(world.refs().transact(
+        source_remote().id,
+        vec![RefOp::Unpin {
+            name: snap_ref("t"),
+            holder: pin_holder("resized"),
+        }],
+    ))
+    .expect("unpinned");
+    let before = world.objects(vol);
+    let refused = world.clone("resized", "t").expect_err("refused");
+    assert!(
+        refused.contains(&format!("holds {} bytes", 2 * SIZE)),
+        "{refused}"
+    );
+    assert_eq!(world.objects(vol), before);
+    assert!(world.pins("t").is_empty());
+}
+
+/// A source whose size is not a whole number of MiB, which no volume on
+/// this node is, is refused before anything is pinned or made (S1 of
+/// #210's review).
+#[test]
+fn a_source_of_no_whole_number_of_mib_is_refused_with_nothing_made() {
+    let world = World::new();
+    block_on(async {
+        let key = keys::superblock(source_remote().id, 0);
+        let mut superblock =
+            Superblock::decode(&world.store.get(&key, None).await.expect("read")).expect("decoded");
+        superblock.size = SIZE + 4096;
+        world
+            .store
+            .put(&key, superblock.encode().expect("encoded").into())
+            .await
+            .expect("written");
+    });
+    let vol = clone_remote("odd").id;
+    let refused = world.clone("odd", "t").expect_err("refused");
+    assert!(refused.contains("not a whole number of MiB"), "{refused}");
+    assert!(world.pins("t").is_empty());
+    assert!(world.objects(vol).is_empty());
+}
+
+/// `create` refuses a name with no head under which a clone was begun,
+/// with nothing written; the clone's own command then takes it (D3 of
+/// #210's review).
+#[test]
+fn create_refuses_a_name_where_a_clone_was_begun() {
+    let world = World::new();
+    begun(&world, "begun", world.commit, SIZE);
+    let remote = clone_remote("begun");
+    let before = world.objects(remote.id);
+    let refused =
+        block_on(create(world.store.clone(), world.refs(), &remote, SIZE)).expect_err("refused");
+    assert!(refused.contains("a clone was begun"), "{refused}");
+    assert_eq!(world.objects(remote.id), before);
+    assert_eq!(world.head(remote.id), None);
+    let cloned = world.clone("begun", "t").expect("the clone's command");
+    assert_eq!(cloned.placed, Placed::Made);
+}

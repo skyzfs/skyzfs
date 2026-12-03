@@ -16,21 +16,37 @@
 //!    `--without-manifest` (best effort: M3.5's restore refuses such a
 //!    clone).
 //! 3. A volume under the clone's name is looked at (below): one that is
-//!    another volume's is refused before anything is pinned. Then the
+//!    another volume's is refused before anything is pinned. Where the
+//!    name has no head, what a clone cut off before its head leaves is
+//!    looked at too: a superblock of another size or shards, or a clone
+//!    base of another volume or snapshot, is refused with nothing pinned
+//!    (`vacant`). Then the
 //!    snapshot's ref is pinned for the clone, holder `clone:<name>`
 //!    (the engine's `clone_volume` asks its caller for the pin, M3 notes
 //!    N1), so that the source's collection keeps what the clone reads.
 //!    The pin is one transaction with a compare of the snapshot's row
 //!    against the row read in step 1: where the snapshot was withdrawn or
 //!    published again in between, nothing is pinned and the clone is
-//!    refused. The pin is not taken away by anything in this version
-//!    (deleting a clone is later).
-//! 4. Where there is no volume under the name, it is made with [`Engine::clone_volume_new`], whose
+//!    refused. The pin is released where the clone is refused past it
+//!    and the name is shown not to be a clone of this snapshot: the
+//!    engine refuses a superblock or clone base written since the look
+//!    (`VolumeExists`), or the head another command swapped in is of
+//!    another size, not a clone, or of another snapshot (D2 of #210's
+//!    review). Where the name may be a clone of this snapshot (it was
+//!    served, or written since it was made) the pin may be that clone's
+//!    too, and is kept: a stray pin keeps blocks, and a released one could
+//!    lose them. Otherwise nothing takes the pin away in this version
+//!    (deleting a clone is later; it should release every `clone:<name>`
+//!    pin on the source, not only the one on the snapshot it records:
+//!    S5 of #210's review).
+//! 4. Where there is no volume under the name, it is made with
+//!    [`Engine::clone_volume_new`], whose
 //!    superblock and clone base are conditional writes: its first commit
 //!    is the snapshot's shard index, of no group and with no row, and is
 //!    the base of the volume made on this node (M3 notes, the amendments'
 //!    B4: not the source's commit, or the first upload would find head
-//!    moved). Its size is the source's.
+//!    moved). Its size is the source's, which is refused before the pin
+//!    where it is not a whole number of MiB (a volume on this node is).
 //!
 //! A name whose volume is there already is taken only where it is as a
 //! clone of this snapshot leaves it ([`Placed::Found`]): never served
@@ -39,7 +55,8 @@
 //! a clone makes, with the snapshot's shard index. So a clone cut off
 //! after its head and before the volume on this node was made is made
 //! again with the same command; anything else under the name is another
-//! volume's, and is refused with nothing written.
+//! volume's, and is refused with nothing written and no pin left, but
+//! for the pin kept as step 3 says.
 //!
 //! Whether the snapshot's cut opened as itself (M3 notes N5(d)) needs no
 //! check here: a publish is carried only by a cut that opened as itself
@@ -139,9 +156,17 @@ where
         .get(&keys::superblock(source.id, 0), None)
         .await
         .map_err(|e| read("source's superblock", &e))?;
-    let size = Superblock::decode(&block)
-        .map_err(|e| read("source's superblock", &e))?
-        .size;
+    let superblock = Superblock::decode(&block).map_err(|e| read("source's superblock", &e))?;
+    let size = superblock.size;
+    // A volume on this node is a whole number of MiB: a source of another
+    // size is refused here, before anything is pinned or made (S1 of
+    // #210's review), and not after the clone is in object storage.
+    if size == 0 || size % (1 << 20) != 0 {
+        return Err(format!(
+            "{of} is of a volume of {size} bytes, not a whole number of MiB, and a volume on \
+             this node is: nothing was pinned or made"
+        ));
+    }
     let cloned = |placed, base| Cloned {
         placed,
         base,
@@ -157,10 +182,19 @@ where
         .await
         .map_err(|e| format!("reading the head of {named}: {e}"))?;
     if let Some(head) = head {
-        found(&store, remote.id, &named, &head, size, source.id, commit).await?;
+        found(&store, remote.id, &named, &head, size, source.id, commit)
+            .await
+            .map_err(NotFound::said)?;
         pin(&refs, source, &row, &remote.name, &of).await?;
         return Ok(cloned(Placed::Found, head.commit));
     }
+    // With no head, what a clone cut off before its head leaves under the
+    // name (a superblock, a clone base) is looked at before the pin too:
+    // one of another volume or snapshot is refused with nothing pinned
+    // (D2 of #210's review). The engine's conditional writes stay the
+    // guard against one written after this look; the refusals past the
+    // pin below release it.
+    vacant(&store, remote.id, &named, &superblock, source.id, commit).await?;
     pin(&refs, source, &row, &remote.name, &of).await?;
     let made = Engine::clone_volume_new(
         store.clone(),
@@ -172,14 +206,23 @@ where
         engine_config(0),
     )
     .await;
+    // A refusal past the pin of a name that is not a clone of this
+    // snapshot (of another size, not a clone, a clone of another volume
+    // or snapshot): the pin is this attempt's alone and is released (D2
+    // of #210's review). Where the name may be a clone of this snapshot
+    // (served, or written since), the pin may be that clone's too, and is
+    // kept: a stray pin keeps blocks, a released one could lose them.
+    let another = |why: String| unpin_refused(&refs, source, &remote.name, &of, why);
     let head = match made {
         Ok(engine) => return Ok(cloned(Placed::Made, engine.head_commit_hash())),
         Err(EngineError::VolumeExists(why)) => {
-            return Err(format!("{named}: {why}. The name is another volume's"))
+            return Err(another(format!("{named}: {why}. The name is another volume's")).await)
         }
         // Another clone of the name swapped its head in first: what it
         // made is looked at as any volume found under the name, its lease
         // row first.
+        // A served one may be a clone of this snapshot, whose pin this is
+        // too: its pin is kept.
         Err(EngineError::Conflict) => {
             unserved(&refs, remote.id, &named).await?;
             refs.get(remote.id, "head")
@@ -189,8 +232,94 @@ where
         }
         Err(e) => return Err(format!("making {named}: {e}")),
     };
-    found(&store, remote.id, &named, &head, size, source.id, commit).await?;
-    Ok(cloned(Placed::Found, head.commit))
+    match found(&store, remote.id, &named, &head, size, source.id, commit).await {
+        Ok(()) => Ok(cloned(Placed::Found, head.commit)),
+        Err(NotFound::Another(why)) => Err(another(why).await),
+        Err(NotFound::Written(why) | NotFound::Unread(why)) => Err(why),
+    }
+}
+
+/// Where the name `vol` (`named` in words) has no head: refuse it where
+/// what is there is not what a clone of `source`'s commit `commit` writes
+/// (`theirs`, the source's superblock, gives the size and shards), with
+/// nothing written. A superblock of the clone's size and shards with no
+/// clone base (a `create` cut off before its head) is taken, as the
+/// engine takes it.
+async fn vacant<S: ObjectStore>(
+    store: &S,
+    vol: VolumeId,
+    named: &str,
+    theirs: &Superblock,
+    source: VolumeId,
+    commit: CommitHash,
+) -> Result<(), String> {
+    let read = |what: &'static str, e: &dyn std::fmt::Display| {
+        format!("reading the {what} of {named}: {e}")
+    };
+    let other = |why: String| format!("{named} {why}. The name is another volume's");
+    let key = keys::superblock(vol, 0);
+    if store
+        .exists(&key)
+        .await
+        .map_err(|e| read("superblock", &e))?
+    {
+        let block = store
+            .get(&key, None)
+            .await
+            .map_err(|e| read("superblock", &e))?;
+        let there = Superblock::decode(&block).map_err(|e| read("superblock", &e))?;
+        if (there.vol_id, there.size, there.shard_bytes) != (vol, theirs.size, theirs.shard_bytes) {
+            return Err(other(format!(
+                "has no head and a superblock of {} bytes in shards of {}, not the \
+                 snapshot's {} in shards of {}",
+                there.size, there.shard_bytes, theirs.size, theirs.shard_bytes
+            )));
+        }
+    }
+    let key = keys::clone_base(vol);
+    if store
+        .exists(&key)
+        .await
+        .map_err(|e| read("clone base", &e))?
+    {
+        let base = store
+            .get(&key, None)
+            .await
+            .map_err(|e| read("clone base", &e))?;
+        let base = CloneBase::decode(&base).map_err(|e| read("clone base", &e))?;
+        if (base.base_vol, base.base_commit) != (source, commit) {
+            return Err(other(
+                "has no head and is begun as a clone of another volume or snapshot".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `why` the clone `name` of `source` is refused past its pin, the pin
+/// released first; where the release fails, `why` says so too.
+async fn unpin_refused<R: RefStore>(
+    refs: &R,
+    source: &Source,
+    name: &str,
+    of: &str,
+    why: String,
+) -> String {
+    let ops = vec![RefOp::Unpin {
+        name: snap_ref(&source.snapshot),
+        holder: pin_holder(name),
+    }];
+    match refs.transact(source.id, ops).await {
+        Ok(TxnOutcome::Committed) => why,
+        Ok(TxnOutcome::Conflict { .. }) => format!(
+            "{why}. The pin {} on {of} could not be released (a conflict)",
+            pin_holder(name)
+        ),
+        Err(e) => format!(
+            "{why}. The pin {} on {of} could not be released: {e}",
+            pin_holder(name)
+        ),
+    }
 }
 
 /// The manifest of `row`'s snapshot of `vol`, `of` in words, where its
@@ -253,9 +382,31 @@ async fn pin<R: RefStore>(
     }
 }
 
+/// Why [`found`] does not take a volume, in words.
+#[derive(Debug)]
+enum NotFound {
+    /// It is another volume's, and not a clone of the snapshot: of
+    /// another size, not a clone, or a clone of another volume or
+    /// snapshot.
+    Another(String),
+    /// It is another volume's, but may be a clone of the snapshot written
+    /// since it was made.
+    Written(String),
+    /// What it is could not be read.
+    Unread(String),
+}
+
+impl NotFound {
+    fn said(self) -> String {
+        match self {
+            NotFound::Another(why) | NotFound::Written(why) | NotFound::Unread(why) => why,
+        }
+    }
+}
+
 /// Whether `vol` (`named` in words), whose head is `head`, is as a clone
 /// of `size` bytes of `source`'s commit `commit` leaves it; else why it
-/// is another volume's.
+/// is another volume's, or could not be read.
 async fn found<S: ObjectStore>(
     store: &S,
     vol: VolumeId,
@@ -264,11 +415,12 @@ async fn found<S: ObjectStore>(
     size: u64,
     source: VolumeId,
     commit: CommitHash,
-) -> Result<(), String> {
+) -> Result<(), NotFound> {
     let read = |what: &'static str, e: &dyn std::fmt::Display| {
-        format!("reading the {what} of {named}: {e}")
+        NotFound::Unread(format!("reading the {what} of {named}: {e}"))
     };
-    let other = |why: String| format!("{named} {why}. The name is another volume's");
+    let other =
+        |why: String| NotFound::Another(format!("{named} {why}. The name is another volume's"));
     let block = store
         .get(&keys::superblock(vol, 0), None)
         .await
@@ -303,13 +455,14 @@ async fn found<S: ObjectStore>(
     let object = store
         .get(&keys::commit(source, &commit), None)
         .await
-        .map_err(|e| format!("reading the snapshot's commit: {e}"))?;
-    let snapshot =
-        Commit::decode(&object).map_err(|e| format!("reading the snapshot's commit: {e}"))?;
+        .map_err(|e| NotFound::Unread(format!("reading the snapshot's commit: {e}")))?;
+    let snapshot = Commit::decode(&object)
+        .map_err(|e| NotFound::Unread(format!("reading the snapshot's commit: {e}")))?;
     if !as_cloned(&head_commit, vol, &snapshot) {
-        return Err(other(
-            "holds data: its head is not the first commit a clone makes".into(),
-        ));
+        return Err(NotFound::Written(format!(
+            "{named} holds data: its head is not the first commit a clone makes. The name is \
+             another volume's"
+        )));
     }
     Ok(())
 }
@@ -367,15 +520,38 @@ where
     Ok(read)
 }
 
+/// Why [`place_within`] gave no clone, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotCloned {
+    /// Before the clone was in object storage, or with its place
+    /// refused: nothing of it is there that the same command needs.
+    Refused(String),
+    /// After [`place`] made or found the clone in object storage, pinned
+    /// (its labels could not be read, or the limit ran out): the same
+    /// command takes it again (S2 of #210's review).
+    Placed(String),
+}
+
 /// [`place`] and then [`labels`] in the bucket `remote` names, within
 /// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT): what `skyzfsd clone`
-/// calls. The labels are 1 MiB at most, read in the same limit.
-pub fn place_within(remote: &Remote, source: &Source) -> Result<(Cloned, Labels), String> {
-    crate::upload::within(crate::upload::PLACE_LIMIT, async {
+/// calls. The labels are 1 MiB at most, read in the same limit. Where
+/// the limit runs out once the place is done, the error is
+/// [`NotCloned::Placed`].
+pub fn place_within(remote: &Remote, source: &Source) -> Result<(Cloned, Labels), NotCloned> {
+    let placed = std::sync::atomic::AtomicBool::new(false);
+    let done = crate::upload::within(crate::upload::PLACE_LIMIT, async {
         let (objects, refs) = crate::upload::connect(remote).await;
         let cloned = place(objects.clone(), refs.clone(), remote, source).await?;
+        placed.store(true, std::sync::atomic::Ordering::Relaxed);
         let labels = labels(objects, refs, remote.id, &cloned).await?;
         Ok((cloned, labels))
+    });
+    done.map_err(|why| {
+        if placed.load(std::sync::atomic::Ordering::Relaxed) {
+            NotCloned::Placed(why)
+        } else {
+            NotCloned::Refused(why)
+        }
     })
 }
 

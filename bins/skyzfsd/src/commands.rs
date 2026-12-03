@@ -89,7 +89,7 @@ use skyzfs_ublk::status::{self, Noted};
 use skyzfs_ublk::volume::StoreVolume;
 
 use crate::cli::{Ask, Cloning, Create, Exit, Volume};
-use crate::clone::{Cloned, Labels, Source};
+use crate::clone::{Cloned, Labels, NotCloned, Source};
 use crate::control::{Reply, Request};
 
 /// How often a locked volume is tried again: 20 times.
@@ -538,7 +538,7 @@ pub fn clone_placed(
     cloning: &Cloning,
     id: [u8; 16],
     boot: Option<[u8; 16]>,
-    place: impl FnOnce(&Remote, &Source) -> Result<(Cloned, Labels), String>,
+    place: impl FnOnce(&Remote, &Source) -> Result<(Cloned, Labels), NotCloned>,
 ) -> Output {
     clone_with(cloning, id, boot, place, crate::remote::write)
 }
@@ -548,24 +548,29 @@ fn clone_with(
     cloning: &Cloning,
     id: [u8; 16],
     boot: Option<[u8; 16]>,
-    place: impl FnOnce(&Remote, &Source) -> Result<(Cloned, Labels), String>,
+    place: impl FnOnce(&Remote, &Source) -> Result<(Cloned, Labels), NotCloned>,
     write: impl FnOnce(&Path, &Remote) -> io::Result<()>,
 ) -> Output {
     let shown = cloning.dir.display();
     let remote = &cloning.remote;
     let source = &cloning.source;
+    // Once the clone is in object storage, pinned, a failure says so, and
+    // the same command takes it again.
+    let kept =
+        format!("The clone {remote} is in object storage, and the same command takes it again");
     let (cloned, labels) = match place(remote, source) {
         Ok(done) => done,
-        Err(why) => {
+        Err(NotCloned::Refused(why)) => {
             return Output::error(format_args!(
                 "{shown}: not cloned: {remote}: {why}. Nothing was made in {shown}"
             ))
         }
+        Err(NotCloned::Placed(why)) => {
+            return Output::error(format_args!(
+                "{shown}: not cloned: {remote}: {why}. Nothing was made in {shown}. {kept}"
+            ))
+        }
     };
-    // Past here the clone is in object storage, pinned: a failure says so,
-    // and the same command takes it again.
-    let kept =
-        format!("The clone {remote} is in object storage, and the same command takes it again");
     if cloned.size == 0 || cloned.size % (1 << 20) != 0 {
         return Output::error(format_args!(
             "{shown}: not cloned: the snapshot's volume is {} bytes, not a whole number of \

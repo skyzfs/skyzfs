@@ -34,6 +34,14 @@
 //! lead accepted: the design does not say how two creates of a name
 //! meet. A `create --replace` that would delete it is for later.
 //!
+//! A name with no head and a clone base is a clone begun and cut off
+//! before its head (`skyzfsd clone`, [`crate::clone`]): `create` refuses
+//! it before it writes anything, and the clone's own command takes it
+//! again (D3 of #210's review). A clone whose clone base lands after
+//! this look, at once with a create of the name, can still leave a plain
+//! volume with a stray clone base, which neither command then takes: two
+//! commands of one name at once is the operator's to avoid.
+//!
 //! # At the start of `serve` ([`Start`], [`Leased`])
 //!
 //! The lease is taken under the volume's lock, after the store's open and
@@ -390,6 +398,20 @@ where
         .await
         .map_err(|e| format!("reading the head of {named}: {e}"))?;
     let Some(head) = head else {
+        // A clone cut off before its head leaves a superblock that may be
+        // of this size and shards, and a clone base: the name is the
+        // clone's, which its own command takes again, and is not taken
+        // here (D3 of #210's review).
+        let begun = store
+            .exists(&keys::clone_base(vol))
+            .await
+            .map_err(|e| format!("reading the clone base of {named}: {e}"))?;
+        if begun {
+            return Err(format!(
+                "{named} has no head, and a clone was begun under the name. The name is \
+                 another volume's"
+            ));
+        }
         let there = reserve(&store, vol, size)
             .await
             .map_err(|e| format!("making {named}: {e}"))?;

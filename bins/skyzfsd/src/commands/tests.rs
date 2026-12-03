@@ -1601,11 +1601,50 @@ fn clone_refused_in_object_storage_makes_nothing() {
         &cloning(&dir, &run_dir, Some(manifest.clone())),
         *b"0123456789abcdef",
         Some(BOOT),
-        |_, _| Err("the snapshot t of pg-data is not published".into()),
+        |_, _| {
+            Err(NotCloned::Refused(
+                "the snapshot t of pg-data is not published".into(),
+            ))
+        },
     );
     assert_eq!(output.exit, Exit::Error);
     assert!(
-        output.err.contains("not cloned") && output.err.contains("is not published"),
+        output.err.contains("not cloned")
+            && output.err.contains("is not published")
+            && !output.err.contains("the same command takes it again"),
+        "{}",
+        output.err
+    );
+    assert!(output.out.is_empty());
+    assert!(!dir.exists());
+    assert!(!manifest.exists());
+}
+
+/// A failure after the clone was placed in object storage (its labels
+/// unread, or the limit run out) makes nothing in the directory and says
+/// that the clone is kept for the same command (S2 of #210's review).
+#[test]
+fn clone_that_fails_after_its_place_says_the_clone_is_kept() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let manifest = keep.path().join("manifest");
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, Some(manifest.clone())),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| {
+            Err(NotCloned::Placed(
+                "reading the pool's label 0 at 0: the store is gone".into(),
+            ))
+        },
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("label 0")
+            && output.err.contains("Nothing was made in")
+            && output
+                .err
+                .contains("is in object storage, and the same command takes it again"),
         "{}",
         output.err
     );
