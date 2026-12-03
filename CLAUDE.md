@@ -236,7 +236,7 @@ there, and the user decides when it merges.
   through a daemon started as after a reboot. A pull request that
   touches `tests/kernel/`, `tests/lib/` or the workflow runs both kinds
   of job; one that touches `crates/skyzfs-local/`, `crates/skyzfs-ublk/`,
-  `crates/skyzfs-ublk-sys/`, `crates/skyzfs-control/` or `bins/skyzfsd/` runs the daemon jobs.
+  `crates/skyzfs-ublk-sys/`, `crates/skyzfs-control/`, `crates/skyzfs-fetch/` or `bins/skyzfsd/` runs the daemon jobs.
   On a pull request they check the marks and every flush boundary,
   about twenty-five minutes a job. By dispatch, `server` chooses
   `reference` (the default), `daemon` or `both`, and `daemon_budget`
@@ -259,7 +259,7 @@ there, and the user decides when it merges.
   that touches `tests/kernel/`, `tests/lib/`, `bins/skyzfsd/`,
   `bins/skyzfs-blkcheck/`, `crates/skyzfs-ublk/`,
   `crates/skyzfs-ublk-sys/`, `crates/skyzfs-local/`, `crates/skyzfs-blk/`,
-  `crates/skyzfs-control/`, `Cargo.lock`, `Cargo.toml` or `rust-toolchain.toml`,
+  `crates/skyzfs-control/`, `crates/skyzfs-fetch/`, `Cargo.lock`, `Cargo.toml` or `rust-toolchain.toml`,
   and by dispatch. It drives a server through the kernel and ZFS on Ubuntu 24.04 and
   26.04: parameters, overlapping writes, `kill -9` under load, a start
   that is refused, a device that waits 300 s for a server, the
@@ -301,7 +301,7 @@ there, and the user decides when it merges.
   (M1.3ac, M1.T35; check e drives one for a read, a write, a flush and
   a stop), or with status 9, a first fetch the driver refused or a start
   with no answer (M1.3ah, M1.T37; check e drives one at a start and at a
-  take-over, and a serve that hangs there is a FAIL); a refused start may change
+  take-over, and a serve that hangs there is a FAIL), or with exit 11, an orderly stop that waited `--stop-limit-s` (1 to 3600, default 10) for held requests and ended as after `kill -9` (M3.1b; status version 22 has `stop_left`; no rig drives it yet); a refused start may change
   only the status file and the start token `volume.start`, which every
   open writes (M2.2b-1). Check f was removed with the log store. The summary
   says for each line whether it rests on the kernel, on the server, or
