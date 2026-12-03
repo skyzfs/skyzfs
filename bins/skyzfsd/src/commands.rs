@@ -482,8 +482,12 @@ fn create_with(
             }
         },
     };
+    let cache = match placed {
+        Some((_, Placed::Head(head))) => Some(head),
+        _ => None,
+    };
     let made = in_directory(&create.dir, |dir| {
-        let made = make(create, dir, id)?;
+        let made = make(create, dir, id, cache)?;
         if let Some((remote, _)) = placed {
             write(&create.dir, remote).map_err(|e| {
                 Output::error(format_args!(
@@ -612,7 +616,9 @@ fn clone_with(
     }
     let placed = match cloned.placed {
         Placed::Made => "made",
-        Placed::Found => "found as a clone left it",
+        // A clone's place is made or found, never a head taken (that is
+        // `create --cache-of-head`'s alone).
+        Placed::Found | Placed::Head(_) => "found as a clone left it",
     };
     let best_effort = if cloned.manifest.is_empty() {
         ", with no manifest: best effort, and no restore can be made from it"
@@ -789,8 +795,14 @@ fn write_unit_note(unit: u32, page: u32) -> Option<String> {
 }
 
 /// Make the volume of `create` in `dir`; its identity and the write
-/// unit it was given.
-fn make(create: &Create, dir: FsDir, id: [u8; 16]) -> Result<([u8; 16], u32), Output> {
+/// unit it was given. With `cache`, a `cache` volume whose base is that
+/// commit (test hook `--cache-of-head`).
+fn make(
+    create: &Create,
+    dir: FsDir,
+    id: [u8; 16],
+    cache: Option<[u8; 32]>,
+) -> Result<([u8; 16], u32), Output> {
     use skyzfs_local::io::Dir as _;
     let shown = create.dir.display();
     let write_unit = write_unit_on(dir.block_size())
@@ -806,7 +818,9 @@ fn make(create: &Create, dir: FsDir, id: [u8; 16]) -> Result<([u8; 16], u32), Ou
     // start on the volume while they are written.
     let zero_fill = create.zero_fill && create.base_pattern.is_none();
     let began = std::time::Instant::now();
-    let made = if zero_fill {
+    let made = if let Some(base) = cache {
+        inplace::create_cache(&dir, &config, base)
+    } else if zero_fill {
         inplace::create_zero_filled(&dir, &config)
     } else {
         inplace::create(&dir, &config)

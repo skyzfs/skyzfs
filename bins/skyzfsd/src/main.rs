@@ -67,7 +67,13 @@ fn run(command: &Command) -> Output {
             // note; the volume is made all the same. A place in object
             // storage is made there first (M2.4c).
             let boot = Now::read().ok().map(|now| now.boot);
-            commands::create_placed(create, id, boot, skyzfsd::upload::place_within)
+            commands::create_placed(create, id, boot, |remote, size| {
+                if create.cache_of_head {
+                    skyzfsd::upload::head_within(remote, size)
+                } else {
+                    skyzfsd::upload::place_within(remote, size)
+                }
+            })
         }
         Command::Ask(ask) => commands::ask(ask, |path, request, manifest| {
             skyzfsd::control::ask(path, request, manifest, skyzfsd::control::ASK_LIMIT)

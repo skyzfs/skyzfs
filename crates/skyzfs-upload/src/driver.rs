@@ -91,7 +91,7 @@
 
 use skynbd_types::CommitHash;
 use skyzfs_blk::{Buf, BLOCK_SIZE, BLOCK_USIZE};
-use skyzfs_local::inplace::BaseChange;
+use skyzfs_local::inplace::{BaseChange, CommittedCut};
 
 use crate::check::{descent, judge, Descent, Mismatch, Rule, Verdict};
 use crate::local::{CacheBase, Local, Released, Uploadable};
@@ -181,12 +181,22 @@ pub enum Step {
     NoDescent {
         /// The cut that waits.
         number: u64,
+        /// Head, as the check read it.
+        head: CommitHash,
+        /// The base, as the present map records it.
+        base: CommitHash,
+        /// The cut the map records as pending onto `base`, if any (D1 of
+        /// #207's review: the reason names what disagrees).
+        pending: Option<CommittedCut>,
     },
     /// A `cache` volume's present map could not record a change of its
-    /// base (M3.1c): the volume has failed, and the driver stops for good
-    /// ([`Doing::Stopped`]). Before the head swap nothing is committed;
-    /// after it the cut stays held, and the next instance's check finds
-    /// head to be the pending cut's commit.
+    /// base (M3.1c), and the driver stops for good ([`Doing::Stopped`]).
+    /// Either the volume has failed (the header's write or sync failed),
+    /// or the store's desk closed while the change was under way: an
+    /// orderly stop, where the volume has not failed and `why` says
+    /// that it is no longer served (D2 of #207's review). Before the head
+    /// swap nothing is committed; after it the cut stays held, and the
+    /// next instance's check finds head to be the pending cut's commit.
     BaseNotSynced {
         /// The cut.
         number: u64,
@@ -659,7 +669,12 @@ impl<L: Local, R: Remote> Driver<L, R> {
                 Descent::None => {
                     self.allow_eviction(false).await;
                     self.figures.checked = Checked::NoDescent;
-                    let step = Step::NoDescent { number: cut.number };
+                    let step = Step::NoDescent {
+                        number: cut.number,
+                        head: seen.head,
+                        base: cache.base,
+                        pending: cache.pending,
+                    };
                     return (Self::after(&step), Ok(step));
                 }
             }
@@ -940,6 +955,15 @@ impl<L: Local, R: Remote> Driver<L, R> {
                 return self.base_not_synced(number, e);
             }
             self.figures.bases_advanced += 1;
+        } else if upload.cut.cache.is_some() {
+            // The cut is let go, but the base stays: its blocks are in
+            // object storage on a commit that is not the base and does
+            // not descend from it exactly, and an evicted block would be
+            // read back from the base. Eviction stops before the cut is
+            // let go, until a check finds head descending from the base.
+            // The design does not say this case; this is the
+            // conservative reading (the review of #207, S1's test).
+            self.allow_eviction(false).await;
         }
         match self.local.release(number).await {
             Released::LetGo => Step::Uploaded {

@@ -338,7 +338,8 @@ pub(crate) struct PresentMap {
     boot: [u8; 16],
     /// The base commit the header names (amendment B3).
     base: Option<[u8; 32]>,
-    /// The cut recorded as about to be committed onto `base` (M3.1c).
+    /// The cut recorded as about to be committed onto `base` (M3.1c),
+    /// by its identity and not by a commit (see `BaseChange::Pending`).
     pending: Option<CommittedCut>,
     slots: Vec<Slot>,
     /// The slot of each chunk that has one.

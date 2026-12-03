@@ -75,6 +75,7 @@ fn create_takes_a_directory_and_a_size_in_bytes() {
         base_pattern: None,
         zero_fill: false,
         remote: None,
+        cache_of_head: false,
     });
     assert_eq!(plain("create --dir /v/a --size 67108864"), Ok(want.clone()));
     assert_eq!(plain("create --size=67108864 --dir=/v/a"), Ok(want));
@@ -582,6 +583,8 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
         ("retire:1", KillAt::Retire(1)),
         ("carry-put:1", KillAt::CarryPut(1)),
         ("carry-swap:3", KillAt::CarrySwap(3)),
+        ("pending:1", KillAt::Pending(1)),
+        ("advance:2", KillAt::Advance(2)),
     ] {
         let Ok(Command::Serve(serve)) = kill(spec) else {
             panic!("{spec:?}: {:?}", kill(spec));
@@ -607,6 +610,9 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
         "carry-swap:",
         "carry:1",
         "carry-commit:1",
+        "pending:0",
+        "advance:",
+        "base:1",
     ] {
         assert!(matches!(kill(bad), Err(UsageError::Value(..))), "{bad:?}");
     }
@@ -752,6 +758,7 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --kill-at-upload swap:1",
         "serve --dir /v/a --hold-read-in-store 60:4096",
         "create --dir /v/a --size 1048576 --base-pattern 1",
+        "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
     ] {
         assert!(
             matches!(plain(hook), Err(UsageError::TestOnly(_))),
@@ -1168,4 +1175,38 @@ fn clone_takes_a_place_a_source_and_a_snapshot() {
         plain(&format!("clone --dir /v/b {place} --from=pg-1 --snapshot=")),
         Err(UsageError::Value(..))
     ));
+}
+
+/// `create --cache-of-head` (a test hook, M3.1c's rigs) takes its base
+/// from object storage: it needs the place, and takes neither
+/// `--zero-fill` nor `--base-pattern`, whose blocks would not be the
+/// base's.
+#[test]
+fn create_cache_of_head_needs_a_place_and_no_pattern() {
+    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
+    match hooked(&format!("{placed} --cache-of-head")) {
+        Ok(Command::Create(create)) => {
+            assert!(create.cache_of_head);
+            assert!(create.remote.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        hooked(placed),
+        Ok(Command::Create(Create {
+            cache_of_head: false,
+            ..
+        }))
+    ));
+    for refused in [
+        "create --dir /v/a --size 1048576 --cache-of-head".to_string(),
+        format!("{placed} --cache-of-head --zero-fill"),
+        format!("{placed} --cache-of-head --base-pattern 1"),
+    ] {
+        assert!(
+            matches!(hooked(&refused), Err(UsageError::Refused(_))),
+            "{refused}"
+        );
+    }
+    assert!(HOOKS_USAGE.contains("[--cache-of-head]"));
 }

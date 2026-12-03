@@ -1486,6 +1486,10 @@ async fn a_cache_volume_whose_head_does_not_descend_stops_the_uploader_which_res
         panic!("{:?}", up.shown().state);
     };
     assert!(why.contains("does not descend"), "{why}");
+    let hex = |hash: &[u8; 32]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert!(why.contains(&hex(&moved)), "head is named: {why}");
+    let base = fx.base.expect("a base");
+    assert!(why.contains(&hex(&base)), "the base is named: {why}");
     for _ in 0..3 {
         tokio::time::advance(AT_REST).await;
         assert_eq!(up.turn().await, AT_REST);

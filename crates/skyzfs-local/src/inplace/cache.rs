@@ -153,7 +153,10 @@ pub(crate) struct Cache<F> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseChange {
     /// The cut about to be committed onto the base, recorded before the
-    /// head swap.
+    /// head swap. It names the cut by its identity (state, number and
+    /// group), not the commit the swap will make: the row binds that
+    /// identity to a commit, and with one writer the two agree (S1 of
+    /// #207's review: two live instances sharing an identity do not).
     Pending(CommittedCut),
     /// The commit that the swap made: the base from now on, and no cut
     /// pending.
