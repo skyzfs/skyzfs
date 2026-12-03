@@ -53,8 +53,9 @@ hold: the course did not make what it names), 0 neither.
   at its files: the comparison is live. Missed, or caught at another
   stage, is a verdict against the rig's check (exit 1).
 - obs_bound (INFO): the 32 MiB files written until the abandonment, the
-  copies' bytes and the bound then, and the seconds from the thaw until
-  the status named T published.
+  copies' bytes in the read after it (the abandoned seed's copies are let
+  go with it: what is left is the cut that waits) and the bound, and the
+  seconds from the thaw until the status named T published.
 """
 import os
 import re
@@ -268,7 +269,7 @@ def judge_course(name, rdir, dev_bytes, j):
     u, keys, _i = first_commit(rows)
     j.put('obs_bound', 'INFO', 'server',
           f"{writes or 'no'} files of 32 MiB written until the abandonment; copies {last.get('cut_copied_bytes', '?')} "
-          f"bytes of a bound of {last.get('cut_bound_bytes', '?')}; "
+          f"bytes held after it (the seed's let go with it), the bound {last.get('cut_bound_bytes', '?')}; "
           + (f'T named published {rows[-1][0]} s after the thaw' if named else 'T not named published'))
     seen = j.premise('premise_seen', [] if u else
                      ['no read after the thaw counts a cut uploaded' if keys is None else
