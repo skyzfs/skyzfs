@@ -1,12 +1,13 @@
 ## Review of #201 at 3059f358e0cef36ffe232d5399507e267058f5cb
 
-**Verdict: changes requested.** Three findings block the merge:
+**Verdict: changes requested.** Four findings block the merge:
 
-- B1: CI is red.
-- B2: `pin_carried` cannot fail for the reason it gives.
-- B3: the power-cut judge reports a verdict against the daemon as the rig's own error.
+- B1: the head's own run of the new power-cut rig hung on its control and was cancelled at the job's limit. On the head there is no table.
+- B2: CI is red.
+- B3: `pin_carried` cannot fail for the reason it gives.
+- B4: the power-cut judge reports a verdict against the daemon as the rig's own error.
 
-D4 is the same fault as B3, in the bound course, and is best fixed with it. Everything else is a suggestion or a gap in the tests.
+D5 is the same fault as B4, in the bound course, and is best fixed with it. D6 is part of the fix for B1. Everything else is a suggestion or a gap in the tests.
 
 I formed this view from `git diff origin/zfs-topology...3059f35`, design §5.2, §9 and D7, and the product code the pins rest on, before I read the description.
 
@@ -14,7 +15,44 @@ I formed this view from `git diff origin/zfs-topology...3059f35`, design §5.2, 
 
 ### Defects that block the merge
 
-#### B1. The `shellcheck` job in `ci.yml` fails on the head
+#### B1. The head's own power-cut run hung for two hours on its control and was cancelled, with no table
+
+- **Where:**
+  - `tests/kernel/powercut_check.py:501`: node B on the control prefix;
+  - `tests/kernel/nodeb_check.py:316-377` (`snapshot_files`): the kernel import, the mount and an in-process read of the files;
+  - `replay_check.run`: it uses `subprocess.run(timeout=)`, which kills a child at the timeout and then waits for it to exit.
+- **Certainty:**
+  - the hang and where it happened: certain, from the log and the artifact;
+  - the mechanism: high, but not proven, because the rig keeps no kernel log.
+
+**What happened.** Push run 47041021840, job 144029164592, ran on 26.04 with budget 8.
+- The eight prefixes passed at about 4 s each, from 05:15:44 to 05:16:11.
+- The log says `ctl_map at prefix 456` at 05:16:15. After that it prints nothing until the job's 120-minute limit cancelled it at 07:14.
+- The step summary says "The rig did not get as far as a summary".
+- The artifact's `prefixes/456-ctl/` shows that the control was built as intended: `intent_state taken_up`, `intent_named_at_start 0`, a delta of 507 blocks, and the publish `done`.
+- It also shows that node B had fetched the image (`nodeb/img/nodeb.img`, written at 05:16). Nothing in the artifact was written after that.
+
+**Why.** This time the cleared map lost MOS blocks, not only file data.
+- `zdb -e -bbbbb skzcut` on the artifact's image aborts in userland at `zap_lookup(spa->spa_meta_objset, spa->spa_feat_enabled_txg_obj, ...) == 0 (0x34 == 0)`, `module/zfs/zfeature.c:293:feature_get_enabled_txg()`. That is a VERIFY on a checksum error in the feature ZAP.
+- Node B's kernel steps have no bound that holds against a kernel thread that does not return. Those steps are the import, `zfs list`, the mount, the in-process read of the files, the umount and the export.
+  - In the kernel, a VERIFY like this one is an SPL panic, which parks its thread for good.
+  - `run(..., timeout)` then kills a child that cannot die and waits for it.
+  - The in-process read has no timeout at all.
+  - I cannot tell which of these steps it was. The rig keeps neither `dmesg` nor a stack.
+- CLAUDE.md names this case: "A command on a suspended pool may never return and cannot be killed ... use `lim`".
+- **It can happen again.** The three earlier controls, at prefixes 454, 479 and 481 on 9e90fa2, damaged file data only and were caught by EIO. Which blocks a cleared map loses depends on the interval. So far 1 of 4 controls has hung.
+
+**Consequence.**
+- On the head, gap (1) has no kernel result.
+- A hang ends as "cancelled", which is neither a verdict nor exit 2.
+
+**One possible fix.**
+- Judge the control image in userland first. `zdb` can be killed, and `nodeb_check` already counts its abort on a damaged image as a catch (`ZDB_ABORT` with `damaged=True`, see D6).
+- Import the control image in the kernel only when zdb has finished.
+- Run the control's kernel steps under `lim`, and record a hang as a hang.
+- After a hang, end the run without touching ZFS again. A parked import can keep the pool namespace's lock held.
+
+#### B2. The `shellcheck` job in `ci.yml` fails on the head
 
 - **Where:** `tests/kernel/powercut-rig.sh:93-94` and `tests/kernel/test_bound_record.sh:7`, with the reports at lines 45-47 and 53-55.
 - **Certainty:** certain.
@@ -23,7 +61,7 @@ I formed this view from `git diff origin/zfs-topology...3059f35`, design §5.2, 
 - **Contradicts:** the description says "shellcheck in CI's form: clean".
 - **Fix:** the repository already does this in `c-repeat-rig.sh:125`, `control-rig.sh:249` and `bound-record.sh:53`. Write `# shellcheck disable=SC2317,SC2329` on both lines.
 
-#### B2. `pin_carried` holds for any whole first commit, so it does not show that the abandoned seed's map reached the heir
+#### B3. `pin_carried` holds for any whole first commit, so it does not show that the abandoned seed's map reached the heir
 
 - **Where:**
   - the claim: `tests/kernel/agent_bound_check.py:40-47`;
@@ -61,7 +99,7 @@ Either add those pins, or restate `pin_carried` as what it is: the whole cut rea
 
 **A question for the lead (scope).** In this course the seed is the volume's first cut, so the only part of the handover that matters is `lo`. A seed abandoned on top of a committed base, whose heir must go up as a delta, is the case where the map itself, and not only `lo`, decides what reaches the bucket. Gap (2) as written ("no uploaded cut that follows an abandoned cut has been imported on node B") is closed by part b. The handover of a delta's map is not shown.
 
-#### B3. `powercut_check.py`: a verdict against the daemon comes out as exit 2, "the rig's own error, not a verdict"
+#### B4. `powercut_check.py`: a verdict against the daemon comes out as exit 2, "the rig's own error, not a verdict"
 
 - **Where:** `tests/kernel/powercut_check.py:570-578`, `:524-527`, `:653-664`.
 - **Certainty:** certain. I ran cases (a) and (b) through `judge`. For (b), prefix 10 FAILED and the control at prefix 20 failed at import: the result was `pin_every_prefix FAILED`, `ctl_map ERROR`, exit 2. I ran case (c) through `main`, with the step for each prefix stubbed: prefix 10 FAILED at files, then prefix 11 `rig: import timed out`. The summary's heading was "the rig's own error, not a verdict", its only line was `rig ERROR`, and the exit was 2.
@@ -84,7 +122,7 @@ Either add those pins, or restate `pin_carried` as what it is: the whole cut rea
 
 ### Defects that should be fixed (not blocking alone)
 
-#### D4. `agent_bound_check.py`: a daemon that never commits after the thaw is reported as the rig's error
+#### D5. `agent_bound_check.py`: a daemon that never commits after the thaw is reported as the rig's error
 
 - **Where:** `tests/kernel/agent_bound_check.py:274-277` and `:224-230`, and the unit test `tests/kernel/test_agent_bound_check.py:192-200`, which asserts exit 2 for it at line 198.
 - **Certainty:** certain.
@@ -93,10 +131,10 @@ Either add those pins, or restate `pin_carried` as what it is: the whole cut rea
   - `pin_published` is FAILED (rc 1), and `max` keeps 2.
 - **Fix:** make `premise_seen` a premise only when a commit was seen, and change the test to expect 1.
 
-#### D5. The control prefix's node B is judged with `damaged=False`
+#### D6. The control prefix's node B is judged with `damaged=False`
 
 - **Where:** `tests/kernel/powercut_check.py:501`.
-- **Certainty:** certain about the code path; low likelihood with this control.
+- **Certainty:** certain about the code path. The head's run (B1) shows that the control can damage the MOS, so this case is not far-fetched.
 - **Scenario:** the cleared map loses only blocks that the due files do not read, so `files` passes, and `zdb` aborts on the damaged image. With `damaged=False`, `nodeb_check.NodeB.verify` raises `RigError` (`nodeb_check.py:302-310`), and the run ends with exit 2 instead of `ctl_map CAUGHT`.
 - **Fix:** pass `damaged=(CTL_HOOK in hooks)`, as `nodeb_check`'s own controls do (`nodeb_check.py:461-493`).
 
@@ -141,16 +179,17 @@ Two of these carry the question "is each prefix the node after a power cut": the
 - **What it models.** It clears bits [8, 4092) of every bit page and reseals the CRC-32C over [0, 4092). The test's check value is 0xE3069283. The daemon takes the map up, and `control_verdict` requires `intent_named_at_start 0`. So the control is exactly a daemon that wrote into regions without setting their bits, or that lost them.
 - **It fails for the right reason.** The first delta after the start omits the interval's blocks. On both 26.04 images, node B read EIO from the files and 8 of 172 or 175 copies failed their checksum.
 - **A correct daemon passes:** every real prefix passed on both images.
+- **When the damage reaches the MOS, the check hangs instead of catching (B1).** That is a fault in how the control is judged, not in what it models.
 - **Two limits:**
   - It clears every bit, so it shows that the map is load-bearing, not that a single missing region is found.
   - `CAUGHT` accepts a failure at any node B stage. Requiring `files` or `copies` would make it exact.
 
-**(3) Does `pin_carried` show that the seed's blocks reached the bucket?** No. See B2.
+**(3) Does `pin_carried` show that the seed's blocks reached the bucket?** No. See B3.
 
 **Exactness of the tables in both directions:**
 - `ctl_digest` is exact: caught at files only.
 - `ctl_map` is exact in that it requires node B. It is loose in that any node B stage counts.
-- There is no `EXPECTED` table for either new rig. The judges' lines are the table. Apart from B3 and D4, a missing line comes with an exit code that says why.
+- There is no `EXPECTED` table for either new rig. The judges' lines are the table. Apart from B4 and D5, a missing line comes with an exit code that says why.
 
 ### Suggestions and scope (not defects)
 
@@ -169,15 +208,17 @@ Two of these carry the question "is each prefix the node after a power cut": the
 
 - **Unit tests,** as root and as an unprivileged user, with no bytecode cache: all pass. That covers `test_powercut_check.py`, `test_agent_bound_check.py`, `test_agent_check.py`, `test_nodeb_check.py`, `test_bound_record.sh`, `test_cut_record.sh` and `test_agent_record.sh`.
 - **Static checks:** `bash -n` passes on the new scripts, the Python parses, and the workflows parse as YAML.
-- **shellcheck:** 0.11 reproduces CI's failure (B1).
-- **The store's model,** with and without `ABANDONED_MAP_DROPPED`, for B2.
+- **shellcheck:** 0.11 reproduces CI's failure (B2).
+- **The store's model,** with and without `ABANDONED_MAP_DROPPED`, for B3.
+- **`zdb` in userland** on the control image from the head's power-cut artifact (artifact 15695545389, `prefixes/456-ctl/nodeb/img/nodeb.img`), for B1. `-u` reads txg 25, and `-bbbbb` aborts at `feature_get_enabled_txg`.
+- **`judge` and `main` with stubbed prefixes,** for B4.
 
 ### CI on the head (the tables, not the colour)
 
 These are the head's own runs. I read each job's table or verdict lines, from its log or its artifact's `summary.md`.
 
 **`ci.yml`:**
-- `shellcheck`: **failed**, exit 123 (B1).
+- `shellcheck`: **failed**, exit 123 (B2).
 - `test`, `lint`, `unit-arm64`, `s3-backends` and `chart-lint`: passed.
 - `skyzfs-ci` was cancelled, as it is while a pull request is open.
 
@@ -188,8 +229,11 @@ These are the head's own runs. I read each job's table or verdict lines, from it
   - `pin_whole` ok. `pin_carried`: 131072 + 0 of 131072 blocks.
   - `pin_nodeb`: 16 files, 2054 blocks, 2202 copies. `ctl_digest` caught at files.
   - `obs_bound`: the abandonment after 8 files; 30937088 bytes of copies afterwards against a bound of 268435456; T named published 9 s after the thaw.
-  - From the artifact: `status-frozen` has `cuts 48`, `cuts_abandoned 1`, `upload_mismatches 0`. After the thaw, `upload_cut 40` is read, then the first commit, whole. This run took the correct path, but no pin requires it (B2).
-- **The power-cut rig, push run, 26.04, budget 8 (job 144029164592):** POWERCUT_PLACEHOLDER
+  - From the artifact: `status-frozen` has `cuts 48`, `cuts_abandoned 1`, `upload_mismatches 0`. After the thaw, `upload_cut 40` is read, then the first commit, whole. This run took the correct path, but no pin requires it (B3).
+- **The power-cut rig, push run, 26.04, budget 8 (job 144029164592): no table (B1).**
+  - The eight prefixes passed in the log, then the control hung.
+  - The job was cancelled at its 120-minute limit, and the summary says "The rig did not get as far as a summary".
+  - I could not read a judge's table for the head, because the rig did not write one.
 
 **The rigs this PR's paths trigger (shared libraries, no daemon change):**
 - Agent rig parts a1, a2, d, f, fz, k, r and rt: worst exit 0 each.
@@ -210,10 +254,10 @@ These are the head's own runs. I read each job's table or verdict lines, from it
 - **The power-cut runs.**
   - **What they show:** the full dispatch at 9e90fa2 (run 47039810890; 18 and 16 prefixes, every flush boundary of the interval) shows "a power cut in the middle of an interval" for one pool layout (whole pool, no log device), with cuts held and the store down. At each flush boundary the node starts, imports with every fsynced file, publishes, and node B verifies every copy.
   - **What they do not show:** states between flushes; a power cut during an upload; Ubuntu 24.04; a pool with a log device.
-  - The head's own run differs from 9e90fa2 only in a line's wording.
+  - The head's own run differs from 9e90fa2 only in a line's wording, and it left no table (B1). So this evidence stands on 9e90fa2 and on no run of the head.
 - **Agent rig part b.**
   - **What it shows:** "an uploaded cut that follows an abandoned cut, imported on node B", which is gap (2) as written, with the copies of the abandoned seed let go. The bound was 256 MiB, and 30.9 MB of copies were held after the abandonment.
-  - **What it does not show:** that the abandoned cut's map is handed to the next (B2). Its only effect here is `lo`, and the run's tables cannot tell the handover from an abandon-all and a fresh whole cut. Not on arm64 or 24.04.
+  - **What it does not show:** that the abandoned cut's map is handed to the next (B3). Its only effect here is `lo`, and the run's tables cannot tell the handover from an abandon-all and a fresh whole cut. Not on arm64 or 24.04.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
