@@ -30,6 +30,8 @@ struct Reach {
     segment_gets_now: AtomicUsize,
     segment_gets_most: AtomicUsize,
     gets: AtomicU64,
+    /// While set, a GET of a segment is taken and never answered.
+    hang: AtomicBool,
 }
 
 impl Reach {
@@ -41,6 +43,7 @@ impl Reach {
             segment_gets_now: AtomicUsize::new(0),
             segment_gets_most: AtomicUsize::new(0),
             gets: AtomicU64::new(0),
+            hang: AtomicBool::new(false),
         })
     }
 
@@ -71,6 +74,9 @@ impl ObjectStore for Reach {
         self.unreachable()?;
         if !key.contains("/seg/") {
             return self.inner.get(key, range).await;
+        }
+        if self.hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         let now = self.segment_gets_now.fetch_add(1, Ordering::SeqCst) + 1;
         self.segment_gets_most.fetch_max(now, Ordering::SeqCst);
@@ -159,6 +165,7 @@ fn config() -> FetchConfig {
         engine: engine_config(),
         first_wait: Duration::from_millis(5),
         last_wait: Duration::from_millis(40),
+        try_limit: Duration::from_secs(5),
         threads: 2,
     }
 }
@@ -247,7 +254,11 @@ fn a_fetch_waits_while_storage_is_out_of_reach_and_ends_when_it_returns() {
         f.ended().is_empty(),
         "a fetch ended while storage was out of reach"
     );
-    assert!(f.counters().now().tries_failed >= 3);
+    // The tries wait between them: from 5 ms, doubling to 40 ms, about
+    // ten in 300 ms (the review of #203 planted no wait, and no test
+    // noticed).
+    let tries = f.counters().now().tries_failed;
+    assert!((3..=30).contains(&tries), "{tries} tries in 300 ms");
     v.store.out_of_reach(false);
     assert_eq!(one(&mut f, &wakes).data.unwrap().to_vec(), first_content(7));
     // Out of reach once the base is open: the read waits.
@@ -260,6 +271,28 @@ fn a_fetch_waits_while_storage_is_out_of_reach_and_ends_when_it_returns() {
     v.store.out_of_reach(false);
     assert_eq!(one(&mut f, &wakes).data.unwrap().to_vec(), first_content(8));
     assert_eq!(f.counters().now().failed, 0);
+}
+
+/// A GET that storage takes and never answers is given up after the
+/// try's limit and made again, and the fetch ends once storage answers
+/// (finding 5 of #203's review). Without the limit the fetch would wait
+/// on that GET for ever, holding its place under the cap.
+#[test]
+fn a_get_that_is_never_answered_is_given_up_and_tried_again() {
+    let v = volume();
+    let config = FetchConfig {
+        try_limit: Duration::from_millis(50),
+        ..config()
+    };
+    let (mut f, wakes) = fetcher(&v, v.first, config);
+    v.store.hang.store(true, Ordering::SeqCst);
+    f.begin(9, 1);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(f.ended().is_empty(), "a fetch ended with no answer");
+    let tries = f.counters().now().tries_failed;
+    assert!(tries >= 2, "{tries} tries given up in 400 ms");
+    v.store.hang.store(false, Ordering::SeqCst);
+    assert_eq!(one(&mut f, &wakes).data.unwrap().to_vec(), first_content(9));
 }
 
 #[test]

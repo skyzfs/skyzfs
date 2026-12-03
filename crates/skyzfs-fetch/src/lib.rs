@@ -21,6 +21,11 @@
 //! ([`FetchConfig::first_wait`], [`FetchConfig::last_wait`]), and the
 //! reads that wait for it go on waiting (M3 notes N1). The open of the
 //! base is tried again the same way. A fetch ends with an error only
+//! where trying again cannot help. A try that storage has not answered
+//! within [`FetchConfig::try_limit`] is given up and counted as one
+//! that could not reach it, so that a GET that hangs holds neither its
+//! fetch nor a place under the cap for ever (finding 5 of #203's
+//! review). It ends with an error only
 //! where trying again cannot help: an object that is not there
 //! ([`io::ErrorKind::NotFound`]), one whose bytes are not the ones its
 //! name says or do not decode, or content of a length other than the
@@ -61,6 +66,13 @@ pub const FIRST_WAIT: Duration = Duration::from_millis(100);
 /// The longest wait before a fetch tries again, by default.
 pub const LAST_WAIT: Duration = Duration::from_secs(10);
 
+/// How long one try, a read or the open of the base, may take before it
+/// is given up and tried again, by default. A GET of the largest
+/// read-ahead (1 MiB) takes well under a second from a store in reach;
+/// thirty is the conservative reading of "out of reach", which the
+/// design leaves open.
+pub const TRY_LIMIT: Duration = Duration::from_secs(30);
+
 /// How a [`Fetcher`] reads.
 #[derive(Debug, Clone)]
 pub struct FetchConfig {
@@ -72,6 +84,9 @@ pub struct FetchConfig {
     pub first_wait: Duration,
     /// The longest such wait; the waits double up to it.
     pub last_wait: Duration,
+    /// How long one try may take before it is given up and tried
+    /// again.
+    pub try_limit: Duration,
     /// Worker threads of the fetcher's runtime.
     pub threads: usize,
 }
@@ -85,6 +100,7 @@ impl Default for FetchConfig {
             },
             first_wait: FIRST_WAIT,
             last_wait: LAST_WAIT,
+            try_limit: TRY_LIMIT,
             threads: 2,
         }
     }
@@ -259,27 +275,17 @@ impl Shared {
                     // a fetcher not told one has nothing to read.
                     return Err(io::ErrorKind::InvalidInput);
                 };
-                let mut backoff = Backoff::between(self.config.first_wait, self.config.last_wait);
-                loop {
-                    match Engine::open_at_commit(
+                self.tried(|| {
+                    Engine::open_at_commit(
                         self.store.clone(),
                         self.refs.clone(),
                         self.volume,
                         commit,
                         self.config.engine.clone(),
                     )
-                    .await
-                    {
-                        Ok(base) => return Ok(Arc::new(base)),
-                        Err(e) => match final_kind(&e) {
-                            Some(kind) => return Err(kind),
-                            None => {
-                                self.counters.tries_failed.fetch_add(1, Ordering::Relaxed);
-                                tokio::time::sleep(backoff.failed()).await;
-                            }
-                        },
-                    }
-                }
+                })
+                .await
+                .map(Arc::new)
             })
             .await
             .clone()
@@ -293,23 +299,36 @@ impl Shared {
         else {
             return Err(io::ErrorKind::InvalidInput);
         };
+        let bytes = self.tried(|| base.read(offset, len)).await?;
+        if bytes.len() as u64 != len {
+            return Err(io::ErrorKind::InvalidData);
+        }
+        Buf::from_blocks(&bytes).ok_or(io::ErrorKind::InvalidData)
+    }
+
+    /// `attempt`, made until it succeeds or ends with an answer that
+    /// trying again cannot change: a try that did not reach storage, or
+    /// that took longer than [`FetchConfig::try_limit`], is made again
+    /// after a wait that doubles up to [`FetchConfig::last_wait`].
+    async fn tried<T, F, Fut>(&self, mut attempt: F) -> Result<T, io::ErrorKind>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, EngineError>>,
+    {
         let mut backoff = Backoff::between(self.config.first_wait, self.config.last_wait);
         loop {
-            match base.read(offset, len).await {
-                Ok(bytes) => {
-                    if bytes.len() as u64 != len {
-                        return Err(io::ErrorKind::InvalidData);
+            match tokio::time::timeout(self.config.try_limit, attempt()).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(e)) => {
+                    if let Some(kind) = final_kind(&e) {
+                        return Err(kind);
                     }
-                    return Buf::from_blocks(&bytes).ok_or(io::ErrorKind::InvalidData);
                 }
-                Err(e) => match final_kind(&e) {
-                    Some(kind) => return Err(kind),
-                    None => {
-                        self.counters.tries_failed.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(backoff.failed()).await;
-                    }
-                },
+                // Given up: as a try that did not reach storage.
+                Err(_) => {}
             }
+            self.counters.tries_failed.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(backoff.failed()).await;
         }
     }
 
