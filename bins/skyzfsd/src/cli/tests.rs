@@ -43,6 +43,7 @@ fn the_exit_statuses_are_the_agreed_numbers() {
         (Exit::CommitRefused, 8),
         (Exit::NotStarted, 9),
         (Exit::LeaseHeld, 10),
+        (Exit::StopForced, 11),
     ];
     let table = HELP
         .split_once("Exit statuses:")
@@ -132,6 +133,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         lease_ttl_s: None,
         serve_without_upload: false,
         read_ahead_kib: None,
+        stop_limit_s: None,
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
         hooks: Hooks::default(),
@@ -277,6 +279,33 @@ fn serve_takes_the_lease_options() {
         Err(UsageError::Refused(_))
     ));
     assert!(USAGE.contains("[--holder NAME] [--lease-ttl-s N] [--serve-without-upload]"));
+}
+
+/// `serve --stop-limit-s N`: 1 to 3600 seconds, for every volume; 10
+/// unless given (finding 8 of #203's review).
+#[test]
+fn serve_takes_a_stop_limit_in_range() {
+    assert_eq!(serve("serve --dir /v/a").stop_limit_s, None);
+    for s in [1, 10, 3600] {
+        assert_eq!(
+            serve(&format!("serve --dir /v/a --stop-limit-s {s}")).stop_limit_s,
+            Some(s),
+            "{s}"
+        );
+    }
+    for s in ["0", "3601", "x", "-1", "1.5"] {
+        assert!(
+            matches!(
+                plain(&format!("serve --dir /v/a --stop-limit-s {s}")),
+                Err(UsageError::Value(name, _)) if name == "--stop-limit-s"
+            ),
+            "{s}"
+        );
+    }
+    assert_eq!(
+        (MIN_STOP_LIMIT_S, DEFAULT_STOP_LIMIT_S, MAX_STOP_LIMIT_S),
+        (1, 10, 3600)
+    );
 }
 
 /// `serve --read-ahead-kib N`: 64 to 1024 KiB, a whole number of 4 KiB

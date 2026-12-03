@@ -185,6 +185,7 @@ fn sample() -> Status {
             commands_aborted: 0,
             commands_failed: 0,
             last_command_failure: 0,
+            stop_left: 0,
         },
         failures: 0,
         first_write_copies: 0,

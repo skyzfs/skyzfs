@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use skyzfs_blk::{Geometry, SubmitError, SubmitErrorKind};
 
@@ -738,6 +738,130 @@ fn an_orderly_stop_completes_what_was_accepted() {
         expect(ids, vec![0, 1, 1 | FLUSH_ID], "nothing new after the stop")
     }
     caught(scenario, Mutants::STOP_AT_ONCE);
+}
+
+/// A stop with a limit leaves what the target still holds once the
+/// limit has passed (M3.1b): a request held for as long as object
+/// storage is away must not keep the daemon from stopping. What the
+/// target completed before is committed, and those commits are handed
+/// to the driver; the request it holds and the one that waited to be
+/// submitted are left, for the kernel to issue again to the next
+/// instance, and counted. The stop ends no sooner than its limit, and
+/// soon after it, also though every wait after the stop says stop
+/// again, as the kernel's queue does: the limit runs from the first.
+/// Without a limit a stop waits as before. Mutant: the stop waits for
+/// ever, whatever the limit.
+#[test]
+fn a_stop_leaves_what_the_target_holds_once_its_limit_has_passed() {
+    const LIMIT: Duration = Duration::from_millis(60);
+    /// One turn after the stop: the kernel's queue says stop at every
+    /// wait once a stop was asked.
+    fn stop_turn(rig: &mut Rig) -> Option<Stopped> {
+        rig.pump.queue().script.push_back(Step::Stop(vec![]));
+        rig.pump.turn()
+    }
+    /// Turn until the pump ends or `within` has passed.
+    fn turns(rig: &mut Rig, within: Duration) -> Option<Stopped> {
+        let began = Instant::now();
+        while began.elapsed() < within {
+            if let Some(stopped) = stop_turn(rig) {
+                return Some(stopped);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        None
+    }
+    fn scenario(mutants: u32) -> Outcome {
+        let mut rig = Rig::new(mutants, 8, 2);
+        rig.pump.stop_limit = Some(LIMIT);
+        // Two in the target, the third waits for room.
+        rig.fetch(&[write(0, 0), write(1, 1), write(2, 2)]);
+        rig.pump.queue().script.push_back(Step::Stop(vec![write(3, 3)]));
+        let asked = Instant::now();
+        expect(rig.pump.turn(), None, "the stop, with requests in the target")?;
+        rig.complete(0);
+        expect(stop_turn(&mut rig), None, "the target still holds one")?;
+        // Request 1 is never completed.
+        let ended = turns(&mut rig, LIMIT + Duration::from_secs(2));
+        let took = asked.elapsed();
+        expect(ended, Some(Stopped::Forced { left: 2 }), "the stop's end")?;
+        if took < LIMIT {
+            return Err(format!("the stop ended after {took:?}, before its limit"));
+        }
+        if took > LIMIT + Duration::from_secs(1) {
+            return Err(format!("the stop ended only after {took:?}"));
+        }
+        expect(rig.pump.counters().stop_left, 2, "the requests left")?;
+        expect(rig.committed(), vec![(0, BLOCK)], "only what was completed")?;
+        let events = rig.events.borrow().clone();
+        let last_commit = events
+            .iter()
+            .rposition(|e| matches!(e, Event::Committed(..)))
+            .ok_or("nothing was committed")?;
+        if !events[last_commit..].contains(&Event::Sent) {
+            return Err(format!(
+                "the pump ended with commits still in the queue: {events:?}"
+            ));
+        }
+        let ids: Vec<u64> = rig.submitted().into_iter().map(|(id, _)| id).collect();
+        expect(ids, vec![0, 1], "nothing new after the stop")?;
+
+        // A request completed in the turn that finds the limit passed
+        // is committed, and the commit is sent before the pump ends:
+        // no wait follows that would send it.
+        let mut rig = Rig::new(mutants, 8, 2);
+        rig.pump.stop_limit = Some(LIMIT);
+        rig.fetch(&[write(0, 0), write(1, 1)]);
+        rig.pump.queue().script.push_back(Step::Stop(vec![]));
+        expect(rig.pump.turn(), None, "the stop, with two in the target")?;
+        std::thread::sleep(LIMIT);
+        rig.complete(0);
+        expect(
+            stop_turn(&mut rig),
+            Some(Stopped::Forced { left: 1 }),
+            "the turn past the limit",
+        )?;
+        expect(rig.committed(), vec![(0, BLOCK)], "the completed request")?;
+        let events = rig.events.borrow().clone();
+        let last_commit = events
+            .iter()
+            .rposition(|e| matches!(e, Event::Committed(..)))
+            .ok_or("nothing was committed")?;
+        if !events[last_commit..].contains(&Event::Sent) {
+            return Err(format!(
+                "the pump ended with its last commit still in the queue: {events:?}"
+            ));
+        }
+
+        // The same stop with no limit waits for the target.
+        let mut rig = Rig::new(mutants, 8, 2);
+        rig.fetch(&[write(0, 0), write(1, 1)]);
+        rig.pump.queue().script.push_back(Step::Stop(vec![]));
+        expect(rig.pump.turn(), None, "the stop, with no limit")?;
+        expect(turns(&mut rig, 2 * LIMIT), None, "a stop with no limit")?;
+        rig.complete(0);
+        rig.complete(1);
+        expect(stop_turn(&mut rig), Some(Stopped::Orderly), "drained")?;
+        expect(rig.pump.counters().stop_left, 0, "nothing left")
+    }
+    caught(scenario, Mutants::STOP_UNLIMITED);
+}
+
+/// A stop with a limit whose target drains within it ends in order, as
+/// one with no limit: the limit leaves nothing that would have been
+/// answered.
+#[test]
+fn a_stop_whose_target_drains_within_its_limit_ends_in_order() {
+    let mut rig = Rig::new(0, 8, 2);
+    rig.pump.stop_limit = Some(Duration::from_secs(60));
+    rig.fetch(&[write(0, 0), write(1, 1)]);
+    rig.pump.queue().script.push_back(Step::Stop(vec![]));
+    assert_eq!(rig.pump.turn(), None);
+    rig.complete(0);
+    rig.complete(1);
+    assert_eq!(rig.turn(), Some(Stopped::Orderly));
+    assert_eq!(rig.committed(), vec![(0, BLOCK), (1, BLOCK)]);
+    assert_eq!(rig.pump.counters().stop_left, 0);
 }
 
 /// A read or a write the queue has no buffer for fails with `EIO` and

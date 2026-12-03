@@ -7,7 +7,7 @@
 //!                [--queues 1] [--depth N] [--io-threads N] [--hold-cuts]
 //!                [--intent-region-mib N] [--no-intent-header-sync]
 //!                [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-//!                [--read-ahead-kib N]
+//!                [--read-ahead-kib N] [--stop-limit-s N]
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
 //! skyzfsd status --dir DIR [--run-dir DIR]
 //! skyzfsd help
@@ -106,6 +106,14 @@ pub const MAX_READ_AHEAD_KIB: u64 = skyzfs_local::inplace::MAX_READ_AHEAD >> 10;
 /// The read-ahead of a `cache` volume unless `--read-ahead-kib` is
 /// given: the store's, 256 KiB.
 pub const DEFAULT_READ_AHEAD_KIB: u64 = skyzfs_local::inplace::DEFAULT_READ_AHEAD >> 10;
+/// How long a stop waits for the requests the store holds unless
+/// `--stop-limit-s` is given: 10 s (the lead's ruling on finding 8 of
+/// #203's review).
+pub const DEFAULT_STOP_LIMIT_S: u64 = 10;
+/// The shortest limit `--stop-limit-s` takes.
+pub const MIN_STOP_LIMIT_S: u64 = 1;
+/// The longest limit `--stop-limit-s` takes: an hour.
+pub const MAX_STOP_LIMIT_S: u64 = 3600;
 
 /// A count of the store's I/O threads as the command line takes it;
 /// one that does not fit does not compile.
@@ -124,7 +132,7 @@ pub const USAGE: &str = "usage:
   skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-                 [--read-ahead-kib N] [--kernel-has-async-delete]
+                 [--read-ahead-kib N] [--stop-limit-s N] [--kernel-has-async-delete]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd status --dir DIR [--run-dir DIR]
@@ -240,7 +248,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
   skyzfsd serve --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-                [--read-ahead-kib N] [--kernel-has-async-delete]
+                [--read-ahead-kib N] [--stop-limit-s N] [--kernel-has-async-delete]
       Serve the volume until SIGTERM. When the device serves, one line
       is printed: ready /dev/ublkbN.
       If another instance holds the volume, serve tries again for 2 s
@@ -270,6 +278,18 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --io-threads N (1 to 64, 8 unless given) does the reads and
       writes on N threads of their own, so that up to N reach the disk
       at once.
+      --depth N (1 to 4096, 64 unless given) is how many requests the
+      queue of a device this serve adds takes at once; a device taken
+      over keeps its own. On a cache volume it also bounds the memory
+      of the read-ahead: about 3 x depth x the read-ahead (below).
+      SIGTERM or SIGINT stops serve in order: nothing more is taken,
+      what the store holds is completed and answered, and serve ends
+      with status 0. A request the store holds may wait for long (a read
+      of a cache volume while object storage is out of reach): the stop
+      waits for such requests for N seconds at most (--stop-limit-s, 1
+      to 3600, 10 unless given), then ends as after a kill, without
+      answering them, with status 11. The device then waits for the
+      next server, which the kernel hands those requests again.
       A volume made by a daemon with a log store (before M1.3t) is
       refused, as is a directory whose file volume is missing or
       damaged: none of these fails the volume. Create it again.
@@ -332,7 +352,10 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       commit, in its place in object storage (its file remote), and with
       it, as far as storage answers, the blocks around it: the aligned
       window of N KiB that holds the miss (--read-ahead-kib, 64 to 1024
-      and a multiple of 4, 256 unless given). A read waits while storage
+      and a multiple of 4, 256 unless given). The blocks read so are held
+      in memory, at most about 3 x depth x N KiB for the queue (--depth,
+      64 unless given): 48 MiB at the defaults, and 12 GiB at --depth
+      4096 --read-ahead-kib 1024. A read waits while storage
       is out of reach; one the commit cannot answer (a block not there,
       or a commit or tree node that fails its hash check) fails, and the
       volume is served on. A block around a miss that cannot be read
@@ -441,7 +464,11 @@ left waiting for the next server, as after a kill. A supervisor should
 retry the serve once; a second 9 is for a person;
 10 refused, another holder has the volume's lease in object storage:
 no device was added or taken over, and the refusal does not fail the
-volume.
+volume;
+11 a stop waited for the requests the store held for its limit
+(--stop-limit-s) and ended without answering them, as after a kill:
+the volume is not failed, and the device waits for the next server,
+which is handed those requests again.
 After a detach only 0 says that nothing of the volume is left attached
 on this node.";
 
@@ -492,6 +519,13 @@ pub enum Exit {
     /// acknowledging start has deleted the failed volume's waiting device
     /// before the open, as every acknowledging start does).
     LeaseHeld,
+    /// 11: `serve` was asked to stop, and the store still held requests
+    /// when the stop's limit (`--stop-limit-s`) had passed (M3.1b). They
+    /// were left unanswered, as after a kill: the volume is not failed,
+    /// the status says how many (`stop_left`), and the device waits for
+    /// the next server, which the kernel hands them again. The lease in
+    /// object storage is kept, as at every end but 0.
+    StopForced,
 }
 
 impl Exit {
@@ -509,6 +543,7 @@ impl Exit {
             Exit::CommitRefused => 8,
             Exit::NotStarted => 9,
             Exit::LeaseHeld => 10,
+            Exit::StopForced => 11,
         }
     }
 
@@ -617,6 +652,10 @@ pub struct Serve {
     /// [`DEFAULT_READ_AHEAD_KIB`] otherwise). Only for a `cache` volume:
     /// the serve refuses it for another.
     pub read_ahead_kib: Option<u64>,
+    /// `--stop-limit-s`: how long a stop waits for the requests the
+    /// store holds, in seconds, where given ([`MIN_STOP_LIMIT_S`] to
+    /// [`MAX_STOP_LIMIT_S`]; [`DEFAULT_STOP_LIMIT_S`] otherwise).
+    pub stop_limit_s: Option<u64>,
     /// Run although the memory cannot be locked. For tests.
     pub allow_unlocked_memory: bool,
     /// Take a volume directory on any file system. For tests.
@@ -843,6 +882,7 @@ const SERVE: &[Opt] = &[
     opt("--lease-ttl-s", true, false),
     opt("--serve-without-upload", false, false),
     opt("--read-ahead-kib", true, false),
+    opt("--stop-limit-s", true, false),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
     opt("--fail-log-after", true, true),
@@ -1207,6 +1247,10 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             }) {
                 return Err(UsageError::Value("--read-ahead-kib".into(), "out of range"));
             }
+            let stop_limit_s = given.number("--stop-limit-s")?;
+            if stop_limit_s.is_some_and(|s| !(MIN_STOP_LIMIT_S..=MAX_STOP_LIMIT_S).contains(&s)) {
+                return Err(UsageError::Value("--stop-limit-s".into(), "out of range"));
+            }
             Ok(Command::Serve(Serve {
                 dir,
                 run_dir,
@@ -1222,6 +1266,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 lease_ttl_s,
                 serve_without_upload: given.flag("--serve-without-upload"),
                 read_ahead_kib,
+                stop_limit_s,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),
                 hooks: Hooks {

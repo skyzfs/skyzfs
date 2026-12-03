@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1448
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1456
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,12 +18,18 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-first version. It adds, after the
+//! This is the file's twenty-second version (M3.1b). It adds, after the
+//! twenty-first's fields, the requests a stop left unanswered when its
+//! limit had passed (`stop_forced`, `stop_left`). Nothing is dropped or
+//! moved. The twenty-first (`SKYZST21`, 1448 bytes) is still read,
+//! without it, and `status` prints neither line for it.
+//!
+//! The twenty-first version added, after the
 //! twentieth's fields, the requests the channel dropped, not handled,
 //! because their client had hung up by the time they were read whole
 //! (`control_hung_up`). Nothing is dropped or moved. The twentieth
-//! (`SKYZST20`, 1440 bytes) is still read, without it, and `status`
-//! prints no `control_hung_up` for it.
+//! (`SKYZST20`, 1440 bytes) is still read, without it or the stop's,
+//! and `status` prints no `control_hung_up` for it.
 //!
 //! The twentieth version (M2.7b-2) added, after the
 //! nineteenth's fields, the retires the uploader answered for the
@@ -189,6 +195,7 @@
 //! | 1408 | 8 | `upload_cuts_lost_whole`: among the cuts lost before their commit (`upload_cuts_lost`), those that held the whole volume, since this daemon started serving (M2.4f). Each left the segments it PUT in object storage, in no commit |
 //! | 1416 | 24 | the retires answered since this daemon started serving (M2.7b-2): `snap/<t>` retired (`publish_retired`), none there (`publish_retire_gone`), and naming another commit than the one asked, which is left (`publish_retire_other`). A retire that failed on object storage is in none: it counts as a step's error (`upload_errors`) |
 //! | 1440 | 8 | `control_hung_up`: the channel's requests dropped since this daemon started serving, not handled and not answered, because their client had closed its connection by the time the request was read whole (a client that gave up while its request waited in the socket's queue). They are not in `control_answered`; each also makes a line on the daemon's standard error |
+//! | 1448 | 8 | `stop_left`: the requests a stop left unanswered because its limit (`serve --stop-limit-s`) had passed while the store still held them (M3.1b): the daemon ended as after a kill, and the kernel issues them again to the next server. 0 unless the stop was forced; `status` prints `stop_forced` 1 where it is not 0, and 0 where it is |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -240,10 +247,15 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST21";
+const MAGIC: &[u8; 8] = b"SKYZST22";
 /// The version this crate writes.
-pub const VERSION: u32 = 21;
-const LEN: usize = 1448;
+pub const VERSION: u32 = 22;
+const LEN: usize = 1456;
+
+/// The twenty-first version, still read: up to the stop's requests
+/// left, at the same places.
+const TWENTY_FIRST_MAGIC: &[u8; 8] = b"SKYZST21";
+const TWENTY_FIRST_LEN: usize = 1448;
 
 /// The twentieth version, still read: up to the requests dropped for a
 /// client that hung up, at the same places.
@@ -1248,6 +1260,7 @@ fn encode(status: &Status) -> [u8; LEN] {
         bytes[1416 + 8 * i..1424 + 8 * i].copy_from_slice(&field.to_le_bytes());
     }
     bytes[1440..1448].copy_from_slice(&channel.hung_up.unwrap_or(0).to_le_bytes());
+    bytes[1448..1456].copy_from_slice(&c.stop_left.to_le_bytes());
     bytes
 }
 
@@ -1282,6 +1295,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        22
+    } else if is(TWENTY_FIRST_LEN, TWENTY_FIRST_MAGIC) {
         21
     } else if is(TWENTIETH_LEN, TWENTIETH_MAGIC) {
         20
@@ -1343,6 +1358,9 @@ fn decode(bytes: &[u8]) -> Option<Status> {
         counters.commands_aborted = field(after(264));
         counters.commands_failed = field(after(272));
         counters.last_command_failure = failure_at(after(280));
+        if version >= 22 {
+            counters.stop_left = field(1448);
+        }
         let count = field(after(288));
         let cuts = CutsShown {
             count,
@@ -2055,6 +2073,11 @@ pub fn report(
             if c.commands_failed > 0 {
                 lines.push(("last_command_failure", c.last_command_failure.to_string()));
             }
+        }
+        // Whether a stop was forced: only from a file that holds it.
+        if s.version >= 22 {
+            lines.push(("stop_forced", u64::from(c.stop_left > 0).to_string()));
+            lines.push(("stop_left", c.stop_left.to_string()));
         }
         for (key, value) in [
             ("first_write_copies", s.first_write_copies),
