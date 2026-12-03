@@ -13,7 +13,7 @@ Reviewed head `f82324dbdbef9c0b315f82863d632c7a58462e7c`. My last review was at 
 What this look ran:
 
 - **Plants.** 18 of 20 are caught by the branch's own tests. Of the two that survive, a scratch test catches one (N-2, below), and the other is a test gap (N1, below). All nine hash-check sites are caught.
-- **Gates.** GATES_LINE
+- **Gates.** fmt, clippy in the four feature sets and `cargo doc` with `-D warnings` are clean. The tests of the changed crates pass, plain and with the test hooks. The whole workspace's tests could not finish here for lack of disk; CI ran them green on amd64 and arm64.
 - **CI.** Every check run on the head ended: 66 succeeded, 4 were skipped and none failed. The daemon rig's judge exited 0 on all three daemon jobs.
 
 ## Blocking
@@ -30,7 +30,7 @@ What this look ran:
   - The status records that the stop was forced and how many requests were left.
 
   At f82324d this is under "Not done". `crates/skyzfs-ublk/src/pump.rs:34-38` still says "For M3, not built", and a SIGTERM with a read waiting for storage that is out of reach does not end. The description asks the lead to name a package; the ruling names this one.
-- **The memory bound in the daemon's help for the options.** The help of `serve` (`bins/skyzfsd/src/cli.rs:330-345`) says nothing of memory, and the bound is only in the description. The ruling wants "about 3 × queues × depth × W", with the two figures, in the help for `--depth` and `--read-ahead-kib`. It is a small change.
+- **The memory bound in the daemon's help for the options.** The help of `serve` (`bins/skyzfsd/src/cli.rs:330-345`) says nothing of memory, and the bound is only in the description. The ruling wants "about 3 × queues × depth × W", with the two figures, "said in the daemon's help for the options". I read that as the help of `--depth` and `--read-ahead-kib`. It is a small change.
 
 The branch will need 410feea merged in, as with acf12bc. The ruling's second point is text. The first needs code and a test: a held read, a SIGTERM, an end within the bound, and the status line. The daemon rig's kill courses already show the device side of an end "as after a `kill -9`".
 
@@ -191,7 +191,12 @@ A window that holds a block that always fails (`NotFound`) is fetched whole agai
 ## How this was checked
 
 - **Gates**, on f82324d with rustc 1.100.1 (the current stable after `rustup update stable`), in a worktree of its own:
-  - GATE_DETAIL
+  - `cargo fmt --all -- --check`: clean.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0 in all four feature sets, plain and with each of `skyzfsd/test-hooks,skyzfs-local/test-hooks`, `skyzfs-ublk-sys/control-test-program` and `skyzfs-agent-cli/test-hooks`.
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`: exit 0 plain, and exit 0 with `skyzfsd/test-hooks,skyzfs-local/test-hooks`.
+  - Tests of the five crates this pull request changes (`skynbd-engine`, `skynbd-store`, `skyzfs-fetch`, `skyzfs-local`, `skyzfsd`): 699 passed, 0 failed, 5 ignored (kernel tests).
+  - The same tests with the test hooks (`-p skyzfs-local -p skyzfsd --features skyzfsd/test-hooks,skyzfs-local/test-hooks`): 620 passed, 0 failed, 1 ignored.
+  - `cargo test --workspace` did not complete locally, three times. The container's disk is shared with other builds, and each time my guard stopped the build when less than 2.5 GB was left, before any test ran. This is no fault of the branch. The whole workspace's tests rest on CI: `ci.yml`'s `test` and `unit-arm64` passed on this head.
 - **Plants.** Each plant was an exact replacement, applied only if the text occurred once. Then the crate's tests ran, and the file was restored. The unplanted baseline ran first, in the same build, and every test passed, the scratch tests included:
   - `skynbd-engine`: 107 passed.
   - `skyzfs-fetch`: 16 passed (15 and the N-2 scratch test).
