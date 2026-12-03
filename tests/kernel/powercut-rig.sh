@@ -90,7 +90,7 @@ dmsetup targets | grep -q '^log-writes' || need "no dm-log-writes target in this
 dmsetup targets | grep -q '^snapshot ' || need "no dm-snapshot target in this kernel"
 
 LOWER_LOOP=""; LOG_LOOP=""; LOWER_MOUNTED=""; SERVE_PID=""; LW_UP=""
-# shellcheck disable=SC2317 # the EXIT trap calls it
+# shellcheck disable=SC2317,SC2329 # the EXIT trap calls it
 cleanup() {
     local rc=$?
     set +e

@@ -40,6 +40,7 @@ is "bound_after_thaw: a read the same as the one before is not written" \
     "$(body_of bound_after_thaw | grep -c '\[ "\$cur" = "\$prev" \] || printf')" 1
 
 # bound_until_word, run: the lease is a word (`held`), not a number.
+# shellcheck disable=SC2329  # stubs that the eval'd function calls
 words=$(
     eval "$(body_of bound_until_word)"
     n=0; ustatus() { n=$((n + 1)); printf 'lease %s\n' "$([ "$n" -ge 3 ] && echo held || echo none)" > "$D/$1"; }
@@ -48,6 +49,7 @@ words=$(
     D=$(mktemp -d); bound_until_word s.txt lease held 60; echo "rc=$? n=$n"; rm -rf "$D"
 )
 is "bound_until_word: it reads until the key is the word" "$words" "rc=0 n=3"
+# shellcheck disable=SC2329  # stubs that the eval'd function calls
 words=$(
     eval "$(body_of bound_until_word)"
     ustatus() { echo 'lease 1' > "$D/$1"; }
