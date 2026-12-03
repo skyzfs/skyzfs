@@ -34,13 +34,18 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   commit head names: the base advanced with the last commit and was
   synced.
 - bases_advanced: serve 3's status counts at least one advance.
-- delta_only: serve 3 uploaded at least one cut, none whole, its last
-  rule delta.
-- delta_bound: serve 3's upload_blocks is at most the 4 KiB blocks the
-  cache volume's instances applied as writes (the request log, counted
-  with repeats): no absent block was uploaded. Where serve 3 counted a
-  mismatch (its delta then holds every present block, fetched ones
-  too), INFO.
+- delta_only: serve 3 uploaded at least one cut; with no whole one
+  among them, its last rule is delta. A whole cut is allowed: on a
+  cache volume the first cut of a cut state begun anew (a start with
+  no intent map to trust, a mismatch) counts the whole volume and holds
+  only its present blocks, uploaded as a delta onto the base
+  (CutState's present_only, M3.1c; serve 1's first cut was one in run
+  47160429413, 102 blocks).
+- delta_bound: no absent block was uploaded. serve 3's upload_blocks is
+  at most the 4 KiB blocks the cache volume's instances applied as
+  writes (the request log, counted with repeats), plus, for each whole
+  cut, the distinct blocks they read or wrote (the most a cut of the
+  present blocks can hold). Where serve 3 counted a mismatch, INFO.
 - at_rest: serve 3 at the end: upload_state idle, no cut held,
   upload_checked not no_descent, upload_eviction allowed.
 - nodeb_head: node B imports head read-only and finds the snapshot cend
@@ -189,23 +194,41 @@ def read_verdicts(text):
     return [(p[0], p[1] if len(p) > 1 else '') for p in (ln.split('\t', 1) for ln in text.splitlines()) if p[0]]
 
 
-def applied_write_blocks(text):
-    """The request log -> the 4 KiB blocks its instances applied as
-    writes, write-zeroes and discards, counted with repeats: the bound on
-    what delta cuts of those writes can hold."""
-    n = 0
+def _committed(text):
+    """The request log -> (op, first block, last block) of each request
+    the cache volume's instances answered (its `commit` line, which
+    names the request's sectors; an `applied` line names none, only its
+    recv's tag)."""
+    out = []
     for k, ln in enumerate(text.splitlines()):
         f = ln.split('\t')
-        if len(f) < 8 or f[2] != 'applied':
-            continue
-        if f[4] not in ('write', 'write_zeroes', 'discard'):
+        if len(f) < 8 or f[2] != 'commit' or f[4] == 'flush':
             continue
         if not (f[5].isdigit() and f[6].isdigit()):
-            raise RigError(f'request log line {k + 1}: sector and count not numbers: {ln[:120]!r}')
+            raise RigError(f'request log line {k + 1}: a {f[4]} commit whose sector and count are not numbers: '
+                           f'{ln[:120]!r}')
         lo, cnt = int(f[5]) * SECTOR, int(f[6]) * SECTOR
         if cnt:
-            n += (lo + cnt - 1) // BLOCK - lo // BLOCK + 1
-    return n
+            out.append((f[4], lo // BLOCK, (lo + cnt - 1) // BLOCK))
+    return out
+
+
+def applied_write_blocks(text):
+    """The request log -> the 4 KiB blocks of the writes, write-zeroes
+    and discards its instances answered, counted with repeats: the bound
+    on what delta cuts of those writes can hold."""
+    return sum(hi - lo + 1 for op, lo, hi in _committed(text) if op in ('write', 'write_zeroes', 'discard'))
+
+
+def touched_blocks(text):
+    """The request log -> the distinct 4 KiB blocks its instances
+    answered a read or a write of: every block that can be present on
+    the cache volume, so the most one cut of its present blocks can
+    hold."""
+    seen = set()
+    for _op, lo, hi in _committed(text):
+        seen.update(range(lo, hi + 1))
+    return len(seen)
 
 
 def num(st, key):
@@ -263,7 +286,7 @@ def judge_course(f):
     out.append(('bases_advanced', 'ok' if adv and adv >= 1 else 'FAILED',
                 f'serve 3 advanced the base {st.get("upload_bases_advanced", "(not said)")} times'))
     up, whole, rule = num(st, 'uploaded'), num(st, 'uploaded_whole'), st.get('upload_rule')
-    ok = bool(up) and whole == 0 and rule == 'delta'
+    ok = bool(up) and whole is not None and (whole > 0 or rule == 'delta')
     out.append(('delta_only', 'ok' if ok else 'FAILED',
                 f'serve 3 uploaded {st.get("uploaded")}, {st.get("uploaded_whole")} whole, last rule {rule}'))
     blocks, mism = num(st, 'upload_blocks'), num(st, 'upload_mismatches')
@@ -273,10 +296,12 @@ def judge_course(f):
         out.append(('delta_bound', 'INFO', f'{blocks} blocks uploaded after {mism} mismatches (a mismatch\'s delta '
                     f'holds every present block, fetched ones too); {f["written"]} blocks written'))
     else:
-        ok = blocks <= f['written']
+        bound = f['written'] + (whole or 0) * f['touched']
+        ok = blocks <= bound
         out.append(('delta_bound', 'ok' if ok else 'FAILED',
-                    f'{blocks} blocks uploaded by serve 3, {f["written"]} 4 KiB blocks applied as writes on the '
-                    'cache volume' + ('' if ok else ': more than were written, so absent blocks went up')))
+                    f'{blocks} blocks uploaded by serve 3 in {up} cuts ({whole} whole), at most {bound}: '
+                    f'{f["written"]} 4 KiB blocks applied as writes on the cache volume, and {f["touched"]} '
+                    'read or written for each whole cut' + ('' if ok else ': more, so absent blocks went up')))
     bad = []
     if st.get('upload_state') != 'idle':
         bad.append(f'upload_state {st.get("upload_state")}')
@@ -438,7 +463,8 @@ def main():
                      end_log=read_log(text(cdir, 'end-log.txt')),
                      end_log_rc=text(cdir, 'end-log.txt.rc').strip(),
                      end=read_status(text(cdir, 'end-status.txt')),
-                     written=applied_write_blocks(text(rdir, 'requests.tsv')))
+                     written=applied_write_blocks(text(rdir, 'requests.tsv')),
+                     touched=touched_blocks(text(rdir, 'requests.tsv')))
             for line in judge_course(f):
                 rep.put(*line)
             import nodeb_check

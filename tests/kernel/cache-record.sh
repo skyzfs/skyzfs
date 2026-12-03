@@ -100,9 +100,15 @@ cache_log() {
     printf '%s\n' "$rc" > "$CDIR/$1.rc"
 }
 # K: `skyzfsd volume` of the serve running, into DIR/c/volume-K.txt.
+# K [soft]: serve K's `skyzfsd volume` into volume-K.txt. With soft, a
+# failure is left in the file for the check (which reads no base there
+# and says so) and the course goes on: serve 2 may die at its hook
+# before it answers, and a course that ended there would leave the pool
+# imported on a device with no server for the next course (run
+# 47160429413: every course after cput failed at zpool create).
 cache_volume() {
-    timeout 30 "$SKYZFSD" volume --dir "$VOL" --run-dir "$RUN" > "$CDIR/volume-$1.txt" 2>&1 \
-        || rig_error "skyzfsd volume of serve $1 failed: $(tail -n 2 "$CDIR/volume-$1.txt")"
+    timeout 30 "$SKYZFSD" volume --dir "$VOL" --run-dir "$RUN" > "$CDIR/volume-$1.txt" 2>&1 && return 0
+    [ "${2:-}" = soft ] || rig_error "skyzfsd volume of serve $1 failed: $(tail -n 2 "$CDIR/volume-$1.txt")"
 }
 # K: stop the serve running with SIGTERM; exit 0 or a verdict. The
 # device stays, for the next serve to take over.
@@ -187,10 +193,19 @@ cache_kill() {
     cache_writer
     cache_uploaded up-1.txt 1 300 \
         || cache_verdict uploads "serve 1 of the cache volume uploaded no cut in 300 s with a writer on the pool"
+    # Serve 1 is stopped at rest, every cut uploaded and let go, so that
+    # serve 2 has nothing to upload until the writer starts again: its
+    # hook cannot fire before its base is read (in run 47160429413 put:1
+    # fired 62 ms after serve 2 took the device over, with the writer
+    # going and serve 1's last cuts still to upload).
+    cache_writer_end
+    drain kill-pre-drain.txt idle 1
+    cp "$RDIR/kill-pre-drain.txt" "$CDIR/kill-pre-drain.txt"
     cache_stop 1
     if [ "$point" = kill ]; then SERVE_ARGS=(); else SERVE_ARGS=(--kill-at-upload "$point"); fi
     serve_start 2
-    cache_volume 2
+    cache_volume 2 soft
+    cache_writer
     if [ "$point" = kill ]; then
         if cache_uploaded up-2.txt 1 "$CACHE_KILL_WAIT_S"; then
             kill -9 "$SERVE_PID" 2>/dev/null && how=rig

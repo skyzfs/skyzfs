@@ -41,6 +41,7 @@ run_kill() { # point scen up1 up2 -> files in $T/k
         cache_volume() { echo "volume $1" >> "$T/k/steps"; }
         cache_log() { echo "log $1" >> "$T/k/steps"; }
         nbrow() { : > "$RDIR/$1"; echo "row $1" >> "$T/k/steps"; }
+        drain() { : > "$RDIR/$1"; echo "drain $1 $2 $3" >> "$T/k/steps"; }
         status_until() {
             local up=$UP1
             [ "$1" != up-2.txt ] || up=$UP2
@@ -78,9 +79,9 @@ is "a hook that fires: serve 2 has the point, serves 1 and 3 none" \
     "$(cat "$T/k/args.1")|$(cat "$T/k/args.2")|$(cat "$T/k/args.3")" "|--kill-at-upload swap:1|"
 is "a hook that fires: 137 by the hook" "$(cat "$T/k/c/kill.tsv")" "swap:1	137	hook"
 is "a hook that fires: no verdict" "$(pins)" ""
-is "a hook that fires: serve 1 uploads and stops before serve 2; the row and log after the kill, before serve 3" \
+is "a hook that fires: serve 1 uploads, its writer ends and it drains before its stop; serve 2's base read before its writer; the row and log after the kill, before serve 3" \
     "$(tr '\n' ' ' < "$T/k/steps")" \
-    "serve 1 writer status up-1.txt stop 1 serve 2 volume 2 row kill-row.txt log kill-log.txt serve 3 writer-end "
+    "serve 1 writer status up-1.txt writer-end drain kill-pre-drain.txt idle 1 stop 1 serve 2 volume 2 writer row kill-row.txt log kill-log.txt serve 3 writer-end "
 
 run_kill pending:1 never 1 1
 is "a hook that never fires: the course goes on" "$(cat "$T/k/rc")" 0
@@ -101,6 +102,19 @@ is "ckill, serve 2 uploads nothing: verdicts uploads and killed_at_point, the ri
 run_kill put:1 fires 0 1
 is "serve 1 uploads nothing: a verdict, and the course goes on to its point" \
     "$(pins)|$(cat "$T/k/c/kill.tsv")" "uploads |put:1	137	hook"
+
+# serve 2's base: a failed read is left for the check, not the rig's
+# error (a hook may kill serve 2 before it answers); serve 1's is not.
+(
+    RECS=""; UPLOAD=1
+    . "$SCRIPT"
+    CDIR=$T; VOL=$T/none; RUN=$T/none; SKYZFSD=false
+    rig_error() { echo "rig_error"; exit 2; }
+    cache_volume 2 soft && echo "soft goes on"
+    cache_volume 1
+    echo "not reached"
+) > "$T/vol.out" 2>&1
+is "cache_volume: soft goes on after a failed read, plain is the rig's error" "$(tr '\n' ' ' < "$T/vol.out")" "soft goes on rig_error "
 
 # The points.
 (

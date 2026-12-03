@@ -49,7 +49,7 @@ def facts(point, **kw):
         end = chain((H[4], 20), (H[3], 15), (H[1], 10), (H[0], 5))
     f = {'point': point, 'seed_head': seed, 'base_ref': seed, 'vol1': seed, 'vol2': b2, 'vol4': H[4],
          'kill': (point, '137', 'rig' if point == 'kill' else 'hook'), 'kill_head': kill_head, 'kill_log': kill_log,
-         'end_log': cc.read_log(log_text(end)), 'end_log_rc': '0', 'end': dict(END), 'written': 500,
+         'end_log': cc.read_log(log_text(end)), 'end_log_rc': '0', 'end': dict(END), 'written': 500, 'touched': 300,
          'seed_sums': dict(SEED_SUMS), 'read_sums': dict(SEED_SUMS)}
     f.update(kw)
     return f
@@ -101,17 +101,29 @@ class Readers(unittest.TestCase):
         with self.assertRaises(cc.RigError):
             cc.read_kill('swap:1\t137\n')
 
-    def test_applied_write_blocks_counts_4k_blocks_with_repeats(self):
-        log = ('1\t9\tapplied\t0\twrite\t0\t8\t0\n'      # one block
-               '2\t9\tapplied\t1\twrite\t0\t8\t0\n'      # the same again
-               '3\t9\tapplied\t2\twrite\t4\t8\t0\n'      # 2 KiB in, across two blocks
-               '4\t9\tapplied\t3\tread\t0\t8\t0\n'       # a read
-               '5\t9\treceived\t4\twrite\t0\t8\t0\n'     # not applied
-               '6\t9\tapplied\t5\tdiscard\t16\t16\t0\n'  # two blocks
-               '7\t9\tapplied\t6\tflush\t0\t0\t0\n')
-        self.assertEqual(cc.applied_write_blocks(log), 1 + 1 + 2 + 2)
+    # The daemon's request log as run 47160429413 wrote it: recv and
+    # commit lines name the sectors, an applied line names only the tag.
+    LOG = ('1\t9\trecv\t0\twrite\t0\t8\t-\n'
+           '2\t9\tapplied\t0\twrite\t-\t-\t-\tad7facb2586fc6e9\n'
+           '3\t9\tcommit\t0\twrite\t0\t8\t4096\n'          # one block
+           '4\t9\tcommit\t1\twrite\t0\t8\t4096\n'          # the same again
+           '5\t9\tcommit\t2\twrite\t4\t8\t4096\n'          # 2 KiB in, across two blocks
+           '6\t9\tcommit\t3\tread\t32\t16\t8192\n'         # a read of two blocks
+           '7\t9\trecv\t4\twrite\t64\t8\t-\n'              # received, never answered
+           '8\t9\tcommit\t5\tdiscard\t16\t16\t0\n'         # two blocks
+           '9\t9\tcommit\t6\tflush\t0\t0\t0\n')
+
+    def test_applied_write_blocks_counts_answered_writes_with_repeats(self):
+        self.assertEqual(cc.applied_write_blocks(self.LOG), 1 + 1 + 2 + 2)
         with self.assertRaises(cc.RigError):
-            cc.applied_write_blocks('1\t9\tapplied\t0\twrite\tx\t8\t0\n')
+            cc.applied_write_blocks('1\t9\tcommit\t0\twrite\tx\t8\t0\n')
+
+    def test_an_applied_line_without_sectors_is_not_an_error(self):
+        self.assertEqual(cc.applied_write_blocks('1\t9\tapplied\t29\twrite\t-\t-\t-\tab,cd\n'), 0)
+
+    def test_touched_blocks_counts_distinct_blocks_read_or_written(self):
+        # Blocks 0 and 1 (writes), 4 and 5 (the read), 2 and 3 (the discard).
+        self.assertEqual(cc.touched_blocks(self.LOG), 6)
 
 
 class Course(unittest.TestCase):
@@ -192,10 +204,13 @@ class Course(unittest.TestCase):
     def test_status_lines(self):
         cases = [('bases_advanced', {'upload_bases_advanced': '0'}),
                  ('bases_advanced', {'upload_bases_advanced': ''}),
-                 ('delta_only', {'uploaded_whole': '1'}),
                  ('delta_only', {'upload_rule': 'whole'}),
                  ('delta_only', {'uploaded': '0'}),
+                 ('delta_only', {'uploaded_whole': ''}),
                  ('delta_bound', {'upload_blocks': '501'}),
+                 # A whole cut may hold the present blocks (300 read or
+                 # written), no more.
+                 ('delta_bound', {'uploaded_whole': '1', 'upload_rule': 'whole', 'upload_blocks': '801'}),
                  ('at_rest', {'upload_state': 'no_descent'}),
                  ('at_rest', {'cuts_held': '1'}),
                  ('at_rest', {'upload_checked': 'no_descent'}),
@@ -205,6 +220,12 @@ class Course(unittest.TestCase):
             end = dict(END)
             end.update(change)
             self.assertEqual(verdicts(cc.judge_course(facts('put:1', end=end)))[key], 'FAILED', change)
+
+    def test_a_whole_cut_of_the_present_blocks_passes(self):
+        # Serve 1's first cut in run 47160429413: rule whole, 102 blocks.
+        end = dict(END, uploaded_whole='1', upload_rule='whole', upload_blocks='800')
+        v = verdicts(cc.judge_course(facts('put:1', end=end)))
+        self.assertEqual((v['delta_only'], v['delta_bound']), ('ok', 'ok'))
 
     def test_delta_bound_after_a_mismatch_is_info(self):
         end = dict(END, upload_blocks='900', upload_mismatches='1')
