@@ -83,7 +83,7 @@ I formed my view from the diff and design §5.2, §5.4 and §9 before I read the
 - **Where.** `tests/kernel/test_restore_check.py:242` gives `'altroot': '/alt'`, and `browse_mount` runs `os.makedirs(target)` on the real file system (`restore_agent.py:460-461`).
 - **Seen.**
   - The job "the stand-in's and the check's logic (no kernel)" failed on the head (143913780663, and 143913467591 in the push run): `PermissionError: [Errno 13] Permission denied: '/alt'` in `test_browse_mounts_each_t_read_only_at_its_place` and `test_browse_head_mounts_the_live_datasets`.
-  - `lint` in `ci.yml` runs the same file and was still running when I wrote this; I expect it to fail the same way.
+  - `lint` in `ci.yml` (143915498886) failed the same way at its `test_restore_check.py` step: the same two `PermissionError`s, `FAILED (errors=2)`.
   - As root the suite passes, and it leaves `/alt` behind with seven empty directories in it.
 - **Fix** (vicaya's too): put the altroot under the test's `self.work` and pass it to `FakeZfs` (`:194`, `:201`).
 - **Certainty:** high. The CI log shows it.
@@ -194,12 +194,11 @@ I formed my view from the diff and design §5.2, §5.4 and §9 before I read the
   - The containment of a manifest's mountpoint under the altroot: low for a stand-in. The real agent must check it, since a pool's administrator sets those values and a restore runs as root elsewhere.
 - **Disagree: mirrored log vdevs** (`restore_agent.py:531`). As far as I know, `zpool status -g` prints every vdev as its GUID, interior vdevs included: `zpool_vdev_name` takes its GUID branch before it falls back to the type name, so a mirror is a number there too. Certainty: medium; not run. The product's layout has one log device anyway.
 
-### CI on e21e193 (read at 01:10 UTC)
+### CI on e21e193 (read at 01:15 UTC)
 
-- **The restore rig:**
-  - both kernel jobs are red, read from their tables (F1);
-  - its unit job is red (F2);
-  - `lint` (`ci.yml`) was still running; it runs the same unit file.
+- **Red, from this package:**
+  - the restore rig's two kernel jobs, read from their tables (F1);
+  - the restore rig's unit job, and `lint` in `ci.yml` (F2).
 - **Green:**
   - `shellcheck`;
   - the cut rig's upload job;
