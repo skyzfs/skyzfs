@@ -228,6 +228,7 @@ for r in $RECS; do [[ " $KNOWN " == *" $r "* ]] || { echo "no recording $r (ther
 # The agent rig's bound course, which uses them too.
 # shellcheck source=tests/kernel/bound-record.sh
 . "$HERE/bound-record.sh"
+# shellcheck source=tests/kernel/cache-record.sh
 . "$HERE/cache-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
