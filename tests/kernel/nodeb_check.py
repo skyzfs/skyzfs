@@ -61,7 +61,6 @@ published cut passed and every control was caught where expected. Exit
 exception ends in, and a multihost pool, which node B cannot import
 read-only yet.
 """
-import hashlib
 import os
 import re
 import shutil
@@ -92,6 +91,31 @@ EXPECTED = {
     'hole': ('import', 'mount', 'files', 'copies'),
 }
 CLEAN = {'early': ('import', 'copies')}
+# The reader of a mounted snapshot's files, run as a child (snapshot_files):
+# one line per regular file, `H<tab>name<tab>sha256`, or `E<tab>name<tab>error`
+# for the first that cannot be read, and then it stops.
+DIGEST = r'''import hashlib, os, sys
+d = sys.argv[1]
+try:
+    names = sorted(os.listdir(d))
+except OSError as e:
+    print(f"E\t.\t{e}", flush=True)
+    sys.exit(0)
+for fn in names:
+    p = os.path.join(d, fn)
+    h = hashlib.sha256()
+    try:
+        if not os.path.isfile(p):
+            continue
+        with open(p, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+    except OSError as e:
+        print(f"E\t{fn}\t{e}", flush=True)
+        sys.exit(0)
+    print(f"H\t{fn}\t{h.hexdigest()}", flush=True)
+'''
+FILES_S = 600
 # zdb's abort on an assertion: on a control's image, damaged on purpose,
 # a catch, as in the replay rig (replay_check.tally_control). Any other
 # error of the rig in the every-copy check stays the rig's error, on a
@@ -323,6 +347,7 @@ class NodeB:
             raise RigError(f'losetup: {out.strip()}')
         loop = out.strip()
         mounted = imported = False
+        pending = None
         try:
             rc, out, _ = run(['zpool', 'import', '-d', loop, '-o', 'readonly=on', '-o', 'cachefile=none', '-N', '-f',
                               '-R', self.alt] + (['-m'] if self.logdev else []) + [POOL], 180)
@@ -352,28 +377,37 @@ class NodeB:
                 return
             mounted = True
             seen.put('mount', True, 'read-only')
+            # The files are read in a child under a limit, not here: a read
+            # of a damaged pool can sleep in the kernel for good, and the
+            # rig with it (run 47041021840, the power-cut rig's control).
+            rc, out, _ = run([sys.executable, '-I', '-c', DIGEST, self.mnt], FILES_S)
+            if rc:
+                raise RigError(f'reading the files of {POOL}@{snap}: '
+                               f'{replay_check.stage("files", rc) if rc in replay_check.RIG_RC else f"exit {rc}"}: '
+                               f'{flat(out)[-400:]}')
             got = {}
-            for fn in sorted(os.listdir(self.mnt)):
-                p = os.path.join(self.mnt, fn)
-                if not os.path.isfile(p):
-                    continue
-                h = hashlib.sha256()
-                try:
-                    with open(p, 'rb') as f:
-                        for b in iter(lambda: f.read(1 << 20), b''):
-                            h.update(b)
-                except OSError as e:
-                    seen.put('files', False, f'reading {fn}: {e}')
+            for ln in out.splitlines():
+                f = ln.split('\t', 2)
+                if len(f) != 3 or f[0] not in ('H', 'E'):
+                    raise RigError(f'reading the files of {POOL}@{snap}: a line that is not the reader\'s: {ln!r}')
+                if f[0] == 'E':
+                    seen.put('files', False, f'reading {f[1]}: {f[2]}')
                     return
-                got[fn] = h.hexdigest()
+                got[f[1]] = f[2]
             seen.put('files', *compare(want, got))
+        except RigError as e:
+            pending = e
+            raise
         finally:
             if mounted:
                 run(['umount', self.mnt], 60)
             if imported:
                 erc, eout, _ = run(['zpool', 'export', POOL], 120)
                 if erc:
-                    raise RigError(f'zpool export: {eout.strip()[-300:]}')
+                    # A reader left behind holds the pool: the error that
+                    # left it is said first, not lost to the export's.
+                    said = f'zpool export: {eout.strip()[-300:]}'
+                    raise RigError(f'{pending}; then {said}' if pending else said)
             run(['losetup', '-d', loop])
 
 

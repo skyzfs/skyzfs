@@ -5,6 +5,7 @@
 """
 import inspect
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1208,6 +1209,45 @@ class Log(unittest.TestCase):
         self.assertLess(t, 10)
         rc, out, _ = replay_check.run(['sleep', '30'], timeout=1)       # nothing captured
         self.assertEqual((rc, out), (124, '\nTIMEOUT after 1s'))
+
+    def test_run_does_not_wait_for_what_a_child_left_holding_its_output(self):
+        # The output goes to a file: a child that has ended is not waited
+        # for while one it started still holds the output open.
+        rc, out, t = replay_check.run(['sh', '-c', 'sleep 4 & echo started'], timeout=20)
+        self.assertEqual((rc, out), (0, 'started\n'))
+        self.assertLess(t, 3)
+
+    def test_run_leaves_behind_a_child_that_a_kill_does_not_end(self):
+        # A child asleep in the kernel outlives SIGKILL (run 47041021840:
+        # two hours in node B's read of a damaged pool). run() gives it
+        # KILL_WAIT_S, then returns 124 with what it was doing.
+        killed = []
+
+        class Unkillable:
+            def __init__(self, cmd, stdout, stderr):
+                stdout.write(b'partial\r\n')
+                stdout.flush()
+                self.pid, self.returncode = os.getpid(), None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired('x', timeout)
+
+            def kill(self):
+                killed.append(True)
+        saved = (replay_check.subprocess.Popen, replay_check.KILL_WAIT_S)
+        replay_check.subprocess.Popen, replay_check.KILL_WAIT_S = Unkillable, 0
+        try:
+            rc, out, t = replay_check.run(['anything'], timeout=1)
+        finally:
+            replay_check.subprocess.Popen, replay_check.KILL_WAIT_S = saved
+        self.assertEqual((rc, killed), (124, [True]))
+        self.assertTrue(out.startswith('partial\n\nTIMEOUT after 1s; still there 0s after SIGKILL, left behind: '
+                                       'stat R; wchan '), out)
+        self.assertIn('; stack ', out)
+        self.assertLess(t, 5)
+
+    def test_stuck_says_what_it_could_not_read(self):
+        self.assertEqual(replay_check.stuck(2 ** 31 - 1).count('unread'), 3)
 
     def test_run_reports_other_trouble_as_a_result(self):
         self.assertEqual(replay_check.run(['/nonexistent/skz-command'])[0], 127)
