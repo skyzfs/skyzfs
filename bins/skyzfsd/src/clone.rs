@@ -113,11 +113,12 @@ pub enum Step {
     Head,
     /// The snapshot's manifest was written to `--manifest-out`.
     Manifest,
-    /// The volume was made in the directory.
-    Volume,
     /// The record of what it was cloned from was written in the
-    /// directory, before the file `remote`.
+    /// directory, first of all there, before the volume.
     Record,
+    /// The volume was made in the directory, beside its record and
+    /// before the file `remote`.
+    Volume,
 }
 
 impl Step {
@@ -129,8 +130,8 @@ impl Step {
         Step::Commit,
         Step::Head,
         Step::Manifest,
-        Step::Volume,
         Step::Record,
+        Step::Volume,
     ];
 
     /// Its name, as `--kill-at` takes it and the kill's line says it.

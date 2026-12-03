@@ -13,10 +13,12 @@
 //!
 //! # The file
 //!
-//! UTF-8 text, eight lines, each ending in a line feed:
+//! UTF-8 text, ten lines, each ending in a line feed:
 //!
 //! ```text
 //! skyzfs-clone 1
+//! volume pg-clone
+//! volume-id 7Q4M0ZC9A3V5K8B2N6R1T0W4XE
 //! source pg-data
 //! source-id 4C8DB5WVJ4ZQ9Q5N3V2M1T0R8S
 //! snapshot t
@@ -28,8 +30,16 @@
 //!
 //! Hashes and commits are 64 lowercase hex digits. A file of another
 //! version, or that is not exactly these lines in this order, is
-//! refused, as is one whose source id is not its name's. It is written
-//! whole under [`CLONE_NEW`], synced, renamed, and the directory synced.
+//! refused, as is one whose source id or volume id is not its name's.
+//! It is written whole under [`CLONE_NEW`], synced, renamed, and the
+//! directory synced.
+//!
+//! `volume` is the clone's own name in the bucket. The file is written
+//! first, before the volume beside it (the lead's ruling on the clone
+//! cut off after its place, #210), so a directory that holds a volume
+//! and this file names the clone it is; the same command finds its own
+//! by the whole record, the clone's name, the source, the snapshot, its
+//! commit and the clone's first commit, and takes it again.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -51,6 +61,8 @@ const FIRST_LINE: &str = "skyzfs-clone 1";
 /// What a clone was made from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
+    /// The clone's name in the bucket.
+    pub volume: String,
     /// The source volume's name in the bucket.
     pub source: String,
     /// The snapshot's name (`snap/<snapshot>`).
@@ -66,9 +78,10 @@ pub struct Record {
 }
 
 impl Record {
-    /// The record of `cloned`, made from `source`.
-    pub fn of(source: &Source, cloned: &Cloned) -> Self {
+    /// The record of `cloned`, the clone `volume` made from `source`.
+    pub fn of(volume: &str, source: &Source, cloned: &Cloned) -> Self {
         Self {
+            volume: volume.to_owned(),
             source: source.name.clone(),
             snapshot: source.snapshot.clone(),
             commit: cloned.commit,
@@ -81,8 +94,10 @@ impl Record {
     /// The file's bytes.
     pub fn encode(&self) -> String {
         format!(
-            "{FIRST_LINE}\nsource {}\nsource-id {}\nsnapshot {}\ncommit {}\nmanifest-len {}\n\
-             manifest-hash {}\nbase {}\n",
+            "{FIRST_LINE}\nvolume {}\nvolume-id {}\nsource {}\nsource-id {}\nsnapshot {}\n\
+             commit {}\nmanifest-len {}\nmanifest-hash {}\nbase {}\n",
+            self.volume,
+            crate::remote::volume_id(&self.volume).0,
             self.source,
             crate::remote::volume_id(&self.source).0,
             self.snapshot,
@@ -114,6 +129,8 @@ impl Record {
                 .and_then(|rest| rest.strip_prefix(' '))
                 .ok_or_else(|| format!("{line:?} where the line {key:?} belongs"))
         };
+        let volume = value("volume")?.to_owned();
+        let volume_id = value("volume-id")?.to_owned();
         let source = value("source")?.to_owned();
         let source_id = value("source-id")?.to_owned();
         let snapshot = value("snapshot")?.to_owned();
@@ -126,6 +143,7 @@ impl Record {
         if lines.next().is_some() {
             return Err("a line after the base".into());
         }
+        crate::remote::check_name(&volume).map_err(|e| e.to_string())?;
         crate::remote::check_name(&source).map_err(|e| e.to_string())?;
         if !skyzfs_upload::publish::valid_name(&snapshot) {
             return Err(format!("the snapshot {snapshot:?} is no snapshot's name"));
@@ -136,7 +154,14 @@ impl Record {
                 "the source id {source_id} is not the volume {source:?}'s ({id})"
             ));
         }
+        let id = crate::remote::volume_id(&volume).0.to_string();
+        if volume_id != id {
+            return Err(format!(
+                "the volume id {volume_id} is not the volume {volume:?}'s ({id})"
+            ));
+        }
         let record = Self {
+            volume,
             source,
             snapshot,
             commit,
@@ -205,6 +230,7 @@ mod tests {
 
     fn sample() -> Record {
         Record {
+            volume: "pg-clone".into(),
             source: "pg-data".into(),
             snapshot: "t.1".into(),
             commit: [3; 32],
@@ -223,8 +249,9 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "skyzfs-clone 1\nsource pg-data\nsource-id {}\nsnapshot t.1\ncommit {}\n\
-                 manifest-len 30\nmanifest-hash {}\nbase {}\n",
+                "skyzfs-clone 1\nvolume pg-clone\nvolume-id {}\nsource pg-data\nsource-id {}\n\
+                 snapshot t.1\ncommit {}\nmanifest-len 30\nmanifest-hash {}\nbase {}\n",
+                crate::remote::volume_id("pg-clone").0,
                 crate::remote::volume_id("pg-data").0,
                 "03".repeat(32),
                 "a5".repeat(32),
@@ -240,15 +267,23 @@ mod tests {
     }
 
     /// Anything but exactly what `encode` writes is refused: another
-    /// version, a line missing, added or out of place, a source id that
-    /// is not the name's, a hash that is not 64 lowercase hex digits, a
-    /// number spelled otherwise, no last line feed.
+    /// version, a line missing, added or out of place, a source id or a
+    /// volume id that is not its name's, a name that is no volume's, a
+    /// hash that is not 64 lowercase hex digits, a number spelled
+    /// otherwise, no last line feed.
     #[test]
     fn a_record_not_as_written_is_refused() {
         let good = sample().encode();
         let id = crate::remote::volume_id("pg-data").0.to_string();
         let other_id = crate::remote::volume_id("pg-other").0.to_string();
+        let clone_id = crate::remote::volume_id("pg-clone").0.to_string();
         let bad = [
+            good.replace(
+                &format!("volume-id {clone_id}"),
+                &format!("volume-id {other_id}"),
+            ),
+            good.replace("volume pg-clone\n", ""),
+            good.replace("volume pg-clone", "volume -pg"),
             good.replace("skyzfs-clone 1", "skyzfs-clone 2"),
             good.replace("skyzfs-clone 1\n", ""),
             good.replace(&format!("source-id {id}"), &format!("source-id {other_id}")),
@@ -263,7 +298,7 @@ mod tests {
             good.trim_end_matches('\n').to_owned(),
             {
                 let mut lines: Vec<&str> = good.lines().collect();
-                lines.swap(4, 5);
+                lines.swap(6, 7);
                 format!("{}\n", lines.join("\n"))
             },
         ];

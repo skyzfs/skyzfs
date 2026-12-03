@@ -165,7 +165,7 @@ pub const USAGE: &str = "usage:
 /// what a build takes (`serve --help`, a usage error, prints it).
 pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
   skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
-  skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|volume|record]
+  skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]

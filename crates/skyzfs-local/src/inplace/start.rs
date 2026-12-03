@@ -382,7 +382,7 @@ pub fn create_cache<D: Dir>(
         dir,
         config,
         false,
-        Some((base_commit, &[])),
+        Some((base_commit, &[], &[])),
         Mutants::default(),
     )
 }
@@ -400,17 +400,25 @@ type Given<'a> = &'a [(u64, &'a [u8])];
 /// evicts a block yet (N3 is later), so present is what "pinned" means
 /// for now. A range that is not whole blocks within the volume, or that
 /// is empty, is refused with nothing made ([`OpenError::InvalidConfig`]).
+///
+/// `beside` names files that the caller writes into the directory
+/// before the volume and keeps beside it (`skyzfsd clone`'s record,
+/// which it writes first so that a clone cut off part way is known
+/// again): a directory that holds them and no volume is not refused as
+/// holding a stranger's file, and the creation neither removes nor
+/// touches them. Any other name is refused as by [`create`].
 pub fn create_cache_given<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     base_commit: [u8; 32],
     given: &[(u64, &[u8])],
+    beside: &[&str],
 ) -> Result<Volume, OpenError> {
     make(
         dir,
         config,
         false,
-        Some((base_commit, given)),
+        Some((base_commit, given, beside)),
         Mutants::default(),
     )
 }
@@ -431,13 +439,24 @@ fn make<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     zero_fill: bool,
-    cache: Option<([u8; 32], Given<'_>)>,
+    cache: Option<([u8; 32], Given<'_>, &[&str])>,
     mutants: Mutants,
 ) -> Result<Volume, OpenError> {
     if cache.is_some() && (zero_fill || config.base != Base::Empty) {
         return Err(OpenError::InvalidConfig);
     }
-    let given = cache.map_or(&[][..], |(_, given)| given);
+    let given = cache.map_or(&[][..], |(_, given, _)| given);
+    let beside = cache.map_or(&[][..], |(_, _, beside)| beside);
+    // The names a creation does not refuse: its own leftovers, and what
+    // the caller keeps beside the volume.
+    let stranger = |names: &[String]| {
+        let names: Vec<String> = names
+            .iter()
+            .filter(|name| !beside.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        stranger(&names).is_some()
+    };
     let size = config.size_mib.saturating_mul(SIZE_UNIT);
     let whole = |at: u64, len: u64| {
         len > 0
@@ -480,7 +499,7 @@ fn make<D: Dir>(
     if holds(&found, LEGACY_NAME) && !holds(&found, VOLUME_NAME) {
         return Err(VolumeError::Legacy.into());
     }
-    if !holds(&found, VOLUME_NAME) && stranger(&found).is_some() {
+    if !holds(&found, VOLUME_NAME) && stranger(&found) {
         return Err(OpenError::NotEmpty);
     }
     let _lock = lock(dir)?;
@@ -491,7 +510,7 @@ fn make<D: Dir>(
     if holds(&names, LEGACY_NAME) {
         return Err(VolumeError::Legacy.into());
     }
-    if stranger(&names).is_some() {
+    if stranger(&names) {
         return Err(OpenError::NotEmpty);
     }
     // What is here under one of a creation's own names is left from a
@@ -528,7 +547,7 @@ fn make<D: Dir>(
     drop(home);
     dir.rename(HOME_NEW_NAME, HOME_NAME).map_err(&creating)?;
     dir.sync().map_err(&creating)?;
-    if let Some((commit, given)) = cache {
+    if let Some((commit, given, _)) = cache {
         create_present(dir, &volume, commit, given, mutants)
             .map_err(io_error("creating the present map"))?;
     }

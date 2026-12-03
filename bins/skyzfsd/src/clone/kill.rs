@@ -2,13 +2,15 @@
 //! `clkill`): the clone's objects and refs, wrapped so that the daemon
 //! is killed, as `kill -9` would, right after the named step of
 //! [`place`](super::place) has landed in object storage. The steps after
-//! the place (the manifest file, the volume, the record) are killed at
+//! the place (the manifest file, the record, the volume) are killed at
 //! by `clone` itself ([`crate::commands::clone_placed`]).
 //!
 //! A step that does not land (a conditional write that finds its object
 //! there, a pin refused) is not killed at: a clone taken again by the
 //! same command writes no superblock, so `--kill-at superblock` on it
-//! goes on to the end.
+//! goes on to the end. Likewise in the directory: a clone that finds
+//! the volume it left there writes no record and makes no volume, so
+//! `--kill-at record` or `--kill-at volume` on it goes on to the end.
 
 use std::ops::Range;
 use std::sync::Arc;

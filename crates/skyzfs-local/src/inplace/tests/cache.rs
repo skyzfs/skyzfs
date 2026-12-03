@@ -2279,7 +2279,7 @@ fn a_cache_volume_made_with_its_labels_reads_its_rings_at_the_first_start() {
     };
     let given = given_labels();
     let ranges: Vec<(u64, &[u8])> = given.iter().map(|(at, d)| (*at, d.as_slice())).collect();
-    create_cache_given(&disk, &config, COMMIT, &ranges).expect("a cache volume");
+    create_cache_given(&disk, &config, COMMIT, &ranges, &[]).expect("a cache volume");
     // Made and synced: what a power cut leaves is what was given.
     disk.power_cut(LoseAll);
     let (mut store, control) =
@@ -2334,12 +2334,69 @@ fn a_cache_volume_is_not_made_with_a_range_out_of_shape() {
         disk.set_page_size(4096);
         disk.set_block_size(Some(4096));
         let data = vec![0x5a; len];
-        let refused = create_cache_given(&disk, &config, COMMIT, &[(0, &block), (at, &data)]);
+        let refused = create_cache_given(&disk, &config, COMMIT, &[(0, &block), (at, &data)], &[]);
         assert!(
             matches!(refused, Err(OpenError::InvalidConfig)),
             "{at} {len}: {:?}",
             refused.map(|_| ())
         );
         assert!(disk.list().expect("list").is_empty(), "{at} {len}");
+    }
+}
+
+/// A file the caller names as kept beside the volume (`skyzfsd clone`'s
+/// record, written first) does not make the creation refuse the
+/// directory, and is left as it was; the same file not named, or any
+/// other, is refused with nothing made.
+#[test]
+fn a_cache_volume_is_made_beside_the_files_the_caller_keeps() {
+    let config = VolumeConfig {
+        volume: *b"a cloned volume.",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    let disk_with = |names: &[&str]| {
+        let disk = SimDisk::new(73);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        for name in names {
+            let mut file = disk.create(name).expect("a file");
+            file.extend(4096).expect("extended");
+            file.write_at(0, &[0x6b; 4096]).expect("written");
+            file.sync().expect("synced");
+        }
+        disk.sync().expect("synced");
+        disk
+    };
+    let block = vec![0x5a; BLOCK_USIZE];
+    let given: &[(u64, &[u8])] = &[(0, &block)];
+
+    let disk = disk_with(&["clone", "clone.new"]);
+    create_cache_given(&disk, &config, COMMIT, given, &["clone", "clone.new"])
+        .expect("made beside the caller's files");
+    for name in ["clone", "clone.new"] {
+        let file = disk.open(name).expect("kept");
+        let mut back = vec![0; 4096];
+        file.read_at(0, &mut back).expect("read");
+        assert!(back.iter().all(|b| *b == 0x6b), "{name} left as it was");
+    }
+    assert!(crate::volume::Volume::read(&disk).is_ok());
+
+    for (names, beside) in [
+        (&["clone"][..], &[][..]),
+        (&["clone", "other"][..], &["clone"][..]),
+    ] {
+        let disk = disk_with(names);
+        let refused = create_cache_given(&disk, &config, COMMIT, given, beside);
+        assert!(
+            matches!(refused, Err(OpenError::NotEmpty)),
+            "{names:?} beside {beside:?}: {:?}",
+            refused.map(|_| ())
+        );
+        let mut left = disk.list().expect("list");
+        left.sort_unstable();
+        assert_eq!(left, names, "nothing made");
     }
 }
