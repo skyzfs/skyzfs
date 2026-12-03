@@ -17,8 +17,12 @@ env:
 jobs:
   # Doc-only PR gate (same shape in e2e.yml and coverage.yml): `code` is
   # true when at least one changed file falls outside the documentation
-  # set (docs/, *.md, LICENSE), and every job below skips when a PR
-  # touches only docs. Skipped jobs report "skipped", which GitHub counts
+  # set (docs/, *.md, LICENSE) and contrib/ (programs with their own
+  # build and workflows, outside the cargo workspace, such as
+  # contrib/skyzfs-reguid; scripts/ci/docs-only.sh holds the same set),
+  # and every job below but `shellcheck` skips when a PR touches only
+  # those. `shellcheck` runs on every PR, since contrib/ may hold
+  # scripts. Skipped jobs report "skipped", which GitHub counts
   # as passing for required status checks — a `paths-ignore` trigger
   # filter would instead leave required checks pending forever. Pushes to
   # main always run everything (the test job writes the shared dev cache).
@@ -34,13 +38,27 @@ jobs:
         id: filter
         with:
           # `every`: a changed file counts as code only when it matches
-          # ALL the negated patterns, i.e. is none of the doc paths.
+          # ALL the negated patterns, i.e. is none of the excluded paths.
           predicate-quantifier: every
           filters: |
             code:
               - "!docs/**"
               - "!**/*.md"
               - "!LICENSE"
+              - "!contrib/**"
+
+  # Every shell script in the tree, contrib/ included, on every PR: not
+  # gated by `changes`, so a PR that touches only contrib/ (or only
+  # documentation) still lints the scripts it adds. Needs no toolchain or
+  # cache; shellcheck is preinstalled on ubuntu runners. No blanket
+  # excludes — deliberate idioms carry a targeted `# shellcheck
+  # disable=` with the reason at the site.
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: shellcheck
+        run: git ls-files '*.sh' | xargs -r shellcheck
 
   lint:
     needs: changes
@@ -85,12 +103,6 @@ jobs:
       - run: python3 tests/bench/test_embedded_python.py
       - run: python3 tests/bench/test_agent_noise.py
       - run: python3 tests/bench/test_store_delay_check.py
-      # First: needs no toolchain or cache, and the shell harness is
-      # ~4.6k lines nothing else lints. Preinstalled on ubuntu runners.
-      # No blanket excludes — deliberate idioms carry a targeted
-      # `# shellcheck disable=` with the reason at the site.
-      - name: shellcheck
-        run: git ls-files '*.sh' | xargs -r shellcheck
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

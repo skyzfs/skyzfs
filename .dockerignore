@@ -2,6 +2,9 @@ target/
 .git/
 docs/
 deploy/
+# Programs outside the cargo workspace (contrib/skyzfs-reguid), which the
+# image does not build.
+contrib/
 *.md
 # Test and bench sources never build inside the image (the build stage
 # compiles the two bins only), and keeping them out of the context is
