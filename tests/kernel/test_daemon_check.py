@@ -29,7 +29,8 @@ def cases(impl='reference'):
 
 RC = ('pin_refused_read_commit_taken_over', 'pin_refused_write_commit_taken_over',
       'pin_refused_flush_commit_taken_over', 'pin_refused_commit_at_a_stop_ends_8',
-      'pin_refused_fetch_at_a_start_gives_up_9', 'pin_refused_fetch_at_a_take_over_gives_up_9')
+      'pin_refused_fetch_at_a_start_gives_up_9', 'pin_refused_fetch_at_a_take_over_gives_up_9',
+      'pin_forced_stop_ends_11')
 
 
 def as_expected(impl='reference'):
@@ -49,6 +50,8 @@ def as_expected(impl='reference'):
         # The refused commits (M1.T35): the daemon's test hooks.
         for name in RC:
             r[name] = 'PASS: seen'
+        # The forced stop's control (M3.1c): the queue's hold is let go at a stop.
+        r['ctl_forced_stop_with_a_queue_hold'] = 'FAIL: seen'
         # The commands the driver ended (M1.3aa): counted by the daemon only.
         for name in ('pin_commands_failed_zero_a', 'pin_commands_failed_zero_b', 'pin_commands_failed_zero_e',
                      'pin_c_commands_failed_zero'):
@@ -148,6 +151,7 @@ class Cases(unittest.TestCase):
             r[name] = f'{dc.EXPECTED[name][1]}: seen'
         for name in RC:
             r[name] = 'PASS: exit 8, taken over'
+        r['ctl_forced_stop_with_a_queue_hold'] = 'FAIL: exit 0'
         _, differs, errors = dc.judge(r, self.C, impl='daemon')
         self.assertEqual(len(differs), 1)
         self.assertEqual(errors, [])
@@ -795,6 +799,41 @@ class RefusedCommit(unittest.TestCase):
 
     def test_they_are_check_e(self):
         for name in RC:
+            self.assertEqual(dc.EXPECTED[name][0], 'e', name)
+
+
+class ForcedStop(unittest.TestCase):
+    """Check e's forced stop (M3.1c): the pin PASS and the control FAIL on the daemon, both WAITING on the stand-in."""
+
+    def test_the_stand_in_waits(self):
+        r = as_expected('reference')
+        for name in ('pin_forced_stop_ends_11', 'ctl_forced_stop_with_a_queue_hold'):
+            self.assertEqual(r[name].split(':')[0], 'WAITING', name)
+        self.assertEqual(dc.judge(r, ALL)[1:], ([], []))
+
+    def test_a_stop_that_is_not_forced_differs(self):
+        r = as_expected('daemon')
+        r['pin_forced_stop_ends_11'] = 'FAIL: SIGTERM while a read was held in the store; serve ended with exit 0'
+        _, differs, errors = dc.judge(r, ALL, 'daemon')
+        self.assertEqual(errors, [])
+        self.assertEqual(len(differs), 1)
+        self.assertIn('pin_forced_stop_ends_11: expected PASS, got FAIL', differs[0])
+
+    def test_a_control_that_passes_differs(self):
+        r = as_expected('daemon')
+        r['ctl_forced_stop_with_a_queue_hold'] = 'PASS: exit 11'
+        _, differs, errors = dc.judge(r, ALL, 'daemon')
+        self.assertEqual(errors, [])
+        self.assertEqual(len(differs), 1)
+        self.assertIn('ctl_forced_stop_with_a_queue_hold: expected FAIL, got PASS', differs[0])
+
+    def test_waiting_on_the_daemon_is_the_rigs_error(self):
+        r = as_expected('daemon')
+        r['pin_forced_stop_ends_11'] = 'WAITING: the stand-in has no test hooks'
+        self.assertEqual(len(dc.judge(r, ALL, 'daemon')[2]), 1)
+
+    def test_they_are_check_e(self):
+        for name in ('pin_forced_stop_ends_11', 'ctl_forced_stop_with_a_queue_hold'):
             self.assertEqual(dc.EXPECTED[name][0], 'e', name)
 
 

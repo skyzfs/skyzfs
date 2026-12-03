@@ -215,6 +215,17 @@ EXPECTED = {
                                             'ends with 8 and not 0, and the take-over completes the write. A build '
                                             'whose stop drops what its last flush reaps (before 343dd01) ends 0: the '
                                             'negative control, by dispatch', 'WAITING'),
+    # M3.1b, M3.1c: a read held in the store (the daemon's test hook) when SIGTERM stops the server. The stand-in
+    # has no hooks.
+    'pin_forced_stop_ends_11': ('e', 'PASS', WAITING,
+                                'a read the store holds when SIGTERM stops the server with --stop-limit-s 2: serve '
+                                'waits the limit and no more than 5 s beyond it, ends with 11 and its line, its status '
+                                'says stop_forced 1 and stop_left 1 and not failed, the device waits QUIESCED with the '
+                                'read in it, and the next serve is handed the read and answers it with what was '
+                                'written, then stops in order (stop_forced 0)', 'WAITING'),
+    'ctl_forced_stop_with_a_queue_hold': ('e', 'FAIL', WAITING,
+                                          'control: a read held in the queue (--hold-one-request), which a stop lets '
+                                          'go, is not taken for a forced stop: serve stops in order with 0', 'WAITING'),
 
     # Check g (M1.T23): the disk under the home image fails for real (dm-error under an ext4 without a
     # journal), with the daemon's in-place store. The stand-in has no rule of its own here: WAITING.
