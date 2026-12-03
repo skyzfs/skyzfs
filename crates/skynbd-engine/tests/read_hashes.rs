@@ -340,3 +340,58 @@ async fn the_walk_of_a_commits_extents_checks_what_it_reads() {
         .unwrap();
     assert_refused(walk().await);
 }
+
+/// Puts at `emap/<at>` the emap of `from`, re-encoded to name `at`: an
+/// emap that decodes, passes `load_emap`'s checks of commit and grid,
+/// and maps `from`'s extents.
+async fn forge_emap(mem: &dyn ObjectStore, vol: VolumeId, from: CommitHash, at: CommitHash) {
+    let raw = mem.get(&keys::emap(vol, &from), None).await.unwrap();
+    let header = skynbd_format::decode_emap_header(&raw).unwrap();
+    let end = skynbd_format::emap_header_end(&raw).unwrap();
+    let shards = header
+        .shards
+        .iter()
+        .map(|&(off, len)| {
+            let at = end + off as usize;
+            (len > 0)
+                .then(|| skynbd_format::decode_emap_shard(&raw[at..at + len as usize]).unwrap())
+        })
+        .collect();
+    let bytes = skynbd_format::encode_emap(at, header.shard_bytes, header.objects, shards).unwrap();
+    mem.put(&keys::emap(vol, &at), bytes.into()).await.unwrap();
+}
+
+/// An emap's shard columns are tied to no node's hash, so an engine that
+/// takes one checks none of that shard's nodes; `use_emap: false` walks
+/// the tree (finding 4 of the review of M3.1b). The control: the same
+/// open with emaps taken reads the forged map.
+#[tokio::test]
+async fn an_open_that_takes_no_emap_reads_the_tree_and_not_a_forged_map() {
+    let (mem, refs, vol, first, second) = two_commits().await;
+    open_at(&mem, &refs, vol, first)
+        .await
+        .unwrap()
+        .write_emap()
+        .await
+        .unwrap();
+    forge_emap(&*mem, vol, first, second).await;
+    let taken = open_at(&mem, &refs, vol, second).await.unwrap();
+    assert_eq!(
+        taken.read(0, 4096).await.unwrap(),
+        vec![1; 4096],
+        "the control: an open that takes the emap reads the forged map"
+    );
+    let walked = Engine::open_at_commit(
+        Arc::clone(&mem) as Arc<dyn ObjectStore>,
+        Arc::clone(&refs),
+        vol,
+        second,
+        EngineConfig {
+            use_emap: false,
+            ..cfg()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(walked.read(0, 4096).await.unwrap(), vec![2; 4096]);
+}

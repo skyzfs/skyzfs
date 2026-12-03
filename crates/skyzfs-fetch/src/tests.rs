@@ -242,6 +242,68 @@ fn a_fetch_brings_the_base_commits_blocks_and_not_the_heads() {
     );
 }
 
+/// The fetcher opens its base with no emap, so that every node of the
+/// base is read and its hash checked (finding 4 of the review of
+/// M3.1b): an emap at the base's commit that maps the head's extents is
+/// not taken. The control: an engine that takes emaps reads it.
+#[test]
+fn a_fetch_reads_the_base_through_its_tree_and_not_its_emap() {
+    let v = volume();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let store = v.store.clone() as Arc<dyn ObjectStore>;
+    runtime.block_on(async {
+        let head = Engine::open_at_commit(
+            store.clone(),
+            v.refs.clone(),
+            v.id,
+            v.second,
+            engine_config(),
+        )
+        .await
+        .unwrap();
+        head.write_emap().await.unwrap();
+        let raw = store.get(&keys::emap(v.id, &v.second), None).await.unwrap();
+        let header = skynbd_format::decode_emap_header(&raw).unwrap();
+        let end = skynbd_format::emap_header_end(&raw).unwrap();
+        let shards = header
+            .shards
+            .iter()
+            .map(|&(off, len)| {
+                let at = end + off as usize;
+                (len > 0)
+                    .then(|| skynbd_format::decode_emap_shard(&raw[at..at + len as usize]).unwrap())
+            })
+            .collect();
+        let forged =
+            skynbd_format::encode_emap(v.first, header.shard_bytes, header.objects, shards)
+                .unwrap();
+        store
+            .put(&keys::emap(v.id, &v.first), forged.into())
+            .await
+            .unwrap();
+        let taken = Engine::open_at_commit(
+            store.clone(),
+            v.refs.clone(),
+            v.id,
+            v.first,
+            engine_config(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            taken.read(2 * BLOCK_SIZE, BLOCK_SIZE).await.unwrap(),
+            vec![0xee; BLOCK_USIZE],
+            "the control: an engine that takes emaps reads the forged map"
+        );
+    });
+    let (mut f, wakes) = fetcher(&v, v.first, config());
+    f.begin(2, 1);
+    assert_eq!(one(&mut f, &wakes).data.unwrap().to_vec(), first_content(2));
+}
+
 #[test]
 fn a_fetch_waits_while_storage_is_out_of_reach_and_ends_when_it_returns() {
     let v = volume();

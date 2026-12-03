@@ -281,7 +281,13 @@ impl Shared {
                         self.refs.clone(),
                         self.volume,
                         commit,
-                        self.config.engine.clone(),
+                        EngineConfig {
+                            // Every shard of the base is walked, so that
+                            // each node's hash is checked, whatever the
+                            // config says (`EngineConfig::use_emap`).
+                            use_emap: false,
+                            ..self.config.engine.clone()
+                        },
                     )
                 })
                 .await

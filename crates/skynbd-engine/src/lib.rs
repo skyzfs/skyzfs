@@ -162,6 +162,15 @@ pub struct EngineConfig {
     /// from the same permits, so the cap holds for the volume's reads
     /// together, not per engine.
     pub read_gets: Option<ReadGets>,
+    /// Whether an open takes its commit's emap (D-M7) when there is one.
+    /// Nothing ties an emap's shard columns to the shard roots' hashes,
+    /// so a shard materialized from one has none of its nodes checked
+    /// (design D8: the read path checks commit and node hashes). `false`
+    /// walks the tree instead, one GET per node as before D-M7, and each
+    /// node is checked. The fetcher of a cache volume opens its base so
+    /// (finding 4 of the review of M3.1b: option (a), the conservative
+    /// reading, until the lead decides). Default `true`.
+    pub use_emap: bool,
 }
 
 /// A shared pool of data-GET permits ([`EngineConfig::read_gets`]).
@@ -241,6 +250,7 @@ impl Default for EngineConfig {
             walk_concurrency: WALK_CONCURRENCY,
             max_read_gets: MAX_READ_GETS,
             read_gets: None,
+            use_emap: true,
         }
     }
 }
@@ -733,8 +743,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         };
 
         let resolver = Resolver::new(vol_id, base_chain).walk(cfg.walk_concurrency);
-        let (head_commit, committed) =
-            load_commit_state(&store, &resolver, &commit_hash, size, shard_bytes).await?;
+        let (head_commit, committed) = load_commit_state(
+            &store,
+            &resolver,
+            &commit_hash,
+            size,
+            shard_bytes,
+            cfg.use_emap,
+        )
+        .await?;
         Ok(Self {
             store,
             refs,
@@ -771,8 +788,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             .ok_or_else(|| EngineError::Corrupt("missing head ref".into()))?;
         let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
             .walk(cfg.walk_concurrency);
-        let (head_commit, committed) =
-            load_commit_state(&store, &resolver, &head.commit, sb.size, sb.shard_bytes).await?;
+        let (head_commit, committed) = load_commit_state(
+            &store,
+            &resolver,
+            &head.commit,
+            sb.size,
+            sb.shard_bytes,
+            cfg.use_emap,
+        )
+        .await?;
 
         Ok(Self {
             store,
@@ -813,8 +837,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             .ok_or_else(|| EngineError::Corrupt(format!("missing ref {ref_name}")))?;
         let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
             .walk(cfg.walk_concurrency);
-        let (head_commit, committed) =
-            load_commit_state(&store, &resolver, &head.commit, sb.size, sb.shard_bytes).await?;
+        let (head_commit, committed) = load_commit_state(
+            &store,
+            &resolver,
+            &head.commit,
+            sb.size,
+            sb.shard_bytes,
+            cfg.use_emap,
+        )
+        .await?;
         Ok(Self {
             store,
             refs,
@@ -852,8 +883,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         let sb = Superblock::decode(&sb_bytes)?;
         let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
             .walk(cfg.walk_concurrency);
-        let (commit, committed) =
-            load_commit_state(&store, &resolver, &commit_hash, sb.size, sb.shard_bytes).await?;
+        let (commit, committed) = load_commit_state(
+            &store,
+            &resolver,
+            &commit_hash,
+            sb.size,
+            sb.shard_bytes,
+            cfg.use_emap,
+        )
+        .await?;
         Ok(Self {
             store,
             refs,
@@ -1102,6 +1140,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             &snap.commit,
             self.size,
             self.shard_bytes,
+            self.cfg.use_emap,
         )
         .await?;
         let new_head = match self
@@ -1959,6 +1998,7 @@ async fn load_commit_state<S: ObjectStore>(
     commit_hash: &CommitHash,
     size: u64,
     shard_bytes: u64,
+    use_emap: bool,
 ) -> Result<(Commit, index::CommittedIndex)> {
     let commit_bytes = resolver.get_commit(store, commit_hash).await?;
     let commit = Commit::decode(&commit_bytes)?;
@@ -1974,6 +2014,10 @@ async fn load_commit_state<S: ObjectStore>(
     // where materializing from the tree costs a GET per node. Absent or
     // unusable → the walk, exactly as before; the emap can make an open
     // faster, never wrong and never failing.
+    // Not taken where the config says so ([`EngineConfig::use_emap`]).
+    if !use_emap {
+        return Ok((commit, index));
+    }
     let index = match load_emap(store, resolver, commit_hash, shard_bytes).await {
         Ok(Some(src)) => index.with_emap(src),
         Ok(None) => index,
