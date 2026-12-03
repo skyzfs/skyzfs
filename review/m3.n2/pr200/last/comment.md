@@ -6,7 +6,7 @@ This review covers `8ed75a9..40e6db6`, the one commit 40e6db6. I read the diff b
 - N1, N2, N4 and the surviving plant Q24 are taken.
 - N3 is deferred to the change that swaps in `skyzfs-agent restore`, with a control whose agent mounts early and does not say so. I agree with that place for it.
 - Two new points below are low and need no change before the merge.
-- CI: see the last section.
+- CI has completed on the head and every check that ran passed; see the last section.
 
 ### The kernel tables (restore rig run 47028626800)
 
@@ -125,7 +125,27 @@ Gemini's review of 40e6db6 found nothing to fix, and I found no defect it missed
 
 ### CI on 40e6db6
 
-CI_SECTION
+At 04:16 UTC all 67 check runs on the head had completed. None failed: 62 succeeded, 4 were skipped and 1 was cancelled.
+
+- **Cancelled:** the restore rig's push run 47028620826. The pull request's run 47028626800 replaced it.
+- **Skipped:**
+  - `Publish badges` in `coverage`;
+  - `lint`, `test` and `unit-arm64` in `skyzfs-ci` (47028620844). All three ran green in `ci` (47028626662).
+- **Green, every job:**
+  - the restore rig 47028626800, with the unit job and both kernel jobs;
+  - `ci` 47028626662;
+  - `coverage` 47028626721;
+  - `e2e` 47028626834;
+  - the daemon rig 47028626782;
+  - the agent rig 47028626691;
+  - the cut rig 47028626671;
+  - the cut rig through the daemon 47028626770;
+  - the replay rig 47028626791;
+  - the publish rig 47028626653;
+  - the node B rig 47028626622;
+  - the kernel probe 47028626668.
+
+Of the rigs, I read only the restore rig's tables. For the others I read only that every job succeeded. Nothing in this commit touches what they drive.
 
 `zfs-topology` has moved past the base this PR last merged (`f8b0b0d`), but only in docs and `CLAUDE.md`, and it merges cleanly. Nothing the rigs build has changed.
 
