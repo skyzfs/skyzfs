@@ -422,6 +422,8 @@ async fn a_new_clone_writes_its_superblock_and_base_only_where_there_are_none() 
     )
     .await
     .unwrap();
+    let superblock = get(keys::superblock(fresh, 0)).await.unwrap();
+    let base = get(keys::clone_base(fresh)).await.unwrap();
     let made = Engine::clone_volume_new(
         rig.store.clone(),
         rig.refs.clone(),
@@ -433,7 +435,20 @@ async fn a_new_clone_writes_its_superblock_and_base_only_where_there_are_none() 
     )
     .await
     .unwrap();
-    assert_eq!(made.head_commit_hash(), first.head_commit_hash());
+    // What was there is taken as it was, and the head is the re-run's
+    // own first commit. (Not `first`'s: each first commit records the
+    // time it was made, so the two are equal only within a millisecond.)
+    assert_eq!(get(keys::superblock(fresh, 0)).await, Some(superblock));
+    assert_eq!(get(keys::clone_base(fresh)).await, Some(base));
+    let head = rig.refs.get(fresh, "head").await.unwrap().unwrap();
+    assert_eq!(head.commit, made.head_commit_hash());
+    for at in [0, 4096] {
+        assert_eq!(
+            made.read(at, 4096).await.unwrap(),
+            first.read(at, 4096).await.unwrap(),
+            "the snapshot's data at {at}"
+        );
+    }
     // Its head is there now: made again, a conflict.
     let again = Engine::clone_volume_new(
         rig.store.clone(),
