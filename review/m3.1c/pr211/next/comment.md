@@ -2,7 +2,7 @@
 
 Head `25c2c4b` on `skyzfs-testing`, base `zfs-topology` at `9a53614`. The base's tip has moved to `5308098` (#212), which adds two lines to `docs/skyzfs-m3-notes.md` and nothing else, so the merge is the same code. I read the delta from `2cb1a36` before the answer, then the answer.
 
-**Verdict: nothing blocks.** B1 is fixed: `start_found` tells `cadv` from `cswap`, and a daemon that answers the advance without writing it now fails `cadv`. I planted that on the unit facts and on this run's own recorded files. The two claims now say "written". `cnodesc` now separates the withdrawn walk from exact descent. D1 to D3 and S1 to S5 are fixed. I accept the decline of S6's exact form. Below are seven non-blocking points, most severe first. Three of them are test gaps that plants found.
+**Verdict: nothing in the code blocks.** One CI job is red for a reason outside this pull request: the agent rig's part bd ended with the rig's own error (a premise of the bound course not met). It needs a rerun before this can be called ready to merge. B1 is fixed: `start_found` tells `cadv` from `cswap`, and a daemon that answers the advance without writing it now fails `cadv`. I planted that on the unit facts and on this run's own recorded files. The two claims now say "written". `cnodesc` now separates the withdrawn walk from exact descent. D1 to D3 and S1 to S5 are fixed. I accept the decline of S6's exact form. Below are seven non-blocking points, most severe first. Three of them are test gaps that plants found.
 
 ### Findings (none blocks)
 
@@ -184,7 +184,7 @@ Totals: check 36 plants, 32 caught (2 of them only by the OOM killer), 2 survivo
 
 ### Local runs at 25c2c4b
 
-- **Python.** All 34 suites under `tests/kernel` and `tests/bench` pass, and `test_cache_check.py` runs 44 tests. `test_restore_check.py` needs a tmpfs on `/alt` in this container, because an earlier session left mounts there. That is the container, not this change.
+- **Python.** All 34 suites under `tests/kernel` and `tests/bench` pass, and `test_cache_check.py` runs 44 tests. `test_restore_check.py` needs a tmpfs on `/alt` in this container, because an earlier run left mounts there. That is the container, not this change.
 - **Shell.** All 18 `tests/kernel/test_*.sh` scripts pass. `test_cache_record.sh` passes in 7 s.
 - **Lint.** ShellCheck 0.11.0 on every tracked `*.sh` is clean, and `py_compile` of the check and its tests passes.
 - **Re-judge.** I re-ran the check from the head on this run's artifacts with node B stubbed. All 12 courses give exit 0, the same as CI apart from node B's lines.
@@ -200,8 +200,8 @@ Totals: check 36 plants, 32 caught (2 of them only by the OOM killer), 2 survivo
 | publish rig 47184130324 | 26.04, logic | done, success | 11 courses; worst exit 0 |
 | ci 47184130837 | lint, test, unit-arm64, shellcheck, s3-backends, chart-lint | done, success | |
 | coverage 47184130413, e2e 47184130274 | | done, success | |
-| cut rig 47184130680 | 26.04, 26.04-arm, 24.04, 24.04-arm | CUT_STATE | |
-| agent rig 47184130842 | ten courses on 26.04 | AGENT_STATE | |
+| cut rig 47184130680 | 26.04, 26.04-arm, 24.04, 24.04-arm, reference | done, success | 10 courses on each image; worst exit 0 on each |
+| agent rig 47184130842 | ten parts on 26.04 | done, **failure** | nine parts with worst exit 0; part bd (`aboundd`) worst exit 2, the rig's own error (below) |
 | kernel probe 47184130727, replay 47184130899, daemon rig 47184130211 | | cancelled by the author | see below |
 
 
@@ -213,6 +213,17 @@ The cache rig's two jobs ran six courses each. Every course was recorded in 2 se
 - `delta_bound_serve1` gave 622 to 4,343 blocks uploaded against 724 to 4,879 applied writes;
 - `delta_bound` gave 33,678 to 49,458 blocks uploaded against bounds of 37,979 to 60,069;
 - the control was CAUGHT in all 10.
+
+**The agent rig's part bd is red, and it is the rig's error, not a verdict on this pull request.**
+- What the table says. `aboundd` reads `premise_one_group` ERROR ("cut 18 names 10830 blocks, fewer than A's 106496: A went in more than one group") and `premise_abandoned` ERROR (no cut abandoned before the thaw). The worst exit is 2.
+- `pin_first_after` reads FAILED, but it rests on those two premises, and the course's exit says the rig.
+- In the last three green runs of the same part (47174679144, 47159904814, 47131845177), the cut after the freeze was cut 19, with 107,670 to 107,674 blocks against A's 106,496. Here a cut was taken inside A's write.
+- Why this pull request did not cause it:
+  - its only change to `cut-record.sh` is `CACHE_NAMED` and sourcing `cache-record.sh`;
+  - `cache-record.sh` defines no function or variable that `cut-record.sh`, `bound-record.sh`, `agent-record.sh` or `restore-record.sh` defines;
+  - its top-level code acts only on the cache courses;
+  - the daemon the rig built is the base's.
+- It needs a rerun of part bd before "ready to merge": CI is not green on the head until then.
 
 The cancelled rigs are rightly cancelled. The kernel probe, the replay rig and the daemon rig start on `tests/kernel/**`. But none of their workflows or the scripts they run sources `cut-record.sh` or `cache-record.sh`, imports `cache_check.py`, or builds or calls `skyzfs-nodeb`. I read the three workflows' steps and every script they name, and grepped them.
 
