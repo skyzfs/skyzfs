@@ -1100,8 +1100,17 @@ fn upload_ended_said(ended: &Ended) -> String {
 
 fn run(serve: &Serve) -> Result<Exit, String> {
     let boot = boot(serve).map_err(|e| format!("reading the boot id: {e}"))?;
-    let mut uploads = uploads_for(serve)?;
-    let mut fetch = fetch_of(serve)?;
+    // The refusals that build nothing come first: those of a cache
+    // volume's cut options before its fetcher's runtime is started, and
+    // `--read-ahead-kib` on any other volume before its uploader's is.
+    // Each reads the file `remote` only for the volume it builds for.
+    let (mut uploads, mut fetch) = if policy_of(serve) == Some(Policy::Cache) {
+        let uploads = uploads_for(serve)?;
+        (uploads, fetch_of(serve)?)
+    } else {
+        let fetch = fetch_of(serve)?;
+        (uploads_for(serve)?, fetch)
+    };
     // A cache volume: its channel refuses the cut commands (M3.1c).
     let fetch_given = fetch.is_some();
     // The test build's record of the requests (`--request-log`): opened
