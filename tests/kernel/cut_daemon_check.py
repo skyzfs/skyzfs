@@ -1747,8 +1747,12 @@ def daemons_fetches(got, text, others, offsets=(0,)):
     blocks {number: what changed since the daemon's cut fetched before
     it}, skipped the fetches of what another writer put (its head, or its
     row at head, or a row of version 1 it wrote again over a cut of the
-    daemon's: others' third set), twice the numbers the daemon's fetches carried more than
-    once (a cut at head under two commits), states the cut states their
+    daemon's: others' third set), twice {number: why} for each number
+    the daemon's fetches carried more than once: 'at head under two
+    commits' when the later fetch's head differs from the first's, 'its
+    row rewritten under the same head' when it does not (the watcher
+    fetches again a row whose token alone changed, cut_watch.py; the
+    daemon writes its token only in a head swap), states the cut states their
     rows named, in the order first fetched.
 
     A state begun later counts from 1 again (epochs): the k-th state the
@@ -1770,7 +1774,7 @@ def daemons_fetches(got, text, others, offsets=(0,)):
             raise RigError(f'uploaded-blocks.tsv line {k + 1}: fetch {f[0]} is not cut {f[1]} of uploaded.tsv')
         per.setdefault(int(f[0]), {})[int(f[2])] = f[3]
     image, at_last = {}, {}
-    written, blocks, skipped, twice, states = [], {}, 0, set(), []
+    written, blocks, skipped, twice, states, first_head = [], {}, 0, {}, [], {}
     for k, g in enumerate(got):
         image.update(per.get(k, {}))
         cut = (g['state'], g['number'], g['group'])
@@ -1784,8 +1788,12 @@ def daemons_fetches(got, text, others, offsets=(0,)):
             continue
         g = dict(g, number=g['number'] + offsets[e])
         if g['number'] in blocks:
-            twice.add(g['number'])
+            if g['head'] != first_head[g['number']]:
+                twice[g['number']] = 'at head under two commits'
+            else:
+                twice.setdefault(g['number'], 'its row rewritten under the same head')
             continue
+        first_head[g['number']] = g['head']
         blocks[g['number']] = {b: h for b, h in image.items() if at_last.get(b, ZERO) != h}
         at_last = dict(image)
         written.append(g)
@@ -2122,7 +2130,8 @@ def upload_lines(put, rdir, records, dcuts, status, name='life'):
         ok, detail = False, (f"the rows name {len(states)} cut states ({', '.join(states)}), the request log "
                              f"{n_epochs}; {detail}")
     if twice:
-        ok, detail = False, f"cuts {sorted(twice)} were at head under two commits; {detail}"
+        said = '; '.join(f'cut {n} fetched more than once: {why}' for n, why in sorted(twice.items()))
+        ok, detail = False, f"{said}; {detail}"
     off = row_commits_off_head(got, others)
     if off:
         ok, detail = False, f"{'; '.join(off)}; {detail}"

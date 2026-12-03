@@ -919,7 +919,7 @@ class Courses(unittest.TestCase):
         written, blocks, skipped, twice, states = cdc.daemons_fetches(got, text, others)
         self.assertEqual([w['number'] for w in written], [1, 2])
         self.assertEqual(blocks, {1: {0: a, 1: b}, 2: {}})
-        self.assertEqual((skipped, twice, states), (2, {2}, [STATE]))
+        self.assertEqual((skipped, twice, states), (2, {2: 'at head under two commits'}, [STATE]))
         # A state begun later: its numbers are places in the whole log.
         later = got[:1] + [dict(got[2], state='99' * 16, number=1)]
         written, blocks, _, _, states = cdc.daemons_fetches(later, f'0\t1\t0\t{a}\n1\t1\t3\t{b}\n', (set(), set()),
@@ -947,10 +947,12 @@ class Courses(unittest.TestCase):
         others = cdc.read_others(f'v1\t{STATE}\t1\t10\n')
         self.assertEqual(others, (set(), set(), {(STATE, 1, 10)}))
         written, blocks, skipped, twice, _ = cdc.daemons_fetches(got, text, others)
-        self.assertEqual(([w['number'] for w in written], skipped, twice), ([1, 2], 1, set()))
+        self.assertEqual(([w['number'] for w in written], skipped, twice), ([1, 2], 1, {}))
         self.assertEqual(blocks, {1: {0: a}, 2: {1: b}})
-        # Without the v1 line the second fetch is cut 1 at head twice.
-        self.assertEqual(cdc.daemons_fetches(got, text, (set(), set()))[3], {1})
+        # Without the v1 line the second fetch is cut 1 fetched again under
+        # the same head: its row rewritten, not a second commit.
+        self.assertEqual(cdc.daemons_fetches(got, text, (set(), set()))[3],
+                         {1: 'its row rewritten under the same head'})
         # The daemon's own fetch, with a commit, is not skipped by the line.
         self.assertEqual(cdc.daemons_fetches(got[:1] + got[2:], text.replace('2\t2', '1\t2'), others)[2], 0)
         self.assertEqual(cdc.row_commits_off_head(got, others), [])
@@ -1438,7 +1440,21 @@ class Courses(unittest.TestCase):
             return written + [dict(last, head='dd' * 32, key='again')], blocks, st
         rc, lines = recording(upload=again)
         self.assertEqual((rc, lines['upload_content'][0]), (1, 'FAIL'), lines['upload_content'])
-        self.assertIn('at head under two commits', lines['upload_content'][1])
+        self.assertIn('cut 26 fetched more than once: at head under two commits', lines['upload_content'][1])
+
+    def test_a_row_rewritten_under_the_same_head(self):
+        """The daemon's cut fetched again under the same head (the watcher
+        fetches again a row whose token alone changed) is a verdict too,
+        and says that it is not two commits."""
+        def again(written, blocks, st):
+            last = written[-1]
+            blocks['again'] = {}
+            return written + [dict(last, key='again')], blocks, st
+        rc, lines = recording(upload=again)
+        self.assertEqual((rc, lines['upload_content'][0]), (1, 'FAIL'), lines['upload_content'])
+        self.assertIn('cut 26 fetched more than once: its row rewritten under the same head',
+                      lines['upload_content'][1])
+        self.assertNotIn('two commits', lines['upload_content'][1])
 
 
 if __name__ == '__main__':
