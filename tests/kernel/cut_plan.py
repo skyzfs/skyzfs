@@ -36,6 +36,8 @@ UPLOAD_PATHS = (
     'crates/skyzfs-control/',
     'bins/skyzfsd/',
     'crates/skyzfs-local/',
+    # The daemon's fetch of blocks from object storage (#203).
+    'crates/skyzfs-fetch/',
     'crates/skyzfs-ublk/',
     'crates/skyzfs-ublk-sys/',
     'crates/skyzfs-blk/',

@@ -66,6 +66,7 @@ on:
       - crates/skyzfs-upload/**
       - crates/skyzfs-control/**
       - crates/skyzfs-local/**
+      - crates/skyzfs-fetch/**
       - crates/skynbd-engine/**
       - crates/skynbd-refs/**
       - crates/skynbd-store/**
