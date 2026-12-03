@@ -58,12 +58,14 @@ NODEB = textwrap.dedent('''\
 ''')
 
 
-def row_text(number, group, head=HEAD, state=STATE, gen=None, commit=None):
+def row_text(number, group, head=HEAD, state=STATE, gen=None, commit=None, token=None):
     """node B's `row`: head's commit and its generation (the number unless
     GEN), the row, the row's commit where COMMIT (row version 2, F1;
-    'none' for version 1), the lease."""
+    'none' for version 1), its token where TOKEN (row version 3, a cache
+    volume's; 'none' for the others), the lease."""
     return (f'head\t{head}\t{number if gen is None else gen}\nrow\t{state}\t{number}\t{group}\n'
-            + ('' if commit is None else f'row_commit\t{commit}\n') + 'lease\trunner\t1\t99\n')
+            + ('' if commit is None else f'row_commit\t{commit}\n')
+            + ('' if token is None else f'row_token\t{token}\n') + 'lease\trunner\t1\t99\n')
 
 
 class Pure(unittest.TestCase):
@@ -89,6 +91,13 @@ class Pure(unittest.TestCase):
         self.assertEqual(cw.parse_row(row_text(4, 17, commit='none'))['commit'], 'none')
         got = cw.parse_row(row_text(4, 17, commit=HEAD))
         self.assertEqual((cw.row_cut(got['row']), got['commit']), ((STATE, 4, 17), HEAD))
+        # Version 3 (a cache volume's head swap): the commit and the
+        # pending cut's token; the others read token none, as does a node
+        # B from before that prints no such line.
+        got = cw.parse_row(row_text(4, 17, commit=HEAD, token='0f' * 16))
+        self.assertEqual((cw.row_cut(got['row']), got['commit'], got['token']), ((STATE, 4, 17), HEAD, '0f' * 16))
+        self.assertEqual(cw.parse_row(row_text(4, 17, commit=HEAD, token='none'))['token'], 'none')
+        self.assertEqual(cw.parse_row(row_text(4, 17, commit=HEAD))['token'], 'none')
         self.assertIsNone(cw.row_cut('none'))
         self.assertIsNone(cw.row_cut('unreadable 0200'))
         with self.assertRaises(cw.RigError):
@@ -163,6 +172,34 @@ class Steps(Fake):
         self.put('move', row_text(3, 12, head='aa' * 32, commit='bb' * 32))
         self.assertFalse(self.w.step())
         self.assertEqual(len(self.read('uploaded.tsv').splitlines()), 2)
+
+    def test_a_rows_token_that_moved_drops_the_fetch(self):
+        """A row of version 3 (a cache volume's) whose token alone moved
+        under the read drops the fetch; uploaded.tsv keeps its eight
+        fields, and the log names the token of the cut fetched."""
+        self.put('row.txt', row_text(1, 10, commit=HEAD, token='0f' * 16))
+        self.put('head.img', b'\1' * 4096)
+        self.assertTrue(self.w.step())
+        self.assertEqual([len(ln.split('\t')) for ln in self.read('uploaded.tsv').splitlines()], [8])
+        self.assertIn('token ' + '0f' * 16, self.read('watch.log'))
+        self.put('row.txt', row_text(2, 11, head='aa' * 32, commit='aa' * 32, token='01' * 16))
+        self.put('move', row_text(2, 11, head='aa' * 32, commit='aa' * 32, token='02' * 16))
+        self.assertFalse(self.w.step())
+        self.assertEqual(len(self.read('uploaded.tsv').splitlines()), 1)
+
+    def test_a_row_of_a_version_node_b_does_not_read_is_not_fetched(self):
+        """A row of version 4, which node B prints unreadable, names no
+        cut: the watcher fetches nothing for it, and a readable row after
+        it is fetched as before."""
+        v4 = '0400' + 'ab' * 80
+        self.put('row.txt', f'head\t{HEAD}\t1\nrow\tunreadable\t{v4}\nrow_commit\tnone\nrow_token\tnone\n'
+                 'lease\trunner\t1\t99\n')
+        self.put('head.img', b'\1' * 4096)
+        self.assertFalse(self.w.step())
+        self.assertFalse(os.path.exists(os.path.join(self.out, 'uploaded.tsv')))
+        self.put('row.txt', row_text(1, 10, commit=HEAD, token='0f' * 16))
+        self.assertTrue(self.w.step())
+        self.assertEqual(len(self.read('uploaded.tsv').splitlines()), 1)
 
     def test_head_moved_under_the_read(self):
         self.put('row.txt', row_text(1, 10))
