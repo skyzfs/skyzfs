@@ -68,7 +68,7 @@
 //! firm before it writes the volume file); and last the file `remote`.
 //!
 //! So a clone cut off anywhere in the directory leaves a state the same
-//! command knows ([`left_here`]): no volume and at most this clone's
+//! command knows (`left_here`): no volume and at most this clone's
 //! record, and the volume is made; or the volume beside this clone's
 //! record (the same clone name, source, snapshot, commit, manifest and
 //! first commit), which is found as it was left, a `cache` volume of the

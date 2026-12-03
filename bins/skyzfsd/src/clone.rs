@@ -670,7 +670,7 @@ pub enum NotCloned {
 /// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT): what `skyzfsd clone`
 /// calls. The labels are 1 MiB at most, read in the same limit. Where
 /// the limit runs out once the place is done, the error is
-/// [`NotCloned::Placed`] ([`not_cloned`]). `kill_at` is `--kill-at`
+/// [`NotCloned::Placed`] (`not_cloned`). `kill_at` is `--kill-at`
 /// (test hooks only): a step of the place is killed at as it lands
 /// (`kill`).
 pub fn place_within(
