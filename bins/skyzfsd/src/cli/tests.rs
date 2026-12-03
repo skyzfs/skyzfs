@@ -569,6 +569,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             refuse: Some(Held::Write(8192)),
             refuse_fetch: Some(FetchRefusal::Recovery),
             kill_at: Some(KillAt::Put(3)),
+            hold_in_store: None,
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -695,6 +696,37 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
         let line = format!("serve --dir /v/a --hold-one-request {bad}");
         assert!(matches!(hooked(&line), Err(UsageError::Value(..))), "{bad}");
     }
+    let in_store = |spec: &str| {
+        serve(&format!("serve --dir /v/a --hold-read-in-store {spec}"))
+            .hooks
+            .hold_in_store
+    };
+    assert_eq!(
+        in_store("60:4096"),
+        Some(HoldInStore {
+            seconds: 60,
+            offset: 4096
+        })
+    );
+    assert_eq!(
+        in_store("0:0"),
+        Some(HoldInStore {
+            seconds: 0,
+            offset: 0
+        })
+    );
+    for bad in [
+        "60",
+        "60:",
+        ":4096",
+        "60:read:4096",
+        "x:0",
+        "60:0:1",
+        "-1:0",
+    ] {
+        let line = format!("serve --dir /v/a --hold-read-in-store {bad}");
+        assert!(matches!(hooked(&line), Err(UsageError::Value(..))), "{bad}");
+    }
     let create = hooked("create --dir /v/a --size 1048576 --base-pattern 47806");
     assert!(matches!(
         create,
@@ -718,6 +750,7 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --refuse-one-commit flush",
         "serve --dir /v/a --refuse-one-fetch start",
         "serve --dir /v/a --kill-at-upload swap:1",
+        "serve --dir /v/a --hold-read-in-store 60:4096",
         "create --dir /v/a --size 1048576 --base-pattern 1",
     ] {
         assert!(

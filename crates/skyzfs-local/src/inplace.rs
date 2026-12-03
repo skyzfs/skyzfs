@@ -797,6 +797,9 @@ pub struct InPlace<D: Dir> {
     rings_unread: Vec<(u64, String)>,
     /// A `cache` volume's present map and fetch (`cache.rs`).
     cache: Option<cache::Cache<D::File>>,
+    /// The test build's read held in the store (`hold.rs`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    hold: hold::HoldRead,
 }
 
 /// Writes the failure marker, on whichever thread runs it.
@@ -1316,6 +1319,8 @@ impl<D: Dir> InPlace<D> {
             cuts_at_start: None,
             rings_unread: Vec::new(),
             cache: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            hold: hold::HoldRead::Off,
         };
         // What the instance before this one wrote by direct I/O may be
         // in the device's volatile cache only: this sync makes it
@@ -1707,6 +1712,9 @@ impl<D: Dir> InPlace<D> {
         }
         // And every read that waits for a fetch.
         self.run_reads();
+        // And the test build's held read.
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.release_held_read();
     }
 
     fn execute(&mut self, id: RequestId, op: Op) {
@@ -1718,6 +1726,10 @@ impl<D: Dir> InPlace<D> {
             let buf = buffer_of(op);
             return self.complete(id, Err(BlkError::Failed), buf);
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        let Some(op) = self.hold_read(id, op) else {
+            return;
+        };
         match op {
             Op::Read { offset, buf } if self.absent(offset, buf.len() as u64) => {
                 self.wait_for_fetch(Request {
@@ -2280,6 +2292,8 @@ impl<D: Dir> BlockTarget for InPlace<D> {
     /// Hands out what is complete. Looks whether the sync under way has
     /// ended, without waiting for it.
     fn poll(&mut self, out: &mut Vec<Completion>) -> usize {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.release_held_read();
         self.release_early(false);
         self.settle_intent(false);
         self.collect(Duration::ZERO);
@@ -2295,6 +2309,8 @@ impl<D: Dir> BlockTarget for InPlace<D> {
     /// The daemon's pump calls only `poll`, and is woken by the file's
     /// helper when a sync ends.
     fn wait(&mut self, out: &mut Vec<Completion>, timeout: Duration) -> usize {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.release_held_read();
         self.release_early(false);
         self.settle_intent(false);
         self.collect(Duration::ZERO);
@@ -2397,6 +2413,10 @@ mod cache;
 mod cuts;
 #[cfg(test)]
 pub(crate) mod harness;
+#[cfg(any(test, feature = "test-hooks"))]
+mod hold;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hold::OnHold;
 pub(crate) mod intent;
 mod pool;
 pub(crate) mod present;

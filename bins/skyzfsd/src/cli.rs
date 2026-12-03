@@ -42,6 +42,11 @@
 //! - `serve --hold-one-request SECONDS:read:OFFSET`,
 //!   `SECONDS:write:OFFSET` or `SECONDS:flush`: the first request of
 //!   that kind that covers that byte is held for so long;
+//! - `serve --hold-read-in-store SECONDS:OFFSET`: the first read that
+//!   covers that byte is held in the store for so long, and not let go
+//!   at a stop: an orderly stop waits for it up to `--stop-limit-s` and
+//!   then ends as forced (exit 11). The daemon says on stderr when it
+//!   begins to hold it (`skyzfs_local::inplace`'s `hold.rs`);
 //! - `serve --boot-id-file PATH`: read the boot id from this file and
 //!   not from the kernel;
 //! - `serve --commit-delay-ms N`: every request's result is given to
@@ -159,7 +164,8 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--refuse-one-commit read|write:OFFSET] [--refuse-one-commit flush]
                  [--refuse-one-fetch start|recovery]
                  [--kill-at-upload put:N|swap:N|manifest:N|publish:N|retire:N]
-                 [--kill-at-upload carry-put:N|carry-swap:N]";
+                 [--kill-at-upload carry-put:N|carry-swap:N]
+                 [--hold-read-in-store SECONDS:OFFSET]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.
@@ -692,6 +698,18 @@ pub struct Hooks {
     pub refuse_fetch: Option<FetchRefusal>,
     /// Where the uploader's thread kills the daemon (`crate::kill`).
     pub kill_at: Option<KillAt>,
+    /// The read the store holds, past a stop.
+    pub hold_in_store: Option<HoldInStore>,
+}
+
+/// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
+/// byte OFFSET is held in the store for SECONDS, whatever a stop asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldInStore {
+    /// For how long.
+    pub seconds: u64,
+    /// The byte the read covers.
+    pub offset: u64,
 }
 
 /// `--kill-at-upload`: the point of an upload at which the uploader's
@@ -896,6 +914,7 @@ const SERVE: &[Opt] = &[
     opt("--refuse-one-commit", true, true),
     opt("--refuse-one-fetch", true, true),
     opt("--kill-at-upload", true, true),
+    opt("--hold-read-in-store", true, true),
 ];
 
 const VOLUME: &[Opt] = &[opt("--dir", true, false), opt("--run-dir", true, false)];
@@ -1035,6 +1054,17 @@ fn hold(text: &str) -> Result<Hold, UsageError> {
         _ => return Err(bad),
     };
     Ok(Hold { seconds, what })
+}
+
+/// `--hold-read-in-store`: `SECONDS:OFFSET`.
+fn hold_in_store(text: &str) -> Result<HoldInStore, UsageError> {
+    let name = "--hold-read-in-store";
+    let bad = || UsageError::Value(name.into(), "expected SECONDS:OFFSET");
+    let (seconds, offset) = text.split_once(':').ok_or_else(bad)?;
+    Ok(HoldInStore {
+        seconds: number(name, seconds).map_err(|_| bad())?,
+        offset: number(name, offset).map_err(|_| bad())?,
+    })
 }
 
 /// `--refuse-one-commit`: `read:OFFSET`, `write:OFFSET` or `flush`.
@@ -1284,6 +1314,10 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .map(refuse_fetch)
                         .transpose()?,
                     kill_at: given.get("--kill-at-upload").map(kill_at).transpose()?,
+                    hold_in_store: given
+                        .get("--hold-read-in-store")
+                        .map(hold_in_store)
+                        .transpose()?,
                 },
             }))
         }

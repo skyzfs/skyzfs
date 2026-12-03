@@ -1423,6 +1423,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 contents.clone(),
             ));
         }
+        // The read held in the store (`--hold-read-in-store`).
+        hold_in_store(&mut served, serve, Box::new(said_held));
         served
     };
     // Its `publish` lines: the channel's and the uploader's, each on a
@@ -1960,6 +1962,29 @@ fn stop_limit_of(serve: &Serve) -> Duration {
             .stop_limit_s
             .unwrap_or(crate::cli::DEFAULT_STOP_LIMIT_S),
     )
+}
+
+/// The test build's read held in the store, as `--hold-read-in-store`
+/// asks, if it does: `told` hears when it begins to be held. `run` and
+/// the test of a forced stop with a held read both arm it here.
+#[cfg(feature = "test-hooks")]
+fn hold_in_store<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+    told: skyzfs_local::inplace::OnHold,
+) {
+    if let Some(hold) = serve.hooks.hold_in_store {
+        served.hold_one_read(hold.offset, Duration::from_secs(hold.seconds), Some(told));
+    }
+}
+
+/// What the daemon says when the store begins to hold the read of
+/// `--hold-read-in-store`, on the queue's thread.
+#[cfg(feature = "test-hooks")]
+fn said_held(offset: u64, len: u64) {
+    say(format_args!(
+        "test hooks: the store holds a read of {len} bytes at {offset} (--hold-read-in-store)"
+    ));
 }
 
 /// The queue's pump, with the stop's `limit`, which both callers take
@@ -3525,6 +3550,93 @@ mod tests {
             scenario(true).is_err(),
             "the defect, a wait never woken, was not noticed"
         );
+    }
+
+    /// A stop with the read of `--hold-read-in-store` held in the
+    /// store ends as forced, within its limit, with the read left
+    /// unanswered: the store holds it past the stop, which is what the
+    /// rig's course of exit 11 needs (the lead's (b) on #203's R1). The
+    /// hold is armed through `run`'s own [`hold_in_store`], from a serve
+    /// parsed from `--stop-limit-s 1 --hold-read-in-store 60:0`, and the
+    /// pump and the stop go through [`pump_for`] and
+    /// [`stopped_and_waited`] as in `run`.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_stop_with_a_read_held_in_the_store_ends_as_forced() {
+        use skyzfs_local::inplace::{create, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        const LIMIT: Duration = Duration::from_secs(1);
+        let keep = tempfile::tempdir().expect("a directory");
+        let serve = serving(keep.path(), "--stop-limit-s 1 --hold-read-in-store 60:0");
+        let disk = SimDisk::new(1);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"in-place volume.",
+            size_mib: 1,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        create(&disk, &config).expect("the volume");
+        let opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("the open");
+        let mut served = opened.start(None).expect("the start");
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        hold_in_store(
+            &mut served,
+            &serve,
+            Box::new({
+                let held = held.clone();
+                move |offset, len| held.lock().expect("lock").push((offset, len))
+            }),
+        );
+        let stop = Arc::new((
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        ));
+        let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushed = Arc::new(AtomicBool::new(false));
+        let queue = Idle {
+            waits: 0,
+            idle: Duration::from_secs(3),
+            stop: stop.clone(),
+            committed: committed.clone(),
+            flushed: flushed.clone(),
+        };
+        let pump = pump_for(queue, served, stop_limit_of(&serve));
+        let thread = std::thread::spawn(move || pumped(pump, |_, _| {}));
+        let until = Instant::now() + Duration::from_secs(5);
+        while held.lock().expect("lock").is_empty() {
+            assert!(Instant::now() < until, "the read was never held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*held.lock().expect("lock"), vec![(0, 4096)]);
+        let asked = Instant::now();
+        stopped_and_waited(
+            || thread.is_finished() || asked.elapsed() > LIMIT + Duration::from_secs(5),
+            || stop_idle(&stop),
+            &serve,
+            false,
+        );
+        let took = asked.elapsed();
+        assert!(
+            thread.is_finished(),
+            "the stop had not ended after {took:?}"
+        );
+        let (stopped, _store) = thread.join().expect("the queue's thread");
+        assert!(
+            took >= LIMIT && took <= LIMIT + Duration::from_secs(1),
+            "the stop took {took:?}, its limit is {LIMIT:?}"
+        );
+        assert_eq!(stopped, Some(Stopped::Forced { left: 1 }));
+        assert!(committed.lock().expect("lock").is_empty());
+        assert!(flushed.load(Ordering::SeqCst));
     }
 
     /// A queue that hands over three requests at its first wait and
