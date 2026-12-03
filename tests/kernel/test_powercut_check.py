@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Tests of powercut_check.py's logic, with no kernel: the intent map's
+control, the prefix plan, the files due, the control's verdict and the
+lines. Run: python3 tests/kernel/test_powercut_check.py"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import powercut_check as pc  # noqa: E402
+
+PAGE = pc.PAGE
+
+
+def seal(page):
+    page = bytearray(page)
+    page[pc.SUM_AT:] = pc.crc32c(bytes(page[:pc.SUM_AT])).to_bytes(4, 'little')
+    return bytes(page)
+
+
+def a_map(bits_by_page):
+    """A map as the crate writes it: a header, then a bit page per entry."""
+    head = bytearray(PAGE)
+    head[:8] = pc.MAP_MAGIC
+    head[8:12] = pc.MAP_VERSION.to_bytes(4, 'little')
+    head[32:40] = (16384).to_bytes(8, 'little')
+    out = [seal(head)]
+    for p, bits in enumerate(bits_by_page, start=1):
+        page = bytearray(PAGE)
+        page[:8] = p.to_bytes(8, 'little')
+        for b in bits:
+            page[pc.BITS_AT + b // 8] |= 1 << (b % 8)
+        out.append(seal(page))
+    return b''.join(out)
+
+
+def rec(flags=(), mark=None):
+    r = {'flags': list(flags)}
+    if mark is not None:
+        r['flags'] = ['mark']
+        r['mark'] = mark
+    return r
+
+
+def log_of(*items):
+    """'w' a write, 'F' a flush, any other text a mark."""
+    return [rec() if x == 'w' else rec(('flush',)) if x == 'F' else rec(mark=x) for x in items]
+
+
+class Crc(unittest.TestCase):
+    def test_the_castagnoli_check_value(self):
+        # The CRC-32C of "123456789" is 0xE3069283 (RFC 3720, B.4).
+        self.assertEqual(pc.crc32c(b'123456789'), 0xE3069283)
+
+    def test_empty(self):
+        self.assertEqual(pc.crc32c(b''), 0)
+
+
+class ClearMap(unittest.TestCase):
+    def test_every_bit_cleared_and_each_page_whole_again(self):
+        m = a_map([[0, 5, 63, 64, (pc.SUM_AT - pc.BITS_AT) * 8 - 1], [7]])
+        new, bits, pages = pc.clear_map(m)
+        self.assertEqual((bits, pages), (6, 2))
+        self.assertEqual(len(new), len(m))
+        for p in range(3):
+            page = new[p * PAGE:(p + 1) * PAGE]
+            self.assertTrue(pc.page_whole(page), p)
+        for p in (1, 2):
+            page = new[p * PAGE:(p + 1) * PAGE]
+            self.assertEqual(page[pc.BITS_AT:pc.SUM_AT], bytes(pc.SUM_AT - pc.BITS_AT))
+            self.assertEqual(int.from_bytes(page[:8], 'little'), p, 'the page number is kept')
+
+    def test_the_header_is_left_as_it_was(self):
+        m = a_map([[1]])
+        new, _, _ = pc.clear_map(m)
+        self.assertEqual(new[:PAGE], m[:PAGE])
+
+    def test_a_map_with_no_bit_set_clears_nothing(self):
+        new, bits, _ = pc.clear_map(a_map([[]]))
+        self.assertEqual(bits, 0)
+        self.assertEqual(new, a_map([[]]))
+
+    def test_a_torn_page_is_refused(self):
+        m = bytearray(a_map([[1], [2]]))
+        m[2 * PAGE + 100] ^= 1
+        with self.assertRaisesRegex(ValueError, 'page 2 is torn'):
+            pc.clear_map(bytes(m))
+
+    def test_a_torn_header_is_refused(self):
+        m = bytearray(a_map([[1]]))
+        m[100] ^= 1
+        with self.assertRaisesRegex(ValueError, 'page 0 is torn'):
+            pc.clear_map(bytes(m))
+
+    def test_another_version_is_refused(self):
+        m = bytearray(a_map([[1]]))
+        m[8:12] = (3).to_bytes(4, 'little')
+        m[:PAGE] = seal(bytes(m[:PAGE]))
+        with self.assertRaisesRegex(ValueError, 'version 3'):
+            pc.clear_map(bytes(m))
+
+    def test_no_magic_and_a_short_file_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'magic'):
+            pc.clear_map(bytes(2 * PAGE))
+        with self.assertRaisesRegex(ValueError, 'whole bit pages'):
+            pc.clear_map(a_map([[1]])[:-1])
+
+    def test_a_page_that_names_another_is_refused(self):
+        m = bytearray(a_map([[1], [2]]))
+        m[2 * PAGE:2 * PAGE + 8] = (1).to_bytes(8, 'little')
+        m[2 * PAGE:3 * PAGE] = seal(bytes(m[2 * PAGE:3 * PAGE]))
+        with self.assertRaisesRegex(ValueError, 'bit page 2 names page 1'):
+            pc.clear_map(bytes(m))
+
+
+class Plan(unittest.TestCase):
+    # Prefixes: a record i is at prefix i + 1.
+    LOG = log_of('w', 'F', 'w', pc.FREEZE, 'w', 'F', 'w', 'F', 'fsync-0', 'w', 'F', 'sync-1-1',
+                 'w', 'F', 'w', 'F', 'w', 'F', pc.END, 'w', 'F')
+
+    def test_required_first_then_the_budget(self):
+        plan, flushes = pc.interval_plan(self.LOG, 4)
+        self.assertEqual(flushes, [6, 8, 11, 14, 16, 18])
+        # One more of 8, 11, 14, 16, 18: spread takes the middle one.
+        self.assertEqual(plan, [(6, 'first flush'), (12, 'sync'), (14, 'flush'), (19, 'end')])
+
+    def test_full_is_every_flush_boundary(self):
+        plan, flushes = pc.interval_plan(self.LOG, 'full')
+        self.assertEqual([n for n, _ in plan], sorted(set(flushes) | {12, 19}))
+        self.assertNotIn(2, [n for n, _ in plan], 'a flush before the freeze is not in the interval')
+        self.assertNotIn(21, [n for n, _ in plan], 'a flush after the end is not in the interval')
+
+    def test_a_budget_below_the_required_keeps_the_required(self):
+        plan, _ = pc.interval_plan(self.LOG, 1)
+        self.assertEqual(plan, [(6, 'first flush'), (12, 'sync'), (19, 'end')])
+
+    def test_no_marks_is_the_rigs_error(self):
+        with self.assertRaises(pc.RigError):
+            pc.interval_plan(log_of('w', 'F'), 8)
+        with self.assertRaises(pc.RigError):
+            pc.interval_plan(log_of(pc.END, 'w', pc.FREEZE), 8)
+
+    def test_an_interval_with_no_flush_has_its_end(self):
+        plan, flushes = pc.interval_plan(log_of(pc.FREEZE, 'w', pc.END), 8)
+        self.assertEqual((plan, flushes), ([(3, 'end')], []))
+
+    def test_files_due(self):
+        log = self.LOG
+        self.assertEqual(pc.due_files(log, 8), 0)
+        self.assertEqual(pc.due_files(log, 9), 1, 'f.0 fsynced')
+        self.assertEqual(pc.due_files(log, 12), 1, 'the sync with one file complete')
+        self.assertEqual(pc.due_files(log, 21), 1)
+
+
+class Manifest(unittest.TestCase):
+    def test_in_order(self):
+        m = pc.read_manifest(f"f.0\t{'a' * 64}\nf.1\t{'b' * 64}\n")
+        self.assertEqual(m, [('f.0', 'a' * 64), ('f.1', 'b' * 64)])
+
+    def test_out_of_order_or_short_is_the_rigs_error(self):
+        with self.assertRaises(pc.RigError):
+            pc.read_manifest(f"f.1\t{'a' * 64}\n")
+        with self.assertRaises(pc.RigError):
+            pc.read_manifest('f.0\tabc\n')
+
+    def test_files_verdict(self):
+        want = [('f.0', 'a'), ('f.1', 'b'), ('f.2', 'c')]
+        self.assertEqual(pc.files_verdict({'f.0': 'a', 'f.1': 'b', 'f.2': 'c'}, want)[0], True)
+        ok, d = pc.files_verdict({'f.0': 'a', 'f.1': None, 'f.2': 'x'}, want)
+        self.assertFalse(ok)
+        self.assertIn("1 missing ['f.1']", d)
+        self.assertIn("1 differ ['f.2']", d)
+
+    def test_status(self):
+        st = pc.read_status('upload_rule delta\nupload_state off: this daemon does not upload\nupload_rule whole\n')
+        self.assertEqual(st, {'upload_rule': 'delta', 'upload_state': 'off: this daemon does not upload'})
+
+
+def res(n, **kw):
+    r = {'n': n, 'kind': 'flush', 'ok': True, 'intent_state': 'taken_up', 'named_at_start': '12',
+         'rule': 'delta', 'uploaded': '1', 'uploaded_whole': '0'}
+    r.update(kw)
+    return r
+
+
+class Control(unittest.TestCase):
+    def test_the_last_delta_on_a_map_taken_up(self):
+        rs = [res(5), res(9), res(12, rule='whole', uploaded_whole='1'), res(14, intent_state='begun')]
+        self.assertEqual(pc.choose_control(rs), 9)
+
+    def test_none_where_no_start_took_the_map_up(self):
+        self.assertIsNone(pc.choose_control([res(5, intent_state='begun'), res(9, ok=False)]))
+
+    def test_caught_at_node_b(self):
+        r = res(9, kind='control', ok=False, failed='node B', detail='copies FAILED: 3 bad', ctl_bits=40,
+                named_at_start='0', T='pc-9-ctl')
+        self.assertEqual(pc.control_verdict(r)[:2], ('CAUGHT', True))
+
+    def test_missed_where_node_b_finds_it_whole(self):
+        r = res(9, kind='control', ctl_bits=40, named_at_start='0', T='pc-9-ctl')
+        self.assertEqual(pc.control_verdict(r)[:2], ('MISSED', False))
+
+    def test_not_built_where_the_start_did_not_take_the_cleared_map_up(self):
+        for kw in ({'intent_state': 'begun'}, {'named_at_start': '3'}):
+            r = res(9, kind='control', ctl_bits=40, **kw)
+            self.assertEqual(pc.control_verdict(r)[:2], ('NOT BUILT', None), kw)
+        self.assertEqual(pc.control_verdict(res(9, ok=False, failed='rig: ctl_map'))[:2], ('NOT BUILT', None))
+
+    def test_not_built_where_a_stage_before_node_b_failed(self):
+        r = res(9, kind='control', ok=False, failed='publish', ctl_bits=40, named_at_start='0')
+        self.assertEqual(pc.control_verdict(r)[:2], ('NOT BUILT', None))
+
+
+class Judge(unittest.TestCase):
+    COUNTS = {'flushes': 30, 'budget': '8', 'records': 900}
+    OK = [('premise_delta', True, 'x'), ('premise_held', True, 'y'), ('premise_interval', True, 'z')]
+    CTL = res(9, kind='control', ok=False, failed='node B', detail='files FAILED', ctl_bits=4, named_at_start='0')
+
+    def lines(self, results, ctl=CTL, premises=None):
+        lines, code = pc.judge(results, ctl, self.COUNTS, self.OK if premises is None else premises)
+        return {k: (v, t) for k, v, _, t in lines}, code
+
+    def test_all_holds(self):
+        d, code = self.lines([res(5, kind='first flush'), res(9), res(12, kind='end', rule='whole')])
+        self.assertEqual(code, 0)
+        self.assertEqual(d['pin_every_prefix'][0], 'ok')
+        self.assertEqual(d['ctl_map'][0], 'CAUGHT')
+        self.assertIn('3 prefixes checked of 30 flush boundaries in the interval (budget 8)', d['obs_prefixes'][1])
+        self.assertIn('delta 2, whole 1', d['obs_rules'][1])
+
+    def test_a_failed_prefix_is_a_verdict(self):
+        d, code = self.lines([res(5), res(9, ok=False, failed='node B', detail='copies FAILED')])
+        self.assertEqual(code, 1)
+        self.assertEqual(d['pin_every_prefix'][0], 'FAILED')
+        self.assertIn('prefix 9 at node B', d['pin_every_prefix'][1])
+
+    def test_a_missed_control_is_a_verdict(self):
+        d, code = self.lines([res(5)], ctl=res(5, kind='control', ctl_bits=4, named_at_start='0'))
+        self.assertEqual((d['ctl_map'][0], code), ('MISSED', 1))
+
+    def test_a_control_not_built_is_the_rigs_error(self):
+        d, code = self.lines([res(5)], ctl=None)
+        self.assertEqual((d['ctl_map'][0], code), ('ERROR', 2))
+        d, code = self.lines([res(5)], ctl=res(5, kind='control', ctl_bits=4, intent_state='begun'))
+        self.assertEqual((d['ctl_map'][0], code), ('ERROR', 2))
+
+    def test_a_premise_that_fails_is_the_rigs_error_whatever_else(self):
+        d, code = self.lines([res(5, ok=False, failed='files')],
+                             premises=[('premise_delta', False, 'no delta')] + self.OK[1:])
+        self.assertEqual((d['premise_delta'][0], code), ('ERROR', 2))
+
+    def test_no_prefix_is_the_rigs_error(self):
+        d, code = self.lines([], ctl=None)
+        self.assertEqual((d['pin_every_prefix'][0], code), ('ERROR', 2))
+
+
+class Premises(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.d = tempfile.mkdtemp()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.d)
+
+    def put(self, frozen, end):
+        for name, text in (('status-frozen.txt', frozen), ('status-end.txt', end)):
+            with open(os.path.join(self.d, name), 'w') as f:
+                f.write(text)
+
+    def test_held(self):
+        self.put('uploaded 3\nupload_rule delta\ncuts 5\n', 'uploaded 3\nupload_rule delta\ncuts 9\n')
+        self.assertEqual([ok for _, ok, _ in pc.recording_premises(self.d)], [True, True])
+
+    def test_a_commit_in_the_interval_or_no_cut_taken(self):
+        self.put('uploaded 3\nupload_rule delta\ncuts 5\n', 'uploaded 4\nupload_rule delta\ncuts 9\n')
+        self.assertEqual([ok for _, ok, _ in pc.recording_premises(self.d)], [True, False])
+        self.put('uploaded 3\nupload_rule delta\ncuts 5\n', 'uploaded 3\nupload_rule delta\ncuts 5\n')
+        self.assertEqual([ok for _, ok, _ in pc.recording_premises(self.d)], [True, False])
+
+    def test_no_delta_before_the_freeze(self):
+        self.put('uploaded 1\nupload_rule whole\ncuts 5\n', 'uploaded 1\nupload_rule whole\ncuts 9\n')
+        self.assertEqual([ok for _, ok, _ in pc.recording_premises(self.d)], [False, True])
+
+    def test_missing_files(self):
+        self.assertEqual([ok for _, ok, _ in pc.recording_premises(self.d)], [False, False])
+
+
+if __name__ == '__main__':
+    unittest.main()
