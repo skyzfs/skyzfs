@@ -609,6 +609,14 @@ impl<D: Dir> InPlace<D> {
         if boot == NO_BOOT {
             return Err("this boot's id is all zeros, which the present map reserves".into());
         }
+        // A map with no base cannot say what its absent blocks hold. A
+        // created `cache` volume always names one (`create_present`); a
+        // map without it is refused rather than read from some other
+        // commit (design D8).
+        let Some(base) = cache.map.base() else {
+            return Err("the present map names no base commit".into());
+        };
+        cache.fetch.set_base(base);
         cache
             .fetch
             .set_wake(wake.unwrap_or_else(|| std::sync::Arc::new(|| {})));

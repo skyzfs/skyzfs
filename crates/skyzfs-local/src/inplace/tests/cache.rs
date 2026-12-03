@@ -124,6 +124,9 @@ fn a_cache_volume_reads_the_base_where_nothing_is_present() {
         let disk = cache_disk(1, 0);
         let (mut store, control) = start_cache(&disk, 0, io, BOOT, false).expect("starts");
         assert_eq!(store.cache_base(), Some(COMMIT));
+        // The fetch reads the commit the map names, and no other (design
+        // D8: never the head or the row).
+        assert_eq!(control.base(), Some(COMMIT));
         let done = run(&mut store, 1, read_op(254, 4));
         assert!(done.result.is_ok());
         let got = done.buf.expect("a buffer");
@@ -727,6 +730,33 @@ fn a_cache_volume_starts_only_with_its_map_and_a_fetch() {
         .expect("lists")
         .iter()
         .any(|name| name == PRESENT_NAME));
+}
+
+/// A map that names no base is refused at the start, and its absent
+/// blocks are not read from some other commit (design D8). This version
+/// never writes one; the test writes it by hand.
+#[test]
+fn a_map_that_names_no_base_refuses_the_start() {
+    use super::super::present::{PresentMap, Shape};
+    let disk = cache_disk(8, 0);
+    let identity = opened(&disk, false, IoMode::default())
+        .expect("opens")
+        .volume()
+        .identity;
+    disk.kill();
+    let shape = Shape::for_volume(identity, 2 * 1024 * 1024 / BLOCK);
+    let mut map = PresentMap::new(shape, [0; 16], Mutants(0));
+    {
+        let mut file = disk.open(PRESENT_NAME).expect("opens");
+        for (at, page) in map.write_begin() {
+            file.write_at(at, &page).expect("writes");
+        }
+        file.sync().expect("syncs");
+    }
+    match start_cache(&disk, 0, IoMode::default(), BOOT, false) {
+        Err(why) => assert!(why.contains("no base"), "{why}"),
+        Ok(_) => panic!("started with no base"),
+    }
 }
 
 fn opened_err(disk: &SimDisk) -> OpenError {

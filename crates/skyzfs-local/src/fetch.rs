@@ -35,6 +35,14 @@ pub struct Fetched {
 /// The fetch of a `cache` volume's base: see the [module
 /// documentation](self).
 pub trait Fetch: Send {
+    /// Be told the base: the commit the volume's present map names, whose
+    /// blocks every fetch brings. Once, at the start, before the first
+    /// [`Fetch::begin`]. The map is the one authority on it (design D8:
+    /// the fetch opens the base at that commit, never at the volume's
+    /// head or its row), so the fetch takes it from the store and is not
+    /// told it apart.
+    fn set_base(&mut self, commit: [u8; 32]);
+
     /// Be told the store's wake, once, before the first
     /// [`Fetch::begin`].
     fn set_wake(&mut self, wake: Wake);
@@ -65,6 +73,8 @@ pub struct FakeControl {
 
 struct Shared {
     base: BaseContent,
+    /// The commit [`Fetch::set_base`] named.
+    commit: Option<[u8; 32]>,
     wake: Option<Wake>,
     /// While held, fetches begun wait here ("object storage out of
     /// reach").
@@ -88,6 +98,7 @@ impl FakeFetch {
     pub fn new(base: BaseContent) -> (Self, FakeControl) {
         let shared = Arc::new(Mutex::new(Shared {
             base,
+            commit: None,
             wake: None,
             held: false,
             pending: BTreeMap::new(),
@@ -143,6 +154,10 @@ impl Shared {
 }
 
 impl Fetch for FakeFetch {
+    fn set_base(&mut self, commit: [u8; 32]) {
+        lock(&self.shared).commit = Some(commit);
+    }
+
     fn set_wake(&mut self, wake: Wake) {
         lock(&self.shared).wake = Some(wake);
     }
@@ -212,6 +227,11 @@ impl FakeControl {
     /// The fetches begun so far, `(first, count)`, in order.
     pub fn asked(&self) -> Vec<(u64, u64)> {
         lock(&self.shared).asked.clone()
+    }
+
+    /// The base commit the store named, if it has.
+    pub fn base(&self) -> Option<[u8; 32]> {
+        lock(&self.shared).commit
     }
 
     /// The fetches begun and held back.
