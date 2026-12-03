@@ -32,7 +32,7 @@ hold: the course did not make what it names), 0 neither.
 - pin_first_after (server): snap/T's row names U, the first cut this
   volume committed, which is after the abandonment, and its group is at
   or past T's createtxg.
-- pin_whole (server): the first commit went up whole (`upload_rule` 2,
+- pin_whole (server): the first commit went up whole (`upload_rule` whole,
   `uploaded_whole` 1, in the first read that counts a cut uploaded): the
   seed was never committed, so the cut after it holds the whole volume.
   Where that read already counts two commits, only `uploaded_whole` at
@@ -131,7 +131,7 @@ def first_commit(rows):
 def judge_premises(leased, frozen):
     """(premise_first_cut's faults, premise_abandoned's faults)."""
     first = []
-    if leased.get('lease') != '1':
+    if leased.get('lease') != 'held':
         first.append(f"the lease is {leased.get('lease', 'not said')}, not held")
     if num(leased, 'cuts') != 0:
         first.append(f"the daemon had counted {leased.get('cuts', 'no number of')} cuts before the pool")
@@ -152,8 +152,8 @@ def judge_whole(keys):
     whole = num(keys, 'uploaded_whole')
     if up == 1:
         bad = []
-        if keys.get('upload_rule') != '2':
-            bad.append(f"the first commit went up by rule {keys.get('upload_rule', 'not said')}, not 2 (whole)")
+        if keys.get('upload_rule') != 'whole':
+            bad.append(f"the first commit went up by rule {keys.get('upload_rule', 'not said')}, not whole")
         if whole != 1:
             bad.append(f"uploaded_whole is {keys.get('uploaded_whole', 'not said')} after the first commit, not 1")
         return bad, 'the first commit went up whole'

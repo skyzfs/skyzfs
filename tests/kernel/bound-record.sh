@@ -66,6 +66,19 @@ bound_keys() {
     for k in $BOUND_KEYS; do line+="$k=$(sed -n "s/^$k //p" "$1" | head -n 1)"$'\t'; done
     printf '%s' "${line%$'\t'}"
 }
+# FILE KEY WORD SECONDS: the status (DIR/FILE) read again until KEY is
+# WORD (the lease is a word, `held`); 1 when it was not within SECONDS.
+bound_until_word() {
+    local t0=$SECONDS v=""
+    while :; do
+        ustatus "$1"; v=$(skey "$1" "$2")
+        [ "$v" = "$3" ] && return 0
+        [ $((SECONDS - t0)) -lt "$4" ] || break
+        sleep 0.2
+    done
+    log "$NAME: the status's $2 was ${v:-nothing}, not $3, $4 s on"
+    return 1
+}
 # NAME SECONDS: the status read every half second from the thaw on, each
 # read that differs from the one before as a line of CDIR/after-thaw.tsv,
 # until it names NAME published; 1 when it did not within SECONDS.
@@ -92,7 +105,7 @@ rec_abound() {
     ON_DAEMON_WRONG=agent_daemon_wrong
     # The lease first, with nothing on the volume: the seed is then the
     # volume's first cut, and nothing commits before the thaw.
-    status_until b/status-leased.txt lease 1 60 || rig_error "the daemon held no lease 60 s after its start (b/status-leased.txt)"
+    bound_until_word b/status-leased.txt lease held 60 || rig_error "the daemon held no lease 60 s after its start (b/status-leased.txt)"
     freeze
     create_pool
     # shellcheck disable=SC2046 # the names are t1 to tN

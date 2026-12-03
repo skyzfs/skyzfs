@@ -4,7 +4,7 @@
 # cut-record.sh, agent_check.py and the workflow. No kernel.
 # Run: bash tests/kernel/test_bound_record.sh
 # The patterns are single-quoted: they match the script's text, not expand.
-# shellcheck disable=SC2016,SC2034
+# shellcheck disable=SC2016,SC2034,SC2030,SC2031,SC2317
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT=$HERE/bound-record.sh
 CUT=$HERE/cut-record.sh
@@ -22,12 +22,12 @@ body_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT"; }
 # past T), the writes before the thaw, the reads from the thaw on, then
 # node B's row.
 is "abound: lease, freeze, pool, T's files, publish asked, T's digests, writes, frozen status, thaw, reads, the publish's end, node B's row, export" \
-    "$(order_of rec_abound '^    (status_until|freeze|create_pool|rfiles|abg publish|wait_point|published|for k|ustatus b/status-frozen|thaw|bound_after_thaw|await_agent|if ! snaprow|export_pool)')" \
-    "status_until freeze create_pool rfiles abg wait_point published for ustatus thaw bound_after_thaw await_agent snaprow export_pool "
+    "$(order_of rec_abound '^    (bound_until_word|freeze|create_pool|rfiles|abg publish|wait_point|published|for k|ustatus b/status-frozen|thaw|bound_after_thaw|await_agent|if ! snaprow|export_pool)')" \
+    "bound_until_word freeze create_pool rfiles abg wait_point published for ustatus thaw bound_after_thaw await_agent snaprow export_pool "
 is "abound: the publish is traced (wait_point and case_name read the trace)" \
     "$(body_of rec_abound | grep -c -- '--trace-points "\$CDIR/trace.tsv"')" 1
 is "abound: no lease in 60 s is the rig's error" \
-    "$(body_of rec_abound | grep -cE '^    status_until b/status-leased.txt lease 1 60 \|\| rig_error ')" 1
+    "$(body_of rec_abound | grep -cE '^    bound_until_word b/status-leased.txt lease held 60 \|\| rig_error ')" 1
 is "abound: the writes stop at the first abandonment" \
     "$(body_of rec_abound | grep -cE '^        \[\[ \$v =~ \^\[0-9\]\+\$ \]\] && \[ "\$v" -ge 1 \] && break$')" 1
 is "abound: each write is 32 MiB and synced, with the status after it" \
@@ -38,6 +38,24 @@ is "bound_after_thaw: it ends at the read that names T published" \
     "$(body_of bound_after_thaw | grep -c 'grep -qxF "publish_last \$1" "\$CDIR/status-poll.txt" && return 0')" 1
 is "bound_after_thaw: a read the same as the one before is not written" \
     "$(body_of bound_after_thaw | grep -c '\[ "\$cur" = "\$prev" \] || printf')" 1
+
+# bound_until_word, run: the lease is a word (`held`), not a number.
+words=$(
+    eval "$(body_of bound_until_word)"
+    n=0; ustatus() { n=$((n + 1)); printf 'lease %s\n' "$([ "$n" -ge 3 ] && echo held || echo none)" > "$D/$1"; }
+    skey() { sed -n "s/^$2 //p" "$D/$1"; }
+    log() { :; }; sleep() { :; }
+    D=$(mktemp -d); bound_until_word s.txt lease held 60; echo "rc=$? n=$n"; rm -rf "$D"
+)
+is "bound_until_word: it reads until the key is the word" "$words" "rc=0 n=3"
+words=$(
+    eval "$(body_of bound_until_word)"
+    ustatus() { echo 'lease 1' > "$D/$1"; }
+    skey() { sed -n "s/^$2 //p" "$D/$1"; }
+    log() { :; }; sleep() { SECONDS=$((SECONDS + 30)); }
+    D=$(mktemp -d); bound_until_word s.txt lease held 60; echo "rc=$?"; rm -rf "$D"
+)
+is "bound_until_word: a number is not the word, and the limit ends it" "$words" "rc=1"
 
 # bound_keys, run.
 keys=$(

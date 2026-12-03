@@ -25,7 +25,7 @@ VOLUME_BLOCKS = DEV // 4096
 
 
 def keys_line(**kw):
-    base = {'upload_state': '7', 'upload_cut': '0', 'uploaded': '0', 'uploaded_whole': '0', 'upload_rule': '0',
+    base = {'upload_state': '7', 'upload_cut': '0', 'uploaded': '0', 'uploaded_whole': '0', 'upload_rule': 'none',
             'upload_blocks': '0', 'upload_zero_blocks': '0',
             'cuts': '12', 'cuts_held': '2', 'cuts_abandoned': '1', 'cut_copied_bytes': '1000',
             'publish_last': '', 'publish_last_cut': '0'}
@@ -73,15 +73,15 @@ class Course:
             'name.txt': T + '\n',
             '../published.tsv': f'b\t{T}\t{TXG}\t123\t-\n',
             f'../snap-{T}.sha256': ''.join(f'{v}  {k}\n' for k, v in sorted(SUMS.items())),
-            'status-leased.txt': 'lease 1\ncuts 0\nuploaded 0\n',
-            'status-frozen.txt': 'lease 2\ncuts 12\ncuts_abandoned 1\nuploaded 0\n',
+            'status-leased.txt': 'lease held\ncuts 0\nuploaded 0\n',
+            'status-frozen.txt': 'lease unsure\ncuts 12\ncuts_abandoned 1\nuploaded 0\n',
             'writes.txt': '9\n',
             'status-write-9.txt': 'cut_copied_bytes 270000000\ncut_bound_bytes 268435456\ncuts_abandoned 1\n',
             'after-thaw.tsv': '\n'.join([
                 '0\t' + keys_line(upload_state=10),
                 '61\t' + keys_line(upload_state=5, upload_cut=U),
                 '64\t' + keys_line(upload_state=7, upload_cut=U),
-                '66\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1, upload_rule=2, upload_blocks=VOLUME_BLOCKS - 10,
+                '66\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1, upload_rule='whole', upload_blocks=VOLUME_BLOCKS - 10,
                                     upload_zero_blocks=10,
                                      publish_last=T, publish_last_cut=U),
             ]) + '\n',
@@ -145,25 +145,25 @@ class Holds(Base):
 
 class Premises(Base):
     def test_a_cut_before_the_pool_is_the_rigs_error(self):
-        self.c.files['status-leased.txt'] = 'lease 1\ncuts 1\nuploaded 0\n'
+        self.c.files['status-leased.txt'] = 'lease held\ncuts 1\nuploaded 0\n'
         rc, lines = self.run_check()
         self.assertEqual(rc, 2)
         self.assertEqual(self.verdict(lines, 'premise_first_cut'), 'ERROR')
 
     def test_no_lease_before_the_freeze_is_the_rigs_error(self):
-        self.c.files['status-leased.txt'] = 'lease 0\ncuts 0\nuploaded 0\n'
+        self.c.files['status-leased.txt'] = 'lease none\ncuts 0\nuploaded 0\n'
         rc, lines = self.run_check()
         self.assertEqual(rc, 2)
         self.assertEqual(self.verdict(lines, 'premise_first_cut'), 'ERROR')
 
     def test_no_abandonment_is_the_rigs_error(self):
-        self.c.files['status-frozen.txt'] = 'lease 2\ncuts 12\ncuts_abandoned 0\nuploaded 0\n'
+        self.c.files['status-frozen.txt'] = 'lease unsure\ncuts 12\ncuts_abandoned 0\nuploaded 0\n'
         rc, lines = self.run_check()
         self.assertEqual(rc, 2)
         self.assertEqual(self.verdict(lines, 'premise_abandoned'), 'ERROR')
 
     def test_an_upload_while_frozen_is_the_rigs_error(self):
-        self.c.files['status-frozen.txt'] = 'lease 2\ncuts 12\ncuts_abandoned 1\nuploaded 1\n'
+        self.c.files['status-frozen.txt'] = 'lease unsure\ncuts 12\ncuts_abandoned 1\nuploaded 1\n'
         rc, lines = self.run_check()
         self.assertEqual(rc, 2)
         self.assertEqual(self.verdict(lines, 'premise_abandoned'), 'ERROR')
@@ -171,7 +171,7 @@ class Premises(Base):
     def test_no_cut_seen_under_way_before_the_first_commit_is_the_rigs_error(self):
         self.c.files['after-thaw.tsv'] = '\n'.join([
             '0\t' + keys_line(upload_state=10),
-            '66\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1, upload_rule=2, upload_blocks=VOLUME_BLOCKS - 10,
+            '66\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1, upload_rule='whole', upload_blocks=VOLUME_BLOCKS - 10,
                                     upload_zero_blocks=10,
                                 publish_last=T, publish_last_cut=U)]) + '\n'
         rc, lines = self.run_check()
@@ -182,7 +182,7 @@ class Premises(Base):
 
     def test_a_first_read_that_already_counts_a_commit_leaves_u_unknown(self):
         self.c.files['after-thaw.tsv'] = '0\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1,
-                                                             upload_rule=2, publish_last=T) + '\n'
+                                                             upload_rule='whole', publish_last=T) + '\n'
         rc, lines = self.run_check()
         self.assertEqual(rc, 2)
         self.assertEqual(self.verdict(lines, 'premise_seen'), 'ERROR')
@@ -230,21 +230,21 @@ class Pins(Base):
         self.assertEqual(self.verdict(lines, 'pin_first_after'), 'FAILED')
 
     def test_a_first_commit_by_delta_fails(self):
-        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace('upload_rule=2', 'upload_rule=1')
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace('upload_rule=whole', 'upload_rule=delta')
         rc, lines = self.run_check()
         self.assertEqual(rc, 1)
         self.assertEqual(self.verdict(lines, 'pin_whole'), 'FAILED')
 
     def test_two_commits_in_one_read_judge_only_the_whole_count(self):
         self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
-            'uploaded=1\tuploaded_whole=1\tupload_rule=2', 'uploaded=2\tuploaded_whole=1\tupload_rule=1')
+            'uploaded=1\tuploaded_whole=1\tupload_rule=whole', 'uploaded=2\tuploaded_whole=1\tupload_rule=delta')
         rc, lines = self.run_check()
         self.assertEqual(rc, 0, lines)
         self.assertIn('only uploaded_whole judged', lines['pin_whole'][1])
 
     def test_two_commits_in_one_read_and_none_whole_fail(self):
         self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
-            'uploaded=1\tuploaded_whole=1\tupload_rule=2', 'uploaded=2\tuploaded_whole=0\tupload_rule=1')
+            'uploaded=1\tuploaded_whole=1\tupload_rule=whole', 'uploaded=2\tuploaded_whole=0\tupload_rule=delta')
         rc, lines = self.run_check()
         self.assertEqual(rc, 1)
         self.assertEqual(self.verdict(lines, 'pin_whole'), 'FAILED')
@@ -265,8 +265,8 @@ class Pins(Base):
         self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
 
     def test_two_commits_in_one_read_judge_at_least_the_volume(self):
-        t = self.c.files['after-thaw.tsv'].replace('uploaded=1\tuploaded_whole=1\tupload_rule=2',
-                                                   'uploaded=2\tuploaded_whole=1\tupload_rule=1')
+        t = self.c.files['after-thaw.tsv'].replace('uploaded=1\tuploaded_whole=1\tupload_rule=whole',
+                                                   'uploaded=2\tuploaded_whole=1\tupload_rule=delta')
         self.c.files['after-thaw.tsv'] = t.replace(f'upload_blocks={VOLUME_BLOCKS - 10}',
                                                    f'upload_blocks={VOLUME_BLOCKS + 50}')
         rc, lines = self.run_check()
