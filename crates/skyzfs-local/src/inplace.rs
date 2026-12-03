@@ -276,7 +276,7 @@ pub use state::{
 
 pub use start::{
     create, create_cache, create_zero_filled, identity_of, lock, CutRegion, HoldCuts, OpenError,
-    OpenOptions, Opened, Under, VolumeConfig,
+    OpenOptions, Opened, Under, VolumeConfig, DEFAULT_READ_AHEAD, MAX_READ_AHEAD,
 };
 
 /// Defects, for the tests that show each rule is tested.

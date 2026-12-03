@@ -396,3 +396,36 @@ fn a_fetcher_dropped_while_its_fetches_wait_returns_at_once() {
         "a dropped fetcher went on trying"
     );
 }
+
+/// `Fetcher::connect` makes the clients on the fetcher's own runtime,
+/// and the fetcher reads through them.
+#[test]
+fn a_fetcher_connected_on_its_runtime_reads_the_base() {
+    let v = volume();
+    let (store, refs) = (v.store.clone(), v.refs.clone());
+    let mut f = Fetcher::connect(
+        async move {
+            // What the clients spawn (an HTTP client's connections) runs
+            // on the fetcher's workers.
+            let on = tokio::spawn(async { std::thread::current().name().map(String::from) })
+                .await
+                .unwrap();
+            assert_eq!(on.as_deref(), Some("skyzfs-fetch"), "not on its runtime");
+            (store as Arc<dyn ObjectStore>, refs)
+        },
+        v.id,
+        config(),
+    )
+    .unwrap();
+    let (tx, wakes) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    f.set_base(v.first);
+    f.set_wake(Arc::new(move || {
+        let _ = lock(&tx).send(());
+    }));
+    f.begin(5, 1);
+    assert_eq!(
+        one(&mut f, &wakes).data.unwrap().to_vec(),
+        first_content(5)
+    );
+}

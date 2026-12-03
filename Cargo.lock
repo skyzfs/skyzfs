@@ -4384,6 +4384,7 @@ dependencies = [
  "skynbd-types",
  "skyzfs-blk",
  "skyzfs-control",
+ "skyzfs-fetch",
  "skyzfs-local",
  "skyzfs-uberblock",
  "skyzfs-ublk",

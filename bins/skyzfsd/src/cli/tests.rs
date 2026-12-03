@@ -131,6 +131,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         holder: None,
         lease_ttl_s: None,
         serve_without_upload: false,
+        read_ahead_kib: None,
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
         hooks: Hooks::default(),
@@ -276,6 +277,36 @@ fn serve_takes_the_lease_options() {
         Err(UsageError::Refused(_))
     ));
     assert!(USAGE.contains("[--holder NAME] [--lease-ttl-s N] [--serve-without-upload]"));
+}
+
+/// `serve --read-ahead-kib N`: 64 to 1024 KiB, a whole number of 4 KiB
+/// blocks (the lead's ruling on M3.1b). Whether the volume is a `cache`
+/// volume is known only to the serve.
+#[test]
+fn serve_takes_a_read_ahead_in_range() {
+    assert_eq!(serve("serve --dir /v/a").read_ahead_kib, None);
+    for kib in [64, 68, 256, 1024] {
+        assert_eq!(
+            serve(&format!("serve --dir /v/a --read-ahead-kib {kib}")).read_ahead_kib,
+            Some(kib),
+            "{kib}"
+        );
+    }
+    for kib in ["0", "4", "60", "66", "1028", "2048", "x", "-64"] {
+        assert!(
+            matches!(
+                plain(&format!("serve --dir /v/a --read-ahead-kib {kib}")),
+                Err(UsageError::Value(name, _)) if name == "--read-ahead-kib"
+            ),
+            "{kib}"
+        );
+    }
+    assert_eq!(
+        (MIN_READ_AHEAD_KIB, DEFAULT_READ_AHEAD_KIB, MAX_READ_AHEAD_KIB),
+        (64, 256, 1024)
+    );
+    assert!(USAGE.contains("[--read-ahead-kib N]"));
+    assert!(HELP.contains("--read-ahead-kib"));
 }
 
 /// There is no choice of a store (M1.3t-d): `--store` is not an

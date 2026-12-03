@@ -7,6 +7,7 @@
 //!                [--queues 1] [--depth N] [--io-threads N] [--hold-cuts]
 //!                [--intent-region-mib N] [--no-intent-header-sync]
 //!                [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
+//!                [--read-ahead-kib N]
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
 //! skyzfsd status --dir DIR [--run-dir DIR]
 //! skyzfsd help
@@ -97,6 +98,14 @@ pub const DEFAULT_INTENT_REGION_MIB: u64 = skyzfs_local::inplace::DEFAULT_INTENT
 pub const MIN_INTENT_REGION_MIB: u64 = 1;
 /// The largest region `--intent-region-mib` takes: the store's.
 pub const MAX_INTENT_REGION_MIB: u64 = skyzfs_local::inplace::MAX_INTENT_REGION >> 20;
+/// The smallest read-ahead `--read-ahead-kib` takes: 64 KiB (the lead's
+/// ruling on M3.1b).
+pub const MIN_READ_AHEAD_KIB: u64 = 64;
+/// The largest read-ahead `--read-ahead-kib` takes: 1 MiB, the store's.
+pub const MAX_READ_AHEAD_KIB: u64 = skyzfs_local::inplace::MAX_READ_AHEAD >> 10;
+/// The read-ahead of a `cache` volume unless `--read-ahead-kib` is
+/// given: the store's, 256 KiB.
+pub const DEFAULT_READ_AHEAD_KIB: u64 = skyzfs_local::inplace::DEFAULT_READ_AHEAD >> 10;
 
 /// A count of the store's I/O threads as the command line takes it;
 /// one that does not fit does not compile.
@@ -115,7 +124,7 @@ pub const USAGE: &str = "usage:
   skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-                 [--kernel-has-async-delete]
+                 [--read-ahead-kib N] [--kernel-has-async-delete]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd status --dir DIR [--run-dir DIR]
@@ -231,7 +240,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
   skyzfsd serve --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-                [--kernel-has-async-delete]
+                [--read-ahead-kib N] [--kernel-has-async-delete]
       Serve the volume until SIGTERM. When the device serves, one line
       is printed: ready /dev/ublkbN.
       If another instance holds the volume, serve tries again for 2 s
@@ -318,6 +327,16 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       any other end keeps it until its time runs out. status shows the
       upload. The three options are refused (status 1) for a volume
       with no file remote.
+      A cache volume (one made from a commit; no command of this
+      version makes one) reads each block it does not hold from that
+      commit, in its place in object storage (its file remote), and with
+      it the blocks around it: the aligned window of N KiB that holds
+      the miss (--read-ahead-kib, 64 to 1024 and a multiple of 4, 256
+      unless given). A read waits while storage is out of reach; one the
+      commit cannot answer (a block not there, or one that fails its
+      hash check) fails, and the volume is served on. --read-ahead-kib
+      is refused (status 1) for a volume that is not a cache volume, and
+      a cache volume with no file remote is refused (status 1).
 
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
       Delete the volume's device if no server serves it. It never stops
@@ -587,6 +606,12 @@ pub struct Serve {
     /// `--serve-without-upload`: serve a volume whose lease another
     /// holder has, with no upload.
     pub serve_without_upload: bool,
+    /// `--read-ahead-kib`: a `cache` volume's read-ahead around a miss,
+    /// in KiB, where given ([`MIN_READ_AHEAD_KIB`] to
+    /// [`MAX_READ_AHEAD_KIB`], a whole number of 4 KiB blocks;
+    /// [`DEFAULT_READ_AHEAD_KIB`] otherwise). Only for a `cache` volume:
+    /// the serve refuses it for another.
+    pub read_ahead_kib: Option<u64>,
     /// Run although the memory cannot be locked. For tests.
     pub allow_unlocked_memory: bool,
     /// Take a volume directory on any file system. For tests.
@@ -812,6 +837,7 @@ const SERVE: &[Opt] = &[
     opt("--holder", true, false),
     opt("--lease-ttl-s", true, false),
     opt("--serve-without-upload", false, false),
+    opt("--read-ahead-kib", true, false),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
     opt("--fail-log-after", true, true),
@@ -1170,6 +1196,12 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             if lease_ttl_s.is_some_and(|s| !ttls.contains(&s)) {
                 return Err(UsageError::Value("--lease-ttl-s".into(), "out of range"));
             }
+            let read_ahead_kib = given.number("--read-ahead-kib")?;
+            if read_ahead_kib.is_some_and(|kib| {
+                !(MIN_READ_AHEAD_KIB..=MAX_READ_AHEAD_KIB).contains(&kib) || kib % 4 != 0
+            }) {
+                return Err(UsageError::Value("--read-ahead-kib".into(), "out of range"));
+            }
             Ok(Command::Serve(Serve {
                 dir,
                 run_dir,
@@ -1184,6 +1216,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 holder,
                 lease_ttl_s,
                 serve_without_upload: given.flag("--serve-without-upload"),
+                read_ahead_kib,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),
                 hooks: Hooks {

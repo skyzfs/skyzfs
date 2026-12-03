@@ -799,6 +799,12 @@ impl<D: Dir> Opened<D> {
         self.taken_over = true;
     }
 
+    /// The base commit a `cache` volume's present map names, as the
+    /// open read it; `None` for a `complete` volume.
+    pub fn cache_base(&self) -> Option<[u8; 32]> {
+        self.present.as_ref().and_then(|(map, _)| map.base())
+    }
+
     /// A `cache` volume reads its absent blocks through `fetch`;
     /// `boot` is this boot of the machine's id, which decides whether
     /// the map's tentative marks are trusted (amendment B1). A `cache`

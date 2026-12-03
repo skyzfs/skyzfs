@@ -168,12 +168,40 @@ impl Fetcher {
         volume: VolumeId,
         config: FetchConfig,
     ) -> io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = Self::runtime(&config)?;
+        Ok(Self::on(runtime, store, refs, volume, config))
+    }
+
+    /// A fetcher whose store and ref store `connect` makes, in the
+    /// fetcher's own runtime: what the clients spawn as they are made
+    /// runs where their reads will run, and not on a runtime that may
+    /// be gone by then. `connect` must ask nothing of
+    /// object storage: nothing limits its time.
+    pub fn connect<F>(connect: F, volume: VolumeId, config: FetchConfig) -> io::Result<Self>
+    where
+        F: std::future::Future<Output = (Arc<dyn ObjectStore>, Arc<dyn RefStore>)>,
+    {
+        let runtime = Self::runtime(&config)?;
+        let (store, refs) = runtime.block_on(connect);
+        Ok(Self::on(runtime, store, refs, volume, config))
+    }
+
+    fn runtime(config: &FetchConfig) -> io::Result<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(config.threads.max(1))
             .thread_name("skyzfs-fetch")
-            .enable_time()
-            .build()?;
-        Ok(Self {
+            .enable_all()
+            .build()
+    }
+
+    fn on(
+        runtime: tokio::runtime::Runtime,
+        store: Arc<dyn ObjectStore>,
+        refs: Arc<dyn RefStore>,
+        volume: VolumeId,
+        config: FetchConfig,
+    ) -> Self {
+        Self {
             shared: Arc::new(Shared {
                 store,
                 refs,
@@ -186,7 +214,7 @@ impl Fetcher {
                 counters: Arc::new(FetchCounters::default()),
             }),
             runtime: Some(runtime),
-        })
+        }
     }
 
     /// The counters, to read while the store owns the fetcher.

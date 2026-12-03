@@ -185,7 +185,7 @@ use skyzfs_local::inplace::{
     OpenOptions, Opened, StartError,
 };
 use skyzfs_local::store::{FailureObserver, Waker, Zeroes};
-use skyzfs_local::volume::{VolumeError, LEGACY_NAME, VOLUME_NAME};
+use skyzfs_local::volume::{Policy, VolumeError, LEGACY_NAME, VOLUME_NAME};
 use skyzfs_ublk::lifecycle::{self, Control, Reason, Records, Stop, Undeleted, Wanted};
 use skyzfs_ublk::pump::{Pump, Stopped};
 use skyzfs_ublk::records::{self, Files};
@@ -858,6 +858,55 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
         .map_err(|e| format!("the uploader's runtime: {e}"))
 }
 
+/// The fetch of a `cache` volume's absent blocks (M3.1b): `None` for a
+/// `complete` volume, and for a directory whose volume file cannot be
+/// read (the store's open then says why). `--read-ahead-kib` is refused
+/// for any but a `cache` volume, and a `cache` volume with no place in
+/// object storage is refused: it has nowhere to read its base from.
+/// Both are refused before the store is opened or a device touched.
+///
+/// Where the base is read: the volume's own place (its file `remote`),
+/// at the commit its present map names. The design does not yet say
+/// whether a clone's base lives in its own place or in its source's
+/// (M3.2's clone settles it); this is the conservative reading, which
+/// reads nothing the volume was not created with.
+fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
+    let policy = FsDir::new(&serve.dir)
+        .ok()
+        .and_then(|dir| skyzfs_local::volume::Volume::read(&dir).ok())
+        .map(|volume| volume.policy);
+    if policy != Some(Policy::Cache) {
+        if serve.read_ahead_kib.is_some() {
+            return Err(format!(
+                "{} is not a cache volume: --read-ahead-kib is for a cache volume",
+                serve.dir.display()
+            ));
+        }
+        return Ok(None);
+    }
+    let Some(remote) = crate::remote::read(&serve.dir)? else {
+        return Err(format!(
+            "{} is a cache volume with no place in object storage (no file remote): its \
+             absent blocks could not be read",
+            serve.dir.display()
+        ));
+    };
+    let volume = remote.id;
+    skyzfs_fetch::Fetcher::connect(
+        async move {
+            let (store, refs) = crate::upload::connect(&remote).await;
+            (
+                store as Arc<dyn skynbd_store::ObjectStore>,
+                refs as Arc<dyn skynbd_refs::RefStore>,
+            )
+        },
+        volume,
+        skyzfs_fetch::FetchConfig::default(),
+    )
+    .map(Some)
+    .map_err(|e| format!("the fetcher's runtime: {e}"))
+}
+
 /// Why the channel answers `no-upload`: the volume has no place in
 /// object storage, or another holder has its lease.
 fn no_upload_why(uploads: Option<&Uploads>) -> String {
@@ -998,6 +1047,7 @@ fn upload_ended_said(ended: &Ended) -> String {
 fn run(serve: &Serve) -> Result<Exit, String> {
     let boot = boot(serve).map_err(|e| format!("reading the boot id: {e}"))?;
     let mut uploads = uploads_of(serve)?;
+    let mut fetch = fetch_of(serve)?;
     // The test build's record of the requests (`--request-log`): opened
     // before the volume or a device is touched, so that a path that
     // cannot be written refuses the serve with nothing to undo.
@@ -1053,6 +1103,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
 
     let mut options = OpenOptions {
         io: serve.in_place_io,
+        read_ahead: serve.read_ahead_kib.map(|kib| kib << 10),
         ..OpenOptions::default()
     };
     // The held cuts' state, in the volume's run directory, which is
@@ -1139,15 +1190,15 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let _lock = ready.store.share_lock();
     let (number, shape) = (ready.number, ready.shape);
     let identity = ready.store.identity();
-    // What the channel's `volume` answers (protocol 4, M3.3). No volume
-    // is made from a commit before M3's clone: its base is none.
+    // What the channel's `volume` answers (protocol 4, M3.3): a `cache`
+    // volume's base is the commit its present map names (M3.1b).
     let volume_file = ready.store.volume();
     let volume_shown = control::VolumeReply {
         id: volume_file.id,
         size: volume_file.size,
         block: volume_file.block_size,
         uploads: false,
-        base: None,
+        base: ready.store.cache_base(),
     };
     // The attachment this instance serves, for the channel's answers and
     // the uploader's publishes (M2.5-2): the record's nonce, which the
@@ -1170,6 +1221,11 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         ready.store.device_taken_over();
     }
     let to_device = began.elapsed();
+    // A `cache` volume reads its absent blocks through the fetcher
+    // (M3.1b).
+    if let Some(fetcher) = fetch.take() {
+        ready.store.serve_cache(Box::new(fetcher), boot);
+    }
     let waker = Waker::new({
         let wake = wake.clone();
         move || wake.wake()
@@ -1212,8 +1268,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         // The start serves only what the disk holds (design §4.1): where
         // it cannot show that, it serves nothing. The volume has not
         // failed, and the device waits as after any start that fails
-        // after the lifecycle added it. A `cache` volume is refused
-        // here too: the daemon gives no fetch before M3.1b
+        // after the lifecycle added it. A `cache` volume whose present
+        // map cannot be taken up is refused here too
         // (`StartError::Present`).
         Err(
             refused @ (StartError::CacheKept(_)
@@ -2374,6 +2430,62 @@ mod tests {
             "30 s unless --lease-ttl-s is given"
         );
         assert_eq!(crate::upload::DEFAULT_LEASE_TTL_S, 30);
+    }
+
+    /// A `cache` volume's fetch (M3.1b): none for a `complete` volume or
+    /// a directory with no volume file; a `cache` volume with no file
+    /// `remote` is refused, and `--read-ahead-kib` is refused for any
+    /// but a `cache` volume; a `cache` volume with a place gets a
+    /// fetcher, and nothing is asked of object storage for it.
+    ///
+    /// Mutant: a fetch for a `complete` volume, `--read-ahead-kib`
+    /// passed to a `complete` one, a `cache` volume served with no
+    /// place.
+    #[test]
+    fn a_cache_volume_is_fetched_from_its_place_and_the_read_ahead_is_its_alone() {
+        use skyzfs_local::volume::Volume;
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        assert!(fetch_of(&serving(dir, "")).expect("no volume").is_none());
+        let refused = fetch_of(&serving(dir, "--read-ahead-kib 128"))
+            .err()
+            .expect("no cache volume");
+        assert!(refused.contains("not a cache volume"), "{refused}");
+        let complete = Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Complete,
+        };
+        let fs = FsDir::new(dir).expect("a directory");
+        complete.create(&fs).expect("a volume file");
+        assert!(fetch_of(&serving(dir, "")).expect("complete").is_none());
+        let refused = fetch_of(&serving(dir, "--read-ahead-kib 128"))
+            .err()
+            .expect("a complete volume");
+        assert!(refused.contains("not a cache volume"), "{refused}");
+
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let fs = FsDir::new(dir).expect("a directory");
+        Volume {
+            policy: Policy::Cache,
+            ..complete
+        }
+        .create(&fs)
+        .expect("a volume file");
+        let refused = fetch_of(&serving(dir, "")).err().expect("no place");
+        assert!(refused.contains("no place in object storage"), "{refused}");
+        let remote =
+            crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
+        crate::remote::write(dir, &remote).expect("written");
+        let fetcher = fetch_of(&serving(dir, "--read-ahead-kib 128"))
+            .expect("read")
+            .expect("a fetcher");
+        assert_eq!(fetcher.counters().now(), Default::default(), "nothing asked");
+        assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
     }
 
     /// The lease's holder is `--holder`, or else the host's name and the

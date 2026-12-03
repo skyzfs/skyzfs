@@ -14,7 +14,7 @@ skynbd-engine = { workspace = true }
 skynbd-refs = { workspace = true }
 skynbd-store = { workspace = true }
 skynbd-types = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt"] }
