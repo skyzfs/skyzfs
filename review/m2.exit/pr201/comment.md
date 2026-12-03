@@ -174,7 +174,36 @@ Two of these carry the question "is each prefix the node after a power cut": the
 
 ### CI on the head (the tables, not the colour)
 
-CI_TABLE_PLACEHOLDER
+These are the head's own runs. I read each job's table or verdict lines, from its log or its artifact's `summary.md`.
+
+**`ci.yml`:**
+- `shellcheck`: **failed**, exit 123 (B1).
+- `test`, `lint`, `unit-arm64`, `s3-backends` and `chart-lint`: passed.
+- `skyzfs-ci` was cancelled, as it is while a pull request is open.
+
+**The new courses:**
+- **Agent rig part b, the bound course, 26.04 (job 144029147402): exit 0.**
+  - `premise_first_cut`, `premise_abandoned` and `premise_seen` ok; U is cut 40.
+  - `pin_published` ok. `pin_first_after`: cut 40, group 60, createtxg 13.
+  - `pin_whole` ok. `pin_carried`: 131072 + 0 of 131072 blocks.
+  - `pin_nodeb`: 16 files, 2054 blocks, 2202 copies. `ctl_digest` caught at files.
+  - `obs_bound`: the abandonment after 8 files; 30937088 bytes of copies afterwards against a bound of 268435456; T named published 9 s after the thaw.
+  - From the artifact: `status-frozen` has `cuts 48`, `cuts_abandoned 1`, `upload_mismatches 0`. After the thaw, `upload_cut 40` is read, then the first commit, whole. This run took the correct path, but no pin requires it (B2).
+- **The power-cut rig, push run, 26.04, budget 8 (job 144029164592):** POWERCUT_PLACEHOLDER
+
+**The rigs this PR's paths trigger (shared libraries, no daemon change):**
+- Agent rig parts a1, a2, d, f, fz, k, r and rt: worst exit 0 each.
+- Cut rig on the reference, 24.04, 24.04-arm, 26.04 and 26.04-arm: worst exit 0 each.
+  - Controls as expected, for example `ctl_early` and `ctl_withheld` CAUGHT in each recording, and `ctl_later` CAUGHT or NOT BUILT, as allowed.
+- Cut rig on the daemon, 26.04, 26.04-arm and 26.04-upload: worst exit 0, every check line PASS.
+- Daemon rig, 24.04 and 26.04 on the daemon and the stand-in, and 26.04-arm on the daemon: each judge says "Every pin and every control is as the table `EXPECTED` ... has it". `pin_failed_volume_while_a_request_is_held` is WAITING, as expected.
+- Replay rig through `skyzfsd`, 24.04 and 26.04: no failed prefix.
+  - 122 of 2162 and 122 of 2223 record prefixes checked (the pull-request budget), with every fsync and sync mark.
+  - Every control as expected.
+  - Not design §9's every-prefix criterion, and the summary says so.
+- Replay rig on the reference, both layouts: every control as expected. The write-into-a-hole jobs on 24.04 and 26.04: no violation.
+- Kernel probe 24.04 and 26.04, and the probe against its flag: passed. The 24.04 `zinject_flush` line is an observation.
+- Node B, restore and publish rigs: passed, with every control caught at its stage.
 
 ### What each result shows against §9
 
