@@ -526,3 +526,15 @@ A package of its own, after M3.1b and before M3.2: the rule of the amendments of
 
 - **An orderly stop with a read waiting for storage.** A read waiting for storage that is out of reach must not keep `skyzfsd` from stopping. Ruled: the stop waits for held requests for a bound (10 s by default, a parameter), then the daemon ends as after a `kill -9`, without answering them, so the device waits for a server as the rig's kill courses already show; the status records that the stop was forced and how many requests were left. This is M3.1b's, since it introduces the wait.
 - **The cache's memory** is bounded by about 3 × queues × depth × W: 16 MiB × 3 per queue at the defaults and 4 GiB × 3 per queue at `--depth 4096 --read-ahead-kib 1024` (from the review). Said in the daemon's help for the options.
+
+## M3.1c: rulings on the coding session's three questions (2026-12-03)
+
+**Descent (Q1).** The head descends from the base when the head is the row's commit (or, with no row, is the base) and walking the parents from the head reaches the base with every commit on the way a `Flush` commit of this volume's id; `flush_seq` gives the distance before any read. Where a commit records its writer (the holder), every commit on the walk must name this daemon's holder; where it does not, the gap stays: a `Flush` of another holder of the same volume's lease is not told apart, and the docs say so. This is not an acceptable end state for a volume that moves between nodes: it is named for M3.8 and for the review to judge. The epoch is not used.
+
+**The base advances (Q2), with a cap.** (a): after a cut's commit has been committed, the present map's base becomes that commit, written with the map's next sync. This is valid because a `cache` cut holds only present blocks, so the absent blocks of the new head still read as the old base's. The order is commit, then base (a crash between them leaves the older base, and the walk reaches it through this volume's own commits). The walk is capped as well (4096 commits); past the cap uploads stop with a reason, as for a head that does not descend.
+
+**The stop (Q3).** A new upload state, "the head does not descend from the cache's base", with the reason, in status version 23 (testing is told). "Eviction stops" is an in-memory flag on the store that M3.8 reads; a restart judges again at its next cut. Accepted.
+
+**Every present block.** The delta after a mismatch is of every present block, not the blocks the intent map names: the intent map narrows a mismatch only when what diverged is known, and a mismatch says it is not.
+
+These rulings amend this note, so they are sent to the review session before M3.8 builds on them; M3.1c may start now on the parts that depend on them, at the author's risk of a change.
