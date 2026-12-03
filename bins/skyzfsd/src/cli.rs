@@ -330,13 +330,18 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       A cache volume (one made from a commit; no command of this
       version makes one) reads each block it does not hold from that
       commit, in its place in object storage (its file remote), and with
-      it the blocks around it: the aligned window of N KiB that holds
-      the miss (--read-ahead-kib, 64 to 1024 and a multiple of 4, 256
-      unless given). A read waits while storage is out of reach; one the
-      commit cannot answer (a block not there, or one that fails its
-      hash check) fails, and the volume is served on. --read-ahead-kib
-      is refused (status 1) for a volume that is not a cache volume, and
-      a cache volume with no file remote is refused (status 1).
+      it, as far as storage answers, the blocks around it: the aligned
+      window of N KiB that holds the miss (--read-ahead-kib, 64 to 1024
+      and a multiple of 4, 256 unless given). A read waits while storage
+      is out of reach; one the commit cannot answer (a block not there,
+      or a commit or tree node that fails its hash check) fails, and the
+      volume is served on. A block around a miss that cannot be read
+      fails no read but its own. A cache volume holds no cuts and
+      uploads nothing (until the delta rule lands): --hold-cuts,
+      --holder, --lease-ttl-s and --serve-without-upload are refused
+      (status 1) for it. --read-ahead-kib is refused (status 1) for a
+      volume that is not a cache volume, and a cache volume with no
+      file remote is refused (status 1).
 
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
       Delete the volume's device if no server serves it. It never stops
