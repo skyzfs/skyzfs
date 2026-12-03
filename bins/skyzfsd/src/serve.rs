@@ -1488,33 +1488,29 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             // The store goes back to the main thread with the
             // outcome: the volume's lock is held until the main
             // thread lets go of it.
-            pumped(
-                Pump::new(queue, served).with_stop_limit(stop_limit),
-                |pump, ended| {
-                    answer_if_failed(pump, &flags, &|| again.wake());
-                    post(&board, pump);
-                    if !ended {
-                        faults(pump, &flags, &mut fail_after);
-                        // A write of a held cut goes on at the next turn,
-                        // which an idle device would not give without the
-                        // wake.
-                        #[cfg(feature = "test-hooks")]
-                        if commands.turn(flags.command.swap(false, Ordering::SeqCst), pump.target())
-                        {
-                            again.wake();
-                        }
+            pumped(pump_for(queue, served, stop_limit), |pump, ended| {
+                answer_if_failed(pump, &flags, &|| again.wake());
+                post(&board, pump);
+                if !ended {
+                    faults(pump, &flags, &mut fail_after);
+                    // A write of a held cut goes on at the next turn,
+                    // which an idle device would not give without the
+                    // wake.
+                    #[cfg(feature = "test-hooks")]
+                    if commands.turn(flags.command.swap(false, Ordering::SeqCst), pump.target()) {
+                        again.wake();
                     }
-                    // The uploader's call, if one waits, and the channel's
-                    // asks, answered from the store; at the queue's end the
-                    // desk is closed and a call that waits is dropped, with
-                    // the upload under way.
-                    if ended {
-                        desk.close();
-                    } else {
-                        desk.answer(pump.target());
-                    }
-                },
-            )
+                }
+                // The uploader's call, if one waits, and the channel's
+                // asks, answered from the store; at the queue's end the
+                // desk is closed and a call that waits is dropped, with
+                // the upload under way.
+                if ended {
+                    desk.close();
+                } else {
+                    desk.answer(pump.target());
+                }
+            })
         })
     };
     // The test build's refused fetch (`--refuse-one-fetch`): tag 0's
@@ -1928,11 +1924,10 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         }
     }
     if why == Why::Stop {
-        stopper.stop();
         // The pump ends at its limit only at a turn, and a held request
         // may never wake its wait: once the limit has passed, the wait
         // is woken until the queue's thread has ended.
-        wait_for_stop(|| serving.is_finished(), || stopper.stop(), stop_limit);
+        stop_and_wait(|| serving.is_finished(), || stopper.stop(), serve);
     }
     // The store comes back with the outcome and is dropped when this
     // function returns. The volume's lock does not depend on it:
@@ -1967,6 +1962,33 @@ fn stop_limit_of(serve: &Serve) -> Duration {
     )
 }
 
+/// The queue's pump, with the stop's `limit`, which both callers take
+/// from [`stop_limit_of`] the serve (`--stop-limit-s`). `run` and the
+/// test of a forced stop both build their pump here, so the test covers
+/// `run`'s wiring (R1 of #203's last look). It takes the limit and not
+/// the serve because `run` builds the pump on the queue's own thread.
+fn pump_for<Q, T>(queue: Q, target: T, limit: Duration) -> Pump<Q, T>
+where
+    Q: skyzfs_ublk::pump::Queue,
+    T: skyzfs_ublk::pump::PumpTarget,
+{
+    Pump::new(queue, target).with_stop_limit(limit)
+}
+
+/// Ask the queue's thread to stop (`stop`), then wait for it to end as
+/// [`waited_for_stop`] says, with `serve`'s limit, waking its wait with
+/// `stop` again. `run` and the test of a forced stop both stop through
+/// here.
+fn stop_and_wait(ended: impl Fn() -> bool, stop: impl Fn(), serve: &Serve) {
+    stopped_and_waited(ended, stop, serve, false);
+}
+
+/// [`stop_and_wait`]; with `never_wakes`, as [`waited_for_stop`].
+fn stopped_and_waited(ended: impl Fn() -> bool, stop: impl Fn(), serve: &Serve, never_wakes: bool) {
+    stop();
+    waited_for_stop(ended, stop, stop_limit_of(serve), never_wakes);
+}
+
 /// After a stop was asked of the queue's thread, wait until it has
 /// ended (`ended`), and once `limit` has passed since the call, wake
 /// its wait (`wake`) every [`STOP_LOOK`] until then: the pump ends a
@@ -1977,14 +1999,10 @@ fn stop_limit_of(serve: &Serve) -> Duration {
 /// most one look after the first wake that finds it passed. Before the
 /// limit nothing is woken: an orderly stop is woken by what it waits
 /// for. Looks at `ended` every [`STOP_LOOK`] throughout, so a stop that
-/// drains is seen within one look.
-fn wait_for_stop(ended: impl Fn() -> bool, wake: impl Fn(), limit: Duration) {
-    waited_for_stop(ended, wake, limit, false);
-}
-
-/// [`wait_for_stop`]; with `never_wakes`, the defect that its test
-/// shows it would notice: the wait is never woken, and a stop with a
-/// held request ends only when the queue's own idle time ends its wait.
+/// drains is seen within one look. With `never_wakes`, the defect that
+/// its test shows it would notice: the wait is never woken, and a stop
+/// with a held request ends only when the queue's own idle time ends
+/// its wait.
 fn waited_for_stop(ended: impl Fn() -> bool, wake: impl Fn(), limit: Duration, never_wakes: bool) {
     let asked = Instant::now();
     while !ended() {
@@ -3385,15 +3403,23 @@ mod tests {
     /// queue's wait returns by itself only after 3 s, as the kernel's
     /// after its idle time (20 s there), so it is the wakes that end the
     /// stop in time. And the store, with its fetch still waiting, is
-    /// dropped at once. Mutant: the main thread never wakes the wait,
-    /// and the stop waits for the queue's idle time.
+    /// dropped at once. The pump and the stop go through `run`'s own
+    /// [`pump_for`] and [`stop_and_wait`], with a serve parsed from
+    /// `--stop-limit-s 1` (R1 of #203's last look), so a pump built
+    /// without its limit, the option ignored or the stop not waited for
+    /// all fail here. A stop that never ends fails the test after its
+    /// limit and 5 s more rather than holding it (R2). Mutant: the main
+    /// thread never wakes the wait, and the stop waits for the queue's
+    /// idle time.
     #[test]
     fn a_stop_with_a_read_waiting_for_storage_ends_within_its_limit() {
         use skyzfs_local::fetch::FakeFetch;
         use skyzfs_local::inplace::{create_cache, lock, OpenOptions, Opened, VolumeConfig};
         use skyzfs_local::sim::SimDisk;
-        const LIMIT: Duration = Duration::from_millis(200);
+        const LIMIT: Duration = Duration::from_secs(1);
         fn scenario(never_wakes: bool) -> Result<(), String> {
+            let keep = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let serve = serving(keep.path(), "--stop-limit-s 1");
             let disk = SimDisk::new(1);
             disk.set_write_unit(4096);
             disk.set_page_size(4096);
@@ -3430,17 +3456,15 @@ mod tests {
                 flushed: flushed.clone(),
             };
             let counters = Arc::new(std::sync::Mutex::new(None));
+            let pump = pump_for(queue, served, stop_limit_of(&serve));
             let thread = std::thread::spawn({
                 let counters = counters.clone();
                 move || {
-                    pumped(
-                        Pump::new(queue, served).with_stop_limit(LIMIT),
-                        |pump, ended| {
-                            if ended {
-                                *counters.lock().expect("lock") = Some(pump.counters());
-                            }
-                        },
-                    )
+                    pumped(pump, |pump, ended| {
+                        if ended {
+                            *counters.lock().expect("lock") = Some(pump.counters());
+                        }
+                    })
                 }
             });
             // The read is in the store, waiting for its fetch.
@@ -3452,14 +3476,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let asked = Instant::now();
-            stop_idle(&stop);
-            waited_for_stop(
-                || thread.is_finished(),
+            stopped_and_waited(
+                || thread.is_finished() || asked.elapsed() > LIMIT + Duration::from_secs(5),
                 || stop_idle(&stop),
-                LIMIT,
+                &serve,
                 never_wakes,
             );
             let took = asked.elapsed();
+            if !thread.is_finished() {
+                // The thread is left behind, holding the store.
+                return Err(format!("the stop had not ended after {took:?}"));
+            }
             let (stopped, store) = thread.join().map_err(|_| "the thread panicked")?;
             let dropped = Instant::now();
             drop(store);

@@ -281,7 +281,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --depth N (1 to 4096, 64 unless given) is how many requests the
       queue of a device this serve adds takes at once; a device taken
       over keeps its own. On a cache volume it also bounds the memory
-      of the read-ahead: about 3 x depth x the read-ahead (below).
+      of the read-ahead: about 3 x depth x the read-ahead (below), with
+      the depth the device has, which after a take-over is its own.
       SIGTERM or SIGINT stops serve in order: nothing more is taken,
       what the store holds is completed and answered, and serve ends
       with status 0. A request the store holds may wait for long (a read
@@ -353,8 +354,9 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       it, as far as storage answers, the blocks around it: the aligned
       window of N KiB that holds the miss (--read-ahead-kib, 64 to 1024
       and a multiple of 4, 256 unless given). The blocks read so are held
-      in memory, at most about 3 x depth x N KiB for the queue (--depth,
-      64 unless given): 48 MiB at the defaults, and 12 GiB at --depth
+      in memory, at most about 3 x depth x N KiB for the queue (the
+      device's depth: --depth, 64 unless given, or a device's own after
+      a take-over): 48 MiB at the defaults, and 12 GiB at --depth
       4096 --read-ahead-kib 1024. A read waits while storage
       is out of reach; one the commit cannot answer (a block not there,
       or a commit or tree node that fails its hash check) fails, and the
