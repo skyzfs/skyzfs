@@ -165,9 +165,15 @@ rec_rlater() {
     mark "restore-t-$t"
     restore_facts "$t"
     restore_after
-    # The daemon takes a cut at each flush boundary: the sync's is taken
-    # well within this.
-    sleep 3
+    # The cut that publishes T must hold the hold's group. The daemon
+    # cuts at a flush boundary, and an idle pool's sync makes no cut (run
+    # 47019183735: a cut at group 44 for a hold synced by 46), so the
+    # pool is written and synced until the status's newest cut is at or
+    # past that group.
+    local synced
+    synced=$(cut -f 3 "$CDIR/later.tsv")
+    nudge_until restore-cut.txt cut_group "$synced" 60 \
+        || rig_error "no cut at or past group $synced, the hold's, 60 s on (restore-cut.txt)"
     mark restore-thaw
     thaw
     await_agent publish 600

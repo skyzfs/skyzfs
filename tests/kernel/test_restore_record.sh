@@ -20,9 +20,9 @@ body_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT"; }
 # synced before the agent asks (the uploader held on a cut from before
 # T), node A's facts read at T before any change, the changes and the
 # newer snapshot before the thaw, and node B's row after the publish.
-is "rlater: freeze, a synced group, the publish asked, facts at T, the changes, thaw, the publish's end, node B's row, export" \
-    "$(order_of rec_rlater '^    (freeze|z 60 zpool sync|abg publish|wait_point|restore_facts|restore_after|thaw|await_agent|if ! snaprow|export_pool)')" \
-    "z freeze z abg wait_point restore_facts restore_after thaw await_agent snaprow export_pool "
+is "rlater: freeze, a synced group, the publish asked, facts at T, the changes, a cut past the hold, thaw, the publish's end, node B's row, export" \
+    "$(order_of rec_rlater '^    (freeze|z 60 zpool sync|abg publish|wait_point|restore_facts|restore_after|nudge_until|thaw|await_agent|if ! snaprow|export_pool)')" \
+    "z freeze z abg wait_point restore_facts restore_after nudge_until thaw await_agent snaprow export_pool "
 is "rlater: the agent's publish is traced (wait_point and case_name read the trace)" \
     "$(sed -n '/^rec_rlater() {$/,/^}$/p' "$SCRIPT" | grep -c -- '--trace-points "\$CDIR/trace.tsv"')" 1
 is "restore_after: the newer snapshot is held with the agent's tag and synced, and its group recorded after" \
@@ -38,6 +38,8 @@ is "rlater: the log device is let go after the export" \
     "$(order_of rec_rlater '^    (export_pool|losetup -d)')" "export_pool losetup "
 is "rlater: a failed publish and a missing snap/T go to verdicts.tsv for the check, not out of the course" \
     "$(body_of rec_rlater | grep -cE 'verdict publish_(exit|ref) ')$(body_of rec_rlater | grep -c 'rig_error "the agent.s publish')" 20
+is "rlater: the thaw waits for a cut at or past the hold's synced group (later.tsv's third field)" \
+    "$(body_of rec_rlater | grep -cE 'synced=\$\(cut -f 3 "\$CDIR/later.tsv"\)$|nudge_until restore-cut.txt cut_group "\$synced" 60')" 2
 is "restore_after: a quota set after T, which the restore cannot inherit away" \
     "$(body_of restore_after | grep -c '^    z 60 zfs set quota=1G "\$POOL/a/b"$')" 1
 is "restore_after: the hold is the agent's tag" \
