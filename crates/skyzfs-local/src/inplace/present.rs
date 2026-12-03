@@ -178,7 +178,8 @@ pub(crate) const VERSION_NO_TOKEN: u32 = 2;
 pub(crate) const VERSION_NO_PENDING: u32 = 1;
 
 /// A cut recorded as pending onto a `cache` volume's base (M3.1c), with
-/// the token drawn for it (S1 of #207's review; [module docs](self)).
+/// the token drawn for it (S1 of #207's review; the module docs of
+/// `inplace::present`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingCut {
     /// The cut, by its identity.
