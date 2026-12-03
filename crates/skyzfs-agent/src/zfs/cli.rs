@@ -1687,8 +1687,10 @@ impl<H: Host> Zfs for ZfsCli<H> {
         // of #179's review; [`Host::run_step`]). Given up as soon as the
         // pool reads SUSPENDED, which is what the reopen is for: on a
         // suspended pool it may not end before its limit (the lead's
-        // follow-up to M2.7c). A state that cannot be read gives nothing
-        // up.
+        // follow-up to M2.7c), and [`STOP_GRACE`] more: a reopen that
+        // ends meanwhile is answered as it ended (the lead's decision on
+        // F1 of #204's review). A state that cannot be read, or that is
+        // not one word, gives nothing up.
         let mut suspended =
             |host: &mut H| matches!(read_state(host, &path), Ok(Some(state)) if state.suspended());
         let output = self
@@ -1696,7 +1698,9 @@ impl<H: Host> Zfs for ZfsCli<H> {
             .run_step_until("zpool", &args, &[], self.limits.reopen, &mut suspended)
             .map_err(|e| ZfsError::NotRun(format!("{}: {e}", command("zpool", &args))))?;
         let Some(output) = output else {
-            return Err(ZfsError::Other(format!(
+            // Killed and not waited for, so what it did is not known:
+            // `NotRun`, as at its limit (F2 of #204's review).
+            return Err(ZfsError::NotRun(format!(
                 "{}: not waited for: the pool reads SUSPENDED",
                 command("zpool", &args)
             )));

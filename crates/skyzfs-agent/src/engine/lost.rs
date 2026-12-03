@@ -24,8 +24,11 @@
 //!   [`LOOK_EVERY`] for at most [`LOOK_MAX`], until it reads SUSPENDED.
 //!   **The look, not the command's status, is the signal**: the reopen
 //!   returned with status 0 in about a second and the pool suspended
-//!   about 1.0 to 1.1 s later (the daemon rig's check f), and where zed
-//!   suspended the pool first (Ubuntu 26.04) the reopen is refused. The
+//!   about 1.0 to 1.1 s later (the daemon rig's check f); on Ubuntu
+//!   24.04 it has also returned about 55 ms after the pool suspended,
+//!   or hung on the suspended pool, and is given up once the pool reads
+//!   SUSPENDED and a short grace has passed ([`Zfs::reopen`]); and where
+//!   zed suspended the pool first (Ubuntu 26.04) the reopen is refused. The
 //!   reopen is not made where the pool is not imported, or reads
 //!   SUSPENDED already: so a process started again on the same note
 //!   reports the volume lost again without a second reopen.

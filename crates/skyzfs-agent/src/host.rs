@@ -44,8 +44,9 @@
 //! run (NL-D1 of #147's review). The step's count ([`stuck_step`]) is
 //! held the same way.
 //!
-//! The step on a lost volume runs its commands with [`Host::run_step`],
-//! whose children left running are counted apart ([`stuck_step`], at
+//! The step on a lost volume runs its commands with [`Host::run_step`]
+//! or [`Host::run_step_until`], whose children left running are counted
+//! apart ([`stuck_step`], at
 //! most [`STUCK_MAX`] too): destroys of retention, or any other command,
 //! held in the kernel by a pool that no longer answers do not keep the
 //! step from its `zpool reopen` (the lead's ruling on M2 of #179's
@@ -160,9 +161,14 @@ pub trait Host {
     /// As [`Host::run_step`], and given up before its end where `stop`
     /// answers `true`. `stop` is asked, with the host so that it can
     /// read a file, as soon as the child has begun and then about every
-    /// [`STOP_EVERY`] while it runs. Given up: `Ok(None)` at once, the
-    /// child killed and not waited for, and counted with the step's
-    /// children left running, as at the limit ([module docs](self)).
+    /// [`STOP_EVERY`] while it runs, until it says yes; it is asked
+    /// before the limit is checked, so its own time is not bounded by
+    /// the limit and it must be quick. Once it has said yes, the child is
+    /// waited for [`STOP_GRACE`] more (but not past the limit): one that
+    /// ends meanwhile gives its output as if no stop had been asked.
+    /// Given up: `Ok(None)`, the child killed and not waited for, and
+    /// counted with the step's children left running, as at the limit
+    /// ([module docs](self)).
     fn run_step_until(
         &mut self,
         program: &str,
@@ -189,6 +195,17 @@ const POLL_MAX: Duration = Duration::from_millis(20);
 /// How often [`Host::run_step_until`] asks its `stop` while the child
 /// runs.
 pub const STOP_EVERY: Duration = Duration::from_millis(100);
+
+/// How long [`Host::run_step_until`] still waits for its child once
+/// `stop` has said yes, before it gives the child up. On Ubuntu 24.04 a
+/// `zpool reopen` that ends by itself returned about 55 ms after the
+/// pool suspended (the agent rig's f and fz courses), while one that
+/// hangs had not returned 9 s later: a child that ends within the grace
+/// is reported as it ended, and not as given up (the lead's decision on
+/// F1 of #204's review). The design is silent on the figure; 250 ms is
+/// the review's, several times the window seen, and moves the report
+/// of a hung reopen by no more than that.
+pub const STOP_GRACE: Duration = Duration::from_millis(250);
 
 impl Host for System {
     fn run(
@@ -250,8 +267,9 @@ fn ran_to_its_end(output: Option<Output>) -> io::Result<Output> {
 
 /// [`System::run`], its children left running counted in `stuck`, and
 /// given up where `stop` says so, asked as soon as the child has begun
-/// and then every [`STOP_EVERY`] while it runs: `Ok(None)`, the child
-/// left running as at the limit.
+/// and then every [`STOP_EVERY`] while it runs: `Ok(None)` once
+/// [`STOP_GRACE`] more has passed with the child still running, the
+/// child left running as at the limit.
 fn run_counted(
     stuck: &'static AtomicUsize,
     program: &str,
@@ -300,6 +318,8 @@ fn run_counted(
     let stderr = drain(child.stderr.take());
     let mut pause = Duration::from_millis(1);
     let mut ask = Instant::now();
+    // When the child is given up, once `stop` has said yes.
+    let mut give_up: Option<Instant> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -309,12 +329,23 @@ fn run_counted(
                 return Err(e);
             }
         }
-        if Instant::now() >= ask {
-            if stop() {
+        match give_up {
+            Some(at) if Instant::now() >= at => {
                 abandon(child, stuck);
                 return Ok(None);
             }
-            ask = Instant::now().checked_add(STOP_EVERY).unwrap_or(until);
+            Some(_) => {}
+            None if Instant::now() >= ask => {
+                if stop() {
+                    // Never past the limit, so that a stop that said
+                    // yes still wins over the limit at its own tick.
+                    let at = Instant::now().checked_add(STOP_GRACE).unwrap_or(until);
+                    give_up = Some(at.min(until));
+                } else {
+                    ask = Instant::now().checked_add(STOP_EVERY).unwrap_or(until);
+                }
+            }
+            None => {}
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {

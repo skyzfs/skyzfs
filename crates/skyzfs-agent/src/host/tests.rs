@@ -143,28 +143,45 @@ fn the_step_s_commands_are_counted_apart() {
     STUCK_NOW.fetch_sub(STUCK_MAX, Ordering::SeqCst);
     STEP_STUCK_NOW.fetch_add(STUCK_MAX, Ordering::SeqCst);
     let refused = System.run_step("true", &[], &[], LIMIT);
+    let refused_until = System.run_step_until("true", &[], &[], LIMIT, &mut |_| false);
     let other = System.run("true", &[], &[], LIMIT);
     STEP_STUCK_NOW.fetch_sub(STUCK_MAX, Ordering::SeqCst);
     assert_eq!(step.expect("the step beside others held").code, Some(0));
     let e = refused.expect_err("at the step's cap");
     assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
     assert_eq!(other.expect("others beside the step's held").code, Some(0));
+    // The same for [`Host::run_step_until`], which the step's reopen
+    // uses (B1 of #204's review): it counts and is capped with the
+    // step's, not with the others.
+    let e = refused_until.expect_err("at the step's cap");
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+    STUCK_NOW.fetch_add(STUCK_MAX, Ordering::SeqCst);
+    let beside = System.run_step_until("true", &[], &[], LIMIT, &mut |_| false);
+    STUCK_NOW.fetch_sub(STUCK_MAX, Ordering::SeqCst);
+    let beside = beside.expect("the step beside others held");
+    assert_eq!(beside.map(|out| out.code), Some(Some(0)));
 }
 
 /// A step given up by its stop ends at once, and its child is left
 /// running as at the limit: killed, not waited for, and counted with the
 /// step's until it is reaped (the lead's follow-up to M2.7c: the lost
-/// volume's report does not wait for a hung `zpool reopen`). Mutant:
-/// the stop not asked, which waits for the child's 30 s.
+/// volume's report does not wait for a hung `zpool reopen`), once
+/// [`STOP_GRACE`] has passed since the stop said yes. The child's pid
+/// shows it killed (B1 of #204's review). Mutants: the stop not asked,
+/// which waits for the child's 30 s; the child dropped and not killed;
+/// no grace, or a grace of a second or more.
 #[test]
 fn a_step_given_up_by_its_stop_does_not_wait_for_its_child() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let pid = dir.path().join("pid");
+    let script = format!("echo $$ > {}; exec sleep 30", pid.display());
     let _runs = runs();
     assert!(soon(|| stuck_step() == 0), "left counted");
     let mut asked = 0;
     let began = Instant::now();
     let got = System.run_step_until(
         "sh",
-        &["-c", "exec sleep 30"],
+        &["-c", &script],
         &[],
         Duration::from_secs(60),
         &mut |_| {
@@ -174,16 +191,49 @@ fn a_step_given_up_by_its_stop_does_not_wait_for_its_child() {
     );
     let took = began.elapsed();
     assert!(matches!(got, Ok(None)), "{got:?}");
-    assert_eq!(asked, 3);
-    assert!(took < Duration::from_secs(5), "waited {took:?}");
+    assert_eq!(asked, 3, "not asked again once it said yes");
     assert!(
-        took >= 2 * STOP_EVERY,
-        "asked again before {STOP_EVERY:?}: {took:?}"
+        took >= 2 * STOP_EVERY + STOP_GRACE,
+        "asked again before {STOP_EVERY:?}, or no grace: {took:?}"
     );
+    // A figure, and not one made of the constants, so that a grace
+    // grown past a second fails here: about 200 ms of asks and 250 ms of
+    // grace, with a second for a slow machine.
+    assert!(took < Duration::from_millis(1500), "waited {took:?}");
+    let pid = std::fs::read_to_string(&pid).expect("the pid");
+    let pid = pid.trim();
+    assert!(soon(|| ended(pid)), "{pid} still runs");
     assert!(
         soon(|| stuck_step() == 0),
         "the child is reaped once killed"
     );
+}
+
+/// A child that ends within [`STOP_GRACE`] of the stop's yes is
+/// answered as it ended, with its output, and is neither killed nor
+/// counted as left running (the lead's decision on F1 of #204's review:
+/// on Ubuntu 24.04 a reopen that ended by itself returned about 55 ms
+/// after the pool suspended). Mutant: no grace, which kills it and
+/// answers `Ok(None)`.
+#[test]
+fn a_step_that_ends_within_the_grace_is_answered_as_it_ended() {
+    let _runs = runs();
+    assert!(soon(|| stuck_step() == 0), "left counted");
+    let mut asked = 0;
+    let got = System.run_step_until(
+        "sh",
+        &["-c", "sleep 0.1; echo done"],
+        &[],
+        LIMIT,
+        &mut |_| {
+            asked += 1;
+            true
+        },
+    );
+    let out = got.expect("ran").expect("not given up within the grace");
+    assert_eq!((out.code, out.stdout), (Some(0), b"done\n".to_vec()));
+    assert_eq!(asked, 1);
+    assert_eq!(stuck_step(), 0, "not counted as left running");
 }
 
 /// A step whose stop never gives it up runs to its end and gives its

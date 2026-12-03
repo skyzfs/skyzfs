@@ -138,7 +138,10 @@ impl Host for Fake {
             .join(" ");
         let Some(&asks) = self.hangs.get(&words) else {
             // A command that ends: it ends before the stop's first ask
-            // can give it up.
+            // can give it up. `System` asks within a millisecond of the
+            // spawn, so these tests cannot show a reopen that starts on
+            // a pool reading SUSPENDED already; the host's own tests
+            // pin the asks (S2 of #204's review).
             return self.run_step(program, args, stdin, limit).map(Some);
         };
         self.steps.push(words.clone());
