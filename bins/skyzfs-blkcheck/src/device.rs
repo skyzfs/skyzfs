@@ -992,11 +992,22 @@ mod tests {
         );
     }
 
+    /// The helper script is written by a child `sh` and not by this
+    /// process. Had this process written it, a child that another test
+    /// forked meanwhile would hold the script open for writing until
+    /// its exec, and running the script then fails with ETXTBSY ("Text
+    /// file busy"): 5 of 200 parallel runs of these tests did.
     fn harness(name: &str, script: &str) -> (DeviceHarness, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("blkcheck-{}-{name}.sh", std::process::id()));
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let written = Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf '%s\n' "$1" > "$2" && chmod 755 "$2""#)
+            .arg("sh")
+            .arg(format!("#!/bin/sh\n{script}"))
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(written.success(), "writing {}", path.display());
         let harness = DeviceHarness {
             command: path.to_str().unwrap().to_string(),
             depth: 16,
