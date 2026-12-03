@@ -678,6 +678,42 @@ fn a_failed_fetch_answers_no_channel_read_whose_shared_blocks_are_present() {
     assert_eq!(two[BLOCK_USIZE..], base_of(301)[..]);
 }
 
+/// The kernel's twin of the test above (the review of #202's fixes,
+/// its point 2): a fetch of block 300 begun before a write made 300
+/// present fails while the kernel's read of 300..302 waits only for
+/// 301's fetch. The read is not failed with the error of a fetch it did
+/// not need, and ends with the write's block and the base's 301 once
+/// that fetch ends. The defect fails a kernel read without asking
+/// whether the failed block is still absent.
+#[test]
+fn a_failed_fetch_fails_no_kernel_read_whose_shared_blocks_are_present() {
+    let disk = cache_disk(59, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut done = Vec::new();
+    let mut one = Buf::zeroed(1);
+    assert_eq!(store.read_volume(300, &mut one).ok(), Some(false));
+    assert!(run(&mut store, 1, write_op(300, 1, 0x55)).result.is_ok());
+    control.fail(300, Some(io::ErrorKind::TimedOut));
+    control.hold(false);
+    control.hold(true);
+    submit(&mut store, 2, read_op(300, 2));
+    assert_eq!(control.asked(), vec![(300, 1), (301, 1)]);
+    store.poll(&mut done);
+    assert!(
+        done.iter().all(|c| c.id.0 != 2),
+        "the read was answered while 301 was fetched: {:?}",
+        done.iter().map(|c| (c.id.0, c.result.clone())).collect::<Vec<_>>()
+    );
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 2);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    let got = c.buf.expect("a buffer").to_vec();
+    assert_eq!(got[..BLOCK_USIZE], [0x55; BLOCK_USIZE]);
+    assert_eq!(got[BLOCK_USIZE..], base_of(301)[..]);
+}
+
 /// A cut of a `cache` volume counts as changed only blocks a write made
 /// present: an absent block, and a filled one, is the base's, which the
 /// newest committed cut holds, and the image's hole is no content (N1,

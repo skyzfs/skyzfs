@@ -776,9 +776,16 @@ fn a_stop_leaves_what_the_target_holds_once_its_limit_has_passed() {
         rig.pump.stop_limit = Some(LIMIT);
         // Two in the target, the third waits for room.
         rig.fetch(&[write(0, 0), write(1, 1), write(2, 2)]);
-        rig.pump.queue().script.push_back(Step::Stop(vec![write(3, 3)]));
+        rig.pump
+            .queue()
+            .script
+            .push_back(Step::Stop(vec![write(3, 3)]));
         let asked = Instant::now();
-        expect(rig.pump.turn(), None, "the stop, with requests in the target")?;
+        expect(
+            rig.pump.turn(),
+            None,
+            "the stop, with requests in the target",
+        )?;
         rig.complete(0);
         expect(stop_turn(&mut rig), None, "the target still holds one")?;
         // Request 1 is never completed.

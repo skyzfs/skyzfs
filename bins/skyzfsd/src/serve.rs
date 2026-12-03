@@ -1488,29 +1488,33 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             // The store goes back to the main thread with the
             // outcome: the volume's lock is held until the main
             // thread lets go of it.
-            pumped(Pump::new(queue, served).with_stop_limit(stop_limit), |pump, ended| {
-                answer_if_failed(pump, &flags, &|| again.wake());
-                post(&board, pump);
-                if !ended {
-                    faults(pump, &flags, &mut fail_after);
-                    // A write of a held cut goes on at the next turn,
-                    // which an idle device would not give without the
-                    // wake.
-                    #[cfg(feature = "test-hooks")]
-                    if commands.turn(flags.command.swap(false, Ordering::SeqCst), pump.target()) {
-                        again.wake();
+            pumped(
+                Pump::new(queue, served).with_stop_limit(stop_limit),
+                |pump, ended| {
+                    answer_if_failed(pump, &flags, &|| again.wake());
+                    post(&board, pump);
+                    if !ended {
+                        faults(pump, &flags, &mut fail_after);
+                        // A write of a held cut goes on at the next turn,
+                        // which an idle device would not give without the
+                        // wake.
+                        #[cfg(feature = "test-hooks")]
+                        if commands.turn(flags.command.swap(false, Ordering::SeqCst), pump.target())
+                        {
+                            again.wake();
+                        }
                     }
-                }
-                // The uploader's call, if one waits, and the channel's
-                // asks, answered from the store; at the queue's end the
-                // desk is closed and a call that waits is dropped, with
-                // the upload under way.
-                if ended {
-                    desk.close();
-                } else {
-                    desk.answer(pump.target());
-                }
-            })
+                    // The uploader's call, if one waits, and the channel's
+                    // asks, answered from the store; at the queue's end the
+                    // desk is closed and a call that waits is dropped, with
+                    // the upload under way.
+                    if ended {
+                        desk.close();
+                    } else {
+                        desk.answer(pump.target());
+                    }
+                },
+            )
         })
     };
     // The test build's refused fetch (`--refuse-one-fetch`): tag 0's
@@ -3407,7 +3411,10 @@ mod tests {
             control.hold(true);
             opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
             let served = opened.start(None).map_err(|e| e.to_string())?;
-            let stop = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+            let stop = Arc::new((
+                std::sync::Mutex::new((false, false)),
+                std::sync::Condvar::new(),
+            ));
             let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
             let flushed = Arc::new(AtomicBool::new(false));
             let queue = Idle {
@@ -3421,11 +3428,14 @@ mod tests {
             let thread = std::thread::spawn({
                 let counters = counters.clone();
                 move || {
-                    pumped(Pump::new(queue, served).with_stop_limit(LIMIT), |pump, ended| {
-                        if ended {
-                            *counters.lock().expect("lock") = Some(pump.counters());
-                        }
-                    })
+                    pumped(
+                        Pump::new(queue, served).with_stop_limit(LIMIT),
+                        |pump, ended| {
+                            if ended {
+                                *counters.lock().expect("lock") = Some(pump.counters());
+                            }
+                        },
+                    )
                 }
             });
             // The read is in the store, waiting for its fetch.
