@@ -27,12 +27,17 @@
 #    round of files, the snapshot cend and its files' digests, the
 #    export, the drain; serve 3's status; node B's row and log.
 # 5. Serve 3 stops with SIGTERM (exit 0) and serve 4 takes the device
-#    over: `skyzfsd volume` then says the base the map holds on the
-#    disk, which must be head. end() stops serve 4.
+#    over: `skyzfsd volume` then says the base the map holds, which
+#    must be head. Serve 4 follows a SIGTERM stop and the page cache is
+#    kept, so this shows the advance written, not synced (#207's
+#    power-cut tests show that).
 #
 # cnodesc: steps 1 and 2, a writer, and once C has uploaded a cut, node
 # B commits onto head (move-head, guarded by the row it read): head no
-# longer is C's base or its pending cut's commit. The rig writes and
+# longer is C's base or its pending cut's commit. Node B then puts a row
+# of a cut that is not C's naming its own commit, so that only exact
+# descent stops C: the withdrawn walk from the row's commit reaches C's
+# base. The rig writes and
 # syncs until the status says no_descent (60 s at most), then for 20 s
 # more: no commit of C's may land after node B's (log-after.txt), and
 # the status must say uploads and eviction stopped.
@@ -45,11 +50,13 @@
 # - seed-read.sha256: the seed's last snapshot's files read through C;
 #   seed-snap.txt: its name;
 # - kill.tsv: the point, serve 2's exit status and how it ended
-#   (hook/rig/none); kill-row.txt, kill-log.txt, kill-status.txt;
+#   (hook/rig/none); kill-row.txt, kill-log.txt; serve-2.log (the
+#   hook's own line); kill-pre-drain.txt (serve 1 at rest before its
+#   stop);
 # - end-status.txt (serve 3 at rest), end-row.txt and end-log.txt;
 #   cend.sha256;
-# - moved.txt, nodesc-status.txt, log-after.txt, row-after.txt
-#   (cnodesc);
+# - moved.txt, rowset.txt (node B's row put on its own commit),
+#   nodesc-status.txt, log-after.txt, row-after.txt (cnodesc);
 # - verdicts.tsv: what the daemon did wrong in a step (PIN, text).
 #
 # The names this file uses that cut-record.sh sets are not visible to the
@@ -61,6 +68,8 @@
 read -r -a CACHE_CREATE <<< "${CUT_CACHE_CREATE:---cache-of-head}"
 # How long serve 2 has to reach its point (or, in ckill, to upload a cut).
 CACHE_KILL_WAIT_S=${CACHE_KILL_WAIT_S:-300}
+# The state of the cut node B's row names in cnodesc: none of C's.
+CACHE_FOREIGN_STATE=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
 # Each course's kill point (--kill-at-upload) on serve 2, or `kill` for
 # the rig's own kill -9, or `none` (cnodesc).
 cache_point() {
@@ -290,7 +299,15 @@ rec_cnodesc() {
         guarded moved.txt "$st:$n:$g" move-head --at 0 --group $((g + 1000)) && break
         [ "$_i" -lt 5 ] || rig_error "node B's commit found the row moved five times in a row"
     done
-    mv "$RDIR/moved.txt" "$RDIR/nodesc-row.txt" "$CDIR/"
+    # The row then names node B's commit (set-row's STATE:NUMBER:GROUP
+    # names the commit head holds), with a cut that is not C's: head is
+    # the row's commit and its parents reach C's base, so the withdrawn
+    # walk would descend and exact descent must not (S3 of #211's
+    # review). C's writer is stopped and its uploads at rest: a row that
+    # moved since node B's commit is the rig's error.
+    guarded rowset.txt "$st:$n:$g" set-row --row "$CACHE_FOREIGN_STATE:1:$((g + 1000))" \
+        || rig_error "the row moved between node B's commit and its row: $(tail -n 2 "$RDIR/rowset.txt")"
+    mv "$RDIR/moved.txt" "$RDIR/nodesc-row.txt" "$RDIR/rowset.txt" "$CDIR/"
     cache_writer
     t0=$SECONDS
     until [ $((SECONDS - t0)) -ge 60 ]; do

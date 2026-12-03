@@ -11,13 +11,16 @@ name: skyzfs-cache-rig
 # first segment PUT (cput), after the pending record is synced and before
 # the commit (cpend), after the swap and before the advance (cswap),
 # after the advance is synced and before the release (cadv), or by the
-# rig after an upload (ckill). Serve 3 goes on, and serve 4 reads the
-# durable base. tests/kernel/cache_check.py holds the remote log, the
-# kill's head, the base, the status and the delta's size against the
-# rule, and node B restores the last cut and checks every block. The
-# course cnodesc moves the remote head under C (node B's commit, guarded
-# by the row it read): C must stop its uploads and its eviction
-# (no_descent) and commit nothing.
+# rig after an upload (ckill). Serve 3 goes on, and serve 4, after a
+# SIGTERM stop, reads the base as written (the kills keep the page
+# cache: the sync is #207's power-cut tests' to show).
+# tests/kernel/cache_check.py holds the remote log, the kill's head, the
+# base, what serve 3 found at its start (one pair of figures per point),
+# the status and the delta's size against the rule, and node B restores
+# the last cut and checks every block. The course cnodesc moves the
+# remote head under C (node B's commit, guarded by the row it read) and
+# puts a row naming that commit: C must stop its uploads and its
+# eviction (no_descent) and commit nothing.
 #
 # The clone courses (M3.2, tests/kernel/clone-record.sh, judged by
 # tests/kernel/clone_check.py): a snapshot ct of the seed is published,
@@ -59,6 +62,12 @@ on:
       - tests/kernel/publish_agent.py
       - tests/kernel/nodeb_check.py
       - tests/kernel/cut-record.sh
+      # What cut-record.sh sources, and what nodeb_check.py imports.
+      - tests/kernel/agent-record.sh
+      - tests/kernel/restore-record.sh
+      - tests/kernel/bound-record.sh
+      - tests/kernel/cut_ref.py
+      - tests/kernel/replay_check.py
       - tests/kernel/cut_check.py
       - tests/kernel/cut_summary.py
       - tests/kernel/cut_watch.py
