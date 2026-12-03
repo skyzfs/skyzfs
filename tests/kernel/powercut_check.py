@@ -73,8 +73,9 @@ Lines (results.tsv: KEY, VERDICT, BASIS, TEXT; the summary's table):
   premise_delta       (rig) a delta cut was committed before the freeze
   premise_held        (rig) the interval took cuts and committed none
   premise_interval    (rig) the interval holds at least one flush boundary
-  obs_prefixes        how many prefixes were checked, of how many flush
-                      boundaries in the interval, and the budget
+  obs_prefixes        how many prefixes were checked: how many of the
+                      interval's flush boundaries, and how many marks (each
+                      sync, the end: records of their own); the budget
   pin_every_prefix    (server) every checked prefix: started, imported,
                       its files there, T published, node B whole, stopped
   obs_rules           the starts that took the map up or began one, and
@@ -537,8 +538,12 @@ def judge(results, ctl, counts, premises):
         lines.append((key, 'ok' if ok else 'ERROR', 'rig', text))
         if not ok:
             code = 2
+    # The sync marks and the end are mark records of the log, not flush
+    # boundaries: a prefix there is checked beside the flush boundaries.
+    at_flush = sum(1 for r in results if r['kind'] in ('first flush', 'flush'))
     lines.append(('obs_prefixes', 'INFO', 'rig',
-                  f"{len(results)} prefixes checked of {counts['flushes']} flush boundaries in the interval "
+                  f"{len(results)} prefixes checked: {at_flush} of the {counts['flushes']} flush boundaries "
+                  f"in the interval and {len(results) - at_flush} marks (each sync, the end) "
                   f"(budget {counts['budget']}); kinds: "
                   + ', '.join(f'{k} {sum(1 for r in results if r["kind"] == k)}'
                               for k in ('first flush', 'sync', 'flush', 'end'))))

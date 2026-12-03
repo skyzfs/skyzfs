@@ -225,8 +225,18 @@ class Judge(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(d['pin_every_prefix'][0], 'ok')
         self.assertEqual(d['ctl_map'][0], 'CAUGHT')
-        self.assertIn('3 prefixes checked of 30 flush boundaries in the interval (budget 8)', d['obs_prefixes'][1])
+        self.assertIn('3 prefixes checked: 2 of the 30 flush boundaries in the interval and 1 marks '
+                      '(each sync, the end) (budget 8)', d['obs_prefixes'][1])
         self.assertIn('delta 2, whole 1', d['obs_rules'][1])
+
+    def test_a_full_budget_counts_the_marks_beside_the_flush_boundaries(self):
+        # Run 47039810890 on 26.04: 15 flush boundaries, two syncs and the
+        # end, 18 prefixes; the line read '18 of 15' before.
+        rs = ([res(1, kind='first flush')] + [res(n) for n in range(2, 16)]
+              + [res(20, kind='sync'), res(30, kind='sync'), res(31, kind='end')])
+        lines, _ = pc.judge(rs, self.CTL, {'flushes': 15, 'budget': 'full', 'records': 500}, self.OK)
+        text = {k: t for k, _, _, t in lines}['obs_prefixes']
+        self.assertIn('18 prefixes checked: 15 of the 15 flush boundaries in the interval and 3 marks', text)
 
     def test_a_failed_prefix_is_a_verdict(self):
         d, code = self.lines([res(5), res(9, ok=False, failed='node B', detail='copies FAILED')])
