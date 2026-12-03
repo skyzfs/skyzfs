@@ -567,6 +567,19 @@ impl Mutants {
     /// A cut's copy reads an absent block from the image (F7 of #198's
     /// review: N2, rows 3 and 4).
     pub(crate) const CACHE_COPIES_READ_ABSENT: u128 = 1 << 92;
+    /// The acknowledging open writes its distrust of the tentative marks
+    /// and does not sync it: a later failed sync of the map in the same
+    /// start may drop it after the marker has gone (R1 of the next look
+    /// on #198).
+    pub(crate) const CACHE_DISTRUST_UNSYNCED: u128 = 1 << 93;
+    /// The start writes the slot pages and then the header that names
+    /// its boot, in that order, under one sync: a failed sync may drop
+    /// slot pages and keep the header (R6 of the next look on #198).
+    pub(crate) const PRESENT_SLOTS_HEADER_ONE_SYNC: u128 = 1 << 94;
+    /// The open distrusts the tentative marks only where it finds the
+    /// store's marker, and not on the option (R3 of the next look on
+    /// #198).
+    pub(crate) const CACHE_DISTRUST_IF_MARKED: u128 = 1 << 95;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0

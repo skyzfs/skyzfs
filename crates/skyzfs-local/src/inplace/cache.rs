@@ -93,8 +93,18 @@ pub(crate) struct CacheStart<F> {
     pub(crate) boot: [u8; 16],
 }
 
-/// The failed fetches kept for the channel's reads.
-const FAILED_KEPT: usize = 64;
+/// The channel's reads kept waiting for absent blocks, at most.
+const AWAITED_KEPT: usize = 64;
+
+/// A read of the channel waiting for absent blocks: asked again until it
+/// is answered, it is not among the reads a fetch fills or fails, so the
+/// store keeps its range and how a fetch that met it ended.
+struct Awaited {
+    first: u64,
+    count: u64,
+    /// The error of a fetch of its blocks that ended while it waited.
+    failed: Option<io::ErrorKind>,
+}
 
 /// A `cache` volume's map and fetch, kept by the store.
 pub(crate) struct Cache<F> {
@@ -103,12 +113,18 @@ pub(crate) struct Cache<F> {
     pub(crate) fetch: Box<dyn Fetch>,
     /// The fetches begun and not ended: first block → count.
     fetching: BTreeMap<u64, u64>,
-    /// Fetches that ended in an error and that no fetch has asked again
-    /// for since, newest last, at most [`FAILED_KEPT`]: the channel's
-    /// read of the volume, which asks again until it is answered and is
-    /// not among the reads a failed fetch fails, answers with the error
-    /// (nit 1 of #198's review).
-    failed: VecDeque<(u64, u64, io::ErrorKind)>,
+    /// The ranges the channel's reads wait for, oldest first, at most
+    /// [`AWAITED_KEPT`]. A failed fetch answers only the channel's reads
+    /// that were waiting for its blocks when it ended, as it fails only
+    /// the kernel's reads that wait for them; a read that comes later
+    /// begins its own fetch (nit 1 of #198's review, and its next look's
+    /// answer (4)). The channel does not tell the store of a read whose
+    /// asker stopped waiting, so its range stays until it is asked again
+    /// or [`AWAITED_KEPT`] newer ones push it out: the one cost is that a
+    /// later read of exactly that range answers that fetch's error once,
+    /// which coding takes as the conservative reading over waiting
+    /// without a bound.
+    awaited: VecDeque<Awaited>,
     /// The reads that wait for blocks to be present, in the order they
     /// came.
     reads: VecDeque<Request>,
@@ -160,7 +176,7 @@ impl<F> Cache<F> {
             file,
             fetch,
             fetching: BTreeMap::new(),
-            failed: VecDeque::new(),
+            awaited: VecDeque::new(),
             reads: VecDeque::new(),
             firming: None,
             syncing: false,
@@ -263,9 +279,6 @@ impl<D: Dir> InPlace<D> {
                 while end < first + count && !cache.fetched(end, 1) && !busy(end) {
                     end += 1;
                 }
-                cache
-                    .failed
-                    .retain(|&(from, n, _)| from + n <= at || end <= from);
                 cache.fetching.insert(at, end - at);
                 cache.figures.fetches += 1;
                 cache.fetch.begin(at, end - at);
@@ -296,24 +309,34 @@ impl<D: Dir> InPlace<D> {
             return;
         }
         for fetched in ended {
-            let (first, count) = (fetched.first, fetched.count);
-            // A fetch that brought another length than it was asked for
-            // fills nothing: it fails as an error would (nit 2 of #198's
-            // review).
+            let first = fetched.first;
+            // A fetch is answered for the span it was begun with: an
+            // answer for no fetch under way is dropped, and one for
+            // another count, or with another length than it was asked
+            // for, fills nothing and fails the whole span as an error
+            // would (nit 2 of #198's review; Gemini on #198 at 3ec215c).
+            let Some(count) = self
+                .cache
+                .as_mut()
+                .and_then(|cache| cache.fetching.remove(&first))
+            else {
+                continue;
+            };
             let data = fetched.data.and_then(|data| {
-                if data.len() as u64 == count.saturating_mul(BLOCK_SIZE) {
+                if fetched.count == count && data.len() as u64 == count.saturating_mul(BLOCK_SIZE) {
                     Ok(data)
                 } else {
                     Err(io::ErrorKind::InvalidData)
                 }
             });
-            if let Some(cache) = &mut self.cache {
-                cache.fetching.remove(&first);
-                if let Err(kind) = data {
-                    if cache.failed.len() == FAILED_KEPT {
-                        cache.failed.pop_front();
+            if let (Some(cache), Err(kind)) = (&mut self.cache, &data) {
+                for read in &mut cache.awaited {
+                    if read.failed.is_none()
+                        && read.first < first + count
+                        && first < read.first + read.count
+                    {
+                        read.failed = Some(*kind);
                     }
-                    cache.failed.push_back((first, count, kind));
                 }
             }
             match data {
@@ -632,6 +655,7 @@ impl<D: Dir> InPlace<D> {
     pub(super) fn write_present(&mut self) -> Result<(), String> {
         let direct = self.io.direct;
         let together = self.mutants.has(Mutants::PRESENT_HEADER_WITH_SLOTS);
+        let one_sync = self.mutants.has(Mutants::PRESENT_SLOTS_HEADER_ONE_SYNC);
         let Some(cache) = &mut self.cache else {
             return Ok(());
         };
@@ -640,24 +664,25 @@ impl<D: Dir> InPlace<D> {
             cache.map.firm(firming);
         }
         let header_last = !together && cache.map.header_dirty();
+        // The header's page is taken from the map only once the slots'
+        // sync has ended: taken before it, the slots' sync would record
+        // the header's new copy as synced before it was written (Gemini
+        // on #198 at 3ec215c).
         let slots = if header_last {
             cache.map.write_begin_slots()
         } else {
             cache.map.write_begin()
         };
-        let steps = [Some(slots), header_last.then(|| cache.map.write_begin())];
-        for pages in steps.into_iter().flatten() {
-            if pages.is_empty() {
-                continue;
-            }
-            write_these(cache, direct, pages)
-                .and_then(|()| {
-                    cache.map.sync_begin();
-                    let synced = cache.file.sync();
-                    cache.map.synced(synced.is_ok());
-                    synced
-                })
+        if header_last && one_sync {
+            write_these(cache, direct, slots)
                 .map_err(|e| format!("writing the present map: {e}"))?;
+            let header = cache.map.write_begin();
+            return write_and_sync(cache, direct, header);
+        }
+        write_and_sync(cache, direct, slots)?;
+        if header_last {
+            let header = cache.map.write_begin();
+            write_and_sync(cache, direct, header)?;
         }
         Ok(())
     }
@@ -678,9 +703,12 @@ impl<D: Dir> InPlace<D> {
     /// A read of the volume for the channel (M3.3), on a `cache` volume:
     /// where a block is absent, the fetches it needs begin and the read
     /// is to be asked again (`Ok(true)`; N2's twelfth place). Where a
-    /// fetch of an absent block ended in an error since, the read
-    /// answers with it, once (nit 1 of #198's review): the channel's
-    /// read is not among the waiting reads a failed fetch fails.
+    /// fetch of its blocks ended in an error while it waited, the read
+    /// answers with it, once, and the next read of the range begins a
+    /// fetch again; a fetch that failed while no channel read waited for
+    /// its blocks answers none (nit 1 of #198's review; its next look's
+    /// answer (4)). The read is the same one when it is asked again for
+    /// the same range: the channel asks again with what it asked first.
     pub(super) fn volume_read_waits(&mut self, first: u64, count: u64) -> io::Result<bool> {
         let Some(cache) = &mut self.cache else {
             return Ok(false);
@@ -692,17 +720,32 @@ impl<D: Dir> InPlace<D> {
             .filter(|&(_, _, present)| !present)
             .map(|(first, count, _)| (first, count))
             .collect();
+        let at = cache
+            .awaited
+            .iter()
+            .position(|read| read.first == first && read.count == count);
         if absent.is_empty() {
+            if let Some(at) = at {
+                cache.awaited.remove(at);
+            }
             return Ok(false);
         }
-        let meets = |&(from, n, _): &(u64, u64, io::ErrorKind)| {
-            absent
-                .iter()
-                .any(|&(lo, len)| from < lo + len && lo < from + n)
-        };
-        if let Some(&(_, _, kind)) = cache.failed.iter().find(|f| meets(f)) {
-            cache.failed.retain(|f| !meets(f));
-            return Err(io::Error::new(kind, "a fetch of the base's blocks failed"));
+        match at.map(|at| (at, cache.awaited.get(at).and_then(|read| read.failed))) {
+            Some((at, Some(kind))) => {
+                cache.awaited.remove(at);
+                return Err(io::Error::new(kind, "a fetch of the base's blocks failed"));
+            }
+            Some((_, None)) => {}
+            None => {
+                if cache.awaited.len() == AWAITED_KEPT {
+                    cache.awaited.pop_front();
+                }
+                cache.awaited.push_back(Awaited {
+                    first,
+                    count,
+                    failed: None,
+                });
+            }
         }
         self.begin_fetches(absent);
         Ok(true)
@@ -732,6 +775,26 @@ impl<D: Dir> InPlace<D> {
 fn write_pages<F: File>(cache: &mut Cache<F>, direct: bool) -> io::Result<()> {
     let pages = cache.map.write_begin();
     write_these(cache, direct, pages)
+}
+
+/// Write `pages` of the present map and sync the file, the map told
+/// what the sync covers; nothing where there are no pages.
+fn write_and_sync<F: File>(
+    cache: &mut Cache<F>,
+    direct: bool,
+    pages: Vec<(u64, Buf)>,
+) -> Result<(), String> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    write_these(cache, direct, pages)
+        .and_then(|()| {
+            cache.map.sync_begin();
+            let synced = cache.file.sync();
+            cache.map.synced(synced.is_ok());
+            synced
+        })
+        .map_err(|e| format!("writing the present map: {e}"))
 }
 
 /// Write `pages`, as [`PresentMap::write_begin`] gives them, by direct

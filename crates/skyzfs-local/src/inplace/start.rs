@@ -481,9 +481,12 @@ fn create_present<D: Dir>(
 /// Write and sync the header an acknowledging open has set to name no
 /// boot ([`PresentMap::distrust`]), as the open writes everything: not
 /// by direct I/O, and synced before the open goes on.
-fn write_distrust<F: File>(map: &mut PresentMap, file: &mut F) -> io::Result<()> {
+fn write_distrust<F: File>(map: &mut PresentMap, file: &mut F, mutants: Mutants) -> io::Result<()> {
     for (at, page) in map.write_begin() {
         file.write_at(at, &page)?;
+    }
+    if mutants.has(Mutants::CACHE_DISTRUST_UNSYNCED) {
+        return Ok(());
     }
     map.sync_begin();
     let synced = file.sync();
@@ -703,10 +706,13 @@ impl<D: Dir> Opened<D> {
             crate::volume::Policy::Cache => {
                 let (mut map, mut file) = read_present(dir, &volume, mutants)
                     .map_err(|e| OpenError::Present(e.to_string()))?;
-                if options.acknowledge_failure && !mutants.has(Mutants::CACHE_ACKNOWLEDGED_TRUSTED)
+                let mark_found = marked || !mutants.has(Mutants::CACHE_DISTRUST_IF_MARKED);
+                if options.acknowledge_failure
+                    && mark_found
+                    && !mutants.has(Mutants::CACHE_ACKNOWLEDGED_TRUSTED)
                 {
                     map.distrust();
-                    write_distrust(&mut map, &mut file).map_err(|e| {
+                    write_distrust(&mut map, &mut file, mutants).map_err(|e| {
                         OpenError::Present(format!("writing the present map's distrust: {e}"))
                     })?;
                 }
