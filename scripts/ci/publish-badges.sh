@@ -17,7 +17,7 @@
 # at SHA, and exits 0 without publishing ("superseded") when it does not,
 # so a slower run for an older commit can never overwrite the badges of
 # a newer one. A branch that has moved past SHA only by documentation
-# changes (scripts/ci/docs-only.sh) still counts as at SHA: those
+# or contrib/ changes (scripts/ci/docs-only.sh) still counts as at SHA: those
 # changes cannot move the figures, so publishing them is never stale. A
 # branch that no longer exists on the remote counts as superseded.
 #

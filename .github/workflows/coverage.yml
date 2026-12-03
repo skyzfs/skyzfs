@@ -16,7 +16,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  # Doc-only PR gate — see the `changes` job in ci.yml for the rationale
+  # Doc-only and contrib-only PR gate — see the `changes` job in ci.yml for the rationale
   # (skipped jobs still satisfy required status checks; `paths-ignore`
   # on the trigger would not).
   changes:
