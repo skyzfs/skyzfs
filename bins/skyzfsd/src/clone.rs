@@ -35,21 +35,24 @@
 //!    The retire looks for pins before its transaction, so after the pin
 //!    lands the snapshot's ref is read again: where it no longer names
 //!    the commit, the clone is refused, and the pin let go where the
-//!    clone was to be made by this command (kept where a clone was found
-//!    under the name, as below). A pin and its read both inside a
-//!    retire's look and its transaction stay unseen: that window is
-//!    bounded by the two reads, and recorded so. The pin is released where the clone is refused past it
-//!    and the name is shown not to be a clone of this snapshot: the
-//!    engine refuses a superblock or clone base written since the look
-//!    (`VolumeExists`), or the head another command swapped in is of
-//!    another size, not a clone, or of another snapshot (D2 of #210's
-//!    review). Where the name may be a clone of this snapshot (it was
+//!    clone was to be made by this command. It is kept where a clone was
+//!    found under the name (the pin may be that clone's) and where the
+//!    ref could not be read again (nothing is known of it); the lead
+//!    confirmed this reading. A pin and its read both inside a retire's
+//!    look and its transaction stay unseen: that window is bounded by
+//!    the two reads, and recorded so. The pin is also released where the
+//!    clone is refused past it and the name is shown not to be a clone
+//!    of this snapshot: the engine refuses a superblock or clone base
+//!    written since the look (`VolumeExists`), or the head another
+//!    command swapped in is of another size, not a clone, or of another
+//!    snapshot (D2 of #210's review). Where the name may be a clone of this snapshot (it was
 //!    served, or written since it was made) the pin may be that clone's
 //!    too, and is kept: a stray pin keeps blocks, and a released one could
-//!    lose them. Otherwise nothing takes the pin away in this version
-//!    (deleting a clone is later; it should release every `clone:<name>`
-//!    pin on the source, not only the one on the snapshot it records,
-//!    and delete each pin's row: S5 of #210's review).
+//!    lose them. A pin kept so, a stray one included, is released only
+//!    by M3.7's delete of the clone: nothing else in this version takes a
+//!    pin away. That delete should release every `clone:<name>` pin on
+//!    the source, not only the one on the snapshot it records, and
+//!    delete each pin's row (S5 of #210's review).
 //! 4. Where there is no volume under the name, it is made with
 //!    [`Engine::clone_volume_new`], whose
 //!    superblock and clone base are conditional writes: its first commit
@@ -450,8 +453,9 @@ async fn checked_manifest<S: ObjectStore>(
 /// ruling). Where the volume was found as a clone of this snapshot
 /// (`made` false) the pin may be that clone's, from the run that made
 /// it, and is kept, as is the pin where the ref could not be read again
-/// (the conservative reading: a stray pin keeps blocks, a released one
-/// could lose them).
+/// (a stray pin keeps blocks, a released one could lose them; the lead
+/// confirmed this reading). Such a pin is released only by M3.7's
+/// delete.
 async fn pin<R: RefStore>(
     refs: &R,
     source: &Source,
