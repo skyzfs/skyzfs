@@ -6,13 +6,19 @@ Head 19edd84 (`skyzfs-coding-m3.2`). The base is `zfs-topology` at 9a53614, whic
 
 **Not ready to merge at 19edd84.**
 
+What blocks:
+
 - **D1 needs the lead's decision before merge.** I propose it blocks unless the lead places the retire check in a named later package and the description says so.
-- **D2 is a defect against the PR's own stated contract.** It is small, and I would fix it here.
+- **D2 blocks.** It is a defect against the PR's own stated contract, it leaves a pin that nothing will release, and the fix is small.
+
+What does not block:
+
 - **D3 is low.** It can be fixed here or recorded as open.
+- **S1 to S5** are suggestions.
 
-Everything else is a suggestion. The order inside `place`, the pin's compare-and-swap, the base B4 and the labels are sound. 38370ee is a correction and not a weakening. #207's L1, L2 and L4 are done.
+What is sound: the order inside `place`, the pin's compare-and-swap, the base B4 and the labels. 38370ee is a correction and not a weakening. #207's L1, L2 and L4 are done.
 
-The local gates pass. CI: PLACEHOLDER_CI_VERDICT
+The local gates pass. CI is green on all 13 runs at the head, and I read each job's verdict lines (table at the end). The description still says "CI: linked here when the runs on this head end".
 
 ### Findings, most severe first
 
@@ -46,9 +52,9 @@ The local gates pass. CI: PLACEHOLDER_CI_VERDICT
   - Closing that window needs something both transactions touch. For example, the pin's transaction could also write a meta key that the retire compares.
 - **(b) Record it as open for a named package** (M3.7 with delete, or M4 with collection), in the notes and the description. The "kept" sentence should then stop promising a re-run when the snapshot may have been retired.
 
-#### D2 (defect, low to medium): a clone refused after its pin leaves the pin
+#### D2 (defect, low to medium; blocks): a clone refused after its pin leaves the pin
 
-Where the name has no head, `place` pins first and then calls `Engine::clone_volume_new`. The engine refuses with `VolumeExists` where the name's superblock or clone base belongs to another clone. That happens for:
+Where the name has no head, `place` pins first and then calls `Engine::clone_volume_new`. The engine refuses with `VolumeExists` where the name's superblock or clone base belongs to another volume. That happens for:
 
 - a name that holds a clone of another snapshot, another source or another size, cut off before its head;
 - a create of another size cut off before its head.
@@ -275,7 +281,25 @@ rustc and clippy 1.100.1, with `rustup` reporting stable up to date. The build w
 
 ### CI at 19edd84
 
-PLACEHOLDER_CI
+All 13 runs on the head ended green. I read each job's log and its own verdict lines, not the colour. The daemon jobs built the head merged with the base, 9a53614.
+
+| Run | Job | What it says |
+|---|---|---|
+| [daemon rig](https://github.com/skyzfs/skyzfs/actions/runs/47174678807) | `skyzfsd`, in-place store, on 24.04, 26.04 and 26.04-arm | 53 PASS, 1 NA (`pin_c_kill_with_applied_unacknowledged`), 1 WAITING (`pin_failed_volume_while_a_request_is_held`) on each image, as expected; the controls are judged as the table expects (5 shown failing, 1 NA, on each) |
+| [replay rig](https://github.com/skyzfs/skyzfs/actions/runs/47174678910) | through skyzfsd, 24.04 and 26.04 | the pull-request budget: 121 of 2152 and 124 of 2159 prefixes (marks and flush boundaries), none failed, every group's first and last checked prefix deep-checked; controls `withheld` and `stuck` caught as expected. Design §9's criterion is not shown by this budget, as the summary says |
+| | write into a hole, 24.04 and 26.04 | every checked prefix as design §4.1 allows |
+| [control rig](https://github.com/skyzfs/skyzfs/actions/runs/47174678802) | 24.04, 26.04, 26.04-arm | 41 PASS each; the four control lines as the judge's table expects |
+| [cut-daemon](https://github.com/skyzfs/skyzfs/actions/runs/47174679162) | 26.04, 26.04-arm, upload | 160 PASS and 142 controls caught (26.04 and 26.04-arm); 79 PASS and 72 caught (upload); no FAIL; worst exit 0 |
+| [node B rig](https://github.com/skyzfs/skyzfs/actions/runs/47174678808) | 26.04, 26.04-arm | `nodeb_cut` PASS for `life` and `slog`; worst exit 0 |
+| [restore rig](https://github.com/skyzfs/skyzfs/actions/runs/47174678965) | 26.04, 26.04-arm | 7 controls caught; 3 NA for what is not built yet (among them "no daemon under the clone yet: nothing to overlay", which `skyzfsd clone` now makes possible, for the testing session's extension); worst exit 0 |
+| [publish rig](https://github.com/skyzfs/skyzfs/actions/runs/47174678752) | 26.04 | worst exit 0; its two controls caught |
+| [agent rig](https://github.com/skyzfs/skyzfs/actions/runs/47174679144) | a1, a2, b, bd, d, f, fz, k, r, rt | worst exit 0 in each |
+| [ci](https://github.com/skyzfs/skyzfs/actions/runs/47174679076) | test, unit-arm64 | 2635 passed, 0 failed, 27 ignored in each; lint, shellcheck, s3-backends and chart-lint green |
+| [coverage](https://github.com/skyzfs/skyzfs/actions/runs/47174678978), [e2e](https://github.com/skyzfs/skyzfs/actions/runs/47174679128), [k3s-smoke](https://github.com/skyzfs/skyzfs/actions/runs/47174679310), [skyzfs-ci](https://github.com/skyzfs/skyzfs/actions/runs/47174666641) | | green; line coverage 89.98% |
+
+No kernel rig drives `skyzfsd clone` yet. The description says the node B rig's extension (a clone through ublk and ZFS, its import, and reads of the source's data) is the testing session's. Until that runs, the clone's first serve and first upload are shown only on fakes.
+
+Codex had posted nothing on the pull request when I wrote this, and there were no other comments or reviews.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
