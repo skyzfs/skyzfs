@@ -329,6 +329,10 @@ fn as_cloned(commit: &Commit, vol: VolumeId, snapshot: &Commit) -> bool {
         && commit.shard_index == snapshot.shard_index
 }
 
+/// The pool's labels as read at a clone's base: each label's offset
+/// on the volume and its bytes.
+pub type Labels = Vec<(u64, Vec<u8>)>;
+
 /// The pool's four labels (`skyzfs_uberblock::Labels`) in the clone
 /// `id` at its first commit `cloned.base`: what `skyzfsd clone` gives
 /// the volume on this node as present before its first serve (M3 notes
@@ -340,7 +344,7 @@ pub async fn labels<S, R>(
     refs: R,
     id: VolumeId,
     cloned: &Cloned,
-) -> Result<Vec<(u64, Vec<u8>)>, String>
+) -> Result<Labels, String>
 where
     S: ObjectStore + Clone,
     R: RefStore + Clone,
@@ -366,10 +370,7 @@ where
 /// [`place`] and then [`labels`] in the bucket `remote` names, within
 /// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT): what `skyzfsd clone`
 /// calls. The labels are 1 MiB at most, read in the same limit.
-pub fn place_within(
-    remote: &Remote,
-    source: &Source,
-) -> Result<(Cloned, Vec<(u64, Vec<u8>)>), String> {
+pub fn place_within(remote: &Remote, source: &Source) -> Result<(Cloned, Labels), String> {
     crate::upload::within(crate::upload::PLACE_LIMIT, async {
         let (objects, refs) = crate::upload::connect(remote).await;
         let cloned = place(objects.clone(), refs.clone(), remote, source).await?;

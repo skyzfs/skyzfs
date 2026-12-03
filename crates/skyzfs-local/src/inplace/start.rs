@@ -387,6 +387,9 @@ pub fn create_cache<D: Dir>(
     )
 }
 
+/// Blocks given to a new `cache` volume: `(offset, bytes)`.
+type Given<'a> = &'a [(u64, &'a [u8])];
+
 /// [`create_cache`], with the blocks of `given` present from the start:
 /// each `(offset, data)` is written into the home image at `offset`
 /// before the image is synced, and its blocks are marked present, firm,
@@ -428,7 +431,7 @@ fn make<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     zero_fill: bool,
-    cache: Option<([u8; 32], &[(u64, &[u8])])>,
+    cache: Option<([u8; 32], Given<'_>)>,
     mutants: Mutants,
 ) -> Result<Volume, OpenError> {
     if cache.is_some() && (zero_fill || config.base != Base::Empty) {

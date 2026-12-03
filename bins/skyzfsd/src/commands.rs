@@ -89,7 +89,7 @@ use skyzfs_ublk::status::{self, Noted};
 use skyzfs_ublk::volume::StoreVolume;
 
 use crate::cli::{Ask, Cloning, Create, Exit, Volume};
-use crate::clone::{Cloned, Source};
+use crate::clone::{Cloned, Labels, Source};
 use crate::control::{Reply, Request};
 
 /// How often a locked volume is tried again: 20 times.
@@ -538,9 +538,6 @@ pub fn clone_placed(
 ) -> Output {
     clone_with(cloning, id, boot, place, crate::remote::write)
 }
-
-/// The pool's labels a clone gives its volume: `(offset, bytes)`.
-pub type Labels = Vec<(u64, Vec<u8>)>;
 
 /// [`clone_placed`], with the file `remote` written by `write`.
 fn clone_with(
