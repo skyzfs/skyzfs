@@ -82,7 +82,8 @@ async fn a_cache_volumes_cuts_go_up_onto_its_base_and_advance_it() {
 /// and the next instance's check finds head to be the base and uploads
 /// the cut onto it.
 #[tokio::test]
-async fn the_pending_cut_is_recorded_before_the_swap_and_a_swap_that_never_landed_leaves_the_base() {
+async fn the_pending_cut_is_recorded_before_the_swap_and_a_swap_that_never_landed_leaves_the_base()
+{
     let mut fx = Fixture::cache(32).await;
     let base = fx.base.expect("a base");
     let mut store = fx.start();
@@ -107,7 +108,11 @@ async fn the_pending_cut_is_recorded_before_the_swap_and_a_swap_that_never_lande
 
     fx.died(up);
     let store = fx.start();
-    assert_eq!(store.cache_pending(), Some(pending), "durable before the swap");
+    assert_eq!(
+        store.cache_pending(),
+        Some(pending),
+        "durable before the swap"
+    );
     let mut up = fx.driver(store, 8);
     let steps = up.run().await.expect("the upload after the death");
     assert!(

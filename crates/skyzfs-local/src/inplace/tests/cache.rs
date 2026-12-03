@@ -1511,7 +1511,11 @@ fn a_start_in_another_boot_deallocates_the_blocks_it_drops() {
             TakenUp::OtherBoot(1)
         );
         let deallocated = disk.stats().deallocated - before;
-        let want = if mutant == 0 { skyzfs_blk::BLOCK_SIZE } else { 0 };
+        let want = if mutant == 0 {
+            skyzfs_blk::BLOCK_SIZE
+        } else {
+            0
+        };
         assert_eq!(deallocated, want, "mutant {mutant:#x}");
         assert_eq!(content(&mut store, 5).expect("reads"), base_of(5));
         assert_eq!(
@@ -2199,7 +2203,11 @@ fn a_change_of_the_base_and_a_flush_take_the_maps_sync_in_turn() {
         assert!(!store.is_failed(), "{case}");
         let mut store = after_a_power_cut(&disk, store, 0);
         assert_eq!(store.cache_pending(), Some(PENDING), "{case}");
-        assert_eq!(content(&mut store, 3).expect("read"), vec![0x33; BLOCK_USIZE], "{case}");
+        assert_eq!(
+            content(&mut store, 3).expect("read"),
+            vec![0x33; BLOCK_USIZE],
+            "{case}"
+        );
     }
 }
 
@@ -2235,7 +2243,5 @@ fn a_change_of_the_base_is_refused_or_fails_the_volume() {
     assert!(matches!(store.cache_base_changed(true), Some(Err(_))));
     assert!(store.is_failed());
     assert!(store.cache_base_changed(true).is_none(), "taken");
-    assert!(store
-        .change_cache_base(BaseChange::Advance(NEXT))
-        .is_err());
+    assert!(store.change_cache_base(BaseChange::Advance(NEXT)).is_err());
 }

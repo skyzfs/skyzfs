@@ -2677,7 +2677,8 @@ impl<D: Dir> InPlace<D> {
             Ok(cut_state) => {
                 let mut cut_state = cut_state.take_up(start);
                 cut_state.hold_present_only(
-                    self.cache.is_some() && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT),
+                    self.cache.is_some()
+                        && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT),
                 );
                 if !taken_over
                     && cut_state.mark().is_some()

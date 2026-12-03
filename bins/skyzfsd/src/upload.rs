@@ -89,8 +89,8 @@ use skynbd_refs::{ActingRefStore, ObjectRefStore, RefStore};
 use skynbd_store::{ObjectStore, Precondition, S3Store, StoreError};
 use skyzfs_ublk::lifecycle::{LockError, OpenError, Volume};
 use skyzfs_ublk::status::{
-    CheckedShown, EvictionShown, LeaseShown, PublishShown, RetiresShown, RuleShown, Text, UploadFigures,
-    UploadShown, UploadStateShown,
+    CheckedShown, EvictionShown, LeaseShown, PublishShown, RetiresShown, RuleShown, Text,
+    UploadFigures, UploadShown, UploadStateShown,
 };
 use skyzfs_upload::{
     Checked, Control, Desk, Doing, EngineRemote, Figures, Keeper, LeaseState, Mismatch, Progress,

@@ -1494,7 +1494,7 @@ async fn a_cache_volume_whose_head_does_not_descend_stops_the_uploader_which_res
             "not stepped again"
         );
     }
-    assert_eq!(up.shown().figures.eviction, Some(false), "{:?}", up.shown().figures);
+    assert_eq!(up.shown().figures.eviction, Some(false));
     assert_eq!(fx.uploaded().await.head, moved, "nothing committed");
 }
 

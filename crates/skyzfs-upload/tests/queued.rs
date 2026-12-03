@@ -488,7 +488,10 @@ async fn a_read_whose_asker_stopped_waiting_is_forgotten_by_the_store() {
         tokio::task::yield_now().await;
     }
     desk.answer(&mut store);
-    assert!(store.asked.contains(&(40, 1)), "the ask came before the turn");
+    assert!(
+        store.asked.contains(&(40, 1)),
+        "the ask came before the turn"
+    );
     assert_eq!(store.forgotten, [(9, 3), (20, 2)]);
     stop(four).await;
     desk.answer(&mut store);

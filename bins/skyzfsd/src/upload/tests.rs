@@ -1123,7 +1123,10 @@ fn the_status_shows_the_uploader_as_it_is() {
     assert_eq!(f.zero_blocks, Some(13));
     assert_eq!(f.lost_whole, Some(14));
     assert_eq!(f.bases_advanced, Some(15));
-    assert_eq!(f.eviction, Some(skyzfs_ublk::status::EvictionShown::Stopped));
+    assert_eq!(
+        f.eviction,
+        Some(skyzfs_ublk::status::EvictionShown::Stopped)
+    );
     assert_eq!(
         (s.checked, s.rule),
         (CheckedShown::HeadMoved, RuleShown::Whole)

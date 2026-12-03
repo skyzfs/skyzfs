@@ -33,9 +33,8 @@ use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_blk::{Base, BlockTarget, Buf, Op, Request, RequestId};
 use skyzfs_local::fetch::{BaseContent, FakeFetch};
 use skyzfs_local::inplace::{
-    create, create_cache, lock, records_for, words_for, BaseChange, CommittedCut, CutRegion, CutSlice, HoldCuts,
-    InPlace,
-    Lost, MemRegion, OpenOptions, Opened, VolumeConfig,
+    create, create_cache, lock, records_for, words_for, BaseChange, CommittedCut, CutRegion,
+    CutSlice, HoldCuts, InPlace, Lost, MemRegion, OpenOptions, Opened, VolumeConfig,
 };
 use skyzfs_local::io::Dir;
 use skyzfs_local::sim::SimDisk;

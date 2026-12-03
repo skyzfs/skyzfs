@@ -171,13 +171,11 @@ pub fn answer_from(store: &mut impl Store, call: Call) -> Answer {
             Answer::NameCommitted(store.name_committed(number, group))
         }
         Call::AbandonAll => Answer::AbandonAll(store.abandon_all()),
-        Call::ChangeBase(change) => {
-            Answer::ChangeBase(store.begin_change_base(change).and_then(|()| {
-                store
-                    .base_changed(true)
-                    .unwrap_or_else(|| Err(not_ended()))
-            }))
-        }
+        Call::ChangeBase(change) => Answer::ChangeBase(
+            store
+                .begin_change_base(change)
+                .and_then(|()| store.base_changed(true).unwrap_or_else(|| Err(not_ended()))),
+        ),
         Call::AllowEviction(allowed) => {
             store.allow_eviction(allowed);
             Answer::AllowEviction

@@ -2668,9 +2668,7 @@ mod tests {
             "--serve-without-upload",
         ] {
             assert!(
-                uploads_of(&serving(dir, option))
-                    .expect(option)
-                    .is_some(),
+                uploads_of(&serving(dir, option)).expect(option).is_some(),
                 "{option}"
             );
         }

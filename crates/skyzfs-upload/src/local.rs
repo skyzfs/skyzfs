@@ -242,7 +242,10 @@ pub trait Store {
 
 /// The refusal of a base change on a volume that is not `cache`.
 pub(crate) fn not_cache() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "the volume is not a cache volume")
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the volume is not a cache volume",
+    )
 }
 
 /// A sync waited for that found none under way.

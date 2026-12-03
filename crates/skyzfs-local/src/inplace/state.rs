@@ -1076,8 +1076,16 @@ impl<R: Region> CutState<R> {
         mutants: Mutants,
         present: &[(u64, u64)],
     ) -> Self {
-        let mut state =
-            Self::begin_marked(region, size, bound, owner, mutants, Some(present), None, true);
+        let mut state = Self::begin_marked(
+            region,
+            size,
+            bound,
+            owner,
+            mutants,
+            Some(present),
+            None,
+            true,
+        );
         state.hold_present_only(true);
         state
     }
