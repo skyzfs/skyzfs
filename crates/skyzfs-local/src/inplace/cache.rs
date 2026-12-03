@@ -67,7 +67,7 @@
 //!
 //! A start that acknowledges a failure (`skyzfsd serve
 //! --acknowledge-failure`) trusts no tentative mark, even in the boot
-//! that wrote them: a failed sync may have dropped their data (coding's
+//! that wrote them: a failed sync may have dropped their data (the
 //! conservative reading). Its open, before the marker goes, writes the
 //! header with no boot named ([`super::present::NO_BOOT`]) and syncs it
 //! ([`super::present::PresentMap::distrust`]; F1 of #198's review, form
@@ -126,7 +126,7 @@ pub(crate) struct Cache<F> {
     /// asker stopped waiting, so its range stays until it is asked again
     /// or [`AWAITED_KEPT`] newer ones push it out: the one cost is that a
     /// later read of exactly that range answers that fetch's error once,
-    /// which coding takes as the conservative reading over waiting
+    /// which the store takes as the conservative reading over waiting
     /// without a bound.
     awaited: VecDeque<Awaited>,
     /// The reads that wait for blocks to be present, in the order they
@@ -357,16 +357,6 @@ impl<D: Dir> InPlace<D> {
                     Err(io::ErrorKind::InvalidData)
                 }
             });
-            if let (Some(cache), Err(kind)) = (&mut self.cache, &data) {
-                for read in &mut cache.awaited {
-                    if read.failed.is_none()
-                        && read.first < first + count
-                        && first < read.first + read.count
-                    {
-                        read.failed = Some(*kind);
-                    }
-                }
-            }
             match data {
                 Ok(data) => self.fill(first, count, &data),
                 Err(kind) => self.fail_reads(first, count, kind),
@@ -376,11 +366,22 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// The reads that wait for a block of `first..first + count` that is
-    /// still absent fail with `kind`.
+    /// still absent fail with `kind`: the kernel's at once, and the
+    /// channel's that wait for such a block when asked again. A read
+    /// whose blocks in the span are all present, as after a write, did
+    /// not need the fetch and is not failed (finding 1 of #202's review;
+    /// Gemini on #202).
     fn fail_reads(&mut self, first: u64, count: u64, kind: io::ErrorKind) {
         let Some(cache) = &mut self.cache else {
             return;
         };
+        for read in &mut cache.awaited {
+            let lo = read.first.max(first);
+            let hi = (read.first + read.count).min(first + count);
+            if read.failed.is_none() && lo < hi && !cache.map.all_present(lo, hi - lo) {
+                read.failed = Some(kind);
+            }
+        }
         let mut failed = Vec::new();
         let mut kept = VecDeque::new();
         for request in std::mem::take(&mut cache.reads) {
@@ -618,7 +619,7 @@ impl<D: Dir> InPlace<D> {
     /// it. Only space is at stake: an absent block is never read from
     /// the image, and a fill or a write replaces it. A file system that
     /// cannot deallocate keeps them; another failure refuses the start
-    /// (coding's conservative reading), with nothing of the map written,
+    /// (the conservative reading), with nothing of the map written,
     /// and the next start in this boot drops them again, since the
     /// header still names another boot (or none).
     ///

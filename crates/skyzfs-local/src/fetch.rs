@@ -247,6 +247,21 @@ impl FakeControl {
         }
     }
 
+    /// End a fetch that was never begun: an answer for `count` blocks
+    /// from `first`, each filled with `byte`, as a fetch that breaks its
+    /// contract might give.
+    pub fn stray(&self, first: u64, count: u64, byte: u8) {
+        let mut shared = lock(&self.shared);
+        let mut buf = Buf::zeroed(count as usize);
+        buf.fill(byte);
+        shared.ended.push(Fetched {
+            first,
+            count,
+            data: Ok(buf),
+        });
+        shared.wake();
+    }
+
     /// The fetches begun so far, `(first, count)`, in order.
     pub fn asked(&self) -> Vec<(u64, u64)> {
         lock(&self.shared).asked.clone()

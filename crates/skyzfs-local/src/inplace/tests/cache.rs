@@ -482,9 +482,12 @@ fn a_short_fetch_fills_nothing() {
 /// A fetch that answers for fewer blocks than it was asked for, with
 /// content of its own length, fills nothing and fails the whole span it
 /// was begun with (Gemini on #198 at 3ec215c): its first block is not
-/// filled, and no block of the span is left absent with no fetch to
-/// wait for. The defect would fill block 40 and leave the read of 41
-/// waiting for ever.
+/// filled. The defect, which trusts the answer's own count, fills block
+/// 40 and fetches block 41 again, so the read ends with the base's
+/// content rather than the error. (An answer for another `first` is
+/// dropped, and its span stays under way until the fetch answers it as
+/// [`crate::fetch::Fetch`] promises: a fetch that never answers is a
+/// hold, design §4.1.)
 #[test]
 fn a_fetch_that_answers_for_another_count_fails_its_whole_span() {
     let disk = cache_disk(57, 0);
@@ -502,6 +505,93 @@ fn a_fetch_that_answers_for_another_count_fails_its_whole_span() {
     let c = completed(&mut store, &mut done, 2);
     assert!(c.result.is_ok(), "{:?}", c.result);
     assert_eq!(control.asked(), vec![(40, 2), (40, 1)], "not filled");
+}
+
+/// A fetch that answers for fewer blocks than it was asked for fails
+/// the reads of its whole span, its tail too: a read of block 41 alone,
+/// which waits for the fetch of 40..42, fails with it (finding 2 of
+/// #202's review; Gemini on #202). The defect fails only the count the
+/// answer gives, and the read of 41 fetches its block again and ends
+/// well.
+#[test]
+fn a_fetch_that_answers_for_another_count_fails_the_reads_of_its_tail() {
+    let disk = cache_disk(60, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    control.miscount(40, true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(40, 2));
+    store.poll(&mut done);
+    submit(&mut store, 2, read_op(41, 1));
+    store.poll(&mut done);
+    assert_eq!(control.asked(), vec![(40, 2)], "41 waits for 40..42");
+    control.hold(false);
+    for id in [1, 2] {
+        let c = completed(&mut store, &mut done, id);
+        assert!(c.result.is_err(), "request {id}: {:?}", c.result);
+    }
+}
+
+/// An answer for a fetch that is not under way is dropped: it fills
+/// nothing, and the fetch begun goes on (finding 2 of #202's review).
+/// The defect takes it as the answer of a fetch, and block 41 reads the
+/// stray answer's bytes.
+#[test]
+fn an_answer_for_no_fetch_under_way_is_dropped() {
+    let disk = cache_disk(62, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(40, 2));
+    store.poll(&mut done);
+    control.stray(41, 1, 0xab);
+    for _ in 0..4 {
+        store.poll(&mut done);
+    }
+    assert!(done.is_empty(), "the read waits for its own fetch");
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    let got = c.buf.expect("a buffer").to_vec();
+    assert_eq!(got[..BLOCK_USIZE], base_of(40)[..]);
+    assert_eq!(got[BLOCK_USIZE..], base_of(41)[..], "not the stray bytes");
+    assert_eq!(control.asked(), vec![(40, 2)]);
+}
+
+/// A failed fetch answers a waiting channel read only where a block
+/// they share is still absent (finding 1 of #202's review; Gemini on
+/// #202): a write made block 300 present before the fetch of 300
+/// failed, and the read of 300..302 waits only for 301's fetch, which
+/// is under way. It is not answered with the error of a fetch it did
+/// not need, and reads 300 and 301 once that fetch ends.
+#[test]
+fn a_failed_fetch_answers_no_channel_read_whose_shared_blocks_are_present() {
+    let disk = cache_disk(59, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut done = Vec::new();
+    let mut one = Buf::zeroed(1);
+    assert_eq!(store.read_volume(300, &mut one).ok(), Some(false));
+    assert!(run(&mut store, 1, write_op(300, 1, 0x55)).result.is_ok());
+    control.fail(300, Some(io::ErrorKind::TimedOut));
+    control.hold(false);
+    control.hold(true);
+    let mut two = Buf::zeroed(2);
+    assert_eq!(store.read_volume(300, &mut two).ok(), Some(false));
+    assert_eq!(control.asked(), vec![(300, 1), (301, 1)]);
+    store.poll(&mut done);
+    let asked = store.read_volume(300, &mut two).map_err(|e| e.kind());
+    assert_eq!(asked.ok(), Some(false), "not the failed fetch's error");
+    assert_eq!(store.read_volume(300, &mut one).ok(), Some(true));
+    assert_eq!(one[..], [0x55; BLOCK_USIZE]);
+    control.hold(false);
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut two).ok(), Some(true));
+    assert_eq!(two[..BLOCK_USIZE], [0x55; BLOCK_USIZE]);
+    assert_eq!(two[BLOCK_USIZE..], base_of(301)[..]);
 }
 
 /// A cut of a `cache` volume counts as changed only blocks a write made
@@ -1479,7 +1569,7 @@ fn every_start_cut_short(mutants: u128) -> Result<(), String> {
     /// The disk's seeds a death after a failed sync is tried with: a
     /// failed sync drops each unsynced sector or not at random, and only
     /// a death keeps the boot, so one seed tries one choice.
-    const DISK_SEEDS: u64 = 12;
+    const DISK_SEEDS: u64 = 24;
     let kinds = [
         CutShort::SameBoot,
         CutShort::OtherBoot,
