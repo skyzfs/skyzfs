@@ -1203,16 +1203,16 @@ fn a_take_over_takes_the_count_it_starts_with_as_a_rewind() {
 /// The tests' volume, in blocks.
 const VOLUME_BLOCKS: u64 = (1 << 20) / BLOCK;
 /// A bound of 64 blocks, which keeps the tests' region small.
-const TEST_BOUND: u64 = 64 * BLOCK;
+pub(super) const TEST_BOUND: u64 = 64 * BLOCK;
 /// The tests' region of the intent map: 64 blocks, so that the tests'
 /// volume of 1 MiB has four.
-const TEST_INTENT_REGION: u64 = 64 * BLOCK;
+pub(super) const TEST_INTENT_REGION: u64 = 64 * BLOCK;
 /// The I/O on the caller's thread: a death at a store of the region
 /// falls at the same point of a request every time.
 const ON_CALLER: IoMode = OTHER_IO[1];
 
 /// A region for the cut state of the tests' volume.
-fn region() -> state::MemRegion {
+pub(super) fn region() -> state::MemRegion {
     state::MemRegion::new(state::words_for(
         VOLUME_BLOCKS,
         state::records_for(TEST_BOUND),
@@ -1293,7 +1293,7 @@ fn start_syncing_header(
 
 /// Group `txg`'s uberblock to the four labels, then the flush after it,
 /// with ids from `id`.
-fn group(store: &mut InPlace<SimDisk>, id: u64, txg: u64, root: u64) {
+pub(super) fn group(store: &mut InPlace<SimDisk>, id: u64, txg: u64, root: u64) {
     for label in 0..LABELS {
         let done = run(store, id + label as u64, uberblock_write(label, txg, root));
         assert!(done.result.is_ok());

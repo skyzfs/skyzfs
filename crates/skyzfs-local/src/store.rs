@@ -24,7 +24,8 @@ pub(crate) const HOME_NEW_NAME: &str = "home.new";
 /// Every name a creation of a volume that was interrupted can leave in
 /// the directory, and so every name [`crate::inplace::create`] accepts
 /// in it: the lock file, the home image under its first and its final
-/// name, and the volume file under its first name. A creation removes
+/// name, the volume file under its first name, and a `cache` volume's
+/// present map (M3.1a), which is made before the volume file. A creation removes
 /// these, by these exact names, and no other file. A directory that
 /// holds any other name is refused
 /// ([`OpenError::NotEmpty`](crate::inplace::OpenError::NotEmpty))
@@ -32,11 +33,12 @@ pub(crate) const HOME_NEW_NAME: &str = "home.new";
 /// whose `home.tar` or `volume.txt` it is. A file that somebody else
 /// put under exactly one of these names, in a directory with no
 /// volume, is removed as a leftover: the store cannot tell it from one.
-pub const CREATE_LEFTOVERS: [&str; 4] = [
+pub const CREATE_LEFTOVERS: [&str; 5] = [
     crate::fs::LOCK_NAME,
     HOME_NEW_NAME,
     HOME_NAME,
     crate::volume::VOLUME_NEW_NAME,
+    crate::inplace::PRESENT_NAME,
 ];
 
 /// The first name in `names` that is not one of [`CREATE_LEFTOVERS`]:
