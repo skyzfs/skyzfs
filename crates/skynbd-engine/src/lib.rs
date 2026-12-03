@@ -113,6 +113,10 @@ pub enum EngineError {
     /// writes and its group for the commit made again.
     #[error("commit refused: op {op_index} of its transaction did not hold")]
     OpConflict { op_index: usize },
+    /// [`Engine::clone_volume_new`] found a superblock or a clone base of
+    /// the volume that another creation wrote: nothing was written.
+    #[error("the volume exists: {0}")]
+    VolumeExists(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -463,6 +467,25 @@ pub(crate) async fn fetch_nodes<S: ObjectStore>(
     .await
 }
 
+/// Write `bytes` at `key` only where nothing is there: `None` where this
+/// write made the object, else the bytes there.
+async fn put_where_none<S: ObjectStore>(
+    store: &S,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<Option<bytes::Bytes>> {
+    match store
+        .put_if(key, bytes.into(), skynbd_store::Precondition::IfNoneMatch)
+        .await
+    {
+        Ok(_) => Ok(None),
+        Err(skynbd_store::StoreError::PreconditionFailed(_)) => {
+            Ok(Some(store.get(key, None).await?))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Load a volume's clone base chain (nearest base first) by following
 /// the per-volume `base` objects. Cycle-guarded.
 pub(crate) async fn load_base_chain<S: ObjectStore>(
@@ -671,6 +694,62 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         base_commit_hash: CommitHash,
         cfg: EngineConfig,
     ) -> Result<Self> {
+        Self::clone_with(
+            store,
+            refs,
+            vol_id,
+            size,
+            base_vol,
+            base_commit_hash,
+            cfg,
+            false,
+        )
+        .await
+    }
+
+    /// [`Engine::clone_volume`], whose superblock and clone base are
+    /// written only where there are none (a conditional write, design
+    /// D8's note for M3.2): where one is there, it is taken only if it is
+    /// what this clone writes, but for the time it was made (a clone of
+    /// the same id cut off before its head), and otherwise the clone is
+    /// refused with [`EngineError::VolumeExists`] and nothing written.
+    /// The head is made by a compare-and-swap from none, as ever: where a
+    /// head is there, [`EngineError::Conflict`]. The superblock is
+    /// written and checked before the clone base, so a refusal over it
+    /// writes no clone base.
+    pub async fn clone_volume_new(
+        store: S,
+        refs: R,
+        vol_id: VolumeId,
+        size: u64,
+        base_vol: VolumeId,
+        base_commit_hash: CommitHash,
+        cfg: EngineConfig,
+    ) -> Result<Self> {
+        Self::clone_with(
+            store,
+            refs,
+            vol_id,
+            size,
+            base_vol,
+            base_commit_hash,
+            cfg,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn clone_with(
+        store: S,
+        refs: R,
+        vol_id: VolumeId,
+        size: u64,
+        base_vol: VolumeId,
+        base_commit_hash: CommitHash,
+        cfg: EngineConfig,
+        conditional: bool,
+    ) -> Result<Self> {
         let base_sb_bytes = store.get(&keys::superblock(base_vol, 0), None).await?;
         let base_sb = Superblock::decode(&base_sb_bytes)?;
         if size < base_sb.size {
@@ -702,17 +781,46 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             created_at_ms: now_ms(),
             shard_bytes,
         };
-        store
-            .put(&keys::superblock(vol_id, 0), sb.encode()?.into())
-            .await?;
         let cb = CloneBase {
             base_vol,
             base_commit: base_commit_hash,
             created_at_ms: now_ms(),
         };
-        store
-            .put(&keys::clone_base(vol_id), cb.encode()?.into())
-            .await?;
+        if conditional {
+            let key = keys::superblock(vol_id, 0);
+            if let Some(there) = put_where_none(&store, &key, sb.encode()?).await? {
+                let there = Superblock::decode(&there)?;
+                let same = (
+                    there.vol_id,
+                    there.size,
+                    there.format_major,
+                    there.shard_bytes,
+                ) == (sb.vol_id, sb.size, sb.format_major, sb.shard_bytes);
+                if !same {
+                    return Err(EngineError::VolumeExists(format!(
+                        "{key} names volume {} of {} bytes in shards of {}, not this clone's",
+                        there.vol_id, there.size, there.shard_bytes
+                    )));
+                }
+            }
+            let key = keys::clone_base(vol_id);
+            if let Some(there) = put_where_none(&store, &key, cb.encode()?).await? {
+                let there = CloneBase::decode(&there)?;
+                if (there.base_vol, there.base_commit) != (cb.base_vol, cb.base_commit) {
+                    return Err(EngineError::VolumeExists(format!(
+                        "{key} names base volume {} at another commit, or another volume",
+                        there.base_vol
+                    )));
+                }
+            }
+        } else {
+            store
+                .put(&keys::superblock(vol_id, 0), sb.encode()?.into())
+                .await?;
+            store
+                .put(&keys::clone_base(vol_id), cb.encode()?.into())
+                .await?;
+        }
 
         // Initial commit: the base's shard index, verbatim. History starts
         // fresh (`parent: None`) — provenance lives in the clone-base
