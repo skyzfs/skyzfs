@@ -58,7 +58,7 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use skyzfs_blk::Buf;
-use skyzfs_local::inplace::CutSlice;
+use skyzfs_local::inplace::{BaseChange, CutSlice};
 use tokio::sync::oneshot;
 
 use crate::local::{not_ended, CutsNow, Local, Released, Store, Uploadable};
@@ -90,6 +90,10 @@ pub enum Call {
     },
     /// [`Local::abandon_all`].
     AbandonAll,
+    /// [`Local::change_base`].
+    ChangeBase(BaseChange),
+    /// [`Local::allow_eviction`].
+    AllowEviction(bool),
 }
 
 /// The answer to a [`Call`].
@@ -107,10 +111,43 @@ pub enum Answer {
     NameCommitted(bool),
     /// To [`Call::AbandonAll`].
     AbandonAll(Vec<u64>),
+    /// To [`Call::ChangeBase`].
+    ChangeBase(io::Result<()>),
+    /// To [`Call::AllowEviction`].
+    AllowEviction,
 }
 
-/// Answer `call` from `store` at once. A sync of the copies is begun
-/// and waited for: [`Desk::answer`] takes it in two turns instead.
+/// A sync on a file's helper that an earlier turn began for the
+/// uploader, whose end a later turn answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Syncing {
+    /// The copies file's, for [`Call::SyncCopies`].
+    Copies,
+    /// The present map's header, for [`Call::ChangeBase`] (M3.1c).
+    Base,
+}
+
+impl Syncing {
+    /// The sync's end, where it has ended.
+    fn ended(self, store: &mut impl Store) -> Option<io::Result<()>> {
+        match self {
+            Syncing::Copies => store.copies_synced(false),
+            Syncing::Base => store.base_changed(false),
+        }
+    }
+
+    /// The answer its end gives.
+    fn answer(self, result: io::Result<()>) -> Answer {
+        match self {
+            Syncing::Copies => Answer::SyncCopies(result),
+            Syncing::Base => Answer::ChangeBase(result),
+        }
+    }
+}
+
+/// Answer `call` from `store` at once. A sync of the copies, or of a
+/// base change, is begun and waited for: [`Desk::answer`] takes it in
+/// two turns instead.
 pub fn answer_from(store: &mut impl Store, call: Call) -> Answer {
     match call {
         Call::Uploadable => Answer::Uploadable(store.uploadable()),
@@ -134,6 +171,17 @@ pub fn answer_from(store: &mut impl Store, call: Call) -> Answer {
             Answer::NameCommitted(store.name_committed(number, group))
         }
         Call::AbandonAll => Answer::AbandonAll(store.abandon_all()),
+        Call::ChangeBase(change) => {
+            Answer::ChangeBase(store.begin_change_base(change).and_then(|()| {
+                store
+                    .base_changed(true)
+                    .unwrap_or_else(|| Err(not_ended()))
+            }))
+        }
+        Call::AllowEviction(allowed) => {
+            store.allow_eviction(allowed);
+            Answer::AllowEviction
+        }
     }
 }
 
@@ -155,15 +203,19 @@ pub struct Desk {
 #[derive(Default)]
 struct Slot {
     call: Option<(Call, oneshot::Sender<Answer>)>,
-    /// The reply to a sync of the copies that an earlier turn began,
-    /// sent by the turn that finds its end.
-    syncing: Option<oneshot::Sender<Answer>>,
+    /// The reply to a sync that an earlier turn began (of the copies,
+    /// or of a base change), sent by the turn that finds its end.
+    syncing: Option<(Syncing, oneshot::Sender<Answer>)>,
     /// The asks of the count of cuts ([`Desk::cuts_now`]), answered
     /// together at the next turn.
     counts: Vec<oneshot::Sender<CutsNow>>,
     /// The asks of a read of the volume ([`Desk::read_now`]), answered
     /// at the next turn after the counts.
     reads: Vec<Reading>,
+    /// The ranges `(first, count)` of reads dropped because their asker
+    /// stopped waiting, which the next turn tells the store to forget
+    /// (`Store::forget_read`, M3.1c).
+    dropped: Vec<(u64, u64)>,
     closed: bool,
     /// The calls answered, for the status and the tests.
     answered: u64,
@@ -176,6 +228,20 @@ impl Slot {
             && self.syncing.is_none()
             && self.counts.is_empty()
             && self.reads.is_empty()
+            && self.dropped.is_empty()
+    }
+
+    /// Drop the reads whose asker stopped waiting, and keep their
+    /// ranges for the store to forget.
+    fn drop_unwanted_reads(&mut self) {
+        let Self { reads, dropped, .. } = self;
+        reads.retain(|read| {
+            let unwanted = read.reply.is_closed();
+            if unwanted {
+                dropped.push((read.first, read.buf.blocks() as u64));
+            }
+            !unwanted
+        });
     }
 }
 
@@ -220,7 +286,14 @@ impl Desk {
                 let _ = reply.send(now);
             }
         }
-        let reads = std::mem::take(&mut self.slot().reads);
+        let (reads, mut dropped) = {
+            let mut slot = self.slot();
+            slot.drop_unwanted_reads();
+            (
+                std::mem::take(&mut slot.reads),
+                std::mem::take(&mut slot.dropped),
+            )
+        };
         let mut later = Vec::new();
         for Reading {
             first,
@@ -228,8 +301,10 @@ impl Desk {
             reply,
         } in reads
         {
-            // A read whose asker stopped waiting is not made.
+            // A read whose asker stopped waiting is not made, and the
+            // store forgets it below (`Store::forget_read`).
             if reply.is_closed() {
+                dropped.push((first, buf.blocks() as u64));
                 continue;
             }
             match store.read_volume(first, &mut buf) {
@@ -251,13 +326,28 @@ impl Desk {
                 slot.reads = later;
             }
         }
+        if !dropped.is_empty() {
+            // A range another read still waits for is kept: the store
+            // knows a read by its range alone.
+            let waiting: Vec<(u64, u64)> = self
+                .slot()
+                .reads
+                .iter()
+                .map(|read| (read.first, read.buf.blocks() as u64))
+                .collect();
+            for (first, count) in dropped {
+                if !waiting.contains(&(first, count)) {
+                    store.forget_read(first, count);
+                }
+            }
+        }
         let syncing = self.slot().syncing.take();
-        if let Some(reply) = syncing {
-            let Some(synced) = store.copies_synced(false) else {
-                self.park(reply);
+        if let Some((kind, reply)) = syncing {
+            let Some(synced) = kind.ended(store) else {
+                self.park(kind, reply);
                 return done;
             };
-            self.reply(reply, Answer::SyncCopies(synced));
+            self.reply(reply, kind.answer(synced));
             done = true;
         }
         let Some((call, reply)) = self.slot().call.take() else {
@@ -271,7 +361,17 @@ impl Desk {
                 {
                     Err(e) => self.reply(reply, Answer::SyncCopies(Err(e))),
                     Ok(Some(synced)) => self.reply(reply, Answer::SyncCopies(synced)),
-                    Ok(None) => self.park(reply),
+                    Ok(None) => self.park(Syncing::Copies, reply),
+                }
+            }
+            Call::ChangeBase(change) => {
+                match store
+                    .begin_change_base(change)
+                    .map(|()| store.base_changed(false))
+                {
+                    Err(e) => self.reply(reply, Answer::ChangeBase(Err(e))),
+                    Ok(Some(changed)) => self.reply(reply, Answer::ChangeBase(changed)),
+                    Ok(None) => self.park(Syncing::Base, reply),
                 }
             }
             call => self.reply(reply, answer_from(store, call)),
@@ -279,12 +379,12 @@ impl Desk {
         true
     }
 
-    /// Keep the reply to a sync of the copies under way, unless the desk
-    /// closed meanwhile.
-    fn park(&self, reply: oneshot::Sender<Answer>) {
+    /// Keep the reply to a sync under way, unless the desk closed
+    /// meanwhile.
+    fn park(&self, kind: Syncing, reply: oneshot::Sender<Answer>) {
         let mut slot = self.slot();
         if !slot.closed {
-            slot.syncing = Some(reply);
+            slot.syncing = Some((kind, reply));
         }
     }
 
@@ -361,7 +461,7 @@ impl Desk {
             if slot.closed {
                 return None;
             }
-            slot.reads.retain(|waiting| !waiting.reply.is_closed());
+            slot.drop_unwanted_reads();
             slot.reads.push(Reading { first, buf, reply });
         }
         (self.wake)();
@@ -456,5 +556,16 @@ impl Local for Queued {
             Some(Answer::AbandonAll(abandoned)) => abandoned,
             _ => Vec::new(),
         }
+    }
+
+    async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        match self.desk.ask(Call::ChangeBase(change)).await {
+            Some(Answer::ChangeBase(changed)) => changed,
+            _ => Err(gone()),
+        }
+    }
+
+    async fn allow_eviction(&mut self, allowed: bool) {
+        let _ = self.desk.ask(Call::AllowEviction(allowed)).await;
     }
 }

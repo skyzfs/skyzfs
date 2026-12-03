@@ -384,6 +384,115 @@ impl Store for ClosingAtTheSync {
     fn read_volume(&mut self, _: u64, _: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
         Err(std::io::Error::other("this store reads no volume"))
     }
+
+    fn forget_read(&mut self, _: u64, _: u64) {}
+}
+
+/// A store whose every read of the volume waits (a `cache` volume's
+/// read of absent blocks, whose fetch has not ended), and which records
+/// the reads it is told to forget.
+#[derive(Default)]
+struct Waiting {
+    asked: Vec<(u64, u64)>,
+    forgotten: Vec<(u64, u64)>,
+}
+
+impl Store for Waiting {
+    fn uploadable(&mut self) -> Option<Uploadable> {
+        None
+    }
+
+    fn read(&mut self, _: u64, _: u64, _: &mut Buf) -> std::io::Result<CutSlice> {
+        Err(std::io::Error::other("no cut"))
+    }
+
+    fn begin_sync_copies(&mut self, _: u64) -> std::io::Result<()> {
+        Err(std::io::Error::other("no cut"))
+    }
+
+    fn copies_synced(&mut self, _: bool) -> Option<std::io::Result<()>> {
+        None
+    }
+
+    fn release(&mut self, _: u64) -> Released {
+        Released::Gone
+    }
+
+    fn name_committed(&mut self, _: u64, _: u64) -> bool {
+        false
+    }
+
+    fn abandon_all(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn cuts(&mut self) -> CutsNow {
+        CutsNow::default()
+    }
+
+    fn read_volume(&mut self, first: u64, buf: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
+        self.asked.push((first, buf.blocks() as u64));
+        Ok(false)
+    }
+
+    fn forget_read(&mut self, first: u64, count: u64) {
+        self.forgotten.push((first, count));
+    }
+}
+
+/// A read through the desk whose asker stops waiting is dropped, and
+/// the store is told to forget it (M3.1c: a `cache` volume keeps the
+/// range of a read that waits for a fetch until it is asked again).
+/// A range that another read still waits for is not forgotten: the
+/// store knows a read by its range alone. A read dropped when the next
+/// read is left at the desk is forgotten at the next turn too.
+#[tokio::test]
+async fn a_read_whose_asker_stopped_waiting_is_forgotten_by_the_store() {
+    let desk = Desk::new(|| {});
+    let mut store = Waiting::default();
+    let ask = |first: u64, blocks: usize| {
+        let desk = Arc::clone(&desk);
+        tokio::spawn(async move { desk.read_now(first, blocks).await })
+    };
+    let stop = |read: tokio::task::JoinHandle<_>| async move {
+        read.abort();
+        let _ = read.await;
+    };
+    let (one, two) = (ask(9, 3), ask(9, 3));
+    while store.asked.len() < 2 {
+        tokio::task::yield_now().await;
+        desk.answer(&mut store);
+    }
+    // One of the two stops waiting: the range is still wanted.
+    stop(one).await;
+    desk.answer(&mut store);
+    assert!(store.forgotten.is_empty(), "{:?}", store.forgotten);
+    // The other stops too: now it is forgotten, once.
+    stop(two).await;
+    desk.answer(&mut store);
+    assert_eq!(store.forgotten, [(9, 3)]);
+    desk.answer(&mut store);
+    assert_eq!(store.forgotten, [(9, 3)]);
+    // A read that stops waiting before a turn, while another is left at
+    // the desk, which drops it then.
+    let three = ask(20, 2);
+    while !store.asked.contains(&(20, 2)) {
+        tokio::task::yield_now().await;
+        desk.answer(&mut store);
+    }
+    stop(three).await;
+    let four = ask(40, 1);
+    // The test's runtime has one thread: the ask runs at these yields,
+    // before the turn.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    desk.answer(&mut store);
+    assert!(store.asked.contains(&(40, 1)), "the ask came before the turn");
+    assert_eq!(store.forgotten, [(9, 3), (20, 2)]);
+    stop(four).await;
+    desk.answer(&mut store);
+    assert_eq!(store.forgotten, [(9, 3), (20, 2), (40, 1)]);
 }
 
 /// A desk closed while a sync of the copies begins does not keep the

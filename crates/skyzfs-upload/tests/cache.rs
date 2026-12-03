@@ -1,0 +1,273 @@
+//! The upload driver on a `cache` volume (M3.1c, the lead's ruling after
+//! the review's vet, comment 213052078): a cut of its present blocks
+//! goes onto head only where head descends from the present map's base
+//! exactly. Around each head swap the map records the cut as pending
+//! and syncs it, the swap is made, and the base is advanced to the
+//! commit and synced; a death or a failure anywhere in it leaves the
+//! next check able to tell. Anything else stops uploads and eviction.
+
+mod common;
+
+use common::*;
+use skynbd_store::{FaultOp, FaultWhen};
+use skyzfs_local::inplace::PRESENT_NAME;
+use skyzfs_upload::{Checked, Doing, Step};
+
+/// Step `up` until its next step does `doing`, for at most a hundred
+/// steps.
+async fn step_until(up: &mut Up, doing: Doing) {
+    for _ in 0..100 {
+        if up.doing() == doing {
+            return;
+        }
+        let step = up.step().await.expect("a step");
+        assert_ne!(step, Step::Idle, "at rest before {doing:?}");
+    }
+    panic!("{doing:?} not reached in a hundred steps");
+}
+
+/// The steps of a run that are not reads.
+fn told(steps: &[Step]) -> Vec<Step> {
+    steps
+        .iter()
+        .filter(|step| !matches!(step, Step::Read { .. }))
+        .cloned()
+        .collect()
+}
+
+/// Each cut of a `cache` volume goes up onto its base, head then holds
+/// the volume as the cache holds it (the present blocks written, every
+/// other block the base's), and the base is advanced to the commit with
+/// no cut left pending. Eviction is allowed once the check found head
+/// to be the base.
+#[tokio::test]
+async fn a_cache_volumes_cuts_go_up_onto_its_base_and_advance_it() {
+    let mut fx = Fixture::cache(31).await;
+    let base = fx.base.expect("a base");
+    let mut store = fx.start();
+    assert_eq!(store.cache_base(), Some(base));
+    fx.write(&mut store, 10, 0x10);
+    fx.write(&mut store, 11, 0x00);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    let steps = up.run().await.expect("the first upload");
+    assert!(
+        matches!(told(&steps).last(), Some(Step::Uploaded { number: 1, .. })),
+        "{steps:?}"
+    );
+    let first = fx.assert_uploaded(7, "the first cut").await;
+    assert_eq!(up.local().cache_base(), Some(first.head));
+    assert_eq!(up.local().cache_pending(), None);
+    assert_eq!(up.local().cache_eviction_allowed(), Some(true));
+
+    fx.write(up.local(), 12, 0x12);
+    fx.group(up.local(), 8);
+    let steps = up.run().await.expect("the second upload");
+    assert!(
+        matches!(told(&steps).last(), Some(Step::Uploaded { number: 2, .. })),
+        "{steps:?}"
+    );
+    let second = fx.assert_uploaded(8, "the second cut").await;
+    assert_ne!(second.head, first.head);
+    assert_eq!(up.local().cache_base(), Some(second.head));
+    assert_eq!(up.local().cache_pending(), None);
+    let figures = up.figures();
+    assert_eq!(figures.bases_advanced, 2);
+    assert_eq!(figures.eviction, Some(true));
+    assert_eq!(figures.checked, Checked::Matched);
+}
+
+/// The cut is recorded as pending, and durable, before its head swap:
+/// a swap that never lands leaves the cut pending and head the base,
+/// and the next instance's check finds head to be the base and uploads
+/// the cut onto it.
+#[tokio::test]
+async fn the_pending_cut_is_recorded_before_the_swap_and_a_swap_that_never_landed_leaves_the_base() {
+    let mut fx = Fixture::cache(32).await;
+    let base = fx.base.expect("a base");
+    let mut store = fx.start();
+    fx.write(&mut store, 20, 0x20);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    step_until(&mut up, Doing::Committing).await;
+    let cut = up
+        .local()
+        .held_cuts()
+        .first()
+        .map(|cut| cut.number)
+        .expect("a cut held");
+    // The refs object's PUT is the head swap: it never happens.
+    fx.store.arm(FaultOp::Put, "refs", 0).await;
+    assert!(up.step().await.is_err(), "the swap fails");
+    fx.store.disarm().await;
+    assert_eq!(fx.uploaded().await.head, base, "head is still the base");
+    let pending = up.local().cache_pending().expect("the cut is pending");
+    assert_eq!(pending.number, cut);
+    assert_eq!(up.local().cache_base(), Some(base));
+
+    fx.died(up);
+    let store = fx.start();
+    assert_eq!(store.cache_pending(), Some(pending), "durable before the swap");
+    let mut up = fx.driver(store, 8);
+    let steps = up.run().await.expect("the upload after the death");
+    assert!(
+        matches!(told(&steps).last(), Some(Step::Uploaded { .. })),
+        "{steps:?}"
+    );
+    let uploaded = fx.assert_uploaded(7, "the cut after the death").await;
+    assert_eq!(up.local().cache_base(), Some(uploaded.head));
+    assert_eq!(up.local().cache_pending(), None);
+    assert_eq!(up.figures().bases_advanced, 1);
+}
+
+/// A swap that lands and whose reply is lost: the cut is the pending
+/// one and head its commit, made onto the base. Retried, the commit is
+/// found landed and the base advanced to it; after a death the next
+/// instance's check finds head to be the pending cut's commit, advances
+/// the base to it first, and then finds the cut committed.
+#[tokio::test]
+async fn a_swap_whose_reply_was_lost_advances_the_base_when_found_landed() {
+    for died in [false, true] {
+        let mut fx = Fixture::cache(33).await;
+        let base = fx.base.expect("a base");
+        let mut store = fx.start();
+        fx.write(&mut store, 30, 0x30);
+        fx.group(&mut store, 7);
+        let mut up = fx.driver(store, 8);
+        step_until(&mut up, Doing::Committing).await;
+        fx.store
+            .arm_when(FaultOp::Put, "refs", 0, FaultWhen::After)
+            .await;
+        assert!(up.step().await.is_err(), "died {died}: the reply is lost");
+        fx.store.disarm().await;
+        let landed = fx.assert_uploaded(7, "the swap landed").await;
+        assert_ne!(landed.head, base);
+        assert!(up.local().cache_pending().is_some(), "died {died}");
+        assert_eq!(up.local().cache_base(), Some(base), "died {died}");
+        if died {
+            fx.died(up);
+            up = fx.driver(fx.start(), 8);
+        }
+        let steps = up.run().await.expect("the next steps");
+        let ended = told(&steps);
+        assert!(
+            matches!(
+                ended.last(),
+                Some(Step::Uploaded { number: 1, .. } | Step::FoundCommitted { number: 1 })
+            ),
+            "died {died}: {steps:?}"
+        );
+        assert_eq!(up.local().cache_base(), Some(landed.head), "died {died}");
+        assert_eq!(up.local().cache_pending(), None, "died {died}");
+        assert_eq!(up.figures().bases_advanced, 1, "died {died}");
+        assert_eq!(up.figures().eviction, Some(true), "died {died}");
+        assert!(up.local().held_cuts().is_empty(), "died {died}");
+        assert_eq!(fx.uploaded().await.head, landed.head, "died {died}");
+    }
+}
+
+/// Head that does not descend from the base (another writer's commit
+/// onto it) stops uploads and eviction for the rest of the instance:
+/// nothing is committed, the store is told no eviction, and the driver
+/// comes to rest.
+#[tokio::test]
+async fn a_head_that_does_not_descend_from_the_base_stops_uploads_and_eviction() {
+    let mut fx = Fixture::cache(34).await;
+    let mut store = fx.start();
+    fx.write(&mut store, 40, 0x40);
+    fx.group(&mut store, 7);
+    fx.move_head().await;
+    let moved = fx.uploaded().await.head;
+    let mut up = fx.driver(store, 8);
+    let steps = up.run().await.expect("the check");
+    assert_eq!(told(&steps), [Step::NoDescent { number: 1 }]);
+    assert_eq!(up.doing(), Doing::NoDescent);
+    assert_eq!(up.figures().checked, Checked::NoDescent);
+    assert_eq!(up.figures().eviction, Some(false));
+    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert_eq!(up.step().await, Ok(Step::Idle), "at rest for good");
+    assert_eq!(fx.uploaded().await.head, moved, "nothing committed");
+    assert_eq!(up.local().held_cuts().len(), 1, "the cut stays held");
+}
+
+/// A pending cut the present map cannot record fails the volume and
+/// stops the driver before the swap: head is still the base.
+#[tokio::test]
+async fn a_pending_cut_that_cannot_be_recorded_stops_the_driver_before_the_swap() {
+    let mut fx = Fixture::cache(35).await;
+    let base = fx.base.expect("a base");
+    let mut store = fx.start();
+    fx.write(&mut store, 50, 0x50);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    step_until(&mut up, Doing::Committing).await;
+    fx.disk.fail_sync_of(PRESENT_NAME);
+    let step = up.step().await.expect("a step");
+    assert!(
+        matches!(step, Step::BaseNotSynced { number: 1, .. }),
+        "{step:?}"
+    );
+    assert_eq!(up.doing(), Doing::Stopped);
+    assert_eq!(up.step().await, Ok(Step::Idle));
+    assert!(up.local().is_failed());
+    assert_eq!(fx.uploaded().await.head, base, "no swap was made");
+}
+
+/// A base the present map cannot advance after the swap landed fails
+/// the volume and stops the driver with the cut held; the next
+/// instance, started once the operator acknowledged the failure, finds
+/// head to be the pending cut's commit and advances the base to it
+/// before anything else.
+#[tokio::test]
+async fn a_base_that_cannot_be_advanced_after_the_swap_is_advanced_by_the_next_instance() {
+    let mut fx = Fixture::cache(36).await;
+    let base = fx.base.expect("a base");
+    let mut store = fx.start();
+    fx.write(&mut store, 60, 0x60);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    step_until(&mut up, Doing::Committing).await;
+    fx.store
+        .arm_when(FaultOp::Put, "refs", 0, FaultWhen::After)
+        .await;
+    assert!(up.step().await.is_err(), "the reply is lost");
+    fx.store.disarm().await;
+    let landed = fx.assert_uploaded(7, "the swap landed").await;
+    // The header's write fails, so that the death leaves the map as it
+    // was: the cut pending onto the old base.
+    fx.disk.fail_write_of(PRESENT_NAME);
+    let step = up.step().await.expect("a step");
+    assert!(
+        matches!(step, Step::BaseNotSynced { number: 1, .. }),
+        "{step:?}"
+    );
+    assert_eq!(up.doing(), Doing::Stopped);
+    assert!(up.local().is_failed());
+    assert_eq!(up.local().held_cuts().len(), 1, "the cut stays held");
+
+    fx.died(up);
+    fx.disk.clear_faults();
+    let store = fx.start_acknowledging(true);
+    assert_eq!(store.cache_base(), Some(base), "not advanced");
+    assert!(store.cache_pending().is_some(), "the cut still pending");
+    // The acknowledged start begins a state of its own: the next cut is
+    // of group 8, and its check advances the base first.
+    let mut up = fx.driver(store, 8);
+    assert_eq!(up.step().await, Ok(Step::Idle), "no cut held");
+    fx.write(up.local(), 61, 0x61);
+    fx.group(up.local(), 8);
+    let steps = up.run().await.expect("the next instance");
+    assert!(
+        matches!(told(&steps).last(), Some(Step::Uploaded { .. })),
+        "{steps:?}"
+    );
+    let next = fx.assert_uploaded(8, "the next cut").await;
+    assert_eq!(up.local().cache_base(), Some(next.head));
+    assert_eq!(up.local().cache_pending(), None);
+    assert_eq!(
+        up.figures().bases_advanced,
+        2,
+        "to the landed commit at the check, then to the next"
+    );
+    assert_ne!(next.head, landed.head);
+}

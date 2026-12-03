@@ -247,9 +247,15 @@ pub enum State {
         /// The wait.
         wait: Duration,
     },
-    /// The store kept a committed cut ([`Step::Kept`]): nothing more is
-    /// uploaded by this instance.
+    /// The store kept a committed cut ([`Step::Kept`]), or a `cache`
+    /// volume's present map could not record a change of its base
+    /// ([`Step::BaseNotSynced`], M3.1c): nothing more is uploaded by this
+    /// instance.
     Stopped,
+    /// A `cache` volume's head does not descend from its base
+    /// ([`Step::NoDescent`], M3.1c): nothing is uploaded nor evicted by
+    /// this instance. Why.
+    NoDescent(String),
 }
 
 /// The uploader as the status shows it.
@@ -611,6 +617,10 @@ where
             driver.publishing().stop();
             return AT_REST;
         }
+        if driver.doing() == Doing::NoDescent {
+            driver.publishing().stop();
+            return AT_REST;
+        }
         // A retire asked is taken first, and alone in its turn: the agent
         // asks one at a time and waits for its answer.
         while let Some(ask) = self.retires.pop_front() {
@@ -672,8 +682,16 @@ where
                 self.state = State::Idle;
                 self.next_wait(now, ended + IDLE)
             }
-            Ok(Step::Kept { .. }) => {
+            Ok(Step::Kept { .. } | Step::BaseNotSynced { .. }) => {
                 self.state = State::Stopped;
+                driver.publishing().stop();
+                AT_REST
+            }
+            Ok(Step::NoDescent { number }) => {
+                self.state = State::NoDescent(format!(
+                    "cut {number} waits: head does not descend from the cache volume's base \
+                     as its present map records it, so nothing is uploaded or evicted"
+                ));
                 driver.publishing().stop();
                 AT_REST
             }

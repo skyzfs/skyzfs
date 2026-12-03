@@ -4,7 +4,7 @@
 
 use skynbd_types::CommitHash;
 
-use crate::local::Uploadable;
+use crate::local::{CacheBase, Uploadable};
 use crate::row::Row;
 
 /// How a cut is uploaded, which the status shows for each (Q6).
@@ -140,6 +140,60 @@ pub fn judge(cut: &Uploadable, row: &Row, head: CommitHash, head_group: Option<u
     }
 }
 
+/// Whether head descends from a `cache` volume's base, exactly (M3.1c,
+/// the lead's ruling after the review's vet, comment 213052078 on
+/// b557b740): what makes a cut of its present blocks, committed onto
+/// head, the volume. The absent blocks of a `cache` volume hold its
+/// base's content; a cut of it holds present blocks only and goes onto
+/// head, so head's absent blocks must be the base's, which holds only
+/// where head was made from this image's own history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Descent {
+    /// Head is the base.
+    Base,
+    /// Head is the commit of the cut the present map records as pending
+    /// onto the base: the row names that cut and head as its commit, and
+    /// head's parent is the base. Its commit landed and the base was not
+    /// advanced to it (a death, or a failed write, between the head swap
+    /// and the base's sync). The base is advanced to head before
+    /// anything else.
+    Pending(CommitHash),
+    /// Neither: head was not made from this image's history as the
+    /// present map knows it (another writer, an operator's rollback, a
+    /// node restored from an older snapshot of its disk, a copied
+    /// volume). Uploads and eviction stop, with the reason.
+    None,
+}
+
+/// How head, `head`, whose parent is `head_parent` (`None` for a commit
+/// with none), stands to `cache`, the present map's base and pending
+/// cut, under head's row as read ([`Descent`]). No history is read: the
+/// pending cut, recorded and synced before each head swap, is what
+/// names the one commit that may stand between the base and head.
+pub fn descent(
+    cache: &CacheBase,
+    row: &Row,
+    head: CommitHash,
+    head_parent: Option<CommitHash>,
+) -> Descent {
+    if head == cache.base {
+        return Descent::Base;
+    }
+    let Some(pending) = cache.pending else {
+        return Descent::None;
+    };
+    match row {
+        Row::Named(named)
+            if named.cut == pending
+                && named.commit == Some(head)
+                && head_parent == Some(cache.base) =>
+        {
+            Descent::Pending(head)
+        }
+        _ => Descent::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use skyzfs_local::inplace::CommittedCut;
@@ -165,6 +219,7 @@ mod tests {
             whole: false,
             itself: true,
             base: Some(BASE),
+            cache: None,
             rewound: 0,
         }
     }
@@ -387,6 +442,72 @@ mod tests {
                     Verdict::Mismatch(Mismatch::Unreadable)
                 );
             }
+        }
+    }
+
+    /// M3.1c: head descends from a `cache` volume's base where it is the
+    /// base, or the row's commit of the pending cut with the base as its
+    /// parent; nothing else does, whatever the row.
+    #[test]
+    fn head_descends_from_the_base_only_as_its_pending_cut_says() {
+        let base = commit_of(40);
+        let next = commit_of(50);
+        let pending = CommittedCut {
+            state: STATE,
+            number: 5,
+            group: 50,
+        };
+        let with = CacheBase {
+            base,
+            pending: Some(pending),
+        };
+        let without = CacheBase {
+            base,
+            pending: None,
+        };
+        let row = |cut: CommittedCut, commit: Option<CommitHash>| Row::Named(Named { cut, commit });
+        let other_cut = CommittedCut {
+            number: 6,
+            ..pending
+        };
+        // Head is the base, whatever the row and the pending cut.
+        for cache in [with, without] {
+            for r in [Row::Absent, row(BASE, Some(base)), row(pending, Some(next))] {
+                assert_eq!(descent(&cache, &r, base, None), Descent::Base);
+            }
+        }
+        // The pending cut's commit, onto the base.
+        assert_eq!(
+            descent(&with, &row(pending, Some(next)), next, Some(base)),
+            Descent::Pending(next)
+        );
+        let none = [
+            // No cut pending.
+            (without, row(pending, Some(next)), next, Some(base)),
+            // Another cut named.
+            (with, row(other_cut, Some(next)), next, Some(base)),
+            // The row names another commit as the cut's: head moved.
+            (with, row(pending, Some(commit_of(60))), next, Some(base)),
+            // A row of version 1 names no commit.
+            (with, row(pending, None), next, Some(base)),
+            // Head's parent is not the base: two commits, or another
+            // history.
+            (with, row(pending, Some(next)), next, Some(commit_of(45))),
+            (with, row(pending, Some(next)), next, None),
+            (with, Row::Absent, next, Some(base)),
+            (
+                with,
+                Row::Unreadable(RowError::Version(3)),
+                next,
+                Some(base),
+            ),
+        ];
+        for (cache, r, head, parent) in none {
+            assert_eq!(
+                descent(&cache, &r, head, parent),
+                Descent::None,
+                "{cache:?} {r:?} {parent:?}"
+            );
         }
     }
 }
