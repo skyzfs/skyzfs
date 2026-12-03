@@ -20,10 +20,13 @@ TXG = 40
 U = 7
 COMMIT = 'c' * 64
 SUMS = {'t1': 'a' * 64, 't2': 'b' * 64}
+DEV = 512 << 20
+VOLUME_BLOCKS = DEV // 4096
 
 
 def keys_line(**kw):
     base = {'upload_state': '7', 'upload_cut': '0', 'uploaded': '0', 'uploaded_whole': '0', 'upload_rule': '0',
+            'upload_blocks': '0', 'upload_zero_blocks': '0',
             'cuts': '12', 'cuts_held': '2', 'cuts_abandoned': '1', 'cut_copied_bytes': '1000',
             'publish_last': '', 'publish_last_cut': '0'}
     base.update({k: str(v) for k, v in kw.items()})
@@ -31,7 +34,8 @@ def keys_line(**kw):
 
 
 def abc_keys():
-    return ('upload_state', 'upload_cut', 'uploaded', 'uploaded_whole', 'upload_rule', 'cuts', 'cuts_held',
+    return ('upload_state', 'upload_cut', 'uploaded', 'uploaded_whole', 'upload_rule', 'upload_blocks',
+            'upload_zero_blocks', 'cuts', 'cuts_held',
             'cuts_abandoned', 'cut_copied_bytes', 'publish_last', 'publish_last_cut')
 
 
@@ -77,7 +81,8 @@ class Course:
                 '0\t' + keys_line(upload_state=10),
                 '61\t' + keys_line(upload_state=5, upload_cut=U),
                 '64\t' + keys_line(upload_state=7, upload_cut=U),
-                '66\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1, upload_rule=2,
+                '66\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1, upload_rule=2, upload_blocks=VOLUME_BLOCKS - 10,
+                                    upload_zero_blocks=10,
                                      publish_last=T, publish_last_cut=U),
             ]) + '\n',
             'publish.rc': '0\n',
@@ -113,7 +118,7 @@ class Base(unittest.TestCase):
     def run_check(self):
         self.c.write()
         with contextlib.redirect_stdout(io.StringIO()):
-            rc = abc.main(['abound', self.c.d])
+            rc = abc.main(['abound', self.c.d, str(DEV)])
         with open(os.path.join(self.c.d, 'results.tsv')) as f:
             lines = {ln.split('\t')[0]: ln.split('\t')[1:] for ln in f.read().splitlines()}
         return rc, lines
@@ -127,7 +132,7 @@ class Holds(Base):
         rc, lines = self.run_check()
         self.assertEqual(rc, 0, lines)
         for k in ('premise_first_cut', 'premise_abandoned', 'premise_seen', 'pin_published', 'pin_first_after',
-                  'pin_whole', 'pin_nodeb', 'ctl_digest'):
+                  'pin_whole', 'pin_carried', 'pin_nodeb', 'ctl_digest'):
             self.assertEqual(self.verdict(lines, k), 'ok', (k, lines[k]))
         self.assertEqual(self.verdict(lines, 'obs_bound'), 'INFO')
         self.assertIn('9 files of 32 MiB', lines['obs_bound'][1])
@@ -166,7 +171,8 @@ class Premises(Base):
     def test_no_cut_seen_under_way_before_the_first_commit_is_the_rigs_error(self):
         self.c.files['after-thaw.tsv'] = '\n'.join([
             '0\t' + keys_line(upload_state=10),
-            '66\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1, upload_rule=2,
+            '66\t' + keys_line(upload_state=3, uploaded=1, uploaded_whole=1, upload_rule=2, upload_blocks=VOLUME_BLOCKS - 10,
+                                    upload_zero_blocks=10,
                                 publish_last=T, publish_last_cut=U)]) + '\n'
         rc, lines = self.run_check()
         self.assertEqual(rc, 2)
@@ -243,6 +249,45 @@ class Pins(Base):
         self.assertEqual(rc, 1)
         self.assertEqual(self.verdict(lines, 'pin_whole'), 'FAILED')
 
+    def test_a_first_commit_of_only_the_blocks_after_the_seed_fails(self):
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
+            f'upload_blocks={VOLUME_BLOCKS - 10}', f'upload_blocks={VOLUME_BLOCKS // 2}')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
+        self.assertIn('not carried', lines['pin_carried'][1])
+
+    def test_a_first_commit_of_more_blocks_than_the_volume_fails(self):
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
+            f'upload_blocks={VOLUME_BLOCKS - 10}', f'upload_blocks={VOLUME_BLOCKS}')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
+
+    def test_two_commits_in_one_read_judge_at_least_the_volume(self):
+        t = self.c.files['after-thaw.tsv'].replace('uploaded=1\tuploaded_whole=1\tupload_rule=2',
+                                                   'uploaded=2\tuploaded_whole=1\tupload_rule=1')
+        self.c.files['after-thaw.tsv'] = t.replace(f'upload_blocks={VOLUME_BLOCKS - 10}',
+                                                   f'upload_blocks={VOLUME_BLOCKS + 50}')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 0, lines)
+        self.assertIn('at least the volume judged', lines['pin_carried'][1])
+        self.c.files['after-thaw.tsv'] = t.replace(f'upload_blocks={VOLUME_BLOCKS - 10}', 'upload_blocks=100')
+        os.unlink(os.path.join(self.c.d, 'results.tsv'))
+        rc, lines = self.run_check()
+        self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
+
+    def test_a_read_without_the_block_counts_fails(self):
+        self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
+            f'upload_blocks={VOLUME_BLOCKS - 10}', 'upload_blocks=')
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.verdict(lines, 'pin_carried'), 'FAILED')
+
+    def test_no_dev_bytes_is_a_usage_error(self):
+        with self.assertRaises(SystemExit):
+            abc.main(['abound', self.c.d])
+
     def test_node_b_failing_at_any_stage_fails(self):
         for st in nodeb_check.STAGES:
             with self.subTest(stage=st):
@@ -284,7 +329,7 @@ class Rig(Base):
     def test_not_the_course_is_the_rigs_error(self):
         self.c.write()
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(abc.main(['aplain', self.c.d]), 2)
+            self.assertEqual(abc.main(['aplain', self.c.d, str(DEV)]), 2)
 
     def test_a_verdicts_line_that_does_not_read_is_the_rigs_error(self):
         self.c.files['verdicts.tsv'] = 'Not A Pin\n'

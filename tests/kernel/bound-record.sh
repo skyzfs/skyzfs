@@ -53,7 +53,7 @@
 # shellcheck disable=SC2034,SC2153,SC2329
 BOUND_FILES=16
 BOUND_WRITES=12
-BOUND_KEYS="upload_state upload_cut uploaded uploaded_whole upload_rule cuts cuts_held cuts_abandoned cut_copied_bytes publish_last publish_last_cut"
+BOUND_KEYS="upload_state upload_cut uploaded uploaded_whole upload_rule upload_blocks upload_zero_blocks cuts cuts_held cuts_abandoned cut_copied_bytes publish_last publish_last_cut"
 for r in $RECS; do
     [[ " $BOUND_NAMED " == *" $r "* ]] || continue
     [ -x "$AGENT" ] || { echo "$r needs CUT_AGENT, the agent's binary built with its test hooks" >&2; exit 64; }

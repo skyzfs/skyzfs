@@ -5,7 +5,9 @@ after it). tests/kernel/bound-record.sh, rec_abound, says what the course
 does and what it leaves in DIR/b.
 
 Usage (agent_check.py hands an abound recording on to it):
-  agent_bound_check.py NAME DIR
+  agent_bound_check.py NAME DIR DEV_BYTES
+
+DEV_BYTES is the volume's size (cut-record.sh's CUT_CHECK argument).
 
 Environment: as nodeb_check.py's. The volume in object storage is
 `cut-NAME`. Each line of results.tsv is KEY, VERDICT, [what it rests
@@ -35,6 +37,14 @@ hold: the course did not make what it names), 0 neither.
   seed was never committed, so the cut after it holds the whole volume.
   Where that read already counts two commits, only `uploaded_whole` at
   least 1 is judged, and the line says so.
+- pin_carried (server): the seed's blocks reach the bucket by the cut
+  after it: the first commit's blocks (`upload_blocks`, with
+  `upload_zero_blocks`) are every block of the volume (DEV_BYTES /
+  BLOCK), not only those written after the seed. The volume has no
+  holes, so a whole cut reads each block. Node B's import and every-copy
+  check (pin_nodeb) then show those blocks are the right ones: the
+  blocks the pool's create wrote, which no later write touched, are on
+  node B only through the seed's map that the cut after it took.
 - pin_nodeb (kernel and server): node B, which has only the bucket,
   imports snap/T read-only, finds pool@T, mounts it, compares T's files
   with node A's digests and checks every copy of every block the pool
@@ -58,6 +68,8 @@ import publish_check  # noqa: E402
 from cut_check import RigError  # noqa: E402
 
 COURSES = ('abound',)
+# The store's block (crates/skyzfs-blk BLOCK_SIZE), the unit of `upload_blocks`.
+BLOCK = 4096
 
 
 def flat(text):
@@ -150,6 +162,24 @@ def judge_whole(keys):
     return [], f'{up} commits in the first read that counts one (only uploaded_whole judged): {whole} whole'
 
 
+def judge_carried(keys, dev_bytes):
+    """pin_carried's faults, and what it saw, from the first read that
+    counts a cut uploaded."""
+    want = dev_bytes // BLOCK
+    up, b, z = num(keys, 'uploaded'), num(keys, 'upload_blocks'), num(keys, 'upload_zero_blocks')
+    if b is None or z is None:
+        return [f"the read does not say upload_blocks and upload_zero_blocks ({keys.get('upload_blocks')!r}, "
+                f"{keys.get('upload_zero_blocks')!r})"], ''
+    seen = f'{b} blocks and {z} zero blocks in {up} commit(s), of a volume of {want}'
+    if up == 1 and b + z < want:
+        return [f'the first commit put {seen}: not the whole volume, so the seed\'s blocks were not carried'], seen
+    if up == 1 and b + z > want:
+        return [f'the first commit put {seen}: more than the volume holds'], seen
+    if up != 1 and b + z < want:
+        return [f'{seen}: fewer than the volume\'s'], seen
+    return [], seen + (' (more than one commit in the read: at least the volume judged)' if up != 1 else '')
+
+
 def judge_row(got, u, txg):
     """pin_first_after's faults from snap-row's reading, U and T's createtxg."""
     row = got.get('row')
@@ -199,7 +229,7 @@ class Judge:
         return not bad
 
 
-def judge_course(name, rdir, j):
+def judge_course(name, rdir, dev_bytes, j):
     cdir = os.path.join(rdir, 'b')
 
     def text_of(path, need=True):
@@ -264,6 +294,8 @@ def judge_course(name, rdir, j):
     if keys is not None:
         wb, note = judge_whole(keys)
         j.holds('pin_whole', wb, 'server', note)
+        cb, seen_c = judge_carried(keys, dev_bytes)
+        j.holds('pin_carried', cb, 'server', seen_c)
 
     want = nodeb_check.read_sums(text_of(os.path.join('..', f'snap-{t}.sha256')))
     if not want:
@@ -281,15 +313,15 @@ def judge_course(name, rdir, j):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 2:
+    if len(argv) != 3 or not argv[2].isdigit():
         sys.exit(__doc__)
-    name, rdir = argv
+    name, rdir, dev_bytes = argv[0], argv[1], int(argv[2])
     t0 = time.monotonic()
     j = Judge(name)
     try:
         if name not in COURSES:
             raise RigError(f'not the bound course: {name}')
-        judge_course(name, rdir, j)
+        judge_course(name, rdir, dev_bytes, j)
     except RigError as e:
         j.rc = 2
         j.put('rig_error', 'ERROR', 'rig', str(e))

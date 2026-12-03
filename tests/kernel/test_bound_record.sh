@@ -48,7 +48,7 @@ keys=$(
 )
 is "bound_keys: KEY=VALUE of each key, tab-separated, in BOUND_KEYS' order" "$keys" "$(printf 'uploaded=1\tupload_cut=7\tpublish_last=skz-1')"
 is "BOUND_KEYS has what the check reads" \
-    "$(for k in uploaded uploaded_whole upload_rule upload_cut publish_last cuts_abandoned; do grep -c "^BOUND_KEYS=.*\b$k\b" "$SCRIPT"; done | tr -d '\n')" 111111
+    "$(for k in uploaded uploaded_whole upload_rule upload_blocks upload_zero_blocks upload_cut publish_last cuts_abandoned; do grep -c "^BOUND_KEYS=.*\b$k\b" "$SCRIPT"; done | tr -d '\n')" 11111111
 
 # Wiring.
 is "cut-record.sh knows abound by name only, with the uploads" \
@@ -58,7 +58,7 @@ is "cut-record.sh serves abound as the agent courses, on a volume with no holes"
 is "cut-record.sh sources the course" \
     "$(grep -c '^\. "\$HERE/bound-record.sh"$' "$CUT")" 1
 is "agent_check.py hands abound on" \
-    "$(grep -c 'sys.exit(agent_bound_check.main(sys.argv\[1:3\]))' "$HERE/agent_check.py")" 1
+    "$(grep -c 'sys.exit(agent_bound_check.main(sys.argv\[1:3\] + sys.argv\[5:6\]))' "$HERE/agent_check.py")" 1
 is "the workflow's part b records abound" \
     "$(grep -cE '^ +b\) rec=abound shard=1/1 ;;$' "$WF")" 1
 is "part b is among the default parts and the ones the plan takes" \

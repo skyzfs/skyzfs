@@ -1009,7 +1009,7 @@ def main():
     if sys.argv[1] in agent_retain_check.COURSES:
         sys.exit(agent_retain_check.main(sys.argv[1:4]))
     if sys.argv[1] in agent_bound_check.COURSES:
-        sys.exit(agent_bound_check.main(sys.argv[1:3]))
+        sys.exit(agent_bound_check.main(sys.argv[1:3] + sys.argv[5:6]))
     name, rdir, log = sys.argv[1:4]
     t0 = time.monotonic()
     lines = []
