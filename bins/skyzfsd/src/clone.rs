@@ -25,9 +25,20 @@
 //!    (the engine's `clone_volume` asks its caller for the pin, M3 notes
 //!    N1), so that the source's collection keeps what the clone reads.
 //!    The pin is one transaction with a compare of the snapshot's row
-//!    against the row read in step 1: where the snapshot was withdrawn or
-//!    published again in between, nothing is pinned and the clone is
-//!    refused. The pin is released where the clone is refused past it
+//!    against the row read in step 1, and with the pin's own row
+//!    (`skyzfs_upload::publish::pin_row_key`), which records the commit
+//!    pinned: where the snapshot was withdrawn or published again in
+//!    between, nothing is pinned and the clone is refused. A retire of
+//!    the snapshot is refused while a pin holds its commit, and a pin
+//!    taken on the name as published before does not hold a publish of
+//!    it again (`skyzfs_upload::Remote::retire`; D1 of #210's review).
+//!    The retire looks for pins before its transaction, so after the pin
+//!    lands the snapshot's ref is read again: where it no longer names
+//!    the commit, the clone is refused, and the pin let go where the
+//!    clone was to be made by this command (kept where a clone was found
+//!    under the name, as below). A pin and its read both inside a
+//!    retire's look and its transaction stay unseen: that window is
+//!    bounded by the two reads, and recorded so. The pin is released where the clone is refused past it
 //!    and the name is shown not to be a clone of this snapshot: the
 //!    engine refuses a superblock or clone base written since the look
 //!    (`VolumeExists`), or the head another command swapped in is of
@@ -37,8 +48,8 @@
 //!    too, and is kept: a stray pin keeps blocks, and a released one could
 //!    lose them. Otherwise nothing takes the pin away in this version
 //!    (deleting a clone is later; it should release every `clone:<name>`
-//!    pin on the source, not only the one on the snapshot it records:
-//!    S5 of #210's review).
+//!    pin on the source, not only the one on the snapshot it records,
+//!    and delete each pin's row: S5 of #210's review).
 //! 4. Where there is no volume under the name, it is made with
 //!    [`Engine::clone_volume_new`], whose
 //!    superblock and clone base are conditional writes: its first commit
@@ -69,7 +80,9 @@ use skynbd_refs::{RefOp, RefStore, RefValue, TxnOutcome};
 use skynbd_store::ObjectStore;
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_upload::look::{look, Seen};
-use skyzfs_upload::publish::{manifest_key, snap_ref, snap_row_key, SnapRow};
+use skyzfs_upload::publish::{
+    encode_pin_row, manifest_key, pin_row_key, snap_ref, snap_row_key, SnapRow,
+};
 
 use crate::remote::Remote;
 use crate::upload::{engine_config, unserved, Placed};
@@ -256,7 +269,7 @@ where
         found(&store, remote.id, &named, &head, size, source.id, commit)
             .await
             .map_err(NotFound::said)?;
-        pin(&refs, source, &row, &remote.name, &of).await?;
+        pin(&refs, source, &row, (&remote.name, false), &of).await?;
         return Ok(cloned(Placed::Found, head.commit));
     }
     // With no head, what a clone cut off before its head leaves under the
@@ -266,7 +279,7 @@ where
     // guard against one written after this look; the refusals past the
     // pin below release it.
     vacant(&store, remote.id, &named, &superblock, source.id, commit).await?;
-    pin(&refs, source, &row, &remote.name, &of).await?;
+    pin(&refs, source, &row, (&remote.name, true), &of).await?;
     let made = Engine::clone_volume_new(
         store.clone(),
         refs.clone(),
@@ -376,10 +389,15 @@ async fn unpin_refused<R: RefStore>(
     of: &str,
     why: String,
 ) -> String {
-    let ops = vec![RefOp::Unpin {
-        name: snap_ref(&source.snapshot),
-        holder: pin_holder(name),
-    }];
+    let ops = vec![
+        RefOp::Unpin {
+            name: snap_ref(&source.snapshot),
+            holder: pin_holder(name),
+        },
+        RefOp::MetaDelete {
+            key: pin_row_key(&source.snapshot, &pin_holder(name)),
+        },
+    ];
     match refs.transact(source.id, ops).await {
         Ok(TxnOutcome::Committed) => why,
         Ok(TxnOutcome::Conflict { .. }) => format!(
@@ -423,12 +441,22 @@ async fn checked_manifest<S: ObjectStore>(
 }
 
 /// Pin `source`'s snapshot for the clone `name`, in one transaction with
-/// a compare of its row against `row` ([module docs](self), step 3).
+/// a compare of its row against `row` and the pin's own row, which
+/// records the commit pinned ([module docs](self), step 3). Then the
+/// snapshot's ref is read again: where it no longer names the commit (a
+/// retire, or a publish again, landed after the retire looked for pins)
+/// the clone is refused, and the pin let go where `made` says that the
+/// clone is to be made by this call (D1 of #210's review, the lead's
+/// ruling). Where the volume was found as a clone of this snapshot
+/// (`made` false) the pin may be that clone's, from the run that made
+/// it, and is kept, as is the pin where the ref could not be read again
+/// (the conservative reading: a stray pin keeps blocks, a released one
+/// could lose them).
 async fn pin<R: RefStore>(
     refs: &R,
     source: &Source,
     row: &SnapRow,
-    name: &str,
+    (name, made): (&str, bool),
     of: &str,
 ) -> Result<(), String> {
     let bytes = row.encode();
@@ -442,14 +470,39 @@ async fn pin<R: RefStore>(
             name: snap_ref(&source.snapshot),
             holder: pin_holder(name),
         },
+        RefOp::MetaPut {
+            key: pin_row_key(&source.snapshot, &pin_holder(name)),
+            value: encode_pin_row(&row.commit),
+        },
     ];
     match refs.transact(source.id, ops).await {
-        Ok(TxnOutcome::Committed) => Ok(()),
-        Ok(TxnOutcome::Conflict { .. }) => Err(format!(
-            "{of} was withdrawn or published again while it was being cloned: nothing was \
-             pinned or made"
-        )),
-        Err(e) => Err(format!("pinning {of}: {e}")),
+        Ok(TxnOutcome::Committed) => {}
+        Ok(TxnOutcome::Conflict { .. }) => {
+            return Err(format!(
+                "{of} was withdrawn or published again while it was being cloned: nothing was \
+                 pinned or made"
+            ))
+        }
+        Err(e) => return Err(format!("pinning {of}: {e}")),
+    }
+    let moved = match refs.get(source.id, &snap_ref(&source.snapshot)).await {
+        Err(e) => {
+            return Err(format!(
+                "reading {of} again after its pin: {e}. Nothing was made; the pin {} is kept",
+                pin_holder(name)
+            ))
+        }
+        Ok(Some(value)) if value.commit == row.commit => return Ok(()),
+        Ok(Some(_)) => format!("{of} was published again at another commit as it was pinned"),
+        Ok(None) => format!("{of} was retired as it was pinned"),
+    };
+    if made {
+        Err(unpin_refused(refs, source, name, of, format!("{moved}: nothing was made")).await)
+    } else {
+        Err(format!(
+            "{moved}. The pin {} is kept: the clone found under the name may hold it",
+            pin_holder(name)
+        ))
     }
 }
 

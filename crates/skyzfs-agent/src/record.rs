@@ -106,7 +106,11 @@ pub const ABANDONED_MAX: usize = 256;
 pub const KEEP_MAX: usize = 1000;
 
 /// The most names published that are being retired at once, or that
-/// retention stopped for a person ([`Retire`]).
+/// retention stopped for a person ([`Retire`]). A name whose retire is
+/// refused `pinned` (a clone holds its snapshot, D1 of #210's review)
+/// stays marked and asked again each round, and takes one of these
+/// places until the clone lets its pin go: 64 snapshots held by clones
+/// stop further retires, and the names past `--keep` wait, kept.
 pub const RETIRING_MAX: usize = 64;
 
 /// The room the record keeps for names published above the newest

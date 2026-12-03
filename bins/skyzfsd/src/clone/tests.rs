@@ -1,5 +1,6 @@
 //! The clone in object storage, on a store in memory.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use skynbd_engine::{keys, Engine};
@@ -8,7 +9,9 @@ use skynbd_refs::{LeaseOutcome, ObjectRefStore, RefOp, RefStore};
 use skynbd_store::{MemoryStore, ObjectStore};
 use skynbd_types::{SnapId, VolumeId};
 use skyzfs_local::inplace::CommittedCut;
-use skyzfs_upload::publish::{manifest_key, snap_ref, snap_row_key, SnapRow};
+use skyzfs_upload::publish::{
+    encode_pin_row, manifest_key, pin_row_key, snap_ref, snap_row_key, SnapRow,
+};
 
 use super::*;
 use crate::remote::Remote;
@@ -163,6 +166,15 @@ impl World {
         block_on(self.refs().pins(source_remote().id, &snap_ref(snapshot))).expect("the pins")
     }
 
+    /// The row of the pin of the clone `name` on `snap/<snapshot>`.
+    fn pin_row(&self, snapshot: &str, name: &str) -> Option<Vec<u8>> {
+        block_on(self.refs().meta_get(
+            source_remote().id,
+            &pin_row_key(snapshot, &pin_holder(name)),
+        ))
+        .expect("the pin's row")
+    }
+
     fn head(&self, vol: VolumeId) -> Option<skynbd_types::CommitHash> {
         block_on(self.refs().get(vol, "head"))
             .expect("read")
@@ -204,6 +216,11 @@ fn a_clone_of_a_published_snapshot_pins_it_and_is_found_again() {
     assert_eq!(cloned.manifest, MANIFEST);
     assert_eq!(world.head(vol), Some(cloned.base));
     assert_eq!(world.pins("t"), [pin_holder("pg-clone")]);
+    assert_eq!(
+        world.pin_row("t", "pg-clone"),
+        Some(encode_pin_row(&world.commit)),
+        "the pin records the snapshot's commit"
+    );
     let first = block_on(world.store.get(&keys::commit(vol, &cloned.base), None)).expect("read");
     let first = Commit::decode(&first).expect("decoded");
     assert_eq!(first.kind, CommitKind::Import);
@@ -307,7 +324,7 @@ fn a_snapshot_published_again_since_it_was_read_is_not_pinned() {
         world.refs().as_ref(),
         &source("t"),
         &stale,
-        "pg-clone",
+        ("pg-clone", true),
         "the snapshot",
     ))
     .expect_err("refused");
@@ -317,7 +334,7 @@ fn a_snapshot_published_again_since_it_was_read_is_not_pinned() {
         world.refs().as_ref(),
         &source("t"),
         &row,
-        "pg-clone",
+        ("pg-clone", true),
         "the snapshot",
     ))
     .expect("pinned");
@@ -579,6 +596,11 @@ fn a_clone_refused_past_its_pin_releases_it() {
     assert!(!refused.contains("could not be released"), "{refused}");
     assert_eq!(world.objects(vol), before);
     assert!(world.pins("t").is_empty(), "{:?}", world.pins("t"));
+    assert_eq!(
+        world.pin_row("t", "raced"),
+        None,
+        "the pin's row goes with it"
+    );
 }
 
 /// Refs that answer that the volume `vol` has no head and no lease the
@@ -905,4 +927,263 @@ fn every_kill_step_in_object_storage_is_reached_once_as_it_lands() {
         };
         assert_eq!(*seen.lock().expect("the list"), expected, "{name} again");
     }
+}
+
+/// Refs that, right after a transaction that pins lands, make `then` on
+/// the source's refs (a retire, or a publish again, landing between the
+/// pin and the clone's read of the snapshot's ref), or fail that read
+/// where `fail` is set.
+struct AfterPin {
+    inner: Arc<ObjectRefStore<Mem>>,
+    then: std::sync::Mutex<Option<Vec<RefOp>>>,
+    fail: bool,
+    pinned: std::sync::atomic::AtomicBool,
+}
+
+impl AfterPin {
+    fn new(world: &World, then: Option<Vec<RefOp>>, fail: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: world.refs(),
+            then: std::sync::Mutex::new(then),
+            fail,
+            pinned: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl RefStore for AfterPin {
+    async fn get(
+        &self,
+        vol: VolumeId,
+        name: &str,
+    ) -> skynbd_refs::Result<Option<skynbd_refs::RefValue>> {
+        if self.fail && name.starts_with("snap/") && self.pinned.load(Ordering::Relaxed) {
+            return Err(skynbd_refs::RefError::Backend("the read failed".into()));
+        }
+        self.inner.get(vol, name).await
+    }
+    async fn compare_and_swap(
+        &self,
+        vol: VolumeId,
+        name: &str,
+        expected: Option<skynbd_refs::RefValue>,
+        new_commit: Option<skynbd_types::CommitHash>,
+    ) -> skynbd_refs::Result<skynbd_refs::CasOutcome> {
+        self.inner
+            .compare_and_swap(vol, name, expected, new_commit)
+            .await
+    }
+    async fn list(
+        &self,
+        vol: VolumeId,
+    ) -> skynbd_refs::Result<Vec<(String, skynbd_refs::RefValue)>> {
+        self.inner.list(vol).await
+    }
+    fn watch(&self) -> tokio::sync::broadcast::Receiver<skynbd_refs::RefEvent> {
+        self.inner.watch()
+    }
+    async fn transact(&self, vol: VolumeId, ops: Vec<RefOp>) -> skynbd_refs::Result<TxnOutcome> {
+        let pins = ops.iter().any(|op| matches!(op, RefOp::Pin { .. }));
+        let outcome = self.inner.transact(vol, ops).await?;
+        if pins && outcome == TxnOutcome::Committed {
+            self.pinned.store(true, Ordering::Relaxed);
+            let then = self.then.lock().expect("then").take();
+            if let Some(then) = then {
+                let landed = self.inner.transact(vol, then).await?;
+                assert_eq!(landed, TxnOutcome::Committed, "the move lands");
+            }
+        }
+        Ok(outcome)
+    }
+    async fn transact_as(
+        &self,
+        vol: VolumeId,
+        ops: Vec<RefOp>,
+        holder: &str,
+        epoch: u64,
+    ) -> skynbd_refs::Result<TxnOutcome> {
+        self.inner.transact_as(vol, ops, holder, epoch).await
+    }
+    async fn pins(&self, vol: VolumeId, name: &str) -> skynbd_refs::Result<Vec<String>> {
+        self.inner.pins(vol, name).await
+    }
+    async fn meta_get(&self, vol: VolumeId, key: &str) -> skynbd_refs::Result<Option<Vec<u8>>> {
+        self.inner.meta_get(vol, key).await
+    }
+    async fn meta_list(
+        &self,
+        vol: VolumeId,
+        prefix: &str,
+    ) -> skynbd_refs::Result<Vec<(String, Vec<u8>)>> {
+        self.inner.meta_list(vol, prefix).await
+    }
+    async fn lease_acquire(
+        &self,
+        vol: VolumeId,
+        holder: &str,
+        ttl_ms: u64,
+    ) -> skynbd_refs::Result<LeaseOutcome> {
+        self.inner.lease_acquire(vol, holder, ttl_ms).await
+    }
+    async fn lease_renew(
+        &self,
+        vol: VolumeId,
+        holder: &str,
+        epoch: u64,
+        ttl_ms: u64,
+    ) -> skynbd_refs::Result<skynbd_refs::RenewOutcome> {
+        self.inner.lease_renew(vol, holder, epoch, ttl_ms).await
+    }
+    async fn lease_release(&self, vol: VolumeId, holder: &str) -> skynbd_refs::Result<()> {
+        self.inner.lease_release(vol, holder).await
+    }
+    async fn lease_get(&self, vol: VolumeId) -> skynbd_refs::Result<Option<skynbd_refs::Lease>> {
+        self.inner.lease_get(vol).await
+    }
+}
+
+/// `snap/t` retired (its ref and row deleted), or published again at
+/// another commit, as the world's refs have it now.
+fn moves(world: &World) -> [(&'static str, Vec<RefOp>); 2] {
+    let now = block_on(world.refs().get(source_remote().id, &snap_ref("t")))
+        .expect("read")
+        .expect("snap/t");
+    [
+        (
+            "retired as it was pinned",
+            vec![
+                RefOp::CasRef {
+                    name: snap_ref("t"),
+                    expected: Some(now),
+                    new_commit: None,
+                },
+                RefOp::MetaDelete {
+                    key: snap_row_key("t"),
+                },
+            ],
+        ),
+        (
+            "published again at another commit",
+            vec![RefOp::CasRef {
+                name: snap_ref("t"),
+                expected: Some(now),
+                new_commit: Some([0x5a; 32]),
+            }],
+        ),
+    ]
+}
+
+/// A retire, or a publish again, that lands between the clone's pin and
+/// its read of the snapshot's ref after it (the window a retire's look
+/// for pins leaves, D1 of #210's review): the clone is refused by name,
+/// nothing is made, and the pin and its row are let go. Mutants: no read
+/// after the pin; the read's commit not compared; the pin kept.
+#[test]
+fn a_snapshot_moved_as_it_is_pinned_is_not_cloned_and_the_pin_goes() {
+    for index in 0..2 {
+        let world = World::new();
+        let (says, then) = moves(&world)[index].clone();
+        let remote = clone_remote("pg-clone");
+        let refused = block_on(place(
+            world.store.clone(),
+            AfterPin::new(&world, Some(then), false),
+            &remote,
+            &source("t"),
+        ))
+        .expect_err(says);
+        assert!(refused.contains(says), "{says}: {refused}");
+        assert!(refused.contains("nothing was made"), "{says}: {refused}");
+        assert!(world.objects(remote.id).is_empty(), "{says}");
+        assert!(world.pins("t").is_empty(), "{says}: {:?}", world.pins("t"));
+        assert_eq!(world.pin_row("t", "pg-clone"), None, "{says}");
+    }
+}
+
+/// The same where the clone was found under the name (made by an earlier
+/// run, which pinned it): refused, and the pin, which may be that
+/// clone's, is kept. And where the read after the pin fails: refused,
+/// nothing made, the pin kept. Mutants: the found clone's pin let go; a
+/// failed read taken as the ref unmoved, or the pin let go on it.
+#[test]
+fn a_found_clone_or_a_failed_read_keeps_the_pin() {
+    for index in 0..2 {
+        let world = World::new();
+        let made = world.clone("pg-clone", "t").expect("made");
+        let (says, then) = moves(&world)[index].clone();
+        let remote = clone_remote("pg-clone");
+        let refused = block_on(place(
+            world.store.clone(),
+            AfterPin::new(&world, Some(then), false),
+            &remote,
+            &source("t"),
+        ))
+        .expect_err(says);
+        assert!(refused.contains(says), "{says}: {refused}");
+        assert!(refused.contains("is kept"), "{says}: {refused}");
+        assert_eq!(world.head(remote.id), Some(made.base), "{says}");
+        assert_eq!(world.pins("t"), [pin_holder("pg-clone")], "{says}");
+        assert_eq!(
+            world.pin_row("t", "pg-clone"),
+            Some(encode_pin_row(&world.commit)),
+            "{says}"
+        );
+    }
+    let world = World::new();
+    let remote = clone_remote("pg-clone");
+    let refused = block_on(place(
+        world.store.clone(),
+        AfterPin::new(&world, None, true),
+        &remote,
+        &source("t"),
+    ))
+    .expect_err("a failed read");
+    assert!(refused.contains("again after its pin"), "{refused}");
+    assert!(refused.contains("is kept"), "{refused}");
+    assert!(world.objects(remote.id).is_empty());
+    assert_eq!(world.pins("t"), [pin_holder("pg-clone")]);
+}
+
+/// A clone's pin holds the snapshot against a retire of its commit, and
+/// not against a retire of the name published again since (D1 of #210's
+/// review, through the uploader's own retire). Mutant: the pin's row not
+/// written, or written with another commit.
+#[test]
+fn a_clones_pin_holds_its_commit_against_a_retire() {
+    use skyzfs_upload::remote::{Remote as _, Retired};
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("cloned");
+    let mut remote = skyzfs_upload::EngineRemote::new(
+        world.store.clone(),
+        world.refs(),
+        source_remote().id,
+        engine_config(0),
+    );
+    assert_eq!(
+        block_on(remote.retire("t", world.commit)),
+        Ok(Retired::Pinned(vec![pin_holder("pg-clone")]))
+    );
+    let again = world.write_source(10, 0x74);
+    block_on(async {
+        let now = world
+            .refs()
+            .get(source_remote().id, &snap_ref("t"))
+            .await
+            .expect("read")
+            .expect("snap/t");
+        let outcome = world
+            .refs()
+            .transact(
+                source_remote().id,
+                vec![RefOp::CasRef {
+                    name: snap_ref("t"),
+                    expected: Some(now),
+                    new_commit: Some(again),
+                }],
+            )
+            .await
+            .expect("published again");
+        assert_eq!(outcome, TxnOutcome::Committed);
+    });
+    assert_eq!(block_on(remote.retire("t", again)), Ok(Retired::Retired));
 }

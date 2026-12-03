@@ -200,6 +200,7 @@ fn the_lines_are_version_4s_words() {
             "no-answer",
             "store",
             "other",
+            "pinned",
             "range",
             "disk",
             "unrecognized"
@@ -441,6 +442,23 @@ fn each_line_of_version_3_reads_the_same_in_version_4() {
     for (line, reply) in replies {
         assert_eq!(Reply::parse(&line), Ok(reply), "{line}");
     }
+}
+
+/// `refused pinned` (a code added in version 4, D1 of #210's review)
+/// reads as its own code, and a reader that does not know it reads it as
+/// an unknown refusal with its word kept, which no reader takes for a
+/// retire made. Mutant: the word another code's, or left out of the
+/// table.
+#[test]
+fn a_retire_refused_pinned_reads_as_its_own_code() {
+    let line = "refused pinned snap/T is pinned for it by clone:a";
+    let text = "snap/T is pinned for it by clone:a";
+    assert_eq!(
+        Reply::parse(line),
+        Ok(Reply::Refused(Code::Pinned, text.into()))
+    );
+    assert_eq!(Reply::Refused(Code::Pinned, text.into()).line(), line);
+    assert_eq!(Code::Pinned.word(), "pinned");
 }
 
 /// What a reader of version 4 tolerates in an answer (the lead's ruling

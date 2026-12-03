@@ -522,7 +522,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         let result = self.remote.retire(name, commit).await;
         match &result {
             Ok(retired) => {
-                self.publishing.count_retire(*retired);
+                self.publishing.count_retire(retired);
                 if matches!(
                     retired,
                     crate::remote::Retired::Retired | crate::remote::Retired::Gone

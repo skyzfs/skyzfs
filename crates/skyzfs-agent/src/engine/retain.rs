@@ -391,6 +391,10 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
                 self.say_other(name, Some(&text));
                 Ok(())
             }
+            // A refusal of the name's own (`asked`, `pinned`: a clone
+            // holds the snapshot) is told and the name kept, marked, to be
+            // asked again next round; not a failed round (D1 of #210's
+            // review, the lead's ruling).
             Ok(Reply::Refused(code, text)) => {
                 match code {
                     Code::NoAnswer => self.retention.silent = true,
