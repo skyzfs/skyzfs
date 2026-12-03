@@ -34,6 +34,17 @@ pub(crate) struct Fake {
     pub(crate) ran: Vec<Ran>,
     /// The words of each command run as the step's ([`Host::run_step`]).
     pub(crate) steps: Vec<String>,
+    /// By the command's words, a command that does not end: run, it
+    /// takes its whole limit and ends in `TimedOut`; run with a `stop`
+    /// ([`Host::run_step_until`]), the stop is asked this many times
+    /// before it does, and the command is given up at the first `true`.
+    pub(crate) hangs: BTreeMap<String, usize>,
+    /// Files that change while a command hangs: at the stop's ask of that
+    /// number (from 0), the file at the path holds the bytes from then on.
+    pub(crate) later: Vec<(usize, PathBuf, Vec<u8>)>,
+    /// How each hanging command ended: given up at the stop's ask of
+    /// that number, or `None` where it took its whole limit.
+    pub(crate) given_up: Vec<(String, Option<usize>)>,
 }
 
 impl Fake {
@@ -82,6 +93,10 @@ impl Host for Fake {
             stdin: stdin.to_vec(),
             limit,
         });
+        if self.hangs.contains_key(&words) {
+            self.given_up.push((words, None));
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let Some(given) = self.commands.get_mut(&words) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -107,6 +122,49 @@ impl Host for Fake {
         words.extend(args);
         self.steps.push(words.join(" "));
         self.run(program, args, stdin, limit)
+    }
+
+    fn run_step_until(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        limit: Duration,
+        stop: &mut dyn FnMut(&mut Self) -> bool,
+    ) -> io::Result<Option<Output>> {
+        let words = std::iter::once(program)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let Some(&asks) = self.hangs.get(&words) else {
+            // A command that ends: it ends before the stop's first ask
+            // can give it up. `System` asks within a millisecond of the
+            // spawn, so these tests cannot show a reopen that starts on
+            // a pool reading SUSPENDED already; the host's own tests
+            // pin the asks (S2 of #204's review).
+            return self.run_step(program, args, stdin, limit).map(Some);
+        };
+        self.steps.push(words.clone());
+        self.ran.push(Ran {
+            words: words.clone(),
+            stdin: stdin.to_vec(),
+            limit,
+        });
+        for ask in 0..asks {
+            let now: Vec<(PathBuf, Vec<u8>)> = self
+                .later
+                .iter()
+                .filter(|(at, _, _)| *at == ask)
+                .map(|(_, path, bytes)| (path.clone(), bytes.clone()))
+                .collect();
+            self.files.extend(now);
+            if stop(self) {
+                self.given_up.push((words, Some(ask)));
+                return Ok(None);
+            }
+        }
+        self.given_up.push((words, None));
+        Err(io::ErrorKind::TimedOut.into())
     }
 
     fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {

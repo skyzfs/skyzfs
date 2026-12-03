@@ -97,6 +97,64 @@ fn a_reopen_then_a_look_until_the_pool_suspends() {
     assert_eq!(step.word(), "reopened");
 }
 
+/// A reopen that hangs on the suspending pool does not hold the report
+/// back (the lead's follow-up to M2.7c: 24.04's fz runs 47034231947 and
+/// 47039181440, where the lost line came 10.6 s after the note). The
+/// adapter on a host whose `zpool reopen` does not end: the pool reads
+/// SUSPENDED at the host's third look, and the step is reported then,
+/// with no look of its own after it and the reopen not waited for.
+/// Mutants: the reopen run to its limit (`run_step`), which reads the
+/// pool ONLINE after it and looks for [`LOOK_MAX`]; the host's stop not
+/// asked.
+#[test]
+fn a_hung_reopen_does_not_hold_the_report_back() {
+    use crate::host::fake::Fake;
+    use crate::zfs::cli::{Limits, ZfsCli};
+    use std::path::PathBuf;
+    const STATE: &str = "/proc/spl/kstat/zfs/tank/state";
+    const REOPEN: &str = "zpool reopen tank";
+
+    let world = World::new(Mode::Idle);
+    let mut fake = Fake::default();
+    fake.files
+        .insert(PathBuf::from(STATE), b"ONLINE\n".to_vec());
+    fake.hangs.insert(REOPEN.into(), 100);
+    fake.later
+        .push((2, PathBuf::from(STATE), b"SUSPENDED\n".to_vec()));
+    let mut a = Agent::new(
+        ZfsCli::new(fake, Limits::default()),
+        FakeDaemon(world.clone()),
+        MemKeep::default(),
+        FakeClock(world.clone()),
+        VOLUME,
+        POOL,
+    )
+    .expect("the agent");
+    let step = a.lose().expect("the step");
+    let Step::Reopened {
+        error,
+        state,
+        unread,
+        looked_ms,
+    } = &step
+    else {
+        panic!("{step:?}");
+    };
+    assert_eq!(
+        error.as_deref(),
+        Some("zpool reopen tank: not waited for: the pool reads SUSPENDED")
+    );
+    assert_eq!(unread, &None);
+    assert_eq!(state.as_ref().map(|s| s.0.as_str()), Some("SUSPENDED"));
+    assert_eq!(*looked_ms, 0, "reported at the first look after it");
+    assert!(step.suspended());
+    assert_eq!(
+        a.zfs.host().given_up,
+        [(REOPEN.to_string(), Some(2))],
+        "given up at the host's third look"
+    );
+}
+
 /// A pool that does not suspend is looked at for [`LOOK_MAX`] and no
 /// longer, and reads as it was. Mutants: no bound on the look; a bound
 /// of one look.

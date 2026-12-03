@@ -470,6 +470,70 @@ fn the_reopen_is_zpool_reopen_within_its_limit() {
     assert_eq!(e, ZfsError::Other(format!("{REOPEN}: ended by a signal: ")));
 }
 
+/// A reopen that hangs is not waited for once the pool reads
+/// SUSPENDED: the state is looked at while it runs, and the reopen
+/// ends with an error at the first look that sees SUSPENDED, not at its
+/// limit (24.04's runs 47034231947 and 47039181440: the lost line came
+/// 10.6 s after the note). A pool that never reads SUSPENDED leaves the
+/// reopen to its limit, and so does a state that cannot be read or is
+/// not one word, SUSPENDED among its words or not (S1 of #204's
+/// review). A given-up reopen is `NotRun`: killed, and what it did not
+/// known (F2 of #204's review). Mutants: the reopen run with `run_step`
+/// (waits for its limit); the look's answer ignored; a state that
+/// cannot be read taken as SUSPENDED; the give-up as `Other`.
+#[test]
+fn a_hung_reopen_is_not_waited_for_once_the_pool_reads_suspended() {
+    let mut fake = Fake::default();
+    fake.files
+        .insert(PathBuf::from(STATE), b"ONLINE\n".to_vec());
+    fake.hangs.insert(REOPEN.into(), 5);
+    fake.later
+        .push((2, PathBuf::from(STATE), b"SUSPENDED\n".to_vec()));
+    let mut zfs = cli(fake);
+    let e = zfs.reopen("tank").expect_err("not waited for");
+    assert_eq!(
+        e,
+        ZfsError::NotRun(format!(
+            "{REOPEN}: not waited for: the pool reads SUSPENDED"
+        ))
+    );
+    assert_eq!(zfs.host().given_up, [(REOPEN.to_string(), Some(2))]);
+    assert_eq!(zfs.host().steps, [REOPEN], "run as the step's own");
+
+    // Never SUSPENDED: the reopen runs to its limit, as before.
+    let mut fake = Fake::default();
+    fake.files
+        .insert(PathBuf::from(STATE), b"ONLINE\n".to_vec());
+    fake.hangs.insert(REOPEN.into(), 5);
+    let mut zfs = cli(fake);
+    assert!(matches!(zfs.reopen("tank"), Err(ZfsError::NotRun(_))));
+    assert_eq!(zfs.host().given_up, [(REOPEN.to_string(), None)]);
+
+    // A state that cannot be read is no reason to give up either: no
+    // file, a read that fails, or a state of more than one word.
+    let mut fake = Fake::default();
+    fake.hangs.insert(REOPEN.into(), 5);
+    let mut zfs = cli(fake);
+    assert!(matches!(zfs.reopen("tank"), Err(ZfsError::NotRun(_))));
+    assert_eq!(zfs.host().given_up, [(REOPEN.to_string(), None)]);
+    let mut fake = Fake::default();
+    fake.files
+        .insert(PathBuf::from(STATE), b"SUSPENDED\n".to_vec());
+    fake.read_errors
+        .insert(PathBuf::from(STATE), std::io::ErrorKind::PermissionDenied);
+    fake.hangs.insert(REOPEN.into(), 5);
+    let mut zfs = cli(fake);
+    assert!(matches!(zfs.reopen("tank"), Err(ZfsError::NotRun(_))));
+    assert_eq!(zfs.host().given_up, [(REOPEN.to_string(), None)]);
+    let mut fake = Fake::default();
+    fake.files
+        .insert(PathBuf::from(STATE), b"SUSPENDED SUSPENDED\n".to_vec());
+    fake.hangs.insert(REOPEN.into(), 5);
+    let mut zfs = cli(fake);
+    assert!(matches!(zfs.reopen("tank"), Err(ZfsError::NotRun(_))));
+    assert_eq!(zfs.host().given_up, [(REOPEN.to_string(), None)]);
+}
+
 const STATE: &str = "/proc/spl/kstat/zfs/tank/state";
 
 /// The pool's state is the kstat file's one word, read with no
@@ -3082,6 +3146,18 @@ impl Host for Slow {
             }
             _ => self.fake.run(program, args, stdin, limit),
         }
+    }
+
+    fn run_step_until(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        limit: Duration,
+        _stop: &mut dyn FnMut(&mut Self) -> bool,
+    ) -> std::io::Result<Option<crate::host::Output>> {
+        // No test of this host gives a step up: it runs to its end.
+        self.run_step(program, args, stdin, limit).map(Some)
     }
 
     fn read(&mut self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {

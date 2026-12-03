@@ -72,9 +72,12 @@
 //! gives [`ZfsError::NotRun`], as does one the host does not start: it
 //! is not ZFS's answer, and what the command did is not known.
 //!
-//! [`Zfs::reopen`] runs `zpool reopen POOL` within [`Limits::reopen`];
-//! a status other than 0 is [`ZfsError::Other`] with its message, and no
-//! `zpool list` is asked after it. [`Zfs::pool_state`] reads
+//! [`Zfs::reopen`] runs `zpool reopen POOL` within [`Limits::reopen`],
+//! and gives it up, not waited for, as soon as the pool's state reads
+//! SUSPENDED ([`Host::run_step_until`]; the lead's follow-up to M2.7c),
+//! with [`ZfsError::Other`] that says so; a status other than 0 is
+//! [`ZfsError::Other`] with its message, and no `zpool list` is asked
+//! after it. [`Zfs::pool_state`] reads
 //! [`POOL_STATE_DIR`]`/POOL/state`, a file of one word; no such file is
 //! no such pool imported. A pool's name that cannot be one directory's
 //! name there (empty, `.`, `..`, or with a `/` or a NUL) is an error,
@@ -350,7 +353,7 @@
 //!   The design's scale is tens to hundreds of datasets.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -1678,13 +1681,30 @@ impl<H: Host> Zfs for ZfsCli<H> {
 
     fn reopen(&mut self, pool: &str) -> Result<(), ZfsError> {
         let args = ["reopen", pool];
+        let path = state_path(pool)?;
         // As the step's own: commands of retention or a publish held in
         // the kernel do not keep it from running (the lead's ruling on M2
-        // of #179's review; [`Host::run_step`]).
+        // of #179's review; [`Host::run_step`]). Given up as soon as the
+        // pool reads SUSPENDED, which is what the reopen is for: on a
+        // suspended pool it may not end before its limit (the lead's
+        // follow-up to M2.7c), and [`STOP_GRACE`] more: a reopen that
+        // ends meanwhile is answered as it ended (the lead's decision on
+        // F1 of #204's review). A state that cannot be read, or that is
+        // not one word, gives nothing up.
+        let mut suspended =
+            |host: &mut H| matches!(read_state(host, &path), Ok(Some(state)) if state.suspended());
         let output = self
             .host
-            .run_step("zpool", &args, &[], self.limits.reopen)
+            .run_step_until("zpool", &args, &[], self.limits.reopen, &mut suspended)
             .map_err(|e| ZfsError::NotRun(format!("{}: {e}", command("zpool", &args))))?;
+        let Some(output) = output else {
+            // Killed and not waited for, so what it did is not known:
+            // `NotRun`, as at its limit (F2 of #204's review).
+            return Err(ZfsError::NotRun(format!(
+                "{}: not waited for: the pool reads SUSPENDED",
+                command("zpool", &args)
+            )));
+        };
         if output.code == Some(0) {
             return Ok(());
         }
@@ -1700,27 +1720,37 @@ impl<H: Host> Zfs for ZfsCli<H> {
     }
 
     fn pool_state(&mut self, pool: &str) -> Result<Option<PoolState>, ZfsError> {
-        if pool.is_empty() || pool == "." || pool == ".." || pool.contains(['/', '\0']) {
-            return Err(ZfsError::Other(format!(
-                "`{pool}` cannot be a pool's directory under {POOL_STATE_DIR}"
-            )));
-        }
-        let path = Path::new(POOL_STATE_DIR).join(pool).join("state");
-        let bytes = match self.host.read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(ZfsError::Other(format!("{}: {e}", path.display()))),
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let word = text.trim();
-        if word.is_empty() || word.contains(char::is_whitespace) {
-            return Err(ZfsError::Other(format!(
-                "{}: `{word}` is not one word",
-                path.display()
-            )));
-        }
-        Ok(Some(PoolState(word.to_string())))
+        let path = state_path(pool)?;
+        read_state(&mut self.host, &path)
     }
+}
+
+/// The file of `pool`'s state as the kernel keeps it.
+fn state_path(pool: &str) -> Result<PathBuf, ZfsError> {
+    if pool.is_empty() || pool == "." || pool == ".." || pool.contains(['/', '\0']) {
+        return Err(ZfsError::Other(format!(
+            "`{pool}` cannot be a pool's directory under {POOL_STATE_DIR}"
+        )));
+    }
+    Ok(Path::new(POOL_STATE_DIR).join(pool).join("state"))
+}
+
+/// The pool's state in the file at `path` ([`Zfs::pool_state`]).
+fn read_state<H: Host>(host: &mut H, path: &Path) -> Result<Option<PoolState>, ZfsError> {
+    let bytes = match host.read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ZfsError::Other(format!("{}: {e}", path.display()))),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let word = text.trim();
+    if word.is_empty() || word.contains(char::is_whitespace) {
+        return Err(ZfsError::Other(format!(
+            "{}: `{word}` is not one word",
+            path.display()
+        )));
+    }
+    Ok(Some(PoolState(word.to_string())))
 }
 
 /// `program args...`, as a person would type it.

@@ -355,7 +355,9 @@ pub enum ZfsError {
     /// The command did not run to its end, so what it did is not known:
     /// the host did not start it (it could not, or
     /// [`crate::host::STUCK_MAX`] commands left running past their
-    /// limits held it back), or it was killed at its limit. The command's
+    /// limits held it back), or it was killed at its limit, or given up
+    /// before it as [`Zfs::reopen`] gives up a reopen on a pool that
+    /// reads SUSPENDED. The command's
     /// words and why. Not ZFS's answer: retention tries such a destroy
     /// again and does not take it for a failed one (the lead's ruling on
     /// decision 4 of #179's review).
@@ -469,6 +471,18 @@ pub trait Zfs {
     /// further either, and no `zpool list` is asked after it, as the
     /// other commands' errors are: a command on a suspended pool may
     /// not return.
+    ///
+    /// It is given up once the pool reads SUSPENDED: the state is asked
+    /// about every [`crate::host::STOP_EVERY`], and a reopen still
+    /// running [`crate::host::STOP_GRACE`] after a look that saw
+    /// SUSPENDED is killed and not waited for, as one past its limit is,
+    /// with [`ZfsError::NotRun`] (the lead's follow-up to M2.7c: on
+    /// Ubuntu 24.04 the reopen hung on the pool it had suspended in 2 of
+    /// 4 runs, and the report waited for its limit). A reopen that ends
+    /// within the grace is answered as it ended: on 24.04 one that ended
+    /// by itself returned 0 about 55 ms after the pool suspended (F1 of
+    /// #204's review). A pool name that cannot be a kstat directory
+    /// ([`Zfs::pool_state`]) is refused before anything runs.
     ///
     /// It is asked without `-n`, so a scrub under way starts again (from
     /// reading OpenZFS's `zpool reopen`, not run; the review of #173).

@@ -224,11 +224,16 @@
 //!   counts as held too): the volume is lost for this boot, and so is a
 //!   pool on it. A pool that only writes never suspends by itself, so
 //!   the round makes the agent's pool read ([`Agent::lose`]): `zpool
-//!   reopen` within 10 s, then a look at the pool's state every 250 ms
-//!   for at most 10 s, until it reads SUSPENDED. **The look, not the
-//!   reopen's status, is the signal**: the reopen returns with status 0
-//!   before the pool suspends, and is refused where zed suspended it
-//!   first; its error is on standard error and changes nothing. No
+//!   reopen` within 10 s, given up once the pool reads SUSPENDED (and
+//!   250 ms more, for a reopen about to return), then a look at the
+//!   pool's state every 250 ms for at most 10 s, until it reads
+//!   SUSPENDED. **The look, not the reopen's status, is the signal**:
+//!   the reopen returns with status 0 about when the pool suspends (on
+//!   Ubuntu 24.04 up to about 55 ms after), may hang on the suspended
+//!   pool, and is refused where zed suspended it first; its error is on
+//!   standard error and changes nothing. So `reopen=failed` covers a
+//!   reopen refused, one past its limit, and one given up on a pool
+//!   that reads SUSPENDED. No
 //!   reopen is made of a pool that is not imported or reads SUSPENDED
 //!   already. The round begins and settles nothing, prints
 //!
