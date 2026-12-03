@@ -284,7 +284,7 @@ pub fn place_within(remote: &Remote, size: u64) -> Result<Placed, String> {
 
 /// `work` on a runtime of its own, ended at `limit`, with no wait for
 /// what it leaves on the runtime ([`Runtime`]).
-fn within<T>(
+pub(crate) fn within<T>(
     limit: Duration,
     work: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
@@ -369,7 +369,7 @@ where
 
 /// No lease row for `vol`, `named` in words: a volume that a daemon has
 /// served is not one a create left.
-async fn unserved<R: RefStore>(
+pub(crate) async fn unserved<R: RefStore>(
     refs: &R,
     vol: skynbd_types::VolumeId,
     named: &str,

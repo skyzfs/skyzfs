@@ -1,0 +1,403 @@
+//! The clone in object storage, on a store in memory.
+
+use std::sync::Arc;
+
+use skynbd_engine::{keys, Engine};
+use skynbd_format::{Commit, CommitKind};
+use skynbd_refs::{LeaseOutcome, ObjectRefStore, RefOp, RefStore};
+use skynbd_store::{MemoryStore, ObjectStore};
+use skynbd_types::{SnapId, VolumeId};
+use skyzfs_local::inplace::CommittedCut;
+use skyzfs_upload::publish::{manifest_key, snap_ref, snap_row_key, SnapRow};
+
+use super::*;
+use crate::remote::Remote;
+use crate::upload::{place as create, runtime, Placed};
+
+const SIZE: u64 = 64 << 20;
+const BLOCK: usize = 4096;
+const MANIFEST: &[u8] = b"skyzfs-manifest 1\nthe members\n";
+
+type Mem = Arc<MemoryStore>;
+
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    runtime()
+        .expect("a runtime")
+        .block_on(future)
+        .expect("the runtime runs")
+}
+
+fn source_remote() -> Remote {
+    Remote::new("http://127.0.0.1:9000", "volumes", "pg-data").expect("a place")
+}
+
+fn clone_remote(name: &str) -> Remote {
+    Remote::new("http://127.0.0.1:9000", "volumes", name).expect("a place")
+}
+
+fn source(snapshot: &str) -> Source {
+    let remote = source_remote();
+    Source {
+        name: remote.name,
+        id: remote.id,
+        snapshot: snapshot.into(),
+    }
+}
+
+/// A bucket in memory with the volume `pg-data`, written and published
+/// as `snap/t`.
+struct World {
+    store: Mem,
+    /// The snapshot's commit.
+    commit: skynbd_types::CommitHash,
+    /// The source's content at the snapshot.
+    at_snapshot: Vec<u8>,
+}
+
+impl World {
+    fn new() -> Self {
+        let store: Mem = Arc::new(MemoryStore::new());
+        let world = Self {
+            store,
+            commit: [0; 32],
+            at_snapshot: Vec::new(),
+        };
+        let source = source_remote();
+        assert_eq!(
+            block_on(create(world.store.clone(), world.refs(), &source, SIZE)),
+            Ok(Placed::Made)
+        );
+        let mut world = world;
+        world.commit = world.write_source(7, 0x71);
+        world.at_snapshot = world.read(source.id);
+        world.publish("t", world.commit, MANIFEST);
+        world
+    }
+
+    fn refs(&self) -> Arc<ObjectRefStore<Mem>> {
+        Arc::new(ObjectRefStore::new(Arc::clone(&self.store)))
+    }
+
+    /// Write two blocks of `byte` to the source, commit them with group
+    /// `group`, and give the commit.
+    fn write_source(&self, group: u64, byte: u8) -> skynbd_types::CommitHash {
+        block_on(async {
+            let mut engine = Engine::open(
+                self.store.clone(),
+                self.refs(),
+                source_remote().id,
+                engine_config(0),
+            )
+            .await
+            .expect("the source");
+            engine.write(0, &[byte; BLOCK]).expect("a write");
+            engine.write(SIZE / 2, &[byte; 2 * BLOCK]).expect("a write");
+            engine.set_group(Some(group));
+            engine.commit(CommitKind::Flush).await.expect("a commit");
+            engine.head_commit_hash()
+        })
+    }
+
+    fn read(&self, vol: VolumeId) -> Vec<u8> {
+        block_on(async {
+            let engine = Engine::open(self.store.clone(), self.refs(), vol, engine_config(0))
+                .await
+                .expect("opened");
+            engine.read(0, SIZE).await.expect("read")
+        })
+    }
+
+    /// Publish `commit` of the source as `snap/<name>`, with `manifest`.
+    fn publish(&self, name: &str, commit: skynbd_types::CommitHash, manifest: &[u8]) {
+        let snap = SnapId(ulid::Ulid::new());
+        let row = SnapRow {
+            cut: CommittedCut {
+                state: [1; 16],
+                number: 3,
+                group: 7,
+            },
+            commit,
+            snap,
+            manifest_len: manifest.len() as u32,
+            manifest_hash: *blake3::hash(manifest).as_bytes(),
+        };
+        block_on(async {
+            let source = source_remote().id;
+            self.store
+                .put(&manifest_key(source, snap), manifest.to_vec().into())
+                .await
+                .expect("the manifest");
+            let outcome = self
+                .refs()
+                .transact(
+                    source,
+                    vec![
+                        RefOp::CasRef {
+                            name: snap_ref(name),
+                            expected: None,
+                            new_commit: Some(commit),
+                        },
+                        RefOp::MetaPut {
+                            key: snap_row_key(name),
+                            value: row.encode(),
+                        },
+                    ],
+                )
+                .await
+                .expect("published");
+            assert!(matches!(outcome, TxnOutcome::Committed));
+        });
+    }
+
+    fn clone(&self, name: &str, snapshot: &str) -> Result<Cloned, String> {
+        block_on(place(
+            self.store.clone(),
+            self.refs(),
+            &clone_remote(name),
+            &source(snapshot),
+        ))
+    }
+
+    fn pins(&self, snapshot: &str) -> Vec<String> {
+        block_on(self.refs().pins(source_remote().id, &snap_ref(snapshot))).expect("the pins")
+    }
+
+    fn head(&self, vol: VolumeId) -> Option<skynbd_types::CommitHash> {
+        block_on(self.refs().get(vol, "head"))
+            .expect("read")
+            .map(|head| head.commit)
+    }
+
+    fn objects(&self, vol: VolumeId) -> Vec<(String, Vec<u8>)> {
+        block_on(async {
+            let mut keys = self
+                .store
+                .list(&keys::volume_prefix(vol))
+                .await
+                .expect("listed");
+            keys.sort();
+            let mut objects = Vec::new();
+            for key in keys {
+                let bytes = self.store.get(&key, None).await.expect("read");
+                objects.push((key, bytes.to_vec()));
+            }
+            objects
+        })
+    }
+}
+
+/// A clone of a published snapshot: its manifest checked and given, the
+/// snapshot pinned for it, and the volume made with its first commit an
+/// import of the snapshot's index, of no group and with no row: the
+/// base of the volume on this node. It reads the snapshot's content, not
+/// the source's head moved since. Made again, it is found as it was.
+#[test]
+fn a_clone_of_a_published_snapshot_pins_it_and_is_found_again() {
+    let world = World::new();
+    world.write_source(8, 0x72);
+    let cloned = world.clone("pg-clone", "t").expect("cloned");
+    let vol = clone_remote("pg-clone").id;
+    assert_eq!(cloned.placed, Placed::Made);
+    assert_eq!(cloned.size, SIZE);
+    assert_eq!(cloned.commit, world.commit);
+    assert_eq!(cloned.manifest, MANIFEST);
+    assert_eq!(world.head(vol), Some(cloned.base));
+    assert_eq!(world.pins("t"), [pin_holder("pg-clone")]);
+    let first = block_on(world.store.get(&keys::commit(vol, &cloned.base), None)).expect("read");
+    let first = Commit::decode(&first).expect("decoded");
+    assert_eq!(first.kind, CommitKind::Import);
+    assert_eq!((first.parent, first.group), (None, None));
+    assert!(
+        world.read(vol) == world.at_snapshot,
+        "the snapshot's content"
+    );
+    assert!(
+        world.read(source_remote().id) != world.at_snapshot,
+        "the source moved on"
+    );
+    let row = block_on(world.refs().meta_get(vol, skyzfs_upload::ROW_KEY)).expect("read");
+    assert_eq!(row, None, "no row");
+
+    let again = world.clone("pg-clone", "t").expect("found");
+    assert_eq!(again.placed, Placed::Found);
+    assert_eq!(again.base, cloned.base);
+    assert_eq!(world.pins("t"), [pin_holder("pg-clone")]);
+}
+
+/// A snapshot that is not published, whose row is not its own, or whose
+/// manifest is not the one its row records, is refused, with nothing
+/// pinned or made; so is a clone named as its source.
+#[test]
+fn a_clone_of_a_snapshot_that_cannot_be_trusted_is_refused_with_nothing_made() {
+    let world = World::new();
+    // A ref with no row.
+    block_on(world.refs().transact(
+        source_remote().id,
+        vec![RefOp::CasRef {
+            name: snap_ref("bare"),
+            expected: None,
+            new_commit: Some(world.commit),
+        }],
+    ))
+    .expect("a bare ref");
+    // A manifest of another length, and one of the length and another
+    // hash.
+    world.publish("short", world.commit, MANIFEST);
+    world.publish("forged", world.commit, MANIFEST);
+    for (name, manifest) in [("short", &MANIFEST[1..]), ("forged", b"x" as &[u8])] {
+        let found = block_on(skyzfs_upload::look::look(
+            world.refs().as_ref(),
+            source_remote().id,
+            name,
+        ))
+        .expect("looked");
+        let Seen::Snap { row, .. } = found else {
+            panic!("{name}: {found:?}");
+        };
+        let mut bytes = manifest.to_vec();
+        if name == "forged" {
+            bytes = MANIFEST.to_vec();
+            bytes[0] ^= 1;
+        }
+        block_on(
+            world
+                .store
+                .put(&manifest_key(source_remote().id, row.snap), bytes.into()),
+        )
+        .expect("put");
+    }
+    for (snapshot, says) in [
+        ("none", "not published"),
+        ("bare", "no row"),
+        ("short", "holds 29 bytes"),
+        ("forged", "hash"),
+    ] {
+        let refused = world.clone("pg-clone", snapshot).expect_err(snapshot);
+        assert!(refused.contains(says), "{snapshot}: {refused}");
+        assert!(world.pins(snapshot).is_empty(), "{snapshot}");
+        assert!(
+            world.objects(clone_remote("pg-clone").id).is_empty(),
+            "{snapshot}: nothing made"
+        );
+    }
+    let refused = world.clone("pg-data", "t").expect_err("its own name");
+    assert!(refused.contains("a name of its own"), "{refused}");
+    assert!(world.pins("t").is_empty());
+}
+
+/// The pin is one transaction with the compare of the snapshot's row: a
+/// snapshot published again since it was read is not pinned, and its
+/// clone is refused.
+#[test]
+fn a_snapshot_published_again_since_it_was_read_is_not_pinned() {
+    let world = World::new();
+    let seen = block_on(skyzfs_upload::look::look(
+        world.refs().as_ref(),
+        source_remote().id,
+        "t",
+    ))
+    .expect("looked");
+    let Seen::Snap { row, .. } = seen else {
+        panic!("{seen:?}");
+    };
+    let mut stale = row;
+    stale.snap = SnapId(ulid::Ulid::new());
+    let refused = block_on(pin(
+        world.refs().as_ref(),
+        &source("t"),
+        &stale,
+        "pg-clone",
+        "the snapshot",
+    ))
+    .expect_err("refused");
+    assert!(refused.contains("published again"), "{refused}");
+    assert!(world.pins("t").is_empty());
+    block_on(pin(
+        world.refs().as_ref(),
+        &source("t"),
+        &row,
+        "pg-clone",
+        "the snapshot",
+    ))
+    .expect("pinned");
+    assert_eq!(world.pins("t"), [pin_holder("pg-clone")]);
+}
+
+/// A clone cut off before its head (its superblock and clone base
+/// written) is made by the same command again; one cut off after its
+/// head is found.
+#[test]
+fn a_clone_cut_off_part_way_is_made_by_the_same_command() {
+    let world = World::new();
+    let vol = clone_remote("pg-clone").id;
+    // Cut off before the head: the objects are there, the head is not
+    // (made under refs of their own, which are dropped).
+    let other_refs = Arc::new(ObjectRefStore::new(Arc::new(MemoryStore::new())));
+    block_on(Engine::clone_volume_new(
+        world.store.clone(),
+        other_refs,
+        vol,
+        SIZE,
+        source_remote().id,
+        world.commit,
+        engine_config(0),
+    ))
+    .expect("the objects");
+    assert_eq!(world.head(vol), None);
+    let cloned = world.clone("pg-clone", "t").expect("made");
+    assert_eq!(cloned.placed, Placed::Made);
+    assert!(world.read(vol) == world.at_snapshot);
+}
+
+/// A name that is another volume's is refused with nothing written: one
+/// that was served, a volume that `create` made, a clone of another
+/// snapshot, and a clone written since it was made.
+#[test]
+fn a_clone_refuses_a_name_that_is_another_volumes() {
+    let world = World::new();
+    let other = world.write_source(9, 0x73);
+    world.publish("u", other, MANIFEST);
+
+    // Served: it has a lease.
+    let served = clone_remote("served");
+    world.clone("served", "t").expect("made");
+    let taken = block_on(world.refs().lease_acquire(served.id, "node-a", 30_000)).expect("taken");
+    assert!(matches!(taken, LeaseOutcome::Acquired(_)), "{taken:?}");
+    // Made by create.
+    let created = clone_remote("created");
+    block_on(create(world.store.clone(), world.refs(), &created, SIZE)).expect("made");
+    // A clone of `u`, asked as one of `t`.
+    world.clone("of-u", "u").expect("made");
+    // A clone written since.
+    let written = clone_remote("written");
+    world.clone("written", "t").expect("made");
+    block_on(async {
+        let mut engine = Engine::open(
+            world.store.clone(),
+            world.refs(),
+            written.id,
+            engine_config(0),
+        )
+        .await
+        .expect("opened");
+        engine.write(0, &[0x99; BLOCK]).expect("a write");
+        engine.commit(CommitKind::Flush).await.expect("a commit");
+    });
+
+    for (name, says) in [
+        ("served", "has been served"),
+        ("created", "not a clone"),
+        ("of-u", "another volume or snapshot"),
+        ("written", "holds data"),
+    ] {
+        let vol = clone_remote(name).id;
+        let before = (world.objects(vol), world.head(vol));
+        let refused = world.clone(name, "t").expect_err(name);
+        assert!(refused.contains(says), "{name}: {refused}");
+        assert!(refused.contains("another volume's"), "{name}: {refused}");
+        assert_eq!((world.objects(vol), world.head(vol)), before, "{name}");
+        if matches!(name, "created" | "of-u") {
+            assert!(!world.pins("t").contains(&pin_holder(name)), "{name}");
+        }
+    }
+}
