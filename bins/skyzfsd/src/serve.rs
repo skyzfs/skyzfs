@@ -858,6 +858,54 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
         .map_err(|e| format!("the uploader's runtime: {e}"))
 }
 
+/// Why a `cache` volume is served with no uploads: the channel refuses
+/// every cut command with it (`no-upload`).
+const CACHE_TAKES_NO_CUTS: &str = "a cache volume is served with no cuts held and no uploads \
+     until M3.1c (the delta rule) lands";
+
+/// The volume's policy, as its file says; `None` where the file cannot
+/// be read (the store's open then says why).
+fn policy_of(serve: &Serve) -> Option<Policy> {
+    FsDir::new(&serve.dir)
+        .ok()
+        .and_then(|dir| skyzfs_local::volume::Volume::read(&dir).ok())
+        .map(|volume| volume.policy)
+}
+
+/// The uploads of the volume in `serve.dir`, as [`uploads_of`], and
+/// none for a `cache` volume. Until M3.1c (the delta rule) lands, the
+/// daemon serves a `cache` volume with no cuts held and no uploads (M3
+/// notes, M3.1c; the review of #202): the store refuses an absent block
+/// in a cut's copies and would read one from the image in
+/// `read_cut_from`, which is safe only while nothing takes cuts of it.
+/// Its file `remote` is read for the fetch of its base alone. The
+/// options that ask for cuts or uploads are refused before anything is
+/// touched: `--hold-cuts`, and those of a lease (`--holder`,
+/// `--lease-ttl-s`, `--serve-without-upload`) and `--kill-at-upload`.
+/// The notes say serve "refuses an uploading `remote`"; a `cache`
+/// volume needs its `remote` to read its base, so the conservative
+/// reading taken is that it is served with that `remote` and never
+/// uploads, rather than refused whole.
+fn uploads_for(serve: &Serve) -> Result<Option<Uploads>, String> {
+    if policy_of(serve) != Some(Policy::Cache) {
+        return uploads_of(serve);
+    }
+    let asked = [
+        ("--hold-cuts", serve.hold_cuts),
+        ("--holder", serve.holder.is_some()),
+        ("--lease-ttl-s", serve.lease_ttl_s.is_some()),
+        ("--serve-without-upload", serve.serve_without_upload),
+        ("--kill-at-upload", serve.hooks.kill_at.is_some()),
+    ];
+    if let Some((option, _)) = asked.iter().find(|(_, given)| *given) {
+        return Err(format!(
+            "{} is a cache volume, and {CACHE_TAKES_NO_CUTS}: {option} is refused",
+            serve.dir.display()
+        ));
+    }
+    Ok(None)
+}
+
 /// The fetch of a `cache` volume's absent blocks (M3.1b): `None` for a
 /// `complete` volume, and for a directory whose volume file cannot be
 /// read (the store's open then says why). `--read-ahead-kib` is refused
@@ -871,11 +919,7 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
 /// (M3.2's clone settles it); this is the conservative reading, which
 /// reads nothing the volume was not created with.
 fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
-    let policy = FsDir::new(&serve.dir)
-        .ok()
-        .and_then(|dir| skyzfs_local::volume::Volume::read(&dir).ok())
-        .map(|volume| volume.policy);
-    if policy != Some(Policy::Cache) {
+    if policy_of(serve) != Some(Policy::Cache) {
         if serve.read_ahead_kib.is_some() {
             return Err(format!(
                 "{} is not a cache volume: --read-ahead-kib is for a cache volume",
@@ -911,6 +955,16 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
 /// object storage, or another holder has its lease.
 fn no_upload_why(uploads: Option<&Uploads>) -> String {
     why_no_upload(uploads.map(|u| u.started().found().map(|(found, _)| found)))
+}
+
+/// [`no_upload_why`], and for a `cache` volume [`CACHE_TAKES_NO_CUTS`]:
+/// the channel refuses every cut command with it.
+fn no_upload_reason(cache: bool, uploads: Option<&Uploads>) -> String {
+    if cache {
+        CACHE_TAKES_NO_CUTS.into()
+    } else {
+        no_upload_why(uploads)
+    }
 }
 
 /// [`no_upload_why`] from what the lease's first look found: `None`
@@ -1046,8 +1100,10 @@ fn upload_ended_said(ended: &Ended) -> String {
 
 fn run(serve: &Serve) -> Result<Exit, String> {
     let boot = boot(serve).map_err(|e| format!("reading the boot id: {e}"))?;
-    let mut uploads = uploads_of(serve)?;
+    let mut uploads = uploads_for(serve)?;
     let mut fetch = fetch_of(serve)?;
+    // A cache volume: its channel refuses the cut commands (M3.1c).
+    let fetch_given = fetch.is_some();
     // The test build's record of the requests (`--request-log`): opened
     // before the volume or a device is touched, so that a path that
     // cannot be written refuses the serve with nothing to undo.
@@ -1358,7 +1414,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     if let Some(shown) = uploads.as_ref().and_then(|u| u.started().shown()) {
         board.post_upload(shown);
     }
-    let no_upload = no_upload_why(uploads.as_ref());
+    let no_upload = no_upload_reason(fetch_given, uploads.as_ref());
     let mut uploads = uploads.filter(|u| u.started().found().is_some_and(|(f, _)| f.uploads()));
     // The uploader's calls on the store, answered on the queue's thread
     // between its turns (M2.4c, decision 8), and the channel's `cuts` and
@@ -2490,6 +2546,65 @@ mod tests {
             "nothing asked"
         );
         assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
+    }
+
+    /// Until M3.1c, a `cache` volume is served with no cuts held and no
+    /// uploads (M3 notes, M3.1c): it has no uploader though it has a
+    /// place, the options that ask for cuts or uploads are refused, its
+    /// channel's refusal says why, and a `complete` volume with a place
+    /// still uploads.
+    ///
+    /// Mutant: a `cache` volume given uploads, or `--hold-cuts` taken.
+    #[test]
+    fn a_cache_volume_holds_no_cuts_and_uploads_nothing_until_m3_1c() {
+        use skyzfs_local::volume::Volume;
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let fs = FsDir::new(dir).expect("a directory");
+        let volume = Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Cache,
+        };
+        volume.create(&fs).expect("a volume file");
+        let remote =
+            crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
+        crate::remote::write(dir, &remote).expect("written");
+        assert!(uploads_for(&serving(dir, "")).expect("served").is_none());
+        for option in [
+            "--hold-cuts",
+            "--holder node-a",
+            "--lease-ttl-s 5",
+            "--serve-without-upload",
+        ] {
+            let refused = uploads_for(&serving(dir, option)).err().expect(option);
+            assert!(refused.contains("M3.1c"), "{option}: {refused}");
+            let name = option.split(' ').next().unwrap_or(option);
+            assert!(refused.contains(name), "{option}: {refused}");
+        }
+        let why = no_upload_reason(true, None);
+        assert!(
+            why.contains("cache volume") && why.contains("M3.1c"),
+            "{why}"
+        );
+        assert_eq!(no_upload_reason(false, None), no_upload_why(None));
+
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let fs = FsDir::new(dir).expect("a directory");
+        Volume {
+            policy: Policy::Complete,
+            ..volume
+        }
+        .create(&fs)
+        .expect("a volume file");
+        crate::remote::write(dir, &remote).expect("written");
+        assert!(uploads_for(&serving(dir, "--hold-cuts"))
+            .expect("served")
+            .is_some());
     }
 
     /// The lease's holder is `--holder`, or else the host's name and the
