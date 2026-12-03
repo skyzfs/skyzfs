@@ -541,12 +541,15 @@ fn a_fetch_that_answers_for_another_count_is_judged_by_the_span_begun() {
     assert_eq!(asked, vec![(40, 1), (40, 2), (41, 1)]);
 }
 
+/// A read's answer, and the fetches asked meanwhile as (first, count).
+type ReadAndAsked = (Result<Vec<u8>, BlkError>, Vec<(u64, u64)>);
+
 /// A failed block fails only the reads of it, and not the reads of the
 /// other blocks of its read-ahead window (B1 of #203's review): the
 /// window 64..128 fails for block 65, and the read of block 70 asks for
 /// its own block alone and reads it. A read of block 65 fails. Gives
 /// what the read of 70 gave, and what was asked.
-fn a_failed_block_in_a_window(mutants: u128) -> (Result<Vec<u8>, BlkError>, Vec<(u64, u64)>) {
+fn a_failed_block_in_a_window(mutants: u128) -> ReadAndAsked {
     let disk = cache_disk(63, 0);
     let (mut store, control) =
         start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None).expect("starts");
