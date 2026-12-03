@@ -1428,6 +1428,7 @@ fn cloning(dir: &Path, run_dir: &Path, manifest_out: Option<PathBuf>) -> Cloning
             without_manifest: false,
         },
         manifest_out,
+        kill_at: None,
     }
 }
 
@@ -1730,6 +1731,7 @@ fn clone_whose_place_cannot_be_written_says_so() {
         Some(BOOT),
         |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
         |_, _| Err(io::Error::other("no space")),
+        |_| {},
     );
     assert_eq!(output.exit, Exit::Error);
     assert!(
@@ -1745,4 +1747,49 @@ fn clone_whose_place_cannot_be_written_says_so() {
         matches!(crate::clone::record::read(&dir), Ok(Some(_))),
         "the record comes before the place"
     );
+}
+
+/// `clone --kill-at` (test hooks): `clone` tells of each step in the
+/// directory right after it, in order: the manifest's (where one is
+/// asked for), the volume's, the record's; then writes `remote`.
+#[test]
+fn clone_tells_of_each_step_in_the_directory_in_order() {
+    use std::cell::RefCell;
+    for manifest_out in [true, false] {
+        let keep = tempfile::tempdir().expect("a directory");
+        let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+        let manifest = manifest_out.then(|| keep.path().join("manifest"));
+        let steps = RefCell::new(Vec::new());
+        let output = clone_with(
+            &cloning(&dir, &run_dir, manifest.clone()),
+            *b"0123456789abcdef",
+            Some(BOOT),
+            |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+            |dir, remote| {
+                steps.borrow_mut().push("remote".to_owned());
+                crate::remote::write(dir, remote)
+            },
+            |step| {
+                // Each is told once its own work is there.
+                let there = match step {
+                    Step::Manifest => manifest.as_ref().is_some_and(|path| path.exists()),
+                    Step::Volume => dir.join(skyzfs_local::volume::VOLUME_NAME).exists(),
+                    Step::Record => crate::clone::record::read(&dir).is_ok_and(|r| r.is_some()),
+                    _ => false,
+                };
+                assert!(there, "{step:?}");
+                steps.borrow_mut().push(step.name().to_owned());
+            },
+        );
+        assert_eq!(output.exit, Exit::Done, "{}", output.err);
+        let mut expected = vec!["volume", "record", "remote"];
+        if manifest_out {
+            expected.insert(0, "manifest");
+        }
+        assert_eq!(
+            steps.into_inner(),
+            expected,
+            "manifest asked: {manifest_out}"
+        );
+    }
 }

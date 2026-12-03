@@ -165,6 +165,7 @@ pub const USAGE: &str = "usage:
 /// what a build takes (`serve --help`, a usage error, prints it).
 pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
   skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
+  skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|volume|record]
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]
@@ -669,6 +670,9 @@ pub struct Cloning {
     pub source: crate::clone::Source,
     /// `--manifest-out`: where the snapshot's ZFS manifest is written.
     pub manifest_out: Option<PathBuf>,
+    /// Test hook `--kill-at STEP`: the step right after which the
+    /// daemon kills itself, as `kill -9` would (`crate::clone::Step`).
+    pub kill_at: Option<crate::clone::Step>,
 }
 
 /// `serve`: serve the volume until SIGTERM.
@@ -968,6 +972,7 @@ const CLONE: &[Opt] = &[
     opt("--snapshot", true, false),
     opt("--manifest-out", true, false),
     opt("--without-manifest", false, false),
+    opt("--kill-at", true, true),
 ];
 
 const SERVE: &[Opt] = &[
@@ -1362,6 +1367,16 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     without_manifest: given.flag("--without-manifest"),
                 },
                 manifest_out: given.get("--manifest-out").map(PathBuf::from),
+                kill_at: given
+                    .get("--kill-at")
+                    .map(|step| {
+                        crate::clone::Step::named(step).ok_or(UsageError::Value(
+                            "--kill-at".into(),
+                            "not pin, superblock, clone-base, commit, head, manifest, volume \
+                             or record",
+                        ))
+                    })
+                    .transpose()?,
             }))
         }
         "serve" => {

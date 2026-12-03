@@ -816,3 +816,93 @@ fn create_refuses_a_name_where_a_clone_was_begun() {
     let cloned = world.clone("begun", "t").expect("the clone's command");
     assert_eq!(cloned.placed, Placed::Made);
 }
+
+/// `clone --kill-at` (test hooks): each step in object storage is
+/// reached once, as it lands, and in the order `place` takes them; a
+/// clone taken again by the same command lands none of the engine's
+/// writes, and is killed at no step of them. (The recorder stands in
+/// for the kill, so the clone goes on to its end.)
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[test]
+fn every_kill_step_in_object_storage_is_reached_once_as_it_lands() {
+    use std::sync::Mutex;
+    let world = World::new();
+    for step in &Step::ALL[..5] {
+        let name = format!("kill-{}", step.name());
+        let remote = clone_remote(&name);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let die: kill::Die = {
+            let (seen, store, refs, vol) = (
+                Arc::clone(&seen),
+                world.store.clone(),
+                world.refs(),
+                remote.id,
+            );
+            Arc::new(move |at: &str| {
+                // What the step names is there when it is reached (read on
+                // a thread of its own: the call is inside the place's
+                // runtime).
+                let check = || {
+                    block_on(async {
+                        match at {
+                            "pin" => refs
+                                .pins(source_remote().id, &snap_ref("t"))
+                                .await
+                                .is_ok_and(|pins| pins.len() == 1),
+                            "superblock" => store
+                                .exists(&keys::superblock(vol, 0))
+                                .await
+                                .unwrap_or(false),
+                            "clone-base" => {
+                                store.exists(&keys::clone_base(vol)).await.unwrap_or(false)
+                            }
+                            "commit" => store
+                                .list(&format!("{}commit/", keys::volume_prefix(vol)))
+                                .await
+                                .is_ok_and(|keys| keys.len() == 1),
+                            "head" => refs.get(vol, "head").await.is_ok_and(|head| head.is_some()),
+                            _ => false,
+                        }
+                    })
+                };
+                let landed =
+                    std::thread::scope(|scope| scope.spawn(check).join()).expect("the check");
+                seen.lock().expect("the list").push((at.to_owned(), landed));
+            })
+        };
+        let killing = |step: Step| {
+            (
+                Arc::new(kill::StepStore::new(
+                    world.store.clone(),
+                    remote.id,
+                    step,
+                    die.clone(),
+                )),
+                Arc::new(kill::StepRefs::new(
+                    world.refs(),
+                    remote.id,
+                    &name,
+                    step,
+                    die.clone(),
+                )),
+            )
+        };
+        let (objects, refs) = killing(*step);
+        block_on(place(objects, refs, &remote, &source("t"))).expect("made");
+        assert_eq!(
+            *seen.lock().expect("the list"),
+            [(step.name().to_owned(), true)],
+            "{name}"
+        );
+        // Taken again: the pin lands again (a set insert), nothing else.
+        seen.lock().expect("the list").clear();
+        let (objects, refs) = killing(*step);
+        let again = block_on(place(objects, refs, &remote, &source("t"))).expect("found");
+        assert_eq!(again.placed, Placed::Found);
+        let expected: Vec<(String, bool)> = match step {
+            Step::Pin => vec![("pin".to_owned(), true)],
+            _ => Vec::new(),
+        };
+        assert_eq!(*seen.lock().expect("the list"), expected, "{name} again");
+    }
+}

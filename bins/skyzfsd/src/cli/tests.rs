@@ -759,6 +759,8 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --hold-read-in-store 60:4096",
         "create --dir /v/a --size 1048576 --base-pattern 1",
         "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
+        "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \
+         --kill-at pin",
     ] {
         assert!(
             matches!(plain(hook), Err(UsageError::TestOnly(_))),
@@ -890,7 +892,12 @@ fn help_names_the_oldest_kernel_and_the_flags() {
 /// hooks a daemon takes.
 #[test]
 fn a_build_with_the_hooks_lists_them() {
-    for opt in CREATE.iter().chain(SERVE).filter(|opt| opt.hook) {
+    for opt in CREATE
+        .iter()
+        .chain(CLONE)
+        .chain(SERVE)
+        .filter(|opt| opt.hook)
+    {
         assert!(
             HOOKS_USAGE.contains(&format!("[{} ", opt.name))
                 || HOOKS_USAGE.contains(&format!("[{}]", opt.name))
@@ -1209,4 +1216,38 @@ fn create_cache_of_head_needs_a_place_and_no_pattern() {
         );
     }
     assert!(HOOKS_USAGE.contains("[--cache-of-head]"));
+}
+
+/// `clone --kill-at STEP` (test hooks): each of the eight steps by its
+/// name, as the hooks' list names them; any other is a usage error.
+#[test]
+fn clone_kill_at_takes_each_step_by_its_name() {
+    let line = "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t";
+    for step in crate::clone::Step::ALL {
+        match hooked(&format!("{line} --kill-at {}", step.name())) {
+            Ok(Command::Clone(cloning)) => assert_eq!(cloning.kill_at, Some(step)),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            HOOKS_USAGE.contains(&format!("|{}|", step.name()))
+                || HOOKS_USAGE.contains(&format!(" {}|", step.name()))
+                || HOOKS_USAGE.contains(&format!("|{}]", step.name())),
+            "{} is not listed",
+            step.name()
+        );
+    }
+    match hooked(line) {
+        Ok(Command::Clone(cloning)) => assert_eq!(cloning.kill_at, None),
+        other => panic!("{other:?}"),
+    }
+    for bad in ["upload", "Pin", "head:1", "swap:1"] {
+        assert!(
+            matches!(
+                hooked(&format!("{line} --kill-at {bad}")),
+                Err(UsageError::Value(..))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert!(hooked(&format!("{line} --kill-at")).is_err());
 }

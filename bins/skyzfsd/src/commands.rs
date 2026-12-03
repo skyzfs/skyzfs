@@ -89,7 +89,7 @@ use skyzfs_ublk::status::{self, Noted};
 use skyzfs_ublk::volume::StoreVolume;
 
 use crate::cli::{Ask, Cloning, Create, Exit, Volume};
-use crate::clone::{Cloned, Labels, NotCloned, Source};
+use crate::clone::{Cloned, Labels, NotCloned, Source, Step};
 use crate::control::{Reply, Request};
 
 /// How often a locked volume is tried again: 20 times.
@@ -540,16 +540,20 @@ pub fn clone_placed(
     boot: Option<[u8; 16]>,
     place: impl FnOnce(&Remote, &Source) -> Result<(Cloned, Labels), NotCloned>,
 ) -> Output {
-    clone_with(cloning, id, boot, place, crate::remote::write)
+    clone_with(cloning, id, boot, place, crate::remote::write, |step| {
+        crate::clone::reached(cloning.kill_at, step)
+    })
 }
 
-/// [`clone_placed`], with the file `remote` written by `write`.
+/// [`clone_placed`], with the file `remote` written by `write`, and
+/// `reached` told of each step in the directory (`--kill-at`).
 fn clone_with(
     cloning: &Cloning,
     id: [u8; 16],
     boot: Option<[u8; 16]>,
     place: impl FnOnce(&Remote, &Source) -> Result<(Cloned, Labels), NotCloned>,
     write: impl FnOnce(&Path, &Remote) -> io::Result<()>,
+    reached: impl Fn(Step),
 ) -> Output {
     let shown = cloning.dir.display();
     let remote = &cloning.remote;
@@ -586,9 +590,11 @@ fn clone_with(
                 path.display()
             ));
         }
+        reached(Step::Manifest);
     }
     let made = in_directory(&cloning.dir, |dir| {
         let made = make_clone(&cloning.dir, dir, id, &cloned, &labels)?;
+        reached(Step::Volume);
         let record = crate::clone::record::Record::of(source, &cloned);
         crate::clone::record::write(&cloning.dir, &record).map_err(|e| {
             Output::error(format_args!(
@@ -597,6 +603,7 @@ fn clone_with(
                 cloning.dir.join(crate::clone::record::CLONE).display()
             ))
         })?;
+        reached(Step::Record);
         write(&cloning.dir, remote).map_err(|e| {
             Output::error(format_args!(
                 "{shown}: the volume was made, but its place in object storage could not be \

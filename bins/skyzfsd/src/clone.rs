@@ -74,7 +74,78 @@ use skyzfs_upload::publish::{manifest_key, snap_ref, snap_row_key, SnapRow};
 use crate::remote::Remote;
 use crate::upload::{engine_config, unserved, Placed};
 
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+pub mod kill;
 pub mod record;
+
+/// `clone --kill-at STEP` (test hooks only): a step of a clone, right
+/// after which the daemon kills itself, as `kill -9` would. The first
+/// five are in object storage ([`place`], in the order it takes them;
+/// `kill`), the last three in the directory (`clone`'s,
+/// [`crate::commands::clone_placed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The snapshot's pin for the clone landed.
+    Pin,
+    /// The clone's superblock was written.
+    Superblock,
+    /// Its clone base was written.
+    CloneBase,
+    /// Its first commit was written.
+    Commit,
+    /// Its head was swapped in.
+    Head,
+    /// The snapshot's manifest was written to `--manifest-out`.
+    Manifest,
+    /// The volume was made in the directory.
+    Volume,
+    /// The record of what it was cloned from was written in the
+    /// directory, before the file `remote`.
+    Record,
+}
+
+impl Step {
+    /// Every step, in the order a clone takes them.
+    pub const ALL: [Step; 8] = [
+        Step::Pin,
+        Step::Superblock,
+        Step::CloneBase,
+        Step::Commit,
+        Step::Head,
+        Step::Manifest,
+        Step::Volume,
+        Step::Record,
+    ];
+
+    /// Its name, as `--kill-at` takes it and the kill's line says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::Pin => "pin",
+            Step::Superblock => "superblock",
+            Step::CloneBase => "clone-base",
+            Step::Commit => "commit",
+            Step::Head => "head",
+            Step::Manifest => "manifest",
+            Step::Volume => "volume",
+            Step::Record => "record",
+        }
+    }
+
+    /// The step named `name`.
+    pub fn named(name: &str) -> Option<Step> {
+        Step::ALL.into_iter().find(|step| step.name() == name)
+    }
+}
+
+/// Where `kill_at` names `step`, kill the daemon now (test hooks only;
+/// in a build without them `--kill-at` is refused, and this does
+/// nothing).
+pub fn reached(kill_at: Option<Step>, step: Step) {
+    if kill_at == Some(step) {
+        #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+        kill::sigkill()(step.name());
+    }
+}
 
 /// The snapshot a clone is made from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -536,15 +607,32 @@ pub enum NotCloned {
 /// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT): what `skyzfsd clone`
 /// calls. The labels are 1 MiB at most, read in the same limit. Where
 /// the limit runs out once the place is done, the error is
-/// [`NotCloned::Placed`].
-pub fn place_within(remote: &Remote, source: &Source) -> Result<(Cloned, Labels), NotCloned> {
+/// [`NotCloned::Placed`]. `kill_at` is `--kill-at` (test hooks only):
+/// a step of the place is killed at as it lands (`kill`).
+pub fn place_within(
+    remote: &Remote,
+    source: &Source,
+    kill_at: Option<Step>,
+) -> Result<(Cloned, Labels), NotCloned> {
     let placed = std::sync::atomic::AtomicBool::new(false);
     let done = crate::upload::within(crate::upload::PLACE_LIMIT, async {
         let (objects, refs) = crate::upload::connect(remote).await;
-        let cloned = place(objects.clone(), refs.clone(), remote, source).await?;
-        placed.store(true, std::sync::atomic::Ordering::Relaxed);
-        let labels = labels(objects, refs, remote.id, &cloned).await?;
-        Ok((cloned, labels))
+        #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+        if let Some(step) = kill_at {
+            let die = kill::sigkill();
+            let objects =
+                std::sync::Arc::new(kill::StepStore::new(objects, remote.id, step, die.clone()));
+            let refs = std::sync::Arc::new(kill::StepRefs::new(
+                refs,
+                remote.id,
+                &remote.name,
+                step,
+                die,
+            ));
+            return place_and_label(objects, refs, remote, source, &placed).await;
+        }
+        let _ = kill_at;
+        place_and_label(objects, refs, remote, source, &placed).await
     });
     done.map_err(|why| {
         if placed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -553,6 +641,24 @@ pub fn place_within(remote: &Remote, source: &Source) -> Result<(Cloned, Labels)
             NotCloned::Refused(why)
         }
     })
+}
+
+/// [`place`], then [`labels`]; `placed` is set once the place is done.
+async fn place_and_label<S, R>(
+    objects: S,
+    refs: R,
+    remote: &Remote,
+    source: &Source,
+    placed: &std::sync::atomic::AtomicBool,
+) -> Result<(Cloned, Labels), String>
+where
+    S: ObjectStore + Clone,
+    R: RefStore + Clone,
+{
+    let cloned = place(objects.clone(), refs.clone(), remote, source).await?;
+    placed.store(true, std::sync::atomic::Ordering::Relaxed);
+    let labels = labels(objects, refs, remote.id, &cloned).await?;
+    Ok((cloned, labels))
 }
 
 #[cfg(test)]
