@@ -185,13 +185,25 @@ Totals: check 36 plants, 32 caught (2 of them only by the OOM killer), 2 survivo
 ### Local runs at 25c2c4b
 
 - **Python.** All 34 suites under `tests/kernel` and `tests/bench` pass, and `test_cache_check.py` runs 44 tests. `test_restore_check.py` needs a tmpfs on `/alt` in this container, because an earlier session left mounts there. That is the container, not this change.
-- **Shell.** The 18 `tests/kernel/test_*.sh` scripts: SHELL_RESULTS.
+- **Shell.** All 18 `tests/kernel/test_*.sh` scripts pass. `test_cache_record.sh` passes in 7 s.
 - **Lint.** ShellCheck 0.11.0 on every tracked `*.sh` is clean, and `py_compile` of the check and its tests passes.
 - **Re-judge.** I re-ran the check from the head on this run's artifacts with node B stubbed. All 12 courses give exit 0, the same as CI apart from node B's lines.
 
 ### CI at 25c2c4b (tables, not colour)
 
-CI_TABLE
+| run | jobs | state at the time of writing | what the table says |
+|---|---|---|---|
+| cache rig 47184130795 | 26.04, 26.04-arm, logic | done, success | 6 courses each, all checked with exit 0, worst exit 0; details below |
+| cut-daemon 47184130702 | 26.04, 26.04-arm, 26.04-upload, logic | done, success | 15, 15 and 8 courses recorded; worst exit 0 in each |
+| node B rig 47184130264 | 26.04, 26.04-arm, logic | done, success | life and slog, every control CAUGHT at its stage; worst exit 0 in each |
+| restore rig 47184130521 | 26.04, 26.04-arm, logic | done, success | worst exit 0 in each |
+| publish rig 47184130324 | 26.04, logic | done, success | 11 courses; worst exit 0 |
+| ci 47184130837 | lint, test, unit-arm64, shellcheck, s3-backends, chart-lint | done, success | |
+| coverage 47184130413, e2e 47184130274 | | done, success | |
+| cut rig 47184130680 | 26.04, 26.04-arm, 24.04, 24.04-arm | CUT_STATE | |
+| agent rig 47184130842 | ten courses on 26.04 | AGENT_STATE | |
+| kernel probe 47184130727, replay 47184130899, daemon rig 47184130211 | | cancelled by the author | see below |
+
 
 The cache rig's two jobs ran six courses each. Every course was recorded in 2 sessions and checked with exit 0, and the worst exit was 0. In the five kill courses on each image, every judged line reads ok:
 - `handover` was 0 s with 0 held;

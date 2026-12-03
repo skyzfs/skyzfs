@@ -16,9 +16,9 @@ I read `git diff origin/zfs-topology...536555f` against the base the pull reques
 
 As a control of the pin's test, it is fair:
 - **It differs from the pin only in where the read is held.** That also decides how the hold is seen: the hook's line on stderr for the store, `held` in the status for the queue. The volume's name differs too. The rest is the same: `--stop-limit-s 2`, the same write and then read at `FS_AT`, the same 600 s hold, the same SIGTERM and the same predicate.
-- **It catches the wrong firing that matters most.** Plant a daemon that applies the limit to a queue hold as it does to a store hold. It gives exit 11 with its line, `stop_forced 1` and `stop_left 1`, and leaves the read for the take-over. The control then reads PASS and the judge ends with 1.
+- **It catches the wrong firing that matters most.** Take a daemon that applies the limit to a queue hold as it does to a store hold. It gives exit 11 with its line, `stop_forced 1` and `stop_left 1`, and leaves the read for the take-over. The control then reads PASS, and the judge ends with 1.
 
-It does not catch a partial wrong firing. I ran the rig's own `fs_course` against the made-up server of `test_daemon_forced.sh`, with wrong queue-hold behaviours added. Each of these read FAIL, which is what `EXPECTED` wants:
+It does not catch a partial wrong firing. I ran the rig's own `fs_course`, unchanged, against the made-up server of `test_daemon_forced.sh`, with wrong queue-hold behaviours added. The full wrong firing above read PASS. Each of these read FAIL, which is what `EXPECTED` wants:
 - a stop that waits the limit, prints the forced-stop line and then exits 0 (2022 ms);
 - a stop that exits 11 with its line after the limit while its status says `stop_forced 0`;
 - by reading `fs_course`: a serve that never ends. `serve_wait 60` gives up and returns 1, which reads FAIL.
@@ -39,7 +39,9 @@ In two cases the client has already ended when the take-over starts: the `answer
 
 The `answered` scenario then still reads FAIL, as it should, but for "the next stop" and not for the client that did not wait. So the harness does not reliably pin the condition `[ "$waited" = "still waited 2 s after" ]`. I removed that condition from the pin's predicate and ran the harness five times. It passed twice. The scenario's text was printed in one of those two runs, and it read "the next stop: exit 143, stop_forced 1".
 
-This does not touch the rig, and it cannot turn CI red: every scenario the race reaches wants FAIL anyway. The fix is to move the line that writes `live` to just after `trap on_term TERM`. FIX_RESULT
+This does not touch the rig, and it cannot turn CI red: every scenario the race reaches wants FAIL anyway. The fix is to move the line that writes `live` to just after `trap on_term TERM`. I tried that in a copy of the harness:
+- with the same condition removed, the harness caught it 4 times out of 4, and each time the next stop read "exit 0, stop_forced 0";
+- against the rig as it is, the harness passes.
 
 **S1 (suggestion): judge the orderly stop from the control's own run.**
 
@@ -174,7 +176,7 @@ Each plant was made by exact replacement in a worktree at 536555f, followed by t
   - the next stop: exit 0, `stop_forced 0`.
 - **Each control** ended before the take-over: the client had ended (exit 0) at 225, 235 and 559 ms.
 - **The unit job** ("the table and its judge (no kernel)") passed.
-- **Other runs green:** `ci.yml` (lint, shellcheck, test, unit-arm64, s3-backends, chart-lint), coverage, e2e and the kernel probe.
+- **Other runs green:** `ci.yml` (lint, shellcheck, test, unit-arm64, s3-backends, chart-lint), coverage, e2e and the kernel probe, all on 536555f.
 
 The replay rig, run 47168515046, was cancelled after about 38 s. The description gives the reason: none of the files it runs changed. I checked this. None of `replay-rig.sh`, `replay_check.py`, `replay_daemon.py`, `hole-rig.sh`, `replay_hole.py` or the `test_replay*.py` sources or imports a file this pull request changes. Whether that is enough is the lead's call.
 
