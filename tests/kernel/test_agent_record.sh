@@ -1337,7 +1337,7 @@ is "arun: its cases" "$(arun_cases)" \
 # The failure course (afail).
 is "a zed that is neither on nor off" "$(refused CUT_AGENT=/bin/true CUT_S3_DOWN=x CUT_S3_UP=y CUT_AGENT_ZED=maybe)" \
     "64 CUT_AGENT_ZED is on or off, not maybe"
-for f in astamp_now astamp afinish astop fail_now failed_end note_stat fcase frun fail_unknown fail_wait afail_zed afail_end rec_afail; do
+for f in astamp_now astamp afinish astop fail_now failed_end note_stat fcase frun fail_unknown reopen_ps fail_wait afail_zed afail_end rec_afail; do
     is "$f is in the script" "$([ -n "$(fn "$f")" ] && echo yes)" yes
 done
 # astamp: each line of the run's output and errors stamped once; 0 on a
@@ -1521,13 +1521,26 @@ fw() { # ASTAMP_STATUS -> the calls
         fail_now() { c fail_now; }; failed_end() { c failed_end; }; note_stat() { c note "$1"; }
         verdict() { c verdict "$1"; }
         lim() { c lim "$2 $3"; }
+        reopen_ps() { sleep 0.3; c reopen_ps; }
         eval "$(fn fail_wait)"
         ST=$1 fail_wait --trace-points x
         tr '\n' ';' < "$CDIR/calls"
     )
 }
-is "W: frozen, asked, 12 s, the failure, the end, the note, run again" "$(fw 2)" \
-    "freeze;frun publish --trace-points x;wait_point asked after 120;astamp publish 12;fail_now;afinish publish 90;failed_end;note failed;frun again;afinish again 90;lim zpool status;lim bash -c;"
+# The listing runs in the background (here it takes 0.3 s) and is
+# waited for before the daemon's end is read.
+is "W: frozen, asked, 12 s, the failure, the end, the reopen listing, the note, run again" "$(fw 2)" \
+    "freeze;frun publish --trace-points x;wait_point asked after 120;astamp publish 12;fail_now;afinish publish 90;reopen_ps;failed_end;note failed;frun again;afinish again 90;lim zpool status;lim bash -c;"
+is "W: the reopen listing runs in the background beside the run's end, into reopen-ps.txt, and is waited for" \
+    "$(fn fail_wait | grep -cE '^    reopen_ps > "\$CDIR/reopen-ps.txt" 2>&1 &$|^    ps_pid=\$!$|^    wait "\$ps_pid" 2>/dev/null \|\| true$')" 3
+# reopen_ps with a stand-in /proc is not possible; its listing's form,
+# from a run with no zpool process, a lost line already there and no
+# wait.
+is "reopen_ps: the header, then nothing where no zpool reopen runs" "$(
+    CDIR=$T/rps; rm -rf "$CDIR"; mkdir -p "$CDIR"; echo 'lost pool=p' > "$CDIR/publish.out"
+    REOPEN_PS_AFTER=0
+    eval "$(fn reopen_ps)"; reopen_ps | sed -E 's/[0-9]+\.[0-9]+/T/g')" \
+    "at	T	lost_seen	T"
 is "W: a run that ended before the failure" "$(fw 1)" \
     "freeze;frun publish --trace-points x;wait_point asked after 120;astamp publish 12;verdict publish_waiting;afinish publish 1;"
 

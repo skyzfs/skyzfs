@@ -88,6 +88,10 @@ Case W (lost while a publish waits for its cut, the device held):
 - obs_W_times: the failure to the note, the note to round 1's line (the
   wait ended), round 1's line to the lost line (the step), looked_ms,
   and the failure to the end; obs_W_again_times the second run's.
+- obs_W_reopen (kernel): the zpool reopen processes a few seconds after
+  the first run's lost line, each with its state and wchan; a reopen
+  asleep in the kernel (D) is one that hangs, and none left is a reopen
+  that ended or was killed (#204's review). An observation, not a pin.
 
 And the course's:
 - premise_zed (rig): zed runs where the workflow asked for it, and not
@@ -511,6 +515,30 @@ def reopen_ms(lo, at1, atl):
     return f", the reopen about {(atl - at1) * 1000 - int(lo['f']['looked_ms']):.0f} ms (the step less looked_ms)"
 
 
+def reopen_listing(text):
+    """reopen-ps.txt (agent-record.sh's reopen_ps): its first line `at T
+    lost_seen T|-`, then pid, state, wchan and arguments of each zpool
+    reopen process. The text of obs_W_reopen."""
+    if not text.strip():
+        return 'not recorded'
+    lines = text.splitlines()
+    f = lines[0].split('\t')
+    head = dict(zip(f[0::2], f[1::2]))
+    try:
+        at = float(head['at'])
+        lost = None if head.get('lost_seen', '-') == '-' else float(head['lost_seen'])
+    except (KeyError, ValueError):
+        return f'unreadable: {lines[0]!r}'
+    when = 'with no lost line seen in 90 s' if lost is None else f'{at - lost:.1f} s after the lost line'
+    procs = [ln.split('\t', 3) for ln in lines[1:] if ln.strip()]
+    if not procs:
+        return f'no zpool reopen process {when}'
+    return f'{len(procs)} zpool reopen process(es) {when}: ' + '; '.join(
+        f"pid {p[0]} state {p[1] if len(p) > 1 else '?'}"
+        f"{' (asleep in the kernel: a reopen that hangs)' if len(p) > 1 and p[1] == 'D' else ''}"
+        f" wchan {p[2] if len(p) > 2 else '?'}" for p in procs)
+
+
 def judge_wait(c, j):
     """Case W. C: {'run', 'rc', 'ended_at', 'started_at', 'fail',
     'failed_rc', 'notes', 'trace', 'state', 'again': {'run', 'rc',
@@ -549,6 +577,7 @@ def judge_wait(c, j):
            f'ended), round 1\'s line to the lost line {ms(at1, atl)} ms (the step), looked_ms '
            f"{lo['f']['looked_ms'] if lo else '?'}{reopen_ms(lo, at1, atl)}, failure to the end "
            f"{ms(fail_real, c['ended_at'])} ms")
+    j.info('obs_W_reopen', 'kernel', reopen_listing(c.get('reopen_ps', '')))
     st = c['state'].strip()
     j.holds('pin_W_suspended', [] if st == 'SUSPENDED' else [f'the pool\'s state was {st!r}, not SUSPENDED'],
             'kernel', 'the pool read SUSPENDED after the run')
@@ -673,6 +702,7 @@ def judge_course(rdir, j):
                 c['trace'] = read_trace(text_of(os.path.join(d, 'trace.tsv')))
                 c['state'] = text_of(os.path.join(d, 'pool-state.txt'))
                 c['state_again'] = text_of(os.path.join(d, 'pool-state-again.txt'), need=False)
+                c['reopen_ps'] = text_of(os.path.join(d, 'reopen-ps.txt'), need=False)
                 c['again'] = run_of(cid, 'again')
         except RigError as e:
             j.premise(f'premise_{cid}_files', [str(e)], '')
