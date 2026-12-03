@@ -52,7 +52,8 @@ clkill:
   said it found the clone as a clone left it; shape_again and
   reads_again as above for it.
 - With the daemon's `clone --kill-at`, for each STEP: kill_STEP (the
-  run ended 137 and its error names STEP), rerun_STEP (the same command
+  run ended 137, and its stderr has the hook's own line for STEP,
+  `skyzfsd: test hook --kill-at: killed at STEP`), rerun_STEP (the same command
   again ended 0), said_STEP (INFO: made or found), shape_STEP and
   reads_STEP. Without it, kills WAITING.
 
@@ -85,6 +86,8 @@ import cache_check as cc  # noqa: E402 -- the readers and the report are the cac
 
 COURSES = ('clplain', 'clkill', 'clrefuse')
 STEPS = ('pin', 'superblock', 'clone-base', 'commit', 'head', 'manifest', 'volume', 'record')
+# The line the hook writes to stderr before its SIGKILL (#210, clone/kill.rs).
+HOOK_SAID = 'skyzfsd: test hook --kill-at: killed at '
 REFUSED = ('other', 'self', 'nosnap', 'othersnap', 'manlen', 'manhash')
 T = 'ct'
 HEX64 = cc.HEX64
@@ -250,9 +253,12 @@ def judge_kill(step, run):
     key = f'kill_{step}'
     if run is None:
         return key, 'FAILED', 'the course did not run it'
-    if run['rc'] != 137 or step not in run['err']:
-        return key, 'FAILED', f'ended {run["rc"]} (137 is a kill at the hook): {cc.flat(run["err"])[-300:]}'
-    return key, 'ok', f'killed at {step}: {cc.flat(run["err"])[-200:]}'
+    said = re.search(rf'^skyzfsd: test hook --kill-at: killed at {re.escape(step)}$', run['err'], re.M)
+    if run['rc'] != 137 or not said:
+        return key, 'FAILED', (f'ended {run["rc"]} (137 is a kill at the hook)'
+                               + ('' if said else f', and no line "{HOOK_SAID}{step}"')
+                               + f': {cc.flat(run["err"])[-300:]}')
+    return key, 'ok', f'ended 137: {said.group(0)}'
 
 
 def judge_plain(f):

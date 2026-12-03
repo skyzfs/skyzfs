@@ -123,7 +123,7 @@ def kill(hook=True):
     if hook:
         for k, step in enumerate(kc.STEPS):
             vol = f'clk-{step}-clkill'
-            d.run(f'{step}-kill', vol, 137, err=f'skyzfsd: killed at {step} (test hook)\n', listing=[])
+            d.run(f'{step}-kill', vol, 137, err=f'skyzfsd: test hook --kill-at: killed at {step}\n', listing=[])
             d.made(step, vol, H[2 + k % 8], placed='made' if k < 2 else 'found as a clone left it')
     return d
 
@@ -348,7 +348,12 @@ class Kill(unittest.TestCase):
             d.close()
 
     def test_a_kill_that_did_not_land(self):
-        for rc, err in ((0, ''), (137, 'killed at elsewhere'), (1, 'killed at head')):
+        hook = 'skyzfsd: test hook --kill-at: killed at '
+        # Not killed, killed at another step, killed with no line of the
+        # hook (a name that holds the step's), the line but not a kill.
+        for rc, err in ((0, ''), (137, hook + 'elsewhere\n'), (137, hook + 'manifest\n'),
+                        (137, 'skyzfsd: head of clk-head-clkill\n'), (137, hook + 'header\n'),
+                        (1, hook + 'head\n')):
             d = kill()
             try:
                 d.run('head-kill', 'clk-head-clkill', rc, err=err)
