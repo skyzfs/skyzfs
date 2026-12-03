@@ -749,9 +749,7 @@ fn a_failed_fetch_fails_no_kernel_read_whose_shared_blocks_are_present() {
     assert!(
         done.iter().all(|c| c.id.0 != 2),
         "the read was answered while 301 was fetched: {:?}",
-        done.iter()
-            .map(|c| (c.id.0, c.result.clone()))
-            .collect::<Vec<_>>()
+        done.iter().map(|c| (c.id.0, c.result)).collect::<Vec<_>>()
     );
     control.hold(false);
     let c = completed(&mut store, &mut done, 2);
