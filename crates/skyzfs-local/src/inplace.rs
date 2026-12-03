@@ -276,7 +276,7 @@ pub use state::{
 
 pub use start::{
     create, create_cache, create_zero_filled, identity_of, lock, CutRegion, HoldCuts, OpenError,
-    OpenOptions, Opened, Under, VolumeConfig,
+    OpenOptions, Opened, Under, VolumeConfig, DEFAULT_READ_AHEAD, MAX_READ_AHEAD,
 };
 
 /// Defects, for the tests that show each rule is tested.
@@ -580,6 +580,25 @@ impl Mutants {
     /// store's marker, and not on the option (R3 of the next look on
     /// #198).
     pub(crate) const CACHE_DISTRUST_IF_MARKED: u128 = 1 << 95;
+    /// A read of an absent block waits on the queue's thread for its
+    /// fetch to end (the lead's ruling on M3.1b: no GET is ever waited
+    /// for on a thread that serves other requests).
+    pub(crate) const CACHE_WAITS_FOR_FETCH: u128 = 1 << 96;
+    /// Every waiting read is widened to its read-ahead window each
+    /// time it is asked, and not only when it comes: a failed window's
+    /// tail is asked again at once while its head is under way (B2 of
+    /// #203's review).
+    pub(crate) const CACHE_WIDEN_EVERY_ASK: u128 = 1 << 97;
+    /// A failed fetch fails every waiting read whose absent blocks it
+    /// met, read-ahead too, and not only the reads it lay within: one
+    /// bad block fails the reads of its whole window (B1 of #203's
+    /// review).
+    pub(crate) const CACHE_FAIL_ON_WINDOW: u128 = 1 << 98;
+    /// Every waiting read is widened to its window again whenever a new
+    /// read comes, and not only the one that came: a failed window's
+    /// tail is asked again at each arrival anywhere on the volume (N1 of
+    /// the next look at #203).
+    pub(crate) const CACHE_WIDEN_ON_ARRIVAL: u128 = 1 << 99;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -1305,7 +1324,12 @@ impl<D: Dir> InPlace<D> {
         // A `cache` volume's marks are taken up first, so that this
         // sync covers the blocks the take-up deallocates.
         if let Some(start) = parts.cache {
-            store.cache = Some(cache::Cache::new(start.map, start.file, start.fetch));
+            store.cache = Some(cache::Cache::new(
+                start.map,
+                start.file,
+                start.fetch,
+                start.read_ahead,
+            ));
             store
                 .take_up_marks(start.boot)
                 .map_err(StartError::Present)?;

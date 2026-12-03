@@ -106,6 +106,7 @@ on:
       - crates/skyzfs-upload/**
       - crates/skyzfs-control/**
       - crates/skyzfs-local/**
+      - crates/skyzfs-fetch/**
       - crates/skyzfs-ublk/**
       - crates/skyzfs-ublk-sys/**
       - crates/skyzfs-blk/**

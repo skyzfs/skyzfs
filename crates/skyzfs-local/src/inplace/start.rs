@@ -90,6 +90,15 @@ pub struct OpenOptions {
     /// unless it is told to (`serve --hold-cuts`): before the uploader
     /// (M2.4) nothing lets a held cut go but the rigs' commands.
     pub hold_cuts: Option<HoldCuts>,
+    /// A `cache` volume's read-ahead (M3.1b): a miss fetches the window
+    /// of this many bytes, aligned to its size, that holds it, less the
+    /// blocks present or being fetched. A whole number of blocks from
+    /// one block (no read-ahead) to [`MAX_READ_AHEAD`], or the open is
+    /// refused; `None`: [`DEFAULT_READ_AHEAD`]. The daemon serves with
+    /// 64 KiB to 1 MiB (the lead's ruling on M3.1b), to be tuned against
+    /// a distant origin; the store also takes a single block, which the
+    /// tests use to see each read's own fetch.
+    pub read_ahead: Option<u64>,
 }
 
 /// How a store holds cuts (design §5.2; `inplace/state.rs`).
@@ -121,6 +130,23 @@ pub struct HoldCuts {
     pub intent_header_sync: bool,
 }
 
+/// The read-ahead of a `cache` volume when none is asked for: 256 KiB.
+pub const DEFAULT_READ_AHEAD: u64 = 256 * 1024;
+
+/// The longest read-ahead a store takes: 1 MiB.
+pub const MAX_READ_AHEAD: u64 = 1024 * 1024;
+
+/// The read-ahead `asked` names, in blocks; `None` where the store does
+/// not take it.
+pub(crate) fn read_ahead_blocks(asked: Option<u64>) -> Option<u64> {
+    let bytes = asked.unwrap_or(DEFAULT_READ_AHEAD);
+    (BLOCK_SIZE..=MAX_READ_AHEAD)
+        .contains(&bytes)
+        .then_some(bytes)
+        .filter(|bytes| bytes.is_multiple_of(BLOCK_SIZE))
+        .map(|bytes| bytes / BLOCK_SIZE)
+}
+
 /// Where a store's cut state lives: a region that a death of the daemon
 /// leaves as it was, for the next start to take up.
 #[derive(Debug, Clone)]
@@ -145,6 +171,7 @@ impl Default for OpenOptions {
             on_failure: None,
             io: IoMode::default(),
             hold_cuts: None,
+            read_ahead: None,
         }
     }
 }
@@ -638,6 +665,9 @@ impl<D: Dir> Opened<D> {
         mutants: Mutants,
     ) -> Result<OpenedParts<D>, OpenError> {
         let volume = Volume::read(dir)?;
+        if read_ahead_blocks(options.read_ahead).is_none() {
+            return Err(OpenError::InvalidConfig);
+        }
         let unit = u64::from(volume.write_unit);
         if !mutants.has(Mutants::ANY_PAGES) {
             pages_within_unit(dir.page_size(), unit)?;
@@ -769,6 +799,12 @@ impl<D: Dir> Opened<D> {
         self.taken_over = true;
     }
 
+    /// The base commit a `cache` volume's present map names, as the
+    /// open read it; `None` for a `complete` volume.
+    pub fn cache_base(&self) -> Option<[u8; 32]> {
+        self.present.as_ref().and_then(|(map, _)| map.base())
+    }
+
     /// A `cache` volume reads its absent blocks through `fetch`;
     /// `boot` is this boot of the machine's id, which decides whether
     /// the map's tentative marks are trusted (amendment B1). A `cache`
@@ -820,6 +856,7 @@ impl<D: Dir> Opened<D> {
                 file,
                 fetch,
                 boot,
+                read_ahead: read_ahead_blocks(self.options.read_ahead).unwrap_or(1),
             }),
         };
         let marker: MarkerWriter = {

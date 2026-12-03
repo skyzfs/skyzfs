@@ -142,6 +142,17 @@ impl ObjectStore for S3Store {
             Err(SdkError::ServiceError(e)) if e.err().is_no_such_key() => {
                 Err(StoreError::NotFound(key.to_string()))
             }
+            // 416: the range begins past the object's end. An answer
+            // that cannot change, as `MemoryStore` gives it, and not a
+            // backend error that a caller would try again for ever
+            // (finding 6 of #203's review). The object's length is not
+            // in the answer the SDK hands back; 0 stands for unknown.
+            Err(SdkError::ServiceError(e)) if e.raw().status().as_u16() == 416 => {
+                Err(StoreError::BadRange {
+                    range: range.unwrap_or(0..0),
+                    len: 0,
+                })
+            }
             Err(e) => Err(StoreError::Backend(format!("get: {e}"))),
         }
     }
@@ -317,6 +328,35 @@ mod tests {
         .await;
         store.ensure_bucket().await.unwrap();
         conformance::exercise_object_store(&store).await;
+    }
+
+    /// A range that begins past the object's end is a bad range, as
+    /// `MemoryStore` answers it, and not a backend error (finding 6 of
+    /// #203's review). Runs only when SKYNBD_S3_TEST_ENDPOINT is set.
+    #[tokio::test]
+    async fn s3_range_past_the_end_is_a_bad_range() {
+        let Ok(endpoint) = std::env::var("SKYNBD_S3_TEST_ENDPOINT") else {
+            eprintln!("skipped: SKYNBD_S3_TEST_ENDPOINT not set");
+            return;
+        };
+        let access = std::env::var("AWS_ACCESS_KEY_ID").unwrap_or("minioadmin".into());
+        let secret = std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or("minioadmin".into());
+        let store = S3Store::new(
+            &endpoint,
+            "skynbd-conformance",
+            &access,
+            &secret,
+            "us-east-1",
+            true,
+        )
+        .await;
+        store.ensure_bucket().await.unwrap();
+        store
+            .put("range/ten", Bytes::from_static(b"0123456789"))
+            .await
+            .unwrap();
+        let got = store.get("range/ten", Some(12..14)).await;
+        assert!(matches!(got, Err(StoreError::BadRange { .. })), "{got:?}");
     }
 
     /// Conditional-write conformance against a live endpoint. MinIO has

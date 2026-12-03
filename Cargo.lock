@@ -4255,6 +4255,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyzfs-fetch"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "skynbd-engine",
+ "skynbd-format",
+ "skynbd-refs",
+ "skynbd-store",
+ "skynbd-types",
+ "skyzfs-blk",
+ "skyzfs-local",
+ "skyzfs-upload",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "skyzfs-local"
 version = "0.0.1"
 dependencies = [
@@ -4366,6 +4384,7 @@ dependencies = [
  "skynbd-types",
  "skyzfs-blk",
  "skyzfs-control",
+ "skyzfs-fetch",
  "skyzfs-local",
  "skyzfs-uberblock",
  "skyzfs-ublk",

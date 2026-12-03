@@ -31,11 +31,21 @@
 //!   waited for and committed, and the pump ends. Requests that were
 //!   fetched and not yet submitted are left uncommitted, for the kernel
 //!   to issue again to the next instance.
-//! - **For M3, not built:** a stopping pump whose target has not
-//!   drained goes back to the queue's wait until it has. That is right
-//!   while the store completes everything it accepted. Once a request
-//!   can be held for as long as object storage is away, a stop must
-//!   leave held requests to the next instance after a stated time.
+//! - **A stop has a limit** ([`Pump::with_stop_limit`], M3.1b). A
+//!   stopping pump whose target has not drained goes back to the
+//!   queue's wait until it has, for at most the limit from the wait
+//!   that said stop. A request can be held for as long as object
+//!   storage is out of reach (a read of a block a cache volume does not
+//!   hold), and a stop must not wait for that. When the limit has
+//!   passed and the target still holds a request, the pump hands the
+//!   driver the commits made so far and ends
+//!   ([`Stopped::Forced`]) without answering what it holds: the kernel
+//!   issues each of those again to the next instance, as after a kill.
+//!   The queue's wait does not return by itself before its idle time
+//!   (20 s in the kernel's queue), so the caller wakes it again once
+//!   the limit has passed (`skyzfsd`'s main thread does, every
+//!   [`STOP_LOOK`]). With no limit given, a stop waits for as long as
+//!   the target holds a request, as before M3.1b.
 //! - **A failed volume holds no request** ([`Pump::fail`]). When the
 //!   pump is told that the volume failed, it commits the plain I/O
 //!   error for every request it holds, wherever it is: fetched and not
@@ -95,7 +105,7 @@
 //!   first is named. A pump whose volume failed only counts it.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use skyzfs_local::store::Spent;
 
@@ -144,6 +154,12 @@ pub enum Command {
 /// (`UBLK_IO_RES_ABORT`, `-ENODEV`): at a detach, a deleted device, a
 /// failed volume. Every tag's last command ends so.
 pub const ABORTED: i32 = -19;
+
+/// How often a caller that has asked a pump with a stop limit to stop
+/// wakes the queue's wait again once the limit has passed, so that the
+/// pump sees the limit within this much of it
+/// ([`Pump::with_stop_limit`]).
+pub const STOP_LOOK: Duration = Duration::from_millis(20);
 
 /// Why [`Queue::wait`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,6 +332,20 @@ pub enum Stopped {
     /// The target can complete nothing more. Nothing was committed
     /// after that was seen, not even completions that waited.
     TargetGone,
+    /// A stop was asked, and the target still held requests when the
+    /// pump's stop limit had passed ([`Pump::with_stop_limit`]): what
+    /// it had completed is committed and the commits were handed to the
+    /// driver ([`Queue::flush`]), and the rest is left unanswered, for
+    /// the kernel to issue again to the next instance, as after a kill.
+    /// The volume is not failed.
+    Forced {
+        /// The requests left unanswered that the pump had taken: those
+        /// the target holds and those that waited to be submitted. At
+        /// least one: a pump whose target holds none ends in order.
+        /// What a wait handed over with the stop or after it is not
+        /// taken and not counted, as at an orderly stop.
+        left: u64,
+    },
     /// A stop was asked of a pump whose volume had failed
     /// ([`Pump::fail`]). Every request it held or was handed since was
     /// answered with the plain I/O error, and the commits were handed
@@ -359,6 +389,9 @@ pub struct Counters {
     /// The result of the last command counted in
     /// [`Counters::commands_failed`]; 0 before the first.
     pub last_command_failure: i32,
+    /// The requests a stop left unanswered when its limit had passed
+    /// ([`Stopped::Forced`]): 0 unless the pump ended so.
+    pub stop_left: u64,
 }
 
 /// Where a request's time goes in the pump, before the target has it
@@ -463,6 +496,9 @@ impl Mutants {
     /// What the last flush of a stop hands on is not looked at: a
     /// commit the driver refused there is neither counted nor seen.
     pub(crate) const FLUSH_UNREAD: u32 = 1 << 23;
+    /// A stop waits for the target with no limit, whatever the limit
+    /// given, as before M3.1b.
+    pub(crate) const STOP_UNLIMITED: u32 = 1 << 25;
     /// A fetch the driver refused is only counted and the pump goes on,
     /// as before M1.3ah.
     pub(crate) const FETCH_REFUSAL_IGNORED: u32 = 1 << 24;
@@ -513,6 +549,11 @@ pub struct Pump<Q: Queue, T: PumpTarget> {
     /// Requests in the target now.
     in_target: usize,
     stopping: bool,
+    /// How long a stop waits for the target: see
+    /// [`Pump::with_stop_limit`].
+    stop_limit: Option<Duration>,
+    /// When the first wait that said stop returned.
+    stop_asked: Option<Instant>,
     /// The volume failed: see [`Pump::fail`].
     failed: bool,
     /// Requests answered with the plain I/O error because of that.
@@ -546,6 +587,8 @@ impl<Q: Queue, T: PumpTarget> Pump<Q, T> {
             finished: Vec::new(),
             in_target: 0,
             stopping: false,
+            stop_limit: None,
+            stop_asked: None,
             failed: false,
             failed_answers: 0,
             counters: Counters::default(),
@@ -553,6 +596,17 @@ impl<Q: Queue, T: PumpTarget> Pump<Q, T> {
             stamps,
             mutants: Mutants::default(),
         }
+    }
+
+    /// Have a stop wait for the target for at most `limit` from the
+    /// first wait that said stop, and then end with
+    /// [`Stopped::Forced`], leaving what the target still holds
+    /// unanswered. See the [module documentation](self): the caller
+    /// wakes the queue's wait again once the limit has passed, every
+    /// [`STOP_LOOK`], since nothing else may.
+    pub fn with_stop_limit(mut self, limit: Duration) -> Self {
+        self.stop_limit = Some(limit);
+        self
     }
 
     #[cfg(test)]
@@ -753,6 +807,9 @@ impl<Q: Queue, T: PumpTarget> Pump<Q, T> {
         }
         if waited == Ok(Wake::Stop) {
             self.stopping = true;
+            if self.stop_asked.is_none() {
+                self.stop_asked = Some(Instant::now());
+            }
         }
         if self.stopping && self.mutants.has(Mutants::STOP_AT_ONCE) {
             return Some(Stopped::Orderly);
@@ -797,17 +854,46 @@ impl<Q: Queue, T: PumpTarget> Pump<Q, T> {
             }
         }
         self.commit_finished();
-        let drained = self.in_target == 0 && self.wants_flush.is_empty();
-        if !(self.stopping && drained) {
+        if !self.stopping {
             return None;
         }
-        // The last commits of a stop have no wait behind them that
-        // would send them: the queue hands them over now. A stop whose
-        // commits could not be handed over completed nothing in the
-        // kernel's eyes and is not orderly.
-        if self.mutants.has(Mutants::STOP_UNSENT) {
-            return Some(Stopped::Orderly);
+        let drained = self.in_target == 0 && self.wants_flush.is_empty();
+        if drained {
+            // The last commits of a stop have no wait behind them that
+            // would send them: the queue hands them over now. A stop
+            // whose commits could not be handed over completed nothing
+            // in the kernel's eyes and is not orderly.
+            if self.mutants.has(Mutants::STOP_UNSENT) {
+                return Some(Stopped::Orderly);
+            }
+            return Some(self.last_flush(Stopped::Orderly));
         }
+        if self.stop_limit_passed() {
+            // What the target holds is left: the kernel issues it
+            // again to the next instance. What was committed is sent.
+            let left = self.counters.in_flight;
+            self.counters.stop_left = left;
+            return Some(self.last_flush(Stopped::Forced { left }));
+        }
+        None
+    }
+
+    /// Whether a stop has waited for the target for its limit.
+    fn stop_limit_passed(&self) -> bool {
+        if self.mutants.has(Mutants::STOP_UNLIMITED) {
+            return false;
+        }
+        match (self.stop_limit, self.stop_asked) {
+            (Some(limit), Some(asked)) => asked.elapsed() >= limit,
+            _ => false,
+        }
+    }
+
+    /// The end of a stop: hand the driver the commits made so far,
+    /// since no wait follows that would, and end with `ended`, or with
+    /// what the hand-over showed: the queue down, or a commit the
+    /// driver refused.
+    fn last_flush(&mut self, ended: Stopped) -> Stopped {
         let mut unfetched = Vec::new();
         let flushed = self.queue.flush(&mut unfetched);
         if self.mutants.has(Mutants::FLUSH_UNREAD) {
@@ -815,15 +901,15 @@ impl<Q: Queue, T: PumpTarget> Pump<Q, T> {
         }
         self.count_unfetched(&unfetched);
         if flushed.is_err() {
-            return Some(Stopped::QueueDown);
+            return Stopped::QueueDown;
         }
         // A commit the driver refused when the flush sent it left its
         // request unanswered: the stop is not orderly, as for a refusal
         // that a wait brings.
         if let Some(refused) = self.driver_refused(&unfetched) {
-            return Some(refused);
+            return refused;
         }
-        Some(Stopped::Orderly)
+        ended
     }
 
     /// Take what the queue handed over at a wait: each tag must be one

@@ -14,6 +14,7 @@ members = [
     "crates/skyzfs-agent",
     "crates/skyzfs-blk",
     "crates/skyzfs-control",
+    "crates/skyzfs-fetch",
     "crates/skyzfs-local",
     "crates/skyzfs-mapped",
     "crates/skyzfs-uberblock",
@@ -49,6 +50,7 @@ skynbd-api = { path = "crates/skynbd-api" }
 skyzfs-blk = { path = "crates/skyzfs-blk" }
 skyzfs-agent = { path = "crates/skyzfs-agent" }
 skyzfs-control = { path = "crates/skyzfs-control" }
+skyzfs-fetch = { path = "crates/skyzfs-fetch" }
 skyzfs-local = { path = "crates/skyzfs-local" }
 skyzfs-mapped = { path = "crates/skyzfs-mapped" }
 skyzfs-ublk = { path = "crates/skyzfs-ublk" }

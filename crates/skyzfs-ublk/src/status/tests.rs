@@ -37,6 +37,7 @@ fn sample() -> Status {
             commands_aborted: 26,
             commands_failed: 27,
             last_command_failure: -28,
+            stop_left: 83,
         },
         failures: 10,
         first_write_copies: 11,
@@ -157,8 +158,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1448);
-    assert_eq!(&bytes[..8], b"SKYZST21");
+    assert_eq!(bytes.len(), 1456);
+    assert_eq!(&bytes[..8], b"SKYZST22");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -244,6 +245,7 @@ fn the_file_has_the_documented_layout() {
         (1424, 80),
         (1432, 81),
         (1440, 82),
+        (1448, 83),
     ]);
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
@@ -351,6 +353,7 @@ fn as_of(version: u32) -> Status {
     status.shown.intent = None;
     status.shown.upload = None;
     status.shown.channel = None;
+    status.counters.stop_left = 0;
     if version < 10 {
         status.counters.commands_aborted = 0;
         status.counters.commands_failed = 0;
@@ -437,7 +440,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 14] = [
+    let versions: [(&[u8; 8], usize); 15] = [
+        (b"SKYZST22", 1456),
         (b"SKYZST21", 1448),
         (b"SKYZST20", 1440),
         (b"SKYZST19", 1416),
@@ -630,9 +634,69 @@ fn a_file_of_the_fourteenth_version_is_read_without_the_uploader() {
         .any(|(key, _)| key.starts_with("upload") || key.starts_with("lease")));
 }
 
+/// What a file before the twenty-second version does not say: the
+/// requests a stop left when its limit had passed (M3.1b).
+fn without_stop_left(status: &mut Status) {
+    status.counters.stop_left = 0;
+}
+
+/// A file of the twenty-first version (1448 bytes, `SKYZST21`): this
+/// version's fields up to the stop's requests left, at the same places.
+fn twenty_first_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..1448].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST21");
+    bytes
+}
+
+/// A file of the twenty-first version is still read, without the
+/// requests a stop left, and `status` prints neither `stop_forced` nor
+/// `stop_left` for it; a twenty-second prints both, after the commands'
+/// counts. `stop_forced` is 1 where a stop left requests and 0 where
+/// none.
+///
+/// Mutants: the field read from a file of the twenty-first version; the
+/// lines printed for it; `stop_forced` printed 1 for a stop that left
+/// none.
+#[test]
+fn a_file_of_the_twenty_first_version_is_read_without_the_stops_requests() {
+    let read = decode(&twenty_first_file()).expect("a status");
+    let mut expected = sample();
+    expected.version = 21;
+    without_stop_left(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "control_hung_up"), Some("82"));
+    assert_eq!(value(&lines, "stop_forced"), None);
+    assert_eq!(value(&lines, "stop_left"), None);
+    let twenty_second = decode(&encode(&sample())).expect("a status");
+    assert_eq!(twenty_second.version, 22);
+    let lines = lines_of(&twenty_second);
+    assert_eq!(value(&lines, "stop_forced"), Some("1"));
+    assert_eq!(value(&lines, "stop_left"), Some("83"));
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    assert_eq!(at("stop_forced"), at("last_command_failure") + 1);
+    assert_eq!(at("stop_left"), at("stop_forced") + 1);
+    let mut orderly = sample();
+    orderly.counters.stop_left = 0;
+    let lines = lines_of(&decode(&encode(&orderly)).expect("a status"));
+    assert_eq!(value(&lines, "stop_forced"), Some("0"));
+    assert_eq!(value(&lines, "stop_left"), Some("0"));
+}
+
 /// What a file before the twenty-first version does not say: the
-/// requests dropped for a client that hung up.
+/// requests dropped for a client that hung up, and what a file before
+/// the twenty-second does not say.
 fn without_hung_up(status: &mut Status) {
+    without_stop_left(status);
     if let Some(channel) = &mut status.shown.channel {
         channel.hung_up = None;
     }
@@ -674,7 +738,7 @@ fn a_file_of_the_twentieth_version_is_read_without_the_requests_dropped() {
     assert_eq!(value(&lines, "publish_retired"), Some("79"));
     assert_eq!(value(&lines, "control_malformed"), Some("72"));
     assert_eq!(value(&lines, "control_hung_up"), None);
-    let twenty_first = decode(&encode(&sample())).expect("a status");
+    let twenty_first = decode(&twenty_first_file()).expect("a status");
     assert_eq!(twenty_first.version, 21);
     let lines = lines_of(&twenty_first);
     assert_eq!(value(&lines, "control_hung_up"), Some("82"));
@@ -1384,6 +1448,7 @@ fn a_file_of_the_twelfth_version_is_read_without_held_cuts() {
     expected.shown.channel = None;
     expected.shown.held = None;
     expected.shown.intent = None;
+    expected.counters.stop_left = 0;
     assert_eq!(read, expected);
     let lines = report(
         Some(&located(DeviceState::Live, Whose::Ours)),
@@ -1497,6 +1562,7 @@ fn a_file_of_the_eleventh_version_is_read_without_whether_the_cut_opens_as_itsel
     expected.shown.channel = None;
     expected.shown.held = None;
     expected.shown.intent = None;
+    expected.counters.stop_left = 0;
     if let Some(CutsShown {
         newest: Some(cut), ..
     }) = expected.shown.cuts.as_mut()
@@ -1924,6 +1990,8 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "commands_aborted",
             "commands_failed",
             "last_command_failure",
+            "stop_forced",
+            "stop_left",
             "first_write_copies",
             "status_write_failures",
             "age_ms",
@@ -2418,7 +2486,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twenty_first = encode(&sample()).to_vec();
+    let mut twenty_second = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -2434,6 +2502,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("19", b"SKYZST19"),
         ("20", b"SKYZST20"),
         ("21", b"SKYZST21"),
+        ("22", b"SKYZST22"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -2449,7 +2518,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "18" => eighteenth_file(),
             "19" => nineteenth_file(),
             "20" => twentieth_file(),
-            _ => std::mem::take(&mut twenty_first),
+            "21" => twenty_first_file(),
+            _ => std::mem::take(&mut twenty_second),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -2464,7 +2534,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 21);
+    assert_eq!(VERSION, 22);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.

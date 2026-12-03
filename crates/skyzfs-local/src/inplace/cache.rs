@@ -67,7 +67,7 @@
 //!
 //! A start that acknowledges a failure (`skyzfsd serve
 //! --acknowledge-failure`) trusts no tentative mark, even in the boot
-//! that wrote them: a failed sync may have dropped their data (coding's
+//! that wrote them: a failed sync may have dropped their data (the
 //! conservative reading). Its open, before the marker goes, writes the
 //! header with no boot named ([`super::present::NO_BOOT`]) and syncs it
 //! ([`super::present::PresentMap::distrust`]; F1 of #198's review, form
@@ -91,6 +91,8 @@ pub(crate) struct CacheStart<F> {
     pub(crate) file: F,
     pub(crate) fetch: Box<dyn Fetch>,
     pub(crate) boot: [u8; 16],
+    /// The read-ahead window, in blocks ([`super::OpenOptions::read_ahead`]).
+    pub(crate) read_ahead: u64,
 }
 
 /// The channel's reads kept waiting for absent blocks, at most.
@@ -111,6 +113,8 @@ pub(crate) struct Cache<F> {
     pub(crate) map: PresentMap,
     pub(crate) file: F,
     pub(crate) fetch: Box<dyn Fetch>,
+    /// The read-ahead window, in blocks: at least one.
+    read_ahead: u64,
     /// The fetches begun and not ended: first block → count.
     fetching: BTreeMap<u64, u64>,
     /// The ranges the channel's reads wait for, oldest first, at most
@@ -122,7 +126,7 @@ pub(crate) struct Cache<F> {
     /// asker stopped waiting, so its range stays until it is asked again
     /// or [`AWAITED_KEPT`] newer ones push it out: the one cost is that a
     /// later read of exactly that range answers that fetch's error once,
-    /// which coding takes as the conservative reading over waiting
+    /// which the store takes as the conservative reading over waiting
     /// without a bound.
     awaited: VecDeque<Awaited>,
     /// The reads that wait for blocks to be present, in the order they
@@ -170,11 +174,12 @@ pub enum TakenUp {
 }
 
 impl<F> Cache<F> {
-    pub(crate) fn new(map: PresentMap, file: F, fetch: Box<dyn Fetch>) -> Self {
+    pub(crate) fn new(map: PresentMap, file: F, fetch: Box<dyn Fetch>, read_ahead: u64) -> Self {
         Self {
             map,
             file,
             fetch,
+            read_ahead: read_ahead.max(1),
             fetching: BTreeMap::new(),
             awaited: VecDeque::new(),
             reads: VecDeque::new(),
@@ -231,19 +236,55 @@ impl<D: Dir> InPlace<D> {
         };
         cache.reads.push_back(request);
         cache.figures.reads_waited += 1;
-        self.ask_fetches();
+        self.ask_fetches(true);
+        if self.mutants.has(Mutants::CACHE_WAITS_FOR_FETCH) {
+            let began = std::time::Instant::now();
+            while self.cache.as_ref().is_some_and(|c| !c.fetching.is_empty())
+                && began.elapsed() < std::time::Duration::from_secs(10)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                self.take_fetches();
+            }
+        }
     }
 
     /// Begin a fetch of every absent run that a waiting read needs and
-    /// no fetch under way covers.
-    fn ask_fetches(&mut self) {
+    /// no fetch under way covers. With `widen_last`, the read that has
+    /// just come, the last, is widened to the read-ahead: the windows
+    /// of [`Cache::read_ahead`] blocks, aligned to that size and cut at
+    /// the volume's end, that hold the read. Aligned, not centred, so
+    /// that two misses in one window ask for it once, and the windows of
+    /// misses near each other do not overlap.
+    ///
+    /// A read is widened once, when it comes; asked again, after a
+    /// fetch has ended, it asks only for its own blocks. The read-ahead
+    /// is best effort: a window that failed is not asked again for the
+    /// blocks no read waits for, and a read whose own blocks a failed
+    /// window held asks for those alone (B1 and B2 of #203's review).
+    /// The channel's read ([`InPlace::volume_read_waits`]) asks for its
+    /// own blocks only.
+    fn ask_fetches(&mut self, widen_last: bool) {
+        let volume_blocks = self.geometry.size_bytes() / BLOCK_SIZE;
         let Some(cache) = &self.cache else {
             return;
         };
+        let window = cache.read_ahead;
+        let widen_every = self.mutants.has(Mutants::CACHE_WIDEN_EVERY_ASK);
+        let widen_all_at_arrival = self.mutants.has(Mutants::CACHE_WIDEN_ON_ARRIVAL);
+        let last = cache.reads.len().saturating_sub(1);
         let mut wanted = Vec::new();
-        for request in &cache.reads {
+        for (at, request) in cache.reads.iter().enumerate() {
             if let Op::Read { offset, buf } = &request.op {
                 let (first, count) = blocks(*offset, buf.len() as u64);
+                let widen = widen_every || (widen_last && (at == last || widen_all_at_arrival));
+                let window = if widen { window } else { 1 };
+                let from = first - first % window;
+                let to = (first + count)
+                    .div_ceil(window)
+                    .saturating_mul(window)
+                    .min(volume_blocks)
+                    .max(first + count);
+                let (first, count) = (from, to - from);
                 wanted.extend(
                     cache
                         .map
@@ -329,16 +370,6 @@ impl<D: Dir> InPlace<D> {
                     Err(io::ErrorKind::InvalidData)
                 }
             });
-            if let (Some(cache), Err(kind)) = (&mut self.cache, &data) {
-                for read in &mut cache.awaited {
-                    if read.failed.is_none()
-                        && read.first < first + count
-                        && first < read.first + read.count
-                    {
-                        read.failed = Some(*kind);
-                    }
-                }
-            }
             match data {
                 Ok(data) => self.fill(first, count, &data),
                 Err(kind) => self.fail_reads(first, count, kind),
@@ -347,21 +378,40 @@ impl<D: Dir> InPlace<D> {
         self.run_reads();
     }
 
-    /// The reads that wait for a block of `first..first + count` that is
-    /// still absent fail with `kind`.
+    /// The reads that a failed fetch of `first..first + count` fails
+    /// with `kind`: the kernel's at once, and the channel's when asked
+    /// again. A read fails only where the fetch lay within its own
+    /// blocks, and a block of it is still absent. A read whose blocks in
+    /// the span are all present, as after a write, did not need the
+    /// fetch (finding 1 of #202's review; Gemini on #202). A fetch that
+    /// reached past the read's blocks was read-ahead, or another read's:
+    /// the read is not failed, and asks for its own blocks alone (B1 of
+    /// #203's review), so a block that fails fails only the reads of
+    /// it.
     fn fail_reads(&mut self, first: u64, count: u64, kind: io::ErrorKind) {
+        let overlap_only = self.mutants.has(Mutants::CACHE_FAIL_ON_WINDOW);
         let Some(cache) = &mut self.cache else {
             return;
         };
+        let end = first + count;
+        let fails = |map: &PresentMap, from: u64, n: u64| {
+            let lo = from.max(first);
+            let hi = (from + n).min(end);
+            let within = overlap_only || (from <= first && end <= from + n);
+            within && lo < hi && !map.all_present(lo, hi - lo)
+        };
+        for read in &mut cache.awaited {
+            if read.failed.is_none() && fails(&cache.map, read.first, read.count) {
+                read.failed = Some(kind);
+            }
+        }
         let mut failed = Vec::new();
         let mut kept = VecDeque::new();
         for request in std::mem::take(&mut cache.reads) {
             let hit = match &request.op {
                 Op::Read { offset, buf } => {
                     let (from, n) = blocks(*offset, buf.len() as u64);
-                    let lo = from.max(first);
-                    let hi = (from + n).min(first + count);
-                    lo < hi && !cache.map.all_present(lo, hi - lo)
+                    fails(&cache.map, from, n)
                 }
                 _ => false,
             };
@@ -473,7 +523,7 @@ impl<D: Dir> InPlace<D> {
             kept.append(&mut cache.reads);
             cache.reads = kept;
         }
-        self.ask_fetches();
+        self.ask_fetches(false);
     }
 
     /// Mark the blocks of `len` bytes at `offset` present, once their
@@ -590,7 +640,7 @@ impl<D: Dir> InPlace<D> {
     /// it. Only space is at stake: an absent block is never read from
     /// the image, and a fill or a write replaces it. A file system that
     /// cannot deallocate keeps them; another failure refuses the start
-    /// (coding's conservative reading), with nothing of the map written,
+    /// (the conservative reading), with nothing of the map written,
     /// and the next start in this boot drops them again, since the
     /// header still names another boot (or none).
     ///
@@ -609,6 +659,14 @@ impl<D: Dir> InPlace<D> {
         if boot == NO_BOOT {
             return Err("this boot's id is all zeros, which the present map reserves".into());
         }
+        // A map with no base cannot say what its absent blocks hold. A
+        // created `cache` volume always names one (`create_present`); a
+        // map without it is refused rather than read from some other
+        // commit (design D8).
+        let Some(base) = cache.map.base() else {
+            return Err("the present map names no base commit".into());
+        };
+        cache.fetch.set_base(base);
         cache
             .fetch
             .set_wake(wake.unwrap_or_else(|| std::sync::Arc::new(|| {})));

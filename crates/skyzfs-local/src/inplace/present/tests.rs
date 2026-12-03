@@ -516,3 +516,51 @@ fn copies_are_chosen_around_the_synced_and_the_covered_one() {
     assert_eq!(mark(&mut map, 4), 2);
     assert_eq!(mark(&mut map, 5), 0);
 }
+
+/// A sync covers only the pages handed out before it began, and a page
+/// left dirty is not recorded as synced by it: the header that
+/// [`PresentMap::write_begin_slots`] leaves out keeps its synced copy
+/// through the slots' sync, and its writes after it never go over that
+/// copy (finding 2 of #202's review, on A). Handed out before the
+/// slots' sync, as the store did before #202, the header would be
+/// recorded synced at a copy not yet written, and its next write but
+/// one would go over the copy that holds its newest synced version.
+/// The store's own order (`write_present`) is not seen by any test:
+/// both orders leave the same file and record once the header's sync
+/// has ended.
+#[test]
+fn a_sync_covers_only_the_pages_handed_out_before_it() {
+    let shape = shape();
+    let header_copy = |writes: &[(u64, Buf)]| {
+        writes
+            .iter()
+            .find(|(at, _)| *at < COPIES * PAGE as u64)
+            .map(|(at, _)| at / PAGE as u64)
+    };
+    for slots_first in [true, false] {
+        let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+        map.write_begin();
+        map.sync_begin();
+        map.synced(true);
+        map.set_base([1; 32]);
+        map.mark(0, 1).unwrap();
+        let first = if slots_first {
+            let slots = map.write_begin_slots();
+            assert_eq!(header_copy(&slots), None, "the header stays out");
+            assert!(map.header_dirty());
+            map.sync_begin();
+            map.synced(true);
+            map.write_begin()
+        } else {
+            let all = map.write_begin();
+            map.sync_begin();
+            map.synced(true);
+            all
+        };
+        assert_eq!(header_copy(&first), Some(1), "slots first {slots_first}");
+        map.set_base([2; 32]);
+        let next = header_copy(&map.write_begin());
+        let expected = if slots_first { 2 } else { 0 };
+        assert_eq!(next, Some(expected), "slots first {slots_first}");
+    }
+}

@@ -61,9 +61,24 @@ fn start_cache(
     boot: [u8; 16],
     acknowledge: bool,
 ) -> Result<(InPlace<SimDisk>, FakeControl), String> {
+    start_cache_with(disk, mutants, io, boot, acknowledge, Some(BLOCK))
+}
+
+/// [`start_cache`], with a read-ahead window of `read_ahead` bytes
+/// (`None`: the default). The tests above ask for one block of it, that
+/// is none, so that each fetch is the read's own blocks.
+fn start_cache_with(
+    disk: &SimDisk,
+    mutants: u128,
+    io: IoMode,
+    boot: [u8; 16],
+    acknowledge: bool,
+    read_ahead: Option<u64>,
+) -> Result<(InPlace<SimDisk>, FakeControl), String> {
     let options = OpenOptions {
         acknowledge_failure: acknowledge,
         io,
+        read_ahead,
         ..OpenOptions::default()
     };
     let lock = lock(disk).map_err(|e| e.to_string())?;
@@ -124,6 +139,9 @@ fn a_cache_volume_reads_the_base_where_nothing_is_present() {
         let disk = cache_disk(1, 0);
         let (mut store, control) = start_cache(&disk, 0, io, BOOT, false).expect("starts");
         assert_eq!(store.cache_base(), Some(COMMIT));
+        // The fetch reads the commit the map names, and no other (design
+        // D8: never the head or the row).
+        assert_eq!(control.base(), Some(COMMIT));
         let done = run(&mut store, 1, read_op(254, 4));
         assert!(done.result.is_ok());
         let got = done.buf.expect("a buffer");
@@ -464,9 +482,12 @@ fn a_short_fetch_fills_nothing() {
 /// A fetch that answers for fewer blocks than it was asked for, with
 /// content of its own length, fills nothing and fails the whole span it
 /// was begun with (Gemini on #198 at 3ec215c): its first block is not
-/// filled, and no block of the span is left absent with no fetch to
-/// wait for. The defect would fill block 40 and leave the read of 41
-/// waiting for ever.
+/// filled. The defect, which trusts the answer's own count, fills block
+/// 40 and fetches block 41 again, so the read ends with the base's
+/// content rather than the error. (An answer for another `first` is
+/// dropped, and its span stays under way until the fetch answers it as
+/// [`crate::fetch::Fetch`] promises: a fetch that never answers is a
+/// hold, design §4.1.)
 #[test]
 fn a_fetch_that_answers_for_another_count_fails_its_whole_span() {
     let disk = cache_disk(57, 0);
@@ -484,6 +505,258 @@ fn a_fetch_that_answers_for_another_count_fails_its_whole_span() {
     let c = completed(&mut store, &mut done, 2);
     assert!(c.result.is_ok(), "{:?}", c.result);
     assert_eq!(control.asked(), vec![(40, 2), (40, 1)], "not filled");
+}
+
+/// A fetch that answers for fewer blocks than it was asked for is
+/// judged against the span it was begun with (finding 2 of #202's
+/// review; Gemini on #202): the read of 40..42, which that span lay
+/// within, fails; the reads of block 40 alone and of block 41 alone,
+/// which waited for it, did not ask for it and fetch their own blocks
+/// (B1 of #203's review). The defect takes the answer's count as the
+/// span, which lies within the read of 40 alone, and fails it too.
+#[test]
+fn a_fetch_that_answers_for_another_count_is_judged_by_the_span_begun() {
+    let disk = cache_disk(60, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    control.miscount(40, true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(40, 2));
+    store.poll(&mut done);
+    submit(&mut store, 2, read_op(40, 1));
+    submit(&mut store, 3, read_op(41, 1));
+    store.poll(&mut done);
+    assert_eq!(control.asked(), vec![(40, 2)], "40 and 41 wait for 40..42");
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_err(), "request 1: {:?}", c.result);
+    for (id, block) in [(2, 40), (3, 41)] {
+        let c = completed(&mut store, &mut done, id);
+        assert!(c.result.is_ok(), "request {id}: {:?}", c.result);
+        assert_eq!(c.buf.expect("a buffer").to_vec(), base_of(block));
+    }
+    let mut asked = control.asked();
+    asked.sort_unstable();
+    assert_eq!(asked, vec![(40, 1), (40, 2), (41, 1)]);
+}
+
+/// A read's answer, and the fetches asked meanwhile as (first, count).
+type ReadAndAsked = (Result<Vec<u8>, BlkError>, Vec<(u64, u64)>);
+
+/// A failed block fails only the reads of it, and not the reads of the
+/// other blocks of its read-ahead window (B1 of #203's review): the
+/// window 64..128 fails for block 65, and the read of block 70 asks for
+/// its own block alone and reads it. A read of block 65 fails. Gives
+/// what the read of 70 gave, and what was asked.
+fn a_failed_block_in_a_window(mutants: u128) -> ReadAndAsked {
+    let disk = cache_disk(63, 0);
+    let (mut store, control) =
+        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None).expect("starts");
+    control.fail(65, Some(io::ErrorKind::NotFound));
+    let read = content(&mut store, 70);
+    let asked = control.asked();
+    assert_eq!(
+        content(&mut store, 65),
+        Err(BlkError::Io(io::ErrorKind::NotFound))
+    );
+    assert!(!store.is_failed());
+    (read, asked)
+}
+
+#[test]
+fn a_failed_block_fails_only_the_reads_of_it() {
+    let (read, asked) = a_failed_block_in_a_window(0);
+    assert_eq!(read, Ok(base_of(70)));
+    assert_eq!(asked, vec![(64, 64), (70, 1)]);
+}
+
+#[test]
+fn the_window_test_notices_a_window_that_fails_its_reads() {
+    let (read, _) = a_failed_block_in_a_window(Mutants::CACHE_FAIL_ON_WINDOW);
+    assert_eq!(read, Err(BlkError::Io(io::ErrorKind::NotFound)));
+}
+
+/// A read is widened to its window once, when it comes (B2 of #203's
+/// review): a window split by a present block into a head under way
+/// and a tail that fails is not asked again for the tail, which no read
+/// waits for. The read ends when its head does. Gives the fetches
+/// asked while the head was held.
+fn a_failed_tail(mutants: u128) -> Vec<(u64, u64)> {
+    let disk = cache_disk(64, 0);
+    let (mut store, control) =
+        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None).expect("starts");
+    assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+    control.hold_block(64, true);
+    control.fail(101, Some(io::ErrorKind::NotFound));
+    let mut done = Vec::new();
+    submit(&mut store, 2, read_op(64, 1));
+    for _ in 0..20 {
+        store.poll(&mut done);
+    }
+    let asked = control.asked();
+    // Under the defect the tail is asked for at every poll: the fetches
+    // are held from here on, so that the read is collected.
+    control.hold(true);
+    control.hold_block(64, false);
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 2);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    assert_eq!(c.buf.expect("a buffer").to_vec(), base_of(64));
+    asked
+}
+
+#[test]
+fn a_failed_read_ahead_tail_is_not_asked_again() {
+    assert_eq!(a_failed_tail(0), vec![(64, 36), (101, 27)]);
+}
+
+#[test]
+fn the_tail_test_notices_a_read_widened_at_every_ask() {
+    let asked = a_failed_tail(Mutants::CACHE_WIDEN_EVERY_ASK);
+    assert!(asked.len() > 2, "{asked:?}");
+}
+
+/// A read is widened when it comes, and only it: the reads that wait
+/// already are not widened again when another read comes (N1 of the
+/// next look at #203). In [`a_failed_tail`]'s setup, a read of block
+/// 300, in another window, comes while the read of 64 waits for its
+/// head. The tail 101..128 is not asked again; the read of 300 brings
+/// its own window. Gives the fetches asked until then.
+fn a_failed_tail_and_another_read(mutants: u128) -> Vec<(u64, u64)> {
+    let disk = cache_disk(64, 0);
+    let (mut store, control) =
+        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None).expect("starts");
+    assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+    control.hold_block(64, true);
+    control.fail(101, Some(io::ErrorKind::NotFound));
+    let mut done = Vec::new();
+    submit(&mut store, 2, read_op(64, 1));
+    for _ in 0..20 {
+        store.poll(&mut done);
+    }
+    let c = run(&mut store, 3, read_op(300, 1));
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    assert_eq!(c.buf.expect("a buffer").to_vec(), base_of(300));
+    let asked = control.asked();
+    control.hold(true);
+    control.hold_block(64, false);
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 2);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    asked
+}
+
+#[test]
+fn another_read_does_not_widen_the_reads_that_wait() {
+    let asked = a_failed_tail_and_another_read(0);
+    assert_eq!(asked, vec![(64, 36), (101, 27), (256, 64)]);
+}
+
+#[test]
+fn the_tail_test_notices_a_waiting_read_widened_at_each_arrival() {
+    // The defect: every waiting read is widened whenever a read comes.
+    let mutants = Mutants::CACHE_WIDEN_ON_ARRIVAL;
+    let asked = a_failed_tail_and_another_read(mutants);
+    let tails = asked.iter().filter(|&&a| a == (101, 27)).count();
+    assert!(tails > 1, "{asked:?}");
+}
+
+/// An answer for a fetch that is not under way is dropped: it fills
+/// nothing, and the fetch begun goes on (finding 2 of #202's review).
+/// The defect takes it as the answer of a fetch, and block 41 reads the
+/// stray answer's bytes.
+#[test]
+fn an_answer_for_no_fetch_under_way_is_dropped() {
+    let disk = cache_disk(62, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(40, 2));
+    store.poll(&mut done);
+    control.stray(41, 1, 0xab);
+    for _ in 0..4 {
+        store.poll(&mut done);
+    }
+    assert!(done.is_empty(), "the read waits for its own fetch");
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    let got = c.buf.expect("a buffer").to_vec();
+    assert_eq!(got[..BLOCK_USIZE], base_of(40)[..]);
+    assert_eq!(got[BLOCK_USIZE..], base_of(41)[..], "not the stray bytes");
+    assert_eq!(control.asked(), vec![(40, 2)]);
+}
+
+/// A failed fetch answers a waiting channel read only where a block
+/// they share is still absent (finding 1 of #202's review; Gemini on
+/// #202): a write made block 300 present before the fetch of 300
+/// failed, and the read of 300..302 waits only for 301's fetch, which
+/// is under way. It is not answered with the error of a fetch it did
+/// not need, and reads 300 and 301 once that fetch ends.
+#[test]
+fn a_failed_fetch_answers_no_channel_read_whose_shared_blocks_are_present() {
+    let disk = cache_disk(59, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut done = Vec::new();
+    let mut one = Buf::zeroed(1);
+    assert_eq!(store.read_volume(300, &mut one).ok(), Some(false));
+    assert!(run(&mut store, 1, write_op(300, 1, 0x55)).result.is_ok());
+    control.fail(300, Some(io::ErrorKind::TimedOut));
+    control.hold(false);
+    control.hold(true);
+    let mut two = Buf::zeroed(2);
+    assert_eq!(store.read_volume(300, &mut two).ok(), Some(false));
+    assert_eq!(control.asked(), vec![(300, 1), (301, 1)]);
+    store.poll(&mut done);
+    let asked = store.read_volume(300, &mut two).map_err(|e| e.kind());
+    assert_eq!(asked.ok(), Some(false), "not the failed fetch's error");
+    assert_eq!(store.read_volume(300, &mut one).ok(), Some(true));
+    assert_eq!(one[..], [0x55; BLOCK_USIZE]);
+    control.hold(false);
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut two).ok(), Some(true));
+    assert_eq!(two[..BLOCK_USIZE], [0x55; BLOCK_USIZE]);
+    assert_eq!(two[BLOCK_USIZE..], base_of(301)[..]);
+}
+
+/// The kernel's twin of the test above (the review of #202's fixes,
+/// its point 2): a fetch of block 300 begun before a write made 300
+/// present fails while the kernel's read of 300..302 waits only for
+/// 301's fetch. The read is not failed with the error of a fetch it did
+/// not need, and ends with the write's block and the base's 301 once
+/// that fetch ends. The defect fails a kernel read without asking
+/// whether the failed block is still absent.
+#[test]
+fn a_failed_fetch_fails_no_kernel_read_whose_shared_blocks_are_present() {
+    let disk = cache_disk(59, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut done = Vec::new();
+    let mut one = Buf::zeroed(1);
+    assert_eq!(store.read_volume(300, &mut one).ok(), Some(false));
+    assert!(run(&mut store, 1, write_op(300, 1, 0x55)).result.is_ok());
+    control.fail(300, Some(io::ErrorKind::TimedOut));
+    control.hold(false);
+    control.hold(true);
+    submit(&mut store, 2, read_op(300, 2));
+    assert_eq!(control.asked(), vec![(300, 1), (301, 1)]);
+    store.poll(&mut done);
+    assert!(
+        done.iter().all(|c| c.id.0 != 2),
+        "the read was answered while 301 was fetched: {:?}",
+        done.iter().map(|c| (c.id.0, c.result)).collect::<Vec<_>>()
+    );
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 2);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    let got = c.buf.expect("a buffer").to_vec();
+    assert_eq!(got[..BLOCK_USIZE], [0x55; BLOCK_USIZE]);
+    assert_eq!(got[BLOCK_USIZE..], base_of(301)[..]);
 }
 
 /// A cut of a `cache` volume counts as changed only blocks a write made
@@ -727,6 +1000,156 @@ fn a_cache_volume_starts_only_with_its_map_and_a_fetch() {
         .expect("lists")
         .iter()
         .any(|name| name == PRESENT_NAME));
+}
+
+/// A fetch that takes 100 ms, as a GET from a distant store does, delays
+/// no read or write of present blocks: the store asks for it and goes
+/// on, and no thread that serves requests waits for it (the lead's
+/// ruling on M3.1b). The defect waits for it on the queue's thread.
+fn a_slow_fetch_delays(mutants: u128) -> Result<(), String> {
+    let disk = cache_disk(11, 0);
+    let (mut store, control) = start_cache(&disk, mutants, IoMode::default(), BOOT, false)?;
+    for (id, block) in [(1, 10), (2, 11)] {
+        if run(&mut store, id, write_op(block, 1, 0x77))
+            .result
+            .is_err()
+        {
+            return Err("a write failed".into());
+        }
+    }
+    control.delay(Some(Duration::from_millis(100)));
+    let mut done = Vec::new();
+    submit(&mut store, 3, read_op(300, 1));
+    submit(&mut store, 4, read_op(10, 1));
+    submit(&mut store, 5, write_op(11, 1, 0x78));
+    let read = completed(&mut store, &mut done, 4);
+    let write = completed(&mut store, &mut done, 5);
+    let present_done = std::time::Instant::now();
+    if read.buf.map(|b| b.to_vec()) != Some(vec![0x77; BLOCK_USIZE]) || write.result.is_err() {
+        return Err("the present block's read or write went wrong".into());
+    }
+    let absent = completed(&mut store, &mut done, 3);
+    if absent.buf.map(|b| b.to_vec()) != Some(base_of(300)) {
+        return Err("the absent block read other than the base".into());
+    }
+    match control.ended_at().first() {
+        Some(&ended) if present_done < ended => Ok(()),
+        Some(_) => Err("the present block's read and write ended after the fetch".into()),
+        None => Err("no fetch ended".into()),
+    }
+}
+
+#[test]
+fn a_slow_fetch_delays_no_request_on_present_blocks() {
+    a_slow_fetch_delays(0).expect("not delayed");
+}
+
+#[test]
+fn the_slow_fetch_test_notices_a_wait_on_the_queues_thread() {
+    assert_eq!(
+        a_slow_fetch_delays(Mutants::CACHE_WAITS_FOR_FETCH),
+        Err("the present block's read and write ended after the fetch".to_owned())
+    );
+}
+
+/// A miss fetches the window of the read-ahead that holds it (M3.1b;
+/// the lead's (b): 256 KiB by default), less what is present or being
+/// fetched, and the volume's end bounds it.
+#[test]
+fn a_miss_fetches_the_window_around_it() {
+    let disk = cache_disk(9, 0);
+    let (mut store, control) =
+        start_cache_with(&disk, 0, IoMode::default(), BOOT, false, None).expect("starts");
+    assert_eq!(content(&mut store, 70).expect("reads"), base_of(70));
+    assert_eq!(control.asked(), vec![(64, 64)], "256 KiB, aligned");
+    // The window is filled: a read in it asks nothing more.
+    assert_eq!(content(&mut store, 127).expect("reads"), base_of(127));
+    assert_eq!(control.asked().len(), 1);
+    // A present block in a window is left out of its fetch.
+    let done = run(&mut store, 1, write_op(130, 1, 0x5a));
+    assert!(done.result.is_ok());
+    assert_eq!(content(&mut store, 129).expect("reads"), base_of(129));
+    assert_eq!(control.asked()[1..], [(128, 2), (131, 61)]);
+    assert_eq!(
+        content(&mut store, 130).expect("reads"),
+        vec![0x5a; BLOCK_USIZE]
+    );
+    // A read that spans two windows fetches both; the end of the volume
+    // (512 blocks) bounds the last.
+    let done = run(&mut store, 2, read_op(447, 2));
+    assert!(done.result.is_ok());
+    assert_eq!(control.asked()[3..], [(384, 128)]);
+    drop(store);
+    // 64 KiB, the least the daemon serves with.
+    disk.kill();
+    let (mut store, control) =
+        start_cache_with(&disk, 0, IoMode::default(), LATER, false, Some(64 * 1024))
+            .expect("starts");
+    assert_eq!(content(&mut store, 20).expect("reads"), base_of(20));
+    assert_eq!(control.asked(), vec![(16, 16)]);
+    drop(store);
+    // 96 KiB, 24 blocks, which do not divide the volume: the last
+    // window is cut at its end.
+    disk.kill();
+    let (mut store, control) =
+        start_cache_with(&disk, 0, IoMode::default(), THIRD, false, Some(96 * 1024))
+            .expect("starts");
+    assert_eq!(content(&mut store, 510).expect("reads"), base_of(510));
+    assert_eq!(control.asked(), vec![(504, 8)]);
+}
+
+/// A window the store does not take refuses the open: under a block,
+/// over 1 MiB, or not a whole number of blocks.
+#[test]
+fn a_read_ahead_out_of_range_refuses_the_open() {
+    let disk = cache_disk(10, 0);
+    for bytes in [0, BLOCK - 1, BLOCK + 1, 1024 * 1024 + BLOCK] {
+        let options = OpenOptions {
+            read_ahead: Some(bytes),
+            ..OpenOptions::default()
+        };
+        let lock = lock(&disk).expect("locks");
+        match Opened::open_with(disk.clone(), lock, options, Mutants(0)) {
+            Err((OpenError::InvalidConfig, _)) => {}
+            Err((other, _)) => panic!("{bytes}: {other}"),
+            Ok(_) => panic!("{bytes}: opened"),
+        }
+    }
+    for bytes in [BLOCK, 1024 * 1024] {
+        let options = OpenOptions {
+            read_ahead: Some(bytes),
+            ..OpenOptions::default()
+        };
+        let lock = lock(&disk).expect("locks");
+        assert!(Opened::open_with(disk.clone(), lock, options, Mutants(0)).is_ok());
+    }
+}
+
+/// A map that names no base is refused at the start, and its absent
+/// blocks are not read from some other commit (design D8). This version
+/// never writes one; the test writes it by hand.
+#[test]
+fn a_map_that_names_no_base_refuses_the_start() {
+    use super::super::present::{PresentMap, Shape};
+    let disk = cache_disk(8, 0);
+    let identity = opened(&disk, false, IoMode::default())
+        .expect("opens")
+        .volume()
+        .identity;
+    disk.kill();
+    let shape = Shape::for_volume(identity, 2 * 1024 * 1024 / BLOCK);
+    let mut map = PresentMap::new(shape, [0; 16], Mutants(0));
+    {
+        let mut file = disk.open(PRESENT_NAME).expect("opens");
+        for (at, page) in map.write_begin() {
+            file.write_at(at, &page).expect("writes");
+        }
+        file.sync().expect("syncs");
+    }
+    match start_cache(&disk, 0, IoMode::default(), BOOT, false) {
+        Err(why) => assert!(why.contains("no base"), "{why}"),
+        Ok(_) => panic!("started with no base"),
+    }
 }
 
 fn opened_err(disk: &SimDisk) -> OpenError {
@@ -1311,7 +1734,7 @@ fn every_start_cut_short(mutants: u128) -> Result<(), String> {
     /// The disk's seeds a death after a failed sync is tried with: a
     /// failed sync drops each unsynced sector or not at random, and only
     /// a death keeps the boot, so one seed tries one choice.
-    const DISK_SEEDS: u64 = 12;
+    const DISK_SEEDS: u64 = 24;
     let kinds = [
         CutShort::SameBoot,
         CutShort::OtherBoot,

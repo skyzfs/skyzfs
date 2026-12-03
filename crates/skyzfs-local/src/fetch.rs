@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use skyzfs_blk::{Buf, BLOCK_USIZE};
 
@@ -35,6 +36,15 @@ pub struct Fetched {
 /// The fetch of a `cache` volume's base: see the [module
 /// documentation](self).
 pub trait Fetch: Send {
+    /// Be told the base: the commit the volume's present map names, whose
+    /// blocks every fetch brings. At the start, before the first
+    /// [`Fetch::begin`]. Told again, it applies to the fetches begun
+    /// after it, and one under way ends against the base it began with.
+    /// The map is the one authority on it (design D8: the fetch opens the
+    /// base at that commit, never at the volume's head or its row), so
+    /// the fetch takes it from the store and is not told it apart.
+    fn set_base(&mut self, commit: [u8; 32]);
+
     /// Be told the store's wake, once, before the first
     /// [`Fetch::begin`].
     fn set_wake(&mut self, wake: Wake);
@@ -65,6 +75,8 @@ pub struct FakeControl {
 
 struct Shared {
     base: BaseContent,
+    /// The commit [`Fetch::set_base`] named.
+    commit: Option<[u8; 32]>,
     wake: Option<Wake>,
     /// While held, fetches begun wait here ("object storage out of
     /// reach").
@@ -77,10 +89,18 @@ struct Shared {
     asked: Vec<(u64, u64)>,
     /// Blocks whose fetch brings a block fewer than it was asked for.
     short: BTreeSet<u64>,
+    /// How long a fetch takes, on a thread of its own, as a GET to a
+    /// distant store does; `None`: it ends in [`Fetch::begin`].
+    delay: Option<Duration>,
+    /// When each fetch ended, in order.
+    ended_at: Vec<Instant>,
     /// Blocks whose fetch answers for a block fewer than it was asked
     /// for, with content of that length: a fetch that breaks its
     /// contract.
     miscount: BTreeSet<u64>,
+    /// Blocks a fetch that covers one of waits for, as with
+    /// [`FakeControl::hold`], while others end.
+    held_blocks: BTreeSet<u64>,
 }
 
 impl FakeFetch {
@@ -88,6 +108,7 @@ impl FakeFetch {
     pub fn new(base: BaseContent) -> (Self, FakeControl) {
         let shared = Arc::new(Mutex::new(Shared {
             base,
+            commit: None,
             wake: None,
             held: false,
             pending: BTreeMap::new(),
@@ -95,7 +116,10 @@ impl FakeFetch {
             failing: BTreeMap::new(),
             asked: Vec::new(),
             short: BTreeSet::new(),
+            delay: None,
+            ended_at: Vec::new(),
             miscount: BTreeSet::new(),
+            held_blocks: BTreeSet::new(),
         }));
         (
             Self {
@@ -113,6 +137,29 @@ fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
 }
 
 impl Shared {
+    /// Whether a fetch of `first..first + count` is held back now.
+    fn holds(&self, first: u64, count: u64) -> bool {
+        self.held
+            || self
+                .held_blocks
+                .range(first..first + count)
+                .next()
+                .is_some()
+    }
+
+    /// End the fetches held back that are held no longer.
+    fn release(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for (first, count) in pending {
+            if self.holds(first, count) {
+                self.pending.insert(first, count);
+            } else {
+                self.end(first, count);
+            }
+        }
+        self.wake();
+    }
+
     fn end(&mut self, first: u64, asked: u64) {
         let miscount = self.miscount.range(first..first + asked).next().is_some();
         let count = asked - u64::from(miscount && asked > 1);
@@ -133,6 +180,7 @@ impl Shared {
             }
         };
         self.ended.push(Fetched { first, count, data });
+        self.ended_at.push(Instant::now());
     }
 
     fn wake(&self) {
@@ -143,6 +191,10 @@ impl Shared {
 }
 
 impl Fetch for FakeFetch {
+    fn set_base(&mut self, commit: [u8; 32]) {
+        lock(&self.shared).commit = Some(commit);
+    }
+
     fn set_wake(&mut self, wake: Wake) {
         lock(&self.shared).wake = Some(wake);
     }
@@ -150,7 +202,21 @@ impl Fetch for FakeFetch {
     fn begin(&mut self, first: u64, count: u64) {
         let mut shared = lock(&self.shared);
         shared.asked.push((first, count));
-        if shared.held {
+        if let Some(delay) = shared.delay {
+            let delayed = self.shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let mut shared = lock(&delayed);
+                if shared.holds(first, count) {
+                    shared.pending.insert(first, count);
+                } else {
+                    shared.end(first, count);
+                    shared.wake();
+                }
+            });
+            return;
+        }
+        if shared.holds(first, count) {
             shared.pending.insert(first, count);
             return;
         }
@@ -170,10 +236,19 @@ impl FakeControl {
         let mut shared = lock(&self.shared);
         shared.held = held;
         if !held {
-            for (first, count) in std::mem::take(&mut shared.pending) {
-                shared.end(first, count);
-            }
-            shared.wake();
+            shared.release();
+        }
+    }
+
+    /// Hold back the fetches that cover block `block`, begun from now
+    /// on, while others end; or, with `false`, let them end.
+    pub fn hold_block(&self, block: u64, held: bool) {
+        let mut shared = lock(&self.shared);
+        if held {
+            shared.held_blocks.insert(block);
+        } else {
+            shared.held_blocks.remove(&block);
+            shared.release();
         }
     }
 
@@ -209,9 +284,40 @@ impl FakeControl {
         }
     }
 
+    /// End a fetch that was never begun: an answer for `count` blocks
+    /// from `first`, each filled with `byte`, as a fetch that breaks its
+    /// contract might give.
+    pub fn stray(&self, first: u64, count: u64, byte: u8) {
+        let mut shared = lock(&self.shared);
+        let mut buf = Buf::zeroed(count as usize);
+        buf.fill(byte);
+        shared.ended.push(Fetched {
+            first,
+            count,
+            data: Ok(buf),
+        });
+        shared.wake();
+    }
+
     /// The fetches begun so far, `(first, count)`, in order.
     pub fn asked(&self) -> Vec<(u64, u64)> {
         lock(&self.shared).asked.clone()
+    }
+
+    /// Let each fetch begun from now on take `delay` on a thread of its
+    /// own before it ends, or, with `None`, end at once.
+    pub fn delay(&self, delay: Option<Duration>) {
+        lock(&self.shared).delay = delay;
+    }
+
+    /// When each fetch ended, in order.
+    pub fn ended_at(&self) -> Vec<Instant> {
+        lock(&self.shared).ended_at.clone()
+    }
+
+    /// The base commit the store named, if it has.
+    pub fn base(&self) -> Option<[u8; 32]> {
+        lock(&self.shared).commit
     }
 
     /// The fetches begun and held back.

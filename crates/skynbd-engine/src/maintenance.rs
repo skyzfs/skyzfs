@@ -571,14 +571,8 @@ pub async fn commit_extents<S: ObjectStore>(
     commit_hash: &CommitHash,
 ) -> Result<Vec<skynbd_types::Extent>> {
     let resolver = crate::Resolver::for_volume(store, vol).await?;
-    let commit = Commit::decode(
-        &resolver
-            .get(store, &|v| keys::commit(v, commit_hash), None)
-            .await?,
-    )?;
-    let ibytes = resolver
-        .get(store, &|v| keys::node(v, &commit.shard_index), None)
-        .await?;
+    let commit = Commit::decode(&resolver.get_commit(store, commit_hash).await?)?;
+    let ibytes = resolver.get_node(store, &commit.shard_index).await?;
     let Node::ShardIndex(shards) = Node::decode(&ibytes)? else {
         return Err(EngineError::Corrupt(
             "shard index is not a ShardIndex node".into(),
@@ -586,14 +580,12 @@ pub async fn commit_extents<S: ObjectStore>(
     };
     let mut out = Vec::new();
     for root in shards.iter().flatten() {
-        let nbytes = resolver.get(store, &|v| keys::node(v, root), None).await?;
+        let nbytes = resolver.get_node(store, root).await?;
         match Node::decode(&nbytes)? {
             leaf @ Node::Leaf(_) => out.extend(leaf.leaf_extents()?),
             Node::Internal(children) => {
                 for (_, child) in children {
-                    let lbytes = resolver
-                        .get(store, &|v| keys::node(v, &child), None)
-                        .await?;
+                    let lbytes = resolver.get_node(store, &child).await?;
                     out.extend(Node::decode(&lbytes)?.leaf_extents()?);
                 }
             }
