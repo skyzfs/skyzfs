@@ -701,10 +701,17 @@ def judged_so_far(results, counts, premises, said):
     """The lines of a run that ended in the rig's error outside a prefix ->
     (lines, exit code): the prefixes checked so far judged as judge() does,
     the error last, and the control not tried. A verdict already reached is
-    not lost to a later error (review of #201, D12)."""
+    not lost to a later error (review of #201, D12). Where judge() itself
+    raises, only the rig's line is left, and the exit is 2 (third look at
+    #201, N3): a fault of the judge is never a verdict."""
     lines = []
     if results and counts is not None and premises is not None:
-        lines = [ln for ln in judge(results, None, counts, premises)[0] if ln[0] != 'ctl_map']
+        try:
+            lines = [ln for ln in judge(results, None, counts, premises)[0] if ln[0] != 'ctl_map']
+        except Exception as e:  # noqa: BLE001 - any fault of the judge is the rig's
+            lines = [('rig_judge', 'ERROR', 'rig', f'the judge failed on the prefixes so far: {e!r}')]
+            lines.append(('rig', 'ERROR', 'rig', said))
+            return lines, 2
         lines.append(('ctl_map', 'ERROR', 'rig', "not tried: the run ended in the rig's error"))
     lines.append(('rig', 'ERROR', 'rig', said))
     if premises is not None and not all(ok for _, ok, _ in premises):

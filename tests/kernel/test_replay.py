@@ -1283,6 +1283,27 @@ class Log(unittest.TestCase):
         self.assertEqual(said, 'pid 999999 of its group: stat D; wchan txg_wait_synced')
         self.assertIn('left behind: pid 999999 of its group', out)
 
+    def test_run_waits_for_the_group_to_end_after_the_kill(self):
+        # Third look at #201, N2: a member still exiting when the child is
+        # reaped is waited for, not recorded as left behind.
+        polls = []
+
+        def ending(pgid):
+            polls.append(pgid)
+            return [pgid, 999999] if len(polls) < 3 else []
+        saved = (replay_check.KILL_WAIT_S, replay_check.group_left)
+        replay_check.KILL_WAIT_S, replay_check.group_left = 5, ending
+        n = len(replay_check.LEFT_BEHIND)
+        try:
+            rc, out, t = replay_check.run(['sh', '-c', 'sleep 60 & wait'], timeout=1)
+        finally:
+            replay_check.KILL_WAIT_S, replay_check.group_left = saved
+        self.assertEqual(rc, 124)
+        self.assertEqual(len(replay_check.LEFT_BEHIND), n)
+        self.assertNotIn('left behind', out)
+        self.assertEqual(len(polls), 3)
+        self.assertLess(t, 4)
+
     def test_run_leaves_alone_what_a_command_that_ended_started(self):
         # A set-up command may start a server in the background.
         rc, out, _ = replay_check.run(['sh', '-c', 'sleep 30 > /dev/null 2>&1 & echo $!'], timeout=20)

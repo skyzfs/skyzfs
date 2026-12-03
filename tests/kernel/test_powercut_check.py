@@ -502,6 +502,22 @@ class Later(unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+    def test_a_judge_that_raises_leaves_the_rigs_line_alone(self):
+        """Third look at #201, N3: a fault of judge() is the rig's, exit 2."""
+        results = [res(10, ok=False, failed='files', detail='1 missing')]
+        saved = pc.judge
+
+        def broken(*a, **k):
+            raise KeyError('n')
+        pc.judge = broken
+        try:
+            lines, code = pc.judged_so_far(results, Judge.COUNTS, Judge.OK, 'boom')
+        finally:
+            pc.judge = saved
+        self.assertEqual(code, 2)
+        self.assertEqual([k for k, _, _, _ in lines], ['rig_judge', 'rig'])
+        self.assertIn("KeyError('n')", lines[0][3])
+
 class Serve(unittest.TestCase):
     """serve()'s set-up: each prefix is the node after a power cut, with the
     bucket as at the freeze and a new boot (plants of the review of #201)."""
