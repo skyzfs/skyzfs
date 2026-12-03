@@ -9,7 +9,7 @@ Head `ac3a050` on `skyzfs-testing`, two commits (`350d06d`, `ac3a050`) on `a0572
 - Node B's `decode_row`, `encode_row`, `row_line`, `row_spec` and `row_holds` read and write version 3 as #212's `row.rs` does: version 2's 66 bytes, then the 16-byte token at 66..82, 82 bytes in all, little-endian version, no checksum.
 - I merged this branch with #212's head in scratch and ran a v3 cross-test against the uploader's own codec (S-1): the two agree, both ways and at every length I tried.
 - Each of the plants I made in the version table and the token's offset is caught by a test named for it. Two plants survive, and neither is a defect (S-2, N-1).
-- Gates are green. CI at the head is green as far as it has run (below), but none of it drives a version-3 row.
+- Gates are green. CI at the head is complete, and every rig that reads node B's row ended with worst exit 0. None of it drives a version-3 row.
 
 **Not this PR's to block, but say it to the lead:** a version-3 row has still not met node B on a kernel. Under the ruling (a), that run is the cache rig on #212 once #212 takes `zfs-topology` in with this branch. It gates #212's merge, not this one. It can also run today, by dispatch, without waiting for either merge (see "A rig run on version 3").
 
@@ -176,7 +176,30 @@ I see nothing else in that path that reads the token.
 
 ### CI at ac3a050, read job by job (tables from the job logs)
 
-CI_SECTION
+All 13 `pull_request` runs are complete.
+
+**The rigs that read node B's row ran, and each ended with worst exit 0.**
+
+- **Cache rig, `ubuntu-26.04` and `ubuntu-26.04-arm`:** all six courses ran.
+  - `cput`, `cpend`, `cswap` and `cadv`: 16 ok each.
+  - `ckill`: 14 ok.
+  - `cnodesc`: `nodesc_moved`, `nodesc_state` and `nodesc_no_commit` ok. So the guarded `move-head` and `set-row` work through the new `row_holds`, on version-2 rows.
+  - Each CAUGHT line is a control.
+- **Cut rig on the daemon (`record through skyzfsd`), `ubuntu-26.04`, `ubuntu-26.04-arm` and `ubuntu-26.04-upload`.** The upload job runs the watcher, and all eight courses pass every `upload_*` line: life, umoved, urow, ukill, ulease, ulost, uv1 and uv1moved.
+- **Publish rig, `ubuntu-26.04`:** `pin_watcher_reads` ok.
+- **Agent rig:** all ten courses on `ubuntu-26.04`, `bd` included. `k` took 43 minutes against 28 on #212's run; it is the only slow one, and runner noise as far as I can tell.
+- **Restore rig, both images.** Its NA lines are the ones the rig expects (M3.1, N4).
+- **Node B rig, both images.** Its CAUGHT lines are its controls.
+
+**The rest:** `ci` (lint, test, unit-arm64, shellcheck, s3-backends, chart-lint), `coverage` and `e2e` are all green.
+
+**What the author cancelled, and why that is right.** The comment on the pull request lists them. Of these:
+
+- The kernel probe, the daemon rig and the replay rig use none of the four files this pull request changes.
+- The cut rig on the reference server runs without uploads, so it starts neither node B nor the watcher. It is triggered by `tests/kernel/cut*`, which also matches `cut_watch.py`, and not only by `test_cut*` as the comment says.
+- The `push` runs are replaced by the `pull_request` runs.
+
+**Codex** had posted nothing when I last read the pull request.
 
 ### A rig run on version 3
 
