@@ -1,0 +1,147 @@
+# shellcheck shell=bash
+# The restore rig's course (M3 N2; design §5.4 and §9 (d)): the real
+# agent (bins/skyzfs-agent, built with its test hooks) publishes pool@T
+# of a real pool whose device the real daemon serves with its uploads
+# (cut-record.sh's CUT_UPLOAD=1), and the cut that publishes T is one
+# taken after the pool changed past T: datasets renamed, moved beneath a
+# dataset made after T, made after T, their files and their local
+# properties changed, a newer snapshot taken and held with the agent's
+# tag. restore_check.py (the course's CUT_CHECK) then restores and
+# browses snap/T on node B, which has only the bucket, with the stand-in
+# restore_agent.py, and holds what it sees against node A's facts at T.
+# Sourced by cut-record.sh, which calls the course by name (rec_rlater).
+#
+# How the cut comes to be later than T: object storage is frozen
+# (CUT_S3_DOWN) and a group is synced, so that the uploader is held on a
+# cut from before T; the agent's publish takes pool@T and asks the
+# daemon, and pends (`asked:after`); the rig reads node A's facts at T,
+# makes the changes, takes and holds the newer snapshot, syncs, waits
+# for the daemon to take its cut, and thaws the store (CUT_S3_UP). The
+# uploader commits the cut it held (before T: it publishes nothing) and
+# then the newest, past the changes, which publishes T. The check's
+# premise is that the row's group is at or past the newer snapshot's.
+#
+# Its files are in DIR/r:
+# - agent/: the agent's directory of the volume; trace.tsv, the points
+#   its publish reached; publish.{out,err,rc};
+# - name.txt: T;
+# - t-datasets.tsv, t-mountpoints.tsv, t-local.tsv, t-snapshots.tsv,
+#   t-digest.tsv: node A at T (`zfs list` name, type and guid; `zfs get`
+#   mountpoint with its source; the local properties, -p; every
+#   snapshot's name and guid; each filesystem's files, read through
+#   .zfs/snapshot/T: dataset, path, SHA-256);
+# - later.tsv: the newer snapshot's name and createtxg; changes.txt,
+#   what was changed after T;
+# - snaprow.txt: node B's `snap-row` of T once the publish has ended.
+#
+# Needs CUT_AGENT, CUT_S3_DOWN and CUT_S3_UP, as the agent courses do.
+# The names this file uses that cut-record.sh and agent-record.sh set are
+# not visible to shellcheck.
+# shellcheck disable=SC2034,SC2153,SC2329
+RESTORE_LATER=skz-later
+for r in $RECS; do
+    [[ " $RESTORE_NAMED " == *" $r "* ]] || continue
+    [ -x "$AGENT" ] || { echo "$r needs CUT_AGENT, the agent's binary built with its test hooks" >&2; exit 64; }
+    if [ -z "$S3_DOWN" ] || [ -z "$S3_UP" ]; then echo "$r needs CUT_S3_DOWN and CUT_S3_UP" >&2; exit 64; fi
+done
+
+# DIR NAME FILE...: 1 MiB of random bytes in each file.
+rfiles() {
+    local d=$1 f
+    shift
+    for f in "$@"; do dd if=/dev/urandom of="$d/$f" bs=64K count=16 status=none; done
+}
+# The datasets at T, beneath the root (mountpoint MNT, local):
+# a (compression local), a/b (inherits it), m (a local absolute
+# mountpoint), m/i (inherits m's), r (renamed after T), v (moved beneath
+# a dataset made after T); a user property on the root.
+restore_before() {
+    z 60 zfs set skz:tag=root "$POOL"
+    z 60 zfs create -o compression=lz4 "$POOL/a"
+    z 60 zfs create "$POOL/a/b"
+    z 60 zfs create -o mountpoint=/skz-m "$POOL/m"
+    z 60 zfs create "$POOL/m/i"
+    z 60 zfs create "$POOL/r"
+    z 60 zfs create "$POOL/v"
+    rfiles "$MNT" r1 r2
+    rfiles "$MNT/a" a1
+    rfiles "$MNT/a/b" b1 b2
+    rfiles /skz-m m1 m2
+    rfiles /skz-m/i i1
+    rfiles "$MNT/r" q1
+    rfiles "$MNT/v" v1
+}
+# Node A at T, read through the snapshots and before any change.
+restore_facts() {
+    local t=$1 ds mp
+    zfs list -H -p -o name,type,guid -r "$POOL" > "$CDIR/t-datasets.tsv" || rig_error "zfs list at T failed"
+    zfs get -r -H -t filesystem -o name,value,source mountpoint "$POOL" > "$CDIR/t-mountpoints.tsv" || rig_error "zfs get mountpoint at T failed"
+    zfs get -r -H -p -s local -t filesystem,volume -o name,property,value all "$POOL" > "$CDIR/t-local.tsv" || rig_error "zfs get -s local at T failed"
+    zfs list -H -p -t snapshot -o name,guid -r "$POOL" > "$CDIR/t-snapshots.tsv" || rig_error "zfs list of the snapshots at T failed"
+    : > "$CDIR/t-digest.tsv"
+    while IFS=$'\t' read -r ds mp; do
+        [[ $mp == /* ]] || continue
+        python3 -I "$HERE/restore_check.py" digest "$ds" "$mp/.zfs/snapshot/$t" >> "$CDIR/t-digest.tsv" \
+            || rig_error "reading the files of $ds@$t failed"
+    done < <(zfs get -r -H -t filesystem -o name,value mountpoint "$POOL")
+}
+# After T: files changed, made and deleted; a dataset made beneath a;
+# a's compression changed and b's set locally; the root's user property
+# changed and one added on r; m's and i's mountpoints set locally; r
+# renamed; v moved beneath a dataset made after T; the newer snapshot,
+# held with the agent's tag.
+restore_after() {
+    rfiles "$MNT" r1 r3
+    rfiles "$MNT/a/b" b1
+    rm -f /skz-m/m1
+    z 60 zfs create "$POOL/a/c"
+    rfiles "$MNT/a/c" c1
+    z 60 zfs set compression=off "$POOL/a"
+    z 60 zfs set compression=gzip "$POOL/a/b"
+    z 60 zfs set skz:tag=later "$POOL"
+    z 60 zfs set skz:new=1 "$POOL/r"
+    z 60 zfs set mountpoint=/skz-m2 "$POOL/m"
+    z 60 zfs set mountpoint=/skz-i "$POOL/m/i"
+    z 60 zfs rename "$POOL/r" "$POOL/r2"
+    z 60 zfs create "$POOL/new"
+    z 60 zfs rename "$POOL/v" "$POOL/new/v"
+    rfiles "$MNT/new/v" v2
+    z 60 zfs snapshot -r "$POOL@$RESTORE_LATER"
+    z 60 zfs hold -r "$HOLD_TAG" "$POOL@$RESTORE_LATER"
+    z 60 zpool sync "$POOL"
+    printf '%s\t%s\n' "$RESTORE_LATER" "$(zfs get -Hp -o value createtxg "$POOL@$RESTORE_LATER")" > "$CDIR/later.tsv"
+    zfs list -H -o name,mountpoint,compression -r "$POOL" > "$CDIR/changes.txt" 2>&1 || true
+}
+rec_rlater() {
+    local t
+    SERVE_K=1
+    CDIR=$RDIR/r; ADIR=$CDIR/agent
+    mkdir -p "$ADIR"
+    ON_DAEMON_WRONG=agent_daemon_wrong
+    create_pool
+    restore_before
+    z 60 zpool sync "$POOL"
+    freeze
+    # A group synced with the store frozen: the uploader holds its cut,
+    # from before T, and the cut that publishes T is a later one.
+    rfiles "$MNT" r0
+    z 60 zpool sync "$POOL"
+    sleep 2
+    abg publish publish --limit-s 600 --trace-points "$CDIR/trace.tsv"
+    wait_point asked after 60 || rig_error "the agent did not reach asked:after in 60 s: $(tail -n 2 "$CDIR/publish.err")"
+    t=$(case_name)
+    [ -n "$t" ] || rig_error "the agent's trace names no snapshot"
+    echo "$t" > "$CDIR/name.txt"
+    mark "restore-t-$t"
+    restore_facts "$t"
+    restore_after
+    # The daemon takes a cut at each flush boundary: the sync's is taken
+    # well within this.
+    sleep 3
+    mark restore-thaw
+    thaw
+    await_agent publish 600
+    [ "$(cat "$CDIR/publish.rc")" = 0 ] || rig_error "the agent's publish of $t ended $(cat "$CDIR/publish.rc"): $(tail -n 2 "$CDIR/publish.err")"
+    snaprow "$t" snaprow.txt || rig_error "node B finds no snap/$t after the publish"
+    export_pool
+}

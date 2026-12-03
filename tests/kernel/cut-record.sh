@@ -112,6 +112,9 @@
 # only: aplain, adaemon, arare, arun, afail and aretain, with
 # agent_check.py as their CUT_CHECK (it hands afail to
 # agent_fail_check.py and aretain to agent_retain_check.py).
+# The restore rig's course (skyzfs-restore-rig.yml, M3 N2; in
+# restore-record.sh) is made then too, by name only: rlater, with
+# restore_check.py as its CUT_CHECK.
 # After each recording, CUT_CHECK (default: the check, cut_check.py)
 # runs as `$CUT_CHECK NAME DIR LOG BASE DEV_BYTES [LOG_DEVICE_IMAGE]`; CUT_CHECK=none
 # records only. Exit: 0 when every recording was made and checked, 1
@@ -190,8 +193,10 @@ UPLOAD_NAMED="unostore ukillput ufailed"
 PUBLISH_NAMED="pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist pretire pkillret"
 # The agent rig's (skyzfs-agent-rig.yml; agent-record.sh), by name only.
 AGENT_NAMED="aplain adaemon arare arun afail aretain"
+# The restore rig's (skyzfs-restore-rig.yml; restore-record.sh), by name only.
+RESTORE_NAMED="rlater"
 KNOWN=$ALL
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -210,6 +215,9 @@ for r in $RECS; do [[ " $KNOWN " == *" $r "* ]] || { echo "no recording $r (ther
 # The agent rig's courses and their checks of what they need.
 # shellcheck source=tests/kernel/agent-record.sh
 . "$HERE/agent-record.sh"
+# The restore rig's course, which uses the agent courses' helpers.
+# shellcheck source=tests/kernel/restore-record.sh
+. "$HERE/restore-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file
@@ -2187,7 +2195,7 @@ record() {
         pkillpub) SERVE_ARGS=(--kill-at-upload publish:1) ;;
         pkillret) SERVE_ARGS=(--kill-at-upload retire:1) ;;
         pchannel) PRE_SERVE=ulease_other ;;
-        aplain|adaemon|arare|arun|afail|aretain) SERVE_ARGS=("${AGENT_SERVE[@]}") ;;
+        aplain|adaemon|arare|arun|afail|aretain|rlater) SERVE_ARGS=("${AGENT_SERVE[@]}") ;;
         ulost) SERVE_ARGS=(--lease-ttl-s 3); DRAIN_STATE=lease_lost; DRAIN_HELD="" ;;
     esac
     if [ "$1" = stray ]; then begin "$1" delay-end; else begin "$1"; fi

@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""The restore rig's stand-in for `skyzfs-agent restore` and `browse`
+(M3, design §5.4 and §9 (d)): on node B, which has only the bucket, it
+restores the published snapshot `snap/T` of a volume as a pool of its
+own, or shows `T` read-only, from the manifest the agent published with
+it. It is a stand-in until the daemon's clone (M3.2), its cache policy
+(M3.1) and the offline GUID tool (N4) land; each is swapped in as it
+does. What it stands in for, and how:
+
+- the clone is a full copy (`skyzfs-nodeb get`), not a clone that
+  fetches what it reads: its time is recorded, not judged;
+- the GUID rewrite is done in the kernel, after an import with `-m`
+  (`zpool remove` of the missing log device, `zpool reguid`, export),
+  where the GUID tool will do it offline before any import. So it needs
+  the original pool not imported on the same machine: the rig exports
+  node A's pool before it runs.
+
+usage:
+  restore_agent.py restore --nodeb TOOL --endpoint URL --bucket B --volume V
+                           --snapshot T --pool NAME --altroot DIR --work DIR
+                           [--skip STEP]...
+  restore_agent.py browse  --nodeb TOOL --endpoint URL --bucket B --volume V
+                           --snapshot T --pool NAME --altroot DIR --work DIR
+                           [--head]
+  restore_agent.py clean   --pool NAME --work DIR
+
+The keys of the store come from the environment (AWS_ACCESS_KEY_ID,
+AWS_SECRET_ACCESS_KEY), as node B's tool reads them.
+
+Output, one line each, on standard output:
+
+  step NAME START END   a step, START and END on CLOCK_MONOTONIC in ns
+                        (the clock of the daemon's request log and the
+                        agent's trace points); the real `skyzfs-agent
+                        restore` writes the same lines
+  fact KEY VALUE...     what a step found (the row, the members, the
+                        datasets renamed and destroyed, the mounts)
+
+The steps of a restore, in order: resolve (snap/T's row and manifest),
+clone, rewrite (the log device removed and the pool's GUID changed),
+import (`-N -R ALTROOT`, by the new GUID), holds (the agent's holds,
+tag skyzfs-publish, released on every snapshot), members (each member
+found by the GUID of its @T), aside (every member but the root renamed
+to a name of the restore's own, deepest first), destroys (every dataset
+that is not a member), renames (the members back to their names at T,
+parents first), properties (the manifest's local properties set, and
+the local ones it lacks inherited), rollback (`zfs rollback -r` to @T),
+mount. A browse: resolve, clone (read-only), import (read-only, `-N`),
+mount (each member's @T read-only at its place at T, the live datasets
+never mounted).
+
+The pool takes the name --pool; the manifest's names have the
+manifest's pool name, which the restore maps to it (a clone beside its
+original needs another name). A browse mounts at the places the
+datasets had on node A at T, under the altroot.
+
+For the rig's controls only: `--skip STEP` leaves a step of a restore
+out (its line is not written), and `--head` mounts the live datasets of
+a browse and not their @T. Neither is the real agent's.
+
+Exit: 0 done; 1 refused (no such snapshot published, a manifest that
+does not match its row or does not read, a member whose @T is not
+there, a hold of another tag); 2 an error (a command that failed, a
+usage error). The pool is left as it is at the end of the failed step;
+`clean` exports it and lets the copy go.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+HOLD_TAG = 'skyzfs-publish'
+FORMAT = 'skyzfs-manifest'
+ASIDE = 'skz-restore-'
+RESTORE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'holds', 'members', 'aside', 'destroys',
+                 'renames', 'properties', 'rollback', 'mount')
+BROWSE_STEPS = ('resolve', 'clone', 'import', 'mount')
+# The steps a control may leave out: the rest are what the others stand on.
+SKIPPABLE = ('aside', 'destroys', 'renames', 'properties', 'rollback')
+
+
+class Refused(Exception):
+    """A premise of the restore does not hold: exit 1."""
+
+
+class Failed(Exception):
+    """A command failed, or the rig's own: exit 2."""
+
+
+def emit(line):
+    sys.stdout.write(line + '\n')
+    sys.stdout.flush()
+
+
+def fact(key, *values):
+    emit(' '.join(['fact', key] + [clean_word(str(v)) for v in values]))
+
+
+def clean_word(s):
+    """One word of a fact line: no white space inside."""
+    return '_'.join(s.split()) if s else '-'
+
+
+def run(cmd, timeout=300):
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        raise Failed(f'{" ".join(cmd)}: no end in {timeout} s')
+    except OSError as e:
+        raise Failed(f'{" ".join(cmd)}: {e}')
+    return p.returncode, p.stdout, p.stderr
+
+
+def must(cmd, timeout=300):
+    rc, out, err = run(cmd, timeout)
+    if rc:
+        raise Failed(f'{" ".join(cmd)}: exit {rc}: {(err or out).strip()[-300:]}')
+    return out
+
+
+# The manifest (crates/skyzfs-agent/src/manifest.rs, version 1).
+
+def local_value(key, v):
+    """A local property's value as text: a JSON string, or the hex form.
+    The CLI sets text only: a value that is not UTF-8 is refused."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict) and set(v) == {'encoding', 'value'} and v['encoding'] == 'hex':
+        try:
+            return bytes.fromhex(v['value']).decode('utf-8')
+        except (ValueError, UnicodeDecodeError):
+            raise Refused(f'the local property {key} is not UTF-8: zfs set cannot write it')
+    raise Refused(f'the local property {key} has no form a manifest gives')
+
+
+def parse_manifest(data, snapshot):
+    """Bytes -> the manifest as a dict: pool, pool_guid, createtxg, members
+    [(name, type, guid, snapshot_guid, {prop: text})], root first."""
+    try:
+        m = json.loads(data)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise Refused(f'the manifest is not JSON: {e}')
+    if not isinstance(m, dict) or m.get('format') != FORMAT:
+        raise Refused('not a manifest of SkyZFS')
+    if m.get('version') != 1:
+        raise Refused(f'manifest version {m.get("version")}: the stand-in reads 1')
+    if m.get('snapshot') != snapshot:
+        raise Refused(f'the manifest is of {m.get("snapshot")!r}, not {snapshot!r}')
+    pool = m.get('pool')
+    members = []
+    for x in m.get('members') or []:
+        try:
+            local = {k: local_value(k, v) for k, v in x['local'].items()}
+            members.append((x['name'], x['type'], int(x['guid']), int(x['snapshot_guid']), local))
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise Refused(f'a member of the manifest does not read: {e!r}')
+    if not members or members[0][0] != pool:
+        raise Refused('the manifest\'s first member is not its pool\'s root')
+    return {'pool': pool, 'pool_guid': int(m['pool_guid']), 'createtxg': int(m['createtxg']),
+            'members': members}
+
+
+def mapped(name, old, new):
+    """A manifest name, of pool `old`, as a name in pool `new`."""
+    if name == old:
+        return new
+    if not name.startswith(old + '/'):
+        raise Refused(f'{name} is not of the pool {old}')
+    return new + name[len(old):]
+
+
+def places(members, root_name):
+    """{manifest name: the place it mounts at T, or None}: a local
+    mountpoint, else the parent's place and the last component; the
+    root's default is /ROOT_NAME (the pool's name where it is imported).
+    none and legacy mount nowhere, nor do their descendants by
+    inheritance; canmount=off mounts nowhere but passes its place on."""
+    out, passed = {}, {}
+    for name, kind, _g, _s, local in members:
+        if kind != 'filesystem':
+            out[name] = None
+            continue
+        if 'mountpoint' in local:
+            p = local['mountpoint']
+        elif '/' not in name:
+            p = '/' + root_name
+        else:
+            parent = name.rsplit('/', 1)[0]
+            pp = passed.get(parent)
+            p = None if pp in (None, 'none', 'legacy') else pp.rstrip('/') + '/' + name.rsplit('/', 1)[1]
+        passed[name] = p
+        mounts = p not in (None, 'none', 'legacy') and local.get('canmount', 'on') != 'off'
+        out[name] = p if mounts else None
+    return out
+
+
+def aside_plan(current, root):
+    """[(from, to)]: every member's current name but the root's, deepest
+    first, to a name of the restore's own beneath the root."""
+    names = sorted((c for c in current if c != root), key=lambda c: (-c.count('/'), c))
+    return [(c, f'{root}/{ASIDE}{i + 1}') for i, c in enumerate(names)]
+
+
+def destroy_plan(datasets, keep):
+    """The datasets that are not kept, shallowest first, none beneath
+    another of them (`zfs destroy -r` takes those)."""
+    gone = sorted((d for d in datasets if d not in keep), key=lambda d: (d.count('/'), d))
+    out = []
+    for d in gone:
+        if not any(d.startswith(g + '/') for g in out):
+            out.append(d)
+    return out
+
+
+def property_plan(want, have):
+    """(set [(prop, value)], inherit [prop]): the manifest's local
+    properties that differ, and the local ones it lacks."""
+    sets = [(k, v) for k, v in sorted(want.items()) if have.get(k) != v]
+    inherit = sorted(k for k in have if k not in want)
+    return sets, inherit
+
+
+def strip_altroot(value, altroot):
+    """A mountpoint as zfs get gives it under an altroot, as stored."""
+    alt = altroot.rstrip('/')
+    if alt and value.startswith(alt + '/'):
+        return value[len(alt):]
+    if alt and value == alt:
+        return '/'
+    return value
+
+
+def parse_snaprow(out):
+    """skyzfs-nodeb snap-row's output -> {'ref':..., 'row': [fields], 'manifest': [fields]}."""
+    seen = {}
+    for ln in out.splitlines():
+        f = ln.split('\t')
+        if f and f[0] in ('ref', 'snaprow', 'manifest'):
+            seen[f[0]] = f[1:]
+    return seen
+
+
+class Stand:
+    def __init__(self, a):
+        self.a = a
+        self.work = a['work']
+        self.dev = os.path.join(self.work, 'dev')
+        self.image = os.path.join(self.work, 'clone.img')
+        self.loop_file = os.path.join(self.work, 'loop')
+        self.skip = set(a.get('skip', ()))
+
+    def step(self, name, fn):
+        if name in self.skip:
+            return None
+        t0 = time.monotonic_ns()
+        r = fn()
+        emit(f'step {name} {t0} {time.monotonic_ns()}')
+        return r
+
+    def nodeb(self, cmd, *args, timeout=600):
+        a = self.a
+        return run([a['nodeb'], cmd, '--endpoint', a['endpoint'], '--bucket', a['bucket'],
+                    '--volume', a['volume']] + list(args), timeout)
+
+    def resolve(self):
+        t = self.a['snapshot']
+        path = os.path.join(self.work, 'manifest.json')
+        rc, out, err = self.nodeb('snap-row', '--snapshot', t, '--out', path)
+        if rc:
+            raise Failed(f'skyzfs-nodeb snap-row: exit {rc}: {(err or out).strip()[-300:]}')
+        s = parse_snaprow(out)
+        if s.get('ref', ['none'])[0] == 'none':
+            raise Refused(f'no snap/{t}')
+        row = s.get('snaprow', ['none'])
+        if row[0] in ('none', 'unreadable') or len(row) != 7:
+            raise Refused(f'snap/{t} has no row that reads: {" ".join(row)}')
+        man = s.get('manifest', ['none'])
+        if man[-1] != 'matches':
+            raise Refused(f'the manifest of snap/{t} is not its row\'s: {" ".join(man)}')
+        fact('ref', *s['ref'])
+        fact('row', *row)
+        with open(path, 'rb') as f:
+            m = parse_manifest(f.read(), t)
+        fact('manifest', m['pool'], m['pool_guid'], m['createtxg'], len(m['members']))
+        return m
+
+    def clone(self, readonly):
+        os.makedirs(self.dev, exist_ok=True)
+        rc, out, err = self.nodeb('get', '--ref', 'snap/' + self.a['snapshot'], '--out', self.image)
+        if rc == 3:
+            raise Refused(f'no snap/{self.a["snapshot"]} to get')
+        if rc:
+            raise Failed(f'skyzfs-nodeb get: exit {rc}: {(err or out).strip()[-300:]}')
+        loop = must(['losetup', '--find', '--show'] + (['-r'] if readonly else []) + [self.image]).strip()
+        with open(self.loop_file, 'w') as f:
+            f.write(loop + '\n')
+        link = os.path.join(self.dev, os.path.basename(loop))
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(loop, link)
+        fact('clone', 'copy', os.path.getsize(self.image), loop)
+
+    def import_args(self):
+        return ['zpool', 'import', '-d', self.dev, '-o', 'cachefile=none']
+
+    def rewrite(self, m):
+        """Stands in for the offline GUID tool: import under the new name
+        with -m, remove the missing log device, reguid, export."""
+        pool = self.a['pool']
+        must(self.import_args() + ['-N', '-m', '-f', str(m['pool_guid']), pool], 600)
+        logs = log_devices(must(['zpool', 'status', '-g', pool]))
+        for g in logs:
+            must(['zpool', 'remove', pool, g])
+        fact('logs_removed', len(logs), *logs)
+        must(['zpool', 'reguid', pool])
+        guid = must(['zpool', 'get', '-Hp', '-o', 'value', 'guid', pool]).strip()
+        must(['zpool', 'export', pool], 600)
+        fact('pool_guid', m['pool_guid'], guid)
+        return guid
+
+    def import_rw(self, guid):
+        must(self.import_args() + ['-N', '-R', self.a['altroot'], guid, self.a['pool']], 600)
+
+    def import_ro(self, m):
+        must(self.import_args() + ['-o', 'readonly=on', '-N', '-m', '-f', '-R', self.a['altroot'],
+                                   str(m['pool_guid']), self.a['pool']], 600)
+
+    def snapshots(self):
+        """[(snapshot name, guid)] of the pool."""
+        out = must(['zfs', 'list', '-H', '-p', '-t', 'snapshot', '-o', 'name,guid', '-r', self.a['pool']])
+        return [(n, int(g)) for n, g in (ln.split('\t') for ln in out.splitlines() if ln)]
+
+    def holds(self):
+        names = [n for n, _ in self.snapshots()]
+        released, others = 0, []
+        for i in range(0, len(names), 200):
+            out = must(['zfs', 'holds', '-H'] + names[i:i + 200]) if names[i:i + 200] else ''
+            for ln in out.splitlines():
+                f = ln.split('\t')
+                if len(f) < 2:
+                    continue
+                if f[1] == HOLD_TAG:
+                    must(['zfs', 'release', HOLD_TAG, f[0]])
+                    released += 1
+                else:
+                    others.append(f'{f[0]}:{f[1]}')
+        fact('holds_released', released)
+        if others:
+            fact('holds_other', len(others), *others)
+            raise Refused(f'holds of another tag: {" ".join(others)}')
+
+    def members(self, m):
+        """[(manifest name, current dataset, current snapshot)]."""
+        by_guid = {g: n for n, g in self.snapshots()}
+        out, missing = [], []
+        for name, _kind, _g, sguid, _l in m['members']:
+            s = by_guid.get(sguid)
+            if s is None:
+                missing.append(name)
+                continue
+            out.append((name, s.split('@', 1)[0], s))
+        if missing:
+            raise Refused(f'no snapshot of the GUID of @{self.a["snapshot"]} for {" ".join(missing)}')
+        root = mapped(m['pool'], m['pool'], self.a['pool'])
+        if out[0][1] != root:
+            raise Refused(f'the root\'s @{self.a["snapshot"]} is on {out[0][1]}, not {root}')
+        moved = [f'{n}:{c}' for n, c, _ in out if mapped(n, m['pool'], self.a['pool']) != c]
+        fact('members', len(out), 'moved', len(moved), *moved)
+        return out
+
+    def datasets(self):
+        out = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'filesystem,volume', '-r', self.a['pool']])
+        return [ln for ln in out.splitlines() if ln]
+
+    def aside(self, found):
+        have = set(self.datasets())
+        plan = aside_plan([c for _, c, _ in found], self.a['pool'])
+        k = len(plan)
+        where = {}
+        for src, dst in plan:
+            while dst in have:
+                k += 1
+                dst = f'{self.a["pool"]}/{ASIDE}{k}'
+            must(['zfs', 'rename', '-u', src, dst])
+            have.add(dst)
+            where[src] = dst
+        fact('aside', len(plan))
+        # Renaming deepest first moves no member after its rename.
+        return [(n, where.get(c, c)) for n, c, _ in found]
+
+    def destroys(self, at):
+        keep = {c for _, c in at}
+        plan = destroy_plan(self.datasets(), keep)
+        for d in plan:
+            must(['zfs', 'destroy', '-r', d], 600)
+        fact('destroyed', len(plan), *plan)
+
+    def renames(self, m, at):
+        out, n = [], 0
+        for name, cur in sorted(at, key=lambda x: x[0]):
+            want = mapped(name, m['pool'], self.a['pool'])
+            if cur != want:
+                must(['zfs', 'rename', '-u', cur, want])
+                n += 1
+            out.append((name, want))
+        fact('renamed', n)
+        return out
+
+    def local(self, ds):
+        out = must(['zfs', 'get', '-H', '-p', '-s', 'local', '-o', 'property,value', 'all', ds])
+        have = {}
+        for ln in out.splitlines():
+            k, _, v = ln.partition('\t')
+            if k:
+                have[k] = strip_altroot(v, self.a['altroot']) if k == 'mountpoint' else v
+        return have
+
+    def properties(self, m, at):
+        local = {n: l for n, _k, _g, _s, l in m['members']}
+        nset = ninh = 0
+        for name, ds in at:
+            sets, inherit = property_plan(local[name], self.local(ds))
+            for k, v in sets:
+                must(['zfs', 'set', f'{k}={v}', ds])
+            for k in inherit:
+                must(['zfs', 'inherit', k, ds])
+            nset += len(sets)
+            ninh += len(inherit)
+        fact('properties', 'set', nset, 'inherited', ninh)
+
+    def rollback(self, at, snaps):
+        for (name, ds) in at:
+            must(['zfs', 'rollback', '-r', f'{ds}@{snaps[name]}'], 600)
+        fact('rolled_back', len(at))
+
+    def mount(self, at):
+        todo = []
+        for _name, ds in at:
+            got = dict(ln.split('\t', 1) for ln in must(['zfs', 'get', '-H', '-o', 'property,value',
+                                                          'type,canmount,mountpoint', ds]).splitlines()
+                       if '\t' in ln)
+            kind, canmount, mp = (got.get(k, '') for k in ('type', 'canmount', 'mountpoint'))
+            if kind != 'filesystem' or canmount != 'on' or mp in ('none', 'legacy', '-'):
+                continue
+            todo.append((mp, ds))
+        # Shallowest place first: none mounts over another's.
+        for _mp, ds in sorted(todo, key=lambda x: (x[0].rstrip('/').count('/'), x[0])):
+            must(['zfs', 'mount', ds])
+        fact('mounted', len(todo))
+
+    def browse_mount(self, m, found):
+        where = places(m['members'], m['pool'])
+        cur = {n: (c, s) for n, c, s in found}
+        n = 0
+        for name in sorted((x for x in where if where[x]), key=lambda x: (where[x].rstrip('/').count('/'), x)):
+            c, s = cur[name]
+            target = os.path.join(self.a['altroot'], where[name].lstrip('/'))
+            os.makedirs(target, exist_ok=True)
+            # A live dataset whose mountpoint is not legacy mounts
+            # through mount(8) only with zfsutil.
+            src, opts = (c, 'ro,zfsutil') if self.a.get('head') else (s, 'ro')
+            must(['mount', '-t', 'zfs', '-o', opts, src, target])
+            fact('browse_mount', name, src, where[name])
+            n += 1
+        fact('mounted', n)
+
+    def restore(self):
+        m = self.step('resolve', self.resolve)
+        self.step('clone', lambda: self.clone(False))
+        guid = self.step('rewrite', lambda: self.rewrite(m))
+        self.step('import', lambda: self.import_rw(guid))
+        self.step('holds', self.holds)
+        found = self.step('members', lambda: self.members(m))
+        snaps = {n: s.split('@', 1)[1] for n, _c, s in found}
+        at = [(n, c) for n, c, _ in found]
+        r = self.step('aside', lambda: self.aside(found))
+        at = r if r is not None else at
+        self.step('destroys', lambda: self.destroys(at))
+        r = self.step('renames', lambda: self.renames(m, at))
+        at = r if r is not None else at
+        self.step('properties', lambda: self.properties(m, at))
+        self.step('rollback', lambda: self.rollback(at, snaps))
+        self.step('mount', lambda: self.mount(at))
+
+    def browse(self):
+        m = self.step('resolve', self.resolve)
+        self.step('clone', lambda: self.clone(True))
+        self.step('import', lambda: self.import_ro(m))
+        found = self.members(m)
+        self.step('mount', lambda: self.browse_mount(m, found))
+
+    def clean(self):
+        pool = self.a['pool']
+        rc, _o, _e = run(['zpool', 'list', '-H', '-o', 'name', pool], 60)
+        if rc == 0:
+            # A browse's mounts are not the pool's own: unmounted first.
+            for mp in mounts_of(pool):
+                run(['umount', mp], 120)
+            must(['zpool', 'export', '-f', pool], 600)
+        if os.path.exists(self.loop_file):
+            with open(self.loop_file) as f:
+                loop = f.read().strip()
+            run(['losetup', '-d', loop], 60)
+            os.unlink(self.loop_file)
+        if os.path.exists(self.image):
+            os.unlink(self.image)
+
+
+def log_devices(status):
+    """`zpool status -g`'s top-level GUIDs under `logs` (a mirror's, not
+    its children's: removing it removes them)."""
+    out, inside, depth, top = [], False, 0, None
+    for ln in status.expandtabs(8).splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        indent = len(ln) - len(ln.lstrip())
+        word = s.split()[0]
+        if word == 'logs':
+            inside, depth, top = True, indent, None
+            continue
+        if inside:
+            if indent <= depth:
+                inside = False
+                continue
+            if top is None:
+                top = indent
+            if indent == top and word.isdigit():
+                out.append(word)
+    return out
+
+
+def mounts_of(pool):
+    """The mount points of a pool's datasets and snapshots, deepest first."""
+    out = []
+    with open('/proc/self/mounts') as f:
+        for ln in f:
+            p = ln.split()
+            if len(p) >= 3 and p[2] == 'zfs' and (p[0] == pool or p[0].startswith(pool + '/')
+                                                  or p[0].startswith(pool + '@')):
+                out.append(p[1].replace('\\040', ' '))
+    return sorted(out, key=lambda x: -x.count('/'))
+
+
+def parse(argv):
+    if not argv or argv[0] not in ('restore', 'browse', 'clean'):
+        raise ValueError('a command: restore, browse or clean')
+    cmd = argv[0]
+    a = {'cmd': cmd, 'skip': []}
+    want = {'clean': ('pool', 'work')}.get(cmd, ('nodeb', 'endpoint', 'bucket', 'volume', 'snapshot',
+                                                 'pool', 'altroot', 'work'))
+    i = 1
+    while i < len(argv):
+        k = argv[i]
+        if k == '--head' and cmd == 'browse':
+            a['head'] = True
+            i += 1
+            continue
+        if not k.startswith('--') or i + 1 >= len(argv):
+            raise ValueError(f'not an option: {k}')
+        key, v = k[2:], argv[i + 1]
+        if key == 'skip' and cmd == 'restore':
+            if v not in SKIPPABLE:
+                raise ValueError(f'--skip takes one of {" ".join(SKIPPABLE)}, not {v}')
+            a['skip'].append(v)
+        elif key in want and key not in a:
+            a[key] = v
+        else:
+            raise ValueError(f'not an option of {cmd}: {k}')
+        i += 2
+    missing = [k for k in want if k not in a]
+    if missing:
+        raise ValueError('missing: ' + ' '.join('--' + k for k in missing))
+    return a
+
+
+def main(argv):
+    try:
+        a = parse(argv)
+    except ValueError as e:
+        print(f'restore_agent: {e}\n{__doc__}', file=sys.stderr)
+        return 2
+    s = Stand(a)
+    try:
+        if a['cmd'] == 'restore':
+            s.restore()
+        elif a['cmd'] == 'browse':
+            s.browse()
+        else:
+            s.clean()
+    except Refused as e:
+        print(f'refused: {e}', file=sys.stderr)
+        return 1
+    except Failed as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

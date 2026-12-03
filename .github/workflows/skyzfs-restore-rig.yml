@@ -1,0 +1,214 @@
+name: skyzfs-restore-rig
+
+# The restore rig (M3 N2; design §5.4 and §9 (d): "restore and browse of
+# snap/t from a cut published later than t show t's content"). The real
+# agent (bins/skyzfs-agent, built with its test hooks) publishes pool@T
+# of a real pool whose device skyzfsd serves with its uploads to an
+# object store (MinIO), as the cut rig's upload stage records it
+# (tests/kernel/cut-record.sh, CUT_UPLOAD=1; the course rlater is in
+# tests/kernel/restore-record.sh). The store is frozen while the publish
+# pends, and the pool changes past T before it thaws: datasets renamed,
+# moved beneath a dataset made after T, made after T, files and local
+# properties changed, a newer snapshot held with the agent's tag. The cut
+# that publishes T is later than T. tests/kernel/restore_check.py then
+# restores and browses snap/T on node B, which has only the bucket, with
+# the stand-in tests/kernel/restore_agent.py (the real `skyzfs-agent
+# restore` replaces it when it lands), and holds the names, the files,
+# the mountpoints, the local properties, the snapshots and the holds
+# against node A's at T. Five controls (no rollback, no destroys, no
+# renames back, no properties, a browse of the live datasets) must each
+# be caught.
+#
+# The stand-in's clone is a full copy and it rewrites the pool's GUID in
+# the kernel with the original exported: criterion (a)'s times are
+# recorded and not judged, and (b), (c) and the browse's overlay are NA
+# until the daemon's clone, its cache policy and the GUID tool land.
+#
+# Exit 1 is a verdict (against the publish, the cut or the restore), exit
+# 2 the rig's own error, among them a cut that was not later than T (the
+# premise). Read the summary's table, not the colour.
+#
+# Runs on a pull request that touches the rig's files, the agent, the
+# daemon, its uploader or node B (ubuntu-26.04 and ubuntu-26.04-arm), on
+# a push of the rig's files to a testing branch (ubuntu-26.04), and by
+# dispatch.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
+      daemon_ref:
+        description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig and agent. Empty: the checkout"
+        default: ""
+  pull_request:
+    paths:
+      - tests/kernel/restore*
+      - tests/kernel/test_restore*
+      - tests/kernel/agent-record.sh
+      - tests/kernel/cut-record.sh
+      - tests/kernel/cut_check.py
+      - tests/kernel/cut_summary.py
+      - tests/kernel/cut_watch.py
+      - tests/lib/**
+      # What skyzfs-agent, skyzfs-nodeb and skyzfsd are built from
+      # (cargo tree -e normal), and the agent's crate.
+      - bins/skyzfs-agent/**
+      - crates/skyzfs-agent/**
+      - bins/skyzfs-nodeb/**
+      - bins/skyzfsd/**
+      - crates/skyzfs-upload/**
+      - crates/skyzfs-control/**
+      - crates/skyzfs-local/**
+      - crates/skyzfs-ublk/**
+      - crates/skyzfs-ublk-sys/**
+      - crates/skyzfs-blk/**
+      - crates/skyzfs-uberblock/**
+      - crates/skyzfs-mapped/**
+      - crates/skynbd-engine/**
+      - crates/skynbd-refs/**
+      - crates/skynbd-store/**
+      - crates/skynbd-tree/**
+      - crates/skynbd-types/**
+      - crates/skynbd-format/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - .github/workflows/skyzfs-restore-rig.yml
+  push:
+    branches: ['skyzfs-testing*']
+    paths:
+      - tests/kernel/restore*
+      - .github/workflows/skyzfs-restore-rig.yml
+
+concurrency:
+  group: restore-rig-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: the stand-in's and the check's logic (no kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 tests/kernel/test_restore_check.py -v
+      - run: bash tests/kernel/test_restore_record.sh
+
+  plan:
+    name: which jobs
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - id: plan
+        env:
+          IMAGES: ${{ inputs.images || '' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ -n "$IMAGES" ]; then i=$IMAGES
+          elif [ "$EVENT" = push ]; then i='["ubuntu-26.04"]'
+          else i='["ubuntu-26.04","ubuntu-26.04-arm"]'
+          fi
+          python3 -c 'import json, sys
+          v = json.loads(sys.argv[1])
+          ok = {"ubuntu-26.04", "ubuntu-24.04", "ubuntu-26.04-arm", "ubuntu-24.04-arm"}
+          assert isinstance(v, list) and v and len(set(v)) == len(v) and all(x in ok for x in v), v' "$i"
+          echo "images=$i" >> "$GITHUB_OUTPUT"
+
+  record:
+    name: restore and browse on node B, ${{ matrix.image }}
+    needs: plan
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Install ZFS and the ublk driver
+        run: |
+          . tests/lib/net-try.sh
+          mkdir -p restore-out
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup python3-numpy libdevmapper-dev libudev-dev libclang-dev' > restore-out/setup-apt.log 2>&1; then
+            tail -n 40 restore-out/setup-apt.log
+            { echo "## Restore rig: the rig's own error, not a verdict"; echo
+              echo "Installing the packages failed in $NET_TRIES tries: $(net_why restore-out/setup-apt.log)"; } > restore-out/summary.md
+            exit 2
+          fi
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe zfs
+          if ! sudo modprobe ublk_drv; then
+            { echo "## Restore rig: the rig's own error, not a verdict"; echo
+              echo "No ublk driver on this kernel ($(uname -r))."; } > restore-out/summary.md
+            exit 2
+          fi
+          uname -r; sudo zfs version
+      # pgsty/minio, pinned as in the cut rig's upload stage.
+      - name: Start MinIO
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+          for _ in $(seq 1 60); do
+            curl -sf http://127.0.0.1:9000/minio/health/live && exit 0 || sleep 1
+          done
+          { echo "## Restore rig: the rig's own error, not a verdict"; echo
+            echo "MinIO did not answer in 60 s."; docker logs minio 2>&1 | tail -n 20; } > restore-out/summary.md
+          exit 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cut-daemon-${{ matrix.image }}
+      - name: Build skyzfsd with its test hooks
+        env:
+          DAEMON_REF: ${{ inputs.daemon_ref || '' }}
+        run: |
+          if [ -z "$DAEMON_REF" ]; then
+            cargo build --release --locked -p skyzfsd --features test-hooks
+            echo "SKYZFSD=$PWD/target/release/skyzfsd" >> "$GITHUB_ENV"
+          else
+            [[ $DAEMON_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::daemon_ref is a commit's 40 hex digits: '$DAEMON_REF'"; exit 64; }
+            git fetch --no-tags --depth=1 origin "$DAEMON_REF"
+            git worktree add --detach "$RUNNER_TEMP/daemon-src" "$DAEMON_REF"
+            (cd "$RUNNER_TEMP/daemon-src" && cargo build --release --locked -p skyzfsd --features test-hooks)
+            echo "SKYZFSD=$RUNNER_TEMP/daemon-src/target/release/skyzfsd" >> "$GITHUB_ENV"
+            { echo "## The daemon"; echo; echo "Built from $DAEMON_REF (input daemon_ref), not the checkout."; echo; } \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Build the agent with its test hooks, and skyzfs-nodeb
+        run: |
+          cargo build --release --locked -p skyzfs-agent-cli --features test-hooks
+          cargo build --locked -p skyzfs-nodeb
+      - name: Publish from a later cut, then restore and browse on node B
+        run: |
+          sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
+            CUT_AGENT="$PWD/target/release/skyzfs-agent" \
+            CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
+            SKZ_S3_ENDPOINT=http://127.0.0.1:9000 \
+            SKZ_S3_BUCKET="skyzfs-restore-${{ github.run_id }}-${{ github.run_attempt }}" \
+            AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
+            CUT_S3_DOWN="docker stop minio" \
+            CUT_S3_UP='docker start minio && end=$((SECONDS + 60)) && while [ "$SECONDS" -lt "$end" ]; do curl -sf -m 2 -o /dev/null http://127.0.0.1:9000/minio/health/live && exit 0; sleep 0.5; done; echo "MinIO did not answer 60 s after docker start" >&2; exit 1' \
+            CUT_CHECK="python3 -I $PWD/tests/kernel/restore_check.py" \
+            bash tests/kernel/cut-record.sh "$PWD/restore-out" /mnt/skz-cut rlater
+      - name: Summary
+        if: always()
+        run: |
+          sudo chmod -R a+rX restore-out 2>/dev/null || true
+          if [ -s restore-out/summary.md ]; then cat restore-out/summary.md >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          python3 tests/kernel/cut_summary.py restore-out "${{ matrix.image }}" "Restore rig (M3 N2)" >> "$GITHUB_STEP_SUMMARY" \
+            || echo "The rig did not get as far as a summary." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: restore-rig-${{ matrix.image }}
+          path: |
+            restore-out/
+            !restore-out/**/w-*/clone.img
+          retention-days: 90

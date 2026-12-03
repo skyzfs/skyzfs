@@ -1,0 +1,47 @@
+#!/bin/bash
+# Tests of the restore rig's course (restore-record.sh): the order of its
+# steps, on which its premise rests, and its wiring into cut-record.sh
+# and the workflow. No kernel.
+# Run: bash tests/kernel/test_restore_record.sh
+# The patterns are single-quoted: they match the script's text, not expand.
+# shellcheck disable=SC2016
+HERE=$(cd "$(dirname "$0")" && pwd)
+SCRIPT=$HERE/restore-record.sh
+CUT=$HERE/cut-record.sh
+WF=$HERE/../../.github/workflows/skyzfs-restore-rig.yml
+fails=0
+is() { # name got want
+    if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
+}
+order_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT" | grep -nE "$2" | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' '; }
+
+# The cut that publishes T is later than T: the store frozen and a group
+# synced before the agent asks (the uploader held on a cut from before
+# T), node A's facts read at T before any change, the changes and the
+# newer snapshot before the thaw, and node B's row after the publish.
+is "rlater: freeze, a synced group, the publish asked, facts at T, the changes, thaw, the publish's end, node B's row, export" \
+    "$(order_of rec_rlater '^    (freeze|z 60 zpool sync|abg publish|wait_point|restore_facts|restore_after|thaw|await_agent|snaprow|export_pool)')" \
+    "z freeze z abg wait_point restore_facts restore_after thaw await_agent snaprow export_pool "
+is "rlater: the agent's publish is traced (wait_point and case_name read the trace)" \
+    "$(sed -n '/^rec_rlater() {$/,/^}$/p' "$SCRIPT" | grep -c -- '--trace-points "\$CDIR/trace.tsv"')" 1
+is "restore_after: the newer snapshot is held with the agent's tag and synced, and its group recorded after" \
+    "$(order_of restore_after '^    (z 60 zfs snapshot|z 60 zfs hold|z 60 zpool sync|printf)')" \
+    "z z z printf "
+is "restore_after: the hold is the agent's tag" \
+    "$(sed -n '/^restore_after() {$/,/^}$/p' "$SCRIPT" | grep -c 'zfs hold -r "\$HOLD_TAG"')" 1
+is "restore_facts reads each file through .zfs/snapshot/T" \
+    "$(sed -n '/^restore_facts() {$/,/^}$/p' "$SCRIPT" | grep -c '"\$mp/.zfs/snapshot/\$t"')" 1
+
+# Wiring.
+is "cut-record.sh knows rlater by name only, with the uploads" \
+    "$(grep -c '^RESTORE_NAMED="rlater"$' "$CUT")" 1
+is "cut-record.sh serves rlater as the agent courses" \
+    "$(grep -cE '^ +aplain\|.*\|rlater\) SERVE_ARGS=\("\$\{AGENT_SERVE\[@\]\}"\) ;;$' "$CUT")" 1
+is "cut-record.sh sources the course" \
+    "$(grep -c '^\. "\$HERE/restore-record.sh"$' "$CUT")" 1
+is "the workflow records rlater with restore_check.py as its check" \
+    "$(grep -c 'CUT_CHECK="python3 -I \$PWD/tests/kernel/restore_check.py"' "$WF")" 1
+is "the workflow names the course" \
+    "$(grep -cE 'cut-record.sh "\$PWD/restore-out" /mnt/skz-cut rlater$' "$WF")" 1
+
+if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
