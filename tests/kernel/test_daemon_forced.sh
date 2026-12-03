@@ -55,29 +55,68 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-echo live > "$T/state"; rm -f "$T/held"; echo serving > "$T/st.state"
 held_id=""
 st() { echo "$2" > "$T/st.$1"; }
+line() { echo "skyzfsd: the stop's limit (--stop-limit-s) passed while the store held requests: 1 request of device 9 left unanswered; serve ends without answering it, as after a kill" >&2; }
 on_term() {
-    if [ -n "$held_id" ] && [ "$where" = store ] && [ "$SCEN" != orderly ]; then
-        case $SCEN in early) ;; late) sleep $((limit + 6)) ;; *) sleep "$limit" ;; esac
+    # A forced stop: the store's hold, or (qforced) the queue's taken
+    # for one in full.
+    if [ -n "$held_id" ] && { { [ "$where" = store ] && [ "$SCEN" != orderly ]; } || [ "$SCEN" = qforced ]; }; then
+        # early ends just under the limit, beyond the poll of serve_wait.
+        case $SCEN in early) sleep "$((limit - 1)).65" ;; late) sleep $((limit + 6)) ;; *) sleep "$limit" ;; esac
         [ "$SCEN" != answered ] || echo done > "$T/done.$held_id"
         [ "$SCEN" = live ] || echo quiesced > "$T/state"
-        [ "$SCEN" = noline ] || echo "skyzfsd: the stop's limit (--stop-limit-s) passed while the store held requests: 1 request of device 9 left unanswered; serve ends without answering it, as after a kill" >&2
-        if [ "$SCEN" = notforced ]; then st stop_forced 0; st stop_left 0; else st stop_forced 1; st stop_left 1; fi
+        [ "$SCEN" = noline ] || line
+        case $SCEN in
+            notforced) st stop_forced 0; st stop_left 1 ;;
+            notleft) st stop_forced 1; st stop_left 0 ;;
+            *) st stop_forced 1; st stop_left 1 ;;
+        esac
+        [ "$SCEN" != cmdfail ] || st commands_failed 1
         [ "$SCEN" != failed ] || st state failed
         [ "$SCEN" != exit3 ] || exit 3
         exit 11
     fi
-    # An orderly stop: what is held is answered.
-    [ -z "$held_id" ] || echo done > "$T/done.$held_id"
+    # A queue's hold taken for a forced one in part (#209's review, D1).
+    if [ -n "$held_id" ] && [ "$where" = queue ]; then
+        case $SCEN in
+            qline0) sleep "$limit"; line ;;   # waits and says so, then stops in order
+            qslow) sleep "$limit" ;;          # waits, says nothing, then stops in order
+            qstatus0) sleep "$limit"; echo quiesced > "$T/state"; line; st stop_forced 0; st stop_left 0; exit 11 ;;
+            qleft) st stop_left 1 ;;          # stops in order but counts one left
+            qsays) line ;;                    # says it was forced, and is not
+            qcmdfail) st commands_failed 1 ;; # a command fails on the way out
+            qkeep) echo quiesced > "$T/state"; st stop_forced 0; st stop_left 0; exit 0 ;;   # keeps the read for the next serve
+            qrc11) echo done > "$T/done.$held_id"; echo quiesced > "$T/state"; st stop_forced 0; st stop_left 0; exit 11 ;;
+        esac
+    fi
+    # An orderly stop: what is held is answered (qlost: answered and
+    # not carried out).
+    if [ -n "$held_id" ]; then
+        if [ "$SCEN" = qlost ]; then echo lost > "$T/done.$held_id"; else echo done > "$T/done.$held_id"; fi
+    fi
     echo quiesced > "$T/state"
-    if [ "$SCEN" = forced2 ]; then st stop_forced 1; else st stop_forced 0; fi
-    st stop_left 0
-    [ "$SCEN" != stop1 ] || exit 1
+    # forced2: every orderly stop says stop_forced 1; qflag: the hook's
+    # only; qforced2: the take-over's only.
+    if [ "$SCEN" = forced2 ] || { [ "$SCEN" = qflag ] && [ -n "$where" ]; } || { [ "$SCEN" = qforced2 ] && [ -z "$where" ]; }; then
+        st stop_forced 1
+    else
+        st stop_forced 0
+    fi
+    # qfailed: the queue's orderly stop leaves the volume failed.
+    if [ -n "$where" ] && [ "$SCEN" = qfailed ]; then st state failed; fi
+    [ "$SCEN" = qleft ] || st stop_left 0
+    # cmdfail2: a command fails at the take-over's stop (a serve with no hook).
+    if [ -z "$where" ] && [ "$SCEN" = cmdfail2 ]; then st commands_failed 1; fi
+    # stop1: the take-over's stop (a serve with no hook) ends 1.
+    if [ -z "$where" ] && [ "$SCEN" = stop1 ]; then exit 1; fi
     exit 0
 }
 trap on_term TERM
+# Live only once the trap is set (#209's review, D2): a SIGTERM that
+# comes just after the rig sees `live` is a stop, not the shell's death.
+rm -f "$T/held"; st state serving; st commands_failed 0
+echo live > "$T/state"
 while :; do
     for f in "$T"/req.*; do
         case $f in *.tmp) continue ;; esac
@@ -119,6 +158,8 @@ req() {
 }
 a=$(req "$kind") || exit 5
 [ "$a" = lost ] || dd "${args[@]}" || exit 1
+# clientfail: the read is carried out and still fails.
+if [ "$SCEN/$kind" = clientfail/read ]; then exit 1; fi
 exit 0
 DDEOF
 chmod +x "$DD"
@@ -156,17 +197,64 @@ has "  its status" "$RCT_WHY" "stop_forced 1, stop_left 1, state serving"
 has "  the device waited" "$RCT_WHY" "the device then read QUIESCED; the client still waited 2 s after"
 has "  the client ended after the take-over" "$RCT_WHY" "after the take-over the client exited 0"
 has "  with the data" "$RCT_WHY" "the client read what was written"
-has "  the next stop" "$RCT_WHY" "the next stop: exit 0, stop_forced 0"
+has "  the next stop" "$RCT_WHY" "the next stop: exit 0, stop_forced 0, commands_failed 0"
+has "  no command failed" "$RCT_WHY" "state serving, commands_failed 0"
+is "  the queue's pin is not this run's: FAIL" "$FS_ORDER_V" 1
 
 course_of ok t-queue queue
 is "the control: a read held in the queue, let go at the stop, fails" "$FS_V" 1
+is "  and its own pin: the stop is orderly" "$FS_ORDER_V" 0
 has "  serve stopped in order" "$RCT_WHY" "serve ended with exit 0 "
 has "  with no line of a forced stop" "$RCT_WHY" "NO LINE of a forced stop"
+has "  the client was answered before the take-over" "$RCT_WHY" "the client had ended (0 "
+
+# A queue's hold taken for a forced one, in full or in part: the
+# orderly stop's pin fails each time (#209's review, D1 and S1).
+course_of qforced t-qforced queue
+is "a queue hold taken for a forced stop in full: the control passes" "$FS_V" 0
+is "  and the orderly stop's pin fails" "$FS_ORDER_V" 1
+course_of qline0 t-qline0 queue
+is "a queue hold that waits the limit and says so, then 0: the orderly pin fails" "$FS_ORDER_V" 1
+is "  and the control fails" "$FS_V" 1
+course_of qslow t-qslow queue
+is "a queue hold that waits the limit in silence, then 0: the orderly pin fails" "$FS_ORDER_V" 1
+course_of qstatus0 t-qstatus0 queue
+is "a queue hold that ends 11 with its line and stop_forced 0: the orderly pin fails" "$FS_ORDER_V" 1
+is "  and the control fails" "$FS_V" 1
+course_of qleft t-qleft queue
+is "an orderly stop that counts stop_left 1: the orderly pin fails" "$FS_ORDER_V" 1
+course_of qsays t-qsays queue
+is "an orderly stop that says the forced stop's line: the orderly pin fails" "$FS_ORDER_V" 1
+course_of qcmdfail t-qcmdfail queue
+is "an orderly stop that fails a command: the orderly pin fails" "$FS_ORDER_V" 1
+course_of qkeep t-qkeep queue
+is "a stop that ends 0 and keeps the read for the take-over: the orderly pin fails" "$FS_ORDER_V" 1
+has "  the client waited" "$RCT_WHY" "the client still waited 2 s after"
+course_of qrc11 t-qrc11 queue
+is "an orderly stop in all but its exit status 11: the orderly pin fails" "$FS_ORDER_V" 1
+course_of qflag t-qflag queue
+is "an orderly stop that says stop_forced 1: the orderly pin fails" "$FS_ORDER_V" 1
+course_of qforced2 t-qforced2 queue
+is "a take-over whose orderly stop says stop_forced 1: the orderly pin fails" "$FS_ORDER_V" 1
+course_of qfailed t-qfailed queue
+is "an orderly stop that leaves the volume failed: the orderly pin fails" "$FS_ORDER_V" 1
+has "  says so" "$RCT_WHY" "state failed"
+course_of qlost t-qlost queue
+is "an orderly stop that answers the read and does not carry it out: the orderly pin fails" "$FS_ORDER_V" 1
+has "  the client read something else" "$RCT_WHY" "the client read SOMETHING ELSE"
+course_of stop1 t-qstop1 queue
+is "a take-over whose stop ends 1: the orderly pin fails" "$FS_ORDER_V" 1
+course_of clientfail t-qclientfail queue
+is "a client whose read fails at the orderly stop: the orderly pin fails" "$FS_ORDER_V" 1
+has "  the client's status" "$RCT_WHY" "the client had ended (1 "
+course_of cmdfail2 t-qcmdfail2 queue
+is "a command failed at the take-over's stop: the orderly pin fails" "$FS_ORDER_V" 1
 
 course_of orderly t-orderly store
 is "a stop that lets the store's read go fails" "$FS_V" 1
 course_of early t-early store
-is "a stop that does not wait its limit fails" "$FS_V" 1
+is "a stop that ends just under its limit fails" "$FS_V" 1
+has "  under the limit" "$RCT_WHY" "serve ended with exit 11 1"
 course_of late t-late store
 is "a stop that waits past the limit and 5 s fails" "$FS_V" 1
 course_of noline t-noline store
@@ -175,6 +263,20 @@ course_of exit3 t-exit3 store
 is "the line with another exit status fails" "$FS_V" 1
 course_of notforced t-notforced store
 is "a status that does not say stop_forced 1 fails" "$FS_V" 1
+has "  says so" "$RCT_WHY" "stop_forced 0, stop_left 1,"
+course_of notleft t-notleft store
+is "a status that does not say stop_left 1 fails" "$FS_V" 1
+has "  says so" "$RCT_WHY" "stop_forced 1, stop_left 0,"
+course_of cmdfail t-cmdfail store
+is "a forced stop that fails a command on its way out fails" "$FS_V" 1
+has "  says so" "$RCT_WHY" "commands_failed 1"
+course_of cmdfail2 t-cmdfail2 store
+is "a take-over whose stop fails a command fails" "$FS_V" 1
+has "  says so" "$RCT_WHY" "stop_forced 0, commands_failed 1"
+course_of clientfail t-clientfail store
+is "a take-over that answers the read with an error fails, though the bytes arrived" "$FS_V" 1
+has "  the bytes arrived" "$RCT_WHY" "the client read what was written"
+has "  the client's status" "$RCT_WHY" "after the take-over the client exited 1"
 course_of failed t-failed store
 is "a volume failed by the stop fails" "$FS_V" 1
 has "  says so" "$RCT_WHY" "state failed"
@@ -211,9 +313,11 @@ rm -f "$T"/req.* "$T"/done.* "$T/deleted" "$T/img" "$T"/st.*
 check_e_forced > /dev/null 2>&1
 is "the daemon: pin_forced_stop_ends_11" "$(val pin_forced_stop_ends_11)" PASS
 is "the daemon: ctl_forced_stop_with_a_queue_hold" "$(val ctl_forced_stop_with_a_queue_hold)" FAIL
+is "the daemon: pin_queue_hold_stops_in_order" "$(val pin_queue_hold_stops_in_order)" PASS
 : > "$R"; IMPL=reference
 check_e_forced > /dev/null 2>&1
 is "the stand-in: pin_forced_stop_ends_11" "$(val pin_forced_stop_ends_11)" WAITING
 is "the stand-in: ctl_forced_stop_with_a_queue_hold" "$(val ctl_forced_stop_with_a_queue_hold)" WAITING
+is "the stand-in: pin_queue_hold_stops_in_order" "$(val pin_queue_hold_stops_in_order)" WAITING
 
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
