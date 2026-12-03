@@ -1,0 +1,398 @@
+//! The fetcher against an object store in memory: it reads the commit it
+//! is named and not the head, waits while storage is out of reach and
+//! ends when it returns, ends at once where trying again cannot help,
+//! and keeps no more data GETs in flight than its cap.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use bytes::Bytes;
+use skynbd_engine::keys;
+use skynbd_format::CommitKind;
+use skynbd_refs::MemoryRefStore;
+use skynbd_store::MemoryStore;
+use skyzfs_blk::BLOCK_USIZE;
+
+use super::*;
+
+const KIB: u64 = 1024;
+const VOLUME: u64 = 1024 * KIB;
+
+/// A store in memory that can be put out of reach, and that counts the
+/// GETs of segments in flight at once.
+struct Reach {
+    inner: MemoryStore,
+    out: AtomicBool,
+    /// How long each GET of a segment takes.
+    delay: Mutex<Duration>,
+    segment_gets_now: AtomicUsize,
+    segment_gets_most: AtomicUsize,
+    gets: AtomicU64,
+}
+
+impl Reach {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryStore::new(),
+            out: AtomicBool::new(false),
+            delay: Mutex::new(Duration::ZERO),
+            segment_gets_now: AtomicUsize::new(0),
+            segment_gets_most: AtomicUsize::new(0),
+            gets: AtomicU64::new(0),
+        })
+    }
+
+    fn out_of_reach(&self, out: bool) {
+        self.out.store(out, Ordering::SeqCst);
+    }
+
+    fn unreachable(&self) -> skynbd_store::Result<()> {
+        if self.out.load(Ordering::SeqCst) {
+            Err(StoreError::Backend(
+                "connection refused (the test's)".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Reach {
+    async fn put(&self, key: &str, data: Bytes) -> skynbd_store::Result<()> {
+        self.unreachable()?;
+        self.inner.put(key, data).await
+    }
+
+    async fn get(&self, key: &str, range: Option<Range<u64>>) -> skynbd_store::Result<Bytes> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.unreachable()?;
+        if !key.contains("/seg/") {
+            return self.inner.get(key, range).await;
+        }
+        let now = self.segment_gets_now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.segment_gets_most.fetch_max(now, Ordering::SeqCst);
+        let delay = *lock(&self.delay);
+        tokio::time::sleep(delay).await;
+        let got = self.inner.get(key, range).await;
+        self.segment_gets_now.fetch_sub(1, Ordering::SeqCst);
+        got
+    }
+
+    async fn exists(&self, key: &str) -> skynbd_store::Result<bool> {
+        self.unreachable()?;
+        self.inner.exists(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> skynbd_store::Result<Vec<String>> {
+        self.unreachable()?;
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> skynbd_store::Result<()> {
+        self.unreachable()?;
+        self.inner.delete(key).await
+    }
+}
+
+/// A volume of 1 MiB, shards of 64 KiB, with two commits: the first
+/// fills blocks 0..64 with their number plus 1, the second blocks 0..4
+/// with 0xee. The second is the head.
+struct Volume {
+    store: Arc<Reach>,
+    refs: Arc<dyn RefStore>,
+    id: VolumeId,
+    first: CommitHash,
+    second: CommitHash,
+}
+
+fn engine_config() -> EngineConfig {
+    EngineConfig {
+        shard_bytes: 64 * KIB,
+        ..FetchConfig::default().engine
+    }
+}
+
+fn first_content(block: u64) -> Vec<u8> {
+    vec![block as u8 + 1; BLOCK_USIZE]
+}
+
+fn volume() -> Volume {
+    let store = Reach::new();
+    let refs: Arc<dyn RefStore> = Arc::new(MemoryRefStore::new());
+    let id = VolumeId(ulid::Ulid::from(91u128));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (first, second) = runtime.block_on(async {
+        let mut e = Engine::create_volume(
+            store.clone() as Arc<dyn ObjectStore>,
+            refs.clone(),
+            id,
+            VOLUME,
+            engine_config(),
+        )
+        .await
+        .unwrap();
+        for block in 0..64 {
+            e.write(block * BLOCK_SIZE, &first_content(block)).unwrap();
+        }
+        let first = e.commit(CommitKind::Flush).await.unwrap();
+        e.write(0, &[0xee; 4 * BLOCK_USIZE]).unwrap();
+        let second = e.commit(CommitKind::Flush).await.unwrap();
+        (first, second)
+    });
+    Volume {
+        store,
+        refs,
+        id,
+        first,
+        second,
+    }
+}
+
+fn config() -> FetchConfig {
+    FetchConfig {
+        engine: engine_config(),
+        first_wait: Duration::from_millis(5),
+        last_wait: Duration::from_millis(40),
+        threads: 2,
+    }
+}
+
+/// A fetcher of `volume` at `base`, with its wake on a channel.
+fn fetcher(
+    volume: &Volume,
+    base: CommitHash,
+    config: FetchConfig,
+) -> (Fetcher, mpsc::Receiver<()>) {
+    let mut fetcher = Fetcher::new(
+        volume.store.clone() as Arc<dyn ObjectStore>,
+        volume.refs.clone(),
+        volume.id,
+        config,
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    fetcher.set_base(base);
+    fetcher.set_wake(Arc::new(move || {
+        let _ = lock(&tx).send(());
+    }));
+    (fetcher, rx)
+}
+
+/// The next `n` fetches to end, waiting up to 10 s.
+fn ended(fetcher: &mut Fetcher, wakes: &mpsc::Receiver<()>, n: usize) -> Vec<Fetched> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut all = Vec::new();
+    while all.len() < n {
+        all.extend(fetcher.ended());
+        if all.len() >= n {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "{} of {n} fetches ended in 10 s",
+            all.len()
+        );
+        let _ = wakes.recv_timeout(left.min(Duration::from_millis(50)));
+    }
+    all
+}
+
+fn one(fetcher: &mut Fetcher, wakes: &mpsc::Receiver<()>) -> Fetched {
+    ended(fetcher, wakes, 1).pop().unwrap()
+}
+
+#[test]
+fn a_fetch_brings_the_base_commits_blocks_and_not_the_heads() {
+    let v = volume();
+    let (mut f, wakes) = fetcher(&v, v.first, config());
+    f.begin(2, 3);
+    let got = one(&mut f, &wakes);
+    assert_eq!((got.first, got.count), (2, 3));
+    let data = got.data.unwrap();
+    assert_eq!(data.len(), 3 * BLOCK_USIZE);
+    for (i, block) in data.chunks(BLOCK_USIZE).enumerate() {
+        assert_eq!(block, first_content(2 + i as u64), "block {}", 2 + i);
+    }
+    // Blocks no commit wrote are zeros, as the base holds them.
+    f.begin(200, 1);
+    assert!(one(&mut f, &wakes).data.unwrap().iter().all(|&b| b == 0));
+    // A fetcher named the head reads the head.
+    let (mut g, wakes) = fetcher(&v, v.second, config());
+    g.begin(2, 1);
+    assert!(one(&mut g, &wakes).data.unwrap().iter().all(|&b| b == 0xee));
+    let figures = f.counters().now();
+    assert_eq!(
+        (figures.begun, figures.ended, figures.failed, figures.blocks),
+        (2, 2, 0, 4)
+    );
+}
+
+#[test]
+fn a_fetch_waits_while_storage_is_out_of_reach_and_ends_when_it_returns() {
+    let v = volume();
+    // Out of reach from before the first fetch: the open waits too.
+    v.store.out_of_reach(true);
+    let (mut f, wakes) = fetcher(&v, v.first, config());
+    f.begin(7, 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        f.ended().is_empty(),
+        "a fetch ended while storage was out of reach"
+    );
+    assert!(f.counters().now().tries_failed >= 3);
+    v.store.out_of_reach(false);
+    assert_eq!(one(&mut f, &wakes).data.unwrap().to_vec(), first_content(7));
+    // Out of reach once the base is open: the read waits.
+    v.store.out_of_reach(true);
+    let tried = f.counters().now().tries_failed;
+    f.begin(8, 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(f.ended().is_empty());
+    assert!(f.counters().now().tries_failed > tried);
+    v.store.out_of_reach(false);
+    assert_eq!(one(&mut f, &wakes).data.unwrap().to_vec(), first_content(8));
+    assert_eq!(f.counters().now().failed, 0);
+}
+
+#[test]
+fn a_missing_segment_ends_the_fetch_with_not_found_and_is_not_tried_again() {
+    let v = volume();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for key in v
+            .store
+            .inner
+            .list(&keys::volume_prefix(v.id))
+            .await
+            .unwrap()
+        {
+            if key.contains("/seg/") {
+                v.store.inner.delete(&key).await.unwrap();
+            }
+        }
+    });
+    let (mut f, wakes) = fetcher(&v, v.first, config());
+    f.begin(5, 1);
+    assert_eq!(
+        one(&mut f, &wakes).data.unwrap_err(),
+        io::ErrorKind::NotFound
+    );
+    let figures = f.counters().now();
+    assert_eq!((figures.failed, figures.tries_failed), (1, 0));
+}
+
+#[test]
+fn a_base_whose_commit_holds_another_commits_bytes_fails_every_fetch() {
+    let v = volume();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let other = v
+            .store
+            .inner
+            .get(&keys::commit(v.id, &v.second), None)
+            .await
+            .unwrap();
+        v.store
+            .inner
+            .put(&keys::commit(v.id, &v.first), other)
+            .await
+            .unwrap();
+    });
+    let (mut f, wakes) = fetcher(&v, v.first, config());
+    f.begin(1, 1);
+    f.begin(9, 2);
+    let got = ended(&mut f, &wakes, 2);
+    for fetched in got {
+        assert_eq!(fetched.data.unwrap_err(), io::ErrorKind::InvalidData);
+    }
+    assert_eq!(f.counters().now().tries_failed, 0);
+}
+
+#[test]
+fn a_fetch_past_the_end_of_the_base_ends_with_invalid_input() {
+    let v = volume();
+    let (mut f, wakes) = fetcher(&v, v.first, config());
+    let blocks = VOLUME / BLOCK_SIZE;
+    f.begin(blocks - 1, 2);
+    assert_eq!(
+        one(&mut f, &wakes).data.unwrap_err(),
+        io::ErrorKind::InvalidInput
+    );
+    f.begin(u64::MAX / 2, 1);
+    assert_eq!(
+        one(&mut f, &wakes).data.unwrap_err(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn a_fetcher_never_told_its_base_reads_nothing() {
+    let v = volume();
+    let mut f = Fetcher::new(
+        v.store.clone() as Arc<dyn ObjectStore>,
+        v.refs.clone(),
+        v.id,
+        config(),
+    )
+    .unwrap();
+    let (tx, wakes) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    f.set_wake(Arc::new(move || {
+        let _ = lock(&tx).send(());
+    }));
+    f.begin(0, 1);
+    assert_eq!(
+        one(&mut f, &wakes).data.unwrap_err(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn the_fetches_keep_no_more_data_gets_in_flight_than_the_cap() {
+    let v = volume();
+    *lock(&v.store.delay) = Duration::from_millis(30);
+    let mut c = config();
+    c.engine.max_read_gets = 3;
+    let (mut f, wakes) = fetcher(&v, v.first, c);
+    for block in 0..24 {
+        f.begin(block * 2 + 10, 1);
+    }
+    let got = ended(&mut f, &wakes, 24);
+    assert!(got.iter().all(|fetched| fetched.data.is_ok()));
+    // Each fetch of one block is one ranged GET of a segment; with 24 of
+    // them and each taking 30 ms, the cap is reached and not passed.
+    assert_eq!(v.store.segment_gets_most.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_fetcher_dropped_while_its_fetches_wait_returns_at_once() {
+    let v = volume();
+    v.store.out_of_reach(true);
+    let (mut f, _wakes) = fetcher(&v, v.first, config());
+    for block in 0..8 {
+        f.begin(block, 1);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let at = Instant::now();
+    drop(f);
+    assert!(at.elapsed() < Duration::from_secs(1));
+    let gets = v.store.gets.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        v.store.gets.load(Ordering::SeqCst),
+        gets,
+        "a dropped fetcher went on trying"
+    );
+}
