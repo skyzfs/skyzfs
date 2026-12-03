@@ -91,21 +91,31 @@ EXPECTED = {
     'hole': ('import', 'mount', 'files', 'copies'),
 }
 CLEAN = {'early': ('import', 'copies')}
-# The reader of a mounted snapshot's files, run as a child (snapshot_files):
-# one line per regular file, `H<tab>name<tab>sha256`, or `E<tab>name<tab>error`
-# for the first that cannot be read, and then it stops.
-DIGEST = r'''import hashlib, os, sys
-d = sys.argv[1]
-try:
-    names = sorted(os.listdir(d))
-except OSError as e:
-    print(f"E\t.\t{e}", flush=True)
-    sys.exit(0)
+# The reader of a mounted file system's files, run as a child (snapshot_files,
+# powercut_check): `DIGEST DIR [NAME...]`. One line per regular file of DIR
+# (or per NAME given), `H<tab>name<tab>sha256`; `M<tab>name<tab>-` for a NAME
+# that is not a regular file; `E<tab>name<tab>error` for the first that
+# cannot be read, and then it stops. parse_digest reads it.
+DIGEST = r'''import hashlib, os, stat, sys
+d, only = sys.argv[1], sys.argv[2:]
+names = only
+if not only:
+    try:
+        names = sorted(os.listdir(d))
+    except OSError as e:
+        print(f"E\t.\t{e}", flush=True)
+        sys.exit(0)
 for fn in names:
     p = os.path.join(d, fn)
     h = hashlib.sha256()
     try:
-        if not os.path.isfile(p):
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            st = None
+        if st is None or not stat.S_ISREG(st.st_mode):
+            if only:
+                print(f"M\t{fn}\t-", flush=True)
             continue
         with open(p, "rb") as f:
             for b in iter(lambda: f.read(1 << 20), b""):
@@ -116,6 +126,22 @@ for fn in names:
     print(f"H\t{fn}\t{h.hexdigest()}", flush=True)
 '''
 FILES_S = 600
+
+
+def parse_digest(out):
+    """DIGEST's output -> ({name: digest}, [missing names], (name, error) or None). ValueError on a stray line."""
+    got, missing = {}, []
+    for ln in out.splitlines():
+        f = ln.split('\t', 2)
+        if len(f) != 3 or f[0] not in ('H', 'M', 'E'):
+            raise ValueError(f"a line that is not the reader's: {ln!r}")
+        if f[0] == 'E':
+            return got, missing, (f[1], f[2])
+        if f[0] == 'M':
+            missing.append(f[1])
+        else:
+            got[f[1]] = f[2]
+    return got, missing, None
 # zdb's abort on an assertion: on a control's image, damaged on purpose,
 # a catch, as in the replay rig (replay_check.tally_control). Any other
 # error of the rig in the every-copy check stays the rig's error, on a
@@ -293,12 +319,18 @@ class NodeB:
             raise RigError(f'the stand-in could not put {volume}: exit {rc}: {out.strip()[-300:]}')
         return out
 
-    def verify(self, volume, ref, snap, want, damaged):
+    def verify(self, volume, ref, snap, want, damaged, userland_first=False):
         """Node B on one volume -> Seen. Every stage that can run runs:
         the every-copy check runs after a failed import or a missing
         snapshot too. damaged: a control, whose image is damaged on
         purpose, so that zdb's abort on it is a catch (as in the replay
-        rig); on the published cut it is the rig's error."""
+        rig); on the published cut it is the rig's error.
+
+        userland_first: zdb, which can be killed, judges every copy before
+        the kernel sees the image, and an image it finds damaged is never
+        imported. A damaged pool's import or read can park a kernel thread
+        for good (run 47041021840: zdb aborts on that control's feature ZAP,
+        and node B's kernel steps did not return in two hours)."""
         seen = Seen()
         rc, out = self.tool_run(['refs', '--volume', volume])
         if rc:
@@ -320,6 +352,8 @@ class NodeB:
         if rc:
             raise RigError(f'skyzfs-nodeb get {volume} {ref}: exit {rc}: {out.strip()[-300:]}')
         seen.put('content', True, out.strip().split('\n')[-1])
+        if userland_first:
+            return self.verify_userland_first(snap, want, damaged, seen)
         self.snapshot_files(snap, want, seen)
         rc, text, _ = run(['zdb', '-e', '-p', self.img, '-bbbbb', POOL], 600)
         failed, d2, counts = replay_check.every_copy_verdict(rc, text, self.image)
@@ -335,6 +369,22 @@ class NodeB:
         else:
             seen.put('copies', not failed, f'{failed}: {d2}' if failed else
                      f"{counts.get('blocks', 0)} blocks, {counts.get('copies', 0)} copies")
+        return seen
+
+    def verify_userland_first(self, snap, want, damaged, seen):
+        """verify()'s stages with zdb first: an image whose copies fail is not imported."""
+        rc, text, _ = run(['zdb', '-e', '-p', self.img, '-bbbbb', POOL], 600)
+        failed, d2, counts = replay_check.every_copy_verdict(rc, text, self.image)
+        if damaged and failed == ZDB_ABORT:
+            seen.put('copies', False, f'zdb aborted on the damaged image: {d2}; not imported')
+            return seen
+        if failed and failed.startswith('rig:'):
+            raise RigError(f'{failed}: {d2}')
+        if failed:
+            seen.put('copies', False, f'{failed}: {d2}; not imported')
+            return seen
+        self.snapshot_files(snap, want, seen)
+        seen.put('copies', True, f"{counts.get('blocks', 0)} blocks, {counts.get('copies', 0)} copies")
         return seen
 
     def snapshot_files(self, snap, want, seen):
@@ -385,15 +435,13 @@ class NodeB:
                 raise RigError(f'reading the files of {POOL}@{snap}: '
                                f'{replay_check.stage("files", rc) if rc in replay_check.RIG_RC else f"exit {rc}"}: '
                                f'{flat(out)[-400:]}')
-            got = {}
-            for ln in out.splitlines():
-                f = ln.split('\t', 2)
-                if len(f) != 3 or f[0] not in ('H', 'E'):
-                    raise RigError(f'reading the files of {POOL}@{snap}: a line that is not the reader\'s: {ln!r}')
-                if f[0] == 'E':
-                    seen.put('files', False, f'reading {f[1]}: {f[2]}')
-                    return
-                got[f[1]] = f[2]
+            try:
+                got, _, err = parse_digest(out)
+            except ValueError as e:
+                raise RigError(f'reading the files of {POOL}@{snap}: {e}') from None
+            if err:
+                seen.put('files', False, f'reading {err[0]}: {err[1]}')
+                return
             seen.put('files', *compare(want, got))
         except RigError as e:
             pending = e

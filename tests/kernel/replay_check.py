@@ -1212,6 +1212,9 @@ def facts_text(facts):
 # 47041021840: node B on the power-cut rig's control, two hours to the
 # job's limit), so run() leaves it behind, as tests/lib/lim.sh does.
 KILL_WAIT_S = 10
+# Each child run() left behind: (the command, what it was doing). A rig that
+# finds this grown stops touching ZFS: the machine is no longer clean.
+LEFT_BEHIND = []
 
 
 def stuck(pid):
@@ -1251,7 +1254,9 @@ def run(cmd, timeout=300):
                 p.wait(KILL_WAIT_S)
             except subprocess.TimeoutExpired:
                 # Popen's own clean-up reaps it later, without waiting.
-                note += f'; still there {KILL_WAIT_S}s after SIGKILL, left behind: {stuck(p.pid)}'
+                said = stuck(p.pid)
+                LEFT_BEHIND.append((' '.join(map(str, cmd))[:200], said))
+                note += f'; still there {KILL_WAIT_S}s after SIGKILL, left behind: {said}'
         out_f.seek(0)
         # As text=True read it: undecodable bytes replaced, newlines made \n.
         out = out_f.read().decode(errors='replace').replace('\r\n', '\n').replace('\r', '\n')

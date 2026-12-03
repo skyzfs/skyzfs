@@ -229,6 +229,29 @@ class VerifyPaths(unittest.TestCase):
         self.assertEqual(seen.failed(), 'import')
         self.assertIn('not judged', seen.text())
 
+    # userland_first (the power-cut rig's control): zdb before the kernel,
+    # and a damaged image is never imported (run 47041021840).
+    def test_userland_first_does_not_import_an_image_zdb_aborts_on(self):
+        seen = self.node(True, nodeb_check.ZDB_ABORT).verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
+        self.assertEqual(seen.failed(), 'copies')
+        self.assertNotIn('import', seen.stages)
+        self.assertIn('not imported', seen.text())
+
+    def test_userland_first_does_not_import_an_image_whose_copies_fail(self):
+        seen = self.node(True, 'copies').verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
+        self.assertEqual((seen.failed(), 'import' in seen.stages), ('copies', False))
+
+    def test_userland_first_imports_a_clean_image(self):
+        seen = self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
+        self.assertIsNone(seen.failed())
+        self.assertEqual(list(seen.stages), ['refs', 'content', 'import', 'snapshot', 'mount', 'files', 'copies'])
+        seen = self.node(False, None).verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
+        self.assertEqual(seen.failed(), 'import')
+
+    def test_userland_first_an_abort_on_an_undamaged_image_is_the_rigs(self):
+        with self.assertRaises(RigError):
+            self.node(True, nodeb_check.ZDB_ABORT).verify('v', 'snap/t', 's', {}, damaged=False, userland_first=True)
+
     def test_a_clean_pass(self):
         seen = self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=False)
         self.assertIsNone(seen.failed())
@@ -336,6 +359,23 @@ class Reader(unittest.TestCase):
                                      'H\tb\t' + hashlib.sha256(b'').hexdigest()])
         self.assertEqual(len(lines), 3)
         self.assertTrue(lines[2].startswith('E\tm\t[Errno 5]'), lines[2])
+
+    def test_names_given_are_read_and_a_missing_one_said(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        with open(os.path.join(d, 'f.0'), 'wb') as f:
+            f.write(b'zero')
+        os.mkdir(os.path.join(d, 'f.2'))
+        p = subprocess.run([sys.executable, '-I', '-c', nodeb_check.DIGEST, d, 'f.0', 'f.1', 'f.2'],
+                           capture_output=True, text=True)
+        got, missing, err = nodeb_check.parse_digest(p.stdout)
+        self.assertEqual((got, missing, err), ({'f.0': hashlib.sha256(b'zero').hexdigest()}, ['f.1', 'f.2'], None))
+
+    def test_parse_digest(self):
+        self.assertEqual(nodeb_check.parse_digest('H\ta\tx\nE\tb\t[Errno 5] no\nH\tc\ty\n'),
+                         ({'a': 'x'}, [], ('b', '[Errno 5] no')))
+        with self.assertRaises(ValueError):
+            nodeb_check.parse_digest('a x\n')
 
     def test_a_directory_that_cannot_be_listed(self):
         p = subprocess.run([sys.executable, '-I', '-c', nodeb_check.DIGEST, '/nonexistent/skz-mnt'],

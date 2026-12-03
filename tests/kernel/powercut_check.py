@@ -33,8 +33,10 @@ carries on as an operator would:
     says whether the start took the intent map up (`taken_up`) or
     began one anew (`begun`);
   - the pool imported writable; every file whose fsync (or a sync after
-    it) came before the prefix must be there, as it was written;
-  - a new file, then snapshot T published by the stand-in agent
+    it) came before the prefix must be there, as it was written (read
+    by a child under a limit: the pool's device is the daemon's, and an
+    import, a read or a write that does not end is a verdict);
+  - a new file (written and fsynced by dd), then snapshot T published by the stand-in agent
     (publish_agent.py, `flow --sync`: the publish is not under test
     here), which ends once `snap/T` names a cut the uploader committed;
   - the pool exported, and node B (nodeb_check.NodeB) imports `snap/T`
@@ -59,10 +61,16 @@ The negative control, ctl_map: at the last checked prefix whose start
 took the map up and whose commit was a delta, the same prefix again,
 with every bit of the map's bit pages cleared before the start and each
 page's checksum (CRC-32C, the crate's `seal`) put back, so that the
-start takes up a map that names no region: the regions written in the
-interval are then missing from the delta, and node B must fail. The
-control is built only when that start took the map up naming no region
-(`intent_named_at_start` 0); otherwise it is the rig's error. The map's
+start takes up a map that names no region: every block written since
+C_k (file data and the pool's own metadata alike) is then missing from
+the delta, and node B must fail at a stage of the image (import,
+snapshot, mount, files or copies). The line sets the control's uploaded
+blocks beside the same prefix's. The control is built only when the
+map named at least one region and that start took it up naming none
+(`intent_named_at_start` 0); otherwise it is the rig's error. Its
+image is damaged on purpose, and such an image can park a kernel
+thread for good (run 47041021840): node B judges it with zdb in
+userland first and imports it only if zdb finds every copy whole. The map's
 layout is the crate's (crates/skyzfs-local/src/inplace/intent.rs):
 pages of 4096 bytes, a header page, then bit pages that start with
 their page number (u64, little-endian), whose bits run from byte 8 to
@@ -76,15 +84,21 @@ Lines (results.tsv: KEY, VERDICT, BASIS, TEXT; the summary's table):
   obs_prefixes        how many prefixes were checked: how many of the
                       interval's flush boundaries, and how many marks (each
                       sync, the end: records of their own); the budget
-  pin_every_prefix    (server) every checked prefix: started, imported,
+  pin_every_prefix    (server) every judged prefix: started, imported,
                       its files there, T published, node B whole, stopped
+  rig_prefixes        (rig) prefixes that ended in the rig's own error;
+                      the run goes on after one
+  rig_stopped         (rig) the run stopped: a leftover of a prefix's
+                      set-up, or a command that SIGKILL did not end (left
+                      behind: the machine is not clean); no control then
   obs_rules           the starts that took the map up or began one, and
                       the commits by rule (delta, whole)
   ctl_map             (control) CAUGHT, where node B failed on the map
                       that names nothing
 Exit: 0 every line holds; 1 a verdict against the daemon (a prefix
-failed, the control was missed); 2 the rig's own error (a premise, a
-command of the rig, a control not built).
+failed, the control was missed), whatever else the lines say; 2 the
+rig's own error (a command of the rig, a control not built), and 2
+whenever a premise failed, since the lines then rest on nothing.
 
 Usage: powercut_check.py --work W --out OUT --log LOG --base BASE
     --skyzfsd SKYZFSD --volume vol --volume-name NAME --holder H
@@ -94,7 +108,6 @@ The environment gives node B's tool and bucket (SKZ_NODEB,
 SKZ_S3_ENDPOINT, SKZ_S3_BUCKET) and the store's keys.
 """
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -111,6 +124,8 @@ import logwrites  # noqa: E402
 import nodeb_check  # noqa: E402
 import replay_daemon as rd  # noqa: E402
 from cut_check import POOL  # noqa: E402
+import replay_check  # noqa: E402
+from nodeb_check import DIGEST, FILES_S, flat, parse_digest  # noqa: E402
 from replay_check import files_at, flush_points, fsync_marks, fsynced_at, parse_marks, run, spread  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -124,7 +139,12 @@ STOP_S = 60
 # (skyzfs-control's BOOT_ID).
 BOOT_ID = '/proc/sys/kernel/random/boot_id'
 IMPORT_S = 300
-JUDGED = ('start', 'import', 'files', 'publish', 'export', 'node B', 'stop')
+JUDGED = ('start', 'import', 'files', 'write', 'publish', 'export', 'node B', 'stop')
+# The node B stages at which the control counts as caught: the image's own
+# (not the bucket's refs or content, which the cleared map does not touch).
+CTL_STAGES = ('import', 'snapshot', 'mount', 'files', 'copies')
+# The pc-after file each prefix writes before it publishes.
+WRITE_S = 120
 
 # The intent map (crates/skyzfs-local/src/inplace/intent.rs).
 MAP_NAME = 'intent.map'
@@ -290,14 +310,6 @@ def read_manifest(text):
     return out
 
 
-def sha256_of(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for b in iter(lambda: f.read(1 << 20), b''):
-            h.update(b)
-    return h.hexdigest()
-
-
 def files_verdict(have, want):
     """have: {name: digest or None (missing)} for the due files -> (ok, detail)."""
     missing = [n for n, _ in want if have.get(n) is None]
@@ -317,18 +329,31 @@ def choose_control(results):
     return None
 
 
-def control_verdict(r):
-    """ctl_map's result -> (verdict, as it must be?, detail). Built only where
-    the start took up a map that names nothing."""
+def control_verdict(r, real=None):
+    """ctl_map's result -> (verdict, as it must be?, detail). real: the same
+    prefix's own result, whose upload is set beside the control's. Built
+    only where the map named a region, the start took the cleared map up
+    naming nothing, and the node got as far as node B."""
     if r.get('ctl_bits') is None:
         return 'NOT BUILT', None, r.get('detail', 'the map was not cleared')
+    if not r.get('ctl_bits'):
+        return 'NOT BUILT', None, 'the map named no region: clearing it changes nothing'
     if r.get('intent_state') != 'taken_up' or r.get('named_at_start') != '0':
         return 'NOT BUILT', None, (f"the start did not take the cleared map up naming nothing: intent_state "
                                    f"{r.get('intent_state')}, intent_named_at_start {r.get('named_at_start')}")
+    what = (f"{r['ctl_bits']} regions the map named cleared; after the publish the control had uploaded "
+            f"{r.get('upload_blocks', 'not said')} blocks")
+    if real:
+        what += (f", the same prefix {real.get('upload_blocks', 'not said')} with "
+                 f"{real.get('named_at_start', 'not said')} regions named at its start")
+    if r.get('rig'):
+        return 'NOT BUILT', None, f"{what}; the rig's own error at {r.get('failed')}: {r.get('detail', '')}"
     if r.get('failed') == 'node B':
-        return 'CAUGHT', True, f"{r['ctl_bits']} bits cleared; node B: {r.get('detail', '')}"
+        if r.get('nodeb_stage') in CTL_STAGES:
+            return 'CAUGHT', True, f"{what}; node B: {r.get('detail', '')}"
+        return 'NOT BUILT', None, f"{what}; node B failed at {r.get('nodeb_stage')}, which is not the image's"
     if r.get('ok'):
-        return 'MISSED', False, f"{r['ctl_bits']} bits cleared, and node B found snap/{r.get('T')} whole"
+        return 'MISSED', False, f"{what}, and node B found snap/{r.get('T')} whole"
     # A stage before node B failed: the control shows nothing either way.
     return 'NOT BUILT', None, f"failed at {r.get('failed')} before node B: {r.get('detail', '')}"
 
@@ -399,6 +424,9 @@ class PowerCut(rd.Daemon):
         state = {'imported': False, 'boot': boot}
         try:
             return self._steps(p, vol, run_dir, pdir, out_path, err_path, hooks, pc, state)
+        except RigError as e:
+            # This prefix's; the run goes on unless the machine is not clean (one()).
+            return 'rig', str(e)
         finally:
             if state['imported']:
                 rc_, out, _ = run(['zpool', 'export', '-f', POOL], 120)
@@ -445,8 +473,13 @@ class PowerCut(rd.Daemon):
         # The pool, writable, as an operator would import it after the reboot.
         t1 = time.monotonic()
         rc_, out, _ = run(['zpool', 'import', '-d', dev[0], '-o', 'cachefile=none', '-R', self.alt, POOL], IMPORT_S)
-        if rc_ in (124, 127):
-            return rd.rc.stage('import', rc_), out.strip()[-300:]
+        if rc_ == 127:
+            return 'rig: import', out.strip()[-300:]
+        if rc_ == 124:
+            # The pool's device is the daemon's: an import that does not
+            # end is a verdict, as powercut-rig.sh's pool_step has it.
+            return 'import', (f'did not return in {IMPORT_S} s on the daemon\'s device: {flat(out)[-300:]}; '
+                              f'the daemon said: {rd.said(err_path)}')
         if rc_:
             return 'import', f'{out.strip()[-300:]}; the daemon said: {rd.said(err_path)}'
         state['imported'] = True
@@ -456,19 +489,33 @@ class PowerCut(rd.Daemon):
         if due > len(self.manifest):
             raise RigError(f'prefix {n} makes {due} files due and the manifest has {len(self.manifest)}')
         want = self.manifest[:due]
-        have = {}
-        for name, _ in want:
-            path = os.path.join(root, name)
-            have[name] = sha256_of(path) if os.path.isfile(path) else None
-        ok, detail = files_verdict(have, want)
         pc['due'] = due
+        # Read and written by children under a limit, never in this
+        # process: a read that the kernel does not let end would hold the
+        # rig (run 47041021840). On the daemon's device, a read or a write
+        # that fails or does not end is a verdict.
+        rc_, out, _ = run([sys.executable, '-I', '-c', DIGEST, root] + [nm for nm, _ in want], FILES_S)
+        if rc_ == 124:
+            return 'files', f'the read of the {due} due files did not return in {FILES_S} s: {flat(out)[-300:]}'
+        if rc_:
+            return 'rig: files', f'the reader: exit {rc_}: {flat(out)[-300:]}'
+        try:
+            got, _, err = parse_digest(out)
+        except ValueError as e:
+            return 'rig: files', str(e)
+        if err:
+            return 'files', f'reading {err[0]}: {err[1]}'
+        ok, detail = files_verdict({nm: got.get(nm) for nm, _ in want}, want)
         if not ok:
             return 'files', detail
         # The node goes on: a new file, then T published by the stand-in.
-        with open(os.path.join(root, f'pc-after-{n}'), 'wb') as f:
-            f.write(os.urandom(256 << 10))
-            f.flush()
-            os.fsync(f.fileno())
+        rc_, out, _ = run(['dd', 'if=/dev/urandom', f'of={os.path.join(root, f"pc-after-{n}")}', 'bs=256K',
+                           'count=1', 'conv=fsync', 'status=none'], WRITE_S)
+        if rc_ == 127:
+            return 'rig: write', flat(out)[-300:]
+        if rc_:
+            return 'write', (f'a new file with fsync: ' + (f'did not return in {WRITE_S} s' if rc_ == 124
+                                                          else f'exit {rc_}') + f': {flat(out)[-300:]}')
         t = pc['T'] = f'pc-{n}' + ('-ctl' if CTL_HOOK in hooks else '')
         manifest = os.path.join(pdir, 'manifest')
         t1 = time.monotonic()
@@ -491,6 +538,7 @@ class PowerCut(rd.Daemon):
         pc['rule'] = st.get('upload_rule', 'not said')
         pc['uploaded'] = st.get('uploaded', 'not said')
         pc['uploaded_whole'] = st.get('uploaded_whole', 'not said')
+        pc['upload_blocks'] = st.get('upload_blocks', 'not said')
         rc_, out, _ = run(['zpool', 'export', POOL], 120)
         if rc_:
             return 'export', out.strip()[-300:]
@@ -498,9 +546,15 @@ class PowerCut(rd.Daemon):
         with open(manifest) as f:
             want_b = nodeb_check.read_sums(f.read())
         t1 = time.monotonic()
-        seen = nodeb_check.NodeB(pdir, None).verify(self.a.volume_name, f'snap/{t}', t, want_b, damaged=False)
+        # The control's image is damaged on purpose: zdb judges it before
+        # the kernel sees it, and a damaged one is never imported (B1 of
+        # the review of #201: its import or read can park a kernel thread).
+        ctl = CTL_HOOK in hooks
+        seen = nodeb_check.NodeB(pdir, None).verify(self.a.volume_name, f'snap/{t}', t, want_b, damaged=ctl,
+                                                    userland_first=ctl)
         pc['t_nodeb'] = time.monotonic() - t1
         pc['nodeb'] = seen.text()
+        pc['nodeb_stage'] = seen.failed()
         if seen.failed():
             return 'node B', seen.text()
         t1 = time.monotonic()
@@ -516,28 +570,53 @@ class PowerCut(rd.Daemon):
 
 
 def one(pc, n, kind, hooks=()):
-    """One prefix -> its result."""
+    """One prefix -> its result. A rig error is this prefix's (`rig`), and the
+    run goes on; `abort` stops it: a leftover of the prefix's set-up, or a
+    child that SIGKILL did not end (replay_check.LEFT_BEHIND), after which
+    the machine is not clean."""
     res = {'n': n, 'kind': kind}
-    failed, detail, info = pc.make(n, os.devnull, hooks)
+    before = len(replay_check.LEFT_BEHIND)
+    try:
+        failed, detail, info = pc.make(n, os.devnull, hooks)
+    except RigError as e:
+        res.update(ok=False, failed='rig', detail=str(e), rig=True, abort=f'prefix {n}: {e}')
+        return res
     res.update(info)
     res['ok'] = failed is None
     if failed:
         res['failed'], res['detail'] = failed, detail
-        if failed.startswith('rig:') or failed not in JUDGED + ('volume mount',):
-            raise RigError(f'prefix {n}: {failed}: {detail}')
-    if res.get('abort'):
-        raise RigError(f"prefix {n}: {res['abort']}")
+        if failed.startswith('rig') or failed not in JUDGED + ('volume mount',):
+            res['rig'] = True
+    if len(replay_check.LEFT_BEHIND) > before and not res.get('abort'):
+        cmd, said = replay_check.LEFT_BEHIND[-1]
+        res['abort'] = f'prefix {n}: a command did not end after SIGKILL and was left behind: {cmd}: {said}'
     return res
 
 
+def check_plan(pc, plan, results):
+    """Each planned prefix, into results, then the control -> (results, the
+    control's result or None). A prefix's rig error does not stop the run;
+    an abort does, and no control is tried after it."""
+    for n, kind in plan:
+        print(f'[{time.strftime("%H:%M:%S")}] prefix {n} ({kind})', file=sys.stderr, flush=True)
+        results.append(one(pc, n, kind))
+        if results[-1].get('abort'):
+            return results, None
+    at = choose_control(results)
+    if at is None:
+        return results, None
+    print(f'[{time.strftime("%H:%M:%S")}] ctl_map at prefix {at}', file=sys.stderr, flush=True)
+    pc.reset()
+    return results, one(pc, at, 'control', (CTL_HOOK,))
+
+
 def judge(results, ctl, counts, premises):
-    """-> (lines [(key, verdict, basis, text)], exit code)."""
+    """-> (lines [(key, verdict, basis, text)], exit code). A verdict against
+    the daemon (FAILED, MISSED) comes before the rig's errors: exit 1 if
+    any, else 2 if any ERROR, else 0."""
     lines = []
-    code = 0
     for key, ok, text in premises:
         lines.append((key, 'ok' if ok else 'ERROR', 'rig', text))
-        if not ok:
-            code = 2
     # The sync marks and the end are mark records of the log, not flush
     # boundaries: a prefix there is checked beside the flush boundaries.
     at_flush = sum(1 for r in results if r['kind'] in ('first flush', 'flush'))
@@ -547,19 +626,28 @@ def judge(results, ctl, counts, premises):
                   f"(budget {counts['budget']}); kinds: "
                   + ', '.join(f'{k} {sum(1 for r in results if r["kind"] == k)}'
                               for k in ('first flush', 'sync', 'flush', 'end'))))
-    bad = [r for r in results if not r['ok']]
-    if not results:
-        lines.append(('pin_every_prefix', 'ERROR', 'rig', 'no prefix was checked'))
-        code = 2
+    judged = [r for r in results if not r.get('rig')]
+    rigged = [r for r in results if r.get('rig')]
+    bad = [r for r in judged if not r['ok']]
+    if not judged:
+        lines.append(('pin_every_prefix', 'ERROR', 'rig', 'no prefix was judged'))
     elif bad:
         lines.append(('pin_every_prefix', 'FAILED', 'server',
-                      f'{len(bad)} of {len(results)} prefixes failed; first: prefix {bad[0]["n"]} at '
+                      f'{len(bad)} of {len(judged)} judged prefixes failed; first: prefix {bad[0]["n"]} at '
                       f'{bad[0]["failed"]}: {bad[0].get("detail", "")}'))
-        code = max(code, 1)
     else:
         lines.append(('pin_every_prefix', 'ok', 'server',
-                      f'{len(results)} prefixes: each started, imported with its files, published T, '
+                      f'{len(judged)} prefixes: each started, imported with its files, published T, '
                       'node B found snap/T whole, stopped 0'))
+    if rigged:
+        lines.append(('rig_prefixes', 'ERROR', 'rig',
+                      f'{len(rigged)} of {len(results)} prefixes ended in the rig\'s own error; first: prefix '
+                      f'{rigged[0]["n"]} at {rigged[0]["failed"]}: {rigged[0].get("detail", "")}'))
+    stop = next((r['abort'] for r in results + ([ctl] if ctl else []) if r.get('abort')), None)
+    if stop:
+        lines.append(('rig_stopped', 'ERROR', 'rig',
+                      f"the run stopped ({counts.get('planned', '?')} prefixes planned, {len(results)} checked): "
+                      f'{stop}'))
     took = sum(1 for r in results if r.get('intent_state') == 'taken_up')
     began = sum(1 for r in results if r.get('intent_state') == 'begun')
     delta = sum(1 for r in results if r.get('rule') == 'delta')
@@ -569,19 +657,33 @@ def judge(results, ctl, counts, premises):
                   f'last commit by rule: delta {delta}, whole {whole}'))
     if ctl is None:
         lines.append(('ctl_map', 'ERROR', 'rig',
+                      'not tried: the run stopped first' if stop else
                       'not built: no checked prefix took the map up and committed deltas only'))
-        code = 2
     else:
-        verdict, as_must, text = control_verdict(ctl)
+        real = next((r for r in results if r['n'] == ctl['n']), None)
+        verdict, as_must, text = control_verdict(ctl, real)
         if as_must is None:
             lines.append(('ctl_map', 'ERROR', 'rig', f"not built at prefix {ctl['n']}: {text}"))
-            code = 2
         elif as_must:
             lines.append(('ctl_map', 'CAUGHT', 'check', f"prefix {ctl['n']}: {text}"))
         else:
             lines.append(('ctl_map', 'MISSED', 'check', f"prefix {ctl['n']}: {text}"))
-            code = max(code, 1)
-    return lines, code
+    # A premise that fails means the recording is not the one the lines
+    # rest on: no line is a verdict then.
+    return lines, 2 if not all(ok for _, ok, _ in premises) else exit_code(lines)
+
+
+def exit_code(lines):
+    """1 for a verdict against the daemon, else 2 for the rig's error, else 0."""
+    verdicts = {v for _, v, _, _ in lines}
+    if verdicts & {'FAILED', 'MISSED'}:
+        return 1
+    return 2 if 'ERROR' in verdicts else 0
+
+
+def cell(text):
+    """Text for one cell of a markdown table."""
+    return flat(text).replace('|', '\\|')
 
 
 def table(results):
@@ -592,7 +694,7 @@ def table(results):
         rows.append(f"| {r['n']} | {r['kind']} | {r.get('due', '')} | {r.get('intent_state', '')} | "
                     f"{r.get('named_at_start', '')} | {r.get('rule', '')} | "
                     f"{r.get('uploaded', '')} ({r.get('uploaded_whole', '')}) | "
-                    f"{'ok' if r['ok'] else 'FAILED at ' + r['failed'] + ': ' + r.get('detail', '')[:200]} | "
+                    f"{'ok' if r['ok'] else ('ERROR' if r.get('rig') else 'FAILED') + ' at ' + r['failed'] + ': ' + cell(r.get('detail', ''))[:200]} | "
                     f"{secs:.0f} |")
     return rows
 
@@ -632,6 +734,11 @@ def main(argv=None):
     if a.budget != 'full' and not (a.budget.isdigit() and int(a.budget) >= 1):
         print(f'budget is a number of prefixes or full: {a.budget}', file=sys.stderr)
         return 64
+    # s3_reset empties this directory as root: only a MinIO data
+    # directory is taken (as tests/bench/minio.sh does).
+    if os.path.realpath(a.s3_data) == '/' or not os.path.isdir(os.path.join(a.s3_data, '.minio.sys')):
+        print(f'--s3-data {a.s3_data} is not a MinIO data directory (no .minio.sys in it)', file=sys.stderr)
+        return 2
     a.discard = 'zero'
     a.mount_opts = None
     os.makedirs(a.out, exist_ok=True)
@@ -650,31 +757,25 @@ def main(argv=None):
         pc = PowerCut(a, idx, records, manifest)
         pc.reset()
         if all(ok for _, ok, _ in premises):
-            for n, kind in plan:
-                print(f'[{time.strftime("%H:%M:%S")}] prefix {n} ({kind})', file=sys.stderr, flush=True)
-                results.append(one(pc, n, kind))
-            at = choose_control(results)
-            if at is not None:
-                print(f'[{time.strftime("%H:%M:%S")}] ctl_map at prefix {at}', file=sys.stderr, flush=True)
-                pc.reset()
-                ctl = one(pc, at, 'control', (CTL_HOOK,))
+            counts['planned'] = len(plan)
+            results, ctl = check_plan(pc, plan, results)
         lines, code = judge(results, ctl, counts, premises)
     except RigError as e:
         lines.append(('rig', 'ERROR', 'rig', str(e)))
-        code = 2
+        code = exit_code(lines)
     except Exception as e:  # noqa: BLE001 - the rig's own fault, said as such
         traceback.print_exc()
         lines.append(('rig', 'ERROR', 'rig', f'{type(e).__name__}: {e}'))
-        code = 2
+        code = exit_code(lines)
     with open(os.path.join(a.out, 'results.tsv'), 'w') as f:
         for key, v, basis, text in lines:
-            f.write(f'{key}\t{v}\t{basis}\t{text}\n')
+            f.write(f'{key}\t{v}\t{basis}\t{flat(text)}\n')
     with open(os.path.join(a.out, 'prefixes.json'), 'w') as f:
         json.dump({'results': results, 'control': ctl}, f, indent=1, default=str)
     head = {0: 'every line holds', 1: 'a verdict against the daemon', 2: "the rig's own error, not a verdict"}[code]
     md = [f'## Power cut inside an interval, through skyzfsd with uploads: {head}', '',
           '| line | verdict | basis | what |', '|---|---|---|---|']
-    md += [f'| {k} | {v} | {b} | {t} |' for k, v, b, t in lines]
+    md += [f'| {k} | {v} | {b} | {cell(t)} |' for k, v, b, t in lines]
     md += ['', '### The prefixes', ''] + table(results)
     if ctl:
         md += ['', '### The control', ''] + table([ctl])

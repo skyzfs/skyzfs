@@ -1241,6 +1241,7 @@ class Log(unittest.TestCase):
         finally:
             replay_check.subprocess.Popen, replay_check.KILL_WAIT_S = saved
         self.assertEqual((rc, killed), (124, [True]))
+        self.assertEqual(replay_check.LEFT_BEHIND.pop()[0], 'anything')
         self.assertTrue(out.startswith('partial\n\nTIMEOUT after 1s; still there 0s after SIGKILL, left behind: '
                                        'stat R; wchan '), out)
         self.assertIn('; stack ', out)

@@ -3,11 +3,15 @@
 control, the prefix plan, the files due, the control's verdict and the
 lines. Run: python3 tests/kernel/test_powercut_check.py"""
 import os
+import shutil
 import sys
+import tempfile
+import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import powercut_check as pc  # noqa: E402
+import replay_check  # noqa: E402
 
 PAGE = pc.PAGE
 
@@ -171,6 +175,11 @@ class Manifest(unittest.TestCase):
         self.assertIn("1 missing ['f.1']", d)
         self.assertIn("1 differ ['f.2']", d)
 
+    def test_a_file_that_differs_alone_fails(self):
+        ok, d = pc.files_verdict({'f.0': 'a', 'f.1': 'x'}, [('f.0', 'a'), ('f.1', 'b')])
+        self.assertFalse(ok)
+        self.assertIn("0 missing [], 1 differ ['f.1']", d)
+
     def test_status(self):
         st = pc.read_status('upload_rule delta\nupload_state off: this daemon does not upload\nupload_rule whole\n')
         self.assertEqual(st, {'upload_rule': 'delta', 'upload_state': 'off: this daemon does not upload'})
@@ -192,7 +201,7 @@ class Control(unittest.TestCase):
         self.assertIsNone(pc.choose_control([res(5, intent_state='begun'), res(9, ok=False)]))
 
     def test_caught_at_node_b(self):
-        r = res(9, kind='control', ok=False, failed='node B', detail='copies FAILED: 3 bad', ctl_bits=40,
+        r = res(9, kind='control', ok=False, failed='node B', detail='copies FAILED: 3 bad', nodeb_stage='copies', ctl_bits=40,
                 named_at_start='0', T='pc-9-ctl')
         self.assertEqual(pc.control_verdict(r)[:2], ('CAUGHT', True))
 
@@ -211,10 +220,39 @@ class Control(unittest.TestCase):
         self.assertEqual(pc.control_verdict(r)[:2], ('NOT BUILT', None))
 
 
+    def test_a_map_that_named_no_region_is_not_built(self):
+        r = res(9, kind='control', ok=False, failed='node B', nodeb_stage='files', ctl_bits=0, named_at_start='0')
+        verdict, as_must, text = pc.control_verdict(r)
+        self.assertEqual((verdict, as_must), ('NOT BUILT', None))
+        self.assertIn('named no region', text)
+
+    def test_caught_only_at_a_stage_of_the_image(self):
+        for st in pc.CTL_STAGES:
+            r = res(9, kind='control', ok=False, failed='node B', nodeb_stage=st, ctl_bits=4, named_at_start='0')
+            self.assertEqual(pc.control_verdict(r)[:2], ('CAUGHT', True), st)
+        for st in ('refs', 'content', None):
+            r = res(9, kind='control', ok=False, failed='node B', nodeb_stage=st, ctl_bits=4, named_at_start='0')
+            self.assertEqual(pc.control_verdict(r)[:2], ('NOT BUILT', None), st)
+
+    def test_the_rigs_error_at_the_control_is_not_built(self):
+        r = res(9, kind='control', ok=False, failed='rig', rig=True, detail='zdb timed out', ctl_bits=4,
+                named_at_start='0')
+        self.assertEqual(pc.control_verdict(r)[:2], ('NOT BUILT', None))
+
+    def test_the_line_sets_the_uploads_side_by_side(self):
+        # The head's control at prefix 456 (run 47041021840): 6 regions,
+        # 507 blocks against the same prefix's 6638.
+        r = res(456, kind='control', ok=False, failed='node B', nodeb_stage='copies', ctl_bits=6,
+                named_at_start='0', upload_blocks='507')
+        text = pc.control_verdict(r, res(456, named_at_start='6', upload_blocks='6638'))[2]
+        self.assertIn('6 regions the map named cleared; after the publish the control had uploaded 507 blocks, '
+                      'the same prefix 6638 with 6 regions named at its start', text)
+
+
 class Judge(unittest.TestCase):
     COUNTS = {'flushes': 30, 'budget': '8', 'records': 900}
     OK = [('premise_delta', True, 'x'), ('premise_held', True, 'y'), ('premise_interval', True, 'z')]
-    CTL = res(9, kind='control', ok=False, failed='node B', detail='files FAILED', ctl_bits=4, named_at_start='0')
+    CTL = res(9, kind='control', ok=False, failed='node B', detail='files FAILED', nodeb_stage='files', ctl_bits=4, named_at_start='0')
 
     def lines(self, results, ctl=CTL, premises=None):
         lines, code = pc.judge(results, ctl, self.COUNTS, self.OK if premises is None else premises)
@@ -258,6 +296,42 @@ class Judge(unittest.TestCase):
         d, code = self.lines([res(5, ok=False, failed='files')],
                              premises=[('premise_delta', False, 'no delta')] + self.OK[1:])
         self.assertEqual((d['premise_delta'][0], code), ('ERROR', 2))
+
+    # B4 of the review of #201: a verdict against the daemon comes before
+    # the rig's errors.
+    def test_every_prefix_failed_and_so_no_control_is_still_a_verdict(self):
+        d, code = self.lines([res(n, ok=False, failed='node B', detail='x') for n in (5, 9, 12)], ctl=None)
+        self.assertEqual((d['pin_every_prefix'][0], d['ctl_map'][0], code), ('FAILED', 'ERROR', 1))
+
+    def test_a_failed_prefix_beside_a_control_not_built_is_a_verdict(self):
+        d, code = self.lines([res(5), res(9, ok=False, failed='import', detail='x')],
+                             ctl=res(5, kind='control', ok=False, failed='import', ctl_bits=4, named_at_start='0'))
+        self.assertEqual((d['pin_every_prefix'][0], d['ctl_map'][0], code), ('FAILED', 'ERROR', 1))
+
+    def test_a_later_rig_error_does_not_hide_an_earlier_verdict(self):
+        d, code = self.lines([res(10, ok=False, failed='files', detail='1 missing'),
+                              res(11, ok=False, failed='rig: import', rig=True, detail='could not start'),
+                              res(12)])
+        self.assertEqual((d['pin_every_prefix'][0], d['rig_prefixes'][0], code), ('FAILED', 'ERROR', 1))
+        self.assertIn('1 of 2 judged prefixes failed; first: prefix 10 at files', d['pin_every_prefix'][1])
+        self.assertIn('1 of 3 prefixes ended in the rig', d['rig_prefixes'][1])
+
+    def test_a_rig_error_alone_is_the_rigs(self):
+        d, code = self.lines([res(10), res(11, ok=False, failed='rig', rig=True, detail='x')])
+        self.assertEqual((d['pin_every_prefix'][0], d['rig_prefixes'][0], code), ('ok', 'ERROR', 2))
+
+    def test_a_run_that_stopped_says_so_and_tries_no_control(self):
+        lines, code = pc.judge([res(10), res(11, ok=False, failed='rig', rig=True, detail='x', abort='left behind')],
+                               None, dict(self.COUNTS, planned=8), self.OK)
+        d = {k: (v, t) for k, v, _, t in lines}
+        self.assertEqual(code, 2)
+        self.assertIn('8 prefixes planned, 2 checked): left behind', d['rig_stopped'][1])
+        self.assertEqual(d['ctl_map'], ('ERROR', 'not tried: the run stopped first'))
+
+    def test_obs_rules_counts_the_starts_that_took_the_map_up(self):
+        d, _ = self.lines([res(5), res(9), res(12, intent_state='begun', rule='whole')])
+        self.assertIn('took the intent map up 2, began one anew 1; last commit by rule: delta 2, whole 1',
+                      d['obs_rules'][1])
 
     def test_no_prefix_is_the_rigs_error(self):
         d, code = self.lines([], ctl=None)
@@ -326,6 +400,111 @@ class StatusUnderBoot(unittest.TestCase):
                             'uploaded_whole 0\n')
         self.assertTrue(pc.counters_read(st))
         self.assertEqual(pc.status_said({}), 'nothing')
+
+
+
+class Fake:
+    """A PowerCut whose make() answers from a table, n -> (failed, detail) or an exception."""
+
+    def __init__(self, answers):
+        self.answers, self.made, self.resets = answers, [], 0
+
+    def make(self, n, log, hooks=()):
+        self.made.append((n, tuple(hooks)))
+        a = self.answers.get((n, tuple(hooks)), self.answers.get(n, (None, '')))
+        if isinstance(a, Exception):
+            raise a
+        if callable(a):
+            return a()
+        failed, detail = a
+        return failed, detail, {'intent_state': 'taken_up', 'named_at_start': '6', 'rule': 'delta',
+                                'uploaded_whole': '0'}
+
+    def reset(self):
+        self.resets += 1
+
+
+class OnePrefix(unittest.TestCase):
+    PLAN = [(10, 'first flush'), (11, 'flush'), (12, 'end')]
+
+    def run_plan(self, answers):
+        fake = Fake(answers)
+        results, ctl = pc.check_plan(fake, self.PLAN, [])
+        return fake, results, ctl
+
+    def test_a_rig_error_is_the_prefixes_and_the_run_goes_on(self):
+        fake, results, ctl = self.run_plan({10: ('files', '1 missing'), 11: ('rig: import', 'could not start')})
+        self.assertEqual([r['n'] for r in results], [10, 11, 12])
+        self.assertTrue(results[1]['rig'])
+        self.assertNotIn('rig', results[0])
+        self.assertEqual(ctl['n'], 12)
+        self.assertEqual(fake.made[-1], (12, (pc.CTL_HOOK,)))
+
+    def test_a_stage_that_is_not_judged_is_the_rigs(self):
+        _, results, _ = self.run_plan({11: ('advance', 'x')})
+        self.assertTrue(results[1]['rig'])
+
+    def test_a_rig_error_out_of_make_stops_the_run(self):
+        fake, results, ctl = self.run_plan({11: pc.RigError('cleaning up after the start failed')})
+        self.assertEqual([r['n'] for r in results], [10, 11])
+        self.assertIn('cleaning up', results[1]['abort'])
+        self.assertIsNone(ctl)
+        self.assertEqual(fake.resets, 0)
+
+    def test_a_child_left_behind_stops_the_run(self):
+        def stuck():
+            replay_check.LEFT_BEHIND.append(('zpool import', 'stat D; wchan spl_panic'))
+            return 'import', 'did not return', {}
+        self.addCleanup(replay_check.LEFT_BEHIND.clear)
+        _, results, ctl = self.run_plan({11: stuck})
+        self.assertEqual([r['n'] for r in results], [10, 11])
+        self.assertEqual(results[1]['failed'], 'import')
+        self.assertIn('left behind: zpool import: stat D; wchan spl_panic', results[1]['abort'])
+        self.assertIsNone(ctl)
+
+
+class Serve(unittest.TestCase):
+    """serve()'s set-up: each prefix is the node after a power cut, with the
+    bucket as at the freeze and a new boot (plants of the review of #201)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.saved = pc.rd.RUN_PARENT
+        pc.rd.RUN_PARENT = os.path.join(self.d, 'run')
+        os.makedirs(pc.rd.RUN_PARENT)
+        self.addCleanup(setattr, pc.rd, 'RUN_PARENT', self.saved)
+        p = pc.PowerCut.__new__(pc.PowerCut)
+        p.a = types.SimpleNamespace(volume='vol', skyzfsd='true', holder='h', out=os.path.join(self.d, 'out'))
+        p.mnt = os.path.join(self.d, 'mnt')
+        p.serve_args = []
+        p.at = 7
+        self.order, self.seen = [], []
+        p.s3_reset = lambda: self.order.append('s3_reset')
+
+        def steps(proc, vol, run_dir, pdir, out_path, err_path, hooks, info, state):
+            self.order.append('steps')
+            with open(state['boot']) as f:
+                boot = f.read().strip()
+            self.seen.append((run_dir, os.listdir(run_dir), boot, os.path.basename(pdir)))
+            return None, ''
+        p._steps = steps
+        self.p = p
+
+    def test_the_bucket_is_put_back_before_the_daemon_starts(self):
+        self.p.serve(None, (), {})
+        self.assertEqual(self.order, ['s3_reset', 'steps'])
+
+    def test_each_prefix_boots_anew_with_an_empty_run_directory(self):
+        self.p.serve(None, (), {})
+        self.p.serve(None, (), {})
+        (r1, l1, b1, _), (r2, l2, b2, _) = self.seen
+        self.assertEqual((l1, l2), ([], []))
+        self.assertNotEqual(r1, r2)
+        self.assertNotEqual(b1, b2)
+        self.assertRegex(b1, r'^[0-9a-f-]{36}$')
+        # Gone after the prefix, as after a power cut.
+        self.assertFalse(os.path.exists(r1) or os.path.exists(r1 + '.boot'))
 
 
 if __name__ == '__main__':

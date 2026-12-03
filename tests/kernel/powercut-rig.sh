@@ -94,6 +94,9 @@ LOWER_LOOP=""; LOG_LOOP=""; LOWER_MOUNTED=""; SERVE_PID=""; LW_UP=""
 cleanup() {
     local rc=$?
     set +e
+    # The kernel's log, whatever the end: a ZFS panic or a hung task is
+    # said there and nowhere else (run 47041021840 kept none).
+    lim 30 dmesg -T > "$OUT/dmesg.txt" 2>&1
     lim 120 zpool export -f "$POOL" >/dev/null 2>&1
     if [ -n "$SERVE_PID" ]; then kill -9 "$SERVE_PID" 2>/dev/null; lim 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$REC_RUN" >/dev/null 2>&1; fi
     [ -z "$LOWER_MOUNTED" ] || lim 120 umount "$LOWER_MNT" 2>/dev/null
