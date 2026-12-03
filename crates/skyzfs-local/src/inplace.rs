@@ -599,6 +599,29 @@ impl Mutants {
     /// tail is asked again at each arrival anywhere on the volume (N1 of
     /// the next look at #203).
     pub(crate) const CACHE_WIDEN_ON_ARRIVAL: u128 = 1 << 99;
+    /// A mismatch on a `cache` volume marks the whole volume as changed
+    /// as on any volume, and does not put the present blocks in the open
+    /// map: the next cut counts every block, absent ones too (M3.1c).
+    pub(crate) const CACHE_MISMATCH_COUNTS_ABSENT: u128 = 1 << 100;
+    /// A cut of a `cache` volume reads a block of its map that is absent
+    /// from the image, and does not leave it out (M3.1c).
+    pub(crate) const CACHE_CUT_SLICE_READS_ABSENT: u128 = 1 << 101;
+    /// A `cache` volume's start that finds no intent map to trust begins
+    /// a cut state that counts only the present blocks, with the intent
+    /// map's base and not the present map's (M3.1c).
+    pub(crate) const CACHE_BEGIN_NOT_WHOLE: u128 = 1 << 102;
+    /// A channel's read whose asker stopped waiting is not forgotten:
+    /// its range stays among the awaited ones (M3.1c).
+    pub(crate) const CACHE_READ_NOT_FORGOTTEN: u128 = 1 << 103;
+    /// A start that takes the marks up as in another boot deallocates
+    /// nothing (M3.1c, gap E of #202's review).
+    pub(crate) const CACHE_TAKE_UP_KEEPS_BLOCKS: u128 = 1 << 104;
+    /// The base's advance after a head swap leaves the pending cut named
+    /// (M3.1c).
+    pub(crate) const CACHE_ADVANCE_KEEPS_PENDING: u128 = 1 << 105;
+    /// A change of the base is answered with no sync of the header
+    /// (M3.1c).
+    pub(crate) const CACHE_BASE_UNSYNCED: u128 = 1 << 106;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -2420,7 +2443,7 @@ pub use hold::OnHold;
 pub(crate) mod intent;
 mod pool;
 pub(crate) mod present;
-pub use cache::{CacheFigures, TakenUp};
+pub use cache::{BaseChange, CacheFigures, TakenUp};
 pub use present::PRESENT_NAME;
 mod start;
 pub(crate) mod state;
@@ -2653,6 +2676,9 @@ impl<D: Dir> InPlace<D> {
         let cut_state = match trusted {
             Ok(cut_state) => {
                 let mut cut_state = cut_state.take_up(start);
+                cut_state.hold_present_only(
+                    self.cache.is_some() && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT),
+                );
                 if !taken_over
                     && cut_state.mark().is_some()
                     && !self.mutants.has(Mutants::MARK_KEPT_ON_CREATED)
@@ -2675,39 +2701,28 @@ impl<D: Dir> InPlace<D> {
                         .map(|region| shape.blocks_of(region))
                         .collect()
                 });
-                // With the whole volume counted as changed, the image's
-                // holes now read as zeros in the first cut wherever
-                // nothing writes them before its instant (M2.4e).
-                let (changed, holes) =
-                    if self.cache.is_some() && !self.mutants.has(Mutants::CACHE_CUT_READS_ABSENT) {
-                        // A `cache` volume: an absent block is the base's,
-                        // the newest committed cut's, so only present blocks
-                        // can differ from it, those of the named regions or
-                        // of the whole volume; and a hole of the image is
-                        // not content (N2, rows 5 and 6).
-                        let within =
-                            changed.unwrap_or_else(|| vec![(0, size / skyzfs_blk::BLOCK_SIZE)]);
-                        let present = within
-                            .iter()
-                            .flat_map(|&(first, count)| self.present_runs(first, count))
-                            .collect::<Vec<_>>();
-                        (Some(present), None)
-                    } else {
-                        let holes = match changed {
-                            None => self.image_holes(size),
-                            Some(_) => None,
-                        };
-                        (changed, holes)
+                let owner = state::Owner { start, ..owner };
+                if self.cache.is_some() && !self.mutants.has(Mutants::CACHE_CUT_READS_ABSENT) {
+                    self.begin_cache_state(region, size, bound, owner, changed)
+                } else {
+                    // With the whole volume counted as changed, the
+                    // image's holes now read as zeros in the first cut
+                    // wherever nothing writes them before its instant
+                    // (M2.4e).
+                    let holes = match changed {
+                        None => self.image_holes(size),
+                        Some(_) => None,
                     };
-                CutState::begin_with(
-                    region,
-                    size,
-                    bound,
-                    state::Owner { start, ..owner },
-                    self.mutants,
-                    changed.as_deref(),
-                    holes.as_deref(),
-                )
+                    CutState::begin_with(
+                        region,
+                        size,
+                        bound,
+                        owner,
+                        self.mutants,
+                        changed.as_deref(),
+                        holes.as_deref(),
+                    )
+                }
             }
         };
         self.cuts
@@ -2715,6 +2730,65 @@ impl<D: Dir> InPlace<D> {
         self.state = Some(cut_state);
         self.keep_intent(shape, start, found_map, map_file, intent_header_sync)
             .map_err(|e| StartError::Intent(e.to_string()))
+    }
+
+    /// A `cache` volume's cut state, begun at a start: an absent block
+    /// is the base's, so only present blocks can differ from it, and a
+    /// hole of the image is not content (N2, rows 5 and 6). With an
+    /// intent map trusted, `changed` holds the regions it names: their
+    /// present blocks count as changed since the newest committed cut,
+    /// the map's base, as on any volume. With none (`changed` `None`,
+    /// a mismatch), the first cut is a delta of every present block onto
+    /// the present map's base (M3.1c, the delta rule): the counterpart
+    /// of a whole cut ([`CutState::begin_present`]). Either way the state
+    /// holds no absent block in a cut that counts the whole volume.
+    fn begin_cache_state(
+        &self,
+        region: state::StoreRegion,
+        size: u64,
+        bound: u64,
+        owner: state::Owner,
+        changed: Option<Vec<(u64, u64)>>,
+    ) -> CutState<state::StoreRegion> {
+        let blocks = size / skyzfs_blk::BLOCK_SIZE;
+        let present_of = |within: &[(u64, u64)]| {
+            within
+                .iter()
+                .flat_map(|&(first, count)| self.present_runs(first, count))
+                .collect::<Vec<_>>()
+        };
+        match changed {
+            Some(changed) => {
+                let present = present_of(&changed);
+                let mut state = CutState::begin_with(
+                    region,
+                    size,
+                    bound,
+                    owner,
+                    self.mutants,
+                    Some(&present),
+                    None,
+                );
+                state.hold_present_only(!self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT));
+                state
+            }
+            None if self.mutants.has(Mutants::CACHE_BEGIN_NOT_WHOLE) => {
+                let present = present_of(&[(0, blocks)]);
+                CutState::begin_with(
+                    region,
+                    size,
+                    bound,
+                    owner,
+                    self.mutants,
+                    Some(&present),
+                    None,
+                )
+            }
+            None => {
+                let present = present_of(&[(0, blocks)]);
+                CutState::begin_present(region, size, bound, owner, self.mutants, &present)
+            }
+        }
     }
 
     /// The holes of the image as this start finds it, as ranges of
@@ -3224,11 +3298,31 @@ impl<D: Dir> InPlace<D> {
     /// is: nothing new was committed, and a start that does not take up
     /// the cut state counts what the map names against a base the
     /// uploader's check will find again that the row does not match.
+    ///
+    /// On a `cache` volume (M3.1c, the delta rule) the next cut counts
+    /// every present block and no absent one: a delta of them onto the
+    /// present map's base ([`InPlace::cache_base`]), the counterpart of a
+    /// whole cut. An absent block holds the base's content, so no cut
+    /// holds one.
     pub fn abandon_all_cuts(&mut self) -> Vec<u64> {
-        self.state
-            .as_mut()
-            .map(CutState::abandon_all)
-            .unwrap_or_default()
+        if self.cache.is_some() && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT) {
+            let blocks = self.geometry.size_bytes() / skyzfs_blk::BLOCK_SIZE;
+            let present = self.present_runs(0, blocks);
+            return self
+                .state
+                .as_mut()
+                .map(|state| state.abandon_all_present(&present))
+                .unwrap_or_default();
+        }
+        let Some(state) = self.state.as_mut() else {
+            return Vec::new();
+        };
+        if self.cache.is_some() {
+            // The defect: the state counts every block, as one of a
+            // volume that is not `cache`.
+            state.hold_present_only(false);
+        }
+        state.abandon_all()
     }
 
     /// The cut state's figures, for the status: all 0 for a store that
@@ -3345,6 +3439,18 @@ impl<D: Dir> InPlace<D> {
         } = state
             .slice_from(number, from, buf.len() / block_bytes)
             .ok_or_else(not_held)?;
+        // On a `cache` volume an absent block holds the base's content,
+        // which the image does not: it is left out of the delta, never
+        // read from the image (M3.1c). No cut's map holds one while the
+        // state holds only present blocks; this keeps a defect from
+        // uploading what the image holds there.
+        let blocks = match &self.cache {
+            Some(cache) if !self.mutants.has(Mutants::CACHE_CUT_SLICE_READS_ABSENT) => blocks
+                .into_iter()
+                .filter(|&block| cache.map.all_present(block, 1))
+                .collect(),
+            _ => blocks,
+        };
         let reads = blocks
             .iter()
             .map(|&block| match state.read(number, block) {
