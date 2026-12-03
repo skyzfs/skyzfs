@@ -249,7 +249,7 @@ fn final_kind(error: &EngineError) -> Option<io::ErrorKind> {
 }
 
 impl Shared {
-    /// The base, opened once; an open storage does not answer is tried
+    /// The base, opened once; an open that storage does not answer is tried
     /// again until it does.
     async fn base(&self) -> Result<Arc<Base>, io::ErrorKind> {
         self.base
