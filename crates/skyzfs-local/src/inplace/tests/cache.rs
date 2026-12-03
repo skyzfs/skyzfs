@@ -15,6 +15,7 @@ const COMMIT: [u8; 32] = [0xc0; 32];
 /// The tests' boots.
 const BOOT: [u8; 16] = *b"the tests' boot.";
 const LATER: [u8; 16] = *b"a boot after it.";
+const THIRD: [u8; 16] = *b"a third boot....";
 
 /// The base: no block of it is zeros, so a block read from a hole, or a
 /// block that lost its write, is told from it.
@@ -60,7 +61,14 @@ fn start_cache(
     boot: [u8; 16],
     acknowledge: bool,
 ) -> Result<(InPlace<SimDisk>, FakeControl), String> {
-    let mut opened = opened(disk, acknowledge, io).map_err(|e| e.to_string())?;
+    let options = OpenOptions {
+        acknowledge_failure: acknowledge,
+        io,
+        ..OpenOptions::default()
+    };
+    let lock = lock(disk).map_err(|e| e.to_string())?;
+    let mut opened = Opened::open_with(disk.clone(), lock, options, Mutants(mutants))
+        .map_err(|(e, _)| e.to_string())?;
     let (fetch, control) = FakeFetch::new(base());
     opened.serve_cache(Box::new(fetch), boot);
     let store = opened
@@ -276,6 +284,138 @@ fn the_channels_read_waits_for_the_fetch_of_absent_blocks() {
     assert_eq!(got[2 * BLOCK_USIZE..], base_of(302)[..]);
 }
 
+/// A fetch that ended in an error answers the channel's read of its
+/// blocks with that error, once, and the next read asks again (nit 1 of
+/// #198's review): the channel's read is not among the waiting reads a
+/// failed fetch fails, and without this it asked again until its own
+/// limit, which answers no-answer rather than the disk's error.
+#[test]
+fn a_failed_fetch_answers_the_channels_read() {
+    let disk = cache_disk(51, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.fail(300, Some(io::ErrorKind::TimedOut));
+    let mut buf = Buf::zeroed(2);
+    let mut done = Vec::new();
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    store.poll(&mut done);
+    let failed = store.read_volume(300, &mut buf).map_err(|e| e.kind());
+    assert_eq!(failed.err(), Some(io::ErrorKind::TimedOut));
+    // Answered once: the next read asks again.
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    assert_eq!(control.asked(), vec![(300, 2), (300, 2)]);
+    control.fail(300, None);
+    store.poll(&mut done);
+    let failed = store.read_volume(300, &mut buf).map_err(|e| e.kind());
+    assert_eq!(
+        failed.err(),
+        Some(io::ErrorKind::TimedOut),
+        "the second ended too"
+    );
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(true));
+    assert_eq!(buf[..BLOCK_USIZE], base_of(300)[..]);
+}
+
+/// The channel's read asks only for the blocks no fetch under way
+/// covers, as a kernel read does (nit 1 of #198's review):
+/// `Fetch::begin` promises that a block is not asked for again before
+/// its fetch ends.
+#[test]
+fn the_channels_read_asks_only_for_what_no_fetch_covers() {
+    let disk = cache_disk(52, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut one = Buf::zeroed(1);
+    assert_eq!(store.read_volume(300, &mut one).ok(), Some(false));
+    let mut four = Buf::zeroed(4);
+    assert_eq!(store.read_volume(300, &mut four).ok(), Some(false));
+    assert_eq!(control.asked(), vec![(300, 1), (301, 3)]);
+    control.hold(false);
+    let mut done = Vec::new();
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut four).ok(), Some(true));
+    assert_eq!(four[3 * BLOCK_USIZE..], base_of(303)[..]);
+}
+
+/// A read waiting for a fetch, a block of which a write on the threads
+/// is writing, does not begin another fetch of that block each turn
+/// until the write is collected (nit 3 of #198's review): the fill
+/// skips the block, and the read waits for the write.
+#[test]
+fn a_block_a_write_is_writing_is_not_fetched_again() {
+    let disk = cache_disk(54, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(310, 3));
+    store.poll(&mut done);
+    assert_eq!(control.asked(), vec![(310, 3)]);
+    disk.hold_direct_io(1);
+    submit(&mut store, 2, write_op(311, 1, 0x77));
+    store.poll(&mut done);
+    // The hold is the write's only once its thread waits at it: before
+    // that, the fill below could take it on this thread and wait for
+    // the release that comes after it.
+    super::until_held(&disk);
+    // The fetch ends; any begun after it is held, so that the defect
+    // shows as a fetch asked for again and not as a store that fetches
+    // forever from a fake that ends each at once.
+    control.hold(false);
+    control.hold(true);
+    for _ in 0..4 {
+        store.poll(&mut done);
+    }
+    let (waited, asked) = (done.is_empty(), control.asked());
+    // The write is let go before anything is judged: a store dropped by
+    // a failed assertion waits for it. Fetches stay held, so that the
+    // defect does not fetch block 311 again and again while the write
+    // is collected.
+    disk.release_direct_io();
+    for id in [2, 1] {
+        let c = completed(&mut store, &mut done, id);
+        assert!(c.result.is_ok(), "request {id}");
+    }
+    assert!(waited, "the read waits for the write");
+    assert_eq!(asked, vec![(310, 3)], "fetched once");
+    control.hold(false);
+}
+
+/// A fetch that brings another length than it was asked for fills
+/// nothing and fails as an error would (nit 2 of #198's review).
+#[test]
+fn a_short_fetch_fills_nothing() {
+    let disk = cache_disk(53, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.short(40, true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(40, 2));
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_err(), "{:?}", c.result);
+    // The channel's next read of those blocks is answered with it too,
+    // and the one after asks again: they are still absent.
+    let mut buf = Buf::zeroed(2);
+    let failed = store.read_volume(40, &mut buf).map_err(|e| e.kind());
+    assert_eq!(failed.err(), Some(io::ErrorKind::InvalidData));
+    assert_eq!(
+        store.read_volume(40, &mut buf).ok(),
+        Some(false),
+        "still absent"
+    );
+    store.poll(&mut done);
+    let failed = store.read_volume(40, &mut buf).map_err(|e| e.kind());
+    assert_eq!(failed.err(), Some(io::ErrorKind::InvalidData));
+    control.short(40, false);
+    assert_eq!(store.read_volume(40, &mut buf).ok(), Some(false));
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(40, &mut buf).ok(), Some(true));
+    assert_eq!(buf[BLOCK_USIZE..], base_of(41)[..]);
+}
+
 /// A cut of a `cache` volume counts as changed only blocks a write made
 /// present: an absent block, and a filled one, is the base's, which the
 /// newest committed cut holds, and the image's hole is no content (N1,
@@ -329,6 +469,78 @@ fn a_cut_of_a_cache_volume_holds_no_absent_block() {
         assert_eq!(read, Some(absent_in_cut), "mutants {mutants:#x}");
         if absent_in_cut {
             assert_ne!(buf.to_vec(), base_of(102), "the defect gives the base");
+        }
+    }
+}
+
+/// The copies refuse an absent block on their own (F7 of #198's
+/// review; N2, rows 3 and 4): with the begin's defect alone, which
+/// counts every block as changed, and a file system that tells no
+/// holes, a write into an absent block under a held cut would copy the
+/// image's block for it. The copies refuse, and the cut is abandoned;
+/// with their defect too, the cut holds the image's zeros where the
+/// base's block was.
+#[test]
+fn the_copies_refuse_an_absent_block() {
+    for (mutants, kept, base_in_cut) in [
+        (0, true, true),
+        (Mutants::CACHE_CUT_READS_ABSENT, false, false),
+        (
+            Mutants::CACHE_CUT_READS_ABSENT | Mutants::CACHE_COPIES_READ_ABSENT,
+            true,
+            false,
+        ),
+    ] {
+        let disk = SimDisk::new(47);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        disk.set_seek_data(false);
+        let config = VolumeConfig {
+            volume: *b"a cache volume..",
+            size_mib: 1,
+            base: Base::Empty,
+            write_unit: 4096,
+        };
+        create_cache(&disk, &config, COMMIT).expect("a cache volume");
+        let region = super::cuts::region();
+        let options = OpenOptions {
+            io: IoMode::default(),
+            hold_cuts: Some(HoldCuts {
+                region: CutRegion::Memory(region.clone()),
+                boot: state::tests::BOOT,
+                bound: Some(super::cuts::TEST_BOUND),
+                intent_region: Some(super::cuts::TEST_INTENT_REGION),
+                intent_header_sync: false,
+            }),
+            ..OpenOptions::default()
+        };
+        let mut opened = Opened::open(disk.clone(), lock(&disk).expect("the lock"), options)
+            .map_err(|(e, _)| e)
+            .expect("opens");
+        let (fetch, _control) = FakeFetch::new(base());
+        opened.serve_cache(Box::new(fetch), BOOT);
+        let mut store = opened.start_with(None, Mutants(mutants)).expect("started");
+        assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+        super::cuts::group(&mut store, 10, 7, 70);
+        let number = store.held_cuts().first().expect("a held cut").number;
+        // A write into block 102, absent, after the cut's instant.
+        assert!(run(&mut store, 2, write_op(102, 1, 0x66)).result.is_ok());
+        let held = store.held_cuts().iter().any(|cut| cut.number == number);
+        assert_eq!(held, kept, "mutants {mutants:#x}");
+        if !kept {
+            continue;
+        }
+        let mut buf = Buf::filled(1, 0xEE);
+        let read = store.read_cut(number, 102, &mut buf).ok();
+        if base_in_cut {
+            // Absent in the cut: the base's, from the committed cut.
+            assert_eq!(read, Some(false), "mutants {mutants:#x}");
+        } else {
+            // The defect: the image's zeros, where the base's block was.
+            assert_eq!(read, Some(true), "mutants {mutants:#x}");
+            assert_eq!(buf.to_vec(), vec![0; BLOCK_USIZE]);
+            assert_ne!(buf.to_vec(), base_of(102));
         }
     }
 }
@@ -405,6 +617,17 @@ fn a_cache_volume_starts_only_with_its_map_and_a_fetch() {
     }
     match opened_err(&disk) {
         OpenError::Present(why) => assert!(why.contains("page 0"), "{why}"),
+        other => panic!("{other}"),
+    }
+    // A file longer than its shape, which this version does not write,
+    // is refused before its pages are read (nit 4 of #198's review).
+    {
+        let mut file = disk.open(PRESENT_NAME).expect("opens");
+        let len = file.len().expect("a length");
+        file.write_at(len, &[0; 4096]).expect("extends");
+    }
+    match opened_err(&disk) {
+        OpenError::Present(why) => assert!(why.contains("another volume length"), "{why}"),
         other => panic!("{other}"),
     }
     disk.remove(PRESENT_NAME).expect("removes");
@@ -842,8 +1065,8 @@ fn a_cache_volume_passes_the_conformance_suite() {
         ..Config::default()
     };
     for io in [IoMode::default(), OTHER_IO[1]] {
-        for held_cuts in [false] {
-            for harness in harnesses_io(0, io).into_iter().skip(2) {
+        for held_cuts in [false, true] {
+            for harness in harnesses_io(0, io) {
                 let mut harness = super::harness::InPlaceHarness {
                     cache: true,
                     held_cuts,
@@ -854,5 +1077,177 @@ fn a_cache_volume_passes_the_conformance_suite() {
                 assert!(report.weaker().is_empty(), "{harness:?}:\n{report}");
             }
         }
+    }
+}
+
+/// How the start that is cut short begins (F1, F2, F3 and E12 of #198's
+/// review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutShort {
+    /// In the boot that wrote the tentative marks.
+    SameBoot,
+    /// In another boot.
+    OtherBoot,
+    /// In the boot that wrote them, acknowledging the failure of a sync
+    /// of the image, which may have dropped their data.
+    Acknowledging,
+}
+
+/// A start of a `cache` volume, cut short after `k` writes and syncs
+/// (`halt_after`), then a death (`cut` is `None`) or a power cut with
+/// seed `cut`, then the next start in boot `next`, made as the lifecycle
+/// makes it: plain, and acknowledging where the volume is still marked.
+/// Before it, with `flushed`: block 5 written and flushed, so firm.
+/// Then blocks 3 and 300 written, so tentative, in both chunks of the
+/// map and on its one page of slots. Without the flush the only durable
+/// copy of that page is its first, the creation's, which a start's write
+/// of the page can choose; with it, the flush's is the third. The next
+/// start must serve, block 5 must hold its write, and blocks 3 and 300
+/// their write or the base. Whether the start was cut short (`false`
+/// once `k` is past its last step).
+fn start_cut_short(
+    kind: CutShort,
+    flushed: bool,
+    k: u64,
+    cut: Option<u64>,
+    next: [u8; 16],
+    mutants: u128,
+) -> Result<bool, String> {
+    let io = IoMode::default();
+    let disk = cache_disk(61, 0);
+    let (mut store, _control) = start_cache(&disk, mutants, io, BOOT, false)?;
+    if flushed {
+        write(&mut store, 5, 0x55).map_err(|e| e.to_string())?;
+        run(&mut store, 10, Op::Flush)
+            .result
+            .map_err(|e| format!("the flush: {e}"))?;
+    }
+    write(&mut store, 3, 0x33).map_err(|e| e.to_string())?;
+    write(&mut store, 300, 0x30).map_err(|e| e.to_string())?;
+    if kind == CutShort::Acknowledging {
+        disk.fail_sync_of(crate::store::HOME_NAME);
+        if run(&mut store, 11, Op::Flush).result.is_ok() {
+            return Err("the failing flush succeeded".into());
+        }
+    }
+    drop(store);
+    disk.kill();
+    disk.clear_faults();
+    let (boot, acknowledge) = match kind {
+        CutShort::SameBoot => (BOOT, false),
+        CutShort::OtherBoot => (LATER, false),
+        CutShort::Acknowledging => (BOOT, true),
+    };
+    disk.halt_after(k);
+    let short = match start_cache(&disk, mutants, io, boot, acknowledge) {
+        Ok((store, _control)) => {
+            drop(store);
+            false
+        }
+        Err(_) => true,
+    };
+    match cut {
+        None => disk.kill(),
+        Some(seed) => disk.power_cut(SeededCut::new(seed)),
+    }
+    disk.clear_faults();
+    let marked = matches!(
+        Opened::open(
+            disk.clone(),
+            lock(&disk).map_err(|e| e.to_string())?,
+            OpenOptions::default()
+        ),
+        Err((OpenError::MarkedFailed, _))
+    );
+    let (mut store, _control) = start_cache(&disk, mutants, io, next, marked)
+        .map_err(|e| format!("the next start is refused: {e}"))?;
+    let got = content(&mut store, 5).map_err(|e| format!("block 5: {e}"))?;
+    let want = if flushed {
+        vec![0x55; BLOCK_USIZE]
+    } else {
+        base_of(5)
+    };
+    if got != want {
+        return Err(format!(
+            "block 5 reads {:#04x}, not what a flush covered",
+            got[0]
+        ));
+    }
+    for (block, byte) in [(3, 0x33), (300, 0x30)] {
+        let got = content(&mut store, block).map_err(|e| format!("block {block}: {e}"))?;
+        if got != base_of(block) && got != vec![byte; BLOCK_USIZE] {
+            return Err(format!(
+                "block {block} reads {:#04x}, neither the base nor its write",
+                got[0]
+            ));
+        }
+    }
+    Ok(short)
+}
+
+/// Every way a start of a `cache` volume can be cut short, at each of
+/// its writes and syncs, by a death or a power cut, and each next start:
+/// in the same boot as the start cut short and in another after a death,
+/// in another after a power cut.
+fn every_start_cut_short(mutants: u128) -> Result<(), String> {
+    const SEEDS: u64 = 24;
+    let kinds = [
+        CutShort::SameBoot,
+        CutShort::OtherBoot,
+        CutShort::Acknowledging,
+    ];
+    for (kind, flushed) in kinds.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+        let after_death = match kind {
+            CutShort::OtherBoot => LATER,
+            CutShort::SameBoot | CutShort::Acknowledging => BOOT,
+        };
+        let mut k = 0;
+        loop {
+            let ends = [(None, after_death), (None, THIRD)]
+                .into_iter()
+                .chain((1..=SEEDS).map(|seed| (Some(seed), THIRD)));
+            let mut short = false;
+            for (cut, next) in ends {
+                short |= start_cut_short(kind, flushed, k, cut, next, mutants).map_err(|e| {
+                    format!("{kind:?}, flushed {flushed}, cut short after {k}, then {cut:?}: {e}")
+                })?;
+            }
+            if !short {
+                break;
+            }
+            k += 1;
+            if k > 40 {
+                return Err(format!("{kind:?}: the start never ends"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A start of a `cache` volume that dies, is refused or loses the power
+/// at any of its writes and syncs leaves the volume as promised for the
+/// next start: the firm marks of completed flushes kept, and no
+/// tentative mark trusted that the start had stopped trusting (F1, F2,
+/// F3 and E12 of #198's review).
+#[test]
+fn a_start_cut_short_at_any_step_leaves_what_was_promised() {
+    if let Err(e) = every_start_cut_short(0) {
+        panic!("{e}");
+    }
+}
+
+/// Each defect of a start's order fails the test above.
+#[test]
+fn the_start_test_notices_each_defect_of_the_start() {
+    for mutant in [
+        Mutants::CACHE_ACKNOWLEDGED_TRUSTED,
+        Mutants::PRESENT_READ_UNSYNCED,
+        Mutants::PRESENT_HEADER_WITH_SLOTS,
+        Mutants::CACHE_FIRM_BEFORE_START_SYNC,
+    ] {
+        assert!(
+            every_start_cut_short(mutant).is_err(),
+            "the defect {mutant:#x} passed"
+        );
     }
 }

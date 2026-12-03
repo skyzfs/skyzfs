@@ -2176,17 +2176,6 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
     }
 }
 
-/// Whether a request to publish answered `answer` may still pend, or
-/// land: the daemon's own refusals say it took nothing, but `asked`
-/// (the name pends already), `ended` and `no-answer` (what answers it
-/// went, or did not answer in time, after it may have taken it) do not.
-/// The conservative reading: B1 of #149's review counts `no-upload` as
-/// silent in a give-up, since it is the answer of a daemon that may be
-/// another than the one that took an earlier request; to `publish` it is
-/// this daemon's own answer, and nothing was taken. A code this agent
-/// does not know may come from a later daemon of the same greeting, and
-/// may mean that it took the request: it is read as silence, and may
-/// pend (F3 of #195's review, the lead's ruling (a)).
 /// Why a publish stopped on a refusal: the code's word, with the
 /// refusal's text where the daemon's answer gave one, which keeps an
 /// unknown code's own word (N6 of #195's review).
@@ -2202,6 +2191,17 @@ fn refused_why(code: Code, daemon: &DaemonSeen) -> String {
     }
 }
 
+/// Whether a request to publish answered `answer` may still pend, or
+/// land: the daemon's own refusals say it took nothing, but `asked`
+/// (the name pends already), `ended` and `no-answer` (what answers it
+/// went, or did not answer in time, after it may have taken it) do not.
+/// The conservative reading: B1 of #149's review counts `no-upload` as
+/// silent in a give-up, since it is the answer of a daemon that may be
+/// another than the one that took an earlier request; to `publish` it is
+/// this daemon's own answer, and nothing was taken. A code this agent
+/// does not know may come from a later daemon of the same greeting, and
+/// may mean that it took the request: it is read as silence, and may
+/// pend (F3 of #195's review, the lead's ruling (a)).
 fn may_pend(answer: &Reply) -> bool {
     match answer {
         Reply::Refused(code, _) => matches!(

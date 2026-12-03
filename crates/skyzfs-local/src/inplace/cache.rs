@@ -55,22 +55,31 @@
 //! one that wrote them, the tentative ones are dropped and their blocks
 //! deallocated where the file system can, which that sync then covers.
 //! Once it has succeeded, in the boot that wrote them, the tentative
-//! marks' blocks are durable and the marks are made firm. The map, whose
-//! header names this boot since the take-up, is written and synced
-//! before the store serves.
+//! marks' blocks are durable and the marks are made firm. The map is
+//! then written and synced before the store serves, in two steps: the
+//! pages of slots, synced, and only then the header that names this
+//! boot, synced (F2 of #198's review). A start cut short between them
+//! leaves the header naming the boot before, so the next start takes
+//! up again the marks the cleared pages may not hold yet. The open
+//! syncs the map's file before it reads it (F3): a page a dead instance
+//! wrote by direct I/O may still be in the device's cache, and the copy
+//! read is taken for a synced one.
 //!
 //! A start that acknowledges a failure (`skyzfsd serve
-//! --acknowledge-failure`) takes the marks up as in another boot, even
-//! in the boot that wrote them: a failed sync may have dropped the data
-//! of a tentative mark, so none is trusted (coding's conservative
-//! reading, at [`Cache::take_up_marks`]).
+//! --acknowledge-failure`) trusts no tentative mark, even in the boot
+//! that wrote them: a failed sync may have dropped their data (coding's
+//! conservative reading). Its open, before the marker goes, writes the
+//! header with no boot named ([`super::present::NO_BOOT`]) and syncs it
+//! ([`super::present::PresentMap::distrust`]; F1 of #198's review, form
+//! (a), which the lead accepted), so that it, and any start after it
+//! that this one does not reach, takes the marks up as in another boot.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 
 use skyzfs_blk::{BlkError, Buf, Op, Request, BLOCK_SIZE};
 
-use super::present::{Firming, PresentMap, TakeUp};
+use super::present::{Firming, PresentMap, TakeUp, NO_BOOT};
 use super::{InPlace, Mutants, NotBegun};
 use crate::fetch::Fetch;
 use crate::io::{Dir, File};
@@ -82,10 +91,10 @@ pub(crate) struct CacheStart<F> {
     pub(crate) file: F,
     pub(crate) fetch: Box<dyn Fetch>,
     pub(crate) boot: [u8; 16],
-    /// Whether the start acknowledges a failure: then the marks are
-    /// taken up as in another boot.
-    pub(crate) acknowledged: bool,
 }
+
+/// The failed fetches kept for the channel's reads.
+const FAILED_KEPT: usize = 64;
 
 /// A `cache` volume's map and fetch, kept by the store.
 pub(crate) struct Cache<F> {
@@ -94,6 +103,12 @@ pub(crate) struct Cache<F> {
     pub(crate) fetch: Box<dyn Fetch>,
     /// The fetches begun and not ended: first block → count.
     fetching: BTreeMap<u64, u64>,
+    /// Fetches that ended in an error and that no fetch has asked again
+    /// for since, newest last, at most [`FAILED_KEPT`]: the channel's
+    /// read of the volume, which asks again until it is answered and is
+    /// not among the reads a failed fetch fails, answers with the error
+    /// (nit 1 of #198's review).
+    failed: VecDeque<(u64, u64, io::ErrorKind)>,
     /// The reads that wait for blocks to be present, in the order they
     /// came.
     reads: VecDeque<Request>,
@@ -132,7 +147,8 @@ pub enum TakenUp {
     None,
     /// The boot that wrote them: their tentative marks are firm now.
     SameBoot,
-    /// Another boot, or a start that acknowledges a failure: this many
+    /// Another boot, or a header that names none (an acknowledging
+    /// open's distrust): this many
     /// blocks held only tentative marks and are absent now.
     OtherBoot(u64),
 }
@@ -144,6 +160,7 @@ impl<F> Cache<F> {
             file,
             fetch,
             fetching: BTreeMap::new(),
+            failed: VecDeque::new(),
             reads: VecDeque::new(),
             firming: None,
             syncing: false,
@@ -204,7 +221,7 @@ impl<D: Dir> InPlace<D> {
     /// Begin a fetch of every absent run that a waiting read needs and
     /// no fetch under way covers.
     fn ask_fetches(&mut self) {
-        let Some(cache) = &mut self.cache else {
+        let Some(cache) = &self.cache else {
             return;
         };
         let mut wanted = Vec::new();
@@ -221,25 +238,50 @@ impl<D: Dir> InPlace<D> {
                 );
             }
         }
+        self.begin_fetches(wanted);
+    }
+
+    /// Begin a fetch of each part of the runs `wanted` that no fetch
+    /// under way covers, a block at a time where one covers some of it.
+    /// A block a write on the threads is writing is left out: that write
+    /// marks it present when it ends, and a read of it waits for the
+    /// write anyway (nit 3 of #198's review).
+    fn begin_fetches(&mut self, wanted: Vec<(u64, u64)>) {
+        let writing = self.writing_blocks();
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        let busy = |b: u64| writing.iter().any(|&(lo, hi)| lo <= b && b < hi);
         for (first, count) in wanted {
-            // The part of the run no fetch under way covers, a block at
-            // a time where a fetch covers some of it.
             let mut at = first;
             while at < first + count {
-                if cache.fetched(at, 1) {
+                if cache.fetched(at, 1) || busy(at) {
                     at += 1;
                     continue;
                 }
                 let mut end = at + 1;
-                while end < first + count && !cache.fetched(end, 1) {
+                while end < first + count && !cache.fetched(end, 1) && !busy(end) {
                     end += 1;
                 }
+                cache
+                    .failed
+                    .retain(|&(from, n, _)| from + n <= at || end <= from);
                 cache.fetching.insert(at, end - at);
                 cache.figures.fetches += 1;
                 cache.fetch.begin(at, end - at);
                 at = end;
             }
         }
+    }
+
+    /// The blocks the writes on the threads are writing, as
+    /// `(first, end)`.
+    fn writing_blocks(&self) -> Vec<(u64, u64)> {
+        self.busy
+            .values()
+            .filter(|&&(_, _, write)| write)
+            .map(|&(from, to, _)| (from / BLOCK_SIZE, to.div_ceil(BLOCK_SIZE)))
+            .collect()
     }
 
     /// Take the fetches that have ended: fill their blocks, fail the
@@ -254,12 +296,29 @@ impl<D: Dir> InPlace<D> {
             return;
         }
         for fetched in ended {
+            let (first, count) = (fetched.first, fetched.count);
+            // A fetch that brought another length than it was asked for
+            // fills nothing: it fails as an error would (nit 2 of #198's
+            // review).
+            let data = fetched.data.and_then(|data| {
+                if data.len() as u64 == count.saturating_mul(BLOCK_SIZE) {
+                    Ok(data)
+                } else {
+                    Err(io::ErrorKind::InvalidData)
+                }
+            });
             if let Some(cache) = &mut self.cache {
-                cache.fetching.remove(&fetched.first);
+                cache.fetching.remove(&first);
+                if let Err(kind) = data {
+                    if cache.failed.len() == FAILED_KEPT {
+                        cache.failed.pop_front();
+                    }
+                    cache.failed.push_back((first, count, kind));
+                }
             }
-            match fetched.data {
-                Ok(data) => self.fill(fetched.first, fetched.count, &data),
-                Err(kind) => self.fail_reads(fetched.first, fetched.count, kind),
+            match data {
+                Ok(data) => self.fill(first, count, &data),
+                Err(kind) => self.fail_reads(first, count, kind),
             }
         }
         self.run_reads();
@@ -317,12 +376,7 @@ impl<D: Dir> InPlace<D> {
                 .map(|(first, count, _)| (first, count))
                 .collect()
         };
-        let writing: Vec<(u64, u64)> = self
-            .busy
-            .values()
-            .filter(|&&(_, _, write)| write)
-            .map(|&(from, to, _)| (from / BLOCK_SIZE, to.div_ceil(BLOCK_SIZE)))
-            .collect();
+        let writing = self.writing_blocks();
         for (run_first, run_count) in runs {
             let mut at = run_first;
             let end = run_first + run_count;
@@ -413,17 +467,7 @@ impl<D: Dir> InPlace<D> {
             // Not reachable before M3.8: the table has a slot for each
             // chunk of the volume. N3's hold-and-retry is M3.8's.
             Err(full) => Err(io::Error::other(full.to_string())),
-            Ok(_) => cache
-                .map
-                .write_begin()
-                .into_iter()
-                .try_for_each(|(at, page)| {
-                    if direct {
-                        cache.file.write_direct_at(at, &page)
-                    } else {
-                        cache.file.write_at(at, &page)
-                    }
-                }),
+            Ok(_) => write_pages(cache, direct),
         };
         if written.is_err() {
             self.fail();
@@ -523,32 +567,42 @@ impl<D: Dir> InPlace<D> {
     /// it. Only space is at stake: an absent block is never read from
     /// the image, and a fill or a write replaces it. A file system that
     /// cannot deallocate keeps them; another failure refuses the start
-    /// (coding's conservative reading), with nothing of the map written.
+    /// (coding's conservative reading), with nothing of the map written,
+    /// and the next start in this boot drops them again, since the
+    /// header still names another boot (or none).
     ///
-    /// A start that acknowledges a failure takes the marks up as in
-    /// another boot, whatever boot wrote them: the failure may have been
-    /// a failed sync, which can drop the data of a tentative mark from
-    /// the kernel's cache with no power cut, and a mark trusted then
-    /// would serve the image's old content as the base's (as the cut
-    /// state is not taken up after an acknowledged failure; N1's B1
-    /// does not say, so this is coding's conservative reading).
-    pub(super) fn take_up_marks(
-        &mut self,
-        boot: [u8; 16],
-        acknowledged: bool,
-    ) -> Result<(), String> {
+    /// A start that acknowledges a failure finds the header naming no
+    /// boot: its open wrote that, durably, before the marker went
+    /// ([`PresentMap::distrust`]), so it and every later start take the
+    /// marks up as in another boot, whatever boot wrote them. A boot id
+    /// of all zeros is refused: it would be taken for that one.
+    pub(super) fn take_up_marks(&mut self, boot: [u8; 16]) -> Result<(), String> {
         let wake = self.wake.clone();
-        let trusted = !acknowledged || self.mutants.has(Mutants::CACHE_ACKNOWLEDGED_TRUSTED);
+        let firm_now = self.mutants.has(Mutants::CACHE_FIRM_BEFORE_START_SYNC);
+        let direct = self.io.direct;
         let Some(cache) = &mut self.cache else {
             return Ok(());
         };
+        if boot == NO_BOOT {
+            return Err("this boot's id is all zeros, which the present map reserves".into());
+        }
         cache
             .fetch
             .set_wake(wake.unwrap_or_else(|| std::sync::Arc::new(|| {})));
-        match cache.map.take_up_as(boot, trusted) {
+        match cache.map.take_up(boot) {
             // Firm once the start's sync has succeeded
             // ([`InPlace::write_present`]).
-            TakeUp::SameBoot => cache.figures.taken_up = TakenUp::SameBoot,
+            TakeUp::SameBoot => {
+                cache.figures.taken_up = TakenUp::SameBoot;
+                if firm_now {
+                    // The defect: firm, and the pages on the device,
+                    // before the sync that makes their blocks durable.
+                    let firming = cache.map.firm_begin();
+                    cache.map.firm(firming);
+                    write_pages(cache, direct)
+                        .map_err(|e| format!("writing the present map: {e}"))?;
+                }
+            }
             TakeUp::OtherBoot(runs) => {
                 let mut dropped = 0;
                 for (first, count) in runs {
@@ -567,11 +621,17 @@ impl<D: Dir> InPlace<D> {
 
     /// Once the start's sync of the image has succeeded: in the boot
     /// that wrote the marks, their blocks are durable now and the
-    /// tentative ones are made firm. The map, which names this boot
-    /// since the take-up, is written and synced before the store
-    /// serves.
+    /// tentative ones are made firm. The map is then written and synced
+    /// before the store serves, in two steps: the pages of slots, then
+    /// the header that names this boot, each synced (F2 of #198's
+    /// review). In another boot the slots' pages clear the dropped
+    /// marks, and the header may be durable only after them: a start cut
+    /// short in between finds the old boot still named and drops the
+    /// marks again. The open synced the file before anything is written
+    /// over a copy it read (F3).
     pub(super) fn write_present(&mut self) -> Result<(), String> {
         let direct = self.io.direct;
+        let together = self.mutants.has(Mutants::PRESENT_HEADER_WITH_SLOTS);
         let Some(cache) = &mut self.cache else {
             return Ok(());
         };
@@ -579,11 +639,26 @@ impl<D: Dir> InPlace<D> {
             let firming = cache.map.firm_begin();
             cache.map.firm(firming);
         }
-        write_pages(cache, direct)
-            .and_then(|()| cache.file.sync())
-            .map_err(|e| format!("writing the present map: {e}"))?;
-        cache.map.sync_begin();
-        cache.map.synced(true);
+        let header_last = !together && cache.map.header_dirty();
+        let slots = if header_last {
+            cache.map.write_begin_slots()
+        } else {
+            cache.map.write_begin()
+        };
+        let steps = [Some(slots), header_last.then(|| cache.map.write_begin())];
+        for pages in steps.into_iter().flatten() {
+            if pages.is_empty() {
+                continue;
+            }
+            write_these(cache, direct, pages)
+                .and_then(|()| {
+                    cache.map.sync_begin();
+                    let synced = cache.file.sync();
+                    cache.map.synced(synced.is_ok());
+                    synced
+                })
+                .map_err(|e| format!("writing the present map: {e}"))?;
+        }
         Ok(())
     }
 
@@ -602,10 +677,13 @@ impl<D: Dir> InPlace<D> {
 
     /// A read of the volume for the channel (M3.3), on a `cache` volume:
     /// where a block is absent, the fetches it needs begin and the read
-    /// is to be asked again (N2's twelfth place).
-    pub(super) fn volume_read_waits(&mut self, first: u64, count: u64) -> bool {
+    /// is to be asked again (`Ok(true)`; N2's twelfth place). Where a
+    /// fetch of an absent block ended in an error since, the read
+    /// answers with it, once (nit 1 of #198's review): the channel's
+    /// read is not among the waiting reads a failed fetch fails.
+    pub(super) fn volume_read_waits(&mut self, first: u64, count: u64) -> io::Result<bool> {
         let Some(cache) = &mut self.cache else {
-            return false;
+            return Ok(false);
         };
         let absent: Vec<(u64, u64)> = cache
             .map
@@ -615,16 +693,19 @@ impl<D: Dir> InPlace<D> {
             .map(|(first, count, _)| (first, count))
             .collect();
         if absent.is_empty() {
-            return false;
+            return Ok(false);
         }
-        for (from, n) in absent {
-            if !cache.fetched(from, n) {
-                cache.fetching.insert(from, n);
-                cache.figures.fetches += 1;
-                cache.fetch.begin(from, n);
-            }
+        let meets = |&(from, n, _): &(u64, u64, io::ErrorKind)| {
+            absent
+                .iter()
+                .any(|&(lo, len)| from < lo + len && lo < from + n)
+        };
+        if let Some(&(_, _, kind)) = cache.failed.iter().find(|f| meets(f)) {
+            cache.failed.retain(|f| !meets(f));
+            return Err(io::Error::new(kind, "a fetch of the base's blocks failed"));
         }
-        true
+        self.begin_fetches(absent);
+        Ok(true)
     }
 
     /// The base commit a `cache` volume's map names: the committed cut
@@ -649,7 +730,18 @@ impl<D: Dir> InPlace<D> {
 
 /// Write the map's pages that are to be written.
 fn write_pages<F: File>(cache: &mut Cache<F>, direct: bool) -> io::Result<()> {
-    for (at, page) in cache.map.write_begin() {
+    let pages = cache.map.write_begin();
+    write_these(cache, direct, pages)
+}
+
+/// Write `pages`, as [`PresentMap::write_begin`] gives them, by direct
+/// I/O where the store's is.
+fn write_these<F: File>(
+    cache: &mut Cache<F>,
+    direct: bool,
+    pages: Vec<(u64, Buf)>,
+) -> io::Result<()> {
+    for (at, page) in pages {
         if direct {
             cache.file.write_direct_at(at, &page)?;
         } else {

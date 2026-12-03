@@ -214,8 +214,11 @@ pub enum OpenError {
     /// refused it where one did. Nothing was written but the region.
     #[error("the region of the held cuts: {0}")]
     CutRegion(String),
-    /// A `cache` volume's present map cannot be read: the start is
-    /// refused (the lead's ruling on M3.1a), and nothing was written.
+    /// A `cache` volume's present map cannot be read, or an
+    /// acknowledging open cannot make its distrust of the tentative
+    /// marks durable (F1 of #198's review): the start is refused (the
+    /// lead's ruling on M3.1a). Nothing but the map's header was
+    /// written, and the failure marker is still there.
     #[error("{0}")]
     Present(String),
     /// The system's page is larger than the volume's write unit.
@@ -475,15 +478,33 @@ fn create_present<D: Dir>(
     dir.sync()
 }
 
+/// Write and sync the header an acknowledging open has set to name no
+/// boot ([`PresentMap::distrust`]), as the open writes everything: not
+/// by direct I/O, and synced before the open goes on.
+fn write_distrust<F: File>(map: &mut PresentMap, file: &mut F) -> io::Result<()> {
+    for (at, page) in map.write_begin() {
+        file.write_at(at, &page)?;
+    }
+    map.sync_begin();
+    let synced = file.sync();
+    map.synced(synced.is_ok());
+    synced
+}
+
 /// The map of a `cache` volume, read at the open: one that cannot be
-/// read refuses the start (the lead's ruling on M3.1a).
+/// read refuses the start (the lead's ruling on M3.1a). The file is
+/// synced before it is read: a page the instance before wrote by direct
+/// I/O may still be in the device's cache only, and the reader takes the
+/// newest copy of each page for a synced one, which a later write must
+/// never go over. A failed sync refuses the start with nothing written
+/// (F3 of #198's review).
 fn read_present<D: Dir>(
     dir: &D,
     volume: &Volume,
     mutants: Mutants,
 ) -> Result<(PresentMap, D::File), Unreadable> {
     let shape = Shape::for_volume(volume.identity, volume.size / BLOCK_SIZE);
-    let file = match dir.open(super::PRESENT_NAME) {
+    let mut file = match dir.open(super::PRESENT_NAME) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Unreadable::Missing),
         Err(e) => return Err(Unreadable::Io(e.to_string())),
@@ -491,6 +512,15 @@ fn read_present<D: Dir>(
     let len = file.len().map_err(|e| Unreadable::Io(e.to_string()))?;
     if len < shape.file_len() {
         return Err(Unreadable::Missing);
+    }
+    // A longer file is one this version did not write (nit 4 of #198's
+    // review).
+    if len > shape.file_len() {
+        return Err(Unreadable::Shape);
+    }
+    if !mutants.has(Mutants::PRESENT_READ_UNSYNCED) {
+        file.sync()
+            .map_err(|e| Unreadable::Io(format!("syncing it: {e}")))?;
     }
     let mut bytes = vec![0u8; usize::try_from(shape.file_len()).map_err(|_| Unreadable::Shape)?];
     file.read_at(0, &mut bytes)
@@ -660,12 +690,28 @@ impl<D: Dir> Opened<D> {
             .transpose()
             .map_err(OpenError::CutRegion)?;
         // A `cache` volume's map, before the token and the marker too.
+        // An open that acknowledges a failure makes its distrust of the
+        // tentative marks durable here, before the marker goes: a start
+        // that dies or is refused after this open, with no marker left
+        // and the lifecycle's failure note removed, must not leave the
+        // next start trusting them (F1 of #198's review, form (a)). The
+        // option, not the marker found, decides: the lifecycle
+        // acknowledges a failure its note names even where the store's
+        // marker was never written, and that failure was as real.
         let present = match volume.policy {
             crate::volume::Policy::Complete => None,
-            crate::volume::Policy::Cache => Some(
-                read_present(dir, &volume, mutants)
-                    .map_err(|e| OpenError::Present(e.to_string()))?,
-            ),
+            crate::volume::Policy::Cache => {
+                let (mut map, mut file) = read_present(dir, &volume, mutants)
+                    .map_err(|e| OpenError::Present(e.to_string()))?;
+                if options.acknowledge_failure && !mutants.has(Mutants::CACHE_ACKNOWLEDGED_TRUSTED)
+                {
+                    map.distrust();
+                    write_distrust(&mut map, &mut file).map_err(|e| {
+                        OpenError::Present(format!("writing the present map's distrust: {e}"))
+                    })?;
+                }
+                Some((map, file))
+            }
         };
         let advance = options.hold_cuts.is_some() || !mutants.has(Mutants::START_KEPT_WITHOUT_CUTS);
         let after = mutants.has(Mutants::START_AFTER_ACKNOWLEDGING);
@@ -768,7 +814,6 @@ impl<D: Dir> Opened<D> {
                 file,
                 fetch,
                 boot,
-                acknowledged: self.options.acknowledge_failure,
             }),
         };
         let marker: MarkerWriter = {

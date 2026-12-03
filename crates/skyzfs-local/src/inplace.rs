@@ -546,11 +546,27 @@ impl Mutants {
     /// fetch.
     pub(crate) const CACHE_READ_ABSENT_FROM_IMAGE: u128 = 1 << 86;
     /// A cut of a `cache` volume begun without the present map counts
-    /// the image's holes and reads its absent blocks from the image.
+    /// the image's holes and its absent blocks as changed.
     pub(crate) const CACHE_CUT_READS_ABSENT: u128 = 1 << 87;
-    /// A start that acknowledges a failure trusts the tentative marks
-    /// its own boot wrote.
+    /// An open that acknowledges a failure does not make its distrust of
+    /// the tentative marks durable: the start trusts those its own boot
+    /// wrote, and so does a start after it that dies first.
     pub(crate) const CACHE_ACKNOWLEDGED_TRUSTED: u128 = 1 << 88;
+    /// The open takes each page's newest copy for a synced one without
+    /// syncing the map's file: a start may then write over the only
+    /// durable copy (F3 of #198's review).
+    pub(crate) const PRESENT_READ_UNSYNCED: u128 = 1 << 89;
+    /// The start writes the header that names its boot with the slot
+    /// pages that clear the dropped marks, under one sync (F2 of #198's
+    /// review).
+    pub(crate) const PRESENT_HEADER_WITH_SLOTS: u128 = 1 << 90;
+    /// The start in the boot that wrote the tentative marks makes them
+    /// firm and writes their pages before its sync of the image (E12 of
+    /// #198's review).
+    pub(crate) const CACHE_FIRM_BEFORE_START_SYNC: u128 = 1 << 91;
+    /// A cut's copy reads an absent block from the image (F7 of #198's
+    /// review: N2, rows 3 and 4).
+    pub(crate) const CACHE_COPIES_READ_ABSENT: u128 = 1 << 92;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -586,7 +602,9 @@ pub enum StartError {
     /// A `cache` volume's present map could not be taken up, written
     /// and synced before the start serves, or the volume was started
     /// with no fetch ([`Opened::serve_cache`]). The volume has not
-    /// failed.
+    /// failed. (A map that cannot be read, or whose distrust an
+    /// acknowledging open cannot make durable, refuses the open
+    /// instead.)
     #[error("the present map: {0}")]
     Present(String),
 }
@@ -1276,7 +1294,7 @@ impl<D: Dir> InPlace<D> {
         if let Some(start) = parts.cache {
             store.cache = Some(cache::Cache::new(start.map, start.file, start.fetch));
             store
-                .take_up_marks(start.boot, start.acknowledged)
+                .take_up_marks(start.boot)
                 .map_err(StartError::Present)?;
         }
         store.counts.syncs += 1;
@@ -1358,27 +1376,21 @@ impl<D: Dir> InPlace<D> {
         &self.rings_unread
     }
 
-    /// Check what direct I/O asks, where the store's I/O is direct.
+    /// Check what direct I/O asks, where the store's I/O is direct: of
+    /// the home image, and on a `cache` volume of the present map's
+    /// file too, which is written by direct I/O and lives in the
+    /// volume's directory, not always on the image's file system (nit 5
+    /// of #198's review).
     ///
     /// Direct I/O takes the request's own buffer, which is aligned to a
     /// block ([`Buf::ALIGN`]), at the request's offset, which is a whole
     /// number of blocks: the file system's alignment must divide both.
+    /// The map's pages are a block long and at whole pages.
     fn check_direct_io(&self) -> Result<(), String> {
         if self.io.direct {
-            let align = self
-                .home
-                .direct_align()
-                .map_err(|e| format!("the file system offers no direct I/O on it: {e}"))?;
-            let block = skyzfs_blk::BLOCK_SIZE;
-            let (memory, offset) = (u64::from(align.memory), u64::from(align.offset));
-            if offset == 0
-                || !block.is_multiple_of(offset)
-                || (memory > 0 && !(Buf::ALIGN as u64).is_multiple_of(memory))
-            {
-                return Err(format!(
-                    "direct I/O asks an alignment of {offset} bytes of offsets and {memory} of \
-                     memory, which a block of {block} bytes does not meet"
-                ));
+            direct_fits(&self.home).map_err(|e| format!("the home image: {e}"))?;
+            if let Some(cache) = &self.cache {
+                direct_fits(&cache.file).map_err(|e| format!("the present map: {e}"))?;
             }
         }
         Ok(())
@@ -3110,7 +3122,7 @@ impl<D: Dir> InPlace<D> {
             direct: io.direct,
             present: cache
                 .as_ref()
-                .filter(|_| !mutants.has(Mutants::CACHE_CUT_READS_ABSENT))
+                .filter(|_| !mutants.has(Mutants::CACHE_COPIES_READ_ABSENT))
                 .map(|cache| &cache.map),
         };
         state.change(first, end - first, &mut files)
@@ -3378,7 +3390,7 @@ impl<D: Dir> InPlace<D> {
         // On a `cache` volume, absent blocks go through the fetch: it
         // begins, and the read is asked again once they are filled (N2,
         // row 12).
-        if self.volume_read_waits(first, len) {
+        if self.volume_read_waits(first, len)? {
             return Ok(false);
         }
         if self.io.direct {
@@ -3714,6 +3726,26 @@ impl<D: Dir> InPlace<D> {
         self.begin_intent_sync();
         failed || !self.failed
     }
+}
+
+/// Whether `file`'s file system takes direct I/O of whole blocks from
+/// buffers aligned as [`Buf::ALIGN`]; why not, if it does not.
+fn direct_fits<F: File>(file: &F) -> Result<(), String> {
+    let align = file
+        .direct_align()
+        .map_err(|e| format!("the file system offers no direct I/O on it: {e}"))?;
+    let block = skyzfs_blk::BLOCK_SIZE;
+    let (memory, offset) = (u64::from(align.memory), u64::from(align.offset));
+    if offset == 0
+        || !block.is_multiple_of(offset)
+        || (memory > 0 && !(Buf::ALIGN as u64).is_multiple_of(memory))
+    {
+        return Err(format!(
+            "direct I/O asks an alignment of {offset} bytes of offsets and {memory} of \
+             memory, which a block of {block} bytes does not meet"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

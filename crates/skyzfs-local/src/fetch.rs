@@ -12,7 +12,7 @@
 //! with an error only where trying again cannot help, and then the
 //! reads that wait for its blocks fail with that error, not the volume.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -75,6 +75,8 @@ struct Shared {
     failing: BTreeMap<u64, io::ErrorKind>,
     /// Every fetch begun, in order.
     asked: Vec<(u64, u64)>,
+    /// Blocks whose fetch brings a block fewer than it was asked for.
+    short: BTreeSet<u64>,
 }
 
 impl FakeFetch {
@@ -88,6 +90,7 @@ impl FakeFetch {
             ended: Vec::new(),
             failing: BTreeMap::new(),
             asked: Vec::new(),
+            short: BTreeSet::new(),
         }));
         (
             Self {
@@ -114,7 +117,8 @@ impl Shared {
         let data = match failed {
             Some(kind) => Err(kind),
             None => {
-                let mut buf = Buf::zeroed(count as usize);
+                let short = self.short.range(first..first + count).next().is_some();
+                let mut buf = Buf::zeroed(count as usize - usize::from(short));
                 for (i, block) in buf.chunks_mut(BLOCK_USIZE).enumerate() {
                     (self.base)(first + i as u64, block);
                 }
@@ -173,6 +177,17 @@ impl FakeControl {
             Some(kind) => shared.failing.insert(block, kind),
             None => shared.failing.remove(&block),
         };
+    }
+
+    /// Let a fetch that covers block `block` bring a block fewer than it
+    /// was asked for, or, with `false`, all.
+    pub fn short(&self, block: u64, short: bool) {
+        let mut shared = lock(&self.shared);
+        if short {
+            shared.short.insert(block);
+        } else {
+            shared.short.remove(&block);
+        }
     }
 
     /// The fetches begun so far, `(first, count)`, in order.

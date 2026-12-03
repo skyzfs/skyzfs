@@ -258,8 +258,11 @@ fn the_reader_takes_the_newest_whole_copy() {
     // The newest torn: the one before it.
     let mut torn = bytes.clone();
     let at = second[0].0 as usize;
-    // Past the slots: a torn page that reads as a whole one.
-    torn[at + 4020..at + 4080].fill(0xff);
+    // Its checksum alone: a torn page whose content reads as a whole
+    // one's.
+    torn[at + SUM_AT..at + PAGE]
+        .iter_mut()
+        .for_each(|b| *b ^= 0xff);
     let read = PresentMap::read(&torn, shape, Mutants::default()).unwrap();
     assert_eq!(present(&read), vec![0]);
     // Trusted torn, a page's checksum is not looked at.
@@ -341,7 +344,8 @@ fn another_version_identity_or_shape_is_refused() {
 fn content_no_write_makes_is_refused() {
     let shape = shape();
     type Corrupt = (&'static str, fn(&mut Slot));
-    let cases: [Corrupt; 3] = [
+    let cases: [Corrupt; 4] = [
+        ("flags, which this version sets none of", |s| s.flags = 1),
         ("past the volume", |s| s.chunk = 300),
         ("marks past the end", |s| {
             s.chunk = 299;
@@ -375,6 +379,65 @@ fn content_no_write_makes_is_refused() {
         PresentMap::read(&bytes, shape, Mutants::default()),
         Err(Unreadable::Format(_))
     ));
+}
+
+/// Bytes version 1 leaves zero, in the header, after a page's last
+/// slot, and in the slots past the table on its last page, are refused
+/// in every copy of their page (nit 4 of #198's review): a later
+/// version may give them a meaning.
+#[test]
+fn bytes_this_version_leaves_zero_are_refused() {
+    // 300 slots fill six pages; 10 leave most of one page past the
+    // table.
+    for shape in [shape(), Shape::for_volume(ID, 10 * CHUNK_BLOCKS)] {
+        let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+        map.mark(0, 1).unwrap();
+        let bytes = file(shape, &map.write_begin());
+        PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+        let used_on_last = shape.slots - (shape.slot_pages() - 1) * SLOTS_PER_PAGE;
+        let past_table = BODY_AT + used_on_last as usize * SLOT_BYTES;
+        let mut places = vec![
+            (0, 28),
+            (0, 81),
+            (0, 88),
+            (0, 119),
+            (0, 120),
+            (0, SUM_AT - 1),
+            (
+                1,
+                BODY_AT + SLOTS_PER_PAGE.min(shape.slots) as usize * SLOT_BYTES,
+            ),
+            (1, SUM_AT - 1),
+            (shape.slot_pages(), past_table),
+        ];
+        if past_table + SLOT_BYTES < SUM_AT {
+            // The chunk word of a slot past the table.
+            places.push((shape.slot_pages(), past_table + SLOT_BYTES));
+        }
+        for (page, at) in places {
+            let mut damaged = bytes.clone();
+            for c in 0..COPIES {
+                let from = ((page * COPIES + c) as usize) * PAGE;
+                let copy = &mut damaged[from..from + PAGE];
+                copy[at] = 1;
+                seal(copy);
+            }
+            assert!(
+                matches!(
+                    PresentMap::read(&damaged, shape, Mutants::default()),
+                    Err(Unreadable::Format(_))
+                ),
+                "{} slots, byte {at} of page {page}",
+                shape.slots
+            );
+        }
+        // With a base named, its 32 bytes are read and the rest still
+        // refused.
+        map.set_base([0xcd; 32]);
+        let mut based = bytes.clone();
+        put(&mut based, &map.write_begin());
+        PresentMap::read(&based, shape, Mutants::default()).unwrap();
+    }
 }
 
 #[test]

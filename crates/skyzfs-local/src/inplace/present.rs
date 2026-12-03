@@ -117,6 +117,13 @@ const MAGIC: [u8; 8] = *b"SKZPRSNT";
 /// This format's version. A file of another is refused.
 pub(crate) const VERSION: u32 = 1;
 
+/// The boot no boot is: a header that names it trusts no tentative mark
+/// in any boot. An open that acknowledges a failure writes it, durably,
+/// before the failure marker goes ([`PresentMap::distrust`]); a boot id
+/// of all zeros is refused, so that no real boot can be taken for it (a
+/// boot id is a random UUID).
+pub(crate) const NO_BOOT: [u8; 16] = [0; 16];
+
 /// The words of one chunk's bits of one kind.
 const WORDS: usize = (CHUNK_BLOCKS / 64) as usize;
 
@@ -402,6 +409,27 @@ impl PresentMap {
             }
             other => return Err(Unreadable::Format(format!("base flag {other}"))),
         };
+        // Version 1 writes nothing else: bytes it leaves zero and are
+        // not are refused, which keeps them for a later version (nit 4
+        // of #198's review).
+        let base_end = if map.base.is_some() { 120 } else { 88 };
+        for (from, to) in [(28, 32), (81, 88), (base_end, SUM_AT)] {
+            if header[from..to].iter().any(|&b| b != 0) {
+                return Err(Unreadable::Format(format!(
+                    "the header has bytes in {from}..{to}, which this version leaves zero"
+                )));
+            }
+        }
+        for p in 1..shape.pages() {
+            let first = (p - 1) * SLOTS_PER_PAGE;
+            let used = shape.slots.saturating_sub(first).min(SLOTS_PER_PAGE) as usize;
+            let from = BODY_AT + used * SLOT_BYTES;
+            if chosen[p as usize][from..SUM_AT].iter().any(|&b| b != 0) {
+                return Err(Unreadable::Format(format!(
+                    "page {p} has bytes after its last slot"
+                )));
+            }
+        }
         let chunks = shape.chunks();
         for (index, slot) in map.slots.iter_mut().enumerate() {
             let p = index as u64 / SLOTS_PER_PAGE + 1;
@@ -409,6 +437,12 @@ impl PresentMap {
             *slot = slot_from(&chosen[p as usize][at..at + SLOT_BYTES]);
         }
         for (index, slot) in map.slots.iter().enumerate() {
+            if slot.flags != 0 {
+                return Err(Unreadable::Format(format!(
+                    "slot {index} has flags {:#x}, and this version sets none",
+                    slot.flags
+                )));
+            }
             if slot.chunk == FREE {
                 if !slot.is_empty() {
                     return Err(Unreadable::Format(format!("free slot {index} has marks")));
@@ -469,22 +503,29 @@ impl PresentMap {
         self.dirty.insert(0);
     }
 
-    /// Take the marks found up in boot `now`, before the start serves:
-    /// see [`TakeUp`]. From here on the header names `now`, and it is to
-    /// be written and synced before the start serves, so that a death
-    /// of the daemon in this boot finds the tentative marks it wrote
-    /// trusted.
-    #[cfg(test)]
-    pub(crate) fn take_up(&mut self, now: [u8; 16]) -> TakeUp {
-        self.take_up_as(now, true)
+    /// Trust no tentative mark from here on, in any boot: the header is
+    /// to name [`NO_BOOT`]. An open that acknowledges a failure calls
+    /// this, and writes and syncs the header, before the failure marker
+    /// goes: the failure may have been a failed sync, which can drop the
+    /// data of a tentative mark from the kernel's cache with no power
+    /// cut, and every later start, this one too, then takes the marks
+    /// up as in another boot (F1 of #198's review, form (a), the lead's
+    /// choice). Nothing else changes: the bits stay until the take-up.
+    pub(crate) fn distrust(&mut self) {
+        self.boot = NO_BOOT;
+        self.dirty.insert(0);
     }
 
-    /// [`PresentMap::take_up`], where the marks of boot `now` itself are
-    /// trusted only if `same_boot_trusted`: not after a failure, whose
-    /// failed sync may have dropped the data of a tentative mark from
-    /// the kernel's cache without a power cut.
-    pub(crate) fn take_up_as(&mut self, now: [u8; 16], same_boot_trusted: bool) -> TakeUp {
-        let same = self.boot == now && same_boot_trusted;
+    /// Take the marks found up in boot `now`, before the start serves:
+    /// see [`TakeUp`]. From here on the header names `now`. It is to be
+    /// written and synced before the start serves, so that a death of
+    /// the daemon in this boot finds the tentative marks it wrote
+    /// trusted, and **after** the pages that clear the dropped marks are
+    /// durable ([`PresentMap::write_begin_slots`]): until then a start
+    /// in this boot must still find another boot named, and drop them
+    /// again (F2 of #198's review).
+    pub(crate) fn take_up(&mut self, now: [u8; 16]) -> TakeUp {
+        let same = self.boot == now;
         self.boot = now;
         if !self.mutants.has(Mutants::PRESENT_BOOT_UNRECORDED) {
             self.dirty.insert(0);
@@ -590,7 +631,11 @@ impl PresentMap {
             .clone()
             .filter(|chunk| !self.by_chunk.contains_key(chunk))
             .collect();
-        let free = self.slots.iter().filter(|s| s.chunk == FREE).count();
+        // `by_chunk` names exactly the slots in use, so this costs
+        // nothing in proportion to the table, which a mark runs for every
+        // write (F4 of #198's review: counting the free slots took 3 ms
+        // a mark at 1 TiB).
+        let free = self.slots.len().saturating_sub(self.by_chunk.len());
         if needed.len() > free {
             let chunk = needed.get(free).copied().unwrap_or(first / CHUNK_BLOCKS);
             return Err(Full { chunk });
@@ -721,8 +766,31 @@ impl PresentMap {
 
     /// The pages to write now, as `(offset, image)`, the header first.
     pub(crate) fn write_begin(&mut self) -> Vec<(u64, Buf)> {
+        let pages = std::mem::take(&mut self.dirty);
+        self.write_pages(pages)
+    }
+
+    /// The pages of slots to write now, as [`PresentMap::write_begin`],
+    /// and not the header: it stays to be written. A start writes these
+    /// and syncs them before the header that names its boot (F2 of
+    /// #198's review).
+    pub(crate) fn write_begin_slots(&mut self) -> Vec<(u64, Buf)> {
+        let header = self.dirty.remove(&0);
+        let pages = std::mem::take(&mut self.dirty);
+        if header {
+            self.dirty.insert(0);
+        }
+        self.write_pages(pages)
+    }
+
+    /// Whether the header is to be written.
+    pub(crate) fn header_dirty(&self) -> bool {
+        self.dirty.contains(&0)
+    }
+
+    fn write_pages(&mut self, pages: BTreeSet<u64>) -> Vec<(u64, Buf)> {
         let mut out = Vec::new();
-        for page in std::mem::take(&mut self.dirty) {
+        for page in pages {
             let copy = self.target(page);
             let seq = self.copies[page as usize].seq + 1;
             let mut image = Buf::zeroed(1);
