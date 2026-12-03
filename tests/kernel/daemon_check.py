@@ -215,6 +215,25 @@ EXPECTED = {
                                             'ends with 8 and not 0, and the take-over completes the write. A build '
                                             'whose stop drops what its last flush reaps (before 343dd01) ends 0: the '
                                             'negative control, by dispatch', 'WAITING'),
+    # M3.1b, M3.1c: a read held in the store (the daemon's test hook) when SIGTERM stops the server. The stand-in
+    # has no hooks.
+    'pin_forced_stop_ends_11': ('e', 'PASS', WAITING,
+                                'a read the store holds when SIGTERM stops the server with --stop-limit-s 2: serve '
+                                'waits the limit and no more than 5 s beyond it, ends with 11 and its line, its status '
+                                'says stop_forced 1, stop_left 1, commands_failed 0 and not failed, the device waits '
+                                'QUIESCED with the read in it, and the next serve is handed the read and answers it '
+                                'with what was written, then stops in order (stop_forced 0, commands_failed 0)',
+                                'WAITING'),
+    'ctl_forced_stop_with_a_queue_hold': ('e', 'FAIL', WAITING,
+                                          'control: the same course with the read held in the queue '
+                                          '(--hold-one-request): the pin\'s test fails, because the stop lets the '
+                                          'read go and the client has ended before the take-over', 'WAITING'),
+    'pin_queue_hold_stops_in_order': ('e', 'PASS', WAITING,
+                                      'the control\'s own run: a stop lets the queue\'s hold go, and serve stops in '
+                                      'order: exit 0 with no forced-stop line, stop_forced 0, stop_left 0 and '
+                                      'commands_failed 0, in under half the limit; the client was answered before '
+                                      'the take-over with what was written, and the take-over stops in order too',
+                                      'WAITING'),
 
     # Check g (M1.T23): the disk under the home image fails for real (dm-error under an ext4 without a
     # journal), with the daemon's in-place store. The stand-in has no rule of its own here: WAITING.

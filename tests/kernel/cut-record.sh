@@ -201,8 +201,9 @@ AGENT_NAMED="aplain adaemon arare arun afail aretain"
 RESTORE_NAMED="rlater"
 # The agent rig's bound course (part b; bound-record.sh), by name only.
 BOUND_NAMED="abound aboundd"
+CACHE_NAMED="cput cpend cswap cadv ckill cnodesc"
 KNOWN=$ALL
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -227,6 +228,8 @@ for r in $RECS; do [[ " $KNOWN " == *" $r "* ]] || { echo "no recording $r (ther
 # The agent rig's bound course, which uses them too.
 # shellcheck source=tests/kernel/bound-record.sh
 . "$HERE/bound-record.sh"
+# shellcheck source=tests/kernel/cache-record.sh
+. "$HERE/cache-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file

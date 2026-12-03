@@ -3,6 +3,7 @@
 built in a temporary directory with a fake node B, and each line made to
 fail by one change."""
 import contextlib
+import inspect
 import io
 import os
 import re
@@ -630,7 +631,10 @@ class Delta(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(lines['pin_handover'][0], 'FAILED')
         self.assertIn('every one of the 6 blocks', lines['pin_handover'][1])
-        self.assertRegex(lines['pin_handover'][1], r'the first equal: (\d+ \(\d+ B write\), ){4}\d+ \(\d+ B write\), \.\.\.$')
+        # The sizes of the writes of cut 2 (the review of #206, S1).
+        self.assertTrue(lines['pin_handover'][1].endswith(
+            'the first equal: 10 (8192 B write), 11 (8192 B write), 26 (40960 B write), 27 (40960 B write), '
+            '28 (40960 B write), ...'), lines['pin_handover'][1])
         self.assertEqual(lines['ctl_handover'][0], 'INFO')
         self.assertIsNone(DeltaNodeB.put_diff)
 
@@ -654,7 +658,8 @@ class Delta(unittest.TestCase):
         # Review of #205, R2: the equal block is named, with the size of
         # the write of cut 2 that last wrote it.
         self.assertIn('the first equal: 10 (', lines['pin_handover'][1])
-        self.assertRegex(lines['pin_handover'][1], r'the first equal: 10 \(\d+ B write\)$')
+        self.assertTrue(lines['pin_handover'][1].endswith('the first equal: 10 (8192 B write)'),
+                        lines['pin_handover'][1])
         self.assertEqual(DeltaNodeB.put_diff, ONLY_C1 - {10})
 
     def test_a_c1_map_wholly_overwritten_later_builds_no_control(self):
@@ -698,6 +703,39 @@ class Delta(unittest.TestCase):
         self.assertIn('each went up as a delta', note)
         bad, _ = abc.judge_delta({'uploaded': '7', 'uploaded_whole': '2', 'upload_rule': 'delta'}, base)
         self.assertEqual(bad, ['1 cut(s) went up whole between the base and the first commit'])
+        # The review of #206, S3: the last commit's rule is read too.
+        for rule in ('whole', None):
+            keys = {'uploaded': '7', 'uploaded_whole': '1'}
+            if rule:
+                keys['upload_rule'] = rule
+            bad, _ = abc.judge_delta(keys, base)
+            self.assertEqual(bad, [f"the last commit went up by rule {rule or 'not said'}, not delta"])
+        bad, _ = abc.judge_delta({'uploaded': '6', 'uploaded_whole': '1', 'upload_rule': 'whole'}, base)
+        self.assertEqual(bad, ['the first commit went up by rule whole, not delta'])
+
+    def test_last_writes_gives_the_size_of_the_last_write(self):
+        """The review of #206, S1: the size of the last record in (LO, HI]
+        that changed each block, a write or a discard; not its first, not
+        its offset; records outside the range and flushes count for
+        nothing."""
+        def r(offset, size, flags=()):
+            return {'offset': offset, 'bytes': size, 'flags': list(flags)}
+        recs = [r(0, 4096 * 64),                  # 0: before the range
+                r(4096 * 3, 4096),                # 1: block 3, 4096 B
+                r(4096 * 2, 4096 * 4),            # 2: blocks 2-5, 16384 B
+                r(0, 0, ['flush']),               # 3: a flush
+                r(4096 * 5, 4096 * 2, ['discard']),  # 4: blocks 5-6, 8192 B
+                r(4096 * 7, 4096, ['fua']),       # 5: a write that is not plain
+                r(4096 * 9, 4096 * 3)]            # 6: after the range
+        self.assertEqual(abc.last_writes(recs, 0, 5, [2, 3, 5, 6, 7, 9, 40]), {2: 16384, 3: 16384, 5: 8192, 6: 8192})
+        self.assertEqual(abc.equal_said([3, 40], recs, 0, 5), '; the first equal: 3 (16384 B write), '
+                                                              '40 (no write of C1 found)')
+        self.assertEqual(abc.equal_said([2, 3, 5], recs, 0, 5, most=2),
+                         '; the first equal: 2 (16384 B write), 3 (16384 B write), ...')
+        # More than five asked: each said block is one that was looked up.
+        wide = [r(0, 4096 * 8)]
+        self.assertEqual(abc.equal_said(list(range(7)), [r(0, 0)] + wide, 0, 1, most=6),
+                         '; the first equal: ' + ', '.join(f'{b} (32768 B write)' for b in range(6)) + ', ...')
 
     def test_the_rule_alone_fails_the_delta_pin(self):
         self.c.files['after-thaw.tsv'] = self.c.files['after-thaw.tsv'].replace(
@@ -862,15 +900,23 @@ class FreePins(unittest.TestCase):
         with open(abc.__file__) as f:
             src = f.read()
         # Either quote, digits too (review of #205, R1).
-        named = set(re.findall(r"""['"]((?:pin|ctl)_[a-z0-9_]+)['"]""", src))
+        named = set(re.findall(r"""['"]((?:pin|ctl)_[A-Za-z0-9_]+)['"]""", src))
         self.assertEqual(named, self.FREE | self.GATED)
         self.assertEqual(set(abc.FREE_PINS), self.FREE)
         self.assertEqual(set(abc.GATED_PINS), self.GATED)
         self.assertFalse(set(abc.FREE_PINS) & set(abc.GATED_PINS))
-        # No key built at run time, which the names above would not see.
-        self.assertEqual(re.findall(r"""f['"](?:pin|ctl)_""", src), [])
-        # FAILED is written in one place, holds(), which keeps the tables.
+        # No key built at run time, which the names above would not see:
+        # an f-string of any prefix, or a bare fragment that is joined,
+        # formatted or %-ed (the review of #206, S2).
+        self.assertEqual(re.findall(r"""\b[rRbBuU]?[fF][rR]?['"](?:pin|ctl)_""", src), [])
+        self.assertEqual(re.findall(r"""['"](?:pin|ctl)_(?=['"{%])""", src), [])
+        # FAILED is written in one place, holds(), which keeps the tables,
+        # and so is the flag a FAILED line sets.
+        holds = inspect.getsource(abc.Judge.holds)
         self.assertEqual(src.count("'FAILED'") + src.count('"FAILED"'), 1)
+        self.assertEqual(holds.count("'FAILED'") + holds.count('"FAILED"'), 1)
+        self.assertEqual(len(re.findall(r'\.failed\s*=\s*True', src)), 1)
+        self.assertEqual(len(re.findall(r'\.failed\s*=\s*True', holds)), 1)
 
     def test_a_key_in_neither_table_is_refused(self):
         for key in ('pin_extra', 'pin_w2', 'ctl_new'):

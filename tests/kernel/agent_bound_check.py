@@ -97,8 +97,9 @@ aboundd (the delta; K0 the base, C1 the cut abandoned, U as above):
   space reservation, which bound-record.sh lifts with
   spa_asize_inflation 1 for A's write; dmu_tx_dirty_* the dirty data).
 - pin_delta (server): no cut went up whole from the base to the first
-  commit (`uploaded_whole` unchanged), and the first commit's rule is
-  delta where the read counts one commit: U went up onto K0's row.
+  commit (`uploaded_whole` unchanged), and the rule the read names is
+  delta (the first commit's, or the last's where the read counts more
+  than one): U went up onto K0's row.
 - pin_carried (server): the blocks the first commit put (`upload_blocks`
   and `upload_zero_blocks`, less the base's) are at least those the
   request log changes between K0's cut and U's: C1's blocks, which only
@@ -317,11 +318,15 @@ def judge_delta(keys, base):
                    f"{keys.get('uploaded_whole')!r} at the first commit)")
     elif w != w0:
         bad.append(f'{w - w0} cut(s) went up whole between the base and the first commit')
-    if up == 1 and keys.get('upload_rule') != 'delta':
-        bad.append(f"the first commit went up by rule {keys.get('upload_rule', 'not said')}, not delta")
+    if keys.get('upload_rule') != 'delta':
+        # With more than one commit in the read, upload_rule names the
+        # last: delta too, where uploaded_whole did not move (the review
+        # of #206, S3).
+        bad.append(f"the {'first' if up == 1 else 'last'} commit went up by rule "
+                   f"{keys.get('upload_rule', 'not said')}, not delta")
     note = 'the first commit went up as a delta onto the base' if up == 1 else \
-        f'{up} commits in the first read that counts one; uploaded_whole unchanged across it, so each went up as a ' \
-        'delta (upload_rule, which names the last only, not read apart)'
+        f'{up} commits in the first read that counts one; uploaded_whole unchanged across it and the last by rule ' \
+        'delta, so each went up as a delta'
     return bad, note
 
 
@@ -427,11 +432,15 @@ def last_writes(records, lo, hi, blocks):
     return out
 
 
-def equal_said(same, sizes, most=5):
-    """The first blocks of SAME, each with the size of the write in C1
-    that last wrote it: a lone metadata block told from a lost range."""
+def equal_said(same, records, lo, hi, most=5):
+    """The first MOST blocks of SAME, each with the size of the write in
+    C1 (records (LO, HI]) that last wrote it: a lone metadata block told
+    from a lost range. The blocks asked of last_writes and those said are
+    one slice (the review of #206, nit)."""
+    first = same[:most]
+    sizes = last_writes(records, lo, hi, first)
     said = ', '.join(f'{b} ({sizes[b]} B write)' if b in sizes else f'{b} (no write of C1 found)'
-                     for b in same[:most])
+                     for b in first)
     return f"; the first equal: {said}{', ...' if len(same) > most else ''}"
 
 
@@ -737,7 +746,7 @@ def judge_aboundd(name, c, dev_bytes, j):
         # Every one of them, not one: a map handed over in part loses
         # blocks too (third look at #201, N4).
         eq = '' if n == len(only1) else \
-            equal_said(same, last_writes(records, cuts[k0]['prefix'], cuts[k0 + 1]['prefix'], same[:5]))
+            equal_said(same, records, cuts[k0]['prefix'], cuts[k0 + 1]['prefix'])
         j.holds('pin_handover', [] if n == len(only1) else [
             f'snap/{t} holds the base\'s content in every one of the {len(only1)} blocks only cut {k0 + 1}\'s '
             f'map named: that map did not reach cut {u}{eq}' if not n else
