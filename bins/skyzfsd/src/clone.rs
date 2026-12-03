@@ -308,5 +308,54 @@ fn as_cloned(commit: &Commit, vol: VolumeId, snapshot: &Commit) -> bool {
         && commit.shard_index == snapshot.shard_index
 }
 
+/// The pool's four labels (`skyzfs_uberblock::Labels`) in the clone
+/// `id` at its first commit `cloned.base`: what `skyzfsd clone` gives
+/// the volume on this node as present before its first serve (M3 notes
+/// N2 row 2), read through the engine's read path, which checks every
+/// commit and tree node against its hash. None for a volume too small to
+/// hold four labels.
+pub async fn labels<S, R>(
+    store: S,
+    refs: R,
+    id: VolumeId,
+    cloned: &Cloned,
+) -> Result<Vec<(u64, Vec<u8>)>, String>
+where
+    S: ObjectStore + Clone,
+    R: RefStore + Clone,
+{
+    use skyzfs_uberblock::{Labels, LABELS, LABEL_SIZE};
+    let engine = Engine::open_at_commit(store, refs, id, cloned.base, engine_config(0))
+        .await
+        .map_err(|e| format!("opening the clone at its first commit: {e}"))?;
+    let labels = Labels::for_size(cloned.size);
+    let mut read = Vec::with_capacity(LABELS);
+    for label in 0..LABELS {
+        if let Some(at) = labels.label_offset(label) {
+            let data = engine
+                .read(at, LABEL_SIZE)
+                .await
+                .map_err(|e| format!("reading the pool's label {label} at {at}: {e}"))?;
+            read.push((at, data));
+        }
+    }
+    Ok(read)
+}
+
+/// [`place`] and then [`labels`] in the bucket `remote` names, within
+/// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT): what `skyzfsd clone`
+/// calls. The labels are 1 MiB at most, read in the same limit.
+pub fn place_within(
+    remote: &Remote,
+    source: &Source,
+) -> Result<(Cloned, Vec<(u64, Vec<u8>)>), String> {
+    crate::upload::within(crate::upload::PLACE_LIMIT, async {
+        let (objects, refs) = crate::upload::connect(remote).await;
+        let cloned = place(objects.clone(), refs.clone(), remote, source).await?;
+        let labels = labels(objects, refs, remote.id, &cloned).await?;
+        Ok((cloned, labels))
+    })
+}
+
 #[cfg(test)]
 mod tests;

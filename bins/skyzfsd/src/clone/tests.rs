@@ -401,3 +401,31 @@ fn a_clone_refuses_a_name_that_is_another_volumes() {
         }
     }
 }
+
+/// The labels a clone gives the volume on this node are the snapshot's
+/// four label areas, read at the clone's first commit: not the source's
+/// head, which has moved since (label 0's first block was written
+/// again).
+#[test]
+fn a_clones_labels_are_the_snapshots() {
+    use skyzfs_uberblock::LABEL_SIZE;
+    let world = World::new();
+    world.write_source(8, 0x72);
+    let cloned = world.clone("pg-clone", "t").expect("cloned");
+    let vol = clone_remote("pg-clone").id;
+    let labels =
+        block_on(labels(world.store.clone(), world.refs(), vol, &cloned)).expect("the labels");
+    let label = LABEL_SIZE;
+    let at: Vec<u64> = labels.iter().map(|(at, _)| *at).collect();
+    assert_eq!(at, [0, label, SIZE - 2 * label, SIZE - label]);
+    for (at, data) in &labels {
+        let at = *at as usize;
+        assert_eq!(data.len(), label as usize);
+        assert_eq!(
+            data[..],
+            world.at_snapshot[at..at + label as usize],
+            "the label at {at}"
+        );
+    }
+    assert_eq!(labels[0].1[0], 0x71, "the snapshot's byte, not the head's");
+}

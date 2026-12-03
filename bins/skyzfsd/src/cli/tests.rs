@@ -1079,3 +1079,85 @@ fn volume_and_read_name_what_they_ask() {
         assert!(plain(bad).is_err(), "{bad}");
     }
 }
+
+/// `clone`: the clone's place (all three options), the source's name by
+/// create's rule for a name, the snapshot's by publish's, and an optional
+/// file for the manifest. The ids are the names'.
+#[test]
+fn clone_takes_a_place_a_source_and_a_snapshot() {
+    let place = "--endpoint http://h:9000 --bucket b --volume pg-2";
+    let line = format!("clone --dir /v/b {place} --from pg-1 --snapshot t.1");
+    match plain(&line) {
+        Ok(Command::Clone(cloning)) => {
+            assert_eq!(cloning.dir, Path::new("/v/b"));
+            assert_eq!(cloning.run_dir, Path::new(DEFAULT_RUN_DIR));
+            assert_eq!(
+                cloning.remote,
+                Remote::new("http://h:9000", "b", "pg-2").expect("a place")
+            );
+            assert_eq!(
+                cloning.source,
+                crate::clone::Source {
+                    name: "pg-1".into(),
+                    id: crate::remote::volume_id("pg-1"),
+                    snapshot: "t.1".into(),
+                }
+            );
+            assert_eq!(cloning.manifest_out, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    match plain(&format!(
+        "clone --dir /v/b {place} --from pg-1 --snapshot t --manifest-out /m/f --run-dir /r"
+    )) {
+        Ok(Command::Clone(cloning)) => {
+            assert_eq!(cloning.manifest_out.as_deref(), Some(Path::new("/m/f")));
+            assert_eq!(cloning.run_dir, Path::new("/r"));
+            assert_eq!(Command::Clone(cloning).name(), "clone");
+        }
+        other => panic!("{other:?}"),
+    }
+    let rest = "--from pg-1 --snapshot t";
+    for (line, missing) in [
+        (format!("clone {place} {rest}"), "--dir"),
+        (
+            format!("clone --dir /v/b --bucket b --volume v {rest}"),
+            "--endpoint",
+        ),
+        (
+            format!("clone --dir /v/b --endpoint http://h --volume v {rest}"),
+            "--bucket",
+        ),
+        (
+            format!("clone --dir /v/b --endpoint http://h --bucket b {rest}"),
+            "--volume",
+        ),
+        (format!("clone --dir /v/b {place} --snapshot t"), "--from"),
+        (
+            format!("clone --dir /v/b {place} --from pg-1"),
+            "--snapshot",
+        ),
+    ] {
+        assert_eq!(plain(&line), Err(UsageError::Missing(missing)), "{line}");
+    }
+    for bad in [
+        "--from -a --snapshot t".to_string(),
+        "--from a/b --snapshot t".to_string(),
+        format!("--from {} --snapshot t", "v".repeat(64)),
+        "--from pg-1 --snapshot a/b".to_string(),
+        format!("--from pg-1 --snapshot {}", "t".repeat(129)),
+        "--from pg-1 --snapshot t --size 1048576".to_string(),
+    ] {
+        assert!(
+            matches!(
+                plain(&format!("clone --dir /v/b {place} {bad}")),
+                Err(UsageError::Value(..) | UsageError::Unknown(_))
+            ),
+            "{bad}"
+        );
+    }
+    assert!(matches!(
+        plain(&format!("clone --dir /v/b {place} --from=pg-1 --snapshot=")),
+        Err(UsageError::Value(..))
+    ));
+}

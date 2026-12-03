@@ -49,13 +49,20 @@ fn run(command: &Command) -> Output {
             ),
             Err(e) => failed(format!("reading the boot id: {e}")),
         },
+        Command::Clone(cloning) => {
+            let id = match random_id() {
+                Ok(id) => id,
+                Err(why) => return failed(why),
+            };
+            // A clone is made in object storage first, then here (M3.2).
+            let boot = Now::read().ok().map(|now| now.boot);
+            commands::clone_placed(cloning, id, boot, skyzfsd::clone::place_within)
+        }
         Command::Create(create) => {
-            let mut id = [0u8; 16];
-            let random = std::fs::File::open("/dev/urandom")
-                .and_then(|mut source| std::io::Read::read_exact(&mut source, &mut id));
-            if let Err(e) = random {
-                return failed(format!("reading /dev/urandom for the volume's id: {e}"));
-            }
+            let id = match random_id() {
+                Ok(id) => id,
+                Err(why) => return failed(why),
+            };
             // Without the boot id there is no warning of a failure
             // note; the volume is made all the same. A place in object
             // storage is made there first (M2.4c).
@@ -68,6 +75,15 @@ fn run(command: &Command) -> Output {
         // `serve` prints for itself: see `main`.
         Command::Serve(_) => failed("serve is run by main".into()),
     }
+}
+
+/// A new volume's id: sixteen bytes of /dev/urandom.
+fn random_id() -> Result<[u8; 16], String> {
+    let mut id = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| std::io::Read::read_exact(&mut source, &mut id))
+        .map_err(|e| format!("reading /dev/urandom for the volume's id: {e}"))?;
+    Ok(id)
 }
 
 fn main() -> ExitCode {
