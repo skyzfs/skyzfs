@@ -97,6 +97,9 @@ struct Shared {
     /// for, with content of that length: a fetch that breaks its
     /// contract.
     miscount: BTreeSet<u64>,
+    /// Blocks a fetch that covers one of waits for, as with
+    /// [`FakeControl::hold`], while others end.
+    held_blocks: BTreeSet<u64>,
 }
 
 impl FakeFetch {
@@ -115,6 +118,7 @@ impl FakeFetch {
             delay: None,
             ended_at: Vec::new(),
             miscount: BTreeSet::new(),
+            held_blocks: BTreeSet::new(),
         }));
         (
             Self {
@@ -132,6 +136,29 @@ fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
 }
 
 impl Shared {
+    /// Whether a fetch of `first..first + count` is held back now.
+    fn holds(&self, first: u64, count: u64) -> bool {
+        self.held
+            || self
+                .held_blocks
+                .range(first..first + count)
+                .next()
+                .is_some()
+    }
+
+    /// End the fetches held back that are held no longer.
+    fn release(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for (first, count) in pending {
+            if self.holds(first, count) {
+                self.pending.insert(first, count);
+            } else {
+                self.end(first, count);
+            }
+        }
+        self.wake();
+    }
+
     fn end(&mut self, first: u64, asked: u64) {
         let miscount = self.miscount.range(first..first + asked).next().is_some();
         let count = asked - u64::from(miscount && asked > 1);
@@ -179,7 +206,7 @@ impl Fetch for FakeFetch {
             std::thread::spawn(move || {
                 std::thread::sleep(delay);
                 let mut shared = lock(&delayed);
-                if shared.held {
+                if shared.holds(first, count) {
                     shared.pending.insert(first, count);
                 } else {
                     shared.end(first, count);
@@ -188,7 +215,7 @@ impl Fetch for FakeFetch {
             });
             return;
         }
-        if shared.held {
+        if shared.holds(first, count) {
             shared.pending.insert(first, count);
             return;
         }
@@ -208,10 +235,19 @@ impl FakeControl {
         let mut shared = lock(&self.shared);
         shared.held = held;
         if !held {
-            for (first, count) in std::mem::take(&mut shared.pending) {
-                shared.end(first, count);
-            }
-            shared.wake();
+            shared.release();
+        }
+    }
+
+    /// Hold back the fetches that cover block `block`, begun from now
+    /// on, while others end; or, with `false`, let them end.
+    pub fn hold_block(&self, block: u64, held: bool) {
+        let mut shared = lock(&self.shared);
+        if held {
+            shared.held_blocks.insert(block);
+        } else {
+            shared.held_blocks.remove(&block);
+            shared.release();
         }
     }
 

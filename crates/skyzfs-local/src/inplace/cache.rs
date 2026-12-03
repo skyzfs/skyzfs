@@ -236,7 +236,7 @@ impl<D: Dir> InPlace<D> {
         };
         cache.reads.push_back(request);
         cache.figures.reads_waited += 1;
-        self.ask_fetches();
+        self.ask_fetches(true);
         if self.mutants.has(Mutants::CACHE_WAITS_FOR_FETCH) {
             let began = std::time::Instant::now();
             while self.cache.as_ref().is_some_and(|c| !c.fetching.is_empty())
@@ -249,22 +249,34 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// Begin a fetch of every absent run that a waiting read needs and
-    /// no fetch under way covers, widened to the read-ahead: the windows
+    /// no fetch under way covers. With `widen_last`, the read that has
+    /// just come, the last, is widened to the read-ahead: the windows
     /// of [`Cache::read_ahead`] blocks, aligned to that size and cut at
     /// the volume's end, that hold the read. Aligned, not centred, so
     /// that two misses in one window ask for it once, and the windows of
-    /// misses near each other do not overlap. The channel's read
-    /// ([`InPlace::volume_read_waits`]) asks for its own blocks only.
-    fn ask_fetches(&mut self) {
+    /// misses near each other do not overlap.
+    ///
+    /// A read is widened once, when it comes; asked again, after a
+    /// fetch has ended, it asks only for its own blocks. The read-ahead
+    /// is best effort: a window that failed is not asked again for the
+    /// blocks no read waits for, and a read whose own blocks a failed
+    /// window held asks for those alone (B1 and B2 of #203's review).
+    /// The channel's read ([`InPlace::volume_read_waits`]) asks for its
+    /// own blocks only.
+    fn ask_fetches(&mut self, widen_last: bool) {
         let volume_blocks = self.geometry.size_bytes() / BLOCK_SIZE;
         let Some(cache) = &self.cache else {
             return;
         };
         let window = cache.read_ahead;
+        let widen_every = self.mutants.has(Mutants::CACHE_WIDEN_EVERY_ASK);
+        let last = cache.reads.len().saturating_sub(1);
         let mut wanted = Vec::new();
-        for request in &cache.reads {
+        for (at, request) in cache.reads.iter().enumerate() {
             if let Op::Read { offset, buf } = &request.op {
                 let (first, count) = blocks(*offset, buf.len() as u64);
+                let widen = widen_every || (widen_last && at == last);
+                let window = if widen { window } else { 1 };
                 let from = first - first % window;
                 let to = (first + count)
                     .div_ceil(window)
@@ -365,20 +377,30 @@ impl<D: Dir> InPlace<D> {
         self.run_reads();
     }
 
-    /// The reads that wait for a block of `first..first + count` that is
-    /// still absent fail with `kind`: the kernel's at once, and the
-    /// channel's that wait for such a block when asked again. A read
-    /// whose blocks in the span are all present, as after a write, did
-    /// not need the fetch and is not failed (finding 1 of #202's review;
-    /// Gemini on #202).
+    /// The reads that a failed fetch of `first..first + count` fails
+    /// with `kind`: the kernel's at once, and the channel's when asked
+    /// again. A read fails only where the fetch lay within its own
+    /// blocks, and a block of it is still absent. A read whose blocks in
+    /// the span are all present, as after a write, did not need the
+    /// fetch (finding 1 of #202's review; Gemini on #202). A fetch that
+    /// reached past the read's blocks was read-ahead, or another read's:
+    /// the read is not failed, and asks for its own blocks alone (B1 of
+    /// #203's review), so a block that fails fails only the reads of
+    /// it.
     fn fail_reads(&mut self, first: u64, count: u64, kind: io::ErrorKind) {
+        let overlap_only = self.mutants.has(Mutants::CACHE_FAIL_ON_WINDOW);
         let Some(cache) = &mut self.cache else {
             return;
         };
+        let end = first + count;
+        let fails = |map: &PresentMap, from: u64, n: u64| {
+            let lo = from.max(first);
+            let hi = (from + n).min(end);
+            let within = overlap_only || (from <= first && end <= from + n);
+            within && lo < hi && !map.all_present(lo, hi - lo)
+        };
         for read in &mut cache.awaited {
-            let lo = read.first.max(first);
-            let hi = (read.first + read.count).min(first + count);
-            if read.failed.is_none() && lo < hi && !cache.map.all_present(lo, hi - lo) {
+            if read.failed.is_none() && fails(&cache.map, read.first, read.count) {
                 read.failed = Some(kind);
             }
         }
@@ -388,9 +410,7 @@ impl<D: Dir> InPlace<D> {
             let hit = match &request.op {
                 Op::Read { offset, buf } => {
                     let (from, n) = blocks(*offset, buf.len() as u64);
-                    let lo = from.max(first);
-                    let hi = (from + n).min(first + count);
-                    lo < hi && !cache.map.all_present(lo, hi - lo)
+                    fails(&cache.map, from, n)
                 }
                 _ => false,
             };
@@ -502,7 +522,7 @@ impl<D: Dir> InPlace<D> {
             kept.append(&mut cache.reads);
             cache.reads = kept;
         }
-        self.ask_fetches();
+        self.ask_fetches(false);
     }
 
     /// Mark the blocks of `len` bytes at `offset` present, once their

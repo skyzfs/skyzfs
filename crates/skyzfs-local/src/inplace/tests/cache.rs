@@ -507,14 +507,15 @@ fn a_fetch_that_answers_for_another_count_fails_its_whole_span() {
     assert_eq!(control.asked(), vec![(40, 2), (40, 1)], "not filled");
 }
 
-/// A fetch that answers for fewer blocks than it was asked for fails
-/// the reads of its whole span, its tail too: a read of block 41 alone,
-/// which waits for the fetch of 40..42, fails with it (finding 2 of
-/// #202's review; Gemini on #202). The defect fails only the count the
-/// answer gives, and the read of 41 fetches its block again and ends
-/// well.
+/// A fetch that answers for fewer blocks than it was asked for is
+/// judged against the span it was begun with (finding 2 of #202's
+/// review; Gemini on #202): the read of 40..42, which that span lay
+/// within, fails; the reads of block 40 alone and of block 41 alone,
+/// which waited for it, did not ask for it and fetch their own blocks
+/// (B1 of #203's review). The defect takes the answer's count as the
+/// span, which lies within the read of 40 alone, and fails it too.
 #[test]
-fn a_fetch_that_answers_for_another_count_fails_the_reads_of_its_tail() {
+fn a_fetch_that_answers_for_another_count_is_judged_by_the_span_begun() {
     let disk = cache_disk(60, 0);
     let (mut store, control) =
         start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
@@ -523,14 +524,94 @@ fn a_fetch_that_answers_for_another_count_fails_the_reads_of_its_tail() {
     let mut done = Vec::new();
     submit(&mut store, 1, read_op(40, 2));
     store.poll(&mut done);
-    submit(&mut store, 2, read_op(41, 1));
+    submit(&mut store, 2, read_op(40, 1));
+    submit(&mut store, 3, read_op(41, 1));
     store.poll(&mut done);
-    assert_eq!(control.asked(), vec![(40, 2)], "41 waits for 40..42");
+    assert_eq!(control.asked(), vec![(40, 2)], "40 and 41 wait for 40..42");
     control.hold(false);
-    for id in [1, 2] {
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_err(), "request 1: {:?}", c.result);
+    for (id, block) in [(2, 40), (3, 41)] {
         let c = completed(&mut store, &mut done, id);
-        assert!(c.result.is_err(), "request {id}: {:?}", c.result);
+        assert!(c.result.is_ok(), "request {id}: {:?}", c.result);
+        assert_eq!(c.buf.expect("a buffer").to_vec(), base_of(block));
     }
+    let mut asked = control.asked();
+    asked.sort_unstable();
+    assert_eq!(asked, vec![(40, 1), (40, 2), (41, 1)]);
+}
+
+/// A failed block fails only the reads of it, and not the reads of the
+/// other blocks of its read-ahead window (B1 of #203's review): the
+/// window 64..128 fails for block 65, and the read of block 70 asks for
+/// its own block alone and reads it. A read of block 65 fails. Gives
+/// what the read of 70 gave, and what was asked.
+fn a_failed_block_in_a_window(mutants: u128) -> (Result<Vec<u8>, BlkError>, Vec<(u64, u64)>) {
+    let disk = cache_disk(63, 0);
+    let (mut store, control) =
+        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None).expect("starts");
+    control.fail(65, Some(io::ErrorKind::NotFound));
+    let read = content(&mut store, 70);
+    let asked = control.asked();
+    assert_eq!(
+        content(&mut store, 65),
+        Err(BlkError::Io(io::ErrorKind::NotFound))
+    );
+    assert!(!store.is_failed());
+    (read, asked)
+}
+
+#[test]
+fn a_failed_block_fails_only_the_reads_of_it() {
+    let (read, asked) = a_failed_block_in_a_window(0);
+    assert_eq!(read, Ok(base_of(70)));
+    assert_eq!(asked, vec![(64, 64), (70, 1)]);
+}
+
+#[test]
+fn the_window_test_notices_a_window_that_fails_its_reads() {
+    let (read, _) = a_failed_block_in_a_window(Mutants::CACHE_FAIL_ON_WINDOW);
+    assert_eq!(read, Err(BlkError::Io(io::ErrorKind::NotFound)));
+}
+
+/// A read is widened to its window once, when it comes (B2 of #203's
+/// review): a window split by a present block into a head under way
+/// and a tail that fails is not asked again for the tail, which no read
+/// waits for. The read ends when its head does. Gives the fetches
+/// asked while the head was held.
+fn a_failed_tail(mutants: u128) -> Vec<(u64, u64)> {
+    let disk = cache_disk(64, 0);
+    let (mut store, control) =
+        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None).expect("starts");
+    assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+    control.hold_block(64, true);
+    control.fail(101, Some(io::ErrorKind::NotFound));
+    let mut done = Vec::new();
+    submit(&mut store, 2, read_op(64, 1));
+    for _ in 0..20 {
+        store.poll(&mut done);
+    }
+    let asked = control.asked();
+    // Under the defect the tail is asked for at every poll: the fetches
+    // are held from here on, so that the read is collected.
+    control.hold(true);
+    control.hold_block(64, false);
+    control.hold(false);
+    let c = completed(&mut store, &mut done, 2);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    assert_eq!(c.buf.expect("a buffer").to_vec(), base_of(64));
+    asked
+}
+
+#[test]
+fn a_failed_read_ahead_tail_is_not_asked_again() {
+    assert_eq!(a_failed_tail(0), vec![(64, 36), (101, 27)]);
+}
+
+#[test]
+fn the_tail_test_notices_a_read_widened_at_every_ask() {
+    let asked = a_failed_tail(Mutants::CACHE_WIDEN_EVERY_ASK);
+    assert!(asked.len() > 2, "{asked:?}");
 }
 
 /// An answer for a fetch that is not under way is dropped: it fills

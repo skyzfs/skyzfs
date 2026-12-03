@@ -584,6 +584,16 @@ impl Mutants {
     /// fetch to end (the lead's ruling on M3.1b: no GET is ever waited
     /// for on a thread that serves other requests).
     pub(crate) const CACHE_WAITS_FOR_FETCH: u128 = 1 << 96;
+    /// Every waiting read is widened to its read-ahead window each
+    /// time it is asked, and not only when it comes: a failed window's
+    /// tail is asked again at once while its head is under way (B2 of
+    /// #203's review).
+    pub(crate) const CACHE_WIDEN_EVERY_ASK: u128 = 1 << 97;
+    /// A failed fetch fails every waiting read whose absent blocks it
+    /// met, read-ahead too, and not only the reads it lay within: one
+    /// bad block fails the reads of its whole window (B1 of #203's
+    /// review).
+    pub(crate) const CACHE_FAIL_ON_WINDOW: u128 = 1 << 98;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
