@@ -424,8 +424,5 @@ fn a_fetcher_connected_on_its_runtime_reads_the_base() {
         let _ = lock(&tx).send(());
     }));
     f.begin(5, 1);
-    assert_eq!(
-        one(&mut f, &wakes).data.unwrap().to_vec(),
-        first_content(5)
-    );
+    assert_eq!(one(&mut f, &wakes).data.unwrap().to_vec(), first_content(5));
 }

@@ -302,7 +302,11 @@ fn serve_takes_a_read_ahead_in_range() {
         );
     }
     assert_eq!(
-        (MIN_READ_AHEAD_KIB, DEFAULT_READ_AHEAD_KIB, MAX_READ_AHEAD_KIB),
+        (
+            MIN_READ_AHEAD_KIB,
+            DEFAULT_READ_AHEAD_KIB,
+            MAX_READ_AHEAD_KIB
+        ),
         (64, 256, 1024)
     );
     assert!(USAGE.contains("[--read-ahead-kib N]"));

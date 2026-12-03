@@ -2484,7 +2484,11 @@ mod tests {
         let fetcher = fetch_of(&serving(dir, "--read-ahead-kib 128"))
             .expect("read")
             .expect("a fetcher");
-        assert_eq!(fetcher.counters().now(), Default::default(), "nothing asked");
+        assert_eq!(
+            fetcher.counters().now(),
+            Default::default(),
+            "nothing asked"
+        );
         assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
     }
 
