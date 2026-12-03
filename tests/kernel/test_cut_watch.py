@@ -187,6 +187,20 @@ class Steps(Fake):
         self.assertFalse(self.w.step())
         self.assertEqual(len(self.read('uploaded.tsv').splitlines()), 1)
 
+    def test_a_row_of_a_version_node_b_does_not_read_is_not_fetched(self):
+        """A row of version 4, which node B prints unreadable, names no
+        cut: the watcher fetches nothing for it, and a readable row after
+        it is fetched as before."""
+        v4 = '0400' + 'ab' * 80
+        self.put('row.txt', f'head\t{HEAD}\t1\nrow\tunreadable\t{v4}\nrow_commit\tnone\nrow_token\tnone\n'
+                 'lease\trunner\t1\t99\n')
+        self.put('head.img', b'\1' * 4096)
+        self.assertFalse(self.w.step())
+        self.assertFalse(os.path.exists(os.path.join(self.out, 'uploaded.tsv')))
+        self.put('row.txt', row_text(1, 10, commit=HEAD, token='0f' * 16))
+        self.assertTrue(self.w.step())
+        self.assertEqual(len(self.read('uploaded.tsv').splitlines()), 1)
+
     def test_head_moved_under_the_read(self):
         self.put('row.txt', row_text(1, 10))
         self.put('head.img', b'\1' * 4096)

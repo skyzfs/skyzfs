@@ -1684,68 +1684,124 @@ mod tests {
         b
     }
 
+    /// `row`'s three lines for a cut of 7 in group 4242 named by
+    /// `cut_bytes`, with COMMIT and TOKEN (`none` where absent).
+    fn cut_lines(commit: &str, token: &str) -> String {
+        format!(
+            "row\t{}\t7\t4242\nrow_commit\t{commit}\nrow_token\t{token}",
+            "ab".repeat(16)
+        )
+    }
+
+    /// A row of version 3: version 2's 66 bytes, then 16 bytes of token.
+    fn v3_bytes(token: &[u8]) -> Vec<u8> {
+        let mut b = cut_bytes(3, Some([0xcd; 32]));
+        b.extend_from_slice(token);
+        b
+    }
+
+    fn unreadable(b: &[u8]) -> String {
+        format!(
+            "row\tunreadable\t{}\nrow_commit\tnone\nrow_token\tnone",
+            hex(b)
+        )
+    }
+
     #[test]
-    fn the_cut_row_is_read_as_the_uploader_writes_it() {
-        let cut = format!("row\t{}\t7\t4242", "ab".repeat(16));
-        let none = "row_token\tnone";
+    fn no_row_is_none_on_each_line() {
         assert_eq!(
             row_line(None),
-            format!("row\tnone\nrow_commit\tnone\n{none}")
+            "row\tnone\nrow_commit\tnone\nrow_token\tnone"
         );
-        // Version 1 names its cut and no commit.
+    }
+
+    #[test]
+    fn a_row_of_version_1_names_its_cut_and_no_commit() {
         let v1 = cut_bytes(1, None);
         assert_eq!(v1.len(), ROW_LEN_V1);
-        assert_eq!(
-            row_line(Some(&v1)),
-            format!("{cut}\nrow_commit\tnone\n{none}")
-        );
+        assert_eq!(row_line(Some(&v1)), cut_lines("none", "none"));
+        let read = decode_row(&v1).expect("node B reads a row of version 1");
+        assert_eq!((read.commit, read.token), (None, None));
+        assert_eq!(encode_row(&read), v1);
+        // Version 1 with anything after its 34 bytes, or short of them.
+        for b in [
+            cut_bytes(1, Some([0xcd; 32])),
+            [v1.as_slice(), &[0xcd; 48]].concat(),
+            v1[..33].to_vec(),
+        ] {
+            assert_eq!(row_line(Some(&b)), unreadable(&b));
+        }
+    }
+
+    #[test]
+    fn a_row_of_version_2_names_its_commit() {
         // Version 2 (F1) adds the commit whose head swap wrote it.
         let v2 = cut_bytes(2, Some([0xcd; 32]));
         assert_eq!(v2.len(), ROW_LEN_V2);
-        assert_eq!(
-            row_line(Some(&v2)),
-            format!("{cut}\nrow_commit\t{}\n{none}", "cd".repeat(32))
-        );
+        assert_eq!(row_line(Some(&v2)), cut_lines(&"cd".repeat(32), "none"));
+        let read = decode_row(&v2).expect("node B reads a row of version 2");
+        assert_eq!((read.commit, read.token), (Some([0xcd; 32]), None));
+        assert_eq!(encode_row(&read), v2);
+        // Version 2 at version 1's length, at version 3's (a token after
+        // a row that says 2), or a byte short.
+        for b in [
+            cut_bytes(2, None),
+            [v2.as_slice(), &[0x0f; 16]].concat(),
+            v2[..65].to_vec(),
+        ] {
+            assert_eq!(row_line(Some(&b)), unreadable(&b));
+        }
+    }
+
+    #[test]
+    fn a_row_of_version_3_names_its_commit_and_token() {
         // Version 3 (a cache volume's head swap, the commit parent check)
         // is version 2 and then the pending cut's token: bytes 66..82.
-        let mut v3 = cut_bytes(3, Some([0xcd; 32]));
         let token: Vec<u8> = (0x10..0x20).collect();
-        v3.extend_from_slice(&token);
+        let v3 = v3_bytes(&token);
         assert_eq!(v3.len(), ROW_LEN_V3);
         assert_eq!(
             row_line(Some(&v3)),
-            format!(
-                "{cut}\nrow_commit\t{}\nrow_token\t{}",
-                "cd".repeat(32),
-                hex(&token)
-            )
+            cut_lines(&"cd".repeat(32), &hex(&token))
         );
         let read = decode_row(&v3).expect("node B reads a row of version 3");
+        assert_eq!(read.commit, Some([0xcd; 32]));
         assert_eq!(read.token.map(|t| t.to_vec()), Some(token.clone()));
         // Node B writes the same bytes back.
         assert_eq!(encode_row(&read), v3);
-        // A version that does not fit its length, or neither: unreadable.
-        let mut v2_long = v2.clone();
-        v2_long.extend_from_slice(&token);
-        let mut v1_long = v1.clone();
-        v1_long.extend_from_slice(&[0xcd; 48]);
+        // Version 3 at version 2's length, a byte short, a byte long.
         for b in [
-            cut_bytes(2, None),
-            cut_bytes(1, Some([0xcd; 32])),
             cut_bytes(3, Some([0xcd; 32])),
-            v2_long,
-            v1_long,
-            cut_bytes(4, Some([0xcd; 32])),
-            v1[..33].to_vec(),
-            v2[..65].to_vec(),
             v3[..81].to_vec(),
             [v3.as_slice(), &[0]].concat(),
         ] {
-            assert_eq!(
-                row_line(Some(&b)),
-                format!("row\tunreadable\t{}\nrow_commit\tnone\n{none}", hex(&b))
-            );
+            assert_eq!(row_line(Some(&b)), unreadable(&b));
         }
+    }
+
+    #[test]
+    fn a_row_of_version_4_is_refused() {
+        // A version node B does not know is never read as one it knows,
+        // whatever its length: version 4 at the length of each of 1, 2
+        // and 3, and longer. The uploader refuses it for its version
+        // (row.rs); node B prints it unreadable, bytes and all.
+        let mut v4 = v3_bytes(&[0x0f; 16]);
+        v4[..2].copy_from_slice(&4u16.to_le_bytes());
+        for b in [
+            cut_bytes(4, None),
+            cut_bytes(4, Some([0xcd; 32])),
+            v4.clone(),
+            [v4.as_slice(), &[0x0f; 16]].concat(),
+        ] {
+            assert_eq!(decode_row(&b), None, "{}", hex(&b));
+            assert_eq!(row_line(Some(&b)), unreadable(&b));
+        }
+        // And --row cannot make one: five fields are version 3, six are
+        // refused.
+        let state = "5a".repeat(16);
+        let commit = "cd".repeat(32);
+        let token = "0f".repeat(16);
+        assert!(row_spec(&format!("{state}:1:1007:{commit}:{token}:{token}")).is_err());
     }
 
     #[test]
