@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Tests of node B's logic that need no kernel (M2.T2): which snapshot and
 which cuts it takes, the files it reads, the blocks its controls take."""
+import hashlib
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -188,7 +191,8 @@ class VerifyPaths(unittest.TestCase):
         nb.tool_run = lambda args, timeout=600: (0, 'snap/t\tc0\t0\nhead\tc1\t1\n' if args[0] == 'refs'
                                                  else 'read\tsnap/t\tc0\t512\n')
 
-        def files(snap, want, seen):
+        def files(snap, want, seen, hang_is_stage=False):
+            self.hang_is_stage = hang_is_stage
             seen.put('import', import_ok, 'stub')
             if import_ok:
                 seen.put('snapshot', True, 'stub')
@@ -225,6 +229,47 @@ class VerifyPaths(unittest.TestCase):
         seen = self.node(False, nodeb_check.ZDB_ABORT).verify('v', 'snap/t', 's', {}, damaged=False)
         self.assertEqual(seen.failed(), 'import')
         self.assertIn('not judged', seen.text())
+
+    # userland_first (the power-cut rig's control): zdb before the kernel,
+    # and a damaged image is never imported (run 47041021840).
+    def test_userland_first_does_not_import_an_image_zdb_aborts_on(self):
+        seen = self.node(True, nodeb_check.ZDB_ABORT).verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
+        self.assertEqual(seen.failed(), 'copies')
+        self.assertNotIn('import', seen.stages)
+        self.assertIn('not imported', seen.text())
+
+    def test_userland_first_does_not_import_an_image_whose_copies_fail(self):
+        seen = self.node(True, 'copies').verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
+        self.assertEqual((seen.failed(), 'import' in seen.stages), ('copies', False))
+
+    def test_userland_first_imports_a_clean_image(self):
+        seen = self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
+        self.assertIsNone(seen.failed())
+        self.assertEqual(list(seen.stages), ['refs', 'content', 'import', 'snapshot', 'mount', 'files', 'copies'])
+        seen = self.node(False, None).verify('v', 'snap/t', 's', {}, damaged=True, userland_first=True)
+        self.assertEqual(seen.failed(), 'import')
+
+    def test_userland_first_an_abort_on_a_published_image_is_its_verdict(self):
+        """A published cut and a control are judged alike on this path
+        (review of #201, B9): zdb's abort is the copies stage's failure."""
+        seen = self.node(True, nodeb_check.ZDB_ABORT).verify('v', 'snap/t', 's', {}, damaged=False, userland_first=True)
+        self.assertEqual(seen.failed(), 'copies')
+        self.assertNotIn('import', seen.stages)
+        self.assertIn('zdb aborted on the published image', seen.text())
+
+    def test_userland_first_another_zdb_error_stays_the_rigs(self):
+        for damaged in (False, True):
+            with self.assertRaises(RigError):
+                self.node(True, 'rig: zdb timed out').verify('v', 'snap/t', 's', {}, damaged=damaged,
+                                                             userland_first=True)
+            self.tearDown()
+
+    def test_only_userland_first_makes_a_hang_a_stage(self):
+        self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=False, userland_first=True)
+        self.assertTrue(self.hang_is_stage)
+        self.tearDown()
+        self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=False)
+        self.assertFalse(self.hang_is_stage)
 
     def test_a_clean_pass(self):
         seen = self.node(True, None).verify('v', 'snap/t', 's', {}, damaged=False)
@@ -276,6 +321,120 @@ class SnapshotPaths(unittest.TestCase):
         nb, seen = self.calls({'zfs list': (0, 'skzcut@s24\n', ''), 'mount': (32, 'I/O error', '')})
         nb.snapshot_files('s24', {}, seen)
         self.assertEqual(seen.failed(), 'mount')
+
+
+    # The files are read by a child under a limit (run 47041021840).
+    def reader(self, answer, want=None, export=(0, '', '')):
+        nb, seen = self.calls({'zfs list': (0, 'skzcut@s24\n', ''), sys.executable: answer, 'zpool export': export})
+        nb.snapshot_files('s24', want or {}, seen)
+        return seen
+
+    def test_a_reader_that_times_out_is_the_rigs(self):
+        with self.assertRaisesRegex(RigError, 'rig: files timed out'):
+            self.reader((124, 'TIMEOUT after 600s; still there', ''))
+
+    def test_a_reader_that_fails_is_the_rigs(self):
+        with self.assertRaisesRegex(RigError, 'exit 1'):
+            self.reader((1, 'Traceback', ''))
+        with self.assertRaisesRegex(RigError, 'not the reader'):
+            self.reader((0, 'f.1 abc\n', ''))
+
+    def test_a_file_that_cannot_be_read_is_the_files_stage(self):
+        seen = self.reader((0, 'H\tf.0\t' + 'a' * 64 + '\nE\tf.1\t[Errno 5] Input/output error\n', ''))
+        self.assertEqual(seen.failed(), 'files')
+        self.assertIn('reading f.1: [Errno 5] Input/output error', seen.text())
+
+    def test_the_files_read_are_compared(self):
+        want = {'f.0': 'a' * 64, 'f.1': 'b' * 64}
+        seen = self.reader((0, 'H\tf.0\t' + 'a' * 64 + '\nH\tf.1\t' + 'b' * 64 + '\n', ''), want)
+        self.assertIsNone(seen.failed())
+        seen = self.reader((0, 'H\tf.0\t' + 'a' * 64 + '\n', ''), want)
+        self.assertEqual(seen.failed(), 'files')
+
+    # verify's userland_first: a step that does not end on an image zdb
+    # found whole is its stage's failure, Seen.hung names it, and the pool
+    # is not touched again (review of #201, B9).
+    def hung(self, answers):
+        nb, seen = self.calls(answers)
+        touched = []
+        inner = nodeb_check.run
+
+        def run(cmd, timeout=None):
+            touched.append(cmd[0] if cmd[0] not in ('zpool', 'zfs') else f'{cmd[0]} {cmd[1]}')
+            return inner(cmd, timeout)
+        nodeb_check.run = run
+        nb.snapshot_files('s24', {}, seen, hang_is_stage=True)
+        return seen, touched
+
+    def test_a_hang_is_its_stage_with_hang_is_stage(self):
+        ok = (0, 'skzcut@s24\n', '')
+        for stage, answers in (('import', {'zpool import': (124, 'TIMEOUT after 180s; left behind', '')}),
+                               ('snapshot', {'zfs list': (124, '', '')}),
+                               ('mount', {'zfs list': ok, 'mount': (124, '', '')}),
+                               ('files', {'zfs list': ok, sys.executable: (124, '', '')})):
+            with self.subTest(stage):
+                seen, touched = self.hung(answers)
+                self.assertEqual((seen.failed(), seen.hung), (stage, stage))
+                self.assertIn('did not end', seen.text())
+                self.assertNotIn('umount', touched)
+                self.assertNotIn('zpool export', touched)
+
+    def test_a_command_that_cannot_start_stays_the_rigs_with_hang_is_stage(self):
+        nb, seen = self.calls({'zpool import': (127, 'zpool: not found', '')})
+        with self.assertRaises(RigError):
+            nb.snapshot_files('s24', {}, seen, hang_is_stage=True)
+        self.assertIsNone(seen.hung)
+
+    def test_an_export_that_fails_after_the_rigs_error_keeps_both(self):
+        with self.assertRaises(RigError) as e:
+            self.reader((124, '', ''), export=(1, 'pool is busy', ''))
+        self.assertIn('rig: files timed out', str(e.exception))
+        self.assertIn('; then zpool export: pool is busy', str(e.exception))
+
+
+class Reader(unittest.TestCase):
+    """DIGEST, run for real on a directory."""
+
+    def test_it_digests_regular_files_and_stops_at_the_first_unreadable(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        for name, data in (('a', b'one'), ('b', b'')):
+            with open(os.path.join(d, name), 'wb') as f:
+                f.write(data)
+        os.mkdir(os.path.join(d, 'c'))
+        os.symlink('/proc/self/mem', os.path.join(d, 'm'))     # a regular file whose read at 0 fails, EIO
+        with open(os.path.join(d, 'z'), 'wb') as f:
+            f.write(b'never read')
+        p = subprocess.run([sys.executable, '-I', '-c', nodeb_check.DIGEST, d], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = p.stdout.splitlines()
+        self.assertEqual(lines[:2], ['H\ta\t' + hashlib.sha256(b'one').hexdigest(),
+                                     'H\tb\t' + hashlib.sha256(b'').hexdigest()])
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[2].startswith('E\tm\t[Errno 5]'), lines[2])
+
+    def test_names_given_are_read_and_a_missing_one_said(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        with open(os.path.join(d, 'f.0'), 'wb') as f:
+            f.write(b'zero')
+        os.mkdir(os.path.join(d, 'f.2'))
+        p = subprocess.run([sys.executable, '-I', '-c', nodeb_check.DIGEST, d, 'f.0', 'f.1', 'f.2'],
+                           capture_output=True, text=True)
+        got, missing, err = nodeb_check.parse_digest(p.stdout)
+        self.assertEqual((got, missing, err), ({'f.0': hashlib.sha256(b'zero').hexdigest()}, ['f.1', 'f.2'], None))
+
+    def test_parse_digest(self):
+        self.assertEqual(nodeb_check.parse_digest('H\ta\tx\nE\tb\t[Errno 5] no\nH\tc\ty\n'),
+                         ({'a': 'x'}, [], ('b', '[Errno 5] no')))
+        with self.assertRaises(ValueError):
+            nodeb_check.parse_digest('a x\n')
+
+    def test_a_directory_that_cannot_be_listed(self):
+        p = subprocess.run([sys.executable, '-I', '-c', nodeb_check.DIGEST, '/nonexistent/skz-mnt'],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith('E\t.\t[Errno 2]'), p.stdout)
 
 
 class Expected(unittest.TestCase):

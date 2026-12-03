@@ -1,0 +1,172 @@
+name: skyzfs-powercut-rig
+
+# A power cut inside an interval, under a daemon that uploads (M2's exit,
+# gap (1); tests/kernel/powercut-rig.sh and powercut_check.py). The
+# volume's directory is on xfs over dm-log-writes, the pool's only device
+# is skyzfsd's (built with its test hooks), and the daemon uploads to
+# MinIO on the runner, whose data directory is on the runner's disk. After
+# a delta cut has been committed, the store is stopped and its data
+# copied (the freeze); files and syncs follow, whose cuts are held and
+# not committed. Each prefix checked inside that interval is the node
+# after a power cut there: the lower disk at the prefix, the bucket as at
+# the freeze, the daemon started as after a reboot with its uploads, the
+# pool imported writable with its fsynced files, a snapshot T published
+# by the stand-in agent, and node B imports snap/T from the bucket alone
+# (T's files, every copy of every block). The control ctl_map clears the
+# intent map's bits before one start (the map's layout is the crate's)
+# and must be caught by node B.
+#
+# By dispatch for now (until it is stable), and on a push of its own
+# files to a skyzfs-testing branch (Ubuntu 26.04, the default budget):
+# `images` (a JSON list)
+# and `budget`, a number of prefixes (8 by default: the first flush
+# boundary after the freeze, each sync, the end, the rest spread over
+# the flush boundaries) or `full` (every flush boundary in the interval,
+# no limit). The summary says how many prefixes were checked of how
+# many. Exit 1 is a verdict against the daemon, 2 the rig's own error, 64
+# a missing kernel feature.
+
+on:
+  push:
+    branches: ['skyzfs-testing', 'skyzfs-testing-*']
+    paths:
+      - 'tests/kernel/powercut-rig.sh'
+      - 'tests/kernel/powercut_check.py'
+      - 'tests/kernel/test_powercut_check.py'
+      - '.github/workflows/skyzfs-powercut-rig.yml'
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04"]'
+      budget:
+        description: "prefixes to check inside the interval (a number), or full: every flush boundary in it"
+        default: '8'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: powercut-rig-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  plan:
+    name: which jobs
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+      budget: ${{ steps.plan.outputs.budget }}
+    steps:
+      - id: plan
+        env:
+          IMAGES: ${{ inputs.images || '' }}
+          BUDGET: ${{ inputs.budget || '' }}
+        run: |
+          i=${IMAGES:-'["ubuntu-26.04"]'}
+          b=${BUDGET:-8}
+          python3 -c 'import json, sys
+          v = json.loads(sys.argv[1])
+          ok = {"ubuntu-26.04", "ubuntu-24.04", "ubuntu-26.04-arm", "ubuntu-24.04-arm"}
+          assert isinstance(v, list) and v and all(x in ok for x in v), v
+          b = sys.argv[2]
+          assert b == "full" or (b.isdigit() and 1 <= int(b) <= 500), b' "$i" "$b"
+          echo "images=$i" >> "$GITHUB_OUTPUT"
+          echo "budget=$b" >> "$GITHUB_OUTPUT"
+
+  unit:
+    name: the check's logic (no kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 tests/kernel/test_powercut_check.py -v
+
+  powercut:
+    name: power cut inside an interval, ${{ matrix.image }}
+    needs: [plan, unit]
+    runs-on: ${{ matrix.image }}
+    # A full budget checks every flush boundary in the interval, about two
+    # to three minutes each.
+    timeout-minutes: ${{ needs.plan.outputs.budget == 'full' && 330 || 120 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Install ZFS and the kernel's targets
+        run: |
+          . tests/lib/net-try.sh
+          mkdir -p pc-out
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup xfsprogs python3-numpy libdevmapper-dev libudev-dev libclang-dev' > pc-out/setup-apt.log 2>&1; then
+            tail -n 40 pc-out/setup-apt.log
+            { echo "## Power cut inside an interval: the rig's own error, not a verdict"; echo
+              echo "Installing the packages failed in $NET_TRIES tries: $(net_why pc-out/setup-apt.log)"; } > pc-out/summary.md
+            exit 2
+          fi
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe zfs
+          for m in ublk_drv dm_log_writes dm_snapshot; do
+            if ! sudo modprobe "$m"; then
+              { echo "## Power cut inside an interval: the rig's own error, not a verdict"; echo
+                echo "No $m on this kernel ($(uname -r))."; } > pc-out/summary.md
+              exit 2
+            fi
+          done
+          uname -r; sudo zfs version
+      # pgsty/minio, pinned as in the agent rig; its data on the runner's
+      # disk, so that the rig can copy it at the freeze and put it back.
+      - name: Start MinIO
+        run: |
+          mkdir -p "$RUNNER_TEMP/minio-data"
+          docker run -d --name minio -p 9000:9000 -v "$RUNNER_TEMP/minio-data:/data" \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+          for _ in $(seq 1 60); do
+            curl -sf http://127.0.0.1:9000/minio/health/live && exit 0 || sleep 1
+          done
+          { echo "## Power cut inside an interval: the rig's own error, not a verdict"; echo
+            echo "MinIO did not answer in 60 s."; docker logs minio 2>&1 | tail -n 20; } > pc-out/summary.md
+          exit 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cut-daemon-${{ matrix.image }}
+      - name: Build skyzfsd with its test hooks, and skyzfs-nodeb
+        run: |
+          cargo build --release --locked -p skyzfsd --features test-hooks
+          cargo build --locked -p skyzfs-nodeb
+      - name: Record and check
+        env:
+          BUDGET: ${{ needs.plan.outputs.budget }}
+        run: |
+          rc=0
+          sudo env PC_SKYZFSD="$PWD/target/release/skyzfsd" PC_BUDGET="$BUDGET" \
+            PC_S3_DATA="$RUNNER_TEMP/minio-data" \
+            PC_S3_DOWN="docker stop minio" \
+            PC_S3_UP='docker start minio && end=$((SECONDS + 60)) && while [ "$SECONDS" -lt "$end" ]; do curl -sf -m 2 -o /dev/null http://127.0.0.1:9000/minio/health/live && exit 0; sleep 0.5; done; echo "MinIO did not answer 60 s after docker start" >&2; exit 1' \
+            SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
+            SKZ_S3_ENDPOINT=http://127.0.0.1:9000 \
+            SKZ_S3_BUCKET="skyzfs-pc-${{ github.run_id }}-${{ github.run_attempt }}" \
+            AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
+            bash tests/kernel/powercut-rig.sh "$PWD/pc-out" /mnt/skz-pc || rc=$?
+          case $rc in
+            0) ;;
+            1) echo "::error title=power cut::a verdict against the daemon: see the summary"; exit 1 ;;
+            64) echo "::error title=power cut::a missing tool or kernel feature (exit 64)"; exit 64 ;;
+            *) echo "::error title=power cut::the rig itself failed (exit $rc); this is not a verdict on the daemon"; exit 2 ;;
+          esac
+      - name: Summary
+        if: always()
+        run: |
+          sudo chmod -R a+rX pc-out 2>/dev/null || true
+          if [ -s pc-out/summary.md ]; then cat pc-out/summary.md >> "$GITHUB_STEP_SUMMARY"; else
+            echo "The rig did not get as far as a summary." >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: powercut-rig-${{ matrix.image }}
+          path: pc-out/
+          retention-days: 90

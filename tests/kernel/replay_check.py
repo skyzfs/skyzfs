@@ -83,10 +83,12 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 try:
@@ -1204,21 +1206,96 @@ def facts_text(facts):
 
 
 # ------------------------------------------------------------- running
+# How long run() waits for a child it has killed with SIGKILL. A child
+# asleep in the kernel does not die: a read of a damaged pool's file, or
+# I/O on a suspended pool or on a ublk device with no server.
+# subprocess.run waits for such a child for ever after its kill (run
+# 47041021840: node B on the power-cut rig's control, two hours to the
+# job's limit), so run() leaves it behind, as tests/lib/lim.sh does.
+KILL_WAIT_S = 10
+# Each child run() left behind: (the command, what it was doing). A rig that
+# finds this grown stops touching ZFS: the machine is no longer clean.
+LEFT_BEHIND = []
+
+
+def stuck(pid):
+    """What a child that a kill did not end is doing -> one line: its state, wchan, kernel stack."""
+    said = []
+    for name in ('stat', 'wchan', 'stack'):
+        try:
+            with open(f'/proc/{pid}/{name}', errors='replace') as f:
+                text = f.read()
+            if name == 'stat':
+                text = text.rsplit(') ', 1)[-1][:1] or '?'
+        except OSError as e:
+            text = f'unread ({e.strerror})'
+        said.append(f"{name} {' | '.join(text.split(chr(10))[:12]).strip() or '-'}")
+    return '; '.join(said)
+
+
+def group_left(pgid):
+    """The processes of process group PGID that are still there, zombies not counted -> [pid]."""
+    left = []
+    for d in os.listdir('/proc'):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f'/proc/{d}/stat', errors='replace') as f:
+                rest = f.read().rsplit(') ', 1)[-1].split()
+        except OSError:
+            continue
+        # After the command's name: state, ppid, pgrp.
+        if len(rest) > 2 and rest[2] == str(pgid) and rest[0] != 'Z':
+            left.append(int(d))
+    return left
+
+
 def run(cmd, timeout=300):
-    """Run a command -> (exit code, output, seconds). Never raises for a command that hangs or cannot start."""
+    """Run a command -> (exit code, output, seconds). Never raises for a command that hangs or cannot start,
+    and never waits for a child that SIGKILL does not end: after KILL_WAIT_S it is left behind, and the
+    result is 124 with what the child was doing (stuck()). The output goes to a file, not a pipe, so a
+    child that has ended is not waited for while something it started holds its output open.
+
+    The child leads a process group of its own (second look at #201, D13). At the limit the whole group
+    is killed, so a command a shell started is not left running when the shell is killed, and whatever
+    of the group is still there KILL_WAIT_S after the kill is left behind and recorded with the child.
+    A command that ends by itself is not touched: what it started in the background (a server a set-up
+    command starts) is the caller's."""
     t0 = time.monotonic()
-    try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace',
-                           timeout=timeout)
-        return p.returncode, p.stdout, time.monotonic() - t0
-    except subprocess.TimeoutExpired as e:
-        # What was captured before a timeout is bytes, whatever text= says.
-        out = e.stdout or ''
-        if isinstance(out, bytes):
-            out = out.decode(errors='replace')
-        return 124, out + f'\nTIMEOUT after {timeout}s', time.monotonic() - t0
-    except OSError as e:
-        return 127, f'{cmd[0]}: {e}', time.monotonic() - t0
+    with tempfile.TemporaryFile() as out_f:
+        try:
+            p = subprocess.Popen(cmd, stdout=out_f, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            return 127, f'{cmd[0]}: {e}', time.monotonic() - t0
+        note = ''
+        try:
+            rc = p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            rc = 124
+            note = f'\nTIMEOUT after {timeout}s'
+            end = time.monotonic() + KILL_WAIT_S
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                p.kill()
+            said = []
+            try:
+                p.wait(KILL_WAIT_S)
+            except subprocess.TimeoutExpired:
+                # Popen's own clean-up reaps it later, without waiting.
+                said.append(stuck(p.pid))
+            others = [x for x in group_left(p.pid) if x != p.pid]
+            while others and time.monotonic() < end:
+                time.sleep(0.2)
+                others = [x for x in group_left(p.pid) if x != p.pid]
+            said += [f'pid {x} of its group: {stuck(x)}' for x in others[:4]]
+            if said:
+                LEFT_BEHIND.append((' '.join(map(str, cmd))[:200], ' / '.join(said)))
+                note += f'; still there {KILL_WAIT_S}s after SIGKILL, left behind: {" / ".join(said)}'
+        out_f.seek(0)
+        # As text=True read it: undecodable bytes replaced, newlines made \n.
+        out = out_f.read().decode(errors='replace').replace('\r\n', '\n').replace('\r', '\n')
+    return rc, out + note, time.monotonic() - t0
 
 
 class Rig:
