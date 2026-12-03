@@ -59,7 +59,7 @@ pub(super) enum HoldRead {
 
 impl<D: Dir> InPlace<D> {
     /// Hold the first read that covers `byte` for `time`, telling
-    /// `told` when it begins: see the [module documentation](self).
+    /// `told` when it begins: see the module documentation of `inplace::hold`.
     pub fn hold_one_read(&mut self, byte: u64, time: Duration, told: Option<OnHold>) {
         self.hold = HoldRead::Armed { byte, time, told };
     }

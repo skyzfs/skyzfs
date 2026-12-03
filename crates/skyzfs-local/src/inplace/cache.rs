@@ -149,7 +149,7 @@ pub(crate) struct Cache<F> {
 }
 
 /// A change of a `cache` volume's base, which the uploader asks for
-/// around each head swap (M3.1c; [`super::present`]'s module docs).
+/// around each head swap (M3.1c; the module docs of `inplace::present`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseChange {
     /// The cut about to be committed onto the base, recorded before the
@@ -870,9 +870,8 @@ impl<D: Dir> InPlace<D> {
                 if result.is_ok() {
                     wanted = true;
                 } else {
-                    cache.header = HeaderJob::Ended(Err(io::Error::other(
-                        "the present map's sync failed",
-                    )));
+                    cache.header =
+                        HeaderJob::Ended(Err(io::Error::other("the present map's sync failed")));
                 }
             }
         }
