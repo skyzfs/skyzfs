@@ -63,8 +63,13 @@ fn a_program_reads_what_it_is_given() {
 #[test]
 fn a_program_past_its_limit_is_killed_and_not_waited_for() {
     let limit = Duration::from_millis(300);
+    // The lock first, so that the bound counts the call and not the
+    // wait for other tests (B2 of #204's next look).
+    let _runs = runs();
     let began = Instant::now();
-    let e = sh("sleep 30 & exec sleep 30", &[], limit).expect_err("past its limit");
+    let e = System
+        .run("sh", &["-c", "sleep 30 & exec sleep 30"], &[], limit)
+        .expect_err("past its limit");
     let took = began.elapsed();
     assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
     assert!(e.to_string().contains("killed"), "{e}");
@@ -169,7 +174,8 @@ fn the_step_s_commands_are_counted_apart() {
 /// [`STOP_GRACE`] has passed since the stop said yes. The child's pid
 /// shows it killed (B1 of #204's review). Mutants: the stop not asked,
 /// which waits for the child's 30 s; the child dropped and not killed;
-/// no grace, or a grace of a second or more.
+/// no grace, or a grace of more than about 1.3 s (one of a second
+/// passes, at about 1.2 s).
 #[test]
 fn a_step_given_up_by_its_stop_does_not_wait_for_its_child() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -197,8 +203,8 @@ fn a_step_given_up_by_its_stop_does_not_wait_for_its_child() {
         "asked again before {STOP_EVERY:?}, or no grace: {took:?}"
     );
     // A figure, and not one made of the constants, so that a grace
-    // grown past a second fails here: about 200 ms of asks and 250 ms of
-    // grace, with a second for a slow machine.
+    // grown past about 1.3 s fails here: about 200 ms of asks and 250 ms
+    // of grace, with a second for a slow machine.
     assert!(took < Duration::from_millis(1500), "waited {took:?}");
     let pid = std::fs::read_to_string(&pid).expect("the pid");
     let pid = pid.trim();
@@ -267,8 +273,12 @@ fn a_step_its_stop_does_not_give_up_gives_its_output() {
 #[test]
 fn an_output_held_open_past_the_end_is_waited_for_only_to_the_limit() {
     let limit = Duration::from_millis(300);
+    // The lock first, as above.
+    let _runs = runs();
     let began = Instant::now();
-    let e = sh("sleep 30 &", &[], limit).expect_err("its output stays open");
+    let e = System
+        .run("sh", &["-c", "sleep 30 &"], &[], limit)
+        .expect_err("its output stays open");
     let took = began.elapsed();
     assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
     assert!(e.to_string().contains("stayed open"), "{e}");

@@ -337,8 +337,8 @@ fn run_counted(
             Some(_) => {}
             None if Instant::now() >= ask => {
                 if stop() {
-                    // Never past the limit, so that a stop that said
-                    // yes still wins over the limit at its own tick.
+                    // Never past the limit: a yes that comes before the
+                    // limit's tick still gives the step up by then.
                     let at = Instant::now().checked_add(STOP_GRACE).unwrap_or(until);
                     give_up = Some(at.min(until));
                 } else {
