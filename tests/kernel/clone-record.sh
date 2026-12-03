@@ -95,9 +95,12 @@ for r in $RECS; do
     fi
 done
 
-# The usage of skyzfsd's clone command, or nothing where it has none.
+# The usage of skyzfsd's clone command, or nothing where it has none:
+# every clone block of the help, its usage and, in a test-hooks build,
+# its line in the list of test hooks that follows (#210), each up to the
+# next command or a blank line.
 clone_usage() {
-    timeout 30 "$SKYZFSD" help 2>&1 | awk '/^  skyzfsd clone / { on = 1 } on && /^$/ { exit } on { print }'
+    timeout 30 "$SKYZFSD" help 2>&1 | awk '/^  skyzfsd / { on = /^  skyzfsd clone / } /^$/ { on = 0 } on { print }'
 }
 # LABEL VOLUME DIR [OPTION...]: skyzfsd clone of CLONE_SNAP (ct unless
 # set) of cut-NAME as VOLUME into DIR; what it said and what DIR holds.
@@ -317,7 +320,7 @@ rec_clkill() {
     rm -rf "$WORK/k-again-1"
     clone_run again "clk-again-$NAME" "$WORK/k-again-2" --manifest-out "$CDIR/man-again.out"
     clone_facts again "clk-again-$NAME"
-    if grep -q -- '--kill-at' "$CDIR/clone-usage.txt"; then
+    if grep -qE -- '--kill-at( |$)' "$CDIR/clone-usage.txt"; then
         echo yes > "$CDIR/kill-hook.txt"
         [ "$(cat "$CDIR/clone-again.rc")" != 0 ] || clone_read "$WORK/k-again-2" again
         for s in $CLONE_STEPS; do

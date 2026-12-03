@@ -29,9 +29,14 @@ case $1 in
     help)
         echo "usage:"
         echo "  skyzfsd clone --dir DIR --endpoint URL --bucket B --volume NAME --from SOURCE --snapshot T"
-        [ "${FAKE_HOOK:-0}" = 0 ] || echo "                [--kill-at STEP]"
-        echo ""
         echo "  skyzfsd serve --dir DIR"
+        echo ""
+        # As skyzfsd lists them (cli.rs HOOKS_USAGE): serve's hooks
+        # name --kill-at-upload, which is not clone's --kill-at.
+        echo "test hooks of this build (feature test-hooks):"
+        [ "${FAKE_HOOK:-0}" = 0 ] || echo "  skyzfsd clone  ... [--kill-at pin|superblock|record]"
+        echo "  skyzfsd serve  ... [--hold-one-request SECONDS:read|write:OFFSET]"
+        echo "                 [--kill-at-upload put:N|swap:N]"
         ;;
     clone)
         shift
@@ -95,8 +100,14 @@ is "clone_run refused does not end the course" "$(cat "$T/out")" ""
 is "clone_usage: the clone block alone" \
     "$(in_course 'clone_usage' | tr '\n' '|')" \
     "  skyzfsd clone --dir DIR --endpoint URL --bucket B --volume NAME --from SOURCE --snapshot T|"
-is "clone_usage: --kill-at seen where the daemon has it" \
-    "$(FAKE_HOOK=1 in_course 'clone_usage' | grep -c -- '--kill-at')" 1
+is "clone_usage: --kill-at seen where the daemon has it, in the hooks' list" \
+    "$(FAKE_HOOK=1 in_course 'clone_usage' | grep -cE -- '--kill-at( |$)')" 1
+is "clone_usage: serve's --kill-at-upload is not taken" \
+    "$(in_course 'clone_usage' | grep -c -- 'kill-at')" 0
+is "clone_usage: the hooks' clone line, and no other command's" \
+    "$(FAKE_HOOK=1 in_course 'clone_usage' | tr '\n' '|')" \
+    "  skyzfsd clone --dir DIR --endpoint URL --bucket B --volume NAME --from SOURCE --snapshot T|  skyzfsd clone  ... [--kill-at pin|superblock|record]|"
+
 reset
 is "clone_begin: no clone command -> 1, and clone-cmd.txt no" \
     "$( { in_course 'SKYZFSD=false; clone_begin && echo began || echo none'; cat "$T/r/k/clone-cmd.txt"; } | tr '\n' ' ')" "none no "
