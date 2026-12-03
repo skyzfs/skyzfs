@@ -276,3 +276,41 @@ async fn a_base_that_cannot_be_advanced_after_the_swap_is_advanced_by_the_next_i
     );
     assert_ne!(next.head, landed.head);
 }
+
+/// A clone (M3.2, B4 of the M3 notes' amendments): its volume in object
+/// storage has one commit, made from its source's head, of no group and
+/// with no row, and the cache volume's base is that commit. Its first
+/// cut is not a mismatch for want of a row: it goes up as a delta of the
+/// present blocks onto that commit, head then reads the volume through
+/// the clone's base (the absent blocks the source's), and the base is
+/// advanced to the new commit. The source is not touched.
+#[tokio::test]
+async fn a_clones_first_cut_goes_up_as_a_delta_onto_its_first_commit() {
+    let mut fx = Fixture::clone(37).await;
+    let base = fx.base.expect("a base");
+    let (source, source_head) = fx.source.expect("a source");
+    assert_ne!(fx.vol, source);
+    let first = fx.uploaded().await;
+    assert_eq!(first.head, base, "the clone's first commit is the base");
+    assert_eq!((first.group, first.row, first.parent), (None, None, None));
+    let mut store = fx.start();
+    assert_eq!(store.cache_base(), Some(base));
+    fx.write(&mut store, 70, 0x70);
+    fx.write(&mut store, 71, 0x00);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    let steps = up.run().await.expect("the first upload");
+    assert!(
+        matches!(told(&steps).last(), Some(Step::Uploaded { number: 1, .. })),
+        "{steps:?}"
+    );
+    assert_eq!(up.figures().mismatches, 0, "{steps:?}");
+    let uploaded = fx.assert_uploaded(7, "the clone's first cut").await;
+    assert_eq!(uploaded.parent, Some(base), "a delta onto the first commit");
+    assert_eq!(up.local().cache_base(), Some(uploaded.head));
+    assert_eq!(up.local().cache_pending(), None);
+    assert_eq!(up.figures().bases_advanced, 1);
+    assert_eq!(up.figures().eviction, Some(true));
+    let source_now = fx.uploaded_of(source).await;
+    assert_eq!(source_now.head, source_head, "the source is not touched");
+}
