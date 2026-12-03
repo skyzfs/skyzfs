@@ -6,6 +6,7 @@ it, each line passed and failed. No kernel, no node B.
 Run: python3 tests/kernel/test_clone_check.py
 """
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -40,8 +41,10 @@ def log_text(commits):
     return ''.join(f'commit\t{c}\t{p or "none"}\t{"none" if g is None else g}\t3\n' for c, p, g in commits)
 
 
-def record(base, commit=H[0], length=len(MANIFEST), name=NAME):
-    return (f'skyzfs-clone 1\nsource cut-{name}\nsource-id {SRC_ID}\nsnapshot ct\ncommit {commit}\n'
+def record(base, commit=H[0], length=len(MANIFEST), name=NAME, vol='clone-clplain', vol_id=None):
+    """The file clone of VOL, whose id VOL_ID is VOL (as of_text gives a clone's) unless given."""
+    return (f'skyzfs-clone 1\nvolume {vol}\nvolume-id {vol if vol_id is None else vol_id}\n'
+            f'source cut-{name}\nsource-id {SRC_ID}\nsnapshot ct\ncommit {commit}\n'
             f'manifest-len {length}\nmanifest-hash {MAN_HASH}\nbase {base}\n')
 
 
@@ -76,7 +79,7 @@ class Dir:
         facts = facts or label
         self.run(label, vol, 0, out=f'cloned /w/{label}: ... ({placed}), a clone of the snapshot ct\n',
                  listing=['clone', 'remote', 'volume.img'])
-        self.put(f'record-{label}.txt', record(first, name=self.name))
+        self.put(f'record-{label}.txt', record(first, name=self.name, vol=vol))
         if man_out is not None:
             self.put(f'man-{label}.out', man_out)
         self.put(f'of-{facts}.txt', of_text(vol))
@@ -168,8 +171,24 @@ class Readers(unittest.TestCase):
         self.assertEqual(kc.read_record(record(H[1]))['base'], H[1])
         for bad in (record(H[1]).replace('skyzfs-clone 1', 'skyzfs-clone 2'), record(H[1]) + 'x\n',
                     record(H[1]).rstrip('\n'), record(H[1]).replace('snapshot ct', 'snap ct'),
-                    record(H[1]).replace('\nbase ', '\nbase\n')):
+                    record(H[1]).replace('\nbase ', '\nbase\n'),
+                    # The record from before #210 put it before the volume: no volume lines.
+                    re.sub(r'volume(-id)? [^\n]*\n', '', record(H[1])),
+                    record(H[1]).replace('volume-id', 'volume_id'),
+                    # Both lines, but after the source's.
+                    record(H[1]).replace('volume clone-clplain\nvolume-id clone-clplain\n', '')
+                    .replace('\nbase ', '\nvolume clone-clplain\nvolume-id clone-clplain\nbase ')):
             self.assertIsNone(kc.read_record(bad), bad)
+
+    def test_steps_in_clones_order(self):
+        # #210 (54fbdee): the record before the volume, so that a clone cut
+        # off at either is finished by the same command; and the shell's list
+        # is the same.
+        self.assertEqual(kc.STEPS, ('pin', 'superblock', 'clone-base', 'commit', 'head', 'manifest', 'record',
+                                    'volume'))
+        with open(os.path.join(os.path.dirname(os.path.abspath(kc.__file__)), 'clone-record.sh')) as fh:
+            line = [ln for ln in fh if ln.startswith('CLONE_STEPS=')]
+        self.assertEqual(line, [f'CLONE_STEPS="{" ".join(kc.STEPS)}"\n'])
 
     def test_run(self):
         d = Dir('clplain')
@@ -222,6 +241,8 @@ class Plain(unittest.TestCase):
                          ('pins-plain.txt', 'pin\tnone\n'),
                          ('record-plain.txt', record(H[2])),
                          ('record-plain.txt', record(H[1], length=3)),
+                         ('record-plain.txt', record(H[1], vol='clone-other', vol_id='clone-clplain')),
+                         ('record-plain.txt', record(H[1], vol_id='01J00000000000000000000OTH')),
                          ('record-plain.txt', 'skyzfs-clone 2\n'),
                          ('man-plain.out', MANIFEST + b'x')):
             d = plain()

@@ -162,7 +162,7 @@ is "clkill: each step killed, then the same command again, then its facts" \
     "$(body_of rec_clkill | sed -n '/for s in \$CLONE_STEPS/,/done/p' | grep -oE '(clone_run "\$s(-kill)?"|clone_facts "\$s"|--kill-at "\$s")' | tr '\n' ' ')" \
     'clone_run "$s-kill" --kill-at "$s" clone_run "$s" clone_facts "$s" '
 is "the steps of --kill-at, in clone's order" "$( (RECS=""; UPLOAD=1; . "$SCRIPT"; echo "$CLONE_STEPS") )" \
-    "pin superblock clone-base commit head manifest volume record"
+    "pin superblock clone-base commit head manifest record volume"
 is "clrefuse: each spoiled manifest put before its clone, the good one put back before manback" \
     "$(order_of rec_clrefuse '^    (nodeb put-manifest|clone_run (manlen|manhash|manback))')" \
     "nodeb clone_run nodeb clone_run nodeb clone_run "

@@ -85,7 +85,7 @@ sys.path.insert(0, HERE)
 import cache_check as cc  # noqa: E402 -- the readers and the report are the cache check's
 
 COURSES = ('clplain', 'clkill', 'clrefuse')
-STEPS = ('pin', 'superblock', 'clone-base', 'commit', 'head', 'manifest', 'volume', 'record')
+STEPS = ('pin', 'superblock', 'clone-base', 'commit', 'head', 'manifest', 'record', 'volume')
 # The line the hook writes to stderr before its SIGKILL (#210, clone/kill.rs).
 HOOK_SAID = 'skyzfsd: test hook --kill-at: killed at '
 REFUSED = ('other', 'self', 'nosnap', 'othersnap', 'manlen', 'manhash')
@@ -156,11 +156,13 @@ def read_snaprow(text):
     return out
 
 
-RECORD_KEYS = ('source', 'source-id', 'snapshot', 'commit', 'manifest-len', 'manifest-hash', 'base')
+RECORD_KEYS = ('volume', 'volume-id', 'source', 'source-id', 'snapshot', 'commit', 'manifest-len', 'manifest-hash', 'base')
 
 
 def read_record(text):
-    """The file `clone` -> {key: value}; None where it is not exactly the version 1 lines."""
+    """The file `clone` -> {key: value}; None where it is not exactly the version 1 lines: its first
+    line, then the clone's name and id, the source's, the snapshot, its commit, the manifest's length
+    and hash, and the clone's first commit (ten lines since #210 wrote the record before the volume)."""
     lines = text.split('\n')
     if lines[-1] != '' or lines[0] != 'skyzfs-clone 1' or len(lines) != len(RECORD_KEYS) + 2:
         return None
@@ -202,7 +204,8 @@ def judge_shape(label, f, g):
     if holder not in g['pins']:
         wrong.append(f'snap/{T} is not pinned by {holder} (pins {sorted(g["pins"])})')
     rec = g['record']
-    want = {'source': f'cut-{f["name"]}', 'source-id': f['source_id'], 'snapshot': T, 'commit': f['commit'],
+    want = {'volume': g['vol'], 'volume-id': of['volume'],
+            'source': f'cut-{f["name"]}', 'source-id': f['source_id'], 'snapshot': T, 'commit': f['commit'],
             'manifest-len': str(f['len']), 'manifest-hash': f['hash'], 'base': log[0]['commit'] if log else None}
     if rec is None:
         wrong.append('the file clone is not there or not of version 1')
@@ -385,7 +388,9 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             rep.put(f'rerun_{step}', 'ok', 'the same command again ended 0')
             placed = 'made' if '(made)' in run['out'] else 'found' if '(found as a clone left it)' in run['out'] \
                 else 'neither'
-            rep.put(f'said_{step}', 'INFO', placed)
+            # #210: a re-run that finds the volume a cut-off clone left on this node says so.
+            here = ', its volume on this node found as the same command left it' in run['out']
+            rep.put(f'said_{step}', 'INFO', placed + (', the volume on this node found' if here else ''))
             rep.put(*judge_shape(step, f, clone_of(cdir, step, step, f'clk-{step}-{name}')))
             got, err = read_of_sums(cdir, step)
             rep.put(*judge_reads(f'reads_{step}', got, err, f['ct_sums']))

@@ -81,7 +81,7 @@ CLONE_T=ct
 CLONE_T2=ct2
 CLONE_T0=ct0
 # The points of `clone --kill-at`, in the order clone reaches them.
-CLONE_STEPS="pin superblock clone-base commit head manifest volume record"
+CLONE_STEPS="pin superblock clone-base commit head manifest record volume"
 # How long a start with the store down has to come ready.
 CLONE_WAIT_S=${CLONE_WAIT_S:-60}
 # The line a start says when it could not read some of the labels' rings
