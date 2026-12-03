@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1456
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1472
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,7 +18,17 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-second version (M3.1b). It adds, after the
+//! This is the file's twenty-third version (M3.1c). It adds, after the
+//! twenty-second's fields, the times a `cache` volume's base was
+//! advanced (`upload_bases_advanced`) and whether its eviction may go on
+//! (`upload_eviction`), and a state of the uploader and a word of its
+//! check: a `cache` volume's head does not descend from its base
+//! (`no_descent`). Nothing is dropped or moved. The twenty-second
+//! (`SKYZST22`, 1456 bytes) is still read, without the two fields, and
+//! `status` prints neither line for it. A reader of an earlier version
+//! refuses this file by its magic, so it never meets the new words.
+//!
+//! The twenty-second version (M3.1b) added, after the
 //! twenty-first's fields, the requests a stop left unanswered when its
 //! limit had passed (`stop_forced`, `stop_left`). Nothing is dropped or
 //! moved. The twenty-first (`SKYZST21`, 1448 bytes) is still read,
@@ -196,6 +206,8 @@
 //! | 1416 | 24 | the retires answered since this daemon started serving (M2.7b-2): `snap/<t>` retired (`publish_retired`), none there (`publish_retire_gone`), and naming another commit than the one asked, which is left (`publish_retire_other`). A retire that failed on object storage is in none: it counts as a step's error (`upload_errors`) |
 //! | 1440 | 8 | `control_hung_up`: the channel's requests dropped since this daemon started serving, not handled and not answered, because their client had closed its connection by the time the request was read whole (a client that gave up while its request waited in the socket's queue). They are not in `control_answered`; each also makes a line on the daemon's standard error |
 //! | 1448 | 8 | `stop_left`: the requests a stop left unanswered because its limit (`serve --stop-limit-s`) had passed while the store still held them (M3.1b): the daemon ended as after a kill, and the kernel issues them again to the next server. 0 unless the stop was forced; `status` prints `stop_forced` 1 where it is not 0, and 0 where it is |
+//! | 1456 | 8 | `upload_bases_advanced`: the times a `cache` volume's base was advanced to a commit since this daemon started serving (M3.1c): after each of the uploader's commits, and at a check that found head to be the commit of the cut recorded as pending. 0 for a `complete` volume |
+//! | 1464 | 8 | `upload_eviction`: whether a `cache` volume's eviction may go on, as the uploader's last check told the store (M3.1c): 0 not told (a `complete` volume, or no check yet), 1 allowed (head descends from the base), 2 stopped (it does not). Any other value is read as "not said" |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -247,10 +259,15 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST22";
+const MAGIC: &[u8; 8] = b"SKYZST23";
 /// The version this crate writes.
-pub const VERSION: u32 = 22;
-const LEN: usize = 1456;
+pub const VERSION: u32 = 23;
+const LEN: usize = 1472;
+
+/// The twenty-second version, still read: up to the stop's requests
+/// left, at the same places.
+const TWENTY_SECOND_MAGIC: &[u8; 8] = b"SKYZST22";
+const TWENTY_SECOND_LEN: usize = 1456;
 
 /// The twenty-first version, still read: up to the stop's requests
 /// left, at the same places.
@@ -535,6 +552,9 @@ coded! {
         /// Waiting after a whole cut went before its commit (M2.4f): no
         /// whole cut can be uploaded now.
         WholeLost = 10, "whole_lost";
+        /// A `cache` volume's head does not descend from its base
+        /// (M3.1c): nothing is uploaded nor evicted by this instance.
+        NoDescent = 11, "no_descent";
     }
 }
 
@@ -573,6 +593,23 @@ coded! {
         /// A cut of part of the volume, and a row of version 1 that names
         /// its base with head's group: the row names no commit (F1).
         RowV1 = 6, "row_v1";
+        /// A `cache` volume's head does not descend from its base
+        /// (M3.1c).
+        NoDescent = 7, "no_descent";
+    }
+}
+
+coded! {
+    /// Whether a `cache` volume's eviction may go on, as the uploader's
+    /// last check told the store (M3.1c).
+    EvictionShown {
+        /// Not told: a `complete` volume, or no check yet.
+        #[default]
+        NotTold = 0, "not_told";
+        /// Allowed: head descends from the base.
+        Allowed = 1, "allowed";
+        /// Stopped: it does not.
+        Stopped = 2, "stopped";
     }
 }
 
@@ -628,6 +665,12 @@ pub struct UploadFigures {
     /// whole volume (M2.4f). `None` in a file of a version before the
     /// nineteenth.
     pub lost_whole: Option<u64>,
+    /// The times a `cache` volume's base was advanced (M3.1c). `None` in
+    /// a file of a version before the twenty-third.
+    pub bases_advanced: Option<u64>,
+    /// Whether a `cache` volume's eviction may go on (M3.1c). `None` in
+    /// a file of a version before the twenty-third.
+    pub eviction: Option<EvictionShown>,
 }
 
 impl UploadFigures {
@@ -665,6 +708,8 @@ impl UploadFigures {
             zero_blocks: None,
             not_offered: None,
             lost_whole: None,
+            bases_advanced: None,
+            eviction: None,
         }
     }
 }
@@ -818,6 +863,10 @@ impl UploadShown {
                  instance"
                     .to_string()
             }
+            UploadStateShown::NoDescent => format!(
+                "no descent: {}; an operator's way out is M3.8's",
+                self.why.said()
+            ),
             UploadStateShown::WholeLost => format!(
                 "{}: no whole cut can be uploaded now, next whole cut after a wait of {} s",
                 self.why.said(),
@@ -1261,6 +1310,15 @@ fn encode(status: &Status) -> [u8; LEN] {
     }
     bytes[1440..1448].copy_from_slice(&channel.hung_up.unwrap_or(0).to_le_bytes());
     bytes[1448..1456].copy_from_slice(&c.stop_left.to_le_bytes());
+    bytes[1456..1464].copy_from_slice(&upload.figures.bases_advanced.unwrap_or(0).to_le_bytes());
+    bytes[1464..1472].copy_from_slice(
+        &upload
+            .figures
+            .eviction
+            .unwrap_or_default()
+            .code()
+            .to_le_bytes(),
+    );
     bytes
 }
 
@@ -1295,6 +1353,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        23
+    } else if is(TWENTY_SECOND_LEN, TWENTY_SECOND_MAGIC) {
         22
     } else if is(TWENTY_FIRST_LEN, TWENTY_FIRST_MAGIC) {
         21
@@ -1417,6 +1477,8 @@ fn decode(bytes: &[u8]) -> Option<Status> {
                 zero_blocks: (version >= 17).then(|| field(1024)),
                 not_offered: (version >= 18).then(|| field(1032)),
                 lost_whole: (version >= 19).then(|| field(1408)),
+                bases_advanced: (version >= 23).then(|| field(1456)),
+                eviction: (version >= 23).then(|| EvictionShown::of(field(1464))),
                 ..UploadFigures::of(std::array::from_fn(|i| field(472 + 8 * i)))
             },
             checked: CheckedShown::of(field(568)),
@@ -2223,6 +2285,13 @@ pub fn report(
             // From a file of the nineteenth version on (M2.4f).
             if let Some(lost_whole) = f.lost_whole {
                 lines.push(("upload_cuts_lost_whole", lost_whole.to_string()));
+            }
+            // From a file of the twenty-third version on (M3.1c).
+            if let Some(advanced) = f.bases_advanced {
+                lines.push(("upload_bases_advanced", advanced.to_string()));
+            }
+            if let Some(eviction) = f.eviction {
+                lines.push(("upload_eviction", eviction.said().to_string()));
             }
             if let Some(p) = upload.publish {
                 for (key, value) in [

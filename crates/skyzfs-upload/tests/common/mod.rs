@@ -31,12 +31,13 @@ use skynbd_store::{
 };
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_blk::{Base, BlockTarget, Buf, Op, Request, RequestId};
+use skyzfs_local::fetch::{BaseContent, FakeFetch};
 use skyzfs_local::inplace::{
-    create, lock, records_for, words_for, CommittedCut, CutRegion, CutSlice, HoldCuts, InPlace,
-    Lost, MemRegion, OpenOptions, Opened, VolumeConfig,
+    create, create_cache, lock, records_for, words_for, BaseChange, CommittedCut, CutRegion,
+    CutSlice, HoldCuts, InPlace, Lost, MemRegion, OpenOptions, Opened, VolumeConfig,
 };
 use skyzfs_local::io::Dir;
-use skyzfs_local::sim::SimDisk;
+use skyzfs_local::sim::{LoseAll, SimDisk};
 use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
 use skyzfs_upload::{
     row, Doing, Driver, EngineRemote, Local, Named, Released, Uploadable, ROW_KEY,
@@ -95,6 +96,9 @@ pub struct Fixture {
     /// Object storage, as the uploader reaches it.
     pub store: Store,
     pub vol: VolumeId,
+    /// A `cache` volume's base ([`Fixture::cache`]); `None` for a
+    /// `complete` volume.
+    pub base: Option<CommitHash>,
 }
 
 impl Fixture {
@@ -102,17 +106,26 @@ impl Fixture {
     /// file's holes are, and its volume in object storage with no commit
     /// but the empty one.
     pub async fn new(seed: u64) -> Self {
-        Self::on(seed, false).await
+        Self::on(seed, false, false).await
+    }
+
+    /// A `cache` volume (M3.1c) made from a commit in object storage
+    /// that writes every block, block `b` full of [`old_byte`]`(b)`, and
+    /// is head, with no group and no row: the volume's base. Nothing of
+    /// it is present; its absent blocks are fetched from a base in
+    /// memory with that content.
+    pub async fn cache(seed: u64) -> Self {
+        Self::on(seed, false, true).await
     }
 
     /// [`Fixture::new`], on a disk that says where a file's holes are: the
     /// image, made sparse, is all holes when its first state begins
     /// (M2.4e).
     pub async fn sparse(seed: u64) -> Self {
-        Self::on(seed, true).await
+        Self::on(seed, true, false).await
     }
 
-    async fn on(seed: u64, holes: bool) -> Self {
+    async fn on(seed: u64, holes: bool, cache: bool) -> Self {
         let disk = SimDisk::new(seed);
         disk.set_seek_data(holes);
         disk.set_write_unit(BLOCK);
@@ -124,7 +137,6 @@ impl Fixture {
             base: Base::Empty,
             write_unit: 4096,
         };
-        create(&disk, &config).expect("the volume");
         let region = MemRegion::new(words_for(BLOCKS, records_for(BOUND)));
         let store = FaultStore::new(Recording::default());
         let vol = VolumeId(ulid::Ulid::from(seed as u128 + 1));
@@ -132,7 +144,7 @@ impl Fixture {
         Engine::create_volume(store.clone(), refs, vol, SIZE, cfg())
             .await
             .expect("the volume in object storage");
-        Self {
+        let mut fx = Self {
             disk,
             region,
             now: vec![0; SIZE as usize],
@@ -140,13 +152,34 @@ impl Fixture {
             next_id: 1,
             store,
             vol,
+            base: None,
+        };
+        if cache {
+            fx.move_head_everywhere().await;
+            let base = fx.uploaded().await.head;
+            create_cache(&fx.disk, &config, base).expect("the cache volume");
+            fx.now = (0..BLOCKS)
+                .flat_map(|block| vec![old_byte(block); BLOCK as usize])
+                .collect();
+            fx.base = Some(base);
+        } else {
+            create(&fx.disk, &config).expect("the volume");
         }
+        fx
     }
 
     /// Start the store, taking the device over: a start after the
     /// daemon before it died takes up its cut state.
     pub fn start(&self) -> InPlace<SimDisk> {
+        self.start_acknowledging(false)
+    }
+
+    /// [`Fixture::start`], where `acknowledge` is the operator's word
+    /// that a failed volume is to be served again
+    /// (`OpenOptions::acknowledge_failure`).
+    pub fn start_acknowledging(&self, acknowledge: bool) -> InPlace<SimDisk> {
         let options = OpenOptions {
+            acknowledge_failure: acknowledge,
             hold_cuts: Some(HoldCuts {
                 region: CutRegion::Memory(self.region.clone()),
                 boot: BOOT,
@@ -165,6 +198,10 @@ impl Fixture {
         )
         .map_err(|(e, _)| e)
         .expect("opens");
+        if self.base.is_some() {
+            let base: BaseContent = Arc::new(|block, into: &mut [u8]| into.fill(old_byte(block)));
+            opened.serve_cache(Box::new(FakeFetch::new(base).0), BOOT);
+        }
         opened.device_taken_over();
         opened.start(None).expect("the in-place store")
     }
@@ -186,6 +223,18 @@ impl Fixture {
         drop(driver);
         self.disk.kill();
         self.region.revive();
+    }
+
+    /// The host lost power: the daemon is gone, every write not yet
+    /// synced is lost ([`LoseAll`]), and the cut state's region on its
+    /// memory file system is lost, so that the next start begins a state
+    /// with a new state id. Only what was made durable is left of the
+    /// volume's directory (B1 of #207's review: a death with
+    /// [`Fixture::died`] loses nothing written, and shows no sync).
+    pub fn power_cut(&mut self, driver: Up) {
+        drop(driver);
+        self.disk.power_cut(LoseAll);
+        self.region = MemRegion::new(words_for(BLOCKS, records_for(BOUND)));
     }
 
     fn run(&mut self, store: &mut InPlace<SimDisk>, op: Op) {
@@ -499,6 +548,14 @@ impl Local for Racing {
 
     async fn abandon_all(&mut self) -> Vec<u64> {
         self.store.abandon_all().await
+    }
+
+    async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        Local::change_base(&mut self.store, change).await
+    }
+
+    async fn allow_eviction(&mut self, allowed: bool) {
+        Local::allow_eviction(&mut self.store, allowed).await
     }
 }
 

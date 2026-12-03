@@ -943,6 +943,17 @@ pub struct CutState<R: Region> {
     /// The cuts replaced since this instance was opened
     /// ([`Figures::replaced`]).
     replaced: u64,
+    /// A `cache` volume's state (M3.1c): a cut that counts the whole
+    /// volume as changed holds the blocks of its map and no others. The
+    /// blocks outside it are absent, so they hold the base's content and
+    /// are left out of the cut ([`Read::Unchanged`]); its map holds every
+    /// block that was present when the whole was marked
+    /// ([`CutState::begin_present`], [`CutState::abandon_all_present`]).
+    /// Its upload is a delta of those blocks onto the present map's base,
+    /// the counterpart of a whole cut. Not in the region: the store sets
+    /// it on every state of a `cache` volume, begun or taken up, since a
+    /// volume is `cache` or not for good.
+    present_only: bool,
 }
 
 impl<R: Region> std::fmt::Debug for CutState<R> {
@@ -1038,6 +1049,49 @@ impl<R: Region> CutState<R> {
     /// it needs no new way for a start to fail, and the region lies on
     /// tmpfs, so that the next boot makes it anew).
     pub(crate) fn begin_with(
+        region: R,
+        size: u64,
+        bound: u64,
+        owner: Owner,
+        mutants: Mutants,
+        changed: Option<&[(u64, u64)]>,
+        holes: Option<&[(u64, u64)]>,
+    ) -> Self {
+        Self::begin_marked(region, size, bound, owner, mutants, changed, holes, false)
+    }
+
+    /// Begin a `cache` volume's state with nothing known of the base
+    /// (M3.1c, the delta rule): the whole volume counts as changed in
+    /// the first epoch, as [`CutState::begin_with`] counts it with no
+    /// `changed`, but the state holds only the blocks of `present`, each
+    /// a `(first, count)`, the blocks present in the image. The others
+    /// are absent and hold the base's content, so the first cut is a
+    /// delta of every present block onto the present map's base. The
+    /// blocks are put in the open map before the state is marked as one.
+    pub(crate) fn begin_present(
+        region: R,
+        size: u64,
+        bound: u64,
+        owner: Owner,
+        mutants: Mutants,
+        present: &[(u64, u64)],
+    ) -> Self {
+        let mut state = Self::begin_marked(
+            region,
+            size,
+            bound,
+            owner,
+            mutants,
+            Some(present),
+            None,
+            true,
+        );
+        state.hold_present_only(true);
+        state
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_marked(
         mut region: R,
         size: u64,
         bound: u64,
@@ -1045,6 +1099,7 @@ impl<R: Region> CutState<R> {
         mutants: Mutants,
         changed: Option<&[(u64, u64)]>,
         holes: Option<&[(u64, u64)]>,
+        whole: bool,
     ) -> Self {
         let blocks = size / BLOCK_SIZE;
         let capacity = records_for(bound);
@@ -1072,15 +1127,15 @@ impl<R: Region> CutState<R> {
             region.store(at::STATE_ID + i, word);
         }
         region.store(at::OPEN_ALSO, NO_MAP);
-        match changed {
-            None => region.store(at::WHOLE, 1),
-            Some(changed) => {
-                // The open map is map 0: the count's word is 0.
-                let maps = Maps::new(at::HEADER, blocks, mutants);
-                for &(first, count) in changed {
-                    maps.insert_range(&mut region, 0, first, count);
-                }
+        if let Some(changed) = changed {
+            // The open map is map 0: the count's word is 0.
+            let maps = Maps::new(at::HEADER, blocks, mutants);
+            for &(first, count) in changed {
+                maps.insert_range(&mut region, 0, first, count);
             }
+        }
+        if changed.is_none() || whole {
+            region.store(at::WHOLE, 1);
         }
         if let (None, Some(holes), true) = (changed, holes, version >= 3) {
             let base = holes_base(blocks, capacity);
@@ -1255,7 +1310,15 @@ impl<R: Region> CutState<R> {
             free_records: (0..capacity).rev().collect(),
             volatile: BTreeMap::new(),
             replaced: 0,
+            present_only: false,
         }
+    }
+
+    /// Mark this state as a `cache` volume's, or not
+    /// ([`CutState::present_only`] field): the store calls it on a state
+    /// it takes up.
+    pub(crate) fn hold_present_only(&mut self, present_only: bool) {
+        self.present_only = present_only;
     }
 
     // ---- words ----
@@ -1315,6 +1378,14 @@ impl<R: Region> CutState<R> {
     fn is_whole(&self, cut: &HeldCut) -> bool {
         let whole = self.whole();
         whole > cut.lo && whole <= cut.number
+    }
+
+    /// Whether `cut` holds every block of the volume, and not only those
+    /// of its map: it counts the whole volume, and the state is not a
+    /// `cache` volume's, whose such cut holds the present blocks its map
+    /// was given (M3.1c).
+    fn counts_every_block(&self, cut: &HeldCut) -> bool {
+        !self.present_only && self.is_whole(cut)
     }
 
     fn open(&self) -> Parts {
@@ -1560,7 +1631,7 @@ impl<R: Region> CutState<R> {
     /// outside its map from the image it is uploaded onto, or from the
     /// image, and never so.
     fn hole_of(&self, cut: &HeldCut, block: u64) -> bool {
-        cut.lo == 0 && self.is_whole(cut) && self.in_hole(block)
+        cut.lo == 0 && self.counts_every_block(cut) && self.in_hole(block)
     }
 
     /// Whether `held` reads `block`'s content: its map holds the block,
@@ -1568,7 +1639,7 @@ impl<R: Region> CutState<R> {
     /// block is no hole it reads as zeros.
     fn reads_content(&self, held: &Held, block: u64) -> bool {
         self.in_parts(held.parts, block)
-            || (self.is_whole(&held.cut) && !self.hole_of(&held.cut, block))
+            || (self.counts_every_block(&held.cut) && !self.hole_of(&held.cut, block))
     }
 
     /// Drop the hole set once no cut can read by it: no held cut has
@@ -1909,6 +1980,22 @@ impl<R: Region> CutState<R> {
     /// After a death the uploader checks again before any upload and
     /// does this again; with no cut held it only marks the open epoch.
     pub fn abandon_all(&mut self) -> Vec<u64> {
+        self.abandon_all_with(&[])
+    }
+
+    /// [`CutState::abandon_all`] for a `cache` volume's state (M3.1c):
+    /// before the open epoch is marked, the blocks of `present`, each a
+    /// `(first, count)`, the blocks present in the image, are put in the
+    /// open map, so that the next cut, which counts the whole volume,
+    /// holds every present block and no absent one: a delta of them onto
+    /// the present map's base. A death between the two stores leaves
+    /// blocks in the open map and no mark, a superset of the changes;
+    /// the uploader checks again and does this again.
+    pub fn abandon_all_present(&mut self, present: &[(u64, u64)]) -> Vec<u64> {
+        self.abandon_all_with(present)
+    }
+
+    fn abandon_all_with(&mut self, present: &[(u64, u64)]) -> Vec<u64> {
         let mut abandoned = Vec::new();
         for _ in 0..HELD {
             match self.abandon() {
@@ -1917,6 +2004,10 @@ impl<R: Region> CutState<R> {
             }
         }
         if self.held().is_empty() {
+            let open = self.open().first;
+            for &(first, count) in present {
+                self.maps.insert_range(&mut self.region, open, first, count);
+            }
             self.store(at::WHOLE, self.epoch());
         }
         abandoned
@@ -2438,7 +2529,7 @@ impl<R: Region> CutState<R> {
         let at = holds.iter().position(|h| h.cut.number == number)?;
         let cut = holds[at];
         if !self.in_parts(cut.parts, block) {
-            if !self.is_whole(&cut.cut) {
+            if !self.counts_every_block(&cut.cut) {
                 return Some(Read::Unchanged);
             }
             if self.hole_of(&cut.cut, block) {
@@ -2481,7 +2572,7 @@ impl<R: Region> CutState<R> {
         limit: usize,
     ) -> Option<(Vec<u64>, Option<u64>)> {
         let cut = self.hold(number)?;
-        if self.is_whole(&cut.cut) {
+        if self.counts_every_block(&cut.cut) {
             let from = from.min(self.blocks);
             let end = from.saturating_add(limit.max(1) as u64).min(self.blocks);
             return Some(((from..end).collect(), (end < self.blocks).then_some(end)));
@@ -2540,7 +2631,7 @@ impl<R: Region> CutState<R> {
     /// Whether `held` reads holes as zeros: a block of a hole chunk may
     /// be one it reads so.
     fn hole_reader(&self, held: &Held) -> bool {
-        held.cut.lo == 0 && self.is_whole(&held.cut) && self.holes() == Holes::Held
+        held.cut.lo == 0 && self.counts_every_block(&held.cut) && self.holes() == Holes::Held
     }
 
     /// The blocks in held cut `number`'s map, in order.
@@ -2548,7 +2639,7 @@ impl<R: Region> CutState<R> {
         let Some(cut) = self.hold(number) else {
             return Vec::new();
         };
-        if self.is_whole(&cut.cut) {
+        if self.counts_every_block(&cut.cut) {
             return (0..self.blocks).collect();
         }
         let maps: Vec<usize> = std::iter::once(cut.parts.first)

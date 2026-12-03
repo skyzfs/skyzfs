@@ -1461,6 +1461,47 @@ async fn a_cut_kept_at_its_release_stops_the_uploader_which_rests() {
     assert_eq!(up.shown().figures.kept, 1);
 }
 
+/// A `cache` volume whose head another writer moved, so that head does
+/// not descend from the base (M3.1c), stops the uploader for the rest
+/// of the instance: it shows why, rests, and its driver is not stepped
+/// again; nothing is committed, and eviction was told to stop.
+#[tokio::test(start_paused = true)]
+async fn a_cache_volume_whose_head_does_not_descend_stops_the_uploader_which_rests() {
+    let mut fx = Fixture::cache(69).await;
+    let store = one_cut(&mut fx);
+    fx.move_head().await;
+    let moved = fx.uploaded().await.head;
+    let clock = Clock::new();
+    let way = Leasing::apart(&fx);
+    let mut up = Uploader::with_slices(store, way.keeper(&fx), fenced(&fx, &clock), 16);
+    for _ in 0..100 {
+        let wait = up.turn().await;
+        if matches!(up.shown().state, State::NoDescent(_)) {
+            assert_eq!(wait, AT_REST);
+            break;
+        }
+        tokio::time::advance(wait).await;
+    }
+    let State::NoDescent(why) = up.shown().state else {
+        panic!("{:?}", up.shown().state);
+    };
+    assert!(why.contains("does not descend"), "{why}");
+    let hex = |hash: &[u8; 32]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert!(why.contains(&hex(&moved)), "head is named: {why}");
+    let base = fx.base.expect("a base");
+    assert!(why.contains(&hex(&base)), "the base is named: {why}");
+    for _ in 0..3 {
+        tokio::time::advance(AT_REST).await;
+        assert_eq!(up.turn().await, AT_REST);
+        assert!(
+            matches!(up.shown().state, State::NoDescent(_)),
+            "not stepped again"
+        );
+    }
+    assert_eq!(up.shown().figures.eviction, Some(false));
+    assert_eq!(fx.uploaded().await.head, moved, "nothing committed");
+}
+
 /// Commits pass.
 const PASS: u8 = 0;
 /// Commits are refused with a conflict, and nothing lands.

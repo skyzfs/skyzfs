@@ -12,8 +12,9 @@
 
 use std::io;
 
+use skynbd_types::CommitHash;
 use skyzfs_blk::Buf;
-use skyzfs_local::inplace::{CommittedCut, Cut, CutPhase, CutSlice, InPlace};
+use skyzfs_local::inplace::{BaseChange, CommittedCut, Cut, CutPhase, CutSlice, InPlace};
 use skyzfs_local::io::Dir;
 
 /// The cut being uploaded, as the store holds it, with what the check
@@ -35,11 +36,28 @@ pub struct Uploadable {
     /// were made against, the uploader's assumed base. `None` where the
     /// map names none.
     pub base: Option<CommittedCut>,
+    /// A `cache` volume's base and pending cut, as its present map
+    /// records them (M3.1c); `None` for a `complete` volume. A cut of a
+    /// `cache` volume holds only present blocks, and goes onto head only
+    /// where head descends from this base exactly (`check::descent`).
+    pub cache: Option<CacheBase>,
     /// The store's rewind mark when the cut was offered
     /// (`skyzfs_local::inplace::Cuts::rewound`, work package M2.6a): what
     /// ends the publishes asked after a lower count, before this cut can
     /// be given to one (`crate::publish`).
     pub rewound: u64,
+}
+
+/// A `cache` volume's base, as its present map records it (M3.1c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBase {
+    /// The commit the volume's absent blocks are read from.
+    pub base: CommitHash,
+    /// The cut recorded, synced, as about to be committed onto `base`
+    /// (its identity, not a commit: the row binds the two),
+    /// before its head swap; `None` where none is (none was recorded
+    /// since the base last advanced).
+    pub pending: Option<CommittedCut>,
 }
 
 impl Uploadable {
@@ -131,6 +149,26 @@ pub trait Local {
     /// A mismatch: abandon every held cut, so that the next holds the
     /// whole volume (`InPlace::abandon_all_cuts`). The cuts abandoned.
     async fn abandon_all(&mut self) -> Vec<u64>;
+
+    /// A `cache` volume's present map records `change` and syncs its
+    /// header (M3.1c): the pending cut before its head swap, or the base
+    /// advanced to the commit after it. `Ok` once the header is durable;
+    /// an error where the volume is not `cache`, a change is under way,
+    /// or the write or the sync failed, which fails the volume. The
+    /// driver asks only for a cut that carries a [`CacheBase`]; by
+    /// default it is refused.
+    async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        let _ = change;
+        Err(not_cache())
+    }
+
+    /// Whether a `cache` volume's eviction may go on (M3.1c): true once
+    /// a check found head descending from the base, false when one did
+    /// not. M3.8's eviction reads it; nothing else does yet. By default
+    /// nothing: a volume that is not `cache` evicts nothing.
+    async fn allow_eviction(&mut self, allowed: bool) {
+        let _ = allowed;
+    }
 }
 
 /// [`Local`] answered where the store lives: the store's side of each
@@ -172,6 +210,43 @@ pub trait Store {
     /// (`InPlace::read_volume`). A range past the volume's end, or a
     /// buffer of no block, is refused with `InvalidInput`.
     fn read_volume(&mut self, first: u64, buf: &mut Buf) -> io::Result<bool>;
+    /// The read of `count` blocks from block `first` that
+    /// [`Store::read_volume`] was asked is no longer wanted: its asker
+    /// stopped waiting, and the desk dropped it (M3.1c). A store that
+    /// keeps something for a read asked again (a `cache` volume's
+    /// awaited ranges, `InPlace::forget_volume_read`) lets it go; by
+    /// default nothing is kept, and nothing is forgotten.
+    fn forget_read(&mut self, first: u64, count: u64) {
+        let _ = (first, count);
+    }
+    /// [`Local::change_base`], its first half: record `change` and begin
+    /// the header's sync. An error is the change's outcome, and nothing
+    /// waits. A store of a volume that is not `cache` is never asked,
+    /// since its cuts carry no [`CacheBase`]; by default it refuses.
+    fn begin_change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        let _ = change;
+        Err(not_cache())
+    }
+    /// Its second half, as [`Store::copies_synced`]: `None` while the
+    /// sync is under way (only `wait` false answers so) and where none
+    /// was begun.
+    fn base_changed(&mut self, wait: bool) -> Option<io::Result<()>> {
+        let _ = wait;
+        None
+    }
+    /// [`Local::allow_eviction`]. By default nothing: a volume that is
+    /// not `cache` evicts nothing.
+    fn allow_eviction(&mut self, allowed: bool) {
+        let _ = allowed;
+    }
+}
+
+/// The refusal of a base change on a volume that is not `cache`.
+pub(crate) fn not_cache() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the volume is not a cache volume",
+    )
 }
 
 /// A sync waited for that found none under way.
@@ -205,6 +280,15 @@ impl<S: Store> Local for S {
     async fn abandon_all(&mut self) -> Vec<u64> {
         Store::abandon_all(self)
     }
+
+    async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        Store::begin_change_base(self, change)?;
+        Store::base_changed(self, true).unwrap_or_else(|| Err(not_ended()))
+    }
+
+    async fn allow_eviction(&mut self, allowed: bool) {
+        Store::allow_eviction(self, allowed);
+    }
 }
 
 impl<D: Dir> Store for InPlace<D> {
@@ -220,6 +304,10 @@ impl<D: Dir> Store for InPlace<D> {
             whole: self.cut_is_whole(first.number),
             itself: first.itself,
             base: self.committed_cut(),
+            cache: self.cache_base().map(|base| CacheBase {
+                base,
+                pending: self.cache_pending(),
+            }),
             rewound: InPlace::cuts(self).rewound,
         })
     }
@@ -230,6 +318,10 @@ impl<D: Dir> Store for InPlace<D> {
 
     fn read_volume(&mut self, first: u64, buf: &mut Buf) -> io::Result<bool> {
         InPlace::read_volume(self, first, buf)
+    }
+
+    fn forget_read(&mut self, first: u64, count: u64) {
+        InPlace::forget_volume_read(self, first, count);
     }
 
     fn begin_sync_copies(&mut self, number: u64) -> io::Result<()> {
@@ -259,6 +351,18 @@ impl<D: Dir> Store for InPlace<D> {
 
     fn abandon_all(&mut self) -> Vec<u64> {
         self.abandon_all_cuts()
+    }
+
+    fn begin_change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        self.change_cache_base(change)
+    }
+
+    fn base_changed(&mut self, wait: bool) -> Option<io::Result<()>> {
+        self.cache_base_changed(wait)
+    }
+
+    fn allow_eviction(&mut self, allowed: bool) {
+        self.allow_cache_eviction(allowed);
     }
 
     fn cuts(&mut self) -> CutsNow {

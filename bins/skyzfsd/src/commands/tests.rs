@@ -505,6 +505,7 @@ fn creating(dir: &Path, run_dir: &Path, size: u64, base_pattern: Option<u64>) ->
         base_pattern,
         zero_fill: false,
         remote: None,
+        cache_of_head: false,
     }
 }
 
@@ -570,6 +571,46 @@ fn create_with_a_place_makes_it_first_and_writes_it_beside_the_volume() {
     );
     assert_eq!(output.exit, Exit::Done);
     assert_eq!(crate::remote::read(&plain), Ok(None));
+}
+
+/// The test hook `--cache-of-head`: the head the place answers is the
+/// base of a `cache` volume, which its present map names; the line says
+/// the head was taken. A plain create makes a `complete` volume.
+#[test]
+fn create_cache_of_head_makes_a_cache_volume_on_the_head() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let asked = Create {
+        cache_of_head: true,
+        ..placed_at(&dir, &run_dir)
+    };
+    let output = create_placed(&asked, *b"0123456789abcdef", Some(BOOT), |_, _| {
+        Ok(Placed::Head([9; 32]))
+    });
+    assert_eq!(
+        (output.exit, output.err.as_str()),
+        (Exit::Done, ""),
+        "{output:?}"
+    );
+    assert!(
+        output
+            .out
+            .ends_with("(its head taken as the cache volume's base)\n"),
+        "{}",
+        output.out
+    );
+    let opened = open(&dir).expect("the store opens what create made");
+    assert_eq!(opened.cache_base(), Some([9; 32]));
+
+    let plain = keep.path().join("plain");
+    let output = create_placed(
+        &placed_at(&plain, &run_dir),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| Ok(Placed::Made),
+    );
+    assert_eq!(output.exit, Exit::Done);
+    assert_eq!(open(&plain).expect("opened").cache_base(), None);
 }
 
 /// A place refused (the name is another volume's, or object storage

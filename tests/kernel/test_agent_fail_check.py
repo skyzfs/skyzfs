@@ -608,6 +608,20 @@ class Course(unittest.TestCase):
         self.assertIn('pin_W_again', v)
         self.assertIn('pin_U_moved', v)
 
+    def test_the_reopen_listing_is_read_from_its_file(self):
+        """Review of #205, R4: obs_W_reopen carries what the recorder wrote
+        in cases/W/reopen-ps.txt, read through judge_course."""
+        def listing(d):
+            with open(os.path.join(d, 'cases', 'W', 'reopen-ps.txt'), 'a') as fh:
+                fh.write('4242\tD\tspa_config_enter\tzpool reopen skzpool \n')
+        d = self.course(listing)
+        rc, v = self.results(d)
+        self.assertEqual((rc, v['obs_W_reopen']), (0, 'INFO'))
+        with open(os.path.join(d, 'results.tsv')) as fh:
+            line = next(ln for ln in fh.read().splitlines() if ln.startswith('obs_W_reopen\t'))
+        self.assertIn('1 zpool reopen process(es) 3.0 s after the lost line', line)
+        self.assertIn('pid 4242 state D', line)
+
     def test_a_verdict_of_the_recorder(self):
         def verdict(d):
             with open(os.path.join(d, 'cases', 'W', 'verdicts.tsv'), 'w') as fh:

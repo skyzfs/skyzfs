@@ -222,6 +222,69 @@ fn a_create_refuses_a_clone_under_the_name() {
     }
 }
 
+/// The test hook `create --cache-of-head` takes the head of the volume
+/// named, served or not: a volume made by a create, and one written
+/// since. A name with no volume, a volume of another size and a clone
+/// are refused.
+#[test]
+fn the_head_of_a_volume_is_taken_as_a_cache_volumes_base() {
+    let world = World::new();
+    let taken = |size| {
+        block_on(super::head_of(
+            Arc::clone(&world.store),
+            world.refs(),
+            &remote(),
+            size,
+        ))
+    };
+    let missing = taken(SIZE).expect_err("no volume");
+    assert!(missing.contains("has no head"), "{missing}");
+
+    assert_eq!(world.place(SIZE), Ok(Placed::Made));
+    let (made, _) = world.head(remote().id);
+    assert_eq!(taken(SIZE), Ok(Placed::Head(made.commit)));
+    let other = taken(SIZE * 2).expect_err("another size");
+    assert!(other.contains("not"), "{other}");
+
+    // Written since: its new head.
+    let written = World::new();
+    let (vol, _) = another(&written, "pg-data", true);
+    assert_eq!(vol, remote().id);
+    let (head, _) = written.head(vol);
+    assert_eq!(
+        block_on(super::head_of(
+            Arc::clone(&written.store),
+            written.refs(),
+            &remote(),
+            SIZE
+        )),
+        Ok(Placed::Head(head.commit))
+    );
+
+    // A clone.
+    let cloned = World::new();
+    let (base, _) = another(&cloned, "base", true);
+    let (at, _) = cloned.head(base);
+    block_on(Engine::clone_volume(
+        Arc::clone(&cloned.store),
+        cloned.refs(),
+        remote().id,
+        SIZE,
+        base,
+        at.commit,
+        engine_config(0),
+    ))
+    .expect("the clone");
+    let refused = block_on(super::head_of(
+        Arc::clone(&cloned.store),
+        cloned.refs(),
+        &remote(),
+        SIZE,
+    ))
+    .expect_err("a clone");
+    assert!(refused.contains("is a clone of"), "{refused}");
+}
+
 /// A head that is not the commit a create makes is refused, one field
 /// at a time: another kind, another volume's shard index, an epoch, a
 /// count of flushes, another volume's commit, a parent, segments, a
@@ -1098,6 +1161,8 @@ fn the_status_shows_the_uploader_as_it_is() {
         last_error: Some(RemoteError::Volume("gone".into())),
         checked: Checked::Mismatched(Mismatch::HeadMoved),
         last_rule: Some(Rule::Whole),
+        bases_advanced: 15,
+        eviction: Some(false),
     };
     let s = shown(State::Idle, held.clone(), figures);
     let f = s.figures;
@@ -1120,6 +1185,11 @@ fn the_status_shows_the_uploader_as_it_is() {
     );
     assert_eq!(f.zero_blocks, Some(13));
     assert_eq!(f.lost_whole, Some(14));
+    assert_eq!(f.bases_advanced, Some(15));
+    assert_eq!(
+        f.eviction,
+        Some(skyzfs_ublk::status::EvictionShown::Stopped)
+    );
     assert_eq!(
         (s.checked, s.rule),
         (CheckedShown::HeadMoved, RuleShown::Whole)
