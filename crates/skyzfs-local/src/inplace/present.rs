@@ -83,6 +83,43 @@
 //! This is temporary, by the lead's ruling, and [`Full`] is the error a
 //! bounded table will give.
 //!
+//! # The header
+//!
+//! Logical page 0, little endian, after the page's number and sequence
+//! number (bytes 0..16):
+//!
+//! | bytes | what |
+//! |---|---|
+//! | 16..24 | the magic, `SKZPRSNT` |
+//! | 24..28 | the version, 2 |
+//! | 32..48 | the volume's identity |
+//! | 48..56 | the volume's blocks |
+//! | 56..64 | the table's slots |
+//! | 64..80 | the boot the marks were written in |
+//! | 80 | 1 where a base is named, else 0 |
+//! | 81 | 1 where a pending cut is named, else 0 (version 2) |
+//! | 88..120 | the base commit, where named |
+//! | 120..136 | the pending cut's state, where named (version 2) |
+//! | 136..144 | its number |
+//! | 144..152 | its transaction group |
+//!
+//! Every other byte up to the checksum is zero, and a header with one
+//! that is not is refused: a later version may give it a meaning (nit
+//! 4 of #198's review). Version 1 is version 2 with no pending cut, and
+//! is read so.
+//!
+//! **The pending cut** (M3.1c, the lead's ruling after the review's vet
+//! of comment 213052078 on b557b740). A `cache` volume's cut holds its
+//! present blocks only and goes onto head, which is the volume only
+//! where head's absent blocks are the base's: head must descend from
+//! the base exactly. Before each head swap the uploader records the cut
+//! it commits as pending here, written and synced
+//! ([`PresentMap::set_pending`]); after the swap the base becomes the
+//! commit and the pending cut goes ([`PresentMap::advance`]), written
+//! and synced. A head that is the base, or the row's commit of the
+//! pending cut whose parent is the base, descends; nothing else does,
+//! and no history is read.
+//!
 //! # Trust
 //!
 //! A map that cannot be read is not passed over: the start is refused
@@ -93,6 +130,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use skyzfs_blk::Buf;
 
+use super::intent::Base as CommittedCut;
 use super::Mutants;
 
 /// The present map's name in the volume's directory.
@@ -114,8 +152,14 @@ pub(crate) const FREE: u64 = u64::MAX;
 /// The header's magic, after the page's number and sequence number.
 const MAGIC: [u8; 8] = *b"SKZPRSNT";
 
-/// This format's version. A file of another is refused.
-pub(crate) const VERSION: u32 = 1;
+/// This format's version, which every write carries (M3.1c): the
+/// header names the pending cut. A file of version
+/// [`VERSION_NO_PENDING`] is read too, as one that names none; a file
+/// of any other is refused.
+pub(crate) const VERSION: u32 = 2;
+
+/// The version before M3.1c, whose header has no pending cut.
+pub(crate) const VERSION_NO_PENDING: u32 = 1;
 
 /// The boot no boot is: a header that names it trusts no tentative mark
 /// in any boot. An open that acknowledges a failure writes it, durably,
@@ -294,6 +338,9 @@ pub(crate) struct PresentMap {
     boot: [u8; 16],
     /// The base commit the header names (amendment B3).
     base: Option<[u8; 32]>,
+    /// The cut recorded as about to be committed onto `base` (M3.1c),
+    /// by its identity and not by a commit (see `BaseChange::Pending`).
+    pending: Option<CommittedCut>,
     slots: Vec<Slot>,
     /// The slot of each chunk that has one.
     by_chunk: BTreeMap<u64, usize>,
@@ -325,6 +372,7 @@ impl PresentMap {
             shape,
             boot,
             base: None,
+            pending: None,
             slots: vec![Slot::EMPTY; shape.slots as usize],
             by_chunk: BTreeMap::new(),
             tentative: BTreeSet::new(),
@@ -359,7 +407,7 @@ impl PresentMap {
             let page = copy_of(0, c);
             if page[BODY_AT..BODY_AT + 8] == MAGIC {
                 let version = u32_at(page, BODY_AT + 8);
-                if version != VERSION {
+                if version != VERSION && version != VERSION_NO_PENDING {
                     return Err(Unreadable::Version(version));
                 }
             }
@@ -409,11 +457,28 @@ impl PresentMap {
             }
             other => return Err(Unreadable::Format(format!("base flag {other}"))),
         };
-        // Version 1 writes nothing else: bytes it leaves zero and are
-        // not are refused, which keeps them for a later version (nit 4
-        // of #198's review).
-        let base_end = if map.base.is_some() { 120 } else { 88 };
-        for (from, to) in [(28, 32), (81, 88), (base_end, SUM_AT)] {
+        // Version 1 has no pending cut, and leaves its flag zero.
+        let with_pending = u32_at(header, BODY_AT + 8) == VERSION;
+        map.pending = match header[81] {
+            0 => None,
+            1 if with_pending => Some(CommittedCut {
+                state: header[120..136].try_into().unwrap_or([0; 16]),
+                number: u64_at(header, 136),
+                group: u64_at(header, 144),
+            }),
+            other => return Err(Unreadable::Format(format!("pending flag {other}"))),
+        };
+        // Nothing else is written: bytes this version leaves zero and
+        // are not are refused, which keeps them for a later version (nit
+        // 4 of #198's review).
+        let mut zero = vec![(28, 32), (82, 88), (152, SUM_AT)];
+        if map.base.is_none() {
+            zero.push((88, 120));
+        }
+        if map.pending.is_none() {
+            zero.push((120, 152));
+        }
+        for (from, to) in zero {
             if header[from..to].iter().any(|&b| b != 0) {
                 return Err(Unreadable::Format(format!(
                     "the header has bytes in {from}..{to}, which this version leaves zero"
@@ -500,6 +565,27 @@ impl PresentMap {
     /// from (amendment B3). The header is to be written.
     pub(crate) fn set_base(&mut self, base: [u8; 32]) {
         self.base = Some(base);
+        self.dirty.insert(0);
+    }
+
+    /// The cut the header names as pending onto the base (M3.1c).
+    pub(crate) fn pending(&self) -> Option<CommittedCut> {
+        self.pending
+    }
+
+    /// Name `cut` as the one about to be committed onto the base, before
+    /// its head swap (M3.1c; [module docs](self)). The header is to be
+    /// written.
+    pub(crate) fn set_pending(&mut self, cut: CommittedCut) {
+        self.pending = Some(cut);
+        self.dirty.insert(0);
+    }
+
+    /// The pending cut's commit, `commit`, has landed: it is the base
+    /// now, and no cut is pending (M3.1c). The header is to be written.
+    pub(crate) fn advance(&mut self, commit: [u8; 32]) {
+        self.base = Some(commit);
+        self.pending = None;
         self.dirty.insert(0);
     }
 
@@ -788,6 +874,16 @@ impl PresentMap {
         self.dirty.contains(&0)
     }
 
+    /// The header's page to write now, as [`PresentMap::write_begin`],
+    /// where it is to be written, and no other page: a change of the
+    /// base (M3.1c) writes and syncs the header alone.
+    pub(crate) fn write_begin_header(&mut self) -> Vec<(u64, Buf)> {
+        if !self.dirty.remove(&0) {
+            return Vec::new();
+        }
+        self.write_pages(BTreeSet::from([0]))
+    }
+
     fn write_pages(&mut self, pages: BTreeSet<u64>) -> Vec<(u64, Buf)> {
         let mut out = Vec::new();
         for page in pages {
@@ -826,6 +922,12 @@ impl PresentMap {
         if let Some(base) = self.base {
             image[80] = 1;
             image[88..120].copy_from_slice(&base);
+        }
+        if let Some(pending) = self.pending {
+            image[81] = 1;
+            image[120..136].copy_from_slice(&pending.state);
+            image[136..144].copy_from_slice(&pending.number.to_le_bytes());
+            image[144..152].copy_from_slice(&pending.group.to_le_bytes());
         }
     }
 

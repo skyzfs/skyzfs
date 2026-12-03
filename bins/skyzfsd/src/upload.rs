@@ -89,8 +89,8 @@ use skynbd_refs::{ActingRefStore, ObjectRefStore, RefStore};
 use skynbd_store::{ObjectStore, Precondition, S3Store, StoreError};
 use skyzfs_ublk::lifecycle::{LockError, OpenError, Volume};
 use skyzfs_ublk::status::{
-    CheckedShown, LeaseShown, PublishShown, RetiresShown, RuleShown, Text, UploadFigures,
-    UploadShown, UploadStateShown,
+    CheckedShown, EvictionShown, LeaseShown, PublishShown, RetiresShown, RuleShown, Text,
+    UploadFigures, UploadShown, UploadStateShown,
 };
 use skyzfs_upload::{
     Checked, Control, Desk, Doing, EngineRemote, Figures, Keeper, LeaseState, Mismatch, Progress,
@@ -282,6 +282,57 @@ pub fn place_within(remote: &Remote, size: u64) -> Result<Placed, String> {
     })
 }
 
+/// [`head_of`] on a runtime of its own, ended at [`PLACE_LIMIT`].
+pub fn head_within(remote: &Remote, size: u64) -> Result<Placed, String> {
+    within(PLACE_LIMIT, async {
+        let (objects, refs) = connect(remote).await;
+        head_of(objects, refs, remote, size).await
+    })
+}
+
+/// Test hook `create --cache-of-head` (M3.1c's rigs): the head of the
+/// volume of `remote` in `store` and `refs`, as [`Placed::Head`], where
+/// the volume is there, of `size` bytes and of skyzfsd's shards; else
+/// why not. Unlike [`place`], a volume that has been served is taken:
+/// the cache volume made from its head uploads to it, under a lease of
+/// its own, and nothing else may serve it meanwhile (the rig's
+/// business). A clone is refused.
+pub async fn head_of<S, R>(store: S, refs: R, remote: &Remote, size: u64) -> Result<Placed, String>
+where
+    S: ObjectStore,
+    R: RefStore,
+{
+    let vol = remote.id;
+    let named = format!("the volume {} in object storage", remote.name);
+    let read = |what: &'static str, e: &dyn std::fmt::Display| {
+        format!("reading the {what} of {named}: {e}")
+    };
+    let head = refs
+        .get(vol, "head")
+        .await
+        .map_err(|e| read("head", &e))?
+        .ok_or_else(|| format!("{named} has no head: there is no base to take"))?;
+    let block = store
+        .get(&keys::superblock(vol, 0), None)
+        .await
+        .map_err(|e| read("superblock", &e))?;
+    let superblock = Superblock::decode(&block).map_err(|e| read("superblock", &e))?;
+    if (superblock.size, superblock.shard_bytes) != (size, SHARD_BYTES) {
+        return Err(format!(
+            "{named} holds {} bytes in shards of {}, not {size} in shards of {SHARD_BYTES}",
+            superblock.size, superblock.shard_bytes
+        ));
+    }
+    let clone = store
+        .exists(&keys::clone_base(vol))
+        .await
+        .map_err(|e| read("clone base", &e))?;
+    if clone {
+        return Err(format!("{named} is a clone of another volume"));
+    }
+    Ok(Placed::Head(head.commit))
+}
+
 /// `work` on a runtime of its own, ended at `limit`, with no wait for
 /// what it leaves on the runtime ([`Runtime`]).
 fn within<T>(
@@ -307,6 +358,9 @@ pub enum Placed {
     Made,
     /// It found the volume as a create leaves it, and took it.
     Found,
+    /// Test hook `create --cache-of-head`: it found the volume with this
+    /// head, the base of the `cache` volume made from it ([`head_of`]).
+    Head([u8; 32]),
 }
 
 impl Placed {
@@ -315,6 +369,7 @@ impl Placed {
         match self {
             Placed::Made => "made",
             Placed::Found => "found empty",
+            Placed::Head(_) => "its head taken as the cache volume's base",
         }
     }
 }
@@ -795,12 +850,18 @@ impl Uploads {
         {
             let die = crate::kill::sigkill();
             let carry = crate::kill::Carry::new(kill, Arc::clone(&die), crate::kill::said());
+            let bases = crate::kill::KillBases::new(kill, Arc::clone(&die));
             let make = crate::kill::maker(objects, refs, holder, vol, kill, die, carry.clone());
-            match carry {
-                Some(carry) => {
+            match (carry, bases) {
+                (Some(carry), _) => {
                     Uploading::start(runtime, keeper, make, desk, publishes, publish, carry)
                 }
-                None => Uploading::start(runtime, keeper, make, desk, publishes, publish, Plain),
+                (None, Some(bases)) => {
+                    Uploading::start(runtime, keeper, make, desk, publishes, publish, bases)
+                }
+                (None, None) => {
+                    Uploading::start(runtime, keeper, make, desk, publishes, publish, Plain)
+                }
             }
         }
         #[cfg(not(all(target_os = "linux", feature = "test-hooks")))]
@@ -998,6 +1059,7 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
                 Doing::Syncing => UploadStateShown::Syncing,
                 Doing::Committing => UploadStateShown::Committing,
                 Doing::Stopped => UploadStateShown::Stopped,
+                Doing::NoDescent => UploadStateShown::NoDescent,
             };
             out.cut = cut.unwrap_or(0);
         }
@@ -1012,6 +1074,10 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
             out.wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         }
         State::Stopped => out.state = UploadStateShown::Stopped,
+        State::NoDescent(why) => {
+            out.state = UploadStateShown::NoDescent;
+            out.why = Text::new(why);
+        }
     }
     let f = &shown.figures;
     out.figures = UploadFigures {
@@ -1030,6 +1096,12 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
         zero_blocks: Some(f.zero_blocks),
         not_offered: Some(f.not_offered),
         lost_whole: Some(f.lost_whole),
+        bases_advanced: Some(f.bases_advanced),
+        eviction: Some(match f.eviction {
+            None => EvictionShown::NotTold,
+            Some(true) => EvictionShown::Allowed,
+            Some(false) => EvictionShown::Stopped,
+        }),
     };
     out.checked = match f.checked {
         Checked::Unchecked => CheckedShown::Unchecked,
@@ -1039,6 +1111,7 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
         Checked::Mismatched(Mismatch::HeadMoved) => CheckedShown::HeadMoved,
         Checked::Mismatched(Mismatch::RowV1) => CheckedShown::RowV1,
         Checked::Mismatched(Mismatch::Unreadable) => CheckedShown::Unreadable,
+        Checked::NoDescent => CheckedShown::NoDescent,
     };
     out.rule = match f.last_rule {
         None => RuleShown::None,

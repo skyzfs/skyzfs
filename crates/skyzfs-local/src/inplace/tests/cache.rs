@@ -336,6 +336,38 @@ fn a_failed_fetch_answers_the_channels_read() {
     assert_eq!(buf[..BLOCK_USIZE], base_of(300)[..]);
 }
 
+/// A channel read whose asker stopped waiting is forgotten when the
+/// desk tells the store (M3.1c): a fetch of its blocks that fails later
+/// does not answer a new read of the same range with its error, which
+/// begins a fetch of its own. The defect keeps the range, and the new
+/// read fails on a fetch it never waited for.
+#[test]
+fn a_forgotten_channel_read_is_not_answered_by_a_later_failure() {
+    for mutant in [0, Mutants::CACHE_READ_NOT_FORGOTTEN] {
+        let disk = cache_disk(61, 0);
+        let (mut store, control) =
+            start_cache(&disk, mutant, IoMode::default(), BOOT, false).expect("started");
+        control.fail(300, Some(io::ErrorKind::TimedOut));
+        let mut buf = Buf::zeroed(2);
+        let mut done = Vec::new();
+        assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+        store.forget_volume_read(300, 2);
+        // Another range is nothing to forget.
+        store.forget_volume_read(300, 1);
+        store.poll(&mut done);
+        control.fail(300, None);
+        let read = store.read_volume(300, &mut buf).map_err(|e| e.kind());
+        if mutant == 0 {
+            assert_eq!(read.ok(), Some(false), "a fetch of its own");
+            store.poll(&mut done);
+            assert_eq!(store.read_volume(300, &mut buf).ok(), Some(true));
+            assert_eq!(buf[..BLOCK_USIZE], base_of(300)[..]);
+        } else {
+            assert_eq!(read.err(), Some(io::ErrorKind::TimedOut));
+        }
+    }
+}
+
 /// A fetch that failed while no channel read waited for its blocks
 /// answers none: a channel read that comes later begins its own fetch
 /// (the next look's answer (4) on #198). Before, every failed fetch was
@@ -816,74 +848,289 @@ fn a_cut_of_a_cache_volume_holds_no_absent_block() {
     }
 }
 
-/// The copies refuse an absent block on their own (F7 of #198's
-/// review; N2, rows 3 and 4): with the begin's defect alone, which
-/// counts every block as changed, and a file system that tells no
-/// holes, a write into an absent block under a held cut would copy the
-/// image's block for it. The copies refuse, and the cut is abandoned;
-/// with their defect too, the cut holds the image's zeros where the
-/// base's block was.
+/// The blocks present in `store`'s image, in order.
+fn present_blocks(store: &InPlace<SimDisk>) -> Vec<u64> {
+    store
+        .present_runs(0, u64::MAX / 2)
+        .into_iter()
+        .flat_map(|(first, count)| first..first + count)
+        .collect()
+}
+
+/// A 1 MiB `cache` volume on a simulated disk whose file system tells
+/// no holes.
+fn cut_cache_disk(seed: u64) -> SimDisk {
+    let disk = SimDisk::new(seed);
+    disk.set_write_unit(4096);
+    disk.set_page_size(4096);
+    disk.set_block_size(Some(4096));
+    disk.set_seek_data(false);
+    let config = VolumeConfig {
+        volume: *b"a cache volume..",
+        size_mib: 1,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    create_cache(&disk, &config, COMMIT).expect("a cache volume");
+    disk
+}
+
+/// Start the `cache` volume on `disk` in the tests' boot with cuts held
+/// in `region` and a fake fetch of the base.
+fn start_cut_cache_on(
+    disk: &SimDisk,
+    region: &state::MemRegion,
+    mutants: u128,
+) -> InPlace<SimDisk> {
+    start_cut_cache_in(disk, region, mutants, BOOT)
+}
+
+/// [`start_cut_cache_on`] in `boot`.
+fn start_cut_cache_in(
+    disk: &SimDisk,
+    region: &state::MemRegion,
+    mutants: u128,
+    boot: [u8; 16],
+) -> InPlace<SimDisk> {
+    let options = OpenOptions {
+        io: IoMode::default(),
+        hold_cuts: Some(HoldCuts {
+            region: CutRegion::Memory(region.clone()),
+            boot,
+            bound: Some(super::cuts::TEST_BOUND),
+            intent_region: Some(super::cuts::TEST_INTENT_REGION),
+            intent_header_sync: false,
+        }),
+        ..OpenOptions::default()
+    };
+    let mut opened = Opened::open(disk.clone(), lock(disk).expect("the lock"), options)
+        .map_err(|(e, _)| e)
+        .expect("opens");
+    let (fetch, _control) = FakeFetch::new(base());
+    opened.serve_cache(Box::new(fetch), boot);
+    opened.start_with(None, Mutants(mutants)).expect("started")
+}
+
+/// [`start_cut_cache_on`] a new volume and region: its first start, so
+/// no intent map is trusted.
+fn start_cut_cache(seed: u64, mutants: u128) -> InPlace<SimDisk> {
+    start_cut_cache_on(&cut_cache_disk(seed), &super::cuts::region(), mutants)
+}
+
+/// No cut holds an absent block, and none is abandoned over one (M3.1c;
+/// the amendments of 149fdbe). This test pinned the rule they withdrew,
+/// "an absent block in a map is a defect; abandon the cut" (F7 of
+/// #198's review), and is changed on purpose: under D7 an abandoned
+/// cut's map passes to the next cut, so that rule would abandon cut
+/// after cut. An absent block holds the base's content. A write into one
+/// under a held cut copies nothing, and the cut, kept, leaves the block
+/// out: after the first start, and after a mismatch, whose next cut is a
+/// delta of every present block onto the present map's base.
+///
+/// The copies still refuse an absent block, but only as a guard: a
+/// state that counted one in a cut is a defect. Each defect is planted:
+/// the mismatch that counts every block lets the copies refuse, and the
+/// cut is abandoned; with the copies' own defect too, the cut keeps the
+/// image's zeros where the base's block was.
 #[test]
-fn the_copies_refuse_an_absent_block() {
-    for (mutants, kept, base_in_cut) in [
-        (0, true, true),
-        (Mutants::CACHE_CUT_READS_ABSENT, false, false),
+fn no_cut_is_abandoned_over_an_absent_block() {
+    for (mutants, mismatch, kept, base_in_cut) in [
+        (0, false, true, true),
+        (0, true, true, true),
+        (Mutants::CACHE_MISMATCH_COUNTS_ABSENT, true, false, false),
         (
-            Mutants::CACHE_CUT_READS_ABSENT | Mutants::CACHE_COPIES_READ_ABSENT,
+            Mutants::CACHE_MISMATCH_COUNTS_ABSENT | Mutants::CACHE_COPIES_READ_ABSENT,
+            true,
             true,
             false,
         ),
     ] {
-        let disk = SimDisk::new(47);
-        disk.set_write_unit(4096);
-        disk.set_page_size(4096);
-        disk.set_block_size(Some(4096));
-        disk.set_seek_data(false);
-        let config = VolumeConfig {
-            volume: *b"a cache volume..",
-            size_mib: 1,
-            base: Base::Empty,
-            write_unit: 4096,
-        };
-        create_cache(&disk, &config, COMMIT).expect("a cache volume");
-        let region = super::cuts::region();
-        let options = OpenOptions {
-            io: IoMode::default(),
-            hold_cuts: Some(HoldCuts {
-                region: CutRegion::Memory(region.clone()),
-                boot: state::tests::BOOT,
-                bound: Some(super::cuts::TEST_BOUND),
-                intent_region: Some(super::cuts::TEST_INTENT_REGION),
-                intent_header_sync: false,
-            }),
-            ..OpenOptions::default()
-        };
-        let mut opened = Opened::open(disk.clone(), lock(&disk).expect("the lock"), options)
-            .map_err(|(e, _)| e)
-            .expect("opens");
-        let (fetch, _control) = FakeFetch::new(base());
-        opened.serve_cache(Box::new(fetch), BOOT);
-        let mut store = opened.start_with(None, Mutants(mutants)).expect("started");
+        let mut store = start_cut_cache(47, mutants);
         assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
-        super::cuts::group(&mut store, 10, 7, 70);
-        let number = store.held_cuts().first().expect("a held cut").number;
+        if mismatch {
+            super::cuts::group(&mut store, 10, 7, 70);
+            assert!(!store.abandon_all_cuts().is_empty());
+        }
+        super::cuts::group(&mut store, 11, 8, 80);
+        let number = store.held_cuts().last().expect("a held cut").number;
         // A write into block 102, absent, after the cut's instant.
         assert!(run(&mut store, 2, write_op(102, 1, 0x66)).result.is_ok());
         let held = store.held_cuts().iter().any(|cut| cut.number == number);
-        assert_eq!(held, kept, "mutants {mutants:#x}");
+        assert_eq!(held, kept, "mutants {mutants:#x}, mismatch {mismatch}");
         if !kept {
             continue;
         }
         let mut buf = Buf::filled(1, 0xEE);
         let read = store.read_cut(number, 102, &mut buf).ok();
         if base_in_cut {
-            // Absent in the cut: the base's, from the committed cut.
+            // Absent in the cut: the base's.
             assert_eq!(read, Some(false), "mutants {mutants:#x}");
         } else {
             // The defect: the image's zeros, where the base's block was.
             assert_eq!(read, Some(true), "mutants {mutants:#x}");
             assert_eq!(buf.to_vec(), vec![0; BLOCK_USIZE]);
             assert_ne!(buf.to_vec(), base_of(102));
+        }
+    }
+}
+
+/// A mismatch on a `cache` volume makes the next cut a delta of every
+/// present block onto the present map's base (M3.1c, the delta rule):
+/// the cut counts the whole volume as a whole cut does, so its upload
+/// needs no row's cut, and its map is every block present when the
+/// mismatch was taken, a write's or a fill's, and the writes after it,
+/// and no absent block. The defect counts every block, as on a volume
+/// that is not `cache`.
+#[test]
+fn a_mismatch_on_a_cache_volume_cuts_every_present_block() {
+    for (mutants, present_only) in [(0, true), (Mutants::CACHE_MISMATCH_COUNTS_ABSENT, false)] {
+        let mut store = start_cut_cache(53, mutants);
+        // Block 100 present by a write, block 101 by a read's fill, and
+        // both go up in the first cut's state; then the mismatch.
+        assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+        assert!(run(&mut store, 2, read_op(101, 1)).result.is_ok());
+        super::cuts::group(&mut store, 10, 7, 70);
+        let first = store.held_cuts().first().expect("a held cut").number;
+        assert_eq!(store.abandon_all_cuts(), vec![first]);
+        assert!(run(&mut store, 3, write_op(103, 1, 0x67)).result.is_ok());
+        super::cuts::group(&mut store, 11, 8, 80);
+        let number = store.held_cuts().first().expect("a held cut").number;
+        assert!(store.cut_is_whole(number), "mutants {mutants:#x}");
+        let map = store.cut_map(number);
+        if present_only {
+            // Nothing was filled after the mismatch: every block present
+            // now was present then or written since.
+            assert_eq!(map, present_blocks(&store));
+            assert!(map.contains(&100) && map.contains(&101) && map.contains(&103));
+            // Block 200 is absent: the read's window filled 64 to 127.
+            assert!(!map.contains(&200) && !present_blocks(&store).contains(&200));
+        } else {
+            assert_eq!(map.len() as u64, (1 << 20) / BLOCK, "mutants {mutants:#x}");
+        }
+    }
+}
+
+/// A `cache` volume's cut state taken up by a start in the same boot
+/// is a `cache` volume's too: a mismatch after the start makes the next
+/// cut a delta of the present blocks, and not of every block (M3.1c).
+#[test]
+fn a_cache_state_taken_up_cuts_only_present_blocks_after_a_mismatch() {
+    let disk = cut_cache_disk(67);
+    let region = super::cuts::region();
+    let mut store = start_cut_cache_on(&disk, &region, 0);
+    assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+    super::cuts::group(&mut store, 10, 7, 70);
+    drop(store);
+    disk.kill();
+    let mut store = start_cut_cache_on(&disk, &region, 0);
+    assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp));
+    assert!(!store.abandon_all_cuts().is_empty());
+    assert!(run(&mut store, 2, write_op(103, 1, 0x67)).result.is_ok());
+    super::cuts::group(&mut store, 11, 8, 80);
+    let number = store.held_cuts().first().expect("a held cut").number;
+    assert!(store.cut_is_whole(number));
+    let map = store.cut_map(number);
+    assert_eq!(map, present_blocks(&store));
+    assert!(map.contains(&100) && map.contains(&103) && !map.contains(&200));
+}
+
+/// A `cache` volume's start in another boot begins its cut state anew
+/// and trusts its intent map: the present blocks of the regions the map
+/// names count as changed since the map's base, as on any volume, and
+/// the first cut is a delta onto it, not a whole one. A mismatch after
+/// it makes the next cut a delta of every present block, and not of
+/// every block (M3.1c).
+#[test]
+fn a_cache_state_begun_with_an_intent_map_cuts_only_present_blocks_after_a_mismatch() {
+    let disk = cut_cache_disk(71);
+    let mut store = start_cut_cache_on(&disk, &super::cuts::region(), 0);
+    assert!(run(&mut store, 1, write_op(5, 1, 0x55)).result.is_ok());
+    super::cuts::group(&mut store, 10, 7, 70);
+    assert!(store.release_cut(1));
+    assert!(run(&mut store, 2, write_op(150, 1, 0x66)).result.is_ok());
+    super::cuts::group(&mut store, 11, 8, 80);
+    drop(store);
+    disk.power_cut(crate::sim::KeepAll);
+    let mut store = start_cut_cache_in(&disk, &super::cuts::region(), 0, LATER);
+    assert!(matches!(store.cuts_at_start(), Some(CutsTakenUp::Begun(_))));
+    assert!(matches!(
+        store.intent_at_start(),
+        Some(IntentAtStart::TakenUp { .. })
+    ));
+    super::cuts::group(&mut store, 12, 9, 90);
+    let first = store.held_cuts().first().expect("a held cut").number;
+    assert!(!store.cut_is_whole(first));
+    assert!(store.cut_map(first).contains(&150));
+    assert!(!store.abandon_all_cuts().is_empty());
+    assert!(run(&mut store, 3, write_op(103, 1, 0x67)).result.is_ok());
+    super::cuts::group(&mut store, 13, 10, 100);
+    let number = store.held_cuts().first().expect("a held cut").number;
+    assert!(store.cut_is_whole(number));
+    let map = store.cut_map(number);
+    assert_eq!(map, present_blocks(&store));
+    assert!(map.contains(&5) && map.contains(&150) && map.contains(&103));
+    assert!(!map.contains(&200));
+}
+
+/// A `cache` volume's start that trusts no intent map (here its first)
+/// begins a state whose first cut is a delta of every present block
+/// onto the present map's base: it counts the whole volume, so its
+/// upload needs no row's cut, and holds only present blocks (M3.1c).
+/// The defect begins it as a delta onto the intent map's base, which a
+/// map begun anew does not name: its upload would find the row a
+/// mismatch.
+#[test]
+fn a_cache_volumes_start_with_no_intent_map_cuts_onto_the_present_base() {
+    for (mutants, whole) in [(0, true), (Mutants::CACHE_BEGIN_NOT_WHOLE, false)] {
+        let mut store = start_cut_cache(59, mutants);
+        assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+        assert!(run(&mut store, 2, read_op(101, 1)).result.is_ok());
+        super::cuts::group(&mut store, 10, 7, 70);
+        let number = store.held_cuts().first().expect("a held cut").number;
+        assert_eq!(store.cut_is_whole(number), whole, "mutants {mutants:#x}");
+        // The writes' blocks, and not the fill's: a fill is no change.
+        let map = store.cut_map(number);
+        assert!(map.contains(&100) && !map.contains(&101), "{map:?}");
+        let present = present_blocks(&store);
+        assert!(map.iter().all(|block| present.contains(block)), "{map:?}");
+    }
+}
+
+/// A cut of a `cache` volume leaves an absent block out of what it
+/// reads for an upload, and never reads it from the image (M3.1c): the
+/// block holds the base's content, which the image does not. No map
+/// holds one while the state holds present blocks only; the begin's
+/// defect, which counts every block, puts them in. With the slice's own
+/// defect too, the upload would carry the image's zeros for them.
+#[test]
+fn a_cut_read_for_an_upload_leaves_out_an_absent_block() {
+    for (mutants, absent_read) in [
+        (Mutants::CACHE_CUT_READS_ABSENT, false),
+        (
+            Mutants::CACHE_CUT_READS_ABSENT | Mutants::CACHE_CUT_SLICE_READS_ABSENT,
+            true,
+        ),
+    ] {
+        let mut store = start_cut_cache(61, mutants);
+        assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+        super::cuts::group(&mut store, 10, 7, 70);
+        let number = store.held_cuts().first().expect("a held cut").number;
+        assert!(store.cut_map(number).contains(&102), "the defect's map");
+        let mut read = Vec::new();
+        let mut from = 0;
+        loop {
+            let mut buf = Buf::filled(64, 0xEE);
+            let slice = store.read_cut_from(number, from, &mut buf).expect("read");
+            read.extend(slice.blocks.iter().copied());
+            match slice.next {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        assert!(read.contains(&100), "mutants {mutants:#x}");
+        assert_eq!(read.contains(&102), absent_read, "mutants {mutants:#x}");
+        if !absent_read {
+            assert_eq!(read, present_blocks(&store));
         }
     }
 }
@@ -1238,6 +1485,44 @@ fn the_start_takes_the_marks_up_by_the_boot() {
         TakenUp::OtherBoot(1)
     );
     assert_eq!(content(&mut store, 5).expect("reads"), base_of(5));
+}
+
+/// A start in another boot deallocates the blocks that held only
+/// tentative marks, and only those (gap E of #202's review: nothing
+/// checked it). The defect keeps them allocated: only space is at
+/// stake, so nothing but the image's allocation shows it.
+#[test]
+fn a_start_in_another_boot_deallocates_the_blocks_it_drops() {
+    for mutant in [0, Mutants::CACHE_TAKE_UP_KEEPS_BLOCKS] {
+        let disk = cache_disk(60, 0);
+        let (mut store, _control) =
+            start_cache(&disk, mutant, IoMode::default(), BOOT, false).expect("starts");
+        write(&mut store, 3, 0x33).expect("writes");
+        assert!(run(&mut store, 10, Op::Flush).result.is_ok(), "flushes");
+        // Tentative only: no flush covers it.
+        write(&mut store, 5, 0x55).expect("writes");
+        drop(store);
+        disk.kill();
+        let before = disk.stats().deallocated;
+        let (mut store, _control) =
+            start_cache(&disk, mutant, IoMode::default(), LATER, false).expect("starts");
+        assert_eq!(
+            store.cache_figures().expect("cache").taken_up,
+            TakenUp::OtherBoot(1)
+        );
+        let deallocated = disk.stats().deallocated - before;
+        let want = if mutant == 0 {
+            skyzfs_blk::BLOCK_SIZE
+        } else {
+            0
+        };
+        assert_eq!(deallocated, want, "mutant {mutant:#x}");
+        assert_eq!(content(&mut store, 5).expect("reads"), base_of(5));
+        assert_eq!(
+            content(&mut store, 3).expect("reads"),
+            vec![0x33; BLOCK_USIZE]
+        );
+    }
 }
 
 /// A block is marked present only after its write has returned: a
@@ -1811,4 +2096,152 @@ fn the_start_test_notices_each_defect_of_the_start() {
             "the defect {mutant:#x} passed"
         );
     }
+}
+
+/// The cut the base-change tests record as pending.
+const PENDING: CommittedCut = CommittedCut {
+    state: [0x5a; 16],
+    number: 4,
+    group: 40,
+};
+/// The commit those tests advance the base to.
+const NEXT: [u8; 32] = [0xc1; 32];
+
+/// Ask for `change` and wait for its end.
+fn change_base(store: &mut InPlace<SimDisk>, change: BaseChange) -> io::Result<()> {
+    store.change_cache_base(change)?;
+    store
+        .cache_base_changed(true)
+        .unwrap_or_else(|| Err(io::Error::other("no change under way")))
+}
+
+/// What the present map names after a power cut that loses every
+/// unsynced write, and the next start in another boot.
+fn after_a_power_cut(disk: &SimDisk, store: InPlace<SimDisk>, mutants: u128) -> InPlace<SimDisk> {
+    drop(store);
+    disk.power_cut(crate::sim::LoseAll);
+    start_cache(disk, mutants, IoMode::default(), LATER, false)
+        .expect("the start after the cut")
+        .0
+}
+
+/// M3.1c: a change of the base is durable once answered. The pending
+/// cut, recorded before a head swap, survives a power cut; the advance
+/// after it names the commit as the base and no cut pending. Each
+/// defect fails it: an answer with no sync loses the record, and an
+/// advance that keeps the pending cut leaves it named.
+#[test]
+fn a_change_of_the_base_is_durable_once_answered() {
+    for mutants in [
+        0,
+        Mutants::CACHE_BASE_UNSYNCED,
+        Mutants::CACHE_ADVANCE_KEEPS_PENDING,
+    ] {
+        let disk = cache_disk(81, 0);
+        let (mut store, _control) =
+            start_cache(&disk, mutants, IoMode::default(), BOOT, false).expect("a start");
+        assert_eq!(store.cache_pending(), None);
+        change_base(&mut store, BaseChange::Pending(PENDING)).expect("recorded");
+        assert_eq!(store.cache_pending(), Some(PENDING));
+        let mut store = after_a_power_cut(&disk, store, mutants);
+        let kept = store.cache_pending() == Some(PENDING);
+        assert_eq!(store.cache_base(), Some(COMMIT));
+        change_base(&mut store, BaseChange::Advance(NEXT)).expect("advanced");
+        let store = after_a_power_cut(&disk, store, 0);
+        let advanced = store.cache_base() == Some(NEXT) && store.cache_pending().is_none();
+        let caught = !(kept && advanced);
+        assert_eq!(caught, mutants != 0, "mutants {mutants:#x}");
+    }
+}
+
+/// M3.1c: the present map's file takes one sync at a time. A change of
+/// the base asked while a flush's map sync is under way syncs after it;
+/// a flush whose map sync comes while the header's is under way syncs
+/// after that. Each ends, and a power cut after both keeps the pending
+/// cut and the flushed write.
+#[test]
+fn a_change_of_the_base_and_a_flush_take_the_maps_sync_in_turn() {
+    for header_first in [false, true] {
+        let case = format!("header first: {header_first}");
+        let disk = cache_disk(82, 0);
+        let (mut store, _control) =
+            start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("a start");
+        assert!(run(&mut store, 1, write_op(3, 1, 0x33)).result.is_ok());
+        disk.hold_syncs_of(PRESENT_NAME);
+        let mut done = Vec::new();
+        if header_first {
+            store
+                .change_cache_base(BaseChange::Pending(PENDING))
+                .expect("asked");
+            assert!(store.cache_base_changed(false).is_none(), "{case}");
+            submit(&mut store, 2, Op::Flush);
+        } else {
+            submit(&mut store, 2, Op::Flush);
+            // Until the image's sync has ended and the map's begun.
+            let began = std::time::Instant::now();
+            while !store.cache.as_ref().is_some_and(|cache| cache.syncing) {
+                assert!(began.elapsed() < Duration::from_secs(10), "{case}");
+                // No timeout: a wait with one waits for a held sync.
+                store.wait(&mut done, Duration::ZERO);
+            }
+            store
+                .change_cache_base(BaseChange::Pending(PENDING))
+                .expect("asked");
+        }
+        for _ in 0..5 {
+            store.wait(&mut done, Duration::ZERO);
+        }
+        assert!(done.is_empty(), "{case}: the flush waits for the map");
+        assert!(store.cache_base_changed(false).is_none(), "{case}");
+        disk.release_syncs();
+        let flushed = completed(&mut store, &mut done, 2);
+        assert!(flushed.result.is_ok(), "{case}");
+        assert!(
+            matches!(store.cache_base_changed(true), Some(Ok(()))),
+            "{case}"
+        );
+        assert!(!store.is_failed(), "{case}");
+        let mut store = after_a_power_cut(&disk, store, 0);
+        assert_eq!(store.cache_pending(), Some(PENDING), "{case}");
+        assert_eq!(
+            content(&mut store, 3).expect("read"),
+            vec![0x33; BLOCK_USIZE],
+            "{case}"
+        );
+    }
+}
+
+/// M3.1c: a change of the base is refused on a volume that is not
+/// `cache`, and while the end of the last is not taken; a sync of the
+/// header that fails fails the volume, and the change with it.
+#[test]
+fn a_change_of_the_base_is_refused_or_fails_the_volume() {
+    let complete = created_at(84, 0, 4096);
+    let mut whole = start(&complete, 0, false).expect("a complete volume");
+    assert_eq!(
+        whole
+            .change_cache_base(BaseChange::Advance(NEXT))
+            .map_err(|e| e.kind()),
+        Err(io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(whole.cache_eviction_allowed(), None);
+    let disk = cache_disk(83, 0);
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("a start");
+    disk.hold_syncs_of(PRESENT_NAME);
+    store
+        .change_cache_base(BaseChange::Pending(PENDING))
+        .expect("asked");
+    assert_eq!(
+        store
+            .change_cache_base(BaseChange::Advance(NEXT))
+            .map_err(|e| e.kind()),
+        Err(io::ErrorKind::InvalidInput)
+    );
+    disk.fail_sync_of(PRESENT_NAME);
+    disk.release_syncs();
+    assert!(matches!(store.cache_base_changed(true), Some(Err(_))));
+    assert!(store.is_failed());
+    assert!(store.cache_base_changed(true).is_none(), "taken");
+    assert!(store.change_cache_base(BaseChange::Advance(NEXT)).is_err());
 }
