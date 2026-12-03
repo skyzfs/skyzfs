@@ -89,7 +89,7 @@ use skynbd_refs::{ActingRefStore, ObjectRefStore, RefStore};
 use skynbd_store::{ObjectStore, Precondition, S3Store, StoreError};
 use skyzfs_ublk::lifecycle::{LockError, OpenError, Volume};
 use skyzfs_ublk::status::{
-    CheckedShown, LeaseShown, PublishShown, RetiresShown, RuleShown, Text, UploadFigures,
+    CheckedShown, EvictionShown, LeaseShown, PublishShown, RetiresShown, RuleShown, Text, UploadFigures,
     UploadShown, UploadStateShown,
 };
 use skyzfs_upload::{
@@ -998,6 +998,7 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
                 Doing::Syncing => UploadStateShown::Syncing,
                 Doing::Committing => UploadStateShown::Committing,
                 Doing::Stopped => UploadStateShown::Stopped,
+                Doing::NoDescent => UploadStateShown::NoDescent,
             };
             out.cut = cut.unwrap_or(0);
         }
@@ -1012,6 +1013,10 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
             out.wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         }
         State::Stopped => out.state = UploadStateShown::Stopped,
+        State::NoDescent(why) => {
+            out.state = UploadStateShown::NoDescent;
+            out.why = Text::new(why);
+        }
     }
     let f = &shown.figures;
     out.figures = UploadFigures {
@@ -1030,6 +1035,12 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
         zero_blocks: Some(f.zero_blocks),
         not_offered: Some(f.not_offered),
         lost_whole: Some(f.lost_whole),
+        bases_advanced: Some(f.bases_advanced),
+        eviction: Some(match f.eviction {
+            None => EvictionShown::NotTold,
+            Some(true) => EvictionShown::Allowed,
+            Some(false) => EvictionShown::Stopped,
+        }),
     };
     out.checked = match f.checked {
         Checked::Unchecked => CheckedShown::Unchecked,
@@ -1039,6 +1050,7 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
         Checked::Mismatched(Mismatch::HeadMoved) => CheckedShown::HeadMoved,
         Checked::Mismatched(Mismatch::RowV1) => CheckedShown::RowV1,
         Checked::Mismatched(Mismatch::Unreadable) => CheckedShown::Unreadable,
+        Checked::NoDescent => CheckedShown::NoDescent,
     };
     out.rule = match f.last_rule {
         None => RuleShown::None,

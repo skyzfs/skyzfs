@@ -367,10 +367,11 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       is out of reach; one the commit cannot answer (a block not there,
       or a commit or tree node that fails its hash check) fails, and the
       volume is served on. A block around a miss that cannot be read
-      fails no read but its own. A cache volume holds no cuts and
-      uploads nothing (until the delta rule lands): --hold-cuts,
-      --holder, --lease-ttl-s and --serve-without-upload are refused
-      (status 1) for it. --read-ahead-kib is refused (status 1) for a
+      fails no read but its own. A cache volume takes cuts and uploads
+      as any volume: a cut of it holds only the blocks it holds, and
+      goes onto head only where head descends from the commit it was
+      made from; where head does not, uploads stop and status says why
+      (no_descent). --read-ahead-kib is refused (status 1) for a
       volume that is not a cache volume, and a cache volume with no
       file remote is refused (status 1).
 

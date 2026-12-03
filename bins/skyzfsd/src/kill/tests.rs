@@ -506,6 +506,7 @@ fn offered(number: u64, group: u64, itself: bool) -> Uploadable {
         whole: true,
         itself,
         base: None,
+        cache: None,
         rewound: 0,
     }
 }

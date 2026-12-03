@@ -122,7 +122,7 @@ use skynbd_refs::{ActingRefStore, RefStore};
 use skynbd_store::{ObjectStore, Precondition, Result};
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_blk::Buf;
-use skyzfs_local::inplace::{CommittedCut, CutSlice};
+use skyzfs_local::inplace::{BaseChange, CommittedCut, CutSlice};
 use skyzfs_upload::publish::{Found, Progress, Request, Snapshot};
 use skyzfs_upload::{
     Answer, Control, EngineRemote, Local, Observed, Queued, Released, Remote, RemoteError, Retired,
@@ -637,6 +637,14 @@ impl<L: Local> Local for KillLocal<L> {
 
     async fn abandon_all(&mut self) -> Vec<u64> {
         self.inner.abandon_all().await
+    }
+
+    async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
+        self.inner.change_base(change).await
+    }
+
+    async fn allow_eviction(&mut self, allowed: bool) {
+        self.inner.allow_eviction(allowed).await
     }
 }
 
