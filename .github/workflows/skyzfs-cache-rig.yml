@@ -69,6 +69,8 @@ on:
       - tests/kernel/cut_ref.py
       - tests/kernel/replay_check.py
       - tests/kernel/cut_check.py
+      # cut_check.py imports it at module level (N5 of the review of #211).
+      - tests/kernel/logwrites.py
       - tests/kernel/cut_summary.py
       - tests/kernel/cut_watch.py
       - tests/lib/**

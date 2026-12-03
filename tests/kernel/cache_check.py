@@ -23,7 +23,8 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
 - head_at_kill: node B's head right after the kill, against serve 2's
   base B2 (its `skyzfsd volume`). put:1 and pending:1: head is B2, as
   no commit of serve 2's had landed. swap:1 and advance:1: head is a
-  commit whose parent is B2, the first one serve 2 made. ckill: INFO.
+  commit whose parent is B2, the first one serve 2 made. ckill: INFO
+  (the rig's kill lands anywhere).
 - lineage: node B's log at the end reads from head down to the seed's
   head through each commit's parent, and holds the head of the kill:
   nothing of the volume's history was rewritten. At least one commit is
@@ -44,20 +45,28 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   is uploaded again). swap:1: A = U + 1, F = 1 (the pending record
   names the commit, and the start's check advances the base).
   advance:1: A = U, F = 1 (the advanced base was written: the start
-  opens on it). ckill: INFO. A daemon that answered the advance without
-  writing it reads as swap:1 at advance:1.
+  opens on it). ckill: one of those three, (A - U, F) in {(0, 0),
+  (1, 1), (0, 1)}, as the rig's kill lands before a swap, between a swap
+  and its advance, or after the advance (the review of #211, N6). A
+  daemon that answered the advance without writing it reads as swap:1
+  at advance:1.
 - zero_blocks: serve 1 at rest and serve 3 at the end uploaded no block
   as a hole's zeros (upload_zero_blocks 0): a cache volume's absent
   blocks are holes of its image, and a cut that counted them would send
   zeros over the base without moving upload_blocks.
 - delta_bound_serve1: serve 1's first cut is whole, of a volume created
-  with every block absent, so it holds serve 1's writes only: serve 1's
+  with every block absent, so it holds serve 1's writes only, and its
+  delta cuts hold blocks written (fills enter no cut): serve 1's
   upload_blocks is at most the blocks its instance (instances.tsv's
-  first line) applied as writes. INFO where serve 1 uploaded no whole
-  cut.
+  first line) applied as writes, whether or not it made a whole cut.
 - handover: serve 1 came to rest before its stop (kill-pre-drain.txt:
-  idle, no cut held, within the drain's 300 s): the premise of the
-  kill's expectations. ERROR (the rig's) otherwise.
+  upload_state idle and no cut held, what the drain waits for): the
+  premise of the kill's expectations. FAILED otherwise: with no writer
+  and a local object store, a serve 1 that does not come to rest is
+  more likely the daemon than the rig (the review of #211, N1). The
+  lines that rest on it (RESTS_ON_HANDOVER) then read INFO, so that no
+  verdict rests on a kill that may not have landed where the course
+  believes.
 - delta_only: serve 3 uploaded at least one cut; with no whole one
   among them, its last rule is delta. A whole cut is allowed: on a
   cache volume the first cut of a cut state begun anew (a start with
@@ -65,15 +74,17 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   only its present blocks, uploaded as a delta onto the base
   (CutState's present_only, M3.1c; serve 1's first cut was one in run
   47160429413, 102 blocks).
-- delta_bound: no absent block was uploaded. serve 3's upload_blocks is
-  at most the 4 KiB blocks the cache volume's instances applied as
-  writes (the request log, counted with repeats), plus, for each whole
-  cut, the distinct blocks they read or wrote. That term is a rough
-  one: a read that misses fills its whole read-ahead window, which it
-  does not count; no course has made serve 3 cut whole yet. Each of the
-  instances' writes counts, while only serve 3's uploads are judged, so
-  the line catches a gross leak (every block, every absent one), not a
-  few thousand blocks. Where serve 3 counted a mismatch, INFO.
+- delta_bound: a gross leak of absent blocks into serve 3's uploads.
+  serve 3's upload_blocks is at most the 4 KiB blocks the cache
+  volume's instances after serve 1 applied as writes (the request log,
+  counted with repeats; serve 1 came to rest before its stop, so its
+  writes are not uploaded again), plus, for each whole cut, the
+  distinct blocks any instance read or wrote. That term is a rough one:
+  a read that misses fills its whole read-ahead window, which it does
+  not count; no course has made serve 3 cut whole yet. Serve 2's and
+  serve 4's writes count too, while only serve 3's uploads are judged,
+  so the line catches a gross leak (every block, every absent one), not
+  a few thousand blocks. Where serve 3 counted a mismatch, INFO.
 - at_rest: serve 3 at the end: upload_state idle, no cut held,
   upload_checked not no_descent, upload_eviction allowed.
 - nodeb_head: node B imports head read-only and finds the snapshot cend
@@ -85,7 +96,8 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   node B's row then names it: the withdrawn walk from the row's commit
   would descend, exact descent must not; ERROR where either did not),
   nodesc_state (the status says upload_state no_descent and
-  upload_eviction stopped), nodesc_no_commit (head 20 s later is still
+  upload_eviction stopped; INFO where node B moved no head, as nothing
+  was put before the volume to refuse), nodesc_no_commit (head 20 s later is still
   node B's commit: C committed nothing onto a head that does not
   descend from its base).
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
@@ -268,7 +280,12 @@ def touched_blocks(text, dev_bytes):
     a read that misses fills its whole read-ahead window, which the log
     does not name."""
     seen = set()
-    for _op, lo, hi, _pid in _committed(text, dev_bytes):
+    for op, lo, hi, _pid in _committed(text, dev_bytes):
+        # _committed refuses such a range already; a set of every block
+        # of a torn line's range would end the job for memory, not as
+        # the rig's error (N4 of the review of #211).
+        if (hi + 1) * BLOCK > dev_bytes:
+            raise RigError(f'a {op} of blocks {lo} to {hi}, past the volume\'s {dev_bytes} bytes')
         seen.update(range(lo, hi + 1))
     return len(seen)
 
@@ -366,11 +383,13 @@ def judge_course(f):
         out.append(('delta_bound', 'INFO', f'{blocks} blocks uploaded after {mism} mismatches (a mismatch\'s delta '
                     f'holds every present block, fetched ones too); {f["written"]} blocks written'))
     else:
-        bound = f['written'] + (whole or 0) * f['touched']
+        after = f['written'] - f['written_1']
+        bound = after + (whole or 0) * f['touched']
         ok = blocks <= bound
         out.append(('delta_bound', 'ok' if ok else 'FAILED',
                     f'{blocks} blocks uploaded by serve 3 in {up} cuts ({whole} whole), at most {bound}: '
-                    f'{f["written"]} 4 KiB blocks applied as writes on the cache volume, and {f["touched"]} '
+                    f'{after} 4 KiB blocks applied as writes on the cache volume after serve 1 '
+                    f'({f["written"]} in all, less serve 1\'s {f["written_1"]}), and {f["touched"]} '
                     'read or written for each whole cut' + ('' if ok else ': more, so absent blocks went up')))
     bad = []
     if st.get('upload_state') != 'idle':
@@ -395,7 +414,10 @@ HOOK_LINES = {'put:1': re.compile(r'after segment PUT 1 landed'),
               'advance:1': re.compile(r'after base advance 1 \(to ([0-9a-f]{12,64})\) was synced')}
 # What serve 3 finds at its start, by point: upload_bases_advanced less
 # uploaded, and upload_found_committed (B1 of #211's review).
-START_FOUND = {'put:1': (0, 0), 'pending:1': (0, 0), 'swap:1': (1, 1), 'advance:1': (0, 1)}
+# The rig's kill (ckill) lands before a swap, between a swap and its
+# advance, or after the advance: one of the three (N6 of the review).
+START_FOUND = {'put:1': {(0, 0)}, 'pending:1': {(0, 0)}, 'swap:1': {(1, 1)}, 'advance:1': {(0, 1)},
+               'kill': {(0, 0), (1, 1), (0, 1)}}
 
 
 def judge_start_found(point, st):
@@ -406,10 +428,10 @@ def judge_start_found(point, st):
     if None in (adv, up, found):
         return 'start_found', 'FAILED', f'serve 3\'s status does not say: {seen}'
     want = START_FOUND[point]
-    ok = (adv - up, found) == want
+    ok = (adv - up, found) in want
     return ('start_found', 'ok' if ok else 'FAILED',
             f'{seen}: advanced less uploaded {adv - up}, found {found}'
-            + ('' if ok else f'; at {point} the start must find {want[0]} and {want[1]}'
+            + ('' if ok else f'; at {point} the start must find one of {sorted(want)}'
                + (' (the advance was not written: the start recovered through the pending record)'
                   if point == 'advance:1' and (adv - up, found) == (1, 1) else '')))
 
@@ -427,13 +449,12 @@ def judge_zero_blocks(pre, st):
 
 
 def judge_serve1(f):
-    """delta_bound_serve1: serve 1's whole cut holds serve 1's writes only."""
+    """delta_bound_serve1: serve 1's cuts, its whole one included, hold
+    serve 1's writes only."""
     pre = f.get('pre_drain', {})
     blocks, whole = num(pre, 'upload_blocks'), num(pre, 'uploaded_whole')
     if blocks is None or whole is None:
         return 'delta_bound_serve1', 'ERROR', 'serve 1\'s status at rest says no upload_blocks or uploaded_whole'
-    if whole < 1:
-        return 'delta_bound_serve1', 'INFO', f'serve 1 uploaded no whole cut ({blocks} blocks): nothing to judge'
     ok = blocks <= f['written_1']
     return ('delta_bound_serve1', 'ok' if ok else 'FAILED',
             f'serve 1 uploaded {blocks} blocks ({whole} whole), at most the {f["written_1"]} it applied as writes'
@@ -441,12 +462,29 @@ def judge_serve1(f):
 
 
 def judge_handover(pre):
-    """The premise of the kill: serve 1 at rest before its stop."""
-    secs = num(pre, 'seconds')
-    ok = pre.get('upload_state') == 'idle' and pre.get('cuts_held') == '0' and secs is not None and secs < 300
-    return ('handover', 'ok' if ok else 'ERROR',
-            f'serve 1 before its stop: {pre.get("upload_state")}, {pre.get("cuts_held")} held, after {secs} s'
-            + ('' if ok else ': the handover was not at rest, and the kill\'s expectations rest on it'))
+    """The premise of the kill: serve 1 at rest before its stop, as the
+    drain waited for it (upload_state idle, no cut held)."""
+    ok = pre.get('upload_state') == 'idle' and pre.get('cuts_held') == '0'
+    return ('handover', 'ok' if ok else 'FAILED',
+            f'serve 1 before its stop: {pre.get("upload_state")}, {pre.get("cuts_held")} held, after '
+            f'{pre.get("seconds")} s' + ('' if ok else ': serve 1 did not come to rest, and the lines that rest on '
+                                         'the kill landing where the course believes read INFO'))
+
+
+# The lines whose expectations rest on serve 1 at rest before its stop:
+# with its cuts still to upload, serve 2's start can make an advance the
+# hook counts, and serve 3 can upload serve 1's writes (N1 of the
+# review of #211).
+RESTS_ON_HANDOVER = ('killed_at_point', 'head_at_kill', 'cut_not_uploaded_twice', 'start_found', 'delta_bound')
+
+
+def rest_on_handover(handover, lines):
+    """A course's lines, with those that rest on the handover INFO where
+    it failed (an ERROR, the rig's own, stays)."""
+    if handover[1] == 'ok':
+        return lines
+    return [(k, 'INFO', f'{v}, not judged (handover failed): {d}')
+            if k in RESTS_ON_HANDOVER and v != 'ERROR' else (k, v, d) for k, v, d in lines]
 
 
 def judge_start(f):
@@ -518,13 +556,17 @@ def judge_nodesc(f):
         out.append(('nodesc_moved', 'ok', f'node B\'s commit {short(m)}, and its row names it'))
     st = f['state']
     bad = []
-    if st.get('upload_state') != 'no_descent':
+    if not m:
+        out.append(('nodesc_state', 'INFO', f'node B moved no head, so nothing was refused: upload_state '
+                                            f'{st.get("upload_state")}, upload_eviction {st.get("upload_eviction")}'))
+    elif st.get('upload_state') != 'no_descent':
         bad.append(f'upload_state {st.get("upload_state")}')
-    if st.get('upload_eviction') != 'stopped':
+    if m and st.get('upload_eviction') != 'stopped':
         bad.append(f'upload_eviction {st.get("upload_eviction")}')
-    out.append(('nodesc_state', 'FAILED' if bad else 'ok',
-                '; '.join(bad) + ', not no_descent and stopped' if bad else
-                f'no_descent, eviction stopped, upload_checked {st.get("upload_checked")}'))
+    if m:
+        out.append(('nodesc_state', 'FAILED' if bad else 'ok',
+                    '; '.join(bad) + ', not no_descent and stopped' if bad else
+                    f'no_descent, eviction stopped, upload_checked {st.get("upload_checked")}'))
     if m is None:
         out.append(('nodesc_no_commit', 'ERROR', f'head 20 s on {short(f["after_head"])}, and node B made no commit '
                                                  'to hold it against'))
@@ -632,8 +674,9 @@ def judge(name, rdir, dev_bytes, rep, node_b):
             rep.put(*line)
         return
     f = kill_facts(rdir, cdir, name, dev_bytes)
-    rep.put(*judge_handover(f['pre_drain']))
-    for line in judge_course(f):
+    handover = judge_handover(f['pre_drain'])
+    rep.put(*handover)
+    for line in rest_on_handover(handover, judge_course(f)):
         rep.put(*line)
     import nodeb_check
     node = node_b(rdir)
