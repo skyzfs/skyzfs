@@ -85,6 +85,8 @@ on:
       - tests/kernel/hold_write.c
       - tests/kernel/test_agent_*
       - tests/kernel/cut-record.sh
+      # cut-record.sh sources it for every course.
+      - tests/kernel/cache-record.sh
       - tests/kernel/nodeb_check.py
       - tests/kernel/cut_daemon_check.py
       - tests/kernel/publish_check.py

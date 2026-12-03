@@ -15,6 +15,8 @@
 //! skyzfs-nodeb set-row --endpoint URL --bucket B --volume NAME --row ROW [--expect-row ROW]
 //! skyzfs-nodeb snap-row --endpoint URL --bucket B --volume NAME --snapshot T [--out FILE]
 //! skyzfs-nodeb move-snap --endpoint URL --bucket B --volume NAME --snapshot T --to REF
+//! skyzfs-nodeb log  --endpoint URL --bucket B --volume NAME
+//! skyzfs-nodeb copy-ref --endpoint URL --bucket B --volume NAME --ref REF --to NAME2
 //! ```
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
@@ -96,6 +98,20 @@
 //!   with 3; where `snap/T` changed after the read, `snap raced` and 6;
 //!   where REF names FROM already, it is a usage error.
 //!
+//! - `log` (M3.1c, the cache-volume course): head and its ancestors,
+//!   one line each from head down, `commit HEX PARENT GROUP EPOCH`
+//!   (`none` for a parent or a group not there), read through the
+//!   parents until a commit has none, at most [`LOG_LIMIT`] commits;
+//!   `commit none` where there is no head. Each commit's bytes must
+//!   hash to its name; a commit not there, that does not decode or does
+//!   not hash to its name ends with 4, after the lines before it.
+//! - `copy-ref` (M3.1c): makes the ref NAME2, which must not be there,
+//!   name the commit that REF names, in one transaction, and prints
+//!   `ref copied REF NAME2 HEX`: the rig keeps a cache volume's base
+//!   under a name of its own, for node B's control that reads the base
+//!   and not head. Where REF is not there, `ref none REF` and 3; where
+//!   NAME2 is there already, `ref there NAME2` and 6.
+//!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
 //! for a row of either version with that cut (the rig reads a row's cut
@@ -107,8 +123,10 @@
 //! moved`, and ends with 6. The caller reads again and acts on what it
 //! finds (the review of #119, G2).
 //!
-//! Exit 0: done. Exit 6: `--expect-row` did not hold, or `snap/T`
-//! moved under `move-snap`. Exit 3: `get` or `move-snap` found no such ref. Exit 4: `get` found
+//! Exit 0: done. Exit 6: `--expect-row` did not hold, `snap/T`
+//! moved under `move-snap`, or `copy-ref`'s NAME2 is there. Exit 3:
+//! `get`, `move-snap` or `copy-ref` found no such ref. Exit 4: `log`
+//! could not read a commit, or `get` found
 //! the ref and the bucket does not hold its content: an object it needs
 //! is not there, does not decode, or is corrupt. For the rig that is a
 //! verdict against what put the volume there, not its own error. Exit
@@ -198,6 +216,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         "set-row" => &[("--row", &a.row)],
         "snap-row" => &[("--snapshot", &a.snapshot)],
         "move-snap" => &[("--snapshot", &a.snapshot), ("--to", &a.to)],
+        "log" => &[],
+        "copy-ref" => &[("--ref", &a.reference), ("--to", &a.to)],
         c => return Err(format!("unknown command {c}")),
     };
     for (name, v) in need {
@@ -1124,13 +1144,186 @@ async fn get(a: &Args) -> Result<u8, String> {
     Ok(exit_code(&g))
 }
 
+/// The most commits `log` reads: a course makes tens.
+const LOG_LIMIT: usize = 10_000;
+
+/// One commit of `log`: its name, its parent, its group, its epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Logged {
+    commit: [u8; 32],
+    parent: Option<[u8; 32]>,
+    group: Option<u64>,
+    epoch: u64,
+}
+
+/// `log`'s line for a commit.
+fn logged_line(c: &Logged) -> String {
+    let parent = c.parent.map_or("none".to_string(), |p| hex(&p));
+    let group = c.group.map_or("none".to_string(), |g| g.to_string());
+    format!("commit\t{}\t{parent}\t{group}\t{}", hex(&c.commit), c.epoch)
+}
+
+/// What `log` read: head and its ancestors, from head down, and why it
+/// stopped short where it did (a commit it could not read), or None.
+#[derive(Debug, PartialEq, Eq)]
+struct Log {
+    commits: Vec<Logged>,
+    unreadable: Option<String>,
+}
+
+/// `log` on any store.
+async fn log_on<S: ObjectStore + Clone + 'static>(
+    store: &S,
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+) -> Result<Log, String> {
+    use skynbd_format::{Codec, Commit};
+    let mut commits = Vec::new();
+    let mut next = refs
+        .get(vol, "head")
+        .await
+        .map_err(|e| format!("refs: {e}"))?
+        .map(|v| v.commit);
+    while let Some(hash) = next {
+        if commits.len() >= LOG_LIMIT {
+            return Err(format!("more than {LOG_LIMIT} commits below head"));
+        }
+        let key = skynbd_engine::keys::commit(vol, &hash);
+        let bytes = match store.get(&key, None).await {
+            Ok(b) => b,
+            Err(skynbd_store::StoreError::NotFound(_)) => {
+                return Ok(Log {
+                    commits,
+                    unreadable: Some(format!("the commit {} is not there", hex(&hash))),
+                })
+            }
+            Err(e) => return Err(format!("get {key}: {e}")),
+        };
+        if blake3::hash(&bytes).as_bytes() != &hash {
+            return Ok(Log {
+                commits,
+                unreadable: Some(format!(
+                    "the commit {} holds bytes of another hash",
+                    hex(&hash)
+                )),
+            });
+        }
+        let c = match Commit::decode(&bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(Log {
+                    commits,
+                    unreadable: Some(format!("the commit {} does not decode: {e}", hex(&hash))),
+                })
+            }
+        };
+        commits.push(Logged {
+            commit: hash,
+            parent: c.parent,
+            group: c.group,
+            epoch: c.epoch,
+        });
+        next = c.parent;
+    }
+    Ok(Log {
+        commits,
+        unreadable: None,
+    })
+}
+
+async fn log(a: &Args) -> Result<u8, String> {
+    let (store, refs) = open(a).await?;
+    let got = log_on(&store, &refs, volume_id(&a.volume)).await?;
+    if got.commits.is_empty() && got.unreadable.is_none() {
+        println!("commit\tnone");
+    }
+    for c in &got.commits {
+        println!("{}", logged_line(c));
+    }
+    Ok(match got.unreadable {
+        None => 0,
+        Some(why) => {
+            eprintln!("skyzfs-nodeb: log of {}: {why}", a.volume);
+            4
+        }
+    })
+}
+
+/// What `copy-ref` did.
+#[derive(Debug, PartialEq, Eq)]
+enum Copied {
+    /// NAME2 now names this commit.
+    Made([u8; 32]),
+    /// REF is not there.
+    Absent,
+    /// NAME2 is there already (or came to be under the transaction).
+    There,
+}
+
+/// `copy-ref` on any store's refs.
+async fn copy_ref_on<S: ObjectStore + Clone + 'static>(
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+    from: &str,
+    to: &str,
+) -> Result<Copied, String> {
+    if from == to {
+        return Err(format!("copy-ref --ref {from} --to {to}: the same name"));
+    }
+    if refs
+        .get(vol, to)
+        .await
+        .map_err(|e| format!("refs {to}: {e}"))?
+        .is_some()
+    {
+        return Ok(Copied::There);
+    }
+    let Some(v) = refs
+        .get(vol, from)
+        .await
+        .map_err(|e| format!("refs {from}: {e}"))?
+    else {
+        return Ok(Copied::Absent);
+    };
+    let ops = vec![RefOp::CasRef {
+        name: to.to_string(),
+        expected: None,
+        new_commit: Some(v.commit),
+    }];
+    match refs
+        .transact(vol, ops)
+        .await
+        .map_err(|e| format!("copy {from} to {to}: {e}"))?
+    {
+        TxnOutcome::Committed => Ok(Copied::Made(v.commit)),
+        TxnOutcome::Conflict { .. } => Ok(Copied::There),
+    }
+}
+
+/// `copy-ref`'s line and exit status.
+fn copied_said(from: &str, to: &str, done: &Copied) -> (String, u8) {
+    match done {
+        Copied::Made(c) => (format!("ref\tcopied\t{from}\t{to}\t{}", hex(c)), 0),
+        Copied::Absent => (format!("ref\tnone\t{from}"), 3),
+        Copied::There => (format!("ref\tthere\t{to}"), 6),
+    }
+}
+
+async fn copy_ref(a: &Args) -> Result<u8, String> {
+    let (_, refs) = open(a).await?;
+    let done = copy_ref_on(&refs, volume_id(&a.volume), &a.reference, &a.to).await?;
+    let (line, code) = copied_said(&a.reference, &a.to, &done);
+    println!("{line}");
+    Ok(code)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|log|copy-ref (see the source's header)");
             return ExitCode::from(2);
         }
     };
@@ -1145,6 +1338,8 @@ async fn main() -> ExitCode {
         "set-row" => set_row(&a).await,
         "snap-row" => snap_row(&a).await.map(|()| 0),
         "move-snap" => move_snap(&a).await,
+        "log" => log(&a).await,
+        "copy-ref" => copy_ref(&a).await,
         _ => get(&a).await,
     };
     match r {
@@ -1830,6 +2025,165 @@ mod tests {
             .await
             .expect("move-head")
             .expect("its head")
+    }
+
+    /// `log` walks head's parents to the first commit, from head down,
+    /// each with its group: the cache course reads a volume's lineage
+    /// from it (M3.1c).
+    #[tokio::test]
+    async fn log_reads_head_and_its_ancestors_in_order() {
+        let (store, refs, vol, _) = put_small("log").await;
+        let first = named(&refs, vol, "head").await.expect("head");
+        let second = new_head(&store, vol, 7).await;
+        let third = new_head(&store, vol, 9).await;
+        let fresh = ObjectRefStore::new(store.clone());
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        assert_eq!(got.unreadable, None);
+        // put's volume begins with commits of its own below `first`.
+        let names: Vec<_> = got.commits.iter().map(|c| c.commit).collect();
+        assert_eq!(names[..3], [third, second, first]);
+        for w in got.commits.windows(2) {
+            assert_eq!(w[0].parent, Some(w[1].commit));
+        }
+        assert_eq!(got.commits.last().expect("a root").parent, None);
+        assert_eq!(got.commits[0].group, Some(9));
+        assert_eq!(got.commits[1].group, Some(7));
+        assert_eq!(
+            logged_line(&got.commits[0]),
+            format!(
+                "commit\t{}\t{}\t9\t{}",
+                hex(&third),
+                hex(&second),
+                got.commits[0].epoch
+            )
+        );
+        assert!(logged_line(got.commits.last().expect("a root")).contains("\tnone\t"));
+    }
+
+    /// A commit below head that is not there, or holds another commit's
+    /// bytes, stops the log there, with the lines before it.
+    #[tokio::test]
+    async fn log_stops_at_a_commit_it_cannot_read() {
+        let (store, refs, vol, _) = put_small("log-gone").await;
+        let first = named(&refs, vol, "head").await.expect("head");
+        let second = new_head(&store, vol, 7).await;
+        let key = skynbd_engine::keys::commit(vol, &first);
+        let bytes = store.get(&key, None).await.expect("get");
+        store.delete(&key).await.expect("delete");
+        let fresh = ObjectRefStore::new(store.clone());
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        assert_eq!(got.commits.len(), 1);
+        assert_eq!(got.commits[0].commit, second);
+        assert!(got.unreadable.expect("why").contains("is not there"));
+        // Another commit's bytes under its name.
+        let other = skynbd_engine::keys::commit(vol, &second);
+        let theirs = store.get(&other, None).await.expect("get");
+        store.put(&key, theirs).await.expect("put");
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        assert!(got
+            .unreadable
+            .expect("why")
+            .contains("bytes of another hash"));
+        store.put(&key, bytes).await.expect("put back");
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        assert_eq!(got.unreadable, None);
+        assert_eq!(
+            got.commits[..2]
+                .iter()
+                .map(|c| c.commit)
+                .collect::<Vec<_>>(),
+            [second, first]
+        );
+    }
+
+    /// No head: an empty log.
+    #[tokio::test]
+    async fn log_of_a_volume_with_no_head_is_empty() {
+        let store = skynbd_store::MemoryStore::new();
+        let refs = ObjectRefStore::new(store.clone());
+        let got = log_on(&store, &refs, volume_id("log-none"))
+            .await
+            .expect("log");
+        assert_eq!(
+            got,
+            Log {
+                commits: vec![],
+                unreadable: None
+            }
+        );
+    }
+
+    /// `copy-ref` makes a new ref name REF's commit and touches nothing
+    /// else; it refuses a name that is there and a REF that is not.
+    #[tokio::test]
+    async fn copy_ref_names_the_commit_under_a_new_name_only() {
+        let (store, refs, vol, _) = put_small("copy-ref").await;
+        let head = named(&refs, vol, "head").await.expect("head");
+        let before = refs.list(vol).await.expect("list");
+        let fresh = ObjectRefStore::new(store.clone());
+        assert_eq!(
+            copy_ref_on(&fresh, vol, "head", "rig-base").await,
+            Ok(Copied::Made(head))
+        );
+        let after = ObjectRefStore::new(store.clone());
+        assert_eq!(named(&after, vol, "rig-base").await, Some(head));
+        let listed = after.list(vol).await.expect("list");
+        assert_eq!(listed.len(), before.len() + 1);
+        for (n, v) in &before {
+            assert!(
+                listed.iter().any(|(m, w)| m == n && w.commit == v.commit),
+                "{n} changed"
+            );
+        }
+        // head moves on; rig-base stays.
+        let moved = new_head(&store, vol, 3).await;
+        let later = ObjectRefStore::new(store.clone());
+        assert_eq!(named(&later, vol, "rig-base").await, Some(head));
+        assert_eq!(named(&later, vol, "head").await, Some(moved));
+        assert_eq!(
+            copy_ref_on(&later, vol, "head", "rig-base").await,
+            Ok(Copied::There)
+        );
+        assert_eq!(named(&later, vol, "rig-base").await, Some(head));
+        assert_eq!(
+            copy_ref_on(&later, vol, "snap/none", "rig-x").await,
+            Ok(Copied::Absent)
+        );
+        assert_eq!(named(&later, vol, "rig-x").await, None);
+        assert!(copy_ref_on(&later, vol, "head", "head").await.is_err());
+    }
+
+    #[test]
+    fn copy_ref_says_what_it_did() {
+        let c = [3u8; 32];
+        assert_eq!(
+            copied_said("head", "rig-base", &Copied::Made(c)),
+            (format!("ref\tcopied\thead\trig-base\t{}", hex(&c)), 0)
+        );
+        assert_eq!(
+            copied_said("head", "b", &Copied::Absent),
+            ("ref\tnone\thead".into(), 3)
+        );
+        assert_eq!(
+            copied_said("head", "b", &Copied::There),
+            ("ref\tthere\tb".into(), 6)
+        );
+    }
+
+    #[test]
+    fn log_and_copy_ref_take_their_options() {
+        let base = |cmd: &str, more: &[&str]| {
+            let mut v: Vec<String> = [cmd, "--endpoint", "e", "--bucket", "b", "--volume", "v"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            v.extend(more.iter().map(|s| s.to_string()));
+            parse(&v)
+        };
+        assert!(base("log", &[]).is_ok());
+        assert!(base("copy-ref", &["--ref", "head", "--to", "rig-base"]).is_ok());
+        assert!(base("copy-ref", &["--ref", "head"]).is_err());
+        assert!(base("copy-ref", &["--to", "x"]).is_err());
     }
 
     #[tokio::test]
