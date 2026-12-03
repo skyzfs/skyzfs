@@ -1,0 +1,518 @@
+use super::*;
+
+const ID: [u8; 16] = *b"a present volume";
+const BOOT: [u8; 16] = *b"the first boot..";
+const LATER: [u8; 16] = *b"a later boot....";
+
+/// A volume of 300 chunks and a short last one: seven pages of slots.
+fn shape() -> Shape {
+    Shape::for_volume(ID, 299 * CHUNK_BLOCKS + 10)
+}
+
+/// The file as `writes` leave it, from zeros.
+fn file(shape: Shape, writes: &[(u64, Buf)]) -> Vec<u8> {
+    let mut bytes = vec![0; shape.file_len() as usize];
+    put(&mut bytes, writes);
+    bytes
+}
+
+fn put(bytes: &mut [u8], writes: &[(u64, Buf)]) {
+    for (at, image) in writes {
+        bytes[*at as usize..*at as usize + PAGE].copy_from_slice(image);
+    }
+}
+
+fn present(map: &PresentMap) -> Vec<u64> {
+    (0..map.shape().blocks)
+        .filter(|&b| map.is_present(b))
+        .collect()
+}
+
+#[test]
+fn the_shape_is_a_slot_for_each_chunk_until_m3_8() {
+    let shape = shape();
+    assert_eq!(SLOTS_PER_PAGE, 50);
+    assert_eq!(shape.chunks(), 300);
+    assert_eq!(shape.slots, 300);
+    assert_eq!(shape.slot_pages(), 6);
+    assert_eq!(shape.file_len(), 7 * 3 * 4096);
+}
+
+#[test]
+fn a_new_map_is_written_whole_once_and_read_back_empty() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let writes = map.write_begin();
+    assert_eq!(writes.len() as u64, shape.pages());
+    // The first copy of each page.
+    for (p, (at, _)) in writes.iter().enumerate() {
+        assert_eq!(*at, p as u64 * COPIES * PAGE as u64);
+    }
+    assert!(!map.has_dirty());
+    let read = PresentMap::read(&file(shape, &writes), shape, Mutants::default()).unwrap();
+    assert_eq!(read.boot(), BOOT);
+    assert_eq!(read.base(), None);
+    assert!(present(&read).is_empty());
+    assert_eq!(read.figures(), (0, 0));
+}
+
+#[test]
+fn marks_are_read_back_and_runs_split_by_presence() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let mut bytes = file(shape, &map.write_begin());
+    assert_eq!(map.mark(250, 20), Ok(true));
+    assert_eq!(
+        map.mark(255, 3),
+        Ok(false),
+        "present blocks keep their marks"
+    );
+    assert_eq!(map.mark(299 * CHUNK_BLOCKS + 8, 100), Ok(true));
+    let writes = map.write_begin();
+    // Chunks 0 and 1 share page 1; chunk 299 is on page 6.
+    let pages: Vec<u64> = writes
+        .iter()
+        .map(|(at, _)| at / PAGE as u64 / COPIES)
+        .collect();
+    assert_eq!(pages, vec![1, 6]);
+    put(&mut bytes, &writes);
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    let end = shape.blocks;
+    let mut expected: Vec<u64> = (250..270).collect();
+    expected.extend(end - 2..end);
+    assert_eq!(present(&read), expected);
+    assert_eq!(
+        read.runs(240, 40),
+        vec![(240, 10, false), (250, 20, true), (270, 10, false)]
+    );
+    assert_eq!(
+        read.runs(end - 4, 10),
+        vec![(end - 4, 2, false), (end - 2, 2, true)]
+    );
+    assert!(read.all_present(252, 18));
+    assert!(!read.all_present(249, 2));
+    assert_eq!(read.figures(), (22, 3));
+}
+
+#[test]
+fn the_same_boot_keeps_tentative_marks_and_another_drops_them() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let mut bytes = file(shape, &map.write_begin());
+    map.mark(0, 8).unwrap();
+    let firming = map.firm_begin();
+    map.firm(firming);
+    put(&mut bytes, &map.write_begin());
+    // Written again while present, blocks 4 to 7 keep their firm mark
+    // only, and nothing is to write.
+    assert_eq!(map.mark(4, 4), Ok(false));
+    assert!(!map.has_dirty());
+    map.mark(10, 2).unwrap();
+    map.mark(CHUNK_BLOCKS * 5, 3).unwrap();
+    put(&mut bytes, &map.write_begin());
+
+    let mut same = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(same.take_up(BOOT), TakeUp::SameBoot);
+    assert_eq!(present(&same).len(), 13);
+    assert!(same.has_tentative());
+    let firming = same.firm_begin();
+    same.firm(firming);
+    assert!(!same.has_tentative());
+    assert_eq!(present(&same).len(), 13);
+
+    let mut other = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    let runs = other.take_up(LATER);
+    assert_eq!(
+        runs,
+        TakeUp::OtherBoot(vec![(10, 2), (CHUNK_BLOCKS * 5, 3)])
+    );
+    assert_eq!(present(&other), (0..8).collect::<Vec<_>>());
+    assert_eq!(other.boot(), LATER);
+    // Chunk 5's slot is free again, and written so.
+    assert_eq!(other.figures(), (8, 1));
+    put(&mut bytes, &other.write_begin());
+    let again = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(again.boot(), LATER);
+    assert_eq!(present(&again), (0..8).collect::<Vec<_>>());
+    assert!(!again.has_tentative());
+}
+
+#[test]
+fn a_take_up_names_its_boot_in_the_header() {
+    let shape = shape();
+    for (mutants, named) in [
+        (Mutants::default(), true),
+        (Mutants(Mutants::PRESENT_BOOT_UNRECORDED), false),
+    ] {
+        let mut map = PresentMap::new(shape, BOOT, mutants);
+        let mut bytes = file(shape, &map.write_begin());
+        let mut later = PresentMap::read(&bytes, shape, mutants).unwrap();
+        later.take_up(LATER);
+        put(&mut bytes, &later.write_begin());
+        let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+        assert_eq!(read.boot() == LATER, named, "{mutants:?}");
+    }
+}
+
+#[test]
+fn tentative_marks_are_dropped_in_another_boot_unless_trusted() {
+    let shape = shape();
+    for (mutants, kept) in [
+        (Mutants::default(), false),
+        (Mutants(Mutants::PRESENT_TENTATIVE_TRUSTED), true),
+    ] {
+        let mut map = PresentMap::new(shape, BOOT, mutants);
+        map.mark(3, 1).unwrap();
+        let bytes = file(shape, &map.write_begin());
+        let mut read = PresentMap::read(&bytes, shape, mutants).unwrap();
+        read.take_up(LATER);
+        assert_eq!(read.is_present(3), kept, "{mutants:?}");
+    }
+}
+
+#[test]
+fn a_sync_of_the_image_makes_firm_only_what_was_tentative_when_it_began() {
+    let shape = shape();
+    for (mutants, firmed) in [
+        (Mutants::default(), false),
+        (Mutants(Mutants::PRESENT_FIRM_UNSNAPPED), true),
+    ] {
+        let mut map = PresentMap::new(shape, BOOT, mutants);
+        map.mark(0, 1).unwrap();
+        let firming = map.firm_begin();
+        assert!(!firming.is_empty());
+        // Written while the image's sync runs.
+        map.mark(1, 1).unwrap();
+        map.firm(firming);
+        let bytes = file(shape, &map.write_begin());
+        let mut read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+        read.take_up(LATER);
+        assert!(read.is_present(0));
+        assert_eq!(read.is_present(1), firmed, "{mutants:?}");
+    }
+    let map = PresentMap::new(shape, BOOT, Mutants::default());
+    assert!(map.firm_begin().is_empty(), "a flush with no new marks");
+}
+
+#[test]
+fn a_mark_writes_its_page_unless_the_mutant_says_not() {
+    let shape = shape();
+    for (mutants, written) in [
+        (Mutants::default(), true),
+        (Mutants(Mutants::PRESENT_MARK_UNWRITTEN), false),
+    ] {
+        let mut map = PresentMap::new(shape, BOOT, mutants);
+        let mut bytes = file(shape, &map.write_begin());
+        map.mark(60 * CHUNK_BLOCKS, 1).unwrap();
+        put(&mut bytes, &map.write_begin());
+        let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+        assert_eq!(read.is_present(60 * CHUNK_BLOCKS), written, "{mutants:?}");
+    }
+}
+
+#[test]
+fn a_full_table_marks_nothing() {
+    let shape = Shape {
+        identity: ID,
+        blocks: 10 * CHUNK_BLOCKS,
+        slots: 2,
+    };
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let mut bytes = file(shape, &map.write_begin());
+    assert_eq!(map.mark(0, 1), Ok(true));
+    put(&mut bytes, &map.write_begin());
+    // Chunks 3 and 4: one slot is free, two are needed.
+    assert_eq!(
+        map.mark(3 * CHUNK_BLOCKS, 2 * CHUNK_BLOCKS),
+        Err(Full { chunk: 4 })
+    );
+    assert!(!map.has_dirty());
+    assert_eq!(present(&map), vec![0]);
+    // Chunk 3 alone fits, in the first free slot (its own place is
+    // past the table).
+    assert_eq!(map.mark(3 * CHUNK_BLOCKS, 1), Ok(true));
+    assert_eq!(map.mark(4 * CHUNK_BLOCKS, 1), Err(Full { chunk: 4 }));
+    // Marks in chunks that have a slot go on.
+    assert_eq!(map.mark(1, 1), Ok(true));
+    put(&mut bytes, &map.write_begin());
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(present(&read), vec![0, 1, 3 * CHUNK_BLOCKS]);
+}
+
+#[test]
+fn the_reader_takes_the_newest_whole_copy() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let mut bytes = file(shape, &map.write_begin());
+    map.sync_begin();
+    map.synced(true);
+    map.mark(0, 1).unwrap();
+    let first = map.write_begin();
+    put(&mut bytes, &first);
+    map.mark(1, 1).unwrap();
+    let second = map.write_begin();
+    assert_ne!(first[0].0, second[0].0, "another copy");
+    put(&mut bytes, &second);
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(present(&read), vec![0, 1]);
+    // The newest torn: the one before it.
+    let mut torn = bytes.clone();
+    let at = second[0].0 as usize;
+    // Its checksum alone: a torn page whose content reads as a whole
+    // one's.
+    torn[at + SUM_AT..at + PAGE]
+        .iter_mut()
+        .for_each(|b| *b ^= 0xff);
+    let read = PresentMap::read(&torn, shape, Mutants::default()).unwrap();
+    assert_eq!(present(&read), vec![0]);
+    // Trusted torn, a page's checksum is not looked at.
+    let trusting = PresentMap::read(&torn, shape, Mutants(Mutants::PRESENT_TORN_TRUSTED));
+    assert!(trusting.is_ok_and(|m| m.is_present(1)));
+    // A whole copy written for another page is not this page's.
+    let mut moved = bytes.clone();
+    let from = second[0].0 as usize;
+    let to = 2 * COPIES as usize * PAGE + 2 * PAGE;
+    let page = moved[from..from + PAGE].to_vec();
+    moved[to..to + PAGE].copy_from_slice(&page);
+    let read = PresentMap::read(&moved, shape, Mutants::default()).unwrap();
+    assert_eq!(present(&read), vec![0, 1]);
+}
+
+#[test]
+fn a_page_no_copy_of_which_is_whole_refuses_the_start() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let mut bytes = file(shape, &map.write_begin());
+    let page = 3;
+    for c in 0..COPIES {
+        let at = ((page * COPIES + c) as usize) * PAGE;
+        bytes[at + 100] ^= 1;
+    }
+    assert_eq!(
+        PresentMap::read(&bytes, shape, Mutants::default()).unwrap_err(),
+        Unreadable::Torn(3)
+    );
+}
+
+#[test]
+fn another_version_identity_or_shape_is_refused() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let bytes = file(shape, &map.write_begin());
+    assert_eq!(
+        PresentMap::read(&bytes[..PAGE], shape, Mutants::default()).unwrap_err(),
+        Unreadable::Missing
+    );
+    let mut longer = bytes.clone();
+    longer.extend_from_slice(&[0; PAGE]);
+    assert_eq!(
+        PresentMap::read(&longer, shape, Mutants::default()).unwrap_err(),
+        Unreadable::Shape
+    );
+    // The version is read before the checksum.
+    let mut version = bytes.clone();
+    version[24..28].copy_from_slice(&7u32.to_le_bytes());
+    assert_eq!(
+        PresentMap::read(&version, shape, Mutants::default()).unwrap_err(),
+        Unreadable::Version(7)
+    );
+    let other = Shape {
+        identity: *b"another volume..",
+        ..shape
+    };
+    assert_eq!(
+        PresentMap::read(&bytes, other, Mutants::default()).unwrap_err(),
+        Unreadable::Identity
+    );
+    let fewer = Shape {
+        slots: shape.slots - 1,
+        ..shape
+    };
+    let mut map = PresentMap::new(fewer, BOOT, Mutants::default());
+    let bytes = file(fewer, &map.write_begin());
+    let mut padded = bytes.clone();
+    padded.resize(shape.file_len() as usize, 0);
+    // Same length, another table size.
+    assert_eq!(fewer.file_len(), shape.file_len());
+    assert_eq!(
+        PresentMap::read(&padded, shape, Mutants::default()).unwrap_err(),
+        Unreadable::Shape
+    );
+}
+
+#[test]
+fn content_no_write_makes_is_refused() {
+    let shape = shape();
+    type Corrupt = (&'static str, fn(&mut Slot));
+    let cases: [Corrupt; 4] = [
+        ("flags, which this version sets none of", |s| s.flags = 1),
+        ("past the volume", |s| s.chunk = 300),
+        ("marks past the end", |s| {
+            s.chunk = 299;
+            s.firm[0] = 1 << 10;
+        }),
+        ("free with marks", |s| {
+            s.chunk = FREE;
+            s.firm[0] = 1;
+        }),
+    ];
+    for (name, damage) in cases {
+        let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+        map.mark(0, 1).unwrap();
+        let index = map.by_chunk[&0];
+        damage(&mut map.slots[index]);
+        let bytes = file(shape, &map.write_begin());
+        assert!(
+            matches!(
+                PresentMap::read(&bytes, shape, Mutants::default()),
+                Err(Unreadable::Format(_))
+            ),
+            "{name}"
+        );
+    }
+    // Two slots for one chunk.
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    map.mark(0, 1).unwrap();
+    map.slots[1] = map.slots[0];
+    let bytes = file(shape, &map.write_begin());
+    assert!(matches!(
+        PresentMap::read(&bytes, shape, Mutants::default()),
+        Err(Unreadable::Format(_))
+    ));
+}
+
+/// Bytes version 1 leaves zero, in the header, after a page's last
+/// slot, and in the slots past the table on its last page, are refused
+/// in every copy of their page (nit 4 of #198's review): a later
+/// version may give them a meaning.
+#[test]
+fn bytes_this_version_leaves_zero_are_refused() {
+    // 300 slots fill six pages; 10 leave most of one page past the
+    // table.
+    for shape in [shape(), Shape::for_volume(ID, 10 * CHUNK_BLOCKS)] {
+        let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+        map.mark(0, 1).unwrap();
+        let bytes = file(shape, &map.write_begin());
+        PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+        let used_on_last = shape.slots - (shape.slot_pages() - 1) * SLOTS_PER_PAGE;
+        let past_table = BODY_AT + used_on_last as usize * SLOT_BYTES;
+        let mut places = vec![
+            (0, 28),
+            (0, 81),
+            (0, 88),
+            (0, 119),
+            (0, 120),
+            (0, SUM_AT - 1),
+            (
+                1,
+                BODY_AT + SLOTS_PER_PAGE.min(shape.slots) as usize * SLOT_BYTES,
+            ),
+            (1, SUM_AT - 1),
+            (shape.slot_pages(), past_table),
+        ];
+        if past_table + SLOT_BYTES < SUM_AT {
+            // The chunk word of a slot past the table.
+            places.push((shape.slot_pages(), past_table + SLOT_BYTES));
+        }
+        for (page, at) in places {
+            let mut damaged = bytes.clone();
+            for c in 0..COPIES {
+                let from = ((page * COPIES + c) as usize) * PAGE;
+                let copy = &mut damaged[from..from + PAGE];
+                copy[at] = 1;
+                seal(copy);
+            }
+            assert!(
+                matches!(
+                    PresentMap::read(&damaged, shape, Mutants::default()),
+                    Err(Unreadable::Format(_))
+                ),
+                "{} slots, byte {at} of page {page}",
+                shape.slots
+            );
+        }
+        // With a base named, its 32 bytes are read and the rest still
+        // refused.
+        map.set_base([0xcd; 32]);
+        let mut based = bytes.clone();
+        put(&mut based, &map.write_begin());
+        PresentMap::read(&based, shape, Mutants::default()).unwrap();
+    }
+}
+
+#[test]
+fn the_base_is_carried_in_the_header() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let mut bytes = file(shape, &map.write_begin());
+    map.set_base([0xab; 32]);
+    let writes = map.write_begin();
+    assert_eq!(writes.len(), 1);
+    put(&mut bytes, &writes);
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(read.base(), Some([0xab; 32]));
+}
+
+/// The lead's trace on N1's two copies: a write of a page while the
+/// sync that covers its previous write runs. With two copies it goes
+/// over the covered one, and a power cut that tears it after the sync
+/// has ended leaves only the version before: the firm marks a flush
+/// was completed on are lost.
+#[test]
+fn a_write_during_a_sync_never_goes_over_the_copy_it_covers() {
+    let shape = shape();
+    for (mutants, kept) in [
+        (Mutants::default(), true),
+        (Mutants(Mutants::PRESENT_TWO_COPIES), false),
+    ] {
+        let mut map = PresentMap::new(shape, BOOT, mutants);
+        let mut bytes = file(shape, &map.write_begin());
+        map.sync_begin();
+        map.synced(true);
+        // A write, and a flush: the image synced, the marks firm, the
+        // map's sync begun.
+        map.mark(0, 1).unwrap();
+        put(&mut bytes, &map.write_begin());
+        let firming = map.firm_begin();
+        map.firm(firming);
+        put(&mut bytes, &map.write_begin());
+        map.sync_begin();
+        // A write while the map's sync runs, to the same page.
+        map.mark(1, 1).unwrap();
+        let during = map.write_begin();
+        // The sync ends: the flush completes on block 0's firm mark.
+        map.synced(true);
+        // A power cut tears the write made during the sync.
+        let mut torn = bytes.clone();
+        put(&mut torn, &during);
+        let at = during[0].0 as usize;
+        torn[at + 512..at + 1024].fill(0);
+        let mut read = PresentMap::read(&torn, shape, Mutants::default()).unwrap();
+        read.take_up(LATER);
+        assert_eq!(read.is_present(0), kept, "{mutants:?}");
+    }
+}
+
+#[test]
+fn copies_are_chosen_around_the_synced_and_the_covered_one() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let copy = |writes: Vec<(u64, Buf)>| writes[0].0 / PAGE as u64 % COPIES;
+    let mark = |map: &mut PresentMap, block| {
+        map.mark(block, 1).unwrap();
+        copy(map.write_begin())
+    };
+    // Page 1 is new: copy 0, then copy 1 (not the last written), and
+    // the sync covers copy 1.
+    assert_eq!(copy(map.write_begin()), 0);
+    assert_eq!(mark(&mut map, 0), 1);
+    map.sync_begin();
+    // Not 1 (covered); 0 and 2 by turns, never the one last written.
+    assert_eq!(mark(&mut map, 1), 0);
+    assert_eq!(mark(&mut map, 2), 2);
+    assert_eq!(mark(&mut map, 3), 0);
+    map.synced(true);
+    // Synced: 1. Last: 0. Left: 2.
+    assert_eq!(mark(&mut map, 4), 2);
+    assert_eq!(mark(&mut map, 5), 0);
+}

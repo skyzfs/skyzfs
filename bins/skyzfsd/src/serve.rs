@@ -1212,8 +1212,15 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         // The start serves only what the disk holds (design §4.1): where
         // it cannot show that, it serves nothing. The volume has not
         // failed, and the device waits as after any start that fails
-        // after the lifecycle added it.
-        Err(refused @ (StartError::CacheKept(_) | StartError::Io(_) | StartError::Intent(_))) => {
+        // after the lifecycle added it. A `cache` volume is refused
+        // here too: the daemon gives no fetch before M3.1b
+        // (`StartError::Present`).
+        Err(
+            refused @ (StartError::CacheKept(_)
+            | StartError::Io(_)
+            | StartError::Intent(_)
+            | StartError::Present(_)),
+        ) => {
             return Err(format!(
                 "the in-place store: {refused}. Nothing was served and the volume has not failed"
             ))

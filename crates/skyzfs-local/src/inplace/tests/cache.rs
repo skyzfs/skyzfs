@@ -1,0 +1,1391 @@
+//! A `cache` volume on the store (M3 notes N1 and N2; work package
+//! M3.1a): reads that wait for a fetch and nothing behind them, fills
+//! that never go over a write, a failed fetch, the start's take-up of
+//! the marks, and random programs ended by a death or a power cut, each
+//! rule with a planted defect that fails its test.
+
+use std::io;
+use std::sync::Arc;
+
+use super::*;
+use crate::fetch::{BaseContent, FakeControl, FakeFetch};
+
+/// The base's commit, as the tests' volumes name it.
+const COMMIT: [u8; 32] = [0xc0; 32];
+/// The tests' boots.
+const BOOT: [u8; 16] = *b"the tests' boot.";
+const LATER: [u8; 16] = *b"a boot after it.";
+const THIRD: [u8; 16] = *b"a third boot....";
+
+/// The base: no block of it is zeros, so a block read from a hole, or a
+/// block that lost its write, is told from it.
+fn base_block(block: u64, into: &mut [u8]) {
+    for (i, byte) in into.iter_mut().enumerate() {
+        *byte = (block as u8).wrapping_mul(31) ^ (i as u8) ^ 0xa5 | 0x01;
+    }
+}
+
+fn base() -> BaseContent {
+    Arc::new(base_block)
+}
+
+fn base_of(block: u64) -> Vec<u8> {
+    let mut bytes = vec![0; BLOCK_USIZE];
+    base_block(block, &mut bytes);
+    bytes
+}
+
+/// A `cache` volume of 2 MiB, two chunks of the map, on a simulated
+/// disk; syncs end after `sync_delay` looks.
+fn cache_disk(seed: u64, sync_delay: u64) -> SimDisk {
+    let disk = SimDisk::new(seed);
+    disk.set_write_unit(4096);
+    disk.set_page_size(4096);
+    disk.set_block_size(Some(4096));
+    disk.set_sync_delay(sync_delay);
+    let config = VolumeConfig {
+        volume: *b"a cache volume..",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    create_cache(&disk, &config, COMMIT).expect("a cache volume");
+    disk
+}
+
+/// Start the `cache` volume on `disk` in `boot`, with a fake fetch.
+fn start_cache(
+    disk: &SimDisk,
+    mutants: u128,
+    io: IoMode,
+    boot: [u8; 16],
+    acknowledge: bool,
+) -> Result<(InPlace<SimDisk>, FakeControl), String> {
+    let options = OpenOptions {
+        acknowledge_failure: acknowledge,
+        io,
+        ..OpenOptions::default()
+    };
+    let lock = lock(disk).map_err(|e| e.to_string())?;
+    let mut opened = Opened::open_with(disk.clone(), lock, options, Mutants(mutants))
+        .map_err(|(e, _)| e.to_string())?;
+    let (fetch, control) = FakeFetch::new(base());
+    opened.serve_cache(Box::new(fetch), boot);
+    let store = opened
+        .start_with(None, Mutants(mutants))
+        .map_err(|e| e.to_string())?;
+    Ok((store, control))
+}
+
+fn read_op(block: u64, count: u64) -> Op {
+    Op::Read {
+        offset: block * BLOCK,
+        buf: Buf::filled(count as usize, 0xEE),
+    }
+}
+
+fn write_op(block: u64, count: u64, byte: u8) -> Op {
+    Op::Write {
+        offset: block * BLOCK,
+        data: Buf::filled(count as usize, byte),
+    }
+}
+
+fn submit(store: &mut InPlace<SimDisk>, id: u64, op: Op) {
+    store
+        .submit(Request {
+            id: RequestId(id),
+            op,
+        })
+        .expect("submitted");
+}
+
+/// Poll, waiting up to 10 s, until request `id` has completed; it is
+/// taken out of `done` and returned.
+fn completed(store: &mut InPlace<SimDisk>, done: &mut Vec<Completion>, id: u64) -> Completion {
+    assert!(until_done(store, done, id), "request {id} did not end");
+    let at = done.iter().position(|c| c.id.0 == id).expect("there");
+    done.remove(at)
+}
+
+/// What a read of one block gives.
+fn content(store: &mut InPlace<SimDisk>, block: u64) -> Result<Vec<u8>, BlkError> {
+    let done = run(store, 5000 + block, read_op(block, 1));
+    done.result?;
+    Ok(done.buf.expect("a buffer").to_vec())
+}
+
+/// A volume that no write has touched reads the base: the read waits
+/// for a fetch of its absent blocks, which fills them, and the next read
+/// of them asks nothing.
+#[test]
+fn a_cache_volume_reads_the_base_where_nothing_is_present() {
+    for io in [IoMode::default()] {
+        let disk = cache_disk(1, 0);
+        let (mut store, control) = start_cache(&disk, 0, io, BOOT, false).expect("starts");
+        assert_eq!(store.cache_base(), Some(COMMIT));
+        let done = run(&mut store, 1, read_op(254, 4));
+        assert!(done.result.is_ok());
+        let got = done.buf.expect("a buffer");
+        for (i, block) in got.chunks(BLOCK_USIZE).enumerate() {
+            assert_eq!(block, base_of(254 + i as u64), "block {}", 254 + i);
+        }
+        assert_eq!(control.asked(), vec![(254, 4)]);
+        assert_eq!(content(&mut store, 255).expect("reads"), base_of(255));
+        assert_eq!(
+            control.asked().len(),
+            1,
+            "a filled block is not fetched again"
+        );
+        let figures = store.cache_figures().expect("a cache volume");
+        assert_eq!(figures.present_blocks, 4);
+        assert_eq!(figures.slots_used, 2);
+        assert_eq!(figures.filled, 4);
+        assert_eq!(figures.reads_waited, 1);
+    }
+}
+
+/// The defect: a read of absent blocks reads the image's holes.
+#[test]
+fn the_read_test_notices_absent_blocks_read_from_the_image() {
+    let disk = cache_disk(1, 0);
+    let mutant = Mutants::CACHE_READ_ABSENT_FROM_IMAGE;
+    let (mut store, _control) =
+        start_cache(&disk, mutant, IoMode::default(), BOOT, false).expect("starts");
+    assert_ne!(content(&mut store, 9).expect("reads"), base_of(9));
+}
+
+/// A read waits for its fetch in a lane of its own: a write and a read
+/// received after it, while object storage is out of reach, complete;
+/// the write does not wait for the read it overlaps, and the read that
+/// waited sees it (rule R3 allows that of two requests in flight).
+#[test]
+fn a_read_that_waits_for_a_fetch_holds_nothing_received_after_it() {
+    for io in [IoMode::default(), OTHER_IO[1]] {
+        let disk = cache_disk(2, 0);
+        let (mut store, control) = start_cache(&disk, 0, io, BOOT, false).expect("starts");
+        control.hold(true);
+        let mut done = Vec::new();
+        submit(&mut store, 1, read_op(10, 2));
+        submit(&mut store, 2, write_op(11, 1, 0x77));
+        submit(&mut store, 3, write_op(40, 1, 0x40));
+        submit(&mut store, 4, read_op(40, 1));
+        submit(&mut store, 5, Op::Flush);
+        for id in [2, 3, 4, 5] {
+            let c = completed(&mut store, &mut done, id);
+            assert!(c.result.is_ok(), "request {id}: {:?}", c.result);
+            if id == 4 {
+                assert_eq!(c.buf.expect("a buffer").to_vec(), vec![0x40; BLOCK_USIZE]);
+            }
+        }
+        store.poll(&mut done);
+        assert!(done.is_empty(), "the read waits for its fetch");
+        assert_eq!(store.cache_figures().expect("cache").reads_waiting, 1);
+        control.hold(false);
+        let c = completed(&mut store, &mut done, 1);
+        let got = c.buf.expect("a buffer");
+        assert_eq!(&got[..BLOCK_USIZE], &base_of(10)[..]);
+        assert_eq!(&got[BLOCK_USIZE..], &[0x77; BLOCK_USIZE][..]);
+        // The fill went around the write.
+        assert_eq!(
+            content(&mut store, 11).expect("reads"),
+            vec![0x77; BLOCK_USIZE]
+        );
+        assert_eq!(content(&mut store, 10).expect("reads"), base_of(10));
+    }
+}
+
+/// The defect: a fill writes every block its fetch brought, and goes
+/// over the write that came while it waited.
+#[test]
+fn the_fill_test_notices_a_fill_over_a_present_block() {
+    let disk = cache_disk(2, 0);
+    let mutant = Mutants::CACHE_FILL_OVER_PRESENT;
+    let (mut store, control) =
+        start_cache(&disk, mutant, IoMode::default(), BOOT, false).expect("starts");
+    control.hold(true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(10, 2));
+    submit(&mut store, 2, write_op(11, 1, 0x77));
+    assert!(completed(&mut store, &mut done, 2).result.is_ok());
+    control.hold(false);
+    let _ = completed(&mut store, &mut done, 1);
+    assert_ne!(
+        content(&mut store, 11).expect("reads"),
+        vec![0x77; BLOCK_USIZE]
+    );
+}
+
+/// A fetch that ends with an error fails the reads that wait for its
+/// blocks with that error, and nothing else: the volume goes on, and a
+/// later read of the same blocks asks again.
+#[test]
+fn a_failed_fetch_fails_its_reads_and_not_the_volume() {
+    let disk = cache_disk(3, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    control.fail(20, Some(io::ErrorKind::InvalidData));
+    assert_eq!(
+        content(&mut store, 20),
+        Err(BlkError::Io(io::ErrorKind::InvalidData))
+    );
+    assert!(!store.is_failed());
+    assert!(write(&mut store, 21, 0x21).is_ok());
+    assert_eq!(
+        content(&mut store, 21).expect("reads"),
+        vec![0x21; BLOCK_USIZE]
+    );
+    control.fail(20, None);
+    assert_eq!(content(&mut store, 20).expect("reads"), base_of(20));
+    assert_eq!(control.asked(), vec![(20, 1), (20, 1)]);
+}
+
+/// A failed volume fails the reads that wait for a fetch.
+#[test]
+fn a_failed_volume_fails_the_reads_that_wait_for_a_fetch() {
+    let disk = cache_disk(4, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    control.hold(true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(30, 1));
+    store.poll(&mut done);
+    assert!(done.is_empty());
+    store.fail_now();
+    let c = completed(&mut store, &mut done, 1);
+    assert_eq!(c.result, Err(BlkError::Failed));
+}
+
+/// The channel's read of the volume (M3.3's `volume`, which an upload
+/// asks) goes through the fetch where a block is absent: the fetch
+/// begins and the read is to be asked again, until the blocks are
+/// filled; it never reads an absent block from the image (N2).
+#[test]
+fn the_channels_read_waits_for_the_fetch_of_absent_blocks() {
+    let disk = cache_disk(47, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    assert!(run(&mut store, 1, write_op(301, 1, 0x31)).result.is_ok());
+    let mut buf = Buf::zeroed(3);
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    assert_eq!(control.pending(), 2, "a fetch of each absent run began");
+    // Asked again while the fetch is held: nothing more begins.
+    let mut done = Vec::new();
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    assert_eq!(control.pending(), 2);
+    control.hold(false);
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(true));
+    let got = buf.to_vec();
+    assert_eq!(got[..BLOCK_USIZE], base_of(300)[..]);
+    assert_eq!(got[BLOCK_USIZE..2 * BLOCK_USIZE], [0x31; BLOCK_USIZE]);
+    assert_eq!(got[2 * BLOCK_USIZE..], base_of(302)[..]);
+}
+
+/// A fetch that ended in an error answers the channel's read of its
+/// blocks with that error, once, and the next read asks again (nit 1 of
+/// #198's review): the channel's read is not among the waiting reads a
+/// failed fetch fails, and without this it asked again until its own
+/// limit, which answers no-answer rather than the disk's error.
+#[test]
+fn a_failed_fetch_answers_the_channels_read() {
+    let disk = cache_disk(51, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.fail(300, Some(io::ErrorKind::TimedOut));
+    let mut buf = Buf::zeroed(2);
+    let mut done = Vec::new();
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    store.poll(&mut done);
+    let failed = store.read_volume(300, &mut buf).map_err(|e| e.kind());
+    assert_eq!(failed.err(), Some(io::ErrorKind::TimedOut));
+    // Answered once: the next read asks again.
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    assert_eq!(control.asked(), vec![(300, 2), (300, 2)]);
+    control.fail(300, None);
+    store.poll(&mut done);
+    let failed = store.read_volume(300, &mut buf).map_err(|e| e.kind());
+    assert_eq!(
+        failed.err(),
+        Some(io::ErrorKind::TimedOut),
+        "the second ended too"
+    );
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(true));
+    assert_eq!(buf[..BLOCK_USIZE], base_of(300)[..]);
+}
+
+/// A fetch that failed while no channel read waited for its blocks
+/// answers none: a channel read that comes later begins its own fetch
+/// (the next look's answer (4) on #198). Before, every failed fetch was
+/// kept, and a later read failed on it without fetching.
+#[test]
+fn a_fetch_that_failed_before_the_channels_read_does_not_answer_it() {
+    let disk = cache_disk(58, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.fail(300, Some(io::ErrorKind::TimedOut));
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(300, 2));
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_err(), "the kernel's read fails with its fetch");
+    control.fail(300, None);
+    let mut buf = Buf::zeroed(2);
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(false));
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut buf).ok(), Some(true));
+    assert_eq!(buf[..BLOCK_USIZE], base_of(300)[..]);
+    assert_eq!(control.asked(), vec![(300, 2), (300, 2)]);
+}
+
+/// A failed fetch answers only the channel's read that waited for its
+/// blocks, and not one of another range that came after it ended.
+#[test]
+fn a_failed_fetch_answers_only_the_channels_read_that_waited() {
+    let disk = cache_disk(59, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.fail(300, Some(io::ErrorKind::TimedOut));
+    let mut done = Vec::new();
+    let mut two = Buf::zeroed(2);
+    assert_eq!(store.read_volume(300, &mut two).ok(), Some(false));
+    store.poll(&mut done);
+    control.fail(300, None);
+    // Another range over the failed blocks, asked after the fetch ended.
+    let mut one = Buf::zeroed(1);
+    assert_eq!(store.read_volume(301, &mut one).ok(), Some(false));
+    let failed = store.read_volume(300, &mut two).map_err(|e| e.kind());
+    assert_eq!(failed.err(), Some(io::ErrorKind::TimedOut), "it waited");
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(301, &mut one).ok(), Some(true));
+    assert_eq!(one[..], base_of(301)[..]);
+}
+
+/// The channel's read asks only for the blocks no fetch under way
+/// covers, as a kernel read does (nit 1 of #198's review):
+/// `Fetch::begin` promises that a block is not asked for again before
+/// its fetch ends.
+#[test]
+fn the_channels_read_asks_only_for_what_no_fetch_covers() {
+    let disk = cache_disk(52, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut one = Buf::zeroed(1);
+    assert_eq!(store.read_volume(300, &mut one).ok(), Some(false));
+    let mut four = Buf::zeroed(4);
+    assert_eq!(store.read_volume(300, &mut four).ok(), Some(false));
+    assert_eq!(control.asked(), vec![(300, 1), (301, 3)]);
+    control.hold(false);
+    let mut done = Vec::new();
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(300, &mut four).ok(), Some(true));
+    assert_eq!(four[3 * BLOCK_USIZE..], base_of(303)[..]);
+}
+
+/// A read waiting for a fetch, a block of which a write on the threads
+/// is writing, does not begin another fetch of that block each turn
+/// until the write is collected (nit 3 of #198's review): the fill
+/// skips the block, and the read waits for the write.
+#[test]
+fn a_block_a_write_is_writing_is_not_fetched_again() {
+    let disk = cache_disk(54, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.hold(true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(310, 3));
+    store.poll(&mut done);
+    assert_eq!(control.asked(), vec![(310, 3)]);
+    disk.hold_direct_io(1);
+    submit(&mut store, 2, write_op(311, 1, 0x77));
+    store.poll(&mut done);
+    // The hold is the write's only once its thread waits at it: before
+    // that, the fill below could take it on this thread and wait for
+    // the release that comes after it.
+    super::until_held(&disk);
+    // The fetch ends; any begun after it is held, so that the defect
+    // shows as a fetch asked for again and not as a store that fetches
+    // forever from a fake that ends each at once.
+    control.hold(false);
+    control.hold(true);
+    for _ in 0..4 {
+        store.poll(&mut done);
+    }
+    let (waited, asked) = (done.is_empty(), control.asked());
+    // The write is let go before anything is judged: a store dropped by
+    // a failed assertion waits for it. Fetches stay held, so that the
+    // defect does not fetch block 311 again and again while the write
+    // is collected.
+    disk.release_direct_io();
+    for id in [2, 1] {
+        let c = completed(&mut store, &mut done, id);
+        assert!(c.result.is_ok(), "request {id}");
+    }
+    assert!(waited, "the read waits for the write");
+    assert_eq!(asked, vec![(310, 3)], "fetched once");
+    control.hold(false);
+}
+
+/// A fetch that brings another length than it was asked for fills
+/// nothing and fails as an error would (nit 2 of #198's review).
+#[test]
+fn a_short_fetch_fills_nothing() {
+    let disk = cache_disk(53, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.short(40, true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(40, 2));
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_err(), "{:?}", c.result);
+    // The blocks are still absent: the channel's read of them, which
+    // came after that fetch ended, fetches them again, and that fetch's
+    // error answers it (the next look's answer (4) on #198).
+    let mut buf = Buf::zeroed(2);
+    assert_eq!(
+        store.read_volume(40, &mut buf).ok(),
+        Some(false),
+        "still absent"
+    );
+    store.poll(&mut done);
+    let failed = store.read_volume(40, &mut buf).map_err(|e| e.kind());
+    assert_eq!(failed.err(), Some(io::ErrorKind::InvalidData));
+    control.short(40, false);
+    assert_eq!(store.read_volume(40, &mut buf).ok(), Some(false));
+    store.poll(&mut done);
+    assert_eq!(store.read_volume(40, &mut buf).ok(), Some(true));
+    assert_eq!(buf[BLOCK_USIZE..], base_of(41)[..]);
+}
+
+/// A fetch that answers for fewer blocks than it was asked for, with
+/// content of its own length, fills nothing and fails the whole span it
+/// was begun with (Gemini on #198 at 3ec215c): its first block is not
+/// filled, and no block of the span is left absent with no fetch to
+/// wait for. The defect would fill block 40 and leave the read of 41
+/// waiting for ever.
+#[test]
+fn a_fetch_that_answers_for_another_count_fails_its_whole_span() {
+    let disk = cache_disk(57, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.miscount(40, true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(40, 2));
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_err(), "{:?}", c.result);
+    assert_eq!(control.asked(), vec![(40, 2)]);
+    // Nothing was filled: a read of block 40 alone fetches it.
+    control.miscount(40, false);
+    submit(&mut store, 2, read_op(40, 1));
+    let c = completed(&mut store, &mut done, 2);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    assert_eq!(control.asked(), vec![(40, 2), (40, 1)], "not filled");
+}
+
+/// A cut of a `cache` volume counts as changed only blocks a write made
+/// present: an absent block, and a filled one, is the base's, which the
+/// newest committed cut holds, and the image's hole is no content (N1,
+/// N2). The defect counts the whole volume, holes as zeros, and gives
+/// an absent block's base as zeros.
+#[test]
+fn a_cut_of_a_cache_volume_holds_no_absent_block() {
+    for (mutants, absent_in_cut) in [(0, false), (Mutants::CACHE_CUT_READS_ABSENT, true)] {
+        let disk = SimDisk::new(43);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a cache volume..",
+            size_mib: 1,
+            base: Base::Empty,
+            write_unit: 4096,
+        };
+        create_cache(&disk, &config, COMMIT).expect("a cache volume");
+        let region = super::cuts::region();
+        let options = OpenOptions {
+            io: IoMode::default(),
+            hold_cuts: Some(HoldCuts {
+                region: CutRegion::Memory(region.clone()),
+                boot: state::tests::BOOT,
+                bound: Some(super::cuts::TEST_BOUND),
+                intent_region: Some(super::cuts::TEST_INTENT_REGION),
+                intent_header_sync: false,
+            }),
+            ..OpenOptions::default()
+        };
+        let mut opened = Opened::open(disk.clone(), lock(&disk).expect("the lock"), options)
+            .map_err(|(e, _)| e)
+            .expect("opens");
+        let (fetch, _control) = FakeFetch::new(base());
+        opened.serve_cache(Box::new(fetch), BOOT);
+        let mut store = opened.start_with(None, Mutants(mutants)).expect("started");
+        // Block 100 present by a write, block 101 by a read's fill.
+        assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+        assert!(run(&mut store, 2, read_op(101, 1)).result.is_ok());
+        super::cuts::group(&mut store, 10, 7, 70);
+        let number = store.held_cuts().first().expect("a held cut").number;
+        let mut buf = Buf::filled(1, 0xEE);
+        assert_eq!(store.read_cut(number, 100, &mut buf).ok(), Some(true));
+        assert_eq!(buf.to_vec(), vec![0x64; BLOCK_USIZE]);
+        // A fill is no change: the block is the base's, as in the cut
+        // before (N1). The defect took it for a hole at the start.
+        let read = store.read_cut(number, 101, &mut buf).ok();
+        assert_eq!(read, Some(absent_in_cut), "mutants {mutants:#x}");
+        let read = store.read_cut(number, 102, &mut buf).ok();
+        assert_eq!(read, Some(absent_in_cut), "mutants {mutants:#x}");
+        if absent_in_cut {
+            assert_ne!(buf.to_vec(), base_of(102), "the defect gives the base");
+        }
+    }
+}
+
+/// The copies refuse an absent block on their own (F7 of #198's
+/// review; N2, rows 3 and 4): with the begin's defect alone, which
+/// counts every block as changed, and a file system that tells no
+/// holes, a write into an absent block under a held cut would copy the
+/// image's block for it. The copies refuse, and the cut is abandoned;
+/// with their defect too, the cut holds the image's zeros where the
+/// base's block was.
+#[test]
+fn the_copies_refuse_an_absent_block() {
+    for (mutants, kept, base_in_cut) in [
+        (0, true, true),
+        (Mutants::CACHE_CUT_READS_ABSENT, false, false),
+        (
+            Mutants::CACHE_CUT_READS_ABSENT | Mutants::CACHE_COPIES_READ_ABSENT,
+            true,
+            false,
+        ),
+    ] {
+        let disk = SimDisk::new(47);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        disk.set_seek_data(false);
+        let config = VolumeConfig {
+            volume: *b"a cache volume..",
+            size_mib: 1,
+            base: Base::Empty,
+            write_unit: 4096,
+        };
+        create_cache(&disk, &config, COMMIT).expect("a cache volume");
+        let region = super::cuts::region();
+        let options = OpenOptions {
+            io: IoMode::default(),
+            hold_cuts: Some(HoldCuts {
+                region: CutRegion::Memory(region.clone()),
+                boot: state::tests::BOOT,
+                bound: Some(super::cuts::TEST_BOUND),
+                intent_region: Some(super::cuts::TEST_INTENT_REGION),
+                intent_header_sync: false,
+            }),
+            ..OpenOptions::default()
+        };
+        let mut opened = Opened::open(disk.clone(), lock(&disk).expect("the lock"), options)
+            .map_err(|(e, _)| e)
+            .expect("opens");
+        let (fetch, _control) = FakeFetch::new(base());
+        opened.serve_cache(Box::new(fetch), BOOT);
+        let mut store = opened.start_with(None, Mutants(mutants)).expect("started");
+        assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
+        super::cuts::group(&mut store, 10, 7, 70);
+        let number = store.held_cuts().first().expect("a held cut").number;
+        // A write into block 102, absent, after the cut's instant.
+        assert!(run(&mut store, 2, write_op(102, 1, 0x66)).result.is_ok());
+        let held = store.held_cuts().iter().any(|cut| cut.number == number);
+        assert_eq!(held, kept, "mutants {mutants:#x}");
+        if !kept {
+            continue;
+        }
+        let mut buf = Buf::filled(1, 0xEE);
+        let read = store.read_cut(number, 102, &mut buf).ok();
+        if base_in_cut {
+            // Absent in the cut: the base's, from the committed cut.
+            assert_eq!(read, Some(false), "mutants {mutants:#x}");
+        } else {
+            // The defect: the image's zeros, where the base's block was.
+            assert_eq!(read, Some(true), "mutants {mutants:#x}");
+            assert_eq!(buf.to_vec(), vec![0; BLOCK_USIZE]);
+            assert_ne!(buf.to_vec(), base_of(102));
+        }
+    }
+}
+
+/// The start does not read a label's ring that has an absent block
+/// from the image, where the base's content is not: the ring stays
+/// unknown, as one that could not be read does. Once every block of the
+/// rings is present (read, so filled), the next start reads them.
+#[test]
+fn a_cache_volume_reads_no_ring_that_is_absent() {
+    let disk = cache_disk(41, 0);
+    let (store, _control) = start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    let rings = store.cuts.rings();
+    assert_eq!(store.rings_unread().len(), rings.len());
+    for (_, why) in store.rings_unread() {
+        assert!(why.contains("absent on a cache volume"), "{why}");
+    }
+    // The defect reads them from the image, and knows nothing amiss.
+    let (planted, _control) = {
+        drop(store);
+        disk.kill();
+        start_cache(
+            &disk,
+            Mutants::CACHE_READ_ABSENT_FROM_IMAGE,
+            IoMode::default(),
+            BOOT,
+            false,
+        )
+        .expect("started")
+    };
+    assert!(planted.rings_unread().is_empty());
+    drop(planted);
+    disk.kill();
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    for (i, &(offset, len)) in rings.iter().enumerate() {
+        let done = run(
+            &mut store,
+            100 + i as u64,
+            Op::Read {
+                offset,
+                buf: Buf::zeroed((len / BLOCK) as usize),
+            },
+        );
+        assert!(done.result.is_ok(), "ring at {offset}: {:?}", done.result);
+    }
+    drop(store);
+    disk.kill();
+    let (store, _control) = start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    assert!(
+        store.rings_unread().is_empty(),
+        "{:?}",
+        store.rings_unread()
+    );
+}
+
+/// The open refuses a `cache` volume whose map is missing or torn, and
+/// the start one given no fetch; a `complete` volume's creation leaves
+/// no map, and a `cache` volume cannot be made with a base or zeros.
+#[test]
+fn a_cache_volume_starts_only_with_its_map_and_a_fetch() {
+    let disk = cache_disk(5, 0);
+    let opened = opened(&disk, false, IoMode::default()).expect("opens");
+    assert_eq!(opened.volume().policy, crate::volume::Policy::Cache);
+    match opened.start_with(None, Mutants(0)) {
+        Err(StartError::Present(_)) => {}
+        other => panic!("started with no fetch: {:?}", other.map(|_| ())),
+    }
+    disk.kill();
+    // Every copy of the header torn.
+    for copy in 0..3 {
+        disk.corrupt(PRESENT_NAME, copy * 4096 + 100, 0xff)
+            .expect("corrupts");
+    }
+    match opened_err(&disk) {
+        OpenError::Present(why) => assert!(why.contains("page 0"), "{why}"),
+        other => panic!("{other}"),
+    }
+    // A file longer than its shape, which this version does not write,
+    // is refused before its pages are read (nit 4 of #198's review).
+    {
+        let mut file = disk.open(PRESENT_NAME).expect("opens");
+        let len = file.len().expect("a length");
+        file.write_at(len, &[0; 4096]).expect("extends");
+    }
+    match opened_err(&disk) {
+        OpenError::Present(why) => assert!(why.contains("another volume length"), "{why}"),
+        other => panic!("{other}"),
+    }
+    disk.remove(PRESENT_NAME).expect("removes");
+    match opened_err(&disk) {
+        OpenError::Present(why) => assert!(why.contains("missing"), "{why}"),
+        other => panic!("{other}"),
+    }
+    let other = SimDisk::new(6);
+    other.set_block_size(Some(4096));
+    let config = VolumeConfig {
+        volume: *b"a cache volume..",
+        size_mib: 1,
+        base: Base::Pattern(1),
+        write_unit: 4096,
+    };
+    assert!(matches!(
+        create_cache(&other, &config, COMMIT),
+        Err(OpenError::InvalidConfig)
+    ));
+    let config = VolumeConfig {
+        base: Base::Empty,
+        ..config
+    };
+    create(&other, &config).expect("a complete volume");
+    assert!(!other
+        .list()
+        .expect("lists")
+        .iter()
+        .any(|name| name == PRESENT_NAME));
+}
+
+fn opened_err(disk: &SimDisk) -> OpenError {
+    match opened(disk, false, IoMode::default()) {
+        Ok(_) => panic!("opened"),
+        Err(e) => e,
+    }
+}
+
+/// A creation cut off after the map was made, before the volume file,
+/// leaves leftovers the next creation removes.
+#[test]
+fn a_creation_cut_off_leaves_a_map_the_next_one_replaces() {
+    let disk = SimDisk::new(7);
+    disk.set_block_size(Some(4096));
+    let config = VolumeConfig {
+        volume: *b"a cache volume..",
+        size_mib: 1,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    // The volume file's write is the creation's last.
+    disk.fail_write_of(crate::volume::VOLUME_NEW_NAME);
+    assert!(create_cache(&disk, &config, COMMIT).is_err());
+    disk.clear_faults();
+    disk.kill();
+    assert!(disk
+        .list()
+        .expect("lists")
+        .iter()
+        .any(|name| name == PRESENT_NAME));
+    create_cache(&disk, &config, [0x11; 32]).expect("created over the leftovers");
+    let (store, _control) = start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    assert_eq!(store.cache_base(), Some([0x11; 32]));
+}
+
+/// The start in the boot that wrote the marks makes their tentative
+/// bits firm; one in another boot drops them and says how many blocks
+/// it dropped.
+#[test]
+fn the_start_takes_the_marks_up_by_the_boot() {
+    let disk = cache_disk(8, 0);
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    assert_eq!(
+        store.cache_figures().expect("cache").taken_up,
+        TakenUp::OtherBoot(0)
+    );
+    write(&mut store, 3, 0x33).expect("writes");
+    write(&mut store, 300, 0x30).expect("writes");
+    drop(store);
+    disk.kill();
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    assert_eq!(
+        store.cache_figures().expect("cache").taken_up,
+        TakenUp::SameBoot
+    );
+    assert_eq!(store.cache_figures().expect("cache").present_blocks, 2);
+    assert_eq!(
+        content(&mut store, 3).expect("reads"),
+        vec![0x33; BLOCK_USIZE]
+    );
+    assert!(control.asked().is_empty());
+    // Firm now, without a flush: the start's sync covered them.
+    drop(store);
+    disk.power_cut(LoseAll);
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), LATER, false).expect("starts");
+    assert_eq!(
+        store.cache_figures().expect("cache").taken_up,
+        TakenUp::OtherBoot(0)
+    );
+    assert_eq!(
+        content(&mut store, 300).expect("reads"),
+        vec![0x30; BLOCK_USIZE]
+    );
+    // A write no flush covered, then a start in another boot.
+    write(&mut store, 5, 0x55).expect("writes");
+    drop(store);
+    disk.kill();
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    assert_eq!(
+        store.cache_figures().expect("cache").taken_up,
+        TakenUp::OtherBoot(1)
+    );
+    assert_eq!(content(&mut store, 5).expect("reads"), base_of(5));
+}
+
+/// A block is marked present only after its write has returned: a
+/// death between the two leaves the block absent, and the start in the
+/// same boot, which trusts the tentative marks, reads the base there.
+/// The machine stops after the first write of the request (`halt_after`)
+/// and the process dies: what was written stays, as after a kill at that
+/// point. The defect marks before it writes, and the start reads the
+/// image's hole, which is neither the base nor the write.
+#[test]
+fn a_death_between_the_write_and_its_mark_leaves_the_block_absent() {
+    for mutant in [0, Mutants::CACHE_MARK_BEFORE_WRITE] {
+        let disk = cache_disk(53, 0);
+        let io = IoMode::for_tests(true, 0);
+        let (mut store, _control) = start_cache(&disk, mutant, io, BOOT, false).expect("starts");
+        disk.halt_after(1);
+        let done = run(&mut store, 1, write_op(77, 1, 0x77));
+        assert!(done.result.is_err(), "the machine stopped under the write");
+        drop(store);
+        disk.kill();
+        disk.clear_faults();
+        let (mut store, _control) = start_cache(&disk, 0, io, BOOT, false).expect("starts");
+        assert_eq!(
+            store.cache_figures().expect("cache").taken_up,
+            TakenUp::SameBoot
+        );
+        let got = content(&mut store, 77).expect("reads");
+        let fine = got == base_of(77) || got == vec![0x77; BLOCK_USIZE];
+        if mutant == 0 {
+            assert!(fine, "block 77 is neither the base nor the write");
+        } else {
+            assert!(!fine, "the defect is not noticed");
+        }
+    }
+}
+
+/// The blocks a program works in: across the map's two chunks.
+const FIRST: u64 = 250;
+const WINDOW_BLOCKS: u64 = 12;
+
+/// One step of a random program on a `cache` volume.
+#[derive(Debug, Clone, Copy)]
+enum CacheStep {
+    Write { block: u64, count: u64, byte: u8 },
+    Zeroes { block: u64, count: u64 },
+    Read { block: u64, count: u64 },
+    Flush,
+    Poll,
+    Hold(bool),
+    Kill,
+}
+
+fn cache_steps(seed: u64, n: usize) -> Vec<CacheStep> {
+    let mut rng = seed | 1;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    (0..n)
+        .map(|_| {
+            let z = next();
+            let count = 1 + (z >> 8) % 3;
+            let block = FIRST + (z >> 16) % (WINDOW_BLOCKS - count + 1);
+            match z % 16 {
+                0..=4 => CacheStep::Write {
+                    block,
+                    count,
+                    byte: (z >> 24) as u8 | 1,
+                },
+                5 => CacheStep::Zeroes { block, count },
+                6..=8 => CacheStep::Read { block, count },
+                9..=10 => CacheStep::Flush,
+                11 | 12 => CacheStep::Poll,
+                13 => CacheStep::Hold((z >> 30) % 2 == 0),
+                _ => CacheStep::Kill,
+            }
+        })
+        .collect()
+}
+
+/// How a program on a `cache` volume ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheEnding {
+    /// A death of the daemon; the start is in the same boot.
+    Death,
+    /// The simulated disk's power cut; the start is in another boot.
+    Cut,
+    /// The image's writes fail from a step drawn from the seed: the
+    /// volume fails, the daemon dies, and the start, in the same boot,
+    /// acknowledges the failure.
+    Failure,
+    /// As `Failure`, but every sync fails instead, and a failed sync
+    /// may drop what it did not write from the kernel's cache, as
+    /// kernels do: what a tentative mark names may be gone with no
+    /// power cut.
+    SyncFailure,
+}
+
+const ENDINGS: [CacheEnding; 4] = [
+    CacheEnding::Death,
+    CacheEnding::Cut,
+    CacheEnding::Failure,
+    CacheEnding::SyncFailure,
+];
+
+/// A program on a `cache` volume, its ending, a start and a read of
+/// every block of the window. Each block holds a version the
+/// volatile-cache disk explains (`volatile_cache_explains`): its base
+/// until a write, and what a completed flush, or a start, covered is
+/// there or newer. After a death no version is lost at all.
+fn cache_holds(seed: u64, ending: CacheEnding, mutants: u128, io: IoMode) -> Result<(), String> {
+    let fail_at = matches!(ending, CacheEnding::Failure | CacheEnding::SyncFailure)
+        .then_some(seed as usize % 30);
+    let mut failing = false;
+    let disk = cache_disk(seed, 3);
+    let (mut store, mut control) = start_cache(&disk, mutants, io, BOOT, false)?;
+    let mut blocks: Vec<Versions> = (FIRST..FIRST + WINDOW_BLOCKS)
+        .map(|b| Versions {
+            all: vec![base_of(b)],
+            floor: 0,
+        })
+        .collect();
+    let at = |block: u64| (block - FIRST) as usize;
+    let mut flushes: Vec<(RequestId, Vec<usize>)> = Vec::new();
+    let mut done = Vec::new();
+    let settle = |done: &mut Vec<Completion>,
+                  blocks: &mut Vec<Versions>,
+                  flushes: &mut Vec<(RequestId, Vec<usize>)>,
+                  failing: bool|
+     -> Result<(), String> {
+        for completion in done.drain(..) {
+            let flush = flushes.iter().position(|(id, _)| *id == completion.id);
+            match (completion.result, flush) {
+                (Ok(()), Some(i)) => {
+                    let (_, marks) = flushes.remove(i);
+                    for (block, mark) in blocks.iter_mut().zip(marks) {
+                        block.floor = block.floor.max(mark);
+                    }
+                }
+                (Ok(()), None) => {}
+                (Err(_), Some(i)) if failing => {
+                    flushes.remove(i);
+                }
+                (Err(_), None) if failing => {}
+                (Err(e), _) => return Err(format!("a request failed: {e}")),
+            }
+        }
+        Ok(())
+    };
+    for (index, step) in cache_steps(seed, 40).into_iter().enumerate() {
+        if fail_at == Some(index) {
+            failing = true;
+            if ending == CacheEnding::Failure {
+                disk.fail_write_of(crate::store::HOME_NAME);
+            } else {
+                disk.fail_sync(0, true);
+            }
+        }
+        let id = index as u64 + 1;
+        let request = |op| Request {
+            id: RequestId(id),
+            op,
+        };
+        match step {
+            CacheStep::Write { block, count, byte } => {
+                store
+                    .submit(request(write_op(block, count, byte)))
+                    .map_err(|e| e.to_string())?;
+                for b in block..block + count {
+                    blocks[at(b)].all.push(vec![byte; BLOCK_USIZE]);
+                }
+            }
+            CacheStep::Zeroes { block, count } => {
+                store
+                    .submit(request(Op::WriteZeroes {
+                        offset: block * BLOCK,
+                        len: count * BLOCK,
+                    }))
+                    .map_err(|e| e.to_string())?;
+                for b in block..block + count {
+                    blocks[at(b)].all.push(vec![0; BLOCK_USIZE]);
+                }
+            }
+            // What a read gives is checked at the end: here it only
+            // brings fills.
+            CacheStep::Read { block, count } => store
+                .submit(request(read_op(block, count)))
+                .map_err(|e| e.to_string())?,
+            CacheStep::Flush => {
+                store
+                    .submit(request(Op::Flush))
+                    .map_err(|e| e.to_string())?;
+                flushes.push((RequestId(id), blocks.iter().map(Versions::newest).collect()));
+            }
+            CacheStep::Poll => {
+                store.poll(&mut done);
+            }
+            CacheStep::Hold(held) => control.hold(held),
+            CacheStep::Kill if failing => break,
+            CacheStep::Kill => {
+                store.poll(&mut done);
+                settle(&mut done, &mut blocks, &mut flushes, failing)?;
+                drop(store);
+                disk.kill();
+                flushes.clear();
+                (store, control) = start_cache(&disk, mutants, io, BOOT, false)?;
+                for block in &mut blocks {
+                    block.floor = block.newest();
+                }
+            }
+        }
+        settle(&mut done, &mut blocks, &mut flushes, failing)?;
+    }
+    while store.io_queue().in_flight > 0 {
+        store.wait(&mut done, WAIT);
+        settle(&mut done, &mut blocks, &mut flushes, failing)?;
+    }
+    drop(store);
+    let boot = match ending {
+        CacheEnding::Death => {
+            disk.kill();
+            BOOT
+        }
+        CacheEnding::Cut => {
+            disk.power_cut(SeededCut::new(seed));
+            LATER
+        }
+        CacheEnding::Failure | CacheEnding::SyncFailure => {
+            disk.clear_faults();
+            disk.kill();
+            BOOT
+        }
+    };
+    if ending == CacheEnding::Death {
+        // A death loses nothing the device took: only the newest.
+        for block in &mut blocks {
+            block.floor = block.newest();
+        }
+    }
+    // The start carries the defects too: some are of the take-up.
+    let (mut store, _control) = start_cache(&disk, mutants, io, boot, failing)?;
+    for (i, block) in blocks.iter().enumerate() {
+        let b = FIRST + i as u64;
+        let got = content(&mut store, b).map_err(|e| format!("block {b}: {e}"))?;
+        let durable = &block.all[block.floor];
+        let since = &block.all[block.floor + 1..];
+        if let Err(sector) = volatile_cache_explains(&got, durable, since, false) {
+            return Err(format!(
+                "seed {seed}: block {b}, sector {sector}: {:#04x}, none of the versions {:?}",
+                got[sector * 512],
+                block.all[block.floor..]
+                    .iter()
+                    .map(|v| v[sector * 512])
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Acceptance, N1 on the store: after random programs of writes,
+/// write-zeroes, reads that fill, flushes, fetches held and let go, and
+/// deaths, ended by a death, a power cut, failed writes or failed
+/// syncs, every block
+/// of a `cache` volume holds what was promised of it, its base where
+/// no write reached it.
+#[test]
+fn a_cache_volume_keeps_what_was_promised_after_a_death_or_a_power_cut() {
+    for io in [IoMode::default(), OTHER_IO[1]] {
+        for seed in 1..=120 {
+            for ending in ENDINGS {
+                if let Err(e) = cache_holds(seed, ending, 0, io) {
+                    panic!("{io:?}, {ending:?}: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Each defect of the order N1 asks fails the test above. (A read of
+/// absent blocks from the image is a defect of the reads during the
+/// program, which this test does not check: its own test is
+/// `the_read_test_notices_absent_blocks_read_from_the_image`. A mark
+/// before its write is noticed only by a death between the two, which
+/// the program's deaths, after everything submitted has ended, never
+/// fall in: its own test is
+/// `a_death_between_the_write_and_its_mark_leaves_the_block_absent`.)
+#[test]
+fn the_cache_test_notices_each_defect_of_the_order() {
+    for mutant in [
+        Mutants::CACHE_FIRM_BEFORE_SYNC,
+        Mutants::CACHE_ACKNOWLEDGED_TRUSTED,
+        Mutants::CACHE_FILL_OVER_PRESENT,
+        Mutants::PRESENT_MARK_UNWRITTEN,
+        Mutants::PRESENT_TENTATIVE_TRUSTED,
+    ] {
+        let caught = (1..=120).any(|seed| {
+            ENDINGS
+                .into_iter()
+                .any(|ending| cache_holds(seed, ending, mutant, IoMode::default()).is_err())
+        });
+        assert!(caught, "the defect {mutant:#x} passed");
+    }
+}
+
+/// The conformance suite passes on a `cache` volume, every block of
+/// which is absent at its creation and read through the fetch: with
+/// every capability (the disk's power cuts, each a start in another
+/// boot, and a failing log), with one request at a time and with
+/// sixteen, on the threads and on the caller's thread, holding cuts and
+/// not.
+#[test]
+fn a_cache_volume_passes_the_conformance_suite() {
+    let config = Config {
+        cases: 32,
+        ..Config::default()
+    };
+    for io in [IoMode::default(), OTHER_IO[1]] {
+        for held_cuts in [false, true] {
+            for harness in harnesses_io(0, io) {
+                let mut harness = super::harness::InPlaceHarness {
+                    cache: true,
+                    held_cuts,
+                    ..harness
+                };
+                let report = run_all(&mut harness, &config);
+                assert!(report.passed(), "in {harness:?}:\n{report}");
+                assert!(report.weaker().is_empty(), "{harness:?}:\n{report}");
+            }
+        }
+    }
+}
+
+/// How the start that is cut short begins (F1, F2, F3 and E12 of #198's
+/// review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutShort {
+    /// In the boot that wrote the tentative marks.
+    SameBoot,
+    /// In another boot.
+    OtherBoot,
+    /// In the boot that wrote them, acknowledging the failure of a sync
+    /// of the image, which may have dropped their data.
+    Acknowledging,
+    /// As `Acknowledging`, with the store's marker gone: the lifecycle's
+    /// note without a marker, which the open acknowledges all the same
+    /// (finding C of the next look on #198).
+    AcknowledgingUnmarked,
+}
+
+/// How the start is cut short at its `k`th step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The machine stops after `k` writes and syncs (`halt_after`): what
+    /// was written stays written.
+    Halt,
+    /// The sync after `k` syncs fails (`fail_sync`), which may drop what
+    /// it was to cover, and the process goes on (finding B of the next
+    /// look on #198).
+    FailedSync,
+}
+
+/// A start of a `cache` volume, cut short at its step `k` as `step`
+/// says, on a disk of seed `disk_seed` (which chooses what a failed sync
+/// drops), then a death (`cut` is `None`) or a power cut with seed
+/// `cut`, then the next start in boot `next`, made as the lifecycle
+/// makes it: plain, and acknowledging where the volume is still marked
+/// or the lifecycle's note is still there.
+/// Before it, with `flushed`: block 5 written and flushed, so firm.
+/// Then blocks 3 and 300 written, so tentative, in both chunks of the
+/// map and on its one page of slots. Without the flush the only durable
+/// copy of that page is its first, the creation's, which a start's write
+/// of the page can choose; with it, the flush's is the third. The next
+/// start must serve, block 5 must hold its write, and blocks 3 and 300
+/// their write or the base. Whether the start was cut short (`false`
+/// once `k` is past its last step).
+#[allow(clippy::too_many_arguments)]
+fn start_cut_short(
+    kind: CutShort,
+    step: Step,
+    flushed: bool,
+    disk_seed: u64,
+    k: u64,
+    cut: Option<u64>,
+    next: [u8; 16],
+    mutants: u128,
+) -> Result<bool, String> {
+    let io = IoMode::default();
+    let disk = cache_disk(disk_seed, 0);
+    let (mut store, _control) = start_cache(&disk, mutants, io, BOOT, false)?;
+    if flushed {
+        write(&mut store, 5, 0x55).map_err(|e| e.to_string())?;
+        run(&mut store, 10, Op::Flush)
+            .result
+            .map_err(|e| format!("the flush: {e}"))?;
+    }
+    write(&mut store, 3, 0x33).map_err(|e| e.to_string())?;
+    write(&mut store, 300, 0x30).map_err(|e| e.to_string())?;
+    if matches!(
+        kind,
+        CutShort::Acknowledging | CutShort::AcknowledgingUnmarked
+    ) {
+        disk.fail_sync_of(crate::store::HOME_NAME);
+        if run(&mut store, 11, Op::Flush).result.is_ok() {
+            return Err("the failing flush succeeded".into());
+        }
+    }
+    drop(store);
+    disk.kill();
+    disk.clear_faults();
+    if kind == CutShort::AcknowledgingUnmarked {
+        crate::io::Dir::remove(&disk, crate::volume::MARKER_NAME)
+            .and_then(|()| crate::io::Dir::sync(&disk))
+            .map_err(|e| format!("removing the marker: {e}"))?;
+    }
+    let (boot, acknowledge) = match kind {
+        CutShort::SameBoot => (BOOT, false),
+        CutShort::OtherBoot => (LATER, false),
+        CutShort::Acknowledging | CutShort::AcknowledgingUnmarked => (BOOT, true),
+    };
+    match step {
+        Step::Halt => disk.halt_after(k),
+        Step::FailedSync => disk.fail_sync(k, false),
+    }
+    // The open and the start apart: the lifecycle removes its failure
+    // note once an open has returned, and until then each start
+    // acknowledges it, marker or none.
+    let options = OpenOptions {
+        acknowledge_failure: acknowledge,
+        io,
+        ..OpenOptions::default()
+    };
+    let opened = lock(&disk).map_err(|e| e.to_string()).and_then(|lock| {
+        Opened::open_with(disk.clone(), lock, options, Mutants(mutants))
+            .map_err(|(e, _)| e.to_string())
+    });
+    let noted = acknowledge && opened.is_err();
+    let short = match opened {
+        Ok(mut opened) => {
+            let (fetch, _control) = FakeFetch::new(base());
+            opened.serve_cache(Box::new(fetch), boot);
+            opened.start_with(None, Mutants(mutants)).is_err()
+        }
+        Err(_) => true,
+    };
+    match cut {
+        None => disk.kill(),
+        Some(seed) => disk.power_cut(SeededCut::new(seed)),
+    }
+    disk.clear_faults();
+    let marked = matches!(
+        Opened::open(
+            disk.clone(),
+            lock(&disk).map_err(|e| e.to_string())?,
+            OpenOptions::default()
+        ),
+        Err((OpenError::MarkedFailed, _))
+    );
+    let (mut store, _control) = start_cache(&disk, mutants, io, next, marked || noted)
+        .map_err(|e| format!("the next start is refused: {e}"))?;
+    let got = content(&mut store, 5).map_err(|e| format!("block 5: {e}"))?;
+    let want = if flushed {
+        vec![0x55; BLOCK_USIZE]
+    } else {
+        base_of(5)
+    };
+    if got != want {
+        return Err(format!(
+            "block 5 reads {:#04x}, not what a flush covered",
+            got[0]
+        ));
+    }
+    for (block, byte) in [(3, 0x33), (300, 0x30)] {
+        let got = content(&mut store, block).map_err(|e| format!("block {block}: {e}"))?;
+        if got != base_of(block) && got != vec![byte; BLOCK_USIZE] {
+            return Err(format!(
+                "block {block} reads {:#04x}, neither the base nor its write",
+                got[0]
+            ));
+        }
+    }
+    Ok(short)
+}
+
+/// Every way a start of a `cache` volume can be cut short, at each of
+/// its writes and syncs by a halt and at each of its syncs by a failed
+/// sync, then by a death or a power cut, and each next start:
+/// in the same boot as the start cut short and in another after a death,
+/// in another after a power cut.
+fn every_start_cut_short(mutants: u128) -> Result<(), String> {
+    const SEEDS: u64 = 24;
+    /// The disk's seeds a death after a failed sync is tried with: a
+    /// failed sync drops each unsynced sector or not at random, and only
+    /// a death keeps the boot, so one seed tries one choice.
+    const DISK_SEEDS: u64 = 12;
+    let kinds = [
+        CutShort::SameBoot,
+        CutShort::OtherBoot,
+        CutShort::Acknowledging,
+        CutShort::AcknowledgingUnmarked,
+    ];
+    let cases = kinds.into_iter().flat_map(|kind| {
+        [Step::Halt, Step::FailedSync]
+            .into_iter()
+            .flat_map(move |step| [(kind, step, false), (kind, step, true)])
+    });
+    for (kind, step, flushed) in cases {
+        let after_death = match kind {
+            CutShort::OtherBoot => LATER,
+            CutShort::SameBoot | CutShort::Acknowledging | CutShort::AcknowledgingUnmarked => BOOT,
+        };
+        let mut k = 0;
+        loop {
+            let disk_seeds = match step {
+                Step::Halt => 1,
+                Step::FailedSync => DISK_SEEDS,
+            };
+            let deaths = (61..61 + disk_seeds)
+                .flat_map(|disk| [(disk, None, after_death), (disk, None, THIRD)]);
+            let ends = deaths.chain((1..=SEEDS).map(|seed| (61, Some(seed), THIRD)));
+            let mut short = false;
+            for (disk, cut, next) in ends {
+                short |= start_cut_short(kind, step, flushed, disk, k, cut, next, mutants)
+                    .map_err(|e| {
+                        format!(
+                            "{kind:?}, flushed {flushed}, {step:?} at {k}, disk {disk}, \
+                             then {cut:?}: {e}"
+                        )
+                    })?;
+            }
+            if !short {
+                break;
+            }
+            k += 1;
+            if k > 40 {
+                return Err(format!("{kind:?}, {step:?}: the start never ends"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A start of a `cache` volume that dies, is refused or loses the power
+/// at any of its writes and syncs leaves the volume as promised for the
+/// next start: the firm marks of completed flushes kept, and no
+/// tentative mark trusted that the start had stopped trusting (F1, F2,
+/// F3 and E12 of #198's review).
+#[test]
+fn a_start_cut_short_at_any_step_leaves_what_was_promised() {
+    if let Err(e) = every_start_cut_short(0) {
+        panic!("{e}");
+    }
+}
+
+/// Each defect of a start's order fails the test above.
+#[test]
+fn the_start_test_notices_each_defect_of_the_start() {
+    for mutant in [
+        Mutants::CACHE_ACKNOWLEDGED_TRUSTED,
+        Mutants::PRESENT_READ_UNSYNCED,
+        Mutants::PRESENT_HEADER_WITH_SLOTS,
+        Mutants::CACHE_FIRM_BEFORE_START_SYNC,
+        Mutants::CACHE_DISTRUST_UNSYNCED,
+        Mutants::PRESENT_SLOTS_HEADER_ONE_SYNC,
+        Mutants::CACHE_DISTRUST_IF_MARKED,
+    ] {
+        assert!(
+            every_start_cut_short(mutant).is_err(),
+            "the defect {mutant:#x} passed"
+        );
+    }
+}

@@ -9,6 +9,7 @@ fn sample() -> Volume {
         block_size: 4096,
         write_unit: 4096,
         identity: [9; 16],
+        policy: Policy::Complete,
     }
 }
 
@@ -38,6 +39,43 @@ fn the_file_has_the_documented_layout() {
     expected.extend(crc32c::crc32c(&expected).to_le_bytes());
     assert_eq!(bytes.to_vec(), expected);
     assert_eq!(bytes.len(), 60);
+}
+
+/// A `cache` volume's file is version 2: the fields of version 1 at
+/// their offsets, the policy, and a checksum of all before it. A
+/// version 2 file that says `complete` reads as such; another policy is
+/// refused as damaged (M3.1a).
+#[test]
+fn a_cache_volume_is_written_as_version_2() {
+    let cache = Volume {
+        policy: Policy::Cache,
+        ..sample()
+    };
+    let bytes = cache.encode();
+    let mut expected = sample().encode()[..56].to_vec();
+    expected[..8].copy_from_slice(b"SKYZVOL2");
+    expected.extend(1u32.to_le_bytes());
+    expected.extend(crc32c::crc32c(&expected).to_le_bytes());
+    assert_eq!(bytes, expected);
+    assert_eq!(Volume::decode(&bytes), Ok(cache));
+    let disk = SimDisk::new(11);
+    cache.create(&disk).unwrap();
+    assert_eq!(Volume::read(&disk), Ok(cache));
+    let reseal = |policy: u32| {
+        let mut bytes = expected.clone();
+        bytes[56..60].copy_from_slice(&policy.to_le_bytes());
+        let sum = crc32c::crc32c(&bytes[..60]);
+        bytes[60..].copy_from_slice(&sum.to_le_bytes());
+        Volume::decode(&bytes)
+    };
+    assert_eq!(reseal(0), Ok(sample()));
+    assert!(matches!(reseal(2), Err(VolumeError::Damaged(_))));
+    let mut torn = expected.clone();
+    torn[57] ^= 1;
+    assert!(matches!(
+        Volume::decode(&torn),
+        Err(VolumeError::Damaged(_))
+    ));
 }
 
 /// A create that returned is durable: a power cut right after it, which
@@ -110,7 +148,7 @@ fn a_damaged_or_unknown_file_is_refused_by_reason() {
     };
     let good = sample().encode();
     for at in 0..good.len() {
-        let mut bytes = good;
+        let mut bytes = good.clone();
         bytes[at] ^= 0x10;
         let read = write(&bytes);
         if at < 8 {
@@ -138,10 +176,10 @@ fn a_damaged_or_unknown_file_is_refused_by_reason() {
         Err(VolumeError::Unknown { len: 68, .. })
     ));
     let mut later = good;
-    later[..8].copy_from_slice(b"SKYZVOL2");
+    later[..8].copy_from_slice(b"SKYZVOL9");
     let said = write(&later).unwrap_err().to_string();
     assert!(
-        said.contains("SKYZVOL2") && said.contains("newer daemon"),
+        said.contains("SKYZVOL9") && said.contains("newer daemon"),
         "{said}"
     );
     let odd = Volume {

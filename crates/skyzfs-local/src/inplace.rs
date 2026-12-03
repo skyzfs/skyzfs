@@ -275,8 +275,8 @@ pub use state::{
 };
 
 pub use start::{
-    create, create_zero_filled, identity_of, lock, CutRegion, HoldCuts, OpenError, OpenOptions,
-    Opened, Under, VolumeConfig,
+    create, create_cache, create_zero_filled, identity_of, lock, CutRegion, HoldCuts, OpenError,
+    OpenOptions, Opened, Under, VolumeConfig,
 };
 
 /// Defects, for the tests that show each rule is tested.
@@ -514,6 +514,72 @@ impl Mutants {
     /// beside an overlapping write on the I/O threads, which it may see
     /// in part (work package M3.3).
     pub(crate) const VOLUME_READ_BESIDE_WRITE: u128 = 1 << 76;
+    /// The present map's reader takes a copy whose checksum does not
+    /// hold (work package M3.1a).
+    pub(crate) const PRESENT_TORN_TRUSTED: u128 = 1 << 77;
+    /// A start does not write the boot it takes the present map up in
+    /// into the header: a later death in the same boot finds an older
+    /// boot named, and drops the tentative marks of acknowledged writes.
+    pub(crate) const PRESENT_BOOT_UNRECORDED: u128 = 1 << 78;
+    /// Tentative marks are trusted after a restart of the machine.
+    pub(crate) const PRESENT_TENTATIVE_TRUSTED: u128 = 1 << 79;
+    /// A mark does not ask for its page to be written.
+    pub(crate) const PRESENT_MARK_UNWRITTEN: u128 = 1 << 80;
+    /// An image's sync makes firm every tentative bit when it ends, not
+    /// only those it began with (amendment B2 broken).
+    pub(crate) const PRESENT_FIRM_UNSNAPPED: u128 = 1 << 81;
+    /// The present map keeps two copies of a page, never over the
+    /// newest synced one: N1 as first written, which lets a write go
+    /// over the copy a sync under way covers.
+    pub(crate) const PRESENT_TWO_COPIES: u128 = 1 << 82;
+    /// A write's blocks are marked present before its data write has
+    /// returned: a write that then fails, or a death between the two,
+    /// leaves a block present whose content is not the base's.
+    pub(crate) const CACHE_MARK_BEFORE_WRITE: u128 = 1 << 83;
+    /// A flush's tentative bits are made firm when the image's sync
+    /// begins, not when it has ended.
+    pub(crate) const CACHE_FIRM_BEFORE_SYNC: u128 = 1 << 84;
+    /// A fill writes every block its fetch brought, present ones too:
+    /// it goes over what a write put there.
+    pub(crate) const CACHE_FILL_OVER_PRESENT: u128 = 1 << 85;
+    /// A read of absent blocks reads the image and does not wait for a
+    /// fetch.
+    pub(crate) const CACHE_READ_ABSENT_FROM_IMAGE: u128 = 1 << 86;
+    /// A cut of a `cache` volume begun without the present map counts
+    /// the image's holes and its absent blocks as changed.
+    pub(crate) const CACHE_CUT_READS_ABSENT: u128 = 1 << 87;
+    /// An open that acknowledges a failure does not make its distrust of
+    /// the tentative marks durable: the start trusts those its own boot
+    /// wrote, and so does a start after it that dies first.
+    pub(crate) const CACHE_ACKNOWLEDGED_TRUSTED: u128 = 1 << 88;
+    /// The open takes each page's newest copy for a synced one without
+    /// syncing the map's file: a start may then write over the only
+    /// durable copy (F3 of #198's review).
+    pub(crate) const PRESENT_READ_UNSYNCED: u128 = 1 << 89;
+    /// The start writes the header that names its boot with the slot
+    /// pages that clear the dropped marks, under one sync (F2 of #198's
+    /// review).
+    pub(crate) const PRESENT_HEADER_WITH_SLOTS: u128 = 1 << 90;
+    /// The start in the boot that wrote the tentative marks makes them
+    /// firm and writes their pages before its sync of the image (E12 of
+    /// #198's review).
+    pub(crate) const CACHE_FIRM_BEFORE_START_SYNC: u128 = 1 << 91;
+    /// A cut's copy reads an absent block from the image (F7 of #198's
+    /// review: N2, rows 3 and 4).
+    pub(crate) const CACHE_COPIES_READ_ABSENT: u128 = 1 << 92;
+    /// The acknowledging open writes its distrust of the tentative marks
+    /// and does not sync it: a later failed sync of the map in the same
+    /// start may drop it after the marker has gone (R1 of the next look
+    /// on #198).
+    pub(crate) const CACHE_DISTRUST_UNSYNCED: u128 = 1 << 93;
+    /// The start writes the slot pages and then the header that names
+    /// its boot, in that order, under one sync: a failed sync may drop
+    /// slot pages and keep the header (R6 of the next look on #198).
+    pub(crate) const PRESENT_SLOTS_HEADER_ONE_SYNC: u128 = 1 << 94;
+    /// The open distrusts the tentative marks only where it finds the
+    /// store's marker, and not on the option (R3 of the next look on
+    /// #198).
+    pub(crate) const CACHE_DISTRUST_IF_MARKED: u128 = 1 << 95;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -546,6 +612,14 @@ pub enum StartError {
     /// next start finds names what it named. The volume has not failed.
     #[error("the intent map: {0}")]
     Intent(String),
+    /// A `cache` volume's present map could not be taken up, written
+    /// and synced before the start serves, or the volume was started
+    /// with no fetch ([`Opened::serve_cache`]). The volume has not
+    /// failed. (A map that cannot be read, or whose distrust an
+    /// acknowledging open cannot make durable, refuses the open
+    /// instead.)
+    #[error("the present map: {0}")]
+    Present(String),
 }
 
 /// How the in-place store reads and writes the home image: by direct
@@ -702,6 +776,8 @@ pub struct InPlace<D: Dir> {
     /// The rings the start could not read: each one's offset on the
     /// volume and the error ([`InPlace::rings_unread`]).
     rings_unread: Vec<(u64, String)>,
+    /// A `cache` volume's present map and fetch (`cache.rs`).
+    cache: Option<cache::Cache<D::File>>,
 }
 
 /// Writes the failure marker, on whichever thread runs it.
@@ -982,6 +1058,8 @@ pub(crate) struct Parts<D: Dir> {
     pub(crate) io: IoMode,
     /// The held cuts' region and what the start knows of trusting it.
     pub(crate) cuts: Option<CutsAtStart>,
+    /// A `cache` volume's present map, its file and its fetch.
+    pub(crate) cache: Option<cache::CacheStart<D::File>>,
 }
 
 /// What a start did with the cut state its region held
@@ -1218,11 +1296,20 @@ impl<D: Dir> InPlace<D> {
             marks_after: Vec::new(),
             cuts_at_start: None,
             rings_unread: Vec::new(),
+            cache: None,
         };
         // What the instance before this one wrote by direct I/O may be
         // in the device's volatile cache only: this sync makes it
         // durable before this start serves it (point 3 of the module
         // documentation), and costs nothing when nothing is dirty.
+        // A `cache` volume's marks are taken up first, so that this
+        // sync covers the blocks the take-up deallocates.
+        if let Some(start) = parts.cache {
+            store.cache = Some(cache::Cache::new(start.map, start.file, start.fetch));
+            store
+                .take_up_marks(start.boot)
+                .map_err(StartError::Present)?;
+        }
         store.counts.syncs += 1;
         if !store.mutants.has(Mutants::START_UNSYNCED) && store.home.sync().is_err() {
             store.failed = true;
@@ -1240,6 +1327,9 @@ impl<D: Dir> InPlace<D> {
         // start refused for want of direct I/O creates no map (the
         // review of #106).
         store.check_direct_io().map_err(StartError::Io)?;
+        // The marks first: the cut state's begin counts the present
+        // blocks as the changed ones (N2).
+        store.write_present().map_err(StartError::Present)?;
         if let Some(cuts) = parts.cuts {
             store.take_up_cut_state(cuts)?;
         }
@@ -1262,8 +1352,22 @@ impl<D: Dir> InPlace<D> {
     /// itself until every position of that ring has been written again;
     /// the start goes on, as a failed read fails nothing else, and says
     /// which it could not read ([`InPlace::rings_unread`]).
+    ///
+    /// On a `cache` volume a ring with an absent block is not read: the
+    /// image does not hold the base's content there, and the start does
+    /// not wait for a fetch, which may not end (N1). It stays unknown as
+    /// a ring that could not be read does, until every position of it
+    /// has been written again (coding's conservative reading: N1 and N2
+    /// do not say how the start reads the rings of a `cache` volume).
     fn read_rings(&mut self) {
         for (offset, len) in self.cuts.rings() {
+            if self.absent(offset, len) {
+                self.rings_unread.push((
+                    offset,
+                    "absent on a cache volume: the start does not fetch it".to_owned(),
+                ));
+                continue;
+            }
             let mut buf = Buf::zeroed((len / skyzfs_blk::BLOCK_SIZE) as usize);
             let read = if self.io.direct {
                 self.home.read_direct_at(offset, &mut buf)
@@ -1285,27 +1389,21 @@ impl<D: Dir> InPlace<D> {
         &self.rings_unread
     }
 
-    /// Check what direct I/O asks, where the store's I/O is direct.
+    /// Check what direct I/O asks, where the store's I/O is direct: of
+    /// the home image, and on a `cache` volume of the present map's
+    /// file too, which is written by direct I/O and lives in the
+    /// volume's directory, not always on the image's file system (nit 5
+    /// of #198's review).
     ///
     /// Direct I/O takes the request's own buffer, which is aligned to a
     /// block ([`Buf::ALIGN`]), at the request's offset, which is a whole
     /// number of blocks: the file system's alignment must divide both.
+    /// The map's pages are a block long and at whole pages.
     fn check_direct_io(&self) -> Result<(), String> {
         if self.io.direct {
-            let align = self
-                .home
-                .direct_align()
-                .map_err(|e| format!("the file system offers no direct I/O on it: {e}"))?;
-            let block = skyzfs_blk::BLOCK_SIZE;
-            let (memory, offset) = (u64::from(align.memory), u64::from(align.offset));
-            if offset == 0
-                || !block.is_multiple_of(offset)
-                || (memory > 0 && !(Buf::ALIGN as u64).is_multiple_of(memory))
-            {
-                return Err(format!(
-                    "direct I/O asks an alignment of {offset} bytes of offsets and {memory} of \
-                     memory, which a block of {block} bytes does not meet"
-                ));
+            direct_fits(&self.home).map_err(|e| format!("the home image: {e}"))?;
+            if let Some(cache) = &self.cache {
+                direct_fits(&cache.file).map_err(|e| format!("the present map: {e}"))?;
             }
         }
         Ok(())
@@ -1583,6 +1681,8 @@ impl<D: Dir> InPlace<D> {
             let buf = buffer_of(op);
             self.complete(id, Err(BlkError::Failed), buf);
         }
+        // And every read that waits for a fetch.
+        self.run_reads();
     }
 
     fn execute(&mut self, id: RequestId, op: Op) {
@@ -1595,6 +1695,12 @@ impl<D: Dir> InPlace<D> {
             return self.complete(id, Err(BlkError::Failed), buf);
         }
         match op {
+            Op::Read { offset, buf } if self.absent(offset, buf.len() as u64) => {
+                self.wait_for_fetch(Request {
+                    id,
+                    op: Op::Read { offset, buf },
+                });
+            }
             Op::Read { offset, mut buf } => {
                 if self.pool.is_some() {
                     let end = offset + buf.len() as u64;
@@ -1654,6 +1760,11 @@ impl<D: Dir> InPlace<D> {
     /// write itself, on the threads or here.
     fn write(&mut self, id: RequestId, offset: u64, data: Buf) {
         let len = data.len() as u64;
+        if self.mutants.has(Mutants::CACHE_MARK_BEFORE_WRITE)
+            && self.mark_present(offset, len).is_err()
+        {
+            return self.complete(id, Err(BlkError::Failed), Some(data));
+        }
         let after = self.mutants.has(Mutants::COPY_AFTER_OVERWRITE);
         if !after {
             if let Err(e) = self.note_change(offset, len) {
@@ -1678,12 +1789,24 @@ impl<D: Dir> InPlace<D> {
         if after {
             let _ = self.note_change(offset, len);
         }
-        let result = self.mutated(written);
+        let result = self
+            .mutated(written)
+            .and_then(|()| self.marked(offset, len));
         if result.is_ok() {
             self.cuts.applied(id);
             self.record_cuts();
         }
         self.complete(id, result, Some(data));
+    }
+
+    /// A write's or a write-zeroes' data write has returned well: on a
+    /// `cache` volume its blocks are marked present now, before its
+    /// completion (N1; `cache.rs`).
+    fn marked(&mut self, offset: u64, len: u64) -> Result<(), BlkError> {
+        if self.mutants.has(Mutants::CACHE_MARK_BEFORE_WRITE) {
+            return Ok(());
+        }
+        self.mark_present(offset, len)
     }
 
     /// A write-zeroes whose regions the intent map holds durably (or
@@ -1694,8 +1817,13 @@ impl<D: Dir> InPlace<D> {
             let result = self.mutated(Err(e));
             return self.complete(id, result, None);
         }
+        if self.mutants.has(Mutants::CACHE_MARK_BEFORE_WRITE)
+            && self.mark_present(offset, len).is_err()
+        {
+            return self.complete(id, Err(BlkError::Failed), None);
+        }
         let zeroed = self.zero(offset, len);
-        let result = self.mutated(zeroed);
+        let result = self.mutated(zeroed).and_then(|()| self.marked(offset, len));
         if result.is_ok() {
             self.cuts.zeroed(id);
             self.record_cuts();
@@ -1835,6 +1963,7 @@ impl<D: Dir> InPlace<D> {
     fn begin_sync(&mut self, flushes: Vec<RequestId>) {
         self.unsynced = false;
         self.counts.syncs += 1;
+        self.cache_sync_begins();
         let wake = self.wake.clone();
         let begun = self.home.sync_begin(Box::new(move || {
             if let Some(wake) = wake {
@@ -1858,22 +1987,10 @@ impl<D: Dir> InPlace<D> {
     /// The sync under way has ended with `result`.
     fn synced(&mut self, result: io::Result<()>) {
         match result {
-            Ok(()) => {
-                for id in self.syncing.take().unwrap_or_default() {
-                    self.complete(id, Ok(()), None);
-                }
-                if self.waiting.is_empty() {
-                    return;
-                }
-                let waiting = std::mem::take(&mut self.waiting);
-                if self.unsynced {
-                    self.begin_sync(waiting);
-                } else {
-                    for id in waiting {
-                        self.complete(id, Ok(()), None);
-                    }
-                }
-            }
+            // On a `cache` volume whose sync covered tentative marks, the
+            // flushes complete once the map's sync has ended.
+            Ok(()) if self.cache_image_synced() => {}
+            Ok(()) => self.flushes_synced(),
             Err(e) if self.mutants.has(Mutants::SYNC_RETRIED) => {
                 // The defect: the flushes fail and nothing else does.
                 let mut flushes = self.syncing.take().unwrap_or_default();
@@ -1886,6 +2003,26 @@ impl<D: Dir> InPlace<D> {
             Err(_) => {
                 self.fail();
                 self.settle_failed();
+            }
+        }
+    }
+
+    /// The flushes the sync under way covers complete; the ones that
+    /// waited begin the next sync, or complete too where nothing was
+    /// written since.
+    fn flushes_synced(&mut self) {
+        for id in self.syncing.take().unwrap_or_default() {
+            self.complete(id, Ok(()), None);
+        }
+        if self.waiting.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.waiting);
+        if self.unsynced {
+            self.begin_sync(waiting);
+        } else {
+            for id in waiting {
+                self.complete(id, Ok(()), None);
             }
         }
     }
@@ -1964,6 +2101,7 @@ impl<D: Dir> InPlace<D> {
             // that waited for the map may go on now: where the volume
             // failed, it fails at once, and not when the map's sync ends
             // (N1 of the next look at #106).
+            self.take_fetches();
             return self.run_deferred();
         };
         let mut done = Vec::new();
@@ -1994,7 +2132,7 @@ impl<D: Dir> InPlace<D> {
             buf,
         } in done
         {
-            self.busy.remove(&id);
+            let range = self.busy.remove(&id);
             if self.acked_early.0.remove(&id) {
                 // Acknowledged already, under the defect.
                 let _ = self.mutated(result);
@@ -2016,12 +2154,17 @@ impl<D: Dir> InPlace<D> {
             } else {
                 result.map_err(|e| BlkError::Io(e.kind()))
             };
+            let result = match range {
+                Some((from, to, true)) if result.is_ok() => self.marked(from, to - from),
+                _ => result,
+            };
             if write && result.is_ok() {
                 self.cuts.applied(id);
                 self.record_cuts();
             }
             self.complete(id, result, Some(buf));
         }
+        self.take_fetches();
         self.run_deferred();
     }
 
@@ -2041,11 +2184,16 @@ impl<D: Dir> InPlace<D> {
     /// See whether the sync under way has ended; with `wait`, wait for
     /// it.
     fn settle(&mut self, wait: bool) {
-        if self.syncing.is_none() {
+        if self.syncing.is_none() || self.settle_cache(wait) {
             return;
         }
         if let Some(result) = self.home.sync_end(wait) {
             self.synced(result);
+            // On a `cache` volume the flushes end with the map's sync,
+            // which may have begun just now: a wait waits for it too.
+            if wait {
+                self.settle_cache(true);
+            }
         }
     }
 
@@ -2221,11 +2369,15 @@ impl<D: Dir> InPlace<D> {
     }
 }
 
+mod cache;
 mod cuts;
 #[cfg(test)]
 pub(crate) mod harness;
 pub(crate) mod intent;
 mod pool;
+pub(crate) mod present;
+pub use cache::{CacheFigures, TakenUp};
+pub use present::PRESENT_NAME;
 mod start;
 pub(crate) mod state;
 /// The copies file: what the cut state keeps of a block a held cut
@@ -2294,10 +2446,23 @@ struct Copies<'a, D: Dir> {
     home: &'a D::File,
     copies: &'a mut Option<D::File>,
     direct: bool,
+    /// A `cache` volume's present map: an absent block is never read
+    /// from the image (N2, rows 3 and 4). A copy of one is refused, and
+    /// the cuts that need it are abandoned.
+    present: Option<&'a present::PresentMap>,
 }
 
 impl<D: Dir> state::Copier for Copies<'_, D> {
     fn read_image(&mut self, first: u64, buf: &mut [u8]) -> io::Result<()> {
+        let count = buf.len() as u64 / skyzfs_blk::BLOCK_SIZE;
+        if self
+            .present
+            .is_some_and(|present| !present.all_present(first, count))
+        {
+            return Err(io::Error::other(
+                "a cut would read a block that is not present from the image",
+            ));
+        }
         let at = first * skyzfs_blk::BLOCK_SIZE;
         if self.direct {
             self.home.read_direct_at(at, buf)
@@ -2469,10 +2634,27 @@ impl<D: Dir> InPlace<D> {
                 // With the whole volume counted as changed, the image's
                 // holes now read as zeros in the first cut wherever
                 // nothing writes them before its instant (M2.4e).
-                let holes = match changed {
-                    None => self.image_holes(size),
-                    Some(_) => None,
-                };
+                let (changed, holes) =
+                    if self.cache.is_some() && !self.mutants.has(Mutants::CACHE_CUT_READS_ABSENT) {
+                        // A `cache` volume: an absent block is the base's,
+                        // the newest committed cut's, so only present blocks
+                        // can differ from it, those of the named regions or
+                        // of the whole volume; and a hole of the image is
+                        // not content (N2, rows 5 and 6).
+                        let within =
+                            changed.unwrap_or_else(|| vec![(0, size / skyzfs_blk::BLOCK_SIZE)]);
+                        let present = within
+                            .iter()
+                            .flat_map(|&(first, count)| self.present_runs(first, count))
+                            .collect::<Vec<_>>();
+                        (Some(present), None)
+                    } else {
+                        let holes = match changed {
+                            None => self.image_holes(size),
+                            Some(_) => None,
+                        };
+                        (changed, holes)
+                    };
                 CutState::begin_with(
                     region,
                     size,
@@ -2937,6 +3119,8 @@ impl<D: Dir> InPlace<D> {
             home,
             copies,
             io,
+            cache,
+            mutants,
             ..
         } = self;
         let Some(state) = state else {
@@ -2949,6 +3133,10 @@ impl<D: Dir> InPlace<D> {
             home: &*home,
             copies,
             direct: io.direct,
+            present: cache
+                .as_ref()
+                .filter(|_| !mutants.has(Mutants::CACHE_COPIES_READ_ABSENT))
+                .map(|cache| &cache.map),
         };
         state.change(first, end - first, &mut files)
     }
@@ -3210,6 +3398,12 @@ impl<D: Dir> InPlace<D> {
             .values()
             .any(|&(from, to, write)| write && from < end && at < to);
         if beside_a_write && !self.mutants.has(Mutants::VOLUME_READ_BESIDE_WRITE) {
+            return Ok(false);
+        }
+        // On a `cache` volume, absent blocks go through the fetch: it
+        // begins, and the read is asked again once they are filled (N2,
+        // row 12).
+        if self.volume_read_waits(first, len)? {
             return Ok(false);
         }
         if self.io.direct {
@@ -3545,6 +3739,26 @@ impl<D: Dir> InPlace<D> {
         self.begin_intent_sync();
         failed || !self.failed
     }
+}
+
+/// Whether `file`'s file system takes direct I/O of whole blocks from
+/// buffers aligned as [`Buf::ALIGN`]; why not, if it does not.
+fn direct_fits<F: File>(file: &F) -> Result<(), String> {
+    let align = file
+        .direct_align()
+        .map_err(|e| format!("the file system offers no direct I/O on it: {e}"))?;
+    let block = skyzfs_blk::BLOCK_SIZE;
+    let (memory, offset) = (u64::from(align.memory), u64::from(align.offset));
+    if offset == 0
+        || !block.is_multiple_of(offset)
+        || (memory > 0 && !(Buf::ALIGN as u64).is_multiple_of(memory))
+    {
+        return Err(format!(
+            "direct I/O asks an alignment of {offset} bytes of offsets and {memory} of \
+             memory, which a block of {block} bytes does not meet"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
