@@ -159,6 +159,11 @@ there, and the user decides when it merges.
   cancels the run of the older one, and a cold build takes over ten
   minutes, so let a run finish before pushing again when you need it
   green.
+  Since #199 the `changes` gate of `ci.yml`, `coverage.yml` and `e2e.yml`
+  excludes `contrib/**` (a pull request that touches only the offline GUID
+  tool starts no Rust job), `shellcheck` is its own job in `ci.yml` and
+  runs on every pull request, and `scripts/ci/docs-only.sh` counts
+  `contrib/` too.
 - **Package mirrors.** Every job that installs packages calls
   `bash tests/lib/apt-fallback.sh` right after checkout; a new job that
   uses apt needs that step too. When a name of the runner image's Ubuntu
