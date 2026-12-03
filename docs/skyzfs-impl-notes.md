@@ -20,7 +20,7 @@
 |---|---|---|
 | M0 I/O model | Done | `skynbd-postgres-study.md` §10; summary in design §1.1 |
 | M1 Linux prototype | Done; exited on 2026-11-14 | Below |
-| M2 Cuts and visibility | In progress since 2026-11-14 | Below |
+| M2 Cuts and visibility | Exited on 2026-12-03, with four gaps in the evidence being closed (M2 exit evidence, below) | Below |
 | M3 to M9 | Not started | None yet; their design is in the design document |
 
 ## M0: I/O model
@@ -1607,3 +1607,20 @@ Every independent read of the design and every review of a work package, with wh
 [^t18runs]: `topology-bench.yml` by dispatch, every daemon row built at 3dd9288 of the experiment's branch: runs 43337935593 (A) and 43337946627 (B) on Ubuntu 24.04, 43337957099 (C) and 43337967297 (D) on Ubuntu 26.04.
 [^t18replay]: `skyzfs-replay-rig.yml`, run 43338376122, from the branch that adds the rig's `serve_args` input, with `server=daemon`, `daemon_budget=full` and `serve_args="--store in-place"`; both jobs ended with exit 0.
 [^t19runs]: `topology-bench.yml` by dispatch, every daemon row built at fef38c6 of the experiment's branch: runs 43347646828 (J1) and 43347656324 (J2) on Ubuntu 24.04, 43347665318 (J3) and 43347674621 (J4) on Ubuntu 26.04.
+
+## M2 exit evidence (2026-12-03, from the testing session, asked for after the review of the exit)
+
+The rigs run on pull requests, not on merges, so the runs at the exit tree are those of #193's head (7d05567), which built 12a992a; 12a992a..6ae04d3 changes one line of the notes. One run per job. "26.04" is ubuntu-26.04 amd64. Runs at the exit tree, all green: cut rig 46827670835 (four images, the reference), cut-daemon 46827670646 (held cuts on 26.04 and 26.04-arm, one upload job on 26.04), node B rig 46827670754 (26.04 and 26.04-arm, the reference through the engine), agent rig 46827670648 (26.04), publish rig 46827670741 (26.04), replay rig 46827670533, daemon rig 46827670654 and the dispatch on bea3d29 46957873773.
+
+| Criterion | Shown by | Images | Through |
+|---|---|---|---|
+| Visibility and verification on node B | agent rig a1/a2; publish rig pplain; node B rig life/slog; cut-daemon upload job (held head cut against the reference, no import) | daemon and agent: 26.04 only; arm64: the node B rig only | real daemon and agent on 26.04; the reference on arm64 |
+| kill -9 with a cut pending | agent rig d; publish rig pkill, pkillman, pkillpub; cut-daemon ukill and takeover | node B verification after the kill: 26.04 only; held cuts after a kill also on 26.04-arm | real daemon |
+| Power cut in the middle of an interval | **gap 1:** the replay rig through skyzfsd is M1's criterion (no --hold-cuts, no cuts, nothing uploaded); M2.3's property tests and M2.4's crash matrix on the simulated disk (also on arm64 in unit-arm64); the nearest kernel course is cut-daemon `failed`, which is not a power cut | none on a kernel | none |
+| Abandoned cut | cut-daemon bound and boundsparse: the cut that waits is held block by block against the reference | 26.04, 26.04-arm | held cuts; **gap 2:** no node B import or zdb of an uploaded cut that follows an abandonment (`unostore` is by dispatch and was not run at the exit tree) |
+| Rewind import with held cuts | agent rig r; publish rig prewind; cut-daemon rewind, rewindsync, rewindf; cut rig rewind* | published through the daemon: 26.04 only | real daemon and agent on 26.04; elsewhere cut lines or the reference |
+| Crash matrix of publish | agent rig a1, a2, d, k; publish rig pkill*; the engine's fakes. A stall and a power cut under the agent's record: fakes only | 26.04 only | real daemon and agent |
+| A snapshot a minute, retention, cost | agent rig r, rt, f/fz; M2.T4 rounds 46790038133, 46790041811, 46803689934, 46803699993, 46825246498, 46825235765 | 26.04 only (f/fz on 26.04-arm at cf58d10, before the exit tree); cost rounds on 26.04 amd64 runners | real daemon and agent |
+| arm64 | cut rig, cut-daemon held cuts, node B rig, daemon rig at the exit tree; the uploads on 26.04-arm by dispatch at 65dcfd6 (2026-11-18) | | **gap 3:** none ever shows the daemon's uploads read on node B, the agent's publish or its crash matrix, a rewind publish or the cost on arm64; **gap 4:** on 24.04 the agent, publish and upload rigs and cut-daemon have never run |
+
+To close: gap 1 needs a course (dm-log-writes under a daemon serving with --hold-cuts and uploads, a cut at a record prefix inside an interval, the next start taking the intent map up, node B verifying the next cut); gap 2 needs `bound` with uploads and a node B import; gaps 3 and 4 need dispatches (agent rig and publish rig on [26.04-arm, 24.04], cut-daemon with upload on four images), about two hours of runners.
