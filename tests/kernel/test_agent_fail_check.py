@@ -81,6 +81,7 @@ def case_w():
         'fail': (2017.0, 17_000_000_000), 'failed_rc': '3',
         'notes': {'failed': (2017.02, 60)},
         'trace': list(TRACE_W), 'state': 'SUSPENDED\n', 'state_again': 'SUSPENDED\n',
+        'reopen_ps': 'at\t2022.6\tlost_seen\t2019.55\n',
         'again': {'run': run([(LOST_A, 2030.4), (rnd(1, 40), 2030.4)]), 'rc': '11', 'ended_at': 2030.5,
                   'started_at': 2030.0},
     }
@@ -450,6 +451,28 @@ class Wait(unittest.TestCase):
         _, j = verdicts(f.judge_wait, c)
         self.assertNotIn('the reopen', next(ln for ln in j.lines if ln.startswith('obs_W_times')))
 
+    def test_the_reopen_listing(self):
+        def line(c):
+            v, j = verdicts(f.judge_wait, c)
+            self.assertEqual(v['obs_W_reopen'], 'INFO')
+            self.assertEqual(j.status(), 0, j.lines)
+            return next(ln for ln in j.lines if ln.startswith('obs_W_reopen'))
+        self.assertIn('no zpool reopen process 3.0 s after the lost line', line(case_w()))
+        c = case_w()
+        c['reopen_ps'] += '4242\tD\tspa_config_enter\tzpool reopen skzpool \n5151\tS\tdo_wait\tzpool reopen x \n'
+        got = line(c)
+        self.assertIn('2 zpool reopen process(es) 3.0 s after the lost line', got)
+        self.assertIn('pid 4242 state D (asleep in the kernel: a reopen that hangs) wchan spa_config_enter', got)
+        self.assertIn('pid 5151 state S wchan do_wait', got)
+        self.assertNotIn('pid 5151 state S (asleep', got)
+        c = case_w()
+        c['reopen_ps'] = 'at\t2110.0\tlost_seen\t-\n'
+        self.assertIn('no zpool reopen process with no lost line seen in 90 s', line(c))
+        c['reopen_ps'] = ''
+        self.assertIn('not recorded', line(c))
+        c['reopen_ps'] = 'garbage\n'
+        self.assertIn("unreadable: 'garbage'", line(c))
+
     def test_no_assist_in_flight(self):
         c = case_w()
         c['trace'] = TRACE_W[:2]
@@ -545,6 +568,7 @@ def write_case(d, cid, c):
         put('trace.tsv', ''.join(f'{t[0]}\t{t[1]}\t{t[2]}\t{t[3]}\n' for t in c['trace']))
         put('pool-state.txt', c['state'])
         put('pool-state-again.txt', c['state_again'])
+        put('reopen-ps.txt', c['reopen_ps'])
         a = c['again']
         put_run('again', a['run'], a['rc'], a['started_at'], a['ended_at'])
 

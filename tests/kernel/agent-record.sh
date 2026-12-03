@@ -1145,6 +1145,8 @@ rec_arun() {
 # - refused.{out,err,rc}, refused-at (U): the start without
 #   --acknowledge-failure, and when it ended; served-at (U): the
 #   acknowledged start served and the pool imported on it;
+# - reopen-ps.txt (W): the zpool reopen processes a few seconds after
+#   the first run's lost line (reopen_ps);
 # - pool-state.txt, pool-state-again.txt (W): the pool's kstat state
 #   after each run; zpool-status.txt, zpool-events.txt (W, bounded);
 # - trace.tsv (W): the first run's points.
@@ -1314,6 +1316,36 @@ fail_unknown() {
     writer_on
     afinish publish 150
 }
+# The zpool reopen processes REOPEN_PS_AFTER s after the first run's
+# lost line, or after 90 s with none, into CDIR/reopen-ps.txt: a line
+# `at REALTIME lost_seen REALTIME|-`, then one line per process: pid,
+# state (D: asleep in the kernel, as a reopen that hangs on the
+# suspended pool stays), wchan and its arguments. It tells a reopen
+# that hangs from one that ended or was killed (#204's review;
+# obs_W_reopen, no pin). It runs in the background beside afinish, so
+# that the run's lines are stamped as before, and is bounded: the
+# arguments are read under lim.
+REOPEN_PS_AFTER=3
+reopen_ps() {
+    local _i lost=- p st wchan args
+    for _i in $(seq 1 1800); do
+        if grep -q '^lost ' "$CDIR/publish.out" "$CDIR/publish.err" 2>/dev/null; then
+            lost=$EPOCHREALTIME
+            break
+        fi
+        sleep 0.05
+    done
+    sleep "$REOPEN_PS_AFTER"
+    printf 'at\t%s\tlost_seen\t%s\n' "$EPOCHREALTIME" "$lost"
+    for p in /proc/[0-9]*; do
+        [ "$(cat "$p/comm" 2>/dev/null)" = zpool ] || continue
+        args=$(lim 5 tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || args='?'
+        [[ $args == *reopen* ]] || continue
+        st=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "$p/status" 2>/dev/null) || st=""
+        wchan=$(cat "$p/wchan" 2>/dev/null) || wchan=""
+        printf '%s\t%s\t%s\t%s\n' "${p#/proc/}" "${st:-?}" "${wchan:--}" "$args"
+    done
+}
 # W: lost while a publish waits for its cut, the pool imported and the
 # device held: 11, and 11 again.
 fail_wait() {
@@ -1332,7 +1364,11 @@ fail_wait() {
         return 0
     fi
     fail_now
+    local ps_pid
+    reopen_ps > "$CDIR/reopen-ps.txt" 2>&1 &
+    ps_pid=$!
     afinish publish 90
+    wait "$ps_pid" 2>/dev/null || true
     failed_end
     note_stat failed
     cat "/proc/spl/kstat/zfs/$POOL/state" > "$CDIR/pool-state.txt" 2>&1 || true
