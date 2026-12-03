@@ -4,7 +4,7 @@
 //! skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
 //!                [--endpoint URL --bucket BUCKET --volume NAME]
 //! skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
-//!                --from SOURCE --snapshot T [--manifest-out PATH] [--run-dir DIR]
+//!                --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
 //! skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--kernel-has-async-delete]
 //!                [--queues 1] [--depth N] [--io-threads N] [--hold-cuts]
 //!                [--intent-region-mib N] [--no-intent-header-sync]
@@ -137,7 +137,7 @@ pub const USAGE: &str = "usage:
   skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
                  [--endpoint URL --bucket BUCKET --volume NAME]
   skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
-                 --from SOURCE --snapshot T [--manifest-out PATH] [--run-dir DIR]
+                 --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
   skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
@@ -256,7 +256,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       given a place later.
 
   skyzfsd clone --dir DIR --endpoint URL --bucket BUCKET --volume NAME
-                --from SOURCE --snapshot T [--manifest-out PATH] [--run-dir DIR]
+                --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
       Make the volume NAME in object storage a clone of the snapshot T
       that the volume SOURCE in the same bucket published, and a cache
       volume of it in DIR (as create makes DIR) that serve serves by
@@ -277,7 +277,11 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       follow create's rule for a name, and T is 1 to 128 of A-Z, a-z,
       0-9, '.', '-' and '_'. --manifest-out PATH writes the checked
       manifest to PATH (replacing a file there, synced), before DIR is
-      made. The keys and the region are create's. One line is printed:
+      made. A snapshot published with no manifest is refused unless
+      --without-manifest is given: it is then cloned as best effort,
+      the line says so, and --manifest-out writes an empty file;
+      skyzfs-agent's restore refuses such a clone. The keys and the
+      region are create's. One line is printed:
       the size, the volume's id and identity, NAME, and the snapshot's
       commit.
 
@@ -947,6 +951,7 @@ const CLONE: &[Opt] = &[
     opt("--from", true, false),
     opt("--snapshot", true, false),
     opt("--manifest-out", true, false),
+    opt("--without-manifest", false, false),
 ];
 
 const SERVE: &[Opt] = &[
@@ -1317,6 +1322,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     name: from.to_owned(),
                     id: crate::remote::volume_id(from),
                     snapshot: snapshot.to_owned(),
+                    without_manifest: given.flag("--without-manifest"),
                 },
                 manifest_out: given.get("--manifest-out").map(PathBuf::from),
             }))

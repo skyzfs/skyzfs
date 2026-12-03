@@ -1384,6 +1384,7 @@ fn cloning(dir: &Path, run_dir: &Path, manifest_out: Option<PathBuf>) -> Cloning
             name: from.into(),
             id: crate::remote::volume_id(from),
             snapshot: "t".into(),
+            without_manifest: false,
         },
         manifest_out,
     }
@@ -1459,6 +1460,13 @@ fn clone_makes_it_in_object_storage_first_then_a_cache_volume_with_its_labels() 
     assert_eq!(crate::remote::read(&dir), Ok(Some(asked.remote.clone())));
     let (given, labels) = cloned(Placed::Made, CLONE_SIZE);
     assert_eq!(
+        crate::clone::record::read(&dir),
+        Ok(Some(crate::clone::record::Record::of(
+            &asked.source,
+            &given
+        )))
+    );
+    assert_eq!(
         std::fs::read(&manifest).expect("the manifest"),
         given.manifest
     );
@@ -1510,10 +1518,34 @@ fn clone_makes_it_in_object_storage_first_then_a_cache_volume_with_its_labels() 
     );
     assert_eq!(output.exit, Exit::Done, "{output:?}");
     assert!(
-        output.out.contains("(found as a clone left it)"),
+        output.out.contains("(found as a clone left it)") && !output.out.contains("best effort"),
         "{}",
         output.out
     );
+
+    // A snapshot with no manifest (cloned with --without-manifest): an
+    // empty file, and the line says best effort.
+    let bare = keep.path().join("bare");
+    let empty = keep.path().join("empty-manifest");
+    let output = clone_placed(
+        &cloning(&bare, &run_dir, Some(empty.clone())),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| {
+            let (mut cloned, labels) = cloned(Placed::Made, CLONE_SIZE);
+            cloned.manifest.clear();
+            Ok((cloned, labels))
+        },
+    );
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert!(
+        output
+            .out
+            .ends_with(", with no manifest: best effort, and no restore can be made from it\n"),
+        "{}",
+        output.out
+    );
+    assert_eq!(std::fs::read(&empty).expect("the manifest"), b"");
     assert_eq!(open(&again).expect("opens").cache_base(), Some([9; 32]));
 }
 
@@ -1629,4 +1661,8 @@ fn clone_whose_place_cannot_be_written_says_so() {
         output.err
     );
     assert_eq!(crate::remote::read(&dir), Ok(None));
+    assert!(
+        matches!(crate::clone::record::read(&dir), Ok(Some(_))),
+        "the record comes before the place"
+    );
 }

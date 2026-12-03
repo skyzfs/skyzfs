@@ -1101,6 +1101,7 @@ fn clone_takes_a_place_a_source_and_a_snapshot() {
                     name: "pg-1".into(),
                     id: crate::remote::volume_id("pg-1"),
                     snapshot: "t.1".into(),
+                    without_manifest: false,
                 }
             );
             assert_eq!(cloning.manifest_out, None);
@@ -1113,8 +1114,15 @@ fn clone_takes_a_place_a_source_and_a_snapshot() {
         Ok(Command::Clone(cloning)) => {
             assert_eq!(cloning.manifest_out.as_deref(), Some(Path::new("/m/f")));
             assert_eq!(cloning.run_dir, Path::new("/r"));
+            assert!(!cloning.source.without_manifest);
             assert_eq!(Command::Clone(cloning).name(), "clone");
         }
+        other => panic!("{other:?}"),
+    }
+    match plain(&format!(
+        "clone --dir /v/b {place} --from pg-1 --snapshot t --without-manifest"
+    )) {
+        Ok(Command::Clone(cloning)) => assert!(cloning.source.without_manifest),
         other => panic!("{other:?}"),
     }
     let rest = "--from pg-1 --snapshot t";

@@ -41,6 +41,7 @@ fn source(snapshot: &str) -> Source {
         name: remote.name,
         id: remote.id,
         snapshot: snapshot.into(),
+        without_manifest: false,
     }
 }
 
@@ -428,4 +429,36 @@ fn a_clones_labels_are_the_snapshots() {
         );
     }
     assert_eq!(labels[0].1[0], 0x71, "the snapshot's byte, not the head's");
+}
+
+/// A snapshot published with no manifest (an empty one) is refused with
+/// nothing pinned or made, unless the clone is asked for
+/// `--without-manifest`: then it is made, as best effort, with the empty
+/// manifest.
+#[test]
+fn a_snapshot_with_no_manifest_is_cloned_only_when_asked() {
+    let world = World::new();
+    world.publish("bare", world.commit, b"");
+    let vol = clone_remote("pg-bare").id;
+    let refused = world.clone("pg-bare", "bare").expect_err("refused");
+    assert!(
+        refused.contains("no ZFS manifest") && refused.contains("--without-manifest"),
+        "{refused}"
+    );
+    assert!(world.pins("bare").is_empty());
+    assert!(world.objects(vol).is_empty());
+
+    let mut asked = source("bare");
+    asked.without_manifest = true;
+    let cloned = block_on(place(
+        world.store.clone(),
+        world.refs(),
+        &clone_remote("pg-bare"),
+        &asked,
+    ))
+    .expect("cloned as best effort");
+    assert_eq!(cloned.placed, Placed::Made);
+    assert!(cloned.manifest.is_empty());
+    assert_eq!(world.pins("bare"), [pin_holder("pg-bare")]);
+    assert_eq!(world.read(vol), world.at_snapshot);
 }

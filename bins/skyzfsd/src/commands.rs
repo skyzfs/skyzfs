@@ -59,8 +59,9 @@
 //! manifest to `--manifest-out` if given, then makes the local volume
 //! as `create` does (the same rules for the directory), a `cache`
 //! volume whose base is the clone's first commit, with the labels
-//! present ([`inplace::create_cache_given`]), and last the file
-//! `remote`. A refusal in object storage makes nothing local. Any
+//! present ([`inplace::create_cache_given`]), then the file `clone`
+//! that says what it was made from ([`crate::clone::record`]), and last
+//! the file `remote`. A refusal in object storage makes nothing local. Any
 //! failure after it leaves the clone in object storage, pinned, and
 //! the same command takes it again ([`Placed::Found`]); the message
 //! says so. The manifest comes before the local volume so that a
@@ -582,6 +583,14 @@ fn clone_with(
     }
     let made = in_directory(&cloning.dir, |dir| {
         let made = make_clone(&cloning.dir, dir, id, &cloned, &labels)?;
+        let record = crate::clone::record::Record::of(source, &cloned);
+        crate::clone::record::write(&cloning.dir, &record).map_err(|e| {
+            Output::error(format_args!(
+                "{shown}: the volume was made, but what it was cloned from could not be \
+                 written in {} ({e}). Remove {shown} and clone it again",
+                cloning.dir.join(crate::clone::record::CLONE).display()
+            ))
+        })?;
         write(&cloning.dir, remote).map_err(|e| {
             Output::error(format_args!(
                 "{shown}: the volume was made, but its place in object storage could not be \
@@ -608,11 +617,16 @@ fn clone_with(
         Placed::Made => "made",
         Placed::Found => "found as a clone left it",
     };
+    let best_effort = if cloned.manifest.is_empty() {
+        ", with no manifest: best effort, and no restore can be made from it"
+    } else {
+        ""
+    };
     Output {
         exit: Exit::Done,
         out: format!(
             "cloned {shown}: {} bytes, volume {}, identity {}, in object storage {remote} \
-             ({placed}), a clone of the snapshot {} of {} at commit {}\n",
+             ({placed}), a clone of the snapshot {} of {} at commit {}{best_effort}\n",
             cloned.size,
             hex(&id),
             hex(&made),

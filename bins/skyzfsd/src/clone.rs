@@ -11,7 +11,10 @@
 //! 2. Its ZFS manifest is read and checked against the length and the
 //!    BLAKE3 hash its row records (design D8's note for M3.2): a manifest
 //!    that does not match is refused, and the restore that follows never
-//!    reads one the publish did not write.
+//!    reads one the publish did not write. A snapshot published with no
+//!    manifest (an empty one) is refused unless the clone is asked for
+//!    `--without-manifest` (best effort: M3.5's restore refuses such a
+//!    clone).
 //! 3. A volume under the clone's name is looked at (below): one that is
 //!    another volume's is refused before anything is pinned. Then the
 //!    snapshot's ref is pinned for the clone, holder `clone:<name>`
@@ -37,6 +40,11 @@
 //! after its head and before the volume on this node was made is made
 //! again with the same command; anything else under the name is another
 //! volume's, and is refused with nothing written.
+//!
+//! Whether the snapshot's cut opened as itself (M3 notes N5(d)) needs no
+//! check here: a publish is carried only by a cut that opened as itself
+//! (`skyzfs_upload::publish::Request::carried_by`), so every snapshot a
+//! clone can find did.
 
 use skynbd_engine::{keys, Engine, EngineError};
 use skynbd_format::{CloneBase, Codec as _, Commit, CommitKind, Superblock};
@@ -49,6 +57,8 @@ use skyzfs_upload::publish::{manifest_key, snap_ref, snap_row_key, SnapRow};
 use crate::remote::Remote;
 use crate::upload::{engine_config, unserved, Placed};
 
+pub mod record;
+
 /// The snapshot a clone is made from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
@@ -58,6 +68,11 @@ pub struct Source {
     pub id: VolumeId,
     /// The snapshot's name: `snap/<snapshot>`.
     pub snapshot: String,
+    /// `--without-manifest`: a snapshot published with no ZFS manifest
+    /// (an empty one) is cloned all the same, as best effort. Without it
+    /// such a snapshot is refused (the lead's Q3 on M3.2's plan): M3.5's
+    /// restore cannot import the pool of a clone with no manifest.
+    pub without_manifest: bool,
 }
 
 /// What [`place`] made or found.
@@ -113,6 +128,12 @@ where
         Ok(Seen::Snap { commit, row }) => (commit, row),
     };
     let manifest = checked_manifest(&store, source.id, &row, &of).await?;
+    if manifest.is_empty() && !source.without_manifest {
+        return Err(format!(
+            "{of} was published with no ZFS manifest, from which no restore can be made; \
+             --without-manifest clones it all the same, as best effort"
+        ));
+    }
     let read = |what: &str, e: &dyn std::fmt::Display| format!("reading the {what} of {of}: {e}");
     let block = store
         .get(&keys::superblock(source.id, 0), None)
