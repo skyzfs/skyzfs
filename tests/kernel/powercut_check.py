@@ -119,6 +119,9 @@ BUDGET = 8
 CTL_HOOK = 'rig:ctl-map'
 PUBLISH_S = 600
 STOP_S = 60
+# The kernel's boot id, as the daemon's commands read it
+# (skyzfs-control's BOOT_ID).
+BOOT_ID = '/proc/sys/kernel/random/boot_id'
 IMPORT_S = 300
 JUDGED = ('start', 'import', 'files', 'publish', 'export', 'node B', 'stop')
 
@@ -242,6 +245,28 @@ def due_files(records, n):
     return max(files_at(parse_marks(records), n), fsynced_at(fsync_marks(records), n))
 
 
+def in_boot(boot, argv):
+    """argv as a daemon command started with `--boot-id-file BOOT` sees it.
+
+    `skyzfsd status` and `detach` compare the volume's attachment record
+    with the kernel's boot id and know nothing of the serve's test hook:
+    against a daemon that runs under another boot id they find nothing
+    attached, and status gives no counters. So the command runs in a
+    mount namespace of its own, with BOOT bound over the kernel's boot
+    id; the rest of the machine does not see it."""
+    return (['unshare', '-m', '--propagation', 'private', 'sh', '-c',
+             f'mount --bind "$1" {BOOT_ID} && shift && exec "$@"', 'sh', boot] + list(argv))
+
+
+def counters_read(st):
+    """Whether a status read has the counters a judged line rests on."""
+    return all(k in st for k in ('intent_state', 'upload_rule', 'uploaded', 'uploaded_whole'))
+
+
+def status_said(st):
+    return ' '.join(f'{k} {v}' for k, v in st.items())[-200:] or 'nothing'
+
+
 def read_status(text):
     out = {}
     for ln in text.splitlines():
@@ -335,9 +360,9 @@ class PowerCut(rd.Daemon):
         if rc_:
             raise RigError(f'the store did not start: {out.strip()[-200:]}')
 
-    def status(self, vol, run_dir):
-        rc_, out, _ = run([self.a.skyzfsd, 'status', '--dir', vol, '--run-dir', run_dir], 30)
-        return read_status(out) if rc_ == 0 else {}
+    def status(self, vol, run_dir, boot):
+        rc_, out, _ = run(in_boot(boot, [self.a.skyzfsd, 'status', '--dir', vol, '--run-dir', run_dir]), 30)
+        return read_status(out) if rc_ == 0 else {'said': out.strip()[-200:]}
 
     def serve(self, image, hooks, info):
         n = info['n'] = self.at
@@ -370,7 +395,7 @@ class PowerCut(rd.Daemon):
                 '--holder', self.a.holder] + self.serve_args)
         with open(out_path, 'w') as o, open(err_path, 'w') as e:
             p = subprocess.Popen(cmd, stdout=o, stderr=e)
-        state = {'imported': False}
+        state = {'imported': False, 'boot': boot}
         try:
             return self._steps(p, vol, run_dir, pdir, out_path, err_path, hooks, pc, state)
         finally:
@@ -385,7 +410,7 @@ class PowerCut(rd.Daemon):
                 except subprocess.TimeoutExpired:
                     pc['abort'] = f'the daemon did not end {STOP_S} s after SIGKILL'
             # A device left by a daemon that did not stop: deleted by the daemon's own command.
-            run([self.a.skyzfsd, 'detach', '--dir', vol, '--run-dir', run_dir], 60)
+            run(in_boot(boot, [self.a.skyzfsd, 'detach', '--dir', vol, '--run-dir', run_dir]), 60)
             pc['said'] = rd.said(err_path, 3)
             shutil.rmtree(run_dir, ignore_errors=True)
             if os.path.exists(boot):
@@ -407,9 +432,11 @@ class PowerCut(rd.Daemon):
         else:
             return 'start', f'neither ready nor ended {rd.READY_S} s after it was started: {rd.said(err_path)}'
         pc['t_start'] = time.monotonic() - t0
-        st = self.status(vol, run_dir)
+        st = self.status(vol, run_dir, state['boot'])
         with open(os.path.join(pdir, 'status-start.txt'), 'w') as f:
             f.write(''.join(f'{k} {v}\n' for k, v in st.items()))
+        if not counters_read(st):
+            return 'rig: status', f'the status at the start gave no counters: {status_said(st)}'
         pc['cut_state'] = st.get('cut_state', 'not said')
         pc['intent_state'] = st.get('intent_state', 'not said')
         pc['named_at_start'] = st.get('intent_named_at_start', 'not said')
@@ -455,9 +482,11 @@ class PowerCut(rd.Daemon):
             raise RigError(f'the stand-in agent at prefix {n}: exit {rc_}: {out.strip()[-300:]}')
         if rc_ or not end.startswith('done '):
             return 'publish', f'{end or out.strip()[-200:]}; the daemon said: {rd.said(err_path)}'
-        st = self.status(vol, run_dir)
+        st = self.status(vol, run_dir, state['boot'])
         with open(os.path.join(pdir, 'status-published.txt'), 'w') as f:
             f.write(''.join(f'{k} {v}\n' for k, v in st.items()))
+        if not counters_read(st):
+            return 'rig: status', f'the status after the publish gave no counters: {status_said(st)}'
         pc['rule'] = st.get('upload_rule', 'not said')
         pc['uploaded'] = st.get('uploaded', 'not said')
         pc['uploaded_whole'] = st.get('uploaded_whole', 'not said')

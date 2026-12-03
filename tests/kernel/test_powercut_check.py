@@ -286,5 +286,37 @@ class Premises(unittest.TestCase):
         self.assertEqual([ok for _, ok, _ in pc.recording_premises(self.d)], [False, False])
 
 
+class StatusUnderBoot(unittest.TestCase):
+    """A daemon served with --boot-id-file is read under that boot id."""
+
+    def test_command_runs_with_the_boot_bound_over_the_kernels(self):
+        argv = pc.in_boot('/run/x.boot', ['skyzfsd', 'status', '--dir', 'v', '--run-dir', 'r'])
+        self.assertEqual(argv[:4], ['unshare', '-m', '--propagation', 'private'])
+        script = argv[argv.index('-c') + 1]
+        self.assertIn('mount --bind "$1" /proc/sys/kernel/random/boot_id', script)
+        self.assertTrue(script.endswith('shift && exec "$@"'))
+        self.assertEqual(argv[argv.index('-c') + 2:], ['sh', '/run/x.boot', 'skyzfsd', 'status', '--dir', 'v',
+                                                         '--run-dir', 'r'])
+
+    def test_script_passes_the_command_on_whole(self):
+        # The script with the bind replaced by `true`: what it runs is the
+        # command, its arguments as given.
+        argv = pc.in_boot('/b', ['printf', '%s|', 'a b', '$c'])
+        i = argv.index('-c')
+        script = argv[i + 1].replace(f'mount --bind "$1" {pc.BOOT_ID}', 'true')
+        import subprocess
+        out = subprocess.run(['sh', '-c', script] + argv[i + 2:], capture_output=True, text=True).stdout
+        self.assertEqual(out, 'a b|$c|')
+
+    def test_a_status_of_another_boot_has_no_counters(self):
+        # What `status` says of a volume attached under another boot id.
+        self.assertFalse(pc.counters_read(pc.read_status('state detached\n')))
+        self.assertFalse(pc.counters_read({'said': 'no ublk driver'}))
+        st = pc.read_status('state serving\nintent_state taken_up\nupload_rule delta\nuploaded 4\n'
+                            'uploaded_whole 0\n')
+        self.assertTrue(pc.counters_read(st))
+        self.assertEqual(pc.status_said({}), 'nothing')
+
+
 if __name__ == '__main__':
     unittest.main()
