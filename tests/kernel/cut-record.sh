@@ -115,6 +115,10 @@
 # The restore rig's course (skyzfs-restore-rig.yml, M3 N2; in
 # restore-record.sh) is made then too, by name only: rlater, with
 # restore_check.py as its CUT_CHECK.
+# The agent rig's bound course (skyzfs-agent-rig.yml, part b; in
+# bound-record.sh) is made then too, by name only: abound, with
+# agent_check.py as its CUT_CHECK (it hands abound to
+# agent_bound_check.py).
 # After each recording, CUT_CHECK (default: the check, cut_check.py)
 # runs as `$CUT_CHECK NAME DIR LOG BASE DEV_BYTES [LOG_DEVICE_IMAGE]`; CUT_CHECK=none
 # records only. Exit: 0 when every recording was made and checked, 1
@@ -195,8 +199,10 @@ PUBLISH_NAMED="pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel
 AGENT_NAMED="aplain adaemon arare arun afail aretain"
 # The restore rig's (skyzfs-restore-rig.yml; restore-record.sh), by name only.
 RESTORE_NAMED="rlater"
+# The agent rig's bound course (part b; bound-record.sh), by name only.
+BOUND_NAMED="abound"
 KNOWN=$ALL
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -218,6 +224,9 @@ for r in $RECS; do [[ " $KNOWN " == *" $r "* ]] || { echo "no recording $r (ther
 # The restore rig's course, which uses the agent courses' helpers.
 # shellcheck source=tests/kernel/restore-record.sh
 . "$HERE/restore-record.sh"
+# The agent rig's bound course, which uses them too.
+# shellcheck source=tests/kernel/bound-record.sh
+. "$HERE/bound-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file
@@ -2196,6 +2205,7 @@ record() {
         pkillret) SERVE_ARGS=(--kill-at-upload retire:1) ;;
         pchannel) PRE_SERVE=ulease_other ;;
         aplain|adaemon|arare|arun|afail|aretain|rlater) SERVE_ARGS=("${AGENT_SERVE[@]}") ;;
+        abound) SERVE_ARGS=("${AGENT_SERVE[@]}"); CREATE_ARGS=(--zero-fill) ;;
         ulost) SERVE_ARGS=(--lease-ttl-s 3); DRAIN_STATE=lease_lost; DRAIN_HELD="" ;;
     esac
     if [ "$1" = stray ]; then begin "$1" delay-end; else begin "$1"; fi
