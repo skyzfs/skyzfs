@@ -43,3 +43,21 @@ The cut trace would be recorded as "never issued … (941 requests traced)" and 
 | 860b37e | 5.32, 5.69, 5.64 |
 | 441713a | 5.63, 5.65, 5.69 |
 | 0ff666a | 5.76, 5.71, 5.75 |
+
+## Held course at 0ff666a: push run 46997088630, 26.04, success
+
+The job ran 23:42 to 00:10 UTC.
+
+| | read | write |
+|---|---|---|
+| held | -0.0 → 660.0 s | 19.3 → 679.3 s |
+| sectors | 9264+256 | 312+8 |
+| requests traced | 129 | 1340 |
+| issues = completions in trace | yes | yes |
+| LOST lines | none | none |
+
+`courses_run 2 of 2`.
+
+## CI at 0ff666a (read 00:10 UTC)
+
+All green or skipped; nothing running.
