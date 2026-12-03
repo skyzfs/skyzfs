@@ -61,9 +61,24 @@ fn start_cache(
     boot: [u8; 16],
     acknowledge: bool,
 ) -> Result<(InPlace<SimDisk>, FakeControl), String> {
+    start_cache_with(disk, mutants, io, boot, acknowledge, Some(BLOCK))
+}
+
+/// [`start_cache`], with a read-ahead window of `read_ahead` bytes
+/// (`None`: the default). The tests above ask for one block of it, that
+/// is none, so that each fetch is the read's own blocks.
+fn start_cache_with(
+    disk: &SimDisk,
+    mutants: u128,
+    io: IoMode,
+    boot: [u8; 16],
+    acknowledge: bool,
+    read_ahead: Option<u64>,
+) -> Result<(InPlace<SimDisk>, FakeControl), String> {
     let options = OpenOptions {
         acknowledge_failure: acknowledge,
         io,
+        read_ahead,
         ..OpenOptions::default()
     };
     let lock = lock(disk).map_err(|e| e.to_string())?;
@@ -730,6 +745,129 @@ fn a_cache_volume_starts_only_with_its_map_and_a_fetch() {
         .expect("lists")
         .iter()
         .any(|name| name == PRESENT_NAME));
+}
+
+/// A fetch that takes 100 ms, as a GET from a distant store does, delays
+/// no read or write of present blocks: the store asks for it and goes
+/// on, and no thread that serves requests waits for it (the lead's
+/// ruling on M3.1b). The defect waits for it on the queue's thread.
+fn a_slow_fetch_delays(mutants: u128) -> Result<(), String> {
+    let disk = cache_disk(11, 0);
+    let (mut store, control) = start_cache(&disk, mutants, IoMode::default(), BOOT, false)?;
+    for (id, block) in [(1, 10), (2, 11)] {
+        if run(&mut store, id, write_op(block, 1, 0x77))
+            .result
+            .is_err()
+        {
+            return Err("a write failed".into());
+        }
+    }
+    control.delay(Some(Duration::from_millis(100)));
+    let mut done = Vec::new();
+    submit(&mut store, 3, read_op(300, 1));
+    submit(&mut store, 4, read_op(10, 1));
+    submit(&mut store, 5, write_op(11, 1, 0x78));
+    let read = completed(&mut store, &mut done, 4);
+    let write = completed(&mut store, &mut done, 5);
+    let present_done = std::time::Instant::now();
+    if read.buf.map(|b| b.to_vec()) != Some(vec![0x77; BLOCK_USIZE]) || write.result.is_err() {
+        return Err("the present block's read or write went wrong".into());
+    }
+    let absent = completed(&mut store, &mut done, 3);
+    if absent.buf.map(|b| b.to_vec()) != Some(base_of(300)) {
+        return Err("the absent block read other than the base".into());
+    }
+    match control.ended_at().first() {
+        Some(&ended) if present_done < ended => Ok(()),
+        Some(_) => Err("the present block's read and write ended after the fetch".into()),
+        None => Err("no fetch ended".into()),
+    }
+}
+
+#[test]
+fn a_slow_fetch_delays_no_request_on_present_blocks() {
+    a_slow_fetch_delays(0).expect("not delayed");
+}
+
+#[test]
+fn the_slow_fetch_test_notices_a_wait_on_the_queues_thread() {
+    assert_eq!(
+        a_slow_fetch_delays(Mutants::CACHE_WAITS_FOR_FETCH),
+        Err("the present block's read and write ended after the fetch".to_owned())
+    );
+}
+
+/// A miss fetches the window of the read-ahead that holds it (M3.1b;
+/// the lead's (b): 256 KiB by default), less what is present or being
+/// fetched, and the volume's end bounds it.
+#[test]
+fn a_miss_fetches_the_window_around_it() {
+    let disk = cache_disk(9, 0);
+    let (mut store, control) =
+        start_cache_with(&disk, 0, IoMode::default(), BOOT, false, None).expect("starts");
+    assert_eq!(content(&mut store, 70).expect("reads"), base_of(70));
+    assert_eq!(control.asked(), vec![(64, 64)], "256 KiB, aligned");
+    // The window is filled: a read in it asks nothing more.
+    assert_eq!(content(&mut store, 127).expect("reads"), base_of(127));
+    assert_eq!(control.asked().len(), 1);
+    // A present block in a window is left out of its fetch.
+    let done = run(&mut store, 1, write_op(130, 1, 0x5a));
+    assert!(done.result.is_ok());
+    assert_eq!(content(&mut store, 129).expect("reads"), base_of(129));
+    assert_eq!(control.asked()[1..], [(128, 2), (131, 61)]);
+    assert_eq!(
+        content(&mut store, 130).expect("reads"),
+        vec![0x5a; BLOCK_USIZE]
+    );
+    // A read that spans two windows fetches both; the end of the volume
+    // (512 blocks) bounds the last.
+    let done = run(&mut store, 2, read_op(447, 2));
+    assert!(done.result.is_ok());
+    assert_eq!(control.asked()[3..], [(384, 128)]);
+    drop(store);
+    // 64 KiB, the least the daemon serves with.
+    disk.kill();
+    let (mut store, control) =
+        start_cache_with(&disk, 0, IoMode::default(), LATER, false, Some(64 * 1024))
+            .expect("starts");
+    assert_eq!(content(&mut store, 20).expect("reads"), base_of(20));
+    assert_eq!(control.asked(), vec![(16, 16)]);
+    drop(store);
+    // 96 KiB, 24 blocks, which do not divide the volume: the last
+    // window is cut at its end.
+    disk.kill();
+    let (mut store, control) =
+        start_cache_with(&disk, 0, IoMode::default(), THIRD, false, Some(96 * 1024))
+            .expect("starts");
+    assert_eq!(content(&mut store, 510).expect("reads"), base_of(510));
+    assert_eq!(control.asked(), vec![(504, 8)]);
+}
+
+/// A window the store does not take refuses the open: under a block,
+/// over 1 MiB, or not a whole number of blocks.
+#[test]
+fn a_read_ahead_out_of_range_refuses_the_open() {
+    let disk = cache_disk(10, 0);
+    for bytes in [0, BLOCK - 1, BLOCK + 1, 1024 * 1024 + BLOCK] {
+        let options = OpenOptions {
+            read_ahead: Some(bytes),
+            ..OpenOptions::default()
+        };
+        let lock = lock(&disk).expect("locks");
+        match Opened::open_with(disk.clone(), lock, options, Mutants(0)) {
+            Err((OpenError::InvalidConfig, _)) => {}
+            Err((other, _)) => panic!("{bytes}: {other}"),
+            Ok(_) => panic!("{bytes}: opened"),
+        }
+    }
+    for bytes in [BLOCK, 1024 * 1024] {
+        let options = OpenOptions {
+            read_ahead: Some(bytes),
+            ..OpenOptions::default()
+        };
+        let lock = lock(&disk).expect("locks");
+        assert!(Opened::open_with(disk.clone(), lock, options, Mutants(0)).is_ok());
+    }
 }
 
 /// A map that names no base is refused at the start, and its absent

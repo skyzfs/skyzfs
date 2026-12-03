@@ -580,6 +580,10 @@ impl Mutants {
     /// store's marker, and not on the option (R3 of the next look on
     /// #198).
     pub(crate) const CACHE_DISTRUST_IF_MARKED: u128 = 1 << 95;
+    /// A read of an absent block waits on the queue's thread for its
+    /// fetch to end (the lead's ruling on M3.1b: no GET is ever waited
+    /// for on a thread that serves other requests).
+    pub(crate) const CACHE_WAITS_FOR_FETCH: u128 = 1 << 96;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -1305,7 +1309,12 @@ impl<D: Dir> InPlace<D> {
         // A `cache` volume's marks are taken up first, so that this
         // sync covers the blocks the take-up deallocates.
         if let Some(start) = parts.cache {
-            store.cache = Some(cache::Cache::new(start.map, start.file, start.fetch));
+            store.cache = Some(cache::Cache::new(
+                start.map,
+                start.file,
+                start.fetch,
+                start.read_ahead,
+            ));
             store
                 .take_up_marks(start.boot)
                 .map_err(StartError::Present)?;

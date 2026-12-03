@@ -91,6 +91,8 @@ pub(crate) struct CacheStart<F> {
     pub(crate) file: F,
     pub(crate) fetch: Box<dyn Fetch>,
     pub(crate) boot: [u8; 16],
+    /// The read-ahead window, in blocks ([`super::OpenOptions::read_ahead`]).
+    pub(crate) read_ahead: u64,
 }
 
 /// The channel's reads kept waiting for absent blocks, at most.
@@ -111,6 +113,8 @@ pub(crate) struct Cache<F> {
     pub(crate) map: PresentMap,
     pub(crate) file: F,
     pub(crate) fetch: Box<dyn Fetch>,
+    /// The read-ahead window, in blocks: at least one.
+    read_ahead: u64,
     /// The fetches begun and not ended: first block → count.
     fetching: BTreeMap<u64, u64>,
     /// The ranges the channel's reads wait for, oldest first, at most
@@ -170,11 +174,12 @@ pub enum TakenUp {
 }
 
 impl<F> Cache<F> {
-    pub(crate) fn new(map: PresentMap, file: F, fetch: Box<dyn Fetch>) -> Self {
+    pub(crate) fn new(map: PresentMap, file: F, fetch: Box<dyn Fetch>, read_ahead: u64) -> Self {
         Self {
             map,
             file,
             fetch,
+            read_ahead: read_ahead.max(1),
             fetching: BTreeMap::new(),
             awaited: VecDeque::new(),
             reads: VecDeque::new(),
@@ -232,18 +237,41 @@ impl<D: Dir> InPlace<D> {
         cache.reads.push_back(request);
         cache.figures.reads_waited += 1;
         self.ask_fetches();
+        if self.mutants.has(Mutants::CACHE_WAITS_FOR_FETCH) {
+            let began = std::time::Instant::now();
+            while self.cache.as_ref().is_some_and(|c| !c.fetching.is_empty())
+                && began.elapsed() < std::time::Duration::from_secs(10)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                self.take_fetches();
+            }
+        }
     }
 
     /// Begin a fetch of every absent run that a waiting read needs and
-    /// no fetch under way covers.
+    /// no fetch under way covers, widened to the read-ahead: the windows
+    /// of [`Cache::read_ahead`] blocks, aligned to that size and cut at
+    /// the volume's end, that hold the read. Aligned, not centred, so
+    /// that two misses in one window ask for it once, and the windows of
+    /// misses near each other do not overlap. The channel's read
+    /// ([`InPlace::volume_read_waits`]) asks for its own blocks only.
     fn ask_fetches(&mut self) {
+        let volume_blocks = self.geometry.size_bytes() / BLOCK_SIZE;
         let Some(cache) = &self.cache else {
             return;
         };
+        let window = cache.read_ahead;
         let mut wanted = Vec::new();
         for request in &cache.reads {
             if let Op::Read { offset, buf } = &request.op {
                 let (first, count) = blocks(*offset, buf.len() as u64);
+                let from = first - first % window;
+                let to = (first + count)
+                    .div_ceil(window)
+                    .saturating_mul(window)
+                    .min(volume_blocks)
+                    .max(first + count);
+                let (first, count) = (from, to - from);
                 wanted.extend(
                     cache
                         .map

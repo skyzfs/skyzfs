@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use skyzfs_blk::{Buf, BLOCK_USIZE};
 
@@ -87,6 +88,11 @@ struct Shared {
     asked: Vec<(u64, u64)>,
     /// Blocks whose fetch brings a block fewer than it was asked for.
     short: BTreeSet<u64>,
+    /// How long a fetch takes, on a thread of its own, as a GET to a
+    /// distant store does; `None`: it ends in [`Fetch::begin`].
+    delay: Option<Duration>,
+    /// When each fetch ended, in order.
+    ended_at: Vec<Instant>,
     /// Blocks whose fetch answers for a block fewer than it was asked
     /// for, with content of that length: a fetch that breaks its
     /// contract.
@@ -106,6 +112,8 @@ impl FakeFetch {
             failing: BTreeMap::new(),
             asked: Vec::new(),
             short: BTreeSet::new(),
+            delay: None,
+            ended_at: Vec::new(),
             miscount: BTreeSet::new(),
         }));
         (
@@ -144,6 +152,7 @@ impl Shared {
             }
         };
         self.ended.push(Fetched { first, count, data });
+        self.ended_at.push(Instant::now());
     }
 
     fn wake(&self) {
@@ -165,6 +174,20 @@ impl Fetch for FakeFetch {
     fn begin(&mut self, first: u64, count: u64) {
         let mut shared = lock(&self.shared);
         shared.asked.push((first, count));
+        if let Some(delay) = shared.delay {
+            let delayed = self.shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let mut shared = lock(&delayed);
+                if shared.held {
+                    shared.pending.insert(first, count);
+                } else {
+                    shared.end(first, count);
+                    shared.wake();
+                }
+            });
+            return;
+        }
         if shared.held {
             shared.pending.insert(first, count);
             return;
@@ -227,6 +250,17 @@ impl FakeControl {
     /// The fetches begun so far, `(first, count)`, in order.
     pub fn asked(&self) -> Vec<(u64, u64)> {
         lock(&self.shared).asked.clone()
+    }
+
+    /// Let each fetch begun from now on take `delay` on a thread of its
+    /// own before it ends, or, with `None`, end at once.
+    pub fn delay(&self, delay: Option<Duration>) {
+        lock(&self.shared).delay = delay;
+    }
+
+    /// When each fetch ended, in order.
+    pub fn ended_at(&self) -> Vec<Instant> {
+        lock(&self.shared).ended_at.clone()
     }
 
     /// The base commit the store named, if it has.
