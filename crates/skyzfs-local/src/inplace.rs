@@ -2444,7 +2444,7 @@ pub(crate) mod intent;
 mod pool;
 pub(crate) mod present;
 pub use cache::{BaseChange, CacheFigures, TakenUp};
-pub use present::PRESENT_NAME;
+pub use present::{PendingCut, PRESENT_NAME};
 mod start;
 pub(crate) mod state;
 /// The copies file: what the cut state keeps of a block a held cut

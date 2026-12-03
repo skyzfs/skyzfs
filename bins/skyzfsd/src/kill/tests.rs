@@ -182,8 +182,9 @@ fn commit<R: skyzfs_upload::Remote>(
         remote.observe().await?;
         remote.write(0, &[group as u8; 4096])?;
         remote
-            .commit(cut(group), expected.map(<[u8]>::to_vec))
+            .commit(cut(group), expected.map(<[u8]>::to_vec), None)
             .await
+            .map(|landed| landed.commit)
     })
 }
 
@@ -1562,7 +1563,10 @@ impl Local for Bases {
 /// falls once (M3.1c's rig course, the lead's N2).
 #[test]
 fn pending_n_and_advance_n_fall_once_the_nth_change_of_their_kind_is_synced() {
-    let pending = BaseChange::Pending(cut(7));
+    let pending = BaseChange::Pending(skyzfs_local::inplace::PendingCut {
+        cut: cut(7),
+        token: None,
+    });
     let advance = BaseChange::Advance([0xAB; 32]);
     for (kill, at) in [
         (

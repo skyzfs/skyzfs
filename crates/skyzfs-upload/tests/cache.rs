@@ -113,7 +113,11 @@ async fn a_swap_that_never_landed(power: bool) {
     fx.store.disarm().await;
     assert_eq!(fx.uploaded().await.head, base, "head is still the base");
     let pending = up.local().cache_pending().expect("the cut is pending");
-    assert_eq!(pending.number, cut);
+    assert_eq!(pending.cut.number, cut);
+    assert!(
+        pending.token.is_some(),
+        "a cache volume's record has a token"
+    );
     assert_eq!(up.local().cache_base(), Some(base));
 
     let group = if power {
@@ -315,9 +319,10 @@ async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advan
     fx.move_head().await;
     fx.move_head().await;
     assert!(up.step().await.is_err(), "the swap conflicts");
+    // This instance's own commit, landed onto the moved head with its
+    // reply lost: the row carries this instance's token.
     let pending = up.local().cache_pending().expect("the cut is pending");
-    fx.put_row_on_head(pending.state, pending.number, pending.group)
-        .await;
+    fx.put_row_on_head_with(pending.cut, pending.token).await;
     let moved = fx.uploaded().await.head;
     assert_eq!(
         up.figures().eviction,
@@ -451,4 +456,206 @@ async fn a_base_that_cannot_be_advanced_after_the_swap_is_advanced_by_the_next_i
         "to the landed commit at the check, then to the next"
     );
     assert_ne!(next.head, landed.head);
+}
+
+/// What another live instance of the volume leaves (a copy of its
+/// directory started elsewhere): it recorded the same cut as pending and
+/// swapped its own commit in, onto the base, with a row that names this
+/// cut and head as its commit, under its own token.
+async fn another_instance_swaps(fx: &Fixture, cut: skyzfs_local::inplace::CommittedCut) {
+    fx.move_head().await;
+    fx.put_row_on_head_with(cut, Some(*b"another instance"))
+        .await;
+}
+
+/// S1 of #207's review, after a death: the pending cut's identity is
+/// shared by another instance's swap, which is head now, made onto the
+/// base. The next start's check does not take it for this instance's:
+/// its token is not the pending record's. Uploads and eviction stop,
+/// and the base stays where it was.
+///
+/// Plant: `descent` with no compare of the tokens (the base advances to
+/// the other instance's commit).
+#[tokio::test]
+async fn another_instances_swap_of_the_pending_cut_is_not_taken_after_a_death() {
+    let mut fx = Fixture::cache(41).await;
+    let base = fx.base.expect("a base");
+    let mut store = fx.start();
+    fx.write(&mut store, 20, 0x20);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    step_until(&mut up, Doing::Committing).await;
+    fx.store.arm(FaultOp::Put, "refs", 0).await;
+    assert!(up.step().await.is_err(), "the swap fails");
+    fx.store.disarm().await;
+    let pending = up.local().cache_pending().expect("the cut is pending");
+    fx.died(up);
+    another_instance_swaps(&fx, pending.cut).await;
+    let theirs = fx.uploaded().await.head;
+
+    let store = fx.start();
+    assert_eq!(store.cache_pending(), Some(pending), "the record survived");
+    let mut up = fx.driver(store, 8);
+    let steps = up.run().await.expect("the check");
+    assert!(
+        matches!(
+            told(&steps)[..],
+            [Step::NoDescent { head, base: b, pending: Some(p), .. }]
+                if head == theirs && b == base && p == pending.cut
+        ),
+        "{steps:?}"
+    );
+    assert_eq!(up.local().cache_base(), Some(base));
+    assert_eq!(up.figures().bases_advanced, 0);
+    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert_eq!(up.doing(), Doing::NoDescent);
+    assert_eq!(fx.uploaded().await.head, theirs, "nothing committed");
+}
+
+/// S1 of #207's review, on the retry: this instance's swap failed with
+/// no word on whether it landed, and another instance's swap of the same
+/// cut landed onto the base. The retry reads a row that names this cut
+/// and head, made onto the base, but under another token: it is not
+/// this instance's commit. The commit is given up, and the next check
+/// stops; the base stays where it was.
+///
+/// Plant: the retry's match with no compare of the tokens (the base
+/// advances to the other instance's commit and the cut is let go).
+#[tokio::test]
+async fn another_instances_swap_of_the_pending_cut_is_not_taken_on_the_retry() {
+    let mut fx = Fixture::cache(42).await;
+    let base = fx.base.expect("a base");
+    let mut store = fx.start();
+    fx.write(&mut store, 20, 0x20);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    step_until(&mut up, Doing::Committing).await;
+    fx.store.arm(FaultOp::Put, "refs", 0).await;
+    assert!(up.step().await.is_err(), "the swap fails");
+    fx.store.disarm().await;
+    let pending = up.local().cache_pending().expect("the cut is pending");
+    another_instance_swaps(&fx, pending.cut).await;
+    let theirs = fx.uploaded().await.head;
+    let steps = up.run().await.expect("the retry and the check");
+    assert!(
+        matches!(
+            told(&steps)[..],
+            [Step::GaveUp { .. }, Step::NoDescent { head, .. }] if head == theirs
+        ),
+        "{steps:?}"
+    );
+    assert_eq!(up.local().cache_base(), Some(base));
+    assert_eq!(up.figures().bases_advanced, 0);
+    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert!(!up.local().held_cuts().is_empty(), "the cut is kept");
+    assert_eq!(fx.uploaded().await.head, theirs, "nothing committed");
+}
+
+/// S2 of #207's review: a commit's reply names the parent it went onto,
+/// and the base advances only where that is the base. A reply that
+/// names another (a head another instance moved between the check and
+/// the swap) lets the cut go with the base kept and eviction stopped,
+/// as for a cut found named on a head that does not descend.
+///
+/// Plant: the reply's parent not compared (the base advances on any
+/// reply).
+#[tokio::test]
+async fn a_commit_onto_a_parent_that_is_not_the_base_does_not_advance_it() {
+    let mut fx = Fixture::cache(43).await;
+    let base = fx.base.expect("a base");
+    let mut store = fx.start();
+    fx.write(&mut store, 20, 0x20);
+    fx.group(&mut store, 7);
+    let remote = Reparented {
+        inner: fx.remote(),
+        parent: Some([0x5e; 32]),
+    };
+    let mut up = skyzfs_upload::Driver::with_slices(store, remote, 8);
+    let mut steps = Vec::new();
+    for _ in 0..100 {
+        let step = up.step().await.expect("a step");
+        let done = matches!(step, Step::Uploaded { .. });
+        steps.push(step);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        matches!(steps.last(), Some(Step::Uploaded { number: 1, .. })),
+        "{steps:?}"
+    );
+    let landed = fx.uploaded().await.head;
+    assert_ne!(landed, base, "the commit landed");
+    assert_eq!(up.local().cache_base(), Some(base), "the base stays");
+    assert_eq!(up.figures().bases_advanced, 0);
+    assert_eq!(up.figures().eviction, Some(false));
+    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert!(up.local().held_cuts().is_empty(), "the cut is let go");
+}
+
+/// A pending record written by a daemon before the token (present map
+/// version 2): the store is started, its cut recorded as pending with no
+/// token, and the driver begun. As that daemon left it when it died.
+async fn pending_with_no_token(fx: &mut Fixture) -> (Up, skyzfs_local::inplace::PendingCut) {
+    use skyzfs_upload::Local as _;
+    let mut store = fx.start();
+    fx.write(&mut store, 20, 0x20);
+    fx.group(&mut store, 7);
+    let cut = store.uploadable().await.expect("a cut to upload").row();
+    let pending = skyzfs_local::inplace::PendingCut { cut, token: None };
+    store
+        .change_base(skyzfs_local::inplace::BaseChange::Pending(pending))
+        .await
+        .expect("recorded");
+    (fx.driver(store, 8), pending)
+}
+
+/// The lead's condition (b) on the token, one way: a pending cut that a
+/// daemon before the token recorded, whose swap landed with a row of
+/// version 2 (no token) onto the base, is still taken for this volume's
+/// own, and the base advances to it, as before this change.
+///
+/// Plant: a pending record with no token matched to no row (the base
+/// stays and the driver stops).
+#[tokio::test]
+async fn a_pending_cut_with_no_token_is_found_landed_under_a_row_with_none() {
+    let mut fx = Fixture::cache(44).await;
+    let (mut up, pending) = pending_with_no_token(&mut fx).await;
+    // The old daemon's swap: onto the base, its row of version 2.
+    fx.move_head().await;
+    fx.put_row_on_head_with(pending.cut, None).await;
+    let landed = fx.uploaded().await.head;
+    let steps = up.run().await.expect("the check");
+    assert!(
+        !told(&steps)
+            .iter()
+            .any(|step| matches!(step, Step::NoDescent { .. })),
+        "{steps:?}"
+    );
+    assert_eq!(up.local().cache_base(), Some(landed), "{steps:?}");
+    assert_eq!(up.figures().bases_advanced, 1, "{steps:?}");
+    assert_eq!(up.local().cache_pending(), None);
+}
+
+/// The lead's condition (b), the other way: a pending cut with no token
+/// is not matched by a row of version 3, whatever its token: that row is
+/// another instance's swap, made after this change.
+///
+/// Plant: a pending record with no token matched to any row of its cut
+/// (the base advances to the other instance's commit).
+#[tokio::test]
+async fn a_pending_cut_with_no_token_is_not_found_under_a_row_with_one() {
+    let mut fx = Fixture::cache(45).await;
+    let base = fx.base.expect("a base");
+    let (mut up, pending) = pending_with_no_token(&mut fx).await;
+    another_instance_swaps(&fx, pending.cut).await;
+    let theirs = fx.uploaded().await.head;
+    let steps = up.run().await.expect("the check");
+    assert!(
+        matches!(told(&steps)[..], [Step::NoDescent { head, .. }] if head == theirs),
+        "{steps:?}"
+    );
+    assert_eq!(up.local().cache_base(), Some(base));
+    assert_eq!(up.figures().bases_advanced, 0);
+    assert_eq!(up.local().cache_pending(), Some(pending));
 }

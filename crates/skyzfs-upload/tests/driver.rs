@@ -417,7 +417,8 @@ async fn after_a_row_of_version_1_the_first_commit_is_whole_and_writes_version_2
         fx.uploaded().await.row,
         Some(skyzfs_upload::Named {
             cut: named.cut,
-            commit: None
+            commit: None,
+            token: None
         }),
         "a row of version 1 reads as naming no commit"
     );
