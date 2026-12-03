@@ -416,6 +416,31 @@ fn a_short_fetch_fills_nothing() {
     assert_eq!(buf[BLOCK_USIZE..], base_of(41)[..]);
 }
 
+/// A fetch that answers for fewer blocks than it was asked for, with
+/// content of its own length, fills nothing and fails the whole span it
+/// was begun with (Gemini on #198 at 3ec215c): its first block is not
+/// filled, and no block of the span is left absent with no fetch to
+/// wait for. The defect would fill block 40 and leave the read of 41
+/// waiting for ever.
+#[test]
+fn a_fetch_that_answers_for_another_count_fails_its_whole_span() {
+    let disk = cache_disk(57, 0);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    control.miscount(40, true);
+    let mut done = Vec::new();
+    submit(&mut store, 1, read_op(40, 2));
+    let c = completed(&mut store, &mut done, 1);
+    assert!(c.result.is_err(), "{:?}", c.result);
+    assert_eq!(control.asked(), vec![(40, 2)]);
+    // Nothing was filled: a read of block 40 alone fetches it.
+    control.miscount(40, false);
+    submit(&mut store, 2, read_op(40, 1));
+    let c = completed(&mut store, &mut done, 2);
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    assert_eq!(control.asked(), vec![(40, 2), (40, 1)], "not filled");
+}
+
 /// A cut of a `cache` volume counts as changed only blocks a write made
 /// present: an absent block, and a filled one, is the base's, which the
 /// newest committed cut holds, and the image's hole is no content (N1,

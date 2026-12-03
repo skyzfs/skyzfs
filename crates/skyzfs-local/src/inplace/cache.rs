@@ -296,19 +296,27 @@ impl<D: Dir> InPlace<D> {
             return;
         }
         for fetched in ended {
-            let (first, count) = (fetched.first, fetched.count);
-            // A fetch that brought another length than it was asked for
-            // fills nothing: it fails as an error would (nit 2 of #198's
-            // review).
+            let first = fetched.first;
+            // A fetch is answered for the span it was begun with: an
+            // answer for no fetch under way is dropped, and one for
+            // another count, or with another length than it was asked
+            // for, fills nothing and fails the whole span as an error
+            // would (nit 2 of #198's review; Gemini on #198 at 3ec215c).
+            let Some(count) = self
+                .cache
+                .as_mut()
+                .and_then(|cache| cache.fetching.remove(&first))
+            else {
+                continue;
+            };
             let data = fetched.data.and_then(|data| {
-                if data.len() as u64 == count.saturating_mul(BLOCK_SIZE) {
+                if fetched.count == count && data.len() as u64 == count.saturating_mul(BLOCK_SIZE) {
                     Ok(data)
                 } else {
                     Err(io::ErrorKind::InvalidData)
                 }
             });
             if let Some(cache) = &mut self.cache {
-                cache.fetching.remove(&first);
                 if let Err(kind) = data {
                     if cache.failed.len() == FAILED_KEPT {
                         cache.failed.pop_front();
@@ -640,24 +648,19 @@ impl<D: Dir> InPlace<D> {
             cache.map.firm(firming);
         }
         let header_last = !together && cache.map.header_dirty();
+        // The header's page is taken from the map only once the slots'
+        // sync has ended: taken before it, the slots' sync would record
+        // the header's new copy as synced before it was written (Gemini
+        // on #198 at 3ec215c).
         let slots = if header_last {
             cache.map.write_begin_slots()
         } else {
             cache.map.write_begin()
         };
-        let steps = [Some(slots), header_last.then(|| cache.map.write_begin())];
-        for pages in steps.into_iter().flatten() {
-            if pages.is_empty() {
-                continue;
-            }
-            write_these(cache, direct, pages)
-                .and_then(|()| {
-                    cache.map.sync_begin();
-                    let synced = cache.file.sync();
-                    cache.map.synced(synced.is_ok());
-                    synced
-                })
-                .map_err(|e| format!("writing the present map: {e}"))?;
+        write_and_sync(cache, direct, slots)?;
+        if header_last {
+            let header = cache.map.write_begin();
+            write_and_sync(cache, direct, header)?;
         }
         Ok(())
     }
@@ -700,7 +703,7 @@ impl<D: Dir> InPlace<D> {
                 .iter()
                 .any(|&(lo, len)| from < lo + len && lo < from + n)
         };
-        if let Some(&(_, _, kind)) = cache.failed.iter().find(|f| meets(f)) {
+        if let Some(&(_, _, kind)) = cache.failed.iter().rfind(|f| meets(f)) {
             cache.failed.retain(|f| !meets(f));
             return Err(io::Error::new(kind, "a fetch of the base's blocks failed"));
         }
@@ -732,6 +735,26 @@ impl<D: Dir> InPlace<D> {
 fn write_pages<F: File>(cache: &mut Cache<F>, direct: bool) -> io::Result<()> {
     let pages = cache.map.write_begin();
     write_these(cache, direct, pages)
+}
+
+/// Write `pages` of the present map and sync the file, the map told
+/// what the sync covers; nothing where there are no pages.
+fn write_and_sync<F: File>(
+    cache: &mut Cache<F>,
+    direct: bool,
+    pages: Vec<(u64, Buf)>,
+) -> Result<(), String> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    write_these(cache, direct, pages)
+        .and_then(|()| {
+            cache.map.sync_begin();
+            let synced = cache.file.sync();
+            cache.map.synced(synced.is_ok());
+            synced
+        })
+        .map_err(|e| format!("writing the present map: {e}"))
 }
 
 /// Write `pages`, as [`PresentMap::write_begin`] gives them, by direct

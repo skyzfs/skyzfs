@@ -77,6 +77,10 @@ struct Shared {
     asked: Vec<(u64, u64)>,
     /// Blocks whose fetch brings a block fewer than it was asked for.
     short: BTreeSet<u64>,
+    /// Blocks whose fetch answers for a block fewer than it was asked
+    /// for, with content of that length: a fetch that breaks its
+    /// contract.
+    miscount: BTreeSet<u64>,
 }
 
 impl FakeFetch {
@@ -91,6 +95,7 @@ impl FakeFetch {
             failing: BTreeMap::new(),
             asked: Vec::new(),
             short: BTreeSet::new(),
+            miscount: BTreeSet::new(),
         }));
         (
             Self {
@@ -108,7 +113,9 @@ fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
 }
 
 impl Shared {
-    fn end(&mut self, first: u64, count: u64) {
+    fn end(&mut self, first: u64, asked: u64) {
+        let miscount = self.miscount.range(first..first + asked).next().is_some();
+        let count = asked - u64::from(miscount && asked > 1);
         let failed = self
             .failing
             .range(first..first + count)
@@ -187,6 +194,18 @@ impl FakeControl {
             shared.short.insert(block);
         } else {
             shared.short.remove(&block);
+        }
+    }
+
+    /// Let a fetch that covers block `block` answer for a block fewer
+    /// than it was asked for, its content of that length, or, with
+    /// `false`, for all.
+    pub fn miscount(&self, block: u64, miscount: bool) {
+        let mut shared = lock(&self.shared);
+        if miscount {
+            shared.miscount.insert(block);
+        } else {
+            shared.miscount.remove(&block);
         }
     }
 
