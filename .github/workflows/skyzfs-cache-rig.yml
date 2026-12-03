@@ -24,8 +24,8 @@ name: skyzfs-cache-rig
 # the colour.
 #
 # Runs on a pull request that touches the rig's files, the daemon, its
-# uploader or node B (ubuntu-26.04 and ubuntu-26.04-arm), and by
-# dispatch.
+# uploader or node B (ubuntu-26.04 and ubuntu-26.04-arm), on a push of
+# the rig's files to a testing branch (ubuntu-26.04), and by dispatch.
 on:
   workflow_dispatch:
     inputs:
@@ -70,6 +70,11 @@ on:
       - Cargo.toml
       - rust-toolchain.toml
       - .github/workflows/skyzfs-cache-rig.yml
+  push:
+    branches: ['skyzfs-testing*']
+    paths:
+      - tests/kernel/cache*
+      - .github/workflows/skyzfs-cache-rig.yml
 
 concurrency:
   group: cache-rig-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
@@ -99,6 +104,7 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           if [ -n "$IMAGES" ]; then i=$IMAGES
+          elif [ "$EVENT" = push ]; then i='["ubuntu-26.04"]'
           else i='["ubuntu-26.04","ubuntu-26.04-arm"]'
           fi
           python3 -c 'import json, sys
