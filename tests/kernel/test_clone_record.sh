@@ -176,4 +176,4 @@ for f in rec_clplain rec_clkill rec_clrefuse; do
 done > "$T/cdir-early"
 is "no course reads CDIR before clone_begin sets it" "$(cat "$T/cdir-early")" "rec_clplain=0 rec_clkill=0 rec_clrefuse=0 "
 
-[ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
+if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
