@@ -6,8 +6,10 @@
 #
 #   reguid-rig.sh OUT BUILD [WORK]
 #
-# BUILD holds contrib/skyzfs-reguid/build.sh's output (skyzfs-reguid and
-# skyzfs-reguid-unguarded). WORK (default /mnt/skz-reguid) receives the
+# BUILD holds contrib/skyzfs-reguid/build.sh's output: skyzfs-reguid
+# (`run` alone, with the resolver, the production form),
+# skyzfs-reguid-unguarded (`run` without it) and skyzfs-reguid-trials
+# (`config` and the trials' other commands). WORK (default /mnt/skz-reguid) receives the
 # images. Needs root, the zfs module, dmsetup, strace, unshare and
 # ftrace's block events. tests/kernel/reguid_check.py judges OUT; this
 # script only records, and writes OUT/rig-error.txt and exits 2 when it
@@ -19,8 +21,9 @@
 # 2. The copy: the data device suspended (dmsetup suspend), its backing
 #    file copied twice (the clone, and the control's clone), resumed.
 #    The clone is attached as its own loop device.
-# 3. The tool: `config CLONE OUT /dev/clone LOG_ID:LOG_GUID:disk:PATH`
-#    on the host, then `run` alone, as trials.sh's case R: a private
+# 3. The tool: skyzfs-reguid-trials's
+#    `config CLONE OUT /dev/clone LOG_ID:LOG_GUID:disk:PATH` on the
+#    host, then the production build's `run` alone, as trials.sh's case R: a private
 #    mount namespace, a tmpfs root with the tool, the configuration, the
 #    clone's node bound as /dev/clone, /dev/random and /dev/urandom.
 #    Both under strace -f -ff -y (each fd with its path), inside one
@@ -58,6 +61,7 @@ BLKTRACE_EVENTS="block_bio_queue block_rq_issue"
 
 TOOL=$BUILD/skyzfs-reguid
 UNG=$BUILD/skyzfs-reguid-unguarded
+TRIALS=$BUILD/skyzfs-reguid-trials
 POOL=skzrgorig NEW_NAME=skzrgclone NEG_NAME=skzrgneg DM=skzrg-data
 LOAD_PID=""
 
@@ -93,7 +97,7 @@ snap() {  # N: the log's writes over 3 s, the writer's count, events
     zev "$OUT/events-$1.txt"
 }
 
-for t in "$TOOL" "$UNG"; do
+for t in "$TOOL" "$UNG" "$TRIALS"; do
     [ -x "$t" ] || rig_error "no executable $t"
 done
 mkdir -p "$OUT/strace" "$OUT/neg-strace" "$WORK" || rig_error "cannot make $OUT or $WORK"
@@ -198,7 +202,7 @@ sync
 echo 3 > /proc/sys/vm/drop_caches
 blktrace_on "$OUT/ftrace.txt"
 blktrace_mark "reguid-rig: config"
-lim 120 strace -f -ff -y -o "$OUT/strace/config" "$TOOL" config "$L_CLONE" "$WORK/config" \
+lim 120 strace -f -ff -y -o "$OUT/strace/config" "$TRIALS" config "$L_CLONE" "$WORK/config" \
     /dev/clone "$log_id:$log_guid:disk:/nonexistent/skyzfs-log" > "$OUT/config.txt" 2>&1
 echo $? > "$OUT/config.rc"
 root=$WORK/root
@@ -255,7 +259,7 @@ lim 120 zpool export "$POOL" > "$OUT/export.txt" 2>&1
 echo $? > "$OUT/export.rc"
 sums() { (cd "$WORK" && sha256sum data.img log.img cache.img spare.img); }
 sums > "$OUT/neg-sums-0.txt"
-lim 120 "$TOOL" config "$L_NEG" "$WORK/config-neg" "$L_NEG" > "$OUT/neg-config.txt" 2>&1
+lim 120 "$TRIALS" config "$L_NEG" "$WORK/config-neg" "$L_NEG" > "$OUT/neg-config.txt" 2>&1
 echo $? > "$OUT/neg-config.rc"
 sync
 echo 3 > /proc/sys/vm/drop_caches

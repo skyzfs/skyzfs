@@ -25,7 +25,8 @@ original is imported under a sync-write load:
   made fsyncs.
 - premise_probe_sees_clone (rig): the block probe saw the tool's own
   I/O on the clone. A probe that sees nothing of the tool shows nothing.
-- tool_exit: `config` and `run` ended 0.
+- tool_exit: `config` (skyzfs-reguid-trials) and `run` (skyzfs-reguid,
+  the production build) ended 0.
 - strace_names_original: no system call of the tool's (config and run,
   every thread) names a path of the original's devices, under any of
   their names, either as an argument ("PATH") or as the path strace -y

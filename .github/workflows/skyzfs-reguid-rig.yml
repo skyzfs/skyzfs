@@ -7,8 +7,8 @@ name: skyzfs-reguid-rig
 # opened or written.
 #
 # Step 1 builds the tool from `tool_ref` (build.sh, OpenZFS 2.4.1 at a
-# pinned digest) and runs its userland trials (trials.sh, seven cases,
-# three of them negative controls); no kernel module. Step 2
+# pinned digest) and runs its userland trials (trials.sh, nine cases,
+# with its own negative controls); no kernel module. Step 2
 # (tests/kernel/reguid-rig.sh) does it on the kernel: the tool alone in
 # a mount namespace under strace and an ftrace block probe, the kernel's
 # import of the clone beside the original, a scrub, the original's log
@@ -101,7 +101,15 @@ jobs:
             exit 1
           fi
           echo "built in $(( $(date +%s) - start )) s on $(nproc) CPUs" | tee reguid-out/build-time.txt
-          file "$b/skyzfs-reguid" "$b/skyzfs-reguid-unguarded" | tee -a reguid-out/build-time.txt
+          # build.sh makes three: run with the resolver (the production
+          # form), run without it, and config with the trials' commands.
+          for t in skyzfs-reguid skyzfs-reguid-unguarded skyzfs-reguid-trials; do
+            if [ ! -x "$b/$t" ]; then
+              echo "## skyzfs-reguid on ${{ matrix.image }}: build.sh made no $t" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          done
+          file "$b/skyzfs-reguid" "$b/skyzfs-reguid-unguarded" "$b/skyzfs-reguid-trials" | tee -a reguid-out/build-time.txt
       - name: Step 1, the userland trials
         run: |
           b="$RUNNER_TEMP/reguid-build"
