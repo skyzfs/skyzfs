@@ -989,6 +989,24 @@ class Refuse(unittest.TestCase):
         finally:
             d.close()
 
+    def test_the_other_names_read_is_held_against_the_read_before_the_run(self):
+        # The review's fourth look, V12: the read through the other name is
+        # compared with the course's read before the run (of-dremote-0), not
+        # with the one after it, which the run may have changed.
+        vol = 'clr-mb-clrefuse'
+        changed = of_text(vol, size=SIZE * 2)
+        for how, ep, says in (('the other name reads as after the run', changed, True),
+                              ('the other name reads as before the run', of_text(vol), False)):
+            d = refuse()
+            try:
+                remote_refused(d, of=changed)
+                d.put('of-dremote-ep.txt', ep)
+                self.assertEqual(d.judge().get('here_dremote'), 'FAILED', how)
+                self.assertIn('what the bucket holds of', d.why['here_dremote'], how)
+                self.assertEqual('differs from the course\'s endpoint\'s' in d.why['here_dremote'], says, how)
+            finally:
+                d.close()
+
     def test_a_written_manifest_stands_where_the_bucket_was_not_read(self):
         # Astra on 44aae9a: the --manifest-out a refused run wrote is
         # evidence of its own; a baseline missing or unreadable is added to
