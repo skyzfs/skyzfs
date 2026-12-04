@@ -11,9 +11,9 @@ What I checked:
 Run: `test_cut_record.sh` in a worktree at 98a6aa3: all passed. Planted, one at a time and restored:
 - `busy_failed` without the `q <= r` term: the new "returned before it began, or with no start" test fails (got `1|busy_exported`, wanted `2`).
 - `busy_check` without the `q <= r` term: the new "holder's marks out of order" test fails.
-- `busy_check` without the `h <= q` term: **nothing fails.** (G1 below.)
+- `busy_check` without the `h <= q` term: the "holder's marks out of order" test fails (case o2, releasing before held). My first plant of this term did not apply (a sed pattern that matched nothing); the testing session's report and my rerun agree. So G1 is withdrawn.
 
-**G1, a test gap, not blocking.** The `held <= releasing` half of the order check is not exercised by any test. Codex's case has `releasing > released`, which only the other half catches. Add one case with `releasing < held` (for example `busy_case` with the clear's start before `BUSY_AT`'s held mark) that must give 2; without it, removing that half goes unseen. Certain.
+**G1 (withdrawn).** I first reported the `held <= releasing` half as untested; that was my plant failing to apply. It is tested by o2.
 
 CI at 98a6aa3 (read at the time of this comment): `kernel against flag` success; `unit-arm64`, `lint`, `test`, `coverage`, `e2e-tier-a` queued or in progress; the cut rig jobs show cancelled (superseded run; the lead has held the rig until #229 is merged in, as the author says). So **nothing here is verified green**: I cannot say "can merge" on CI. My part: the order check and its tests are right.
 
