@@ -10,7 +10,7 @@ Everything else at eb8da86 is right:
 - the two new assertions for the fourth look's finding 1 fail when their properties are broken;
 - the 14 real artifacts give the same output as at 62bd16b, byte for byte.
 
-Nothing needs a decision from anyone. CI: CI_LINE
+Nothing needs a decision from anyone. CI is green at eb8da86. The last job, coverage, ended at 13:02 UTC, and nothing was still running when I wrote this (13:03 UTC). The kernel probe, the replay rig and the daemon rig were cancelled by hand at 12:41, as at every head of this PR. None of them reads the reguid judge.
 
 ### The :543 fix belongs in `events()`
 
