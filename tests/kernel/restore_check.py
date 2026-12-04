@@ -89,7 +89,8 @@ says so; it is still exit 2 here.
   each step as many of its points as its fact says: the members step's
   set: as `fact space_none N` (each space limit set to none), the
   properties step's set: and inherit: as `fact properties set N
-  inherited M`, the rollback step's space: as `fact space_set N`),
+  inherited M`, the rollback step's space: as `fact space_set N` plus
+  `fact limits_returned N`),
   d_restore_mounts (each member mounted at its place at T under the
   altroot, and nothing else of the pool mounted), d_restore_content
   (each member's files are its files at T; the line says how many were
@@ -669,6 +670,24 @@ def mount_fact(out):
     return 'no fact mounted: the restore did not reach its mount step'
 
 
+# The agent's facts of received values and of the wait for frees (the
+# lead's rulings on R1 and R2 of the review of #230), shown and not
+# judged: the received values are judged by the lines d_restore_local and
+# d_restore_mounts.
+R1_FACTS = ('limits_received', 'free_wait', 'limits_returned', 'places_received', 'places_differ')
+
+
+def agent_facts(out, keys):
+    """The last `fact KEY ...` of OUT for each of KEYS, as `KEY VALUE...`,
+    or `no KEY`; values cut at 120 characters."""
+    last = {}
+    for ln in out.splitlines():
+        p = ln.split()
+        if len(p) >= 2 and p[0] == 'fact' and p[1] in keys:
+            last[p[1]] = ' '.join(p[1:])
+    return '; '.join(last[k][:120] if k in last else f'no {k}' for k in keys)
+
+
 def judge_restore(f, seen, pool, alt):
     """seen -> ({line: [what is wrong]}, the content line's count) for a
     restore into pool under alt."""
@@ -957,12 +976,16 @@ def fact_numbers(out, name, words):
 # members step's `set:K:DS` (each space limit set to none, `fact
 # space_none N`), the properties step's `set:` and `inherit:` (`fact
 # properties set N inherited M`), the rollback step's `space:` (`fact
-# space_set N`). A step skipped, or an agent from before the fact, counts
-# none.
-STEP_LOOKS = (('members', 'set', 'space_none', [None], 0, 'set to none'),
-              ('properties', 'set', 'properties', ['set', None, 'inherited', None], 0, 'set'),
-              ('properties', 'inherit', 'properties', ['set', None, 'inherited', None], 1, 'inherited'),
-              ('rollback', 'space', 'space_set', [None], 0, 'set'))
+# space_set N` plus `fact limits_returned N`, the received limits
+# returned with zfs inherit -S since the agent's fix of R1, a808d58). A
+# step skipped, or an agent from before a fact, counts none for it. Each
+# entry: step, kind, [(fact, its words, which number)], what was done.
+PROPS = ['set', None, 'inherited', None]
+STEP_LOOKS = (('members', 'set', [('space_none', [None], 0)], 'set to none'),
+              ('properties', 'set', [('properties', PROPS, 0)], 'set'),
+              ('properties', 'inherit', [('properties', PROPS, 1)], 'inherited'),
+              ('rollback', 'space', [('space_set', [None], 0), ('limits_returned', [None], 0)],
+               'set or returned'))
 
 
 def pause_premise(out, looks):
@@ -995,13 +1018,16 @@ def pause_premise(out, looks):
     for (step, kind), n in sorted(within.items()):
         if (step, kind) not in allowed:
             bad.append(f'{n} {kind}: points paused in the {step} step, which has none')
-    for step, kind, fact, words, i, verb in STEP_LOOKS:
-        nums = fact_numbers(out, fact, words)
-        want = nums[i] if nums else 0
+    for step, kind, counts, verb in STEP_LOOKS:
+        want = 0
+        for fact, words, i in counts:
+            nums = fact_numbers(out, fact, words)
+            want += nums[i] if nums else 0
         n = within.get((step, kind), 0)
         if n != want:
+            facts = ' + '.join(fact for fact, _w, _i in counts)
             bad.append(f'{n} {kind}: points paused in the {step} step, which says {want} {verb} '
-                       f'(fact {fact}): a point it reached was not asked')
+                       f'(fact {facts}): a point it reached was not asked')
     if resumed != paused:
         bad.append(f'{len(paused)} paused, {len(resumed)} resumed')
     seen = [lk['point'] for lk in looks if lk['point'] != 'end']
@@ -1159,6 +1185,7 @@ def restore_lines(f, r, pool):
     lines.append(('info_local_accepted', 'INFO', '; '.join(accepted_local(f, seen, pool)) or 'none'))
     lines.append(('info_mount', 'INFO', mount_fact(out)))
     lines.append(('info_mounted_early', 'INFO', 'the agent\'s own looks: ' + (' '.join(mounted_early(out)) or 'none')))
+    lines.append(('info_received', 'INFO', agent_facts(out, R1_FACTS)))
     return lines
 
 

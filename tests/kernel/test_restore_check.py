@@ -514,6 +514,33 @@ class PauseTests(unittest.TestCase):
                 got = rc.pause_premise(o, looks_for(o))
                 self.assertTrue(any(word in b for b in got), (why, got))
 
+    def test_pause_premise_counts_returned_limits_with_the_set_ones(self):
+        # Agent a808d58 (R1): a received limit returned with zfs inherit
+        # -S pauses at space:K:DS like a set one, and says `fact
+        # limits_returned N` after `fact space_set N`.
+        rp = list(rc.RESTORE_POINTS)
+        space = ['space:quota:skzr/a', 'space:quota:skzr/rcv']
+        pts = rp[:8] + space + rp[8:]
+        out = generic_out(points=pts, nspace=1) + 'fact limits_returned 1\n'
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        for why, o in {'no limits_returned fact': generic_out(points=pts, nspace=1),
+                       'limits_returned says two': generic_out(points=pts, nspace=1) + 'fact limits_returned 2\n',
+                       'one returned, no pause for it': generic_out(points=rp[:8] + space[:1] + rp[8:], nspace=1)
+                       + 'fact limits_returned 1\n'}.items():
+            with self.subTest(why=why):
+                got = rc.pause_premise(o, looks_for(o))
+                self.assertTrue(any('rollback step' in b and 'space_set + limits_returned' in b for b in got),
+                                (why, got))
+
+    def test_agent_facts(self):
+        out = ('fact limits_received 2\nfact free_wait 120\nfact free_wait 3400\n'
+               'fact places_received 1 rcv\nfact limits_returnedx 9\n')
+        self.assertEqual(rc.agent_facts(out, rc.R1_FACTS),
+                         'limits_received 2; free_wait 3400; no limits_returned; places_received 1 rcv; '
+                         'no places_differ')
+        self.assertEqual(rc.agent_facts('fact places_differ 1 ' + 'x' * 200, ('places_differ',)),
+                         ('places_differ 1 ' + 'x' * 200)[:120])
+
     def test_fact_numbers(self):
         out = 'fact properties set 3 inherited 1\nfact space_none 2\nfact space_none x\nfact space_set 4 5\n'
         self.assertEqual(rc.fact_numbers(out, 'properties', ['set', None, 'inherited', None]), [3, 1])
