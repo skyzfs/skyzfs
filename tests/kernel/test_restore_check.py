@@ -820,6 +820,26 @@ class LinesTests(unittest.TestCase):
         with self.assertRaises(rc.RigError):
             self.restore_run(seen=None)
 
+    def test_a_pool_not_imported_leaves_its_lines_not_judged(self):
+        # Run 47355491306: a restore refused before its import left
+        # d_restore_early, holds, local, mounts and content "ok" (0 of the 0
+        # members compared). Each is NA; what is missing still fails.
+        empty = {'alt': '/alt', 'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'mounts': [],
+                 'digest': {}, 'logs': []}
+        got, _r = self.restore_run(rc=5, err='refused', out='step resolve 0 5\nstep clone 5 9\n', looks=[],
+                                   seen=empty)
+        self.assertEqual({k: v for k, v in got.items() if k.startswith('d_restore_') and v == 'NA'},
+                         {k: 'NA' for k in ('d_restore_early', 'd_restore_holds', 'd_restore_local',
+                                            'd_restore_mounts', 'd_restore_content')})
+        self.assertEqual({k: got[k] for k in ('d_restore_exit', 'd_restore_names', 'd_restore_snapshots',
+                                              'd_restore_log')}, dict.fromkeys(('d_restore_exit', 'd_restore_names',
+                                                                                'd_restore_snapshots', 'd_restore_log'),
+                                                                               'FAILED'))
+        self.assertNotIn('ok', [v for k, v in got.items() if k.startswith('d_restore_')])
+        # Imported, the same lines are judged as before.
+        got, _r = self.restore_run()
+        self.assertNotIn('NA', got.values())
+
     def test_browse_lines(self):
         out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.BROWSE_STEPS))
         out += 'fact logs_removed 1 900\n'
@@ -828,6 +848,14 @@ class LinesTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in got.items() if v not in ('ok', 'INFO')}, {})
         got = {k: v for k, v, _d in rc.browse_lines(facts(), dict(r, rc=5), 'skzb')}
         self.assertEqual(got['d_browse_exit'], 'FAILED')
+        # A browse that imported nothing (run 47355491306): live and
+        # content are not judged, readonly and mounts fail.
+        gone = {'alt': '/alt', 'readonly': 'not imported', 'mounts': [], 'guids': {}, 'digest': {}}
+        got = {k: v for k, v, _d in rc.browse_lines(facts(), dict(r, rc=5, seen=gone), 'skzb')}
+        self.assertEqual({k: got[k] for k in ('d_browse_exit', 'd_browse_readonly', 'd_browse_live',
+                                              'd_browse_mounts', 'd_browse_content')},
+                         {'d_browse_exit': 'FAILED', 'd_browse_readonly': 'FAILED', 'd_browse_live': 'NA',
+                          'd_browse_mounts': 'FAILED', 'd_browse_content': 'NA'})
 
     def test_run_files(self):
         d = tempfile.mkdtemp(prefix='restore-files-')

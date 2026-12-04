@@ -1074,6 +1074,11 @@ def restore_lines(f, r, pool):
     seen = dict(r['seen'], early=early_from_looks(r['looks'], pool))
     judged, note = judge_restore(f, seen, pool, seen['alt'])
     for k, b in judged.items():
+        if not b and pool not in seen['datasets']:
+            # Nothing to find wrong in a pool that is not there: not an ok
+            # (run 47355491306, a restore refused before its import).
+            lines.append((k, 'NA', f'not judged: the pool {pool} was not imported'))
+            continue
         holds(k, b, f'as at {t}' + (f': {note}' if k == 'd_restore_content' else ''))
     lines.append(('rec_a_restore', 'INFO', f'not judged (skyzfsd\'s clone, but paused at each look and traced): '
                   f'{times(got)}'))
@@ -1096,6 +1101,9 @@ def browse_lines(f, r, pool):
     if r['seen'] is None:
         raise RigError('no seen-browse.json: the look at the browsed pool failed (seen-browse.err)')
     for k, b in judge_browse(f, r['seen'], pool, r['seen']['alt']).items():
+        if not b and r['seen']['readonly'] == 'not imported':
+            lines.append((k, 'NA', f'not judged: the pool {pool} was not imported'))
+            continue
         holds(k, b, f'as at {t}')
     lines.append(('rec_a_browse', 'INFO', f'not judged (skyzfsd\'s clone, traced): {times(got)}'))
     return lines
