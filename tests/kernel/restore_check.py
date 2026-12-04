@@ -490,6 +490,25 @@ def read_t(text_of):
     return f
 
 
+COUNT_LIMITS = ('filesystem_limit', 'snapshot_limit')
+
+
+def count_limits_line(text):
+    """rcv-sources.tsv (zfs get -o property,source of the received member)
+    -> the line info_count_limits: which count limits zfs send -p carried
+    as received, so whether the agent's zfs inherit -S met one."""
+    got = {p: src for p, src in tsv(text, 2)}
+    if any(p not in got for p in COUNT_LIMITS):
+        raise RigError('rcv-sources.tsv lacks a count limit')
+    rcvd = [p for p in COUNT_LIMITS if got[p] == 'received']
+    said = ', '.join(f'{p} {got[p]}' for p in COUNT_LIMITS)
+    if rcvd:
+        return ('info_count_limits', 'INFO', f'{said}: the restore returns {len(rcvd)} received count limit(s) '
+                'with zfs inherit -S (judged by d_restore_local)')
+    return ('info_count_limits', 'INFO', f'{said}: zfs send -p carried no count limit as received, '
+            'so zfs inherit -S on a count limit is not run here')
+
+
 def snaprow_group(text):
     """The group of snap-row's row (field 3 of its 7), or None."""
     row = parse_snaprow(text).get('snaprow', [])
@@ -1556,6 +1575,7 @@ def main(argv=None):
             put(*line)
         if not go_on:
             raise RigError('')
+        put(*count_limits_line(text_of('rcv-sources.tsv')))
         a = read_node_a(text_of('nodea.tsv'))
         r = run_files(cdir, 'restore')
         for line in restore_lines(f, r, 'skzr'):

@@ -541,6 +541,18 @@ class PauseTests(unittest.TestCase):
         self.assertEqual(rc.agent_facts('fact places_differ 1 ' + 'x' * 200, ('places_differ',)),
                          ('places_differ 1 ' + 'x' * 200)[:120])
 
+    def test_count_limits_line(self):
+        both = 'mountpoint\treceived\nquota\treceived\nfilesystem_limit\treceived\nsnapshot_limit\treceived\n'
+        key, v, d = rc.count_limits_line(both)
+        self.assertEqual((key, v), ('info_count_limits', 'INFO'))
+        self.assertIn('returns 2 received count limit(s)', d)
+        none = both.replace('limit\treceived', 'limit\tlocal')
+        self.assertIn('carried no count limit', rc.count_limits_line(none)[2])
+        one = both.replace('snapshot_limit\treceived', 'snapshot_limit\tdefault')
+        self.assertIn('returns 1 received', rc.count_limits_line(one)[2])
+        with self.assertRaises(rc.RigError):
+            rc.count_limits_line('mountpoint\treceived\nfilesystem_limit\treceived\n')
+
     def test_fact_numbers(self):
         out = 'fact properties set 3 inherited 1\nfact space_none 2\nfact space_none x\nfact space_set 4 5\n'
         self.assertEqual(rc.fact_numbers(out, 'properties', ['set', None, 'inherited', None]), [3, 1])
@@ -1058,6 +1070,8 @@ class MainTests(unittest.TestCase):
         self.row(49)
         self.put('nodea.tsv', 'pool\tskzcut\t-\nguid\t4660\t-\ndata\t/dev/loop0\t7,0\nlog\t/dev/loop1\t7,1\n'
                  'logfile\t/w/rlog.img\t-\n')
+        self.put('rcv-sources.tsv', 'mountpoint\treceived\nquota\treceived\nfilesystem_limit\treceived\n'
+                 'snapshot_limit\tlocal\n')
         out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.RESTORE_STEPS))
         out += 'fact logs_removed 0\nfact mounted_early 0\n' + generic_out()
         bout = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.BROWSE_STEPS))
@@ -1117,6 +1131,7 @@ class MainTests(unittest.TestCase):
         for k in rc.C_EXPECTED:
             self.assertEqual(lines[k], 'CAUGHT', k)
         self.assertEqual((lines['info_c_opens'], lines['browse_overlay'], lines['rec_b']), ('INFO', 'NA', 'NA'))
+        self.assertEqual(lines['info_count_limits'], 'INFO')
 
     def test_the_tools_open_is_a_verdict(self):
         self.course()
