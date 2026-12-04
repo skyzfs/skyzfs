@@ -15,6 +15,16 @@
 //!
 //! What it does, in order, as root:
 //!
+//! 0. closes every file descriptor above 2 that it inherited
+//!    (`close_range(3, ~0U, 0)`), and refuses to go on where one of 0, 1
+//!    and 2 is closed or is anything but a pipe, a character device or a
+//!    regular file. With no capability the mount namespace is what keeps
+//!    the host's files from the tool, and a descriptor into the host's
+//!    tree (a directory) or a socket made in the host's network
+//!    namespace would reach past it. A closed 0, 1 or 2 would be taken
+//!    by the first file the tool opens, the clone among them (Rust's
+//!    runtime already puts `/dev/null` over a closed one at start, so
+//!    that check is a second guard);
 //! 1. opens TOOL and CONFIG, both regular files, on the host;
 //! 2. leaves the host's mount, network and IPC namespaces and makes a
 //!    PID namespace for its child (`unshare(CLONE_NEWNS | CLONE_NEWPID
@@ -27,7 +37,8 @@
 //!    tmpfs (`nosuid,noexec`) where it makes three device nodes from
 //!    their numbers: the clone's, and the two random devices libzpool
 //!    opens (1:8 and 1:9). No path of the host's `/dev` is used;
-//! 4. mounts the new root, a tmpfs `nosuid,nodev`, and puts in it the
+//! 4. mounts the new root, a tmpfs `nosuid,nodev` sized to hold the
+//!    tool and the configuration and little more, and puts in it the
 //!    tool (`/reguid`, mode 0500), the configuration (`/config`, 0400)
 //!    and empty files under `/dev` over which the three nodes are bound:
 //!    a bind mount keeps its source's flags, so those three open, and a
@@ -55,7 +66,17 @@
 //!    `SIGKILL`), so that a kill of this program alone still ends the
 //!    tool, as it did when the tool replaced this program (the agent
 //!    kills the whole process group, which reaches the child as well).
-//!    This program waits for it and ends as it ended.
+//!    The death signal is asked for only for a parent that is alive when
+//!    it is asked: the child then checks, through a pidfd of this
+//!    program taken before the fork, that this program has not already
+//!    ended, and does not start the tool if it has. (`getppid` cannot
+//!    tell: the child's parent is outside its PID namespace and reads as
+//!    0.) This program waits for the child and ends as it ended.
+//!
+//! As PID 1 of its namespace, the tool is sent from outside it only the
+//! signals it handles, besides `SIGKILL` and `SIGSTOP`: a `SIGTERM` to
+//! the tool's PID on the host is dropped. Stop it with `SIGKILL`, or by
+//! killing this program.
 //!
 //! Exit: the tool's (0 done, 1 refused or failed, 2 usage); this
 //! program's own: 2 a usage error, nothing done; 3 the namespaces were
@@ -65,11 +86,13 @@
 //! lines quotes it, and the same on standard error; on 128 + N the line
 //! is `launch\tfailed\tthe tool: ended by signal N`. Linux only.
 //!
-//! Two calls are `unsafe`. `unshare` (rustix 1.1 marks it so because
+//! Three calls are `unsafe`. `close_range` closes descriptors that no
+//! part of this program owns: it is the first thing the program does,
+//! before it opens anything. `unshare` (rustix 1.1 marks it so because
 //! `CLONE_FILES` can break other threads' file descriptors) is called
 //! with namespace flags alone, by a program that has started no thread.
 //! The child's `pre_exec` closure runs between `fork` and `exec` and
-//! makes one system call (`prctl`), which allocates nothing.
+//! makes two system calls (`prctl` and `poll`), which allocate nothing.
 
 use std::process::ExitCode;
 
@@ -169,20 +192,24 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 mod launch {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, CString};
     use std::fs::File;
     use std::io;
+    use std::os::fd::AsFd;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::Path;
     use std::process::ExitStatus;
 
-    use rustix::fs::{makedev, mknodat, FileType, Mode, CWD};
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::fs::{fstat, makedev, mknodat, FileType, Mode, CWD};
     use rustix::io::Errno;
     use rustix::mount::{
         mount, mount_bind, mount_change, unmount, MountFlags, MountPropagationFlags, UnmountFlags,
     };
-    use rustix::process::{chdir, pivot_root, set_parent_process_death_signal, Signal};
+    use rustix::process::{
+        chdir, getpid, pidfd_open, pivot_root, set_parent_process_death_signal, PidfdFlags, Signal,
+    };
     use rustix::thread::{
         capabilities, capability_is_in_ambient_set, capability_is_in_bounding_set,
         clear_ambient_capability_set, no_new_privs, remove_capability_from_bounding_set,
@@ -237,6 +264,52 @@ mod launch {
         io::copy(&mut from, &mut out).map_err(io_at(step))?;
         out.sync_all().map_err(io_at(step))?;
         std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode)).map_err(io_at(step))
+    }
+
+    /// Whether a standard descriptor (0, 1 or 2) of type `kind` (`None`:
+    /// closed) may be passed to the tool: a pipe, a character device or
+    /// a regular file, and nothing else.
+    pub(crate) fn standard_ok(fd: u8, kind: Option<FileType>) -> Result<(), String> {
+        match kind {
+            Some(FileType::Fifo | FileType::CharacterDevice | FileType::RegularFile) => Ok(()),
+            Some(other) => Err(format!("descriptor {fd} is a {other:?}")),
+            None => Err(format!("descriptor {fd} is closed")),
+        }
+    }
+
+    /// Closes every inherited descriptor above 2 and checks 0, 1 and 2.
+    fn descriptors() -> Result<(), Failed> {
+        // SAFETY: nothing in this program owns a descriptor above 2 yet:
+        // this runs before anything is opened.
+        let closed = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                0,
+            )
+        };
+        if closed != 0 {
+            return Err((
+                "close the inherited descriptors",
+                io::Error::last_os_error(),
+            ));
+        }
+        let kinds = [
+            fstat(io::stdin().as_fd()),
+            fstat(io::stdout().as_fd()),
+            fstat(io::stderr().as_fd()),
+        ];
+        for (fd, st) in (0u8..).zip(kinds) {
+            let kind = match st {
+                Ok(st) => Some(FileType::from_raw_mode(st.st_mode)),
+                Err(Errno::BADF) => None,
+                Err(e) => return Err(("check the standard descriptors", io::Error::from(e))),
+            };
+            standard_ok(fd, kind)
+                .map_err(|e| ("check the standard descriptors", io::Error::other(e)))?;
+        }
+        Ok(())
     }
 
     /// The capability numbered `n` (below 64), as rustix takes it,
@@ -317,8 +390,21 @@ mod launch {
     /// Makes the namespaces, starts the tool in them, and returns how it
     /// ended.
     pub fn run(a: &Args) -> Result<Ended, Failed> {
+        descriptors()?;
         let tool = open_file(&a.tool, "open TOOL")?;
         let config = open_file(&a.config, "open CONFIG")?;
+        // The root holds the tool and the configuration, the directories
+        // and three empty files: their size and 64 KiB more.
+        let lengths = [&tool, &config]
+            .iter()
+            .map(|f| f.metadata().map(|m| m.len()))
+            .sum::<io::Result<u64>>()
+            .map_err(io_at("size the root"))?;
+        let root_data = CString::new(format!(
+            "mode=0755,size={}k,nr_inodes=32",
+            lengths.div_ceil(1024).saturating_add(64)
+        ))
+        .map_err(|e| ("size the root", io::Error::other(e)))?;
         if !Path::new(BASE).is_dir() {
             return Err((
                 "base",
@@ -363,7 +449,7 @@ mod launch {
         tmpfs(
             ROOT,
             MountFlags::NOSUID | MountFlags::NODEV,
-            c"mode=0755",
+            root_data.as_c_str(),
             "mount the root",
         )?;
         let devs = [makedev(a.major, a.minor), makedev(1, 8), makedev(1, 9)];
@@ -429,12 +515,29 @@ mod launch {
             .args(&a.rest)
             .env_clear()
             .current_dir("/");
+        // This program, as the child will look at it: a pidfd is
+        // readable once its process has ended. It is close-on-exec, so it
+        // does not reach the tool.
+        let me = pidfd_open(getpid(), PidfdFlags::empty()).map_err(at("open a pidfd"))?;
         // SAFETY: the closure runs in the child between fork and exec;
-        // it makes one system call (prctl) and allocates nothing, which
-        // is async-signal-safe.
+        // it makes two system calls (prctl, then poll with no wait) and
+        // allocates nothing, which is async-signal-safe.
         unsafe {
-            tool.pre_exec(|| {
-                set_parent_process_death_signal(Some(Signal::KILL)).map_err(io::Error::from)
+            tool.pre_exec(move || {
+                set_parent_process_death_signal(Some(Signal::KILL)).map_err(io::Error::from)?;
+                let mut fds = [PollFd::new(&me, PollFlags::IN)];
+                let now = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                poll(&mut fds, Some(&now)).map_err(io::Error::from)?;
+                if fds[0].revents().is_empty() {
+                    Ok(())
+                } else {
+                    // This program ended before the death signal was
+                    // asked for: the tool does not start.
+                    Err(io::Error::from(Errno::SRCH))
+                }
             });
         }
         let mut child = tool.spawn().map_err(io_at("start the tool"))?;
@@ -526,7 +629,9 @@ mod launch_tests {
     use rustix::io::Errno;
     use rustix::thread::{CapabilitySet, CapabilitySets};
 
-    use super::launch::{drop_bounding, ended, remaining};
+    use rustix::fs::FileType;
+
+    use super::launch::{drop_bounding, ended, remaining, standard_ok};
     use super::Ended;
 
     #[test]
@@ -596,6 +701,31 @@ mod launch_tests {
         assert_eq!(remaining(41, none, no, no, false), ["no_new_privs unset"]);
         // Only the capabilities the kernel knows are asked.
         assert!(remaining(41, none, |n| Ok(n >= 41), no, true).is_empty());
+    }
+
+    #[test]
+    fn the_standard_descriptors_are_pipes_character_devices_or_files() {
+        for kind in [
+            FileType::Fifo,
+            FileType::CharacterDevice,
+            FileType::RegularFile,
+        ] {
+            assert_eq!(standard_ok(0, Some(kind)), Ok(()), "{kind:?}");
+        }
+        for kind in [
+            FileType::Directory,
+            FileType::Socket,
+            FileType::BlockDevice,
+            FileType::Symlink,
+            FileType::Unknown,
+        ] {
+            let e = standard_ok(1, Some(kind)).expect_err("refused");
+            assert!(e.starts_with("descriptor 1 is a "), "{e}");
+        }
+        assert_eq!(
+            standard_ok(2, None),
+            Err("descriptor 2 is closed".to_string())
+        );
     }
 
     #[test]

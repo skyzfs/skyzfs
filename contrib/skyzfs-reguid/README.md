@@ -78,8 +78,11 @@ Two means, each sufficient alone (cases G and N below):
    this root and also gives the tool PID, network and IPC namespaces
    of its own (it runs as their PID 1) and no capability at all: an
    empty bounding, permitted, effective, inheritable and ambient set,
-   with `no_new_privs`. The trials here build their own root and do
-   not use the launcher.
+   with `no_new_privs`. It closes every descriptor it inherited above 2
+   and takes only a pipe, a character device or a regular file as 0, 1
+   and 2. The trials here build their own root and do not use the
+   launcher; its own root-only test (`tests/in_namespace.rs` there)
+   runs a probe in its place.
 
 And the clone is checked to be the clone: `stat(2)` of the leaf's path
 must give a block device with the device number the tool was given,
