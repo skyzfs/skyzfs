@@ -14,7 +14,7 @@
 **(a) A session whose every group was excused.**
 
 - **How it is judged.**
-  - `want` is the committed groups, possibly none. The window is `wrote` (`cut_check.py:316-321`).
+  - `want` is the committed groups, possibly none. The window is `wrote` (`cut_check.py:316-326`).
   - Only a session where no group wrote at all is still the rig's error.
   - With no committed group, any cut in the window fails, and no cut passes with the words "no cut, and no group committed (groups A..B wrote, each excused)".
 - **At 6ce14af such a session was the rig's error (exit 2)** before any comparison. I reproduced that, so it never passed. be2a66d gives the automated review's case, a cut at an all-excused group, a FAIL and exit 1. That is right.
@@ -126,7 +126,7 @@ PLANTS
   - **Record 1823** is the next flush.
 - **What the reference does.** It counts cut 55 at 1823. Record 1791 repeats cut 54's state and marks nothing.
 - **What is on disk at that instant.** The rings hold group 56 only in its older copies, with the same root and timestamps …333 and …334.
-- **Why it fails.** The judge holds a stale cut to `zdb -t <group>` choosing the cut's own group, timestamp and root (`cut_check.py:741-744`). zdb picks an older copy of the same state, so the cut fails.
+- **Why it fails.** The judge holds a stale cut to `zdb -t <group>` choosing the cut's own group, timestamp and root (`cut_check.py:749-751`). zdb picks an older copy of the same state, so the cut fails.
 - **So the state is on disk; its copy is not.** The judge could compare group and root for a stale cut. It may also be a question for design §5.2: should a stale write overwritten before its flush be a cut at all?
 - **Frequency.** One occurrence that I know of. `multihost` passed on the other images at 6ce14af, on all four at 158fadb, and REPEAT_O1
 - **Certainty.** High for the records. The remedy is a decision.
