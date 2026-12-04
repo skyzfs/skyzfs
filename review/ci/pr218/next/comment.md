@@ -1,6 +1,9 @@
 ## Next look at #218: d8c01675c19aff61548958a5622137c6715cb6cf
 
-**Verdict: nothing blocks the merge, and it can merge.** CI_STATE_PLACEHOLDER
+**Verdict: nothing blocks the merge, and it can merge.**
+
+- CI at this head is green on every job that ran: 28 succeeded and none failed. That includes `lint`, `test`, `unit-arm64`, `coverage`, the cache rig on both images and the cut-daemon rig.
+- The 28 cancelled jobs are rigs and push runs the author stopped. None of them runs what changed since 1744562 (CI below).
 
 - **No defect.**
 - **What changed since 1744562.** One commit, d8c0167, on 4 files: the node B codec test, `cache_check.py` and two test files. I read `git diff 1744562..d8c0167` and formed my view before reading the [answer](https://github.com/skyzfs/skyzfs/pull/218#issuecomment-7399317199).
@@ -122,7 +125,59 @@
 
 ---
 
-CI_SECTION_PLACEHOLDER
+### CI at d8c0167, job by job
+
+- **Merge commit.** Every job built cb9d0bb, this head merged into 40c399b, the current `zfs-topology` with #210 and #217 in it. At 1744562 the base was ea25fd3.
+- **Where the figures come from.** I read the rig figures in the job logs and the artifacts.
+
+**Cache rig, run 47253990349, finished:**
+
+| image | cput, cpend, cswap, cadv | ckill | cnodesc | `nodesc_row_v3` | `ctl_row_v2` | worst exit |
+|---|---|---|---|---|---|---|
+| ubuntu-26.04 | 16 ok, 1 INFO, 1 CAUGHT each | 14 ok, 3 INFO, 1 CAUGHT | 6 ok, 1 INFO, 1 CAUGHT | ok, token `b7d405f3ce26e17cc4e495b14307dc52` | CAUGHT | 0 |
+| ubuntu-26.04-arm | the same | the same | the same | ok, token `d90c8b5977eccdf59508fe968dab10da` | CAUGHT | 0 |
+
+- **The CAUGHT lines.** In the first five courses the CAUGHT is `ctl_whole_base`; in cnodesc it is the new `ctl_row_v2`. No line is FAILED, ERROR or missing.
+- **On arm the pin judged C's own row.** In the artifact, `nodesc-row.txt` names head `9e33ca1d…` (generation 7), and the seed's row names `b098a4d6…` (generation 4).
+- **The rows the kill courses leave.** They are the source of S5:
+  - in each kill course, `kill-row.txt` and `end-row.txt` carry a token, and all ten tokens differ;
+  - in each of the six courses, `seed-row.txt` reads `row_token none`.
+
+**Cut-daemon rig, run 47253990174.** Green on all three jobs, worst exit 0, with no FAIL, ERROR or DIFFERS:
+
+| job | courses | PASS | CAUGHT | SAME | INFO |
+|---|---|---|---|---|---|
+| ubuntu-26.04 | 15 | 160 | 142 | 68 | 108 |
+| ubuntu-26.04-arm | 15 | 160 | 143 | 67 | not counted |
+| ubuntu-26.04-upload | 8 | 79 | 72 | 40 | 40 |
+
+**`ci`, run 47253990457:**
+- `lint` is green. Among what it ran:
+  - `test_cache_check` 53;
+  - `test_cut_daemon_main` 44;
+  - `test_cut_daemon_check` 104;
+  - `test_cut_watch` 17;
+  - `test_nodeb_check` 46;
+  - `test_cache_record.sh` and `test_cut_record.sh`.
+- `test` and `unit-arm64` are green, and both ran `the_row_codec_is_the_uploaders` (ok).
+- `shellcheck`, `s3-backends` and `chart-lint` are green.
+
+**The other runs:**
+- **`coverage`, run 47253990265:** green.
+- **`e2e-tier-a`:** green.
+- **The kernel-against-flag job:** green.
+- **Codex** had posted nothing on #218 when I read it, before writing this.
+
+**What the author cancelled at this head, and why that holds:**
+- **Cancelled:**
+  - the publish, restore, agent, daemon, replay and cut (reference) rigs;
+  - the node B rig;
+  - the kernel probe;
+  - the push runs.
+- **Why it holds:**
+  - Since 1744562, node B changed only in a test and in doc lines, and `test` and `unit-arm64` ran that test.
+  - The Python changes are `cache_check.py` and two test files. The rigs that judge with them, the cache rig and the cut-daemon rig, ran green on the new merge.
+  - At 1744562, the node B rig was green on both images, and the other cancellations were as my first look agreed.
 
 ---
 
