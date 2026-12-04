@@ -1,6 +1,6 @@
 ## Fourth look at #228 at 62bd16bf39c426567124d1bde2f47b1b59bf7a2f
 
-**Verdict: nothing blocks.** VERDICT_LINE
+**Verdict: nothing blocks.** It can merge once the author has answered the automated reviewer's new P2 at [`reguid_check.py:543`](https://github.com/skyzfs/skyzfs/pull/228#discussion_r4799553005), which it posted on this head at 12:05 UTC. I reproduced it and agree with it. It is the :540 fault one step further on, a capture cut inside the eid line itself, and its fix is a few lines in `events()`. I would make that fix in this PR. None of it needs a decision from anyone. CI is green at 62bd16b, and nothing was still running when I wrote this (12:20 UTC).
 
 - **The head moved during this look.** It was 4bdcf24 when I began and has been 62bd16b since 11:54 UTC. This look covers both commits on be20df6, and both change only `tests/kernel/reguid_check.py` and its tests.
   - 4bdcf24 answers the automated reviewer's P2 at [`:537`](https://github.com/skyzfs/skyzfs/pull/228#discussion_r4798952525).
@@ -9,8 +9,11 @@
   - The reviewer's two cases and the fallback branch are each ERROR, exit 2.
   - A really new io of the original beside such a record is still FAILED.
 - **The :540 fix: I agree with it.** It is the condition I tried before it landed, in the fallback branch only. There, a record cut before its eid line is no longer new. The capture's own faults make the line ERROR, and a whole new io beside it is still FAILED.
+- **The automated reviewer's new P2 at `:543`.** A capture cut inside the eid line, such as `eid = 0x12` for 0x121, reads a wrong eid. In the fallback branch that is a wrong FAILED. In the branch with an anchor, it is a lost verdict when the wrong eid is one the earlier capture holds (below).
 - **One minor finding, not blocking** (finding 1): two D8 properties of the branch with an anchor have no test. Each needs one assertion. The author may add them here or later.
-- **CI.** CI_LINE
+- **CI.** Every job that ran at 62bd16b has passed, and the last one, coverage, ended at 12:19 UTC. The push's reguid rig on 26.04 passed.
+  - The kernel probe, the replay rig and the daemon rig were cancelled by hand at about 11:56, as at every head of this PR. None of them reads the reguid judge.
+  - At 4bdcf24, too, every job that ran had passed, the last at 11:53 UTC.
 
 **What I checked.**
 - **The judge.** 107 tests pass. I planted 35 faults one at a time and restored after each. 32 failed a test.
@@ -23,7 +26,7 @@
   - bd8ae2c's four images;
   - the 6539825, be20df6 and 4bdcf24 pushes;
   - this head's push.
-- **Plants in a real capture.** Four plants give ERROR where be20df6 gave a wrong ok or a wrong FAILED (below).
+- **Plants in a real capture.** Three of four give ERROR where be20df6 gave a wrong ok or a wrong FAILED. The fourth, with a really new io, stays FAILED, as it should (below).
 
 ### 4bdcf24: a record that left the queue and is back (:537)
 
@@ -111,6 +114,36 @@
 - This loses a verdict but gives no false pass. Exit 2 is the rig's error, and the run is not green.
 - Any whole new record of the original beside the cut one is still FAILED (the third row).
 - The case cannot be told apart from the reviewer's.
+- A second way to lose a verdict, a cut inside the eid line, is the :543 P2, below.
+
+### The automated reviewer's new P2 at :543
+
+**I reproduced it.** In each case the later capture ended 124, and its text stops in the middle of a line, as `lim` leaves it. `lim` passes on what had been written by then, and `zpool events` writes into its pipe in blocks, not lines. events-0 is the same as events-1.
+
+| events-1 | events-2 | 62bd16b | with an unfinished last line dropped |
+|---|---|---|---|
+| `[0x121O,0x122]` | record 0x121 cut to `eid = 0x12` (no anchor) | FAILED, exit 1 | ERROR, exit 2 |
+| `[0x121O,0x122]` | record 0x121 cut to `eid = 0x` (no anchor) | ERROR, exit 2 | ERROR, exit 2 |
+| `[0x121O,0x122]` | a whole new io 5, then 0x121 cut to `eid = 0x12` (no anchor) | FAILED, "2 new", exit 1 | FAILED, "1 new", exit 1 |
+| `[0x11,0x12]` | `[0x11,0x12]`, then a new io 0x123 cut to `eid = 0x12` (anchor) | ERROR, exit 2 | FAILED, exit 1 |
+| `[0x121,0x122]` | `[0x121,0x122]`, then a new io 0x133 cut to `eid = 0x13` (anchor) | FAILED, exit 1 | FAILED, exit 1 |
+| `[1,2]` | `[1,2]`, then a new io 3 cut inside `pool_guid` (anchor) | ERROR, exit 2 | ERROR, exit 2 |
+| `[1,2]` | `[1,2,3I]`, whole, ended 0 | ok, exit 0 | ok, exit 0 |
+
+**The cause.** `events()` takes `eid = 0x12` as eid 0x12. A cut mid-value is valid hex, so the record is not "without an eid", and 62bd16b's rule does not see it.
+- **In the fallback branch, the old io reads as new.** That is the reviewer's case, a wrong FAILED.
+- **In the branch with an anchor, the eid does not decide what is new,** but it can still do harm. When the wrong eid is one that the earlier capture holds, the record is named as a repeat and is not new. So a new io of the original after the anchor reads ERROR, not FAILED (the fourth row).
+
+**Where it comes from.** It is not from this head: be20df6 gives the same FAILED in the reviewer's case. No real capture has been cut so far: all 39 ended 0.
+
+**The fix I tried.** I dropped an unfinished last line in `events()` before parsing, that is, a last line with no newline after it. All 107 tests pass, and the table's last column is what I saw.
+- The reviewer's case becomes a record without an eid, so it is ERROR.
+- A whole new io beside it is still FAILED, now "1 new".
+- A new io cut after the anchor is FAILED whatever its cut eid reads.
+
+**Where it could go.** A whole `zpool events -v` ends with a newline, so it is safe in `events()` for any capture. It could also go in `Judge.capture`, for a cut capture alone.
+
+**What it does not cover.** If `zpool events` wrote to stderr before it was abandoned, `lim` appends that after the partial line. The line then reads `eid = 0x12` followed by the message. `int(v, 0)` fails on that, so the eid is None, unless the message happened to be all hex.
 
 ### Finding 1 (minor): two D8 properties of the branch with an anchor have no test
 
@@ -200,9 +233,31 @@ I planted 35 faults one at a time and restored after each. 32 failed at least on
 - **The 39 captures.** All of them ended 0 and are whole. None of the thirteen events-1 holds an ereport.
 - **`premise_strace_follows`** reads 227 tids spawned, 0 with no file of their own, in all thirteen.
 
-### CI
+### CI at 62bd16b
 
-CI_TABLE
+| Workflow | Job | Result | Ran (UTC) | Time |
+|---|---|---|---|---|
+| ci | changes | success | 11:55:22 to 11:55:25 | 3 s |
+| ci | shellcheck | success | 11:56:04 to 11:56:45 | 41 s |
+| ci | chart-lint | success | 11:56:19 to 11:56:29 | 10 s |
+| ci | lint (runs `test_reguid_check.py`, passed at 12:03:21) | success | 11:56:13 to 12:04:25 | 8 m 12 s |
+| ci | s3-backends | success | 11:56:39 to 12:00:53 | 4 m 14 s |
+| ci | test | success | 11:56:20 to 12:10:01 | 13 m 41 s |
+| ci | unit-arm64 | success | 11:55:38 to 12:07:15 | 11 m 37 s |
+| coverage | changes | success | 11:54:58 to 11:55:03 | 5 s |
+| coverage | coverage | success | 11:56:23 to 12:19:34 | 23 m 11 s |
+| coverage | Publish badges | skipped, as on every pull request | | |
+| e2e | changes | success | 11:56:03 to 11:56:11 | 8 s |
+| e2e | e2e-tier-a | success | 11:56:42 to 12:00:42 | 4 m 0 s |
+| skyzfs-reguid-rig (push) | [reguid, ubuntu-26.04](https://github.com/skyzfs/skyzfs/actions/runs/47329435981) | success | 11:54:53 to 11:57:51 | 2 m 58 s |
+| skyzfs-reguid-rig (push) | the check (no kernel) | success | 11:54:53 to 11:54:59 | 6 s |
+| skyzfs-ci (push) | gate | success | 11:54:53 to 11:54:56 | 3 s |
+| skyzfs-ci (push) | lint, test, unit-arm64 | skipped (the branch has a pull request open) | | |
+| skyzfs-kernel-probe | two images | cancelled by hand; "kernel against flag" passed | to 11:56:02 | |
+| skyzfs-replay-rig | every job | cancelled by hand | to 11:55:45 | |
+| skyzfs-daemon-rig | every job | cancelled by hand; "which server" passed | to 11:55:46 | |
+
+At 4bdcf24 (runs 47325842425, 47325842224, 47325842394 and 47325830945), ci, coverage, e2e and the push's reguid rig passed every job, the last at 11:53:13. Its push's skyzfs-ci run and the three rigs were cancelled by hand at 11:31.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
