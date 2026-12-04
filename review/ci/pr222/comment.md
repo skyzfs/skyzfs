@@ -7,7 +7,7 @@
   - No caller of `export_pool` expects the export to fail.
   - The match is exact on ZFS 2.2.2 and 2.4.x: only the export ioctl's EBUSY is retried. A hung writer, a process or a mount left in the pool fails at the unmount, with other words. A suspended pool fails at the limit or with other words. Neither is retried.
   - A holder that stays gives the same rig error, up to 15 s later. Its exit status is unchanged, and the message only gains a suffix that nothing parses.
-- **D1 (does not block).** `export_held` can end the recording under `set -e` (`fuser` at `cut-record.sh:352`). There is then no second try, no `rig_error` and no `ON_RIG_ERROR`.
+- **D1 (does not block).** `export_held` can end the recording under `set -e` (`fuser` at `cut-record.sh:352`). There is then no second try, no `rig_error` and no `ON_RIG_ERROR`. The [P2 inline finding](https://github.com/skyzfs/skyzfs/pull/222#discussion_r4795643886) posted on this head says the same, and I agree with it. One detail differs (D1).
 - **Four suggestions and three nits.** None blocks. The first: the test does not pin the narrow match. With `grep -q 'busy'`, the word the replay rig and `cut_check.py` use, every test still passes.
 - **The busy export came back** in the cache rig at #220's head, [run 47268916516](https://github.com/skyzfs/skyzfs/actions/runs/47268916516) attempt 1, ubuntu-26.04, in `clkill` again. So two of the last three 26.04 jobs of that rig failed on it. At this head the cache rig passed on both images and no export was busy, so the retry has not yet run on a runner.
 
@@ -41,7 +41,7 @@
   - With `pipefail`, the substitution's status is `lim`'s, which is fuser's. An assignment whose substitution fails ends the shell.
   - `fuser -vm` returns 1 for a path that no longer exists ("Specified filename … does not exist."). `lim` returns 124 when it stops fuser at 30 s. On a live mount with no users, psmisc 23.7 returns 0, because it lists the "kernel mount" entry.
 - **Scenario:**
-  - At a refusal, `/proc/mounts` still lists a mount of the pool. That is what `pool_mounts` takes snapshots in for: `skzcut@ct` on `/skzcut/.zfs/snapshot/ct`.
+  - At a refusal, `/proc/mounts` still lists a mount of the pool. `pool_mounts` takes snapshot mounts in for this case: `skzcut@ct` on `/skzcut/.zfs/snapshot/ct`.
   - The mount is gone when fuser looks, or fuser hangs for 30 s.
   - Then `export_pool` ends with status 1 (or 124). It ends before the line in `export-busy.tsv`, without a second try, and without `rig_error`.
   - The main loop records "a command failed (status 1)" and exit 2.
@@ -49,6 +49,7 @@
 - **Shown.** I ran the PR's `export_pool` and `export_held` with the real `lim` and `fuser`, a `zpool` that says "pool is busy", and a `pool_mounts` that gives a path that is gone. The script ended with status 1. It left only `export.err` and no `export-busy.tsv`, and it tried once.
 - **Fix:** `$( { lim 30 fuser -vm "$m" 2>&1 || true; } | tail -n +2 | …)`, and the same guard on anything else in `export_held` that can fail.
 - **Certainty:** certain of the mechanism. I am unsure how often it can happen. The export unmounts the pool's file systems before its ioctl (`zpool_disable_datasets`), so at a "pool is busy" refusal `mounts` will usually be empty, and then fuser does not run at all.
+- **The P2 inline at this line** found the same, and asks for the same guard and a case in the retry harness. One detail differs. It says `fuser -vm` exits 1 when it finds no user. With psmisc 23.7, a live mount with no users gives 0, because of the "kernel mount" entry. The exits that end the recording are 1 for a path that is gone and 124 at the limit. The fix is the same either way.
 
 ### Suggestions
 
@@ -108,7 +109,7 @@ The `export_held` test uses a pool with no mounts, and it cuts the "ZFS commands
 | what happened | zpool says | retried? |
 |---|---|---|
 | the export ioctl's EBUSY: something holds the spa open after the ioctl's sync (a ZFS command inside an ioctl, a snapshot or zvol being torn down) | "cannot export 'skzcut': pool is busy". `zpool_export_common` passes errno to `zpool_standard_error_fmt`, whose EBUSY case sets that text (`libzfs_util.c:671` in 2.2.2, `:678` in 2.4.1) | yes |
-| a hung writer, or a process with a file or its cwd in the pool | "cannot unmount '/skzcut': pool or dataset is busy" (`libzfs_mount.c:576` with EZFS_BUSY's own text). This comes before the ioctl | no: the rig's error at once, as before |
+| a hung writer, or a process with a file or its cwd in the pool | "cannot unmount '/skzcut': pool or dataset is busy" (`libzfs_mount.c:576` in both, with EZFS_BUSY's own text). This comes before the ioctl | no: the rig's error at once, as before |
 | a suspended pool | no answer within the limit (124), or "pool I/O is currently suspended" where ZFS returns EAGAIN | no |
 | a slow or dead server under the pool | a slow export, not a busy one | — |
 
@@ -144,8 +145,6 @@ Each plant was made alone and restored after its run.
 | no filter on ZFS commands | passes (S4) |
 | no `fuser` | passes (S4) |
 
-The description's own plants match what the code does: a match on "pool" alone is caught by the "no such pool" case.
-
 ### Run locally at ae69ee0
 
 - **Shell tests:** `test_cut_record.sh`, `test_cache_record.sh`, `test_clone_record.sh`, `test_agent_record.sh`, `test_bound_record.sh` and `test_restore_record.sh`: all passed.
@@ -163,7 +162,7 @@ The description's own plants match what the code does: a match on "pool" alone i
 
 | run | state |
 |---|---|
-| `ci` [47270701342](https://github.com/skyzfs/skyzfs/actions/runs/47270701342) | **`shellcheck` failed (B1)**. `lint` (which runs `test_cut_record.sh`), `unit-arm64`, `s3-backends` and `chart-lint` green. `test` in progress when I wrote this |
+| `ci` [47270701342](https://github.com/skyzfs/skyzfs/actions/runs/47270701342) | **`shellcheck` failed (B1)**. `lint` (which runs `test_cut_record.sh`), `test`, `unit-arm64`, `s3-backends` and `chart-lint` green |
 | cache rig [47270701482](https://github.com/skyzfs/skyzfs/actions/runs/47270701482) | green on ubuntu-26.04 and ubuntu-26.04-arm, worst exit 0, every course checked exit 0. No export was refused as busy in either job. `clkill` read 55 ok and 1 INFO on each image |
 | cut rig, push run [47270661105](https://github.com/skyzfs/skyzfs/actions/runs/47270661105) | the reference (no kernel) green; record and check on 26.04 in progress |
 | `e2e` [47270701463](https://github.com/skyzfs/skyzfs/actions/runs/47270701463) | green |
@@ -178,7 +177,7 @@ The description's own plants match what the code does: a match on "pool" alone i
 - The arm64 jobs had none.
 - A dispatch of the cache rig on the fixed head has a fair chance of showing the retry and its line in `export-busy.tsv`. That would be the first sign of whether the waits clear it.
 
-**Codex** had posted nothing on #222 when I wrote this.
+**Other reviews.** Codex had posted nothing on #222 when I wrote this. Another reviewer's [P2](https://github.com/skyzfs/skyzfs/pull/222#discussion_r4795643886) is D1 (above). Like every finding, it needs the author's answer before the merge.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
