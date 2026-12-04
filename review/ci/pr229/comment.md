@@ -200,7 +200,18 @@ Times are UTC on 2026-12-04, and the tables were read at 11:43.
   - `slog` on the daemon excused nothing in this run.
 - **`ci`, [run 47323899154](https://github.com/skyzfs/skyzfs/actions/runs/47323899154): green.** `lint` 11:24-11:37, `test` 11:24-11:37, `unit-arm64` 11:20-11:37, `s3-backends`, `shellcheck`, `chart-lint`.
 - **`e2e`: green** (`e2e-tier-a` 11:22-11:26).
-- **Cut rig, [run 47323899205](https://github.com/skyzfs/skyzfs/actions/runs/47323899205): still running.** The job with no kernel was green at 11:20.
+- **Cut rig, [run 47323899205](https://github.com/skyzfs/skyzfs/actions/runs/47323899205).** The job with no kernel was green at 11:20.
+  - **ubuntu-26.04: green, 11:19-11:48.**
+    - In all ten recordings: `cuts` PASS, `sessions` PASS and `import_syncs_before_return` PASS, with `obs_sessions_excused` "none".
+    - Every `ctl_*` line is as `EXPECTED`: no `DIFFERS`, `MISSED`, `FAIL` or `ERROR`. `txg-alone` was caught in `rewind` and `rewindf`; `count-repeats` in `multihost` and `stray`.
+    - The worst exit is 0.
+    - This image's `slog` excused nothing.
+  - **ubuntu-24.04, the image that failed in 47311708750: green, 11:19-11:52.**
+    - The lines are the same as on 26.04: every recording PASS with "none" excused, every control as `EXPECTED`, and the worst exit 0.
+    - Its `slog` excused nothing this time.
+    - So no kernel run at this head has excused a group yet. The new path has run only in the unit tests and in my replay of 47311708750's recordings, where group 40 is the one group excused and `sessions` passes.
+  - **ubuntu-26.04-arm: green, 11:23-11:54.** The same: ten of ten recordings with `cuts`, `sessions` and `import_syncs_before_return` PASS and "none" excused, the same controls caught, nothing differs, and the worst exit 0.
+  - CUT_RIG_REST
 - **`coverage`: green** (11:23-11:44).
 - **The other rigs were cancelled by the author, and that is justified.** The description names them. I checked that none of their checks calls `committed_txgs`, `kstat_groups`, `session_verdicts` or either changed `main`. Their tests with no kernel pass locally.
 

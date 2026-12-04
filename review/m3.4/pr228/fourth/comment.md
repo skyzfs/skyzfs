@@ -1,13 +1,14 @@
 ## Fourth look at #228 at 4bdcf246c894d3fcc27398fa877fa806d2eb41fd
 
-**Verdict: nothing blocks.** VERDICT_LINE
+**Verdict: nothing blocks.** It can merge once the author has answered the automated reviewer's new P2 at [`reguid_check.py:540`](https://github.com/skyzfs/skyzfs/pull/228#discussion_r4799306105), which it posted on this head at 11:40 UTC. I reproduced it and agree with it. It is a one-condition fix, and I would make it in this PR, with finding 1 below. That needs no decision from anyone. CI is green at 4bdcf24, and nothing was still running when I wrote this (11:53 UTC).
 
 - **The head is 4bdcf24**, one commit on be20df6. It changes only `tests/kernel/reguid_check.py` and its tests.
 - **The automated reviewer's P2 at [`:537`](https://github.com/skyzfs/skyzfs/pull/228#discussion_r4798952525) is fixed**, with a test, and answered on its thread. I agree with the fix.
   - A record whose eid an earlier capture held, and that the earlier capture of the window no longer holds, is named in why and is never new. That holds in both branches of `window()`.
   - The reviewer's two cases, and the fallback branch, are each ERROR, exit 2. A really new io of the original beside such a record is still FAILED.
-- **One minor finding, not blocking:** a test is missing for that last property in the branch with an anchor (finding 1). It needs one assertion, and I would add it in this PR.
-- **CI.** CI_LINE
+- **The automated reviewer's new P2 at `:540`** is older than this head. A record cut before its eid line counts as new in the fallback branch, and that gives a wrong FAILED (below).
+- **One minor finding of mine, not blocking:** a test is missing for that last property in the branch with an anchor (finding 1). It needs one assertion.
+- **CI.** Every job that ran has passed, and the last one, unit-arm64, ended at 11:53 UTC. The push's reguid rig on 26.04 passed. The kernel probe, the replay rig and the daemon rig were cancelled by hand at 11:31, as at the last two heads; none of them reads the reguid judge. This time the push's skyzfs-ci run was cancelled by hand too. At be20df6 its gate passed and its jobs were skipped, since the branch has a pull request open, so nothing that would have run was lost.
 
 **What I checked.**
 - **The judge.** 106 tests pass. I planted 30 faults one at a time and restored after each. 28 failed a test.
@@ -76,6 +77,40 @@
 - the two `new` lines;
 - the one test's capture 0;
 - the new test.
+
+### The automated reviewer's new P2 at :540
+
+**I reproduced it.** The later capture was cut by `lim` (124) inside a record, after `pool_guid` and before `eid`. In the first three rows the earlier capture is `[1O,2]`; in the last it is `[1,2]`.
+
+| events-2 | 4bdcf24 | with the fix |
+|---|---|---|
+| record 1 cut before its eid line (no anchor) | FAILED, "1 new", exit 1 | ERROR, exit 2 |
+| the same, with the eid line kept | ERROR, exit 2 | ERROR, exit 2 |
+| a whole new io 5, then io 6 cut before its eid (no anchor) | FAILED, "2 new", exit 1 | FAILED, "1 new", exit 1 |
+| anchor present, then a new io cut before its eid | FAILED, "1 new", exit 1 | FAILED, "1 new", exit 1 |
+
+**Why it is wrong.**
+- In the fallback branch, a record is new only because the earlier capture lacks its eid. A record without an eid cannot be shown new.
+- The likeliest reason for a missing anchor in a cut capture is that the cut came before the anchor. Then the records read are old ones, as in the reviewer's case.
+
+**Where it comes from.** It is not from this head. The fallback has counted every record that the earlier capture lacks since 6539825, and be20df6 gives the same FAILED.
+
+**When it happens.** It needs two things:
+- an io ereport of the original in events-1, which no real run has had;
+- a capture cut inside that record, which happens when `lim` stops `zpool events` on a pool that posts without end.
+
+It is a wrong FAILED, a false verdict against the product, so I would fix it.
+
+**The fix** is the reviewer's, in the fallback branch only:
+
+```python
+        new = [e for e in a if e.get('eid') is not None
+               and e.get('eid') not in b_eids and e.get('eid') not in left]
+```
+
+- With it, all 106 tests pass, and the table's last column is what I saw. `not_whole` already names "a record without an eid", so the line is ERROR.
+- A whole new io beside the cut record is still FAILED.
+- In the branch with an anchor, a record after the anchor is new by its place in the queue, eid or not. So FAILED for a cut new io of the original there is right, as D8 wants, and that branch should stay as it is.
 
 ### Finding 1 (minor): a return that hides a new record of the original in the branch with an anchor is not tested
 
@@ -151,7 +186,28 @@ I planted 30 faults one at a time and restored after each. 28 failed at least on
 
 ### CI at 4bdcf24
 
-CI_TABLE
+| Workflow | Job | Result | Ran (UTC) | Time |
+|---|---|---|---|---|
+| ci | changes | success | 11:34:26 to 11:34:34 | 8 s |
+| ci | shellcheck | success | 11:34:19 to 11:35:02 | 43 s |
+| ci | chart-lint | success | 11:35:04 to 11:35:10 | 6 s |
+| ci | lint (runs `test_reguid_check.py`, passed at 11:42:37) | success | 11:35:12 to 11:44:04 | 8 m 52 s |
+| ci | s3-backends | success | 11:36:12 to 11:42:18 | 6 m 6 s |
+| ci | test | success | 11:34:52 to 11:47:33 | 12 m 41 s |
+| ci | unit-arm64 | success | 11:36:48 to 11:53:13 | 16 m 25 s |
+| coverage | changes | success | 11:32:40 to 11:32:44 | 4 s |
+| coverage | coverage | success | 11:34:09 to 11:50:50 | 16 m 41 s |
+| coverage | Publish badges | skipped, as on every pull request | | |
+| e2e | changes | success | 11:34:35 to 11:34:42 | 7 s |
+| e2e | e2e-tier-a | success | 11:37:03 to 11:40:48 | 3 m 45 s |
+| skyzfs-reguid-rig (push) | [reguid, ubuntu-26.04](https://github.com/skyzfs/skyzfs/actions/runs/47325830945) | success | 11:31:32 to 11:34:10 | 2 m 38 s |
+| skyzfs-reguid-rig (push) | the check (no kernel) | success | 11:34:12 to 11:34:24 | 12 s |
+| skyzfs-ci (push) | gate, lint, test, unit-arm64 | cancelled by hand | to 11:31:11 | |
+| skyzfs-kernel-probe | two images | cancelled by hand; "kernel against flag" passed | to 11:31:08 | |
+| skyzfs-replay-rig | every job | cancelled by hand | to 11:31:09 | |
+| skyzfs-daemon-rig | every job | cancelled by hand | to 11:31:10 | |
+
+The unit-arm64 job took twice as long as at be20df6 (8 m 13 s there). It passed, and the times are those of the runners.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
