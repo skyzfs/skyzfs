@@ -65,7 +65,7 @@ None.
 - **The skip cannot hide a real failure of `dremote`.**
   - The skip is decided before either run, from `S3_ENDPOINT` and `getent` alone. Nothing the daemon does reaches that decision.
   - A `dremote.skipped` left from an earlier run is removed first. The test for it catches its plant.
-  - In CI the endpoint is fixed, so the pair always runs. The a2bea50 run shows it asked of `http://localhost:9000` on both images.
+  - In CI the endpoint is fixed, so the pair always runs. The run at 5a8295c shows the refusal naming `http://localhost:9000` as the place asked on both images, and `dremotectl` ending 0.
 - **The skip is not quiet.**
   - Both lines are ERROR.
   - `Report.code` (`cache_check.py:187`) is 1 if any line FAILED, else 2 if any is ERROR. So a skip alone ends the course with exit 2: a red job, summarised as the rig's own error.
@@ -109,7 +109,7 @@ None.
 | S1 | fixed | as above. The judge also holds the place named in the refusal to `remote` (P8 caught) and requires no `--manifest-out` (P7 caught). |
 | S2 | fixed | `here_wunit` ERROR, and the later lines are judged (P18 caught). |
 | S3 | fixed | the records are kept and compared as bytes. R6 (record before the run taken after it), R7 (a stale record kept) and R13 (`WUNIT_UP` not set) are caught. |
-| S4 | fixed | `found_record`. R8 (no third run) and P15 (not judged) are caught. It read ok on both images at a2bea50. |
+| S4 | fixed | `found_record`. R8 (no third run) and P15 (not judged) are caught. It read ok on both images at a2bea50 and at 5a8295c. |
 | S5 | fixed | R14 (node B's failure ends the course under `set -e`) and R15 (no verdict before the rig's error) are caught. |
 | S6 | half, as agreed | `clone-record.sh:43-46` now say FAILED. The workflow's words wait for its next change. |
 | S7 | fixed | help is asked once, and its status is judged first. R9 (status ignored) and R10 (help asked twice) are caught. |
@@ -128,15 +128,45 @@ Astra's three findings on a2bea50 (records as bytes, a configured endpoint, the 
   - `test_cache_check`: 70 tests, OK.
   - `test_clone_record.sh`: 81 checks, all ok.
   - `test_cut_record.sh` and `test_cache_record.sh`: passed.
-  - shellcheck 0.11.0: clean, as above. Local 0.9.0 still reports its old SC2317 false positives across the tree, and none of them is new here.
+  - shellcheck 0.11.0: clean, as above. The local 0.9.0 reports SC2317 false positives across the whole tree, so I took CI's version as the arbiter.
 
 ### What I could not verify
 
 - The old daemon against the new course. I read it from the source only (above).
 - The `getent` branch against a real endpoint that is not loopback.
-- The pair's words on the kernel at 5a8295c, beyond what the cache rig run below shows. At a2bea50 ([run 47298938444](https://github.com/skyzfs/skyzfs/actions/runs/47298938444)), `here_dremote`, `ctl_dremote` (then without `--manifest-out`) and `found_record` read ok on both 26.04 images, with "worst exit 0".
+- Whether `ci`'s `lint`, `test`, `unit-arm64` and `s3-backends`, and `coverage`, end green at 5a8295c. They had not finished when I read them (below).
 
-CI_SECTION
+### CI at 5a8295c (read at 09:43 UTC)
+
+**The cache rig** ([run 47305217138](https://github.com/skyzfs/skyzfs/actions/runs/47305217138)), the only rig that runs the clone courses, succeeded.
+- `cache volume, ubuntu-26.04`: success, 09:37 to 09:42 ([job](https://github.com/skyzfs/skyzfs/actions/runs/47305217138/job/144949888144)).
+- `cache volume, ubuntu-26.04-arm`: success, 09:32 to 09:36 ([job](https://github.com/skyzfs/skyzfs/actions/runs/47305217138/job/144949888154)).
+- The job without a kernel succeeded at 09:34.
+- On both images, every line of every course is ok, CAUGHT or INFO, and the recording ends "worst exit 0".
+- These lines read ok on both images:
+  - `here_dremote`: "the directory, its record and its file remote as they were, no --manifest-out, the bucket as it was";
+  - `ctl_dremote`: "--manifest-out the published manifest";
+  - `found_record`, `kept_record`, and the five `here_*`;
+  - `here_wunit`, with 131072.
+
+**`ci`** ([run 47305217206](https://github.com/skyzfs/skyzfs/actions/runs/47305217206)):
+- `shellcheck`: success at 09:27, so B1 is fixed in CI.
+- `changes`: success. `chart-lint`: success at 09:34.
+- `lint`, which runs the shell tests, started at 09:42 and was still running. So was `unit-arm64`, started at 09:43.
+- `test` and `s3-backends` were queued.
+
+**Other runs:**
+- `e2e` ([run 47305217256](https://github.com/skyzfs/skyzfs/actions/runs/47305217256)): success at 09:36.
+- `coverage` ([run 47305217276](https://github.com/skyzfs/skyzfs/actions/runs/47305217276)): running since 09:28.
+
+**Cancelled by the author** at 09:18 to 09:20: the pull request's replay, daemon, kernel probe, cut, cut-daemon, node B, publish, restore and agent rigs, and the push runs of the cache rig and `skyzfs-ci`. This is fair, as at 09a4b96: none of them runs the clone courses. This pull request's only change to `cut-record.sh` is still the guarded cleanup line the first look checked, since a2bea50 and 5a8295c do not touch the file.
+
+**At a2bea50** everything that ran succeeded:
+- [cache rig](https://github.com/skyzfs/skyzfs/actions/runs/47298938444), with both images;
+- [ci](https://github.com/skyzfs/skyzfs/actions/runs/47298938245), shellcheck included;
+- coverage and e2e.
+
+**So:** it can merge once `ci` and `coverage` end green at 5a8295c, and Astra's two open threads are answered. Nothing in this review blocks it.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
