@@ -8,6 +8,8 @@
 - **D4: two summary labels are wrong** (low).
 - **Otherwise the package does what it says.** #220's D2 and D3 and #222's S5 and N6 are fixed and tested. Every new behaviour I planted against fails a test, except the two in S1 and S2.
 
+**Head moved after this review.** The head is now e06d6f5, one commit after 16c5cb2: it changes the one line of `test_clone_record.sh` that D2 names, to `\( \$[A-Z_]*\)*` before the closing quote. I ran that pattern on `cut-record.sh` at the new head and it matches once, so D2 looks fixed. I have not seen CI at e06d6f5: its jobs had only just started. D3, D4 and the suggestions are untouched by it.
+
 - **The head moved twice while I reviewed.** I read `git diff origin/zfs-topology...389e83b` before the description. Then three commits came:
   - **67e42fb** (08:05 UTC) is an agent rig fix (A-old), which the description does not mention (N4);
   - **761c55f** (08:05 UTC) replaces the busy course's open zvol with a zinject fault handler;
