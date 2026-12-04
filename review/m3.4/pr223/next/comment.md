@@ -13,13 +13,13 @@ Two new findings from the automated review at this head are valid. I confirmed e
 - **Finding 1 (transaction group 0)** is a real divergence from what OpenZFS reads. I found no ZFS write that reaches it. It is one line and one test to close. Because it amends the lead's rule, it should be fixed here or ruled on by the lead before the merge.
 - **Finding 2 (the device number)** is minor.
 
-**Not ready to merge yet.** CI at the head is far from done. At 09:26 UTC, 24 check runs had completed (green or skipped as expected), 9 were running and 22 were queued. Among the unfinished ones:
+**Not ready to merge yet.** CI at the head is far from done. At 09:28 UTC, of 55 check runs, 27 had completed (green, or skipped as expected), 11 were running and 17 were queued. Among the unfinished ones:
 
 - `ci.yml`'s `test` and `unit-arm64`;
 - the daemon rig;
 - the agent rig, including the rerun of `rt`.
 
-The dispatched reguid rig's `ubuntu-24.04` and `ubuntu-26.04-arm` jobs and the trials workflow at this head have not finished either. See "CI" at the end.
+The trials workflow at this head is green on both images. The dispatched reguid rig's `ubuntu-24.04` and `ubuntu-26.04-arm` jobs have not finished. See "CI" at the end.
 
 ### What changed since my first look (ff46580..b231bc7)
 
@@ -184,31 +184,36 @@ These did not fail it, and none matters:
 - **4096-byte logical blocks** (S5), on any runner.
 - **Whether ZFS can ever leave the even pair at txg 0 under an odd pair of the same identity** (defect 1). That rests on reading `vdev_label_init`'s callers, not on a recording.
 
-### CI at the head (b231bc7, read at 09:26 UTC)
+### CI at the head (b231bc7, read at 09:28 UTC)
 
-The pull request's own runs:
+The pull request's own runs, 55 check runs in all:
 
-- **Completed green:**
+- **Completed green (27, three of them skipped as expected):**
   - `skyzfs-ci`'s gate (its lint, test and `unit-arm64` skipped as expected with a pull request open);
   - `e2e-tier-a`;
-  - the k3s UDS smoke;
+  - `ci.yml`'s `shellcheck`;
+  - the k3s UDS and install smokes;
   - the control rig on `ubuntu-24.04` and `ubuntu-26.04-arm`, with its table and judge;
   - the agent rig's `fz`;
-  - the no-kernel logic jobs of node B, the stand-in and the cache rig;
+  - node B's record and check on `ubuntu-26.04-arm`;
+  - the no-kernel logic jobs of node B, the stand-in, the cache rig, the cut-daemon rig, the agent rig and the daemon rig;
   - the `changes` and `which …` jobs.
-- **Running:**
+- **Running (11):**
   - `coverage`;
   - `ci.yml`'s `unit-arm64`;
   - the daemon rig (`ubuntu-24.04`, `ubuntu-26.04` and `ubuntu-26.04-arm`, daemon);
   - the agent rig's `rt` (the rerun the push brings);
-  - restore on node B (`ubuntu-26.04`);
-  - the k3s install smoke.
-- **Queued:**
-  - `ci.yml`'s `test`, `lint`, `shellcheck`, `chart-lint` and `s3-backends`;
+  - the control rig on `ubuntu-26.04`;
+  - node B's record and check, and restore, on `ubuntu-26.04`;
+  - the cut-daemon record on `ubuntu-26.04-arm`;
+  - the publish rig's no-kernel logic.
+- **Queued (17):**
+  - `ci.yml`'s `test`, `lint`, `chart-lint` and `s3-backends`;
   - the agent rig's a1, a2, b, bd, d, f, k and r;
-  - the cut-daemon, publish, cache and node B record jobs;
+  - the cut-daemon record on `ubuntu-26.04` and `ubuntu-26.04-upload`;
+  - the publish rig on `ubuntu-26.04`;
   - restore on `ubuntu-26.04-arm`;
-  - the control rig on `ubuntu-26.04`.
+  - the cache rig's `which jobs`.
 - **Nothing has failed so far.**
 
 **The reguid workflows.** The trials workflow and the reguid rig were not on this pull request's base when b231bc7 was pushed: #224 merged about a minute later. So neither ran on the pull request itself. Both were dispatched on `zfs-topology` with `tool_ref=b231bc7`:
@@ -216,8 +221,8 @@ The pull request's own runs:
 - **The rig** ([run 47305238820](https://github.com/skyzfs/skyzfs/actions/runs/47305238820)):
   - `ubuntu-26.04` is green. Every line holds, the trials pass (all ten cases, O among them), and the resolver refused the original's three devices.
   - `ubuntu-24.04-arm` is green.
-  - `ubuntu-24.04` and `ubuntu-26.04-arm` are queued.
-- **The trials workflow** ([run 47305234240](https://github.com/skyzfs/skyzfs/actions/runs/47305234240)) is running on `ubuntu-26.04` and `ubuntu-26.04-arm`.
+  - `ubuntu-24.04` is running and `ubuntu-26.04-arm` is queued.
+- **The trials workflow** ([run 47305234240](https://github.com/skyzfs/skyzfs/actions/runs/47305234240)) is green on `ubuntu-26.04` and `ubuntu-26.04-arm`.
 
 **Base.** The pull request's base is 15300fd. `zfs-topology` is now at ebd46bd (#224, testing files only), and the pull request still merges (`mergeable_state` unstable).
 
@@ -226,7 +231,7 @@ The pull request's own runs:
 - From me, nothing that blocks.
 - Defect 1 should be fixed here or ruled on by the lead.
 - The running and queued jobs should finish green, `rt` among them.
-- The dispatched rig's two remaining images and the trials run at this head should finish green.
+- The dispatched rig's two remaining images at this head should finish green.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
