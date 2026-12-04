@@ -1,0 +1,130 @@
+name: skyzfs-reguid-rig
+
+# M3.4's kernel proof (design M3 notes, N4): skyzfs-reguid, the clone's
+# offline session over libzpool (contrib/skyzfs-reguid), opens a
+# point-in-time copy of a pool's data device while the original pool is
+# imported and writing to its log, and no device of the original is
+# opened or written.
+#
+# Step 1 builds the tool from `tool_ref` (build.sh, OpenZFS 2.4.1 at a
+# pinned digest) and runs its userland trials (trials.sh, seven cases,
+# three of them negative controls); no kernel module. Step 2
+# (tests/kernel/reguid-rig.sh) does it on the kernel: the tool alone in
+# a mount namespace under strace and an ftrace block probe, the kernel's
+# import of the clone beside the original, a scrub, the original's log
+# still taking writes, and a negative control with the build that has
+# no resolver. tests/kernel/reguid_check.py judges and says what each
+# line rests on. Exit 1 is a verdict (on the tool, or a control that
+# differs from EXPECTED), exit 2 the rig's own error. A build that
+# fails ends the job with the build's logs in its summary.
+#
+# Dispatch; a push of the rig's files to a testing branch runs
+# ubuntu-26.04 alone.
+on:
+  workflow_dispatch:
+    inputs:
+      tool_ref:
+        description: "the commit or branch whose contrib/skyzfs-reguid is built"
+        default: 30ff6353c99346ea18b8a8ba9e02d9c46c855594
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04","ubuntu-24.04","ubuntu-26.04-arm","ubuntu-24.04-arm"]'
+  push:
+    branches: ['skyzfs-testing*']
+    paths:
+      - tests/kernel/reguid*
+      - tests/kernel/test_reguid*
+      - .github/workflows/skyzfs-reguid-rig.yml
+
+concurrency:
+  group: reguid-rig-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: the check (no kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 tests/kernel/test_reguid_check.py -v
+
+  rig:
+    name: reguid, ${{ matrix.image }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+    env:
+      TOOL_REF: ${{ inputs.tool_ref || '30ff6353c99346ea18b8a8ba9e02d9c46c855594' }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: The tool's sources
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TOOL_REF }}
+          path: tool-src
+          sparse-checkout: contrib/skyzfs-reguid
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Install ZFS and the build's packages
+        run: |
+          . tests/lib/net-try.sh
+          mkdir -p reguid-out
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup strace util-linux build-essential libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev curl file' > reguid-out/setup-apt.log 2>&1; then
+            tail -n 40 reguid-out/setup-apt.log
+            { echo "## Reguid rig: the rig's own error, not a verdict"; echo
+              echo "Installing packages failed in $NET_TRIES tries: $(net_why reguid-out/setup-apt.log)"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe zfs
+          uname -r; sudo zfs version; uname -m
+          echo "tool_ref $TOOL_REF at $(git -C tool-src rev-parse HEAD)" | tee reguid-out/tool-ref.txt
+      - name: Build the tool
+        id: build
+        run: |
+          b="$RUNNER_TEMP/reguid-build"
+          start=$(date +%s)
+          if ! bash tool-src/contrib/skyzfs-reguid/build.sh "$b" > reguid-out/build.txt 2>&1; then
+            { echo "## skyzfs-reguid on ${{ matrix.image }}: the build failed"; echo
+              echo "tool_ref \`$TOOL_REF\`. The tail of each log:"; echo
+              for f in reguid-out/build.txt "$b/configure.log" "$b/make.log" "$b/link.log"; do
+                [ -s "$f" ] || continue
+                echo "$(basename "$f"):"; echo '```'; tail -n 30 "$f"; echo '```'
+              done; } >> "$GITHUB_STEP_SUMMARY"
+            cp "$b"/*.log reguid-out/ 2>/dev/null || true
+            exit 1
+          fi
+          echo "built in $(( $(date +%s) - start )) s on $(nproc) CPUs" | tee reguid-out/build-time.txt
+          file "$b/skyzfs-reguid" "$b/skyzfs-reguid-unguarded" | tee -a reguid-out/build-time.txt
+      - name: Step 1, the userland trials
+        run: |
+          b="$RUNNER_TEMP/reguid-build"
+          rc=0
+          sudo bash tool-src/contrib/skyzfs-reguid/trials.sh "$b/skyzfs-reguid" "$b/zdb" "$RUNNER_TEMP/trials" > reguid-out/trials.txt 2>&1 || rc=$?
+          echo "$rc" > reguid-out/trials.rc
+          cat reguid-out/trials.txt
+      - name: Step 2, the kernel
+        run: |
+          rc=0
+          sudo bash tests/kernel/reguid-rig.sh "$PWD/reguid-out" "$RUNNER_TEMP/reguid-build" /mnt/skz-reguid || rc=$?
+          echo "reguid-rig.sh ended $rc"
+      - name: Judge
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          sudo chmod -R a+rX reguid-out 2>/dev/null || true
+          rc=0
+          python3 -I tests/kernel/reguid_check.py reguid-out "${{ matrix.image }}" > reguid-out/summary.md || rc=$?
+          cat reguid-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: reguid-rig-${{ matrix.image }}
+          path: reguid-out/
+          retention-days: 30
