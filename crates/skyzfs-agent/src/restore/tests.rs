@@ -1128,3 +1128,35 @@ fn mount_points_that_differ_only_in_repeated_or_trailing_slashes_are_one_place()
     assert!(!same_place("legacy", "none"));
     assert!(!same_place("srv/a", "/srv/a"));
 }
+
+#[test]
+fn mount_points_are_ordered_by_their_tidied_path() {
+    // The review of #230 at 87eacee, D1: a parent spelt with repeated
+    // slashes, or a child of `/x/` that ZFS reads as `/x//.c`, is
+    // mounted before what lies beneath it.
+    let order = |items: Vec<MountItem>| -> Vec<String> {
+        mount_order(items).into_iter().map(|m| m.dataset).collect()
+    };
+    assert_eq!(
+        order(vec![
+            item("new/c", "on", "/x/y/z/w"),
+            item("new/p", "on", "/x////y")
+        ]),
+        ["new/p", "new/c"]
+    );
+    assert_eq!(
+        order(vec![
+            item("new/p", "on", "/x/"),
+            item("new/d", "on", "/x/.c/d"),
+            item("new/p/.c", "on", "/x//.c"),
+        ]),
+        ["new/p", "new/p/.c", "new/d"]
+    );
+    use std::cmp::Ordering;
+    assert_eq!(place_order("/x////y", "/x/y/z"), Ordering::Less);
+    assert_eq!(place_order("/x//.c", "/x/.c/d"), Ordering::Less);
+    assert_eq!(place_order("/a/", "/a"), Ordering::Equal);
+    assert_eq!(place_order("/b", "/a"), Ordering::Greater);
+    assert_eq!(tidy_place("/x////y/"), "/x/y");
+    assert_eq!(tidy_place("none"), "none");
+}

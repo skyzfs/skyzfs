@@ -1087,10 +1087,7 @@ impl<'a, O: Ops> Run<'a, O> {
                 .filter_map(|(n, p)| p.as_ref().map(|p| (n, p)))
                 .filter(|(n, _)| cur.contains_key(n.as_str()))
                 .collect();
-            todo.sort_by(|a, b| {
-                let d = |p: &str| p.trim_end_matches('/').matches('/').count();
-                d(a.1).cmp(&d(b.1)).then(a.0.cmp(b.0))
-            });
+            todo.sort_by(|a, b| plan::place_order(a.1, b.1).then(a.0.cmp(b.0)));
             let mut n = 0usize;
             for (name, place) in todo {
                 let f = cur[name.as_str()];

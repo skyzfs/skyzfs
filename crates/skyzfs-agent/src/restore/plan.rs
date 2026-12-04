@@ -748,21 +748,38 @@ pub fn mounted_by(canmount: &str) -> bool {
 /// slashes and a trailing one dropped. A value that is not a path
 /// (`none`, `legacy`, `-`) is compared as it is.
 pub fn same_place(a: &str, b: &str) -> bool {
-    fn tidy(p: &str) -> String {
-        if !p.starts_with('/') {
-            return p.to_string();
-        }
-        let mut out = String::new();
-        for part in p.split('/').filter(|x| !x.is_empty()) {
-            out.push('/');
-            out.push_str(part);
-        }
-        if out.is_empty() {
-            out.push('/');
-        }
-        out
+    tidy_place(a) == tidy_place(b)
+}
+
+/// A mount point with repeated slashes and a trailing one dropped; a
+/// value that is not a path as it is ([`same_place`]).
+pub fn tidy_place(p: &str) -> String {
+    if !p.starts_with('/') {
+        return p.to_string();
     }
-    tidy(a) == tidy(b)
+    let mut out = String::new();
+    for part in p.split('/').filter(|x| !x.is_empty()) {
+        out.push('/');
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// The order in which mount points are mounted, the restore's and the
+/// browse's: by the number of components of the tidied path
+/// ([`tidy_place`]), then by the tidied path, so that a parent's place
+/// comes before every place beneath it however its value was spelt
+/// (`/x////y` before `/x/y/z`, `/x//.c` before `/x/.c/d`; the review of
+/// #230 at 87eacee, D1).
+pub fn place_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let key = |p: &str| {
+        let t = tidy_place(p);
+        (t.split('/').filter(|x| !x.is_empty()).count(), t)
+    };
+    key(a).cmp(&key(b))
 }
 
 /// A mount point as `zfs get` gives it under the altroot, as stored.
@@ -810,18 +827,15 @@ impl MountItem {
 /// its children's and none mounts over another's.
 pub fn mount_order(mut items: Vec<MountItem>) -> Vec<MountItem> {
     items.sort_by(|a, b| {
-        let key = |m: &MountItem| {
-            let mounts = m.mounts();
-            let d = if mounts {
-                depth(m.mountpoint.trim_end_matches('/'))
-            } else {
-                0
-            };
-            (mounts, d)
-        };
-        key(a)
-            .cmp(&key(b))
-            .then_with(|| a.mountpoint.cmp(&b.mountpoint))
+        a.mounts()
+            .cmp(&b.mounts())
+            .then_with(|| {
+                if a.mounts() {
+                    place_order(&a.mountpoint, &b.mountpoint)
+                } else {
+                    a.mountpoint.cmp(&b.mountpoint)
+                }
+            })
             .then_with(|| a.dataset.cmp(&b.dataset))
     });
     items

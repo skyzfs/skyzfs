@@ -1395,7 +1395,9 @@ fn a_received_count_limit_is_refused_before_the_log_where_the_feature_is_disable
         d.inherited.insert("snapshot_limit".into());
     }
     // The manifest's 7 is set, which the model allows on a pool with the
-    // feature disabled; ZFS would enable it.
+    // feature disabled; ZFS refuses it there (ENOTSUP), and a local count
+    // limit at t means the feature was enabled then: the case is the
+    // model's, to show that a manifest value is no refusal.
     run::restore(&mut f, &options()).expect("restored");
     assert!(
         !f.calls
@@ -1424,4 +1426,21 @@ fn a_received_limit_hidden_by_a_local_none_set_after_t_is_returned() {
     );
     assert_eq!(f.value("new/c", "quota"), "5G");
     assert_eq!(fact(&f, "limits_returned"), ["1"]);
+}
+
+#[test]
+fn a_browse_mounts_a_parent_spelt_with_repeated_slashes_before_its_children() {
+    // The review of #230 at 87eacee, D1: the browse's order is the
+    // tidied path's, as the restore's is.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/a", "mountpoint", "/x////y");
+    set_manifest_local(&mut f, "tank/c", "mountpoint", "/x/y/z/w");
+    run::browse(&mut f, &options()).expect("browsed");
+    let got: Vec<String> = browsed(&f).into_iter().map(|(s, _)| s).collect();
+    let at = |s: &str| {
+        got.iter()
+            .position(|x| x == s)
+            .unwrap_or_else(|| panic!("{s}: {got:?}"))
+    };
+    assert!(at("new/a@t") < at("new/c@t"), "{got:?}");
 }

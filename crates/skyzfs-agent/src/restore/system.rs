@@ -1478,6 +1478,7 @@ mod tests {
             "zfs destroy -r new/kid",
             "zfs rollback -r new/a@t",
             "zfs inherit -S compression new/a",
+            "zfs inherit -S canmount new/a",
             "zpool wait -t free new",
         ];
         for words in given {
@@ -1504,6 +1505,9 @@ mod tests {
         system.destroy("new/kid").expect("destroy");
         system.rollback("new/a@t").expect("rollback");
         system.inherit("new/a", "compression").expect("inherit");
+        // The mount step returns canmount with -S: a kernel refuses a
+        // plain inherit of it.
+        system.inherit("new/a", "canmount").expect("inherit");
         assert!(system.wait_free("new").expect("wait"));
         system
             .host
@@ -1519,7 +1523,7 @@ mod tests {
         ran.push("zpool status -P -L");
         assert_eq!(system.host.words(), ran);
         assert_eq!(
-            system.host.ran[9].limit, FREE_SLICE,
+            system.host.ran[10].limit, FREE_SLICE,
             "a slice of the wait for the frees"
         );
     }
