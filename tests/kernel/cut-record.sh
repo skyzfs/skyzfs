@@ -345,6 +345,9 @@ export_pool() {
             # review of #226, D3).
             if grep -qxF "cannot export '$POOL': pool is busy" "$err"; then
                 rc="$rc, still busy after $((n + 1)) refusals"
+                # The last refusal has its row too, with no wait after it
+                # (Codex on f4ed019: the summary counted one too few).
+                export_held "$((n + 1))" -
             else
                 case $n in
                 0) ;;
@@ -361,9 +364,11 @@ export_pool() {
 }
 # TRY WAIT: what can hold the pool at a refused export -> one line of
 # RDIR/export-busy.tsv and the log: the pool's mounts (its snapshots'
-# included), the processes with a file open in each (`fuser -vm`), and
-# the ZFS commands running, the only processes that can hold it from
-# user space once it is unmounted.
+# included), the processes with a file open in each (`fuser -vm`), the
+# ZFS commands running, the only processes that can hold it from user
+# space once it is unmounted, and when the refused try began
+# (EXPORT_TRY_AT; Codex on f4ed019). WAIT is - for the last refusal,
+# after which no try is made.
 # FILE (a copy of /proc/mounts): the mount points of POOL's datasets and
 # snapshots, one line each; another pool whose name begins with POOL's
 # is not one of them.
@@ -406,9 +411,9 @@ export_held() {
     out=$(lim 30 ps -eo pid=,etimes=,comm=,args=) || rc=$?
     procs=$(printf '%s\n' "$out" | awk '$3 ~ /^(zpool|zfs|zdb|zed)$/' | tr -s ' \n' ' ' | cut -c1-500)
     [ "$rc" != 124 ] || procs="${procs}limit"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$SESSION" "$1" "$2" "${mounts:-none}" "${users:-none}" "${procs:-none}" \
-        >> "$RDIR/export-busy.tsv"
-    log "$NAME: export of $POOL busy (try $1), again in $2 s; mounts: ${mounts:-none}; open in them: ${users:-none}; ZFS commands: ${procs:-none}"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$SESSION" "$1" "$2" "${mounts:-none}" "${users:-none}" "${procs:-none}" \
+        "${EXPORT_TRY_AT:--}" >> "$RDIR/export-busy.tsv"
+    log "$NAME: export of $POOL busy (try $1), $([ "$2" = - ] && echo 'no try after it' || echo "again in $2 s"); mounts: ${mounts:-none}; open in them: ${users:-none}; ZFS commands: ${procs:-none}"
 }
 # The mark session-K-ready when the create or import has returned: the
 # check asks whether a writable import synced a group, with its flush,
@@ -2389,22 +2394,32 @@ busy_failed() {
 # not run, so busy_after_release is NA, with how long the export took),
 # an export before the clear's first mark (ZFS exported with the
 # handler in place, or the marks are off), or one between the clear's
-# two marks (neither).
+# two marks (neither). busy_refused counts only the refused tries that
+# began while the handler was in place, after busy-held and before
+# busy-releasing (each row's last field; Codex on f4ed019): refusals
+# with none among them do not show the handler holding the pool.
 busy_check() {
-    local d=$2 refused=0 rc=0 first held releasing released exported
+    local d=$2 refused=0 inside=0 rc=0 first held releasing released exported
     [ ! -s "$d/export-busy.tsv" ] || refused=$(grep -c . "$d/export-busy.tsv")
     held=$(cat "$d/busy-held" 2>/dev/null || echo none)
     releasing=$(cat "$d/busy-releasing" 2>/dev/null || echo none)
     released=$(cat "$d/busy-released" 2>/dev/null || echo none)
     exported=$(cat "$d/busy-exported" 2>/dev/null || echo none)
+    [ "$refused" = 0 ] || inside=$(awk -F '\t' -v h="$held" -v r="$releasing" '
+        BEGIN { num = "^[0-9]+(\\.[0-9]+)?$" }
+        h ~ num && r ~ num && $NF ~ num && $NF + 0 >= h + 0 && $NF + 0 < r + 0 { k++ }
+        END { print k + 0 }' "$d/export-busy.tsv")
     : > "$d/results.tsv"
-    if [ "$refused" = 1 ]; then
-        printf 'busy_refused\tPASS\t1 refused try while the fault handler was in place\n' >> "$d/results.tsv"
-    elif [ "$refused" -ge 2 ]; then
-        printf 'busy_refused\tPASS\t%s refused tries while the fault handler was in place\n' "$refused" >> "$d/results.tsv"
-    else
+    if [ "$refused" = 0 ]; then
         printf 'busy_refused\tERROR\tno export was refused: the handler did not hold the pool, the rig'"'"'s error\n' >> "$d/results.tsv"
         rc=2
+    elif [ "$inside" = 0 ]; then
+        printf 'busy_refused\tERROR\t%s refused, none begun while the fault handler was in place (held %s, releasing %s): the refusals are not shown to be the handler'"'"'s, the rig'"'"'s error\n' \
+            "$refused" "$held" "$releasing" >> "$d/results.tsv"
+        rc=2
+    else
+        printf 'busy_refused\tPASS\t%s of %s refused %s begun while the fault handler was in place\n' \
+            "$inside" "$refused" "$([ "$refused" = 1 ] && echo try || echo tries)" >> "$d/results.tsv"
     fi
     if [ "$held" = none ] || [ "$releasing" = none ] || [ "$released" = none ] || [ "$exported" = none ]; then
         printf 'busy_after_release\tERROR\tno time (held %s, releasing %s, released %s, exported %s)\n' \

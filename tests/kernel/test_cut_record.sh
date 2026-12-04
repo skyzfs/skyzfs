@@ -835,7 +835,7 @@ E="lim 120 env LC_ALL=C zpool export p;"
 is "export_pool: exported at once" "$(exports)" "end;${E}done"
 is "export_pool: busy once, then exported" "$(exports "$B")" "end;${E}held 1 1;sleep 1;${E}done"
 is "export_pool: busy at every try" "$(exports "$B" "$B" "$B" "$B" "$B")" \
-    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}rig_error zpool export p failed (status 1, still busy after 5 refusals)"
+    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}held 5 -;rig_error zpool export p failed (status 1, still busy after 5 refusals)"
 is "export_pool: any other failure is the rig's at once" "$(exports "1:cannot export 'p': no such pool")" \
     "end;${E}rig_error zpool export p failed (status 1)"
 is "export_pool: a time limit is the rig's at once" "$(exports "124:")" \
@@ -869,14 +869,20 @@ held=$(
     log() { echo "log $*"; }
     lim() { shift; "$@"; }
     eval "$heldfn"; eval "$mountsfn"
-    export_held 2 4 | sed 's/; ZFS commands: .*//'
-    cut -f1-5 "$RDIR/export-busy.tsv"
+    EXPORT_TRY_AT=1700.25 export_held 2 4 | sed 's/; ZFS commands: .*//'
+    EXPORT_TRY_AT='' export_held 5 - | sed 's/; ZFS commands: .*//'
+    cut -f1-5,7 "$RDIR/export-busy.tsv"
     awk -F '\t' '{ print NF }' "$RDIR/export-busy.tsv"
 )
+# The try's start is the last field (Codex on f4ed019), - where unknown;
+# the last refusal has no wait after it.
 is "export_held: the line and the log" "$held" \
     "log rec: export of skz-no-such-pool-$$ busy (try 2), again in 4 s; mounts: none; open in them: none
-3	2	4	none	none
-6"
+log rec: export of skz-no-such-pool-$$ busy (try 5), no try after it; mounts: none; open in them: none
+3	2	4	none	none	1700.25
+3	5	-	none	none	-
+7
+7"
 
 # export_held with the real lim.sh and stand-in programs on PATH, since
 # fuser runs in a shell of its own (the review of #220, D3): mountpoint
@@ -968,11 +974,17 @@ bcheck=$(sed -n '/^busy_check() {$/,/^}$/p' "$SCRIPT")
 bfail=$(sed -n '/^busy_failed() {$/,/^}$/p' "$SCRIPT")
 is "busy_check and busy_failed are in the script" "$([ -n "$bcheck" ] && [ -n "$bfail" ] && echo yes)" yes
 # DIR REFUSED HELD RELEASED EXPORTED [RELEASING]: busy_check's status
-# and lines (RELEASING is RELEASED less 0.1 unless given).
+# and lines (RELEASING is RELEASED less 0.1 unless given). The rows'
+# tries began at BUSY_AT (one time per row), else at 100.5, 101.0, ...
 busy_case() {
-    local d=$T/busy/$1 k
+    local d=$T/busy/$1 k t
     rm -rf "$d"; mkdir -p "$d"
-    for k in $(seq 1 "$2"); do printf '%s\t1\tmounts\tprocs\n' "$k" >> "$d/export-busy.tsv"; done
+    # shellcheck disable=SC2206  # the times are words
+    local at=(${BUSY_AT:-})
+    for k in $(seq 1 "$2"); do
+        t=${at[$((k - 1))]:-$(awk -v k="$k" 'BEGIN { printf "%.1f", 100 + k / 2 }')}
+        printf '1\t%s\t1\tmounts\tusers\tprocs\t%s\n' "$k" "$t" >> "$d/export-busy.tsv"
+    done
     [ "$3" = - ] || echo "$3" > "$d/busy-held"
     [ "$4" = - ] || echo "$4" > "$d/busy-released"
     [ "$5" = - ] || echo "$5" > "$d/busy-exported"
@@ -993,18 +1005,32 @@ is "busy_check: no refusal says how long the export took" "$(busy_case b 0 100.0
     "busy_after_release	NA	no refusal, so no retry: the export ended 6.5 s after the hold and 0.5 s after the release"
 is "busy_check: exported after refusals while still held is the rig's error" "$(busy_case c 1 100.0 106.0 103.0)" \
     "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+# Without the hold's marks no refusal is shown to be the handler's.
 is "busy_check: no time is the rig's error" \
     "$(busy_case d 2 100.0 - 107.0)|$(busy_case e 2 100.0 106.0 -)|$(busy_case e2 2 - 106.0 107.0)|$(busy_case e3 2 100.0 106.0 107.0 -)" \
-    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+    "2|busy_refused:ERROR busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:ERROR busy_after_release:ERROR busy_record:INFO |2|busy_refused:ERROR busy_after_release:ERROR busy_record:INFO "
 # S2: an export between the clear's two marks is neither.
 is "busy_check: exported while the handler was being cleared is the rig's error" \
     "$(busy_case g 2 100.0 106.0 105.5 105.0)" "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
 is "busy_check: the line says between the marks" "$(busy_case g 2 100.0 106.0 105.5 105.0 >/dev/null; sed -n 2p "$T/busy/g/results.tsv" | cut -f3 | cut -c1-57)" \
     "exported while the handler was being cleared, between its"
 is "busy_check: 1 refused try" "$(busy_case h 1 100.0 106.0 107.0 >/dev/null; sed -n 1p "$T/busy/h/results.tsv" | cut -f3)" \
-    "1 refused try while the fault handler was in place"
+    "1 of 1 refused try begun while the fault handler was in place"
 is "busy_check: the record's first line, tabs as spaces" "$(busy_case f 2 1 2 3 >/dev/null; sed -n 3p "$T/busy/f/results.tsv")" \
-    "busy_record	INFO	1 1 mounts procs"
+    "busy_record	INFO	1 1 1 mounts users procs 100.5"
+# Codex on f4ed019: refusals of tries that began after the clear's first
+# mark, or before the hold, or at no known time, do not show the handler
+# holding the pool. The clear began at 105.9 here.
+is "busy_check: refused only after the clear began is the rig's error" \
+    "$(BUSY_AT="108.0 108.0" busy_case i 2 100.0 106.0 108.5)" "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: a try begun at the clear's first mark, before the hold, or at no known time is not counted" \
+    "$(BUSY_AT="105.9 99.9 -" busy_case j 3 100.0 106.0 108.5)" "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: counts the tries begun while the handler was in place" \
+    "$(BUSY_AT="100.0 105.8 108.0" busy_case k 3 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/k/results.tsv")" \
+    "busy_refused	PASS	2 of 3 refused tries begun while the fault handler was in place"
+is "busy_check: the line says why no refusal counts" \
+    "$(BUSY_AT="108.0" busy_case l 1 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/l/results.tsv" | cut -f3)" \
+    "1 refused, none begun while the fault handler was in place (held 100.0, releasing 105.9): the refusals are not shown to be the handler's, the rig's error"
 # MESSAGE RELEASED [TRY_AT]: busy_failed's status and verdict; the clear
 # returned at 106.0, the last try began at TRY_AT (107.0 by default).
 busy_hook() {
