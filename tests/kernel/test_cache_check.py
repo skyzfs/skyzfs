@@ -427,10 +427,25 @@ class KillRows(unittest.TestCase):
                              'ERROR')
             self.assertEqual(verdicts(cc.judge_course(facts('swap:1', **{fact: seed})))[key], 'FAILED')
 
+    def test_a_row_not_of_version_3_is_failed_whatever_its_commit(self):
+        """#220's third look, D1: node B prints row_token none and
+        row_commit none for a row of version 1, `row none` and an
+        unreadable row; each is a verdict, not the rig's error."""
+        for key, fact, head in (('kill_row_v3', 'kill_row', H[2]), ('end_row_v3', 'end_row', H[4])):
+            for text in (f'head\t{head}\t9\nrow\tuploaded\t9\t39\nrow_commit\tnone\nrow_token\tnone\n',
+                         f'head\t{head}\t9\nrow\tnone\nrow_commit\tnone\nrow_token\tnone\n',
+                         f'head\t{head}\t9\nrow\tunreadable\t0a0b\nrow_commit\tnone\nrow_token\tnone\n'):
+                v = verdicts(cc.judge_course(facts('swap:1', **{fact: text})))
+                self.assertEqual(v[key], 'FAILED', (key, text))
+        self.assertEqual(cc.read_row_commit('row_commit\tnone\n'), 'missing')
+        self.assertEqual(cc.read_row_commit('row_commit\t' + 'g' * 64 + '\n'), 'missing')
+        self.assertEqual(cc.read_row_commit('row_commit\t' + H[3][:63] + '\n'), 'missing')
+
     def test_the_row_must_be_heads(self):
         """#220's review, P2: a token counts only on a row whose commit
-        is the head read with it. Both rows are read with no serve
-        running, so another commit is FAILED."""
+        is the head read with it. No commit can land between node B's
+        reads at the kill (serve 2 has ended) or at the end (serve 3 at
+        rest, two equal reads), so another commit is FAILED."""
         for key, fact, head in (('kill_row_v3', 'kill_row', H[2]), ('end_row_v3', 'end_row', H[4])):
             tok = '0a' * 16
             for text, want in (
@@ -773,6 +788,23 @@ class NoDescentMain(unittest.TestCase):
         self.write('nodesc-row.txt', f'head\t{H[5]}\t11\nrow_commit\t{H[5]}\nrow_token\tnone\n')
         rc, v = self.run_main()
         self.assertEqual((rc, v['nodesc_row_v3'][0]), (1, 'FAILED'))
+
+    def test_a_row_of_version_1_or_none(self):
+        """#220's third look, D1: row_commit none with row_token none is
+        FAILED at nodesc too."""
+        for text in (f'head\t{H[5]}\t11\nrow\tuploaded\t11\t40\nrow_commit\tnone\nrow_token\tnone\n',
+                     f'head\t{H[5]}\t11\nrow\tnone\nrow_commit\tnone\nrow_token\tnone\n'):
+            self.write('nodesc-row.txt', text)
+            rc, v = self.run_main()
+            self.assertEqual((rc, v['nodesc_row_v3'][0]), (1, 'FAILED'), text)
+
+    def test_the_rows_commit_is_read_from_its_own_line(self):
+        """#220's third look, S2: the file's row_commit, not its head,
+        is what nodesc_row_v3 holds against head."""
+        self.write('nodesc-row.txt', f'head\t{H[5]}\t11\nrow_commit\t{H[6]}\nrow_token\t{self.TOKEN}\n')
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['nodesc_row_v3'][0]), (2, 'ERROR'), v)
+        self.assertIn('no evidence', v['nodesc_row_v3'][1])
 
     def test_the_seeds_row_with_a_token(self):
         self.write('seed-row.txt', f'head\t{H[0]}\t3\nrow_token\t{self.TOKEN}\n')
