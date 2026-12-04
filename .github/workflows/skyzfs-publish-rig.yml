@@ -58,6 +58,8 @@ on:
       - tests/kernel/publish_*
       - tests/kernel/test_publish_*
       - tests/kernel/cut-record.sh
+      # cut-record.sh sources it for every course.
+      - tests/kernel/cache-record.sh
       - tests/kernel/nodeb_check.py
       - tests/kernel/cut_daemon_check.py
       - tests/lib/**

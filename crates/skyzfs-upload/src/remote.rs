@@ -19,7 +19,7 @@ use skyzfs_local::inplace::CommittedCut;
 use crate::publish::{
     decode_pin_row, manifest_key, pin_row_key, snap_ref, snap_row_key, Found, Snapshot,
 };
-use crate::row::{self, ROW_KEY};
+use crate::row::{self, Token, ROW_KEY};
 
 /// How many times [`Remote::retire`] reads `snap/<name>` and tries its
 /// transaction, each try after a transaction refused because the ref
@@ -99,6 +99,17 @@ impl From<StoreError> for RemoteError {
     }
 }
 
+/// A commit that landed: its hash, and the commit it was made onto, as
+/// the commit records it (S2 of #207's review: a `cache` volume's base
+/// advances to it only where that parent is the base).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Landed {
+    /// The commit's hash.
+    pub commit: CommitHash,
+    /// The commit's parent; `None` for a volume's first commit.
+    pub parent: Option<CommitHash>,
+}
+
 /// Head's row and head's commit, as read now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observed {
@@ -156,15 +167,18 @@ pub trait Remote {
 
     /// Commit what was written, with `cut`'s group in the commit, swapping
     /// head and the cut's row in one transaction to a row that names `cut`
-    /// and the commit's hash ([`row::encode`]); the commit's hash. The
-    /// row's swap expects `expected`: the row as the check read it, `None`
-    /// for no row. After an error the engine keeps its writes for the
-    /// commit made again, and the error does not say whether it landed.
+    /// and the commit's hash, and `token` where one is given (a `cache`
+    /// volume's pending record's, [`row::encode`]); the commit and the
+    /// parent it records. The row's swap expects `expected`: the row as
+    /// the check read it, `None` for no row. After an error the engine
+    /// keeps its writes for the commit made again, and the error does not
+    /// say whether it landed.
     async fn commit(
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> Result<CommitHash, RemoteError>;
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError>;
 
     /// `snap/<name>` and its row, `None` where there is no such ref.
     async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError>;
@@ -341,7 +355,8 @@ where
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> Result<CommitHash, RemoteError> {
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
         let engine = self.engine()?;
         engine.set_group(Some(cut.group));
         // The row names the commit it lands with: the engine knows the
@@ -350,10 +365,16 @@ where
             vec![RefOp::MetaCas {
                 key: ROW_KEY.into(),
                 expected,
-                value: row::encode(&cut, &commit),
+                value: row::encode_with(&cut, &commit, token.as_ref()),
             }]
         };
-        Ok(engine.commit_naming(CommitKind::Flush, ops).await?)
+        let commit = engine.commit_naming(CommitKind::Flush, ops).await?;
+        // The engine's head is the commit now: its parent is the head the
+        // swap went onto (S2 of #207's review).
+        Ok(Landed {
+            commit,
+            parent: engine.head_parent(),
+        })
     }
 
     async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {

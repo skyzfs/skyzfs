@@ -17,8 +17,9 @@ use skyzfs_local::inplace::{CommittedCut, InPlace};
 use skyzfs_local::sim::SimDisk;
 use skyzfs_upload::lease::Keeper;
 use skyzfs_upload::publish::{Found, Snapshot, EXPIRY_DEFAULT, EXPIRY_MAX};
-use skyzfs_upload::remote::{Observed, Remote, RemoteError, Retired};
+use skyzfs_upload::remote::{Landed, Observed, Remote, RemoteError, Retired};
 use skyzfs_upload::uploader::{Control, State, Uploader, AT_REST, IDLE};
+use skyzfs_upload::Token;
 use skyzfs_upload::{
     row, Answer, Doing, EngineRemote, LeaseState, Mismatch, Progress, Publishing, Refusal, Request,
     RetireRefused,
@@ -315,8 +316,9 @@ impl<R: Remote> Remote for Flaky<R> {
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> Result<CommitHash, RemoteError> {
-        self.inner.commit(cut, expected).await
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
+        self.inner.commit(cut, expected, token).await
     }
 
     async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {
@@ -442,7 +444,8 @@ impl<R: Remote> Remote for Refusing<R> {
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> Result<CommitHash, RemoteError> {
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
         self.commits.fetch_add(1, Ordering::SeqCst);
         self.sent
             .lock()
@@ -451,7 +454,7 @@ impl<R: Remote> Remote for Refusing<R> {
         if self.refuse.load(Ordering::SeqCst) {
             return Err(RemoteError::Conflict);
         }
-        self.inner.commit(cut, expected).await
+        self.inner.commit(cut, expected, token).await
     }
 
     async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {
@@ -1574,15 +1577,16 @@ impl<R: Remote> Remote for Refusals<R> {
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> Result<CommitHash, RemoteError> {
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
         match self.mode.load(Ordering::SeqCst) {
             REFUSE => Err(RemoteError::Conflict),
             LAND_UNSEEN => {
-                self.inner.commit(cut, expected).await?;
+                self.inner.commit(cut, expected, token).await?;
                 self.stale = self.last.clone();
                 Err(RemoteError::Conflict)
             }
-            _ => self.inner.commit(cut, expected).await,
+            _ => self.inner.commit(cut, expected, token).await,
         }
     }
 
@@ -1918,8 +1922,9 @@ impl<R: Remote> Remote for Publishes<R> {
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> Result<CommitHash, RemoteError> {
-        self.inner.commit(cut, expected).await
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
+        self.inner.commit(cut, expected, token).await
     }
 
     async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {

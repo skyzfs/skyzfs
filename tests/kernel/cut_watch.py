@@ -11,10 +11,14 @@ does. Until the file STOP exists it loops, twice a second:
 - `row`: head's commit, the cut's row (`skyzfs/cut`: the cut state's
   name, the cut's number and group, which the uploader writes in the
   same transaction as the head swap; from row version 2, F1, also the
-  commit that head swap installed) and the lease. Each line but the
-  row's commit goes to OUT/rows.tsv with its time;
-- where head and the row have changed since the last cut fetched and
-  the row names a cut, `get --ref head` into a scratch image, then `row`
+  commit that head swap installed; in row version 3, a cache volume's,
+  also its pending cut's token) and the lease. Each line but the row's
+  commit and token goes to OUT/rows.tsv with its time;
+- where head and the row have changed since the last cut fetched (its
+  commit and token included: a row rewritten under the same head with
+  another token alone is fetched again, and shows as the same cut
+  fetched twice) and the row names a cut, `get --ref head` into a
+  scratch image, then `row`
   again: where head and the row are what they were before the read, the
   image is the cut the row names. Every 4 KiB block of it is hashed,
   and what changed since the cut fetched before (a block now zeros has
@@ -92,18 +96,21 @@ def changed(before, after):
 
 
 def parse_row(text):
-    """`row`'s output -> {'head', 'row', 'lease', 'commit'}: each the
-    line's fields after its first, joined by spaces; commit the row's
-    (`row_commit`), 'none' where node B printed none."""
+    """`row`'s output -> {'head', 'row', 'lease', 'commit', 'token'}: each
+    the line's fields after its first, joined by spaces; commit the row's
+    (`row_commit`, versions 2 and 3) and token the row's (`row_token`,
+    version 3), each 'none' where node B printed none or no such line (a
+    node B from before)."""
     got = {}
     for ln in text.splitlines():
         f = ln.split('\t')
-        if f and f[0] in ('head', 'row', 'lease', 'row_commit'):
+        if f and f[0] in ('head', 'row', 'lease', 'row_commit', 'row_token'):
             got[f[0]] = ' '.join(f[1:])
     commit = got.pop('row_commit', 'none')
+    token = got.pop('row_token', 'none')
     if set(got) != {'head', 'row', 'lease'}:
         raise RigError(f'node B row printed {text!r}')
-    return dict(got, commit=commit)
+    return dict(got, commit=commit, token=token)
 
 
 def row_cut(row):
@@ -169,7 +176,7 @@ class Watcher:
         if row_cut(before['row']) is None or before['head'] == 'none':
             self.settled = True
             return False
-        key = (before['head'], before['row'], before['commit'])
+        key = (before['head'], before['row'], before['commit'], before['token'])
         if key == self.last:
             self.settled = True
             return False
@@ -178,9 +185,9 @@ class Watcher:
             return False
         t1 = time.monotonic_ns()
         after = self.row()
-        if after is None or (after['head'], after['row'], after['commit']) != key:
+        if after is None or (after['head'], after['row'], after['commit'], after['token']) != key:
             self.log(f'head moved under the read: {key} then '
-                     f"{(after['head'], after['row'], after['commit']) if after else 'nothing'}")
+                     f"{(after['head'], after['row'], after['commit'], after['token']) if after else 'nothing'}")
             return False
         blocks = hash_image(self.image)
         state, number, group = row_cut(before['row'])
@@ -190,7 +197,9 @@ class Watcher:
         with open(os.path.join(self.out, 'uploaded.tsv'), 'a') as f:
             f.write(f"{number}\t{group}\t{state}\t{before['head'].split()[0]}\t{len(blocks)}\t{t0}\t{t1}\t"
                     f"{before['commit']}\n")
-        self.log(f'fetched cut {number} (group {group}, state {state}): {len(blocks)} blocks, {len(diff)} changed')
+        self.log(f'fetched cut {number} (group {group}, state {state}'
+                 + ('' if before['token'] == 'none' else f", token {before['token']}")
+                 + f'): {len(blocks)} blocks, {len(diff)} changed')
         self.last, self.blocks = key, blocks
         self.fetched += 1
         self.settled = True

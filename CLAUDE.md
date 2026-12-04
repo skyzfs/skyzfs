@@ -301,7 +301,7 @@ there, and the user decides when it merges.
   (M1.3ac, M1.T35; check e drives one for a read, a write, a flush and
   a stop), or with status 9, a first fetch the driver refused or a start
   with no answer (M1.3ah, M1.T37; check e drives one at a start and at a
-  take-over, and a serve that hangs there is a FAIL), or with exit 11, an orderly stop that waited `--stop-limit-s` (1 to 3600, default 10) for held requests and ended as after `kill -9` (M3.1b; status version 22 has `stop_left`; no rig drives it yet); a refused start may change
+  take-over, and a serve that hangs there is a FAIL), or with exit 11, an orderly stop that waited `--stop-limit-s` (1 to 3600, default 10) for held requests and ended as after `kill -9` (M3.1b; status version 22 has `stop_left`; check e drives one with `--hold-read-in-store` and `--stop-limit-s 2` (M3.1b, #209), and a daemon image's judge counts 58 PASS since #213, 33 on the stand-in); a refused start may change
   only the status file and the start token `volume.start`, which every
   open writes (M2.2b-1). Check f was removed with the log store. The summary
   says for each line whether it rests on the kernel, on the server, or

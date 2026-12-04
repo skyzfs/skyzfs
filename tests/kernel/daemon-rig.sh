@@ -153,6 +153,7 @@ course() { # name: 0 if the course may run; 1 when ZFS is stuck, and the course 
 # Everything that depends on the daemon's command line is in these
 # functions and in skyzfsd-ref.sh.
 EXIT_FAILED=3; EXIT_REFUSED_FAILED=4; EXIT_BUSY=5; EXIT_BROKEN_RULE=7; EXIT_COMMIT_REFUSED=8; EXIT_START_GIVEN_UP=9
+EXIT_STOP_FORCED=11
 SERVE_PID=""; BDEV=""; SERVE_RC=""
 vol_create() { lim 60 "$1" create --dir "$2" --size "$VOL_BYTES"; }
 vol_up() { # impl dir [serve arguments]: create a volume and serve it
@@ -2007,6 +2008,7 @@ check_e() {
     case $v in 0) ctl hold_too_short PASS "$HT_WHY" ;; 1) ctl hold_too_short FAIL "$HT_WHY" ;; *) ctl hold_too_short ERROR "$HT_ERR" ;; esac
     check_e_refused
     check_e_fetch
+    check_e_forced
 }
 
 # e, a refused commit (M1.T35). A test-hooks build of the daemon sends
@@ -2285,6 +2287,133 @@ rc_course() {
     case $back in same|"same, and the client read it") ;; *) return 1 ;; esac
     [ "$rc" = "$EXIT_COMMIT_REFUSED" ] && [[ $said == *"refused serve's answer"* ]] && [ "$st" = QUIESCED ] \
         && [ "$waited" = "still waited 2 s after" ] && [ "$crc" = 0 ] && [ "$stop" = 0 ] && [ "$home" = same ]
+}
+
+# e, a forced stop (M3.1b, M3.1c; review of #203, R1). A test-hooks
+# build holds one read in the store when told `serve
+# --hold-read-in-store SECONDS:OFFSET`, and a stop does not let it go.
+# SIGTERM then waits for it --stop-limit-s seconds at most, and serve
+# ends as after a kill: exit 11, stop_forced 1 and stop_left 1 in its
+# status, the device QUIESCED with the read in it, the volume not
+# failed, and no command failed (commands_failed 0: the forced end does
+# not try to answer the held tag). The next serve, with no hook, is
+# handed the read and answers it with what was written. The time from
+# just before SIGTERM to the end must be at least the limit (the stop
+# waited; the daemon starts its clock when it sees the stop, after the
+# signal) and at most the limit and 5 s (the limit was the one given,
+# not the default 10 s, and nothing else, such as the queue's idle
+# time, was waited for).
+# The control holds the read in the queue (--hold-one-request), which a
+# stop lets go: the pin's test must then fail (#209's review, D1). The
+# same run carries its own pin (S1): the stop is orderly, exit 0 with
+# no forced-stop line, stop_forced 0 and stop_left 0, under half the
+# limit, the client answered before the take-over with what was
+# written, and no command failed. The stand-in has no hooks: WAITING.
+FS_AT=$((RC_AT + (16 << 20)))   # the byte of the forced stop's read, which nothing else touches
+FS_LIMIT_S=2
+FS_HOLD_S=600                   # longer than the course: the hold must not end by itself
+check_e_forced() {
+    local v
+    if [ "$IMPL" = reference ]; then
+        pin forced_stop_ends_11 WAITING "the stand-in has no test hooks: it cannot hold a read in its store"
+        ctl forced_stop_with_a_queue_hold WAITING "the stand-in has no test hooks"
+        pin queue_hold_stops_in_order WAITING "the stand-in has no test hooks: it cannot hold a read in its queue"
+        return
+    fi
+    if course "e, a forced stop"; then
+        step "e: a read held in the store, SIGTERM with --stop-limit-s $FS_LIMIT_S, then a take-over"
+        fs_course e-fs store; rc_pin forced_stop_ends_11 $?
+    fi
+    if course "e, control: a read held in the queue at a stop"; then
+        step "e, control: a read held in the queue, which a stop lets go"
+        fs_course e-fs0 queue; v=$?
+        case $v in 0) ctl forced_stop_with_a_queue_hold PASS "$RCT_WHY" ;; 1) ctl forced_stop_with_a_queue_hold FAIL "$RCT_WHY" ;;
+            *) ctl forced_stop_with_a_queue_hold ERROR "$RCT_WHY" ;; esac
+        case $FS_ORDER_V in 0) pin queue_hold_stops_in_order PASS "$RCT_WHY" ;; 1) pin queue_hold_stops_in_order FAIL "$RCT_WHY" ;;
+            *) pin queue_hold_stops_in_order ERROR "$RCT_WHY" ;; esac
+    fi
+}
+# name store|queue -> RCT_WHY; 0 PASS, 1 FAIL, 2 the rig's error: the
+# forced stop's test. FS_ORDER_V, the same for the orderly stop's test
+# (the queue's pin), from the same run.
+fs_course() {
+    local name=$1 where=$2 dir=$WORK/vol-$1 pat=$WORK/$1.pat got=$WORK/$1.got client="" t0 rc said st held crc took ms
+    local waited back stop forced left vst forced2 seen cf cf2
+    local -a hook
+    RCT_WHY=""; FS_ORDER_V=2
+    head -c 4096 /dev/urandom > "$pat"
+    : > "$got"
+    if [ "$where" = store ]; then hook=(--hold-read-in-store "$FS_HOLD_S:$FS_AT"); else hook=(--hold-one-request "$FS_HOLD_S:read:$FS_AT"); fi
+    if ! vol_up "$SKYZFSD" "$dir" --stop-limit-s "$FS_LIMIT_S" "${hook[@]}"; then
+        RCT_WHY="not created or served with --stop-limit-s $FS_LIMIT_S ${hook[*]} (serve rc ${SERVE_RC:-none}: $(tail -n 1 "$dir.serve.log" 2>/dev/null | cut -c1-200))"
+        rc_cleanup; return 2
+    fi
+    # The block is written first: only a read is held.
+    if ! lim 30 "$DD" if="$pat" of="$BDEV" bs=4096 count=1 seek=$((FS_AT / 4096)) oflag=direct conv=notrunc status=none 2>> "$OUT/$name-dd.err"; then
+        RCT_WHY="the write before the read failed: $(tail -n 1 "$OUT/$name-dd.err")"; rc_cleanup; return 2
+    fi
+    rm -f "$WORK/$name.rc"
+    ( t0=$(now_ms); lim 240 "$DD" if="$BDEV" of="$got" bs=4096 count=1 skip=$((FS_AT / 4096)) iflag=direct status=none 2>> "$OUT/$name-dd.err"
+      echo "$? $(( $(now_ms) - t0 ))" > "$WORK/$name.rc" ) &
+    client=$!
+    # Held: the store's hook says so on stderr; the queue's in `held`.
+    # 30 s in all, whatever each look takes.
+    t0=$(now_ms); seen=""
+    while [ $(( $(now_ms) - t0 )) -lt 30000 ]; do
+        if [ "$where" = store ]; then
+            grep -q 'the store holds a read of .* (--hold-read-in-store)' "$dir.serve.log" 2>/dev/null && { seen=yes; break; }
+        else
+            held=$(vol_stat "$SKYZFSD" "$dir" held); [ "${held:-0}" -ge 1 ] && { seen=yes; break; }
+        fi
+        sleep 0.25
+    done
+    if [ -z "$seen" ]; then
+        RCT_WHY="the read was never said to be held in the $where in 30 s (serve's log: $(tail -n 1 "$dir.serve.log" 2>/dev/null | cut -c1-200))"
+        rc_cleanup; return 2
+    fi
+    FS_ORDER_V=1
+    t0=$(now_ms)
+    kill -TERM "$SERVE_PID" 2>/dev/null
+    RCT_WHY="SIGTERM while a read was held in the $where; "
+    if ! serve_wait 60; then
+        RCT_WHY+="serve did not end in 60 s; the device read $(look_word "$(ublk_state "$BDEV")")"
+        rc_cleanup; return 1
+    fi
+    ms=$(( $(now_ms) - t0 ))
+    rc=$SERVE_RC
+    said=$(grep "the stop's limit (--stop-limit-s) passed" "$dir.serve.log" 2>/dev/null | tail -n 1 | cut -c1-300)
+    [ -n "$said" ] || said="NO LINE of a forced stop; its last line: $(tail -n 1 "$dir.serve.log" 2>/dev/null | cut -c1-300)"
+    forced=$(vol_stat "$SKYZFSD" "$dir" stop_forced); left=$(vol_stat "$SKYZFSD" "$dir" stop_left)
+    vst=$(vol_stat "$SKYZFSD" "$dir" state); cf=$(vol_stat "$SKYZFSD" "$dir" commands_failed)
+    RCT_WHY+="serve ended with exit $rc ${ms} ms after it (the limit ${FS_LIMIT_S} s), saying: $said; its status: stop_forced ${forced:-not said}, stop_left ${left:-not said}, state ${vst:-not said}, commands_failed ${cf:-not said}"
+    # The driver moves the device to QUIESCED in a work item: 20 s in all.
+    t0=$(now_ms); st=""
+    while [ $(( $(now_ms) - t0 )) -lt 20000 ]; do st=$(ublk_state "$BDEV"); [ "$st" = QUIESCED ] && break; sleep 0.25; done
+    sleep 2
+    if [ -e "$WORK/$name.rc" ]; then waited="had ended ($(cat "$WORK/$name.rc")) before the take-over"; else waited="still waited 2 s after"; fi
+    RCT_WHY+="; the device then read $(look_word "$st"); the client $waited"
+    if ! serve_start "$SKYZFSD" "$dir"; then
+        RCT_WHY+="; the take-over did not become ready (rc ${SERVE_RC:-none}: $(tail -n 1 "$dir.serve.log" 2>/dev/null | cut -c1-200))"
+        rc_cleanup; return 1
+    fi
+    if job_end "$client" 120; then read -r crc took < "$WORK/$name.rc" 2>/dev/null || crc="no status"; else crc="NO END in 120 s after the take-over"; took=0; fi
+    client=""
+    RCT_WHY+="; after the take-over the client exited $crc ($(( ${took:-0} / 1000 )) s in all)"
+    if cmp -s "$pat" "$got"; then back="the client read what was written"; else back="the client read SOMETHING ELSE"; fi
+    kill -TERM "$SERVE_PID" 2>/dev/null
+    if serve_wait 30; then stop=$SERVE_RC; else stop="none in 30 s"; kill -9 "$SERVE_PID" 2>/dev/null; SERVE_PID=""; fi
+    forced2=$(vol_stat "$SKYZFSD" "$dir" stop_forced); cf2=$(vol_stat "$SKYZFSD" "$dir" commands_failed)
+    RCT_WHY+="; $back; the next stop: exit $stop, stop_forced ${forced2:-not said}, commands_failed ${cf2:-not said}"
+    vol_detach "$SKYZFSD" "$dir"
+    if [ "$rc" = 0 ] && [[ $said = "NO LINE"* ]] && [ "$ms" -lt $(( FS_LIMIT_S * 500 )) ] && [ "$forced" = 0 ] && [ "$left" = 0 ] \
+        && [ "$cf" = 0 ] && [ "${vst:-}" != failed ] && [[ $waited = "had ended (0 "* ]] \
+        && [ "$back" = "the client read what was written" ] && [ "$stop" = 0 ] && [ "$forced2" = 0 ] && [ "$cf2" = 0 ]; then
+        FS_ORDER_V=0
+    fi
+    [ "$rc" = "$EXIT_STOP_FORCED" ] && [[ $said != "NO LINE"* ]] && [ "$ms" -ge $(( FS_LIMIT_S * 1000 )) ] && [ "$ms" -le $(( FS_LIMIT_S * 1000 + 5000 )) ] \
+        && [ "$forced" = 1 ] && [ "$left" = 1 ] && [ "$cf" = 0 ] && [ "${vst:-}" != failed ] && [ "$st" = QUIESCED ] \
+        && [ "$waited" = "still waited 2 s after" ] && [ "$crc" = 0 ] && [ "$back" = "the client read what was written" ] \
+        && [ "$stop" = 0 ] && [ "$forced2" = 0 ] && [ "$cf2" = 0 ]
 }
 
 # ------------------------------------------------------------ check g

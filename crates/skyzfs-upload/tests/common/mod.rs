@@ -39,8 +39,10 @@ use skyzfs_local::inplace::{
 use skyzfs_local::io::Dir;
 use skyzfs_local::sim::{LoseAll, SimDisk};
 use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
+use skyzfs_upload::publish::{Found, Snapshot};
 use skyzfs_upload::{
-    row, Doing, Driver, EngineRemote, Local, Named, Released, Uploadable, ROW_KEY,
+    row, Doing, Driver, EngineRemote, Landed, Local, Named, Observed, Released, RemoteError,
+    Retired, Token, Uploadable, ROW_KEY,
 };
 
 pub const KIB: u64 = 1 << 10;
@@ -345,6 +347,15 @@ impl Fixture {
         }
     }
 
+    /// The row's bytes as object storage holds them, if there is one.
+    pub async fn row_bytes(&self) -> Option<Vec<u8>> {
+        let refs = ObjectRefStore::new(self.store.inner().clone());
+        refs.meta_get(self.vol, ROW_KEY)
+            .await
+            .expect("the row")
+            .map(|bytes| bytes.to_vec())
+    }
+
     /// The volume in object storage, read through an engine opened now
     /// on the store under the faults.
     pub async fn uploaded(&self) -> Uploaded {
@@ -425,6 +436,15 @@ impl Fixture {
             group,
         };
         let value = row::encode(&cut, &head);
+        self.put_row(value.clone()).await;
+        value
+    }
+
+    /// As [`Fixture::put_row_on_head`], for `cut` with `token`: the row
+    /// of a `cache` volume's swap (version 3). The bytes put.
+    pub async fn put_row_on_head_with(&self, cut: CommittedCut, token: Option<Token>) -> Vec<u8> {
+        let head = self.uploaded().await.head;
+        let value = row::encode_with(&cut, &head, token.as_ref());
         self.put_row(value.clone()).await;
         value
     }
@@ -544,6 +564,71 @@ fn write_op(block: u64, byte: u8) -> Op {
     Op::Write {
         offset: block * BLOCK,
         data: Buf::filled(1, byte),
+    }
+}
+
+/// A remote whose commits land as `inner`'s do, and whose replies name
+/// `parent` as the parent each went onto, whatever it was: the reply of
+/// a commit made onto a head that another instance had moved (S2 of
+/// #207's review), which the engine's own swap cannot be brought to
+/// make in a test.
+pub struct Reparented<R> {
+    pub inner: R,
+    pub parent: Option<CommitHash>,
+}
+
+impl<R: skyzfs_upload::Remote> skyzfs_upload::Remote for Reparented<R> {
+    async fn observe(&mut self) -> Result<Observed, RemoteError> {
+        self.inner.observe().await
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), RemoteError> {
+        self.inner.write(offset, data)
+    }
+
+    fn write_zeroes(&mut self, offset: u64, len: u64) -> Result<(), RemoteError> {
+        self.inner.write_zeroes(offset, len)
+    }
+
+    async fn put_sealed(&mut self) -> Result<(), RemoteError> {
+        self.inner.put_sealed().await
+    }
+
+    async fn commit(
+        &mut self,
+        cut: CommittedCut,
+        expected: Option<Vec<u8>>,
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
+        let landed = self.inner.commit(cut, expected, token).await?;
+        Ok(Landed {
+            parent: self.parent,
+            ..landed
+        })
+    }
+
+    async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {
+        self.inner.snapshot(name).await
+    }
+
+    async fn publish(
+        &mut self,
+        commit: CommitHash,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<(), RemoteError> {
+        self.inner.publish(commit, snapshot).await
+    }
+
+    async fn retire(&mut self, name: &str, commit: CommitHash) -> Result<Retired, RemoteError> {
+        self.inner.retire(name, commit).await
+    }
+
+    fn discard(&mut self) {
+        self.inner.discard();
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
     }
 }
 

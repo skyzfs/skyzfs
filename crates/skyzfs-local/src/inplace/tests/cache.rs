@@ -2099,10 +2099,13 @@ fn the_start_test_notices_each_defect_of_the_start() {
 }
 
 /// The cut the base-change tests record as pending.
-const PENDING: CommittedCut = CommittedCut {
-    state: [0x5a; 16],
-    number: 4,
-    group: 40,
+const PENDING: PendingCut = PendingCut {
+    cut: CommittedCut {
+        state: [0x5a; 16],
+        number: 4,
+        group: 40,
+    },
+    token: Some(*b"the pending tokn"),
 };
 /// The commit those tests advance the base to.
 const NEXT: [u8; 32] = [0xc1; 32];

@@ -15,6 +15,8 @@
 //! skyzfs-nodeb set-row --endpoint URL --bucket B --volume NAME --row ROW [--expect-row ROW]
 //! skyzfs-nodeb snap-row --endpoint URL --bucket B --volume NAME --snapshot T [--out FILE]
 //! skyzfs-nodeb move-snap --endpoint URL --bucket B --volume NAME --snapshot T --to REF
+//! skyzfs-nodeb log  --endpoint URL --bucket B --volume NAME
+//! skyzfs-nodeb copy-ref --endpoint URL --bucket B --volume NAME --ref REF --to NAME2
 //! ```
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
@@ -33,10 +35,12 @@
 //!   `head HEX GEN` or `head none`, then the cut's row that the daemon's
 //!   uploader writes with each head swap (the meta row `skyzfs/cut`,
 //!   `skyzfs-upload`'s row.rs): `row STATE NUMBER GROUP` for a row of
-//!   version 1 or 2, `row none`, or `row unreadable HEX`, then
-//!   `row_commit HEX`, the commit a row of version 2 names (F1: the
+//!   version 1, 2 or 3, `row none`, or `row unreadable HEX`, then
+//!   `row_commit HEX`, the commit a row of version 2 or 3 names (F1: the
 //!   commit whose head swap wrote it), or `row_commit none` for any
-//!   other row. Head and the row are read
+//!   other row, then `row_token HEX`, the token a row of version 3 names
+//!   (a `cache` volume's pending cut, the commit parent check), or
+//!   `row_token none` for any other row. Head and the row are read
 //!   one after the other, not together: a reader that wants them to
 //!   agree reads them again around what it does. Then the volume's
 //!   lease: `lease HOLDER EPOCH EXPIRES_UNIX_MS` or `lease none`.
@@ -81,6 +85,8 @@
 //!     it, as the uploader names the commit of its head swap;
 //!   - `STATE:NUMBER:GROUP:COMMIT`: version 2 naming COMMIT (64 hex
 //!     digits);
+//!   - `STATE:NUMBER:GROUP:COMMIT:TOKEN`: version 3 naming COMMIT and
+//!     TOKEN (32 hex digits), as a `cache` volume's head swap writes it;
 //!   - `v1:STATE:NUMBER:GROUP`: version 1, which names no commit (a row
 //!     from before F1);
 //!   - `none`: no row; `hex:BYTES`: BYTES as they are (a row the
@@ -96,6 +102,20 @@
 //!   with 3; where `snap/T` changed after the read, `snap raced` and 6;
 //!   where REF names FROM already, it is a usage error.
 //!
+//! - `log` (M3.1c, the cache-volume course): head and its ancestors,
+//!   one line each from head down, `commit HEX PARENT GROUP EPOCH`
+//!   (`none` for a parent or a group not there), read through the
+//!   parents until a commit has none, at most [`LOG_LIMIT`] commits;
+//!   `commit none` where there is no head. Each commit's bytes must
+//!   hash to its name; a commit not there, that does not decode or does
+//!   not hash to its name ends with 4, after the lines before it.
+//! - `copy-ref` (M3.1c): makes the ref NAME2, which must not be there,
+//!   name the commit that REF names, in one transaction, and prints
+//!   `ref copied REF NAME2 HEX`: the rig keeps a cache volume's base
+//!   under a name of its own, for node B's control that reads the base
+//!   and not head. Where REF is not there, `ref none REF` and 3; where
+//!   NAME2 is there already, `ref there NAME2` and 6.
+//!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
 //! for a row of either version with that cut (the rig reads a row's cut
@@ -107,8 +127,10 @@
 //! moved`, and ends with 6. The caller reads again and acts on what it
 //! finds (the review of #119, G2).
 //!
-//! Exit 0: done. Exit 6: `--expect-row` did not hold, or `snap/T`
-//! moved under `move-snap`. Exit 3: `get` or `move-snap` found no such ref. Exit 4: `get` found
+//! Exit 0: done. Exit 6: `--expect-row` did not hold, `snap/T`
+//! moved under `move-snap`, or `copy-ref`'s NAME2 is there. Exit 3:
+//! `get`, `move-snap` or `copy-ref` found no such ref. Exit 4: `log`
+//! could not read a commit, or `get` found
 //! the ref and the bucket does not hold its content: an object it needs
 //! is not there, does not decode, or is corrupt. For the rig that is a
 //! verdict against what put the volume there, not its own error. Exit
@@ -198,6 +220,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         "set-row" => &[("--row", &a.row)],
         "snap-row" => &[("--snapshot", &a.snapshot)],
         "move-snap" => &[("--snapshot", &a.snapshot), ("--to", &a.to)],
+        "log" => &[],
+        "copy-ref" => &[("--ref", &a.reference), ("--to", &a.to)],
         c => return Err(format!("unknown command {c}")),
     };
     for (name, v) in need {
@@ -361,25 +385,34 @@ async fn list(a: &Args) -> Result<(), String> {
 /// `ROW_KEY`, row.rs): version u16, the cut state's name 16 bytes, the
 /// cut's number and group u64, all little endian (version 1, 34 bytes),
 /// and in version 2 (66 bytes, F1) the hash of the commit whose head swap
-/// wrote the row after them.
+/// wrote the row after them; version 3 (82 bytes, a `cache` volume's head
+/// swap, the commit parent check) is version 2 and then the pending cut's
+/// 16-byte token.
 const ROW_KEY: &str = "skyzfs/cut";
 const ROW_LEN_V1: usize = 34;
 const ROW_LEN_V2: usize = 66;
+const ROW_LEN_V3: usize = 82;
 
-/// A row node B can read: its cut, and its commit where it has one.
+/// A row node B can read: its cut, its commit where it has one (versions
+/// 2 and 3), and its token where it has one (version 3, which always has
+/// a commit too).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RowCut {
     state: [u8; 16],
     number: u64,
     group: u64,
     commit: Option<[u8; 32]>,
+    token: Option<[u8; 16]>,
 }
 
-/// A row's bytes -> its cut, for version 1 and 2; None for anything else.
+/// A row's bytes -> its cut, for versions 1, 2 and 3; None for anything
+/// else (the version first: a version whose length is another's is not
+/// read).
 fn decode_row(b: &[u8]) -> Option<RowCut> {
-    let v2 = match (b.len(), b.get(..2)) {
-        (ROW_LEN_V1, Some([1, 0])) => false,
-        (ROW_LEN_V2, Some([2, 0])) => true,
+    let (v2, v3) = match (b.len(), b.get(..2)) {
+        (ROW_LEN_V1, Some([1, 0])) => (false, false),
+        (ROW_LEN_V2, Some([2, 0])) => (true, false),
+        (ROW_LEN_V3, Some([3, 0])) => (true, true),
         _ => return None,
     };
     let mut state = [0u8; 16];
@@ -393,42 +426,63 @@ fn decode_row(b: &[u8]) -> Option<RowCut> {
         c.copy_from_slice(&b[34..66]);
         c
     });
+    let token = v3.then(|| {
+        let mut t = [0u8; 16];
+        t.copy_from_slice(&b[66..82]);
+        t
+    });
     Some(RowCut {
         state,
         number: u64::from_le_bytes(n),
         group: u64::from_le_bytes(g),
         commit,
+        token,
     })
 }
 
+/// A cut's row -> its bytes: version 3 with a commit and a token, 2 with
+/// a commit alone, 1 with neither. A token without a commit has no
+/// version; `row_spec` makes none.
 fn encode_row(c: &RowCut) -> Vec<u8> {
-    let version: u16 = if c.commit.is_some() { 2 } else { 1 };
+    let version: u16 = match (c.commit, c.token) {
+        (Some(_), Some(_)) => 3,
+        (Some(_), None) => 2,
+        (None, _) => 1,
+    };
     let mut b = version.to_le_bytes().to_vec();
     b.extend_from_slice(&c.state);
     b.extend_from_slice(&c.number.to_le_bytes());
     b.extend_from_slice(&c.group.to_le_bytes());
     if let Some(h) = c.commit {
         b.extend_from_slice(&h);
+        if let Some(t) = c.token {
+            b.extend_from_slice(&t);
+        }
     }
     b
 }
 
-/// `row`'s lines for the row: `row STATE NUMBER GROUP` for either
-/// version (`row none`, `row unreadable HEX`), then `row_commit HEX` for
-/// a row of version 2 and `row_commit none` for any other.
+/// `row`'s lines for the row: `row STATE NUMBER GROUP` for any version
+/// (`row none`, `row unreadable HEX`), then `row_commit HEX` for a row of
+/// version 2 or 3 and `row_commit none` for any other, then `row_token
+/// HEX` for a row of version 3 and `row_token none` for any other.
 fn row_line(bytes: Option<&[u8]>) -> String {
     let Some(b) = bytes else {
-        return "row\tnone\nrow_commit\tnone".to_string();
+        return "row\tnone\nrow_commit\tnone\nrow_token\tnone".to_string();
     };
     match decode_row(b) {
         Some(c) => format!(
-            "row\t{}\t{}\t{}\nrow_commit\t{}",
+            "row\t{}\t{}\t{}\nrow_commit\t{}\nrow_token\t{}",
             hex(&c.state),
             c.number,
             c.group,
-            c.commit.map_or("none".to_string(), |h| hex(&h))
+            c.commit.map_or("none".to_string(), |h| hex(&h)),
+            c.token.map_or("none".to_string(), |t| hex(&t))
         ),
-        None => format!("row\tunreadable\t{}\nrow_commit\tnone", hex(b)),
+        None => format!(
+            "row\tunreadable\t{}\nrow_commit\tnone\nrow_token\tnone",
+            hex(b)
+        ),
     }
 }
 
@@ -443,7 +497,9 @@ enum RowSpec {
     /// holds when node B reads it; as `--expect-row`, a row of either
     /// version with this cut.
     Cut([u8; 16], u64, u64),
-    /// `STATE:NUMBER:GROUP:COMMIT`: version 2 with this commit.
+    /// `STATE:NUMBER:GROUP:COMMIT`: version 2 with this commit;
+    /// `STATE:NUMBER:GROUP:COMMIT:TOKEN`: version 3 with this commit and
+    /// token.
     WithCommit(RowCut),
     /// `v1:STATE:NUMBER:GROUP`: version 1, which names no commit.
     V1(RowCut),
@@ -461,12 +517,13 @@ fn row_spec(v: &str) -> Result<RowSpec, String> {
         None => (false, v),
     };
     let f: Vec<&str> = rest.split(':').collect();
-    let (state, n, g, commit) = match f[..] {
-        [s, n, g] => (s, n, g, None),
-        [s, n, g, c] if !v1 => (s, n, g, Some(c)),
+    let (state, n, g, commit, token) = match f[..] {
+        [s, n, g] => (s, n, g, None, None),
+        [s, n, g, c] if !v1 => (s, n, g, Some(c), None),
+        [s, n, g, c, t] if !v1 => (s, n, g, Some(c), Some(t)),
         _ => {
             return Err(format!(
-                "--row {v}: expected [v1:]STATE:NUMBER:GROUP, STATE:NUMBER:GROUP:COMMIT, none or hex:BYTES"
+                "--row {v}: expected [v1:]STATE:NUMBER:GROUP, STATE:NUMBER:GROUP:COMMIT[:TOKEN], none or hex:BYTES"
             ))
         }
     };
@@ -481,11 +538,19 @@ fn row_spec(v: &str) -> Result<RowSpec, String> {
                 .map_err(|_| format!("--row {v}: the commit is 32 bytes"))
         })
         .transpose()?;
+    let token = token
+        .map(|t| {
+            unhex(t)?
+                .try_into()
+                .map_err(|_| format!("--row {v}: the token is 16 bytes"))
+        })
+        .transpose()?;
     let cut = RowCut {
         state,
         number,
         group,
         commit,
+        token,
     };
     Ok(match (v1, commit) {
         (true, _) => RowSpec::V1(cut),
@@ -508,6 +573,7 @@ fn row_value(spec: &RowSpec, head: Option<[u8; 32]>) -> Result<Option<Vec<u8>>, 
             commit: Some(
                 head.ok_or("--row STATE:NUMBER:GROUP names head's commit, and there is no head")?,
             ),
+            token: None,
         })),
     })
 }
@@ -1124,13 +1190,186 @@ async fn get(a: &Args) -> Result<u8, String> {
     Ok(exit_code(&g))
 }
 
+/// The most commits `log` reads: a course makes tens.
+const LOG_LIMIT: usize = 10_000;
+
+/// One commit of `log`: its name, its parent, its group, its epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Logged {
+    commit: [u8; 32],
+    parent: Option<[u8; 32]>,
+    group: Option<u64>,
+    epoch: u64,
+}
+
+/// `log`'s line for a commit.
+fn logged_line(c: &Logged) -> String {
+    let parent = c.parent.map_or("none".to_string(), |p| hex(&p));
+    let group = c.group.map_or("none".to_string(), |g| g.to_string());
+    format!("commit\t{}\t{parent}\t{group}\t{}", hex(&c.commit), c.epoch)
+}
+
+/// What `log` read: head and its ancestors, from head down, and why it
+/// stopped short where it did (a commit it could not read), or None.
+#[derive(Debug, PartialEq, Eq)]
+struct Log {
+    commits: Vec<Logged>,
+    unreadable: Option<String>,
+}
+
+/// `log` on any store.
+async fn log_on<S: ObjectStore + Clone + 'static>(
+    store: &S,
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+) -> Result<Log, String> {
+    use skynbd_format::{Codec, Commit};
+    let mut commits = Vec::new();
+    let mut next = refs
+        .get(vol, "head")
+        .await
+        .map_err(|e| format!("refs: {e}"))?
+        .map(|v| v.commit);
+    while let Some(hash) = next {
+        if commits.len() >= LOG_LIMIT {
+            return Err(format!("more than {LOG_LIMIT} commits below head"));
+        }
+        let key = skynbd_engine::keys::commit(vol, &hash);
+        let bytes = match store.get(&key, None).await {
+            Ok(b) => b,
+            Err(skynbd_store::StoreError::NotFound(_)) => {
+                return Ok(Log {
+                    commits,
+                    unreadable: Some(format!("the commit {} is not there", hex(&hash))),
+                })
+            }
+            Err(e) => return Err(format!("get {key}: {e}")),
+        };
+        if blake3::hash(&bytes).as_bytes() != &hash {
+            return Ok(Log {
+                commits,
+                unreadable: Some(format!(
+                    "the commit {} holds bytes of another hash",
+                    hex(&hash)
+                )),
+            });
+        }
+        let c = match Commit::decode(&bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(Log {
+                    commits,
+                    unreadable: Some(format!("the commit {} does not decode: {e}", hex(&hash))),
+                })
+            }
+        };
+        commits.push(Logged {
+            commit: hash,
+            parent: c.parent,
+            group: c.group,
+            epoch: c.epoch,
+        });
+        next = c.parent;
+    }
+    Ok(Log {
+        commits,
+        unreadable: None,
+    })
+}
+
+async fn log(a: &Args) -> Result<u8, String> {
+    let (store, refs) = open(a).await?;
+    let got = log_on(&store, &refs, volume_id(&a.volume)).await?;
+    if got.commits.is_empty() && got.unreadable.is_none() {
+        println!("commit\tnone");
+    }
+    for c in &got.commits {
+        println!("{}", logged_line(c));
+    }
+    Ok(match got.unreadable {
+        None => 0,
+        Some(why) => {
+            eprintln!("skyzfs-nodeb: log of {}: {why}", a.volume);
+            4
+        }
+    })
+}
+
+/// What `copy-ref` did.
+#[derive(Debug, PartialEq, Eq)]
+enum Copied {
+    /// NAME2 now names this commit.
+    Made([u8; 32]),
+    /// REF is not there.
+    Absent,
+    /// NAME2 is there already (or came to be under the transaction).
+    There,
+}
+
+/// `copy-ref` on any store's refs.
+async fn copy_ref_on<S: ObjectStore + Clone + 'static>(
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+    from: &str,
+    to: &str,
+) -> Result<Copied, String> {
+    if from == to {
+        return Err(format!("copy-ref --ref {from} --to {to}: the same name"));
+    }
+    if refs
+        .get(vol, to)
+        .await
+        .map_err(|e| format!("refs {to}: {e}"))?
+        .is_some()
+    {
+        return Ok(Copied::There);
+    }
+    let Some(v) = refs
+        .get(vol, from)
+        .await
+        .map_err(|e| format!("refs {from}: {e}"))?
+    else {
+        return Ok(Copied::Absent);
+    };
+    let ops = vec![RefOp::CasRef {
+        name: to.to_string(),
+        expected: None,
+        new_commit: Some(v.commit),
+    }];
+    match refs
+        .transact(vol, ops)
+        .await
+        .map_err(|e| format!("copy {from} to {to}: {e}"))?
+    {
+        TxnOutcome::Committed => Ok(Copied::Made(v.commit)),
+        TxnOutcome::Conflict { .. } => Ok(Copied::There),
+    }
+}
+
+/// `copy-ref`'s line and exit status.
+fn copied_said(from: &str, to: &str, done: &Copied) -> (String, u8) {
+    match done {
+        Copied::Made(c) => (format!("ref\tcopied\t{from}\t{to}\t{}", hex(c)), 0),
+        Copied::Absent => (format!("ref\tnone\t{from}"), 3),
+        Copied::There => (format!("ref\tthere\t{to}"), 6),
+    }
+}
+
+async fn copy_ref(a: &Args) -> Result<u8, String> {
+    let (_, refs) = open(a).await?;
+    let done = copy_ref_on(&refs, volume_id(&a.volume), &a.reference, &a.to).await?;
+    let (line, code) = copied_said(&a.reference, &a.to, &done);
+    println!("{line}");
+    Ok(code)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|log|copy-ref (see the source's header)");
             return ExitCode::from(2);
         }
     };
@@ -1145,6 +1384,8 @@ async fn main() -> ExitCode {
         "set-row" => set_row(&a).await,
         "snap-row" => snap_row(&a).await.map(|()| 0),
         "move-snap" => move_snap(&a).await,
+        "log" => log(&a).await,
+        "copy-ref" => copy_ref(&a).await,
         _ => get(&a).await,
     };
     match r {
@@ -1198,6 +1439,7 @@ mod tests {
                     number,
                     group,
                     commit: Some(commit),
+                    token: None,
                 };
                 assert_eq!(encode_row(&ours), up);
                 let named = row::decode(&up).expect("the uploader reads node B's row");
@@ -1210,6 +1452,7 @@ mod tests {
                 number,
                 group,
                 commit: None,
+                token: None,
             });
             assert_eq!(v1.len(), row::ROW_V1_LEN);
             let named = row::decode(&v1).expect("the uploader reads a row of version 1");
@@ -1441,33 +1684,163 @@ mod tests {
         b
     }
 
+    /// `row`'s three lines for a cut of 7 in group 4242 named by
+    /// `cut_bytes`, with COMMIT and TOKEN (`none` where absent).
+    fn cut_lines(commit: &str, token: &str) -> String {
+        format!(
+            "row\t{}\t7\t4242\nrow_commit\t{commit}\nrow_token\t{token}",
+            "ab".repeat(16)
+        )
+    }
+
+    /// A row of version 3: version 2's 66 bytes, then 16 bytes of token.
+    fn v3_bytes(token: &[u8]) -> Vec<u8> {
+        let mut b = cut_bytes(3, Some([0xcd; 32]));
+        b.extend_from_slice(token);
+        b
+    }
+
+    fn unreadable(b: &[u8]) -> String {
+        format!(
+            "row\tunreadable\t{}\nrow_commit\tnone\nrow_token\tnone",
+            hex(b)
+        )
+    }
+
     #[test]
-    fn the_cut_row_is_read_as_the_uploader_writes_it() {
-        let cut = format!("row\t{}\t7\t4242", "ab".repeat(16));
-        assert_eq!(row_line(None), "row\tnone\nrow_commit\tnone");
-        // Version 1 names its cut and no commit.
+    fn no_row_is_none_on_each_line() {
+        assert_eq!(
+            row_line(None),
+            "row\tnone\nrow_commit\tnone\nrow_token\tnone"
+        );
+    }
+
+    #[test]
+    fn a_row_of_version_1_names_its_cut_and_no_commit() {
         let v1 = cut_bytes(1, None);
         assert_eq!(v1.len(), ROW_LEN_V1);
-        assert_eq!(row_line(Some(&v1)), format!("{cut}\nrow_commit\tnone"));
+        assert_eq!(row_line(Some(&v1)), cut_lines("none", "none"));
+        let read = decode_row(&v1).expect("node B reads a row of version 1");
+        assert_eq!((read.commit, read.token), (None, None));
+        assert_eq!(encode_row(&read), v1);
+        // Version 1 with anything after its 34 bytes, or short of them.
+        for b in [
+            cut_bytes(1, Some([0xcd; 32])),
+            [v1.as_slice(), &[0xcd; 48]].concat(),
+            v1[..33].to_vec(),
+        ] {
+            assert_eq!(row_line(Some(&b)), unreadable(&b));
+        }
+    }
+
+    #[test]
+    fn a_row_of_version_2_names_its_commit() {
         // Version 2 (F1) adds the commit whose head swap wrote it.
         let v2 = cut_bytes(2, Some([0xcd; 32]));
         assert_eq!(v2.len(), ROW_LEN_V2);
-        assert_eq!(
-            row_line(Some(&v2)),
-            format!("{cut}\nrow_commit\t{}", "cd".repeat(32))
-        );
-        // A version that does not fit its length, or neither: unreadable.
+        assert_eq!(row_line(Some(&v2)), cut_lines(&"cd".repeat(32), "none"));
+        let read = decode_row(&v2).expect("node B reads a row of version 2");
+        assert_eq!((read.commit, read.token), (Some([0xcd; 32]), None));
+        assert_eq!(encode_row(&read), v2);
+        // Version 2 at version 1's length, at version 3's (a token after
+        // a row that says 2), or a byte short.
         for b in [
             cut_bytes(2, None),
-            cut_bytes(1, Some([0xcd; 32])),
-            cut_bytes(3, Some([0xcd; 32])),
-            v1[..33].to_vec(),
+            [v2.as_slice(), &[0x0f; 16]].concat(),
             v2[..65].to_vec(),
         ] {
-            assert_eq!(
-                row_line(Some(&b)),
-                format!("row\tunreadable\t{}\nrow_commit\tnone", hex(&b))
-            );
+            assert_eq!(row_line(Some(&b)), unreadable(&b));
+        }
+    }
+
+    #[test]
+    fn a_row_of_version_3_names_its_commit_and_token() {
+        // Version 3 (a cache volume's head swap, the commit parent check)
+        // is version 2 and then the pending cut's token: bytes 66..82.
+        let token: Vec<u8> = (0x10..0x20).collect();
+        let v3 = v3_bytes(&token);
+        assert_eq!(v3.len(), ROW_LEN_V3);
+        assert_eq!(
+            row_line(Some(&v3)),
+            cut_lines(&"cd".repeat(32), &hex(&token))
+        );
+        let read = decode_row(&v3).expect("node B reads a row of version 3");
+        assert_eq!(read.commit, Some([0xcd; 32]));
+        assert_eq!(read.token.map(|t| t.to_vec()), Some(token.clone()));
+        // Node B writes the same bytes back.
+        assert_eq!(encode_row(&read), v3);
+        // Version 3 at version 2's length, a byte short, a byte long.
+        for b in [
+            cut_bytes(3, Some([0xcd; 32])),
+            v3[..81].to_vec(),
+            [v3.as_slice(), &[0]].concat(),
+        ] {
+            assert_eq!(row_line(Some(&b)), unreadable(&b));
+        }
+    }
+
+    #[test]
+    fn a_row_of_version_4_is_refused() {
+        // A version node B does not know is never read as one it knows,
+        // whatever its length: version 4 at the length of each of 1, 2
+        // and 3, and longer. The uploader refuses it for its version
+        // (row.rs); node B prints it unreadable, bytes and all.
+        let mut v4 = v3_bytes(&[0x0f; 16]);
+        v4[..2].copy_from_slice(&4u16.to_le_bytes());
+        for b in [
+            cut_bytes(4, None),
+            cut_bytes(4, Some([0xcd; 32])),
+            v4.clone(),
+            [v4.as_slice(), &[0x0f; 16]].concat(),
+        ] {
+            assert_eq!(decode_row(&b), None, "{}", hex(&b));
+            assert_eq!(row_line(Some(&b)), unreadable(&b));
+        }
+        // And --row cannot make one: five fields are version 3, six are
+        // refused.
+        let state = "5a".repeat(16);
+        let commit = "cd".repeat(32);
+        let token = "0f".repeat(16);
+        assert!(row_spec(&format!("{state}:1:1007:{commit}:{token}:{token}")).is_err());
+    }
+
+    #[test]
+    fn a_row_of_version_3_is_named_with_its_token() {
+        let state = "5a".repeat(16);
+        let commit = "cd".repeat(32);
+        let token = "0f".repeat(16);
+        let spec = row_spec(&format!("{state}:1:1007:{commit}:{token}")).expect("parses");
+        let RowSpec::WithCommit(c) = &spec else {
+            panic!("not a row with its commit: {spec:?}");
+        };
+        let b = row_value(&spec, None)
+            .expect("needs no head")
+            .expect("a row");
+        assert_eq!(b.len(), ROW_LEN_V3);
+        assert_eq!(b[..2], 3u16.to_le_bytes());
+        assert_eq!(hex(&b[66..82]), token);
+        assert_eq!(decode_row(&b).as_ref(), Some(c));
+        // --expect-row STATE:NUMBER:GROUP holds against a row of any
+        // version with that cut, version 3 included.
+        let cut = row_spec(&format!("{state}:1:1007")).expect("parses");
+        assert!(row_holds(&cut, Some(&b)));
+        assert!(!row_holds(
+            &row_spec(&format!("{state}:2:1007")).expect("parses"),
+            Some(&b)
+        ));
+        // The exact form holds only against the same bytes.
+        assert!(row_holds(&spec, Some(&b)));
+        let other =
+            row_spec(&format!("{state}:1:1007:{commit}:{}", "0e".repeat(16))).expect("parses");
+        assert!(!row_holds(&other, Some(&b)));
+        // A token of another length, or a token on v1:, is refused.
+        for bad in [
+            format!("{state}:1:1007:{commit}:{}", "0f".repeat(15)),
+            format!("v1:{state}:1:1007:{commit}"),
+            format!("v1:{state}:1:1007:{commit}:{token}"),
+            format!("{state}:1:1007:{commit}:{token}:00"),
+        ] {
+            assert!(row_spec(&bad).is_err(), "{bad}");
         }
     }
 
@@ -1830,6 +2203,165 @@ mod tests {
             .await
             .expect("move-head")
             .expect("its head")
+    }
+
+    /// `log` walks head's parents to the first commit, from head down,
+    /// each with its group: the cache course reads a volume's lineage
+    /// from it (M3.1c).
+    #[tokio::test]
+    async fn log_reads_head_and_its_ancestors_in_order() {
+        let (store, refs, vol, _) = put_small("log").await;
+        let first = named(&refs, vol, "head").await.expect("head");
+        let second = new_head(&store, vol, 7).await;
+        let third = new_head(&store, vol, 9).await;
+        let fresh = ObjectRefStore::new(store.clone());
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        assert_eq!(got.unreadable, None);
+        // put's volume begins with commits of its own below `first`.
+        let names: Vec<_> = got.commits.iter().map(|c| c.commit).collect();
+        assert_eq!(names[..3], [third, second, first]);
+        for w in got.commits.windows(2) {
+            assert_eq!(w[0].parent, Some(w[1].commit));
+        }
+        assert_eq!(got.commits.last().expect("a root").parent, None);
+        assert_eq!(got.commits[0].group, Some(9));
+        assert_eq!(got.commits[1].group, Some(7));
+        assert_eq!(
+            logged_line(&got.commits[0]),
+            format!(
+                "commit\t{}\t{}\t9\t{}",
+                hex(&third),
+                hex(&second),
+                got.commits[0].epoch
+            )
+        );
+        assert!(logged_line(got.commits.last().expect("a root")).contains("\tnone\t"));
+    }
+
+    /// A commit below head that is not there, or holds another commit's
+    /// bytes, stops the log there, with the lines before it.
+    #[tokio::test]
+    async fn log_stops_at_a_commit_it_cannot_read() {
+        let (store, refs, vol, _) = put_small("log-gone").await;
+        let first = named(&refs, vol, "head").await.expect("head");
+        let second = new_head(&store, vol, 7).await;
+        let key = skynbd_engine::keys::commit(vol, &first);
+        let bytes = store.get(&key, None).await.expect("get");
+        store.delete(&key).await.expect("delete");
+        let fresh = ObjectRefStore::new(store.clone());
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        assert_eq!(got.commits.len(), 1);
+        assert_eq!(got.commits[0].commit, second);
+        assert!(got.unreadable.expect("why").contains("is not there"));
+        // Another commit's bytes under its name.
+        let other = skynbd_engine::keys::commit(vol, &second);
+        let theirs = store.get(&other, None).await.expect("get");
+        store.put(&key, theirs).await.expect("put");
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        assert!(got
+            .unreadable
+            .expect("why")
+            .contains("bytes of another hash"));
+        store.put(&key, bytes).await.expect("put back");
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        assert_eq!(got.unreadable, None);
+        assert_eq!(
+            got.commits[..2]
+                .iter()
+                .map(|c| c.commit)
+                .collect::<Vec<_>>(),
+            [second, first]
+        );
+    }
+
+    /// No head: an empty log.
+    #[tokio::test]
+    async fn log_of_a_volume_with_no_head_is_empty() {
+        let store = skynbd_store::MemoryStore::new();
+        let refs = ObjectRefStore::new(store.clone());
+        let got = log_on(&store, &refs, volume_id("log-none"))
+            .await
+            .expect("log");
+        assert_eq!(
+            got,
+            Log {
+                commits: vec![],
+                unreadable: None
+            }
+        );
+    }
+
+    /// `copy-ref` makes a new ref name REF's commit and touches nothing
+    /// else; it refuses a name that is there and a REF that is not.
+    #[tokio::test]
+    async fn copy_ref_names_the_commit_under_a_new_name_only() {
+        let (store, refs, vol, _) = put_small("copy-ref").await;
+        let head = named(&refs, vol, "head").await.expect("head");
+        let before = refs.list(vol).await.expect("list");
+        let fresh = ObjectRefStore::new(store.clone());
+        assert_eq!(
+            copy_ref_on(&fresh, vol, "head", "rig-base").await,
+            Ok(Copied::Made(head))
+        );
+        let after = ObjectRefStore::new(store.clone());
+        assert_eq!(named(&after, vol, "rig-base").await, Some(head));
+        let listed = after.list(vol).await.expect("list");
+        assert_eq!(listed.len(), before.len() + 1);
+        for (n, v) in &before {
+            assert!(
+                listed.iter().any(|(m, w)| m == n && w.commit == v.commit),
+                "{n} changed"
+            );
+        }
+        // head moves on; rig-base stays.
+        let moved = new_head(&store, vol, 3).await;
+        let later = ObjectRefStore::new(store.clone());
+        assert_eq!(named(&later, vol, "rig-base").await, Some(head));
+        assert_eq!(named(&later, vol, "head").await, Some(moved));
+        assert_eq!(
+            copy_ref_on(&later, vol, "head", "rig-base").await,
+            Ok(Copied::There)
+        );
+        assert_eq!(named(&later, vol, "rig-base").await, Some(head));
+        assert_eq!(
+            copy_ref_on(&later, vol, "snap/none", "rig-x").await,
+            Ok(Copied::Absent)
+        );
+        assert_eq!(named(&later, vol, "rig-x").await, None);
+        assert!(copy_ref_on(&later, vol, "head", "head").await.is_err());
+    }
+
+    #[test]
+    fn copy_ref_says_what_it_did() {
+        let c = [3u8; 32];
+        assert_eq!(
+            copied_said("head", "rig-base", &Copied::Made(c)),
+            (format!("ref\tcopied\thead\trig-base\t{}", hex(&c)), 0)
+        );
+        assert_eq!(
+            copied_said("head", "b", &Copied::Absent),
+            ("ref\tnone\thead".into(), 3)
+        );
+        assert_eq!(
+            copied_said("head", "b", &Copied::There),
+            ("ref\tthere\tb".into(), 6)
+        );
+    }
+
+    #[test]
+    fn log_and_copy_ref_take_their_options() {
+        let base = |cmd: &str, more: &[&str]| {
+            let mut v: Vec<String> = [cmd, "--endpoint", "e", "--bucket", "b", "--volume", "v"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            v.extend(more.iter().map(|s| s.to_string()));
+            parse(&v)
+        };
+        assert!(base("log", &[]).is_ok());
+        assert!(base("copy-ref", &["--ref", "head", "--to", "rig-base"]).is_ok());
+        assert!(base("copy-ref", &["--ref", "head"]).is_err());
+        assert!(base("copy-ref", &["--to", "x"]).is_err());
     }
 
     #[tokio::test]

@@ -82,6 +82,15 @@ async fn the_first_cut_goes_up_whole_and_the_next_as_a_delta_onto_it() {
         "a whole cut reads every block, 8 a slice"
     );
     let uploaded = fx.assert_uploaded(7, "the first cut").await;
+    // A `complete` volume's swap writes the row's version 2, with no
+    // token (S-4 of #212's review): node B, `cut_watch.py` and every rig
+    // on a `complete` volume read that version.
+    let bytes = fx.row_bytes().await.expect("the row");
+    assert_eq!(
+        (bytes.len(), &bytes[..2]),
+        (66, &[2u8, 0][..]),
+        "a complete volume writes version 2"
+    );
     assert_eq!(
         uploaded.row.map(|row| row.cut),
         Some(CommittedCut {
@@ -417,7 +426,8 @@ async fn after_a_row_of_version_1_the_first_commit_is_whole_and_writes_version_2
         fx.uploaded().await.row,
         Some(skyzfs_upload::Named {
             cut: named.cut,
-            commit: None
+            commit: None,
+            token: None
         }),
         "a row of version 1 reads as naming no commit"
     );
