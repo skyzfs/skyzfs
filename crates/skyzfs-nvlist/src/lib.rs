@@ -367,8 +367,9 @@ pub enum LabelError {
     /// The two pairs differ and the even pair (labels 0 and 2) is at
     /// group 0, the group of a label written before the device's first
     /// sync (`vdev_label_init`). OpenZFS 2.4.1 takes the first label it
-    /// reads at group 0 as it is, whatever the other labels hold
-    /// (`vdev_label_read_config`), where this rule would take the newest
+    /// reads, when that one is at group 0, as it is, whatever the other
+    /// labels hold (`vdev_label_read_config`; a later label at group 0 it
+    /// skips once it holds one), where this rule would take the newest
     /// pair not above the cut's group: refused, so that a restore never
     /// reads another configuration than ZFS would. Given at label 0.
     UnsyncedFirst,

@@ -1016,8 +1016,9 @@ fn every_recorded_cut_reads_its_labels() {
             other(35, "guid")
         ]
     );
-    assert!(cuts > 300, "{cuts} cuts");
-    assert!(between > 0, "no cut between the even and odd labels");
+    // Exact, so that a fixture changed or a cut the parse drops shows.
+    assert_eq!(cuts, 324, "recorded cuts");
+    assert_eq!(between, 37, "cuts read with the two pairs differing");
 }
 
 #[test]

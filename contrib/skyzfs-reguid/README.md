@@ -55,7 +55,12 @@ Two means, each sufficient alone (cases G and N below):
    `zfs_file_open`; the program wraps it at link time and refuses every
    path but the clone's, before it is opened. The clone's path is the
    one leaf the configuration may have: a configuration with any other
-   leaf, or an interior vdev, is refused before the import (case L).
+   leaf, or an interior vdev, is refused before the import (case L),
+   and so is a one leaf that is a log device (`is_log` set: the clone
+   would be a copy of the original's log, case O). The clone itself is
+   opened with `O_EXCL`, so while anything holds it exclusively, a
+   pool the kernel has imported on it above all, the open fails with
+   EBUSY and the import with it, having written nothing (case X).
    This is the only guard inside the process for the log, cache and
    spare devices, which libzpool opens by the paths in the pool's own
    configuration during the load, whatever the given configuration

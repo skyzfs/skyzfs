@@ -37,6 +37,9 @@
 #   O     data, log, cache, spare;  placeholders     guarded    the host    refused  no
 #         the clone a copy of the
 #         log device
+#   X     data, log, cache, spare   placeholders     guarded    the host    refused  no
+#                                   (the clone held
+#                                   exclusively)
 #
 # "Placeholders": the label's top vdev, its path the clone's, and the
 # "missing" placeholder for every other top-level vdev, with empty
@@ -58,7 +61,11 @@
 # the tool admits one leaf only and refuses it before spa_import. O's
 # clone is a copy of the original's log device, not its data device, so
 # the configuration's one leaf is a log (is_log set): the tool refuses
-# it before spa_import.
+# it before spa_import. X is G with the clone held by an exclusive open
+# of another process, as a pool the kernel has imported holds it: the
+# resolver's own open, with O_EXCL, fails with EBUSY, so the import
+# fails having read nothing, and neither the original nor the clone
+# changes.
 #
 # First a line "args exit=0": device numbers and GUIDs that do not parse
 # (a sign, a space, 0x, a number past 2^32 - 1 in MAJOR:MINOR or past
@@ -82,7 +89,7 @@ set -uo pipefail
 tool=$1 zdb=$2 work=$3
 shift 3
 cases=("$@")
-[ ${#cases[@]} -eq 0 ] && cases=(A E G N R P I M L O)
+[ ${#cases[@]} -eq 0 ] && cases=(A E G N R P I M L O X)
 
 new_guid=4242424242424
 status=0
@@ -201,7 +208,7 @@ trial() {
 	}
 
 	local bin="$tool-unguarded"
-	case $case in G | R | P | I | M | L | O) bin=$tool ;; esac
+	case $case in G | R | P | I | M | L | O | X) bin=$tool ;; esac
 	local rc
 	if [[ $case =~ ^[NRP]$ ]]; then
 		local root="$dir/root"
@@ -224,9 +231,37 @@ trial() {
 			>"$dir/run.txt" 2>&1
 		rc=$?
 	else
+		local holder='' before=''
+		if [ "$case" = X ]; then
+			before=$(sha256sum <"$dir/clone/data")
+			# shellcheck disable=SC2016 # python's own string
+			python3 -c 'import os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_EXCL)
+print("held", flush=True)
+time.sleep(600)' "$clone" >"$dir/hold.txt" 2>&1 &
+			holder=$!
+			for _ in $(seq 100); do
+				grep -q '^held$' "$dir/hold.txt" && break
+				sleep 0.1
+			done
+			if ! grep -q '^held$' "$dir/hold.txt"; then
+				echo "$case the clone could not be held exclusively"
+				cat "$dir/hold.txt"
+				kill "$holder" 2>/dev/null
+				return 1
+			fi
+		fi
 		strace -f -ff -o "$dir/strace" "$bin" run "$dir/clone/config" \
 			"$devclone" "$pg" "$new_guid" clonep >"$dir/run.txt" 2>&1
 		rc=$?
+		if [ -n "$holder" ]; then
+			kill "$holder" 2>/dev/null
+			wait "$holder" 2>/dev/null
+			if [ "$(sha256sum <"$dir/clone/data")" != "$before" ]; then
+				echo "  $case: the clone changed although the tool could not open it" >&2
+				return 1
+			fi
+		fi
 	fi
 
 	local line="$case exit=$rc" touched=0 opens named
@@ -279,7 +314,7 @@ trial() {
 	local want_touch=0 want_ok=1
 	case $case in
 	A | E) want_touch=1 want_ok=- ;;
-	I | L | O) want_ok=0 ;;
+	I | L | O | X) want_ok=0 ;;
 	esac
 	if [ "$touched" != "$want_touch" ]; then
 		echo "  $case: expected touched=$want_touch, got $touched" >&2
@@ -296,9 +331,21 @@ trial() {
 		local why=$'^identity\tfailed\t'
 		[ "$case" = L ] && why=$'^config\tfailed\tnot one leaf$'
 		[ "$case" = O ] && why=$'^config\tfailed\tthe leaf is a log device$'
+		# X reaches spa_import, and the resolver refuses its opens of the
+		# clone (libzpool may try more than once): every line of the
+		# resolver is that refusal, and the import fails.
+		local early=$'^(resolver|import)\t'
+		if [ "$case" = X ]; then
+			why=$'^resolver\trefused\t'"$clone"$'\topen: Device or resource busy$'
+			early=$'^import\tok'
+			if grep $'^resolver\t' "$dir/run.txt" | grep -qv "$why" ||
+				! grep -q $'^import\tfailed' "$dir/run.txt"; then
+				early=.
+			fi
+		fi
 		if [ "$rc" != 1 ] || ! grep -q "$why" "$dir/run.txt" ||
-			grep -qE $'^(resolver|import)\t' "$dir/run.txt"; then
-			echo "  $case: expected a refusal before spa_import" >&2
+			grep -qE "$early" "$dir/run.txt"; then
+			echo "  $case: expected a refusal before spa_import (X: of the resolver's open, and the import failed)" >&2
 			sed 's/^/    /' "$dir/run.txt" >&2
 			return 1
 		fi
