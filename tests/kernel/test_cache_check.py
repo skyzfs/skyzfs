@@ -427,6 +427,21 @@ class KillRows(unittest.TestCase):
                              'ERROR')
             self.assertEqual(verdicts(cc.judge_course(facts('swap:1', **{fact: seed})))[key], 'FAILED')
 
+    def test_the_row_must_be_heads(self):
+        """#220's review, P2: a token counts only on a row whose commit
+        is the head read with it. Both rows are read with no serve
+        running, so another commit is FAILED."""
+        for key, fact, head in (('kill_row_v3', 'kill_row', H[2]), ('end_row_v3', 'end_row', H[4])):
+            tok = '0a' * 16
+            for text, want in (
+                    (f'head\tnone\nrow\tuploaded\t9\t39\nrow_commit\t{head}\nrow_token\t{tok}\n', 'FAILED'),
+                    (row_text(head, 9, tok, commit=H[0]), 'FAILED'),
+                    (row_text(head, 9, tok, commit=H[6]), 'FAILED'),
+                    (f'head\t{head}\t9\nrow\tuploaded\t9\t39\nrow_token\t{tok}\n', 'ERROR')):
+                v = verdicts(cc.judge_course(facts('swap:1', **{fact: text})))
+                self.assertEqual(v[key], want, (key, text))
+            self.assertIn(cc.short(head), dict((k, x) for k, _, x in cc.judge_course(facts('swap:1')))[key])
+
     def test_the_token_is_in_the_line(self):
         d = {k: x for k, _, x in cc.judge_course(facts('swap:1'))}
         self.assertIn('1b' * 16, d['kill_row_v3'])
@@ -604,7 +619,7 @@ class NoDescent(unittest.TestCase):
     def nf(self, **kw):
         f = {'seed_head': H[0], 'base_ref': H[0], 'vol1': H[0], 'seed_sums': dict(SEED_SUMS),
              'read_sums': dict(SEED_SUMS), 'moved': H[7], 'row_commit': H[7], 'c_row_token': '0a' * 16,
-             'c_row_head': H[5], 'seed_row_token': 'none', 'seed_row_cut': True,
+             'c_row_head': H[5], 'c_row_commit': H[5], 'seed_row_token': 'none', 'seed_row_cut': True,
              'state': {'upload_state': 'no_descent', 'upload_eviction': 'stopped', 'upload_checked': 'no_descent'},
              'after_head': H[7]}
         f.update(kw)
@@ -613,7 +628,7 @@ class NoDescent(unittest.TestCase):
     def details(self, **kw):
         f = {'seed_head': H[0], 'base_ref': H[0], 'vol1': H[0], 'seed_sums': dict(SEED_SUMS),
              'read_sums': dict(SEED_SUMS), 'moved': H[7], 'row_commit': H[7], 'c_row_token': '0a' * 16,
-             'c_row_head': H[5], 'seed_row_token': 'none', 'seed_row_cut': True,
+             'c_row_head': H[5], 'c_row_commit': H[5], 'seed_row_token': 'none', 'seed_row_cut': True,
              'state': {'upload_state': 'no_descent', 'upload_eviction': 'stopped', 'upload_checked': 'no_descent'},
              'after_head': H[7]}
         f.update(kw)
@@ -642,6 +657,15 @@ class NoDescent(unittest.TestCase):
         for rc in (None, H[6]):
             got = self.nf(row_commit=rc)
             self.assertEqual((got['nodesc_moved'], got['nodesc_no_commit']), ('ERROR', 'ok'))
+
+    def test_c_row_must_be_heads(self):
+        """#220's review, P2. C still serves when node B reads its row,
+        so a row of another commit is no evidence (ERROR); no head is
+        FAILED."""
+        self.assertEqual(self.nf(c_row_commit=H[6])['nodesc_row_v3'], 'ERROR')
+        self.assertIn('no evidence', self.details(c_row_commit=H[6])['nodesc_row_v3'])
+        self.assertEqual(self.nf(c_row_head=None)['nodesc_row_v3'], 'FAILED')
+        self.assertEqual(self.nf(c_row_commit='missing')['nodesc_row_v3'], 'ERROR')
 
     def test_c_row_must_be_of_version_3(self):
         """A cache volume's own row names a token (version 3, #212):
