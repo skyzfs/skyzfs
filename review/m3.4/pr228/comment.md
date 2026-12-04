@@ -2,22 +2,23 @@
 
 **Verdict: nothing blocks.** Each of D7, D8, N1 to N9, the D4 nit and S1 from #224's second look is settled. So are the automated reviewer's two P2s on #224 (a "dropped N events" notice, an eid gap).
 
-- **Tests.** Each fix but one has a test that fails when the fix is reverted (39 plants, one at a time; table below). The one without is the gap half of D8 as extended (finding 1).
+- **Tests.** Each fix but one has a test that fails when the fix is reverted (about forty plants, one at a time; table below). The one without is the gap half of D8 as extended (finding 1).
 - **On a real kernel.** The push's rig on ubuntu-26.04 is green and its table holds every line. I re-judged with this head's judge:
   - that artifact;
   - the four images' artifacts of #224's dispatch.
 
   All five end with exit 0.
-- **What I would do before the merge.** Neither of these blocks:
+- **What I would do before the merge.** None of these blocks:
+  - answer the automated reviewer's new P2 on `reguid_check.py:504` ([thread](https://github.com/skyzfs/skyzfs/pull/228#discussion_r4798244622)). It is my finding 2, and I agree with it: a cheap fix of a wrong ERROR, not a wrong ok;
   - add the test of finding 1;
   - dispatch the four images, as the description says it will. The two shell changes have so far run only on ubuntu-26.04 amd64.
-- **CI.** See the CI section at the end.
+- **CI.** Green on every job that ran. The kernel probe, the replay rig and the daemon rig were cancelled within a minute of their start, as on #224. Details are in the CI section at the end.
 
 The base is `zfs-topology` at 4079bb3; the merge base is ebd46bd. The head did not move while I reviewed.
 
 ### The three questions
 
-**1. "Whole capture": is the rule right?** Yes. I found no case that gives a wrong ok. The one way I know to get a wrong ERROR is finding 2.
+**1. "Whole capture": is the rule right?** Yes, with one exception, finding 2, which can give a wrong ERROR. I found no case that gives a wrong ok.
 
 - **A quiet pool reads ok, and should.**
   - The "before" capture is never empty on the rig: it holds pool_create, config_sync and the history events. An empty one is ERROR (`test_a_before_capture_with_no_event`).
@@ -70,16 +71,19 @@ None blocks. Most severe first.
      - `test_a_cut_capture_with_the_originals_events_is_a_verdict` covers 141, 124, the bound and a dropped notice.
      - The record-without-an-eid case is covered only because the bound case's filler lines have no eid.
    - **The code is right today.** Both a fixture and the real artifact with an io ereport two eids past the last give FAILED and exit 1.
-   - **Why it matters.** The description says "every events check" was planted and caught. That is true of the checks, not of D8's extension to gaps, which the coordinator's question (2) names.
+   - **Why it matters.** The description says "every events check" was planted and caught. That is true of the checks, but not of D8's extension to gaps, which the description lists as done ("I went a little beyond D8").
    - **The fix.** Add a case to that test: the original's event after an eid gap (for example 0x6 after 0x3), and one with a record without an eid that is not filler.
-2. **A whole capture can read as not whole, a wrong ERROR (exit 2).** Unlikely. Uncertain.
-   - **Where.** `reguid_check.py:504`.
-   - **How it could happen.** This is from my reading of OpenZFS's `zfs_zevent_post`; I did not check it against the source in this review.
-     - The eid is taken with an atomic increment before `zevent_lock` is taken. So two threads that post at once can put their events in the queue in the reverse order of their eids.
-     - An event dropped after its eid was taken (too large, or no memory) leaves a hole.
+2. **A whole capture with two eids out of order is ERROR (exit 2), a wrong ERROR.** Its code is certain; how often it happens is not known.
+   - **Where.** `reguid_check.py:504`. The automated reviewer posted the same finding on this line after I wrote mine ([thread](https://github.com/skyzfs/skyzfs/pull/228#discussion_r4798244622)). It cites OpenZFS 2.4.1's `fm.c`; I could not open the source from this review.
+   - **How it happens.** `zfs_zevent_post` takes the eid with an atomic increment before it takes `zevent_lock`.
+     - So two threads that post at once can queue their events in the reverse order of their eids. `zpool events` prints them in queue order.
+     - The rig's import window has events from more than one thread (the ioctl's `pool_import`, the sync thread's history events), so this can happen on a healthy run.
    - **The judge's answer.** A reversed pair reads "eids not consecutive: 0x3e after 0x3c, 0x3d after 0x3e", and the line is ERROR (data plant on the real artifact).
-   - **The evidence so far.** None of the 15 real captures I read (five runs, three captures each) is out of order or has a hole. It errs on the safe side.
-   - **If it ever shows.** Compare the sorted set of eids with the range from the first to the last, and take `last` as the largest eid. That accepts a reversal; a hole stays ERROR.
+   - **The evidence so far.** None of the 15 real captures I read (five runs, three captures each) is out of order. It errs on the safe side: a red rig, never a wrong ok.
+   - **The fix.** Check that the eids have no duplicate and that their sorted set covers the range from the smallest to the largest. Then take the "before" capture's `last` as its largest eid, not its last record's.
+     - The last step matters. With "before" read as `[1, 3, 2]`, a `pool_import` at eid 3 would otherwise count as newer than `last` = 2.
+     - A hole stays ERROR: an event dropped after its eid was taken cannot be told from a lost one.
+     - Add a test with a reversed pair in each capture.
 3. **`premise_strace_follows` passes when SPAWN reads nothing.** Low.
    - **Where.** `reguid_check.py:173`, `:338-348`, `:709-712`. Certain about the code; speculative about the trigger.
    - **The scenario.** strace's line for a clone changes (for example a decorated return value). The line then reads "0 tids spawned, 0 with no file of their own", which is ok.
@@ -160,8 +164,43 @@ shellcheck 0.9.0 on `reguid-rig.sh` with `tests/lib/lim.sh` and `tests/kernel/bl
 
 ### What I could not verify
 
-- **OpenZFS's own code for the eid order** (finding 2). I did not read it in this review.
+- **OpenZFS's own code for the eid order** (finding 2). I could not open it from this review. The automated reviewer's thread cites the lines.
+- **Whether finding 2 has happened on a runner.** It has not in the 15 captures I read. How often it would happen is not known.
 - **The two shell changes on ubuntu-24.04 and on arm64.** They have run only on ubuntu-26.04 amd64. I checked the single `setpriv` line locally, in a container that is not a runner. Its parts were already used on all four images in #224 (`setpriv --bounding-set`, dash).
 - **A drop, a gap or a cut on a kernel.** None happened, so the judge's FAILED and ERROR sides rest on the tests and on the data plants above.
 
 ### CI at 6bf500c
+
+I read it at 10:03 UTC, when every job had ended. Times are UTC, start to end.
+
+| Workflow (run) | Job | Result | Time |
+|---|---|---|---|
+| skyzfs-ci, push ([47307752601](https://github.com/skyzfs/skyzfs/actions/runs/47307752601)) | gate | success | 09:34:32 to 09:34:35 |
+| | lint | success | 09:36:12 to 09:49:50 |
+| | unit-arm64 | success | 09:40:20 to 09:52:28 |
+| | test | success | 09:42:43 to 09:58:44 |
+| ci ([47307823722](https://github.com/skyzfs/skyzfs/actions/runs/47307823722)) | changes | success | 09:42:56 to 09:43:01 |
+| | shellcheck | success | 09:43:02 to 09:43:54 |
+| | chart-lint | success | 09:44:41 to 09:44:49 |
+| | s3-backends | success | 09:45:01 to 09:49:11 |
+| | lint | success | 09:45:06 to 09:55:08 |
+| | test | success | 09:44:56 to 10:00:04 |
+| | unit-arm64 | success | 09:44:38 to 10:01:35 |
+| coverage ([47307823797](https://github.com/skyzfs/skyzfs/actions/runs/47307823797)) | changes | success | 09:40:01 to 09:40:05 |
+| | coverage | success | 09:44:55 to 10:02:57 |
+| | Publish badges | skipped | |
+| e2e ([47307823949](https://github.com/skyzfs/skyzfs/actions/runs/47307823949)) | changes | success | 09:40:07 to 09:40:17 |
+| | e2e-tier-a | success | 09:44:43 to 09:49:24 |
+| skyzfs-reguid-rig, push ([47307752578](https://github.com/skyzfs/skyzfs/actions/runs/47307752578)) | the check (no kernel) | success | 09:41:23 to 09:41:29 |
+| | reguid, ubuntu-26.04 | success | 09:40:02 to 09:42:44 |
+| skyzfs-kernel-probe ([47307823763](https://github.com/skyzfs/skyzfs/actions/runs/47307823763)) | ubuntu-24.04, ubuntu-26.04 | cancelled | at 09:35:13 |
+| | kernel against flag | success | 09:44:34 to 09:44:41 |
+| skyzfs-replay-rig ([47307823813](https://github.com/skyzfs/skyzfs/actions/runs/47307823813)) | every job | cancelled | at 09:35:14 |
+| skyzfs-daemon-rig ([47307823958](https://github.com/skyzfs/skyzfs/actions/runs/47307823958)) | every job | cancelled | at 09:35:12 |
+
+**The three cancelled workflows.** They start because the pull request touches `tests/kernel/`. None of them runs or sources a file this pull request changes (the reguid rig, its judge and tests, its workflow). Their cancellation hides no verdict on this change. Whether "cancelled" is acceptable at the merge is the lead's call, as on #224.
+
+**The automated reviewer.** One P2 at 6bf500c (finding 2), unanswered when I read it at 10:03.
+
+---
+_Generated by [Claude Code](https://claude.ai/code)_
