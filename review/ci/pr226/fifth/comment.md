@@ -14,7 +14,7 @@ VERDICT_FILL
   - `busy_check` never runs when the export fails.
   - `busy_failed` is unchanged. Writing the last row before the hook delays the hook, but the hook compares the clear with the try's start, so the delay cannot make a 1. I re-ran D6's fixture: a clear during the last try still gives 2, and a clear before it 1.
 - **D6, D5 and N7 stay closed.** `busy_failed`, `cut_summary.py` and N7's message are unchanged, and their tests pass.
-- **Plants:** PLANTCOUNT_FILL
+- **Plants:** 12, each alone. 10 were caught. The 2 that survive are harmless for every value the recorder can write (N8 is a nit about one of them).
 
 ---
 
@@ -90,7 +90,22 @@ I ran the head's `busy_check` on crafted rows, with the marks taken from the ker
 
 Each was made alone in the head's `cut-record.sh`, run against `test_cut_record.sh`, and restored with `git checkout`.
 
-PLANTS_FILL
+| plant | result |
+|---|---|
+| D7: every row counts again | caught, 5 FAIL |
+| D7: a try at `busy-held` not counted (`>`) | caught, 1 FAIL |
+| D7: a try at `busy-releasing` counted (`<=`) | caught, 1 FAIL |
+| D7: no number check on the marks | caught, 1 FAIL |
+| D7: no ERROR when none is inside (no `rc=2`) | caught, 2 FAIL |
+| D7: no number check on the row's start | **survives**, harmless: `-`, empty and `x` convert to 0 and fall before the hold. Only a value like `1796378536.0x`, which `date` cannot write, would count |
+| D7: `$7` in place of `$NF` | **survives**: the two differ only on a row with a tab inside a field (N8) |
+| D8: a row with no time | caught, 1 FAIL |
+| D8: an unknown time written empty, not `-` | caught, 1 FAIL |
+| D8: no row for the last refusal | caught, 1 FAIL |
+| D8: the last row's wait empty, not `-` | caught, 1 FAIL |
+| D8: a row for "another failure" too | caught, 7 FAIL |
+
+**N8 (nit).** `export_held` squeezes tabs out of the fuser field but not out of the processes' field (`cut-record.sh:412`, `tr -s ' \n' ' '`). So a tab in a ZFS command's arguments adds a field to the row. `$NF` keeps the start right, but no test holds that, which is why the `$7` plant survives. The simplest fix is `tr -s ' \t\n' ' '` there too.
 
 ### Run locally at 5ff5d74
 
