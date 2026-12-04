@@ -4,7 +4,12 @@
 
 One finding in the codec needs the lead's decision (1 below). `read_labels` refuses about one recovery point in eight, every time for the same reason: the cut is taken between ZFS's even and odd label writes. I do not count it as blocking this pull request, because nothing calls `read_labels` yet and the refusal fails closed. It does block the agent's package from using `read_labels` as written. One latent use-after-free in the tool should be fixed (2). Everything else is a suggestion.
 
-It cannot be called ready to merge yet. CI on the head is not finished (list at the end), and the trials and the kernel rig ran at 8275434, not at the head (see "CI").
+It is not ready to merge yet, for two reasons:
+
+- **CI at the head is red.** One job failed: the agent rig's `rt`. Its one failed pin is in the agent's retain logic, which this pull request does not touch, and the evidence points to a race between the rig and the agent on the base (see "CI"). It still has to be rerun green, or ruled on by the lead.
+- **CI at the head is not finished.** Several jobs are still running.
+
+The trials and the kernel rig ran at 8275434, not at the head; the difference does not touch the tool or the codec (see "What I could not verify").
 
 ### Defects
 
@@ -67,7 +72,7 @@ It cannot be called ready to merge yet. CI on the head is not finished (list at 
 
 5. **`run` has never met the device it will meet in production.**
    - skyzfsd's ublk devices have 4096-byte logical blocks (`logical_bs_shift` 12 in `crates/skyzfs-ublk-sys/src/queue.rs`). The trials and the kernel rig give the clone a loop device with 512-byte sectors.
-   - The kernel rig (#224) also creates its pool without `-o ashift=12`, so it gets ashift 9 on 512-byte loops, against §6.2's `ashift=12`.
+   - The kernel rig (#224) also creates its pool without `-o ashift=12`, so ZFS picks ashift 9 for its 512-byte loops, against §6.2's `ashift=12`.
    - Under O_DIRECT a 4096-byte-logical device refuses I/O that a 512-byte one takes, and libzpool aborts on EINVAL. That is the failure the description already met in `create`.
    - Suggestions: `losetup -b 4096` for the clone in G, P and the rig, and `ashift=12` in the rig.
    - I could not test this here (no block devices).
@@ -125,7 +130,7 @@ It cannot be called ready to merge yet. CI on the head is not finished (list at 
 
 - **The rewrite, crash safety, and a pool in use.**
   - *The rewrite.* The tool writes only through libzpool's own syncs (`spa_vdev_remove`, `spa_change_guid`, `txg_wait_synced`, `spa_export`), so a crash mid-run leaves the clone in a state ZFS can open at its last group.
-  - *Refusals after the import.* Except for the checkpoint refusal, which exports, these return 1 with the clone imported and partly changed. The notes have the agent delete the clone on anything but `lists ok` and exit 0; that is required, not optional.
+  - *Refusals after the import.* Except for the checkpoint refusal, which exports, these return 1 with the clone imported and partly changed. The description has the agent load the clone only on `lists ok`. Its package must also treat a clone on any other outcome as spoiled and never run the tool on it again; that is required, not optional.
   - *A pool still in use.* By design the tool makes no in-use check (the agent's package), beyond the device-number match. The checkpoint is checked only after the import.
 - **The codec.**
   - *Strict decoding.* Decoding checks the encode and decode sizes, padding, NUL bytes and UTF-8 in names and strings, duplicate names, and a depth of 20. It bounds pre-allocation by what remains of the input, so a huge count is refused before anything is allocated. A truncated or nested stream fails with an error, never a panic. There is no `unwrap` outside the tests.
@@ -151,22 +156,27 @@ It cannot be called ready to merge yet. CI on the head is not finished (list at 
 - **The trials and rig at the head.** Neither workflow is on the base: they come with #224. So neither ran at ff46580. The head differs from 8275434 only by the merge of #222, which touches `tests/kernel/cut-record.sh` and `tests/kernel/test_cut_record.sh` and not the tool or the codec, so those runs stand for this code.
 - **ZED.** Its reaction to the copied `devid` and `phys_path` (N8) is untested, as the description says.
 
-### CI at the head (ff46580, checked at 07:40 UTC)
+### CI at the head (ff46580, checked at 07:43 UTC)
 
-- **Completed.** Everything completed so far is green, among them:
+- **Failed: the agent rig's `the agent through skyzfsd, rt, ubuntu-26.04`** ([job](https://github.com/skyzfs/skyzfs/actions/runs/47287916567/job/144889062716), exit 1).
+  - *The failure.* Every line is ok or CAUGHT but one: `pin_A-old_left: FAILED: the record had skz-20261204T073446Z given up why=- left=-`. The case's `given-up.txt` in the artifact shows the record still at `phase=abandoning`.
+  - *The race.* I placed the stamps on one clock: the case's trace (`trace.tsv`) has its own clock, and two `begun_ms` anchors agree on the offset to wall time within about 1 ms. On that clock, the rig saw the line `abandoned skz-20261204T073446Z too-old` 6 ms after the agent's `abandon before` point and about 135 ms before its `abandon after`. So the line was out before the record held the `abandoned` entry. The rig reads the record "once its line is out" (`ret_aold` in `tests/kernel/agent-record.sh`), so its dump caught the step half done.
+  - *Not this pull request.* This pull request changes no agent code; the rig ran only because `Cargo.toml` and `Cargo.lock` changed. `rt` passed on the other runs today that completed it (runs 47282046932, 47273617940, 47273537523 and 47269169782).
+  - *What it needs.* I read it as a race on the base, in the agent's order of output and record or in the rig's premise. It is for the testing session and the lead, not a verdict on this pull request. The job still needs a rerun (or the lead's ruling) before this can merge.
+- **Completed green.** Everything else completed so far, among them:
   - `skyzfs-ci` (lint, test, unit-arm64);
   - `e2e-tier-a`;
   - the control, cache, cut, publish, restore and node B rigs;
-  - the agent rig's a1, a2, b, d, f and fz;
+  - the agent rig's a1, a2, b, bd, d, f, fz and r;
   - shellcheck, chart-lint, s3-backends and the k3s smokes.
 - **Still running.**
   - `coverage`;
   - `ci.yml`'s `test` and `unit-arm64`;
   - the daemon rig (`ubuntu-24.04, daemon`, `ubuntu-26.04, daemon`, `ubuntu-26.04-arm, daemon`);
-  - the agent rig's `bd`, `k`, `r` and `rt`.
-- **Base and merge.** The base has moved to 15300fd. The pull request still merges cleanly (`mergeable_state` unstable, from the running checks).
+  - the agent rig's `k`.
+- **Base and merge.** The base has moved to 15300fd. The pull request still merges cleanly (`mergeable_state` unstable).
 
-Nothing blocks the merge on my side once those finish green. Finding 1 should reach the lead before the agent's package starts on `read_labels`.
+Nothing in this pull request blocks its merge on my side. It can merge once `rt` is green on a rerun (or the lead rules on it) and the running jobs finish green. Finding 1 should reach the lead before the agent's package starts on `read_labels`.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
