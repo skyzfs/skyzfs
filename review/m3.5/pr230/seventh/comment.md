@@ -1,0 +1,37 @@
+## Review, seventh look, head 5fe5cf4 (one commit after 898357b)
+
+**B1, B2, B3, S1 and T1 of the sixth look are fixed. One finding, D1, is for the lead to decide: whether it blocks or §5.4 is limited to lexical paths. Nothing else blocks.**
+
+### D1 (for the lead; a defect against §5.4's wording, not new in this commit and not a regression). A symlink inside a mounted member takes a mount out of the altroot
+`plan::resolve` (`plan.rs:762-765`), the mount step (`run.rs:942-952`) and the browse (`run.rs:1177-1186`) check the place lexically. `mount(2)` follows symlinks in every component of the target, and so do libzfs's `lstat`/`mkdirp` and the browse's `create_dir_all`; an absolute symlink is not rebased under the altroot, and a relative one with enough `..` climbs out of it.
+- Scenario: member `tank/a` (mount point `/srv/a`) holds at t `link -> /mnt/big`. Member `tank/a/x` has the mount point `/srv/a/link/data`. `resolve` passes `/alt/srv/a/link/data`; `tank/a` mounts first; then `tank/a/x` mounts at `/mnt/big/data` on the node (overlay is on by default on Linux, so also over the original's mounted dataset). The browse does the same, read-only. `mkdir -p` through both kinds of symlink created the directories outside the altroot in a scratch demo.
+- Certain as a mechanism. Realistic where members' content is written by someone less trusted than the node's root (a container, a tenant), or by an admin's absolute convenience symlink on a mount path.
+- §5.4's promises ("never mount at the original's paths", "every mount point resolves under it") are unqualified, and B1 was blocking for the lexical form of the same escape. My view: block, or limit §5.4 in writing to lexical paths and make the symlink case a named follow-up.
+- Fix: before each step that mounts (in the restore, before the `canmount` set or inherit, which mounts through libzfs, and before `zfs mount`; in the browse, before `create_dir_all`), walk the target from the altroot with `lstat`, or `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`, refuse any existing component that is a symlink, and unmount what the step mounted on a refusal part way.
+- The rationale in the comment at `plan.rs:762-764` and in the PR's answer ("a symlink under the altroot is outside what the agent can see before mounting") is wrong: the agent mounts one member at a time, so it can inspect the next target once its parents are mounted.
+
+### Test gap (does not block)
+**T1.** The check of ZFS's value (`run.rs:946`, `.chain(once(&zfs))`) and the claim that a control never passes it (`run.rs:977-978`) are untested: planting "ZFS value unchecked" and "outside check passed by a `--skip` control" both survived. Without controls the `differ` refusal covers a climbing ZFS value under a place that does not climb; under `--skip=properties` the value check is the only guard. A probe: `case()`, `set_clone_local(new/c, mountpoint, "/../data")`, `skip={"properties"}`; planted, the restore returns `Ok` and runs `mount new/c`; unplanted it fails with "not under the altroot" and mounts nothing.
+
+### Suggestions
+- **S1.** The premise checks a different set of places from the mount step and the browse. It misses received places and places inherited from a member whose `canmount` is not `on`: those are refused only after `add-log` (exit 1), the situation review D7 moved refusals before the log to avoid. Probe: `tank/a` with `canmount=off` and mount point `/../srv`, so `tank/a/b` inherits `/../srv/b`: the premise passes, `add-log` runs, the mount step fails. Conversely it refuses a member whose received `canmount` is `off`, or a manifest member missing from the clone, with a climbing local mount point, where the browse returns `Ok` without mounting it. Suggest the premise call `plan::places(m, pool, received, received_canmount)` over the found members, with the received values read before the log, and check `under` on each: one function for the premise, the mount step and the browse.
+- **S2.** `same_place("/../data", "/data")` is true because `tidy_place` drops the climb flag; safe only because the outside check runs first. Comparing `(parts, climbed)` would make the two independent.
+- **S3 (not in this commit).** `--altroot` need only be absolute (`program.rs:870-875`, `965`). With `--altroot /` or `/x/..`, `strip_altroot` passes every value through and `under` accepts every place: the clone mounts at the original's paths. Suggest refusing an altroot that resolves to `/` or contains `.` or `..`.
+- **S4.** The fake does not model activation. If its `inherit -S` of a count limit (and a set of a non-none count limit) turned `enabled` into `active`, the `enabled` cases could assert the feature still reads `enabled`: a direct check of "never activates". No test shows that a failed feature read ends the restore before `add-log`.
+- Nits: "N of the members' places" counts entries, not members (one member can be listed twice if ZFS spells the path differently); the same condition is Failed (exit 1) in the restore and Refused (exit 5) in the browse, which matches the existing `differ` and `under` mappings.
+
+### Checked
+- **`resolve`:** correct for `.`, `..` (a climb above the root is refused), `//`, a trailing slash, `/`, and names that only contain dots (`..c`, `...`, `.hidden`). `legacy`, `none` and `-` pass through unchecked; an empty value is refused. `tidy_place`, `same_place`, `place_order` (so `mount_order` and the browse's order) and `under` (premise, mount step, browse) all use it. Only climbing places are newly refused; no legitimate layout is wrongly refused apart from a contrived `/../<altroot>/x`.
+- **Altroot check:** every mounting member's place and ZFS value are checked before the first `canmount` set or inherit and before any `zfs mount`; the refusal says nothing was mounted and leaves the pool as `differ` does; the browse checks every place before its first mount.
+- **B3** matches the ruling (`run.rs:646`): `active` + local (`7`, `0` or none) returned; `received` source never; `enabled` and `disabled` never. S1: one feature read, carried from the premise (`reads == 1` in every case); T1: cases with the feature `enabled`.
+- Gates: fmt clean; clippy `-D warnings` clean on `skyzfs-agent`, `skyzfs-agent-cli` (also `test-hooks`) and `skyzfs-reguid-launch`; tests 477 / 8 / 8 pass.
+- Plants: 22, each alone with a match count of 1; 20 caught (`resolve` keeping or dropping `..`, keeping `.`, the floor off by one both ways; the mount step's or the premise's check removed or moved after the first mount, in restore and browse; `place_order` and `same_place` raw; the browse not using `resolve`; the premise's `canmount` filter inverted or widened; B3 at source `received`, feature `enabled` or `disabled`; the feature read per member or not cached), 2 survived (T1).
+
+### CI at 5fe5cf4 (read 23:58 UTC)
+56 success, 3 skipped, none failed or cancelled; "restore and browse on node B" passed on 26.04 and 26.04-arm. Still running: the daemon rig (24.04, 26.04, 26.04-arm; stand-in 24.04 and 26.04), the replay rig (both layouts), "the agent through skyzfsd" `k` and `rt`, and `coverage`. Codex had posted nothing on 5fe5cf4.
+
+### Verdict
+No finding of mine blocks except D1, which is the lead's call. If the lead limits §5.4 to lexical paths (and names the symlink case a follow-up), I say **can merge** once the running jobs finish green. T1 is worth a test; S1 to S4 can follow.
+
+---
+_Generated by [Claude Code](https://claude.ai/code)_
