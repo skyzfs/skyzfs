@@ -322,6 +322,8 @@ at least 256 MiB today, so in proportion to the volume) and `words_for`. `bins/s
 
 ## N4. The offline GUID tool
 
+> **Superseded in part (lead, 2026-12-04):** the manifest version that records leaf GUIDs, "both are required", the tool "removes any cache or spare" and `manifest.rs` among the files touched are replaced by the ruling at the end of N4's spike sections (design §5.4 at the tip). Cases I and P need loop devices (`st_rdev` is 0 for files): they run on GitHub runners; the spike's `config` subcommand is not in production.
+
 **Decision.**
 
 - *Which libzpool:* built from a pinned OpenZFS tag, linked statically. Not the
