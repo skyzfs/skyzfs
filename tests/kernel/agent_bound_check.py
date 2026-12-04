@@ -697,7 +697,7 @@ def judge_aboundd(name, c, dev_bytes, j):
     c1 = cuts.get(k0 + 1)
     if c1 is not None and str(c1['txg']) != str(g1):
         one_f.append(f"cut {k0 + 1} is of group {c1['txg']}, not {g1}, the one the sync left open for A "
-                     f'(open at the raise: {g0})')
+                     f'(open before the sync: {g0})')
     if c1 is not None and not m1:
         one_f.append(f'cut {k0 + 1} names no block: a cut with nothing written in it came before A\'s')
     elif c1 is not None and len(m1) < a_blocks:

@@ -1,0 +1,836 @@
+#!/usr/bin/env python3
+"""Tests of the clone courses' check (clone_check.py): its readers, and
+each course judged on a directory made here as clone-record.sh leaves
+it, each line passed and failed. No kernel, no node B.
+
+Run: python3 tests/kernel/test_clone_check.py
+"""
+import os
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cache_check as cc  # noqa: E402
+import clone_check as kc  # noqa: E402
+
+H = [f'{k:02x}' * 32 for k in range(1, 12)]
+SRC_ID = '01HZZZZZZZZZZZZZZZZZZZZZZZ'
+SIZE = 512 << 20
+NAME = 'clplain'
+MANIFEST = f'{"a" * 64}  f1\n{"b" * 64}  f2\n'.encode()
+MAN_HASH = 'c' * 64
+STATE = '0f' * 16
+
+
+def snaprow(commit=H[0], length=len(MANIFEST), manifest='matches'):
+    return (f'ref\t{commit}\t3\n'
+            f'snaprow\t{STATE}\t2\t9\t{commit}\t01J0000000000000000000000S\t{length}\t{MAN_HASH}\n'
+            f'manifest\t{length}\t{MAN_HASH}\t{manifest}\n')
+
+
+def of_text(vol, size=SIZE, base=(SRC_ID, H[0])):
+    sb = 'none' if size is None else f'{size}\t{4 << 20}'
+    cb = 'none' if base is None else f'{base[0]}\t{base[1]}'
+    return f'volume\t{vol}\nsuperblock\t{sb}\nclone_base\t{cb}\n'
+
+
+def log_text(commits):
+    return ''.join(f'commit\t{c}\t{p or "none"}\t{"none" if g is None else g}\t3\n' for c, p, g in commits)
+
+
+LOCAL = 'ab' * 16       # the local id of a clone's volume, as its line and its record name it
+
+
+def record(base, commit=H[0], length=len(MANIFEST), name=NAME, vol='clone-clplain', vol_id=None, local=LOCAL):
+    """The file clone of VOL, whose id VOL_ID is VOL (as of_text gives a clone's) unless given."""
+    return (f'skyzfs-clone 1\nvolume {vol}\nvolume-id {vol if vol_id is None else vol_id}\n'
+            f'source cut-{name}\nsource-id {SRC_ID}\nsnapshot ct\ncommit {commit}\n'
+            f'manifest-len {length}\nmanifest-hash {MAN_HASH}\nbase {base}\nlocal-volume {local}\n')
+
+
+class Dir:
+    """A course's directory DIR with DIR/k, as clone-record.sh leaves it."""
+
+    def __init__(self, name):
+        self.name = name
+        self.rdir = tempfile.mkdtemp()
+        self.k = os.path.join(self.rdir, 'k')
+        os.mkdir(self.k)
+        self.put('clone-cmd.txt', 'yes\n')
+        self.put('verdicts.tsv', '')
+        self.put('snaprow-ct.txt', snaprow())
+        self.put('manifest-ct.published', MANIFEST)
+        self.put('of-source.txt', of_text(SRC_ID, base=None))
+
+    def put(self, fn, data):
+        with open(os.path.join(self.k, fn), 'wb' if isinstance(data, bytes) else 'w') as fh:
+            fh.write(data)
+
+    def run(self, label, vol, rc, out='', err='', listing=None):
+        self.put(f'clone-{label}.args', f'{vol}\n/w/{label}\nct\n\n')
+        self.put(f'clone-{label}.rc', f'{rc}\n')
+        self.put(f'clone-{label}.out', out)
+        self.put(f'clone-{label}.err', err)
+        self.put(f'clone-{label}.dir', 'absent\n' if listing is None else ''.join(f'{x}\n' for x in listing))
+
+    def made(self, label, vol, first, placed='made', facts=None, pins=None, manifest=MANIFEST, read=MANIFEST,
+             man_out=MANIFEST, here=False, local=LOCAL):
+        """A clone run LABEL that made VOL, with first commit FIRST, its facts and ct read through it."""
+        facts = facts or label
+        self.run(label, vol, 0, out=f'cloned /w/{label}: {SIZE} bytes, volume {local}, identity {"0" * 32}, '
+                                    f'... ({placed}), a clone of the snapshot ct'
+                                    + (kc.FOUND_HERE if here else '') + '\n',
+                 listing=['clone', 'home.img', 'lock', 'present.map', 'remote', 'volume'])
+        self.put(f'record-{label}.txt', record(first, name=self.name, vol=vol, local=local))
+        if man_out is not None:
+            self.put(f'man-{label}.out', man_out)
+        self.put(f'of-{facts}.txt', of_text(vol))
+        self.put(f'log-{facts}.txt', log_text([(first, None, None)]))
+        self.put(f'pins-{facts}.txt', ''.join(f'pin\t{p}\n' for p in sorted(pins or {f'clone:{vol}'})))
+        if read is not None:
+            self.put(f'read-{label}.sha256', read)
+            self.put(f'read-{label}.err', '')
+
+    def judge(self):
+        rep = cc.Report(self.name)
+        rep.lines = []
+        kc.judge_course(self.name, self.rdir, self.k, SIZE, rep)
+        return {ln.split('\t')[0]: ln.split('\t')[1] for ln in rep.lines}
+
+    def close(self):
+        shutil.rmtree(self.rdir)
+
+
+def plain():
+    d = Dir('clplain')
+    vol = f'clone-{NAME}'
+    d.made('plain', vol, H[1])
+    d.put('first-ref.txt', f'ref\tcopied\thead\trig-first\t{H[1]}\n')
+    d.put('start-1.txt', 'ready\n')
+    d.put('start-ctl.txt', 'rings\n')
+    d.put('end-status.txt', 'seconds 3\nupload_state idle\ncuts_held 0\nuploaded 4\nuploaded_whole 0\n'
+                            'upload_rule delta\n')
+    d.put('log-end.txt', log_text([(H[3], H[2], 9), (H[2], H[1], 8), (H[1], None, None)]))
+    d.put('volume-2.txt', f'volume ... base={H[3]}\n')
+    d.run('served', vol, 1, err='not cloned: it has been served', listing=None)
+    d.put('seed-row.txt', f'head\t{H[0]}\n')
+    d.put('source-row-end.txt', f'head\t{H[0]}\n')
+    d.put('clend.sha256', f'{"a" * 64}  f1\n{"d" * 64}  f2\n{"e" * 64}  f3\n')
+    d.put('wrote.txt', 'f2\n')
+    return d
+
+
+USAGE = ('  skyzfsd clone --dir DIR ...\n'
+         '  skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]\n')
+KILL_LOCAL = 'cd' * 16  # the local volume a kill at record left in its record; the re-run makes LOCAL
+
+
+def kill_left(d, step, k, vol, first):
+    """The kill at STEP of VOL, as #210 leaves it (the amd64 artifact of run 47243415436, the review of #219)."""
+    want_dir, want_man, bucket, _ = kc.KILL_LEFT[step]
+    listing = {None: None, 'clone': ['clone'], 'volume': ['clone', 'home.img', 'lock', 'present.map', 'volume']}
+    d.run(f'{step}-kill', vol, 137, err=f'skyzfsd: test hook --kill-at: killed at {step}\n',
+          listing=listing[want_dir])
+    if want_dir is not None:
+        d.put(f'record-{step}-kill.txt', record(first, name=d.name, vol=vol,
+                                                local=LOCAL if step == 'volume' else KILL_LOCAL))
+    if want_man:
+        d.put(f'man-{step}-kill.out', MANIFEST)
+    n = kc.BUCKET.index(bucket)
+    d.put(f'of-{step}-kill.txt', of_text(vol, size=SIZE if n >= 1 else None, base=(SRC_ID, H[0]) if n >= 2 else None))
+    d.put(f'log-{step}-kill.txt', log_text([(first, None, None)]) if n >= 3 else 'commit\tnone\n')
+    d.put(f'log-{step}-kill.rc', '0\n')
+    holders = ['clone:clk-again-clkill'] + [f'clone:clk-{s}-clkill' for s in kc.STEPS[:k + 1]]
+    d.put(f'pins-{step}-kill.txt', ''.join(f'pin\t{p}\n' for p in sorted(holders)))
+
+
+def kill(hook=True, may_wait=False):
+    d = Dir('clkill')
+    d.put('may-wait.txt', 'yes\n' if may_wait else 'no\n')
+    d.put('clone-usage.txt', USAGE if hook else USAGE.splitlines(keepends=True)[0])
+    d.made('again-1', 'clk-again-clkill', H[1], facts='x')
+    d.made('again', 'clk-again-clkill', H[1], placed='found as a clone left it')
+    d.put('kill-hook.txt', 'yes\n' if hook else 'no\n')
+    if hook:
+        for k, step in enumerate(kc.STEPS):
+            vol = f'clk-{step}-clkill'
+            kill_left(d, step, k, vol, H[2 + k % 8])
+            placed = {'made': 'made', 'found': 'found as a clone left it'}[kc.KILL_LEFT[step][3]]
+            holders = {'clone:clk-again-clkill'} | {f'clone:clk-{s}-clkill' for s in kc.STEPS[:k + 1]}
+            d.made(step, vol, H[2 + k % 8], placed=placed, pins=holders, here=step == 'volume')
+    return d
+
+
+# Each refusal's words as the daemon gave them in run 47258761744, with
+# the volume and bucket cut.
+WHY = {
+    'other': "the volume oth-clrefuse in object storage is not a clone. The name is another volume's.",
+    'self': "the volume cut-clrefuse in object storage is the snapshot's own volume: a clone needs a name of its own.",
+    'nosnap': 'the snapshot nosuch of cut-clrefuse is not published: there is no ref.',
+    'othersnap': "the volume clr-a-clrefuse in object storage is a clone of another volume or snapshot. "
+                 "The name is another volume's.",
+    'manlen': 'the manifest of the snapshot ct of cut-clrefuse holds 832 bytes, and its row says 831: it is not the '
+              'one the publish wrote.',
+    'manhash': 'the manifest of the snapshot ct of cut-clrefuse does not have the hash its row records: it is not '
+               'the one the publish wrote.',
+}
+
+
+def refused_err(label, why):
+    return f'skyzfsd: /w/{label}: not cloned: volume clr-{label} (ID) in bucket B at E: {why} Nothing was made in ' \
+           f'/w/{label}\n'
+
+
+def refuse():
+    d = Dir('clrefuse')
+    for label in kc.REFUSED:
+        d.run(label, f'clr-{label}', 1, err=refused_err(label, WHY[label]))
+    d.made('manback', 'clr-mb-clrefuse', H[1], facts='refuse', pins={'clone:clr-mb-clrefuse', 'clone:clr-a-clrefuse'})
+    d.put('pins-refuse2.txt', 'pin\tnone\n')
+    d.run('empty', 'clr-e0-clrefuse', 1, err='ct0 has no ZFS manifest: --without-manifest clones it all the same')
+    d.run('emptyok', 'clr-e-clrefuse', 0, out='cloned (made), with no manifest: best effort, and no restore\n',
+          listing=['clone', 'remote'])
+    d.put('man-emptyok.out', '')
+    d.put('pins-refuse0.txt', 'pin\tclone:clr-e-clrefuse\n')
+    return d
+
+
+class Readers(unittest.TestCase):
+    def test_of(self):
+        self.assertEqual(kc.read_of(of_text('V')), {'volume': 'V', 'superblock': (SIZE, 4 << 20),
+                                                    'clone_base': (SRC_ID, H[0])})
+        self.assertEqual(kc.read_of(of_text('V', size=None, base=None))['clone_base'], None)
+        for bad in ('volume\tV\n', of_text('V') + 'what\n', of_text('V').replace(H[0], 'zz')):
+            with self.assertRaises(kc.RigError):
+                kc.read_of(bad)
+
+    def test_pins(self):
+        self.assertEqual(kc.read_pins('pin\tnone\n'), set())
+        self.assertEqual(kc.read_pins('pin\tclone:a\npin\tclone:b\n'), {'clone:a', 'clone:b'})
+        with self.assertRaises(kc.RigError):
+            kc.read_pins('pins\tx\n')
+
+    def test_snaprow(self):
+        r = kc.read_snaprow(snaprow())
+        self.assertEqual((r['ref'], r['commit'], r['len'], r['hash'], r['manifest']),
+                         (H[0], H[0], len(MANIFEST), MAN_HASH, 'matches'))
+        with self.assertRaises(kc.RigError):
+            kc.read_snaprow('ref\tnone\nsnaprow\tnone\n')
+
+    def test_record_is_exactly_version_1(self):
+        self.assertEqual(kc.read_record(record(H[1]))['base'], H[1])
+        for bad in (record(H[1]).replace('skyzfs-clone 1', 'skyzfs-clone 2'), record(H[1]) + 'x\n',
+                    record(H[1]).rstrip('\n'), record(H[1]).replace('snapshot ct', 'snap ct'),
+                    record(H[1]).replace('\nbase ', '\nbase\n'),
+                    # The record from before #210 put it before the volume: no volume lines.
+                    re.sub(r'volume(-id)? [^\n]*\n', '', record(H[1])),
+                    record(H[1]).replace('volume-id', 'volume_id'),
+                    # Both lines, but after the source's.
+                    record(H[1]).replace('volume clone-clplain\nvolume-id clone-clplain\n', '')
+                    .replace('\nbase ', '\nvolume clone-clplain\nvolume-id clone-clplain\nbase '),
+                    # The ten lines of #210 before 7143c1d: no local-volume.
+                    record(H[1]).replace(f'local-volume {LOCAL}\n', ''),
+                    record(H[1]).replace('local-volume', 'local_volume')):
+            self.assertIsNone(kc.read_record(bad), bad)
+
+    def test_steps_in_clones_order(self):
+        # #210 (54fbdee): the record before the volume, so that a clone cut
+        # off at either is finished by the same command; and the shell's list
+        # is the same.
+        self.assertEqual(kc.STEPS, ('pin', 'superblock', 'clone-base', 'commit', 'head', 'manifest', 'record',
+                                    'volume'))
+        with open(os.path.join(os.path.dirname(os.path.abspath(kc.__file__)), 'clone-record.sh')) as fh:
+            line = [ln for ln in fh if ln.startswith('CLONE_STEPS=')]
+        self.assertEqual(line, [f'CLONE_STEPS="{" ".join(kc.STEPS)}"\n'])
+
+    def test_run(self):
+        d = Dir('clplain')
+        try:
+            self.assertIsNone(kc.read_run(d.k, 'x'))
+            d.run('x', 'v', 1, listing=[])
+            self.assertEqual(kc.read_run(d.k, 'x')['dir'], [])
+            d.run('y', 'v', 1)
+            self.assertIsNone(kc.read_run(d.k, 'y')['dir'])
+            d.put('clone-z.rc', 'what\n')
+            with self.assertRaises(kc.RigError):
+                kc.read_run(d.k, 'z')
+        finally:
+            d.close()
+
+
+class Plain(unittest.TestCase):
+    def setUp(self):
+        self.d = plain()
+
+    def tearDown(self):
+        self.d.close()
+
+    def test_as_it_should_go(self):
+        v = self.d.judge()
+        want = ['clone_made', 'shape_plain', 'reads_source', 'labels_present', 'ctl_labels_absent', 'first_upload',
+                'lineage', 'base_is_head', 'served_refused', 'source_untouched', 'base_content']
+        self.assertEqual(list(v), want)
+        self.assertEqual({k: x for k, x in v.items() if x != 'ok'}, {'ctl_labels_absent': 'CAUGHT'})
+
+    def failed(self, key):
+        v = self.d.judge()
+        self.assertEqual(v[key], 'FAILED', v)
+        self.assertEqual([k for k, x in v.items() if x == 'FAILED'], [key])
+
+    def test_clone_failed(self):
+        self.d.run('plain', 'clone-clplain', 1, err='refused')
+        v = self.d.judge()
+        self.assertEqual(v['clone_made'], 'FAILED')
+
+    def test_clone_said_found(self):
+        self.d.put('clone-plain.out', f'cloned /w/plain: {SIZE} bytes, volume {LOCAL}, ... (found as a clone left it)\n')
+        self.failed('clone_made')
+
+    def test_shape(self):
+        for fn, data in (('of-plain.txt', of_text('clone-clplain', size=SIZE - 4096)),
+                         ('of-plain.txt', of_text('clone-clplain', base=(SRC_ID, H[5]))),
+                         ('of-plain.txt', of_text('clone-clplain', base=None)),
+                         ('log-plain.txt', log_text([(H[1], H[0], 3), (H[0], None, None)])),
+                         ('pins-plain.txt', 'pin\tnone\n'),
+                         ('record-plain.txt', record(H[2])),
+                         ('record-plain.txt', record(H[1], length=3)),
+                         ('record-plain.txt', record(H[1], vol='clone-other', vol_id='clone-clplain')),
+                         ('record-plain.txt', record(H[1], vol_id='01J00000000000000000000OTH')),
+                         ('record-plain.txt', record(H[1], local='cd' * 16)),
+                         ('clone-plain.out', 'cloned /w/plain: ... (made), a clone of the snapshot ct\n'),
+                         ('record-plain.txt', 'skyzfs-clone 2\n'),
+                         ('man-plain.out', MANIFEST + b'x')):
+            d = plain()
+            try:
+                d.put(fn, data)
+                v = d.judge()
+                self.assertEqual([k for k, x in v.items() if x == 'FAILED'], ['shape_plain'], (fn, data))
+            finally:
+                d.close()
+        os.unlink(os.path.join(self.d.k, 'man-plain.out'))
+        self.failed('shape_plain')
+
+    def test_reads(self):
+        self.d.put('read-plain.sha256', f'{"a" * 64}  f1\n{"0" * 64}  f2\n')
+        self.failed('reads_source')
+
+    def test_read_error(self):
+        self.d.put('read-plain.err', 'Input/output error')
+        self.failed('reads_source')
+
+    def test_labels(self):
+        for start in ('rings', 'none', 'ended'):
+            self.d.put('start-1.txt', f'{start}\n')
+            self.failed('labels_present')
+
+    def test_a_start_the_course_does_not_record_is_the_rigs_error(self):
+        for fn, key in (('start-ctl.txt', 'ctl_labels_absent'), ('start-1.txt', 'labels_present')):
+            for said in ('', 'arbitrary', 'Ready'):
+                d = plain()
+                try:
+                    d.put(fn, f'{said}\n')
+                    v = d.judge()
+                    self.assertEqual(v[key], 'ERROR', (fn, said))
+                    self.assertEqual([k for k, x in v.items() if x not in ('ok', 'CAUGHT')], [key], (fn, said))
+                finally:
+                    d.close()
+
+    def test_control_not_caught(self):
+        self.d.put('start-ctl.txt', 'ready\n')
+        self.failed('ctl_labels_absent')
+        for start in ('none', 'ended'):
+            self.d.put('start-ctl.txt', f'{start}\n')
+            self.assertEqual(self.d.judge()['ctl_labels_absent'], 'CAUGHT')
+
+    def test_first_upload(self):
+        for k, v in (('uploaded', '0'), ('upload_zero_blocks', '3'), ('upload_rule', 'whole'), ('upload_state', 'busy'),
+                     ('cuts_held', '1')):
+            d = plain()
+            try:
+                st = cc.read_status(cc.text(d.k, 'end-status.txt'))
+                st[k] = v
+                d.put('end-status.txt', ''.join(f'{a} {b}\n' for a, b in st.items()))
+                self.assertEqual([x for x, y in d.judge().items() if y == 'FAILED'], ['first_upload'], k)
+            finally:
+                d.close()
+
+    def test_first_upload_whole_present_only(self):
+        # A clone serves as a cache volume: its first cut of a state is
+        # whole, of the present blocks, and goes up as a delta (run
+        # 47180755813: 6 uploaded, 1 whole, rule delta).
+        d = plain()
+        try:
+            st = cc.read_status(cc.text(d.k, 'end-status.txt'))
+            st.update(uploaded='6', uploaded_whole='1', upload_zero_blocks='0')
+            d.put('end-status.txt', ''.join(f'{a} {b}\n' for a, b in st.items()))
+            self.assertEqual(d.judge()['first_upload'], 'ok')
+        finally:
+            d.close()
+
+    def test_lineage(self):
+        self.d.put('log-end.txt', log_text([(H[1], None, None)]))
+        v = self.d.judge()
+        self.assertEqual(v['lineage'], 'FAILED')
+        self.d.put('log-end.txt', log_text([(H[3], H[2], 9), (H[2], None, 8)]))
+        self.assertEqual(self.d.judge()['lineage'], 'FAILED')
+
+    def test_base_is_head(self):
+        self.d.put('volume-2.txt', f'volume base={H[2]}\n')
+        self.failed('base_is_head')
+
+    def test_served(self):
+        for rc, listing in ((0, ['clone']), (1, ['volume.img']), (2, None)):
+            self.d.run('served', 'clone-clplain', rc, listing=listing)
+            self.failed('served_refused')
+        os.unlink(os.path.join(self.d.k, 'clone-served.rc'))
+        self.failed('served_refused')
+
+    def test_source(self):
+        self.d.put('source-row-end.txt', f'head\t{H[9]}\n')
+        self.failed('source_untouched')
+
+    def test_base_content(self):
+        for sums in (f'{"0" * 64}  f1\n{"d" * 64}  f2\n', f'{"a" * 64}  f1\n{"b" * 64}  f2\n',
+                     f'{"d" * 64}  f2\n'):
+            self.d.put('clend.sha256', sums)
+            self.failed('base_content')
+
+    def test_course_verdict(self):
+        self.d.put('verdicts.tsv', 'daemon_stopped\tserve 1 ended 1\n')
+        rep = cc.Report('clplain')
+        rep.lines = []
+        for pin, why in cc.read_verdicts(cc.text(self.d.k, 'verdicts.tsv')):
+            rep.put(f'course_{pin}', 'FAILED', why)
+        self.assertEqual(rep.rc, 1)
+
+
+class Kill(unittest.TestCase):
+    def test_as_it_should_go(self):
+        d = kill()
+        try:
+            v = d.judge()
+            self.assertEqual([k for k, x in v.items() if x != 'ok'], [])
+            for step in kc.STEPS:
+                for key in ('kill', 'left', 'rerun', 'said', 'shape', 'reads'):
+                    self.assertIn(f'{key}_{step}', v)
+            for key in ('again_first', 'again_found', 'shape_again', 'reads_again', 'kill_steps', 'kept_record',
+                        'kept_volume'):
+                self.assertEqual(v[key], 'ok')
+        finally:
+            d.close()
+
+    def test_without_the_hook_kills_wait_only_for_daemon_ref(self):
+        for may_wait, want in ((True, 'WAITING'), (False, 'FAILED')):
+            d = kill(hook=False, may_wait=may_wait)
+            try:
+                v = d.judge()
+                self.assertEqual(v['kills'], want)
+                self.assertFalse(any(k.startswith(('kill_', 'left_')) for k in v))
+            finally:
+                d.close()
+
+    def failed(self, change, want):
+        """The lines FAILED once CHANGE(d) has changed a course that went as it should."""
+        d = kill()
+        try:
+            change(d)
+            return self.assertEqual([k for k, x in d.judge().items() if x == 'FAILED'], want)
+        finally:
+            d.close()
+
+    def test_the_help_lists_other_steps(self):
+        for usage in (USAGE.replace('|volume]', ']'), USAGE.replace('record|volume', 'volume|record'),
+                      USAGE.replace('volume]', 'volume|later]'), USAGE.replace('--kill-at ', '--kill-at-upload ')):
+            self.failed(lambda d: d.put('clone-usage.txt', usage), ['kill_steps'])
+
+    def test_every_kill_landed_before_anything(self):
+        # The review of #219, B1 (b): each hook fired before its step wrote
+        # anything: every directory absent, nothing in the bucket, every
+        # re-run made.
+        def early(d):
+            for k, step in enumerate(kc.STEPS):
+                vol = f'clk-{step}-clkill'
+                d.run(f'{step}-kill', vol, 137, err=f'skyzfsd: test hook --kill-at: killed at {step}\n')
+                for fn in (f'record-{step}-kill.txt', f'man-{step}-kill.out'):
+                    if os.path.exists(os.path.join(d.k, fn)):
+                        os.unlink(os.path.join(d.k, fn))
+                d.put(f'of-{step}-kill.txt', of_text(vol, size=None, base=None))
+                d.put(f'log-{step}-kill.txt', 'commit\tnone\n')
+                d.put(f'pins-{step}-kill.txt', 'pin\tclone:clk-again-clkill\n')
+                d.put(f'clone-{step}.out', f'cloned /w/{step}: {SIZE} bytes, volume {LOCAL}, ... (made), a clone of '
+                                           f'the snapshot ct\n')
+        # Every left_; said_ where the re-run must find the clone; kept_
+        # where the kill must have left a record.
+        self.failed(early, [f'{key}_{s}' for s in kc.STEPS for key in ('left', 'said', 'kept')
+                            if key == 'left' or (key == 'said' and kc.KILL_LEFT[s][3] == 'found')
+                            or (key == 'kept' and s in ('record', 'volume'))])
+
+    def test_the_volume_is_not_taken_back(self):
+        # B1 (a): at volume the re-run throws the volume away and makes a
+        # new one: a new local id, and no word of the volume found.
+        def lost(d):
+            d.made('volume', 'clk-volume-clkill', H[2 + 7], placed='found as a clone left it', local='ef' * 16,
+                   pins={'clone:clk-again-clkill'} | {f'clone:clk-{s}-clkill' for s in kc.STEPS})
+        self.failed(lost, ['said_volume', 'kept_volume'])
+
+    def test_each_kill_left_something_else(self):
+        cases = (
+            # The pin missing at pin; a superblock already at pin.
+            ('pin', 'pins-pin-kill.txt', 'pin\tclone:clk-again-clkill\n'),
+            ('pin', 'of-pin-kill.txt', of_text('clk-pin-clkill', base=None)),
+            # A clone base at superblock; none at clone-base.
+            ('superblock', 'of-superblock-kill.txt', of_text('clk-superblock-clkill')),
+            ('clone-base', 'of-clone-base-kill.txt', of_text('clk-clone-base-clkill', base=None)),
+            # A head at commit; none at head.
+            ('commit', 'log-commit-kill.txt', log_text([(H[5], None, None)])),
+            ('head', 'log-head-kill.txt', 'commit\tnone\n'),
+            # A head the re-run did not keep.
+            ('manifest', 'log-manifest-kill.txt', log_text([(H[9], None, None)])),
+            # A clone base with no superblock: not a prefix.
+            ('clone-base', 'of-clone-base-kill.txt', of_text('clk-clone-base-clkill', size=None)),
+            # node B could not read head's commit.
+            ('head', 'log-head-kill.rc', '4\n'),
+            # The directory: made at head, the record missing at record, remote at volume.
+            ('head', 'clone-head-kill.dir', 'clone\n'),
+            ('record', 'clone-record-kill.dir', 'absent\n'),
+            ('volume', 'clone-volume-kill.dir', 'clone\nremote\nvolume\n'),
+            ('volume', 'clone-volume-kill.dir', 'clone\n'),
+            # --manifest-out: written before the manifest step, not at it.
+            ('commit', 'man-commit-kill.out', MANIFEST),
+            ('manifest', 'man-manifest-kill.out', MANIFEST + b'x'),
+        )
+        for step, fn, data in cases:
+            self.failed(lambda d: d.put(fn, data), [f'left_{step}'])
+        self.failed(lambda d: os.unlink(os.path.join(d.k, 'man-manifest-kill.out')), ['left_manifest'])
+
+    def test_said(self):
+        out = f'cloned /w/x: {SIZE} bytes, volume {LOCAL}, ... '
+        for step, said in (('commit', '(found as a clone left it)'), ('head', '(made)'),
+                           ('record', '(found as a clone left it)' + kc.FOUND_HERE),
+                           ('volume', '(found as a clone left it)'), ('pin', '(made)' + kc.FOUND_HERE)):
+            self.failed(lambda d: d.put(f'clone-{step}.out', out + said + '\n'), [f'said_{step}'])
+
+    def test_kept(self):
+        rec = record(H[2 + 6], name='clkill', vol='clk-record-clkill')
+        self.failed(lambda d: d.put('record-record-kill.txt', rec.replace(f'base {H[8]}', f'base {H[5]}')),
+                    ['kept_record'])
+        self.failed(lambda d: os.unlink(os.path.join(d.k, 'record-record-kill.txt')), ['kept_record'])
+        # At record the local volume may differ; at volume it may not.
+        self.failed(lambda d: d.put('record-record-kill.txt', rec.replace(f'local-volume {KILL_LOCAL}',
+                                                                          f'local-volume {LOCAL}')), [])
+        self.failed(lambda d: d.put('record-volume-kill.txt', record(H[9], name='clkill', vol='clk-volume-clkill',
+                                                                     local=KILL_LOCAL)), ['kept_volume'])
+
+    def test_exact_pins(self):
+        # A re-run that also pinned under another holder (S2), and one
+        # holder lost.
+        self.failed(lambda d: d.put('pins-head.txt', ''.join(
+            f'pin\t{p}\n' for p in sorted({'clone:clk-again-clkill', 'clone:other'} |
+                                          {f'clone:clk-{s}-clkill' for s in kc.STEPS[:5]}))), ['shape_head'])
+        self.failed(lambda d: d.put('pins-record.txt', 'pin\tclone:clk-record-clkill\n'), ['shape_record'])
+
+    def test_a_shard_size_of_its_own(self):
+        other = of_text('clk-head-clkill').replace(f'\t{4 << 20}\n', f'\t{8 << 20}\n')
+        self.failed(lambda d: d.put('of-head.txt', other), ['shape_head'])
+
+    def test_again_must_be_found(self):
+        d = kill(hook=False)
+        try:
+            d.put('clone-again.out', 'cloned (made)\n')
+            self.assertEqual(d.judge()['again_found'], 'FAILED')
+        finally:
+            d.close()
+
+    def test_a_kill_that_did_not_land(self):
+        hook = 'skyzfsd: test hook --kill-at: killed at '
+        # Not killed, killed at another step, killed with no line of the
+        # hook (a name that holds the step's), the line but not a kill.
+        for rc, err in ((0, ''), (137, hook + 'elsewhere\n'), (137, hook + 'manifest\n'),
+                        (137, 'skyzfsd: head of clk-head-clkill\n'), (137, hook + 'header\n'),
+                        (1, hook + 'head\n')):
+            d = kill()
+            try:
+                d.run('head-kill', 'clk-head-clkill', rc, err=err)
+                self.assertEqual([k for k, x in d.judge().items() if x == 'FAILED'], ['kill_head'], (rc, err))
+            finally:
+                d.close()
+
+    def test_a_rerun_that_failed(self):
+        d = kill()
+        try:
+            d.run('commit', 'clk-commit-clkill', 1, err='no')
+            v = d.judge()
+            self.assertEqual(v['rerun_commit'], 'FAILED')
+            self.assertNotIn('shape_commit', v)
+        finally:
+            d.close()
+
+    def test_a_rerun_with_the_wrong_shape(self):
+        d = kill()
+        try:
+            # The re-run committed again: the kill's head is not its head.
+            d.put('log-manifest.txt', log_text([(H[1], H[0], 3), (H[0], None, None)]))
+            self.assertEqual([k for k, x in d.judge().items() if x == 'FAILED'], ['left_manifest', 'shape_manifest'])
+        finally:
+            d.close()
+
+
+class Refuse(unittest.TestCase):
+    def test_as_it_should_go(self):
+        d = refuse()
+        try:
+            v = d.judge()
+            self.assertEqual([k for k, x in v.items() if x != 'ok'], [])
+            self.assertEqual(list(v), [f'refused_{x}' for x in kc.REFUSED]
+                             + ['ctl_manifest_back', 'empty_refused', 'empty_best_effort'])
+        finally:
+            d.close()
+
+    def test_each_refusal(self):
+        for label in kc.REFUSED:
+            for how in ('made', 'files', 'pinned'):
+                d = refuse()
+                try:
+                    vol = f'clr-{label}'
+                    if how == 'made':
+                        d.run(label, vol, 0, out='cloned (made)')
+                    elif how == 'files':
+                        d.run(label, vol, 1, listing=['clone.new'])
+                    else:
+                        fn = 'pins-refuse2.txt' if label == 'othersnap' else 'pins-refuse.txt'
+                        with open(os.path.join(d.k, fn), 'a') as fh:
+                            fh.write(f'pin\tclone:{vol}\n')
+                    v = d.judge()
+                    self.assertEqual([k for k, x in v.items() if x == 'FAILED'], [f'refused_{label}'], (label, how))
+                finally:
+                    d.close()
+
+    def test_each_refusal_for_its_own_reason(self):
+        # Exit 1, nothing made and no pin, but for another case's reason
+        # or a store that did not answer: the case shows nothing.
+        timeout = 'reading the manifest of the snapshot ct of cut-clrefuse: a request to http://127.0.0.1:9000 ' \
+                  'timed out after 30 s'
+        for label in kc.REFUSED:
+            for why in [timeout] + [WHY[x] for x in kc.REFUSED if x != label]:
+                d = refuse()
+                try:
+                    d.run(label, f'clr-{label}', 1, err=refused_err(label, why))
+                    v = d.judge()
+                    self.assertEqual([k for k, x in v.items() if x == 'FAILED'], [f'refused_{label}'], (label, why))
+                finally:
+                    d.close()
+
+    def test_a_length_refusal_names_two_lengths(self):
+        d = refuse()
+        try:
+            d.run('manlen', 'clr-manlen', 1, err=refused_err('manlen', WHY['manlen'].replace('832', '831')))
+            self.assertEqual(d.judge()['refused_manlen'], 'FAILED')
+        finally:
+            d.close()
+
+    def test_a_pin_of_another_snapshot_is_not_othersnaps(self):
+        d = refuse()
+        try:
+            # clr-a pins ct (made first); othersnap asks ct2 under that name.
+            d.run('othersnap', 'clr-a-clrefuse', 1, err=refused_err('othersnap', WHY['othersnap']))
+            self.assertEqual(d.judge()['refused_othersnap'], 'ok')
+        finally:
+            d.close()
+
+    def test_control(self):
+        d = refuse()
+        try:
+            d.run('manback', 'clr-mb-clrefuse', 1, err='manifest differs')
+            self.assertEqual(d.judge()['ctl_manifest_back'], 'FAILED')
+            d.made('manback', 'clr-mb-clrefuse', H[1], facts='refuse', man_out=b'')
+            self.assertEqual(d.judge()['ctl_manifest_back'], 'FAILED')
+        finally:
+            d.close()
+
+    def test_empty(self):
+        d = refuse()
+        try:
+            d.put('clone-empty.err', 'ct0 has no ZFS manifest')
+            self.assertEqual(d.judge()['empty_refused'], 'FAILED')
+            d.put('clone-empty.err', '--without-manifest')
+            d.put('pins-refuse0.txt', 'pin\tclone:clr-e-clrefuse\npin\tclone:clr-e0-clrefuse\n')
+            self.assertEqual(d.judge()['empty_refused'], 'FAILED')
+        finally:
+            d.close()
+
+    def test_empty_best_effort(self):
+        for fn, data in (('clone-emptyok.out', 'cloned (made)\n'), ('man-emptyok.out', 'x'),
+                         ('pins-refuse0.txt', 'pin\tnone\n'), ('clone-emptyok.rc', '1\n')):
+            d = refuse()
+            try:
+                d.put(fn, data)
+                self.assertEqual([k for k, x in d.judge().items() if x == 'FAILED'], ['empty_best_effort'], fn)
+            finally:
+                d.close()
+        d = refuse()
+        try:
+            os.unlink(os.path.join(d.k, 'man-emptyok.out'))
+            self.assertEqual(d.judge()['empty_best_effort'], 'FAILED')
+        finally:
+            d.close()
+
+
+class Main(unittest.TestCase):
+    def main(self, d, name):
+        argv = sys.argv
+        sys.argv = ['clone_check.py', name, d.rdir, '-', '-', str(SIZE)]
+        try:
+            return kc.main()
+        finally:
+            sys.argv = argv
+
+    def lines(self, d):
+        with open(os.path.join(d.rdir, 'results.tsv')) as fh:
+            return {ln.split('\t')[0]: ln.split('\t')[1] for ln in fh.read().splitlines()}
+
+    def test_no_clone_command_waits_only_for_daemon_ref(self):
+        for may_wait, rc, want in (('yes', 0, 'WAITING'), ('no', 1, 'FAILED'), (None, 1, 'FAILED')):
+            d = Dir('clkill')
+            try:
+                d.put('clone-cmd.txt', 'no\n')
+                if may_wait is not None:
+                    d.put('may-wait.txt', may_wait + '\n')
+                self.assertEqual(self.main(d, 'clkill'), rc)
+                self.assertEqual(self.lines(d), {'clone_command': want, 'time': 'INFO'})
+            finally:
+                d.close()
+
+    def test_a_missing_file_is_the_rigs(self):
+        d = kill(hook=False)
+        try:
+            os.unlink(os.path.join(d.k, 'snaprow-ct.txt'))
+            self.assertEqual(self.main(d, 'clkill'), 2)
+            self.assertEqual(self.lines(d)['rig_error'], 'ERROR')
+        finally:
+            d.close()
+
+    def test_a_publish_that_is_not_whole_is_the_rigs(self):
+        for data in (snaprow(manifest='differs'), snaprow().replace(f'ref\t{H[0]}', f'ref\t{H[4]}')):
+            d = kill(hook=False)
+            try:
+                d.put('snaprow-ct.txt', data)
+                self.assertEqual(self.main(d, 'clkill'), 2)
+            finally:
+                d.close()
+
+    def test_a_verdict_beats_a_rig_error(self):
+        d = kill(hook=False)
+        try:
+            d.put('verdicts.tsv', 'daemon_ready\tserve ended\n')
+            os.unlink(os.path.join(d.k, 'snaprow-ct.txt'))
+            self.assertEqual(self.main(d, 'clkill'), 1)
+        finally:
+            d.close()
+
+    def test_exit_0(self):
+        d = kill()
+        try:
+            self.assertEqual(self.main(d, 'clkill'), 0)
+        finally:
+            d.close()
+
+    def test_not_a_course(self):
+        d = kill(hook=False)
+        try:
+            self.assertEqual(self.main(d, 'cput'), 2)
+        finally:
+            d.close()
+
+    def test_cache_check_hands_clone_courses_over(self):
+        self.assertEqual(cc.CLONE_COURSES, kc.COURSES)
+        self.assertFalse(set(cc.CLONE_COURSES) & set(cc.COURSES))
+
+
+class FakeSeen:
+    """nodeb_check.Seen as node_b_lines reads it: the stages that passed, the one that hung."""
+
+    def __init__(self, passed, hung=None):
+        self.passed, self.hung = passed, hung
+
+    def ok(self, stage):
+        return stage in self.passed
+
+    def failed(self):
+        return next((s for s in STAGES if s not in self.passed), None)
+
+    def text(self):
+        return ' '.join(f'{s}={"ok" if s in self.passed else "no"}' for s in STAGES)
+
+
+STAGES = ('refs', 'content', 'import', 'snapshot', 'mount', 'files', 'copies')
+
+
+class NodeBLines(unittest.TestCase):
+    """node_b_lines with a stand-in nodeb_check (S6 of the review of #219): nodeb_head is judged on node B's
+    stages, not always ok, and a hung stage is the rig's error before the control."""
+
+    def run_lines(self, head, first, hung=None):
+        seen = {'head': FakeSeen(head, hung), 'rig-first': FakeSeen(first)}
+        fake = type(sys)('nodeb_check')
+        fake.STAGES = STAGES
+
+        class NodeB:
+            def __init__(self, rdir, _):
+                pass
+
+            def verify(self, vol, ref, snap, want, damaged, userland_first):
+                return seen[ref]
+        fake.NodeB = NodeB
+        saved = sys.modules.get('nodeb_check')
+        sys.modules['nodeb_check'] = fake
+        try:
+            rep = cc.Report('clplain')
+            rep.lines = []
+            kc.node_b_lines('/r')({'name': 'clplain', 'clend': {}}, rep)
+            return {ln.split('\t')[0]: ln.split('\t')[1] for ln in rep.lines}
+        finally:
+            if saved is None:
+                del sys.modules['nodeb_check']
+            else:
+                sys.modules['nodeb_check'] = saved
+
+    def test_head_whole_and_the_control_caught(self):
+        no_snap = set(STAGES) - {'snapshot', 'mount', 'files'}
+        self.assertEqual(self.run_lines(set(STAGES), no_snap), {'nodeb_head': 'ok', 'ctl_first': 'CAUGHT'})
+
+    def test_head_not_whole(self):
+        for missing in STAGES:
+            v = self.run_lines(set(STAGES) - {missing}, set(STAGES) - {'snapshot'})
+            self.assertEqual(v['nodeb_head'], 'FAILED', missing)
+
+    def test_a_hung_stage_is_the_rigs(self):
+        with self.assertRaises(kc.RigError):
+            self.run_lines(set(STAGES) - {'copies'}, set(), hung='copies')
+
+
+class HandOver(unittest.TestCase):
+    def test_cache_check_main_runs_the_clone_check(self):
+        # S6 of the review of #219: cache_check.main hands a clone course to clone_check.main.
+        called = []
+        saved, argv = kc.main, sys.argv
+        kc.main = lambda: called.append(sys.argv[1]) or 7
+        sys.argv = ['cache_check.py', 'clkill', '/r', '-', '-', '1']
+        try:
+            self.assertEqual(cc.main(lambda rdir: None), 7)
+        finally:
+            kc.main, sys.argv = saved, argv
+        self.assertEqual(called, ['clkill'])
+
+
+class FirstControl(unittest.TestCase):
+    def test_caught_only_at_the_snapshot_of_a_whole_pool(self):
+        self.assertEqual(kc.judge_first('snapshot', True, True)[0], 'CAUGHT')
+        for args in ((None, True, True), ('snapshot', False, True), ('snapshot', True, False), ('import', False, True)):
+            self.assertEqual(kc.judge_first(*args)[0], 'FAILED', args)
+
+
+if __name__ == '__main__':
+    unittest.main()

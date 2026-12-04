@@ -179,12 +179,10 @@ rec_abound() {
 # bytes before the filler, the filler's MiB and A's MiB; status-base.txt, the
 # status once the base is committed; row-base.txt and row-base2.txt, node
 # B's `row` before and after the base's get; base-image.txt, the base
-# image's path; txg-turn.txt, the group open when zfs_txg_timeout was
-# raised and the one open after the zpool sync that follows, A's;
-# txgs-held.txt, the pool's
-# txgs kstat after C1;
-# status-held.txt, the status after C1; status-freed.txt, after A's
-# frees.
+# image's path; txg-turn.txt, the group open before the zpool sync that
+# follows the raise of zfs_txg_timeout and the one open after it, A's;
+# txgs-held.txt, the pool's txgs kstat after C1; status-held.txt, the
+# status after C1; status-freed.txt, after A's frees.
 BOUNDD_A_MB=416
 BOUNDD_KEPT=4
 BOUNDD_SPARE_MB=48
