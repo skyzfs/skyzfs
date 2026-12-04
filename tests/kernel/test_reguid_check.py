@@ -824,23 +824,26 @@ class TestJudge(unittest.TestCase):
                           code), ('ok', 'ERROR', 2))
 
     def test_a_capture_with_an_eid_gap(self):
-        # Astra's P2: eids are consecutive in a whole capture.
-        for name, text, key in (
-                ('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
-                 + event(2, 'sysevent.fs.zfs.config_sync')
-                 + event(4, 'sysevent.fs.zfs.pool_import', NEW_GUID), 'orig_vdev_events_import'),
-                ('events-0.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
-                 + event(3, 'sysevent.fs.zfs.config_sync'), 'orig_vdev_events_tool'),
-                ('events-1.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
-                 + event(3, 'sysevent.fs.zfs.config_sync'), 'orig_vdev_events_tool')):
+        # Astra's P2 on #224: an eid in neither capture, between their
+        # lowest and highest, is an event lost or not yet queued.
+        def caps(*eids):
+            return 'TIME CLASS\n' + ''.join(event(n, 'sysevent.fs.zfs.pool_create' if n == 1 else
+                                                   'sysevent.fs.zfs.config_sync') for n in eids)
+        for files, key in (
+                ({'events-2.txt': caps(1, 2) + event(4, 'sysevent.fs.zfs.pool_import', NEW_GUID)},
+                 'orig_vdev_events_import'),
+                # A gap in the earlier capture that the later one does not fill.
+                ({'events-0.txt': caps(1, 3), 'events-1.txt': caps(1, 3, 4)}, 'orig_vdev_events_tool'),
+                ({'events-1.txt': caps(1, 3)}, 'orig_vdev_events_tool')):
             f = Facts()
             try:
-                f.write(name, text)
+                for name, text in files.items():
+                    f.write(name, text)
                 _, lines, code = f.judge()
             finally:
                 f.close()
-            self.assertEqual((lines[key][0], code), ('ERROR', 2), name)
-            self.assertIn('eids not consecutive', lines[key][1], name)
+            self.assertEqual((lines[key][0], code), ('ERROR', 2), files)
+            self.assertIn('eids not consecutive over both captures', lines[key][1], files)
 
     def test_events_queued_out_of_eid_order(self):
         # Codex on #228: zfs_zevent_post takes the eid before it queues
@@ -864,8 +867,8 @@ class TestJudge(unittest.TestCase):
         self.assertIn('ereport.fs.zfs.io (1 new', lines['orig_vdev_events_import'][1])
 
     def test_a_capture_read_before_a_lower_eid_was_queued(self):
-        # Why a gap stays ERROR once eids are sorted: eid 2 of the
-        # original, queued after 3 was read, is not newer than 3.
+        # Astra on bd8ae2c: eid 2 of the original, queued after 3 was
+        # read, is new though it is not larger than 3.
         self.f.write('events-1.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
                      + event(3, 'sysevent.fs.zfs.config_sync'))
         self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
@@ -873,7 +876,37 @@ class TestJudge(unittest.TestCase):
                      + event(4, 'sysevent.fs.zfs.pool_import', NEW_GUID))
         _, lines, code = self.f.judge()
         self.assertEqual((lines['orig_vdev_events_import'], code),
-                         (('ERROR', 'events-1.txt is not whole: eids not consecutive: 0x3 after 0x1'), 2))
+                         (('FAILED', "ereport.fs.zfs.io (1 new of the original's)"), 1))
+        # Astra's case: the baseline [2], then [2, 1].
+        self.f.write('events-1.txt', 'TIME CLASS\n' + event(2, 'sysevent.fs.zfs.config_sync'))
+        self.f.write('events-2.txt', 'TIME CLASS\n' + event(2, 'sysevent.fs.zfs.config_sync')
+                     + event(1, 'ereport.fs.zfs.io') + event(3, 'sysevent.fs.zfs.pool_import', NEW_GUID))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_import'][0], code), ('FAILED', 1))
+
+    def test_the_window_is_the_queues_order(self):
+        # Astra on bd8ae2c: the queue keeps 512 records and loses its
+        # oldest; a window whose earlier capture's last record is kept is
+        # whole, though eid 512 is gone from the later one.
+        def recs(eids):
+            return 'TIME CLASS\n' + ''.join(event(n, 'sysevent.fs.zfs.config_sync') for n in eids)
+        new, why = rc.window(recs(list(range(1, 511)) + [512, 511]), recs([511] + list(range(513, 1024))))
+        self.assertEqual(([e['eid'] for e in new], why), (list(range(513, 1024)), []))
+        for before, after, said in (
+                ([1, 2, 3], [1, 3, 4], 'its records up to eid 0x3 are not the end of the earlier capture'),
+                ([1, 2], [2, 1, 3], 'records of the earlier capture after its last: 0x1'),
+                ([1, 2], [1, 2, 4], 'eids not consecutive over both captures: 0x4 after 0x2'),
+                ([1, 3], [1, 3, 4], 'eids not consecutive over both captures: 0x3 after 0x1'),
+                ([1, 2], [3, 4], "lacks the earlier capture's last eid 0x2"),
+                ([4, 5], [1, 2, 4, 5], 'its records up to eid 0x5 are not the end of the earlier capture')):
+            self.assertIn(said, rc.window(recs(before), recs(after))[1], (before, after))
+        # Without the earlier capture's last record, the later one's
+        # records that the earlier one lacks are new, a lower eid queued
+        # late among them (D8).
+        for after, want in (([8, 9], [8, 9]), ([7, 9], [9]), ([4, 9], [4, 9])):
+            new, why = rc.window(recs([5, 7, 6]), recs(after))
+            self.assertEqual([e['eid'] for e in new], want, after)
+            self.assertIn("lacks the earlier capture's last eid 0x6", why, after)
 
     def test_an_eid_read_twice(self):
         self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
@@ -893,7 +926,7 @@ class TestJudge(unittest.TestCase):
         _, lines, code = self.f.judge()
         self.assertEqual((lines['orig_vdev_events_import'][0], code), ('FAILED', 1))
         self.assertIn('resource.fs.zfs.statechange (1 new', lines['orig_vdev_events_import'][1])
-        self.assertIn('eids not consecutive: 0x5 after 0x3', lines['orig_vdev_events_import'][1])
+        self.assertIn('eids not consecutive over both captures: 0x5 after 0x3', lines['orig_vdev_events_import'][1])
 
     def test_a_failed_capture_that_printed_its_header(self):
         # From the review of #224: the status is judged before the header.

@@ -101,19 +101,28 @@ original is imported under a sync-write load:
   #224, N8).
 - orig_vdev_events_tool: no new event about the original (its pool
   GUID) of the classes ereport.*, resource.* or sysevent.fs.zfs.vdev_*
-  from the tool's start to after its end. The "before" capture must be
+  from the tool's start to after its end. Which events are new is
+  decided by the queue's order, not by eid: `zfs_zevent_post` takes an
+  event's eid before it queues it, so two events posted at once can be
+  queued in the other order (Codex and Astra on #228), and the queue
+  only ever gains records at its head and loses them at its tail
+  (`zfs_zevent_insert`, 512 records). So the new events are the "after"
+  capture's records after the "before" one's last record, and the
+  "after" capture's records up to that one must be the end of the
+  "before" capture, record for record. The "before" capture must be
   whole: `zpool events` ended 0 under the rig's bound, with its header,
-  no "dropped N events" notice, at least one event and consecutive
-  eids, once sorted (`zfs_zevent_post` takes an event's eid before it
-  queues it, so two events posted at once can be queued, and read, in
-  the other order: Codex on #228); else ERROR. The "before" capture's
-  last eid is its largest. A gap is still a lost event, so a capture
-  read while a lower eid was not yet queued is not whole. A new vdev
-  event of the original in the "after" capture is FAILED even when that capture was cut (lim's 124, head's
-  141, the bound) or is not whole, since a cut capture is evidence of
-  the events it holds (D8). With none, "none" also needs the "after"
-  capture whole and holding the "before" one's last eid, so that it
-  shows the queue it read went on from the one before (N9); else ERROR.
+  no "dropped N events" notice, at least one event, and every record
+  with an eid that no other record has; else ERROR. A new vdev event of
+  the original is FAILED even when the "after" capture was cut (lim's
+  124, head's 141, the bound) or is not whole, since a cut capture is
+  evidence of the events it holds (D8); where the "after" capture lacks
+  the "before" one's last record, its records that the "before" one
+  lacks are taken as new (that one held the whole queue when it was
+  read). With none, "none" also needs the
+  "after" capture whole, holding that last record with the end of the
+  "before" one up to it and nothing of it after, and no eid missing
+  from both captures between their lowest and highest (an event lost,
+  or not yet queued when the "after" capture was read); else ERROR.
 
 Step 2, the kernel's import beside the original:
 - clone_import: `zpool import -d DIR -f -N NEW_GUID NEW_NAME`, with
@@ -494,21 +503,54 @@ def events(text):
     return recs
 
 
+def window(before, after):
+    """(new records, [why the window is not known whole]) from capture
+    `before` to capture `after`, by the queue's order: the records of
+    `after` after the last record of `before`. The queue gains records
+    at its head and loses them at its tail, so `after`'s records up to
+    that one must be the end of `before`, and none after it may be one
+    of `before`'s. An eid in neither capture between their lowest and
+    highest is an event lost or not yet queued. Where `after` lacks
+    `before`'s last record, its records that `before` lacks are
+    returned, and why says so: `before` held the whole queue when it
+    was read, so each of them was queued after that."""
+    b, a = events(before), events(after)
+    b_eids = [e.get('eid') for e in b]
+    a_eids = [e.get('eid') for e in a]
+    why = []
+    last = b_eids[-1] if b_eids else None
+    if last is None or last not in a_eids:
+        new = [e for e in a if e.get('eid') not in b_eids]
+        why.append('lacks the earlier capture\'s last eid %s' % ('(none)' if last is None else '%#x' % last))
+    else:
+        i = a_eids.index(last)
+        kept = a_eids[:i + 1]
+        if kept != b_eids[len(b_eids) - len(kept):]:
+            why.append('its records up to eid %#x are not the end of the earlier capture' % last)
+        new = a[i + 1:]
+        again = sorted({e.get('eid') for e in new if e.get('eid') in b_eids})
+        if again:
+            why.append('records of the earlier capture after its last: %s' % ', '.join('%#x' % x for x in again[:3]))
+    seen = sorted({x for x in b_eids + a_eids if x is not None})
+    gaps = ['%#x after %#x' % (y, x) for x, y in zip(seen, seen[1:]) if y != x + 1]
+    if gaps:
+        why.append('eids not consecutive over both captures: %s' % ', '.join(gaps[:3]))
+    return new, why
+
+
 def new_vdev_events(before, after, pool_guid):
-    """Events in `after` newer than every event of `before` that concern
-    the pool and are of a vdev's classes."""
-    last = max([e.get('eid', -1) for e in events(before)] or [-1])
-    return [e for e in events(after)
-            if e.get('eid', -1) > last and e.get('pool_guid') == pool_guid
-            and VDEV_CLASS.match(e['class'])]
+    """The new events of the window (see window) that concern the pool
+    and are of a vdev's classes."""
+    return [e for e in window(before, after)[0]
+            if e.get('pool_guid') == pool_guid and VDEV_CLASS.match(e['class'])]
 
 
 def not_whole(text):
     """Why the records of a capture are not every event of the queue it
     read, or '': a "dropped" notice, a record without an eid, an eid
-    read twice, eids that are not consecutive once sorted (the second
-    look at #224, P2; the queue's order need not be the eids', Codex on
-    #228)."""
+    read twice (the second look at #224, P2). Gaps in the eids are
+    judged over two captures (window): an eid can be taken before a
+    larger one and queued after it (Codex and Astra on #228)."""
     why = dropped(text)[:1]
     eids = [e.get('eid') for e in events(text)]
     if None in eids:
@@ -517,10 +559,6 @@ def not_whole(text):
         twice = sorted({e for e in eids if eids.count(e) > 1})
         if twice:
             why.append('eids read twice: %s' % ', '.join('%#x' % e for e in twice[:3]))
-        eids = sorted(set(eids))
-        gaps = ['%#x after %#x' % (b, a) for a, b in zip(eids, eids[1:]) if b != a + 1]
-        if gaps:
-            why.append('eids not consecutive: %s' % ', '.join(gaps[:3]))
     return '; '.join(why)
 
 
@@ -952,31 +990,29 @@ class Judge:
         if a is None:
             self.add(key, 'ERROR', why_a)
             return
-        last = max(e['eid'] for e in b_recs)
-        new = new_vdev_events(b, a, pool_guid)
+        fresh, gone = window(b, a)
+        new = [e for e in fresh if e.get('pool_guid') == pool_guid and VDEV_CLASS.match(e['class'])]
         a_recs = events(a)
         why = [a_cut] if a_cut else []
         bad = not_whole(a)
         if bad:
             why.append('%s is not whole: %s' % (after, bad))
+        why += ['%s %s' % (after, w) for w in gone]
         if new:
             self.pin(key, False, ' '.join(e['class'] for e in new[:5]) +
                      ' (%d new of the original\'s)' % len(new) +
                      ('; read from a capture that %s' % '; '.join(why) if why else ''))
             return
-        if not any(e.get('eid') == last for e in a_recs):
-            why.append('%s lacks %s\'s last eid %#x' % (after, before, last))
         if import_guid is not None and not any(
                 e['class'] == 'sysevent.fs.zfs.pool_import' and e.get('pool_guid') == import_guid
-                and e.get('eid', -1) > last for e in a_recs):
+                for e in fresh):
             why.append('%s has no new pool_import of the clone (pool_guid %#x)'
                        % (after, import_guid))
         if why:
             self.add(key, 'ERROR', 'no evidence of none: ' + '; '.join(why))
             return
         self.pin(key, True, 'none (%d new events, eids %#x to %#x)'
-                 % (len(a_recs) - len([e for e in a_recs if e['eid'] <= last]),
-                    min(e['eid'] for e in a_recs), max(e['eid'] for e in a_recs)))
+                 % (len(fresh), min(e['eid'] for e in a_recs), max(e['eid'] for e in a_recs)))
 
     def control(self, orig_devs, devs):
         rc = read_int(self.p('neg-run.rc'))
