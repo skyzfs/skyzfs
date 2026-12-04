@@ -2369,7 +2369,12 @@ rec_busy() {
     ON_RIG_ERROR=busy_failed
     export_pool
     ON_RIG_ERROR=""
-    date +%s.%N > "$RDIR/busy-exported"
+    # When the try that succeeded began and returned, as export_pool
+    # sampled them around the try: a clock read here, after its stderr,
+    # can fall after the release though the export returned before it
+    # (Codex on f5a21bc), and only a try begun after the release is shown
+    # to be the retry's (the review of #226, D10).
+    printf '%s\t%s\n' "$EXPORT_TRY_AT" "$EXPORT_RETURNED_AT" > "$RDIR/busy-exported"
     wait "$BUSY_PID" || rig_error "zinject did not clear its fault handler: $(tail -c 300 "$RDIR/busy-inject.txt" | tr '\n' ' ')"
     BUSY_PID=""
 }
@@ -2406,14 +2411,24 @@ busy_failed() {
 # before busy-releasing (its 8th; Codex on 5ff5d74). A try that spans
 # the clear may have met the export ioctl after it, so its refusal is
 # not shown to be the handler's; refusals with none counted do not show
-# the handler holding the pool.
+# the handler holding the pool. busy-exported holds when the try that
+# succeeded began and when it returned: busy_after_release is PASS only
+# for a try begun at or after the clear returned (busy-released), and
+# "before the clear" is judged by its return (the review of #226, D10).
+# A try begun before the clear returned that returned after its first
+# mark is neither: the rig's error.
 busy_check() {
-    local d=$2 refused=0 inside=0 rc=0 first held releasing released exported
+    local d=$2 refused=0 inside=0 rc=0 first held releasing released exported began
     [ ! -s "$d/export-busy.tsv" ] || refused=$(grep -c . "$d/export-busy.tsv")
     held=$(cat "$d/busy-held" 2>/dev/null || echo none)
     releasing=$(cat "$d/busy-releasing" 2>/dev/null || echo none)
     released=$(cat "$d/busy-released" 2>/dev/null || echo none)
-    exported=$(cat "$d/busy-exported" 2>/dev/null || echo none)
+    began=none exported=none
+    if [ -s "$d/busy-exported" ] && awk -F '\t' 'BEGIN { num = "^[0-9]+(\\.[0-9]+)?$" }
+            NR == 1 && NF == 2 && $1 ~ num && $2 ~ num { ok = 1 } END { exit !(ok && NR == 1) }' "$d/busy-exported"; then
+        began=$(cut -f1 "$d/busy-exported")
+        exported=$(cut -f2 "$d/busy-exported")
+    fi
     [ "$refused" = 0 ] || inside=$(awk -F '\t' -v h="$held" -v r="$releasing" '
         BEGIN { num = "^[0-9]+(\\.[0-9]+)?$" }
         h ~ num && r ~ num && $7 ~ num && $8 ~ num && $7 + 0 >= h + 0 && $8 + 0 < r + 0 { k++ }
@@ -2431,18 +2446,20 @@ busy_check() {
             "$inside" "$refused" "$([ "$refused" = 1 ] && echo try || echo tries)" >> "$d/results.tsv"
     fi
     if [ "$held" = none ] || [ "$releasing" = none ] || [ "$released" = none ] || [ "$exported" = none ]; then
-        printf 'busy_after_release\tERROR\tno time (held %s, releasing %s, released %s, exported %s)\n' \
-            "$held" "$releasing" "$released" "$exported" >> "$d/results.tsv"
+        printf 'busy_after_release\tERROR\tno time (held %s, releasing %s, released %s, exported %s, begun %s)\n' \
+            "$held" "$releasing" "$released" "$exported" "$began" >> "$d/results.tsv"
         rc=2
     elif [ "$refused" = 0 ]; then
         printf 'busy_after_release\tNA\tno refusal, so no retry: the export ended %.1f s after the hold and %.1f s after the release\n' \
             "$(awk -v h="$held" -v e="$exported" 'BEGIN { print e - h }')" \
             "$(awk -v r="$released" -v e="$exported" 'BEGIN { print e - r }')" >> "$d/results.tsv"
-    elif awk -v r="$released" -v e="$exported" 'BEGIN { exit !(e >= r) }'; then
-        printf 'busy_after_release\tPASS\texported %.1f s after the holder let go\n' \
+    elif awk -v r="$released" -v b="$began" 'BEGIN { exit !(b >= r) }'; then
+        printf 'busy_after_release\tPASS\texported by a try begun %.1f s after the holder let go, which returned %.1f s after it\n' \
+            "$(awk -v r="$released" -v b="$began" 'BEGIN { print b - r }')" \
             "$(awk -v r="$released" -v e="$exported" 'BEGIN { print e - r }')" >> "$d/results.tsv"
     elif awk -v r="$releasing" -v e="$exported" 'BEGIN { exit !(e >= r) }'; then
-        printf 'busy_after_release\tERROR\texported while the handler was being cleared, between its two marks: neither before nor after, the rig'"'"'s error\n' >> "$d/results.tsv"
+        printf 'busy_after_release\tERROR\texported by a try begun %.1f s before the clear returned and returned after its first mark: neither before nor after, the rig'"'"'s error\n' \
+            "$(awk -v r="$released" -v b="$began" 'BEGIN { print r - b }')" >> "$d/results.tsv"
         rc=2
     else
         printf 'busy_after_release\tERROR\texported %.1f s before the handler was cleared, after refusals: ZFS exported with the handler in place, or the marks are off, the rig'"'"'s error\n' \

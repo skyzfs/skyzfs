@@ -991,6 +991,9 @@ is "busy_check and busy_failed are in the script" "$([ -n "$bcheck" ] && [ -n "$
 # and lines (RELEASING is RELEASED less 0.1 unless given). The rows'
 # tries began at BUSY_AT (one time per row), else at 100.5, 101.0, ...,
 # and returned at BUSY_BACK (one per row), else 0.25 s after they began.
+# EXPORTED is when the successful try returned; it began at
+# BUSY_EXPORT_AT, else 0.25 s before. BUSY_EXPORTED replaces the whole
+# file busy-exported.
 busy_case() {
     local d=$T/busy/$1 k t b
     rm -rf "$d"; mkdir -p "$d"
@@ -1005,7 +1008,10 @@ busy_case() {
     done
     [ "$3" = - ] || echo "$3" > "$d/busy-held"
     [ "$4" = - ] || echo "$4" > "$d/busy-released"
-    [ "$5" = - ] || echo "$5" > "$d/busy-exported"
+    if [ -n "${BUSY_EXPORTED+x}" ]; then printf '%s' "$BUSY_EXPORTED" > "$d/busy-exported"
+    elif [ "$5" != - ]; then
+        printf '%s\t%s\n' "${BUSY_EXPORT_AT:-$(awk -v e="$5" 'BEGIN { printf "%.2f", e - 0.25 }')}" "$5" > "$d/busy-exported"
+    fi
     if [ -n "${6:-}" ]; then [ "$6" = - ] || echo "$6" > "$d/busy-releasing"
     elif [ "$4" != - ]; then awk -v r="$4" 'BEGIN { printf "%.1f\n", r - 0.1 }' > "$d/busy-releasing"; fi
     (
@@ -1030,8 +1036,24 @@ is "busy_check: no time is the rig's error" \
 # S2: an export between the clear's two marks is neither.
 is "busy_check: exported while the handler was being cleared is the rig's error" \
     "$(busy_case g 2 100.0 106.0 105.5 105.0)" "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
-is "busy_check: the line says between the marks" "$(busy_case g 2 100.0 106.0 105.5 105.0 >/dev/null; sed -n 2p "$T/busy/g/results.tsv" | cut -f3 | cut -c1-57)" \
-    "exported while the handler was being cleared, between its"
+is "busy_check: the line says between the marks" "$(busy_case g 2 100.0 106.0 105.5 105.0 >/dev/null; sed -n 2p "$T/busy/g/results.tsv" | cut -f3)" \
+    "exported by a try begun 0.8 s before the clear returned and returned after its first mark: neither before nor after, the rig's error"
+# D10 of #226's review (Codex on f5a21bc): only a try begun at or after
+# the clear returned shows the retry; one begun before it that returned
+# after the clear's first mark is neither, and "before the clear" is
+# judged by the try's return.
+is "busy_check: a successful try begun before the clear returned is the rig's error, whenever it returned" \
+    "$(BUSY_EXPORT_AT=105.8 busy_case q 2 100.0 106.0 107.0)|$(BUSY_EXPORT_AT=104.0 busy_case q2 2 100.0 106.0 109.0)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+is "busy_check: a successful try begun as the clear returned passes, and says when it began and returned" \
+    "$(BUSY_EXPORT_AT=106.0 busy_case r 2 100.0 106.0 107.0 >/dev/null; sed -n 2p "$T/busy/r/results.tsv")" \
+    "busy_after_release	PASS	exported by a try begun 0.0 s after the holder let go, which returned 1.0 s after it"
+is "busy_check: a successful try that returned before the clear's first mark is exported before it" \
+    "$(BUSY_EXPORT_AT=103.0 busy_case s 2 100.0 106.0 104.0 >/dev/null; sed -n 2p "$T/busy/s/results.tsv" | cut -f2,3 | cut -c1-51)" \
+    "ERROR	exported 1.9 s before the handler was cleared"
+is "busy_check: busy-exported without both times, or not numbers, is no time" \
+    "$(BUSY_EXPORTED=$'107.0\n' busy_case t 2 100.0 106.0 -)|$(BUSY_EXPORTED=$'x\t107.0\n' busy_case t2 2 100.0 106.0 -)|$(BUSY_EXPORTED=$'106.5\t107.0\n106.6\t107.1\n' busy_case t3 2 100.0 106.0 -)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
 is "busy_check: 1 refused try" "$(busy_case h 1 100.0 106.0 107.0 >/dev/null; sed -n 1p "$T/busy/h/results.tsv" | cut -f3)" \
     "1 of 1 refused try begun and refused while the fault handler was in place"
 is "busy_check: the record's first line, tabs as spaces" "$(busy_case f 2 1 2 3 >/dev/null; sed -n 3p "$T/busy/f/results.tsv")" \
@@ -1074,7 +1096,10 @@ busy_hook() {
     [ "$2" = - ] || echo 106.0 > "$d/busy-released"
     (
         # shellcheck disable=SC2034 # read by the eval'd function
-        POOL=skzcut RDIR=$d EXPORT_TRY_AT=${3-107.0}
+        # The last try's return (the review of #226, N9): set as
+        # export_pool leaves it, after the clear, so that a rule that read
+        # it in place of the try's start would pass a try begun before.
+        POOL=skzcut RDIR=$d EXPORT_TRY_AT=${3-107.0} EXPORT_RETURNED_AT=108.0
         eval "$bfail"
         rc=0; busy_failed "$1" || rc=$?
         echo "$rc|$(cut -f1 "$d/verdicts.tsv" 2>/dev/null)"
@@ -1119,6 +1144,12 @@ is "busy_failed: refused and then another failure is the rig's error" \
 is "busy: by name only, with its own check" \
     "$(grep -c '^BUSY_NAMED="busy"$' "$SCRIPT") $(grep -c '^KNOWN="\$ALL \$BUSY_NAMED"$' "$SCRIPT") $(grep -c 'CLONE_NAMED \$BUSY_NAMED"; }$' "$SCRIPT") $(grep -cE '^ALL=.*busy' "$SCRIPT") $(grep -c '^        busy) \[ "\$CHECK" = none \] || CHECK=busy_check ;;$' "$SCRIPT")" \
     "1 1 1 0 1"
+# Codex on f5a21bc and D10: the successful try's start and return as
+# export_pool sampled them, not a clock read after it, are what
+# busy_check holds against the release.
+is "rec_busy: busy-exported is the successful try's start and return, right after export_pool" \
+    "$(steps_of rec_busy '^    (export_pool|ON_RIG_ERROR=""|printf|date)' | tr '\n' ';')" \
+    'export_pool;ON_RIG_ERROR="";printf '"'"'%s\t%s\n'"'"' "$EXPORT_TRY_AT" "$EXPORT_RETURNED_AT" > "$RDIR/busy-exported";'
 is "rec_busy: holds, then exports under the hook, then waits for the holder" \
     "$(steps_of rec_busy '^    (ON_RIG_ERROR|export_pool|wait|BUSY_PID=)' | tr '\n' ';')" \
     'BUSY_PID=$!;ON_RIG_ERROR=busy_failed;export_pool;ON_RIG_ERROR="";wait "$BUSY_PID" || rig_error "zinject did not clear its fault handler: $(tail -c 300 "$RDIR/busy-inject.txt" | tr '"'"'\n'"'"' '"'"' '"'"')";BUSY_PID="";'
