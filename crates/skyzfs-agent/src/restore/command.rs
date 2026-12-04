@@ -1,0 +1,294 @@
+//! `skyzfs-agent restore` and `skyzfs-agent browse`: the premises
+//! checked before anything is made, the run ([`super::run`] on
+//! [`super::system::System`]), and what is said at its end.
+//!
+//! # Before anything is made
+//!
+//! In this order, each a refusal (exit 5) that makes nothing:
+//!
+//! 1. The work directory is missing or empty ([`work_refusal`]). A
+//!    restore leaves its files there, done or not: a restore that is
+//!    done keeps the clone's volume there, served, and one that is not
+//!    is cleaned up by hand ([`cleanup`]) until M3.5b makes that the
+//!    agent's (the lead's ruling on point 6 of the plan).
+//! 2. For a restore, the log device (`--log`) is a block device, or a
+//!    regular file all of whose bytes are allocated ([`log_refusal`]):
+//!    the design makes the log allocated storage, and the agent makes
+//!    no file of its own (the lead's ruling on point 2).
+//! 3. No pool of the name `--pool` is imported on this node.
+//!
+//! # At the end
+//!
+//! A restore that is done says on standard error where the pool's
+//! device comes from: `skyzfsd serve`, started by the restore and left
+//! running. After a reboot the device is gone until that serve is
+//! started again for the work directory's volume (who starts it is not
+//! M3.5: the lead's ruling on point 1). A browse that is done says how
+//! to end it. A restore or browse that is not done says what it left
+//! and how to clean it up.
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::path::Path;
+use std::time::Duration;
+
+use super::run::{self, Error, Options};
+use super::system::{cleanup, work_refusal, Limits, Pause, Setup, System};
+use crate::host::Host;
+use crate::program::exit;
+
+/// `skyzfsd serve`'s run directory where `--run-dir` is not given.
+pub const RUN_DIR: &str = "/run/skyzfsd";
+
+/// What `restore` and `browse` are asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restore {
+    /// The programs and the places.
+    pub setup: Setup,
+    /// The snapshot, the pool, the altroot, the log, the rig's controls.
+    pub options: Options,
+    /// The test hook's pause.
+    pub pause: Option<Pause>,
+}
+
+/// A snapshot's name as `skyzfsd clone` takes it: 1 to 128 of `A-Z`,
+/// `a-z`, `0-9`, `.`, `-` and `_`.
+pub fn snapshot_name(t: &str) -> Result<(), String> {
+    let ok = (1..=128).contains(&t.len())
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "--snapshot: {t:?} is not 1 to 128 of A-Z, a-z, 0-9, '.', '-' and '_'"
+        ))
+    }
+}
+
+/// The words ZFS keeps from the start of a pool's name.
+const RESERVED: [&str; 6] = ["mirror", "raidz", "draid", "spare", "log", "cache"];
+
+/// A pool's name: a letter, then letters, digits, `_`, `-`, `.` and
+/// `:`, at most 200 bytes, and not beginning with a word ZFS keeps (a
+/// conservative reading of ZFS's rule, which also takes a space).
+pub fn pool_name(p: &str) -> Result<(), String> {
+    let ok = !p.is_empty()
+        && p.len() <= 200
+        && p.as_bytes()[0].is_ascii_alphabetic()
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        && !RESERVED.iter().any(|r| p.starts_with(r));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "--pool: {p:?} is not a pool's name: a letter, then letters, digits, '_', '-', \
+             '.' and ':', not beginning with {}",
+            RESERVED.join(", ")
+        ))
+    }
+}
+
+/// Why `log` is not a log device a restore adds: missing, neither a
+/// block device nor a regular file, or a file with bytes that are not
+/// allocated (sparse). `None` where it is one.
+pub fn log_refusal(log: &Path) -> Option<String> {
+    let shown = log.display();
+    let m = match fs::metadata(log) {
+        Ok(m) => m,
+        Err(e) => return Some(format!("the log device {shown}: {e}")),
+    };
+    if m.file_type().is_block_device() {
+        return None;
+    }
+    if !m.is_file() {
+        return Some(format!(
+            "the log device {shown} is neither a block device nor a regular file"
+        ));
+    }
+    let allocated = m.blocks().saturating_mul(512);
+    if m.len() == 0 || allocated < m.len() {
+        return Some(format!(
+            "the log device {shown} is a file of {} bytes of which {allocated} are allocated: \
+             the pool's log is allocated storage, and a sparse file can fail a write the log \
+             has acknowledged. Allocate it whole first (for one, fallocate -l SIZE {shown}) or \
+             give a block device",
+            m.len()
+        ));
+    }
+    None
+}
+
+/// Whether `zpool list -H -o name` names `pool`.
+fn imported<H: Host>(host: &mut H, pool: &str) -> Result<bool, String> {
+    let out = host
+        .run(
+            "zpool",
+            &["list", "-H", "-o", "name"],
+            &[],
+            Duration::from_secs(60),
+        )
+        .map_err(|e| format!("zpool list: {e}"))?;
+    if out.code != Some(0) {
+        return Err(format!(
+            "zpool list: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l == pool))
+}
+
+/// Run `restore` (`restore` true) or `browse` with `r` on `host`; the
+/// output lines to `out`, the rest to `err`. The exit code: 0 done, 1
+/// an error, 5 refused.
+pub fn execute<H: Host>(
+    restore: bool,
+    r: &Restore,
+    mut host: H,
+    out: Box<dyn FnMut(&str)>,
+    err: &mut dyn Write,
+) -> i32 {
+    let work = &r.setup.work;
+    let o = &r.options;
+    let refused = |err: &mut dyn Write, why: String| {
+        let _ = writeln!(err, "skyzfs-agent: refused: {why}");
+        exit::PREMISE
+    };
+    match work_refusal(work) {
+        Ok(None) => {}
+        Ok(Some(why)) => return refused(err, why),
+        Err(e) => {
+            let _ = writeln!(err, "skyzfs-agent: error: {}: {e}", work.display());
+            return exit::ERROR;
+        }
+    }
+    if let Some(log) = &o.log {
+        if let Some(why) = log_refusal(Path::new(log)) {
+            return refused(err, why);
+        }
+    }
+    match imported(&mut host, &o.pool) {
+        Ok(false) => {}
+        Ok(true) => {
+            return refused(
+                err,
+                format!(
+                    "a pool named {} is imported on this node: give another --pool",
+                    o.pool
+                ),
+            )
+        }
+        Err(e) => {
+            let _ = writeln!(err, "skyzfs-agent: error: {e}");
+            return exit::ERROR;
+        }
+    }
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(work) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            let _ = writeln!(err, "skyzfs-agent: error: {}: {e}", work.display());
+            return exit::ERROR;
+        }
+    }
+    let mut system = System::new(
+        host,
+        r.setup.clone(),
+        Limits::default(),
+        r.pause.clone(),
+        out,
+    );
+    let result = if restore {
+        run::restore(&mut system, o)
+    } else {
+        run::browse(&mut system, o)
+    };
+    let pid = system
+        .serve_pid()
+        .map_or_else(|| "none started".to_string(), |p| p.to_string());
+    let vol = r.setup.volume();
+    let (vol, alt, run_dir) = (
+        vol.display(),
+        o.altroot.display(),
+        r.setup.run_dir.display(),
+    );
+    match result {
+        Ok(()) if restore => {
+            let _ = writeln!(
+                err,
+                "skyzfs-agent: restored snap/{} into the pool {}. Its device is served by \
+                 skyzfsd (pid {pid}) from {vol}: after a reboot the device is gone until \
+                 skyzfsd serve --dir {vol} --run-dir {run_dir} is started again, and the pool, \
+                 imported with no cache file, is then imported by hand (zpool import {})",
+                o.snapshot, o.pool, o.pool
+            );
+            exit::PUBLISHED
+        }
+        Ok(()) => {
+            let _ = writeln!(
+                err,
+                "skyzfs-agent: snap/{} is shown read-only under {alt} from the pool {}, \
+                 served by skyzfsd (pid {pid}) from {vol}. To end it: unmount its mounts under \
+                 {alt}, zpool export {}, stop the server (kill {pid}), and remove {}",
+                o.snapshot,
+                o.pool,
+                o.pool,
+                work.display()
+            );
+            exit::PUBLISHED
+        }
+        Err(e) => {
+            let code = match e {
+                Error::Refused(_) => exit::PREMISE,
+                Error::Failed(_) => exit::ERROR,
+            };
+            let _ = writeln!(
+                err,
+                "skyzfs-agent: {e}\nskyzfs-agent: {}",
+                cleanup(work, Some(&o.pool))
+            );
+            code
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_taken_as_the_daemon_and_zfs_take_them() {
+        assert!(snapshot_name("skz-20261204T1100Z").is_ok());
+        assert!(snapshot_name("").is_err());
+        assert!(snapshot_name("a/b").is_err());
+        assert!(snapshot_name(&"x".repeat(129)).is_err());
+        assert!(pool_name("restored-1").is_ok());
+        for bad in ["", "1tank", "tank/a", "tank@t", "mirror1", "log", "a b"] {
+            assert!(pool_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_log_device_must_be_allocated_storage() {
+        let d = tempfile::tempdir().expect("dir");
+        let missing = d.path().join("none");
+        assert!(log_refusal(&missing).expect("refused").contains("none"));
+        assert!(log_refusal(d.path())
+            .expect("refused")
+            .contains("neither a block device"));
+        let sparse = d.path().join("sparse");
+        fs::File::create(&sparse)
+            .and_then(|f| f.set_len(64 << 20))
+            .expect("sparse");
+        let why = log_refusal(&sparse).expect("refused");
+        assert!(why.contains("fallocate -l SIZE"), "{why}");
+        let empty = d.path().join("empty");
+        fs::write(&empty, b"").expect("empty");
+        assert!(log_refusal(&empty).is_some());
+        let whole = d.path().join("whole");
+        fs::write(&whole, vec![1u8; 1 << 20]).expect("whole");
+        let _ = fs::File::open(&whole).and_then(|f| f.sync_all());
+        assert_eq!(log_refusal(&whole), None);
+    }
+}

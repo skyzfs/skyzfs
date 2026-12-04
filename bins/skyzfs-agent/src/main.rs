@@ -52,7 +52,16 @@ fn run() -> i32 {
         Command::Settle(run) => settle(&run, &Task::Settle),
         Command::Recover { run, name, choice } => settle(&run, &Task::Recover(name, choice)),
         Command::Run { run, every, kept } => scheduled(&run, every, kept),
+        Command::Restore(r) => restore(true, &r),
+        Command::Browse(r) => restore(false, &r),
     }
+}
+
+/// `restore` (`restore` true) or `browse`: each line of its output on
+/// standard output as it is made.
+fn restore(restore: bool, r: &skyzfs_agent::restore::command::Restore) -> i32 {
+    let out = Box::new(|line: &str| print_out(&format!("{line}\n")));
+    skyzfs_agent::restore::command::execute(restore, r, System, out, &mut io::stderr())
 }
 
 /// Write `text` to standard output. A pipe closed by its reader (`|

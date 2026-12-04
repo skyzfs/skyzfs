@@ -4655,3 +4655,161 @@ mod forget {
         assert_eq!(err.matches('\n').count(), 1, "{err}");
     }
 }
+
+const RESTORE: &str = "--endpoint http://s3 --bucket b --source pg --snapshot t --clone pg-r \
+                       --pool new --altroot /alt --work /w/r1 --launcher /usr/lib/l \
+                       --reguid /usr/lib/g";
+
+fn restore_of(line: &str, hooks: bool) -> crate::restore::command::Restore {
+    match parse(&args(line), hooks) {
+        Ok(Command::Restore(r)) | Ok(Command::Browse(r)) => *r,
+        other => panic!("{line:?}: {other:?}"),
+    }
+}
+
+#[test]
+fn restore_and_browse_are_parsed_with_their_options() {
+    let r = restore_of(&format!("restore {RESTORE} --log /dev/nvme0n1p3"), false);
+    assert_eq!(r.setup.skyzfsd, "skyzfsd");
+    assert_eq!(r.setup.run_dir, PathBuf::from("/run/skyzfsd"));
+    assert_eq!(r.setup.volume(), PathBuf::from("/w/r1/vol"));
+    assert_eq!(
+        (
+            r.setup.endpoint.as_str(),
+            r.setup.bucket.as_str(),
+            r.setup.source.as_str()
+        ),
+        ("http://s3", "b", "pg")
+    );
+    assert_eq!(r.setup.clone, "pg-r");
+    assert_eq!(r.setup.launcher, PathBuf::from("/usr/lib/l"));
+    assert_eq!(r.setup.tool, PathBuf::from("/usr/lib/g"));
+    assert_eq!(r.options.snapshot, "t");
+    assert_eq!(r.options.pool, "new");
+    assert_eq!(r.options.altroot, PathBuf::from("/alt"));
+    assert_eq!(r.options.log.as_deref(), Some("/dev/nvme0n1p3"));
+    assert_eq!(r.options.controls, Default::default());
+    assert_eq!(r.pause, None);
+    assert!(matches!(
+        parse(&args(&format!("restore {RESTORE} --log /l")), false),
+        Ok(Command::Restore(_))
+    ));
+    let b = restore_of(
+        &format!("browse {RESTORE} --skyzfsd /bin/skyzfsd --run-dir /run/x"),
+        false,
+    );
+    assert!(matches!(
+        parse(&args(&format!("browse {RESTORE}")), false),
+        Ok(Command::Browse(_))
+    ));
+    assert_eq!(b.options.log, None);
+    assert_eq!(b.setup.skyzfsd, "/bin/skyzfsd");
+    assert_eq!(b.setup.run_dir, PathBuf::from("/run/x"));
+}
+
+#[test]
+fn restore_and_browse_refuse_what_they_do_not_take() {
+    for (line, why) in [
+        (format!("restore {RESTORE}"), "--log is needed"),
+        (
+            format!("restore {RESTORE} --log dev/x"),
+            "not an absolute path",
+        ),
+        (
+            format!("browse {RESTORE} --log /l"),
+            "browse takes no option --log",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --work r1").replacen("--work /w/r1 ", "", 1),
+            "--work: \"r1\" is not an absolute path",
+        ),
+        (
+            format!("restore {RESTORE} --log /l").replace("--snapshot t", "--snapshot a/b"),
+            "--snapshot",
+        ),
+        (
+            format!("restore {RESTORE} --log /l").replace("--pool new", "--pool mirror2"),
+            "--pool",
+        ),
+        (
+            format!("restore {RESTORE} --log /l").replace("--launcher /usr/lib/l", "--launcher l"),
+            "--launcher",
+        ),
+        (
+            format!("restore {RESTORE} --log /l").replace("--clone pg-r ", ""),
+            "--clone is needed",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --keep 3"),
+            "restore takes no option --keep",
+        ),
+    ] {
+        let got = refused(&line, true);
+        assert!(got.contains(why), "{line:?}: {got:?}");
+    }
+}
+
+#[test]
+fn the_restores_controls_and_pause_are_test_hooks() {
+    let hooks = [
+        "--skip renames",
+        "--mount-early",
+        "--unguarded",
+        "--pause-at import --pause-file /tmp/go",
+    ];
+    for hook in hooks {
+        let line = format!("restore {RESTORE} --log /l {hook}");
+        assert!(refused(&line, false).contains("test hook"), "{hook}");
+    }
+    assert!(refused(&format!("browse {RESTORE} --head"), false).contains("test hook"));
+    let r = restore_of(
+        &format!(
+            "restore {RESTORE} --log /l --skip renames,rollback --mount-early --unguarded \
+             --pause-at import,set:mountpoint:new/a --pause-file /tmp/go"
+        ),
+        true,
+    );
+    let c = &r.options.controls;
+    assert_eq!(
+        c.skip.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["renames", "rollback"]
+    );
+    assert!(c.mount_early && c.unguarded && !c.head);
+    let pause = r.pause.expect("a pause");
+    assert_eq!(
+        pause.points.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["import", "set:mountpoint:new/a"]
+    );
+    assert_eq!(pause.file, PathBuf::from("/tmp/go"));
+    assert!(
+        restore_of(&format!("browse {RESTORE} --head"), true)
+            .options
+            .controls
+            .head
+    );
+    for (line, why) in [
+        (
+            format!("restore {RESTORE} --log /l --skip mount"),
+            "--skip: \"mount\"",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --pause-at import"),
+            "go together",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --head"),
+            "restore takes no option --head",
+        ),
+        (
+            format!("browse {RESTORE} --unguarded"),
+            "browse takes no option --unguarded",
+        ),
+        (
+            format!("browse {RESTORE} --skip rollback"),
+            "browse takes no option --skip",
+        ),
+    ] {
+        let got = refused(&line, true);
+        assert!(got.contains(why), "{line:?}: {got:?}");
+    }
+}

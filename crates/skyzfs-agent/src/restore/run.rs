@@ -119,8 +119,8 @@ pub trait Ops {
         new: u64,
         name: &str,
     ) -> Result<(String, Option<i32>), Error>;
-    /// `zpool import -d DIR -o cachefile=none -f -N -R ALTROOT [-o
-    /// readonly=on] GUID POOL`, where DIR holds the clone's node only.
+    /// `zpool import -d DIR -o cachefile=none -N -R ALTROOT [-o
+    /// readonly=on] GUID POOL`, where DIR holds the clone's device only.
     fn import(
         &mut self,
         guid: u64,
