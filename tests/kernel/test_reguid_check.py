@@ -75,7 +75,7 @@ def iostat(wops):
     return ('skzrgorig\t1000\t2000\t5\t9\t10\t20\n'
             '/dev/mapper/skzrg-data\t1000\t2000\t5\t4\t10\t20\n'
             'logs\t-\t-\t-\t-\t-\t-\n'
-            '/dev/loop2\t1\t2\t0\t%d\t0\t30\n' % wops)
+            '/dev/loop2\t1\t2\t0\t%s\t0\t30\n' % wops)
 
 
 def event(eid, cls, guid=POOL_GUID):
@@ -138,7 +138,11 @@ class Facts:
         self.write('neg-strace/run.700', 'openat(AT_FDCWD, "/dev/loop6", O_RDWR) = 3\n'
                    'openat(AT_FDCWD, "/dev/loop2", O_RDWR) = 4\n'
                    'openat(AT_FDCWD, "/dev/loop3", O_RDONLY) = 5\n')
-        self.write('neg-strace/run.701', 'openat(AT_FDCWD, "/dev/loop4", O_RDONLY) = 6\n')
+        self.write('neg-strace/run.701', 'openat(AT_FDCWD, "/dev/loop4", O_RDONLY) = 6\n'
+                   'pwrite64(6</dev/loop4>, "\\0\\0"..., 4608, 1073487872) = 4608\n'
+                   'pread64(5</dev/loop3>, 0x1a804e0, 512, 4194304) = -1 EINVAL (Invalid argument)\n'
+                   'pread64(5</dev/loop3>, "\\0"..., 512, 0) = 512\n'
+                   'read(3</dev/random>, "x", 1) = 1\n')
         self.write('neg-ftrace.txt', trace_line('skyzfs-reguid-u', 700, '7,2')
                    + trace_line('skyzfs-reguid-u', 701, '7,4'))
         self.write('neg-sums-0.txt', 'aa  /w/data.img\nbb  /w/log.img\n')
@@ -268,6 +272,24 @@ class TestJudge(unittest.TestCase):
             _, lines, code = self.f.judge()
             self.assertEqual((lines['strace_names_original'][0], code), ('FAILED', 1), p)
 
+    def test_strace_shows_an_fd_of_the_cache(self):
+        self.f.write('strace/run.403', 'pread64(9</dev/loop3>, "", 512, 0) = 512\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['strace_names_original'][0], code), ('FAILED', 1))
+
+    def test_the_rates_of_the_log(self):
+        self.f.write('iostat-2.txt', iostat(12.5))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_log_writes_on'][0], code), ('ok', 0))
+        self.assertIn('12.5 write ops/s', lines['orig_log_writes_on'][1])
+        self.f.write('iostat-0.txt', iostat('x'))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['premise_log_busy'][0], code), ('ERROR', 2))
+
+    def test_control_io_by_device(self):
+        _, lines, _ = self.f.judge()
+        self.assertEqual(lines['ctl_io'], ('INFO', 'cache 2 reads 0 writes, spare 0 reads 1 writes'))
+
     def test_a_longer_name_is_not_the_log(self):
         self.f.write('strace/run.403', 'openat(AT_FDCWD, "/dev/loop21", O_RDWR) = -1\n')
         _, lines, code = self.f.judge()
@@ -357,7 +379,7 @@ class TestJudge(unittest.TestCase):
         self.assertEqual((lines['clone_scrub_clean'][0], code), ('FAILED', 1))
 
     def test_log_stopped_taking_writes(self):
-        self.f.write('iostat-2.txt', iostat(500))
+        self.f.write('iostat-2.txt', iostat(0))
         _, lines, code = self.f.judge()
         self.assertEqual((lines['orig_log_writes_on'][0], code), ('FAILED', 1))
 

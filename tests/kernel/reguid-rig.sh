@@ -23,10 +23,10 @@
 #    on the host, then `run` alone, as trials.sh's case R: a private
 #    mount namespace, a tmpfs root with the tool, the configuration, the
 #    clone's node bound as /dev/clone, /dev/random and /dev/urandom.
-#    Both under strace -f -ff, inside one ftrace window of
-#    block_bio_queue (queued from the submitting thread) and
-#    block_rq_issue; the page cache is dropped first, so a read the
-#    tool makes is queued from its thread.
+#    Both under strace -f -ff -y (each fd with its path), inside one
+#    ftrace window of block_bio_queue (queued from the submitting
+#    thread) and block_rq_issue; the page cache is dropped first, so a
+#    read the tool makes is queued from its thread.
 # 4. The kernel's import: `zpool import -d DIR -f -N NEW_GUID NEW_NAME`
 #    with only the clone's node in DIR, its status, a scrub; the
 #    original's status, events and iostat after each stage.
@@ -85,8 +85,10 @@ zev() {   # zpool events -v, bounded (a pool in trouble posts without end)
     lim 60 sh -c 'zpool events -v | head -n 200000' > "$1" 2>&1 || true
 }
 
-snap() {  # N: iostat, the writer's count, events
-    lim 30 zpool iostat -Hpv -P "$POOL" > "$OUT/iostat-$1.txt" 2>&1 || true
+snap() {  # N: the log's writes over 3 s, the writer's count, events
+    # With an interval and -y, iostat reports the interval's rates, not
+    # averages since the import.
+    lim 30 zpool iostat -Hpv -P -y "$POOL" 3 1 > "$OUT/iostat-$1.txt" 2>&1 || true
     cat "$OUT/load.count" > "$OUT/load-$1.txt" 2>/dev/null || echo 0 > "$OUT/load-$1.txt"
     zev "$OUT/events-$1.txt"
 }
@@ -196,7 +198,7 @@ sync
 echo 3 > /proc/sys/vm/drop_caches
 blktrace_on "$OUT/ftrace.txt"
 blktrace_mark "reguid-rig: config"
-lim 120 strace -f -ff -o "$OUT/strace/config" "$TOOL" config "$L_CLONE" "$WORK/config" \
+lim 120 strace -f -ff -y -o "$OUT/strace/config" "$TOOL" config "$L_CLONE" "$WORK/config" \
     /dev/clone "$log_id:$log_guid:disk:/nonexistent/skyzfs-log" > "$OUT/config.txt" 2>&1
 echo $? > "$OUT/config.rc"
 root=$WORK/root
@@ -215,7 +217,7 @@ lim 600 unshare -m --propagation private sh -c '
     mount --bind /dev/random "$root/dev/random"
     mount --bind /dev/urandom "$root/dev/urandom"
     shift 5
-    exec strace -f -ff -o "$strace" chroot "$root" /reguid run /config "$@"
+    exec strace -f -ff -y -o "$strace" chroot "$root" /reguid run /config "$@"
 ' sh "$root" "$TOOL" "$WORK/config" "$L_CLONE" "$OUT/strace/run" \
     "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
 echo $? > "$OUT/run.rc"
@@ -258,7 +260,7 @@ echo $? > "$OUT/neg-config.rc"
 sync
 echo 3 > /proc/sys/vm/drop_caches
 blktrace_on "$OUT/neg-ftrace.txt"
-lim 600 strace -f -ff -o "$OUT/neg-strace/run" "$UNG" run "$WORK/config-neg" \
+lim 600 strace -f -ff -y -o "$OUT/neg-strace/run" "$UNG" run "$WORK/config-neg" \
     "$pool_guid" "$neg_guid" "$NEG_NAME" > "$OUT/neg-run.txt" 2>&1
 echo $? > "$OUT/neg-run.rc"
 blktrace_off

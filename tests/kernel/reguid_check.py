@@ -19,14 +19,17 @@ Step 1 (no kernel):
 Step 2, the tool run alone (a private mount namespace, a tmpfs root
 with the tool, its configuration and the clone as /dev/clone) while the
 original is imported under a sync-write load:
-- premise_log_busy (rig): the original's log had taken writes and the
-  load had made fsyncs before the copy.
+- premise_log_busy (rig): before the copy, the original's log took
+  writes over a 3 s interval (`zpool iostat -y POOL 3 1`: the
+  interval's rates, not averages since the import) and the load had
+  made fsyncs.
 - premise_probe_sees_clone (rig): the block probe saw the tool's own
   I/O on the clone. A probe that sees nothing of the tool shows nothing.
 - tool_exit: `config` and `run` ended 0.
 - strace_names_original: no system call of the tool's (config and run,
   every thread) names a path of the original's devices, under any of
-  their names.
+  their names, either as an argument ("PATH") or as the path strace -y
+  gives an fd (<PATH>).
 - probe_original: no bio was queued on any of the original's devices
   (the data device, the loop device under it, log, cache, spare) from a
   thread of the tool's. The page cache is dropped before each run, so a
@@ -46,8 +49,9 @@ Step 2, the kernel's import beside the original:
   error.
 - orig_online_beside_clone, orig_vdev_events_import: as above, with
   the clone imported and scrubbed.
-- orig_log_writes_on: the original's log took writes and the load made
-  fsyncs between the tool's end and the end of the clone's scrub.
+- orig_log_writes_on: with the clone imported and scrubbed, the
+  original's log took writes over a 3 s interval, and the load made
+  fsyncs from the tool's end to then.
 
 The negative control, the build without the resolver, on the host,
 with placeholders only, once the original is exported (the unguarded
@@ -56,6 +60,8 @@ build would otherwise open the live pool's devices):
   cache and spare (CAUGHT), as trials.sh's case A does.
 - ctl_probe: the probe saw bios from the control's threads on the
   original's log, cache or spare (CAUGHT).
+- ctl_io (INFO): the control's reads and writes on an fd of each of the
+  original's devices, from strace -y.
 Each control must come out as EXPECTED says; either way round is a
 finding about the rig's evidence.
 
@@ -175,9 +181,10 @@ def strace_files(d, prefix=''):
 
 
 def named(texts, paths):
-    """Lines of the strace that name one of paths, exactly, in quotes."""
+    """Lines of the strace that name one of paths, exactly: in quotes, as
+    an argument, or in angle brackets, as strace -y gives an fd's path."""
     hits = []
-    quoted = ['"%s"' % p for p in paths]
+    quoted = ['"%s"' % p for p in paths] + ['<%s>' % p for p in paths]
     for tid, text in sorted(texts.items()):
         for line in text.splitlines():
             if any(q in line for q in quoted):
@@ -302,15 +309,32 @@ def healthy(text):
 
 
 def iostat_wops(text, path):
-    """Write operations of the row named path in `zpool iostat -Hpv -P`."""
+    """Write operations a second of the row named path in `zpool iostat
+    -Hpv -P -y POOL 3 1`."""
     for line in (text or '').splitlines():
         f = line.split('\t')
         if len(f) >= 7 and f[0].strip() == path:
             try:
-                return int(f[4])
+                return float(f[4])
             except ValueError:
                 return None
     return None
+
+
+IO = re.compile(r'^(p?(?:read|write)v?2?|p(?:read|write)64)\((\d+)<([^>]*)>')
+
+
+def fd_io(texts, paths):
+    """{path: [reads, writes]} of the calls strace -y shows on an fd
+    whose path is one of paths."""
+    out = {}
+    for text in texts.values():
+        for line in text.splitlines():
+            m = IO.match(line)
+            if m and m.group(3) in paths:
+                rw = out.setdefault(m.group(3), [0, 0])
+                rw[1 if 'write' in m.group(1) else 0] += 1
+    return out
 
 
 class Judge:
@@ -365,7 +389,7 @@ class Judge:
             self.add('premise_log_busy', 'ERROR', 'no iostat or load count before the copy')
         else:
             self.add('premise_log_busy', 'ok' if w0 > 0 and l0 > 0 else 'ERROR',
-                     'log write ops %d, fsyncs %d' % (w0, l0))
+                     'log %g write ops/s over 3 s, fsyncs %d' % (w0, l0))
         texts = strace_files(self.p('strace'))
         tids = set(texts)
         trace = bios(self.p('ftrace.txt'))
@@ -438,11 +462,12 @@ class Judge:
         w2 = iostat_wops(read(self.p('iostat-2.txt')), log_path)
         l1 = read_int(self.p('load-1.txt'))
         l2 = read_int(self.p('load-2.txt'))
-        if None in (w1, w2, l1, l2):
+        if None in (w2, l1, l2):
             self.add('orig_log_writes_on', 'ERROR', 'no iostat or load count')
         else:
-            self.pin('orig_log_writes_on', w2 > w1 and l2 > l1,
-                     'log write ops %d -> %d, fsyncs %d -> %d' % (w1, w2, l1, l2))
+            self.pin('orig_log_writes_on', w2 > 0 and l2 > l1,
+                     'log %g write ops/s over 3 s (after the tool: %s), fsyncs %d -> %d'
+                     % (w2, '-' if w1 is None else '%g' % w1, l1, l2))
         sus = read(self.p('suspend-ms.txt'))
         if sus is not None:
             self.add('copy_suspended_ms', 'INFO', sus.strip())
@@ -484,6 +509,14 @@ class Judge:
                 counts[role] = counts.get(role, 0) + 1
         self.verdict('ctl_probe', any(counts.get(r) for r in AUX),
                      ', '.join('%s %d' % kv for kv in sorted(counts.items())) or 'no bio')
+        paths = {r[2]: role_of(r[1]) for r in devs if r[0] == 'orig'}
+        io = {}
+        for path, (rd, wr) in fd_io(texts, set(paths)).items():
+            rw = io.setdefault(paths[path], [0, 0])
+            rw[0] += rd
+            rw[1] += wr
+        self.add('ctl_io', 'INFO', ', '.join('%s %d reads %d writes' % (k, v[0], v[1])
+                                             for k, v in sorted(io.items())) or 'none')
         s0 = read(self.p('neg-sums-0.txt'))
         s1 = read(self.p('neg-sums-1.txt'))
         if s0 is not None and s1 is not None:
