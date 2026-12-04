@@ -24,23 +24,31 @@
 # 3. The tool: skyzfs-reguid-trials's
 #    `config CLONE OUT /dev/clone LOG_ID:LOG_GUID:disk:PATH` on the
 #    host, then the production build's `run` alone, as trials.sh's case R: a private
-#    mount namespace, a tmpfs root with the tool, the configuration, the
-#    clone's node bound as /dev/clone, /dev/random and /dev/urandom.
-#    Both under strace -f -ff -y (each fd with its path), inside one
-#    ftrace window of block_bio_queue (queued from the submitting
-#    thread) and block_rq_issue; the page cache is dropped first, so a
-#    read the tool makes is queued from its thread.
-# 4. The kernel's import: `zpool import -d DIR -f -N NEW_GUID NEW_NAME`
-#    with only the clone's node in DIR, its status, a scrub; the
-#    original's status, events and iostat after each stage.
+#    mount namespace, a tmpfs root mounted nodev and nosuid with the
+#    tool, the configuration, the clone's node bound as /dev/clone,
+#    /dev/random and /dev/urandom, and neither CAP_MKNOD nor
+#    CAP_SYS_ADMIN (setpriv's bounding set), the isolation of M3 notes
+#    N4: a node the tool made itself could not be made or opened (the
+#    review of #224, D1). Both under strace -f -ff -yy (each fd with its
+#    path, and a device's with its number), inside one ftrace window of
+#    block_bio_queue (queued from the submitting thread) and
+#    block_rq_issue; the page cache is dropped first, so a read the tool
+#    makes is queued from its thread.
+# 4. The kernel's import as design §5.4 has it: `zpool import -d DIR -f
+#    -N -R ROOT NEW_GUID NEW_NAME` with only the clone's node in DIR,
+#    its status, a scrub; the original's status, events and iostat
+#    after each stage.
 # 5. The negative control: the writer stops and the original is
-#    exported (the unguarded build would open the live pool's devices);
-#    `run` of skyzfs-reguid-unguarded on the host, with placeholders
-#    only, on the second copy, under strace and the trace; the
-#    original's backing files are summed before and after.
+#    exported (the unguarded build would open the live pool's devices,
+#    so the control is not run when the export failed, D6); `run` of
+#    skyzfs-reguid-unguarded on the host, with placeholders only, on
+#    the second copy, under strace and the trace; the original's
+#    backing files are summed before and after.
 #
 # OUT: ids.env, devices.tsv (side, role, path, MAJ,MIN or -), trials
 # files from the workflow, config.rc/.txt, run.rc/.txt, strace/,
+# root-mount.txt (the run's root's mount options), tool-caps.txt (the
+# Cap lines of a process started as the run is),
 # ftrace.txt, events-N.txt, iostat-N.txt, load-N.txt (N: 0 before the
 # copy, 1 after the tool, 2 after the clone's scrub), status-*.txt,
 # import.rc/.txt, clone-guid.txt, suspend-ms.txt, export.rc,
@@ -125,6 +133,8 @@ if ! zpool create -f -O mountpoint="$WORK/mnt" -O sync=always -O compression=off
     rig_error "zpool create: $(tail -n 3 "$OUT/create.txt")"
 fi
 zpool status -v -P "$POOL" > "$OUT/status-orig-0.txt" 2>&1
+# The by-label and by-uuid names come from the create's events.
+lim 60 udevadm settle || true
 
 {
     printf 'orig\tdata\t%s\t%s\n' "$DATA" "$(majmin "$DATA")"
@@ -188,6 +198,11 @@ L_NEG=$(losetup -f --show "$WORK/clone-neg.img") || rig_error "losetup clone-neg
 D_CLONE=$(stat -L -c '%Hr:%Lr' "$L_CLONE") || rig_error "stat clone"
 D_NEG=$(stat -L -c '%Hr:%Lr' "$L_NEG") || rig_error "stat clone-neg"
 echo "clone $L_CLONE $D_CLONE neg $L_NEG $D_NEG" > "$OUT/clone-devno.txt"
+# run wants MAJOR:MINOR; another form is the rig's error, not a verdict
+# on the tool (the review of #224, D4).
+for d in "$D_CLONE" "$D_NEG"; do
+    [[ $d =~ ^[0-9]+:[0-9]+$ ]] || rig_error "a device number of the form MAJOR:MINOR, not $d"
+done
 printf 'clone\tclone\t%s\t%s\n' "$L_CLONE" "$(majmin "$L_CLONE")" >> "$OUT/devices.tsv"
 printf 'neg\tclone-neg\t%s\t%s\n' "$L_NEG" "$(majmin "$L_NEG")" >> "$OUT/devices.tsv"
 udevadm settle || true
@@ -209,17 +224,21 @@ blktrace_on "$OUT/ftrace.txt"
 blktrace_mark "reguid-rig: config"
 # The clone's path is the configuration's one leaf: run refuses any other
 # (trials case L), so the log is not named and run makes it a hole.
-lim 120 strace -f -ff -y -o "$OUT/strace/config" "$TRIALS" config "$L_CLONE" "$WORK/config" \
+lim 120 strace -f -ff -yy -o "$OUT/strace/config" "$TRIALS" config "$L_CLONE" "$WORK/config" \
     /dev/clone > "$OUT/config.txt" 2>&1
 echo $? > "$OUT/config.rc"
 root=$WORK/root
 mkdir -p "$root"
 blktrace_mark "reguid-rig: run"
 # shellcheck disable=SC2016 # the script expands its own arguments
+# The bind mounts keep their source's flags, so the nodes bound in open;
+# a node made on the tmpfs would not (nodev), and without CAP_MKNOD it
+# cannot be made. The bounding set holds across chroot's exec and the
+# tool's; tool-caps.txt is the sets of a process started the same way.
 lim 600 unshare -m --propagation private sh -c '
     set -e
-    root=$1 tool=$2 config=$3 clone=$4 strace=$5
-    mount -t tmpfs none "$root"
+    root=$1 tool=$2 config=$3 clone=$4 strace=$5 out=$6
+    mount -t tmpfs -o nodev,nosuid,mode=0755 none "$root"
     mkdir "$root/dev"
     cp "$tool" "$root/reguid"
     cp "$config" "$root/config"
@@ -227,15 +246,20 @@ lim 600 unshare -m --propagation private sh -c '
     mount --bind "$clone" "$root/dev/clone"
     mount --bind /dev/random "$root/dev/random"
     mount --bind /dev/urandom "$root/dev/urandom"
-    shift 5
-    exec strace -f -ff -y -o "$strace" chroot "$root" /reguid run /config "$@"
-' sh "$root" "$TOOL" "$WORK/config" "$L_CLONE" "$OUT/strace/run" \
+    findmnt -no OPTIONS --mountpoint "$root" > "$out/root-mount.txt"
+    shift 6
+    setpriv --bounding-set -mknod,-sys_admin -- grep "^Cap" /proc/self/status > "$out/tool-caps.txt"
+    exec setpriv --bounding-set -mknod,-sys_admin -- \
+        strace -f -ff -yy -o "$strace" chroot "$root" /reguid run /config "$@"
+' sh "$root" "$TOOL" "$WORK/config" "$L_CLONE" "$OUT/strace/run" "$OUT" \
     "$D_CLONE" "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
 echo $? > "$OUT/run.rc"
 blktrace_mark "reguid-rig: end"
 blktrace_off
 sleep 5
-zpool status -v -P "$POOL" > "$OUT/status-orig-1.txt" 2>&1
+# Under a limit: if the tool had harmed the original, it would be
+# suspended here (CLAUDE.md; the review of #224, S2).
+lim 30 zpool status -v -P "$POOL" > "$OUT/status-orig-1.txt" 2>&1 || true
 snap 1
 
 # 4. The kernel's import beside the original.
@@ -243,7 +267,8 @@ idir=$WORK/import
 mkdir -p "$idir"
 mm=$(majmin "$L_CLONE")
 mknod "$idir/clone" b "${mm%,*}" "${mm#*,}" || rig_error "mknod"
-lim 300 zpool import -d "$idir" -f -N "$new_guid" "$NEW_NAME" > "$OUT/import.txt" 2>&1
+mkdir -p "$WORK/altroot"
+lim 300 zpool import -d "$idir" -f -N -R "$WORK/altroot" "$new_guid" "$NEW_NAME" > "$OUT/import.txt" 2>&1
 echo $? > "$OUT/import.rc"
 lim 30 zpool get -Hpo value guid "$NEW_NAME" > "$OUT/clone-guid.txt" 2>&1 || true
 lim 30 zpool status -v -P "$NEW_NAME" > "$OUT/status-clone-import.txt" 2>&1 || true
@@ -251,7 +276,7 @@ lim 600 zpool scrub -w "$NEW_NAME" > "$OUT/scrub.txt" 2>&1 || true
 lim 30 zpool status -v -P "$NEW_NAME" > "$OUT/status-clone-scrub.txt" 2>&1 || true
 lim 30 zfs list -r -o name,used,refer "$NEW_NAME" > "$OUT/clone-list.txt" 2>&1 || true
 sleep 5
-zpool status -v -P "$POOL" > "$OUT/status-orig-2.txt" 2>&1
+lim 30 zpool status -v -P "$POOL" > "$OUT/status-orig-2.txt" 2>&1 || true
 snap 2
 lim 120 zpool export "$NEW_NAME" >> "$OUT/import.txt" 2>&1 || true
 
@@ -264,6 +289,12 @@ done
 LOAD_PID=""
 lim 120 zpool export "$POOL" > "$OUT/export.txt" 2>&1
 echo $? > "$OUT/export.rc"
+if [ "$(cat "$OUT/export.rc")" != 0 ]; then
+    # The unguarded build would open the live pool's log, cache and
+    # spare for writing (D6): the check makes both controls ERROR.
+    echo "reguid-rig: the original was not exported; the control is not run" >&2
+    exit 0
+fi
 sums() { (cd "$WORK" && sha256sum data.img log.img cache.img spare.img); }
 sums > "$OUT/neg-sums-0.txt"
 lim 120 "$TRIALS" config "$L_NEG" "$WORK/config-neg" "$L_NEG" > "$OUT/neg-config.txt" 2>&1
@@ -271,7 +302,7 @@ echo $? > "$OUT/neg-config.rc"
 sync
 echo 3 > /proc/sys/vm/drop_caches
 blktrace_on "$OUT/neg-ftrace.txt"
-lim 600 strace -f -ff -y -o "$OUT/neg-strace/run" "$UNG" run "$WORK/config-neg" \
+lim 600 strace -f -ff -yy -o "$OUT/neg-strace/run" "$UNG" run "$WORK/config-neg" \
     "$D_NEG" "$pool_guid" "$neg_guid" "$NEG_NAME" > "$OUT/neg-run.txt" 2>&1
 echo $? > "$OUT/neg-run.rc"
 blktrace_off

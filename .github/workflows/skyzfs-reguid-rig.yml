@@ -13,8 +13,9 @@ name: skyzfs-reguid-rig
 # a mount namespace under strace and an ftrace block probe, the kernel's
 # import of the clone beside the original, a scrub, the original's log
 # still taking writes, and a negative control with the build that has
-# no resolver. tests/kernel/reguid_check.py judges and says what each
-# line rests on. Exit 1 is a verdict (on the tool, or a control that
+# no resolver. tests/kernel/reguid_check.py judges; its docstring says
+# what each line rests on, and the lines that rest on the rig alone are
+# the premise_* and probe_lost lines. Exit 1 is a verdict (on the tool, or a control that
 # differs from EXPECTED), exit 2 the rig's own error. A build that
 # fails ends the job with the build's logs in its summary.
 #
@@ -34,6 +35,11 @@ on:
     paths:
       - tests/kernel/reguid*
       - tests/kernel/test_reguid*
+      # What reguid-rig.sh sources or the jobs run (the review of #224, S6).
+      - tests/kernel/blktrace.sh
+      - tests/lib/lim.sh
+      - tests/lib/net-try.sh
+      - tests/lib/apt-fallback.sh
       - .github/workflows/skyzfs-reguid-rig.yml
 
 concurrency:

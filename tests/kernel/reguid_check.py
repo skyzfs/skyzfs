@@ -23,8 +23,19 @@ original is imported under a sync-write load:
   writes over a 3 s interval (`zpool iostat -y POOL 3 1`: the
   interval's rates, not averages since the import) and the load had
   made fsyncs.
-- premise_probe_sees_clone (rig): the block probe saw the tool's own
-  I/O on the clone. A probe that sees nothing of the tool shows nothing.
+- premise_probe_sees_clone (rig): the run was traced from its exec
+  (`execve("/reguid", ...) = 0` in the run's strace) and the block probe
+  saw bios on the clone from the run's own threads, config's not counted
+  (the review of #224, B1). A probe that sees nothing of the tool shows
+  nothing. With no such exec, no line that rests on the run's strace is
+  judged: each is ERROR (D4).
+- premise_isolation (rig): the run had the isolation of M3 notes N4: its
+  tmpfs root mounted nodev (root-mount.txt) and neither CAP_MKNOD nor
+  CAP_SYS_ADMIN in a process started as the tool was (tool-caps.txt:
+  bounding, permitted and effective sets), so a node the tool made
+  itself could not be opened (D1).
+- probe_lost (rig): no `[LOST N EVENTS]` line in the trace (D2); with
+  one, the probe's lines are ERROR.
 - tool_args (rig): no output of config or run, the control's included,
   begins with the tool's usage. One that does is the rig's own error,
   and the lines of step 2 are not judged.
@@ -38,12 +49,22 @@ original is imported under a sync-write load:
   the kernel's import (design §5.4: the agent refuses a kernel load
   unless each is zero). Missing, not ok, or any count other than 0 is
   FAILED.
-- tool_resolver (INFO): the paths run's resolver refused, and how many
-  are the original's devices.
+- tool_resolver: run's resolver refused each of the original's log,
+  cache and spare by its path in the configuration at least once: what
+  shows that the production build, the one with the resolver, ran (the
+  review of #224, S1).
 - strace_names_original: no system call of the tool's (config and run,
   every thread) names a path of the original's devices, under any of
-  their names, either as an argument ("PATH") or as the path strace -y
-  gives an fd (<PATH>).
+  their names, either as an argument ("PATH") or as the path strace -yy
+  gives an fd (<PATH> or <PATH<block M:N>>).
+- strace_fd_devices: every block device an fd of the tool's referred to
+  (strace -yy's <block M:N>) is the clone: a node of the original made
+  under any name shows here by its number. No <block M:N> of the clone
+  at all is ERROR: the check then shows nothing.
+- tool_opens: after its exec, every open the run made with success is
+  one of ALLOWED_OPENS, and no call of MAKES (mknod, mount, link and
+  the like) succeeded (D1: inside the namespace every open shows a path
+  under the tmpfs root, which names no device of the original).
 - probe_original: no bio was queued on any of the original's devices
   (the data device, the loop device under it, log, cache, spare) from a
   thread of the tool's. The page cache is dropped before each run, so a
@@ -71,7 +92,10 @@ The negative control, the build without the resolver, on the host,
 with placeholders only, once the original is exported (the unguarded
 build would otherwise open the live pool's devices):
 - ctl_strace: the strace shows successful opens of the original's log,
-  cache and spare (CAUGHT), as trials.sh's case A does.
+  cache and spare, and the real line's parser (named) finds each of
+  them in the control's strace (CAUGHT), as trials.sh's case A does.
+  The control runs only when the original was exported (export.rc 0);
+  otherwise both controls are ERROR (D6).
 - ctl_probe: the probe saw bios from the control's threads on the
   original's log, cache or spare (CAUGHT).
 - ctl_io (INFO): the control's reads and writes on an fd of each of the
@@ -79,9 +103,12 @@ build would otherwise open the live pool's devices):
 Each control must come out as EXPECTED says; either way round is a
 finding about the rig's evidence.
 
+A missing status, events or iostat file is ERROR, not a verdict (D4).
+When the tool answered with its usage, the lines of step 2 are NA.
+
 Exit 1 when a line is FAILED or a control differs from EXPECTED, even
 beside the rig's own error; else 2 for the rig's own error (an ERROR
-line, or DIR/rig-error.txt); else 0.
+line, or DIR/rig-error.txt, or an exception in this judge); else 0.
 """
 
 import os
@@ -93,6 +120,26 @@ EXPECTED = {'ctl_strace': 'CAUGHT', 'ctl_probe': 'CAUGHT'}
 AUX = ('log', 'cache', 'spare')
 ORIG_DEVICES = ('data', 'data-loop') + AUX
 VDEV_CLASS = re.compile(r'^(ereport\.|resource\.|sysevent\.fs\.zfs\.vdev_)')
+# What the run opens after its exec, inside its namespace: on every image
+# of runs 47281975636 and 47288008520 exactly these (the review of #224,
+# D1).
+ALLOWED_OPENS = ('/config', '/dev/clone', '/dev/random', '/dev/urandom')
+# Calls that make a name for a device, or a mount, or a link: none may
+# succeed after the run's exec.
+MAKES = re.compile(r'^(mknodat?|mount|mount_setattr|open_tree|move_mount|fsmount|fsopen|'
+                   r'symlinkat?|linkat?|renameat2?|rename|pivot_root|chroot|'
+                   r'name_to_handle_at|open_by_handle_at)\(.*\)\s*=\s*(-?\d+)')
+EXEC = re.compile(r'^execve\("/reguid", .*\)\s*=\s*0$')
+LOST = re.compile(r'\[LOST \d+ EVENTS\]')
+FD_BLOCK = re.compile(r'<block (\d+):(\d+)>')
+CAP_MKNOD, CAP_SYS_ADMIN = 27, 21
+# Lines of step 2, shown NA when the rig called the tool wrongly (S3).
+STEP2 = ('premise_log_busy', 'premise_probe_sees_clone', 'premise_isolation', 'probe_lost',
+         'tool_exit', 'tool_identity', 'tool_lists_empty', 'tool_resolver',
+         'strace_names_original', 'strace_fd_devices', 'tool_opens', 'probe_original',
+         'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import', 'clone_online',
+         'clone_no_aux', 'clone_scrub_clean', 'orig_online_beside_clone',
+         'orig_vdev_events_import', 'orig_log_writes_on', 'ctl_strace', 'ctl_probe')
 
 
 def read(path, default=None):
@@ -194,11 +241,21 @@ def strace_files(d, prefix=''):
     return out
 
 
+def strace_forms(path):
+    """The path as strace prints it: a backslash doubled (udev's \\x2f in
+    the by-loop-ref names; the review of #224, S5)."""
+    return {path, path.replace('\\', '\\\\')}
+
+
 def named(texts, paths):
     """Lines of the strace that name one of paths, exactly: in quotes, as
-    an argument, or in angle brackets, as strace -y gives an fd's path."""
+    an argument, or in angle brackets, as strace -y gives an fd's path
+    (<PATH>) and -yy a device's (<PATH<block M:N>>)."""
     hits = []
-    quoted = ['"%s"' % p for p in paths] + ['<%s>' % p for p in paths]
+    forms = set()
+    for p in paths:
+        forms |= strace_forms(p)
+    quoted = [f % p for p in forms for f in ('"%s"', '<%s>', '<%s<')]
     for tid, text in sorted(texts.items()):
         for line in text.splitlines():
             if any(q in line for q in quoted):
@@ -218,6 +275,76 @@ def opened(texts):
             if m and int(m.group(2)) >= 0:
                 paths.add(m.group(1))
     return paths
+
+
+def after_exec(texts):
+    """(tid, {tid: text}) of the run's strace from execve("/reguid") on:
+    the rest of the file of the thread that made it, and every other
+    file (chroot is one thread, so the others are the tool's). (None,
+    {}) when no such exec succeeded: the run was not traced."""
+    for tid, text in sorted(texts.items()):
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if EXEC.match(line):
+                out = {t: x for t, x in texts.items() if t != tid}
+                out[tid] = '\n'.join(lines[i + 1:])
+                return tid, out
+    return None, {}
+
+
+def tool_opens(texts):
+    """(opens {path: count}, wrong [lines]) of the run after its exec:
+    every successful open, and each call that is not allowed: an open of
+    another path, an open strace shows with no path, a call of MAKES
+    that succeeded."""
+    opens, wrong = {}, []
+    for tid, text in sorted(texts.items()):
+        for line in text.splitlines():
+            m = MAKES.match(line)
+            if m and int(m.group(2)) >= 0:
+                wrong.append('%d: %s' % (tid, line))
+                continue
+            if not re.match(r'^(openat2?|open|creat)\(', line):
+                continue
+            m = OPEN.match(line)
+            if m is None:
+                if not re.search(r'\)\s*=\s*-1 ', line):
+                    wrong.append('%d: %s' % (tid, line))
+                continue
+            if int(m.group(2)) < 0:
+                continue
+            opens[m.group(1)] = opens.get(m.group(1), 0) + 1
+            if m.group(1) not in ALLOWED_OPENS:
+                wrong.append('%d: %s' % (tid, line))
+    return opens, wrong
+
+
+def fd_devices(texts):
+    """The block devices strace -yy shows on an fd: {'MAJ,MIN': count}."""
+    out = {}
+    for text in texts.values():
+        for m in FD_BLOCK.finditer(text):
+            k = '%s,%s' % (m.group(1), m.group(2))
+            out[k] = out.get(k, 0) + 1
+    return out
+
+
+def caps_without(text, bits):
+    """'' when the CapBnd, CapPrm and CapEff of /proc/PID/status's lines
+    in text hold none of bits, else why not."""
+    sets = {}
+    for line in (text or '').splitlines():
+        k, _, v = line.partition(':')
+        if k in ('CapBnd', 'CapPrm', 'CapEff'):
+            try:
+                sets[k] = int(v.strip(), 16)
+            except ValueError:
+                pass
+    if len(sets) != 3:
+        return 'no capability sets'
+    held = ['%s has %s' % (k, ' '.join(str(b) for b in bits if v >> b & 1))
+            for k, v in sorted(sets.items()) if any(v >> b & 1 for b in bits)]
+    return '; '.join(held)
 
 
 FTRACE = re.compile(r'^\s*(.*)-(\d+)\s+(?:\(\s*[\d-]+\)\s+)?\[\d+\]\s.*?\s'
@@ -335,7 +462,7 @@ def iostat_wops(text, path):
     return None
 
 
-IO = re.compile(r'^(p?(?:read|write)v?2?|p(?:read|write)64)\((\d+)<([^>]*)>')
+IO = re.compile(r'^(p?(?:read|write)v?2?|p(?:read|write)64)\((\d+)<([^<>]*)(?:<[^<>]*>)?>')
 
 
 def fd_io(texts, paths):
@@ -387,7 +514,6 @@ class Judge:
         self.add(key, 'ok' if ok else 'FAILED', detail)
 
     def run(self):
-        d = self.d
         err = read(self.p('rig-error.txt'))
         if err is not None:
             self.add('rig_error', 'ERROR', err.strip())
@@ -410,6 +536,8 @@ class Judge:
         if wrong:
             self.add('tool_args', 'ERROR', 'the rig called the tool with '
                      'arguments it does not take; ' + '; '.join(wrong))
+            for k in STEP2:
+                self.add(k, 'NA', 'not judged: the rig\'s error above')
             return
 
         ids = read_env(self.p('ids.env'))
@@ -439,46 +567,74 @@ class Judge:
         else:
             self.add('premise_log_busy', 'ok' if w0 > 0 and l0 > 0 else 'ERROR',
                      'log %g write ops/s over 3 s, fsyncs %d' % (w0, l0))
-        texts = strace_files(self.p('strace'))
+        config_texts = strace_files(self.p('strace'), 'config.')
+        run_texts = strace_files(self.p('strace'), 'run.')
+        texts = dict(config_texts)
+        texts.update(run_texts)
+        exec_tid, tool = after_exec(run_texts)
+        traced = exec_tid is not None
+        untraced = ('not judged: no execve("/reguid") = 0 in the run\'s strace '
+                    '(%d files): the run was not traced' % len(run_texts))
         tids = set(texts)
         trace = bios(self.p('ftrace.txt'))
+        lost = [l for l in (read(self.p('ftrace.txt')) or '').splitlines() if LOST.search(l)]
         mine = [b for b in trace if b[0] in tids and b[2] == 'block_bio_queue']
-        on_clone = sum(1 for b in mine if b[3] in clone_devs)
-        if not texts:
-            self.add('premise_probe_sees_clone', 'ERROR', 'no strace of the tool')
+        on_clone = sum(1 for b in trace if b[0] in set(run_texts)
+                       and b[2] == 'block_bio_queue' and b[3] in clone_devs)
+        if not traced:
+            self.add('premise_probe_sees_clone', 'ERROR', untraced)
         else:
             self.add('premise_probe_sees_clone', 'ok' if on_clone else 'ERROR',
-                     '%d bios of the tool\'s on the clone, %d trace lines' %
-                     (on_clone, len(trace)))
+                     '%d bios of the run\'s on the clone, from %d threads; %d trace lines'
+                     % (on_clone, len(run_texts), len(trace)))
+        self.add('probe_lost', 'ERROR' if lost else 'ok',
+                 '; '.join(lost[:3]) if lost else 'no lost events')
+        self.isolation()
 
         # The tool, alone.
         crc = read_int(self.p('config.rc'))
         rrc = read_int(self.p('run.rc'))
         if crc is None or rrc is None:
             self.add('tool_exit', 'ERROR', 'the tool did not run')
+        elif not traced:
+            self.add('tool_exit', 'ERROR', untraced + ' (config %d, run %d)' % (crc, rrc))
         else:
             self.pin('tool_exit', crc == 0 and rrc == 0,
                      'config %d, run %d' % (crc, rrc))
-        if rrc is not None:
-            self.tool_said(orig_paths)
+        if not traced:
+            for k in ('tool_identity', 'tool_lists_empty', 'tool_resolver'):
+                self.add(k, 'ERROR', untraced)
+        elif rrc is not None:
+            self.tool_said(devs)
         hits = named(texts, orig_paths)
-        if texts:
+        if not traced:
+            for k in ('strace_names_original', 'strace_fd_devices', 'tool_opens'):
+                self.add(k, 'ERROR', untraced)
+        else:
             self.pin('strace_names_original', not hits,
                      '%d calls in %d threads' % (len(hits), len(texts)) +
                      (': ' + ' | '.join(hits[:3]) if hits else ''))
+            self.fd_devices(texts, orig_devs, clone_devs)
+            opens, wrong = tool_opens(tool)
+            self.pin('tool_opens', not wrong,
+                     ' '.join('%s %d' % kv for kv in sorted(opens.items())) +
+                     ('; not allowed: ' + ' | '.join(wrong[:3]) if wrong else ''))
         self.add('opened', 'INFO', ' '.join(sorted(opened(texts))) or 'none')
         on_orig = {}
         for b in mine:
             if b[3] in orig_devs:
                 on_orig[orig_devs[b[3]]] = on_orig.get(orig_devs[b[3]], 0) + 1
-        if trace:
+        if not traced:
+            self.add('probe_original', 'ERROR', untraced)
+        elif lost:
+            self.add('probe_original', 'ERROR', 'the trace lost events: a bio may be missing')
+        elif trace:
             self.pin('probe_original', not on_orig,
                      ', '.join('%s %d' % kv for kv in sorted(on_orig.items()))
                      or 'no bio of the tool\'s on the original\'s devices')
         else:
             self.add('probe_original', 'ERROR', 'no block trace')
-        why = healthy(read(self.p('status-orig-1.txt')))
-        self.pin('orig_online_after_tool', not why, why or 'ONLINE, no errors')
+        self.healthy('orig_online_after_tool', 'status-orig-1.txt')
         self.events('orig_vdev_events_tool', 'events-0.txt', 'events-1.txt', pool_guid)
 
         # The kernel's import beside the original.
@@ -506,8 +662,7 @@ class Judge:
                 and ' with 0 errors' in scan and errors == 'No known data errors' \
                 and not healthy(sc)
             self.pin('clone_scrub_clean', ok, '%s; errors: %s' % (scan, errors))
-        why = healthy(read(self.p('status-orig-2.txt')))
-        self.pin('orig_online_beside_clone', not why, why or 'ONLINE, no errors')
+        self.healthy('orig_online_beside_clone', 'status-orig-2.txt')
         self.events('orig_vdev_events_import', 'events-1.txt', 'events-2.txt', pool_guid)
         w1 = iostat_wops(read(self.p('iostat-1.txt')), log_path)
         w2 = iostat_wops(read(self.p('iostat-2.txt')), log_path)
@@ -525,9 +680,51 @@ class Judge:
 
         self.control(orig_devs, devs)
 
-    def tool_said(self, orig_paths):
+    def healthy(self, key, name):
+        text = read(self.p(name))
+        if not text:
+            self.add(key, 'ERROR', 'no status (%s)' % name)
+            return
+        why = healthy(text)
+        self.pin(key, not why, why or 'ONLINE, no errors')
+
+    def isolation(self):
+        """premise_isolation: nodev on the run's root, no CAP_MKNOD and no
+        CAP_SYS_ADMIN (D1)."""
+        mnt = read(self.p('root-mount.txt'))
+        caps = read(self.p('tool-caps.txt'))
+        why = []
+        if mnt is None:
+            why.append('no root-mount.txt')
+        elif 'nodev' not in mnt.strip().split(','):
+            why.append('root mounted %s, without nodev' % mnt.strip())
+        if caps is None:
+            why.append('no tool-caps.txt')
+        else:
+            c = caps_without(caps, (CAP_MKNOD, CAP_SYS_ADMIN))
+            if c:
+                why.append(c)
+        self.add('premise_isolation', 'ERROR' if why else 'ok',
+                 '; '.join(why) or 'root %s; no CAP_MKNOD, no CAP_SYS_ADMIN' % mnt.strip())
+
+    def fd_devices(self, texts, orig_devs, clone_devs):
+        got = fd_devices(texts)
+        bad = {k: v for k, v in got.items() if k in orig_devs}
+        others = {k: v for k, v in got.items() if k not in orig_devs and k not in clone_devs}
+        detail = ', '.join('%s %s %d' % (orig_devs.get(k, 'clone' if k in clone_devs else 'other'),
+                                         k, v) for k, v in sorted(got.items())) or 'none'
+        if bad or others:
+            self.pin('strace_fd_devices', False, detail)
+        elif not any(k in clone_devs for k in got):
+            self.add('strace_fd_devices', 'ERROR', 'no fd of the clone\'s in the strace: '
+                     'strace -yy named no block device, so the line shows nothing')
+        else:
+            self.pin('strace_fd_devices', True, detail)
+
+    def tool_said(self, devs):
         """The production run's own lines (run.txt): the device number it
         checked, the lists it left, the paths its resolver refused."""
+        orig_paths = [r[2] for r in devs if r[0] == 'orig']
         said = tool_lines(read(self.p('run.txt')) or '')
         want = None
         for line in (read(self.p('clone-devno.txt')) or '').splitlines():
@@ -553,8 +750,12 @@ class Judge:
                      ' '.join('%s=%s' % kv for kv in sorted(counts.items())))
         refused = said.get('resolver#all', [])
         ours = [r for r in refused if r in orig_paths]
-        self.add('tool_resolver', 'INFO', '%d refused, %d of them the original\'s: %s'
-                 % (len(refused), len(ours), ' '.join(refused) or 'none'))
+        missing = [role for role in AUX
+                   if not any(r[0] == 'orig' and r[1] == role and r[2] in refused for r in devs)]
+        self.pin('tool_resolver', not missing,
+                 '%d refused, %d of them the original\'s: %s' %
+                 (len(refused), len(ours), ' '.join(refused) or 'none') +
+                 ('; never refused: ' + ' '.join(missing) if missing else ''))
 
     def events(self, key, before, after, pool_guid):
         b = read(self.p(before))
@@ -567,6 +768,12 @@ class Judge:
 
     def control(self, orig_devs, devs):
         rc = read_int(self.p('neg-run.rc'))
+        erc = read_int(self.p('export.rc'))
+        if erc != 0:
+            for k in EXPECTED:
+                self.add(k, 'ERROR', 'the original was not exported (export %s): the control '
+                         'would open the live pool\'s devices and was not run' % erc)
+            return
         if rc is None:
             for k in EXPECTED:
                 self.add(k, 'ERROR', 'the control did not run')
@@ -576,13 +783,17 @@ class Judge:
         texts = strace_files(self.p('neg-strace'))
         got = opened(texts)
         seen = []
+        hits = {}
         for role in AUX:
             paths = {r[2] for r in devs if r[0] == 'orig' and role_of(r[1]) == role}
-            if paths & got:
+            hits[role] = len(named(texts, paths))
+            if paths & got and hits[role]:
                 seen.append(role)
         all_opened = [role_of(r[1]) for r in devs if r[0] == 'orig' and r[2] in got]
         self.verdict('ctl_strace', len(seen) == len(AUX),
-                     'opened: %s' % (' '.join(sorted(set(all_opened))) or 'none'))
+                     'opened: %s; named: %s' % (
+                         ' '.join(sorted(set(all_opened))) or 'none',
+                         ', '.join('%s %d' % (r, hits[r]) for r in AUX)))
         tids = set(texts)
         counts = {}
         for b in bios(self.p('neg-ftrace.txt')):
@@ -647,7 +858,10 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     j = Judge(argv[1])
-    j.run()
+    try:
+        j.run()
+    except Exception as e:  # the judge's own error: exit 2, with a line (D4)
+        j.add('judge', 'ERROR', 'the check stopped: %s: %s' % (type(e).__name__, e))
     rc = j.exit_code()
     sys.stdout.write(summary(j, argv[2], rc))
     return rc

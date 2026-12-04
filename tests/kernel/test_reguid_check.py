@@ -84,6 +84,23 @@ def event(eid, cls, guid=POOL_GUID):
             '        pool_guid = 0x%x\n        eid = %d\n\n' % (eid % 60, cls, cls, guid, eid))
 
 
+FULL_CAPS = (1 << 41) - 1
+DROPPED = FULL_CAPS & ~(1 << 27) & ~(1 << 21)
+
+
+def caps(bnd=DROPPED, prm=DROPPED, eff=DROPPED):
+    return ('CapInh:\t0000000000000000\nCapPrm:\t%016x\nCapEff:\t%016x\n'
+            'CapBnd:\t%016x\nCapAmb:\t0000000000000000\n' % (prm, eff, bnd))
+
+
+RUN_MAIN = ('execve("/usr/sbin/chroot", ["chroot", "/mnt/skz-reguid/root", "/reguid"], 0x1) = 0\n'
+            'openat(AT_FDCWD</w>, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>\n'
+            'chroot("/mnt/skz-reguid/root") = 0\n'
+            'execve("/reguid", ["/reguid", "run", "/config"], 0x2 /* 61 vars */) = 0\n'
+            'openat(AT_FDCWD</>, "/config", O_RDONLY) = 3</mnt/skz-reguid/root/config>\n'
+            'openat(AT_FDCWD</>, "/etc/hostid", O_RDONLY) = -1 ENOENT (No such file)\n')
+
+
 def trace_line(comm, tid, dev, event='block_bio_queue'):
     return ('  %s-%d  [001] .....  100.000001: %s: %s R 2048 + 8 [%s]\n'
             % (comm, tid, event, dev, comm))
@@ -115,13 +132,13 @@ class Facts:
         self.write('iostat-2.txt', iostat(900))
         for i, n in enumerate((50, 200, 400)):
             self.write('load-%d.txt' % i, '%d\n' % n)
-        self.write('strace/config.400', 'openat(AT_FDCWD, "/dev/loop5", O_RDONLY) = 3\n')
-        self.write('strace/run.401', 'execve("/usr/sbin/chroot", ...) = 0\n'
-                   'chroot("/mnt/skz-reguid/root") = 0\n'
-                   'openat(AT_FDCWD, "/config", O_RDONLY) = 3\n'
-                   'openat(AT_FDCWD, "/dev/loop2", O_RDWR) = -1 ENOENT (No such file)\n'
-                   .replace('/dev/loop2', '/dev/missing'))
-        self.write('strace/run.402', 'openat(AT_FDCWD, "/dev/clone", O_RDWR|O_DIRECT) = 5\n')
+        self.write('strace/config.400', 'openat(AT_FDCWD, "/dev/loop5", O_RDONLY) = 3</dev/loop5<block 7:5>>\n')
+        self.write('strace/run.401', RUN_MAIN)
+        self.write('strace/run.402', 'openat(AT_FDCWD</>, "/dev/clone", O_RDWR|O_DIRECT) = '
+                   '5</mnt/skz-reguid/root/dev/clone<block 7:5>>\n'
+                   'pread64(5</mnt/skz-reguid/root/dev/clone<block 7:5>>, "\\0"..., 512, 0) = 512\n')
+        self.write('root-mount.txt', 'rw,nosuid,nodev,relatime,inode64\n')
+        self.write('tool-caps.txt', caps())
         self.write('ftrace.txt', trace_line('skyzfs-reguid', 400, '7,5')
                    + trace_line('reguid', 402, '7,5')
                    + trace_line('z_wr_iss', 900, '7,2')
@@ -149,14 +166,14 @@ class Facts:
         self.write('export.rc', '0\n')
         self.write('neg-config.rc', '0\n')
         self.write('neg-run.rc', '0\n')
-        self.write('neg-strace/run.700', 'openat(AT_FDCWD, "/dev/loop6", O_RDWR) = 3\n'
-                   'openat(AT_FDCWD, "/dev/loop2", O_RDWR) = 4\n'
-                   'openat(AT_FDCWD, "/dev/loop3", O_RDONLY) = 5\n')
-        self.write('neg-strace/run.701', 'openat(AT_FDCWD, "/dev/loop4", O_RDONLY) = 6\n'
-                   'pwrite64(6</dev/loop4>, "\\0\\0"..., 4608, 1073487872) = 4608\n'
-                   'pread64(5</dev/loop3>, 0x1a804e0, 512, 4194304) = -1 EINVAL (Invalid argument)\n'
-                   'pread64(5</dev/loop3>, "\\0"..., 512, 0) = 512\n'
-                   'read(3</dev/random>, "x", 1) = 1\n')
+        self.write('neg-strace/run.700', 'openat(AT_FDCWD, "/dev/loop6", O_RDWR) = 3</dev/loop6<block 7:6>>\n'
+                   'openat(AT_FDCWD, "/dev/loop2", O_RDWR) = 4</dev/loop2<block 7:2>>\n'
+                   'openat(AT_FDCWD, "/dev/loop3", O_RDONLY) = 5</dev/loop3<block 7:3>>\n')
+        self.write('neg-strace/run.701', 'openat(AT_FDCWD, "/dev/loop4", O_RDONLY) = 6</dev/loop4<block 7:4>>\n'
+                   'pwrite64(6</dev/loop4<block 7:4>>, "\\0\\0"..., 4608, 1073487872) = 4608\n'
+                   'pread64(5</dev/loop3<block 7:3>>, 0x1a804e0, 512, 4194304) = -1 EINVAL (Invalid argument)\n'
+                   'pread64(5</dev/loop3<block 7:3>>, "\\0"..., 512, 0) = 512\n'
+                   'read(3</dev/random<char 1:8>>, "x", 1) = 1\n')
         self.write('neg-ftrace.txt', trace_line('skyzfs-reguid-u', 700, '7,2')
                    + trace_line('skyzfs-reguid-u', 701, '7,4'))
         self.write('neg-sums-0.txt', 'aa  /w/data.img\nbb  /w/log.img\n')
@@ -250,6 +267,7 @@ class TestJudge(unittest.TestCase):
         j, lines, code = self.f.judge()
         self.assertEqual(code, 0, j.lines)
         for k in ('trials_exit', 'premise_log_busy', 'premise_probe_sees_clone',
+                  'premise_isolation', 'probe_lost', 'strace_fd_devices', 'tool_opens',
                   'tool_exit', 'strace_names_original', 'probe_original',
                   'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import',
                   'clone_online', 'clone_no_aux', 'clone_scrub_clean',
@@ -257,8 +275,12 @@ class TestJudge(unittest.TestCase):
                   'orig_log_writes_on', 'tool_identity', 'tool_lists_empty'):
             self.assertEqual(lines[k][0], 'ok', (k, lines[k]))
         self.assertEqual(lines['tool_resolver'],
-                         ('INFO', '3 refused, 3 of them the original\'s: '
+                         ('ok', '3 refused, 3 of them the original\'s: '
                           '/dev/loop2 /dev/loop4 /dev/loop3'))
+        self.assertEqual(lines['tool_opens'], ('ok', '/config 1 /dev/clone 1'))
+        self.assertEqual(lines['strace_fd_devices'], ('ok', 'clone 7,5 3'))
+        self.assertIn('1 bios of the run\'s on the clone, from 2 threads',
+                      lines['premise_probe_sees_clone'][1])
         self.assertEqual(lines['ctl_strace'][0], 'CAUGHT')
         self.assertEqual(lines['ctl_probe'][0], 'CAUGHT')
         self.assertEqual(lines['ctl_changed'], ('INFO', 'log.img'))
@@ -345,8 +367,10 @@ class TestJudge(unittest.TestCase):
                 _, lines, code = f.judge()
                 self.assertEqual((lines['tool_args'][0], code), ('ERROR', 2), name)
                 self.assertIn(name, lines['tool_args'][1])
-                self.assertNotIn('tool_exit', lines)
-                self.assertNotIn('ctl_strace', lines)
+                # What it leaves unjudged is shown NA (the review of #224, S3).
+                self.assertEqual(lines['tool_exit'][0], 'NA')
+                self.assertEqual(lines['ctl_strace'][0], 'NA')
+                self.assertEqual({k for k, (v, _) in lines.items() if v == 'NA'}, set(rc.STEP2))
             finally:
                 f.close()
 
@@ -394,9 +418,187 @@ class TestJudge(unittest.TestCase):
 
     def test_resolver_refusing_another_path_is_counted_apart(self):
         self.f.write('run.txt', RUN_TXT.replace('refused\t/dev/loop3', 'refused\t/dev/sdz'))
+        _, lines, code = self.f.judge()
+        # The cache never refused: not the build with the resolver (S1).
+        self.assertEqual((lines['tool_resolver'], code),
+                         (('FAILED', '3 refused, 2 of them the original\'s: /dev/loop2 /dev/loop4 '
+                           '/dev/sdz; never refused: cache'), 1))
+
+    def test_resolver_that_refused_nothing(self):
+        self.f.write('run.txt', '\n'.join(l for l in RUN_TXT.splitlines()
+                                          if not l.startswith('resolver')) + '\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['tool_resolver'][0], code), ('FAILED', 1))
+        self.assertIn('never refused: log cache spare', lines['tool_resolver'][1])
+
+    # B1: the premise and the lines on the strace rest on the run's own
+    # threads, from its exec.
+    def test_config_alone_does_not_meet_the_premise(self):
+        self.f.write('ftrace.txt', trace_line('skyzfs-reguid', 400, '7,5'))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['premise_probe_sees_clone'][0], code), ('ERROR', 2))
+
+    def test_run_not_traced(self):
+        for n in ('strace/run.401', 'strace/run.402'):
+            self.f.remove(n)
+        _, lines, code = self.f.judge()
+        self.assertEqual(code, 2)
+        for k in ('premise_probe_sees_clone', 'strace_names_original', 'probe_original',
+                  'tool_exit', 'tool_identity', 'tool_lists_empty', 'tool_resolver',
+                  'strace_fd_devices', 'tool_opens'):
+            self.assertEqual(lines[k][0], 'ERROR', k)
+            self.assertIn('the run was not traced', lines[k][1], k)
+
+    def test_run_main_thread_alone_without_its_bios(self):
+        # strace without -f: the first file only, and the bios were the threads'.
+        self.f.remove('strace/run.402')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['premise_probe_sees_clone'][0], code), ('ERROR', 2))
+
+    def test_no_exec_of_the_tool_or_a_failed_one(self):
+        for main in (RUN_MAIN.replace('execve("/reguid"', 'execve("/other"'),
+                     RUN_MAIN.replace('0x2 /* 61 vars */) = 0', '0x2) = -1 ENOENT (No such file)')):
+            self.f.write('strace/run.401', main)
+            _, lines, code = self.f.judge()
+            self.assertEqual((lines['premise_probe_sees_clone'][0], lines['tool_exit'][0], code),
+                             ('ERROR', 'ERROR', 2), main)
+
+    def test_untraced_beside_a_failed_trials_is_a_verdict(self):
+        self.f.remove('strace/run.401')
+        self.f.write('trials.rc', '1\n')
+        _, _, code = self.f.judge()
+        self.assertEqual(code, 1)
+
+    # D1: what the tool opens and makes after its exec.
+    def test_a_node_made_and_opened(self):
+        with open(os.path.join(self.f.d, 'strace/run.402'), 'a') as f:
+            f.write('mknodat(AT_FDCWD</>, "/x", S_IFBLK|0600, makedev(0x7, 0x2)) = 0\n'
+                    'openat(AT_FDCWD</>, "/x", O_RDWR|O_DIRECT) = 9</mnt/skz-reguid/root/x<block 7:2>>\n'
+                    'pread64(9</mnt/skz-reguid/root/x<block 7:2>>, "", 512, 0) = 512\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual(code, 1)
+        self.assertEqual(lines['tool_opens'][0], 'FAILED')
+        self.assertIn('mknodat', lines['tool_opens'][1])
+        self.assertEqual(lines['strace_fd_devices'][0], 'FAILED')
+        self.assertIn('log 7,2 2', lines['strace_fd_devices'][1])
+
+    def test_a_node_of_the_log_by_number_alone(self):
+        self.f.write('strace/run.403', 'pread64(9</mnt/skz-reguid/root/dev/clone<block 7:2>>, "", 512, 0) = 512\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['strace_fd_devices'][0], code), ('FAILED', 1))
+
+    def test_an_fd_of_another_device(self):
+        self.f.write('strace/run.403', 'pread64(9</dev/x<block 8:16>>, "", 512, 0) = 512\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['strace_fd_devices'][0], code), ('FAILED', 1))
+        self.assertIn('other 8,16 1', lines['strace_fd_devices'][1])
+
+    def test_no_block_fd_at_all_is_the_rigs(self):
+        for n in ('strace/run.402', 'strace/config.400'):
+            with open(os.path.join(self.f.d, n)) as f:
+                text = f.read()
+            self.f.write(n, text.replace('<block 7:5>', ''))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['strace_fd_devices'][0], code), ('ERROR', 2))
+
+    def test_an_open_that_is_not_allowed(self):
+        with open(os.path.join(self.f.d, 'strace/run.402'), 'a') as f:
+            f.write('openat(AT_FDCWD</>, "/dev/clone2", O_RDONLY) = 7</mnt/skz-reguid/root/dev/clone2>\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['tool_opens'][0], code), ('FAILED', 1))
+
+    def test_opens_before_the_exec_and_failed_opens_are_not_the_tools(self):
         _, lines, _ = self.f.judge()
-        self.assertEqual(lines['tool_resolver'][1],
-                         '3 refused, 2 of them the original\'s: /dev/loop2 /dev/loop4 /dev/sdz')
+        self.assertNotIn('ld.so.cache', lines['tool_opens'][1])
+        self.assertNotIn('hostid', lines['tool_opens'][1])
+
+    def test_a_failed_mknod_is_not_a_verdict(self):
+        with open(os.path.join(self.f.d, 'strace/run.402'), 'a') as f:
+            f.write('mknodat(AT_FDCWD</>, "/x", S_IFBLK|0600, makedev(0x7, 0x2)) = '
+                    '-1 EPERM (Operation not permitted)\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['tool_opens'][0], code), ('ok', 0))
+
+    def test_named_reads_the_yy_form_and_escapes(self):
+        texts = {1: 'pread64(5</dev/loop2<block 7:2>>, "", 1, 0) = 1\n',
+                 2: 'stat("/dev/disk/by-loop-ref/\\\\x2fw\\\\x2flog.img", 0x1) = -1 ENOENT\n'}
+        self.assertEqual(len(rc.named(texts, ['/dev/loop2'])), 1)
+        self.assertEqual(len(rc.named(texts, ['/dev/disk/by-loop-ref/\\x2fw\\x2flog.img'])), 1)
+
+    def test_isolation_is_a_premise(self):
+        for name, text in (('root-mount.txt', 'rw,nosuid,relatime\n'),
+                           ('tool-caps.txt', caps(bnd=FULL_CAPS)),
+                           ('tool-caps.txt', caps(eff=DROPPED | 1 << 27)),
+                           ('tool-caps.txt', 'CapBnd:\t0\n')):
+            f = Facts()
+            try:
+                f.write(name, text)
+                _, lines, code = f.judge()
+                self.assertEqual((lines['premise_isolation'][0], code), ('ERROR', 2), text)
+            finally:
+                f.close()
+        for name in ('root-mount.txt', 'tool-caps.txt'):
+            f = Facts()
+            try:
+                f.remove(name)
+                _, lines, code = f.judge()
+                self.assertEqual((lines['premise_isolation'][0], code), ('ERROR', 2), name)
+            finally:
+                f.close()
+
+    # D2: a trace that lost events.
+    def test_lost_events(self):
+        with open(os.path.join(self.f.d, 'ftrace.txt'), 'a') as f:
+            f.write('CPU:1 [LOST 42 EVENTS]\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['probe_lost'][0], lines['probe_original'][0], code),
+                         ('ERROR', 'ERROR', 2))
+
+    # D4: what is missing is the rig's, and the judge's own failure is exit 2.
+    def test_missing_status_is_the_rigs(self):
+        for n in ('status-orig-1.txt', 'status-orig-2.txt'):
+            f = Facts()
+            try:
+                f.remove(n)
+                _, lines, code = f.judge()
+                key = 'orig_online_after_tool' if n.endswith('1.txt') else 'orig_online_beside_clone'
+                self.assertEqual((lines[key][0], code), ('ERROR', 2), n)
+            finally:
+                f.close()
+
+    def test_an_exception_in_the_judge_is_exit_2(self):
+        saved = rc.EXPECTED
+        rc.EXPECTED = {'ctl_strace': 'CAUGHT'}
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                got = rc.main(['x', self.f.d, 'ubuntu-26.04'])
+        finally:
+            rc.EXPECTED = saved
+        self.assertEqual(got, 2)
+        self.assertIn('the check stopped: KeyError', out.getvalue())
+
+    # D3: the control exercises the real line's parser.
+    def test_control_needs_the_real_parser(self):
+        saved = rc.named
+        rc.named = lambda texts, paths: []
+        try:
+            _, lines, code = self.f.judge()
+        finally:
+            rc.named = saved
+        self.assertEqual((lines['ctl_strace'][0], code), ('MISSED', 1))
+
+    def test_control_names_each_device(self):
+        _, lines, _ = self.f.judge()
+        self.assertIn('named: log 1, cache 3, spare 2', lines['ctl_strace'][1])
+
+    # D6: the control runs only on an exported original.
+    def test_control_not_run_beside_a_live_original(self):
+        self.f.write('export.rc', '1\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['ctl_strace'][0], lines['ctl_probe'][0], code),
+                         ('ERROR', 'ERROR', 2))
+        self.assertIn('export 1', lines['ctl_strace'][1])
 
     def test_tool_failed(self):
         self.f.write('run.rc', '1\n')
