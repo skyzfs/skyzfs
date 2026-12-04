@@ -244,12 +244,19 @@ pub fn clone_line(line: &str) -> Result<u64, String> {
             line.trim()
         ));
     };
-    let digits: String = line[i + at.len()..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits
-        .parse()
+    // The group runs to a comma, a space or the end of the line, and is
+    // decimal digits only: `812x` or `+812` is not read as 812.
+    let word = line[i + at.len()..]
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "skyzfsd clone's group cannot be read: {}",
+            line.trim()
+        ));
+    }
+    word.parse()
         .map_err(|_| format!("skyzfsd clone's group cannot be read: {}", line.trim()))
 }
 
@@ -894,6 +901,15 @@ mod tests {
         let old = "cloned /w/vol: ... a clone of the snapshot t of pg at commit 03\n";
         assert!(clone_line(old).unwrap_err().contains("older"));
         assert!(clone_line("the pool's transaction group x").is_err());
+        for bad in ["812x", "+812", "", "99999999999999999999"] {
+            let l = format!("the pool's transaction group {bad}\n");
+            assert!(clone_line(&l).is_err(), "{bad:?}");
+        }
+        let best = line.replace(
+            "812\n",
+            "812, with no manifest: best effort, and no restore can be made from it\n",
+        );
+        assert_eq!(clone_line(&best), Ok(812));
     }
 
     #[test]
@@ -930,6 +946,7 @@ mod tests {
                      new/a /alt/srv/a zfs rw 0 0\n\
                      new/a\\040b /alt/srv/a\\040b/x zfs rw 0 0\n\
                      new@t /alt/snap zfs ro 0 0\n\
+                     new/b /mnt/b tmpfs rw 0 0\n\
                      /dev/sda1 / ext4 rw 0 0\n";
         assert_eq!(
             mount_lines(table, "new"),
