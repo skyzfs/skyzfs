@@ -4,7 +4,7 @@ This look covers 249c994, one commit on 3fca6a9, which answers [the seventh look
 
 **Verdict: D11, N10 and N11 are fixed as proposed, and their cases hold. Codex's thread [r4800137496](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4800137496) on 3fca6a9 is open and unanswered. It is right, and it reaches `busy_failed` too. I call it D12 below. Like D11 it is low and does not block on my account, but the author has to answer it. N12 is a test nit: since D11's fix, `busy_hook_x` no longer tests the check it is named for.**
 
-CI_VERDICT_LINE
+**CI at this head ended red on one line, and not because of this commit.** I read it at 14:15 UTC, when nothing was running. ci, coverage, e2e and the cache rig are green. The cut rig is green on three images and red on ubuntu-26.04, on `slog`'s `sessions` line. That is the rig's own proxy failing as it did at f4ed019: a committed group whose one write went to the log device (below). It is the second time today.
 
 **No `busy` dispatch is needed at this head.** I ran both heads' `busy_check` on the two kernel records of the 3fca6a9 dispatch [47338234136](https://github.com/skyzfs/skyzfs/actions/runs/47338234136). Each wrote a `results.tsv` byte-identical to the run's own, with exit 0. The same holds for D12's fix below.
 
@@ -15,7 +15,7 @@ CI_VERDICT_LINE
 **It can merge once:**
 
 1. **The author has answered r4800137496 (D12)** on its thread, with a fix or a reason. If a fix lands, CI must be green again at that head. No `busy` dispatch is needed for it.
-2. **CI is green at the final head,** and the cut rig's tables have been read, not only its colour.
+2. **CI is green at the final head,** and the cut rig's tables have been read, not only its colour. At 249c994 that needs the cut rig's ubuntu-26.04 job run again, as testing did at f4ed019. Merging with this flake red instead is the lead's call.
 
 - **D11 is fixed** (`cut-record.sh:2391-2396`).
   - `busy_failed` gives its verdict only when the clear, the last try's start and its return are all decimal numbers, the clear came before the start, and the return is no earlier than the start.
@@ -146,7 +146,7 @@ Each was made alone in 249c994's `cut-record.sh`, run against `test_cut_record.s
 
 ### The cut rig's tables
 
-This is the first cut rig run to end since f5a21bc. The ones at 5b1341d and 3fca6a9 were cancelled by the next push: 3fca6a9's at 13:21, after its kernel jobs had run 27 minutes. I read run [47342863518](https://github.com/skyzfs/skyzfs/actions/runs/47342863518) from its four artifacts, with the head's `cut_summary.py`:
+This is the first pull-request run of the cut rig to end since f5a21bc. The ones at 5b1341d and 3fca6a9 were cancelled by the next push: 3fca6a9's at 13:21, after its kernel jobs had run 27 to 29 minutes. I read run [47342863518](https://github.com/skyzfs/skyzfs/actions/runs/47342863518) from its four artifacts, with the head's `cut_summary.py`:
 
 | image | job ended | recordings | `slog`'s `sessions` | busy exports |
 |---|---|---|---|---|
@@ -165,7 +165,18 @@ This is the first cut rig run to end since f5a21bc. The ones at 5b1341d and 3fca
 
 ### CI at 249c994
 
-CI_SECTION
+Read at 14:15 UTC. Every run is at 249c994, and nothing was still running. The times are when each job ended.
+
+| run | result |
+|---|---|
+| ci [47342863590](https://github.com/skyzfs/skyzfs/actions/runs/47342863590) | green: shellcheck 13:24, lint 13:40 (it runs `test_cut_record.sh` and `test_cut_summary.py`), s3-backends 13:57, chart-lint 14:00, unit-arm64 14:03, test 14:15 |
+| coverage [47342863595](https://github.com/skyzfs/skyzfs/actions/runs/47342863595) | green 13:46 |
+| e2e [47342863585](https://github.com/skyzfs/skyzfs/actions/runs/47342863585) | green: e2e-tier-a 13:28 |
+| cut rig [47342863518](https://github.com/skyzfs/skyzfs/actions/runs/47342863518) | **red:** ubuntu-26.04 13:54, `slog`'s `sessions` (above). Green: the reference 13:31; ubuntu-26.04-arm 13:52, ubuntu-24.04-arm 13:59, ubuntu-24.04 14:00. No rerun started by 14:15 |
+| cache rig [47342863554](https://github.com/skyzfs/skyzfs/actions/runs/47342863554) | green: the logic 13:31; cache volume on ubuntu-26.04 13:47, ubuntu-26.04-arm 13:49 |
+| skyzfs-ci on the push [47342851379](https://github.com/skyzfs/skyzfs/actions/runs/47342851379) | green; the gate only, since its jobs skip a branch with an open pull request |
+
+**At 3fca6a9,** ci, coverage, e2e and the cache rig ended green: ci at 13:14, coverage at 13:10. That was after my 13:09 reading, which listed them as running.
 
 **Cancelled,** as at the earlier heads: the kernel probe and the cut-daemon, node B, publish, replay, daemon, restore and agent rigs on the pull request, with the push's duplicates.
 
