@@ -69,7 +69,10 @@ clkill:
   the re-run's, byte for byte: since #221 the re-run takes this
   clone's record as it is, so at record the volume it makes has the
   identity the record names, and at volume the volume is taken back);
-  shape_STEP and
+  found_record (the same command a third time at record ends 0 and says
+  its volume on this node found: the daemon's own look compares the
+  volume file's id with the record's, so the identity is pinned from the
+  disk and not from the re-run's word, #225's review S4); shape_STEP and
   reads_STEP. Without the hook, kills FAILED: a daemon with clone has
   had --kill-at in its test-hooks build since #210, and every build the
   rig makes has the test hooks (the next look at #219, S3).
@@ -90,19 +93,28 @@ on a ZFS dataset whose statfs block, wunit-bsize.txt, is 128 KiB): what
 the directory holds, or its file system, decides before anything is
 placed (M3.2f, the lead's rule), so the run ended 1 for the reason
 HERE_WHY has, said "Nothing was done" and not that the clone is kept
-in object storage, left the directory's listing as it was before, and
-left nothing anywhere: no pin of ct by its holder, no superblock, clone
+in object storage (KEPT_SAID, in the daemon's words), left the
+directory's listing as it was before and a record it held (the file
+clone, dother and dnoplace) byte for byte, and left nothing anywhere: no pin of ct by its holder, no superblock, clone
 base or head of it in the bucket. here_dnoplace: a directory holding
 only a record of this clone (manback's, with clr-np's name and volume
 id), for a clone the bucket does not have: the place only finds (#221),
 so it is refused as here_LABEL, in its own words ("Nothing was pinned
-or made"). here_dremote: manback's finished clone asked of another
-bucket than its file `remote` names: refused from what the directory
-holds (#221's review, F1) for that reason, "Nothing was done", the
-directory and `remote` as they were, and what the course's bucket holds
-of clr-mb (superblock, clone base, log, the pins of ct) the same as
-before. A daemon without that look goes on to a bucket that does not
-exist and fails for another reason. wunit_made_after: the same command
+or made"). For wunit, a dataset whose block is not 128 KiB is
+here_wunit ERROR, and the lines after it are judged all the same.
+here_dremote: manback's finished clone asked of the same store under
+another endpoint name (localhost for 127.0.0.1; the daemon compares
+the place as text), with --manifest-out: refused from what the
+directory holds (#221's review, F1) for that reason, the place its file
+`remote` names being the one remote-dremote.before holds, "Nothing was
+done", not KEPT_SAID, --manifest-out not written, the directory, its
+record and `remote` as they were, and what the course's bucket holds of
+clr-mb (superblock, clone base, log, the pins of ct) the same as
+before. A daemon without that look finds the clone in that bucket,
+writes --manifest-out and is refused late in the words of a kept clone
+(#225's review, S1). ctl_dremote: the same command with the course's
+endpoint then ends 0 and says its volume on this node found, so the
+pair differs in the endpoint alone. wunit_made_after: the same command
 as wunit, into a good directory, ended 0 and said made: nothing of the
 clone had been placed.
 
@@ -178,7 +190,9 @@ NOTHING_SAID = {'dnoplace': 'Nothing was pinned or made'}
 REMOTE_WHY = re.compile(r"holds this clone's volume, but its place in object storage \((\S+/remote)\) names "
                         r"(volume \S+ \(\S+\) in bucket \S+ at \S+), not (volume \S+ \(\S+\) in bucket \S+ at \S+)\. "
                         r"Nothing was done")
-KEPT_SAID = re.compile(r'The clone \S+ is in object storage')
+# The daemon's sentence of a kept clone: `The clone {remote} is in object storage, ...`, where Remote's Display is
+# `volume NAME (ID) in bucket B at E` (bins/skyzfsd/src/remote.rs; #225's review, B2).
+KEPT_SAID = re.compile(r'The clone volume \S+ \(\S+\) in bucket \S+ at \S+ is in object storage')
 # The block the ZFS dataset of wunit must give: above the largest write
 # unit (65536), or the case shows nothing of the check.
 WUNIT_BSIZE = 131072
@@ -366,14 +380,15 @@ def judge_refused(key, run, pins, why=None):
     return key, 'ok', f'ended 1, nothing made, no pin: {cc.flat(run["err"])[:200]}'
 
 
-def judge_here(key, run, before, g, why, bsize=None, nothing=NOTHING_DONE):
+def judge_here(key, run, before, g, why, bsize=None, nothing=NOTHING_DONE, record=(None, None)):
     """here_LABEL: a clone refused for what its directory holds or for its file system, before anything is placed.
     run: its run; before: the directory's listing before it (None: absent); g: node B's facts of its volume right
     after (clone_of); why: HERE_WHY's pattern; bsize: for wunit, the block the dataset's statfs gave; nothing:
-    the words that say nothing was done."""
+    the words that say nothing was done; record: the directory's file clone before and after the run (None where
+    there was none), which must be the same bytes."""
     if bsize is not None and bsize != WUNIT_BSIZE:
-        raise RigError(f'the ZFS dataset of {key} gives a block of {bsize} bytes, not {WUNIT_BSIZE}: the case shows '
-                       f'nothing of the write unit check')
+        return key, 'ERROR', (f'the ZFS dataset of {key} gives a block of {bsize} bytes, not {WUNIT_BSIZE}: the case '
+                              f'shows nothing of the write unit check')
     wrong = []
     err = cc.flat(run['err'])
     if run['rc'] != 1:
@@ -392,6 +407,7 @@ def judge_here(key, run, before, g, why, bsize=None, nothing=NOTHING_DONE):
     if after != (None if before is None else sorted(before)):
         wrong.append(f'its directory held {"nothing" if before is None else sorted(before)} before and '
                      f'{"nothing" if after is None else after} after')
+    wrong += record_wrong(record)
     holder = f'clone:{g["vol"]}'
     if holder in g['pins']:
         wrong.append(f'{holder} pins the snapshot')
@@ -404,10 +420,32 @@ def judge_here(key, run, before, g, why, bsize=None, nothing=NOTHING_DONE):
     return key, 'ok', f'ended 1, the directory as it was, nothing in the bucket, no pin: {err[:200]}'
 
 
-def judge_remote(run, before, remote, g0, g):
-    """here_dremote: manback's finished clone asked of another bucket (the file `remote` names the course's). run:
-    its run; before: the directory's listing before it; remote: `remote`'s bytes before and after (after: None
-    where it is gone); g0, g: node B's facts of the clone in the course's bucket before and after (clone_of)."""
+def record_wrong(record):
+    """What is wrong with a directory's file clone across a refusal (before, after: bytes or None)."""
+    if record[0] is None:
+        return [] if record[1] is None else ['its directory holds a record clone it did not hold before']
+    if record[1] is None:
+        return ['the record clone its directory held is gone']
+    return [] if record[1] == record[0] else ['the record clone its directory held changed']
+
+
+def remote_place(text):
+    """The file `remote` (skyzfs-remote 1) -> its place in the daemon's words, `volume NAME (ID) in bucket B at E`."""
+    lines = (text or '').splitlines()
+    if not lines or lines[0] != 'skyzfs-remote 1':
+        raise RigError(f'remote-dremote.before is not a file remote of version 1: {cc.flat(text or "")[:200]!r}')
+    kv = dict(ln.split(' ', 1) for ln in lines[1:] if ' ' in ln)
+    if not {'endpoint', 'bucket', 'volume', 'id'} <= set(kv):
+        raise RigError(f'remote-dremote.before lacks {sorted({"endpoint", "bucket", "volume", "id"} - set(kv))}')
+    return f'volume {kv["volume"]} ({kv["id"]}) in bucket {kv["bucket"]} at {kv["endpoint"]}'
+
+
+def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None):
+    """here_dremote: manback's finished clone asked of the same store under another endpoint name (the file `remote`
+    names the course's). run: its run; before: the directory's listing before it; remote: `remote`'s bytes before and
+    after (after: None where it is gone); g0, g: node B's facts of the clone in the course's bucket before and after
+    (clone_of); record: the directory's file clone before and after; man_out: its --manifest-out (None: not
+    written)."""
     key = 'here_dremote'
     if run is None:
         return key, 'FAILED', 'the course did not run this clone'
@@ -423,6 +461,8 @@ def judge_remote(run, before, remote, g0, g):
             wrong.append('refused, but not for the place its file remote names')
         elif m.group(2) == m.group(3):
             wrong.append(f'refused for a place {m.group(2)} that is the one asked')
+        elif m.group(2) != remote_place(remote[0]):
+            wrong.append(f'says its file remote names {m.group(2)}, but it names {remote_place(remote[0])}')
         if NOTHING_DONE not in err:
             wrong.append(f'does not say "{NOTHING_DONE}"')
         if KEPT_SAID.search(err):
@@ -431,15 +471,35 @@ def judge_remote(run, before, remote, g0, g):
     if before is None or after != sorted(before):
         wrong.append(f'its directory held {"nothing" if before is None else sorted(before)} before and '
                      f'{"nothing" if after is None else after} after')
+    wrong += record_wrong(record)
     if remote[1] != remote[0]:
         wrong.append('its file remote ' + ('is gone' if remote[1] is None else 'changed'))
+    if man_out is not None:
+        wrong.append(f'wrote --manifest-out ({len(man_out)} bytes)')
     if g['of'] != g0['of'] or g['log'] != g0['log'] or g['pins'] != g0['pins']:
         wrong.append(f'what the bucket holds of {g["vol"]} changed: {g0["of"]}, {len(g0["log"] or [])} commits, '
                      f'pins {sorted(g0["pins"])} before; {g["of"]}, {len(g["log"] or [])} commits, '
                      f'pins {sorted(g["pins"])} after')
     if wrong:
         return key, 'FAILED', '; '.join(wrong) + f': {err[:300]}'
-    return key, 'ok', f'ended 1, the directory and its file remote as they were, the bucket as it was: {err[:200]}'
+    return key, 'ok', (f'ended 1, the directory, its record and its file remote as they were, no --manifest-out, '
+                       f'the bucket as it was: {err[:200]}')
+
+
+def judge_found(key, run):
+    """A finished clone's same command again: ended 0 and said its volume on this node found."""
+    if run is None:
+        return key, 'FAILED', 'the course did not run this clone'
+    if run['rc'] != 0:
+        return key, 'FAILED', f'ended {run["rc"]}, not 0: {cc.flat(run["err"])[-300:]}'
+    if FOUND_HERE not in run['out']:
+        return key, 'FAILED', f'ended 0, but did not say its volume on this node found: {cc.flat(run["out"])[:300]}'
+    return key, 'ok', f'ended 0, its volume on this node found: {cc.flat(run["out"])[:200]}'
+
+
+def records(cdir, label):
+    """A refusal's record: the directory's file clone before (record-LABEL.before) and after (record-LABEL.txt)."""
+    return cc.text(cdir, f'record-{label}.before', must=False), cc.text(cdir, f'record-{label}.txt', must=False)
 
 
 def read_listing(text):
@@ -712,6 +772,8 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             if step in ('record', 'volume'):
                 rep.put(*judge_kept(step, cc.text(cdir, f'record-{step}-kill.txt', must=False),
                                     cc.text(cdir, f'record-{step}.txt', must=False)))
+            if step == 'record':
+                rep.put(*judge_found('found_record', run_vol(cdir, 'record-again')))
             rep.put(*judge_shape(step, f, g, set(holders)))
             got, err = read_of_sums(cdir, step)
             rep.put(*judge_reads(f'reads_{step}', got, err, f['ct_sums']))
@@ -738,13 +800,16 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
                 continue
             rep.put(*judge_here(f'here_{label}', run, read_listing(cc.text(cdir, f'clone-{label}.before')),
                                 clone_of(cdir, label, label, run['vol']), HERE_WHY[label],
-                                int(bsize) if label == 'wunit' else None, NOTHING_SAID.get(label, NOTHING_DONE)))
+                                int(bsize) if label == 'wunit' else None, NOTHING_SAID.get(label, NOTHING_DONE),
+                                records(cdir, label)))
         run = run_vol(cdir, 'dremote')
         remote = [cc.text(cdir, f'remote-dremote.{w}') for w in ('before', 'after')]
         rep.put(*judge_remote(run, read_listing(cc.text(cdir, 'clone-dremote.before')),
                               (remote[0], None if remote[1] == 'absent\n' else remote[1]),
                               clone_of(cdir, 'dremote-0', 'dremote', f'clr-mb-{name}'),
-                              clone_of(cdir, 'dremote', 'dremote', f'clr-mb-{name}')))
+                              clone_of(cdir, 'dremote', 'dremote', f'clr-mb-{name}'), records(cdir, 'dremote'),
+                              cc.text(cdir, 'man-dremote.out', must=False)))
+        rep.put(*judge_found('ctl_dremote', run_vol(cdir, 'dremotectl')))
         rep.put(*judge_run('wunit_made_after', run_vol(cdir, 'wunitok'), 'made'))
         run = run_vol(cdir, 'empty')
         line = judge_refused('empty_refused', run, pins_ct0)

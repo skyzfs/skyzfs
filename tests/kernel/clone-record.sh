@@ -40,9 +40,10 @@
 # killed at STEP; node B's facts of it are taken then (STEP-kill), with
 # what its directory holds and its own --manifest-out; the same command
 # is run again, node B's facts taken again (STEP) and ct's files read
-# through it (a read-only import). Without the hook, only the plain
-# rerun below, and the check says WAITING for the kills where the job
-# built another commit's daemon (CUT_CLONE_MAY_WAIT=1), FAILED else.
+# through it (a read-only import); at record, the same command a third
+# time (record-again), which must find its volume on this node. Without
+# the hook, only the plain rerun below, and the check says FAILED for
+# the kills: every build the rig makes has the test hooks.
 # Always: a clone made into one directory, that directory removed (it
 # was never served), and the same command run into another: the clone
 # is found as it was left and made again on this node.
@@ -71,7 +72,9 @@
 #   statfs gives; help.txt: the help, where it has no clone block;
 #   remote-dremote.{before,after}: manback's file `remote` around the
 #   run dremote (`absent` after where it is gone);
-# - record-LABEL.txt: the file `clone` of a clone made;
+# - record-LABEL.txt: the file `clone` its directory held after a run;
+#   record-LABEL.before: the one it held before a refusal (dother,
+#   dremote, dnoplace), absent where it held none;
 # - of-LABEL.txt, log-LABEL.txt(.rc), pins-LABEL.txt: node B's clone-of
 #   and log of the clone, and the pins of snap/ct, after it (dremote-0:
 #   before the run dremote);
@@ -118,7 +121,11 @@ done
 # its line in the list of test hooks that follows (#210), each up to the
 # next command or a blank line.
 clone_usage() {
-    timeout 30 "$SKYZFSD" help 2>&1 | awk '/^  skyzfsd / { on = /^  skyzfsd clone / } /^$/ { on = 0 } on { print }'
+    timeout 30 "$SKYZFSD" help 2>&1 | clone_block
+}
+# The help on stdin -> its clone block alone.
+clone_block() {
+    awk '/^  skyzfsd / { on = /^  skyzfsd clone / } /^$/ { on = 0 } on { print }'
 }
 # LABEL VOLUME DIR [OPTION...]: skyzfsd clone of CLONE_SNAP (ct unless
 # set) of cut-NAME as VOLUME into DIR; what it said and what DIR holds.
@@ -140,6 +147,10 @@ clone_run() {
 # node B's facts of VOLUME at once, before any later clone of the name.
 clone_refused_here() {
     if [ -e "$3" ]; then ls -A "$3" > "$CDIR/clone-$1.before"; else echo absent > "$CDIR/clone-$1.before"; fi
+    # A record the directory held must be there after, byte for byte
+    # (#225's review): clone_run copies what is left to record-LABEL.txt.
+    rm -f "$CDIR/record-$1.before"
+    [ ! -f "$3/clone" ] || cp "$3/clone" "$CDIR/record-$1.before"
     clone_run "$1" "$2" "$3"
     clone_facts "$1" "$2"
 }
@@ -147,14 +158,16 @@ clone_refused_here() {
 # `clone`, with its volume and volume-id lines changed to VOLUME's.
 clone_noplace_record() {
     local id
-    id=$(nodeb clone-of --volume "$1" 2> "$CDIR/noplace-id.err" | awk -F '\t' '$1 == "volume" { print $2 }')
+    # A node B that fails reaches the message below too (#225's review, S5).
+    id=$(nodeb clone-of --volume "$1" 2> "$CDIR/noplace-id.err" | awk -F '\t' '$1 == "volume" { print $2 }') || true
     [[ "$id" =~ ^[0-9A-HJKMNP-TV-Z]{26}$ ]] || rig_error "node B gave no volume id of $1: $id $(tail -n 2 "$CDIR/noplace-id.err")"
     rm -rf "$3"
     mkdir -p "$3"
     sed -e "s/^volume .*/volume $1/" -e "s/^volume-id .*/volume-id $id/" "$2" > "$3/clone" \
         || rig_error "writing the record of $1 failed"
-    grep -qx "volume $1" "$3/clone" && grep -qx "volume-id $id" "$3/clone" \
-        || rig_error "the record written for $1 does not name it"
+    if ! grep -qx "volume $1" "$3/clone" || ! grep -qx "volume-id $id" "$3/clone"; then
+        rig_error "the record written for $1 does not name it"
+    fi
 }
 # A pool of its own on a file, with one dataset mounted at WUNIT_MNT
 # whose recordsize is 128K: ZFS gives the recordsize as the file
@@ -305,20 +318,18 @@ clone_begin() {
     ON_DAEMON_WRONG=cache_verdict
     ON_RIG_ERROR=cache_judged
     if [ "${CUT_CLONE_MAY_WAIT:-0}" = 1 ]; then echo yes > "$CDIR/may-wait.txt"; else echo no > "$CDIR/may-wait.txt"; fi
-    # A help that fails ends the pipeline nonzero; under set -e that
-    # would end the recording here with nothing said. The help is
-    # judged below.
-    clone_usage > "$CDIR/clone-usage.txt" || true
-    if [ -s "$CDIR/clone-usage.txt" ]; then echo yes > "$CDIR/clone-cmd.txt"; return 0; fi
-    # No clone block the rig can read. That waits only where the help
-    # names no clone command at all; a help that does not answer, or one
-    # that names a clone the rig cannot read, is the rig's error (the
-    # next look at #219, S3).
+    # The help is asked once, and its status judged before its words: a
+    # help that ends nonzero is the rig's error even when it printed a
+    # clone block (#225's review). No clone block waits only where the
+    # help names no clone command at all; one that names a clone the rig
+    # cannot read is the rig's error too (the next look at #219, S3).
     local rc=0
     timeout 30 "$SKYZFSD" help > "$CDIR/help.txt" 2>&1 || rc=$?
     if [ "$rc" != 0 ] || ! grep -q 'skyzfsd' "$CDIR/help.txt"; then
-        rig_error "skyzfsd help ended $rc with no usage: $(tail -n 2 "$CDIR/help.txt")"
+        rig_error "skyzfsd help ended $rc, or with no usage: $(tail -n 2 "$CDIR/help.txt")"
     fi
+    clone_block < "$CDIR/help.txt" > "$CDIR/clone-usage.txt"
+    if [ -s "$CDIR/clone-usage.txt" ]; then echo yes > "$CDIR/clone-cmd.txt"; return 0; fi
     if grep -qE 'skyzfsd[[:space:]]+clone([[:space:]]|$)' "$CDIR/help.txt"; then
         rig_error "skyzfsd's help names a clone command, but not in a block the rig can read: $(grep -m 1 -E 'skyzfsd[[:space:]]+clone' "$CDIR/help.txt")"
     fi
@@ -403,6 +414,10 @@ rec_clkill() {
             clone_facts "$s-kill" "$v"
             clone_run "$s" "$v" "$d" --manifest-out "$CDIR/man-$s.out"
             clone_facts "$s" "$v"
+            # At record the re-run makes the volume under the record's
+            # identity; a third run must find it on this node, which the
+            # daemon judges from the volume file's id (#225's review, S4).
+            [ "$s" != record ] || [ "$(cat "$CDIR/clone-$s.rc")" != 0 ] || clone_run "$s-again" "$v" "$d"
             if [ "$(cat "$CDIR/clone-$s.rc")" = 0 ]; then
                 [ -z "$last" ] || { clone_read "$WORK/k-$last" "$last"; rm -rf "$WORK/k-$last"; }
                 last=$s
@@ -421,7 +436,7 @@ rec_clkill() {
     fi
 }
 rec_clrefuse() {
-    local good
+    local good ep
     clone_begin || return 0
     good=$CDIR/manifest-ct.bucket
     clone_seed refuse
@@ -460,18 +475,32 @@ rec_clrefuse() {
     # unit can be. Then the last one's command into a good directory: it
     # must make the clone, since nothing of it was placed.
     clone_refused_here dother "clr-do-$NAME" "$WORK/k-r-mb"
-    # The same finished clone asked of another bucket: its file `remote`
-    # names the course's, so it is refused before the place, from what the
-    # directory holds (#221, 389a975). A daemon that went on to the place
-    # would be refused there for another reason (that bucket does not
-    # exist). The directory, `remote` and what the course's bucket holds
-    # of the clone must be as they were.
+    # The same finished clone asked of the same store under another name
+    # of its endpoint, with --manifest-out: its file `remote` names the
+    # course's endpoint, and the daemon compares the place as text, so it
+    # is refused before the place, from what the directory holds (#221,
+    # 389a975). A daemon that went on to the place would find the clone
+    # in that same bucket, write --manifest-out and be refused late, in
+    # the words of a kept clone (#225's review, S1). The directory, its
+    # record, `remote` and what the course's bucket holds of the clone
+    # must be as they were. Then the same command with the course's
+    # endpoint (dremotectl) must find the clone: the pair differs in the
+    # endpoint alone.
+    ep=${S3_ENDPOINT/127.0.0.1/localhost}
+    [ "$ep" != "$S3_ENDPOINT" ] || rig_error "the course's endpoint $S3_ENDPOINT names no 127.0.0.1 to ask as localhost"
+    if [ ! -f "$WORK/k-r-mb/remote" ]; then
+        cache_verdict ctl_manifest_back "the clone made after the manifest was put back left no file remote"
+        rig_error "the course needs manback's file remote"
+    fi
     ls -A "$WORK/k-r-mb" > "$CDIR/clone-dremote.before"
-    cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.before" || rig_error "manback's directory holds no file remote"
+    cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.before"
+    rm -f "$CDIR/record-dremote.before" "$CDIR/man-dremote.out"
+    [ ! -f "$WORK/k-r-mb/clone" ] || cp "$WORK/k-r-mb/clone" "$CDIR/record-dremote.before"
     clone_facts dremote-0 "clr-mb-$NAME"
-    S3_BUCKET="$S3_BUCKET-elsewhere" clone_run dremote "clr-mb-$NAME" "$WORK/k-r-mb"
+    S3_ENDPOINT=$ep clone_run dremote "clr-mb-$NAME" "$WORK/k-r-mb" --manifest-out "$CDIR/man-dremote.out"
     cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.after" 2>/dev/null || echo absent > "$CDIR/remote-dremote.after"
     clone_facts dremote "clr-mb-$NAME"
+    clone_run dremotectl "clr-mb-$NAME" "$WORK/k-r-mb"
     # A record of this clone's name, source and snapshot, alone in its
     # directory, as a run cut off before its volume leaves it, for a clone
     # that is not in the bucket asked (removed, or placed elsewhere): the

@@ -43,12 +43,16 @@ case $1 in
         [ "${FAKE_HOOK:-0}" = 0 ] || echo "  skyzfsd clone  ... [--kill-at pin|superblock|record]"
         echo "  skyzfsd serve  ... [--hold-one-request SECONDS:read|write:OFFSET]"
         echo "                 [--kill-at-upload put:N|swap:N]"
+        # A help that prints its usage and then fails (#225's review).
+        exit "${FAKE_HELP_RC:-0}"
         ;;
     clone)
         shift
         printf '%s\n' "$*" >> "$FAKE_T/clone-calls"
         dir=""
         while [ $# -gt 0 ]; do [ "$1" != --dir ] || dir=$2; shift; done
+        [ -z "${FAKE_ADD:-}" ] || { mkdir -p "$dir"; echo x > "$dir/$FAKE_ADD"; }
+        [ -z "${FAKE_REWRITE:-}" ] || echo "$FAKE_REWRITE" > "$dir/clone"
         if [ "${FAKE_RC:-0}" = 0 ]; then mkdir -p "$dir"; echo "skyzfs-clone 1" > "$dir/clone"; echo "cloned $dir (made)"; fi
         [ "${FAKE_RC:-0}" = 0 ] || echo "not cloned" >&2
         exit "${FAKE_RC:-0}"
@@ -126,6 +130,12 @@ is "clone_begin: a help that fails is the rig's error, and no clone-cmd.txt" \
     "$(in_course 'SKYZFSD=false; clone_begin; echo began' | sed 's/ended 1.*/ended 1/')|$([ -e "$T/r/k/clone-cmd.txt" ] && echo file)" \
     "rig_error skyzfsd help ended 1|"
 reset
+is "clone_begin: a help that prints the clone block and fails is the rig's error, and no clone-cmd.txt" \
+    "$(FAKE_HELP_RC=1 in_course 'clone_begin; echo began' | head -n 1 | sed 's/ended 1.*/ended 1/')|$([ -e "$T/r/k/clone-cmd.txt" ] && echo file)" \
+    "rig_error skyzfsd help ended 1|"
+is "clone_begin: help is asked once" \
+    "$(sed -n '/^clone_begin() {$/,/^}$/p' "$SCRIPT" | grep -cE '"\$SKYZFSD" help|clone_usage')" 1
+reset
 is "clone_begin: a help with clone where the rig cannot read it is the rig's error" \
     "$(FAKE_HELP=odd in_course 'clone_begin; echo began' | cut -c1-60)|$([ -e "$T/r/k/clone-cmd.txt" ] && echo file)" \
     "rig_error skyzfsd's help names a clone command, but not in a|"
@@ -183,9 +193,13 @@ is "clplain: written over, clend, export, drain, row, facts, stop, served clone 
 is "clkill: made, removed, the same command into another directory, its facts, then the hook" \
     "$(order_of rec_clkill '^    (clone_run|rm -rf|clone_facts|if grep)')" \
     "rm clone_run rm clone_run clone_facts if "
-is "clkill: each step killed, its facts, then the same command again, then its facts" \
-    "$(body_of rec_clkill | sed -n '/for s in \$CLONE_STEPS/,/done/p' | grep -oE '(clone_run "\$s(-kill)?"|clone_facts "\$s(-kill)?"|--kill-at "\$s")' | tr '\n' ' ')" \
-    'clone_run "$s-kill" --kill-at "$s" clone_facts "$s-kill" clone_run "$s" clone_facts "$s" '
+is "clkill: each step killed, its facts, then the same command again, then its facts, then a third run" \
+    "$(body_of rec_clkill | sed -n '/for s in \$CLONE_STEPS/,/done/p' | grep -oE '(clone_run "\$s(-kill|-again)?"|clone_facts "\$s(-kill)?"|--kill-at "\$s")' | tr '\n' ' ')" \
+    'clone_run "$s-kill" --kill-at "$s" clone_facts "$s-kill" clone_run "$s" clone_facts "$s" clone_run "$s-again" '
+# The third run (#225's review, S4): at record alone, and only after a
+# re-run that ended 0.
+is "clkill: the third run is at record, after a re-run that ended 0" \
+    "$(body_of rec_clkill | grep -c '\[ "\$s" != record \] || \[ "\$(cat "\$CDIR/clone-\$s.rc")" != 0 \] || clone_run "\$s-again" "\$v" "\$d"$')" 1
 is "clkill: the kill writes --manifest-out to a file of its own, the re-run to another" \
     "$(body_of rec_clkill | grep -oE -- '--manifest-out "\$CDIR/man-\$s(-kill)?\.out"' | tr '\n' ' ')" \
     '--manifest-out "$CDIR/man-$s-kill.out" --manifest-out "$CDIR/man-$s.out" '
@@ -202,11 +216,14 @@ is "clkill: the hook is --kill-at, not --kill-at-upload" \
     "0|1"
 # A clone the course needs and that failed is a verdict first, then the
 # rig's error (the review of #219, D1): cache_judged then ends it 1.
-for c in "rec_clplain clone_made" "rec_clkill again_found" "rec_clrefuse ctl_manifest_back"; do
-    read -r fn pin <<< "$c"
+# Each such verdict is followed at once by the rig's error (rec_clrefuse
+# has two: manback failed, and manback left no file remote, #225's
+# review S5).
+for c in "rec_clplain clone_made 1" "rec_clkill again_found 1" "rec_clrefuse ctl_manifest_back 2"; do
+    read -r fn pin n <<< "$c"
     is "$fn: a failed clone is the verdict $pin before the rig's error" \
-        "$(body_of "$fn" | grep -oE "cache_verdict $pin|rig_error \"(the clone failed|the clone again failed|the course needs the clone made)" | sed 's/ .*//' | tr '\n' ' ')" \
-        "cache_verdict rig_error "
+        "$(body_of "$fn" | awk -v p="cache_verdict $pin " 'index($0, p) { v++; getline; if ($0 ~ /^ *rig_error "/) r++ } END { print v "|" r }')" \
+        "$n|$n"
 done
 # The same, run: every clone the fake is asked for fails, and each course
 # ends as the rig's error with its verdict already in verdicts.tsv.
@@ -235,20 +252,42 @@ is "clrefuse: each spoiled manifest put before its clone, the good one put back 
 # dremote and dnoplace (#221) after dother: both need manback's
 # directory as it was made.
 is "clrefuse: manback judged, then dother, dremote, the record of dnoplace, dnoplace, dcreate, dstray, the pool, wunit, the pool destroyed, wunitok" \
-    "$(order_of rec_clrefuse '^    (clone_run manback|if \[ "\$\(cat "\$CDIR/clone-manback.rc"\)"|clone_refused_here|S3_BUCKET="\$S3_BUCKET-elsewhere" clone_run dremote|clone_noplace_record|clone_wunit_pool|z 120 zpool destroy|clone_run wunitok)' | sed 's/if /judged /')" \
-    "clone_run judged clone_refused_here S3_BUCKET=\"\$S3_BUCKET-elsewhere\" clone_noplace_record clone_refused_here clone_refused_here clone_refused_here clone_wunit_pool clone_refused_here z clone_run "
+    "$(order_of rec_clrefuse '^    (clone_run (manback|dremotectl)|if \[ "\$\(cat "\$CDIR/clone-manback.rc"\)"|clone_refused_here|S3_ENDPOINT=\$ep clone_run dremote |clone_noplace_record|clone_wunit_pool|z 120 zpool destroy|clone_run wunitok)' | sed 's/if /judged /')" \
+    "clone_run judged clone_refused_here S3_ENDPOINT=\$ep clone_run clone_noplace_record clone_refused_here clone_refused_here clone_refused_here clone_wunit_pool clone_refused_here z clone_run "
 is "clrefuse: the refusals' labels, in order" \
     "$(body_of rec_clrefuse | grep -oE 'clone_refused_here [a-z]+' | sed 's/.* //' | tr '\n' ' ')" \
     "dother dnoplace dcreate dstray wunit "
 is "clrefuse: dother into manback's directory, wunit and wunitok under one volume name" \
     "$(body_of rec_clrefuse | grep -cE 'clone_refused_here dother "clr-do-\$NAME" "\$WORK/k-r-mb"$|clone_refused_here wunit "clr-wu-\$NAME"|clone_run wunitok "clr-wu-\$NAME"')" 3
-is "clrefuse: dremote asks manback's clone in manback's directory of another bucket, with node B's facts before and after" \
-    "$(body_of rec_clrefuse | grep -E 'clone_facts dremote|clone_run dremote|remote-dremote' | sed -E 's/^ +//; s/ \|\|.*//; s/ 2>.*//')" \
+is "clrefuse: dremote asks manback's clone in manback's directory under another endpoint name, with --manifest-out, node B's facts before and after, then the control" \
+    "$(body_of rec_clrefuse | grep -E 'clone_facts dremote|clone_run dremote|remote-dremote|record-dremote|man-dremote' | sed -E 's/^ +//; s/ \|\|.*//; s/ 2>.*//')" \
     "cp \"\$WORK/k-r-mb/remote\" \"\$CDIR/remote-dremote.before\"
+rm -f \"\$CDIR/record-dremote.before\" \"\$CDIR/man-dremote.out\"
+[ ! -f \"\$WORK/k-r-mb/clone\" ]
 clone_facts dremote-0 \"clr-mb-\$NAME\"
-S3_BUCKET=\"\$S3_BUCKET-elsewhere\" clone_run dremote \"clr-mb-\$NAME\" \"\$WORK/k-r-mb\"
+S3_ENDPOINT=\$ep clone_run dremote \"clr-mb-\$NAME\" \"\$WORK/k-r-mb\" --manifest-out \"\$CDIR/man-dremote.out\"
 cp \"\$WORK/k-r-mb/remote\" \"\$CDIR/remote-dremote.after\"
-clone_facts dremote \"clr-mb-\$NAME\""
+clone_facts dremote \"clr-mb-\$NAME\"
+clone_run dremotectl \"clr-mb-\$NAME\" \"\$WORK/k-r-mb\""
+is "clrefuse: dremote keeps manback's record before its run" \
+    "$(body_of rec_clrefuse | grep -c 'cp "\$WORK/k-r-mb/clone" "\$CDIR/record-dremote.before"$')" 1
+# The endpoint (#225's review, S1): 127.0.0.1 asked as localhost, and
+# the run, a function, given it for its own call alone.
+reset
+in_course "
+    S3_ENDPOINT=http://127.0.0.1:9000
+    $(body_of rec_clrefuse | grep -E '^    ep=|^    \[ "\$ep" != "\$S3_ENDPOINT" \]')
+    S3_ENDPOINT=\$ep clone_run dremote v \"\$WORK/d\" --manifest-out \"\$CDIR/man-dremote.out\"
+    clone_run dremotectl v \"\$WORK/d\"" > "$T/out" 2>&1
+is "clrefuse: dremote asks the course's endpoint as localhost, and the control the course's own" \
+    "$(grep -oE -- '--endpoint [^ ]+' "$T/clone-calls" | tr '\n' ' ')" \
+    "--endpoint http://localhost:9000 --endpoint http://127.0.0.1:9000 "
+reset
+is "clrefuse: an endpoint with no 127.0.0.1 is the rig's error" \
+    "$(in_course "
+    S3_ENDPOINT=http://minio:9000
+    $(body_of rec_clrefuse | grep -E '^    ep=|^    \[ "\$ep" != "\$S3_ENDPOINT" \]')
+    echo went on" | cut -c1-40)" "rig_error the course's endpoint http://m"
 is "clrefuse: dnoplace's record is manback's, in a directory of its own, under dnoplace's name" \
     "$(body_of rec_clrefuse | grep -cE 'clone_noplace_record "clr-np-\$NAME" "\$WORK/k-r-mb/clone" "\$WORK/k-r-np"$|clone_refused_here dnoplace "clr-np-\$NAME" "\$WORK/k-r-np"$')" 2
 # clone_noplace_record, run: the name and its id replaced, the rest kept;
@@ -264,6 +303,40 @@ in_course "
     nodeb() { printf 'volume\tnot-an-id\n'; }
     clone_noplace_record clr-np-x \"$T/rec\" \"$T/np\"; echo ended" > "$T/out" 2>&1
 is "clone_noplace_record: no id from node B is the rig's error" "$(grep -c 'rig_error node B gave no volume id of clr-np-x' "$T/out")|$(grep -c ended "$T/out")" "1|0"
+# A node B that fails reaches the same message, not set -e (#225's review, S5).
+in_course "
+    nodeb() { echo 'no such volume' >&2; return 1; }
+    clone_noplace_record clr-np-x \"$T/rec\" \"$T/np\"; echo ended" > "$T/out" 2>&1
+is "clone_noplace_record: a node B that fails is the rig's error with its message" \
+    "$(grep -c 'rig_error node B gave no volume id of clr-np-x: *no such volume' "$T/out")|$(grep -c ended "$T/out")" "1|0"
+
+# clone_refused_here, run (#225's review, S3, R6 and R7): the listing is
+# taken before the run, node B's facts after it, and a record the
+# directory held is kept before and copied after.
+reset
+mkdir -p "$T/w/h"; echo rec1 > "$T/w/h/clone"
+FAKE_RC=1 FAKE_ADD=new FAKE_REWRITE=rec2 in_course '
+    nodeb() { [ "$1" != log ] || { echo "commit	none"; return 0; }; echo "$1 $*"; }
+    clone_refused_here dx vx "$WORK/h"' > "$T/out" 2>&1
+is "clone_refused_here: the listing before, without what the run added; the one after, with it" \
+    "$(tr '\n' ' ' < "$T/r/k/clone-dx.before")|$(tr '\n' ' ' < "$T/r/k/clone-dx.dir")" "clone |clone new "
+is "clone_refused_here: the record before the run, and the one it left" \
+    "$(cat "$T/r/k/record-dx.before")|$(cat "$T/r/k/record-dx.txt")" "rec1|rec2"
+is "clone_refused_here: node B's facts after the run" \
+    "$(cut -d' ' -f1 "$T/r/k/of-dx.txt")|$(cat "$T/r/k/log-dx.rc")|$(cut -d' ' -f1 "$T/r/k/pins-dx.txt")" "clone-of|0|pins"
+reset
+FAKE_RC=1 in_course '
+    nodeb() { [ "$1" != log ] || { echo "commit	none"; return 0; }; echo "$1"; }
+    echo stale > "$CDIR/record-dy.before"
+    clone_refused_here dy vy "$WORK/none"' > "$T/out" 2>&1
+is "clone_refused_here: no directory, no record: absent, and no record kept from before" \
+    "$(cat "$T/r/k/clone-dy.before")|$([ -e "$T/r/k/record-dy.before" ] && echo stale)" "absent|"
+# clone_wunit_pool marks the pool up, so a course that ends with it
+# destroys it (R9).
+reset
+is "clone_wunit_pool: WUNIT_UP set once the pool is made" \
+    "$(in_course 'z() { :; }; stat() { echo 131072; }; clone_wunit_pool; echo "up=$WUNIT_UP"; cat "$CDIR/wunit-bsize.txt"' | tr '\n' ' ')" \
+    "up=1 131072 "
 is "the recorder destroys the 128K pool if a course ends with it" \
     "$(grep -c 'WUNIT_UP:-}" \] || lim 60 zpool destroy -f "\$WUNIT_POOL"' "$CUT")" 1
 is "clrefuse: the empty ct0 refused as clr-e0, made as clr-e with --without-manifest" \

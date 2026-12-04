@@ -162,6 +162,8 @@ def kill(hook=True, may_wait=False):
             placed = {'made': 'made', 'found': 'found as a clone left it'}[kc.KILL_LEFT[step][3]]
             holders = {'clone:clk-again-clkill'} | {f'clone:clk-{s}-clkill' for s in kc.STEPS[:k + 1]}
             d.made(step, vol, H[2 + k % 8], placed=placed, pins=holders, here=step == 'volume')
+        d.run('record-again', 'clk-record-clkill', 0, listing=['clone'] + VOLUME_FILES + ['remote'],
+              out='cloned /w/k-record: ... (found as a clone left it)' + kc.FOUND_HERE + '\n')
     return d
 
 
@@ -206,19 +208,40 @@ HERE = {
                  '/w/k-r-np', ['clone']),
 }
 # manback's finished clone asked of another bucket (bins/skyzfsd/src/commands.rs, other_place).
+# Asked under another name of the same endpoint (#225's review, S1): E2 for E.
 REMOTE_WHY = ("/w/k-r-mb holds this clone's volume, but its place in object storage (/w/k-r-mb/remote) names volume "
-              "clr-mb-clrefuse (ID) in bucket B at E, not volume clr-mb-clrefuse (ID) in bucket B-elsewhere at E. "
+              "clr-mb-clrefuse (ID) in bucket B at E, not volume clr-mb-clrefuse (ID) in bucket B at E2. "
               "Nothing was done")
-REMOTE = 'skyzfs-remote 1\nendpoint E\nbucket B\nvolume clr-mb-clrefuse\n'
+REMOTE = 'skyzfs-remote 1\nendpoint E\nbucket B\nvolume clr-mb-clrefuse\nid ID\n'
 MB_FILES = ['clone'] + VOLUME_FILES + ['remote']
+MB_RECORD = record(H[1], name='clrefuse', vol='clr-mb-clrefuse')
+# The records the refusals' directories held: manback's (dother), and
+# manback's renamed to clr-np (dnoplace).
+HELD_RECORD = {'dother': MB_RECORD, 'dnoplace': record(H[1], name='clrefuse', vol='clr-np-clrefuse')}
+# The daemon's sentences of a kept clone (bins/skyzfsd/src/commands.rs, with Remote's Display).
+KEPT = ('The clone volume clr-mb-clrefuse (01KB0000000000000000000000) in bucket skyzfs-cache-x at '
+        'http://127.0.0.1:9000 is in object storage, and the same command takes it again',
+        'The clone volume clr-mb-clrefuse (01KB0000000000000000000000) in bucket skyzfs-cache-x at '
+        'http://127.0.0.1:9000 is in object storage, pinned, and the same clone into another directory takes it')
+FOUND_OUT = 'cloned /w/k-r-mb: ... (found as a clone left it)' + kc.FOUND_HERE + '\n'
 
 
-def here_refused(d, label, err=None, listing=None, before=None, pins=None, of=None, log='commit\tnone\n', rc=1):
-    """The refusal LABEL as M3.2f leaves it: refused, the directory as before, nothing of the clone anywhere."""
+def here_refused(d, label, err=None, listing=None, before=None, pins=None, of=None, log='commit\tnone\n', rc=1,
+                 rec_after=''):
+    """The refusal LABEL as M3.2f leaves it: refused, the directory and its record as before, nothing of the clone
+    anywhere. rec_after: the record after ('' for the one before, None for none)."""
     vol = f'clr-{label}-clrefuse'
     why, held = HERE[label]
     d.run(label, vol, rc, err=f'skyzfsd: {why if err is None else err}\n', listing=held if listing is None else
           listing)
+    for fn in (f'record-{label}.before', f'record-{label}.txt'):
+        if os.path.exists(os.path.join(d.k, fn)):
+            os.unlink(os.path.join(d.k, fn))
+    if label in HELD_RECORD:
+        d.put(f'record-{label}.before', HELD_RECORD[label])
+    after = HELD_RECORD.get(label) if rec_after == '' else rec_after
+    if after is not None:
+        d.put(f'record-{label}.txt', after)
     before = held if before is None else before
     d.put(f'clone-{label}.before', 'absent\n' if before is None else ''.join(f'{x}\n' for x in before))
     d.put(f'of-{label}.txt', of_text(vol, size=None, base=None) if of is None else of)
@@ -228,13 +251,21 @@ def here_refused(d, label, err=None, listing=None, before=None, pins=None, of=No
 
 
 def remote_refused(d, err=REMOTE_WHY, rc=1, listing=MB_FILES, after=REMOTE, of=None, log=None, pins=None,
-                   of0=None, log0=None, pins0=None):
-    """dremote as #221 leaves it: refused, the directory and its file remote as before, the bucket's clr-mb the
-    same before (dremote-0) and after (dremote)."""
+                   of0=None, log0=None, pins0=None, before=REMOTE, rec_after=MB_RECORD, man_out=None):
+    """dremote as #221 leaves it: refused, the directory, its record and its file remote as before, no
+    --manifest-out, the bucket's clr-mb the same before (dremote-0) and after (dremote); then dremotectl finds it."""
     vol = 'clr-mb-clrefuse'
     d.run('dremote', vol, rc, err=f'skyzfsd: {err}\n', listing=listing)
+    d.put('record-dremote.before', MB_RECORD)
+    if os.path.exists(os.path.join(d.k, 'record-dremote.txt')):
+        os.unlink(os.path.join(d.k, 'record-dremote.txt'))
+    if rec_after is not None:
+        d.put('record-dremote.txt', rec_after)
+    if man_out is not None:
+        d.put('man-dremote.out', man_out)
+    d.run('dremotectl', vol, 0, out=FOUND_OUT, listing=MB_FILES)
     d.put('clone-dremote.before', ''.join(f'{x}\n' for x in MB_FILES))
-    d.put('remote-dremote.before', REMOTE)
+    d.put('remote-dremote.before', before)
     d.put('remote-dremote.after', 'absent\n' if after is None else after)
     held = {'clone:clr-mb-clrefuse', 'clone:clr-a-clrefuse'}
     for facts, o, lg, p in (('dremote-0', of0, log0, pins0), ('dremote', of, log, pins)):
@@ -483,7 +514,7 @@ class Kill(unittest.TestCase):
                 for key in ('kill', 'left', 'rerun', 'said', 'shape', 'reads'):
                     self.assertIn(f'{key}_{step}', v)
             for key in ('again_first', 'again_found', 'shape_again', 'reads_again', 'kill_steps', 'kept_record',
-                        'kept_volume'):
+                        'kept_volume', 'found_record'):
                 self.assertEqual(v[key], 'ok')
         finally:
             d.close()
@@ -592,6 +623,17 @@ class Kill(unittest.TestCase):
         self.failed(lambda d: d.put('record-volume-kill.txt', record(H[9], name='clkill', vol='clk-volume-clkill',
                                                                      local=KILL_LOCAL)), ['kept_volume'])
 
+    def test_a_third_run_at_record_finds_its_volume(self):
+        # #225's review, S4: the identity from the disk, by the daemon's own look.
+        for how, change in {
+                'refused': lambda d: d.run('record-again', 'clk-record-clkill', 1, err='no'),
+                'made': lambda d: d.run('record-again', 'clk-record-clkill', 0, out='cloned (made)\n'),
+                'found, not here': lambda d: d.run('record-again', 'clk-record-clkill', 0,
+                                                   out='cloned (found as a clone left it)\n'),
+                'not run': lambda d: os.unlink(os.path.join(d.k, 'clone-record-again.rc')),
+        }.items():
+            self.failed(change, ['found_record'])
+
     def test_exact_pins(self):
         # A re-run that also pinned under another holder (S2), and one
         # holder lost.
@@ -665,7 +707,8 @@ class Refuse(unittest.TestCase):
             self.assertEqual([k for k, x in v.items() if x != 'ok'], [])
             self.assertEqual(list(v), [f'refused_{x}' for x in kc.REFUSED]
                              + ['ctl_manifest_back'] + [f'here_{x}' for x in kc.HERE_REFUSED]
-                             + ['here_dremote', 'wunit_made_after', 'empty_refused', 'empty_best_effort'])
+                             + ['here_dremote', 'ctl_dremote', 'wunit_made_after', 'empty_refused',
+                                'empty_best_effort'])
         finally:
             d.close()
 
@@ -699,7 +742,6 @@ class Refuse(unittest.TestCase):
     def test_each_refusal_before_anything_is_placed(self):
         # M3.2f: what DIR holds, or its file system, decides before the
         # pin; each such refusal leaves nothing anywhere.
-        kept = ' The clone clr-x-clrefuse is in object storage, and the same command takes it again'
         for label in kc.HERE_REFUSED:
             why, held = HERE[label]
             other = HERE['dstray' if label != 'dstray' else 'dcreate'][0]
@@ -708,7 +750,8 @@ class Refuse(unittest.TestCase):
                 'another reason': lambda d: here_refused(d, label, err=other),
                 'no word of nothing done': lambda d: here_refused(
                     d, label, err=why.replace(kc.NOTHING_SAID.get(label, kc.NOTHING_DONE), '')),
-                'kept in object storage': lambda d: here_refused(d, label, err=why + '.' + kept),
+                'kept in object storage': lambda d: here_refused(d, label, err=why + '. ' + KEPT[0]),
+                'kept and pinned': lambda d: here_refused(d, label, err=why + '. ' + KEPT[1]),
                 'the directory changed': lambda d: here_refused(d, label, listing=(held or []) + ['clone.new.0123456789abcdef0123456789abcdef']),
                 'pinned': lambda d: here_refused(d, label, pins={'clone:clr-mb-clrefuse', f'clone:clr-{label}-clrefuse'}),
                 'a superblock in the bucket': lambda d: here_refused(d, label, of=of_text(f'clr-{label}-clrefuse',
@@ -737,7 +780,6 @@ class Refuse(unittest.TestCase):
         # #221's review, F1: the file remote is read before the place;
         # refused with the directory, remote and the bucket as they were.
         other = HERE['dstray'][0]
-        kept = '. The clone clr-mb-clrefuse is in object storage, and the same command takes it again'
         missing = "/w/k-r-mb: not cloned: volume clr-mb-clrefuse (ID) in bucket B-elsewhere at E: reading the head " \
                   "of volume clr-mb-clrefuse: the bucket does not exist. Nothing was made in /w/k-r-mb"
         changes = {
@@ -745,12 +787,19 @@ class Refuse(unittest.TestCase):
             'another exit, the same words': lambda d: remote_refused(d, rc=2),
             'another reason': lambda d: remote_refused(d, err=other),
             'the bucket missing': lambda d: remote_refused(d, err=missing),
-            'the place asked': lambda d: remote_refused(d, err=REMOTE_WHY.replace('B at E, not', 'B-elsewhere at E, not')),
+            'the place asked': lambda d: remote_refused(d, err=REMOTE_WHY.replace('B at E2.', 'B at E.')),
+            'another place than remote names': lambda d: remote_refused(d, err=REMOTE_WHY.replace('B at E, not',
+                                                                                                  'B9 at E, not')),
+            '--manifest-out written': lambda d: remote_refused(d, man_out=MANIFEST),
+            '--manifest-out written empty': lambda d: remote_refused(d, man_out=''),
+            'its record changed': lambda d: remote_refused(d, rec_after=MB_RECORD.replace('base ', 'base 0')),
+            'its record gone': lambda d: remote_refused(d, rec_after=None),
             'no word of nothing done': lambda d: remote_refused(d, err=REMOTE_WHY.replace('Nothing was done', '')),
-            'kept in object storage': lambda d: remote_refused(d, err=REMOTE_WHY + kept),
+            'kept in object storage': lambda d: remote_refused(d, err=REMOTE_WHY + '. ' + KEPT[0]),
+            'kept and pinned': lambda d: remote_refused(d, err=REMOTE_WHY + '. ' + KEPT[1]),
             'the directory changed': lambda d: remote_refused(d, listing=MB_FILES + ['clone.new.' + '0' * 32]),
             'the directory gone': lambda d: remote_refused(d, listing=None),
-            'remote rewritten': lambda d: remote_refused(d, after=REMOTE.replace('bucket B', 'bucket B-elsewhere')),
+            'remote rewritten': lambda d: remote_refused(d, after=REMOTE.replace('endpoint E', 'endpoint E2')),
             'remote gone': lambda d: remote_refused(d, after=None),
             'the superblock gone': lambda d: remote_refused(d, of=of_text('clr-mb-clrefuse', size=None)),
             'a commit more': lambda d: remote_refused(d, log=log_text([(H[2], H[1], 9), (H[1], None, None)])),
@@ -766,16 +815,60 @@ class Refuse(unittest.TestCase):
 
     def test_the_write_unit_case_rests_on_the_datasets_block(self):
         # A dataset whose block a write unit can be shows nothing of the
-        # check: the rig's error. A refusal naming another block: FAILED.
+        # check: here_wunit is the rig's error, and the lines after it are
+        # judged all the same (#225's review, S2). A refusal naming
+        # another block: FAILED.
         d = refuse()
         try:
             d.put('wunit-bsize.txt', '65536\n')
-            with self.assertRaises(kc.RigError):
-                d.judge()
+            here_refused(d, 'dnoplace', rc=0, err='')
+            d.run('emptyok', 'clr-e-clrefuse', 1, err='no')
+            v = d.judge()
+            self.assertEqual(v['here_wunit'], 'ERROR')
+            self.assertEqual([k for k, x in v.items() if x == 'FAILED'], ['here_dnoplace', 'empty_best_effort'])
+            self.assertIn('here_dremote', v)
         finally:
             d.close()
         self.assertEqual(self.here_failed(lambda d: here_refused(
             d, 'wunit', err=HERE['wunit'][0].replace('131072', '262144'))), ['here_wunit'])
+
+    def test_a_record_the_directory_held_stays_byte_for_byte(self):
+        # Astra's P2 and #225's review, S3: the listing alone would not
+        # see a record written over in place.
+        for label in ('dother', 'dnoplace'):
+            for how, after in (('changed', HELD_RECORD[label].replace('base ', 'base 0')), ('gone', None),
+                               ('cut short', HELD_RECORD[label][:40])):
+                self.assertEqual(self.here_failed(lambda d: here_refused(d, label, rec_after=after)),
+                                 [f'here_{label}'], (label, how))
+        # A directory with no record must not gain one.
+        self.assertEqual(self.here_failed(lambda d: here_refused(d, 'dstray', rec_after=MB_RECORD)),
+                         ['here_dstray'])
+
+    def test_the_same_command_with_the_courses_endpoint_finds_it(self):
+        # #225's review, S1: the pair differs in the endpoint alone.
+        for how, change in {
+                'refused': lambda d: d.run('dremotectl', 'clr-mb-clrefuse', 1, err='no'),
+                'made': lambda d: d.run('dremotectl', 'clr-mb-clrefuse', 0, out='cloned (made)\n'),
+                'found, not here': lambda d: d.run('dremotectl', 'clr-mb-clrefuse', 0,
+                                                   out='cloned (found as a clone left it)\n'),
+                'not run': lambda d: os.unlink(os.path.join(d.k, 'clone-dremotectl.rc')),
+        }.items():
+            self.assertEqual(self.here_failed(change), ['ctl_dremote'], how)
+
+    def test_a_remote_file_the_rig_cannot_read_is_the_rigs(self):
+        for text in ('skyzfs-remote 2\nendpoint E\nbucket B\nvolume v\nid I\n',
+                     'skyzfs-remote 1\nendpoint E\nbucket B\nvolume v\n'):
+            with self.assertRaises(kc.RigError):
+                kc.remote_place(text)
+        self.assertEqual(kc.remote_place(REMOTE), 'volume clr-mb-clrefuse (ID) in bucket B at E')
+
+    def test_kept_said_is_the_daemons_sentence(self):
+        # #225's review, B2: the pattern must match what the daemon writes.
+        for s in KEPT:
+            self.assertIsNotNone(kc.KEPT_SAID.search(s), s)
+        self.assertIsNone(kc.KEPT_SAID.search(REMOTE_WHY))
+        for why, _ in HERE.values():
+            self.assertIsNone(kc.KEPT_SAID.search(why))
 
     def test_the_same_command_into_a_good_directory_makes_it(self):
         # Found would mean the refused command had placed the clone.
