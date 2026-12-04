@@ -193,7 +193,30 @@ __wrap_zfs_file_open(const char *path, int flags, int mode,
 	}
 	return (0);
 #else
-	return (__real_zfs_file_open(path, flags, mode, fpp));
+	int err = __real_zfs_file_open(path, flags, mode, fpp);
+#ifdef SKYZFS_REGUID_TRIALS
+	/*
+	 * libzpool opens a block device with O_DIRECT, and aborts, saying
+	 * nothing, when a read or write of it fails with EINVAL. Creating a
+	 * pool reads 512 bytes into a buffer that is not 512-aligned, which
+	 * some kernels refuse under O_DIRECT (the runners' do; 6.18 takes
+	 * it). The trials build creates the original pool on loop devices
+	 * (cases P and I), so it clears O_DIRECT and uses the page cache;
+	 * libzpool's flushes are fsync(2) either way. Only `create` and
+	 * `create-mirror` open devices in this build; `run`, in the other
+	 * two, keeps libzpool's O_DIRECT.
+	 */
+	if (err == 0) {
+		int fl = fcntl((*fpp)->f_fd, F_GETFL);
+		if (fl != -1 && (fl & O_DIRECT) != 0 &&
+		    fcntl((*fpp)->f_fd, F_SETFL, fl & ~O_DIRECT) != 0) {
+			err = errno;
+			zfs_file_close(*fpp);
+			*fpp = NULL;
+		}
+	}
+#endif
+	return (err);
 #endif
 }
 
