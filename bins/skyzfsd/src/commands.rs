@@ -1424,7 +1424,7 @@ fn write_manifest(path: &Path, manifest: &[u8]) -> io::Result<()> {
 /// only, mode 0700) if it is missing. If `work` fails and the directory
 /// was made here, what a create leaves in it is removed, by its exact
 /// names ([`CREATE_LEFTOVERS`](skyzfs_local::store::CREATE_LEFTOVERS)),
-/// and then the directory, where it holds nothing else ([`unmake`]):
+/// and then the directory, where it holds nothing else (`unmake`):
 /// a create that fails leaves nothing of a directory it made and
 /// nobody else put a file in. A directory that holds another file, a
 /// clone's record above all, is left whole, and so is a directory that
