@@ -734,7 +734,7 @@ class Check:
                 return 'import', said, bps
         return None, f"{counts.get('blocks', 0)} blocks, {counts.get('copies', 0)} copies", bps
 
-    def judge(self, cut, pred, kernel=True):
+    def judge(self, cut, pred, kernel=True, stale=False):
         """The checks at the image as it is, for this cut -> (failed check
         or None, detail, bps, what was seen).
 
@@ -743,7 +743,12 @@ class Check:
         A cut that opens as itself must be whole: every copy and the
         read-only import. One that does not (after a rewind import, or a
         stale cut) must be whole at its own group (zdb -t, import -T),
-        and the line says what the state zdb chose is."""
+        and the line says what the state zdb chose is. A STALE cut
+        (cut_ref.stale: an MMP write of an older group with a newer
+        timestamp) may find its own copy overwritten before the flush; zdb
+        -t then selects an older copy of the same group and root, which is
+        the state the cut names, and that passes (run 47333123765, O1).
+        Any other cut needs its own uberblock exactly."""
         seen = {'zdb_txg': None, 'itself': pred['itself'], 'whole': False}
         g, why = self.group()
         if g is None:
@@ -758,13 +763,19 @@ class Check:
             seen['whole'] = not failed
             return failed, detail, bps, seen
         g2, why = self.group(cut['txg'])
-        if g2 is None or g2 != (cut['txg'], cut['timestamp'], root_of(cut['rootbp'])):
+        own = (cut['txg'], cut['timestamp'], root_of(cut['rootbp']))
+        older = (stale and g2 is not None and g2 != own and g2[0] == own[0] and own[2] is not None
+                 and g2[2] == own[2] and g2[1] <= own[1])
+        if g2 is None or (g2 != own and not older):
             return 'group', f"zdb -t {cut['txg']} selects {g2[:2] if g2 else why}, not the cut's uberblock", [], seen
         failed, detail, bps = self.whole(cut, cut['txg'], kernel)
         seen['whole'] = not failed
         if failed:
             return failed, f'at its own group: {detail}', [], seen
         note = f"does not open as itself: the pool opens at group {g[0]}"
+        if older:
+            note += (f"; zdb -t {cut['txg']} selects an older copy of its group and root (timestamp {g2[1]}, the "
+                     f"cut's {own[1]}): the cut's own copy was overwritten before its flush")
         if kernel:
             f2, d2, _ = self.whole(cut, None, kernel)
             note += f", and that state is {'NOT whole: ' + f2 + ': ' + d2 if f2 else 'whole: ' + d2}"
@@ -840,7 +851,7 @@ def main():
         notself = []
         for c in cs:
             ck.advance(c['prefix'])
-            failed, detail, bps, seen = ck.judge(c, op[c['n']])
+            failed, detail, bps, seen = ck.judge(c, op[c['n']], stale=c['n'] in stale)
             opened[c['n']] = seen
             if not op[c['n']]['itself'] and not failed:
                 notself.append(f"cut {c['n']} (group {c['txg']}{', stale' if c['n'] in stale else ''}): {detail}")
