@@ -120,6 +120,9 @@ jobs:
           # a case that fails can be read from the artifact.
           sudo find "$RUNNER_TEMP/trials" -maxdepth 3 -type f -name '*.txt' -size -2M -printf '%P\n' 2>/dev/null \
             | while read -r p; do sudo install -D -m 644 "$RUNNER_TEMP/trials/$p" "reguid-out/cases/$p"; done
+          # A failed create's strace (trials.sh writes it as create.strace), compressed.
+          sudo find "$RUNNER_TEMP/trials" -maxdepth 3 -type f -name create.strace -size -200M -printf '%P\n' 2>/dev/null \
+            | while read -r p; do sudo install -D -m 644 "$RUNNER_TEMP/trials/$p" "reguid-out/cases/$p" && sudo gzip -f "reguid-out/cases/$p"; done || true
           cat reguid-out/trials.txt
       - name: Step 2, the kernel
         run: |

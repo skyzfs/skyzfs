@@ -119,6 +119,9 @@ jobs:
           # a case that fails can be read from the artifact.
           sudo find "$RUNNER_TEMP/trials" -maxdepth 3 -type f -name '*.txt' -size -2M -printf '%P\n' 2>/dev/null \
             | while read -r p; do sudo install -D -m 644 "$RUNNER_TEMP/trials/$p" "trials-out/cases/$p"; done
+          # A failed create's strace (trials.sh writes it as create.strace), compressed.
+          sudo find "$RUNNER_TEMP/trials" -maxdepth 3 -type f -name create.strace -size -200M -printf '%P\n' 2>/dev/null \
+            | while read -r p; do sudo install -D -m 644 "$RUNNER_TEMP/trials/$p" "trials-out/cases/$p" && sudo gzip -f "trials-out/cases/$p"; done || true
           sudo chmod -R a+rX trials-out 2>/dev/null || true
           cat trials-out/trials.txt
           { echo "## skyzfs-reguid trials on ${{ matrix.image }}: exit $rc"; echo

@@ -207,8 +207,10 @@ sync
 echo 3 > /proc/sys/vm/drop_caches
 blktrace_on "$OUT/ftrace.txt"
 blktrace_mark "reguid-rig: config"
+# The clone's path is the configuration's one leaf: run refuses any other
+# (trials case L), so the log is not named and run makes it a hole.
 lim 120 strace -f -ff -y -o "$OUT/strace/config" "$TRIALS" config "$L_CLONE" "$WORK/config" \
-    /dev/clone "$log_id:$log_guid:disk:/nonexistent/skyzfs-log" > "$OUT/config.txt" 2>&1
+    /dev/clone > "$OUT/config.txt" 2>&1
 echo $? > "$OUT/config.rc"
 root=$WORK/root
 mkdir -p "$root"
