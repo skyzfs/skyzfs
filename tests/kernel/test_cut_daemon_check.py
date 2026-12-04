@@ -2358,7 +2358,7 @@ class Unplaced(unittest.TestCase):
 class ExcusedWiring(unittest.TestCase):
     def test_main_puts_the_excused_groups_from_the_kstats_it_judges(self):
         # As the cut rig (the lead's terms on #226; S2 of #229's review).
-        test_cut_check.assert_kstat_wiring(self, cdc.main)
+        test_cut_check.assert_kstat_wiring(self, cdc.main, counted=True)
 
     def test_sessions_are_judged_by_the_groups_counted_before_the_no_flush_ones_go(self):
         # Astra on #229's a600cc1: noflush_kstats may empty a session's

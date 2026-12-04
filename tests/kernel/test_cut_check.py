@@ -441,10 +441,22 @@ class Root(unittest.TestCase):
         w = list(self.words(self.WORDS24))
         w[1] += 8
         self.assertNotEqual(cut_check.zdb_root(self.ZDB24), cut_check.root_of(tuple(w)))
+        # Every copy counts, its size too, not the first alone (review of
+        # #231, P2): DVA[1]'s offset, DVA[2]'s size, DVA[2] gone.
+        for k, d in ((3, 8), (4, 1)):
+            w = list(self.words(self.WORDS24))
+            w[k] += d
+            self.assertNotEqual(cut_check.zdb_root(self.ZDB24), cut_check.root_of(tuple(w)), k)
+        w = list(self.words(self.WORDS24))
+        w[4] = w[5] = 0
+        self.assertNotEqual(cut_check.zdb_root(self.ZDB24), cut_check.root_of(tuple(w)))
+        moved = self.ZDB24.replace('DVA[1]=<0:215c000:1000>', 'DVA[1]=<0:2180000:1000>')
+        self.assertNotEqual(cut_check.zdb_root(moved), cut_check.root_of(self.words(self.WORDS24)))
 
     def test_no_root_line(self):
         self.assertIsNone(cut_check.zdb_root(self.ZDB22.replace('rootbp', 'other')))
         self.assertIsNone(cut_check.root_of(None))
+        self.assertIsNone(cut_check.zdb_root(self.ZDB22.replace('cksum=', 'sum=')))
 
     def test_judge_refuses_a_tie_with_another_root(self):
         """The pool's group and timestamp, but zdb's root is not the
@@ -461,6 +473,54 @@ class Root(unittest.TestCase):
         pred = {'txg': 43, 'timestamp': 1794700370, 'rootbp': self.words(self.WORDS24), 'itself': False}
         failed, detail, _, _ = ck.judge(cut, pred, kernel=False)
         self.assertEqual(failed, 'group')
+
+    def test_a_stale_cut_passes_on_an_older_copy_of_its_group_and_root(self):
+        """O1 (run 47333123765, multihost on 24.04-arm): an MMP write of
+        group 56 with a newer timestamp marked a stale cut, and group 57
+        overwrote that slot before the flush; zdb -t 56 then selects an
+        older copy of 56 with the same root. That is the state the cut
+        names, for a stale cut alone, and never a newer copy or another
+        root."""
+        ck = cut_check.Check.__new__(cut_check.Check)
+        r56, r57 = cut_check.zdb_root(self.ZDB24), cut_check.zdb_root(self.ZDB22)
+        at56 = [(56, 1796387334, r56)]
+        ck.group = lambda txg=None: ((57, 1796387500, r57) if txg is None else at56[0], '')
+        ck.whole = lambda cut, txg, kernel: (None, f'whole at {txg}', [])
+        cut = {'txg': 56, 'timestamp': 1796387400, 'rootbp': self.words(self.WORDS24)}
+        pred = {'txg': 57, 'timestamp': 1796387500, 'rootbp': self.words(self.WORDS22), 'itself': False}
+        failed, detail, _, _ = ck.judge(cut, pred, kernel=False, stale=True)
+        self.assertIsNone(failed, detail)
+        self.assertIn('an older copy of its group and root (timestamp 1796387334', detail)
+        self.assertIn('whole at 56', detail)
+        # not stale: the cut's own uberblock exactly
+        self.assertEqual(ck.judge(cut, pred, kernel=False)[0], 'group')
+        # stale, but a newer copy, another root or another group
+        for g in ((56, 1796387401, r56), (56, 1796387334, r57), (55, 1796387334, r56)):
+            at56[0] = g
+            self.assertEqual(ck.judge(cut, pred, kernel=False, stale=True)[0], 'group', g)
+        # the cut's own copy still passes, with no note of an older one
+        at56[0] = (56, 1796387400, r56)
+        failed, detail, _, _ = ck.judge(cut, pred, kernel=False, stale=True)
+        self.assertIsNone(failed, detail)
+        self.assertNotIn('older copy', detail)
+        # an older copy of the same block in another place: not the cut's
+        # root (review of #231, P2, Astra's case)
+        at56[0] = (56, 1796387334, cut_check.zdb_root(self.ZDB24.replace('DVA[1]=<0:215c000:1000>',
+                                                                       'DVA[1]=<0:2180000:1000>')))
+        self.assertEqual(ck.judge(cut, pred, kernel=False, stale=True)[0], 'group')
+        # a cut with no root block pointer names no root to match: an
+        # older copy whose root zdb did not print is not the cut's state
+        # (review of #231, G1)
+        at56[0] = (56, 1796387334, None)
+        rootless = dict(cut, rootbp=())
+        self.assertEqual(ck.judge(rootless, pred, kernel=False, stale=True)[0], 'group')
+
+    def test_main_tells_the_judge_which_cuts_are_stale(self):
+        judged = [c for c in calls(tree(cut_check.main), 'judge')
+                  if any(k.arg == 'stale' for k in c.keywords)]
+        self.assertEqual([ast.unparse(c) for c in judged], ["ck.judge(c, op[c['n']], stale=c['n'] in stale)"])
+        # The controls judge fresh cuts, with no stale= at all.
+        self.assertEqual(len(calls(tree(cut_check.main), 'judge')), 4)
 
 
 class Picks(unittest.TestCase):
@@ -605,7 +665,10 @@ class ExcusedWiring(unittest.TestCase):
         assert_kstat_wiring(self, cut_check.main)
 
 
-def assert_kstat_wiring(tc, func):
+def assert_kstat_wiring(tc, func, counted=False):
+    """COUNTED: whether func passes session_verdicts counted=counted (the
+    daemon's check, whose kstats lose the no-flush groups first); no other
+    keyword is passed, and none to outside_kstat (#229's third look, S6)."""
     t = tree(func)
     tc.assertEqual(calls(t, 'kstat_groups') + calls(t, 'committed_txgs'), [], 'a kstat read outside read_kstats')
     read = calls(t, 'read_kstats')
@@ -624,6 +687,9 @@ def assert_kstat_wiring(tc, func):
     tc.assertTrue(judged)
     for c in judged:
         tc.assertEqual([ast.unparse(a) for a in c.args][2:], ['kstats', 'wrote'], ast.unparse(c))
+        tc.assertEqual([(k.arg, ast.unparse(k.value)) for k in c.keywords],
+                       [('counted', 'counted')] if counted and c in calls(t, 'session_verdicts') else [],
+                       ast.unparse(c))
 
 
 def assert_pick_wiring(tc, func, key, cut_name):
