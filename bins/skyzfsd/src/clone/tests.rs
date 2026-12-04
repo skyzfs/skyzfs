@@ -663,6 +663,24 @@ fn a_failure_past_the_place_is_told_apart_from_one_before_it() {
         NotCloned::Refused(refused)
     );
 
+    // The command's path to the place passes on what it asked: a place
+    // that may only find, with no clone under the name, is refused with
+    // nothing pinned or made (#221's review at 48d06c9, S1).
+    let reached = Reached::default();
+    let absent = clone_remote("absent");
+    let refused = block_on(place_and_label(
+        world.store.clone(),
+        world.refs(),
+        (&absent, &source("t"), Placing::FindOnly),
+        &reached.placed,
+    ))
+    .expect_err("nothing to find");
+    assert!(refused.contains("is not there"), "{refused}");
+    assert!(!reached.placed.load(Relaxed));
+    assert_eq!(world.head(absent.id), None);
+    assert!(world.objects(absent.id).is_empty());
+    assert!(!world.pins("t").contains(&pin_holder("absent")));
+
     let cut_off = Reached::default();
     cut_off.begun.store(true, Relaxed);
     let NotCloned::Refused(why) = not_cloned("no answer".into(), &cut_off, "clone:slow") else {
@@ -1392,7 +1410,9 @@ fn a_place_that_only_finds_pins_and_makes_nothing() {
     ))
     .expect_err("nothing to find");
     assert!(
-        refused.contains("is not there") && refused.contains("Nothing was pinned or made"),
+        refused.contains("is not there")
+            && refused.contains("Nothing was pinned or made")
+            && refused.ends_with("or clone into another directory"),
         "{refused}"
     );
     assert_eq!(world.head(remote.id), None);
@@ -1411,6 +1431,60 @@ fn a_place_that_only_finds_pins_and_makes_nothing() {
     assert_eq!(found.placed, Placed::Found);
     assert_eq!(found.base, made.base);
     assert_eq!(world.pins("t"), [pin_holder("pg-clone")]);
+
+    // A pin whose row records another commit (the name as published
+    // before) does not hold this one by the retire's rule, so it is
+    // refused, and the pin and its row are left as they are (#221's
+    // review at 48d06c9). A row that cannot be decoded holds it, as for
+    // the retire.
+    let set_row = |row: Vec<u8>| {
+        let put = block_on(world.refs().transact(
+            source_remote().id,
+            vec![RefOp::MetaPut {
+                key: pin_row_key("t", &pin_holder("pg-clone")),
+                value: row,
+            }],
+        ))
+        .expect("put");
+        assert!(matches!(put, skynbd_refs::TxnOutcome::Committed));
+    };
+    let ours = world.pin_row("t", "pg-clone").expect("a row");
+    assert_eq!(ours, encode_pin_row(&world.commit));
+    let earlier = [0x5a; 32];
+    set_row(encode_pin_row(&earlier));
+    let refused = block_on(place_as(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &source("t"),
+        Placing::FindOnly,
+    ))
+    .expect_err("another commit");
+    assert!(
+        refused.contains("was taken on the commit 5a5a")
+            && refused.contains("the pin does not hold it")
+            && refused.contains("Nothing was pinned or made; the pin is kept")
+            && refused.ends_with(AGAIN),
+        "{refused}"
+    );
+    assert_eq!(world.pins("t"), [pin_holder("pg-clone")]);
+    assert_eq!(
+        world.pin_row("t", "pg-clone"),
+        Some(encode_pin_row(&earlier))
+    );
+    assert_eq!(world.head(remote.id), Some(made.base));
+    set_row(b"not a row".to_vec());
+    let found = block_on(place_as(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &source("t"),
+        Placing::FindOnly,
+    ))
+    .expect("a row not decoded holds it");
+    assert_eq!(found.placed, Placed::Found);
+    assert_eq!(world.pin_row("t", "pg-clone"), Some(b"not a row".to_vec()));
+    set_row(ours);
 
     let unpinned = block_on(world.refs().transact(
         source_remote().id,
@@ -1431,7 +1505,8 @@ fn a_place_that_only_finds_pins_and_makes_nothing() {
     .expect_err("no pin");
     assert!(
         refused.contains("holds no pin clone:pg-clone")
-            && refused.contains("Nothing was pinned or made"),
+            && refused.contains("Nothing was pinned or made")
+            && refused.ends_with(AGAIN),
         "{refused}"
     );
     assert!(world.pins("t").is_empty(), "no pin is taken");

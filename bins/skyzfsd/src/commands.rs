@@ -702,6 +702,9 @@ fn clone_with_blocks(
     if let Some(note) = write_unit_note(write_unit, system_write_unit()) {
         let _ = writeln!(warning, "skyzfsd: {shown}: {note}");
     }
+    if let Some(note) = staging_left(&cloning.dir) {
+        let _ = writeln!(warning, "skyzfsd: {shown}: {note}");
+    }
     let placed = match cloned.placed {
         Placed::Made => "made",
         // A clone's place is made or found, never a head taken (that is
@@ -913,10 +916,10 @@ fn make_here(
             labels,
         )?;
         reached(Step::Volume);
-        // Another clone into the same directory at the same time could
-        // have written its record over this one's between the look and
-        // the volume: the volume is then not known by its record, and is
-        // not taken.
+        // No clone's command puts a record over another (the put is
+        // refused where one is there), so a record that is not this
+        // one's here was changed by hand, or by a version that did:
+        // the volume is then not known by its record, and is not taken.
         match crate::clone::record::read(&cloning.dir) {
             Ok(Some(there)) if there == record => {}
             // Advice (#210's review, N8): not to remove the directory,
@@ -1317,7 +1320,7 @@ fn finish_found(
     // started meanwhile holds the lock, and is refused here rather than
     // finding `remote` written under it. No test here holds the lock
     // across this step (S13 of #210's review).
-    let _lock = inplace::lock(&dir).map_err(|e| refusal(e, path, &[]))?;
+    let _lock = inplace::lock(&dir).map_err(|e| refusal(e, path, &|_| false))?;
     write(path, remote).map_err(|e| {
         Output::error(format_args!(
             "{shown}: its place in object storage could not be written in {} ({e}): it could \
@@ -1349,11 +1352,41 @@ fn make_clone(
         .iter()
         .map(|(at, data)| (*at, data.as_slice()))
         .collect();
-    let names = beside_in(path);
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    inplace::create_cache_given(&dir, &config, cloned.base, &given, &names)
+    inplace::create_cache_given(&dir, &config, cloned.base, &given, &beside)
         .map(|made| (made.identity, write_unit))
-        .map_err(|e| refusal(e, path, &names))
+        .map_err(|e| clone_refusal(e, path))
+}
+
+/// What `clone` says when the store did not make its volume in the
+/// directory `path`, where this run's record was just put: unlike
+/// [`refusal`]'s, these do not say that nothing was done, since the
+/// record is there, and they say what takes the clone (#221's review at
+/// 48d06c9, D1). The caller adds that the clone is in object storage.
+fn clone_refusal(e: OpenError, path: &Path) -> Output {
+    let shown = path.display();
+    match e {
+        OpenError::NotEmpty => Output::error(format_args!(
+            "{shown}: this clone's record is in it, and it now holds {} too, which neither a \
+             clone nor a create leaves, so no volume was made beside the record. Remove that, \
+             and the same command takes the clone and makes its volume",
+            stranger(path, &beside)
+        )),
+        OpenError::Exists => Output::error(format_args!(
+            "{shown}: this clone's record is in it, and another run made a volume beside it at \
+             the same time: the same command is running into {shown} too. Run it again once \
+             that run has ended, and it takes the clone and that run's volume"
+        )),
+        OpenError::Locked => Output::said(
+            Exit::RefusedHeld,
+            "",
+            &format!(
+                "{shown}: this clone's record is in it, and another instance holds its lock: the \
+                 same command is running into {shown} too. Run it again once that run has \
+                 ended, and it takes the clone and that run's volume"
+            ),
+        ),
+        e => refusal(e, path, &beside),
+    }
 }
 
 /// Write `manifest` to `path` whole: into `PATH.new` (mode 0600), synced,
@@ -1423,6 +1456,14 @@ pub fn in_directory<T, E: From<Output>>(
 /// the meantime, everything is left. The directory itself goes only if
 /// it is empty then, so a file of anybody else keeps it.
 ///
+/// A directory that holds any other file is left as it is, and its
+/// lock is not taken: it is not this run's to clean, its removal would
+/// fail anyway, and the run whose file it is may be about to take the
+/// lock. A clone refused because another clone's record landed in a
+/// directory it made is that case: taking the lock here, however
+/// briefly, made the store refuse the winner its volume (#221's review
+/// at 48d06c9, D1, seen under load).
+///
 /// A second create that opened the lock file just before it is
 /// unlinked here does not get its lock on the removed file: the lock
 /// is on the file the name names, or it is not taken
@@ -1434,6 +1475,15 @@ fn unmake(path: &Path) {
     let Ok(dir) = FsDir::new(path) else {
         return;
     };
+    let others = std::fs::read_dir(path).map(|entries| {
+        entries.flatten().any(|entry| {
+            !skyzfs_local::store::CREATE_LEFTOVERS
+                .contains(&entry.file_name().to_string_lossy().as_ref())
+        })
+    });
+    if !matches!(others, Ok(false)) {
+        return;
+    }
     if let Ok(lock) = inplace::lock(&dir) {
         if !path.join(VOLUME_NAME).exists() {
             let lock_name = skyzfs_local::fs::LOCK_NAME;
@@ -1524,40 +1574,50 @@ fn make(
             }
             Ok((made.identity, write_unit))
         }
-        Err(e) => Err(refusal(e, &create.dir, &[])),
+        Err(e) => Err(refusal(e, &create.dir, &|_| false)),
     }
 }
 
-/// Whether `name` is one a clone keeps beside its volume, written before
-/// it: its record, or a name a record is written under first
-/// ([`crate::clone::record::is_staging`]), which a run killed as it wrote
-/// leaves. Those are left as they are: one may be another run's, being
-/// written.
-fn beside(name: &str) -> bool {
-    name == CLONE || crate::clone::record::is_staging(name)
+/// What a clone done says of the staging files left in the directory
+/// `path` ([`crate::clone::record::is_left_staging`]): a run of a clone's
+/// command killed as it wrote its record leaves one, of this version or
+/// the one before (`clone.new`), and nothing removes it, since it may be
+/// another run's being written. It is never read. The note names them
+/// and says they may be removed (#221's review at 48d06c9, D2 and S6,
+/// and the lead's ruling on D2: advice, not a refusal). `None` where
+/// there are none.
+fn staging_left(path: &Path) -> Option<String> {
+    let mut left: Vec<String> = std::fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| crate::clone::record::is_left_staging(name))
+        .collect();
+    left.sort_unstable();
+    let named = match left.as_slice() {
+        [] => return None,
+        [one] => format!("{one} was"),
+        [first, rest @ ..] => format!("{first} and {} more were", rest.len()),
+    };
+    Some(format!(
+        "{named} left by a clone's command cut off as it wrote its record. It is not read, and \
+         may be removed once no clone's command runs into this directory"
+    ))
 }
 
-/// The names in the directory `path` that a clone keeps beside its
-/// volume ([`beside`]), for the store, which takes only those it is
-/// given. A run's record written under its own name after this list is
-/// read makes the store refuse the volume: a race of two clones into one
-/// directory, which is refused either way.
-fn beside_in(path: &Path) -> Vec<String> {
-    let mut names = vec![CLONE.to_owned()];
-    names.extend(
-        std::fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| crate::clone::record::is_staging(name)),
-    );
-    names
+/// Whether `name` is one a clone keeps beside its volume, written before
+/// it: its record, or a name a record is written under first, which a
+/// run killed as it wrote leaves: this version's or the version's before
+/// (`clone.new`, #221's review at 48d06c9;
+/// [`crate::clone::record::is_left_staging`]). Those are left as they
+/// are: one may be another run's, being written.
+fn beside(name: &str) -> bool {
+    name == CLONE || crate::clone::record::is_left_staging(name)
 }
 
 /// What `create` or `clone` says when the store did not make a volume in
 /// the directory `path`, where the files `beside` are the caller's.
-fn refusal(e: OpenError, path: &Path, beside: &[&str]) -> Output {
+fn refusal(e: OpenError, path: &Path, beside: &dyn Fn(&str) -> bool) -> Output {
     let shown = path.display();
     match e {
         OpenError::Exists => Output::error(format_args!(
@@ -1583,7 +1643,7 @@ fn refusal(e: OpenError, path: &Path, beside: &[&str]) -> Output {
 
 /// The file in `dir` that made the create refuse it, for the message:
 /// neither a creation's leftover nor one of the caller's files `beside`.
-fn stranger(dir: &Path, beside: &[&str]) -> String {
+fn stranger(dir: &Path, beside: &dyn Fn(&str) -> bool) -> String {
     let names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -1594,7 +1654,7 @@ fn stranger(dir: &Path, beside: &[&str]) -> String {
         .iter()
         .map(String::as_str)
         .filter(|name| !skyzfs_local::store::CREATE_LEFTOVERS.contains(name))
-        .filter(|name| !beside.contains(name))
+        .filter(|name| !beside(name))
         .collect();
     strangers.sort_unstable();
     match strangers.as_slice() {

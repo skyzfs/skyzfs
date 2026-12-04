@@ -2282,7 +2282,7 @@ fn a_cache_volume_made_with_its_labels_reads_its_rings_at_the_first_start() {
     };
     let given = given_labels();
     let ranges: Vec<(u64, &[u8])> = given.iter().map(|(at, d)| (*at, d.as_slice())).collect();
-    create_cache_given(&disk, &config, COMMIT, &ranges, &[]).expect("a cache volume");
+    create_cache_given(&disk, &config, COMMIT, &ranges, &|_| false).expect("a cache volume");
     // Made and synced: what a power cut leaves is what was given.
     disk.power_cut(LoseAll);
     let (mut store, control) =
@@ -2337,7 +2337,10 @@ fn a_cache_volume_is_not_made_with_a_range_out_of_shape() {
         disk.set_page_size(4096);
         disk.set_block_size(Some(4096));
         let data = vec![0x5a; len];
-        let refused = create_cache_given(&disk, &config, COMMIT, &[(0, &block), (at, &data)], &[]);
+        let refused =
+            create_cache_given(&disk, &config, COMMIT, &[(0, &block), (at, &data)], &|_| {
+                false
+            });
         assert!(
             matches!(refused, Err(OpenError::InvalidConfig)),
             "{at} {len}: {:?}",
@@ -2377,7 +2380,8 @@ fn a_cache_volume_is_made_beside_the_files_the_caller_keeps() {
     let given: &[(u64, &[u8])] = &[(0, &block)];
 
     let disk = disk_with(&["clone", "clone.new"]);
-    create_cache_given(&disk, &config, COMMIT, given, &["clone", "clone.new"])
+    let theirs = |name: &str| name == "clone" || name == "clone.new";
+    create_cache_given(&disk, &config, COMMIT, given, &theirs)
         .expect("made beside the caller's files");
     for name in ["clone", "clone.new"] {
         let file = disk.open(name).expect("kept");
@@ -2392,7 +2396,9 @@ fn a_cache_volume_is_made_beside_the_files_the_caller_keeps() {
         (&["clone", "other"][..], &["clone"][..]),
     ] {
         let disk = disk_with(names);
-        let refused = create_cache_given(&disk, &config, COMMIT, given, beside);
+        let refused = create_cache_given(&disk, &config, COMMIT, given, &|name: &str| {
+            beside.contains(&name)
+        });
         assert!(
             matches!(refused, Err(OpenError::NotEmpty)),
             "{names:?} beside {beside:?}: {:?}",
@@ -2401,5 +2407,99 @@ fn a_cache_volume_is_made_beside_the_files_the_caller_keeps() {
         let mut left = disk.list().expect("list");
         left.sort_unstable();
         assert_eq!(left, names, "nothing made");
+    }
+}
+
+/// A directory that gains a file between the creation's first listing
+/// and its listing under the lock: `stage` is created at the end of the
+/// first [`Dir::list`], as another clone's record being staged
+/// beside this one (#221's review at 48d06c9, D1).
+struct GainsAFile<'a> {
+    inner: &'a SimDisk,
+    stage: &'a str,
+    lists: std::cell::Cell<u32>,
+}
+
+impl Dir for GainsAFile<'_> {
+    type File = <SimDisk as Dir>::File;
+    type Lock = <SimDisk as Dir>::Lock;
+    fn create(&self, name: &str) -> io::Result<Self::File> {
+        self.inner.create(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Self::File> {
+        self.inner.open(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn list(&self) -> io::Result<Vec<String>> {
+        let names = self.inner.list()?;
+        self.lists.set(self.lists.get() + 1);
+        if self.lists.get() == 1 {
+            self.inner.create(self.stage)?;
+        }
+        Ok(names)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn block_size(&self) -> io::Result<u64> {
+        self.inner.block_size()
+    }
+    fn page_size(&self) -> u64 {
+        self.inner.page_size()
+    }
+    fn try_lock(&self) -> io::Result<Self::Lock> {
+        self.inner.try_lock()
+    }
+}
+
+/// The caller's names are asked at every listing, so a file of the
+/// caller's kind that appears after the first is still the caller's,
+/// and the volume is made (#221's review at 48d06c9, D1: a clone whose
+/// record had landed was refused for another clone's staging file). A
+/// file that is not the caller's appearing there is refused under the
+/// lock, so the later listing is what is asked.
+#[test]
+fn a_file_of_the_callers_kind_that_appears_while_the_volume_is_made_is_kept() {
+    let config = VolumeConfig {
+        volume: *b"a cloned volume.",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    let block = vec![0x5a; BLOCK_USIZE];
+    let given: &[(u64, &[u8])] = &[(0, &block)];
+    let theirs = |name: &str| name == "clone" || name.starts_with("clone.new.");
+    for (stage, made) in [("clone.new.another", true), ("other", false)] {
+        let disk = SimDisk::new(74);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        disk.create("clone").expect("the record");
+        disk.sync().expect("synced");
+        let gains = GainsAFile {
+            inner: &disk,
+            stage,
+            lists: std::cell::Cell::new(0),
+        };
+        let result = create_cache_given(&gains, &config, COMMIT, given, &theirs);
+        assert!(
+            gains.lists.get() >= 2,
+            "{stage}: listed again under the lock"
+        );
+        if made {
+            assert!(result.is_ok(), "{stage}: {:?}", result.map(|_| ()));
+            assert!(disk.open(stage).is_ok(), "{stage} left as it was");
+        } else {
+            assert!(
+                matches!(result, Err(OpenError::NotEmpty)),
+                "{stage}: {:?}",
+                result.map(|_| ())
+            );
+        }
     }
 }

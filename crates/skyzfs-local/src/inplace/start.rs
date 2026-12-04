@@ -382,7 +382,11 @@ pub fn create_cache<D: Dir>(
         dir,
         config,
         false,
-        Some((base_commit, &[], &[])),
+        Some(Cache {
+            base_commit,
+            given: &[],
+            beside: &|_| false,
+        }),
         Mutants::default(),
     )
 }
@@ -401,26 +405,44 @@ type Given<'a> = &'a [(u64, &'a [u8])];
 /// for now. A range that is not whole blocks within the volume, or that
 /// is empty, is refused with nothing made ([`OpenError::InvalidConfig`]).
 ///
-/// `beside` names files that the caller writes into the directory
-/// before the volume and keeps beside it (`skyzfsd clone`'s record,
-/// which it writes first so that a clone cut off part way is known
-/// again): a directory that holds them and no volume is not refused as
-/// holding a stranger's file, and the creation neither removes nor
-/// touches them. Any other name is refused as by [`create`].
+/// `beside` tells the names of files that the caller writes into the
+/// directory before the volume and keeps beside it (`skyzfsd clone`'s
+/// record, which it writes first so that a clone cut off part way is
+/// known again, and the names it writes that record under first): a
+/// directory that holds them and no volume is not refused as holding a
+/// stranger's file, and the creation neither removes nor touches them.
+/// Any other name is refused as by [`create`]. It is a test and not a
+/// list because the directory is listed more than once, before the lock
+/// and under it, and a name the caller's kind writes may appear between
+/// those listings (another clone's record being staged; #221's review at
+/// 48d06c9, D1): such a name is the caller's at every listing.
 pub fn create_cache_given<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     base_commit: [u8; 32],
     given: &[(u64, &[u8])],
-    beside: &[&str],
+    beside: &dyn Fn(&str) -> bool,
 ) -> Result<Volume, OpenError> {
     make(
         dir,
         config,
         false,
-        Some((base_commit, given, beside)),
+        Some(Cache {
+            base_commit,
+            given,
+            beside,
+        }),
         Mutants::default(),
     )
+}
+
+/// What [`create_cache_given`] passes to [`make`]: the base commit, the
+/// blocks given, and the test of the caller's names.
+#[derive(Clone, Copy)]
+struct Cache<'a> {
+    base_commit: [u8; 32],
+    given: Given<'a>,
+    beside: &'a dyn Fn(&str) -> bool,
 }
 
 /// [`create`], with defects planted for the tests.
@@ -439,22 +461,19 @@ fn make<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     zero_fill: bool,
-    cache: Option<([u8; 32], Given<'_>, &[&str])>,
+    cache: Option<Cache<'_>>,
     mutants: Mutants,
 ) -> Result<Volume, OpenError> {
     if cache.is_some() && (zero_fill || config.base != Base::Empty) {
         return Err(OpenError::InvalidConfig);
     }
-    let given = cache.map_or(&[][..], |(_, given, _)| given);
-    let beside = cache.map_or(&[][..], |(_, _, beside)| beside);
+    let given = cache.map_or(&[][..], |cache| cache.given);
+    let none = |_: &str| false;
+    let beside: &dyn Fn(&str) -> bool = cache.map_or(&none, |cache| cache.beside);
     // The names a creation does not refuse: its own leftovers, and what
     // the caller keeps beside the volume.
     let stranger = |names: &[String]| {
-        let names: Vec<String> = names
-            .iter()
-            .filter(|name| !beside.contains(&name.as_str()))
-            .cloned()
-            .collect();
+        let names: Vec<String> = names.iter().filter(|name| !beside(name)).cloned().collect();
         stranger(&names).is_some()
     };
     let size = config.size_mib.saturating_mul(SIZE_UNIT);
@@ -547,8 +566,8 @@ fn make<D: Dir>(
     drop(home);
     dir.rename(HOME_NEW_NAME, HOME_NAME).map_err(&creating)?;
     dir.sync().map_err(&creating)?;
-    if let Some((commit, given, _)) = cache {
-        create_present(dir, &volume, commit, given, mutants)
+    if let Some(cache) = cache {
+        create_present(dir, &volume, cache.base_commit, cache.given, mutants)
             .map_err(io_error("creating the present map"))?;
     }
     volume
