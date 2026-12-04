@@ -230,7 +230,7 @@ Every rig job built the merge 325b089: this head merged into ea25fd3. The cache 
 - **`ci`:**
   - `lint` is green: fmt; clippy `--workspace --all-targets` and with each feature; doc; `test_cache_check` 45, `test_cut_daemon_main` 43, `test_cut_watch` 17, `test_agent_bound_check` 85, `test_cut_daemon_check` 104; `test_cache_record.sh`, `test_cut_record.sh` and `test_bound_record.sh`.
   - `shellcheck`, `s3-backends` and `chart-lint` are green.
-  - **`test`, `unit-arm64` and `coverage` were still running when I read the runs.** `test` is the one that runs the new node B tests in CI.
+  - **`test` has finished green** (it is the job that runs the new node B tests in CI). **`unit-arm64` and `coverage` were still running when I posted this**: say "ready to merge" only once both are green.
 - **`e2e-tier-a`:** green.
 
 **What was cancelled, and why that is right.** The author's comment lists it: the push runs, and on the pull request the agent, daemon, replay, cut (reference), publish and restore rigs and the kernel probe. I agree that none of them runs what changed:
