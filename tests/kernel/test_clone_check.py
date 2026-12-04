@@ -925,7 +925,9 @@ class Refuse(unittest.TestCase):
 
     def test_the_other_name_must_reach_the_courses_bucket(self):
         # #225's review, N2; Astra on 5a8295c: a name that serves something
-        # else shows nothing of the look, so both lines are the rig's error.
+        # else shows nothing of the look, so an ok of here_dremote is the
+        # rig's error. The control does not use the other name and is
+        # judged as usual (#225's third look, D1).
         def errs(change):
             d = refuse()
             try:
@@ -933,15 +935,53 @@ class Refuse(unittest.TestCase):
                 return {k: x for k, x in d.judge().items() if x != 'ok'}
             finally:
                 d.close()
-        both = {'here_dremote': 'ERROR', 'ctl_dremote': 'ERROR'}
+        vol = 'clr-mb-clrefuse'
+        nothing = of_text(vol, size=None, base=None)
         for how, change in {
                 'not read': lambda d: os.unlink(os.path.join(d.k, 'of-dremote-ep.rc')),
                 'no output kept': lambda d: os.unlink(os.path.join(d.k, 'of-dremote-ep.txt')),
                 'refused': lambda d: (d.put('of-dremote-ep.rc', '3\n'), d.put('of-dremote-ep.txt', 'no bucket\n')),
                 'ended 3, its output the same': lambda d: d.put('of-dremote-ep.rc', '3\n'),
                 'another volume': lambda d: d.put('of-dremote-ep.txt', of_text('clr-mb-clrefuse', size=None)),
+                # #225's third look, D2; Astra on 70b16e4: two reads that
+                # find nothing are the same bytes from any bucket.
+                'both reads find nothing': lambda d: remote_refused(d, of0=nothing, of=nothing),
+                'both find no clone base': lambda d: remote_refused(d, of0=of_text(vol, base=None),
+                                                                    of=of_text(vol, base=None)),
+                'both find no superblock': lambda d: remote_refused(d, of0=of_text(vol, size=None),
+                                                                    of=of_text(vol, size=None)),
+                'both find another commit': lambda d: remote_refused(d, of0=of_text(vol, base=(SRC_ID, H[1])),
+                                                                     of=of_text(vol, base=(SRC_ID, H[1]))),
+                'both find another size': lambda d: remote_refused(d, of0=of_text(vol, size=SIZE * 2),
+                                                                   of=of_text(vol, size=SIZE * 2)),
+                'the course\'s read is not node B\'s': lambda d: remote_refused(d, of0='garbage\n', of=nothing),
+                'the course\'s read is not UTF-8': lambda d: remote_refused(d, of0=b'volume\t\xff\n', of=nothing),
         }.items():
-            self.assertEqual(errs(change), both, how)
+            self.assertEqual(errs(change), {'here_dremote': 'ERROR'}, how)
+
+    def test_a_verdict_stands_where_the_other_name_is_not_shown_to_reach(self):
+        # #225's third look, D1: a refusal that wrote --manifest-out, a
+        # kept clone's words, or a failing control is FAILED, not ERROR.
+        def failed(change):
+            d = refuse()
+            try:
+                change(d)
+                d.put('of-dremote-ep.rc', '3\n')
+                v = d.judge()
+                return {k: x for k, x in v.items() if x != 'ok'}, d
+            finally:
+                d.close()
+        for how, change, want in (
+                ('--manifest-out written', lambda d: remote_refused(d, man_out=MANIFEST), 'here_dremote'),
+                ('taken', lambda d: remote_refused(d, rc=0, err=''), 'here_dremote'),
+                ('the control refused', lambda d: d.run('dremotectl', 'clr-mb-clrefuse', 1, err='no'),
+                 'ctl_dremote')):
+            got, _ = failed(change)
+            self.assertEqual(got.get(want), 'FAILED', how)
+            if want == 'ctl_dremote':
+                self.assertEqual(got, {'here_dremote': 'ERROR', 'ctl_dremote': 'FAILED'}, how)
+            else:
+                self.assertEqual(got, {'here_dremote': 'FAILED'}, how)
 
     def test_the_file_remote_the_rig_cannot_read_is_this_lines(self):
         # #225's review, N1: here_dremote's ERROR, and the course's other

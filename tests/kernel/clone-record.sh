@@ -515,8 +515,9 @@ rec_clrefuse() {
     # check reads both lines as the rig's error; the cases after them run.
     # The other name must reach the same bucket: node B's clone-of of the
     # clone through it (of-dremote-ep) must be what the course's endpoint
-    # gives (dremote-0), or the check reads both lines as the rig's error
-    # (#225's review, N2; Astra on 5a8295c).
+    # gives (dremote-0), and that must show manback's clone, or the check
+    # reads an ok of here_dremote as the rig's error (#225's review, N2,
+    # and third look, D1, D2; Astra on 5a8295c and 70b16e4).
     if [ ! -f "$WORK/k-r-mb/remote" ]; then
         cache_verdict here_dother "the refused clone dother took manback's file remote away"
         rig_error "the course needs manback's file remote"

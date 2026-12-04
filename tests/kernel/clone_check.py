@@ -117,8 +117,14 @@ endpoint, with --manifest-out of its own, then ends 0, says its volume
 on this node found and writes the published manifest, so the pair
 differs in the endpoint alone (Astra on a2bea50). The other name is
 localhost for 127.0.0.1, 127.0.0.1 for localhost, else the host's first
-IPv4 address; with none (dremote.skipped) both lines are ERROR. Each
-record is compared as bytes, and a copy missing where the directory's
+IPv4 address; with none (dremote.skipped) both lines are ERROR. The
+other name must be shown to reach the course's bucket: node B's
+clone-of of manback through it ends 0 and gives, byte for byte, what
+the course's endpoint gave before the run, which shows manback's
+superblock and clone base. Without that an ok of here_dremote is ERROR
+(it shows nothing of the look), a FAILED stands, and ctl_dremote, which
+does not use the other name, is judged as usual (#225's third look,
+D1, D2). Each record is compared as bytes, and a copy missing where the directory's
 listing names clone (or there where it does not) makes that line
 ERROR. wunit_made_after: the same command as wunit, into a good
 directory, ended 0 and said made: nothing of the clone had been placed.
@@ -519,11 +525,23 @@ def judge_found(key, run, man=False, want=None):
     return key, 'ok', f'ended 0, its volume on this node found: {cc.flat(run["out"])[:200]}'
 
 
-def other_name_reaches(cdir):
+def other_name_reaches(cdir, f):
     """Whether the other name of the course's endpoint reaches its bucket: node B's clone-of of manback's clone through
     it (of-dremote-ep) must end 0 and be, byte for byte, what the course's own endpoint gave before the run
-    (of-dremote-0). '' where it does, else what is wrong, which makes the pair the rig's error: a name that serves
-    something else shows nothing of the look (#225's review, N2; Astra on 5a8295c)."""
+    (of-dremote-0), and that must show manback's superblock and clone base (the source's size, shard, volume and
+    commit): two reads that both find nothing are the same bytes from any bucket (#225's third look, D2; Astra on
+    70b16e4). '' where it does, else what is wrong, which makes an ok of here_dremote the rig's error: a name that
+    serves something else shows nothing of the look (#225's review, N2; Astra on 5a8295c)."""
+    base = read_bytes(cdir, 'of-dremote-0.txt')
+    if base is None:
+        return 'the course\'s own clone-of of manback before the run is missing: no of-dremote-0.txt'
+    try:
+        of = read_of(base.decode('utf-8'))
+    except (UnicodeDecodeError, RigError) as e:
+        return f'the course\'s own clone-of of manback before the run cannot be read: {e}'
+    if of['superblock'] != (f['size'], f['shard']) or of['clone_base'] != (f['source_id'], f['commit']):
+        return (f'the course\'s own clone-of of manback before the run shows superblock {of["superblock"]} and '
+                f'clone base {of["clone_base"]}, not manback\'s: a read through the other name has nothing to match')
     rc = cc.text(cdir, 'of-dremote-ep.rc', must=False)
     got = read_bytes(cdir, 'of-dremote-ep.txt')
     if rc is None or got is None:
@@ -531,7 +549,7 @@ def other_name_reaches(cdir):
     if rc.strip() != '0':
         return (f'node B\'s clone-of through the other name of the endpoint ended {cc.flat(rc)}: '
                 f'{cc.flat(got.decode("utf-8", "replace"))[-200:]}')
-    if got != read_bytes(cdir, 'of-dremote-0.txt'):
+    if got != base:
         return 'node B\'s clone-of through the other name of the endpoint differs from the course\'s endpoint\'s'
     return ''
 
@@ -889,20 +907,25 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             for k in ('here_dremote', 'ctl_dremote'):
                 rep.put(k, 'ERROR', f'not run: {cc.flat(skipped)[:200]}')
         else:
-            reach = other_name_reaches(cdir)
-            if reach:
-                for k in ('here_dremote', 'ctl_dremote'):
-                    rep.put(k, 'ERROR', reach)
-            else:
-                try:
-                    rep.put(*judge_dremote(cdir, name))
-                except RigError as e:
-                    # The daemon's own file, or the rig's copy of it, that
-                    # cannot be read: this line's, not the course's (#225's
-                    # review, N1).
-                    rep.put('here_dremote', 'ERROR', str(e))
-                rep.put(*judge_found('ctl_dremote', run_vol(cdir, 'dremotectl'),
-                                     read_bytes(cdir, 'man-dremotectl.out'), f['manifest']))
+            try:
+                line = judge_dremote(cdir, name)
+            except RigError as e:
+                # The daemon's own file, or the rig's copy of it, that
+                # cannot be read: this line's, not the course's (#225's
+                # review, N1).
+                line = ('here_dremote', 'ERROR', str(e))
+            # Without a read through the other name that shows manback's
+            # clone, an ok shows nothing of the look; a FAILED still stands,
+            # and the control does not use the other name (#225's third
+            # look, D1).
+            reach = other_name_reaches(cdir, f)
+            if reach and line[1] == 'ok':
+                line = (line[0], 'ERROR', f'{reach}; refused as asked, but that shows nothing of the look')
+            elif reach and line[1] == 'FAILED':
+                line = (line[0], line[1], f'{line[2]}; and {reach}')
+            rep.put(*line)
+            rep.put(*judge_found('ctl_dremote', run_vol(cdir, 'dremotectl'),
+                                 read_bytes(cdir, 'man-dremotectl.out'), f['manifest']))
         rep.put(*judge_run('wunit_made_after', run_vol(cdir, 'wunitok'), 'made'))
         run = run_vol(cdir, 'empty')
         line = judge_refused('empty_refused', run, pins_ct0)
