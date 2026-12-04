@@ -15,9 +15,11 @@ ended otherwise, or whose end is not recorded, shows them as NOT JUDGED
 (the review of #226, D4). Under the table, the exports that ZFS refused
 as busy, from each NAME/export-busy.tsv (cut-record.sh's export_pool,
 which tries again): how many, in which recordings, and whether one of
-them was still refused at its last try, which is the rig's error where
-the recording ended 2 and a verdict on the retry where it ended 1
-(#222's S3, the review of #226, D3 and D4).
+them was still refused at its last try. That is a verdict on the retry
+only where the recording ended 1 with the busy course's verdict
+busy_exported in NAME/verdicts.tsv; anywhere else it is the rig's error,
+and a recording that ended 1 then owes its exit to another verdict
+(#222's S3, the review of #226, D3, D4 and D5).
 """
 import glob
 import json
@@ -47,6 +49,14 @@ def ended(exits, n):
     return f'the recording ended {exits[n]}' if n in exits else 'the recording\'s end is not recorded'
 
 
+def retry_verdict(out, n):
+    """Whether recording N's verdicts hold the busy course's busy_exported."""
+    path = os.path.join(out, n, 'verdicts.tsv')
+    if not os.path.exists(path):
+        return False
+    return any(line.split('\t', 1)[0] == 'busy_exported' for line in open(path, errors='replace'))
+
+
 def busy_exports(out, names, said, exits):
     """The line under the table on exports refused as busy."""
     refused, where, failed, other = 0, [], [], []
@@ -57,7 +67,12 @@ def busy_exports(out, names, said, exits):
             refused += k
             where.append(f'{n} ({k})')
         if any(m.startswith('zpool export') and 'still busy after' in m for m in said.get(n, [])):
-            what = {'1': 'a verdict on the retry', '2': 'the rig\'s error'}.get(exits.get(n), ended(exits, n))
+            if exits.get(n) == '1':
+                # Only busy's hook makes it a verdict (the review of #226, D5).
+                what = ('a verdict on the retry' if retry_verdict(out, n)
+                        else 'the rig\'s error; the recording ended 1 for another verdict')
+            else:
+                what = {'2': 'the rig\'s error'}.get(exits.get(n), ended(exits, n))
             failed.append(f'{n} ({what})')
         if any(m.startswith('zpool export') and 'and then another failure' in m for m in said.get(n, [])):
             other.append(n)

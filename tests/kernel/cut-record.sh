@@ -329,6 +329,9 @@ export_pool() {
     session_end
     for w in $EXPORT_WAITS ""; do
         rc=0
+        # When this try began, for an ON_RIG_ERROR hook that must know
+        # what held before it (the review of #226, D6).
+        EXPORT_TRY_AT=$(date +%s.%N)
         # In C, so that the refusal's words are zpool's own (the review
         # of #222, N2).
         lim 120 env LC_ALL=C zpool export "$POOL" 2> "$err" || rc=$?
@@ -2349,7 +2352,9 @@ rec_busy() {
     busy_hold &
     BUSY_PID=$!
     for k in $(seq 1 60); do [ ! -s "$RDIR/busy-held" ] || break; sleep 0.5; done
-    [ -s "$RDIR/busy-held" ] || rig_error "zinject did not add a fault handler: $(head -c 300 "$RDIR/busy-inject.txt" | tr '\n' ' ')"
+    # The holder marks only once zinject has added a handler and given its
+    # id (the review of #226, N7).
+    [ -s "$RDIR/busy-held" ] || rig_error "the holder did not mark a fault handler in place within 30 s (zinject added none, or gave no id): $(head -c 300 "$RDIR/busy-inject.txt" | tr '\n' ' ')"
     ON_RIG_ERROR=busy_failed
     export_pool
     ON_RIG_ERROR=""
@@ -2358,13 +2363,18 @@ rec_busy() {
     BUSY_PID=""
 }
 # MESSAGE: an export that failed while the course held the pool. Its
-# last try still refused once the holder had let go, it is the retry's
-# failure, a verdict (1); anything else is the rig's error (2), a
-# refusal followed by another failure included (the review of #226, D3).
+# last try still refused, begun (EXPORT_TRY_AT) after the holder's clear
+# had returned (busy-released), it is the retry's failure, a verdict (1).
+# Anything else is the rig's error (2): a refusal followed by another
+# failure (the review of #226, D3), and a last try that began before the
+# clear returned, whose refusal may be the handler's (D6; Codex on
+# f0915e3).
 busy_failed() {
     case $1 in
     "zpool export $POOL failed (status "*", still busy after "*" refusals)")
-        if [ -s "$RDIR/busy-released" ]; then
+        if [ -s "$RDIR/busy-released" ] \
+            && awk -v r="$(cat "$RDIR/busy-released")" -v t="${EXPORT_TRY_AT:-}" \
+                'BEGIN { exit !(r ~ /^[0-9]+(\.[0-9]+)?$/ && r + 0 < t + 0) }'; then
             printf 'busy_exported\t%s, still refused after the holder let go\n' "$1" >> "$RDIR/verdicts.tsv"
             return 1
         fi ;;

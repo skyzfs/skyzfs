@@ -113,9 +113,24 @@ class Summary(unittest.TestCase):
                    'busy\trig error\tzpool export skzcut failed (status 1, still busy after 5 refusals)\n'
                    'busy\texit\t1\n')
         self.o.put('busy/export-busy.tsv', BUSY * 4)
+        self.o.put('busy/verdicts.tsv', 'busy_exported\tzpool export skzcut failed, still refused after the '
+                                        'holder let go\n')
         s = self.o.summary()
         self.assertIn('still busy after every wait in busy (a verdict on the retry).', s)
         self.assertNotIn('rig\'s error', s)
+
+    def test_a_busy_export_in_a_recording_that_ended_1_for_another_verdict(self):
+        # D5: outside busy's hook a still-busy export is the rig's error,
+        # though the recording ended 1 for another verdict.
+        self.o.put('recordings.tsv',
+                   'clkill\trig error\tzpool export skzcut failed (status 1, still busy after 5 refusals)\n'
+                   'clkill\texit\t1\n')
+        self.o.put('clkill/export-busy.tsv', BUSY * 4)
+        self.o.put('clkill/verdicts.tsv', 'kept_record\tthe record changed\n')
+        s = self.o.summary()
+        self.assertIn('still busy after every wait in clkill (the rig\'s error; the recording ended 1 for another '
+                      'verdict).', s)
+        self.assertNotIn('a verdict on the retry', s)
 
     def test_one_refused_try(self):
         # N5 of #226's review.

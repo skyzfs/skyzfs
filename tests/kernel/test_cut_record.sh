@@ -1005,14 +1005,15 @@ is "busy_check: 1 refused try" "$(busy_case h 1 100.0 106.0 107.0 >/dev/null; se
     "1 refused try while the fault handler was in place"
 is "busy_check: the record's first line, tabs as spaces" "$(busy_case f 2 1 2 3 >/dev/null; sed -n 3p "$T/busy/f/results.tsv")" \
     "busy_record	INFO	1 1 mounts procs"
-# MESSAGE RELEASED: busy_failed's status and verdict.
+# MESSAGE RELEASED [TRY_AT]: busy_failed's status and verdict; the clear
+# returned at 106.0, the last try began at TRY_AT (107.0 by default).
 busy_hook() {
     local d=$T/busy/h
     rm -rf "$d"; mkdir -p "$d"
     [ "$2" = - ] || echo 106.0 > "$d/busy-released"
     (
         # shellcheck disable=SC2034 # read by the eval'd function
-        POOL=skzcut RDIR=$d
+        POOL=skzcut RDIR=$d EXPORT_TRY_AT=${3-107.0}
         eval "$bfail"
         rc=0; busy_failed "$1" || rc=$?
         echo "$rc|$(cut -f1 "$d/verdicts.tsv" 2>/dev/null)"
@@ -1023,6 +1024,30 @@ is "busy_failed: still refused after the holder let go is a verdict" \
 is "busy_failed: refused while still held, another failure, another pool: the rig's error" \
     "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" -)/$(busy_hook "zpool export skzcut failed (status 124)" yes)/$(busy_hook "zpool export other failed (status 1, still busy after 5 refusals)" yes)" \
     "2|/2|/2|"
+# D6 (Codex on f0915e3): a last try that began before the clear
+# returned may have been refused by the handler: the rig's error. So is
+# one whose start is not known.
+is "busy_failed: a last try begun before the clear returned, or at an unknown time: the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 105.9)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 106.0)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes '')" \
+    "2|/2|/2|"
+# A clear's time that is not a number (the fifth argument replaces it).
+busy_hook_x() {
+    local d=$T/busy/h
+    rm -rf "$d"; mkdir -p "$d"
+    echo x > "$d/busy-released"
+    (
+        # shellcheck disable=SC2034 # read by the eval'd function
+        POOL=skzcut RDIR=$d EXPORT_TRY_AT=107.0
+        eval "$bfail"
+        rc=0; busy_failed "$1" || rc=$?
+        echo "$rc"
+    )
+}
+is "busy_failed: a clear's time that is not a number: the rig's error" \
+    "$(busy_hook_x "zpool export skzcut failed (status 1, still busy after 5 refusals)")" 2
+is "export_pool: each try's start, before the try" \
+    "$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT" | grep -oE '^        (EXPORT_TRY_AT=\$\(date \+%s\.%N\)|lim 120 env LC_ALL=C zpool export)' | sed 's/^ *//; s/[=( ].*//' | tr '\n' ' ')" \
+    "EXPORT_TRY_AT lim "
 # D3: a refusal and then another failure is not the retry's verdict.
 is "busy_failed: refused and then another failure is the rig's error" \
     "$(busy_hook "zpool export skzcut failed (status 124, after 4 busy refusals and then another failure)" yes)" "2|"
@@ -1088,7 +1113,7 @@ is "busy: the hold lies between the first wait and the waits' sum" \
        [ -n "$hold" ] && [ "${#w[@]}" -ge 2 ] && [ "$hold" -gt "${w[0]}" ] && [ "$hold" -lt "$s" ] && echo yes)" yes
 is "rec_busy: waits for the hold, then the rig's error without it, before the export" \
     "$(steps_of rec_busy '^    (for k in|\[ -s "\$RDIR/busy-held" \] \|\||export_pool)' | sed 's/:.*//' | tr '\n' ';')" \
-    'for k in $(seq 1 60); do [ ! -s "$RDIR/busy-held" ] || break; sleep 0.5; done;[ -s "$RDIR/busy-held" ] || rig_error "zinject did not add a fault handler;export_pool;'
+    'for k in $(seq 1 60); do [ ! -s "$RDIR/busy-held" ] || break; sleep 0.5; done;[ -s "$RDIR/busy-held" ] || rig_error "the holder did not mark a fault handler in place within 30 s (zinject added none, or gave no id);export_pool;'
 is "rec_busy: no zvol" "$(steps_of rec_busy 'zvol|-V ' | wc -l)" 0
 is "cleanup kills the busy holder and clears the handlers" \
     "$(sed -n '/^cleanup() {$/,/^}$/p' "$SCRIPT" | grep -c 'kill "\$BUSY_PID".*zinject -c all .*|| true; }$')" 1
