@@ -22,6 +22,18 @@ name: skyzfs-cache-rig
 # puts a row naming that commit: C must stop its uploads and its
 # eviction (no_descent) and commit nothing.
 #
+# The clone courses (M3.2, tests/kernel/clone-record.sh, judged by
+# tests/kernel/clone_check.py): a snapshot ct of the seed is published,
+# and `skyzfsd clone` makes a volume a clone of it. clplain serves the
+# clone with the store down (its labels must be present), reads ct's
+# files through it, uploads its first cuts as deltas onto its first
+# commit, and node B imports its head; clkill kills clone at each of its
+# steps and runs it again (with the daemon's `clone --kill-at`; WAITING
+# without it); clrefuse holds the refusals (another volume's name, the
+# source's, no such snapshot, a clone of another snapshot, a manifest of
+# another length or hash, an empty manifest). A daemon with no clone
+# command gives one WAITING line a course and runs nothing.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -36,7 +48,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc. Empty: all six"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse. Empty: all nine"
         default: ""
       daemon_ref:
         description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -45,6 +57,9 @@ on:
     paths:
       - tests/kernel/cache*
       - tests/kernel/test_cache*
+      - tests/kernel/clone*
+      - tests/kernel/test_clone*
+      - tests/kernel/publish_agent.py
       - tests/kernel/nodeb_check.py
       - tests/kernel/cut-record.sh
       # What cut-record.sh sources, and what nodeb_check.py imports.
@@ -54,6 +69,8 @@ on:
       - tests/kernel/cut_ref.py
       - tests/kernel/replay_check.py
       - tests/kernel/cut_check.py
+      # cut_check.py imports it at module level (N5 of the review of #211).
+      - tests/kernel/logwrites.py
       - tests/kernel/cut_summary.py
       - tests/kernel/cut_watch.py
       - tests/lib/**
@@ -83,6 +100,7 @@ on:
     branches: ['skyzfs-testing*']
     paths:
       - tests/kernel/cache*
+      - tests/kernel/clone*
       - .github/workflows/skyzfs-cache-rig.yml
 
 concurrency:
@@ -100,6 +118,8 @@ jobs:
       - uses: actions/checkout@v6
       - run: python3 tests/kernel/test_cache_check.py -v
       - run: bash tests/kernel/test_cache_record.sh
+      - run: python3 tests/kernel/test_clone_check.py -v
+      - run: bash tests/kernel/test_clone_record.sh
 
   plan:
     name: which jobs
@@ -187,12 +207,16 @@ jobs:
           fi
       - name: Build skyzfs-nodeb
         run: cargo build --locked -p skyzfs-nodeb
-      - name: Seed, cache volume, kill at each point, node B
+      - name: Seed, cache volume, kill at each point, clones, node B
         env:
           RECORDINGS: ${{ inputs.recordings || '' }}
+          DAEMON_REF: ${{ inputs.daemon_ref || '' }}
         run: |
-          read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc}"
+          read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse}"
+          # A daemon built from daemon_ref may be older than clone: only then
+          # may the clone courses say WAITING (the review of #219, D2).
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
+            CUT_CLONE_MAY_WAIT="${DAEMON_REF:+1}" \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
             SKZ_S3_ENDPOINT=http://127.0.0.1:9000 \
             SKZ_S3_BUCKET="skyzfs-cache-${{ github.run_id }}-${{ github.run_attempt }}" \

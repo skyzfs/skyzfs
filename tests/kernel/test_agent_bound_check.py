@@ -716,9 +716,9 @@ class Delta(unittest.TestCase):
 
     def test_last_writes_gives_the_size_of_the_last_write(self):
         """The review of #206, S1: the size of the last record in (LO, HI]
-        that changed each block, a write or a write-zeroes (a discard, trim, changes nothing); not its first, not
-        its offset; records outside the range and flushes count for
-        nothing."""
+        that changed each block, a write or a write-zeroes (a discard,
+        trim, changes nothing); not its first, not its offset; records
+        outside the range and flushes count for nothing."""
         def r(offset, size, flags=()):
             return {'offset': offset, 'bytes': size, 'flags': list(flags)}
         recs = [r(0, 4096 * 64),                  # 0: before the range
@@ -816,7 +816,17 @@ class Delta(unittest.TestCase):
         rc, lines = self.run_check()
         self.assertEqual(rc, 2)
         self.assertEqual(lines['premise_one_group'][0], 'ERROR')
-        self.assertIn('cut 2 is of group 11, not 12, the one the sync left open for A (open at the raise: 11)',
+        self.assertIn('cut 2 is of group 11, not 12, the one the sync left open for A (open before the sync: 11)',
+                      lines['premise_one_group'][1])
+
+    def test_c1_above_the_group_the_sync_left_open_is_the_rigs_error(self):
+        """Review of #216, S2: a C1 one group above g1 (a group turned
+        after g1 was read) is the rig's error too, not only one below."""
+        self.c.files['txg-turn.txt'] = '9 10\n'
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 2)
+        self.assertEqual(lines['premise_one_group'][0], 'ERROR')
+        self.assertIn('cut 2 is of group 11, not 10, the one the sync left open for A (open before the sync: 9)',
                       lines['premise_one_group'][1])
 
     def test_the_turn_is_in_the_premises_text(self):

@@ -248,7 +248,7 @@ is "cache_judged: 1 with a verdict, else 2" \
 
 # Wiring.
 is "cut-record.sh knows the courses by name, with the uploads" \
-    "$(grep -c '^CACHE_NAMED="cput cpend cswap cadv ckill cnodesc"$' "$CUT")$(grep -c 'KNOWN="\$ALL .* \$CACHE_NAMED"' "$CUT")" 11
+    "$(grep -c '^CACHE_NAMED="cput cpend cswap cadv ckill cnodesc"$' "$CUT")$(grep -c 'KNOWN="\$ALL .* \$CACHE_NAMED[ \"]' "$CUT")" 11
 is "cut-record.sh sources the courses" "$(grep -c '^\. "\$HERE/cache-record.sh"$' "$CUT")" 1
 is "the check knows the same courses and points" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(" ".join(f"{k}={v}" for k, v in c.COURSES.items()))' "$HERE")" \
