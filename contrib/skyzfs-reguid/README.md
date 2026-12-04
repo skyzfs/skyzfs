@@ -73,7 +73,13 @@ Two means, each sufficient alone (cases G and N below):
    The namespace also covers libzpool's own reads, which do not go
    through `zfs_file_open`: when the cache file it is given (the tool
    gives it none, below) cannot be read, it reads
-   `/boot/zfs/zpool.cache` at start.
+   `/boot/zfs/zpool.cache` at start. The agent runs the tool through
+   `skyzfs-reguid-launch` (`bins/skyzfs-reguid-launch`), which makes
+   this root and also gives the tool PID, network and IPC namespaces
+   of its own (it runs as their PID 1) and no capability at all: an
+   empty bounding, permitted, effective, inheritable and ambient set,
+   with `no_new_privs`. The trials here build their own root and do
+   not use the launcher.
 
 And the clone is checked to be the clone: `stat(2)` of the leaf's path
 must give a block device with the device number the tool was given,

@@ -4,9 +4,9 @@
 //! names and properties of *t* ([`plan`]), or is shown read-only.
 //!
 //! The clone's GUIDs are changed offline before the kernel sees it, by
-//! the GUID tool (`contrib/skyzfs-reguid`) in a private mount namespace
-//! that `skyzfs-reguid-launch` makes (design §5.4's isolation of the
-//! tool), from a configuration written from the clone's labels
+//! the GUID tool (`contrib/skyzfs-reguid`) in the private mount, PID,
+//! network and IPC namespaces that `skyzfs-reguid-launch` makes, with no
+//! capability (design §5.4's isolation of the tool), from a configuration written from the clone's labels
 //! ([`labels`]); what the tool printed is read strictly ([`tool`]).
 //!
 //! # The commands

@@ -1,6 +1,7 @@
 //! `skyzfs-reguid-launch`: runs the offline GUID tool in the private
-//! mount namespace of design §5.4 ("The offline session can open the
-//! clone and nothing else").
+//! namespaces of design §5.4 ("The offline session can open the clone
+//! and nothing else"): its own mount, PID, network and IPC namespaces,
+//! with no capability.
 //!
 //! ```text
 //! skyzfs-reguid-launch TOOL MAJOR:MINOR CONFIG EXPECTED_POOL_GUID NEW_POOL_GUID NEW_NAME
@@ -15,9 +16,13 @@
 //! What it does, in order, as root:
 //!
 //! 1. opens TOOL and CONFIG, both regular files, on the host;
-//! 2. leaves the host's mount namespace (`unshare(CLONE_NEWNS)`) and
-//!    makes every mount in its own private, so that nothing it mounts
-//!    is seen outside it;
+//! 2. leaves the host's mount, network and IPC namespaces and makes a
+//!    PID namespace for its child (`unshare(CLONE_NEWNS | CLONE_NEWPID
+//!    | CLONE_NEWNET | CLONE_NEWIPC)`), and makes every mount in its
+//!    own private, so that nothing it mounts is seen outside it. The new
+//!    network namespace has a loopback device that is down and nothing
+//!    else; the new IPC namespace has no queue, semaphore or segment of
+//!    the host's;
 //! 3. mounts a tmpfs over `/tmp`, inside it, and in that a staging
 //!    tmpfs (`nosuid,noexec`) where it makes three device nodes from
 //!    their numbers: the clone's, and the two random devices libzpool
@@ -32,25 +37,39 @@
 //! 5. makes that tmpfs the root (`pivot_root`) and detaches the old
 //!    root, the staging tmpfs with it: no `/dev`, `/proc` or `/sys` of
 //!    the host is inside;
-//! 6. drops `CAP_MKNOD` and `CAP_SYS_ADMIN` from its bounding set and
-//!    from its effective, permitted and inheritable sets, and sets
-//!    `no_new_privs`, so that neither the tool nor anything it could
-//!    start can make a node or mount;
-//! 7. executes `/reguid run /config MAJOR:MINOR EXPECTED NEW NAME` with
-//!    an empty environment. The tool's own exit status and lines are
-//!    then the program's.
+//! 6. empties every capability set: it drops each capability the
+//!    kernel knows from the bounding set, by number (so that one added to
+//!    the kernel after rustix was built goes too), clears the ambient
+//!    set, empties the effective, permitted and inheritable sets, and
+//!    sets `no_new_privs`. It then reads them all back and refuses to
+//!    start the tool if any capability is left. A process of uid 0 that
+//!    executes a program is given its bounding set as permitted: with
+//!    the bounding set empty, the tool gets none, and nothing it could
+//!    start gets any. Design §5.4 expects the tool to need none once
+//!    `/dev/clone` exists; a capability it turns out to need shows as a
+//!    failed run of the tool;
+//! 7. starts `/reguid run /config MAJOR:MINOR EXPECTED NEW NAME`, with
+//!    an empty environment, as a child: the first process of the new
+//!    PID namespace, its PID 1, which sees no host process. The child is
+//!    asked to be killed if this program ends first (`PR_SET_PDEATHSIG`,
+//!    `SIGKILL`), so that a kill of this program alone still ends the
+//!    tool, as it did when the tool replaced this program (the agent
+//!    kills the whole process group, which reaches the child as well).
+//!    This program waits for it and ends as it ended.
 //!
 //! Exit: the tool's (0 done, 1 refused or failed, 2 usage); this
-//! program's own: 2 a usage error, nothing done; 3 the namespace was
-//! not made, the tool not run. On 3 it prints one line on standard
-//! output in the tool's form, `launch\tfailed\tSTEP: ERROR`, so that a
-//! reader of the tool's lines quotes it, and the same on standard
-//! error. Linux only.
+//! program's own: 2 a usage error, nothing done; 3 the namespaces were
+//! not made, the tool not started; 128 + N the tool was ended by the
+//! signal N. On 3 it prints one line on standard output in the tool's
+//! form, `launch\tfailed\tSTEP: ERROR`, so that a reader of the tool's
+//! lines quotes it, and the same on standard error; on 128 + N the line
+//! is `launch\tfailed\tthe tool: ended by signal N`. Linux only.
 //!
-//! The one `unsafe` call is `unshare` (rustix 1.1 marks it so because
-//! `CLONE_FILES` can break other threads' file descriptors): it is
-//! called with `CLONE_NEWNS` alone, by a program that has started no
-//! thread.
+//! Two calls are `unsafe`. `unshare` (rustix 1.1 marks it so because
+//! `CLONE_FILES` can break other threads' file descriptors) is called
+//! with namespace flags alone, by a program that has started no thread.
+//! The child's `pre_exec` closure runs between `fork` and `exec` and
+//! makes one system call (`prctl`), which allocates nothing.
 
 use std::process::ExitCode;
 
@@ -64,6 +83,29 @@ struct Args {
     /// EXPECTED_POOL_GUID, NEW_POOL_GUID and NEW_NAME, passed on as
     /// they are: the tool reads them strictly.
     rest: [String; 3],
+}
+
+/// How the tool ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// It exited with this status.
+    Exited(u8),
+    /// It was ended by this signal.
+    Signalled(i32),
+}
+
+/// This program's exit status where the tool ended as `ended`, and the
+/// line it prints for a signal.
+fn ending(ended: Ended) -> (u8, Option<String>) {
+    match ended {
+        Ended::Exited(code) => (code, None),
+        Ended::Signalled(signal) => (
+            u8::try_from(128 + i64::from(signal)).unwrap_or(u8::MAX),
+            Some(format!(
+                "launch\tfailed\tthe tool: ended by signal {signal}"
+            )),
+        ),
+    }
 }
 
 const USAGE: &str =
@@ -109,8 +151,14 @@ fn main() -> ExitCode {
         }
     };
     match launch::run(&args) {
-        // run returns only on an error: on success the tool replaced
-        // this program.
+        Ok(ended) => {
+            let (code, line) = ending(ended);
+            if let Some(line) = line {
+                println!("{line}");
+                eprintln!("skyzfs-reguid-launch: {}", line.replace('\t', " "));
+            }
+            ExitCode::from(code)
+        }
         Err((step, e)) => {
             println!("launch\tfailed\t{step}: {e}");
             eprintln!("skyzfs-reguid-launch: {step}: {e}");
@@ -125,20 +173,23 @@ mod launch {
     use std::fs::File;
     use std::io;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::Path;
+    use std::process::ExitStatus;
 
     use rustix::fs::{makedev, mknodat, FileType, Mode, CWD};
+    use rustix::io::Errno;
     use rustix::mount::{
         mount, mount_bind, mount_change, unmount, MountFlags, MountPropagationFlags, UnmountFlags,
     };
-    use rustix::process::{chdir, pivot_root};
+    use rustix::process::{chdir, pivot_root, set_parent_process_death_signal, Signal};
     use rustix::thread::{
-        capabilities, remove_capability_from_bounding_set, set_capabilities, set_no_new_privs,
-        CapabilitySet, UnshareFlags,
+        capabilities, capability_is_in_ambient_set, capability_is_in_bounding_set,
+        clear_ambient_capability_set, no_new_privs, remove_capability_from_bounding_set,
+        set_capabilities, set_no_new_privs, CapabilitySet, CapabilitySets, UnshareFlags,
     };
 
-    use super::Args;
+    use super::{Args, Ended};
 
     /// Where the namespace's two tmpfs lie before the pivot: a tmpfs
     /// over the host's `/tmp`, seen in this namespace only.
@@ -188,9 +239,84 @@ mod launch {
         std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode)).map_err(io_at(step))
     }
 
-    /// Makes the namespace and executes the tool in it; returns only on
-    /// an error.
-    pub fn run(a: &Args) -> Result<std::convert::Infallible, Failed> {
+    /// The capability numbered `n` (below 64), as rustix takes it,
+    /// whether or not rustix has a name for it.
+    fn cap(n: u32) -> CapabilitySet {
+        CapabilitySet::from_bits_retain(1u64 << n)
+    }
+
+    /// Drops every capability the kernel knows from the bounding set
+    /// with `drop`, by number from 0 until the kernel answers that it
+    /// knows no such capability (`EINVAL`: past `cap_last_cap`), and
+    /// returns how many it knows. Any other error, or `EINVAL` for the
+    /// first, is the launch's failure.
+    pub(crate) fn drop_bounding(
+        mut drop: impl FnMut(u32) -> Result<(), Errno>,
+    ) -> Result<u32, String> {
+        for n in 0..64 {
+            match drop(n) {
+                Ok(()) => {}
+                Err(Errno::INVAL) if n > 0 => return Ok(n),
+                Err(e) => return Err(format!("capability {n}: {e}")),
+            }
+        }
+        Ok(64)
+    }
+
+    /// What is left after the drop: each of `sets` that is not empty,
+    /// each of the `known` capabilities still in the bounding or the
+    /// ambient set (or whose place there cannot be read), and
+    /// `no_new_privs` where it is not set. Empty where the tool will run
+    /// with no capability.
+    pub(crate) fn remaining(
+        known: u32,
+        sets: CapabilitySets,
+        bounding: impl Fn(u32) -> Result<bool, Errno>,
+        ambient: impl Fn(u32) -> Result<bool, Errno>,
+        no_new_privs: bool,
+    ) -> Vec<String> {
+        let mut left = Vec::new();
+        for (name, set) in [
+            ("effective", sets.effective),
+            ("permitted", sets.permitted),
+            ("inheritable", sets.inheritable),
+        ] {
+            if !set.is_empty() {
+                left.push(format!("{name} {:#x}", set.bits()));
+            }
+        }
+        for n in 0..known {
+            for (name, read) in [
+                ("bounding", &bounding as &dyn Fn(u32) -> Result<bool, Errno>),
+                ("ambient", &ambient),
+            ] {
+                match read(n) {
+                    Ok(false) => {}
+                    Ok(true) => left.push(format!("{name} {n}")),
+                    Err(e) => left.push(format!("{name} {n} unread: {e}")),
+                }
+            }
+        }
+        if !no_new_privs {
+            left.push("no_new_privs unset".to_string());
+        }
+        left
+    }
+
+    /// How the tool ended, from its wait status.
+    pub(crate) fn ended(status: ExitStatus) -> Ended {
+        match (status.code(), status.signal()) {
+            (Some(code), _) => Ended::Exited(u8::try_from(code).unwrap_or(u8::MAX)),
+            (None, Some(signal)) => Ended::Signalled(signal),
+            // A wait without WUNTRACED reports neither only for a stop,
+            // which it does not report.
+            (None, None) => Ended::Signalled(0),
+        }
+    }
+
+    /// Makes the namespaces, starts the tool in them, and returns how it
+    /// ended.
+    pub fn run(a: &Args) -> Result<Ended, Failed> {
         let tool = open_file(&a.tool, "open TOOL")?;
         let config = open_file(&a.config, "open CONFIG")?;
         if !Path::new(BASE).is_dir() {
@@ -199,9 +325,18 @@ mod launch {
                 io::Error::other(format!("{BASE} is not a directory")),
             ));
         }
-        // SAFETY: CLONE_NEWNS alone, and this program has started no
-        // thread: no file descriptor table is unshared.
-        unsafe { rustix::thread::unshare_unsafe(UnshareFlags::NEWNS) }.map_err(at("unshare"))?;
+        // SAFETY: namespace flags alone, and this program has started no
+        // thread: no file descriptor table is unshared. NEWPID makes the
+        // namespace of this program's children, not its own.
+        unsafe {
+            rustix::thread::unshare_unsafe(
+                UnshareFlags::NEWNS
+                    | UnshareFlags::NEWPID
+                    | UnshareFlags::NEWNET
+                    | UnshareFlags::NEWIPC,
+            )
+        }
+        .map_err(at("unshare"))?;
         mount_change(
             "/",
             MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
@@ -260,33 +395,59 @@ mod launch {
         chdir("/").map_err(at("chdir /"))?;
         unmount("/.old", UnmountFlags::DETACH).map_err(at("detach the old root"))?;
         std::fs::remove_dir("/.old").map_err(io_at("remove the old root's place"))?;
-        for cap in [CapabilitySet::MKNOD, CapabilitySet::SYS_ADMIN] {
-            remove_capability_from_bounding_set(cap).map_err(at("drop from the bounding set"))?;
-        }
-        let mut sets = capabilities(None).map_err(at("read the capabilities"))?;
-        let drop = CapabilitySet::MKNOD | CapabilitySet::SYS_ADMIN;
-        sets.effective.remove(drop);
-        sets.permitted.remove(drop);
-        sets.inheritable.remove(drop);
-        set_capabilities(None, sets).map_err(at("drop the capabilities"))?;
+        // The bounding set first: dropping from it needs CAP_SETPCAP,
+        // which the next steps take away.
+        let known = drop_bounding(|n| remove_capability_from_bounding_set(cap(n)))
+            .map_err(|e| ("drop from the bounding set", io::Error::other(e)))?;
+        clear_ambient_capability_set().map_err(at("clear the ambient set"))?;
+        let none = CapabilitySets {
+            effective: CapabilitySet::empty(),
+            permitted: CapabilitySet::empty(),
+            inheritable: CapabilitySet::empty(),
+        };
+        set_capabilities(None, none).map_err(at("drop the capabilities"))?;
         set_no_new_privs(true).map_err(at("no_new_privs"))?;
+        let sets = capabilities(None).map_err(at("read the capabilities"))?;
+        let nnp = no_new_privs().map_err(at("read no_new_privs"))?;
+        let left = remaining(
+            known,
+            sets,
+            |n| capability_is_in_bounding_set(cap(n)),
+            |n| capability_is_in_ambient_set(cap(n)),
+            nnp,
+        );
+        if !left.is_empty() {
+            return Err((
+                "check the capabilities",
+                io::Error::other(format!("left: {}", left.join(", "))),
+            ));
+        }
         let dev = format!("{}:{}", a.major, a.minor);
-        let e = std::process::Command::new("/reguid")
-            .arg0("/reguid")
+        let mut tool = std::process::Command::new("/reguid");
+        tool.arg0("/reguid")
             .args(["run", "/config", dev.as_str()])
             .args(&a.rest)
             .env_clear()
-            .current_dir("/")
-            .exec();
-        Err(("exec the tool", e))
+            .current_dir("/");
+        // SAFETY: the closure runs in the child between fork and exec;
+        // it makes one system call (prctl) and allocates nothing, which
+        // is async-signal-safe.
+        unsafe {
+            tool.pre_exec(|| {
+                set_parent_process_death_signal(Some(Signal::KILL)).map_err(io::Error::from)
+            });
+        }
+        let mut child = tool.spawn().map_err(io_at("start the tool"))?;
+        let status = child.wait().map_err(io_at("wait for the tool"))?;
+        Ok(ended(status))
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod launch {
-    use super::Args;
+    use super::{Args, Ended};
 
-    pub fn run(_: &Args) -> Result<std::convert::Infallible, (&'static str, std::io::Error)> {
+    pub fn run(_: &Args) -> Result<Ended, (&'static str, std::io::Error)> {
         Err((
             "platform",
             std::io::Error::other("the private mount namespace is Linux's"),
@@ -338,5 +499,111 @@ mod tests {
         assert!(parse(&argv(&["/t", "1:2", "c", "1", "2", "n"])).is_err());
         assert!(parse(&argv(&["/t", "1:2", "/c", "1", "2"])).is_err());
         assert!(parse(&argv(&["/t", "1:2", "/c", "1", "2", "n", "x"])).is_err());
+    }
+
+    #[test]
+    fn the_program_ends_as_the_tool_ended() {
+        assert_eq!(ending(Ended::Exited(0)), (0, None));
+        assert_eq!(ending(Ended::Exited(1)), (1, None));
+        assert_eq!(ending(Ended::Exited(2)), (2, None));
+        let (code, line) = ending(Ended::Signalled(9));
+        assert_eq!(code, 137);
+        assert_eq!(
+            line.as_deref(),
+            Some("launch\tfailed\tthe tool: ended by signal 9")
+        );
+        assert_eq!(ending(Ended::Signalled(64)).0, 192);
+        assert_eq!(ending(Ended::Signalled(200)).0, u8::MAX);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod launch_tests {
+    use std::cell::RefCell;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use rustix::io::Errno;
+    use rustix::thread::{CapabilitySet, CapabilitySets};
+
+    use super::launch::{drop_bounding, ended, remaining};
+    use super::Ended;
+
+    #[test]
+    fn every_capability_the_kernel_knows_leaves_the_bounding_set() {
+        // A kernel that knows 41 (0 to 40, CAP_CHECKPOINT_RESTORE last):
+        // each is dropped, 41 is refused, and the count is 41.
+        let asked = RefCell::new(Vec::new());
+        let known = drop_bounding(|n| {
+            asked.borrow_mut().push(n);
+            if n <= 40 {
+                Ok(())
+            } else {
+                Err(Errno::INVAL)
+            }
+        });
+        assert_eq!(known, Ok(41));
+        assert_eq!(*asked.borrow(), (0..=41).collect::<Vec<u32>>());
+        // One the kernel added after rustix was built (41, 42) is
+        // dropped as well: the numbers, not rustix's names, are asked.
+        assert_eq!(
+            drop_bounding(|n| if n <= 42 { Ok(()) } else { Err(Errno::INVAL) }),
+            Ok(43)
+        );
+        // A drop that is refused for another reason fails the launch.
+        let e =
+            drop_bounding(|n| if n == 21 { Err(Errno::PERM) } else { Ok(()) }).expect_err("EPERM");
+        assert!(e.starts_with("capability 21:"), "{e}");
+        // EINVAL for the first means nothing was dropped.
+        assert!(drop_bounding(|_| Err(Errno::INVAL)).is_err());
+        assert_eq!(drop_bounding(|_| Ok(())), Ok(64));
+    }
+
+    #[test]
+    fn the_tool_is_started_only_with_no_capability_left() {
+        let none = CapabilitySets {
+            effective: CapabilitySet::empty(),
+            permitted: CapabilitySet::empty(),
+            inheritable: CapabilitySet::empty(),
+        };
+        let no = |_: u32| Ok(false);
+        assert!(remaining(41, none, no, no, true).is_empty());
+        let mut one = none;
+        one.permitted = CapabilitySet::SYS_ADMIN;
+        assert_eq!(remaining(41, one, no, no, true), ["permitted 0x200000"]);
+        let mut eff = none;
+        eff.effective = CapabilitySet::MKNOD;
+        eff.inheritable = CapabilitySet::KILL;
+        assert_eq!(
+            remaining(41, eff, no, no, true),
+            ["effective 0x8000000", "inheritable 0x20"]
+        );
+        assert_eq!(
+            remaining(41, none, |n| Ok(n == 40), no, true),
+            ["bounding 40"]
+        );
+        assert_eq!(remaining(41, none, no, |n| Ok(n == 0), true), ["ambient 0"]);
+        assert_eq!(
+            remaining(
+                41,
+                none,
+                |n| if n == 3 { Err(Errno::INVAL) } else { Ok(false) },
+                no,
+                true
+            ),
+            ["bounding 3 unread: Invalid argument (os error 22)"]
+        );
+        assert_eq!(remaining(41, none, no, no, false), ["no_new_privs unset"]);
+        // Only the capabilities the kernel knows are asked.
+        assert!(remaining(41, none, |n| Ok(n >= 41), no, true).is_empty());
+    }
+
+    #[test]
+    fn a_wait_status_is_read_as_the_tool_ended() {
+        assert_eq!(ended(ExitStatus::from_raw(0)), Ended::Exited(0));
+        assert_eq!(ended(ExitStatus::from_raw(1 << 8)), Ended::Exited(1));
+        assert_eq!(ended(ExitStatus::from_raw(2 << 8)), Ended::Exited(2));
+        assert_eq!(ended(ExitStatus::from_raw(9)), Ended::Signalled(9));
+        assert_eq!(ended(ExitStatus::from_raw(11 | 0x80)), Ended::Signalled(11));
     }
 }
