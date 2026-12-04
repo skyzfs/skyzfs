@@ -137,8 +137,23 @@ trial() {
 	fi
 	made=$?
 	if [ "$made" != 0 ]; then
-		echo "$case create failed"
+		echo "$case create failed (status $made)"
 		cat "$dir/create.txt"
+		# What the devices were, and the create again under strace, so
+		# that a failure on a runner says where it stopped.
+		local d
+		for d in "${dev[@]}"; do
+			if [ -b "$d" ]; then
+				echo "$case device $d $(blockdev --getsz --getss --getpbsz --getiomin "$d" 2>&1 | tr '\n' ' ')"
+			fi
+		done
+		if [ "$case" != M ]; then
+			strace -f -o "$dir/create.strace" "$tool-trials" create origp "${devs[@]}" \
+				>"$dir/create2.txt" 2>&1
+			echo "$case create under strace: status $?"
+			cat "$dir/create2.txt"
+			tail -n 60 "$dir/create.strace"
+		fi
 		return 1
 	fi
 	local pg lg
