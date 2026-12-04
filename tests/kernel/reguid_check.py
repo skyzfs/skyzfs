@@ -582,8 +582,12 @@ def not_whole(text):
     read, or '': a "dropped" notice, a record without an eid, an eid
     read twice (the second look at #224, P2). Gaps in the eids are
     judged over two captures (window): an eid can be taken before a
-    larger one and queued after it (Codex and Astra on #228)."""
+    larger one and queued after it (Codex and Astra on #228). A last line
+    with no newline, which events() does not read, is a capture cut in a
+    record (Codex on eb8da86)."""
     why = dropped(text)[:1]
+    if text and not text.endswith('\n'):
+        why.append('an unfinished last line')
     eids = [e.get('eid') for e in events(text)]
     if None in eids:
         why.append('a record without an eid')

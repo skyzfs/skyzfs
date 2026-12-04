@@ -1158,7 +1158,33 @@ class TestJudge(unittest.TestCase):
                 self.assertIn('ereport.fs.zfs.io (1 new', lines['orig_vdev_events_tool'][1], how)
         self.assertEqual([e.get('eid') for e in rc.events('TIME CLASS\n' + event(1, cs) + cut)], [1, None])
         # A whole capture is read to its end.
-        self.assertEqual([e.get('eid') for e in rc.events(event(1, cs) + event(0x121, io))], [1, 0x121])
+        self.assertEqual([e.get('eid') for e in rc.events(event(1, cs) + event(0x121, io).rstrip('\n') + '\n')],
+                         [1, 0x121])
+
+    def test_a_capture_that_ended_0_with_an_unfinished_line_is_not_whole(self):
+        # Codex on eb8da86: the unfinished line is not read, and nothing
+        # said it had been left out, so a capture that ended 0 read as
+        # whole: none of the original's vdev events cannot rest on it. A
+        # whole new I/O event in it is still FAILED.
+        io = 'ereport.fs.zfs.io'
+        cs = 'sysevent.fs.zfs.config_sync'
+        self.assertEqual(rc.not_whole('TIME CLASS\n' + event(1, cs) + 'Dec  4 2026 02:00:02.000000000 '),
+                         'an unfinished last line')
+        self.assertEqual(rc.not_whole('TIME CLASS\n' + event(1, cs)), '')
+        for how, cls, extra, want in (('an io begun', io, '', 'ERROR'), ('a config_sync begun', cs, '', 'ERROR'),
+                                      ('beside a whole new io', io, event(3, io), 'FAILED')):
+            f = Facts()
+            try:
+                f.write('events-0.txt', 'TIME CLASS\n' + event(1, cs) + event(2, cs))
+                f.write('events-1.txt', 'TIME CLASS\n' + event(1, cs) + event(2, cs) + extra
+                        + event(4, cls).splitlines(True)[0].rstrip('\n'))
+                f.write('events-1.txt.rc', '0\n')
+                _, lines, code = f.judge()
+            finally:
+                f.close()
+            self.assertEqual((lines['orig_vdev_events_tool'][0], code), (want, 2 if want == 'ERROR' else 1), how)
+            if want == 'ERROR':
+                self.assertIn('an unfinished last line', lines['orig_vdev_events_tool'][1], how)
 
     def test_the_anchored_window_keeps_its_new_records(self):
         # D8, the review's fourth look: where the anchor is there, a record
