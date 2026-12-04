@@ -39,8 +39,10 @@ use skyzfs_local::inplace::{
 use skyzfs_local::io::Dir;
 use skyzfs_local::sim::{LoseAll, SimDisk};
 use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
+use skyzfs_upload::publish::{Found, Snapshot};
 use skyzfs_upload::{
-    row, Doing, Driver, EngineRemote, Local, Named, Released, Uploadable, ROW_KEY,
+    row, Doing, Driver, EngineRemote, Landed, Local, Named, Observed, Released, RemoteError,
+    Retired, Token, Uploadable, ROW_KEY,
 };
 
 pub const KIB: u64 = 1 << 10;
@@ -99,6 +101,17 @@ pub struct Fixture {
     /// A `cache` volume's base ([`Fixture::cache`]); `None` for a
     /// `complete` volume.
     pub base: Option<CommitHash>,
+    /// A clone's source ([`Fixture::clone`]): its volume, and the commit
+    /// the clone was made from.
+    pub source: Option<(VolumeId, CommitHash)>,
+}
+
+/// What [`Fixture::on`] makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Complete,
+    Cache,
+    Clone,
 }
 
 impl Fixture {
@@ -106,7 +119,7 @@ impl Fixture {
     /// file's holes are, and its volume in object storage with no commit
     /// but the empty one.
     pub async fn new(seed: u64) -> Self {
-        Self::on(seed, false, false).await
+        Self::on(seed, false, Kind::Complete).await
     }
 
     /// A `cache` volume (M3.1c) made from a commit in object storage
@@ -115,17 +128,27 @@ impl Fixture {
     /// it is present; its absent blocks are fetched from a base in
     /// memory with that content.
     pub async fn cache(seed: u64) -> Self {
-        Self::on(seed, false, true).await
+        Self::on(seed, false, Kind::Cache).await
+    }
+
+    /// A `cache` volume made as `skyzfsd clone` makes one (M3.2): a
+    /// source volume whose head writes every block, block `b` full of
+    /// [`old_byte`]`(b)`, and the volume in object storage a clone of
+    /// that head ([`Engine::clone_volume`]), whose first and only commit
+    /// (of no group, with no row) is the cache volume's base. The source
+    /// is [`Fixture::source`]; nothing of the clone is present.
+    pub async fn clone(seed: u64) -> Self {
+        Self::on(seed, false, Kind::Clone).await
     }
 
     /// [`Fixture::new`], on a disk that says where a file's holes are: the
     /// image, made sparse, is all holes when its first state begins
     /// (M2.4e).
     pub async fn sparse(seed: u64) -> Self {
-        Self::on(seed, true, false).await
+        Self::on(seed, true, Kind::Complete).await
     }
 
-    async fn on(seed: u64, holes: bool, cache: bool) -> Self {
+    async fn on(seed: u64, holes: bool, kind: Kind) -> Self {
         let disk = SimDisk::new(seed);
         disk.set_seek_data(holes);
         disk.set_write_unit(BLOCK);
@@ -153,10 +176,22 @@ impl Fixture {
             store,
             vol,
             base: None,
+            source: None,
         };
-        if cache {
+        if kind != Kind::Complete {
             fx.move_head_everywhere().await;
-            let base = fx.uploaded().await.head;
+            let mut base = fx.uploaded().await.head;
+            if kind == Kind::Clone {
+                let clone = VolumeId(ulid::Ulid::from((seed as u128 + 1) | (1 << 64)));
+                let refs = Arc::new(ObjectRefStore::new(fx.store.clone()));
+                let engine =
+                    Engine::clone_volume(fx.store.clone(), refs, clone, SIZE, vol, base, cfg())
+                        .await
+                        .expect("the clone in object storage");
+                base = engine.head_commit_hash();
+                fx.source = Some((vol, fx.uploaded().await.head));
+                fx.vol = clone;
+            }
             create_cache(&fx.disk, &config, base).expect("the cache volume");
             fx.now = (0..BLOCKS)
                 .flat_map(|block| vec![old_byte(block); BLOCK as usize])
@@ -312,28 +347,43 @@ impl Fixture {
         }
     }
 
+    /// The row's bytes as object storage holds them, if there is one.
+    pub async fn row_bytes(&self) -> Option<Vec<u8>> {
+        let refs = ObjectRefStore::new(self.store.inner().clone());
+        refs.meta_get(self.vol, ROW_KEY)
+            .await
+            .expect("the row")
+            .map(|bytes| bytes.to_vec())
+    }
+
     /// The volume in object storage, read through an engine opened now
     /// on the store under the faults.
     pub async fn uploaded(&self) -> Uploaded {
+        self.uploaded_of(self.vol).await
+    }
+
+    /// [`Fixture::uploaded`] of volume `vol` (a clone's source).
+    pub async fn uploaded_of(&self, vol: VolumeId) -> Uploaded {
         let inner = self.store.inner().clone();
         let refs = ObjectRefStore::new(inner.clone());
         let row = refs
-            .meta_get(self.vol, ROW_KEY)
+            .meta_get(vol, ROW_KEY)
             .await
             .expect("the row")
             .map(|bytes| row::decode(&bytes).expect("a row this uploader reads"));
-        let engine = Engine::open(inner.clone(), refs, self.vol, cfg())
+        let engine = Engine::open(inner.clone(), refs, vol, cfg())
             .await
             .expect("the engine at head");
         let content = engine.read(0, SIZE).await.expect("the volume");
         let fsck = {
             let refs = ObjectRefStore::new(inner.clone());
-            fsck(&inner, &refs, self.vol).await.expect("fsck").ok()
+            fsck(&inner, &refs, vol).await.expect("fsck").ok()
         };
         Uploaded {
             content,
             group: engine.head_group(),
             head: engine.head_commit_hash(),
+            parent: engine.head_parent(),
             row,
             fsck,
         }
@@ -386,6 +436,15 @@ impl Fixture {
             group,
         };
         let value = row::encode(&cut, &head);
+        self.put_row(value.clone()).await;
+        value
+    }
+
+    /// As [`Fixture::put_row_on_head`], for `cut` with `token`: the row
+    /// of a `cache` volume's swap (version 3). The bytes put.
+    pub async fn put_row_on_head_with(&self, cut: CommittedCut, token: Option<Token>) -> Vec<u8> {
+        let head = self.uploaded().await.head;
+        let value = row::encode_with(&cut, &head, token.as_ref());
         self.put_row(value.clone()).await;
         value
     }
@@ -508,14 +567,94 @@ fn write_op(block: u64, byte: u8) -> Op {
     }
 }
 
+/// A remote whose commits land as `inner`'s do, and whose replies name
+/// `parent` as the parent each went onto, whatever it was: the reply of
+/// a commit made onto a head that another instance had moved (S2 of
+/// #207's review), which the engine's own swap cannot be brought to
+/// make in a test.
+pub struct Reparented<R> {
+    pub inner: R,
+    pub parent: Option<CommitHash>,
+}
+
+impl<R: skyzfs_upload::Remote> skyzfs_upload::Remote for Reparented<R> {
+    async fn observe(&mut self) -> Result<Observed, RemoteError> {
+        self.inner.observe().await
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), RemoteError> {
+        self.inner.write(offset, data)
+    }
+
+    fn write_zeroes(&mut self, offset: u64, len: u64) -> Result<(), RemoteError> {
+        self.inner.write_zeroes(offset, len)
+    }
+
+    async fn put_sealed(&mut self) -> Result<(), RemoteError> {
+        self.inner.put_sealed().await
+    }
+
+    async fn commit(
+        &mut self,
+        cut: CommittedCut,
+        expected: Option<Vec<u8>>,
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
+        let landed = self.inner.commit(cut, expected, token).await?;
+        Ok(Landed {
+            parent: self.parent,
+            ..landed
+        })
+    }
+
+    async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {
+        self.inner.snapshot(name).await
+    }
+
+    async fn publish(
+        &mut self,
+        commit: CommitHash,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<(), RemoteError> {
+        self.inner.publish(commit, snapshot).await
+    }
+
+    async fn retire(&mut self, name: &str, commit: CommitHash) -> Result<Retired, RemoteError> {
+        self.inner.retire(name, commit).await
+    }
+
+    fn discard(&mut self) {
+        self.inner.discard();
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
 /// The store as the daemon's queue's thread answers the driver (M2.4c):
 /// between its answers it serves the pool, so the bound can take a cut
 /// between the check that found it committed and its release. The
 /// writes in `at_release` are made just before the next release is
 /// answered; the test tells the fixture of them ([`Fixture::wrote`]).
+/// `eviction_at_release` records, at each release, whether the store
+/// let a `cache` volume's eviction go on as the release came (L2 of the
+/// next look at #207).
 pub struct Racing {
     pub store: InPlace<SimDisk>,
     pub at_release: Vec<(u64, u8)>,
+    pub eviction_at_release: Vec<Option<bool>>,
+}
+
+impl Racing {
+    /// `store` with no writes at its releases.
+    pub fn new(store: InPlace<SimDisk>) -> Self {
+        Self {
+            store,
+            at_release: Vec::new(),
+            eviction_at_release: Vec::new(),
+        }
+    }
 }
 
 impl Local for Racing {
@@ -532,6 +671,8 @@ impl Local for Racing {
     }
 
     async fn release(&mut self, number: u64) -> Released {
+        self.eviction_at_release
+            .push(self.store.cache_eviction_allowed());
         for (i, (block, byte)) in std::mem::take(&mut self.at_release).into_iter().enumerate() {
             run(
                 &mut self.store,
@@ -624,6 +765,8 @@ pub struct Uploaded {
     pub group: Option<u64>,
     /// Head's commit.
     pub head: CommitHash,
+    /// Its parent.
+    pub parent: Option<CommitHash>,
     /// The row as read.
     pub row: Option<Named>,
     pub fsck: bool,

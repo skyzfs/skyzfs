@@ -2099,10 +2099,13 @@ fn the_start_test_notices_each_defect_of_the_start() {
 }
 
 /// The cut the base-change tests record as pending.
-const PENDING: CommittedCut = CommittedCut {
-    state: [0x5a; 16],
-    number: 4,
-    group: 40,
+const PENDING: PendingCut = PendingCut {
+    cut: CommittedCut {
+        state: [0x5a; 16],
+        number: 4,
+        group: 40,
+    },
+    token: Some(*b"the pending tokn"),
 };
 /// The commit those tests advance the base to.
 const NEXT: [u8; 32] = [0xc1; 32];
@@ -2244,4 +2247,159 @@ fn a_change_of_the_base_is_refused_or_fails_the_volume() {
     assert!(store.is_failed());
     assert!(store.cache_base_changed(true).is_none(), "taken");
     assert!(store.change_cache_base(BaseChange::Advance(NEXT)).is_err());
+}
+
+/// The four label areas of a 2 MiB volume, each with the content
+/// `skyzfsd clone` would give it: a byte of its own, not the base's.
+fn given_labels() -> Vec<(u64, Vec<u8>)> {
+    let labels = skyzfs_uberblock::Labels::for_size(2 << 20);
+    (0..skyzfs_uberblock::LABELS)
+        .filter_map(|label| labels.label_offset(label))
+        .enumerate()
+        .map(|(i, at)| {
+            let len = skyzfs_uberblock::LABEL_SIZE as usize;
+            (at, vec![0x51 + i as u8; len])
+        })
+        .collect()
+}
+
+/// A `cache` volume made with blocks given (`skyzfsd clone` gives the
+/// four labels before the first serve, M3 notes N2 row 2): they are
+/// present and firm when it is made, the first start reads its rings
+/// from them, a read of one fetches nothing and returns what was given,
+/// and every other block is absent and fetched from the base.
+#[test]
+fn a_cache_volume_made_with_its_labels_reads_its_rings_at_the_first_start() {
+    let disk = SimDisk::new(71);
+    disk.set_write_unit(4096);
+    disk.set_page_size(4096);
+    disk.set_block_size(Some(4096));
+    let config = VolumeConfig {
+        volume: *b"a cloned volume.",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    let given = given_labels();
+    let ranges: Vec<(u64, &[u8])> = given.iter().map(|(at, d)| (*at, d.as_slice())).collect();
+    create_cache_given(&disk, &config, COMMIT, &ranges, &[]).expect("a cache volume");
+    // Made and synced: what a power cut leaves is what was given.
+    disk.power_cut(LoseAll);
+    let (mut store, control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+    assert!(
+        store.rings_unread().is_empty(),
+        "{:?}",
+        store.rings_unread()
+    );
+    let mut expected: Vec<u64> = given
+        .iter()
+        .flat_map(|(at, data)| at / BLOCK..(at + data.len() as u64) / BLOCK)
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(present_blocks(&store), expected);
+    for (i, (at, data)) in given.iter().enumerate() {
+        let done = run(
+            &mut store,
+            10 + i as u64,
+            Op::Read {
+                offset: *at,
+                buf: Buf::zeroed(data.len() / BLOCK_USIZE),
+            },
+        );
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert!(done.buf.expect("a buffer").to_vec() == *data, "label {i}");
+    }
+    assert!(control.asked().is_empty(), "{:?}", control.asked());
+    let after = given[1].0 / BLOCK + skyzfs_uberblock::LABEL_SIZE / BLOCK;
+    assert_eq!(content(&mut store, after).expect("reads"), base_of(after));
+    assert_eq!(control.asked(), [(after, 1)]);
+}
+
+/// A given range that is not whole blocks, or not within the volume, is
+/// refused with nothing made.
+#[test]
+fn a_cache_volume_is_not_made_with_a_range_out_of_shape() {
+    let config = VolumeConfig {
+        volume: *b"a cloned volume.",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    let block = vec![0x5a; BLOCK_USIZE];
+    for (at, len) in [
+        (1, BLOCK_USIZE),
+        (0, 100),
+        ((2 << 20) - BLOCK, 2 * BLOCK_USIZE),
+    ] {
+        let disk = SimDisk::new(72);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let data = vec![0x5a; len];
+        let refused = create_cache_given(&disk, &config, COMMIT, &[(0, &block), (at, &data)], &[]);
+        assert!(
+            matches!(refused, Err(OpenError::InvalidConfig)),
+            "{at} {len}: {:?}",
+            refused.map(|_| ())
+        );
+        assert!(disk.list().expect("list").is_empty(), "{at} {len}");
+    }
+}
+
+/// A file the caller names as kept beside the volume (`skyzfsd clone`'s
+/// record, written first) does not make the creation refuse the
+/// directory, and is left as it was; the same file not named, or any
+/// other, is refused with nothing made.
+#[test]
+fn a_cache_volume_is_made_beside_the_files_the_caller_keeps() {
+    let config = VolumeConfig {
+        volume: *b"a cloned volume.",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    let disk_with = |names: &[&str]| {
+        let disk = SimDisk::new(73);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        for name in names {
+            let mut file = disk.create(name).expect("a file");
+            file.extend(4096).expect("extended");
+            file.write_at(0, &[0x6b; 4096]).expect("written");
+            file.sync().expect("synced");
+        }
+        disk.sync().expect("synced");
+        disk
+    };
+    let block = vec![0x5a; BLOCK_USIZE];
+    let given: &[(u64, &[u8])] = &[(0, &block)];
+
+    let disk = disk_with(&["clone", "clone.new"]);
+    create_cache_given(&disk, &config, COMMIT, given, &["clone", "clone.new"])
+        .expect("made beside the caller's files");
+    for name in ["clone", "clone.new"] {
+        let file = disk.open(name).expect("kept");
+        let mut back = vec![0; 4096];
+        file.read_at(0, &mut back).expect("read");
+        assert!(back.iter().all(|b| *b == 0x6b), "{name} left as it was");
+    }
+    assert!(crate::volume::Volume::read(&disk).is_ok());
+
+    for (names, beside) in [
+        (&["clone"][..], &[][..]),
+        (&["clone", "other"][..], &["clone"][..]),
+    ] {
+        let disk = disk_with(names);
+        let refused = create_cache_given(&disk, &config, COMMIT, given, beside);
+        assert!(
+            matches!(refused, Err(OpenError::NotEmpty)),
+            "{names:?} beside {beside:?}: {:?}",
+            refused.map(|_| ())
+        );
+        let mut left = disk.list().expect("list");
+        left.sort_unstable();
+        assert_eq!(left, names, "nothing made");
+    }
 }

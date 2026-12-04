@@ -2901,7 +2901,7 @@ fn at_most_eight_publishes_are_under_way() {
         agent.begin().expect("begun");
         world.borrow_mut().advance(Duration::from_secs(1));
     }
-    assert!(matches!(agent.begin(), Err(Error::Full)));
+    assert!(matches!(agent.begin(), Err(Error::Full(None))));
     assert_eq!(agent.record().under_way.len(), UNDER_WAY_MAX);
     agent.settle(LIMIT).expect("settled");
     let published = agent
@@ -5575,7 +5575,7 @@ fn a_begin_is_refused_when_the_give_ups_leave_no_room() {
     keep.0.borrow_mut().record = Some(record.encode().expect("encoded"));
     let mut a = agent(&world, &keep);
     assert_eq!(a.record().under_way.len(), 1);
-    assert!(matches!(a.begin(), Err(Error::Full)));
+    assert!(matches!(a.begin(), Err(Error::Full(None))));
 }
 
 /// A stop on a refusal names the code and, where the daemon gave one,

@@ -1275,6 +1275,7 @@ mod uploader {
                     "r" => Ok(Retired::Retired),
                     "g" => Ok(Retired::Gone),
                     "o" => Ok(Retired::Other([5; 32])),
+                    "p" => Ok(Retired::Pinned(vec!["clone:a".into(), "clone:b".into()])),
                     "s" => Err(RetireRefused::Stopped),
                     "a" => Err(RetireRefused::Asked),
                     // The uploader words the text whole (`RemoteError`'s
@@ -1320,7 +1321,7 @@ mod uploader {
                 commit: [0xc0; 32],
             })
         };
-        let words: Vec<_> = ["r", "g", "o", "s", "a", "e"]
+        let words: Vec<_> = ["r", "g", "o", "p", "s", "a", "e"]
             .into_iter()
             .map(|name| handler(&retire(name), Vec::new()).line())
             .collect();
@@ -1334,6 +1335,8 @@ mod uploader {
                 "retired",
                 "gone",
                 other.as_str(),
+                "refused pinned snap/T names the request's commit and is pinned for it by \
+                 clone:a, clone:b; it is left as it is",
                 "refused stopped the uploader steps no more; nothing was retired",
                 "refused asked a publish of the name pends on this daemon",
                 "refused store object storage: down; the retire may have landed: ask again",
@@ -1365,7 +1368,7 @@ mod uploader {
             ]
             .into_iter()
             .chain(
-                ["r", "g", "o", "s", "a", "e"]
+                ["r", "g", "o", "p", "s", "a", "e"]
                     .map(|name| format!("retire {name} {}", hex(&[0xc0; 32])))
             )
             .collect::<Vec<_>>()

@@ -58,6 +58,8 @@ pub use local::{CutsNow, Local, Released, Store, Uploadable};
 pub use look::{Seen, Unread};
 pub use publish::{Answer, Known, Progress, PublishFigures, Publishing, Refusal, Request};
 pub use queued::{Desk, Queued};
-pub use remote::{EngineRemote, Observed, Remote, RemoteError, Retired, RETIRE_TRIES};
-pub use row::{Named, Row, RowError, ROW_KEY, ROW_VERSION};
-pub use uploader::{Control, PublishesShown, RetireRefused, Shown, State, Uploader};
+pub use remote::{EngineRemote, Landed, Observed, Remote, RemoteError, Retired, RETIRE_TRIES};
+pub use row::{Named, Row, RowError, Token, ROW_KEY, ROW_VERSION, ROW_VERSION_TOKEN};
+pub use uploader::{
+    no_descent_why, stopped_why, Control, PublishesShown, RetireRefused, Shown, State, Uploader,
+};

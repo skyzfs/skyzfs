@@ -88,16 +88,38 @@
 //! change the map cannot record has failed the volume, and stops the
 //! driver ([`Step::BaseNotSynced`]). Whether eviction may go on is told
 //! to the store at each check ([`Local::allow_eviction`]).
+//!
+//! **Whose swap it was** (S1 and S2 of #207's review, the lead's
+//! ruling). A copy of the volume's directory started elsewhere holds the
+//! same cuts, so it records the same cut as pending and can swap its own
+//! commit in. Two things tell this instance's swap from that one:
+//!
+//! - **A token.** Each upload of a `cache` volume draws 16 random bytes
+//!   once, records them with the pending cut, and writes them into the
+//!   row of its swap (row version 3). A row names this instance's swap
+//!   only where its token is the pending cut's: at the check
+//!   ([`crate::check::descent`]) and on the retry after a failed commit.
+//! - **The parent.** A commit's reply says the parent it went onto
+//!   ([`crate::remote::Landed`]). The base advances to the commit only
+//!   where that parent is the base; otherwise the cut is let go with the
+//!   base kept and eviction stopped, as for a cut found named on a head
+//!   that does not descend.
+//!
+//! What is left: a copy that draws the same 16 bytes, which a working
+//! random source does not do, but a virtual machine cloned with its
+//! memory, before its random source is reseeded, can. A `complete`
+//! volume keeps M2's match on the cut's identity, with no token, and
+//! this weakness stays open for it.
 
 use skynbd_types::CommitHash;
 use skyzfs_blk::{Buf, BLOCK_SIZE, BLOCK_USIZE};
-use skyzfs_local::inplace::{BaseChange, CommittedCut};
+use skyzfs_local::inplace::{BaseChange, PendingCut};
 
 use crate::check::{descent, judge, Descent, Mismatch, Rule, Verdict};
 use crate::local::{CacheBase, Local, Released, Uploadable};
 use crate::publish::{Known, Publishing, Refusal, Snapshot, Stage as PublishStage};
 use crate::remote::{Observed, Remote, RemoteError};
-use crate::row::{Named, Row};
+use crate::row::{Named, Row, Token};
 
 /// The blocks a slice reads, one turn of the queue's thread each: 256 KiB.
 /// Provisional, for M2.4c and M2.T4 to measure: the larger, the fewer
@@ -185,9 +207,16 @@ pub enum Step {
         head: CommitHash,
         /// The base, as the present map records it.
         base: CommitHash,
-        /// The cut the map records as pending onto `base`, if any (D1 of
-        /// #207's review: the reason names what disagrees).
-        pending: Option<CommittedCut>,
+        /// The cut the map records as pending onto `base`, if any, with
+        /// its token (D1 of #207's review: the reason names what
+        /// disagrees).
+        pending: Option<PendingCut>,
+        /// Head's row, where it names the pending cut with head as its
+        /// commit (S-2 of #212's review): its token beside the pending
+        /// record's says whether head is another instance's swap of that
+        /// cut. `None` where there is no pending cut or the row names
+        /// another cut or commit.
+        on_head: Option<Named>,
     },
     /// A `cache` volume's present map could not record a change of its
     /// base (M3.1c), and the driver stops for good ([`Doing::Stopped`]).
@@ -366,6 +395,10 @@ struct Upload {
     blocks: u64,
     /// The blocks written as zeros so far, with nothing read.
     zeroes: u64,
+    /// A `cache` volume's token for its pending record and row, drawn
+    /// at the first commit and kept for every retry of it; `None` until
+    /// then, and always for a `complete` volume.
+    token: Option<Token>,
 }
 
 /// Where the driver stands.
@@ -522,7 +555,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         let result = self.remote.retire(name, commit).await;
         match &result {
             Ok(retired) => {
-                self.publishing.count_retire(*retired);
+                self.publishing.count_retire(retired);
                 if matches!(
                     retired,
                     crate::remote::Retired::Retired | crate::remote::Retired::Gone
@@ -674,6 +707,10 @@ impl<L: Local, R: Remote> Driver<L, R> {
                         head: seen.head,
                         base: cache.base,
                         pending: cache.pending,
+                        on_head: cache.pending.and_then(|pending| {
+                            row.naming(&pending.cut)
+                                .filter(|named| named.commit == Some(seen.head))
+                        }),
                     };
                     return (Self::after(&step), Ok(step));
                 }
@@ -710,6 +747,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
                     copied: false,
                     blocks: 0,
                     zeroes: 0,
+                    token: None,
                 };
                 let began = Step::Began {
                     number: cut.number,
@@ -872,7 +910,12 @@ impl<L: Local, R: Remote> Driver<L, R> {
                 Ok(seen) => seen,
                 Err(e) => return (Stage::Commit { upload, failed }, Err(e)),
             };
-            if let Some(named) = Row::of(seen.row.as_deref()).naming(&upload.cut.row()) {
+            // A `cache` volume's row is this upload's only with its
+            // token: another instance's swap of the same cut is not.
+            let named = Row::of(seen.row.as_deref())
+                .naming(&upload.cut.row())
+                .filter(|named| named.token == upload.token);
+            if let Some(named) = named {
                 self.remote.reset();
                 let commit = head_of(&named, &seen);
                 // Head is the cut's commit, made onto the base: a
@@ -897,10 +940,28 @@ impl<L: Local, R: Remote> Driver<L, R> {
                 Ok(self.lost(&upload, "the store no longer held it at its commit".into())),
             );
         }
+        let mut upload = upload;
         if upload.cut.cache.is_some() {
+            let token = match upload.token {
+                Some(token) => token,
+                None => match draw_token() {
+                    Ok(token) => token,
+                    // Nothing recorded and nothing swapped: stopped as
+                    // a change of the base that could not be made.
+                    Err(e) => {
+                        self.remote.discard();
+                        let step = self.base_not_synced(number, e);
+                        return (Self::after(&step), Ok(step));
+                    }
+                },
+            };
+            upload.token = Some(token);
             // Recorded, and durable, before the swap: a death after it
-            // finds head to be this cut's commit.
-            let pending = BaseChange::Pending(upload.cut.row());
+            // finds head to be this cut's commit, by its token.
+            let pending = BaseChange::Pending(PendingCut {
+                cut: upload.cut.row(),
+                token: Some(token),
+            });
             if let Err(e) = self.local.change_base(pending).await {
                 self.remote.discard();
                 let step = self.base_not_synced(number, e);
@@ -909,12 +970,18 @@ impl<L: Local, R: Remote> Driver<L, R> {
         }
         match self
             .remote
-            .commit(upload.cut.row(), upload.expected.clone())
+            .commit(upload.cut.row(), upload.expected.clone(), upload.token)
             .await
         {
-            Ok(commit) => {
-                // Made onto head as the check found it, the base.
-                let step = self.uploaded(&upload, Some(commit), true).await;
+            Ok(landed) => {
+                // Made onto the parent the reply names: a `cache`
+                // volume's base advances only where that is the base
+                // (S2 of #207's review). Another instance's swap in
+                // between leaves head elsewhere, and its commit then
+                // goes onto that.
+                let descends = landed.parent.is_some()
+                    && landed.parent == upload.cut.cache.map(|cache| cache.base);
+                let step = self.uploaded(&upload, Some(landed.commit), descends).await;
                 (Self::after(&step), Ok(step))
             }
             Err(e) => {
@@ -989,6 +1056,14 @@ impl<L: Local, R: Remote> Driver<L, R> {
             why,
         }
     }
+}
+
+/// Sixteen random bytes for a pending record and its row.
+fn draw_token() -> std::io::Result<Token> {
+    let mut token = [0; 16];
+    getrandom::fill(&mut token)
+        .map_err(|e| std::io::Error::other(format!("no randomness for the cut's token: {e}")))?;
+    Ok(token)
 }
 
 /// Head as `seen`, where it is the commit of the cut `named` names: the

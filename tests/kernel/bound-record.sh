@@ -159,10 +159,13 @@ rec_abound() {
 # into WORK/aboundd-base.img (the check's), and reads the row again. The
 # store is frozen. The kept files k1..kM and A (BOUNDD_A_MB) are written
 # in one group (zfs_txg_timeout and zfs_dirty_data_sync_percent raised
-# while they are written, then put back): its cut, C1, is the first after
-# K0, held as the one being uploaded, and its map names A's blocks. A is
-# removed and its frees made reusable (three groups with a small write
-# each); T is published (asked:after), with the kept files and not A.
+# while they are written, then put back; a zpool sync of the idle pool
+# right after the raise closes, empty, the group that still waits on the
+# old timer): its cut, C1, is the first after K0, of the group the sync
+# left open, held as the one being uploaded, and its map names A's
+# blocks. A is removed and its frees made reusable (three groups with a
+# small write each); T is published (asked:after), with the kept files
+# and not A.
 # Then 32 MiB files, each synced, take A's freed blocks (the pool has
 # little room elsewhere): each such write copies a block C1 needs, until
 # the copies pass the bound and C1 is abandoned; its map goes to the cut
@@ -176,7 +179,10 @@ rec_abound() {
 # bytes before the filler, the filler's MiB and A's MiB; status-base.txt, the
 # status once the base is committed; row-base.txt and row-base2.txt, node
 # B's `row` before and after the base's get; base-image.txt, the base
-# image's path; txgs-held.txt, the pool's txgs kstat after C1;
+# image's path; txg-turn.txt, the group open when zfs_txg_timeout was
+# raised and the one open after the zpool sync that follows, A's;
+# txgs-held.txt, the pool's
+# txgs kstat after C1;
 # status-held.txt, the status after C1; status-freed.txt, after A's
 # frees.
 BOUNDD_A_MB=416
@@ -201,6 +207,14 @@ zfs_untune() {
     done
     ZFS_TUNED=""
 }
+# KSTAT: the pool's open group (KSTAT, its txgs kstat: the line in state
+# O); 1 when there is none or the kstat cannot be read.
+open_txg() {
+    local g
+    g=$(awk 'NR > 2 && $3 == "O" { print $1 }' "$1" | tail -n 1)
+    [[ $g =~ ^[0-9]+$ ]] || return 1
+    echo "$g"
+}
 # FILE SECONDS: the status (DIR/FILE) read again until the uploader is
 # idle with no cut held and one cut uploaded at least; 1 when it was not
 # within SECONDS.
@@ -217,7 +231,7 @@ bound_until_base() {
     return 1
 }
 rec_aboundd() {
-    local t k v prc avail fill dirty a0
+    local t k v prc avail fill dirty a0 g0 g1
     SERVE_K=1
     CDIR=$RDIR/b; ADIR=$CDIR/agent
     mkdir -p "$ADIR"
@@ -260,6 +274,19 @@ rec_aboundd() {
     # dmu_tx_quota in the kstat). 1 lets A's 416 MiB reserve within the
     # A + 52 MiB left (second look at #201, B7).
     zfs_tune spa_asize_inflation 1
+    # The group open now still waits on the old timer: in run 47184130842
+    # (groups 39 and 40) and 47184577357 it closed in the middle of A, 2
+    # runs in 12. The sync thread reads zfs_txg_timeout when it begins to
+    # wait on a group, and zpool sync (without -f) syncs the open group
+    # and the two after it, each begun after the raise: the group open
+    # after it, A's, waits on the new timer (review of #215, S1). The pool
+    # is idle here (the store frozen, nothing written since the base), so
+    # the groups it syncs write nothing and make no cut.
+    g0=$(open_txg "/proc/spl/kstat/zfs/$POOL/txgs") || rig_error "no open group in the txgs kstat of $POOL after zfs_txg_timeout was raised"
+    z 60 zpool sync "$POOL"
+    g1=$(open_txg "/proc/spl/kstat/zfs/$POOL/txgs") || rig_error "no open group in the txgs kstat of $POOL after zpool sync"
+    [ "$g1" -gt "$g0" ] || rig_error "zpool sync of $POOL left group $g0 open ($g1 after it)"
+    echo "$g0 $g1" > "$CDIR/txg-turn.txt"
     cat "$DMU_TX" > "$CDIR/dmu_tx-before.txt" 2>&1 || true
     # shellcheck disable=SC2046 # the names are k1 to kM
     rfiles "$MNT" $(seq -f 'k%g' 1 "$BOUNDD_KEPT")

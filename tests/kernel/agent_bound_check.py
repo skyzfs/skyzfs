@@ -97,8 +97,9 @@ aboundd (the delta; K0 the base, C1 the cut abandoned, U as above):
   space reservation, which bound-record.sh lifts with
   spa_asize_inflation 1 for A's write; dmu_tx_dirty_* the dirty data).
 - pin_delta (server): no cut went up whole from the base to the first
-  commit (`uploaded_whole` unchanged), and the first commit's rule is
-  delta where the read counts one commit: U went up onto K0's row.
+  commit (`uploaded_whole` unchanged), and the rule the read names is
+  delta (the first commit's, or the last's where the read counts more
+  than one): U went up onto K0's row.
 - pin_carried (server): the blocks the first commit put (`upload_blocks`
   and `upload_zero_blocks`, less the base's) are at least those the
   request log changes between K0's cut and U's: C1's blocks, which only
@@ -317,11 +318,15 @@ def judge_delta(keys, base):
                    f"{keys.get('uploaded_whole')!r} at the first commit)")
     elif w != w0:
         bad.append(f'{w - w0} cut(s) went up whole between the base and the first commit')
-    if up == 1 and keys.get('upload_rule') != 'delta':
-        bad.append(f"the first commit went up by rule {keys.get('upload_rule', 'not said')}, not delta")
+    if keys.get('upload_rule') != 'delta':
+        # With more than one commit in the read, upload_rule names the
+        # last: delta too, where uploaded_whole did not move (the review
+        # of #206, S3).
+        bad.append(f"the {'first' if up == 1 else 'last'} commit went up by rule "
+                   f"{keys.get('upload_rule', 'not said')}, not delta")
     note = 'the first commit went up as a delta onto the base' if up == 1 else \
-        f'{up} commits in the first read that counts one; uploaded_whole unchanged across it, so each went up as a ' \
-        'delta (upload_rule, which names the last only, not read apart)'
+        f'{up} commits in the first read that counts one; uploaded_whole unchanged across it and the last by rule ' \
+        'delta, so each went up as a delta'
     return bad, note
 
 
@@ -353,6 +358,15 @@ def read_log(rdir):
         cuts[int(c['number'])] = c
     at = {r['mark']: r['i'] for r in records if 'mark' in r['flags']}
     return records, cuts, at
+
+
+def read_turn(text):
+    """b/txg-turn.txt -> (the pool's open group when zfs_txg_timeout was
+    raised, the one open after the zpool sync that follows: A's)."""
+    f = text.split()
+    if len(f) != 2 or not all(x.isdigit() for x in f) or int(f[1]) <= int(f[0]):
+        raise RigError(f'b/txg-turn.txt is not the open group before and after the sync: {text!r}')
+    return int(f[0]), int(f[1])
 
 
 def handover_blocks(records, cuts, at, k0, u):
@@ -427,11 +441,15 @@ def last_writes(records, lo, hi, blocks):
     return out
 
 
-def equal_said(same, sizes, most=5):
-    """The first blocks of SAME, each with the size of the write in C1
-    that last wrote it: a lone metadata block told from a lost range."""
+def equal_said(same, records, lo, hi, most=5):
+    """The first MOST blocks of SAME, each with the size of the write in
+    C1 (records (LO, HI]) that last wrote it: a lone metadata block told
+    from a lost range. The blocks asked of last_writes and those said are
+    one slice (the review of #206, nit)."""
+    first = same[:most]
+    sizes = last_writes(records, lo, hi, first)
     said = ', '.join(f'{b} ({sizes[b]} B write)' if b in sizes else f'{b} (no write of C1 found)'
-                     for b in same[:most])
+                     for b in first)
     return f"; the first equal: {said}{', ...' if len(same) > most else ''}"
 
 
@@ -672,12 +690,22 @@ def judge_aboundd(name, c, dev_bytes, j):
         raise RigError(f'b/fill.txt is not the available bytes, the filler and A in MiB: {fill!r}')
     a_blocks = int(fill[2]) << 20 >> 12
     tx = dmu_tx_delta(c.text('dmu_tx-before.txt', need=False), c.text('dmu_tx-after.txt', need=False))
-    if m1 and len(m1) < a_blocks:
+    # A went in the group the sync left open (review of #215, S2), and C1,
+    # once there is one, names at least A's blocks: an empty map is a cut
+    # with nothing written in it, before A's.
+    g0, g1 = read_turn(c.text('txg-turn.txt'))
+    c1 = cuts.get(k0 + 1)
+    if c1 is not None and str(c1['txg']) != str(g1):
+        one_f.append(f"cut {k0 + 1} is of group {c1['txg']}, not {g1}, the one the sync left open for A "
+                     f'(open at the raise: {g0})')
+    if c1 is not None and not m1:
+        one_f.append(f'cut {k0 + 1} names no block: a cut with nothing written in it came before A\'s')
+    elif c1 is not None and len(m1) < a_blocks:
         one_f.append(f'cut {k0 + 1} names {len(m1)} blocks, fewer than A\'s {a_blocks}: A went in more than one group '
                      f'(dmu_tx during A: {tx})')
     j.premise('premise_one_group', one_f,
-              f'cut {k0 + 1} after the freeze, {len(m1)} blocks in its map (A {a_blocks})' if m1 else
-              f'cut {k0 + 1} after the freeze')
+              f'cut {k0 + 1} after the freeze, of group {g1} (the sync after the raise turned group {g0} to {g1}), '
+              f'{len(m1)} blocks in its map (A {a_blocks})')
     j.put('obs_dmu_tx', 'INFO', 'kernel', f'during A\'s write: {tx}')
     j.premise('premise_abandoned', judge_abandoned(frozen, num(base, 'cuts_abandoned') or 0, up0),
               f"{frozen.get('cuts_abandoned')} cut(s) abandoned at the bound in all, "
@@ -737,7 +765,7 @@ def judge_aboundd(name, c, dev_bytes, j):
         # Every one of them, not one: a map handed over in part loses
         # blocks too (third look at #201, N4).
         eq = '' if n == len(only1) else \
-            equal_said(same, last_writes(records, cuts[k0]['prefix'], cuts[k0 + 1]['prefix'], same[:5]))
+            equal_said(same, records, cuts[k0]['prefix'], cuts[k0 + 1]['prefix'])
         j.holds('pin_handover', [] if n == len(only1) else [
             f'snap/{t} holds the base\'s content in every one of the {len(only1)} blocks only cut {k0 + 1}\'s '
             f'map named: that map did not reach cut {u}{eq}' if not n else

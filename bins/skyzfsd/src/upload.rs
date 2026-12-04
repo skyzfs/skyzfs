@@ -34,6 +34,14 @@
 //! lead accepted: the design does not say how two creates of a name
 //! meet. A `create --replace` that would delete it is for later.
 //!
+//! A name with no head and a clone base is a clone begun and cut off
+//! before its head (`skyzfsd clone`, [`crate::clone`]): `create` refuses
+//! it before it writes anything, and the clone's own command takes it
+//! again (D3 of #210's review). A clone whose clone base lands after
+//! this look, at once with a create of the name, can still leave a plain
+//! volume with a stray clone base, which neither command then takes: two
+//! commands of one name at once is the operator's to avoid.
+//!
 //! # At the start of `serve` ([`Start`], [`Leased`])
 //!
 //! The lease is taken under the volume's lock, after the store's open and
@@ -335,7 +343,7 @@ where
 
 /// `work` on a runtime of its own, ended at `limit`, with no wait for
 /// what it leaves on the runtime ([`Runtime`]).
-fn within<T>(
+pub(crate) fn within<T>(
     limit: Duration,
     work: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
@@ -390,6 +398,20 @@ where
         .await
         .map_err(|e| format!("reading the head of {named}: {e}"))?;
     let Some(head) = head else {
+        // A clone cut off before its head leaves a superblock that may be
+        // of this size and shards, and a clone base: the name is the
+        // clone's, which its own command takes again, and is not taken
+        // here (D3 of #210's review).
+        let begun = store
+            .exists(&keys::clone_base(vol))
+            .await
+            .map_err(|e| format!("reading the clone base of {named}: {e}"))?;
+        if begun {
+            return Err(format!(
+                "{named} has no head, and a clone was begun under the name. The name is \
+                 another volume's"
+            ));
+        }
         let there = reserve(&store, vol, size)
             .await
             .map_err(|e| format!("making {named}: {e}"))?;
@@ -424,7 +446,7 @@ where
 
 /// No lease row for `vol`, `named` in words: a volume that a daemon has
 /// served is not one a create left.
-async fn unserved<R: RefStore>(
+pub(crate) async fn unserved<R: RefStore>(
     refs: &R,
     vol: skynbd_types::VolumeId,
     named: &str,
@@ -1073,7 +1095,10 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
             out.why = Text::new(why);
             out.wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         }
-        State::Stopped => out.state = UploadStateShown::Stopped,
+        State::Stopped(why) => {
+            out.state = UploadStateShown::Stopped;
+            out.why = Text::new(why);
+        }
         State::NoDescent(why) => {
             out.state = UploadStateShown::NoDescent;
             out.why = Text::new(why);

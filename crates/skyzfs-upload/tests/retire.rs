@@ -15,7 +15,9 @@ use skynbd_refs::{
 };
 use skynbd_store::FaultOp;
 use skynbd_types::{CommitHash, VolumeId};
-use skyzfs_upload::publish::{snap_ref, snap_row_key, Publishing, EXPIRY_DEFAULT};
+use skyzfs_upload::publish::{
+    encode_pin_row, pin_row_key, snap_ref, snap_row_key, Progress, Publishing, EXPIRY_DEFAULT,
+};
 use skyzfs_upload::remote::{Remote, RemoteError, Retired, RETIRE_TRIES};
 use skyzfs_upload::{Answer, EngineRemote, Request};
 
@@ -428,4 +430,132 @@ async fn a_retire_with_no_lease_row_is_refused_as_the_volume() {
     let (found, row) = snap(&fx, "t").await;
     assert!(names(&found, commit), "{found:?}");
     assert!(row.is_some(), "the row is kept");
+}
+
+/// A pin of `snap/t` for `holder`, with a row that records `commit`
+/// (`None`: no row, `Some(None)`: a row that cannot be read).
+fn pin(holder: &str, row: Option<Option<CommitHash>>) -> Vec<RefOp> {
+    let mut ops = vec![RefOp::Pin {
+        name: snap_ref("t"),
+        holder: holder.into(),
+    }];
+    match row {
+        None => {}
+        Some(Some(commit)) => ops.push(RefOp::MetaPut {
+            key: pin_row_key("t", holder),
+            value: encode_pin_row(&commit),
+        }),
+        Some(None) => ops.push(RefOp::MetaPut {
+            key: pin_row_key("t", holder),
+            value: vec![9, 0, 1, 2],
+        }),
+    }
+    ops
+}
+
+/// Apply `ops` to the fixture's refs object.
+async fn landed(fx: &Fixture, ops: Vec<RefOp>) {
+    let refs = ObjectRefStore::new(fx.store.inner().clone());
+    let outcome = refs.transact(fx.vol, ops).await.expect("landed");
+    assert_eq!(outcome, TxnOutcome::Committed);
+}
+
+/// A ref pinned for its commit is not retired (D1 of #210's review):
+/// a pin whose row records the commit, one with no row, and one whose row
+/// cannot be read all hold it, and the answer names their holders; a pin
+/// whose row records another commit (taken on the name as published
+/// before) does not, and the ref is retired with that pin there. Nothing
+/// moves while it is pinned. Mutants: no look for pins; a pin with no row,
+/// or an unreadable row, taken as not holding; a pin of another commit
+/// taken as holding; the rows' commit not compared.
+#[tokio::test]
+async fn a_ref_pinned_for_its_commit_is_not_retired() {
+    let mut fx = Fixture::new(87).await;
+    let commit = published(&mut fx).await;
+    let before = snap(&fx, "t").await;
+    let mut remote = fx.remote();
+    for (holder, row) in [
+        ("clone:a", Some(Some(commit))),
+        ("clone:b", None),
+        ("clone:c", Some(None)),
+    ] {
+        landed(&fx, pin(holder, row)).await;
+        assert_eq!(
+            remote.retire("t", commit).await,
+            Ok(Retired::Pinned(vec![holder.to_string()])),
+            "{holder}"
+        );
+        assert_eq!(snap(&fx, "t").await, before, "{holder}: left as it is");
+        landed(
+            &fx,
+            vec![
+                RefOp::Unpin {
+                    name: snap_ref("t"),
+                    holder: holder.into(),
+                },
+                RefOp::MetaDelete {
+                    key: pin_row_key("t", holder),
+                },
+            ],
+        )
+        .await;
+    }
+    landed(&fx, pin("clone:a", Some(Some(commit)))).await;
+    landed(&fx, pin("clone:b", None)).await;
+    assert_eq!(
+        remote.retire("t", commit).await,
+        Ok(Retired::Pinned(vec!["clone:a".into(), "clone:b".into()]))
+    );
+    landed(&fx, pin("clone:a", Some(Some([0x0b; 32])))).await;
+    landed(&fx, pin("clone:b", Some(Some([0x0c; 32])))).await;
+    assert_eq!(remote.retire("t", commit).await, Ok(Retired::Retired));
+    assert_eq!(snap(&fx, "t").await, (None, None));
+}
+
+/// The pins are looked at before each try: a pin that lands with the
+/// move that refuses the first try holds the ref at the second. A pin
+/// that lands between a try's look and its transaction, with no move, is
+/// not seen: that window is the one the clone's read after its pin
+/// closes (`skyzfsd`'s `clone::place`). Mutant: the pins looked at once,
+/// before the first try.
+#[tokio::test]
+async fn the_pins_are_looked_at_before_each_try() {
+    let mut fx = Fixture::new(88).await;
+    let commit = published(&mut fx).await;
+    let value = snap(&fx, "t").await.0.expect("snap/t");
+    let mut moved = rewrite(value, commit);
+    moved.extend(pin("clone:a", Some(Some(commit))));
+    let mut remote = moving(&fx, vec![moved]);
+    assert_eq!(
+        remote.retire("t", commit).await,
+        Ok(Retired::Pinned(vec!["clone:a".into()]))
+    );
+    assert!(names(&snap(&fx, "t").await.0, commit));
+
+    let mut fx = Fixture::new(89).await;
+    let commit = published(&mut fx).await;
+    let mut remote = moving(&fx, vec![pin("clone:a", Some(Some(commit)))]);
+    assert_eq!(remote.retire("t", commit).await, Ok(Retired::Retired));
+}
+
+/// A retire of a pinned ref is not counted in the figures, and keeps what
+/// the uploader kept of the publish, as a refusal does: the next answer
+/// counts. Mutants: it counted as retired, gone or other; the publish let
+/// go.
+#[tokio::test]
+async fn the_driver_counts_no_retire_of_a_pinned_ref() {
+    let mut fx = Fixture::new(90).await;
+    let (commit, mut up) = published_by(&mut fx).await;
+    landed(&fx, pin("clone:a", Some(Some(commit)))).await;
+    assert_eq!(
+        up.retire("t", commit).await,
+        Ok(Retired::Pinned(vec!["clone:a".into()]))
+    );
+    let figures = up.publishing().figures().clone();
+    assert_eq!(
+        (figures.retired, figures.retire_gone, figures.retire_other),
+        (0, 0, 0)
+    );
+    assert_eq!(up.figures().errors, 0);
+    assert_eq!(up.publishing().progress("t"), Progress::Done(commit));
 }

@@ -49,7 +49,45 @@
 //! this module's reading (the store's create removes, as an interrupted
 //! create's leftovers, only files under its own names, and a place made
 //! before it would be a stranger in the directory to it).
-
+//!
+//! # A clone
+//!
+//! `clone` (M3.2) makes the volume of `--endpoint --bucket --volume` in
+//! object storage a clone of a published snapshot and reads the pool's
+//! four labels from it ([`clone_placed`], with
+//! [`crate::clone::place_within`]). It then looks at what the directory
+//! holds (below), writes the snapshot's checked manifest to
+//! `--manifest-out` if given, and then, in the directory, in this order
+//! (the lead's ruling on #210, after the testing session's kill
+//! course): the file `clone` that says what it is made from
+//! ([`crate::clone::record`]: written whole under another name, synced,
+//! renamed, the directory synced); the local volume, as `create` makes
+//! one but beside that record, a `cache` volume whose base is the
+//! clone's first commit, with the labels present
+//! ([`inplace::create_cache_given`], which makes the labels present and
+//! firm before it writes the volume file); and last the file `remote`.
+//!
+//! So a clone cut off anywhere in the directory leaves a state the same
+//! command knows (`left_here`): no volume and at most this clone's
+//! record, and the volume is made; or the volume beside this clone's
+//! record (the same clone name, source, snapshot, commit, manifest and
+//! first commit), which is found as it was left, a `cache` volume of the
+//! clone's size, and only `remote` is written, under the volume's lock,
+//! where it is missing. A volume with no record is not one a clone made,
+//! since a clone writes its record first: it is refused by name, with
+//! what to remove, and so is another clone's record, with or without a
+//! volume. These refusals come before the manifest and write nothing.
+//!
+//! A refusal in object storage makes nothing local. Any failure after it
+//! leaves the clone in object storage, pinned, and the same command
+//! takes it again ([`Placed::Found`]); the message says so. The manifest
+//! comes before the local volume so that a volume on this node is never
+//! there without the manifest asked for; a manifest written by a clone
+//! whose local volume was then refused stays, and the next clone
+//! replaces it. Where the volume's make fails in a directory the clone
+//! made, the directory is kept with the record in it, and the same
+//! command takes it again. The manifest's place in this order is this
+//! module's reading: the design does not give one.
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -69,7 +107,9 @@ use skyzfs_ublk::records::{self, Files};
 use skyzfs_ublk::status::{self, Noted};
 use skyzfs_ublk::volume::StoreVolume;
 
-use crate::cli::{Ask, Create, Exit, Volume};
+use crate::cli::{Ask, Cloning, Create, Exit, Volume};
+use crate::clone::record::{Record, CLONE};
+use crate::clone::{Cloned, Labels, NotCloned, Source, Step};
 use crate::control::{Reply, Request};
 
 /// How often a locked volume is tried again: 20 times.
@@ -401,7 +441,7 @@ pub fn detach(
     }
 }
 
-fn hex(bytes: &[u8; 16]) -> String {
+fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, byte| {
         let _ = write!(text, "{byte:02x}");
         text
@@ -503,6 +543,424 @@ fn create_with(
         ),
         err: warning,
     }
+}
+
+/// `clone`: make the volume of `cloning.remote` in object storage a
+/// clone of `cloning.source`'s snapshot, or take it where a clone of it
+/// was cut off, through `place` ([`crate::clone::place_within`]), and
+/// then a `cache` volume of it in `cloning.dir`, with the id `id`: see
+/// the module's documentation. `boot` is as for [`create`].
+///
+/// On success one line: `cloned DIR: N bytes, volume ID, identity
+/// IDENTITY, in object storage REMOTE (made|found as a clone left it), a
+/// clone of the snapshot T of SOURCE at commit C`.
+pub fn clone_placed(
+    cloning: &Cloning,
+    id: [u8; 16],
+    boot: Option<[u8; 16]>,
+    place: impl FnOnce(&Remote, &Source) -> Result<(Cloned, Labels), NotCloned>,
+) -> Output {
+    clone_with(cloning, id, boot, place, crate::remote::write, |step| {
+        crate::clone::reached(cloning.kill_at, step)
+    })
+}
+
+/// [`clone_placed`], with the file `remote` written by `write`, and
+/// `reached` told of each step in the directory (`--kill-at`).
+fn clone_with(
+    cloning: &Cloning,
+    id: [u8; 16],
+    boot: Option<[u8; 16]>,
+    place: impl FnOnce(&Remote, &Source) -> Result<(Cloned, Labels), NotCloned>,
+    write: impl FnOnce(&Path, &Remote) -> io::Result<()>,
+    reached: impl Fn(Step),
+) -> Output {
+    let shown = cloning.dir.display();
+    let remote = &cloning.remote;
+    let source = &cloning.source;
+    // Once the clone is in object storage, pinned, a failure says so, and
+    // the same command takes it again.
+    let kept =
+        format!("The clone {remote} is in object storage, and the same command takes it again");
+    let (cloned, labels) = match place(remote, source) {
+        Ok(done) => done,
+        Err(NotCloned::Refused(why)) => {
+            return Output::error(format_args!(
+                "{shown}: not cloned: {remote}: {why}. Nothing was made in {shown}"
+            ))
+        }
+        Err(NotCloned::Placed(why)) => {
+            return Output::error(format_args!(
+                "{shown}: not cloned: {remote}: {why}. Nothing was made in {shown}. {kept}"
+            ))
+        }
+    };
+    if cloned.size == 0 || cloned.size % (1 << 20) != 0 {
+        return Output::error(format_args!(
+            "{shown}: not cloned: the snapshot's volume is {} bytes, not a whole number of \
+             MiB, and a volume on this node is. Nothing was made in {shown}. {kept}",
+            cloned.size
+        ));
+    }
+    let record = Record::of(&remote.name, source, &cloned, id);
+    // What a clone cut off in this directory left, before anything is
+    // written: this clone's own volume is taken again, and anything
+    // else is refused.
+    let here = match left_here(&cloning.dir, &record, cloned.size) {
+        Ok(here) => here,
+        Err(output) => return with_kept(output, &kept),
+    };
+    if let Some(path) = &cloning.manifest_out {
+        if let Err(e) = write_manifest(path, &cloned.manifest) {
+            return Output::error(format_args!(
+                "{shown}: not cloned: writing the snapshot's manifest to {}: {e}. Nothing was \
+                 made in {shown}. {kept}",
+                path.display()
+            ));
+        }
+        reached(Step::Manifest);
+    }
+    let made = match here {
+        Some(here) => finish_found(&cloning.dir, remote, here, write),
+        None => in_directory(&cloning.dir, |dir| {
+            crate::clone::record::write(&cloning.dir, &record).map_err(|e| {
+                Output::error(format_args!(
+                    "{shown}: what the clone is made from could not be written in {} ({e}). \
+                     No volume was made in {shown}",
+                    cloning.dir.join(CLONE).display()
+                ))
+            })?;
+            reached(Step::Record);
+            let made = make_clone(&cloning.dir, dir, id, &cloned, &labels)?;
+            reached(Step::Volume);
+            // Another clone into the same directory at the same time
+            // could have written its record over this one's between the
+            // look and the volume: the volume is then not known by its
+            // record, and is not taken.
+            match crate::clone::record::read(&cloning.dir) {
+                Ok(Some(there)) if there == record => {}
+                Err(e) => {
+                    return Err(Output::error(format_args!(
+                        "{shown}: the volume was made, but the record beside it cannot be read \
+                         back ({e}). Remove {shown} and clone it again"
+                    )))
+                }
+                _ => {
+                    return Err(Output::error(format_args!(
+                        "{shown}: the volume was made, but the record beside it is no longer \
+                         this clone's ({}): another clone was made into {shown} at the same \
+                         time. Remove {shown} and clone it again",
+                        cloning.dir.join(CLONE).display()
+                    )))
+                }
+            }
+            write(&cloning.dir, remote).map_err(|e| {
+                Output::error(format_args!(
+                    "{shown}: the volume was made, but its place in object storage could not \
+                     be written in {} ({e}): it could not be served. The same command writes it",
+                    cloning.dir.join(crate::remote::REMOTE).display()
+                ))
+            })?;
+            Ok((made, None))
+        }),
+    };
+    let ((made, write_unit), id, found_here) = match made {
+        Ok((made, None)) => (made, id, ""),
+        Ok((made, Some(found_id))) => (
+            made,
+            found_id,
+            ", its volume on this node found as the same command left it",
+        ),
+        Err(output) => return with_kept(output, &kept),
+    };
+    let mut warning = boot
+        .and_then(|boot| create_warning(&cloning.dir, &cloning.run_dir, &boot))
+        .map_or_else(String::new, |warning| format!("skyzfsd: {warning}\n"));
+    if let Some(note) = write_unit_note(write_unit, system_write_unit()) {
+        let _ = writeln!(warning, "skyzfsd: {shown}: {note}");
+    }
+    let placed = match cloned.placed {
+        Placed::Made => "made",
+        // A clone's place is made or found, never a head taken (that is
+        // `create --cache-of-head`'s alone).
+        Placed::Found | Placed::Head(_) => "found as a clone left it",
+    };
+    let best_effort = if cloned.manifest.is_empty() {
+        ", with no manifest: best effort, and no restore can be made from it"
+    } else {
+        ""
+    };
+    Output {
+        exit: Exit::Done,
+        out: format!(
+            "cloned {shown}: {} bytes, volume {}, identity {}, in object storage {remote} \
+             ({placed}), a clone of the snapshot {} of {} at commit {}{found_here}{best_effort}\n",
+            cloned.size,
+            hex(&id),
+            hex(&made),
+            source.snapshot,
+            source.name,
+            hex(&cloned.commit),
+        ),
+        err: warning,
+    }
+}
+
+/// `output`, a refusal of `clone` once the clone is in object storage,
+/// with the sentence `kept` that says so at the end of its line, not
+/// after it (S9 of #210's review).
+fn with_kept(mut output: Output, kept: &str) -> Output {
+    let line = output.err.trim_end_matches('\n');
+    let stop = if line.ends_with('.') { "" } else { "." };
+    output.err = format!("{line}{stop} {kept}\n");
+    output
+}
+
+/// A volume that the same clone made in a directory before it was cut
+/// off: its id, its identity and its write unit.
+struct Here {
+    id: [u8; 16],
+    identity: [u8; 16],
+    write_unit: u32,
+}
+
+/// What a clone cut off in the directory `path` left there, for the
+/// clone `record` of `size` bytes (the lead's ruling on #210, after the
+/// testing session's kill course): `Some` where it holds a volume and
+/// this clone's record ([`Record::same_clone`]), and the volume is the
+/// one that record names, which is then taken again; `None` where it
+/// holds no volume, and at most this clone's record (a clone cut off
+/// before its volume, made again). Refused with nothing written: a
+/// volume with no record (a clone writes its record first, so it is not
+/// one this command made), with another clone's record, that is not the
+/// one this clone's record names (another clone into the same directory
+/// at the same time made it: #210's review, N6), or that is not a
+/// `cache` volume of the clone's size; another clone's record with no
+/// volume; and, with no volume, a file that neither a clone nor a
+/// creation leaves, or a volume of the log store. The last two are what
+/// the store refuses as well, but by then the record would have been
+/// written into a directory that the refusal says was left as it was
+/// (#210's review, N5). Each refusal says what to remove.
+fn left_here(path: &Path, record: &Record, size: u64) -> Result<Option<Here>, Output> {
+    let shown = path.display();
+    let file = path.join(CLONE);
+    let what = |there: &Record| {
+        format!(
+            "the clone {} of the snapshot {} of {}",
+            there.volume, there.snapshot, there.source
+        )
+    };
+    let there = crate::clone::record::read(path).map_err(|e| {
+        Output::error(format_args!(
+            "{shown} holds a clone's record that cannot be read ({e}). Remove {} to clone into \
+             {shown}, or clone into another directory. Nothing was done",
+            file.display()
+        ))
+    })?;
+    let volume = path
+        .join(VOLUME_NAME)
+        .try_exists()
+        .map_err(|e| Output::error(format_args!("{shown}: {e}. Nothing was done")))?;
+    if !volume {
+        not_for_a_volume(path)?;
+    }
+    match (volume, there) {
+        (false, None) => Ok(None),
+        (false, Some(there)) if there.same_clone(record) => Ok(None),
+        (false, Some(there)) => Err(Output::error(format_args!(
+            "{shown} holds the record of {}, and no volume: that clone was cut off there. Run \
+             its own command again, or remove {} to clone into {shown}. Nothing was done",
+            what(&there),
+            file.display()
+        ))),
+        (true, None) => Err(Output::error(format_args!(
+            "{shown} holds a volume with no clone's record ({}), so it is not a clone this \
+             command made: a clone writes its record before its volume. Clone into another \
+             directory; removing {shown} would lose that volume's data. Nothing was done",
+            file.display()
+        ))),
+        (true, Some(there)) if !there.same_clone(record) => Err(Output::error(format_args!(
+            "{shown} holds {}, not this clone. Nothing was done",
+            what(&there)
+        ))),
+        (true, Some(there)) => {
+            let read = FsDir::new(path).map_err(|e| e.to_string()).and_then(|dir| {
+                skyzfs_local::volume::Volume::read(&dir).map_err(|e| e.to_string())
+            });
+            let volume = read.map_err(|e| {
+                Output::error(format_args!(
+                    "{shown} holds this clone's record and a volume that cannot be read ({e}). \
+                     Remove {shown} and clone it again. Nothing was done"
+                ))
+            })?;
+            if volume.id != there.local {
+                return Err(Output::error(format_args!(
+                    "{shown} holds this clone's record, but the volume beside it is {}, not \
+                     {}, the one the record names: another clone was made into {shown} at the \
+                     same time, and its volume is not this clone's. Remove {shown} and clone it \
+                     again. Nothing was done",
+                    hex(&volume.id),
+                    hex(&there.local)
+                )));
+            }
+            if volume.size != size || volume.policy != skyzfs_local::volume::Policy::Cache {
+                return Err(Output::error(format_args!(
+                    "{shown} holds this clone's record beside a {:?} volume of {} bytes, not \
+                     the cache volume of {size} bytes a clone makes. Remove {shown} and clone \
+                     it again. Nothing was done",
+                    volume.policy, volume.size
+                )));
+            }
+            Ok(Some(Here {
+                id: volume.id,
+                identity: volume.identity,
+                write_unit: volume.write_unit,
+            }))
+        }
+    }
+}
+
+/// Refuse a directory `path` that holds no volume, where a clone's
+/// creation would be refused by the store: a file that neither a clone
+/// ([`BESIDE`]) nor an interrupted creation leaves, or a volume of the
+/// log store. A directory that does not exist is no refusal.
+fn not_for_a_volume(path: &Path) -> Result<(), Output> {
+    let shown = path.display();
+    let failed = |e: io::Error| Output::error(format_args!("{shown}: {e}. Nothing was done"));
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(failed(e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(failed)?.file_name();
+        names.push(name.to_string_lossy().into_owned());
+    }
+    if names
+        .iter()
+        .any(|name| name == skyzfs_local::volume::LEGACY_NAME)
+    {
+        return Err(Output::error(format_args!(
+            "{shown}: {}. Nothing was done",
+            skyzfs_local::volume::VolumeError::Legacy
+        )));
+    }
+    names.retain(|name| !BESIDE.contains(&name.as_str()));
+    match skyzfs_local::store::stranger(&names) {
+        None => Ok(()),
+        Some(name) => Err(Output::error(format_args!(
+            "{shown} holds {name}, which neither a clone nor a create leaves there. Clone into \
+             an empty directory. Nothing was done"
+        ))),
+    }
+}
+
+/// What a clone's local steps give: the volume's identity and write
+/// unit, and its id where the volume was found rather than made.
+type MadeHere = (([u8; 16], u32), Option<[u8; 16]>);
+
+/// The steps left for a volume this clone made before it was cut off
+/// ([`left_here`]): the file `remote`, written by `write` where it is
+/// missing, under the volume's lock; one there already is left as it is
+/// where it names this clone's place, and refused otherwise. The labels
+/// need no step: the store makes them present before the volume file
+/// ([`inplace::create_cache_given`]), so a volume that is there has
+/// them.
+fn finish_found(
+    path: &Path,
+    remote: &Remote,
+    here: Here,
+    write: impl FnOnce(&Path, &Remote) -> io::Result<()>,
+) -> Result<MadeHere, Output> {
+    let shown = path.display();
+    let file = path.join(crate::remote::REMOTE);
+    let done = Ok(((here.identity, here.write_unit), Some(here.id)));
+    match crate::remote::read(path) {
+        Ok(Some(there)) if there == *remote => return done,
+        Ok(Some(there)) => {
+            return Err(Output::error(format_args!(
+                "{shown} holds this clone's volume, but its place in object storage ({}) names \
+                 {there}, not {remote}. Nothing was done",
+                file.display(),
+            )))
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return Err(Output::error(format_args!(
+                "{shown}: {e}. Remove {} to have the same command write it. Nothing was done",
+                file.display()
+            )))
+        }
+    }
+    let dir = FsDir::new(path).map_err(|e| Output::error(format_args!("{shown}: {e}")))?;
+    // Under the volume's lock, as a create writes it: a serve of DIR
+    // started meanwhile holds the lock, and is refused here rather than
+    // finding `remote` written under it. No test here holds the lock
+    // across this step (S13 of #210's review).
+    let _lock = inplace::lock(&dir).map_err(|e| refusal(e, path, &[]))?;
+    write(path, remote).map_err(|e| {
+        Output::error(format_args!(
+            "{shown}: its place in object storage could not be written in {} ({e}): it could \
+             not be served. The same command writes it",
+            file.display()
+        ))
+    })?;
+    done
+}
+
+/// Make the `cache` volume of `cloned` in `dir` (`path`), with `labels`
+/// present, beside the clone's record written before it; its identity
+/// and the write unit it was given.
+fn make_clone(
+    path: &Path,
+    dir: FsDir,
+    id: [u8; 16],
+    cloned: &Cloned,
+    labels: &Labels,
+) -> Result<([u8; 16], u32), Output> {
+    use skyzfs_local::io::Dir as _;
+    let write_unit = write_unit_on(dir.block_size())
+        .map_err(|why| Output::error(format_args!("{} {why}. Nothing was done", path.display())))?;
+    let config = VolumeConfig {
+        volume: id,
+        size_mib: cloned.size >> 20,
+        base: Base::Empty,
+        write_unit,
+    };
+    let given: Vec<(u64, &[u8])> = labels
+        .iter()
+        .map(|(at, data)| (*at, data.as_slice()))
+        .collect();
+    inplace::create_cache_given(&dir, &config, cloned.base, &given, &BESIDE)
+        .map(|made| (made.identity, write_unit))
+        .map_err(|e| refusal(e, path, &BESIDE))
+}
+
+/// Write `manifest` to `path` whole: into `PATH.new` (mode 0600), synced,
+/// renamed over `path`, and the directory synced. A file at `path` is
+/// replaced.
+fn write_manifest(path: &Path, manifest: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
+    let new = std::path::PathBuf::from(new);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&new)?;
+    file.write_all(manifest)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&new, path)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(parent)?.sync_all()
 }
 
 /// Run `work` in the directory `path`, made first (its last component
@@ -646,31 +1104,43 @@ fn make(
             }
             Ok((made.identity, write_unit))
         }
-        Err(OpenError::Exists) => Err(Output::error(format_args!(
-            "{shown} holds a volume already. Nothing was done"
-        ))),
-        Err(OpenError::Volume(VolumeError::Legacy)) => Err(Output::error(format_args!(
-            "{shown}: {}. Nothing was done",
-            VolumeError::Legacy
-        ))),
-        Err(OpenError::NotEmpty) => Err(Output::error(format_args!(
-            "{shown} holds {}, which is not left by a create: create makes a volume only in a \
-             directory that holds nothing else. Nothing was done",
-            stranger(&create.dir)
-        ))),
-        Err(OpenError::Locked) => Err(Output::said(
-            Exit::RefusedHeld,
-            "",
-            &format!("{shown} is in use by another instance. Nothing was done"),
-        )),
-        Err(e) => Err(Output::error(format_args!(
-            "creating a volume in {shown}: {e}"
-        ))),
+        Err(e) => Err(refusal(e, &create.dir, &[])),
     }
 }
 
-/// The file in `dir` that made the create refuse it, for the message.
-fn stranger(dir: &Path) -> String {
+/// What a clone keeps beside its volume, written before it: its record,
+/// and the name the record is written under first.
+const BESIDE: [&str; 2] = [CLONE, crate::clone::record::CLONE_NEW];
+
+/// What `create` or `clone` says when the store did not make a volume in
+/// the directory `path`, where the files `beside` are the caller's.
+fn refusal(e: OpenError, path: &Path, beside: &[&str]) -> Output {
+    let shown = path.display();
+    match e {
+        OpenError::Exists => Output::error(format_args!(
+            "{shown} holds a volume already. Nothing was done"
+        )),
+        OpenError::Volume(VolumeError::Legacy) => Output::error(format_args!(
+            "{shown}: {}. Nothing was done",
+            VolumeError::Legacy
+        )),
+        OpenError::NotEmpty => Output::error(format_args!(
+            "{shown} holds {}, which is not left by a create: create makes a volume only in a \
+             directory that holds nothing else. Nothing was done",
+            stranger(path, beside)
+        )),
+        OpenError::Locked => Output::said(
+            Exit::RefusedHeld,
+            "",
+            &format!("{shown} is in use by another instance. Nothing was done"),
+        ),
+        e => Output::error(format_args!("creating a volume in {shown}: {e}")),
+    }
+}
+
+/// The file in `dir` that made the create refuse it, for the message:
+/// neither a creation's leftover nor one of the caller's files `beside`.
+fn stranger(dir: &Path, beside: &[&str]) -> String {
     let names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -681,6 +1151,7 @@ fn stranger(dir: &Path) -> String {
         .iter()
         .map(String::as_str)
         .filter(|name| !skyzfs_local::store::CREATE_LEFTOVERS.contains(name))
+        .filter(|name| !beside.contains(name))
         .collect();
     strangers.sort_unstable();
     match strangers.as_slice() {

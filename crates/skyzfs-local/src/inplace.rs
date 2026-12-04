@@ -275,8 +275,9 @@ pub use state::{
 };
 
 pub use start::{
-    create, create_cache, create_zero_filled, identity_of, lock, CutRegion, HoldCuts, OpenError,
-    OpenOptions, Opened, Under, VolumeConfig, DEFAULT_READ_AHEAD, MAX_READ_AHEAD,
+    create, create_cache, create_cache_given, create_zero_filled, identity_of, lock, CutRegion,
+    HoldCuts, OpenError, OpenOptions, Opened, Under, VolumeConfig, DEFAULT_READ_AHEAD,
+    MAX_READ_AHEAD,
 };
 
 /// Defects, for the tests that show each rule is tested.
@@ -2444,7 +2445,7 @@ pub(crate) mod intent;
 mod pool;
 pub(crate) mod present;
 pub use cache::{BaseChange, CacheFigures, TakenUp};
-pub use present::PRESENT_NAME;
+pub use present::{PendingCut, PRESENT_NAME};
 mod start;
 pub(crate) mod state;
 /// The copies file: what the cut state keeps of a block a held cut

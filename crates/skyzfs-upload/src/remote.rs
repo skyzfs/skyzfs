@@ -16,8 +16,10 @@ use skynbd_store::{ObjectStore, StoreError};
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_local::inplace::CommittedCut;
 
-use crate::publish::{manifest_key, snap_ref, snap_row_key, Found, Snapshot};
-use crate::row::{self, ROW_KEY};
+use crate::publish::{
+    decode_pin_row, manifest_key, pin_row_key, snap_ref, snap_row_key, Found, Snapshot,
+};
+use crate::row::{self, Token, ROW_KEY};
 
 /// How many times [`Remote::retire`] reads `snap/<name>` and tries its
 /// transaction, each try after a transaction refused because the ref
@@ -28,7 +30,7 @@ pub const RETIRE_TRIES: usize = 3;
 const NO_LEASE_ROW: &str = "it has no lease row, which the daemon makes when it takes the lease";
 
 /// What [`Remote::retire`] found and did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retired {
     /// `snap/<name>` named the commit, and it and its row are deleted.
     Retired,
@@ -36,6 +38,10 @@ pub enum Retired {
     Gone,
     /// `snap/<name>` names this other commit: nothing was deleted.
     Other(CommitHash),
+    /// `snap/<name>` names the commit and is pinned for it by these
+    /// holders (a clone's, `clone:<name>`): nothing was deleted (D1 of
+    /// #210's review).
+    Pinned(Vec<String>),
 }
 
 /// Why a call to object storage failed.
@@ -91,6 +97,17 @@ impl From<StoreError> for RemoteError {
     fn from(e: StoreError) -> Self {
         RemoteError::from(EngineError::from(e))
     }
+}
+
+/// A commit that landed: its hash, and the commit it was made onto, as
+/// the commit records it (S2 of #207's review: a `cache` volume's base
+/// advances to it only where that parent is the base).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Landed {
+    /// The commit's hash.
+    pub commit: CommitHash,
+    /// The commit's parent; `None` for a volume's first commit.
+    pub parent: Option<CommitHash>,
 }
 
 /// Head's row and head's commit, as read now.
@@ -150,15 +167,18 @@ pub trait Remote {
 
     /// Commit what was written, with `cut`'s group in the commit, swapping
     /// head and the cut's row in one transaction to a row that names `cut`
-    /// and the commit's hash ([`row::encode`]); the commit's hash. The
-    /// row's swap expects `expected`: the row as the check read it, `None`
-    /// for no row. After an error the engine keeps its writes for the
-    /// commit made again, and the error does not say whether it landed.
+    /// and the commit's hash, and `token` where one is given (a `cache`
+    /// volume's pending record's, [`row::encode`]); the commit and the
+    /// parent it records. The row's swap expects `expected`: the row as
+    /// the check read it, `None` for no row. After an error the engine
+    /// keeps its writes for the commit made again, and the error does not
+    /// say whether it landed.
     async fn commit(
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> Result<CommitHash, RemoteError>;
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError>;
 
     /// `snap/<name>` and its row, `None` where there is no such ref.
     async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError>;
@@ -186,11 +206,21 @@ pub trait Remote {
     /// retire that landed finds [`Retired::Gone`]. The commit's blocks and
     /// the manifests stay, for garbage collection (M4).
     ///
-    /// A pin is not looked at: where `skynbd_engine::Engine`'s own
-    /// snapshot delete refuses a pinned ref, a retire deletes it all the
-    /// same. Nothing in SkyZFS pins `snap/T` today; a clone or a browse
-    /// that will (M3, M4) needs a check here first (D2 of the review of
-    /// #175, the lead's ruling).
+    /// A ref pinned for its commit is not deleted ([`Retired::Pinned`]; D1
+    /// of #210's review, the lead's ruling). Before each try's
+    /// transaction the ref's pins are read, and each holder's row
+    /// ([`crate::publish::pin_row_key`]): a pin whose row records another
+    /// commit was taken on the name as published before, and does not
+    /// hold this one; a pin with no row, or a row that cannot be read, is
+    /// taken to hold it (the conservative reading: a pin of SkyNBD's own,
+    /// or of a later version, holds what it pins). The refs store's
+    /// transaction cannot carry "no pin" as its condition, so the check
+    /// comes before it: a pin that lands between the check and the
+    /// transaction is not seen here. The clone closes that window from its
+    /// side, reading the ref again after its pin lands and letting the pin
+    /// go where the ref no longer names the commit
+    /// (`skyzfsd`'s `clone::place`); what is left is a pin whose re-read
+    /// also comes before the transaction lands, recorded as bounded.
     async fn retire(&mut self, name: &str, commit: CommitHash) -> Result<Retired, RemoteError>;
 
     /// Drop the writes not committed.
@@ -230,6 +260,31 @@ impl<S, R> EngineRemote<S, R> {
         self.engine
             .as_mut()
             .ok_or_else(|| RemoteError::Volume("no engine is open: observe first".into()))
+    }
+}
+
+impl<S, R: RefStore> EngineRemote<S, R> {
+    /// The holders of the pins on `ref_name` (`snap/<name>`) that hold
+    /// `commit`: every pin but one whose row records another commit
+    /// ([`Remote::retire`]).
+    async fn pinned_for(
+        &self,
+        name: &str,
+        ref_name: &str,
+        commit: CommitHash,
+    ) -> Result<Vec<String>, RemoteError> {
+        let mut holding = Vec::new();
+        for holder in self.refs.pins(self.vol, ref_name).await? {
+            let row = self
+                .refs
+                .meta_get(self.vol, &pin_row_key(name, &holder))
+                .await?;
+            let pinned = row.as_deref().and_then(decode_pin_row);
+            if pinned.is_none_or(|pinned| pinned == commit) {
+                holding.push(holder);
+            }
+        }
+        Ok(holding)
     }
 }
 
@@ -300,7 +355,8 @@ where
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> Result<CommitHash, RemoteError> {
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
         let engine = self.engine()?;
         engine.set_group(Some(cut.group));
         // The row names the commit it lands with: the engine knows the
@@ -309,10 +365,16 @@ where
             vec![RefOp::MetaCas {
                 key: ROW_KEY.into(),
                 expected,
-                value: row::encode(&cut, &commit),
+                value: row::encode_with(&cut, &commit, token.as_ref()),
             }]
         };
-        Ok(engine.commit_naming(CommitKind::Flush, ops).await?)
+        let commit = engine.commit_naming(CommitKind::Flush, ops).await?;
+        // The engine's head is the commit now: its parent is the head the
+        // swap went onto (S2 of #207's review).
+        Ok(Landed {
+            commit,
+            parent: engine.head_parent(),
+        })
     }
 
     async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {
@@ -378,6 +440,10 @@ where
             };
             if value.commit != commit {
                 return Ok(Retired::Other(value.commit));
+            }
+            let holders = self.pinned_for(name, &ref_name, commit).await?;
+            if !holders.is_empty() {
+                return Ok(Retired::Pinned(holders));
             }
             let ops = vec![
                 RefOp::CasRef {

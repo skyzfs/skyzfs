@@ -30,7 +30,7 @@ def cases(impl='reference'):
 RC = ('pin_refused_read_commit_taken_over', 'pin_refused_write_commit_taken_over',
       'pin_refused_flush_commit_taken_over', 'pin_refused_commit_at_a_stop_ends_8',
       'pin_refused_fetch_at_a_start_gives_up_9', 'pin_refused_fetch_at_a_take_over_gives_up_9',
-      'pin_forced_stop_ends_11')
+      'pin_forced_stop_ends_11', 'pin_queue_hold_stops_in_order')
 
 
 def as_expected(impl='reference'):
@@ -802,12 +802,15 @@ class RefusedCommit(unittest.TestCase):
             self.assertEqual(dc.EXPECTED[name][0], 'e', name)
 
 
+FS = ('pin_forced_stop_ends_11', 'ctl_forced_stop_with_a_queue_hold', 'pin_queue_hold_stops_in_order')
+
+
 class ForcedStop(unittest.TestCase):
-    """Check e's forced stop (M3.1c): the pin PASS and the control FAIL on the daemon, both WAITING on the stand-in."""
+    """Check e's forced stop (M3.1c): the pins PASS and the control FAIL on the daemon, all WAITING on the stand-in."""
 
     def test_the_stand_in_waits(self):
         r = as_expected('reference')
-        for name in ('pin_forced_stop_ends_11', 'ctl_forced_stop_with_a_queue_hold'):
+        for name in FS:
             self.assertEqual(r[name].split(':')[0], 'WAITING', name)
         self.assertEqual(dc.judge(r, ALL)[1:], ([], []))
 
@@ -832,8 +835,23 @@ class ForcedStop(unittest.TestCase):
         r['pin_forced_stop_ends_11'] = 'WAITING: the stand-in has no test hooks'
         self.assertEqual(len(dc.judge(r, ALL, 'daemon')[2]), 1)
 
+    def test_a_queue_hold_that_is_not_let_go_differs(self):
+        # #209's review, S1: the control's own run judges the orderly stop.
+        r = as_expected('daemon')
+        r['pin_queue_hold_stops_in_order'] = 'FAIL: SIGTERM while a read was held in the queue; serve ended with exit 11'
+        _, differs, errors = dc.judge(r, ALL, 'daemon')
+        self.assertEqual(errors, [])
+        self.assertEqual(len(differs), 1)
+        self.assertIn('pin_queue_hold_stops_in_order: expected PASS, got FAIL', differs[0])
+
+    def test_the_controls_text_says_what_is_judged(self):
+        # #209's review, D1: the control's line is the pin's test failing, not the orderly stop.
+        text = dc.EXPECTED['ctl_forced_stop_with_a_queue_hold'][3]
+        self.assertIn("the pin's test fails", text)
+        self.assertNotIn('stops in order with 0', text)
+
     def test_they_are_check_e(self):
-        for name in ('pin_forced_stop_ends_11', 'ctl_forced_stop_with_a_queue_hold'):
+        for name in FS:
             self.assertEqual(dc.EXPECTED[name][0], 'e', name)
 
 

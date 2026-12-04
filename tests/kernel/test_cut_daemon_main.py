@@ -968,6 +968,10 @@ class Courses(unittest.TestCase):
         for bad in ('ab', 'ab' * 32 + '\tx'):
             with self.assertRaises(cdc.RigError):
                 cdc.read_row(row_file(cut, commit=bad), 'x')
+        # A row of version 3 (a cache volume's) adds row_token, which
+        # read_row passes over: the cut and commit read as before.
+        got = cdc.read_row(row_file(cut, commit='ab' * 32) + 'row_token\t' + '0f' * 16 + '\n', 'x')
+        self.assertEqual((got['cut'], got['commit']), (cut, 'ab' * 32))
 
     def test_a_rows_commit_against_head(self):
         """A row of version 2 (F1) of the daemon's names the commit at head

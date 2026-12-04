@@ -136,6 +136,14 @@ pub fn retired_reply(answer: &Result<Retired, RetireRefused>) -> Reply {
                 hex(commit)
             ),
         ),
+        Ok(Retired::Pinned(holders)) => Reply::Refused(
+            Code::Pinned,
+            format!(
+                "snap/T names the request's commit and is pinned for it by {}; it is left as \
+                 it is",
+                holders.join(", ")
+            ),
+        ),
         Err(RetireRefused::Stopped) => Reply::Refused(
             Code::Stopped,
             "the uploader steps no more; nothing was retired".into(),

@@ -759,6 +759,8 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --hold-read-in-store 60:4096",
         "create --dir /v/a --size 1048576 --base-pattern 1",
         "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
+        "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \
+         --kill-at pin",
     ] {
         assert!(
             matches!(plain(hook), Err(UsageError::TestOnly(_))),
@@ -890,7 +892,12 @@ fn help_names_the_oldest_kernel_and_the_flags() {
 /// hooks a daemon takes.
 #[test]
 fn a_build_with_the_hooks_lists_them() {
-    for opt in CREATE.iter().chain(SERVE).filter(|opt| opt.hook) {
+    for opt in CREATE
+        .iter()
+        .chain(CLONE)
+        .chain(SERVE)
+        .filter(|opt| opt.hook)
+    {
         assert!(
             HOOKS_USAGE.contains(&format!("[{} ", opt.name))
                 || HOOKS_USAGE.contains(&format!("[{}]", opt.name))
@@ -1087,6 +1094,96 @@ fn volume_and_read_name_what_they_ask() {
     }
 }
 
+/// `clone`: the clone's place (all three options), the source's name by
+/// create's rule for a name, the snapshot's by publish's, and an optional
+/// file for the manifest. The ids are the names'.
+#[test]
+fn clone_takes_a_place_a_source_and_a_snapshot() {
+    let place = "--endpoint http://h:9000 --bucket b --volume pg-2";
+    let line = format!("clone --dir /v/b {place} --from pg-1 --snapshot t.1");
+    match plain(&line) {
+        Ok(Command::Clone(cloning)) => {
+            assert_eq!(cloning.dir, Path::new("/v/b"));
+            assert_eq!(cloning.run_dir, Path::new(DEFAULT_RUN_DIR));
+            assert_eq!(
+                cloning.remote,
+                Remote::new("http://h:9000", "b", "pg-2").expect("a place")
+            );
+            assert_eq!(
+                cloning.source,
+                crate::clone::Source {
+                    name: "pg-1".into(),
+                    id: crate::remote::volume_id("pg-1"),
+                    snapshot: "t.1".into(),
+                    without_manifest: false,
+                }
+            );
+            assert_eq!(cloning.manifest_out, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    match plain(&format!(
+        "clone --dir /v/b {place} --from pg-1 --snapshot t --manifest-out /m/f --run-dir /r"
+    )) {
+        Ok(Command::Clone(cloning)) => {
+            assert_eq!(cloning.manifest_out.as_deref(), Some(Path::new("/m/f")));
+            assert_eq!(cloning.run_dir, Path::new("/r"));
+            assert!(!cloning.source.without_manifest);
+            assert_eq!(Command::Clone(cloning).name(), "clone");
+        }
+        other => panic!("{other:?}"),
+    }
+    match plain(&format!(
+        "clone --dir /v/b {place} --from pg-1 --snapshot t --without-manifest"
+    )) {
+        Ok(Command::Clone(cloning)) => assert!(cloning.source.without_manifest),
+        other => panic!("{other:?}"),
+    }
+    let rest = "--from pg-1 --snapshot t";
+    for (line, missing) in [
+        (format!("clone {place} {rest}"), "--dir"),
+        (
+            format!("clone --dir /v/b --bucket b --volume v {rest}"),
+            "--endpoint",
+        ),
+        (
+            format!("clone --dir /v/b --endpoint http://h --volume v {rest}"),
+            "--bucket",
+        ),
+        (
+            format!("clone --dir /v/b --endpoint http://h --bucket b {rest}"),
+            "--volume",
+        ),
+        (format!("clone --dir /v/b {place} --snapshot t"), "--from"),
+        (
+            format!("clone --dir /v/b {place} --from pg-1"),
+            "--snapshot",
+        ),
+    ] {
+        assert_eq!(plain(&line), Err(UsageError::Missing(missing)), "{line}");
+    }
+    for bad in [
+        "--from -a --snapshot t".to_string(),
+        "--from a/b --snapshot t".to_string(),
+        format!("--from {} --snapshot t", "v".repeat(64)),
+        "--from pg-1 --snapshot a/b".to_string(),
+        format!("--from pg-1 --snapshot {}", "t".repeat(129)),
+        "--from pg-1 --snapshot t --size 1048576".to_string(),
+    ] {
+        assert!(
+            matches!(
+                plain(&format!("clone --dir /v/b {place} {bad}")),
+                Err(UsageError::Value(..) | UsageError::Unknown(_))
+            ),
+            "{bad}"
+        );
+    }
+    assert!(matches!(
+        plain(&format!("clone --dir /v/b {place} --from=pg-1 --snapshot=")),
+        Err(UsageError::Value(..))
+    ));
+}
+
 /// `create --cache-of-head` (a test hook, M3.1c's rigs) takes its base
 /// from object storage: it needs the place, and takes neither
 /// `--zero-fill` nor `--base-pattern`, whose blocks would not be the
@@ -1119,4 +1216,53 @@ fn create_cache_of_head_needs_a_place_and_no_pattern() {
         );
     }
     assert!(HOOKS_USAGE.contains("[--cache-of-head]"));
+}
+
+/// `clone --kill-at STEP` (test hooks): each of the eight steps by its
+/// name, as the hooks' list names them; any other is a usage error, and
+/// so is `manifest` without `--manifest-out`, which no clone reaches (S7
+/// of #210's review).
+#[test]
+fn clone_kill_at_takes_each_step_by_its_name() {
+    let line = "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t";
+    for step in crate::clone::Step::ALL {
+        let out = if step == crate::clone::Step::Manifest {
+            " --manifest-out /m"
+        } else {
+            ""
+        };
+        match hooked(&format!("{line}{out} --kill-at {}", step.name())) {
+            Ok(Command::Clone(cloning)) => assert_eq!(cloning.kill_at, Some(step)),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            HOOKS_USAGE.contains(&format!("|{}|", step.name()))
+                || HOOKS_USAGE.contains(&format!(" {}|", step.name()))
+                || HOOKS_USAGE.contains(&format!("|{}]", step.name())),
+            "{} is not listed",
+            step.name()
+        );
+    }
+    match hooked(line) {
+        Ok(Command::Clone(cloning)) => assert_eq!(cloning.kill_at, None),
+        other => panic!("{other:?}"),
+    }
+    for bad in ["upload", "Pin", "head:1", "swap:1"] {
+        assert!(
+            matches!(
+                hooked(&format!("{line} --kill-at {bad}")),
+                Err(UsageError::Value(..))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert!(hooked(&format!("{line} --kill-at")).is_err());
+    match hooked(&format!("{line} --kill-at manifest")) {
+        Err(UsageError::Value(name, why)) => {
+            assert_eq!(name, "--kill-at");
+            assert!(why.contains("without --manifest-out"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(HOOKS_USAGE.contains("(manifest with --manifest-out only)"));
 }

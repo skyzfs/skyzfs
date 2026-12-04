@@ -1411,3 +1411,805 @@ mod channel {
         assert!(!out.exists());
     }
 }
+
+const CLONE_SIZE: u64 = 8 << 20;
+const LABEL: u64 = 256 << 10;
+
+fn cloning(dir: &Path, run_dir: &Path, manifest_out: Option<PathBuf>) -> Cloning {
+    let from = "pg-data";
+    Cloning {
+        dir: dir.into(),
+        run_dir: run_dir.into(),
+        remote: Remote::new("http://127.0.0.1:9000", "volumes", "pg-clone").expect("a place"),
+        source: Source {
+            name: from.into(),
+            id: crate::remote::volume_id(from),
+            snapshot: "t".into(),
+            without_manifest: false,
+        },
+        manifest_out,
+        kill_at: None,
+    }
+}
+
+/// What a clone in object storage gives: made or found, of `size`
+/// bytes, its first commit `[9; 32]`, the snapshot's commit `[3; 32]`,
+/// and the four labels, each of its own byte.
+fn cloned(placed: Placed, size: u64) -> (Cloned, Labels) {
+    let manifest = b"skyzfs-manifest 1\n".to_vec();
+    let row = skyzfs_upload::publish::SnapRow {
+        cut: skyzfs_local::inplace::CommittedCut {
+            state: [1; 16],
+            number: 3,
+            group: 7,
+        },
+        commit: [3; 32],
+        snap: skynbd_types::SnapId(ulid::Ulid::from(5u128)),
+        manifest_len: manifest.len() as u32,
+        manifest_hash: *blake3::hash(&manifest).as_bytes(),
+    };
+    let at = [0, LABEL, size - 2 * LABEL, size - LABEL];
+    let labels = at
+        .iter()
+        .enumerate()
+        .map(|(i, at)| (*at, vec![0x51 + i as u8; LABEL as usize]))
+        .collect();
+    (
+        Cloned {
+            placed,
+            base: [9; 32],
+            size,
+            commit: [3; 32],
+            row,
+            manifest,
+        },
+        labels,
+    )
+}
+
+/// `clone`: the clone in object storage first, then the manifest, then
+/// a `cache` volume of the clone's size whose base is the clone's first
+/// commit and whose image holds the labels given, then its place in the
+/// file `remote`. The line names the place, the snapshot and its commit.
+#[test]
+fn clone_makes_it_in_object_storage_first_then_a_cache_volume_with_its_labels() {
+    use std::os::unix::fs::PermissionsExt;
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let manifest = keep.path().join("manifest");
+    let asked = cloning(&dir, &run_dir, Some(manifest.clone()));
+    let mut asked_for = None;
+    let output = clone_placed(
+        &asked,
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |remote, source| {
+            assert!(!dir.exists(), "the clone in object storage comes first");
+            assert!(!manifest.exists(), "and the manifest after it");
+            asked_for = Some((remote.clone(), source.clone()));
+            Ok(cloned(Placed::Made, CLONE_SIZE))
+        },
+    );
+    assert_eq!(
+        (output.exit, output.err.as_str()),
+        (Exit::Done, ""),
+        "{output:?}"
+    );
+    assert_eq!(
+        asked_for,
+        Some((asked.remote.clone(), asked.source.clone()))
+    );
+    assert_eq!(crate::remote::read(&dir), Ok(Some(asked.remote.clone())));
+    let (given, labels) = cloned(Placed::Made, CLONE_SIZE);
+    assert_eq!(
+        crate::clone::record::read(&dir),
+        Ok(Some(crate::clone::record::Record::of(
+            &asked.remote.name,
+            &asked.source,
+            &given,
+            *b"0123456789abcdef"
+        )))
+    );
+    assert_eq!(
+        std::fs::read(&manifest).expect("the manifest"),
+        given.manifest
+    );
+    let mode = std::fs::metadata(&manifest)
+        .expect("its mode")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!keep.path().join("manifest.new").exists());
+    let opened = open(&dir).expect("the store opens what clone made");
+    assert_eq!(
+        opened.cache_base(),
+        Some([9; 32]),
+        "a cache volume of the clone's first commit"
+    );
+    let image = std::fs::read(dir.join(skyzfs_local::store::HOME_NAME)).expect("the image");
+    assert_eq!(image.len() as u64, CLONE_SIZE);
+    for (at, data) in &labels {
+        let at = *at as usize;
+        assert_eq!(image[at..at + data.len()], data[..], "the label at {at}");
+    }
+    let remote = &asked.remote;
+    assert!(
+        output.out.starts_with(&format!(
+            "cloned {}: {CLONE_SIZE} bytes, volume 30313233343536373839616263646566, identity ",
+            dir.display()
+        )),
+        "{}",
+        output.out
+    );
+    assert!(
+        output.out.ends_with(&format!(
+            ", in object storage {remote} (made), a clone of the snapshot t of pg-data at commit \
+             {}\n",
+            "03".repeat(32)
+        )),
+        "{}",
+        output.out
+    );
+
+    // Found where a clone was cut off: said so. No manifest asked, none
+    // written.
+    let again = keep.path().join("again");
+    let output = clone_placed(
+        &cloning(&again, &run_dir, None),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Found, CLONE_SIZE)),
+    );
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert!(
+        output.out.contains("(found as a clone left it)") && !output.out.contains("best effort"),
+        "{}",
+        output.out
+    );
+
+    // A snapshot with no manifest (cloned with --without-manifest): an
+    // empty file, and the line says best effort.
+    let bare = keep.path().join("bare");
+    let empty = keep.path().join("empty-manifest");
+    let output = clone_placed(
+        &cloning(&bare, &run_dir, Some(empty.clone())),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| {
+            let (mut cloned, labels) = cloned(Placed::Made, CLONE_SIZE);
+            cloned.manifest.clear();
+            Ok((cloned, labels))
+        },
+    );
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert!(
+        output
+            .out
+            .ends_with(", with no manifest: best effort, and no restore can be made from it\n"),
+        "{}",
+        output.out
+    );
+    assert_eq!(std::fs::read(&empty).expect("the manifest"), b"");
+    assert_eq!(open(&again).expect("opens").cache_base(), Some([9; 32]));
+}
+
+/// A clone refused in object storage is exit 1, says why, and makes
+/// nothing: no directory, no manifest.
+#[test]
+fn clone_refused_in_object_storage_makes_nothing() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let manifest = keep.path().join("manifest");
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, Some(manifest.clone())),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| {
+            Err(NotCloned::Refused(
+                "the snapshot t of pg-data is not published".into(),
+            ))
+        },
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("not cloned")
+            && output.err.contains("is not published")
+            && !output.err.contains("the same command takes it again"),
+        "{}",
+        output.err
+    );
+    assert!(output.out.is_empty());
+    assert!(!dir.exists());
+    assert!(!manifest.exists());
+}
+
+/// A failure after the clone was placed in object storage (its labels
+/// unread, or the limit run out) makes nothing in the directory and says
+/// that the clone is kept for the same command (S2 of #210's review).
+#[test]
+fn clone_that_fails_after_its_place_says_the_clone_is_kept() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let manifest = keep.path().join("manifest");
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, Some(manifest.clone())),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| {
+            Err(NotCloned::Placed(
+                "reading the pool's label 0 at 0: the store is gone".into(),
+            ))
+        },
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("label 0")
+            && output.err.contains("Nothing was made in")
+            && output
+                .err
+                .contains("is in object storage, and the same command takes it again"),
+        "{}",
+        output.err
+    );
+    assert!(output.out.is_empty());
+    assert!(!dir.exists());
+    assert!(!manifest.exists());
+}
+
+/// Past the clone in object storage, a failure makes nothing in the
+/// directory that it can avoid and says that the clone is kept for the
+/// same command: a manifest that cannot be written (before the
+/// directory), a size that is no whole number of MiB, a directory that
+/// holds a volume with no clone's record (refused by name, before the
+/// manifest; the volume is left as it was, with no file `remote`).
+#[test]
+fn clone_refused_here_keeps_the_clone_in_object_storage_and_says_so() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let kept = "is in object storage, and the same command takes it again";
+
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, Some(keep.path().join("none/manifest"))),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("writing the snapshot's manifest") && output.err.contains(kept),
+        "{}",
+        output.err
+    );
+    assert!(!dir.exists());
+
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, None),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Made, CLONE_SIZE + 4096)),
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("not a whole number of MiB") && output.err.contains(kept),
+        "{}",
+        output.err
+    );
+    assert!(!dir.exists());
+
+    let first = create(
+        &creating(&dir, &run_dir, 8 << 20, None),
+        [1; 16],
+        Some(BOOT),
+    );
+    assert_eq!(first.exit, Exit::Done);
+    let manifest = keep.path().join("manifest");
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, Some(manifest.clone())),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+    );
+    assert_eq!(output.exit, Exit::Error, "{output:?}");
+    assert!(
+        output.err.contains("holds a volume with no clone's record")
+            && output.err.contains("Clone into another directory")
+            && output.err.contains("would lose that volume's data")
+            && output.err.contains("Nothing was done")
+            && output.err.contains(kept),
+        "{}",
+        output.err
+    );
+    assert!(!manifest.exists(), "the directory is looked at first");
+    assert_eq!(crate::clone::record::read(&dir), Ok(None));
+    assert_eq!(crate::remote::read(&dir), Ok(None));
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("dir")).expect("read");
+    assert_eq!(volume.id, [1; 16]);
+}
+
+/// A file `remote` that cannot be written fails the clone, which says
+/// that the volume was made and could not be served, and what to do.
+#[test]
+fn clone_whose_place_cannot_be_written_says_so() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let output = clone_with(
+        &cloning(&dir, &run_dir, None),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+        |_, _| Err(io::Error::other("no space")),
+        |_| {},
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("could not be served")
+            && output.err.contains("no space")
+            && output.err.contains("The same command writes it")
+            && output.err.contains("the same command takes it again")
+            && !output.err.contains("  "),
+        "{}",
+        output.err
+    );
+    assert_eq!(crate::remote::read(&dir), Ok(None));
+    assert!(
+        matches!(crate::clone::record::read(&dir), Ok(Some(_))),
+        "the record comes before the place"
+    );
+}
+
+/// `clone --kill-at` (test hooks): `clone` tells of each step in the
+/// directory right after it, in order: the manifest's (where one is
+/// asked for), the record's, the volume's; then writes `remote`.
+#[test]
+fn clone_tells_of_each_step_in_the_directory_in_order() {
+    use std::cell::RefCell;
+    for manifest_out in [true, false] {
+        let keep = tempfile::tempdir().expect("a directory");
+        let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+        let manifest = manifest_out.then(|| keep.path().join("manifest"));
+        let steps = RefCell::new(Vec::new());
+        let output = clone_with(
+            &cloning(&dir, &run_dir, manifest.clone()),
+            *b"0123456789abcdef",
+            Some(BOOT),
+            |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+            |dir, remote| {
+                steps.borrow_mut().push("remote".to_owned());
+                crate::remote::write(dir, remote)
+            },
+            |step| {
+                // Each is told once its own work is there.
+                let there = match step {
+                    Step::Manifest => manifest.as_ref().is_some_and(|path| path.exists()),
+                    Step::Volume => dir.join(skyzfs_local::volume::VOLUME_NAME).exists(),
+                    // The record is there before the volume.
+                    Step::Record => {
+                        crate::clone::record::read(&dir).is_ok_and(|r| r.is_some())
+                            && !dir.join(skyzfs_local::volume::VOLUME_NAME).exists()
+                    }
+                    _ => false,
+                };
+                assert!(there, "{step:?}");
+                steps.borrow_mut().push(step.name().to_owned());
+            },
+        );
+        assert_eq!(output.exit, Exit::Done, "{}", output.err);
+        let mut expected = vec!["record", "volume", "remote"];
+        if manifest_out {
+            expected.insert(0, "manifest");
+        }
+        assert_eq!(
+            steps.into_inner(),
+            expected,
+            "manifest asked: {manifest_out}"
+        );
+    }
+}
+
+/// Run `clone` and cut it off right at `at`, as `clone --kill-at` does
+/// with a `kill -9` (here a panic, caught, that leaves what the step
+/// left).
+fn clone_cut_off_at(asked: &Cloning, id: [u8; 16], size: u64, at: Step) {
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        clone_with(
+            asked,
+            id,
+            Some(BOOT),
+            |_, _| Ok(cloned(Placed::Made, size)),
+            crate::remote::write,
+            |step| {
+                if step == at {
+                    panic!("cut off at {step:?}");
+                }
+            },
+        )
+    }));
+    assert!(cut.is_err(), "the clone reached {at:?}");
+}
+
+/// The lead's ruling on #210, after the testing session's kill course:
+/// a clone cut off at each of its steps in the directory is finished by
+/// the same command run again. Cut off at the manifest or at its record,
+/// the volume is made then; cut off at the volume, the volume is found
+/// as it was left (the same id), its file `remote` written, and the line
+/// says so. Either way the directory ends as a clone that was never cut
+/// off: its record, its place, a cache volume of the clone's base.
+#[test]
+fn a_clone_cut_off_at_each_step_here_is_finished_by_the_same_command() {
+    let first = *b"0123456789abcdef";
+    let second = *b"fedcba9876543210";
+    for at in [Step::Manifest, Step::Record, Step::Volume] {
+        let keep = tempfile::tempdir().expect("a directory");
+        let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+        let asked = cloning(&dir, &run_dir, Some(keep.path().join("manifest")));
+        clone_cut_off_at(&asked, first, CLONE_SIZE, at);
+        assert_eq!(crate::remote::read(&dir), Ok(None), "{at:?}");
+        let volume_there = dir.join(skyzfs_local::volume::VOLUME_NAME).exists();
+        assert_eq!(volume_there, at == Step::Volume, "{at:?}");
+
+        let again = clone_with(
+            &asked,
+            second,
+            Some(BOOT),
+            |_, _| Ok(cloned(Placed::Found, CLONE_SIZE)),
+            crate::remote::write,
+            |_| {},
+        );
+        assert_eq!(again.exit, Exit::Done, "{at:?}: {}", again.err);
+        assert_eq!(
+            again.out.contains("found as the same command left it"),
+            at == Step::Volume,
+            "{at:?}: {}",
+            again.out
+        );
+        assert_eq!(crate::remote::read(&dir), Ok(Some(asked.remote.clone())));
+        let (given, _) = cloned(Placed::Found, CLONE_SIZE);
+        let id = if at == Step::Volume { first } else { second };
+        assert_eq!(
+            crate::clone::record::read(&dir),
+            Ok(Some(Record::of(
+                &asked.remote.name,
+                &asked.source,
+                &given,
+                id
+            )))
+        );
+        assert!(!dir.join(crate::clone::record::CLONE_NEW).exists());
+        let volume =
+            skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("dir")).expect("read");
+        assert_eq!(volume.id, id, "{at:?}");
+        assert!(again.out.contains(&hex(&id)), "{}", again.out);
+        assert_eq!(volume.size, CLONE_SIZE);
+        assert_eq!(open(&dir).expect("opens").cache_base(), Some([9; 32]));
+    }
+}
+
+/// A clone run again over one that was finished is done, with nothing
+/// written: its place is there, so it takes no lock, and a volume being
+/// served (its lock held) does not refuse it. A file `remote` that names
+/// another place is refused, and left as it is.
+#[test]
+fn a_finished_clone_run_again_is_done_and_another_place_is_refused() {
+    use std::cell::Cell;
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let asked = cloning(&dir, &run_dir, None);
+    let made = clone_placed(&asked, *b"0123456789abcdef", Some(BOOT), |_, _| {
+        Ok(cloned(Placed::Made, CLONE_SIZE))
+    });
+    assert_eq!(made.exit, Exit::Done, "{}", made.err);
+
+    let served = FsDir::new(&dir).expect("dir");
+    let lock = inplace::lock(&served).expect("the volume's lock");
+    let wrote = Cell::new(false);
+    let again = clone_with(
+        &asked,
+        *b"fedcba9876543210",
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Found, CLONE_SIZE)),
+        |_, _| {
+            wrote.set(true);
+            Ok(())
+        },
+        |_| {},
+    );
+    assert_eq!(again.exit, Exit::Done, "{}", again.err);
+    assert!(!wrote.get(), "nothing is written");
+    assert!(
+        again.out.contains(&hex(b"0123456789abcdef"))
+            && again.out.contains("found as the same command left it"),
+        "{}",
+        again.out
+    );
+    drop(lock);
+
+    let elsewhere = Remote::new("http://127.0.0.1:9000", "volumes", "pg-other").expect("a place");
+    crate::remote::write(&dir, &elsewhere).expect("written");
+    let refused = clone_with(
+        &asked,
+        *b"fedcba9876543210",
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Found, CLONE_SIZE)),
+        crate::remote::write,
+        |_| {},
+    );
+    assert_eq!(refused.exit, Exit::Error);
+    assert!(
+        refused.err.contains("names") && refused.err.contains("Nothing was done"),
+        "{}",
+        refused.err
+    );
+    assert_eq!(crate::remote::read(&dir), Ok(Some(elsewhere)));
+}
+
+/// What a directory holds that this clone did not leave is refused by
+/// name, before the manifest, and left as it was: another clone's record
+/// with no volume (it was cut off there), another clone's volume and
+/// record, and this clone's record beside a volume of another size.
+/// Each says the clone is kept in object storage.
+#[test]
+fn what_this_clone_did_not_leave_here_is_refused_and_left() {
+    let kept = "is in object storage, and the same command takes it again";
+    let (given, _) = cloned(Placed::Made, CLONE_SIZE);
+    let other = |dir: &Path, run_dir: &Path| Cloning {
+        remote: Remote::new("http://127.0.0.1:9000", "volumes", "pg-other").expect("a place"),
+        ..cloning(dir, run_dir, None)
+    };
+
+    // Another clone's record, no volume.
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    clone_cut_off_at(&other(&dir, &run_dir), [1; 16], CLONE_SIZE, Step::Record);
+    let manifest = keep.path().join("manifest");
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, Some(manifest.clone())),
+        [2; 16],
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output
+            .err
+            .contains("holds the record of the clone pg-other")
+            && output.err.contains("and no volume")
+            && output
+                .err
+                .contains(&format!("remove {}", dir.join(CLONE).display()))
+            && output.err.contains(kept),
+        "{}",
+        output.err
+    );
+    assert!(!manifest.exists());
+    assert!(!dir.join(skyzfs_local::volume::VOLUME_NAME).exists());
+    assert_eq!(
+        crate::clone::record::read(&dir),
+        Ok(Some(Record::of(
+            "pg-other",
+            &cloning(&dir, &run_dir, None).source,
+            &given,
+            [1; 16]
+        )))
+    );
+
+    // Another clone's volume and record.
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let made = clone_placed(&other(&dir, &run_dir), [1; 16], Some(BOOT), |_, _| {
+        Ok(cloned(Placed::Made, CLONE_SIZE))
+    });
+    assert_eq!(made.exit, Exit::Done, "{}", made.err);
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, None),
+        [2; 16],
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("holds the clone pg-other")
+            && output.err.contains("not this clone")
+            && output.err.contains(kept),
+        "{}",
+        output.err
+    );
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("dir")).expect("read");
+    assert_eq!(volume.id, [1; 16]);
+
+    // This clone's record, beside a volume of another size.
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let asked = cloning(&dir, &run_dir, None);
+    clone_cut_off_at(&asked, [1; 16], 2 * CLONE_SIZE, Step::Volume);
+    let output = clone_placed(&asked, [2; 16], Some(BOOT), |_, _| {
+        Ok(cloned(Placed::Found, CLONE_SIZE))
+    });
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("not the cache volume of")
+            && output.err.contains(&format!("Remove {}", dir.display()))
+            && output.err.contains(kept),
+        "{}",
+        output.err
+    );
+    assert_eq!(crate::remote::read(&dir), Ok(None));
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("dir")).expect("read");
+    assert_eq!((volume.id, volume.size), ([1; 16], 2 * CLONE_SIZE));
+
+    // This clone's record, beside the volume it names, of the clone's
+    // size, but a complete volume, not a cache one (S13 of #210's
+    // review: the size alone does not decide).
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    std::fs::create_dir(&dir).expect("made");
+    let config = VolumeConfig {
+        volume: [1; 16],
+        size_mib: CLONE_SIZE >> 20,
+        base: Base::Empty,
+        write_unit: system_write_unit(),
+    };
+    inplace::create(&FsDir::new(&dir).expect("the directory"), &config).expect("create");
+    let asked = cloning(&dir, &run_dir, None);
+    crate::clone::record::write(
+        &dir,
+        &Record::of(&asked.remote.name, &asked.source, &given, [1; 16]),
+    )
+    .expect("written");
+    let output = clone_placed(&asked, [2; 16], Some(BOOT), |_, _| {
+        Ok(cloned(Placed::Found, CLONE_SIZE))
+    });
+    assert_eq!(output.exit, Exit::Error, "{}", output.out);
+    assert!(
+        output.err.contains("beside a Complete volume of")
+            && output.err.contains("not the cache volume of")
+            && output.err.contains(kept),
+        "{}",
+        output.err
+    );
+    assert_eq!(crate::remote::read(&dir), Ok(None));
+}
+
+/// Another clone into the same directory at the same time, whose record
+/// lands over this one's between this clone's look and its volume: the
+/// volume is not taken as this clone's, `remote` is not written, and the
+/// clone says what happened and what to do. Nor is it taken by the other
+/// clone, whose record it is beside, when that one's command is run
+/// again (#210's review, N6), however alike the two clones' volumes are
+/// (here the same size and base): the record names the volume its own
+/// command made, and this one is not it.
+#[test]
+fn a_record_written_over_as_the_volume_is_made_is_refused() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let asked = cloning(&dir, &run_dir, None);
+    let (given, _) = cloned(Placed::Made, CLONE_SIZE);
+    let theirs = Record::of("pg-other", &asked.source, &given, [2; 16]);
+    let output = clone_with(
+        &asked,
+        [1; 16],
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+        crate::remote::write,
+        |step| {
+            if step == Step::Record {
+                crate::clone::record::write(&dir, &theirs).expect("written");
+            }
+        },
+    );
+    assert_eq!(output.exit, Exit::Error);
+    assert!(
+        output.err.contains("no longer this clone's")
+            && output.err.contains("at the same time")
+            && output.err.contains(&format!("Remove {}", dir.display())),
+        "{}",
+        output.err
+    );
+    assert_eq!(crate::remote::read(&dir), Ok(None));
+
+    // The other clone's command, run again.
+    let other = Cloning {
+        remote: Remote::new("http://127.0.0.1:9000", "volumes", "pg-other").expect("a place"),
+        ..cloning(&dir, &run_dir, None)
+    };
+    let again = clone_placed(&other, [3; 16], Some(BOOT), |_, _| {
+        Ok(cloned(Placed::Found, CLONE_SIZE))
+    });
+    assert_eq!(again.exit, Exit::Error, "{}", again.out);
+    assert!(
+        again.err.contains(&format!(
+            "the volume beside it is {}, not {}, the one the record names",
+            hex(&[1; 16]),
+            hex(&[2; 16])
+        )) && again.err.contains("another clone was made into")
+            && again.err.contains(&format!("Remove {}", dir.display()))
+            && again.err.contains("Nothing was done"),
+        "{}",
+        again.err
+    );
+    assert_eq!(crate::remote::read(&dir), Ok(None));
+    assert_eq!(crate::clone::record::read(&dir), Ok(Some(theirs)));
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("dir")).expect("read");
+    assert_eq!(volume.id, [1; 16]);
+}
+
+/// A directory with no volume that holds a file neither a clone nor a
+/// create leaves, or a volume of the log store, is refused before the
+/// manifest and before the clone's record, and left exactly as it was
+/// (#210's review, N5): the refusal says nothing was done, and nothing
+/// was. A directory that holds only a clone's own leftover `clone.new`
+/// is not refused.
+#[test]
+fn a_directory_of_somebody_else_is_refused_before_the_record() {
+    let listing = |dir: &Path| {
+        let mut names: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .expect("listed")
+            .map(|entry| {
+                let entry = entry.expect("an entry");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).expect("read"))
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    for (name, says) in [
+        (
+            "notes",
+            "holds notes, which neither a clone nor a create leaves",
+        ),
+        (
+            skyzfs_local::volume::LEGACY_NAME,
+            "a volume created by a daemon with a log store",
+        ),
+    ] {
+        let keep = tempfile::tempdir().expect("a directory");
+        let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+        std::fs::create_dir(&dir).expect("made");
+        std::fs::write(dir.join(name), b"theirs").expect("written");
+        let before = listing(&dir);
+        let manifest = keep.path().join("manifest");
+        let output = clone_placed(
+            &cloning(&dir, &run_dir, Some(manifest.clone())),
+            [1; 16],
+            Some(BOOT),
+            |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+        );
+        assert_eq!(output.exit, Exit::Error, "{name}: {}", output.out);
+        assert!(
+            output.err.contains(says)
+                && output.err.contains("Nothing was done")
+                && output
+                    .err
+                    .contains("is in object storage, and the same command takes it again"),
+            "{name}: {}",
+            output.err
+        );
+        assert!(
+            output.err.starts_with("skyzfsd: ")
+                && output.err.lines().count() == 1
+                && output
+                    .err
+                    .contains("Nothing was done. The clone volume pg-clone ")
+                && output
+                    .err
+                    .ends_with(" is in object storage, and the same command takes it again\n"),
+            "one line, the kept sentence at its end (S9): {:?}",
+            output.err
+        );
+        assert_eq!(listing(&dir), before, "{name}");
+        assert!(!manifest.exists(), "{name}");
+    }
+
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    std::fs::create_dir(&dir).expect("made");
+    std::fs::write(dir.join(crate::clone::record::CLONE_NEW), b"cut").expect("written");
+    let output = clone_placed(
+        &cloning(&dir, &run_dir, None),
+        [1; 16],
+        Some(BOOT),
+        |_, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+    );
+    assert_eq!(output.exit, Exit::Done, "{}", output.err);
+    assert!(!dir.join(crate::clone::record::CLONE_NEW).exists());
+}

@@ -1216,7 +1216,7 @@ pub fn exit_of_error(e: &Error) -> i32 {
         Error::Premise(_) => exit::PREMISE,
         Error::Unsettled(_) => exit::UNSETTLED,
         Error::Stopped
-        | Error::Full
+        | Error::Full(_)
         | Error::Daemon(_)
         | Error::Zfs(_)
         | Error::Save(_)
@@ -1500,7 +1500,7 @@ fn ends_run(e: &Error) -> bool {
 /// engine goes on from such an error only by the same way, so that no
 /// path is new to the crash matrix.
 fn restarts(e: &Error) -> bool {
-    !matches!(e, Error::Full | Error::Premise(_))
+    !matches!(e, Error::Full(_) | Error::Premise(_))
 }
 
 /// What one round of `run` did ([`round_line`]).
@@ -1535,19 +1535,30 @@ pub struct Round {
     /// Whether the cap on reopens ([`REOPEN_CAP`]) held the round's
     /// reopen back (`step=held` on its `lost` line).
     pub reopen_held: bool,
+    /// How many names marked to be retired are held by clones' pins, as
+    /// known in this process ([`Agent::held_by_pins`]).
+    pub pinned: usize,
+    /// Whether every place for names being retired is taken
+    /// ([`Agent::marks_full`]).
+    pub marks_full: bool,
 }
 
 /// The line of standard output for a round of `run` (M2.T4 reads it):
 ///
 /// ```text
 /// round <n> ok|failed took_ms=<ms> late_ms=<ms> skipped=<ticks> begun=<t|-> under_way=<count>
-///   synced=<k> bound=0|1 [early_ms=<ms>] [reopen=held]
+///   synced=<k> bound=0|1 [early_ms=<ms>] [reopen=held] [pinned=<count>] [marks=full]
 /// ```
 ///
 /// on one line. `early_ms` only on a round begun before its tick
 /// ([`Round::early_ms`]), and `reopen=held` only on one whose reopen the
 /// cap held back ([`Round::reopen_held`]): a round on its tick, of a
-/// volume not lost, has the line it had before them.
+/// volume not lost, has the line it had before them. `pinned` only where
+/// names marked to be retired are held by clones' pins
+/// ([`Round::pinned`]), and `marks=full` only where every place for them
+/// is taken ([`Round::marks_full`]; the lead's rulings on N1 and L1 of
+/// #210's review): a node with no clone of its snapshots has the line it
+/// had before them.
 pub fn round_line(round: &Round) -> String {
     let early = round
         .early_ms
@@ -1557,9 +1568,15 @@ pub fn round_line(round: &Round) -> String {
     } else {
         ""
     };
+    let pinned = if round.pinned > 0 {
+        format!(" pinned={}", round.pinned)
+    } else {
+        String::new()
+    };
+    let full = if round.marks_full { " marks=full" } else { "" };
     format!(
         "round {} {} took_ms={} late_ms={} skipped={} begun={} under_way={} synced={} \
-         bound={}{early}{held}\n",
+         bound={}{early}{held}{pinned}{full}\n",
         round.n,
         if round.failed { "failed" } else { "ok" },
         round.took_ms,
@@ -1570,6 +1587,14 @@ pub fn round_line(round: &Round) -> String {
         round.synced,
         u8::from(round.bound)
     )
+}
+
+/// What `run` says on its errors at each round whose places for names
+/// being retired are all taken (L1 of #210's review, the lead's ruling:
+/// loud, at each round): `marks full, N held by pins: ...`, and with
+/// none known to be held, nothing of clones (N7 of #210's review).
+pub fn marks_full(held: usize) -> String {
+    crate::engine::marks_full(held)
 }
 
 /// `skyzfs-agent run`: a round at each tick, `every` apart on the clock
@@ -1877,7 +1902,12 @@ pub fn schedule<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
             bound,
             early_ms: (began < due).then(|| due - began),
             reopen_held,
+            pinned: agent.held_by_pins(),
+            marks_full: agent.marks_full(),
         };
+        if round.marks_full {
+            let _ = writeln!(err, "skyzfs-agent: round {n}: {}", marks_full(round.pinned));
+        }
         if let Some((line, _)) = &lost {
             let _ = out.write_all(line.as_bytes());
         }

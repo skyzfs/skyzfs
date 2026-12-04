@@ -91,22 +91,25 @@
 //! | bytes | what |
 //! |---|---|
 //! | 16..24 | the magic, `SKZPRSNT` |
-//! | 24..28 | the version, 2 |
+//! | 24..28 | the version, 3 |
 //! | 32..48 | the volume's identity |
 //! | 48..56 | the volume's blocks |
 //! | 56..64 | the table's slots |
 //! | 64..80 | the boot the marks were written in |
 //! | 80 | 1 where a base is named, else 0 |
 //! | 81 | 1 where a pending cut is named, else 0 (version 2) |
+//! | 82 | 1 where the pending cut's token is named, else 0 (version 3) |
 //! | 88..120 | the base commit, where named |
 //! | 120..136 | the pending cut's state, where named (version 2) |
 //! | 136..144 | its number |
 //! | 144..152 | its transaction group |
+//! | 152..168 | its token, where named (version 3) |
 //!
 //! Every other byte up to the checksum is zero, and a header with one
 //! that is not is refused: a later version may give it a meaning (nit
-//! 4 of #198's review). Version 1 is version 2 with no pending cut, and
-//! is read so.
+//! 4 of #198's review). Version 2 is version 3 with no token, and
+//! version 1 is version 2 with no pending cut; both are read so. A token
+//! is named only with a pending cut.
 //!
 //! **The pending cut** (M3.1c, the lead's ruling after the review's vet
 //! of comment 213052078 on b557b740). A `cache` volume's cut holds its
@@ -119,6 +122,15 @@
 //! and synced. A head that is the base, or the row's commit of the
 //! pending cut whose parent is the base, descends; nothing else does,
 //! and no history is read.
+//!
+//! **The token** (S1 of #207's review, the lead's ruling). The cut's
+//! identity alone does not tell this volume's swap from another live
+//! instance's swap of a cut with the same identity (a copy of the
+//! volume's directory started elsewhere). So the uploader draws 16
+//! random bytes for each pending record, records them here with the
+//! cut, and writes them into the row of its swap; a row is this
+//! volume's only where its token is the pending cut's. A pending cut
+//! written by version 2 has no token, and matches only a row with none.
 //!
 //! # Trust
 //!
@@ -152,14 +164,30 @@ pub(crate) const FREE: u64 = u64::MAX;
 /// The header's magic, after the page's number and sequence number.
 const MAGIC: [u8; 8] = *b"SKZPRSNT";
 
-/// This format's version, which every write carries (M3.1c): the
-/// header names the pending cut. A file of version
-/// [`VERSION_NO_PENDING`] is read too, as one that names none; a file
-/// of any other is refused.
-pub(crate) const VERSION: u32 = 2;
+/// This format's version, which every write carries: the header names
+/// the pending cut (M3.1c) and its token (S1 of #207's review). Files
+/// of [`VERSION_NO_TOKEN`] and [`VERSION_NO_PENDING`] are read too, as
+/// ones that name no token and no pending cut; a file of any other
+/// version is refused.
+pub(crate) const VERSION: u32 = 3;
+
+/// The version of M3.1c, whose header names a pending cut but no token.
+pub(crate) const VERSION_NO_TOKEN: u32 = 2;
 
 /// The version before M3.1c, whose header has no pending cut.
 pub(crate) const VERSION_NO_PENDING: u32 = 1;
+
+/// A cut recorded as pending onto a `cache` volume's base (M3.1c), with
+/// the token drawn for it (S1 of #207's review; the module docs of
+/// `inplace::present`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingCut {
+    /// The cut, by its identity.
+    pub cut: CommittedCut,
+    /// The random bytes its row carries; `None` for a pending cut that
+    /// a daemon before the token recorded.
+    pub token: Option<[u8; 16]>,
+}
 
 /// The boot no boot is: a header that names it trusts no tentative mark
 /// in any boot. An open that acknowledges a failure writes it, durably,
@@ -340,7 +368,7 @@ pub(crate) struct PresentMap {
     base: Option<[u8; 32]>,
     /// The cut recorded as about to be committed onto `base` (M3.1c),
     /// by its identity and not by a commit (see `BaseChange::Pending`).
-    pending: Option<CommittedCut>,
+    pending: Option<PendingCut>,
     slots: Vec<Slot>,
     /// The slot of each chunk that has one.
     by_chunk: BTreeMap<u64, usize>,
@@ -407,7 +435,7 @@ impl PresentMap {
             let page = copy_of(0, c);
             if page[BODY_AT..BODY_AT + 8] == MAGIC {
                 let version = u32_at(page, BODY_AT + 8);
-                if version != VERSION && version != VERSION_NO_PENDING {
+                if ![VERSION, VERSION_NO_TOKEN, VERSION_NO_PENDING].contains(&version) {
                     return Err(Unreadable::Version(version));
                 }
             }
@@ -457,9 +485,12 @@ impl PresentMap {
             }
             other => return Err(Unreadable::Format(format!("base flag {other}"))),
         };
-        // Version 1 has no pending cut, and leaves its flag zero.
-        let with_pending = u32_at(header, BODY_AT + 8) == VERSION;
-        map.pending = match header[81] {
+        // Version 1 has no pending cut and version 2 no token, and each
+        // leaves its flag zero.
+        let version = u32_at(header, BODY_AT + 8);
+        let with_pending = version != VERSION_NO_PENDING;
+        let with_token = version == VERSION;
+        let cut = match header[81] {
             0 => None,
             1 if with_pending => Some(CommittedCut {
                 state: header[120..136].try_into().unwrap_or([0; 16]),
@@ -468,15 +499,26 @@ impl PresentMap {
             }),
             other => return Err(Unreadable::Format(format!("pending flag {other}"))),
         };
+        let token = match header[82] {
+            0 => None,
+            1 if with_token && cut.is_some() => {
+                Some(header[152..168].try_into().unwrap_or([0; 16]))
+            }
+            other => return Err(Unreadable::Format(format!("token flag {other}"))),
+        };
+        map.pending = cut.map(|cut| PendingCut { cut, token });
         // Nothing else is written: bytes this version leaves zero and
         // are not are refused, which keeps them for a later version (nit
         // 4 of #198's review).
-        let mut zero = vec![(28, 32), (82, 88), (152, SUM_AT)];
+        let mut zero = vec![(28, 32), (83, 88), (168, SUM_AT)];
         if map.base.is_none() {
             zero.push((88, 120));
         }
         if map.pending.is_none() {
             zero.push((120, 152));
+        }
+        if token.is_none() {
+            zero.push((152, 168));
         }
         for (from, to) in zero {
             if header[from..to].iter().any(|&b| b != 0) {
@@ -569,14 +611,14 @@ impl PresentMap {
     }
 
     /// The cut the header names as pending onto the base (M3.1c).
-    pub(crate) fn pending(&self) -> Option<CommittedCut> {
+    pub(crate) fn pending(&self) -> Option<PendingCut> {
         self.pending
     }
 
     /// Name `cut` as the one about to be committed onto the base, before
     /// its head swap (M3.1c; [module docs](self)). The header is to be
     /// written.
-    pub(crate) fn set_pending(&mut self, cut: CommittedCut) {
+    pub(crate) fn set_pending(&mut self, cut: PendingCut) {
         self.pending = Some(cut);
         self.dirty.insert(0);
     }
@@ -923,11 +965,15 @@ impl PresentMap {
             image[80] = 1;
             image[88..120].copy_from_slice(&base);
         }
-        if let Some(pending) = self.pending {
+        if let Some(PendingCut { cut, token }) = self.pending {
             image[81] = 1;
-            image[120..136].copy_from_slice(&pending.state);
-            image[136..144].copy_from_slice(&pending.number.to_le_bytes());
-            image[144..152].copy_from_slice(&pending.group.to_le_bytes());
+            image[120..136].copy_from_slice(&cut.state);
+            image[136..144].copy_from_slice(&cut.number.to_le_bytes());
+            image[144..152].copy_from_slice(&cut.group.to_le_bytes());
+            if let Some(token) = token {
+                image[82] = 1;
+                image[152..168].copy_from_slice(&token);
+            }
         }
     }
 

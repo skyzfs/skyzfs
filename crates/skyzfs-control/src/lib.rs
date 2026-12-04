@@ -182,7 +182,10 @@
 //!   `gone`: there is no `snap/T`, so asking again after a `retired`
 //!   that went unheard reads `gone`; the agent counts both as done.
 //!   `refused other`: `snap/T` names another commit, given in the text,
-//!   and nothing is deleted. The commit's blocks and the snapshot's
+//!   and nothing is deleted. `refused pinned` (a code added in version
+//!   4, D1 of #210's review): `snap/T` names H and is pinned for H by a
+//!   clone, whose holders the text names, and nothing is deleted; it is
+//!   asked again once the clones have let their pins go. The commit's blocks and the snapshot's
 //!   manifest stay in object storage until garbage collection (M4)
 //!   finds that no ref reaches them. The request goes through the
 //!   uploader and not `look`'s client, so that its lease and its fence
@@ -251,7 +254,7 @@
 //! one [`ANSWER_LIMIT`]. For `look`,
 //! `no-answer` and `store` are object storage's (above). The other codes
 //! are a publish's refusals (`skyzfs_upload::Refusal`) and a retire's
-//! (`skyzfs_upload::RetireRefused`, and `other` above).
+//! (`skyzfs_upload::RetireRefused`, and `other` and `pinned` above).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -622,6 +625,10 @@ pub enum Code {
     Store,
     /// `retire`: `snap/T` names another commit than the request's.
     Other,
+    /// `retire` (added in version 4, D1 of #210's review): `snap/T` names
+    /// the request's commit and is pinned for it by a clone; nothing was
+    /// deleted.
+    Pinned,
     /// `read` (version 4): the range is not wholly inside the volume.
     Range,
     /// `read` (version 4): the disk failed the read, or the volume has
@@ -634,7 +641,7 @@ pub enum Code {
     Unrecognized,
 }
 
-const CODES: [(Code, &str); 21] = [
+const CODES: [(Code, &str); 22] = [
     (Code::Name, "name"),
     (Code::Attachment, "attachment"),
     (Code::State, "state"),
@@ -653,6 +660,7 @@ const CODES: [(Code, &str); 21] = [
     (Code::NoAnswer, "no-answer"),
     (Code::Store, "store"),
     (Code::Other, "other"),
+    (Code::Pinned, "pinned"),
     (Code::Range, "range"),
     (Code::Disk, "disk"),
     (Code::Unrecognized, "unrecognized"),

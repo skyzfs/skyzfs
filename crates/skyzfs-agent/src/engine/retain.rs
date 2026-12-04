@@ -105,7 +105,10 @@
 //! `forgotten` line, as past their keep.
 //!
 //! A round does at most [`STEPS_MAX`] steps (an ask of the daemon, or
-//! the destroys of one name), so that a backlog after a long stop is
+//! the destroys of one name), and besides them at most [`PINNED_STEPS`]
+//! asks of names held by clones' pins with the destroys of those let go
+//! (so up to `STEPS_MAX + PINNED_STEPS` retires asked in a round: the
+//! paragraphs on pins below; S11 of #210's review), so that a backlog after a long stop is
 //! worked off over rounds and does not hold one round up. A `retire`
 //! or a `look` that the daemon does not answer (`no-answer`, or no
 //! answer at all) ends the round's asks of the daemon: the next round
@@ -118,6 +121,24 @@
 //! ends quietly if so: a volume lost during retention is stepped on
 //! after the call under way, not after the round's steps (M2 of #179's
 //! review, and Codex's P1).
+//!
+//! **A name held by a clone** (its `retire` refused `pinned`, D1 of
+//! #210's review) stays marked and is asked again, and the names
+//! behind it go on (N1 of #210's review): a `pinned` answer destroys
+//! nothing and does not count against the round's [`STEPS_MAX`], but
+//! against [`PINNED_STEPS`] of its own. A name answered `pinned` in this
+//! process is asked after the round's other names, in turn by name
+//! from the one after the last asked, as many as the round's
+//! [`PINNED_STEPS`] has left once its new names are asked; a name not
+//! yet known so is asked in its place, and past [`PINNED_STEPS`]
+//! `pinned` answers in a round no more such names are asked. So a round
+//! asks at most [`STEPS_MAX`] + [`PINNED_STEPS`] retires, and however
+//! many names are held, the others marked are worked off. The names
+//! known held are the process's own, like the turn of the names stuck:
+//! a new process finds them again, [`PINNED_STEPS`] a round. Held names
+//! keep their places among the [`RETIRING_MAX`] marked
+//! ([`crate::record::RETIRING_MAX`] says what happens when they fill
+//! them).
 //!
 //! **A name stopped as [`Retire::Other`]** stays in the record, counted
 //! among those being retired, until a person settles it; it is not asked
@@ -162,7 +183,33 @@ use skyzfs_control::{Code, Reply, Request, Retire as RetireRequest};
 
 use super::{Agent, Clock, Daemon, Effect, Error, Keep, Outcome};
 use crate::plan::Report;
-use crate::record::{Left, Member, Record, Retire, Stuck, Why, KEEP_MAX, RETIRING_MAX, STUCK_MAX};
+use crate::record::{
+    Left, Member, Record, Retire, Stuck, Why, KEEP_MAX, PUBLISHED_MAX, RETIRING_MAX, STUCK_MAX,
+};
+
+/// What is said where every place for names being retired is taken
+/// (`run`'s line on its errors at each round, and a begin refused at
+/// the bound of names published): `held` of them by clones' pins (L1 of
+/// #210's review). Where none is known to be held, nothing is said of
+/// clones (N7 of #210's review): the marks are names refused otherwise
+/// (`other`, or a retire that keeps failing), or a new process has not
+/// yet asked the names held, and a clone's delete is not what lets them
+/// go.
+pub fn marks_full(held: usize) -> String {
+    if held == 0 {
+        format!(
+            "marks full, none known to be held by pins: no further name past --keep is marked \
+             to be retired, and publishes stop once the record holds {PUBLISHED_MAX} names, \
+             until one of the {RETIRING_MAX} names marked is retired or let go"
+        )
+    } else {
+        format!(
+            "marks full, {held} held by pins: no further name past --keep is marked to be \
+             retired, and publishes stop once the record holds {PUBLISHED_MAX} names, until a \
+             clone's delete lets its pin go"
+        )
+    }
+}
 #[cfg(doc)]
 use crate::zfs::cli::Limits;
 use crate::zfs::{Zfs, ZfsError};
@@ -175,6 +222,9 @@ pub const ABANDONED_KEEP_DEFAULT: Duration = Duration::from_secs(24 * 60 * 60);
 pub const STEPS_MAX: usize = 8;
 /// The names stuck tried again in one round, at most.
 pub const STUCK_STEPS: usize = 8;
+/// The `retire`s answered `pinned` in one round, at most, besides the
+/// round's [`STEPS_MAX`] (N1 of #210's review).
+pub const PINNED_STEPS: usize = 8;
 /// Why the oldest name stuck is forgotten past [`STUCK_MAX`].
 pub const STUCK_FORGOTTEN: &str = "destroy failed; destroy by hand";
 
@@ -191,6 +241,15 @@ pub(super) struct Retention {
     /// The name stuck last tried in this process: the next round's
     /// turn begins after it.
     pub stuck_last: Option<String>,
+    /// The names marked whose last `retire` in this process was answered
+    /// `pinned` (a clone holds the snapshot): asked after the round's
+    /// other names, in turn (N1 of #210's review). Kept at a restart
+    /// within the process, like the turn of the names stuck; a name
+    /// leaves it at its next answer, or when it leaves the record.
+    pub pinned: BTreeSet<String>,
+    /// The name pinned last asked in this process: the next round's
+    /// turn begins after it.
+    pub pinned_last: Option<String>,
     /// In this round, a `retire` or a `look` the daemon did not answer:
     /// the round asks the daemon nothing more (L2 of #179's review).
     pub silent: bool,
@@ -212,11 +271,22 @@ impl Default for Retention {
             abandoned_keep: ABANDONED_KEEP_DEFAULT,
             told: BTreeMap::new(),
             stuck_last: None,
+            pinned: BTreeSet::new(),
+            pinned_last: None,
             silent: false,
             refusing: false,
             halted: false,
         }
     }
+}
+
+/// How a `retire` was answered, as the round counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// Refused `pinned`: a clone holds the snapshot. Nothing was done.
+    Pinned,
+    /// Any other answer, or none.
+    Other,
 }
 
 /// How a destroy of a name's members ended.
@@ -268,6 +338,32 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         self.retention.abandoned_keep = keep;
     }
 
+    /// How many of the names marked to be retired are held by clones'
+    /// pins: those whose last `retire` in this process was refused
+    /// `pinned` (`run`'s round line, `pinned=`; the lead's ruling on N1
+    /// of #210's review). The count is of this process: after a restart
+    /// it reads low until each held name has been asked again, which
+    /// takes at most `RETIRING_MAX / PINNED_STEPS` (8) rounds.
+    pub fn held_by_pins(&self) -> usize {
+        self.record
+            .published
+            .iter()
+            .filter(|p| p.retire == Some(Retire::Ref) && self.retention.pinned.contains(&p.name))
+            .count()
+    }
+
+    /// Whether every one of the [`RETIRING_MAX`] places for names being
+    /// retired is taken, so that no further name past `--keep` is marked
+    /// (`run`'s round line, `marks=full`; L1 of #210's review).
+    pub fn marks_full(&self) -> bool {
+        self.record
+            .published
+            .iter()
+            .filter(|p| p.retire.is_some())
+            .count()
+            >= RETIRING_MAX
+    }
+
     /// One round of retention, with no end asked ([`Agent::retain_while`]).
     pub fn retain(&mut self) -> Result<(), Error> {
         self.retain_while(&mut || true)
@@ -309,22 +405,32 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         self.retry_stuck(go)?;
         self.mark_retiring()?;
         let mut steps = 0;
+        let mut pinned_asked = 0;
         let marked: Vec<(String, Retire)> = self
             .record
             .published
             .iter()
             .filter_map(|p| p.retire.map(|r| (p.name.clone(), r)))
             .collect();
+        let mut held = Vec::new();
         for (name, retire) in marked {
             self.at.clone_from(&name);
             match retire {
                 Retire::Other => self.say_other(&name, None),
+                // Known to be held by a clone: asked after the others.
+                Retire::Ref if self.retention.pinned.contains(&name) => held.push(name),
                 _ if steps >= STEPS_MAX => {}
                 Retire::Ref if self.retention.silent || self.retention.refusing => {}
+                Retire::Ref if pinned_asked >= PINNED_STEPS => {}
                 _ if self.halt(go) => return Ok(()),
                 Retire::Ref => {
-                    steps += 1;
-                    self.retire_ref(&name, go)?;
+                    // A `pinned` answer destroys nothing: it is counted
+                    // against PINNED_STEPS, not the round's steps.
+                    if self.retire_ref(&name, go)? == Asked::Pinned {
+                        pinned_asked += 1;
+                    } else {
+                        steps += 1;
+                    }
                 }
                 Retire::Members => {
                     steps += 1;
@@ -332,9 +438,48 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
                 }
             }
         }
+        if self.retire_held(held, pinned_asked, go)? {
+            return Ok(());
+        }
         // No ask here either: the drops of names given up are a save,
         // and each step there asks before it goes.
         self.retain_given_up(&mut steps, go)
+    }
+
+    /// Ask again the names marked whose last `retire` was answered
+    /// `pinned` ([`Retention::pinned`]), at most [`PINNED_STEPS`] in a
+    /// round less those `pinned` answers the round already had, in turn
+    /// by name from the one after the last asked, so that each is asked
+    /// within `RETIRING_MAX / PINNED_STEPS` (8) rounds once the round's
+    /// new names are asked. A clone's pin holds the snapshot until it is
+    /// let go (M3.7's delete); until then each costs one look at the
+    /// refs, and the names behind it go on (N1 of #210's review).
+    /// Whether the round was halted.
+    fn retire_held(
+        &mut self,
+        mut held: Vec<String>,
+        asked: usize,
+        go: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, Error> {
+        held.sort();
+        let first = match &self.retention.pinned_last {
+            Some(last) => held.iter().position(|n| n > last).unwrap_or(0),
+            None => 0,
+        };
+        held.rotate_left(first);
+        held.truncate(PINNED_STEPS.saturating_sub(asked));
+        for name in held {
+            self.at.clone_from(&name);
+            if self.retention.silent || self.retention.refusing {
+                break;
+            }
+            if self.halt(go) {
+                return Ok(true);
+            }
+            self.retention.pinned_last = Some(name.clone());
+            self.retire_ref(&name, go)?;
+        }
+        Ok(false)
     }
 
     /// Mark the oldest names published past `keep` to be retired, within
@@ -363,8 +508,9 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         })
     }
 
-    /// Ask the daemon to retire `snap/<name>`.
-    fn retire_ref(&mut self, name: &str, go: &mut dyn FnMut() -> bool) -> Result<(), Error> {
+    /// Ask the daemon to retire `snap/<name>`; whether it was answered
+    /// `pinned`, which [`Retention::pinned`] then records.
+    fn retire_ref(&mut self, name: &str, go: &mut dyn FnMut() -> bool) -> Result<Asked, Error> {
         let Some(commit) = self
             .record
             .published
@@ -372,43 +518,57 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
             .find(|p| p.name == name)
             .map(|p| p.commit)
         else {
-            return Ok(());
+            return Ok(Asked::Other);
         };
         let request = Request::Retire(RetireRequest {
             name: name.to_string(),
             commit,
         });
+        self.retention.pinned.remove(name);
         self.point(Effect::Retire, false)?;
         let answer = self.daemon.ask(&request, &[]);
         self.point(Effect::Retire, true)?;
         match answer {
             Ok(Reply::Retired | Reply::Gone) => {
                 self.commit(Effect::Retired, |r| set_retire(r, name, Retire::Members))?;
-                self.retire_members(name, go)
+                self.retire_members(name, go)?;
+                Ok(Asked::Other)
             }
             Ok(Reply::Refused(Code::Other, text)) => {
                 self.commit(Effect::Retired, |r| set_retire(r, name, Retire::Other))?;
                 self.say_other(name, Some(&text));
-                Ok(())
+                Ok(Asked::Other)
             }
+            // A refusal of the name's own (`asked`, `pinned`: a clone
+            // holds the snapshot) is told and the name kept, marked, to be
+            // asked again next round; not a failed round (D1 of #210's
+            // review, the lead's ruling). A name `pinned` is asked after
+            // the others from then on (N1 of #210's review).
             Ok(Reply::Refused(code, text)) => {
                 match code {
                     Code::NoAnswer => self.retention.silent = true,
                     Code::Stopped | Code::Store => self.retention.refusing = true,
+                    Code::Pinned => {
+                        self.retention.pinned.insert(name.to_string());
+                    }
                     _ => {}
                 }
                 self.say(
                     name,
                     Report::NotRetired(format!("retire refused {}: {text}", code.word())),
                 );
-                Ok(())
+                Ok(if code == Code::Pinned {
+                    Asked::Pinned
+                } else {
+                    Asked::Other
+                })
             }
             Ok(other) => {
                 self.say(
                     name,
                     Report::NotRetired(format!("retire answered `{}`", other.line())),
                 );
-                Ok(())
+                Ok(Asked::Other)
             }
             Err(e) => {
                 self.retention.silent = true;
@@ -416,7 +576,7 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
                     name,
                     Report::NotRetired(format!("retire not answered: {e}")),
                 );
-                Ok(())
+                Ok(Asked::Other)
             }
         }
     }
