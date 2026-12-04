@@ -792,5 +792,97 @@ is "watcher_stop: 1 with no verdict is the rig's error" "$(wstops 1 stopped)" \
 is "watcher_stop: 2 is the rig's error" "$(wstops 2 'ERROR the last look')" \
     "rig_error the watcher ended with 2: 1.0	ERROR the last look;[]"
 
+# export_pool: an export refused as busy is tried again after each wait
+# of EXPORT_WAITS, with what held the pool recorded each time; any other
+# failure, or busy after the last wait, is the rig's error at once. A
+# stand-in lim fails the first K exports with SAID.
+expfn=$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT")
+heldfn=$(sed -n '/^export_held() {$/,/^}$/p' "$SCRIPT")
+mountsfn=$(sed -n '/^pool_mounts() {$/,/^}$/p' "$SCRIPT")
+is "export_pool is in the script" "$([ -n "$expfn" ] && [ -n "$heldfn" ] && echo yes)" yes
+is "export_pool: the waits" "$(grep -c '^EXPORT_WAITS="1 2 4 8"$' "$SCRIPT")" 1
+exports() { # STATUS:SAID... (one per failed try, the last try exports) -> the calls, then the error or "done"
+    # The names are the function's, which eval brings in.
+    # shellcheck disable=SC2034,SC2329
+    (
+        set -euo pipefail
+        RDIR=$T/x; rm -rf "$RDIR"; mkdir -p "$RDIR"; POOL=p; EXPORT_WAITS="1 2 4 8"
+        printf '%s\n' "$@" > "$RDIR/tries"
+        session_end() { echo -n "end;"; }
+        lim() {
+            local one
+            echo -n "lim $*;" >&3
+            one=$(head -n 1 "$RDIR/tries"); sed -i 1d "$RDIR/tries"
+            [ -n "$one" ] || return 0
+            echo "${one#*:}" >&2; return "${one%%:*}"
+        }
+        sleep() { echo -n "sleep $1;" >&3; }
+        export_held() { echo -n "held $1 $2;" >&3; }
+        rig_error() { echo -n "rig_error $*" >&3; exit 2; }
+        eval "$expfn"
+        { export_pool 2> /dev/null; echo -n 'done' >&3; } 3>&1
+    )
+}
+B="1:cannot export 'p': pool is busy"
+E="lim 120 zpool export p;"
+is "export_pool: exported at once" "$(exports)" "end;${E}done"
+is "export_pool: busy once, then exported" "$(exports "$B")" "end;${E}held 1 1;sleep 1;${E}done"
+is "export_pool: busy at every try" "$(exports "$B" "$B" "$B" "$B" "$B")" \
+    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}rig_error zpool export p failed (status 1, busy 4 times before)"
+is "export_pool: any other failure is the rig's at once" "$(exports "1:cannot export 'p': no such pool")" \
+    "end;${E}rig_error zpool export p failed (status 1)"
+is "export_pool: a time limit is the rig's at once" "$(exports "124:")" \
+    "end;${E}rig_error zpool export p failed (status 124)"
+is "export_pool: busy, then another failure" "$(exports "$B" "1:cannot export 'p': I/O error")" \
+    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, busy 1 times before)"
+# Only the export's own refusal is tried again (the review of #222, S1).
+is "export_pool: an unmount's busy is the rig's at once" \
+    "$(exports "1:cannot unmount '/p': pool or dataset is busy")" \
+    "end;${E}rig_error zpool export p failed (status 1)"
+is "export_pool: another pool's busy is the rig's at once" "$(exports "1:cannot export 'q': pool is busy")" \
+    "end;${E}rig_error zpool export p failed (status 1)"
+# pool_mounts: the pool's datasets and its snapshots (the clone kill
+# course's mounted .zfs/snapshot/ct), not another pool's.
+printf '%s\n' 'skzcut /skzcut zfs rw 0 0' 'skzcut/fs /skzcut/fs zfs rw 0 0' \
+    'skzcut@ct /skzcut/.zfs/snapshot/ct zfs ro 0 0' 'skzcutx /skzcutx zfs rw 0 0' 'skzcutx@ct /x zfs ro 0 0' \
+    '/dev/sda1 / ext4 rw 0 0' > "$T/mounts"
+is "pool_mounts: the pool's and its snapshots'" "$(POOL=skzcut; eval "$mountsfn"; pool_mounts "$T/mounts" | tr '\n' ' ')" \
+    "/skzcut /skzcut/fs /skzcut/.zfs/snapshot/ct "
+# export_held: one line per refusal, with none where nothing is mounted
+# (no pool of this name is), and the log line.
+# shellcheck disable=SC2034,SC2329
+held=$(
+    set -euo pipefail
+    RDIR=$T/h; mkdir -p "$RDIR"; POOL=skz-no-such-pool-$$; SESSION=3; NAME=rec
+    log() { echo "log $*"; }
+    eval "$heldfn"; eval "$mountsfn"
+    export_held 2 4 | sed 's/; ZFS commands: .*//'
+    cut -f1-5 "$RDIR/export-busy.tsv"
+    awk -F '\t' '{ print NF }' "$RDIR/export-busy.tsv"
+)
+is "export_held: the line and the log" "$held" \
+    "log rec: export of skz-no-such-pool-$$ busy (try 2), again in 4 s; mounts: none; open in them: none
+3	2	4	none	none
+6"
+
+# A mount that nothing has open: fuser ends 1, and export_held still
+# writes its line and returns under set -e (the review of #222, D1).
+# shellcheck disable=SC2034,SC2329
+held=$(
+    set -euo pipefail
+    RDIR=$T/h2; mkdir -p "$RDIR"; POOL=p; SESSION=1; NAME=rec
+    log() { :; }
+    eval "$heldfn"
+    pool_mounts() { echo /p; }
+    lim() { shift; "$@"; }
+    fuser() { echo "                     USER        PID ACCESS COMMAND"; return 1; }
+    ps() { return 1; }
+    export_held 1 1
+    echo returned
+    cut -f1-6 "$RDIR/export-busy.tsv"
+)
+is "export_held: fuser and ps that fail do not end it" "$held" "returned
+1	1	1	/p 	/p: ; 	none"
+
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))
