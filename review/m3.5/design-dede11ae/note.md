@@ -25,7 +25,7 @@ This note reviews commit dede11aec6d44dfd368520f44f3fd30888422269 on `zfs-topolo
 | IPC namespace | the host's | its own | its own |
 | Capabilities | drops `CAP_MKNOD` and `CAP_SYS_ADMIN` by name, keeps the rest: 38 held, effective set `1fff6dfffff` | none in all five sets, read back before the start | none, in all five sets |
 | `no_new_privs` | yes | yes | yes |
-| Tool ends with the launcher | yes (`exec`) | `PR_SET_PDEATHSIG` `SIGKILL`, no `getppid` check | not said |
+| Tool ends with the launcher | yes (`exec`) | `PR_SET_PDEATHSIG` `SIGKILL`, no check for a launcher already gone | not said |
 | Descriptors given to the tool | whatever is inherited without `O_CLOEXEC`; not checked | the same | not said |
 | User and group | 0 | 0 | not said, so 0 |
 | seccomp | none | none | not said |
@@ -54,7 +54,7 @@ At 2032ae6 the 38 capabilities included `CAP_SYS_MODULE`, and the tool, as uid 0
 - **The text should say** that the tool receives no descriptor but 0, 1 and 2, and that none of them is a directory or a socket.
 - **The launcher should:**
   - close everything above 2 (`close_range(3, ~0U, 0)`);
-  - check 0 to 2 with `fstat`, accepting pipes and character devices and refusing anything else;
+  - check 0 to 2 with `fstat`, accepting each only if it is open and is a pipe or the null device (a terminal too, if a person may run it), and refusing anything else, a block device above all;
   - have a test that starts it with an extra directory open.
 
 **B2. The tool's lifetime once there is a fork.** `unshare(CLONE_NEWPID)` puts only the caller's later children in the new namespace. So the tool becomes PID 1 in a child, and a kill of the launcher is no longer a kill of the tool.
@@ -65,7 +65,12 @@ At 2032ae6 the 38 capabilities included `CAP_SYS_MODULE`, and the tool, as uid 0
   - It waits for the child. It ends with the tool's code, or with 128 + N and a `launch\tfailed` line when a signal N ended the tool. The agent's reader turns that line into a failure.
   - It starts no thread before the fork.
   - I killed the launcher alone and the probe was gone a second later. I killed the probe and the launcher ended with 137 and its line.
-- **One check is missing.** After the `prctl`, `getppid()` should still be the launcher; otherwise the child should exit. A launcher killed between the fork and the call would leave the tool running. The window is a few system calls, and the group kill covers the agent's own limit.
+- **One check is missing.** A launcher killed between the fork and the `prctl` would leave the tool running. The window is a few system calls, and the group kill covers the agent's own limit.
+  - **Corrected after this note was first given.** I had advised checking `getppid()` after the `prctl`. That cannot work here. The tool's parent is outside its PID namespace, so `getppid()` is 0 whether the launcher lives or not; I saw 0 in both cases.
+  - What works is a pipe made before the fork whose write end only the launcher holds. The child closes its copy of the write end, sets the death signal, then polls the read end with no wait, and exits on a hang-up. I ran this here.
+  - The review of 41f8114 adds two rules for a tool with a uid of its own.
+    - The uid must change before the `prctl`.
+    - The dying launcher must be able to signal the tool.
 - **The text should say** that the session ends with its launcher. As it stands, a launcher without the death signal meets the sentence.
 - **Signals to PID 1.** The init of a PID namespace receives a signal only if it has a handler for it, from inside its namespace or from outside. The one exception is `SIGKILL` and `SIGSTOP` sent from an ancestor namespace, which always arrive.
   - So a `SIGTERM` or `SIGINT` to the tool from the host is dropped. I saw a `SIGTERM` dropped at 6c0f3f7.

@@ -2,7 +2,7 @@
 
 This review covers the branch from c2e5c93 to 6c0f3f7, on `zfs-topology` (`git diff origin/zfs-topology...6c0f3f7`). I formed my view from the code and design §5.4 before I read the description.
 
-**Verdict: this cannot merge yet. Five findings block: D1, D2, D4 and D5, and D3, which needs the lead's ruling first. CI at 6c0f3f7 was not complete at 14:04 UTC, with nothing failed (below).**
+**Verdict: this cannot merge yet. Five findings block: D1 to D5. The lead has since ruled D3 as proposed below (design §5.4 at 41f8114). CI at 6c0f3f7 was not complete at 14:13 UTC, with nothing failed (below).**
 - D1 to D4 are in the restore's dataset steps. The other reviewer raised all four inline; I checked each against the code and agree. For D3 and D4 the fix needs more than the finding says.
 - D5 is in the launcher. A directory that the launcher inherits reaches the tool, and through it I read a host file with the tool holding no capability.
 - The reader of the tool's report, the label refusals and the follow-ups to #223 and #227 hold up.
@@ -18,7 +18,7 @@ Answers to the four points the author asked about:
   - Those after the log device was added to the clone are not stated (D7).
 - **(c) The clone line.** The reader is strict, and older line forms fail with a message that names an older `skyzfsd`. Two small gaps: a duplicated phrase is taken at its first occurrence, and the whole of stdout is searched (N1).
 - **(d) Conservative readings.** No `-f`, the pool-name rule and holds are conservative, as stated.
-  - No `-f` departs from the title of the design §5.4 bullet "`-f`, and no `-m`". The description states its reading, so it is the lead's to confirm or to write into the design.
+  - No `-f` departed from the title of the design §5.4 bullet "`-f`, and no `-m`". The lead has since made it the rule, and the bullet now reads "No `-m`, and no `-f`" (41f8114).
   - The reading of local properties is not conservative (D4).
   - Refusing every restore on a node where any imported leaf is a file is conservative but not stated (N2).
 
@@ -49,11 +49,13 @@ Also:
 - The restore reads the clone with the same command and filters nothing. Each counter is then "local on the clone, not in the manifest", and is inherited.
 - `zfs inherit` refuses a read-only property. So the restore of any pool that has a `filesystem_limit` or a `snapshot_limit` anywhere fails at the properties step. By then the aside, destroys and renames have run.
 - The same gap means that `skyzfs:assist`, which the publisher also leaves out, is inherited on the restored pool's root. That is probably what is wanted, but the docs should say so.
-- **Fix.** Filter the restore's reading through the publisher's `carried`, and test a dataset with a limit.
+- **The limits themselves fail the same step.** A `filesystem_limit` or `snapshot_limit` set after *t* is local on the clone and not in the manifest, so it is inherited too. `zfs inherit` refuses every property that is not inheritable ("property cannot be inherited"), the two limits among them. Such a property has to be set to its default (`none`) instead. D3's four space properties are the same case.
+- **Fix.** Filter the restore's reading through the publisher's `carried`. Set a property that cannot be inherited to its default rather than inheriting it. Test a dataset with a limit at *t*, and one with a limit set after *t*.
 - Confidence: high on the code path. The premise that `-s local` lists the counters rests on the project's own reading of libzfs.
 
-**D3 (blocks; needs the lead). The space limits of *t* are set before the rollback (`restore/run.rs:669-671`, `restore/plan.rs:276-291`).** This is the other reviewer's [r4800401272](https://github.com/skyzfs/skyzfs/pull/230#discussion_r4800401272). I agree with it, and the fix needs more than it says.
-- The order follows design §5.4 ("makes their locally set properties those of the manifest, and only then rolls each back") and the ruling of 2026-12-03 in the M3 notes. So it is a question for the lead and not the author's error.
+**D3 (blocks; ruled by the lead). The space limits of *t* are set before the rollback (`restore/run.rs:669-671`, `restore/plan.rs:276-291`).** This is the other reviewer's [r4800401272](https://github.com/skyzfs/skyzfs/pull/230#discussion_r4800401272). I agree with it, and the fix needs more than it says.
+- The order followed design §5.4 ("makes their locally set properties those of the manifest, and only then rolls each back") and the ruling of 2026-12-03 in the M3 notes. So it was not the author's error.
+- The lead has since ruled the fix below into design §5.4 (41f8114): the four space properties are set to `none` before the rollback and to *t*'s values after it, quotas before reservations.
 - **What fails.** OpenZFS's set checks return `ENOSPC` ("size is less than current used or reserved space") for:
   - a `refquota` below the dataset's referenced bytes, or below its `refreservation`;
   - a `quota` below the directory's used bytes, or below its `reservation`;
@@ -65,7 +67,9 @@ Also:
 - **Moving the step after the rollback is not enough on its own.** Properties are not rolled back, so the clone still has the cut's `refreservation`. If that is 2G and *t*'s `refquota` is 1G, the set fails for that reason as well. Setting in key order (`quota`, `refquota`, `refreservation`, `reservation`) does not help.
 - **A fix that works in every order.**
   - In the properties step, set the four to `none`. That always succeeds, and mounts nothing.
-  - After the rollback, set *t*'s values, quotas before reservations. *t*'s own values held together at *t*, and after the rollback the datasets are as they were at *t*.
+  - After the rollback of every member, not each dataset's own, set *t*'s values, quotas before reservations. A `quota` counts the descendants, so a parent's must wait for its children's rollbacks.
+  - *t*'s own values held together at *t*, and after the rollbacks the datasets are as they were at *t*.
+  - Set the reservations once the pool has finished freeing what the rollbacks and destroys released (`zpool wait -t free`), or retry them until it has. Those frees happen over several transaction groups, and until then a `refreservation` that fitted at *t* can still be refused. That point is from my reading of OpenZFS, not a run.
   - A test should cover a quota raised and then filled between *t* and the cut, and a reservation lowered over the same span.
 - Confidence: high that the order fails in the scenario, by my reading of OpenZFS 2.4's checks. Not run here.
 
@@ -91,7 +95,11 @@ Also:
 - The agent's own call gives the launcher only a null standard input and two pipes. But the agent's caller can leave descriptors open across `exec`: a shell script, a supervisor, a socket-activated unit. Nothing in the launcher stops them.
 - **Fix.**
   - Close every descriptor above 2 before the tool starts: `close_range(3, ~0U, 0)` in the launcher before the fork, or in `pre_exec`.
-  - Check 0 to 2 with `fstat`: the agent passes pipes and a character device. Refuse at least a directory and a socket. A socket made in the host's network namespace keeps that namespace, so through it the tool could reach the host's abstract sockets.
+  - Check 0 to 2 with `fstat`, and accept each only if it is open and is a pipe or the null device; a terminal too, if a person may run the launcher. The agent passes pipes and `/dev/null`.
+    - Refuse anything else. A directory escapes the root, as above.
+    - A socket made in the host's network namespace keeps that namespace, so through it the tool could reach the host's abstract sockets.
+    - A block device on standard output would take the tool's report lines, even if it were a device of the original.
+    - A descriptor that is not open is taken by the tool's first open: with 1 closed, the report could go into `/dev/clone`.
   - Pin the closing with a test that starts the launcher with an extra directory open.
 - Confidence: high; seen here.
 
@@ -146,9 +154,16 @@ Also:
   - A `SIGTERM` that I sent to the tool's host PID was dropped here, and the tool went on.
   - The agent's limit sends `SIGKILL`, and a kill of the launcher reaches the tool through `PR_SET_PDEATHSIG`. So only a person's `kill PID` of the tool is affected.
   - One line in the module doc would say so.
-- **N4. The death signal's race.** `pre_exec` sets `PR_SET_PDEATHSIG` but does not then check that `getppid()` is still the launcher. A launcher killed between the fork and that call leaves the tool running.
+- **N4. The death signal's race.** `pre_exec` sets `PR_SET_PDEATHSIG` but does not then check that the launcher is still there. A launcher killed between the fork and that call leaves the tool running.
   - The window is a few system calls, and the agent's group kill covers it.
-  - The usual pattern adds the check and exits.
+  - The usual check, `getppid()`, does not work here. The tool's parent is outside its PID namespace, so `getppid()` is 0 whether the launcher lives or not; I saw 0 in both cases.
+  - What does work, which I ran here:
+    1. Before the fork, the launcher makes a pipe, close-on-exec.
+    2. In `pre_exec` the child closes its copy of the write end, sets the death signal, and polls the read end with no wait.
+    3. A hang-up means the launcher is gone, and the child exits.
+  - **When the tool gets a uid of its own** (design §5.4 as of 41f8114), two more rules apply. I reproduced both here.
+    - The uid must change before the `prctl`: a change of uid clears the death signal.
+    - The launcher must be able to signal the tool when it dies, since the death signal is checked like a `kill`. Today the launcher drops every capability before the fork. Unless it also takes the tool's uid by then, the signal is refused and the tool runs on.
 - **N5. Two plants that survive are second guards.**
   - `zfs set` without `-u` in the properties step: `canmount=off` already keeps every member unmounted.
   - An `unmount_early` that unmounts nothing: it serves only the rig's early-mount control.
@@ -250,17 +265,30 @@ These ran on rustc and clippy 1.100.1, the current stable.
 
 ### CI
 
-**At 6c0f3f7, as of 14:04 UTC: not complete.** The runs began at 13:50, and of 52 check runs, 21 had passed, 4 were skipped as designed, 8 were running and 19 were queued. None had failed. What I read:
+**At 6c0f3f7, as of 14:13 UTC: not complete.** The runs began at 13:50. Of 68 check runs, 41 had passed, 4 were skipped as designed, 16 were running and 7 were queued. None had failed. What I read:
 - **The reguid trials** passed on 26.04 and 26.04-arm, both in the pull request's run ([47347768944](https://github.com/skyzfs/skyzfs/actions/runs/47347768944)) and in the push's.
   - On 26.04, cases A, E, G, N, R, P and M ended 0, and I, L, O and X ended 1, as the judge expects.
   - The trials run the tool in their own chroot, not through the launcher (S4).
-- **The control rig** passed on 24.04 and 26.04-arm ([47347768975](https://github.com/skyzfs/skyzfs/actions/runs/47347768975)), and its table's judge passed with no kernel.
-  - The binding's 11 kernel tests passed on each image.
+- **The control rig** passed on all three images ([47347768975](https://github.com/skyzfs/skyzfs/actions/runs/47347768975)), and its table's judge passed with no kernel.
+  - On 24.04 and 26.04-arm, which I read, the binding's 11 kernel tests passed.
   - The `ctl_` lines read FAIL, which is what a control should read.
-  - 26.04 was still running.
-- **Node B's record** on 26.04 passed.
-- **The logic jobs with no kernel** passed: the agent rig's, the restore rig's stand-in, the cut daemon's and the cache rig's.
-- **Still to come:** `ci`'s lint and test, `unit-arm64`, coverage, e2e and k3s; the daemon rig, the replay rig through `skyzfsd`, and the record through `skyzfsd`; and the restore rig on node B.
+- **These passed on 26.04 and 26.04-arm**, from their results only:
+  - node B's record;
+  - node B's restore and browse, which drive the stand-in and not the agent;
+  - the record through `skyzfsd`, with its upload job.
+- **Also passed:**
+  - `unit-arm64`, e2e and k3s install;
+  - the replay rig's write into a hole through `skyzfsd` on 24.04;
+  - the agent rig's job a1;
+  - the logic jobs with no kernel.
+- **Still to come:**
+  - `ci`'s lint, test and s3-backends;
+  - coverage and k3s UDS;
+  - the daemon rig on three images;
+  - the replay rig through `skyzfsd`;
+  - the agent rig's other jobs;
+  - publish through `skyzfsd`;
+  - the cache volume.
 - **`skyzfs-ci` on the push** ran its gate and skipped lint, test and `unit-arm64`, since a pull request is open.
 
 **At 2032ae6** the runs ended at 13:51, when the new push cancelled them.
