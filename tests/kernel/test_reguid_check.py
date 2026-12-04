@@ -93,10 +93,30 @@ def caps(bnd=DROPPED, prm=DROPPED, eff=DROPPED):
             'CapBnd:\t%016x\nCapAmb:\t0000000000000000\n' % (prm, eff, bnd))
 
 
-RUN_MAIN = ('execve("/usr/sbin/chroot", ["chroot", "/mnt/skz-reguid/root", "/reguid"], 0x1) = 0\n'
-            'openat(AT_FDCWD</w>, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>\n'
-            'chroot("/mnt/skz-reguid/root") = 0\n'
-            'execve("/reguid", ["/reguid", "run", "/config"], 0x2 /* 61 vars */) = 0\n'
+# The launcher's own calls before its exec (M3.5): its mounts, nodes and
+# pivot_root are not the tool's.
+def probe_text(root='rw,nosuid,nodev', nnp=1, opened=(), **kw):
+    return ('root %s\n' % root + caps(**kw) + 'NoNewPrivs:\t%d\n' % nnp
+            + ''.join('opened %s\n' % o for o in opened) + 'opens %d\n' % len(opened))
+
+
+def layout_text(sector='512', ss=None, ashift=('9', '9')):
+    ss = sector if ss is None else ss
+    return ('sector %s\n' % sector
+            + ''.join('getss /dev/loop%d %s\n' % (i, ss) for i in range(4))
+            + 'getss /dev/mapper/skzrg-data %s\n' % ss
+            + ''.join('ashift %s\n' % a for a in ashift)
+            + 'getss /dev/loop5 %s\n' % ss)
+
+
+RUN_MAIN = ('execve("/w/skyzfs-reguid-launch", ["/w/skyzfs-reguid-launch", "/b/skyzfs-reguid"], 0x1) = 0\n'
+            'openat(AT_FDCWD</w>, "/b/skyzfs-reguid", O_RDONLY|O_CLOEXEC) = 3</b/skyzfs-reguid>\n'
+            'openat(AT_FDCWD</w>, "/mnt/skz-reguid/config", O_RDONLY|O_CLOEXEC) = 4</mnt/skz-reguid/config>\n'
+            'unshare(CLONE_NEWNS) = 0\n'
+            'mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID|MS_NODEV, NULL) = 0\n'
+            'mknodat(AT_FDCWD</>, "/tmp/stage/clone", S_IFBLK|0600, makedev(0x7, 0x5)) = 0\n'
+            'pivot_root(".", ".") = 0\n'
+            'execve("/reguid", ["/reguid", "run", "/config"], 0x2 /* 0 vars */) = 0\n'
             'openat(AT_FDCWD</>, "/config", O_RDONLY) = 3</mnt/skz-reguid/root/config>\n'
             'clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM'
             '|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7f1, '
@@ -141,8 +161,9 @@ class Facts:
         self.write('strace/run.402', 'openat(AT_FDCWD</>, "/dev/clone", O_RDWR|O_DIRECT) = '
                    '5</mnt/skz-reguid/root/dev/clone<block 7:5>>\n'
                    'pread64(5</mnt/skz-reguid/root/dev/clone<block 7:5>>, "\\0"..., 512, 0) = 512\n')
-        self.write('root-mount.txt', 'rw,nosuid,nodev,relatime,inode64\n')
-        self.write('tool-caps.txt', caps())
+        self.write('probe.txt', probe_text())
+        self.write('probe.rc', '0\n')
+        self.write('layout.txt', layout_text())
         self.write('ftrace.txt', trace_line('skyzfs-reguid', 400, '7,5')
                    + trace_line('reguid', 402, '7,5')
                    + trace_line('z_wr_iss', 900, '7,2')
@@ -281,7 +302,7 @@ class TestJudge(unittest.TestCase):
         j, lines, code = self.f.judge()
         self.assertEqual(code, 0, j.lines)
         for k in ('trials_exit', 'premise_log_busy', 'premise_probe_sees_clone',
-                  'premise_isolation', 'premise_strace_follows', 'probe_lost',
+                  'launch_isolation', 'premise_layout', 'premise_strace_follows', 'probe_lost',
                   'strace_fd_devices', 'tool_opens',
                   'tool_exit', 'strace_names_original', 'probe_original',
                   'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import',
@@ -485,7 +506,7 @@ class TestJudge(unittest.TestCase):
 
     def test_no_exec_of_the_tool_or_a_failed_one(self):
         for main in (RUN_MAIN.replace('execve("/reguid"', 'execve("/other"'),
-                     RUN_MAIN.replace('0x2 /* 61 vars */) = 0', '0x2) = -1 ENOENT (No such file)')):
+                     RUN_MAIN.replace('0x2 /* 0 vars */) = 0', '0x2) = -1 ENOENT (No such file)')):
             self.f.write('strace/run.401', main)
             _, lines, code = self.f.judge()
             self.assertEqual((lines['premise_probe_sees_clone'][0], lines['tool_exit'][0], code),
@@ -493,7 +514,7 @@ class TestJudge(unittest.TestCase):
 
     def test_a_failed_exec_says_so(self):
         # The second look at #224, N3: a fault of the tool's build, said as such.
-        self.f.write('strace/run.401', RUN_MAIN.replace('0x2 /* 61 vars */) = 0',
+        self.f.write('strace/run.401', RUN_MAIN.replace('0x2 /* 0 vars */) = 0',
                                                         '0x2) = -1 ENOENT (No such file)'))
         _, lines, code = self.f.judge()
         self.assertEqual(code, 2)
@@ -504,8 +525,8 @@ class TestJudge(unittest.TestCase):
             self.assertNotIn('not traced', lines[k][1], k)
 
     def test_two_files_with_the_exec(self):
-        # N2: which file is the tool's is then not known; chroot's opens
-        # before its exec must not be read as the tool's.
+        # N2: which file is the tool's is then not known; the launcher's
+        # opens before its exec must not be read as the tool's.
         self.f.write('strace/run.399', RUN_MAIN.replace('clone3(', 'xclone3('))
         _, lines, code = self.f.judge()
         self.assertEqual(code, 2)
@@ -642,26 +663,63 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(len(rc.named(texts, ['/dev/loop2'])), 1)
         self.assertEqual(len(rc.named(texts, ['/dev/disk/by-loop-ref/\\x2fw\\x2flog.img'])), 1)
 
-    def test_isolation_is_a_premise(self):
-        for name, text in (('root-mount.txt', 'rw,nosuid,relatime\n'),
-                           ('tool-caps.txt', caps(bnd=FULL_CAPS)),
-                           ('tool-caps.txt', caps(eff=DROPPED | 1 << 27)),
-                           ('tool-caps.txt', 'CapBnd:\t0\n')):
+    def test_isolation_is_the_launchers(self):
+        for text in (probe_text(root='rw,nosuid'), probe_text(root='rw,nodev'),
+                     probe_text(bnd=FULL_CAPS), probe_text(eff=DROPPED | 1 << 27),
+                     probe_text(prm=DROPPED | 1 << 21), probe_text(nnp=0),
+                     probe_text(opened=('/proc/self/status',))):
             f = Facts()
             try:
-                f.write(name, text)
+                f.write('probe.txt', text)
                 _, lines, code = f.judge()
-                self.assertEqual((lines['premise_isolation'][0], code), ('ERROR', 2), text)
+                self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), text)
             finally:
                 f.close()
-        for name in ('root-mount.txt', 'tool-caps.txt'):
+        _, lines, _ = self.f.judge()
+        self.assertEqual(lines['launch_isolation'],
+                         ('ok', 'root rw,nosuid,nodev; no CAP_MKNOD, no CAP_SYS_ADMIN; no_new_privs 1; '
+                                'no host path opens'))
+
+    def test_a_probe_that_did_not_run_or_said_too_little_is_the_rigs(self):
+        for name, text in (('probe.txt', 'CapBnd:\t0\n'), ('probe.txt', probe_text().replace('opens 0\n', '')),
+                           ('probe.txt', 'root failed: statvfs: EPERM\n' + probe_text()),
+                           ('probe.rc', '3\n'), ('probe.txt', None), ('probe.rc', None)):
             f = Facts()
             try:
-                f.remove(name)
+                if text is None:
+                    f.remove(name)
+                else:
+                    f.write(name, text)
                 _, lines, code = f.judge()
-                self.assertEqual((lines['premise_isolation'][0], code), ('ERROR', 2), name)
+                self.assertEqual((lines['launch_isolation'][0], code), ('ERROR', 2), (name, text))
             finally:
                 f.close()
+
+    def test_the_launchers_own_calls_before_its_exec_are_not_the_tools(self):
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['tool_opens'][0], code), ('ok', 0))
+
+    def test_the_layout_is_a_premise(self):
+        for text, want in ((layout_text('4096', ashift=('12', '12')), 'ok'),
+                           (layout_text('512', ashift=('9', '12')), 'ok'),
+                           (layout_text('4096', ashift=('12', '9')), 'ERROR'),
+                           (layout_text('4096', ss='512', ashift=('12', '12')), 'ERROR'),
+                           (layout_text('512', ss='4096'), 'ERROR'),
+                           (layout_text('1024'), 'ERROR'),
+                           (layout_text('512', ashift=()), 'ERROR'),
+                           (None, 'ERROR')):
+            f = Facts()
+            try:
+                if text is None:
+                    f.remove('layout.txt')
+                else:
+                    f.write('layout.txt', text)
+                _, lines, code = f.judge()
+                self.assertEqual((lines['premise_layout'][0], code), (want, 0 if want == 'ok' else 2), text)
+            finally:
+                f.close()
+        _, lines, _ = self.f.judge()
+        self.assertEqual(lines['premise_layout'], ('ok', '512-byte sectors on 6 devices, ashift 9 9'))
 
     # D2: a trace that lost events.
     def test_lost_events(self):

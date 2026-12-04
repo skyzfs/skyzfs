@@ -16,9 +16,14 @@ Step 1 (no kernel):
 - trials_exit: contrib/skyzfs-reguid/trials.sh, the tool's userland
   trials with their own negative controls, ended 0.
 
-Step 2, the tool run alone (a private mount namespace, a tmpfs root
-with the tool, its configuration and the clone as /dev/clone) while the
-original is imported under a sync-write load:
+Step 2, the tool run through the agent's launcher
+(skyzfs-reguid-launch: a private mount namespace, a tmpfs root with the
+tool, its configuration and the clone as /dev/clone) while the original
+is imported under a sync-write load, on loop devices of 512-byte or
+4096-byte logical sectors (layout.txt):
+- premise_layout (rig): every loop device has the asked sector size,
+  and on 4096-byte sectors ZFS chose ashift 12 for every vdev (M3.5's
+  S5: the agent runs the tool on a ublk device of 4096-byte sectors).
 - premise_log_busy (rig): before the copy, the original's log took
   writes over a 3 s interval (`zpool iostat -y POOL 3 1`: the
   interval's rates, not averages since the import) and the load had
@@ -41,16 +46,15 @@ original is imported under a sync-write load:
   line that made a thread, for one that strace wrote in another form
   would leave "0 tids spawned" and nothing unfollowed (the review of
   #228).
-- premise_isolation (rig): the run's isolation is a chroot, nodev and
-  CAP_MKNOD and CAP_SYS_ADMIN dropped, not M3 notes N4's pivot: the
-  run's mount namespace still holds the host's tree, and the tool keeps
-  CAP_SYS_CHROOT, so a chroot escape would reach the host's /dev (the
-  second look at #224, D7; chroot is in MAKES, so tool_opens fails one).
-  The line pins its tmpfs root mounted nodev (root-mount.txt) and
-  neither CAP_MKNOD nor CAP_SYS_ADMIN in the process that becomes the
-  tool's strace (tool-caps.txt, read by that process before its exec:
-  bounding, permitted and effective sets, N7), so a node the tool made
-  itself could neither be made nor opened (D1).
+- launch_isolation: the launcher gave the tool design §5.4's
+  isolation, as the probe (reguid_probe.c, run by the launcher in the
+  tool's place with the run's arguments) saw it from inside: the root
+  mounted nodev and nosuid, neither CAP_MKNOD nor CAP_SYS_ADMIN in the
+  bounding, permitted or effective set, no_new_privs set, and none of
+  the probe's host paths (/proc, /sys, /dev/null, /etc, /bin/sh, /tmp)
+  opens. A verdict on the launcher; a probe that did not run or printed
+  no line of one of these is ERROR. Before M3.5 the rig made this
+  isolation itself (a chroot), and the line was its premise.
 - probe_lost (rig): no `[LOST N EVENTS]` line in the trace (D2); with
   one, the probe's lines are ERROR.
 - tool_args (rig): no output of config or run, the control's included,
@@ -195,9 +199,10 @@ SPAWN = re.compile(r'^(?:clone3?|v?fork)\(.*\)\s*=\s*(\d+)$')
 LOST = re.compile(r'\[LOST \d+ EVENTS\]')
 FD_BLOCK = re.compile(r'<block (\d+):(\d+)>')
 CAP_MKNOD, CAP_SYS_ADMIN = 27, 21
+SECTORS = ('512', '4096')
 # Lines of step 2, shown NA when the rig called the tool wrongly (S3).
-STEP2 = ('premise_log_busy', 'premise_probe_sees_clone', 'premise_strace_follows',
-         'premise_isolation', 'probe_lost',
+STEP2 = ('premise_layout', 'premise_log_busy', 'premise_probe_sees_clone', 'premise_strace_follows',
+         'launch_isolation', 'probe_lost',
          'tool_exit', 'tool_identity', 'tool_lists_empty', 'tool_resolver',
          'strace_names_original', 'strace_fd_devices', 'tool_opens', 'probe_original',
          'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import', 'clone_online',
@@ -375,7 +380,7 @@ def unfollowed(texts):
 def after_exec(texts):
     """(tid, {tid: text}) of the run's strace from execve("/reguid") on:
     the rest of the file of the thread that made it, and every other
-    file (chroot is one thread, so the others are the tool's). (None,
+    file (the launcher is one thread, so the others are the tool's). (None,
     {}) unless exactly one file has such an exec that succeeded: with
     none the run was not traced, with two or more which is the tool's
     is not known (N2)."""
@@ -426,6 +431,70 @@ def fd_devices(texts):
             k = '%s,%s' % (m.group(1), m.group(2))
             out[k] = out.get(k, 0) + 1
     return out
+
+
+def layout(text):
+    """(why, sector, [(device, logical sector size)], [ashift]) of
+    layout.txt; why is '' when it reads."""
+    if text is None:
+        return 'no layout.txt', None, [], []
+    sector, getss, ashift = None, [], []
+    for line in text.splitlines():
+        f = line.split()
+        if f[:1] == ['sector'] and len(f) == 2:
+            sector = f[1]
+        elif f[:1] == ['getss'] and len(f) >= 3:
+            getss.append((f[1], ' '.join(f[2:])))
+        elif f[:1] == ['ashift'] and len(f) == 2:
+            ashift.append(f[1])
+    if sector not in SECTORS:
+        return 'layout.txt names no sector size of %s' % ' or '.join(SECTORS), sector, getss, ashift
+    if len(getss) < 6 or not ashift:
+        return ('layout.txt has %d devices and %d ashifts: the rig wrote six devices and the pool\'s'
+                % (len(getss), len(ashift))), sector, getss, ashift
+    return '', sector, getss, ashift
+
+
+def probe(text):
+    """(why [the rig's], bad [the launcher's], seen) of the probe's
+    lines: why when a line is missing or a call failed inside it."""
+    why, bad, root, nnp, opens = [], [], None, None, None
+    opened = []
+    for line in (text or '').splitlines():
+        f = line.split()
+        if not f:
+            continue
+        if len(f) >= 2 and f[1].rstrip(':') == 'failed':
+            why.append('the probe: ' + ' '.join(f))
+        elif f[0] == 'root' and len(f) == 2:
+            root = f[1].split(',')
+        elif f[0] == 'NoNewPrivs:' and len(f) == 2:
+            nnp = f[1]
+        elif f[0] == 'opened' and len(f) == 2:
+            opened.append(f[1])
+        elif f[0] == 'opens' and len(f) == 2 and f[1].isdigit():
+            opens = int(f[1])
+    if root is None:
+        why.append('no root line')
+    if nnp is None:
+        why.append('no NoNewPrivs line')
+    if opens is None:
+        why.append('no opens line')
+    c = caps_without(text, (CAP_MKNOD, CAP_SYS_ADMIN))
+    if c == 'no capability sets':
+        why.append('the probe printed no capability sets')
+    if why:
+        return why, bad, ''
+    for flag in ('nodev', 'nosuid'):
+        if flag not in root:
+            bad.append('root %s, without %s' % (','.join(root), flag))
+    if c:
+        bad.append(c)
+    if nnp != '1':
+        bad.append('no_new_privs %s' % nnp)
+    if opens or opened:
+        bad.append('%d host paths opened inside: %s' % (max(opens, len(opened)), ' '.join(opened)))
+    return why, bad, 'root %s; no CAP_MKNOD, no CAP_SYS_ADMIN; no_new_privs 1; no host path opens' % ','.join(root)
 
 
 def caps_without(text, bits):
@@ -757,6 +826,7 @@ class Judge:
             return
 
         # The premises.
+        self.layout()
         w0 = iostat_wops(read(self.p('iostat-0.txt')), log_path)
         l0 = read_int(self.p('load-0.txt'))
         if w0 is None or l0 is None:
@@ -913,24 +983,35 @@ class Judge:
         why = healthy(text)
         self.pin(key, not why, why or 'ONLINE, no errors')
 
+    def layout(self):
+        """premise_layout: every loop of the asked sector size, ashift 12
+        on 4096-byte sectors (S5)."""
+        why, sector, getss, ashift = layout(read(self.p('layout.txt')))
+        if why:
+            self.add('premise_layout', 'ERROR', why)
+            return
+        bad = ['%s %s' % (d, v) for d, v in getss if v != sector]
+        if bad:
+            why = 'a loop not of %s-byte sectors: %s' % (sector, ', '.join(bad))
+        elif sector == '4096' and any(a != '12' for a in ashift):
+            why = 'ashift %s on 4096-byte sectors, not 12' % ' '.join(ashift)
+        self.add('premise_layout', 'ERROR' if why else 'ok', why or '%s-byte sectors on %d devices, ashift %s'
+                 % (sector, len(getss), ' '.join(ashift)))
+
     def isolation(self):
-        """premise_isolation: nodev on the run's root, no CAP_MKNOD and no
-        CAP_SYS_ADMIN (D1)."""
-        mnt = read(self.p('root-mount.txt'))
-        caps = read(self.p('tool-caps.txt'))
-        why = []
-        if mnt is None:
-            why.append('no root-mount.txt')
-        elif 'nodev' not in mnt.strip().split(','):
-            why.append('root mounted %s, without nodev' % mnt.strip())
-        if caps is None:
-            why.append('no tool-caps.txt')
-        else:
-            c = caps_without(caps, (CAP_MKNOD, CAP_SYS_ADMIN))
-            if c:
-                why.append(c)
-        self.add('premise_isolation', 'ERROR' if why else 'ok',
-                 '; '.join(why) or 'root %s; no CAP_MKNOD, no CAP_SYS_ADMIN' % mnt.strip())
+        """launch_isolation: the probe's lines through the launcher."""
+        rc = read_int(self.p('probe.rc'))
+        text = read(self.p('probe.txt'))
+        if rc is None or text is None:
+            self.add('launch_isolation', 'ERROR', 'the probe did not run (no probe.rc or probe.txt)')
+            return
+        why, bad, seen = probe(text)
+        if rc != 0:
+            why.append('the probe through the launcher ended %d: %s' % (rc, ' '.join(text.split())[:200]))
+        if why:
+            self.add('launch_isolation', 'ERROR', '; '.join(why))
+            return
+        self.pin('launch_isolation', not bad, '; '.join(bad) or seen)
 
     def fd_devices(self, texts, orig_devs, clone_devs):
         got = fd_devices(texts)

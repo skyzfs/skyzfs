@@ -4,14 +4,19 @@
 # pool is imported and writing to its log, and nothing of the original
 # is opened or written.
 #
-#   reguid-rig.sh OUT BUILD [WORK]
+#   reguid-rig.sh OUT BUILD LAUNCHER PROBE SECTOR [WORK]
 #
 # BUILD holds contrib/skyzfs-reguid/build.sh's output: skyzfs-reguid
 # (`run` alone, with the resolver, the production form),
 # skyzfs-reguid-unguarded (`run` without it) and skyzfs-reguid-trials
-# (`config` and the trials' other commands). WORK (default /mnt/skz-reguid) receives the
-# images. Needs root, the zfs module, dmsetup, strace, unshare and
-# ftrace's block events. tests/kernel/reguid_check.py judges OUT; this
+# (`config` and the trials' other commands). LAUNCHER is
+# skyzfs-reguid-launch (bins/skyzfs-reguid-launch, M3.5), PROBE the
+# static build of tests/kernel/reguid_probe.c. SECTOR is the logical
+# sector size of every loop device, 512 or 4096 (M3.5's S5: the agent
+# runs the tool on a ublk device of 4096-byte sectors, where ZFS picks
+# ashift 12 and the tool's O_DIRECT I/O must be 4096-aligned). WORK
+# (default /mnt/skz-reguid) receives the images. Needs root, the zfs
+# module, dmsetup, strace and ftrace's block events. tests/kernel/reguid_check.py judges OUT; this
 # script only records, and writes OUT/rig-error.txt and exits 2 when it
 # could not.
 #
@@ -21,22 +26,15 @@
 # 2. The copy: the data device suspended (dmsetup suspend), its backing
 #    file copied twice (the clone, and the control's clone), resumed.
 #    The clone is attached as its own loop device.
-# 3. The tool: skyzfs-reguid-trials's
-#    `config CLONE OUT /dev/clone LOG_ID:LOG_GUID:disk:PATH` on the
-#    host, then the production build's `run` alone, as trials.sh's case R: a private
-#    mount namespace, a tmpfs root mounted nodev and nosuid with the
-#    tool, the configuration, the clone's node bound as /dev/clone,
-#    /dev/random and /dev/urandom, chrooted into it, and neither
-#    CAP_MKNOD nor CAP_SYS_ADMIN (setpriv's bounding set): a node the
-#    tool made itself could not be made or opened (the review of #224,
-#    D1). That is a chroot, nodev, and CAP_MKNOD and CAP_SYS_ADMIN
-#    dropped, not M3 notes N4's pivot: the namespace still holds the
-#    host's tree and the tool keeps CAP_SYS_CHROOT, so the judge's
-#    tool_opens fails a chroot (the second look at #224, D7). The
-#    lead accepted this until the agent's launcher exists (M3.5).
-#    Open item: once M3.5 builds it, the rig runs the tool through
-#    that launcher, not through this chroot. Both under
-#    strace -f -ff -yy (each fd with its
+# 3. The tool: skyzfs-reguid-trials's `config CLONE OUT /dev/clone`
+#    on the host, then the production build's `run` through the
+#    agent's launcher, as the agent runs it (design §5.4's isolation:
+#    a private mount namespace, a tmpfs root with the tool, its
+#    configuration and the clone's node as /dev/clone, no CAP_MKNOD and
+#    no CAP_SYS_ADMIN). Before it, the launcher runs PROBE in the
+#    tool's place, which prints the root's flags, the capability sets
+#    and no_new_privs as the tool would have them, and which host paths
+#    open from inside (probe.txt). Both under strace -f -ff -yy (each fd with its
 #    path, and a device's with its number), inside one ftrace window of
 #    block_bio_queue (queued from the submitting thread) and
 #    block_rq_issue; the page cache is dropped first, so a read the tool
@@ -54,8 +52,8 @@
 #
 # OUT: ids.env, devices.tsv (side, role, path, MAJ,MIN or -), trials
 # files from the workflow, config.rc/.txt, run.rc/.txt, strace/,
-# root-mount.txt (the run's root's mount options), tool-caps.txt (the
-# Cap lines of the process that then becomes the run's strace),
+# probe.rc/.txt (the probe through the launcher), layout.txt (SECTOR,
+# each loop device's logical sector size, the pool's ashifts),
 # ftrace.txt, events-N.txt, iostat-N.txt, load-N.txt (N: 0 before the
 # copy, 1 after the tool, 2 after the clone's scrub), status-*.txt,
 # status-orig-N.txt.rc (lim's status of the original's: 124 is one that
@@ -65,7 +63,7 @@
 # neg-sums-0.txt and neg-sums-1.txt.
 set -uo pipefail
 
-OUT=$1 BUILD=$2 WORK=${3:-/mnt/skz-reguid}
+OUT=$1 BUILD=$2 LAUNCHER=$3 PROBE=$4 SECTOR=$5 WORK=${6:-/mnt/skz-reguid}
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=tests/lib/lim.sh
 . "$here/../lib/lim.sh"
@@ -128,9 +126,14 @@ snap() {  # N: the log's writes over 3 s, the writer's count, events
     zev "$OUT/events-$1.txt"
 }
 
-for t in "$TOOL" "$UNG" "$TRIALS"; do
+for t in "$TOOL" "$UNG" "$TRIALS" "$LAUNCHER" "$PROBE"; do
     [ -x "$t" ] || rig_error "no executable $t"
 done
+# The launcher takes the tool and its configuration by absolute path.
+for t in "$TOOL" "$PROBE" "$WORK"; do
+    [[ $t == /* ]] || rig_error "not an absolute path: $t"
+done
+case $SECTOR in 512|4096) ;; *) rig_error "SECTOR is 512 or 4096, not $SECTOR" ;; esac
 mkdir -p "$OUT/strace" "$OUT/neg-strace" "$WORK" || rig_error "cannot make $OUT or $WORK"
 blktrace_ready > "$OUT/blktrace-ready.txt" || rig_error "ftrace: $(cat "$OUT/blktrace-ready.txt")"
 modprobe zfs || rig_error "no zfs module"
@@ -142,10 +145,10 @@ if ! truncate -s 1G "$WORK/data.img" "$WORK/spare.img" ||
     ! truncate -s 256M "$WORK/log.img" "$WORK/cache.img"; then
     rig_error "truncate"
 fi
-L_DATA=$(losetup -f --show "$WORK/data.img") || rig_error "losetup data"
-L_LOG=$(losetup -f --show "$WORK/log.img") || rig_error "losetup log"
-L_CACHE=$(losetup -f --show "$WORK/cache.img") || rig_error "losetup cache"
-L_SPARE=$(losetup -f --show "$WORK/spare.img") || rig_error "losetup spare"
+L_DATA=$(losetup -b "$SECTOR" -f --show "$WORK/data.img") || rig_error "losetup data"
+L_LOG=$(losetup -b "$SECTOR" -f --show "$WORK/log.img") || rig_error "losetup log"
+L_CACHE=$(losetup -b "$SECTOR" -f --show "$WORK/cache.img") || rig_error "losetup cache"
+L_SPARE=$(losetup -b "$SECTOR" -f --show "$WORK/spare.img") || rig_error "losetup spare"
 sectors=$(blockdev --getsz "$L_DATA") || rig_error "blockdev"
 dmsetup create "$DM" --table "0 $sectors linear $L_DATA 0" || rig_error "dmsetup create"
 udevadm settle || true
@@ -156,6 +159,15 @@ if ! zpool create -f -O mountpoint="$WORK/mnt" -O sync=always -O compression=off
     rig_error "zpool create: $(tail -n 3 "$OUT/create.txt")"
 fi
 zpool status -v -P "$POOL" > "$OUT/status-orig-0.txt" 2>&1
+# The layout as made: each loop's logical sector size, and the ashift
+# ZFS chose on its own (no -o ashift).
+{
+    echo "sector $SECTOR"
+    for d in "$L_DATA" "$L_LOG" "$L_CACHE" "$L_SPARE" "$DATA"; do
+        echo "getss $d $(blockdev --getss "$d" 2>&1)"
+    done
+    zdb -C "$POOL" 2>&1 | awk '$1 == "ashift:" { print "ashift", $2 }'
+} > "$OUT/layout.txt"
 # The by-label and by-uuid names come from the create's events.
 lim 60 udevadm settle || true
 
@@ -214,8 +226,8 @@ c2=$?
 dmsetup resume "$DM" || rig_error "dmsetup resume"
 echo $(( ($(date +%s%N) - t0) / 1000000 )) > "$OUT/suspend-ms.txt"
 if [ "$c1" != 0 ] || [ "$c2" != 0 ]; then rig_error "copy of the data device"; fi
-L_CLONE=$(losetup -f --show "$WORK/clone.img") || rig_error "losetup clone"
-L_NEG=$(losetup -f --show "$WORK/clone-neg.img") || rig_error "losetup clone-neg"
+L_CLONE=$(losetup -b "$SECTOR" -f --show "$WORK/clone.img") || rig_error "losetup clone"
+L_NEG=$(losetup -b "$SECTOR" -f --show "$WORK/clone-neg.img") || rig_error "losetup clone-neg"
 # run identifies the clone by its device number (MAJOR:MINOR) and refuses
 # a leaf whose stat(2) gives another, so each run is given its clone's.
 D_CLONE=$(stat -L -c '%Hr:%Lr' "$L_CLONE") || rig_error "stat clone"
@@ -226,6 +238,7 @@ echo "clone $L_CLONE $D_CLONE neg $L_NEG $D_NEG" > "$OUT/clone-devno.txt"
 for d in "$D_CLONE" "$D_NEG"; do
     [[ $d =~ ^[0-9]+:[0-9]+$ ]] || rig_error "a device number of the form MAJOR:MINOR, not $d"
 done
+echo "getss $L_CLONE $(blockdev --getss "$L_CLONE" 2>&1)" >> "$OUT/layout.txt"
 printf 'clone\tclone\t%s\t%s\n' "$L_CLONE" "$(majmin "$L_CLONE")" >> "$OUT/devices.tsv"
 printf 'neg\tclone-neg\t%s\t%s\n' "$L_NEG" "$(majmin "$L_NEG")" >> "$OUT/devices.tsv"
 udevadm settle || true
@@ -250,35 +263,16 @@ blktrace_mark "reguid-rig: config"
 lim 120 strace -f -ff -yy -o "$OUT/strace/config" "$TRIALS" config "$L_CLONE" "$WORK/config" \
     /dev/clone > "$OUT/config.txt" 2>&1
 echo $? > "$OUT/config.rc"
-root=$WORK/root
-mkdir -p "$root"
+# The probe in the tool's place, through the launcher, with the run's
+# arguments: what the tool would have inside (probe.txt).
+lim 120 "$LAUNCHER" "$PROBE" "$D_CLONE" "$WORK/config" "$pool_guid" "$new_guid" "$NEW_NAME" \
+    > "$OUT/probe.txt" 2>&1
+echo $? > "$OUT/probe.rc"
 blktrace_mark "reguid-rig: run"
-# shellcheck disable=SC2016 # the script expands its own arguments
-# The bind mounts keep their source's flags, so the nodes bound in open;
-# a node made on the tmpfs would not (nodev), and without CAP_MKNOD it
-# cannot be made. The bounding set holds across chroot's exec and the
-# tool's. One setpriv: the shell it starts writes its own sets to
-# tool-caps.txt and then becomes strace, so the sets read are those of
-# the tool's parent and not of a second process (the second look at
-# #224, N7).
-lim 600 unshare -m --propagation private sh -c '
-    set -e
-    root=$1 tool=$2 config=$3 clone=$4 strace=$5 out=$6
-    mount -t tmpfs -o nodev,nosuid,mode=0755 none "$root"
-    mkdir "$root/dev"
-    cp "$tool" "$root/reguid"
-    cp "$config" "$root/config"
-    touch "$root/dev/clone" "$root/dev/random" "$root/dev/urandom"
-    mount --bind "$clone" "$root/dev/clone"
-    mount --bind /dev/random "$root/dev/random"
-    mount --bind /dev/urandom "$root/dev/urandom"
-    findmnt -no OPTIONS --mountpoint "$root" > "$out/root-mount.txt"
-    shift 6
-    exec setpriv --bounding-set -mknod,-sys_admin -- \
-        sh -c "grep ^Cap /proc/\$\$/status > \"\$1\"; shift; exec \"\$@\"" sh "$out/tool-caps.txt" \
-        strace -f -ff -yy -o "$strace" chroot "$root" /reguid run /config "$@"
-' sh "$root" "$TOOL" "$WORK/config" "$L_CLONE" "$OUT/strace/run" "$OUT" \
-    "$D_CLONE" "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
+# The launcher execs /reguid after its pivot_root, in the same thread:
+# reguid_check.py's after_exec splits the run's strace there.
+lim 600 strace -f -ff -yy -o "$OUT/strace/run" "$LAUNCHER" "$TOOL" "$D_CLONE" "$WORK/config" \
+    "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
 echo $? > "$OUT/run.rc"
 blktrace_mark "reguid-rig: end"
 blktrace_off
