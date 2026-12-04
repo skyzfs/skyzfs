@@ -172,7 +172,7 @@ it is placed when that one runs it). Then:
   marks `noflush-begin` and `noflush-end`; the groups synced there that
   the reference cuts not are left out of `sessions`, obs_noflush_groups;
   so is a committed group that wrote fewer than 4 times, as the cut
-  rig counts them, obs_sessions_excused).
+  rig counts them, sessions_excused, a verdict outside slog).
 A cut counted and killed before its line was written is the rig's
 error (the next instance's number says so); a log with more than one
 instance and no holder is the rig's error too.
@@ -2304,22 +2304,20 @@ def main():
             raise RigError(f'{len(instances)} instances of the daemon and no holder: only a recording that holds '
                            'cuts starts the daemon again')
         # What ZFS says it synced, as the cut rig holds the reference to it.
-        kstats, excused = {}, {}
-        for fn in os.listdir(rdir):
-            m = re.fullmatch(r'txgs-(\d+)\.txt', fn)
-            if m:
-                with open(os.path.join(rdir, fn)) as f:
-                    kstats[int(m.group(1))], excused[int(m.group(1))] = cut_check.kstat_groups(f.read())
-        put(*cut_check.excused_line(excused))
+        kstats, wrote, excused = cut_check.read_kstats(rdir)
+        line, excused_ok = cut_check.excused_line(excused, name)
+        put(*line)
+        if not excused_ok:
+            rc = 1
         kstats, left = noflush_kstats(kstats, records, taken, cs)
         if left:
             put('obs_noflush_groups', 'INFO', f'groups {left} were synced with no flush and are not cut, by the '
                 'reference: left out of the sessions\' committed groups')
-        sv = cut_check.session_verdicts(cs, records, kstats)
+        sv = cut_check.session_verdicts(cs, records, kstats, wrote)
         if any(v is None for _, v, _ in sv):
             raise RigError('; '.join(d for _, v, d in sv if v is None))
         bad = [d for _, v, d in sv if not v]
-        covered, order = cut_check.outside_kstat(cs, records, kstats)
+        covered, order = cut_check.outside_kstat(cs, records, kstats, wrote)
         bad += order[:5]
         put('sessions', 'PASS' if not bad else 'FAIL', '; '.join(bad) if bad else
             f'{len(sv)} sessions as committed; {covered} cuts within the kstats\' windows, the others in strictly '

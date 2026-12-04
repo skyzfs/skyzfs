@@ -3,18 +3,16 @@
 need no kernel: a recorded pool's fixture (tests/fixtures/pools) written
 out as the daemon's request log would hold it, read back, and held to
 the reference."""
-import ast
 import hashlib
-import inspect
 import os
 import re
 import sys
-import textwrap
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cut_daemon_check as cdc  # noqa: E402
+import test_cut_check  # noqa: E402
 import cut_ref  # noqa: E402
 from cut_check import RigError  # noqa: E402
 
@@ -2358,20 +2356,9 @@ class Unplaced(unittest.TestCase):
 
 class ExcusedWiring(unittest.TestCase):
     def test_main_puts_the_excused_groups_from_the_kstats_it_judges(self):
-        # As the cut rig (the lead's terms on #226): main needs a kernel's
-        # recording, so its wiring is read from its source.
-        t = ast.parse(textwrap.dedent(inspect.getsource(cdc.main)))
-        called = [n for n in ast.walk(t) if isinstance(n, ast.Call)]
+        # As the cut rig (the lead's terms on #226; S2 of #229's review).
+        test_cut_check.assert_kstat_wiring(self, cdc.main)
 
-        def named(name):
-            return [n for n in called if name in (getattr(n.func, 'id', None), getattr(n.func, 'attr', None))]
-        self.assertEqual(len(named('kstat_groups')), 1)
-        self.assertEqual(named('committed_txgs'), [], 'a kstat read without its excused groups')
-        line = named('excused_line')
-        self.assertEqual(len(line), 1)
-        self.assertEqual([a.id for a in line[0].args], ['excused'])
-        self.assertEqual(len([c for c in named('put') if any(a is line[0] for a in ast.walk(c))]), 1,
-                         'excused_line is not put')
 
 if __name__ == '__main__':
     unittest.main()
