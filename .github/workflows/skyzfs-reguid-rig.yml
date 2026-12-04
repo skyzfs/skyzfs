@@ -116,6 +116,10 @@ jobs:
           rc=0
           sudo bash tool-src/contrib/skyzfs-reguid/trials.sh "$b/skyzfs-reguid" "$b/zdb" "$RUNNER_TEMP/trials" > reguid-out/trials.txt 2>&1 || rc=$?
           echo "$rc" > reguid-out/trials.rc
+          # Each case's own text files (create.txt and the like), so that
+          # a case that fails can be read from the artifact.
+          sudo find "$RUNNER_TEMP/trials" -maxdepth 3 -type f -name '*.txt' -size -2M -printf '%P\n' 2>/dev/null \
+            | while read -r p; do sudo install -D -m 644 "$RUNNER_TEMP/trials/$p" "reguid-out/cases/$p"; done
           cat reguid-out/trials.txt
       - name: Step 2, the kernel
         run: |
