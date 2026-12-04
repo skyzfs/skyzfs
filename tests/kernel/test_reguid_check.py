@@ -877,7 +877,10 @@ class TestJudge(unittest.TestCase):
         _, lines, code = self.f.judge()
         self.assertEqual((lines['orig_vdev_events_import'], code),
                          (('FAILED', "ereport.fs.zfs.io (1 new of the original's)"), 1))
-        # Astra's case: the baseline [2], then [2, 1].
+        # Astra's case: the baseline [2], then [2, 1]. Eid 1 is queued after
+        # capture 1 was read, so capture 0 cannot hold it either: an eid is
+        # one event, and one that left the queue is never queued again.
+        self.f.write('events-0.txt', 'TIME CLASS\n' + event(2, 'sysevent.fs.zfs.config_sync'))
         self.f.write('events-1.txt', 'TIME CLASS\n' + event(2, 'sysevent.fs.zfs.config_sync'))
         self.f.write('events-2.txt', 'TIME CLASS\n' + event(2, 'sysevent.fs.zfs.config_sync')
                      + event(1, 'ereport.fs.zfs.io') + event(3, 'sysevent.fs.zfs.pool_import', NEW_GUID))
@@ -951,6 +954,33 @@ class TestJudge(unittest.TestCase):
                       lines['orig_vdev_events_import'][1])
         # A gap below the window is the earlier window's: not said again.
         self.assertEqual(rc.window(recs([5, 6]), recs([5, 6, 7]), known={1, 3})[1], [])
+
+    def test_a_record_that_left_the_queue_and_is_back_is_not_new(self):
+        # Codex on be20df6: eid 1 was in capture 0, had left capture 1, and
+        # is in capture 2 again. It is the window's fault, neither the
+        # clone's import nor a new I/O event of the original.
+        cs = 'sysevent.fs.zfs.config_sync'
+        imp = 'sysevent.fs.zfs.pool_import'
+        for how, one, more, want in (
+                ('the clone\'s import back', event(1, imp, NEW_GUID), '', 'no evidence of none: '),
+                ('an I/O event back beside a new import', event(1, 'ereport.fs.zfs.io'),
+                 event(4, imp, NEW_GUID), 'no evidence of none: ')):
+            self.f.write('events-0.txt', 'TIME CLASS\n' + one + event(2, cs))
+            self.f.write('events-1.txt', 'TIME CLASS\n' + event(2, cs) + event(3, cs))
+            self.f.write('events-2.txt', 'TIME CLASS\n' + event(2, cs) + event(3, cs) + one + more)
+            _, lines, code = self.f.judge()
+            self.assertEqual((lines['orig_vdev_events_import'][0], code), ('ERROR', 2), how)
+            self.assertIn(want, lines['orig_vdev_events_import'][1], how)
+            self.assertIn('the earlier one no longer did, again: 0x1', lines['orig_vdev_events_import'][1], how)
+        # Where the window lacks the earlier capture's last record too.
+        new, why = rc.window('TIME CLASS\n' + event(2, cs) + event(3, cs),
+                             'TIME CLASS\n' + event(1, cs) + event(5, cs), known={1, 2})
+        self.assertEqual([e['eid'] for e in new], [5])
+        self.assertTrue(any('again: 0x1' in w for w in why), why)
+        # An earlier eid that `before` still holds is not a return.
+        new, why = rc.window('TIME CLASS\n' + event(2, cs) + event(3, cs),
+                             'TIME CLASS\n' + event(2, cs) + event(3, cs) + event(4, cs), known={1, 2})
+        self.assertEqual(([e['eid'] for e in new], why), ([4], []))
 
     def test_an_eid_read_twice(self):
         self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')

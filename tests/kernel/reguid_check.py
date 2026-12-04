@@ -514,9 +514,12 @@ def window(before, after, known=()):
     at its head and loses them at its tail, so `after`'s records up to
     that one must be the end of `before`, and none after it may be one
     of `before`'s; such a record is named in why and is not new (Codex
-    on 6539825). An eid above the lowest of the two captures and below
-    their highest that neither they nor `known` (the eids of captures
-    read before `before`) hold is an event lost or not yet queued.
+    on 6539825). Nor may any record of `after` be one that `known` held
+    and `before` no longer does: it had left the queue's tail, and its
+    return is named in why and is not new either (Codex on be20df6). An
+    eid above the lowest of the two captures and below their highest
+    that neither they nor `known` (the eids of captures read before
+    `before`) hold is an event lost or not yet queued.
     Where `after` lacks `before`'s last record, its records that
     `before` lacks are returned, and why says so: `before` held the
     whole queue when it was read, so each of them was queued after
@@ -525,16 +528,23 @@ def window(before, after, known=()):
     b_eids = [e.get('eid') for e in b]
     a_eids = [e.get('eid') for e in a]
     why = []
+    # Eids an earlier capture held and `before` no longer holds: they left
+    # the queue's tail, and none of them can be queued again.
+    left = {x for x in known if x is not None} - set(b_eids)
+    back = sorted({x for x in a_eids if x in left})
+    if back:
+        why.append('records that a capture before the earlier one held, and the earlier one no longer did, '
+                   'again: %s' % ', '.join('%#x' % x for x in back[:3]))
     last = b_eids[-1] if b_eids else None
     if last is None or last not in a_eids:
-        new = [e for e in a if e.get('eid') not in b_eids]
+        new = [e for e in a if e.get('eid') not in b_eids and e.get('eid') not in left]
         why.append('lacks the earlier capture\'s last eid %s' % ('(none)' if last is None else '%#x' % last))
     else:
         i = a_eids.index(last)
         kept = a_eids[:i + 1]
         if kept != b_eids[len(b_eids) - len(kept):]:
             why.append('its records up to eid %#x are not the end of the earlier capture' % last)
-        new = [e for e in a[i + 1:] if e.get('eid') not in b_eids]
+        new = [e for e in a[i + 1:] if e.get('eid') not in b_eids and e.get('eid') not in left]
         again = sorted({e.get('eid') for e in a[i + 1:] if e.get('eid') in b_eids})
         if again:
             why.append('records of the earlier capture after its last: %s' % ', '.join('%#x' % x for x in again[:3]))
