@@ -632,6 +632,7 @@ fn item(dataset: &str, canmount: &str, mountpoint: &str) -> MountItem {
     MountItem {
         dataset: dataset.into(),
         canmount: canmount.into(),
+        local: true,
         mountpoint: mountpoint.into(),
     }
 }
@@ -678,7 +679,7 @@ fn a_browse_mounts_each_member_where_it_was_at_t() {
         member("tank/v", Kind::Volume, 8, &[]),
         member("tank/l", Kind::Filesystem, 9, &[("mountpoint", "legacy")]),
     ]);
-    let p = places(&m, "tank", &BTreeMap::new()).expect("places");
+    let p = places(&m, "tank", &BTreeMap::new(), &BTreeMap::new()).expect("places");
     let want: [(&str, Option<&str>); 9] = [
         ("tank", Some("/tank")),
         ("tank/a", Some("/srv/a")),
@@ -749,7 +750,7 @@ fn a_members_place_is_its_local_mount_point_else_its_received_one_else_its_paren
         .collect();
     assert_eq!(got, want);
     // The browse mounts the same places, but where canmount is off.
-    let browse = places(&m, "tank", &received).expect("places");
+    let browse = places(&m, "tank", &received, &BTreeMap::new()).expect("places");
     for (k, v) in &all {
         let off = k == "tank/off";
         assert_eq!(browse[k], if off { None } else { v.clone() }, "{k}");
@@ -1045,4 +1046,85 @@ fn a_cut_inside_a_change_of_identity_is_refused_by_its_cause() {
         assert!(why.ends_with("Nothing was imported: restore another snapshot."), "{why}");
     }
     assert_eq!(read, 18, "cuts read");
+}
+
+#[test]
+fn a_received_value_is_in_force_only_where_its_source_is_received_or_local() {
+    // Review of #230 at a808d58, F2: `zfs get -o received,source`.
+    let r = |out: &str| received_line(out).expect(out);
+    assert_eq!(r("/recv/c\treceived\n").in_force(), Some("/recv/c"));
+    assert_eq!(r("/recv/c\tlocal\n").in_force(), Some("/recv/c"));
+    // An explicit inherit or receive -x hides it.
+    assert_eq!(r("/recv/c\tinherited from tank\n").in_force(), None);
+    assert_eq!(r("/recv/c\tdefault\n").in_force(), None);
+    assert_eq!(r("-\treceived\n").in_force(), None);
+    assert_eq!(r("-\tlocal\n").value, None);
+    // A value with a tab in it: the source is after the last one.
+    assert_eq!(r("/a\tb\tlocal\n").value.as_deref(), Some("/a\tb"));
+    for bad in [
+        "",
+        "/x\n",
+        "/x\treceived",
+        "/x\treceived\n/y\treceived\n",
+        "\treceived\n",
+        "/x\tsomething\n",
+        "/x\tinherited from \n",
+    ] {
+        assert!(received_line(bad).is_err(), "{bad:?}");
+    }
+    // The limits follow the same rule.
+    let limit = |source: &str| Limit {
+        value: "none".into(),
+        source: source.into(),
+        received: Some("5G".into()),
+    };
+    assert_eq!(limit("received").received_in_force(), Some("5G"));
+    assert_eq!(limit("local").received_in_force(), Some("5G"));
+    assert_eq!(limit("default").received_in_force(), None);
+    assert_eq!(limit("-").received_in_force(), None);
+}
+
+#[test]
+fn a_members_canmount_is_the_manifests_else_the_received_one_else_on() {
+    // Review of #230 at a808d58, F3: one test for the restore and the
+    // browse.
+    assert_eq!(effective_canmount(Some("noauto"), Some("on")), "noauto");
+    assert_eq!(effective_canmount(Some("on"), Some("off")), "on");
+    assert_eq!(effective_canmount(None, Some("off")), "off");
+    assert_eq!(effective_canmount(None, Some("noauto")), "noauto");
+    assert_eq!(effective_canmount(None, None), "on");
+    assert!(mounted_by("on"));
+    assert!(!mounted_by("noauto"));
+    assert!(!mounted_by("off"));
+    // The browse leaves out a member whose received canmount is off or
+    // noauto, and its child still takes its place from it.
+    let m = manifest(vec![
+        fs("tank", 1),
+        fs("tank/o", 2),
+        fs("tank/o/k", 3),
+        fs("tank/n", 4),
+        member("tank/l", Kind::Filesystem, 5, &[("canmount", "on")]),
+    ]);
+    let cm: BTreeMap<String, String> = [("tank/o", "off"), ("tank/n", "noauto"), ("tank/l", "off")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let p = places(&m, "tank", &BTreeMap::new(), &cm).expect("places");
+    assert_eq!(p["tank/o"], None);
+    assert_eq!(p["tank/n"], None);
+    assert_eq!(p["tank/o/k"].as_deref(), Some("/tank/o/k"));
+    assert_eq!(p["tank/l"].as_deref(), Some("/tank/l"));
+}
+
+#[test]
+fn mount_points_that_differ_only_in_repeated_or_trailing_slashes_are_one_place() {
+    // Review of #230 at a808d58, F4.
+    assert!(same_place("/srv/a//b", "/srv/a/b"));
+    assert!(same_place("/srv/a/", "/srv/a"));
+    assert!(same_place("//", "/"));
+    assert!(same_place("none", "none"));
+    assert!(!same_place("/srv/a", "/srv/ab"));
+    assert!(!same_place("/srv/a", "none"));
+    assert!(!same_place("legacy", "none"));
+    assert!(!same_place("srv/a", "/srv/a"));
 }

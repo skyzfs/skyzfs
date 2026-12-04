@@ -23,9 +23,11 @@
 //! mounting", and its correction): after the import every member that
 //! is a file system gets `canmount=off` (the members step); the
 //! properties are set with `zfs set -u`; after the rollback each
-//! member's `canmount` is set to the manifest's value, parents first,
-//! and each that should be mounted and is not is mounted with `zfs
-//! mount`. The restore looks at the pool's mounts after each step from
+//! member's `canmount` is set to the manifest's value, or where the
+//! manifest has none returned with `zfs inherit -S` (a received value,
+//! else `on`), parents first, and each whose `canmount` in force is `on`
+//! ([`plan::effective_canmount`], [`plan::mounted_by`]) and is not
+//! mounted is mounted with `zfs mount`. The restore looks at the pool's mounts after each step from
 //! the import to the rollback and after each `zfs set` and `zfs
 //! inherit` ([`Ops::mounted`]); before the mount step it names what it
 //! found mounted and where (`fact mounted_early N SOURCE=WHERE...`) and
@@ -39,6 +41,10 @@ use std::path::{Path, PathBuf};
 use super::plan::{self, Dataset, Found, MountItem, Snap};
 use super::{labels, tool};
 use crate::manifest::{Kind, Manifest};
+
+/// The received `mountpoint` and `canmount` in force, by manifest name
+/// ([`Run::received_in_force`]).
+type ReceivedInForce = (BTreeMap<String, String>, BTreeMap<String, String>);
 use crate::zfs::HOLD_TAG;
 
 /// Why a restore stopped.
@@ -169,11 +175,14 @@ pub trait Ops {
     fn freeing(&mut self, pool: &str) -> Result<u64, Error>;
     /// The dataset's `mountpoint`, as `zfs get` gives it.
     fn mountpoint(&mut self, dataset: &str) -> Result<String, Error>;
-    /// The `mountpoint` a dataset received with a send, as
-    /// `zfs get -o received` reads it (under the altroot where it is a
-    /// path), or `None` where it received none (`-`). A local value set
-    /// after it does not hide it.
-    fn received_mountpoint(&mut self, dataset: &str) -> Result<Option<String>, Error>;
+    /// The value a dataset's `prop` received with a send and the
+    /// property's source: `zfs get -H -o received,source PROP DATASET`
+    /// ([`plan::received_line`]; a path under the altroot). Whether the
+    /// received value is in force is [`plan::Received::in_force`].
+    fn received(&mut self, dataset: &str, prop: &str) -> Result<plan::Received, Error>;
+    /// The state of the pool's feature `name`: `zpool get -H -o value
+    /// feature@NAME POOL` (`disabled`, `enabled` or `active`).
+    fn feature(&mut self, pool: &str, name: &str) -> Result<String, Error>;
     /// `zfs mount DATASET`.
     fn mount(&mut self, dataset: &str) -> Result<(), Error>;
     /// `zfs unmount DATASET`, or `umount PLACE` of a snapshot's mount.
@@ -456,7 +465,45 @@ impl<'a, O: Ops> Run<'a, O> {
                 blocked.join(" ")
             )));
         }
-        Ok(())
+        self.count_limits_returnable(m, &got.found)
+    }
+
+    /// Design §5.4: a member whose received count limit `zfs inherit -S`
+    /// does not revert is refused before the log device is added.
+    /// `inherit -S` of a count limit activates the pool's
+    /// `feature@filesystem_limits` and fails (ENOTSUP) where it is
+    /// disabled. A received count limit of none is not returned
+    /// ([`Run::restore_members`]), and by OpenZFS's source a pool with
+    /// the feature disabled cannot hold another, so this refusal is for
+    /// what the source rules out (review of #230 at a808d58, F5).
+    fn count_limits_returnable(&mut self, m: &Manifest, found: &[Found]) -> Result<(), Error> {
+        let state = self.ops.feature(&self.o.pool, "filesystem_limits")?;
+        if state != "disabled" {
+            return Ok(());
+        }
+        let mut bad = Vec::new();
+        for f in found {
+            let Some(member) = m.members.iter().find(|x| x.name == f.name) else {
+                continue;
+            };
+            let have = self.ops.limits(&f.dataset)?;
+            for k in plan::COUNT_LIMITS {
+                let received = have.get(k).and_then(plan::Limit::received_in_force);
+                if let Some(v) = received {
+                    if !plan::no_limit(k, v.as_bytes()) && !member.local.contains_key(k) {
+                        bad.push(format!("{} {k}={v}", f.name));
+                    }
+                }
+            }
+        }
+        if bad.is_empty() {
+            return Ok(());
+        }
+        Err(refused(format!(
+            "received count limits that zfs inherit -S cannot return while the pool's \
+             feature@filesystem_limits is disabled: {}",
+            bad.join(", ")
+        )))
     }
 
     fn holds(&mut self) -> Result<Vec<(String, String)>, Error> {
@@ -527,7 +574,16 @@ impl<'a, O: Ops> Run<'a, O> {
                 let Some(l) = have.get(k) else {
                     continue;
                 };
-                if l.received.is_some() {
+                // Only a received value in force, or hidden by a local
+                // one alone, is returned (`plan::in_force`). A received
+                // count limit of none has nothing to give back, and
+                // `inherit -S` of one fails where the pool's
+                // feature@filesystem_limits is disabled (review of #230
+                // at a808d58, F5): it is not returned.
+                let returned = l.received_in_force().is_some_and(|v| {
+                    !(plan::COUNT_LIMITS.contains(&k) && plan::no_limit(k, v.as_bytes()))
+                });
+                if returned {
                     received
                         .entry(f.name.clone())
                         .or_default()
@@ -785,54 +841,62 @@ impl<'a, O: Ops> Run<'a, O> {
     }
 
     fn mount(&mut self, m: &Manifest, at: &[(String, String)]) -> Result<(), Error> {
-        let mut want = BTreeMap::new();
+        let mut local = BTreeMap::new();
         for member in &m.members {
             if member.kind == Kind::Filesystem {
-                let canmount = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
-                want.insert(member.name.clone(), canmount.unwrap_or_else(|| "on".into()));
+                let cm = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
+                local.insert(member.name.clone(), cm);
             }
         }
         let altroot = self.o.altroot.display().to_string();
-        let mut received = BTreeMap::new();
-        for (name, ds) in at {
-            if want.contains_key(name) {
-                if let Some(v) = self.ops.received_mountpoint(ds)? {
-                    received.insert(name.clone(), plan::strip_altroot(&v, &altroot));
-                }
-            }
-        }
+        let (received, received_canmount) = self.received_in_force(at, &local, &altroot)?;
         // The one rule for a member's place, shared with the browse; the
         // restored pool's root is its own name.
         let places = plan::member_places(m, &self.o.pool, &received).map_err(Error::Refused)?;
         let mut items = Vec::new();
         let mut differ = Vec::new();
         for (name, ds) in at {
-            if let Some(cm) = want.get(name) {
+            let Some(cm_local) = local.get(name) else {
+                continue;
+            };
+            let canmount = plan::effective_canmount(
+                cm_local.as_deref(),
+                received_canmount.get(name).map(String::as_str),
+            );
+            let zfs = plan::strip_altroot(&self.ops.mountpoint(ds)?, &altroot);
+            // Where ZFS would mount a member that mounts must be its
+            // place, or nothing is mounted at all. One whose canmount in
+            // force is not on is not mounted, and only passes its place
+            // on (design §5.4).
+            if plan::mounted_by(&canmount) {
                 let place = places.get(name).cloned().flatten();
-                let zfs = plan::strip_altroot(&self.ops.mountpoint(ds)?, &altroot);
-                // Where ZFS would mount it must be its place, or nothing
-                // is mounted at all.
                 let agree = match &place {
-                    Some(p) => *p == zfs,
+                    Some(p) => plan::same_place(p, &zfs),
                     None => !zfs.starts_with('/'),
                 };
                 if !agree {
                     differ.push((
                         name.clone(),
-                        place.clone().unwrap_or_else(|| "none".into()),
+                        place.unwrap_or_else(|| "none".into()),
                         zfs.clone(),
                     ));
                 }
-                items.push(MountItem {
-                    dataset: ds.clone(),
-                    canmount: cm.clone(),
-                    mountpoint: zfs,
-                });
             }
+            items.push(MountItem {
+                dataset: ds.clone(),
+                canmount,
+                local: cm_local.is_some(),
+                mountpoint: zfs,
+            });
         }
         self.fact(
             "places_received",
             std::iter::once(received.len().to_string()).chain(received.keys().cloned()),
+        );
+        self.fact(
+            "canmount_received",
+            std::iter::once(received_canmount.len().to_string())
+                .chain(received_canmount.iter().map(|(n, v)| format!("{n}:{v}"))),
         );
         if !differ.is_empty() {
             // A control that skips a step leaves the pool unlike t on
@@ -856,8 +920,16 @@ impl<'a, O: Ops> Run<'a, O> {
         }
         let (mut by_canmount, mut explicit) = (0usize, 0usize);
         for item in plan::mount_order(items) {
-            self.ops
-                .set(&item.dataset, plan::CANMOUNT, &item.canmount, false)?;
+            // The manifest's canmount is set; where it has none, the
+            // members step's guard is cleared with `inherit -S`, which
+            // returns a received value, else the default `on`: a
+            // replica's `off` or `noauto` is carried as it is.
+            if item.local {
+                self.ops
+                    .set(&item.dataset, plan::CANMOUNT, &item.canmount, false)?;
+            } else {
+                self.ops.inherit(&item.dataset, plan::CANMOUNT)?;
+            }
             if !item.mounts() {
                 continue;
             }
@@ -885,6 +957,37 @@ impl<'a, O: Ops> Run<'a, O> {
             ],
         );
         Ok(())
+    }
+
+    /// For the members of `at` that `local` names (the file systems,
+    /// each with the manifest's local `canmount`): the received
+    /// `mountpoint` in force, the altroot taken off, and, where the
+    /// manifest has no local `canmount`, the received `canmount` in
+    /// force ([`plan::Received::in_force`]), both by manifest name.
+    fn received_in_force(
+        &mut self,
+        at: &[(String, String)],
+        local: &BTreeMap<String, Option<String>>,
+        altroot: &str,
+    ) -> Result<ReceivedInForce, Error> {
+        let mut mountpoint = BTreeMap::new();
+        let mut canmount = BTreeMap::new();
+        for (name, ds) in at {
+            let Some(cm_local) = local.get(name) else {
+                continue;
+            };
+            let mp = self.ops.received(ds, "mountpoint")?;
+            if let Some(v) = mp.in_force() {
+                mountpoint.insert(name.clone(), plan::strip_altroot(v, altroot));
+            }
+            if cm_local.is_none() {
+                let cm = self.ops.received(ds, plan::CANMOUNT)?;
+                if let Some(v) = cm.in_force() {
+                    canmount.insert(name.clone(), v.to_string());
+                }
+            }
+        }
+        Ok((mountpoint, canmount))
     }
 
     fn restore(&mut self) -> Result<(), Error> {
@@ -955,22 +1058,28 @@ impl<'a, O: Ops> Run<'a, O> {
         let head = self.o.controls.head;
         self.step("mount", |s| {
             let altroot = s.o.altroot.display().to_string();
-            let mut received = BTreeMap::new();
-            for f in &found {
-                let fs = m
-                    .members
-                    .iter()
-                    .any(|x| x.name == f.name && x.kind == Kind::Filesystem);
-                if fs {
-                    if let Some(v) = s.ops.received_mountpoint(&f.dataset)? {
-                        received.insert(f.name.clone(), plan::strip_altroot(&v, &altroot));
-                    }
+            let mut local = BTreeMap::new();
+            for member in &m.members {
+                if member.kind == Kind::Filesystem {
+                    let cm = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
+                    local.insert(member.name.clone(), cm);
                 }
             }
-            let places = plan::places(m, &m.pool, &received).map_err(Error::Refused)?;
+            let at: Vec<(String, String)> = found
+                .iter()
+                .map(|f| (f.name.clone(), f.dataset.clone()))
+                .collect();
+            let (received, received_canmount) = s.received_in_force(&at, &local, &altroot)?;
+            let places =
+                plan::places(m, &m.pool, &received, &received_canmount).map_err(Error::Refused)?;
             s.fact(
                 "places_received",
                 std::iter::once(received.len().to_string()).chain(received.keys().cloned()),
+            );
+            s.fact(
+                "canmount_received",
+                std::iter::once(received_canmount.len().to_string())
+                    .chain(received_canmount.iter().map(|(n, v)| format!("{n}:{v}"))),
             );
             let cur: BTreeMap<&str, &Found> = found.iter().map(|f| (f.name.as_str(), f)).collect();
             let mut todo: Vec<(&String, &String)> = places

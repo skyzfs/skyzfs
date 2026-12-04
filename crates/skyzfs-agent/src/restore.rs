@@ -50,10 +50,14 @@
 //!   returned with `zfs inherit -S`) and `mounted N by_canmount A
 //!   explicit B`. At the mount step of a restore and of a browse,
 //!   `places_received N NAME...`: the members whose dataset has a
-//!   received `mountpoint`, by manifest name (a local value in the
-//!   manifest still comes first; [`plan::member_places`]). Of a
-//!   restore, only under `--skip`, `places_differ N NAME:PLACE:ZFS...`:
-//!   the members that ZFS mounts elsewhere than their place. Without
+//!   received `mountpoint` in force, by manifest name (a local value in
+//!   the manifest still comes first; [`plan::member_places`],
+//!   [`plan::in_force`]), and `canmount_received N NAME:VALUE...`: the
+//!   members the manifest has no local `canmount` for and whose dataset
+//!   has a received one in force, which they keep
+//!   ([`plan::effective_canmount`]). Of a restore, only under `--skip`,
+//!   `places_differ N NAME:PLACE:ZFS...`: the members that would be
+//!   mounted and that ZFS mounts elsewhere than their place. Without
 //!   `--skip` that ends the restore with an error before any mount.
 //! - `paused POINT` and `resumed POINT` (the test hook's pause, below).
 //!

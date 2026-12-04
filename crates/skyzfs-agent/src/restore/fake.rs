@@ -24,10 +24,18 @@
 //! its size). Stricter than ZFS: a rollback under a tight `quota` and a
 //! quota set while frees are pending are refused too.
 //! `zfs inherit -S` (the only inherit the restore runs) removes the
-//! local value, so that a received value, or else the default, shows;
-//! it refuses `volsize` and `version` only, and a received `quota` or
-//! `refquota` of [`TIGHT`] (below what the dataset uses), as ZFS checks
-//! a quota against the space used. A rename renames the origin of each
+//! local value and an explicit inherit, so that a received value, or
+//! else the default, shows; it refuses `volsize` and `version` only, a
+//! received `quota` or `refquota` of [`TIGHT`] (below what the dataset
+//! uses), as ZFS checks a quota against the space used, and a count
+//! limit where the pool's `feature@filesystem_limits` is `disabled`
+//! (ENOTSUP, as `dsl_dir_activate_fs_ss_limit` gives). An explicitly
+//! inherited property ([`Ds::inherited`], ZFS's `$inherit`: `zfs
+//! inherit`, `zfs receive -x`) keeps its received value in the
+//! `received` column, not in force. A child inherits a mount point
+//! joined as libzfs joins it: the value as set, a `/` and its name, so
+//! `/srv/a/` gives `/srv/a//b`. libzfs's refusal of `quota=0` and
+//! `refquota=0` is modelled. A rename renames the origin of each
 //! clone of the renamed datasets' snapshots, as ZFS names it. The frees
 //! take [`Fake::free_slices`] slices of `zpool wait -t free` of
 //! [`FREE_SLICE_NS`] each, and `freeing` reads as [`Fake::freeing`]
@@ -36,7 +44,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use super::plan::{no_space_limit, Dataset, Limit, Snap, LIMITS, SPACE};
+use super::plan::{no_space_limit, Dataset, Limit, Received, Snap, COUNT_LIMITS, LIMITS, SPACE};
 use super::run::{Clone, Error, Ops, Resolved};
 use crate::manifest::Kind;
 
@@ -51,6 +59,10 @@ pub struct Ds {
     pub local: BTreeMap<String, String>,
     /// The values it received with a send.
     pub received: BTreeMap<String, String>,
+    /// The properties explicitly inherited (`zfs inherit`, `zfs receive
+    /// -x`): a received value then shows in the `received` column but is
+    /// not in force, and the source reads `inherited from` or `default`.
+    pub inherited: BTreeSet<String>,
     /// Its snapshots: name, GUID, createtxg.
     pub snaps: Vec<(String, u64, u64)>,
     /// What its content is now: the name of the snapshot it was rolled
@@ -100,6 +112,8 @@ pub struct Fake {
     /// What each read of `freeing` gives, the first first; the last is
     /// given again once the others are used, and 0 where none is given.
     pub freeing: VecDeque<Result<u64, Error>>,
+    /// The pool's features' states by name; `active` where none is given.
+    pub features: BTreeMap<String, String>,
 }
 
 /// One slice of `zpool wait -t free` in the model, in ns of its clock.
@@ -141,7 +155,10 @@ impl Fake {
     /// only, the others' defaults).
     pub fn value(&self, ds: &str, prop: &str) -> String {
         if let Some(d) = self.ds.get(ds) {
-            if let Some(v) = d.local.get(prop).or_else(|| d.received.get(prop)) {
+            let received = (!d.inherited.contains(prop))
+                .then(|| d.received.get(prop))
+                .flatten();
+            if let Some(v) = d.local.get(prop).or(received) {
                 return v.clone();
             }
         }
@@ -150,8 +167,12 @@ impl Fake {
                 None => format!("/{ds}"),
                 Some((parent, last)) => {
                     let p = self.value(parent, "mountpoint");
-                    if p.starts_with('/') {
-                        format!("{}/{last}", p.trim_end_matches('/'))
+                    // As libzfs joins it (`zfs_prop_get`): the value as
+                    // set, a `/` and the name, `/` alone the exception.
+                    if p == "/" {
+                        format!("/{last}")
+                    } else if p.starts_with('/') {
+                        format!("{p}/{last}")
                     } else {
                         p
                     }
@@ -412,6 +433,13 @@ impl Ops for Fake {
                 "'{prop}' property cannot be reverted"
             )));
         }
+        if COUNT_LIMITS.contains(&prop)
+            && self.features.get("filesystem_limits").map(String::as_str) == Some("disabled")
+        {
+            return Err(Error::Failed(format!(
+                "cannot inherit {prop} for '{dataset}': operation not supported"
+            )));
+        }
         let back = self.get(dataset)?.received.get(prop).cloned();
         if let Some(v) = &back {
             if (prop == "quota" || prop == "refquota") && v == TIGHT {
@@ -426,7 +454,9 @@ impl Ops for Fake {
                 )));
             }
         }
-        self.get_mut(dataset)?.local.remove(prop);
+        let d = self.get_mut(dataset)?;
+        d.local.remove(prop);
+        d.inherited.remove(prop);
         if prop == "mountpoint" {
             self.remount(dataset);
         }
@@ -441,7 +471,7 @@ impl Ops for Fake {
             .map(|k| {
                 let source = if d.local.contains_key(*k) {
                     "local"
-                } else if d.received.contains_key(*k) {
+                } else if d.received.contains_key(*k) && !d.inherited.contains(*k) {
                     "received"
                 } else {
                     "default"
@@ -637,18 +667,39 @@ impl Ops for Fake {
         })
     }
 
-    fn received_mountpoint(&mut self, dataset: &str) -> Result<Option<String>, Error> {
-        self.call(&["received-mountpoint", dataset])?;
+    fn received(&mut self, dataset: &str, prop: &str) -> Result<Received, Error> {
+        self.call(&["received", prop, dataset])?;
+        let d = self.get(dataset)?;
+        let source = if d.local.contains_key(prop) {
+            "local".to_string()
+        } else if d.received.contains_key(prop) && !d.inherited.contains(prop) {
+            "received".to_string()
+        } else {
+            match dataset.rsplit_once('/') {
+                Some((parent, _)) if prop == "mountpoint" => format!("inherited from {parent}"),
+                _ => "default".to_string(),
+            }
+        };
         // libzfs puts the altroot before a received path too.
-        Ok(self.get(dataset)?.received.get("mountpoint").map(|v| {
-            if v.starts_with('/') {
+        let value = d.received.get(prop).map(|v| {
+            if prop == "mountpoint" && v.starts_with('/') {
                 let mut p = self.altroot.clone();
                 p.push(v.trim_start_matches('/'));
                 p.display().to_string()
             } else {
                 v.clone()
             }
-        }))
+        });
+        Ok(Received { value, source })
+    }
+
+    fn feature(&mut self, pool: &str, name: &str) -> Result<String, Error> {
+        self.call(&["feature", name, pool])?;
+        Ok(self
+            .features
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| "active".into()))
     }
 
     fn mount(&mut self, dataset: &str) -> Result<(), Error> {

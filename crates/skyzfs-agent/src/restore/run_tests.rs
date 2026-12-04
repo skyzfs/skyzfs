@@ -70,6 +70,7 @@ fn ds(kind: Kind, local: &[(&str, &str)], snaps: &[(&str, u64, u64)]) -> Ds {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         received: BTreeMap::new(),
+        inherited: BTreeSet::new(),
         snaps: snaps
             .iter()
             .map(|(n, g, t)| (n.to_string(), *g, *t))
@@ -115,6 +116,9 @@ fn case() -> Fake {
             facts: vec![],
         }),
         leaves: vec![Some((259, 1)), Some((8, 0))],
+        // CLOCK_MONOTONIC counts from boot: a time measured from 0 and
+        // not from where it began shows (the review of #230 at a808d58).
+        clock: 1_000_000_000_000_000,
         ..Fake::default()
     };
     let d = &mut f.ds;
@@ -227,25 +231,20 @@ fn a_restore_puts_the_pool_at_t_and_mounts_nothing_before_its_mount_step() {
         assert_eq!(d.content, "t", "{n} rolled back");
         assert!(d.snaps.iter().all(|s| s.2 <= 40), "{n}: {:?}", d.snaps);
     }
-    // Properties both ways; canmount as the manifest has it, set local.
+    // Properties both ways; canmount as the manifest has it, set local,
+    // and where it has none returned with `zfs inherit -S` (here to
+    // `on`, as nothing was received).
     let local = |n: &str| -> BTreeMap<String, String> { f.ds[n].local.clone() };
     let props = |v: &[(&str, &str)]| -> BTreeMap<String, String> {
         v.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
     };
-    assert_eq!(
-        local("new/a"),
-        props(&[("mountpoint", "/srv/a"), ("canmount", "on")])
-    );
-    assert_eq!(local("new/c"), props(&[("canmount", "on")]));
+    assert_eq!(local("new/a"), props(&[("mountpoint", "/srv/a")]));
+    assert_eq!(local("new/c"), props(&[]));
     assert_eq!(
         local("new/q"),
-        props(&[
-            ("compression", "lz4"),
-            ("quota", "none"),
-            ("canmount", "on")
-        ])
+        props(&[("compression", "lz4"), ("quota", "none"),])
     );
     assert_eq!(local("new/n"), props(&[("canmount", "noauto")]));
     assert_eq!(local("new/v"), props(&[]));
@@ -528,7 +527,9 @@ fn a_mount_point_read_under_the_altroot_is_not_set_again() {
     assert!(
         !f.calls
             .iter()
-            .any(|c| c.contains(" mountpoint ") && c.ends_with(" new/a")),
+            .any(|c| (c.starts_with("set ") || c.starts_with("inherit "))
+                && c.contains(" mountpoint ")
+                && c.ends_with(" new/a")),
         "{:?}",
         f.calls
     );
@@ -962,7 +963,7 @@ fn a_received_limit_is_none_through_the_rollback_and_returned_with_inherit_s_aft
     let returned: Vec<&str> = c[wait + 1..]
         .iter()
         .map(String::as_str)
-        .filter(|x| x.starts_with("inherit "))
+        .filter(|x| x.starts_with("inherit ") && !x.contains(" canmount "))
         .collect();
     assert_eq!(
         returned,
@@ -1144,7 +1145,7 @@ fn a_browse_reads_only_the_mount_properties_of_a_member() {
     assert!(
         f.ro_mounts
             .iter()
-            .any(|(s, p)| s == "new/q@t" && *p == PathBuf::from("/alt/tank/q")),
+            .any(|(s, p)| s == "new/q@t" && p.as_path() == std::path::Path::new("/alt/tank/q")),
         "{:?}",
         f.ro_mounts
     );
@@ -1214,17 +1215,213 @@ fn a_member_zfs_would_mount_elsewhere_than_its_place_fails_the_mount_step_before
         panic!("{e:?}")
     };
     for part in [
-        "3 of the members",
+        "2 of the members",
         "tank/q (its place /new/q, ZFS's /other)",
-        "tank/n (its place /new/n, ZFS's none)",
         "tank/e (its place none, ZFS's /tank/e)",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
+    // tank/n is noauto: it is not mounted, so where ZFS would mount it
+    // is not compared (design §5.4, the lead's ruling on F3).
+    assert!(!text.contains("tank/n"), "{text}");
     assert!(f.mounts().is_empty(), "{:?}", f.mounts());
     assert!(
         !f.calls.iter().any(|c| c.starts_with("mount ")),
         "{:?}",
         f.calls
     );
+}
+
+fn browsed(f: &Fake) -> Vec<(String, String)> {
+    f.ro_mounts
+        .iter()
+        .map(|(s, p)| (s.clone(), p.display().to_string()))
+        .collect()
+}
+
+#[test]
+fn a_received_mount_point_hidden_by_an_explicit_inherit_gives_no_place() {
+    // Design §5.4 (the lead's ruling on F2 of the review of #230 at
+    // a808d58): `zfs inherit` or `zfs receive -x` leaves the received
+    // column showing a value that is not in force; the member then
+    // takes its place from its parent, in the restore and the browse.
+    let setup = || {
+        let mut f = case();
+        if let Some(d) = f.ds.get_mut("new/c") {
+            d.local.remove("mountpoint");
+            d.received.insert("mountpoint".into(), "/recv/c".into());
+            d.inherited.insert("mountpoint".into());
+        }
+        // One in force beside it, so that the read is not ignored.
+        set_clone_received(&mut f, "new/d2", "mountpoint", "/recv/d");
+        f
+    };
+    let mut f = setup();
+    run::restore(&mut f, &options()).expect("restored");
+    let mounts: BTreeMap<String, String> = f
+        .mounts()
+        .into_iter()
+        .map(|(s, p)| (s, p.display().to_string()))
+        .collect();
+    assert_eq!(mounts["new/c"], "/alt/new/c");
+    assert_eq!(mounts["new/d"], "/alt/recv/d");
+    assert_eq!(fact(&f, "places_received"), ["1", "tank/d"]);
+    assert!(
+        !f.calls.iter().any(|c| c == "inherit -S mountpoint new/c"),
+        "{:?}",
+        f.calls
+    );
+
+    let mut f = setup();
+    run::browse(&mut f, &options()).expect("browsed");
+    let got = browsed(&f);
+    assert!(
+        got.contains(&("new/c@t".into(), "/alt/tank/c".into())),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&("new/d2@t".into(), "/alt/recv/d".into())),
+        "{got:?}"
+    );
+    assert_eq!(fact(&f, "places_received"), ["1", "tank/d"]);
+}
+
+#[test]
+fn a_received_canmount_off_or_noauto_is_carried_and_the_member_is_not_mounted() {
+    // Design §5.4 (the lead's ruling on F3): a received canmount is
+    // carried as it is; the restore does not make it a local on, and
+    // neither the restore nor the browse mounts the member. Where ZFS
+    // would mount such a member is not compared with its place.
+    let setup = || {
+        let mut f = case();
+        set_clone_received(&mut f, "new/c", "canmount", "off");
+        set_clone_received(&mut f, "new/d2", "canmount", "noauto");
+        // A local on set after t hides a received off: the received one
+        // is the member's.
+        set_clone_received(&mut f, "new/made/e", "canmount", "off");
+        set_clone_local(&mut f, "new/made/e", "canmount", "on");
+        // The manifest's noauto beats a received on.
+        set_clone_received(&mut f, "new/n", "canmount", "on");
+        f.zfs_places.insert("new/c".into(), "/alt/other".into());
+        f
+    };
+    let mut f = setup();
+    run::restore(&mut f, &options()).expect("restored");
+    let c = &f.calls;
+    for name in ["new/c", "new/d", "new/e"] {
+        assert!(
+            c.contains(&format!("inherit -S canmount {name}")),
+            "{name}: {c:?}"
+        );
+        assert!(
+            !c.iter()
+                .any(|x| x.starts_with("set ") && x.contains(" canmount on ") && x.ends_with(name)),
+            "{name}: {c:?}"
+        );
+        assert!(!c.contains(&format!("mount {name}")), "{name}: {c:?}");
+    }
+    assert!(!c.contains(&"received canmount new/n".to_string()), "{c:?}");
+    assert_eq!(f.value("new/c", "canmount"), "off");
+    assert_eq!(f.value("new/d", "canmount"), "noauto");
+    assert_eq!(f.value("new/e", "canmount"), "off");
+    assert_eq!(f.value("new/n", "canmount"), "noauto");
+    assert_eq!(
+        fact(&f, "canmount_received"),
+        ["3", "tank/c:off", "tank/d:noauto", "tank/e:off"]
+    );
+    assert_eq!(
+        fact(&f, "mounted"),
+        ["4", "by_canmount", "0", "explicit", "4"]
+    );
+
+    let mut f = setup();
+    run::browse(&mut f, &options()).expect("browsed");
+    let got: Vec<String> = browsed(&f).into_iter().map(|(s, _)| s).collect();
+    for name in ["new/c@t", "new/d2@t", "new/made/e@t", "new/n@t"] {
+        assert!(!got.contains(&name.to_string()), "{name}: {got:?}");
+    }
+    assert!(got.contains(&"new/q@t".to_string()), "{got:?}");
+    assert_eq!(
+        fact(&f, "canmount_received"),
+        ["3", "tank/c:off", "tank/d:noauto", "tank/e:off"]
+    );
+}
+
+#[test]
+fn a_mount_point_with_a_trailing_slash_agrees_with_zfss_joined_one() {
+    // Review of #230 at a808d58, F4: ZFS gives the child of `/srv/a/`
+    // the mount point `/srv/a//b`.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/a", "mountpoint", "/srv/a/");
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(f.value("new/a/b", "mountpoint"), "/srv/a//b");
+    assert!(
+        f.calls.contains(&"mount new/a/b".to_string()),
+        "{:?}",
+        f.calls
+    );
+}
+
+#[test]
+fn a_received_count_limit_is_refused_before_the_log_where_the_feature_is_disabled() {
+    // Design §5.4 (the lead's ruling on F5): `zfs inherit -S` of a count
+    // limit fails (ENOTSUP) where the pool's feature@filesystem_limits
+    // is disabled.
+    let mut f = case();
+    f.features
+        .insert("filesystem_limits".into(), "disabled".into());
+    set_clone_received(&mut f, "new/c", "snapshot_limit", "5");
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("feature@filesystem_limits is disabled: tank/c snapshot_limit=5")),
+        "{e:?}"
+    );
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("add-log")),
+        "{:?}",
+        f.calls
+    );
+
+    // A received none is not returned, so it is no refusal; nor one the
+    // manifest has a local value for, nor one an explicit inherit hides.
+    let mut f = case();
+    f.features
+        .insert("filesystem_limits".into(), "disabled".into());
+    set_clone_received(&mut f, "new/c", "filesystem_limit", "none");
+    set_clone_received(&mut f, "new/a", "snapshot_limit", "5");
+    set_manifest_local(&mut f, "tank/a", "snapshot_limit", "7");
+    set_clone_received(&mut f, "new/q", "snapshot_limit", "5");
+    if let Some(d) = f.ds.get_mut("new/q") {
+        d.inherited.insert("snapshot_limit".into());
+    }
+    // The manifest's 7 is set, which the model allows on a pool with the
+    // feature disabled; ZFS would enable it.
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(
+        !f.calls
+            .iter()
+            .any(|c| c.starts_with("inherit -S filesystem_limit")
+                || c.starts_with("inherit -S snapshot_limit")),
+        "{:?}",
+        f.calls
+    );
+    assert_eq!(fact(&f, "limits_returned"), ["0"]);
+}
+
+#[test]
+fn a_received_limit_hidden_by_a_local_none_set_after_t_is_returned() {
+    // The review's suggestion at a808d58: a received quota, a local none
+    // set over it after t, and no quota in the manifest: t's quota was
+    // the received one.
+    let mut f = case();
+    set_clone_received(&mut f, "new/c", "quota", "5G");
+    set_clone_local(&mut f, "new/c", "quota", "none");
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(
+        f.calls.contains(&"inherit -S quota new/c".to_string()),
+        "{:?}",
+        f.calls
+    );
+    assert_eq!(f.value("new/c", "quota"), "5G");
+    assert_eq!(fact(&f, "limits_returned"), ["1"]);
 }

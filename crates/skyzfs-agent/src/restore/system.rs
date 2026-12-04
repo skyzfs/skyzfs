@@ -49,11 +49,13 @@
 //!   at once, and the host counts it among its children left running
 //!   until it is reaped. [`Ops::freeing`]: `zpool get -H -p -o value
 //!   freeing POOL`, one number and a newline, or the read fails.
-//! - [`Ops::received_mountpoint`]: `zfs get -H -o received mountpoint
-//!   DATASET`, one value and a newline; `-` is none. A received path
-//!   reads under the altroot as a local one does (libzfs's
-//!   `zfs_prop_get_recvd` goes through `zfs_prop_get`), and the run
-//!   takes the altroot off ([`plan::strip_altroot`]).
+//! - [`Ops::received`]: `zfs get -H -o received,source PROP DATASET`,
+//!   one line of two fields read by [`plan::received_line`]; `-` is
+//!   none. A received path reads under the altroot as a local one does
+//!   (libzfs's `zfs_prop_get_recvd` goes through `zfs_prop_get`), and
+//!   the run takes the altroot off ([`plan::strip_altroot`]).
+//!   [`Ops::feature`]: `zpool get -H -o value feature@NAME POOL`,
+//!   `disabled`, `enabled` or `active` and a newline.
 //! - The rest are the commands their docs name, with `-H` and `-p`
 //!   where they read.
 //!
@@ -964,14 +966,20 @@ impl<H: Host> Ops for System<H> {
         Ok(out.trim_end_matches('\n').to_string())
     }
 
-    fn received_mountpoint(&mut self, dataset: &str) -> Result<Option<String>, Error> {
-        let args = ["get", "-H", "-o", "received", "mountpoint", dataset];
+    fn received(&mut self, dataset: &str, prop: &str) -> Result<plan::Received, Error> {
+        let args = ["get", "-H", "-o", "received,source", prop, dataset];
         let out = self.read("zfs", &args)?;
+        plan::received_line(&out).map_err(|e| Error::Failed(format!("zfs {}: {e}", args.join(" "))))
+    }
+
+    fn feature(&mut self, pool: &str, name: &str) -> Result<String, Error> {
+        let prop = format!("feature@{name}");
+        let args = ["get", "-H", "-o", "value", prop.as_str(), pool];
+        let out = self.read("zpool", &args)?;
         match out.strip_suffix('\n') {
-            Some("-") => Ok(None),
-            Some(v) if !v.is_empty() && !v.contains('\n') => Ok(Some(v.to_string())),
+            Some(v @ ("disabled" | "enabled" | "active")) => Ok(v.to_string()),
             _ => Err(Error::Failed(format!(
-                "zfs {}: not one value: {out:?}",
+                "zpool {}: not a feature's state: {out:?}",
                 args.join(" ")
             ))),
         }
@@ -1561,22 +1569,38 @@ mod tests {
     /// A received mount point is the `received` column, `-` for none,
     /// and anything but one value is an error.
     #[test]
-    fn a_received_mount_point_is_read_from_the_received_column() {
+    fn a_received_value_is_read_with_its_source_and_a_feature_with_its_state() {
         let mut host = crate::host::fake::Fake::default();
-        let get = "zfs get -H -o received mountpoint new/a";
-        host.ok(get, "/alt/srv/r\n");
-        host.ok(get, "-\n");
-        host.ok(get, "/alt/x\n/alt/y\n");
+        let get = "zfs get -H -o received,source mountpoint new/a";
+        host.ok(get, "/alt/srv/r\treceived\n");
+        host.ok(get, "/alt/srv/r\tinherited from new\n");
+        host.ok(get, "-\tdefault\n");
+        host.ok(get, "/alt/x\treceived\n/alt/y\treceived\n");
         host.ok(get, "");
+        host.ok(get, "/alt/x\tsomewhere\n");
         host.fails(get, 1, "cannot open 'new/a': dataset does not exist");
+        let cm = "zfs get -H -o received,source canmount new/a";
+        host.ok(cm, "off\tlocal\n");
+        let feature = "zpool get -H -o value feature@filesystem_limits new";
+        host.ok(feature, "disabled\n");
+        host.ok(feature, "on\n");
         let mut system = quiet(host);
-        assert_eq!(
-            system.received_mountpoint("new/a").expect("a path"),
-            Some("/alt/srv/r".to_string())
-        );
-        assert_eq!(system.received_mountpoint("new/a").expect("none"), None);
-        for _ in 0..3 {
-            assert!(system.received_mountpoint("new/a").is_err());
+        let r = system.received("new/a", "mountpoint").expect("received");
+        assert_eq!(r.in_force(), Some("/alt/srv/r"));
+        let r = system.received("new/a", "mountpoint").expect("inherited");
+        assert_eq!(r.value.as_deref(), Some("/alt/srv/r"));
+        assert_eq!(r.in_force(), None);
+        let r = system.received("new/a", "mountpoint").expect("none");
+        assert_eq!((r.value, r.source.as_str()), (None, "default"));
+        for _ in 0..4 {
+            assert!(system.received("new/a", "mountpoint").is_err());
         }
+        let r = system.received("new/a", "canmount").expect("local");
+        assert_eq!(r.in_force(), Some("off"));
+        assert_eq!(
+            system.feature("new", "filesystem_limits").expect("a state"),
+            "disabled"
+        );
+        assert!(system.feature("new", "filesystem_limits").is_err());
     }
 }

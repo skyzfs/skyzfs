@@ -85,6 +85,31 @@ pub struct Limit {
     pub received: Option<String>,
 }
 
+impl Limit {
+    /// The received value where it is the one in force or hidden only
+    /// by a local value ([`in_force`]): the one `zfs inherit -S` gives
+    /// back.
+    pub fn received_in_force(&self) -> Option<&str> {
+        in_force(&self.source, self.received.as_deref())
+    }
+}
+
+/// A received `value` where the property's `source` makes it the one in
+/// force: `received`, or `local` (a value set after *t* over the
+/// received one, which the restore clears with `zfs inherit -S` where
+/// the manifest has no local value). An explicit `zfs inherit` or `zfs
+/// receive -x` leaves the `received` column showing a value the dataset
+/// no longer has, its source `inherited from ...` or `default`: no value
+/// then (design §5.4; review of #230 at a808d58, F2). One rule for the
+/// mount properties ([`Received::in_force`]) and the limits
+/// ([`Limit::received_in_force`]).
+pub fn in_force<'a>(source: &str, value: Option<&'a str>) -> Option<&'a str> {
+    match source {
+        "received" | "local" => value,
+        _ => None,
+    }
+}
+
 /// What the rollback step does to one limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Put {
@@ -652,6 +677,94 @@ pub fn property_plan(
     (sets, inherits)
 }
 
+/// A property's received value with its source, as `zfs get -H -o
+/// received,source PROP DATASET` reads it ([`received_line`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    /// The value it received with a send, `None` for `-`; a path with
+    /// the altroot before it, as libzfs prints it.
+    pub value: Option<String>,
+    /// `local`, `received`, `default`, `inherited from DATASET`,
+    /// `temporary` or `-`.
+    pub source: String,
+}
+
+impl Received {
+    /// The received value where it is the one in force ([`in_force`]).
+    pub fn in_force(&self) -> Option<&str> {
+        in_force(&self.source, self.value.as_deref())
+    }
+}
+
+/// The one line of `zfs get -H -o received,source PROP DATASET`: the
+/// two fields split at the last tab (a source never holds one), a
+/// source of `local`, `received`, `default`, `temporary`, `-` or
+/// `inherited from DATASET`, and a received value of `-` for none.
+pub fn received_line(out: &str) -> Result<Received, String> {
+    let line = out
+        .strip_suffix('\n')
+        .filter(|l| !l.contains('\n'))
+        .ok_or_else(|| format!("not one line: {out:?}"))?;
+    let (value, source) = line
+        .rsplit_once('\t')
+        .ok_or_else(|| format!("not two fields: {line:?}"))?;
+    let known = ["local", "received", "default", "temporary", "-"].contains(&source)
+        || source
+            .strip_prefix("inherited from ")
+            .is_some_and(|d| !d.is_empty());
+    if !known {
+        return Err(format!("the source {source:?} in {line:?}"));
+    }
+    if value.is_empty() {
+        return Err(format!("no received value in {line:?}"));
+    }
+    Ok(Received {
+        value: (value != "-").then(|| value.to_string()),
+        source: source.to_string(),
+    })
+}
+
+/// A member's `canmount` in force (design §5.4): the manifest's local
+/// value, else the value it received where that is in force
+/// ([`Received::in_force`]; a replica's `off` or `noauto` is carried as
+/// it is), else `on`, the default (`canmount` is not inherited). The
+/// restore's mount step and the browse both decide with it, and with
+/// [`mounted_by`], which members are mounted.
+pub fn effective_canmount(local: Option<&str>, received: Option<&str>) -> String {
+    local.or(received).unwrap_or("on").to_string()
+}
+
+/// Whether a member whose `canmount` in force is `canmount`
+/// ([`effective_canmount`]) is mounted: only `on`. `noauto` and `off`
+/// are not, by the restore nor by the browse (design §5.4).
+pub fn mounted_by(canmount: &str) -> bool {
+    canmount == "on"
+}
+
+/// Whether two mount points name the same place. ZFS keeps a mount
+/// point as it was set and gives an inheriting child the parent's
+/// value, a `/` and its name, so `/srv/a/` gives the child `/srv/a//b`
+/// (review of #230 at a808d58, F4): paths are compared with repeated
+/// slashes and a trailing one dropped. A value that is not a path
+/// (`none`, `legacy`, `-`) is compared as it is.
+pub fn same_place(a: &str, b: &str) -> bool {
+    fn tidy(p: &str) -> String {
+        if !p.starts_with('/') {
+            return p.to_string();
+        }
+        let mut out = String::new();
+        for part in p.split('/').filter(|x| !x.is_empty()) {
+            out.push('/');
+            out.push_str(part);
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        out
+    }
+    tidy(a) == tidy(b)
+}
+
 /// A mount point as `zfs get` gives it under the altroot, as stored.
 pub fn strip_altroot(value: &str, altroot: &str) -> String {
     let alt = altroot.trim_end_matches('/');
@@ -672,17 +785,22 @@ pub fn strip_altroot(value: &str, altroot: &str) -> String {
 pub struct MountItem {
     /// Its dataset.
     pub dataset: String,
-    /// The `canmount` the manifest gives it (`on` where it has none).
+    /// Its `canmount` in force ([`effective_canmount`]).
     pub canmount: String,
+    /// Whether the manifest has a local `canmount` for it, which the
+    /// mount step sets; where it has none, the mount step returns the
+    /// property with `zfs inherit -S` (a received value, else `on`).
+    pub local: bool,
     /// Its `mountpoint` as `zfs get` reads it now.
     pub mountpoint: String,
 }
 
 impl MountItem {
-    /// Whether the mount step mounts it: `canmount=on` and a mount
-    /// point that is a path (not `none` or `legacy`).
+    /// Whether the mount step mounts it: a `canmount` in force that
+    /// mounts ([`mounted_by`]) and a mount point that is a path (not
+    /// `none` or `legacy`).
     pub fn mounts(&self) -> bool {
-        self.canmount == "on" && self.mountpoint.starts_with('/')
+        mounted_by(&self.canmount) && self.mountpoint.starts_with('/')
     }
 }
 
@@ -714,10 +832,11 @@ pub fn mount_order(mut items: Vec<MountItem>) -> Vec<MountItem> {
 /// member's place is
 ///
 /// 1. its local `mountpoint` in the manifest, else
-/// 2. the value the property received with a send (`received`, by
-///    manifest name, as `zfs get -o received` reads it on the member's
-///    dataset with the altroot taken off: a local value set after *t*
-///    does not hide it), else
+/// 2. the value the property received with a send, where it is in
+///    force (`received`, by manifest name: [`Received::in_force`] of
+///    `zfs get -o received,source` on the member's dataset, the
+///    altroot taken off; a local value set after *t* does not hide it,
+///    an explicit `zfs inherit` or `zfs receive -x` does), else
 /// 3. its parent's place by this same rule and its own last component
 ///    (never the parent's live mount point); the root's is
 ///    `/ROOT_NAME`.
@@ -788,22 +907,31 @@ fn place_of(
 
 /// For a browse: where each member's snapshot is mounted, by its
 /// manifest name (`None` where it is not): its place by
-/// [`member_places`], where its `canmount` in the manifest is `on` (the
-/// default). `canmount=off` or `noauto` mounts nowhere but passes the
-/// place on to the descendants. A received `canmount` is not read
-/// (design §5.4: the manifest does not record it, and M3 does not).
+/// [`member_places`], where its `canmount` in force is `on`
+/// ([`effective_canmount`], [`mounted_by`]; `received_canmount` holds
+/// the received values in force, by manifest name). `canmount=off` or
+/// `noauto` mounts nowhere but passes the place on to the descendants.
+/// Only `mountpoint` and `canmount` are read of a member, and
+/// `canmount` only where it has a place: a browse sets nothing, so
+/// another property that `zfs set` could not write does not stop it.
 pub fn places(
     manifest: &Manifest,
     root_name: &str,
     received: &BTreeMap<String, String>,
+    received_canmount: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Option<String>>, String> {
     let all = member_places(manifest, root_name, received)?;
     let mut out = BTreeMap::new();
     for m in &manifest.members {
         let place = match all.get(&m.name).cloned().flatten() {
-            Some(p) => text_local(m, CANMOUNT)?
-                .is_none_or(|v| v == "on")
-                .then_some(p),
+            Some(p) => {
+                let local = text_local(m, CANMOUNT)?;
+                let cm = effective_canmount(
+                    local.as_deref(),
+                    received_canmount.get(&m.name).map(String::as_str),
+                );
+                mounted_by(&cm).then_some(p)
+            }
             None => None,
         };
         out.insert(m.name.clone(), place);
