@@ -89,6 +89,18 @@ def trace_line(comm, tid, dev, event='block_bio_queue'):
             % (comm, tid, event, dev, comm))
 
 
+RUN_TXT = ('config\tok\tpool_guid=%d\tleaf=/dev/clone\n'
+           'identity\tok\tdevice=7:5\n'
+           'resolver\trefused\t/dev/loop2\n'
+           'resolver\trefused\t/dev/loop4\n'
+           'resolver\trefused\t/dev/loop3\n'
+           'import\tok\tname=skzrgclone\n'
+           'aux\tok\tcache=0\tspare=0\n'
+           'reguid\tok\tpool_guid=%d\n'
+           'lists\tok\tlog=0\tcache=0\tspare=0\n'
+           'export\tok\n' % (POOL_GUID, NEW_GUID))
+
+
 class Facts:
     def __init__(self):
         self.d = tempfile.mkdtemp()
@@ -116,6 +128,8 @@ class Facts:
                    + trace_line('kworker/u8:1', 901, '7,1', 'block_rq_issue'))
         self.write('config.rc', '0\n')
         self.write('run.rc', '0\n')
+        self.write('clone-devno.txt', 'clone /dev/loop5 7:5 neg /dev/loop6 7:6\n')
+        self.write('run.txt', RUN_TXT)
         self.write('status-orig-1.txt', status_text('skzrgorig'))
         self.write('status-orig-2.txt', status_text('skzrgorig'))
         self.write('events-0.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create'))
@@ -240,8 +254,11 @@ class TestJudge(unittest.TestCase):
                   'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import',
                   'clone_online', 'clone_no_aux', 'clone_scrub_clean',
                   'orig_online_beside_clone', 'orig_vdev_events_import',
-                  'orig_log_writes_on'):
+                  'orig_log_writes_on', 'tool_identity', 'tool_lists_empty'):
             self.assertEqual(lines[k][0], 'ok', (k, lines[k]))
+        self.assertEqual(lines['tool_resolver'],
+                         ('INFO', '3 refused, 3 of them the original\'s: '
+                          '/dev/loop2 /dev/loop4 /dev/loop3'))
         self.assertEqual(lines['ctl_strace'][0], 'CAUGHT')
         self.assertEqual(lines['ctl_probe'][0], 'CAUGHT')
         self.assertEqual(lines['ctl_changed'], ('INFO', 'log.img'))
@@ -341,10 +358,45 @@ class TestJudge(unittest.TestCase):
                          ('FAILED', 'ERROR', 1))
 
     def test_usage_later_in_the_output_is_not_the_rigs(self):
-        self.f.write('run.txt', 'import ok\nusage: of the pool 12%\n')
+        self.f.write('run.txt', RUN_TXT + 'usage: of the pool 12%\n')
         _, lines, code = self.f.judge()
         self.assertNotIn('tool_args', lines)
         self.assertEqual(code, 0)
+
+    def test_identity_of_another_device(self):
+        self.f.write('run.txt', RUN_TXT.replace('device=7:5', 'device=7:6'))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['tool_identity'], code),
+                         (('FAILED', 'device 7:6 (want 7:5)'), 1))
+
+    def test_identity_not_said_or_refused(self):
+        for text in (RUN_TXT.replace('identity\tok\tdevice=7:5\n', ''),
+                     RUN_TXT.replace('identity\tok', 'identity\trefused')):
+            self.f.write('run.txt', text)
+            _, lines, code = self.f.judge()
+            self.assertEqual((lines['tool_identity'][0], code), ('FAILED', 1), text)
+
+    def test_identity_with_no_device_number_is_the_rigs(self):
+        self.f.remove('clone-devno.txt')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['tool_identity'][0], code), ('ERROR', 2))
+
+    def test_lists_not_empty_or_not_said(self):
+        for text, detail in ((RUN_TXT.replace('spare=0\nexport', 'spare=1\nexport'),
+                              'cache=0 log=0 spare=1'),
+                             (RUN_TXT.replace('lists\tok', 'lists\tfailed'),
+                              'cache=0 log=0 spare=0'),
+                             (RUN_TXT.replace('lists\tok\tlog=0\tcache=0\tspare=0\n', ''),
+                              'no lists line')):
+            self.f.write('run.txt', text)
+            _, lines, code = self.f.judge()
+            self.assertEqual((lines['tool_lists_empty'], code), (('FAILED', detail), 1))
+
+    def test_resolver_refusing_another_path_is_counted_apart(self):
+        self.f.write('run.txt', RUN_TXT.replace('refused\t/dev/loop3', 'refused\t/dev/sdz'))
+        _, lines, _ = self.f.judge()
+        self.assertEqual(lines['tool_resolver'][1],
+                         '3 refused, 2 of them the original\'s: /dev/loop2 /dev/loop4 /dev/sdz')
 
     def test_tool_failed(self):
         self.f.write('run.rc', '1\n')

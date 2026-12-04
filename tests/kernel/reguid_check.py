@@ -30,6 +30,16 @@ original is imported under a sync-write load:
   and the lines of step 2 are not judged.
 - tool_exit: `config` (skyzfs-reguid-trials) and `run` (skyzfs-reguid,
   the production build) ended 0.
+- tool_identity: run's own line `identity ok device=M:N` names the
+  clone's device number, as the rig read it with stat(2)
+  (clone-devno.txt) before the run.
+- tool_lists_empty: run's line `lists ok log=0 cache=0 spare=0`, the
+  entries the clone's lists hold after the tool's last sync, before
+  the kernel's import (design §5.4: the agent refuses a kernel load
+  unless each is zero). Missing, not ok, or any count other than 0 is
+  FAILED.
+- tool_resolver (INFO): the paths run's resolver refused, and how many
+  are the original's devices.
 - strace_names_original: no system call of the tool's (config and run,
   every thread) names a path of the original's devices, under any of
   their names, either as an argument ("PATH") or as the path strace -y
@@ -341,6 +351,27 @@ def fd_io(texts, paths):
     return out
 
 
+def tool_lines(text):
+    """The tool's tab-separated lines (STEP, VERDICT, fields): step ->
+    (verdict, {key: value}) for its last line of that step, and
+    'resolver#all' -> the paths of every `resolver refused PATH` line."""
+    out = {'resolver#all': []}
+    for line in text.splitlines():
+        f = line.rstrip('\n').split('\t')
+        if len(f) < 2:
+            continue
+        if f[0] == 'resolver' and f[1] == 'refused' and len(f) >= 3:
+            out['resolver#all'].append(f[2])
+            continue
+        kv = {}
+        for x in f[2:]:
+            k, sep, v = x.partition('=')
+            if sep:
+                kv[k] = v
+        out[f[0]] = (f[1], kv)
+    return out
+
+
 class Judge:
     def __init__(self, d):
         self.d = d
@@ -428,6 +459,8 @@ class Judge:
         else:
             self.pin('tool_exit', crc == 0 and rrc == 0,
                      'config %d, run %d' % (crc, rrc))
+        if rrc is not None:
+            self.tool_said(orig_paths)
         hits = named(texts, orig_paths)
         if texts:
             self.pin('strace_names_original', not hits,
@@ -491,6 +524,37 @@ class Judge:
             self.add('copy_suspended_ms', 'INFO', sus.strip())
 
         self.control(orig_devs, devs)
+
+    def tool_said(self, orig_paths):
+        """The production run's own lines (run.txt): the device number it
+        checked, the lists it left, the paths its resolver refused."""
+        said = tool_lines(read(self.p('run.txt')) or '')
+        want = None
+        for line in (read(self.p('clone-devno.txt')) or '').splitlines():
+            f = line.split()
+            if len(f) >= 3 and f[0] == 'clone':
+                want = f[2]
+        if want is None:
+            self.add('tool_identity', 'ERROR', 'clone-devno.txt does not give '
+                     'the clone\'s device number')
+        else:
+            got = said.get('identity')
+            dev = got[1].get('device') if got else None
+            self.pin('tool_identity', bool(got) and got[0] == 'ok' and dev == want,
+                     'device %s (want %s)' % (dev, want) if got
+                     else 'no identity line')
+        got = said.get('lists')
+        if got is None:
+            self.pin('tool_lists_empty', False, 'no lists line')
+        else:
+            counts = {k: got[1].get(k) for k in AUX}
+            self.pin('tool_lists_empty', got[0] == 'ok' and
+                     all(v == '0' for v in counts.values()),
+                     ' '.join('%s=%s' % kv for kv in sorted(counts.items())))
+        refused = said.get('resolver#all', [])
+        ours = [r for r in refused if r in orig_paths]
+        self.add('tool_resolver', 'INFO', '%d refused, %d of them the original\'s: %s'
+                 % (len(refused), len(ours), ' '.join(refused) or 'none'))
 
     def events(self, key, before, after, pool_guid):
         b = read(self.p(before))
