@@ -92,7 +92,8 @@
  * the resolver's "resolver\trefused\t<path>[\t<why>]". Exit 0 when every
  * step was ok, 1 on a refusal or a failed step, 2 on a usage error (a
  * subcommand this build does not have, a wrong count of arguments, or a
- * GUID or MAJOR:MINOR that does not parse).
+ * GUID or MAJOR:MINOR that does not parse: MAJOR and MINOR are decimal
+ * digits, each below 2^32, and a GUID begins with a digit).
  *
  * The environment is cleared first: libzpool reads ZFS_HOSTID (the
  * hostid it writes), LIBZPOOL_PANIC_STOP (a panic then stops the whole
@@ -113,6 +114,7 @@
 #include <zfeature_common.h>
 #include <libzutil.h>
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -130,14 +132,47 @@ failed(const char *step, int err)
 }
 
 #ifndef SKYZFS_REGUID_TRIALS
+/*
+ * A GUID, in decimal or with 0x in hex. It must begin with a digit:
+ * strtoull also takes a sign and leading space, and "-1" would read
+ * as 2^64 - 1.
+ */
 static int
 parse_u64(const char *s, uint64_t *out)
 {
 	char *end;
 
+	if (*s < '0' || *s > '9')
+		return (EINVAL);
 	errno = 0;
 	*out = strtoull(s, &end, 0);
-	return (errno != 0 || *s == '\0' || *end != '\0') ? EINVAL : 0;
+	return (errno != 0 || *end != '\0') ? EINVAL : 0;
+}
+
+/*
+ * MAJOR:MINOR, two decimal numbers that each fit an unsigned int (what
+ * major(3) and minor(3) give), digits only. sscanf's %u took a sign
+ * and wrapped a number past UINT_MAX, so 4294967303:4 read as 7:4.
+ */
+static int
+parse_dev(const char *s, unsigned int *maj, unsigned int *min)
+{
+	unsigned long long n[2];
+	char *end;
+
+	for (int i = 0; i < 2; i++) {
+		if (*s < '0' || *s > '9')
+			return (EINVAL);
+		errno = 0;
+		n[i] = strtoull(s, &end, 10);
+		if (errno != 0 || n[i] > UINT_MAX ||
+		    *end != (i == 0 ? ':' : '\0'))
+			return (EINVAL);
+		s = end + 1;
+	}
+	*maj = (unsigned int)n[0];
+	*min = (unsigned int)n[1];
+	return (0);
 }
 #endif
 
@@ -783,11 +818,9 @@ run(const char *config_path, const char *device, uint64_t expected,
 	uint64_t guid;
 	uint_t logs, cache, spares;
 	struct stat st;
-	char tail;
 	int err;
 
-	if (sscanf(device, "%u:%u%c", &clone_major, &clone_minor,
-	    &tail) != 2) {
+	if (parse_dev(device, &clone_major, &clone_minor) != 0) {
 		(void) fprintf(stderr, "skyzfs-reguid: MAJOR:MINOR expected, "
 		    "not %s\n", device);
 		return (2);

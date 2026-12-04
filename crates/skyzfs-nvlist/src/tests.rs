@@ -908,6 +908,49 @@ fn pairs_that_name_another_pool_or_vdev_are_refused() {
     }
 }
 
+/// OpenZFS takes a first label at group 0 as it is
+/// (`vdev_label_read_config`), whatever the others hold. Two pairs that
+/// differ with the even one at group 0 are refused, at every group of
+/// the cut. With the odd one at group 0, ZFS and the rule agree: the
+/// even pair at a cut of its group or later (ZFS skips a later label at
+/// group 0 once it has one), the odd pair at an earlier cut.
+#[test]
+fn two_pairs_with_the_even_one_at_group_zero_are_refused() {
+    let (pool, old, _, txg) = old_and_new();
+    let mut unsynced = old.clone();
+    unsynced.set("txg", Value::U64(0));
+    unsynced.set("vdev_children", Value::U64(9));
+    let mut areas = pool.areas.clone();
+    write_list(&mut areas, &[0, 2], &unsynced);
+    for group in [0, txg - 1, txg, u64::MAX] {
+        assert_eq!(
+            read_labels(views(&areas), group).map(|_| ()),
+            Err(LabelsError {
+                label: 0,
+                why: LabelError::UnsyncedFirst
+            }),
+            "group {group}"
+        );
+    }
+    let mut areas = pool.areas.clone();
+    write_list(&mut areas, &[1, 3], &unsynced);
+    for group in [txg, u64::MAX] {
+        let config = read_labels(views(&areas), group).expect("reads");
+        assert_eq!(config.list, old, "group {group}");
+    }
+    // Below the even pair's group ZFS skips it and takes the odd one.
+    let config = read_labels(views(&areas), txg - 1).expect("reads");
+    assert_eq!(config.list, unsynced, "group {}", txg - 1);
+    // All four at group 0, as written before the first sync: they agree,
+    // and read at any group.
+    let mut areas = pool.areas.clone();
+    write_list(&mut areas, &[0, 1, 2, 3], &unsynced);
+    for group in [0, u64::MAX] {
+        let config = read_labels(views(&areas), group).expect("reads");
+        assert_eq!(config.list, unsynced, "group {group}");
+    }
+}
+
 /// Every cut of every recorded pool: the device at the cut's instant
 /// reads, from the pair of labels with the newest group not above the
 /// cut's, and some cuts fall between the even and the odd labels.

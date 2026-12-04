@@ -60,7 +60,12 @@
 # the configuration's one leaf is a log (is_log set): the tool refuses
 # it before spa_import.
 #
-# One line per case: the case, the tool's exit, then each of the
+# First a line "args exit=0": device numbers and GUIDs that do not parse
+# (a sign, a space, a number past 2^32 - 1 in MAJOR:MINOR or past
+# 2^64 - 1 in a GUID) are refused with exit 2, and the largest that do
+# parse go on to the configuration. It needs no root.
+#
+# Then one line per case: the case, the tool's exit, then each of the
 # original's devices with "untouched" or "CHANGED", the number of
 # successful opens of it and the number of system calls that named it,
 # then what zdb shows of the clone, then second_import_opens: the opens
@@ -312,6 +317,34 @@ trial() {
 	fi
 	return 0
 }
+
+# The arguments, before any case: a device number or GUID that does not
+# parse is a usage error (exit 2), refused before the configuration is
+# read; one that parses goes on to it (here, a configuration that is not
+# there: exit 1). sscanf's %u read 4294967303:4 as 7:4, and strtoull
+# reads -1 as 2^64 - 1.
+args() {
+	local want=$1 rc out
+	shift
+	out=$("$tool" run "$work/no-such-config" "$@" clone 2>&1)
+	rc=$?
+	if [ "$rc" != "$want" ]; then
+		echo "  args: run CONFIG $* gave exit $rc, not $want: $out" >&2
+		return 1
+	fi
+}
+args_status=0
+for bad in -1:4 4294967303:4 7:4294967296 7:-1 +7:4 " 7:4" "7: 4" 7:4x 7 :4 7: 0x7:4 ""; do
+	args 2 "$bad" 1 2 || args_status=1
+done
+for bad in -1 " 1" +1 1x 18446744073709551616 ""; do
+	args 2 7:4 "$bad" 2 || args_status=1
+	args 2 7:4 1 "$bad" || args_status=1
+done
+args 1 4294967295:4294967295 1 2 || args_status=1
+args 1 7:4 0x1 18446744073709551615 || args_status=1
+echo "args exit=$args_status"
+[ "$args_status" = 0 ] || status=1
 
 mkdir -p "$work"
 for c in "${cases[@]}"; do

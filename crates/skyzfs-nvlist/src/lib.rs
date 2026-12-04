@@ -364,6 +364,14 @@ pub enum LabelError {
     /// Both pairs were written in a group after the cut's, which is
     /// given. Given at label 0.
     AfterGroup(u64),
+    /// The two pairs differ and the even pair (labels 0 and 2) is at
+    /// group 0, the group of a label written before the device's first
+    /// sync (`vdev_label_init`). OpenZFS 2.4.1 takes the first label it
+    /// reads at group 0 as it is, whatever the other labels hold
+    /// (`vdev_label_read_config`), where this rule would take the newest
+    /// pair not above the cut's group: refused, so that a restore never
+    /// reads another configuration than ZFS would. Given at label 0.
+    UnsyncedFirst,
 }
 
 /// Why a device's labels were not read: the first label, in their
@@ -414,7 +422,10 @@ pub fn read_label(offset: u64, area: &[u8]) -> Result<Config, LabelError> {
 /// same top-level vdev (`top_guid`), at two groups. The configuration
 /// is the pair's whose group (`txg`) is the newest not above `group`,
 /// as ZFS reads the label of the newest group not above the one it
-/// loads (`vdev_label_read_config`). Anything else is refused: this is
+/// loads (`vdev_label_read_config`). ZFS reads one more case otherwise:
+/// a first label at group 0 is taken as it is, so two pairs that differ
+/// with the even one at group 0 are refused
+/// ([`LabelError::UnsyncedFirst`]). Anything else is refused: this is
 /// N4's "agreement between the labels", read per pair.
 pub fn read_labels(areas: [(u64, &[u8]); LABELS], group: u64) -> Result<Config, LabelsError> {
     let mut read = Vec::with_capacity(LABELS);
@@ -442,6 +453,9 @@ pub fn read_labels(areas: [(u64, &[u8]); LABELS], group: u64) -> Result<Config, 
         }
         if even.txg == odd.txg {
             return refuse(1, LabelError::Disagrees);
+        }
+        if even.txg == 0 {
+            return refuse(0, LabelError::UnsyncedFirst);
         }
     }
     [even, odd]
