@@ -41,11 +41,14 @@ def log_text(commits):
     return ''.join(f'commit\t{c}\t{p or "none"}\t{"none" if g is None else g}\t3\n' for c, p, g in commits)
 
 
-def record(base, commit=H[0], length=len(MANIFEST), name=NAME, vol='clone-clplain', vol_id=None):
+LOCAL = 'ab' * 16       # the local id of a clone's volume, as its line and its record name it
+
+
+def record(base, commit=H[0], length=len(MANIFEST), name=NAME, vol='clone-clplain', vol_id=None, local=LOCAL):
     """The file clone of VOL, whose id VOL_ID is VOL (as of_text gives a clone's) unless given."""
     return (f'skyzfs-clone 1\nvolume {vol}\nvolume-id {vol if vol_id is None else vol_id}\n'
             f'source cut-{name}\nsource-id {SRC_ID}\nsnapshot ct\ncommit {commit}\n'
-            f'manifest-len {length}\nmanifest-hash {MAN_HASH}\nbase {base}\n')
+            f'manifest-len {length}\nmanifest-hash {MAN_HASH}\nbase {base}\nlocal-volume {local}\n')
 
 
 class Dir:
@@ -77,7 +80,8 @@ class Dir:
              man_out=MANIFEST):
         """A clone run LABEL that made VOL, with first commit FIRST, its facts and ct read through it."""
         facts = facts or label
-        self.run(label, vol, 0, out=f'cloned /w/{label}: ... ({placed}), a clone of the snapshot ct\n',
+        self.run(label, vol, 0, out=f'cloned /w/{label}: {SIZE} bytes, volume {LOCAL}, identity {"0" * 32}, '
+                                    f'... ({placed}), a clone of the snapshot ct\n',
                  listing=['clone', 'remote', 'volume.img'])
         self.put(f'record-{label}.txt', record(first, name=self.name, vol=vol))
         if man_out is not None:
@@ -177,7 +181,10 @@ class Readers(unittest.TestCase):
                     record(H[1]).replace('volume-id', 'volume_id'),
                     # Both lines, but after the source's.
                     record(H[1]).replace('volume clone-clplain\nvolume-id clone-clplain\n', '')
-                    .replace('\nbase ', '\nvolume clone-clplain\nvolume-id clone-clplain\nbase ')):
+                    .replace('\nbase ', '\nvolume clone-clplain\nvolume-id clone-clplain\nbase '),
+                    # The ten lines of #210 before 7143c1d: no local-volume.
+                    record(H[1]).replace(f'local-volume {LOCAL}\n', ''),
+                    record(H[1]).replace('local-volume', 'local_volume')):
             self.assertIsNone(kc.read_record(bad), bad)
 
     def test_steps_in_clones_order(self):
@@ -230,7 +237,7 @@ class Plain(unittest.TestCase):
         self.assertEqual(v['clone_made'], 'FAILED')
 
     def test_clone_said_found(self):
-        self.d.put('clone-plain.out', 'cloned (found as a clone left it)\n')
+        self.d.put('clone-plain.out', f'cloned /w/plain: {SIZE} bytes, volume {LOCAL}, ... (found as a clone left it)\n')
         self.failed('clone_made')
 
     def test_shape(self):
@@ -243,6 +250,8 @@ class Plain(unittest.TestCase):
                          ('record-plain.txt', record(H[1], length=3)),
                          ('record-plain.txt', record(H[1], vol='clone-other', vol_id='clone-clplain')),
                          ('record-plain.txt', record(H[1], vol_id='01J00000000000000000000OTH')),
+                         ('record-plain.txt', record(H[1], local='cd' * 16)),
+                         ('clone-plain.out', 'cloned /w/plain: ... (made), a clone of the snapshot ct\n'),
                          ('record-plain.txt', 'skyzfs-clone 2\n'),
                          ('man-plain.out', MANIFEST + b'x')):
             d = plain()

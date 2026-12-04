@@ -156,13 +156,15 @@ def read_snaprow(text):
     return out
 
 
-RECORD_KEYS = ('volume', 'volume-id', 'source', 'source-id', 'snapshot', 'commit', 'manifest-len', 'manifest-hash', 'base')
+RECORD_KEYS = ('volume', 'volume-id', 'source', 'source-id', 'snapshot', 'commit', 'manifest-len', 'manifest-hash', 'base',
+               'local-volume')
 
 
 def read_record(text):
     """The file `clone` -> {key: value}; None where it is not exactly the version 1 lines: its first
     line, then the clone's name and id, the source's, the snapshot, its commit, the manifest's length
-    and hash, and the clone's first commit (ten lines since #210 wrote the record before the volume)."""
+    and hash, the clone's first commit, and the local id of the volume beside it (eleven lines since
+    #210's 7143c1d)."""
     lines = text.split('\n')
     if lines[-1] != '' or lines[0] != 'skyzfs-clone 1' or len(lines) != len(RECORD_KEYS) + 2:
         return None
@@ -206,7 +208,11 @@ def judge_shape(label, f, g):
     rec = g['record']
     want = {'volume': g['vol'], 'volume-id': of['volume'],
             'source': f'cut-{f["name"]}', 'source-id': f['source_id'], 'snapshot': T, 'commit': f['commit'],
-            'manifest-len': str(f['len']), 'manifest-hash': f['hash'], 'base': log[0]['commit'] if log else None}
+            'manifest-len': str(f['len']), 'manifest-hash': f['hash'], 'base': log[0]['commit'] if log else None,
+            'local-volume': g['local']}
+    if g['local'] is None:
+        wrong.append('the clone\'s line names no local volume id')
+        del want['local-volume']
     if rec is None:
         wrong.append('the file clone is not there or not of version 1')
     else:
@@ -329,7 +335,8 @@ def clone_of(cdir, facts, label, vol):
         with open(man, 'rb') as fh:
             man_out = fh.read()
     rec = cc.text(cdir, f'record-{label}.txt', must=False)
-    return {'vol': vol, 'of': read_of(cc.text(cdir, f'of-{facts}.txt')),
+    said = re.search(r', volume ([0-9a-f]{32}),', cc.text(cdir, f'clone-{label}.out', must=False) or '')
+    return {'vol': vol, 'local': said.group(1) if said else None, 'of': read_of(cc.text(cdir, f'of-{facts}.txt')),
             'log': cc.read_log(cc.text(cdir, f'log-{facts}.txt')),
             'pins': read_pins(cc.text(cdir, f'pins-{facts}.txt')),
             'record': None if rec is None else read_record(rec), 'man_out': man_out}
