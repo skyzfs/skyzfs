@@ -336,16 +336,17 @@ class Main(unittest.TestCase):
         self.assertEqual(lines['sessions_excused'][0], '1')
         self.assertIn('session 1 group ', lines['sessions_excused'][1])
         self.assertIn(': 4096 bytes in 1 write', lines['sessions_excused'][1])
-        self.assertTrue(lines['sessions_excused'][1].endswith('(expected: any)'), lines['sessions_excused'])
+        self.assertTrue(lines['sessions_excused'][1].startswith('(expected: any) '), lines['sessions_excused'])
         self.assertEqual(rc, 0)
         rc, lines = recording(tamper_kstat=one_more)
         self.assertEqual(lines['sessions'][0], 'PASS', lines['sessions'])
         self.assertEqual(lines['sessions_excused'][0], '1')
-        self.assertTrue(lines['sessions_excused'][1].endswith('(expected: none; DIFFERS)'), lines['sessions_excused'])
+        self.assertTrue(lines['sessions_excused'][1].startswith('(expected: none; DIFFERS) '),
+                        lines['sessions_excused'])
         self.assertEqual(rc, 1)
         rc, lines = recording()
-        self.assertEqual(lines['sessions_excused'], ('0', 'none: every committed group that wrote made 4 writes '
-                                                      'or more (expected: none)'))
+        self.assertEqual(lines['sessions_excused'], ('0', '(expected: none) none: every committed group that wrote '
+                                                      'made 4 writes or more'))
         self.assertEqual(rc, 0)
 
     def test_a_cut_at_an_excused_group_fails_wherever_it_falls(self):

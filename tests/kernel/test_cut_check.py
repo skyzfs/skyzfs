@@ -167,11 +167,12 @@ class Kstat(unittest.TestCase):
         self.assertEqual(cut_check.kstat_groups(three), ([5], [(4, 12288, 3)]))
         (key, verdict, words), ok = cut_check.excused_line({1: [], 2: [(40, 8192, 1)]}, 'slog')
         self.assertEqual((key, verdict, ok), ('sessions_excused', '1', True))
-        self.assertEqual(words, '1 committed group that wrote, with fewer than 4 writes (no uberblock\'s four labels), '
-                                'not counted as committed: session 2 group 40: 8192 bytes in 1 write (expected: any)')
+        self.assertEqual(words, '(expected: any) 1 committed group that wrote, with fewer than 4 writes '
+                                '(no uberblock\'s four labels), not counted as committed: '
+                                'session 2 group 40: 8192 bytes in 1 write')
         self.assertEqual(cut_check.excused_line({1: [], 2: []}, 'life'),
-                         (('sessions_excused', '0', 'none: every committed group that wrote made 4 writes or more '
-                           '(expected: none)'), True))
+                         (('sessions_excused', '0', '(expected: none) none: every committed group that wrote made 4 '
+                           'writes or more'), True))
 
     def test_an_excused_group_outside_slog_differs(self):
         # The lead's ruling on #229 (S3 of its review): a table like
@@ -181,8 +182,12 @@ class Kstat(unittest.TestCase):
         for name in sorted(set(cut_check.RECS) - {'slog'}) + ['takeover']:
             (_, verdict, words), ok = cut_check.excused_line({1: [(7, 4096, 3)]}, name)
             self.assertEqual((verdict, ok), ('1', False), name)
-            self.assertTrue(words.endswith(' 3 writes (expected: none; DIFFERS)'), (name, words))
+            self.assertTrue(words.startswith('(expected: none; DIFFERS) 1 committed group'), (name, words))
+            self.assertTrue(words.endswith(' 3 writes'), (name, words))
             self.assertTrue(cut_check.excused_line({1: []}, name)[1], name)
+        # Eight groups: DIFFERS is still within the summary's 400 characters.
+        (_, _, words), _ = cut_check.excused_line({1: [(g, 4096, 1) for g in range(100, 108)]}, 'life')
+        self.assertIn('DIFFERS', words[:400])
 
     def test_a_committed_row_without_its_counts_is_the_rigs_error(self):
         # Codex on #229: a short row was dropped and a writes that is not
@@ -273,6 +278,20 @@ class Sessions(unittest.TestCase):
         # outside_kstat counts the cuts inside the same window.
         self.assertEqual(cut_check.outside_kstat(cs, self.records, {1: [4], 2: [40, 41]}, wrote)[0], 4)
         self.assertEqual(cut_check.outside_kstat(cs, self.records, {1: [4], 2: [40, 41]})[0], 3)
+
+    def test_a_session_whose_every_group_was_excused_is_still_judged(self):
+        # Astra on 6ce14af: with no committed group but one that wrote, the
+        # window is that group's, a cut at it fails, and no cut passes.
+        cs = [cut(1, 4, 1), cut(2, 7, 7)]
+        v = cut_check.session_verdicts(cs, self.records, {1: [4], 2: []}, {1: [4], 2: [7]})
+        self.assertEqual([ok for _, ok, _ in v], [True, False])
+        self.assertIn('the cuts give 1 groups, the kstat 0 committed', v[1][2])
+        v = cut_check.session_verdicts(cs[:1], self.records, {1: [4], 2: []}, {1: [4], 2: [7]})
+        self.assertEqual(v[1], (2, True, 'session 2: no cut, and no group committed (groups 7..7 wrote, each excused)'))
+        # No group that wrote at all is still the rig's error.
+        for kstats, wrote in (({1: [4], 2: []}, {1: [4], 2: []}), ({1: [4]}, None)):
+            v = cut_check.session_verdicts(cs, self.records, kstats, wrote)
+            self.assertEqual(v[1], (2, None, 'session 2: no committed group in its kstat'))
 
     def test_a_group_missed_fails(self):
         cs = [cut(1, 4, 1), cut(2, 9, 7)]

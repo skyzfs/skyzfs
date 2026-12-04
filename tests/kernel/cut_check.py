@@ -248,7 +248,10 @@ def committed_txgs(text):
 
 def excused_line(excused, name):
     """sessions_excused: {session: [(group, nwritten, writes)]}, the
-    recording -> ((key, verdict, words), as EXPECTED_EXCUSED says)."""
+    recording -> ((key, verdict, words), as EXPECTED_EXCUSED says). The
+    expectation and DIFFERS come first in the words, since the job's
+    summary shows only their first 400 characters; results.tsv in the
+    artifact keeps every group (Astra on #229)."""
     named = [f'session {k} group {g}: {nw} bytes in {w} write{"" if w == 1 else "s"}'
              for k, groups in sorted(excused.items()) for g, nw, w in groups]
     want = EXPECTED_EXCUSED.get(name, 'none')
@@ -256,7 +259,7 @@ def excused_line(excused, name):
     words = ((f'{len(named)} committed group{"" if len(named) == 1 else "s"} that wrote, with fewer than '
               f'{UBERBLOCK_WRITES} writes (no uberblock\'s four labels), not counted as committed: ' + '; '.join(named))
              if named else f'none: every committed group that wrote made {UBERBLOCK_WRITES} writes or more')
-    return ('sessions_excused', str(len(named)), f"{words} (expected: {want}{'' if ok else '; DIFFERS'})"), ok
+    return ('sessions_excused', str(len(named)), f"(expected: {want}{'' if ok else '; DIFFERS'}) {words}"), ok
 
 
 def marks_of(records, kind):
@@ -306,17 +309,21 @@ def session_verdicts(cs, records, kstats, wrote=None):
         if lo is None or hi is None:
             out.append((k, None, f'session {k} has no begin or no end mark'))
             continue
-        want = kstats.get(k)
-        if not want:
+        # The kstat begins after the create's or import's first group
+        # and was read before the export's. Where every group that wrote
+        # was excused, the window is theirs and no cut is expected in it
+        # (Astra on #229).
+        want = kstats.get(k) or []
+        span = (wrote or {}).get(k) or want
+        if not span:
             out.append((k, None, f'session {k}: no committed group in its kstat'))
             continue
-        # The kstat begins after the create's or import's first group
-        # and was read before the export's.
-        span = (wrote or {}).get(k) or want
         got = [c['txg'] for c in cs if lo < c['ub_record'] < hi and min(span) <= c['txg'] <= max(span)
                and c['n'] not in skip]
         if got == want:
-            out.append((k, True, f'session {k}: {len(got)} cuts, groups {want[0]}..{want[-1]} as committed'))
+            out.append((k, True, f'session {k}: {len(got)} cuts, groups {want[0]}..{want[-1]} as committed' if want
+                        else f'session {k}: no cut, and no group committed (groups {span[0]}..{span[-1]} wrote, '
+                        'each excused)'))
         else:
             first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
             out.append((k, False, f'session {k}: the cuts give {len(got)} groups, the kstat {len(want)} committed; '
