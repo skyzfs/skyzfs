@@ -64,6 +64,9 @@
 set -uo pipefail
 
 OUT=$1 BUILD=$2 LAUNCHER=$3 PROBE=$4 SECTOR=$5 WORK=${6:-/mnt/skz-reguid}
+# The tool's user and group ids under the launcher: the agent's default
+# (skyzfs-agent --reguid-ids), held by no process on a runner.
+TOOL_IDS=65533:65533
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=tests/lib/lim.sh
 . "$here/../lib/lim.sh"
@@ -263,15 +266,21 @@ blktrace_mark "reguid-rig: config"
 lim 120 strace -f -ff -yy -o "$OUT/strace/config" "$TRIALS" config "$L_CLONE" "$WORK/config" \
     /dev/clone > "$OUT/config.txt" 2>&1
 echo $? > "$OUT/config.rc"
+# The launcher takes the tool's ids first (TOOL_IDS, the agent's default
+# --reguid-ids) and refuses to go on unless each of its 0, 1 and 2 is a
+# pipe or the null device: lim's output files are regular files, so its
+# output goes through a pipe.
+# shellcheck disable=SC2329 # run by lim
+piped() { "$@" < /dev/null 2>&1 | cat; }
 # The probe in the tool's place, through the launcher, with the run's
 # arguments: what the tool would have inside (probe.txt).
-lim 120 "$LAUNCHER" "$PROBE" "$D_CLONE" "$WORK/config" "$pool_guid" "$new_guid" "$NEW_NAME" \
+lim 120 piped "$LAUNCHER" "$TOOL_IDS" "$PROBE" "$D_CLONE" "$WORK/config" "$pool_guid" "$new_guid" "$NEW_NAME" \
     > "$OUT/probe.txt" 2>&1
 echo $? > "$OUT/probe.rc"
 blktrace_mark "reguid-rig: run"
 # The launcher execs /reguid after its pivot_root, in the same thread:
 # reguid_check.py's after_exec splits the run's strace there.
-lim 600 strace -f -ff -yy -o "$OUT/strace/run" "$LAUNCHER" "$TOOL" "$D_CLONE" "$WORK/config" \
+lim 600 piped strace -f -ff -yy -o "$OUT/strace/run" "$LAUNCHER" "$TOOL_IDS" "$TOOL" "$D_CLONE" "$WORK/config" \
     "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
 echo $? > "$OUT/run.rc"
 blktrace_mark "reguid-rig: end"

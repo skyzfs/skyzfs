@@ -108,12 +108,15 @@ done
 # The datasets at T, beneath the root (mountpoint MNT, local):
 # a (compression local), a/b (inherits it), m (a local absolute
 # mountpoint), m/i (inherits m's), r (renamed after T), v (moved beneath
-# a dataset made after T); a user property on the root.
+# a dataset made after T); a user property on the root; a quota on a and
+# a reservation on m, which the restore's rollback step sets back once
+# the pool has freed what the rollbacks released (M3.5, design §5.4).
 restore_before() {
     z 60 zfs set skz:tag=root "$POOL"
-    z 60 zfs create -o compression=lz4 "$POOL/a"
+    z 60 zfs create -o compression=lz4 -o quota=256M "$POOL/a"
     z 60 zfs create "$POOL/a/b"
     z 60 zfs create -o mountpoint=/skz-m "$POOL/m"
+    z 60 zfs set reservation=16M "$POOL/m"
     z 60 zfs create "$POOL/m/i"
     z 60 zfs create "$POOL/r"
     z 60 zfs create "$POOL/v"
@@ -156,6 +159,10 @@ restore_after() {
     z 60 zfs set compression=gzip "$POOL/a/b"
     # A quota cannot be inherited: the restore sets it to none.
     z 60 zfs set quota=1G "$POOL/a/b"
+    # T's quota and reservation changed: the properties step sets them to
+    # none and the rollback step to T's (space:K:DS, fact space_set).
+    z 60 zfs set quota=384M "$POOL/a"
+    z 60 zfs set reservation=8M "$POOL/m"
     z 60 zfs set skz:tag=later "$POOL"
     z 60 zfs set skz:new=1 "$POOL/r"
     z 60 zfs set mountpoint=/skz-m2 "$POOL/m"

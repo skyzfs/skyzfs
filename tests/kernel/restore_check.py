@@ -21,8 +21,8 @@ BASE are not read. The other forms are the course's:
   every look of the agent's restore (RESTORE_POINTS) and the `set:K:DS`
   and `inherit:K:DS` of each key K that node A's pool had locally at T
   or has now (CDIR/t-local.tsv, CDIR/now-local.tsv) or of POINT_KEYS,
-  and each dataset DS of POOL that a dataset of node A's at T or now
-  maps to. A point the agent does not reach never pauses, so the set
+  and the `space:K:DS` of each K of NOT_INHERITED, on each dataset DS
+  of POOL that a dataset of node A's at T or now maps to. A point the agent does not reach never pauses, so the set
   may be larger than the run's; premise_pause_points says whether every
   one it reached paused;
 - `drive`: runs COMMAND (the agent's restore or browse) paused at each
@@ -78,10 +78,12 @@ says so; it is still exit 2 here.
   d_restore_early (nothing of the pool mounted before the mount step:
   design §5.4's "before anything is mounted", from the rig's own looks
   at the mount table while the agent is paused at each of its looks:
-  after each step from the import to the rollback and after each `zfs
-  set` and `zfs inherit`; premise_pause_points: every look the agent
-  reached paused, the generic ones in their order, and as many set: and
-  inherit: points as `fact properties set N inherited M` says),
+  after each step from the import to the rollback, after each `zfs
+  set` and `zfs inherit` of the properties step and after each space
+  property the rollback step sets; premise_pause_points: every look the
+  agent reached paused, the generic ones in their order, as many set:
+  and inherit: points as `fact properties set N inherited M` says and
+  as many space: points as `fact space_set N`),
   d_restore_mounts (each member mounted at its place at T under the
   altroot, and nothing else of the pool mounted), d_restore_content
   (each member's files are its files at T; the line says how many were
@@ -168,7 +170,9 @@ RESTORE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'log', 'holds', 'membe
 BROWSE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'mount')
 # The agent's looks in a restore, in their order (crates/skyzfs-agent
 # restore/run.rs): after the step of each name, skipped or not. Inside
-# the properties step, `set:K:DS` and `inherit:K:DS` after each.
+# the properties step, `set:K:DS` and `inherit:K:DS` after each; in the
+# rollback step, `space:K:DS` after each space property it sets (a key of
+# NOT_INHERITED, once the pool has freed what the rollbacks released).
 RESTORE_POINTS = ('import', 'log', 'holds', 'members', 'aside', 'destroys', 'renames', 'properties', 'rollback')
 NOT_INHERITED = ('quota', 'refquota', 'refreservation', 'reservation')
 # Keys whose set: and inherit: points are paused at besides those the
@@ -187,7 +191,9 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
             ('ctl_head', 'browse', ['--head']))
 # The lines each control must make fail, and no others, on the course's
 # pool (restore-record.sh): without the rollback the files and the newer
-# snapshot are the cut's; without the destroys a/c (gone aside with a
+# snapshot are the cut's, and a's quota and m's reservation are left at
+# the none the properties step set (the rollback step sets them back);
+# without the destroys a/c (gone aside with a
 # and back) and new stay, with their snapshots; without the renames the
 # members stay under their names aside, mounted there; without the
 # properties the local ones and m's and m/i's places are the cut's; the
@@ -196,7 +202,7 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
 # mounts m and m/i (run 47012872868, before the ruling); a browse of the heads
 # mounts live datasets, whose GUIDs and files are the cut's.
 EXPECTED = {
-    'ctl_rollback': ('d_restore_content', 'd_restore_snapshots'),
+    'ctl_rollback': ('d_restore_content', 'd_restore_local', 'd_restore_snapshots'),
     'ctl_destroys': ('d_restore_names', 'd_restore_snapshots'),
     'ctl_renames': ('d_restore_mounts', 'd_restore_names', 'd_restore_snapshots'),
     'ctl_properties': ('d_restore_local', 'd_restore_mounts'),
@@ -776,13 +782,17 @@ def times(got):
 
 def pause_points(old, new, names, keys):
     """The points a restore into the pool NEW is paused at: every generic
-    look, and set: and inherit: of each of KEYS on each name of NAMES
-    (node A's, of the pool OLD) mapped into NEW."""
+    look, set: and inherit: of each of KEYS, and space: of each of
+    NOT_INHERITED, on each name of NAMES (node A's, of the pool OLD)
+    mapped into NEW."""
     out = list(RESTORE_POINTS)
     mapped = sorted({pool_mapped(n, old, new) for n in names if n == old or n.startswith(old + '/')})
     for k in sorted(set(keys)):
         for ds in mapped:
             out += [f'set:{k}:{ds}', f'inherit:{k}:{ds}']
+    for k in NOT_INHERITED:
+        for ds in mapped:
+            out.append(f'space:{k}:{ds}')
     return out
 
 
@@ -907,7 +917,8 @@ def early_from_looks(looks, pool):
 def pause_premise(out, looks):
     """[what is wrong with a restore's pauses]: every generic look paused
     once and in order, the set: and inherit: pauses as many as the
-    properties step's fact says (none where it was skipped), each pause
+    properties step's fact says and the space: pauses as many as the
+    rollback step's (none where a step was skipped), each pause
     resumed, and a look of the rig's at each."""
     paused = [ln[len('paused '):] for ln in out.splitlines() if ln.startswith('paused ')]
     resumed = [ln[len('resumed '):] for ln in out.splitlines() if ln.startswith('resumed ')]
@@ -915,7 +926,7 @@ def pause_premise(out, looks):
     generic = [p for p in paused if p in RESTORE_POINTS]
     if generic != list(RESTORE_POINTS):
         bad.append(f'paused at {" ".join(generic) or "no look"}, want {" ".join(RESTORE_POINTS)}')
-    other = [p for p in paused if p not in RESTORE_POINTS and not p.startswith(('set:', 'inherit:'))]
+    other = [p for p in paused if p not in RESTORE_POINTS and not p.startswith(('set:', 'inherit:', 'space:'))]
     if other:
         bad.append(f'paused at points not asked: {" ".join(other[:5])}')
     nset = sum(p.startswith('set:') for p in paused)
@@ -928,6 +939,15 @@ def pause_premise(out, looks):
     if (nset, ninh) != want:
         bad.append(f'{nset} set: and {ninh} inherit: points paused, the properties step says {want[0]} set and '
                    f'{want[1]} inherited: a point it reached was not asked')
+    nspace = sum(p.startswith('space:') for p in paused)
+    want_space = 0
+    for ln in out.splitlines():
+        p = ln.split()
+        if p[:2] == ['fact', 'space_set'] and len(p) == 3 and p[2].isdigit():
+            want_space = int(p[2])
+    if nspace != want_space:
+        bad.append(f'{nspace} space: points paused, the rollback step says {want_space} set: a point it reached '
+                   f'was not asked')
     if resumed != paused:
         bad.append(f'{len(paused)} paused, {len(resumed)} resumed')
     seen = [lk['point'] for lk in looks if lk['point'] != 'end']

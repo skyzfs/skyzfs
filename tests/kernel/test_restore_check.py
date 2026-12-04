@@ -290,8 +290,8 @@ class JudgeTests(unittest.TestCase):
         # beside a control's own is a line too many, and alone it is
         # ctl_early's and ctl_unguarded's catch.
         self.assertEqual(rc.judge_control('ctl_rollback', 0, '', dict(judged, d_restore_early=['x'])),
-                         ('FAILED', 'caught by d_restore_content d_restore_early d_restore_snapshots, '
-                          'EXPECTED d_restore_content d_restore_snapshots'))
+                         ('FAILED', 'caught by d_restore_content d_restore_early d_restore_local '
+                          'd_restore_snapshots, EXPECTED d_restore_content d_restore_local d_restore_snapshots'))
         early = dict({k: [] for k in judged}, d_restore_early=['x'])
         for key in ('ctl_early', 'ctl_unguarded'):
             with self.subTest(control=key):
@@ -407,13 +407,16 @@ class JudgeTests(unittest.TestCase):
             rc.read_t(lambda fn: files[fn])
 
 
-def generic_out(nset=0, ninh=0, points=None):
-    """A restore's stdout as the agent prints it, paused at each point."""
+def generic_out(nset=0, ninh=0, points=None, nspace=None):
+    """A restore's stdout as the agent prints it, paused at each point;
+    `fact space_set NSPACE` where NSPACE is given."""
     pts = list(points if points is not None else rc.RESTORE_POINTS)
     out = []
     for p in pts:
         out += [f'paused {p}', f'resumed {p}']
     out.append(f'fact properties set {nset} inherited {ninh}')
+    if nspace is not None:
+        out += ['fact rolled_back 2', f'fact space_set {nspace}']
     return '\n'.join(out) + '\n'
 
 
@@ -430,7 +433,8 @@ class PauseTests(unittest.TestCase):
         self.assertEqual(got[len(rc.RESTORE_POINTS):],
                          ['set:mountpoint:skzr', 'inherit:mountpoint:skzr', 'set:mountpoint:skzr/a',
                           'inherit:mountpoint:skzr/a', 'set:quota:skzr', 'inherit:quota:skzr', 'set:quota:skzr/a',
-                          'inherit:quota:skzr/a'])
+                          'inherit:quota:skzr/a']
+                         + [f'space:{k}:{ds}' for k in rc.NOT_INHERITED for ds in ('skzr', 'skzr/a')])
         self.assertEqual(rc.pause_points(POOL, 'skzr', [], ['quota']), list(rc.RESTORE_POINTS))
 
     def test_points_of(self):
@@ -447,7 +451,10 @@ class PauseTests(unittest.TestCase):
             sets = sorted(p for p in got if p.startswith('set:'))
             keys = sorted(set(rc.POINT_KEYS) | {'skz:tag', 'recordsize'})
             self.assertEqual(sets, sorted(f'set:{k}:{ds}' for k in keys for ds in ('skzr', 'skzr/a', 'skzr/new')))
-            self.assertEqual(len(got), len(rc.RESTORE_POINTS) + 2 * len(sets))
+            spaces = sorted(p for p in got if p.startswith('space:'))
+            self.assertEqual(spaces, sorted(f'space:{k}:{ds}' for k in rc.NOT_INHERITED
+                                            for ds in ('skzr', 'skzr/a', 'skzr/new')))
+            self.assertEqual(len(got), len(rc.RESTORE_POINTS) + 2 * len(sets) + len(spaces))
             with open(os.path.join(d, 't-datasets.tsv'), 'w'):
                 pass
             with self.assertRaises(rc.RigError):
@@ -458,6 +465,25 @@ class PauseTests(unittest.TestCase):
     def test_pause_premise_holds(self):
         out = generic_out(1, 1, list(rc.RESTORE_POINTS[:8]) + ['set:quota:skzr/a', 'inherit:canmount:skzr']
                           + [rc.RESTORE_POINTS[8]])
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+
+    def test_pause_premise_counts_space_points_against_the_rollback_fact(self):
+        space = ['space:quota:skzr/a', 'space:reservation:skzr/a']
+        pts = list(rc.RESTORE_POINTS[:8]) + space + [rc.RESTORE_POINTS[8]]
+        out = generic_out(points=pts, nspace=2)
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        cases = {
+            'fewer space: than the fact': generic_out(points=pts[:-2] + pts[-1:], nspace=2),
+            'more space: than the fact': generic_out(points=pts, nspace=1),
+            'space: with no fact': generic_out(points=pts),
+            'none paused, the fact says one': generic_out(nspace=1),
+        }
+        for why, o in cases.items():
+            with self.subTest(why=why):
+                got = rc.pause_premise(o, looks_for(o))
+                self.assertTrue(any('space:' in b for b in got), (why, got))
+        # The rollback step skipped or none set: no space: points.
+        out = generic_out(nspace=0)
         self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
 
     def test_pause_premise_both_ways(self):
