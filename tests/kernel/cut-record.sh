@@ -308,7 +308,59 @@ session_end() {
 }
 # Before the create or the import, so that the groups it syncs are in the session.
 session_begin() { SESSION=$((SESSION + 1)); mark "session-$SESSION-begin"; }
-export_pool() { session_end; z 120 zpool export "$POOL"; }
+# An export that the kernel refuses with "pool is busy" is tried again
+# after each of these waits, in seconds; then it is the rig's error, as
+# any other failed export is. The cache rig's clone kill course had one
+# (run 47264183262, 26.04): the export right after a read-only import
+# whose reading of .zfs/snapshot/ct had mounted the snapshot. Only a
+# wait can clear it: it is the export ioctl's EBUSY (the replay rig's
+# EXPORT_WAITS, #33). What held the pool at each refusal is kept in
+# RDIR/export-busy.tsv.
+EXPORT_WAITS="1 2 4 8"
+export_pool() {
+    local w rc err=$RDIR/export.err n=0
+    session_end
+    for w in $EXPORT_WAITS ""; do
+        rc=0
+        lim 120 zpool export "$POOL" 2> "$err" || rc=$?
+        cat "$err" >&2
+        [ "$rc" != 0 ] || return 0
+        # The export's own refusal, word for word: an unmount's "pool or
+        # dataset is busy" is another failure (the review of #222, S1).
+        if [ -z "$w" ] || ! grep -qxF "cannot export '$POOL': pool is busy" "$err"; then
+            [ "$n" = 0 ] || rc="$rc, busy $n times before"
+            rig_error "zpool export $POOL failed (status $rc)"
+        fi
+        n=$((n + 1))
+        export_held "$n" "$w"
+        sleep "$w"
+    done
+}
+# TRY WAIT: what can hold the pool at a refused export -> one line of
+# RDIR/export-busy.tsv and the log: the pool's mounts (its snapshots'
+# included), the processes with a file open in each (`fuser -vm`), and
+# the ZFS commands running, the only processes that can hold it from
+# user space once it is unmounted.
+# FILE (a copy of /proc/mounts): the mount points of POOL's datasets and
+# snapshots, one line each; another pool whose name begins with POOL's
+# is not one of them.
+pool_mounts() {
+    awk -v p="$POOL" '$1 == p || index($1, p "/") == 1 || index($1, p "@") == 1 { print $2 }' "$1"
+}
+export_held() {
+    local mounts m users="" procs
+    mounts=$(pool_mounts /proc/mounts | tr '\n' ' ')
+    # Only a record: nothing here may end the recording under set -e
+    # (fuser ends 1 where nothing has the mount open; the review of #222,
+    # D1).
+    for m in $mounts; do
+        users="$users$m: $( { lim 30 fuser -vm "$m" 2>&1 || true; } | tail -n +2 | tr -s ' \t\n' ' ' | cut -c1-300); "
+    done
+    procs=$( { ps -eo pid=,etimes=,comm=,args= || true; } | awk '$3 ~ /^(zpool|zfs|zdb|zed)$/' | tr -s ' \n' ' ' | cut -c1-500)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$SESSION" "$1" "$2" "${mounts:-none}" "${users:-none}" "${procs:-none}" \
+        >> "$RDIR/export-busy.tsv"
+    log "$NAME: export of $POOL busy (try $1), again in $2 s; mounts: ${mounts:-none}; open in them: ${users:-none}; ZFS commands: ${procs:-none}"
+}
 # The mark session-K-ready when the create or import has returned: the
 # check asks whether a writable import synced a group, with its flush,
 # before it returned (design §5.2: a cut's group cannot err high for a
