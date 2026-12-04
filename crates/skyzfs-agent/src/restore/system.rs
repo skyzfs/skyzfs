@@ -78,9 +78,6 @@ use crate::host::{Host, Node, Output};
 use crate::manifest::Manifest;
 use crate::zfs::cli::{holds_batches, match_values, parse_pairs, VALUE_MOST};
 
-/// The size of one of the pool's four label areas.
-pub const LABEL: u64 = 256 << 10;
-
 /// The time limits of the commands, provisional (no figure of a run
 /// sets them yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,18 +489,19 @@ fn numbers(rdev: u64) -> (u32, u32) {
     (rustix::fs::major(rdev), rustix::fs::minor(rdev))
 }
 
-/// The four label areas of the device at `path`.
+/// The four label areas of the device at `path`, as
+/// `skyzfs_nvlist::read_labels` takes them: each label's `vdev_phys_t`
+/// (`PHYS_SIZE` bytes) with its offset on the device, the end labels
+/// placed on the device's size rounded down to a whole label, as ZFS
+/// places them ([`skyzfs_nvlist::phys_offsets`]).
 fn label_areas(path: &Path) -> io::Result<Areas> {
     let mut f = fs::File::open(path)?;
     let size = f.seek(SeekFrom::End(0))?;
-    if size < 4 * LABEL {
-        return Err(io::Error::other(format!(
-            "{size} bytes, too small for four labels"
-        )));
-    }
-    let mut areas = Vec::with_capacity(4);
-    for at in [0, LABEL, size - 2 * LABEL, size - LABEL] {
-        let mut buf = vec![0u8; LABEL as usize];
+    let offsets = skyzfs_nvlist::phys_offsets(size)
+        .ok_or_else(|| io::Error::other(format!("{size} bytes, too small for four labels")))?;
+    let mut areas = Vec::with_capacity(offsets.len());
+    for at in offsets {
+        let mut buf = vec![0u8; skyzfs_nvlist::PHYS_SIZE];
         f.seek(SeekFrom::Start(at))?;
         f.read_exact(&mut buf)?;
         areas.push((at, buf));
@@ -1000,6 +998,55 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// The clone's labels are read from the device as `skyzfs_nvlist`
+    /// takes them: each label's `vdev_phys_t` at its offset, the end
+    /// labels where ZFS puts them on a device whose size is not a
+    /// multiple of a label. The recording `config`'s first cut, written
+    /// into a device file of its size and of that size and 12 KiB more,
+    /// reads back as the same areas and the same configuration.
+    #[test]
+    fn the_clones_labels_are_read_where_zfs_puts_them() {
+        use std::io::Write;
+        let (group, areas) = crate::restore::tests::cuts_of("config")
+            .into_iter()
+            .next()
+            .expect("a cut");
+        let shape = |a: &Areas| a.iter().map(|(at, b)| (*at, b.len())).collect::<Vec<_>>();
+        let expected = super::super::labels::configuration(
+            std::array::from_fn(|i| (areas[i].0, areas[i].1.as_slice())),
+            group,
+        )
+        .expect("the cut reads");
+        let size = 512 << 20;
+        for extra in [0, 12 << 10] {
+            let d = tempfile::tempdir().expect("dir");
+            let path = d.path().join("dev");
+            let mut f = fs::File::create(&path).expect("create");
+            f.set_len(size + extra).expect("size");
+            for (at, area) in &areas {
+                f.seek(SeekFrom::Start(*at)).expect("seek");
+                f.write_all(area).expect("write");
+            }
+            drop(f);
+            let read = label_areas(&path).expect("the labels read");
+            assert_eq!(shape(&read), shape(&areas), "extra {extra}");
+            assert!(read == areas, "extra {extra}: the bytes differ");
+            let got = super::super::labels::configuration(
+                std::array::from_fn(|i| (read[i].0, read[i].1.as_slice())),
+                group,
+            )
+            .expect("the device's labels read");
+            assert_eq!(got, expected, "extra {extra}");
+        }
+        let d = tempfile::tempdir().expect("dir");
+        let small = d.path().join("small");
+        fs::File::create(&small)
+            .and_then(|f| f.set_len(4 * (256 << 10) - 1))
+            .expect("small");
+        let e = label_areas(&small).expect_err("too small");
+        assert!(e.to_string().contains("too small for four labels"), "{e}");
     }
 
     #[test]
