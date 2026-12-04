@@ -8,6 +8,9 @@
 # shellcheck disable=SC2016
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT=$HERE/cut-record.sh
+# The tests' own directory, for the uses below a subshell that sets HERE
+# (phangup_with) in shellcheck's eyes (SC2031).
+KDIR=$HERE
 if ! T=$(mktemp -d) || [ -z "$T" ] || [ ! -d "$T" ]; then echo "no temporary directory"; exit 2; fi
 trap 'rm -rf "$T"' EXIT
 fails=0
@@ -908,7 +911,7 @@ held_real() { # MOUNT... (env FUSER_RC, PS_OUT, PS_RC, LIMITS)
         export FUSER_RC PS_OUT PS_RC
         log() { :; }
         # shellcheck source=tests/lib/lim.sh
-        . "$HERE/../lib/lim.sh"
+        . "$KDIR/../lib/lim.sh"
         eval "$(declare -f lim | sed '1s/^lim /lim_real /')"
         lim() {
             local p=$2
@@ -946,8 +949,9 @@ is "export_held: a limit at mountpoint, fuser or ps is written" \
     "$T/hm/m1: limit; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p |$T/hm/m1: $T/hm/m1: root kernel mount $T/hm/m1 root 4242 ..c.. zfs limit; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p limit"
 # Under the real lim, fuser in two streams loses its PIDs (D3): the
 # stand-in shows it, so the test above would see the old call.
+# shellcheck source=tests/lib/lim.sh
 is "the stand-in fuser loses its PIDs in two streams under lim" \
-    "$( . "$HERE/../lib/lim.sh"; lim 30 "$T/hm/bin/fuser" -vm /x 2>&1 | tail -n +2 | tr -s ' \n' ' ')" \
+    "$( . "$KDIR/../lib/lim.sh"; lim 30 "$T/hm/bin/fuser" -vm /x 2>&1 | tail -n +2 | tr -s ' \n' ' ')" \
     "/x: root kernel mount /x root ..c.. zfs "
 
 # zpool's own words reach the log at each try (S4).
@@ -1016,7 +1020,7 @@ is "rec_busy: no zvol" "$(steps_of rec_busy 'zvol|-V ' | wc -l)" 0
 is "cleanup kills the busy holder and clears the handlers" \
     "$(sed -n '/^cleanup() {$/,/^}$/p' "$SCRIPT" | grep -c 'kill "\$BUSY_PID".*zinject -c all .*|| true; }$')" 1
 is "the workflow installs zinject for busy alone" \
-    "$(grep -c '^          \*" busy "\*)$' "$HERE/../../.github/workflows/skyzfs-cut-rig.yml") $(grep -c 'apt-get install -y --no-install-recommends zfs-test ' "$HERE/../../.github/workflows/skyzfs-cut-rig.yml")" "1 1"
+    "$(grep -c '^          \*" busy "\*)$' "$KDIR/../../.github/workflows/skyzfs-cut-rig.yml") $(grep -c 'apt-get install -y --no-install-recommends zfs-test ' "$KDIR/../../.github/workflows/skyzfs-cut-rig.yml")" "1 1"
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))

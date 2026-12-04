@@ -377,6 +377,7 @@ export_held() {
         lim 30 mountpoint -q "$m" > /dev/null 2>&1 || rc=$?
         case $rc in
         0)
+            # shellcheck disable=SC2016  # $1 is the inner shell's: the mount point
             out=$(lim 30 bash -c 'exec fuser -vm "$1" 2>&1' _ "$m") || rc=$?
             out=$(printf '%s\n' "$out" | tail -n +2 | tr -s ' \t\n' ' ' | cut -c1-300)
             [ "$rc" != 124 ] || out="${out}limit"
