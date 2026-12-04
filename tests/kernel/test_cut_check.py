@@ -292,6 +292,19 @@ class Sessions(unittest.TestCase):
         self.assertEqual(v[1], (2, False, 'session 2: no group counted as committed (groups 7..8 wrote), and 0 '
                                 'cuts in their window; a create or import commits one'))
         self.assertTrue(v[0][1])
+        # Astra on a600cc1: where the committed groups were left out on
+        # purpose (the daemon check's no-flush groups), the session is
+        # judged by those ZFS counted, and its cuts against what is left.
+        counted = {1: [4], 2: [7]}
+        v = cut_check.session_verdicts(cs[:1], self.records, {1: [4], 2: []}, {1: [4], 2: [7]}, counted=counted)
+        self.assertEqual(v[1], (2, True, 'session 2: no cut, as none of its committed groups 7..7 is to be cut '
+                                '(each was left out)'))
+        v = cut_check.session_verdicts(cs, self.records, {1: [4], 2: []}, {1: [4], 2: [7]}, counted=counted)
+        self.assertFalse(v[1][1], v[1])
+        self.assertIn('the cuts give 1 groups, the kstat 0 committed', v[1][2])
+        v = cut_check.session_verdicts(cs[:1], self.records, {1: [4], 2: []}, {1: [4], 2: [7]},
+                                       counted={1: [4], 2: []})
+        self.assertFalse(v[1][1], v[1])
         # No group that wrote at all is still the rig's error.
         for kstats, wrote in (({1: [4], 2: []}, {1: [4], 2: []}), ({1: [4]}, None)):
             v = cut_check.session_verdicts(cs, self.records, kstats, wrote)

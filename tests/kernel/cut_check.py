@@ -295,12 +295,15 @@ def synced_before_ready(cs, records):
     return out
 
 
-def session_verdicts(cs, records, kstats, wrote=None):
+def session_verdicts(cs, records, kstats, wrote=None, counted=None):
     """Cuts, records, {K: committed groups}, {K: every committed group
     that wrote} (read_kstats; the committed ones where not given) -> [(K,
     ok, detail)]. The cuts compared are those between the first and last
     group that wrote, so that a cut at an excused group fails wherever it
-    falls (D1 of #229's review).
+    falls (D1 of #229's review). counted: {K: the groups ZFS counted as
+    committed} where kstats has had groups left out on purpose (the
+    daemon check's noflush_kstats: synced with no flush, so not cut);
+    kstats where not given.
 
     A stale cut (cut_ref.stale: the state of an older cut, from a
     multihost write applied late) is left out of the comparison; the
@@ -318,17 +321,20 @@ def session_verdicts(cs, records, kstats, wrote=None):
         # group with its uberblock before it returns (design §5.2), so a
         # session with none counted contradicts ZFS (S5 of #229's review).
         want = kstats.get(k) or []
-        span = (wrote or {}).get(k) or want
+        ours = (kstats if counted is None else counted).get(k) or []
+        span = (wrote or {}).get(k) or ours
         if not span:
             out.append((k, None, f'session {k}: no committed group in its kstat'))
             continue
         got = [c['txg'] for c in cs if lo < c['ub_record'] < hi and min(span) <= c['txg'] <= max(span)
                and c['n'] not in skip]
-        if not want:
+        if not ours:
             out.append((k, False, f'session {k}: no group counted as committed (groups {span[0]}..{span[-1]} '
                         f'wrote), and {len(got)} cuts in their window; a create or import commits one'))
         elif got == want:
-            out.append((k, True, f'session {k}: {len(got)} cuts, groups {want[0]}..{want[-1]} as committed'))
+            out.append((k, True, f'session {k}: {len(got)} cuts, groups {want[0]}..{want[-1]} as committed' if want
+                        else f'session {k}: no cut, as none of its committed groups {ours[0]}..{ours[-1]} is to be '
+                        'cut (each was left out)'))
         else:
             first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
             out.append((k, False, f'session {k}: the cuts give {len(got)} groups, the kstat {len(want)} committed; '

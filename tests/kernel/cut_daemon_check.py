@@ -2309,11 +2309,14 @@ def main():
         put(*line)
         if not excused_ok:
             rc = 1
+        # The groups ZFS counted, before the no-flush ones are left out: a
+        # session with none still fails (Astra on #229's a600cc1).
+        counted = kstats
         kstats, left = noflush_kstats(kstats, records, taken, cs)
         if left:
             put('obs_noflush_groups', 'INFO', f'groups {left} were synced with no flush and are not cut, by the '
                 'reference: left out of the sessions\' committed groups')
-        sv = cut_check.session_verdicts(cs, records, kstats, wrote)
+        sv = cut_check.session_verdicts(cs, records, kstats, wrote, counted=counted)
         if any(v is None for _, v, _ in sv):
             raise RigError('; '.join(d for _, v, d in sv if v is None))
         bad = [d for _, v, d in sv if not v]
