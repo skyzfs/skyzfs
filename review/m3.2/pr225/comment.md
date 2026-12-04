@@ -94,6 +94,7 @@ When `wunit-bsize.txt` is not 131072, `judge_here` raises `RigError` from inside
 - **By name.** `ls -A` names only. `dother`, `dremote` and `dnoplace` run in directories that hold a record, which a daemon could write over in place without a new name.
   - `clone_run` already copies `clone` after each run (`clone-record.sh:134`). The judge could hold `record-dother.txt` and `record-dremote.txt` to `record-manback.txt`.
   - The course could keep the record `clone_noplace_record` wrote, for `dnoplace`.
+  - Astra's P2 on `clone_check.py:392` is the same point for `dnoplace`, and I agree with it.
 - **Three plants of mine survive `test_clone_record.sh`:**
   - R6: no `clone_facts` after the run. On the kernel the judge then raises `RigError` (no `of-dother.txt`), which is visible.
   - R7: the listing taken after the run rather than before (`:142` moved below `:143`). That one is silent on the kernel: "before" then equals "after", and the pin can never fail.
@@ -114,6 +115,12 @@ Fix: a third run of the same command at `record`, which must end 0 with `FOUND_H
 - `clone-record.sh:43-45` still says that the check says WAITING for the kills where the job built another commit's daemon. Since d52dda5 they are FAILED.
 - `skyzfs-cache-rig.yml:30-35`, not touched here, still says that clkill is WAITING without the hook, and lists clrefuse's refusals without the ones this package adds.
 - Take these the next time the workflow is touched, so that no extra rigs run for a comment.
+
+**S7. A help that fails but prints a clone block is taken** (`clone-record.sh:311-312`). Astra's second P2 is right; I checked it against the code.
+- `clone_usage > … || true` drops the status of `help`. A non-empty `clone-usage.txt` then returns 0 before the second `help` at `:318`, which is the only place the status is read.
+- So a `skyzfsd help` that prints the clone usage and exits 1 gives `clone-cmd.txt` "yes" and the course goes on. The description says a help that fails is the rig's error.
+- It changes no verdict on a clone: each clone run is judged by its own exit and words. So it does not block.
+- Fix: run `help` once into `help.txt` with its status, as at `:318`, check the status first, and then take the clone block from that file with the same `awk`.
 
 ### The points asked
 
