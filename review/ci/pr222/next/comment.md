@@ -7,7 +7,7 @@
 - **D1: fixed.** I ran it with the real `lim` and `fuser`. When `fuser` fails, with status 1 or 124, the export is still tried again and still ends in `rig_error`.
 - **S1: fixed.** The match is exact, and it still matches what zpool really prints on the runner.
 - **Still to answer:** S2, S3, S4 and N1–N3 from my first look, and the [P2 inline thread](https://github.com/skyzfs/skyzfs/pull/222#discussion_r4795643886), which has no reply on its thread and is not resolved. CLAUDE.md asks for an answer to every finding: a fix, or a line on why not. None of them blocks.
-- **No new defect.** Two nits are below.
+- **No new defect.** Two nits and a note on the description are below.
 
 ---
 

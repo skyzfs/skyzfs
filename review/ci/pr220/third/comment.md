@@ -1,6 +1,6 @@
 ## Third look at #220: 9651043560307881a9ec6d8e907b267c40e1c3b6
 
-**Verdict: one defect blocks the merge (D1). The fix for the P2 turns three kinds of wrong row from FAILED into ERROR, with a reason that blames node B. A reorder of two checks and one test fix it. The rest of the P2's fix is right. ERROR rather than FAILED at `nodesc_row_v3` is the right call as the course reads that row. CI_VERDICT_PLACEHOLDER**
+**Verdict: one defect blocks the merge (D1). The fix for the P2 turns three kinds of wrong row from FAILED into ERROR, with a reason that blames node B. A reorder of two checks and one test fix it. The rest of the P2's fix is right. ERROR rather than FAILED at `nodesc_row_v3` is the right call as the course reads that row. CI is green on this head, and nothing is still running. The cache rig shows the kill, end and nodesc lines ok on ubuntu-26.04 and ubuntu-26.04-arm at this head. It can merge once D1 is fixed and CI is green on the new head.**
 
 - **What changed since 8264dc2.** One commit, 9651043: `cache_check.py` (+38 −9) and `test_cache_check.py` (+26 −2). I read `git diff 8264dc2 9651043` before the [answer on the P2 thread](https://github.com/skyzfs/skyzfs/pull/220#discussion_r4795845848).
 - **The P2 is fixed** for what it named:
@@ -133,7 +133,7 @@ With bytecode caches cleared before and after:
 | run | state |
 |---|---|
 | node B's rig [47274817425](https://github.com/skyzfs/skyzfs/actions/runs/47274817425) | green on both images |
-| `ci` [47274817342](https://github.com/skyzfs/skyzfs/actions/runs/47274817342) | CI_CI_PLACEHOLDER |
+| `ci` [47274817342](https://github.com/skyzfs/skyzfs/actions/runs/47274817342) | green: `shellcheck`, `lint`, `test`, `unit-arm64`, `s3-backends` and `chart-lint` |
 | `coverage` [47274817387](https://github.com/skyzfs/skyzfs/actions/runs/47274817387) | green (`Publish badges` skipped, as on any pull request) |
 | `e2e` [47274817383](https://github.com/skyzfs/skyzfs/actions/runs/47274817383) | green |
 
