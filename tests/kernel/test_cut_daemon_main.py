@@ -188,7 +188,12 @@ def run_in(d, text, marks, records, read, dev, cs, status, name, tamper_kstat, a
         if tamper_kstat:
             groups = tamper_kstat(k, groups)
         with open(os.path.join(d, f'txgs-{k}.txt'), 'w') as f:
-            f.write(''.join(f'{g} 0 C 0 0 1\n' for g in groups))
+            # A group that wrote its uberblock: four writes, one a label.
+            # tamper_kstat may give (group, writes) for one that did not.
+            # or a row of its own (a str).
+            rows = [g if isinstance(g, (tuple, str)) else (g, 4) for g in groups]
+            f.write(''.join(g + '\n' if isinstance(g, str) else f'{g[0]} 0 C 0 0 {4096 * g[1]} 0 {g[1]} 0 0 0 0\n'
+                            for g in rows))
     argv = [cdc.__file__, as_name or name, d, log, '-', str(dev)]
     if held is None:
         rc = subprocess.run([sys.executable, '-I', '-B'] + argv, capture_output=True, text=True).returncode
@@ -319,6 +324,51 @@ class Main(unittest.TestCase):
         rc, lines = recording(tamper_kstat=lambda k, groups: groups + [groups[-1] + 1] if k == 1 else groups)
         self.assertEqual(lines['sessions'][0], 'FAIL', lines['sessions'])
         self.assertEqual(rc, 1)
+
+    def test_a_group_that_wrote_fewer_times_than_an_uberblocks_labels(self):
+        # The lead's terms on #226: such a group is excused and named, and
+        # the session is held against the others; the lead's ruling on
+        # #229: only in slog, and anywhere else the line DIFFERS.
+        def one_more(k, groups):
+            return groups + [(groups[-1] + 1, 1)] if k == 1 else groups
+        rc, lines = recording(tamper_kstat=one_more, name='slog')
+        self.assertEqual(lines['sessions'][0], 'PASS', lines['sessions'])
+        self.assertEqual(lines['sessions_excused'][0], '1')
+        self.assertIn('session 1 group ', lines['sessions_excused'][1])
+        self.assertIn(': 4096 bytes in 1 write', lines['sessions_excused'][1])
+        self.assertTrue(lines['sessions_excused'][1].startswith('(expected: any) '), lines['sessions_excused'])
+        self.assertEqual(rc, 0)
+        rc, lines = recording(tamper_kstat=one_more)
+        self.assertEqual(lines['sessions'][0], 'PASS', lines['sessions'])
+        self.assertEqual(lines['sessions_excused'][0], '1')
+        self.assertTrue(lines['sessions_excused'][1].startswith('(expected: none; DIFFERS) '),
+                        lines['sessions_excused'])
+        self.assertEqual(rc, 1)
+        rc, lines = recording()
+        self.assertEqual(lines['sessions_excused'], ('0', '(expected: none) none: every committed group that wrote '
+                                                      'made 4 writes or more'))
+        self.assertEqual(rc, 0)
+
+    def test_a_cut_at_an_excused_group_fails_wherever_it_falls(self):
+        # Codex on #229 and D1 of its review: the session's window is
+        # bounded by every group that wrote, so a cut at an excused group
+        # fails at the window's first and last group as inside it.
+        for at in (0, 1, -1):
+            def lowered(k, groups):
+                return [(g, 1) if k == 1 and g == groups[at] else g for g in groups]
+            rc, lines = recording(tamper_kstat=lowered, name='slog')
+            self.assertEqual(lines['sessions'][0], 'FAIL', (at, lines['sessions']))
+            self.assertEqual(rc, 1, at)
+
+    def test_a_committed_row_without_its_writes_is_the_rigs_error(self):
+        # Codex on #229: missing evidence must not excuse a group.
+        def short(k, groups):
+            return groups + [f'{groups[-1] + 1} 0 C 0 0 4096'] if k == 1 else groups
+        rc, lines = recording(tamper_kstat=short, name='slog')
+        self.assertEqual(rc, 2, lines)
+        self.assertNotIn('sessions', lines)
+        # S4 of #229's review: the error is the short row's, not a later one.
+        self.assertTrue(lines['rig_error'][1].startswith("txgs-1.txt: a committed group's row"), lines['rig_error'])
 
     def test_cut_numbers(self):
         rc, lines = recording(numbered(lambda k: k))
