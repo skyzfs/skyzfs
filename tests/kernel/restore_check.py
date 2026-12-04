@@ -81,12 +81,15 @@ says so; it is still exit 2 here.
   d_restore_early (nothing of the pool mounted before the mount step:
   design §5.4's "before anything is mounted", from the rig's own looks
   at the mount table while the agent is paused at each of its looks:
-  after each step from the import to the rollback, after each `zfs
-  set` and `zfs inherit` of the properties step and after each space
-  property the rollback step sets; premise_pause_points: every look the
-  agent reached paused, the generic ones in their order, as many set:
-  and inherit: points as `fact properties set N inherited M` says and
-  as many space: points as `fact space_set N`),
+  after each step from the import to the rollback, after each space
+  limit the members step sets to none, after each `zfs set` and `zfs
+  inherit` of the properties step and after each space property the
+  rollback step sets; premise_pause_points: every look the
+  agent reached paused, the generic ones in their order, and inside
+  each step as many of its points as its fact says: the members step's
+  set: as `fact space_none N` (each space limit set to none), the
+  properties step's set: and inherit: as `fact properties set N
+  inherited M`, the rollback step's space: as `fact space_set N`),
   d_restore_mounts (each member mounted at its place at T under the
   altroot, and nothing else of the pool mounted), d_restore_content
   (each member's files are its files at T; the line says how many were
@@ -173,6 +176,8 @@ RESTORE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'log', 'holds', 'membe
 BROWSE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'mount')
 # The agent's looks in a restore, in their order (crates/skyzfs-agent
 # restore/run.rs): after the step of each name, skipped or not. Inside
+# the members step, `set:K:DS` after each space limit it sets to none
+# (K of NOT_INHERITED, DS the member's name before the aside); inside
 # the properties step, `set:K:DS` and `inherit:K:DS` after each; in the
 # rollback step, `space:K:DS` after each space property it sets (a key of
 # NOT_INHERITED, once the pool has freed what the rollbacks released).
@@ -197,7 +202,7 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
 # The lines each control must make fail, and no others, on the course's
 # pool (restore-record.sh): without the rollback the files and the newer
 # snapshot are the cut's, and a's quota and m's reservation are left at
-# the none the properties step set (the rollback step sets them back);
+# the none the members step set (the rollback step sets them back);
 # without the destroys a/c (gone aside with a
 # and back) and new stay, with their snapshots; without the renames the
 # members stay under their names aside, mounted there; without the
@@ -933,40 +938,70 @@ def early_from_looks(looks, pool):
             for s, mp, _k, _o in lk['mounts'] if of_pool(s, pool)]
 
 
+def fact_numbers(out, name, words):
+    """The numbers of the last line `fact NAME ...` of OUT whose words
+    after NAME are WORDS, with None for each number -> [int] or None."""
+    got = None
+    for ln in out.splitlines():
+        p = ln.split()
+        if p[:2] != ['fact', name] or len(p) != 2 + len(words):
+            continue
+        nums = [int(w) for w, want in zip(p[2:], words) if want is None and w.isdigit()]
+        if all(w == want for w, want in zip(p[2:], words) if want is not None) and \
+                len(nums) == words.count(None):
+            got = nums
+    return got
+
+
+# The looks inside a step, by kind, and the fact that counts them: the
+# members step's `set:K:DS` (each space limit set to none, `fact
+# space_none N`), the properties step's `set:` and `inherit:` (`fact
+# properties set N inherited M`), the rollback step's `space:` (`fact
+# space_set N`). A step skipped, or an agent from before the fact, counts
+# none.
+STEP_LOOKS = (('members', 'set', 'space_none', [None], 0, 'set to none'),
+              ('properties', 'set', 'properties', ['set', None, 'inherited', None], 0, 'set'),
+              ('properties', 'inherit', 'properties', ['set', None, 'inherited', None], 1, 'inherited'),
+              ('rollback', 'space', 'space_set', [None], 0, 'set'))
+
+
 def pause_premise(out, looks):
     """[what is wrong with a restore's pauses]: every generic look paused
-    once and in order, the set: and inherit: pauses as many as the
-    properties step's fact says and the space: pauses as many as the
-    rollback step's (none where a step was skipped), each pause
-    resumed, and a look of the rig's at each."""
+    once and in order; inside each step (the looks before its generic
+    one) as many set:, inherit: and space: pauses as its fact says
+    (STEP_LOOKS), and none in another step; each pause resumed, and a
+    look of the rig's at each."""
     paused = [ln[len('paused '):] for ln in out.splitlines() if ln.startswith('paused ')]
     resumed = [ln[len('resumed '):] for ln in out.splitlines() if ln.startswith('resumed ')]
     bad = []
     generic = [p for p in paused if p in RESTORE_POINTS]
     if generic != list(RESTORE_POINTS):
         bad.append(f'paused at {" ".join(generic) or "no look"}, want {" ".join(RESTORE_POINTS)}')
-    other = [p for p in paused if p not in RESTORE_POINTS and not p.startswith(('set:', 'inherit:', 'space:'))]
+    kinds = ('set:', 'inherit:', 'space:')
+    other = [p for p in paused if p not in RESTORE_POINTS and not p.startswith(kinds)]
     if other:
         bad.append(f'paused at points not asked: {" ".join(other[:5])}')
-    nset = sum(p.startswith('set:') for p in paused)
-    ninh = sum(p.startswith('inherit:') for p in paused)
-    want = (0, 0)
-    for ln in out.splitlines():
-        p = ln.split()
-        if p[:2] == ['fact', 'properties'] and len(p) == 6 and p[3].isdigit() and p[5].isdigit():
-            want = (int(p[3]), int(p[5]))
-    if (nset, ninh) != want:
-        bad.append(f'{nset} set: and {ninh} inherit: points paused, the properties step says {want[0]} set and '
-                   f'{want[1]} inherited: a point it reached was not asked')
-    nspace = sum(p.startswith('space:') for p in paused)
-    want_space = 0
-    for ln in out.splitlines():
-        p = ln.split()
-        if p[:2] == ['fact', 'space_set'] and len(p) == 3 and p[2].isdigit():
-            want_space = int(p[2])
-    if nspace != want_space:
-        bad.append(f'{nspace} space: points paused, the rollback step says {want_space} set: a point it reached '
-                   f'was not asked')
+    within, pending = {}, []
+    for p in paused:
+        if p in RESTORE_POINTS:
+            for k in pending:
+                within[(p, k)] = within.get((p, k), 0) + 1
+            pending = []
+        elif p.startswith(kinds):
+            pending.append(p.split(':', 1)[0])
+    if pending:
+        bad.append(f'{len(pending)} {pending[0]}: points paused after the last look of a step')
+    allowed = {(step, kind) for step, kind, *_ in STEP_LOOKS}
+    for (step, kind), n in sorted(within.items()):
+        if (step, kind) not in allowed:
+            bad.append(f'{n} {kind}: points paused in the {step} step, which has none')
+    for step, kind, fact, words, i, verb in STEP_LOOKS:
+        nums = fact_numbers(out, fact, words)
+        want = nums[i] if nums else 0
+        n = within.get((step, kind), 0)
+        if n != want:
+            bad.append(f'{n} {kind}: points paused in the {step} step, which says {want} {verb} '
+                       f'(fact {fact}): a point it reached was not asked')
     if resumed != paused:
         bad.append(f'{len(paused)} paused, {len(resumed)} resumed')
     seen = [lk['point'] for lk in looks if lk['point'] != 'end']

@@ -481,9 +481,46 @@ class PauseTests(unittest.TestCase):
             shutil.rmtree(d)
 
     def test_pause_premise_holds(self):
-        out = generic_out(1, 1, list(rc.RESTORE_POINTS[:8]) + ['set:quota:skzr/a', 'inherit:canmount:skzr']
-                          + [rc.RESTORE_POINTS[8]])
+        # The properties step's looks come before its own generic look.
+        out = generic_out(1, 1, list(rc.RESTORE_POINTS[:7]) + ['set:quota:skzr/a', 'inherit:canmount:skzr']
+                          + list(rc.RESTORE_POINTS[7:]))
         self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+
+    def test_pause_premise_counts_each_steps_looks_against_its_own_fact(self):
+        # Agent 238b932: the members step sets each space limit to none,
+        # with a set: look each, and says `fact space_none N`; the
+        # properties step's set count drops by as many.
+        rp = list(rc.RESTORE_POINTS)
+        members = ['set:quota:skzr/a', 'set:reservation:skzr/m']
+        pts = rp[:3] + members + rp[3:7] + ['set:compression:skzr/a'] + rp[7:]
+        out = generic_out(1, 0, pts) + 'fact space_none 2\n'
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        cases = {
+            'no space_none fact': (generic_out(1, 0, pts), 'members step'),
+            'space_none says one': (generic_out(1, 0, pts) + 'fact space_none 1\n', 'members step'),
+            'the members set: counted as the properties step\'s': (
+                generic_out(3, 0, pts) + 'fact space_none 0\n', 'members step'),
+            'a set: in the aside step': (
+                generic_out(1, 0, rp[:4] + ['set:quota:skzr/a'] + rp[4:7] + ['set:compression:skzr/a'] + rp[7:])
+                + 'fact space_none 0\n', 'aside step'),
+            'an inherit: in the members step': (
+                generic_out(0, 1, rp[:3] + ['inherit:quota:skzr/a'] + rp[3:]), 'members step'),
+            'a space: in the properties step': (
+                generic_out(0, 0, rp[:7] + ['space:quota:skzr/a'] + rp[7:], nspace=1), 'properties step'),
+            'a set: after the last look': (generic_out(1, 0, rp + ['set:quota:skzr/a']), 'after the last'),
+        }
+        for why, (o, word) in cases.items():
+            with self.subTest(why=why):
+                got = rc.pause_premise(o, looks_for(o))
+                self.assertTrue(any(word in b for b in got), (why, got))
+
+    def test_fact_numbers(self):
+        out = 'fact properties set 3 inherited 1\nfact space_none 2\nfact space_none x\nfact space_set 4 5\n'
+        self.assertEqual(rc.fact_numbers(out, 'properties', ['set', None, 'inherited', None]), [3, 1])
+        self.assertEqual(rc.fact_numbers(out, 'space_none', [None]), [2])
+        self.assertIsNone(rc.fact_numbers(out, 'space_set', [None]))
+        self.assertIsNone(rc.fact_numbers(out, 'properties', ['inherited', None, 'set', None]))
+        self.assertIsNone(rc.fact_numbers('', 'space_none', [None]))
 
     def test_pause_premise_counts_space_points_against_the_rollback_fact(self):
         space = ['space:quota:skzr/a', 'space:reservation:skzr/a']
