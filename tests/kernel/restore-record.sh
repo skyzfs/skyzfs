@@ -127,6 +127,20 @@ restore_before() {
     rfiles /skz-m/i i1
     rfiles "$MNT/r" q1
     rfiles "$MNT/v" v1
+    # A member made by zfs receive, its mount point and quota received and
+    # not local (review of #230, R1; design §5.4): the stream of a dataset
+    # made for it and destroyed before the receive.
+    z 60 zfs create -o mountpoint=/skz-rcv -o quota=512M "$POOL/rsrc"
+    rfiles /skz-rcv s1
+    z 60 zfs snapshot "$POOL/rsrc@s"
+    # shellcheck disable=SC2016 # the inner shell expands $1 and $2
+    z 60 sh -c 'zfs send -p "$1" > "$2"' sh "$POOL/rsrc@s" "$CDIR/rcv.stream"
+    z 60 zfs destroy -r "$POOL/rsrc"
+    # shellcheck disable=SC2016 # the inner shell expands $1 and $2
+    z 60 sh -c 'zfs receive "$1" < "$2"' sh "$POOL/rcv" "$CDIR/rcv.stream"
+    rm -f "$CDIR/rcv.stream"
+    [ "$(zfs get -H -o source mountpoint,quota "$POOL/rcv" 2>&1 | tr '\n' ' ')" = 'received received ' ] \
+        || rig_error "$POOL/rcv's mount point or quota is not received: the course does not hold R1's case"
 }
 # Node A at T, read through the snapshots and before any change.
 restore_facts() {
@@ -146,9 +160,9 @@ restore_facts() {
 }
 # After T: files changed, made and deleted; a dataset made beneath a;
 # a's compression changed and b's set locally; the root's user property
-# changed and one added on r; m's and i's mountpoints set locally; r
-# renamed; v moved beneath a dataset made after T; the newer snapshot,
-# held with the agent's tag.
+# changed and one added on r; m's and i's mountpoints set locally, and
+# rcv's received one overridden locally; r renamed; v moved beneath a
+# dataset made after T; the newer snapshot, held with the agent's tag.
 restore_after() {
     rfiles "$MNT" r1 r3
     rfiles "$MNT/a/b" b1
@@ -167,6 +181,10 @@ restore_after() {
     z 60 zfs set skz:new=1 "$POOL/r"
     z 60 zfs set mountpoint=/skz-m2 "$POOL/m"
     z 60 zfs set mountpoint=/skz-i "$POOL/m/i"
+    # The received mount point overridden locally: the restore must give
+    # back the received one, which a plain zfs inherit hides (R1).
+    z 60 zfs set mountpoint=/skz-rcv2 "$POOL/rcv"
+    rfiles /skz-rcv2 s2
     z 60 zfs rename "$POOL/r" "$POOL/rr"
     z 60 zfs create "$POOL/new"
     z 60 zfs rename "$POOL/v" "$POOL/new/v"
