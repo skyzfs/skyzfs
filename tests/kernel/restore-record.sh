@@ -132,8 +132,9 @@ restore_before() {
     # A member made by zfs receive, its mount point and quota received and
     # not local (review of #230, R1; design §5.4): the stream of a dataset
     # made for it and destroyed before the receive. Its two count limits
-    # go in the stream too; whether they arrive as received is written to
-    # rcv-sources.tsv and said by the check (info_count_limits).
+    # go in the stream too, and zfs send -p carries them as received (run
+    # 47405615872): the course is the kernel's case of zfs inherit -S on a
+    # count limit. The sources are kept in rcv-sources.tsv.
     z 60 zfs create -o mountpoint=/skz-rcv -o quota=512M -o filesystem_limit=8 -o snapshot_limit=64 "$POOL/rsrc"
     rfiles /skz-rcv s1
     z 60 zfs snapshot "$POOL/rsrc@s"
@@ -148,8 +149,8 @@ restore_before() {
     z 60 zfs destroy "$POOL/rcv@s"
     zfs get -H -o property,source mountpoint,quota,filesystem_limit,snapshot_limit "$POOL/rcv" \
         > "$CDIR/rcv-sources.tsv" 2>&1 || rig_error "zfs get of $POOL/rcv's sources failed"
-    [ "$(head -2 "$CDIR/rcv-sources.tsv" | cut -f2 | tr '\n' ' ')" = 'received received ' ] \
-        || rig_error "$POOL/rcv's mount point or quota is not received: the course does not hold R1's case"
+    [ "$(cut -f2 "$CDIR/rcv-sources.tsv" | tr '\n' ' ')" = 'received received received received ' ] \
+        || rig_error "$POOL/rcv's mount point, quota or a count limit is not received: not R1's case"
 }
 # Node A at T, read through the snapshots and before any change.
 restore_facts() {

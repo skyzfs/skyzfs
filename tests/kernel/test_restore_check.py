@@ -79,6 +79,18 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(rc.local_as_restored({'quota': '9'}, {})[0], {'quota': '9'})
         self.assertEqual(rc.local_as_restored({'refquota': 'none'}, {'refquota': '5'})[0], {'refquota': 'none'})
 
+    def test_zfs_counts_are_left_out(self):
+        # Run 47405615872: ZFS added its counts to datasets renamed or
+        # made under a count limit, on node A after T as in the restore.
+        self.assertEqual(rc.settable({'filesystem_count': '1', 'snapshot_count': '2', 'quota': '5'}), {'quota': '5'})
+        self.assertEqual(rc.settable({'filesystem_limit': '8'}), {'filesystem_limit': '8'})
+        f = {'datasets': {POOL: ('filesystem', 1), POOL + '/a': ('filesystem', 2)}, 'pool': POOL,
+             'local': {POOL: {}, POOL + '/a': {'snapshot_count': '1'}}}
+        seen = {'local': {'skzr/a': {'filesystem_count': '1', 'snapshot_count': '2', 'compression': 'lz4'}}}
+        self.assertEqual(rc.zfs_counts(f, seen, 'skzr'),
+                         ['skzr/a: filesystem_count=1 snapshot_count=2 (at T snapshot_count=1)'])
+        self.assertEqual(rc.zfs_counts(f, {'local': {}}, 'skzr'), ['skzr/a: none (at T snapshot_count=1)'])
+
     def test_mount_fact(self):
         self.assertEqual(rc.mount_fact('fact mounted 7 by_canmount 5 explicit 2\n'),
                          '7 mounted: 5 by setting canmount, 2 with zfs mount')
@@ -192,6 +204,12 @@ class JudgeTests(unittest.TestCase):
                 self.assertEqual([k for k, v in bad.items() if v], [line])
         s = seen_restore(f)
         s['local']['skzr/r'] = {'skz:new': '1'}
+        self.assertTrue(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_local'])
+        # ZFS's own counts are left out; a count limit is not.
+        s = seen_restore(f)
+        s['local']['skzr/a'].update(filesystem_count='1', snapshot_count='2')
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_local'], [])
+        s['local']['skzr/a'].update(filesystem_limit='none')
         self.assertTrue(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_local'])
         s = seen_restore(f)
         s['datasets'].remove('skzr/v')
@@ -433,8 +451,13 @@ class PauseTests(unittest.TestCase):
         dss = ('skzr', 'skzr/a', 'skzr/skz-restore-1')
         self.assertEqual(got[len(rc.RESTORE_POINTS):],
                          [f'{w}:{k}:{ds}' for k in ('mountpoint', 'quota') for ds in dss for w in ('set', 'inherit')]
-                         + [f'space:{k}:{ds}' for k in rc.NOT_INHERITED for ds in dss])
+                         + [f'space:{k}:{ds}' for k in rc.LIMITS for ds in dss])
         self.assertEqual(rc.pause_points(POOL, 'skzr', [], ['quota']), list(rc.RESTORE_POINTS))
+        # The count limits too (run 47405615872: the agent reached two
+        # set: and two space: points of rcv's count limits, never asked).
+        for p in ('space:filesystem_limit:skzr/a', 'space:snapshot_limit:skzr'):
+            self.assertIn(p, got)
+        self.assertIn('set:snapshot_limit:skzr/a', rc.pause_points(POOL, 'skzr', [POOL, POOL + '/a'], rc.POINT_KEYS))
 
     def test_aside_names(self):
         # One a member but the root; one more for each name of that form,
@@ -471,7 +494,7 @@ class PauseTests(unittest.TestCase):
             dss = ('skzr', 'skzr/a', 'skzr/new', 'skzr/skz-restore-1', 'skzr/skz-restore-2')
             self.assertEqual(sets, sorted(f'set:{k}:{ds}' for k in keys for ds in dss))
             spaces = sorted(p for p in got if p.startswith('space:'))
-            self.assertEqual(spaces, sorted(f'space:{k}:{ds}' for k in rc.NOT_INHERITED for ds in dss))
+            self.assertEqual(spaces, sorted(f'space:{k}:{ds}' for k in rc.LIMITS for ds in dss))
             self.assertEqual(len(got), len(rc.RESTORE_POINTS) + 2 * len(sets) + len(spaces))
             with open(os.path.join(d, 't-datasets.tsv'), 'w'):
                 pass

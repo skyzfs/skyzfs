@@ -21,7 +21,7 @@ BASE are not read. The other forms are the course's:
   every look of the agent's restore (RESTORE_POINTS) and the `set:K:DS`
   and `inherit:K:DS` of each key K that node A's pool had locally at T
   or has now (CDIR/t-local.tsv, CDIR/now-local.tsv) or of POINT_KEYS,
-  and the `space:K:DS` of each K of NOT_INHERITED, on each dataset DS
+  and the `space:K:DS` of each K of LIMITS, on each dataset DS
   of POOL that a dataset of node A's at T or now maps to, and on each
   name aside a member can have (POOL/skz-restore-N: the properties and
   rollback steps act there when the renames are skipped). A point the
@@ -77,7 +77,8 @@ says so; it is still exit 2 here.
   the lead's ruling on design §5.4, a local canmount=on that T lacks,
   which the mount step sets, and none of quota, refquota, reservation
   or refreservation that T lacks, which cannot be inherited, are taken
-  as T's and named in info_local_accepted),
+  as T's and named in info_local_accepted; ZFS's read-only
+  filesystem_count and snapshot_count are left out, info_zfs_counts),
   d_restore_early (nothing of the pool mounted before the mount step:
   design §5.4's "before anything is mounted", from the rig's own looks
   at the mount table while the agent is paused at each of its looks:
@@ -177,18 +178,25 @@ RESTORE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'log', 'holds', 'membe
 BROWSE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'mount')
 # The agent's looks in a restore, in their order (crates/skyzfs-agent
 # restore/run.rs): after the step of each name, skipped or not. Inside
-# the members step, `set:K:DS` after each space limit it sets to none
-# (K of NOT_INHERITED, DS the member's name before the aside); inside
-# the properties step, `set:K:DS` and `inherit:K:DS` after each; in the
-# rollback step, `space:K:DS` after each space property it sets (a key of
-# NOT_INHERITED, once the pool has freed what the rollbacks released).
+# the members step, `set:K:DS` after each limit it sets to none (K of
+# LIMITS, DS the member's name before the aside); inside the properties
+# step, `set:K:DS` and `inherit:K:DS` after each; in the rollback step,
+# `space:K:DS` after each limit it sets or returns with zfs inherit -S (a
+# key of LIMITS, once the pool has freed what the rollbacks released).
 RESTORE_POINTS = ('import', 'log', 'holds', 'members', 'aside', 'destroys', 'renames', 'properties', 'rollback')
 NOT_INHERITED = ('quota', 'refquota', 'refreservation', 'reservation')
+COUNT_LIMITS = ('filesystem_limit', 'snapshot_limit')
+LIMITS = NOT_INHERITED + COUNT_LIMITS
+# What `zfs get -s local` gives of a dataset whose ancestry has a count
+# limit: ZFS's own counts, read-only, which ZFS adds to a dataset made or
+# renamed there (node A gained them after T, run 47405615872). They are
+# no property a restore sets, and d_restore_local leaves them out.
+ZFS_COUNTS = ('filesystem_count', 'snapshot_count')
 # The prefix of a member's name aside (crates/skyzfs-agent restore/plan.rs).
 ASIDE = 'skz-restore-'
 # Keys whose set: and inherit: points are paused at besides those the
 # pool has locally: the plan's own and the course's.
-POINT_KEYS = ('canmount', 'compression', 'mountpoint') + NOT_INHERITED
+POINT_KEYS = ('canmount', 'compression', 'mountpoint') + LIMITS
 # A run of the agent, its pauses included.
 DRIVE_LIMIT_S = 1200
 MOUNTS = '/proc/self/mounts'
@@ -490,9 +498,6 @@ def read_t(text_of):
     return f
 
 
-COUNT_LIMITS = ('filesystem_limit', 'snapshot_limit')
-
-
 def count_limits_line(text):
     """rcv-sources.tsv (zfs get -o property,source of the received member)
     -> the line info_count_limits: which count limits zfs send -p carried
@@ -654,6 +659,11 @@ def mapped(name, f, pool):
     return pool_mapped(name, f['pool'], pool)
 
 
+def settable(props):
+    """PROPS without ZFS_COUNTS."""
+    return {k: v for k, v in props.items() if k not in ZFS_COUNTS}
+
+
 def local_as_restored(have, at_t):
     """A member's local properties as the restore leaves them, held
     against those at T: a canmount=on that T lacks (the mount step sets
@@ -674,9 +684,23 @@ def accepted_local(f, seen, pool):
     out = []
     for n in sorted(f['datasets']):
         x = mapped(n, f, pool)
-        took = local_as_restored(seen['local'].get(x, {}), f['local'].get(n, {}))[1]
+        took = local_as_restored(settable(seen['local'].get(x, {})), settable(f['local'].get(n, {})))[1]
         if took:
             out.append(f'{x}: {" ".join(took)}')
+    return out
+
+
+def zfs_counts(f, seen, pool):
+    """[member: ZFS's counts the restore left it, and T's], for an INFO
+    line: what d_restore_local leaves out."""
+    out = []
+    for n in sorted(f['datasets']):
+        x = mapped(n, f, pool)
+        have = {k: v for k, v in seen['local'].get(x, {}).items() if k in ZFS_COUNTS}
+        at_t = {k: v for k, v in f['local'].get(n, {}).items() if k in ZFS_COUNTS}
+        if have or at_t:
+            out.append(f'{x}: {" ".join(f"{k}={v}" for k, v in sorted(have.items())) or "none"} '
+                       f'(at T {" ".join(f"{k}={v}" for k, v in sorted(at_t.items())) or "none"})')
     return out
 
 
@@ -729,9 +753,10 @@ def judge_restore(f, seen, pool, alt):
     for x, n in sorted(want.items()):
         if x not in have:
             continue
-        loc = local_as_restored(seen['local'].get(x, {}), f['local'].get(n, {}))[0]
-        if loc != f['local'].get(n, {}):
-            bl.append(f'{x}: {sorted(loc.items())}, at T {sorted(f["local"].get(n, {}).items())}')
+        at_t = settable(f['local'].get(n, {}))
+        loc = local_as_restored(settable(seen['local'].get(x, {})), at_t)[0]
+        if loc != at_t:
+            bl.append(f'{x}: {sorted(loc.items())}, at T {sorted(at_t.items())}')
         if f['datasets'][n][0] != 'filesystem':
             continue
         place = place_at_t(f, n, pool)
@@ -831,7 +856,7 @@ def times(got):
 def pause_points(old, new, names, keys):
     """The points a restore into the pool NEW is paused at: every generic
     look, set: and inherit: of each of KEYS, and space: of each of
-    NOT_INHERITED, on each name of NAMES (node A's, of the pool OLD)
+    LIMITS, on each name of NAMES (node A's, of the pool OLD)
     mapped into NEW and on each name aside the members can have."""
     out = list(RESTORE_POINTS)
     mapped = sorted({pool_mapped(n, old, new) for n in names if n == old or n.startswith(old + '/')})
@@ -839,7 +864,7 @@ def pause_points(old, new, names, keys):
     for k in sorted(set(keys)):
         for ds in mapped:
             out += [f'set:{k}:{ds}', f'inherit:{k}:{ds}']
-    for k in NOT_INHERITED:
+    for k in LIMITS:
         for ds in mapped:
             out.append(f'space:{k}:{ds}')
     return out
@@ -1202,6 +1227,8 @@ def restore_lines(f, r, pool):
     lines.append(('rec_a_restore', 'INFO', f'not judged (skyzfsd\'s clone, but paused at each look and traced): '
                   f'{times(got)}'))
     lines.append(('info_local_accepted', 'INFO', '; '.join(accepted_local(f, seen, pool)) or 'none'))
+    lines.append(('info_zfs_counts', 'INFO', 'left out of d_restore_local: '
+                  + ('; '.join(zfs_counts(f, seen, pool)) or 'none')))
     lines.append(('info_mount', 'INFO', mount_fact(out)))
     lines.append(('info_mounted_early', 'INFO', 'the agent\'s own looks: ' + (' '.join(mounted_early(out)) or 'none')))
     lines.append(('info_received', 'INFO', agent_facts(out, R1_FACTS)))
