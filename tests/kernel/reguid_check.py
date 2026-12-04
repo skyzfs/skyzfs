@@ -109,7 +109,9 @@ original is imported under a sync-write load:
   (`zfs_zevent_insert`, 512 records). So the new events are the "after"
   capture's records after the "before" one's last record, and the
   "after" capture's records up to that one must be the end of the
-  "before" capture, record for record. The "before" capture must be
+  "before" capture, record for record; a record of the "before"
+  capture after that one is not new, and the window is not whole. The
+  "before" capture must be
   whole: `zpool events` ended 0 under the rig's bound, with its header,
   no "dropped N events" notice, at least one event, and every record
   with an eid that no other record has; else ERROR. A new vdev event of
@@ -122,7 +124,9 @@ original is imported under a sync-write load:
   "after" capture whole, holding that last record with the end of the
   "before" one up to it and nothing of it after, and no eid missing
   from both captures between their lowest and highest (an event lost,
-  or not yet queued when the "after" capture was read); else ERROR.
+  or not yet queued when the "after" capture was read); else ERROR. An
+  eid that an earlier capture held is not missing (Codex on 6539825:
+  it was queued, and the queue's 512 records can have lost it since).
 
 Step 2, the kernel's import beside the original:
 - clone_import: `zpool import -d DIR -f -N NEW_GUID NEW_NAME`, with
@@ -503,17 +507,20 @@ def events(text):
     return recs
 
 
-def window(before, after):
+def window(before, after, known=()):
     """(new records, [why the window is not known whole]) from capture
     `before` to capture `after`, by the queue's order: the records of
     `after` after the last record of `before`. The queue gains records
     at its head and loses them at its tail, so `after`'s records up to
     that one must be the end of `before`, and none after it may be one
-    of `before`'s. An eid in neither capture between their lowest and
-    highest is an event lost or not yet queued. Where `after` lacks
-    `before`'s last record, its records that `before` lacks are
-    returned, and why says so: `before` held the whole queue when it
-    was read, so each of them was queued after that."""
+    of `before`'s; such a record is named in why and is not new (Codex
+    on 6539825). An eid above the lowest of the two captures and below
+    their highest that neither they nor `known` (the eids of captures
+    read before `before`) hold is an event lost or not yet queued.
+    Where `after` lacks `before`'s last record, its records that
+    `before` lacks are returned, and why says so: `before` held the
+    whole queue when it was read, so each of them was queued after
+    that."""
     b, a = events(before), events(after)
     b_eids = [e.get('eid') for e in b]
     a_eids = [e.get('eid') for e in a]
@@ -527,14 +534,20 @@ def window(before, after):
         kept = a_eids[:i + 1]
         if kept != b_eids[len(b_eids) - len(kept):]:
             why.append('its records up to eid %#x are not the end of the earlier capture' % last)
-        new = a[i + 1:]
-        again = sorted({e.get('eid') for e in new if e.get('eid') in b_eids})
+        new = [e for e in a[i + 1:] if e.get('eid') not in b_eids]
+        again = sorted({e.get('eid') for e in a[i + 1:] if e.get('eid') in b_eids})
         if again:
             why.append('records of the earlier capture after its last: %s' % ', '.join('%#x' % x for x in again[:3]))
-    seen = sorted({x for x in b_eids + a_eids if x is not None})
-    gaps = ['%#x after %#x' % (y, x) for x, y in zip(seen, seen[1:]) if y != x + 1]
+    here = {x for x in b_eids + a_eids if x is not None}
+    # An eid that an earlier capture held was queued; it is not lost in
+    # this window, though it left the queue's tail (Codex on 6539825).
+    seen = sorted(here | {x for x in known if x is not None})
+    lo = min(here) if here else None
+    gaps = ['%#x after %#x' % (y, x) for x, y in zip(seen, seen[1:])
+            if y != x + 1 and lo is not None and y > lo]
     if gaps:
-        why.append('eids not consecutive over both captures: %s' % ', '.join(gaps[:3]))
+        why.append('eids not consecutive over both captures%s: %s'
+                   % (' and the earlier ones' if known else '', ', '.join(gaps[:3])))
     return new, why
 
 
@@ -845,7 +858,7 @@ class Judge:
             self.pin('clone_scrub_clean', ok, '%s; errors: %s' % (scan, errors))
         self.healthy('orig_online_beside_clone', 'status-orig-2.txt')
         self.events('orig_vdev_events_import', 'events-1.txt', 'events-2.txt', pool_guid,
-                    import_guid=new_guid)
+                    import_guid=new_guid, earlier=('events-0.txt',))
         w1 = iostat_wops(read(self.p('iostat-1.txt')), log_path)
         w2 = iostat_wops(read(self.p('iostat-2.txt')), log_path)
         l1 = read_int(self.p('load-1.txt'))
@@ -974,9 +987,11 @@ class Judge:
             return text, '%s: %d lines, the rig\'s bound: the capture is cut' % (fn, len(lines)), None
         return text, None, None
 
-    def events(self, key, before, after, pool_guid, import_guid=None):
+    def events(self, key, before, after, pool_guid, import_guid=None, earlier=()):
         """The original's new vdev events from capture before to capture
-        after (D8, N9): see the docstring's orig_vdev_events_*."""
+        after (D8, N9): see the docstring's orig_vdev_events_*. The eids
+        of the captures named in earlier were queued: none of them is a
+        gap of this window."""
         b, b_cut, why_b = self.capture(before)
         a, a_cut, why_a = self.capture(after)
         if b is None or b_cut:
@@ -990,7 +1005,11 @@ class Judge:
         if a is None:
             self.add(key, 'ERROR', why_a)
             return
-        fresh, gone = window(b, a)
+        known = set()
+        for fn in earlier:
+            text = self.capture(fn)[0]
+            known |= {e.get('eid') for e in events(text)} if text is not None else set()
+        fresh, gone = window(b, a, known)
         new = [e for e in fresh if e.get('pool_guid') == pool_guid and VDEV_CLASS.match(e['class'])]
         a_recs = events(a)
         why = [a_cut] if a_cut else []

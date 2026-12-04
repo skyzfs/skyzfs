@@ -894,6 +894,8 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(([e['eid'] for e in new], why), (list(range(513, 1024)), []))
         for before, after, said in (
                 ([1, 2, 3], [1, 3, 4], 'its records up to eid 0x3 are not the end of the earlier capture'),
+                # Review on 6539825: the same records in another order.
+                ([1, 2, 3], [2, 1, 3, 4], 'its records up to eid 0x3 are not the end of the earlier capture'),
                 ([1, 2], [2, 1, 3], 'records of the earlier capture after its last: 0x1'),
                 ([1, 2], [1, 2, 4], 'eids not consecutive over both captures: 0x4 after 0x2'),
                 ([1, 3], [1, 3, 4], 'eids not consecutive over both captures: 0x3 after 0x1'),
@@ -907,6 +909,48 @@ class TestJudge(unittest.TestCase):
             new, why = rc.window(recs([5, 7, 6]), recs(after))
             self.assertEqual([e['eid'] for e in new], want, after)
             self.assertIn("lacks the earlier capture's last eid 0x6", why, after)
+
+    def test_a_record_of_the_earlier_capture_again_is_not_new(self):
+        # Codex on 6539825: the baseline's I/O event 1 queued again after
+        # its last record is the window's fault, not a new event.
+        cs = 'sysevent.fs.zfs.config_sync'
+        self.f.write('events-0.txt', 'TIME CLASS\n' + event(1, 'ereport.fs.zfs.io') + event(2, cs))
+        again = 'TIME CLASS\n' + event(1, 'ereport.fs.zfs.io') + event(2, cs) + event(1, 'ereport.fs.zfs.io') \
+            + event(3, cs)
+        self.f.write('events-1.txt', again)
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_tool'][0], code), ('ERROR', 2))
+        self.assertIn('records of the earlier capture after its last: 0x1', lines['orig_vdev_events_tool'][1])
+        # A new I/O event in the same capture is still a verdict.
+        self.f.write('events-1.txt', again + event(4, 'ereport.fs.zfs.io'))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_tool'][0], code), ('FAILED', 1))
+        self.assertIn('ereport.fs.zfs.io (1 new', lines['orig_vdev_events_tool'][1])
+        new, why = rc.window('TIME CLASS\n' + event(1, cs) + event(2, cs),
+                             'TIME CLASS\n' + event(1, cs) + event(2, cs) + event(1, cs) + event(3, cs))
+        self.assertEqual([e['eid'] for e in new], [3])
+
+    def test_an_eid_an_earlier_capture_held_is_not_lost(self):
+        # Codex on 6539825: 512 was queued before 511 and seen in capture
+        # 0; the queue of 512 records lost it before capture 1.
+        def recs(eids, last=None):
+            return 'TIME CLASS\n' + ''.join(event(n, 'sysevent.fs.zfs.config_sync') for n in eids) \
+                + (event(last, 'sysevent.fs.zfs.pool_import', NEW_GUID) if last else '')
+        self.f.write('events-0.txt', recs(list(range(1, 511)) + [512, 511]))
+        self.f.write('events-1.txt', recs([511] + list(range(513, 1024))))
+        self.f.write('events-2.txt', recs(list(range(513, 1024)), 1024))
+        _, lines, code = self.f.judge()
+        self.assertEqual(lines['orig_vdev_events_tool'], ('ok', 'none (511 new events, eids 0x1ff to 0x3ff)'))
+        self.assertEqual(lines['orig_vdev_events_import'], ('ok', 'none (1 new events, eids 0x201 to 0x400)'))
+        self.assertEqual(code, 0)
+        # Not held by any capture, it is a gap of the window.
+        self.f.write('events-0.txt', recs(list(range(1, 511)) + [511]))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_import'][0], code), ('ERROR', 2))
+        self.assertIn('eids not consecutive over both captures and the earlier ones: 0x201 after 0x1ff',
+                      lines['orig_vdev_events_import'][1])
+        # A gap below the window is the earlier window's: not said again.
+        self.assertEqual(rc.window(recs([5, 6]), recs([5, 6, 7]), known={1, 3})[1], [])
 
     def test_an_eid_read_twice(self):
         self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
@@ -926,7 +970,8 @@ class TestJudge(unittest.TestCase):
         _, lines, code = self.f.judge()
         self.assertEqual((lines['orig_vdev_events_import'][0], code), ('FAILED', 1))
         self.assertIn('resource.fs.zfs.statechange (1 new', lines['orig_vdev_events_import'][1])
-        self.assertIn('eids not consecutive over both captures: 0x5 after 0x3', lines['orig_vdev_events_import'][1])
+        self.assertIn('eids not consecutive over both captures and the earlier ones: 0x5 after 0x3',
+                      lines['orig_vdev_events_import'][1])
 
     def test_a_failed_capture_that_printed_its_header(self):
         # From the review of #224: the status is judged before the header.
