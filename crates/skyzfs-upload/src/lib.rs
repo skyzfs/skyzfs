@@ -61,5 +61,5 @@ pub use queued::{Desk, Queued};
 pub use remote::{EngineRemote, Landed, Observed, Remote, RemoteError, Retired, RETIRE_TRIES};
 pub use row::{Named, Row, RowError, Token, ROW_KEY, ROW_VERSION, ROW_VERSION_TOKEN};
 pub use uploader::{
-    no_descent_why, Control, PublishesShown, RetireRefused, Shown, State, Uploader,
+    no_descent_why, stopped_why, Control, PublishesShown, RetireRefused, Shown, State, Uploader,
 };

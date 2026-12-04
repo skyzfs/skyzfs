@@ -185,7 +185,7 @@
 //! | 472 | 96 | the uploader's figures since this daemon started serving: cuts uploaded, among them those of the whole volume, their blocks, cuts found committed already, cuts committed that had gone before their release, among them those the intent map names now, cuts committed that the store kept, mismatches, the cuts they abandoned, cuts lost before their commit, commits given up, steps that failed on object storage |
 //! | 568 | 8 | `upload_checked`: what the last check found: 0 no check yet; 1 matched; a mismatch: 2 no row, 3 the row names another cut, 4 head's commit is not the row's, 5 the row cannot be read; 6 (from F1, with no new version: a reader of the nineteenth version from before it reads "not said") the row is of version 1, written by a daemon from before F1, and names the cut's base with head's group, but no commit: the first cut of part of the volume after an upgrade, or one after head moved within the row's group, which a row of version 1 cannot show. Any other value is read as "not said" |
 //! | 576 | 8 | `upload_rule`: how the last cut uploaded went up: 0 none yet; 1 a delta onto the cut the row named; 2 the whole volume. Any other value is read as "not said" |
-//! | 584 | 128 | `upload_why`: UTF-8, padded with zeros: why there is no lease, or the error, commit given up or whole cut lost the uploader waits after |
+//! | 584 | 128 | `upload_why`: UTF-8, padded with zeros: why there is no lease, or the error, commit given up or whole cut lost the uploader waits after, or why its cut waits with no descent; and (from M3.2, with no new version: empty from a daemon before it) why it stopped: the cut the store kept, or the base it could not record |
 //! | 712 | 128 | `lease_holder`: the holder the lease row names: this daemon's while held or unsure (as last held), another's when lost. A holder's name means one daemon (`--holder`, or the host's name and its machine id): a copy of a volume's files, a cloned VM image among them, must not be served under the same name |
 //! | 840 | 128 | `upload_last_error`: the last step that failed on object storage |
 //! | 968 | 8 | `cuts_replaced`: the cuts replaced by a newer cut before they were uploaded, since this daemon started serving (not kept across a start): the cut that waits when a newer cut's flush completes, and a cut whose flush is still under way at the next cut's instant; the newer cut takes the map either way. Over a window between two looks at one daemon whose flushes did not fail (a cut whose flush failed, which fails the volume, is in no count), the cuts the store counted balance: `cuts` = (`uploaded` + `upload_found_committed` − `upload_committed_gone` − `upload_committed_kept`) + `cuts_replaced` + `cuts_abandoned` + `cuts_held`, the first group being the cuts committed and let go. The counts come from the store and the uploader at slightly different times: compare them while the uploader is idle |
@@ -858,11 +858,17 @@ impl UploadShown {
                 self.why.said(),
                 self.wait_ms.div_ceil(1000)
             ),
-            UploadStateShown::Stopped => {
+            // A daemon from before M3.2 gives no reason: it stopped only
+            // for a cut the store kept.
+            UploadStateShown::Stopped if self.why.said().is_empty() => {
                 "stopped: the store kept a committed cut, and nothing more is uploaded by this \
                  instance"
                     .to_string()
             }
+            UploadStateShown::Stopped => format!(
+                "stopped: {}, and nothing more is uploaded by this instance",
+                self.why.said()
+            ),
             UploadStateShown::NoDescent => format!(
                 "no descent: {}; an operator's way out is M3.8's",
                 self.why.said()

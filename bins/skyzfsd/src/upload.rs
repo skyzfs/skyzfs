@@ -1095,7 +1095,10 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
             out.why = Text::new(why);
             out.wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         }
-        State::Stopped => out.state = UploadStateShown::Stopped,
+        State::Stopped(why) => {
+            out.state = UploadStateShown::Stopped;
+            out.why = Text::new(why);
+        }
         State::NoDescent(why) => {
             out.state = UploadStateShown::NoDescent;
             out.why = Text::new(why);

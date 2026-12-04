@@ -1012,19 +1012,61 @@ fn the_status_shows_the_publishes() {
 /// A `cache` volume's cut that waits because head does not descend from
 /// the base: the status shows the whole reason, head, the base and the
 /// pending cut among it, with every number at ten digits (L1 of the next
-/// look at #207: the reason had been cut short after head).
+/// look at #207: the reason had been cut short after head). Where head
+/// is another instance's swap of the pending cut, the reason says so
+/// (S-2 of #212's review), and still fits.
 #[test]
 fn the_status_shows_why_a_cache_volumes_cut_waits_whole() {
-    let pending = skyzfs_local::inplace::CommittedCut {
+    let cut = skyzfs_local::inplace::CommittedCut {
         state: [7; 16],
         number: 4_000_000_001,
         group: 9_999_999_999,
     };
-    for (pending, end) in [
-        (Some(pending), "pending cut 4000000001 group 9999999999"),
-        (None, "no cut pending"),
+    let pending = skyzfs_local::inplace::PendingCut {
+        cut,
+        token: Some(*b"this instance..."),
+    };
+    // Head's row naming the pending cut on head: under the pending
+    // record's own token, or under another (S-2 of #212's review: another
+    // instance's swap), or under none (a daemon before the token).
+    let on_head = |token| skyzfs_upload::Named {
+        cut,
+        commit: Some([0xab; 32]),
+        token,
+    };
+    let another = "another instance's swap of pending cut 4000000001";
+    for (pending, on_head, end) in [
+        (
+            Some(pending),
+            None,
+            "pending cut 4000000001 group 9999999999",
+        ),
+        (
+            Some(pending),
+            Some(on_head(pending.token)),
+            "pending cut 4000000001 group 9999999999",
+        ),
+        (
+            Some(pending),
+            Some(on_head(Some(*b"another instance"))),
+            another,
+        ),
+        (Some(pending), Some(on_head(None)), another),
+        (
+            Some(skyzfs_local::inplace::PendingCut { cut, token: None }),
+            Some(on_head(Some(*b"another instance"))),
+            another,
+        ),
+        (None, None, "no cut pending"),
     ] {
-        let why = skyzfs_upload::no_descent_why(4_000_000_000, &[0xab; 32], &[0xcd; 32], pending);
+        let why = skyzfs_upload::no_descent_why(
+            4_000_000_000,
+            &[0xab; 32],
+            &[0xcd; 32],
+            pending,
+            on_head,
+        );
+        assert!(why.len() <= 128, "fits the status's text: {why}");
         let out = shown_of(
             &Shown {
                 state: State::NoDescent(why.clone()),
@@ -1158,8 +1200,30 @@ fn the_status_shows_the_uploader_as_it_is() {
     );
     assert_eq!(s.wait_ms, 120_000);
 
-    let s = shown(State::Stopped, held.clone(), Figures::default());
-    assert_eq!(s.state, UploadStateShown::Stopped);
+    // Why the uploader stopped, in the step's words (S-1 of #212's
+    // review): the cut the store kept, or the base not recorded, with
+    // the store's own reason (D2 of #207's review: no longer served).
+    for (step, why) in [
+        (
+            skyzfs_upload::Step::Kept { number: 3 },
+            "stopped: the store kept cut 3, and nothing more is uploaded by this instance",
+        ),
+        (
+            skyzfs_upload::Step::BaseNotSynced {
+                number: 4,
+                why: "the store is no longer served".into(),
+            },
+            "stopped: cut 4: the base not recorded: the store is no longer served, and \
+             nothing more is uploaded by this instance",
+        ),
+    ] {
+        let said = skyzfs_upload::stopped_why(&step).expect("a stop");
+        let s = shown(State::Stopped(said), held.clone(), Figures::default());
+        assert_eq!(s.state, UploadStateShown::Stopped);
+        assert_eq!(s.said(), why);
+        assert!(s.why.said().len() <= 128, "fits the status's text");
+    }
+    assert_eq!(skyzfs_upload::stopped_why(&skyzfs_upload::Step::Idle), None);
 
     let s = shown(
         State::Idle,

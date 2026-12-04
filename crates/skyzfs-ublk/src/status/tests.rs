@@ -1380,6 +1380,15 @@ fn status_prints_the_uploader() {
             "stopped: the store kept a committed cut, and nothing more is uploaded by this \
              instance",
         ),
+        (
+            UploadShown {
+                state: UploadStateShown::Stopped,
+                why: Text::new("cut 4: the base not recorded: the store is no longer served"),
+                ..UploadShown::default()
+            },
+            "stopped: cut 4: the base not recorded: the store is no longer served, and nothing \
+             more is uploaded by this instance",
+        ),
     ] {
         assert_eq!(value(&lines_of(upload), "upload"), Some(said));
     }

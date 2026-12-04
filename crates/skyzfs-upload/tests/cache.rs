@@ -380,6 +380,7 @@ async fn a_head_that_does_not_descend_from_the_base_stops_uploads_and_eviction()
         head,
         base: recorded,
         pending: None,
+        on_head: None,
     }] = told(&steps)[..]
     else {
         panic!("{steps:?}");
@@ -556,10 +557,18 @@ async fn another_instances_swap_of_the_pending_cut_is_not_taken_after_a_death() 
     assert!(
         matches!(
             told(&steps)[..],
-            [Step::NoDescent { head, base: b, pending: Some(p), .. }]
-                if head == theirs && b == base && p == pending.cut
+            [Step::NoDescent { head, base: b, pending: Some(p), on_head: Some(named), .. }]
+                if head == theirs && b == base && p == pending
+                    && named.cut == pending.cut
+                    && named.token == Some(*b"another instance")
         ),
         "{steps:?}"
+    );
+    // The status says whose swap head is (S-2 of #212's review).
+    assert!(
+        why_waits(&steps).ends_with(", another instance's swap of pending cut 1"),
+        "{}",
+        why_waits(&steps)
     );
     assert_eq!(up.local().cache_base(), Some(base));
     assert_eq!(up.figures().bases_advanced, 0);
@@ -711,7 +720,26 @@ async fn a_pending_cut_with_no_token_is_not_found_under_a_row_with_one() {
         matches!(told(&steps)[..], [Step::NoDescent { head, .. }] if head == theirs),
         "{steps:?}"
     );
+    assert!(
+        why_waits(&steps).ends_with(", another instance's swap of pending cut 1"),
+        "{}",
+        why_waits(&steps)
+    );
     assert_eq!(up.local().cache_base(), Some(base));
     assert_eq!(up.figures().bases_advanced, 0);
     assert_eq!(up.local().cache_pending(), Some(pending));
+}
+
+/// The reason the status gives for the last [`Step::NoDescent`] told.
+fn why_waits(steps: &[Step]) -> String {
+    match told(steps).last() {
+        Some(Step::NoDescent {
+            number,
+            head,
+            base,
+            pending,
+            on_head,
+        }) => skyzfs_upload::no_descent_why(*number, head, base, *pending, *on_head),
+        other => panic!("{other:?}"),
+    }
 }

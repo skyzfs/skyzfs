@@ -143,8 +143,9 @@ use crate::lease::{Keeper, LeaseState};
 use crate::local::Local;
 use crate::publish::{Answer, Progress, PublishFigures, Publishing, Request};
 use crate::remote::{Remote, RemoteError, Retired};
+use crate::row::Named;
 use skynbd_types::CommitHash;
-use skyzfs_local::inplace::CommittedCut;
+use skyzfs_local::inplace::PendingCut;
 
 /// How long an idle uploader waits before it asks the store again for a
 /// cut: a round trip to the queue's thread four times a second.
@@ -251,8 +252,8 @@ pub enum State {
     /// The store kept a committed cut ([`Step::Kept`]), or a `cache`
     /// volume's present map could not record a change of its base
     /// ([`Step::BaseNotSynced`], M3.1c): nothing more is uploaded by this
-    /// instance.
-    Stopped,
+    /// instance. Why, as [`stopped_why`] says it (S-1 of #212's review).
+    Stopped(String),
     /// A `cache` volume's head does not descend from its base
     /// ([`Step::NoDescent`], M3.1c): nothing is uploaded nor evicted by
     /// this instance. Why, as [`no_descent_why`] says it.
@@ -357,14 +358,32 @@ fn hex(bytes: &[u8]) -> String {
 /// facts first, and head and the base by their first 16 hexadecimal
 /// digits. It fits while the cut's, the pending cut's and the group's
 /// numbers have ten digits or fewer; past that the status cuts its end.
+///
+/// Where head's row, `on_head`, names the pending cut with head as its
+/// commit but under another token than the pending record's, head is
+/// another live instance's swap of the same cut (S-2 of #212's review),
+/// and the reason says so in place of the pending cut's group, to stay
+/// within the 128 bytes.
 pub fn no_descent_why(
     number: u64,
     head: &CommitHash,
     base: &CommitHash,
-    pending: Option<CommittedCut>,
+    pending: Option<PendingCut>,
+    on_head: Option<Named>,
 ) -> String {
     let pending = match pending {
-        Some(cut) => format!("pending cut {} group {}", cut.number, cut.group),
+        Some(pending)
+            if on_head
+                .is_some_and(|named| named.cut == pending.cut && named.token != pending.token) =>
+        {
+            format!(
+                "another instance's swap of pending cut {}",
+                pending.cut.number
+            )
+        }
+        Some(PendingCut { cut, .. }) => {
+            format!("pending cut {} group {}", cut.number, cut.group)
+        }
         None => "no cut pending".to_string(),
     };
     format!(
@@ -372,6 +391,19 @@ pub fn no_descent_why(
         hex(&head[..8]),
         hex(&base[..8])
     )
+}
+
+/// Why the uploader stopped for good ([`State::Stopped`]), for the
+/// status: the cut the store kept, or what the present map could not
+/// record, in the step's own words (S-1 of #212's review).
+pub fn stopped_why(step: &Step) -> Option<String> {
+    match step {
+        Step::Kept { number } => Some(format!("the store kept cut {number}")),
+        Step::BaseNotSynced { number, why } => {
+            Some(format!("cut {number}: the base not recorded: {why}"))
+        }
+        _ => None,
+    }
 }
 
 /// The text of a retire that failed for [`RetireRefused::Store`]. A
@@ -645,7 +677,12 @@ where
             return AT_REST;
         };
         if driver.doing() == Doing::Stopped {
-            self.state = State::Stopped;
+            // The step that stopped the driver set the state with its
+            // reason; a driver stopped before this uploader saw a step of
+            // it has none to give.
+            if !matches!(self.state, State::Stopped(_)) {
+                self.state = State::Stopped("the driver stopped".to_string());
+            }
             driver.publishing().stop();
             return AT_REST;
         }
@@ -714,8 +751,8 @@ where
                 self.state = State::Idle;
                 self.next_wait(now, ended + IDLE)
             }
-            Ok(Step::Kept { .. } | Step::BaseNotSynced { .. }) => {
-                self.state = State::Stopped;
+            Ok(step @ (Step::Kept { .. } | Step::BaseNotSynced { .. })) => {
+                self.state = State::Stopped(stopped_why(&step).unwrap_or_default());
                 driver.publishing().stop();
                 AT_REST
             }
@@ -724,8 +761,10 @@ where
                 head,
                 base,
                 pending,
+                on_head,
             }) => {
-                self.state = State::NoDescent(no_descent_why(number, &head, &base, pending));
+                self.state =
+                    State::NoDescent(no_descent_why(number, &head, &base, pending, on_head));
                 driver.publishing().stop();
                 AT_REST
             }
