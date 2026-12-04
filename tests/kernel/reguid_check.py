@@ -476,10 +476,15 @@ def dropped(text):
 
 def events(text):
     """Records of `zpool events -v`: [{'class', 'eid', 'pool_guid',
-    'pool'}]. A "dropped N events" notice is not a record."""
+    'pool'}]. A "dropped N events" notice is not a record. A last line
+    with no newline was cut by the capture's limit and is not read: a cut
+    `eid = 0x121` would read as 0x12."""
     recs = []
     cur = None
-    for line in (text or '').splitlines():
+    lines = (text or '').splitlines()
+    if text and not text.endswith('\n'):
+        lines = lines[:-1]
+    for line in lines:
         if not line.strip():
             continue
         if not line[0].isspace():

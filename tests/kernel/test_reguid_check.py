@@ -1131,6 +1131,51 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(new, [])
         self.assertTrue(why)
 
+    def test_a_capture_cut_inside_its_last_line_does_not_read_it(self):
+        # Codex on 62bd16b: lim passes on what zpool events had written, cut
+        # in the middle of a line. "eid = 0x12" of record 0x121 is not eid
+        # 0x12: the unfinished line is not read, so the record has no eid.
+        io = 'ereport.fs.zfs.io'
+        cs = 'sysevent.fs.zfs.config_sync'
+        cut = event(0x121, io)[:-len('1\n\n')]
+        self.assertTrue(cut.endswith('eid = 0x12'), cut)
+        for how, b, a, want in (
+                ('the old record cut, no anchor', event(0x121, io) + event(0x122, cs), cut, 'ERROR'),
+                ('beside a whole new one, no anchor', event(0x121, io) + event(0x122, cs),
+                 event(5, io) + cut, 'FAILED'),
+                ('a new one cut after the anchor', event(0x11, cs) + event(0x12, cs),
+                 event(0x11, cs) + event(0x12, cs) + event(0x123, io)[:-len('3\n\n')], 'FAILED')):
+            f = Facts()
+            try:
+                f.write('events-0.txt', 'TIME CLASS\n' + b)
+                f.write('events-1.txt', 'TIME CLASS\n' + a)
+                f.write('events-1.txt.rc', '124\n')
+                _, lines, code = f.judge()
+            finally:
+                f.close()
+            self.assertEqual((lines['orig_vdev_events_tool'][0], code), (want, 2 if want == 'ERROR' else 1), how)
+            if want == 'FAILED':
+                self.assertIn('ereport.fs.zfs.io (1 new', lines['orig_vdev_events_tool'][1], how)
+        self.assertEqual([e.get('eid') for e in rc.events('TIME CLASS\n' + event(1, cs) + cut)], [1, None])
+        # A whole capture is read to its end.
+        self.assertEqual([e.get('eid') for e in rc.events(event(1, cs) + event(0x121, io))], [1, 0x121])
+
+    def test_the_anchored_window_keeps_its_new_records(self):
+        # D8, the review's fourth look: where the anchor is there, a record
+        # back from before the window hides no new record, and a new record
+        # cut before its eid is still new (the fallback's rule is not here).
+        cs = 'sysevent.fs.zfs.config_sync'
+        io = 'ereport.fs.zfs.io'
+        new, why = rc.window('TIME CLASS\n' + event(2, cs) + event(3, cs),
+                             'TIME CLASS\n' + event(2, cs) + event(3, cs) + event(1, cs) + event(4, io),
+                             known={1, 2})
+        self.assertEqual([e['eid'] for e in new], [4])
+        self.assertTrue(any('again: 0x1' in w for w in why), why)
+        cut = event(3, io).split('        eid')[0]
+        new, why = rc.window('TIME CLASS\n' + event(1, cs) + event(2, cs),
+                             'TIME CLASS\n' + event(1, cs) + event(2, cs) + cut)
+        self.assertEqual([(e['class'], e.get('eid')) for e in new], [(io, None)])
+
     def test_a_cut_before_capture_is_the_rigs_whatever_after_holds(self):
         # D8: with "before" cut, which events are new is not known.
         for rcode in ('141\n', '124\n'):
