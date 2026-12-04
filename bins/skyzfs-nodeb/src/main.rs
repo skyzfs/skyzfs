@@ -73,10 +73,11 @@
 //!   to G or none, and commits: head moves, the row does not;
 //!   `head HEX`. With `--row ROW` (the forms `v1:`, `hex:`,
 //!   `STATE:NUMBER:GROUP:COMMIT` and `STATE:NUMBER:GROUP:COMMIT:TOKEN`,
-//!   whose bytes do not depend on the head being written) the commit also writes the row, in the same
-//!   transaction, and it prints `row set ROW` and `row_commit HEX|none`
-//!   as set-row does: another writer that moves head and leaves a row of
-//!   version 1 in one step (the cut rig's uv1 courses);
+//!   whose bytes do not depend on the head being written) the commit
+//!   also writes the row, in the same transaction, and it prints `row
+//!   set ROW` and `row_commit HEX|none` as set-row does: another writer
+//!   that moves head and leaves a row of version 1 in one step (the cut
+//!   rig's uv1 courses);
 //! - `set-row`: puts the cut's row, deletes it, or puts bytes, and
 //!   prints `row set ROW` and `row_commit HEX` (`row_commit none` for a
 //!   row with no commit); head does not move. ROW is one of
@@ -118,7 +119,7 @@
 //!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
-//! for a row of either version with that cut (the rig reads a row's cut
+//! for a row of any of the three versions with that cut (the rig reads a row's cut
 //! from `row` and passes it on), the other forms for exactly the row
 //! `--row` would write. Node B reads the row, and where it holds, its
 //! write holds the row at the bytes it read, in the same transaction: a
@@ -1502,16 +1503,25 @@ mod tests {
         assert_eq!(row::ROW_TOKEN_LEN, ROW_LEN_V3);
         assert_eq!(row::ROW_VERSION_TOKEN, 3);
         // The bytes one refuses, the other refuses too; each reads a
-        // version at its own length only.
+        // version at its own length only. Every version is tried at the
+        // lengths around each row's; these, among them the three
+        // versions byte-swapped (0x0100, 0x0200, 0x0300), at every
+        // length up to 120.
         let versions = [
-            0u16, 1, 2, 3, 4, 5, 0x0100, 0x0101, 0x0102, 0x0103, 0x0201, 0x0202, 0x0301, 0x0302,
-            0xffff,
+            0u16, 1, 2, 3, 4, 5, 0x0100, 0x0101, 0x0102, 0x0103, 0x0200, 0x0201, 0x0202, 0x0300,
+            0x0301, 0x0302, 0xffff,
         ];
+        let edges = [0usize, 1, 2, 3, 33, 34, 35, 65, 66, 67, 81, 82, 83, 120];
         let fillers: [fn(usize) -> u8; 2] = [|k| (k * 37 + 11) as u8, |_| 0xff];
         let mut read = 0;
-        for version in versions {
+        for version in 0..=u16::MAX {
+            let lengths: Vec<usize> = if versions.contains(&version) {
+                (0..=120).collect()
+            } else {
+                edges.to_vec()
+            };
             for fill in fillers {
-                for len in 0..=120usize {
+                for &len in &lengths {
                     let mut b: Vec<u8> = (0..len).map(fill).collect();
                     if len >= 2 {
                         b[..2].copy_from_slice(&version.to_le_bytes());

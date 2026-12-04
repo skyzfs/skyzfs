@@ -83,6 +83,15 @@ def verdicts(lines):
 
 
 class Readers(unittest.TestCase):
+    def test_row_token(self):
+        self.assertEqual(cc.row_token(f'head\t{H[0]}\t3\nrow_token\t{"ab" * 16}\n'), 'ab' * 16)
+        self.assertEqual(cc.row_token('row_token\tnone\n'), 'none')
+        self.assertEqual(cc.row_token(f'head\t{H[0]}\t3\n'), 'missing')
+        # A line with a field more is not read as a token.
+        got = cc.row_token(f'row_token\t{"ab" * 16}\tx\n')
+        self.assertNotEqual(got, 'ab' * 16)
+        self.assertIn('ab' * 16, got)
+
     def test_head(self):
         self.assertEqual(cc.read_head(f'head\t{H[0]}\t3\nrow\tnone\n'), H[0])
         self.assertIsNone(cc.read_head('head\tnone\nrow\tnone\n'))
@@ -466,14 +475,24 @@ class NoDescent(unittest.TestCase):
     def nf(self, **kw):
         f = {'seed_head': H[0], 'base_ref': H[0], 'vol1': H[0], 'seed_sums': dict(SEED_SUMS),
              'read_sums': dict(SEED_SUMS), 'moved': H[7], 'row_commit': H[7], 'c_row_token': '0a' * 16,
+             'c_row_head': H[5], 'seed_row_token': 'none',
              'state': {'upload_state': 'no_descent', 'upload_eviction': 'stopped', 'upload_checked': 'no_descent'},
              'after_head': H[7]}
         f.update(kw)
         return verdicts(cc.judge_nodesc(f))
 
+    def details(self, **kw):
+        f = {'seed_head': H[0], 'base_ref': H[0], 'vol1': H[0], 'seed_sums': dict(SEED_SUMS),
+             'read_sums': dict(SEED_SUMS), 'moved': H[7], 'row_commit': H[7], 'c_row_token': '0a' * 16,
+             'c_row_head': H[5], 'seed_row_token': 'none',
+             'state': {'upload_state': 'no_descent', 'upload_eviction': 'stopped', 'upload_checked': 'no_descent'},
+             'after_head': H[7]}
+        f.update(kw)
+        return {k: d for k, _, d in cc.judge_nodesc(f)}
+
     def test_as_it_should_go(self):
         got = self.nf()
-        self.assertEqual({k: v for k, v in got.items() if v != 'ok'}, {})
+        self.assertEqual({k: v for k, v in got.items() if v != 'ok'}, {'ctl_row_v2': 'CAUGHT'})
 
     def test_failures(self):
         self.assertEqual(self.nf(after_head=H[8])['nodesc_no_commit'], 'FAILED')
@@ -496,6 +515,94 @@ class NoDescent(unittest.TestCase):
         self.assertEqual(self.nf(c_row_token='none')['nodesc_row_v3'], 'FAILED')
         self.assertEqual(self.nf(c_row_token='missing')['nodesc_row_v3'], 'ERROR')
         self.assertEqual(self.nf(c_row_token='0a' * 15)['nodesc_row_v3'], 'ERROR')
+
+    def test_the_ok_line_names_the_rows_own_token(self):
+        """#218 review S1: the token in the line is the row's, read whole."""
+        self.assertEqual(self.nf()['nodesc_row_v3'], 'ok')
+        tok = '0123456789abcdef' * 2
+        self.assertIn(tok, self.details(c_row_token=tok)['nodesc_row_v3'])
+
+    def test_a_missing_and_a_malformed_token_line_say_which(self):
+        """#218 review N2."""
+        self.assertIn('no row_token line', self.details(c_row_token='missing')['nodesc_row_v3'])
+        bad = self.details(c_row_token='0a' * 15)['nodesc_row_v3']
+        self.assertIn('not 32 hex digits', bad)
+        self.assertIn('0a' * 15, bad)
+
+    def test_the_seeds_row_is_not_cs_to_judge(self):
+        """#218 review S3: when C committed nothing, the row node B read
+        is still the seed's (version 2): no verdict on C's writer."""
+        got = self.nf(c_row_head=H[0], c_row_token='none')
+        self.assertEqual(got['nodesc_row_v3'], 'ERROR')
+        self.assertIn('still the seed', self.details(c_row_head=H[0])['nodesc_row_v3'])
+
+    def test_control_the_seeds_row_reads_no_token(self):
+        """#218 review S1: on rows the daemon wrote, the check tells
+        version 2 (an ordinary volume's) from version 3."""
+        self.assertEqual(self.nf()['ctl_row_v2'], 'CAUGHT')
+        self.assertEqual(self.nf(seed_row_token='ab' * 16)['ctl_row_v2'], 'FAILED')
+        self.assertEqual(self.nf(seed_row_token='missing')['ctl_row_v2'], 'ERROR')
+        self.assertEqual(self.nf(seed_row_token='ab' * 17)['ctl_row_v2'], 'ERROR')
+
+
+class NoDescentMain(unittest.TestCase):
+    """main() on a cnodesc directory: the token is read from the files
+    (#218 review S1)."""
+
+    TOKEN = 'f892e68cb9b996a672978bae8e964193'
+
+    def setUp(self):
+        self.rdir = tempfile.mkdtemp()
+        self.c = os.path.join(self.rdir, 'c')
+        os.mkdir(self.c)
+        sums = ''.join(f'{v}  {k}\n' for k, v in SEED_SUMS.items())
+        files = {'c/seed-snap.txt': 's9\n', 'c/seed-read.sha256': sums, 'snap-s9.sha256': sums,
+                 'c/seed-row.txt': f'head\t{H[0]}\t3\nrow_commit\t{H[0]}\nrow_token\tnone\n',
+                 'c/base-ref.txt': f'ref\tcopied\thead\trig-base\t{H[0]}\n',
+                 'c/volume-1.txt': f'volume base={H[0]}\n',
+                 'c/nodesc-row.txt': f'head\t{H[5]}\t11\nrow_commit\t{H[5]}\nrow_token\t{self.TOKEN}\n',
+                 'c/moved.txt': f'head\t{H[7]}\n', 'c/rowset.txt': f'row_commit\t{H[7]}\n',
+                 'c/nodesc-status.txt': 'upload_state no_descent\nupload_eviction stopped\n',
+                 'c/row-after.txt': f'head\t{H[7]}\t12\n', 'c/verdicts.tsv': ''}
+        for fn, data in files.items():
+            with open(os.path.join(self.rdir, fn), 'w') as fh:
+                fh.write(data)
+
+    def tearDown(self):
+        shutil.rmtree(self.rdir)
+
+    def run_main(self):
+        argv = sys.argv
+        sys.argv = ['cache_check.py', 'cnodesc', self.rdir, '-', '-', str(DEV)]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cc.main(lambda rdir: StubNodeB())
+        finally:
+            sys.argv = argv
+        with open(os.path.join(self.rdir, 'results.tsv')) as fh:
+            lines = {ln.split('\t')[0]: ln.split('\t')[1:] for ln in fh.read().splitlines()}
+        return rc, lines
+
+    def write(self, fn, data):
+        with open(os.path.join(self.c, fn), 'w') as fh:
+            fh.write(data)
+
+    def test_as_it_should_go(self):
+        rc, v = self.run_main()
+        self.assertEqual(rc, 0, v)
+        self.assertEqual(v['nodesc_row_v3'][0], 'ok')
+        self.assertIn(self.TOKEN, v['nodesc_row_v3'][1])
+        self.assertEqual(v['ctl_row_v2'][0], 'CAUGHT')
+
+    def test_a_row_of_version_2(self):
+        self.write('nodesc-row.txt', f'head\t{H[5]}\t11\nrow_commit\t{H[5]}\nrow_token\tnone\n')
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['nodesc_row_v3'][0]), (1, 'FAILED'))
+
+    def test_the_seeds_row_with_a_token(self):
+        self.write('seed-row.txt', f'head\t{H[0]}\t3\nrow_token\t{self.TOKEN}\n')
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['ctl_row_v2'][0]), (1, 'FAILED'))
 
 
 class Control(unittest.TestCase):

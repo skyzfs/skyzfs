@@ -933,6 +933,20 @@ class Courses(unittest.TestCase):
         with self.assertRaises(cdc.RigError):
             cdc.daemons_fetches(got, '1\t2\t0\t' + a + '\n', others)
 
+    def test_two_commits_are_named_whatever_fetch_comes_after(self):
+        """#218 review N4: a cut fetched under two commits and then once
+        more under the first head is still named as at head under two
+        commits, not as a row rewritten under the same head."""
+        got = [{'number': 1, 'group': 10, 'state': STATE, 'head': 'aa' * 32},
+               {'number': 1, 'group': 10, 'state': STATE, 'head': 'bb' * 32},
+               {'number': 1, 'group': 10, 'state': STATE, 'head': 'aa' * 32}]
+        _, _, _, twice, _ = cdc.daemons_fetches(got, '', (set(), set()))
+        self.assertEqual(twice, {1: 'at head under two commits'})
+        # Under the same head twice, then a second commit: two commits.
+        got[1], got[2] = got[2], got[1]
+        _, _, _, twice, _ = cdc.daemons_fetches(got, '', (set(), set()))
+        self.assertEqual(twice, {1: 'at head under two commits'})
+
     def test_a_row_of_version_1_over_the_daemons_cut(self):
         """uv1: the fetch of the daemon's cut under the row of version 1
         another writer wrote over it (same cut, same head, no commit) is
