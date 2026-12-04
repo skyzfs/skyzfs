@@ -1155,6 +1155,51 @@ class Refuse(unittest.TestCase):
         v, line = got(lambda d: (remote_refused(d, log=''), d.put('log-dremote.rc', '4\n'),
                                  d.put('log-dremote.err', 'skyzfs-nodeb: commit 3f... is not there\n')))['here_dremote']
         self.assertIn('is not there', line)
+        # Astra on 799357d: what node B said cannot be read, and the status
+        # still says a commit was not read: FAILED, with that named.
+        v, line = got(lambda d: (remote_refused(d, log=''), d.put('log-dremote.rc', '4\n'),
+                                 os.mkdir(os.path.join(d.k, 'log-dremote.err'))))['here_dremote']
+        self.assertEqual(v, 'FAILED', line)
+        self.assertIn('log-dremote.err, cannot be read', line)
+
+    def test_the_rows_a_stopped_log_before_printed_are_compared(self):
+        # Astra on 799357d: node B prints the head first, and each row it
+        # printed passed its hash check. Where a stopped log before the run
+        # and the log after differ in the rows both printed, or a whole log
+        # after has fewer, the bucket changed; matching rows stay the rig's
+        # error.
+        def got(change):
+            d = refuse()
+            try:
+                change(d)
+                got = d.judge()
+                return {k: (got.get(k), d.why.get(k, '')) for k in ('here_dremote', 'ctl_dremote')}
+            finally:
+                d.close()
+        one, other = log_text([(H[1], None, None)]), log_text([(H[2], None, None)])
+        two = log_text([(H[3], H[1], None), (H[1], None, None)])
+        for how, change, want in (
+                ('both stopped, other heads',
+                 lambda d: (remote_refused(d, log0=one, log=other), d.put('log-dremote-0.rc', '4\n'),
+                            d.put('log-dremote.rc', '4\n')), 'FAILED'),
+                ('stopped before, whole after with another head',
+                 lambda d: (remote_refused(d, log0=one, log=other), d.put('log-dremote-0.rc', '4\n')), 'FAILED'),
+                ('stopped before with two rows, whole after with fewer',
+                 lambda d: (remote_refused(d, log0=two, log=log_text([(H[3], H[1], None)])),
+                            d.put('log-dremote-0.rc', '4\n')), 'FAILED'),
+                ('stopped before, whole after with the same rows and more',
+                 lambda d: (remote_refused(d, log0=log_text([(H[3], H[1], None)]), log=two),
+                            d.put('log-dremote-0.rc', '4\n')), 'ERROR'),
+                ('both stopped, the same head, the one after shorter',
+                 lambda d: (remote_refused(d, log0=two, log=log_text([(H[3], H[1], None)])),
+                            d.put('log-dremote-0.rc', '4\n'), d.put('log-dremote.rc', '4\n')), 'ERROR')):
+            lines = got(change)
+            v, line = lines['here_dremote']
+            self.assertEqual(v, want, (how, line))
+            self.assertIn('before the run ended 4, a commit it could not read', line, how)
+            if want == 'FAILED':
+                self.assertIn('before it stopped, are not the first of the', line, how)
+            self.assertEqual(lines['ctl_dremote'][0], 'ok', how)
 
     def test_a_copy_the_rig_cannot_read_leaves_the_lines_judged(self):
         # Astra on 4ef6db6: a file of the course that is there and cannot
@@ -1176,7 +1221,7 @@ class Refuse(unittest.TestCase):
                 d.close()
         for fn, here, ctl in (('remote-dremote.after', 'ERROR', 'ok'), ('of-dremote-0.txt', 'ERROR', 'ok'),
                               ('record-dremote.txt', 'ERROR', 'ok'), ('record-dremote.before', 'ERROR', 'ok'),
-                              ('man-dremotectl.out', 'ok', 'ERROR')):
+                              ('man-dremotectl.out', 'ok', 'ERROR'), ('of-dremote-ep.rc', 'ERROR', 'ok')):
             lines = got(fn)
             self.assertEqual((lines['here_dremote'][0], lines['ctl_dremote'][0]), (here, ctl), (fn, lines))
             self.assertIn(fn, lines['here_dremote' if here == 'ERROR' else 'ctl_dremote'][1], fn)
@@ -1185,6 +1230,33 @@ class Refuse(unittest.TestCase):
         v, line = got('remote-dremote.after', pins={'clone:clr-a-clrefuse'})['here_dremote']
         self.assertEqual(v, 'FAILED', line)
         self.assertIn('remote-dremote.after cannot be read', line)
+        # Astra on 799357d: of-dremote-ep.rc that cannot be read beside a
+        # lost pin; a --manifest-out the refused clone wrote, there but not
+        # readable, is written all the same.
+        lines = got('of-dremote-ep.rc', pins={'clone:clr-a-clrefuse'})
+        self.assertEqual([lines[k][0] for k in ('here_dremote', 'ctl_dremote', 'wunit_made_after')],
+                         ['FAILED', 'ok', 'ok'], lines)
+        self.assertIn('of-dremote-ep.rc cannot be read', lines['here_dremote'][1])
+        lines = got('man-dremote.out')
+        self.assertEqual(lines['here_dremote'][0], 'FAILED', lines)
+        self.assertIn('wrote --manifest-out (a file the rig cannot read)', lines['here_dremote'][1])
+
+    def test_the_controls_run_is_judged_before_its_manifest(self):
+        # Astra on 799357d: dremotectl ended 1 and its --manifest-out cannot
+        # be read: the run is FAILED; ended 0, the manifest not read is the
+        # rig's error.
+        for rc, want, says in ((1, 'FAILED', 'ended 1, not 0'), (0, 'ERROR', 'man-dremotectl.out cannot be read')):
+            d = refuse()
+            try:
+                remote_refused(d)
+                d.run('dremotectl', 'clr-mb-clrefuse', rc, out=FOUND_OUT, listing=MB_FILES)
+                os.unlink(os.path.join(d.k, 'man-dremotectl.out'))
+                os.mkdir(os.path.join(d.k, 'man-dremotectl.out'))
+                v = d.judge().get('ctl_dremote')
+                self.assertEqual(v, want, d.why.get('ctl_dremote'))
+                self.assertIn(says, d.why.get('ctl_dremote'))
+            finally:
+                d.close()
 
     def test_a_case_that_shows_nothing_is_failed_from_the_one_fact_read(self):
         # The review's sixth look, Y10: before the run, a head missing or

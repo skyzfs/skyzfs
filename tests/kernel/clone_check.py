@@ -468,20 +468,26 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
     after (before: None where its copy was not read; after: None where it is gone, NOT_READ where its copy was not
     read); g0, g: node B's facts of the clone in the course's bucket before and after (bucket_facts: of, log and
     pins, each left out where it was not read); record: the directory's file clone before and after; man_out: its
-    --manifest-out (None: not written). UNREAD: what of the rig's evidence could not be read; REMOTE, RECORD, G0 or
-    G is then None, or lacks that part, and only what rests on it is not judged: each fact whose inputs were read
-    is compared (Codex on 8e5ddf7). A fault that the rest shows is still FAILED, with UNREAD added, and otherwise
-    the line is the rig's error: a --manifest-out written does not hide behind a baseline missing (Astra on
-    44aae9a)."""
+    --manifest-out (None: not written; NOT_READ: there, and the rig cannot read it). UNREAD: what of the rig's
+    evidence could not be read; REMOTE, RECORD, G0 or G is then None, or lacks that part, and only what rests on it
+    is not judged: each fact whose inputs were read is compared (Codex on 8e5ddf7). A fault that the rest shows is
+    still FAILED, with UNREAD added, and otherwise the line is the rig's error: a --manifest-out written does not
+    hide behind a baseline missing (Astra on 44aae9a). A log before the run that node B stopped is not compared as
+    a whole, but the commits it printed are: a log after whose first commits differ, or a whole one with fewer, is
+    a changed bucket (Astra on 799357d)."""
     key = 'here_dremote'
     if run is None:
         return key, 'FAILED', 'the course did not run this clone'
     unread = list(unread)
+    printed0 = None
     if g0 is not None and 'log_stopped' in g0:
         # No whole log to hold the one after against (Astra's two stopped
-        # logs on cee245a stay the rig's error).
+        # logs on cee245a stay the rig's error), but the rows node B
+        # printed before it stopped passed its hash check: where the log
+        # after differs in them, the bucket changed (Astra on 799357d).
         unread.append(f'node B\'s log of {g0["vol"]} before the run ended 4, a commit it could not read: '
                       f'{g0["log_stopped"]}')
+        printed0 = g0.get('log')
         g0 = {k: v for k, v in g0.items() if k not in ('log', 'log_stopped')}
     if g0 is not None and (('log' in g0 and not g0['log'])
                            or ('pins' in g0 and f'clone:{g0["vol"]}' not in g0['pins'])):
@@ -517,7 +523,8 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
     if remote is not None and remote[0] is not None and remote[1] is not NOT_READ and remote[1] != remote[0]:
         wrong.append('its file remote ' + ('is gone' if remote[1] is None else 'changed'))
     if man_out is not None:
-        wrong.append(f'wrote --manifest-out ({len(man_out)} bytes)')
+        wrong.append('wrote --manifest-out (' + ('a file the rig cannot read' if man_out is NOT_READ
+                                                 else f'{len(man_out)} bytes') + ')')
     def said(k, x):
         if k == 'log':
             return f'{len(x["log"])} commits' + (f' and then one node B could not read (exit 4: {x["log_stopped"]})'
@@ -528,6 +535,11 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
     # look, D1).
     changed = [k for k in ('of', 'log', 'pins') if g0 is not None and g is not None and k in g0 and k in g
                and (g0[k] != g[k] or (k == 'log' and 'log_stopped' in g))]
+    if printed0 is not None and g is not None and 'log' in g:
+        n = min(len(printed0), len(g['log']))
+        if printed0[:n] != g['log'][:n] or ('log_stopped' not in g and len(g['log']) < len(printed0)):
+            wrong.append(f'what the bucket holds of {g["vol"]} changed: the {len(printed0)} commits node B read '
+                         f'before the run, before it stopped, are not the first of the {said("log", g)} after')
     if changed:
         wrong.append(f'what the bucket holds of {g["vol"]} changed: '
                      + ', '.join(said(k, g0) for k in changed) + ' before; '
@@ -544,7 +556,9 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
 def judge_found(key, run, man=False, want=None):
     """A finished clone's same command again: ended 0 and said its volume on this node found. With WANT (the
     published manifest), it was asked with --manifest-out, which must hold WANT (MAN: what it holds, None where it
-    was not written; Astra on a2bea50)."""
+    was not written, NOT_READ where it is there and the rig cannot read it; Astra on a2bea50). The run's status and
+    words are judged before the manifest, so an unread manifest leaves a FAILED of the run standing (Astra on
+    799357d)."""
     if run is None:
         return key, 'FAILED', 'the course did not run this clone'
     if run['rc'] != 0:
@@ -552,6 +566,8 @@ def judge_found(key, run, man=False, want=None):
     if FOUND_HERE not in run['out']:
         return key, 'FAILED', f'ended 0, but did not say its volume on this node found: {cc.flat(run["out"])[:300]}'
     if want is not None:
+        if man is NOT_READ:
+            return key, 'ERROR', 'ended 0, its volume found, but its --manifest-out cannot be read: not judged'
         if man is None:
             return key, 'FAILED', f'ended 0, its volume found, but wrote no --manifest-out: {cc.flat(run["out"])[:200]}'
         if man != want:
@@ -601,7 +617,8 @@ def other_name_unchecked(cdir, f):
     if of['volume'] != rec['volume-id']:
         return (f'the course\'s own clone-of of manback before the run shows volume {of["volume"]}, not '
                 f'{rec["volume-id"]} that manback\'s record names: it is another clone\'s')
-    rc = cc.text(cdir, 'of-dremote-ep.rc', must=False)
+    rc = read_bytes(cdir, 'of-dremote-ep.rc')
+    rc = None if rc is None else rc.decode('utf-8', 'replace')
     got = read_bytes(cdir, 'of-dremote-ep.txt')
     if rc is None or got is None:
         return 'the other name of the endpoint was not read through: no of-dremote-ep'
@@ -641,8 +658,13 @@ def judge_dremote(cdir, name):
             unread.append(str(e))
             recs = None
     bucket = [bucket_facts(cdir, facts, f'clr-mb-{name}', unread) for facts in ('dremote-0', 'dremote')]
-    return judge_remote(run, before, remote, bucket[0], bucket[1], recs,
-                        cc.text(cdir, 'man-dremote.out', must=False), unread)
+    # A --manifest-out that is there was written, read or not (Astra on
+    # 799357d).
+    try:
+        man = read_bytes(cdir, 'man-dremote.out')
+    except RigError:
+        man = NOT_READ
+    return judge_remote(run, before, remote, bucket[0], bucket[1], recs, man, unread)
 
 
 def bucket_facts(cdir, facts, vol, unread):
@@ -665,7 +687,12 @@ def bucket_facts(cdir, facts, vol, unread):
                     raise RigError('node B\'s log ' + ('left no status' if rc is None else f'ended {cc.flat(rc)}')
                                    + f', not 0 or 4: {cc.flat(err)[-200:]}')
                 if rc.strip() == '4':
-                    stopped = cc.flat(cc.text(cdir, f'log-{facts}.err', must=False) or '')[-200:]
+                    # The status is the finding; what node B said is read
+                    # on its own (Astra on 799357d).
+                    try:
+                        stopped = cc.flat(cc.text(cdir, f'log-{facts}.err', must=False) or '')[-200:]
+                    except OSError as e:
+                        stopped = f'(what node B said, log-{facts}.err, cannot be read: {e})'
             if not got.strip() and stopped is None:
                 raise RigError('it is empty, and node B writes at least one line')
             g[k] = parse(got)
@@ -1036,9 +1063,9 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             try:
                 man = read_bytes(cdir, 'man-dremotectl.out')
             except RigError as e:
-                rep.put('ctl_dremote', 'ERROR', str(e))
-            else:
-                rep.put(*judge_found('ctl_dremote', run_vol(cdir, 'dremotectl'), man, f['manifest']))
+                man, why = NOT_READ, str(e)
+            line = judge_found('ctl_dremote', run_vol(cdir, 'dremotectl'), man, f['manifest'])
+            rep.put(*(line if man is not NOT_READ or line[1] != 'ERROR' else (line[0], line[1], f'{line[2]}: {why}')))
         rep.put(*judge_run('wunit_made_after', run_vol(cdir, 'wunitok'), 'made'))
         run = run_vol(cdir, 'empty')
         line = judge_refused('empty_refused', run, pins_ct0)
