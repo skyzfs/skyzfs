@@ -104,7 +104,7 @@
   That tells apart the cases my stand-in runs could not.
 - **The new errexit test** runs `rtscen` under `set -e` with the wait running out. The plant without `|| waited=$?` now fails.
 - **Left as it was, without an answer:** the wait's pattern still names no publish. That is fine while A-old gives up only t1 before the dump.
-- **On the kernel at this head:** @@AOLD@@
+- **On the kernel at this head:** the `rt` dispatch [47303343400](https://github.com/skyzfs/skyzfs/actions/runs/47303343400) is green on ubuntu-24.04 (09:20 UTC) and ubuntu-26.04 (09:26). On each, `given-up.wait` reads 0, `abandon after` came 0.3 ms and 2.1 ms after `abandoning after`, `pin_A-old_left` reads ok (`left=members:5`), and `aretain` has no FAILED or ERROR line. That is one run per image.
 
 ### The answers, checked against the code
 
@@ -131,7 +131,28 @@ None of the four threads is resolved yet. Resolving them is the author's step.
 
 Each was made alone in the head's file and restored with `git checkout`. The test named is the one run.
 
-@@PLANTS@@
+| plant | file | result |
+|---|---|---|
+| D3: "still busy" whatever the last try said | `cut-record.sh` | caught, 7 FAIL |
+| D3: the hook also takes the old "busy refusal" | `cut-record.sh` | caught, 1 FAIL |
+| S1: an export before `busy-releasing`, after refusals, ends 1 | `cut-record.sh` | caught, 1 FAIL |
+| S1: no NA without a refusal | `cut-record.sh` | caught, 2 FAIL |
+| S2: an export between the marks reads PASS | `cut-record.sh` | caught, 2 FAIL |
+| S2: the holder clears `all` and not its id | `cut-record.sh` | caught, 2 FAIL |
+| S2: `busy-releasing` written after the clear | `cut-record.sh` | caught, 2 FAIL |
+| S2: `busy_failed` reads `busy-releasing` and not `busy-released` | `cut-record.sh` | caught, 1 FAIL |
+| S2: no exit 5 when zinject printed no id | `cut-record.sh` | caught, 1 FAIL |
+| S3: `busy` without zinject ends 2, not 64 | `cut-record.sh` | caught, 1 FAIL |
+| S6: `BUSY_HOLD_S=16` | `cut-record.sh` | caught, 1 FAIL |
+| S6: `BUSY_HOLD_S=0` | `cut-record.sh` | caught, 1 FAIL |
+| S6: no wait for `busy-held` | `cut-record.sh` | caught, 1 FAIL |
+| S6: no `rig_error` when `busy-held` is missing | `cut-record.sh` | caught, 1 FAIL |
+| D4: no `exit` row | `cut-record.sh` | caught, 1 FAIL |
+| D4: FAILED whatever the exit | `cut_summary.py` | caught, 1 FAIL |
+| D4: a missing `exit` row read as 1 | `cut_summary.py` | caught, 1 FAIL |
+| S4: the course writes 0 always | `agent-record.sh` | caught, 1 FAIL |
+| S4: the check leaves out the wait | `agent_retain_check.py` | caught, 1 FAIL |
+| S5: `await_point` with no `\|\| waited=$?` | `agent-record.sh` | caught, 2 FAIL (the errexit test among them) |
 
 ### Run locally at f0915e3
 
