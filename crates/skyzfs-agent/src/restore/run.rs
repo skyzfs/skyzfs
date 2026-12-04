@@ -255,6 +255,10 @@ struct Run<'a, O: Ops> {
     /// What was seen mounted early, `SOURCE=WHERE`, each source once.
     early: Vec<String>,
     seen: BTreeSet<String>,
+    /// The pool's `feature@filesystem_limits` as the premise read it
+    /// before the log, for the members step (review of #230 at
+    /// 898357b, S1).
+    limits_feature: Option<String>,
 }
 
 impl<'a, O: Ops> Run<'a, O> {
@@ -465,7 +469,38 @@ impl<'a, O: Ops> Run<'a, O> {
                 blocked.join(" ")
             )));
         }
+        self.places_under_altroot(m)?;
         self.count_limits_returnable(m, &got.found)
+    }
+
+    /// Before the log: a member the manifest may have mounted, whose
+    /// local mount point a `..` takes out of the altroot, is refused
+    /// (design §5.4; review of #230 at 898357b, B1). The mount step
+    /// checks every place again, received ones included, before any
+    /// mount.
+    fn places_under_altroot(&self, m: &Manifest) -> Result<(), Error> {
+        let mut bad = Vec::new();
+        for member in m.members.iter().filter(|x| x.kind == Kind::Filesystem) {
+            let canmount = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
+            if canmount.as_deref().is_some_and(|c| !plan::mounted_by(c)) {
+                continue;
+            }
+            let Some(mp) = plan::text_local(member, "mountpoint").map_err(Error::Refused)? else {
+                continue;
+            };
+            if mp.starts_with('/') {
+                if let Err(e) = plan::under(&self.o.altroot, &mp) {
+                    bad.push(format!("{}: {e}", member.name));
+                }
+            }
+        }
+        if bad.is_empty() {
+            return Ok(());
+        }
+        Err(refused(format!(
+            "mount points outside the altroot: {}",
+            bad.join(", ")
+        )))
     }
 
     /// Design §5.4: a member whose received count limit `zfs inherit -S`
@@ -474,12 +509,14 @@ impl<'a, O: Ops> Run<'a, O> {
     /// `feature@filesystem_limits` and fails (ENOTSUP) where it is
     /// disabled. There a received count limit of none is left as it is
     /// and not returned, since the value in force is none either way
-    /// (the members step; review of #230 at ffcbcae, P2), and by
+    /// (the members step, which returns one only over a local value
+    /// with the feature active; reviews of #230 at ffcbcae, P2, and at
+    /// 898357b, B3), and by
     /// OpenZFS's source a pool with the feature disabled cannot hold
     /// another, so this refusal is for what the source rules out
     /// (review of #230 at a808d58, F5).
     fn count_limits_returnable(&mut self, m: &Manifest, found: &[Found]) -> Result<(), Error> {
-        let state = self.ops.feature(&self.o.pool, "filesystem_limits")?;
+        let state = self.limits_feature()?;
         if state != "disabled" {
             return Ok(());
         }
@@ -506,6 +543,17 @@ impl<'a, O: Ops> Run<'a, O> {
              feature@filesystem_limits is disabled: {}",
             bad.join(", ")
         )))
+    }
+
+    /// The pool's `feature@filesystem_limits`, read once: the premise
+    /// reads it before the log, and the members step takes that value.
+    fn limits_feature(&mut self) -> Result<String, Error> {
+        if let Some(v) = &self.limits_feature {
+            return Ok(v.clone());
+        }
+        let v = self.ops.feature(&self.o.pool, "filesystem_limits")?;
+        self.limits_feature = Some(v.clone());
+        Ok(v)
     }
 
     fn holds(&mut self) -> Result<Vec<(String, String)>, Error> {
@@ -570,8 +618,6 @@ impl<'a, O: Ops> Run<'a, O> {
         let unmounted = !self.o.controls.unguarded;
         let mut cleared = 0usize;
         let mut received: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        // Read once, and only for a received count limit of none.
-        let mut limits_disabled: Option<bool> = None;
         for f in &found {
             let have = self.ops.limits(&f.dataset)?;
             for k in plan::LIMITS {
@@ -580,29 +626,24 @@ impl<'a, O: Ops> Run<'a, O> {
                 };
                 // Only a received value in force, or hidden by a local
                 // one alone, is returned (`plan::in_force`). A received
-                // count limit of none is returned too, so that its
-                // source is `received` again as at t and a later
-                // receive of a limit takes effect (review of #230 at
-                // ffcbcae, P2), except where the pool's
-                // feature@filesystem_limits is disabled: `inherit -S` of
-                // a count limit fails there with ENOTSUP (review of #230
-                // at a808d58, F5), and the value in force is none
-                // either way, so it is left local and not refused.
+                // count limit of none is returned only where a local
+                // value hides it and the pool's feature@filesystem_limits
+                // is active, so that its source is `received` again as
+                // at t and a later receive of a limit takes effect
+                // (review of #230 at ffcbcae, P2). `inherit -S` of a
+                // count limit activates the feature for good where it is
+                // only enabled, and fails (ENOTSUP) where it is disabled
+                // (review of #230 at a808d58, F5, and at 898357b, B3):
+                // there the local value can only be none, the value in
+                // force is none either way, and it is left as it is, not
+                // refused. Where the source is already `received` there
+                // is nothing to return.
                 let returned = match l.received_in_force() {
                     None => false,
                     Some(v)
                         if plan::COUNT_LIMITS.contains(&k) && plan::no_limit(k, v.as_bytes()) =>
                     {
-                        let disabled = match limits_disabled {
-                            Some(d) => d,
-                            None => {
-                                let d = self.ops.feature(&self.o.pool, "filesystem_limits")?
-                                    == "disabled";
-                                limits_disabled = Some(d);
-                                d
-                            }
-                        };
-                        !disabled
+                        l.source == "local" && self.limits_feature()? == "active"
                     }
                     Some(_) => true,
                 };
@@ -878,6 +919,7 @@ impl<'a, O: Ops> Run<'a, O> {
         let places = plan::member_places(m, &self.o.pool, &received).map_err(Error::Refused)?;
         let mut items = Vec::new();
         let mut differ = Vec::new();
+        let mut outside = Vec::new();
         for (name, ds) in at {
             let Some(cm_local) = local.get(name) else {
                 continue;
@@ -897,6 +939,17 @@ impl<'a, O: Ops> Run<'a, O> {
                     Some(p) => plan::same_place(p, &zfs),
                     None => !zfs.starts_with('/'),
                 };
+                // A place that a `..` takes out of the altroot would mount
+                // the member at a path of the node's own (design §5.4;
+                // review of #230 at 898357b, B1): checked as the browse
+                // checks it, before anything is mounted.
+                for p in place.iter().chain(std::iter::once(&zfs)) {
+                    if p.starts_with('/') {
+                        if let Err(e) = plan::under(&self.o.altroot, p) {
+                            outside.push(format!("{name}: {e}"));
+                        }
+                    }
+                }
                 if !agree {
                     differ.push((
                         name.clone(),
@@ -921,6 +974,16 @@ impl<'a, O: Ops> Run<'a, O> {
             std::iter::once(received_canmount.len().to_string())
                 .chain(received_canmount.iter().map(|(n, v)| format!("{n}:{v}"))),
         );
+        if !outside.is_empty() {
+            // Never passed by a control: no step skipped makes a mount
+            // outside the altroot something to look at.
+            outside.dedup();
+            return Err(Error::Failed(format!(
+                "{} of the members' places are not under the altroot, and nothing was mounted: {}",
+                outside.len(),
+                outside.join(", ")
+            )));
+        }
         if !differ.is_empty() {
             // A control that skips a step leaves the pool unlike t on
             // purpose: the rig is to see where it then mounts.
@@ -1111,10 +1174,19 @@ impl<'a, O: Ops> Run<'a, O> {
                 .filter(|(n, _)| cur.contains_key(n.as_str()))
                 .collect();
             todo.sort_by(|a, b| plan::place_order(a.1, b.1).then(a.0.cmp(b.0)));
+            // Every place is checked before the first mount (review of
+            // #230 at 898357b, B1).
+            let todo = todo
+                .into_iter()
+                .map(|(name, place)| {
+                    plan::under(&s.o.altroot, place)
+                        .map(|t| (name, place, t))
+                        .map_err(Error::Refused)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let mut n = 0usize;
-            for (name, place) in todo {
+            for (name, place, target) in todo {
                 let f = cur[name.as_str()];
-                let target = plan::under(&s.o.altroot, place).map_err(Error::Refused)?;
                 let source = if head { &f.dataset } else { &f.snapshot };
                 match s.ops.mount_read_only(source, &target) {
                     Ok(()) => {}
@@ -1146,6 +1218,7 @@ pub fn restore<O: Ops>(ops: &mut O, o: &Options) -> Result<(), Error> {
         o,
         early: Vec::new(),
         seen: BTreeSet::new(),
+        limits_feature: None,
     }
     .restore()
 }
@@ -1158,6 +1231,7 @@ pub fn browse<O: Ops>(ops: &mut O, o: &Options) -> Result<(), Error> {
         o,
         early: Vec::new(),
         seen: BTreeSet::new(),
+        limits_feature: None,
     }
     .browse()
 }

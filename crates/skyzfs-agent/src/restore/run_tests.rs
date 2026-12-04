@@ -1382,8 +1382,9 @@ fn a_received_count_limit_is_refused_before_the_log_where_the_feature_is_disable
         f.calls
     );
 
-    // A received none is not returned, so it is no refusal; nor one the
-    // manifest has a local value for, nor one an explicit inherit hides.
+    // A received none is not returned where the feature is disabled, so
+    // it is no refusal; nor one the manifest has a local value for, nor
+    // one an explicit inherit hides.
     let mut f = case();
     f.features
         .insert("filesystem_limits".into(), "disabled".into());
@@ -1446,64 +1447,186 @@ fn a_browse_mounts_a_parent_spelt_with_repeated_slashes_before_its_children() {
 }
 
 #[test]
-fn a_received_count_limit_of_none_hidden_after_t_is_returned_unless_the_feature_is_disabled() {
-    // Review of #230 at ffcbcae, P2: a received snapshot_limit of none
-    // at t, a local 7 set over it after t, and none in the manifest.
-    // The restore clears the 7 and returns the received none, so that
-    // the source is `received` as at t and a later receive of a limit
-    // takes effect.
-    let mut f = case();
-    set_clone_received(&mut f, "new/c", "snapshot_limit", "none");
-    set_clone_local(&mut f, "new/c", "snapshot_limit", "7");
-    run::restore(&mut f, &options()).expect("restored");
-    assert!(
+fn a_received_count_limit_of_none_is_returned_only_over_a_local_value_with_the_feature_active() {
+    let returned = |f: &Fake, k: &str, ds: &str| {
         f.calls
-            .contains(&"inherit -S snapshot_limit new/c".to_string()),
-        "{:?}",
-        f.calls
-    );
-    let source = |f: &Fake| {
-        f.ds.get("new/c")
-            .map(|d| d.local.contains_key("snapshot_limit"))
-            .expect("new/c")
-    };
-    assert!(!source(&f), "left local");
-    assert_eq!(f.value("new/c", "snapshot_limit"), "none");
-    assert_eq!(fact(&f, "limits_returned"), ["1"]);
-    // The later receive.
-    set_clone_received(&mut f, "new/c", "snapshot_limit", "3");
-    assert_eq!(f.value("new/c", "snapshot_limit"), "3");
-
-    // Where the pool's feature@filesystem_limits is disabled, `inherit
-    // -S` of a count limit fails (ENOTSUP); the value in force is none
-    // either way, so it is left local and the restore is not refused.
-    // (A local none is all ZFS lets a pool without the feature set.)
-    let mut f = case();
-    f.features
-        .insert("filesystem_limits".into(), "disabled".into());
-    set_clone_received(&mut f, "new/c", "snapshot_limit", "none");
-    set_clone_local(&mut f, "new/c", "snapshot_limit", "none");
-    set_clone_received(&mut f, "new/a", "filesystem_limit", "none");
-    run::restore(&mut f, &options()).expect("restored");
-    assert!(
-        !f.calls
             .iter()
-            .any(|c| c.starts_with("inherit -S snapshot_limit")
-                || c.starts_with("inherit -S filesystem_limit")),
-        "{:?}",
-        f.calls
-    );
-    assert_eq!(f.value("new/c", "snapshot_limit"), "none");
-    assert_eq!(fact(&f, "limits_returned"), ["0"]);
-    // The feature is read once, and only for a received none.
+            .any(|c| c.as_str() == format!("inherit -S {k} {ds}"))
+    };
+    let local = |f: &Fake, k: &str, ds: &str| {
+        f.ds.get(ds)
+            .map(|d| d.local.contains_key(k))
+            .expect("the dataset")
+    };
+    // The feature is read once, by the premise, and the members step
+    // takes its value (review of #230 at 898357b, S1).
     let reads = |f: &Fake| {
         f.calls
             .iter()
             .filter(|c| c.as_str() == "feature filesystem_limits new")
             .count()
     };
-    assert_eq!(reads(&f), 2, "the premise's read and the members step's");
+
+    // Review of #230 at ffcbcae, P2: a received snapshot_limit of none
+    // at t, a local 7 set over it after t (so the feature is active),
+    // and none in the manifest. The restore clears the 7 and returns
+    // the received none: the source is `received` as at t, and a later
+    // receive of a limit takes effect.
     let mut f = case();
+    set_clone_received(&mut f, "new/c", "snapshot_limit", "none");
+    set_clone_local(&mut f, "new/c", "snapshot_limit", "7");
     run::restore(&mut f, &options()).expect("restored");
+    assert!(returned(&f, "snapshot_limit", "new/c"), "{:?}", f.calls);
+    assert!(!local(&f, "snapshot_limit", "new/c"), "left local");
+    assert_eq!(f.value("new/c", "snapshot_limit"), "none");
+    assert_eq!(fact(&f, "limits_returned"), ["1"]);
     assert_eq!(reads(&f), 1, "{:?}", f.calls);
+    set_clone_received(&mut f, "new/c", "snapshot_limit", "3");
+    assert_eq!(f.value("new/c", "snapshot_limit"), "3");
+
+    // Review at 898357b, B3: a received none already in force (source
+    // `received`) has nothing to return; `inherit -S` would activate a
+    // feature that is only enabled.
+    for state in ["active", "enabled"] {
+        let mut f = case();
+        f.features.insert("filesystem_limits".into(), state.into());
+        set_clone_received(&mut f, "new/a", "filesystem_limit", "none");
+        set_clone_received(&mut f, "new/c", "snapshot_limit", "none");
+        run::restore(&mut f, &options()).expect("restored");
+        assert!(
+            !returned(&f, "filesystem_limit", "new/a") && !returned(&f, "snapshot_limit", "new/c"),
+            "{state}: {:?}",
+            f.calls
+        );
+        assert!(!local(&f, "snapshot_limit", "new/c"), "{state}");
+        assert_eq!(fact(&f, "limits_returned"), ["0"], "{state}");
+        assert_eq!(reads(&f), 1, "{state}: {:?}", f.calls);
+    }
+
+    // With the feature enabled or disabled, ZFS lets only a local none
+    // be set over it: the value in force is none either way, and it is
+    // left as it is (enabled: `inherit -S` would activate the feature;
+    // disabled: it fails with ENOTSUP), and the restore is not refused.
+    for state in ["enabled", "disabled"] {
+        let mut f = case();
+        f.features.insert("filesystem_limits".into(), state.into());
+        set_clone_received(&mut f, "new/c", "snapshot_limit", "none");
+        set_clone_local(&mut f, "new/c", "snapshot_limit", "none");
+        set_clone_received(&mut f, "new/a", "filesystem_limit", "none");
+        set_clone_local(&mut f, "new/a", "filesystem_limit", "none");
+        run::restore(&mut f, &options()).expect("restored");
+        assert!(
+            !returned(&f, "filesystem_limit", "new/a") && !returned(&f, "snapshot_limit", "new/c"),
+            "{state}: {:?}",
+            f.calls
+        );
+        assert_eq!(f.value("new/c", "snapshot_limit"), "none", "{state}");
+        assert_eq!(fact(&f, "limits_returned"), ["0"], "{state}");
+        assert_eq!(reads(&f), 1, "{state}: {:?}", f.calls);
+    }
+
+    // A local none over a received none where the feature is active is
+    // returned: nothing is activated that was not.
+    let mut f = case();
+    set_clone_received(&mut f, "new/c", "snapshot_limit", "none");
+    set_clone_local(&mut f, "new/c", "snapshot_limit", "none");
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(returned(&f, "snapshot_limit", "new/c"), "{:?}", f.calls);
+    assert!(!local(&f, "snapshot_limit", "new/c"));
+}
+
+#[test]
+fn a_parent_spelt_with_dot_components_is_mounted_before_its_child() {
+    // Review of #230 at 898357b, B2 (and the bot's r4806433652): ZFS's
+    // name check lets `.` and `..` through and mount(2) resolves them;
+    // the order is that of the resolved path, in the restore and in the
+    // browse.
+    for parent in ["/srv/././data", "/srv/x/../data"] {
+        let mut f = case();
+        set_manifest_local(&mut f, "tank/a", "mountpoint", parent);
+        set_manifest_local(&mut f, "tank/c", "mountpoint", "/srv/data/db");
+        run::restore(&mut f, &options()).expect("restored");
+        let at = |s: &str| {
+            f.calls
+                .iter()
+                .position(|c| c == s)
+                .unwrap_or_else(|| panic!("{s}: {:?}", f.calls))
+        };
+        assert!(
+            at("mount new/a") < at("mount new/c"),
+            "{parent}: {:?}",
+            f.calls
+        );
+
+        let mut f = case();
+        set_manifest_local(&mut f, "tank/a", "mountpoint", parent);
+        set_manifest_local(&mut f, "tank/c", "mountpoint", "/srv/data/db");
+        run::browse(&mut f, &options()).expect("browsed");
+        let got = browsed(&f);
+        let at = |s: &str| {
+            got.iter()
+                .position(|(x, _)| x == s)
+                .unwrap_or_else(|| panic!("{s}: {got:?}"))
+        };
+        assert!(at("new/a@t") < at("new/c@t"), "{parent}: {got:?}");
+        assert!(
+            got.contains(&("new/a@t".into(), "/alt/srv/data".into())),
+            "{got:?}"
+        );
+    }
+}
+
+#[test]
+fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
+    // Review of #230 at 898357b, B1: libzfs builds `/alt/../data` and
+    // mount(2) resolves it to `/data`, a path of the node's own (design
+    // §5.4).
+    let no_mount = |f: &Fake| {
+        !f.calls
+            .iter()
+            .any(|c| c.starts_with("mount ") || c.starts_with("mount-ro "))
+    };
+
+    // The manifest's value: refused before the log.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/c", "mountpoint", "/../data");
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("tank/c: the place \"/../data\" is not under the altroot /alt")),
+        "{e:?}"
+    );
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("add-log")),
+        "{:?}",
+        f.calls
+    );
+    assert!(no_mount(&f));
+
+    // Not where the manifest's canmount means it is never mounted.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/c", "mountpoint", "/../data");
+    set_manifest_local(&mut f, "tank/c", "canmount", "off");
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(!f.calls.iter().any(|c| c == "mount new/c"), "{:?}", f.calls);
+
+    // A received value, known only at the mount step: nothing mounted.
+    let mut f = case();
+    set_clone_received(&mut f, "new/c", "mountpoint", "/../data");
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("1 of the members' places are not under the altroot, and nothing was mounted: tank/c")),
+        "{e:?}"
+    );
+    assert!(no_mount(&f), "{:?}", f.calls);
+
+    // The browse checks every place before its first mount; this one
+    // comes after the root's and tank/a's in the order.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/c", "mountpoint", "/../srv/z/w");
+    let e = run::browse(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("is not under the altroot")),
+        "{e:?}"
+    );
+    assert!(browsed(&f).is_empty(), "{:?}", browsed(&f));
 }

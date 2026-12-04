@@ -9,7 +9,7 @@
 //! original needs another), and [`mapped`] gives a manifest name in it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::manifest::{Kind, Manifest, Member};
 
@@ -744,26 +744,55 @@ pub fn mounted_by(canmount: &str) -> bool {
 /// Whether two mount points name the same place. ZFS keeps a mount
 /// point as it was set and gives an inheriting child the parent's
 /// value, a `/` and its name, so `/srv/a/` gives the child `/srv/a//b`
-/// (review of #230 at a808d58, F4): paths are compared with repeated
-/// slashes and a trailing one dropped. A value that is not a path
-/// (`none`, `legacy`, `-`) is compared as it is.
+/// (review of #230 at a808d58, F4), and its name check lets `.` and
+/// `..` through, which `mount(2)` resolves (review of #230 at 898357b,
+/// B2): paths are compared as [`tidy_place`] gives them. A value that
+/// is not a path (`none`, `legacy`, `-`) is compared as it is.
 pub fn same_place(a: &str, b: &str) -> bool {
     tidy_place(a) == tidy_place(b)
 }
 
-/// A mount point with repeated slashes and a trailing one dropped; a
-/// value that is not a path as it is ([`same_place`]).
+/// The components of an absolute mount point, resolved as a path is
+/// without looking at the file system: repeated slashes, a trailing one
+/// and `.` dropped, and a `..` taking the component before it away. The
+/// flag is whether a `..` climbed above the root, where it stays. The
+/// one reading of a mount point for the comparison ([`same_place`]),
+/// the order ([`place_order`]) and the altroot check ([`under`]).
+///
+/// A conservative reading of mine: lexical, not through symbolic
+/// links, since the places are directories the restore makes under the
+/// altroot and a `..` is not expected in one at all.
+fn resolve(p: &str) -> (Vec<&str>, bool) {
+    let mut out: Vec<&str> = Vec::new();
+    let mut climbed = false;
+    for part in p.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.pop().is_none() {
+                    climbed = true;
+                }
+            }
+            _ => out.push(part),
+        }
+    }
+    (out, climbed)
+}
+
+/// A mount point as `resolve` reads it, as a path (`/` for the root);
+/// a value that is not a path as it is ([`same_place`]).
 pub fn tidy_place(p: &str) -> String {
     if !p.starts_with('/') {
         return p.to_string();
     }
+    let (parts, _) = resolve(p);
+    if parts.is_empty() {
+        return "/".to_string();
+    }
     let mut out = String::new();
-    for part in p.split('/').filter(|x| !x.is_empty()) {
+    for part in parts {
         out.push('/');
         out.push_str(part);
-    }
-    if out.is_empty() {
-        out.push('/');
     }
     out
 }
@@ -773,7 +802,8 @@ pub fn tidy_place(p: &str) -> String {
 /// ([`tidy_place`]), then by the tidied path, so that a parent's place
 /// comes before every place beneath it however its value was spelt
 /// (`/x////y` before `/x/y/z`, `/x//.c` before `/x/.c/d`; the review of
-/// #230 at 87eacee, D1).
+/// #230 at 87eacee, D1; `/srv/././data` and `/srv/x/../data` before
+/// `/srv/data/db`, the review at 898357b, B2).
 pub fn place_order(a: &str, b: &str) -> std::cmp::Ordering {
     let key = |p: &str| {
         let t = tidy_place(p);
@@ -955,36 +985,23 @@ pub fn places(
 
 /// `place`, an absolute mount point as stored, under the altroot
 /// `alt`: refused where it is not absolute or where a `..` would take
-/// it out of the altroot.
+/// it out of the altroot (`resolve`).
 pub fn under(alt: &Path, place: &str) -> Result<PathBuf, String> {
     if !place.starts_with('/') {
         return Err(format!(
             "the place {place:?} is not an absolute mount point"
         ));
     }
+    let (parts, climbed) = resolve(place);
+    if climbed {
+        return Err(format!(
+            "the place {place:?} is not under the altroot {}",
+            alt.display()
+        ));
+    }
     let mut out = alt.to_path_buf();
-    let mut floor = 0usize;
-    for c in Path::new(place).components() {
-        match c {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => {
-                out.push(part);
-                floor += 1;
-            }
-            Component::ParentDir => {
-                if floor == 0 {
-                    return Err(format!(
-                        "the place {place:?} is not under the altroot {}",
-                        alt.display()
-                    ));
-                }
-                out.pop();
-                floor -= 1;
-            }
-            Component::Prefix(_) => {
-                return Err(format!("the place {place:?} is not a mount point"));
-            }
-        }
+    for part in parts {
+        out.push(part);
     }
     Ok(out)
 }

@@ -1160,3 +1160,32 @@ fn mount_points_are_ordered_by_their_tidied_path() {
     assert_eq!(tidy_place("/x////y/"), "/x/y");
     assert_eq!(tidy_place("none"), "none");
 }
+
+#[test]
+fn a_mount_point_is_resolved_lexically_for_comparison_order_and_the_altroot() {
+    // Review of #230 at 898357b, B2 and B1: one reading for all three.
+    use std::cmp::Ordering;
+    assert_eq!(tidy_place("/srv/././data"), "/srv/data");
+    assert_eq!(tidy_place("/srv/x/../data/"), "/srv/data");
+    assert_eq!(tidy_place("/.."), "/");
+    assert_eq!(tidy_place("/a/.."), "/");
+    assert!(same_place("/srv/x/../data", "/srv//data"));
+    assert!(!same_place("/srv/x/../data", "/srv/x/data"));
+    assert_eq!(place_order("/srv/././data", "/srv/data/db"), Ordering::Less);
+    assert_eq!(
+        place_order("/srv/x/../data", "/srv/data/db"),
+        Ordering::Less
+    );
+    let alt = std::path::Path::new("/alt");
+    assert_eq!(
+        under(alt, "/a/../b/./c").expect("under"),
+        std::path::PathBuf::from("/alt/b/c")
+    );
+    assert_eq!(
+        under(alt, "/a/..").expect("under"),
+        std::path::PathBuf::from("/alt")
+    );
+    assert!(under(alt, "/../data").is_err());
+    assert!(under(alt, "/a/../../data").is_err());
+    assert!(under(alt, "data").is_err());
+}
