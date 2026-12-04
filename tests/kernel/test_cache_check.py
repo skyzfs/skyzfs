@@ -465,7 +465,7 @@ class Main(unittest.TestCase):
 class NoDescent(unittest.TestCase):
     def nf(self, **kw):
         f = {'seed_head': H[0], 'base_ref': H[0], 'vol1': H[0], 'seed_sums': dict(SEED_SUMS),
-             'read_sums': dict(SEED_SUMS), 'moved': H[7], 'row_commit': H[7],
+             'read_sums': dict(SEED_SUMS), 'moved': H[7], 'row_commit': H[7], 'c_row_token': '0a' * 16,
              'state': {'upload_state': 'no_descent', 'upload_eviction': 'stopped', 'upload_checked': 'no_descent'},
              'after_head': H[7]}
         f.update(kw)
@@ -489,6 +489,13 @@ class NoDescent(unittest.TestCase):
         for rc in (None, H[6]):
             got = self.nf(row_commit=rc)
             self.assertEqual((got['nodesc_moved'], got['nodesc_no_commit']), ('ERROR', 'ok'))
+
+    def test_c_row_must_be_of_version_3(self):
+        """A cache volume's own row names a token (version 3, #212):
+        none is a verdict, no line at all the rig's error."""
+        self.assertEqual(self.nf(c_row_token='none')['nodesc_row_v3'], 'FAILED')
+        self.assertEqual(self.nf(c_row_token='missing')['nodesc_row_v3'], 'ERROR')
+        self.assertEqual(self.nf(c_row_token='0a' * 15)['nodesc_row_v3'], 'ERROR')
 
 
 class Control(unittest.TestCase):

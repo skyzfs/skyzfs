@@ -87,7 +87,10 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   nodesc_state (the status says upload_state no_descent and
   upload_eviction stopped), nodesc_no_commit (head 20 s later is still
   node B's commit: C committed nothing onto a head that does not
-  descend from its base).
+  descend from its base), nodesc_row_v3 (the row node B read before its
+  commit, C's own, is of version 3 and names a token, as a cache
+  volume's head swap writes it since #212: FAILED for `row_token none`,
+  ERROR where node B printed no row_token line).
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
@@ -511,6 +514,15 @@ def judge_nodesc(f):
                     f'{short(f.get("row_commit"))}: the course does not tell exact descent from the walk'))
     else:
         out.append(('nodesc_moved', 'ok', f'node B\'s commit {short(m)}, and its row names it'))
+    tok = f.get('c_row_token', 'missing')
+    if re.fullmatch(r'[0-9a-f]{32}', tok):
+        out.append(('nodesc_row_v3', 'ok', f'C\'s row before node B\'s commit is of version 3, token {tok[:12]}'))
+    elif tok == 'none':
+        out.append(('nodesc_row_v3', 'FAILED', 'C\'s row before node B\'s commit names no token: not of version 3, '
+                    'as a cache volume\'s head swap writes it'))
+    else:
+        out.append(('nodesc_row_v3', 'ERROR', f'node B\'s row says no token line ({tok!r}): a node B from before '
+                    'row version 3?'))
     st = f['state']
     bad = []
     if st.get('upload_state') != 'no_descent':
@@ -601,6 +613,11 @@ def kill_facts(rdir, cdir, name, dev_bytes):
 def nodesc_facts(rdir, cdir):
     f = start_facts(rdir, cdir)
     moved = row_commit = None
+    token = 'missing'
+    for ln in text(cdir, 'nodesc-row.txt').splitlines():
+        p = ln.split('\t')
+        if p[0] == 'row_token' and len(p) == 2:
+            token = p[1]
     for ln in text(cdir, 'moved.txt').splitlines():
         p = ln.split('\t')
         if p[0] == 'head' and len(p) == 2 and HEX64.fullmatch(p[1]):
@@ -609,7 +626,7 @@ def nodesc_facts(rdir, cdir):
         p = ln.split('\t')
         if p[0] == 'row_commit' and len(p) == 2 and HEX64.fullmatch(p[1]):
             row_commit = p[1]
-    f.update(moved=moved, row_commit=row_commit, state=read_status(text(cdir, 'nodesc-status.txt')),
+    f.update(moved=moved, row_commit=row_commit, c_row_token=token, state=read_status(text(cdir, 'nodesc-status.txt')),
              after_head=read_head(text(cdir, 'row-after.txt')))
     return f
 
