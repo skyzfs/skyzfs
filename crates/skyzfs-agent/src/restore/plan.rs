@@ -22,11 +22,15 @@ pub const ASIDE: &str = "skz-restore-";
 pub const NOT_INHERITED: [&str; 2] = ["filesystem_limit", "snapshot_limit"];
 
 /// The space properties, which `zfs inherit` refuses too and which can
-/// refuse a rollback: the properties step sets each one held locally to
-/// `none` ([`property_plan`]), and the rollback step sets the
-/// manifest's values after every member's rollback and the pool's frees
-/// ([`space_plan`]), in this order, the quotas before the reservations
-/// (design §5.4).
+/// refuse a rollback: the members step sets each one a member holds
+/// with a limit to `none`, before any member is renamed (a quota can
+/// refuse the rename that takes a member back beneath it) or resized (a
+/// thick volume's refreservation grows with its `volsize`; review of
+/// #230 at 1fa2b28), and the rollback step sets the manifest's values
+/// after every member's rollback and the pool's frees ([`space_plan`]),
+/// in this order, the quotas before the reservations (design §5.4).
+/// [`property_plan`] still sets to `none` any limit left at the
+/// properties step.
 pub const SPACE: [&str; 4] = ["quota", "refquota", "reservation", "refreservation"];
 
 /// Whether a space property's value, as `zfs get -p` or the manifest
@@ -308,6 +312,43 @@ fn depth(name: &str) -> usize {
     name.matches('/').count()
 }
 
+/// `name` after the renames `plan`, made in their order (a rename takes
+/// what is beneath the renamed dataset with it).
+fn renamed_one(name: &str, plan: &[(String, String)]) -> String {
+    let mut now = name.to_string();
+    for (from, to) in plan {
+        if now == *from {
+            now = to.clone();
+        } else if is_beneath(&now, from) {
+            now = format!("{to}{}", &now[from.len()..]);
+        }
+    }
+    now
+}
+
+/// The datasets as the renames `plan` leave them, their origins
+/// renamed with them: what the aside step leaves, for the destroys
+/// step's planner, asked before the log is added (review of #230 at
+/// 1fa2b28).
+pub fn renamed(datasets: &[Dataset], plan: &[(String, String)]) -> Vec<Dataset> {
+    datasets
+        .iter()
+        .map(|d| Dataset {
+            name: renamed_one(&d.name, plan),
+            guid: d.guid,
+            origin: d.origin.as_deref().map(|o| match o.split_once('@') {
+                Some((ds, snap)) => format!("{}@{snap}", renamed_one(ds, plan)),
+                None => renamed_one(o, plan),
+            }),
+        })
+        .collect()
+}
+
+/// The names `names` after the renames `plan` ([`renamed`]).
+pub fn renamed_names(names: &BTreeSet<String>, plan: &[(String, String)]) -> BTreeSet<String> {
+    names.iter().map(|n| renamed_one(n, plan)).collect()
+}
+
 /// The dataset of a clone's origin snapshot.
 fn origin_dataset(d: &Dataset) -> Option<&str> {
     let origin = d.origin.as_deref()?;
@@ -427,10 +468,11 @@ pub fn rename_plan(
 /// hold locally with that value (`have`, its bytes) are set; the local
 /// ones it lacks are inherited, but those of [`NOT_INHERITED`] are set
 /// to `none`. [`CANMOUNT`] is the mount step's, on either side, and the
-/// [`COUNTERS`] are left alone. The [`SPACE`] properties are not set to
-/// the manifest's values here but to `none` wherever the clone holds a
-/// limit, whatever the manifest says: the rollback comes after this
-/// step and a limit can refuse it ([`space_plan`] sets them after). The
+/// [`COUNTERS`] are left alone. The [`SPACE`] properties are never set
+/// to the manifest's values here: the members step has already set each
+/// limit to `none`, and any limit still held (`have`) is set to `none`
+/// again, whatever the manifest says, since the rollback comes after
+/// this step and a limit can refuse it ([`space_plan`] sets them after). The
 /// agent's own `skyzfs:assist`, which the manifest never carries, is
 /// inherited away on the restored pool: it is the publish state of the
 /// original pool, not of this one.

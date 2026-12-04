@@ -16,8 +16,14 @@
 //! other value is taken to leave room), and a space
 //! property other than `none` cannot be set while the pool has frees
 //! pending from a destroy or a rollback, until `zpool wait -t free`.
+//! A rename beneath a dataset with a quota of [`TIGHT`] that is not
+//! already above the renamed one is refused (ZFS checks the new
+//! parent's quota on a rename across parents), and so is a `volsize`
+//! set on a volume that holds a refreservation while frees are pending
+//! (libzfs grows a thick volume's refreservation with its size).
 //! `zfs inherit` refuses the four space properties, `canmount` and the
-//! two limits.
+//! two limits. A rename renames the origin of each clone of the
+//! renamed datasets' snapshots, as ZFS names it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -342,7 +348,15 @@ impl Ops for Fake {
         if self.readonly {
             return Err(Error::Failed("pool is read-only".into()));
         }
-        if self.frees && SPACE.contains(&prop) && !no_space_limit(value.as_bytes()) {
+        let thick = self
+            .ds
+            .get(dataset)
+            .and_then(|d| d.local.get("refreservation"))
+            .is_some_and(|v| !no_space_limit(v.as_bytes()));
+        if self.frees
+            && ((SPACE.contains(&prop) && !no_space_limit(value.as_bytes()))
+                || (prop == "volsize" && thick))
+        {
             return Err(Error::Failed(format!(
                 "cannot set property for '{dataset}': out of space"
             )));
@@ -383,6 +397,24 @@ impl Ops for Fake {
         if parent.as_ref().is_some_and(|p| !self.ds.contains_key(p)) || is_below(to, from) {
             return Err(Error::Failed(format!("cannot rename to '{to}': no parent")));
         }
+        let mut up = to;
+        while let Some((p, _)) = up.rsplit_once('/') {
+            if is_below(from, p) {
+                break;
+            }
+            if self
+                .ds
+                .get(p)
+                .and_then(|d| d.local.get("quota"))
+                .map(String::as_str)
+                == Some(TIGHT)
+            {
+                return Err(Error::Failed(format!(
+                    "cannot rename '{from}': out of space (quota of {p})"
+                )));
+            }
+            up = p;
+        }
         for n in self.below(from) {
             let d = self.ds.remove(&n).ok_or_else(|| Error::Failed(n.clone()))?;
             let new = format!("{to}{}", &n[from.len()..]);
@@ -392,6 +424,16 @@ impl Ops for Fake {
                 }
             }
             self.ds.insert(new, d);
+        }
+        // A clone's origin is named by its snapshot's dataset, which
+        // the rename renamed.
+        for d in self.ds.values_mut() {
+            let Some((ods, snap)) = d.origin.as_deref().and_then(|o| o.split_once('@')) else {
+                continue;
+            };
+            if ods == from || is_below(ods, from) {
+                d.origin = Some(format!("{to}{}@{snap}", &ods[from.len()..]));
+            }
         }
         Ok(())
     }

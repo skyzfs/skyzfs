@@ -419,6 +419,13 @@ impl<'a, O: Ops> Run<'a, O> {
             .collect();
         let keep: BTreeSet<String> = got.found.iter().map(|f| f.dataset.clone()).collect();
         plan::kept_clones(&datasets, &keep).map_err(refused)?;
+        // The destroys step's own refusal (trees whose clones depend on
+        // each other), asked of the layout the aside step will leave
+        // (review of #230 at 1fa2b28).
+        let aside = self.aside_plan(m, &got.found, &datasets)?;
+        let after = plan::renamed(&datasets, &aside);
+        let kept: BTreeSet<String> = plan::renamed_names(&keep, &aside);
+        plan::destroy_plan(&after, &kept).map_err(refused)?;
         let blocked = plan::blocking_holds(&others, &snaps, &got.found);
         if !blocked.is_empty() {
             return Err(refused(format!(
@@ -477,23 +484,49 @@ impl<'a, O: Ops> Run<'a, O> {
             self.ops.set(ds, plan::CANMOUNT, "off", false)?;
         }
         self.fact("canmount_off", [off.len().to_string()]);
+        // Every space limit a member holds, `none` before any member
+        // moves or changes size (design §5.4, and the review of #230 at
+        // 1fa2b28): a quota above a member's place of t refuses the
+        // rename that takes the member back, and a thick volume's
+        // refreservation grows with a `volsize` set before the frees.
+        // The rollback step sets the manifest's values.
+        let unmounted = !self.o.controls.unguarded;
+        let mut cleared = 0usize;
+        for f in &found {
+            let have = self.ops.local(&f.dataset)?;
+            for k in plan::SPACE {
+                if have.get(k).is_some_and(|v| !plan::no_space_limit(v)) {
+                    self.ops.set(&f.dataset, k, "none", unmounted)?;
+                    self.look(&format!("set:{k}:{}", f.dataset))?;
+                    cleared += 1;
+                }
+            }
+        }
+        self.fact("space_none", [cleared.to_string()]);
         Ok(found)
+    }
+
+    /// The aside step's renames for the members `found` among
+    /// `datasets`.
+    fn aside_plan(
+        &self,
+        m: &Manifest,
+        found: &[Found],
+        datasets: &[Dataset],
+    ) -> Result<Vec<(String, String)>, Error> {
+        let mut avoid: BTreeSet<String> = datasets.iter().map(|d| d.name.clone()).collect();
+        for f in found {
+            avoid.insert(plan::mapped(&f.name, &m.pool, &self.o.pool).map_err(Error::Refused)?);
+        }
+        let current: Vec<&str> = found.iter().map(|f| f.dataset.as_str()).collect();
+        Ok(plan::aside_plan(&current, &self.o.pool, &avoid))
     }
 
     /// Every member but the root moved aside; returns each member's
     /// manifest name and dataset now.
     fn aside(&mut self, m: &Manifest, found: &[Found]) -> Result<Vec<(String, String)>, Error> {
-        let mut avoid: BTreeSet<String> = self
-            .ops
-            .datasets(&self.o.pool)?
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
-        for f in found {
-            avoid.insert(plan::mapped(&f.name, &m.pool, &self.o.pool).map_err(Error::Refused)?);
-        }
-        let current: Vec<&str> = found.iter().map(|f| f.dataset.as_str()).collect();
-        let plan = plan::aside_plan(&current, &self.o.pool, &avoid);
+        let datasets = self.ops.datasets(&self.o.pool)?;
+        let plan = self.aside_plan(m, found, &datasets)?;
         for (from, to) in &plan {
             self.ops.rename(from, to)?;
         }
@@ -591,7 +624,7 @@ impl<'a, O: Ops> Run<'a, O> {
 
     /// Every member rolled back to `@t`; then, once the pool has freed
     /// what the destroys and rollbacks released, the manifest's space
-    /// properties, which the properties step left at `none` (design
+    /// properties, which the members step set to `none` (design
     /// §5.4). Nothing is mounted until the mount step.
     fn rollback(
         &mut self,

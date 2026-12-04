@@ -1328,7 +1328,8 @@ mod tests {
     /// for word: the import searches only the work directory's `dev`,
     /// writes no cache file, mounts nothing, has an altroot and no `-f`
     /// (a pool in use elsewhere is refused, not taken); the log is added
-    /// with no `-f`; a set in the properties step is `-u`, and so is a
+    /// with no `-f`; a set in the members, properties or rollback step
+    /// is `-u`, and so is a
     /// rename (design §5.4: nothing is mounted before the mount step);
     /// destroys and the rollback are `-r` (the snapshots after *t* go).
     /// And a leaf of an imported pool is read by its device number, or

@@ -763,3 +763,98 @@ fn a_limit_the_manifest_lacks_is_set_to_none_and_not_inherited() {
         .iter()
         .any(|c| c.starts_with("inherit ") && c.contains("_limit")));
 }
+
+#[test]
+fn a_parents_quota_is_none_before_a_member_moves_back_beneath_it() {
+    // Review of #230 at 1fa2b28: tank/a/b was moved out of tank/a after
+    // t, and tank/a was given a quota too small to take it back. ZFS
+    // checks the new parent's quota on a rename across parents (the
+    // model refuses a rename beneath a quota of TIGHT), so the limits
+    // are `none` before any member is moved.
+    let mut f = case();
+    let b = f.ds.remove("new/a/b").expect("new/a/b");
+    f.ds.insert("new/b2".into(), b);
+    set_clone_local(&mut f, "new/a", "quota", TIGHT);
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(steps(&f), RESTORE_STEPS);
+    let c = &f.calls;
+    let none = c
+        .iter()
+        .position(|x| x == "set -u quota none new/a")
+        .unwrap_or_else(|| panic!("{c:?}"));
+    let first_rename = c
+        .iter()
+        .position(|x| x.starts_with("rename "))
+        .expect("a rename");
+    assert!(none < first_rename, "{c:?}");
+    assert!(f.ds.contains_key("new/a/b"), "{:?}", names(&f));
+    // new/a's, and the case's quota on new/q.
+    assert_eq!(fact(&f, "space_none"), ["2"]);
+    assert!(f.pauses.contains(&"set:quota:new/a".to_string()));
+}
+
+#[test]
+fn a_thick_volume_grown_back_holds_no_reservation_while_frees_are_pending() {
+    // Review of #230 at 1fa2b28: tank/v was shrunk after t. On a thick
+    // volume, libzfs grows the refreservation with the volsize (the
+    // model refuses a volsize set on a volume that holds a
+    // refreservation while frees are pending), so the refreservation is
+    // `none` before the volsize is set, and t's after the frees.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/v", "volsize", "2G");
+    set_manifest_local(&mut f, "tank/v", "refreservation", "2G");
+    set_clone_local(&mut f, "new/v", "volsize", "1G");
+    set_clone_local(&mut f, "new/v", "refreservation", "1G");
+    run::restore(&mut f, &options()).expect("restored");
+    let c = &f.calls;
+    let at = |line: &str| {
+        c.iter()
+            .position(|x| x == line)
+            .unwrap_or_else(|| panic!("{line}: {c:?}"))
+    };
+    assert!(
+        at("set -u refreservation none new/v") < at("set -u volsize 2G new/v"),
+        "{c:?}"
+    );
+    assert!(at("wait-free new") < at("set -u refreservation 2G new/v"));
+    assert_eq!(
+        f.ds["new/v"].local.get("volsize").map(String::as_str),
+        Some("2G")
+    );
+}
+
+#[test]
+fn trees_whose_clones_depend_on_each_other_refuse_the_restore_before_the_log() {
+    // Review of #230 at 1fa2b28: two trees made after t, each holding a
+    // clone of the other's snapshot. Neither is kept, so no member is a
+    // clone of what is destroyed, but neither can be destroyed first:
+    // refused with the premises, before the log device is labelled.
+    let mut f = case();
+    if let Some(d) = f.ds.get_mut("new/kid") {
+        d.origin = Some("new/made/kid@s".into());
+    }
+    if let Some(d) = f.ds.get_mut("new/made/kid") {
+        d.origin = Some("new/kid@x".into());
+    }
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("depend on each other")),
+        "{e:?}"
+    );
+    assert_eq!(steps(&f), ["resolve", "clone", "rewrite", "import"]);
+    assert!(!f.calls.iter().any(|c| c.starts_with("add-log")));
+    assert!(!f.calls.iter().any(|c| c.starts_with("release")));
+    // Asked of the layout after the aside: new/kid is a clone of the
+    // member tank/e's @t, which lies inside new/made only until the
+    // aside step moves it out, so new/made goes first and nothing
+    // depends both ways.
+    let mut f = case();
+    if let Some(d) = f.ds.get_mut("new/kid") {
+        d.origin = Some("new/made/e@t".into());
+    }
+    if let Some(d) = f.ds.get_mut("new/made/kid") {
+        d.origin = Some("new/kid@x".into());
+    }
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(steps(&f), RESTORE_STEPS);
+}
