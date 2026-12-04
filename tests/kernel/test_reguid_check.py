@@ -1107,6 +1107,30 @@ class TestJudge(unittest.TestCase):
             self.assertIn('ereport.fs.zfs.io', lines['orig_vdev_events_import'][1], said)
             self.assertIn(said, lines['orig_vdev_events_import'][1])
 
+    def test_a_record_cut_before_its_eid_is_not_new(self):
+        # Codex on 4bdcf24: where "after" lacks "before"'s last record, the
+        # eid alone shows a record new. The baseline's I/O report 1, cut by
+        # a timeout before its eid line, is not a new one; a whole new I/O
+        # report beside it still is.
+        io = 'ereport.fs.zfs.io'
+        cut = event(1, io).split('        eid')[0]
+        for how, extra, want in (('the cut record alone', '', 'ERROR'),
+                                 ('beside a whole new one', event(3, io), 'FAILED')):
+            f = Facts()
+            try:
+                f.write('events-0.txt', 'TIME CLASS\n' + event(1, io) + event(2, 'sysevent.fs.zfs.config_sync'))
+                f.write('events-1.txt', 'TIME CLASS\n' + extra + cut)
+                f.write('events-1.txt.rc', '124\n')
+                _, lines, _ = f.judge()
+            finally:
+                f.close()
+            self.assertEqual(lines['orig_vdev_events_tool'][0], want, how)
+            if want == 'FAILED':
+                self.assertIn('ereport.fs.zfs.io (1 new', lines['orig_vdev_events_tool'][1], how)
+        new, why = rc.window('TIME CLASS\n' + event(1, io) + event(2, io), 'TIME CLASS\n' + cut)
+        self.assertEqual(new, [])
+        self.assertTrue(why)
+
     def test_a_cut_before_capture_is_the_rigs_whatever_after_holds(self):
         # D8: with "before" cut, which events are new is not known.
         for rcode in ('141\n', '124\n'):

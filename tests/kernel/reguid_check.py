@@ -523,7 +523,8 @@ def window(before, after, known=()):
     Where `after` lacks `before`'s last record, its records that
     `before` lacks are returned, and why says so: `before` held the
     whole queue when it was read, so each of them was queued after
-    that."""
+    that. A record without an eid is not among them: nothing else shows
+    it new."""
     b, a = events(before), events(after)
     b_eids = [e.get('eid') for e in b]
     a_eids = [e.get('eid') for e in a]
@@ -537,7 +538,10 @@ def window(before, after, known=()):
                    'again: %s' % ', '.join('%#x' % x for x in back[:3]))
     last = b_eids[-1] if b_eids else None
     if last is None or last not in a_eids:
-        new = [e for e in a if e.get('eid') not in b_eids and e.get('eid') not in left]
+        # Here the eid alone shows a record new: one without it (a capture
+        # cut inside a record) is not counted (Codex on 4bdcf24).
+        new = [e for e in a if e.get('eid') is not None and e.get('eid') not in b_eids
+               and e.get('eid') not in left]
         why.append('lacks the earlier capture\'s last eid %s' % ('(none)' if last is None else '%#x' % last))
     else:
         i = a_eids.index(last)
