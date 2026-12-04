@@ -277,7 +277,7 @@ pub fn execute<H: Host>(
             let _ = writeln!(
                 err,
                 "skyzfs-agent: {e}\nskyzfs-agent: {}",
-                cleanup(work, Some(&o.pool))
+                cleanup(work, Some(&o.pool), o.log.as_deref())
             );
             code
         }

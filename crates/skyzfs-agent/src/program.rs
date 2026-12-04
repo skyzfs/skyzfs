@@ -677,7 +677,8 @@ where:
        missing or empty (it then holds the clone's volume, served);
        LOG a local device or a preallocated file for the pool's log;
        PATH skyzfs-reguid-launch and the GUID tool skyzfs-reguid; UID:GID
-       the ids the tool runs under, its own (65533:65533 by default)
+       the ids the tool runs under, its own (65533:65533 by default);
+       two restores at once on one node need different ids
 test hooks (a build with the feature test-hooks):
   --kill-at EFFECT:before|after[:N]  --trace-points FILE
   --assist-after-s S  --age-max-s S

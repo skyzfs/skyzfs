@@ -31,8 +31,8 @@
 //!    runtime already puts `/dev/null` over a closed one at start, so
 //!    that check is a second guard);
 //! 1. checks that the ids are the tool's own on this host: not named
-//!    nobody's, and the user id held by no process that has not ended
-//!    (`/proc/*/status`; a process of the same user id could signal the
+//!    nobody's, and the user id held by no thread that has not ended
+//!    (`/proc/*/task/*/status`; a process of the same user id could signal the
 //!    tool, or trace it and reach its root through `/proc`). One that
 //!    starts under it later is not seen: the check is against mistakes,
 //!    a second restore run at once with the same ids among them;
@@ -471,9 +471,10 @@ mod launch {
             .is_some_and(|s| matches!(s.trim_start().chars().next(), Some('Z' | 'X')))
     }
 
-    /// The first of `processes` (pid, status text) that holds `uid` as
-    /// any of its user ids and has not ended. A process that ended while
-    /// it was read has no text and is left out by the caller.
+    /// The first of `processes` (pid, status text of one of its
+    /// threads) that holds `uid` as any of its user ids and has not
+    /// ended. A thread that ended while it was read has no text and is
+    /// left out by the caller ([`statuses`]).
     pub(crate) fn in_use(
         uid: u32,
         processes: impl IntoIterator<Item = (u32, String)>,
@@ -488,6 +489,47 @@ mod launch {
             }
         }
         Ok(None)
+    }
+
+    /// The status text of every thread of every process under
+    /// `proc_root` (`/proc`), each with its process's id: a process
+    /// whose main thread has ended while others run reads as a zombie
+    /// at `PID/status`, and a thread can hold user ids of its own (a raw
+    /// `setuid`), so each `PID/task/TID/status` is read (review of #230
+    /// at 238b932, R4). A process or thread that ended while it was read
+    /// is left out.
+    pub(crate) fn statuses(proc_root: &std::path::Path) -> io::Result<Vec<(u32, String)>> {
+        let gone =
+            |e: &io::Error| e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3);
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(proc_root)? {
+            let entry = entry?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let tasks = match std::fs::read_dir(entry.path().join("task")) {
+                Ok(t) => t,
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            for task in tasks {
+                let task = match task {
+                    Ok(t) => t,
+                    Err(e) if gone(&e) => continue,
+                    Err(e) => return Err(e),
+                };
+                match std::fs::read_to_string(task.path().join("status")) {
+                    Ok(text) => out.push((pid, text)),
+                    Err(e) if gone(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// A file read as text; a missing one is empty.
@@ -510,23 +552,7 @@ mod launch {
         let passwd = text_or_empty("/etc/passwd").map_err(io_at(step))?;
         let group = text_or_empty("/etc/group").map_err(io_at(step))?;
         named(uid, gid, &passwd, &group).map_err(|e| (step, io::Error::other(e)))?;
-        let mut processes = Vec::new();
-        for entry in std::fs::read_dir("/proc").map_err(io_at(step))? {
-            let entry = entry.map_err(io_at(step))?;
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            match std::fs::read_to_string(entry.path().join("status")) {
-                Ok(text) => processes.push((pid, text)),
-                // Ended while the directory was read.
-                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => {}
-                Err(e) => return Err((step, e)),
-            }
-        }
+        let processes = statuses(std::path::Path::new("/proc")).map_err(io_at(step))?;
         match in_use(uid, processes).map_err(|e| (step, io::Error::other(e)))? {
             None => Ok(()),
             Some(pid) => Err((
@@ -951,7 +977,7 @@ mod launch_tests {
     use rustix::io::Errno;
 
     use super::launch::{
-        drop_bounding, ended, in_use, named, remaining, standard_ok, uids, Standard,
+        drop_bounding, ended, in_use, named, remaining, standard_ok, statuses, uids, Standard,
     };
     use super::Ended;
 
@@ -1083,6 +1109,38 @@ mod launch_tests {
         assert_eq!(in_use(7, vec![(5, running)]), Ok(Some(5)));
         assert_eq!(in_use(7, Vec::new()), Ok(None));
         assert!(in_use(7, vec![(9, "Name:\tx\n".to_string())]).is_err());
+    }
+
+    /// Every thread's status is read, under its process's id: a process
+    /// whose main thread ended while a worker runs, and a thread that
+    /// took a user id of its own, both hold the id (R4).
+    #[test]
+    fn the_in_use_check_reads_every_thread() {
+        let d = tempfile::tempdir().expect("dir");
+        let st = |state: &str, uid: &str| {
+            format!("Name:\tx\nState:\t{state}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        };
+        let put = |pid: &str, tid: &str, text: String| {
+            let t = d.path().join(pid).join("task").join(tid);
+            std::fs::create_dir_all(&t).expect("dir");
+            std::fs::write(t.join("status"), text).expect("write");
+        };
+        // 41: the main thread a zombie, a worker live under 7.
+        put("41", "41", st("Z (zombie)", "7"));
+        put("41", "44", st("S (sleeping)", "7"));
+        // 50: the main thread under 0, one thread under 8.
+        put("50", "50", st("S (sleeping)", "0"));
+        put("50", "51", st("R (running)", "8"));
+        // A process gone before its tasks were read, and a name that is
+        // not a process.
+        std::fs::create_dir_all(d.path().join("60")).expect("dir");
+        std::fs::create_dir_all(d.path().join("self/task/1")).expect("dir");
+        let mut all = statuses(d.path()).expect("read");
+        all.sort();
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert_eq!(in_use(7, all.clone()), Ok(Some(41)));
+        assert_eq!(in_use(8, all.clone()), Ok(Some(50)));
+        assert_eq!(in_use(9, all), Ok(None));
     }
 
     #[test]

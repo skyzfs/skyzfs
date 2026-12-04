@@ -17,27 +17,142 @@ use crate::manifest::{Kind, Manifest, Member};
 /// destroys what is not one: `POOL/skz-restore-N`.
 pub const ASIDE: &str = "skz-restore-";
 
-/// Local properties that `zfs inherit` refuses and that are not
-/// [`SPACE`]: one the manifest lacks is set to `none` (design §5.4).
-pub const NOT_INHERITED: [&str; 2] = ["filesystem_limit", "snapshot_limit"];
+/// The count limits, which plain `zfs inherit` refuses (`zfs inherit
+/// -S` takes them, as it takes [`SPACE`]: libzfs and the kernel refuse
+/// only `volsize` and `version` with `-S`, OpenZFS
+/// `zfs_ioc_inherit_prop`). A count limit on a parent can refuse a
+/// rename back beneath it, so they go with the space limits
+/// ([`LIMITS`]; design §5.4).
+pub const COUNT_LIMITS: [&str; 2] = ["filesystem_limit", "snapshot_limit"];
 
-/// The space properties, which `zfs inherit` refuses too and which can
-/// refuse a rollback: the members step sets each one a member holds
-/// with a limit to `none`, before any member is renamed (a quota can
-/// refuse the rename that takes a member back beneath it) or resized (a
-/// thick volume's refreservation grows with its `volsize`; review of
-/// #230 at 1fa2b28), and the rollback step sets the manifest's values
-/// after every member's rollback and the pool's frees ([`space_plan`]),
-/// in this order, the quotas before the reservations (design §5.4).
-/// [`property_plan`] still sets to `none` any limit left at the
-/// properties step.
+/// The space properties, which plain `zfs inherit` refuses too and
+/// which can refuse a rollback, a rename back beneath them, or a thick
+/// volume's `volsize` (its refreservation grows with it; review of #230
+/// at 1fa2b28).
 pub const SPACE: [&str; 4] = ["quota", "refquota", "reservation", "refreservation"];
+
+/// The limits, in the order the rollback step puts them back: the
+/// quotas of every member before the reservations of any (a
+/// reservation above a quota is refused), then the count limits (design
+/// §5.4). The members step reads each with its source and its received
+/// value ([`Limit`]) and sets every one that limits to `none` before
+/// any member is renamed or resized; [`property_plan`] neither sets nor
+/// inherits them; the rollback step, after every member's rollback and
+/// the pool's frees, sets the manifest's values and returns a received
+/// value the manifest has no local value for ([`limit_plan`]).
+pub const LIMITS: [&str; 6] = [
+    "quota",
+    "refquota",
+    "reservation",
+    "refreservation",
+    "filesystem_limit",
+    "snapshot_limit",
+];
 
 /// Whether a space property's value, as `zfs get -p` or the manifest
 /// gives it, is no limit: `none`, or 0, which is how ZFS reads a space
 /// property set to `none` back.
 pub fn no_space_limit(value: &[u8]) -> bool {
     value == b"none" || value == b"0"
+}
+
+/// Whether a limit's value (`zfs get -p`) limits nothing: for a space
+/// property `none` or 0 ([`no_space_limit`]); for a count limit `none`,
+/// or the largest count, which is how ZFS stores `none` (0 is a limit
+/// there: no child, or no snapshot); for either `-`, a property the
+/// dataset's type does not have (a volume's `quota`).
+pub fn no_limit(prop: &str, value: &[u8]) -> bool {
+    if value == b"-" {
+        return true;
+    }
+    if COUNT_LIMITS.contains(&prop) {
+        value == b"none" || value == u64::MAX.to_string().as_bytes()
+    } else {
+        no_space_limit(value)
+    }
+}
+
+/// One limit of a dataset as the members step reads it, `zfs get -H -p
+/// -o property,value,received,source`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limit {
+    /// Its value now.
+    pub value: String,
+    /// `local`, `received`, `default`, or `-` for none.
+    pub source: String,
+    /// The value it received with a send, where it has one, whether or
+    /// not a local value hides it.
+    pub received: Option<String>,
+}
+
+/// What the rollback step does to one limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Put {
+    /// `zfs set -u PROP=VALUE`: the manifest's local value.
+    Set(String),
+    /// `zfs inherit -S PROP`: back to its received value.
+    Return,
+}
+
+/// What the rollback step does after every member's rollback and the
+/// pool's frees: `(dataset, property, put)` in the order of [`LIMITS`],
+/// each in the members' order. `want` gives each member's dataset, the
+/// manifest's local values and the limits the clone had received values
+/// for (read at the members step). A limit the manifest has is set to
+/// its value; one it lacks and that was received is returned with
+/// `zfs inherit -S`; one neither has stays at the `none` the members
+/// step left (design §5.4: "else set none where the manifest has
+/// none"; the members step already did).
+pub fn limit_plan(
+    want: &[(String, BTreeMap<String, String>, BTreeSet<String>)],
+) -> Vec<(String, String, Put)> {
+    let mut out = Vec::new();
+    for k in LIMITS {
+        for (ds, props, received) in want {
+            if let Some(v) = props.get(k) {
+                out.push((ds.clone(), k.to_string(), Put::Set(v.clone())));
+            } else if received.contains(k) {
+                out.push((ds.clone(), k.to_string(), Put::Return));
+            }
+        }
+    }
+    out
+}
+
+/// The six limits read by `zfs get -H -p -o property,value,received,source
+/// LIMITS DATASET`: each exactly once, in any order, four fields split by
+/// tabs, and a source of `local`, `received`, `default` or `-`; a received
+/// value of `-` is none.
+pub fn limit_lines(out: &str) -> Result<BTreeMap<String, Limit>, String> {
+    let mut read = BTreeMap::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [prop, value, received, source] = f[..] else {
+            return Err(format!("a line of the limits is not four fields: {line:?}"));
+        };
+        if !LIMITS.contains(&prop) {
+            return Err(format!("a line of the limits names {prop:?}"));
+        }
+        if !["local", "received", "default", "-"].contains(&source) {
+            return Err(format!("the limit {prop} has the source {source:?}"));
+        }
+        let limit = Limit {
+            value: value.to_string(),
+            source: source.to_string(),
+            received: (received != "-").then(|| received.to_string()),
+        };
+        if read.insert(prop.to_string(), limit).is_some() {
+            return Err(format!("the limit {prop} is read twice"));
+        }
+    }
+    if read.len() != LIMITS.len() {
+        return Err(format!(
+            "{} of the {} limits read",
+            read.len(),
+            LIMITS.len()
+        ));
+    }
+    Ok(read)
 }
 
 /// The property the mount step sets, and the properties step leaves
@@ -466,16 +581,17 @@ pub fn rename_plan(
 /// What the properties step does to one member: `(sets, inherits)`.
 /// The manifest's local properties (`want`) that the clone does not
 /// hold locally with that value (`have`, its bytes) are set; the local
-/// ones it lacks are inherited, but those of [`NOT_INHERITED`] are set
-/// to `none`. [`CANMOUNT`] is the mount step's, on either side, and the
-/// [`COUNTERS`] are left alone. The [`SPACE`] properties are never set
-/// to the manifest's values here: the members step has already set each
-/// limit to `none`, and any limit still held (`have`) is set to `none`
-/// again, whatever the manifest says, since the rollback comes after
-/// this step and a limit can refuse it ([`space_plan`] sets them after). The
-/// agent's own `skyzfs:assist`, which the manifest never carries, is
-/// inherited away on the restored pool: it is the publish state of the
-/// original pool, not of this one.
+/// ones it lacks are inherited (`zfs inherit -S`: back to a received
+/// value, or else inherited or the default, as at *t*; design §5.4).
+/// [`CANMOUNT`] is the mount step's, on either side, and the
+/// [`COUNTERS`] are left alone. The [`LIMITS`] are the members and
+/// rollback steps': never set to the manifest's values or inherited
+/// here, since the rollback comes after this step and a limit can
+/// refuse it; the members step has set each to `none`, and any still
+/// held (`have`) is set to `none` again. The agent's own
+/// `skyzfs:assist`, which the manifest never carries, is inherited
+/// away on the restored pool: it is the publish state of the original
+/// pool, not of this one.
 pub fn property_plan(
     want: &BTreeMap<String, String>,
     have: &BTreeMap<String, Vec<u8>>,
@@ -485,15 +601,15 @@ pub fn property_plan(
         .filter(|(k, v)| {
             k.as_str() != CANMOUNT
                 && !COUNTERS.contains(&k.as_str())
-                && !SPACE.contains(&k.as_str())
+                && !LIMITS.contains(&k.as_str())
                 && have.get(*k).map(Vec::as_slice) != Some(v.as_bytes())
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut inherits = Vec::new();
     for (k, v) in have {
-        if SPACE.contains(&k.as_str()) {
-            if !no_space_limit(v) {
+        if LIMITS.contains(&k.as_str()) {
+            if !no_limit(k, v) {
                 sets.push((k.clone(), "none".to_string()));
             }
             continue;
@@ -501,31 +617,9 @@ pub fn property_plan(
         if k == CANMOUNT || COUNTERS.contains(&k.as_str()) || want.contains_key(k) {
             continue;
         }
-        if NOT_INHERITED.contains(&k.as_str()) {
-            sets.push((k.clone(), "none".to_string()));
-        } else {
-            inherits.push(k.clone());
-        }
+        inherits.push(k.clone());
     }
     (sets, inherits)
-}
-
-/// What the rollback step sets after every member's rollback and the
-/// pool's frees: `(dataset, property, value)` for each [`SPACE`]
-/// property the manifest gives a member (`want`, by dataset, in the
-/// order of the members), the quotas of every member before the
-/// reservations of any (a reservation above a quota is refused; design
-/// §5.4).
-pub fn space_plan(want: &[(String, BTreeMap<String, String>)]) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    for k in SPACE {
-        for (ds, props) in want {
-            if let Some(v) = props.get(k) {
-                out.push((ds.clone(), k.to_string(), v.clone()));
-            }
-        }
-    }
-    out
 }
 
 /// A mount point as `zfs get` gives it under the altroot, as stored.
@@ -585,44 +679,102 @@ pub fn mount_order(mut items: Vec<MountItem>) -> Vec<MountItem> {
     items
 }
 
-/// For a browse: where each member mounts at *t* (`None` where it does
-/// not), by its manifest name: its local `mountpoint`, else its
-/// parent's place and its own last component; the root's default is
-/// `/ROOT_NAME`. `none` and `legacy` mount nowhere, nor do the
-/// descendants that inherit them; `canmount=off` or `noauto` mounts
-/// nowhere but passes the place on. Volumes mount nowhere. A member
-/// whose parent is not a member inherits nothing (`None`).
+/// Where each member mounts, by its manifest name (design §5.4): the
+/// one rule that a restore's mount step and a browse share. A
+/// member's place is
+///
+/// 1. its local `mountpoint` in the manifest, else
+/// 2. the value the property received with a send (`received`, by
+///    manifest name, as `zfs get -o received` reads it on the member's
+///    dataset with the altroot taken off: a local value set after *t*
+///    does not hide it), else
+/// 3. its parent's place by this same rule and its own last component
+///    (never the parent's live mount point); the root's is
+///    `/ROOT_NAME`.
+///
+/// `none` and `legacy` are no place (`None`), nor are the places of
+/// the descendants that take theirs from such a member; a volume has
+/// none, and nor has a member whose parent is not a member. A received
+/// value is the cut's and not *t*'s where one was received between *t*
+/// and the cut (design §5.4: the manifest does not record it).
+/// `canmount` plays no part here: see [`places`]. A value that is
+/// neither absolute, `none` nor `legacy` is refused.
+pub fn member_places(
+    manifest: &Manifest,
+    root_name: &str,
+    received: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Option<String>>, String> {
+    let by_name: BTreeMap<&str, &Member> = manifest
+        .members
+        .iter()
+        .map(|m| (m.name.as_str(), m))
+        .collect();
+    let mut out = BTreeMap::new();
+    for m in &manifest.members {
+        place_of(m.name.as_str(), &by_name, root_name, received, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// [`member_places`] for one member, its ancestors first, each worked
+/// out once.
+fn place_of(
+    name: &str,
+    by_name: &BTreeMap<&str, &Member>,
+    root_name: &str,
+    received: &BTreeMap<String, String>,
+    out: &mut BTreeMap<String, Option<String>>,
+) -> Result<Option<String>, String> {
+    if let Some(p) = out.get(name) {
+        return Ok(p.clone());
+    }
+    let place = match by_name.get(name) {
+        None => None,
+        Some(m) if m.kind != Kind::Filesystem => None,
+        Some(m) => {
+            let local = text_locals(m)?;
+            let own = local
+                .get("mountpoint")
+                .or_else(|| received.get(name))
+                .cloned();
+            match own {
+                Some(v) if v == "none" || v == "legacy" => None,
+                Some(v) if v.starts_with('/') => Some(v),
+                Some(v) => {
+                    return Err(format!(
+                        "the member {name}'s mount point {v:?} is not a path, none or legacy"
+                    ));
+                }
+                None => match name.rsplit_once('/') {
+                    Some((parent, last)) => place_of(parent, by_name, root_name, received, out)?
+                        .map(|pp| format!("{}/{last}", pp.trim_end_matches('/'))),
+                    None => Some(format!("/{root_name}")),
+                },
+            }
+        }
+    };
+    out.insert(name.to_string(), place.clone());
+    Ok(place)
+}
+
+/// For a browse: where each member's snapshot is mounted, by its
+/// manifest name (`None` where it is not): its place by
+/// [`member_places`], where its `canmount` in the manifest is `on` (the
+/// default). `canmount=off` or `noauto` mounts nowhere but passes the
+/// place on to the descendants. A received `canmount` is not read
+/// (design §5.4: the manifest does not record it, and M3 does not).
 pub fn places(
     manifest: &Manifest,
     root_name: &str,
+    received: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Option<String>>, String> {
+    let all = member_places(manifest, root_name, received)?;
     let mut out = BTreeMap::new();
-    let mut passed: BTreeMap<String, Option<String>> = BTreeMap::new();
     for m in &manifest.members {
-        if m.kind != Kind::Filesystem {
-            out.insert(m.name.clone(), None);
-            continue;
-        }
         let local = text_locals(m)?;
-        let place = if let Some(p) = local.get("mountpoint") {
-            Some(p.clone())
-        } else if let Some((parent, last)) = m.name.rsplit_once('/') {
-            match passed.get(parent).cloned().flatten() {
-                Some(pp) if pp != "none" && pp != "legacy" => {
-                    Some(format!("{}/{last}", pp.trim_end_matches('/')))
-                }
-                _ => None,
-            }
-        } else {
-            Some(format!("/{root_name}"))
-        };
-        passed.insert(m.name.clone(), place.clone());
         let on = local.get(CANMOUNT).map_or("on", String::as_str) == "on";
-        let mounts = place
-            .as_deref()
-            .is_some_and(|p| p != "none" && p != "legacy")
-            && on;
-        out.insert(m.name.clone(), if mounts { place } else { None });
+        let place = all.get(&m.name).cloned().flatten();
+        out.insert(m.name.clone(), place.filter(|_| on));
     }
     Ok(out)
 }

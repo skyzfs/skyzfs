@@ -14,3 +14,6 @@ publish = false
 rustix = { version = "1", features = ["event", "fs", "mount", "process", "termios", "thread"] }
 # close_range, which rustix 1.1 does not have.
 libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

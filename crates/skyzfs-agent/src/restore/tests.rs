@@ -352,20 +352,34 @@ fn properties_are_made_those_of_the_manifest_both_ways() {
     assert_eq!(inherits, s(&["atime", "user:x"]));
     let (sets, inherits) = property_plan(&want, &bytes(&want));
     assert!(sets.is_empty() && inherits.is_empty());
-    for k in NOT_INHERITED.iter().chain(SPACE.iter()) {
+    for k in LIMITS {
         let (sets, inherits) = property_plan(&BTreeMap::new(), &bytes(&props(&[(k, "1M")])));
         assert_eq!(sets, [(k.to_string(), "none".to_string())]);
         assert!(inherits.is_empty());
     }
-    assert_eq!(NOT_INHERITED, ["filesystem_limit", "snapshot_limit"]);
-    // A limit the manifest has is set to its value like any other.
+    assert_eq!(COUNT_LIMITS, ["filesystem_limit", "snapshot_limit"]);
+    // A count limit the manifest has is the rollback step's, like a
+    // space limit: none here, whatever the manifest says.
     let want = props(&[("snapshot_limit", "4")]);
     assert_eq!(
         property_plan(&want, &bytes(&props(&[("snapshot_limit", "9")]))),
         (
-            vec![("snapshot_limit".to_string(), "4".to_string())],
+            vec![("snapshot_limit".to_string(), "none".to_string())],
             vec![]
         )
+    );
+    // 0 is a count limit (no snapshot), and the largest count is none.
+    assert_eq!(
+        property_plan(&BTreeMap::new(), &bytes(&props(&[("snapshot_limit", "0")]))).0,
+        [("snapshot_limit".to_string(), "none".to_string())]
+    );
+    let max = u64::MAX.to_string();
+    assert_eq!(
+        property_plan(
+            &BTreeMap::new(),
+            &bytes(&props(&[("filesystem_limit", max.as_str())]))
+        ),
+        (vec![], vec![])
     );
 }
 
@@ -395,30 +409,96 @@ fn a_space_limit_is_none_through_the_rollback_and_the_manifests_after_it() {
         assert_eq!(property_plan(&want, &BTreeMap::new()), (vec![], vec![]));
     }
     // After: every member's quotas before any member's reservations,
-    // each kind in the members' order.
+    // then the count limits, each kind in the members' order; a
+    // received limit the manifest lacks is returned, one it has is set.
+    let rec = |v: &[&str]| {
+        v.iter()
+            .map(|x| x.to_string())
+            .collect::<BTreeSet<String>>()
+    };
     let want = vec![
         (
             "p".to_string(),
             props(&[("reservation", "1M"), ("refquota", "3G"), ("atime", "off")]),
+            rec(&["quota", "refquota", "snapshot_limit"]),
         ),
         (
             "p/a".to_string(),
-            props(&[("refreservation", "2M"), ("quota", "2G")]),
+            props(&[
+                ("refreservation", "2M"),
+                ("quota", "2G"),
+                ("filesystem_limit", "7"),
+            ]),
+            rec(&[]),
         ),
-        ("p/b".to_string(), props(&[("quota", "none")])),
+        (
+            "p/b".to_string(),
+            props(&[("quota", "none")]),
+            rec(&["reservation"]),
+        ),
     ];
-    let t = |d: &str, k: &str, v: &str| (d.to_string(), k.to_string(), v.to_string());
+    let t = |d: &str, k: &str, v: &str| (d.to_string(), k.to_string(), Put::Set(v.to_string()));
+    let r = |d: &str, k: &str| (d.to_string(), k.to_string(), Put::Return);
     assert_eq!(
-        space_plan(&want),
+        limit_plan(&want),
         [
+            r("p", "quota"),
             t("p/a", "quota", "2G"),
             t("p/b", "quota", "none"),
             t("p", "refquota", "3G"),
             t("p", "reservation", "1M"),
+            r("p/b", "reservation"),
             t("p/a", "refreservation", "2M"),
+            t("p/a", "filesystem_limit", "7"),
+            r("p", "snapshot_limit"),
         ]
     );
-    assert!(space_plan(&[]).is_empty());
+    assert!(limit_plan(&[]).is_empty());
+}
+
+#[test]
+fn the_limits_are_read_whole_with_their_source_and_received_value() {
+    let line = |k: &str, v: &str, r: &str, src: &str| format!("{k}\t{v}\t{r}\t{src}\n");
+    let mut out = String::new();
+    out += &line("quota", "1073741824", "2147483648", "local");
+    out += &line("refquota", "0", "-", "default");
+    out += &line("reservation", "5", "5", "received");
+    out += &line("refreservation", "-", "-", "-");
+    out += &line("filesystem_limit", "none", "-", "default");
+    out += &line("snapshot_limit", "3", "4", "local");
+    let read = limit_lines(&out).expect("read");
+    assert_eq!(read.len(), 6);
+    assert_eq!(
+        read["quota"],
+        Limit {
+            value: "1073741824".into(),
+            source: "local".into(),
+            received: Some("2147483648".into())
+        }
+    );
+    assert_eq!(read["refquota"].received, None);
+    assert_eq!(read["reservation"].source, "received");
+    assert_eq!(read["snapshot_limit"].received.as_deref(), Some("4"));
+    assert!(no_limit(
+        "refreservation",
+        read["refreservation"].value.as_bytes()
+    ));
+    assert!(no_limit("filesystem_limit", b"none"));
+    assert!(!no_limit("filesystem_limit", b"0"));
+    assert!(no_limit("quota", b"0"));
+    // A line missing, twice, of another property, cut, or of an unknown
+    // source: refused.
+    let first = line("quota", "0", "-", "default");
+    let rest: String = out.lines().skip(1).map(|l| format!("{l}\n")).collect();
+    for bad in [
+        rest.clone(),
+        format!("{first}{out}"),
+        format!("{rest}{}", line("volsize", "0", "-", "default")),
+        format!("{rest}quota\t0\t-\n"),
+        format!("{rest}{}", line("quota", "0", "-", "inherited from p")),
+    ] {
+        assert!(limit_lines(&bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -429,7 +509,14 @@ fn the_counters_and_bytes_that_are_not_the_manifests_value_are_compared() {
     let mut have = bytes(&props(&[("filesystem_limit", "4")]));
     have.insert("snapshot_count".into(), b"3".to_vec());
     have.insert("filesystem_count".into(), b"2".to_vec());
-    assert_eq!(property_plan(&want, &have), (vec![], vec![]));
+    // The limit held is the members and rollback steps': none here.
+    assert_eq!(
+        property_plan(&want, &have),
+        (
+            vec![("filesystem_limit".to_string(), "none".to_string())],
+            vec![]
+        )
+    );
     for k in COUNTERS {
         assert_eq!(
             property_plan(&props(&[(k, "1")]), &BTreeMap::new()),
@@ -548,7 +635,7 @@ fn a_browse_mounts_each_member_where_it_was_at_t() {
         member("tank/v", Kind::Volume, 8, &[]),
         member("tank/l", Kind::Filesystem, 9, &[("mountpoint", "legacy")]),
     ]);
-    let p = places(&m, "tank").expect("places");
+    let p = places(&m, "tank", &BTreeMap::new()).expect("places");
     let want: [(&str, Option<&str>); 9] = [
         ("tank", Some("/tank")),
         ("tank/a", Some("/srv/a")),
@@ -563,6 +650,85 @@ fn a_browse_mounts_each_member_where_it_was_at_t() {
     let got: Vec<(&str, Option<&str>)> =
         p.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
     assert_eq!(got, want);
+}
+
+#[test]
+fn a_members_place_is_its_local_mount_point_else_its_received_one_else_its_parents() {
+    let m = manifest(vec![
+        fs("tank", 1),
+        // A received place, and a child that takes its place from it.
+        fs("tank/r", 2),
+        fs("tank/r/k", 3),
+        // A local value is the manifest's: a received one does not
+        // replace it.
+        member("tank/l", Kind::Filesystem, 4, &[("mountpoint", "/srv/l")]),
+        // A received none: no place, nor for the child.
+        fs("tank/n", 5),
+        fs("tank/n/k", 6),
+        // A received place beneath a received none.
+        fs("tank/n/k/p", 7),
+        // A child whose own received place beats its parent's.
+        fs("tank/r/o", 8),
+        // Off: no mount, but the place passes on.
+        member("tank/off", Kind::Filesystem, 9, &[("canmount", "off")]),
+        fs("tank/off/k", 10),
+        member("tank/v", Kind::Volume, 11, &[]),
+    ]);
+    let received: BTreeMap<String, String> = [
+        ("tank/r", "/data/r"),
+        ("tank/l", "/recv/l"),
+        ("tank/n", "none"),
+        ("tank/n/k/p", "/p"),
+        ("tank/r/o", "/own"),
+        ("tank/off", "/o"),
+        ("tank/v", "/never"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let all = member_places(&m, "tank", &received).expect("places");
+    let want: [(&str, Option<&str>); 11] = [
+        ("tank", Some("/tank")),
+        ("tank/l", Some("/srv/l")),
+        ("tank/n", None),
+        ("tank/n/k", None),
+        ("tank/n/k/p", Some("/p")),
+        ("tank/off", Some("/o")),
+        ("tank/off/k", Some("/o/k")),
+        ("tank/r", Some("/data/r")),
+        ("tank/r/k", Some("/data/r/k")),
+        ("tank/r/o", Some("/own")),
+        ("tank/v", None),
+    ];
+    let got: Vec<(&str, Option<&str>)> = all
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect();
+    assert_eq!(got, want);
+    // The browse mounts the same places, but where canmount is off.
+    let browse = places(&m, "tank", &received).expect("places");
+    for (k, v) in &all {
+        let off = k == "tank/off";
+        assert_eq!(browse[k], if off { None } else { v.clone() }, "{k}");
+    }
+    // A received root's place is its own, not /ROOT_NAME.
+    let root: BTreeMap<String, String> = [("tank".to_string(), "/top".to_string())].into();
+    assert_eq!(
+        member_places(&m, "tank", &root).expect("places")["tank/r/k"].as_deref(),
+        Some("/top/r/k")
+    );
+    // Legacy is no place; a value that is not a path is refused.
+    let legacy: BTreeMap<String, String> = [("tank/r".to_string(), "legacy".to_string())].into();
+    assert_eq!(
+        member_places(&m, "tank", &legacy).expect("places")["tank/r/k"],
+        None
+    );
+    let bad: BTreeMap<String, String> = [("tank/r".to_string(), "srv".to_string())].into();
+    assert!(member_places(&m, "tank", &bad).is_err());
+    // The order of the members does not matter.
+    let mut rev = m.clone();
+    rev.members.reverse();
+    assert_eq!(member_places(&rev, "tank", &received).expect("places"), all);
 }
 
 #[test]

@@ -142,8 +142,12 @@ pub trait Ops {
     /// `zfs set [-u] PROP=VALUE DATASET`.
     fn set(&mut self, dataset: &str, prop: &str, value: &str, unmounted: bool)
         -> Result<(), Error>;
-    /// `zfs inherit PROP DATASET`.
+    /// `zfs inherit -S PROP DATASET`: back to the value received with a
+    /// send, or, with none, inherited or the default (design §5.4).
     fn inherit(&mut self, dataset: &str, prop: &str) -> Result<(), Error>;
+    /// The dataset's [`plan::LIMITS`], each with its source and its
+    /// received value: `zfs get -H -p -o property,value,received,source`.
+    fn limits(&mut self, dataset: &str) -> Result<BTreeMap<String, plan::Limit>, Error>;
     /// `zfs rename -u FROM TO`.
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Error>;
     /// `zfs destroy -r DATASET`.
@@ -154,12 +158,22 @@ pub trait Ops {
     fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, Vec<u8>>, Error>;
     /// `zfs rollback -r SNAPSHOT`.
     fn rollback(&mut self, snapshot: &str) -> Result<(), Error>;
-    /// `zpool wait -t free POOL`: until the pool has freed what destroys
-    /// and rollbacks released, which OpenZFS does over several
-    /// transaction groups.
-    fn wait_free(&mut self, pool: &str) -> Result<(), Error>;
+    /// `zpool wait -t free POOL` for a slice of time: `true` when the
+    /// pool has freed what destroys and rollbacks released, which
+    /// OpenZFS does over several transaction groups, `false` when the
+    /// slice ended first. The rollback step calls it until `true`, with
+    /// no total limit ([`FREE_STALL_NS`]).
+    fn wait_free(&mut self, pool: &str) -> Result<bool, Error>;
+    /// The pool's `freeing`, in bytes: `zpool get -H -p -o value freeing
+    /// POOL`.
+    fn freeing(&mut self, pool: &str) -> Result<u64, Error>;
     /// The dataset's `mountpoint`, as `zfs get` gives it.
     fn mountpoint(&mut self, dataset: &str) -> Result<String, Error>;
+    /// The `mountpoint` a dataset received with a send, as
+    /// `zfs get -o received` reads it (under the altroot where it is a
+    /// path), or `None` where it received none (`-`). A local value set
+    /// after it does not hide it.
+    fn received_mountpoint(&mut self, dataset: &str) -> Result<Option<String>, Error>;
     /// `zfs mount DATASET`.
     fn mount(&mut self, dataset: &str) -> Result<(), Error>;
     /// `zfs unmount DATASET`, or `umount PLACE` of a snapshot's mount.
@@ -171,6 +185,15 @@ pub trait Ops {
     /// live dataset), read-only at `target`, made if it is not there.
     fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error>;
 }
+
+/// How long the pool's `freeing` may go without falling before the
+/// rollback step gives the wait for the frees up: 300 s, measured from
+/// the last read whose value was below the read before it, and not
+/// from the wait's start (design §5.4). A wait whose value keeps
+/// falling has no limit: the frees end, and nothing is mounted
+/// meanwhile. A failure to read `freeing` is an error of its own, not a
+/// stall.
+pub const FREE_STALL_NS: u64 = 300_000_000_000;
 
 /// A step a control of the rig may leave out (test hooks only).
 pub const SKIPPABLE: [&str; 4] = ["destroys", "renames", "properties", "rollback"];
@@ -458,11 +481,14 @@ impl<'a, O: Ops> Run<'a, O> {
         Ok(others)
     }
 
+    /// The members step: the members found, and by manifest name the
+    /// limits each had a received value for.
+    #[allow(clippy::type_complexity)]
     fn restore_members(
         &mut self,
         m: &Manifest,
         others: &[(String, String)],
-    ) -> Result<Vec<Found>, Error> {
+    ) -> Result<(Vec<Found>, BTreeMap<String, BTreeSet<String>>), Error> {
         let (found, snaps) = self.members(m, true)?;
         let blocked = plan::blocking_holds(others, &snaps, &found);
         if !blocked.is_empty() {
@@ -484,18 +510,30 @@ impl<'a, O: Ops> Run<'a, O> {
             self.ops.set(ds, plan::CANMOUNT, "off", false)?;
         }
         self.fact("canmount_off", [off.len().to_string()]);
-        // Every space limit a member holds, `none` before any member
-        // moves or changes size (design §5.4, and the review of #230 at
-        // 1fa2b28): a quota above a member's place of t refuses the
-        // rename that takes the member back, and a thick volume's
-        // refreservation grows with a `volsize` set before the frees.
-        // The rollback step sets the manifest's values.
+        // Every limit a member holds, `none` before any member moves
+        // or changes size (design §5.4, and the review of #230 at
+        // 1fa2b28): a quota or a count limit above a member's place of t
+        // refuses the rename that takes the member back, and a thick
+        // volume's refreservation grows with a `volsize` set before the
+        // frees. Each is read with its source and its received value,
+        // whether local or received; the rollback step sets the
+        // manifest's values and returns the received ones.
         let unmounted = !self.o.controls.unguarded;
         let mut cleared = 0usize;
+        let mut received: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for f in &found {
-            let have = self.ops.local(&f.dataset)?;
-            for k in plan::SPACE {
-                if have.get(k).is_some_and(|v| !plan::no_space_limit(v)) {
+            let have = self.ops.limits(&f.dataset)?;
+            for k in plan::LIMITS {
+                let Some(l) = have.get(k) else {
+                    continue;
+                };
+                if l.received.is_some() {
+                    received
+                        .entry(f.name.clone())
+                        .or_default()
+                        .insert(k.to_string());
+                }
+                if !plan::no_limit(k, l.value.as_bytes()) {
                     self.ops.set(&f.dataset, k, "none", unmounted)?;
                     self.look(&format!("set:{k}:{}", f.dataset))?;
                     cleared += 1;
@@ -503,7 +541,15 @@ impl<'a, O: Ops> Run<'a, O> {
             }
         }
         self.fact("space_none", [cleared.to_string()]);
-        Ok(found)
+        self.fact(
+            "limits_received",
+            [received
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>()
+                .to_string()],
+        );
+        Ok((found, received))
     }
 
     /// The aside step's renames for the members `found` among
@@ -623,14 +669,20 @@ impl<'a, O: Ops> Run<'a, O> {
     }
 
     /// Every member rolled back to `@t`; then, once the pool has freed
-    /// what the destroys and rollbacks released, the manifest's space
-    /// properties, which the members step set to `none` (design
-    /// §5.4). Nothing is mounted until the mount step.
+    /// what the destroys and rollbacks released ([`Run::wait_free`]),
+    /// the limits the members step set to `none`: the manifest's
+    /// values set, and a received value the manifest has no local value
+    /// for returned with `zfs inherit -S` ([`plan::limit_plan`], design
+    /// §5.4). Every one is tried; where any is refused (a received quota
+    /// below what *t* uses), the step ends with an error that names
+    /// each refused limit, its dataset and what was tried, all of them
+    /// left at `none`. Nothing is mounted until the mount step.
     fn rollback(
         &mut self,
         m: &Manifest,
         at: &[(String, String)],
         snaps: &BTreeMap<String, String>,
+        received: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<(), Error> {
         for (name, ds) in at {
             let t = snaps
@@ -645,22 +697,77 @@ impl<'a, O: Ops> Run<'a, O> {
         }
         let mut want = Vec::new();
         for (name, ds) in at {
-            if let Some(member) = by_name.get(name.as_str()) {
-                want.push((
-                    ds.clone(),
-                    plan::text_locals(member).map_err(Error::Refused)?,
-                ));
+            let local = match by_name.get(name.as_str()) {
+                Some(member) => plan::text_locals(member).map_err(Error::Refused)?,
+                None => BTreeMap::new(),
+            };
+            want.push((
+                ds.clone(),
+                local,
+                received.get(name).cloned().unwrap_or_default(),
+            ));
+        }
+        let puts = plan::limit_plan(&want);
+        self.wait_free()?;
+        let unmounted = !self.o.controls.unguarded;
+        let (mut nset, mut nret) = (0usize, 0usize);
+        let mut refused = Vec::new();
+        for (ds, k, put) in &puts {
+            let (r, what) = match put {
+                plan::Put::Set(v) => (self.ops.set(ds, k, v, unmounted), format!("set {k}={v}")),
+                plan::Put::Return => (self.ops.inherit(ds, k), format!("inherit -S {k}")),
+            };
+            match r {
+                Ok(()) => {
+                    match put {
+                        plan::Put::Set(_) => nset += 1,
+                        plan::Put::Return => nret += 1,
+                    }
+                    self.look(&format!("space:{k}:{ds}"))?;
+                }
+                Err(e) => refused.push(format!("{ds} {k} ({what}: {e})")),
             }
         }
-        let sets = plan::space_plan(&want);
-        let pool = self.o.pool.clone();
-        self.ops.wait_free(&pool)?;
-        let unmounted = !self.o.controls.unguarded;
-        for (ds, k, v) in &sets {
-            self.ops.set(ds, k, v, unmounted)?;
-            self.look(&format!("space:{k}:{ds}"))?;
+        self.fact("space_set", [nset.to_string()]);
+        self.fact("limits_returned", [nret.to_string()]);
+        if !refused.is_empty() {
+            return Err(Error::Failed(format!(
+                "{} of the members' limits could not be put back after the rollback, \
+                 each left at none: {}",
+                refused.len(),
+                refused.join("; ")
+            )));
         }
-        self.fact("space_set", [sets.len().to_string()]);
+        Ok(())
+    }
+
+    /// Until the pool has freed what the destroys and rollbacks
+    /// released: `zpool wait -t free` slice by slice, with `freeing`
+    /// read after each slice that ends first. It fails when `freeing`
+    /// has not fallen for [`FREE_STALL_NS`]; a failed read fails it as
+    /// itself. Ends with the fact `free_wait NS`.
+    fn wait_free(&mut self) -> Result<(), Error> {
+        let pool = self.o.pool.clone();
+        let t0 = self.ops.now_ns();
+        let mut last = self.ops.freeing(&pool)?;
+        let mut fell = t0;
+        while !self.ops.wait_free(&pool)? {
+            let now = self.ops.freeing(&pool)?;
+            let t = self.ops.now_ns();
+            if now < last {
+                fell = t;
+            }
+            last = now;
+            if t.saturating_sub(fell) >= FREE_STALL_NS {
+                return Err(Error::Failed(format!(
+                    "the pool's freeing has not fallen for {} s (now {now} bytes): the frees \
+                     do not end, and every member's limit is left at none",
+                    t.saturating_sub(fell) / 1_000_000_000
+                )));
+            }
+        }
+        let t1 = self.ops.now_ns();
+        self.fact("free_wait", [t1.saturating_sub(t0).to_string()]);
         Ok(())
     }
 
@@ -691,15 +798,67 @@ impl<'a, O: Ops> Run<'a, O> {
                 );
             }
         }
+        let altroot = self.o.altroot.display().to_string();
+        let mut received = BTreeMap::new();
+        for (name, ds) in at {
+            if want.contains_key(name) {
+                if let Some(v) = self.ops.received_mountpoint(ds)? {
+                    received.insert(name.clone(), plan::strip_altroot(&v, &altroot));
+                }
+            }
+        }
+        // The one rule for a member's place, shared with the browse; the
+        // restored pool's root is its own name.
+        let places = plan::member_places(m, &self.o.pool, &received).map_err(Error::Refused)?;
         let mut items = Vec::new();
+        let mut differ = Vec::new();
         for (name, ds) in at {
             if let Some(cm) = want.get(name) {
+                let place = places.get(name).cloned().flatten();
+                let zfs = plan::strip_altroot(&self.ops.mountpoint(ds)?, &altroot);
+                // Where ZFS would mount it must be its place, or nothing
+                // is mounted at all.
+                let agree = match &place {
+                    Some(p) => *p == zfs,
+                    None => !zfs.starts_with('/'),
+                };
+                if !agree {
+                    differ.push((
+                        name.clone(),
+                        place.clone().unwrap_or_else(|| "none".into()),
+                        zfs.clone(),
+                    ));
+                }
                 items.push(MountItem {
                     dataset: ds.clone(),
                     canmount: cm.clone(),
-                    mountpoint: self.ops.mountpoint(ds)?,
+                    mountpoint: zfs,
                 });
             }
+        }
+        self.fact(
+            "places_received",
+            std::iter::once(received.len().to_string()).chain(received.keys().cloned()),
+        );
+        if !differ.is_empty() {
+            // A control that skips a step leaves the pool unlike t on
+            // purpose: the rig is to see where it then mounts.
+            if self.o.controls.skip.is_empty() {
+                let named: Vec<String> = differ
+                    .iter()
+                    .map(|(n, p, z)| format!("{n} (its place {p}, ZFS's {z})"))
+                    .collect();
+                return Err(Error::Failed(format!(
+                    "{} of the members would mount elsewhere than their place, and nothing was mounted: {}",
+                    differ.len(),
+                    named.join(", ")
+                )));
+            }
+            self.fact(
+                "places_differ",
+                std::iter::once(differ.len().to_string())
+                    .chain(differ.iter().map(|(n, p, z)| format!("{n}:{p}:{z}"))),
+            );
         }
         let (mut by_canmount, mut explicit) = (0usize, 0usize);
         for item in plan::mount_order(items) {
@@ -756,7 +915,7 @@ impl<'a, O: Ops> Run<'a, O> {
         self.look("log")?;
         let others = self.step("holds", |s| s.holds())?.unwrap_or_default();
         self.look("holds")?;
-        let found = self
+        let (found, received) = self
             .step("members", |s| s.restore_members(m, &others))?
             .ok_or_else(|| refused("no members"))?;
         self.look("members")?;
@@ -783,7 +942,7 @@ impl<'a, O: Ops> Run<'a, O> {
         self.look("renames")?;
         self.step("properties", |s| s.properties(m, &at))?;
         self.look("properties")?;
-        self.step("rollback", |s| s.rollback(m, &at, &snaps))?;
+        self.step("rollback", |s| s.rollback(m, &at, &snaps, &received))?;
         self.look("rollback")?;
         let early = std::mem::take(&mut self.early);
         self.fact(
@@ -801,7 +960,24 @@ impl<'a, O: Ops> Run<'a, O> {
         let (found, _) = self.members(m, false)?;
         let head = self.o.controls.head;
         self.step("mount", |s| {
-            let places = plan::places(m, &m.pool).map_err(Error::Refused)?;
+            let altroot = s.o.altroot.display().to_string();
+            let mut received = BTreeMap::new();
+            for f in &found {
+                let fs = m
+                    .members
+                    .iter()
+                    .any(|x| x.name == f.name && x.kind == Kind::Filesystem);
+                if fs {
+                    if let Some(v) = s.ops.received_mountpoint(&f.dataset)? {
+                        received.insert(f.name.clone(), plan::strip_altroot(&v, &altroot));
+                    }
+                }
+            }
+            let places = plan::places(m, &m.pool, &received).map_err(Error::Refused)?;
+            s.fact(
+                "places_received",
+                std::iter::once(received.len().to_string()).chain(received.keys().cloned()),
+            );
             let cur: BTreeMap<&str, &Found> = found.iter().map(|f| (f.name.as_str(), f)).collect();
             let mut todo: Vec<(&String, &String)> = places
                 .iter()

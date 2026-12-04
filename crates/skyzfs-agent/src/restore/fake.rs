@@ -19,16 +19,24 @@
 //! A rename beneath a dataset with a quota of [`TIGHT`] that is not
 //! already above the renamed one is refused (ZFS checks the new
 //! parent's quota on a rename across parents), and so is a `volsize`
-//! set on a volume that holds a refreservation while frees are pending
-//! (libzfs grows a thick volume's refreservation with its size).
-//! `zfs inherit` refuses the four space properties, `canmount` and the
-//! two limits. A rename renames the origin of each clone of the
-//! renamed datasets' snapshots, as ZFS names it.
+//! set on a thick volume (a refreservation equal to its size) while
+//! frees are pending (libzfs grows a thick volume's refreservation with
+//! its size). Stricter than ZFS: a rollback under a tight `quota` and a
+//! quota set while frees are pending are refused too.
+//! `zfs inherit -S` (the only inherit the restore runs) removes the
+//! local value, so that a received value, or else the default, shows;
+//! it refuses `volsize` and `version` only, and a received `quota` or
+//! `refquota` of [`TIGHT`] (below what the dataset uses), as ZFS checks
+//! a quota against the space used. A rename renames the origin of each
+//! clone of the renamed datasets' snapshots, as ZFS names it. The frees
+//! take [`Fake::free_slices`] slices of `zpool wait -t free` of
+//! [`FREE_SLICE_NS`] each, and `freeing` reads as [`Fake::freeing`]
+//! gives it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use super::plan::{no_space_limit, Dataset, Snap, NOT_INHERITED, SPACE};
+use super::plan::{no_space_limit, Dataset, Limit, Snap, LIMITS, SPACE};
 use super::run::{Clone, Error, Ops, Resolved};
 use crate::manifest::Kind;
 
@@ -41,6 +49,8 @@ pub struct Ds {
     /// The snapshot it is a clone of, where it is one.
     pub origin: Option<String>,
     pub local: BTreeMap<String, String>,
+    /// The values it received with a send.
+    pub received: BTreeMap<String, String>,
     /// Its snapshots: name, GUID, createtxg.
     pub snaps: Vec<(String, u64, u64)>,
     /// What its content is now: the name of the snapshot it was rolled
@@ -68,6 +78,9 @@ pub struct Fake {
     pub pauses: Vec<String>,
     /// The browse's mounts: (source, target).
     pub ro_mounts: Vec<(String, PathBuf)>,
+    /// Where `zfs get mountpoint` says a dataset mounts, where a test
+    /// makes it differ from the model's own rule.
+    pub zfs_places: BTreeMap<String, String>,
     pub clock: u64,
     pub resolved: Option<Resolved>,
     pub clone: Option<Clone>,
@@ -82,7 +95,15 @@ pub struct Fake {
     /// A destroy or rollback has released space that the pool has not
     /// freed yet.
     pub frees: bool,
+    /// How many slices of `zpool wait -t free` end before the frees do.
+    pub free_slices: u64,
+    /// What each read of `freeing` gives, the first first; the last is
+    /// given again once the others are used, and 0 where none is given.
+    pub freeing: VecDeque<Result<u64, Error>>,
 }
+
+/// One slice of `zpool wait -t free` in the model, in ns of its clock.
+pub const FREE_SLICE_NS: u64 = 10_000_000_000;
 
 /// A quota too small for a dataset's content at *t*: the model refuses
 /// a rollback under it.
@@ -116,11 +137,13 @@ impl Fake {
             .ok_or_else(|| Error::Failed(format!("cannot open '{ds}': dataset does not exist")))
     }
 
-    /// A property's value: local, or inherited (mountpoint only, the
-    /// others' defaults).
+    /// A property's value: local, received, or inherited (mountpoint
+    /// only, the others' defaults).
     pub fn value(&self, ds: &str, prop: &str) -> String {
-        if let Some(v) = self.ds.get(ds).and_then(|d| d.local.get(prop)) {
-            return v.clone();
+        if let Some(d) = self.ds.get(ds) {
+            if let Some(v) = d.local.get(prop).or_else(|| d.received.get(prop)) {
+                return v.clone();
+            }
         }
         match prop {
             "mountpoint" => match ds.rsplit_once('/') {
@@ -135,6 +158,7 @@ impl Fake {
                 }
             },
             "canmount" => "on".into(),
+            p if LIMITS.contains(&p) => "none".into(),
             _ => "-".into(),
         }
     }
@@ -348,11 +372,14 @@ impl Ops for Fake {
         if self.readonly {
             return Err(Error::Failed("pool is read-only".into()));
         }
-        let thick = self
-            .ds
-            .get(dataset)
-            .and_then(|d| d.local.get("refreservation"))
-            .is_some_and(|v| !no_space_limit(v.as_bytes()));
+        // Thick: a refreservation that is a limit and equals the
+        // volume's size (libzfs grows only such a one with `volsize`;
+        // review of #230 at 238b932, S2).
+        let thick = self.ds.get(dataset).is_some_and(|d| {
+            d.local
+                .get("refreservation")
+                .is_some_and(|r| !no_space_limit(r.as_bytes()) && d.local.get("volsize") == Some(r))
+        });
         if self.frees
             && ((SPACE.contains(&prop) && !no_space_limit(value.as_bytes()))
                 || (prop == "volsize" && thick))
@@ -373,17 +400,54 @@ impl Ops for Fake {
     }
 
     fn inherit(&mut self, dataset: &str, prop: &str) -> Result<(), Error> {
-        self.call(&["inherit", prop, dataset])?;
-        if SPACE.contains(&prop) || NOT_INHERITED.contains(&prop) || prop == "canmount" {
+        self.call(&["inherit", "-S", prop, dataset])?;
+        if prop == "volsize" || prop == "version" {
             return Err(Error::Failed(format!(
-                "'{prop}' property cannot be inherited"
+                "'{prop}' property cannot be reverted"
             )));
+        }
+        let back = self.get(dataset)?.received.get(prop).cloned();
+        if let Some(v) = &back {
+            if (prop == "quota" || prop == "refquota") && v == TIGHT {
+                return Err(Error::Failed(format!(
+                    "cannot inherit {prop} for '{dataset}': size is less than current used or \
+                     reserved space"
+                )));
+            }
+            if self.frees && SPACE.contains(&prop) && !no_space_limit(v.as_bytes()) {
+                return Err(Error::Failed(format!(
+                    "cannot inherit {prop} for '{dataset}': out of space"
+                )));
+            }
         }
         self.get_mut(dataset)?.local.remove(prop);
         if prop == "mountpoint" {
             self.remount(dataset);
         }
         Ok(())
+    }
+
+    fn limits(&mut self, dataset: &str) -> Result<BTreeMap<String, Limit>, Error> {
+        self.call(&["limits", dataset])?;
+        let d = self.get(dataset)?;
+        Ok(LIMITS
+            .iter()
+            .map(|k| {
+                let source = if d.local.contains_key(*k) {
+                    "local"
+                } else if d.received.contains_key(*k) {
+                    "received"
+                } else {
+                    "default"
+                };
+                let limit = Limit {
+                    value: self.value(dataset, k),
+                    source: source.into(),
+                    received: d.received.get(*k).cloned(),
+                };
+                (k.to_string(), limit)
+            })
+            .collect())
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
@@ -402,13 +466,7 @@ impl Ops for Fake {
             if is_below(from, p) {
                 break;
             }
-            if self
-                .ds
-                .get(p)
-                .and_then(|d| d.local.get("quota"))
-                .map(String::as_str)
-                == Some(TIGHT)
-            {
+            if self.ds.contains_key(p) && self.value(p, "quota") == TIGHT {
                 return Err(Error::Failed(format!(
                     "cannot rename '{from}': out of space (quota of {p})"
                 )));
@@ -499,14 +557,14 @@ impl Ops for Fake {
         let (ds, t) = snapshot
             .split_once('@')
             .ok_or_else(|| Error::Failed(snapshot.to_string()))?;
-        let d = self.get(ds)?;
         for k in ["quota", "refquota"] {
-            if d.local.get(k).is_some_and(|v| v == TIGHT) {
+            if self.value(ds, k) == TIGHT {
                 return Err(Error::Failed(format!(
                     "cannot rollback '{ds}': out of space ({k})"
                 )));
             }
         }
+        let d = self.get(ds)?;
         let at = d
             .snaps
             .iter()
@@ -537,15 +595,32 @@ impl Ops for Fake {
         Ok(())
     }
 
-    fn wait_free(&mut self, pool: &str) -> Result<(), Error> {
+    fn wait_free(&mut self, pool: &str) -> Result<bool, Error> {
         self.call(&["wait-free", pool])?;
+        if self.free_slices > 0 {
+            self.free_slices -= 1;
+            self.clock += FREE_SLICE_NS;
+            return Ok(false);
+        }
         self.frees = false;
-        Ok(())
+        Ok(true)
+    }
+
+    fn freeing(&mut self, pool: &str) -> Result<u64, Error> {
+        self.call(&["freeing", pool])?;
+        match self.freeing.len() {
+            0 => Ok(0),
+            1 => self.freeing[0].clone(),
+            _ => self.freeing.pop_front().unwrap_or(Ok(0)),
+        }
     }
 
     fn mountpoint(&mut self, dataset: &str) -> Result<String, Error> {
         self.call(&["mountpoint", dataset])?;
         self.get(dataset)?;
+        if let Some(v) = self.zfs_places.get(dataset) {
+            return Ok(v.clone());
+        }
         let mp = self.value(dataset, "mountpoint");
         Ok(if mp.starts_with('/') {
             self.place(dataset).map_or(mp, |p| p.display().to_string())
@@ -554,6 +629,20 @@ impl Ops for Fake {
         } else {
             mp
         })
+    }
+
+    fn received_mountpoint(&mut self, dataset: &str) -> Result<Option<String>, Error> {
+        self.call(&["received-mountpoint", dataset])?;
+        // libzfs puts the altroot before a received path too.
+        Ok(self.get(dataset)?.received.get("mountpoint").map(|v| {
+            if v.starts_with('/') {
+                let mut p = self.altroot.clone();
+                p.push(v.trim_start_matches('/'));
+                p.display().to_string()
+            } else {
+                v.clone()
+            }
+        }))
     }
 
     fn mount(&mut self, dataset: &str) -> Result<(), Error> {

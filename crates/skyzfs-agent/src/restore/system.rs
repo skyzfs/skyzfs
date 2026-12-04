@@ -33,6 +33,27 @@
 //! - [`Ops::add_log`]: `zpool add POOL log DEVICE`, without `-f`: a
 //!   device that holds a label or a file system is refused by ZFS, and
 //!   a person decides.
+//! - [`Ops::inherit`]: `zfs inherit -S PROP DATASET`, back to a value
+//!   received with a send, or else inherited or the default (design
+//!   §5.4). Plain `zfs inherit` would hide a received value, and it
+//!   refuses the limits; with `-S`, libzfs, `zfs` and the kernel
+//!   (`zfs_ioc_inherit_prop`) refuse only `volsize` and `version`
+//!   (OpenZFS's source; no kernel run of this module has shown it yet).
+//! - [`Ops::limits`]: `zfs get -H -p -o property,value,received,source
+//!   LIMITS DATASET`, each of the six lines checked
+//!   ([`plan::limit_lines`]).
+//! - [`Ops::wait_free`]: `zpool wait -t free POOL` for at most
+//!   [`FREE_SLICE`]. Past it the command is killed, as [`Host::run`]
+//!   kills one past its limit, and the call answers `false`; the wait
+//!   is in the kernel's interruptible sleep (`cv_wait_sig`), so it ends
+//!   at once, and the host counts it among its children left running
+//!   until it is reaped. [`Ops::freeing`]: `zpool get -H -p -o value
+//!   freeing POOL`, one number and a newline, or the read fails.
+//! - [`Ops::received_mountpoint`]: `zfs get -H -o received mountpoint
+//!   DATASET`, one value and a newline; `-` is none. A received path
+//!   reads under the altroot as a local one does (libzfs's
+//!   `zfs_prop_get_recvd` goes through `zfs_prop_get`), and the run
+//!   takes the altroot off ([`plan::strip_altroot`]).
 //! - The rest are the commands their docs name, with `-H` and `-p`
 //!   where they read.
 //!
@@ -72,7 +93,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::plan::{Dataset, Snap};
+use super::plan::{self, Dataset, Snap};
 use super::run::{Areas, Clone, Error, Ops, Resolved};
 use crate::host::{Host, Node, Output};
 use crate::manifest::Manifest;
@@ -105,6 +126,11 @@ impl Default for Limits {
         }
     }
 }
+
+/// How long one `zpool wait -t free` runs before the rollback step reads
+/// the pool's `freeing` ([`super::run::FREE_STALL_NS`]); the wait has no
+/// total limit.
+pub const FREE_SLICE: Duration = Duration::from_secs(10);
 
 /// Where the restore's files are, and the programs it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -852,7 +878,22 @@ impl<H: Host> Ops for System<H> {
     }
 
     fn inherit(&mut self, dataset: &str, prop: &str) -> Result<(), Error> {
-        self.zfs(&["inherit", prop, dataset]).map(drop)
+        self.zfs(&["inherit", "-S", prop, dataset]).map(drop)
+    }
+
+    fn limits(&mut self, dataset: &str) -> Result<BTreeMap<String, plan::Limit>, Error> {
+        let props = plan::LIMITS.join(",");
+        let args = [
+            "get",
+            "-H",
+            "-p",
+            "-o",
+            "property,value,received,source",
+            props.as_str(),
+            dataset,
+        ];
+        let out = self.read("zfs", &args)?;
+        plan::limit_lines(&out).map_err(|e| Error::Failed(format!("zfs {}: {e}", args.join(" "))))
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
@@ -895,15 +936,45 @@ impl<H: Host> Ops for System<H> {
         self.zfs(&["rollback", "-r", snapshot]).map(drop)
     }
 
-    fn wait_free(&mut self, pool: &str) -> Result<(), Error> {
-        let limit = self.limits.change;
-        self.must("zpool", &["wait", "-t", "free", pool], limit)
-            .map(drop)
+    fn wait_free(&mut self, pool: &str) -> Result<bool, Error> {
+        let args = ["wait", "-t", "free", pool];
+        match self.host.run("zpool", &args, &[], FREE_SLICE) {
+            Ok(out) if out.code == Some(0) => Ok(true),
+            Ok(out) => Err(Error::Failed(said("zpool", &args, &out))),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(e) => Err(Error::Failed(format!("zpool {}: {e}", args.join(" ")))),
+        }
+    }
+
+    fn freeing(&mut self, pool: &str) -> Result<u64, Error> {
+        let args = ["get", "-H", "-p", "-o", "value", "freeing", pool];
+        let out = self.read("zpool", &args)?;
+        out.strip_suffix('\n')
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| {
+                Error::Failed(format!(
+                    "zpool {}: not a number of bytes: {out:?}",
+                    args.join(" ")
+                ))
+            })
     }
 
     fn mountpoint(&mut self, dataset: &str) -> Result<String, Error> {
         let out = self.read("zfs", &["get", "-H", "-o", "value", "mountpoint", dataset])?;
         Ok(out.trim_end_matches('\n').to_string())
+    }
+
+    fn received_mountpoint(&mut self, dataset: &str) -> Result<Option<String>, Error> {
+        let args = ["get", "-H", "-o", "received", "mountpoint", dataset];
+        let out = self.read("zfs", &args)?;
+        match out.strip_suffix('\n') {
+            Some("-") => Ok(None),
+            Some(v) if !v.is_empty() && !v.contains('\n') => Ok(Some(v.to_string())),
+            _ => Err(Error::Failed(format!(
+                "zfs {}: not one value: {out:?}",
+                args.join(" ")
+            ))),
+        }
     }
 
     fn mount(&mut self, dataset: &str) -> Result<(), Error> {
@@ -969,14 +1040,19 @@ pub fn work_refusal(work: &Path) -> Result<Option<String>, io::Error> {
         "{shown} is not empty ({}): a restore starts only in a work directory that is missing \
          or empty. {}",
         names.join(", "),
-        cleanup(work, None)
+        cleanup(work, None, None)
     )))
 }
 
 /// What a person does with a work directory a restore left: the
 /// restored or browsed pool stays where it is wanted; otherwise each
-/// step undone by hand (M3.5b makes this the agent's).
-pub fn cleanup(work: &Path, pool: Option<&str>) -> String {
+/// step undone by hand (M3.5b makes this the agent's). A log device
+/// the restore added leaves with the exported pool but keeps its
+/// labels, and a retry's `zpool add`, which has no `-f`, refuses a
+/// device of an exported pool: so its labels are cleared after the
+/// export (review of #230 at 238b932, R3). `log` is the restore's
+/// `--log`, or `None` where it is not known (a browse adds none).
+pub fn cleanup(work: &Path, pool: Option<&str>, log: Option<&str>) -> String {
     let w = work.display();
     let export = pool.map_or_else(
         || "export the pool it imported, if any (zpool export POOL; a browse's mounts are \
@@ -984,11 +1060,23 @@ pub fn cleanup(work: &Path, pool: Option<&str>) -> String {
             .to_string(),
         |p| format!("export the pool {p}, if it was imported (zpool export {p}; a browse's mounts are unmounted first)"),
     );
+    let labels = log.map_or_else(
+        || {
+            "if a restore added its log device to the pool, clear that device's labels after \
+            the export (zpool labelclear -f LOG), or a retry's zpool add refuses it"
+                .to_string()
+        },
+        |l| {
+            format!(
+                "if the log device {l} was added to the pool, clear its labels after the export \
+                 (zpool labelclear -f {l}), or a retry's zpool add refuses it"
+            )
+        },
+    );
     format!(
-        "To clean up after a restore that did not end done: {export}; stop the clone's \
-         server, whose pid is in {w}/serve.pid (kill PID); then remove {w}. A log device \
-         added to the pool leaves with it. The clone stays in object storage, pinned, until \
-         it is deleted (M3.7)"
+        "To clean up after a restore that did not end done: {export}; {labels}; stop the \
+         clone's server, whose pid is in {w}/serve.pid (kill PID); then remove {w}. The clone \
+         stays in object storage, pinned, until it is deleted (M3.7)"
     )
 }
 
@@ -1223,6 +1311,28 @@ mod tests {
         assert!(why.contains("stop the clone's server"), "{why}");
     }
 
+    /// A log device keeps the exported pool's labels, and a retry's
+    /// `zpool add` (no `-f`) refuses it: the cleanup clears them after
+    /// the export, naming the device where it is known.
+    #[test]
+    fn the_cleanup_clears_the_log_devices_labels_after_the_export() {
+        let w = Path::new("/w");
+        let known = cleanup(w, Some("new"), Some("/dev/nvme1n1"));
+        let export = known.find("zpool export new").expect("export");
+        let clear = known
+            .find("zpool labelclear -f /dev/nvme1n1")
+            .expect("labelclear");
+        assert!(export < clear, "{known}");
+        let unknown = cleanup(w, None, None);
+        assert!(unknown.contains("zpool labelclear -f LOG"), "{unknown}");
+        let why = {
+            let d = tempfile::tempdir().expect("dir");
+            fs::write(d.path().join("serve.pid"), "1\n").expect("write");
+            work_refusal(d.path()).expect("read").expect("refused")
+        };
+        assert!(why.contains("zpool labelclear -f LOG"), "{why}");
+    }
+
     fn quiet(host: crate::host::fake::Fake) -> System<crate::host::fake::Fake> {
         let setup = Setup {
             skyzfsd: "skyzfsd".into(),
@@ -1359,7 +1469,7 @@ mod tests {
             "zfs rename -u new/x new/y",
             "zfs destroy -r new/kid",
             "zfs rollback -r new/a@t",
-            "zfs inherit compression new/a",
+            "zfs inherit -S compression new/a",
             "zpool wait -t free new",
         ];
         for words in given {
@@ -1386,14 +1496,87 @@ mod tests {
         system.destroy("new/kid").expect("destroy");
         system.rollback("new/a@t").expect("rollback");
         system.inherit("new/a", "compression").expect("inherit");
-        system.wait_free("new").expect("wait");
+        assert!(system.wait_free("new").expect("wait"));
+        system
+            .host
+            .ok("zpool get -H -p -o value freeing new", "123\n");
+        assert_eq!(system.freeing("new").expect("freeing"), 123);
         assert_eq!(
             system.imported_leaves().expect("leaves"),
             [Some((8, 0)), None],
             "a leaf whose device number cannot be read is None"
         );
         let mut ran = given.to_vec();
+        ran.push("zpool get -H -p -o value freeing new");
         ran.push("zpool status -P -L");
         assert_eq!(system.host.words(), ran);
+        assert_eq!(
+            system.host.ran[9].limit, FREE_SLICE,
+            "a slice of the wait for the frees"
+        );
+    }
+
+    /// Design §5.4: the wait for the frees is `zpool wait -t free` a
+    /// slice at a time (one past its slice is `false`, not an error),
+    /// and `freeing` is read as a number, or the read fails; the limits
+    /// are read with their source and received value.
+    #[test]
+    fn the_frees_are_waited_for_a_slice_at_a_time_and_freeing_is_a_number() {
+        let mut host = crate::host::fake::Fake::default();
+        let wait = "zpool wait -t free new";
+        host.give(wait, Err(io::ErrorKind::TimedOut));
+        host.fails(wait, 1, "cannot wait: pool I/O is currently suspended");
+        host.give(wait, Err(io::ErrorKind::PermissionDenied));
+        let get = "zpool get -H -p -o value freeing new";
+        host.ok(get, "5\n");
+        host.ok(get, "-\n");
+        host.ok(get, "5");
+        host.fails(get, 1, "cannot open 'new': no such pool");
+        let mut system = quiet(host);
+        assert!(!system.wait_free("new").expect("a slice ended"));
+        let e = system.wait_free("new").expect_err("status 1");
+        assert!(e.to_string().contains("suspended"), "{e}");
+        assert!(system.wait_free("new").is_err());
+        assert_eq!(system.freeing("new").expect("5"), 5);
+        for _ in 0..3 {
+            assert!(system.freeing("new").is_err());
+        }
+        let limits = "zfs get -H -p -o property,value,received,source \
+                      quota,refquota,reservation,refreservation,filesystem_limit,snapshot_limit new/a";
+        let mut out = String::new();
+        for k in plan::LIMITS {
+            out += &format!("{k}\tnone\t-\tdefault\n");
+        }
+        system.host.ok(
+            limits,
+            &out.replacen("quota\tnone\t-\tdefault", "quota\t5\t5\treceived", 1),
+        );
+        let read = system.limits("new/a").expect("limits");
+        assert_eq!(read["quota"].received.as_deref(), Some("5"));
+        system.host.commands.remove(limits);
+        system.host.ok(limits, "quota\t5\t5\treceived\n");
+        assert!(system.limits("new/a").is_err(), "five limits missing");
+    }
+
+    /// A received mount point is the `received` column, `-` for none,
+    /// and anything but one value is an error.
+    #[test]
+    fn a_received_mount_point_is_read_from_the_received_column() {
+        let mut host = crate::host::fake::Fake::default();
+        let get = "zfs get -H -o received mountpoint new/a";
+        host.ok(get, "/alt/srv/r\n");
+        host.ok(get, "-\n");
+        host.ok(get, "/alt/x\n/alt/y\n");
+        host.ok(get, "");
+        host.fails(get, 1, "cannot open 'new/a': dataset does not exist");
+        let mut system = quiet(host);
+        assert_eq!(
+            system.received_mountpoint("new/a").expect("a path"),
+            Some("/alt/srv/r".to_string())
+        );
+        assert_eq!(system.received_mountpoint("new/a").expect("none"), None);
+        for _ in 0..3 {
+            assert!(system.received_mountpoint("new/a").is_err());
+        }
     }
 }

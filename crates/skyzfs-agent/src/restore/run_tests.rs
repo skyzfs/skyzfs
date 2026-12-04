@@ -69,6 +69,7 @@ fn ds(kind: Kind, local: &[(&str, &str)], snaps: &[(&str, u64, u64)]) -> Ds {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+        received: BTreeMap::new(),
         snaps: snaps
             .iter()
             .map(|(n, g, t)| (n.to_string(), *g, *t))
@@ -201,6 +202,11 @@ fn fact<'a>(f: &'a Fake, key: &str) -> Vec<&'a str> {
         .collect();
     assert_eq!(all.len(), 1, "fact {key}: {all:?}");
     all[0].split(' ').collect()
+}
+
+fn fact_none(f: &Fake, key: &str) -> bool {
+    let prefix = format!("fact {key} ");
+    !f.out.iter().any(|l| l.starts_with(&prefix))
 }
 
 fn names(f: &Fake) -> Vec<&str> {
@@ -371,6 +377,9 @@ fn each_control_of_the_rig_shows_in_the_result() {
         f.ds["new/a"].local.get("mountpoint").map(String::as_str),
         Some("/srv/a2")
     );
+    // Where it then mounts is not its place: a fact, not a failure.
+    let differ = fact(&f, "places_differ");
+    assert!(differ.contains(&"tank/a:/srv/a:/srv/a2"), "{differ:?}");
     // Mounted right after the import: named, at the import.
     let f = with(Controls {
         mount_early: true,
@@ -525,7 +534,7 @@ fn a_mount_point_read_under_the_altroot_is_not_set_again() {
     );
     // One set after t is still inherited away.
     assert!(
-        f.calls.contains(&"inherit mountpoint new/c".to_string()),
+        f.calls.contains(&"inherit -S mountpoint new/c".to_string()),
         "{:?}",
         f.calls
     );
@@ -797,9 +806,10 @@ fn a_parents_quota_is_none_before_a_member_moves_back_beneath_it() {
 fn a_thick_volume_grown_back_holds_no_reservation_while_frees_are_pending() {
     // Review of #230 at 1fa2b28: tank/v was shrunk after t. On a thick
     // volume, libzfs grows the refreservation with the volsize (the
-    // model refuses a volsize set on a volume that holds a
-    // refreservation while frees are pending), so the refreservation is
-    // `none` before the volsize is set, and t's after the frees.
+    // model refuses a volsize set on a thick volume, one whose
+    // refreservation equals its size, while frees are pending), so the
+    // refreservation is `none` before the volsize is set, and t's after
+    // the frees.
     let mut f = case();
     set_manifest_local(&mut f, "tank/v", "volsize", "2G");
     set_manifest_local(&mut f, "tank/v", "refreservation", "2G");
@@ -857,4 +867,303 @@ fn trees_whose_clones_depend_on_each_other_refuse_the_restore_before_the_log() {
     }
     run::restore(&mut f, &options()).expect("restored");
     assert_eq!(steps(&f), RESTORE_STEPS);
+}
+
+#[test]
+fn a_non_member_beneath_a_moved_member_is_its_own_tree() {
+    // Review of #230 at 238b932, S1: new/made/e/z lies beneath the
+    // member tank/e, which the aside moves out of new/made, and is a
+    // clone of new/kid@x, itself a clone of new/made/kid@s. Projected
+    // with its member, z leaves new/made and nothing depends both ways;
+    // left behind, new/made and new/kid would look like a cycle.
+    let mut f = case();
+    let fs = Kind::Filesystem;
+    if let Some(d) = f.ds.get_mut("new/made/kid") {
+        d.snaps = vec![("s".into(), 202, 47)];
+    }
+    if let Some(d) = f.ds.get_mut("new/kid") {
+        d.origin = Some("new/made/kid@s".into());
+    }
+    let mut z = ds(fs, &[], &[]);
+    z.origin = Some("new/kid@x".into());
+    f.ds.insert("new/made/e/z".into(), z);
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(steps(&f), RESTORE_STEPS);
+}
+
+#[test]
+fn a_cycle_through_a_renamed_origin_refuses_the_restore_before_the_log() {
+    // Review of #230 at 238b932, S1: new/a/x is a clone of new/kid@x,
+    // and new/kid/c of new/a/x@s2. The premises see it only with the
+    // origins renamed as the aside renames their datasets; refused
+    // before the log device is labelled.
+    let mut f = case();
+    let fs = Kind::Filesystem;
+    let mut x = ds(fs, &[], &[("s2", 203, 49)]);
+    x.origin = Some("new/kid@x".into());
+    f.ds.insert("new/a/x".into(), x);
+    let mut c = ds(fs, &[], &[]);
+    c.origin = Some("new/a/x@s2".into());
+    f.ds.insert("new/kid/c".into(), c);
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("depend on each other")),
+        "{e:?}"
+    );
+    assert_eq!(steps(&f), ["resolve", "clone", "rewrite", "import"]);
+    assert!(!f.calls.iter().any(|c| c.starts_with("add-log")));
+}
+
+fn set_clone_received(f: &mut Fake, ds: &str, k: &str, v: &str) {
+    if let Some(d) = f.ds.get_mut(ds) {
+        d.received.insert(k.into(), v.into());
+    }
+}
+
+#[test]
+fn a_received_limit_is_none_through_the_rollback_and_returned_with_inherit_s_after_the_frees() {
+    // Design §5.4 (the lead's ruling on #230's R1): a limit whose value
+    // was received (a pool received from a replica) is read with its
+    // source, set to none with the others before any rename, and after
+    // the rollbacks and the frees returned with `zfs inherit -S` where
+    // the manifest has no local value; a count limit the manifest lacks
+    // and that was not received stays at none.
+    let mut f = case();
+    set_clone_received(&mut f, "new/a", "quota", "5G");
+    // A received value hidden by a local one set after t.
+    set_clone_received(&mut f, "new/a", "refquota", "4G");
+    set_clone_local(&mut f, "new/a", "refquota", "2G");
+    set_clone_received(&mut f, "new/c", "filesystem_limit", "3");
+    set_clone_local(&mut f, "new/c", "snapshot_limit", "2");
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(steps(&f), RESTORE_STEPS);
+    let c = &f.calls;
+    let at = |line: &str| {
+        c.iter()
+            .position(|x| x == line)
+            .unwrap_or_else(|| panic!("{line}: {c:?}"))
+    };
+    let first_rename = c
+        .iter()
+        .position(|x| x.starts_with("rename "))
+        .expect("a rename");
+    for none in [
+        "set -u quota none new/a",
+        "set -u refquota none new/a",
+        "set -u filesystem_limit none new/c",
+        "set -u snapshot_limit none new/c",
+    ] {
+        assert!(at(none) < first_rename, "{none}: {c:?}");
+    }
+    let wait = c
+        .iter()
+        .rposition(|x| x == "wait-free new")
+        .expect("a wait");
+    let returned: Vec<&str> = c[wait + 1..]
+        .iter()
+        .map(String::as_str)
+        .filter(|x| x.starts_with("inherit "))
+        .collect();
+    assert_eq!(
+        returned,
+        [
+            "inherit -S quota new/a",
+            "inherit -S refquota new/a",
+            "inherit -S filesystem_limit new/c",
+        ]
+    );
+    assert_eq!(f.value("new/a", "quota"), "5G");
+    assert_eq!(f.value("new/a", "refquota"), "4G");
+    assert_eq!(f.value("new/c", "filesystem_limit"), "3");
+    assert_eq!(f.value("new/c", "snapshot_limit"), "none");
+    assert!(!f.ds["new/a"].local.contains_key("quota"));
+    assert_eq!(fact(&f, "limits_received"), ["3"]);
+    assert_eq!(fact(&f, "limits_returned"), ["3"]);
+    assert!(f
+        .pauses
+        .contains(&"space:filesystem_limit:new/c".to_string()));
+}
+
+#[test]
+fn a_received_limit_that_cannot_be_returned_ends_the_restore_naming_it() {
+    // Design §5.4: the received limit returned is the cut's and the
+    // content is t's, so a quota below what t uses is refused at the
+    // last step (the model refuses a quota of TIGHT returned). The
+    // restore ends with an error naming the dataset and the limit; the
+    // limits after it are still put back, and nothing is mounted.
+    let mut f = case();
+    set_clone_received(&mut f, "new/a", "quota", TIGHT);
+    set_clone_received(&mut f, "new/c", "snapshot_limit", "9");
+    set_manifest_local(&mut f, "tank/q", "refquota", "1G");
+    let e = run::restore(&mut f, &options()).expect_err("refused at the last step");
+    let Error::Failed(why) = &e else {
+        panic!("{e:?}")
+    };
+    assert!(why.contains("new/a quota (inherit -S quota"), "{why}");
+    assert!(why.contains("1 of the members' limits"), "{why}");
+    assert!(why.contains("left at none"), "{why}");
+    // The ones after it were tried and put back.
+    assert!(f.calls.contains(&"set -u refquota 1G new/q".to_string()));
+    assert!(f
+        .calls
+        .contains(&"inherit -S snapshot_limit new/c".to_string()));
+    assert_eq!(f.value("new/c", "snapshot_limit"), "9");
+    assert_eq!(f.value("new/a", "quota"), "none");
+    assert_eq!(fact(&f, "space_set"), ["1"]);
+    assert_eq!(fact(&f, "limits_returned"), ["1"]);
+    assert!(!steps(&f).contains(&"mount".to_string()));
+    assert!(f.mounts().is_empty(), "{:?}", f.mounts());
+}
+
+#[test]
+fn the_wait_for_the_frees_has_no_total_limit_while_freeing_falls() {
+    // Design §5.4: no total limit; the 300 s count from the last fall of
+    // the pool's `freeing`. 60 slices of 10 s, falling every 25.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/q", "quota", "2G");
+    set_clone_local(&mut f, "new/q", "quota", TIGHT);
+    f.free_slices = 60;
+    f.freeing = (0..=60u64).map(|i| Ok(1000 - 10 * (i / 25))).collect();
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(steps(&f), RESTORE_STEPS);
+    let waits = f.calls.iter().filter(|c| *c == "wait-free new").count();
+    assert_eq!(waits, 61);
+    let ns: u64 = fact(&f, "free_wait")[0].parse().expect("ns");
+    assert!(ns >= 600_000_000_000, "{ns}");
+    assert_eq!(
+        f.ds["new/q"].local.get("quota").map(String::as_str),
+        Some("2G")
+    );
+}
+
+#[test]
+fn the_wait_for_the_frees_fails_when_freeing_has_not_fallen_for_300_s() {
+    // It falls once, after the first slice, then rises and stays: the
+    // wait ends 300 s after that fall (a rise is not a fall), with an
+    // error, and no limit is put back.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/q", "quota", "2G");
+    set_clone_local(&mut f, "new/q", "quota", TIGHT);
+    f.free_slices = 1000;
+    f.freeing = [100, 90, 95].into_iter().map(Ok).collect();
+    let e = run::restore(&mut f, &options()).expect_err("stalled");
+    let Error::Failed(why) = &e else {
+        panic!("{e:?}")
+    };
+    assert!(why.contains("has not fallen for 300 s"), "{why}");
+    assert!(why.contains("left at none"), "{why}");
+    let waits = f.calls.iter().filter(|c| *c == "wait-free new").count();
+    assert_eq!(waits, 31, "one slice to the fall, then 30 of 10 s");
+    assert!(!f.calls.contains(&"set -u quota 2G new/q".to_string()));
+    assert!(fact_none(&f, "free_wait"));
+}
+
+#[test]
+fn a_failed_read_of_freeing_is_an_error_and_not_a_stall() {
+    let mut f = case();
+    f.free_slices = 5;
+    f.freeing = [
+        Ok(100),
+        Err(Error::Failed("zpool get freeing new: cannot open".into())),
+    ]
+    .into_iter()
+    .collect();
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w == "zpool get freeing new: cannot open"),
+        "{e:?}"
+    );
+    let waits = f.calls.iter().filter(|c| *c == "wait-free new").count();
+    assert_eq!(waits, 1, "the read after the first slice fails it");
+}
+
+/// The restore's and the browse's places of a member set apart by
+/// received mount points (design §5.4): the pool's root received one,
+/// tank/c received one and had a local one set after t, tank/d received
+/// one and was renamed after t, and tank/a's local value is the
+/// manifest's.
+fn received_places(f: &mut Fake) {
+    set_clone_received(f, "new", "mountpoint", "/top");
+    set_clone_received(f, "new/c", "mountpoint", "/recv/c");
+    set_clone_received(f, "new/d2", "mountpoint", "/recv/d");
+    set_clone_received(f, "new/a", "mountpoint", "/recv/a");
+}
+
+#[test]
+fn restore_and_browse_put_a_member_at_its_received_place_under_a_local_one_set_after_t() {
+    let want = [
+        "/alt/recv/c",
+        "/alt/recv/d",
+        "/alt/srv/a",
+        "/alt/srv/a/b",
+        "/alt/top",
+        "/alt/top/e",
+        "/alt/top/q",
+    ];
+    let mut f = case();
+    received_places(&mut f);
+    run::restore(&mut f, &options()).expect("restored");
+    let mut restored: Vec<(String, String)> = f
+        .mounts()
+        .into_iter()
+        .map(|(ds, p)| (ds.replacen("new", "tank", 1), p.display().to_string()))
+        .collect();
+    restored.sort_by(|a, b| a.1.cmp(&b.1));
+    let paths: Vec<&str> = restored.iter().map(|(_, p)| p.as_str()).collect();
+    assert_eq!(paths, want, "{restored:?}");
+    assert_eq!(
+        fact(&f, "places_received"),
+        ["4", "tank", "tank/a", "tank/c", "tank/d"]
+    );
+    assert!(fact_none(&f, "places_differ"));
+
+    let mut f = case();
+    received_places(&mut f);
+    run::browse(&mut f, &options()).expect("browsed");
+    let mut browsed: Vec<(String, String)> = f
+        .ro_mounts
+        .iter()
+        .map(|(s, p)| {
+            let ds = s.trim_end_matches("@t");
+            let name = match ds {
+                "new/d2" => "tank/d".to_string(),
+                "new/made/e" => "tank/e".to_string(),
+                _ => ds.replacen("new", "tank", 1),
+            };
+            (name, p.display().to_string())
+        })
+        .collect();
+    browsed.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(browsed, restored);
+    assert_eq!(
+        fact(&f, "places_received"),
+        ["4", "tank", "tank/a", "tank/c", "tank/d"]
+    );
+}
+
+#[test]
+fn a_member_zfs_would_mount_elsewhere_than_its_place_fails_the_mount_step_before_any_mount() {
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/e", "mountpoint", "none");
+    f.zfs_places.insert("new/q".into(), "/alt/other".into());
+    f.zfs_places.insert("new/n".into(), "none".into());
+    f.zfs_places.insert("new/e".into(), "/alt/tank/e".into());
+    let e = run::restore(&mut f, &options()).expect_err("the places differ");
+    let Error::Failed(text) = &e else {
+        panic!("{e:?}")
+    };
+    for part in [
+        "3 of the members",
+        "tank/q (its place /new/q, ZFS's /other)",
+        "tank/n (its place /new/n, ZFS's none)",
+        "tank/e (its place none, ZFS's /tank/e)",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(f.mounts().is_empty(), "{:?}", f.mounts());
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("mount ")),
+        "{:?}",
+        f.calls
+    );
 }

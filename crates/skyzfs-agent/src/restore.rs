@@ -41,10 +41,20 @@
 //!   `members N moved K FROM:TO...`, `members_missing N NAME...`,
 //!   `mounted_early N SOURCE=WHERE...` (what was mounted at a point
 //!   before the mount step, and the first point it was seen at),
-//!   `space_none N` (the space limits the members step set to `none`),
-//!   `rolled_back N`, `space_set N` (the manifest's space properties
-//!   set at the end of the rollback step, after `zpool wait -t free`)
-//!   and `mounted N by_canmount A explicit B`.
+//!   `space_none N` (the limits the members step set to `none`: the
+//!   four space limits and the two count limits, local or received),
+//!   `limits_received N` (the members' limits that have a received
+//!   value), `rolled_back N`, `free_wait NS` (how long the wait for the
+//!   pool's frees took, in ns), `space_set N` (the manifest's limits
+//!   set after the frees), `limits_returned N` (the received ones
+//!   returned with `zfs inherit -S`) and `mounted N by_canmount A
+//!   explicit B`. At the mount step of a restore and of a browse,
+//!   `places_received N NAME...`: the members whose dataset has a
+//!   received `mountpoint`, by manifest name (a local value in the
+//!   manifest still comes first; [`plan::member_places`]). Of a
+//!   restore, only under `--skip`, `places_differ N NAME:PLACE:ZFS...`:
+//!   the members that ZFS mounts elsewhere than their place. Without
+//!   `--skip` that ends the restore with an error before any mount.
 //! - `paused POINT` and `resumed POINT` (the test hook's pause, below).
 //!
 //! On standard error, at the end: a restore that is done says where its
@@ -74,12 +84,11 @@
 //!   there; it removes `FILE`, prints `resumed POINT` and goes on. The
 //!   points are the looks before the mount step: the step names import
 //!   to rollback, inside the members step `set:PROP:DATASET` after each
-//!   space limit set to `none`, inside the properties step
+//!   limit set to `none`, inside the properties step
 //!   `set:PROP:DATASET` and `inherit:PROP:DATASET` after each change,
-//!   and inside the rollback
-//!   step `space:PROP:DATASET` after each space property set (design
-//!   §5.4: nothing is mounted before the mount step; the rig looks
-//!   while paused). The wait has no limit.
+//!   and inside the rollback step `space:PROP:DATASET` after each limit
+//!   set or returned (design §5.4: nothing is mounted before the mount
+//!   step; the rig looks while paused). The wait has no limit.
 
 pub mod command;
 pub mod labels;
