@@ -89,7 +89,63 @@ ZFS counts a committed group's successful leaf writes. A group is excused only i
 
 ### 5. Plants, one at a time, at be2a66d
 
-PLANTS
+**41 plants at be2a66d: 38 caught and 3 survived.**
+
+Caught:
+
+- **`read_kstats`**, seven plants:
+  - `wrote` without the excused groups;
+  - `wrote` unsorted;
+  - the file name matched by prefix (`txgs-1.txt.bak` read);
+  - the error without its file name;
+  - a bad file skipped;
+  - the session's key kept as text;
+  - excused groups put under session 1.
+- **`kstat_groups`**, five plants:
+  - a short row skipped;
+  - only `writes` checked;
+  - only `nwritten` checked;
+  - a threshold of more than 4;
+  - groups that wrote nothing not skipped.
+- **`excused_line` and the table**, eight plants:
+  - `ok` always true;
+  - `ok` only with no excused group;
+  - `ok` only under `any`;
+  - an unknown name given `any`;
+  - `slog` given `none`;
+  - `multihost` given `any`;
+  - `DIFFERS` left out;
+  - the expectation moved back after the list.
+- **be2a66d's change**, five plants:
+  - the empty check put back on the committed groups;
+  - no empty check at all;
+  - an all-excused session passing whatever its cuts;
+  - the window from the committed groups whenever there are any;
+  - an all-excused session made the rig's error again.
+- **`cut_check.main`**, five plants:
+  - DIFFERS not failing the check;
+  - a fixed name in place of the recording's;
+  - `session_verdicts` without `wrote`;
+  - the controls' `session_verdicts` without `wrote`;
+  - the controls' `outside_kstat` without `wrote`.
+- **`cut_daemon_check.main`**, four plants:
+  - the same first three as in `cut_check.main`;
+  - `wrote` replaced by the trimmed `kstats`.
+- **The window**, four plants:
+  - taken from the committed groups only;
+  - its low end from the committed groups only;
+  - its high end from the committed groups only;
+  - `outside_kstat` ignoring `wrote`.
+
+Survived:
+
+- **M6: `rc` set back to 0 after the `if not excused_ok`.** This one is contrived. A source test cannot follow every assignment.
+- **D4: the no-flush groups trimmed from `wrote` too.** It is harmless (part 2).
+- **D6: the daemon `main` swallows the read error.** See S4.
+
+**The same set at 6ce14af:** 35 plants, the same three survived.
+
+**How they were run.** Each plant ran alone against the three suites. I ran a few batches side by side in two checkouts on one machine. Some suites then failed in tests unrelated to the plant, so I ran again, alone, every plant whose result could have come from that.
 
 **Tests at be2a66d:** `test_cut_check` (50), `test_cut_daemon_check` (105), `test_cut_daemon_main` (47), `test_publish_check` (48) and `test_cut_ref` (41): OK.
 
