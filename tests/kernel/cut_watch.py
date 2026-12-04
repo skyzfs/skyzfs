@@ -126,7 +126,7 @@ class Watcher:
         self.out, self.nodeb = out, nodeb
         self.base = ['--endpoint', endpoint, '--bucket', bucket, '--volume', volume]
         self.image = os.path.join(out, 'watch.img')
-        self.last = None        # (head, row) of the last cut fetched
+        self.last = None        # (head, row, commit, token) of the last cut fetched
         self.blocks = {}        # its blocks that are not zeros
         self.failures = {}      # node B's command -> its failures in a row
         self.settled = False    # the last look found nothing left to fetch

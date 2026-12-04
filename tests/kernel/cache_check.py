@@ -99,7 +99,16 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   upload_eviction stopped; INFO where node B moved no head, as nothing
   was put before the volume to refuse), nodesc_no_commit (head 20 s later is still
   node B's commit: C committed nothing onto a head that does not
-  descend from its base).
+  descend from its base), nodesc_row_v3 (the row node B read before its
+  commit, C's own, is of version 3 and names a token, as a cache
+  volume's head swap writes it since #212: FAILED for `row_token none`;
+  ERROR where node B printed no row_token line or one that is not 32 hex
+  digits, and where that row is still the seed's: C committed nothing,
+  course_uploads says so, and no row of C's is there to judge),
+  ctl_row_v2 (the seed's row, an ordinary volume's upload, must read
+  `row_token none`: CAUGHT, so the check is seen to tell a version 2
+  row from a version 3 one on rows the daemon wrote; FAILED where it
+  names a token; ERROR with no row_token line).
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
 The clone courses (clplain, clkill, clrefuse; clone-record.sh) are
@@ -554,6 +563,25 @@ def judge_nodesc(f):
                     f'{short(f.get("row_commit"))}: the course does not tell exact descent from the walk'))
     else:
         out.append(('nodesc_moved', 'ok', f'node B\'s commit {short(m)}, and its row names it'))
+    tok = f.get('c_row_token', 'missing')
+    if f.get('c_row_head') == f['seed_head']:
+        out.append(('nodesc_row_v3', 'ERROR', f'the row before node B\'s commit is still the seed\'s, head '
+                    f'{short(f["seed_head"])}: C committed nothing, and no row of C\'s is there to judge'))
+    elif re.fullmatch(r'[0-9a-f]{32}', tok):
+        out.append(('nodesc_row_v3', 'ok', f'C\'s row before node B\'s commit is of version 3, token {tok}'))
+    elif tok == 'none':
+        out.append(('nodesc_row_v3', 'FAILED', 'C\'s row before node B\'s commit names no token: not of version 3, '
+                    'as a cache volume\'s head swap writes it'))
+    else:
+        out.append(('nodesc_row_v3', 'ERROR', token_said(tok)))
+    seed_tok = f.get('seed_row_token', 'missing')
+    if seed_tok == 'none':
+        out.append(('ctl_row_v2', 'CAUGHT', 'the seed\'s row, an ordinary volume\'s upload, reads row_token none'))
+    elif re.fullmatch(r'[0-9a-f]{32}', seed_tok):
+        out.append(('ctl_row_v2', 'FAILED', f'the seed\'s row names token {seed_tok}: an ordinary volume\'s row of '
+                    'version 3, and the check is not seen to tell the versions apart'))
+    else:
+        out.append(('ctl_row_v2', 'ERROR', 'the seed\'s row: ' + token_said(seed_tok)))
     st = f['state']
     bad = []
     if not m:
@@ -576,6 +604,24 @@ def judge_nodesc(f):
                     f'head 20 s on {short(f["after_head"])}, node B\'s commit {short(m)}'
                     + ('' if ok else ': the cache volume committed onto a head not of its base')))
     return out
+
+
+def token_said(tok):
+    """The detail for a row_token line that is missing or malformed."""
+    if tok == 'missing':
+        return 'node B\'s row has no row_token line: a node B from before row version 3?'
+    return f'node B\'s row_token line is not 32 hex digits or none: {tok!r}'
+
+
+def row_token(text):
+    """node B's row -> its row_token: 32 hex digits, 'none', 'missing'
+    when there is no such line, or the line's text when it has more
+    than one field after the key."""
+    for ln in text.splitlines():
+        p = ln.split('\t')
+        if p[0] == 'row_token':
+            return p[1] if len(p) == 2 else '\t'.join(p[1:])
+    return 'missing'
 
 
 def judge_control(failed, imported, copies):
@@ -648,6 +694,7 @@ def kill_facts(rdir, cdir, name, dev_bytes):
 def nodesc_facts(rdir, cdir):
     f = start_facts(rdir, cdir)
     moved = row_commit = None
+    row = text(cdir, 'nodesc-row.txt')
     for ln in text(cdir, 'moved.txt').splitlines():
         p = ln.split('\t')
         if p[0] == 'head' and len(p) == 2 and HEX64.fullmatch(p[1]):
@@ -656,8 +703,9 @@ def nodesc_facts(rdir, cdir):
         p = ln.split('\t')
         if p[0] == 'row_commit' and len(p) == 2 and HEX64.fullmatch(p[1]):
             row_commit = p[1]
-    f.update(moved=moved, row_commit=row_commit, state=read_status(text(cdir, 'nodesc-status.txt')),
-             after_head=read_head(text(cdir, 'row-after.txt')))
+    f.update(moved=moved, row_commit=row_commit, c_row_token=row_token(row), c_row_head=read_head(row),
+             seed_row_token=row_token(text(cdir, 'seed-row.txt')),
+             state=read_status(text(cdir, 'nodesc-status.txt')), after_head=read_head(text(cdir, 'row-after.txt')))
     return f
 
 
