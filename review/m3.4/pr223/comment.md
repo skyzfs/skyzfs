@@ -28,7 +28,7 @@ It cannot be called ready to merge yet. CI on the head is not finished (list at 
   | slog | 5 of 29 | 1@4, 6@19, 7@21, 8@23, 29@60 |
   | stray | 2 of 17 | |
 
-  - **Which cuts these are.** Every record's first cut (group 4, the creation), its last cut (the export), and the cuts just after each import.
+  - **Which cuts these are.** Every record's first cut (group 4, the creation), its cut at each export (the last cut among them), and the cuts just after each import.
   - **What the refused cuts look like.** In all 40, L0 = L2 and L1 = L3 byte for byte, and the two pairs differ.
   - **ZFS opens them.** The fixtures' README records almost all of these cuts as opening as themselves, every one of slog's, config's and life's included. ZFS imports them: `vdev_label_read_config` takes the label with the highest `txg` it may.
 - **Effect.**
@@ -113,7 +113,7 @@ It cannot be called ready to merge yet. CI on the head is not finished (list at 
    - *What `lists ok` asserts.* It is printed after `spa_change_guid` and `txg_wait_synced` and before the export. It reads three things back from the MOS: the `spares` and `l2cache` objects, and the number of top-level vdevs in the MOS configuration that are logs and not holes. It asserts that all three are zero. The export that follows does not change them.
 3. **The build split.**
    - `skyzfs-reguid` and `skyzfs-reguid-unguarded` contain none of the trials functions (checked with `nm`).
-   - `build.sh`'s check refuses a planted `golden` subcommand. I planted one and the build failed as the description says.
+   - `build.sh`'s check works. I planted a `golden` subcommand in the production build that returns 0, and `build.sh` failed with exit 1: `skyzfs-reguid takes 'golden' (status 0): only run belongs in it`. On the clean build it passes.
    - What leaks the other way is in 8, and the environment in 6.
 4. **O_DIRECT.**
    - Only `#ifdef SKYZFS_REGUID_TRIALS` touches the descriptor's flags.
