@@ -192,7 +192,7 @@ Each fix was planted back out, one at a time. The suites catch every plant excep
 | | lint | success. It runs `test_clone_record.sh` (all passed), `test_clone_check.py` (42 OK), `test_cache_check.py` and `test_restore_check.py` (58 OK) |
 | | test | success |
 | | unit-arm64 | success |
-| coverage 47249607509 | coverage | CI_COV_PENDING |
+| coverage 47249607509 | coverage | still running when I wrote this (started 02:22Z) |
 | e2e 47249607308 | e2e-tier-a | success |
 | every other rig, the kernel probe, the five push runs | | cancelled by the author (S8) |
 
