@@ -835,13 +835,18 @@ E="lim 120 env LC_ALL=C zpool export p;"
 is "export_pool: exported at once" "$(exports)" "end;${E}done"
 is "export_pool: busy once, then exported" "$(exports "$B")" "end;${E}held 1 1;sleep 1;${E}done"
 is "export_pool: busy at every try" "$(exports "$B" "$B" "$B" "$B" "$B")" \
-    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}rig_error zpool export p failed (status 1, after 4 busy refusals)"
+    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}rig_error zpool export p failed (status 1, still busy after 5 refusals)"
 is "export_pool: any other failure is the rig's at once" "$(exports "1:cannot export 'p': no such pool")" \
     "end;${E}rig_error zpool export p failed (status 1)"
 is "export_pool: a time limit is the rig's at once" "$(exports "124:")" \
     "end;${E}rig_error zpool export p failed (status 124)"
 is "export_pool: busy, then another failure" "$(exports "$B" "1:cannot export 'p': I/O error")" \
-    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, after one busy refusal)"
+    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, after one busy refusal and then another failure)"
+# "still busy" only where the last try was refused (the review of #226, D3).
+is "export_pool: busy twice, then a time limit" "$(exports "$B" "$B" "124:")" \
+    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}rig_error zpool export p failed (status 124, after 2 busy refusals and then another failure)"
+is "export_pool: busy, another failure, busy is not tried again" "$(exports "$B" "1:cannot export 'p': I/O error" "$B")" \
+    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, after one busy refusal and then another failure)"
 # Only the export's own refusal is tried again (the review of #222, S1).
 is "export_pool: an unmount's busy is the rig's at once" \
     "$(exports "1:cannot unmount '/p': pool or dataset is busy")" \
@@ -962,7 +967,8 @@ is "export_pool: zpool's refusal is in the log" "$(exports_said "$B")" "cannot e
 bcheck=$(sed -n '/^busy_check() {$/,/^}$/p' "$SCRIPT")
 bfail=$(sed -n '/^busy_failed() {$/,/^}$/p' "$SCRIPT")
 is "busy_check and busy_failed are in the script" "$([ -n "$bcheck" ] && [ -n "$bfail" ] && echo yes)" yes
-# DIR [refused lines] [held released exported]: busy_check's status and lines.
+# DIR REFUSED HELD RELEASED EXPORTED [RELEASING]: busy_check's status
+# and lines (RELEASING is RELEASED less 0.1 unless given).
 busy_case() {
     local d=$T/busy/$1 k
     rm -rf "$d"; mkdir -p "$d"
@@ -970,6 +976,8 @@ busy_case() {
     [ "$3" = - ] || echo "$3" > "$d/busy-held"
     [ "$4" = - ] || echo "$4" > "$d/busy-released"
     [ "$5" = - ] || echo "$5" > "$d/busy-exported"
+    if [ -n "${6:-}" ]; then [ "$6" = - ] || echo "$6" > "$d/busy-releasing"
+    elif [ "$4" != - ]; then awk -v r="$4" 'BEGIN { printf "%.1f\n", r - 0.1 }' > "$d/busy-releasing"; fi
     (
         eval "$bcheck"
         rc=0; busy_check busy "$d" rec - 0 || rc=$?
@@ -978,12 +986,23 @@ busy_case() {
 }
 is "busy_check: refused, exported after the holder let go" "$(busy_case a 3 100.0 106.0 107.2)" \
     "0|busy_refused:PASS busy_after_release:PASS busy_record:INFO "
-is "busy_check: no refusal is the rig's error" "$(busy_case b 0 100.0 106.0 106.1)" \
-    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
-is "busy_check: exported while still held fails" "$(busy_case c 1 100.0 106.0 103.0)" \
-    "1|busy_refused:PASS busy_after_release:FAIL busy_record:INFO "
-is "busy_check: no release time is the rig's error" "$(busy_case d 2 100.0 - 107.0)|$(busy_case e 2 100.0 106.0 -)" \
-    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+# S1 of #226's review: busy_check ends 0 or 2, never 1.
+is "busy_check: no refusal is the rig's error, and the retry is NA" "$(busy_case b 0 100.0 106.0 106.1)" \
+    "2|busy_refused:ERROR busy_after_release:NA busy_record:INFO "
+is "busy_check: no refusal says how long the export took" "$(busy_case b 0 100.0 106.0 106.5 >/dev/null; sed -n 2p "$T/busy/b/results.tsv")" \
+    "busy_after_release	NA	no refusal, so no retry: the export ended 6.5 s after the hold and 0.5 s after the release"
+is "busy_check: exported after refusals while still held is the rig's error" "$(busy_case c 1 100.0 106.0 103.0)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+is "busy_check: no time is the rig's error" \
+    "$(busy_case d 2 100.0 - 107.0)|$(busy_case e 2 100.0 106.0 -)|$(busy_case e2 2 - 106.0 107.0)|$(busy_case e3 2 100.0 106.0 107.0 -)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+# S2: an export between the clear's two marks is neither.
+is "busy_check: exported while the handler was being cleared is the rig's error" \
+    "$(busy_case g 2 100.0 106.0 105.5 105.0)" "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+is "busy_check: the line says between the marks" "$(busy_case g 2 100.0 106.0 105.5 105.0 >/dev/null; sed -n 2p "$T/busy/g/results.tsv" | cut -f3 | cut -c1-57)" \
+    "exported while the handler was being cleared, between its"
+is "busy_check: 1 refused try" "$(busy_case h 1 100.0 106.0 107.0 >/dev/null; sed -n 1p "$T/busy/h/results.tsv" | cut -f3)" \
+    "1 refused try while the fault handler was in place"
 is "busy_check: the record's first line, tabs as spaces" "$(busy_case f 2 1 2 3 >/dev/null; sed -n 3p "$T/busy/f/results.tsv")" \
     "busy_record	INFO	1 1 mounts procs"
 # MESSAGE RELEASED: busy_failed's status and verdict.
@@ -1000,10 +1019,13 @@ busy_hook() {
     )
 }
 is "busy_failed: still refused after the holder let go is a verdict" \
-    "$(busy_hook "zpool export skzcut failed (status 1, after 4 busy refusals)" yes)" "1|busy_exported"
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)" "1|busy_exported"
 is "busy_failed: refused while still held, another failure, another pool: the rig's error" \
-    "$(busy_hook "zpool export skzcut failed (status 1, after 4 busy refusals)" -)/$(busy_hook "zpool export skzcut failed (status 124)" yes)/$(busy_hook "zpool export other failed (status 1, after one busy refusal)" yes)" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" -)/$(busy_hook "zpool export skzcut failed (status 124)" yes)/$(busy_hook "zpool export other failed (status 1, still busy after 5 refusals)" yes)" \
     "2|/2|/2|"
+# D3: a refusal and then another failure is not the retry's verdict.
+is "busy_failed: refused and then another failure is the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 124, after 4 busy refusals and then another failure)" yes)" "2|"
 # By name only: in KNOWN with and without uploads, never in ALL; its own check.
 is "busy: by name only, with its own check" \
     "$(grep -c '^BUSY_NAMED="busy"$' "$SCRIPT") $(grep -c '^KNOWN="\$ALL \$BUSY_NAMED"$' "$SCRIPT") $(grep -c 'CLONE_NAMED \$BUSY_NAMED"; }$' "$SCRIPT") $(grep -cE '^ALL=.*busy' "$SCRIPT") $(grep -c '^        busy) \[ "\$CHECK" = none \] || CHECK=busy_check ;;$' "$SCRIPT")" \
@@ -1011,14 +1033,74 @@ is "busy: by name only, with its own check" \
 is "rec_busy: holds, then exports under the hook, then waits for the holder" \
     "$(steps_of rec_busy '^    (ON_RIG_ERROR|export_pool|wait|BUSY_PID=)' | tr '\n' ';')" \
     'BUSY_PID=$!;ON_RIG_ERROR=busy_failed;export_pool;ON_RIG_ERROR="";wait "$BUSY_PID" || rig_error "zinject did not clear its fault handler: $(tail -c 300 "$RDIR/busy-inject.txt" | tr '"'"'\n'"'"' '"'"' '"'"')";BUSY_PID="";'
-# The holder: a handler on the pool's device, held, then cleared; a
-# zvol held open does not make the export refuse (run 47292557258).
-is "rec_busy: the holder adds a handler, sleeps, clears all" \
-    "$(steps_of rec_busy '^        (lim|sleep)' | tr '\n' ';')" \
-    'lim 30 zinject -d "$DEV" -D 1:16 "$POOL" > "$RDIR/busy-inject.txt" 2>&1 || exit 3;sleep "$BUSY_HOLD_S";lim 30 zinject -c all >> "$RDIR/busy-inject.txt" 2>&1 || exit 4;'
+# The holder: a handler on the pool's device, held, then its own id
+# cleared, with a mark on each side of the clear (the review of #226,
+# S2); a zvol held open does not make the export refuse (run
+# 47292557258). Run with zinject, date and sleep as fakes.
+bhold=$(sed -n '/^busy_hold() {$/,/^}$/p' "$SCRIPT")
+is "busy_hold is in the script, rec_busy runs it in the background" \
+    "$([ -n "$bhold" ] && echo yes) $(steps_of rec_busy '^    busy_hold &$' | wc -l)" "yes 1"
+# SAID [CLEAR_RC]: busy_hold's status, then what it did, in order.
+holds() {
+    local d=$T/busy/hold
+    rm -rf "$d"; mkdir -p "$d"
+    (
+        # shellcheck disable=SC2034 # read by the eval'd function
+        POOL=skzcut DEV=/dev/x RDIR=$d BUSY_HOLD_S=6
+        # shellcheck disable=SC2329 # the fakes are called by the eval'd function
+        lim() {
+            shift
+            echo "$*" >> "$d/steps"
+            if [ "$2" = -c ]; then echo cleared; return "${CLEAR_RC:-0}"; fi
+            printf '%s' "$SAID"
+        }
+        # The marks there are, the one being written included.
+        # shellcheck disable=SC2329
+        date() {
+            local m k=0
+            for m in busy-held busy-releasing busy-released; do [ ! -e "$d/$m" ] || k=$((k + 1)); done
+            echo "date > $k" >> "$d/steps"; echo 1.0
+        }
+        # shellcheck disable=SC2329
+        sleep() { echo "sleep $1" >> "$d/steps"; }
+        SAID=$1 CLEAR_RC=${2:-0}
+        eval "$bhold"
+        rc=0; busy_hold || rc=$?
+        echo "$rc|$(tr '\n' ';' < "$d/steps")|$(cd "$d" && for m in busy-*; do [ ! -e "$m" ] || printf '%s ' "$m"; done)"
+    )
+}
+ADDED='Added handler 7 with the following properties:
+  pool: skzcut
+'
+is "busy_hold: adds, marks held, sleeps, marks releasing, clears its own id, marks released" "$(holds "$ADDED")" \
+    '0|zinject -d /dev/x -D 1:16 skzcut;date > 1;sleep 6;date > 2;zinject -c 7;date > 3;|busy-held busy-inject.txt busy-released busy-releasing '
+is "busy_hold: no handler id is 5, with no mark" "$(holds 'something else')" \
+    '5|zinject -d /dev/x -D 1:16 skzcut;|busy-inject.txt '
+is "busy_hold: a failed clear is 4, with no released mark" "$(holds "$ADDED" 1)" \
+    '4|zinject -d /dev/x -D 1:16 skzcut;date > 1;sleep 6;date > 2;zinject -c 7;|busy-held busy-inject.txt busy-releasing '
+# S6 of #226's next look: the hold outlasts the first wait and ends
+# within the waits' sum, so the export is refused at least once and
+# exported before the retry gives up; the export waits for the hold.
+hold=$(sed -n 's/^BUSY_HOLD_S=\([0-9][0-9]*\)$/\1/p' "$SCRIPT")
+waits=$(sed -n 's/^EXPORT_WAITS="\([0-9 ]*\)"$/\1/p' "$SCRIPT")
+is "busy: the hold lies between the first wait and the waits' sum" \
+    "$(read -ra w <<< "$waits"; s=0; for x in "${w[@]}"; do s=$((s + x)); done
+       [ -n "$hold" ] && [ "${#w[@]}" -ge 2 ] && [ "$hold" -gt "${w[0]}" ] && [ "$hold" -lt "$s" ] && echo yes)" yes
+is "rec_busy: waits for the hold, then the rig's error without it, before the export" \
+    "$(steps_of rec_busy '^    (for k in|\[ -s "\$RDIR/busy-held" \] \|\||export_pool)' | sed 's/:.*//' | tr '\n' ';')" \
+    'for k in $(seq 1 60); do [ ! -s "$RDIR/busy-held" ] || break; sleep 0.5; done;[ -s "$RDIR/busy-held" ] || rig_error "zinject did not add a fault handler;export_pool;'
 is "rec_busy: no zvol" "$(steps_of rec_busy 'zvol|-V ' | wc -l)" 0
 is "cleanup kills the busy holder and clears the handlers" \
     "$(sed -n '/^cleanup() {$/,/^}$/p' "$SCRIPT" | grep -c 'kill "\$BUSY_PID".*zinject -c all .*|| true; }$')" 1
+# D4: each recording's end goes to recordings.tsv, after its status is
+# final (a command's failure made 2) and before WORST takes it.
+is "the main loop writes each recording's exit" \
+    "$(grep -B1 -A1 '^    printf '"'"'%s\\texit\\t%s\\n'"'"' "\$r" "\$rc" >> "\$OUT/recordings.tsv"$' "$SCRIPT" | sed 's/^ *//' | grep -v '^#')" \
+    'printf '"'"'%s\texit\t%s\n'"'"' "$r" "$rc" >> "$OUT/recordings.tsv"
+WORST=$(( rc > WORST ? rc : WORST ))'
+# S3: busy with no zinject is a missing feature (64), before any pool.
+is "busy needs zinject at the entry" \
+    "$(grep -c '^if \[\[ " \$RECS " == \*" busy "\* \]\] && ! command -v zinject > /dev/null; then$' "$SCRIPT") $(grep -c 'echo "busy needs zinject (Ubuntu.s package zfs-test)" >&2; exit 64$' "$SCRIPT")" "1 1"
 is "the workflow installs zinject for busy alone" \
     "$(grep -c '^          \*" busy "\*)$' "$KDIR/../../.github/workflows/skyzfs-cut-rig.yml") $(grep -c 'apt-get install -y --no-install-recommends zfs-test ' "$KDIR/../../.github/workflows/skyzfs-cut-rig.yml")" "1 1"
 

@@ -122,8 +122,8 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   descend from its base), nodesc_row_v3 (the row node B read before its
   commit, C's own, is of version 3 and names a token, as a cache
   volume's head swap writes it since #212: FAILED for `row_token none`,
-  which here can only be version 1, since a row that names no cut
-  (`row none`, an unreadable row) ends the course before node B's
+  which here is version 1 or 2 (node B prints it for both), since a row
+  that names no cut (`row none`, an unreadable row) ends the course before node B's
   commit with the verdict course_nodesc_row and that row in
   nodesc-row.txt (#220's review, D2); ERROR where node B printed no row_token line or one that is not 32 hex
   digits, and where that row is still the seed's while course_uploads

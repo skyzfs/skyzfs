@@ -9,11 +9,15 @@ TITLE is the heading's, "Cut rig (M2.T1)" by default; the node B rig
 A recording that was not checked (it ended in the rig's error before
 its check) shows what recordings.tsv says of it and the verdicts its
 course had recorded (NAME/verdicts.tsv or NAME/*/verdicts.tsv: PIN,
-what), which made the recording end 1 and not 2 (the review of #220,
-D2). Under the table, the exports that ZFS refused as busy, from each
-NAME/export-busy.tsv (cut-record.sh's export_pool, which tries again):
-how many, in which recordings, and whether one of them still ended the
-recording (#222's S3).
+what; the review of #220, D2). They show as FAILED only where the
+recording ended 1 (recordings.tsv's row "NAME exit N"); a recording that
+ended otherwise, or whose end is not recorded, shows them as NOT JUDGED
+(the review of #226, D4). Under the table, the exports that ZFS refused
+as busy, from each NAME/export-busy.tsv (cut-record.sh's export_pool,
+which tries again): how many, in which recordings, and whether one of
+them was still refused at its last try, which is the rig's error where
+the recording ended 2 and a verdict on the retry where it ended 1
+(#222's S3, the review of #226, D3 and D4).
 """
 import glob
 import json
@@ -38,22 +42,32 @@ def course_verdicts(out, n):
     return found
 
 
-def busy_exports(out, names, said):
+def ended(exits, n):
+    """How recording N ended, in words."""
+    return f'the recording ended {exits[n]}' if n in exits else 'the recording\'s end is not recorded'
+
+
+def busy_exports(out, names, said, exits):
     """The line under the table on exports refused as busy."""
-    refused, where, failed = 0, [], []
+    refused, where, failed, other = 0, [], [], []
     for n in names:
         path = os.path.join(out, n, 'export-busy.tsv')
         k = sum(1 for line in open(path, errors='replace') if line.strip()) if os.path.exists(path) else 0
         if k:
             refused += k
             where.append(f'{n} ({k})')
-        if any(m.startswith('zpool export') and 'busy refusal' in m for m in said.get(n, [])):
-            failed.append(n)
+        if any(m.startswith('zpool export') and 'still busy after' in m for m in said.get(n, [])):
+            what = {'1': 'a verdict on the retry', '2': 'the rig\'s error'}.get(exits.get(n), ended(exits, n))
+            failed.append(f'{n} ({what})')
+        if any(m.startswith('zpool export') and 'and then another failure' in m for m in said.get(n, [])):
+            other.append(n)
     if not refused:
         return 'Busy exports: none.'
-    end = (f'; still busy after every wait, the rig\'s error, in {", ".join(failed)}' if failed
-           else ', each exported when tried again')
-    return (f'Busy exports: {refused} refused tries in {", ".join(where)}{end}. '
+    end = ''.join([f'; still busy after every wait in {", ".join(failed)}' if failed else '',
+                   f'; refused and then failed otherwise in {", ".join(other)}' if other else '']) \
+        or ', each exported when tried again'
+    tries = 'refused try' if refused == 1 else 'refused tries'
+    return (f'Busy exports: {refused} {tries} in {", ".join(where)}{end}. '
             'What held the pool: NAME/export-busy.tsv.')
 
 
@@ -65,7 +79,7 @@ def main():
     if os.path.exists(zv):
         print(f"ZFS: {open(zv).read().strip().replace(chr(10), ', ')}; kernel {os.uname().release}\n")
     names = []
-    said = {}
+    said, exits = {}, {}
     rec = os.path.join(out, 'recordings.tsv')
     if os.path.exists(rec):
         for line in open(rec):
@@ -74,13 +88,18 @@ def main():
                 names.append(f[0])
             if len(f) == 3 and f[1] == 'rig error':
                 said.setdefault(f[0], []).append(f[2])
+            if len(f) == 3 and f[1] == 'exit':
+                exits[f[0]] = f[2]
     print('| recording | line | verdict | detail |\n|---|---|---|---|')
     for n in names:
         res = os.path.join(out, n, 'results.tsv')
         if not os.path.exists(res):
             print(f'| {n} | | NOT CHECKED | {cell("; ".join(said.get(n, [])))} |')
             for pin, what in course_verdicts(out, n):
-                print(f'| {n} | course_{pin} | FAILED | {cell(what)} |')
+                if exits.get(n) == '1':
+                    print(f'| {n} | course_{pin} | FAILED | {cell(what)} |')
+                else:
+                    print(f'| {n} | course_{pin} | NOT JUDGED | {cell(f"{ended(exits, n)}: {what}")} |')
             continue
         chk = os.path.join(out, n, 'check.json')
         took = json.load(open(chk)).get('seconds') if os.path.exists(chk) else None
@@ -90,7 +109,7 @@ def main():
                 print(f"| {n} | {f[0]} | {f[1]} | {cell(f[2])} |")
         if took is not None:
             print(f'| {n} | seconds | INFO | {took} |')
-    print(f'\n{busy_exports(out, names, said)}')
+    print(f'\n{busy_exports(out, names, said, exits)}')
 
 
 if __name__ == '__main__':

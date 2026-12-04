@@ -60,11 +60,25 @@ class Summary(unittest.TestCase):
     def test_a_recording_not_checked_shows_its_error_and_its_courses_verdicts(self):
         # D2 of #220's review: a course that recorded a verdict before
         # the rig's error ends 1; the summary says which verdict.
-        self.o.put('recordings.tsv', 'cnodesc\trig error\tno cut in the row before node B\'s commit: row none\n')
+        self.o.put('recordings.tsv', 'cnodesc\trig error\tno cut in the row before node B\'s commit: row none\n'
+                   'cnodesc\texit\t1\n')
         self.o.put('cnodesc/c/verdicts.tsv', 'nodesc_row\tC\'s row names no cut: row none\n')
         s = self.o.summary()
         self.assertIn('| cnodesc | | NOT CHECKED | no cut in the row before node B\'s commit: row none |', s)
         self.assertIn('| cnodesc | course_nodesc_row | FAILED | C\'s row names no cut: row none |', s)
+
+    def test_a_course_verdict_is_failed_only_where_the_recording_ended_1(self):
+        # D4 of #226's review: a verdict recorded by a recording that
+        # then ended 2 (the rig's error) was not what ended it.
+        self.o.put('recordings.tsv', 'busy\trig error\tzpool export skzcut failed (status 1)\nbusy\texit\t2\n'
+                   'cold\trig error\tzpool create failed\n')
+        self.o.put('busy/verdicts.tsv', 'busy_exported\tstill refused after the release\n')
+        self.o.put('cold/verdicts.tsv', 'cold_row\tno row\n')
+        s = self.o.summary()
+        self.assertIn('| busy | course_busy_exported | NOT JUDGED | the recording ended 2: still refused after the '
+                      'release |', s)
+        self.assertIn('| cold | course_cold_row | NOT JUDGED | the recording\'s end is not recorded: no row |', s)
+        self.assertNotIn('FAILED', s)
 
     def test_a_recording_not_checked_with_no_verdict(self):
         self.o.put('recordings.tsv', 'life\trig error\tzpool create failed\n')
@@ -86,11 +100,38 @@ class Summary(unittest.TestCase):
 
     def test_a_busy_export_that_ended_the_recording(self):
         self.o.put('recordings.tsv',
-                   'clkill\trig error\tzpool export skzcut failed (status 1, after 4 busy refusals)\n')
+                   'clkill\trig error\tzpool export skzcut failed (status 1, still busy after 5 refusals)\n'
+                   'clkill\texit\t2\n')
         self.o.put('clkill/export-busy.tsv', BUSY * 4)
         s = self.o.summary()
-        self.assertIn('Busy exports: 4 refused tries in clkill (4); still busy after every wait, the rig\'s error, in '
-                      'clkill.', s)
+        self.assertIn('Busy exports: 4 refused tries in clkill (4); still busy after every wait in '
+                      'clkill (the rig\'s error).', s)
+
+    def test_a_busy_export_that_was_a_verdict(self):
+        # D4: the busy course's hook ends 1, a verdict on the retry.
+        self.o.put('recordings.tsv',
+                   'busy\trig error\tzpool export skzcut failed (status 1, still busy after 5 refusals)\n'
+                   'busy\texit\t1\n')
+        self.o.put('busy/export-busy.tsv', BUSY * 4)
+        s = self.o.summary()
+        self.assertIn('still busy after every wait in busy (a verdict on the retry).', s)
+        self.assertNotIn('rig\'s error', s)
+
+    def test_one_refused_try(self):
+        # N5 of #226's review.
+        self.o.put('recordings.tsv', 'clkill\trecorded\t9 sessions\n')
+        self.o.put('clkill/results.tsv', 'x\tok\t\n')
+        self.o.put('clkill/export-busy.tsv', BUSY)
+        self.assertIn('Busy exports: 1 refused try in clkill (1), each exported', self.o.summary())
+
+    def test_a_refusal_and_then_another_failure_is_not_still_busy(self):
+        # D3 of #226's review.
+        self.o.put('recordings.tsv',
+                   'clkill\trig error\tzpool export skzcut failed (status 124, after one busy refusal and then '
+                   'another failure)\nclkill\texit\t2\n')
+        self.o.put('clkill/export-busy.tsv', BUSY)
+        s = self.o.summary()
+        self.assertIn('Busy exports: 1 refused try in clkill (1); refused and then failed otherwise in clkill.', s)
 
     def test_another_failed_export_is_not_counted_as_busy(self):
         self.o.put('recordings.tsv', 'clkill\trig error\tzpool export skzcut failed (status 1)\n')

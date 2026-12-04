@@ -1665,8 +1665,12 @@ ret_aold() {
         # given up (engine.rs, abandon: Abandoning saved, the line told,
         # then Abandon saved): read at the line alone, the record can
         # still say abandoning (run 47287916567). It is read once the
-        # trace has the point after that last save.
-        await_point "$CDIR/trace.tsv" $'\tabandon\tafter\t' 60 || true
+        # trace has the point after that last save. Its outcome goes to
+        # given-up.wait (0, or 1 at the limit), which the check names
+        # beside a record that is wrong (#226's next look, S4).
+        local waited=0
+        await_point "$CDIR/trace.tsv" $'\tabandon\tafter\t' 60 || waited=$?
+        echo "$waited" > "$CDIR/given-up.wait"
         adump given-up
     fi
     run_rounds_then_term publish 4

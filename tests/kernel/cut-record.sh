@@ -223,6 +223,11 @@ if [ "$UPLOAD" = 1 ]; then
 fi
 for v in "$VDEV_MB" "$LOG_MB" "$FILES"; do [[ $v =~ ^[0-9]+$ ]] || { echo "not a number: $v" >&2; exit 64; }; done
 for r in $RECS; do [[ " $KNOWN " == *" $r "* ]] || { echo "no recording $r (there are: $KNOWN)" >&2; exit 64; }; done
+# busy holds the pool with zinject, which only the cut rig installs (the
+# review of #226, S3).
+if [[ " $RECS " == *" busy "* ]] && ! command -v zinject > /dev/null; then
+    echo "busy needs zinject (Ubuntu's package zfs-test)" >&2; exit 64
+fi
 # The agent rig's courses and their checks of what they need.
 # shellcheck source=tests/kernel/agent-record.sh
 . "$HERE/agent-record.sh"
@@ -332,11 +337,18 @@ export_pool() {
         # The export's own refusal, word for word: an unmount's "pool or
         # dataset is busy" is another failure (the review of #222, S1).
         if [ -z "$w" ] || ! grep -qxF "cannot export '$POOL': pool is busy" "$err"; then
-            case $n in
-            0) ;;
-            1) rc="$rc, after one busy refusal" ;;
-            *) rc="$rc, after $n busy refusals" ;;
-            esac
+            # "still busy" only where the last try was itself refused: a
+            # refusal and then another failure is that failure (the
+            # review of #226, D3).
+            if grep -qxF "cannot export '$POOL': pool is busy" "$err"; then
+                rc="$rc, still busy after $((n + 1)) refusals"
+            else
+                case $n in
+                0) ;;
+                1) rc="$rc, after one busy refusal and then another failure" ;;
+                *) rc="$rc, after $n busy refusals and then another failure" ;;
+                esac
+            fi
             rig_error "zpool export $POOL failed (status $rc)"
         fi
         n=$((n + 1))
@@ -2304,25 +2316,37 @@ rec_full() {
 # (spa_export_common: EBUSY while spa_inject_ref is not 0), as the pool's
 # reference count did in run 47264183262. A zvol held open does not: on
 # ZFS 2.4.1 the export waits until it is closed (run 47292557258). The
-# holder clears its handler after BUSY_HOLD_S seconds, inside
-# EXPORT_WAITS' sum, so the export must succeed after at least one
-# refusal. zinject is in the package zfs-test, which the workflow
-# installs only when busy is asked for. The cut check judges pools of
-# files and is not run: busy_check judges the course.
+# holder clears its own handler (by the id zinject gave) after
+# BUSY_HOLD_S seconds, inside EXPORT_WAITS' sum, so the export must
+# succeed after at least one refusal. Its marks: busy-held once the
+# handler is in place, busy-releasing just before the clear and
+# busy-released once the clear has returned; an export between the last
+# two is read as neither (the review of #226, S2). zinject is in the
+# package zfs-test, which the workflow installs only when busy is asked
+# for. The cut check judges pools of files and is not run: busy_check
+# judges the course.
 BUSY_HOLD_S=6
 BUSY_PID=""
+# The holder, run in the background: 3 when zinject did not add the
+# handler, 5 when it did not say its id, 4 when the clear failed.
+busy_hold() {
+    local id
+    lim 30 zinject -d "$DEV" -D 1:16 "$POOL" > "$RDIR/busy-inject.txt" 2>&1 || return 3
+    # zinject's "Added handler N with the following properties:".
+    id=$(sed -n 's/^Added handler \([0-9][0-9]*\) .*/\1/p' "$RDIR/busy-inject.txt" | head -n 1)
+    [ -n "$id" ] || return 5
+    date +%s.%N > "$RDIR/busy-held"
+    sleep "$BUSY_HOLD_S"
+    date +%s.%N > "$RDIR/busy-releasing"
+    lim 30 zinject -c "$id" >> "$RDIR/busy-inject.txt" 2>&1 || return 4
+    date +%s.%N > "$RDIR/busy-released"
+}
 rec_busy() {
     local k
     create_pool
     load 1
-    rm -f "$RDIR/busy-held" "$RDIR/busy-released"
-    (
-        lim 30 zinject -d "$DEV" -D 1:16 "$POOL" > "$RDIR/busy-inject.txt" 2>&1 || exit 3
-        date +%s.%N > "$RDIR/busy-held"
-        sleep "$BUSY_HOLD_S"
-        lim 30 zinject -c all >> "$RDIR/busy-inject.txt" 2>&1 || exit 4
-        date +%s.%N > "$RDIR/busy-released"
-    ) &
+    rm -f "$RDIR/busy-held" "$RDIR/busy-releasing" "$RDIR/busy-released"
+    busy_hold &
     BUSY_PID=$!
     for k in $(seq 1 60); do [ ! -s "$RDIR/busy-held" ] || break; sleep 0.5; done
     [ -s "$RDIR/busy-held" ] || rig_error "zinject did not add a fault handler: $(head -c 300 "$RDIR/busy-inject.txt" | tr '\n' ' ')"
@@ -2333,12 +2357,13 @@ rec_busy() {
     wait "$BUSY_PID" || rig_error "zinject did not clear its fault handler: $(tail -c 300 "$RDIR/busy-inject.txt" | tr '\n' ' ')"
     BUSY_PID=""
 }
-# MESSAGE: an export that failed while the course held the pool. Still
-# refused once the holder had let go, it is the retry's failure, a
-# verdict (1); anything else is the rig's error (2).
+# MESSAGE: an export that failed while the course held the pool. Its
+# last try still refused once the holder had let go, it is the retry's
+# failure, a verdict (1); anything else is the rig's error (2), a
+# refusal followed by another failure included (the review of #226, D3).
 busy_failed() {
     case $1 in
-    "zpool export $POOL failed (status "*"busy refusal"*)
+    "zpool export $POOL failed (status "*", still busy after "*" refusals)")
         if [ -s "$RDIR/busy-released" ]; then
             printf 'busy_exported\t%s, still refused after the holder let go\n' "$1" >> "$RDIR/verdicts.tsv"
             return 1
@@ -2347,31 +2372,48 @@ busy_failed() {
     return 2
 }
 # NAME RDIR ...: the busy course's check, in place of the cut check's
-# (end() gives it the same arguments). Lines to RDIR/results.tsv; exit 1
-# on a FAIL, 2 when the course did not hold the pool (its premise).
+# (end() gives it the same arguments). Lines to RDIR/results.tsv. It
+# ends 0 or 2: the retry's own failure is busy_failed's verdict, and
+# anything else here says the course did not hold the pool as it meant
+# to (its premise; the review of #226, S1): no refusal (the retry did
+# not run, so busy_after_release is NA, with how long the export took),
+# an export before the clear's first mark (ZFS exported with the
+# handler in place, or the marks are off), or one between the clear's
+# two marks (neither).
 busy_check() {
-    local d=$2 refused=0 rc=0 first held released exported
+    local d=$2 refused=0 rc=0 first held releasing released exported
     [ ! -s "$d/export-busy.tsv" ] || refused=$(grep -c . "$d/export-busy.tsv")
     held=$(cat "$d/busy-held" 2>/dev/null || echo none)
+    releasing=$(cat "$d/busy-releasing" 2>/dev/null || echo none)
     released=$(cat "$d/busy-released" 2>/dev/null || echo none)
     exported=$(cat "$d/busy-exported" 2>/dev/null || echo none)
     : > "$d/results.tsv"
-    if [ "$refused" -ge 1 ]; then
+    if [ "$refused" = 1 ]; then
+        printf 'busy_refused\tPASS\t1 refused try while the fault handler was in place\n' >> "$d/results.tsv"
+    elif [ "$refused" -ge 2 ]; then
         printf 'busy_refused\tPASS\t%s refused tries while the fault handler was in place\n' "$refused" >> "$d/results.tsv"
     else
-        printf 'busy_refused\tERROR\tno export was refused: the course did not hold the pool, the rig'"'"'s error\n' >> "$d/results.tsv"
+        printf 'busy_refused\tERROR\tno export was refused: the handler did not hold the pool, the rig'"'"'s error\n' >> "$d/results.tsv"
         rc=2
     fi
-    if [ "$released" = none ] || [ "$exported" = none ]; then
-        printf 'busy_after_release\tERROR\tno time (held %s, released %s, exported %s)\n' "$held" "$released" "$exported" >> "$d/results.tsv"
+    if [ "$held" = none ] || [ "$releasing" = none ] || [ "$released" = none ] || [ "$exported" = none ]; then
+        printf 'busy_after_release\tERROR\tno time (held %s, releasing %s, released %s, exported %s)\n' \
+            "$held" "$releasing" "$released" "$exported" >> "$d/results.tsv"
         rc=2
+    elif [ "$refused" = 0 ]; then
+        printf 'busy_after_release\tNA\tno refusal, so no retry: the export ended %.1f s after the hold and %.1f s after the release\n' \
+            "$(awk -v h="$held" -v e="$exported" 'BEGIN { print e - h }')" \
+            "$(awk -v r="$released" -v e="$exported" 'BEGIN { print e - r }')" >> "$d/results.tsv"
     elif awk -v r="$released" -v e="$exported" 'BEGIN { exit !(e >= r) }'; then
         printf 'busy_after_release\tPASS\texported %.1f s after the holder let go\n' \
             "$(awk -v r="$released" -v e="$exported" 'BEGIN { print e - r }')" >> "$d/results.tsv"
+    elif awk -v r="$releasing" -v e="$exported" 'BEGIN { exit !(e >= r) }'; then
+        printf 'busy_after_release\tERROR\texported while the handler was being cleared, between its two marks: neither before nor after, the rig'"'"'s error\n' >> "$d/results.tsv"
+        rc=2
     else
-        printf 'busy_after_release\tFAIL\texported %.1f s before the holder let go\n' \
-            "$(awk -v r="$released" -v e="$exported" 'BEGIN { print r - e }')" >> "$d/results.tsv"
-        [ "$rc" = 2 ] || rc=1
+        printf 'busy_after_release\tERROR\texported %.1f s before the handler was cleared, after refusals: ZFS exported with the handler in place, or the marks are off, the rig'"'"'s error\n' \
+            "$(awk -v r="$releasing" -v e="$exported" 'BEGIN { print r - e }')" >> "$d/results.tsv"
+        rc=2
     fi
     first=$(head -n 1 "$d/export-busy.tsv" 2>/dev/null | tr '\t|' ' /' | cut -c1-300)
     printf 'busy_record\tINFO\t%s\n' "${first:-none}" >> "$d/results.tsv"
@@ -2431,6 +2473,8 @@ for r in $RECS; do
         printf '%s\trig error\ta command failed (status %s); the job log names it\n' "$r" "$rc" >> "$OUT/recordings.tsv"
         rc=2
     fi
+    # How the recording ended, for the summary (the review of #226, D4).
+    printf '%s\texit\t%s\n' "$r" "$rc" >> "$OUT/recordings.tsv"
     WORST=$(( rc > WORST ? rc : WORST ))
 done
 log "done: worst exit $WORST"

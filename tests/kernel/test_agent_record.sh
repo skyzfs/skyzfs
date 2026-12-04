@@ -1665,6 +1665,12 @@ is "A-old: frozen, too old at 8 s, the thaw after round 1, the dump after the gi
 is "A-old: no point after the save within its bound: the dump all the same" \
     "$(POINT_RC=1 rtscen aold 0/0 "" --trace-points x | cut -d';' -f6-8)" \
     "await_point trace.tsv ~abandon~after~ 60;adump given-up;rrtt publish 4"
+# S4 and S5 of #226's next look: the wait's outcome is kept, and a wait
+# that runs out does not end the course under errexit.
+is "A-old: the wait's outcome is kept, 1 at the limit and 0 at the point" \
+    "$(POINT_RC=1 rtscen aold 0/0 "" --trace-points x > /dev/null; cat "$T/rs/rs/given-up.wait")/$(rtscen aold 0/0 "" --trace-points x > /dev/null; cat "$T/rs/rs/given-up.wait")" "1/0"
+is "A-old: a wait that runs out under errexit: the course goes on" \
+    "$(set -e; POINT_RC=1 rtscen aold 0/0 "" --trace-points x | cut -d';' -f7-8)" "adump given-up;rrtt publish 4"
 is "A-old: no round 1, no thaw (recover thaws)" "$(rtscen aold 1/0 "" --trace-points x)" \
     "freeze;abg publish run --every-s 10 --age-max-s 8 --abandoned-keep-s 5 --trace-points x;await_rounds publish 1 120;rrtt publish 4; hold="
 is "A-nothing: killed, given up, the dump, the run three rounds, traced" \

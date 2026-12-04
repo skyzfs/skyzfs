@@ -12,7 +12,11 @@ name: skyzfs-cut-rig
 # read-only; the cuts of each session are the groups ZFS committed. Five
 # wrong cuts must do what `EXPECTED` in cut_check.py says. Exit 1 is a
 # verdict (a cut that is not a complete pool is a finding about the
-# design), exit 2 the rig's own error.
+# design), exit 2 the rig's own error. The recording busy (by name
+# only) is the exception: its exit 1 is a verdict on the rig's own
+# retry of a busy export (cut-record.sh's export_pool), not on the
+# design; busy needs zinject, which this workflow alone installs, and
+# elsewhere it ends 64.
 #
 # Each recording's fixture for the daemon's parser (M2.1) is in the
 # artifact, under NAME/fixture (format: tests/fixtures/pools/README.md).

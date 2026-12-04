@@ -157,7 +157,9 @@ A-old (store frozen; --age-max-s 8 --abandoned-keep-s 5):
   too-old`, t1 the name round 1 began (the give-up comes in the round
   after the one whose settle outlived the age: round 1's or round 2's).
 - pin_A-old_left: the record had t1 given up as too-old, left with its
-  members (left=members:N, N >= 1).
+  members (left=members:N, N >= 1). A FAILED line says whether the
+  record was read after the point `abandon after` or with none in the
+  trace within 60 s (given-up.wait).
 - pin_A-old_retired: `retired t1` once, in a round after the one that
   gave it up, and no `forgotten t1`; the record keeps no t1.
 
@@ -871,8 +873,13 @@ def judge_a_old(c, k, j):
     t1 = ab[0]['name']
     g = read_dump(c.text('given-up.txt'))['abandoned'].get(t1, {})
     left = g.get('left', '')
+    # The course read the record once the trace had `abandon after`, or
+    # after 60 s without it (#226's next look, S4).
+    waited = {'0': 'read after the point `abandon after`',
+              '1': 'read with no `abandon after` in the trace within 60 s'}.get(
+        c.text('given-up.wait', need=False).strip(), 'the wait for `abandon after` not recorded')
     j.holds('pin_A-old_left', [] if g.get('why') == 'too-old' and re.fullmatch(r'members:[1-9][0-9]*', left) else
-            [f'the record had {t1} given up why={g.get("why", "-")} left={left or "-"}'], 'server',
+            [f'the record had {t1} given up why={g.get("why", "-")} left={left or "-"} ({waited})'], 'server',
             f'{t1} given up why=too-old left={left}')
     r = named(k['lines'], 'retired', t1)
     bad = [] if len(r) == 1 and r[0]['round'] > ab[0]['round'] else \
