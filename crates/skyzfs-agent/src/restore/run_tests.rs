@@ -1444,3 +1444,66 @@ fn a_browse_mounts_a_parent_spelt_with_repeated_slashes_before_its_children() {
     };
     assert!(at("new/a@t") < at("new/c@t"), "{got:?}");
 }
+
+#[test]
+fn a_received_count_limit_of_none_hidden_after_t_is_returned_unless_the_feature_is_disabled() {
+    // Review of #230 at ffcbcae, P2: a received snapshot_limit of none
+    // at t, a local 7 set over it after t, and none in the manifest.
+    // The restore clears the 7 and returns the received none, so that
+    // the source is `received` as at t and a later receive of a limit
+    // takes effect.
+    let mut f = case();
+    set_clone_received(&mut f, "new/c", "snapshot_limit", "none");
+    set_clone_local(&mut f, "new/c", "snapshot_limit", "7");
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(
+        f.calls
+            .contains(&"inherit -S snapshot_limit new/c".to_string()),
+        "{:?}",
+        f.calls
+    );
+    let source = |f: &Fake| {
+        f.ds.get("new/c")
+            .map(|d| d.local.contains_key("snapshot_limit"))
+            .expect("new/c")
+    };
+    assert!(!source(&f), "left local");
+    assert_eq!(f.value("new/c", "snapshot_limit"), "none");
+    assert_eq!(fact(&f, "limits_returned"), ["1"]);
+    // The later receive.
+    set_clone_received(&mut f, "new/c", "snapshot_limit", "3");
+    assert_eq!(f.value("new/c", "snapshot_limit"), "3");
+
+    // Where the pool's feature@filesystem_limits is disabled, `inherit
+    // -S` of a count limit fails (ENOTSUP); the value in force is none
+    // either way, so it is left local and the restore is not refused.
+    // (A local none is all ZFS lets a pool without the feature set.)
+    let mut f = case();
+    f.features
+        .insert("filesystem_limits".into(), "disabled".into());
+    set_clone_received(&mut f, "new/c", "snapshot_limit", "none");
+    set_clone_local(&mut f, "new/c", "snapshot_limit", "none");
+    set_clone_received(&mut f, "new/a", "filesystem_limit", "none");
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(
+        !f.calls
+            .iter()
+            .any(|c| c.starts_with("inherit -S snapshot_limit")
+                || c.starts_with("inherit -S filesystem_limit")),
+        "{:?}",
+        f.calls
+    );
+    assert_eq!(f.value("new/c", "snapshot_limit"), "none");
+    assert_eq!(fact(&f, "limits_returned"), ["0"]);
+    // The feature is read once, and only for a received none.
+    let reads = |f: &Fake| {
+        f.calls
+            .iter()
+            .filter(|c| c.as_str() == "feature filesystem_limits new")
+            .count()
+    };
+    assert_eq!(reads(&f), 2, "the premise's read and the members step's");
+    let mut f = case();
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(reads(&f), 1, "{:?}", f.calls);
+}

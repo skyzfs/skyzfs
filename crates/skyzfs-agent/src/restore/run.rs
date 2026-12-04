@@ -472,10 +472,12 @@ impl<'a, O: Ops> Run<'a, O> {
     /// does not revert is refused before the log device is added.
     /// `inherit -S` of a count limit activates the pool's
     /// `feature@filesystem_limits` and fails (ENOTSUP) where it is
-    /// disabled. A received count limit of none is not returned
-    /// ([`Run::restore_members`]), and by OpenZFS's source a pool with
-    /// the feature disabled cannot hold another, so this refusal is for
-    /// what the source rules out (review of #230 at a808d58, F5).
+    /// disabled. There a received count limit of none is left as it is
+    /// and not returned, since the value in force is none either way
+    /// (the members step; review of #230 at ffcbcae, P2), and by
+    /// OpenZFS's source a pool with the feature disabled cannot hold
+    /// another, so this refusal is for what the source rules out
+    /// (review of #230 at a808d58, F5).
     fn count_limits_returnable(&mut self, m: &Manifest, found: &[Found]) -> Result<(), Error> {
         let state = self.ops.feature(&self.o.pool, "filesystem_limits")?;
         if state != "disabled" {
@@ -568,6 +570,8 @@ impl<'a, O: Ops> Run<'a, O> {
         let unmounted = !self.o.controls.unguarded;
         let mut cleared = 0usize;
         let mut received: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // Read once, and only for a received count limit of none.
+        let mut limits_disabled: Option<bool> = None;
         for f in &found {
             let have = self.ops.limits(&f.dataset)?;
             for k in plan::LIMITS {
@@ -576,13 +580,32 @@ impl<'a, O: Ops> Run<'a, O> {
                 };
                 // Only a received value in force, or hidden by a local
                 // one alone, is returned (`plan::in_force`). A received
-                // count limit of none has nothing to give back, and
-                // `inherit -S` of one fails where the pool's
-                // feature@filesystem_limits is disabled (review of #230
-                // at a808d58, F5): it is not returned.
-                let returned = l.received_in_force().is_some_and(|v| {
-                    !(plan::COUNT_LIMITS.contains(&k) && plan::no_limit(k, v.as_bytes()))
-                });
+                // count limit of none is returned too, so that its
+                // source is `received` again as at t and a later
+                // receive of a limit takes effect (review of #230 at
+                // ffcbcae, P2), except where the pool's
+                // feature@filesystem_limits is disabled: `inherit -S` of
+                // a count limit fails there with ENOTSUP (review of #230
+                // at a808d58, F5), and the value in force is none
+                // either way, so it is left local and not refused.
+                let returned = match l.received_in_force() {
+                    None => false,
+                    Some(v)
+                        if plan::COUNT_LIMITS.contains(&k) && plan::no_limit(k, v.as_bytes()) =>
+                    {
+                        let disabled = match limits_disabled {
+                            Some(d) => d,
+                            None => {
+                                let d = self.ops.feature(&self.o.pool, "filesystem_limits")?
+                                    == "disabled";
+                                limits_disabled = Some(d);
+                                d
+                            }
+                        };
+                        !disabled
+                    }
+                    Some(_) => true,
+                };
                 if returned {
                     received
                         .entry(f.name.clone())
