@@ -2418,7 +2418,7 @@ busy_failed() {
 # A try begun before the clear returned that returned after its first
 # mark is neither: the rig's error.
 busy_check() {
-    local d=$2 refused=0 inside=0 rc=0 first held releasing released exported began
+    local d=$2 refused=0 inside=0 rc=0 first held releasing released exported began backward
     [ ! -s "$d/export-busy.tsv" ] || refused=$(grep -c . "$d/export-busy.tsv")
     held=$(cat "$d/busy-held" 2>/dev/null || echo none)
     releasing=$(cat "$d/busy-releasing" 2>/dev/null || echo none)
@@ -2429,9 +2429,12 @@ busy_check() {
         began=$(cut -f1 "$d/busy-exported")
         exported=$(cut -f2 "$d/busy-exported")
     fi
+    # A try's two times come from date: one that returned before it began
+    # (a clock stepped back) shows nothing about the order (Astra on #226).
+    backward=$( { [ "$exported" != none ] && awk -v b="$began" -v e="$exported" 'BEGIN { exit !(e < b) }' && echo yes; } || true)
     [ "$refused" = 0 ] || inside=$(awk -F '\t' -v h="$held" -v r="$releasing" '
         BEGIN { num = "^[0-9]+(\\.[0-9]+)?$" }
-        h ~ num && r ~ num && $7 ~ num && $8 ~ num && $7 + 0 >= h + 0 && $8 + 0 < r + 0 { k++ }
+        h ~ num && r ~ num && $7 ~ num && $8 ~ num && $7 + 0 <= $8 + 0 && $7 + 0 >= h + 0 && $8 + 0 < r + 0 { k++ }
         END { print k + 0 }' "$d/export-busy.tsv")
     : > "$d/results.tsv"
     if [ "$refused" = 0 ]; then
@@ -2448,6 +2451,10 @@ busy_check() {
     if [ "$held" = none ] || [ "$releasing" = none ] || [ "$released" = none ] || [ "$exported" = none ]; then
         printf 'busy_after_release\tERROR\tno time (held %s, releasing %s, released %s, exported %s, begun %s)\n' \
             "$held" "$releasing" "$released" "$exported" "$began" >> "$d/results.tsv"
+        rc=2
+    elif [ -n "$backward" ]; then
+        printf 'busy_after_release\tERROR\tthe successful try returned before it began (begun %s, returned %s): its times show no order, the rig'"'"'s error\n' \
+            "$began" "$exported" >> "$d/results.tsv"
         rc=2
     elif [ "$refused" = 0 ]; then
         printf 'busy_after_release\tNA\tno refusal, so no retry: the export ended %.1f s after the hold and %.1f s after the release\n' \

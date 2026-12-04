@@ -1088,6 +1088,18 @@ is "busy_check: a row from before the return was kept is not counted" \
 is "busy_check: counts a refusal begun and returned inside the hold beside one that spans the clear" \
     "$(BUSY_AT="101.0 105.0" BUSY_BACK="101.5 107.0" busy_case p 2 100.0 106.0 108.5 105.5 >/dev/null; sed -n 1p "$T/busy/p/results.tsv")" \
     "busy_refused	PASS	1 of 2 refused tries begun and refused while the fault handler was in place"
+# Astra on 5b1341d: the times come from date, and a clock stepped back can
+# put a try's return before its start. Such a successful try shows no
+# order, and such a refusal is not counted inside the hold.
+is "busy_check: a successful try that returned before it began is the rig's error" \
+    "$(BUSY_EXPORT_AT=107.0 busy_case u 2 100.0 106.0 104.0)|$(sed -n 2p "$T/busy/u/results.tsv" | cut -f3 | cut -c1-55)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |the successful try returned before it began (begun 107."
+is "busy_check: a refusal that returned before it began is not inside the hold" \
+    "$(BUSY_AT="107.0 102.0" BUSY_BACK="101.0 102.5" busy_case v 2 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/v/results.tsv")" \
+    "busy_refused	PASS	1 of 2 refused tries begun and refused while the fault handler was in place"
+is "busy_check: refusals that all returned before they began are the rig's error" \
+    "$(BUSY_AT="107.0" BUSY_BACK="101.0" busy_case w 1 100.0 106.0 108.5)" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
 # MESSAGE RELEASED [TRY_AT]: busy_failed's status and verdict; the clear
 # returned at 106.0, the last try began at TRY_AT (107.0 by default).
 busy_hook() {
