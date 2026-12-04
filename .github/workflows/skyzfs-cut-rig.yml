@@ -27,7 +27,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-24.04","ubuntu-26.04-arm","ubuntu-24.04-arm"]'
       recordings:
-        description: "recordings, separated by spaces (life slog rewind rewindsync rewindf multihost config stray autotrim full); empty: all. By name only: busy (an open zvol makes the export retry run)"
+        description: "recordings, separated by spaces (life slog rewind rewindsync rewindf multihost config stray autotrim full); empty: all. By name only: busy (a zinject fault handler makes the export retry run)"
         default: ""
   pull_request:
     paths:
@@ -77,6 +77,8 @@ jobs:
       - name: Package mirrors
         run: bash tests/lib/apt-fallback.sh
       - name: Install ZFS
+        env:
+          RECORDINGS: ${{ inputs.recordings || '' }}
         run: |
           . tests/lib/net-try.sh
           mkdir -p cut-out
@@ -86,6 +88,16 @@ jobs:
               echo "Installing ZFS failed in $NET_TRIES tries: $(net_why cut-out/setup-apt.log)"; } > cut-out/summary.md
             exit 2
           fi
+          # zinject, for the busy course alone (cut-record.sh, rec_busy).
+          case " $RECORDINGS " in
+          *" busy "*)
+            if ! net_try sudo apt-get install -y --no-install-recommends zfs-test >> cut-out/setup-apt.log 2>&1; then
+              tail -n 40 cut-out/setup-apt.log
+              { echo "## Cut rig: the rig's own error, not a verdict"; echo
+                echo "Installing zfs-test (zinject) failed in $NET_TRIES tries: $(net_why cut-out/setup-apt.log)"; } > cut-out/summary.md
+              exit 2
+            fi ;;
+          esac
           sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
           sudo modprobe zfs
           sudo modprobe dm_log_writes

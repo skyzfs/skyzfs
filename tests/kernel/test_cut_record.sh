@@ -1006,9 +1006,17 @@ is "busy: by name only, with its own check" \
     "1 1 1 0 1"
 is "rec_busy: holds, then exports under the hook, then waits for the holder" \
     "$(steps_of rec_busy '^    (ON_RIG_ERROR|export_pool|wait|BUSY_PID=)' | tr '\n' ';')" \
-    'BUSY_PID=$!;ON_RIG_ERROR=busy_failed;export_pool;ON_RIG_ERROR="";wait "$BUSY_PID" || rig_error "the holder of $dev failed";BUSY_PID="";'
-is "rec_busy: the holder's sleep does not keep the zvol" "$(steps_of rec_busy '^        sleep ')" 'sleep "$BUSY_HOLD_S" 3<&-'
-is "cleanup kills the busy holder" "$(sed -n '/^cleanup() {$/,/^}$/p' "$SCRIPT" | grep -c 'kill "\$BUSY_PID"')" 1
+    'BUSY_PID=$!;ON_RIG_ERROR=busy_failed;export_pool;ON_RIG_ERROR="";wait "$BUSY_PID" || rig_error "zinject did not clear its fault handler: $(tail -c 300 "$RDIR/busy-inject.txt" | tr '"'"'\n'"'"' '"'"' '"'"')";BUSY_PID="";'
+# The holder: a handler on the pool's device, held, then cleared; a
+# zvol held open does not make the export refuse (run 47292557258).
+is "rec_busy: the holder adds a handler, sleeps, clears all" \
+    "$(steps_of rec_busy '^        (lim|sleep)' | tr '\n' ';')" \
+    'lim 30 zinject -d "$DEV" -D 1:16 "$POOL" > "$RDIR/busy-inject.txt" 2>&1 || exit 3;sleep "$BUSY_HOLD_S";lim 30 zinject -c all >> "$RDIR/busy-inject.txt" 2>&1 || exit 4;'
+is "rec_busy: no zvol" "$(steps_of rec_busy 'zvol|-V ' | wc -l)" 0
+is "cleanup kills the busy holder and clears the handlers" \
+    "$(sed -n '/^cleanup() {$/,/^}$/p' "$SCRIPT" | grep -c 'kill "\$BUSY_PID".*zinject -c all .*|| true; }$')" 1
+is "the workflow installs zinject for busy alone" \
+    "$(grep -c '^          \*" busy "\*)$' "$HERE/../../.github/workflows/skyzfs-cut-rig.yml") $(grep -c 'apt-get install -y --no-install-recommends zfs-test ' "$HERE/../../.github/workflows/skyzfs-cut-rig.yml")" "1 1"
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))

@@ -456,7 +456,8 @@ cleanup() {
     fi
     [ -z "$STRAY" ] || { kill "$STRAY" 2>/dev/null; wait "$STRAY" 2>/dev/null; }
     [ -z "$HOLD_PID" ] || { kill "$HOLD_PID" 2>/dev/null; wait "$HOLD_PID" 2>/dev/null; }
-    [ -z "$BUSY_PID" ] || { kill "$BUSY_PID" 2>/dev/null; wait "$BUSY_PID" 2>/dev/null; }
+    # A handler left in place would make every later export busy.
+    [ -z "$BUSY_PID" ] || { kill "$BUSY_PID" 2>/dev/null; wait "$BUSY_PID" 2>/dev/null; lim 30 zinject -c all > /dev/null 2>&1 || true; }
     [ -z "$WATCH_PID" ] || { kill "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null; }
     [ -z "$WRITER" ] || { touch "$WORK/writer.stop"; kill "$WRITER" 2>/dev/null; }
     [ -z "$AGENT_PID" ] || { kill -9 "$AGENT_PID" 2>/dev/null; wait "$AGENT_PID" 2>/dev/null; }
@@ -2296,39 +2297,39 @@ rec_full() {
 }
 
 # busy (by name only; the answer to #220's S3): makes export_pool's
-# retry run, which no other recording does on purpose. A zvol held open
-# makes the export ioctl refuse with "pool is busy" (the pool's
-# reference count, as a mounted snapshot did in run 47264183262); the
-# holder lets go after BUSY_HOLD_S seconds, inside EXPORT_WAITS' sum,
-# so the export must succeed after at least one refusal. The cut check
-# judges pools of files and is not run: busy_check judges the course.
+# retry run, which no other recording does on purpose. A fault handler
+# of zinject (here 1 ms more on each I/O of the pool's device) makes the
+# export ioctl refuse with "pool is busy" for as long as it is in place
+# (spa_export_common: EBUSY while spa_inject_ref is not 0), as the pool's
+# reference count did in run 47264183262. A zvol held open does not: on
+# ZFS 2.4.1 the export waits until it is closed (run 47292557258). The
+# holder clears its handler after BUSY_HOLD_S seconds, inside
+# EXPORT_WAITS' sum, so the export must succeed after at least one
+# refusal. zinject is in the package zfs-test, which the workflow
+# installs only when busy is asked for. The cut check judges pools of
+# files and is not run: busy_check judges the course.
 BUSY_HOLD_S=6
 BUSY_PID=""
 rec_busy() {
-    local dev=/dev/zvol/$POOL/v k
+    local k
     create_pool
     load 1
-    z 60 zfs create -V 16M "$POOL/v"
-    lim 30 udevadm settle -t 30 > /dev/null 2>&1 || true
-    for k in $(seq 1 60); do [ ! -b "$dev" ] || break; sleep 0.5; done
-    [ -b "$dev" ] || rig_error "no device $dev after the zvol was made"
     rm -f "$RDIR/busy-held" "$RDIR/busy-released"
     (
-        # The sleep does not inherit the descriptor: a kill of this
-        # subshell (the cleanup) lets the zvol go at once.
-        exec 3< "$dev"
+        lim 30 zinject -d "$DEV" -D 1:16 "$POOL" > "$RDIR/busy-inject.txt" 2>&1 || exit 3
         date +%s.%N > "$RDIR/busy-held"
-        sleep "$BUSY_HOLD_S" 3<&-
+        sleep "$BUSY_HOLD_S"
+        lim 30 zinject -c all >> "$RDIR/busy-inject.txt" 2>&1 || exit 4
         date +%s.%N > "$RDIR/busy-released"
     ) &
     BUSY_PID=$!
     for k in $(seq 1 60); do [ ! -s "$RDIR/busy-held" ] || break; sleep 0.5; done
-    [ -s "$RDIR/busy-held" ] || rig_error "the holder did not open $dev"
+    [ -s "$RDIR/busy-held" ] || rig_error "zinject did not add a fault handler: $(head -c 300 "$RDIR/busy-inject.txt" | tr '\n' ' ')"
     ON_RIG_ERROR=busy_failed
     export_pool
     ON_RIG_ERROR=""
     date +%s.%N > "$RDIR/busy-exported"
-    wait "$BUSY_PID" || rig_error "the holder of $dev failed"
+    wait "$BUSY_PID" || rig_error "zinject did not clear its fault handler: $(tail -c 300 "$RDIR/busy-inject.txt" | tr '\n' ' ')"
     BUSY_PID=""
 }
 # MESSAGE: an export that failed while the course held the pool. Still
@@ -2355,7 +2356,7 @@ busy_check() {
     exported=$(cat "$d/busy-exported" 2>/dev/null || echo none)
     : > "$d/results.tsv"
     if [ "$refused" -ge 1 ]; then
-        printf 'busy_refused\tPASS\t%s refused tries while the zvol was open\n' "$refused" >> "$d/results.tsv"
+        printf 'busy_refused\tPASS\t%s refused tries while the fault handler was in place\n' "$refused" >> "$d/results.tsv"
     else
         printf 'busy_refused\tERROR\tno export was refused: the course did not hold the pool, the rig'"'"'s error\n' >> "$d/results.tsv"
         rc=2
