@@ -1,0 +1,428 @@
+//! What a restore does to the clone's datasets, as plans made from
+//! what it read (design §5.4, "The datasets are put at snapshot *t*
+//! before anything is mounted"; the ruling on property changes and
+//! mounting in the M3 notes). Nothing here runs a command: the steps
+//! ([`super`]) read, ask these for a plan, and carry it out.
+//!
+//! Names: the manifest's members are named in the manifest's pool; the
+//! restore imports the clone under a name of its own (a clone beside its
+//! original needs another), and [`mapped`] gives a manifest name in it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+use crate::manifest::{Kind, Manifest, Member};
+
+/// The first part of the names the restore moves members to while it
+/// destroys what is not one: `POOL/skz-restore-N`.
+pub const ASIDE: &str = "skz-restore-";
+
+/// Local properties that `zfs inherit` refuses: one the manifest lacks
+/// is set to `none` (the ruling on design §5.4; ZFS reads a quota set
+/// to `none` back as 0).
+pub const NOT_INHERITED: [&str; 4] = ["quota", "refquota", "refreservation", "reservation"];
+
+/// The property the mount step sets, and the properties step leaves
+/// alone: it cannot be inherited, and setting it is what may mount.
+pub const CANMOUNT: &str = "canmount";
+
+/// A snapshot of the clone's pool, as `zfs list -t snapshot` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snap {
+    /// `DATASET@NAME`.
+    pub name: String,
+    /// Its GUID.
+    pub guid: u64,
+    /// Its `createtxg`.
+    pub createtxg: u64,
+}
+
+impl Snap {
+    /// The dataset it is of.
+    pub fn dataset(&self) -> &str {
+        self.name.split_once('@').map_or(&self.name, |(d, _)| d)
+    }
+}
+
+/// A member of the manifest found in the clone, by the GUID of its
+/// `@t`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// Its name in the manifest.
+    pub name: String,
+    /// The dataset that holds its `@t` in the clone now.
+    pub dataset: String,
+    /// That snapshot's full name, `DATASET@NAME` (its name need not be
+    /// `t`: a snapshot renamed after *t* keeps its GUID).
+    pub snapshot: String,
+    /// What it is.
+    pub kind: Kind,
+}
+
+/// The members of the manifest, as found in the clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Members {
+    /// Those whose `@t` the clone holds, in the manifest's order (the
+    /// root first).
+    pub found: Vec<Found>,
+    /// Those whose `@t` it does not hold, by name: destroyed with their
+    /// snapshots between *t* and the cut (design §5.4: left out and
+    /// named).
+    pub missing: Vec<String>,
+}
+
+/// A manifest name, of the pool `old`, as a name in the pool `new`; a
+/// name that is not of `old` is refused.
+pub fn mapped(name: &str, old: &str, new: &str) -> Result<String, String> {
+    if name == old {
+        return Ok(new.to_string());
+    }
+    match name.strip_prefix(old).and_then(|r| r.strip_prefix('/')) {
+        Some(rest) => Ok(format!("{new}/{rest}")),
+        None => Err(format!("{name} is not of the pool {old}")),
+    }
+}
+
+/// A member's locally set properties as text: the CLI sets text only,
+/// so a value that is not UTF-8, or holds a NUL, is refused.
+pub fn text_locals(member: &Member) -> Result<BTreeMap<String, String>, String> {
+    member
+        .local
+        .iter()
+        .map(|(k, v)| match std::str::from_utf8(v) {
+            Ok(s) if !s.contains('\0') => Ok((k.clone(), s.to_string())),
+            _ => Err(format!(
+                "the local property {k} of {} is not text: zfs set cannot write it",
+                member.name
+            )),
+        })
+        .collect()
+}
+
+/// The members of `manifest` found in the clone (`snaps`, every
+/// snapshot of the pool imported as `pool`), each by the GUID of its
+/// `@t`.
+///
+/// Refused: the root's `@t` not on the pool's root dataset (the root
+/// cannot be renamed, and a restore without it is not of this
+/// snapshot), and, for a restore (`restore`), a member whose parent at
+/// *t* is missing, since a member is renamed back beneath its parent
+/// and would have nowhere to go.
+pub fn find_members(
+    manifest: &Manifest,
+    snaps: &[Snap],
+    pool: &str,
+    restore: bool,
+) -> Result<Members, String> {
+    let by_guid: BTreeMap<u64, &Snap> = snaps.iter().map(|s| (s.guid, s)).collect();
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for m in &manifest.members {
+        match by_guid.get(&m.snapshot_guid) {
+            Some(s) => found.push(Found {
+                name: m.name.clone(),
+                dataset: s.dataset().to_string(),
+                snapshot: s.name.clone(),
+                kind: m.kind,
+            }),
+            None => missing.push(m.name.clone()),
+        }
+    }
+    let root = found.first().filter(|f| f.name == manifest.pool);
+    match root {
+        Some(r) if r.dataset == pool => {}
+        Some(r) => {
+            return Err(format!(
+                "the root's @{} is on {}, not on the pool's root {pool}",
+                manifest.snapshot, r.dataset
+            ))
+        }
+        None => {
+            return Err(format!(
+                "the clone holds no @{} of the pool's root {}: the cut is not of this snapshot",
+                manifest.snapshot, manifest.pool
+            ))
+        }
+    }
+    if restore {
+        let orphans: Vec<String> = found
+            .iter()
+            .flat_map(|f| {
+                missing
+                    .iter()
+                    .filter(|p| is_beneath(&f.name, p))
+                    .map(move |p| format!("{} (beneath {p})", f.name))
+            })
+            .collect();
+        if !orphans.is_empty() {
+            return Err(format!(
+                "members whose parent at {} has no @{} in the cut: {}",
+                manifest.snapshot,
+                manifest.snapshot,
+                orphans.join(", ")
+            ));
+        }
+    }
+    Ok(Members { found, missing })
+}
+
+/// Whether `name` is a descendant of `parent`.
+pub fn is_beneath(name: &str, parent: &str) -> bool {
+    name.strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The holds of another tag than the agent's (`(snapshot, tag)`) that
+/// block what the restore destroys, as `SNAPSHOT:TAG`: one on a
+/// snapshot of a dataset that is not a member, and one on a member's
+/// snapshot later than its `@t` (`zfs rollback -r` destroys those). A
+/// held snapshot not among `snaps` blocks too: what it is is not known.
+pub fn blocking_holds(others: &[(String, String)], snaps: &[Snap], found: &[Found]) -> Vec<String> {
+    let txg: BTreeMap<&str, u64> = snaps
+        .iter()
+        .map(|s| (s.name.as_str(), s.createtxg))
+        .collect();
+    let keep: BTreeMap<&str, Option<u64>> = found
+        .iter()
+        .map(|f| (f.dataset.as_str(), txg.get(f.snapshot.as_str()).copied()))
+        .collect();
+    others
+        .iter()
+        .filter(|(s, _)| {
+            let dataset = s.split_once('@').map_or(s.as_str(), |(d, _)| d);
+            match (keep.get(dataset), txg.get(s.as_str())) {
+                (Some(Some(at)), Some(t)) => t > at,
+                _ => true,
+            }
+        })
+        .map(|(s, tag)| format!("{s}:{tag}"))
+        .collect()
+}
+
+/// Where each member but the root goes while the others are destroyed:
+/// `(from, to)`, deepest first (so that no rename moves a member that
+/// is yet to be renamed), to `ROOT/skz-restore-N`. `avoid` holds the
+/// names that are taken (the pool's datasets) and the names the members
+/// get back, so that no aside name is one a member returns to.
+pub fn aside_plan(
+    datasets: &[&str],
+    root: &str,
+    avoid: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut names: Vec<&str> = datasets.iter().copied().filter(|d| *d != root).collect();
+    names.sort_by(|a, b| depth(b).cmp(&depth(a)).then(a.cmp(b)));
+    names.dedup();
+    let mut k = 0u64;
+    names
+        .into_iter()
+        .map(|d| loop {
+            k += 1;
+            let to = format!("{root}/{ASIDE}{k}");
+            if !avoid.contains(&to) {
+                break (d.to_string(), to);
+            }
+        })
+        .collect()
+}
+
+fn depth(name: &str) -> usize {
+    name.matches('/').count()
+}
+
+/// The datasets to destroy: every one of `datasets` not in `keep`,
+/// shallowest first, and none beneath another of them (`zfs destroy
+/// -r` takes those).
+pub fn destroy_plan(datasets: &[String], keep: &BTreeSet<String>) -> Vec<String> {
+    let mut gone: Vec<&String> = datasets.iter().filter(|d| !keep.contains(*d)).collect();
+    gone.sort_by(|a, b| depth(a).cmp(&depth(b)).then(a.cmp(b)));
+    let mut out: Vec<String> = Vec::new();
+    for d in gone {
+        if !out.iter().any(|g| g == d || is_beneath(d, g)) {
+            out.push(d.clone());
+        }
+    }
+    out
+}
+
+/// The renames that bring each member back to its name at *t*:
+/// `(from, to)`, parents first. `at` is each member's manifest name and
+/// its dataset now.
+pub fn rename_plan(
+    at: &[(String, String)],
+    old: &str,
+    new: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut sorted: Vec<&(String, String)> = at.iter().collect();
+    sorted.sort_by(|a, b| depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    for (name, now) in sorted {
+        let want = mapped(name, old, new)?;
+        if *now != want {
+            out.push((now.clone(), want));
+        }
+    }
+    Ok(out)
+}
+
+/// What the properties step does to one member: `(sets, inherits)`.
+/// The manifest's local properties (`want`) that the clone does not
+/// hold locally with that value are set; the local ones it lacks are
+/// inherited, but those of [`NOT_INHERITED`] are set to `none`.
+/// [`CANMOUNT`] is the mount step's, on either side.
+pub fn property_plan(
+    want: &BTreeMap<String, String>,
+    have: &BTreeMap<String, String>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut sets: Vec<(String, String)> = want
+        .iter()
+        .filter(|(k, v)| k.as_str() != CANMOUNT && have.get(*k) != Some(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut inherits = Vec::new();
+    for k in have.keys() {
+        if k == CANMOUNT || want.contains_key(k) {
+            continue;
+        }
+        if NOT_INHERITED.contains(&k.as_str()) {
+            sets.push((k.clone(), "none".to_string()));
+        } else {
+            inherits.push(k.clone());
+        }
+    }
+    (sets, inherits)
+}
+
+/// A mount point as `zfs get` gives it under the altroot, as stored.
+pub fn strip_altroot(value: &str, altroot: &str) -> String {
+    let alt = altroot.trim_end_matches('/');
+    if alt.is_empty() {
+        return value.to_string();
+    }
+    if value == alt {
+        return "/".to_string();
+    }
+    match value.strip_prefix(alt) {
+        Some(rest) if rest.starts_with('/') => rest.to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// One member at the mount step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountItem {
+    /// Its dataset.
+    pub dataset: String,
+    /// The `canmount` the manifest gives it (`on` where it has none).
+    pub canmount: String,
+    /// Its `mountpoint` as `zfs get` reads it now.
+    pub mountpoint: String,
+}
+
+impl MountItem {
+    /// Whether the mount step mounts it: `canmount=on` and a mount
+    /// point that is a path (not `none` or `legacy`).
+    pub fn mounts(&self) -> bool {
+        self.canmount == "on" && self.mountpoint.starts_with('/')
+    }
+}
+
+/// The order of the mount step: those that do not mount first (their
+/// `canmount` set, nothing mounted), then those that do, the
+/// shallowest mount point first, so that a parent's is mounted before
+/// its children's and none mounts over another's.
+pub fn mount_order(mut items: Vec<MountItem>) -> Vec<MountItem> {
+    items.sort_by(|a, b| {
+        let key = |m: &MountItem| {
+            let mounts = m.mounts();
+            let d = if mounts {
+                depth(m.mountpoint.trim_end_matches('/'))
+            } else {
+                0
+            };
+            (mounts, d)
+        };
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| a.mountpoint.cmp(&b.mountpoint))
+            .then_with(|| a.dataset.cmp(&b.dataset))
+    });
+    items
+}
+
+/// For a browse: where each member mounts at *t* (`None` where it does
+/// not), by its manifest name: its local `mountpoint`, else its
+/// parent's place and its own last component; the root's default is
+/// `/ROOT_NAME`. `none` and `legacy` mount nowhere, nor do the
+/// descendants that inherit them; `canmount=off` or `noauto` mounts
+/// nowhere but passes the place on. Volumes mount nowhere. A member
+/// whose parent is not a member inherits nothing (`None`).
+pub fn places(
+    manifest: &Manifest,
+    root_name: &str,
+) -> Result<BTreeMap<String, Option<String>>, String> {
+    let mut out = BTreeMap::new();
+    let mut passed: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for m in &manifest.members {
+        if m.kind != Kind::Filesystem {
+            out.insert(m.name.clone(), None);
+            continue;
+        }
+        let local = text_locals(m)?;
+        let place = if let Some(p) = local.get("mountpoint") {
+            Some(p.clone())
+        } else if let Some((parent, last)) = m.name.rsplit_once('/') {
+            match passed.get(parent).cloned().flatten() {
+                Some(pp) if pp != "none" && pp != "legacy" => {
+                    Some(format!("{}/{last}", pp.trim_end_matches('/')))
+                }
+                _ => None,
+            }
+        } else {
+            Some(format!("/{root_name}"))
+        };
+        passed.insert(m.name.clone(), place.clone());
+        let on = local.get(CANMOUNT).map_or("on", String::as_str) == "on";
+        let mounts = place
+            .as_deref()
+            .is_some_and(|p| p != "none" && p != "legacy")
+            && on;
+        out.insert(m.name.clone(), if mounts { place } else { None });
+    }
+    Ok(out)
+}
+
+/// `place`, an absolute mount point as stored, under the altroot
+/// `alt`: refused where it is not absolute or where a `..` would take
+/// it out of the altroot.
+pub fn under(alt: &Path, place: &str) -> Result<PathBuf, String> {
+    if !place.starts_with('/') {
+        return Err(format!(
+            "the place {place:?} is not an absolute mount point"
+        ));
+    }
+    let mut out = alt.to_path_buf();
+    let mut floor = 0usize;
+    for c in Path::new(place).components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => {
+                out.push(part);
+                floor += 1;
+            }
+            Component::ParentDir => {
+                if floor == 0 {
+                    return Err(format!(
+                        "the place {place:?} is not under the altroot {}",
+                        alt.display()
+                    ));
+                }
+                out.pop();
+                floor -= 1;
+            }
+            Component::Prefix(_) => {
+                return Err(format!("the place {place:?} is not a mount point"));
+            }
+        }
+    }
+    Ok(out)
+}

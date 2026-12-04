@@ -29,4 +29,5 @@ pub mod names;
 pub mod plan;
 pub mod program;
 pub mod record;
+pub mod restore;
 pub mod zfs;

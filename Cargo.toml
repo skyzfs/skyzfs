@@ -54,6 +54,7 @@ skyzfs-control = { path = "crates/skyzfs-control" }
 skyzfs-fetch = { path = "crates/skyzfs-fetch" }
 skyzfs-local = { path = "crates/skyzfs-local" }
 skyzfs-mapped = { path = "crates/skyzfs-mapped" }
+skyzfs-nvlist = { path = "crates/skyzfs-nvlist" }
 skyzfs-ublk = { path = "crates/skyzfs-ublk" }
 skyzfs-ublk-sys = { path = "crates/skyzfs-ublk-sys" }
 skyzfs-uberblock = { path = "crates/skyzfs-uberblock" }
