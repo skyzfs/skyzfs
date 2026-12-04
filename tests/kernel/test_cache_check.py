@@ -159,6 +159,9 @@ class Readers(unittest.TestCase):
         # The review of #211, D2: a commit line cut by a kill, and serve
         # 3's start line appended to it.
         torn = '553839323300\t15645\tcommit\t7\twrite\t0\t553861056026\t15894\tstart\t0\t-\t-\t-\t64\n'
+        # The reader alone first, before anything counts blocks (N4).
+        with self.assertRaises(cc.RigError):
+            cc._committed(self.LOG + torn, DEV)
         for fn in (cc.applied_write_blocks, cc.touched_blocks):
             with self.assertRaises(cc.RigError):
                 fn(self.LOG + torn, DEV)
@@ -260,10 +263,12 @@ class Course(unittest.TestCase):
                  ('delta_only', {'upload_rule': 'whole'}),
                  ('delta_only', {'uploaded': '0'}),
                  ('delta_only', {'uploaded_whole': ''}),
-                 ('delta_bound', {'upload_blocks': '501'}),
+                 # Serve 1's 100 written blocks are not uploaded again
+                 # (S6 of the review of #211): 400, no more.
+                 ('delta_bound', {'upload_blocks': '401'}),
                  # A whole cut may hold the present blocks (300 read or
                  # written), no more.
-                 ('delta_bound', {'uploaded_whole': '1', 'upload_rule': 'whole', 'upload_blocks': '801'}),
+                 ('delta_bound', {'uploaded_whole': '1', 'upload_rule': 'whole', 'upload_blocks': '701'}),
                  ('at_rest', {'upload_state': 'no_descent'}),
                  ('at_rest', {'cuts_held': '1'}),
                  ('at_rest', {'upload_checked': 'no_descent'}),
@@ -276,9 +281,11 @@ class Course(unittest.TestCase):
 
     def test_a_whole_cut_of_the_present_blocks_passes(self):
         # Serve 1's first cut in run 47160429413: rule whole, 102 blocks.
-        end = dict(END, uploaded_whole='1', upload_rule='whole', upload_blocks='800')
+        end = dict(END, uploaded_whole='1', upload_rule='whole', upload_blocks='700')
         v = verdicts(cc.judge_course(facts('put:1', end=end)))
         self.assertEqual((v['delta_only'], v['delta_bound']), ('ok', 'ok'))
+        end = dict(END, upload_blocks='400')
+        self.assertEqual(verdicts(cc.judge_course(facts('put:1', end=end)))['delta_bound'], 'ok')
 
     def test_delta_bound_after_a_mismatch_is_info(self):
         end = dict(END, upload_blocks='900', upload_mismatches='1')
@@ -294,7 +301,13 @@ class FindingsOf211(unittest.TestCase):
     def test_start_found_tells_each_point(self):
         for point in ('put:1', 'pending:1', 'swap:1', 'advance:1'):
             self.assertEqual(verdicts(cc.judge_course(facts(point)))['start_found'], 'ok', point)
-        self.assertEqual(verdicts(cc.judge_course(facts('kill')))['start_found'], 'INFO')
+        # ckill: the rig's kill lands before a swap, between a swap and
+        # its advance, or after the advance (N6); nothing else.
+        for adv, found, want in (('3', '0', 'ok'), ('4', '1', 'ok'), ('3', '1', 'ok'), ('4', '0', 'FAILED'),
+                                 ('3', '2', 'FAILED'), ('2', '0', 'FAILED'), ('5', '1', 'FAILED')):
+            f = facts('kill')
+            f['end'].update(upload_bases_advanced=adv, upload_found_committed=found)
+            self.assertEqual(verdicts(cc.judge_course(f))['start_found'], want, (adv, found))
         # B1: a daemon that answered the advance without writing it: the
         # start recovers through the pending record, as at swap:1.
         f = facts('advance:1')
@@ -324,17 +337,39 @@ class FindingsOf211(unittest.TestCase):
         self.assertEqual(verdicts(cc.judge_course(f))['delta_bound_serve1'], 'FAILED')
         f = facts('put:1', written_1=90)
         self.assertEqual(verdicts(cc.judge_course(f))['delta_bound_serve1'], 'ok')
+        # Judged with no whole cut too: delta cuts hold written blocks (N6).
         f = facts('put:1', written_1=10)
         f['pre_drain']['uploaded_whole'] = '0'
-        self.assertEqual(verdicts(cc.judge_course(f))['delta_bound_serve1'], 'INFO')
+        self.assertEqual(verdicts(cc.judge_course(f))['delta_bound_serve1'], 'FAILED')
+        f['pre_drain']['upload_blocks'] = '10'
+        self.assertEqual(verdicts(cc.judge_course(f))['delta_bound_serve1'], 'ok')
         f = facts('put:1')
         del f['pre_drain']['upload_blocks']
         self.assertEqual(verdicts(cc.judge_course(f))['delta_bound_serve1'], 'ERROR')
 
     def test_handover(self):
-        self.assertEqual(cc.judge_handover(PRE)[1], 'ok')
-        for change in ({'upload_state': 'uploading'}, {'cuts_held': '1'}, {'seconds': '300'}, {'seconds': ''}):
-            self.assertEqual(cc.judge_handover(dict(PRE, **change))[1], 'ERROR', change)
+        # What the drain waits for, and not its time (N1, N2).
+        for change in ({}, {'seconds': '305'}, {'seconds': ''}):
+            self.assertEqual(cc.judge_handover(dict(PRE, **change))[1], 'ok', change)
+        for change in ({'upload_state': 'uploading'}, {'cuts_held': '1'}, {'cuts_held': ''}):
+            self.assertEqual(cc.judge_handover(dict(PRE, **change))[1], 'FAILED', change)
+
+    def test_lines_that_rest_on_a_failed_handover_are_info(self):
+        bad = cc.judge_handover(dict(PRE, cuts_held='1'))
+        f = facts('advance:1', serve2_log='skyzfsd: serving\n', vol2=None, vol2_said='no base')
+        f['end'].update(upload_bases_advanced='4', upload_blocks='9999')
+        lines = cc.judge_course(f)
+        v = verdicts(lines)
+        self.assertEqual((v['killed_at_point'], v['start_found'], v['delta_bound'], v['head_at_kill']),
+                         ('FAILED', 'FAILED', 'FAILED', 'ERROR'))
+        got = verdicts(cc.rest_on_handover(bad, lines))
+        self.assertEqual({k for k, x in got.items() if x == 'INFO'} - {'zero_blocks'},
+                         set(cc.RESTS_ON_HANDOVER) - {'head_at_kill'})
+        # The rig's own error stays; the other lines are judged as before.
+        self.assertEqual(got['head_at_kill'], 'ERROR')
+        self.assertEqual({k: x for k, x in got.items() if k not in cc.RESTS_ON_HANDOVER},
+                         {k: x for k, x in v.items() if k not in cc.RESTS_ON_HANDOVER})
+        self.assertEqual(cc.rest_on_handover(cc.judge_handover(PRE), lines), lines)
 
     def test_the_hooks_own_line(self):
         for point in ('put:1', 'pending:1', 'swap:1', 'advance:1'):
@@ -404,7 +439,11 @@ class Main(unittest.TestCase):
                      END, upload_bases_advanced='4', upload_found_committed='1').items()),
                  'c/kill-pre-drain.txt': ''.join(f'{k} {v}\n' for k, v in PRE.items()),
                  'c/serve-2.log': hook_line('swap:1', H[2]), 'instances.tsv': '9\tadded\n11\ttaken-over\n',
-                 'requests.tsv': ''.join(f'{k}\t9\tcommit\t{k}\twrite\t{8 * k}\t{8 * 30}\t0\n' for k in range(40)),
+                 # Serve 1 (pid 9) wrote 300 blocks, the later instances
+                 # (11) 900: serve 1's bound and serve 3's are each
+                 # instance's own (N3 and S6 of the review of #211).
+                 'requests.tsv': ''.join(f'{k}\t{9 if k < 10 else 11}\tcommit\t{k}\twrite\t{8 * k}\t{8 * 30}\t0\n'
+                                         for k in range(40)),
                  'c/cend.sha256': sums, 'c/verdicts.tsv': ''}
         for fn, data in files.items():
             with open(os.path.join(self.rdir, fn), 'w') as fh:
@@ -433,6 +472,25 @@ class Main(unittest.TestCase):
         self.assertEqual(v['ctl_whole_base'], 'CAUGHT')
         self.assertEqual(v['handover'], 'ok')
 
+    def put(self, fn, d):
+        with open(os.path.join(self.c, fn), 'w') as fh:
+            fh.write(''.join(f'{k} {x}\n' for k, x in d.items()))
+
+    def test_each_bound_counts_its_own_instances(self):
+        # Serve 1: at most pid 9's 300 blocks.
+        self.put('kill-pre-drain.txt', dict(PRE, upload_blocks='300'))
+        self.assertEqual(self.run_main()[1]['delta_bound_serve1'], 'ok')
+        self.put('kill-pre-drain.txt', dict(PRE, upload_blocks='301'))
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['delta_bound_serve1']), (1, 'FAILED'))
+        # Serve 3: at most the later instances' 900.
+        end = dict(END, upload_bases_advanced='4', upload_found_committed='1')
+        self.put('end-status.txt', dict(end, upload_blocks='900'))
+        self.assertEqual(self.run_main()[1]['delta_bound'], 'ok')
+        self.put('end-status.txt', dict(end, upload_blocks='901'))
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['delta_bound']), (1, 'FAILED'))
+
     def test_node_b_failing_on_head_is_a_verdict(self):
         rc, v = self.run_main(StubNodeB(head='copies'))
         self.assertEqual((rc, v['nodeb_head']), (1, 'FAILED'))
@@ -455,15 +513,23 @@ class Main(unittest.TestCase):
         rc, v = self.run_main()
         self.assertEqual((rc, v['head_at_kill'], v['nodeb_head']), (2, 'ERROR', 'ok'))
 
-    def test_a_handover_not_at_rest_is_the_rigs(self):
-        with open(os.path.join(self.c, 'kill-pre-drain.txt'), 'w') as fh:
-            fh.write(''.join(f'{k} {v}\n' for k, v in dict(PRE, cuts_held='1').items()))
+    def test_a_handover_not_at_rest_is_a_verdict_and_what_rests_on_it_info(self):
+        self.put('kill-pre-drain.txt', dict(PRE, cuts_held='1'))
+        with open(os.path.join(self.c, 'serve-2.log'), 'w') as fh:
+            fh.write('skyzfsd: serving\n')
         rc, v = self.run_main()
-        self.assertEqual((rc, v['handover']), (2, 'ERROR'))
+        self.assertEqual((rc, v['handover'], v['killed_at_point'], v['start_found']), (1, 'FAILED', 'INFO', 'INFO'))
+        self.assertEqual(v['nodeb_head'], 'ok')
 
     def test_a_torn_request_log_is_the_rigs(self):
+        torn = '553839323300\t15645\tcommit\t7\twrite\t0\t553861056026\t15894\tstart\t0\n'
+        with open(os.path.join(self.rdir, 'requests.tsv')) as fh:
+            log = fh.read()
+        # The reader alone first, before anything counts blocks (N4).
+        with self.assertRaises(cc.RigError):
+            cc._committed(log + torn, DEV)
         with open(os.path.join(self.rdir, 'requests.tsv'), 'a') as fh:
-            fh.write('553839323300\t15645\tcommit\t7\twrite\t0\t553861056026\t15894\tstart\t0\n')
+            fh.write(torn)
         rc, v = self.run_main()
         self.assertEqual((rc, v['rig_error']), (2, 'ERROR'))
 
@@ -500,9 +566,14 @@ class NoDescent(unittest.TestCase):
                          'FAILED')
         self.assertEqual(self.nf(state={'upload_state': 'no_descent', 'upload_eviction': 'allowed'})['nodesc_state'],
                          'FAILED')
-        # No commit of node B's: the rig's error, not a verdict (D3).
-        got = self.nf(moved=None)
-        self.assertEqual((got['nodesc_moved'], got['nodesc_no_commit']), ('ERROR', 'ERROR'))
+        # No commit of node B's: the rig's error, not a verdict (D3), and
+        # the state is not judged, as nothing was put before the volume
+        # to refuse (N7).
+        for st in ({'upload_state': 'idle', 'upload_eviction': 'allowed'},
+                   {'upload_state': 'no_descent', 'upload_eviction': 'stopped'}):
+            got = self.nf(moved=None, state=st)
+            self.assertEqual((got['nodesc_moved'], got['nodesc_state'], got['nodesc_no_commit']),
+                             ('ERROR', 'INFO', 'ERROR'), st)
         # The row not on node B's commit: the course cannot tell exact
         # descent from the walk (S3).
         for rc in (None, H[6]):
@@ -603,6 +674,62 @@ class NoDescentMain(unittest.TestCase):
         self.write('seed-row.txt', f'head\t{H[0]}\t3\nrow_token\t{self.TOKEN}\n')
         rc, v = self.run_main()
         self.assertEqual((rc, v['ctl_row_v2'][0]), (1, 'FAILED'))
+
+
+class NoDescentMainOf211(unittest.TestCase):
+    """main() on a cnodesc directory (N3 of the review of #211): the
+    row's commit is read from rowset.txt, not taken from moved.txt. The
+    rows hold the lines #218's check reads too (C's row of version 3,
+    the seed's of version 2), so that the class holds after either
+    pull request merges (the review of #219, D4)."""
+
+    def setUp(self):
+        self.rdir = tempfile.mkdtemp()
+        self.c = os.path.join(self.rdir, 'c')
+        os.mkdir(self.c)
+        sums = ''.join(f'{v}  {k}\n' for k, v in SEED_SUMS.items())
+        files = {'c/seed-snap.txt': 's9\n', 'c/seed-read.sha256': sums,
+                 'c/seed-row.txt': f'head\t{H[0]}\t3\nrow_commit\t{H[0]}\nrow_token\tnone\n',
+                 'c/nodesc-row.txt': f'head\t{H[7]}\t4\nrow_commit\t{H[7]}\nrow_token\t{"0a" * 16}\n',
+                 'c/base-ref.txt': f'ref\tcopied\thead\trig-base\t{H[0]}\n', 'snap-s9.sha256': sums,
+                 'c/volume-1.txt': f'volume base={H[0]}\n', 'c/moved.txt': f'head\t{H[7]}\n',
+                 'c/rowset.txt': f'row_commit\t{H[7]}\n', 'c/row-after.txt': f'head\t{H[7]}\t4\n',
+                 'c/nodesc-status.txt': 'upload_state no_descent\nupload_eviction stopped\n'
+                                        'upload_checked no_descent\n',
+                 'c/verdicts.tsv': ''}
+        for fn, data in files.items():
+            with open(os.path.join(self.rdir, fn), 'w') as fh:
+                fh.write(data)
+
+    def tearDown(self):
+        shutil.rmtree(self.rdir)
+
+    def run_main(self):
+        argv = sys.argv
+        sys.argv = ['cache_check.py', 'cnodesc', self.rdir, '-', '-', str(DEV)]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cc.main(lambda rdir: StubNodeB())
+        finally:
+            sys.argv = argv
+        with open(os.path.join(self.rdir, 'results.tsv')) as fh:
+            lines = {ln.split('\t')[0]: ln.split('\t')[1] for ln in fh.read().splitlines()}
+        os.unlink(os.path.join(self.rdir, 'results.tsv'))
+        return rc, lines
+
+    def test_as_it_should_go(self):
+        rc, v = self.run_main()
+        self.assertEqual(rc, 0, v)
+        self.assertEqual((v['nodesc_moved'], v['nodesc_state'], v['nodesc_no_commit']), ('ok', 'ok', 'ok'))
+
+    def test_a_row_on_another_commit_than_node_bs(self):
+        with open(os.path.join(self.c, 'rowset.txt'), 'w') as fh:
+            fh.write(f'row_commit\t{H[6]}\n')
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['nodesc_moved']), (2, 'ERROR'))
+        os.unlink(os.path.join(self.c, 'rowset.txt'))
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['nodesc_moved']), (2, 'ERROR'))
 
 
 class Control(unittest.TestCase):
