@@ -36,7 +36,11 @@ original is imported under a sync-write load:
 - premise_strace_follows (rig): every tid that a clone, clone3, fork or
   vfork of the run's returned has a strace file of its own, so strace
   followed every thread and process the run made (N1). One without is
-  ERROR.
+  ERROR. So is a file that no such line made, other than the run's
+  first (the process strace started): then the rig did not read every
+  line that made a thread, for one that strace wrote in another form
+  would leave "0 tids spawned" and nothing unfollowed (the review of
+  #228).
 - premise_isolation (rig): the run's isolation is a chroot, nodev and
   CAP_MKNOD and CAP_SYS_ADMIN dropped, not M3 notes N4's pivot: the
   run's mount namespace still holds the host's tree, and the tool keeps
@@ -100,8 +104,12 @@ original is imported under a sync-write load:
   from the tool's start to after its end. The "before" capture must be
   whole: `zpool events` ended 0 under the rig's bound, with its header,
   no "dropped N events" notice, at least one event and consecutive
-  eids; else ERROR. A new vdev event of the original in the "after"
-  capture is FAILED even when that capture was cut (lim's 124, head's
+  eids, once sorted (`zfs_zevent_post` takes an event's eid before it
+  queues it, so two events posted at once can be queued, and read, in
+  the other order: Codex on #228); else ERROR. The "before" capture's
+  last eid is its largest. A gap is still a lost event, so a capture
+  read while a lower eid was not yet queued is not whole. A new vdev
+  event of the original in the "after" capture is FAILED even when that capture was cut (lim's 124, head's
   141, the bound) or is not whole, since a cut capture is evidence of
   the events it holds (D8). With none, "none" also needs the "after"
   capture whole and holding the "before" one's last eid, so that it
@@ -336,16 +344,19 @@ def exec_failed(texts):
 
 
 def unfollowed(texts):
-    """(spawned, [tids]): how many tids the clones, clone3s, forks and
-    vforks in texts returned, and those that have no file of their own
-    (strace -ff did not follow them; the second look at #224, N1)."""
+    """(spawned, [tids], [files]): how many tids the clones, clone3s,
+    forks and vforks in texts returned, those that have no file of their
+    own (strace -ff did not follow them; the second look at #224, N1),
+    and the files whose tid no such line returned. A whole trace has one
+    of those, the process strace started."""
     got = set()
     for text in texts.values():
         for line in text.splitlines():
             m = SPAWN.match(line)
             if m:
                 got.add(int(m.group(1)))
-    return len(got), sorted(t for t in got if t not in texts)
+    return (len(got), sorted(t for t in got if t not in texts),
+            sorted(t for t in texts if t not in got))
 
 
 def after_exec(texts):
@@ -494,13 +505,19 @@ def new_vdev_events(before, after, pool_guid):
 
 def not_whole(text):
     """Why the records of a capture are not every event of the queue it
-    read, in order, or '': a "dropped" notice, a record without an eid,
-    eids that are not consecutive (the second look at #224, P2)."""
+    read, or '': a "dropped" notice, a record without an eid, an eid
+    read twice, eids that are not consecutive once sorted (the second
+    look at #224, P2; the queue's order need not be the eids', Codex on
+    #228)."""
     why = dropped(text)[:1]
     eids = [e.get('eid') for e in events(text)]
     if None in eids:
         why.append('a record without an eid')
     else:
+        twice = sorted({e for e in eids if eids.count(e) > 1})
+        if twice:
+            why.append('eids read twice: %s' % ', '.join('%#x' % e for e in twice[:3]))
+        eids = sorted(set(eids))
         gaps = ['%#x after %#x' % (b, a) for a, b in zip(eids, eids[1:]) if b != a + 1]
         if gaps:
             why.append('eids not consecutive: %s' % ', '.join(gaps[:3]))
@@ -706,10 +723,13 @@ class Judge:
         if not traced:
             self.add('premise_strace_follows', 'ERROR', untraced)
         else:
-            spawned, missing = unfollowed(run_texts)
-            self.add('premise_strace_follows', 'ERROR' if missing else 'ok',
-                     '%d tids spawned, %d with no file of their own' % (spawned, len(missing))
-                     + (': ' + ' '.join(map(str, missing[:5])) if missing else ''))
+            spawned, missing, unmade = unfollowed(run_texts)
+            said = '%d tids spawned, %d with no file of their own' % (spawned, len(missing)) \
+                + (': ' + ' '.join(map(str, missing[:5])) if missing else '')
+            if len(unmade) != 1:
+                said += ('; %d files that no clone or fork read made, not 1 (the first)'
+                         % len(unmade) + (': ' + ' '.join(map(str, unmade[:5])) if unmade else ''))
+            self.add('premise_strace_follows', 'ERROR' if missing or len(unmade) != 1 else 'ok', said)
         self.add('probe_lost', 'ERROR' if lost else 'ok',
                  '; '.join(lost[:3]) if lost else 'no lost events')
         self.isolation()
@@ -932,7 +952,7 @@ class Judge:
         if a is None:
             self.add(key, 'ERROR', why_a)
             return
-        last = b_recs[-1]['eid']
+        last = max(e['eid'] for e in b_recs)
         new = new_vdev_events(b, a, pool_guid)
         a_recs = events(a)
         why = [a_cut] if a_cut else []
@@ -956,7 +976,7 @@ class Judge:
             return
         self.pin(key, True, 'none (%d new events, eids %#x to %#x)'
                  % (len(a_recs) - len([e for e in a_recs if e['eid'] <= last]),
-                    a_recs[0]['eid'], a_recs[-1]['eid']))
+                    min(e['eid'] for e in a_recs), max(e['eid'] for e in a_recs)))
 
     def control(self, orig_devs, devs):
         rc = read_int(self.p('neg-run.rc'))

@@ -11,7 +11,9 @@ name: skyzfs-reguid-rig
 # with its own negative controls); no kernel module. Step 2
 # (tests/kernel/reguid-rig.sh) does it on the kernel: the tool alone in
 # a mount namespace (a chroot, nodev, CAP_MKNOD and CAP_SYS_ADMIN
-# dropped; not N4's pivot, the second look at #224, D7) under strace and
+# dropped; not N4's pivot, the second look at #224, D7; open item: once
+# M3.5 builds the agent's launcher, the tool runs through it, not this
+# chroot) under strace and
 # an ftrace block probe, the kernel's import of the clone beside the
 # original, a scrub, the original's log still taking writes, and a
 # negative control with the build that has

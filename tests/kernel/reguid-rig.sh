@@ -32,7 +32,10 @@
 #    D1). That is a chroot, nodev, and CAP_MKNOD and CAP_SYS_ADMIN
 #    dropped, not M3 notes N4's pivot: the namespace still holds the
 #    host's tree and the tool keeps CAP_SYS_CHROOT, so the judge's
-#    tool_opens fails a chroot (the second look at #224, D7). Both under
+#    tool_opens fails a chroot (the second look at #224, D7). The
+#    lead accepted this until the agent's launcher exists (M3.5).
+#    Open item: once M3.5 builds it, the rig runs the tool through
+#    that launcher, not through this chroot. Both under
 #    strace -f -ff -yy (each fd with its
 #    path, and a device's with its number), inside one ftrace window of
 #    block_bio_queue (queued from the submitting thread) and

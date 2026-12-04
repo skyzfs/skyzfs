@@ -194,6 +194,14 @@ class Facts:
     def remove(self, name):
         os.remove(os.path.join(self.d, name))
 
+    def thread(self, text, tid=403):
+        """A thread of the tool's that 402 made, with its own file."""
+        self.write('strace/run.%d' % tid, text)
+        spawn = 'clone3({flags=CLONE_VM|CLONE_THREAD} => {parent_tid=[%d]}, 88) = %d\n' % (tid, tid)
+        with open(os.path.join(self.d, 'strace/run.402'), 'r+') as f:
+            if spawn not in f.read():
+                f.write(spawn)
+
     def judge(self):
         j = rc.Judge(self.d)
         j.run()
@@ -310,18 +318,18 @@ class TestJudge(unittest.TestCase):
         self.assertEqual((lines['trials_exit'][0], code), ('ERROR', 2))
 
     def test_strace_names_the_log(self):
-        self.f.write('strace/run.403', 'openat(AT_FDCWD, "/dev/loop2", O_RDWR) = -1 ENOENT\n')
+        self.f.thread('openat(AT_FDCWD, "/dev/loop2", O_RDWR) = -1 ENOENT\n')
         _, lines, code = self.f.judge()
         self.assertEqual((lines['strace_names_original'][0], code), ('FAILED', 1))
 
     def test_strace_names_an_alias_or_the_file(self):
         for p in ('/dev/dm-0', '/mnt/skz-reguid/data.img'):
-            self.f.write('strace/run.403', 'stat("%s", 0x1) = -1 ENOENT\n' % p)
+            self.f.thread('stat("%s", 0x1) = -1 ENOENT\n' % p)
             _, lines, code = self.f.judge()
             self.assertEqual((lines['strace_names_original'][0], code), ('FAILED', 1), p)
 
     def test_strace_shows_an_fd_of_the_cache(self):
-        self.f.write('strace/run.403', 'pread64(9</dev/loop3>, "", 512, 0) = 512\n')
+        self.f.thread('pread64(9</dev/loop3>, "", 512, 0) = 512\n')
         _, lines, code = self.f.judge()
         self.assertEqual((lines['strace_names_original'][0], code), ('FAILED', 1))
 
@@ -339,7 +347,7 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(lines['ctl_io'], ('INFO', 'cache 2 reads 0 writes, spare 0 reads 1 writes'))
 
     def test_a_longer_name_is_not_the_log(self):
-        self.f.write('strace/run.403', 'openat(AT_FDCWD, "/dev/loop21", O_RDWR) = -1\n')
+        self.f.thread('openat(AT_FDCWD, "/dev/loop21", O_RDWR) = -1\n')
         _, lines, code = self.f.judge()
         self.assertEqual((lines['strace_names_original'][0], code), ('ok', 0))
 
@@ -522,6 +530,30 @@ class TestJudge(unittest.TestCase):
             self.assertEqual((lines['premise_strace_follows'], code),
                              (('ERROR', '2 tids spawned, 1 with no file of their own: 403'), 2), call)
 
+    def test_clone_lines_the_rig_cannot_read(self):
+        # The review of #228: a clone line in another form would leave
+        # "0 tids spawned" and nothing unfollowed.
+        self.f.write('strace/run.401', RUN_MAIN.replace(') = 402\n', ') = 402 <0.000031>\n'))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['premise_strace_follows'], code),
+                         (('ERROR', '0 tids spawned, 0 with no file of their own; 2 files that no '
+                           'clone or fork read made, not 1 (the first): 401 402'), 2))
+
+    def test_a_file_no_clone_made(self):
+        self.f.write('strace/run.405', 'exit_group(0) = ?\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['premise_strace_follows'], code),
+                         (('ERROR', '1 tids spawned, 0 with no file of their own; 2 files that no '
+                           'clone or fork read made, not 1 (the first): 401 405'), 2))
+
+    def test_a_trace_with_no_first_file(self):
+        with open(os.path.join(self.f.d, 'strace/run.402'), 'a') as x:
+            x.write('clone(child_stack=NULL, flags=SIGCHLD) = 401\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['premise_strace_follows'], code),
+                         (('ERROR', '2 tids spawned, 0 with no file of their own; 0 files that no '
+                           'clone or fork read made, not 1 (the first)'), 2))
+
     def test_a_failed_clone_spawns_nothing(self):
         with open(os.path.join(self.f.d, 'strace/run.402'), 'a') as x:
             x.write('clone3({flags=CLONE_VM}, 88) = -1 EAGAIN (Resource temporarily unavailable)\n')
@@ -548,12 +580,12 @@ class TestJudge(unittest.TestCase):
         self.assertIn('log 7,2 2', lines['strace_fd_devices'][1])
 
     def test_a_node_of_the_log_by_number_alone(self):
-        self.f.write('strace/run.403', 'pread64(9</mnt/skz-reguid/root/dev/clone<block 7:2>>, "", 512, 0) = 512\n')
+        self.f.thread('pread64(9</mnt/skz-reguid/root/dev/clone<block 7:2>>, "", 512, 0) = 512\n')
         _, lines, code = self.f.judge()
         self.assertEqual((lines['strace_fd_devices'][0], code), ('FAILED', 1))
 
     def test_an_fd_of_another_device(self):
-        self.f.write('strace/run.403', 'pread64(9</dev/x<block 8:16>>, "", 512, 0) = 512\n')
+        self.f.thread('pread64(9</dev/x<block 8:16>>, "", 512, 0) = 512\n')
         _, lines, code = self.f.judge()
         self.assertEqual((lines['strace_fd_devices'][0], code), ('FAILED', 1))
         self.assertIn('other 8,16 1', lines['strace_fd_devices'][1])
@@ -809,6 +841,86 @@ class TestJudge(unittest.TestCase):
                 f.close()
             self.assertEqual((lines[key][0], code), ('ERROR', 2), name)
             self.assertIn('eids not consecutive', lines[key][1], name)
+
+    def test_events_queued_out_of_eid_order(self):
+        # Codex on #228: zfs_zevent_post takes the eid before it queues
+        # the event, so a capture can read eid 3 before eid 2.
+        self.f.write('events-1.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
+                     + event(3, 'sysevent.fs.zfs.config_sync') + event(2, 'sysevent.fs.zfs.history_event'))
+        self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
+                     + event(3, 'sysevent.fs.zfs.config_sync') + event(2, 'sysevent.fs.zfs.history_event')
+                     + event(5, 'sysevent.fs.zfs.vdev_check', NEW_GUID)
+                     + event(4, 'sysevent.fs.zfs.pool_import', NEW_GUID))
+        _, lines, code = self.f.judge()
+        self.assertEqual(code, 0)
+        self.assertEqual(lines['orig_vdev_events_tool'], ('ok', 'none (2 new events, eids 0x1 to 0x3)'))
+        # The before capture's last eid is its largest, 3, not the last read, 2.
+        self.assertEqual(lines['orig_vdev_events_import'], ('ok', 'none (2 new events, eids 0x1 to 0x5)'))
+        # The original's event queued after a newer one is still new.
+        with open(os.path.join(self.f.d, 'events-2.txt'), 'a') as x:
+            x.write(event(7, 'sysevent.fs.zfs.config_sync') + event(6, 'ereport.fs.zfs.io'))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_import'][0], code), ('FAILED', 1))
+        self.assertIn('ereport.fs.zfs.io (1 new', lines['orig_vdev_events_import'][1])
+
+    def test_a_capture_read_before_a_lower_eid_was_queued(self):
+        # Why a gap stays ERROR once eids are sorted: eid 2 of the
+        # original, queued after 3 was read, is not newer than 3.
+        self.f.write('events-1.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
+                     + event(3, 'sysevent.fs.zfs.config_sync'))
+        self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
+                     + event(3, 'sysevent.fs.zfs.config_sync') + event(2, 'ereport.fs.zfs.io')
+                     + event(4, 'sysevent.fs.zfs.pool_import', NEW_GUID))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_import'], code),
+                         (('ERROR', 'events-1.txt is not whole: eids not consecutive: 0x3 after 0x1'), 2))
+
+    def test_an_eid_read_twice(self):
+        self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
+                     + event(2, 'sysevent.fs.zfs.config_sync') + event(2, 'sysevent.fs.zfs.config_sync')
+                     + event(3, 'sysevent.fs.zfs.pool_import', NEW_GUID))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_import'][0], code), ('ERROR', 2))
+        self.assertIn('eids read twice: 0x2', lines['orig_vdev_events_import'][1])
+
+    def test_a_gapped_after_capture_with_the_originals_events_is_a_verdict(self):
+        # D8, from the review of #228: an "after" capture that is not
+        # whole is still evidence of the events it holds.
+        self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'sysevent.fs.zfs.pool_create')
+                     + event(2, 'sysevent.fs.zfs.config_sync')
+                     + event(3, 'sysevent.fs.zfs.pool_import', NEW_GUID)
+                     + event(5, 'resource.fs.zfs.statechange'))
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_import'][0], code), ('FAILED', 1))
+        self.assertIn('resource.fs.zfs.statechange (1 new', lines['orig_vdev_events_import'][1])
+        self.assertIn('eids not consecutive: 0x5 after 0x3', lines['orig_vdev_events_import'][1])
+
+    def test_a_failed_capture_that_printed_its_header(self):
+        # From the review of #224: the status is judged before the header.
+        with open(os.path.join(self.f.d, 'events-1.txt'), 'a') as x:
+            x.write('internal error: out of memory\n')
+        self.f.write('events-1.txt.rc', '1\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_tool'][0], lines['orig_vdev_events_import'][0], code),
+                         ('ERROR', 'ERROR', 2))
+        self.assertIn('events-1.txt: zpool events ended 1', lines['orig_vdev_events_tool'][1])
+
+    def test_an_original_vdev_event_before_the_tool_is_not_new(self):
+        # From the review of #224: new_vdev_events filters by eid.
+        before = event(9, 'sysevent.fs.zfs.config_sync') + event(7, 'ereport.fs.zfs.io') \
+            + event(8, 'sysevent.fs.zfs.history_event')
+        got = rc.new_vdev_events(before, before + event(10, 'resource.fs.zfs.statechange'), POOL_GUID)
+        self.assertEqual([(e['class'], e['eid']) for e in got], [('resource.fs.zfs.statechange', 10)])
+        self.f.write('events-0.txt', 'TIME CLASS\n' + event(1, 'ereport.fs.zfs.io'))
+        self.f.write('events-1.txt', 'TIME CLASS\n' + event(1, 'ereport.fs.zfs.io')
+                     + event(2, 'sysevent.fs.zfs.config_sync'))
+        self.f.write('events-2.txt', 'TIME CLASS\n' + event(1, 'ereport.fs.zfs.io')
+                     + event(2, 'sysevent.fs.zfs.config_sync')
+                     + event(3, 'sysevent.fs.zfs.pool_import', NEW_GUID))
+        _, lines, code = self.f.judge()
+        self.assertEqual(code, 0)
+        self.assertEqual(lines['orig_vdev_events_tool'], ('ok', 'none (1 new events, eids 0x1 to 0x2)'))
+        self.assertEqual(lines['orig_vdev_events_import'], ('ok', 'none (1 new events, eids 0x1 to 0x3)'))
 
     def test_a_capture_that_does_not_go_on_from_the_one_before(self):
         # N9: a header alone, or a stale capture, is no evidence of none.
