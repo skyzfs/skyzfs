@@ -295,7 +295,17 @@ rec_cnodesc() {
     for _i in 1 2 3 4 5; do
         nbrow nodesc-row.txt
         read -r st n g <<< "$(rowcut nodesc-row.txt)"
-        [ -n "$st" ] || rig_error "no cut in the row before node B's commit: $(tr '\t\n' '  ' < "$RDIR/nodesc-row.txt")"
+        if [ -z "$st" ]; then
+            # A row that names no cut (row none, or one node B cannot
+            # read) at rest after C's upload is the daemon's to answer
+            # for: kept beside the check's files and recorded as the
+            # course's verdict, so that the recording ends 1 and not 2
+            # (the review of #220, D2). Node B's commit cannot be guarded
+            # by it, so the course ends here.
+            mv "$RDIR/nodesc-row.txt" "$CDIR/"
+            cache_verdict nodesc_row "C's row before node B's commit names no cut: $(tr '\t\n' '  ' < "$CDIR/nodesc-row.txt")"
+            rig_error "no cut in the row before node B's commit: $(tr '\t\n' '  ' < "$CDIR/nodesc-row.txt")"
+        fi
         guarded moved.txt "$st:$n:$g" move-head --at 0 --group $((g + 1000)) && break
         [ "$_i" -lt 5 ] || rig_error "node B's commit found the row moved five times in a row"
     done

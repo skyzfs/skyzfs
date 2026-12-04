@@ -97,6 +97,7 @@ jobs:
       - run: python3 tests/kernel/test_cut_hold.py
       - run: python3 tests/kernel/test_cut_watch.py
       - run: python3 tests/kernel/test_cut_plan.py
+      - run: python3 tests/kernel/test_cut_summary.py
       - run: python3 tests/kernel/test_nodeb_check.py
       - run: python3 tests/kernel/test_agent_check.py
       - run: python3 tests/kernel/test_restore_check.py

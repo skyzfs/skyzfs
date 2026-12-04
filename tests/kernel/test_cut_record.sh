@@ -870,49 +870,145 @@ is "export_held: the line and the log" "$held" \
 3	2	4	none	none
 6"
 
-# A mount that nothing has open: fuser ends 1, and export_held still
-# writes its line and returns under set -e (the review of #222, D1).
-# shellcheck disable=SC2034,SC2329
-held=$(
-    set -euo pipefail
-    RDIR=$T/h2; mkdir -p "$RDIR"; POOL=p; SESSION=1; NAME=rec
-    log() { :; }
-    eval "$heldfn"
-    pool_mounts() { echo /; }
-    lim() { shift; "$@"; }
-    fuser() { echo "                     USER        PID ACCESS COMMAND"; return 1; }
-    ps() { return 1; }
-    export_held 1 1
-    echo returned
-    cut -f1-6 "$RDIR/export-busy.tsv"
-)
-is "export_held: fuser and ps that fail do not end it" "$held" "returned
-1	1	1	/ 	/: ; 	none"
-
-# What export_held records (the review of #222, S4): fuser's users of a
-# mount that is there, "gone" for one that is not, and only the ZFS
-# commands among the processes, each under lim.
-mkdir -p "$T/hm/live"
-# shellcheck disable=SC2034,SC2329
-held=$(
-    set -euo pipefail
-    RDIR=$T/h3; mkdir -p "$RDIR"; POOL=p; SESSION=2; NAME=rec
-    log() { :; }
-    eval "$heldfn"
-    pool_mounts() { printf '%s\n' "$T/hm/live" "$T/hm/gone"; }
-    lim() { echo "lim $2" >> "$RDIR/lims"; shift; "$@"; }
-    fuser() { printf '%s\n' "                     USER        PID ACCESS COMMAND" "$2:   root   4242 ..c.. zfs"; }
-    ps() { printf '%s\n' " 4242 7 zfs zfs list -t snapshot" " 4300 9 bash bash -c sleep" " 4301 2 zpool zpool sync p"; }
-    export_held 1 1
-    cut -f5,6 "$RDIR/export-busy.tsv"
-    sort -u "$RDIR/lims" | tr '\n' ' '
-)
-is "export_held: users, a gone mount, the ZFS commands, each under lim" "$held" \
-    "$T/hm/live: $T/hm/live: root 4242 ..c.. zfs ; $T/hm/gone: gone; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p 
-lim fuser lim ps "
+# export_held with the real lim.sh and stand-in programs on PATH, since
+# fuser runs in a shell of its own (the review of #220, D3): mountpoint
+# ends 0 for the mount points under $T/hm/m*, 32 for $T/hm/plain and 1
+# for any other path; fuser writes its PIDs to stdout and the rest to
+# stderr, as psmisc does, and ends FUSER_RC; ps prints PS_OUT and ends
+# PS_RC. LIMITS names the programs whose lim reaches its limit (124, with
+# what they had written). -> the line's fields 5 and 6, then the
+# programs lim ran.
+mkdir -p "$T/hm/bin" "$T/hm/m1" "$T/hm/plain"
+cat > "$T/hm/bin/mountpoint" <<'SH'
+#!/bin/bash
+case $2 in */hm/m*) exit 0 ;; */hm/plain) exit 32 ;; *) exit 1 ;; esac
+SH
+cat > "$T/hm/bin/fuser" <<'SH'
+#!/bin/bash
+printf '%s\n' "                     USER        PID ACCESS COMMAND" >&2
+printf '%s:' "$2" >&2
+printf '%s\n' "               root     kernel mount $2" >&2
+printf '%s' "                     root     " >&2
+printf ' %s' 4242
+printf '%s\n' " ..c.. zfs" >&2
+exit "${FUSER_RC:-0}"
+SH
+cat > "$T/hm/bin/ps" <<'SH'
+#!/bin/bash
+printf '%s' "${PS_OUT:-}"
+exit "${PS_RC:-0}"
+SH
+chmod +x "$T/hm/bin/mountpoint" "$T/hm/bin/fuser" "$T/hm/bin/ps"
+held_real() { # MOUNT... (env FUSER_RC, PS_OUT, PS_RC, LIMITS)
+    # shellcheck disable=SC2034,SC2329
+    (
+        set -euo pipefail
+        RDIR=$T/hr; rm -rf "$RDIR"; mkdir -p "$RDIR"; POOL=p; SESSION=2; NAME=rec
+        PATH=$T/hm/bin:$PATH
+        export FUSER_RC PS_OUT PS_RC
+        log() { :; }
+        # shellcheck source=tests/lib/lim.sh
+        . "$HERE/../lib/lim.sh"
+        eval "$(declare -f lim | sed '1s/^lim /lim_real /')"
+        lim() {
+            local p=$2
+            [ "$p" != bash ] || p='fuser'
+            echo "$p" >> "$RDIR/lims"
+            # At the limit, lim passes on what the program had written.
+            case " ${LIMITS:-} " in *" $p "*) "${@:2}" 2>/dev/null || true; return 124 ;; esac
+            lim_real "$@"
+        }
+        eval "$heldfn"
+        # The stand-in pool_mounts gives the MOUNTs, whatever it is asked.
+        eval "pool_mounts() { printf '%s\n' $(printf '%q ' "$@"); }"
+        export_held 1 1
+        echo returned
+        cut -f5,6 "$RDIR/export-busy.tsv"
+        sort -u "$RDIR/lims" | tr '\n' ' '
+    )
+}
+PSL=$(printf '%s\n' " 4242 7 zfs zfs list -t snapshot" " 4300 9 bash bash -c sleep" " 4301 2 zpool zpool sync p")
+is "export_held: fuser's PIDs kept, a plain directory and a gone path not handed to fuser, the ZFS commands" \
+    "$(PS_OUT=$PSL held_real "$T/hm/m1" "$T/hm/plain" "$T/hm/gone")" \
+    "returned
+$T/hm/m1: $T/hm/m1: root kernel mount $T/hm/m1 root 4242 ..c.. zfs ; $T/hm/plain: not mounted; $T/hm/gone: gone; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p 
+fuser mountpoint ps "
+# fuser and ps that fail (fuser ends 1 when nothing has the mount open)
+# do not end it under set -e (the review of #222, D1).
+is "export_held: fuser and ps that fail do not end it" \
+    "$(FUSER_RC=1 PS_RC=1 held_real "$T/hm/m1")" \
+    "returned
+$T/hm/m1: $T/hm/m1: root kernel mount $T/hm/m1 root 4242 ..c.. zfs ; 	none
+fuser mountpoint ps "
+# A limit reached is written as such (#222's N6), with what came before it.
+is "export_held: a limit at mountpoint, fuser or ps is written" \
+    "$(LIMITS="mountpoint" PS_OUT=$PSL held_real "$T/hm/m1" | sed -n 2p)|$(LIMITS="fuser ps" PS_OUT=$PSL held_real "$T/hm/m1" | sed -n 2p)" \
+    "$T/hm/m1: limit; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p |$T/hm/m1: $T/hm/m1: root kernel mount $T/hm/m1 root 4242 ..c.. zfs limit; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p limit"
+# Under the real lim, fuser in two streams loses its PIDs (D3): the
+# stand-in shows it, so the test above would see the old call.
+is "the stand-in fuser loses its PIDs in two streams under lim" \
+    "$( . "$HERE/../lib/lim.sh"; lim 30 "$T/hm/bin/fuser" -vm /x 2>&1 | tail -n +2 | tr -s ' \n' ' ')" \
+    "/x: root kernel mount /x root ..c.. zfs "
 
 # zpool's own words reach the log at each try (S4).
 is "export_pool: zpool's refusal is in the log" "$(exports_said "$B")" "cannot export 'p': pool is busy"
+
+# The busy course (by name only): its check and its hook, on files as
+# the course leaves them.
+bcheck=$(sed -n '/^busy_check() {$/,/^}$/p' "$SCRIPT")
+bfail=$(sed -n '/^busy_failed() {$/,/^}$/p' "$SCRIPT")
+is "busy_check and busy_failed are in the script" "$([ -n "$bcheck" ] && [ -n "$bfail" ] && echo yes)" yes
+# DIR [refused lines] [held released exported]: busy_check's status and lines.
+busy_case() {
+    local d=$T/busy/$1 k
+    rm -rf "$d"; mkdir -p "$d"
+    for k in $(seq 1 "$2"); do printf '%s\t1\tmounts\tprocs\n' "$k" >> "$d/export-busy.tsv"; done
+    [ "$3" = - ] || echo "$3" > "$d/busy-held"
+    [ "$4" = - ] || echo "$4" > "$d/busy-released"
+    [ "$5" = - ] || echo "$5" > "$d/busy-exported"
+    (
+        eval "$bcheck"
+        rc=0; busy_check busy "$d" rec - 0 || rc=$?
+        echo "$rc|$(cut -f1,2 "$d/results.tsv" | tr '\t\n' ': ')"
+    )
+}
+is "busy_check: refused, exported after the holder let go" "$(busy_case a 3 100.0 106.0 107.2)" \
+    "0|busy_refused:PASS busy_after_release:PASS busy_record:INFO "
+is "busy_check: no refusal is the rig's error" "$(busy_case b 0 100.0 106.0 106.1)" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: exported while still held fails" "$(busy_case c 1 100.0 106.0 103.0)" \
+    "1|busy_refused:PASS busy_after_release:FAIL busy_record:INFO "
+is "busy_check: no release time is the rig's error" "$(busy_case d 2 100.0 - 107.0)|$(busy_case e 2 100.0 106.0 -)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+is "busy_check: the record's first line, tabs as spaces" "$(busy_case f 2 1 2 3 >/dev/null; sed -n 3p "$T/busy/f/results.tsv")" \
+    "busy_record	INFO	1 1 mounts procs"
+# MESSAGE RELEASED: busy_failed's status and verdict.
+busy_hook() {
+    local d=$T/busy/h
+    rm -rf "$d"; mkdir -p "$d"
+    [ "$2" = - ] || echo 106.0 > "$d/busy-released"
+    (
+        # shellcheck disable=SC2034 # read by the eval'd function
+        POOL=skzcut RDIR=$d
+        eval "$bfail"
+        rc=0; busy_failed "$1" || rc=$?
+        echo "$rc|$(cut -f1 "$d/verdicts.tsv" 2>/dev/null)"
+    )
+}
+is "busy_failed: still refused after the holder let go is a verdict" \
+    "$(busy_hook "zpool export skzcut failed (status 1, after 4 busy refusals)" yes)" "1|busy_exported"
+is "busy_failed: refused while still held, another failure, another pool: the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 1, after 4 busy refusals)" -)/$(busy_hook "zpool export skzcut failed (status 124)" yes)/$(busy_hook "zpool export other failed (status 1, after one busy refusal)" yes)" \
+    "2|/2|/2|"
+# By name only: in KNOWN with and without uploads, never in ALL; its own check.
+is "busy: by name only, with its own check" \
+    "$(grep -c '^BUSY_NAMED="busy"$' "$SCRIPT") $(grep -c '^KNOWN="\$ALL \$BUSY_NAMED"$' "$SCRIPT") $(grep -c 'CLONE_NAMED \$BUSY_NAMED"; }$' "$SCRIPT") $(grep -cE '^ALL=.*busy' "$SCRIPT") $(grep -c '^        busy) \[ "\$CHECK" = none \] || CHECK=busy_check ;;$' "$SCRIPT")" \
+    "1 1 1 0 1"
+is "rec_busy: holds, then exports under the hook, then waits for the holder" \
+    "$(steps_of rec_busy '^    (ON_RIG_ERROR|export_pool|wait|BUSY_PID=)' | tr '\n' ';')" \
+    'BUSY_PID=$!;ON_RIG_ERROR=busy_failed;export_pool;ON_RIG_ERROR="";wait "$BUSY_PID" || rig_error "the holder of $dev failed";BUSY_PID="";'
+is "rec_busy: the holder's sleep does not keep the zvol" "$(steps_of rec_busy '^        sleep ')" 'sleep "$BUSY_HOLD_S" 3<&-'
+is "cleanup kills the busy holder" "$(sed -n '/^cleanup() {$/,/^}$/p' "$SCRIPT" | grep -c 'kill "\$BUSY_PID"')" 1
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))
