@@ -430,12 +430,30 @@ class PauseTests(unittest.TestCase):
     def test_pause_points(self):
         got = rc.pause_points(POOL, 'skzr', [POOL, POOL + '/a', 'other/x', POOL + 'x'], ['mountpoint', 'quota'])
         self.assertEqual(got[:len(rc.RESTORE_POINTS)], list(rc.RESTORE_POINTS))
+        dss = ('skzr', 'skzr/a', 'skzr/skz-restore-1')
         self.assertEqual(got[len(rc.RESTORE_POINTS):],
-                         ['set:mountpoint:skzr', 'inherit:mountpoint:skzr', 'set:mountpoint:skzr/a',
-                          'inherit:mountpoint:skzr/a', 'set:quota:skzr', 'inherit:quota:skzr', 'set:quota:skzr/a',
-                          'inherit:quota:skzr/a']
-                         + [f'space:{k}:{ds}' for k in rc.NOT_INHERITED for ds in ('skzr', 'skzr/a')])
+                         [f'{w}:{k}:{ds}' for k in ('mountpoint', 'quota') for ds in dss for w in ('set', 'inherit')]
+                         + [f'space:{k}:{ds}' for k in rc.NOT_INHERITED for ds in dss])
         self.assertEqual(rc.pause_points(POOL, 'skzr', [], ['quota']), list(rc.RESTORE_POINTS))
+
+    def test_aside_names(self):
+        # One a member but the root; one more for each name of that form,
+        # which the agent's plan skips.
+        self.assertEqual(rc.aside_names('skzr', []), [])
+        self.assertEqual(rc.aside_names('skzr', ['skzr']), [])
+        self.assertEqual(rc.aside_names('skzr', ['skzr', 'skzr/a', 'skzr/a/b']),
+                         ['skzr/skz-restore-1', 'skzr/skz-restore-2'])
+        self.assertEqual(rc.aside_names('skzr', ['skzr', 'skzr/a', 'skzr/skz-restore-1']),
+                         [f'skzr/skz-restore-{k}' for k in (1, 2, 3)])
+        self.assertEqual(rc.aside_names('skzr', ['skzr/a']), ['skzr/skz-restore-1'])
+
+    def test_pause_points_reach_the_names_aside(self):
+        # With the renames skipped the properties and rollback steps act
+        # on the members aside (run 47364285279's ctl_renames).
+        got = rc.pause_points(POOL, 'skzr', [POOL] + [f'{POOL}/{n}' for n in 'abcdef'], ['quota'])
+        for k in range(1, 7):
+            for p in ('set:quota', 'inherit:quota', 'space:reservation'):
+                self.assertIn(f'{p}:skzr/skz-restore-{k}', got)
 
     def test_points_of(self):
         d = tempfile.mkdtemp(prefix='restore-points-')
@@ -450,10 +468,10 @@ class PauseTests(unittest.TestCase):
             got = rc.points_of(d, 'skzr')
             sets = sorted(p for p in got if p.startswith('set:'))
             keys = sorted(set(rc.POINT_KEYS) | {'skz:tag', 'recordsize'})
-            self.assertEqual(sets, sorted(f'set:{k}:{ds}' for k in keys for ds in ('skzr', 'skzr/a', 'skzr/new')))
+            dss = ('skzr', 'skzr/a', 'skzr/new', 'skzr/skz-restore-1', 'skzr/skz-restore-2')
+            self.assertEqual(sets, sorted(f'set:{k}:{ds}' for k in keys for ds in dss))
             spaces = sorted(p for p in got if p.startswith('space:'))
-            self.assertEqual(spaces, sorted(f'space:{k}:{ds}' for k in rc.NOT_INHERITED
-                                            for ds in ('skzr', 'skzr/a', 'skzr/new')))
+            self.assertEqual(spaces, sorted(f'space:{k}:{ds}' for k in rc.NOT_INHERITED for ds in dss))
             self.assertEqual(len(got), len(rc.RESTORE_POINTS) + 2 * len(sets) + len(spaces))
             with open(os.path.join(d, 't-datasets.tsv'), 'w'):
                 pass

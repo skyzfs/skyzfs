@@ -22,7 +22,10 @@ BASE are not read. The other forms are the course's:
   and `inherit:K:DS` of each key K that node A's pool had locally at T
   or has now (CDIR/t-local.tsv, CDIR/now-local.tsv) or of POINT_KEYS,
   and the `space:K:DS` of each K of NOT_INHERITED, on each dataset DS
-  of POOL that a dataset of node A's at T or now maps to. A point the agent does not reach never pauses, so the set
+  of POOL that a dataset of node A's at T or now maps to, and on each
+  name aside a member can have (POOL/skz-restore-N: the properties and
+  rollback steps act there when the renames are skipped). A point the
+  agent does not reach never pauses, so the set
   may be larger than the run's; premise_pause_points says whether every
   one it reached paused;
 - `drive`: runs COMMAND (the agent's restore or browse) paused at each
@@ -175,6 +178,8 @@ BROWSE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'mount')
 # NOT_INHERITED, once the pool has freed what the rollbacks released).
 RESTORE_POINTS = ('import', 'log', 'holds', 'members', 'aside', 'destroys', 'renames', 'properties', 'rollback')
 NOT_INHERITED = ('quota', 'refquota', 'refreservation', 'reservation')
+# The prefix of a member's name aside (crates/skyzfs-agent restore/plan.rs).
+ASIDE = 'skz-restore-'
 # Keys whose set: and inherit: points are paused at besides those the
 # pool has locally: the plan's own and the course's.
 POINT_KEYS = ('canmount', 'compression', 'mountpoint') + NOT_INHERITED
@@ -784,9 +789,10 @@ def pause_points(old, new, names, keys):
     """The points a restore into the pool NEW is paused at: every generic
     look, set: and inherit: of each of KEYS, and space: of each of
     NOT_INHERITED, on each name of NAMES (node A's, of the pool OLD)
-    mapped into NEW."""
+    mapped into NEW and on each name aside the members can have."""
     out = list(RESTORE_POINTS)
     mapped = sorted({pool_mapped(n, old, new) for n in names if n == old or n.startswith(old + '/')})
+    mapped = sorted(set(mapped) | set(aside_names(new, mapped)))
     for k in sorted(set(keys)):
         for ds in mapped:
             out += [f'set:{k}:{ds}', f'inherit:{k}:{ds}']
@@ -794,6 +800,19 @@ def pause_points(old, new, names, keys):
         for ds in mapped:
             out.append(f'space:{k}:{ds}')
     return out
+
+
+def aside_names(root, mapped):
+    """[the names the members of MAPPED (names of the pool ROOT) can have
+    aside]: ROOT/ASIDE1 and on, as many as the members but the root, and
+    one more for each name of MAPPED of that form, which the agent skips
+    (restore/plan.rs, aside_plan). The properties and rollback steps act
+    on these names when the renames are skipped (ctl_renames)."""
+    if not mapped:
+        return []
+    taken = sum(n.startswith(f'{root}/{ASIDE}') for n in mapped)
+    members = sum(n != root for n in mapped)
+    return [f'{root}/{ASIDE}{k}' for k in range(1, members + taken + 1)]
 
 
 def points_of(cdir, new):

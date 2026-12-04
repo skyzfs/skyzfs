@@ -278,9 +278,12 @@ lim 120 piped "$LAUNCHER" "$TOOL_IDS" "$PROBE" "$D_CLONE" "$WORK/config" "$pool_
     > "$OUT/probe.txt" 2>&1
 echo $? > "$OUT/probe.rc"
 blktrace_mark "reguid-rig: run"
-# The launcher execs /reguid after its pivot_root, in the same thread:
-# reguid_check.py's after_exec splits the run's strace there.
-lim 600 piped strace -f -ff -yy -o "$OUT/strace/run" "$LAUNCHER" "$TOOL_IDS" "$TOOL" "$D_CLONE" "$WORK/config" \
+# The launcher forks the tool as the first process of a PID namespace of
+# its own, which execs /reguid after the pivot_root: reguid_check.py's
+# after_exec takes the run's strace from that exec on, with what it
+# spawned. --pidns-translation gives each tid that a clone inside the
+# namespace returned as strace names its file.
+lim 600 piped strace -f -ff -yy --pidns-translation -o "$OUT/strace/run" "$LAUNCHER" "$TOOL_IDS" "$TOOL" "$D_CLONE" "$WORK/config" \
     "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
 echo $? > "$OUT/run.rc"
 blktrace_mark "reguid-rig: end"

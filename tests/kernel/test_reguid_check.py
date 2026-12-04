@@ -1385,5 +1385,70 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(out.getvalue(), '1 555\n')
 
 
+
+# The launcher of 1fa2b28 on (M3.5): it reads /proc and /etc on the host,
+# forks the tool as the first process of a PID namespace of its own, and
+# waits. The child execs /reguid; inside the namespace its threads are 2,
+# 3, ..., which strace --pidns-translation gives as the tids its files are
+# named by.
+FORK_PARENT = ('execve("/w/skyzfs-reguid-launch", ["/w/skyzfs-reguid-launch", "65533:65533"], 0x1) = 0\n'
+               'openat(AT_FDCWD</w>, "/etc/passwd", O_RDONLY|O_CLOEXEC) = 3</etc/passwd>\n'
+               'openat(AT_FDCWD</w>, "/proc/1/status", O_RDONLY|O_CLOEXEC) = 3</proc/1/status>\n'
+               'openat(AT_FDCWD</w>, "/b/skyzfs-reguid", O_RDONLY|O_CLOEXEC) = 3</b/skyzfs-reguid>\n'
+               'unshare(CLONE_NEWNS|CLONE_NEWIPC|CLONE_NEWPID|CLONE_NEWNET) = 0\n'
+               'mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID|MS_NODEV, NULL) = 0\n'
+               'clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, '
+               'child_tidptr=0x7f) = 501\n'
+               'wait4(501, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 501\n')
+FORK_CHILD = ('setresuid(65533, 65533, 65533) = 0\n'
+              'execve("/reguid", ["/reguid", "run", "/config"], 0x2 /* 0 vars */) = 0\n'
+              'openat(AT_FDCWD</>, "/config", O_RDONLY) = 3</config>\n'
+              'clone3({flags=CLONE_VM|CLONE_THREAD, child_tid=0x7f1, parent_tid=0x7f1, exit_signal=0, '
+              'stack=0x7f0, stack_size=0x7fff00, tls=0x7f2} => {parent_tid=[2]}, 88) '
+              "= 2 /* 502 in strace's PID NS */\n")
+FORK_THREAD = ('openat(AT_FDCWD</>, "/dev/clone", O_RDWR|O_DIRECT) = 4</dev/clone<block 7:4>>\n'
+               'clone3({flags=CLONE_VM|CLONE_THREAD, child_tid=0x7f3, parent_tid=0x7f3, exit_signal=0, '
+               "stack=0x7f0, stack_size=0x7fff00, tls=0x7f2}, 88) = 3 /* 503 in strace's PID NS */\n")
+FORK_GRANDTHREAD = 'openat(AT_FDCWD</>, "/dev/urandom", O_RDONLY) = 5</dev/urandom>\n'
+
+
+class ForkedTool(unittest.TestCase):
+    def texts(self):
+        return {500: FORK_PARENT, 501: FORK_CHILD, 502: FORK_THREAD, 503: FORK_GRANDTHREAD}
+
+    def test_the_tool_is_its_exec_and_what_it_spawned_at_any_depth(self):
+        tid, tool = rc.after_exec(self.texts())
+        self.assertEqual((tid, sorted(tool)), (501, [501, 502, 503]))
+        self.assertNotIn('setresuid', tool[501])
+        self.assertEqual(rc.tool_opens(tool), ({'/config': 1, '/dev/clone': 1, '/dev/urandom': 1}, []))
+
+    def test_the_launchers_host_opens_are_not_the_tools(self):
+        # Before the fork design (2032ae6) every file but the exec's was the
+        # tool's: the launcher's /etc/passwd and /proc reads would be.
+        _, tool = rc.after_exec(self.texts())
+        opens, wrong = rc.tool_opens(tool)
+        self.assertFalse({'/etc/passwd', '/proc/1/status', '/b/skyzfs-reguid'} & set(opens), opens)
+        self.assertEqual(wrong, [])
+
+    def test_a_tid_inside_the_namespace_is_read_as_strace_names_its_file(self):
+        self.assertEqual(rc.spawned(FORK_CHILD), {502})
+        self.assertEqual(rc.unfollowed(self.texts()), (3, [], [500]))
+
+    def test_with_no_translation_the_namespaces_tids_have_no_file(self):
+        untranslated = {k: v.replace(" /* 502 in strace's PID NS */", '').replace(" /* 503 in strace's PID NS */", '')
+                        for k, v in self.texts().items()}
+        spawned, missing, unmade = rc.unfollowed(untranslated)
+        self.assertEqual((spawned, missing, unmade), (3, [2, 3], [500, 502, 503]))
+        _, tool = rc.after_exec(untranslated)
+        self.assertEqual(sorted(tool), [501])
+
+    def test_a_thread_the_launcher_spawned_is_not_the_tools(self):
+        texts = self.texts()
+        texts[500] += 'clone3({flags=CLONE_VM|CLONE_THREAD}, 88) = 504\n'
+        texts[504] = 'openat(AT_FDCWD</>, "/etc/group", O_RDONLY) = 3</etc/group>\n'
+        _, tool = rc.after_exec(texts)
+        self.assertEqual(sorted(tool), [501, 502, 503])
+
+
 if __name__ == '__main__':
     unittest.main()

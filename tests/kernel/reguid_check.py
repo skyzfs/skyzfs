@@ -195,7 +195,11 @@ MAKES = re.compile(r'^(mknodat?|mount|mount_setattr|open_tree|move_mount|fsmount
 EXEC = re.compile(r'^execve\("/reguid", .*\)\s*=\s*0$')
 EXEC_FAILED = re.compile(r'^execve\("/reguid", .*\)\s*=\s*-1 (\w+)')
 # A clone, clone3, fork or vfork that returned a tid (in the parent).
-SPAWN = re.compile(r'^(?:clone3?|v?fork)\(.*\)\s*=\s*(\d+)$')
+# A tid that a clone, clone3, fork or vfork returned. Inside the tool's PID
+# namespace the call returns the namespace's own tid, and strace
+# --pidns-translation gives the one its files are named by after it:
+# `= 2 /* 31868 in strace's PID NS */`, which is the one taken.
+SPAWN = re.compile(r'^(?:clone3?|v?fork)\(.*\)\s*=\s*(\d+)(?:\s*/\* (\d+) in strace\'s PID NS \*/)?$')
 LOST = re.compile(r'\[LOST \d+ EVENTS\]')
 FD_BLOCK = re.compile(r'<block (\d+):(\d+)>')
 CAP_MKNOD, CAP_SYS_ADMIN = 27, 21
@@ -369,29 +373,45 @@ def unfollowed(texts):
     of those, the process strace started."""
     got = set()
     for text in texts.values():
-        for line in text.splitlines():
-            m = SPAWN.match(line)
-            if m:
-                got.add(int(m.group(1)))
+        got |= spawned(text)
     return (len(got), sorted(t for t in got if t not in texts),
             sorted(t for t in texts if t not in got))
 
 
+def spawned(text):
+    """The tids the clones, clone3s, forks and vforks of TEXT returned, as
+    strace names their files (SPAWN)."""
+    out = set()
+    for line in text.splitlines():
+        m = SPAWN.match(line)
+        if m:
+            out.add(int(m.group(2) or m.group(1)))
+    return out
+
+
 def after_exec(texts):
     """(tid, {tid: text}) of the run's strace from execve("/reguid") on:
-    the rest of the file of the thread that made it, and every other
-    file (the launcher is one thread, so the others are the tool's). (None,
-    {}) unless exactly one file has such an exec that succeeded: with
-    none the run was not traced, with two or more which is the tool's
-    is not known (N2)."""
+    the rest of the file of the process that made it, and the file of
+    every thread and process made from there on, and from those, at any
+    depth. The launcher forks the tool as the first process of a PID
+    namespace of its own and waits for it (M3.5): its own file, and its
+    calls between the fork and the exec, are not the tool's. (None, {})
+    unless exactly one file has such an exec that succeeded: with none
+    the run was not traced, with two or more which is the tool's is not
+    known (N2)."""
     tids = execs(texts)
     if len(tids) != 1:
         return None, {}
     tid = tids[0]
     lines = texts[tid].splitlines()
     i = next(i for i, line in enumerate(lines) if EXEC.match(line))
-    out = {t: x for t, x in texts.items() if t != tid}
-    out[tid] = '\n'.join(lines[i + 1:])
+    out = {tid: '\n'.join(lines[i + 1:])}
+    todo = sorted(spawned(out[tid]))
+    while todo:
+        t = todo.pop()
+        if t in texts and t not in out:
+            out[t] = texts[t]
+            todo += sorted(spawned(texts[t]))
     return tid, out
 
 
