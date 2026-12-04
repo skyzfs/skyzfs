@@ -2390,12 +2390,17 @@ busy_failed() {
     "zpool export $POOL failed (status "*", still busy after "*" refusals)")
         # A try that returned before it began (a clock stepped back)
         # shows no order, as in busy_check (the review of #226, D11), nor
-        # does a clear whose return is marked before its start (D12).
+        # does a clear whose return is marked before its start (D12), nor
+        # a hold marked after the clear began (Astra on 98a6aa3): the
+        # holder's three marks in order, held <= releasing <= released,
+        # as busy_check asks of them.
         if [ -s "$RDIR/busy-released" ] \
-            && awk -v q="$(cat "$RDIR/busy-releasing" 2>/dev/null)" -v r="$(cat "$RDIR/busy-released")" \
+            && awk -v h="$(cat "$RDIR/busy-held" 2>/dev/null)" \
+                -v q="$(cat "$RDIR/busy-releasing" 2>/dev/null)" -v r="$(cat "$RDIR/busy-released")" \
                 -v t="${EXPORT_TRY_AT:-}" -v e="${EXPORT_RETURNED_AT:-}" \
                 'BEGIN { n = "^[0-9]+(\\.[0-9]+)?$"
-                         exit !(q ~ n && r ~ n && t ~ n && e ~ n && q + 0 <= r + 0 && r + 0 < t + 0 && t + 0 <= e + 0) }'; then
+                         exit !(h ~ n && q ~ n && r ~ n && t ~ n && e ~ n && h + 0 <= q + 0 && q + 0 <= r + 0 \
+                                && r + 0 < t + 0 && t + 0 <= e + 0) }'; then
             printf 'busy_exported\t%s, still refused after the holder let go\n' "$1" >> "$RDIR/verdicts.tsv"
             return 1
         fi ;;

@@ -1116,12 +1116,14 @@ is "busy_check: refusals that all returned before they began are the rig's error
     "$(BUSY_AT="107.0" BUSY_BACK="101.0" busy_case w 1 100.0 106.0 108.5)" \
     "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
 # MESSAGE RELEASED [TRY_AT [RETURNED_AT [RELEASING]]]: busy_failed's
-# status and verdict; the clear began at RELEASING (105.9) and returned at
-# 106.0, the last try began at TRY_AT (107.0 by default) and returned at
+# status and verdict; the hold was marked at BUSY_HELD (100.0; - for no
+# mark), the clear began at RELEASING (105.9) and returned at 106.0, the
+# last try began at TRY_AT (107.0 by default) and returned at
 # RETURNED_AT (108.0).
 busy_hook() {
     local d=$T/busy/h
     rm -rf "$d"; mkdir -p "$d"
+    [ "${BUSY_HELD-100.0}" = - ] || echo "${BUSY_HELD-100.0}" > "$d/busy-held"
     [ "$2" = - ] || echo 106.0 > "$d/busy-released"
     [ "$2" = - ] || [ "${5-105.9}" = - ] || echo "${5-105.9}" > "$d/busy-releasing"
     (
@@ -1156,10 +1158,18 @@ is "busy_failed: a last try that returned before it began, or at no known time: 
 is "busy_failed: a clear that returned before it began, or with no start: the rig's error" \
     "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 106.5)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 -)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 106.0)" \
     "2|/2|/1|busy_exported"
+# Astra on 98a6aa3: a hold marked after the clear began (109.0, after the
+# whole last try), with no mark, or not a number shows no order: the rig's
+# error, as busy_check makes it. A hold marked as the clear began is in
+# order: the control, a verdict.
+is "busy_failed: a hold marked after the clear began, with no mark or not a number: the rig's error" \
+    "$(BUSY_HELD=109.0 busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)/$(BUSY_HELD=- busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)/$(BUSY_HELD=x busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)/$(BUSY_HELD=105.9 busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)" \
+    "2|/2|/2|/1|busy_exported"
 # A clear's time that is not a number, all else as a verdict needs (N12).
 busy_hook_x() {
     local d=$T/busy/h
     rm -rf "$d"; mkdir -p "$d"
+    echo 100.0 > "$d/busy-held"
     echo x > "$d/busy-released"
     echo 105.9 > "$d/busy-releasing"
     (
