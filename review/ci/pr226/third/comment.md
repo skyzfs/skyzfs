@@ -78,7 +78,7 @@
 | a mark or the export's time missing | 2 |
 | refusals, then an export between `busy-releasing` and `busy-released` | 2 |
 | refusals, then an export before `busy-releasing` | 2 |
-| the last try still refused once `busy-released` exists (`busy_failed`; the recording is not checked) | 1 |
+| the last try still refused, and `busy-released` exists when the hook reads it (`busy_failed`; the recording is not checked; D6) | 1 |
 | the last try still refused with no `busy-released` | 2 |
 | a refusal, then another failure, whatever the marks ("after N busy refusals and then another failure") | 2 |
 | `zinject` added no handler, or printed no id (the holder ends 3 or 5; `rig_error` after 30 s) | 2 |
