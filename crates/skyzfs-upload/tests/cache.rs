@@ -11,11 +11,11 @@ mod common;
 use common::*;
 use skynbd_store::{FaultOp, FaultWhen};
 use skyzfs_local::inplace::PRESENT_NAME;
-use skyzfs_upload::{Checked, Doing, Step};
+use skyzfs_upload::{Checked, Doing, Driver, Local, Step};
 
 /// Step `up` until its next step does `doing`, for at most a hundred
 /// steps.
-async fn step_until(up: &mut Up, doing: Doing) {
+async fn step_until<L: Local>(up: &mut Driver<L, Remote>, doing: Doing) {
     for _ in 0..100 {
         if up.doing() == doing {
             return;
@@ -306,9 +306,15 @@ async fn a_swap_whose_reply_was_lost_advances_the_base_when_found_landed() {
 /// The cut is let go, and eviction, which the first check allowed,
 /// stops: the cut's blocks are on a commit that is not the base.
 ///
+/// Eviction stops before the cut is let go, not after: once eviction
+/// runs beside the driver (M3.8), a block of the cut let go could
+/// otherwise be evicted and read back from the old base (L2 of the next
+/// look at #207). The store answers the driver through [`Racing`], which
+/// records the flag at each release.
+///
 /// Plants: a retried commit found landed advances whatever head's parent
 /// is; a cut let go with the base not advanced leaves eviction as it
-/// was.
+/// was; eviction stops only after the release.
 #[tokio::test]
 async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advance_it() {
     let mut fx = Fixture::cache(39).await;
@@ -316,14 +322,19 @@ async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advan
     let mut store = fx.start();
     fx.write(&mut store, 90, 0x90);
     fx.group(&mut store, 7);
-    let mut up = fx.driver(store, 8);
+    let mut up = Driver::with_slices(Racing::new(store), fx.remote(), 8);
     step_until(&mut up, Doing::Committing).await;
     fx.move_head().await;
     fx.move_head().await;
     assert!(up.step().await.is_err(), "the swap conflicts");
+    assert!(up.local().eviction_at_release.is_empty(), "no release yet");
     // This instance's own commit, landed onto the moved head with its
     // reply lost: the row carries this instance's token.
-    let pending = up.local().cache_pending().expect("the cut is pending");
+    let pending = up
+        .local()
+        .store
+        .cache_pending()
+        .expect("the cut is pending");
     fx.put_row_on_head_with(pending.cut, pending.token).await;
     let moved = fx.uploaded().await.head;
     assert_eq!(
@@ -336,11 +347,16 @@ async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advan
         matches!(steps[..], [Step::Uploaded { number: 1, .. }]),
         "{steps:?}"
     );
-    assert_eq!(up.local().cache_base(), Some(base), "{steps:?}");
+    assert_eq!(up.local().store.cache_base(), Some(base), "{steps:?}");
     assert_eq!(up.figures().bases_advanced, 0, "{steps:?}");
     assert_eq!(up.figures().eviction, Some(false), "{steps:?}");
-    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
-    assert!(up.local().held_cuts().is_empty(), "the cut is let go");
+    assert_eq!(up.local().store.cache_eviction_allowed(), Some(false));
+    assert_eq!(
+        up.local().eviction_at_release,
+        [Some(false)],
+        "eviction had stopped when the cut was let go"
+    );
+    assert!(up.local().store.held_cuts().is_empty(), "the cut is let go");
     assert_eq!(fx.uploaded().await.head, moved, "nothing more committed");
 }
 
@@ -364,6 +380,7 @@ async fn a_head_that_does_not_descend_from_the_base_stops_uploads_and_eviction()
         head,
         base: recorded,
         pending: None,
+        on_head: None,
     }] = told(&steps)[..]
     else {
         panic!("{steps:?}");
@@ -460,6 +477,44 @@ async fn a_base_that_cannot_be_advanced_after_the_swap_is_advanced_by_the_next_i
     assert_ne!(next.head, landed.head);
 }
 
+/// A clone (M3.2, B4 of the M3 notes' amendments): its volume in object
+/// storage has one commit, made from its source's head, of no group and
+/// with no row, and the cache volume's base is that commit. Its first
+/// cut is not a mismatch for want of a row: it goes up as a delta of the
+/// present blocks onto that commit, head then reads the volume through
+/// the clone's base (the absent blocks the source's), and the base is
+/// advanced to the new commit. The source is not touched.
+#[tokio::test]
+async fn a_clones_first_cut_goes_up_as_a_delta_onto_its_first_commit() {
+    let mut fx = Fixture::clone(37).await;
+    let base = fx.base.expect("a base");
+    let (source, source_head) = fx.source.expect("a source");
+    assert_ne!(fx.vol, source);
+    let first = fx.uploaded().await;
+    assert_eq!(first.head, base, "the clone's first commit is the base");
+    assert_eq!((first.group, first.row, first.parent), (None, None, None));
+    let mut store = fx.start();
+    assert_eq!(store.cache_base(), Some(base));
+    fx.write(&mut store, 70, 0x70);
+    fx.write(&mut store, 71, 0x00);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    let steps = up.run().await.expect("the first upload");
+    assert!(
+        matches!(told(&steps).last(), Some(Step::Uploaded { number: 1, .. })),
+        "{steps:?}"
+    );
+    assert_eq!(up.figures().mismatches, 0, "{steps:?}");
+    let uploaded = fx.assert_uploaded(7, "the clone's first cut").await;
+    assert_eq!(uploaded.parent, Some(base), "a delta onto the first commit");
+    assert_eq!(up.local().cache_base(), Some(uploaded.head));
+    assert_eq!(up.local().cache_pending(), None);
+    assert_eq!(up.figures().bases_advanced, 1);
+    assert_eq!(up.figures().eviction, Some(true));
+    let source_now = fx.uploaded_of(source).await;
+    assert_eq!(source_now.head, source_head, "the source is not touched");
+}
+
 /// What another live instance of the volume leaves (a copy of its
 /// directory started elsewhere): it recorded the same cut as pending and
 /// swapped its own commit in, onto the base, with a row that names this
@@ -502,10 +557,18 @@ async fn another_instances_swap_of_the_pending_cut_is_not_taken_after_a_death() 
     assert!(
         matches!(
             told(&steps)[..],
-            [Step::NoDescent { head, base: b, pending: Some(p), .. }]
-                if head == theirs && b == base && p == pending.cut
+            [Step::NoDescent { head, base: b, pending: Some(p), on_head: Some(named), .. }]
+                if head == theirs && b == base && p == pending
+                    && named.cut == pending.cut
+                    && named.token == Some(*b"another instance")
         ),
         "{steps:?}"
+    );
+    // The status says whose swap head is (S-2 of #212's review).
+    assert!(
+        why_waits(&steps).ends_with(", another instance's swap of pending cut 1"),
+        "{}",
+        why_waits(&steps)
     );
     assert_eq!(up.local().cache_base(), Some(base));
     assert_eq!(up.figures().bases_advanced, 0);
@@ -657,7 +720,26 @@ async fn a_pending_cut_with_no_token_is_not_found_under_a_row_with_one() {
         matches!(told(&steps)[..], [Step::NoDescent { head, .. }] if head == theirs),
         "{steps:?}"
     );
+    assert!(
+        why_waits(&steps).ends_with(", another instance's swap of pending cut 1"),
+        "{}",
+        why_waits(&steps)
+    );
     assert_eq!(up.local().cache_base(), Some(base));
     assert_eq!(up.figures().bases_advanced, 0);
     assert_eq!(up.local().cache_pending(), Some(pending));
+}
+
+/// The reason the status gives for the last [`Step::NoDescent`] told.
+fn why_waits(steps: &[Step]) -> String {
+    match told(steps).last() {
+        Some(Step::NoDescent {
+            number,
+            head,
+            base,
+            pending,
+            on_head,
+        }) => skyzfs_upload::no_descent_why(*number, head, base, *pending, *on_head),
+        other => panic!("{other:?}"),
+    }
 }

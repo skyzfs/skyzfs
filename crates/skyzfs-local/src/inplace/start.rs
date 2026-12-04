@@ -378,7 +378,49 @@ pub fn create_cache<D: Dir>(
     config: &VolumeConfig,
     base_commit: [u8; 32],
 ) -> Result<Volume, OpenError> {
-    make(dir, config, false, Some(base_commit), Mutants::default())
+    make(
+        dir,
+        config,
+        false,
+        Some((base_commit, &[], &[])),
+        Mutants::default(),
+    )
+}
+
+/// Blocks given to a new `cache` volume: `(offset, bytes)`.
+type Given<'a> = &'a [(u64, &'a [u8])];
+
+/// [`create_cache`], with the blocks of `given` present from the start:
+/// each `(offset, data)` is written into the home image at `offset`
+/// before the image is synced, and its blocks are marked present, firm,
+/// in the map, which is made after that sync. `skyzfsd clone` gives the
+/// pool's four labels so (M3 notes N2 row 2): the first start reads the
+/// rings from them, where an absent ring would be unknown and no cut
+/// could open as itself until the pool had read them. Nothing ever
+/// evicts a block yet (N3 is later), so present is what "pinned" means
+/// for now. A range that is not whole blocks within the volume, or that
+/// is empty, is refused with nothing made ([`OpenError::InvalidConfig`]).
+///
+/// `beside` names files that the caller writes into the directory
+/// before the volume and keeps beside it (`skyzfsd clone`'s record,
+/// which it writes first so that a clone cut off part way is known
+/// again): a directory that holds them and no volume is not refused as
+/// holding a stranger's file, and the creation neither removes nor
+/// touches them. Any other name is refused as by [`create`].
+pub fn create_cache_given<D: Dir>(
+    dir: &D,
+    config: &VolumeConfig,
+    base_commit: [u8; 32],
+    given: &[(u64, &[u8])],
+    beside: &[&str],
+) -> Result<Volume, OpenError> {
+    make(
+        dir,
+        config,
+        false,
+        Some((base_commit, given, beside)),
+        Mutants::default(),
+    )
 }
 
 /// [`create`], with defects planted for the tests.
@@ -391,15 +433,41 @@ pub(crate) fn create_with<D: Dir>(
 }
 
 /// [`create`], and with `zero_fill` [`create_zero_filled`], and with
-/// `cache` the base commit of [`create_cache`].
+/// `cache` the base commit and the blocks given of
+/// [`create_cache_given`].
 fn make<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     zero_fill: bool,
-    cache: Option<[u8; 32]>,
+    cache: Option<([u8; 32], Given<'_>, &[&str])>,
     mutants: Mutants,
 ) -> Result<Volume, OpenError> {
     if cache.is_some() && (zero_fill || config.base != Base::Empty) {
+        return Err(OpenError::InvalidConfig);
+    }
+    let given = cache.map_or(&[][..], |(_, given, _)| given);
+    let beside = cache.map_or(&[][..], |(_, _, beside)| beside);
+    // The names a creation does not refuse: its own leftovers, and what
+    // the caller keeps beside the volume.
+    let stranger = |names: &[String]| {
+        let names: Vec<String> = names
+            .iter()
+            .filter(|name| !beside.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        stranger(&names).is_some()
+    };
+    let size = config.size_mib.saturating_mul(SIZE_UNIT);
+    let whole = |at: u64, len: u64| {
+        len > 0
+            && at.is_multiple_of(BLOCK_SIZE)
+            && len.is_multiple_of(BLOCK_SIZE)
+            && at.checked_add(len).is_some_and(|end| end <= size)
+    };
+    if given
+        .iter()
+        .any(|(at, data)| !whole(*at, data.len() as u64))
+    {
         return Err(OpenError::InvalidConfig);
     }
     let mut identity = [0u8; 16];
@@ -431,7 +499,7 @@ fn make<D: Dir>(
     if holds(&found, LEGACY_NAME) && !holds(&found, VOLUME_NAME) {
         return Err(VolumeError::Legacy.into());
     }
-    if !holds(&found, VOLUME_NAME) && stranger(&found).is_some() {
+    if !holds(&found, VOLUME_NAME) && stranger(&found) {
         return Err(OpenError::NotEmpty);
     }
     let _lock = lock(dir)?;
@@ -442,7 +510,7 @@ fn make<D: Dir>(
     if holds(&names, LEGACY_NAME) {
         return Err(VolumeError::Legacy.into());
     }
-    if stranger(&names).is_some() {
+    if stranger(&names) {
         return Err(OpenError::NotEmpty);
     }
     // What is here under one of a creation's own names is left from a
@@ -471,12 +539,16 @@ fn make<D: Dir>(
         crate::store::write_zeros(&mut home, 0, volume.size)
             .map_err(io_error("writing the home image with zeros"))?;
     }
+    for (at, data) in given {
+        home.write_at(*at, data)
+            .map_err(io_error("writing the blocks given"))?;
+    }
     home.sync().map_err(&creating)?;
     drop(home);
     dir.rename(HOME_NEW_NAME, HOME_NAME).map_err(&creating)?;
     dir.sync().map_err(&creating)?;
-    if let Some(commit) = cache {
-        create_present(dir, &volume, commit, mutants)
+    if let Some((commit, given, _)) = cache {
+        create_present(dir, &volume, commit, given, mutants)
             .map_err(io_error("creating the present map"))?;
     }
     volume
@@ -485,17 +557,30 @@ fn make<D: Dir>(
     Ok(volume)
 }
 
-/// A new `cache` volume's present map: no block present, made in no
-/// boot, with the base's commit; synced, and the directory synced.
+/// A new `cache` volume's present map: the blocks of `given` present and
+/// firm (the image that holds them was synced before), no other, made
+/// in no boot, with the base's commit; synced, and the directory synced.
 fn create_present<D: Dir>(
     dir: &D,
     volume: &Volume,
     commit: [u8; 32],
+    given: &[(u64, &[u8])],
     mutants: Mutants,
 ) -> io::Result<()> {
     let shape = Shape::for_volume(volume.identity, volume.size / BLOCK_SIZE);
     let mut map = PresentMap::new(shape, [0; 16], mutants);
     map.set_base(commit);
+    for (at, data) in given {
+        map.mark(at / BLOCK_SIZE, data.len() as u64 / BLOCK_SIZE)
+            .map_err(|full| {
+                io::Error::other(format!(
+                    "no slot in the present map for chunk {}",
+                    full.chunk
+                ))
+            })?;
+    }
+    let firming = map.firm_begin();
+    map.firm(firming);
     let mut file = dir.create(super::PRESENT_NAME)?;
     file.extend(shape.file_len())?;
     for (at, page) in map.write_begin() {

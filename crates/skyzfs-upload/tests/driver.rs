@@ -819,8 +819,8 @@ async fn a_cut_the_bound_takes_after_the_check_found_it_committed_is_named() {
     fx.died(up);
     let at_release = (0..OVER).map(|block| (100 + block, 0x33)).collect();
     let racing = Racing {
-        store: fx.start(),
         at_release,
+        ..Racing::new(fx.start())
     };
     let mut up = Driver::with_slices(racing, fx.remote(), 64);
     assert_eq!(

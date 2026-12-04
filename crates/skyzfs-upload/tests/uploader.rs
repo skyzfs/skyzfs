@@ -1448,18 +1448,21 @@ async fn a_cut_kept_at_its_release_stops_the_uploader_which_rests() {
     fx.disk.fail_write_of("intent.map");
     for _ in 0..100 {
         let wait = up.turn().await;
-        if up.shown().state == State::Stopped {
+        if matches!(up.shown().state, State::Stopped(_)) {
             assert_eq!(wait, AT_REST);
             break;
         }
         tokio::time::advance(wait).await;
     }
-    assert_eq!(up.shown().state, State::Stopped);
+    // The status says why (S-1 of #212's review), and the turns after
+    // keep it.
+    let stopped = State::Stopped("the store kept cut 1".to_string());
+    assert_eq!(up.shown().state, stopped);
     fx.assert_uploaded(7, "committed, then kept").await;
     for _ in 0..3 {
         tokio::time::advance(AT_REST).await;
         assert_eq!(up.turn().await, AT_REST);
-        assert_eq!(up.shown().state, State::Stopped, "not stepped again");
+        assert_eq!(up.shown().state, stopped, "not stepped again");
     }
     assert_eq!(up.shown().figures.kept, 1);
 }
@@ -1488,11 +1491,24 @@ async fn a_cache_volume_whose_head_does_not_descend_stops_the_uploader_which_res
     let State::NoDescent(why) = up.shown().state else {
         panic!("{:?}", up.shown().state);
     };
-    assert!(why.contains("does not descend"), "{why}");
-    let hex = |hash: &[u8; 32]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    assert!(why.contains(&hex(&moved)), "head is named: {why}");
+    // Head and the base by their first 16 hexadecimal digits, so that
+    // the reason fits the status's text (L1 of the next look at #207).
+    let hex = |hash: &[u8; 32]| {
+        hash[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
     let base = fx.base.expect("a base");
-    assert!(why.contains(&hex(&base)), "the base is named: {why}");
+    assert_eq!(
+        why,
+        format!(
+            "cut 1 waits: head {} not from base {}, no cut pending",
+            hex(&moved),
+            hex(&base)
+        )
+    );
+    assert!(why.len() <= 128, "fits the status's text: {why}");
     for _ in 0..3 {
         tokio::time::advance(AT_REST).await;
         assert_eq!(up.turn().await, AT_REST);
@@ -2104,7 +2120,10 @@ async fn a_publish_whose_cut_the_store_kept_ends_refused() {
         tokio::time::advance(wait).await;
     }
     fx.assert_uploaded(7, "cut 1 is committed").await;
-    assert_eq!(up.shown().state, State::Stopped);
+    assert_eq!(
+        up.shown().state,
+        State::Stopped("the store kept cut 1".to_string())
+    );
     assert_eq!(up.shown().figures.kept, 1);
     assert_eq!(
         up.publishing().progress("t"),
@@ -4389,7 +4408,10 @@ async fn a_retire_that_object_storage_fails_is_refused_store_and_can_be_asked_ag
     assert_eq!(text.matches("object storage").count(), 1, "{text}");
     assert_eq!(snap(&fx, "t").await, before, "nothing deleted");
     assert!(
-        !matches!(up.shown().state, State::Stopped | State::LeaseLost { .. }),
+        !matches!(
+            up.shown().state,
+            State::Stopped(_) | State::LeaseLost { .. }
+        ),
         "{:?}",
         up.shown().state
     );

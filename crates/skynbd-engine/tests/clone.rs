@@ -342,3 +342,175 @@ async fn clone_snapshots_serve_via_open_at_commit() {
     assert_eq!(ro.read(0, 4096).await.unwrap(), pattern(4096, 1)); // base
     assert_eq!(ro.read(4096, 4096).await.unwrap(), pattern(4096, 4)); // own
 }
+
+/// `clone_volume_new` writes the clone's superblock and clone base only
+/// where there are none (design D8's note for M3.2): a clone made again
+/// after one cut off before its head, from the same base and of the same
+/// size, goes on with what is there; one whose superblock or clone base
+/// is another's is refused with both left as they were, and a clone
+/// whose head is there already is a conflict.
+#[tokio::test]
+async fn a_new_clone_writes_its_superblock_and_base_only_where_there_are_none() {
+    use skynbd_engine::keys;
+    use skynbd_format::{CloneBase, Codec as _, Superblock};
+    use skynbd_store::{ObjectStore, Precondition};
+    let (mut rig, commit) = source_with_snapshot().await;
+    rig.src_engine.write(0, &pattern(4096, 9)).unwrap();
+    rig.src_engine.commit(CommitKind::Flush).await.unwrap();
+    let other_commit = rig.src_engine.head_commit_hash();
+    assert_ne!(other_commit, commit);
+    let clone_id = VolumeId(ulid::Ulid::new());
+    let get = |key: String| {
+        let store = rig.store.clone();
+        async move { store.get(&key, None).await.ok() }
+    };
+
+    // A clone cut off before its head: superblock and clone base there.
+    let cut_off = VolumeId(ulid::Ulid::new());
+    Engine::clone_volume_new(
+        rig.store.clone(),
+        MemoryRefStore::new(),
+        cut_off,
+        VOL,
+        rig.src,
+        commit,
+        cfg(),
+    )
+    .await
+    .unwrap();
+    let superblock = get(keys::superblock(cut_off, 0)).await.unwrap();
+    let base = get(keys::clone_base(cut_off)).await.unwrap();
+    rig.store
+        .put_if(
+            &keys::superblock(clone_id, 0),
+            superblock.clone(),
+            Precondition::IfNoneMatch,
+        )
+        .await
+        .unwrap();
+    // Not the same object: it names `cut_off`. Written as `clone_id`'s,
+    // its volume id differs, and the clone is refused over it.
+    let refused = Engine::clone_volume_new(
+        rig.store.clone(),
+        rig.refs.clone(),
+        clone_id,
+        VOL,
+        rig.src,
+        commit,
+        cfg(),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(EngineError::VolumeExists(_))),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(get(keys::superblock(clone_id, 0)).await, Some(superblock));
+    assert_eq!(get(keys::clone_base(clone_id)).await, None);
+    assert_eq!(rig.refs.get(clone_id, "head").await.unwrap(), None);
+    drop(base);
+
+    // The clone's own, cut off before its head: it goes on.
+    let fresh = VolumeId(ulid::Ulid::new());
+    let first = Engine::clone_volume_new(
+        rig.store.clone(),
+        MemoryRefStore::new(),
+        fresh,
+        VOL,
+        rig.src,
+        commit,
+        cfg(),
+    )
+    .await
+    .unwrap();
+    // Each is given an old time, so that one written again by the re-run
+    // differs from it (S4 of #210's review): a re-run in the same
+    // millisecond would otherwise write the very same bytes.
+    let superblock = {
+        let mut old = Superblock::decode(&get(keys::superblock(fresh, 0)).await.unwrap()).unwrap();
+        old.created_at_ms = 1;
+        bytes::Bytes::from(old.encode().unwrap())
+    };
+    let base = {
+        let mut old = CloneBase::decode(&get(keys::clone_base(fresh)).await.unwrap()).unwrap();
+        old.created_at_ms = 1;
+        bytes::Bytes::from(old.encode().unwrap())
+    };
+    rig.store
+        .put(&keys::superblock(fresh, 0), superblock.clone())
+        .await
+        .unwrap();
+    rig.store
+        .put(&keys::clone_base(fresh), base.clone())
+        .await
+        .unwrap();
+    let made = Engine::clone_volume_new(
+        rig.store.clone(),
+        rig.refs.clone(),
+        fresh,
+        VOL,
+        rig.src,
+        commit,
+        cfg(),
+    )
+    .await
+    .unwrap();
+    // What was there is taken as it was, and the head is the re-run's
+    // own first commit. (Not `first`'s: each first commit records the
+    // time it was made, so the two are equal only within a millisecond.)
+    assert_eq!(get(keys::superblock(fresh, 0)).await, Some(superblock));
+    assert_eq!(get(keys::clone_base(fresh)).await, Some(base));
+    let head = rig.refs.get(fresh, "head").await.unwrap().unwrap();
+    assert_eq!(head.commit, made.head_commit_hash());
+    for at in [0, 4096] {
+        assert_eq!(
+            made.read(at, 4096).await.unwrap(),
+            first.read(at, 4096).await.unwrap(),
+            "the snapshot's data at {at}"
+        );
+    }
+    // Its head is there now: made again, a conflict.
+    let again = Engine::clone_volume_new(
+        rig.store.clone(),
+        rig.refs.clone(),
+        fresh,
+        VOL,
+        rig.src,
+        commit,
+        cfg(),
+    )
+    .await;
+    assert!(
+        matches!(again, Err(EngineError::Conflict)),
+        "{:?}",
+        again.err()
+    );
+
+    // Of another base, another size: refused, nothing changed.
+    let before = (
+        get(keys::superblock(fresh, 0)).await,
+        get(keys::clone_base(fresh)).await,
+    );
+    for (size, base_commit) in [(VOL, other_commit), (2 * VOL, commit)] {
+        let refused = Engine::clone_volume_new(
+            rig.store.clone(),
+            MemoryRefStore::new(),
+            fresh,
+            size,
+            rig.src,
+            base_commit,
+            cfg(),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(EngineError::VolumeExists(_))),
+            "{size}: {:?}",
+            refused.err()
+        );
+        let after = (
+            get(keys::superblock(fresh, 0)).await,
+            get(keys::clone_base(fresh)).await,
+        );
+        assert_eq!(after, before, "{size}");
+    }
+}

@@ -113,7 +113,7 @@
 
 use skynbd_types::CommitHash;
 use skyzfs_blk::{Buf, BLOCK_SIZE, BLOCK_USIZE};
-use skyzfs_local::inplace::{BaseChange, CommittedCut, PendingCut};
+use skyzfs_local::inplace::{BaseChange, PendingCut};
 
 use crate::check::{descent, judge, Descent, Mismatch, Rule, Verdict};
 use crate::local::{CacheBase, Local, Released, Uploadable};
@@ -207,9 +207,16 @@ pub enum Step {
         head: CommitHash,
         /// The base, as the present map records it.
         base: CommitHash,
-        /// The cut the map records as pending onto `base`, if any (D1 of
-        /// #207's review: the reason names what disagrees).
-        pending: Option<CommittedCut>,
+        /// The cut the map records as pending onto `base`, if any, with
+        /// its token (D1 of #207's review: the reason names what
+        /// disagrees).
+        pending: Option<PendingCut>,
+        /// Head's row, where it names the pending cut with head as its
+        /// commit (S-2 of #212's review): its token beside the pending
+        /// record's says whether head is another instance's swap of that
+        /// cut. `None` where there is no pending cut or the row names
+        /// another cut or commit.
+        on_head: Option<Named>,
     },
     /// A `cache` volume's present map could not record a change of its
     /// base (M3.1c), and the driver stops for good ([`Doing::Stopped`]).
@@ -548,7 +555,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         let result = self.remote.retire(name, commit).await;
         match &result {
             Ok(retired) => {
-                self.publishing.count_retire(*retired);
+                self.publishing.count_retire(retired);
                 if matches!(
                     retired,
                     crate::remote::Retired::Retired | crate::remote::Retired::Gone
@@ -699,7 +706,11 @@ impl<L: Local, R: Remote> Driver<L, R> {
                         number: cut.number,
                         head: seen.head,
                         base: cache.base,
-                        pending: cache.pending.map(|pending| pending.cut),
+                        pending: cache.pending,
+                        on_head: cache.pending.and_then(|pending| {
+                            row.naming(&pending.cut)
+                                .filter(|named| named.commit == Some(seen.head))
+                        }),
                     };
                     return (Self::after(&step), Ok(step));
                 }

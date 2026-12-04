@@ -826,8 +826,9 @@ fn qualifies(cuts: &CutsReply, count: &Count, taken: &Taken) -> bool {
 /// it did not accept; here it can only be an ask's answer kept for a
 /// round, and the next round reads `progress` (S7 of the fourth look).
 ///
-/// `range` and `disk` answer only `read`: each says a daemon this agent
-/// does not understand, as `other` and `malformed` do, and ends the
+/// `range` and `disk` answer only `read`, and `pinned` only `retire`:
+/// each says a daemon this agent does not understand, as `other` and
+/// `malformed` do, and ends the
 /// request. A code this agent does not know (`Unrecognized`, protocol
 /// 4's tolerance rule) can come from a later daemon of the same
 /// greeting, and the agent cannot tell what it means of the request: it
@@ -849,6 +850,7 @@ fn ends(code: Code) -> bool {
         | Code::Peer
         | Code::Store
         | Code::Other
+        | Code::Pinned
         | Code::Range
         | Code::Disk => true,
         Code::Asked
@@ -1027,11 +1029,12 @@ fn onward(publish: &Publish, taken: &Taken, asked: Option<(u64, u64)>, seen: &Se
             | Code::Malformed
             | Code::Peer
             | Code::Store
-            // `retire`'s refusal, `read`'s two, and a code this agent
+            // `retire`'s refusals, `read`'s two, and a code this agent
             // does not know: no answer about a publish, so the daemon is
             // not one this agent understands. The stop releases nothing;
             // past the bound an unknown code is silence (see `ends`).
             | Code::Other
+            | Code::Pinned
             | Code::Range
             | Code::Disk
             | Code::Unrecognized => Action::Stop(Stop::Refused(*code)),

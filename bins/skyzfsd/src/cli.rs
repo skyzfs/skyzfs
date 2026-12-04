@@ -3,6 +3,8 @@
 //! ```text
 //! skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
 //!                [--endpoint URL --bucket BUCKET --volume NAME]
+//! skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
+//!                --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
 //! skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--kernel-has-async-delete]
 //!                [--queues 1] [--depth N] [--io-threads N] [--hold-cuts]
 //!                [--intent-region-mib N] [--no-intent-header-sync]
@@ -137,6 +139,8 @@ const MIB: u64 = 1 << 20;
 pub const USAGE: &str = "usage:
   skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
                  [--endpoint URL --bucket BUCKET --volume NAME]
+  skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
+                 --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
   skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
@@ -161,6 +165,8 @@ pub const USAGE: &str = "usage:
 /// what a build takes (`serve --help`, a usage error, prints it).
 pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
   skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
+  skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]
+                 (manifest with --manifest-out only)
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]
@@ -254,6 +260,44 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       printed names the volume in object storage. A volume created
       without these options is served with no upload, and cannot be
       given a place later.
+
+  skyzfsd clone --dir DIR --endpoint URL --bucket BUCKET --volume NAME
+                --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
+      Make the volume NAME in object storage a clone of the snapshot T
+      that the volume SOURCE in the same bucket published, and a cache
+      volume of it in DIR (as create makes DIR) that serve serves by
+      fetching each block it does not hold. A clone is made only of a
+      published snapshot: one with no ref, or whose row cannot be read,
+      is refused, as is one whose ZFS manifest does not have the length
+      and hash its row records. The snapshot is pinned for the clone
+      (holder clone:NAME), in one step with a check that it was not
+      withdrawn or published again meanwhile; nothing in this version
+      takes away the pin of a clone that was made (one left by a clone
+      that was refused past it is released by the same command run
+      again). A pin keeps T from being retired only where
+      every skyzfsd and skyzfs-agent that retires SOURCE's snapshots is
+      of this version or later: an older one retires T without looking
+      for pins. NAME's first commit is the snapshot's data,
+      and the volume in DIR is made from it, with the pool's four labels
+      read from it and held, so that the first serve reads them with no
+      fetch. The size is SOURCE's. Where NAME is there already, clone
+      takes it only as a clone of the same snapshot leaves it (never
+      served, of the same size, with no data of its own) and otherwise
+      refuses (status 1) and makes nothing in DIR: a clone cut off in
+      object storage is made by the same command again. So is one cut
+      off in DIR: DIR must be missing or empty, or hold only what this
+      command left there; another clone's record, a volume with no
+      record, or anything else is refused. NAME and SOURCE
+      follow create's rule for a name, and T is 1 to 128 of A-Z, a-z,
+      0-9, '.', '-' and '_'. --manifest-out PATH writes the checked
+      manifest to PATH (replacing a file there, synced), before DIR is
+      made. A snapshot published with no manifest is refused unless
+      --without-manifest is given: it is then cloned as best effort,
+      the line says so, and --manifest-out writes an empty file;
+      skyzfs-agent's restore refuses such a clone. The keys and the
+      region are create's. One line is printed:
+      the size, the volume's id and identity, NAME, and the snapshot's
+      commit.
 
   skyzfsd serve --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
@@ -358,8 +402,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       any other end keeps it until its time runs out. status shows the
       upload. The three options are refused (status 1) for a volume
       with no file remote.
-      A cache volume (one made from a commit; no command of this
-      version makes one) reads each block it does not hold from that
+      A cache volume (one made from a commit: clone makes one) reads each block it does not hold from that
       commit, in its place in object storage (its file remote), and with
       it, as far as storage answers, the blocks around it: the aligned
       window of N KiB that holds the miss (--read-ahead-kib, 64 to 1024
@@ -620,6 +663,27 @@ pub struct Create {
     pub cache_of_head: bool,
 }
 
+/// `clone`: make a clone of a published snapshot, in object storage and
+/// as a cache volume in a directory (M3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cloning {
+    /// The volume's directory.
+    pub dir: PathBuf,
+    /// The daemon's run directory: looked at for a failure note, and
+    /// not written.
+    pub run_dir: PathBuf,
+    /// `--endpoint --bucket --volume`: the clone's place in object
+    /// storage, made there and written in the file `remote`.
+    pub remote: Remote,
+    /// `--from --snapshot`: the snapshot, in the same bucket.
+    pub source: crate::clone::Source,
+    /// `--manifest-out`: where the snapshot's ZFS manifest is written.
+    pub manifest_out: Option<PathBuf>,
+    /// Test hook `--kill-at STEP`: the step right after which the
+    /// daemon kills itself, as `kill -9` would (`crate::clone::Step`).
+    pub kill_at: Option<crate::clone::Step>,
+}
+
 /// `serve`: serve the volume until SIGTERM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Serve {
@@ -821,6 +885,8 @@ pub struct Detach {
 pub enum Command {
     /// `create`.
     Create(Create),
+    /// `clone`.
+    Clone(Cloning),
     /// `serve`.
     Serve(Serve),
     /// `detach`.
@@ -856,6 +922,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Command::Create(_) => "create",
+            Command::Clone(_) => "clone",
             Command::Serve(_) => "serve",
             Command::Detach(_) => "detach",
             Command::Status(_) => "status",
@@ -902,6 +969,19 @@ const CREATE: &[Opt] = &[
     opt("--bucket", true, false),
     opt("--volume", true, false),
     opt("--cache-of-head", false, true),
+];
+
+const CLONE: &[Opt] = &[
+    opt("--dir", true, false),
+    opt("--run-dir", true, false),
+    opt("--endpoint", true, false),
+    opt("--bucket", true, false),
+    opt("--volume", true, false),
+    opt("--from", true, false),
+    opt("--snapshot", true, false),
+    opt("--manifest-out", true, false),
+    opt("--without-manifest", false, false),
+    opt("--kill-at", true, true),
 ];
 
 const SERVE: &[Opt] = &[
@@ -1258,6 +1338,66 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 zero_fill: given.flag("--zero-fill"),
                 remote,
                 cache_of_head,
+            }))
+        }
+        "clone" => {
+            let given = Given::collect(CLONE, args, hooks)?;
+            let dir = given.path("--dir")?;
+            // All three are needed: a clone has a place, or it is nothing.
+            for name in ["--endpoint", "--bucket", "--volume"] {
+                given.get(name).ok_or(UsageError::Missing(name))?;
+            }
+            let remote = remote(&given)?.ok_or(UsageError::Missing("--endpoint"))?;
+            let from = given.get("--from").ok_or(UsageError::Missing("--from"))?;
+            crate::remote::check_name(from).map_err(|_| {
+                UsageError::Value(
+                    "--from".into(),
+                    "not 1 to 63 of A-Z, a-z, 0-9, '.', '-' and '_', beginning with a letter \
+                     or a digit",
+                )
+            })?;
+            let snapshot = given
+                .get("--snapshot")
+                .ok_or(UsageError::Missing("--snapshot"))?;
+            if !skyzfs_upload::publish::valid_name(snapshot) {
+                return Err(UsageError::Value(
+                    "--snapshot".into(),
+                    "not 1 to 128 of A-Z, a-z, 0-9, '.', '-' and '_'",
+                ));
+            }
+            let manifest_out = given.get("--manifest-out").map(PathBuf::from);
+            let kill_at = given
+                .get("--kill-at")
+                .map(|step| {
+                    crate::clone::Step::named(step).ok_or(UsageError::Value(
+                        "--kill-at".into(),
+                        "not pin, superblock, clone-base, commit, head, manifest, volume \
+                         or record",
+                    ))
+                })
+                .transpose()?;
+            // The manifest is written only to `--manifest-out`, so without
+            // it the step `manifest` is never reached, and the clone would
+            // run to its end as if it had been killed there and taken
+            // again (S7 of #210's review).
+            if kill_at == Some(crate::clone::Step::Manifest) && manifest_out.is_none() {
+                return Err(UsageError::Value(
+                    "--kill-at".into(),
+                    "manifest without --manifest-out, which no clone reaches",
+                ));
+            }
+            Ok(Command::Clone(Cloning {
+                dir,
+                run_dir: run_dir(&given),
+                remote,
+                source: crate::clone::Source {
+                    name: from.to_owned(),
+                    id: crate::remote::volume_id(from),
+                    snapshot: snapshot.to_owned(),
+                    without_manifest: given.flag("--without-manifest"),
+                },
+                manifest_out,
+                kill_at,
             }))
         }
         "serve" => {

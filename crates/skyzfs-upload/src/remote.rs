@@ -16,7 +16,9 @@ use skynbd_store::{ObjectStore, StoreError};
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_local::inplace::CommittedCut;
 
-use crate::publish::{manifest_key, snap_ref, snap_row_key, Found, Snapshot};
+use crate::publish::{
+    decode_pin_row, manifest_key, pin_row_key, snap_ref, snap_row_key, Found, Snapshot,
+};
 use crate::row::{self, Token, ROW_KEY};
 
 /// How many times [`Remote::retire`] reads `snap/<name>` and tries its
@@ -28,7 +30,7 @@ pub const RETIRE_TRIES: usize = 3;
 const NO_LEASE_ROW: &str = "it has no lease row, which the daemon makes when it takes the lease";
 
 /// What [`Remote::retire`] found and did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retired {
     /// `snap/<name>` named the commit, and it and its row are deleted.
     Retired,
@@ -36,6 +38,10 @@ pub enum Retired {
     Gone,
     /// `snap/<name>` names this other commit: nothing was deleted.
     Other(CommitHash),
+    /// `snap/<name>` names the commit and is pinned for it by these
+    /// holders (a clone's, `clone:<name>`): nothing was deleted (D1 of
+    /// #210's review).
+    Pinned(Vec<String>),
 }
 
 /// Why a call to object storage failed.
@@ -200,11 +206,21 @@ pub trait Remote {
     /// retire that landed finds [`Retired::Gone`]. The commit's blocks and
     /// the manifests stay, for garbage collection (M4).
     ///
-    /// A pin is not looked at: where `skynbd_engine::Engine`'s own
-    /// snapshot delete refuses a pinned ref, a retire deletes it all the
-    /// same. Nothing in SkyZFS pins `snap/T` today; a clone or a browse
-    /// that will (M3, M4) needs a check here first (D2 of the review of
-    /// #175, the lead's ruling).
+    /// A ref pinned for its commit is not deleted ([`Retired::Pinned`]; D1
+    /// of #210's review, the lead's ruling). Before each try's
+    /// transaction the ref's pins are read, and each holder's row
+    /// ([`crate::publish::pin_row_key`]): a pin whose row records another
+    /// commit was taken on the name as published before, and does not
+    /// hold this one; a pin with no row, or a row that cannot be read, is
+    /// taken to hold it (the conservative reading: a pin of SkyNBD's own,
+    /// or of a later version, holds what it pins). The refs store's
+    /// transaction cannot carry "no pin" as its condition, so the check
+    /// comes before it: a pin that lands between the check and the
+    /// transaction is not seen here. The clone closes that window from its
+    /// side, reading the ref again after its pin lands and letting the pin
+    /// go where the ref no longer names the commit
+    /// (`skyzfsd`'s `clone::place`); what is left is a pin whose re-read
+    /// also comes before the transaction lands, recorded as bounded.
     async fn retire(&mut self, name: &str, commit: CommitHash) -> Result<Retired, RemoteError>;
 
     /// Drop the writes not committed.
@@ -244,6 +260,31 @@ impl<S, R> EngineRemote<S, R> {
         self.engine
             .as_mut()
             .ok_or_else(|| RemoteError::Volume("no engine is open: observe first".into()))
+    }
+}
+
+impl<S, R: RefStore> EngineRemote<S, R> {
+    /// The holders of the pins on `ref_name` (`snap/<name>`) that hold
+    /// `commit`: every pin but one whose row records another commit
+    /// ([`Remote::retire`]).
+    async fn pinned_for(
+        &self,
+        name: &str,
+        ref_name: &str,
+        commit: CommitHash,
+    ) -> Result<Vec<String>, RemoteError> {
+        let mut holding = Vec::new();
+        for holder in self.refs.pins(self.vol, ref_name).await? {
+            let row = self
+                .refs
+                .meta_get(self.vol, &pin_row_key(name, &holder))
+                .await?;
+            let pinned = row.as_deref().and_then(decode_pin_row);
+            if pinned.is_none_or(|pinned| pinned == commit) {
+                holding.push(holder);
+            }
+        }
+        Ok(holding)
     }
 }
 
@@ -399,6 +440,10 @@ where
             };
             if value.commit != commit {
                 return Ok(Retired::Other(value.commit));
+            }
+            let holders = self.pinned_for(name, &ref_name, commit).await?;
+            if !holders.is_empty() {
+                return Ok(Retired::Pinned(holders));
             }
             let ops = vec![
                 RefOp::CasRef {

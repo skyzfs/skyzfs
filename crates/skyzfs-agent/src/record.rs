@@ -106,7 +106,15 @@ pub const ABANDONED_MAX: usize = 256;
 pub const KEEP_MAX: usize = 1000;
 
 /// The most names published that are being retired at once, or that
-/// retention stopped for a person ([`Retire`]).
+/// retention stopped for a person ([`Retire`]). A name whose retire is
+/// refused `pinned` (a clone holds its snapshot, D1 of #210's review)
+/// stays marked and is asked again, apart from the round's steps, so
+/// that the names marked behind it are retired all the same (N1 of
+/// #210's review); it keeps one of these places until the clone lets its
+/// pin go (M3.7's delete). Once all 64 places are held by clones' pins,
+/// no further name is marked: the names past `--keep` wait, kept, and
+/// once the record holds [`PUBLISHED_MAX`] names no publish is begun
+/// ([`Record::room`]) until a pin is let go.
 pub const RETIRING_MAX: usize = 64;
 
 /// The room the record keeps for names published above the newest
@@ -588,7 +596,16 @@ impl Record {
         let ending = self.under_way.len() + 1;
         self.under_way.len() < UNDER_WAY_MAX
             && self.abandoned.len() + ending <= ABANDONED_MAX
-            && self.published.len() + ending <= PUBLISHED_MAX
+            && !self.published_at_bound()
+    }
+
+    /// Whether the names published refuse a publish ([`Record::room`]):
+    /// each publish under way, and one more, would not find room among
+    /// them, whatever else refuses it as well. The bound that names held
+    /// by clones' pins can keep (#210's review, N7: the refusal names
+    /// the pins only then).
+    pub fn published_at_bound(&self) -> bool {
+        self.published.len() + self.under_way.len() + 1 > PUBLISHED_MAX
     }
 
     /// How many names given up stand between the record and its

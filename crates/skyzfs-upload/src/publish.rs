@@ -160,6 +160,46 @@ pub fn snap_row_key(name: &str) -> String {
     format!("{SNAP_ROW_PREFIX}{name}")
 }
 
+/// The prefix of a pin's row among the refs object's meta rows (D1 of
+/// #210's review).
+pub const PIN_ROW_PREFIX: &str = "skyzfs/pin/";
+
+/// The version of a pin's row this daemon writes and reads.
+pub const PIN_ROW_VERSION: u16 = 1;
+
+/// The length of a pin's row of version 1: the version, then the commit.
+pub const PIN_ROW_LEN: usize = 2 + 32;
+
+/// The meta row that records which commit of snapshot `name` the pin of
+/// `holder` on `snap/<name>` was taken on. A name holds no `/` (the
+/// names a publish takes), so `skyzfs/pin/<name>/` is the prefix of that
+/// name's rows alone.
+pub fn pin_row_key(name: &str, holder: &str) -> String {
+    format!("{PIN_ROW_PREFIX}{name}/{holder}")
+}
+
+/// A pin's row (version 1, little endian): bytes 0..2 the version, 2..34
+/// the commit `snap/<name>` named when the pin was taken. A pin of
+/// `snap/<name>` holds that commit only: a retire of the name at another
+/// commit (published again since) is not held by it
+/// ([`crate::Remote::retire`]).
+pub fn encode_pin_row(commit: &CommitHash) -> Vec<u8> {
+    let mut row = Vec::with_capacity(PIN_ROW_LEN);
+    row.extend_from_slice(&PIN_ROW_VERSION.to_le_bytes());
+    row.extend_from_slice(commit);
+    row
+}
+
+/// The commit of a pin's row in `bytes`; `None` where it is not a row of
+/// version 1 of its length.
+pub fn decode_pin_row(bytes: &[u8]) -> Option<CommitHash> {
+    let (version, commit) = bytes.split_first_chunk::<2>()?;
+    if u16::from_le_bytes(*version) != PIN_ROW_VERSION {
+        return None;
+    }
+    commit.try_into().ok()
+}
+
 /// The object that holds the ZFS manifest of snapshot `snap` of volume
 /// `vol`, beside SkyNBD's own objects of the volume. Garbage collection
 /// does not know it (M4): a deleted snapshot leaves it behind.
@@ -618,13 +658,18 @@ impl Publishing {
         }
     }
 
-    /// Count a retire's answer in the figures (M2.7b-2).
-    pub fn count_retire(&mut self, retired: crate::remote::Retired) {
+    /// Count a retire's answer in the figures (M2.7b-2). A retire of a
+    /// pinned ref is not counted (D1 of #210's review): as a refusal
+    /// (`asked`, `stopped`) is not, it changed nothing, and a count of its
+    /// own would change the status's format. The control's request log
+    /// records each answer.
+    pub fn count_retire(&mut self, retired: &crate::remote::Retired) {
         use crate::remote::Retired;
         match retired {
             Retired::Retired => self.figures.retired += 1,
             Retired::Gone => self.figures.retire_gone += 1,
             Retired::Other(_) => self.figures.retire_other += 1,
+            Retired::Pinned(_) => {}
         }
     }
 
