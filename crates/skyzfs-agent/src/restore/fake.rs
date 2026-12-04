@@ -372,6 +372,12 @@ impl Ops for Fake {
         if self.readonly {
             return Err(Error::Failed("pool is read-only".into()));
         }
+        // libzfs's parser (`zprop_parse_value`): a quota of 0 is refused.
+        if (prop == "quota" || prop == "refquota") && value == "0" {
+            return Err(Error::Failed(format!(
+                "cannot set property for '{dataset}': use 'none' to disable quota/refquota"
+            )));
+        }
         // Thick: a refreservation that is a limit and equals the
         // volume's size (libzfs grows only such a one with `volsize`;
         // review of #230 at 238b932, S2).

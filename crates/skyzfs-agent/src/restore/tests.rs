@@ -76,6 +76,12 @@ fn local_values_that_are_not_text_are_refused() {
     let mut m = fs("tank/a", 1);
     m.local.insert("user:z".into(), b"a\0b".to_vec());
     assert!(text_locals(&m).is_err());
+    // One property alone: the others' bytes do not matter.
+    m.local.insert("mountpoint".into(), b"/srv/a".to_vec());
+    assert_eq!(text_local(&m, "mountpoint"), Ok(Some("/srv/a".to_string())));
+    assert_eq!(text_local(&m, "canmount"), Ok(None));
+    let e = text_local(&m, "user:z").expect_err("a NUL");
+    assert!(e.contains("user:z") && e.contains("tank/a"), "{e}");
 }
 
 #[test]
@@ -454,6 +460,43 @@ fn a_space_limit_is_none_through_the_rollback_and_the_manifests_after_it() {
         ]
     );
     assert!(limit_plan(&[]).is_empty());
+}
+
+#[test]
+fn a_space_limit_of_0_is_put_back_as_none_and_a_count_limit_of_0_as_0() {
+    // A limit disabled at t is recorded as 0 (`zfs get -p`). libzfs
+    // refuses `quota=0` and `refquota=0` ("use 'none' to disable"), and
+    // 0 is none for the reservations too; for a count limit 0 is a
+    // limit: no child, or no snapshot (review of #230 at a808d58).
+    let props = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
+        kv.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let want = vec![(
+        "p".to_string(),
+        props(&[
+            ("quota", "0"),
+            ("refquota", "0"),
+            ("reservation", "0"),
+            ("refreservation", "0"),
+            ("filesystem_limit", "0"),
+            ("snapshot_limit", "0"),
+        ]),
+        ["quota".to_string()].into_iter().collect::<BTreeSet<_>>(),
+    )];
+    let t = |k: &str, v: &str| ("p".to_string(), k.to_string(), Put::Set(v.to_string()));
+    assert_eq!(
+        limit_plan(&want),
+        [
+            t("quota", "none"),
+            t("refquota", "none"),
+            t("reservation", "none"),
+            t("refreservation", "none"),
+            t("filesystem_limit", "0"),
+            t("snapshot_limit", "0"),
+        ]
+    );
 }
 
 #[test]

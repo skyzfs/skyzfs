@@ -788,14 +788,8 @@ impl<'a, O: Ops> Run<'a, O> {
         let mut want = BTreeMap::new();
         for member in &m.members {
             if member.kind == Kind::Filesystem {
-                let local = plan::text_locals(member).map_err(Error::Refused)?;
-                want.insert(
-                    member.name.clone(),
-                    local
-                        .get(plan::CANMOUNT)
-                        .cloned()
-                        .unwrap_or_else(|| "on".into()),
-                );
+                let canmount = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
+                want.insert(member.name.clone(), canmount.unwrap_or_else(|| "on".into()));
             }
         }
         let altroot = self.o.altroot.display().to_string();

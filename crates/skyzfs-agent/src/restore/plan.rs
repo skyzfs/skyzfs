@@ -103,6 +103,13 @@ pub enum Put {
 /// `zfs inherit -S`; one neither has stays at the `none` the members
 /// step left (design §5.4: "else set none where the manifest has
 /// none"; the members step already did).
+///
+/// A space limit the manifest has as 0 (`zfs get -p` gives a disabled
+/// one so) is set as `none`: libzfs refuses `quota=0` and `refquota=0`
+/// ("use 'none' to disable"), and 0 is none for the reservations too.
+/// A count limit of 0 is set as 0, a limit of no child or no snapshot
+/// (review of #230 at a808d58). Either way it is set and not returned:
+/// *t*'s local value hides a received one.
 pub fn limit_plan(
     want: &[(String, BTreeMap<String, String>, BTreeSet<String>)],
 ) -> Vec<(String, String, Put)> {
@@ -110,7 +117,12 @@ pub fn limit_plan(
     for k in LIMITS {
         for (ds, props, received) in want {
             if let Some(v) = props.get(k) {
-                out.push((ds.clone(), k.to_string(), Put::Set(v.clone())));
+                let v = if SPACE.contains(&k) && no_space_limit(v.as_bytes()) {
+                    "none".to_string()
+                } else {
+                    v.clone()
+                };
+                out.push((ds.clone(), k.to_string(), Put::Set(v)));
             } else if received.contains(k) {
                 out.push((ds.clone(), k.to_string(), Put::Return));
             }
@@ -239,14 +251,32 @@ pub fn text_locals(member: &Member) -> Result<BTreeMap<String, String>, String> 
     member
         .local
         .iter()
-        .map(|(k, v)| match std::str::from_utf8(v) {
-            Ok(s) if !s.contains('\0') => Ok((k.clone(), s.to_string())),
-            _ => Err(format!(
-                "the local property {k} of {} is not text: zfs set cannot write it",
-                member.name
-            )),
-        })
+        .map(|(k, v)| Ok((k.clone(), text(member, k, v)?)))
         .collect()
+}
+
+/// One of a member's locally set properties as text, `None` where it
+/// has no local value; refused as [`text_locals`] refuses one, but for
+/// this property alone. The browse and the mount step read only the
+/// properties they need with it, so a value of another one that `zfs
+/// set` could not write (a user property of any bytes) does not stop
+/// a browse, which sets nothing (review of #230 at a808d58).
+pub fn text_local(member: &Member, prop: &str) -> Result<Option<String>, String> {
+    member
+        .local
+        .get(prop)
+        .map(|v| text(member, prop, v))
+        .transpose()
+}
+
+fn text(member: &Member, k: &str, v: &[u8]) -> Result<String, String> {
+    match std::str::from_utf8(v) {
+        Ok(s) if !s.contains('\0') => Ok(s.to_string()),
+        _ => Err(format!(
+            "the local property {k} of {} is not text: zfs set cannot write it",
+            member.name
+        )),
+    }
 }
 
 /// The members of `manifest` found in the clone (`snaps`, every
@@ -732,11 +762,10 @@ fn place_of(
         None => None,
         Some(m) if m.kind != Kind::Filesystem => None,
         Some(m) => {
-            let local = text_locals(m)?;
-            let own = local
-                .get("mountpoint")
-                .or_else(|| received.get(name))
-                .cloned();
+            let own = match text_local(m, "mountpoint")? {
+                Some(v) => Some(v),
+                None => received.get(name).cloned(),
+            };
             match own {
                 Some(v) if v == "none" || v == "legacy" => None,
                 Some(v) if v.starts_with('/') => Some(v),
@@ -771,10 +800,13 @@ pub fn places(
     let all = member_places(manifest, root_name, received)?;
     let mut out = BTreeMap::new();
     for m in &manifest.members {
-        let local = text_locals(m)?;
-        let on = local.get(CANMOUNT).map_or("on", String::as_str) == "on";
-        let place = all.get(&m.name).cloned().flatten();
-        out.insert(m.name.clone(), place.filter(|_| on));
+        let place = match all.get(&m.name).cloned().flatten() {
+            Some(p) => text_local(m, CANMOUNT)?
+                .is_none_or(|v| v == "on")
+                .then_some(p),
+            None => None,
+        };
+        out.insert(m.name.clone(), place);
     }
     Ok(out)
 }

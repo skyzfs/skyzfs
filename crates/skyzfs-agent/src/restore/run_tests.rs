@@ -1090,6 +1090,67 @@ fn received_places(f: &mut Fake) {
 }
 
 #[test]
+fn a_quota_disabled_at_t_is_set_to_none_after_the_frees_and_hides_a_received_one() {
+    // Review of #230 at a808d58: the manifest records a disabled quota
+    // as 0, which libzfs refuses to set (the model refuses it too). t's
+    // local none hides the received quota, so it is set, not returned.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/q", "quota", "0");
+    set_manifest_local(&mut f, "tank/a", "refquota", "0");
+    set_manifest_local(&mut f, "tank/c", "filesystem_limit", "0");
+    if let Some(d) = f.ds.get_mut("new/q") {
+        d.received.insert("quota".into(), "5G".into());
+    }
+    run::restore(&mut f, &options()).expect("restored");
+    let c = &f.calls;
+    let wait = c
+        .iter()
+        .position(|x| x == "wait-free new")
+        .unwrap_or_else(|| panic!("{c:?}"));
+    for line in [
+        "set -u quota none new/q",
+        "set -u refquota none new/a",
+        "set -u filesystem_limit 0 new/c",
+    ] {
+        assert!(c[wait..].iter().any(|x| x == line), "{line}: {c:?}");
+    }
+    assert!(!c.iter().any(|x| x == "inherit -S quota new/q"), "{c:?}");
+    assert!(!c.iter().any(|x| x.starts_with("set -u quota 0 ")), "{c:?}");
+    assert_eq!(fact(&f, "limits_returned"), ["0"]);
+    assert_eq!(
+        f.ds.get("new/q")
+            .and_then(|d| d.local.get("quota"))
+            .map(String::as_str),
+        Some("none")
+    );
+}
+
+#[test]
+fn a_browse_reads_only_the_mount_properties_of_a_member() {
+    // Review of #230 at a808d58: a browse sets nothing, so a user
+    // property that `zfs set` could not write, on a volume or on a
+    // file system, does not stop it; only `mountpoint` and `canmount`
+    // are read.
+    let mut f = case();
+    if let Some(r) = f.resolved.as_mut() {
+        for m in r.manifest.members.iter_mut() {
+            if m.name == "tank/v" || m.name == "tank/q" {
+                m.local.insert("example:backup".into(), vec![0xff, 0, 0xfe]);
+            }
+        }
+    }
+    run::browse(&mut f, &options()).expect("browsed");
+    assert_eq!(fact(&f, "mounted"), ["7"]);
+    assert!(
+        f.ro_mounts
+            .iter()
+            .any(|(s, p)| s == "new/q@t" && *p == PathBuf::from("/alt/tank/q")),
+        "{:?}",
+        f.ro_mounts
+    );
+}
+
+#[test]
 fn restore_and_browse_put_a_member_at_its_received_place_under_a_local_one_set_after_t() {
     let want = [
         "/alt/recv/c",
