@@ -1,0 +1,181 @@
+## Fourth look at #226 at f4ed019f30c962f827e0283a1783770a3cda36e3
+
+**Verdict: D6, D5 and N7 are fixed, and nothing blocks the merge.** CISTATE_FILL
+
+- **D6 is closed.** `busy_failed` now gives exit 1 only when the clear's mark is older than the last try's start (`EXPORT_TRY_AT`). I re-ran my fixture, and D6's window now ends 2. A clear that returned before the last try began still ends 1, even within the same second. I found no way to a false 1 through the code, and I tried unset, empty, stale, malformed and equal times. A real still-busy refusal can read 2 in three rare orderings, but never 0 (below).
+- **D5 is fixed.** The busy line says "a verdict on the retry" only beside `busy_exported`. **N7 is fixed.** N6 is corrected in f4ed019's message, and S7 goes to the next package by the lead's ruling.
+- **Every fix is pinned by tests.** I planted 13 changes that undo a fix, each alone, and the tests caught all 13.
+- **`busy` at this head (dispatch [47311717406](https://github.com/skyzfs/skyzfs/actions/runs/47311717406)) is green on ubuntu-26.04 and ubuntu-24.04.**
+  - On each image, 3 tries were refused while the handler was in place, and the export came about 2 s after the clear.
+  - The holder cleared its own id ("removed handler 1").
+  - The new compare did not run on the kernel. It runs only when the last try is still refused, and the export succeeded. Only the tests and the fixtures show it.
+- **Codex reviewed this head and opened two threads.** I checked both against the code, and both are right:
+  - [r4798387931](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4798387931) (D7 below): a refusal is called the handler's whatever its time;
+  - [r4798388290](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4798388290) (D8 below): the busy line counts one refusal too few.
+
+  Both are low, and neither blocks on my account. Under the project's rules each needs the author's answer, a fix or a reason, before the merge.
+
+---
+
+### D7 (defect, low; does not block). `busy_refused` says "while the fault handler was in place" with nothing that shows it (Codex's [r4798387931](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4798387931), confirmed)
+
+- **Where:**
+  - `busy_check`, `cut-record.sh:2395-2404`, counts the rows of `export-busy.tsv` and calls each one a refusal "while the fault handler was in place";
+  - `export_held` (`:409-410`) writes no time in a row.
+- **Failing scenario.**
+  1. The first try is refused only after `busy-released`, by something other than the handler.
+  2. A later try exports.
+
+  The result reads `busy_refused` PASS "1 refused try while the fault handler was in place" and `busy_after_release` PASS, with exit 0. The course's premise, that the handler held the pool, was never shown. S1 makes exactly that premise ERROR (2) when there is no refusal.
+- **Shown:**
+  - the head's `busy_check` on a refusal row with the marks at 100, 106 and 106.1 and the export at 109 gives exit 0 and those words;
+  - the row has no time, so the result would be the same with the refusal at 108.
+- **How likely:**
+  - the first try begins within 0.5 s of `busy-held`;
+  - `session_end` only reads a kstat;
+  - on the kernel, three refusals came in the 6 s hold on both images.
+
+  So this needs a first try that stalls for 6 s and an unrelated EBUSY.
+- **What is wrong, and what is not:** the retry itself was still exercised, and the export still came after the clear. Only the claim about the handler is unfounded.
+- **Fix:** `EXPORT_TRY_AT` now exists, so `export_held` can write it into each row. `busy_check` would then count only refusals whose try began before `busy-releasing`, and with none it gives ERROR (2), as with no refusal. That changes the row's columns, which `busy_record` and the summary read. A cheaper fix is to drop the words "while the fault handler was in place", but that keeps the premise unshown.
+- **Certainty:** certain of the code path; the ordering on a kernel is unlikely.
+
+### D8 (defect, low; does not block). The busy line counts one refusal too few where an export stayed busy (Codex's [r4798388290](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4798388290), confirmed)
+
+- **Where:**
+  - `export_pool`, `cut-record.sh:327-361`, calls `export_held` only before another wait. The last try's refusal goes to `rig_error` without a row.
+  - `busy_exports`, `cut_summary.py:60-88`, counts rows.
+- **Shown:** in my D5 fixture, each recording had 4 rows and the message "still busy after 5 refusals". The line reads "16 refused tries in cput (4), busy (4), …" beside "still busy after every wait".
+- **What is more worth fixing is older:** what held the pool at the refusal that ended the recording is never recorded, although the comment above `export_pool` says "What held the pool at each refusal is kept". That has been so since #222.
+- **Fix:** call `export_held` for the final refusal too (wait `-`), before `rig_error`. That records the refusal that matters most, and the count is then right with no change to the summary. Counting it in the summary alone, as Codex suggests, fixes only the number.
+- **Certainty:** certain.
+
+### The question you asked me to judge: does `EXPORT_TRY_AT` close D6's window?
+
+**What changed.**
+
+- `export_pool` sets `EXPORT_TRY_AT=$(date +%s.%N)` just before each `zpool export` (`cut-record.sh:334`).
+- `busy_failed` (`:2372-2383`) returns 1 only when all of these hold:
+  - the message says "still busy";
+  - `busy-released` matches `^[0-9]+(\.[0-9]+)?$`;
+  - its time is strictly less than `EXPORT_TRY_AT`.
+- Anything else returns 2.
+
+**The fixture again,** with the head's `export_pool` and `busy_failed` and the real `date`. A stand-in `lim` refuses every try, and the clear's mark is written as below:
+
+| when the clear returns | exit | verdict |
+|---|---|---|
+| during the last try, after it began (D6's window) | 2 | none |
+| during the fourth try, 3 ms before the last began, in the same second | 1 | `busy_exported` |
+| never | 2 | none |
+| during the last try, with `EXPORT_TRY_AT` set in the future beforehand | 2 | none; each try sets it again |
+
+**`busy_failed` alone,** with the clear's time against the try's start:
+
+| clear | try began | exit |
+|---|---|---|
+| .900 | .950, same second | 1 |
+| .950 | .900 | 2 |
+| equal | equal | 2 |
+| 1 µs before | | 1 |
+| 1 ns before, at today's epoch | | 2 (doubles cannot tell them apart) |
+| 106.0 | unset, empty or `x` | 2 |
+| missing, empty, `x`, ` 106.0`, two lines, or `1.06e2` | 107.0 | 2 |
+
+**Can a false 1 still happen?** Not through the code. The message "still busy after N refusals" comes only from the last try, in the same iteration that has just set `EXPORT_TRY_AT`. So the try's time is never unset or stale when the hook matches. Only the clear's time is checked for form, and the try's time comes from `date` three lines up.
+
+- A stale value could be left only if `date` failed with errexit off. It would then be older, so the error would be in the safe direction.
+- Both times are wall-clock times. A backward step of the clock, landing between the try's start and the clear's mark, could still give 1. That needs D6's own late clear as well.
+
+I would not act on either.
+
+**Can a real still-busy refusal be hidden?** It can read 2 instead of 1 in three cases:
+
+- the holder's `date` ran after the last try began, although the clear returned before it;
+- the mark was not yet written when the hook read it;
+- the clock stepped backward.
+
+With the hold at 6 s and the last try at least 15 s in, there is about 9 s to spare. It can never read 0. The last try's failure always goes to `rig_error`, so the recording ends 1 or 2.
+
+**awk.** I ran it with mawk 1.3.4, Ubuntu's default `awk`. The expression is plain POSIX awk: a regular expression match and a numeric `<`.
+
+### D5, N7, N6 and S7
+
+- **D5** (`cut_summary.py:52-75`). The same fixture as in my third look, through the head and through f0915e3:
+  - a recording that ended 1 for a course's verdict now reads "the rig's error; the recording ended 1 for another verdict" (before: "a verdict on the retry");
+  - `busy` with `busy_exported` reads "a verdict on the retry";
+  - an exit of 2 reads "the rig's error";
+  - with no `exit` row, it reads "the recording's end is not recorded".
+
+  `retry_verdict` reads `NAME/verdicts.tsv`, which is where `busy_failed` writes (`RDIR=$OUT/$NAME`, `cut-record.sh:773`).
+- **N7** (`cut-record.sh:2357`): the message now names both causes.
+- **N6:** f4ed019's message corrects e06d6f5's. Leaving the history alone under review is right.
+- **S7:** the lead has ruled it into the next package.
+
+### `busy` on the kernel at f4ed019
+
+From the dispatch's artifacts, through the head's `cut_summary.py`:
+
+| line | ubuntu-26.04 (ZFS 2.4.1) | ubuntu-24.04 (2.2.2 userland, 2.4.1 module) |
+|---|---|---|
+| `busy_refused` | PASS, 3 refused tries | PASS, 3 |
+| `busy_after_release` | PASS, 2.2 s after the clear | PASS, 2.1 s |
+| marks after `busy-held`: releasing, released, exported | 6.006 s, 6.134 s, 8.325 s | 6.003 s, 6.115 s, 8.205 s |
+| `busy-inject.txt` | "Added handler 1", then "removed handler 1" | the same |
+| exit, summary line | 0; "3 refused tries in busy (3), each exported when tried again" | the same |
+
+That is one run per image, on two runner VMs, so I do not compare the times between them. The arm64 images were not in the dispatch.
+
+### Plants
+
+Each was made alone in the head's file, run against the test named, and restored with `git checkout`. For the Python test, each plant failed one test.
+
+| plant | file | result |
+|---|---|---|
+| D6: the clear's presence alone, as before | `cut-record.sh` | caught, 2 FAIL |
+| D6: `<` made `<=` | `cut-record.sh` | caught, 1 FAIL |
+| D6: no number check on the clear's time | `cut-record.sh` | caught, 1 FAIL |
+| D6: the comparison reversed | `cut-record.sh` | caught, 2 FAIL |
+| D6: an unknown start read as late (`${EXPORT_TRY_AT:-9999999999}`) | `cut-record.sh` | caught, 1 FAIL |
+| D6: no `EXPORT_TRY_AT` | `cut-record.sh` | caught, 1 FAIL |
+| D6: `EXPORT_TRY_AT` set after the try | `cut-record.sh` | caught, 1 FAIL |
+| D6: `date +%s`, whole seconds | `cut-record.sh` | caught, 1 FAIL |
+| D5: a verdict on the retry wherever it ended 1 | `cut_summary.py` | caught |
+| D5: never a verdict on the retry | `cut_summary.py` | caught |
+| D5: any verdict counts as `busy_exported` | `cut_summary.py` | caught |
+| D5: the old words "the rig's error" | `cut_summary.py` | caught |
+| N7: the old message | `cut-record.sh` | caught, 1 FAIL |
+
+### Run locally at f4ed019
+
+- **Shell tests:**
+  - `test_cut_record.sh`: 199 ok;
+  - `test_clone_record.sh`: 45;
+  - `test_cache_record.sh`: 42;
+  - `test_bound_record.sh`: 35;
+  - `test_restore_record.sh`: 18;
+  - `test_agent_record.sh`: 289;
+  - `test_zfs_cli_record.sh`: 732.
+- **Python tests,** with `python3 -B -I`, all OK:
+  - `test_cut_summary`: 11;
+  - `test_agent_retain_check`: 223;
+  - `test_cache_check`: 70;
+  - `test_cut_check`: 42;
+  - `test_clone_check`: 57;
+  - `test_agent_check`: 118.
+- **shellcheck 0.9.0:** no new note against f0915e3 on the two changed shell files. CI's newer shellcheck is green (below).
+
+### CI at f4ed019
+
+CITABLE_FILL
+
+### What I could not verify
+
+- **`busy_failed`'s compare on a kernel.** It needs an export still refused after the clear, which a sound kernel does not give, or a clear about 9 s late. The fixtures show the code path only.
+- **D7 and D8 on a kernel.** Both were shown with fixtures.
+- **`busy` on arm64.** The dispatch ran the two amd64 images. The pull request's cut rig runs arm64 but not `busy`.
+- **gawk.** I did not run it. The expression uses nothing in which gawk differs from mawk.
+- **The tests I did not run:** the other `tests/kernel/test_*.sh` files. This pull request does not touch them.
+
+---
+_Generated by [Claude Code](https://claude.ai/code)_
