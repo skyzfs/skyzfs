@@ -1424,10 +1424,12 @@ fn write_manifest(path: &Path, manifest: &[u8]) -> io::Result<()> {
 /// only, mode 0700) if it is missing. If `work` fails and the directory
 /// was made here, what a create leaves in it is removed, by its exact
 /// names ([`CREATE_LEFTOVERS`](skyzfs_local::store::CREATE_LEFTOVERS)),
-/// and then the directory: a create that fails leaves nothing of a
-/// directory it made. A directory that was there before is left with
-/// whatever the failed create left in it; the next create removes
-/// that.
+/// and then the directory, where it holds nothing else ([`unmake`]):
+/// a create that fails leaves nothing of a directory it made and
+/// nobody else put a file in. A directory that holds another file, a
+/// clone's record above all, is left whole, and so is a directory that
+/// was there before, with whatever the failed create left in it; the
+/// next create or the same clone's command removes or takes that.
 pub fn in_directory<T, E: From<Output>>(
     path: &Path,
     work: impl FnOnce(FsDir) -> Result<T, E>,
@@ -1462,12 +1464,15 @@ pub fn in_directory<T, E: From<Output>>(
 /// it is empty then, so a file of anybody else keeps it.
 ///
 /// A directory that holds any other file is left as it is, and its
-/// lock is not taken: it is not this run's to clean, its removal would
-/// fail anyway, and the run whose file it is may be about to take the
-/// lock. A clone refused because another clone's record landed in a
-/// directory it made is that case: taking the lock here, however
-/// briefly, made the store refuse the winner its volume (#221's review
-/// at 48d06c9, D1, seen under load).
+/// lock is not taken: its removal would fail anyway, and the run whose
+/// file it is may be about to take the lock. A clone refused because
+/// another clone's record landed in a directory it made is that case:
+/// taking the lock here, however briefly, made the store refuse the
+/// winner its volume (#221's review at 48d06c9, D1, seen under load).
+/// So is a clone that put its own record in the directory and was then
+/// refused: the record and what the create left are this run's, and
+/// are left for the same command, which takes the clone and removes
+/// them (#227's review, N1).
 ///
 /// A second create that opened the lock file just before it is
 /// unlinked here does not get its lock on the removed file: the lock
@@ -1589,12 +1594,16 @@ fn make(
 /// the one before (`clone.new`), and nothing removes it, since it may be
 /// another run's being written. It is never read. The note names them
 /// and says they may be removed (#221's review at 48d06c9, D2 and S6,
-/// and the lead's ruling on D2: advice, not a refusal). `None` where
-/// there are none.
+/// and the lead's ruling on D2: advice, not a refusal). Only regular
+/// files are named: no clone's command leaves anything else, and a
+/// directory of such a name is somebody else's, not to be removed on
+/// this advice (#227's review, r4797406592). `None` where there are
+/// none.
 fn staging_left(path: &Path) -> Option<String> {
     let mut left: Vec<String> = std::fs::read_dir(path)
         .ok()?
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| crate::clone::record::is_left_staging(name))
         .collect();
