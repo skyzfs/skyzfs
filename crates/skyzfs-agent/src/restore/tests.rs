@@ -511,7 +511,7 @@ fn unhex(text: &str) -> Vec<u8> {
 
 /// The recording `name`'s label areas at each of its cuts: (group,
 /// areas).
-fn cuts_of(name: &str) -> Vec<(u64, Vec<(u64, Vec<u8>)>)> {
+pub(super) fn cuts_of(name: &str) -> Vec<(u64, super::run::Areas)> {
     let dir = Path::new(POOLS).join(name);
     let mut text = String::new();
     flate2::read::GzDecoder::new(

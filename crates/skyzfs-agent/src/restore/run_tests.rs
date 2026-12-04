@@ -1,0 +1,516 @@
+//! The restore and the browse on a model of the clone's pool
+//! ([`super::fake`]), in the case design §5.4 asks M3 to test: a
+//! snapshot restored from a cut published later than it, with files
+//! changed, a child dataset created, a dataset renamed, a member moved
+//! beneath a dataset created after *t*, a mount point set locally in
+//! between on a dataset that had one at *t* and on one that inherited
+//! it, a quota set after *t*, and a newer snapshot held for its own
+//! publish. And the rig's controls, each of which the result shows.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use super::fake::{Ds, Fake};
+use super::labels;
+use super::run::{self, Areas, Clone, Controls, Error, Options, Resolved};
+use super::tests::cuts_of;
+use crate::manifest::{Kind, Manifest, Member};
+use crate::zfs::HOLD_TAG;
+
+const RESTORE_STEPS: [&str; 13] = [
+    "resolve",
+    "clone",
+    "rewrite",
+    "import",
+    "log",
+    "holds",
+    "members",
+    "aside",
+    "destroys",
+    "renames",
+    "properties",
+    "rollback",
+    "mount",
+];
+
+fn member(name: &str, kind: Kind, sg: u64, local: &[(&str, &str)]) -> Member {
+    Member {
+        name: name.into(),
+        kind,
+        guid: 1000 + sg,
+        snapshot_guid: sg,
+        local: local
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+            .collect(),
+    }
+}
+
+/// A clone of the recording `config` at its first cut, and its pool's
+/// GUID.
+fn clone_areas() -> (u64, Areas, u64) {
+    let (group, areas) = cuts_of("config").into_iter().next().expect("a cut");
+    let views = [
+        (areas[0].0, areas[0].1.as_slice()),
+        (areas[1].0, areas[1].1.as_slice()),
+        (areas[2].0, areas[2].1.as_slice()),
+        (areas[3].0, areas[3].1.as_slice()),
+    ];
+    let (label, _) = labels::configuration(views, group).expect("the first cut reads");
+    (group, areas, label.pool_guid)
+}
+
+fn ds(kind: Kind, local: &[(&str, &str)], snaps: &[(&str, u64, u64)]) -> Ds {
+    Ds {
+        kind,
+        local: local
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        snaps: snaps
+            .iter()
+            .map(|(n, g, t)| (n.to_string(), *g, *t))
+            .collect(),
+        content: "live".into(),
+        mounted: false,
+    }
+}
+
+/// The case: the manifest of `tank@t` and the clone's pool as the cut,
+/// published later, holds it, to be imported as `new`.
+fn case() -> Fake {
+    let (group, areas, pool_guid) = clone_areas();
+    let fs = Kind::Filesystem;
+    let manifest = Manifest {
+        pool: "tank".into(),
+        pool_guid,
+        snapshot: "t".into(),
+        createtxg: 40,
+        members: vec![
+            member("tank", fs, 1, &[]),
+            member("tank/a", fs, 2, &[("mountpoint", "/srv/a")]),
+            member("tank/a/b", fs, 3, &[]),
+            member("tank/c", fs, 4, &[]),
+            member("tank/d", fs, 5, &[]),
+            member("tank/e", fs, 6, &[]),
+            member("tank/n", fs, 9, &[("canmount", "noauto")]),
+            member("tank/q", fs, 8, &[("compression", "lz4")]),
+            member("tank/v", Kind::Volume, 7, &[]),
+        ],
+    };
+    let mut f = Fake {
+        pool: "new".into(),
+        guid: 4242,
+        resolved: Some(Resolved {
+            manifest,
+            group,
+            facts: vec![("row".into(), vec!["cut".into(), "7".into()])],
+        }),
+        clone: Some(Clone {
+            device: (259, 3),
+            areas,
+            facts: vec![],
+        }),
+        leaves: vec![Some((259, 1)), Some((8, 0))],
+        ..Fake::default()
+    };
+    let d = &mut f.ds;
+    d.insert(
+        "new".into(),
+        ds(fs, &[], &[("t", 1, 40), ("later", 101, 50)]),
+    );
+    // A mount point changed after t on a dataset that had one.
+    d.insert(
+        "new/a".into(),
+        ds(fs, &[("mountpoint", "/srv/a2")], &[("t", 2, 40)]),
+    );
+    d.insert("new/a/b".into(), ds(fs, &[], &[("t", 3, 40)]));
+    // One set after t on a dataset that inherited its own.
+    d.insert(
+        "new/c".into(),
+        ds(fs, &[("mountpoint", "/elsewhere")], &[("t", 4, 40)]),
+    );
+    // tank/d renamed after t.
+    d.insert("new/d2".into(), ds(fs, &[], &[("t", 5, 40)]));
+    // A dataset made after t, and the member tank/e moved beneath it.
+    d.insert("new/made".into(), ds(fs, &[], &[]));
+    d.insert("new/made/e".into(), ds(fs, &[], &[("t", 6, 40)]));
+    d.insert("new/made/kid".into(), ds(fs, &[], &[]));
+    d.insert(
+        "new/kid".into(),
+        ds(fs, &[("atime", "off")], &[("x", 102, 48)]),
+    );
+    d.insert(
+        "new/n".into(),
+        ds(fs, &[("canmount", "noauto")], &[("t", 9, 40)]),
+    );
+    // A quota set after t; a property inherited at t set after it.
+    d.insert(
+        "new/q".into(),
+        ds(
+            fs,
+            &[("quota", "1G"), ("compression", "lz4"), ("atime", "off")],
+            &[("t", 8, 40)],
+        ),
+    );
+    d.insert("new/v".into(), ds(Kind::Volume, &[], &[("t", 7, 40)]));
+    // The publish's holds, on @t and on a newer snapshot under way; one
+    // of another tag on @t, which the restore keeps.
+    let tag = |t: &str| [t.to_string()].into_iter().collect::<BTreeSet<_>>();
+    f.holds.insert("new@t".into(), tag(HOLD_TAG));
+    f.holds.insert("new@later".into(), tag(HOLD_TAG));
+    f.holds.insert("new/a@t".into(), tag("user"));
+    f
+}
+
+fn options() -> Options {
+    Options {
+        snapshot: "t".into(),
+        pool: "new".into(),
+        altroot: PathBuf::from("/alt"),
+        log: Some("/dev/nvme0n1p3".into()),
+        controls: Controls::default(),
+    }
+}
+
+fn steps(f: &Fake) -> Vec<String> {
+    let lines: Vec<Vec<&str>> = f
+        .out
+        .iter()
+        .filter(|l| l.starts_with("step "))
+        .map(|l| l.split(' ').collect())
+        .collect();
+    let mut last = 0u64;
+    for w in &lines {
+        assert_eq!(w.len(), 4, "{w:?}");
+        let (a, b): (u64, u64) = (w[2].parse().expect("start"), w[3].parse().expect("end"));
+        assert!(last <= a && a <= b, "{w:?} after {last}");
+        last = b;
+    }
+    lines.iter().map(|w| w[1].to_string()).collect()
+}
+
+fn fact<'a>(f: &'a Fake, key: &str) -> Vec<&'a str> {
+    let prefix = format!("fact {key} ");
+    let all: Vec<&str> = f
+        .out
+        .iter()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .collect();
+    assert_eq!(all.len(), 1, "fact {key}: {all:?}");
+    all[0].split(' ').collect()
+}
+
+fn names(f: &Fake) -> Vec<&str> {
+    f.ds.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn a_restore_puts_the_pool_at_t_and_mounts_nothing_before_its_mount_step() {
+    let mut f = case();
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(steps(&f), RESTORE_STEPS);
+    // The members at their names of t, and nothing else.
+    assert_eq!(
+        names(&f),
+        ["new", "new/a", "new/a/b", "new/c", "new/d", "new/e", "new/n", "new/q", "new/v"]
+    );
+    for (n, d) in &f.ds {
+        assert_eq!(d.content, "t", "{n} rolled back");
+        assert!(d.snaps.iter().all(|s| s.2 <= 40), "{n}: {:?}", d.snaps);
+    }
+    // Properties both ways; canmount as the manifest has it, set local.
+    let local = |n: &str| -> BTreeMap<String, String> { f.ds[n].local.clone() };
+    let props = |v: &[(&str, &str)]| -> BTreeMap<String, String> {
+        v.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        local("new/a"),
+        props(&[("mountpoint", "/srv/a"), ("canmount", "on")])
+    );
+    assert_eq!(local("new/c"), props(&[("canmount", "on")]));
+    assert_eq!(
+        local("new/q"),
+        props(&[
+            ("compression", "lz4"),
+            ("quota", "none"),
+            ("canmount", "on")
+        ])
+    );
+    assert_eq!(local("new/n"), props(&[("canmount", "noauto")]));
+    assert_eq!(local("new/v"), props(&[]));
+    // Mounted where t had them, each by the explicit mount, after the
+    // rollback; the noauto one and the volume not.
+    let mounts: Vec<(String, String)> = f
+        .mounts()
+        .into_iter()
+        .map(|(s, p)| (s, p.display().to_string()))
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("new", "/alt/new"),
+        ("new/a", "/alt/srv/a"),
+        ("new/a/b", "/alt/srv/a/b"),
+        ("new/c", "/alt/new/c"),
+        ("new/d", "/alt/new/d"),
+        ("new/e", "/alt/new/e"),
+        ("new/q", "/alt/new/q"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(mounts, want);
+    assert!(
+        f.mount_log
+            .iter()
+            .all(|(_, why)| why.starts_with("mount: mount ")),
+        "{:?}",
+        f.mount_log
+    );
+    let first_mount = f
+        .calls
+        .iter()
+        .position(|c| c.starts_with("mount "))
+        .expect("a mount");
+    let last_rollback = f
+        .calls
+        .iter()
+        .rposition(|c| c.starts_with("rollback "))
+        .expect("a rollback");
+    assert!(last_rollback < first_mount);
+    // Parents first: by the depth of the mount point, then by the
+    // mount point.
+    let order: Vec<&str> = f.mount_log.iter().map(|(d, _)| d.as_str()).collect();
+    assert_eq!(
+        order,
+        ["new", "new/c", "new/d", "new/e", "new/q", "new/a", "new/a/b"]
+    );
+    assert_eq!(
+        fact(&f, "mounted"),
+        ["7", "by_canmount", "0", "explicit", "7"]
+    );
+    assert_eq!(fact(&f, "mounted_early"), ["0"]);
+    // The holds: the publish's released, another tag's kept.
+    assert_eq!(fact(&f, "holds_released"), ["2"]);
+    assert_eq!(fact(&f, "holds_other"), ["1", "new/a@t:user"]);
+    assert_eq!(f.holds.get("new/a@t").map(|t| t.len()), Some(1));
+    // The rest of the report.
+    assert_eq!(fact(&f, "logs_removed"), ["1", "55"]);
+    assert_eq!(fact(&f, "resolver_refused"), ["1", "/dev/log"]);
+    assert_eq!(
+        fact(&f, "members"),
+        ["9", "moved", "2", "tank/d:new/d2", "tank/e:new/made/e"]
+    );
+    assert_eq!(fact(&f, "members_missing"), ["0"]);
+    assert_eq!(fact(&f, "destroyed"), ["2", "new/kid", "new/made"]);
+    assert_eq!(fact(&f, "canmount_off"), ["8"]);
+    assert_eq!(f.logs, ["/dev/nvme0n1p3"]);
+    assert_eq!(fact(&f, "row"), ["cut", "7"]);
+    // The tool was asked for the pool the labels and manifest name.
+    let pool_guid = clone_areas().2;
+    assert!(
+        f.calls
+            .contains(&format!("tool 259:3 {pool_guid} 4242 new")),
+        "{:?}",
+        f.calls
+    );
+    assert!(f.calls.contains(&"import 4242 new rw".to_string()));
+    // The pauses: each step's look, and each set and inherit.
+    let p = &f.pauses;
+    for at in [
+        "import",
+        "log",
+        "holds",
+        "members",
+        "aside",
+        "destroys",
+        "renames",
+        "properties",
+        "rollback",
+    ] {
+        assert!(p.contains(&at.to_string()), "{at}: {p:?}");
+    }
+    assert!(p.contains(&"set:mountpoint:new/a".to_string()), "{p:?}");
+    assert!(p.contains(&"inherit:mountpoint:new/c".to_string()), "{p:?}");
+    assert!(p.contains(&"set:quota:new/q".to_string()), "{p:?}");
+    assert!(p.contains(&"inherit:atime:new/q".to_string()), "{p:?}");
+}
+
+#[test]
+fn each_control_of_the_rig_shows_in_the_result() {
+    let with = |c: Controls| {
+        let mut f = case();
+        let mut o = options();
+        o.controls = c;
+        run::restore(&mut f, &o).expect("restored");
+        f
+    };
+    let skip = |s: &str| Controls {
+        skip: [s.to_string()].into_iter().collect(),
+        ..Controls::default()
+    };
+    // No rollback: the content is the cut's, and new@later is kept.
+    let f = with(skip("rollback"));
+    assert!(!steps(&f).contains(&"rollback".to_string()));
+    assert_eq!(f.ds["new"].content, "live");
+    assert!(f.ds["new"].snaps.iter().any(|s| s.0 == "later"));
+    // No destroys: what t did not have is still there.
+    let f = with(skip("destroys"));
+    assert!(names(&f).contains(&"new/kid"));
+    assert!(names(&f).contains(&"new/made"));
+    // No renames: the members are under the restore's own names.
+    let f = with(skip("renames"));
+    assert!(!names(&f).contains(&"new/d"));
+    assert!(names(&f).iter().any(|n| n.starts_with("new/skz-restore-")));
+    // No properties: the mount point set after t stays.
+    let f = with(skip("properties"));
+    assert_eq!(
+        f.ds["new/a"].local.get("mountpoint").map(String::as_str),
+        Some("/srv/a2")
+    );
+    // Mounted right after the import: named, at the import.
+    let f = with(Controls {
+        mount_early: true,
+        ..Controls::default()
+    });
+    assert_eq!(fact(&f, "mounted_early"), ["1", "new=import"]);
+    assert_eq!(fact(&f, "unmounted_early"), ["0"]);
+    // Unguarded: a set of a mount point without -u mounts at once.
+    let f = with(Controls {
+        unguarded: true,
+        ..Controls::default()
+    });
+    let early = fact(&f, "mounted_early");
+    assert!(early.contains(&"new/a=set:mountpoint:new/a"), "{early:?}");
+    assert!(
+        early.contains(&"new/c=inherit:mountpoint:new/c"),
+        "{early:?}"
+    );
+    assert!(f
+        .mount_log
+        .iter()
+        .any(|(_, why)| why.starts_with("remount")));
+}
+
+#[test]
+fn a_restore_is_refused_before_the_import_where_the_clone_could_be_another_device() {
+    for (leaves, why) in [
+        (
+            vec![Some((8, 0)), Some((259, 3))],
+            "the clone's device 259:3 is a leaf of an imported pool",
+        ),
+        (vec![Some((8, 0)), None], "cannot be read"),
+    ] {
+        let mut f = case();
+        f.leaves = leaves;
+        let e = run::restore(&mut f, &options()).expect_err("refused");
+        assert!(matches!(&e, Error::Refused(w) if w.contains(why)), "{e:?}");
+        assert_eq!(steps(&f), ["resolve", "clone"]);
+        assert!(!f
+            .calls
+            .iter()
+            .any(|c| c.starts_with("tool") || c.starts_with("import")));
+    }
+}
+
+#[test]
+fn a_restore_is_refused_where_the_labels_are_of_another_pool() {
+    let mut f = case();
+    if let Some(r) = f.resolved.as_mut() {
+        r.manifest.pool_guid ^= 1;
+    }
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("the clone's labels are of the pool")),
+        "{e:?}"
+    );
+    assert!(!f.calls.iter().any(|c| c.starts_with("tool")));
+}
+
+#[test]
+fn a_failed_tool_stops_the_restore_before_the_import() {
+    let mut f = case();
+    f.tool_out = Some((
+        "config\tok\tpool_guid=1\tleaf=/dev/clone\nidentity\tfailed\tnot the device\n".into(),
+        Some(1),
+    ));
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("identity failed not the device")),
+        "{e:?}"
+    );
+    assert_eq!(steps(&f), ["resolve", "clone"]);
+    assert!(!f.calls.iter().any(|c| c.starts_with("import")));
+}
+
+#[test]
+fn a_hold_of_another_tag_where_the_restore_destroys_refuses_it_before_any_change() {
+    let mut f = case();
+    f.holds.insert(
+        "new/kid@x".into(),
+        ["keep".to_string()].into_iter().collect(),
+    );
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("new/kid@x:keep")),
+        "{e:?}"
+    );
+    assert!(!steps(&f).contains(&"members".to_string()));
+    assert!(!f
+        .calls
+        .iter()
+        .any(|c| c.starts_with("set") || c.starts_with("rename")));
+}
+
+#[test]
+fn a_member_lost_after_t_is_named_and_the_rest_restored() {
+    let mut f = case();
+    f.ds.remove("new/q");
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(fact(&f, "members_missing"), ["1", "tank/q"]);
+    assert!(!names(&f).contains(&"new/q"));
+}
+
+#[test]
+fn a_browse_shows_each_members_snapshot_where_it_was_at_t_and_changes_nothing() {
+    let mut f = case();
+    run::browse(&mut f, &options()).expect("browsed");
+    assert_eq!(
+        steps(&f),
+        ["resolve", "clone", "rewrite", "import", "mount"]
+    );
+    assert!(f.calls.contains(&"import 4242 new readonly".to_string()));
+    let ro: Vec<(&str, String)> = f
+        .ro_mounts
+        .iter()
+        .map(|(s, p)| (s.as_str(), p.display().to_string()))
+        .collect();
+    assert_eq!(
+        ro,
+        [
+            ("new@t", "/alt/tank".to_string()),
+            ("new/a@t", "/alt/srv/a".to_string()),
+            ("new/c@t", "/alt/tank/c".to_string()),
+            ("new/d2@t", "/alt/tank/d".to_string()),
+            ("new/made/e@t", "/alt/tank/e".to_string()),
+            ("new/q@t", "/alt/tank/q".to_string()),
+            ("new/a/b@t", "/alt/srv/a/b".to_string()),
+        ]
+    );
+    assert_eq!(fact(&f, "mounted"), ["7"]);
+    for c in &f.calls {
+        for verb in [
+            "set", "inherit", "rename", "destroy", "rollback", "release", "add-log",
+        ] {
+            assert!(!c.starts_with(&format!("{verb} ")), "{c}");
+        }
+    }
+    // The control: the live datasets, not their @t.
+    let mut f = case();
+    let mut o = options();
+    o.controls.head = true;
+    run::browse(&mut f, &o).expect("browsed");
+    assert_eq!(f.ro_mounts[0].0, "new");
+    assert!(f.ro_mounts.iter().all(|(s, _)| !s.contains('@')));
+}

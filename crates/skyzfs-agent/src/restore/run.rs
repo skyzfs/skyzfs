@@ -1,0 +1,749 @@
+//! The steps of a restore and of a browse (design §5.4), over [`Ops`]:
+//! what the program runs on the machine ([`super`]'s adapter) and what
+//! the tests run on a model of a pool.
+//!
+//! # Output
+//!
+//! One line per step, on [`Ops::emit`], as the restore rig reads them
+//! (`tests/kernel/restore_check.py`; testing's step list of M3.5):
+//!
+//! ```text
+//! step NAME START END      a step done, START and END in ns on CLOCK_MONOTONIC
+//! fact KEY VALUE...        what a step found, one word a value
+//! ```
+//!
+//! A restore's steps, in order: `resolve`, `clone`, `rewrite`, `import`,
+//! `log`, `holds`, `members`, `aside`, `destroys`, `renames`,
+//! `properties`, `rollback`, `mount`. A browse's: `resolve`, `clone`,
+//! `rewrite`, `import`, `mount`. A step that fails writes no line.
+//!
+//! # Nothing is mounted before the mount step
+//!
+//! The ruling on design §5.4 (M3 notes, "§5.4 property changes and
+//! mounting", and its correction): after the import every member that
+//! is a file system gets `canmount=off` (the members step); the
+//! properties are set with `zfs set -u`; after the rollback each
+//! member's `canmount` is set to the manifest's value, parents first,
+//! and each that should be mounted and is not is mounted with `zfs
+//! mount`. The restore looks at the pool's mounts after each step from
+//! the import to the rollback and after each `zfs set` and `zfs
+//! inherit` ([`Ops::mounted`]); before the mount step it names what it
+//! found mounted and where (`fact mounted_early N SOURCE=WHERE...`) and
+//! unmounts it, so that the rest of the restore is as the snapshot
+//! has it. At each of those points a build with test hooks can also
+//! pause ([`Ops::pause`]), so that a rig looks from outside.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use super::plan::{self, Found, MountItem, Snap};
+use super::{labels, tool};
+use crate::manifest::{Kind, Manifest};
+use crate::zfs::HOLD_TAG;
+
+/// Why a restore stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A premise of the restore does not hold (no such snapshot, a cut
+    /// the restore does not take, a hold of another tag where it
+    /// destroys, ...): nothing to retry as it is.
+    Refused(String),
+    /// A command or the system failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Refused(why) => write!(f, "refused: {why}"),
+            Error::Failed(why) => write!(f, "error: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A published snapshot, resolved: its manifest and the group of the
+/// cut that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// The manifest, checked against its row.
+    pub manifest: Manifest,
+    /// The cut's transaction group: the labels are read at it.
+    pub group: u64,
+    /// What the resolve found, for the report: `(KEY, VALUES)`.
+    pub facts: Vec<(String, Vec<String>)>,
+}
+
+/// A device's four label areas: each one's offset, and its bytes.
+pub type Areas = Vec<(u64, Vec<u8>)>;
+
+/// The clone, served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clone {
+    /// Its device number, MAJOR and MINOR, as the daemon serving it
+    /// gives it.
+    pub device: (u32, u32),
+    /// Its four label areas, each with its offset on the device.
+    pub areas: Areas,
+    /// What the clone step did, for the report.
+    pub facts: Vec<(String, Vec<String>)>,
+}
+
+/// What a restore runs on the machine. Every name of a dataset or
+/// snapshot is a full name in the imported pool.
+pub trait Ops {
+    /// Now, in ns on CLOCK_MONOTONIC.
+    fn now_ns(&mut self) -> u64;
+    /// Write one line of the output.
+    fn emit(&mut self, line: &str);
+    /// The test hook: wait at the point `at` until let go. A build
+    /// without test hooks does nothing.
+    fn pause(&mut self, at: &str) -> Result<(), Error>;
+    /// `snap/T`'s row and manifest.
+    fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error>;
+    /// The clone of the snapshot, served.
+    fn clone_volume(&mut self, snapshot: &str) -> Result<Clone, Error>;
+    /// The device number of every leaf of every imported pool; `None`
+    /// for a leaf whose number cannot be read.
+    fn imported_leaves(&mut self) -> Result<Vec<Option<(u32, u32)>>, Error>;
+    /// A new pool GUID: random, not 0.
+    fn new_guid(&mut self) -> Result<u64, Error>;
+    /// Run the GUID tool through the launcher on `config`: its standard
+    /// output and its exit status (`None` for a signal).
+    fn run_tool(
+        &mut self,
+        config: &[u8],
+        device: (u32, u32),
+        expected: u64,
+        new: u64,
+        name: &str,
+    ) -> Result<(String, Option<i32>), Error>;
+    /// `zpool import -d DIR -o cachefile=none -f -N -R ALTROOT [-o
+    /// readonly=on] GUID POOL`, where DIR holds the clone's node only.
+    fn import(
+        &mut self,
+        guid: u64,
+        pool: &str,
+        altroot: &Path,
+        readonly: bool,
+    ) -> Result<(), Error>;
+    /// `zpool add POOL log DEVICE`.
+    fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error>;
+    /// Every snapshot of the pool.
+    fn snapshots(&mut self, pool: &str) -> Result<Vec<Snap>, Error>;
+    /// The holds on these snapshots: `(snapshot, tag)`.
+    fn holds(&mut self, snapshots: &[String]) -> Result<Vec<(String, String)>, Error>;
+    /// `zfs release TAG SNAPSHOT`.
+    fn release(&mut self, tag: &str, snapshot: &str) -> Result<(), Error>;
+    /// Every file system and volume of the pool.
+    fn datasets(&mut self, pool: &str) -> Result<Vec<String>, Error>;
+    /// `zfs set [-u] PROP=VALUE DATASET`.
+    fn set(&mut self, dataset: &str, prop: &str, value: &str, unmounted: bool)
+        -> Result<(), Error>;
+    /// `zfs inherit PROP DATASET`.
+    fn inherit(&mut self, dataset: &str, prop: &str) -> Result<(), Error>;
+    /// `zfs rename -u FROM TO`.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error>;
+    /// `zfs destroy -r DATASET`.
+    fn destroy(&mut self, dataset: &str) -> Result<(), Error>;
+    /// The dataset's locally set properties, a mount point as stored.
+    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, String>, Error>;
+    /// `zfs rollback -r SNAPSHOT`.
+    fn rollback(&mut self, snapshot: &str) -> Result<(), Error>;
+    /// The dataset's `mountpoint`, as `zfs get` gives it.
+    fn mountpoint(&mut self, dataset: &str) -> Result<String, Error>;
+    /// `zfs mount DATASET`.
+    fn mount(&mut self, dataset: &str) -> Result<(), Error>;
+    /// `zfs unmount DATASET`, or `umount PLACE` of a snapshot's mount.
+    fn unmount(&mut self, source: &str, place: &str) -> Result<(), Error>;
+    /// The pool's datasets and snapshots that are mounted: `(source,
+    /// place)`, the deepest place first.
+    fn mounted(&mut self, pool: &str) -> Result<Vec<(String, String)>, Error>;
+    /// A browse's mount: `source`, a snapshot (or, for the control, a
+    /// live dataset), read-only at `target`, made if it is not there.
+    fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error>;
+}
+
+/// A step a control of the rig may leave out (test hooks only).
+pub const SKIPPABLE: [&str; 4] = ["destroys", "renames", "properties", "rollback"];
+
+/// What to restore, and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    /// The snapshot `t`, as published (`snap/t`).
+    pub snapshot: String,
+    /// The pool's name here: the manifest's names map to it.
+    pub pool: String,
+    /// The altroot the pool is imported under.
+    pub altroot: PathBuf,
+    /// The local log device a restore adds.
+    pub log: Option<String>,
+    /// The rig's controls (a build with test hooks only).
+    pub controls: Controls,
+}
+
+/// The rig's controls: each makes the restore leave out or add one
+/// thing that the rig's check must catch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Controls {
+    /// Steps left out, of [`SKIPPABLE`].
+    pub skip: BTreeSet<String>,
+    /// Mount the pool's root right after the import.
+    pub mount_early: bool,
+    /// No `canmount=off` at the members step and no `-u` on the sets.
+    pub unguarded: bool,
+    /// A browse mounts the live datasets, not their `@t`.
+    pub head: bool,
+}
+
+fn refused(why: impl Into<String>) -> Error {
+    Error::Refused(why.into())
+}
+
+/// One word of a fact: no white space inside, `-` for none.
+fn word(s: &str) -> String {
+    if s.is_empty() {
+        "-".to_string()
+    } else {
+        s.split_whitespace().collect::<Vec<_>>().join("_")
+    }
+}
+
+struct Run<'a, O: Ops> {
+    ops: &'a mut O,
+    o: &'a Options,
+    /// What was seen mounted early, `SOURCE=WHERE`, each source once.
+    early: Vec<String>,
+    seen: BTreeSet<String>,
+}
+
+impl<'a, O: Ops> Run<'a, O> {
+    fn fact<S: AsRef<str>>(&mut self, key: &str, values: impl IntoIterator<Item = S>) {
+        let mut line = format!("fact {key}");
+        for v in values {
+            line.push(' ');
+            line.push_str(&word(v.as_ref()));
+        }
+        self.ops.emit(&line);
+    }
+
+    fn step<T>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        if self.o.controls.skip.contains(name) {
+            return Ok(None);
+        }
+        let t0 = self.ops.now_ns();
+        let r = f(self)?;
+        let t1 = self.ops.now_ns();
+        self.ops.emit(&format!("step {name} {t0} {t1}"));
+        Ok(Some(r))
+    }
+
+    /// The look at a point before the mount step, and the hook's pause.
+    fn look(&mut self, at: &str) -> Result<(), Error> {
+        for (source, _) in self.ops.mounted(&self.o.pool)? {
+            if self.seen.insert(source.clone()) {
+                self.early.push(format!("{source}={at}"));
+            }
+        }
+        self.ops.pause(at)
+    }
+
+    fn resolve(&mut self) -> Result<Resolved, Error> {
+        let r = self.ops.resolve(&self.o.snapshot)?;
+        if r.manifest.snapshot != self.o.snapshot {
+            return Err(refused(format!(
+                "the manifest is of {:?}, not {:?}",
+                r.manifest.snapshot, self.o.snapshot
+            )));
+        }
+        for (k, v) in &r.facts {
+            self.fact(k, v);
+        }
+        let m = &r.manifest;
+        self.fact(
+            "manifest",
+            [
+                m.pool.clone(),
+                m.pool_guid.to_string(),
+                m.createtxg.to_string(),
+                m.members.len().to_string(),
+            ],
+        );
+        Ok(r)
+    }
+
+    fn clone_volume(&mut self) -> Result<Clone, Error> {
+        let c = self.ops.clone_volume(&self.o.snapshot)?;
+        if c.areas.len() != 4 {
+            return Err(Error::Failed(format!(
+                "{} label areas read, not 4",
+                c.areas.len()
+            )));
+        }
+        for (k, v) in &c.facts {
+            self.fact(k, v);
+        }
+        Ok(c)
+    }
+
+    /// The configuration from the labels, the clone's device checked
+    /// against every imported pool's leaves, the tool run.
+    fn rewrite(&mut self, r: &Resolved, c: &Clone) -> Result<u64, Error> {
+        let (major, minor) = c.device;
+        for leaf in self.ops.imported_leaves()? {
+            match leaf {
+                None => {
+                    return Err(refused(
+                        "a leaf of an imported pool has a device number that cannot be read: \
+                         the clone cannot be told apart from it",
+                    ))
+                }
+                Some(d) if d == c.device => {
+                    return Err(refused(format!(
+                        "the clone's device {major}:{minor} is a leaf of an imported pool"
+                    )))
+                }
+                Some(_) => {}
+            }
+        }
+        let areas = [
+            (c.areas[0].0, c.areas[0].1.as_slice()),
+            (c.areas[1].0, c.areas[1].1.as_slice()),
+            (c.areas[2].0, c.areas[2].1.as_slice()),
+            (c.areas[3].0, c.areas[3].1.as_slice()),
+        ];
+        let (label, config) = labels::configuration(areas, r.group).map_err(Error::Refused)?;
+        if label.pool_guid != r.manifest.pool_guid {
+            return Err(refused(format!(
+                "the clone's labels are of the pool {}, and the manifest of the pool {}",
+                label.pool_guid, r.manifest.pool_guid
+            )));
+        }
+        let new = self.ops.new_guid()?;
+        if new == 0 || new == label.pool_guid {
+            return Err(Error::Failed(format!(
+                "the new GUID {new} cannot be the pool's"
+            )));
+        }
+        let (out, status) =
+            self.ops
+                .run_tool(&config, c.device, label.pool_guid, new, &self.o.pool)?;
+        let report = tool::read(&out, status, new, &self.o.pool).map_err(Error::Failed)?;
+        let logs: Vec<String> = report.logs_removed.iter().map(u64::to_string).collect();
+        self.fact(
+            "logs_removed",
+            std::iter::once(logs.len().to_string()).chain(logs),
+        );
+        self.fact(
+            "resolver_refused",
+            std::iter::once(report.refused.len().to_string()).chain(report.refused.clone()),
+        );
+        self.fact("pool_guid", [label.pool_guid.to_string(), new.to_string()]);
+        Ok(new)
+    }
+
+    fn common(&mut self, readonly: bool) -> Result<Resolved, Error> {
+        let r = self
+            .step("resolve", |s| s.resolve())?
+            .ok_or_else(|| refused("no resolve"))?;
+        let c = self
+            .step("clone", |s| s.clone_volume())?
+            .ok_or_else(|| refused("no clone"))?;
+        let guid = self
+            .step("rewrite", |s| s.rewrite(&r, &c))?
+            .ok_or_else(|| refused("no rewrite"))?;
+        let (pool, alt) = (self.o.pool.clone(), self.o.altroot.clone());
+        self.step("import", |s| s.ops.import(guid, &pool, &alt, readonly))?;
+        Ok(r)
+    }
+
+    fn members(&mut self, m: &Manifest, restore: bool) -> Result<(Vec<Found>, Vec<Snap>), Error> {
+        let snaps = self.ops.snapshots(&self.o.pool)?;
+        let got = plan::find_members(m, &snaps, &self.o.pool, restore).map_err(Error::Refused)?;
+        let mut moved = Vec::new();
+        for f in &got.found {
+            let want = plan::mapped(&f.name, &m.pool, &self.o.pool).map_err(Error::Refused)?;
+            if want != f.dataset {
+                moved.push(format!("{}:{}", f.name, f.dataset));
+            }
+        }
+        self.fact(
+            "members",
+            [
+                got.found.len().to_string(),
+                "moved".into(),
+                moved.len().to_string(),
+            ]
+            .into_iter()
+            .chain(moved),
+        );
+        self.fact(
+            "members_missing",
+            std::iter::once(got.missing.len().to_string()).chain(got.missing.clone()),
+        );
+        Ok((got.found, snaps))
+    }
+
+    fn holds(&mut self) -> Result<Vec<(String, String)>, Error> {
+        let names: Vec<String> = self
+            .ops
+            .snapshots(&self.o.pool)?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let all = self.ops.holds(&names)?;
+        let (mine, others): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|(_, tag)| tag == HOLD_TAG);
+        for (snap, _) in &mine {
+            self.ops.release(HOLD_TAG, snap)?;
+        }
+        self.fact("holds_released", [mine.len().to_string()]);
+        self.fact(
+            "holds_other",
+            std::iter::once(others.len().to_string())
+                .chain(others.iter().map(|(s, t)| format!("{s}:{t}"))),
+        );
+        Ok(others)
+    }
+
+    fn restore_members(
+        &mut self,
+        m: &Manifest,
+        others: &[(String, String)],
+    ) -> Result<Vec<Found>, Error> {
+        let (found, snaps) = self.members(m, true)?;
+        let blocked = plan::blocking_holds(others, &snaps, &found);
+        if !blocked.is_empty() {
+            return Err(refused(format!(
+                "holds of another tag on what the restore destroys: {}",
+                blocked.join(" ")
+            )));
+        }
+        let off: Vec<String> = if self.o.controls.unguarded {
+            Vec::new()
+        } else {
+            found
+                .iter()
+                .filter(|f| f.kind == Kind::Filesystem)
+                .map(|f| f.dataset.clone())
+                .collect()
+        };
+        for ds in &off {
+            self.ops.set(ds, plan::CANMOUNT, "off", false)?;
+        }
+        self.fact("canmount_off", [off.len().to_string()]);
+        Ok(found)
+    }
+
+    /// Every member but the root moved aside; returns each member's
+    /// manifest name and dataset now.
+    fn aside(&mut self, m: &Manifest, found: &[Found]) -> Result<Vec<(String, String)>, Error> {
+        let mut avoid: BTreeSet<String> = self.ops.datasets(&self.o.pool)?.into_iter().collect();
+        for f in found {
+            avoid.insert(plan::mapped(&f.name, &m.pool, &self.o.pool).map_err(Error::Refused)?);
+        }
+        let current: Vec<&str> = found.iter().map(|f| f.dataset.as_str()).collect();
+        let plan = plan::aside_plan(&current, &self.o.pool, &avoid);
+        for (from, to) in &plan {
+            self.ops.rename(from, to)?;
+        }
+        self.fact("aside", [plan.len().to_string()]);
+        let to: BTreeMap<&str, &str> = plan.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        Ok(found
+            .iter()
+            .map(|f| {
+                let now = to
+                    .get(f.dataset.as_str())
+                    .map_or(f.dataset.clone(), |t| t.to_string());
+                (f.name.clone(), now)
+            })
+            .collect())
+    }
+
+    fn destroys(&mut self, at: &[(String, String)]) -> Result<(), Error> {
+        let keep: BTreeSet<String> = at.iter().map(|(_, d)| d.clone()).collect();
+        let plan = plan::destroy_plan(&self.ops.datasets(&self.o.pool)?, &keep);
+        for d in &plan {
+            self.ops.destroy(d)?;
+        }
+        self.fact(
+            "destroyed",
+            std::iter::once(plan.len().to_string()).chain(plan),
+        );
+        Ok(())
+    }
+
+    fn renames(
+        &mut self,
+        m: &Manifest,
+        at: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, Error> {
+        let plan = plan::rename_plan(at, &m.pool, &self.o.pool).map_err(Error::Refused)?;
+        for (from, to) in &plan {
+            self.ops.rename(from, to)?;
+        }
+        self.fact("renamed", [plan.len().to_string()]);
+        at.iter()
+            .map(|(name, _)| {
+                Ok((
+                    name.clone(),
+                    plan::mapped(name, &m.pool, &self.o.pool).map_err(Error::Refused)?,
+                ))
+            })
+            .collect()
+    }
+
+    fn properties(&mut self, m: &Manifest, at: &[(String, String)]) -> Result<(), Error> {
+        let mut want = BTreeMap::new();
+        for member in &m.members {
+            want.insert(
+                member.name.clone(),
+                plan::text_locals(member).map_err(Error::Refused)?,
+            );
+        }
+        let unmounted = !self.o.controls.unguarded;
+        let (mut nset, mut ninh) = (0usize, 0usize);
+        for (name, ds) in at {
+            let have = self.ops.local(ds)?;
+            let empty = BTreeMap::new();
+            let (sets, inherits) = plan::property_plan(want.get(name).unwrap_or(&empty), &have);
+            for (k, v) in &sets {
+                self.ops.set(ds, k, v, unmounted)?;
+                self.look(&format!("set:{k}:{ds}"))?;
+            }
+            for k in &inherits {
+                self.ops.inherit(ds, k)?;
+                self.look(&format!("inherit:{k}:{ds}"))?;
+            }
+            nset += sets.len();
+            ninh += inherits.len();
+        }
+        self.fact(
+            "properties",
+            [
+                "set".into(),
+                nset.to_string(),
+                "inherited".into(),
+                ninh.to_string(),
+            ],
+        );
+        Ok(())
+    }
+
+    fn rollback(
+        &mut self,
+        at: &[(String, String)],
+        snaps: &BTreeMap<String, String>,
+    ) -> Result<(), Error> {
+        for (name, ds) in at {
+            let t = snaps
+                .get(name)
+                .ok_or_else(|| Error::Failed(format!("no snapshot of {name}")))?;
+            self.ops.rollback(&format!("{ds}@{t}"))?;
+        }
+        self.fact("rolled_back", [at.len().to_string()]);
+        Ok(())
+    }
+
+    /// What was mounted early named and unmounted.
+    fn unmount_early(&mut self) -> Result<(), Error> {
+        let up = self.ops.mounted(&self.o.pool)?;
+        for (source, place) in &up {
+            self.ops.unmount(source, place)?;
+        }
+        self.fact(
+            "unmounted_early",
+            std::iter::once(up.len().to_string()).chain(up.into_iter().map(|(s, _)| s)),
+        );
+        Ok(())
+    }
+
+    fn mount(&mut self, m: &Manifest, at: &[(String, String)]) -> Result<(), Error> {
+        let mut want = BTreeMap::new();
+        for member in &m.members {
+            if member.kind == Kind::Filesystem {
+                let local = plan::text_locals(member).map_err(Error::Refused)?;
+                want.insert(
+                    member.name.clone(),
+                    local
+                        .get(plan::CANMOUNT)
+                        .cloned()
+                        .unwrap_or_else(|| "on".into()),
+                );
+            }
+        }
+        let mut items = Vec::new();
+        for (name, ds) in at {
+            if let Some(cm) = want.get(name) {
+                items.push(MountItem {
+                    dataset: ds.clone(),
+                    canmount: cm.clone(),
+                    mountpoint: self.ops.mountpoint(ds)?,
+                });
+            }
+        }
+        let (mut by_canmount, mut explicit) = (0usize, 0usize);
+        for item in plan::mount_order(items) {
+            self.ops
+                .set(&item.dataset, plan::CANMOUNT, &item.canmount, false)?;
+            if !item.mounts() {
+                continue;
+            }
+            let up: BTreeSet<String> = self
+                .ops
+                .mounted(&self.o.pool)?
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+            if up.contains(&item.dataset) {
+                by_canmount += 1;
+            } else {
+                self.ops.mount(&item.dataset)?;
+                explicit += 1;
+            }
+        }
+        self.fact(
+            "mounted",
+            [
+                (by_canmount + explicit).to_string(),
+                "by_canmount".into(),
+                by_canmount.to_string(),
+                "explicit".into(),
+                explicit.to_string(),
+            ],
+        );
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<(), Error> {
+        let log = self
+            .o
+            .log
+            .clone()
+            .ok_or_else(|| Error::Failed("a restore needs its local log device".into()))?;
+        let r = self.common(false)?;
+        let m = &r.manifest;
+        let pool = self.o.pool.clone();
+        if self.o.controls.mount_early {
+            self.ops.mount(&pool)?;
+        }
+        self.look("import")?;
+        self.step("log", |s| {
+            s.ops.add_log(&pool, &log)?;
+            s.fact("log_added", [log.as_str()]);
+            Ok(())
+        })?;
+        self.look("log")?;
+        let others = self.step("holds", |s| s.holds())?.unwrap_or_default();
+        self.look("holds")?;
+        let found = self
+            .step("members", |s| s.restore_members(m, &others))?
+            .ok_or_else(|| refused("no members"))?;
+        self.look("members")?;
+        let snaps: BTreeMap<String, String> = found
+            .iter()
+            .map(|f| {
+                let t = f.snapshot.split_once('@').map_or("", |(_, t)| t);
+                (f.name.clone(), t.to_string())
+            })
+            .collect();
+        let mut at: Vec<(String, String)> = found
+            .iter()
+            .map(|f| (f.name.clone(), f.dataset.clone()))
+            .collect();
+        if let Some(moved) = self.step("aside", |s| s.aside(m, &found))? {
+            at = moved;
+        }
+        self.look("aside")?;
+        self.step("destroys", |s| s.destroys(&at))?;
+        self.look("destroys")?;
+        if let Some(back) = self.step("renames", |s| s.renames(m, &at))? {
+            at = back;
+        }
+        self.look("renames")?;
+        self.step("properties", |s| s.properties(m, &at))?;
+        self.look("properties")?;
+        self.step("rollback", |s| s.rollback(&at, &snaps))?;
+        self.look("rollback")?;
+        let early = std::mem::take(&mut self.early);
+        self.fact(
+            "mounted_early",
+            std::iter::once(early.len().to_string()).chain(early),
+        );
+        self.unmount_early()?;
+        self.step("mount", |s| s.mount(m, &at))?;
+        Ok(())
+    }
+
+    fn browse(&mut self) -> Result<(), Error> {
+        let r = self.common(true)?;
+        let m = &r.manifest;
+        let (found, _) = self.members(m, false)?;
+        let head = self.o.controls.head;
+        self.step("mount", |s| {
+            let places = plan::places(m, &m.pool).map_err(Error::Refused)?;
+            let cur: BTreeMap<&str, &Found> = found.iter().map(|f| (f.name.as_str(), f)).collect();
+            let mut todo: Vec<(&String, &String)> = places
+                .iter()
+                .filter_map(|(n, p)| p.as_ref().map(|p| (n, p)))
+                .filter(|(n, _)| cur.contains_key(n.as_str()))
+                .collect();
+            todo.sort_by(|a, b| {
+                let d = |p: &str| p.trim_end_matches('/').matches('/').count();
+                d(a.1).cmp(&d(b.1)).then(a.0.cmp(b.0))
+            });
+            let mut n = 0usize;
+            for (name, place) in todo {
+                let f = cur[name.as_str()];
+                let target = plan::under(&s.o.altroot, place).map_err(Error::Refused)?;
+                let source = if head { &f.dataset } else { &f.snapshot };
+                match s.ops.mount_read_only(source, &target) {
+                    Ok(()) => {}
+                    // The control: the live parent, mounted read-only,
+                    // need not hold the place it had at t.
+                    Err(e) if head => {
+                        s.fact("browse_unplaced", [name.clone(), e.to_string()]);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+                s.fact(
+                    "browse_mount",
+                    [name.as_str(), source.as_str(), place.as_str()],
+                );
+                n += 1;
+            }
+            s.fact("mounted", [n.to_string()]);
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+/// Restore `o.snapshot` as the pool `o.pool` (design §5.4).
+pub fn restore<O: Ops>(ops: &mut O, o: &Options) -> Result<(), Error> {
+    Run {
+        ops,
+        o,
+        early: Vec::new(),
+        seen: BTreeSet::new(),
+    }
+    .restore()
+}
+
+/// Show `o.snapshot` read-only: each member's `@t` mounted at its place
+/// at *t*, under the altroot (design §5.4).
+pub fn browse<O: Ops>(ops: &mut O, o: &Options) -> Result<(), Error> {
+    Run {
+        ops,
+        o,
+        early: Vec::new(),
+        seen: BTreeSet::new(),
+    }
+    .browse()
+}

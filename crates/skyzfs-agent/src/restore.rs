@@ -10,7 +10,12 @@
 
 pub mod labels;
 pub mod plan;
+pub mod run;
 pub mod tool;
 
+#[cfg(test)]
+mod fake;
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod tests;

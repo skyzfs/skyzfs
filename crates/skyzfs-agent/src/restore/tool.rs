@@ -104,10 +104,8 @@ pub fn read(
                 }
                 pool_guid = Some(g);
             }
-            "lists" => {
-                if f[2..] != ["log=0", "cache=0", "spare=0"] {
-                    return Err(format!("the GUID tool: {}", f.join(" ")));
-                }
+            "lists" if f[2..] != ["log=0", "cache=0", "spare=0"] => {
+                return Err(format!("the GUID tool: {}", f.join(" ")));
             }
             _ => {}
         }

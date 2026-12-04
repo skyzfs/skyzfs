@@ -1,0 +1,487 @@
+//! A model of the clone's pool for the restore's tests, with the
+//! behaviour of ZFS 2.4.1 that the ruling on design §5.4 rests on (M3
+//! notes, from the restore rig's kernel runs): `zfs set mountpoint`
+//! without `-u`, and `zfs inherit mountpoint`, mount at once what
+//! should be mounted; `zfs set canmount=off` unmounts; `zfs set
+//! canmount=on` mounts nothing; `zfs rename -u` and an import with `-N`
+//! mount nothing; a held snapshot cannot be destroyed, by `destroy -r`
+//! or by `rollback -r`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use super::plan::Snap;
+use super::run::{Clone, Error, Ops, Resolved};
+use crate::manifest::Kind;
+
+/// A dataset of the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ds {
+    pub kind: Kind,
+    pub local: BTreeMap<String, String>,
+    /// Its snapshots: name, GUID, createtxg.
+    pub snaps: Vec<(String, u64, u64)>,
+    /// What its content is now: the name of the snapshot it was rolled
+    /// back to, or what wrote it last.
+    pub content: String,
+    pub mounted: bool,
+}
+
+/// The model, and what the restore did to it.
+#[derive(Debug, Default)]
+pub struct Fake {
+    pub pool: String,
+    pub altroot: PathBuf,
+    pub ds: BTreeMap<String, Ds>,
+    /// Holds: snapshot -> tags.
+    pub holds: BTreeMap<String, BTreeSet<String>>,
+    pub imported: bool,
+    pub readonly: bool,
+    pub logs: Vec<String>,
+    /// Every line emitted.
+    pub out: Vec<String>,
+    /// Every call, in order, as a word list.
+    pub calls: Vec<String>,
+    /// The pause points, in order.
+    pub pauses: Vec<String>,
+    /// The browse's mounts: (source, target).
+    pub ro_mounts: Vec<(String, PathBuf)>,
+    pub clock: u64,
+    pub resolved: Option<Resolved>,
+    pub clone: Option<Clone>,
+    pub leaves: Vec<Option<(u32, u32)>>,
+    pub guid: u64,
+    /// The tool's output, or None to print a good run for the new GUID.
+    pub tool_out: Option<(String, Option<i32>)>,
+    /// Where each mount happened: the dataset and the last call before.
+    pub mount_log: Vec<(String, String)>,
+    /// The call that fails, by its first words, with its error.
+    pub fail: Option<(String, Error)>,
+}
+
+fn depth(n: &str) -> usize {
+    n.matches('/').count()
+}
+
+impl Fake {
+    fn call(&mut self, words: &[&str]) -> Result<(), Error> {
+        let line = words.join(" ");
+        self.calls.push(line.clone());
+        if let Some((prefix, e)) = &self.fail {
+            if line.starts_with(prefix.as_str()) {
+                return Err(e.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&self, ds: &str) -> Result<&Ds, Error> {
+        self.ds
+            .get(ds)
+            .ok_or_else(|| Error::Failed(format!("cannot open '{ds}': dataset does not exist")))
+    }
+
+    fn get_mut(&mut self, ds: &str) -> Result<&mut Ds, Error> {
+        self.ds
+            .get_mut(ds)
+            .ok_or_else(|| Error::Failed(format!("cannot open '{ds}': dataset does not exist")))
+    }
+
+    /// A property's value: local, or inherited (mountpoint only, the
+    /// others' defaults).
+    pub fn value(&self, ds: &str, prop: &str) -> String {
+        if let Some(v) = self.ds.get(ds).and_then(|d| d.local.get(prop)) {
+            return v.clone();
+        }
+        match prop {
+            "mountpoint" => match ds.rsplit_once('/') {
+                None => format!("/{ds}"),
+                Some((parent, last)) => {
+                    let p = self.value(parent, "mountpoint");
+                    if p.starts_with('/') {
+                        format!("{}/{last}", p.trim_end_matches('/'))
+                    } else {
+                        p
+                    }
+                }
+            },
+            "canmount" => "on".into(),
+            _ => "-".into(),
+        }
+    }
+
+    /// Where a dataset mounts now, under the altroot, if it does.
+    pub fn place(&self, ds: &str) -> Option<PathBuf> {
+        let d = self.ds.get(ds)?;
+        if d.kind != Kind::Filesystem {
+            return None;
+        }
+        let mp = self.value(ds, "mountpoint");
+        mp.starts_with('/').then(|| {
+            let mut p = self.altroot.clone();
+            p.push(mp.trim_start_matches('/'));
+            p
+        })
+    }
+
+    fn mount_now(&mut self, ds: &str, why: &str) {
+        let last = self.calls.last().cloned().unwrap_or_default();
+        if let Some(d) = self.ds.get_mut(ds) {
+            if !d.mounted {
+                d.mounted = true;
+                self.mount_log
+                    .push((ds.to_string(), format!("{why}: {last}")));
+            }
+        }
+    }
+
+    /// What a set or inherit of `mountpoint` without -u mounts: the
+    /// dataset and the descendants that inherit it, where canmount=on.
+    fn remount(&mut self, ds: &str) {
+        let names: Vec<String> = self
+            .ds
+            .keys()
+            .filter(|n| *n == ds || n.starts_with(&format!("{ds}/")))
+            .cloned()
+            .collect();
+        for n in names {
+            if self.value(&n, "canmount") == "on" && self.place(&n).is_some() && !self.readonly {
+                self.mount_now(&n, "remount");
+            }
+        }
+    }
+
+    fn below(&self, ds: &str) -> Vec<String> {
+        self.ds
+            .keys()
+            .filter(|n| *n == ds || n.starts_with(&format!("{ds}/")))
+            .cloned()
+            .collect()
+    }
+
+    /// The model's mounts, as (source, place), for checks.
+    pub fn mounts(&self) -> Vec<(String, PathBuf)> {
+        self.ds
+            .iter()
+            .filter(|(_, d)| d.mounted)
+            .filter_map(|(n, _)| self.place(n).map(|p| (n.clone(), p)))
+            .collect()
+    }
+}
+
+impl Ops for Fake {
+    fn now_ns(&mut self) -> u64 {
+        self.clock += 10;
+        self.clock
+    }
+
+    fn emit(&mut self, line: &str) {
+        self.out.push(line.to_string());
+    }
+
+    fn pause(&mut self, at: &str) -> Result<(), Error> {
+        self.pauses.push(at.to_string());
+        Ok(())
+    }
+
+    fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error> {
+        self.call(&["resolve", snapshot])?;
+        self.resolved
+            .clone()
+            .ok_or_else(|| Error::Refused(format!("no snap/{snapshot}")))
+    }
+
+    fn clone_volume(&mut self, snapshot: &str) -> Result<Clone, Error> {
+        self.call(&["clone", snapshot])?;
+        self.clone
+            .clone()
+            .ok_or_else(|| Error::Failed("no clone".into()))
+    }
+
+    fn imported_leaves(&mut self) -> Result<Vec<Option<(u32, u32)>>, Error> {
+        self.call(&["leaves"])?;
+        Ok(self.leaves.clone())
+    }
+
+    fn new_guid(&mut self) -> Result<u64, Error> {
+        Ok(self.guid)
+    }
+
+    fn run_tool(
+        &mut self,
+        config: &[u8],
+        device: (u32, u32),
+        expected: u64,
+        new: u64,
+        name: &str,
+    ) -> Result<(String, Option<i32>), Error> {
+        let dev = format!("{}:{}", device.0, device.1);
+        self.call(&["tool", &dev, &expected.to_string(), &new.to_string(), name])?;
+        skyzfs_nvlist::decode(config).map_err(|e| Error::Failed(format!("{e:?}")))?;
+        Ok(self.tool_out.clone().unwrap_or_else(|| {
+            (
+                format!(
+                    "config\tok\tpool_guid={expected}\tleaf=/dev/clone\nidentity\tok\tdevice={dev}\n\
+                     resolver\trefused\t/dev/log\nimport\tok\tname={name}\nstate\tok\troot=7\n\
+                     aux\tok\tcache=0\tspare=0\nlog\tok\tid=1\tguid=55\tstate=3\n\
+                     remove-log\tok\tguid=55\nhealthy\tok\nreguid\tok\tpool_guid={new}\n\
+                     lists\tok\tlog=0\tcache=0\tspare=0\nexport\tok\n"
+                ),
+                Some(0),
+            )
+        }))
+    }
+
+    fn import(
+        &mut self,
+        guid: u64,
+        pool: &str,
+        altroot: &Path,
+        readonly: bool,
+    ) -> Result<(), Error> {
+        let ro = if readonly { "readonly" } else { "rw" };
+        self.call(&["import", &guid.to_string(), pool, ro])?;
+        if guid != self.guid || pool != self.pool {
+            return Err(Error::Failed(format!("no pool {guid} to import as {pool}")));
+        }
+        self.imported = true;
+        self.readonly = readonly;
+        self.altroot = altroot.to_path_buf();
+        Ok(())
+    }
+
+    fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error> {
+        self.call(&["add-log", pool, device])?;
+        self.logs.push(device.to_string());
+        Ok(())
+    }
+
+    fn snapshots(&mut self, pool: &str) -> Result<Vec<Snap>, Error> {
+        self.call(&["snapshots", pool])?;
+        Ok(self
+            .ds
+            .iter()
+            .flat_map(|(n, d)| {
+                d.snaps.iter().map(move |(s, g, t)| Snap {
+                    name: format!("{n}@{s}"),
+                    guid: *g,
+                    createtxg: *t,
+                })
+            })
+            .collect())
+    }
+
+    fn holds(&mut self, snapshots: &[String]) -> Result<Vec<(String, String)>, Error> {
+        self.call(&["holds"])?;
+        Ok(snapshots
+            .iter()
+            .flat_map(|s| {
+                self.holds
+                    .get(s)
+                    .into_iter()
+                    .flatten()
+                    .map(move |t| (s.clone(), t.clone()))
+            })
+            .collect())
+    }
+
+    fn release(&mut self, tag: &str, snapshot: &str) -> Result<(), Error> {
+        self.call(&["release", tag, snapshot])?;
+        let removed = self.holds.get_mut(snapshot).is_some_and(|t| t.remove(tag));
+        if !removed {
+            return Err(Error::Failed(format!("no such tag on {snapshot}")));
+        }
+        Ok(())
+    }
+
+    fn datasets(&mut self, pool: &str) -> Result<Vec<String>, Error> {
+        self.call(&["datasets", pool])?;
+        Ok(self.ds.keys().cloned().collect())
+    }
+
+    fn set(
+        &mut self,
+        dataset: &str,
+        prop: &str,
+        value: &str,
+        unmounted: bool,
+    ) -> Result<(), Error> {
+        let u = if unmounted { "-u" } else { "" };
+        self.call(&["set", u, prop, value, dataset])?;
+        if self.readonly {
+            return Err(Error::Failed("pool is read-only".into()));
+        }
+        self.get_mut(dataset)?
+            .local
+            .insert(prop.into(), value.into());
+        match (prop, value) {
+            ("canmount", "off") => self.get_mut(dataset)?.mounted = false,
+            ("mountpoint", _) if !unmounted => self.remount(dataset),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn inherit(&mut self, dataset: &str, prop: &str) -> Result<(), Error> {
+        self.call(&["inherit", prop, dataset])?;
+        if [
+            "quota",
+            "refquota",
+            "reservation",
+            "refreservation",
+            "canmount",
+        ]
+        .contains(&prop)
+        {
+            return Err(Error::Failed(format!(
+                "'{prop}' property cannot be inherited"
+            )));
+        }
+        self.get_mut(dataset)?.local.remove(prop);
+        if prop == "mountpoint" {
+            self.remount(dataset);
+        }
+        Ok(())
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        self.call(&["rename", from, to])?;
+        if self.ds.contains_key(to) {
+            return Err(Error::Failed(format!(
+                "cannot rename to '{to}': dataset already exists"
+            )));
+        }
+        let parent = to.rsplit_once('/').map(|(p, _)| p.to_string());
+        if parent.as_ref().is_some_and(|p| !self.ds.contains_key(p)) || is_below(to, from) {
+            return Err(Error::Failed(format!("cannot rename to '{to}': no parent")));
+        }
+        for n in self.below(from) {
+            let d = self.ds.remove(&n).ok_or_else(|| Error::Failed(n.clone()))?;
+            let new = format!("{to}{}", &n[from.len()..]);
+            for (s, _, _) in &d.snaps {
+                if let Some(t) = self.holds.remove(&format!("{n}@{s}")) {
+                    self.holds.insert(format!("{new}@{s}"), t);
+                }
+            }
+            self.ds.insert(new, d);
+        }
+        Ok(())
+    }
+
+    fn destroy(&mut self, dataset: &str) -> Result<(), Error> {
+        self.call(&["destroy", dataset])?;
+        let gone = self.below(dataset);
+        for n in &gone {
+            for (s, _, _) in &self.get(n)?.snaps {
+                if self
+                    .holds
+                    .get(&format!("{n}@{s}"))
+                    .is_some_and(|t| !t.is_empty())
+                {
+                    return Err(Error::Failed(format!(
+                        "cannot destroy '{n}@{s}': dataset is busy"
+                    )));
+                }
+            }
+        }
+        for n in gone {
+            self.ds.remove(&n);
+        }
+        Ok(())
+    }
+
+    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, String>, Error> {
+        self.call(&["local", dataset])?;
+        Ok(self.get(dataset)?.local.clone())
+    }
+
+    fn rollback(&mut self, snapshot: &str) -> Result<(), Error> {
+        self.call(&["rollback", snapshot])?;
+        let (ds, t) = snapshot
+            .split_once('@')
+            .ok_or_else(|| Error::Failed(snapshot.to_string()))?;
+        let d = self.get(ds)?;
+        let at = d
+            .snaps
+            .iter()
+            .find(|(s, _, _)| s == t)
+            .map(|x| x.2)
+            .ok_or_else(|| Error::Failed(format!("no {snapshot}")))?;
+        let later: Vec<String> = d
+            .snaps
+            .iter()
+            .filter(|x| x.2 > at)
+            .map(|x| x.0.clone())
+            .collect();
+        for s in &later {
+            if self
+                .holds
+                .get(&format!("{ds}@{s}"))
+                .is_some_and(|t| !t.is_empty())
+            {
+                return Err(Error::Failed(format!(
+                    "cannot destroy '{ds}@{s}': dataset is busy"
+                )));
+            }
+        }
+        let d = self.get_mut(ds)?;
+        d.snaps.retain(|x| x.2 <= at);
+        d.content = t.to_string();
+        Ok(())
+    }
+
+    fn mountpoint(&mut self, dataset: &str) -> Result<String, Error> {
+        self.call(&["mountpoint", dataset])?;
+        self.get(dataset)?;
+        let mp = self.value(dataset, "mountpoint");
+        Ok(if mp.starts_with('/') {
+            self.place(dataset).map_or(mp, |p| p.display().to_string())
+        } else if self.get(dataset)?.kind == Kind::Volume {
+            "-".into()
+        } else {
+            mp
+        })
+    }
+
+    fn mount(&mut self, dataset: &str) -> Result<(), Error> {
+        self.call(&["mount", dataset])?;
+        if self.value(dataset, "canmount") == "off" || self.place(dataset).is_none() {
+            return Err(Error::Failed(format!("cannot mount '{dataset}'")));
+        }
+        if self.get(dataset)?.mounted {
+            return Err(Error::Failed(format!(
+                "cannot mount '{dataset}': already mounted"
+            )));
+        }
+        self.mount_now(dataset, "mount");
+        Ok(())
+    }
+
+    fn unmount(&mut self, source: &str, place: &str) -> Result<(), Error> {
+        self.call(&["unmount", source, place])?;
+        self.get_mut(source)?.mounted = false;
+        Ok(())
+    }
+
+    fn mounted(&mut self, _pool: &str) -> Result<Vec<(String, String)>, Error> {
+        let mut m: Vec<(String, String)> = self
+            .mounts()
+            .into_iter()
+            .map(|(s, p)| (s, p.display().to_string()))
+            .collect();
+        m.sort_by(|a, b| depth(&b.1).cmp(&depth(&a.1)).then(a.1.cmp(&b.1)));
+        Ok(m)
+    }
+
+    fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error> {
+        self.call(&["mount-ro", source, &target.display().to_string()])?;
+        self.ro_mounts
+            .push((source.to_string(), target.to_path_buf()));
+        Ok(())
+    }
+}
+
+fn is_below(name: &str, parent: &str) -> bool {
+    name.strip_prefix(parent)
+        .is_some_and(|r| r.starts_with('/'))
+}
