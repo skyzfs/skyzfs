@@ -982,4 +982,73 @@ mod tests {
         assert!(why.contains("(serve.pid, vol)"), "{why}");
         assert!(why.contains("stop the clone's server"), "{why}");
     }
+
+    /// The commands the restore runs that change or import a pool, word
+    /// for word: the import searches only the work directory's `dev`,
+    /// writes no cache file, mounts nothing, has an altroot and no `-f`
+    /// (a pool in use elsewhere is refused, not taken); the log is added
+    /// with no `-f`; a set in the properties step is `-u`, and so is a
+    /// rename (design §5.4: nothing is mounted before the mount step);
+    /// destroys and the rollback are `-r` (the snapshots after *t* go).
+    /// And a leaf of an imported pool is read by its device number, or
+    /// is `None` where it cannot be.
+    #[test]
+    fn the_commands_on_the_machine_are_those_the_restore_names() {
+        let work = PathBuf::from("/w");
+        let setup = Setup {
+            skyzfsd: "skyzfsd".into(),
+            launcher: "/l".into(),
+            tool: "/t".into(),
+            endpoint: "http://e".into(),
+            bucket: "b".into(),
+            source: "pg".into(),
+            clone: "c".into(),
+            run_dir: "/run/skyzfsd".into(),
+            work,
+        };
+        let mut host = crate::host::fake::Fake::default();
+        let given = [
+            "zpool import -d /w/dev -o cachefile=none -N -R /alt 4242 new",
+            "zpool import -d /w/dev -o cachefile=none -N -R /alt -o readonly=on 4242 new",
+            "zpool add new log /dev/sdz",
+            "zfs set -u mountpoint=/srv new/a",
+            "zfs set canmount=off new/a",
+            "zfs rename -u new/x new/y",
+            "zfs destroy -r new/kid",
+            "zfs rollback -r new/a@t",
+            "zfs inherit compression new/a",
+        ];
+        for words in given {
+            host.ok(words, "");
+        }
+        host.ok(
+            "zpool status -P -L",
+            "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE\n\ttank        ONLINE\n\t  /dev/sda  ONLINE\n\tlogs\n\t  /dev/sdb  ONLINE\n\nerrors: No known data errors\n",
+        );
+        host.nodes.insert(
+            PathBuf::from("/dev/sda"),
+            Node::Block(rustix::fs::makedev(8, 0)),
+        );
+        let mut system = System::new(host, setup, Limits::default(), None, Box::new(|_| {}));
+        let alt = Path::new("/alt");
+        system.import(4242, "new", alt, false).expect("import");
+        system.import(4242, "new", alt, true).expect("import");
+        system.add_log("new", "/dev/sdz").expect("add");
+        system
+            .set("new/a", "mountpoint", "/srv", true)
+            .expect("set");
+        system.set("new/a", "canmount", "off", false).expect("set");
+        system.rename("new/x", "new/y").expect("rename");
+        system.destroy("new/kid").expect("destroy");
+        system.rollback("new/a@t").expect("rollback");
+        system.inherit("new/a", "compression").expect("inherit");
+        assert_eq!(
+            system.imported_leaves().expect("leaves"),
+            [Some((8, 0)), None],
+            "a leaf whose device number cannot be read is None"
+        );
+        let mut ran = given.to_vec();
+        ran.push("zpool status -P -L");
+        assert_eq!(system.host.words(), ran);
+    }
 }
