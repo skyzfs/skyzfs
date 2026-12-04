@@ -1,7 +1,7 @@
 //! The XDR stream: decoding, encoding and the two sizes of a pair (see
 //! the crate's documentation for the format).
 
-use crate::{Error, Kind, NvList, Value, MAX_DEPTH};
+use crate::{Error, Kind, NvList, Value, MAX_DEPTH, MAX_NAME};
 
 const HEADER: [u8; 4] = [1, 1, 0, 0];
 const NV_VERSION: i32 = 0;
@@ -32,7 +32,16 @@ fn list_size(list: &NvList) -> Result<u64, Kind> {
     Ok(size)
 }
 
+/// A name libnvpair takes for its length: see [`Kind::NameTooLong`].
+fn name_fits(name: &str) -> Result<(), Kind> {
+    if name.len() > MAX_NAME {
+        return Err(Kind::NameTooLong(name.len()));
+    }
+    Ok(())
+}
+
 fn encode_size(name: &str, value: &Value) -> Result<u64, Kind> {
+    name_fits(name)?;
     let head = 4 + 4 + 4 + align4(name.len() as u64) + 4 + 4;
     let value = match value {
         Value::Flag => 0,
@@ -56,6 +65,8 @@ fn encode_size(name: &str, value: &Value) -> Result<u64, Kind> {
     Ok(size)
 }
 
+/// Every caller asks [`encode_size`] first, which refuses a name too
+/// long.
 fn decode_size(name: &str, value: &Value) -> Result<u64, Kind> {
     let value = match value {
         Value::Flag => 0,
@@ -184,6 +195,9 @@ impl<'a> Reader<'a> {
                     at: name_at,
                     kind: Kind::EmptyName,
                 });
+            }
+            if let Err(kind) = name_fits(&name) {
+                return Err(Error::Decode { at: name_at, kind });
             }
             let ty = self.i32()?;
             let n = self.i32()?;
@@ -422,8 +436,9 @@ fn put_embedded(out: &mut Vec<u8>, list: &NvList, depth: usize) -> Result<(), Ki
 /// little-endian host: the stream, then a zero word for each empty
 /// uint64 array anywhere in it (the buffer is the encode size, which
 /// counts a count word such an array does not write). Refuses a list
-/// libnvpair would not read back: an empty name, a NUL, lists deeper
-/// than [`MAX_DEPTH`], a pair larger than `INT32_MAX`.
+/// libnvpair would not read back: an empty name, a name longer than
+/// [`MAX_NAME`], a NUL, lists deeper than [`MAX_DEPTH`], a pair larger
+/// than `INT32_MAX`.
 pub fn encode(list: &NvList) -> Result<Vec<u8>, Error> {
     let mut out = HEADER.to_vec();
     put_list(&mut out, list, 0).map_err(Error::Encode)?;

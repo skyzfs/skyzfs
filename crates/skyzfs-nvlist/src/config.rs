@@ -12,6 +12,11 @@ pub enum ConfigError {
     /// `file` (it has children, or another type): the conservative
     /// reading, as the spike handles no other.
     NotALeaf,
+    /// The clone's top-level vdev is a log device (`is_log` not 0): a
+    /// top-level log is a `disk` or `file` leaf too, and the one leaf
+    /// of the configuration is the pool's data device, never a log
+    /// (design §5.4). The C tool refuses it as well (trial case O).
+    Log,
     /// The tree is not the label's own leaf: its GUID is not the label's
     /// `guid` and `top_guid`, or its id is not below `vdev_children`.
     Tree,
@@ -59,6 +64,9 @@ pub fn import_config(label: &Config, leaf_path: &str) -> Result<NvList, ConfigEr
     let tree = &label.vdev_tree;
     if tree.get("children").is_some() || !matches!(tree.str("type"), Some("disk") | Some("file")) {
         return Err(ConfigError::NotALeaf);
+    }
+    if tree.u64("is_log").is_some_and(|v| v != 0) {
+        return Err(ConfigError::Log);
     }
     let children = label.vdev_children;
     if children > MAX_CHILDREN {

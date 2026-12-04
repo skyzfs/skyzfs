@@ -19,8 +19,8 @@
  *	check; zfeature_checks_disable is not set). Prints one line per
  *	step.
  *
- *	CONFIG must name one leaf, the clone (every other top-level vdev
- *	"missing" or a hole), and give the root vdev empty "spares" and
+ *	CONFIG must name one leaf, the clone, which is not a log device
+ *	(every other top-level vdev "missing" or a hole), and give the root vdev empty "spares" and
  *	"l2cache" arrays. DEVICE_NUMBER is MAJOR:MINOR, the clone's
  *	device number: the leaf's path must lead to a block device with
  *	that st_rdev, checked with stat(2) before kernel_init, so a wrong
@@ -256,15 +256,19 @@ __wrap_zfs_file_open(const char *path, int flags, int mode,
  * under the root; every other top-level vdev is "missing" or a hole.
  * Anything else (a second leaf, an interior vdev, a tree whose own type
  * is not "root") is refused, so that the resolver's one path is the
- * clone's.
+ * clone's. So is a leaf with is_log set: the clone is a copy of the
+ * pool's data device, and a configuration whose one leaf is a log names
+ * a copy of the original's log (trial case O). *WHY says which.
  */
 static const char *
-one_leaf(nvlist_t *tree)
+one_leaf(nvlist_t *tree, const char **why)
 {
 	nvlist_t **child;
 	uint_t children;
 	const char *type, *path, *leaf = NULL;
+	uint64_t is_log;
 
+	*why = "not one leaf";
 	if (nvlist_lookup_string(tree, ZPOOL_CONFIG_TYPE, &type) != 0 ||
 	    strcmp(type, VDEV_TYPE_ROOT) != 0)
 		return (NULL);
@@ -284,6 +288,16 @@ one_leaf(nvlist_t *tree)
 		    nvlist_lookup_string(child[c], ZPOOL_CONFIG_PATH,
 		    &path) != 0 || leaf != NULL)
 			return (NULL);
+		/*
+		 * A top-level log is a disk or file vdev with is_log set: the
+		 * one leaf is the pool's data device, never a log (trial
+		 * case O).
+		 */
+		if (nvlist_lookup_uint64(child[c], ZPOOL_CONFIG_IS_LOG,
+		    &is_log) == 0 && is_log != 0) {
+			*why = "the leaf is a log device";
+			return (NULL);
+		}
 		leaf = path;
 	}
 	return (leaf);
@@ -699,7 +713,9 @@ mos_nvlist(spa_t *spa, uint64_t obj, nvlist_t **value)
  * The number of entries of the MOS's cache or spare list (ENTRY is
  * DMU_POOL_L2CACHE or DMU_POOL_SPARES, ARRAY the array inside), as the
  * last sync wrote it: what any later import of the clone, a kernel
- * tryimport included, would open. No list is no entry.
+ * tryimport included, would open. No list object is no entry; a list
+ * object without its array (OpenZFS's loaders require it, and its sync
+ * writes it, empty when there are none) is an error, never zero.
  */
 static int
 mos_aux_count(spa_t *spa, const char *entry, const char *array,
@@ -717,10 +733,9 @@ mos_aux_count(spa_t *spa, const char *entry, const char *array,
 	}
 	if (err != 0 || (err = mos_nvlist(spa, obj, &list)) != 0)
 		return (err);
-	if (nvlist_lookup_nvlist_array(list, array, &items, count) != 0)
-		*count = 0;
+	err = nvlist_lookup_nvlist_array(list, array, &items, count);
 	nvlist_free(list);
-	return (0);
+	return (err);
 }
 
 /*
@@ -763,7 +778,7 @@ run(const char *config_path, const char *device, uint64_t expected,
     uint64_t newguid, char *newname)
 {
 	nvlist_t *config, *props, *tree;
-	const char *leaf;
+	const char *leaf, *why;
 	spa_t *spa;
 	uint64_t guid;
 	uint_t logs, cache, spares;
@@ -797,8 +812,8 @@ run(const char *config_path, const char *device, uint64_t expected,
 	}
 	if (nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, &tree) != 0)
 		return (failed("config", EINVAL));
-	if ((leaf = one_leaf(tree)) == NULL) {
-		(void) printf("config\tfailed\tnot one leaf\n");
+	if ((leaf = one_leaf(tree, &why)) == NULL) {
+		(void) printf("config\tfailed\t%s\n", why);
 		return (1);
 	}
 	if ((clone_path = strdup(leaf)) == NULL)

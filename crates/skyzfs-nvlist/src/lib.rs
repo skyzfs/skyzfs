@@ -245,7 +245,16 @@ pub enum Kind {
     Trailing,
     /// A pair, or a list, larger than libnvpair takes (`INT32_MAX`).
     TooLarge,
+    /// A name longer than [`MAX_NAME`] bytes: libnvpair keeps a name's
+    /// length with its NUL in an `int16_t`, refuses to add a name of
+    /// 32767 bytes or more (`nvlist_add_common`, `name_sz >= 1 << 15`),
+    /// and reads such a name back as a length of 0 or less, which it
+    /// refuses (`i_validate_nvpair_name`).
+    NameTooLong(usize),
 }
+
+/// The longest name libnvpair takes, in bytes without its NUL.
+pub const MAX_NAME: usize = 32766;
 
 /// A refusal of the codec.
 #[derive(Debug, Clone, PartialEq, Eq)]

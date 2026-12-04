@@ -459,6 +459,43 @@ fn set_replaces_a_name_at_the_end_as_libnvpair_does() {
     assert_eq!(list.remove("b"), None);
 }
 
+/// libnvpair keeps a name's length with its NUL in an int16_t: a name
+/// of MAX_NAME bytes is the longest it adds or reads back.
+#[test]
+fn a_name_longer_than_libnvpair_keeps_is_refused_each_way() {
+    let longest = "n".repeat(MAX_NAME);
+    let over = "n".repeat(MAX_NAME + 1);
+    assert_eq!(MAX_NAME + 1, i16::MAX as usize);
+
+    let mut list = NvList::new();
+    list.set(&longest, Value::U64(7));
+    let bytes = encode(&list).expect("the longest name encodes");
+    assert_eq!(decode(&bytes), Ok(list));
+    assert!(pair_sizes(&longest, &Value::U64(7)).is_ok());
+
+    let too_long = Kind::NameTooLong(MAX_NAME + 1);
+    let mut list = NvList::new();
+    list.set(&over, Value::U64(7));
+    assert_eq!(encode(&list), Err(Error::Encode(too_long.clone())));
+    assert_eq!(
+        pair_sizes(&over, &Value::U64(7)),
+        Err(Error::Encode(too_long.clone()))
+    );
+    // Inside an embedded list too.
+    let mut outer = NvList::new();
+    outer.set("inner", Value::List(list));
+    assert_eq!(encode(&outer), Err(Error::Encode(too_long.clone())));
+
+    // A stream that holds one: refused at the name, whatever its sizes.
+    let bytes = Stream::new()
+        .open()
+        .pair(1, 1, over.as_bytes(), 8, 1)
+        .u64(7)
+        .close()
+        .0;
+    assert_eq!(kind_of(&bytes), too_long);
+}
+
 #[test]
 fn encoding_refuses_what_libnvpair_would_not_read() {
     let mut list = NvList::new();
@@ -1061,6 +1098,13 @@ fn the_import_configuration_refuses_what_it_cannot_say() {
         import_config(&other, "/dev/clone"),
         Err(ConfigError::NotALeaf)
     );
+    // A log device: a top-level log is a disk or file leaf too, told
+    // apart only by is_log. The recorded data device's reads 0.
+    assert_eq!(config.vdev_tree.u64("is_log"), Some(0));
+    assert!(import_config(&config, "/dev/clone").is_ok());
+    let mut log = config.clone();
+    log.vdev_tree.set("is_log", Value::U64(1));
+    assert_eq!(import_config(&log, "/dev/clone"), Err(ConfigError::Log));
     // A tree that is not the label's own leaf.
     let mut moved = config.clone();
     moved.vdev_tree.set("guid", Value::U64(config.guid + 1));
@@ -1143,7 +1187,14 @@ fn libnvpair_reads_and_repacks_what_the_codec_writes() {
     let dir = std::env::temp_dir().join(format!("skyzfs-nvlist-repack-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a directory");
     let mut rng = Rng(0x5eed_0f5c_a1ab_1e00);
-    let mut lists = vec![golden_list(), nested(MAX_DEPTH), slog_config().list];
+    let mut longest = NvList::new();
+    longest.set(&"n".repeat(MAX_NAME), Value::U64(7));
+    let mut lists = vec![
+        golden_list(),
+        nested(MAX_DEPTH),
+        slog_config().list,
+        longest,
+    ];
     lists.extend((0..300).map(|_| rng.list(0)));
     for (n, list) in lists.iter().enumerate() {
         let bytes = encode(list).expect("encodes");

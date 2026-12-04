@@ -34,6 +34,9 @@
 #   L     data, log, cache, spare   placeholders and guarded    the host    refused  no
 #                                   a leaf naming
 #                                   the original's log
+#   O     data, log, cache, spare;  placeholders     guarded    the host    refused  no
+#         the clone a copy of the
+#         log device
 #
 # "Placeholders": the label's top vdev, its path the clone's, and the
 # "missing" placeholder for every other top-level vdev, with empty
@@ -52,7 +55,10 @@
 # having opened nothing. M has a hole before the log, which is a
 # mirror. L's configuration also names a leaf with the log's id, GUID
 # and type, and a path that resolves on the host (the original's log);
-# the tool admits one leaf only and refuses it before spa_import.
+# the tool admits one leaf only and refuses it before spa_import. O's
+# clone is a copy of the original's log device, not its data device, so
+# the configuration's one leaf is a log (is_log set): the tool refuses
+# it before spa_import.
 #
 # One line per case: the case, the tool's exit, then each of the
 # original's devices with "untouched" or "CHANGED", the number of
@@ -70,7 +76,7 @@ set -uo pipefail
 tool=$1 zdb=$2 work=$3
 shift 3
 cases=("$@")
-[ ${#cases[@]} -eq 0 ] && cases=(A E G N R P I M L)
+[ ${#cases[@]} -eq 0 ] && cases=(A E G N R P I M L O)
 
 new_guid=4242424242424
 status=0
@@ -162,7 +168,9 @@ trial() {
 	local pg lg
 	pg=$(grep -o 'pool_guid=[0-9]*' "$dir/create.txt" | cut -d= -f2)
 	lg=$(awk -F'\t' '$5=="log=1"{print $4}' "$dir/create.txt" | head -1 | cut -d= -f2)
-	cp --sparse=always "$dir/orig/data" "$dir/clone/data"
+	local copied=data
+	[ "$case" = O ] && copied=log
+	cp --sparse=always "$dir/orig/$copied" "$dir/clone/data"
 	(cd "$dir/orig" && sha256sum "${names[@]}") >"$dir/sums"
 
 	local clone devclone
@@ -187,7 +195,7 @@ trial() {
 	}
 
 	local bin="$tool-unguarded"
-	case $case in G | R | P | I | M | L) bin=$tool ;; esac
+	case $case in G | R | P | I | M | L | O) bin=$tool ;; esac
 	local rc
 	if [[ $case =~ ^[NRP]$ ]]; then
 		local root="$dir/root"
@@ -265,7 +273,7 @@ trial() {
 	local want_touch=0 want_ok=1
 	case $case in
 	A | E) want_touch=1 want_ok=- ;;
-	I | L) want_ok=0 ;;
+	I | L | O) want_ok=0 ;;
 	esac
 	if [ "$touched" != "$want_touch" ]; then
 		echo "  $case: expected touched=$want_touch, got $touched" >&2
@@ -281,6 +289,7 @@ trial() {
 	if [ "$want_ok" = 0 ]; then
 		local why=$'^identity\tfailed\t'
 		[ "$case" = L ] && why=$'^config\tfailed\tnot one leaf$'
+		[ "$case" = O ] && why=$'^config\tfailed\tthe leaf is a log device$'
 		if [ "$rc" != 1 ] || ! grep -q "$why" "$dir/run.txt" ||
 			grep -qE $'^(resolver|import)\t' "$dir/run.txt"; then
 			echo "  $case: expected a refusal before spa_import" >&2
