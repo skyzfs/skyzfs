@@ -88,8 +88,15 @@
 //! A refusal in object storage makes nothing local. Any failure after it
 //! leaves the clone in object storage, pinned, and the same command
 //! takes it again ([`Placed::Found`]); the message says so. Of the
-//! refusals that what the directory holds decides, only another clone's
-//! record put there after the look (a race) comes so late. The manifest
+//! refusals that what the directory holds decides, two come so late
+//! (the lead's ruling on #221): another clone's record put there after
+//! the look (a race), and a record of this clone that object storage no
+//! longer holds (`same_as_placed`). The second is a late conflict that
+//! adds no pin and no clone: the record exists only because an earlier
+//! run of the command placed both, and `place` finds them. No command
+//! of this version removes a kept pin and clone (the clone's delete,
+//! M3.7, is to); the same command into another directory takes them.
+//! The manifest
 //! comes before the local volume so that a volume on this node is never
 //! there without the manifest asked for; a manifest written by a clone
 //! whose local volume was then refused stays, and the next clone
@@ -761,6 +768,13 @@ fn manifest_out(cloning: &Cloning, cloned: &Cloned, reached: &impl Fn(Step)) -> 
 /// commit ([`Record::same_clone`]). It does unless the snapshot was
 /// published again under its name, or the clone made again under its
 /// name, since that record was written.
+///
+/// This refusal comes after `place`, and is the one besides the race
+/// that the lead's ruling on #221 allows there: a late conflict that
+/// adds no pin and no clone, since the record exists only because the
+/// run that wrote it placed both, which `place` then finds
+/// ([`Placed::Found`]). Its message ends with the sentence that the
+/// clone is kept.
 fn same_as_placed(cloning: &Cloning, cloned: &Cloned, there: &Record) -> Result<Record, Output> {
     let record = Record::of(&cloning.remote.name, &cloning.source, cloned, there.local);
     if there.same_clone(&record) {
@@ -863,7 +877,8 @@ fn make_here(
                      looked: another clone is being made into {shown} at the same time. Clone \
                      into another directory. Nothing was done in {shown}, but this clone's pin \
                      on the snapshot is kept with the clone in object storage: no command of \
-                     this version removes either (the clone's delete, M3.7, is to)",
+                     this version removes either (the clone's delete, M3.7, is to), and this \
+                     clone into another directory takes both",
                     file.display()
                 ))
             } else {
