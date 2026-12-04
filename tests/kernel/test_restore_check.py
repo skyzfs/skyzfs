@@ -235,6 +235,27 @@ class JudgeTests(unittest.TestCase):
         for v in ('off', 'noauto'):
             f['local'][POOL + '/a'] = {'canmount': v}
             self.assertIsNone(rc.place_at_t(f, POOL + '/a', 'skzr'), v)
+        # canmount at T as zfs get reads it (t-canmount.tsv), received
+        # included, over the local one (coding's case on #230: rcvoff).
+        f['local'][POOL + '/a'] = {}
+        f['canmount'] = {POOL + '/a': 'off'}
+        self.assertIsNone(rc.place_at_t(f, POOL + '/a', 'skzr'))
+        f['canmount'] = {POOL + '/a': 'on'}
+        self.assertEqual(rc.place_at_t(f, POOL + '/a', 'skzr'), '/skzcut/a')
+
+    def test_a_received_canmount_off_is_not_mounted(self):
+        # rcvoff: its canmount=off received, so not in t-local.tsv; mounted
+        # by the restore or browsed, it is caught.
+        f = facts()
+        f['canmount'] = {n: 'on' for n in f['datasets']}
+        f['canmount'][POOL + '/v'] = 'off'
+        s = seen_restore(f)
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_mounts'],
+                         ['skzr/v mounted at /alt/skzcut/v, at T nowhere'])
+        s['mounts'] = [m for m in s['mounts'] if m[0] != 'skzr/v']
+        bad, said = rc.judge_restore(f, s, 'skzr', '/alt')
+        self.assertFalse(any(bad.values()), bad)
+        self.assertEqual(said, '6 of the 6 members with a place compared')
 
     def test_a_good_browse_holds(self):
         f = facts()
@@ -415,6 +436,7 @@ class JudgeTests(unittest.TestCase):
         files = {'name.txt': T + '\n',
                  't-datasets.tsv': f'{POOL}\tfilesystem\t1001\n{POOL}/a\tfilesystem\t1002\n',
                  't-mountpoints.tsv': f'{POOL}\t/skzcut\tlocal\n{POOL}/a\t/skzcut/a\tinherited from {POOL}\n',
+                 't-canmount.tsv': f'{POOL}\ton\n{POOL}/a\toff\n',
                  't-local.tsv': f'{POOL}\tmountpoint\t/skzcut\n{POOL}/a\tcompression\tlz4\n',
                  't-snapshots.tsv': f'{POOL}@{T}\t1\n{POOL}/a@{T}\t2\n{POOL}@s1\t9\n',
                  't-digest.tsv': f'{POOL}\tr1\th1\n',
@@ -428,6 +450,9 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(f['local'][POOL + '/a'], {'compression': 'lz4'})
         self.assertEqual(f['digest'][POOL + '/a'], {})
         self.assertEqual(f['later_txg'], 48)
+        self.assertEqual(f['canmount'], {POOL: 'on', POOL + '/a': 'off'})
+        with self.assertRaises(rc.RigError):
+            rc.read_t(lambda fn: dict(files, **{'t-canmount.tsv': ''})[fn])
         files['name.txt'] = '\n'
         with self.assertRaises(rc.RigError):
             rc.read_t(lambda fn: files[fn])
@@ -565,12 +590,27 @@ class PauseTests(unittest.TestCase):
 
     def test_agent_facts(self):
         out = ('fact limits_received 2\nfact free_wait 120\nfact free_wait 3400\n'
-               'fact places_received 1 rcv\nfact limits_returnedx 9\n')
+               'fact places_received 1 rcv\nfact limits_returnedx 9\nfact canmount_received 1 rcvoff:off\n')
         self.assertEqual(rc.agent_facts(out, rc.R1_FACTS),
                          'limits_received 2; free_wait 3400; no limits_returned; places_received 1 rcv; '
-                         'no places_differ')
+                         'no places_differ; canmount_received 1 rcvoff:off')
         self.assertEqual(rc.agent_facts('fact places_differ 1 ' + 'x' * 200, ('places_differ',)),
                          ('places_differ 1 ' + 'x' * 200)[:120])
+
+    def test_rcv_cases_line(self):
+        good = (f'{POOL}/rcvx\tmountpoint\t/skzcut/rcvx\t/skz-rcvx\tinherited from {POOL}\n'
+                f'{POOL}/rcvx\tcanmount\ton\t-\tdefault\n'
+                f'{POOL}/rcvoff\tmountpoint\t/skz-rcvoff\t/skz-rcvoff\treceived\n'
+                f'{POOL}/rcvoff\tcanmount\toff\toff\treceived\n')
+        self.assertEqual(rc.rcv_cases_line(good),
+                         ('info_rcv_cases', 'INFO',
+                          f'rcvx mountpoint=/skzcut/rcvx (received /skz-rcvx, inherited from {POOL}); '
+                          'rcvx canmount=on (received -, default); '
+                          'rcvoff mountpoint=/skz-rcvoff (received /skz-rcvoff, received); '
+                          'rcvoff canmount=off (received off, received)'))
+        for short in (good.split('\n', 1)[1], good.replace('\treceived\n', '\n')):
+            with self.assertRaises(rc.RigError):
+                rc.rcv_cases_line(short)
 
     def test_count_limits_line(self):
         both = 'mountpoint\treceived\nquota\treceived\nfilesystem_limit\treceived\nsnapshot_limit\treceived\n'
@@ -1034,6 +1074,7 @@ class MainTests(unittest.TestCase):
         files = {'name.txt': T + '\n',
                  't-datasets.tsv': f'{POOL}\tfilesystem\t1001\n',
                  't-mountpoints.tsv': f'{POOL}\t/skzcut\tlocal\n',
+                 't-canmount.tsv': f'{POOL}\ton\n',
                  't-local.tsv': f'{POOL}\tmountpoint\t/skzcut\n',
                  't-snapshots.tsv': f'{POOL}@{T}\t1\n',
                  't-digest.tsv': '',
@@ -1103,6 +1144,9 @@ class MainTests(unittest.TestCase):
                  'logfile\t/w/rlog.img\t-\n')
         self.put('rcv-sources.tsv', 'mountpoint\treceived\nquota\treceived\nfilesystem_limit\treceived\n'
                  'snapshot_limit\tlocal\n')
+        self.put('rcv-cases.tsv', ''.join(f'{POOL}/{n}\t{p}\t{v}\t{v}\treceived\n' for n, p, v in
+                                          (('rcvx', 'mountpoint', '/x'), ('rcvx', 'canmount', 'on'),
+                                           ('rcvoff', 'mountpoint', '/o'), ('rcvoff', 'canmount', 'off'))))
         out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.RESTORE_STEPS))
         out += 'fact logs_removed 0\nfact mounted_early 0\n' + generic_out()
         bout = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.BROWSE_STEPS))
@@ -1163,6 +1207,7 @@ class MainTests(unittest.TestCase):
             self.assertEqual(lines[k], 'CAUGHT', k)
         self.assertEqual((lines['info_c_opens'], lines['browse_overlay'], lines['rec_b']), ('INFO', 'NA', 'NA'))
         self.assertEqual(lines['info_count_limits'], 'INFO')
+        self.assertEqual(lines['info_rcv_cases'], 'INFO')
 
     def test_the_tools_open_is_a_verdict(self):
         self.course()

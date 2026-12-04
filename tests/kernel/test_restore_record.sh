@@ -87,8 +87,19 @@ is "rlater: no cut past the hold's group in 60 s is the rig's error, not a thaw 
     "$(body_of rec_rlater | grep -cE '^        \|\| rig_error "no cut at or past group \$synced, ')" 1
 is "restore_after: a quota set after T, which the restore cannot inherit away" \
     "$(body_of restore_after | grep -c '^    z 60 zfs set quota=1G "\$POOL/a/b"$')" 1
+is "send_recv: zfs send -p of SRC@s, SRC destroyed, the stream received as DST with the options given, DST@s destroyed" \
+    "$(body_of send_recv | grep -oE '^    z 60 (zfs (snapshot|destroy -r|destroy)|sh -c .(zfs send -p|d=\$1 f=\$2; shift 2; zfs receive))' | sed -E 's/^    z 60 (sh -c .)?//' | tr '\n' ,)" \
+    "zfs snapshot,zfs send -p,zfs destroy -r,d=\$1 f=\$2; shift 2; zfs receive,zfs destroy,"
+is "send_recv: the receive takes the caller's options before DST" \
+    "$(body_of send_recv | grep -c "^    z 60 sh -c 'd=\$1 f=\$2; shift 2; zfs receive \"\$@\" \"\$d\" < \"\$f\"' sh \"\$dst\" \"\$CDIR/rcv.stream\" \"\$@\"$")" 1
 is "restore_before: a member made by zfs receive, its mount point, quota and count limits received, or the rig's error" \
-    "$(body_of restore_before | grep -cE '^    (z 60 sh -c .zfs (send -p|receive) |\[ "\$\(cut -f2 "\$CDIR/rcv-sources.tsv" .* = .received received received received . \]|z 60 zfs create -o mountpoint=/skz-rcv -o quota=512M -o filesystem_limit=8 -o snapshot_limit=64 "\$POOL/rsrc"|z 60 zfs destroy "\$POOL/rcv@s"$)')" 5
+    "$(body_of restore_before | grep -cE '^    (\[ "\$\(cut -f2 "\$CDIR/rcv-sources.tsv" .* = .received received received received . \] \\|z 60 zfs create -o mountpoint=/skz-rcv -o quota=512M -o filesystem_limit=8 -o snapshot_limit=64 "\$POOL/rsrc"|send_recv "\$POOL/rsrc" "\$POOL/rcv")$')" 3
+is "restore_before: rcvx received with -x mountpoint, its place its parent's, or the rig's error" \
+    "$(body_of restore_before | grep -cE '^    send_recv "\$POOL/xsrc" "\$POOL/rcvx" -x mountpoint$|^        = "\$MNT/rcvx inherited from \$POOL" \] \|\| rig_error ')" 2
+is "restore_before: rcvoff with canmount=off and its mount point received, or the rig's error" \
+    "$(body_of restore_before | grep -cE '^    (z 60 zfs set canmount=off "\$POOL/osrc"|send_recv "\$POOL/osrc" "\$POOL/rcvoff")$|^        = .mountpoint=/skz-rcvoff:received canmount=off:received . \] \\$')" 3
+is "restore_facts: canmount at T recorded; files read only of a filesystem with canmount on" \
+    "$(body_of restore_facts | grep -cE 'o name,value canmount "\$POOL" > "\$CDIR/t-canmount.tsv"|\[\[ \$mp == /\* && \$cm == on \]\] \|\| continue$|o name,mountpoint,canmount "\$POOL"\)$')" 3
 is "restore_after: rcv's received mount point overridden locally after T (review of #230, R1)" \
     "$(body_of restore_after | grep -c '^    z 60 zfs set mountpoint=/skz-rcv2 "\$POOL/rcv"$')" 1
 is "restore_before: a quota on a and a reservation on m at T, which the rollback step sets back" \

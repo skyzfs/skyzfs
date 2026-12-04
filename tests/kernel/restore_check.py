@@ -477,6 +477,9 @@ def read_t(text_of):
         raise RigError('t-datasets.tsv lists no dataset')
     f['pool'] = min(f['datasets'], key=len)
     f['mountpoints'] = {n: (v, s) for n, v, s in tsv(text_of('t-mountpoints.tsv'), 3)}
+    f['canmount'] = dict(tsv(text_of('t-canmount.tsv'), 2))
+    if not f['canmount']:
+        raise RigError('t-canmount.tsv lists no filesystem')
     f['local'] = {n: {} for n in f['datasets']}
     for n, k, v in tsv(text_of('t-local.tsv'), 3):
         f['local'].setdefault(n, {})[k] = v
@@ -514,6 +517,18 @@ def count_limits_line(text):
                 'with zfs inherit -S (judged by d_restore_local)')
     return ('info_count_limits', 'INFO', f'{said}: zfs send -p carried no count limit as received, '
             'so zfs inherit -S on a count limit is not run here')
+
+
+def rcv_cases_line(text):
+    """rcv-cases.tsv (zfs get -o name,property,value,received,source of
+    rcvx and rcvoff) -> the line info_rcv_cases: what each case was at T.
+    Judged by d_restore_local and d_restore_mounts (rcvx's place is its
+    parent's; rcvoff has none)."""
+    rows = tsv(text, 5)
+    if len(rows) != 4:
+        raise RigError(f'rcv-cases.tsv holds {len(rows)} rows of five fields, want 4')
+    return ('info_rcv_cases', 'INFO', '; '.join(f'{n.rsplit("/", 1)[-1]} {p}={v} (received {r}, {src})'
+                                                 for n, p, v, r, src in rows))
 
 
 def snaprow_group(text):
@@ -646,9 +661,12 @@ def manifest_members(f, manifest):
 def place_at_t(f, name, pool):
     """Where `name` (node A's) mounted at T, as the restored pool `pool`
     mounts it: as at T, but under the pool's own name where the root's
-    mountpoint was the default (a browse keeps node A's)."""
+    mountpoint was the default (a browse keeps node A's). None where the
+    mountpoint is not a path or canmount at T (local or received) is not
+    on."""
     v, src = f['mountpoints'].get(name, ('-', '-'))
-    if not v.startswith('/') or f['local'].get(name, {}).get('canmount', 'on') != 'on':
+    cm = f.get('canmount', {}).get(name) or f['local'].get(name, {}).get('canmount', 'on')
+    if not v.startswith('/') or cm != 'on':
         return None
     root_v, root_src = f['mountpoints'].get(f['pool'], ('-', '-'))
     if pool and root_src == 'default' and src != 'local':
@@ -720,7 +738,8 @@ def mount_fact(out):
 # lead's rulings on R1 and R2 of the review of #230), shown and not
 # judged: the received values are judged by the lines d_restore_local and
 # d_restore_mounts.
-R1_FACTS = ('limits_received', 'free_wait', 'limits_returned', 'places_received', 'places_differ')
+R1_FACTS = ('limits_received', 'free_wait', 'limits_returned', 'places_received', 'places_differ',
+            'canmount_received')
 
 
 def agent_facts(out, keys):
@@ -1606,6 +1625,7 @@ def main(argv=None):
         if not go_on:
             raise RigError('')
         put(*count_limits_line(text_of('rcv-sources.tsv')))
+        put(*rcv_cases_line(text_of('rcv-cases.tsv')))
         a = read_node_a(text_of('nodea.tsv'))
         r = run_files(cdir, 'restore')
         for line in restore_lines(f, r, 'skzr'):
