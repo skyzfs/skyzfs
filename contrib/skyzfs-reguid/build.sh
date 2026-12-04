@@ -9,7 +9,9 @@
 # WORKDIR (default: ./skyzfs-reguid-build) receives the tarball, the
 # OpenZFS tree and the executable WORKDIR/skyzfs-reguid, and beside it
 # WORKDIR/skyzfs-reguid-unguarded, the same program without its
-# resolver, for the negative controls of trials.sh only. Needs a C
+# resolver, for the negative controls of trials.sh only, and
+# WORKDIR/zdb from the same release, which trials.sh reads the clones
+# with. Needs a C
 # toolchain, autotools' runtime (no autoreconf: the release tarball is
 # configured as shipped) and the static archives of libblkid, libuuid,
 # libtirpc, zlib and libcrypto (Ubuntu: libblkid-dev uuid-dev
@@ -66,6 +68,9 @@ fi
 (
 	cd "$tree"
 	make -j"$jobs" lib >"$work/make.log" 2>&1
+	# zdb from the same release, for trials.sh (not linked statically).
+	make -j"$jobs" zdb >>"$work/make.log" 2>&1
+	cp zdb "$work/zdb"
 	for variant in guarded unguarded; do
 		define=
 		out="$work/skyzfs-reguid"

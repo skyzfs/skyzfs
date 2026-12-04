@@ -23,7 +23,8 @@ sha256, configures the tree for userland without udev (libudev has no
 static archive on Ubuntu), builds its libraries and links
 `WORKDIR/skyzfs-reguid` and `WORKDIR/skyzfs-reguid-unguarded` (the same
 program without its resolver, for the trials' negative controls only),
-both statically. About 45 s on four CPUs. Needs a C toolchain and the
+both statically, and `WORKDIR/zdb` from the same release for the
+trials. About 45 s on four CPUs. Needs a C toolchain and the
 static archives of libblkid, libuuid, libtirpc, zlib and libcrypto
 (Ubuntu: `libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev`).
 
@@ -51,18 +52,20 @@ Three things, found by the trials below:
 And it leaves nothing behind that names them: the pool's own lists of
 cache and spare devices are written empty (otherwise a later import of
 the clone opens the original's cache and spare devices, which the
-trials' second import checks), and no cache file is read, written or
+trials' second import checks), and no cache file is written or
 removed (`spa_config_path` is empty, the import has an altroot and
 `cachefile=none`; without this the import truncated or unlinked
-`/etc/zfs/zpool.cache`).
+`/etc/zfs/zpool.cache`). libzpool still looks for
+`/boot/zfs/zpool.cache` at start, a read that only the mount namespace
+keeps from the host's file.
 
 ## Trials (userland, no kernel module)
 
 ```
-contrib/skyzfs-reguid/trials.sh WORKDIR/skyzfs-reguid ZDB TRIALDIR [CASE...]
+contrib/skyzfs-reguid/trials.sh WORKDIR/skyzfs-reguid WORKDIR/zdb TRIALDIR [CASE...]
 ```
 
-Root, `strace` and `unshare` needed; ZDB is a `zdb` from the same
-OpenZFS tree. The table of cases and the expected outcome of each is
+Root, `strace` and `unshare` needed; `build.sh` builds the `zdb` from
+the same OpenZFS release. The table of cases and the expected outcome of each is
 at the top of the script; it exits 0 when every case comes out as
 expected.
