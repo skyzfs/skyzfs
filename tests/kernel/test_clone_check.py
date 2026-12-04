@@ -1078,6 +1078,67 @@ class Refuse(unittest.TestCase):
             self.assertEqual(v, 'ERROR', how)
             self.assertIn('not judged', line, how)
 
+    def test_a_read_node_b_did_not_finish_is_not_read(self):
+        # Codex on cee245a: node B's log ends 4 at a commit it cannot read
+        # and holds only the commits above it, and node B writes at least
+        # one line for a log or pins, so an empty file is not its answer;
+        # a file the rig cannot open is not read either. Each is the rig's
+        # error where nothing else is wrong, not ok, not a false FAILED.
+        def got(change):
+            d = refuse()
+            try:
+                change(d)
+                return d.judge().get('here_dremote'), d.why.get('here_dremote', '')
+            finally:
+                d.close()
+        def unlink(d, fn):
+            os.unlink(os.path.join(d.k, fn))
+        for how, change, says in (
+                ('the log after ended 4', lambda d: (remote_refused(d), d.put('log-dremote.rc', '4\n')),
+                 'ended 4, not 0'),
+                ('the log before ended 4, empty',
+                 lambda d: (remote_refused(d, log0=''), d.put('log-dremote-0.rc', '4\n')), 'ended 4, not 0'),
+                ('the log after left no status', lambda d: (remote_refused(d), unlink(d, 'log-dremote.rc')),
+                 'left no status'),
+                ('the log after empty', lambda d: remote_refused(d, log=''), 'it is empty'),
+                ('the log before empty', lambda d: remote_refused(d, log0=''), 'it is empty'),
+                ('the pins after empty', lambda d: (remote_refused(d), d.put('pins-dremote.txt', '')),
+                 'it is empty'),
+                ('the pins before empty', lambda d: (remote_refused(d), d.put('pins-dremote-0.txt', '')),
+                 'it is empty'),
+                ('the log after a directory',
+                 lambda d: (remote_refused(d), unlink(d, 'log-dremote.txt'),
+                            os.mkdir(os.path.join(d.k, 'log-dremote.txt'))), 'log-dremote.txt')):
+            v, line = got(change)
+            self.assertEqual(v, 'ERROR', how)
+            self.assertIn('not judged', line, how)
+            self.assertIn(says, line, how)
+        # A lost pin is still FAILED beside a log node B did not finish.
+        v, line = got(lambda d: (remote_refused(d, pins={'clone:clr-a-clrefuse'}), d.put('log-dremote.rc', '4\n')))
+        self.assertEqual(v, 'FAILED')
+        self.assertIn('and not read: ', line)
+        self.assertIn('ended 4, not 0', line)
+
+    def test_a_case_that_shows_nothing_is_failed_from_the_one_fact_read(self):
+        # The review's sixth look, Y10: before the run, a head missing or
+        # the clone's own pin missing makes the case show nothing, whether
+        # or not the other of the two was read.
+        def got(change):
+            d = refuse()
+            try:
+                change(d)
+                return d.judge().get('here_dremote'), d.why.get('here_dremote', '')
+            finally:
+                d.close()
+        for how, change in (
+                ('no head, the pins not read',
+                 lambda d: (remote_refused(d, log0='commit\tnone\n'), d.put('pins-dremote-0.txt', ''))),
+                ('no pin, the log not read',
+                 lambda d: (remote_refused(d, pins0={'clone:clr-a-clrefuse'}), d.put('log-dremote-0.rc', '4\n')))):
+            v, line = got(change)
+            self.assertEqual(v, 'FAILED', how)
+            self.assertIn('the case shows nothing', line, how)
+
     def test_a_verdict_stands_where_the_other_name_is_not_shown_to_reach(self):
         # #225's third look, D1: a refusal that wrote --manifest-out, a
         # kept clone's words, or a failing control is FAILED, not ERROR.

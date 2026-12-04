@@ -617,12 +617,24 @@ def judge_dremote(cdir, name):
 
 def bucket_facts(cdir, facts, vol, unread):
     """Node B's reads of VOL's of, log and pins (of-, log-, pins-FACTS.txt), each alone: a fact whose file is missing
-    or cannot be read is left out and named in UNREAD, and the others stand (Codex on 8e5ddf7)."""
+    or cannot be read is left out and named in UNREAD, and the others stand (Codex on 8e5ddf7). Node B writes at
+    least one line for each, so an empty file was not read. A log that node B did not end with 0 (log-FACTS.rc; 4
+    is a commit it could not read) holds only the commits above that one, and is not read either (Codex on
+    cee245a)."""
     g = {'vol': vol}
     for k, parse in (('of', read_of), ('log', cc.read_log), ('pins', read_pins)):
         try:
-            g[k] = parse(cc.text(cdir, f'{k}-{facts}.txt'))
-        except RigError as e:
+            got = cc.text(cdir, f'{k}-{facts}.txt')
+            if k == 'log':
+                rc = cc.text(cdir, f'log-{facts}.rc', must=False)
+                if rc is None or rc.strip() != '0':
+                    err = cc.text(cdir, f'log-{facts}.err', must=False) or ''
+                    raise RigError('node B\'s log ' + ('left no status' if rc is None else f'ended {cc.flat(rc)}')
+                                   + f', not 0: {cc.flat(err)[-200:]}')
+            if not got.strip():
+                raise RigError('it is empty, and node B writes at least one line')
+            g[k] = parse(got)
+        except (RigError, OSError) as e:
             unread.append(f'node B\'s read of the bucket ({k}-{facts}.txt): {e}')
     return g
 
