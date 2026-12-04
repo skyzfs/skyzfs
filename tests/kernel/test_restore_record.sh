@@ -13,16 +13,16 @@ fails=0
 is() { # name got want
     if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
 }
-order_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT" | grep -nE "$2" | cut -d: -f2- | sed 's/^ *//; s/^if ! //; s/ .*//' | tr '\n' ' '; }
+order_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT" | grep -nE "$2" | cut -d: -f2- | sed -E 's/^ *//; s/^(if|elif) (! )?//; s/ .*//' | tr '\n' ' '; }
 body_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT"; }
 
 # The cut that publishes T is later than T: the store frozen and a group
 # synced before the agent asks (the uploader held on a cut from before
 # T), node A's facts read at T before any change, the changes and the
 # newer snapshot before the thaw, and node B's row after the publish.
-is "rlater: freeze, a synced group, the publish asked, facts at T, the changes, a cut past the hold, thaw, the publish's end, node B's row, export" \
-    "$(order_of rec_rlater '^    (freeze|z 60 zpool sync|abg publish|wait_point|restore_facts|restore_after|nudge_until|thaw|await_agent|if ! snaprow|export_pool)')" \
-    "z freeze z abg wait_point restore_facts restore_after nudge_until thaw await_agent snaprow export_pool "
+is "rlater: freeze, a synced group, the publish asked, facts at T, the changes, a cut past the hold, thaw, the publish's end, node B's row, the runs, export" \
+    "$(order_of rec_rlater '^    (freeze|z 60 zpool sync|abg publish|wait_point|restore_facts|restore_after|nudge_until|thaw|await_agent|if snaprow|export_pool)|^        restore_main')" \
+    "z freeze z abg wait_point restore_facts restore_after nudge_until thaw await_agent snaprow restore_main export_pool "
 is "rlater: the agent's publish is traced (wait_point and case_name read the trace)" \
     "$(sed -n '/^rec_rlater() {$/,/^}$/p' "$SCRIPT" | grep -c -- '--trace-points "\$CDIR/trace.tsv"')" 1
 is "restore_after: the newer snapshot is held with the agent's tag and synced, and its group recorded after" \
@@ -36,6 +36,49 @@ is "rlater: the pool has a local log device, the product's layout" \
     "$(body_of rec_rlater | grep -c '"\$POOL" "\$DEV" log "\$SLOOP"$')" 1
 is "rlater: the log device is let go after the export" \
     "$(order_of rec_rlater '^    (export_pool|losetup -d)')" "export_pool losetup "
+
+# The runs on node A's machine (M3.5): node A imported and written, the
+# restore and the browse each between two captures of node A, then
+# rec_c's controls, then the writer ends before the export.
+is "restore_main: the writer, node A's devices, the points, m0, the restore, m1, the browse, m2, the controls, the writer's end" \
+    "$(order_of restore_main '^    (restore_writer|restore_nodea|python3 -I .* points|cstate|restore_run|restore_c_controls|restore_writer_end)')" \
+    "restore_writer restore_nodea python3 cstate restore_run cstate restore_run cstate restore_c_controls restore_writer_end "
+is "restore_main: the restore into skzr, the browse into skzb, and the browse has no pause points" \
+    "$(body_of restore_main | grep -cE '^    restore_run restore restore skzr "\$t"$|^    restore_run browse browse skzb "\$t"$|^    : > "\$CDIR/points-browse.txt"$')" 3
+is "restore_main: cut-record.sh's cleanup cleans up a run under way" \
+    "$(body_of restore_main | grep -c '^    AT_CLEANUP=restore_left$')" 1
+is "restore_run: the driver traced under lim, then the look at the pool under lim, then the cleanup, then nothing left" \
+    "$(order_of restore_run '^    (RESTORE_LEFT=|lim [0-9]+ python3|restore_clean)')" \
+    "RESTORE_LEFT=(\"\$pool\" lim lim restore_clean RESTORE_LEFT=() "
+is "restore_run: the driver runs the agent paused and traced, with a clone, work directory, altroot and pool of the run's own" \
+    "$(body_of restore_run | grep -cE 'drive "\$CDIR" "\$label" "\$CDIR/points-\$label.txt" trace --|--clone "\$NAME-\$label" --pool "\$pool" --altroot "\$alt" --work "\$work"')" 2
+is "restore_run: a cleanup that leaves the pool imported is the rig's error" \
+    "$(body_of restore_run | grep -c '|| rig_error "the \$label.s cleanup left \$pool imported')" 1
+is "restore_run: a restore gets a preallocated log of its own" \
+    "$(body_of restore_run | grep -c 'fallocate -l 256M "\$WORK/ralog-\$label.img"')" 1
+is "restore_clean: what the check reads is kept, then the mounts, the export, the serve, the work directory" \
+    "$(order_of restore_clean '^    (for f in|while read|if lim 30 zpool list|pid=|rm -rf)')" \
+    "for while lim pid=\$(cat rm "
+is "restore_clean: the export and the umounts under lim" \
+    "$(body_of restore_clean | grep -cE 'lim 60 umount "\$mp"|lim 120 zpool export "\$pool" \|\| lim 120 zpool export -f "\$pool"')" 2
+for c in online events mounts target writer; do
+    is "restore_c_controls: ctl_c_$c's fault between its two captures" \
+        "$(body_of restore_c_controls | grep -nE "cstate ctl_c_$c-(b|a)" | cut -d: -f2 | sed 's/^ *//' | tr '\n' ' ')" \
+        "cstate ctl_c_$c-b cstate ctl_c_$c-a "
+done
+# ctl_c_events' online is its fault's second half, before its after-capture.
+is "restore_c_controls: each fault undone after its after-capture" \
+    "$(order_of restore_c_controls '^    (cstate ctl_c_[a-z]+-a|z 60 zpool online|z 60 zfs mount|z 30 umount|kill -CONT)')" \
+    "cstate z z cstate cstate z cstate z cstate kill "
+is "cstate: status and events under lim with their status kept, the writer's count either side of iostat" \
+    "$(order_of cstate '^    (lim|cat|echo)')" \
+    "lim echo cat cat lim cat lim echo "
+is "cut-record.sh's cleanup runs the course's own before node A's export" \
+    "$(sed -n '/^cleanup() {$/,/^}$/p' "$CUT" | grep -nE 'AT_CLEANUP|lim 120 zpool export -f "\$POOL"' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "[ [ "
+is "the workflow gives the course the launcher, the tool and the clone's skyzfsd" \
+    "$(grep -cE '^ +CUT_LAUNCHER="\$LAUNCHER" CUT_REGUID="\$REGUID" CUT_CLONE_SKYZFSD="\$CLONE_SKYZFSD" \\$' "$WF")" 1
+
 is "rlater: a failed publish and a missing snap/T go to verdicts.tsv for the check, not out of the course" \
     "$(body_of rec_rlater | grep -cE 'verdict publish_(exit|ref) ')$(body_of rec_rlater | grep -c 'rig_error "the agent.s publish')" 20
 is "rlater: the thaw waits for a cut at or past the hold's synced group (later.tsv's third field)" \

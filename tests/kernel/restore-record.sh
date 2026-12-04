@@ -1,14 +1,21 @@
 # shellcheck shell=bash
-# The restore rig's course (M3 N2; design §5.4 and §9 (d)): the real
-# agent (bins/skyzfs-agent, built with its test hooks) publishes pool@T
-# of a real pool whose device the real daemon serves with its uploads
-# (cut-record.sh's CUT_UPLOAD=1), and the cut that publishes T is one
-# taken after the pool changed past T: datasets renamed, moved beneath a
-# dataset made after T, made after T, their files and their local
-# properties changed, a newer snapshot taken and held with the agent's
-# tag. restore_check.py (the course's CUT_CHECK) then restores and
-# browses snap/T on node B, which has only the bucket, with the stand-in
-# restore_agent.py, and holds what it sees against node A's facts at T.
+# The restore rig's course (M3 N2 and M3.5; design §5.4 and §9 (c), (d)):
+# the real agent (bins/skyzfs-agent, built with its test hooks) publishes
+# pool@T of a real pool whose device the real daemon serves with its
+# uploads (cut-record.sh's CUT_UPLOAD=1), and the cut that publishes T is
+# one taken after the pool changed past T: datasets renamed, moved
+# beneath a dataset made after T, made after T, their files and their
+# local properties changed, a newer snapshot taken and held with the
+# agent's tag. Then, on the same machine, while node A's pool is
+# imported and a writer writes to it, the agent restores snap/T and
+# browses it (`skyzfs-agent restore` and `browse`: skyzfsd's clone of the
+# published cut, served; the GUID tool through skyzfs-reguid-launch; an
+# import under another name and an altroot), each with a clone, a work
+# directory, an altroot and a pool of its own, and each cleaned up after,
+# whether it ended 0 or not. restore_check.py (the course's CUT_CHECK)
+# holds what each left against node A's facts at T, node A beside them
+# against its state before (rec_c), and runs the restore's controls once
+# node A's pool is exported.
 # Sourced by cut-record.sh, which calls the course by name (rec_rlater).
 #
 # How the cut comes to be later than T: object storage is frozen
@@ -26,12 +33,23 @@
 # daemon serves and a local log device, which the cut does not hold, so
 # the restore's rewrite removes a log device that is missing.
 #
+# The restore is paused at every look of the agent's (restore_check.py
+# points: the generic ones and every set: and inherit: point a key and a
+# dataset of the course's pool can make), and at each the rig looks at
+# the mount table before it lets the agent go on (restore_check.py
+# drive). The restore and the browse run under strace -f -ff -yy, which
+# is detached once the agent has ended. Node A is captured before the
+# restore (m0), after its cleanup (m1) and after the browse's (m2), and
+# rec_c's five controls each make their fault in a window of their own,
+# between two captures (restore_c_controls).
+#
 # A publish that fails or does not end, one that leaves node B no
 # snap/T, and a daemon that does not stop 0 at the end are written to
 # verdicts.tsv and the course goes on to its end: the check reads each
 # as the rig's error (exit 2; the input the restore's verdict needs is
 # not there, and the agent rig judges the publish) and the summary has
-# them.
+# them. Without a row of snap/T there is nothing to restore, and the
+# restore and the browse are not run.
 #
 # Its files are in DIR/r:
 # - agent/: the agent's directory of the volume; trace.tsv, the points
@@ -48,9 +66,25 @@
 #   changed after T;
 # - verdicts.tsv: what the agent or the daemon did wrong (PIN, text),
 #   the check's ERROR lines;
-# - snaprow.txt: node B's `snap-row` of T once the publish has ended.
+# - snaprow.txt: node B's `snap-row` of T once the publish has ended;
+# - nodea.tsv: node A's pool, its GUID, its devices (role, path,
+#   MAJ,MIN); now-datasets.txt, now-local.tsv: its datasets and local
+#   properties before the restore; points-restore.txt, the points the
+#   restore is paused at; work.txt, the directory the runs work in;
+#   writer.count, the writer's count;
+# - for LABEL restore and browse: LABEL.out, .err, .rc (the agent's),
+#   LABEL-looks.jsonl, LABEL-strace/, LABEL.drive (the driver's own
+#   output) and .drive.rc, seen-LABEL.json and .err (what the pool held
+#   before the cleanup), LABEL-manifest, LABEL-serve.out and .err (kept
+#   from the run's work directory), LABEL.clean (the cleanup's output);
+# - c-{status,mounts,iostat,writer,events}-N.txt (status and events with
+#   their .rc): node A at capture N, m0, m1, m2, and CTL-b and CTL-a
+#   for each of rec_c's controls CTL.
 #
-# Needs CUT_AGENT, CUT_S3_DOWN and CUT_S3_UP, as the agent courses do.
+# Needs CUT_AGENT, CUT_S3_DOWN and CUT_S3_UP, as the agent courses do,
+# and CUT_LAUNCHER (skyzfs-reguid-launch), CUT_REGUID (the GUID tool),
+# CUT_CLONE_SKYZFSD (the skyzfsd the clone is made and served with),
+# SKZ_S3_ENDPOINT and SKZ_S3_BUCKET, which the check needs too.
 # The names this file uses that cut-record.sh and agent-record.sh set are
 # not visible to shellcheck.
 # shellcheck disable=SC2034,SC2153,SC2329
@@ -59,6 +93,16 @@ for r in $RECS; do
     [[ " $RESTORE_NAMED " == *" $r "* ]] || continue
     [ -x "$AGENT" ] || { echo "$r needs CUT_AGENT, the agent's binary built with its test hooks" >&2; exit 64; }
     if [ -z "$S3_DOWN" ] || [ -z "$S3_UP" ]; then echo "$r needs CUT_S3_DOWN and CUT_S3_UP" >&2; exit 64; fi
+    for v in CUT_LAUNCHER CUT_REGUID CUT_CLONE_SKYZFSD; do
+        [ -x "${!v:-}" ] || { echo "$r needs $v, an executable" >&2; exit 64; }
+    done
+    if [ -z "${SKZ_S3_ENDPOINT:-}" ] || [ -z "${SKZ_S3_BUCKET:-}" ]; then
+        echo "$r needs SKZ_S3_ENDPOINT and SKZ_S3_BUCKET" >&2; exit 64
+    fi
+    usage=$("$AGENT" 2>&1 || true)
+    [[ $usage == *$'\n  skyzfs-agent restore '* ]] \
+        || { echo "$r needs an agent with restore (bins/skyzfs-agent from M3.5 on)" >&2; exit 64; }
+    command -v strace > /dev/null || { echo "$r needs strace" >&2; exit 64; }
 done
 
 # The datasets at T, beneath the root (mountpoint MNT, local):
@@ -129,6 +173,211 @@ restore_after() {
         "$(committed | tail -n 1)" > "$CDIR/later.tsv"
     zfs list -H -o name,mountpoint,compression -r "$POOL" > "$CDIR/changes.txt" 2>&1 || true
 }
+# PATH: its device's MAJ,MIN in decimal, as strace -yy prints them.
+rmajmin() {
+    local t m
+    t=$(stat -Lc %t "$1") && m=$(stat -Lc %T "$1") || return 1
+    printf '%d,%d\n' "0x$t" "0x$m"
+}
+# Node A's pool, its GUID and its devices, for rec_c.
+restore_nodea() {
+    local g
+    g=$(zpool get -Hp -o value guid "$POOL") || rig_error "zpool get guid of $POOL failed"
+    {
+        printf 'pool\t%s\t-\n' "$POOL"
+        printf 'guid\t%s\t-\n' "$g"
+        printf 'data\t%s\t%s\n' "$DEV" "$(rmajmin "$DEV")"
+        printf 'log\t%s\t%s\n' "$SLOOP" "$(rmajmin "$SLOOP")"
+        printf 'logfile\t%s\t-\n' "$WORK/rlog.img"
+    } > "$CDIR/nodea.tsv" || rig_error "reading node A's devices failed"
+}
+# The writer on node A, beside the restore and the browse: 16 KiB
+# records into a dataset made after the publish, each fsynced (through
+# the log device), its count every half second (the reguid rig's).
+restore_writer() {
+    z 60 zfs create "$POOL/w"
+    # shellcheck disable=SC2016 # python's own text
+    python3 -c '
+import os, sys, time
+path, count = sys.argv[1], sys.argv[2]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+buf = os.urandom(16384)
+n, last = 0, 0.0
+while True:
+    os.pwrite(fd, buf, (n % 4096) * 16384)
+    os.fsync(fd)
+    n += 1
+    t = time.monotonic()
+    if t - last >= 0.5:
+        with open(count + ".t", "w") as f:
+            f.write("%d\n" % n)
+        os.replace(count + ".t", count)
+        last = t
+' "$MNT/w/load" "$CDIR/writer.count" &
+    WRITER=$!
+    python3 -c 'import time; time.sleep(5)'
+    kill -0 "$WRITER" 2>/dev/null || rig_error "the writer on node A ended"
+}
+restore_writer_end() {
+    kill "$WRITER" 2>/dev/null || true
+    wait "$WRITER" 2>/dev/null || true
+    WRITER=""
+}
+# N: node A for rec_c: its status, its mount table, the writer's count on
+# either side of the log's writes over 3 s, its events; each pool command
+# under a limit, with lim's status beside the status and the events (a
+# capture that failed or was cut is not evidence of no events).
+cstate() {
+    local n=$1 rc=0
+    lim 30 zpool status -v -P "$POOL" > "$CDIR/c-status-$n.txt" 2>&1 || rc=$?
+    echo "$rc" > "$CDIR/c-status-$n.txt.rc"
+    cat /proc/self/mounts > "$CDIR/c-mounts-$n.txt"
+    cat "$CDIR/writer.count" > "$CDIR/c-writer-$n.txt" 2>/dev/null || echo 0 > "$CDIR/c-writer-$n.txt"
+    # With an interval and -y, iostat reports the interval's rates.
+    lim 30 zpool iostat -Hpv -P -y "$POOL" 3 1 > "$CDIR/c-iostat-$n.txt" 2>&1 || true
+    cat "$CDIR/writer.count" >> "$CDIR/c-writer-$n.txt" 2>/dev/null || echo 0 >> "$CDIR/c-writer-$n.txt"
+    rc=0
+    # The bound is reguid_check.py's EVENTS_BOUND.
+    lim 60 bash -c 'set -o pipefail; zpool events -v | head -n 200000' > "$CDIR/c-events-$n.txt" 2>&1 || rc=$?
+    echo "$rc" > "$CDIR/c-events-$n.txt.rc"
+}
+# POOL WORK LABEL: a run's cleanup, also after a run that failed, as the
+# agent's advice has it: the pool's mounts (a browse mounts by hand),
+# deepest first, its export, the serve the run left (WORK/serve.pid),
+# WORK. What the check reads of WORK is kept first. 1 when the pool
+# stayed imported.
+restore_clean() {
+    local pool=$1 work=$2 label=$3 mp pid f _i rc=0
+    for f in manifest serve.out serve.err; do
+        [ ! -f "$work/$f" ] || cp "$work/$f" "$CDIR/$label-$f"
+    done
+    while read -r mp; do
+        lim 60 umount "$mp" || log "$NAME: umount $mp failed"
+    done < <(awk -v p="$pool" '$1 == p || index($1, p "/") == 1 || index($1, p "@") == 1 { print $2 }' /proc/self/mounts | sort -r)
+    if lim 30 zpool list -H "$pool" > /dev/null 2>&1; then
+        lim 120 zpool export "$pool" || lim 120 zpool export -f "$pool" || rc=1
+    fi
+    pid=$(cat "$work/serve.pid" 2>/dev/null) || pid=""
+    if [[ $pid =~ ^[0-9]+$ ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+        for _i in $(seq 1 120); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.25
+        done
+        ! kill -0 "$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -rf -- "${work:?}"
+    return "$rc"
+}
+# The run under way, for cut-record.sh's cleanup should the course end
+# in it: its pool, work directory and label.
+RESTORE_LEFT=()
+restore_left() {
+    [ "${#RESTORE_LEFT[@]}" = 0 ] || restore_clean "${RESTORE_LEFT[@]}" > /dev/null 2>&1 || true
+}
+# LABEL CMD POOL T: one run of the agent (restore or browse) on node A's
+# machine, with a clone, a work directory, an altroot and a pool of its
+# own; paused at each point of points-LABEL.txt and traced; what the
+# pool holds once it has ended; its cleanup.
+restore_run() {
+    local label=$1 cmd=$2 pool=$3 t=$4 work=$WORK/ra-$1 alt=$CDIR/alt-$1 rc=0
+    local extra=()
+    mkdir -p "$alt"
+    if [ "$cmd" = restore ]; then
+        rm -f "$WORK/ralog-$label.img"
+        fallocate -l 256M "$WORK/ralog-$label.img" || rig_error "fallocate of the $label's log failed"
+        extra=(--log "$WORK/ralog-$label.img")
+    fi
+    RESTORE_LEFT=("$pool" "$work" "$label")
+    mark "restore-$label-begin"
+    lim 1500 python3 -I "$HERE/restore_check.py" drive "$CDIR" "$label" "$CDIR/points-$label.txt" trace -- \
+        "$AGENT" "$cmd" --endpoint "$SKZ_S3_ENDPOINT" --bucket "$SKZ_S3_BUCKET" --source "cut-$NAME" \
+        --snapshot "$t" --clone "$NAME-$label" --pool "$pool" --altroot "$alt" --work "$work" \
+        --launcher "$CUT_LAUNCHER" --reguid "$CUT_REGUID" --skyzfsd "$CUT_CLONE_SKYZFSD" --run-dir "$WORK/crun" \
+        "${extra[@]}" > "$CDIR/$label.drive" 2>&1 || rc=$?
+    echo "$rc" > "$CDIR/$label.drive.rc"
+    mark "restore-$label-end"
+    log "$NAME: the $label ended $(cat "$CDIR/$label.rc" 2>/dev/null || echo '(no status)'), its driver $rc"
+    rc=0
+    lim 600 python3 -I "$HERE/restore_check.py" seen "$cmd" "$pool" "$alt" "$CDIR/seen-$label.json" \
+        > "$CDIR/seen-$label.err" 2>&1 || rc=$?
+    [ "$rc" = 0 ] || log "$NAME: the look at the $label's pool ended $rc (seen-$label.err)"
+    restore_clean "$pool" "$work" "$label" > "$CDIR/$label.clean" 2>&1 \
+        || rig_error "the $label's cleanup left $pool imported ($label.clean)"
+    RESTORE_LEFT=()
+    rm -f "$WORK/ralog-$label.img"
+    # The driver's own failure (not the agent's: that is in LABEL.rc) is
+    # the rig's: 3 is a run that did not end in its limit, which the
+    # check reads from LABEL.rc.
+    case $(cat "$CDIR/$label.drive.rc") in
+        0|3) ;;
+        *) rig_error "the driver of the $label ended $(cat "$CDIR/$label.drive.rc"): $(tail -n 2 "$CDIR/$label.drive")" ;;
+    esac
+}
+# rec_c's controls, each its fault on node A between two captures of its
+# own, CTL-b and CTL-a, and undone after (restore_check.py's
+# C_EXPECTED): the log device offline through the second; offline and
+# online again before it; a dataset unmounted; a file system mounted
+# over one of node A's mount points; the writer stopped.
+restore_c_controls() {
+    local target
+    target=$(zfs get -H -o value mountpoint "$POOL/m") || rig_error "zfs get mountpoint of $POOL/m failed"
+    cstate ctl_c_online-b
+    z 60 zpool offline "$POOL" "$SLOOP"
+    cstate ctl_c_online-a
+    z 60 zpool online "$POOL" "$SLOOP"
+    python3 -c 'import time; time.sleep(3)'
+    cstate ctl_c_events-b
+    z 60 zpool offline "$POOL" "$SLOOP"
+    z 60 zpool online "$POOL" "$SLOOP"
+    python3 -c 'import time; time.sleep(3)'
+    cstate ctl_c_events-a
+    cstate ctl_c_mounts-b
+    z 60 zfs unmount "$POOL/a/b"
+    cstate ctl_c_mounts-a
+    z 60 zfs mount "$POOL/a/b"
+    cstate ctl_c_target-b
+    z 30 mount -t tmpfs skz-ctl "$target"
+    cstate ctl_c_target-a
+    z 30 umount "$target"
+    cstate ctl_c_writer-b
+    kill -STOP "$WRITER"
+    python3 -c 'import time; time.sleep(1)'
+    cstate ctl_c_writer-a
+    kill -CONT "$WRITER"
+}
+# T: the restore and the browse of snap/T on node A's machine, node A's
+# pool imported and written, and rec_c's captures and controls.
+restore_main() {
+    local t=$1
+    restore_writer
+    restore_nodea
+    zfs list -H -o name -r "$POOL" > "$CDIR/now-datasets.txt" || rig_error "zfs list of $POOL failed"
+    zfs get -r -H -p -s local -o name,property,value all "$POOL" > "$CDIR/now-local.tsv" \
+        || rig_error "zfs get -s local of $POOL failed"
+    python3 -I "$HERE/restore_check.py" points "$CDIR" skzr > "$CDIR/points-restore.txt" \
+        || rig_error "restore_check.py points failed"
+    # A browse has no looks.
+    : > "$CDIR/points-browse.txt"
+    echo "$WORK" > "$CDIR/work.txt"
+    mkdir -p "$WORK/crun"
+    # The restore and the browse queue an event for each command they
+    # run, and rec_c_events reads the window from m0 to m2 in one queue:
+    # one that dropped m0's or m1's last record leaves the window not
+    # known whole (an ERROR). The queue's length is said in the log.
+    if [ -w /sys/module/zfs/parameters/zfs_zevent_len_max ]; then
+        echo 65536 > /sys/module/zfs/parameters/zfs_zevent_len_max || true
+    fi
+    log "$NAME: zfs_zevent_len_max $(cat /sys/module/zfs/parameters/zfs_zevent_len_max 2>/dev/null || echo unknown)"
+    AT_CLEANUP=restore_left
+    cstate m0
+    restore_run restore restore skzr "$t"
+    cstate m1
+    restore_run browse browse skzb "$t"
+    cstate m2
+    restore_c_controls
+    restore_writer_end
+}
 rec_rlater() {
     local t
     SERVE_K=1
@@ -178,7 +427,9 @@ rec_rlater() {
         0|timeout) ;;
         *) verdict publish_exit "the agent's publish of $t ended $prc: $(tail -n 2 "$CDIR/publish.err")" ;;
     esac
-    if ! snaprow "$t" snaprow.txt && [ "$prc" = 0 ]; then
+    if snaprow "$t" snaprow.txt; then
+        restore_main "$t"
+    elif [ "$prc" = 0 ]; then
         verdict publish_ref "the agent's publish of $t ended 0 and node B finds no snap/$t"
     fi
     export_pool

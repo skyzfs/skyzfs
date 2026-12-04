@@ -1,45 +1,57 @@
 name: skyzfs-restore-rig
 
-# The restore rig (M3 N2; design §5.4 and §9 (d): "restore and browse of
-# snap/t from a cut published later than t show t's content"). The real
-# agent (bins/skyzfs-agent, built with its test hooks) publishes pool@T
-# of a real pool whose device skyzfsd serves with its uploads to an
-# object store (MinIO), as the cut rig's upload stage records it
+# The restore rig (M3 N2 and M3.5; design §5.4 and §9 (c), (d): "restore
+# and browse of snap/t from a cut published later than t show t's
+# content", and the original beside them). The real agent
+# (bins/skyzfs-agent, built with its test hooks) publishes pool@T of a
+# real pool whose device skyzfsd serves with its uploads to an object
+# store (MinIO), as the cut rig's upload stage records it
 # (tests/kernel/cut-record.sh, CUT_UPLOAD=1; the course rlater is in
 # tests/kernel/restore-record.sh). The store is frozen while the publish
 # pends, and the pool changes past T before it thaws: datasets renamed,
 # moved beneath a dataset made after T, made after T, files and local
 # properties changed, a newer snapshot held with the agent's tag. The cut
-# that publishes T is later than T. tests/kernel/restore_check.py then
-# restores and browses snap/T on node B, which has only the bucket, with
-# the stand-in tests/kernel/restore_agent.py (the real `skyzfs-agent
-# restore` replaces it when it lands), and holds the names, the files,
-# the mountpoints, the local properties, the snapshots and the holds
-# against node A's at T. Seven controls (no rollback, no destroys, no
+# that publishes T is later than T.
+#
+# Then, on the same machine, with node A's pool imported and a writer
+# writing to it, `skyzfs-agent restore` and `skyzfs-agent browse` restore
+# and browse snap/T: skyzfsd's clone of the published cut (`skyzfsd
+# clone`, served), the GUID tool (contrib/skyzfs-reguid, built from
+# `tool_ref`) run through skyzfs-reguid-launch, an import under another
+# name and an altroot. tests/kernel/restore_check.py holds the names, the
+# files, the mountpoints, the local properties, the snapshots and the
+# holds against node A's at T. d_restore_early pins design §5.4's "before
+# anything is mounted": the restore is paused at every look of the
+# agent's (after each step from the import to the rollback, and after
+# each `zfs set` and `zfs inherit`), and the rig looks at the mount table
+# at each. rec_c is a verdict: node A stays ONLINE, queues no vdev event,
+# keeps its mounts, has nothing else mounted at its mount points, and
+# its writer goes on writing through its log device; and the GUID tool's
+# process tree, in the agent's strace, opens none of node A's devices.
+# Each of rec_c's five lines has a control of its own (C_EXPECTED), and
+# seven controls of the restore and the browse, run once node A's pool is
+# exported with the agent's test hooks (no rollback, no destroys, no
 # renames back, no properties, the root mounted right after the import,
-# the ruling's guards left out, a browse of the live datasets) must each
-# make exactly the lines of the table EXPECTED in restore_check.py fail. d_restore_early pins design
-# §5.4's "before anything is mounted": the stand-in looks at the mount
-# table after each step and each `zfs set` and `zfs inherit`. It works by
-# the lead's ruling (docs/skyzfs-m3-notes.md): canmount=off on every
-# member, the properties set with -u, quotas and reservations set to
-# none, and canmount set back after the rollback; then `zfs mount`, as
-# setting canmount=on mounts nothing on ZFS 2.4.1.
-# The pool has a local log device (design §6.1), which the cut does not
-# hold: the restore removes it as missing and adds one of its own.
+# the ruling's guards left out, a browse of the live datasets), must each
+# make exactly the lines of the table EXPECTED fail. The pool has a local
+# log device (design §6.1), which the cut does not hold: the restore
+# removes it as missing and adds one of its own.
 #
-# The stand-in's clone is a full copy and it rewrites the pool's GUID in
-# the kernel with the original exported: criterion (a)'s times are
-# recorded and not judged, and (b), (c) and the browse's overlay are NA
-# until the daemon's clone, its cache policy and the GUID tool land.
+# The agent, skyzfs-reguid-launch and the clone's skyzfsd are built from
+# `agent_ref` when it is given, else from the checkout, which needs the
+# agent's restore (M3.5): without it the job ends at once as the rig's
+# own error. Node A's skyzfsd is built from `daemon_ref`, else from the
+# checkout. Criterion (a)'s times are recorded and not judged (the runs
+# are paused and traced), and (b) and the browse's overlay are NA here.
 #
-# Exit 1 is a verdict: a restore or a browse with a wrong result, or a
-# control that differs from EXPECTED. Exit 2 is the rig's own error, and
-# so is everything the restore's verdict needs as its input: a publish
-# that failed, did not end or left no snap/T, a cut without T, a cut
-# that holds T but not every change made after it (the course's
-# premise), a manifest that is not node A's, a daemon that did not stop
-# 0 on SIGTERM. The agent, cut and publish rigs judge those. Read the
+# Exit 1 is a verdict: a restore or a browse with a wrong result, node A
+# disturbed, or a control that differs from its table. Exit 2 is the
+# rig's own error, and so is everything the restore's verdict needs as
+# its input: a publish that failed, did not end or left no snap/T, a cut
+# without T, a cut that holds T but not every change made after it (the
+# course's premise), a manifest that is not node A's, pauses that do not
+# hold, node A not well before the restore, a daemon that did not stop 0
+# on SIGTERM. The agent, cut and publish rigs judge those. Read the
 # summary's table, not the colour.
 #
 # Runs on a pull request that touches the rig's files, the agent, the
@@ -53,8 +65,14 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       daemon_ref:
-        description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig and agent. Empty: the checkout"
+        description: "build node A's skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
         default: ""
+      agent_ref:
+        description: "build skyzfs-agent, skyzfs-reguid-launch and the clone's skyzfsd from this commit (40 hex digits) and not from the checkout. Empty: the checkout"
+        default: ""
+      tool_ref:
+        description: "the commit or branch whose contrib/skyzfs-reguid is built (the GUID tool)"
+        default: 82754340c8398335d76344b11caae2512b62b825
   pull_request:
     paths:
       - tests/kernel/restore*
@@ -66,11 +84,14 @@ on:
       - tests/kernel/cut_check.py
       - tests/kernel/cut_summary.py
       - tests/kernel/cut_watch.py
+      # restore_check.py reads straces and events with its helpers.
+      - tests/kernel/reguid_check.py
       - tests/lib/**
       # What skyzfs-agent, skyzfs-nodeb and skyzfsd are built from
       # (cargo tree -e normal), and the agent's crate.
       - bins/skyzfs-agent/**
       - crates/skyzfs-agent/**
+      - bins/skyzfs-reguid-launch/**
       - bins/skyzfs-nodeb/**
       - bins/skyzfsd/**
       - crates/skyzfs-upload/**
@@ -96,6 +117,7 @@ on:
     branches: ['skyzfs-testing*']
     paths:
       - tests/kernel/restore*
+      - tests/kernel/reguid_check.py
       - .github/workflows/skyzfs-restore-rig.yml
 
 concurrency:
@@ -107,7 +129,7 @@ permissions:
 
 jobs:
   unit:
-    name: the stand-in's and the check's logic (no kernel)
+    name: the check's logic and the course's order (no kernel)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -136,23 +158,42 @@ jobs:
           echo "images=$i" >> "$GITHUB_OUTPUT"
 
   record:
-    name: restore and browse on node B, ${{ matrix.image }}
+    name: restore and browse beside node A, ${{ matrix.image }}
     needs: plan
     runs-on: ${{ matrix.image }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         image: ${{ fromJSON(needs.plan.outputs.images) }}
+    env:
+      TOOL_REF: ${{ inputs.tool_ref || '82754340c8398335d76344b11caae2512b62b825' }}
+      AGENT_REF: ${{ inputs.agent_ref || '' }}
     steps:
       - uses: actions/checkout@v6
+      - name: The agent's restore
+        run: |
+          mkdir -p restore-out
+          if [ -n "$AGENT_REF" ]; then
+            [[ $AGENT_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::agent_ref is a commit's 40 hex digits: '$AGENT_REF'"; exit 64; }
+          elif [ ! -d bins/skyzfs-reguid-launch ]; then
+            { echo "## Restore rig: the rig's own error, not a verdict"; echo
+              echo "The checkout has no skyzfs-reguid-launch, so no agent's restore (M3.5): dispatch with agent_ref."; } \
+              > restore-out/summary.md
+            exit 2
+          fi
+      - name: The tool's sources
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TOOL_REF }}
+          path: tool-src
+          sparse-checkout: contrib/skyzfs-reguid
       - name: Package mirrors
         run: bash tests/lib/apt-fallback.sh
-      - name: Install ZFS and the ublk driver
+      - name: Install ZFS, the ublk driver, strace and the tool's build packages
         run: |
           . tests/lib/net-try.sh
-          mkdir -p restore-out
-          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup python3-numpy libdevmapper-dev libudev-dev libclang-dev' > restore-out/setup-apt.log 2>&1; then
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup python3-numpy libdevmapper-dev libudev-dev libclang-dev strace build-essential libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev curl file' > restore-out/setup-apt.log 2>&1; then
             tail -n 40 restore-out/setup-apt.log
             { echo "## Restore rig: the rig's own error, not a verdict"; echo
               echo "Installing the packages failed in $NET_TRIES tries: $(net_why restore-out/setup-apt.log)"; } > restore-out/summary.md
@@ -166,6 +207,20 @@ jobs:
             exit 2
           fi
           uname -r; sudo zfs version
+          echo "tool_ref $TOOL_REF at $(git -C tool-src rev-parse HEAD)" | tee restore-out/tool-ref.txt
+      - name: Build the GUID tool
+        run: |
+          b="$RUNNER_TEMP/reguid-build"
+          if ! bash tool-src/contrib/skyzfs-reguid/build.sh "$b" > restore-out/tool-build.txt 2>&1 || [ ! -x "$b/skyzfs-reguid" ]; then
+            { echo "## Restore rig: the rig's own error, not a verdict"; echo
+              echo "The GUID tool did not build from tool_ref \`$TOOL_REF\`. The tail of each log:"; echo
+              for f in restore-out/tool-build.txt "$b/configure.log" "$b/make.log" "$b/link.log"; do
+                [ -s "$f" ] || continue
+                echo "$(basename "$f"):"; echo '```'; tail -n 30 "$f"; echo '```'
+              done; } > restore-out/summary.md
+            exit 2
+          fi
+          echo "REGUID=$b/skyzfs-reguid" >> "$GITHUB_ENV"
       # pgsty/minio, pinned as in the cut rig's upload stage.
       - name: Start MinIO
         run: |
@@ -198,14 +253,40 @@ jobs:
             { echo "## The daemon"; echo; echo "Built from $DAEMON_REF (input daemon_ref), not the checkout."; echo; } \
               >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Build the agent with its test hooks, and skyzfs-nodeb
+      - name: Build the agent with its test hooks, the launcher and the clone's skyzfsd, and skyzfs-nodeb
+        env:
+          DAEMON_REF: ${{ inputs.daemon_ref || '' }}
         run: |
-          cargo build --release --locked -p skyzfs-agent-cli --features test-hooks
           cargo build --locked -p skyzfs-nodeb
-      - name: Publish from a later cut, then restore and browse on node B
+          if [ -z "$AGENT_REF" ]; then
+            src=$PWD
+            cargo build --release --locked -p skyzfs-agent-cli --features test-hooks
+            cargo build --release --locked -p skyzfs-reguid-launch
+            # The checkout's skyzfsd, built above with its test hooks
+            # where daemon_ref is empty.
+            if [ -z "$DAEMON_REF" ]; then clone_skyzfsd=$SKYZFSD
+            else cargo build --release --locked -p skyzfsd; clone_skyzfsd=$PWD/target/release/skyzfsd
+            fi
+          else
+            git fetch --no-tags --depth=1 origin "$AGENT_REF"
+            git worktree add --detach "$RUNNER_TEMP/agent-src" "$AGENT_REF"
+            src=$RUNNER_TEMP/agent-src
+            (cd "$src" && cargo build --release --locked -p skyzfs-agent-cli --features test-hooks \
+              && cargo build --release --locked -p skyzfs-reguid-launch && cargo build --release --locked -p skyzfsd)
+            clone_skyzfsd=$src/target/release/skyzfsd
+            { echo "## The agent"; echo
+              echo "skyzfs-agent, skyzfs-reguid-launch and the clone's skyzfsd built from $AGENT_REF (input agent_ref), not the checkout."
+              echo; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "agent, launcher and the clone's skyzfsd from ${AGENT_REF:-the checkout}" >> restore-out/tool-ref.txt
+          { echo "AGENT_BIN=$src/target/release/skyzfs-agent"
+            echo "LAUNCHER=$src/target/release/skyzfs-reguid-launch"
+            echo "CLONE_SKYZFSD=$clone_skyzfsd"; } >> "$GITHUB_ENV"
+      - name: Publish from a later cut, then restore and browse beside node A
         run: |
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
-            CUT_AGENT="$PWD/target/release/skyzfs-agent" \
+            CUT_AGENT="$AGENT_BIN" \
+            CUT_LAUNCHER="$LAUNCHER" CUT_REGUID="$REGUID" CUT_CLONE_SKYZFSD="$CLONE_SKYZFSD" \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
             SKZ_S3_ENDPOINT=http://127.0.0.1:9000 \
             SKZ_S3_BUCKET="skyzfs-restore-${{ github.run_id }}-${{ github.run_attempt }}" \
@@ -225,9 +306,5 @@ jobs:
         if: always()
         with:
           name: restore-rig-${{ matrix.image }}
-          path: |
-            restore-out/
-            !restore-out/**/w-*/clone.img
-            !restore-out/**/w-*/log.img
-            !restore-out/**/w-*/dev
+          path: restore-out/
           retention-days: 90

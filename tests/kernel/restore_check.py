@@ -1,22 +1,50 @@
 #!/usr/bin/env python3
-"""The restore rig's check (M3 N2; design §5.4 and §9 (d)): "restore and
-browse of snap/t from a cut published later than t show t's content".
+"""The restore rig's check (M3 N2 and M3.5; design §5.4 and §9 (c), (d)):
+"restore and browse of snap/t from a cut published later than t show
+t's content", by the real `skyzfs-agent restore` and `browse`, on node
+A's own machine while node A's pool is imported and written.
 
 Usage: restore_check.py NAME DIR LOG BASE DEV_BYTES [LOG_DEVICE_IMAGE]
        restore_check.py digest DATASET DIR
+       restore_check.py points CDIR POOL
+       restore_check.py drive CDIR LABEL POINTS_FILE trace|plain -- COMMAND...
+       restore_check.py seen restore|browse POOL ALT OUT.json
 
 Called by tests/kernel/cut-record.sh as its CUT_CHECK after the course
 rlater (tests/kernel/restore-record.sh, which says what DIR/r holds),
 recorded through the daemon with its uploads (CUT_UPLOAD=1). LOG and
-BASE are not read. Environment: as nodeb_check.py's (SKZ_NODEB,
-SKZ_S3_ENDPOINT, SKZ_S3_BUCKET and the keys). The volume in object
-storage is `cut-NAME`. `digest` is the course's: each regular file
-beneath DIR on DIR's own file system, as `DATASET PATH SHA-256` lines
-(tab-separated).
+BASE are not read. The other forms are the course's:
 
-On node B, once node A's pool is exported, it runs the stand-in
-(restore_agent.py; the real `skyzfs-agent restore` takes its place when
-it lands):
+- `digest`: each regular file beneath DIR on DIR's own file system, as
+  `DATASET PATH SHA-256` lines (tab-separated);
+- `points`: the points the restore into POOL is paused at (one a line):
+  every look of the agent's restore (RESTORE_POINTS) and the `set:K:DS`
+  and `inherit:K:DS` of each key K that node A's pool had locally at T
+  or has now (CDIR/t-local.tsv, CDIR/now-local.tsv) or of POINT_KEYS,
+  and each dataset DS of POOL that a dataset of node A's at T or now
+  maps to. A point the agent does not reach never pauses, so the set
+  may be larger than the run's; premise_pause_points says whether every
+  one it reached paused;
+- `drive`: runs COMMAND (the agent's restore or browse) paused at each
+  point of POINTS_FILE (`--pause-at`, `--pause-file CDIR/LABEL.pause`);
+  at each `paused POINT` line it looks at the mount table (no pool
+  command) and then makes the pause file, which lets the agent go on.
+  With `trace`, under `strace -I1 -f -ff -yy -o CDIR/LABEL-strace/run`,
+  detached once the agent has ended (the serve it leaves running is not
+  traced further). Its files: CDIR/LABEL.out, .err, .rc (the exit, or
+  `timeout` after DRIVE_LIMIT_S), CDIR/LABEL-looks.jsonl (one look a
+  pause, then one at the end, `end`);
+- `seen`: what the restored or browsed pool holds, as JSON, for the
+  check: the course runs it under a limit before the run's cleanup.
+
+The environment of the check proper: CUT_AGENT (skyzfs-agent built with
+its test hooks), CUT_LAUNCHER (skyzfs-reguid-launch), CUT_REGUID (the
+GUID tool), CUT_CLONE_SKYZFSD (the skyzfsd the clone is made and served
+with), SKZ_S3_ENDPOINT, SKZ_S3_BUCKET and the keys. The volume in object
+storage is `cut-NAME`.
+
+The course runs the restore and the browse while node A's pool is
+imported and a writer writes to it, and the check reads their files:
 
 - course_PIN: what the course saw the agent or the daemon do wrong
   (DIR/r/verdicts.tsv: a publish that failed or did not end, a publish
@@ -26,9 +54,9 @@ it lands):
   or past T's createtxg; premise_later_cut: the cut's group is at or
   past the group synced after the newer snapshot and its hold, so the
   cut holds every change;
-- manifest_members: the manifest's members are node A's datasets at T,
-  by the GUIDs of their @T, with their types, GUIDs and local
-  properties.
+- manifest_members: the manifest the clone wrote (`skyzfsd clone
+  --manifest-out`) has as members node A's datasets at T, by the GUIDs
+  of their @T, with their types, GUIDs and local properties.
 
 These four are the input the restore's verdict needs, and where one
 does not hold it is the rig's error (exit 2), not a verdict: the
@@ -36,7 +64,7 @@ publish, the cut and the daemon are judged by the agent, cut and publish
 rigs. A cut published as T without T breaks design §5.2 and the line
 says so; it is still exit 2 here.
 
-- a restore, under another pool name and an altroot, and its lines
+- the restore, under another pool name and an altroot, and its lines
   d_restore_exit, d_restore_steps (the `step` lines, in order, on one
   clock), d_restore_names (the datasets are the members, by their names
   at T: none renamed, moved or made after T), d_restore_snapshots (each
@@ -48,56 +76,107 @@ says so; it is still exit 2 here.
   or refreservation that T lacks, which cannot be inherited, are taken
   as T's and named in info_local_accepted),
   d_restore_early (nothing of the pool mounted before the mount step:
-  design §5.4's "before anything is mounted", looked at after each step
-  from the import to the rollback and after each `zfs set` and `zfs
-  inherit`), d_restore_mounts (each member mounted at its place at T
-  under the altroot, and nothing else of the pool mounted), d_restore_content
+  design §5.4's "before anything is mounted", from the rig's own looks
+  at the mount table while the agent is paused at each of its looks:
+  after each step from the import to the rollback and after each `zfs
+  set` and `zfs inherit`; premise_pause_points: every look the agent
+  reached paused, the generic ones in their order, and as many set: and
+  inherit: points as `fact properties set N inherited M` says),
+  d_restore_mounts (each member mounted at its place at T under the
+  altroot, and nothing else of the pool mounted), d_restore_content
   (each member's files are its files at T; the line says how many were
   compared), d_restore_logs_removed (the log devices the rewrite removed
   are node A's), d_restore_log (one local log device, not node A's);
-- a browse, read-only, and its lines d_browse_exit, d_browse_steps,
+- the browse, read-only, and its lines d_browse_exit, d_browse_steps,
   d_browse_logs_removed, d_browse_readonly, d_browse_live (no live
   dataset mounted), d_browse_mounts (each member's @T, by GUID, mounted
   read-only at its place at T, and nothing else) and d_browse_content;
-- the controls: a restore with no rollback (ctl_rollback), no destroys
-  (ctl_destroys), no renames back (ctl_renames), no properties
+- rec_c (design §9 (c), by the lead's ruling a verdict): node A beside
+  the restore and the browse, from node A's state before the restore
+  (capture m0), after the restore's cleanup (m1) and after the
+  browse's (m2), and from the looks: rec_c_online (node A's pool and
+  every device ONLINE with no errors at m1 and m2, its status
+  returning), rec_c_events (no event of a vdev's classes of node A's
+  pool queued from m0 to m2), rec_c_mounts (node A's mounts, snapshots'
+  left out, at m1, m2 and every look are those of m0), rec_c_target
+  (nothing but node A's own dataset mounted at one of node A's mount
+  points, at m1, m2 and every look), rec_c_writer (the writer on node A
+  still writes: its log device's write operations a second over 3 s
+  above 0 and its count rising across them, at m1 and m2, and its count
+  at m2 past m0's), rec_c_tool (the GUID tool's process tree, from its
+  execve("/reguid") on in the agent's strace, opened none of node A's
+  devices: the reguid rig's pins strace_names_original and tool_opens,
+  here on the agent's own run) and rec_c, the five and the tool's
+  together. m0 not well (node A not ONLINE, the writer not writing)
+  is the rig's error. Each of the five has a control the course makes
+  in a short window of its own (ctl_c_*, C_EXPECTED, both directions).
+  info_c_opens says which programs of the agent's tree opened node A's
+  devices (strace), recorded and not judged;
+- the controls, run here after node A's pool is exported, each with a
+  clone, a work directory, an altroot and a pool of its own and each
+  cleaned up after: a restore with no rollback (ctl_rollback), no
+  destroys (ctl_destroys), no renames back (ctl_renames), no properties
   (ctl_properties), one that mounts the root right after the import
   (ctl_early), one with the ruling's guards left out (ctl_unguarded: no
   canmount=off and no `zfs set -u`, as on #200's first runs, where
   setting m's mountpoint and inheriting m/i's mounted them), and a
-  browse of the live datasets (ctl_head). Each
-  must make exactly the lines of the table EXPECTED fail, in either
-  direction: a control that one line fewer or one line more catches is
-  a FAILED line, so that each line is shown to work by a control and
-  changing what the rig catches means changing the table on purpose.
-  d_restore_early is left out of the other restore controls' judgement:
-  whether the properties step mounts is the restore's own line, and
-  ctl_early and ctl_unguarded are its controls;
+  browse of the live datasets (ctl_head): the agent's test hooks
+  --skip, --mount-early, --unguarded and --head. The restores are paused
+  as the main one is. Each must make exactly the lines of the table
+  EXPECTED fail, in either direction: a control that one line fewer or
+  one line more catches is a FAILED line, so that each line is shown to
+  work by a control and changing what the rig catches means changing
+  the table on purpose. Every line is judged for every control,
+  d_restore_early too (the review of #200, L1);
 - info_mount: how the restore's mount step mounted the members: by
   setting canmount, or with `zfs mount` where that did not mount;
+  info_mounted_early: the agent's own looks (`fact mounted_early`);
 - info_zfs_set_u: whether this zfs sets a property without mounting
   (`zfs set -u`), from its usage text, for the ruling on
   d_restore_early;
 - recorded and not judged: rec_a_restore and rec_a_browse (the steps'
-  times; the clone is a full copy, criterion (a) needs the daemon's
-  clone), rec_b (NA: no cache policy and no lazy fetch yet), rec_c (NA:
-  the stand-in rewrites the GUID in the kernel, with the original
-  exported), browse_overlay (NA until a daemon is under the clone).
+  times; the clone is skyzfsd's, served from object storage, but the
+  run is paused at each look and traced with strace, so the times are
+  not the product's), rec_b (NA: no cache policy rig here),
+  browse_overlay (NA: not judged by this rig).
 
 Exit: 0 when every line holds, 1 when a line is FAILED (a restore or a
-browse with a wrong result, or a control that differs from EXPECTED), 2
-for the rig's own error (an ERROR line).
+browse with a wrong result, node A disturbed, or a control that differs
+from EXPECTED or C_EXPECTED), 2 for the rig's own error (an ERROR line).
 """
 import hashlib
+import json
 import os
+import re
+import select
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import restore_agent  # noqa: E402
 from cut_check import RigError  # noqa: E402
+from reguid_check import (EXEC, FD_BLOCK, OPEN, SPAWN, VDEV_CLASS, events, execs, fd_devices,  # noqa: E402
+                          healthy, iostat_wops, named, not_whole, strace_files, window)
+
+FORMAT = 'skyzfs-manifest'
+RESTORE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'log', 'holds', 'members', 'aside', 'destroys',
+                 'renames', 'properties', 'rollback', 'mount')
+BROWSE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'mount')
+# The agent's looks in a restore, in their order (crates/skyzfs-agent
+# restore/run.rs): after the step of each name, skipped or not. Inside
+# the properties step, `set:K:DS` and `inherit:K:DS` after each.
+RESTORE_POINTS = ('import', 'log', 'holds', 'members', 'aside', 'destroys', 'renames', 'properties', 'rollback')
+NOT_INHERITED = ('quota', 'refquota', 'refreservation', 'reservation')
+# Keys whose set: and inherit: points are paused at besides those the
+# pool has locally: the plan's own and the course's.
+POINT_KEYS = ('canmount', 'compression', 'mountpoint') + NOT_INHERITED
+# A run of the agent, its pauses included.
+DRIVE_LIMIT_S = 1200
+MOUNTS = '/proc/self/mounts'
 
 CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
             ('ctl_destroys', 'restore', ['--skip', 'destroys']),
@@ -126,21 +205,59 @@ EXPECTED = {
     'ctl_head': ('d_browse_content', 'd_browse_live', 'd_browse_mounts'),
 }
 
-# The controls of d_restore_early, which the others leave out.
-EARLY_CONTROLS = ('ctl_early', 'ctl_unguarded')
+# rec_c's controls, made by the course on node A in a window of their
+# own (restore-record.sh, restore_c_controls), and the lines each must
+# make fail: its log device offline through the second capture (the pool
+# DEGRADED, a state change queued, and the writer's log writes gone);
+# offline and online again before it (the events alone); a dataset of
+# node A unmounted; a file system mounted over a mount point of node A's;
+# the writer stopped.
+C_SUBS = ('rec_c_online', 'rec_c_events', 'rec_c_mounts', 'rec_c_target', 'rec_c_writer')
+C_EXPECTED = {
+    'ctl_c_online': ('rec_c_events', 'rec_c_online', 'rec_c_writer'),
+    'ctl_c_events': ('rec_c_events',),
+    'ctl_c_mounts': ('rec_c_mounts',),
+    'ctl_c_target': ('rec_c_target',),
+    'ctl_c_writer': ('rec_c_writer',),
+}
+
+
+class Refused(Exception):
+    """A manifest, a name or a place that does not read."""
 
 
 def flat(text):
     return ' '.join(str(text).split())
 
 
+def bounded(cmd, secs):
+    """(status, stdout, stderr) of CMD under a limit that holds when the
+    command cannot be killed (tests/lib/lim.sh's lim): at the limit it is
+    killed and left behind, with status 124. subprocess's own timeout
+    waits for the child it killed, and a command on a pool in trouble may
+    never end (CLAUDE.md)."""
+    with tempfile.TemporaryFile() as o, tempfile.TemporaryFile() as e:
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=o, stderr=e)
+        except OSError as x:
+            return 127, '', str(x)
+        end = time.monotonic() + secs
+        while p.poll() is None and time.monotonic() < end:
+            time.sleep(0.05)
+        rc = p.poll()
+        if rc is None:
+            try:
+                p.kill()
+            except OSError:
+                pass
+            rc = 124
+        o.seek(0)
+        e.seek(0)
+        return rc, o.read().decode(errors='replace'), e.read().decode(errors='replace')
+
+
 def run(cmd, timeout=600):
-    try:
-        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        raise RigError(f'{" ".join(cmd)}: no end in {timeout} s')
-    return p.returncode, p.stdout, p.stderr
+    return bounded(cmd, timeout)
 
 
 def must(cmd, timeout=600):
@@ -181,6 +298,147 @@ def tsv(text, n):
     return [ln.split('\t') for ln in text.splitlines() if ln and len(ln.split('\t')) == n]
 
 
+# The manifest and the names, as the agent reads them (moved here from
+# the stand-in, restore_agent.py, when the real agent took its place).
+
+def local_value(key, v):
+    """A local property's value as text: a JSON string, or the hex form.
+    The CLI sets text only: a value that is not UTF-8 is refused."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict) and set(v) == {'encoding', 'value'} and v['encoding'] == 'hex':
+        try:
+            return bytes.fromhex(v['value']).decode('utf-8')
+        except (ValueError, UnicodeDecodeError):
+            raise Refused(f'the local property {key} is not UTF-8: zfs set cannot write it')
+    raise Refused(f'the local property {key} has no form a manifest gives')
+
+
+def parse_manifest(data, snapshot):
+    """Bytes -> the manifest as a dict: pool, pool_guid, createtxg, members
+    [(name, type, guid, snapshot_guid, {prop: text})], root first."""
+    try:
+        m = json.loads(data)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise Refused(f'the manifest is not JSON: {e}')
+    if not isinstance(m, dict) or m.get('format') != FORMAT:
+        raise Refused('not a manifest of SkyZFS')
+    if m.get('version') != 1:
+        raise Refused(f'manifest version {m.get("version")}: the check reads 1')
+    if m.get('snapshot') != snapshot:
+        raise Refused(f'the manifest is of {m.get("snapshot")!r}, not {snapshot!r}')
+    try:
+        pool = m['pool']
+        pool_guid, createtxg = int(m['pool_guid']), int(m['createtxg'])
+        if not isinstance(pool, str) or not isinstance(m['members'], list):
+            raise TypeError('pool is not text, or members not a list')
+    except (KeyError, TypeError, ValueError) as e:
+        raise Refused(f'the manifest does not read: {e!r}')
+    members = []
+    for x in m['members']:
+        try:
+            local = {k: local_value(k, v) for k, v in x['local'].items()}
+            if not isinstance(x['name'], str) or not isinstance(x['type'], str):
+                raise TypeError('name or type is not text')
+            members.append((x['name'], x['type'], int(x['guid']), int(x['snapshot_guid']), local))
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise Refused(f'a member of the manifest does not read: {e!r}')
+    if not members or members[0][0] != pool:
+        raise Refused('the manifest\'s first member is not its pool\'s root')
+    return {'pool': pool, 'pool_guid': pool_guid, 'createtxg': createtxg, 'members': members}
+
+
+def pool_mapped(name, old, new):
+    """A name of pool `old` as a name in pool `new`."""
+    if name == old:
+        return new
+    if not name.startswith(old + '/'):
+        raise Refused(f'{name} is not of the pool {old}')
+    return new + name[len(old):]
+
+
+def under(alt, place):
+    """PLACE (an absolute mountpoint as stored) under the altroot ALT;
+    one that is not absolute, or leaves it (a `..` in a manifest's
+    value), is refused."""
+    if not place.startswith('/'):
+        raise Refused(f'the place {place!r} is not an absolute mountpoint')
+    root = os.path.normpath(alt)
+    p = os.path.normpath(os.path.join(root, place.lstrip('/')))
+    if p != root and not p.startswith(root.rstrip('/') + '/'):
+        raise Refused(f'the place {place!r} is not under the altroot {alt}')
+    return p
+
+
+def strip_altroot(value, altroot):
+    """A mountpoint as zfs get gives it under an altroot, as stored."""
+    alt = altroot.rstrip('/')
+    if alt and value.startswith(alt + '/'):
+        return value[len(alt):]
+    if alt and value == alt:
+        return '/'
+    return value
+
+
+def parse_snaprow(out):
+    """skyzfs-nodeb snap-row's output -> {'ref': [...], 'snaprow': [...], 'manifest': [...]}."""
+    seen = {}
+    for ln in out.splitlines():
+        f = ln.split('\t')
+        if f and f[0] in ('ref', 'snaprow', 'manifest'):
+            seen[f[0]] = f[1:]
+    return seen
+
+
+def log_devices(status):
+    """`zpool status -g`'s top-level vdevs under `logs`, as `zpool
+    remove` takes them: a leaf's GUID, or a mirror's GUID or `mirror-N`
+    (not its children: removing it removes them)."""
+    out, inside, depth, top = [], False, 0, None
+    for ln in status.expandtabs(8).splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        indent = len(ln) - len(ln.lstrip())
+        word = s.split()[0]
+        if word == 'logs':
+            inside, depth, top = True, indent, None
+            continue
+        if inside:
+            if indent <= depth:
+                inside = False
+                continue
+            if top is None:
+                top = indent
+            if indent == top:
+                out.append(word)
+    return out
+
+
+def mount_rows(text):
+    """The mount table's lines -> [(source, mount point, type, [options])]."""
+    out = []
+    for ln in (text or '').splitlines():
+        p = ln.split()
+        if len(p) >= 4:
+            out.append((p[0].replace('\\040', ' '), p[1].replace('\\040', ' '), p[2], p[3].split(',')))
+    return out
+
+
+def of_pool(source, pool):
+    return source == pool or source.startswith(pool + '/') or source.startswith(pool + '@')
+
+
+def zfs_mounts(pool, text=None):
+    """[(source, mount point, [options])] of a pool's datasets and
+    snapshots in the mount table, deepest mount point first."""
+    if text is None:
+        with open(MOUNTS) as fh:
+            text = fh.read()
+    out = [(s, mp, o) for s, mp, kind, o in mount_rows(text) if kind == 'zfs' and of_pool(s, pool)]
+    return sorted(out, key=lambda x: (-x[1].rstrip('/').count('/'), x[1]))
+
+
 def read_t(text_of):
     """Node A's facts at T, from the course's files."""
     t = text_of('name.txt').strip()
@@ -211,13 +469,13 @@ def read_t(text_of):
         f['t_txg'] = int(text_of('t-txg.txt').strip())
     except ValueError:
         raise RigError('t-txg.txt holds no group')
-    f['logs'] = restore_agent.log_devices(text_of('t-status.txt'))
+    f['logs'] = log_devices(text_of('t-status.txt'))
     return f
 
 
 def snaprow_group(text):
     """The group of snap-row's row (field 3 of its 7), or None."""
-    row = restore_agent.parse_snaprow(text).get('snaprow', [])
+    row = parse_snaprow(text).get('snaprow', [])
     if len(row) == 7 and row[2].isdigit():
         return int(row[2])
     return None
@@ -225,9 +483,9 @@ def snaprow_group(text):
 
 def judge_cut(g, f):
     """[(line, verdict, detail)] for the cut snap/T names, and whether
-    the restore is to be run. Either line not holding is the rig's error:
-    the input the restore's verdict needs is not there (a cut without T
-    breaks design §5.2, which the cut and agent rigs judge)."""
+    the restore is to be judged. Either line not holding is the rig's
+    error: the input the restore's verdict needs is not there (a cut
+    without T breaks design §5.2, which the cut and agent rigs judge)."""
     t = f['t']
     if g is None:
         return [('cut_holds_t', 'ERROR', f'node B finds no row of snap/{t} that reads')], False
@@ -245,12 +503,14 @@ def judge_cut(g, f):
     return out, True
 
 
-def judge_control(key, r, err, judged):
-    """(verdict, detail) of a control against EXPECTED."""
+def judge_control(key, r, err, judged, premise=None):
+    """(verdict, detail) of a control against EXPECTED: every line is
+    judged (the review of #200, L1). PREMISE: what is wrong with the
+    run's pauses (pause_premise), the rig's error."""
     if r != 0:
         return 'ERROR', f'the control did not run: exit {r}: {flat(err)[-300:]}'
-    if key not in EARLY_CONTROLS:
-        judged = {k: v for k, v in judged.items() if k != 'd_restore_early'}
+    if premise:
+        return 'ERROR', f'the control\'s pauses do not hold: {"; ".join(premise)}'
     caught = tuple(sorted(k for k, b in judged.items() if b))
     want = tuple(sorted(EXPECTED[key]))
     if caught == want:
@@ -272,7 +532,7 @@ def logs_removed(out, f):
 
 
 def mounted_early(out):
-    """The stand-in's `fact mounted_early N SRC=WHERE...` -> [SRC=WHERE]."""
+    """The agent's `fact mounted_early N SRC=WHERE...` -> [SRC=WHERE]."""
     for ln in out.splitlines():
         p = ln.split()
         if p[:2] == ['fact', 'mounted_early']:
@@ -354,11 +614,8 @@ def place_at_t(f, name, pool):
     return v
 
 
-under = restore_agent.under
-
-
 def mapped(name, f, pool):
-    return restore_agent.mapped(name, f['pool'], pool)
+    return pool_mapped(name, f['pool'], pool)
 
 
 def local_as_restored(have, at_t):
@@ -370,7 +627,7 @@ def local_as_restored(have, at_t):
     if out.get('canmount') == 'on' and 'canmount' not in at_t:
         del out['canmount']
         took.append('canmount=on')
-    for k in restore_agent.NOT_INHERITED:
+    for k in NOT_INHERITED:
         if k in out and k not in at_t and out[k] in ('0', 'none'):
             took.append(f'{k}={out.pop(k)}')
     return out, took
@@ -388,7 +645,7 @@ def accepted_local(f, seen, pool):
 
 
 def mount_fact(out):
-    """The stand-in's `fact mounted N by_canmount A explicit B`."""
+    """The agent's `fact mounted N by_canmount A explicit B`."""
     for ln in out.splitlines():
         p = ln.split()
         if p[:2] == ['fact', 'mounted'] and len(p) == 7:
@@ -514,88 +771,662 @@ def times(got):
     return f'{total:.2f} s: ' + ', '.join(f'{n} {(b - a) / 1e9:.2f}' for n, a, b in got)
 
 
-class Node:
-    """The stand-in's runs on node B, and what each left."""
 
-    def __init__(self, rdir, name):
-        self.tool = os.environ.get('SKZ_NODEB', '')
-        self.endpoint = os.environ.get('SKZ_S3_ENDPOINT', '')
-        self.bucket = os.environ.get('SKZ_S3_BUCKET', '')
-        if not (self.tool and self.endpoint and self.bucket):
-            raise RigError('SKZ_NODEB, SKZ_S3_ENDPOINT and SKZ_S3_BUCKET must be set')
-        self.rdir = rdir
-        self.volume = f'cut-{name}'
+# The pauses and the looks.
 
-    def agent(self, cmd, label, pool, t, extra):
-        alt = os.path.join(self.rdir, f'alt-{label}')
-        work = os.path.join(self.rdir, f'w-{label}')
-        os.makedirs(alt, exist_ok=True)
-        os.makedirs(work, exist_ok=True)
-        args = [sys.executable, '-I', os.path.join(HERE, 'restore_agent.py'), cmd, '--nodeb', self.tool,
-                '--endpoint', self.endpoint, '--bucket', self.bucket, '--volume', self.volume,
-                '--snapshot', t, '--pool', pool, '--altroot', alt, '--work', work] + extra
-        rc, out, err = run(args, 1800)
-        for ext, text in (('out', out), ('err', err), ('rc', f'{rc}\n')):
-            with open(os.path.join(self.rdir, f'{label}.{ext}'), 'w') as fh:
-                fh.write(text)
-        return rc, out, err, alt, work
+def pause_points(old, new, names, keys):
+    """The points a restore into the pool NEW is paused at: every generic
+    look, and set: and inherit: of each of KEYS on each name of NAMES
+    (node A's, of the pool OLD) mapped into NEW."""
+    out = list(RESTORE_POINTS)
+    mapped = sorted({pool_mapped(n, old, new) for n in names if n == old or n.startswith(old + '/')})
+    for k in sorted(set(keys)):
+        for ds in mapped:
+            out += [f'set:{k}:{ds}', f'inherit:{k}:{ds}']
+    return out
 
-    def clean(self, pool, work):
-        rc, out, err = run([sys.executable, '-I', os.path.join(HERE, 'restore_agent.py'), 'clean',
-                            '--pool', pool, '--work', work], 900)
+
+def points_of(cdir, new):
+    """pause_points from the course's files: the datasets and the local
+    keys at T (t-datasets.tsv, t-local.tsv) and now (now-datasets.txt,
+    now-local.tsv)."""
+    def text(fn):
+        with open(os.path.join(cdir, fn), errors='replace') as fh:
+            return fh.read()
+    t_names = [ln.split('\t')[0] for ln in text('t-datasets.tsv').splitlines() if ln]
+    if not t_names:
+        raise RigError('t-datasets.tsv lists no dataset')
+    old = min(t_names, key=len)
+    now_names = [ln.strip() for ln in text('now-datasets.txt').splitlines() if ln.strip()]
+    keys = set(POINT_KEYS)
+    for fn in ('t-local.tsv', 'now-local.tsv'):
+        keys |= {k for _n, k, _v in tsv(text(fn), 3)}
+    return pause_points(old, new, t_names + now_names, keys)
+
+
+def table_look():
+    """A look while the agent is paused: the whole mount table, read and
+    not asked of any pool."""
+    with open(MOUNTS, errors='replace') as fh:
+        return {'t': time.monotonic_ns(), 'mounts': mount_rows(fh.read())}
+
+
+def drive(cdir, label, points, cmd, trace=False, limit=DRIVE_LIMIT_S, look=table_look):
+    """Run CMD (the agent's restore or browse) paused at each of POINTS,
+    looking at each pause; see the module's docs. -> its exit status, or
+    'timeout'."""
+    path = {x: os.path.join(cdir, f'{label}.{x}') for x in ('out', 'err', 'rc', 'pause', 'status')}
+    for x in ('pause', 'status'):
+        if os.path.exists(path[x]):
+            os.unlink(path[x])
+    if points:
+        cmd = cmd + ['--pause-at', ','.join(points), '--pause-file', path['pause']]
+    # The wrapper's file says when the agent has ended: with strace the
+    # pipe stays open while strace traces the serve the agent leaves.
+    argv = ['sh', '-c', '"$@"; echo $? > "$0"', path['status']] + cmd
+    if trace:
+        sdir = os.path.join(cdir, f'{label}-strace')
+        os.makedirs(sdir, exist_ok=True)
+        argv = ['strace', '-I1', '-f', '-ff', '-yy', '-o', os.path.join(sdir, 'run')] + argv
+    end = time.monotonic() + limit
+    rc, n, buf, eof = None, 0, b'', False
+    with open(path['out'], 'wb') as out, open(path['err'], 'wb') as err, \
+            open(os.path.join(cdir, f'{label}-looks.jsonl'), 'w') as looks:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                             start_new_session=True)
+        fd = p.stdout.fileno()
+        while not eof:
+            if time.monotonic() > end:
+                rc = 'timeout'
+                break
+            if select.select([fd], [], [], 0.2)[0]:
+                chunk = os.read(fd, 65536)
+                eof = not chunk
+                out.write(chunk)
+                out.flush()
+                *lines, buf = (buf + chunk).split(b'\n')
+                for ln in lines:
+                    w = ln.decode(errors='replace').split(' ', 1)
+                    if w[0] == 'paused' and len(w) == 2:
+                        n += 1
+                        looks.write(json.dumps(dict(look(), i=n, point=w[1])) + '\n')
+                        looks.flush()
+                        with open(path['pause'], 'w'):
+                            pass
+            elif _status(path['status']) is not None:
+                break
+        if rc == 'timeout':
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            _ended(p, 10)
+        else:
+            st = _status(path['status'])
+            if trace:
+                p.send_signal(signal.SIGTERM)  # -I1: strace detaches and ends
+            if not _ended(p, 30):
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            rc = st if st is not None else p.poll()
+        p.stdout.close()
+        looks.write(json.dumps(dict(look(), i=n + 1, point='end')) + '\n')
+    with open(path['rc'], 'w') as fh:
+        fh.write(f'{rc}\n')
+    return rc
+
+
+def _status(path):
+    try:
+        with open(path) as fh:
+            s = fh.read().strip()
+    except OSError:
+        return None
+    return int(s) if s.isdigit() else None
+
+
+def _ended(p, secs):
+    end = time.monotonic() + secs
+    while p.poll() is None and time.monotonic() < end:
+        time.sleep(0.05)
+    return p.poll() is not None
+
+
+def read_looks(text):
+    return [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+
+
+def early_from_looks(looks, pool):
+    """[what of POOL was mounted at a look before the mount step]."""
+    return [f'{s} at {mp} (at {lk["point"]})' for lk in looks if lk['point'] != 'end'
+            for s, mp, _k, _o in lk['mounts'] if of_pool(s, pool)]
+
+
+def pause_premise(out, looks):
+    """[what is wrong with a restore's pauses]: every generic look paused
+    once and in order, the set: and inherit: pauses as many as the
+    properties step's fact says (none where it was skipped), each pause
+    resumed, and a look of the rig's at each."""
+    paused = [ln[len('paused '):] for ln in out.splitlines() if ln.startswith('paused ')]
+    resumed = [ln[len('resumed '):] for ln in out.splitlines() if ln.startswith('resumed ')]
+    bad = []
+    generic = [p for p in paused if p in RESTORE_POINTS]
+    if generic != list(RESTORE_POINTS):
+        bad.append(f'paused at {" ".join(generic) or "no look"}, want {" ".join(RESTORE_POINTS)}')
+    other = [p for p in paused if p not in RESTORE_POINTS and not p.startswith(('set:', 'inherit:'))]
+    if other:
+        bad.append(f'paused at points not asked: {" ".join(other[:5])}')
+    nset = sum(p.startswith('set:') for p in paused)
+    ninh = sum(p.startswith('inherit:') for p in paused)
+    want = (0, 0)
+    for ln in out.splitlines():
+        p = ln.split()
+        if p[:2] == ['fact', 'properties'] and len(p) == 6 and p[3].isdigit() and p[5].isdigit():
+            want = (int(p[3]), int(p[5]))
+    if (nset, ninh) != want:
+        bad.append(f'{nset} set: and {ninh} inherit: points paused, the properties step says {want[0]} set and '
+                   f'{want[1]} inherited: a point it reached was not asked')
+    if resumed != paused:
+        bad.append(f'{len(paused)} paused, {len(resumed)} resumed')
+    seen = [lk['point'] for lk in looks if lk['point'] != 'end']
+    if seen != paused:
+        bad.append(f'{len(seen)} looks of the rig for {len(paused)} pauses')
+    return bad
+
+
+# What a run left, for the check.
+
+def seen_restore(pool, alt):
+    if run(['zpool', 'list', '-H', pool], 60)[0]:
+        return {'alt': alt, 'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'mounts': [],
+                'digest': {}, 'logs': []}
+    s = {'alt': alt}
+    s['datasets'] = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'filesystem,volume', '-r', pool]).split()
+    s['snapshots'] = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'snapshot', '-r', pool]).split()
+    s['holds'] = []
+    if s['snapshots']:
+        for ln in must(['zfs', 'holds', '-H'] + s['snapshots']).splitlines():
+            p = ln.split('\t')
+            if len(p) >= 2:
+                s['holds'].append((p[0], p[1]))
+    s['local'] = {}
+    out = must(['zfs', 'get', '-r', '-H', '-p', '-s', 'local', '-t', 'filesystem,volume',
+                '-o', 'name,property,value', 'all', pool])
+    for n, k, v in tsv(out, 3):
+        s['local'].setdefault(n, {})[k] = strip_altroot(v, alt) if k == 'mountpoint' else v
+    # Every mount of the pool, snapshots too: one that is not a member is
+    # a line's to see.
+    s['mounts'] = zfs_mounts(pool)
+    s['digest'] = {src: digest_dir(mp) for src, mp, _o in s['mounts'] if '@' not in src}
+    s['logs'] = log_devices(must(['zpool', 'status', '-g', pool]))
+    return s
+
+
+def seen_browse(pool, alt):
+    if run(['zpool', 'list', '-H', pool], 60)[0]:
+        return {'alt': alt, 'readonly': 'not imported', 'mounts': [], 'guids': {}, 'digest': {}}
+    s = {'alt': alt, 'readonly': must(['zpool', 'get', '-H', '-o', 'value', 'readonly', pool]).strip()}
+    s['mounts'] = zfs_mounts(pool)
+    s['guids'] = {}
+    for src, _mp, _o in s['mounts']:
+        s['guids'][src] = int(must(['zfs', 'get', '-H', '-p', '-o', 'value', 'guid', src]).strip())
+    s['digest'] = {mp: digest_dir(mp) for _s, mp, _o in s['mounts']}
+    return s
+
+
+KEPT = ('manifest', 'serve.out', 'serve.err')
+
+
+def clean(pool, work, keep, label):
+    """A run's cleanup, also of a run that failed, as the agent's advice
+    has it: the pool's mounts (a browse mounts by hand), its export, the
+    serve it left running (WORK/serve.pid), WORK; KEPT is copied to
+    KEEP/LABEL-NAME first. -> [what failed]."""
+    bad = []
+    for x in KEPT:
+        if os.path.isfile(os.path.join(work, x)):
+            shutil.copyfile(os.path.join(work, x), os.path.join(keep, f'{label}-{x}'))
+    with open(MOUNTS, errors='replace') as fh:
+        rows = [r for r in mount_rows(fh.read()) if of_pool(r[0], pool)]
+    for _s, mp, _k, _o in sorted(rows, key=lambda r: -r[1].rstrip('/').count('/')):
+        rc, _o, err = bounded(['umount', mp], 60)
         if rc:
-            raise RigError(f'cleaning {pool} failed: {flat(err or out)[-300:]}')
-
-    def seen_restore(self, pool, alt):
-        if run(['zpool', 'list', '-H', pool], 60)[0]:
-            return {'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'mounts': [], 'digest': {},
-                    'logs': []}
-        s = {}
-        s['datasets'] = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'filesystem,volume', '-r', pool]).split()
-        s['snapshots'] = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'snapshot', '-r', pool]).split()
-        s['holds'] = []
-        if s['snapshots']:
-            for ln in must(['zfs', 'holds', '-H'] + s['snapshots']).splitlines():
-                p = ln.split('\t')
-                if len(p) >= 2:
-                    s['holds'].append((p[0], p[1]))
-        s['local'] = {}
-        out = must(['zfs', 'get', '-r', '-H', '-p', '-s', 'local', '-t', 'filesystem,volume',
-                    '-o', 'name,property,value', 'all', pool])
-        for n, k, v in tsv(out, 3):
-            s['local'].setdefault(n, {})[k] = restore_agent.strip_altroot(v, alt) if k == 'mountpoint' else v
-        # Every mount of the pool, snapshots too: one that is not a
-        # member is a line's to see.
-        s['mounts'] = restore_agent.zfs_mounts(pool)
-        s['digest'] = {src: digest_dir(mp) for src, mp, _o in s['mounts'] if '@' not in src}
-        s['logs'] = restore_agent.log_devices(must(['zpool', 'status', '-g', pool]))
-        return s
-
-    def seen_browse(self, pool):
-        if run(['zpool', 'list', '-H', pool], 60)[0]:
-            return {'readonly': 'not imported', 'mounts': [], 'guids': {}, 'digest': {}}
-        s = {'readonly': must(['zpool', 'get', '-H', '-o', 'value', 'readonly', pool]).strip()}
-        s['mounts'] = restore_agent.zfs_mounts(pool)
-        s['guids'] = {}
-        for src, _mp, _o in s['mounts']:
-            s['guids'][src] = int(must(['zfs', 'get', '-H', '-p', '-o', 'value', 'guid', src]).strip())
-        s['digest'] = {mp: digest_dir(mp) for _s, mp, _o in s['mounts']}
-        return s
+            bad.append(f'umount {mp}: exit {rc}: {flat(err)[-120:]}')
+    if bounded(['zpool', 'list', '-H', pool], 30)[0] == 0:
+        rc, _o, err = bounded(['zpool', 'export', pool], 120)
+        if rc:
+            rc, _o, err = bounded(['zpool', 'export', '-f', pool], 120)
+        if rc:
+            bad.append(f'zpool export {pool}: exit {rc}: {flat(err)[-200:]}')
+    try:
+        with open(os.path.join(work, 'serve.pid')) as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            end = time.monotonic() + 30
+            while time.monotonic() < end and os.path.exists(f'/proc/{pid}'):
+                time.sleep(0.25)
+            if os.path.exists(f'/proc/{pid}'):
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    shutil.rmtree(work, ignore_errors=True)
+    return bad
 
 
-def main():
-    if len(sys.argv) == 4 and sys.argv[1] == 'digest':
-        ds, top = sys.argv[2], sys.argv[3]
+def run_files(cdir, label):
+    """What the course kept of its run LABEL: rc (int, or the text where
+    it is not one), out, err, looks, seen (None where the look failed),
+    manifest (bytes, or None)."""
+    def text(fn):
+        with open(os.path.join(cdir, fn), errors='replace') as fh:
+            return fh.read()
+    if not os.path.exists(os.path.join(cdir, f'{label}.rc')):
+        raise RigError(f'no {label}.rc: the course did not run the {label}')
+    r = {'rc': text(f'{label}.rc').strip(), 'out': text(f'{label}.out'), 'err': text(f'{label}.err')}
+    if r['rc'].isdigit():
+        r['rc'] = int(r['rc'])
+    p = os.path.join(cdir, f'{label}-looks.jsonl')
+    r['looks'] = read_looks(text(f'{label}-looks.jsonl')) if os.path.exists(p) else []
+    p = os.path.join(cdir, f'seen-{label}.json')
+    r['seen'] = json.loads(text(f'seen-{label}.json')) if os.path.exists(p) else None
+    p = os.path.join(cdir, f'{label}-manifest')
+    r['manifest'] = None
+    if os.path.exists(p):
+        with open(p, 'rb') as fh:
+            r['manifest'] = fh.read()
+    return r
+
+
+def restore_lines(f, r, pool):
+    """The lines of the course's restore into POOL (run_files)."""
+    t, out, lines = f['t'], r['out'], []
+
+    def holds(key, bad, good, verdict='FAILED'):
+        lines.append((key, verdict, '; '.join(bad)) if bad else (key, 'ok', good))
+    if r['manifest'] is None:
+        holds('manifest_members', [f'no manifest: the restore did not resolve snap/{t}'], '', 'ERROR')
+    else:
+        try:
+            manifest = parse_manifest(r['manifest'], t)
+            holds('manifest_members', manifest_members(f, manifest),
+                  f'{len(manifest["members"])} members, each @{t} node A\'s by GUID, local properties as at T',
+                  'ERROR')
+        except Refused as e:
+            holds('manifest_members', [f'the manifest does not read: {e}'], '', 'ERROR')
+    holds('d_restore_exit', [] if r['rc'] == 0 else [f'exit {r["rc"]}: {flat(r["err"])[-300:]}'], 'exit 0')
+    got, bad = steps(out, RESTORE_STEPS)
+    holds('d_restore_steps', bad, f'{len(got)} steps in order')
+    holds('d_restore_logs_removed', logs_removed(out, f), f'node A\'s {len(f["logs"])} log device(s)')
+    if r['rc'] == 0:
+        n = sum(ln.startswith('paused ') for ln in out.splitlines())
+        holds('premise_pause_points', pause_premise(out, r['looks']),
+              f'{n} pauses, a look of the rig\'s at each, every point reached paused', 'ERROR')
+    else:
+        lines.append(('premise_pause_points', 'INFO', 'not judged: the restore did not end 0'))
+    if r['seen'] is None:
+        raise RigError('no seen-restore.json: the look at the restored pool failed (seen-restore.err)')
+    seen = dict(r['seen'], early=early_from_looks(r['looks'], pool))
+    judged, note = judge_restore(f, seen, pool, seen['alt'])
+    for k, b in judged.items():
+        holds(k, b, f'as at {t}' + (f': {note}' if k == 'd_restore_content' else ''))
+    lines.append(('rec_a_restore', 'INFO', f'not judged (skyzfsd\'s clone, but paused at each look and traced): '
+                  f'{times(got)}'))
+    lines.append(('info_local_accepted', 'INFO', '; '.join(accepted_local(f, seen, pool)) or 'none'))
+    lines.append(('info_mount', 'INFO', mount_fact(out)))
+    lines.append(('info_mounted_early', 'INFO', 'the agent\'s own looks: ' + (' '.join(mounted_early(out)) or 'none')))
+    return lines
+
+
+def browse_lines(f, r, pool):
+    """The lines of the course's browse of POOL (run_files)."""
+    t, out, lines = f['t'], r['out'], []
+
+    def holds(key, bad, good):
+        lines.append((key, 'FAILED', '; '.join(bad)) if bad else (key, 'ok', good))
+    holds('d_browse_exit', [] if r['rc'] == 0 else [f'exit {r["rc"]}: {flat(r["err"])[-300:]}'], 'exit 0')
+    got, bad = steps(out, BROWSE_STEPS)
+    holds('d_browse_steps', bad, f'{len(got)} steps in order')
+    holds('d_browse_logs_removed', logs_removed(out, f), f'node A\'s {len(f["logs"])} log device(s)')
+    if r['seen'] is None:
+        raise RigError('no seen-browse.json: the look at the browsed pool failed (seen-browse.err)')
+    for k, b in judge_browse(f, r['seen'], pool, r['seen']['alt']).items():
+        holds(k, b, f'as at {t}')
+    lines.append(('rec_a_browse', 'INFO', f'not judged (skyzfsd\'s clone, traced): {times(got)}'))
+    return lines
+
+
+# rec_c: node A beside the restore and the browse.
+
+def read_node_a(text):
+    """nodea.tsv (ROLE PATH MAJ,MIN) -> {'pool', 'guid', 'paths', 'devs', 'log'}."""
+    a = {'paths': [], 'devs': []}
+    for role, path, dev in tsv(text, 3):
+        if role in ('pool', 'guid'):
+            a[role] = path
+        else:
+            a['paths'].append(path)
+            if dev != '-':
+                a['devs'].append(dev)
+            if role == 'log':
+                a['log'] = path
+    if not all(k in a for k in ('pool', 'guid', 'log')) or not a['guid'].isdigit():
+        raise RigError('nodea.tsv lacks the pool, its GUID or its log device')
+    a['guid'] = int(a['guid'])
+    return a
+
+
+def capture(cdir, label):
+    """The course's capture LABEL of node A (restore-record.sh's cstate)."""
+    def text(fn):
+        p = os.path.join(cdir, fn)
+        if not os.path.exists(p):
+            raise RigError(f'no {fn}: the course did not take the capture {label}')
+        with open(p, errors='replace') as fh:
+            return fh.read()
+    c = {'label': label, 'status': text(f'c-status-{label}.txt'), 'status_rc': text(f'c-status-{label}.txt.rc').strip(),
+         'mounts': mount_rows(text(f'c-mounts-{label}.txt')), 'iostat': text(f'c-iostat-{label}.txt'),
+         'events': text(f'c-events-{label}.txt'), 'events_rc': text(f'c-events-{label}.txt.rc').strip()}
+    w = text(f'c-writer-{label}.txt').split()
+    c['writer'] = [int(x) for x in w] if len(w) == 2 and all(x.isdigit() for x in w) else None
+    return c
+
+
+def node_a_mounts(rows, pool):
+    """{(source, mount point)} of node A's datasets in a mount table, its
+    snapshots' left out (an automount comes and goes on its own)."""
+    return {(s, mp) for s, mp, _k, _o in rows if of_pool(s, pool) and '@' not in s}
+
+
+def c_online(c):
+    if c['status_rc'] != '0':
+        return [f'{c["label"]}: zpool status ended {c["status_rc"]} (124: it did not return)']
+    why = healthy(c['status'])
+    return [f'{c["label"]}: {why}'] if why else []
+
+
+def c_events(before, after, known, a):
+    """(the vdev events of node A queued between the captures, [why the
+    window is not known whole])."""
+    why = []
+    for c in (before, after):
+        if c['events_rc'] != '0':
+            why.append(f'{c["label"]}: zpool events ended {c["events_rc"]}')
+        w = not_whole(c['events'])
+        if w:
+            why.append(f'{c["label"]}: {w}')
+    new, w = window(before['events'], after['events'], known)
+    why += [f'{before["label"]} to {after["label"]}: {x}' for x in w]
+    bad = [f'{before["label"]} to {after["label"]}: {e["class"]} eid {e.get("eid")}' for e in new
+           if VDEV_CLASS.match(e['class']) and (e.get('pool_guid') == a['guid'] or e.get('pool') == a['pool'])]
+    return bad, why
+
+
+def c_mounts(base, rows, a, where):
+    got = node_a_mounts(rows, a['pool'])
+    return ([f'{where}: {s} no longer at {mp}' for s, mp in sorted(base - got)]
+            + [f'{where}: {s} at {mp}, not at m0' for s, mp in sorted(got - base)])
+
+
+def c_target(targets, rows, a, where):
+    return [f'{where}: {s} ({k}) at node A\'s {mp}' for s, mp, k, _o in rows
+            if mp in targets and not (of_pool(s, a['pool']) and '@' not in s)]
+
+
+def c_writer(c, a):
+    w = iostat_wops(c['iostat'], a['log'])
+    bad = []
+    if w is None or w <= 0:
+        bad.append(f'{c["label"]}: {w if w is not None else "no"} write operations a second on {a["log"]}')
+    if c['writer'] is None or c['writer'][1] <= c['writer'][0]:
+        bad.append(f'{c["label"]}: the writer\'s count {c["writer"]} not rising over the 3 s')
+    return bad
+
+
+def eids(c):
+    return [e.get('eid') for e in events(c['events'])]
+
+
+def judge_c(before, after, a):
+    """({sub: [what is wrong]}, [why not known]) of a control's window:
+    node A from capture BEFORE to capture AFTER."""
+    base = node_a_mounts(before['mounts'], a['pool'])
+    targets = {mp for _s, mp in base}
+    ev, why = c_events(before, after, (), a)
+    return {'rec_c_online': c_online(after), 'rec_c_events': ev,
+            'rec_c_mounts': c_mounts(base, after['mounts'], a, after['label']),
+            'rec_c_target': c_target(targets, after['mounts'], a, after['label']),
+            'rec_c_writer': c_writer(after, a)}, why
+
+
+def judge_c_control(key, judged, why):
+    if why:
+        return 'ERROR', f'the window is not known whole: {"; ".join(why)[:300]}'
+    caught = tuple(sorted(k for k, b in judged.items() if b))
+    want = tuple(sorted(C_EXPECTED[key]))
+    if caught == want:
+        return 'CAUGHT', f'by {" ".join(caught)}'
+    if not caught:
+        return 'FAILED', 'not caught: no line differs'
+    return 'FAILED', f'caught by {" ".join(caught)}, C_EXPECTED {" ".join(want)}: ' + \
+        '; '.join(b[0] for k, b in sorted(judged.items()) if b)[:300]
+
+
+def rec_c_lines(caps, looks, a):
+    """The main window's lines: caps the captures m0, m1, m2; looks
+    [(run, [look])], the restore's and the browse's."""
+    m0, m1, m2 = caps
+    lines = []
+    pre = c_online(m0) + c_writer(m0, a)
+    if pre:
+        lines.append(('premise_c_node_a', 'ERROR', 'node A not well before the restore: ' + '; '.join(pre)))
+    else:
+        lines.append(('premise_c_node_a', 'ok', 'node A ONLINE and written before the restore'))
+    sub = {}
+    sub['rec_c_online'] = (c_online(m1) + c_online(m2), [])
+    b1, w1 = c_events(m0, m1, (), a)
+    b2, w2 = c_events(m1, m2, eids(m0), a)
+    sub['rec_c_events'] = (b1 + b2, w1 + w2)
+    base = node_a_mounts(m0['mounts'], a['pool'])
+    targets = {mp for _s, mp in base}
+    mb = c_mounts(base, m1['mounts'], a, 'm1') + c_mounts(base, m2['mounts'], a, 'm2')
+    tb = c_target(targets, m1['mounts'], a, 'm1') + c_target(targets, m2['mounts'], a, 'm2')
+    n = 0
+    for run_, lks in looks:
+        for lk in lks:
+            n += 1
+            where = f'{run_} at {lk["point"]}'
+            mb += c_mounts(base, lk['mounts'], a, where)
+            tb += c_target(targets, lk['mounts'], a, where)
+    sub['rec_c_mounts'] = (mb, [])
+    sub['rec_c_target'] = (tb, [])
+    wb = c_writer(m1, a) + c_writer(m2, a)
+    if m0['writer'] and m2['writer'] and m2['writer'][1] <= m0['writer'][1]:
+        wb.append(f'the writer\'s count {m2["writer"][1]} at m2, {m0["writer"][1]} at m0')
+    sub['rec_c_writer'] = (wb, [])
+    good = {'rec_c_online': 'node A ONLINE, no errors, at m1 and m2',
+            'rec_c_events': 'no vdev event of node A from m0 to m2',
+            'rec_c_mounts': f'node A\'s {len(base)} mounts as at m0, at m1, m2 and {n} looks',
+            'rec_c_target': f'nothing else at node A\'s {len(targets)} mount points, at m1, m2 and {n} looks',
+            'rec_c_writer': 'the log written and the count rising at m1 and m2'}
+    for k in C_SUBS:
+        bad, why = sub[k]
+        if pre:
+            lines.append((k, 'ERROR', 'not judged: node A was not well before the restore (premise_c_node_a)'))
+        elif bad:
+            lines.append((k, 'FAILED', '; '.join(bad)[:600]))
+        elif why:
+            lines.append((k, 'ERROR', 'the window is not known whole: ' + '; '.join(why)[:300]))
+        else:
+            lines.append((k, 'ok', good[k]))
+    return lines
+
+
+def tool_tree(texts):
+    """(tid, {tid: text}) of the GUID tool's process tree in an strace -ff
+    of the agent's tree: the thread whose execve("/reguid") succeeded, from
+    that call on, and every thread or process spawned from there on.
+    (None, {}) unless exactly one such exec is in the trace."""
+    tids = execs(texts)
+    if len(tids) != 1:
+        return None, {}
+    root = tids[0]
+    lines = texts[root].splitlines()
+    i = next(i for i, ln in enumerate(lines) if EXEC.match(ln))
+    out = {root: '\n'.join(lines[i + 1:])}
+    todo = [root]
+    while todo:
+        for ln in out[todo.pop()].splitlines():
+            m = SPAWN.match(ln)
+            if m and int(m.group(1)) in texts and int(m.group(1)) not in out:
+                out[int(m.group(1))] = texts[int(m.group(1))]
+                todo.append(int(m.group(1)))
+    return root, out
+
+
+def tool_line(texts, a, label):
+    """(verdict, detail) of rec_c_tool for one run's strace."""
+    root, tree = tool_tree(texts)
+    if root is None:
+        return 'ERROR', f'{label}: {len(execs(texts))} execve("/reguid") in the trace of {len(texts)} threads, ' \
+                        'want one: the tool not seen'
+    hits = named(tree, a['paths'])
+    devs = sorted(set(fd_devices(tree)) & set(a['devs']))
+    if hits or devs:
+        return 'FAILED', f'{label}: the tool\'s tree named node A\'s devices: ' + \
+            '; '.join(hits[:3] + [f'an fd on {d}' for d in devs])
+    return 'ok', f'{label}: the tool\'s {len(tree)} threads opened none of node A\'s devices'
+
+
+EXECVE = re.compile(r'^execve\("([^"]*)", .*\)\s*=\s*0$')
+
+
+def opens_by_program(texts, a):
+    """{program: count} of the successful opens in an strace -ff of a
+    process tree that name one of node A's paths or give an fd on one of
+    its devices. A thread's program is its last execve's so far, else its
+    spawner's."""
+    parent = {}
+    for tid, text in texts.items():
+        for ln in text.splitlines():
+            m = SPAWN.match(ln)
+            if m:
+                parent.setdefault(int(m.group(1)), tid)
+    first = {}
+    for tid, text in texts.items():
+        for ln in text.splitlines():
+            m = EXECVE.match(ln)
+            if m:
+                first[tid] = os.path.basename(m.group(1))
+                break
+
+    def inherited(tid):
+        seen = set()
+        while tid in parent and tid not in seen:
+            seen.add(tid)
+            tid = parent[tid]
+            if tid in first:
+                return first[tid]
+        return '?'
+    out = {}
+    for tid, text in texts.items():
+        prog = None
+        for ln in text.splitlines():
+            m = EXECVE.match(ln)
+            if m:
+                prog = os.path.basename(m.group(1))
+                continue
+            m = OPEN.match(ln)
+            if not m or int(m.group(2)) < 0:
+                continue
+            fds = {f'{x},{y}' for x, y in FD_BLOCK.findall(ln)}
+            if m.group(1) in a['paths'] or fds & set(a['devs']):
+                k = prog or inherited(tid)
+                out[k] = out.get(k, 0) + 1
+    return out
+
+
+class Node:
+    """The controls' runs of the agent, each with a clone, a work
+    directory, an altroot and a pool of its own, on node A's machine once
+    node A's pool is exported."""
+
+    def __init__(self, cdir, name):
+        e = {k: os.environ.get(k, '') for k in ('CUT_AGENT', 'CUT_LAUNCHER', 'CUT_REGUID', 'CUT_CLONE_SKYZFSD',
+                                                'SKZ_S3_ENDPOINT', 'SKZ_S3_BUCKET')}
+        missing = [k for k, v in e.items() if not v]
+        if missing:
+            raise RigError(f'{" ".join(missing)} must be set')
+        self.e, self.cdir, self.name = e, cdir, name
+        with open(os.path.join(cdir, 'work.txt')) as fh:
+            self.work = fh.read().strip()
+        if not self.work.startswith('/'):
+            raise RigError('work.txt names no absolute directory')
+
+    def go(self, cmd, label, pool, t, extra, points):
+        alt = os.path.join(self.cdir, f'alt-{label}')
+        work = os.path.join(self.work, f'ra-{label}')
+        os.makedirs(alt, exist_ok=True)
+        args = [self.e['CUT_AGENT'], cmd, '--endpoint', self.e['SKZ_S3_ENDPOINT'], '--bucket',
+                self.e['SKZ_S3_BUCKET'], '--source', f'cut-{self.name}', '--snapshot', t,
+                '--clone', f'{self.name}-{label.replace("_", "-")}', '--pool', pool, '--altroot', alt,
+                '--work', work, '--launcher', self.e['CUT_LAUNCHER'], '--reguid', self.e['CUT_REGUID'],
+                '--skyzfsd', self.e['CUT_CLONE_SKYZFSD'], '--run-dir', os.path.join(self.work, 'crun')]
+        log = None
+        if cmd == 'restore':
+            log = os.path.join(self.work, f'ralog-{label}.img')
+            fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.posix_fallocate(fd, 0, 256 << 20)
+            finally:
+                os.close(fd)
+            args += ['--log', log]
+        try:
+            drive(self.cdir, label, points, args + extra)
+            seen = seen_restore(pool, alt) if cmd == 'restore' else seen_browse(pool, alt)
+        finally:
+            bad = clean(pool, work, self.cdir, label)
+            if log:
+                os.unlink(log)
+        if bad:
+            raise RigError(f'cleaning up {label} failed: {"; ".join(bad)}')
+        r = run_files(self.cdir, label)
+        r['seen'] = seen
+        return r
+
+
+def main(argv=None):
+    argv = sys.argv if argv is None else argv
+    if len(argv) == 4 and argv[1] == 'digest':
+        ds, top = argv[2], argv[3]
         for p, h in sorted(digest_dir(top).items()):
             print(f'{ds}\t{p}\t{h}')
         return 0
-    if len(sys.argv) not in (6, 7):
+    if len(argv) == 4 and argv[1] == 'points':
+        print('\n'.join(points_of(argv[2], argv[3])))
+        return 0
+    if len(argv) >= 8 and argv[1] == 'drive' and argv[5] in ('trace', 'plain') and argv[6] == '--':
+        with open(argv[4]) as fh:
+            points = [ln.strip() for ln in fh if ln.strip()]
+        rc = drive(argv[2], argv[3], points, argv[7:], trace=argv[5] == 'trace')
+        return 0 if isinstance(rc, int) else 3
+    if len(argv) == 6 and argv[1] == 'seen' and argv[2] in ('restore', 'browse'):
+        s = (seen_restore if argv[2] == 'restore' else seen_browse)(argv[3], argv[4])
+        with open(argv[5], 'w') as fh:
+            json.dump(s, fh)
+        return 0
+    if len(argv) not in (6, 7):
         sys.exit(__doc__)
-    name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
+    name, rdir = argv[1], os.path.abspath(argv[2])
     cdir = os.path.join(rdir, 'r')
     t0 = time.monotonic()
     rep = Report(name)
-    put, holds = rep.put, rep.holds
+    put = rep.put
 
     def text_of(fn):
         p = os.path.join(cdir, fn)
@@ -616,63 +1447,50 @@ def main():
             put(*line)
         if not go_on:
             raise RigError('')
-        node = Node(cdir, name)
-
-        def go(cmd, label, pool, extra):
-            r, out, err, alt, work = node.agent(cmd, label, pool, t, extra)
-            try:
-                seen = node.seen_restore(pool, alt) if cmd == 'restore' else node.seen_browse(pool)
-            finally:
-                node.clean(pool, work)
-            if cmd == 'restore':
-                seen['early'] = mounted_early(out)
-            return r, out, err, alt, seen
-
-        r, out, err, alt, seen = go('restore', 'restore', 'skzr', [])
-        man_path = os.path.join(cdir, 'w-restore', 'manifest.json')
-        if os.path.exists(man_path):
-            with open(man_path, 'rb') as fh:
-                try:
-                    manifest = restore_agent.parse_manifest(fh.read(), t)
-                except restore_agent.Refused as e:
-                    manifest = None
-                    holds('manifest_members', [f'the manifest does not read: {e}'], '', 'ERROR')
-            if manifest is not None:
-                holds('manifest_members', manifest_members(f, manifest),
-                      f'{len(manifest["members"])} members, each @{t} node A\'s by GUID, local properties as at T',
-                      'ERROR')
-        else:
-            holds('manifest_members', ['no manifest: the restore did not resolve snap/' + t], '', 'ERROR')
-        holds('d_restore_exit', [] if r == 0 else [f'exit {r}: {flat(err)[-300:]}'], 'exit 0')
-        got, bad = steps(out, restore_agent.RESTORE_STEPS)
-        holds('d_restore_steps', bad, f'{len(got)} steps in order')
-        holds('d_restore_logs_removed', logs_removed(out, f), f'node A\'s {len(f["logs"])} log device(s)')
-        judged, note = judge_restore(f, seen, 'skzr', alt)
-        for k, b in judged.items():
-            holds(k, b, f'as at {t}' + (f': {note}' if k == 'd_restore_content' else ''))
-        put('rec_a_restore', 'INFO', f'not judged (a full copy stands in for the clone): {times(got)}')
-        put('info_local_accepted', 'INFO', '; '.join(accepted_local(f, seen, 'skzr')) or 'none')
-        put('info_mount', 'INFO', mount_fact(out))
-
-        r, out, err, alt, seen = go('browse', 'browse', 'skzb', [])
-        holds('d_browse_exit', [] if r == 0 else [f'exit {r}: {flat(err)[-300:]}'], 'exit 0')
-        got, bad = steps(out, restore_agent.BROWSE_STEPS)
-        holds('d_browse_steps', bad, f'{len(got)} steps in order')
-        holds('d_browse_logs_removed', logs_removed(out, f), f'node A\'s {len(f["logs"])} log device(s)')
-        for k, b in judge_browse(f, seen, 'skzb', alt).items():
-            holds(k, b, f'as at {t}')
-        put('rec_a_browse', 'INFO', f'not judged (a full copy stands in for the clone): {times(got)}')
-        put('browse_overlay', 'NA', 'no daemon under the clone yet: nothing to overlay')
-        put('rec_b', 'NA', 'no cache policy and no lazy fetch yet (M3.1)')
-        put('rec_c', 'NA', 'the stand-in rewrites the GUID in the kernel, with the original exported (N4)')
+        a = read_node_a(text_of('nodea.tsv'))
+        r = run_files(cdir, 'restore')
+        for line in restore_lines(f, r, 'skzr'):
+            put(*line)
+        b = run_files(cdir, 'browse')
+        for line in browse_lines(f, b, 'skzb'):
+            put(*line)
+        caps = [capture(cdir, x) for x in ('m0', 'm1', 'm2')]
+        lines_c = rec_c_lines(caps, [('restore', r['looks']), ('browse', b['looks'])], a)
+        tool = [tool_line(strace_files(os.path.join(cdir, f'{x}-strace'), 'run'), a, x) for x in ('restore', 'browse')]
+        worst = 'FAILED' if any(v == 'FAILED' for v, _d in tool) else 'ERROR' if any(v == 'ERROR' for v, _d in tool) \
+            else 'ok'
+        lines_c.append(('rec_c_tool', worst, '; '.join(d for _v, d in tool)))
+        for line in lines_c:
+            put(*line)
+        verdicts = [v for k, v, _d in lines_c if k.startswith('rec_c_') or k == 'premise_c_node_a']
+        put('rec_c', 'FAILED' if 'FAILED' in verdicts else 'ERROR' if 'ERROR' in verdicts else 'ok',
+            f'{len(verdicts)} lines: ' + ' '.join(f'{k[6:]} {v}' for k, v, _d in lines_c if k.startswith('rec_c_')))
+        for key in C_EXPECTED:
+            judged, why = judge_c(capture(cdir, f'{key}-b'), capture(cdir, f'{key}-a'), a)
+            put(key, *judge_c_control(key, judged, why))
+        opens = {}
+        for x in ('restore', 'browse'):
+            for k, v in opens_by_program(strace_files(os.path.join(cdir, f'{x}-strace'), 'run'), a).items():
+                opens[f'{x}:{k}'] = v
+        put('info_c_opens', 'INFO', 'opens of node A\'s devices by the agent\'s tree: '
+            + (', '.join(f'{k} {v}' for k, v in sorted(opens.items())) or 'none'))
+        put('browse_overlay', 'NA', 'not judged by this rig')
+        put('rec_b', 'NA', 'no cache policy here: the cache rig\'s (M3.1)')
         usage = run(['zfs', 'set'], 60)[2]
         put('info_zfs_set_u', 'INFO', f'zfs set takes -u: {"yes" if zfs_set_u(usage) else "no"} ({flat(usage)[:160]})')
 
+        node = Node(cdir, name)
         for i, (key, cmd, extra) in enumerate(CONTROLS):
             pool = f'skzc{i}'
-            r, out, err, alt, seen = go(cmd, key, pool, extra)
-            judged = judge_restore(f, seen, pool, alt)[0] if cmd == 'restore' else judge_browse(f, seen, pool, alt)
-            put(key, *judge_control(key, r, err, judged))
+            pts = points_of(cdir, pool) if cmd == 'restore' else []
+            c = node.go(cmd, key, pool, t, extra, pts)
+            if cmd == 'restore':
+                premise = pause_premise(c['out'], c['looks']) if c['rc'] == 0 else None
+                seen = dict(c['seen'], early=early_from_looks(c['looks'], pool))
+                judged = judge_restore(f, seen, pool, seen['alt'])[0]
+            else:
+                premise, judged = None, judge_browse(f, c['seen'], pool, c['seen']['alt'])
+            put(key, *judge_control(key, c['rc'], c['err'], judged, premise))
     except RigError as e:
         if str(e):
             put('rig_error', 'ERROR', str(e))
