@@ -213,6 +213,17 @@ class Steps(Fake):
         self.assertTrue(self.w.step())
         self.assertEqual([ln.split('\t')[0] for ln in self.read('uploaded.tsv').splitlines()], ['1', '1'])
 
+    def test_a_commit_alone_that_moved_after_a_fetch_fetches_again(self):
+        """#216's review, N1: as a token alone, a row rewritten under the
+        same head and cut with another commit is fetched again."""
+        self.put('row.txt', row_text(1, 10, commit=HEAD))
+        self.put('head.img', b'\1' * 4096)
+        self.assertTrue(self.w.step())
+        self.assertFalse(self.w.step())         # the same row
+        self.put('row.txt', row_text(1, 10, commit='ab' * 32))
+        self.assertTrue(self.w.step())
+        self.assertEqual([ln.split('\t')[0] for ln in self.read('uploaded.tsv').splitlines()], ['1', '1'])
+
     def test_head_moved_under_the_read(self):
         self.put('row.txt', row_text(1, 10))
         self.put('head.img', b'\1' * 4096)

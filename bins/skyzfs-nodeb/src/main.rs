@@ -17,6 +17,9 @@
 //! skyzfs-nodeb move-snap --endpoint URL --bucket B --volume NAME --snapshot T --to REF
 //! skyzfs-nodeb log  --endpoint URL --bucket B --volume NAME
 //! skyzfs-nodeb copy-ref --endpoint URL --bucket B --volume NAME --ref REF --to NAME2
+//! skyzfs-nodeb pins --endpoint URL --bucket B --volume NAME --ref REF
+//! skyzfs-nodeb clone-of --endpoint URL --bucket B --volume NAME
+//! skyzfs-nodeb put-manifest --endpoint URL --bucket B --volume NAME --snapshot T --file FILE
 //! ```
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
@@ -71,12 +74,13 @@
 //! - `move-head`: opens the volume at head, writes one 4 KiB block of
 //!   0x5a bytes at OFFSET (a multiple of 4096), sets the commit's group
 //!   to G or none, and commits: head moves, the row does not;
-//!   `head HEX`. With `--row ROW` (the forms `v1:`, `hex:` and
-//!   `STATE:NUMBER:GROUP:COMMIT`, whose bytes do not depend on the head
-//!   being written) the commit also writes the row, in the same
-//!   transaction, and it prints `row set ROW` and `row_commit HEX|none`
-//!   as set-row does: another writer that moves head and leaves a row of
-//!   version 1 in one step (the cut rig's uv1 courses);
+//!   `head HEX`. With `--row ROW` (the forms `v1:`, `hex:`,
+//!   `STATE:NUMBER:GROUP:COMMIT` and `STATE:NUMBER:GROUP:COMMIT:TOKEN`,
+//!   whose bytes do not depend on the head being written) the commit
+//!   also writes the row, in the same transaction, and it prints `row
+//!   set ROW` and `row_commit HEX|none` as set-row does: another writer
+//!   that moves head and leaves a row of version 1 in one step (the cut
+//!   rig's uv1 courses);
 //! - `set-row`: puts the cut's row, deletes it, or puts bytes, and
 //!   prints `row set ROW` and `row_commit HEX` (`row_commit none` for a
 //!   row with no commit); head does not move. ROW is one of
@@ -115,10 +119,24 @@
 //!   under a name of its own, for node B's control that reads the base
 //!   and not head. Where REF is not there, `ref none REF` and 3; where
 //!   NAME2 is there already, `ref there NAME2` and 6.
+//! - `pins` (M3.2, the clone course): the holders that pin REF, one
+//!   line each in sorted order, `pin HOLDER`, or `pin none`. A clone
+//!   pins its snapshot's ref as `clone:<name>`.
+//! - `clone-of` (M3.2): what the bucket holds of NAME as a volume, read
+//!   from the objects and not through the daemon's code: `volume ID`
+//!   (the id of NAME), `superblock SIZE SHARD_BYTES` or `superblock
+//!   none`, `clone_base VOLUME_ID COMMIT` or `clone_base none`. The
+//!   source's id is `volume` of `clone-of` on the source.
+//! - `put-manifest` (M3.2, another writer): puts FILE's bytes as the ZFS
+//!   manifest of snapshot T (the object snap-row reads, at the snapshot
+//!   id that T's row names), whatever its row records, and prints
+//!   `manifest put LEN BLAKE3`: the course spoils a published manifest
+//!   and puts it back. Where T has no row that reads, `snaprow none` or
+//!   the unreadable row's line, and 3.
 //!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
-//! for a row of either version with that cut (the rig reads a row's cut
+//! for a row of any of the three versions with that cut (the rig reads a row's cut
 //! from `row` and passes it on), the other forms for exactly the row
 //! `--row` would write. Node B reads the row, and where it holds, its
 //! write holds the row at the bytes it read, in the same transaction: a
@@ -171,6 +189,7 @@ struct Args {
     row: String,
     expect_row: Option<String>,
     to: String,
+    file: String,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -198,6 +217,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--row" => a.row = v,
             "--expect-row" => a.expect_row = Some(v),
             "--to" => a.to = v,
+            "--file" => a.file = v,
             _ => return Err(format!("unknown option {k}")),
         }
     }
@@ -222,6 +242,9 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         "move-snap" => &[("--snapshot", &a.snapshot), ("--to", &a.to)],
         "log" => &[],
         "copy-ref" => &[("--ref", &a.reference), ("--to", &a.to)],
+        "pins" => &[("--ref", &a.reference)],
+        "clone-of" => &[],
+        "put-manifest" => &[("--snapshot", &a.snapshot), ("--file", &a.file)],
         c => return Err(format!("unknown command {c}")),
     };
     for (name, v) in need {
@@ -494,8 +517,8 @@ enum RowSpec {
     /// `hex:BYTES`: these bytes, whatever they hold.
     Bytes(Vec<u8>),
     /// `STATE:NUMBER:GROUP`: as `--row`, version 2 with the commit head
-    /// holds when node B reads it; as `--expect-row`, a row of either
-    /// version with this cut.
+    /// holds when node B reads it; as `--expect-row`, a row of any of
+    /// the three versions with this cut.
     Cut([u8; 16], u64, u64),
     /// `STATE:NUMBER:GROUP:COMMIT`: version 2 with this commit;
     /// `STATE:NUMBER:GROUP:COMMIT:TOKEN`: version 3 with this commit and
@@ -848,7 +871,8 @@ async fn move_head(a: &Args) -> Result<u8, String> {
 
 /// move-head's `--row` -> the row's bytes to write with the commit, or
 /// None for no `--row`. Only the forms whose bytes are known before the
-/// commit: `v1:`, `hex:` and `STATE:NUMBER:GROUP:COMMIT`.
+/// commit: `v1:`, `hex:`, `STATE:NUMBER:GROUP:COMMIT` and
+/// `STATE:NUMBER:GROUP:COMMIT:TOKEN`.
 /// `STATE:NUMBER:GROUP` names the head being written, and `none` would
 /// delete the row: both are refused.
 fn move_head_row(r: &str) -> Result<Option<Vec<u8>>, String> {
@@ -858,7 +882,7 @@ fn move_head_row(r: &str) -> Result<Option<Vec<u8>>, String> {
     match row_spec(r)? {
         spec @ (RowSpec::V1(_) | RowSpec::Bytes(_) | RowSpec::WithCommit(_)) => row_value(&spec, None),
         _ => Err(format!(
-            "move-head --row {r}: only v1:, hex: and STATE:NUMBER:GROUP:COMMIT, whose bytes are known \
+            "move-head --row {r}: only v1:, hex: and STATE:NUMBER:GROUP:COMMIT[:TOKEN], whose bytes are known \
              before the commit (STATE:NUMBER:GROUP would name the head being written, and none would \
              delete the row)"
         )),
@@ -1363,13 +1387,124 @@ async fn copy_ref(a: &Args) -> Result<u8, String> {
     Ok(code)
 }
 
+/// `pins`' lines for `name` of `vol`, on any store's refs.
+async fn pins_lines<S: ObjectStore + Clone + 'static>(
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    let mut holders = refs
+        .pins(vol, name)
+        .await
+        .map_err(|e| format!("pins of {name}: {e}"))?;
+    holders.sort();
+    if holders.is_empty() {
+        return Ok(vec!["pin\tnone".to_string()]);
+    }
+    Ok(holders.iter().map(|h| format!("pin\t{h}")).collect())
+}
+
+async fn pins(a: &Args) -> Result<(), String> {
+    let (_, refs) = open(a).await?;
+    for line in pins_lines(&refs, volume_id(&a.volume), &a.reference).await? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `clone-of`'s lines for `vol`, on any store: its id, its superblock
+/// and its clone base, each `none` where the object is not there.
+async fn clone_of_lines<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<Vec<String>, String> {
+    use skynbd_format::{CloneBase, Codec, Superblock};
+    let mut lines = vec![format!("volume\t{vol}")];
+    let key = skynbd_engine::keys::superblock(vol, 0);
+    match store.get(&key, None).await {
+        Ok(b) => {
+            let sb = Superblock::decode(&b).map_err(|e| format!("{key}: {e}"))?;
+            if sb.vol_id != vol {
+                return Err(format!("{key} names volume {}, not {vol}", sb.vol_id));
+            }
+            lines.push(format!("superblock\t{}\t{}", sb.size, sb.shard_bytes));
+        }
+        Err(skynbd_store::StoreError::NotFound(_)) => lines.push("superblock\tnone".to_string()),
+        Err(e) => return Err(format!("{key}: {e}")),
+    }
+    let key = skynbd_engine::keys::clone_base(vol);
+    match store.get(&key, None).await {
+        Ok(b) => {
+            let cb = CloneBase::decode(&b).map_err(|e| format!("{key}: {e}"))?;
+            lines.push(format!(
+                "clone_base\t{}\t{}",
+                cb.base_vol,
+                hex(&cb.base_commit)
+            ));
+        }
+        Err(skynbd_store::StoreError::NotFound(_)) => lines.push("clone_base\tnone".to_string()),
+        Err(e) => return Err(format!("{key}: {e}")),
+    }
+    Ok(lines)
+}
+
+async fn clone_of(a: &Args) -> Result<(), String> {
+    let (store, _) = open(a).await?;
+    for line in clone_of_lines(&store, volume_id(&a.volume)).await? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `put-manifest` on any store: `bytes` as the manifest object of
+/// `snapshot`'s row, at the key snap-row reads -> its line and exit
+/// status.
+async fn put_manifest_on<S: ObjectStore + Clone + 'static>(
+    store: &S,
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+    snapshot: &str,
+    bytes: Vec<u8>,
+) -> Result<(String, u8), String> {
+    let key = format!("{SNAP_ROW_PREFIX}{snapshot}");
+    let b = refs
+        .meta_get(vol, &key)
+        .await
+        .map_err(|e| format!("meta {key}: {e}"))?;
+    let (line, read) = snap_row_line(b.as_deref());
+    let Some(r) = read else {
+        return Ok((line, 3));
+    };
+    let mkey = format!(
+        "{}skyzfs/manifest/{}",
+        skynbd_engine::keys::volume_prefix(vol),
+        r.snap
+    );
+    let said = format!(
+        "manifest\tput\t{}\t{}",
+        bytes.len(),
+        blake3::hash(&bytes).to_hex()
+    );
+    store
+        .put(&mkey, bytes.into())
+        .await
+        .map_err(|e| format!("{mkey}: {e}"))?;
+    Ok((said, 0))
+}
+
+async fn put_manifest(a: &Args) -> Result<u8, String> {
+    let (store, refs) = open(a).await?;
+    let bytes = std::fs::read(&a.file).map_err(|e| format!("{}: {e}", a.file))?;
+    let (line, code) =
+        put_manifest_on(&store, &refs, volume_id(&a.volume), &a.snapshot, bytes).await?;
+    println!("{line}");
+    Ok(code)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|log|copy-ref (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|log|copy-ref|pins|clone-of|put-manifest (see the source's header)");
             return ExitCode::from(2);
         }
     };
@@ -1386,6 +1521,9 @@ async fn main() -> ExitCode {
         "move-snap" => move_snap(&a).await,
         "log" => log(&a).await,
         "copy-ref" => copy_ref(&a).await,
+        "pins" => pins(&a).await.map(|()| 0),
+        "clone-of" => clone_of(&a).await.map(|()| 0),
+        "put-manifest" => put_manifest(&a).await,
         _ => get(&a).await,
     };
     match r {
@@ -1402,11 +1540,12 @@ mod tests {
     use super::*;
 
     /// The review of #134, G3: node B's row codec against the uploader's
-    /// (`skyzfs_upload::row`). Each reads the other's rows of both
-    /// versions as written, and the two refuse the same bytes: each
-    /// version from 0 to 4, and versions whose high byte is not 0 (both
-    /// write the version as a little-endian u16), at every length up to
-    /// 80.
+    /// (`skyzfs_upload::row`). Each reads the other's rows of the three
+    /// versions as written (version 3 with its token, a `cache`
+    /// volume's), and the two refuse the same bytes: each version from 0
+    /// to 5, and versions whose high byte is not 0 (both write the
+    /// version as a little-endian u16), at every length up to 120 (past
+    /// version 3's 82 bytes), with two fillers.
     #[test]
     fn the_row_codec_is_the_uploaders() {
         use skyzfs_local::inplace::CommittedCut;
@@ -1418,6 +1557,7 @@ mod tests {
             ([0xff; 16], 1 << 40, 3 << 50),
         ];
         let commits = [[0u8; 32], [0xab; 32], *b"0123456789abcdef0123456789abcdef"];
+        let tokens = [[0u8; 16], [0xff; 16], *b"a pending token."];
         for (state, number, group) in cuts {
             let cut = CommittedCut {
                 state,
@@ -1443,7 +1583,38 @@ mod tests {
                 };
                 assert_eq!(encode_row(&ours), up);
                 let named = row::decode(&up).expect("the uploader reads node B's row");
-                assert_eq!((named.cut, named.commit), (cut, Some(commit)));
+                assert_eq!(
+                    (named.cut, named.commit, named.token),
+                    (cut, Some(commit), None)
+                );
+                for token in tokens {
+                    // The uploader's row of version 3, read by node B
+                    // with its token.
+                    let up = row::encode_with(&cut, &commit, Some(&token));
+                    assert_eq!(up.len(), ROW_LEN_V3);
+                    let read =
+                        decode_row(&up).expect("node B reads the uploader's row of version 3");
+                    assert_eq!(
+                        (read.state, read.number, read.group, read.commit, read.token),
+                        (state, number, group, Some(commit), Some(token))
+                    );
+                    // Node B's row of version 3: the same bytes, and the
+                    // uploader reads it with its token.
+                    let ours = RowCut {
+                        state,
+                        number,
+                        group,
+                        commit: Some(commit),
+                        token: Some(token),
+                    };
+                    assert_eq!(encode_row(&ours), up);
+                    let named =
+                        row::decode(&up).expect("the uploader reads node B's row of version 3");
+                    assert_eq!(
+                        (named.cut, named.commit, named.token),
+                        (cut, Some(commit), Some(token))
+                    );
+                }
             }
             // Node B's row of version 1 (`v1:`): the uploader reads the
             // cut and no commit.
@@ -1456,7 +1627,7 @@ mod tests {
             });
             assert_eq!(v1.len(), row::ROW_V1_LEN);
             let named = row::decode(&v1).expect("the uploader reads a row of version 1");
-            assert_eq!((named.cut, named.commit), (cut, None));
+            assert_eq!((named.cut, named.commit, named.token), (cut, None, None));
             let read = decode_row(&v1).expect("node B reads a row of version 1");
             assert_eq!(
                 (read.state, read.number, read.group, read.commit),
@@ -1465,20 +1636,48 @@ mod tests {
         }
         assert_eq!(row::ROW_LEN, ROW_LEN_V2);
         assert_eq!(row::ROW_V1_LEN, ROW_LEN_V1);
-        // The bytes one refuses, the other refuses too.
-        for version in [0u16, 1, 2, 3, 4, 0x0101, 0x0102, 0x0201, 0x0202, 0xffff] {
-            for len in 0..=80usize {
-                let mut b: Vec<u8> = (0..len).map(|k| (k * 37 + 11) as u8).collect();
-                if len >= 2 {
-                    b[..2].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(row::ROW_TOKEN_LEN, ROW_LEN_V3);
+        assert_eq!(row::ROW_VERSION_TOKEN, 3);
+        // The bytes one refuses, the other refuses too; each reads a
+        // version at its own length only. Every version is tried at the
+        // lengths around each row's; these, among them the three
+        // versions byte-swapped (0x0100, 0x0200, 0x0300), at every
+        // length up to 120.
+        let versions = [
+            0u16, 1, 2, 3, 4, 5, 0x0100, 0x0101, 0x0102, 0x0103, 0x0200, 0x0201, 0x0202, 0x0300,
+            0x0301, 0x0302, 0xffff,
+        ];
+        let edges = [0usize, 1, 2, 3, 33, 34, 35, 65, 66, 67, 81, 82, 83, 120];
+        let fillers: [fn(usize) -> u8; 2] = [|k| (k * 37 + 11) as u8, |_| 0xff];
+        let mut read = 0;
+        for version in 0..=u16::MAX {
+            let lengths: Vec<usize> = if versions.contains(&version) {
+                (0..=120).collect()
+            } else {
+                edges.to_vec()
+            };
+            for fill in fillers {
+                for &len in &lengths {
+                    let mut b: Vec<u8> = (0..len).map(fill).collect();
+                    if len >= 2 {
+                        b[..2].copy_from_slice(&version.to_le_bytes());
+                    }
+                    let ours = decode_row(&b).is_some();
+                    assert_eq!(
+                        ours,
+                        row::decode(&b).is_ok(),
+                        "version {version}, {len} bytes"
+                    );
+                    let at_its_length = matches!(
+                        (version, len),
+                        (1, ROW_LEN_V1) | (2, ROW_LEN_V2) | (3, ROW_LEN_V3)
+                    );
+                    assert_eq!(ours, at_its_length, "version {version}, {len} bytes");
+                    read += usize::from(ours);
                 }
-                assert_eq!(
-                    decode_row(&b).is_some(),
-                    row::decode(&b).is_ok(),
-                    "version {version}, {len} bytes"
-                );
             }
         }
+        assert_eq!(read, 3 * fillers.len());
     }
 
     fn args(s: &str) -> Vec<String> {
@@ -2052,9 +2251,20 @@ mod tests {
             v2.as_deref().and_then(decode_row).and_then(|r| r.commit),
             Some([0xef; 32])
         );
+        // The five-field form: version 3, its 82 bytes known before the
+        // commit too.
+        let t = "0a".repeat(16);
+        let v3 = move_head_row(&format!("{s}:3:40:{c}:{t}"))
+            .expect("a named commit and token are taken");
+        assert_eq!(v3.as_ref().map(Vec::len), Some(ROW_LEN_V3));
+        assert_eq!(
+            v3.as_deref().and_then(decode_row).and_then(|r| r.token),
+            Some([0x0a; 16])
+        );
         for r in [format!("{s}:3:40"), "none".to_string()] {
             let err = move_head_row(&r).expect_err("refused");
             assert!(err.contains("only v1:"), "{err}");
+            assert!(err.contains("STATE:NUMBER:GROUP:COMMIT[:TOKEN]"), "{err}");
         }
         assert!(move_head_row("none")
             .unwrap_err()
@@ -2827,6 +3037,146 @@ mod tests {
             "head is not the new state"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `pins` lists a ref's holders in order, and `pin none` for a ref
+    /// no one pins.
+    #[tokio::test]
+    async fn pins_lists_the_holders_of_a_ref() {
+        let (store, refs, vol, _) = put_small("pins").await;
+        assert_eq!(
+            pins_lines(&refs, vol, "snap/t").await,
+            Ok(vec!["pin\tnone".to_string()])
+        );
+        for holder in ["clone:b", "clone:a"] {
+            let ops = vec![RefOp::Pin {
+                name: "snap/t".to_string(),
+                holder: holder.to_string(),
+            }];
+            assert!(matches!(
+                refs.transact(vol, ops).await.expect("transact"),
+                TxnOutcome::Committed
+            ));
+        }
+        let fresh = ObjectRefStore::new(store.clone());
+        assert_eq!(
+            pins_lines(&fresh, vol, "snap/t").await,
+            Ok(vec!["pin\tclone:a".to_string(), "pin\tclone:b".to_string()])
+        );
+        assert_eq!(
+            pins_lines(&fresh, vol, "head").await,
+            Ok(vec!["pin\tnone".to_string()])
+        );
+    }
+
+    /// `clone-of` reads a volume's superblock and clone base where the
+    /// engine keeps them, and says `none` for each that is not there.
+    #[tokio::test]
+    async fn clone_of_reads_the_superblock_and_the_clone_base() {
+        use skynbd_format::{CloneBase, Codec};
+        let (store, _, vol, _) = put_small("cloneof").await;
+        let lines = clone_of_lines(&store, vol).await.expect("clone-of");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], format!("volume\t{vol}"));
+        assert!(
+            lines[1].starts_with(&format!("superblock\t{}\t", 1u64 << 20)),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], "clone_base\tnone");
+        let other = volume_id("cloneof-clone");
+        let cb = CloneBase {
+            base_vol: vol,
+            base_commit: [9u8; 32],
+            created_at_ms: 1,
+        };
+        store
+            .put(
+                &skynbd_engine::keys::clone_base(other),
+                cb.encode().expect("encode").into(),
+            )
+            .await
+            .expect("put");
+        assert_eq!(
+            clone_of_lines(&store, other).await.expect("clone-of"),
+            vec![
+                format!("volume\t{other}"),
+                "superblock\tnone".to_string(),
+                format!("clone_base\t{vol}\t{}", "09".repeat(32)),
+            ]
+        );
+    }
+
+    /// `put-manifest` puts bytes where snap-row reads the manifest of
+    /// T's row, and ends 3 where T has no row.
+    #[tokio::test]
+    async fn put_manifest_puts_where_snap_row_reads() {
+        use skyzfs_upload::publish::snap_row_key;
+        let (store, refs, vol, _) = put_small("putmanifest").await;
+        let m = b"0123  a/file\n".to_vec();
+        let mut row = a_snap_row();
+        row.manifest_len = m.len() as u32;
+        row.manifest_hash = *blake3::hash(&m).as_bytes();
+        let ops = vec![RefOp::MetaPut {
+            key: snap_row_key("t"),
+            value: row.encode(),
+        }];
+        assert!(matches!(
+            refs.transact(vol, ops).await.expect("transact"),
+            TxnOutcome::Committed
+        ));
+        let out =
+            std::env::temp_dir().join(format!("skyzfs-nodeb-putmanifest-{}.m", std::process::id()));
+        let out = out.to_str().expect("path").to_string();
+        for (bytes, ends) in [
+            (m.clone(), "\tmatches"),
+            ([&m[..], b"x"].concat(), "\tdiffers"),
+        ] {
+            let (line, code) = put_manifest_on(&store, &refs, vol, "t", bytes.clone())
+                .await
+                .expect("put-manifest");
+            assert_eq!(code, 0);
+            assert_eq!(
+                line,
+                format!(
+                    "manifest\tput\t{}\t{}",
+                    bytes.len(),
+                    blake3::hash(&bytes).to_hex()
+                )
+            );
+            let lines = snap_row_lines(&store, &refs, vol, "t", &out)
+                .await
+                .expect("snap-row");
+            assert!(lines[2].ends_with(ends), "{lines:?}");
+            assert_eq!(std::fs::read(&out).expect("written out"), bytes);
+        }
+        let _ = std::fs::remove_file(&out);
+        let (line, code) = put_manifest_on(&store, &refs, vol, "u", m)
+            .await
+            .expect("put-manifest");
+        assert_eq!((line.as_str(), code), ("snaprow\tnone", 3));
+    }
+
+    #[test]
+    fn the_clone_commands_take_their_options() {
+        let base = ["--endpoint", "e", "--bucket", "b", "--volume", "v"];
+        let with = |cmd: &str, rest: &[&str]| {
+            let argv: Vec<String> = std::iter::once(cmd)
+                .chain(base.iter().copied())
+                .chain(rest.iter().copied())
+                .map(String::from)
+                .collect();
+            parse(&argv)
+        };
+        assert!(with("pins", &[]).is_err());
+        assert_eq!(
+            with("pins", &["--ref", "snap/t"]).expect("pins").reference,
+            "snap/t"
+        );
+        assert!(with("clone-of", &[]).is_ok());
+        assert!(with("put-manifest", &["--snapshot", "t"]).is_err());
+        assert!(with("put-manifest", &["--file", "f"]).is_err());
+        let a = with("put-manifest", &["--snapshot", "t", "--file", "f"]).expect("put-manifest");
+        assert_eq!((a.snapshot.as_str(), a.file.as_str()), ("t", "f"));
     }
 
     /// The volume put with an image of 1 MiB, its keys, and the ref
