@@ -43,18 +43,22 @@ const CUTS: [([u8; 16], u64, u64); 5] = [
     ),
 ];
 
-/// The commits of node B's test.
-const COMMITS: [CommitHash; 3] = [[0u8; 32], [0xab; 32], *b"0123456789abcdef0123456789abcdef"];
+/// The commits: all zero and all set, as node B's test has them, and one
+/// of 32 distinct bytes, so that a commit read with its halves swapped or
+/// its bytes reversed is not the same (S-1 of #217's review).
+const COMMITS: [CommitHash; 3] = [[0u8; 32], [0xab; 32], *b"0123456789abcdefghijklmnopqrstuv"];
 
 /// Tokens: all zero (which is a token, not its absence), all set, and one
 /// whose bytes all differ.
 const TOKENS: [Token; 3] = [[0u8; 16], [0xff; 16], *b"a pending token."];
 
 /// The versions the refusal is checked for: the three that are read, the
-/// ones on either side, and ones whose low byte is a version that is read
-/// but whose high byte is not zero.
-const VERSIONS: [u16; 12] = [
-    0, 1, 2, 3, 4, 0x0100, 0x0101, 0x0102, 0x0103, 0x0201, 0x0302, 0xffff,
+/// ones on either side, ones whose low byte is a version that is read
+/// but whose high byte is not zero, and each read version (and the next)
+/// in the high byte, which is how a reader of the wrong byte order would
+/// see it (S-2 of #217's review).
+const VERSIONS: [u16; 15] = [
+    0, 1, 2, 3, 4, 0x0100, 0x0101, 0x0102, 0x0103, 0x0200, 0x0201, 0x0300, 0x0302, 0x0400, 0xffff,
 ];
 
 /// The row's bytes, laid out by hand from the module's table.
@@ -110,7 +114,7 @@ fn a_row_of_each_version_is_these_bytes() {
         number: 0x0102_0304_0506_0708,
         group: 0x1112_1314_1516_1718,
     };
-    let commit: CommitHash = *b"0123456789abcdef0123456789abcdef";
+    let commit: CommitHash = *b"0123456789abcdefghijklmnopqrstuv";
     let token: Token = *b"a pending token.";
     let head: [u8; 32] = [
         b's', b't', b'a', b't', b'e', b'\'', b's', b' ', b'n', b'a', b'm', b'e', b' ', b'1', b'6',
@@ -118,11 +122,11 @@ fn a_row_of_each_version_is_these_bytes() {
         0x12, 0x11,
     ];
     let v1: Vec<u8> = [&[1u8, 0][..], &head].concat();
-    let v2: Vec<u8> = [&[2u8, 0][..], &head, b"0123456789abcdef0123456789abcdef"].concat();
+    let v2: Vec<u8> = [&[2u8, 0][..], &head, b"0123456789abcdefghijklmnopqrstuv"].concat();
     let v3: Vec<u8> = [
         &[3u8, 0][..],
         &head,
-        b"0123456789abcdef0123456789abcdef",
+        b"0123456789abcdefghijklmnopqrstuv",
         b"a pending token.",
     ]
     .concat();
@@ -163,7 +167,11 @@ fn every_row_of_the_set_is_written_and_read_as_laid_out() {
         );
         for commit in COMMITS {
             let v2 = by_hand(2, &cut, Some(&commit), None);
-            assert_eq!(row::encode(&cut, &commit), v2);
+            assert_eq!(
+                row::encode(&cut, &commit),
+                v2,
+                "version 2, cut {number} group {group}, commit {commit:02x?}"
+            );
             assert_eq!(
                 row::decode(&v2),
                 Ok(Named {
@@ -174,7 +182,11 @@ fn every_row_of_the_set_is_written_and_read_as_laid_out() {
             );
             for token in TOKENS {
                 let v3 = by_hand(3, &cut, Some(&commit), Some(&token));
-                assert_eq!(row::encode_with(&cut, &commit, Some(&token)), v3);
+                assert_eq!(
+                    row::encode_with(&cut, &commit, Some(&token)),
+                    v3,
+                    "version 3, cut {number} group {group}, commit {commit:02x?}, token {token:02x?}"
+                );
                 assert_eq!(
                     row::decode(&v3),
                     Ok(Named {
@@ -195,9 +207,11 @@ fn every_row_of_the_set_is_written_and_read_as_laid_out() {
 /// is read does not hang on the filler.
 #[test]
 fn what_is_read_and_what_is_refused_is_the_tables_at_every_length() {
-    let fillers: [fn(usize) -> u8; 2] = [|k| (k * 37 + 11) as u8, |_| 0xff];
+    type Filler = fn(usize) -> u8;
+    let fillers: [(&str, Filler); 2] =
+        [("k * 37 + 11", |k| (k * 37 + 11) as u8), ("0xff", |_| 0xff)];
     let mut read = Vec::new();
-    for filler in fillers {
+    for (named, filler) in fillers {
         for version in VERSIONS {
             for len in 0..=100usize {
                 let mut b: Vec<u8> = (0..len).map(filler).collect();
@@ -207,7 +221,10 @@ fn what_is_read_and_what_is_refused_is_the_tables_at_every_length() {
                 }
                 let want = expected(has_version.then_some(version), len);
                 let got = row::decode(&b).map(|_| ());
-                assert_eq!(got, want, "version {version:#06x}, {len} bytes");
+                assert_eq!(
+                    got, want,
+                    "version {version:#06x}, {len} bytes, filler {named}"
+                );
                 if got.is_ok() {
                     read.push((version, len));
                 }

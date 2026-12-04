@@ -103,6 +103,13 @@ impl Record {
         }
     }
 
+    /// Whether this records a clone named `volume` of `source`'s
+    /// snapshot: what a clone's command knows before it asks object
+    /// storage, which says the rest ([`Record::same_clone`]).
+    pub fn names(&self, volume: &str, source: &Source) -> bool {
+        self.volume == volume && self.source == source.name && self.snapshot == source.snapshot
+    }
+
     /// Whether `other` records the same clone: all but the volume on
     /// this node, which each run of the command chooses anew.
     pub fn same_clone(&self, other: &Self) -> bool {
@@ -239,20 +246,75 @@ pub fn read(dir: &Path) -> Result<Option<Record>, String> {
 }
 
 /// Write `record` into the directory `dir`: whole under [`CLONE_NEW`],
-/// synced, renamed over [`CLONE`], and the directory synced.
+/// synced, put at [`CLONE`], and the directory synced.
+///
+/// It is put there only if no file is there, atomically (`renameat2` with `RENAME_NOREPLACE`), so that of two
+/// clones into one directory at the same time the second finds the
+/// first's record and is refused, rather than replacing it (#210's
+/// review, N8; the lead's ruling). On a file system that refuses the
+/// flag (`EINVAL`, `ENOSYS` or `EOPNOTSUPP`) it is a hard link to
+/// [`CLONE`], which fails as well when a file is there, and then the
+/// removal of [`CLONE_NEW`]; a file system that refuses hard links too
+/// refuses the clone. Where a record is there, the error is
+/// `AlreadyExists` and the file [`CLONE_NEW`] is removed if it still
+/// holds this record. No record is ever put over another: a clone's
+/// command that finds its own record left by a run cut off takes that
+/// record as it is (`commands::look_here`).
 pub fn write(dir: &Path, record: &Record) -> io::Result<()> {
+    write_with(dir, record, rename_noreplace)
+}
+
+/// `renameat2(from, to, RENAME_NOREPLACE)`.
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+/// [`write`], with `noreplace` for `renameat2` with `RENAME_NOREPLACE`
+/// (the tests give one that a file system without the flag would be).
+pub(crate) fn write_with(
+    dir: &Path,
+    record: &Record,
+    noreplace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let new = dir.join(CLONE_NEW);
+    let target = dir.join(CLONE);
+    let text = record.encode();
     {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&new)?;
-        file.write_all(record.encode().as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
     }
-    std::fs::rename(&new, dir.join(CLONE))?;
+    let placed = match noreplace(&new, &target) {
+        Err(e) if refuses_the_flag(&e) => {
+            std::fs::hard_link(&new, &target).and_then(|()| std::fs::remove_file(&new))
+        }
+        placed => placed,
+    };
+    if let Err(e) = placed {
+        if e.kind() == io::ErrorKind::AlreadyExists
+            && std::fs::read(&new).is_ok_and(|bytes| bytes == text.as_bytes())
+        {
+            let _ = std::fs::remove_file(&new);
+        }
+        return Err(e);
+    }
     std::fs::File::open(dir)?.sync_all()
+}
+
+/// Whether `e` is a file system's refusal of `RENAME_NOREPLACE` itself.
+fn refuses_the_flag(e: &io::Error) -> bool {
+    [
+        rustix::io::Errno::INVAL,
+        rustix::io::Errno::NOSYS,
+        rustix::io::Errno::OPNOTSUPP,
+    ]
+    .iter()
+    .any(|errno| e.raw_os_error() == Some(errno.raw_os_error()))
 }
 
 #[cfg(test)]
@@ -270,6 +332,59 @@ mod tests {
             base: [9; 32],
             local: *b"0123456789abcdef",
         }
+    }
+
+    /// Of two clones into one directory at the same time, the second's
+    /// record is not put over the first's (#210's review, N8): its
+    /// write fails with `AlreadyExists`, the first's is left as it was,
+    /// and the second leaves no `clone.new` behind.
+    #[test]
+    fn a_record_is_not_put_over_another_clones() {
+        let keep = tempfile::tempdir().expect("a directory");
+        let first = sample();
+        let second = Record {
+            volume: "pg-other".into(),
+            ..sample()
+        };
+        write(keep.path(), &first).expect("written");
+        let e = write(keep.path(), &second).expect_err("refused");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(read(keep.path()), Ok(Some(first)));
+        assert!(!keep.path().join(CLONE_NEW).exists());
+    }
+
+    /// On a file system that refuses `RENAME_NOREPLACE`, a hard link puts
+    /// the record there, and refuses as the flag would where a record is
+    /// there; any other error of the rename is the write's.
+    #[test]
+    fn without_the_flag_a_hard_link_puts_the_record_or_refuses() {
+        for errno in [
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::NOSYS,
+            rustix::io::Errno::OPNOTSUPP,
+        ] {
+            let refused = |_: &Path, _: &Path| Err(io::Error::from(errno));
+            let keep = tempfile::tempdir().expect("a directory");
+            write_with(keep.path(), &sample(), refused).expect("written");
+            assert_eq!(read(keep.path()), Ok(Some(sample())), "{errno:?}");
+            assert!(!keep.path().join(CLONE_NEW).exists(), "{errno:?}");
+            let other = Record {
+                volume: "pg-other".into(),
+                ..sample()
+            };
+            let e = write_with(keep.path(), &other, refused).expect_err("refused");
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{errno:?}: {e}");
+            assert_eq!(read(keep.path()), Ok(Some(sample())), "{errno:?}");
+            assert!(!keep.path().join(CLONE_NEW).exists(), "{errno:?}");
+        }
+        let keep = tempfile::tempdir().expect("a directory");
+        let denied = |_: &Path, _: &Path| Err(io::Error::from(rustix::io::Errno::ACCESS));
+        let e = write_with(keep.path(), &sample(), denied).expect_err("refused");
+        assert_eq!(
+            e.raw_os_error(),
+            Some(rustix::io::Errno::ACCESS.raw_os_error())
+        );
+        assert_eq!(read(keep.path()), Ok(None));
     }
 
     /// The record reads back as written, line for line as the module's

@@ -858,11 +858,13 @@ impl UploadShown {
                 self.why.said(),
                 self.wait_ms.div_ceil(1000)
             ),
-            // A daemon from before M3.2 gives no reason: it stopped only
-            // for a cut the store kept.
+            // A daemon from before M3.2 gives no reason, and stopped
+            // for a cut the store kept or, from M3.1c on, for a base the
+            // present map could not record (S16 of #210's review): which
+            // one is not known here.
             UploadStateShown::Stopped if self.why.said().is_empty() => {
-                "stopped: the store kept a committed cut, and nothing more is uploaded by this \
-                 instance"
+                "stopped, with no reason given (a daemon from before M3.2), and nothing more is \
+                 uploaded by this instance"
                     .to_string()
             }
             UploadStateShown::Stopped => format!(
