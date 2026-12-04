@@ -1,13 +1,13 @@
 ## Review of #227 at c3234aaf40d9267c0f68787e401d6a7085d09515
 
-This review covers the one commit c3234aa, on `zfs-topology` at 15300fd (`git diff 15300fd...c3234aa`). It answers [my review of #221 at 48d06c9](https://github.com/skyzfs/skyzfs/pull/221#issuecomment-7404522474) and the other reviewer's two inline findings on #221. I formed my view from the code before reading the description.
+This review covers the one commit c3234aa, on `zfs-topology` at 15300fd (`git diff 15300fd...c3234aa`). The pull request answers [my review of #221 at 48d06c9](https://github.com/skyzfs/skyzfs/pull/221#issuecomment-7404522474) and the other reviewer's two inline findings on #221. I formed my view from the code before reading the description.
 
-**Verdict: nothing blocks. It can merge once CI is green on c3234aa** (CI section below: CI_VERDICT_LINE).
+**Verdict: nothing blocks. It can merge.** CI is green on c3234aa: all 62 check runs were complete at 09:31 UTC, none failed, and the five skipped ones are skipped by design (CI section below).
 
 - D1, D2, S1, S2 (with [r4796371775](https://github.com/skyzfs/skyzfs/pull/221#discussion_r4796371775)), S3, S5 and S6 are done, and D2 also answers [r4796371992](https://github.com/skyzfs/skyzfs/pull/221#discussion_r4796371992). S4 is left out, as the description says.
 - **D1's second cause.** Looking before the lock in `unmake` fixes it, and adds no race of its own (below). I reproduced the numbers. With the look taken out, the race test failed in 34 of 40 runs under the same load (8 processes at once, 5 times), and in 2 of 20 runs alone. At the head it failed in 0 of 40 and 0 of 20.
 - **Plants.** Of my 16 plants, 13 are caught, one of them (C) only by chance. The 3 that survive (B, F, G2) lead to two suggestions on tests, S-a and S-b, and a nit. I found no defect in the code.
-- **The other reviewer's two findings on this head** are low, and in my view neither blocks. My reading of each is below.
+- **The other reviewer's two findings on this head** both describe the code correctly. In my view each is low and neither blocks. My reading of each is below.
 
 ### Defects
 
@@ -34,8 +34,8 @@ None.
 - **A listing that fails** makes `unmake` leave the directory. That is the safe side.
 
 **A change of behaviour, and it is fine.** A clone that made DIR, put its record, and was then refused by the store now leaves the lock file and the store's leftovers beside its record. Before this change they were removed.
-- The same command takes the record, and the store removes them under its lock.
-- `a_stranger_after_the_record_is_told_and_the_same_command_takes_the_clone` passes through this path.
+- The same command takes the record, and the store removes them under its lock, as it already does for a run killed after its record.
+- `a_stranger_after_the_record_is_told_and_the_same_command_takes_the_clone` covers the first half: `unmake` leaves DIR with the record, and the same command then ends Done. The store refuses there before its lock, so no leftovers are made in that test.
 - Two doc comments now say a little more than holds (N1).
 
 ### Suggestions (none blocks)
@@ -67,7 +67,7 @@ For the first cause on the command's side:
 
 **N1. Two doc comments.**
 - `in_directory` (`commands.rs:1418-1425`) still says that if the work fails in a directory it made, the leftovers are removed and "a create that fails leaves nothing of a directory it made". That now holds only for a directory that holds nothing else.
-- `unmake`'s new paragraph (`:1459-1461`) says a directory with another file "is not this run's to clean". For a clone that made DIR and put its own record, the record and the leftovers are this run's. Leaving them is right, since the same command takes them, but the reason given is not.
+- `unmake`'s new paragraph (`:1459-1465`) says a directory with another file "is not this run's to clean". For a clone that made DIR and put its own record, the record and the leftovers are this run's. Leaving them is right, since the same command takes them, but the reason given is not.
 
 **N2. The description's plant table credits `two_clones_into_one_directory_at_once_leave_a_record_and_its_volume` with catching R3, R5 and R6. It cannot see R5 or R6.**
 - The test gives `place` as a closure, so it never reaches `place_and_label` (R5) or the pin refusals (R6).
@@ -170,12 +170,32 @@ Each plant was applied alone. Then `cargo test -p skyzfsd --lib` was run (212 te
 
 ### What I could not verify
 
-- **The race on other machines and file systems.** My counts come from one 4-core container, with `/tmp` as the file system. Load on a CI runner is different.
+- **The race on other machines and file systems.** My counts come from one 4-core container, with its temporary directory as the file system. Load on a CI runner is different.
 - **A build off Linux.** The diff adds no use of a Linux-only crate. `clone.rs`'s new `hex` and the `Cache` struct are plain Rust.
 
 ### CI at c3234aa
 
-CI_SECTION
+Read at 09:31 UTC, from the check runs of c3234aa and the logs of their jobs. Of 62 check runs, all are complete: 57 succeeded, 5 were skipped by design, and none failed or was cancelled. The head did not move while I worked.
+
+- **Cache rig, the clone courses** ([run](https://github.com/skyzfs/skyzfs/actions/runs/47297649779)). Both jobs are green: `cache volume, ubuntu-26.04-arm` (08:53 to 08:58) and `cache volume, ubuntu-26.04` (08:58 to 09:03). In each:
+  - 69 lines of clplain, clkill and clrefuse read ok;
+  - the two clone controls read CAUGHT;
+  - three lines are INFO;
+  - over all the courses, no line reads FAILED.
+- **Daemon rig**, on `skyzfsd` with its test hooks and the in-place store ([run](https://github.com/skyzfs/skyzfs/actions/runs/47297649833)). `ubuntu-24.04, daemon` (08:45 to 09:16), `ubuntu-26.04-arm, daemon` (08:52 to 09:25) and `ubuntu-26.04, daemon` (08:55 to 09:29) are green. In each, 49 pins read PASS. The other two are the ones the table expects: `pin_c_kill_with_applied_unacknowledged` reads NA with the in-place store, and `pin_failed_volume_while_a_request_is_held` is WAITING.
+- **Replay rig** ([run](https://github.com/skyzfs/skyzfs/actions/runs/47297649788)): "through skyzfsd" and "write into a hole, through skyzfsd" are green on ubuntu-24.04 and ubuntu-26.04 (08:34 to 09:03).
+- **Cut-daemon**, "record through skyzfsd and check" ([run](https://github.com/skyzfs/skyzfs/actions/runs/47297649776)): ubuntu-26.04, ubuntu-26.04-arm and ubuntu-26.04-upload are green (08:43 to 08:51).
+- **Also green:**
+  - `ci` ([run](https://github.com/skyzfs/skyzfs/actions/runs/47297649846)): lint, test (08:32 to 08:53), unit-arm64 (08:31 to 08:43), shellcheck, chart-lint and s3-backends;
+  - coverage (08:43 to 09:09) and e2e-tier-a (09:02 to 09:06);
+  - the control rig on three images (08:27 to 08:32);
+  - the publish rig, and the restore rig on two images;
+  - the agent rig's ten jobs through skyzfsd (08:32 to 09:17);
+  - the two k3s smokes.
+- **Skipped by design:**
+  - `skyzfs-ci`'s lint, test and unit-arm64 on the push, since a pull request is open;
+  - the replay rig's reference jobs (one check run), which a change to the daemon's code alone does not run;
+  - coverage's "Publish badges", which does not run on a pull request.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
