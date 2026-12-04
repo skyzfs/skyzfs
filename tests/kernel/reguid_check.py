@@ -25,6 +25,9 @@ original is imported under a sync-write load:
   made fsyncs.
 - premise_probe_sees_clone (rig): the block probe saw the tool's own
   I/O on the clone. A probe that sees nothing of the tool shows nothing.
+- tool_args (rig): no output of config or run, the control's included,
+  begins with the tool's usage. One that does is the rig's own error,
+  and the lines of step 2 are not judged.
 - tool_exit: `config` (skyzfs-reguid-trials) and `run` (skyzfs-reguid,
   the production build) ended 0.
 - strace_names_original: no system call of the tool's (config and run,
@@ -363,6 +366,20 @@ class Judge:
             self.add('trials_exit', 'ERROR', 'trials.sh did not run')
         else:
             self.pin('trials_exit', rc == 0, 'exit %d' % rc)
+
+        # A tool that answered with its usage was called with arguments it
+        # does not take: the rig's own error, and nothing of step 2 ran as
+        # meant, so no line of it is judged.
+        wrong = []
+        for name in ('config.txt', 'run.txt', 'neg-config.txt', 'neg-run.txt'):
+            first = next((l for l in (read(self.p(name)) or '').splitlines()
+                          if l.strip()), '')
+            if first.startswith('usage:'):
+                wrong.append('%s: %s' % (name, first.strip()))
+        if wrong:
+            self.add('tool_args', 'ERROR', 'the rig called the tool with '
+                     'arguments it does not take; ' + '; '.join(wrong))
+            return
 
         ids = read_env(self.p('ids.env'))
         devs = devices(self.p('devices.tsv'))

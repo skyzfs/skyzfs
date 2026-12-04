@@ -319,6 +319,33 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(lines['probe_original'][0], 'ERROR')
         self.assertEqual(code, 2)
 
+    def test_usage_is_the_rigs_and_step_2_is_not_judged(self):
+        for name in ('config.txt', 'run.txt', 'neg-config.txt', 'neg-run.txt'):
+            f = Facts()
+            try:
+                f.write(name, '\nusage: skyzfs-reguid run CONFIG MAJOR:MINOR ...\n')
+                f.write('run.rc', '2\n')
+                _, lines, code = f.judge()
+                self.assertEqual((lines['tool_args'][0], code), ('ERROR', 2), name)
+                self.assertIn(name, lines['tool_args'][1])
+                self.assertNotIn('tool_exit', lines)
+                self.assertNotIn('ctl_strace', lines)
+            finally:
+                f.close()
+
+    def test_usage_beside_a_trials_verdict(self):
+        self.f.write('run.txt', 'usage: skyzfs-reguid run ...\n')
+        self.f.write('trials.rc', '1\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['trials_exit'][0], lines['tool_args'][0], code),
+                         ('FAILED', 'ERROR', 1))
+
+    def test_usage_later_in_the_output_is_not_the_rigs(self):
+        self.f.write('run.txt', 'import ok\nusage: of the pool 12%\n')
+        _, lines, code = self.f.judge()
+        self.assertNotIn('tool_args', lines)
+        self.assertEqual(code, 0)
+
     def test_tool_failed(self):
         self.f.write('run.rc', '1\n')
         _, lines, code = self.f.judge()

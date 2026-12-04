@@ -183,6 +183,11 @@ echo $(( ($(date +%s%N) - t0) / 1000000 )) > "$OUT/suspend-ms.txt"
 if [ "$c1" != 0 ] || [ "$c2" != 0 ]; then rig_error "copy of the data device"; fi
 L_CLONE=$(losetup -f --show "$WORK/clone.img") || rig_error "losetup clone"
 L_NEG=$(losetup -f --show "$WORK/clone-neg.img") || rig_error "losetup clone-neg"
+# run identifies the clone by its device number (MAJOR:MINOR) and refuses
+# a leaf whose stat(2) gives another, so each run is given its clone's.
+D_CLONE=$(stat -L -c '%Hr:%Lr' "$L_CLONE") || rig_error "stat clone"
+D_NEG=$(stat -L -c '%Hr:%Lr' "$L_NEG") || rig_error "stat clone-neg"
+echo "clone $L_CLONE $D_CLONE neg $L_NEG $D_NEG" > "$OUT/clone-devno.txt"
 printf 'clone\tclone\t%s\t%s\n' "$L_CLONE" "$(majmin "$L_CLONE")" >> "$OUT/devices.tsv"
 printf 'neg\tclone-neg\t%s\t%s\n' "$L_NEG" "$(majmin "$L_NEG")" >> "$OUT/devices.tsv"
 udevadm settle || true
@@ -223,7 +228,7 @@ lim 600 unshare -m --propagation private sh -c '
     shift 5
     exec strace -f -ff -y -o "$strace" chroot "$root" /reguid run /config "$@"
 ' sh "$root" "$TOOL" "$WORK/config" "$L_CLONE" "$OUT/strace/run" \
-    "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
+    "$D_CLONE" "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
 echo $? > "$OUT/run.rc"
 blktrace_mark "reguid-rig: end"
 blktrace_off
@@ -265,7 +270,7 @@ sync
 echo 3 > /proc/sys/vm/drop_caches
 blktrace_on "$OUT/neg-ftrace.txt"
 lim 600 strace -f -ff -y -o "$OUT/neg-strace/run" "$UNG" run "$WORK/config-neg" \
-    "$pool_guid" "$neg_guid" "$NEG_NAME" > "$OUT/neg-run.txt" 2>&1
+    "$D_NEG" "$pool_guid" "$neg_guid" "$NEG_NAME" > "$OUT/neg-run.txt" 2>&1
 echo $? > "$OUT/neg-run.rc"
 blktrace_off
 sync
