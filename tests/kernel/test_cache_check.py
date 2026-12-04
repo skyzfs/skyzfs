@@ -73,9 +73,17 @@ def facts(point, **kw):
          'kill_log': kill_log, 'end_log': cc.read_log(log_text(end)), 'end_log_rc': '0',
          'end': dict(END, upload_bases_advanced=adv, upload_found_committed=found), 'written': 500, 'touched': 300,
          'written_1': 100, 'pre_drain': dict(PRE), 'serve2_log': 'skyzfsd: serving\n' + hook_line(point, kill_head),
-         'seed_sums': dict(SEED_SUMS), 'read_sums': dict(SEED_SUMS)}
+         'seed_sums': dict(SEED_SUMS), 'read_sums': dict(SEED_SUMS),
+         'kill_row': row_text(kill_head, 9, '1b' * 16), 'end_row': row_text(H[4], 20, '2c' * 16)}
     f.update(kw)
     return f
+
+
+def row_text(head, number, token, commit=None):
+    """node B's `row` as the rig records it: head, the row's cut, its
+    commit and its token (`none` for a row of version 2)."""
+    return (f'head\t{head}\t{number}\nrow\tuploaded\t{number}\t{number + 30}\nrow_commit\t{commit or head}\n'
+            f'row_token\t{token}\n')
 
 
 def verdicts(lines):
@@ -395,6 +403,36 @@ class FindingsOf211(unittest.TestCase):
         self.assertIn('1 extra', d)
 
 
+class KillRows(unittest.TestCase):
+    """kill_row_v3 and end_row_v3 (#218's review S4, its next look S5):
+    the kill courses' rows at the kill and at the end are of version 3."""
+
+    def test_each_point_reads_two_rows_of_version_3(self):
+        for point in FOUND:
+            v = verdicts(cc.judge_course(facts(point)))
+            self.assertEqual((v['kill_row_v3'], v['end_row_v3']), ('ok', 'ok'), point)
+
+    def test_each_row(self):
+        for key, fact, head in (('kill_row_v3', 'kill_row', H[2]), ('end_row_v3', 'end_row', H[4])):
+            for tok, want in (('none', 'FAILED'), ('missing', 'ERROR'), ('0a' * 15, 'ERROR')):
+                text = row_text(head, 9, tok) if tok != 'missing' else f'head\t{head}\t9\n'
+                v = verdicts(cc.judge_course(facts('swap:1', **{fact: text})))
+                self.assertEqual(v[key], want, (key, tok))
+                other = 'end_row_v3' if key == 'kill_row_v3' else 'kill_row_v3'
+                self.assertEqual(v[other], 'ok', (key, tok))
+            # Still the seed's: C committed nothing (course_uploads
+            # says so) is ERROR, else FAILED.
+            seed = row_text(H[0], 3, 'none')
+            self.assertEqual(verdicts(cc.judge_course(facts('swap:1', uploads_said=True, **{fact: seed})))[key],
+                             'ERROR')
+            self.assertEqual(verdicts(cc.judge_course(facts('swap:1', **{fact: seed})))[key], 'FAILED')
+
+    def test_the_token_is_in_the_line(self):
+        d = {k: x for k, _, x in cc.judge_course(facts('swap:1'))}
+        self.assertIn('1b' * 16, d['kill_row_v3'])
+        self.assertIn('2c' * 16, d['end_row_v3'])
+
+
 class Seen:
     def __init__(self, failed=None):
         self._failed, self.hung = failed, None
@@ -431,7 +469,10 @@ class Main(unittest.TestCase):
                  'c/base-ref.txt': f'ref\tcopied\thead\trig-base\t{H[0]}\n', 'snap-s9.sha256': sums,
                  'c/volume-1.txt': f'volume base={H[0]}\n', 'c/volume-2.txt': f'volume base={H[1]}\n',
                  'c/volume-4.txt': f'volume base={H[4]}\n', 'c/kill.tsv': 'swap:1\t137\thook\n',
-                 'c/kill-row.txt': f'head\t{H[2]}\t9\n',
+                 'c/kill-row.txt': f'head\t{H[2]}\t9\nrow\tuploaded\t9\t52\nrow_commit\t{H[2]}\n'
+                                   f'row_token\t{"1b" * 16}\n',
+                 'c/end-row.txt': f'head\t{H[4]}\t20\nrow\tuploaded\t20\t71\nrow_commit\t{H[4]}\n'
+                                  f'row_token\t{"2c" * 16}\n',
                  'c/kill-log.txt': log_text(chain((H[2], 12), (H[1], 10), (H[0], 5))),
                  'c/end-log.txt': log_text(chain((H[4], 20), (H[3], 15), (H[2], 12), (H[1], 10), (H[0], 5))),
                  'c/end-log.txt.rc': '0\n',
@@ -475,6 +516,28 @@ class Main(unittest.TestCase):
     def put(self, fn, d):
         with open(os.path.join(self.c, fn), 'w') as fh:
             fh.write(''.join(f'{k} {x}\n' for k, x in d.items()))
+
+    def test_the_rows_are_read_from_their_files(self):
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['kill_row_v3'], v['end_row_v3']), (0, 'ok', 'ok'))
+        with open(os.path.join(self.c, 'kill-row.txt'), 'w') as fh:
+            fh.write(row_text(H[2], 9, 'none'))
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['kill_row_v3'], v['end_row_v3']), (1, 'FAILED', 'ok'))
+        with open(os.path.join(self.c, 'end-row.txt'), 'w') as fh:
+            fh.write(f'head\t{H[4]}\t20\n')
+        rc, v = self.run_main()
+        self.assertEqual((v['kill_row_v3'], v['end_row_v3']), ('FAILED', 'ERROR'))
+
+    def test_a_row_still_the_seeds_rests_on_the_uploads_verdict(self):
+        with open(os.path.join(self.c, 'end-row.txt'), 'w') as fh:
+            fh.write(row_text(H[0], 3, 'none'))
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['end_row_v3']), (1, 'FAILED'))
+        with open(os.path.join(self.c, 'verdicts.tsv'), 'w') as fh:
+            fh.write('uploads\tserve 1 of the cache volume uploaded no cut in 300 s\n')
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['course_uploads'], v['end_row_v3']), (1, 'FAILED', 'ERROR'))
 
     def test_each_bound_counts_its_own_instances(self):
         # Serve 1: at most pid 9's 300 blocks.
@@ -541,7 +604,7 @@ class NoDescent(unittest.TestCase):
     def nf(self, **kw):
         f = {'seed_head': H[0], 'base_ref': H[0], 'vol1': H[0], 'seed_sums': dict(SEED_SUMS),
              'read_sums': dict(SEED_SUMS), 'moved': H[7], 'row_commit': H[7], 'c_row_token': '0a' * 16,
-             'c_row_head': H[5], 'seed_row_token': 'none',
+             'c_row_head': H[5], 'seed_row_token': 'none', 'seed_row_cut': True,
              'state': {'upload_state': 'no_descent', 'upload_eviction': 'stopped', 'upload_checked': 'no_descent'},
              'after_head': H[7]}
         f.update(kw)
@@ -550,7 +613,7 @@ class NoDescent(unittest.TestCase):
     def details(self, **kw):
         f = {'seed_head': H[0], 'base_ref': H[0], 'vol1': H[0], 'seed_sums': dict(SEED_SUMS),
              'read_sums': dict(SEED_SUMS), 'moved': H[7], 'row_commit': H[7], 'c_row_token': '0a' * 16,
-             'c_row_head': H[5], 'seed_row_token': 'none',
+             'c_row_head': H[5], 'seed_row_token': 'none', 'seed_row_cut': True,
              'state': {'upload_state': 'no_descent', 'upload_eviction': 'stopped', 'upload_checked': 'no_descent'},
              'after_head': H[7]}
         f.update(kw)
@@ -603,9 +666,13 @@ class NoDescent(unittest.TestCase):
     def test_the_seeds_row_is_not_cs_to_judge(self):
         """#218 review S3: when C committed nothing, the row node B read
         is still the seed's (version 2): no verdict on C's writer."""
-        got = self.nf(c_row_head=H[0], c_row_token='none')
+        got = self.nf(c_row_head=H[0], c_row_token='none', uploads_said=True)
         self.assertEqual(got['nodesc_row_v3'], 'ERROR')
-        self.assertIn('still the seed', self.details(c_row_head=H[0])['nodesc_row_v3'])
+        self.assertIn('still the seed', self.details(c_row_head=H[0], uploads_said=True)['nodesc_row_v3'])
+        # With no `uploads` verdict the course saw C upload: an upload
+        # counted whose commit is not head is the daemon's (#218's next
+        # look, S7).
+        self.assertEqual(self.nf(c_row_head=H[0], c_row_token='none')['nodesc_row_v3'], 'FAILED')
 
     def test_control_the_seeds_row_reads_no_token(self):
         """#218 review S1: on rows the daemon wrote, the check tells
@@ -614,6 +681,19 @@ class NoDescent(unittest.TestCase):
         self.assertEqual(self.nf(seed_row_token='ab' * 16)['ctl_row_v2'], 'FAILED')
         self.assertEqual(self.nf(seed_row_token='missing')['ctl_row_v2'], 'ERROR')
         self.assertEqual(self.nf(seed_row_token='ab' * 17)['ctl_row_v2'], 'ERROR')
+        # A seed row that names no cut and commit (row none, unreadable,
+        # version 1) reads row_token none too: not the control (#218's
+        # next look, S6).
+        self.assertEqual(self.nf(seed_row_cut=False)['ctl_row_v2'], 'ERROR')
+
+    def test_a_seed_row_names_a_cut_and_a_commit(self):
+        self.assertTrue(cc.row_names_cut(row_text(H[0], 3, 'none')))
+        for text in ('row\tnone\nrow_commit\tnone\nrow_token\tnone\n',
+                     'row\tunreadable\t0a0b\nrow_commit\tnone\nrow_token\tnone\n',
+                     f'head\t{H[0]}\t3\nrow\tuploaded\t3\t40\nrow_commit\tnone\nrow_token\tnone\n',
+                     f'head\t{H[0]}\t3\nrow\tuploaded\tx\t40\nrow_commit\t{H[0]}\nrow_token\tnone\n',
+                     f'head\t{H[0]}\t3\nrow_commit\t{H[0]}\nrow_token\tnone\n'):
+            self.assertFalse(cc.row_names_cut(text), text)
 
 
 class NoDescentMain(unittest.TestCase):
@@ -628,7 +708,7 @@ class NoDescentMain(unittest.TestCase):
         os.mkdir(self.c)
         sums = ''.join(f'{v}  {k}\n' for k, v in SEED_SUMS.items())
         files = {'c/seed-snap.txt': 's9\n', 'c/seed-read.sha256': sums, 'snap-s9.sha256': sums,
-                 'c/seed-row.txt': f'head\t{H[0]}\t3\nrow_commit\t{H[0]}\nrow_token\tnone\n',
+                 'c/seed-row.txt': f'head\t{H[0]}\t3\nrow\tuploaded\t3\t40\nrow_commit\t{H[0]}\nrow_token\tnone\n',
                  'c/base-ref.txt': f'ref\tcopied\thead\trig-base\t{H[0]}\n',
                  'c/volume-1.txt': f'volume base={H[0]}\n',
                  'c/nodesc-row.txt': f'head\t{H[5]}\t11\nrow_commit\t{H[5]}\nrow_token\t{self.TOKEN}\n',
@@ -675,6 +755,29 @@ class NoDescentMain(unittest.TestCase):
         rc, v = self.run_main()
         self.assertEqual((rc, v['ctl_row_v2'][0]), (1, 'FAILED'))
 
+    def test_a_seed_row_with_no_cut_is_not_the_control(self):
+        """#218's next look, S6: node B prints row_token none for a row
+        that is none, unreadable or of version 1 too."""
+        for text in ('row\tnone\nrow_commit\tnone\nrow_token\tnone\n',
+                     'row\tunreadable\t0a0b\nrow_commit\tnone\nrow_token\tnone\n',
+                     f'head\t{H[0]}\t3\nrow\tuploaded\t3\t40\nrow_commit\tnone\nrow_token\tnone\n'):
+            self.write('seed-row.txt', f'head\t{H[0]}\t3\n' + text if not text.startswith('head') else text)
+            rc, v = self.run_main()
+            self.assertEqual((rc, v['ctl_row_v2'][0]), (2, 'ERROR'), text)
+
+    def test_cs_row_still_the_seeds(self):
+        """#218's next look, S7: the row read before node B's commit is
+        the seed's. With the course's `uploads` verdict, C committed
+        nothing: ERROR beside course_uploads FAILED. Without it, FAILED."""
+        with open(os.path.join(self.c, 'seed-row.txt')) as fh:
+            seed = fh.read()
+        self.write('nodesc-row.txt', seed)
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['nodesc_row_v3'][0]), (1, 'FAILED'))
+        self.write('verdicts.tsv', 'uploads\tthe cache volume uploaded no cut in 300 s with a writer on the pool\n')
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['course_uploads'][0], v['nodesc_row_v3'][0]), (1, 'FAILED', 'ERROR'))
+
 
 class NoDescentMainOf211(unittest.TestCase):
     """main() on a cnodesc directory (N3 of the review of #211): the
@@ -689,7 +792,7 @@ class NoDescentMainOf211(unittest.TestCase):
         os.mkdir(self.c)
         sums = ''.join(f'{v}  {k}\n' for k, v in SEED_SUMS.items())
         files = {'c/seed-snap.txt': 's9\n', 'c/seed-read.sha256': sums,
-                 'c/seed-row.txt': f'head\t{H[0]}\t3\nrow_commit\t{H[0]}\nrow_token\tnone\n',
+                 'c/seed-row.txt': f'head\t{H[0]}\t3\nrow\tuploaded\t3\t40\nrow_commit\t{H[0]}\nrow_token\tnone\n',
                  'c/nodesc-row.txt': f'head\t{H[7]}\t4\nrow_commit\t{H[7]}\nrow_token\t{"0a" * 16}\n',
                  'c/base-ref.txt': f'ref\tcopied\thead\trig-base\t{H[0]}\n', 'snap-s9.sha256': sums,
                  'c/volume-1.txt': f'volume base={H[0]}\n', 'c/moved.txt': f'head\t{H[7]}\n',

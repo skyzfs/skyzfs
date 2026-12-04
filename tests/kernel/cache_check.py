@@ -87,6 +87,15 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   a few thousand blocks. Where serve 3 counted a mismatch, INFO.
 - at_rest: serve 3 at the end: upload_state idle, no cut held,
   upload_checked not no_descent, upload_eviction allowed.
+- kill_row_v3, end_row_v3: the row at the kill (kill-row.txt, serve 1's
+  last row: the course waits for serve 1's upload before the kill) and
+  at the end (end-row.txt, serve 3's) are of version 3 and name a
+  token, as a cache volume's head swap writes it (#212; #218's review,
+  S4 and S5). As nodesc_row_v3: FAILED for `row_token none`, ERROR for
+  no row_token line or a malformed one; a row whose head is still the
+  seed's is ERROR where course_uploads says C uploaded nothing, and
+  FAILED where it does not (the status counted an upload whose commit
+  is not head).
 - nodeb_head: node B imports head read-only and finds the snapshot cend
   with the files node A's cend held; every copy of every block passes.
 - ctl_whole_base: node B on rig-base, the seed's head, must not find
@@ -103,12 +112,15 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   commit, C's own, is of version 3 and names a token, as a cache
   volume's head swap writes it since #212: FAILED for `row_token none`;
   ERROR where node B printed no row_token line or one that is not 32 hex
-  digits, and where that row is still the seed's: C committed nothing,
-  course_uploads says so, and no row of C's is there to judge),
-  ctl_row_v2 (the seed's row, an ordinary volume's upload, must read
-  `row_token none`: CAUGHT, so the check is seen to tell a version 2
-  row from a version 3 one on rows the daemon wrote; FAILED where it
-  names a token; ERROR with no row_token line).
+  digits, and where that row is still the seed's while course_uploads
+  says C committed nothing; FAILED where it is still the seed's and
+  course_uploads does not say so), ctl_row_v2 (the seed's row, an
+  ordinary volume's upload, must read `row_token none`: CAUGHT, so the
+  check is seen to tell a version 2 row from a version 3 one on rows the
+  daemon wrote; FAILED where it names a token; ERROR with no row_token
+  line, and where the seed's row names no cut and commit: `row none`,
+  an unreadable row or one of version 1 is not an ordinary volume's
+  upload, and reads `row_token none` all the same).
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
 The clone courses (clplain, clkill, clrefuse; clone-record.sh) are
@@ -409,6 +421,10 @@ def judge_course(f):
         bad.append('upload_checked no_descent')
     if st.get('upload_eviction') != 'allowed':
         bad.append(f'upload_eviction {st.get("upload_eviction")}')
+    for key, what, row in (('kill_row_v3', 'the row at the kill', f['kill_row']),
+                           ('end_row_v3', 'the row at the end', f['end_row'])):
+        out.append(judge_row_v3(key, what, row_token(row), read_head(row), f['seed_head'],
+                                f.get('uploads_said', False)))
     out.append(('at_rest', 'FAILED' if bad else 'ok',
                 '; '.join(bad) if bad else 'idle, nothing held, eviction allowed, upload_checked '
                 f'{st.get("upload_checked")}'))
@@ -563,19 +579,13 @@ def judge_nodesc(f):
                     f'{short(f.get("row_commit"))}: the course does not tell exact descent from the walk'))
     else:
         out.append(('nodesc_moved', 'ok', f'node B\'s commit {short(m)}, and its row names it'))
-    tok = f.get('c_row_token', 'missing')
-    if f.get('c_row_head') == f['seed_head']:
-        out.append(('nodesc_row_v3', 'ERROR', f'the row before node B\'s commit is still the seed\'s, head '
-                    f'{short(f["seed_head"])}: C committed nothing, and no row of C\'s is there to judge'))
-    elif re.fullmatch(r'[0-9a-f]{32}', tok):
-        out.append(('nodesc_row_v3', 'ok', f'C\'s row before node B\'s commit is of version 3, token {tok}'))
-    elif tok == 'none':
-        out.append(('nodesc_row_v3', 'FAILED', 'C\'s row before node B\'s commit names no token: not of version 3, '
-                    'as a cache volume\'s head swap writes it'))
-    else:
-        out.append(('nodesc_row_v3', 'ERROR', token_said(tok)))
+    out.append(judge_row_v3('nodesc_row_v3', 'C\'s row before node B\'s commit', f.get('c_row_token', 'missing'),
+                            f.get('c_row_head'), f['seed_head'], f.get('uploads_said', False)))
     seed_tok = f.get('seed_row_token', 'missing')
-    if seed_tok == 'none':
+    if seed_tok == 'none' and not f.get('seed_row_cut'):
+        out.append(('ctl_row_v2', 'ERROR', 'the seed\'s row names no cut and commit (row none, unreadable, or of '
+                                           'version 1): not an ordinary volume\'s upload to read the version of'))
+    elif seed_tok == 'none':
         out.append(('ctl_row_v2', 'CAUGHT', 'the seed\'s row, an ordinary volume\'s upload, reads row_token none'))
     elif re.fullmatch(r'[0-9a-f]{32}', seed_tok):
         out.append(('ctl_row_v2', 'FAILED', f'the seed\'s row names token {seed_tok}: an ordinary volume\'s row of '
@@ -604,6 +614,37 @@ def judge_nodesc(f):
                     f'head 20 s on {short(f["after_head"])}, node B\'s commit {short(m)}'
                     + ('' if ok else ': the cache volume committed onto a head not of its base')))
     return out
+
+
+def judge_row_v3(key, what, tok, head, seed_head, uploads_said):
+    """A row of the cache volume's that must be of version 3: (key,
+    verdict, detail). WHAT names the row; TOK its row_token (row_token());
+    HEAD its head; UPLOADS_SAID whether the course recorded the verdict
+    `uploads` (C uploaded nothing)."""
+    if head == seed_head:
+        if uploads_said:
+            return key, 'ERROR', (f'{what} is still the seed\'s, head {short(seed_head)}: C committed nothing, '
+                                  'course_uploads says so, and no row of C\'s is there to judge')
+        return key, 'FAILED', (f'{what} is still the seed\'s, head {short(seed_head)}, though the course saw C '
+                               'upload: an upload counted whose commit is not head')
+    if re.fullmatch(r'[0-9a-f]{32}', tok):
+        return key, 'ok', f'{what} is of version 3, token {tok}'
+    if tok == 'none':
+        return key, 'FAILED', f'{what} names no token: not of version 3, as a cache volume\'s head swap writes it'
+    return key, 'ERROR', token_said(tok)
+
+
+def row_names_cut(text):
+    """node B's row -> whether it names a cut (a `row STATE NUMBER GROUP`
+    line) and a commit (`row_commit` of 64 hex digits)."""
+    cut = commit = False
+    for ln in text.splitlines():
+        p = ln.split('\t')
+        if p[0] == 'row' and len(p) == 4 and p[2].isdigit():
+            cut = True
+        elif p[0] == 'row_commit' and len(p) == 2 and HEX64.fullmatch(p[1]):
+            commit = True
+    return cut and commit
 
 
 def token_said(tok):
@@ -655,7 +696,8 @@ def text(cdir, fn, must=True):
 def start_facts(rdir, cdir):
     snap = text(cdir, 'seed-snap.txt').strip()
     read = text(cdir, 'seed-read.sha256', must=False)
-    return {'seed_head': read_head(text(cdir, 'seed-row.txt')),
+    said = {pin for pin, _ in read_verdicts(text(cdir, 'verdicts.tsv', must=False) or '')}
+    return {'seed_head': read_head(text(cdir, 'seed-row.txt')), 'uploads_said': 'uploads' in said,
             'base_ref': read_copied(text(cdir, 'base-ref.txt')),
             'vol1': read_volume(text(cdir, 'volume-1.txt')),
             'seed_sums': read_sums(text(rdir, f'snap-{snap}.sha256')),
@@ -680,6 +722,7 @@ def kill_facts(rdir, cdir, name, dev_bytes):
     f.update(point=COURSES[name], vol2=vol2, vol2_said=vol2_said,
              vol4=read_volume(text(cdir, 'volume-4.txt')), kill=read_kill(text(cdir, 'kill.tsv')),
              kill_head=read_head(text(cdir, 'kill-row.txt')), kill_log=read_log(text(cdir, 'kill-log.txt')),
+             kill_row=text(cdir, 'kill-row.txt'), end_row=text(cdir, 'end-row.txt'),
              end_log=read_log(text(cdir, 'end-log.txt')),
              end_log_rc=text(cdir, 'end-log.txt.rc').strip(),
              end=read_status(text(cdir, 'end-status.txt')),
@@ -704,7 +747,7 @@ def nodesc_facts(rdir, cdir):
         if p[0] == 'row_commit' and len(p) == 2 and HEX64.fullmatch(p[1]):
             row_commit = p[1]
     f.update(moved=moved, row_commit=row_commit, c_row_token=row_token(row), c_row_head=read_head(row),
-             seed_row_token=row_token(text(cdir, 'seed-row.txt')),
+             seed_row_token=row_token(text(cdir, 'seed-row.txt')), seed_row_cut=row_names_cut(text(cdir, 'seed-row.txt')),
              state=read_status(text(cdir, 'nodesc-status.txt')), after_head=read_head(text(cdir, 'row-after.txt')))
     return f
 
