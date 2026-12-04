@@ -141,27 +141,38 @@ is "cache_log: 0 and 4 kept with their code, 5 the rig's error with node B's wor
 # cnodesc against fakes: node B's commit is taken again while the row
 # moves, the row is then put guarded by the row the commit read, and the
 # status is read until no_descent.
-run_nodesc() { # moves-failing setrow-rc status-reads-before-no_descent
+run_nodesc() { # moves-failing setrow-rc status-reads-before-no_descent [ROW]
+    # ROW: what node B's row says before the commit (else a row with a
+    # cut, a new one each read); with it, rig_error, cache_verdict and
+    # cache_judged are the scripts' own.
     rm -rf "${T:?}/n"; mkdir -p "$T/n"
     (
         set -euo pipefail
         RECS=""; CACHE_NAMED=""; UPLOAD=1
         . "$SCRIPT"
         eval "$(sed -n '/^rowcut() {/p; /^skey() {/p' "$CUT")"
-        RDIR=$T/n; NAME=cnodesc; POOL=p
+        RDIR=$T/n; NAME=cnodesc; POOL=p; OUT=$T/n; ROW=${4:-}
         FAILS=$1; SETRC=$2; ND=$3; reads=0; rows=0
         log() { :; }
-        rig_error() { echo "rig_error: $*" >> "$T/n/steps"; exit 2; }
         step() { echo "$*" >> "$T/n/steps"; }
+        if [ -n "$ROW" ]; then
+            eval "$(sed -n '/^rig_error() {$/,/^}$/p' "$CUT")"
+        else
+            rig_error() { echo "rig_error: $*" >> "$T/n/steps"; exit 2; }
+            cache_verdict() { step "verdict $1"; }
+        fi
         cache_seed() { step seed; }
         cache_begin() { step begin; }
         cache_writer() { step writer; }
         cache_writer_end() { step writer-end; }
         cache_uploaded() { step "uploaded $1"; }
-        cache_verdict() { step "verdict $1"; }
         z() { step "z $2 $3"; }
         drain() { : > "$RDIR/$1"; step "drain $1"; }
-        nbrow() { rows=$((rows + 1)); printf 'row\taaaa\t%s\t7\n' "$rows" > "$RDIR/$1"; step "row $1 $rows"; }
+        nbrow() {
+            rows=$((rows + 1))
+            if [ -n "$ROW" ]; then printf '%b\n' "$ROW" > "$RDIR/$1"; else printf 'row\taaaa\t%s\t7\n' "$rows" > "$RDIR/$1"; fi
+            step "row $1 $rows"
+        }
         guarded() {
             local f=$1 row=$2; shift 2
             step "guarded $row $*"; : > "$RDIR/$f"
@@ -200,6 +211,16 @@ is "cnodesc: a row that moved before its put is the rig's error, and nothing aft
 run_nodesc 5 0 0
 is "cnodesc: five moves in a row is the rig's error" \
     "$(cat "$T/n/rc")|$(grep -c '^rig_error: node B.s commit found the row moved five times' "$T/n/steps")" "2|1"
+
+# A row that names no cut before node B's commit (the review of #220,
+# D2): kept in c/, the course's verdict, and the recording ends 1, not
+# 2, with nothing of node B's commit tried.
+for row in 'row\tnone' "row\tunreadable\t$(printf 'ab%.0s' {1..32})"; do
+    run_nodesc 0 0 0 "$row"
+    is "cnodesc: $(printf '%b' "$row" | cut -f2) before node B's commit is the course's verdict, and ends 1" \
+        "$(cat "$T/n/rc")|$(cut -f1 "$T/n/c/verdicts.tsv" 2>&1)|$(cat "$T/n/c/nodesc-row.txt" 2>&1)|$(grep -c '^guarded' "$T/n/steps")|$(cut -f2 "$T/n/recordings.tsv")" \
+        "1|nodesc_row|$(printf '%b' "$row")|0|rig error"
+done
 
 # The points.
 (

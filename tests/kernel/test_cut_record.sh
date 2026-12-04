@@ -8,6 +8,9 @@
 # shellcheck disable=SC2016
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT=$HERE/cut-record.sh
+# The tests' own directory, for the uses below a subshell that sets HERE
+# (phangup_with) in shellcheck's eyes (SC2031).
+KDIR=$HERE
 if ! T=$(mktemp -d) || [ -z "$T" ] || [ ! -d "$T" ]; then echo "no temporary directory"; exit 2; fi
 trap 'rm -rf "$T"' EXIT
 fails=0
@@ -832,13 +835,18 @@ E="lim 120 env LC_ALL=C zpool export p;"
 is "export_pool: exported at once" "$(exports)" "end;${E}done"
 is "export_pool: busy once, then exported" "$(exports "$B")" "end;${E}held 1 1;sleep 1;${E}done"
 is "export_pool: busy at every try" "$(exports "$B" "$B" "$B" "$B" "$B")" \
-    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}rig_error zpool export p failed (status 1, after 4 busy refusals)"
+    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}held 5 -;rig_error zpool export p failed (status 1, still busy after 5 refusals)"
 is "export_pool: any other failure is the rig's at once" "$(exports "1:cannot export 'p': no such pool")" \
     "end;${E}rig_error zpool export p failed (status 1)"
 is "export_pool: a time limit is the rig's at once" "$(exports "124:")" \
     "end;${E}rig_error zpool export p failed (status 124)"
 is "export_pool: busy, then another failure" "$(exports "$B" "1:cannot export 'p': I/O error")" \
-    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, after one busy refusal)"
+    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, after one busy refusal and then another failure)"
+# "still busy" only where the last try was refused (the review of #226, D3).
+is "export_pool: busy twice, then a time limit" "$(exports "$B" "$B" "124:")" \
+    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}rig_error zpool export p failed (status 124, after 2 busy refusals and then another failure)"
+is "export_pool: busy, another failure, busy is not tried again" "$(exports "$B" "1:cannot export 'p': I/O error" "$B")" \
+    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, after one busy refusal and then another failure)"
 # Only the export's own refusal is tried again (the review of #222, S1).
 is "export_pool: an unmount's busy is the rig's at once" \
     "$(exports "1:cannot unmount '/p': pool or dataset is busy")" \
@@ -861,58 +869,411 @@ held=$(
     log() { echo "log $*"; }
     lim() { shift; "$@"; }
     eval "$heldfn"; eval "$mountsfn"
-    export_held 2 4 | sed 's/; ZFS commands: .*//'
-    cut -f1-5 "$RDIR/export-busy.tsv"
+    EXPORT_TRY_AT=1700.25 EXPORT_RETURNED_AT=1700.5 export_held 2 4 | sed 's/; ZFS commands: .*//'
+    EXPORT_TRY_AT='' EXPORT_RETURNED_AT='' export_held 5 - | sed 's/; ZFS commands: .*//'
+    cut -f1-5,7,8 "$RDIR/export-busy.tsv"
     awk -F '\t' '{ print NF }' "$RDIR/export-busy.tsv"
 )
+# N8 of #226's review: a tab in a ZFS command's arguments is not a field.
+# shellcheck disable=SC2034,SC2329
+tabbed=$(
+    set -euo pipefail
+    RDIR=$T/ht; mkdir -p "$RDIR"; POOL=skz-no-such-pool-$$; SESSION=3; NAME=rec
+    log() { :; }
+    lim() { shift; "$@"; }
+    ps() { printf '  42  7 zpool zpool export\tskzcut\n'; }
+    eval "$heldfn"; eval "$mountsfn"
+    EXPORT_TRY_AT=1.0 EXPORT_RETURNED_AT=2.0 export_held 1 1
+    awk -F '\t' '{ print NF "|" $6 "|" $8 }' "$RDIR/export-busy.tsv"
+)
+is "export_held: a tab in a command's arguments is a space" "$tabbed" "8| 42 7 zpool zpool export skzcut |2.0"
+# The try's start (Codex on f4ed019) and its return (Codex on 5ff5d74)
+# are the last two fields, - where unknown; the last refusal has no wait
+# after it.
 is "export_held: the line and the log" "$held" \
     "log rec: export of skz-no-such-pool-$$ busy (try 2), again in 4 s; mounts: none; open in them: none
-3	2	4	none	none
-6"
+log rec: export of skz-no-such-pool-$$ busy (try 5), no try after it; mounts: none; open in them: none
+3	2	4	none	none	1700.25	1700.5
+3	5	-	none	none	-	-
+8
+8"
 
-# A mount that nothing has open: fuser ends 1, and export_held still
-# writes its line and returns under set -e (the review of #222, D1).
-# shellcheck disable=SC2034,SC2329
-held=$(
-    set -euo pipefail
-    RDIR=$T/h2; mkdir -p "$RDIR"; POOL=p; SESSION=1; NAME=rec
-    log() { :; }
-    eval "$heldfn"
-    pool_mounts() { echo /; }
-    lim() { shift; "$@"; }
-    fuser() { echo "                     USER        PID ACCESS COMMAND"; return 1; }
-    ps() { return 1; }
-    export_held 1 1
-    echo returned
-    cut -f1-6 "$RDIR/export-busy.tsv"
-)
-is "export_held: fuser and ps that fail do not end it" "$held" "returned
-1	1	1	/ 	/: ; 	none"
-
-# What export_held records (the review of #222, S4): fuser's users of a
-# mount that is there, "gone" for one that is not, and only the ZFS
-# commands among the processes, each under lim.
-mkdir -p "$T/hm/live"
-# shellcheck disable=SC2034,SC2329
-held=$(
-    set -euo pipefail
-    RDIR=$T/h3; mkdir -p "$RDIR"; POOL=p; SESSION=2; NAME=rec
-    log() { :; }
-    eval "$heldfn"
-    pool_mounts() { printf '%s\n' "$T/hm/live" "$T/hm/gone"; }
-    lim() { echo "lim $2" >> "$RDIR/lims"; shift; "$@"; }
-    fuser() { printf '%s\n' "                     USER        PID ACCESS COMMAND" "$2:   root   4242 ..c.. zfs"; }
-    ps() { printf '%s\n' " 4242 7 zfs zfs list -t snapshot" " 4300 9 bash bash -c sleep" " 4301 2 zpool zpool sync p"; }
-    export_held 1 1
-    cut -f5,6 "$RDIR/export-busy.tsv"
-    sort -u "$RDIR/lims" | tr '\n' ' '
-)
-is "export_held: users, a gone mount, the ZFS commands, each under lim" "$held" \
-    "$T/hm/live: $T/hm/live: root 4242 ..c.. zfs ; $T/hm/gone: gone; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p 
-lim fuser lim ps "
+# export_held with the real lim.sh and stand-in programs on PATH, since
+# fuser runs in a shell of its own (the review of #220, D3): mountpoint
+# ends 0 for the mount points under $T/hm/m*, 32 for $T/hm/plain and 1
+# for any other path; fuser writes its PIDs to stdout and the rest to
+# stderr, as psmisc does, and ends FUSER_RC; ps prints PS_OUT and ends
+# PS_RC. LIMITS names the programs whose lim reaches its limit (124, with
+# what they had written). -> the line's fields 5 and 6, then the
+# programs lim ran.
+mkdir -p "$T/hm/bin" "$T/hm/m1" "$T/hm/plain"
+cat > "$T/hm/bin/mountpoint" <<'SH'
+#!/bin/bash
+case $2 in */hm/m*) exit 0 ;; */hm/plain) exit 32 ;; *) exit 1 ;; esac
+SH
+cat > "$T/hm/bin/fuser" <<'SH'
+#!/bin/bash
+printf '%s\n' "                     USER        PID ACCESS COMMAND" >&2
+printf '%s:' "$2" >&2
+printf '%s\n' "               root     kernel mount $2" >&2
+printf '%s' "                     root     " >&2
+printf ' %s' 4242
+printf '%s\n' " ..c.. zfs" >&2
+exit "${FUSER_RC:-0}"
+SH
+cat > "$T/hm/bin/ps" <<'SH'
+#!/bin/bash
+printf '%s' "${PS_OUT:-}"
+exit "${PS_RC:-0}"
+SH
+chmod +x "$T/hm/bin/mountpoint" "$T/hm/bin/fuser" "$T/hm/bin/ps"
+held_real() { # MOUNT... (env FUSER_RC, PS_OUT, PS_RC, LIMITS)
+    # shellcheck disable=SC2034,SC2329
+    (
+        set -euo pipefail
+        RDIR=$T/hr; rm -rf "$RDIR"; mkdir -p "$RDIR"; POOL=p; SESSION=2; NAME=rec
+        PATH=$T/hm/bin:$PATH
+        export FUSER_RC PS_OUT PS_RC
+        log() { :; }
+        # shellcheck source=tests/lib/lim.sh
+        . "$KDIR/../lib/lim.sh"
+        eval "$(declare -f lim | sed '1s/^lim /lim_real /')"
+        lim() {
+            local p=$2
+            [ "$p" != bash ] || p='fuser'
+            echo "$p" >> "$RDIR/lims"
+            # At the limit, lim passes on what the program had written.
+            case " ${LIMITS:-} " in *" $p "*) "${@:2}" 2>/dev/null || true; return 124 ;; esac
+            lim_real "$@"
+        }
+        eval "$heldfn"
+        # The stand-in pool_mounts gives the MOUNTs, whatever it is asked.
+        eval "pool_mounts() { printf '%s\n' $(printf '%q ' "$@"); }"
+        export_held 1 1
+        echo returned
+        cut -f5,6 "$RDIR/export-busy.tsv"
+        sort -u "$RDIR/lims" | tr '\n' ' '
+    )
+}
+PSL=$(printf '%s\n' " 4242 7 zfs zfs list -t snapshot" " 4300 9 bash bash -c sleep" " 4301 2 zpool zpool sync p")
+is "export_held: fuser's PIDs kept, a plain directory and a gone path not handed to fuser, the ZFS commands" \
+    "$(PS_OUT=$PSL held_real "$T/hm/m1" "$T/hm/plain" "$T/hm/gone")" \
+    "returned
+$T/hm/m1: $T/hm/m1: root kernel mount $T/hm/m1 root 4242 ..c.. zfs ; $T/hm/plain: not mounted; $T/hm/gone: gone; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p 
+fuser mountpoint ps "
+# fuser and ps that fail (fuser ends 1 when nothing has the mount open)
+# do not end it under set -e (the review of #222, D1).
+is "export_held: fuser and ps that fail do not end it" \
+    "$(FUSER_RC=1 PS_RC=1 held_real "$T/hm/m1")" \
+    "returned
+$T/hm/m1: $T/hm/m1: root kernel mount $T/hm/m1 root 4242 ..c.. zfs ; 	none
+fuser mountpoint ps "
+# A limit reached is written as such (#222's N6), with what came before it.
+is "export_held: a limit at mountpoint, fuser or ps is written" \
+    "$(LIMITS="mountpoint" PS_OUT=$PSL held_real "$T/hm/m1" | sed -n 2p)|$(LIMITS="fuser ps" PS_OUT=$PSL held_real "$T/hm/m1" | sed -n 2p)" \
+    "$T/hm/m1: limit; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p |$T/hm/m1: $T/hm/m1: root kernel mount $T/hm/m1 root 4242 ..c.. zfs limit; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p limit"
+# Under the real lim, fuser in two streams loses its PIDs (D3): the
+# stand-in shows it, so the test above would see the old call.
+# shellcheck source=tests/lib/lim.sh
+is "the stand-in fuser loses its PIDs in two streams under lim" \
+    "$( . "$KDIR/../lib/lim.sh"; lim 30 "$T/hm/bin/fuser" -vm /x 2>&1 | tail -n +2 | tr -s ' \n' ' ')" \
+    "/x: root kernel mount /x root ..c.. zfs "
 
 # zpool's own words reach the log at each try (S4).
 is "export_pool: zpool's refusal is in the log" "$(exports_said "$B")" "cannot export 'p': pool is busy"
+
+# The busy course (by name only): its check and its hook, on files as
+# the course leaves them.
+bcheck=$(sed -n '/^busy_mark() {$/,/^}$/p; /^busy_check() {$/,/^}$/p' "$SCRIPT")
+bfail=$(sed -n '/^busy_failed() {$/,/^}$/p' "$SCRIPT")
+is "busy_check and busy_failed are in the script" "$([ -n "$bcheck" ] && [ -n "$bfail" ] && echo yes)" yes
+# DIR REFUSED HELD RELEASED EXPORTED [RELEASING]: busy_check's status
+# and lines (RELEASING is RELEASED less 0.1 unless given). The rows'
+# tries began at BUSY_AT (one time per row), else at 100.5, 101.0, ...,
+# and returned at BUSY_BACK (one per row), else 0.25 s after they began.
+# EXPORTED is when the successful try returned; it began at
+# BUSY_EXPORT_AT, else 0.25 s before. BUSY_EXPORTED replaces the whole
+# file busy-exported.
+busy_case() {
+    local d=$T/busy/$1 k t b
+    rm -rf "$d"; mkdir -p "$d"
+    # shellcheck disable=SC2206  # the times are words
+    local at=(${BUSY_AT:-})
+    # shellcheck disable=SC2206  # the times are words
+    local back=(${BUSY_BACK:-})
+    for k in $(seq 1 "$2"); do
+        t=${at[$((k - 1))]:-$(awk -v k="$k" 'BEGIN { printf "%.1f", 100 + k / 2 }')}
+        b=${back[$((k - 1))]:-$(awk -v t="$t" 'BEGIN { if (t ~ /^[0-9.]+$/) printf "%.2f", t + 0.25; else print "-" }')}
+        printf '1\t%s\t1\tmounts\tusers\tprocs\t%s\t%s\n' "$k" "$t" "$b" >> "$d/export-busy.tsv"
+    done
+    [ "$3" = - ] || echo "$3" > "$d/busy-held"
+    [ "$4" = - ] || echo "$4" > "$d/busy-released"
+    if [ -n "${BUSY_EXPORTED+x}" ]; then printf '%s' "$BUSY_EXPORTED" > "$d/busy-exported"
+    elif [ "$5" != - ]; then
+        printf '%s\t%s\n' "${BUSY_EXPORT_AT:-$(awk -v e="$5" 'BEGIN { printf "%.2f", e - 0.25 }')}" "$5" > "$d/busy-exported"
+    fi
+    if [ -n "${6:-}" ]; then [ "$6" = - ] || echo "$6" > "$d/busy-releasing"
+    elif [ "$4" != - ]; then awk -v r="$4" 'BEGIN { printf "%.1f\n", r - 0.1 }' > "$d/busy-releasing"; fi
+    (
+        eval "$bcheck"
+        rc=0; busy_check busy "$d" rec - 0 || rc=$?
+        echo "$rc|$(cut -f1,2 "$d/results.tsv" | tr '\t\n' ': ')"
+    )
+}
+is "busy_check: refused, exported after the holder let go" "$(busy_case a 3 100.0 106.0 107.2)" \
+    "0|busy_refused:PASS busy_after_release:PASS busy_record:INFO "
+# S1 of #226's review: busy_check ends 0 or 2, never 1.
+is "busy_check: no refusal is the rig's error, and the retry is NA" "$(busy_case b 0 100.0 106.0 106.1)" \
+    "2|busy_refused:ERROR busy_after_release:NA busy_record:INFO "
+is "busy_check: no refusal says how long the export took" "$(busy_case b 0 100.0 106.0 106.5 >/dev/null; sed -n 2p "$T/busy/b/results.tsv")" \
+    "busy_after_release	NA	no refusal, so no retry: the export ended 6.5 s after the hold and 0.5 s after the release"
+is "busy_check: exported after refusals while still held is the rig's error" "$(busy_case c 1 100.0 106.0 103.0)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+# Without the hold's marks no refusal is shown to be the handler's.
+is "busy_check: no time is the rig's error" \
+    "$(busy_case d 2 100.0 - 107.0)|$(busy_case e 2 100.0 106.0 -)|$(busy_case e2 2 - 106.0 107.0)|$(busy_case e3 2 100.0 106.0 107.0 -)" \
+    "2|busy_refused:ERROR busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:ERROR busy_after_release:ERROR busy_record:INFO |2|busy_refused:ERROR busy_after_release:ERROR busy_record:INFO "
+# S2: an export between the clear's two marks is neither.
+is "busy_check: exported while the handler was being cleared is the rig's error" \
+    "$(busy_case g 2 100.0 106.0 105.5 105.0)" "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+is "busy_check: the line says between the marks" "$(busy_case g 2 100.0 106.0 105.5 105.0 >/dev/null; sed -n 2p "$T/busy/g/results.tsv" | cut -f3)" \
+    "exported by a try begun 0.8 s before the clear returned and returned after its first mark: neither before nor after, the rig's error"
+# D10 of #226's review (Codex on f5a21bc): only a try begun at or after
+# the clear returned shows the retry; one begun before it that returned
+# after the clear's first mark is neither, and "before the clear" is
+# judged by the try's return.
+is "busy_check: a successful try begun before the clear returned is the rig's error, whenever it returned" \
+    "$(BUSY_EXPORT_AT=105.8 busy_case q 2 100.0 106.0 107.0)|$(BUSY_EXPORT_AT=104.0 busy_case q2 2 100.0 106.0 109.0)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+# The review of #226, N11: which of the two errors each is.
+is "busy_check: begun before the clear and returned after its first mark is neither; returned before it is before" \
+    "$(BUSY_EXPORT_AT=104.0 busy_case q3 2 100.0 106.0 109.0 >/dev/null; sed -n 2p "$T/busy/q3/results.tsv" | cut -f3 | cut -c1-39)|$(BUSY_EXPORT_AT=104.0 busy_case q4 2 100.0 106.0 105.0 >/dev/null; sed -n 2p "$T/busy/q4/results.tsv" | cut -f3 | cut -c1-12)" \
+    "exported by a try begun 2.0 s before th|exported 0.9"
+# N10: a clear's mark that is not a number is no time, not a PASS.
+# 1e2 is a number to awk (100) and would pass as a clear before the try.
+# D12 (the review of #226; Codex on 249c994): the holder's marks out of
+# order show no order. Codex's case: a clear begun at 105.0 whose return
+# reads 102.5, and an export from 103.0 to 104.0 that would otherwise pass.
+is "busy_check: the holder's marks out of order are the rig's error" \
+    "$(BUSY_AT=101.0 BUSY_BACK=102.0 BUSY_EXPORT_AT=103.0 busy_case o1 1 100.0 102.5 104.0 105.0)|$(busy_case o2 2 105.95 106.0 107.2 105.9 >/dev/null; sed -n 2p "$T/busy/o2/results.tsv" | cut -f1-3 | cut -c1-60)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |busy_after_release	ERROR	the holder's marks are out of order"
+is "busy_check: an empty or non-numeric busy-released is no time" \
+    "$(busy_case x 2 100.0 '' 107.2 106.0 >/dev/null; sed -n 2p "$T/busy/x/results.tsv" | cut -f1-3 | cut -c1-34)|$(busy_case x2 2 100.0 1e2 107.2 106.0 >/dev/null; sed -n 2p "$T/busy/x2/results.tsv" | cut -f1-3 | cut -c1-34)" \
+    "busy_after_release	ERROR	no time (|busy_after_release	ERROR	no time ("
+is "busy_check: a successful try begun as the clear returned passes, and says when it began and returned" \
+    "$(BUSY_EXPORT_AT=106.0 busy_case r 2 100.0 106.0 107.0 >/dev/null; sed -n 2p "$T/busy/r/results.tsv")" \
+    "busy_after_release	PASS	exported by a try begun 0.0 s after the holder let go, which returned 1.0 s after it"
+is "busy_check: a successful try that returned before the clear's first mark is exported before it" \
+    "$(BUSY_EXPORT_AT=103.0 busy_case s 2 100.0 106.0 104.0 >/dev/null; sed -n 2p "$T/busy/s/results.tsv" | cut -f2,3 | cut -c1-51)" \
+    "ERROR	exported 1.9 s before the handler was cleared"
+is "busy_check: busy-exported without both times, or not numbers, is no time" \
+    "$(BUSY_EXPORTED=$'107.0\n' busy_case t 2 100.0 106.0 -)|$(BUSY_EXPORTED=$'x\t107.0\n' busy_case t2 2 100.0 106.0 -)|$(BUSY_EXPORTED=$'106.5\t107.0\n106.6\t107.1\n' busy_case t3 2 100.0 106.0 -)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+is "busy_check: 1 refused try" "$(busy_case h 1 100.0 106.0 107.0 >/dev/null; sed -n 1p "$T/busy/h/results.tsv" | cut -f3)" \
+    "1 of 1 refused try begun and refused while the fault handler was in place"
+is "busy_check: the record's first line, tabs as spaces" "$(busy_case f 2 1 2 3 >/dev/null; sed -n 3p "$T/busy/f/results.tsv")" \
+    "busy_record	INFO	1 1 1 mounts users procs 100.5 100.75"
+# Codex on f4ed019: refusals of tries that began after the clear's first
+# mark, or before the hold, or at no known time, do not show the handler
+# holding the pool. The clear began at 105.9 here.
+is "busy_check: refused only after the clear began is the rig's error" \
+    "$(BUSY_AT="108.0 108.0" busy_case i 2 100.0 106.0 108.5)" "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: a try begun at the clear's first mark, before the hold, or at no known time is not counted" \
+    "$(BUSY_AT="105.9 99.9 -" busy_case j 3 100.0 106.0 108.5)" "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: counts the tries begun while the handler was in place" \
+    "$(BUSY_AT="100.0 105.8 108.0" BUSY_BACK="100.5 105.85 108.5" busy_case k 3 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/k/results.tsv")" \
+    "busy_refused	PASS	2 of 3 refused tries begun and refused while the fault handler was in place"
+is "busy_check: the line says why no refusal counts" \
+    "$(BUSY_AT="108.0" busy_case l 1 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/l/results.tsv" | cut -f3)" \
+    "1 refused, none begun and refused while the fault handler was in place (held 100.0, releasing 105.9): the refusals are not shown to be the handler's, the rig's error"
+# Codex on 5ff5d74: a try begun while held whose refusal returned at or
+# after the clear's first mark, or at no known time, may have met the
+# export ioctl after the clear: its refusal is not counted. Codex's case:
+# begun at 105.0, the clear from 105.5 to 106.0, refused at 107.0.
+is "busy_check: a refusal that returned after the clear began is not counted" \
+    "$(BUSY_AT="105.0" BUSY_BACK="107.0" busy_case m 1 100.0 106.0 108.5 105.5)" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: one returned at the clear's first mark, or at no known time, is not counted" \
+    "$(BUSY_AT="101.0 102.0" BUSY_BACK="105.9 -" busy_case n 2 100.0 106.0 108.5)" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: a row from before the return was kept is not counted" \
+    "$(busy_case o 1 100.0 106.0 108.5 >/dev/null; printf '1\t1\t1\tm\tu\tp\t101.0\n' > "$T/busy/o/export-busy.tsv"
+       (eval "$bcheck"; rc=0; busy_check busy "$T/busy/o" rec - 0 || rc=$?; echo "$rc|$(cut -f1,2 "$T/busy/o/results.tsv" | tr '\t\n' ': ')"))" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: counts a refusal begun and returned inside the hold beside one that spans the clear" \
+    "$(BUSY_AT="101.0 105.0" BUSY_BACK="101.5 107.0" busy_case p 2 100.0 106.0 108.5 105.5 >/dev/null; sed -n 1p "$T/busy/p/results.tsv")" \
+    "busy_refused	PASS	1 of 2 refused tries begun and refused while the fault handler was in place"
+# Astra on 5b1341d: the times come from date, and a clock stepped back can
+# put a try's return before its start. Such a successful try shows no
+# order, and such a refusal is not counted inside the hold.
+is "busy_check: a successful try that returned before it began is the rig's error" \
+    "$(BUSY_EXPORT_AT=107.0 busy_case u 2 100.0 106.0 104.0)|$(sed -n 2p "$T/busy/u/results.tsv" | cut -f3 | cut -c1-55)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |the successful try returned before it began (begun 107."
+is "busy_check: a refusal that returned before it began is not inside the hold" \
+    "$(BUSY_AT="107.0 102.0" BUSY_BACK="101.0 102.5" busy_case v 2 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/v/results.tsv")" \
+    "busy_refused	PASS	1 of 2 refused tries begun and refused while the fault handler was in place"
+is "busy_check: refusals that all returned before they began are the rig's error" \
+    "$(BUSY_AT="107.0" BUSY_BACK="101.0" busy_case w 1 100.0 106.0 108.5)" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+# MESSAGE RELEASED [TRY_AT [RETURNED_AT [RELEASING]]]: busy_failed's
+# status and verdict; the hold was marked at BUSY_HELD (100.0; - for no
+# mark), the clear began at RELEASING (105.9) and returned at 106.0, the
+# last try began at TRY_AT (107.0 by default) and returned at
+# RETURNED_AT (108.0).
+busy_hook() {
+    local d=$T/busy/h
+    rm -rf "$d"; mkdir -p "$d"
+    [ "${BUSY_HELD-100.0}" = - ] || echo "${BUSY_HELD-100.0}" > "$d/busy-held"
+    [ "$2" = - ] || echo 106.0 > "$d/busy-released"
+    [ "$2" = - ] || [ "${5-105.9}" = - ] || echo "${5-105.9}" > "$d/busy-releasing"
+    (
+        # shellcheck disable=SC2034 # read by the eval'd function
+        # The last try's return (the review of #226, N9): set as
+        # export_pool leaves it, after the clear, so that a rule that read
+        # it in place of the try's start would pass a try begun before.
+        POOL=skzcut RDIR=$d EXPORT_TRY_AT=${3-107.0} EXPORT_RETURNED_AT=${4-108.0}
+        eval "$bfail"
+        rc=0; busy_failed "$1" || rc=$?
+        echo "$rc|$(cut -f1 "$d/verdicts.tsv" 2>/dev/null)"
+    )
+}
+is "busy_failed: still refused after the holder let go is a verdict" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)" "1|busy_exported"
+is "busy_failed: refused while still held, another failure, another pool: the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" -)/$(busy_hook "zpool export skzcut failed (status 124)" yes)/$(busy_hook "zpool export other failed (status 1, still busy after 5 refusals)" yes)" \
+    "2|/2|/2|"
+# D6 (Codex on f0915e3): a last try that began before the clear
+# returned may have been refused by the handler: the rig's error. So is
+# one whose start is not known.
+is "busy_failed: a last try begun before the clear returned, or at an unknown time: the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 105.9)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 106.0)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes '')" \
+    "2|/2|/2|"
+# D11 (the review of #226): a last try that returned before it began, or
+# at no known time, shows no order: the rig's error, as in busy_check.
+is "busy_failed: a last try that returned before it began, or at no known time: the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 106.5)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 '')/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 107.0)" \
+    "2|/2|/1|busy_exported"
+# D12 (the review of #226; Codex on 249c994): a clear marked as returned
+# before it began, or with no mark of its start, shows no order.
+is "busy_failed: a clear that returned before it began, or with no start: the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 106.5)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 -)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 106.0)" \
+    "2|/2|/1|busy_exported"
+# Astra on 98a6aa3: a hold marked after the clear began (109.0, after the
+# whole last try), with no mark, or not a number shows no order: the rig's
+# error, as busy_check makes it. A hold marked as the clear began is in
+# order: the control, a verdict.
+is "busy_failed: a hold marked after the clear began, with no mark or not a number: the rig's error" \
+    "$(BUSY_HELD=109.0 busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)/$(BUSY_HELD=- busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)/$(BUSY_HELD=x busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)/$(BUSY_HELD=105.9 busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes)" \
+    "2|/2|/2|/1|busy_exported"
+# A clear's time that is not a number, all else as a verdict needs (N12).
+busy_hook_x() {
+    local d=$T/busy/h
+    rm -rf "$d"; mkdir -p "$d"
+    echo 100.0 > "$d/busy-held"
+    echo x > "$d/busy-released"
+    echo 105.9 > "$d/busy-releasing"
+    (
+        # shellcheck disable=SC2034 # read by the eval'd function
+        POOL=skzcut RDIR=$d EXPORT_TRY_AT=107.0 EXPORT_RETURNED_AT=108.0
+        eval "$bfail"
+        rc=0; busy_failed "$1" || rc=$?
+        echo "$rc"
+    )
+}
+is "busy_failed: a clear's time that is not a number: the rig's error" \
+    "$(busy_hook_x "zpool export skzcut failed (status 1, still busy after 5 refusals)")" 2
+is "export_pool: each try's start before the try, and its return right after it" \
+    "$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT" | grep -oE '^        (EXPORT_(TRY|RETURNED)_AT=\$\(date \+%s\.%N\)|lim 120 env LC_ALL=C zpool export)' | sed 's/^ *//; s/[=( ].*//' | tr '\n' ' ')" \
+    "EXPORT_TRY_AT lim EXPORT_RETURNED_AT "
+is "export_pool: nothing between the try and its return's time" \
+    "$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT" | grep -v '^ *#' | grep -A1 'lim 120 env LC_ALL=C zpool export' | tail -n 1 | sed 's/^ *//; s/=.*//')" \
+    "EXPORT_RETURNED_AT"
+# D3: a refusal and then another failure is not the retry's verdict.
+is "busy_failed: refused and then another failure is the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 124, after 4 busy refusals and then another failure)" yes)" "2|"
+# By name only: in KNOWN with and without uploads, never in ALL; its own check.
+is "busy: by name only, with its own check" \
+    "$(grep -c '^BUSY_NAMED="busy"$' "$SCRIPT") $(grep -c '^KNOWN="\$ALL \$BUSY_NAMED"$' "$SCRIPT") $(grep -c 'CLONE_NAMED \$BUSY_NAMED"; }$' "$SCRIPT") $(grep -cE '^ALL=.*busy' "$SCRIPT") $(grep -c '^        busy) \[ "\$CHECK" = none \] || CHECK=busy_check ;;$' "$SCRIPT")" \
+    "1 1 1 0 1"
+# Codex on f5a21bc and D10: the successful try's start and return as
+# export_pool sampled them, not a clock read after it, are what
+# busy_check holds against the release.
+is "rec_busy: busy-exported is the successful try's start and return, right after export_pool" \
+    "$(steps_of rec_busy '^    (export_pool|ON_RIG_ERROR=""|printf|date)' | tr '\n' ';')" \
+    'export_pool;ON_RIG_ERROR="";printf '"'"'%s\t%s\n'"'"' "$EXPORT_TRY_AT" "$EXPORT_RETURNED_AT" > "$RDIR/busy-exported";'
+is "rec_busy: holds, then exports under the hook, then waits for the holder" \
+    "$(steps_of rec_busy '^    (ON_RIG_ERROR|export_pool|wait|BUSY_PID=)' | tr '\n' ';')" \
+    'BUSY_PID=$!;ON_RIG_ERROR=busy_failed;export_pool;ON_RIG_ERROR="";wait "$BUSY_PID" || rig_error "zinject did not clear its fault handler: $(tail -c 300 "$RDIR/busy-inject.txt" | tr '"'"'\n'"'"' '"'"' '"'"')";BUSY_PID="";'
+# The holder: a handler on the pool's device, held, then its own id
+# cleared, with a mark on each side of the clear (the review of #226,
+# S2); a zvol held open does not make the export refuse (run
+# 47292557258). Run with zinject, date and sleep as fakes.
+bhold=$(sed -n '/^busy_hold() {$/,/^}$/p' "$SCRIPT")
+is "busy_hold is in the script, rec_busy runs it in the background" \
+    "$([ -n "$bhold" ] && echo yes) $(steps_of rec_busy '^    busy_hold &$' | wc -l)" "yes 1"
+# SAID [CLEAR_RC]: busy_hold's status, then what it did, in order.
+holds() {
+    local d=$T/busy/hold
+    rm -rf "$d"; mkdir -p "$d"
+    (
+        # shellcheck disable=SC2034 # read by the eval'd function
+        POOL=skzcut DEV=/dev/x RDIR=$d BUSY_HOLD_S=6
+        # shellcheck disable=SC2329 # the fakes are called by the eval'd function
+        lim() {
+            shift
+            echo "$*" >> "$d/steps"
+            if [ "$2" = -c ]; then echo cleared; return "${CLEAR_RC:-0}"; fi
+            printf '%s' "$SAID"
+        }
+        # The marks there are, the one being written included.
+        # shellcheck disable=SC2329
+        date() {
+            local m k=0
+            for m in busy-held busy-releasing busy-released; do [ ! -e "$d/$m" ] || k=$((k + 1)); done
+            echo "date > $k" >> "$d/steps"; echo 1.0
+        }
+        # shellcheck disable=SC2329
+        sleep() { echo "sleep $1" >> "$d/steps"; }
+        SAID=$1 CLEAR_RC=${2:-0}
+        eval "$bhold"
+        rc=0; busy_hold || rc=$?
+        echo "$rc|$(tr '\n' ';' < "$d/steps")|$(cd "$d" && for m in busy-*; do [ ! -e "$m" ] || printf '%s ' "$m"; done)"
+    )
+}
+ADDED='Added handler 7 with the following properties:
+  pool: skzcut
+'
+is "busy_hold: adds, marks held, sleeps, marks releasing, clears its own id, marks released" "$(holds "$ADDED")" \
+    '0|zinject -d /dev/x -D 1:16 skzcut;date > 1;sleep 6;date > 2;zinject -c 7;date > 3;|busy-held busy-inject.txt busy-released busy-releasing '
+is "busy_hold: no handler id is 5, with no mark" "$(holds 'something else')" \
+    '5|zinject -d /dev/x -D 1:16 skzcut;|busy-inject.txt '
+is "busy_hold: a failed clear is 4, with no released mark" "$(holds "$ADDED" 1)" \
+    '4|zinject -d /dev/x -D 1:16 skzcut;date > 1;sleep 6;date > 2;zinject -c 7;|busy-held busy-inject.txt busy-releasing '
+# S6 of #226's next look: the hold outlasts the first wait and ends
+# within the waits' sum, so the export is refused at least once and
+# exported before the retry gives up; the export waits for the hold.
+hold=$(sed -n 's/^BUSY_HOLD_S=\([0-9][0-9]*\)$/\1/p' "$SCRIPT")
+waits=$(sed -n 's/^EXPORT_WAITS="\([0-9 ]*\)"$/\1/p' "$SCRIPT")
+is "busy: the hold lies between the first wait and the waits' sum" \
+    "$(read -ra w <<< "$waits"; s=0; for x in "${w[@]}"; do s=$((s + x)); done
+       [ -n "$hold" ] && [ "${#w[@]}" -ge 2 ] && [ "$hold" -gt "${w[0]}" ] && [ "$hold" -lt "$s" ] && echo yes)" yes
+is "rec_busy: waits for the hold, then the rig's error without it, before the export" \
+    "$(steps_of rec_busy '^    (for k in|\[ -s "\$RDIR/busy-held" \] \|\||export_pool)' | sed 's/:.*//' | tr '\n' ';')" \
+    'for k in $(seq 1 60); do [ ! -s "$RDIR/busy-held" ] || break; sleep 0.5; done;[ -s "$RDIR/busy-held" ] || rig_error "the holder did not mark a fault handler in place within 30 s (zinject added none, or gave no id);export_pool;'
+is "rec_busy: no zvol" "$(steps_of rec_busy 'zvol|-V ' | wc -l)" 0
+is "cleanup kills the busy holder and clears the handlers" \
+    "$(sed -n '/^cleanup() {$/,/^}$/p' "$SCRIPT" | grep -c 'kill "\$BUSY_PID".*zinject -c all .*|| true; }$')" 1
+# D4: each recording's end goes to recordings.tsv, after its status is
+# final (a command's failure made 2) and before WORST takes it.
+is "the main loop writes each recording's exit" \
+    "$(grep -B1 -A1 '^    printf '"'"'%s\\texit\\t%s\\n'"'"' "\$r" "\$rc" >> "\$OUT/recordings.tsv"$' "$SCRIPT" | sed 's/^ *//' | grep -v '^#')" \
+    'printf '"'"'%s\texit\t%s\n'"'"' "$r" "$rc" >> "$OUT/recordings.tsv"
+WORST=$(( rc > WORST ? rc : WORST ))'
+# S3: busy with no zinject is a missing feature (64), before any pool.
+is "busy needs zinject at the entry" \
+    "$(grep -c '^if \[\[ " \$RECS " == \*" busy "\* \]\] && ! command -v zinject > /dev/null; then$' "$SCRIPT") $(grep -c 'echo "busy needs zinject (Ubuntu.s package zfs-test)" >&2; exit 64$' "$SCRIPT")" "1 1"
+is "the workflow installs zinject for busy alone" \
+    "$(grep -c '^          \*" busy "\*)$' "$KDIR/../../.github/workflows/skyzfs-cut-rig.yml") $(grep -c 'apt-get install -y --no-install-recommends zfs-test ' "$KDIR/../../.github/workflows/skyzfs-cut-rig.yml")" "1 1"
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))

@@ -1545,7 +1545,7 @@ is "W: a run that ended before the failure" "$(fw 1)" \
     "freeze;frun publish --trace-points x;wait_point asked after 120;astamp publish 12;verdict publish_waiting;afinish publish 1;"
 
 # The retention course (aretain).
-for f in rt_datasets rt_snaps rt_status rt_first rt_nth rt_rounds rcase rt_after ret_keep ret_stuck ret_retkill ret_backlog ret_storedown ret_aold ret_aperson aforget ret_forget rec_aretain; do
+for f in rt_datasets rt_snaps rt_status rt_first rt_nth rt_rounds rcase rt_after ret_keep ret_stuck ret_retkill ret_backlog ret_storedown ret_aold ret_aperson aforget ret_forget rec_aretain await_point; do
     is "$f is in the script" "$([ -n "$(fn "$f")" ] && echo yes)" yes
 done
 is "aretain: the children, then its cases in order" "$(
@@ -1608,6 +1608,7 @@ rtscen() { # SCENARIO ROUND1/ROUND4 NAME [ARG...] -> the calls (a round's await:
         acmd() { c acmd "$*"; }
         await_rounds() { c await_rounds "$*"; if [ "$2" = 4 ]; then return "${ok#*/}"; fi; return "${ok%/*}"; }
         astamp() { c astamp "$*"; [ -z "${ASTAMP_OUT:-}" ] || printf '%b' "$ASTAMP_OUT" >> "$CDIR/publish.out"; return "${ASTAMP_RC:-0}"; }
+        await_point() { c await_point "${1#"$CDIR"/}" "$(printf '%s' "$2" | tr '\t' '~')" "$3"; return "${POINT_RC:-0}"; }
         await_agent() { c await_agent "$*"; }
         run_rounds_then_term() { c rrtt "$*"; }; rounds_then_term() { c rtt "$*"; }
         rt_rounds() { c rt_rounds "$1"; echo 1; }
@@ -1657,7 +1658,19 @@ is "Z: keep 60 four rounds, the store frozen, keep 1 three rounds, the store tha
 is "B: keep 60 ten rounds, then keep 1 three" "$(rtscen backlog 0/0 "" --trace-points x)" \
     "abg publish run --every-s 10 --keep 60 --trace-points x;rrtt publish 10;abg run2 run --every-s 10 --keep 1;rrtt run2 3; hold="
 is "A-old: frozen, too old at 8 s, the thaw after round 1, the dump after the give-up, four rounds" "$(rtscen aold 0/0 "" --trace-points x)" \
-    "freeze;abg publish run --every-s 10 --age-max-s 8 --abandoned-keep-s 5 --trace-points x;await_rounds publish 1 120;thaw;astamp publish 60 ^abandoned ;adump given-up;rrtt publish 4; hold="
+    "freeze;abg publish run --every-s 10 --age-max-s 8 --abandoned-keep-s 5 --trace-points x;await_rounds publish 1 120;thaw;astamp publish 60 ^abandoned ;await_point trace.tsv ~abandon~after~ 60;adump given-up;rrtt publish 4; hold="
+# The record is read after the agent's last save of the give-up, not at
+# its line (run 47287916567); a point that never comes does not stop the
+# course (the check judges the record).
+is "A-old: no point after the save within its bound: the dump all the same" \
+    "$(POINT_RC=1 rtscen aold 0/0 "" --trace-points x | cut -d';' -f6-8)" \
+    "await_point trace.tsv ~abandon~after~ 60;adump given-up;rrtt publish 4"
+# S4 and S5 of #226's next look: the wait's outcome is kept, and a wait
+# that runs out does not end the course under errexit.
+is "A-old: the wait's outcome is kept, 1 at the limit and 0 at the point" \
+    "$(POINT_RC=1 rtscen aold 0/0 "" --trace-points x > /dev/null; cat "$T/rs/rs/given-up.wait")/$(rtscen aold 0/0 "" --trace-points x > /dev/null; cat "$T/rs/rs/given-up.wait")" "1/0"
+is "A-old: a wait that runs out under errexit: the course goes on" \
+    "$(set -e; POINT_RC=1 rtscen aold 0/0 "" --trace-points x | cut -d';' -f7-8)" "adump given-up;rrtt publish 4"
 is "A-old: no round 1, no thaw (recover thaws)" "$(rtscen aold 1/0 "" --trace-points x)" \
     "freeze;abg publish run --every-s 10 --age-max-s 8 --abandoned-keep-s 5 --trace-points x;await_rounds publish 1 120;rrtt publish 4; hold="
 is "A-nothing: killed, given up, the dump, the run three rounds, traced" \
@@ -1695,6 +1708,18 @@ AGENT=$T/agent8 ADIR=$T/ad aforget forget-held o1
 is "aforget: the options, the output, the status" \
     "$(cat "$CDIR/forget-held.out") | $(cat "$CDIR/forget-held.err") | $(cat "$CDIR/forget-held.rc")" \
     "forget --name o1 --dir $T/ad | held | 8"
+
+# await_point itself: a line that comes, and one that never does.
+(
+    eval "$(fn await_point)"
+    pf=$T/point.tsv; : > "$pf"
+    ( sleep 0.3; printf '1\tabandon\tbefore\tn\n2\tabandon\tafter\tn\n' >> "$pf" ) &
+    rc=0; await_point "$pf" $'\tabandon\tafter\t' 5 || rc=$?
+    wait
+    rc2=0; await_point "$pf" $'\tretire\tafter\t' 1 || rc2=$?
+    echo "$rc $rc2" > "$T/point.rc"
+)
+is "await_point: 0 once the line is there, 1 at its limit" "$(cat "$T/point.rc")" "0 1"
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))

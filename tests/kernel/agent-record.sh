@@ -1196,6 +1196,15 @@ astamp() {
         sleep 0.05
     done
 }
+# FILE PATTERN SECONDS: until a line of FILE matches PATTERN (grep -E),
+# for up to SECONDS; 1 at the limit.
+await_point() {
+    local t0=$SECONDS
+    until grep -Eq -- "$2" "$1" 2>/dev/null; do
+        [ $((SECONDS - t0)) -lt "$3" ] || return 1
+        sleep 0.05
+    done
+}
 # LABEL SECONDS: the run's lines stamped until it ends, for up to
 # SECONDS; then its status (await_agent: one still running is killed,
 # and that is a verdict).
@@ -1652,6 +1661,16 @@ ret_aold() {
         # outlived the age (round 1's settle waits for its tick): the
         # record is read once its line is out.
         astamp publish 60 '^abandoned ' || true
+        # The line is told before the record moves the name to those
+        # given up (engine.rs, abandon: Abandoning saved, the line told,
+        # then Abandon saved): read at the line alone, the record can
+        # still say abandoning (run 47287916567). It is read once the
+        # trace has the point after that last save. Its outcome goes to
+        # given-up.wait (0, or 1 at the limit), which the check names
+        # beside a record that is wrong (#226's next look, S4).
+        local waited=0
+        await_point "$CDIR/trace.tsv" $'\tabandon\tafter\t' 60 || waited=$?
+        echo "$waited" > "$CDIR/given-up.wait"
         adump given-up
     fi
     run_rounds_then_term publish 4

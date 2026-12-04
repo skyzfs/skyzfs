@@ -149,7 +149,8 @@ def model():
         'runs': {'publish': [[('begun', 'a1')], [('abandoned', 'a1', 'too-old'), ('snap', 'a2')],
                              [('retired', 'a1'), ('snap', 'a3')], [('snap', 'a4')]]},
         'kept': ['a2', 'a3', 'a4'], 'retired': ['a1'], 'retires': [],
-        'files': {'given-up.txt': 'volume ab\nabandoned a1 why=too-old at_ms=5 left=members:4\n'},
+        'files': {'given-up.txt': 'volume ab\nabandoned a1 why=too-old at_ms=5 left=members:4\n',
+                  'given-up.wait': '0\n'},
     }
     for cid, t, left in (('A-nothing', 'n', 'nothing'), ('A-members', 'm', 'members:4')):
         effect, side, n = rc.KILLS[cid].split(':')
@@ -1268,6 +1269,22 @@ class Abandoned(unittest.TestCase):
         def ch(m):
             m['A-old']['files']['given-up.txt'] = 'abandoned a1 why=too-old at_ms=5 left=unknown\n'
         fails(self, ch, 'pin_A-old_left')
+
+    def test_too_old_left_says_how_the_record_was_read(self):
+        # #226's next look, S4: "the save never came" and "read too
+        # early" read alike without the wait's outcome.
+        for wait, said in (('1\n', 'no `abandon after` in the trace within 60 s'),
+                           ('0\n', 'read after the point `abandon after`'),
+                           (None, 'the wait for `abandon after` not recorded')):
+            def ch(m):
+                m['A-old']['files']['given-up.txt'] = 'publish a1 phase=abandoning\n'
+                if wait is None:
+                    del m['A-old']['files']['given-up.wait']
+                else:
+                    m['A-old']['files']['given-up.wait'] = wait
+            v, d = fails(self, ch, 'pin_A-old_left')
+            self.assertIn('why=- left=- (', d['pin_A-old_left'])
+            self.assertIn(said, d['pin_A-old_left'])
 
     def test_too_old_retired_in_the_round_that_gave_it_up(self):
         def ch(m):
