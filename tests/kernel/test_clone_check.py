@@ -1079,11 +1079,13 @@ class Refuse(unittest.TestCase):
             self.assertIn('not judged', line, how)
 
     def test_a_read_node_b_did_not_finish_is_not_read(self):
-        # Codex on cee245a: node B's log ends 4 at a commit it cannot read
-        # and holds only the commits above it, and node B writes at least
-        # one line for a log or pins, so an empty file is not its answer;
-        # a file the rig cannot open is not read either. Each is the rig's
-        # error where nothing else is wrong, not ok, not a false FAILED.
+        # Codex on cee245a: a log node B ended with neither 0 nor 4, or
+        # left no status, is not its answer, and node B writes at least
+        # one line for a log or pins, so an empty file is not either; a
+        # file the rig cannot open is not read. A log before the run that
+        # ended 4 is no whole baseline (#225's seventh look, D1). Each is
+        # the rig's error where nothing else is wrong, not ok, not a false
+        # FAILED.
         def got(change):
             d = refuse()
             try:
@@ -1094,10 +1096,14 @@ class Refuse(unittest.TestCase):
         def unlink(d, fn):
             os.unlink(os.path.join(d.k, fn))
         for how, change, says in (
-                ('the log after ended 4', lambda d: (remote_refused(d), d.put('log-dremote.rc', '4\n')),
-                 'ended 4, not 0'),
+                ('the log after ended 5', lambda d: (remote_refused(d), d.put('log-dremote.rc', '5\n')),
+                 'ended 5, not 0 or 4'),
                 ('the log before ended 4, empty',
-                 lambda d: (remote_refused(d, log0=''), d.put('log-dremote-0.rc', '4\n')), 'ended 4, not 0'),
+                 lambda d: (remote_refused(d, log0=''), d.put('log-dremote-0.rc', '4\n')),
+                 'before the run ended 4, a commit it could not read'),
+                ('both logs ended 4 with the same rows',
+                 lambda d: (remote_refused(d), d.put('log-dremote-0.rc', '4\n'), d.put('log-dremote.rc', '4\n')),
+                 'before the run ended 4, a commit it could not read'),
                 ('the log after left no status', lambda d: (remote_refused(d), unlink(d, 'log-dremote.rc')),
                  'left no status'),
                 ('the log after empty', lambda d: remote_refused(d, log=''), 'it is empty'),
@@ -1113,11 +1119,72 @@ class Refuse(unittest.TestCase):
             self.assertEqual(v, 'ERROR', how)
             self.assertIn('not judged', line, how)
             self.assertIn(says, line, how)
-        # A lost pin is still FAILED beside a log node B did not finish.
-        v, line = got(lambda d: (remote_refused(d, pins={'clone:clr-a-clrefuse'}), d.put('log-dremote.rc', '4\n')))
+        # A lost pin is still FAILED beside a log that was not read.
+        v, line = got(lambda d: (remote_refused(d, pins={'clone:clr-a-clrefuse'}), d.put('log-dremote.rc', '5\n')))
         self.assertEqual(v, 'FAILED')
         self.assertIn('and not read: ', line)
-        self.assertIn('ended 4, not 0', line)
+        self.assertIn('ended 5, not 0 or 4', line)
+
+    def test_a_log_after_that_node_b_stopped_is_a_changed_bucket(self):
+        # #225's seventh look, D1: node B's exit 4 says a commit of the
+        # clone is not there, holds bytes of another hash or does not
+        # decode. After a whole log before the run, a log after that
+        # ended 4 is a bucket the refused clone changed: FAILED, not the
+        # rig's error, whatever rows it printed.
+        def got(change):
+            d = refuse()
+            try:
+                change(d)
+                got = d.judge()
+                return {k: (got.get(k), d.why.get(k, '')) for k in ('here_dremote', 'ctl_dremote')}
+            finally:
+                d.close()
+        for how, change in (
+                ('the head gone, nothing printed',
+                 lambda d: (remote_refused(d, log=''), d.put('log-dremote.rc', '4\n'),
+                            d.put('log-dremote.err', 'skyzfs-nodeb: commit 3f... is not there\n'))),
+                ('the same rows, then a commit not read',
+                 lambda d: (remote_refused(d), d.put('log-dremote.rc', '4\n')))):
+            lines = got(change)
+            v, line = lines['here_dremote']
+            self.assertEqual(v, 'FAILED', (how, line))
+            self.assertIn('what the bucket holds of clr-mb-clrefuse changed', line, how)
+            self.assertIn('then one node B could not read (exit 4', line, how)
+            self.assertNotIn('not read: ', line.split('exit 4')[0], how)
+            self.assertEqual(lines['ctl_dremote'][0], 'ok', how)
+        v, line = got(lambda d: (remote_refused(d, log=''), d.put('log-dremote.rc', '4\n'),
+                                 d.put('log-dremote.err', 'skyzfs-nodeb: commit 3f... is not there\n')))['here_dremote']
+        self.assertIn('is not there', line)
+
+    def test_a_copy_the_rig_cannot_read_leaves_the_lines_judged(self):
+        # Astra on 4ef6db6: a file of the course that is there and cannot
+        # be read (a directory here) was an OSError out of judge_course,
+        # and here_dremote, ctl_dremote and the lines after them were not
+        # reported. Each is now named, and the other lines stand.
+        def got(fn, pins=None):
+            d = refuse()
+            try:
+                remote_refused(d, **({} if pins is None else {'pins': pins}))
+                p = os.path.join(d.k, fn)
+                if os.path.exists(p):
+                    os.unlink(p)
+                os.mkdir(p)
+                got = d.judge()
+                return {k: (got.get(k), d.why.get(k, '')) for k in
+                        ('here_dremote', 'ctl_dremote', 'wunit_made_after', 'empty_refused')}
+            finally:
+                d.close()
+        for fn, here, ctl in (('remote-dremote.after', 'ERROR', 'ok'), ('of-dremote-0.txt', 'ERROR', 'ok'),
+                              ('record-dremote.txt', 'ERROR', 'ok'), ('record-dremote.before', 'ERROR', 'ok'),
+                              ('man-dremotectl.out', 'ok', 'ERROR')):
+            lines = got(fn)
+            self.assertEqual((lines['here_dremote'][0], lines['ctl_dremote'][0]), (here, ctl), (fn, lines))
+            self.assertIn(fn, lines['here_dremote' if here == 'ERROR' else 'ctl_dremote'][1], fn)
+            self.assertEqual((lines['wunit_made_after'][0], lines['empty_refused'][0]), ('ok', 'ok'), fn)
+        # A fault the rest shows is still FAILED.
+        v, line = got('remote-dremote.after', pins={'clone:clr-a-clrefuse'})['here_dremote']
+        self.assertEqual(v, 'FAILED', line)
+        self.assertIn('remote-dremote.after cannot be read', line)
 
     def test_a_case_that_shows_nothing_is_failed_from_the_one_fact_read(self):
         # The review's sixth look, Y10: before the run, a head missing or
