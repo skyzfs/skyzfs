@@ -272,6 +272,14 @@ class JudgeTests(unittest.TestCase):
         f['local'][POOL + '/m'] = {}
         bad = rc.manifest_members(f, m)
         self.assertEqual(len(bad), 2)
+        # Node A's read-only counts are no property a manifest carries
+        # (run 47407633034); one in the manifest is still a difference.
+        f = facts()
+        f['local'][POOL + '/m'].update(filesystem_count='0', snapshot_count='1')
+        self.assertEqual(rc.manifest_members(f, m), [])
+        m2 = rc.parse_manifest(manifest_bytes(AT_T), T)
+        m2['members'][0][4]['snapshot_count'] = '1'
+        self.assertEqual(len(rc.manifest_members(facts(), m2)), 1)
         f = facts()
         f['datasets'][POOL + '/r'] = ('volume', f['datasets'][POOL + '/r'][1])
         f['datasets'][POOL + '/v'] = ('filesystem', 1)

@@ -59,7 +59,9 @@ imported and a writer writes to it, and the check reads their files:
   cut holds every change;
 - manifest_members: the manifest the clone wrote (`skyzfsd clone
   --manifest-out`) has as members node A's datasets at T, by the GUIDs
-  of their @T, with their types, GUIDs and local properties.
+  of their @T, with their types, GUIDs and local properties (node A's
+  less ZFS's read-only counts, ZFS_COUNTS, which a manifest need not
+  carry; run 47407633034).
 
 These four are the input the restore's verdict needs, and where one
 does not hold it is the rig's error (exit 2), not a verdict: the
@@ -635,8 +637,9 @@ def manifest_members(f, manifest):
         if want.get(n) != got.get(n):
             bad.append(f'{n}: node A (type, GUID, @T GUID) {want.get(n)}, manifest {got.get(n)}')
     for n, _k, _g, _sg, local in manifest['members']:
-        if n in f['local'] and local != f['local'][n]:
-            bad.append(f'{n}: local {sorted(local.items())} in the manifest, node A {sorted(f["local"][n].items())}')
+        if n in f['local'] and local != settable(f['local'][n]):
+            bad.append(f'{n}: local {sorted(local.items())} in the manifest, '
+                       f'node A {sorted(settable(f["local"][n]).items())}')
     return bad
 
 
