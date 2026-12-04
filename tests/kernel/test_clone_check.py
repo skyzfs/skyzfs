@@ -1098,9 +1098,6 @@ class Refuse(unittest.TestCase):
         for how, change, says in (
                 ('the log after ended 5', lambda d: (remote_refused(d), d.put('log-dremote.rc', '5\n')),
                  'ended 5, not 0 or 4'),
-                ('the log before ended 4, empty',
-                 lambda d: (remote_refused(d, log0=''), d.put('log-dremote-0.rc', '4\n')),
-                 'before the run ended 4, a commit it could not read'),
                 ('both logs ended 4 with the same rows',
                  lambda d: (remote_refused(d), d.put('log-dremote-0.rc', '4\n'), d.put('log-dremote.rc', '4\n')),
                  'before the run ended 4, a commit it could not read'),
@@ -1166,8 +1163,9 @@ class Refuse(unittest.TestCase):
         # Astra on 799357d: node B prints the head first, and each row it
         # printed passed its hash check. Where a stopped log before the run
         # and the log after differ in the rows both printed, or a whole log
-        # after has fewer, the bucket changed; matching rows stay the rig's
-        # error.
+        # after has fewer, the bucket changed. Where they match, a changed
+        # stopping point or a whole log after is a changed bucket too
+        # (Astra on 3604d7e); identical partial reads stay the rig's error.
         def got(change):
             d = refuse()
             try:
@@ -1189,16 +1187,31 @@ class Refuse(unittest.TestCase):
                             d.put('log-dremote-0.rc', '4\n')), 'FAILED'),
                 ('stopped before, whole after with the same rows and more',
                  lambda d: (remote_refused(d, log0=log_text([(H[3], H[1], None)]), log=two),
-                            d.put('log-dremote-0.rc', '4\n')), 'ERROR'),
+                            d.put('log-dremote-0.rc', '4\n')), 'FAILED'),
                 ('both stopped, the same head, the one after shorter',
                  lambda d: (remote_refused(d, log0=two, log=log_text([(H[3], H[1], None)])),
-                            d.put('log-dremote-0.rc', '4\n'), d.put('log-dremote.rc', '4\n')), 'ERROR')):
+                            d.put('log-dremote-0.rc', '4\n'), d.put('log-dremote.rc', '4\n')), 'FAILED'),
+                ('both stopped, the same head, the one after longer',
+                 lambda d: (remote_refused(d, log0=log_text([(H[3], H[1], None)]), log=two),
+                            d.put('log-dremote-0.rc', '4\n'), d.put('log-dremote.rc', '4\n')), 'FAILED'),
+                ('stopped before, whole after with the same rows',
+                 lambda d: (remote_refused(d, log0=two, log=two), d.put('log-dremote-0.rc', '4\n')), 'FAILED'),
+                ('both stopped with the same rows',
+                 lambda d: (remote_refused(d, log0=two, log=two), d.put('log-dremote-0.rc', '4\n'),
+                            d.put('log-dremote.rc', '4\n')), 'ERROR'),
+                ('stopped before with nothing printed, whole after',
+                 lambda d: (remote_refused(d, log0=''), d.put('log-dremote-0.rc', '4\n')), 'FAILED'),
+                ('both stopped with nothing printed',
+                 lambda d: (remote_refused(d, log0='', log=''), d.put('log-dremote-0.rc', '4\n'),
+                            d.put('log-dremote.rc', '4\n')), 'ERROR')):
             lines = got(change)
             v, line = lines['here_dremote']
             self.assertEqual(v, want, (how, line))
             self.assertIn('before the run ended 4, a commit it could not read', line, how)
             if want == 'FAILED':
-                self.assertIn('before it stopped, are not the first of the', line, how)
+                self.assertIn('what the bucket holds of clr-mb-clrefuse changed', line, how)
+                self.assertIn('are not the first of the' if 'head' in how and 'same head' not in how
+                              else 'and then stopped (exit 4), and ', line, how)
             self.assertEqual(lines['ctl_dremote'][0], 'ok', how)
 
     def test_a_copy_the_rig_cannot_read_leaves_the_lines_judged(self):

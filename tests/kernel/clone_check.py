@@ -474,7 +474,8 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
     still FAILED, with UNREAD added, and otherwise the line is the rig's error: a --manifest-out written does not
     hide behind a baseline missing (Astra on 44aae9a). A log before the run that node B stopped is not compared as
     a whole, but the commits it printed are: a log after whose first commits differ, or a whole one with fewer, is
-    a changed bucket (Astra on 799357d)."""
+    a changed bucket (Astra on 799357d), and so is one whose rows match where node B stopped at another commit
+    or read the whole chain after; identical partial reads stay the rig's error (Astra on 3604d7e)."""
     key = 'here_dremote'
     if run is None:
         return key, 'FAILED', 'the course did not run this clone'
@@ -537,9 +538,16 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
                and (g0[k] != g[k] or (k == 'log' and 'log_stopped' in g))]
     if printed0 is not None and g is not None and 'log' in g:
         n = min(len(printed0), len(g['log']))
-        if printed0[:n] != g['log'][:n] or ('log_stopped' not in g and len(g['log']) < len(printed0)):
+        if printed0[:n] != g['log'][:n]:
             wrong.append(f'what the bucket holds of {g["vol"]} changed: the {len(printed0)} commits node B read '
                          f'before the run, before it stopped, are not the first of the {said("log", g)} after')
+        elif 'log_stopped' not in g or len(g['log']) != len(printed0):
+            # The rows both printed match, but node B stopped at another
+            # commit, or read the whole chain after: a commit it could not
+            # read became readable, or one it read did not (Astra on
+            # 3604d7e). Only identical partial reads stay the rig's error.
+            wrong.append(f'what the bucket holds of {g["vol"]} changed: node B read {len(printed0)} commits before '
+                         f'the run and then stopped (exit 4), and {said("log", g)} after')
     if changed:
         wrong.append(f'what the bucket holds of {g["vol"]} changed: '
                      + ', '.join(said(k, g0) for k in changed) + ' before; '
