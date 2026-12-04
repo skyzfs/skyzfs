@@ -88,7 +88,7 @@ is "rlater: no cut past the hold's group in 60 s is the rig's error, not a thaw 
 is "restore_after: a quota set after T, which the restore cannot inherit away" \
     "$(body_of restore_after | grep -c '^    z 60 zfs set quota=1G "\$POOL/a/b"$')" 1
 is "restore_before: a member made by zfs receive, its mount point and quota received, or the rig's error" \
-    "$(body_of restore_before | grep -cE '^    (z 60 sh -c .zfs (send -p|receive) |\[ .* = .received received . \]|z 60 zfs create -o mountpoint=/skz-rcv -o quota=512M "\$POOL/rsrc")')" 4
+    "$(body_of restore_before | grep -cE '^    (z 60 sh -c .zfs (send -p|receive) |\[ .* = .received received . \]|z 60 zfs create -o mountpoint=/skz-rcv -o quota=512M "\$POOL/rsrc"|z 60 zfs destroy "\$POOL/rcv@s"$)')" 5
 is "restore_after: rcv's received mount point overridden locally after T (review of #230, R1)" \
     "$(body_of restore_after | grep -c '^    z 60 zfs set mountpoint=/skz-rcv2 "\$POOL/rcv"$')" 1
 is "restore_before: a quota on a and a reservation on m at T, which the rollback step sets back" \

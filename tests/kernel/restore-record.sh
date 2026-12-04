@@ -139,6 +139,9 @@ restore_before() {
     # shellcheck disable=SC2016 # the inner shell expands $1 and $2
     z 60 sh -c 'zfs receive "$1" < "$2"' sh "$POOL/rcv" "$CDIR/rcv.stream"
     rm -f "$CDIR/rcv.stream"
+    # Each member's @T is its only snapshot (d_restore_snapshots); the
+    # received properties stay on the dataset.
+    z 60 zfs destroy "$POOL/rcv@s"
     [ "$(zfs get -H -o source mountpoint,quota "$POOL/rcv" 2>&1 | tr '\n' ' ')" = 'received received ' ] \
         || rig_error "$POOL/rcv's mount point or quota is not received: the course does not hold R1's case"
 }
