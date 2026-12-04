@@ -1,6 +1,11 @@
 ## Fourth look at #226 at f4ed019f30c962f827e0283a1783770a3cda36e3
 
-**Verdict: D6, D5 and N7 are fixed, and nothing blocks the merge.** CISTATE_FILL
+**Verdict: D6, D5 and N7 are fixed, and no finding of mine blocks the merge. It cannot merge yet, because CI is not green at this head.**
+
+1. **The cut rig failed on one job.** Its job "record and check, ubuntu-24.04" ended with `slog | sessions | FAIL`. I believe that is the check's own gap and not this pull request's doing (below). Still, the merge rule wants green, so the lead has to rule on it, or the job has to be rerun green.
+2. **Codex's two new threads at this head** (D7 and D8 below) each need the author's answer.
+
+Everything else at this head is green, read at 10:41 UTC: ci, coverage, e2e, the cache rig, the cut rig's other three record jobs, and the `busy` dispatch on both images. Nothing was still running.
 
 - **D6 is closed.** `busy_failed` now gives exit 1 only when the clear's mark is older than the last try's start (`EXPORT_TRY_AT`). I re-ran my fixture, and D6's window now ends 2. A clear that returned before the last try began still ends 1, even within the same second. I found no way to a false 1 through the code, and I tried unset, empty, stale, malformed and equal times. A real still-busy refusal can read 2 in three rare orderings, but never 0 (below).
 - **D5 is fixed.** The busy line says "a verdict on the retry" only beside `busy_exported`. **N7 is fixed.** N6 is corrected in f4ed019's message, and S7 goes to the next package by the lead's ruling.
@@ -16,6 +21,32 @@
   Both are low, and neither blocks on my account. Under the project's rules each needs the author's answer, a fix or a reason, before the merge.
 
 ---
+
+### The cut rig's failure on ubuntu-24.04 (run [47311708750](https://github.com/skyzfs/skyzfs/actions/runs/47311708750)): the check's gap, I believe, not this pull request
+
+- **What failed.** The recording `slog` ended 1 and the job failed (10:31 UTC) on this line:
+
+  > session 2: the cuts give 18 groups, the kstat 19 committed; first difference at 13: cuts [38, 39, 41, 42, 43], committed [38, 39, 40, 41, 42]
+
+  The other nine recordings ended 0, with no rig error and no busy export. The other three images are green.
+- **What group 40 was.** The artifact's `slog/txgs-2.txt` row for 40 reads: state C, ndirty 0, nwritten 8192, writes 1.
+  - The record has no uberblock write for it: 108 uberblock writes make exactly 27 cuts.
+  - `committed_txgs` (`cut_check.py:162-172`) counts every committed group with nwritten above 0. Its docstring rests that on one run (43631961753).
+  - ZFS writes an uberblock only when the group changed the root block pointer, or the configuration is dirty, or multihost is on (`vdev_config_sync`). A group with nothing dirty that still counts one 8 KiB write breaks the rule.
+- **Why that write, I think.** The kstat's I/O figures are the pool's I/O during the sync. In `slog`, the intent log's device is part of the pool but is not recorded. So a log write from a concurrent fsync would look like this. That is my reading, not something I verified.
+- **Why it is not this pull request.**
+  - It changes neither `cut_check.py` nor the recording's writes.
+  - Group 40 lies in the middle of session 2.
+  - The kstat is read in `session_end` before the export's first try, and so before the new `EXPORT_TRY_AT`.
+  - No line this pull request changed runs between session 2's start and that read.
+- **What it needs.**
+  - A rerun of the job, or the lead's ruling, for this merge.
+  - Its own finding against the `sessions` pin, in its own package. "ndirty above 0" is not the fix: the import's groups 21 and 23 on the other images have ndirty 0 and write about 1.2 MB.
+  - In the last 100 runs of the cut rig, the only other failure was the zvol dispatch at 389e83b.
+- **Certainty:**
+  - certain that group 40 is the mismatch and that the check counts it;
+  - fairly sure that this pull request did not cause it;
+  - the intent-log write is a hypothesis.
 
 ### D7 (defect, low; does not block). `busy_refused` says "while the fault handler was in place" with nothing that shows it (Codex's [r4798387931](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4798387931), confirmed)
 
@@ -167,12 +198,30 @@ Each was made alone in the head's file, run against the test named, and restored
 
 ### CI at f4ed019
 
-CITABLE_FILL
+Read at 10:41 UTC. Every run is at f4ed019, and nothing was still running. The times are when each job ended.
+
+| run | result |
+|---|---|
+| ci [47311708480](https://github.com/skyzfs/skyzfs/actions/runs/47311708480) | green: shellcheck 10:02, chart-lint 10:02, s3-backends 10:06, lint 10:14 (it runs `test_cut_summary.py` and the recorders' shell tests), unit-arm64 10:19, test 10:19 |
+| coverage [47311708656](https://github.com/skyzfs/skyzfs/actions/runs/47311708656) | green 10:19 |
+| e2e [47311708575](https://github.com/skyzfs/skyzfs/actions/runs/47311708575) | green: e2e-tier-a 10:06 |
+| cut rig [47311708750](https://github.com/skyzfs/skyzfs/actions/runs/47311708750) | **failed:** the reference 10:01 green; record and check on ubuntu-24.04 **failed** 10:31 (`slog`'s `sessions`, above), on ubuntu-26.04 10:31 green, on ubuntu-26.04-arm 10:32 green, on ubuntu-24.04-arm 10:38 green |
+| cache rig [47311708907](https://github.com/skyzfs/skyzfs/actions/runs/47311708907) | green: the logic 10:01; cache volume on ubuntu-26.04-arm 10:11, ubuntu-26.04 10:16 |
+| `busy` dispatch [47311717406](https://github.com/skyzfs/skyzfs/actions/runs/47311717406) | green: ubuntu-26.04 10:02, ubuntu-24.04 10:02 |
+
+**The cut rig's tables, not only its colour.** I ran the head's `cut_summary.py` on all four record jobs' artifacts:
+
+- the three green ones have ten recordings each, all `exit 0`, with no FAILED, ERROR or NOT JUDGED line;
+- ubuntu-24.04 has nine `exit 0` and `slog` `exit 1`, and its only FAIL line is the one above;
+- all four say "Busy exports: none".
+
+**Cancelled by the author** on the pull request and on the push: the kernel probe, and the cut rig on the daemon, node B, publish, replay, daemon, restore and agent rigs, with the push's duplicates and `skyzfs-ci`.
 
 ### What I could not verify
 
 - **`busy_failed`'s compare on a kernel.** It needs an export still refused after the clear, which a sound kernel does not give, or a clear about 9 s late. The fixtures show the code path only.
 - **D7 and D8 on a kernel.** Both were shown with fixtures.
+- **What group 40's write was.** The kstat does not say which device took it. Whether a rerun of the failed job passes is still open.
 - **`busy` on arm64.** The dispatch ran the two amd64 images. The pull request's cut rig runs arm64 but not `busy`.
 - **gawk.** I did not run it. The expression uses nothing in which gawk differs from mawk.
 - **The tests I did not run:** the other `tests/kernel/test_*.sh` files. This pull request does not touch them.

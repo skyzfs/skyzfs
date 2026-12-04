@@ -1,6 +1,8 @@
 ## Fourth look at #225 at 8e5ddf73166054ed472477c047036d4f7dca557d
 
-**Verdict: nothing blocks.** The third look's D1 and D2 are fixed (in 44aae9a), and so are Astra's two P2s on 44aae9a (in 8e5ddf7). I checked each against the code and planted faults one at a time; every plant on the new code is caught. It can merge once CI at this head is green. The author answered both Astra threads on 44aae9a at 10:32, and no bot had posted on 8e5ddf7 by 10:40. At 10:39 UTC CI was not finished: the cache rig's arm64 job, coverage, and ci's `test`, `lint`, `unit-arm64` and `s3-backends` were still running. Everything that had finished was green.
+**Verdict: nothing blocks.** The third look's D1 and D2 are fixed (in 44aae9a), and so are Astra's two P2s on 44aae9a (in 8e5ddf7). I checked each against the code and planted faults one at a time; every plant on the new code is caught. It can merge once CI at this head is green. The author answered both Astra threads on 44aae9a at 10:32, and no bot had posted on 8e5ddf7 by 10:40. At 10:41 UTC CI was not finished at 8e5ddf7: coverage, and ci's `test`, `lint`, `unit-arm64` and `s3-backends`, were still running. Everything that had finished was green, the cache rig on both images among it.
+
+**The head moved again.** At 10:40 the branch moved to 33e3879a2e4a8ff896d5c5c07fda8ad8d8214940. That commit adds only one test, which holds the other name's read against the read before the run and closes V12 below. At 33e3879, `test_clone_check.py` passes with 76 tests, and V12 planted again fails the new test. Its push will cancel what was still running at 8e5ddf7, so the merge waits for CI at 33e3879.
 
 The head moved while I was looking. I started at 44aae9a, and at 10:31 UTC the branch moved to 8e5ddf7. That commit adds one change to the judge and its tests, and no script or workflow. This look covers both commits. The CI below is at 8e5ddf7, and 44aae9a's cache-rig run is given for the record.
 
@@ -64,9 +66,9 @@ At 8e5ddf7, with `test_clone_check.py` (75 tests):
 | X17 | other name's read not compared | caught |
 | X18 | the record not compared | caught |
 | V4 | shard not checked (survived at 44aae9a) | now fails a test, by an exception rather than a verdict |
-| V12 | other name's read compared with the read after the run, not before | survives |
+| V12 | other name's read compared with the read after the run, not before | survives; caught at 33e3879 |
 
-V12 is a gap in the tests and harmless in the rig: the two reads are of the same bucket, and a bucket that changed is `judge_remote`'s FAILED anyway. A test whose read after the run differs from the read before would close it.
+V12 is a gap in the tests and harmless in the rig: the two reads are of the same bucket, and a bucket that changed is `judge_remote`'s FAILED anyway. 33e3879 adds that test.
 
 At 44aae9a, before the head moved, I also planted 13 faults in the judge, and 4 survived:
 
@@ -88,7 +90,7 @@ I planted 2 faults in `clone-record.sh`, an alias read of `clr-a` and a baseline
 
 ### CI
 
-At 8e5ddf7, read at 10:39 UTC.
+At 8e5ddf7, read at 10:39 UTC, and the arm64 job at 10:41.
 
 **skyzfs-cache-rig (run 47316764969):**
 
@@ -97,9 +99,9 @@ At 8e5ddf7, read at 10:39 UTC.
 | no kernel | success | 10:32:58-10:33:21 |
 | which jobs | success | 10:33:23-10:33:26 |
 | cache volume, ubuntu-26.04 | success | 10:33:50-10:38:53 |
-| cache volume, ubuntu-26.04-arm | still running | started 10:35:46 |
+| cache volume, ubuntu-26.04-arm | success | 10:35:46-10:40:40 |
 
-In the ubuntu-26.04 log, `clrefuse: here_dremote` is ok and `ctl_dremote` is ok, with 173 lines ok, 8 CAUGHT, no FAILED, ERROR or WAITING, and "worst exit 0". On the kernel, the baseline matched everything the judge now asks of it: manback's superblock, clone base and the volume id in its record. The other name's read matched the baseline byte for byte.
+In the logs of both images, `clrefuse: here_dremote` is ok and `ctl_dremote` is ok, each with 173 lines ok, 8 CAUGHT, no FAILED, ERROR or WAITING, and "worst exit 0". On the kernel, the baseline matched everything the judge now asks of it: manback's superblock, clone base and the volume id in its record. The other name's read matched the baseline byte for byte.
 
 **ci (run 47316765200):**
 
