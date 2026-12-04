@@ -491,6 +491,12 @@ class Root(unittest.TestCase):
         failed, detail, _, _ = ck.judge(cut, pred, kernel=False, stale=True)
         self.assertIsNone(failed, detail)
         self.assertNotIn('older copy', detail)
+        # a cut with no root block pointer names no root to match: an
+        # older copy whose root zdb did not print is not the cut's state
+        # (review of #231, G1)
+        at56[0] = (56, 1796387334, None)
+        rootless = dict(cut, rootbp=())
+        self.assertEqual(ck.judge(rootless, pred, kernel=False, stale=True)[0], 'group')
 
     def test_main_tells_the_judge_which_cuts_are_stale(self):
         judged = [c for c in calls(tree(cut_check.main), 'judge')
