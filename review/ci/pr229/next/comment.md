@@ -2,7 +2,7 @@
 
 ### Verdict
 
-- **Nothing blocks, and it can merge as far as the code goes.** VERDICT_CI
+- **Nothing blocks, and it can merge as far as the code goes.** CI at be2a66d is complete and green; I read it at 13:29 UTC. That covers the cut rig on its four images and the cut rig on the daemon on its three jobs, by their tables, and `ci`, `coverage`, `e2e` and the cache rig. The automated review found nothing more at be2a66d.
 - **What is settled.** The two commits since my first look (6ce14af and be2a66d) settle D1, D2, D3, S1, S2, S3 (by the lead's ruling) and N1, and the automated review's four findings. I checked each against the code, with planted faults, and D1 and be2a66d's change also on real recordings.
 - **One suggestion on be2a66d (S5), not blocking.** In `slog`, a session whose every group was excused, with no cut in its window, now passes `sessions`. At 6ce14af it was the rig's error. It can hide a missed cut only if ZFS under-counts every group of a session.
 - **For the lead:**
@@ -184,7 +184,8 @@ Survived:
 - **What is on disk at that instant.** The rings hold group 56 only in its older copies, with the same root and timestamps …333 and …334.
 - **Why it fails.** The judge holds a stale cut to `zdb -t <group>` choosing the cut's own group, timestamp and root (`cut_check.py:749-751`). zdb picks an older copy of the same state, so the cut fails.
 - **So the state is on disk; its copy is not.** The judge could compare group and root for a stale cut. It may also be a question for design §5.2: should a stale write overwritten before its flush be a cut at all?
-- **Frequency.** One occurrence that I know of. `multihost` passed on the other images at 6ce14af, on all four at 158fadb, and REPEAT_O1
+- **Frequency.** One occurrence that I know of. `multihost` passed on the other images at 6ce14af, on all four at 158fadb, and on all four at be2a66d, ubuntu-24.04-arm included. A stale cut on ubuntu-26.04 at be2a66d (cut 34) passed `cuts`, so stale cuts are judged as before; only one whose own copy was overwritten before its flush fails.
+- **The description does not mention it.** It says the cut rig at 6ce14af was cancelled before it ended. A line saying that one job had written this FAIL first would keep the record straight.
 - **Certainty.** High for the records. The remedy is a decision.
 
 **S4 (suggestion, minor). Make the daemon test of a short row tell its error from the next one.**
@@ -204,13 +205,34 @@ Survived:
 
 - I ran no kernel. The ZFS reasoning is from the upstream `zfs-2.4.1` source, as in the first look.
 - At 6ce14af, the cut rig's two ubuntu-24.04 jobs were cancelled before their tenth recording.
-NOTVERIFIED
+- What O1 would do on a rerun: it is a race between two multihost writes, and I have one occurrence.
 
 ### CI
 
 Times are UTC on 2026-12-04. I read the tables, not the colour.
 
-CI_BE
+**At be2a66d** (read 13:00-13:29; nothing was running at 13:29):
+
+- **Cut rig, [47338244722](https://github.com/skyzfs/skyzfs/actions/runs/47338244722): green on all four images.**
+  - **The jobs:** ubuntu-26.04 12:53-13:22, ubuntu-26.04-arm 12:53-13:25, ubuntu-24.04 12:53-13:25, ubuntu-24.04-arm 12:53-13:28.
+  - **In each job:** 10 recordings, `sessions` PASS in all, and `sessions_excused` 0 in all with the new words: `(expected: any) none: …` in `slog` and `(expected: none) none: …` elsewhere.
+  - **No DIFFERS, FAIL or ERROR line.** Worst exit 0.
+  - **The other verdicts per image:** 30 PASS and 16 SAME on every image, with these controls:
+
+    | Image | CAUGHT | NOT_BUILT |
+    |---|---|---|
+    | ubuntu-26.04 | 28 | 6 |
+    | ubuntu-26.04-arm | 27 | 7 |
+    | ubuntu-24.04 | 27 | 7 |
+    | ubuntu-24.04-arm | 29 | 5 |
+
+  - **`multihost`'s `cuts`** is PASS on all four, ubuntu-24.04-arm included (83 of 83).
+- **Cut rig on the daemon, [47338244341](https://github.com/skyzfs/skyzfs/actions/runs/47338244341): green.**
+  - **The jobs:** ubuntu-26.04 to 13:02 (15 recordings), ubuntu-26.04-arm to 12:58 (15), ubuntu-26.04-upload to 12:57 (`life` and the seven upload courses).
+  - **In every recording:** `sessions` PASS, `sessions_excused` 0 with the new words, every `ctl_*` as expected, no DIFFERS, FAIL or ERROR, worst exit 0.
+  - **`takeover`** leaves out its no-flush groups 362, 366 and 375.
+- **Green also:** `ci` (`lint` 13:14, `test` 13:12, `unit-arm64` 13:02, `shellcheck`, `s3-backends`, `chart-lint`), `coverage` 13:10, `e2e` 13:04, and the cache rig on both images.
+- **Cancelled:** the push's copy of the cut rig.
 
 **At 6ce14af** (read 12:28-12:56):
 
