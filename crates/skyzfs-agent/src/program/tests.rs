@@ -4690,6 +4690,12 @@ fn restore_and_browse_are_parsed_with_their_options() {
     assert_eq!(r.options.log.as_deref(), Some("/dev/nvme0n1p3"));
     assert_eq!(r.options.controls, Default::default());
     assert_eq!(r.pause, None);
+    assert_eq!(r.setup.tool_ids, (65533, 65533));
+    let ids = restore_of(
+        &format!("restore {RESTORE} --log /l --reguid-ids 64000:64001"),
+        false,
+    );
+    assert_eq!(ids.setup.tool_ids, (64000, 64001));
     assert!(matches!(
         parse(&args(&format!("restore {RESTORE} --log /l")), false),
         Ok(Command::Restore(_))
@@ -4742,6 +4748,14 @@ fn restore_and_browse_refuse_what_they_do_not_take() {
         (
             format!("restore {RESTORE} --log /l --keep 3"),
             "restore takes no option --keep",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --reguid-ids 0:64000"),
+            "--reguid-ids",
+        ),
+        (
+            format!("browse {RESTORE} --reguid-ids 65534:65534"),
+            "--reguid-ids",
         ),
     ] {
         let got = refused(&line, true);

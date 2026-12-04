@@ -40,6 +40,37 @@ use crate::program::exit;
 /// `skyzfsd serve`'s run directory where `--run-dir` is not given.
 pub const RUN_DIR: &str = "/run/skyzfsd";
 
+/// The GUID tool's user and group ids where `--reguid-ids` is not given
+/// (design §5.4: ids of its own, not 0 and not nobody's).
+///
+/// Conservative reading, where the design is silent on how the ids are
+/// chosen: a fixed pair, outside the ranges Debian and systemd hand out
+/// (65000 to 65533 is reserved; systemd's dynamic users end at 65519),
+/// that the launcher refuses where a process holds the user id. An
+/// operator whose host uses it names others with `--reguid-ids`.
+pub const TOOL_IDS: (u32, u32) = (65533, 65533);
+
+/// `--reguid-ids UID:GID`: decimal, and neither 0, nobody's (65534) nor
+/// -1 to the kernel (65535, 4294967295), which the launcher refuses too.
+pub fn tool_ids(s: &str) -> Result<(u32, u32), String> {
+    let number = |w: &str| -> Option<u32> {
+        if w.is_empty() || !w.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        w.parse()
+            .ok()
+            .filter(|n| ![0, 65534, 65535, u32::MAX].contains(n))
+    };
+    s.split_once(':')
+        .and_then(|(u, g)| Some((number(u)?, number(g)?)))
+        .ok_or_else(|| {
+            format!(
+                "--reguid-ids: {s:?} is not UID:GID in decimal, neither 0, 65534, 65535 \
+                 nor 4294967295"
+            )
+        })
+}
+
 /// What `restore` and `browse` are asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restore {
@@ -258,6 +289,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_tools_ids_are_its_own() {
+        assert_eq!(tool_ids("64000:64001"), Ok((64000, 64001)));
+        assert_eq!(tool_ids("65533:65533"), Ok(TOOL_IDS));
+        assert_eq!(tool_ids("4294967294:1"), Ok((4294967294, 1)));
+        for bad in [
+            "",
+            "64000",
+            "64000:",
+            ":64000",
+            "0:64000",
+            "64000:0",
+            "65534:64000",
+            "64000:65534",
+            "65535:1",
+            "1:65535",
+            "4294967295:1",
+            "4294967296:1",
+            "+1:1",
+            "1:-1",
+            " 1:1",
+            "1:1:1",
+            "0x10:1",
+        ] {
+            let e = tool_ids(bad).err();
+            assert!(e.is_some_and(|e| e.contains("--reguid-ids")), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn names_are_taken_as_the_daemon_and_zfs_take_them() {
         assert!(snapshot_name("skz-20261204T1100Z").is_ok());
         assert!(snapshot_name("").is_err());
@@ -275,6 +335,7 @@ mod tests {
                 skyzfsd: "skyzfsd".into(),
                 launcher: "/l".into(),
                 tool: "/t".into(),
+                tool_ids: TOOL_IDS,
                 endpoint: "http://e".into(),
                 bucket: "b".into(),
                 source: "pg".into(),

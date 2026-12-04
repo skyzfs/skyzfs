@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use super::fake::{Ds, Fake};
+use super::fake::{Ds, Fake, TIGHT};
 use super::labels;
 use super::run::{self, Areas, Clone, Controls, Error, Options, Resolved};
 use super::tests::cuts_of;
@@ -647,4 +647,119 @@ fn a_member_that_is_a_clone_of_what_the_restore_destroys_is_refused_before_the_l
         d.origin = Some("new/a@t".into());
     }
     run::restore(&mut f, &options()).expect("restored");
+}
+
+fn set_manifest_local(f: &mut Fake, name: &str, k: &str, v: &str) {
+    if let Some(m) = f
+        .resolved
+        .as_mut()
+        .and_then(|r| r.manifest.members.iter_mut().find(|m| m.name == name))
+    {
+        m.local.insert(k.into(), v.as_bytes().to_vec());
+    }
+}
+
+fn set_clone_local(f: &mut Fake, ds: &str, k: &str, v: &str) {
+    if let Some(d) = f.ds.get_mut(ds) {
+        d.local.insert(k.into(), v.into());
+    }
+}
+
+#[test]
+fn the_space_properties_are_none_through_the_rollback_and_ts_after_the_frees() {
+    // Design §5.4: a limit that came with the cut can refuse the
+    // rollback (the model refuses a rollback under a quota), and the
+    // manifest's values are set after every member's rollback and the
+    // pool's frees (the model refuses a limit while frees are pending),
+    // the quotas before the reservations, nothing mounted in between.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/q", "quota", "2G");
+    set_manifest_local(&mut f, "tank/a", "reservation", "1M");
+    set_manifest_local(&mut f, "tank/v", "refreservation", "1M");
+    // The cut's: a quota too small for t's content, and the volume's
+    // own refreservation.
+    set_clone_local(&mut f, "new/q", "quota", TIGHT);
+    set_clone_local(&mut f, "new/v", "refreservation", "1M");
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(steps(&f), RESTORE_STEPS);
+    let c = &f.calls;
+    let at = |line: &str| {
+        c.iter()
+            .position(|x| x == line)
+            .unwrap_or_else(|| panic!("{line}: {c:?}"))
+    };
+    let first_rollback = c
+        .iter()
+        .position(|x| x.starts_with("rollback "))
+        .expect("a rollback");
+    let last_rollback = c
+        .iter()
+        .rposition(|x| x.starts_with("rollback "))
+        .expect("a rollback");
+    for none in [
+        "set -u quota none new/q",
+        "set -u refreservation none new/v",
+    ] {
+        assert!(at(none) < first_rollback, "{none}: {c:?}");
+    }
+    let wait = at("wait-free new");
+    assert!(last_rollback < wait, "{c:?}");
+    let after = [
+        "set -u quota 2G new/q",
+        "set -u reservation 1M new/a",
+        "set -u refreservation 1M new/v",
+    ];
+    let spaced: Vec<&str> = c[wait + 1..]
+        .iter()
+        .map(String::as_str)
+        .filter(|x| x.starts_with("set ") && !x.contains(" canmount "))
+        .collect();
+    assert_eq!(spaced, after);
+    // Each set once: none of the manifest's values before the rollback.
+    for line in after {
+        assert_eq!(c.iter().filter(|x| *x == line).count(), 1, "{line}: {c:?}");
+    }
+    let first_mount = c
+        .iter()
+        .position(|x| x.starts_with("mount "))
+        .expect("a mount");
+    assert!(at("set -u refreservation 1M new/v") < first_mount, "{c:?}");
+    assert_eq!(
+        f.ds["new/q"].local.get("quota").map(String::as_str),
+        Some("2G")
+    );
+    assert_eq!(
+        f.ds["new/a"].local.get("reservation").map(String::as_str),
+        Some("1M")
+    );
+    assert_eq!(
+        f.ds["new/v"]
+            .local
+            .get("refreservation")
+            .map(String::as_str),
+        Some("1M")
+    );
+    assert_eq!(fact(&f, "space_set"), ["3"]);
+    assert_eq!(fact(&f, "rolled_back"), ["9"]);
+    assert!(f.pauses.contains(&"space:quota:new/q".to_string()));
+}
+
+#[test]
+fn a_limit_the_manifest_lacks_is_set_to_none_and_not_inherited() {
+    // Design §5.4: filesystem_limit and snapshot_limit cannot be
+    // inherited (the model refuses it, as ZFS does).
+    let mut f = case();
+    set_clone_local(&mut f, "new/c", "filesystem_limit", "5");
+    set_clone_local(&mut f, "new/c", "snapshot_limit", "3");
+    run::restore(&mut f, &options()).expect("restored");
+    for line in [
+        "set -u filesystem_limit none new/c",
+        "set -u snapshot_limit none new/c",
+    ] {
+        assert!(f.calls.contains(&line.to_string()), "{line}: {:?}", f.calls);
+    }
+    assert!(!f
+        .calls
+        .iter()
+        .any(|c| c.starts_with("inherit ") && c.contains("_limit")));
 }

@@ -40,8 +40,10 @@
 //!   their values are [`run`]'s; among them `logs_removed N GUID...`,
 //!   `members N moved K FROM:TO...`, `members_missing N NAME...`,
 //!   `mounted_early N SOURCE=WHERE...` (what was mounted at a point
-//!   before the mount step, and the first point it was seen at) and
-//!   `mounted N by_canmount A explicit B`.
+//!   before the mount step, and the first point it was seen at),
+//!   `rolled_back N`, `space_set N` (the manifest's space properties
+//!   set at the end of the rollback step, after `zpool wait -t free`)
+//!   and `mounted N by_canmount A explicit B`.
 //! - `paused POINT` and `resumed POINT` (the test hook's pause, below).
 //!
 //! On standard error, at the end: a restore that is done says where its
@@ -70,10 +72,11 @@
 //!   point, `paused POINT` is printed and the run waits until `FILE` is
 //!   there; it removes `FILE`, prints `resumed POINT` and goes on. The
 //!   points are the looks before the mount step: the step names import
-//!   to rollback, and inside the properties step `set:PROP:DATASET` and
-//!   `inherit:PROP:DATASET` after each change (design §5.4: nothing is
-//!   mounted before the mount step; the rig looks while paused). The
-//!   wait has no limit.
+//!   to rollback, inside the properties step `set:PROP:DATASET` and
+//!   `inherit:PROP:DATASET` after each change, and inside the rollback
+//!   step `space:PROP:DATASET` after each space property set (design
+//!   §5.4: nothing is mounted before the mount step; the rig looks
+//!   while paused). The wait has no limit.
 
 pub mod command;
 pub mod labels;

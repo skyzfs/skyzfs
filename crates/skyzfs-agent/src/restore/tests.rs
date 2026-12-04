@@ -352,11 +352,73 @@ fn properties_are_made_those_of_the_manifest_both_ways() {
     assert_eq!(inherits, s(&["atime", "user:x"]));
     let (sets, inherits) = property_plan(&want, &bytes(&want));
     assert!(sets.is_empty() && inherits.is_empty());
-    for k in NOT_INHERITED {
+    for k in NOT_INHERITED.iter().chain(SPACE.iter()) {
         let (sets, inherits) = property_plan(&BTreeMap::new(), &bytes(&props(&[(k, "1M")])));
         assert_eq!(sets, [(k.to_string(), "none".to_string())]);
         assert!(inherits.is_empty());
     }
+    assert_eq!(NOT_INHERITED, ["filesystem_limit", "snapshot_limit"]);
+    // A limit the manifest has is set to its value like any other.
+    let want = props(&[("snapshot_limit", "4")]);
+    assert_eq!(
+        property_plan(&want, &bytes(&props(&[("snapshot_limit", "9")]))),
+        (
+            vec![("snapshot_limit".to_string(), "4".to_string())],
+            vec![]
+        )
+    );
+}
+
+#[test]
+fn a_space_limit_is_none_through_the_rollback_and_the_manifests_after_it() {
+    // Design §5.4: the four space properties are set to none before the
+    // rollback, even where the clone holds the manifest's value, since
+    // a limit that came with the cut can refuse the rollback; and none
+    // of them is set to the manifest's value before it.
+    for k in SPACE {
+        let want = props(&[(k, "2G")]);
+        for held in ["2G", "1G", "5M"] {
+            assert_eq!(
+                property_plan(&want, &bytes(&props(&[(k, held)]))),
+                (vec![(k.to_string(), "none".to_string())], vec![]),
+                "{k}={held}"
+            );
+        }
+        // No limit held: nothing to clear, and still nothing set.
+        for held in ["none", "0"] {
+            assert_eq!(
+                property_plan(&want, &bytes(&props(&[(k, held)]))),
+                (vec![], vec![]),
+                "{k}={held}"
+            );
+        }
+        assert_eq!(property_plan(&want, &BTreeMap::new()), (vec![], vec![]));
+    }
+    // After: every member's quotas before any member's reservations,
+    // each kind in the members' order.
+    let want = vec![
+        (
+            "p".to_string(),
+            props(&[("reservation", "1M"), ("refquota", "3G"), ("atime", "off")]),
+        ),
+        (
+            "p/a".to_string(),
+            props(&[("refreservation", "2M"), ("quota", "2G")]),
+        ),
+        ("p/b".to_string(), props(&[("quota", "none")])),
+    ];
+    let t = |d: &str, k: &str, v: &str| (d.to_string(), k.to_string(), v.to_string());
+    assert_eq!(
+        space_plan(&want),
+        [
+            t("p/a", "quota", "2G"),
+            t("p/b", "quota", "none"),
+            t("p", "refquota", "3G"),
+            t("p", "reservation", "1M"),
+            t("p/a", "refreservation", "2M"),
+        ]
+    );
+    assert!(space_plan(&[]).is_empty());
 }
 
 #[test]

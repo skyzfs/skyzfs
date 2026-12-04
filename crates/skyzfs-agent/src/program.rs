@@ -654,7 +654,8 @@ usage:
   skyzfs-agent forget  --name T --dir DIR
   skyzfs-agent restore --endpoint URL --bucket B --source SRC --snapshot T --clone NAME
                        --pool POOL --altroot ALT --work WORK --log LOG
-                       --launcher PATH --reguid PATH [--skyzfsd PATH] [--run-dir RUN]
+                       --launcher PATH --reguid PATH [--reguid-ids UID:GID]
+                       [--skyzfsd PATH] [--run-dir RUN]
   skyzfs-agent browse  as restore, without --log
 where:
   VOL  the volume's directory, as skyzfsd create made it
@@ -675,7 +676,8 @@ where:
        this node; ALT its altroot; WORK the restore's own directory,
        missing or empty (it then holds the clone's volume, served);
        LOG a local device or a preallocated file for the pool's log;
-       PATH skyzfs-reguid-launch and the GUID tool skyzfs-reguid
+       PATH skyzfs-reguid-launch and the GUID tool skyzfs-reguid; UID:GID
+       the ids the tool runs under, its own (65533:65533 by default)
 test hooks (a build with the feature test-hooks):
   --kill-at EFFECT:before|after[:N]  --trace-points FILE
   --assist-after-s S  --age-max-s S
@@ -935,6 +937,10 @@ impl Options {
         };
         let launcher = self.required_absolute("launcher")?;
         let tool = self.required_absolute("reguid")?;
+        let tool_ids = match self.optional("reguid-ids")? {
+            Some(ids) => command::tool_ids(&ids).map_err(Usage)?,
+            None => command::TOOL_IDS,
+        };
         Ok(Restore {
             setup: Setup {
                 skyzfsd: self
@@ -942,6 +948,7 @@ impl Options {
                     .unwrap_or_else(|| "skyzfsd".into()),
                 launcher,
                 tool,
+                tool_ids,
                 endpoint: self.required("endpoint")?,
                 bucket: self.required("bucket")?,
                 source: self.required("source")?,

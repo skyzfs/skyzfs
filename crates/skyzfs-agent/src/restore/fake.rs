@@ -8,11 +8,21 @@
 //! or by `rollback -r`, and neither can a snapshot with a clone outside
 //! what `destroy -r` takes; `zfs get -s local` reads a mount point with
 //! the altroot before it.
+//!
+//! And, as a model and not a recording, the two reasons design §5.4
+//! gives for setting the space properties after the rollback: a
+//! dataset with a quota or a refquota of [`TIGHT`] cannot be rolled
+//! back (a limit that came with the cut can refuse the rollback; any
+//! other value is taken to leave room), and a space
+//! property other than `none` cannot be set while the pool has frees
+//! pending from a destroy or a rollback, until `zpool wait -t free`.
+//! `zfs inherit` refuses the four space properties, `canmount` and the
+//! two limits.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::plan::{Dataset, Snap};
+use super::plan::{no_space_limit, Dataset, Snap, NOT_INHERITED, SPACE};
 use super::run::{Clone, Error, Ops, Resolved};
 use crate::manifest::Kind;
 
@@ -63,7 +73,14 @@ pub struct Fake {
     pub mount_log: Vec<(String, String)>,
     /// The call that fails, by its first words, with its error.
     pub fail: Option<(String, Error)>,
+    /// A destroy or rollback has released space that the pool has not
+    /// freed yet.
+    pub frees: bool,
 }
+
+/// A quota too small for a dataset's content at *t*: the model refuses
+/// a rollback under it.
+pub const TIGHT: &str = "1K";
 
 fn depth(n: &str) -> usize {
     n.matches('/').count()
@@ -325,6 +342,11 @@ impl Ops for Fake {
         if self.readonly {
             return Err(Error::Failed("pool is read-only".into()));
         }
+        if self.frees && SPACE.contains(&prop) && !no_space_limit(value.as_bytes()) {
+            return Err(Error::Failed(format!(
+                "cannot set property for '{dataset}': out of space"
+            )));
+        }
         self.get_mut(dataset)?
             .local
             .insert(prop.into(), value.into());
@@ -338,15 +360,7 @@ impl Ops for Fake {
 
     fn inherit(&mut self, dataset: &str, prop: &str) -> Result<(), Error> {
         self.call(&["inherit", prop, dataset])?;
-        if [
-            "quota",
-            "refquota",
-            "reservation",
-            "refreservation",
-            "canmount",
-        ]
-        .contains(&prop)
-        {
+        if SPACE.contains(&prop) || NOT_INHERITED.contains(&prop) || prop == "canmount" {
             return Err(Error::Failed(format!(
                 "'{prop}' property cannot be inherited"
             )));
@@ -411,6 +425,7 @@ impl Ops for Fake {
         for n in gone {
             self.ds.remove(&n);
         }
+        self.frees = true;
         Ok(())
     }
 
@@ -443,6 +458,13 @@ impl Ops for Fake {
             .split_once('@')
             .ok_or_else(|| Error::Failed(snapshot.to_string()))?;
         let d = self.get(ds)?;
+        for k in ["quota", "refquota"] {
+            if d.local.get(k).is_some_and(|v| v == TIGHT) {
+                return Err(Error::Failed(format!(
+                    "cannot rollback '{ds}': out of space ({k})"
+                )));
+            }
+        }
         let at = d
             .snaps
             .iter()
@@ -469,6 +491,13 @@ impl Ops for Fake {
         let d = self.get_mut(ds)?;
         d.snaps.retain(|x| x.2 <= at);
         d.content = t.to_string();
+        self.frees = true;
+        Ok(())
+    }
+
+    fn wait_free(&mut self, pool: &str) -> Result<(), Error> {
+        self.call(&["wait-free", pool])?;
+        self.frees = false;
         Ok(())
     }
 

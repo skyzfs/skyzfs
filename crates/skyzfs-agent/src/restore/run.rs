@@ -154,6 +154,10 @@ pub trait Ops {
     fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, Vec<u8>>, Error>;
     /// `zfs rollback -r SNAPSHOT`.
     fn rollback(&mut self, snapshot: &str) -> Result<(), Error>;
+    /// `zpool wait -t free POOL`: until the pool has freed what destroys
+    /// and rollbacks released, which OpenZFS does over several
+    /// transaction groups.
+    fn wait_free(&mut self, pool: &str) -> Result<(), Error>;
     /// The dataset's `mountpoint`, as `zfs get` gives it.
     fn mountpoint(&mut self, dataset: &str) -> Result<String, Error>;
     /// `zfs mount DATASET`.
@@ -585,8 +589,13 @@ impl<'a, O: Ops> Run<'a, O> {
         Ok(())
     }
 
+    /// Every member rolled back to `@t`; then, once the pool has freed
+    /// what the destroys and rollbacks released, the manifest's space
+    /// properties, which the properties step left at `none` (design
+    /// §5.4). Nothing is mounted until the mount step.
     fn rollback(
         &mut self,
+        m: &Manifest,
         at: &[(String, String)],
         snaps: &BTreeMap<String, String>,
     ) -> Result<(), Error> {
@@ -597,6 +606,28 @@ impl<'a, O: Ops> Run<'a, O> {
             self.ops.rollback(&format!("{ds}@{t}"))?;
         }
         self.fact("rolled_back", [at.len().to_string()]);
+        let mut by_name = BTreeMap::new();
+        for member in &m.members {
+            by_name.insert(member.name.as_str(), member);
+        }
+        let mut want = Vec::new();
+        for (name, ds) in at {
+            if let Some(member) = by_name.get(name.as_str()) {
+                want.push((
+                    ds.clone(),
+                    plan::text_locals(member).map_err(Error::Refused)?,
+                ));
+            }
+        }
+        let sets = plan::space_plan(&want);
+        let pool = self.o.pool.clone();
+        self.ops.wait_free(&pool)?;
+        let unmounted = !self.o.controls.unguarded;
+        for (ds, k, v) in &sets {
+            self.ops.set(ds, k, v, unmounted)?;
+            self.look(&format!("space:{k}:{ds}"))?;
+        }
+        self.fact("space_set", [sets.len().to_string()]);
         Ok(())
     }
 
@@ -719,7 +750,7 @@ impl<'a, O: Ops> Run<'a, O> {
         self.look("renames")?;
         self.step("properties", |s| s.properties(m, &at))?;
         self.look("properties")?;
-        self.step("rollback", |s| s.rollback(&at, &snaps))?;
+        self.step("rollback", |s| s.rollback(m, &at, &snaps))?;
         self.look("rollback")?;
         let early = std::mem::take(&mut self.early);
         self.fact(

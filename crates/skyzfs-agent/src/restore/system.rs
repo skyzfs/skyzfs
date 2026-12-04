@@ -23,8 +23,8 @@
 //!   word that begins a vdev's line with `/` is a leaf, and its device
 //!   number is read by `stat` ([`status_leaves`]).
 //! - [`Ops::run_tool`]: the configuration written to `WORK/config`
-//!   (mode 0400), then `LAUNCHER TOOL MAJOR:MINOR WORK/config EXPECTED
-//!   NEW NAME`.
+//!   (mode 0400), then `LAUNCHER UID:GID TOOL MAJOR:MINOR WORK/config
+//!   EXPECTED NEW NAME`, UID:GID the tool's own ids ([`Setup::tool_ids`]).
 //! - [`Ops::import`]: `zpool import -d WORK/dev -o cachefile=none -N -R
 //!   ALTROOT [-o readonly=on] GUID POOL`, where `WORK/dev` holds one
 //!   entry, a link to the clone's device, so that no other device is
@@ -118,6 +118,8 @@ pub struct Setup {
     pub launcher: PathBuf,
     /// The GUID tool, an absolute path.
     pub tool: PathBuf,
+    /// The user and group ids the launcher runs the tool under.
+    pub tool_ids: (u32, u32),
     /// The object storage's endpoint.
     pub endpoint: String,
     /// The bucket.
@@ -729,10 +731,11 @@ impl<H: Host> Ops for System<H> {
         let tool = self.setup.tool.to_string_lossy().into_owned();
         let config = path.to_string_lossy().into_owned();
         let numbers = format!("{}:{}", device.0, device.1);
+        let ids = format!("{}:{}", self.setup.tool_ids.0, self.setup.tool_ids.1);
         let (expected, new) = (expected.to_string(), new.to_string());
         let out = self.run(
             &launcher,
-            &[&tool, &numbers, &config, &expected, &new, name],
+            &[&ids, &tool, &numbers, &config, &expected, &new, name],
             self.limits.tool,
         )?;
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -892,6 +895,12 @@ impl<H: Host> Ops for System<H> {
 
     fn rollback(&mut self, snapshot: &str) -> Result<(), Error> {
         self.zfs(&["rollback", "-r", snapshot]).map(drop)
+    }
+
+    fn wait_free(&mut self, pool: &str) -> Result<(), Error> {
+        let limit = self.limits.change;
+        self.must("zpool", &["wait", "-t", "free", pool], limit)
+            .map(drop)
     }
 
     fn mountpoint(&mut self, dataset: &str) -> Result<String, Error> {
@@ -1167,20 +1176,12 @@ mod tests {
         assert!(why.contains("stop the clone's server"), "{why}");
     }
 
-    /// The commands the restore runs that change or import a pool, word
-    /// for word: the import searches only the work directory's `dev`,
-    /// writes no cache file, mounts nothing, has an altroot and no `-f`
-    /// (a pool in use elsewhere is refused, not taken); the log is added
-    /// with no `-f`; a set in the properties step is `-u`, and so is a
-    /// rename (design §5.4: nothing is mounted before the mount step);
-    /// destroys and the rollback are `-r` (the snapshots after *t* go).
-    /// And a leaf of an imported pool is read by its device number, or
-    /// is `None` where it cannot be.
     fn quiet(host: crate::host::fake::Fake) -> System<crate::host::fake::Fake> {
         let setup = Setup {
             skyzfsd: "skyzfsd".into(),
             launcher: "/l".into(),
             tool: "/t".into(),
+            tool_ids: (64000, 64001),
             endpoint: "http://e".into(),
             bucket: "b".into(),
             source: "pg".into(),
@@ -1254,6 +1255,37 @@ mod tests {
         }
     }
 
+    /// The GUID tool is run through the launcher with the tool's own
+    /// ids first (design §5.4), its configuration written to the work
+    /// directory read-only, and the device, GUIDs and pool name after.
+    #[test]
+    fn the_tool_is_run_through_the_launcher_under_its_own_ids() {
+        let d = tempfile::tempdir().expect("dir");
+        let config = d.path().join("config");
+        let words = format!("/l 64000:64001 /t 259:3 {} 17 42 new", config.display());
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(&words, "done\n");
+        let mut system = quiet(host);
+        system.setup.work = d.path().to_path_buf();
+        let (text, code) = system
+            .run_tool(b"cfg", (259, 3), 17, 42, "new")
+            .expect("run");
+        assert_eq!((text.as_str(), code), ("done\n", Some(0)));
+        assert_eq!(system.host.words(), [words.as_str()]);
+        assert_eq!(fs::read(&config).expect("read"), b"cfg");
+        let mode = fs::metadata(&config).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
+    }
+
+    /// The commands the restore runs that change or import a pool, word
+    /// for word: the import searches only the work directory's `dev`,
+    /// writes no cache file, mounts nothing, has an altroot and no `-f`
+    /// (a pool in use elsewhere is refused, not taken); the log is added
+    /// with no `-f`; a set in the properties step is `-u`, and so is a
+    /// rename (design §5.4: nothing is mounted before the mount step);
+    /// destroys and the rollback are `-r` (the snapshots after *t* go).
+    /// And a leaf of an imported pool is read by its device number, or
+    /// is `None` where it cannot be.
     #[test]
     fn the_commands_on_the_machine_are_those_the_restore_names() {
         let work = PathBuf::from("/w");
@@ -1261,6 +1293,7 @@ mod tests {
             skyzfsd: "skyzfsd".into(),
             launcher: "/l".into(),
             tool: "/t".into(),
+            tool_ids: (64000, 64001),
             endpoint: "http://e".into(),
             bucket: "b".into(),
             source: "pg".into(),
@@ -1279,6 +1312,7 @@ mod tests {
             "zfs destroy -r new/kid",
             "zfs rollback -r new/a@t",
             "zfs inherit compression new/a",
+            "zpool wait -t free new",
         ];
         for words in given {
             host.ok(words, "");
@@ -1304,6 +1338,7 @@ mod tests {
         system.destroy("new/kid").expect("destroy");
         system.rollback("new/a@t").expect("rollback");
         system.inherit("new/a", "compression").expect("inherit");
+        system.wait_free("new").expect("wait");
         assert_eq!(
             system.imported_leaves().expect("leaves"),
             [Some((8, 0)), None],

@@ -17,10 +17,24 @@ use crate::manifest::{Kind, Manifest, Member};
 /// destroys what is not one: `POOL/skz-restore-N`.
 pub const ASIDE: &str = "skz-restore-";
 
-/// Local properties that `zfs inherit` refuses: one the manifest lacks
-/// is set to `none` (the ruling on design §5.4; ZFS reads a quota set
-/// to `none` back as 0).
-pub const NOT_INHERITED: [&str; 4] = ["quota", "refquota", "refreservation", "reservation"];
+/// Local properties that `zfs inherit` refuses and that are not
+/// [`SPACE`]: one the manifest lacks is set to `none` (design §5.4).
+pub const NOT_INHERITED: [&str; 2] = ["filesystem_limit", "snapshot_limit"];
+
+/// The space properties, which `zfs inherit` refuses too and which can
+/// refuse a rollback: the properties step sets each one held locally to
+/// `none` ([`property_plan`]), and the rollback step sets the
+/// manifest's values after every member's rollback and the pool's frees
+/// ([`space_plan`]), in this order, the quotas before the reservations
+/// (design §5.4).
+pub const SPACE: [&str; 4] = ["quota", "refquota", "reservation", "refreservation"];
+
+/// Whether a space property's value, as `zfs get -p` or the manifest
+/// gives it, is no limit: `none`, or 0, which is how ZFS reads a space
+/// property set to `none` back.
+pub fn no_space_limit(value: &[u8]) -> bool {
+    value == b"none" || value == b"0"
+}
 
 /// The property the mount step sets, and the properties step leaves
 /// alone: it cannot be inherited, and setting it is what may mount.
@@ -413,9 +427,13 @@ pub fn rename_plan(
 /// hold locally with that value (`have`, its bytes) are set; the local
 /// ones it lacks are inherited, but those of [`NOT_INHERITED`] are set
 /// to `none`. [`CANMOUNT`] is the mount step's, on either side, and the
-/// [`COUNTERS`] are left alone. The agent's own `skyzfs:assist`, which
-/// the manifest never carries, is inherited away on the restored pool:
-/// it is the publish state of the original pool, not of this one.
+/// [`COUNTERS`] are left alone. The [`SPACE`] properties are not set to
+/// the manifest's values here but to `none` wherever the clone holds a
+/// limit, whatever the manifest says: the rollback comes after this
+/// step and a limit can refuse it ([`space_plan`] sets them after). The
+/// agent's own `skyzfs:assist`, which the manifest never carries, is
+/// inherited away on the restored pool: it is the publish state of the
+/// original pool, not of this one.
 pub fn property_plan(
     want: &BTreeMap<String, String>,
     have: &BTreeMap<String, Vec<u8>>,
@@ -425,12 +443,19 @@ pub fn property_plan(
         .filter(|(k, v)| {
             k.as_str() != CANMOUNT
                 && !COUNTERS.contains(&k.as_str())
+                && !SPACE.contains(&k.as_str())
                 && have.get(*k).map(Vec::as_slice) != Some(v.as_bytes())
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut inherits = Vec::new();
-    for k in have.keys() {
+    for (k, v) in have {
+        if SPACE.contains(&k.as_str()) {
+            if !no_space_limit(v) {
+                sets.push((k.clone(), "none".to_string()));
+            }
+            continue;
+        }
         if k == CANMOUNT || COUNTERS.contains(&k.as_str()) || want.contains_key(k) {
             continue;
         }
@@ -441,6 +466,24 @@ pub fn property_plan(
         }
     }
     (sets, inherits)
+}
+
+/// What the rollback step sets after every member's rollback and the
+/// pool's frees: `(dataset, property, value)` for each [`SPACE`]
+/// property the manifest gives a member (`want`, by dataset, in the
+/// order of the members), the quotas of every member before the
+/// reservations of any (a reservation above a quota is refused; design
+/// §5.4).
+pub fn space_plan(want: &[(String, BTreeMap<String, String>)]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for k in SPACE {
+        for (ds, props) in want {
+            if let Some(v) = props.get(k) {
+                out.push((ds.clone(), k.to_string(), v.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// A mount point as `zfs get` gives it under the altroot, as stored.
