@@ -238,7 +238,8 @@ Times are UTC on 4 December.
 **`ci`** ([run 47289951422](https://github.com/skyzfs/skyzfs/actions/runs/47289951422)):
 - `shellcheck`: failure at 07:34 (B1).
 - These succeeded: `changes`; `chart-lint`; `lint` at 07:54, which runs the shell tests; `s3-backends`; `unit-arm64` at 08:00.
-- CI_TEST_LINE
+- `test`: success, 07:45 to 08:09.
+- So `ci` ends failed on `shellcheck` alone.
 
 **Other runs:**
 - `coverage` ([run 47289951336](https://github.com/skyzfs/skyzfs/actions/runs/47289951336)): success at 07:58.
