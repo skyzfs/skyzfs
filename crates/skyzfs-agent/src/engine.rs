@@ -444,9 +444,12 @@ pub enum Error {
     /// No room in the record: [`UNDER_WAY_MAX`] publishes are under
     /// way, or the names given up or published are at their bound while
     /// retention catches up (M2.7b-2). With the number held by clones'
-    /// pins where every place for names being retired is taken
+    /// pins where the names published are what refuses
+    /// ([`Record::published_at_bound`](crate::record::Record::published_at_bound))
+    /// and every place for names being retired is taken
     /// ([`Agent::marks_full`], [`Agent::held_by_pins`]): then retention
-    /// cannot catch up until a pin is let go (L1 of #210's review).
+    /// cannot catch up until a mark is let go (L1 of #210's review; N7:
+    /// not for the other bounds, which end by themselves).
     Full(Option<usize>),
     /// The pool is refused a publish.
     Premise(zfs::Refusal),
@@ -484,11 +487,9 @@ impl fmt::Display for Error {
                 "no room in the record: {UNDER_WAY_MAX} publishes under way, or the names \
                  given up or published at their bound while retention catches up"
             ),
-            Error::Full(Some(held)) => write!(
-                f,
-                "no room in the record: marks full, {held} held by pins: no further name past \
-                 --keep is marked to be retired until a clone's delete lets its pin go"
-            ),
+            Error::Full(Some(held)) => {
+                write!(f, "no room in the record: {}", retain::marks_full(*held))
+            }
             Error::Premise(why) => write!(f, "the pool is refused a publish: {why}"),
             Error::Daemon(why) => write!(f, "the daemon: {why}"),
             Error::Zfs(e) => write!(f, "zfs: {e}"),
@@ -974,7 +975,12 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
     /// the count, a name, and the record at [`Phase::Intent`]. Its name.
     pub fn begin(&mut self) -> Result<String, Error> {
         if !self.record.room() {
-            return Err(Error::Full(self.marks_full().then(|| self.held_by_pins())));
+            // The pins are named only where the names published are what
+            // refuses and the marks are full: a refusal for the
+            // publishes under way, or the names given up, is not theirs
+            // (#210's review, N7).
+            let pins = self.record.published_at_bound() && self.marks_full();
+            return Err(Error::Full(pins.then(|| self.held_by_pins())));
         }
         // The count first, as each round of `settle` does: it sets the
         // limits of the sweep's reads, which grow with the datasets and
@@ -2297,7 +2303,7 @@ pub use lost::{
     REOPEN_CAP,
 };
 mod retain;
-pub use retain::{ABANDONED_KEEP_DEFAULT, KEEP_DEFAULT, PINNED_STEPS, STEPS_MAX};
+pub use retain::{marks_full, ABANDONED_KEEP_DEFAULT, KEEP_DEFAULT, PINNED_STEPS, STEPS_MAX};
 
 #[cfg(test)]
 pub(crate) mod fake;

@@ -284,7 +284,10 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       takes it only as a clone of the same snapshot leaves it (never
       served, of the same size, with no data of its own) and otherwise
       refuses (status 1) and makes nothing in DIR: a clone cut off in
-      object storage is made by the same command again. NAME and SOURCE
+      object storage is made by the same command again. So is one cut
+      off in DIR: DIR must be missing or empty, or hold only what this
+      command left there; another clone's record, a volume with no
+      record, or anything else is refused. NAME and SOURCE
       follow create's rule for a name, and T is 1 to 128 of A-Z, a-z,
       0-9, '.', '-' and '_'. --manifest-out PATH writes the checked
       manifest to PATH (replacing a file there, synced), before DIR is

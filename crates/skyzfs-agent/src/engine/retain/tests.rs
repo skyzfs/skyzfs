@@ -12,7 +12,7 @@ use super::super::{Agent, Effect, Error, Outcome, Point, Points};
 use super::{ABANDONED_KEEP_DEFAULT, STEPS_MAX, STUCK_FORGOTTEN, STUCK_STEPS};
 use crate::plan::Report;
 use crate::record::{
-    Left, Member, Record, Retire, Stuck, Why, ABANDONED_MAX, RETIRING_MAX, STUCK_MAX,
+    Left, Member, Record, Retire, Stuck, Why, ABANDONED_MAX, PUBLISHED_MAX, RETIRING_MAX, STUCK_MAX,
 };
 
 type FakeAgent = Agent<FakeZfs, FakeDaemon, MemKeep, FakeClock>;
@@ -2068,11 +2068,34 @@ fn the_names_held_by_pins_are_counted_and_a_full_record_says_so() {
     assert!(retired(a.outcomes()).is_empty());
     assert_eq!(a.record().published.len(), RETIRING_MAX + 2);
 
+    // Refused for the publishes under way, with the marks full: the
+    // pins are not named, for they are not what refuses (N7 of #210's
+    // review).
     world.borrow_mut().mode = Mode::Busy;
     for _ in 0..UNDER_WAY_MAX {
         a.begin().expect("begun");
         world.borrow_mut().advance(Duration::from_secs(1));
     }
+    let full = a.begin();
+    assert!(matches!(full, Err(Error::Full(None))), "{full:?}");
+    let text = full.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        text.contains("publishes under way") && !text.contains("pin"),
+        "{text}"
+    );
+
+    // Refused for the names published, at their bound, with the marks
+    // full: the pins are named, and how many hold them.
+    world.borrow_mut().mode = Mode::Idle;
+    a.settle(LIMIT).expect("settled");
+    assert!(a.record().under_way.is_empty(), "{:?}", a.outcomes());
+    while a.record().room() {
+        a.begin().expect("begun");
+        a.settle(LIMIT).expect("settled");
+        world.borrow_mut().advance(Duration::from_secs(3));
+    }
+    assert_eq!(a.record().published.len(), PUBLISHED_MAX);
+    assert!(a.marks_full());
     let full = a.begin();
     assert!(
         matches!(full, Err(Error::Full(Some(RETIRING_MAX)))),
@@ -2080,7 +2103,19 @@ fn the_names_held_by_pins_are_counted_and_a_full_record_says_so() {
     );
     let text = full.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(
-        text.contains(&format!("marks full, {RETIRING_MAX} held by pins")),
+        text.contains(&format!("marks full, {RETIRING_MAX} held by pins"))
+            && text.contains("a clone's delete"),
+        "{text}"
+    );
+
+    // The same, in a new process that has not yet asked the names held:
+    // none known, and nothing said of clones.
+    let mut b = some_pinned(&world, &keep, &held, &Rc::default());
+    let full = b.begin();
+    assert!(matches!(full, Err(Error::Full(Some(0)))), "{full:?}");
+    let text = full.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        text.contains("marks full, none known to be held by pins") && !text.contains("clone"),
         "{text}"
     );
 }

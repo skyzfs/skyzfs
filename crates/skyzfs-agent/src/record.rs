@@ -596,7 +596,16 @@ impl Record {
         let ending = self.under_way.len() + 1;
         self.under_way.len() < UNDER_WAY_MAX
             && self.abandoned.len() + ending <= ABANDONED_MAX
-            && self.published.len() + ending <= PUBLISHED_MAX
+            && !self.published_at_bound()
+    }
+
+    /// Whether the names published refuse a publish ([`Record::room`]):
+    /// each publish under way, and one more, would not find room among
+    /// them, whatever else refuses it as well. The bound that names held
+    /// by clones' pins can keep (#210's review, N7: the refusal names
+    /// the pins only then).
+    pub fn published_at_bound(&self) -> bool {
+        self.published.len() + self.under_way.len() + 1 > PUBLISHED_MAX
     }
 
     /// How many names given up stand between the record and its

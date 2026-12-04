@@ -13,7 +13,7 @@
 //!
 //! # The file
 //!
-//! UTF-8 text, ten lines, each ending in a line feed:
+//! UTF-8 text, eleven lines, each ending in a line feed:
 //!
 //! ```text
 //! skyzfs-clone 1
@@ -26,9 +26,12 @@
 //! manifest-len 30
 //! manifest-hash 5a1f...
 //! base 0909...09
+//! local-volume 3031...66
 //! ```
 //!
-//! Hashes and commits are 64 lowercase hex digits. A file of another
+//! Hashes and commits are 64 lowercase hex digits; `local-volume`, the
+//! id of the volume on this node that the command makes beside the file,
+//! is 32. A file of another
 //! version, or that is not exactly these lines in this order, is
 //! refused, as is one whose source id or volume id is not its name's.
 //! It is written whole under [`CLONE_NEW`], synced, renamed, and the
@@ -38,8 +41,12 @@
 //! first, before the volume beside it (the lead's ruling on the clone
 //! cut off after its place, #210), so a directory that holds a volume
 //! and this file names the clone it is; the same command finds its own
-//! by the whole record, the clone's name, the source, the snapshot, its
-//! commit and the clone's first commit, and takes it again.
+//! record by all but its last line ([`Record::same_clone`]: the clone's
+//! name, the source, the snapshot, its commit and the clone's first
+//! commit), and its own volume by the last, and takes it again. The
+//! last line tells apart two clones into one directory at the same time
+//! (#210's review, N6): the volume one made is not taken by the other,
+//! whose record it is not, however alike the two volumes are.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -75,11 +82,15 @@ pub struct Record {
     pub manifest_hash: [u8; 32],
     /// The clone's first commit: the base of the volume beside the file.
     pub base: CommitHash,
+    /// The id of the volume on this node that the command writing the
+    /// record makes beside it.
+    pub local: [u8; 16],
 }
 
 impl Record {
-    /// The record of `cloned`, the clone `volume` made from `source`.
-    pub fn of(volume: &str, source: &Source, cloned: &Cloned) -> Self {
+    /// The record of `cloned`, the clone `volume` made from `source`,
+    /// whose volume on this node is to be `local`.
+    pub fn of(volume: &str, source: &Source, cloned: &Cloned, local: [u8; 16]) -> Self {
         Self {
             volume: volume.to_owned(),
             source: source.name.clone(),
@@ -88,14 +99,24 @@ impl Record {
             manifest_len: cloned.row.manifest_len,
             manifest_hash: cloned.row.manifest_hash,
             base: cloned.base,
+            local,
         }
+    }
+
+    /// Whether `other` records the same clone: all but the volume on
+    /// this node, which each run of the command chooses anew.
+    pub fn same_clone(&self, other: &Self) -> bool {
+        Self {
+            local: other.local,
+            ..self.clone()
+        } == *other
     }
 
     /// The file's bytes.
     pub fn encode(&self) -> String {
         format!(
             "{FIRST_LINE}\nvolume {}\nvolume-id {}\nsource {}\nsource-id {}\nsnapshot {}\n\
-             commit {}\nmanifest-len {}\nmanifest-hash {}\nbase {}\n",
+             commit {}\nmanifest-len {}\nmanifest-hash {}\nbase {}\nlocal-volume {}\n",
             self.volume,
             crate::remote::volume_id(&self.volume).0,
             self.source,
@@ -105,6 +126,10 @@ impl Record {
             self.manifest_len,
             hex(&self.manifest_hash),
             hex(&self.base),
+            self.local
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
         )
     }
 
@@ -140,8 +165,9 @@ impl Record {
             .map_err(|e| format!("manifest-len: {e}"))?;
         let manifest_hash = unhex(value("manifest-hash")?)?;
         let base = unhex(value("base")?)?;
+        let local = unhex_n::<16>(value("local-volume")?)?;
         if lines.next().is_some() {
-            return Err("a line after the base".into());
+            return Err("a line after the local volume".into());
         }
         crate::remote::check_name(&volume).map_err(|e| e.to_string())?;
         crate::remote::check_name(&source).map_err(|e| e.to_string())?;
@@ -168,6 +194,7 @@ impl Record {
             manifest_len,
             manifest_hash,
             base,
+            local,
         };
         // One spelling only: a number with a leading zero or a sign is
         // not what `encode` writes.
@@ -183,11 +210,15 @@ fn hex(bytes: &[u8; 32]) -> String {
 }
 
 fn unhex(text: &str) -> Result<[u8; 32], String> {
+    unhex_n::<32>(text)
+}
+
+fn unhex_n<const N: usize>(text: &str) -> Result<[u8; N], String> {
     let lower = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
-    if text.len() != 64 || !text.chars().all(lower) {
-        return Err(format!("{text:?} is not 64 lowercase hex digits"));
+    if text.len() != 2 * N || !text.chars().all(lower) {
+        return Err(format!("{text:?} is not {} lowercase hex digits", 2 * N));
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     for (i, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
     }
@@ -237,6 +268,7 @@ mod tests {
             manifest_len: 30,
             manifest_hash: [0xa5; 32],
             base: [9; 32],
+            local: *b"0123456789abcdef",
         }
     }
 
@@ -250,7 +282,8 @@ mod tests {
             text,
             format!(
                 "skyzfs-clone 1\nvolume pg-clone\nvolume-id {}\nsource pg-data\nsource-id {}\n\
-                 snapshot t.1\ncommit {}\nmanifest-len 30\nmanifest-hash {}\nbase {}\n",
+                 snapshot t.1\ncommit {}\nmanifest-len 30\nmanifest-hash {}\nbase {}\n\
+                 local-volume 30313233343536373839616263646566\n",
                 crate::remote::volume_id("pg-clone").0,
                 crate::remote::volume_id("pg-data").0,
                 "03".repeat(32),
@@ -264,6 +297,53 @@ mod tests {
         write(keep.path(), &record).expect("written");
         assert_eq!(read(keep.path()), Ok(Some(record)));
         assert!(!keep.path().join(CLONE_NEW).exists());
+    }
+
+    /// Two records are of the same clone where all but the volume on this
+    /// node are equal, and not where anything else differs.
+    #[test]
+    fn the_same_clone_is_all_but_the_volume_here() {
+        let record = sample();
+        let again = Record {
+            local: [7; 16],
+            ..sample()
+        };
+        assert!(record.same_clone(&again) && again.same_clone(&record));
+        assert_ne!(record, again);
+        let others = [
+            Record {
+                volume: "pg-other".into(),
+                ..sample()
+            },
+            Record {
+                source: "pg-other".into(),
+                ..sample()
+            },
+            Record {
+                snapshot: "t.2".into(),
+                ..sample()
+            },
+            Record {
+                commit: [4; 32],
+                ..sample()
+            },
+            Record {
+                manifest_len: 31,
+                ..sample()
+            },
+            Record {
+                manifest_hash: [0xa6; 32],
+                ..sample()
+            },
+            Record {
+                base: [8; 32],
+                ..sample()
+            },
+        ];
+        for other in others {
+            assert!(!record.same_clone(&other), "{other:?}");
+            assert!(!other.same_clone(&record), "{other:?}");
+        }
     }
 
     /// Anything but exactly what `encode` writes is refused: another
@@ -292,6 +372,10 @@ mod tests {
             good.replace("manifest-len 30", "manifest-len +30"),
             good.replace(&"a5".repeat(32), &"A5".repeat(32)),
             good.replace(&"09".repeat(32), &"09".repeat(31)),
+            good.replace("local-volume 3031", "local-volume 31"),
+            good.replace("local-volume 3031", "local-volume 3A31"),
+            good.replace("local-volume ", "local "),
+            good.replace("\nlocal-volume 30313233343536373839616263646566", ""),
             good.replace("source pg-data", "source -pg"),
             good.replace("snapshot t.1", "snapshot a/b"),
             format!("{good}extra\n"),

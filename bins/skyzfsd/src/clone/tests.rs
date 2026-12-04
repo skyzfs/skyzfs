@@ -683,6 +683,45 @@ fn a_failure_past_the_place_is_told_apart_from_one_before_it() {
     );
 }
 
+/// How far the work went is kept by [`within_placing`] itself, around the
+/// work it is given (S13 of #210's review): a work that ends refused
+/// before the place says only why; one cut off by the limit before the
+/// place says that the pin may be kept; one cut off after the place
+/// leaves the clone placed.
+///
+/// Plants: the work's end never marked; its beginning never marked.
+#[test]
+fn how_far_a_place_went_is_kept_around_the_work() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+    let short = Duration::from_millis(50);
+    let long = Duration::from_secs(60);
+    let refused = within_placing(long, "clone:none", |_placed| async {
+        Err::<(), _>("no snapshot t".to_string())
+    });
+    assert_eq!(refused, Err(NotCloned::Refused("no snapshot t".into())));
+
+    let cut_off = within_placing(short, "clone:slow", |_placed| async move {
+        tokio::time::sleep(long).await;
+        Ok(())
+    });
+    let Err(NotCloned::Refused(why)) = cut_off else {
+        panic!("refused before the place: {cut_off:?}");
+    };
+    assert!(
+        why.contains("did not answer within")
+            && why.contains("the pin clone:slow on the snapshot may be kept"),
+        "{why}"
+    );
+
+    let placed = within_placing(short, "clone:slow", |placed| async move {
+        placed.store(true, Relaxed);
+        tokio::time::sleep(long).await;
+        Ok(())
+    });
+    assert!(matches!(placed, Err(NotCloned::Placed(_))), "{placed:?}");
+}
+
 /// Refs that answer that the volume `vol` has no head and no lease the
 /// first time each is asked, as refs read before another clone of the
 /// name swapped its head in (and was served) would. With `swap_in`,

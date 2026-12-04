@@ -602,16 +602,13 @@ fn clone_with(
             cloned.size
         ));
     }
-    let record = Record::of(&remote.name, source, &cloned);
+    let record = Record::of(&remote.name, source, &cloned, id);
     // What a clone cut off in this directory left, before anything is
     // written: this clone's own volume is taken again, and anything
     // else is refused.
     let here = match left_here(&cloning.dir, &record, cloned.size) {
         Ok(here) => here,
-        Err(mut output) => {
-            let _ = write!(output.err, " {kept}");
-            return output;
-        }
+        Err(output) => return with_kept(output, &kept),
     };
     if let Some(path) = &cloning.manifest_out {
         if let Err(e) = write_manifest(path, &cloned.manifest) {
@@ -642,6 +639,12 @@ fn clone_with(
             // record, and is not taken.
             match crate::clone::record::read(&cloning.dir) {
                 Ok(Some(there)) if there == record => {}
+                Err(e) => {
+                    return Err(Output::error(format_args!(
+                        "{shown}: the volume was made, but the record beside it cannot be read \
+                         back ({e}). Remove {shown} and clone it again"
+                    )))
+                }
                 _ => {
                     return Err(Output::error(format_args!(
                         "{shown}: the volume was made, but the record beside it is no longer \
@@ -668,10 +671,7 @@ fn clone_with(
             found_id,
             ", its volume on this node found as the same command left it",
         ),
-        Err(mut output) => {
-            let _ = write!(output.err, " {kept}");
-            return output;
-        }
+        Err(output) => return with_kept(output, &kept),
     };
     let mut warning = boot
         .and_then(|boot| create_warning(&cloning.dir, &cloning.run_dir, &boot))
@@ -706,6 +706,16 @@ fn clone_with(
     }
 }
 
+/// `output`, a refusal of `clone` once the clone is in object storage,
+/// with the sentence `kept` that says so at the end of its line, not
+/// after it (S9 of #210's review).
+fn with_kept(mut output: Output, kept: &str) -> Output {
+    let line = output.err.trim_end_matches('\n');
+    let stop = if line.ends_with('.') { "" } else { "." };
+    output.err = format!("{line}{stop} {kept}\n");
+    output
+}
+
 /// A volume that the same clone made in a directory before it was cut
 /// off: its id, its identity and its write unit.
 struct Here {
@@ -717,13 +727,20 @@ struct Here {
 /// What a clone cut off in the directory `path` left there, for the
 /// clone `record` of `size` bytes (the lead's ruling on #210, after the
 /// testing session's kill course): `Some` where it holds a volume and
-/// this clone's record, which is then taken again; `None` where it holds
-/// no volume, and at most this clone's record (a clone cut off before
-/// its volume, made again). Refused with nothing written: a volume with
-/// no record (a clone writes its record first, so it is not one this
-/// command made), with another clone's record, or that is not a `cache`
-/// volume of the clone's size; and another clone's record with no
-/// volume. Each refusal says what to remove.
+/// this clone's record ([`Record::same_clone`]), and the volume is the
+/// one that record names, which is then taken again; `None` where it
+/// holds no volume, and at most this clone's record (a clone cut off
+/// before its volume, made again). Refused with nothing written: a
+/// volume with no record (a clone writes its record first, so it is not
+/// one this command made), with another clone's record, that is not the
+/// one this clone's record names (another clone into the same directory
+/// at the same time made it: #210's review, N6), or that is not a
+/// `cache` volume of the clone's size; another clone's record with no
+/// volume; and, with no volume, a file that neither a clone nor a
+/// creation leaves, or a volume of the log store. The last two are what
+/// the store refuses as well, but by then the record would have been
+/// written into a directory that the refusal says was left as it was
+/// (#210's review, N5). Each refusal says what to remove.
 fn left_here(path: &Path, record: &Record, size: u64) -> Result<Option<Here>, Output> {
     let shown = path.display();
     let file = path.join(CLONE);
@@ -744,9 +761,12 @@ fn left_here(path: &Path, record: &Record, size: u64) -> Result<Option<Here>, Ou
         .join(VOLUME_NAME)
         .try_exists()
         .map_err(|e| Output::error(format_args!("{shown}: {e}. Nothing was done")))?;
+    if !volume {
+        not_for_a_volume(path)?;
+    }
     match (volume, there) {
         (false, None) => Ok(None),
-        (false, Some(there)) if there == *record => Ok(None),
+        (false, Some(there)) if there.same_clone(record) => Ok(None),
         (false, Some(there)) => Err(Output::error(format_args!(
             "{shown} holds the record of {}, and no volume: that clone was cut off there. Run \
              its own command again, or remove {} to clone into {shown}. Nothing was done",
@@ -755,15 +775,15 @@ fn left_here(path: &Path, record: &Record, size: u64) -> Result<Option<Here>, Ou
         ))),
         (true, None) => Err(Output::error(format_args!(
             "{shown} holds a volume with no clone's record ({}), so it is not a clone this \
-             command made: a clone writes its record before its volume. Remove {shown} to clone \
-             into it, or clone into another directory. Nothing was done",
+             command made: a clone writes its record before its volume. Clone into another \
+             directory; removing {shown} would lose that volume's data. Nothing was done",
             file.display()
         ))),
-        (true, Some(there)) if there != *record => Err(Output::error(format_args!(
+        (true, Some(there)) if !there.same_clone(record) => Err(Output::error(format_args!(
             "{shown} holds {}, not this clone. Nothing was done",
             what(&there)
         ))),
-        (true, Some(_)) => {
+        (true, Some(there)) => {
             let read = FsDir::new(path).map_err(|e| e.to_string()).and_then(|dir| {
                 skyzfs_local::volume::Volume::read(&dir).map_err(|e| e.to_string())
             });
@@ -773,6 +793,16 @@ fn left_here(path: &Path, record: &Record, size: u64) -> Result<Option<Here>, Ou
                      Remove {shown} and clone it again. Nothing was done"
                 ))
             })?;
+            if volume.id != there.local {
+                return Err(Output::error(format_args!(
+                    "{shown} holds this clone's record, but the volume beside it is {}, not \
+                     {}, the one the record names: another clone was made into {shown} at the \
+                     same time, and its volume is not this clone's. Remove {shown} and clone it \
+                     again. Nothing was done",
+                    hex(&volume.id),
+                    hex(&there.local)
+                )));
+            }
             if volume.size != size || volume.policy != skyzfs_local::volume::Policy::Cache {
                 return Err(Output::error(format_args!(
                     "{shown} holds this clone's record beside a {:?} volume of {} bytes, not \
@@ -787,6 +817,42 @@ fn left_here(path: &Path, record: &Record, size: u64) -> Result<Option<Here>, Ou
                 write_unit: volume.write_unit,
             }))
         }
+    }
+}
+
+/// Refuse a directory `path` that holds no volume, where a clone's
+/// creation would be refused by the store: a file that neither a clone
+/// ([`BESIDE`]) nor an interrupted creation leaves, or a volume of the
+/// log store. A directory that does not exist is no refusal.
+fn not_for_a_volume(path: &Path) -> Result<(), Output> {
+    let shown = path.display();
+    let failed = |e: io::Error| Output::error(format_args!("{shown}: {e}. Nothing was done"));
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(failed(e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(failed)?.file_name();
+        names.push(name.to_string_lossy().into_owned());
+    }
+    if names
+        .iter()
+        .any(|name| name == skyzfs_local::volume::LEGACY_NAME)
+    {
+        return Err(Output::error(format_args!(
+            "{shown}: {}. Nothing was done",
+            skyzfs_local::volume::VolumeError::Legacy
+        )));
+    }
+    names.retain(|name| !BESIDE.contains(&name.as_str()));
+    match skyzfs_local::store::stranger(&names) {
+        None => Ok(()),
+        Some(name) => Err(Output::error(format_args!(
+            "{shown} holds {name}, which neither a clone nor a create leaves there. Clone into \
+             an empty directory. Nothing was done"
+        ))),
     }
 }
 
@@ -828,6 +894,10 @@ fn finish_found(
         }
     }
     let dir = FsDir::new(path).map_err(|e| Output::error(format_args!("{shown}: {e}")))?;
+    // Under the volume's lock, as a create writes it: a serve of DIR
+    // started meanwhile holds the lock, and is refused here rather than
+    // finding `remote` written under it. No test here holds the lock
+    // across this step (S13 of #210's review).
     let _lock = inplace::lock(&dir).map_err(|e| refusal(e, path, &[]))?;
     write(path, remote).map_err(|e| {
         Output::error(format_args!(

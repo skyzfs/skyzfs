@@ -1316,6 +1316,14 @@ fn a_round_line_says_what_the_round_did() {
         text.starts_with("marks full, 64 held by pins: ") && text.contains("1128 names"),
         "{text}"
     );
+    // None known to be held: nothing of clones (N7 of #210's review).
+    let text = marks_full(0);
+    assert!(
+        text.starts_with("marks full, none known to be held by pins: ")
+            && text.contains("1128 names")
+            && !text.contains("clone"),
+        "{text}"
+    );
 }
 
 /// A round at each tick, each begins a publish that is published within

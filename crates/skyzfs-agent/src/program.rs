@@ -453,9 +453,7 @@ use crate::engine::{
     Stuck, Verdict, QUICK_RETRIES, QUICK_RETRY, REOPEN_CAP,
 };
 use crate::plan::Report;
-use crate::record::{
-    Keep, Left, Loaded, OpenError, Person, Phase, Retire, SaveError, Store, Why, PUBLISHED_MAX,
-};
+use crate::record::{Keep, Left, Loaded, OpenError, Person, Phase, Retire, SaveError, Store, Why};
 use crate::zfs::Zfs;
 
 /// How long `publish`, `settle` and `recover` settle where `--limit-s`
@@ -1593,13 +1591,10 @@ pub fn round_line(round: &Round) -> String {
 
 /// What `run` says on its errors at each round whose places for names
 /// being retired are all taken (L1 of #210's review, the lead's ruling:
-/// loud, at each round): `marks full, N held by pins: ...`.
+/// loud, at each round): `marks full, N held by pins: ...`, and with
+/// none known to be held, nothing of clones (N7 of #210's review).
 pub fn marks_full(held: usize) -> String {
-    format!(
-        "marks full, {held} held by pins: no further name past --keep is marked to be retired, \
-         and publishes stop once the record holds {PUBLISHED_MAX} names, until a clone's delete \
-         lets its pin go"
-    )
+    crate::engine::marks_full(held)
 }
 
 /// `skyzfs-agent run`: a round at each tick, `every` apart on the clock

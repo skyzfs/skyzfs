@@ -105,7 +105,10 @@
 //! `forgotten` line, as past their keep.
 //!
 //! A round does at most [`STEPS_MAX`] steps (an ask of the daemon, or
-//! the destroys of one name), so that a backlog after a long stop is
+//! the destroys of one name), and besides them at most [`PINNED_STEPS`]
+//! asks of names held by clones' pins with the destroys of those let go
+//! (so up to `STEPS_MAX + PINNED_STEPS` retires asked in a round: the
+//! paragraphs on pins below; S11 of #210's review), so that a backlog after a long stop is
 //! worked off over rounds and does not hold one round up. A `retire`
 //! or a `look` that the daemon does not answer (`no-answer`, or no
 //! answer at all) ends the round's asks of the daemon: the next round
@@ -180,7 +183,33 @@ use skyzfs_control::{Code, Reply, Request, Retire as RetireRequest};
 
 use super::{Agent, Clock, Daemon, Effect, Error, Keep, Outcome};
 use crate::plan::Report;
-use crate::record::{Left, Member, Record, Retire, Stuck, Why, KEEP_MAX, RETIRING_MAX, STUCK_MAX};
+use crate::record::{
+    Left, Member, Record, Retire, Stuck, Why, KEEP_MAX, PUBLISHED_MAX, RETIRING_MAX, STUCK_MAX,
+};
+
+/// What is said where every place for names being retired is taken
+/// (`run`'s line on its errors at each round, and a begin refused at
+/// the bound of names published): `held` of them by clones' pins (L1 of
+/// #210's review). Where none is known to be held, nothing is said of
+/// clones (N7 of #210's review): the marks are names refused otherwise
+/// (`other`, or a retire that keeps failing), or a new process has not
+/// yet asked the names held, and a clone's delete is not what lets them
+/// go.
+pub fn marks_full(held: usize) -> String {
+    if held == 0 {
+        format!(
+            "marks full, none known to be held by pins: no further name past --keep is marked \
+             to be retired, and publishes stop once the record holds {PUBLISHED_MAX} names, \
+             until one of the {RETIRING_MAX} names marked is retired or let go"
+        )
+    } else {
+        format!(
+            "marks full, {held} held by pins: no further name past --keep is marked to be \
+             retired, and publishes stop once the record holds {PUBLISHED_MAX} names, until a \
+             clone's delete lets its pin go"
+        )
+    }
+}
 #[cfg(doc)]
 use crate::zfs::cli::Limits;
 use crate::zfs::{Zfs, ZfsError};

@@ -678,10 +678,8 @@ pub fn place_within(
     source: &Source,
     kill_at: Option<Step>,
 ) -> Result<(Cloned, Labels), NotCloned> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let reached = Reached::default();
-    let done = crate::upload::within(crate::upload::PLACE_LIMIT, async {
-        reached.begun.store(true, Relaxed);
+    let holder = pin_holder(&remote.name);
+    within_placing(crate::upload::PLACE_LIMIT, &holder, |placed| async move {
         let (objects, refs) = crate::upload::connect(remote).await;
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         let done = match kill_at {
@@ -700,19 +698,41 @@ pub fn place_within(
                     step,
                     die,
                 ));
-                place_and_label(objects, refs, remote, source, &reached.placed).await
+                place_and_label(objects, refs, remote, source, &placed).await
             }
-            None => place_and_label(objects, refs, remote, source, &reached.placed).await,
+            None => place_and_label(objects, refs, remote, source, &placed).await,
         };
         #[cfg(not(all(target_os = "linux", feature = "test-hooks")))]
         let done = {
             let _ = kill_at;
-            place_and_label(objects, refs, remote, source, &reached.placed).await
+            place_and_label(objects, refs, remote, source, &placed).await
         };
+        done
+    })
+}
+
+/// `work` within `limit`, told where to mark that the place is done, and
+/// its failure in words for the pin `holder` ([`not_cloned`]): how far
+/// [`place_within`]'s work went is kept here, apart from the work, so
+/// that its tests can give the work (S13 of #210's review).
+fn within_placing<T, F, Fut>(
+    limit: std::time::Duration,
+    holder: &str,
+    work: F,
+) -> Result<T, NotCloned>
+where
+    F: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    use std::sync::atomic::Ordering::Relaxed;
+    let reached = Reached::default();
+    let done = crate::upload::within(limit, async {
+        reached.begun.store(true, Relaxed);
+        let done = work(std::sync::Arc::clone(&reached.placed)).await;
         reached.ended.store(true, Relaxed);
         done
     });
-    done.map_err(|why| not_cloned(why, &reached, &pin_holder(&remote.name)))
+    done.map_err(|why| not_cloned(why, &reached, holder))
 }
 
 /// How far [`place_within`]'s work went: begun, the place done
@@ -721,7 +741,7 @@ pub fn place_within(
 #[derive(Debug, Default)]
 struct Reached {
     begun: std::sync::atomic::AtomicBool,
-    placed: std::sync::atomic::AtomicBool,
+    placed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ended: std::sync::atomic::AtomicBool,
 }
 
