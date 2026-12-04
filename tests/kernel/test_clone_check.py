@@ -1038,6 +1038,46 @@ class Refuse(unittest.TestCase):
             self.assertEqual(v, {'here_dremote': 'ERROR'}, how)
             self.assertIn('not judged', line, how)
 
+    def test_each_fact_read_is_judged_where_another_is_not(self):
+        # Codex on 8e5ddf7: a file the rig cannot read leaves out only what
+        # rests on it; a fault the others show is FAILED, with it named.
+        def got(change):
+            d = refuse()
+            try:
+                change(d)
+                return d.judge().get('here_dremote'), d.why.get('here_dremote', '')
+            finally:
+                d.close()
+        lost = {'clone:clr-a-clrefuse'}
+        other = REMOTE.replace('bucket B\n', 'bucket B2\n')
+        for how, change, says in (
+                ('a pin lost, the log after cut short',
+                 lambda d: (remote_refused(d, pins=lost), d.put('log-dremote.txt', 'commit\tshort\n')),
+                 "pins ['clone:clr-a-clrefuse'] after"),
+                ('a pin lost, the read after missing',
+                 lambda d: (remote_refused(d, pins=lost), os.unlink(os.path.join(d.k, 'of-dremote.txt'))),
+                 "pins ['clone:clr-a-clrefuse'] after"),
+                ('the read of the clone changed, the pins before missing',
+                 lambda d: (remote_refused(d, of=of_text('clr-mb-clrefuse', size=SIZE * 2)),
+                            os.unlink(os.path.join(d.k, 'pins-dremote-0.txt'))),
+                 'what the bucket holds of clr-mb-clrefuse changed: '),
+                ('stderr names another place than the copy before, the copy after missing',
+                 lambda d: (remote_refused(d, before=other), os.unlink(os.path.join(d.k, 'remote-dremote.after'))),
+                 'says its file remote names volume clr-mb-clrefuse (ID) in bucket B at E, but it names '
+                 'volume clr-mb-clrefuse (ID) in bucket B2 at E')):
+            v, line = got(change)
+            self.assertEqual(v, 'FAILED', how)
+            self.assertIn(says, line, how)
+            self.assertIn('and not read: ', line, how)
+        # With nothing wrong in what was read, each is still the rig's error.
+        for how, change in (
+                ('the log after cut short', lambda d: (remote_refused(d), d.put('log-dremote.txt', 'commit\tshort\n'))),
+                ('the copy after missing',
+                 lambda d: (remote_refused(d), os.unlink(os.path.join(d.k, 'remote-dremote.after'))))):
+            v, line = got(change)
+            self.assertEqual(v, 'ERROR', how)
+            self.assertIn('not judged', line, how)
+
     def test_a_verdict_stands_where_the_other_name_is_not_shown_to_reach(self):
         # #225's third look, D1: a refusal that wrote --manifest-out, a
         # kept clone's words, or a failing control is FAILED, not ERROR.

@@ -458,19 +458,27 @@ def remote_place(data):
     return f'volume {kv["volume"]} ({kv["id"]}) in bucket {kv["bucket"]} at {kv["endpoint"]}'
 
 
+# A copy the rig could not read, where None means a file that is gone.
+NOT_READ = object()
+
+
 def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, unread=()):
     """here_dremote: manback's finished clone asked of the same store under another endpoint name (the file `remote`
     names the course's). run: its run; before: the directory's listing before it; remote: `remote`'s bytes before and
-    after (after: None where it is gone); g0, g: node B's facts of the clone in the course's bucket before and after
-    (clone_of); record: the directory's file clone before and after; man_out: its --manifest-out (None: not
-    written). UNREAD: what of the rig's evidence could not be read; REMOTE, RECORD, G0 or G is then None and what
-    rests on it is not judged. A fault that the rest shows is still FAILED, with UNREAD added, and otherwise the line
-    is the rig's error: a --manifest-out written does not hide behind a baseline missing (Astra on 44aae9a)."""
+    after (before: None where its copy was not read; after: None where it is gone, NOT_READ where its copy was not
+    read); g0, g: node B's facts of the clone in the course's bucket before and after (bucket_facts: of, log and
+    pins, each left out where it was not read); record: the directory's file clone before and after; man_out: its
+    --manifest-out (None: not written). UNREAD: what of the rig's evidence could not be read; REMOTE, RECORD, G0 or
+    G is then None, or lacks that part, and only what rests on it is not judged: each fact whose inputs were read
+    is compared (Codex on 8e5ddf7). A fault that the rest shows is still FAILED, with UNREAD added, and otherwise
+    the line is the rig's error: a --manifest-out written does not hide behind a baseline missing (Astra on
+    44aae9a)."""
     key = 'here_dremote'
     if run is None:
         return key, 'FAILED', 'the course did not run this clone'
     unread = list(unread)
-    if g0 is not None and (not g0['log'] or f'clone:{g0["vol"]}' not in g0['pins']):
+    if g0 is not None and (('log' in g0 and not g0['log'])
+                           or ('pins' in g0 and f'clone:{g0["vol"]}' not in g0['pins'])):
         return key, 'FAILED', f'{g0["vol"]} had no head or no pin in the bucket before: the case shows nothing'
     wrong = []
     err = cc.flat(run['err'])
@@ -482,7 +490,7 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
             wrong.append('refused, but not for the place its file remote names')
         elif m.group(2) == m.group(3):
             wrong.append(f'refused for a place {m.group(2)} that is the one asked')
-        elif remote is not None:
+        elif remote is not None and remote[0] is not None:
             try:
                 place = remote_place(remote[0])
             except RigError as e:
@@ -500,16 +508,17 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
                      f'{"nothing" if after is None else after} after')
     if record is not None:
         wrong += record_wrong(record)
-    if remote is not None and remote[1] != remote[0]:
+    if remote is not None and remote[0] is not None and remote[1] is not NOT_READ and remote[1] != remote[0]:
         wrong.append('its file remote ' + ('is gone' if remote[1] is None else 'changed'))
     if man_out is not None:
         wrong.append(f'wrote --manifest-out ({len(man_out)} bytes)')
-    if g0 is None or g is None:
-        pass
-    elif g['of'] != g0['of'] or g['log'] != g0['log'] or g['pins'] != g0['pins']:
-        wrong.append(f'what the bucket holds of {g["vol"]} changed: {g0["of"]}, {len(g0["log"] or [])} commits, '
-                     f'pins {sorted(g0["pins"])} before; {g["of"]}, {len(g["log"] or [])} commits, '
-                     f'pins {sorted(g["pins"])} after')
+    said = {'of': lambda x: str(x), 'log': lambda x: f'{len(x or [])} commits', 'pins': lambda x: f'pins {sorted(x)}'}
+    changed = [k for k in ('of', 'log', 'pins')
+               if g0 is not None and g is not None and k in g0 and k in g and g0[k] != g[k]]
+    if changed:
+        wrong.append(f'what the bucket holds of {g["vol"]} changed: '
+                     + ', '.join(said[k](g0[k]) for k in changed) + ' before; '
+                     + ', '.join(said[k](g[k]) for k in changed) + ' after')
     if wrong:
         return key, 'FAILED', '; '.join(wrong) + ('; and not read: ' + '; '.join(unread) if unread else '') + \
             f': {err[:300]}'
@@ -592,7 +601,7 @@ def judge_dremote(cdir, name):
     unread = []
     remote = [read_bytes(cdir, f'remote-dremote.{w}') for w in ('before', 'after')]
     unread += [f'remote-dremote.{w} is missing' for w, data in zip(('before', 'after'), remote) if data is None]
-    remote = None if None in remote else (remote[0], None if remote[1] == b'absent\n' else remote[1])
+    remote = (remote[0], NOT_READ if remote[1] is None else None if remote[1] == b'absent\n' else remote[1])
     # A clone the course did not run is judge_remote's FAILED.
     recs = (None, None)
     if run is not None:
@@ -601,15 +610,21 @@ def judge_dremote(cdir, name):
         except RigError as e:
             unread.append(str(e))
             recs = None
-    bucket = []
-    for facts in ('dremote-0', 'dremote'):
-        try:
-            bucket.append(clone_of(cdir, facts, 'dremote', f'clr-mb-{name}'))
-        except RigError as e:
-            unread.append(f'node B\'s read of the bucket ({facts}): {e}')
-            bucket.append(None)
+    bucket = [bucket_facts(cdir, facts, f'clr-mb-{name}', unread) for facts in ('dremote-0', 'dremote')]
     return judge_remote(run, before, remote, bucket[0], bucket[1], recs,
                         cc.text(cdir, 'man-dremote.out', must=False), unread)
+
+
+def bucket_facts(cdir, facts, vol, unread):
+    """Node B's reads of VOL's of, log and pins (of-, log-, pins-FACTS.txt), each alone: a fact whose file is missing
+    or cannot be read is left out and named in UNREAD, and the others stand (Codex on 8e5ddf7)."""
+    g = {'vol': vol}
+    for k, parse in (('of', read_of), ('log', cc.read_log), ('pins', read_pins)):
+        try:
+            g[k] = parse(cc.text(cdir, f'{k}-{facts}.txt'))
+        except RigError as e:
+            unread.append(f'node B\'s read of the bucket ({k}-{facts}.txt): {e}')
+    return g
 
 
 def read_bytes(cdir, fn):
