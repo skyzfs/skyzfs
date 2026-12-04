@@ -65,12 +65,12 @@ Every row at 218572b reads as the fifth look's column "with the line".
 
 **Scenarios.** The 29 window scenarios of the earlier looks give the same lines at eb8da86 and 218572b, word for word.
 
-**The real artifacts.** ARTIFACTS_LINE The artifacts are:
+**The real artifacts.** All 15 give exit 0 with this head's judge, and the output is byte for byte the same as with eb8da86's. They are:
 - #224's four images;
 - the 6bf500c push;
 - bd8ae2c's four images;
 - the 6539825, be20df6, 4bdcf24, 62bd16b and eb8da86 pushes;
-PUSH_LINE
+- this head's push, [run 47340172490](https://github.com/skyzfs/skyzfs/actions/runs/47340172490).
 
 In each:
 - the tool line is "none", 0 new;
