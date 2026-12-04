@@ -287,7 +287,18 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       object storage is made by the same command again. So is one cut
       off in DIR: DIR must be missing or empty, or hold only what this
       command left there; another clone's record, a volume with no
-      record, or anything else is refused. NAME and SOURCE
+      record, a file remote that names another place, or anything else
+      is refused before T is pinned. Where DIR holds the record of this
+      clone, clone only finds NAME and its pin on T, which the run that
+      wrote the record placed, and where they are not there it refuses
+      and pins and makes nothing. Two refusals come after the place:
+      another clone's record that lands in DIR after clone looked (two
+      clones made into one DIR at once), which keeps the pin and the
+      NAME this run placed; and a record of NAME whose commit, first
+      commit or manifest is not of the clone object storage holds,
+      which adds neither. No command of this version removes a pin and
+      NAME so kept (the clone's delete, M3.7, is to); the same clone
+      into another DIR takes them. NAME and SOURCE
       follow create's rule for a name, and T is 1 to 128 of A-Z, a-z,
       0-9, '.', '-' and '_'. --manifest-out PATH writes the checked
       manifest to PATH (replacing a file there, synced), before DIR is

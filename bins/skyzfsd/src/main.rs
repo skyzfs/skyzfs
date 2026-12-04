@@ -56,8 +56,8 @@ fn run(command: &Command) -> Output {
             };
             // A clone is made in object storage first, then here (M3.2).
             let boot = Now::read().ok().map(|now| now.boot);
-            commands::clone_placed(cloning, id, boot, |remote, source| {
-                skyzfsd::clone::place_within(remote, source, cloning.kill_at)
+            commands::clone_placed(cloning, id, boot, |remote, source, placing| {
+                skyzfsd::clone::place_within(remote, source, placing, cloning.kill_at)
             })
         }
         Command::Create(create) => {

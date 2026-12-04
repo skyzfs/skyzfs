@@ -577,6 +577,55 @@ async fn another_instances_swap_of_the_pending_cut_is_not_taken_after_a_death() 
     assert_eq!(fx.uploaded().await.head, theirs, "nothing committed");
 }
 
+/// S15 of #210's review: head's row names the pending cut, but under a
+/// commit that is no longer head (another instance's swap of the cut,
+/// and then another writer's commit onto it, which leaves the row). The
+/// row is not head's: the step carries no `on_head`, and the reason
+/// names the pending cut, not another instance's swap of it, which head
+/// is not.
+///
+/// Plant: no compare of the row's commit with head at the step
+/// (`driver.rs`, `on_head`).
+#[tokio::test]
+async fn a_row_that_names_the_pending_cut_under_an_older_head_is_not_heads() {
+    let mut fx = Fixture::cache(70).await;
+    let base = fx.base.expect("a base");
+    let mut store = fx.start();
+    fx.write(&mut store, 20, 0x20);
+    fx.group(&mut store, 7);
+    let mut up = fx.driver(store, 8);
+    step_until(&mut up, Doing::Committing).await;
+    fx.store.arm(FaultOp::Put, "refs", 0).await;
+    assert!(up.step().await.is_err(), "the swap fails");
+    fx.store.disarm().await;
+    let pending = up.local().cache_pending().expect("the cut is pending");
+    fx.died(up);
+    another_instance_swaps(&fx, pending.cut).await;
+    let theirs = fx.uploaded().await.head;
+    fx.move_head().await;
+    let moved = fx.uploaded().await.head;
+    assert_ne!(moved, theirs);
+
+    let store = fx.start();
+    let mut up = fx.driver(store, 8);
+    let steps = up.run().await.expect("the check");
+    assert!(
+        matches!(
+            told(&steps)[..],
+            [Step::NoDescent { head, base: b, pending: Some(p), on_head: None, .. }]
+                if head == moved && b == base && p == pending
+        ),
+        "{steps:?}"
+    );
+    assert!(
+        why_waits(&steps).ends_with(", pending cut 1 group 7"),
+        "{}",
+        why_waits(&steps)
+    );
+    assert_eq!(up.local().cache_base(), Some(base));
+    assert_eq!(up.doing(), Doing::NoDescent);
+}
+
 /// S1 of #207's review, on the retry: this instance's swap failed with
 /// no word on whether it landed, and another instance's swap of the same
 /// cut landed onto the base. The retry reads a row that names this cut
