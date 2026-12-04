@@ -295,6 +295,20 @@ pub fn is_staging(name: &str) -> bool {
     })
 }
 
+/// The one name a clone's command before #221 wrote its record under
+/// before it put it at [`CLONE`]. A run of that version killed as it
+/// wrote leaves it, so a directory that holds it is still taken as one
+/// a clone left (#221's review at 48d06c9), and the file is left as it
+/// is, like a [`staging`] name. This version never writes it.
+pub const LEGACY_STAGING: &str = "clone.new";
+
+/// Whether `name` is one that a clone's command killed as it wrote its
+/// record leaves beside it: a [`staging`] name of this version, or
+/// [`LEGACY_STAGING`] of the version before.
+pub fn is_left_staging(name: &str) -> bool {
+    name == LEGACY_STAGING || is_staging(name)
+}
+
 /// `renameat2(from, to, RENAME_NOREPLACE)`.
 #[cfg(target_os = "linux")]
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
@@ -455,8 +469,9 @@ mod tests {
         let name = staging(b"0123456789abcdef");
         assert_eq!(name, "clone.new.30313233343536373839616263646566");
         assert!(is_staging(&name));
+        assert!(is_left_staging(&name));
+        assert!(is_left_staging(LEGACY_STAGING));
         for other in [
-            "clone.new",
             "clone.new.",
             "clone",
             "clone.new.3031323334353637383961626364656",
@@ -467,7 +482,10 @@ mod tests {
             "x.clone.new.30313233343536373839616263646566",
         ] {
             assert!(!is_staging(other), "{other}");
+            assert!(!is_left_staging(other), "{other}");
         }
+        // The name of the version before is left as found, never written.
+        assert!(!is_staging(LEGACY_STAGING));
     }
 
     fn sample() -> Record {

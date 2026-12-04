@@ -88,7 +88,7 @@ use skynbd_store::ObjectStore;
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_upload::look::{look, Seen};
 use skyzfs_upload::publish::{
-    encode_pin_row, manifest_key, pin_row_key, snap_ref, snap_row_key, SnapRow,
+    decode_pin_row, encode_pin_row, manifest_key, pin_row_key, snap_ref, snap_row_key, SnapRow,
 };
 
 use crate::remote::Remote;
@@ -218,9 +218,10 @@ pub enum Placing {
     /// record, which a run writes only once the clone is in object
     /// storage, pinned (#221's review, F2, and the lead's ruling). With
     /// no volume under the name, or no pin of the clone's on the
-    /// snapshot, it is refused with nothing pinned or made, so that a
-    /// run whose record names a clone that is not where it is asked
-    /// (another endpoint or bucket, or a clone removed) adds neither.
+    /// snapshot that holds the commit it is published at (`pinned`), it
+    /// is refused with nothing pinned or made, so that a run whose
+    /// record names a clone that is not where it is asked (another
+    /// endpoint or bucket, or a clone removed) adds neither.
     FindOnly,
 }
 
@@ -312,7 +313,7 @@ where
             .map_err(NotFound::said)?;
         match placing {
             Placing::MakeOrFind => pin(&refs, source, &row, (&remote.name, false), &of).await?,
-            Placing::FindOnly => pinned(&refs, source, &remote.name, &of).await?,
+            Placing::FindOnly => pinned(&refs, source, &remote.name, commit, &of).await?,
         }
         return Ok(cloned(Placed::Found, head.commit));
     }
@@ -320,7 +321,8 @@ where
         return Err(format!(
             "{named} is not there, where the record of this clone in the directory says it \
              was placed: it is in another endpoint or bucket, or was removed. Nothing was \
-             pinned or made"
+             pinned or made. Run the command with the endpoint and bucket of the run that wrote \
+             the record, or clone into another directory"
         ));
     }
     // With no head, what a clone cut off before its head leaves under the
@@ -560,12 +562,20 @@ async fn pin<R: RefStore>(
 }
 
 /// Refused unless the snapshot `of` (`source`'s) holds the pin of the
-/// clone `name`: what [`Placing::FindOnly`] asks of a clone found, in
-/// place of taking the pin.
+/// clone `name` for `commit`, the commit it is published at: what
+/// [`Placing::FindOnly`] asks of a clone found, in place of taking the
+/// pin. The pin holds `commit` by the retire's own rule
+/// (`skyzfs_upload::Remote::retire`): unless its row records another
+/// commit, a row that cannot be decoded included. A pin whose row
+/// records another commit was taken on the name as published before,
+/// and a retire of `commit` does not count it, so the clone is refused
+/// and the pin left as it is (#221's review at 48d06c9). Nothing here
+/// changes a pin.
 async fn pinned<R: RefStore>(
     refs: &R,
     source: &Source,
     name: &str,
+    commit: CommitHash,
     of: &str,
 ) -> Result<(), String> {
     let holder = pin_holder(name);
@@ -573,14 +583,39 @@ async fn pinned<R: RefStore>(
         .pins(source.id, &snap_ref(&source.snapshot))
         .await
         .map_err(|e| format!("reading the pins of {of}: {e}"))?;
-    if pins.contains(&holder) {
-        Ok(())
-    } else {
-        Err(format!(
+    if !pins.contains(&holder) {
+        return Err(format!(
             "{of} holds no pin {holder}, which the run that wrote the record of this clone in \
-             the directory took, and this run takes none. Nothing was pinned or made"
-        ))
+             the directory took, and this run takes none. Nothing was pinned or made. {AGAIN}"
+        ));
     }
+    let row = refs
+        .meta_get(source.id, &pin_row_key(&source.snapshot, &holder))
+        .await
+        .map_err(|e| format!("reading the row of the pin {holder} of {of}: {e}"))?;
+    match row.as_deref().and_then(decode_pin_row) {
+        Some(pinned) if pinned != commit => Err(format!(
+            "the pin {holder} of {of} was taken on the commit {}, and {of} is published at \
+             {} now: the pin does not hold it, and this run takes none. Nothing was pinned or \
+             made; the pin is kept. {AGAIN}",
+            hex(&pinned),
+            hex(&commit)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What a [`Placing::FindOnly`] refused for its pin says to do (#221's
+/// review at 48d06c9, S3): the same clone into another directory finds
+/// the clone and pins the snapshot for it again ([`Placing::MakeOrFind`])
+/// and takes it there. It does not say to come back to this directory
+/// after that, which would leave two volumes on this node of one clone
+/// in object storage.
+const AGAIN: &str = "The same clone into another directory pins it again and takes it there";
+
+/// `bytes` in lowercase hex digits.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Why [`found`] does not take a volume, in words.

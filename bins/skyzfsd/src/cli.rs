@@ -291,7 +291,11 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       is refused before T is pinned. Where DIR holds the record of this
       clone, clone only finds NAME and its pin on T, which the run that
       wrote the record placed, and where they are not there it refuses
-      and pins and makes nothing. Two refusals come after the place:
+      and pins and makes nothing. A clone killed as it wrote its record
+      can leave a file clone.new.HEX (clone.new from the version
+      before): DIR may hold it, nothing reads or removes it, and the
+      clone names it when it is done; remove it once no clone runs into
+      DIR. Two refusals come after the place:
       another clone's record that lands in DIR after clone looked (two
       clones made into one DIR at once), which keeps the pin and the
       NAME this run placed; and a record of NAME whose commit, first

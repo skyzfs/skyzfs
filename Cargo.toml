@@ -17,6 +17,7 @@ members = [
     "crates/skyzfs-fetch",
     "crates/skyzfs-local",
     "crates/skyzfs-mapped",
+    "crates/skyzfs-nvlist",
     "crates/skyzfs-uberblock",
     "crates/skyzfs-ublk",
     "crates/skyzfs-ublk-sys",

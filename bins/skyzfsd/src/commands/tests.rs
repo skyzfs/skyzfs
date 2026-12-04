@@ -914,7 +914,8 @@ fn create_warns_of_a_failure_note_of_this_boot_and_leaves_it() {
 
 /// A create that fails after it made the directory removes it again if
 /// it is empty, and leaves one it did not make, or one that is not
-/// empty.
+/// empty: one that holds a file a create does not leave is left whole,
+/// a create's own leftovers included (#221's review at 48d06c9, D1).
 #[test]
 fn a_failed_create_leaves_no_directory_it_made() {
     let keep = tempfile::tempdir().expect("a directory");
@@ -930,14 +931,16 @@ fn a_failed_create_leaves_no_directory_it_made() {
     assert!(there.is_dir(), "a directory it did not make stays");
 
     let left = keep.path().join("left");
+    let leftover = skyzfs_local::store::CREATE_LEFTOVERS[1];
     let put = |dir: FsDir| -> Result<(), Output> {
         std::fs::write(dir.path().join("x"), b"x").expect("write");
+        std::fs::write(dir.path().join(leftover), b"").expect("write");
         Err(Output::error("no"))
     };
     assert!(in_directory(&left, put).is_err());
     assert!(
-        left.join("x").exists(),
-        "a directory with something in it stays"
+        left.join("x").exists() && left.join(leftover).exists(),
+        "a directory with something in it stays, whole"
     );
 
     let fine = keep.path().join("fine");
@@ -2398,13 +2401,17 @@ fn the_same_clone_twice_into_one_directory_is_told_to_run_again() {
 /// Two different clones into one directory whose runs overlap from their
 /// looks on (#221's review, F6), many times over: each writes its record
 /// under a name of its own, so the directory never ends holding a volume
-/// its record does not name. At most one is done, and what is in the
-/// directory is that one's: its record, the volume the record names and
-/// its place; no staging file is left. Plant: one staging name shared by
-/// both runs.
+/// its record does not name. Exactly one is done, the one whose record
+/// was put (the other's staging file, there while the store lists the
+/// directory, does not make it refuse the winner; #221's review at
+/// 48d06c9, D1), and what is in the directory is that one's: its record,
+/// the volume the record names and its place; no staging file is left.
+/// The second run starts up to about 3 ms after the first, as in the
+/// review's probe. Plants: one staging name shared by both runs; the
+/// caller's names listed once, before the store lists the directory.
 #[test]
 fn two_clones_into_one_directory_at_once_leave_a_record_and_its_volume() {
-    for round in 0..24u8 {
+    for round in 0..64u8 {
         let keep = tempfile::tempdir().expect("a directory");
         let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
         let ours = cloning(&dir, &run_dir, None);
@@ -2413,16 +2420,18 @@ fn two_clones_into_one_directory_at_once_leave_a_record_and_its_volume() {
             ..cloning(&dir, &run_dir, None)
         };
         let looked = std::sync::Barrier::new(2);
-        let run = |asked: &Cloning, id: [u8; 16]| {
+        let run = |asked: &Cloning, id: [u8; 16], after: std::time::Duration| {
             clone_placed(asked, id, Some(BOOT), |_, _, _| {
                 // Both have looked before either writes anything.
                 looked.wait();
+                std::thread::sleep(after);
                 Ok(cloned(Placed::Made, CLONE_SIZE))
             })
         };
+        let after = std::time::Duration::from_micros(u64::from(round % 16) * 200);
         let (a, b) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| run(&ours, [1; 16]));
-            let b = scope.spawn(|| run(&theirs, [2; 16]));
+            let a = scope.spawn(|| run(&ours, [1; 16], std::time::Duration::ZERO));
+            let b = scope.spawn(|| run(&theirs, [2; 16], after));
             (
                 a.join().expect("the first run"),
                 b.join().expect("the second run"),
@@ -2432,7 +2441,15 @@ fn two_clones_into_one_directory_at_once_leave_a_record_and_its_volume() {
             .into_iter()
             .filter(|(output, _, _)| output.exit == Exit::Done)
             .collect();
-        assert!(done.len() <= 1, "{round}: {a:?} {b:?}");
+        assert_eq!(done.len(), 1, "{round}: {a:?} {b:?}");
+        for output in [&a, &b] {
+            if output.exit != Exit::Done {
+                assert!(
+                    output.err.contains("another clone's record is now in"),
+                    "{round}: the loser is told of the race: {output:?}"
+                );
+            }
+        }
         assert_eq!(staged(&dir), Vec::<String>::new(), "{round}");
         let record = crate::clone::record::read(&dir).expect("read");
         let volume = FsDir::new(&dir)
@@ -2454,6 +2471,53 @@ fn two_clones_into_one_directory_at_once_leave_a_record_and_its_volume() {
             );
         }
     }
+}
+
+/// A file of somebody else's that appears in the directory after this
+/// clone's record was put there makes the store refuse the volume, and
+/// the refusal does not say that nothing was done: it says the record
+/// is there, names the file, and that once it is removed the same
+/// command takes the clone (#221's review at 48d06c9, D1). It does.
+#[test]
+fn a_stranger_after_the_record_is_told_and_the_same_command_takes_the_clone() {
+    let kept = "is in object storage, and the same command takes it again";
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let asked = cloning(&dir, &run_dir, None);
+    let output = clone_with(
+        &asked,
+        [1; 16],
+        Some(BOOT),
+        |_, _, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+        crate::remote::write,
+        |step| {
+            if step == Step::Record {
+                std::fs::write(dir.join("notes"), b"theirs").expect("written");
+            }
+        },
+    );
+    assert_eq!(output.exit, Exit::Error, "{}", output.out);
+    assert!(
+        output
+            .err
+            .contains("this clone's record is in it, and it now holds `notes` too")
+            && output
+                .err
+                .contains("Remove that, and the same command takes the clone")
+            && output.err.contains(kept)
+            && !output.err.contains("Nothing was done"),
+        "{}",
+        output.err
+    );
+    assert!(crate::clone::record::read(&dir).expect("read").is_some());
+    std::fs::remove_file(dir.join("notes")).expect("removed");
+    let again = clone_placed(&asked, [2; 16], Some(BOOT), |_, _, placing| {
+        assert_eq!(placing, Placing::FindOnly);
+        Ok(cloned(Placed::Found, CLONE_SIZE))
+    });
+    assert_eq!(again.exit, Exit::Done, "{}", again.err);
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("dir")).expect("read");
+    assert_eq!(volume.id, [1; 16], "the record's id, from the first run");
 }
 
 /// A directory whose file system no volume is made on (#210's review,
@@ -2576,8 +2640,8 @@ fn a_write_unit_refusal_leaves_no_record() {
 /// and the clone's record, and left exactly as it was (#210's review,
 /// N5): the refusal, one line, says nothing was done, and nothing was. A
 /// directory that holds only a record's staging file that a clone's
-/// command killed as it wrote left is not refused, and the file is left
-/// as it is.
+/// command killed as it wrote left, of this version or the one before
+/// (`clone.new`), is not refused, and the file is left as it is.
 #[test]
 fn a_directory_of_somebody_else_is_refused_before_the_record() {
     let listing = |dir: &Path| {
@@ -2627,20 +2691,47 @@ fn a_directory_of_somebody_else_is_refused_before_the_record() {
         assert!(!manifest.exists(), "{name}");
     }
 
-    let keep = tempfile::tempdir().expect("a directory");
-    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
-    std::fs::create_dir(&dir).expect("made");
-    let left = crate::clone::record::staging(&[7; 16]);
-    std::fs::write(dir.join(&left), b"cut").expect("written");
-    let output = clone_placed(
-        &cloning(&dir, &run_dir, None),
-        [1; 16],
-        Some(BOOT),
-        |_, _, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
-    );
-    assert_eq!(output.exit, Exit::Done, "{}", output.err);
-    // Left as it is: it may be another run's, being written.
-    assert_eq!(staged(&dir), [left]);
+    // This version's staging name, and the one name of the version
+    // before (#221's review at 48d06c9), which a run of it killed as it
+    // wrote leaves.
+    for left in [
+        crate::clone::record::staging(&[7; 16]),
+        crate::clone::record::LEGACY_STAGING.to_owned(),
+    ] {
+        let keep = tempfile::tempdir().expect("a directory");
+        let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+        std::fs::create_dir(&dir).expect("made");
+        std::fs::write(dir.join(&left), b"cut").expect("written");
+        let output = clone_placed(
+            &cloning(&dir, &run_dir, None),
+            [1; 16],
+            Some(BOOT),
+            |_, _, _| Ok(cloned(Placed::Made, CLONE_SIZE)),
+        );
+        assert_eq!(output.exit, Exit::Done, "{left}: {}", output.err);
+        // Advice, not a refusal (the lead's ruling on D2 of #221's review
+        // at 48d06c9): the file is named, and may be removed.
+        assert!(
+            output
+                .err
+                .contains(&format!("{left} was left by a clone's command cut off"))
+                && output
+                    .err
+                    .contains("may be removed once no clone's command runs"),
+            "{left}: {}",
+            output.err
+        );
+        // Left as it is: it may be another run's, being written.
+        assert_eq!(
+            std::fs::read(dir.join(&left)).expect("left"),
+            b"cut",
+            "{left}"
+        );
+        assert!(
+            crate::clone::record::read(&dir).expect("read").is_some(),
+            "{left}"
+        );
+    }
 }
 
 /// The staging names of clones' records in the directory `dir`
