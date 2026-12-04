@@ -1,6 +1,6 @@
 //! The codec against hand-made streams, against libnvpair's own output
-//! (the goldens under `golden/`, from `skyzfs-reguid golden` and
-//! `skyzfs-reguid config` of the pinned release) and against the labels
+//! (the goldens under `golden/`, from `skyzfs-reguid-trials golden` and
+//! `skyzfs-reguid-trials config` of the pinned release) and against the labels
 //! of the recorded pools (`tests/fixtures/pools`).
 
 use super::*;
@@ -474,7 +474,7 @@ fn encoding_refuses_what_libnvpair_would_not_read() {
 
 // --- libnvpair's own output -------------------------------------------------
 
-/// The list `skyzfs-reguid golden` packs with libnvpair: every type the
+/// The list `skyzfs-reguid-trials golden` packs with libnvpair: every type the
 /// codec takes, each edge of the padding and of the arrays.
 fn golden_list() -> NvList {
     let mut inner = NvList::new();
@@ -767,21 +767,10 @@ fn slog_config() -> Config {
 #[test]
 fn the_import_configuration_is_byte_for_byte_the_c_tools() {
     let config = slog_config();
-    let placeholders = import_config(&config, "/dev/clone", &[]).expect("builds");
+    let placeholders = import_config(&config, "/dev/clone").expect("builds");
     assert_eq!(
         encode(&placeholders).expect("encodes"),
         golden("config-slog-placeholders.nv")
-    );
-    let leaf = LogLeaf {
-        id: 1,
-        guid: 1234567890123,
-        kind: LeafKind::File,
-        path: "/nonexistent/skyzfs-log".into(),
-    };
-    let with_leaf = import_config(&config, "/dev/clone", &[leaf]).expect("builds");
-    assert_eq!(
-        encode(&with_leaf).expect("encodes"),
-        golden("config-slog-logleaf.nv")
     );
 }
 
@@ -791,7 +780,7 @@ fn the_import_configuration_sets_the_path_and_drops_the_hosts_names() {
     for name in ["phys_path", "devid", "vdev_enc_sysfs_path"] {
         config.vdev_tree.set(name, Value::Str("of the host".into()));
     }
-    let built = import_config(&config, "/dev/clone", &[]).expect("builds");
+    let built = import_config(&config, "/dev/clone").expect("builds");
     let root = built.list("vdev_tree").expect("a tree");
     assert_eq!(root.str("type"), Some("root"));
     assert_eq!(root.u64("guid"), Some(config.pool_guid));
@@ -805,6 +794,11 @@ fn the_import_configuration_sets_the_path_and_drops_the_hosts_names() {
     assert_eq!(children[1].str("type"), Some("missing"));
     assert_eq!(children[1].u64("id"), Some(1));
     assert_eq!(children[1].u64("guid"), Some(0));
+    // Empty lists of spare and cache devices, which spa_import installs
+    // in place of the pool's own, so that they are written empty.
+    for name in ["spares", "l2cache"] {
+        assert_eq!(root.lists(name), Some(&[][..]), "{name}");
+    }
     assert_eq!(built.u64("pool_guid"), Some(config.pool_guid));
     assert_eq!(built.u64("vdev_children"), Some(2));
 }
@@ -812,49 +806,26 @@ fn the_import_configuration_sets_the_path_and_drops_the_hosts_names() {
 #[test]
 fn the_import_configuration_refuses_what_it_cannot_say() {
     let config = slog_config();
-    let leaf = |id, kind| LogLeaf {
-        id,
-        guid: 5,
-        kind,
-        path: "/nonexistent/x".into(),
-    };
-    // The data leaf's own id, an id past the children, one id twice.
-    assert_eq!(
-        import_config(&config, "/dev/clone", &[leaf(0, LeafKind::Disk)]),
-        Err(ConfigError::LogId(0))
-    );
-    assert_eq!(
-        import_config(&config, "/dev/clone", &[leaf(2, LeafKind::Disk)]),
-        Err(ConfigError::LogId(2))
-    );
-    assert_eq!(
-        import_config(
-            &config,
-            "/dev/clone",
-            &[leaf(1, LeafKind::Disk), leaf(1, LeafKind::File)]
-        ),
-        Err(ConfigError::LogId(1))
-    );
     // A top-level vdev with children (a mirror), or of another type.
     let mut mirror = config.clone();
     mirror
         .vdev_tree
         .set("children", Value::Lists(vec![NvList::new()]));
     assert_eq!(
-        import_config(&mirror, "/dev/clone", &[]),
+        import_config(&mirror, "/dev/clone"),
         Err(ConfigError::NotALeaf)
     );
     let mut other = config.clone();
     other.vdev_tree.set("type", Value::Str("draid".into()));
     assert_eq!(
-        import_config(&other, "/dev/clone", &[]),
+        import_config(&other, "/dev/clone"),
         Err(ConfigError::NotALeaf)
     );
     // A tree that is not the label's own leaf.
     let mut moved = config.clone();
     moved.vdev_tree.set("guid", Value::U64(config.guid + 1));
     assert_eq!(
-        import_config(&moved, "/dev/clone", &[]),
+        import_config(&moved, "/dev/clone"),
         Err(ConfigError::Tree)
     );
     // The label of a device inside a top-level vdev (its guid not the
@@ -862,24 +833,24 @@ fn the_import_configuration_refuses_what_it_cannot_say() {
     let mut inside = config.clone();
     inside.top_guid = config.guid + 1;
     assert_eq!(
-        import_config(&inside, "/dev/clone", &[]),
+        import_config(&inside, "/dev/clone"),
         Err(ConfigError::Tree)
     );
     let mut far = config.clone();
     far.vdev_tree.set("id", Value::U64(2));
     assert_eq!(
-        import_config(&far, "/dev/clone", &[]),
+        import_config(&far, "/dev/clone"),
         Err(ConfigError::Tree)
     );
     let mut many = config.clone();
     many.vdev_children = MAX_CHILDREN + 1;
     assert_eq!(
-        import_config(&many, "/dev/clone", &[]),
+        import_config(&many, "/dev/clone"),
         Err(ConfigError::Children(MAX_CHILDREN + 1))
     );
     // A path that the C tool would not read back.
-    assert_eq!(import_config(&config, "", &[]), Err(ConfigError::Path));
-    assert_eq!(import_config(&config, "a\0b", &[]), Err(ConfigError::Path));
+    assert_eq!(import_config(&config, ""), Err(ConfigError::Path));
+    assert_eq!(import_config(&config, "a\0b"), Err(ConfigError::Path));
 }
 
 // --- libnvpair, run ----------------------------------------------------------
@@ -929,9 +900,9 @@ impl Rng {
 /// it: libnvpair reads each (the C tool's `repack` fails otherwise) and
 /// packs it to the same bytes. Needs the C tool of the pinned release
 /// (`contrib/skyzfs-reguid/build.sh`): run with
-/// `SKYZFS_REGUID=<workdir>/skyzfs-reguid cargo test -p skyzfs-nvlist -- --ignored`.
+/// `SKYZFS_REGUID=<workdir>/skyzfs-reguid-trials cargo test -p skyzfs-nvlist -- --ignored`.
 #[test]
-#[ignore = "needs skyzfs-reguid from contrib/skyzfs-reguid/build.sh (SKYZFS_REGUID)"]
+#[ignore = "needs skyzfs-reguid-trials from contrib/skyzfs-reguid/build.sh (SKYZFS_REGUID)"]
 fn libnvpair_reads_and_repacks_what_the_codec_writes() {
     let tool = std::env::var("SKYZFS_REGUID").expect("SKYZFS_REGUID: the C tool");
     let dir = std::env::temp_dir().join(format!("skyzfs-nvlist-repack-{}", std::process::id()));

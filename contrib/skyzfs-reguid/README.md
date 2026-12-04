@@ -2,18 +2,29 @@
 
 The offline session of a clone (design §5.4, M3 notes N4): a C program
 that imports a copy of a pool's data device from a configuration its
-caller wrote, removes the log, cache and spare devices, changes the
-pool's GUID and exports it, without opening any device of the pool it
-was copied from. It links `libzpool` from a pinned OpenZFS release
-statically and is CDDL (see `LICENSE`); it is not part of the cargo
-workspace.
+caller wrote, removes the log device, empties the pool's lists of cache
+and spare devices, changes the pool's GUID and exports it, without
+opening any device of the pool it was copied from. It links `libzpool`
+from a pinned OpenZFS release statically and is CDDL (see `LICENSE`);
+it is not part of the cargo workspace.
 
-This is the spike: the agent does not call it yet, and the subcommands
-`create` and `config` exist for the trials only (the agent writes the
-configuration with its own codec, `crates/skyzfs-nvlist`). `config`,
-`golden` and `repack` are also how that codec is held to libnvpair:
-its goldens come from `config` and `golden`, and an ignored test of it
-runs `repack` (`crates/skyzfs-nvlist/golden/README.md`).
+```
+skyzfs-reguid run CONFIG MAJOR:MINOR EXPECTED_POOL_GUID NEW_POOL_GUID NEW_NAME
+```
+
+`MAJOR:MINOR` is the clone's device number. The clone is identified by
+it and not by its path: until its GUID changes, ZFS cannot tell the
+clone from the original's data device.
+
+This is the spike: the agent does not call it yet. `skyzfs-reguid` has
+the subcommand `run` alone. The subcommands `create`, `create-mirror`
+and `config` that the trials make their pools and configurations with
+are only in a separate build, `skyzfs-reguid-trials`, which has no
+resolver (the agent writes the configuration with its own codec,
+`crates/skyzfs-nvlist`). That build's `config`, `golden` and `repack`
+are also how the codec is held to libnvpair: its goldens come from
+`config` and `golden`, and an ignored test of it runs `repack`
+(`crates/skyzfs-nvlist/golden/README.md`).
 
 ## Build
 
@@ -23,44 +34,58 @@ contrib/skyzfs-reguid/build.sh [WORKDIR]
 
 Fetches `zfs-2.4.1.tar.gz` from the OpenZFS release, checks its
 sha256, configures the tree for userland without udev (libudev has no
-static archive on Ubuntu), builds its libraries and links
-`WORKDIR/skyzfs-reguid` and `WORKDIR/skyzfs-reguid-unguarded` (the same
-program without its resolver, for the trials' negative controls only),
-both statically, and `WORKDIR/zdb` from the same release for the
-trials. About 45 s on four CPUs. Needs a C toolchain and the
-static archives of libblkid, libuuid, libtirpc, zlib and libcrypto
+static archive on Ubuntu), builds its libraries and links, statically,
+`WORKDIR/skyzfs-reguid` (`run` alone, with the resolver),
+`WORKDIR/skyzfs-reguid-unguarded` (the same without its resolver, for
+the trials' negative controls only) and `WORKDIR/skyzfs-reguid-trials`
+(the trials' subcommands, without the resolver), and `WORKDIR/zdb`
+from the same release for the trials. About 45 s on four CPUs. Needs a
+C toolchain and the static archives of libblkid, libuuid, libtirpc, zlib and libcrypto
 (Ubuntu: `libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev`).
 
 ## What keeps the original's devices closed
 
-Three things, found by the trials below:
+Two means, each sufficient alone (cases G and N below):
 
-1. **The configuration.** For each top-level vdev other than the clone
-   (log devices), a leaf with the vdev's GUID and the vdev type the
-   pool's own configuration gives it, and a path that cannot resolve.
-   With any other leaf, libzpool takes the path from the pool's own
-   configuration and opens the original's device (cases A, B).
-2. **The resolver.** libzpool opens files only through
-   `zfs_file_open`; the program wraps it at link time and refuses
-   every path that is not a leaf's path in the configuration, before
-   any stat or open. This is the only guard inside the process for the
-   cache and spare devices, which libzpool opens from the pool's own
-   lists during the load, before any configuration could name them
-   (case E). With it, the original's files are never even named (G).
-3. **The mount namespace.** Run alone in a fresh root whose only
-   device node is the clone's (plus `/dev/random` and `/dev/urandom`,
-   which libzpool opens at start), nothing of the original can be
-   reached (N without the resolver, R with it).
+1. **The resolver.** libzpool opens leaves only through
+   `zfs_file_open`; the program wraps it at link time and refuses every
+   path but the clone's, before it is opened. The clone's path is the
+   one leaf the configuration may have: a configuration with any other
+   leaf, or an interior vdev, is refused before the import (case L).
+   This is the only guard inside the process for the log, cache and
+   spare devices, which libzpool opens by the paths in the pool's own
+   configuration during the load, whatever the given configuration
+   says (cases A and E). With it, the original's devices are never
+   even named (G).
+2. **The mount namespace.** Run alone in a fresh root whose only
+   device node is the clone's, `/dev/clone` (plus `/dev/random` and
+   `/dev/urandom`, which libzpool opens at start), nothing of the
+   original can be reached (N without the resolver, R and P with it).
+   The namespace also covers libzpool's own reads, which do not go
+   through `zfs_file_open`: when the cache file it is given (the tool
+   gives it none, below) cannot be read, it reads
+   `/boot/zfs/zpool.cache` at start.
 
-And it leaves nothing behind that names them: the pool's own lists of
-cache and spare devices are written empty (otherwise a later import of
-the clone opens the original's cache and spare devices, which the
-trials' second import checks), and no cache file is written or
-removed (`spa_config_path` is empty, the import has an altroot and
-`cachefile=none`; without this the import truncated or unlinked
-`/etc/zfs/zpool.cache`). libzpool still looks for
-`/boot/zfs/zpool.cache` at start, a read that only the mount namespace
-keeps from the host's file.
+And the clone is checked to be the clone: `stat(2)` of the leaf's path
+must give a block device with the device number the tool was given,
+before `kernel_init`, so a wrong file is refused before `spa_import`
+and never opened (case I); the wrapper checks the file it opened with
+`fstat(2)` again. The tool does not set `zfeature_checks_disable`: a
+pool with an active feature the pinned release does not know is
+refused by the import.
+
+It leaves nothing behind that names the original's devices. The
+configuration gives the root vdev empty `spares` and `l2cache` arrays,
+which `spa_import` installs in place of the pool's own lists, so the
+session's syncs write them empty (otherwise a later import of the
+clone, a kernel tryimport included, opens the original's cache and
+spare devices, which the trials' second import checks); `run` refuses a
+configuration without them. After its last sync the tool reads the
+pool's log, cache and spare lists back from the MOS and refuses unless
+all three are empty (`lists ok log=0 cache=0 spare=0`). No cache file
+is written or removed (`spa_config_path` is empty, the import has an
+altroot and `cachefile=none`; without this the import truncated or
+unlinked `/etc/zfs/zpool.cache`).
 
 ## Trials (userland, no kernel module)
 
@@ -68,7 +93,9 @@ keeps from the host's file.
 contrib/skyzfs-reguid/trials.sh WORKDIR/skyzfs-reguid WORKDIR/zdb TRIALDIR [CASE...]
 ```
 
-Root, `strace` and `unshare` needed; `build.sh` builds the `zdb` from
-the same OpenZFS release. The table of cases and the expected outcome of each is
-at the top of the script; it exits 0 when every case comes out as
-expected.
+Root, loop devices, `losetup`, `strace` and `unshare` needed; `build.sh`
+builds the `zdb` from the same OpenZFS release. The table of cases and
+the expected outcome of each is at the top of the script; it exits 0
+when every case comes out as expected. Case G, the resolver alone, is
+the one every change of the pinned release and the arm64 build must
+pass (design §5.4).

@@ -7,11 +7,13 @@
 #   contrib/skyzfs-reguid/build.sh [WORKDIR]
 #
 # WORKDIR (default: ./skyzfs-reguid-build) receives the tarball, the
-# OpenZFS tree and the executable WORKDIR/skyzfs-reguid, and beside it
+# OpenZFS tree and the executable WORKDIR/skyzfs-reguid (the subcommand
+# run alone, with its resolver), and beside it
 # WORKDIR/skyzfs-reguid-unguarded, the same program without its
-# resolver, for the negative controls of trials.sh only, and
-# WORKDIR/zdb from the same release, which trials.sh reads the clones
-# with. Needs a C
+# resolver, for the negative controls of trials.sh only,
+# WORKDIR/skyzfs-reguid-trials, the subcommands trials.sh and the codec's
+# tests make pools and configurations with, and WORKDIR/zdb from the
+# same release, which trials.sh reads the clones with. Needs a C
 # toolchain, autotools' runtime (no autoreconf: the release tarball is
 # configured as shipped) and the static archives of libblkid, libuuid,
 # libtirpc, zlib and libcrypto (Ubuntu: libblkid-dev uuid-dev
@@ -71,19 +73,29 @@ fi
 	# zdb from the same release, for trials.sh (not linked statically).
 	make -j"$jobs" zdb >>"$work/make.log" 2>&1
 	cp zdb "$work/zdb"
-	for variant in guarded unguarded; do
-		define=
-		out="$work/skyzfs-reguid"
-		if [ "$variant" = unguarded ]; then
-			define=-DSKYZFS_REGUID_UNGUARDED
+	# skyzfs-reguid: the resolver and run alone, the production form.
+	# skyzfs-reguid-unguarded: run without the resolver, for the trials'
+	# negative controls. skyzfs-reguid-trials: the trials' subcommands
+	# (create, create-mirror, config, golden, repack), without the
+	# resolver, since create opens the original's devices.
+	for variant in guarded unguarded trials; do
+		case $variant in
+		guarded) define=() out="$work/skyzfs-reguid" ;;
+		unguarded)
+			define=(-DSKYZFS_REGUID_UNGUARDED)
 			out="$work/skyzfs-reguid-unguarded"
-		fi
+			;;
+		trials)
+			define=(-DSKYZFS_REGUID_UNGUARDED -DSKYZFS_REGUID_TRIALS)
+			out="$work/skyzfs-reguid-trials"
+			;;
+		esac
 		gcc -DHAVE_CONFIG_H -I. -include ./zfs_config.h -I./include \
 			-I./module/icp/include -I./lib/libspl/include \
 			-I./lib/libspl/include/os/linux \
 			-D_GNU_SOURCE -D_REENTRANT -D_FILE_OFFSET_BITS=64 \
 			-D_LARGEFILE64_SOURCE -DTEXT_DOMAIN='"zfs-linux-user"' \
-			-DDEBUG -UNDEBUG -DZFS_DEBUG $define \
+			-DDEBUG -UNDEBUG -DZFS_DEBUG "${define[@]}" \
 			-std=gnu99 -Wall -Wextra -Werror -Wno-sign-compare \
 			-Wno-missing-field-initializers -Wno-unused-parameter \
 			-fno-strict-aliasing -g -O2 \
@@ -98,7 +110,8 @@ fi
 	done
 )
 
-for out in "$work/skyzfs-reguid" "$work/skyzfs-reguid-unguarded"; do
+for out in "$work/skyzfs-reguid" "$work/skyzfs-reguid-unguarded" \
+	"$work/skyzfs-reguid-trials"; do
 	if ! file "$out" | grep -q 'statically linked'; then
 		echo "build.sh: $out is not statically linked" >&2
 		exit 1

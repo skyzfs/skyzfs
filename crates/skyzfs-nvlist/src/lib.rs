@@ -69,14 +69,14 @@
 //! list and then zeros, the label checksum in its last 40 bytes), holds
 //! each to its checksum and holds them to one another, and gives the
 //! fields of [`Config`]. [`import_config`] writes the configuration the
-//! offline session imports from, as `skyzfs-reguid config` writes it.
+//! offline session imports from, as `skyzfs-reguid-trials config` writes it.
 
 use skyzfs_uberblock::{label_checksum_holds, Labels, ECK_LEN, LABELS};
 
 mod config;
 mod xdr;
 
-pub use config::{import_config, ConfigError, LeafKind, LogLeaf, MAX_CHILDREN};
+pub use config::{import_config, ConfigError, MAX_CHILDREN};
 pub use xdr::{decode, decode_area, encode, pair_sizes};
 
 /// How many lists deep a list may embed: the kernel's

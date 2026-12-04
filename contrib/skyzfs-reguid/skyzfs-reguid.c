@@ -5,45 +5,76 @@
  * release statically and is built against that tree (build.sh); no
  * SkyZFS code is linked with it.
  *
- *   skyzfs-reguid run CONFIG EXPECTED_POOL_GUID NEW_POOL_GUID NEW_NAME
+ *   skyzfs-reguid run CONFIG DEVICE_NUMBER EXPECTED_POOL_GUID NEW_POOL_GUID
+ *	NEW_NAME
  *	Import the pool from CONFIG (a packed XDR nvlist written by its
  *	caller, never assembled here) with a missing log device allowed;
- *	remove every log, cache and spare device, and write the pool's
- *	own lists of cache and spare devices empty; refuse unless the root
- *	vdev is then healthy; change the pool's GUID to NEW_POOL_GUID;
- *	wait for the sync; export under NEW_NAME. Refuses a pool with a
- *	checkpoint. Prints one line per step.
+ *	remove every log device; let the import empty the pool's own lists
+ *	of cache and spare devices; refuse unless the root vdev is then
+ *	healthy; change the pool's GUID to NEW_POOL_GUID; wait for the
+ *	sync; read back from the pool's MOS how many entries its log,
+ *	cache and spare lists hold, and refuse unless none; export under
+ *	NEW_NAME. Refuses a pool with a checkpoint, and a pool with an
+ *	active feature this release does not know (spa_import's own
+ *	check; zfeature_checks_disable is not set). Prints one line per
+ *	step.
+ *
+ *	CONFIG must name one leaf, the clone (every other top-level vdev
+ *	"missing" or a hole), and give the root vdev empty "spares" and
+ *	"l2cache" arrays. DEVICE_NUMBER is MAJOR:MINOR, the clone's
+ *	device number: the leaf's path must lead to a block device with
+ *	that st_rdev, checked with stat(2) before kernel_init, so a wrong
+ *	file is refused before spa_import and is never opened (design
+ *	section 5.4: the clone is identified by its device number, not by
+ *	its path; ZFS cannot tell it from the original's data device).
  *
  *	libzpool opens files only through zfs_file_open, which this
- *	program wraps at link time (-Wl,--wrap=zfs_file_open): a path
- *	that is not a leaf's path in CONFIG is refused with ENOENT, before
- *	any stat or open, and printed as "resolver\trefused\t<path>".
- *	The pool's own configuration (MOS) names the original pool's
- *	devices, and libzpool opens the cache and spare devices it names
- *	during the load, before CONFIG's lists could replace them, so a
- *	configuration alone cannot keep them closed (N4, case E of
- *	trials.sh); this resolver does, inside the process, and the
- *	private mount namespace does outside it. The build named
- *	skyzfs-reguid-unguarded leaves the wrapper out; trials.sh uses it
- *	for its negative controls only.
+ *	program wraps at link time (-Wl,--wrap=zfs_file_open): any path but
+ *	the one leaf's is refused with ENOENT, before it is opened, and
+ *	printed as "resolver\trefused\t<path>"; the leaf's path is opened,
+ *	then checked with fstat(2) against DEVICE_NUMBER and closed and
+ *	refused with ENXIO if it differs. The pool's own configuration
+ *	(MOS) names the original pool's devices, and libzpool opens the
+ *	cache and spare devices it names during the load, before CONFIG's
+ *	lists could replace them, so a configuration alone cannot keep
+ *	them closed (N4, case E of trials.sh); this resolver does, inside
+ *	the process, and the private mount namespace does outside it.
+ *	The wrap covers leaf opens only: libzpool's own reads (a cache
+ *	file at kernel_init, the random devices) are not made through
+ *	zfs_file_open, and only the namespace guards those. The build
+ *	named skyzfs-reguid-unguarded leaves the wrapper out (the checks
+ *	before kernel_init stay); trials.sh uses it for its negative
+ *	controls only.
  *
- * For the spike and its tests only, not for the agent:
+ * For the spike and its tests only, not for the agent, and only in the
+ * build named skyzfs-reguid-trials (SKYZFS_REGUID_TRIALS, built without
+ * the resolver): the builds skyzfs-reguid and skyzfs-reguid-unguarded
+ * have no subcommand but run (design section 5.4: the agent writes
+ * the configuration with its own codec).
  *
- *   skyzfs-reguid create NAME DATA_FILE LOG_FILE [CACHE_FILE [SPARE_FILE]]
- *	Create a pool in userland on two files, the second as its log
- *	device, optionally with a cache and a spare file, and export it.
- *	Prints the pool's and the devices' GUIDs.
+ *   skyzfs-reguid create NAME DATA LOG [CACHE [SPARE]]
+ *	Create a pool in userland on DATA and LOG, the second as its log
+ *	device, optionally with a cache and a spare device, and export it.
+ *	A path that is a block device becomes a leaf of type "disk", any
+ *	other a leaf of type "file". Prints the pool's and the devices'
+ *	GUIDs.
  *
- *   skyzfs-reguid config DEVICE OUT LEAF_PATH [LOG_ID:LOG_GUID:TYPE:PATH]
+ *   skyzfs-reguid create-mirror NAME DATA OLD_LOG LOG_A LOG_B
+ *	The same with DATA and OLD_LOG, then remove OLD_LOG (a hole at
+ *	its id) and add a mirror of LOG_A and LOG_B as the log device
+ *	(trial case M), and export it.
+ *
+ *   skyzfs-reguid config DEVICE OUT LEAF_PATH [ID:GUID:TYPE:PATH]
  *	Read DEVICE's label and write OUT: the configuration an import
  *	would assemble from it, with the data leaf's path set to LEAF_PATH
- *	and its phys_path, devid and enclosure path removed. Every other
- *	top-level vdev is the "missing" placeholder an import uses, unless
- *	LOG_ID:LOG_GUID:TYPE:PATH names one leaf for it (TYPE is "disk"
- *	or "file", as the pool's own configuration names the log
- *	device). The agent writes this configuration with its own codec
- *	(N4); this subcommand is how the spike tries the forms, and what
- *	the codec's goldens of the configuration come from.
+ *	and its phys_path, devid and enclosure path removed, and empty
+ *	"spares" and "l2cache" arrays under the root vdev. Every other
+ *	top-level vdev is the "missing" placeholder an import uses. The
+ *	agent writes this configuration with its own codec
+ *	(crates/skyzfs-nvlist); this subcommand is how the spike tries
+ *	the forms, and what the codec's goldens of the configuration come
+ *	from. ID:GUID:TYPE:PATH adds a second leaf there (TYPE "disk" or
+ *	"file"), a configuration that run refuses: trial case L.
  *
  *   skyzfs-reguid golden OUT
  *	Write OUT: a list with every type crates/skyzfs-nvlist takes,
@@ -65,6 +96,7 @@
 #include <sys/vdev_impl.h>
 #include <sys/vdev_removal.h>
 #include <sys/dmu.h>
+#include <sys/zap.h>
 #include <sys/txg.h>
 #include <sys/fs/zfs.h>
 #include <sys/nvpair.h>
@@ -77,6 +109,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 static int
 failed(const char *step, int err)
@@ -120,42 +153,18 @@ no_cache_file(void)
 }
 
 /*
- * The resolver: the leaf paths of the configuration the caller wrote,
- * and nothing else, may be opened.
+ * The resolver: the clone's path, the one leaf of the configuration the
+ * caller wrote, may be opened, and only when what it opens is the block
+ * device with the clone's device number.
  */
-static char **allowed;
-static uint_t nallowed;
+static const char *clone_path;
+static unsigned int clone_major, clone_minor;
 
-static void
-allow_path(const char *path)
+static boolean_t
+is_clone(const struct stat *st)
 {
-	allowed = realloc(allowed, (nallowed + 1) * sizeof (char *));
-	if (allowed == NULL || (allowed[nallowed] = strdup(path)) == NULL) {
-		(void) fprintf(stderr, "out of memory\n");
-		exit(1);
-	}
-	nallowed++;
-}
-
-static void
-allow_leaves(nvlist_t *vdev)
-{
-	nvlist_t **child;
-	uint_t children;
-	const char *type, *path;
-
-	if (nvlist_lookup_nvlist_array(vdev, ZPOOL_CONFIG_CHILDREN, &child,
-	    &children) == 0) {
-		for (uint_t c = 0; c < children; c++)
-			allow_leaves(child[c]);
-		return;
-	}
-	if (nvlist_lookup_string(vdev, ZPOOL_CONFIG_TYPE, &type) != 0 ||
-	    strcmp(type, VDEV_TYPE_MISSING) == 0 ||
-	    strcmp(type, VDEV_TYPE_HOLE) == 0 ||
-	    nvlist_lookup_string(vdev, ZPOOL_CONFIG_PATH, &path) != 0)
-		return;
-	allow_path(path);
+	return (S_ISBLK(st->st_mode) && major(st->st_rdev) == clone_major &&
+	    minor(st->st_rdev) == clone_minor);
 }
 
 extern int __real_zfs_file_open(const char *, int, int, zfs_file_t **);
@@ -166,25 +175,103 @@ __wrap_zfs_file_open(const char *path, int flags, int mode,
     zfs_file_t **fpp)
 {
 #ifndef SKYZFS_REGUID_UNGUARDED
-	for (uint_t i = 0; i < nallowed; i++) {
-		if (strcmp(path, allowed[i]) == 0)
-			return (__real_zfs_file_open(path, flags, mode, fpp));
+	struct stat st;
+	int err;
+
+	if (clone_path == NULL || strcmp(path, clone_path) != 0) {
+		(void) printf("resolver\trefused\t%s\n", path);
+		return (ENOENT);
 	}
-	(void) printf("resolver\trefused\t%s\n", path);
-	return (ENOENT);
+	if ((err = __real_zfs_file_open(path, flags, mode, fpp)) != 0)
+		return (err);
+	if (fstat((*fpp)->f_fd, &st) != 0 || !is_clone(&st)) {
+		(void) printf("resolver\trefused\t%s\tnot the device %u:%u\n",
+		    path, clone_major, clone_minor);
+		zfs_file_close(*fpp);
+		*fpp = NULL;
+		return (ENXIO);
+	}
+	return (0);
 #else
 	return (__real_zfs_file_open(path, flags, mode, fpp));
 #endif
 }
 
+/*
+ * The path of the configuration's one leaf: CONFIG's tree must have
+ * exactly one vdev with a path, of type "disk" or "file", directly
+ * under the root; every other top-level vdev is "missing" or a hole.
+ * Anything else (a second leaf, an interior vdev) is refused, so that
+ * the resolver's one path is the clone's.
+ */
+static const char *
+one_leaf(nvlist_t *tree)
+{
+	nvlist_t **child;
+	uint_t children;
+	const char *type, *path, *leaf = NULL;
+
+	if (nvlist_lookup_nvlist_array(tree, ZPOOL_CONFIG_CHILDREN, &child,
+	    &children) != 0)
+		return (NULL);
+	for (uint_t c = 0; c < children; c++) {
+		if (nvlist_lookup_string(child[c], ZPOOL_CONFIG_TYPE,
+		    &type) != 0)
+			return (NULL);
+		if (strcmp(type, VDEV_TYPE_MISSING) == 0 ||
+		    strcmp(type, VDEV_TYPE_HOLE) == 0)
+			continue;
+		if ((strcmp(type, VDEV_TYPE_DISK) != 0 &&
+		    strcmp(type, VDEV_TYPE_FILE) != 0) ||
+		    nvlist_exists(child[c], ZPOOL_CONFIG_CHILDREN) ||
+		    nvlist_lookup_string(child[c], ZPOOL_CONFIG_PATH,
+		    &path) != 0 || leaf != NULL)
+			return (NULL);
+		leaf = path;
+	}
+	return (leaf);
+}
+
+/* The root's NAME array is there and empty. */
+static boolean_t
+empty_array(nvlist_t *tree, const char *name)
+{
+	nvlist_t **list;
+	uint_t n;
+
+	return (nvlist_lookup_nvlist_array(tree, name, &list, &n) == 0 &&
+	    n == 0);
+}
+
+#ifdef SKYZFS_REGUID_TRIALS
+/* A leaf of type "disk" for a block device, "file" for anything else. */
 static nvlist_t *
-file_leaf(const char *path)
+leaf_of(const char *path)
 {
 	nvlist_t *leaf = fnvlist_alloc();
+	struct stat st;
 
-	fnvlist_add_string(leaf, ZPOOL_CONFIG_TYPE, VDEV_TYPE_FILE);
+	fnvlist_add_string(leaf, ZPOOL_CONFIG_TYPE,
+	    stat(path, &st) == 0 && S_ISBLK(st.st_mode) ?
+	    VDEV_TYPE_DISK : VDEV_TYPE_FILE);
 	fnvlist_add_string(leaf, ZPOOL_CONFIG_PATH, path);
 	return (leaf);
+}
+
+static void
+print_vdevs(spa_t *spa)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+
+	for (uint64_t c = 0; c < rvd->vdev_children; c++) {
+		vdev_t *tvd = rvd->vdev_child[c];
+		(void) printf("vdev\tok\tid=%llu\tguid=%llu\tlog=%llu\t"
+		    "hole=%d\ttype=%s\tpath=%s\n", (u_longlong_t)tvd->vdev_id,
+		    (u_longlong_t)tvd->vdev_guid,
+		    (u_longlong_t)tvd->vdev_islog, tvd->vdev_ishole,
+		    tvd->vdev_ops->vdev_op_type,
+		    tvd->vdev_path != NULL ? tvd->vdev_path : "-");
+	}
 }
 
 static void
@@ -199,12 +286,15 @@ print_aux(const char *what, spa_aux_vdev_t *sav)
 }
 
 /*
- * A pool for the userland trials: a data file and a log file as
- * top-level vdevs, and optionally a cache file and a spare file.
+ * A pool for the userland trials: a data device and a log device as
+ * top-level vdevs, and optionally a cache and a spare device. With
+ * MIRROR_A and MIRROR_B, the log is then removed (a hole at its id) and
+ * a mirror of the two added as the log.
  */
 static int
 create(const char *name, const char *data, const char *log,
-    const char *cache, const char *spare)
+    const char *cache, const char *spare, const char *mirror_a,
+    const char *mirror_b)
 {
 	nvlist_t *root, *child[2], *aux;
 	spa_t *spa;
@@ -213,11 +303,7 @@ create(const char *name, const char *data, const char *log,
 	no_cache_file();
 	kernel_init(SPA_MODE_READ | SPA_MODE_WRITE);
 	for (int c = 0; c < 2; c++) {
-		child[c] = fnvlist_alloc();
-		fnvlist_add_string(child[c], ZPOOL_CONFIG_TYPE,
-		    VDEV_TYPE_FILE);
-		fnvlist_add_string(child[c], ZPOOL_CONFIG_PATH,
-		    c == 0 ? data : log);
+		child[c] = leaf_of(c == 0 ? data : log);
 		fnvlist_add_uint64(child[c], ZPOOL_CONFIG_ASHIFT, 12);
 		fnvlist_add_uint64(child[c], ZPOOL_CONFIG_IS_LOG, c == 1);
 	}
@@ -226,22 +312,17 @@ create(const char *name, const char *data, const char *log,
 	fnvlist_add_nvlist_array(root, ZPOOL_CONFIG_CHILDREN,
 	    (const nvlist_t **)child, 2);
 	if (cache != NULL) {
-		aux = file_leaf(cache);
+		aux = leaf_of(cache);
 		fnvlist_add_nvlist_array(root, ZPOOL_CONFIG_L2CACHE,
 		    (const nvlist_t **)&aux, 1);
 		fnvlist_free(aux);
 	}
 	if (spare != NULL) {
-		aux = file_leaf(spare);
+		aux = leaf_of(spare);
 		fnvlist_add_nvlist_array(root, ZPOOL_CONFIG_SPARES,
 		    (const nvlist_t **)&aux, 1);
 		fnvlist_free(aux);
 	}
-	allow_leaves(root);
-	if (cache != NULL)
-		allow_path(cache);
-	if (spare != NULL)
-		allow_path(spare);
 	err = spa_create(name, root, NULL, NULL, NULL);
 	fnvlist_free(child[0]);
 	fnvlist_free(child[1]);
@@ -252,15 +333,37 @@ create(const char *name, const char *data, const char *log,
 		return (failed("open", err));
 	(void) printf("create\tok\tpool_guid=%llu\n",
 	    (u_longlong_t)spa_guid(spa));
-	vdev_t *rvd = spa->spa_root_vdev;
-	for (uint64_t c = 0; c < rvd->vdev_children; c++) {
-		vdev_t *tvd = rvd->vdev_child[c];
-		(void) printf("vdev\tok\tid=%llu\tguid=%llu\tlog=%llu\t"
-		    "path=%s\n", (u_longlong_t)tvd->vdev_id,
-		    (u_longlong_t)tvd->vdev_guid,
-		    (u_longlong_t)tvd->vdev_islog,
-		    tvd->vdev_path != NULL ? tvd->vdev_path : "-");
+
+	if (mirror_a != NULL) {
+		uint64_t old = spa->spa_root_vdev->vdev_child[1]->vdev_guid;
+		nvlist_t *mirror, *side[2];
+
+		if ((err = spa_vdev_remove(spa, old, B_FALSE)) != 0)
+			return (failed("remove-log", err));
+		(void) printf("remove-log\tok\tguid=%llu\n", (u_longlong_t)old);
+		side[0] = leaf_of(mirror_a);
+		side[1] = leaf_of(mirror_b);
+		mirror = fnvlist_alloc();
+		fnvlist_add_string(mirror, ZPOOL_CONFIG_TYPE, VDEV_TYPE_MIRROR);
+		fnvlist_add_nvlist_array(mirror, ZPOOL_CONFIG_CHILDREN,
+		    (const nvlist_t **)side, 2);
+		fnvlist_add_uint64(mirror, ZPOOL_CONFIG_ASHIFT, 12);
+		fnvlist_add_uint64(mirror, ZPOOL_CONFIG_IS_LOG, 1);
+		root = fnvlist_alloc();
+		fnvlist_add_string(root, ZPOOL_CONFIG_TYPE, VDEV_TYPE_ROOT);
+		fnvlist_add_nvlist_array(root, ZPOOL_CONFIG_CHILDREN,
+		    (const nvlist_t **)&mirror, 1);
+		err = spa_vdev_add(spa, root, B_FALSE);
+		fnvlist_free(side[0]);
+		fnvlist_free(side[1]);
+		fnvlist_free(mirror);
+		fnvlist_free(root);
+		if (err != 0)
+			return (failed("add-mirror", err));
+		txg_wait_synced(spa_get_dsl(spa), 0);
+		(void) printf("add-mirror\tok\n");
 	}
+	print_vdevs(spa);
 	print_aux("cache", &spa->spa_l2cache);
 	print_aux("spare", &spa->spa_spares);
 	spa_close(spa, FTAG);
@@ -273,7 +376,7 @@ create(const char *name, const char *data, const char *log,
 
 static int
 write_config(const char *device, const char *out, const char *leaf_path,
-    const char *log_leaf)
+    const char *extra_leaf)
 {
 	nvlist_t *label, *top, *config, *rootv, **child;
 	uint64_t children, top_id, pool_guid;
@@ -310,11 +413,11 @@ write_config(const char *device, const char *out, const char *leaf_path,
 	if (child == NULL)
 		return (failed("config", ENOMEM));
 	child[top_id] = top;
-	if (log_leaf != NULL) {
+	if (extra_leaf != NULL) {
 		u_longlong_t id, guid;
 		char type[16], path[4096];
 
-		if (sscanf(log_leaf, "%llu:%llu:%15[a-z]:%4095s", &id, &guid,
+		if (sscanf(extra_leaf, "%llu:%llu:%15[a-z]:%4095s", &id, &guid,
 		    type, path) != 4 || id >= children || id == top_id ||
 		    (strcmp(type, VDEV_TYPE_DISK) != 0 &&
 		    strcmp(type, VDEV_TYPE_FILE) != 0))
@@ -341,6 +444,9 @@ write_config(const char *device, const char *out, const char *leaf_path,
 	fnvlist_add_uint64(rootv, ZPOOL_CONFIG_GUID, pool_guid);
 	fnvlist_add_nvlist_array(rootv, ZPOOL_CONFIG_CHILDREN,
 	    (const nvlist_t **)child, children);
+	/* spa_import installs these: the clone's lists are written empty. */
+	fnvlist_add_nvlist_array(rootv, ZPOOL_CONFIG_SPARES, NULL, 0);
+	fnvlist_add_nvlist_array(rootv, ZPOOL_CONFIG_L2CACHE, NULL, 0);
 
 	config = fnvlist_alloc();
 	fnvlist_add_uint64(config, ZPOOL_CONFIG_VERSION,
@@ -475,6 +581,7 @@ repack(const char *in, const char *out)
 	(void) printf("repack\tok\tbytes=%zu\n", len);
 	return (0);
 }
+#endif /* SKYZFS_REGUID_TRIALS */
 
 static int
 read_config(const char *path, nvlist_t **config)
@@ -502,54 +609,111 @@ read_config(const char *path, nvlist_t **config)
 	return (err);
 }
 
-/* Remove every vdev of an aux list (cache or spare devices). */
+/*
+ * A packed nvlist object of the MOS, as spa.c's load_nvlist reads one
+ * (that function is static there).
+ */
 static int
-remove_aux(spa_t *spa, spa_aux_vdev_t *sav, const char *what)
+mos_nvlist(spa_t *spa, uint64_t obj, nvlist_t **value)
 {
-	while (sav->sav_count > 0) {
-		uint64_t guid = sav->sav_vdevs[0]->vdev_guid;
-		int err = spa_vdev_remove(spa, guid, B_FALSE);
-		if (err != 0)
-			return (failed(what, err));
-		(void) printf("%s\tok\tguid=%llu\n", what, (u_longlong_t)guid);
+	dmu_buf_t *db;
+	char *packed;
+	uint64_t nvsize;
+	int err;
+
+	if ((err = dmu_bonus_hold(spa_meta_objset(spa), obj, FTAG, &db)) != 0)
+		return (err);
+	nvsize = *(uint64_t *)db->db_data;
+	dmu_buf_rele(db, FTAG);
+	if (nvsize == 0 || nvsize > (1 << 24))
+		return (EINVAL);
+	packed = vmem_alloc(nvsize, KM_SLEEP);
+	err = dmu_read(spa_meta_objset(spa), obj, 0, nvsize, packed,
+	    DMU_READ_NO_PREFETCH);
+	if (err == 0)
+		err = nvlist_unpack(packed, nvsize, value, 0);
+	vmem_free(packed, nvsize);
+	return (err);
+}
+
+/*
+ * The number of entries of the MOS's cache or spare list (ENTRY is
+ * DMU_POOL_L2CACHE or DMU_POOL_SPARES, ARRAY the array inside), as the
+ * last sync wrote it: what any later import of the clone, a kernel
+ * tryimport included, would open. No list is no entry.
+ */
+static int
+mos_aux_count(spa_t *spa, const char *entry, const char *array,
+    uint_t *count)
+{
+	nvlist_t *list, **items;
+	uint64_t obj;
+	int err;
+
+	err = zap_lookup(spa_meta_objset(spa), DMU_POOL_DIRECTORY_OBJECT,
+	    entry, sizeof (uint64_t), 1, &obj);
+	if (err == ENOENT) {
+		*count = 0;
+		return (0);
 	}
+	if (err != 0 || (err = mos_nvlist(spa, obj, &list)) != 0)
+		return (err);
+	if (nvlist_lookup_nvlist_array(list, array, &items, count) != 0)
+		*count = 0;
+	nvlist_free(list);
 	return (0);
 }
 
 /*
- * The pool's own lists of cache and spare devices (MOS objects) name
- * the original pool's devices. spa_import opens them during the load
- * and then drops them from memory, keeping only the lists CONFIG gives
- * (none), but leaves the MOS objects as they were: a later import of
- * the clone, by the kernel on the node, would open the original's
- * cache and spare devices by those paths (case E of trials.sh, and its
- * second import). Marking a list for sync with no device in memory
- * makes the next sync write it empty (spa_sync_aux_dev); this reaches
- * into spa_aux_vdev_t, which the pinned OpenZFS release fixes.
+ * The number of log devices in the vdev tree of the MOS's configuration
+ * object, as the last sync wrote it (a removed log is a hole there).
  */
-static void
-empty_aux_list(spa_t *spa, spa_aux_vdev_t *sav, const char *what)
+static int
+mos_log_count(spa_t *spa, uint_t *count)
 {
-	if (sav->sav_object == 0) {
-		(void) printf("%s\tok\tnone\n", what);
-		return;
+	nvlist_t *config, *tree, **child;
+	uint64_t obj, islog;
+	uint_t children;
+	const char *type;
+	int err;
+
+	err = zap_lookup(spa_meta_objset(spa), DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_CONFIG, sizeof (uint64_t), 1, &obj);
+	if (err != 0 || (err = mos_nvlist(spa, obj, &config)) != 0)
+		return (err);
+	*count = 0;
+	if (nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, &tree) != 0 ||
+	    nvlist_lookup_nvlist_array(tree, ZPOOL_CONFIG_CHILDREN, &child,
+	    &children) != 0) {
+		nvlist_free(config);
+		return (EINVAL);
 	}
-	spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
-	sav->sav_sync = B_TRUE;
-	spa_config_exit(spa, SCL_ALL, FTAG);
-	(void) printf("%s\tok\tobject=%llu\n", what,
-	    (u_longlong_t)sav->sav_object);
+	for (uint_t c = 0; c < children; c++) {
+		if (nvlist_lookup_string(child[c], ZPOOL_CONFIG_TYPE,
+		    &type) == 0 && strcmp(type, VDEV_TYPE_HOLE) != 0 &&
+		    nvlist_lookup_uint64(child[c], ZPOOL_CONFIG_IS_LOG,
+		    &islog) == 0 && islog != 0)
+			(*count)++;
+	}
+	nvlist_free(config);
+	return (0);
 }
 
 static int
-run(const char *config_path, uint64_t expected, uint64_t newguid,
-    char *newname)
+run(const char *config_path, const char *device, uint64_t expected,
+    uint64_t newguid, char *newname)
 {
 	nvlist_t *config, *props, *tree;
 	spa_t *spa;
 	uint64_t guid;
+	uint_t logs, cache, spares;
+	struct stat st;
+	char tail;
 	int err;
 
+	if (sscanf(device, "%u:%u%c", &clone_major, &clone_minor,
+	    &tail) != 2)
+		return (failed("identity", EINVAL));
 	if ((err = read_config(config_path, &config)) != 0)
 		return (failed("config", err));
 	if (nvlist_lookup_uint64(config, ZPOOL_CONFIG_POOL_GUID, &guid) != 0)
@@ -561,12 +725,33 @@ run(const char *config_path, uint64_t expected, uint64_t newguid,
 	}
 	if (newguid == 0 || newguid == guid)
 		return (failed("config", EINVAL));
-	(void) printf("config\tok\tpool_guid=%llu\n", (u_longlong_t)guid);
 	if (nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, &tree) != 0)
 		return (failed("config", EINVAL));
-	allow_leaves(tree);
-	for (uint_t i = 0; i < nallowed; i++)
-		(void) printf("resolver\tok\tallowed=%s\n", allowed[i]);
+	if ((clone_path = one_leaf(tree)) == NULL) {
+		(void) printf("config\tfailed\tnot one leaf\n");
+		return (1);
+	}
+	if (!empty_array(tree, ZPOOL_CONFIG_SPARES) ||
+	    !empty_array(tree, ZPOOL_CONFIG_L2CACHE)) {
+		(void) printf("config\tfailed\tno empty spares and l2cache\n");
+		return (1);
+	}
+	(void) printf("config\tok\tpool_guid=%llu\tleaf=%s\n",
+	    (u_longlong_t)guid, clone_path);
+
+	/* stat(2), not open(2): a wrong file is refused and never opened. */
+	if (stat(clone_path, &st) != 0)
+		return (failed("identity", errno));
+	if (!is_clone(&st)) {
+		(void) printf("identity\tfailed\t%s is %s %u:%u, not the "
+		    "device %u:%u\n", clone_path,
+		    S_ISBLK(st.st_mode) ? "the device" : "not a block device,",
+		    major(st.st_rdev), minor(st.st_rdev), clone_major,
+		    clone_minor);
+		return (1);
+	}
+	(void) printf("identity\tok\tdevice=%u:%u\n", clone_major,
+	    clone_minor);
 
 	no_cache_file();
 	kernel_init(SPA_MODE_READ | SPA_MODE_WRITE);
@@ -574,9 +759,7 @@ run(const char *config_path, uint64_t expected, uint64_t newguid,
 	fnvlist_add_string(props, zpool_prop_to_name(ZPOOL_PROP_ALTROOT), "/");
 	fnvlist_add_string(props, zpool_prop_to_name(ZPOOL_PROP_CACHEFILE),
 	    "none");
-	zfeature_checks_disable = B_TRUE;
 	err = spa_import(newname, config, props, ZFS_IMPORT_MISSING_LOG);
-	zfeature_checks_disable = B_FALSE;
 	fnvlist_free(config);
 	fnvlist_free(props);
 	if (err != 0)
@@ -609,11 +792,6 @@ run(const char *config_path, uint64_t expected, uint64_t newguid,
 			return (failed("remove-log", err));
 		(void) printf("remove-log\tok\tguid=%llu\n", (u_longlong_t)lg);
 	}
-	if (remove_aux(spa, &spa->spa_l2cache, "remove-cache") != 0 ||
-	    remove_aux(spa, &spa->spa_spares, "remove-spare") != 0)
-		return (1);
-	empty_aux_list(spa, &spa->spa_l2cache, "empty-cache-list");
-	empty_aux_list(spa, &spa->spa_spares, "empty-spare-list");
 
 	rvd = spa->spa_root_vdev;
 	if (rvd->vdev_state != VDEV_STATE_HEALTHY) {
@@ -628,6 +806,19 @@ run(const char *config_path, uint64_t expected, uint64_t newguid,
 	txg_wait_synced(spa_get_dsl(spa), 0);
 	(void) printf("reguid\tok\tpool_guid=%llu\n",
 	    (u_longlong_t)spa_guid(spa));
+
+	if ((err = mos_log_count(spa, &logs)) != 0 ||
+	    (err = mos_aux_count(spa, DMU_POOL_L2CACHE, ZPOOL_CONFIG_L2CACHE,
+	    &cache)) != 0 ||
+	    (err = mos_aux_count(spa, DMU_POOL_SPARES, ZPOOL_CONFIG_SPARES,
+	    &spares)) != 0)
+		return (failed("lists", err));
+	if (logs != 0 || cache != 0 || spares != 0) {
+		(void) printf("lists\tfailed\tlog=%u\tcache=%u\tspare=%u\n",
+		    logs, cache, spares);
+		return (1);
+	}
+	(void) printf("lists\tok\tlog=0\tcache=0\tspare=0\n");
 	spa_close(spa, FTAG);
 
 	if ((err = spa_export(newname, NULL, B_FALSE, B_FALSE)) != 0)
@@ -643,9 +834,14 @@ main(int argc, char **argv)
 	uint64_t expected, newguid;
 
 	(void) setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef SKYZFS_REGUID_TRIALS
 	if (argc >= 5 && argc <= 7 && strcmp(argv[1], "create") == 0)
 		return (create(argv[2], argv[3], argv[4],
-		    argc >= 6 ? argv[5] : NULL, argc == 7 ? argv[6] : NULL));
+		    argc >= 6 ? argv[5] : NULL, argc == 7 ? argv[6] : NULL,
+		    NULL, NULL));
+	if (argc == 7 && strcmp(argv[1], "create-mirror") == 0)
+		return (create(argv[2], argv[3], argv[4], NULL, NULL,
+		    argv[5], argv[6]));
 	if ((argc == 5 || argc == 6) && strcmp(argv[1], "config") == 0)
 		return (write_config(argv[2], argv[3], argv[4],
 		    argc == 6 ? argv[5] : NULL));
@@ -653,20 +849,25 @@ main(int argc, char **argv)
 		return (repack(argv[2], argv[3]));
 	if (argc == 3 && strcmp(argv[1], "golden") == 0)
 		return (write_golden(argv[2]));
-	if (argc == 6 && strcmp(argv[1], "run") == 0) {
-		if (parse_u64(argv[3], &expected) != 0 ||
-		    parse_u64(argv[4], &newguid) != 0)
+#endif
+	if (argc == 7 && strcmp(argv[1], "run") == 0) {
+		if (parse_u64(argv[4], &expected) != 0 ||
+		    parse_u64(argv[5], &newguid) != 0)
 			goto usage;
-		return (run(argv[2], expected, newguid, argv[5]));
+		return (run(argv[2], argv[3], expected, newguid, argv[6]));
 	}
 usage:
-	(void) fprintf(stderr, "usage: skyzfs-reguid run CONFIG "
-	    "EXPECTED_POOL_GUID NEW_POOL_GUID NEW_NAME\n"
-	    "       skyzfs-reguid create NAME DATA_FILE LOG_FILE "
-	    "[CACHE_FILE [SPARE_FILE]]\n"
+	(void) fputs("usage: skyzfs-reguid run CONFIG "
+	    "MAJOR:MINOR EXPECTED_POOL_GUID NEW_POOL_GUID NEW_NAME\n", stderr);
+#ifdef SKYZFS_REGUID_TRIALS
+	(void) fputs(
+	    "       skyzfs-reguid create NAME DATA LOG [CACHE [SPARE]]\n"
+	    "       skyzfs-reguid create-mirror NAME DATA OLD_LOG LOG_A "
+	    "LOG_B\n"
 	    "       skyzfs-reguid config DEVICE OUT LEAF_PATH "
-	    "[LOG_ID:LOG_GUID:TYPE:PATH]\n"
+	    "[ID:GUID:TYPE:PATH]\n"
 	    "       skyzfs-reguid golden OUT\n"
-	    "       skyzfs-reguid repack IN OUT\n");
+	    "       skyzfs-reguid repack IN OUT\n", stderr);
+#endif
 	return (2);
 }
