@@ -311,8 +311,9 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       the line says so, and --manifest-out writes an empty file;
       skyzfs-agent's restore refuses such a clone. The keys and the
       region are create's. One line is printed:
-      the size, the volume's id and identity, NAME, and the snapshot's
-      commit.
+      the size, the volume's id and identity, NAME, the snapshot's
+      commit, and the pool's transaction group of the cut it was
+      published from.
 
   skyzfsd serve --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]

@@ -1565,7 +1565,7 @@ fn clone_makes_it_in_object_storage_first_then_a_cache_volume_with_its_labels() 
     assert!(
         output.out.ends_with(&format!(
             ", in object storage {remote} (made), a clone of the snapshot t of pg-data at commit \
-             {}\n",
+             {}, the pool's transaction group 7\n",
             "03".repeat(32)
         )),
         "{}",

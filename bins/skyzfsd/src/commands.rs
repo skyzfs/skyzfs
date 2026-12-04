@@ -582,7 +582,10 @@ fn create_with(
 ///
 /// On success one line: `cloned DIR: N bytes, volume ID, identity
 /// IDENTITY, in object storage REMOTE (made|found as a clone left it), a
-/// clone of the snapshot T of SOURCE at commit C`.
+/// clone of the snapshot T of SOURCE at commit C, the pool's transaction
+/// group G`. G is the group of the cut the snapshot was published from
+/// (its row's): `skyzfs-agent restore` reads the clone's labels at it
+/// (M3.5, the lead's ruling).
 pub fn clone_placed(
     cloning: &Cloning,
     id: [u8; 16],
@@ -720,13 +723,15 @@ fn clone_with_blocks(
         exit: Exit::Done,
         out: format!(
             "cloned {shown}: {} bytes, volume {}, identity {}, in object storage {remote} \
-             ({placed}), a clone of the snapshot {} of {} at commit {}{found_here}{best_effort}\n",
+             ({placed}), a clone of the snapshot {} of {} at commit {}, the pool's transaction \
+             group {}{found_here}{best_effort}\n",
             cloned.size,
             hex(&id),
             hex(&made),
             source.snapshot,
             source.name,
             hex(&cloned.commit),
+            cloned.row.cut.group,
         ),
         err: warning,
     }
