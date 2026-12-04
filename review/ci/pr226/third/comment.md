@@ -1,23 +1,55 @@
 ## Third look at #226 at f0915e3f22cb77f1c9458eae37a8c6215675485a
 
-**Verdict: nothing blocks the merge. It can merge once CI is green at this head.** @@CISTATE@@
+**Verdict: nothing in this review blocks the merge, and CI is green at this head** (read at 09:45 UTC, below). **It can merge once two things are done:**
+
+1. Codex's new thread at this head, [r4797826734](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4797826734), has its answer. The thread is right, and I confirmed it (D6). I would fix it here, since the fix is a few lines. If the answer is the timing argument instead, I would not hold the merge for it.
+2. `busy` has been dispatched once at the final head. This is not a finding; it is the one run the rewritten holder has not had.
 
 - **The answers hold.** I read the diff before the [answers](https://github.com/skyzfs/skyzfs/pull/226#issuecomment-7406854863), and then checked each answer against the code.
   - D3, S1 to S6, N1, N2 and N5 are fixed as they say.
   - D4 is fixed for what it named, but leaves one label wrong (D5 below).
-  - Each of Codex's four threads is answered correctly.
-- **`busy_check` now ends 0 or 2.** The only exit 1 is `busy_failed`'s: the last try still refused once `busy-released` is written. The two clear marks close the lag that Codex's P2 found.
-- **The summary's NOT JUDGED is safe.** A recording that ends 1 with no results comes only from a hook that returns 1 because the course recorded a verdict. So course verdicts are FAILED exactly where they ended the recording. The `exit` row cannot be forged by a message: `rig_error` turns tabs and newlines into spaces.
+  - Each of Codex's four earlier threads is answered correctly, and all four are now resolved.
+- **D6, Codex's new P2:** `busy_failed` reads `busy-released` when the hook runs, not as of when the last try began. A refusal while the handler was still in place, followed by a clear that returns before the hook runs, ends the recording 1 with `busy_exported`.
+- **`busy_check` now ends 0 or 2.** The only exit 1 is `busy_failed`'s: the last try still refused once `busy-released` is written (read too late, D6). The two clear marks close the lag that Codex's earlier P2 found on the export's side.
+- **The summary's NOT JUDGED is safe.** A recording that ends 1 with no results comes only from a hook that returns 1 because the course recorded a verdict (a false one only through D6). So course verdicts are FAILED exactly where they ended the recording. The `exit` row cannot be forged by a message: `rig_error` turns tabs and newlines into spaces.
   - Two things are worth knowing.
   - D5 (low): the line under the table calls a still-busy export "a verdict on the retry" in any recording that ended 1. Outside `busy`, that 1 comes from the course's own verdicts.
   - S7: the bound courses have no hook. So a verdict they recorded before the rig's error now reads NOT JUDGED.
 - **`given-up.wait` works as the answer says,** and the errexit test now holds the `|| waited=$?`.
-- **One run I would ask for before the merge:** `busy`, dispatched once at this head.
+- **The run I ask for before the merge:** `busy`, dispatched once at the final head (this one, or the fix for D6).
   - The holder was rewritten: it now clears by id and writes two marks.
   - This pull request's own cut rig never runs `busy`, so none of the new code has run on a kernel.
   - I checked the id parse against zinject's real output from dispatch 47294744778, and it matches. That is not a run.
 
 ---
+
+### D6 (defect, low; does not block on my account). A refusal during a late clear reads as a verdict (Codex's [r4797826734](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4797826734), confirmed)
+
+- **Where:** `busy_failed`, `cut-record.sh:2364-2373`. It returns 1 when the message says "still busy" and `busy-released` exists when the hook runs. That is after `lim` has returned, `export_pool` has read the error, and `rig_error` has called the hook.
+- **Failing scenario.**
+  1. The last try (the fifth) is refused while the handler is still in place.
+  2. The holder's `zinject -c` returns and writes `busy-released`.
+  3. Only then does the hook read the mark.
+
+  The recording ends 1 with `busy_exported` "still refused after the holder let go", although the handler was there when the kernel refused.
+- **Shown.** I ran a fixture with the head's `export_pool` and `busy_failed`, taken from the script as the tests take them.
+  - A stand-in `lim` refuses every try, and on the fifth it writes `busy-released` before it returns.
+  - Result: exit 1, with the verdict `busy_exported`.
+  - The control, with no mark written, ends 2.
+- **How likely on a kernel.**
+  - The last try begins at least 15 s after the first (the sum of `EXPORT_WAITS`), and the first begins after `busy-held`.
+  - The clear begins 6 s after `busy-held`.
+  - So the clear must return at least about 9 s late, and inside the last try's tail, after the kernel's EBUSY and before the hook reads the mark.
+  - `lim` allows the clear 30 s, so this is possible but unlikely.
+  - At 761c55f, dispatch 47294744778 showed the export about 2 s after the release on both images.
+- **Why fix it anyway.** The two marks were added so that an export between them reads as neither. The failure side should have the same care. As it stands, a refusal that may have come before the clear reads as a verdict against the retry.
+- **Fix, as Codex says.** Decide from the release state as it was before the last try began. For example:
+  - `export_pool` writes the time before each try;
+  - `busy_failed` returns 1 only when `busy-released` is older than that time;
+  - an overlap is 2.
+
+  The fixture above makes a test.
+- **Certainty:** certain of the code path; the kernel ordering is unlikely.
 
 ### D5 (defect, low; does not block). The busy line calls a still-busy export "a verdict on the retry" wherever the recording ended 1
 
@@ -60,10 +92,7 @@
   - The sed takes `1` from that line.
 - **The cleanup keeps `zinject -c all`,** for the reason given on Codex's thread. The holder can be killed after the handler was added and before its id was read. I agree.
 - **A killed holder writes no mark and runs no trap.** With bash 5.2, I checked that a function run with `&` and then killed during its `sleep` writes nothing after the `sleep`, and does not run the parent's EXIT trap. A function's `return 3` in the background is the status `wait` gets.
-- **One window is left, and I would not act on it.**
-  - `busy_failed` asks whether `busy-released` exists, not whether it came before the last try began.
-  - A clear that ran long would let a refusal during the clear read as a verdict: it would have to end inside the last try's fraction of a second, with the mark written before the hook reads it.
-  - `lim` allows the clear 30 s, while the clear begins 6 s in and the last try comes about 15 s in.
+- **The failure side reads the mark too late: D6.** At first I left this window alone as too narrow. Codex's new thread reproduces it, and the fix is cheap, so I now think it should be closed.
 - **N7 (nit).** When the holder ends 5 (a handler added, but no id printed), the course's `rig_error` still says "zinject did not add a fault handler".
   - The message quotes `busy-inject.txt`, so the reader can tell.
   - The cleanup's `-c all` does clear that handler.
@@ -125,7 +154,13 @@
 | Codex [r4797205691](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4797205691) (the mark's lag) | Right, and fixed with two marks |
 | Codex [r4797206003](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4797206003) (`-c all`) | Right for the holder, which now clears by id. The cleanup keeps `-c all` for a good reason. The answer parses the verbose line instead of using `-q`, which is just as good |
 
-None of the four threads is resolved yet. Resolving them is the author's step.
+All four are now resolved. Codex's review of this head ([its summary](https://github.com/skyzfs/skyzfs/pull/226#issuecomment-7407111918)) adds:
+
+- **[r4797826734](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4797826734), open.** It is right (D6).
+- **The cleanup's `-c all`.** Its summary says the earlier finding stays open on the cleanup's path. I keep my view, for three reasons:
+  - in the cut rig's job only `busy` adds a handler;
+  - the cleanup clears only while the holder may be running (`BUSY_PID` set, `cut-record.sh:473`);
+  - a handler whose id was never read can be cleared no other way.
 
 ### Plants
 
@@ -175,12 +210,37 @@ Each was made alone in the head's file and restored with `git checkout`. The tes
 
 ### CI at f0915e3
 
-@@CITABLE@@
+Read at 09:45 UTC. Every run below is at f0915e3, and nothing was still running. The times are when each job ended.
+
+| run | result |
+|---|---|
+| ci [47303345898](https://github.com/skyzfs/skyzfs/actions/runs/47303345898) | green: shellcheck 09:08, s3-backends 09:12, chart-lint 09:12, lint 09:18 (it runs `test_cut_summary.py` and the recorders' shell tests), unit-arm64 09:24, test 09:28 |
+| coverage [47303345902](https://github.com/skyzfs/skyzfs/actions/runs/47303345902) | green 09:23 |
+| e2e [47303346060](https://github.com/skyzfs/skyzfs/actions/runs/47303346060) | green: e2e-tier-a 09:20 |
+| cut rig [47303345863](https://github.com/skyzfs/skyzfs/actions/runs/47303345863) | green: the reference 09:17; record and check on ubuntu-26.04 09:35, ubuntu-26.04-arm 09:37, ubuntu-24.04 09:41, ubuntu-24.04-arm 09:44 |
+| cache rig [47303345850](https://github.com/skyzfs/skyzfs/actions/runs/47303345850) | green: the logic 09:08; cache volume on ubuntu-26.04 09:13, ubuntu-26.04-arm 09:27 |
+| agent rig, part `rt` (dispatch) [47303343400](https://github.com/skyzfs/skyzfs/actions/runs/47303343400) | green: ubuntu-24.04 09:20, ubuntu-26.04 09:26 |
+| skyzfs-ci on the push [47303338065](https://github.com/skyzfs/skyzfs/actions/runs/47303338065) | the gate only; its jobs skip a branch with an open pull request |
+
+**The cut rig's tables, not only its colour.** I ran the head's `cut_summary.py` on each of the four record jobs' artifacts:
+
+- each has ten recordings, each with a `checked` row and an `exit 0` row, and no `rig error` row;
+- no table has a FAILED, ERROR or NOT JUDGED line;
+- each says "Busy exports: none.", and no `export-busy.tsv` exists.
+
+So the new `exit` row is written on the kernel. No export was refused, so `export_held` and the retry's words did not run there.
+
+**Cancelled by the author,** as the description lists: the kernel probe's image jobs (47303346022), and the cut rig on the daemon, node B, publish, replay, daemon, restore and agent rigs on the pull request, with the push's duplicates. I agree that none of them runs a changed line that the cut rig does not run.
+
+At e06d6f5, every run that was not cancelled ended green. That includes the cut rig [47297456501](https://github.com/skyzfs/skyzfs/actions/runs/47297456501), with all four record jobs.
 
 ### What I could not verify
 
 - **`busy` at this head on a kernel.** It has not been dispatched since 761c55f (see the verdict).
-@@NOTVERIFIED@@
+- **D6 on a kernel.** I did not make a slow clear happen. The fixture shows the code path, and the timing argument says how unlikely the ordering is.
+- **D5 and S7 on a kernel.** Both were shown with fixtures. Neither is reached by a run that ends 0.
+- **The flake behind A-old.** It is gone only as far as one green run per image shows. It struck one run in five.
+- **The tests I did not run:** the other `tests/kernel/test_*.sh` files. This pull request does not touch them.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
