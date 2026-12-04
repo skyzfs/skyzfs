@@ -56,10 +56,19 @@
 # published manifest put back and a clone of it made (the control: the
 # refusals were the manifest's), and ct0 (an empty manifest) refused
 # without --without-manifest (as clr-e0) and made with it (as clr-e).
+# Then what clone must refuse before it places anything (M3.2f), each
+# leaving the directory as it was, no pin and nothing of the clone in
+# object storage: a directory of another clone, one `skyzfsd create`
+# made, one with a stray file, and one on a ZFS dataset with 128K
+# records (a write unit is at most 64 KiB); the last command into a
+# good directory then makes its clone (`made`, not found).
 #
 # Its files are in DIR/k:
 # - clone-LABEL.{args,out,err,rc,dir}: each clone run, and what its
 #   directory held after it (`absent` where there was none);
+#   clone-LABEL.before: what it held before, for the refusals of what a
+#   directory holds; wunit-bsize.txt: the block the ZFS dataset's
+#   statfs gives; help.txt: the help, where it has no clone block;
 # - record-LABEL.txt: the file `clone` of a clone made;
 # - of-LABEL.txt, log-LABEL.txt(.rc), pins-LABEL.txt: node B's clone-of
 #   and log of the clone, and the pins of snap/ct, after it;
@@ -121,6 +130,29 @@ clone_run() {
     if [ -e "$dir" ]; then ls -A "$dir" > "$CDIR/clone-$label.dir"; else echo absent > "$CDIR/clone-$label.dir"; fi
     [ ! -f "$dir/clone" ] || cp "$dir/clone" "$CDIR/record-$label.txt"
     log "$NAME: clone $label ($vol) ended $rc: $(tail -n 1 "$CDIR/clone-$label.out" "$CDIR/clone-$label.err" | tr '\n' ' ')"
+}
+# LABEL VOLUME DIR: a clone that must be refused for what DIR holds or
+# for DIR's file system, before anything is placed (M3.2f, the lead's
+# rule): DIR's listing before it (clone-LABEL.before), the run, and
+# node B's facts of VOLUME at once, before any later clone of the name.
+clone_refused_here() {
+    if [ -e "$3" ]; then ls -A "$3" > "$CDIR/clone-$1.before"; else echo absent > "$CDIR/clone-$1.before"; fi
+    clone_run "$1" "$2" "$3"
+    clone_facts "$1" "$2"
+}
+# A pool of its own on a file, with one dataset mounted at WUNIT_MNT
+# whose recordsize is 128K: ZFS gives the recordsize as the file
+# system's block (statfs f_bsize), and a write unit is at most 64 KiB
+# (#219's review, N9). What statfs says is kept in wunit-bsize.txt.
+WUNIT_POOL=skzwu WUNIT_UP=""
+clone_wunit_pool() {
+    WUNIT_MNT=$WORK/k-wu-mnt
+    rm -f "$WORK/k-wu.img"
+    truncate -s 128M "$WORK/k-wu.img"
+    z 120 zpool create -f -o cachefile=none -O mountpoint="$WUNIT_MNT" -O recordsize=128K "$WUNIT_POOL" \
+        "$WORK/k-wu.img"
+    WUNIT_UP=1
+    stat -f -c %s "$WUNIT_MNT" > "$CDIR/wunit-bsize.txt" || rig_error "statfs of $WUNIT_MNT failed"
 }
 # LABEL VOLUME: node B's clone-of and log of VOLUME, and the pins of
 # snap/CLONE_SNAP of cut-NAME.
@@ -257,8 +289,23 @@ clone_begin() {
     ON_DAEMON_WRONG=cache_verdict
     ON_RIG_ERROR=cache_judged
     if [ "${CUT_CLONE_MAY_WAIT:-0}" = 1 ]; then echo yes > "$CDIR/may-wait.txt"; else echo no > "$CDIR/may-wait.txt"; fi
-    clone_usage > "$CDIR/clone-usage.txt"
+    # A help that fails ends the pipeline nonzero; under set -e that
+    # would end the recording here with nothing said. The help is
+    # judged below.
+    clone_usage > "$CDIR/clone-usage.txt" || true
     if [ -s "$CDIR/clone-usage.txt" ]; then echo yes > "$CDIR/clone-cmd.txt"; return 0; fi
+    # No clone block the rig can read. That waits only where the help
+    # names no clone command at all; a help that does not answer, or one
+    # that names a clone the rig cannot read, is the rig's error (the
+    # next look at #219, S3).
+    local rc=0
+    timeout 30 "$SKYZFSD" help > "$CDIR/help.txt" 2>&1 || rc=$?
+    if [ "$rc" != 0 ] || ! grep -q 'skyzfsd' "$CDIR/help.txt"; then
+        rig_error "skyzfsd help ended $rc with no usage: $(tail -n 2 "$CDIR/help.txt")"
+    fi
+    if grep -qE 'skyzfsd[[:space:]]+clone([[:space:]]|$)' "$CDIR/help.txt"; then
+        rig_error "skyzfsd's help names a clone command, but not in a block the rig can read: $(grep -m 1 -E 'skyzfsd[[:space:]]+clone' "$CDIR/help.txt")"
+    fi
     echo no > "$CDIR/clone-cmd.txt"
     log "$NAME: this skyzfsd has no clone command; the course waits for one"
     return 1
@@ -385,15 +432,38 @@ rec_clrefuse() {
     nodeb put-manifest --snapshot "$CLONE_T" --file "$good" > "$CDIR/put-back.txt" 2>&1 \
         || rig_error "node B's put-manifest failed: $(tail -n 2 "$CDIR/put-back.txt")"
     clone_run manback "clr-mb-$NAME" "$WORK/k-r-mb" --manifest-out "$CDIR/man-manback.out"
+    # Judged here: the refusal dother below needs manback's directory.
+    if [ "$(cat "$CDIR/clone-manback.rc")" != 0 ]; then
+        cache_verdict ctl_manifest_back "no clone of ct was made after its manifest was put back: $(tail -n 2 "$CDIR/clone-manback.err")"
+        rig_error "the course needs the clone made after the manifest was put back"
+    fi
+    # Refused for what the directory holds, or for its file system, before
+    # anything is placed (M3.2f): a directory of another clone (manback's,
+    # not yet served), one that `skyzfsd create` made, one with a stray
+    # file, and one on a ZFS dataset whose blocks are larger than a write
+    # unit can be. Then the last one's command into a good directory: it
+    # must make the clone, since nothing of it was placed.
+    clone_refused_here dother "clr-do-$NAME" "$WORK/k-r-mb"
+    rm -rf "$WORK/k-r-cr" "$WORK/k-r-st" "$WORK/k-r-wu"
+    timeout 90 "$SKYZFSD" create --dir "$WORK/k-r-cr" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
+        > "$CDIR/create-here.log" 2>&1 \
+        || rig_error "skyzfsd create of a volume on this node failed: $(tail -n 2 "$CDIR/create-here.log")"
+    clone_refused_here dcreate "clr-dc-$NAME" "$WORK/k-r-cr"
+    mkdir -p "$WORK/k-r-st"
+    echo stray > "$WORK/k-r-st/stray"
+    clone_refused_here dstray "clr-ds-$NAME" "$WORK/k-r-st"
+    clone_wunit_pool
+    clone_refused_here wunit "clr-wu-$NAME" "$WUNIT_MNT/k"
+    z 120 zpool destroy "$WUNIT_POOL"
+    WUNIT_UP=""
+    rm -f "$WORK/k-wu.img"
+    clone_run wunitok "clr-wu-$NAME" "$WORK/k-r-wu"
+    rm -rf "$WORK/k-r-cr" "$WORK/k-r-st" "$WORK/k-r-wu"
     CLONE_SNAP=$CLONE_T0 clone_run empty "clr-e0-$NAME" "$WORK/k-r-e0"
     CLONE_SNAP=$CLONE_T0 clone_run emptyok "clr-e-$NAME" "$WORK/k-r-e" --without-manifest --manifest-out "$CDIR/man-emptyok.out"
     rm -rf "$WORK/k-r-e"
     clone_facts refuse "clr-mb-$NAME"
     CLONE_SNAP=$CLONE_T2 clone_facts refuse2 "clr-a-$NAME"
     CLONE_SNAP=$CLONE_T0 clone_facts refuse0 "clr-e-$NAME"
-    if [ "$(cat "$CDIR/clone-manback.rc")" != 0 ]; then
-        cache_verdict ctl_manifest_back "no clone of ct was made after its manifest was put back: $(tail -n 2 "$CDIR/clone-manback.err")"
-        rig_error "the course needs the clone made after the manifest was put back"
-    fi
     clone_read "$WORK/k-r-mb" manback keep
 }

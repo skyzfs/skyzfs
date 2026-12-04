@@ -28,7 +28,13 @@ cat > "$T/skyzfsd" <<'EOF'
 case $1 in
     help)
         echo "usage:"
-        echo "  skyzfsd clone --dir DIR --endpoint URL --bucket B --volume NAME --from SOURCE --snapshot T"
+        case ${FAKE_HELP:-} in
+            # A help with no clone command at all.
+            noclone) ;;
+            # One that names clone, but not in a block the rig reads.
+            odd) echo "usage: skyzfsd clone --dir DIR" ;;
+            *) echo "  skyzfsd clone --dir DIR --endpoint URL --bucket B --volume NAME --from SOURCE --snapshot T" ;;
+        esac
         echo "  skyzfsd serve --dir DIR"
         echo ""
         # As skyzfsd lists them (cli.rs HOOKS_USAGE): serve's hooks
@@ -112,7 +118,17 @@ is "clone_usage: the hooks' clone line, and no other command's" \
 
 reset
 is "clone_begin: no clone command -> 1, and clone-cmd.txt no" \
-    "$( { in_course 'SKYZFSD=false; clone_begin && echo began || echo none'; cat "$T/r/k/clone-cmd.txt"; } | tr '\n' ' ')" "none no "
+    "$( { FAKE_HELP=noclone in_course 'clone_begin && echo began || echo none'; cat "$T/r/k/clone-cmd.txt"; } | tr '\n' ' ')" "none no "
+# A help that fails, or names a clone the rig cannot read, is the rig's
+# error and never a course that waits (the next look at #219, S3).
+reset
+is "clone_begin: a help that fails is the rig's error, and no clone-cmd.txt" \
+    "$(in_course 'SKYZFSD=false; clone_begin; echo began' | sed 's/ended 1.*/ended 1/')|$([ -e "$T/r/k/clone-cmd.txt" ] && echo file)" \
+    "rig_error skyzfsd help ended 1|"
+reset
+is "clone_begin: a help with clone where the rig cannot read it is the rig's error" \
+    "$(FAKE_HELP=odd in_course 'clone_begin; echo began' | cut -c1-60)|$([ -e "$T/r/k/clone-cmd.txt" ] && echo file)" \
+    "rig_error skyzfsd's help names a clone command, but not in a|"
 is "clone_begin: a clone command -> 0, clone-cmd.txt yes, hooks set" \
     "$( { in_course 'clone_begin && echo "$ON_DAEMON_WRONG $ON_RIG_ERROR"'; cat "$T/r/k/clone-cmd.txt"; } | tr '\n' ' ')" \
     "cache_verdict cache_judged yes "
@@ -192,11 +208,40 @@ for c in "rec_clplain clone_made" "rec_clkill again_found" "rec_clrefuse ctl_man
         "$(body_of "$fn" | grep -oE "cache_verdict $pin|rig_error \"(the clone failed|the clone again failed|the course needs the clone made)" | sed 's/ .*//' | tr '\n' ' ')" \
         "cache_verdict rig_error "
 done
+# The same, run: every clone the fake is asked for fails, and each course
+# ends as the rig's error with its verdict already in verdicts.tsv.
+for c in "rec_clplain clone_made" "rec_clkill again_found" "rec_clrefuse ctl_manifest_back"; do
+    read -r fn pin <<< "$c"
+    reset
+    FAKE_RC=1 in_course "
+        eval \"\$(sed -n '/^cache_verdict() {\$/,/^}\$/p' \"\$HERE/cache-record.sh\")\"
+        VDEV_MB=1; CACHE_CREATE=()
+        clone_seed() { echo m > \"\$CDIR/manifest-ct.bucket\"; }
+        nodeb() { :; }
+        $fn; echo ended" > "$T/out" 2>&1
+    is "$fn run with clones that fail: $pin, then the rig's error" \
+        "$(cut -f1 "$T/r/k/verdicts.tsv" | tr '\n' ' ')|$(sed -n 's/^rig_error \(the [a-z ]*\),.*/\1/p' "$T/out")" \
+        "$pin |$(body_of "$fn" | sed -n "/cache_verdict $pin/{n;s/.*rig_error \"\(the [a-z ]*\),.*/\1/p;}")"
+done
 is "the steps of --kill-at, in clone's order" "$( (RECS=""; UPLOAD=1; . "$SCRIPT"; echo "$CLONE_STEPS") )" \
     "pin superblock clone-base commit head manifest record volume"
 is "clrefuse: each spoiled manifest put before its clone, the good one put back before manback" \
     "$(order_of rec_clrefuse '^    (nodeb put-manifest|clone_run (manlen|manhash|manback))')" \
     "nodeb clone_run nodeb clone_run nodeb clone_run "
+# The refusals before placing (M3.2f): manback judged first, since
+# dother is refused into its directory; the 128K pool made before the
+# write unit's refusal and destroyed before the same command into a good
+# directory (#219's review, N9 and S1).
+is "clrefuse: manback judged, then dother, dcreate, dstray, the pool, wunit, the pool destroyed, wunitok" \
+    "$(order_of rec_clrefuse '^    (clone_run manback|if \[ "\$\(cat "\$CDIR/clone-manback.rc"\)"|clone_refused_here|clone_wunit_pool|z 120 zpool destroy|clone_run wunitok)' | sed 's/if /judged /')" \
+    "clone_run judged clone_refused_here clone_refused_here clone_refused_here clone_wunit_pool clone_refused_here z clone_run "
+is "clrefuse: the refusals' labels, in order" \
+    "$(body_of rec_clrefuse | grep -oE 'clone_refused_here [a-z]+' | sed 's/.* //' | tr '\n' ' ')" \
+    "dother dcreate dstray wunit "
+is "clrefuse: dother into manback's directory, wunit and wunitok under one volume name" \
+    "$(body_of rec_clrefuse | grep -cE 'clone_refused_here dother "clr-do-\$NAME" "\$WORK/k-r-mb"$|clone_refused_here wunit "clr-wu-\$NAME"|clone_run wunitok "clr-wu-\$NAME"')" 3
+is "the recorder destroys the 128K pool if a course ends with it" \
+    "$(grep -c 'WUNIT_UP:-}" \] || lim 60 zpool destroy -f "\$WUNIT_POOL"' "$CUT")" 1
 is "clrefuse: the empty ct0 refused as clr-e0, made as clr-e with --without-manifest" \
     "$(body_of rec_clrefuse | grep -cE 'clone_run empty "clr-e0-\$NAME"|clone_run emptyok "clr-e-\$NAME" .* --without-manifest')" 2
 is "clrefuse: othersnap asks ct2 under the name of ct's clone made first" \

@@ -382,6 +382,8 @@ cleanup() {
     # killed, and an export of a pool whose device has no server is one
     # (run 45828678468 hung here until it was cancelled).
     [ -n "$POOL_LOST" ] || lim 120 zpool export -f "$POOL" > /dev/null 2>&1
+    # The clone course's pool of a 128K dataset (clone-record.sh).
+    [ -z "${WUNIT_UP:-}" ] || lim 60 zpool destroy -f "$WUNIT_POOL" > /dev/null 2>&1
     if [ -n "$SERVE_PID" ]; then
         kill -TERM "$SERVE_PID" 2>/dev/null
         serve_end 30 || { kill -9 "$SERVE_PID" 2>/dev/null; SERVE_PID=""; }

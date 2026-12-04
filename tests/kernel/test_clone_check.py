@@ -184,6 +184,37 @@ def refused_err(label, why):
            f'/w/{label}\n'
 
 
+# The refusals decided before anything is placed, in #221's words
+# (bins/skyzfsd/src/commands.rs, look_here, not_for_a_volume and
+# write_unit_on), and what each directory held before.
+VOLUME_FILES = ['home.img', 'lock', 'present.map', 'volume']
+HERE = {
+    'dother': ('/w/k-r-mb holds the clone clr-mb-clrefuse of the snapshot ct of cut-clrefuse, not this clone. '
+               'Nothing was done', ['clone'] + VOLUME_FILES + ['remote']),
+    'dcreate': ("/w/k-r-cr holds a volume with no clone's record (/w/k-r-cr/clone), so it is not a clone this command "
+                "made: a clone writes its record before its volume. Clone into another directory; removing /w/k-r-cr "
+                "would lose that volume's data. Nothing was done", VOLUME_FILES),
+    'dstray': ('/w/k-r-st holds stray, which neither a clone nor a create leaves there. Clone into an empty directory. '
+               'Nothing was done', ['stray']),
+    'wunit': ("/w/k-wu-mnt/k is on a file system with blocks of 131072 bytes: a volume's write unit must be at least "
+              "the file system's block, and it is a power of two of at most 65536 bytes. Nothing was done", None),
+}
+
+
+def here_refused(d, label, err=None, listing=None, before=None, pins=None, of=None, log='commit\tnone\n', rc=1):
+    """The refusal LABEL as M3.2f leaves it: refused, the directory as before, nothing of the clone anywhere."""
+    vol = f'clr-{label}-clrefuse'
+    why, held = HERE[label]
+    d.run(label, vol, rc, err=f'skyzfsd: {why if err is None else err}\n', listing=held if listing is None else
+          listing)
+    before = held if before is None else before
+    d.put(f'clone-{label}.before', 'absent\n' if before is None else ''.join(f'{x}\n' for x in before))
+    d.put(f'of-{label}.txt', of_text(vol, size=None, base=None) if of is None else of)
+    d.put(f'log-{label}.txt', log)
+    d.put(f'log-{label}.rc', '0\n')
+    d.put(f'pins-{label}.txt', ''.join(f'pin\t{p}\n' for p in sorted(pins or {'clone:clr-mb-clrefuse'})))
+
+
 def refuse():
     d = Dir('clrefuse')
     for label in kc.REFUSED:
@@ -195,6 +226,11 @@ def refuse():
           listing=['clone', 'remote'])
     d.put('man-emptyok.out', '')
     d.put('pins-refuse0.txt', 'pin\tclone:clr-e-clrefuse\n')
+    for label in kc.HERE_REFUSED:
+        here_refused(d, label)
+    d.put('wunit-bsize.txt', '131072\n')
+    d.run('wunitok', 'clr-wunit-clrefuse', 0, out='cloned /w/k-r-wu: ... (made), a clone of the snapshot ct\n',
+          listing=['clone'] + VOLUME_FILES + ['remote'])
     return d
 
 
@@ -422,12 +458,13 @@ class Kill(unittest.TestCase):
         finally:
             d.close()
 
-    def test_without_the_hook_kills_wait_only_for_daemon_ref(self):
-        for may_wait, want in ((True, 'WAITING'), (False, 'FAILED')):
+    def test_without_the_hook_kills_fail_even_for_daemon_ref(self):
+        # The next look at #219, S3: WAITING only where there is no clone at all.
+        for may_wait in (True, False):
             d = kill(hook=False, may_wait=may_wait)
             try:
                 v = d.judge()
-                self.assertEqual(v['kills'], want)
+                self.assertEqual(v['kills'], 'FAILED')
                 self.assertFalse(any(k.startswith(('kill_', 'left_')) for k in v))
             finally:
                 d.close()
@@ -532,6 +569,17 @@ class Kill(unittest.TestCase):
                                           {f'clone:clk-{s}-clkill' for s in kc.STEPS[:5]}))), ['shape_head'])
         self.failed(lambda d: d.put('pins-record.txt', 'pin\tclone:clk-record-clkill\n'), ['shape_record'])
 
+    def test_exact_pins_after_each_kill(self):
+        # The next look at #219, S1: a stray pin the re-run drops, a pin
+        # of the clone's own lost, one of a clone made before lost.
+        for step in kc.STEPS:
+            k = kc.STEPS.index(step)
+            holders = {'clone:clk-again-clkill'} | {f'clone:clk-{s}-clkill' for s in kc.STEPS[:k + 1]}
+            for pins in (holders | {'clone:stray'}, holders - {f'clone:clk-{step}-clkill'},
+                         holders - {'clone:clk-again-clkill'}):
+                self.failed(lambda d: d.put(f'pins-{step}-kill.txt', ''.join(f'pin\t{p}\n' for p in sorted(pins))),
+                            [f'left_{step}'])
+
     def test_a_shard_size_of_its_own(self):
         other = of_text('clk-head-clkill').replace(f'\t{4 << 20}\n', f'\t{8 << 20}\n')
         self.failed(lambda d: d.put('of-head.txt', other), ['shape_head'])
@@ -585,7 +633,8 @@ class Refuse(unittest.TestCase):
             v = d.judge()
             self.assertEqual([k for k, x in v.items() if x != 'ok'], [])
             self.assertEqual(list(v), [f'refused_{x}' for x in kc.REFUSED]
-                             + ['ctl_manifest_back', 'empty_refused', 'empty_best_effort'])
+                             + ['ctl_manifest_back'] + [f'here_{x}' for x in kc.HERE_REFUSED]
+                             + ['wunit_made_after', 'empty_refused', 'empty_best_effort'])
         finally:
             d.close()
 
@@ -607,6 +656,60 @@ class Refuse(unittest.TestCase):
                     self.assertEqual([k for k, x in v.items() if x == 'FAILED'], [f'refused_{label}'], (label, how))
                 finally:
                     d.close()
+
+    def here_failed(self, change):
+        d = refuse()
+        try:
+            change(d)
+            return [k for k, x in d.judge().items() if x == 'FAILED']
+        finally:
+            d.close()
+
+    def test_each_refusal_before_anything_is_placed(self):
+        # M3.2f: what DIR holds, or its file system, decides before the
+        # pin; each such refusal leaves nothing anywhere.
+        kept = ' The clone clr-x-clrefuse is in object storage, and the same command takes it again'
+        for label in kc.HERE_REFUSED:
+            why, held = HERE[label]
+            other = HERE['dstray' if label != 'dstray' else 'dcreate'][0]
+            changes = {
+                'made': lambda d: here_refused(d, label, rc=0, err=''),
+                'another reason': lambda d: here_refused(d, label, err=other),
+                'no word of nothing done': lambda d: here_refused(d, label, err=why.replace('Nothing was done', '')),
+                'kept in object storage': lambda d: here_refused(d, label, err=why + '.' + kept),
+                'the directory changed': lambda d: here_refused(d, label, listing=(held or []) + ['clone.new']),
+                'pinned': lambda d: here_refused(d, label, pins={'clone:clr-mb-clrefuse', f'clone:clr-{label}-clrefuse'}),
+                'a superblock in the bucket': lambda d: here_refused(d, label, of=of_text(f'clr-{label}-clrefuse',
+                                                                                       base=None)),
+                'a clone base in the bucket': lambda d: here_refused(d, label, of=of_text(f'clr-{label}-clrefuse',
+                                                                                        size=None)),
+                'a head in the bucket': lambda d: here_refused(d, label, log=log_text([(H[1], None, None)])),
+            }
+            for how, change in changes.items():
+                self.assertEqual(self.here_failed(change), [f'here_{label}'], (label, how))
+        self.assertEqual(self.here_failed(lambda d: os.unlink(os.path.join(d.k, 'clone-dstray.rc'))),
+                         ['here_dstray'])
+
+    def test_the_write_unit_case_rests_on_the_datasets_block(self):
+        # A dataset whose block a write unit can be shows nothing of the
+        # check: the rig's error. A refusal naming another block: FAILED.
+        d = refuse()
+        try:
+            d.put('wunit-bsize.txt', '65536\n')
+            with self.assertRaises(kc.RigError):
+                d.judge()
+        finally:
+            d.close()
+        self.assertEqual(self.here_failed(lambda d: here_refused(
+            d, 'wunit', err=HERE['wunit'][0].replace('131072', '262144'))), ['here_wunit'])
+
+    def test_the_same_command_into_a_good_directory_makes_it(self):
+        # Found would mean the refused command had placed the clone.
+        self.assertEqual(self.here_failed(lambda d: d.run('wunitok', 'clr-wunit-clrefuse', 0,
+                                                          out='cloned ... (found as a clone left it)\n')),
+                         ['wunit_made_after'])
+        self.assertEqual(self.here_failed(lambda d: d.run('wunitok', 'clr-wunit-clrefuse', 1, err='no')),
+                         ['wunit_made_after'])
 
     def test_each_refusal_for_its_own_reason(self):
         # Exit 1, nothing made and no pin, but for another case's reason

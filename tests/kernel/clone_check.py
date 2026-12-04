@@ -59,14 +59,18 @@ clkill:
   KILL_LEFT says for STEP, read from the file system and node B and not
   from the daemon's word: the directory's listing, whether
   --manifest-out was written, how far the clone got in the bucket, and
-  from head on that the re-run's head is the kill's); rerun_STEP (the
+  from head on that the re-run's head is the kill's; and that snap/ct's
+  pins are exactly the holders the course made so far, this clone's
+  among them: a stray pin the re-run would drop is caught here, the
+  next look at #219, S1); rerun_STEP (the
   same command again ended 0); said_STEP (the re-run says made or found
   as KILL_LEFT has it, and "its volume on this node found" at volume
   alone); kept_record and kept_volume (the file clone the kill left is
   the re-run's: at record but its local volume, which the re-run makes
   anew, and at volume whole, the volume taken back); shape_STEP and
-  reads_STEP. Without the hook, kills WAITING where the job built
-  another commit's daemon (`may-wait.txt`), else FAILED.
+  reads_STEP. Without the hook, kills FAILED: a daemon with clone has
+  had --kill-at in its test-hooks build since #210, and every build the
+  rig makes has the test hooks (the next look at #219, S3).
 
 clrefuse: refused_LABEL for other (a name another volume's), self (the
 source's name), nosnap (no snap/nosuch), othersnap (a name that is a
@@ -78,9 +82,21 @@ manifest (the refusals above were the manifest's). empty_refused (ct0,
 published with an empty manifest, without --without-manifest: refused,
 the error names the option) and empty_best_effort (with it: made, the
 line says best effort, --manifest-out empty, snap/ct0 pinned).
+here_LABEL for dother (a directory of another clone), dcreate (one
+`skyzfsd create` made), dstray (one with a stray file) and wunit (one
+on a ZFS dataset whose statfs block, wunit-bsize.txt, is 128 KiB): what
+the directory holds, or its file system, decides before anything is
+placed (M3.2f, the lead's rule), so the run ended 1 for the reason
+HERE_WHY has, said "Nothing was done" and not that the clone is kept
+in object storage, left the directory's listing as it was before, and
+left nothing anywhere: no pin of ct by its holder, no superblock, clone
+base or head of it in the bucket. wunit_made_after: the same command
+as wunit, into a good directory, ended 0 and said made: nothing of the
+clone had been placed.
 
-- clone_command: this skyzfsd's help has no clone command the rig can
-  read. WAITING where the job built another commit's daemon
+- clone_command: this skyzfsd's help names no clone command at all
+  (one it names but the rig cannot read is the rig's error, in the
+  course). WAITING where the job built another commit's daemon
   (`daemon_ref`, `may-wait.txt` yes), FAILED otherwise: since #210 the
   checkout's daemon has one. Nothing else is judged.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
@@ -131,6 +147,22 @@ REFUSED_WHY = {
     'manlen': re.compile(r'the manifest of .* holds (\d+) bytes, and its row says (\d+)'),
     'manhash': re.compile(r'the manifest of .* does not have the hash its row records'),
 }
+# clrefuse's refusals decided before anything is placed (M3.2f): what
+# the directory holds, or its file system's block. Each must leave
+# nothing anywhere, and say so ("Nothing was done") and not that the
+# clone is kept in object storage (KEPT_SAID).
+HERE_REFUSED = ('dother', 'dcreate', 'dstray', 'wunit')
+HERE_WHY = {
+    'dother': re.compile(r'holds the clone \S+ of the snapshot \S+ of \S+, not this clone'),
+    'dcreate': re.compile(r"holds a volume with no clone's record"),
+    'dstray': re.compile(r'holds stray, which neither a clone nor a create leaves there'),
+    'wunit': re.compile(r'is on a file system with blocks of (\d+) bytes'),
+}
+NOTHING_DONE = 'Nothing was done'
+KEPT_SAID = re.compile(r'The clone \S+ is in object storage')
+# The block the ZFS dataset of wunit must give: above the largest write
+# unit (65536), or the case shows nothing of the check.
+WUNIT_BSIZE = 131072
 # What the course records of a start with object storage down
 # (start-1.txt, start-ctl.txt): anything else is the rig's own error.
 STARTS = {'ready': 'came ready and said nothing of the rings', 'rings': 'said it could not read the labels\' rings',
@@ -315,6 +347,49 @@ def judge_refused(key, run, pins, why=None):
     return key, 'ok', f'ended 1, nothing made, no pin: {cc.flat(run["err"])[:200]}'
 
 
+def judge_here(key, run, before, g, why, bsize=None):
+    """here_LABEL: a clone refused for what its directory holds or for its file system, before anything is placed.
+    run: its run; before: the directory's listing before it (None: absent); g: node B's facts of its volume right
+    after (clone_of); why: HERE_WHY's pattern; bsize: for wunit, the block the dataset's statfs gave."""
+    if bsize is not None and bsize != WUNIT_BSIZE:
+        raise RigError(f'the ZFS dataset of {key} gives a block of {bsize} bytes, not {WUNIT_BSIZE}: the case shows '
+                       f'nothing of the write unit check')
+    wrong = []
+    err = cc.flat(run['err'])
+    if run['rc'] != 1:
+        wrong.append(f'ended {run["rc"]}, not 1')
+    else:
+        m = why.search(err)
+        if m is None:
+            wrong.append('refused, but not for the reason the case is named for')
+        elif bsize is not None and int(m.group(1)) != bsize:
+            wrong.append(f'refused for blocks of {m.group(1)} bytes, though statfs gives {bsize}')
+        if NOTHING_DONE not in err:
+            wrong.append(f'does not say "{NOTHING_DONE}"')
+        if KEPT_SAID.search(err):
+            wrong.append('says the clone is kept in object storage')
+    after = None if run['dir'] is None else sorted(run['dir'])
+    if after != (None if before is None else sorted(before)):
+        wrong.append(f'its directory held {"nothing" if before is None else sorted(before)} before and '
+                     f'{"nothing" if after is None else after} after')
+    holder = f'clone:{g["vol"]}'
+    if holder in g['pins']:
+        wrong.append(f'{holder} pins the snapshot')
+    placed = [b for b, h in (('a superblock', g['of']['superblock']), ('a clone base', g['of']['clone_base']),
+                             ('a head', g['log'])) if h]
+    if placed:
+        wrong.append('the bucket holds ' + ', '.join(placed) + ' of it')
+    if wrong:
+        return key, 'FAILED', '; '.join(wrong) + f': {err[:300]}'
+    return key, 'ok', f'ended 1, the directory as it was, nothing in the bucket, no pin: {err[:200]}'
+
+
+def read_listing(text):
+    """clone-LABEL.before -> the names it lists, or None where the directory was absent."""
+    listing = text.split()
+    return None if listing == ['absent'] else listing
+
+
 def may_wait(cdir, why):
     """(VERDICT, DETAIL) for something the daemon's help lacks: WAITING where the job built another commit's daemon,
     which may be older than the clone command (may-wait.txt yes), else FAILED."""
@@ -360,11 +435,16 @@ def reached(g, rc):
     return n - 1
 
 
-def judge_left(step, kill, gk, rc, man, rerun_log, f):
+def judge_left(step, kill, gk, rc, man, rerun_log, f, holders):
     """left_STEP: what the kill at STEP left. kill: its run (dir); gk: node B's facts after it (clone_of); rc:
-    their log's exit; man: its --manifest-out bytes or None; rerun_log: node B's log after the re-run."""
+    their log's exit; man: its --manifest-out bytes or None; rerun_log: node B's log after the re-run; holders:
+    the holders the course made so far, this clone's among them, which must be snap/ct's pins exactly."""
     want_dir, want_man, want_bucket, _ = KILL_LEFT[step]
     wrong = []
+    if gk['pins'] != holders:
+        extra, lack = sorted(gk['pins'] - holders), sorted(holders - gk['pins'])
+        wrong.append('snap/ct\'s pins after the kill ' + '; '.join(
+            ([f'add {", ".join(extra)}'] if extra else []) + ([f'lack {", ".join(lack)}'] if lack else [])))
     listing = None if kill['dir'] is None else set(kill['dir'])
     if want_dir is None and listing is not None:
         wrong.append(f'its directory holds {sorted(listing)}, not absent')
@@ -395,7 +475,7 @@ def judge_left(step, kill, gk, rc, man, rerun_log, f):
     return f'left_{step}', 'ok', (f'directory {"absent" if listing is None else " ".join(sorted(listing))}, '
                                   f'--manifest-out {"written" if want_man else "not written"}, the bucket up to '
                                   f'{want_bucket}' + (', the re-run\'s head the kill\'s' if want_bucket == 'head'
-                                                      else ''))
+                                                      else '') + f', {len(holders)} pins, the holders made so far')
 
 
 def judge_said(step, run):
@@ -549,7 +629,8 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
         got, err = read_of_sums(cdir, 'again')
         rep.put(*judge_reads('reads_again', got, err, f['ct_sums']))
         if cc.text(cdir, 'kill-hook.txt').strip() != 'yes':
-            rep.put('kills', *may_wait(cdir, 'this skyzfsd has no clone --kill-at: no step was killed'))
+            rep.put('kills', 'FAILED', 'this skyzfsd has clone but no clone --kill-at: no step was killed (every '
+                                       'build the rig makes has the test hooks, and clone has had the hook since #210)')
             return
         rep.put(*judge_kill_steps(cc.text(cdir, 'clone-usage.txt')))
         for step in STEPS:
@@ -564,7 +645,7 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
                 gk = clone_of(cdir, f'{step}-kill', f'{step}-kill', vol)
                 rc = cc.text(cdir, f'log-{step}-kill.rc').strip()
                 rep.put(*judge_left(step, kill, gk, int(rc) if rc.isdigit() else rc, gk['man_out'],
-                                    [] if g is None else g['log'], f))
+                                    [] if g is None else g['log'], f, set(holders)))
             if run is None or run['rc'] != 0:
                 rep.put(f'rerun_{step}', 'FAILED', 'the same command again did not run' if run is None else
                         f'the same command again ended {run["rc"]}: {cc.flat(run["err"])[-300:]}')
@@ -590,6 +671,18 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             line = ('ctl_manifest_back',) + judge_shape('manback', f, clone_of(cdir, 'refuse', 'manback',
                                                                                 f'clr-mb-{name}'))[1:]
         rep.put(*line)
+        bsize = cc.text(cdir, 'wunit-bsize.txt').strip()
+        if not bsize.isdigit():
+            raise RigError(f'wunit-bsize.txt is not a size: {bsize!r}')
+        for label in HERE_REFUSED:
+            run = run_vol(cdir, label)
+            if run is None:
+                rep.put(f'here_{label}', 'FAILED', 'the course did not run this clone')
+                continue
+            rep.put(*judge_here(f'here_{label}', run, read_listing(cc.text(cdir, f'clone-{label}.before')),
+                                clone_of(cdir, label, label, run['vol']), HERE_WHY[label],
+                                int(bsize) if label == 'wunit' else None))
+        rep.put(*judge_run('wunit_made_after', run_vol(cdir, 'wunitok'), 'made'))
         run = run_vol(cdir, 'empty')
         line = judge_refused('empty_refused', run, pins_ct0)
         if line[1] == 'ok' and '--without-manifest' not in run['err']:
