@@ -251,9 +251,11 @@ def here_refused(d, label, err=None, listing=None, before=None, pins=None, of=No
 
 
 def remote_refused(d, err=REMOTE_WHY, rc=1, listing=MB_FILES, after=REMOTE, of=None, log=None, pins=None,
-                   of0=None, log0=None, pins0=None, before=REMOTE, rec_after=MB_RECORD, man_out=None):
+                   of0=None, log0=None, pins0=None, before=REMOTE, rec_after=MB_RECORD, man_out=None,
+                   ctl_man=MANIFEST):
     """dremote as #221 leaves it: refused, the directory, its record and its file remote as before, no
-    --manifest-out, the bucket's clr-mb the same before (dremote-0) and after (dremote); then dremotectl finds it."""
+    --manifest-out, the bucket's clr-mb the same before (dremote-0) and after (dremote); then dremotectl finds it and
+    writes the published manifest to its --manifest-out (CTL_MAN; None: not written)."""
     vol = 'clr-mb-clrefuse'
     d.run('dremote', vol, rc, err=f'skyzfsd: {err}\n', listing=listing)
     d.put('record-dremote.before', MB_RECORD)
@@ -261,9 +263,12 @@ def remote_refused(d, err=REMOTE_WHY, rc=1, listing=MB_FILES, after=REMOTE, of=N
         os.unlink(os.path.join(d.k, 'record-dremote.txt'))
     if rec_after is not None:
         d.put('record-dremote.txt', rec_after)
-    if man_out is not None:
-        d.put('man-dremote.out', man_out)
     d.run('dremotectl', vol, 0, out=FOUND_OUT, listing=MB_FILES)
+    for fn, data in (('man-dremote.out', man_out), ('man-dremotectl.out', ctl_man)):
+        if os.path.exists(os.path.join(d.k, fn)):
+            os.unlink(os.path.join(d.k, fn))
+        if data is not None:
+            d.put(fn, data)
     d.put('clone-dremote.before', ''.join(f'{x}\n' for x in MB_FILES))
     d.put('remote-dremote.before', before)
     d.put('remote-dremote.after', 'absent\n' if after is None else after)
@@ -773,8 +778,9 @@ class Refuse(unittest.TestCase):
         # The record left as it was is the directory as before; a record
         # taken away, or a volume made beside it, is not.
         for listing in ([], ['clone'] + VOLUME_FILES):
-            self.assertEqual(self.here_failed(lambda d: here_refused(d, 'dnoplace', listing=listing)),
-                             ['here_dnoplace'], listing)
+            self.assertEqual(self.here_failed(lambda d: here_refused(
+                d, 'dnoplace', listing=listing, rec_after=HELD_RECORD['dnoplace'] if listing else None)),
+                ['here_dnoplace'], listing)
 
     def test_a_finished_clone_asked_of_another_place(self):
         # #221's review, F1: the file remote is read before the place;
@@ -793,12 +799,14 @@ class Refuse(unittest.TestCase):
             '--manifest-out written': lambda d: remote_refused(d, man_out=MANIFEST),
             '--manifest-out written empty': lambda d: remote_refused(d, man_out=''),
             'its record changed': lambda d: remote_refused(d, rec_after=MB_RECORD.replace('base ', 'base 0')),
-            'its record gone': lambda d: remote_refused(d, rec_after=None),
+            'its record gone': lambda d: remote_refused(d, rec_after=None,
+                                                        listing=[x for x in MB_FILES if x != 'clone']),
+            'its record in CRLF': lambda d: remote_refused(d, rec_after=MB_RECORD.replace('\n', '\r\n')),
             'no word of nothing done': lambda d: remote_refused(d, err=REMOTE_WHY.replace('Nothing was done', '')),
             'kept in object storage': lambda d: remote_refused(d, err=REMOTE_WHY + '. ' + KEPT[0]),
             'kept and pinned': lambda d: remote_refused(d, err=REMOTE_WHY + '. ' + KEPT[1]),
             'the directory changed': lambda d: remote_refused(d, listing=MB_FILES + ['clone.new.' + '0' * 32]),
-            'the directory gone': lambda d: remote_refused(d, listing=None),
+            'the directory gone': lambda d: remote_refused(d, listing=None, rec_after=None),
             'remote rewritten': lambda d: remote_refused(d, after=REMOTE.replace('endpoint E', 'endpoint E2')),
             'remote gone': lambda d: remote_refused(d, after=None),
             'the superblock gone': lambda d: remote_refused(d, of=of_text('clr-mb-clrefuse', size=None)),
@@ -835,14 +843,54 @@ class Refuse(unittest.TestCase):
     def test_a_record_the_directory_held_stays_byte_for_byte(self):
         # Astra's P2 and #225's review, S3: the listing alone would not
         # see a record written over in place.
+        # Astra on a2bea50: compared as bytes, so a line ending changed
+        # in place is seen.
         for label in ('dother', 'dnoplace'):
-            for how, after in (('changed', HELD_RECORD[label].replace('base ', 'base 0')), ('gone', None),
-                               ('cut short', HELD_RECORD[label][:40])):
-                self.assertEqual(self.here_failed(lambda d: here_refused(d, label, rec_after=after)),
+            held = HERE[label][1]
+            for how, after, listing in (
+                    ('changed', HELD_RECORD[label].replace('base ', 'base 0'), None),
+                    ('gone', None, [x for x in held if x != 'clone']),
+                    ('cut short', HELD_RECORD[label][:40], None),
+                    ('its lines end in CRLF', HELD_RECORD[label].replace('\n', '\r\n'), None)):
+                self.assertEqual(self.here_failed(lambda d: here_refused(d, label, rec_after=after,
+                                                                         listing=listing)),
                                  [f'here_{label}'], (label, how))
         # A directory with no record must not gain one.
-        self.assertEqual(self.here_failed(lambda d: here_refused(d, 'dstray', rec_after=MB_RECORD)),
+        self.assertEqual(self.here_failed(lambda d: here_refused(d, 'dstray', rec_after=MB_RECORD,
+                                                                 listing=['stray', 'clone'])),
                          ['here_dstray'])
+
+    def test_a_copy_of_a_record_against_its_listing_is_the_rigs(self):
+        # Astra on a2bea50: a copy missing where the listing names clone,
+        # or there where it does not, is missing evidence, not a record
+        # unchanged or gained. That line alone is ERROR.
+        def errs(change):
+            d = refuse()
+            try:
+                change(d)
+                return {k: x for k, x in d.judge().items() if x != 'ok'}
+            finally:
+                d.close()
+        self.assertEqual(errs(lambda d: here_refused(d, 'dother', rec_after=None)), {'here_dother': 'ERROR'})
+        self.assertEqual(errs(lambda d: os.unlink(os.path.join(d.k, 'record-dother.before'))),
+                         {'here_dother': 'ERROR'})
+        self.assertEqual(errs(lambda d: here_refused(d, 'dstray', rec_after=MB_RECORD)), {'here_dstray': 'ERROR'})
+        self.assertEqual(errs(lambda d: d.put('record-dstray.before', MB_RECORD)), {'here_dstray': 'ERROR'})
+        self.assertEqual(errs(lambda d: remote_refused(d, rec_after=None)), {'here_dremote': 'ERROR'})
+        self.assertEqual(errs(lambda d: os.unlink(os.path.join(d.k, 'record-dremote.before'))),
+                         {'here_dremote': 'ERROR'})
+
+    def test_no_other_name_for_the_endpoint_is_the_rigs(self):
+        # Astra on a2bea50: with no other name for the course's endpoint,
+        # the pair is not run, and both its lines are ERROR.
+        d = refuse()
+        try:
+            d.put('dremote.skipped', 'no other name for the course\'s endpoint http://h9:9000\n')
+            v = d.judge()
+            self.assertEqual({k: x for k, x in v.items() if x != 'ok'},
+                             {'here_dremote': 'ERROR', 'ctl_dremote': 'ERROR'})
+        finally:
+            d.close()
 
     def test_the_same_command_with_the_courses_endpoint_finds_it(self):
         # #225's review, S1: the pair differs in the endpoint alone.
@@ -852,6 +900,12 @@ class Refuse(unittest.TestCase):
                 'found, not here': lambda d: d.run('dremotectl', 'clr-mb-clrefuse', 0,
                                                    out='cloned (found as a clone left it)\n'),
                 'not run': lambda d: os.unlink(os.path.join(d.k, 'clone-dremotectl.rc')),
+                # Astra on a2bea50: the found clone writes the published
+                # manifest, as found_record's does.
+                'no --manifest-out': lambda d: remote_refused(d, ctl_man=None),
+                '--manifest-out empty': lambda d: remote_refused(d, ctl_man=b''),
+                '--manifest-out another manifest': lambda d: remote_refused(d, ctl_man=MANIFEST + b'x\n'),
+                '--manifest-out in CRLF': lambda d: remote_refused(d, ctl_man=MANIFEST.replace(b'\n', b'\r\n')),
         }.items():
             self.assertEqual(self.here_failed(change), ['ctl_dremote'], how)
 

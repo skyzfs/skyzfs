@@ -154,6 +154,23 @@ clone_refused_here() {
     clone_run "$1" "$2" "$3"
     clone_facts "$1" "$2"
 }
+# ENDPOINT: the same store under another name, for dremote (#225's
+# review, S1; Astra on a2bea50): 127.0.0.1 as localhost, localhost as
+# 127.0.0.1, any other host as its first IPv4 address; nothing where
+# there is no other name (no scheme, or a host that is its own address).
+clone_other_endpoint() {
+    local e=$1 scheme rest host ip
+    [[ $e == *://* ]] || return 0
+    scheme=${e%%://*}; rest=${e#*://}; host=${rest%%[:/]*}; rest=${rest#"$host"}
+    case $host in
+    127.0.0.1) echo "$scheme://localhost$rest" ;;
+    localhost) echo "$scheme://127.0.0.1$rest" ;;
+    *)
+        ip=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR == 1 { print $1 }') || true
+        [ -z "$ip" ] || [ "$ip" = "$host" ] || echo "$scheme://$ip$rest"
+        ;;
+    esac
+}
 # VOLUME RECORD DIR: DIR made anew holding RECORD, a clone's file
 # `clone`, with its volume and volume-id lines changed to VOLUME's.
 clone_noplace_record() {
@@ -484,23 +501,30 @@ rec_clrefuse() {
     # the words of a kept clone (#225's review, S1). The directory, its
     # record, `remote` and what the course's bucket holds of the clone
     # must be as they were. Then the same command with the course's
-    # endpoint (dremotectl) must find the clone: the pair differs in the
-    # endpoint alone.
-    ep=${S3_ENDPOINT/127.0.0.1/localhost}
-    [ "$ep" != "$S3_ENDPOINT" ] || rig_error "the course's endpoint $S3_ENDPOINT names no 127.0.0.1 to ask as localhost"
+    # endpoint (dremotectl), with --manifest-out of its own, must find the
+    # clone and write the published manifest: the pair differs in the
+    # endpoint alone (Astra on a2bea50). With no other name for the
+    # course's endpoint, neither runs, dremote.skipped says why, and the
+    # check reads both lines as the rig's error; the cases after them run.
     if [ ! -f "$WORK/k-r-mb/remote" ]; then
         cache_verdict ctl_manifest_back "the clone made after the manifest was put back left no file remote"
         rig_error "the course needs manback's file remote"
     fi
-    ls -A "$WORK/k-r-mb" > "$CDIR/clone-dremote.before"
-    cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.before"
-    rm -f "$CDIR/record-dremote.before" "$CDIR/man-dremote.out"
-    [ ! -f "$WORK/k-r-mb/clone" ] || cp "$WORK/k-r-mb/clone" "$CDIR/record-dremote.before"
-    clone_facts dremote-0 "clr-mb-$NAME"
-    S3_ENDPOINT=$ep clone_run dremote "clr-mb-$NAME" "$WORK/k-r-mb" --manifest-out "$CDIR/man-dremote.out"
-    cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.after" 2>/dev/null || echo absent > "$CDIR/remote-dremote.after"
-    clone_facts dremote "clr-mb-$NAME"
-    clone_run dremotectl "clr-mb-$NAME" "$WORK/k-r-mb"
+    ep=$(clone_other_endpoint "$S3_ENDPOINT")
+    rm -f "$CDIR/dremote.skipped"
+    if [ -z "$ep" ]; then
+        echo "no other name for the course's endpoint $S3_ENDPOINT" > "$CDIR/dremote.skipped"
+    else
+        ls -A "$WORK/k-r-mb" > "$CDIR/clone-dremote.before"
+        cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.before"
+        rm -f "$CDIR/record-dremote.before" "$CDIR/man-dremote.out" "$CDIR/man-dremotectl.out"
+        [ ! -f "$WORK/k-r-mb/clone" ] || cp "$WORK/k-r-mb/clone" "$CDIR/record-dremote.before"
+        clone_facts dremote-0 "clr-mb-$NAME"
+        S3_ENDPOINT=$ep clone_run dremote "clr-mb-$NAME" "$WORK/k-r-mb" --manifest-out "$CDIR/man-dremote.out"
+        cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.after" 2>/dev/null || echo absent > "$CDIR/remote-dremote.after"
+        clone_facts dremote "clr-mb-$NAME"
+        clone_run dremotectl "clr-mb-$NAME" "$WORK/k-r-mb" --manifest-out "$CDIR/man-dremotectl.out"
+    fi
     # A record of this clone's name, source and snapshot, alone in its
     # directory, as a run cut off before its volume leaves it, for a clone
     # that is not in the bucket asked (removed, or placed elsewhere): the

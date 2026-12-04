@@ -113,10 +113,15 @@ clr-mb (superblock, clone base, log, the pins of ct) the same as
 before. A daemon without that look finds the clone in that bucket,
 writes --manifest-out and is refused late in the words of a kept clone
 (#225's review, S1). ctl_dremote: the same command with the course's
-endpoint then ends 0 and says its volume on this node found, so the
-pair differs in the endpoint alone. wunit_made_after: the same command
-as wunit, into a good directory, ended 0 and said made: nothing of the
-clone had been placed.
+endpoint, with --manifest-out of its own, then ends 0, says its volume
+on this node found and writes the published manifest, so the pair
+differs in the endpoint alone (Astra on a2bea50). The other name is
+localhost for 127.0.0.1, 127.0.0.1 for localhost, else the host's first
+IPv4 address; with none (dremote.skipped) both lines are ERROR. Each
+record is compared as bytes, and a copy missing where the directory's
+listing names clone (or there where it does not) makes that line
+ERROR. wunit_made_after: the same command as wunit, into a good
+directory, ended 0 and said made: nothing of the clone had been placed.
 
 - clone_command: this skyzfsd's help names no clone command at all
   (one it names but the rig cannot read is the rig's error, in the
@@ -486,20 +491,50 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None):
                        f'the bucket as it was: {err[:200]}')
 
 
-def judge_found(key, run):
-    """A finished clone's same command again: ended 0 and said its volume on this node found."""
+def judge_found(key, run, man=False, want=None):
+    """A finished clone's same command again: ended 0 and said its volume on this node found. With WANT (the
+    published manifest), it was asked with --manifest-out, which must hold WANT (MAN: what it holds, None where it
+    was not written; Astra on a2bea50)."""
     if run is None:
         return key, 'FAILED', 'the course did not run this clone'
     if run['rc'] != 0:
         return key, 'FAILED', f'ended {run["rc"]}, not 0: {cc.flat(run["err"])[-300:]}'
     if FOUND_HERE not in run['out']:
         return key, 'FAILED', f'ended 0, but did not say its volume on this node found: {cc.flat(run["out"])[:300]}'
+    if want is not None:
+        if man is None:
+            return key, 'FAILED', f'ended 0, its volume found, but wrote no --manifest-out: {cc.flat(run["out"])[:200]}'
+        if man != want:
+            return key, 'FAILED', f'ended 0, its volume found, but --manifest-out holds {len(man)} bytes that are ' \
+                                  'not the published manifest\'s'
+        return key, 'ok', f'ended 0, its volume on this node found, --manifest-out the published manifest: ' \
+                          f'{cc.flat(run["out"])[:200]}'
     return key, 'ok', f'ended 0, its volume on this node found: {cc.flat(run["out"])[:200]}'
 
 
-def records(cdir, label):
-    """A refusal's record: the directory's file clone before (record-LABEL.before) and after (record-LABEL.txt)."""
-    return cc.text(cdir, f'record-{label}.before', must=False), cc.text(cdir, f'record-{label}.txt', must=False)
+def read_bytes(cdir, fn):
+    """FN's bytes, or None where it is not there."""
+    p = os.path.join(cdir, fn)
+    if not os.path.exists(p):
+        return None
+    with open(p, 'rb') as fh:
+        return fh.read()
+
+
+def records(cdir, label, before, after):
+    """A refusal's record: the directory's file clone before (record-LABEL.before) and after (record-LABEL.txt),
+    as bytes (Astra on a2bea50: a text read hides a changed line ending). BEFORE, AFTER: the directory's listings
+    (None: absent). A copy that is missing where its listing names clone, or there where it does not, is the rig's
+    error: missing evidence is not an unchanged record."""
+    out = []
+    for fn, listing in ((f'record-{label}.before', before), (f'record-{label}.txt', after)):
+        data = read_bytes(cdir, fn)
+        listed = listing is not None and 'clone' in listing
+        if listed != (data is not None):
+            raise RigError(f'{fn} is {"missing" if data is None else "there"}, though the directory\'s listing '
+                           f'{"names" if listed else "does not name"} clone')
+        out.append(data)
+    return tuple(out)
 
 
 def read_listing(text):
@@ -798,18 +833,36 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             if run is None:
                 rep.put(f'here_{label}', 'FAILED', 'the course did not run this clone')
                 continue
-            rep.put(*judge_here(f'here_{label}', run, read_listing(cc.text(cdir, f'clone-{label}.before')),
+            before = read_listing(cc.text(cdir, f'clone-{label}.before'))
+            try:
+                recs = records(cdir, label, before, run['dir'])
+            except RigError as e:
+                rep.put(f'here_{label}', 'ERROR', str(e))
+                continue
+            rep.put(*judge_here(f'here_{label}', run, before,
                                 clone_of(cdir, label, label, run['vol']), HERE_WHY[label],
                                 int(bsize) if label == 'wunit' else None, NOTHING_SAID.get(label, NOTHING_DONE),
-                                records(cdir, label)))
-        run = run_vol(cdir, 'dremote')
-        remote = [cc.text(cdir, f'remote-dremote.{w}') for w in ('before', 'after')]
-        rep.put(*judge_remote(run, read_listing(cc.text(cdir, 'clone-dremote.before')),
-                              (remote[0], None if remote[1] == 'absent\n' else remote[1]),
-                              clone_of(cdir, 'dremote-0', 'dremote', f'clr-mb-{name}'),
-                              clone_of(cdir, 'dremote', 'dremote', f'clr-mb-{name}'), records(cdir, 'dremote'),
-                              cc.text(cdir, 'man-dremote.out', must=False)))
-        rep.put(*judge_found('ctl_dremote', run_vol(cdir, 'dremotectl')))
+                                recs))
+        skipped = cc.text(cdir, 'dremote.skipped', must=False)
+        if skipped is not None:
+            for k in ('here_dremote', 'ctl_dremote'):
+                rep.put(k, 'ERROR', f'not run: {cc.flat(skipped)[:200]}')
+        else:
+            run = run_vol(cdir, 'dremote')
+            remote = [cc.text(cdir, f'remote-dremote.{w}') for w in ('before', 'after')]
+            before = read_listing(cc.text(cdir, 'clone-dremote.before'))
+            try:
+                # A clone the course did not run is judge_remote's FAILED.
+                recs = (None, None) if run is None else records(cdir, 'dremote', before, run['dir'])
+            except RigError as e:
+                rep.put('here_dremote', 'ERROR', str(e))
+            else:
+                rep.put(*judge_remote(run, before, (remote[0], None if remote[1] == 'absent\n' else remote[1]),
+                                      clone_of(cdir, 'dremote-0', 'dremote', f'clr-mb-{name}'),
+                                      clone_of(cdir, 'dremote', 'dremote', f'clr-mb-{name}'), recs,
+                                      cc.text(cdir, 'man-dremote.out', must=False)))
+            rep.put(*judge_found('ctl_dremote', run_vol(cdir, 'dremotectl'),
+                                 read_bytes(cdir, 'man-dremotectl.out'), f['manifest']))
         rep.put(*judge_run('wunit_made_after', run_vol(cdir, 'wunitok'), 'made'))
         run = run_vol(cdir, 'empty')
         line = judge_refused('empty_refused', run, pins_ct0)

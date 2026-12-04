@@ -252,7 +252,7 @@ is "clrefuse: each spoiled manifest put before its clone, the good one put back 
 # dremote and dnoplace (#221) after dother: both need manback's
 # directory as it was made.
 is "clrefuse: manback judged, then dother, dremote, the record of dnoplace, dnoplace, dcreate, dstray, the pool, wunit, the pool destroyed, wunitok" \
-    "$(order_of rec_clrefuse '^    (clone_run (manback|dremotectl)|if \[ "\$\(cat "\$CDIR/clone-manback.rc"\)"|clone_refused_here|S3_ENDPOINT=\$ep clone_run dremote |clone_noplace_record|clone_wunit_pool|z 120 zpool destroy|clone_run wunitok)' | sed 's/if /judged /')" \
+    "$(order_of rec_clrefuse '^    (    )?(clone_run (manback|dremotectl)|if \[ "\$\(cat "\$CDIR/clone-manback.rc"\)"|clone_refused_here|S3_ENDPOINT=\$ep clone_run dremote |clone_noplace_record|clone_wunit_pool|z 120 zpool destroy|clone_run wunitok)' | sed 's/if /judged /')" \
     "clone_run judged clone_refused_here S3_ENDPOINT=\$ep clone_run clone_noplace_record clone_refused_here clone_refused_here clone_refused_here clone_wunit_pool clone_refused_here z clone_run "
 is "clrefuse: the refusals' labels, in order" \
     "$(body_of rec_clrefuse | grep -oE 'clone_refused_here [a-z]+' | sed 's/.* //' | tr '\n' ' ')" \
@@ -262,32 +262,84 @@ is "clrefuse: dother into manback's directory, wunit and wunitok under one volum
 is "clrefuse: dremote asks manback's clone in manback's directory under another endpoint name, with --manifest-out, node B's facts before and after, then the control" \
     "$(body_of rec_clrefuse | grep -E 'clone_facts dremote|clone_run dremote|remote-dremote|record-dremote|man-dremote' | sed -E 's/^ +//; s/ \|\|.*//; s/ 2>.*//')" \
     "cp \"\$WORK/k-r-mb/remote\" \"\$CDIR/remote-dremote.before\"
-rm -f \"\$CDIR/record-dremote.before\" \"\$CDIR/man-dremote.out\"
+rm -f \"\$CDIR/record-dremote.before\" \"\$CDIR/man-dremote.out\" \"\$CDIR/man-dremotectl.out\"
 [ ! -f \"\$WORK/k-r-mb/clone\" ]
 clone_facts dremote-0 \"clr-mb-\$NAME\"
 S3_ENDPOINT=\$ep clone_run dremote \"clr-mb-\$NAME\" \"\$WORK/k-r-mb\" --manifest-out \"\$CDIR/man-dremote.out\"
 cp \"\$WORK/k-r-mb/remote\" \"\$CDIR/remote-dremote.after\"
 clone_facts dremote \"clr-mb-\$NAME\"
-clone_run dremotectl \"clr-mb-\$NAME\" \"\$WORK/k-r-mb\""
+clone_run dremotectl \"clr-mb-\$NAME\" \"\$WORK/k-r-mb\" --manifest-out \"\$CDIR/man-dremotectl.out\""
 is "clrefuse: dremote keeps manback's record before its run" \
     "$(body_of rec_clrefuse | grep -c 'cp "\$WORK/k-r-mb/clone" "\$CDIR/record-dremote.before"$')" 1
-# The endpoint (#225's review, S1): 127.0.0.1 asked as localhost, and
-# the run, a function, given it for its own call alone.
+# The endpoint (#225's review, S1; Astra on a2bea50): the same store
+# under another name. 127.0.0.1 as localhost and back; any other host as
+# its first IPv4 address (getent faked); nothing where there is none.
+other_ep() { # endpoint [getent's output] -> clone_other_endpoint's
+    in_course "
+    # shellcheck disable=SC2329
+    getent() { [ \"\$1 \$2\" = 'ahostsv4 minio' ] || [ \"\$1 \$2\" = 'ahostsv4 10.1.2.3' ] || return 2; printf '%s' '$2'; }
+    clone_other_endpoint '$1'; echo ."
+}
+is "clone_other_endpoint: 127.0.0.1 as localhost, the port and path kept" \
+    "$(other_ep http://127.0.0.1:9000/p | tr '\n' ' ')" "http://localhost:9000/p . "
+is "clone_other_endpoint: localhost as 127.0.0.1" "$(other_ep https://localhost:9000 | tr '\n' ' ')" \
+    "https://127.0.0.1:9000 . "
+is "clone_other_endpoint: another host as its first IPv4 address" \
+    "$(other_ep http://minio:9000 '10.1.2.3       STREAM minio
+10.1.2.3       DGRAM
+10.9.9.9       STREAM
+' | tr '\n' ' ')" "http://10.1.2.3:9000 . "
+is "clone_other_endpoint: a host with no address: nothing" "$(other_ep http://minio:9000 '' | tr '\n' ' ')" ". "
+is "clone_other_endpoint: a host that does not resolve: nothing" "$(other_ep http://nowhere:9000 | tr '\n' ' ')" ". "
+is "clone_other_endpoint: an address that is its own: nothing" \
+    "$(other_ep http://10.1.2.3:9000 '10.1.2.3 STREAM 10.1.2.3' | tr '\n' ' ')" ". "
+is "clone_other_endpoint: no scheme: nothing, though the host has an address" \
+    "$(other_ep minio:9000 '10.1.2.3 STREAM minio' | tr '\n' ' ')" ". "
+# The pair's block, run: the endpoint asked under its other name, the
+# control under the course's own, each with --manifest-out of its own.
+dremote_block() { body_of rec_clrefuse | sed -n '/^    ep=\$(clone_other_endpoint/,/^    fi$/p'; }
+is "clrefuse: the pair's block is found" "$(dremote_block | sed -n '1p;$p' | tr '\n' '|')" \
+    '    ep=$(clone_other_endpoint "$S3_ENDPOINT")|    fi|'
 reset
+mkdir -p "$T/w/k-r-mb"
+printf 'skyzfs-remote 1\n' > "$T/w/k-r-mb/remote"
 in_course "
+    # shellcheck disable=SC2329
+    clone_facts() { :; }
     S3_ENDPOINT=http://127.0.0.1:9000
-    $(body_of rec_clrefuse | grep -E '^    ep=|^    \[ "\$ep" != "\$S3_ENDPOINT" \]')
-    S3_ENDPOINT=\$ep clone_run dremote v \"\$WORK/d\" --manifest-out \"\$CDIR/man-dremote.out\"
-    clone_run dremotectl v \"\$WORK/d\"" > "$T/out" 2>&1
+    $(dremote_block)" > "$T/out" 2>&1
 is "clrefuse: dremote asks the course's endpoint as localhost, and the control the course's own" \
-    "$(grep -oE -- '--endpoint [^ ]+' "$T/clone-calls" | tr '\n' ' ')" \
-    "--endpoint http://localhost:9000 --endpoint http://127.0.0.1:9000 "
+    "$(grep -oE -- '--endpoint [^ ]+|--manifest-out [^ ]+' "$T/clone-calls" | sed "s|$T/r/k/||" | tr '\n' ' ')" \
+    "--endpoint http://localhost:9000 --manifest-out man-dremote.out --endpoint http://127.0.0.1:9000 --manifest-out man-dremotectl.out "
+is "clrefuse: with another name, no dremote.skipped" "$([ -e "$T/r/k/dremote.skipped" ] && echo there)" ""
+# With no other name: neither runs, dremote.skipped says why, the course
+# goes on, and a dremote.skipped of an earlier run is taken away first.
 reset
-is "clrefuse: an endpoint with no 127.0.0.1 is the rig's error" \
-    "$(in_course "
+mkdir -p "$T/w/k-r-mb"
+printf 'skyzfs-remote 1\n' > "$T/w/k-r-mb/remote"
+in_course "
+    # shellcheck disable=SC2329
+    clone_facts() { echo facts; }
+    # shellcheck disable=SC2329
+    getent() { return 2; }
     S3_ENDPOINT=http://minio:9000
-    $(body_of rec_clrefuse | grep -E '^    ep=|^    \[ "\$ep" != "\$S3_ENDPOINT" \]')
-    echo went on" | cut -c1-40)" "rig_error the course's endpoint http://m"
+    $(dremote_block)
+    echo went on" > "$T/out" 2>&1
+is "clrefuse: no other name: neither runs, dremote.skipped says why, and the course goes on" \
+    "$([ -e "$T/clone-calls" ] && echo ran)|$(cat "$T/r/k/dremote.skipped")|$(tr '\n' ' ' < "$T/out")" \
+    "|no other name for the course's endpoint http://minio:9000|went on "
+reset
+mkdir -p "$T/w/k-r-mb"
+printf 'skyzfs-remote 1\n' > "$T/w/k-r-mb/remote"
+echo old > "$T/r/k/dremote.skipped"
+in_course "
+    # shellcheck disable=SC2329
+    clone_facts() { :; }
+    S3_ENDPOINT=http://localhost:9000
+    $(dremote_block)" > "$T/out" 2>&1
+is "clrefuse: an earlier dremote.skipped is taken away" "$([ -e "$T/r/k/dremote.skipped" ] && echo there)" ""
+is "clrefuse: the remote check comes before the pair's block" \
+    "$(order_of rec_clrefuse '^    (if \[ ! -f "\$WORK/k-r-mb/remote" \]|ep=\$\(clone_other_endpoint)' | tr '\n' ' ')" "if ep=\$(clone_other_endpoint "
 is "clrefuse: dnoplace's record is manback's, in a directory of its own, under dnoplace's name" \
     "$(body_of rec_clrefuse | grep -cE 'clone_noplace_record "clr-np-\$NAME" "\$WORK/k-r-mb/clone" "\$WORK/k-r-np"$|clone_refused_here dnoplace "clr-np-\$NAME" "\$WORK/k-r-np"$')" 2
 # clone_noplace_record, run: the name and its id replaced, the rest kept;
