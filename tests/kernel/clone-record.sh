@@ -69,9 +69,12 @@
 #   clone-LABEL.before: what it held before, for the refusals of what a
 #   directory holds; wunit-bsize.txt: the block the ZFS dataset's
 #   statfs gives; help.txt: the help, where it has no clone block;
+#   remote-dremote.{before,after}: manback's file `remote` around the
+#   run dremote (`absent` after where it is gone);
 # - record-LABEL.txt: the file `clone` of a clone made;
 # - of-LABEL.txt, log-LABEL.txt(.rc), pins-LABEL.txt: node B's clone-of
-#   and log of the clone, and the pins of snap/ct, after it;
+#   and log of the clone, and the pins of snap/ct, after it (dremote-0:
+#   before the run dremote);
 #   of-source.txt: clone-of of cut-NAME (its id);
 # - snaprow-ct.txt, manifest-ct.bucket: node B's snap-row of ct and the
 #   manifest it read; seed-row.txt; source-row-end.txt;
@@ -139,6 +142,19 @@ clone_refused_here() {
     if [ -e "$3" ]; then ls -A "$3" > "$CDIR/clone-$1.before"; else echo absent > "$CDIR/clone-$1.before"; fi
     clone_run "$1" "$2" "$3"
     clone_facts "$1" "$2"
+}
+# VOLUME RECORD DIR: DIR made anew holding RECORD, a clone's file
+# `clone`, with its volume and volume-id lines changed to VOLUME's.
+clone_noplace_record() {
+    local id
+    id=$(nodeb clone-of --volume "$1" 2> "$CDIR/noplace-id.err" | awk -F '\t' '$1 == "volume" { print $2 }')
+    [[ "$id" =~ ^[0-9A-HJKMNP-TV-Z]{26}$ ]] || rig_error "node B gave no volume id of $1: $id $(tail -n 2 "$CDIR/noplace-id.err")"
+    rm -rf "$3"
+    mkdir -p "$3"
+    sed -e "s/^volume .*/volume $1/" -e "s/^volume-id .*/volume-id $id/" "$2" > "$3/clone" \
+        || rig_error "writing the record of $1 failed"
+    grep -qx "volume $1" "$3/clone" && grep -qx "volume-id $id" "$3/clone" \
+        || rig_error "the record written for $1 does not name it"
 }
 # A pool of its own on a file, with one dataset mounted at WUNIT_MNT
 # whose recordsize is 128K: ZFS gives the recordsize as the file
@@ -444,6 +460,26 @@ rec_clrefuse() {
     # unit can be. Then the last one's command into a good directory: it
     # must make the clone, since nothing of it was placed.
     clone_refused_here dother "clr-do-$NAME" "$WORK/k-r-mb"
+    # The same finished clone asked of another bucket: its file `remote`
+    # names the course's, so it is refused before the place, from what the
+    # directory holds (#221, 389a975). A daemon that went on to the place
+    # would be refused there for another reason (that bucket does not
+    # exist). The directory, `remote` and what the course's bucket holds
+    # of the clone must be as they were.
+    ls -A "$WORK/k-r-mb" > "$CDIR/clone-dremote.before"
+    cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.before" || rig_error "manback's directory holds no file remote"
+    clone_facts dremote-0 "clr-mb-$NAME"
+    S3_BUCKET="$S3_BUCKET-elsewhere" clone_run dremote "clr-mb-$NAME" "$WORK/k-r-mb"
+    cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.after" 2>/dev/null || echo absent > "$CDIR/remote-dremote.after"
+    clone_facts dremote "clr-mb-$NAME"
+    # A record of this clone's name, source and snapshot, alone in its
+    # directory, as a run cut off before its volume leaves it, for a clone
+    # that is not in the bucket asked (removed, or placed elsewhere): the
+    # place only finds (#221), so it is refused with nothing pinned or
+    # made. The record is manback's with the name and its volume id
+    # changed to clr-np's (node B gives the id of a name).
+    clone_noplace_record "clr-np-$NAME" "$WORK/k-r-mb/clone" "$WORK/k-r-np"
+    clone_refused_here dnoplace "clr-np-$NAME" "$WORK/k-r-np"
     rm -rf "$WORK/k-r-cr" "$WORK/k-r-st" "$WORK/k-r-wu"
     timeout 90 "$SKYZFSD" create --dir "$WORK/k-r-cr" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
         > "$CDIR/create-here.log" 2>&1 \
@@ -458,7 +494,7 @@ rec_clrefuse() {
     WUNIT_UP=""
     rm -f "$WORK/k-wu.img"
     clone_run wunitok "clr-wu-$NAME" "$WORK/k-r-wu"
-    rm -rf "$WORK/k-r-cr" "$WORK/k-r-st" "$WORK/k-r-wu"
+    rm -rf "$WORK/k-r-cr" "$WORK/k-r-st" "$WORK/k-r-wu" "$WORK/k-r-np"
     CLONE_SNAP=$CLONE_T0 clone_run empty "clr-e0-$NAME" "$WORK/k-r-e0"
     CLONE_SNAP=$CLONE_T0 clone_run emptyok "clr-e-$NAME" "$WORK/k-r-e" --without-manifest --manifest-out "$CDIR/man-emptyok.out"
     rm -rf "$WORK/k-r-e"

@@ -232,14 +232,38 @@ is "clrefuse: each spoiled manifest put before its clone, the good one put back 
 # dother is refused into its directory; the 128K pool made before the
 # write unit's refusal and destroyed before the same command into a good
 # directory (#219's review, N9 and S1).
-is "clrefuse: manback judged, then dother, dcreate, dstray, the pool, wunit, the pool destroyed, wunitok" \
-    "$(order_of rec_clrefuse '^    (clone_run manback|if \[ "\$\(cat "\$CDIR/clone-manback.rc"\)"|clone_refused_here|clone_wunit_pool|z 120 zpool destroy|clone_run wunitok)' | sed 's/if /judged /')" \
-    "clone_run judged clone_refused_here clone_refused_here clone_refused_here clone_wunit_pool clone_refused_here z clone_run "
+# dremote and dnoplace (#221) after dother: both need manback's
+# directory as it was made.
+is "clrefuse: manback judged, then dother, dremote, the record of dnoplace, dnoplace, dcreate, dstray, the pool, wunit, the pool destroyed, wunitok" \
+    "$(order_of rec_clrefuse '^    (clone_run manback|if \[ "\$\(cat "\$CDIR/clone-manback.rc"\)"|clone_refused_here|S3_BUCKET="\$S3_BUCKET-elsewhere" clone_run dremote|clone_noplace_record|clone_wunit_pool|z 120 zpool destroy|clone_run wunitok)' | sed 's/if /judged /')" \
+    "clone_run judged clone_refused_here S3_BUCKET=\"\$S3_BUCKET-elsewhere\" clone_noplace_record clone_refused_here clone_refused_here clone_refused_here clone_wunit_pool clone_refused_here z clone_run "
 is "clrefuse: the refusals' labels, in order" \
     "$(body_of rec_clrefuse | grep -oE 'clone_refused_here [a-z]+' | sed 's/.* //' | tr '\n' ' ')" \
-    "dother dcreate dstray wunit "
+    "dother dnoplace dcreate dstray wunit "
 is "clrefuse: dother into manback's directory, wunit and wunitok under one volume name" \
     "$(body_of rec_clrefuse | grep -cE 'clone_refused_here dother "clr-do-\$NAME" "\$WORK/k-r-mb"$|clone_refused_here wunit "clr-wu-\$NAME"|clone_run wunitok "clr-wu-\$NAME"')" 3
+is "clrefuse: dremote asks manback's clone in manback's directory of another bucket, with node B's facts before and after" \
+    "$(body_of rec_clrefuse | grep -E 'clone_facts dremote|clone_run dremote|remote-dremote' | sed -E 's/^ +//; s/ \|\|.*//; s/ 2>.*//')" \
+    "cp \"\$WORK/k-r-mb/remote\" \"\$CDIR/remote-dremote.before\"
+clone_facts dremote-0 \"clr-mb-\$NAME\"
+S3_BUCKET=\"\$S3_BUCKET-elsewhere\" clone_run dremote \"clr-mb-\$NAME\" \"\$WORK/k-r-mb\"
+cp \"\$WORK/k-r-mb/remote\" \"\$CDIR/remote-dremote.after\"
+clone_facts dremote \"clr-mb-\$NAME\""
+is "clrefuse: dnoplace's record is manback's, in a directory of its own, under dnoplace's name" \
+    "$(body_of rec_clrefuse | grep -cE 'clone_noplace_record "clr-np-\$NAME" "\$WORK/k-r-mb/clone" "\$WORK/k-r-np"$|clone_refused_here dnoplace "clr-np-\$NAME" "\$WORK/k-r-np"$')" 2
+# clone_noplace_record, run: the name and its id replaced, the rest kept;
+# no id from node B is the rig's error.
+reset
+printf 'skyzfs-clone 1\nvolume clr-mb-x\nvolume-id 01ARZ3NDEKTSV4RRFFQ69G5FAV\nsource cut-x\nsnapshot ct\n' > "$T/rec"
+in_course "
+    nodeb() { [ \"\$1 \$2 \$3\" = 'clone-of --volume clr-np-x' ] && printf 'volume\t01BX5ZZKBKACTAV9WEVGEMMVRZ\nsuperblock\tnone\n'; }
+    clone_noplace_record clr-np-x \"$T/rec\" \"$T/np\"; echo ended" > "$T/out" 2>&1
+is "clone_noplace_record: the record with the name and node B's id of it" "$(cat "$T/np/clone" 2>&1)" \
+    "$(printf 'skyzfs-clone 1\nvolume clr-np-x\nvolume-id 01BX5ZZKBKACTAV9WEVGEMMVRZ\nsource cut-x\nsnapshot ct')"
+in_course "
+    nodeb() { printf 'volume\tnot-an-id\n'; }
+    clone_noplace_record clr-np-x \"$T/rec\" \"$T/np\"; echo ended" > "$T/out" 2>&1
+is "clone_noplace_record: no id from node B is the rig's error" "$(grep -c 'rig_error node B gave no volume id of clr-np-x' "$T/out")|$(grep -c ended "$T/out")" "1|0"
 is "the recorder destroys the 128K pool if a course ends with it" \
     "$(grep -c 'WUNIT_UP:-}" \] || lim 60 zpool destroy -f "\$WUNIT_POOL"' "$CUT")" 1
 is "clrefuse: the empty ct0 refused as clr-e0, made as clr-e with --without-manifest" \
