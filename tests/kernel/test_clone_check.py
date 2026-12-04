@@ -1174,6 +1174,13 @@ class Refuse(unittest.TestCase):
                 return {k: (got.get(k), d.why.get(k, '')) for k in ('here_dremote', 'ctl_dremote')}
             finally:
                 d.close()
+        A, B = 'a' * 64, 'b' * 64
+
+        def stops(d, rows, err0, err):
+            remote_refused(d, log0=rows, log=rows)
+            for f, e in (('log-dremote-0', err0), ('log-dremote', err)):
+                d.put(f'{f}.rc', '4\n')
+                d.put(f'{f}.err', e + '\n')
         one, other = log_text([(H[1], None, None)]), log_text([(H[2], None, None)])
         two = log_text([(H[3], H[1], None), (H[1], None, None)])
         for how, change, want in (
@@ -1203,7 +1210,22 @@ class Refuse(unittest.TestCase):
                  lambda d: (remote_refused(d, log0=''), d.put('log-dremote-0.rc', '4\n')), 'FAILED'),
                 ('both stopped with nothing printed',
                  lambda d: (remote_refused(d, log0='', log=''), d.put('log-dremote-0.rc', '4\n'),
-                            d.put('log-dremote.rc', '4\n')), 'ERROR')):
+                            d.put('log-dremote.rc', '4\n')), 'ERROR'),
+                # Astra on ba16ac4: at the same depth, what node B named
+                # where it stopped is compared where both name one.
+                ('both stopped with nothing printed, another commit named',
+                 lambda d: stops(d, '', f'the commit {A} is not there', f'the commit {B} is not there'), 'FAILED'),
+                ('both stopped with the same rows, the same commit in another condition',
+                 lambda d: stops(d, two, f'the commit {A} is not there', f'the commit {A} holds bytes of another hash'),
+                 'FAILED'),
+                ('both stopped with the same rows, the same commit and condition',
+                 lambda d: stops(d, two, f'x: the commit {A} does not decode: short',
+                                 f'the commit {A} does not decode: another reason'), 'ERROR'),
+                ('both stopped with the same rows, the one after names nothing',
+                 lambda d: stops(d, two, f'the commit {A} is not there', 'node B: a read failed'), 'ERROR'),
+                ('both stopped with the same rows, the one before names two',
+                 lambda d: stops(d, two, f'the commit {A} is not there; the commit {B} is not there',
+                                 f'the commit {B} is not there'), 'ERROR')):
             lines = got(change)
             v, line = lines['here_dremote']
             self.assertEqual(v, want, (how, line))
@@ -1211,6 +1233,7 @@ class Refuse(unittest.TestCase):
             if want == 'FAILED':
                 self.assertIn('what the bucket holds of clr-mb-clrefuse changed', line, how)
                 self.assertIn('are not the first of the' if 'head' in how and 'same head' not in how
+                              else 'but said the commit' if 'named' in how or 'condition' in how
                               else 'and then stopped (exit 4), and ', line, how)
             self.assertEqual(lines['ctl_dremote'][0], 'ok', how)
 

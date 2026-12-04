@@ -203,6 +203,18 @@ REMOTE_WHY = re.compile(r"holds this clone's volume, but its place in object sto
                         r"Nothing was done")
 # The daemon's sentence of a kept clone: `The clone {remote} is in object storage, ...`, where Remote's Display is
 # `volume NAME (ID) in bucket B at E` (bins/skyzfsd/src/remote.rs; #225's review, B2).
+# What node B says where its log stops (exit 4): the commit and the
+# condition (skyzfs-nodeb's log, `unreadable`).
+NODEB_STOP = re.compile(r'the commit ([0-9a-f]{64}) (is not there|holds bytes of another hash|does not decode)')
+
+
+def stop_point(err):
+    """The commit and the condition node B named where its log stopped, from what it said; None where it named
+    none, or more than one."""
+    found = set(NODEB_STOP.findall(err))
+    return found.pop() if len(found) == 1 else None
+
+
 KEPT_SAID = re.compile(r'The clone volume \S+ \(\S+\) in bucket \S+ at \S+ is in object storage')
 # The block the ZFS dataset of wunit must give: above the largest write
 # unit (65536), or the case shows nothing of the check.
@@ -480,7 +492,7 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
     if run is None:
         return key, 'FAILED', 'the course did not run this clone'
     unread = list(unread)
-    printed0 = None
+    printed0 = why0 = None
     if g0 is not None and 'log_stopped' in g0:
         # No whole log to hold the one after against (Astra's two stopped
         # logs on cee245a stay the rig's error), but the rows node B
@@ -489,7 +501,8 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
         unread.append(f'node B\'s log of {g0["vol"]} before the run ended 4, a commit it could not read: '
                       f'{g0["log_stopped"]}')
         printed0 = g0.get('log')
-        g0 = {k: v for k, v in g0.items() if k not in ('log', 'log_stopped')}
+        why0 = g0.get('log_why')
+        g0 = {k: v for k, v in g0.items() if k not in ('log', 'log_stopped', 'log_why')}
     if g0 is not None and (('log' in g0 and not g0['log'])
                            or ('pins' in g0 and f'clone:{g0["vol"]}' not in g0['pins'])):
         return key, 'FAILED', f'{g0["vol"]} had no head or no pin in the bucket before: the case shows nothing'
@@ -548,6 +561,13 @@ def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, 
             # 3604d7e). Only identical partial reads stay the rig's error.
             wrong.append(f'what the bucket holds of {g["vol"]} changed: node B read {len(printed0)} commits before '
                          f'the run and then stopped (exit 4), and {said("log", g)} after')
+        elif why0 is not None and g.get('log_why') is not None and why0 != g['log_why']:
+            # The same rows and the same depth, but node B named another
+            # commit, or another condition of it, where it stopped (Astra on
+            # ba16ac4). Where it named none the line stays the rig's error.
+            wrong.append(f'what the bucket holds of {g["vol"]} changed: node B stopped after the same '
+                         f'{len(printed0)} commits both times, but said the commit {why0[0]} {why0[1]} before the run '
+                         f'and the commit {g["log_why"][0]} {g["log_why"][1]} after')
     if changed:
         wrong.append(f'what the bucket holds of {g["vol"]} changed: '
                      + ', '.join(said(k, g0) for k in changed) + ' before; '
@@ -698,7 +718,9 @@ def bucket_facts(cdir, facts, vol, unread):
                     # The status is the finding; what node B said is read
                     # on its own (Astra on 799357d).
                     try:
-                        stopped = cc.flat(cc.text(cdir, f'log-{facts}.err', must=False) or '')[-200:]
+                        said_err = cc.text(cdir, f'log-{facts}.err', must=False) or ''
+                        stopped = cc.flat(said_err)[-200:]
+                        g['log_why'] = stop_point(said_err)
                     except OSError as e:
                         stopped = f'(what node B said, log-{facts}.err, cannot be read: {e})'
             if not got.strip() and stopped is None:
