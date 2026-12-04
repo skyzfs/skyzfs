@@ -119,6 +119,22 @@ KILL_LEFT = {
 BUCKET = ('pin', 'superblock', 'clone_base', 'head')
 FOUND_HERE = ', its volume on this node found as the same command left it'
 REFUSED = ('other', 'self', 'nosnap', 'othersnap', 'manlen', 'manhash')
+# The reason each of clrefuse's refusals must give, in the daemon's words
+# (bins/skyzfsd/src/clone.rs). A refusal for any other reason, a store
+# that did not answer among them, shows nothing of the check the case is
+# named for, even with exit 1, nothing made and no pin.
+REFUSED_WHY = {
+    'other': re.compile(r"is not a clone\. The name is another volume's"),
+    'self': re.compile(r"is the snapshot's own volume"),
+    'nosnap': re.compile(r'is not published: there is no ref'),
+    'othersnap': re.compile(r'is a clone of another volume or snapshot'),
+    'manlen': re.compile(r'the manifest of .* holds (\d+) bytes, and its row says (\d+)'),
+    'manhash': re.compile(r'the manifest of .* does not have the hash its row records'),
+}
+# What the course records of a start with object storage down
+# (start-1.txt, start-ctl.txt): anything else is the rig's own error.
+STARTS = {'ready': 'came ready and said nothing of the rings', 'rings': 'said it could not read the labels\' rings',
+          'none': 'was not ready in time', 'ended': 'ended'}
 T = 'ct'
 HEX64 = cc.HEX64
 RigError = cc.RigError
@@ -275,14 +291,20 @@ def judge_reads(key, got, err, want):
     return key, 'ok', f'{len(want)} files, each as the manifest has it'
 
 
-def judge_refused(key, run, pins):
+def judge_refused(key, run, pins, why=None):
     """A clone that must be refused: ended 1, nothing in its directory, its holder pinning nothing (PINS: the
-    holders of the snapshot it asked for)."""
+    holders of the snapshot it asked for), and where WHY (a pattern) is given, for that reason."""
     if run is None:
         return key, 'FAILED', 'the course did not run this clone'
     wrong = []
     if run['rc'] != 1:
         wrong.append(f'ended {run["rc"]}, not 1')
+    elif why is not None:
+        m = why.search(cc.flat(run['err']))
+        if m is None:
+            wrong.append('refused, but not for the reason the case is named for')
+        elif m.groups() and m.group(1) == m.group(2):
+            wrong.append(f'refused for a length of {m.group(1)} bytes that is the row\'s own')
     if run['dir'] is not None:
         wrong.append(f'its directory holds {run["dir"]}')
     holder = f'clone:{run["vol"]}'
@@ -411,14 +433,18 @@ def judge_kept(step, kill_rec, rerun_rec):
 def judge_plain(f):
     """clplain's lines but the node B ones."""
     out = []
-    starts = {'ready': 'came ready and said nothing of the rings', 'rings': 'said it could not read the labels\' rings',
-              'none': 'was not ready in time', 'ended': 'ended'}
     s1, sc = f['start_1'], f['start_ctl']
-    out.append(('labels_present', 'ok' if s1 == 'ready' else 'FAILED',
-                f'serve 1 of the clone, with object storage down, {starts.get(s1, s1)}'))
-    out.append(('ctl_labels_absent', 'FAILED' if sc == 'ready' else 'CAUGHT',
-                f'a cache volume of the source\'s head, with object storage down, {starts.get(sc, sc)}'
-                + (': the check cannot tell a start that needs the store' if sc == 'ready' else '')))
+    if s1 not in STARTS:
+        out.append(('labels_present', 'ERROR', f'start-1.txt says {s1!r}, not one of {", ".join(STARTS)}'))
+    else:
+        out.append(('labels_present', 'ok' if s1 == 'ready' else 'FAILED',
+                    f'serve 1 of the clone, with object storage down, {STARTS[s1]}'))
+    if sc not in STARTS:
+        out.append(('ctl_labels_absent', 'ERROR', f'start-ctl.txt says {sc!r}, not one of {", ".join(STARTS)}'))
+    else:
+        out.append(('ctl_labels_absent', 'FAILED' if sc == 'ready' else 'CAUGHT',
+                    f'a cache volume of the source\'s head, with object storage down, {STARTS[sc]}'
+                    + (': the check cannot tell a start that needs the store' if sc == 'ready' else '')))
     st = f['end']
     up, whole = cc.num(st, 'uploaded'), cc.num(st, 'uploaded_whole')
     zeros = st.get('upload_zero_blocks')
@@ -557,7 +583,7 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
         pins_ct0 = read_pins(cc.text(cdir, 'pins-refuse0.txt'))
         for label in REFUSED:
             rep.put(*judge_refused(f'refused_{label}', run_vol(cdir, label),
-                                   pins_ct2 if label == 'othersnap' else pins_ct))
+                                   pins_ct2 if label == 'othersnap' else pins_ct, REFUSED_WHY[label]))
         run = run_vol(cdir, 'manback')
         line = judge_run('ctl_manifest_back', run, 'made')
         if line[1] == 'ok':

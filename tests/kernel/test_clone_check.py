@@ -164,10 +164,30 @@ def kill(hook=True, may_wait=False):
     return d
 
 
+# Each refusal's words as the daemon gave them in run 47258761744, with
+# the volume and bucket cut.
+WHY = {
+    'other': "the volume oth-clrefuse in object storage is not a clone. The name is another volume's.",
+    'self': "the volume cut-clrefuse in object storage is the snapshot's own volume: a clone needs a name of its own.",
+    'nosnap': 'the snapshot nosuch of cut-clrefuse is not published: there is no ref.',
+    'othersnap': "the volume clr-a-clrefuse in object storage is a clone of another volume or snapshot. "
+                 "The name is another volume's.",
+    'manlen': 'the manifest of the snapshot ct of cut-clrefuse holds 832 bytes, and its row says 831: it is not the '
+              'one the publish wrote.',
+    'manhash': 'the manifest of the snapshot ct of cut-clrefuse does not have the hash its row records: it is not '
+               'the one the publish wrote.',
+}
+
+
+def refused_err(label, why):
+    return f'skyzfsd: /w/{label}: not cloned: volume clr-{label} (ID) in bucket B at E: {why} Nothing was made in ' \
+           f'/w/{label}\n'
+
+
 def refuse():
     d = Dir('clrefuse')
     for label in kc.REFUSED:
-        d.run(label, f'clr-{label}', 1, err=f'{label}: not cloned: refused')
+        d.run(label, f'clr-{label}', 1, err=refused_err(label, WHY[label]))
     d.made('manback', 'clr-mb-clrefuse', H[1], facts='refuse', pins={'clone:clr-mb-clrefuse', 'clone:clr-a-clrefuse'})
     d.put('pins-refuse2.txt', 'pin\tnone\n')
     d.run('empty', 'clr-e0-clrefuse', 1, err='ct0 has no ZFS manifest: --without-manifest clones it all the same')
@@ -305,6 +325,18 @@ class Plain(unittest.TestCase):
         for start in ('rings', 'none', 'ended'):
             self.d.put('start-1.txt', f'{start}\n')
             self.failed('labels_present')
+
+    def test_a_start_the_course_does_not_record_is_the_rigs_error(self):
+        for fn, key in (('start-ctl.txt', 'ctl_labels_absent'), ('start-1.txt', 'labels_present')):
+            for said in ('', 'arbitrary', 'Ready'):
+                d = plain()
+                try:
+                    d.put(fn, f'{said}\n')
+                    v = d.judge()
+                    self.assertEqual(v[key], 'ERROR', (fn, said))
+                    self.assertEqual([k for k, x in v.items() if x not in ('ok', 'CAUGHT')], [key], (fn, said))
+                finally:
+                    d.close()
 
     def test_control_not_caught(self):
         self.d.put('start-ctl.txt', 'ready\n')
@@ -576,11 +608,34 @@ class Refuse(unittest.TestCase):
                 finally:
                     d.close()
 
+    def test_each_refusal_for_its_own_reason(self):
+        # Exit 1, nothing made and no pin, but for another case's reason
+        # or a store that did not answer: the case shows nothing.
+        timeout = 'reading the manifest of the snapshot ct of cut-clrefuse: a request to http://127.0.0.1:9000 ' \
+                  'timed out after 30 s'
+        for label in kc.REFUSED:
+            for why in [timeout] + [WHY[x] for x in kc.REFUSED if x != label]:
+                d = refuse()
+                try:
+                    d.run(label, f'clr-{label}', 1, err=refused_err(label, why))
+                    v = d.judge()
+                    self.assertEqual([k for k, x in v.items() if x == 'FAILED'], [f'refused_{label}'], (label, why))
+                finally:
+                    d.close()
+
+    def test_a_length_refusal_names_two_lengths(self):
+        d = refuse()
+        try:
+            d.run('manlen', 'clr-manlen', 1, err=refused_err('manlen', WHY['manlen'].replace('832', '831')))
+            self.assertEqual(d.judge()['refused_manlen'], 'FAILED')
+        finally:
+            d.close()
+
     def test_a_pin_of_another_snapshot_is_not_othersnaps(self):
         d = refuse()
         try:
             # clr-a pins ct (made first); othersnap asks ct2 under that name.
-            d.run('othersnap', 'clr-a-clrefuse', 1)
+            d.run('othersnap', 'clr-a-clrefuse', 1, err=refused_err('othersnap', WHY['othersnap']))
             self.assertEqual(d.judge()['refused_othersnap'], 'ok')
         finally:
             d.close()
