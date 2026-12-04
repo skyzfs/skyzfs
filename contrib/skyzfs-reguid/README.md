@@ -76,13 +76,20 @@ Two means, each sufficient alone (cases G and N below):
    `/boot/zfs/zpool.cache` at start. The agent runs the tool through
    `skyzfs-reguid-launch` (`bins/skyzfs-reguid-launch`), which makes
    this root and also gives the tool PID, network and IPC namespaces
-   of its own (it runs as their PID 1) and no capability at all: an
-   empty bounding, permitted, effective, inheritable and ambient set,
-   with `no_new_privs`. It closes every descriptor it inherited above 2
-   and takes only a pipe, a character device or a regular file as 0, 1
-   and 2. The trials here build their own root and do not use the
-   launcher; its own root-only test (`tests/in_namespace.rs` there)
-   runs a probe in its place.
+   of its own (it runs as their PID 1), user and group ids of its own
+   (not 0 and not nobody's, refused while a process holds the user id;
+   the agent's `--reguid-ids`, 65533:65533 by default) with no
+   supplementary group, and no capability at all: an empty bounding,
+   permitted, effective, inheritable and ambient set, with
+   `no_new_privs`. The clone's node and the files the launcher stages
+   are owned by those ids. The tool ends when its launcher does: it
+   takes its ids before `PR_SET_PDEATHSIG`, and the launcher takes the
+   same ids after the start. The launcher closes every descriptor it
+   inherited above 2 and takes only a pipe or the null device as 0, 1
+   and 2 (a terminal too with `--terminal`, for a person who runs it).
+   The trials here build their own root and do not use the launcher;
+   its own root-only test (`tests/in_namespace.rs` there) runs a probe
+   in its place.
 
 And the clone is checked to be the clone: `stat(2)` of the leaf's path
 must give a block device with the device number the tool was given,
