@@ -2388,9 +2388,12 @@ rec_busy() {
 busy_failed() {
     case $1 in
     "zpool export $POOL failed (status "*", still busy after "*" refusals)")
+        # A try that returned before it began (a clock stepped back)
+        # shows no order, as in busy_check (the review of #226, D11).
         if [ -s "$RDIR/busy-released" ] \
-            && awk -v r="$(cat "$RDIR/busy-released")" -v t="${EXPORT_TRY_AT:-}" \
-                'BEGIN { exit !(r ~ /^[0-9]+(\.[0-9]+)?$/ && r + 0 < t + 0) }'; then
+            && awk -v r="$(cat "$RDIR/busy-released")" -v t="${EXPORT_TRY_AT:-}" -v e="${EXPORT_RETURNED_AT:-}" \
+                'BEGIN { n = "^[0-9]+(\\.[0-9]+)?$"
+                         exit !(r ~ n && t ~ n && e ~ n && r + 0 < t + 0 && t + 0 <= e + 0) }'; then
             printf 'busy_exported\t%s, still refused after the holder let go\n' "$1" >> "$RDIR/verdicts.tsv"
             return 1
         fi ;;
@@ -2417,12 +2420,19 @@ busy_failed() {
 # "before the clear" is judged by its return (the review of #226, D10).
 # A try begun before the clear returned that returned after its first
 # mark is neither: the rig's error.
+# FILE: the number it holds, or none.
+busy_mark() {
+    local x
+    x=$(cat "$1" 2>/dev/null) || x=
+    if awk -v x="$x" 'BEGIN { exit !(x ~ /^[0-9]+(\.[0-9]+)?$/) }'; then echo "$x"; else echo none; fi
+}
 busy_check() {
     local d=$2 refused=0 inside=0 rc=0 first held releasing released exported began backward
     [ ! -s "$d/export-busy.tsv" ] || refused=$(grep -c . "$d/export-busy.tsv")
-    held=$(cat "$d/busy-held" 2>/dev/null || echo none)
-    releasing=$(cat "$d/busy-releasing" 2>/dev/null || echo none)
-    released=$(cat "$d/busy-released" 2>/dev/null || echo none)
+    # A mark that is not a number is none (the review of #226, N10).
+    held=$(busy_mark "$d/busy-held")
+    releasing=$(busy_mark "$d/busy-releasing")
+    released=$(busy_mark "$d/busy-released")
     began=none exported=none
     if [ -s "$d/busy-exported" ] && awk -F '\t' 'BEGIN { num = "^[0-9]+(\\.[0-9]+)?$" }
             NR == 1 && NF == 2 && $1 ~ num && $2 ~ num { ok = 1 } END { exit !(ok && NR == 1) }' "$d/busy-exported"; then

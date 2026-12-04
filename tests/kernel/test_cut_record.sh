@@ -984,7 +984,7 @@ is "export_pool: zpool's refusal is in the log" "$(exports_said "$B")" "cannot e
 
 # The busy course (by name only): its check and its hook, on files as
 # the course leaves them.
-bcheck=$(sed -n '/^busy_check() {$/,/^}$/p' "$SCRIPT")
+bcheck=$(sed -n '/^busy_mark() {$/,/^}$/p; /^busy_check() {$/,/^}$/p' "$SCRIPT")
 bfail=$(sed -n '/^busy_failed() {$/,/^}$/p' "$SCRIPT")
 is "busy_check and busy_failed are in the script" "$([ -n "$bcheck" ] && [ -n "$bfail" ] && echo yes)" yes
 # DIR REFUSED HELD RELEASED EXPORTED [RELEASING]: busy_check's status
@@ -1045,6 +1045,15 @@ is "busy_check: the line says between the marks" "$(busy_case g 2 100.0 106.0 10
 is "busy_check: a successful try begun before the clear returned is the rig's error, whenever it returned" \
     "$(BUSY_EXPORT_AT=105.8 busy_case q 2 100.0 106.0 107.0)|$(BUSY_EXPORT_AT=104.0 busy_case q2 2 100.0 106.0 109.0)" \
     "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO "
+# The review of #226, N11: which of the two errors each is.
+is "busy_check: begun before the clear and returned after its first mark is neither; returned before it is before" \
+    "$(BUSY_EXPORT_AT=104.0 busy_case q3 2 100.0 106.0 109.0 >/dev/null; sed -n 2p "$T/busy/q3/results.tsv" | cut -f3 | cut -c1-39)|$(BUSY_EXPORT_AT=104.0 busy_case q4 2 100.0 106.0 105.0 >/dev/null; sed -n 2p "$T/busy/q4/results.tsv" | cut -f3 | cut -c1-12)" \
+    "exported by a try begun 2.0 s before th|exported 0.9"
+# N10: a clear's mark that is not a number is no time, not a PASS.
+# 1e2 is a number to awk (100) and would pass as a clear before the try.
+is "busy_check: an empty or non-numeric busy-released is no time" \
+    "$(busy_case x 2 100.0 '' 107.2 106.0 >/dev/null; sed -n 2p "$T/busy/x/results.tsv" | cut -f1-3 | cut -c1-34)|$(busy_case x2 2 100.0 1e2 107.2 106.0 >/dev/null; sed -n 2p "$T/busy/x2/results.tsv" | cut -f1-3 | cut -c1-34)" \
+    "busy_after_release	ERROR	no time (|busy_after_release	ERROR	no time ("
 is "busy_check: a successful try begun as the clear returned passes, and says when it began and returned" \
     "$(BUSY_EXPORT_AT=106.0 busy_case r 2 100.0 106.0 107.0 >/dev/null; sed -n 2p "$T/busy/r/results.tsv")" \
     "busy_after_release	PASS	exported by a try begun 0.0 s after the holder let go, which returned 1.0 s after it"
@@ -1100,8 +1109,9 @@ is "busy_check: a refusal that returned before it began is not inside the hold" 
 is "busy_check: refusals that all returned before they began are the rig's error" \
     "$(BUSY_AT="107.0" BUSY_BACK="101.0" busy_case w 1 100.0 106.0 108.5)" \
     "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
-# MESSAGE RELEASED [TRY_AT]: busy_failed's status and verdict; the clear
-# returned at 106.0, the last try began at TRY_AT (107.0 by default).
+# MESSAGE RELEASED [TRY_AT [RETURNED_AT]]: busy_failed's status and
+# verdict; the clear returned at 106.0, the last try began at TRY_AT
+# (107.0 by default) and returned at RETURNED_AT (108.0).
 busy_hook() {
     local d=$T/busy/h
     rm -rf "$d"; mkdir -p "$d"
@@ -1111,7 +1121,7 @@ busy_hook() {
         # The last try's return (the review of #226, N9): set as
         # export_pool leaves it, after the clear, so that a rule that read
         # it in place of the try's start would pass a try begun before.
-        POOL=skzcut RDIR=$d EXPORT_TRY_AT=${3-107.0} EXPORT_RETURNED_AT=108.0
+        POOL=skzcut RDIR=$d EXPORT_TRY_AT=${3-107.0} EXPORT_RETURNED_AT=${4-108.0}
         eval "$bfail"
         rc=0; busy_failed "$1" || rc=$?
         echo "$rc|$(cut -f1 "$d/verdicts.tsv" 2>/dev/null)"
@@ -1128,6 +1138,11 @@ is "busy_failed: refused while still held, another failure, another pool: the ri
 is "busy_failed: a last try begun before the clear returned, or at an unknown time: the rig's error" \
     "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 105.9)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 106.0)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes '')" \
     "2|/2|/2|"
+# D11 (the review of #226): a last try that returned before it began, or
+# at no known time, shows no order: the rig's error, as in busy_check.
+is "busy_failed: a last try that returned before it began, or at no known time: the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 106.5)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 '')/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 107.0)" \
+    "2|/2|/1|busy_exported"
 # A clear's time that is not a number (the fifth argument replaces it).
 busy_hook_x() {
     local d=$T/busy/h
