@@ -367,6 +367,8 @@ class Main(unittest.TestCase):
         rc, lines = recording(tamper_kstat=short, name='slog')
         self.assertEqual(rc, 2, lines)
         self.assertNotIn('sessions', lines)
+        # S4 of #229's review: the error is the short row's, not a later one.
+        self.assertTrue(lines['rig_error'][1].startswith("txgs-1.txt: a committed group's row"), lines['rig_error'])
 
     def test_cut_numbers(self):
         rc, lines = recording(numbered(lambda k: k))

@@ -279,15 +279,19 @@ class Sessions(unittest.TestCase):
         self.assertEqual(cut_check.outside_kstat(cs, self.records, {1: [4], 2: [40, 41]}, wrote)[0], 4)
         self.assertEqual(cut_check.outside_kstat(cs, self.records, {1: [4], 2: [40, 41]})[0], 3)
 
-    def test_a_session_whose_every_group_was_excused_is_still_judged(self):
+    def test_a_session_whose_every_group_was_excused_fails(self):
         # Astra on 6ce14af: with no committed group but one that wrote, the
-        # window is that group's, a cut at it fails, and no cut passes.
+        # window is that group's. S5 of #229's review (the lead's ruling):
+        # such a session fails with a cut in that window or with none, since
+        # a create or import commits a group before it returns.
         cs = [cut(1, 4, 1), cut(2, 7, 7)]
         v = cut_check.session_verdicts(cs, self.records, {1: [4], 2: []}, {1: [4], 2: [7]})
-        self.assertEqual([ok for _, ok, _ in v], [True, False])
-        self.assertIn('the cuts give 1 groups, the kstat 0 committed', v[1][2])
-        v = cut_check.session_verdicts(cs[:1], self.records, {1: [4], 2: []}, {1: [4], 2: [7]})
-        self.assertEqual(v[1], (2, True, 'session 2: no cut, and no group committed (groups 7..7 wrote, each excused)'))
+        self.assertEqual(v[1], (2, False, 'session 2: no group counted as committed (groups 7..7 wrote), and 1 '
+                                'cuts in their window; a create or import commits one'))
+        v = cut_check.session_verdicts(cs[:1], self.records, {1: [4], 2: []}, {1: [4], 2: [7, 8]})
+        self.assertEqual(v[1], (2, False, 'session 2: no group counted as committed (groups 7..8 wrote), and 0 '
+                                'cuts in their window; a create or import commits one'))
+        self.assertTrue(v[0][1])
         # No group that wrote at all is still the rig's error.
         for kstats, wrote in (({1: [4], 2: []}, {1: [4], 2: []}), ({1: [4]}, None)):
             v = cut_check.session_verdicts(cs, self.records, kstats, wrote)

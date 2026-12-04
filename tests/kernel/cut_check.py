@@ -170,9 +170,11 @@ class RigError(Exception):
 UBERBLOCK_WRITES = 4
 # A committed group that wrote with fewer writes (kstat_groups) is
 # expected only where one was seen: slog, whose writer's O_SYNC writes go
-# to the log device (run 47311708750, group 40). Anywhere else the proxy
-# does not explain it, and the line sessions_excused DIFFERS (the lead's
-# ruling on #229, S3 of its review).
+# to the log device (run 47311708750, group 40). No other recording has a
+# synchronous writer, so anywhere else the proxy does not explain it, and
+# the line sessions_excused DIFFERS (the lead's ruling on #229, S3 of its
+# review). A recording that adds one needs its own entry: its writer's
+# intent-log blocks go to the data device (N3 of the review).
 EXPECTED_EXCUSED = dict({r: 'none' for r in RECS}, slog='any')
 
 
@@ -311,8 +313,10 @@ def session_verdicts(cs, records, kstats, wrote=None):
             continue
         # The kstat begins after the create's or import's first group
         # and was read before the export's. Where every group that wrote
-        # was excused, the window is theirs and no cut is expected in it
-        # (Astra on #229).
+        # was excused, the window is theirs (Astra on #229), and the
+        # session fails whatever its cuts: a create or import commits a
+        # group with its uberblock before it returns (design §5.2), so a
+        # session with none counted contradicts ZFS (S5 of #229's review).
         want = kstats.get(k) or []
         span = (wrote or {}).get(k) or want
         if not span:
@@ -320,10 +324,11 @@ def session_verdicts(cs, records, kstats, wrote=None):
             continue
         got = [c['txg'] for c in cs if lo < c['ub_record'] < hi and min(span) <= c['txg'] <= max(span)
                and c['n'] not in skip]
-        if got == want:
-            out.append((k, True, f'session {k}: {len(got)} cuts, groups {want[0]}..{want[-1]} as committed' if want
-                        else f'session {k}: no cut, and no group committed (groups {span[0]}..{span[-1]} wrote, '
-                        'each excused)'))
+        if not want:
+            out.append((k, False, f'session {k}: no group counted as committed (groups {span[0]}..{span[-1]} '
+                        f'wrote), and {len(got)} cuts in their window; a create or import commits one'))
+        elif got == want:
+            out.append((k, True, f'session {k}: {len(got)} cuts, groups {want[0]}..{want[-1]} as committed'))
         else:
             first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
             out.append((k, False, f'session {k}: the cuts give {len(got)} groups, the kstat {len(want)} committed; '
