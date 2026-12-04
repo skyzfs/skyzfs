@@ -34,16 +34,19 @@
 //! is 32. A file of another
 //! version, or that is not exactly these lines in this order, is
 //! refused, as is one whose source id or volume id is not its name's.
-//! It is written whole under [`CLONE_NEW`], synced, renamed, and the
+//! It is written whole under a name of its own ([`staging`]), synced,
+//! put at [`CLONE`] only where no file is there ([`write()`]), and the
 //! directory synced.
 //!
 //! `volume` is the clone's own name in the bucket. The file is written
 //! first, before the volume beside it (the lead's ruling on the clone
 //! cut off after its place, #210), so a directory that holds a volume
-//! and this file names the clone it is; the same command finds its own
-//! record by all but its last line ([`Record::same_clone`]: the clone's
-//! name, the source, the snapshot, its commit and the clone's first
-//! commit), and its own volume by the last, and takes it again. The
+//! and this file names the clone it is. The same command finds its own
+//! record by the clone's name, the source and the snapshot before it asks
+//! object storage ([`Record::names`]), holds it to the rest but the last
+//! line once object storage has answered ([`Record::same_clone`]: the
+//! snapshot's commit, the manifest and the clone's first commit), finds
+//! its own volume by the last line, and takes it again. The
 //! last line tells apart two clones into one directory at the same time
 //! (#210's review, N6): the volume one made is not taken by the other,
 //! whose record it is not, however alike the two volumes are.
@@ -58,9 +61,6 @@ use super::Source;
 
 /// The file's name in the volume's directory.
 pub const CLONE: &str = "clone";
-
-/// What the file is written under before it is renamed.
-pub const CLONE_NEW: &str = "clone.new";
 
 /// The first line of the version this daemon writes and reads.
 const FIRST_LINE: &str = "skyzfs-clone 1";
@@ -245,81 +245,230 @@ pub fn read(dir: &Path) -> Result<Option<Record>, String> {
     }
 }
 
-/// Write `record` into the directory `dir`: whole under [`CLONE_NEW`],
-/// synced, put at [`CLONE`], and the directory synced.
+/// Write `record` into the directory `dir`: whole under its own
+/// staging name ([`staging`]: [`STAGING`] and the id of the volume on
+/// this node the record names, which each run of the command chooses
+/// anew), created only where no file of that name is there, synced, put
+/// at [`CLONE`], and the directory synced.
 ///
-/// It is put there only if no file is there, atomically (`renameat2` with `RENAME_NOREPLACE`), so that of two
-/// clones into one directory at the same time the second finds the
-/// first's record and is refused, rather than replacing it (#210's
-/// review, N8; the lead's ruling). On a file system that refuses the
-/// flag (`EINVAL`, `ENOSYS` or `EOPNOTSUPP`) it is a hard link to
-/// [`CLONE`], which fails as well when a file is there, and then the
-/// removal of [`CLONE_NEW`]; a file system that refuses hard links too
-/// refuses the clone. Where a record is there, the error is
-/// `AlreadyExists` and the file [`CLONE_NEW`] is removed if it still
-/// holds this record. No record is ever put over another: a clone's
-/// command that finds its own record left by a run cut off takes that
-/// record as it is (`commands::look_here`).
+/// The staging name is this run's alone (#221's review, F6): two clones
+/// into one directory at the same time never write into one file, so
+/// that what one puts at [`CLONE`] is always its own whole record. It
+/// is put there only if no file is there, atomically (`renameat2` with
+/// `RENAME_NOREPLACE`), so that of two clones into one directory at the
+/// same time the second finds the first's record and is refused, rather
+/// than replacing it (#210's review, N8; the lead's ruling). On a file
+/// system that refuses the flag (`EINVAL`, `ENOSYS` or `EOPNOTSUPP`), and
+/// on a system other than Linux, it is a hard link to [`CLONE`], which
+/// fails as well when a file is there, and then the removal of the
+/// staging name; a file system that refuses hard links too refuses the
+/// clone. Where a record is there, the error is `AlreadyExists`. On any
+/// error the staging file is removed, being this run's own; a run killed
+/// before it is removed leaves it, and the look takes it as what a
+/// clone leaves ([`is_staging`]). No record is ever put over another: a
+/// clone's command that finds its own record left by a run cut off takes
+/// that record as it is (`commands::look_here`).
 pub fn write(dir: &Path, record: &Record) -> io::Result<()> {
     write_with(dir, record, rename_noreplace)
 }
 
+/// The prefix of the name a record is written under before it is put at
+/// [`CLONE`]: [`staging`].
+pub const STAGING: &str = "clone.new.";
+
+/// The name the record of the volume `local` on this node is written
+/// under before it is put at [`CLONE`]: [`STAGING`] and `local` in 32
+/// lowercase hex digits.
+pub fn staging(local: &[u8; 16]) -> String {
+    let hex: String = local.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{STAGING}{hex}")
+}
+
+/// Whether `name` is a staging name ([`staging`]): one that a clone's
+/// command killed while it wrote its record leaves.
+pub fn is_staging(name: &str) -> bool {
+    name.strip_prefix(STAGING).is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    })
+}
+
 /// `renameat2(from, to, RENAME_NOREPLACE)`.
+#[cfg(target_os = "linux")]
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
-/// [`write`], with `noreplace` for `renameat2` with `RENAME_NOREPLACE`
+/// No `renameat2` but on Linux (#221's review, F5): the hard link puts
+/// the record.
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// [`write()`], with `noreplace` for `renameat2` with `RENAME_NOREPLACE`
 /// (the tests give one that a file system without the flag would be).
 pub(crate) fn write_with(
     dir: &Path,
     record: &Record,
     noreplace: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let new = dir.join(CLONE_NEW);
+    let new = dir.join(staging(&record.local));
     let target = dir.join(CLONE);
     let text = record.encode();
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&new)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
-    let placed = match noreplace(&new, &target) {
-        Err(e) if refuses_the_flag(&e) => {
-            std::fs::hard_link(&new, &target).and_then(|()| std::fs::remove_file(&new))
-        }
-        placed => placed,
-    };
+    // Created only where no file of the name is there: a file there is
+    // not this run's, and is neither written nor removed.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", new.display())))?;
+    let placed = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| match noreplace(&new, &target) {
+            Err(e) if refuses_the_flag(&e) => std::fs::hard_link(&new, &target).map(|()| {
+                // The record is in place: a staging name left beside it
+                // is what a run killed here leaves, and is no error.
+                let _ = std::fs::remove_file(&new);
+            }),
+            placed => placed,
+        });
+    drop(file);
     if let Err(e) = placed {
-        if e.kind() == io::ErrorKind::AlreadyExists
-            && std::fs::read(&new).is_ok_and(|bytes| bytes == text.as_bytes())
-        {
-            let _ = std::fs::remove_file(&new);
-        }
+        let _ = std::fs::remove_file(&new);
         return Err(e);
     }
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Whether `e` is a file system's refusal of `RENAME_NOREPLACE` itself.
+/// Whether `e` is a file system's refusal of `RENAME_NOREPLACE` itself,
+/// or a system's that has no `renameat2`.
 fn refuses_the_flag(e: &io::Error) -> bool {
-    [
-        rustix::io::Errno::INVAL,
-        rustix::io::Errno::NOSYS,
-        rustix::io::Errno::OPNOTSUPP,
-    ]
-    .iter()
-    .any(|errno| e.raw_os_error() == Some(errno.raw_os_error()))
+    if e.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        [
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::NOSYS,
+            rustix::io::Errno::OPNOTSUPP,
+        ]
+        .iter()
+        .any(|errno| e.raw_os_error() == Some(errno.raw_os_error()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The staging names in the directory `dir` ([`is_staging`]), sorted.
+    fn staged(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("listed")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| is_staging(name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Two clones into one directory whose writes overlap (#221's review,
+    /// F6): the second writes and puts its whole record while the first
+    /// is between its write and its put. Each writes under its own name,
+    /// so the record at [`CLONE`] is the second's whole, the first is
+    /// refused with `AlreadyExists` (the race refusal), and neither
+    /// leaves a staging file. Plant: one staging name shared by both
+    /// (the second's write is refused, or truncates the first's, and
+    /// the record is not the second's, or the first's put fails with
+    /// `NotFound`).
+    #[test]
+    fn two_writes_that_overlap_each_put_their_own_record_or_none() {
+        let keep = tempfile::tempdir().expect("a directory");
+        let first = sample();
+        let second = Record {
+            volume: "pg-other".into(),
+            local: *b"fedcba9876543210",
+            ..sample()
+        };
+        let e = write_with(keep.path(), &first, |from, to| {
+            assert_eq!(
+                std::fs::read(from).expect("the first's own"),
+                first.encode().as_bytes()
+            );
+            write(keep.path(), &second).expect("the second's put");
+            assert_eq!(
+                std::fs::read(from).expect("the first's own, untouched"),
+                first.encode().as_bytes()
+            );
+            rename_noreplace(from, to)
+        })
+        .expect_err("refused");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(read(keep.path()), Ok(Some(second)));
+        assert_eq!(staged(keep.path()), Vec::<String>::new());
+    }
+
+    /// A refused put removes the run's own staging file whatever it holds
+    /// by then (#221's review, M6): the name is the run's alone. A file
+    /// already under the run's staging name is not the run's: the write
+    /// is refused, and that file left as it is.
+    #[test]
+    fn a_refused_put_removes_only_its_own_staging_file() {
+        let keep = tempfile::tempdir().expect("a directory");
+        let e = write_with(keep.path(), &sample(), |from, _| {
+            std::fs::write(from, b"other bytes").expect("written over");
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        })
+        .expect_err("refused");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(staged(keep.path()), Vec::<String>::new());
+        assert_eq!(read(keep.path()), Ok(None));
+
+        let theirs = keep.path().join(staging(&sample().local));
+        std::fs::write(&theirs, b"theirs").expect("written");
+        let e = write(keep.path(), &sample()).expect_err("refused");
+        assert!(e.to_string().contains(STAGING), "{e}");
+        assert_eq!(std::fs::read(&theirs).expect("kept"), b"theirs");
+        assert_eq!(read(keep.path()), Ok(None));
+    }
+
+    /// The staging name is [`STAGING`] and the volume's id on this node
+    /// in 32 lowercase hex digits; nothing else is taken for one.
+    #[test]
+    fn a_staging_name_is_the_prefix_and_the_local_id() {
+        let name = staging(b"0123456789abcdef");
+        assert_eq!(name, "clone.new.30313233343536373839616263646566");
+        assert!(is_staging(&name));
+        for other in [
+            "clone.new",
+            "clone.new.",
+            "clone",
+            "clone.new.3031323334353637383961626364656",
+            "clone.new.303132333435363738396162636465666",
+            "clone.new.30313233343536373839616263646566.tmp",
+            "clone.new.3031323334353637383961626364656G",
+            "clone.new.3031323334353637383961626364656F",
+            "x.clone.new.30313233343536373839616263646566",
+        ] {
+            assert!(!is_staging(other), "{other}");
+        }
+    }
 
     fn sample() -> Record {
         Record {
@@ -350,12 +499,13 @@ mod tests {
         let e = write(keep.path(), &second).expect_err("refused");
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
         assert_eq!(read(keep.path()), Ok(Some(first)));
-        assert!(!keep.path().join(CLONE_NEW).exists());
+        assert_eq!(staged(keep.path()), Vec::<String>::new());
     }
 
     /// On a file system that refuses `RENAME_NOREPLACE`, a hard link puts
     /// the record there, and refuses as the flag would where a record is
     /// there; any other error of the rename is the write's.
+    #[cfg(target_os = "linux")]
     #[test]
     fn without_the_flag_a_hard_link_puts_the_record_or_refuses() {
         for errno in [
@@ -367,7 +517,7 @@ mod tests {
             let keep = tempfile::tempdir().expect("a directory");
             write_with(keep.path(), &sample(), refused).expect("written");
             assert_eq!(read(keep.path()), Ok(Some(sample())), "{errno:?}");
-            assert!(!keep.path().join(CLONE_NEW).exists(), "{errno:?}");
+            assert_eq!(staged(keep.path()), Vec::<String>::new(), "{errno:?}");
             let other = Record {
                 volume: "pg-other".into(),
                 ..sample()
@@ -375,7 +525,7 @@ mod tests {
             let e = write_with(keep.path(), &other, refused).expect_err("refused");
             assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{errno:?}: {e}");
             assert_eq!(read(keep.path()), Ok(Some(sample())), "{errno:?}");
-            assert!(!keep.path().join(CLONE_NEW).exists(), "{errno:?}");
+            assert_eq!(staged(keep.path()), Vec::<String>::new(), "{errno:?}");
         }
         let keep = tempfile::tempdir().expect("a directory");
         let denied = |_: &Path, _: &Path| Err(io::Error::from(rustix::io::Errno::ACCESS));
@@ -385,6 +535,25 @@ mod tests {
             Some(rustix::io::Errno::ACCESS.raw_os_error())
         );
         assert_eq!(read(keep.path()), Ok(None));
+    }
+
+    /// With no `renameat2` (a system other than Linux, #221's review, F5)
+    /// the hard link puts the record, and refuses where one is there.
+    #[test]
+    fn with_no_renameat2_a_hard_link_puts_the_record_or_refuses() {
+        let unsupported = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
+        let keep = tempfile::tempdir().expect("a directory");
+        write_with(keep.path(), &sample(), unsupported).expect("written");
+        assert_eq!(read(keep.path()), Ok(Some(sample())));
+        let other = Record {
+            volume: "pg-other".into(),
+            local: *b"fedcba9876543210",
+            ..sample()
+        };
+        let e = write_with(keep.path(), &other, unsupported).expect_err("refused");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(read(keep.path()), Ok(Some(sample())));
+        assert_eq!(staged(keep.path()), Vec::<String>::new());
     }
 
     /// The record reads back as written, line for line as the module's
@@ -411,7 +580,7 @@ mod tests {
         assert_eq!(read(keep.path()), Ok(None));
         write(keep.path(), &record).expect("written");
         assert_eq!(read(keep.path()), Ok(Some(record)));
-        assert!(!keep.path().join(CLONE_NEW).exists());
+        assert_eq!(staged(keep.path()), Vec::<String>::new());
     }
 
     /// Two records are of the same clone where all but the volume on this

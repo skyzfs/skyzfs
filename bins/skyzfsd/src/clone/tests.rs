@@ -630,8 +630,7 @@ fn a_failure_past_the_place_is_told_apart_from_one_before_it() {
     let failed = block_on(place_and_label(
         blind,
         world.refs(),
-        &remote,
-        &source("t"),
+        (&remote, &source("t"), Placing::MakeOrFind),
         &reached.placed,
     ))
     .expect_err("the labels are not read");
@@ -649,8 +648,11 @@ fn a_failure_past_the_place_is_told_apart_from_one_before_it() {
     let refused = block_on(place_and_label(
         world.store.clone(),
         world.refs(),
-        &clone_remote("none"),
-        &source("no-such-snapshot"),
+        (
+            &clone_remote("none"),
+            &source("no-such-snapshot"),
+            Placing::MakeOrFind,
+        ),
         &reached.placed,
     ))
     .expect_err("no such snapshot");
@@ -1368,4 +1370,70 @@ fn a_clones_pin_holds_its_commit_against_a_retire() {
         assert_eq!(outcome, TxnOutcome::Committed);
     });
     assert_eq!(block_on(remote.retire("t", again)), Ok(Retired::Retired));
+}
+
+/// Where the directory holds this clone's record, the place only finds
+/// (#221's review, F2, and the lead's ruling): with no volume under the
+/// name it is refused with nothing pinned or made, where a place that
+/// may make makes it; a clone found with its pin is taken, and the pin
+/// is not taken again; a clone found whose pin is gone is refused, and
+/// no pin is taken. Mutants: the find-only place made the clone; it
+/// pinned the snapshot; it took a clone with no pin.
+#[test]
+fn a_place_that_only_finds_pins_and_makes_nothing() {
+    let world = World::new();
+    let remote = clone_remote("pg-clone");
+    let refused = block_on(place_as(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &source("t"),
+        Placing::FindOnly,
+    ))
+    .expect_err("nothing to find");
+    assert!(
+        refused.contains("is not there") && refused.contains("Nothing was pinned or made"),
+        "{refused}"
+    );
+    assert_eq!(world.head(remote.id), None);
+    assert!(world.objects(remote.id).is_empty());
+    assert!(world.pins("t").is_empty());
+
+    let made = world.clone("pg-clone", "t").expect("made");
+    let found = block_on(place_as(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &source("t"),
+        Placing::FindOnly,
+    ))
+    .expect("found");
+    assert_eq!(found.placed, Placed::Found);
+    assert_eq!(found.base, made.base);
+    assert_eq!(world.pins("t"), [pin_holder("pg-clone")]);
+
+    let unpinned = block_on(world.refs().transact(
+        source_remote().id,
+        vec![RefOp::Unpin {
+            name: snap_ref("t"),
+            holder: pin_holder("pg-clone"),
+        }],
+    ))
+    .expect("unpinned");
+    assert!(matches!(unpinned, skynbd_refs::TxnOutcome::Committed));
+    let refused = block_on(place_as(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &source("t"),
+        Placing::FindOnly,
+    ))
+    .expect_err("no pin");
+    assert!(
+        refused.contains("holds no pin clone:pg-clone")
+            && refused.contains("Nothing was pinned or made"),
+        "{refused}"
+    );
+    assert!(world.pins("t").is_empty(), "no pin is taken");
+    assert_eq!(world.head(remote.id), Some(made.base));
 }
