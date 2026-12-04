@@ -14,7 +14,9 @@ use std::io;
 
 use skynbd_types::CommitHash;
 use skyzfs_blk::Buf;
-use skyzfs_local::inplace::{BaseChange, CommittedCut, Cut, CutPhase, CutSlice, InPlace};
+use skyzfs_local::inplace::{
+    BaseChange, CommittedCut, Cut, CutPhase, CutSlice, InPlace, PendingCut,
+};
 use skyzfs_local::io::Dir;
 
 /// The cut being uploaded, as the store holds it, with what the check
@@ -54,10 +56,10 @@ pub struct CacheBase {
     /// The commit the volume's absent blocks are read from.
     pub base: CommitHash,
     /// The cut recorded, synced, as about to be committed onto `base`
-    /// (its identity, not a commit: the row binds the two),
+    /// (its identity and token, not a commit: the row binds the two),
     /// before its head swap; `None` where none is (none was recorded
     /// since the base last advanced).
-    pub pending: Option<CommittedCut>,
+    pub pending: Option<PendingCut>,
 }
 
 impl Uploadable {

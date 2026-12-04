@@ -152,8 +152,8 @@ pub enum Descent {
     /// Head is the base.
     Base,
     /// Head is the commit of the cut the present map records as pending
-    /// onto the base: the row names that cut and head as its commit, and
-    /// head's parent is the base. Its commit landed and the base was not
+    /// onto the base: the row names that cut, its token, and head as its
+    /// commit, and head's parent is the base. Its commit landed and the base was not
     /// advanced to it (a death, or a failed write, between the head swap
     /// and the base's sync). The base is advanced to head before
     /// anything else.
@@ -170,6 +170,12 @@ pub enum Descent {
 /// cut, under head's row as read ([`Descent`]). No history is read: the
 /// pending cut, recorded and synced before each head swap, is what
 /// names the one commit that may stand between the base and head.
+///
+/// The row's token must be the pending cut's (S1 of #207's review): the
+/// cut's identity alone is shared by another live instance of the
+/// volume, which recorded the same cut and swapped its own commit in. A
+/// pending cut with no token (recorded by a daemon before the token)
+/// matches only a row with none.
 pub fn descent(
     cache: &CacheBase,
     row: &Row,
@@ -184,7 +190,8 @@ pub fn descent(
     };
     match row {
         Row::Named(named)
-            if named.cut == pending
+            if named.cut == pending.cut
+                && named.token == pending.token
                 && named.commit == Some(head)
                 && head_parent == Some(cache.base) =>
         {
@@ -196,7 +203,7 @@ pub fn descent(
 
 #[cfg(test)]
 mod tests {
-    use skyzfs_local::inplace::CommittedCut;
+    use skyzfs_local::inplace::{CommittedCut, PendingCut};
 
     use super::*;
     use crate::row::{Named, RowError};
@@ -261,6 +268,7 @@ mod tests {
                 group,
             },
             commit: Some(commit_of(group)),
+            token: None,
         })
     }
 
@@ -273,6 +281,7 @@ mod tests {
                 group,
             },
             commit: None,
+            token: None,
         })
     }
 
@@ -434,7 +443,7 @@ mod tests {
 
     #[test]
     fn a_row_that_cannot_be_read_is_always_a_mismatch() {
-        let row = Row::Unreadable(RowError::Version(3));
+        let row = Row::Unreadable(RowError::Version(4));
         for cut in [delta(), whole()] {
             for at in [head(40), head(50), other(40), NO_GROUP] {
                 assert_eq!(
@@ -457,15 +466,23 @@ mod tests {
             number: 5,
             group: 50,
         };
+        const TOKEN: [u8; 16] = *b"the pending tokn";
         let with = CacheBase {
             base,
-            pending: Some(pending),
+            pending: Some(PendingCut {
+                cut: pending,
+                token: Some(TOKEN),
+            }),
         };
         let without = CacheBase {
             base,
             pending: None,
         };
-        let row = |cut: CommittedCut, commit: Option<CommitHash>| Row::Named(Named { cut, commit });
+        let row_with = |cut: CommittedCut, commit: Option<CommitHash>, token: Option<[u8; 16]>| {
+            Row::Named(Named { cut, commit, token })
+        };
+        let row =
+            |cut: CommittedCut, commit: Option<CommitHash>| row_with(cut, commit, Some(TOKEN));
         let other_cut = CommittedCut {
             number: 6,
             ..pending
@@ -490,6 +507,15 @@ mod tests {
             (with, row(pending, Some(commit_of(60))), next, Some(base)),
             // A row of version 1 names no commit.
             (with, row(pending, None), next, Some(base)),
+            // Another token: another instance's swap of the same cut.
+            (
+                with,
+                row_with(pending, Some(next), Some(*b"another instance")),
+                next,
+                Some(base),
+            ),
+            // No token: a complete volume's row, or one of before it.
+            (with, row_with(pending, Some(next), None), next, Some(base)),
             // Head's parent is not the base: two commits, or another
             // history.
             (with, row(pending, Some(next)), next, Some(commit_of(45))),
@@ -497,7 +523,7 @@ mod tests {
             (with, Row::Absent, next, Some(base)),
             (
                 with,
-                Row::Unreadable(RowError::Version(3)),
+                Row::Unreadable(RowError::Version(4)),
                 next,
                 Some(base),
             ),
@@ -509,5 +535,27 @@ mod tests {
                 "{cache:?} {r:?} {parent:?}"
             );
         }
+        // A pending cut recorded with no token (present map version 2)
+        // matches a row with none, and not one with a token.
+        let untokened = CacheBase {
+            base,
+            pending: Some(PendingCut {
+                cut: pending,
+                token: None,
+            }),
+        };
+        assert_eq!(
+            descent(
+                &untokened,
+                &row_with(pending, Some(next), None),
+                next,
+                Some(base)
+            ),
+            Descent::Pending(next)
+        );
+        assert_eq!(
+            descent(&untokened, &row(pending, Some(next)), next, Some(base)),
+            Descent::None
+        );
     }
 }

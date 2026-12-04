@@ -79,8 +79,8 @@ use std::io;
 
 use skyzfs_blk::{BlkError, Buf, Op, Request, BLOCK_SIZE};
 
-use super::present::{Firming, PresentMap, TakeUp, NO_BOOT};
-use super::{CommittedCut, InPlace, Mutants, NotBegun};
+use super::present::{Firming, PendingCut, PresentMap, TakeUp, NO_BOOT};
+use super::{InPlace, Mutants, NotBegun};
 use crate::fetch::Fetch;
 use crate::io::{Dir, File};
 
@@ -154,10 +154,11 @@ pub(crate) struct Cache<F> {
 pub enum BaseChange {
     /// The cut about to be committed onto the base, recorded before the
     /// head swap. It names the cut by its identity (state, number and
-    /// group), not the commit the swap will make: the row binds that
-    /// identity to a commit, and with one writer the two agree (S1 of
-    /// #207's review: two live instances sharing an identity do not).
-    Pending(CommittedCut),
+    /// group) and the token drawn for it, not the commit the swap will
+    /// make: the row binds the two to a commit. The token tells this
+    /// volume's swap from another live instance's of a cut with the
+    /// same identity (S1 of #207's review).
+    Pending(PendingCut),
     /// The commit that the swap made: the base from now on, and no cut
     /// pending.
     Advance([u8; 32]),
@@ -843,7 +844,7 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// The pending cut a `cache` volume's map records (M3.1c).
-    pub fn cache_pending(&self) -> Option<CommittedCut> {
+    pub fn cache_pending(&self) -> Option<PendingCut> {
         self.cache.as_ref().and_then(|cache| cache.map.pending())
     }
 

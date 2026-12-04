@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 blake3 = { workspace = true }
+getrandom = { workspace = true }
 skyzfs-blk = { workspace = true }
 skyzfs-control = { workspace = true }
 skyzfs-local = { workspace = true }
