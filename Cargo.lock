@@ -4327,6 +4327,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyzfs-reguid-launch"
+version = "0.0.1"
+dependencies = [
+ "rustix 1.1.4",
+]
+
+[[package]]
 name = "skyzfs-uberblock"
 version = "0.0.1"
 dependencies = [

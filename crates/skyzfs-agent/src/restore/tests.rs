@@ -381,6 +381,8 @@ fn a_place_must_stay_under_the_altroot() {
 
 const GOOD: &str = "config\tok\tpool_guid=7\tleaf=/dev/clone
 identity\tok\tdevice=259:3
+resolver\trefused\t/dev/disk/by-id/log
+resolver\trefused\t/dev/sdc\topen: Device or resource busy
 import\tok\tname=new
 state\tok\troot=7
 aux\tok\tcache=0\tspare=0
@@ -400,7 +402,8 @@ fn a_run_of_the_tool_is_read_strictly() {
         tool::read(GOOD, Some(0), 99, "new"),
         Ok(tool::Report {
             logs_removed: vec![11, 12],
-            pool_guid: 99
+            pool_guid: 99,
+            refused: vec!["/dev/disk/by-id/log".into(), "/dev/sdc".into()],
         })
     );
     let no_logs: String = GOOD
@@ -442,9 +445,17 @@ fn a_run_of_the_tool_is_read_strictly() {
         "the GUID tool: lists failed log=1",
     );
     bad(
-        &GOOD.replace("healthy\tok", "resolver\trefused\t/dev/sda"),
+        &GOOD.replace(
+            "import\tok\tname=new",
+            "import\tfailed\tNo such device or address",
+        ),
         Some(1),
-        "resolver refused /dev/sda",
+        "the GUID tool: import failed No such device or address",
+    );
+    bad(
+        &GOOD.replace("/dev/disk/by-id/log", ""),
+        Some(0),
+        "does not read",
     );
     bad(
         &GOOD.replace("export\tok\n", ""),

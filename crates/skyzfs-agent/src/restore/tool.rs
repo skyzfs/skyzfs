@@ -1,10 +1,16 @@
 //! What the offline GUID tool (`skyzfs-reguid run`,
 //! `contrib/skyzfs-reguid`) printed, read strictly: one line per step,
-//! `STEP\tok|failed|refused\t...`. The restore goes on only on a run
+//! `STEP\tok|failed\t...`. The restore goes on only on a run
 //! that ended with exit 0 and printed every step it must, in order, with
 //! the new GUID and empty lists of log, cache and spare devices (design
 //! §5.4: the agent loads the clone in the kernel only when they are
 //! empty).
+//!
+//! The resolver's lines, `resolver\trefused\tPATH[\tWHY]`, are the guard
+//! at work and not a failure: libzpool asks for the original's log,
+//! cache and spare devices by the paths in the pool's MOS, and the tool
+//! refuses each before it is opened. They are kept for the report. A run
+//! whose own leaf was refused does not import, and fails there.
 
 /// What a run of the tool did, where it did what the restore needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +19,8 @@ pub struct Report {
     pub logs_removed: Vec<u64>,
     /// The pool's GUID after the change.
     pub pool_guid: u64,
+    /// The paths the tool's resolver refused to open.
+    pub refused: Vec<String>,
 }
 
 /// The steps a run must print as done, in this order. `log` and
@@ -36,12 +44,20 @@ pub fn read(
     let mut logs_seen = 0usize;
     let mut next = 0usize;
     let mut pool_guid = None;
+    let mut refused = Vec::new();
     for line in out.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let (step, word) = match f.as_slice() {
             [step, word, ..] => (*step, *word),
             _ => return Err(format!("a line the restore does not read: {line:?}")),
         };
+        if step == "resolver" && word == "refused" {
+            match f.get(2) {
+                Some(path) if !path.is_empty() => refused.push(path.to_string()),
+                _ => return Err(format!("a line the restore does not read: {line:?}")),
+            }
+            continue;
+        }
         if word != "ok" {
             return Err(format!("the GUID tool: {}", f.join(" ")));
         }
@@ -111,6 +127,7 @@ pub fn read(
         (Some(0), Some(pool_guid)) => Ok(Report {
             logs_removed,
             pool_guid,
+            refused,
         }),
         (s, _) => Err(format!(
             "the GUID tool printed every step and ended with exit {}",
