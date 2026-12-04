@@ -26,10 +26,14 @@
 #    host, then the production build's `run` alone, as trials.sh's case R: a private
 #    mount namespace, a tmpfs root mounted nodev and nosuid with the
 #    tool, the configuration, the clone's node bound as /dev/clone,
-#    /dev/random and /dev/urandom, and neither CAP_MKNOD nor
-#    CAP_SYS_ADMIN (setpriv's bounding set), the isolation of M3 notes
-#    N4: a node the tool made itself could not be made or opened (the
-#    review of #224, D1). Both under strace -f -ff -yy (each fd with its
+#    /dev/random and /dev/urandom, chrooted into it, and neither
+#    CAP_MKNOD nor CAP_SYS_ADMIN (setpriv's bounding set): a node the
+#    tool made itself could not be made or opened (the review of #224,
+#    D1). That is a chroot, nodev, and CAP_MKNOD and CAP_SYS_ADMIN
+#    dropped, not M3 notes N4's pivot: the namespace still holds the
+#    host's tree and the tool keeps CAP_SYS_CHROOT, so the judge's
+#    tool_opens fails a chroot (the second look at #224, D7). Both under
+#    strace -f -ff -yy (each fd with its
 #    path, and a device's with its number), inside one ftrace window of
 #    block_bio_queue (queued from the submitting thread) and
 #    block_rq_issue; the page cache is dropped first, so a read the tool
@@ -48,9 +52,11 @@
 # OUT: ids.env, devices.tsv (side, role, path, MAJ,MIN or -), trials
 # files from the workflow, config.rc/.txt, run.rc/.txt, strace/,
 # root-mount.txt (the run's root's mount options), tool-caps.txt (the
-# Cap lines of a process started as the run is),
+# Cap lines of the process that then becomes the run's strace),
 # ftrace.txt, events-N.txt, iostat-N.txt, load-N.txt (N: 0 before the
 # copy, 1 after the tool, 2 after the clone's scrub), status-*.txt,
+# status-orig-N.txt.rc (lim's status of the original's: 124 is one that
+# did not return, a suspended original),
 # import.rc/.txt, clone-guid.txt, suspend-ms.txt, export.rc,
 # neg-config.rc, neg-run.rc/.txt, neg-strace/, neg-ftrace.txt,
 # neg-sums-0.txt and neg-sums-1.txt.
@@ -100,6 +106,15 @@ zev() {   # zpool events -v, bounded (a pool in trouble posts without end)
     local rc=0
     lim 60 bash -c 'set -o pipefail; zpool events -v | head -n 200000' > "$1" 2>&1 || rc=$?
     echo "$rc" > "$1.rc"
+}
+
+ostatus() {  # N: the original's status, under a limit, with lim's status
+    # beside it: if the tool had harmed the original, it would be
+    # suspended here, and its status would not return (CLAUDE.md; the
+    # review of #224, S2; the second look, N8).
+    local rc=0
+    lim 30 zpool status -v -P "$POOL" > "$OUT/status-orig-$1.txt" 2>&1 || rc=$?
+    echo "$rc" > "$OUT/status-orig-$1.txt.rc"
 }
 
 snap() {  # N: the log's writes over 3 s, the writer's count, events
@@ -239,7 +254,10 @@ blktrace_mark "reguid-rig: run"
 # The bind mounts keep their source's flags, so the nodes bound in open;
 # a node made on the tmpfs would not (nodev), and without CAP_MKNOD it
 # cannot be made. The bounding set holds across chroot's exec and the
-# tool's; tool-caps.txt is the sets of a process started the same way.
+# tool's. One setpriv: the shell it starts writes its own sets to
+# tool-caps.txt and then becomes strace, so the sets read are those of
+# the tool's parent and not of a second process (the second look at
+# #224, N7).
 lim 600 unshare -m --propagation private sh -c '
     set -e
     root=$1 tool=$2 config=$3 clone=$4 strace=$5 out=$6
@@ -253,8 +271,8 @@ lim 600 unshare -m --propagation private sh -c '
     mount --bind /dev/urandom "$root/dev/urandom"
     findmnt -no OPTIONS --mountpoint "$root" > "$out/root-mount.txt"
     shift 6
-    setpriv --bounding-set -mknod,-sys_admin -- grep "^Cap" /proc/self/status > "$out/tool-caps.txt"
     exec setpriv --bounding-set -mknod,-sys_admin -- \
+        sh -c "grep ^Cap /proc/\$\$/status > \"\$1\"; shift; exec \"\$@\"" sh "$out/tool-caps.txt" \
         strace -f -ff -yy -o "$strace" chroot "$root" /reguid run /config "$@"
 ' sh "$root" "$TOOL" "$WORK/config" "$L_CLONE" "$OUT/strace/run" "$OUT" \
     "$D_CLONE" "$pool_guid" "$new_guid" "$NEW_NAME" > "$OUT/run.txt" 2>&1
@@ -262,9 +280,7 @@ echo $? > "$OUT/run.rc"
 blktrace_mark "reguid-rig: end"
 blktrace_off
 sleep 5
-# Under a limit: if the tool had harmed the original, it would be
-# suspended here (CLAUDE.md; the review of #224, S2).
-lim 30 zpool status -v -P "$POOL" > "$OUT/status-orig-1.txt" 2>&1 || true
+ostatus 1
 snap 1
 
 # 4. The kernel's import beside the original.
@@ -281,7 +297,7 @@ lim 600 zpool scrub -w "$NEW_NAME" > "$OUT/scrub.txt" 2>&1 || true
 lim 30 zpool status -v -P "$NEW_NAME" > "$OUT/status-clone-scrub.txt" 2>&1 || true
 lim 30 zfs list -r -o name,used,refer "$NEW_NAME" > "$OUT/clone-list.txt" 2>&1 || true
 sleep 5
-lim 30 zpool status -v -P "$POOL" > "$OUT/status-orig-2.txt" 2>&1 || true
+ostatus 2
 snap 2
 lim 120 zpool export "$NEW_NAME" >> "$OUT/import.txt" 2>&1 || true
 
