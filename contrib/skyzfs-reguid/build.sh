@@ -117,4 +117,36 @@ for out in "$work/skyzfs-reguid" "$work/skyzfs-reguid-unguarded" \
 		exit 1
 	fi
 done
+
+# The builds the agent may run have the subcommand run alone (design
+# section 5.4): each subcommand of the trials build, given as many
+# arguments as it takes, must be refused by name there (status 2, the
+# usage, nothing made), and taken by the trials build, which shows that
+# the check would see one (golden, which makes a file and opens no
+# device). So the split cannot rot unseen: a subcommand that reaches
+# skyzfs-reguid fails the build.
+check=$(mktemp -d)
+trap 'rm -rf "$check"' EXIT
+for out in "$work/skyzfs-reguid" "$work/skyzfs-reguid-unguarded"; do
+	for args in "create p $check/d $check/l" \
+		"create-mirror p $check/d $check/o $check/a $check/b" \
+		"config $check/d $check/out $check/leaf" \
+		"golden $check/out" "repack $check/in $check/out"; do
+		rc=0
+		# shellcheck disable=SC2086 # the words of args are the arguments
+		"$out" $args >"$check/stdout" 2>"$check/stderr" || rc=$?
+		if [ "$rc" != 2 ] || ! grep -q '^usage: skyzfs-reguid run ' "$check/stderr" ||
+			grep -q 'create\|config\|golden\|repack' "$check/stderr" ||
+			[ -s "$check/stdout" ] || [ -e "$check/out" ]; then
+			echo "build.sh: $out takes '${args%% *}' (status $rc): only run belongs in it" >&2
+			exit 1
+		fi
+	done
+done
+if ! "$work/skyzfs-reguid-trials" golden "$check/out" >"$check/stdout" 2>&1 ||
+	! [ -s "$check/out" ]; then
+	echo "build.sh: skyzfs-reguid-trials does not take golden; the check above sees nothing" >&2
+	cat "$check/stdout" >&2
+	exit 1
+fi
 echo "$work/skyzfs-reguid"

@@ -39,7 +39,11 @@ static archive on Ubuntu), builds its libraries and links, statically,
 `WORKDIR/skyzfs-reguid-unguarded` (the same without its resolver, for
 the trials' negative controls only) and `WORKDIR/skyzfs-reguid-trials`
 (the trials' subcommands, without the resolver), and `WORKDIR/zdb`
-from the same release for the trials. About 45 s on four CPUs. Needs a
+from the same release for the trials. It fails unless `skyzfs-reguid`
+and `skyzfs-reguid-unguarded` refuse each of the trials build's
+subcommands by name (status 2, the usage, nothing made) and the trials
+build takes one, so a subcommand that reaches a build the agent runs
+fails every build. About 45 s on four CPUs. Needs a
 C toolchain and the static archives of libblkid, libuuid, libtirpc, zlib and libcrypto
 (Ubuntu: `libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev`).
 
