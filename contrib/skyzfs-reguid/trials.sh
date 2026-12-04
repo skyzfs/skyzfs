@@ -70,8 +70,10 @@
 # First a line "args exit=0": device numbers and GUIDs that do not parse
 # (a sign, a space, 0x, a number past 2^32 - 1 in MAJOR:MINOR or past
 # 2^64 - 1 in a GUID) are refused with exit 2, the largest that do parse
-# go on to the configuration, and a GUID with leading zeros is read as
-# decimal. It needs no root.
+# go on to the configuration. It needs no root. Case G also gives its
+# configuration with GUIDs that have leading zeros before its run: a
+# GUID is read as decimal ("010" is ten, "0008" eight), and a new pool
+# GUID that is the pool's own, zero-padded, is refused as such.
 #
 # Then one line per case: the case, the tool's exit, then each of the
 # original's devices with "untouched" or "CHANGED", the number of
@@ -206,6 +208,10 @@ trial() {
 		cat "$dir/config.txt"
 		return 1
 	}
+
+	if [ "$case" = G ] && ! decimal "$dir/clone/config" "$devclone" "$pg"; then
+		return 1
+	fi
 
 	local bin="$tool-unguarded"
 	case $case in G | R | P | I | M | L | O | X) bin=$tool ;; esac
@@ -366,6 +372,27 @@ time.sleep(600)' "$clone" >"$dir/hold.txt" 2>&1 &
 	return 0
 }
 
+# A GUID is read as decimal: with CONFIG, whose pool GUID is POOL, an
+# expected GUID "010" is refused as ten and "0008" as eight (in octal
+# the first is eight and the second does not parse), and a new pool GUID
+# that is POOL zero-padded is refused as the pool's own.
+decimal() {
+	local config=$1 devno=$2 pool=$3 rc out
+	check() {
+		local line=$1
+		shift
+		out=$("$tool" run "$config" "$devno" "$@" clone 2>&1)
+		rc=$?
+		if [ "$rc" != 1 ] || [[ $out != *"$line"* ]]; then
+			echo "  G: run CONFIG $devno $* gave exit $rc (not 1, or without '$line'): $out" >&2
+			return 1
+		fi
+	}
+	check $'config\tfailed\tpool_guid='"$pool, expected 10" 010 2 &&
+		check $'config\tfailed\tpool_guid='"$pool, expected 8" 0008 2 &&
+		check $'config\tfailed\tthe new pool GUID is the pool\'s own' "$pool" "00$pool"
+}
+
 # The arguments, before any case: a device number or GUID that does not
 # parse is a usage error (exit 2), refused before the configuration is
 # read; one that parses goes on to it (here, a configuration that is not
@@ -391,31 +418,6 @@ for bad in -1 " 1" +1 1x 0x1 18446744073709551616 ""; do
 done
 args 1 4294967295:4294967295 1 2 || args_status=1
 args 1 7:4 1 18446744073709551615 || args_status=1
-# The values read, with a configuration that is there (the codec's
-# golden of the recorded pool slog): a GUID is decimal, so a leading zero
-# is not octal. EXPECTED shows in the refusal of a pool GUID that is not
-# the one expected; NEW_POOL_GUID is the pool's own, zero-padded, and is
-# refused as such.
-golden=$(cd "$(dirname "$0")/../../crates/skyzfs-nvlist/golden" && pwd)/config-slog-placeholders.nv
-value() {
-	local want=$1 line=$2 rc out
-	shift 2
-	out=$("$tool" run "$golden" "$@" clone 2>&1)
-	rc=$?
-	if [ "$rc" != "$want" ] || [[ $out != *"$line"* ]]; then
-		echo "  args: run GOLDEN $* gave exit $rc (not $want, or without '$line'): $out" >&2
-		return 1
-	fi
-}
-pool=$("$tool" run "$golden" 7:4 1 2 clone 2>&1 | sed -n 's/^config\tfailed\tpool_guid=\([0-9]*\), expected 1$/\1/p')
-if [ -z "$pool" ]; then
-	echo "  args: the golden configuration's pool GUID was not read" >&2
-	args_status=1
-else
-	value 1 $'config\tfailed\tpool_guid='"$pool, expected 10" 7:4 010 2 || args_status=1
-	value 1 $'config\tfailed\tpool_guid='"$pool, expected 8" 7:4 0008 2 || args_status=1
-	value 1 $'config\tfailed\tthe new pool GUID is the pool\'s own' 7:4 "$pool" "00$pool" || args_status=1
-fi
 echo "args exit=$args_status"
 [ "$args_status" = 0 ] || status=1
 
