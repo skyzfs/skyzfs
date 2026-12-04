@@ -518,6 +518,41 @@ struct Recorded {
     /// The four label areas (`vdev_phys_t`, 112 KiB each) as the
     /// record's writes left them, with where each lies.
     areas: Vec<(u64, Vec<u8>)>,
+    /// Where the four areas lie.
+    offsets: [u64; 4],
+    /// Every write that touches an area: its record's number, its
+    /// offset and its bytes.
+    writes: Vec<(usize, u64, Vec<u8>)>,
+    /// The reference's cuts (`cuts.tsv`): the group and the prefix, the
+    /// number of records before the cut's instant.
+    cuts: Vec<(u64, usize)>,
+}
+
+impl Recorded {
+    /// The four areas as the records before `prefix` left them: the
+    /// volume at a cut's instant.
+    fn areas_at(&self, prefix: usize) -> Vec<(u64, Vec<u8>)> {
+        let mut areas: Vec<(u64, Vec<u8>)> = self
+            .offsets
+            .iter()
+            .map(|&at| (at, vec![0u8; PHYS_SIZE]))
+            .collect();
+        for (_, offset, data) in self.writes.iter().filter(|(i, _, _)| *i < prefix) {
+            apply(&mut areas, *offset, data);
+        }
+        areas
+    }
+}
+
+fn apply(areas: &mut [(u64, Vec<u8>)], offset: u64, data: &[u8]) {
+    for (at, area) in areas {
+        let start = offset.max(*at);
+        let end = (offset + data.len() as u64).min(*at + PHYS_SIZE as u64);
+        if start < end {
+            area[(start - *at) as usize..(end - *at) as usize]
+                .copy_from_slice(&data[(start - offset) as usize..(end - offset) as usize]);
+        }
+    }
 }
 
 /// Every recorded pool, its label areas as its last write to them left
@@ -551,30 +586,47 @@ fn recorded_pool(dir: &Path) -> Recorded {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or_else(|| panic!("{name}: no dev_bytes"));
     let offsets = phys_offsets(dev_bytes).expect("four labels");
-    let mut areas: Vec<(u64, Vec<u8>)> = offsets
-        .iter()
-        .map(|&at| (at, vec![0u8; PHYS_SIZE]))
-        .collect();
+    let mut writes = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let cols: Vec<&str> = line.split('\t').collect();
-        let [_, op, offset, _, data] = cols.as_slice() else {
+        let [i, op, offset, _, data] = cols.as_slice() else {
             panic!("{name}: a record of {} columns", cols.len());
         };
         if !op.starts_with("write") || *data == "-" {
             continue;
         }
+        let i: usize = i.parse().expect("a record's number");
         let offset: u64 = offset.parse().expect("an offset");
         let data = unhex(data);
-        for (at, area) in &mut areas {
-            let start = offset.max(*at);
-            let end = (offset + data.len() as u64).min(*at + PHYS_SIZE as u64);
-            if start < end {
-                area[(start - *at) as usize..(end - *at) as usize]
-                    .copy_from_slice(&data[(start - offset) as usize..(end - offset) as usize]);
-            }
+        let end = offset + data.len() as u64;
+        if offsets
+            .iter()
+            .any(|&at| offset < at + PHYS_SIZE as u64 && at < end)
+        {
+            writes.push((i, offset, data));
         }
     }
-    Recorded { name, areas }
+    let cuts = std::fs::read_to_string(dir.join("cuts.tsv"))
+        .unwrap_or_else(|e| panic!("{name}: cuts.tsv: {e}"))
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            (
+                cols[1].parse().expect("a cut's group"),
+                cols[2].parse().expect("a cut's prefix"),
+            )
+        })
+        .collect();
+    let mut pool = Recorded {
+        name,
+        areas: Vec::new(),
+        offsets,
+        writes,
+        cuts,
+    };
+    pool.areas = pool.areas_at(usize::MAX);
+    pool
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -598,7 +650,8 @@ fn areas_of(pool: &Recorded) -> [(u64, &[u8]); 4] {
 fn every_recorded_pools_labels_read_agree_and_encode_back() {
     for pool in recorded() {
         let name = &pool.name;
-        let config = read_labels(areas_of(&pool)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let config =
+            read_labels(areas_of(&pool), u64::MAX).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(config.name, "skzcut", "{name}");
         assert_eq!(config.guid, config.top_guid, "{name}: a leaf top vdev");
         assert_eq!(
@@ -627,7 +680,7 @@ fn the_slog_pool_has_its_log_as_a_second_top_level_vdev() {
         .into_iter()
         .find(|p| p.name == "slog")
         .expect("the slog pool");
-    let config = read_labels(areas_of(&pool)).expect("reads");
+    let config = read_labels(areas_of(&pool), u64::MAX).expect("reads");
     assert_eq!(config.vdev_children, 2);
     assert_eq!(config.txg, 60);
     assert_eq!(config.pool_guid, 10684182508515300334);
@@ -658,7 +711,7 @@ fn a_label_whose_checksum_fails_is_refused_by_number() {
         let views: Vec<(u64, &[u8])> = areas.iter().map(|(at, a)| (*at, a.as_slice())).collect();
         let views: [(u64, &[u8]); 4] = [views[0], views[1], views[2], views[3]];
         assert_eq!(
-            read_labels(views).map(|_| ()),
+            read_labels(views, u64::MAX).map(|_| ()),
             Err(LabelsError {
                 label,
                 why: LabelError::Checksum
@@ -676,28 +729,215 @@ fn a_label_read_at_another_offset_fails_its_checksum() {
     assert_eq!(read_label(*at + 512, area), Err(LabelError::Checksum));
 }
 
-#[test]
-fn labels_that_differ_are_refused() {
-    // Label 3 carrying label 0's config at another txg, sealed so that
-    // its checksum holds: the odd labels of a cut taken while a new
-    // configuration was being written.
+/// `areas` with `list` written, sealed, into the labels of `pair` (0:
+/// labels 0 and 2; 1: labels 1 and 3), or into the one label `label`.
+fn write_list(areas: &mut [(u64, Vec<u8>)], labels: &[usize], list: &NvList) {
+    let bytes = encode(list).expect("encodes");
+    for &label in labels {
+        let (at, area) = &mut areas[label];
+        area.fill(0);
+        area[..bytes.len()].copy_from_slice(&bytes);
+        seal(area, *at, ByteOrder::Little);
+    }
+}
+
+fn views(areas: &[(u64, Vec<u8>)]) -> [(u64, &[u8]); 4] {
+    [
+        (areas[0].0, areas[0].1.as_slice()),
+        (areas[1].0, areas[1].1.as_slice()),
+        (areas[2].0, areas[2].1.as_slice()),
+        (areas[3].0, areas[3].1.as_slice()),
+    ]
+}
+
+/// The last configuration of the first recorded pool, and the same at
+/// the next group: what the even labels hold while the odd ones still
+/// hold the old (`vdev_config_sync`).
+fn old_and_new() -> (Recorded, NvList, NvList, u64) {
     let pool = recorded().remove(0);
-    let mut config = read_labels(areas_of(&pool)).expect("reads").list;
-    config.set("txg", Value::U64(config.u64("txg").expect("txg") + 1));
-    let bytes = encode(&config).expect("encodes");
+    let old = read_labels(areas_of(&pool), u64::MAX).expect("reads");
+    let mut new = old.list.clone();
+    new.set("txg", Value::U64(old.txg + 1));
+    new.set("vdev_children", Value::U64(old.vdev_children + 1));
+    (pool, old.list, new, old.txg)
+}
+
+#[test]
+fn two_pairs_at_two_groups_read_the_newer_one_not_above_the_group() {
+    let (pool, old, new, txg) = old_and_new();
+    for (newer, older) in [([0, 2], [1, 3]), ([1, 3], [0, 2])] {
+        let mut areas = pool.areas.clone();
+        write_list(&mut areas, &older, &old);
+        write_list(&mut areas, &newer, &new);
+        // The cut's group is the new configuration's or later: the
+        // newer pair.
+        for group in [txg + 1, txg + 2, u64::MAX] {
+            let config = read_labels(views(&areas), group).expect("reads");
+            assert_eq!(config.list, new, "newer pair {newer:?}, group {group}");
+        }
+        // The cut's group is the old configuration's: the newer pair was
+        // written after it, and the older one is the cut's.
+        let config = read_labels(views(&areas), txg).expect("reads");
+        assert_eq!(config.list, old, "newer pair {newer:?}, group {txg}");
+        // Both pairs after the cut's group.
+        assert_eq!(
+            read_labels(views(&areas), txg - 1).map(|_| ()),
+            Err(LabelsError {
+                label: 0,
+                why: LabelError::AfterGroup(txg - 1)
+            }),
+            "newer pair {newer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pair_whose_two_labels_differ_is_refused() {
+    let (pool, old, new, txg) = old_and_new();
+    // One label of a pair new, the other old: label 2 differs from 0,
+    // label 3 from 1. The other pair agrees, and is not read instead.
+    for (label, pair) in [(0, 2), (2, 2), (1, 3), (3, 3)] {
+        let mut areas = pool.areas.clone();
+        write_list(&mut areas, &[label], &new);
+        assert_eq!(
+            read_labels(views(&areas), u64::MAX).map(|_| ()),
+            Err(LabelsError {
+                label: pair,
+                why: LabelError::Disagrees
+            }),
+            "label {label} new"
+        );
+    }
+    // No pair agrees.
     let mut areas = pool.areas.clone();
-    let (at, area) = &mut areas[3];
-    area.fill(0);
-    area[..bytes.len()].copy_from_slice(&bytes);
-    seal(area, *at, ByteOrder::Little);
-    let views: Vec<(u64, &[u8])> = areas.iter().map(|(at, a)| (*at, a.as_slice())).collect();
+    write_list(&mut areas, &[0, 1], &new);
     assert_eq!(
-        read_labels([views[0], views[1], views[2], views[3]]).map(|_| ()),
+        read_labels(views(&areas), u64::MAX).map(|_| ()),
         Err(LabelsError {
-            label: 3,
+            label: 2,
             why: LabelError::Disagrees
         })
     );
+    // Two pairs at one group that differ.
+    let mut same = old.clone();
+    same.set("vdev_children", Value::U64(9));
+    let mut areas = pool.areas.clone();
+    write_list(&mut areas, &[1, 3], &same);
+    assert_eq!(
+        read_labels(views(&areas), u64::MAX).map(|_| ()),
+        Err(LabelsError {
+            label: 1,
+            why: LabelError::Disagrees
+        }),
+        "two configurations at group {txg}"
+    );
+}
+
+#[test]
+fn a_pair_with_one_label_unread_is_refused() {
+    let (pool, _, new, _) = old_and_new();
+    for label in 0..4 {
+        let mut areas = pool.areas.clone();
+        // The pairs at two groups, and one label's checksum broken.
+        write_list(&mut areas, &[1, 3], &new);
+        areas[label].1[100] ^= 1;
+        assert_eq!(
+            read_labels(views(&areas), u64::MAX).map(|_| ()),
+            Err(LabelsError {
+                label,
+                why: LabelError::Checksum
+            }),
+            "label {label}"
+        );
+    }
+}
+
+#[test]
+fn pairs_that_name_another_pool_or_vdev_are_refused() {
+    let (pool, _, new, _) = old_and_new();
+    for field in ["pool_guid", "guid", "top_guid"] {
+        let mut other = new.clone();
+        other.set(field, Value::U64(other.u64(field).expect("a GUID") ^ 1));
+        let mut areas = pool.areas.clone();
+        write_list(&mut areas, &[1, 3], &other);
+        assert_eq!(
+            read_labels(views(&areas), u64::MAX).map(|_| ()),
+            Err(LabelsError {
+                label: 1,
+                why: LabelError::OtherDevice(field)
+            }),
+            "{field}"
+        );
+    }
+}
+
+/// Every cut of every recorded pool: the device at the cut's instant
+/// reads, from the pair of labels with the newest group not above the
+/// cut's, and some cuts fall between the even and the odd labels.
+/// Three, all in `config`, fall between the two halves of a change of
+/// the pool's or the device's identity, and the rule refuses two pairs
+/// that name two pools or two vdevs:
+/// - group 20, inside `zpool reguid`: labels 0 and 2 at group 20 with
+///   the new `pool_guid`, 1 and 3 at group 18 with the old;
+/// - group 25, inside `zpool attach`: 0 and 2 at group 25 under a new
+///   top-level mirror (`top_guid`), 1 and 3 at group 20 a disk alone;
+/// - group 35, inside `zpool detach`: 0 and 2 at group 35 a disk alone
+///   that took the mirror's GUID (`guid`), 1 and 3 at group 30 under
+///   the mirror.
+#[test]
+fn every_recorded_cut_reads_its_labels() {
+    let mut cuts = 0;
+    let mut between = 0;
+    let mut refused = Vec::new();
+    for pool in recorded() {
+        let name = &pool.name;
+        for &(group, prefix) in &pool.cuts {
+            cuts += 1;
+            let areas = pool.areas_at(prefix);
+            let config = match read_labels(views(&areas), group) {
+                Ok(config) => config,
+                Err(e) => {
+                    refused.push((name.clone(), group, e));
+                    continue;
+                }
+            };
+            let each: Vec<Config> = (0..4)
+                .map(|l| read_label(areas[l].0, &areas[l].1).expect("each label reads"))
+                .collect();
+            assert_eq!(each[0], each[2], "{name}, group {group}");
+            assert_eq!(each[1], each[3], "{name}, group {group}");
+            let best = [&each[0], &each[1]]
+                .into_iter()
+                .filter(|c| c.txg <= group)
+                .max_by_key(|c| c.txg)
+                .expect("a pair at or below the group");
+            assert_eq!(&config, best, "{name}, group {group}");
+            if each[0] != each[1] {
+                between += 1;
+            }
+        }
+    }
+    eprintln!("{cuts} recorded cuts; at {between} read, the two pairs differ");
+    let other = |group, field| {
+        (
+            "config".to_string(),
+            group,
+            LabelsError {
+                label: 1,
+                why: LabelError::OtherDevice(field),
+            },
+        )
+    };
+    assert_eq!(
+        refused,
+        [
+            other(20, "pool_guid"),
+            other(25, "top_guid"),
+            other(35, "guid")
+        ]
+    );
+    assert!(cuts > 300, "{cuts} cuts");
+    assert!(between > 0, "no cut between the even and odd labels");
 }
 
 #[test]
@@ -761,7 +1001,7 @@ fn slog_config() -> Config {
         .into_iter()
         .find(|p| p.name == "slog")
         .expect("the slog pool");
-    read_labels(areas_of(&pool)).expect("reads")
+    read_labels(areas_of(&pool), u64::MAX).expect("reads")
 }
 
 #[test]
@@ -839,9 +1079,13 @@ fn the_import_configuration_refuses_what_it_cannot_say() {
         import_config(&many, "/dev/clone"),
         Err(ConfigError::Children(MAX_CHILDREN + 1))
     );
-    // A path that the C tool would not read back.
+    // A path that the C tool would not read back, or that libzpool
+    // would not open (not absolute).
     assert_eq!(import_config(&config, ""), Err(ConfigError::Path));
     assert_eq!(import_config(&config, "a\0b"), Err(ConfigError::Path));
+    assert_eq!(import_config(&config, "/dev/a\0b"), Err(ConfigError::Path));
+    assert_eq!(import_config(&config, "dev/clone"), Err(ConfigError::Path));
+    assert_eq!(import_config(&config, "clone"), Err(ConfigError::Path));
 }
 
 // --- libnvpair, run ----------------------------------------------------------

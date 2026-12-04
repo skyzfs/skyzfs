@@ -67,8 +67,8 @@
 //! [`read_labels`] reads the four `vdev_phys_t` areas of a vdev
 //! (`include/sys/vdev_impl.h` lines 481 and 502: 112 KiB, the packed
 //! list and then zeros, the label checksum in its last 40 bytes), holds
-//! each to its checksum and holds them to one another, and gives the
-//! fields of [`Config`]. [`import_config`] writes the configuration the
+//! each to its checksum and each pair (0 and 2, 1 and 3) to itself, and
+//! gives the fields of [`Config`] from the pair a cut's group reads. [`import_config`] writes the configuration the
 //! offline session imports from, as `skyzfs-reguid-trials config` writes it.
 
 use skyzfs_uberblock::{label_checksum_holds, Labels, ECK_LEN, LABELS};
@@ -334,8 +334,18 @@ pub enum LabelError {
     List(Error),
     /// It lacks a field of [`FIELDS`], or has it with another type.
     Field(&'static str),
-    /// Its configuration is not label 0's.
+    /// Its configuration is not that of the other label of its pair
+    /// (labels 0 and 2, 1 and 3; given at label 2 or 3), or the two
+    /// pairs hold different configurations at one group (given at
+    /// label 1).
     Disagrees,
+    /// The two pairs name another pool or another vdev: the field
+    /// (`pool_guid`, `guid` or `top_guid`) that differs. Given at
+    /// label 1.
+    OtherDevice(&'static str),
+    /// Both pairs were written in a group after the cut's, which is
+    /// given. Given at label 0.
+    AfterGroup(u64),
 }
 
 /// Why a device's labels were not read: the first label, in their
@@ -373,35 +383,57 @@ pub fn read_label(offset: u64, area: &[u8]) -> Result<Config, LabelError> {
     Config::from_list(list)
 }
 
-/// Read a device's configuration from its four labels' areas, each with
-/// its offset (see [`phys_offsets`]): every label must be read and all
-/// four must hold the same configuration.
+/// Read a device's configuration, at a cut of group `group`, from its
+/// four labels' areas, each with its offset (see [`phys_offsets`]).
 ///
-/// All four, and the same: the conservative reading of N4's "agreement
-/// between them". ZFS itself reads the label of the highest group that
-/// it can (`vdev_label_read_config`), and while a new configuration is
-/// being written the even labels have it before the odd ones
-/// (`vdev_config_sync`); a clone taken in that window is refused here
-/// rather than imported from one half of its labels.
-pub fn read_labels(areas: [(u64, &[u8]); LABELS]) -> Result<Config, LabelsError> {
-    let mut first: Option<Config> = None;
+/// The labels are read as two pairs, 0 and 2, 1 and 3, as ZFS writes
+/// them (`vdev_config_sync`): the even labels, then the uberblocks and a
+/// flush, then the odd labels. A cut can fall between the two halves,
+/// so the pairs may hold two configurations, of two groups. Every label
+/// must be read (its checksum, its list, its fields); the two labels of
+/// a pair must hold the same configuration; two pairs that differ must
+/// name the same pool (`pool_guid`), the same device (`guid`) and the
+/// same top-level vdev (`top_guid`), at two groups. The configuration
+/// is the pair's whose group (`txg`) is the newest not above `group`,
+/// as ZFS reads the label of the newest group not above the one it
+/// loads (`vdev_label_read_config`). Anything else is refused: this is
+/// N4's "agreement between the labels", read per pair.
+pub fn read_labels(areas: [(u64, &[u8]); LABELS], group: u64) -> Result<Config, LabelsError> {
+    let mut read = Vec::with_capacity(LABELS);
     for (label, (offset, area)) in areas.into_iter().enumerate() {
-        let config = read_label(offset, area).map_err(|why| LabelsError { label, why })?;
-        match &first {
-            None => first = Some(config),
-            Some(zero) if zero.list != config.list => {
-                return Err(LabelsError {
-                    label,
-                    why: LabelError::Disagrees,
-                })
-            }
-            Some(_) => {}
+        read.push(read_label(offset, area).map_err(|why| LabelsError { label, why })?);
+    }
+    let refuse = |label, why| Err(LabelsError { label, why });
+    for (first, second) in [(0, 2), (1, 3)] {
+        if read[first].list != read[second].list {
+            return refuse(second, LabelError::Disagrees);
         }
     }
-    first.ok_or(LabelsError {
-        label: 0,
-        why: LabelError::Size(0),
-    })
+    let mut read = read.into_iter();
+    let (Some(even), Some(odd)) = (read.next(), read.next()) else {
+        return refuse(0, LabelError::Size(0));
+    };
+    if even.list != odd.list {
+        let fields = [
+            ("pool_guid", even.pool_guid, odd.pool_guid),
+            ("guid", even.guid, odd.guid),
+            ("top_guid", even.top_guid, odd.top_guid),
+        ];
+        if let Some((field, _, _)) = fields.into_iter().find(|(_, a, b)| a != b) {
+            return refuse(1, LabelError::OtherDevice(field));
+        }
+        if even.txg == odd.txg {
+            return refuse(1, LabelError::Disagrees);
+        }
+    }
+    [even, odd]
+        .into_iter()
+        .filter(|config| config.txg <= group)
+        .max_by_key(|config| config.txg)
+        .ok_or(LabelsError {
+            label: 0,
+            why: LabelError::AfterGroup(group),
+        })
 }
 
 #[cfg(test)]

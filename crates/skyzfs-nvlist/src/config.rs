@@ -15,7 +15,10 @@ pub enum ConfigError {
     /// The tree is not the label's own leaf: its GUID is not the label's
     /// `guid` and `top_guid`, or its id is not below `vdev_children`.
     Tree,
-    /// A path that is empty or has a NUL.
+    /// A path that is not absolute (empty, or not starting with `/`),
+    /// or has a NUL. libzpool's file and disk vdevs refuse a path that
+    /// does not start with `/` when they open it, so such a
+    /// configuration could not import.
     Path,
     /// More top-level vdevs than [`MAX_CHILDREN`].
     Children(u64),
@@ -27,7 +30,7 @@ pub enum ConfigError {
 pub const MAX_CHILDREN: u64 = 1 << 12;
 
 fn path_ok(path: &str) -> bool {
-    !path.is_empty() && !path.contains('\0')
+    path.starts_with('/') && !path.contains('\0')
 }
 
 /// The configuration to import the clone from: the label's top-level
