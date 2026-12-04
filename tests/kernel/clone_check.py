@@ -13,11 +13,12 @@ its manifest (the bytes the publish wrote), the source's id and size.
 clplain:
 - clone_made: the clone ended 0 and said it made the volume.
 - shape_plain: node B finds the clone as a clone is made: a superblock of
-  the source's size, a clone base that names the source and ct's commit,
-  head one commit with no parent; the file `clone` names cut-NAME, ct,
-  ct's commit, the manifest's length and hash as ct's row has them, and
-  head's commit as its base; snap/ct is pinned by clone:NAME;
-  --manifest-out holds the published manifest.
+  the source's size and shard size, a clone base that names the source
+  and ct's commit, head one commit with no parent; the file `clone` names
+  cut-NAME, ct, ct's commit, the manifest's length and hash as ct's row
+  has them, and head's commit as its base; snap/ct is pinned by
+  clone:NAME and by no other holder (clkill: by the course's clones made
+  so far, exactly); --manifest-out holds the published manifest.
 - labels_present: serve 1 of the clone, started with object storage
   down, came ready without saying it could not read the labels' rings:
   the four labels were on this node before its first start.
@@ -51,11 +52,21 @@ clkill:
   unserved, and the same command run into another, which ended 0 and
   said it found the clone as a clone left it; shape_again and
   reads_again as above for it.
-- With the daemon's `clone --kill-at`, for each STEP: kill_STEP (the
-  run ended 137, and its stderr has the hook's own line for STEP,
-  `skyzfsd: test hook --kill-at: killed at STEP`), rerun_STEP (the same command
-  again ended 0), said_STEP (INFO: made or found), shape_STEP and
-  reads_STEP. Without it, kills WAITING.
+- With the daemon's `clone --kill-at`: kill_steps (the help's list
+  after --kill-at is STEPS), and for each STEP: kill_STEP (the run ended
+  137, and its stderr has the hook's own line for STEP, `skyzfsd: test
+  hook --kill-at: killed at STEP`); left_STEP (what the kill left, as
+  KILL_LEFT says for STEP, read from the file system and node B and not
+  from the daemon's word: the directory's listing, whether
+  --manifest-out was written, how far the clone got in the bucket, and
+  from head on that the re-run's head is the kill's); rerun_STEP (the
+  same command again ended 0); said_STEP (the re-run says made or found
+  as KILL_LEFT has it, and "its volume on this node found" at volume
+  alone); kept_record and kept_volume (the file clone the kill left is
+  the re-run's: at record but its local volume, which the re-run makes
+  anew, and at volume whole, the volume taken back); shape_STEP and
+  reads_STEP. Without the hook, kills WAITING where the job built
+  another commit's daemon (`may-wait.txt`), else FAILED.
 
 clrefuse: refused_LABEL for other (a name another volume's), self (the
 source's name), nosnap (no snap/nosuch), othersnap (a name that is a
@@ -68,7 +79,10 @@ published with an empty manifest, without --without-manifest: refused,
 the error names the option) and empty_best_effort (with it: made, the
 line says best effort, --manifest-out empty, snap/ct0 pinned).
 
-- clone_command WAITING: this skyzfsd has no clone command; nothing else.
+- clone_command: this skyzfsd's help has no clone command the rig can
+  read. WAITING where the job built another commit's daemon
+  (`daemon_ref`, `may-wait.txt` yes), FAILED otherwise: since #210 the
+  checkout's daemon has one. Nothing else is judged.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
@@ -88,6 +102,22 @@ COURSES = ('clplain', 'clkill', 'clrefuse')
 STEPS = ('pin', 'superblock', 'clone-base', 'commit', 'head', 'manifest', 'record', 'volume')
 # The line the hook writes to stderr before its SIGKILL (#210, clone/kill.rs).
 HOOK_SAID = 'skyzfsd: test hook --kill-at: killed at '
+# What a kill at each step leaves (#210: `place`, then `clone_with`; the review of #219, B1): the clone's
+# directory (None: absent; 'clone': that file alone; 'volume': the record and a volume, no `remote`), whether
+# --manifest-out was written, how far the clone got in the bucket (BUCKET), and what the re-run says.
+KILL_LEFT = {
+    'pin': (None, False, 'pin', 'made'),
+    'superblock': (None, False, 'superblock', 'made'),
+    'clone-base': (None, False, 'clone_base', 'made'),
+    # A commit object no ref names: node B cannot tell it from clone-base.
+    'commit': (None, False, 'clone_base', 'made'),
+    'head': (None, False, 'head', 'found'),
+    'manifest': (None, True, 'head', 'found'),
+    'record': ('clone', True, 'head', 'found'),
+    'volume': ('volume', True, 'head', 'found'),
+}
+BUCKET = ('pin', 'superblock', 'clone_base', 'head')
+FOUND_HERE = ', its volume on this node found as the same command left it'
 REFUSED = ('other', 'self', 'nosnap', 'othersnap', 'manlen', 'manhash')
 T = 'ct'
 HEX64 = cc.HEX64
@@ -189,14 +219,16 @@ def judge_run(key, run, placed):
     return key, 'ok', f'ended 0: {said[:200]}'
 
 
-def judge_shape(label, f, g):
+def judge_shape(label, f, g, pins=None):
     """The bucket, the file `clone` and --manifest-out of one clone made.
-    f: the course's facts (source_id, size, commit, len, hash, manifest,
-    name); g: the clone's (vol, of, log, pins, record, man_out)."""
+    f: the course's facts (source_id, size, shard, commit, len, hash,
+    manifest, name); g: the clone's (vol, of, log, pins, record, man_out).
+    PINS: the holders snap/ct must have, exactly; None: the clone's own
+    among them."""
     wrong = []
     of, log = g['of'], g['log']
-    if of['superblock'] is None or of['superblock'][0] != f['size']:
-        wrong.append(f'superblock {of["superblock"]}, not of {f["size"]} bytes')
+    if of['superblock'] != (f['size'], f['shard']):
+        wrong.append(f'superblock {of["superblock"]}, not the source\'s {f["size"]} bytes in shards of {f["shard"]}')
     if of['clone_base'] != (f['source_id'], f['commit']):
         wrong.append(f'clone base {of["clone_base"]}, not ({f["source_id"]}, {cc.short(f["commit"])})')
     if len(log) != 1 or log[0]['parent'] is not None:
@@ -205,6 +237,8 @@ def judge_shape(label, f, g):
     holder = f'clone:{g["vol"]}'
     if holder not in g['pins']:
         wrong.append(f'snap/{T} is not pinned by {holder} (pins {sorted(g["pins"])})')
+    elif pins is not None and g['pins'] != pins:
+        wrong.append(f'snap/{T} is pinned by {sorted(g["pins"])}, not exactly {sorted(pins)}')
     rec = g['record']
     want = {'volume': g['vol'], 'volume-id': of['volume'],
             'source': f'cut-{f["name"]}', 'source-id': f['source_id'], 'snapshot': T, 'commit': f['commit'],
@@ -225,7 +259,8 @@ def judge_shape(label, f, g):
         return f'shape_{label}', 'FAILED', '; '.join(wrong)
     return f'shape_{label}', 'ok', (f'{f["size"]} bytes, a clone of {cc.short(f["commit"])}, head '
                                     f'{cc.short(log[0]["commit"])} with no parent and the base of the file clone, '
-                                    f'pinned by {holder}, the manifest written out')
+                                    f'pinned by {holder}' + ('' if pins is None else f' and {len(pins) - 1} other') +
+                                    ', the manifest written out')
 
 
 def judge_reads(key, got, err, want):
@@ -258,6 +293,25 @@ def judge_refused(key, run, pins):
     return key, 'ok', f'ended 1, nothing made, no pin: {cc.flat(run["err"])[:200]}'
 
 
+def may_wait(cdir, why):
+    """(VERDICT, DETAIL) for something the daemon's help lacks: WAITING where the job built another commit's daemon,
+    which may be older than the clone command (may-wait.txt yes), else FAILED."""
+    if (cc.text(cdir, 'may-wait.txt', must=False) or '').strip() == 'yes':
+        return 'WAITING', why + ' (a daemon built from daemon_ref)'
+    return 'FAILED', why + ': the daemon built from the checkout has it since #210, or the rig could not read its help'
+
+
+def judge_kill_steps(usage):
+    """kill_steps: the steps the help lists after --kill-at are STEPS, in order: a step the daemon adds later is
+    not skipped without a word."""
+    m = re.search(r'--kill-at ([a-z|-]+)', usage)
+    listed = tuple(m.group(1).split('|')) if m else ()
+    if listed != STEPS:
+        return 'kill_steps', 'FAILED', f'the help lists {"|".join(listed) or "nothing"} after --kill-at, the course ' \
+                                       f'kills at {"|".join(STEPS)}'
+    return 'kill_steps', 'ok', 'the help lists the eight steps the course kills at'
+
+
 def judge_kill(step, run):
     key = f'kill_{step}'
     if run is None:
@@ -268,6 +322,90 @@ def judge_kill(step, run):
                                + ('' if said else f', and no line "{HOOK_SAID}{step}"')
                                + f': {cc.flat(run["err"])[-300:]}')
     return key, 'ok', f'ended 137: {said.group(0)}'
+
+
+def reached(g, rc):
+    """How far a clone got in the bucket (BUCKET's index, -1: nothing), or a string that says why it is not a
+    prefix of BUCKET. g: clone_of's facts; rc: node B's log's exit."""
+    if rc == 4:
+        return 'node B\'s log could not read the commit head names'
+    have = (f'clone:{g["vol"]}' in g['pins'], g['of']['superblock'] is not None, g['of']['clone_base'] is not None,
+            bool(g['log']))
+    n = have.index(False) if False in have else len(have)
+    if any(have[n:]):
+        return 'the bucket holds ' + ', '.join(b for b, h in zip(BUCKET, have) if h) + ', not a prefix of ' + \
+            ', '.join(BUCKET)
+    return n - 1
+
+
+def judge_left(step, kill, gk, rc, man, rerun_log, f):
+    """left_STEP: what the kill at STEP left. kill: its run (dir); gk: node B's facts after it (clone_of); rc:
+    their log's exit; man: its --manifest-out bytes or None; rerun_log: node B's log after the re-run."""
+    want_dir, want_man, want_bucket, _ = KILL_LEFT[step]
+    wrong = []
+    listing = None if kill['dir'] is None else set(kill['dir'])
+    if want_dir is None and listing is not None:
+        wrong.append(f'its directory holds {sorted(listing)}, not absent')
+    elif want_dir == 'clone' and listing != {'clone'}:
+        held = 'nothing' if listing is None else sorted(listing)
+        wrong.append(f'its directory holds {held}, not the file clone alone')
+    elif want_dir == 'volume' and (listing is None or not {'clone', 'volume'} <= listing or 'remote' in listing):
+        wrong.append(f'its directory holds {"nothing" if listing is None else sorted(listing)}, not the record and a '
+                     f'volume without remote')
+    if want_man and man != f['manifest']:
+        wrong.append('--manifest-out ' + ('not written' if man is None else 'not the published manifest'))
+    elif not want_man and man is not None:
+        wrong.append('--manifest-out written')
+    got = reached(gk, rc)
+    want = BUCKET.index(want_bucket)
+    if isinstance(got, str):
+        wrong.append(got)
+    elif got != want:
+        wrong.append(f'the bucket holds the clone up to {BUCKET[got] if got >= 0 else "nothing"}, not {want_bucket}')
+    elif want_bucket == 'head':
+        kh = [c['commit'] for c in gk['log']]
+        rh = [c['commit'] for c in rerun_log]
+        if len(kh) != 1 or kh != rh:
+            wrong.append(f'head holds {[cc.short(c) for c in kh]} after the kill, {[cc.short(c) for c in rh]} after '
+                         f'the re-run')
+    if wrong:
+        return f'left_{step}', 'FAILED', '; '.join(wrong)
+    return f'left_{step}', 'ok', (f'directory {"absent" if listing is None else " ".join(sorted(listing))}, '
+                                  f'--manifest-out {"written" if want_man else "not written"}, the bucket up to '
+                                  f'{want_bucket}' + (', the re-run\'s head the kill\'s' if want_bucket == 'head'
+                                                      else ''))
+
+
+def judge_said(step, run):
+    """said_STEP: the re-run's word against KILL_LEFT."""
+    out = run['out']
+    placed = 'made' if '(made)' in out else 'found' if '(found as a clone left it)' in out else 'neither'
+    here = FOUND_HERE in out
+    want_placed, want_here = KILL_LEFT[step][3], step == 'volume'
+    said = placed + (', its volume on this node found' if here else '')
+    if (placed, here) != (want_placed, want_here):
+        want = want_placed + (', its volume on this node found' if want_here else '')
+        return f'said_{step}', 'FAILED', f'said {said}, not {want}: {out[:200]}'
+    return f'said_{step}', 'ok', said
+
+
+def judge_kept(step, kill_rec, rerun_rec):
+    """kept_STEP (record, volume): the file clone the kill left, against the re-run's (the raw texts)."""
+    key = f'kept_{step}'
+    a = None if kill_rec is None else read_record(kill_rec)
+    b = None if rerun_rec is None else read_record(rerun_rec)
+    if a is None or b is None:
+        return key, 'FAILED', (f'the file clone {"the kill left" if a is None else "after the re-run"} is not there '
+                               f'or not of version 1')
+    if step == 'volume':
+        if kill_rec != rerun_rec:
+            return key, 'FAILED', ('the re-run\'s record is not the one the kill left: ' +
+                                   ', '.join(k for k in RECORD_KEYS if a[k] != b[k]))
+        return key, 'ok', f'the record the kill left is the re-run\'s, local volume {a["local-volume"]} taken back'
+    diff = [k for k in RECORD_KEYS if k != 'local-volume' and a[k] != b[k]]
+    if diff:
+        return key, 'FAILED', 'the re-run\'s record differs from the one the kill left in ' + ', '.join(diff)
+    return key, 'ok', f'the record the kill left is the re-run\'s but its local volume, base {cc.short(a["base"])}'
 
 
 def judge_plain(f):
@@ -323,7 +461,8 @@ def facts(rdir, cdir, name, dev_bytes):
     if row['ref'] != row['commit'] or row['manifest'] != 'matches':
         raise RigError(f'snap/{T} names {cc.short(row["ref"])}, its row {cc.short(row["commit"])}, the manifest '
                        f'{row["manifest"]}: the publish is not whole')
-    return {'name': name, 'source_id': of['volume'], 'size': dev_bytes, 'commit': row['commit'], 'len': row['len'],
+    return {'name': name, 'source_id': of['volume'], 'size': dev_bytes, 'shard': of['superblock'][1],
+            'commit': row['commit'], 'len': row['len'],
             'hash': row['hash'], 'manifest': manifest, 'ct_sums': cc.read_sums(manifest.decode(errors='replace'))}
 
 
@@ -359,7 +498,7 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
     if name == 'clplain':
         run = run_vol(cdir, 'plain')
         rep.put(*judge_run('clone_made', run, 'made'))
-        rep.put(*judge_shape('plain', f, clone_of(cdir, 'plain', 'plain', f'clone-{name}')))
+        rep.put(*judge_shape('plain', f, clone_of(cdir, 'plain', 'plain', f'clone-{name}'), {f'clone:clone-{name}'}))
         st1 = cc.text(cdir, 'start-1.txt').strip()
         f.update(start_1=st1, start_ctl=cc.text(cdir, 'start-ctl.txt').strip(),
                  end=cc.read_status(cc.text(cdir, 'end-status.txt')),
@@ -379,26 +518,37 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
         rep.put(*judge_run('again_first', run_vol(cdir, 'again-1'), 'made'))
         run = run_vol(cdir, 'again')
         rep.put(*judge_run('again_found', run, 'found as a clone left it'))
-        rep.put(*judge_shape('again', f, clone_of(cdir, 'again', 'again', f'clk-again-{name}')))
+        holders = {f'clone:clk-again-{name}'}
+        rep.put(*judge_shape('again', f, clone_of(cdir, 'again', 'again', f'clk-again-{name}'), set(holders)))
         got, err = read_of_sums(cdir, 'again')
         rep.put(*judge_reads('reads_again', got, err, f['ct_sums']))
         if cc.text(cdir, 'kill-hook.txt').strip() != 'yes':
-            rep.put('kills', 'WAITING', 'this skyzfsd has no clone --kill-at: no step was killed')
+            rep.put('kills', *may_wait(cdir, 'this skyzfsd has no clone --kill-at: no step was killed'))
             return
+        rep.put(*judge_kill_steps(cc.text(cdir, 'clone-usage.txt')))
         for step in STEPS:
-            rep.put(*judge_kill(step, run_vol(cdir, f'{step}-kill')))
+            vol = f'clk-{step}-{name}'
+            holders.add(f'clone:{vol}')
+            kill = run_vol(cdir, f'{step}-kill')
+            rep.put(*judge_kill(step, kill))
             run = run_vol(cdir, step)
+            g = None if run is None else clone_of(cdir, step, step, vol)
+            if kill is not None:
+                # Judged whatever the re-run did: what the kill left is read before it.
+                gk = clone_of(cdir, f'{step}-kill', f'{step}-kill', vol)
+                rc = cc.text(cdir, f'log-{step}-kill.rc').strip()
+                rep.put(*judge_left(step, kill, gk, int(rc) if rc.isdigit() else rc, gk['man_out'],
+                                    [] if g is None else g['log'], f))
             if run is None or run['rc'] != 0:
                 rep.put(f'rerun_{step}', 'FAILED', 'the same command again did not run' if run is None else
                         f'the same command again ended {run["rc"]}: {cc.flat(run["err"])[-300:]}')
                 continue
             rep.put(f'rerun_{step}', 'ok', 'the same command again ended 0')
-            placed = 'made' if '(made)' in run['out'] else 'found' if '(found as a clone left it)' in run['out'] \
-                else 'neither'
-            # #210: a re-run that finds the volume a cut-off clone left on this node says so.
-            here = ', its volume on this node found as the same command left it' in run['out']
-            rep.put(f'said_{step}', 'INFO', placed + (', the volume on this node found' if here else ''))
-            rep.put(*judge_shape(step, f, clone_of(cdir, step, step, f'clk-{step}-{name}')))
+            rep.put(*judge_said(step, run))
+            if step in ('record', 'volume'):
+                rep.put(*judge_kept(step, cc.text(cdir, f'record-{step}-kill.txt', must=False),
+                                    cc.text(cdir, f'record-{step}.txt', must=False)))
+            rep.put(*judge_shape(step, f, g, set(holders)))
             got, err = read_of_sums(cdir, step)
             rep.put(*judge_reads(f'reads_{step}', got, err, f['ct_sums']))
     else:
@@ -474,7 +624,8 @@ def main():
         for pin, why in cc.read_verdicts(cc.text(cdir, 'verdicts.tsv', must=False) or ''):
             rep.put(f'course_{pin}', 'FAILED', why)
         if cc.text(cdir, 'clone-cmd.txt').strip() != 'yes':
-            rep.put('clone_command', 'WAITING', 'this skyzfsd has no clone command (M3.2, #210): nothing to judge')
+            rep.put('clone_command', *may_wait(cdir, 'this skyzfsd\'s help has no clone command (M3.2, #210): '
+                                                     'nothing to judge'))
         else:
             judge_course(name, rdir, cdir, int(sys.argv[5]), rep, node_b_lines(rdir))
     except RigError as e:

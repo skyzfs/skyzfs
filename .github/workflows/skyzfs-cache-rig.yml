@@ -210,9 +210,13 @@ jobs:
       - name: Seed, cache volume, kill at each point, clones, node B
         env:
           RECORDINGS: ${{ inputs.recordings || '' }}
+          DAEMON_REF: ${{ inputs.daemon_ref || '' }}
         run: |
           read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse}"
+          # A daemon built from daemon_ref may be older than clone: only then
+          # may the clone courses say WAITING (the review of #219, D2).
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
+            CUT_CLONE_MAY_WAIT="${DAEMON_REF:+1}" \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
             SKZ_S3_ENDPOINT=http://127.0.0.1:9000 \
             SKZ_S3_BUCKET="skyzfs-cache-${{ github.run_id }}-${{ github.run_attempt }}" \

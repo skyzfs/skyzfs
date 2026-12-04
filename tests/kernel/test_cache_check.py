@@ -358,7 +358,7 @@ class FindingsOf211(unittest.TestCase):
                          set(cc.RESTS_ON_HANDOVER) - {'head_at_kill'})
         # The rig's own error stays; the other lines are judged as before.
         self.assertEqual(got['head_at_kill'], 'ERROR')
-        self.assertEqual({k: x for k, x in got.items() if k not in cc.RESTS_ON_HANDOVER}, 
+        self.assertEqual({k: x for k, x in got.items() if k not in cc.RESTS_ON_HANDOVER},
                          {k: x for k, x in v.items() if k not in cc.RESTS_ON_HANDOVER})
         self.assertEqual(cc.rest_on_handover(cc.judge_handover(PRE), lines), lines)
 
@@ -562,16 +562,21 @@ class NoDescent(unittest.TestCase):
             self.assertEqual((got['nodesc_moved'], got['nodesc_no_commit']), ('ERROR', 'ok'))
 
 
-class NoDescentMain(unittest.TestCase):
+class NoDescentMainOf211(unittest.TestCase):
     """main() on a cnodesc directory (N3 of the review of #211): the
-    row's commit is read from rowset.txt, not taken from moved.txt."""
+    row's commit is read from rowset.txt, not taken from moved.txt. The
+    rows hold the lines #218's check reads too (C's row of version 3,
+    the seed's of version 2), so that the class holds after either
+    pull request merges (the review of #219, D4)."""
 
     def setUp(self):
         self.rdir = tempfile.mkdtemp()
         self.c = os.path.join(self.rdir, 'c')
         os.mkdir(self.c)
         sums = ''.join(f'{v}  {k}\n' for k, v in SEED_SUMS.items())
-        files = {'c/seed-snap.txt': 's9\n', 'c/seed-read.sha256': sums, 'c/seed-row.txt': f'head\t{H[0]}\t3\n',
+        files = {'c/seed-snap.txt': 's9\n', 'c/seed-read.sha256': sums,
+                 'c/seed-row.txt': f'head\t{H[0]}\t3\nrow_commit\t{H[0]}\nrow_token\tnone\n',
+                 'c/nodesc-row.txt': f'head\t{H[7]}\t4\nrow_commit\t{H[7]}\nrow_token\t{"0a" * 16}\n',
                  'c/base-ref.txt': f'ref\tcopied\thead\trig-base\t{H[0]}\n', 'snap-s9.sha256': sums,
                  'c/volume-1.txt': f'volume base={H[0]}\n', 'c/moved.txt': f'head\t{H[7]}\n',
                  'c/rowset.txt': f'row_commit\t{H[7]}\n', 'c/row-after.txt': f'head\t{H[7]}\t4\n',

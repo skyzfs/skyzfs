@@ -51,6 +51,8 @@ case $1 in
         case $FAKE_SERVE in
             rings) echo "skyzfsd: the start could not read 4 of the labels' 4 uberblock rings" >&2
                    echo "ready /dev/ublkb7"; exec sleep 1000 ;;
+            rings-only) echo "skyzfsd: the start could not read 4 of the labels' 4 uberblock rings" >&2
+                   exec sleep 1000 ;;
             late-rings) echo "ready /dev/ublkb7"; sleep 0.3
                    echo "skyzfsd: the start could not read 1 of the labels' 4 uberblock rings" >&2; exec sleep 1000 ;;
             ready) echo "ready /dev/ublkb7"; exec sleep 1000 ;;
@@ -114,14 +116,21 @@ is "clone_begin: no clone command -> 1, and clone-cmd.txt no" \
 is "clone_begin: a clone command -> 0, clone-cmd.txt yes, hooks set" \
     "$( { in_course 'clone_begin && echo "$ON_DAEMON_WRONG $ON_RIG_ERROR"'; cat "$T/r/k/clone-cmd.txt"; } | tr '\n' ' ')" \
     "cache_verdict cache_judged yes "
+# WAITING only for a daemon built from daemon_ref (the review of #219, D2).
+reset
+is "clone_begin: may-wait.txt yes only with CUT_CLONE_MAY_WAIT=1" \
+    "$(in_course 'clone_begin' >/dev/null; cat "$T/r/k/may-wait.txt")|$(CUT_CLONE_MAY_WAIT=1 in_course 'clone_begin' >/dev/null; cat "$T/r/k/may-wait.txt")|$(CUT_CLONE_MAY_WAIT=yes in_course 'SKYZFSD=false; clone_begin' >/dev/null; cat "$T/r/k/may-wait.txt")" \
+    "no|yes|no"
 
 # clone_start_down, each way a start can go.
-for scen in rings late-rings ready ended none; do
+for scen in rings rings-only late-rings ready ended none; do
     reset
     FAKE_SERVE=$scen in_course 'VOL=$WORK/v; clone_start_down x; echo "dev=$DEV"; clone_stop_down x' > "$T/out" 2>&1
     case $scen in
         # The line before ready: the device may not be read yet.
         rings) want="rings|$(grep '^dev=' "$T/out")" ;;
+        # The line and never ready (S6 of the review of #219).
+        rings-only) want="rings|dev=" ;;
         late-rings) want="rings|dev=/dev/ublkb7" ;;
         ready) want="ready|dev=/dev/ublkb7" ;;
         ended) want="ended|dev=" ;;
@@ -158,9 +167,31 @@ is "clplain: written over, clend, export, drain, row, facts, stop, served clone 
 is "clkill: made, removed, the same command into another directory, its facts, then the hook" \
     "$(order_of rec_clkill '^    (clone_run|rm -rf|clone_facts|if grep)')" \
     "rm clone_run rm clone_run clone_facts if "
-is "clkill: each step killed, then the same command again, then its facts" \
-    "$(body_of rec_clkill | sed -n '/for s in \$CLONE_STEPS/,/done/p' | grep -oE '(clone_run "\$s(-kill)?"|clone_facts "\$s"|--kill-at "\$s")' | tr '\n' ' ')" \
-    'clone_run "$s-kill" --kill-at "$s" clone_run "$s" clone_facts "$s" '
+is "clkill: each step killed, its facts, then the same command again, then its facts" \
+    "$(body_of rec_clkill | sed -n '/for s in \$CLONE_STEPS/,/done/p' | grep -oE '(clone_run "\$s(-kill)?"|clone_facts "\$s(-kill)?"|--kill-at "\$s")' | tr '\n' ' ')" \
+    'clone_run "$s-kill" --kill-at "$s" clone_facts "$s-kill" clone_run "$s" clone_facts "$s" '
+is "clkill: the kill writes --manifest-out to a file of its own, the re-run to another" \
+    "$(body_of rec_clkill | grep -oE -- '--manifest-out "\$CDIR/man-\$s(-kill)?\.out"' | tr '\n' ' ')" \
+    '--manifest-out "$CDIR/man-$s-kill.out" --manifest-out "$CDIR/man-$s.out" '
+# Nothing between the kill and the re-run touches the kill's directory:
+# the re-run must find what the kill left (S6 of the review of #219).
+is "clkill: no line between the kill and the re-run but node B's facts" \
+    "$(body_of rec_clkill | sed -n '/clone_run "\$s-kill"/,/clone_run "\$s" /p' | sed '1d;$d' | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "clone_facts "
+# The hook's test in rec_clkill takes clone's --kill-at, never serve's
+# --kill-at-upload (S6 of the review of #219).
+pat=$(body_of rec_clkill | sed -n "s/.*grep -qE -- '\([^']*\)'.*/\1/p")
+is "clkill: the hook is --kill-at, not --kill-at-upload" \
+    "$(printf '  skyzfsd clone  ... [--kill-at-upload put:N]\n' | grep -cE -- "$pat")|$(printf '  skyzfsd clone  ... [--kill-at pin|volume]\n' | grep -cE -- "$pat")" \
+    "0|1"
+# A clone the course needs and that failed is a verdict first, then the
+# rig's error (the review of #219, D1): cache_judged then ends it 1.
+for c in "rec_clplain clone_made" "rec_clkill again_found" "rec_clrefuse ctl_manifest_back"; do
+    read -r fn pin <<< "$c"
+    is "$fn: a failed clone is the verdict $pin before the rig's error" \
+        "$(body_of "$fn" | grep -oE "cache_verdict $pin|rig_error \"(the clone failed|the clone again failed|the course needs the clone made)" | sed 's/ .*//' | tr '\n' ' ')" \
+        "cache_verdict rig_error "
+done
 is "the steps of --kill-at, in clone's order" "$( (RECS=""; UPLOAD=1; . "$SCRIPT"; echo "$CLONE_STEPS") )" \
     "pin superblock clone-base commit head manifest record volume"
 is "clrefuse: each spoiled manifest put before its clone, the good one put back before manback" \

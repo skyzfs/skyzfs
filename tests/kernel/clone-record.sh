@@ -37,9 +37,12 @@
 #
 # clkill: with the daemon's `clone --kill-at STEP` (CLONE_STEPS; a
 # test-hooks build that has it), for each STEP a clone of its own is
-# killed at STEP and the same command run again; node B's facts of it
-# and ct's files read through it (a read-only import). Without the hook,
-# only the plain rerun below, and the check says WAITING for the kills.
+# killed at STEP; node B's facts of it are taken then (STEP-kill), with
+# what its directory holds and its own --manifest-out; the same command
+# is run again, node B's facts taken again (STEP) and ct's files read
+# through it (a read-only import). Without the hook, only the plain
+# rerun below, and the check says WAITING for the kills where the job
+# built another commit's daemon (CUT_CLONE_MAY_WAIT=1), FAILED else.
 # Always: a clone made into one directory, that directory removed (it
 # was never served), and the same command run into another: the clone
 # is found as it was left and made again on this node.
@@ -72,6 +75,9 @@
 #   end-status.txt, end-row.txt, volume-2.txt; the clone's log and
 #   pins at the end are of-end, log-end and pins-end;
 # - kill-hook.txt: yes or no (clkill); clone-cmd.txt: yes or no;
+#   clone-usage.txt: the help's clone block; may-wait.txt: yes where
+#   CUT_CLONE_MAY_WAIT=1 (a daemon built from daemon_ref, which may
+#   be older than clone), else no;
 # - verdicts.tsv: what the daemon did wrong in a step (PIN, text).
 #
 # The names this file uses that cut-record.sh and cache-record.sh set
@@ -250,6 +256,7 @@ clone_begin() {
     : > "$CDIR/verdicts.tsv"
     ON_DAEMON_WRONG=cache_verdict
     ON_RIG_ERROR=cache_judged
+    if [ "${CUT_CLONE_MAY_WAIT:-0}" = 1 ]; then echo yes > "$CDIR/may-wait.txt"; else echo no > "$CDIR/may-wait.txt"; fi
     clone_usage > "$CDIR/clone-usage.txt"
     if [ -s "$CDIR/clone-usage.txt" ]; then echo yes > "$CDIR/clone-cmd.txt"; return 0; fi
     echo no > "$CDIR/clone-cmd.txt"
@@ -266,7 +273,10 @@ rec_clplain() {
         > "$CDIR/create-ctl.log" 2>&1 \
         || rig_error "skyzfsd create of the control's cache volume failed: $(tail -n 2 "$CDIR/create-ctl.log")"
     clone_run plain "clone-$NAME" "$dir" --manifest-out "$CDIR/man-plain.out"
-    [ "$(cat "$CDIR/clone-plain.rc")" = 0 ] || rig_error "the clone failed, and the course needs one: $(tail -n 2 "$CDIR/clone-plain.err")"
+    if [ "$(cat "$CDIR/clone-plain.rc")" != 0 ]; then
+        cache_verdict clone_made "the clone ended $(cat "$CDIR/clone-plain.rc"): $(tail -n 2 "$CDIR/clone-plain.err")"
+        rig_error "the clone failed, and the course needs one"
+    fi
     clone_facts plain "clone-$NAME"
     nodeb copy-ref --volume "clone-$NAME" --ref head --to rig-first > "$CDIR/first-ref.txt" 2>&1 \
         || rig_error "node B could not copy the clone's head to rig-first: $(tail -n 2 "$CDIR/first-ref.txt")"
@@ -326,7 +336,8 @@ rec_clkill() {
         for s in $CLONE_STEPS; do
             v=clk-$s-$NAME; d=$WORK/k-$s
             rm -rf "${d:?}"
-            clone_run "$s-kill" "$v" "$d" --kill-at "$s" --manifest-out "$CDIR/man-$s.out"
+            clone_run "$s-kill" "$v" "$d" --kill-at "$s" --manifest-out "$CDIR/man-$s-kill.out"
+            clone_facts "$s-kill" "$v"
             clone_run "$s" "$v" "$d" --manifest-out "$CDIR/man-$s.out"
             clone_facts "$s" "$v"
             if [ "$(cat "$CDIR/clone-$s.rc")" = 0 ]; then
@@ -339,7 +350,10 @@ rec_clkill() {
         if [ -n "$last" ]; then clone_read "$WORK/k-$last" "$last" keep; else clone_read "$WORK/k-again-2" again2 keep; fi
     else
         echo no > "$CDIR/kill-hook.txt"
-        [ "$(cat "$CDIR/clone-again.rc")" = 0 ] || rig_error "the clone again failed, and the course needs one: $(tail -n 2 "$CDIR/clone-again.err")"
+        if [ "$(cat "$CDIR/clone-again.rc")" != 0 ]; then
+            cache_verdict again_found "the clone again ended $(cat "$CDIR/clone-again.rc"): $(tail -n 2 "$CDIR/clone-again.err")"
+            rig_error "the clone again failed, and the course needs one"
+        fi
         clone_read "$WORK/k-again-2" again keep
     fi
 }
@@ -377,6 +391,9 @@ rec_clrefuse() {
     clone_facts refuse "clr-mb-$NAME"
     CLONE_SNAP=$CLONE_T2 clone_facts refuse2 "clr-a-$NAME"
     CLONE_SNAP=$CLONE_T0 clone_facts refuse0 "clr-e-$NAME"
-    [ "$(cat "$CDIR/clone-manback.rc")" = 0 ] || rig_error "no clone of ct was made after its manifest was put back: $(tail -n 2 "$CDIR/clone-manback.err")"
+    if [ "$(cat "$CDIR/clone-manback.rc")" != 0 ]; then
+        cache_verdict ctl_manifest_back "no clone of ct was made after its manifest was put back: $(tail -n 2 "$CDIR/clone-manback.err")"
+        rig_error "the course needs the clone made after the manifest was put back"
+    fi
     clone_read "$WORK/k-r-mb" manback keep
 }

@@ -2965,8 +2965,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The volume put with an image of 1 MiB, its keys, and the ref
-    /// store: for the tests that take objects away.
     /// `pins` lists a ref's holders in order, and `pin none` for a ref
     /// no one pins.
     #[tokio::test]
@@ -3107,6 +3105,8 @@ mod tests {
         assert_eq!((a.snapshot.as_str(), a.file.as_str()), ("t", "f"));
     }
 
+    /// The volume put with an image of 1 MiB, its keys, and the ref
+    /// store: for the tests that take objects away.
     async fn put_small(
         name: &str,
     ) -> (
