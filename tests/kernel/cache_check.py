@@ -87,9 +87,11 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   a few thousand blocks. Where serve 3 counted a mismatch, INFO.
 - at_rest: serve 3 at the end: upload_state idle, no cut held,
   upload_checked not no_descent, upload_eviction allowed.
-- kill_row_v3, end_row_v3: the row at the kill (kill-row.txt, serve 1's
-  last row: the course waits for serve 1's upload before the kill) and
-  at the end (end-row.txt, serve 3's) are of version 3 and name a
+- kill_row_v3, end_row_v3: the row at the kill (kill-row.txt: serve 1's
+  last at put:1 and pending:1, serve 2's first at swap:1 and advance:1,
+  one of serve 2's in ckill; the course waits for serve 1's upload
+  before the kill) and at the end (end-row.txt, serve 3's last) are of
+  version 3 and name a
   token, as a cache volume's head swap writes it (#212; #218's review,
   S4 and S5). As nodesc_row_v3: FAILED for `row_token none`, ERROR for
   no row_token line or a malformed one; a row whose head is still the
@@ -738,6 +740,7 @@ def nodesc_facts(rdir, cdir):
     f = start_facts(rdir, cdir)
     moved = row_commit = None
     row = text(cdir, 'nodesc-row.txt')
+    seed_row = text(cdir, 'seed-row.txt')
     for ln in text(cdir, 'moved.txt').splitlines():
         p = ln.split('\t')
         if p[0] == 'head' and len(p) == 2 and HEX64.fullmatch(p[1]):
@@ -747,7 +750,7 @@ def nodesc_facts(rdir, cdir):
         if p[0] == 'row_commit' and len(p) == 2 and HEX64.fullmatch(p[1]):
             row_commit = p[1]
     f.update(moved=moved, row_commit=row_commit, c_row_token=row_token(row), c_row_head=read_head(row),
-             seed_row_token=row_token(text(cdir, 'seed-row.txt')), seed_row_cut=row_names_cut(text(cdir, 'seed-row.txt')),
+             seed_row_token=row_token(seed_row), seed_row_cut=row_names_cut(seed_row),
              state=read_status(text(cdir, 'nodesc-status.txt')), after_head=read_head(text(cdir, 'row-after.txt')))
     return f
 
