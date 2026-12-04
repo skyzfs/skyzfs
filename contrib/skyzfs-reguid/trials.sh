@@ -61,9 +61,10 @@
 # it before spa_import.
 #
 # First a line "args exit=0": device numbers and GUIDs that do not parse
-# (a sign, a space, a number past 2^32 - 1 in MAJOR:MINOR or past
-# 2^64 - 1 in a GUID) are refused with exit 2, and the largest that do
-# parse go on to the configuration. It needs no root.
+# (a sign, a space, 0x, a number past 2^32 - 1 in MAJOR:MINOR or past
+# 2^64 - 1 in a GUID) are refused with exit 2, the largest that do parse
+# go on to the configuration, and a GUID with leading zeros is read as
+# decimal. It needs no root.
 #
 # Then one line per case: the case, the tool's exit, then each of the
 # original's devices with "untouched" or "CHANGED", the number of
@@ -337,12 +338,37 @@ args_status=0
 for bad in -1:4 4294967303:4 7:4294967296 7:-1 +7:4 " 7:4" "7: 4" 7:4x 7 :4 7: 0x7:4 ""; do
 	args 2 "$bad" 1 2 || args_status=1
 done
-for bad in -1 " 1" +1 1x 18446744073709551616 ""; do
+for bad in -1 " 1" +1 1x 0x1 18446744073709551616 ""; do
 	args 2 7:4 "$bad" 2 || args_status=1
 	args 2 7:4 1 "$bad" || args_status=1
 done
 args 1 4294967295:4294967295 1 2 || args_status=1
-args 1 7:4 0x1 18446744073709551615 || args_status=1
+args 1 7:4 1 18446744073709551615 || args_status=1
+# The values read, with a configuration that is there (the codec's
+# golden of the recorded pool slog): a GUID is decimal, so a leading zero
+# is not octal. EXPECTED shows in the refusal of a pool GUID that is not
+# the one expected; NEW_POOL_GUID is the pool's own, zero-padded, and is
+# refused as such.
+golden=$(cd "$(dirname "$0")/../../crates/skyzfs-nvlist/golden" && pwd)/config-slog-placeholders.nv
+value() {
+	local want=$1 line=$2 rc out
+	shift 2
+	out=$("$tool" run "$golden" "$@" clone 2>&1)
+	rc=$?
+	if [ "$rc" != "$want" ] || [[ $out != *"$line"* ]]; then
+		echo "  args: run GOLDEN $* gave exit $rc (not $want, or without '$line'): $out" >&2
+		return 1
+	fi
+}
+pool=$("$tool" run "$golden" 7:4 1 2 clone 2>&1 | sed -n 's/^config\tfailed\tpool_guid=\([0-9]*\), expected 1$/\1/p')
+if [ -z "$pool" ]; then
+	echo "  args: the golden configuration's pool GUID was not read" >&2
+	args_status=1
+else
+	value 1 $'config\tfailed\tpool_guid='"$pool, expected 10" 7:4 010 2 || args_status=1
+	value 1 $'config\tfailed\tpool_guid='"$pool, expected 8" 7:4 0008 2 || args_status=1
+	value 1 $'config\tfailed\tthe new pool GUID is the pool\'s own' 7:4 "$pool" "00$pool" || args_status=1
+fi
 echo "args exit=$args_status"
 [ "$args_status" = 0 ] || status=1
 
