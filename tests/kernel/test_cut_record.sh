@@ -874,6 +874,19 @@ held=$(
     cut -f1-5,7,8 "$RDIR/export-busy.tsv"
     awk -F '\t' '{ print NF }' "$RDIR/export-busy.tsv"
 )
+# N8 of #226's review: a tab in a ZFS command's arguments is not a field.
+# shellcheck disable=SC2034,SC2329
+tabbed=$(
+    set -euo pipefail
+    RDIR=$T/ht; mkdir -p "$RDIR"; POOL=skz-no-such-pool-$$; SESSION=3; NAME=rec
+    log() { :; }
+    lim() { shift; "$@"; }
+    ps() { printf '  42  7 zpool zpool export\tskzcut\n'; }
+    eval "$heldfn"; eval "$mountsfn"
+    EXPORT_TRY_AT=1.0 EXPORT_RETURNED_AT=2.0 export_held 1 1
+    awk -F '\t' '{ print NF "|" $6 "|" $8 }' "$RDIR/export-busy.tsv"
+)
+is "export_held: a tab in a command's arguments is a space" "$tabbed" "8| 42 7 zpool zpool export skzcut |2.0"
 # The try's start (Codex on f4ed019) and its return (Codex on 5ff5d74)
 # are the last two fields, - where unknown; the last refusal has no wait
 # after it.

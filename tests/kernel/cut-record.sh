@@ -413,7 +413,9 @@ export_held() {
     done
     rc=0
     out=$(lim 30 ps -eo pid=,etimes=,comm=,args=) || rc=$?
-    procs=$(printf '%s\n' "$out" | awk '$3 ~ /^(zpool|zfs|zdb|zed)$/' | tr -s ' \n' ' ' | cut -c1-500)
+    # A tab in a command's arguments would be a field of the row (the
+    # review of #226, N8).
+    procs=$(printf '%s\n' "$out" | awk '$3 ~ /^(zpool|zfs|zdb|zed)$/' | tr -s ' \t\n' ' ' | cut -c1-500)
     [ "$rc" != 124 ] || procs="${procs}limit"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$SESSION" "$1" "$2" "${mounts:-none}" "${users:-none}" \
         "${procs:-none}" "${EXPORT_TRY_AT:--}" "${EXPORT_RETURNED_AT:--}" >> "$RDIR/export-busy.tsv"
