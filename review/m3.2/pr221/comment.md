@@ -9,7 +9,7 @@ The rest do not block:
 - F3, F4 and F5 are low.
 - F6, the shared staging file, is also flagged P1 by the other reviewer. I rate it low, because the read-back after the volume catches it. The lead decides whether it holds the merge.
 
-CI: not complete at 6c6a297 as of 05:31 UTC. No job has failed so far. Most rigs are still queued or running, so this cannot merge until CI is green on the head.
+CI: not complete at 6c6a297 as of 05:56 UTC: 44 jobs green, none failed, 13 still running or queued (the daemon rig on all three images among them). This cannot merge until CI is green on the head.
 
 Everything else this package was asked to do holds:
 - N8: no record is put over another.
@@ -302,14 +302,20 @@ Each plant was applied alone and then restored, and the worktree was clean after
 
 ### CI at 6c6a297
 
-As of 05:31 UTC, no job has failed.
+As of 05:56 UTC: 44 jobs succeeded, 5 were skipped by design, and none failed. Thirteen jobs had not finished:
 
 | | jobs |
 |---|---|
-| done, success | the control rig on ubuntu-24.04 and 26.04-arm; shellcheck; the rigs' no-kernel logic jobs; gate; which jobs, which server, changes |
+| running | the daemon rig (ubuntu-24.04, 26.04 and 26.04-arm); the cache rig on 26.04-arm; ci's lint and test; the agent rig's f, k and rt |
+| queued | restore on 26.04-arm; the agent rig's bd, d and r |
 | skipped by design | the skyzfs-ci lint, test and unit-arm64 runs (a pull request is open); the replay rig's reference jobs (no `tests/kernel/` change) |
-| running | the control rig on ubuntu-26.04; the replay rig "through skyzfsd" and "write into a hole" on 24.04; the k3s smokes |
-| queued | the daemon rig (every job, including which server); the cache rig (both images); cut-daemon (record through skyzfsd, three jobs); publish; restore (the stand-in's logic); ci (lint, test, unit-arm64, s3-backends, chart-lint); coverage; e2e; the replay rig on 26.04 |
+
+Finished green include:
+- the cache rig on ubuntu-26.04;
+- cut-daemon, publish and the replay rig through skyzfsd;
+- the control rig;
+- coverage, e2e and the k3s smokes;
+- unit-arm64.
 
 At 356ffda, before 6c6a297 was pushed, all of these had finished green except three:
 - the daemon rig on ubuntu-26.04, cancelled by the push;
