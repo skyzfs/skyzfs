@@ -10,9 +10,13 @@ name: skyzfs-reguid-rig
 # pinned digest) and runs its userland trials (trials.sh, nine cases,
 # with its own negative controls); no kernel module. Step 2
 # (tests/kernel/reguid-rig.sh) does it on the kernel: the tool alone in
-# a mount namespace under strace and an ftrace block probe, the kernel's
-# import of the clone beside the original, a scrub, the original's log
-# still taking writes, and a negative control with the build that has
+# a mount namespace (a chroot, nodev, CAP_MKNOD and CAP_SYS_ADMIN
+# dropped; not N4's pivot, the second look at #224, D7; open item: once
+# M3.5 builds the agent's launcher, the tool runs through it, not this
+# chroot) under strace and
+# an ftrace block probe, the kernel's import of the clone beside the
+# original, a scrub, the original's log still taking writes, and a
+# negative control with the build that has
 # no resolver. tests/kernel/reguid_check.py judges; its docstring says
 # what each line rests on, and the lines that rest on the rig alone are
 # the premise_* and probe_lost lines. Exit 1 is a verdict (on the tool, or a control that

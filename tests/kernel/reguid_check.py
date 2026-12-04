@@ -24,16 +24,33 @@ original is imported under a sync-write load:
   interval's rates, not averages since the import) and the load had
   made fsyncs.
 - premise_probe_sees_clone (rig): the run was traced from its exec
-  (`execve("/reguid", ...) = 0` in the run's strace) and the block probe
-  saw bios on the clone from the run's own threads, config's not counted
-  (the review of #224, B1). A probe that sees nothing of the tool shows
-  nothing. With no such exec, no line that rests on the run's strace is
-  judged: each is ERROR (D4).
-- premise_isolation (rig): the run had the isolation of M3 notes N4: its
-  tmpfs root mounted nodev (root-mount.txt) and neither CAP_MKNOD nor
-  CAP_SYS_ADMIN in a process started as the tool was (tool-caps.txt:
-  bounding, permitted and effective sets), so a node the tool made
-  itself could not be opened (D1).
+  (`execve("/reguid", ...) = 0` in exactly one file of the run's strace)
+  and the block probe saw bios on the clone from the run's own threads,
+  config's not counted (the review of #224, B1). A probe that sees
+  nothing of the tool shows nothing. With no such exec, no line that
+  rests on the run's strace is judged: each is ERROR (D4). The same
+  holds when two or more files have the exec, since which of them is
+  the tool's is then not known (the second look at #224, N2), and when
+  the exec's line is there and failed, which the lines say with its
+  errno (N3): a fault of the tool's build, which the job shows red.
+- premise_strace_follows (rig): every tid that a clone, clone3, fork or
+  vfork of the run's returned has a strace file of its own, so strace
+  followed every thread and process the run made (N1). One without is
+  ERROR. So is a file that no such line made, other than the run's
+  first (the process strace started): then the rig did not read every
+  line that made a thread, for one that strace wrote in another form
+  would leave "0 tids spawned" and nothing unfollowed (the review of
+  #228).
+- premise_isolation (rig): the run's isolation is a chroot, nodev and
+  CAP_MKNOD and CAP_SYS_ADMIN dropped, not M3 notes N4's pivot: the
+  run's mount namespace still holds the host's tree, and the tool keeps
+  CAP_SYS_CHROOT, so a chroot escape would reach the host's /dev (the
+  second look at #224, D7; chroot is in MAKES, so tool_opens fails one).
+  The line pins its tmpfs root mounted nodev (root-mount.txt) and
+  neither CAP_MKNOD nor CAP_SYS_ADMIN in the process that becomes the
+  tool's strace (tool-caps.txt, read by that process before its exec:
+  bounding, permitted and effective sets, N7), so a node the tool made
+  itself could neither be made nor opened (D1).
 - probe_lost (rig): no `[LOST N EVENTS]` line in the trace (D2); with
   one, the probe's lines are ERROR.
 - tool_args (rig): no output of config or run, the control's included,
@@ -50,9 +67,10 @@ original is imported under a sync-write load:
   unless each is zero). Missing, not ok, or any count other than 0 is
   FAILED.
 - tool_resolver: run's resolver refused each of the original's log,
-  cache and spare by its path in the configuration at least once: what
-  shows that the production build, the one with the resolver, ran (the
-  review of #224, S1).
+  cache and spare by its path in the configuration at least once, and
+  every path it refused is one of the original's: what shows that the
+  production build, the one with the resolver, ran (the review of #224,
+  S1). A refused path that is not the original's is FAILED.
 - strace_names_original: no system call of the tool's (config and run,
   every thread) names a path of the original's devices, under any of
   their names, either as an argument ("PATH") or as the path strace -yy
@@ -60,20 +78,55 @@ original is imported under a sync-write load:
 - strace_fd_devices: every block device an fd of the tool's referred to
   (strace -yy's <block M:N>) is the clone: a node of the original made
   under any name shows here by its number. No <block M:N> of the clone
-  at all is ERROR: the check then shows nothing.
+  at all is ERROR: the check then shows nothing. strace prints an fd on
+  a node deleted since as </path>(deleted), without the device number;
+  the open, made while the node existed, carries it, so only an fd
+  inherited on a deleted node would go unseen, and the rig passes the
+  run none (N5).
 - tool_opens: after its exec, every open the run made with success is
-  one of ALLOWED_OPENS, and no call of MAKES (mknod, mount, link and
-  the like) succeeded (D1: inside the namespace every open shows a path
-  under the tmpfs root, which names no device of the original).
+  one of ALLOWED_OPENS, and no call of MAKES (mknod, mount, link,
+  io_uring_setup and the like) succeeded (D1: inside the namespace every
+  open shows a path under the tmpfs root, which names no device of the
+  original; N4: an open inside an io_uring ring is no system call, so
+  making a ring at all fails the line). An open that never returned
+  (`= ?`, its thread ended in the call) is not counted (N6).
 - probe_original: no bio was queued on any of the original's devices
   (the data device, the loop device under it, log, cache, spare) from a
   thread of the tool's. The page cache is dropped before each run, so a
   read the tool made would be queued from its own thread.
 - orig_online_after_tool: the original is ONLINE, every device ONLINE
-  (the spare AVAIL) with no error counted, and no known data errors.
+  (the spare AVAIL) with no error counted, and no known data errors. A
+  status that `lim` abandoned at its 30 s (status-orig-N.txt.rc 124) is
+  FAILED: that is what a suspended original does (the second look at
+  #224, N8).
 - orig_vdev_events_tool: no new event about the original (its pool
   GUID) of the classes ereport.*, resource.* or sysevent.fs.zfs.vdev_*
-  from the tool's start to after its end.
+  from the tool's start to after its end. Which events are new is
+  decided by the queue's order, not by eid: `zfs_zevent_post` takes an
+  event's eid before it queues it, so two events posted at once can be
+  queued in the other order (Codex and Astra on #228), and the queue
+  only ever gains records at its head and loses them at its tail
+  (`zfs_zevent_insert`, 512 records). So the new events are the "after"
+  capture's records after the "before" one's last record, and the
+  "after" capture's records up to that one must be the end of the
+  "before" capture, record for record; a record of the "before"
+  capture after that one is not new, and the window is not whole. The
+  "before" capture must be
+  whole: `zpool events` ended 0 under the rig's bound, with its header,
+  no "dropped N events" notice, at least one event, and every record
+  with an eid that no other record has; else ERROR. A new vdev event of
+  the original is FAILED even when the "after" capture was cut (lim's
+  124, head's 141, the bound) or is not whole, since a cut capture is
+  evidence of the events it holds (D8); where the "after" capture lacks
+  the "before" one's last record, its records that the "before" one
+  lacks are taken as new (that one held the whole queue when it was
+  read). With none, "none" also needs the
+  "after" capture whole, holding that last record with the end of the
+  "before" one up to it and nothing of it after, and no eid missing
+  from both captures between their lowest and highest (an event lost,
+  or not yet queued when the "after" capture was read); else ERROR. An
+  eid that an earlier capture held is not missing (Codex on 6539825:
+  it was queued, and the queue's 512 records can have lost it since).
 
 Step 2, the kernel's import beside the original:
 - clone_import: `zpool import -d DIR -f -N NEW_GUID NEW_NAME`, with
@@ -83,7 +136,12 @@ Step 2, the kernel's import beside the original:
 - clone_scrub_clean: a scrub of the clone repaired nothing and found no
   error.
 - orig_online_beside_clone, orig_vdev_events_import: as above, with
-  the clone imported and scrubbed.
+  the clone imported and scrubbed. orig_vdev_events_import's "none" also
+  needs the clone's sysevent.fs.zfs.pool_import, by NEW_GUID, among the
+  new events: what shows that the capture sees events made after the
+  one before (N9). Nothing in the rig shows that an event of the
+  original's vdevs would reach it; that would take a fault on the
+  original.
 - orig_log_writes_on: with the clone imported and scrubbed, the
   original's log took writes over a 3 s interval, and the load made
   fsyncs from the tool's end to then.
@@ -95,7 +153,8 @@ build would otherwise open the live pool's devices):
   cache and spare, and the real line's parser (named) finds each of
   them in the control's strace (CAUGHT), as trials.sh's case A does.
   The control runs only when the original was exported (export.rc 0);
-  otherwise both controls are ERROR (D6).
+  otherwise both controls are ERROR (D6), and with no export.rc at all
+  they say that the control did not run.
 - ctl_probe: the probe saw bios from the control's threads on the
   original's log, cache or spare (CAUGHT).
 - ctl_io (INFO): the control's reads and writes on an fd of each of the
@@ -128,13 +187,17 @@ ALLOWED_OPENS = ('/config', '/dev/clone', '/dev/random', '/dev/urandom')
 # succeed after the run's exec.
 MAKES = re.compile(r'^(mknodat?|mount|mount_setattr|open_tree|move_mount|fsmount|fsopen|'
                    r'symlinkat?|linkat?|renameat2?|rename|pivot_root|chroot|'
-                   r'name_to_handle_at|open_by_handle_at)\(.*\)\s*=\s*(-?\d+)')
+                   r'name_to_handle_at|open_by_handle_at|io_uring_setup)\(.*\)\s*=\s*(-?\d+)')
 EXEC = re.compile(r'^execve\("/reguid", .*\)\s*=\s*0$')
+EXEC_FAILED = re.compile(r'^execve\("/reguid", .*\)\s*=\s*-1 (\w+)')
+# A clone, clone3, fork or vfork that returned a tid (in the parent).
+SPAWN = re.compile(r'^(?:clone3?|v?fork)\(.*\)\s*=\s*(\d+)$')
 LOST = re.compile(r'\[LOST \d+ EVENTS\]')
 FD_BLOCK = re.compile(r'<block (\d+):(\d+)>')
 CAP_MKNOD, CAP_SYS_ADMIN = 27, 21
 # Lines of step 2, shown NA when the rig called the tool wrongly (S3).
-STEP2 = ('premise_log_busy', 'premise_probe_sees_clone', 'premise_isolation', 'probe_lost',
+STEP2 = ('premise_log_busy', 'premise_probe_sees_clone', 'premise_strace_follows',
+         'premise_isolation', 'probe_lost',
          'tool_exit', 'tool_identity', 'tool_lists_empty', 'tool_resolver',
          'strace_names_original', 'strace_fd_devices', 'tool_opens', 'probe_original',
          'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import', 'clone_online',
@@ -277,26 +340,62 @@ def opened(texts):
     return paths
 
 
+def execs(texts):
+    """The tids whose file has a successful execve("/reguid"), in order."""
+    return [tid for tid, text in sorted(texts.items())
+            if any(EXEC.match(line) for line in text.splitlines())]
+
+
+def exec_failed(texts):
+    """The errno of a failed execve("/reguid") in texts, or None."""
+    for _, text in sorted(texts.items()):
+        for line in text.splitlines():
+            m = EXEC_FAILED.match(line)
+            if m:
+                return m.group(1)
+    return None
+
+
+def unfollowed(texts):
+    """(spawned, [tids], [files]): how many tids the clones, clone3s,
+    forks and vforks in texts returned, those that have no file of their
+    own (strace -ff did not follow them; the second look at #224, N1),
+    and the files whose tid no such line returned. A whole trace has one
+    of those, the process strace started."""
+    got = set()
+    for text in texts.values():
+        for line in text.splitlines():
+            m = SPAWN.match(line)
+            if m:
+                got.add(int(m.group(1)))
+    return (len(got), sorted(t for t in got if t not in texts),
+            sorted(t for t in texts if t not in got))
+
+
 def after_exec(texts):
     """(tid, {tid: text}) of the run's strace from execve("/reguid") on:
     the rest of the file of the thread that made it, and every other
     file (chroot is one thread, so the others are the tool's). (None,
-    {}) when no such exec succeeded: the run was not traced."""
-    for tid, text in sorted(texts.items()):
-        lines = text.splitlines()
-        for i, line in enumerate(lines):
-            if EXEC.match(line):
-                out = {t: x for t, x in texts.items() if t != tid}
-                out[tid] = '\n'.join(lines[i + 1:])
-                return tid, out
-    return None, {}
+    {}) unless exactly one file has such an exec that succeeded: with
+    none the run was not traced, with two or more which is the tool's
+    is not known (N2)."""
+    tids = execs(texts)
+    if len(tids) != 1:
+        return None, {}
+    tid = tids[0]
+    lines = texts[tid].splitlines()
+    i = next(i for i, line in enumerate(lines) if EXEC.match(line))
+    out = {t: x for t, x in texts.items() if t != tid}
+    out[tid] = '\n'.join(lines[i + 1:])
+    return tid, out
 
 
 def tool_opens(texts):
     """(opens {path: count}, wrong [lines]) of the run after its exec:
     every successful open, and each call that is not allowed: an open of
     another path, an open strace shows with no path, a call of MAKES
-    that succeeded."""
+    that succeeded. An open that never returned (`= ?`: its thread
+    ended in the call) is neither (N6)."""
     opens, wrong = {}, []
     for tid, text in sorted(texts.items()):
         for line in text.splitlines():
@@ -308,7 +407,7 @@ def tool_opens(texts):
                 continue
             m = OPEN.match(line)
             if m is None:
-                if not re.search(r'\)\s*=\s*-1 ', line):
+                if not re.search(r'\)\s*=\s*(?:-1 |\?\s*$)', line):
                     wrong.append('%d: %s' % (tid, line))
                 continue
             if int(m.group(2)) < 0:
@@ -366,16 +465,33 @@ def bios(path):
 EVENTS_BOUND = 200000
 
 
+# What `zpool events` prints, unindented, when its reader missed events.
+DROPPED = re.compile(r'^dropped (\d+) events?\s*$')
+
+
+def dropped(text):
+    """The "dropped N events" notices of `zpool events`."""
+    return [l.strip() for l in (text or '').splitlines() if DROPPED.match(l)]
+
+
 def events(text):
     """Records of `zpool events -v`: [{'class', 'eid', 'pool_guid',
-    'pool'}]."""
+    'pool'}]. A "dropped N events" notice is not a record. A last line
+    with no newline was cut by the capture's limit and is not read: a cut
+    `eid = 0x121` would read as 0x12."""
     recs = []
     cur = None
-    for line in (text or '').splitlines():
+    lines = (text or '').splitlines()
+    if text and not text.endswith('\n'):
+        lines = lines[:-1]
+    for line in lines:
         if not line.strip():
             continue
         if not line[0].isspace():
             if line.startswith('TIME'):
+                continue
+            if DROPPED.match(line):
+                cur = None
                 continue
             cur = {'class': line.split()[-1]}
             recs.append(cur)
@@ -396,13 +512,90 @@ def events(text):
     return recs
 
 
+def window(before, after, known=()):
+    """(new records, [why the window is not known whole]) from capture
+    `before` to capture `after`, by the queue's order: the records of
+    `after` after the last record of `before`. The queue gains records
+    at its head and loses them at its tail, so `after`'s records up to
+    that one must be the end of `before`, and none after it may be one
+    of `before`'s; such a record is named in why and is not new (Codex
+    on 6539825). Nor may any record of `after` be one that `known` held
+    and `before` no longer does: it had left the queue's tail, and its
+    return is named in why and is not new either (Codex on be20df6). An
+    eid above the lowest of the two captures and below their highest
+    that neither they nor `known` (the eids of captures read before
+    `before`) hold is an event lost or not yet queued.
+    Where `after` lacks `before`'s last record, its records that
+    `before` lacks are returned, and why says so: `before` held the
+    whole queue when it was read, so each of them was queued after
+    that. A record without an eid is not among them: nothing else shows
+    it new."""
+    b, a = events(before), events(after)
+    b_eids = [e.get('eid') for e in b]
+    a_eids = [e.get('eid') for e in a]
+    why = []
+    # Eids an earlier capture held and `before` no longer holds: they left
+    # the queue's tail, and none of them can be queued again.
+    left = {x for x in known if x is not None} - set(b_eids)
+    back = sorted({x for x in a_eids if x in left})
+    if back:
+        why.append('records that a capture before the earlier one held, and the earlier one no longer did, '
+                   'again: %s' % ', '.join('%#x' % x for x in back[:3]))
+    last = b_eids[-1] if b_eids else None
+    if last is None or last not in a_eids:
+        # Here the eid alone shows a record new: one without it (a capture
+        # cut inside a record) is not counted (Codex on 4bdcf24).
+        new = [e for e in a if e.get('eid') is not None and e.get('eid') not in b_eids
+               and e.get('eid') not in left]
+        why.append('lacks the earlier capture\'s last eid %s' % ('(none)' if last is None else '%#x' % last))
+    else:
+        i = a_eids.index(last)
+        kept = a_eids[:i + 1]
+        if kept != b_eids[len(b_eids) - len(kept):]:
+            why.append('its records up to eid %#x are not the end of the earlier capture' % last)
+        new = [e for e in a[i + 1:] if e.get('eid') not in b_eids and e.get('eid') not in left]
+        again = sorted({e.get('eid') for e in a[i + 1:] if e.get('eid') in b_eids})
+        if again:
+            why.append('records of the earlier capture after its last: %s' % ', '.join('%#x' % x for x in again[:3]))
+    here = {x for x in b_eids + a_eids if x is not None}
+    # An eid that an earlier capture held was queued; it is not lost in
+    # this window, though it left the queue's tail (Codex on 6539825).
+    seen = sorted(here | {x for x in known if x is not None})
+    lo = min(here) if here else None
+    gaps = ['%#x after %#x' % (y, x) for x, y in zip(seen, seen[1:])
+            if y != x + 1 and lo is not None and y > lo]
+    if gaps:
+        why.append('eids not consecutive over both captures%s: %s'
+                   % (' and the earlier ones' if known else '', ', '.join(gaps[:3])))
+    return new, why
+
+
 def new_vdev_events(before, after, pool_guid):
-    """Events in `after` newer than every event of `before` that concern
-    the pool and are of a vdev's classes."""
-    last = max([e.get('eid', -1) for e in events(before)] or [-1])
-    return [e for e in events(after)
-            if e.get('eid', -1) > last and e.get('pool_guid') == pool_guid
-            and VDEV_CLASS.match(e['class'])]
+    """The new events of the window (see window) that concern the pool
+    and are of a vdev's classes."""
+    return [e for e in window(before, after)[0]
+            if e.get('pool_guid') == pool_guid and VDEV_CLASS.match(e['class'])]
+
+
+def not_whole(text):
+    """Why the records of a capture are not every event of the queue it
+    read, or '': a "dropped" notice, a record without an eid, an eid
+    read twice (the second look at #224, P2). Gaps in the eids are
+    judged over two captures (window): an eid can be taken before a
+    larger one and queued after it (Codex and Astra on #228). A last line
+    with no newline, which events() does not read, is a capture cut in a
+    record (Codex on eb8da86)."""
+    why = dropped(text)[:1]
+    if text and not text.endswith('\n'):
+        why.append('an unfinished last line')
+    eids = [e.get('eid') for e in events(text)]
+    if None in eids:
+        why.append('a record without an eid')
+    else:
+        twice = sorted({e for e in eids if eids.count(e) > 1})
+        if twice:
+            why.append('eids read twice: %s' % ', '.join('%#x' % e for e in twice[:3]))
+    return '; '.join(why)
 
 
 def status(text):
@@ -577,8 +770,18 @@ class Judge:
         texts.update(run_texts)
         exec_tid, tool = after_exec(run_texts)
         traced = exec_tid is not None
-        untraced = ('not judged: no execve("/reguid") = 0 in the run\'s strace '
-                    '(%d files): the run was not traced' % len(run_texts))
+        n_exec = len(execs(run_texts))
+        failed_errno = exec_failed(run_texts)
+        if n_exec > 1:
+            untraced = ('not judged: %d files of the run\'s strace have execve("/reguid") = 0 '
+                        '(%s): which is the tool\'s is not known'
+                        % (n_exec, ' '.join(map(str, execs(run_texts)))))
+        elif failed_errno is not None:
+            untraced = ('not judged: the exec of /reguid failed: %s (%d files): the tool '
+                        'did not run' % (failed_errno, len(run_texts)))
+        else:
+            untraced = ('not judged: no execve("/reguid") = 0 in the run\'s strace '
+                        '(%d files): the run was not traced' % len(run_texts))
         tids = set(texts)
         trace = bios(self.p('ftrace.txt'))
         lost = [l for l in (read(self.p('ftrace.txt')) or '').splitlines() if LOST.search(l)]
@@ -591,6 +794,16 @@ class Judge:
             self.add('premise_probe_sees_clone', 'ok' if on_clone else 'ERROR',
                      '%d bios of the run\'s on the clone, from %d threads; %d trace lines'
                      % (on_clone, len(run_texts), len(trace)))
+        if not traced:
+            self.add('premise_strace_follows', 'ERROR', untraced)
+        else:
+            spawned, missing, unmade = unfollowed(run_texts)
+            said = '%d tids spawned, %d with no file of their own' % (spawned, len(missing)) \
+                + (': ' + ' '.join(map(str, missing[:5])) if missing else '')
+            if len(unmade) != 1:
+                said += ('; %d files that no clone or fork read made, not 1 (the first)'
+                         % len(unmade) + (': ' + ' '.join(map(str, unmade[:5])) if unmade else ''))
+            self.add('premise_strace_follows', 'ERROR' if missing or len(unmade) != 1 else 'ok', said)
         self.add('probe_lost', 'ERROR' if lost else 'ok',
                  '; '.join(lost[:3]) if lost else 'no lost events')
         self.isolation()
@@ -667,7 +880,8 @@ class Judge:
                 and not healthy(sc)
             self.pin('clone_scrub_clean', ok, '%s; errors: %s' % (scan, errors))
         self.healthy('orig_online_beside_clone', 'status-orig-2.txt')
-        self.events('orig_vdev_events_import', 'events-1.txt', 'events-2.txt', pool_guid)
+        self.events('orig_vdev_events_import', 'events-1.txt', 'events-2.txt', pool_guid,
+                    import_guid=new_guid, earlier=('events-0.txt',))
         w1 = iostat_wops(read(self.p('iostat-1.txt')), log_path)
         w2 = iostat_wops(read(self.p('iostat-2.txt')), log_path)
         l1 = read_int(self.p('load-1.txt'))
@@ -685,6 +899,13 @@ class Judge:
         self.control(orig_devs, devs)
 
     def healthy(self, key, name):
+        # lim's status beside it, where the rig kept it: 124 is a status
+        # that did not return within its limit, which is what a suspended
+        # pool does (the second look at #224, N8).
+        if read_int(self.p(name + '.rc')) == 124:
+            self.pin(key, False, 'zpool status did not return within its limit (lim '
+                     'abandoned it, 124): a suspended original (%s)' % name)
+            return
         text = read(self.p(name))
         if not text:
             self.add(key, 'ERROR', 'no status (%s)' % name)
@@ -754,42 +975,95 @@ class Judge:
                      ' '.join('%s=%s' % kv for kv in sorted(counts.items())))
         refused = said.get('resolver#all', [])
         ours = [r for r in refused if r in orig_paths]
+        others = [r for r in refused if r not in orig_paths]
         missing = [role for role in AUX
                    if not any(r[0] == 'orig' and r[1] == role and r[2] in refused for r in devs)]
-        self.pin('tool_resolver', not missing,
+        self.pin('tool_resolver', not missing and not others,
                  '%d refused, %d of them the original\'s: %s' %
                  (len(refused), len(ours), ' '.join(refused) or 'none') +
-                 ('; never refused: ' + ' '.join(missing) if missing else ''))
+                 ('; never refused: ' + ' '.join(missing) if missing else '') +
+                 ('; not the original\'s: ' + ' '.join(others) if others else ''))
 
     def capture(self, fn):
-        """events-N.txt -> (text, None), or (None, why) where the capture
-        did not end 0, has no header or reached the rig's bound: a
-        capture that failed reads as no events, and is evidence of none
-        (Codex on #224, P2)."""
+        """events-N.txt -> (text, cut, why). (None, None, why) where it
+        was not captured, `zpool events` failed or the text has no
+        header: no evidence of anything. (text, cut, None) where it was
+        cut, by lim (124), by head (141) or at the rig's bound: evidence
+        of the events it holds, not of none (Codex on #224, P2; the
+        second look, D8). (text, None, None) where it ended 0 whole."""
         text = read(self.p(fn))
         rc = read_int(self.p(fn + '.rc'))
         if text is None or rc is None:
-            return None, '%s: not captured' % fn
-        if rc != 0:
-            return None, '%s: zpool events ended %d: %s' % (fn, rc, ' '.join(text.split())[:200])
+            return None, None, '%s: not captured' % fn
+        if rc not in (0, 124, 141):
+            return None, None, '%s: zpool events ended %d: %s' % (
+                fn, rc, ' '.join(text.split())[:200])
         lines = text.splitlines()
         if not lines or not lines[0].startswith('TIME'):
-            return None, '%s: no header line: %s' % (fn, ' '.join(text.split())[:200])
+            return None, None, '%s: no header line (ended %d): %s' % (
+                fn, rc, ' '.join(text.split())[:200])
+        if rc == 124:
+            return text, '%s: zpool events ended 124: lim abandoned it, the capture is cut' % fn, None
+        if rc == 141:
+            return text, '%s: zpool events ended 141: head cut it at the rig\'s bound' % fn, None
         if len(lines) >= EVENTS_BOUND:
-            return None, '%s: %d lines, the rig\'s bound: the capture is cut' % (fn, len(lines))
-        return text, None
+            return text, '%s: %d lines, the rig\'s bound: the capture is cut' % (fn, len(lines)), None
+        return text, None, None
 
-    def events(self, key, before, after, pool_guid):
-        (b, why_b), (a, why_a) = self.capture(before), self.capture(after)
-        if b is None or a is None:
-            self.add(key, 'ERROR', '; '.join(w for w in (why_b, why_a) if w))
+    def events(self, key, before, after, pool_guid, import_guid=None, earlier=()):
+        """The original's new vdev events from capture before to capture
+        after (D8, N9): see the docstring's orig_vdev_events_*. The eids
+        of the captures named in earlier were queued: none of them is a
+        gap of this window."""
+        b, b_cut, why_b = self.capture(before)
+        a, a_cut, why_a = self.capture(after)
+        if b is None or b_cut:
+            self.add(key, 'ERROR', why_b or b_cut)
             return
-        new = new_vdev_events(b, a, pool_guid)
-        self.pin(key, not new, ' '.join(e['class'] for e in new[:5]) or 'none')
+        b_recs = events(b)
+        bad = not_whole(b) or ('' if b_recs else 'no event')
+        if bad:
+            self.add(key, 'ERROR', '%s is not whole: %s' % (before, bad))
+            return
+        if a is None:
+            self.add(key, 'ERROR', why_a)
+            return
+        known = set()
+        for fn in earlier:
+            text = self.capture(fn)[0]
+            known |= {e.get('eid') for e in events(text)} if text is not None else set()
+        fresh, gone = window(b, a, known)
+        new = [e for e in fresh if e.get('pool_guid') == pool_guid and VDEV_CLASS.match(e['class'])]
+        a_recs = events(a)
+        why = [a_cut] if a_cut else []
+        bad = not_whole(a)
+        if bad:
+            why.append('%s is not whole: %s' % (after, bad))
+        why += ['%s %s' % (after, w) for w in gone]
+        if new:
+            self.pin(key, False, ' '.join(e['class'] for e in new[:5]) +
+                     ' (%d new of the original\'s)' % len(new) +
+                     ('; read from a capture that %s' % '; '.join(why) if why else ''))
+            return
+        if import_guid is not None and not any(
+                e['class'] == 'sysevent.fs.zfs.pool_import' and e.get('pool_guid') == import_guid
+                for e in fresh):
+            why.append('%s has no new pool_import of the clone (pool_guid %#x)'
+                       % (after, import_guid))
+        if why:
+            self.add(key, 'ERROR', 'no evidence of none: ' + '; '.join(why))
+            return
+        self.pin(key, True, 'none (%d new events, eids %#x to %#x)'
+                 % (len(fresh), min(e['eid'] for e in a_recs), max(e['eid'] for e in a_recs)))
 
     def control(self, orig_devs, devs):
         rc = read_int(self.p('neg-run.rc'))
         erc = read_int(self.p('export.rc'))
+        if erc is None:
+            for k in EXPECTED:
+                self.add(k, 'ERROR', 'the control did not run (no export.rc: the rig '
+                         'stopped before it)')
+            return
         if erc != 0:
             for k in EXPECTED:
                 self.add(k, 'ERROR', 'the original was not exported (export %s): the control '
