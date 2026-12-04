@@ -66,9 +66,11 @@
 #   changed after T;
 # - rcv-sources.tsv: the received member's mountpoint, quota and two
 #   count limits, each with its source (`zfs get -o property,source`);
-# - rcv-cases.tsv: rcvx's and rcvoff's mountpoint and canmount (`zfs
-#   get -o name,property,value,received,source`); t-canmount.tsv, each
-#   filesystem's canmount at T;
+# - rcv-cases.tsv: rcvx's and rcvoff's mountpoint and canmount, and
+#   rcvn's snapshot_limit (`zfs get -o name,property,value,received,
+#   source`); t-canmount.tsv, each filesystem's canmount at T;
+#   t-received.tsv, the properties in force as received at T (`zfs get
+#   -s received`, -p);
 # - verdicts.tsv: what the agent or the daemon did wrong (PIN, text),
 #   the check's ERROR lines;
 # - snaprow.txt: node B's `snap-row` of T once the publish has ended;
@@ -161,11 +163,13 @@ restore_before() {
         > "$CDIR/rcv-sources.tsv" 2>&1 || rig_error "zfs get of $POOL/rcv's sources failed"
     [ "$(cut -f2 "$CDIR/rcv-sources.tsv" | tr '\n' ' ')" = 'received received received received ' ] \
         || rig_error "$POOL/rcv's mount point, quota or a count limit is not received: not R1's case"
-    # Two more received members (coding's cases on #230): rcvx, received
+    # Three more received members (cases asked on #230): rcvx, received
     # with -x mountpoint, so its place is its parent's and the stream's
     # mount point is not in force; rcvoff, its canmount=off received, so
-    # it is kept and not mounted, at T as after the restore. Their values
-    # and sources are kept in rcv-cases.tsv.
+    # it is kept and not mounted, at T as after the restore; rcvn, its
+    # snapshot_limit=none received (a local 7 is set after T, and the
+    # restore ends with the received none in force). Their values and
+    # sources are kept in rcv-cases.tsv.
     z 60 zfs create -o mountpoint=/skz-rcvx "$POOL/xsrc"
     rfiles /skz-rcvx x1
     send_recv "$POOL/xsrc" "$POOL/rcvx" -x mountpoint
@@ -173,13 +177,19 @@ restore_before() {
     rfiles /skz-rcvoff o1
     z 60 zfs set canmount=off "$POOL/osrc"
     send_recv "$POOL/osrc" "$POOL/rcvoff"
+    z 60 zfs create -o snapshot_limit=none "$POOL/nsrc"
+    send_recv "$POOL/nsrc" "$POOL/rcvn"
     zfs get -H -o name,property,value,received,source mountpoint,canmount "$POOL/rcvx" "$POOL/rcvoff" \
         > "$CDIR/rcv-cases.tsv" 2>&1 || rig_error "zfs get of $POOL/rcvx's and $POOL/rcvoff's sources failed"
+    zfs get -H -o name,property,value,received,source snapshot_limit "$POOL/rcvn" \
+        >> "$CDIR/rcv-cases.tsv" 2>&1 || rig_error "zfs get of $POOL/rcvn's snapshot_limit failed"
     [ "$(awk -F'\t' '$1 ~ /\/rcvx$/ && $2 == "mountpoint" {print $3 " " $5}' "$CDIR/rcv-cases.tsv")" \
         = "$MNT/rcvx inherited from $POOL" ] || rig_error "$POOL/rcvx's mount point is not its parent's: not the case of -x"
     [ "$(awk -F'\t' '$1 ~ /\/rcvoff$/ {print $2 "=" $3 ":" $5}' "$CDIR/rcv-cases.tsv" | tr '\n' ' ')" \
         = 'mountpoint=/skz-rcvoff:received canmount=off:received ' ] \
         || rig_error "$POOL/rcvoff's mount point or canmount=off is not received: not the case of a received off"
+    [ "$(awk -F'\t' '$1 ~ /\/rcvn$/ {print $2 "=" $3 ":" $5}' "$CDIR/rcv-cases.tsv")" = 'snapshot_limit=none:received' ] \
+        || rig_error "$POOL/rcvn's snapshot_limit=none is not received: not the case of a received none"
 }
 # Node A at T, read through the snapshots and before any change.
 restore_facts() {
@@ -190,6 +200,7 @@ restore_facts() {
     zfs get -r -H -t filesystem -o name,value,source mountpoint "$POOL" > "$CDIR/t-mountpoints.tsv" || rig_error "zfs get mountpoint at T failed"
     zfs get -r -H -p -s local -t filesystem,volume -o name,property,value all "$POOL" > "$CDIR/t-local.tsv" || rig_error "zfs get -s local at T failed"
     zfs get -r -H -t filesystem -o name,value canmount "$POOL" > "$CDIR/t-canmount.tsv" || rig_error "zfs get canmount at T failed"
+    zfs get -r -H -p -s received -t filesystem,volume -o name,property,value all "$POOL" > "$CDIR/t-received.tsv" || rig_error "zfs get -s received at T failed"
     zfs list -H -p -t snapshot -o name,guid -r "$POOL" > "$CDIR/t-snapshots.tsv" || rig_error "zfs list of the snapshots at T failed"
     : > "$CDIR/t-digest.tsv"
     # A filesystem that is not mounted at T (canmount off, as rcvoff's) has
@@ -203,8 +214,9 @@ restore_facts() {
 # After T: files changed, made and deleted; a dataset made beneath a;
 # a's compression changed and b's set locally; the root's user property
 # changed and one added on r; m's and i's mountpoints set locally, and
-# rcv's received one overridden locally; r renamed; v moved beneath a
-# dataset made after T; the newer snapshot, held with the agent's tag.
+# rcv's received one overridden locally, and rcvn's received
+# snapshot_limit; r renamed; v moved beneath a dataset made after T; the
+# newer snapshot, held with the agent's tag.
 restore_after() {
     rfiles "$MNT" r1 r3
     rfiles "$MNT/a/b" b1
@@ -226,6 +238,9 @@ restore_after() {
     # The received mount point overridden locally: the restore must give
     # back the received one, which a plain zfs inherit hides (R1).
     z 60 zfs set mountpoint=/skz-rcv2 "$POOL/rcv"
+    # rcvn's received snapshot_limit=none overridden locally (#230): the
+    # restore returns the received none (d_restore_received).
+    z 60 zfs set snapshot_limit=7 "$POOL/rcvn"
     rfiles /skz-rcv2 s2
     z 60 zfs rename "$POOL/r" "$POOL/rr"
     z 60 zfs create "$POOL/new"

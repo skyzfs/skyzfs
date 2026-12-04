@@ -81,7 +81,9 @@ says so; it is still exit 2 here.
   or refreservation that T lacks, which cannot be inherited, are taken
   as T's and named in info_local_accepted; ZFS's read-only
   filesystem_count and snapshot_count are left out, info_zfs_counts),
-  d_restore_early (nothing of the pool mounted before the mount step:
+  d_restore_received (what was in force as received at T, `zfs get -s
+  received`, is so after the restore, with its value, and nothing else
+  is: design §5.4 returns it with zfs inherit -S), d_restore_early (nothing of the pool mounted before the mount step:
   design §5.4's "before anything is mounted", from the rig's own looks
   at the mount table while the agent is paused at each of its looks:
   after each step from the import to the rollback, after each space
@@ -213,20 +215,22 @@ CONTROLS = (('ctl_rollback', 'restore', ['--skip', 'rollback']),
 # The lines each control must make fail, and no others, on the course's
 # pool (restore-record.sh): without the rollback the files and the newer
 # snapshot are the cut's, and a's quota and m's reservation are left at
-# the none the members step set (the rollback step sets them back);
-# without the destroys a/c (gone aside with a
-# and back) and new stay, with their snapshots; without the renames the
-# members stay under their names aside, mounted there; without the
-# properties the local ones and m's and m/i's places are the cut's; the
-# root mounted after the import is mounted early, and canmount=off at
+# the none the members step set (the rollback step sets them back), and
+# the received limits of rcv and rcvn not in force; without the destroys
+# a/c (gone aside with a and back) and new stay, with their snapshots;
+# without the renames the members stay under their names aside, mounted
+# there (a member not under its name is not held to its properties);
+# without the properties the local ones and m's and m/i's places are the
+# cut's, and rcv's received mount point is not in force; the root
+# mounted after the import is mounted early, and canmount=off at
 # the members step unmounts it; without the guards the properties step
 # mounts m and m/i (run 47012872868, before the ruling); a browse of the heads
 # mounts live datasets, whose GUIDs and files are the cut's.
 EXPECTED = {
-    'ctl_rollback': ('d_restore_content', 'd_restore_local', 'd_restore_snapshots'),
+    'ctl_rollback': ('d_restore_content', 'd_restore_local', 'd_restore_received', 'd_restore_snapshots'),
     'ctl_destroys': ('d_restore_names', 'd_restore_snapshots'),
     'ctl_renames': ('d_restore_mounts', 'd_restore_names', 'd_restore_snapshots'),
-    'ctl_properties': ('d_restore_local', 'd_restore_mounts'),
+    'ctl_properties': ('d_restore_local', 'd_restore_mounts', 'd_restore_received'),
     'ctl_early': ('d_restore_early',),
     'ctl_unguarded': ('d_restore_early',),
     'ctl_head': ('d_browse_content', 'd_browse_live', 'd_browse_mounts'),
@@ -480,6 +484,9 @@ def read_t(text_of):
     f['canmount'] = dict(tsv(text_of('t-canmount.tsv'), 2))
     if not f['canmount']:
         raise RigError('t-canmount.tsv lists no filesystem')
+    f['received'] = {}
+    for n, k, v in tsv(text_of('t-received.tsv'), 3):
+        f['received'].setdefault(n, {})[k] = v
     f['local'] = {n: {} for n in f['datasets']}
     for n, k, v in tsv(text_of('t-local.tsv'), 3):
         f['local'].setdefault(n, {})[k] = v
@@ -514,19 +521,20 @@ def count_limits_line(text):
     said = ', '.join(f'{p} {got[p]}' for p in COUNT_LIMITS)
     if rcvd:
         return ('info_count_limits', 'INFO', f'{said}: the restore returns {len(rcvd)} received count limit(s) '
-                'with zfs inherit -S (judged by d_restore_local)')
+                'with zfs inherit -S (judged by d_restore_local and d_restore_received)')
     return ('info_count_limits', 'INFO', f'{said}: zfs send -p carried no count limit as received, '
             'so zfs inherit -S on a count limit is not run here')
 
 
 def rcv_cases_line(text):
     """rcv-cases.tsv (zfs get -o name,property,value,received,source of
-    rcvx and rcvoff) -> the line info_rcv_cases: what each case was at T.
-    Judged by d_restore_local and d_restore_mounts (rcvx's place is its
-    parent's; rcvoff has none)."""
+    rcvx's and rcvoff's mountpoint and canmount, and rcvn's
+    snapshot_limit) -> the line info_rcv_cases: what each case was at T.
+    Judged by d_restore_local, d_restore_received and d_restore_mounts
+    (rcvx's place is its parent's; rcvoff has none)."""
     rows = tsv(text, 5)
-    if len(rows) != 4:
-        raise RigError(f'rcv-cases.tsv holds {len(rows)} rows of five fields, want 4')
+    if len(rows) != 5:
+        raise RigError(f'rcv-cases.tsv holds {len(rows)} rows of five fields, want 5')
     return ('info_rcv_cases', 'INFO', '; '.join(f'{n.rsplit("/", 1)[-1]} {p}={v} (received {r}, {src})'
                                                  for n, p, v, r, src in rows))
 
@@ -736,8 +744,8 @@ def mount_fact(out):
 
 # The agent's facts of received values and of the wait for frees (the
 # lead's rulings on R1 and R2 of the review of #230), shown and not
-# judged: the received values are judged by the lines d_restore_local and
-# d_restore_mounts.
+# judged: the received values are judged by the lines d_restore_local,
+# d_restore_received and d_restore_mounts.
 R1_FACTS = ('limits_received', 'free_wait', 'limits_returned', 'places_received', 'places_differ',
             'canmount_received')
 
@@ -768,7 +776,7 @@ def judge_restore(f, seen, pool, alt):
     bad['d_restore_snapshots'] = ([f'missing {x}' for x in sorted(wsnaps - hs)]
                                   + [f'left {x}' for x in sorted(hs - wsnaps)])
     bad['d_restore_holds'] = [f'{s} {tag}' for s, tag in seen['holds']]
-    bl, bm, bc = [], [], []
+    bl, br, bm, bc = [], [], [], []
     mounted = {src: mp for src, mp, _o in seen['mounts']}
     bm += [f'not a member mounted: {src} at {mp}' for src, mp, _o in seen['mounts'] if src not in want]
     compared, places = 0, 0
@@ -779,6 +787,12 @@ def judge_restore(f, seen, pool, alt):
         loc = local_as_restored(settable(seen['local'].get(x, {})), at_t)[0]
         if loc != at_t:
             bl.append(f'{x}: {sorted(loc.items())}, at T {sorted(at_t.items())}')
+        # What was in force as received at T is so after the restore
+        # (design §5.4, the ruling on R1): returned with zfs inherit -S,
+        # and nothing in force as received that was not.
+        rcvd, rcvd_t = seen['received'].get(x, {}), f['received'].get(n, {})
+        if rcvd != rcvd_t:
+            br.append(f'{x}: {sorted(rcvd.items())}, at T {sorted(rcvd_t.items())}')
         if f['datasets'][n][0] != 'filesystem':
             continue
         place = place_at_t(f, n, pool)
@@ -795,6 +809,7 @@ def judge_restore(f, seen, pool, alt):
         if got != f['digest'].get(n, {}):
             bc.append(f'{x}: {diff(f["digest"].get(n, {}), got or {})}')
     bad['d_restore_local'] = bl
+    bad['d_restore_received'] = br
     bad['d_restore_mounts'] = bm
     bad['d_restore_content'] = bc
     logs = seen.get('logs', [])
@@ -1106,8 +1121,8 @@ def pause_premise(out, looks):
 
 def seen_restore(pool, alt):
     if run(['zpool', 'list', '-H', pool], 60)[0]:
-        return {'alt': alt, 'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'mounts': [],
-                'digest': {}, 'logs': []}
+        return {'alt': alt, 'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'received': {},
+                'mounts': [], 'digest': {}, 'logs': []}
     s = {'alt': alt}
     s['datasets'] = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'filesystem,volume', '-r', pool]).split()
     s['snapshots'] = must(['zfs', 'list', '-H', '-o', 'name', '-t', 'snapshot', '-r', pool]).split()
@@ -1117,11 +1132,12 @@ def seen_restore(pool, alt):
             p = ln.split('\t')
             if len(p) >= 2:
                 s['holds'].append((p[0], p[1]))
-    s['local'] = {}
-    out = must(['zfs', 'get', '-r', '-H', '-p', '-s', 'local', '-t', 'filesystem,volume',
-                '-o', 'name,property,value', 'all', pool])
-    for n, k, v in tsv(out, 3):
-        s['local'].setdefault(n, {})[k] = strip_altroot(v, alt) if k == 'mountpoint' else v
+    for key in ('local', 'received'):
+        s[key] = {}
+        out = must(['zfs', 'get', '-r', '-H', '-p', '-s', key, '-t', 'filesystem,volume',
+                    '-o', 'name,property,value', 'all', pool])
+        for n, k, v in tsv(out, 3):
+            s[key].setdefault(n, {})[k] = strip_altroot(v, alt) if k == 'mountpoint' else v
     # Every mount of the pool, snapshots too: one that is not a member is
     # a line's to see.
     s['mounts'] = zfs_mounts(pool)

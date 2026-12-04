@@ -98,6 +98,12 @@ is "restore_before: rcvx received with -x mountpoint, its place its parent's, or
     "$(body_of restore_before | grep -cE '^    send_recv "\$POOL/xsrc" "\$POOL/rcvx" -x mountpoint$|^        = "\$MNT/rcvx inherited from \$POOL" \] \|\| rig_error ')" 2
 is "restore_before: rcvoff with canmount=off and its mount point received, or the rig's error" \
     "$(body_of restore_before | grep -cE '^    (z 60 zfs set canmount=off "\$POOL/osrc"|send_recv "\$POOL/osrc" "\$POOL/rcvoff")$|^        = .mountpoint=/skz-rcvoff:received canmount=off:received . \] \\$')" 3
+is "restore_before: rcvn with snapshot_limit=none received, or the rig's error" \
+    "$(body_of restore_before | grep -cE '^    (z 60 zfs create -o snapshot_limit=none "\$POOL/nsrc"|send_recv "\$POOL/nsrc" "\$POOL/rcvn")$|= .snapshot_limit=none:received. \] \\$')" 3
+is "restore_after: rcvn's received snapshot_limit overridden locally after T (#230)" \
+    "$(body_of restore_after | grep -c '^    z 60 zfs set snapshot_limit=7 "\$POOL/rcvn"$')" 1
+is "restore_facts: what is in force as received at T recorded, -p" \
+    "$(body_of restore_facts | grep -c 'zfs get -r -H -p -s received -t filesystem,volume -o name,property,value all "\$POOL" > "\$CDIR/t-received.tsv"')" 1
 is "restore_facts: canmount at T recorded; files read only of a filesystem with canmount on" \
     "$(body_of restore_facts | grep -cE 'o name,value canmount "\$POOL" > "\$CDIR/t-canmount.tsv"|\[\[ \$mp == /\* && \$cm == on \]\] \|\| continue$|o name,mountpoint,canmount "\$POOL"\)$')" 3
 is "restore_after: rcv's received mount point overridden locally after T (review of #230, R1)" \

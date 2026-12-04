@@ -147,6 +147,7 @@ def facts():
             parent, leaf = n.rsplit('/', 1)
             mp[n] = (mp[parent][0] + '/' + leaf, 'inherited from ' + parent)
     f['mountpoints'] = mp
+    f['received'] = {POOL + '/v': {'quota': '536870912', 'snapshot_limit': '18446744073709551615'}}
     return f
 
 
@@ -156,6 +157,7 @@ def seen_restore(f, pool='skzr', alt='/alt'):
             'snapshots': sorted(x + '@' + T for x in names.values()),
             'holds': [],
             'local': {names[n]: dict(v) for n, v in f['local'].items() if v},
+            'received': {names[n]: dict(v) for n, v in f['received'].items()},
             'mounts': [(names[n], rc.under(alt, f['mountpoints'][n][0]), ['rw']) for n in f['datasets']],
             'digest': {names[n]: dict(f['digest'][n]) for n in f['datasets']},
             'logs': ['950']}
@@ -175,7 +177,8 @@ class JudgeTests(unittest.TestCase):
         bad, note = rc.judge_restore(f, seen_restore(f), 'skzr', '/alt')
         self.assertEqual({k: v for k, v in bad.items() if v}, {})
         self.assertEqual(sorted(bad), ['d_restore_content', 'd_restore_early', 'd_restore_holds', 'd_restore_local',
-                                       'd_restore_log', 'd_restore_mounts', 'd_restore_names', 'd_restore_snapshots'])
+                                       'd_restore_log', 'd_restore_mounts', 'd_restore_names', 'd_restore_received',
+                                       'd_restore_snapshots'])
         self.assertEqual(note, '7 of the 7 members with a place compared')
         s = seen_restore(f)
         s['mounts'] = [m for m in s['mounts'] if m[0] != 'skzr/a']
@@ -190,6 +193,7 @@ class JudgeTests(unittest.TestCase):
             'd_restore_snapshots': lambda s: s['snapshots'].append('skzr@skz-later'),
             'd_restore_holds': lambda s: s['holds'].append(('skzr@' + T, 'skyzfs-publish')),
             'd_restore_local': lambda s: s['local']['skzr/a'].update(compression='off'),
+            'd_restore_received': lambda s: s['received']['skzr/v'].pop('snapshot_limit'),
             'd_restore_mounts': lambda s: s['mounts'].__setitem__(3, ('skzr/m', '/alt/skz-m2', ['rw'])),
             'd_restore_content': lambda s: s['digest']['skzr/a/b'].update(b1='other'),
             'd_restore_log': lambda s: s.update(logs=[]),
@@ -242,6 +246,42 @@ class JudgeTests(unittest.TestCase):
         self.assertIsNone(rc.place_at_t(f, POOL + '/a', 'skzr'))
         f['canmount'] = {POOL + '/a': 'on'}
         self.assertEqual(rc.place_at_t(f, POOL + '/a', 'skzr'), '/skzcut/a')
+
+    def test_seen_restore_reads_local_and_received(self):
+        # What the restore left, as zfs gets it: local and received, each
+        # with -p, a mountpoint under the altroot as stored.
+        def fake(cmd, timeout=600):
+            if cmd[:2] == ['zfs', 'get'] and '-s' in cmd:
+                src = cmd[cmd.index('-s') + 1]
+                return 0, {'local': 'skzr\tmountpoint\t/alt/skzcut\n',
+                           'received': 'skzr/v\tsnapshot_limit\t18446744073709551615\n'
+                                       'skzr/rcv\tmountpoint\t/alt/skz-rcv\n'}[src], ''
+            if cmd[:2] == ['zpool', 'status']:
+                return 0, '\tskzr\tONLINE\n', ''
+            return 0, '', ''
+        with mock.patch.object(rc, 'bounded', side_effect=fake), \
+                mock.patch.object(rc, 'zfs_mounts', return_value=[]):
+            s = rc.seen_restore('skzr', '/alt')
+        self.assertEqual(s['local'], {'skzr': {'mountpoint': '/skzcut'}})
+        self.assertEqual(s['received'], {'skzr/v': {'snapshot_limit': '18446744073709551615'},
+                                         'skzr/rcv': {'mountpoint': '/skz-rcv'}})
+
+    def test_received_values_in_force_as_at_t(self):
+        # rcvn (#230): its received snapshot_limit=none in force after the
+        # restore, not a local 7 and not a plain zfs inherit's default;
+        # rcvx: the stream's mount point, received but not in force at T,
+        # is not brought into force.
+        f = facts()
+        s = seen_restore(f)
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_received'], [])
+        s['received']['skzr/v'].pop('snapshot_limit')
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_received'],
+                         ["skzr/v: [('quota', '536870912')], at T [('quota', '536870912'), "
+                          "('snapshot_limit', '18446744073709551615')]"])
+        s = seen_restore(f)
+        s['received']['skzr/a'] = {'mountpoint': '/skz-rcvx'}
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_received'],
+                         ["skzr/a: [('mountpoint', '/skz-rcvx')], at T []"])
 
     def test_a_received_canmount_off_is_not_mounted(self):
         # rcvoff: its canmount=off received, so not in t-local.tsv; mounted
@@ -337,8 +377,9 @@ class JudgeTests(unittest.TestCase):
         # beside a control's own is a line too many, and alone it is
         # ctl_early's and ctl_unguarded's catch.
         self.assertEqual(rc.judge_control('ctl_rollback', 0, '', dict(judged, d_restore_early=['x'])),
-                         ('FAILED', 'caught by d_restore_content d_restore_early d_restore_local '
-                          'd_restore_snapshots, EXPECTED d_restore_content d_restore_local d_restore_snapshots'))
+                         ('FAILED', 'caught by d_restore_content d_restore_early d_restore_local d_restore_received '
+                          'd_restore_snapshots, EXPECTED d_restore_content d_restore_local d_restore_received '
+                          'd_restore_snapshots'))
         early = dict({k: [] for k in judged}, d_restore_early=['x'])
         for key in ('ctl_early', 'ctl_unguarded'):
             with self.subTest(control=key):
@@ -437,6 +478,7 @@ class JudgeTests(unittest.TestCase):
                  't-datasets.tsv': f'{POOL}\tfilesystem\t1001\n{POOL}/a\tfilesystem\t1002\n',
                  't-mountpoints.tsv': f'{POOL}\t/skzcut\tlocal\n{POOL}/a\t/skzcut/a\tinherited from {POOL}\n',
                  't-canmount.tsv': f'{POOL}\ton\n{POOL}/a\toff\n',
+                 't-received.tsv': f'{POOL}/a\tquota\t0\n{POOL}/a\tmountpoint\t/x\n',
                  't-local.tsv': f'{POOL}\tmountpoint\t/skzcut\n{POOL}/a\tcompression\tlz4\n',
                  't-snapshots.tsv': f'{POOL}@{T}\t1\n{POOL}/a@{T}\t2\n{POOL}@s1\t9\n',
                  't-digest.tsv': f'{POOL}\tr1\th1\n',
@@ -451,6 +493,8 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(f['digest'][POOL + '/a'], {})
         self.assertEqual(f['later_txg'], 48)
         self.assertEqual(f['canmount'], {POOL: 'on', POOL + '/a': 'off'})
+        self.assertEqual(f['received'], {POOL + '/a': {'quota': '0', 'mountpoint': '/x'}})
+        self.assertEqual(rc.read_t(lambda fn: dict(files, **{'t-received.tsv': ''})[fn])['received'], {})
         with self.assertRaises(rc.RigError):
             rc.read_t(lambda fn: dict(files, **{'t-canmount.tsv': ''})[fn])
         files['name.txt'] = '\n'
@@ -601,13 +645,15 @@ class PauseTests(unittest.TestCase):
         good = (f'{POOL}/rcvx\tmountpoint\t/skzcut/rcvx\t/skz-rcvx\tinherited from {POOL}\n'
                 f'{POOL}/rcvx\tcanmount\ton\t-\tdefault\n'
                 f'{POOL}/rcvoff\tmountpoint\t/skz-rcvoff\t/skz-rcvoff\treceived\n'
-                f'{POOL}/rcvoff\tcanmount\toff\toff\treceived\n')
+                f'{POOL}/rcvoff\tcanmount\toff\toff\treceived\n'
+                f'{POOL}/rcvn\tsnapshot_limit\tnone\tnone\treceived\n')
         self.assertEqual(rc.rcv_cases_line(good),
                          ('info_rcv_cases', 'INFO',
                           f'rcvx mountpoint=/skzcut/rcvx (received /skz-rcvx, inherited from {POOL}); '
                           'rcvx canmount=on (received -, default); '
                           'rcvoff mountpoint=/skz-rcvoff (received /skz-rcvoff, received); '
-                          'rcvoff canmount=off (received off, received)'))
+                          'rcvoff canmount=off (received off, received); '
+                          'rcvn snapshot_limit=none (received none, received)'))
         for short in (good.split('\n', 1)[1], good.replace('\treceived\n', '\n')):
             with self.assertRaises(rc.RigError):
                 rc.rcv_cases_line(short)
@@ -1015,13 +1061,13 @@ class LinesTests(unittest.TestCase):
         # Run 47355491306: a restore refused before its import left
         # d_restore_early, holds, local, mounts and content "ok" (0 of the 0
         # members compared). Each is NA; what is missing still fails.
-        empty = {'alt': '/alt', 'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'mounts': [],
-                 'digest': {}, 'logs': []}
+        empty = {'alt': '/alt', 'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'received': {},
+                 'mounts': [], 'digest': {}, 'logs': []}
         got, _r = self.restore_run(rc=5, err='refused', out='step resolve 0 5\nstep clone 5 9\n', looks=[],
                                    seen=empty)
         self.assertEqual({k: v for k, v in got.items() if k.startswith('d_restore_') and v == 'NA'},
                          {k: 'NA' for k in ('d_restore_early', 'd_restore_holds', 'd_restore_local',
-                                            'd_restore_mounts', 'd_restore_content')})
+                                            'd_restore_received', 'd_restore_mounts', 'd_restore_content')})
         self.assertEqual({k: got[k] for k in ('d_restore_exit', 'd_restore_names', 'd_restore_snapshots',
                                               'd_restore_log')}, dict.fromkeys(('d_restore_exit', 'd_restore_names',
                                                                                 'd_restore_snapshots', 'd_restore_log'),
@@ -1075,6 +1121,7 @@ class MainTests(unittest.TestCase):
                  't-datasets.tsv': f'{POOL}\tfilesystem\t1001\n',
                  't-mountpoints.tsv': f'{POOL}\t/skzcut\tlocal\n',
                  't-canmount.tsv': f'{POOL}\ton\n',
+                 't-received.tsv': '',
                  't-local.tsv': f'{POOL}\tmountpoint\t/skzcut\n',
                  't-snapshots.tsv': f'{POOL}@{T}\t1\n',
                  't-digest.tsv': '',
@@ -1146,14 +1193,16 @@ class MainTests(unittest.TestCase):
                  'snapshot_limit\tlocal\n')
         self.put('rcv-cases.tsv', ''.join(f'{POOL}/{n}\t{p}\t{v}\t{v}\treceived\n' for n, p, v in
                                           (('rcvx', 'mountpoint', '/x'), ('rcvx', 'canmount', 'on'),
-                                           ('rcvoff', 'mountpoint', '/o'), ('rcvoff', 'canmount', 'off'))))
+                                           ('rcvoff', 'mountpoint', '/o'), ('rcvoff', 'canmount', 'off'),
+                                           ('rcvn', 'snapshot_limit', 'none'))))
         out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.RESTORE_STEPS))
         out += 'fact logs_removed 0\nfact mounted_early 0\n' + generic_out()
         bout = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.BROWSE_STEPS))
         bout += 'fact logs_removed 0\n'
         node_a = rc.mount_rows(MOUNTS_A)
         restored = {'alt': '/alt', 'datasets': ['skzr'], 'snapshots': ['skzr@' + T], 'holds': [],
-                    'local': {'skzr': {'mountpoint': '/skzcut'}}, 'mounts': [('skzr', '/alt/skzcut', ['rw'])],
+                    'local': {'skzr': {'mountpoint': '/skzcut'}}, 'received': {},
+                    'mounts': [('skzr', '/alt/skzcut', ['rw'])],
                     'digest': {'skzr': {}}, 'logs': ['950']}
         runs = {'restore': (out, looks_for(out, node_a), restored),
                 'browse': (bout, [{'i': 1, 'point': 'end', 'mounts': [list(m) for m in node_a]}],
