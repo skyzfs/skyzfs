@@ -30,7 +30,7 @@ Everything else at this head is green, read at 10:41 UTC: ci, coverage, e2e, the
 
   The other nine recordings ended 0, with no rig error and no busy export. The other three images are green.
 - **What group 40 was.** The artifact's `slog/txgs-2.txt` row for 40 reads: state C, ndirty 0, nwritten 8192, writes 1.
-  - The record has no uberblock write for it: 108 uberblock writes make exactly 27 cuts.
+  - The record has no uberblock write for it. Its 108 uberblock writes are four labels for each of its 27 cuts.
   - `committed_txgs` (`cut_check.py:162-172`) counts every committed group with nwritten above 0. Its docstring rests that on one run (43631961753).
   - ZFS writes an uberblock only when the group changed the root block pointer, or the configuration is dirty, or multihost is on (`vdev_config_sync`). A group with nothing dirty that still counts one 8 KiB write breaks the rule.
 - **Why that write, I think.** The kstat's I/O figures are the pool's I/O during the sync. In `slog`, the intent log's device is part of the pool but is not recorded. So a log write from a concurrent fsync would look like this. That is my reading, not something I verified.
