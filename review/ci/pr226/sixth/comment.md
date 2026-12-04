@@ -1,13 +1,10 @@
 ## Sixth look at #226 at f5a21bcc8d2469d21a984efe950f254977097785
 
-**Verdict: D9 and N8 are fixed, and D6, D7 and D8 still hold. Codex's new thread [r4799375127](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4799375127) is right, and I confirmed it as D10. It is low and does not block the merge on my account.** CI_STATUS_SENTENCE
+**Verdict: D9 and N8 are fixed, and D6, D7 and D8 still hold. Codex's new thread [r4799375127](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4799375127) is right, and I confirmed it as D10. It is low and does not block the merge on my account. CI is green at this head.** I read it at 12:25 UTC, and nothing was still running.
 
 The `busy` dispatch at this head ([47328018708](https://github.com/skyzfs/skyzfs/actions/runs/47328018708)) is green on ubuntu-24.04 and ubuntu-26.04. Its tables show each kernel refusal begun and returned well inside the hold: 3 of 3 on each image. On each, the last refusal came back about 2 s before the clear began.
 
-**It can merge once:**
-
-1. **Codex's thread [r4799375127](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4799375127) has the author's answer,** a fix or a reason. I would fix it here, since it is a few lines (D10 below says how). If a commit lands, `busy` should be dispatched again at that head: it changes what `busy_after_release` reads, and the run takes about a minute.
-2. MERGE_CONDITION_CI
+**It can merge once Codex's thread [r4799375127](https://github.com/skyzfs/skyzfs/pull/226#discussion_r4799375127) has the author's answer,** a fix or a reason. I would fix it here, since it is a few lines (D10 below says how). If a commit lands, CI must be green again at that head. `busy` should also be dispatched there, since the fix changes what `busy_after_release` reads; the run takes about a minute.
 
 - **D9 is fixed.** `busy_check` counts a refused try only when it began at or after `busy-held` and its refusal came back before `busy-releasing`.
   - A return exactly at `busy-releasing` is not counted. One 1 µs before it is.
@@ -169,9 +166,36 @@ Run [47328018708](https://github.com/skyzfs/skyzfs/actions/runs/47328018708), on
 - **The summary** reads "Busy exports: 3 refused tries in busy (3), each exported when tried again" on both.
 - **This is the first kernel run that records the returns,** and it shows them where the design says: far inside the window, with about 2 s to spare.
 
-SLOG_SECTION
+### The `slog` `sessions` line
 
-CI_SECTION
+- **It passes on all four images again,** in run [47328001441](https://github.com/skyzfs/skyzfs/actions/runs/47328001441), read from the tables:
+  - ubuntu-26.04: "2 sessions as committed: 26 of 33 cuts …";
+  - ubuntu-26.04-arm: 24 of 30;
+  - ubuntu-24.04: 20 of 26;
+  - ubuntu-24.04-arm: 25 of 31.
+- **The group-40 shape did not occur.** As at 5ff5d74, no committed group in the four `slog` records has nothing dirty and less than 64 KiB written, which is the shape group 40 had at f4ed019. The proxy in `cut_check.py`'s `committed_txgs` is unchanged, so it is still a flake that can come back, as testing's [comment](https://github.com/skyzfs/skyzfs/pull/226#issuecomment-7409146613) says. This pull request does not touch it.
+
+### CI at f5a21bc
+
+Read at 12:25 UTC. Every run is at f5a21bc, and nothing was still running. The times are when each job ended.
+
+| run | result |
+|---|---|
+| ci [47328001406](https://github.com/skyzfs/skyzfs/actions/runs/47328001406) | green: chart-lint 11:47, shellcheck 11:47, s3-backends 11:56, lint 12:02 (it runs `test_cut_record.sh` and `test_cut_summary.py`), unit-arm64 12:05, test 12:06 |
+| coverage [47328001393](https://github.com/skyzfs/skyzfs/actions/runs/47328001393) | green 12:07 |
+| e2e [47328001392](https://github.com/skyzfs/skyzfs/actions/runs/47328001392) | green: e2e-tier-a 11:51 |
+| cut rig [47328001441](https://github.com/skyzfs/skyzfs/actions/runs/47328001441) | green: the reference 11:46; record and check on ubuntu-26.04 12:17, ubuntu-26.04-arm 12:18, ubuntu-24.04 12:21, ubuntu-24.04-arm 12:24 |
+| cut rig, `busy` dispatch [47328018708](https://github.com/skyzfs/skyzfs/actions/runs/47328018708) | green: record and check on ubuntu-24.04 and ubuntu-26.04 11:46, the reference 11:46 |
+| cache rig [47328001375](https://github.com/skyzfs/skyzfs/actions/runs/47328001375) | green: the logic 11:46; cache volume on ubuntu-26.04-arm 11:55, ubuntu-26.04 11:57 |
+| skyzfs-ci on the push [47327991355](https://github.com/skyzfs/skyzfs/actions/runs/47327991355) | the gate only; its jobs skip a branch with an open pull request |
+
+**I read the cut rig's tables, not only its colour.** I ran the head's `cut_summary.py` on all four artifacts:
+
+- 10 recordings each, all checked and `exit 0`;
+- no FAIL, FAILED, ERROR, NOT JUDGED or NOT CHECKED line;
+- "Busy exports: none", since `busy` runs by dispatch only.
+
+**Cancelled by the author,** as before: the kernel probe and the cut-daemon, node B, publish, replay, daemon, restore and agent rigs on the pull request, with the push's duplicates. None of them runs a line this commit changed that the cut rig does not run.
 
 ### What I could not verify
 
