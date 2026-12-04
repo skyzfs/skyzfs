@@ -269,6 +269,141 @@ mod tests {
         }
     }
 
+    fn restore_in(work: &Path, log: Option<String>) -> Restore {
+        Restore {
+            setup: Setup {
+                skyzfsd: "skyzfsd".into(),
+                launcher: "/l".into(),
+                tool: "/t".into(),
+                endpoint: "http://e".into(),
+                bucket: "b".into(),
+                source: "pg".into(),
+                clone: "c".into(),
+                run_dir: "/run/skyzfsd".into(),
+                work: work.to_path_buf(),
+            },
+            options: Options {
+                snapshot: "t".into(),
+                pool: "new".into(),
+                altroot: "/alt".into(),
+                log,
+                controls: Default::default(),
+            },
+            pause: None,
+        }
+    }
+
+    /// `execute` with `host`: its code, its standard error, and the
+    /// commands it ran.
+    fn execute_on(
+        restore: bool,
+        r: &Restore,
+        host: crate::host::fake::Fake,
+    ) -> (i32, String, Vec<String>) {
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut err = Vec::new();
+        let code = execute(
+            restore,
+            r,
+            Recorder(host, ran.clone()),
+            Box::new(|_| {}),
+            &mut err,
+        );
+        let ran = ran.borrow().clone();
+        (code, String::from_utf8_lossy(&err).into_owned(), ran)
+    }
+
+    /// The fake host, with the commands it ran kept outside it.
+    struct Recorder(
+        crate::host::fake::Fake,
+        std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    );
+
+    impl Host for Recorder {
+        fn run(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            stdin: &[u8],
+            limit: Duration,
+        ) -> io::Result<crate::host::Output> {
+            let mut words = vec![program];
+            words.extend(args);
+            self.1.borrow_mut().push(words.join(" "));
+            self.0.run(program, args, stdin, limit)
+        }
+
+        fn run_step_until(
+            &mut self,
+            program: &str,
+            _args: &[&str],
+            _stdin: &[u8],
+            _limit: Duration,
+            _stop: &mut dyn FnMut(&mut Self) -> bool,
+        ) -> io::Result<Option<crate::host::Output>> {
+            Err(io::Error::other(format!(
+                "{program}: not a step of these tests"
+            )))
+        }
+
+        fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
+            self.0.read(path)
+        }
+
+        fn stat(&mut self, path: &Path) -> io::Result<crate::host::Node> {
+            self.0.stat(path)
+        }
+    }
+
+    #[test]
+    fn what_execute_refuses_it_refuses_before_any_command() {
+        let d = tempfile::tempdir().expect("dir");
+        // A work directory that is not empty: refused, nothing run.
+        let work = d.path().join("work");
+        fs::create_dir(&work).expect("dir");
+        fs::write(work.join("serve.pid"), "1\n").expect("write");
+        for restore in [true, false] {
+            let (code, err, ran) =
+                execute_on(restore, &restore_in(&work, None), Default::default());
+            assert_eq!(code, exit::PREMISE, "{err}");
+            assert!(
+                err.contains("refused") && err.contains("serve.pid"),
+                "{err}"
+            );
+            assert!(ran.is_empty(), "{ran:?}");
+        }
+        // A log that is not allocated whole: refused, nothing run.
+        let work = d.path().join("fresh");
+        let sparse = d.path().join("sparse");
+        fs::File::create(&sparse)
+            .and_then(|f| f.set_len(64 << 20))
+            .expect("sparse");
+        let r = restore_in(&work, Some(sparse.display().to_string()));
+        let (code, err, ran) = execute_on(true, &r, Default::default());
+        assert_eq!(code, exit::PREMISE, "{err}");
+        assert!(err.contains("fallocate"), "{err}");
+        assert!(ran.is_empty(), "{ran:?}");
+        assert!(
+            !work.exists(),
+            "the work directory is made after the refusals"
+        );
+        // A pool of the name imported: refused after the one read.
+        let list = "zpool list -H -o name";
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(list, "tank\nnew\n");
+        let (code, err, ran) = execute_on(true, &restore_in(&work, None), host);
+        assert_eq!(code, exit::PREMISE, "{err}");
+        assert!(err.contains("a pool named new is imported"), "{err}");
+        assert_eq!(ran, [list]);
+        assert!(!work.exists());
+        // A failed read is an error, not a refusal.
+        let mut host = crate::host::fake::Fake::default();
+        host.fails(list, 1, "no ZFS here");
+        let (code, err, _) = execute_on(false, &restore_in(&work, None), host);
+        assert_eq!(code, exit::ERROR, "{err}");
+        assert!(err.contains("no ZFS here"), "{err}");
+    }
+
     #[test]
     fn a_log_device_must_be_allocated_storage() {
         let d = tempfile::tempdir().expect("dir");

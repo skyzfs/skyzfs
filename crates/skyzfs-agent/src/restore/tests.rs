@@ -95,7 +95,7 @@ fn members_are_found_by_the_guid_of_their_snapshot() {
         snap("new/x@later", 22, 50),
         snap("new/made@later", 23, 50),
     ];
-    let got = find_members(&m, &snaps, "new", false).expect("found");
+    let got = find_members(&m, &snaps, &[], "new", false).expect("found");
     let found: Vec<(&str, &str, &str)> = got
         .found
         .iter()
@@ -111,17 +111,18 @@ fn members_are_found_by_the_guid_of_their_snapshot() {
     );
     assert_eq!(got.missing, s(&["tank/c"]));
     // The same for a restore: tank/c's children are not members.
-    assert!(find_members(&m, &snaps, "new", true).is_ok());
+    assert!(find_members(&m, &snaps, &[], "new", true).is_ok());
 }
 
 #[test]
 fn a_restore_without_the_roots_snapshot_on_the_root_is_refused() {
     let m = manifest(vec![fs("tank", 1), fs("tank/a", 2)]);
-    let e = find_members(&m, &[snap("new/a@t", 2, 40)], "new", false).expect_err("no root");
+    let e = find_members(&m, &[snap("new/a@t", 2, 40)], &[], "new", false).expect_err("no root");
     assert!(e.contains("no @t of the pool's root tank"), "{e}");
     let e = find_members(
         &m,
         &[snap("new/a@t", 1, 40), snap("new@t", 2, 40)],
+        &[],
         "new",
         true,
     )
@@ -142,10 +143,10 @@ fn a_member_whose_parent_is_missing_refuses_a_restore_and_not_a_browse() {
         snap("new/q@t", 3, 40),
         snap("new/ab@t", 4, 40),
     ];
-    let e = find_members(&m, &snaps, "new", true).expect_err("orphan");
+    let e = find_members(&m, &snaps, &[], "new", true).expect_err("orphan");
     assert!(e.contains("tank/a/b (beneath tank/a)"), "{e}");
     assert!(!e.contains("tank/ab"), "{e}");
-    let got = find_members(&m, &snaps, "new", false).expect("browse");
+    let got = find_members(&m, &snaps, &[], "new", false).expect("browse");
     assert_eq!(got.missing, s(&["tank/a"]));
 }
 
@@ -213,9 +214,21 @@ fn members_go_aside_deepest_first_to_free_names() {
     assert!(aside_plan(&["new"], "new", &BTreeSet::new()).is_empty());
 }
 
+fn dataset(name: &str, guid: u64, origin: Option<&str>) -> Dataset {
+    Dataset {
+        name: name.into(),
+        guid,
+        origin: origin.map(str::to_string),
+    }
+}
+
+fn datasets(names: &[&str]) -> Vec<Dataset> {
+    names.iter().map(|n| dataset(n, 0, None)).collect()
+}
+
 #[test]
 fn what_is_not_kept_is_destroyed_shallowest_first_once() {
-    let datasets = s(&[
+    let all = datasets(&[
         "new",
         "new/made",
         "new/made/kid",
@@ -226,10 +239,61 @@ fn what_is_not_kept_is_destroyed_shallowest_first_once() {
     ]);
     let keep: BTreeSet<String> = s(&["new", "new/k", "new/kept"]).into_iter().collect();
     assert_eq!(
-        destroy_plan(&datasets, &keep),
-        s(&["new/made", "new/made2", "new/k/x"])
+        destroy_plan(&all, &keep),
+        Ok(s(&["new/made", "new/made2", "new/k/x"]))
     );
-    assert!(destroy_plan(&s(&["new"]), &keep).is_empty());
+    assert_eq!(destroy_plan(&datasets(&["new"]), &keep), Ok(vec![]));
+}
+
+#[test]
+fn a_tree_that_holds_a_clone_is_destroyed_before_its_origin() {
+    // new/a is a clone of new/z's snapshot, new/z/k of new/b's: z goes
+    // before b, a before z. A clone within the tree it comes from takes
+    // no order (`zfs destroy -r` takes it with the tree).
+    let all = vec![
+        dataset("new", 1, None),
+        dataset("new/a", 2, Some("new/z@s")),
+        dataset("new/b", 3, None),
+        dataset("new/z", 4, None),
+        dataset("new/z/k", 5, Some("new/b@s")),
+        dataset("new/z/j", 6, Some("new/z@s")),
+    ];
+    let keep: BTreeSet<String> = s(&["new"]).into_iter().collect();
+    assert_eq!(
+        destroy_plan(&all, &keep),
+        Ok(s(&["new/a", "new/z", "new/b"]))
+    );
+}
+
+#[test]
+fn a_kept_clone_of_a_destroyed_tree_or_a_cycle_is_refused() {
+    let keep: BTreeSet<String> = s(&["new", "new/kept"]).into_iter().collect();
+    let all = vec![
+        dataset("new", 1, None),
+        dataset("new/kept", 2, Some("new/made/kid@s")),
+        dataset("new/made", 3, None),
+        dataset("new/made/kid", 4, None),
+    ];
+    let e = destroy_plan(&all, &keep).expect_err("kept clone");
+    assert!(e.contains("new/kept (a clone of new/made/kid@s)"), "{e}");
+    // A clone of a kept dataset is no matter: the kept one stays.
+    let all = vec![
+        dataset("new", 1, None),
+        dataset("new/kept", 2, None),
+        dataset("new/made", 3, Some("new/kept@s")),
+    ];
+    assert_eq!(destroy_plan(&all, &keep), Ok(s(&["new/made"])));
+    // Two trees each holding a clone of the other's snapshot.
+    let all = vec![
+        dataset("new", 1, None),
+        dataset("new/p", 2, None),
+        dataset("new/p/c", 3, Some("new/q@s")),
+        dataset("new/q", 4, None),
+        dataset("new/q/c", 5, Some("new/p@s")),
+    ];
+    let keep: BTreeSet<String> = s(&["new"]).into_iter().collect();
+    let e = destroy_plan(&all, &keep).expect_err("cycle");
+    assert!(e.contains("depend on each other: new/p, new/q"), "{e}");
 }
 
 #[test]
@@ -255,6 +319,12 @@ fn props(v: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn bytes(v: &BTreeMap<String, String>) -> BTreeMap<String, Vec<u8>> {
+    v.iter()
+        .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
+        .collect()
+}
+
 #[test]
 fn properties_are_made_those_of_the_manifest_both_ways() {
     let want = props(&[
@@ -270,7 +340,7 @@ fn properties_are_made_those_of_the_manifest_both_ways() {
         ("canmount", "off"),
         ("user:x", "y"),
     ]);
-    let (sets, inherits) = property_plan(&want, &have);
+    let (sets, inherits) = property_plan(&want, &bytes(&have));
     assert_eq!(
         sets,
         [
@@ -280,13 +350,81 @@ fn properties_are_made_those_of_the_manifest_both_ways() {
         ]
     );
     assert_eq!(inherits, s(&["atime", "user:x"]));
-    let (sets, inherits) = property_plan(&want, &want);
+    let (sets, inherits) = property_plan(&want, &bytes(&want));
     assert!(sets.is_empty() && inherits.is_empty());
     for k in NOT_INHERITED {
-        let (sets, inherits) = property_plan(&BTreeMap::new(), &props(&[(k, "1M")]));
+        let (sets, inherits) = property_plan(&BTreeMap::new(), &bytes(&props(&[(k, "1M")])));
         assert_eq!(sets, [(k.to_string(), "none".to_string())]);
         assert!(inherits.is_empty());
     }
+}
+
+#[test]
+fn the_counters_and_bytes_that_are_not_the_manifests_value_are_compared() {
+    // The counters are local on a dataset whose limit is set, but are
+    // never set or inherited (review of #230, D2): ZFS refuses both.
+    let want = props(&[("filesystem_limit", "4"), ("filesystem_count", "1")]);
+    let mut have = bytes(&props(&[("filesystem_limit", "4")]));
+    have.insert("snapshot_count".into(), b"3".to_vec());
+    have.insert("filesystem_count".into(), b"2".to_vec());
+    assert_eq!(property_plan(&want, &have), (vec![], vec![]));
+    for k in COUNTERS {
+        assert_eq!(
+            property_plan(&props(&[(k, "1")]), &BTreeMap::new()),
+            (vec![], vec![])
+        );
+    }
+    // The clone's value is bytes, compared whole: one that is not the
+    // manifest's text is set again.
+    let want = props(&[("user:x", "a")]);
+    let have: BTreeMap<String, Vec<u8>> = [("user:x".to_string(), b"a\n".to_vec())].into();
+    assert_eq!(
+        property_plan(&want, &have).0,
+        [("user:x".to_string(), "a".to_string())]
+    );
+}
+
+#[test]
+fn a_received_copy_of_a_members_snapshot_is_told_apart_by_its_dataset() {
+    // tank/a@t was sent and received as new/copy after t: the copy's
+    // snapshot has the GUID of tank/a@t, its dataset a GUID of its own.
+    // member() gives a dataset the GUID 1000 + its snapshot's.
+    let m = manifest(vec![fs("tank", 1), fs("tank/a", 2)]);
+    let snaps = [
+        snap("new@t", 1, 40),
+        snap("new/copy@t", 2, 60),
+        snap("new/a@t", 2, 40),
+    ];
+    let all = vec![
+        dataset("new", 1001, None),
+        dataset("new/a", 1002, None),
+        dataset("new/copy", 77, None),
+    ];
+    for restore in [false, true] {
+        let got = find_members(&m, &snaps, &all, "new", restore).expect("found");
+        assert_eq!(got.found[1].dataset, "new/a");
+        assert_eq!(got.found[1].snapshot, "new/a@t");
+    }
+    // Where no dataset, or more than one, has the member's GUID, nothing
+    // is guessed.
+    let none = vec![
+        dataset("new", 1001, None),
+        dataset("new/a", 5, None),
+        dataset("new/copy", 77, None),
+    ];
+    let e = find_members(&m, &snaps, &none, "new", true).expect_err("none");
+    assert!(
+        e.contains("tank/a on new/copy@t new/a@t (none of its dataset's GUID 1002)"),
+        "{e}"
+    );
+    let two = vec![
+        dataset("new", 1001, None),
+        dataset("new/a", 1002, None),
+        dataset("new/copy", 1002, None),
+    ];
+    let e = find_members(&m, &snaps, &two, "new", false).expect_err("several");
+    assert!(e.contains("(several of its dataset's GUID 1002)"), "{e}");
+    assert!(e.contains("a copy received after t?"), "{e}");
 }
 
 #[test]

@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::plan::{self, Found, MountItem, Snap};
+use super::plan::{self, Dataset, Found, MountItem, Snap};
 use super::{labels, tool};
 use crate::manifest::{Kind, Manifest};
 use crate::zfs::HOLD_TAG;
@@ -136,8 +136,9 @@ pub trait Ops {
     fn holds(&mut self, snapshots: &[String]) -> Result<Vec<(String, String)>, Error>;
     /// `zfs release TAG SNAPSHOT`.
     fn release(&mut self, tag: &str, snapshot: &str) -> Result<(), Error>;
-    /// Every file system and volume of the pool.
-    fn datasets(&mut self, pool: &str) -> Result<Vec<String>, Error>;
+    /// Every file system and volume of the pool, with its GUID and
+    /// origin.
+    fn datasets(&mut self, pool: &str) -> Result<Vec<Dataset>, Error>;
     /// `zfs set [-u] PROP=VALUE DATASET`.
     fn set(&mut self, dataset: &str, prop: &str, value: &str, unmounted: bool)
         -> Result<(), Error>;
@@ -147,8 +148,10 @@ pub trait Ops {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Error>;
     /// `zfs destroy -r DATASET`.
     fn destroy(&mut self, dataset: &str) -> Result<(), Error>;
-    /// The dataset's locally set properties, a mount point as stored.
-    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, String>, Error>;
+    /// The dataset's locally set properties, each value's bytes, as `zfs
+    /// get -s local` gives them: a mount point with the altroot before
+    /// it (libzfs prints it so even with `-p`).
+    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, Vec<u8>>, Error>;
     /// `zfs rollback -r SNAPSHOT`.
     fn rollback(&mut self, snapshot: &str) -> Result<(), Error>;
     /// The dataset's `mountpoint`, as `zfs get` gives it.
@@ -364,7 +367,9 @@ impl<'a, O: Ops> Run<'a, O> {
 
     fn members(&mut self, m: &Manifest, restore: bool) -> Result<(Vec<Found>, Vec<Snap>), Error> {
         let snaps = self.ops.snapshots(&self.o.pool)?;
-        let got = plan::find_members(m, &snaps, &self.o.pool, restore).map_err(Error::Refused)?;
+        let datasets = self.ops.datasets(&self.o.pool)?;
+        let got = plan::find_members(m, &snaps, &datasets, &self.o.pool, restore)
+            .map_err(Error::Refused)?;
         let mut moved = Vec::new();
         for f in &got.found {
             let want = plan::mapped(&f.name, &m.pool, &self.o.pool).map_err(Error::Refused)?;
@@ -387,6 +392,37 @@ impl<'a, O: Ops> Run<'a, O> {
             std::iter::once(got.missing.len().to_string()).chain(got.missing.clone()),
         );
         Ok((got.found, snaps))
+    }
+
+    /// The refusals of the holds and members steps, read before the log
+    /// is added (review of #230, D7): `zpool add` labels the log device
+    /// as the clone's, and a device of an exported pool is refused by the
+    /// next restore's `zpool add` without `-f`. Reads only: the members,
+    /// a member that is a clone of what the restore destroys, and the
+    /// holds of another tag on what it destroys. The steps read again,
+    /// after the agent's own holds are released.
+    fn premises(&mut self, m: &Manifest) -> Result<(), Error> {
+        let snaps = self.ops.snapshots(&self.o.pool)?;
+        let datasets = self.ops.datasets(&self.o.pool)?;
+        let got =
+            plan::find_members(m, &snaps, &datasets, &self.o.pool, true).map_err(Error::Refused)?;
+        let names: Vec<String> = snaps.iter().map(|s| s.name.clone()).collect();
+        let others: Vec<(String, String)> = self
+            .ops
+            .holds(&names)?
+            .into_iter()
+            .filter(|(_, tag)| tag != HOLD_TAG)
+            .collect();
+        let keep: BTreeSet<String> = got.found.iter().map(|f| f.dataset.clone()).collect();
+        plan::kept_clones(&datasets, &keep).map_err(refused)?;
+        let blocked = plan::blocking_holds(&others, &snaps, &got.found);
+        if !blocked.is_empty() {
+            return Err(refused(format!(
+                "holds of another tag on what the restore destroys: {}",
+                blocked.join(" ")
+            )));
+        }
+        Ok(())
     }
 
     fn holds(&mut self) -> Result<Vec<(String, String)>, Error> {
@@ -443,7 +479,12 @@ impl<'a, O: Ops> Run<'a, O> {
     /// Every member but the root moved aside; returns each member's
     /// manifest name and dataset now.
     fn aside(&mut self, m: &Manifest, found: &[Found]) -> Result<Vec<(String, String)>, Error> {
-        let mut avoid: BTreeSet<String> = self.ops.datasets(&self.o.pool)?.into_iter().collect();
+        let mut avoid: BTreeSet<String> = self
+            .ops
+            .datasets(&self.o.pool)?
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
         for f in found {
             avoid.insert(plan::mapped(&f.name, &m.pool, &self.o.pool).map_err(Error::Refused)?);
         }
@@ -467,7 +508,8 @@ impl<'a, O: Ops> Run<'a, O> {
 
     fn destroys(&mut self, at: &[(String, String)]) -> Result<(), Error> {
         let keep: BTreeSet<String> = at.iter().map(|(_, d)| d.clone()).collect();
-        let plan = plan::destroy_plan(&self.ops.datasets(&self.o.pool)?, &keep);
+        let plan =
+            plan::destroy_plan(&self.ops.datasets(&self.o.pool)?, &keep).map_err(Error::Refused)?;
         for d in &plan {
             self.ops.destroy(d)?;
         }
@@ -508,8 +550,16 @@ impl<'a, O: Ops> Run<'a, O> {
         }
         let unmounted = !self.o.controls.unguarded;
         let (mut nset, mut ninh) = (0usize, 0usize);
+        let altroot = self.o.altroot.display().to_string();
         for (name, ds) in at {
-            let have = self.ops.local(ds)?;
+            let mut have = self.ops.local(ds)?;
+            // As stored: a local mount point is read with the altroot
+            // before it.
+            if let Some(mp) = have.get_mut("mountpoint") {
+                if let Ok(text) = std::str::from_utf8(mp) {
+                    *mp = plan::strip_altroot(text, &altroot).into_bytes();
+                }
+            }
             let empty = BTreeMap::new();
             let (sets, inherits) = plan::property_plan(want.get(name).unwrap_or(&empty), &have);
             for (k, v) in &sets {
@@ -633,6 +683,7 @@ impl<'a, O: Ops> Run<'a, O> {
             self.ops.mount(&pool)?;
         }
         self.look("import")?;
+        self.premises(m)?;
         self.step("log", |s| {
             s.ops.add_log(&pool, &log)?;
             s.fact("log_added", [log.as_str()]);

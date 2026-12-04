@@ -44,6 +44,23 @@ impl Snap {
     }
 }
 
+/// A file system or volume of the clone's pool, as `zfs list -o
+/// name,guid,origin` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dataset {
+    /// Its name.
+    pub name: String,
+    /// Its GUID.
+    pub guid: u64,
+    /// The snapshot it is a clone of, `DATASET@NAME`, where it is one.
+    pub origin: Option<String>,
+}
+
+/// The counters that `zfs get -s local` lists and the manifest does not
+/// carry; the properties step leaves them alone on the clone, since ZFS
+/// refuses to set or inherit them (review of #230, D2).
+pub use crate::zfs::COUNTERS;
+
 /// A member of the manifest found in the clone, by the GUID of its
 /// `@t`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,10 +117,19 @@ pub fn text_locals(member: &Member) -> Result<BTreeMap<String, String>, String> 
 }
 
 /// The members of `manifest` found in the clone (`snaps`, every
-/// snapshot of the pool imported as `pool`), each by the GUID of its
-/// `@t`.
+/// snapshot of the pool imported as `pool`; `datasets`, its file
+/// systems and volumes), each by the GUID of its `@t`.
 ///
-/// Refused: the root's `@t` not on the pool's root dataset (the root
+/// A send and receive keeps a snapshot's GUID: a copy of a member's
+/// `@t` received into the pool after *t* holds the same GUID. Where a
+/// member's GUID is on more than one snapshot, the one on the dataset
+/// whose GUID is the member's own (the manifest's) is taken, since a
+/// receive makes a dataset of a new GUID; where none or several are,
+/// the restore and the browse are refused, the snapshots named (review
+/// of #230, D1). A member's `@t` that is on another dataset alone (after
+/// `zfs promote` of a clone made after *t*, it moves) is taken there.
+///
+/// Refused too: the root's `@t` not on the pool's root dataset (the root
 /// cannot be renamed, and a restore without it is not of this
 /// snapshot), and, for a restore (`restore`), a member whose parent at
 /// *t* is missing, since a member is renamed back beneath its parent
@@ -111,14 +137,45 @@ pub fn text_locals(member: &Member) -> Result<BTreeMap<String, String>, String> 
 pub fn find_members(
     manifest: &Manifest,
     snaps: &[Snap],
+    datasets: &[Dataset],
     pool: &str,
     restore: bool,
 ) -> Result<Members, String> {
-    let by_guid: BTreeMap<u64, &Snap> = snaps.iter().map(|s| (s.guid, s)).collect();
+    let mut by_guid: BTreeMap<u64, Vec<&Snap>> = BTreeMap::new();
+    for s in snaps {
+        by_guid.entry(s.guid).or_default().push(s);
+    }
+    let guid_of: BTreeMap<&str, u64> = datasets.iter().map(|d| (d.name.as_str(), d.guid)).collect();
     let mut found = Vec::new();
     let mut missing = Vec::new();
+    let mut twins = Vec::new();
     for m in &manifest.members {
-        match by_guid.get(&m.snapshot_guid) {
+        let all = by_guid.get(&m.snapshot_guid).map_or(&[][..], Vec::as_slice);
+        let one = match all {
+            [] => None,
+            [s] => Some(*s),
+            _ => {
+                let own: Vec<&&Snap> = all
+                    .iter()
+                    .filter(|s| guid_of.get(s.dataset()) == Some(&m.guid))
+                    .collect();
+                match own[..] {
+                    [s] => Some(*s),
+                    _ => {
+                        let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+                        twins.push(format!(
+                            "{} on {} ({} of its dataset's GUID {})",
+                            m.name,
+                            names.join(" "),
+                            if own.is_empty() { "none" } else { "several" },
+                            m.guid
+                        ));
+                        continue;
+                    }
+                }
+            }
+        };
+        match one {
             Some(s) => found.push(Found {
                 name: m.name.clone(),
                 dataset: s.dataset().to_string(),
@@ -127,6 +184,14 @@ pub fn find_members(
             }),
             None => missing.push(m.name.clone()),
         }
+    }
+    if !twins.is_empty() {
+        return Err(format!(
+            "the GUID of a member's @{} is on more than one snapshot (a copy received after {}?): {}",
+            manifest.snapshot,
+            manifest.snapshot,
+            twins.join("; ")
+        ));
     }
     let root = found.first().filter(|f| f.name == manifest.pool);
     match root {
@@ -229,19 +294,98 @@ fn depth(name: &str) -> usize {
     name.matches('/').count()
 }
 
-/// The datasets to destroy: every one of `datasets` not in `keep`,
-/// shallowest first, and none beneath another of them (`zfs destroy
-/// -r` takes those).
-pub fn destroy_plan(datasets: &[String], keep: &BTreeSet<String>) -> Vec<String> {
-    let mut gone: Vec<&String> = datasets.iter().filter(|d| !keep.contains(*d)).collect();
+/// The dataset of a clone's origin snapshot.
+fn origin_dataset(d: &Dataset) -> Option<&str> {
+    let origin = d.origin.as_deref()?;
+    Some(origin.split_once('@').map_or(origin, |(ds, _)| ds))
+}
+
+/// Refused: a kept dataset (of `keep`) that is a clone of a snapshot of
+/// a dataset not kept, which the restore destroys. Its destroy would take
+/// `zfs destroy -R`, which destroys the kept clone too (review of #230,
+/// D6). Read by names alone, so it holds before the members are moved
+/// aside and after: the restore asks it before the log is added.
+pub fn kept_clones(datasets: &[Dataset], keep: &BTreeSet<String>) -> Result<(), String> {
+    let known: BTreeSet<&str> = datasets.iter().map(|d| d.name.as_str()).collect();
+    let clones: Vec<String> = datasets
+        .iter()
+        .filter(|d| keep.contains(&d.name))
+        .filter_map(|d| {
+            let origin = origin_dataset(d)?;
+            (known.contains(origin) && !keep.contains(origin)).then(|| {
+                format!(
+                    "{} (a clone of {})",
+                    d.name,
+                    d.origin.as_deref().unwrap_or_default()
+                )
+            })
+        })
+        .collect();
+    if clones.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "members that are clones of what the restore destroys: {}",
+            clones.join(", ")
+        ))
+    }
+}
+
+/// The datasets to destroy: every one of `datasets` not in `keep`, none
+/// beneath another of them (`zfs destroy -r` takes those), in an order
+/// that `zfs destroy -r` takes: a tree that holds a clone of a snapshot
+/// in another tree goes before that other one, since ZFS refuses to
+/// destroy a snapshot that has a clone (review of #230, D6). Otherwise
+/// shallowest first, then by name.
+///
+/// Refused, before anything is destroyed: a kept dataset that is a clone
+/// of a snapshot of one to be destroyed ([`kept_clones`]), and clones
+/// that depend on each other's trees both ways.
+pub fn destroy_plan(datasets: &[Dataset], keep: &BTreeSet<String>) -> Result<Vec<String>, String> {
+    let mut gone: Vec<&str> = datasets
+        .iter()
+        .map(|d| d.name.as_str())
+        .filter(|d| !keep.contains(*d))
+        .collect();
     gone.sort_by(|a, b| depth(a).cmp(&depth(b)).then(a.cmp(b)));
-    let mut out: Vec<String> = Vec::new();
+    let mut tops: Vec<&str> = Vec::new();
     for d in gone {
-        if !out.iter().any(|g| g == d || is_beneath(d, g)) {
-            out.push(d.clone());
+        if !tops.iter().any(|g| *g == d || is_beneath(d, g)) {
+            tops.push(d);
         }
     }
-    out
+    let top_of = |name: &str| tops.iter().position(|t| *t == name || is_beneath(name, t));
+    kept_clones(datasets, keep)?;
+    // before[i]: the trees that must be destroyed before tree i.
+    let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); tops.len()];
+    for d in datasets {
+        let Some(origin) = origin_dataset(d) else {
+            continue;
+        };
+        if let (Some(of), Some(at)) = (top_of(origin), top_of(&d.name)) {
+            if at != of {
+                before[of].insert(at);
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut done = vec![false; tops.len()];
+    while out.len() < tops.len() {
+        let next = (0..tops.len()).find(|&i| !done[i] && before[i].iter().all(|&j| done[j]));
+        let Some(i) = next else {
+            let left: Vec<&str> = (0..tops.len())
+                .filter(|&i| !done[i])
+                .map(|i| tops[i])
+                .collect();
+            return Err(format!(
+                "datasets to destroy whose clones depend on each other: {}",
+                left.join(", ")
+            ));
+        };
+        done[i] = true;
+        out.push(tops[i].to_string());
+    }
+    Ok(out)
 }
 
 /// The renames that bring each member back to its name at *t*:
@@ -266,21 +410,28 @@ pub fn rename_plan(
 
 /// What the properties step does to one member: `(sets, inherits)`.
 /// The manifest's local properties (`want`) that the clone does not
-/// hold locally with that value are set; the local ones it lacks are
-/// inherited, but those of [`NOT_INHERITED`] are set to `none`.
-/// [`CANMOUNT`] is the mount step's, on either side.
+/// hold locally with that value (`have`, its bytes) are set; the local
+/// ones it lacks are inherited, but those of [`NOT_INHERITED`] are set
+/// to `none`. [`CANMOUNT`] is the mount step's, on either side, and the
+/// [`COUNTERS`] are left alone. The agent's own `skyzfs:assist`, which
+/// the manifest never carries, is inherited away on the restored pool:
+/// it is the publish state of the original pool, not of this one.
 pub fn property_plan(
     want: &BTreeMap<String, String>,
-    have: &BTreeMap<String, String>,
+    have: &BTreeMap<String, Vec<u8>>,
 ) -> (Vec<(String, String)>, Vec<String>) {
     let mut sets: Vec<(String, String)> = want
         .iter()
-        .filter(|(k, v)| k.as_str() != CANMOUNT && have.get(*k) != Some(v))
+        .filter(|(k, v)| {
+            k.as_str() != CANMOUNT
+                && !COUNTERS.contains(&k.as_str())
+                && have.get(*k).map(Vec::as_slice) != Some(v.as_bytes())
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut inherits = Vec::new();
     for k in have.keys() {
-        if k == CANMOUNT || want.contains_key(k) {
+        if k == CANMOUNT || COUNTERS.contains(&k.as_str()) || want.contains_key(k) {
             continue;
         }
         if NOT_INHERITED.contains(&k.as_str()) {

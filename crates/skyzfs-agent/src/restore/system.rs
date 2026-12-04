@@ -52,13 +52,17 @@
 //!
 //! # Local properties
 //!
-//! `zfs get -H -p -s local -o property,value all DS`, one property a
-//! line. A value with a newline makes a line with no tab, which fails
-//! the read ([`local_lines`]); a value with a newline and a tab after it
-//! is read as two properties. The manifest's values hold no NUL and are
-//! text ([`super::plan::text_locals`]); a pool's own values after *t*
-//! are what this reads, and a value so made is not one ZFS gives a
-//! native property.
+//! Read as the publisher reads them ([`crate::zfs::cli`], "The
+//! manifest's read"; review of #230, D4), since a value may hold a
+//! newline and a tab: `zfs get -H -p -s local -o name,property all DS`
+//! lists the pairs (names hold neither), `zfs get -H -p -s local -o
+//! name,property,value all DS` reads the values, taken only where its
+//! lines name exactly those pairs in their order, and otherwise each
+//! value is read alone, `zfs get -H -p -o value PROPERTY DS`, which
+//! prints it and one newline. A value that still cannot be read fails
+//! the read. So a value with a newline is read whole, and a forged line
+//! sets nothing ([`local_values`]).
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -68,11 +72,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::plan::Snap;
+use super::plan::{Dataset, Snap};
 use super::run::{Areas, Clone, Error, Ops, Resolved};
 use crate::host::{Host, Node, Output};
 use crate::manifest::Manifest;
-use crate::zfs::cli::holds_batches;
+use crate::zfs::cli::{holds_batches, match_values, parse_pairs, VALUE_MOST};
 
 /// The size of one of the pool's four label areas.
 pub const LABEL: u64 = 256 << 10;
@@ -211,6 +215,16 @@ impl<H: Host> System<H> {
         let limit = self.limits.read;
         self.must(program, args, limit)
     }
+
+    /// `program args`, which must end 0: its standard output's bytes.
+    fn read_bytes(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>, Error> {
+        let limit = self.limits.read;
+        let out = self.run(program, args, limit)?;
+        if out.code != Some(0) {
+            return Err(Error::Failed(said(program, args, &out)));
+        }
+        Ok(out.stdout)
+    }
 }
 
 /// A failed command's words: the command, its status and the end of
@@ -233,16 +247,37 @@ fn said(program: &str, args: &[&str], out: &Output) -> String {
     format!("{program} {}: {status}: {tail}", args.join(" "))
 }
 
-/// The group named on `skyzfsd clone`'s line (`..., the pool's
-/// transaction group G[...]`).
-pub fn clone_line(line: &str) -> Result<u64, String> {
+/// The group named on `skyzfsd clone`'s line (`cloned ...: ..., the
+/// pool's transaction group G[...]`). Only the one line that starts
+/// `cloned ` is read, and the phrase must be on it once: a `--dir` path
+/// that holds the phrase is refused, not read first (review of #230,
+/// N1).
+pub fn clone_line(out: &str) -> Result<u64, String> {
     let at = "the pool's transaction group ";
-    let Some(i) = line.find(at) else {
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("cloned ")).collect();
+    let [line] = lines[..] else {
         return Err(format!(
-            "skyzfsd clone's line names no transaction group (a skyzfsd older than this \
-             agent?): {}",
-            line.trim()
+            "skyzfsd clone printed {} lines that start `cloned `, not one: {}",
+            lines.len(),
+            out.trim()
         ));
+    };
+    let found: Vec<usize> = line.match_indices(at).map(|(i, _)| i).collect();
+    let i = match found[..] {
+        [i] => i,
+        [] => {
+            return Err(format!(
+                "skyzfsd clone's line names no transaction group (a skyzfsd older than this \
+                 agent?): {}",
+                line.trim()
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "skyzfsd clone's line names a transaction group more than once: {}",
+                line.trim()
+            ))
+        }
     };
     // The group runs to a comma, a space or the end of the line, and is
     // decimal digits only: `812x` or `+812` is not read as 812.
@@ -365,18 +400,70 @@ pub fn hold_lines(out: &str, asked: &BTreeSet<&str>) -> Result<Vec<(String, Stri
     Ok(holds)
 }
 
-/// `zfs get -H -p -s local -o property,value all DS`'s lines.
-pub fn local_lines(out: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut local = BTreeMap::new();
-    for line in out.lines() {
-        let Some((k, v)) = line.split_once('\t') else {
-            return Err(format!(
-                "zfs get gave a line that is not a property: {line:?} (a value with a newline)"
-            ));
-        };
-        local.insert(k.to_string(), v.to_string());
+/// A dataset's local values from the two reads of [the module
+/// docs](self) ("Local properties"): `pairs`, the output of `-o
+/// name,property`, and `values`, that of `-o name,property,value`.
+/// `Ok(Err(properties))` where the values cannot be trusted and each of
+/// those properties must be read alone; an error where the pairs are
+/// not those of `dataset`.
+#[allow(clippy::type_complexity)]
+pub fn local_values(
+    dataset: &str,
+    pairs: &[u8],
+    values: &[u8],
+) -> Result<Result<BTreeMap<String, Vec<u8>>, Vec<String>>, String> {
+    let pairs = parse_pairs(pairs)?;
+    if let Some((name, _)) = pairs.iter().find(|(name, _)| name != dataset) {
+        return Err(format!("zfs get of {dataset} listed a property of {name}"));
     }
-    Ok(local)
+    let (mut read, again) = match_values(&pairs, values);
+    if !again.is_empty() {
+        return Ok(Err(pairs.into_iter().map(|(_, p)| p).collect()));
+    }
+    Ok(Ok(pairs
+        .into_iter()
+        .filter_map(|pair| {
+            let value = read.remove(&pair)?;
+            Some((pair.1, value))
+        })
+        .collect()))
+}
+
+/// `zfs get -H -p -o value PROPERTY DS`'s output: the value and one
+/// newline, exactly, and no longer than a value can be.
+pub fn one_value(out: &[u8]) -> Option<Vec<u8>> {
+    match out.strip_suffix(b"\n") {
+        Some(value) if value.len() <= VALUE_MOST => Some(value.to_vec()),
+        _ => None,
+    }
+}
+
+/// `zfs list -H -p -t filesystem,volume -o name,guid,origin`'s lines.
+pub fn dataset_lines(out: &str) -> Result<Vec<Dataset>, String> {
+    out.lines()
+        .map(|line| match line.split('\t').collect::<Vec<_>>()[..] {
+            [name, guid, origin] if !name.is_empty() => Ok(Dataset {
+                name: name.to_string(),
+                guid: decimal(guid).ok_or_else(|| format!("a GUID: {line:?}"))?,
+                origin: match origin {
+                    "-" => None,
+                    o if o.contains('@') => Some(o.to_string()),
+                    _ => return Err(format!("an origin: {line:?}")),
+                },
+            }),
+            _ => Err(format!(
+                "zfs list gave a line that is not a dataset: {line:?}"
+            )),
+        })
+        .collect()
+}
+
+/// Decimal digits only, as a `u64`.
+fn decimal(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// `zfs list -H -p -t snapshot -o name,guid,createtxg`'s lines.
@@ -488,11 +575,12 @@ impl<H: Host> Ops for System<H> {
             &run_dir,
         ];
         let out = self.run(&s.skyzfsd, &args, self.limits.clone)?;
-        match out.code {
-            Some(0) => {}
-            // skyzfsd's refusals (status 1) say what to do.
-            Some(1) => return Err(Error::Refused(said(&s.skyzfsd, &args[..2], &out))),
-            _ => return Err(Error::Failed(said(&s.skyzfsd, &args[..2], &out))),
+        // skyzfsd's 1 is any error not named by another status, an
+        // object storage or I/O error as well as a refusal: it is not
+        // read as a refusal of the restore's premises (review of #230,
+        // D8). Its words go with the failure.
+        if out.code != Some(0) {
+            return Err(Error::Failed(said(&s.skyzfsd, &args[..2], &out)));
         }
         let line = String::from_utf8_lossy(&out.stdout).into_owned();
         let group = clone_line(&line).map_err(Error::Failed)?;
@@ -728,21 +816,22 @@ impl<H: Host> Ops for System<H> {
         self.zfs(&["release", tag, snapshot]).map(drop)
     }
 
-    fn datasets(&mut self, pool: &str) -> Result<Vec<String>, Error> {
+    fn datasets(&mut self, pool: &str) -> Result<Vec<Dataset>, Error> {
         let out = self.read(
             "zfs",
             &[
                 "list",
                 "-H",
+                "-p",
                 "-o",
-                "name",
+                "name,guid,origin",
                 "-t",
                 "filesystem,volume",
                 "-r",
                 pool,
             ],
         )?;
-        Ok(out.lines().map(str::to_string).collect())
+        dataset_lines(&out).map_err(Error::Failed)
     }
 
     fn set(
@@ -773,22 +862,32 @@ impl<H: Host> Ops for System<H> {
         self.zfs(&["destroy", "-r", dataset]).map(drop)
     }
 
-    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, String>, Error> {
-        let out = self.read(
-            "zfs",
-            &[
-                "get",
-                "-H",
-                "-p",
-                "-s",
-                "local",
-                "-o",
-                "property,value",
-                "all",
-                dataset,
-            ],
-        )?;
-        local_lines(&out).map_err(Error::Failed)
+    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        let get = |columns| {
+            [
+                "get", "-H", "-p", "-s", "local", "-o", columns, "all", dataset,
+            ]
+        };
+        let pairs = self.read_bytes("zfs", &get("name,property"))?;
+        let values = self.read_bytes("zfs", &get("name,property,value"))?;
+        let one_by_one = match local_values(dataset, &pairs, &values).map_err(Error::Failed)? {
+            Ok(read) => return Ok(read),
+            Err(properties) => properties,
+        };
+        let mut read = BTreeMap::new();
+        for property in one_by_one {
+            let args = ["get", "-H", "-p", "-o", "value", property.as_str(), dataset];
+            let out = self.read_bytes("zfs", &args)?;
+            let value = one_value(&out).ok_or_else(|| {
+                Error::Failed(format!(
+                    "zfs {}: the value cannot be read ({} bytes)",
+                    args.join(" "),
+                    out.len()
+                ))
+            })?;
+            read.insert(property, value);
+        }
+        Ok(read)
     }
 
     fn rollback(&mut self, snapshot: &str) -> Result<(), Error> {
@@ -890,6 +989,10 @@ pub fn cleanup(work: &Path, pool: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
     #[test]
     fn the_clone_line_names_its_group() {
         let line = "cloned /w/vol: 1048576 bytes, volume aa, identity bb, in object storage \
@@ -900,11 +1003,20 @@ mod tests {
         assert_eq!(clone_line(&found), Ok(812));
         let old = "cloned /w/vol: ... a clone of the snapshot t of pg at commit 03\n";
         assert!(clone_line(old).unwrap_err().contains("older"));
-        assert!(clone_line("the pool's transaction group x").is_err());
+        let cloned =
+            |tail: &str| format!("cloned /w/vol: 1 bytes, the pool's transaction group {tail}\n");
+        assert!(clone_line(&cloned("x")).is_err());
         for bad in ["812x", "+812", "", "99999999999999999999"] {
-            let l = format!("the pool's transaction group {bad}\n");
-            assert!(clone_line(&l).is_err(), "{bad:?}");
+            assert!(clone_line(&cloned(bad)).is_err(), "{bad:?}");
         }
+        // Only the line that starts `cloned `, once, and the phrase on it
+        // once.
+        assert!(clone_line("the pool's transaction group 5\n").is_err());
+        assert_eq!(clone_line(&format!("a warning\n{line}")), Ok(812));
+        assert!(clone_line(&format!("{line}{line}")).is_err());
+        let dir = line.replace("/w/vol", "/w/the pool's transaction group 5");
+        let e = clone_line(&dir).expect_err("twice");
+        assert!(e.contains("more than once"), "{e}");
         let best = line.replace(
             "812\n",
             "812, with no manifest: best effort, and no restore can be made from it\n",
@@ -977,10 +1089,65 @@ mod tests {
 
     #[test]
     fn local_properties_and_snapshots_read_or_fail() {
-        let l = local_lines("mountpoint\t/srv/a\nuser:x\ta b\n").expect("read");
-        assert_eq!(l["mountpoint"], "/srv/a");
-        assert_eq!(l["user:x"], "a b");
-        assert!(local_lines("user:x\tone\ntwo\n").is_err());
+        let pairs = b"p/a\tmountpoint\np/a\tuser:x\n";
+        let l = local_values(
+            "p/a",
+            pairs,
+            b"p/a\tmountpoint\t/srv/a\np/a\tuser:x\ta\tb\n",
+        )
+        .expect("read")
+        .expect("trusted");
+        assert_eq!(l["mountpoint"], b"/srv/a");
+        assert_eq!(l["user:x"], b"a\tb");
+        // A value with a newline: its line ends early, and the rest
+        // reads as a line of its own. Nothing of that read is taken; each
+        // property is read again alone (review of #230, D4).
+        let again = local_values(
+            "p/a",
+            pairs,
+            b"p/a\tmountpoint\t/srv/a\np/a\tuser:x\tone\ntwo\n",
+        )
+        .expect("read");
+        assert_eq!(again, Err(s(&["mountpoint", "user:x"])));
+        // A value that forges a line of a property not local is caught
+        // by the pairs: compression is not one the first read listed.
+        let again = local_values(
+            "p/a",
+            b"p/a\tuser:x\n",
+            b"p/a\tuser:x\ta\np/a\tcompression\tlz4\n",
+        )
+        .expect("read");
+        assert_eq!(again, Err(s(&["user:x"])));
+        // The pairs: of the dataset asked, a property once each.
+        assert!(local_values("p/a", b"p/b\tuser:x\n", b"").is_err());
+        assert!(local_values("p/a", b"p/a\tuser:x\np/a\tuser:x\n", b"").is_err());
+        assert!(local_values("p/a", b"p/a\n", b"").is_err());
+        assert_eq!(local_values("p/a", b"", b""), Ok(Ok(BTreeMap::new())));
+        // A value read alone is its whole output but the last newline.
+        assert_eq!(one_value(b"one\ntwo\n"), Some(b"one\ntwo".to_vec()));
+        assert_eq!(one_value(b"\n"), Some(vec![]));
+        assert_eq!(one_value(b"cut"), None);
+        assert_eq!(one_value(&[b'x'; VALUE_MOST + 2][..]), None);
+        let d = dataset_lines("p\t17\t-\np/c\t18\tp/a@s\n").expect("read");
+        assert_eq!(
+            d,
+            [
+                Dataset {
+                    name: "p".into(),
+                    guid: 17,
+                    origin: None
+                },
+                Dataset {
+                    name: "p/c".into(),
+                    guid: 18,
+                    origin: Some("p/a@s".into())
+                }
+            ]
+        );
+        assert!(dataset_lines("p\t17\n").is_err());
+        assert!(dataset_lines("p\t+17\t-\n").is_err());
+        assert!(dataset_lines("p\t17\tp/a\n").is_err());
+        assert!(dataset_lines("\t17\t-\n").is_err());
         let s = snapshot_lines("p@t\t17\t40\np/a@t\t18\t40\n").expect("read");
         assert_eq!(s[1].name, "p/a@t");
         assert_eq!((s[1].guid, s[1].createtxg), (18, 40));
@@ -1009,6 +1176,84 @@ mod tests {
     /// destroys and the rollback are `-r` (the snapshots after *t* go).
     /// And a leaf of an imported pool is read by its device number, or
     /// is `None` where it cannot be.
+    fn quiet(host: crate::host::fake::Fake) -> System<crate::host::fake::Fake> {
+        let setup = Setup {
+            skyzfsd: "skyzfsd".into(),
+            launcher: "/l".into(),
+            tool: "/t".into(),
+            endpoint: "http://e".into(),
+            bucket: "b".into(),
+            source: "pg".into(),
+            clone: "c".into(),
+            run_dir: "/run/skyzfsd".into(),
+            work: PathBuf::from("/w"),
+        };
+        System::new(host, setup, Limits::default(), None, Box::new(|_| {}))
+    }
+
+    #[test]
+    fn a_datasets_local_values_are_read_in_two_passes_or_one_by_one() {
+        let pairs = "zfs get -H -p -s local -o name,property all new/a";
+        let values = "zfs get -H -p -s local -o name,property,value all new/a";
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(pairs, "new/a\tuser:x\nnew/a\tmountpoint\n");
+        host.ok(
+            values,
+            "new/a\tuser:x\tone\tx\nnew/a\tmountpoint\t/alt/srv\n",
+        );
+        let mut system = quiet(host);
+        let got = system.local("new/a").expect("read");
+        assert_eq!(got["user:x"], b"one\tx");
+        assert_eq!(got["mountpoint"], b"/alt/srv");
+        assert_eq!(system.host.words(), [pairs, values]);
+        // A value with a newline that forges a line: each read alone.
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(pairs, "new/a\tuser:x\nnew/a\tmountpoint\n");
+        host.ok(
+            values,
+            "new/a\tuser:x\tone\nnew/a\tcompression\tlz4\nnew/a\tmountpoint\t/alt/srv\n",
+        );
+        let one = "zfs get -H -p -o value user:x new/a";
+        let two = "zfs get -H -p -o value mountpoint new/a";
+        host.ok(one, "one\nnew/a\tcompression\tlz4\n");
+        host.ok(two, "/alt/srv\n");
+        let mut system = quiet(host);
+        let got = system.local("new/a").expect("read");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got["user:x"], b"one\nnew/a\tcompression\tlz4");
+        assert_eq!(system.host.words(), [pairs, values, one, two]);
+        // A read alone that is cut fails the read.
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(pairs, "new/a\tuser:x\n");
+        host.ok(values, "new/a\tuser:x\tone\ntwo\n");
+        host.ok(one, "one");
+        assert!(quiet(host).local("new/a").is_err());
+        // The datasets, with their GUIDs and origins.
+        let mut host = crate::host::fake::Fake::default();
+        let list = "zfs list -H -p -o name,guid,origin -t filesystem,volume -r new";
+        host.ok(list, "new\t5\t-\nnew/c\t6\tnew/a@s\n");
+        let mut system = quiet(host);
+        let got = system.datasets("new").expect("read");
+        assert_eq!(got[1].origin.as_deref(), Some("new/a@s"));
+        assert_eq!(system.host.words(), [list]);
+    }
+
+    #[test]
+    fn a_clone_that_ends_with_any_status_but_0_fails_the_restore() {
+        let clone = "skyzfsd clone --dir /w/vol --endpoint http://e --bucket b --volume c \
+                     --from pg --snapshot t --manifest-out /w/manifest --run-dir /run/skyzfsd";
+        for code in [1, 3, 9] {
+            let mut host = crate::host::fake::Fake::default();
+            host.fails(clone, code, "skyzfsd: the object store: connection reset");
+            let e = quiet(host).resolve("t").expect_err("ended");
+            assert!(
+                matches!(&e, Error::Failed(w) if w.contains(&format!("status {code}"))
+                    && w.contains("connection reset")),
+                "{code}: {e:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_commands_on_the_machine_are_those_the_restore_names() {
         let work = PathBuf::from("/w");

@@ -5,12 +5,14 @@
 //! should be mounted; `zfs set canmount=off` unmounts; `zfs set
 //! canmount=on` mounts nothing; `zfs rename -u` and an import with `-N`
 //! mount nothing; a held snapshot cannot be destroyed, by `destroy -r`
-//! or by `rollback -r`.
+//! or by `rollback -r`, and neither can a snapshot with a clone outside
+//! what `destroy -r` takes; `zfs get -s local` reads a mount point with
+//! the altroot before it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::plan::Snap;
+use super::plan::{Dataset, Snap};
 use super::run::{Clone, Error, Ops, Resolved};
 use crate::manifest::Kind;
 
@@ -18,6 +20,10 @@ use crate::manifest::Kind;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ds {
     pub kind: Kind,
+    /// Its GUID.
+    pub guid: u64,
+    /// The snapshot it is a clone of, where it is one.
+    pub origin: Option<String>,
     pub local: BTreeMap<String, String>,
     /// Its snapshots: name, GUID, createtxg.
     pub snaps: Vec<(String, u64, u64)>,
@@ -294,9 +300,17 @@ impl Ops for Fake {
         Ok(())
     }
 
-    fn datasets(&mut self, pool: &str) -> Result<Vec<String>, Error> {
+    fn datasets(&mut self, pool: &str) -> Result<Vec<Dataset>, Error> {
         self.call(&["datasets", pool])?;
-        Ok(self.ds.keys().cloned().collect())
+        Ok(self
+            .ds
+            .iter()
+            .map(|(n, d)| Dataset {
+                name: n.clone(),
+                guid: d.guid,
+                origin: d.origin.clone(),
+            })
+            .collect())
     }
 
     fn set(
@@ -384,15 +398,43 @@ impl Ops for Fake {
                 }
             }
         }
+        for (n, d) in &self.ds {
+            let of = d.origin.as_deref().and_then(|o| o.split_once('@'));
+            if let Some((ods, _)) = of {
+                if gone.iter().any(|g| g == ods) && !gone.contains(n) {
+                    return Err(Error::Failed(format!(
+                        "cannot destroy '{dataset}': filesystem has dependent clones ({n})"
+                    )));
+                }
+            }
+        }
         for n in gone {
             self.ds.remove(&n);
         }
         Ok(())
     }
 
-    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, String>, Error> {
+    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, Vec<u8>>, Error> {
         self.call(&["local", dataset])?;
-        Ok(self.get(dataset)?.local.clone())
+        let alt = self.altroot.display().to_string();
+        let alt = alt.trim_end_matches('/');
+        Ok(self
+            .get(dataset)?
+            .local
+            .iter()
+            .map(|(k, v)| {
+                let v = if k == "mountpoint" && v.starts_with('/') && !alt.is_empty() {
+                    if v == "/" {
+                        alt.to_string()
+                    } else {
+                        format!("{alt}{v}")
+                    }
+                } else {
+                    v.clone()
+                };
+                (k.clone(), v.into_bytes())
+            })
+            .collect())
     }
 
     fn rollback(&mut self, snapshot: &str) -> Result<(), Error> {

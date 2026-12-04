@@ -63,6 +63,8 @@ fn clone_areas() -> (u64, Areas, u64) {
 fn ds(kind: Kind, local: &[(&str, &str)], snaps: &[(&str, u64, u64)]) -> Ds {
     Ds {
         kind,
+        guid: 0,
+        origin: None,
         local: local
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -456,11 +458,77 @@ fn a_hold_of_another_tag_where_the_restore_destroys_refuses_it_before_any_change
         matches!(&e, Error::Refused(w) if w.contains("new/kid@x:keep")),
         "{e:?}"
     );
-    assert!(!steps(&f).contains(&"members".to_string()));
-    assert!(!f
-        .calls
-        .iter()
-        .any(|c| c.starts_with("set") || c.starts_with("rename")));
+    // Refused on what it reads alone, before the log is added (review
+    // of #230, D7): the pool is as it was imported.
+    assert_eq!(steps(&f), ["resolve", "clone", "rewrite", "import"]);
+    assert!(!f.calls.iter().any(|c| c.starts_with("add-log")
+        || c.starts_with("release")
+        || c.starts_with("set")
+        || c.starts_with("rename")
+        || c.starts_with("destroy")));
+}
+
+#[test]
+fn a_received_copy_of_a_member_refuses_the_restore_before_the_log_is_added() {
+    // A copy of tank/a@t received after t: two snapshots of its GUID,
+    // and no dataset of tank/a's GUID to tell them apart.
+    let mut f = case();
+    f.ds.insert(
+        "new/copy".into(),
+        ds(Kind::Filesystem, &[], &[("t", 2, 60)]),
+    );
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("tank/a on new/a@t new/copy@t")),
+        "{e:?}"
+    );
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("add-log")),
+        "{:?}",
+        f.calls
+    );
+    // With the datasets' GUIDs, the member's own is taken.
+    let mut f = case();
+    f.ds.insert(
+        "new/copy".into(),
+        ds(Kind::Filesystem, &[], &[("t", 2, 60)]),
+    );
+    for (name, d) in f.ds.iter_mut() {
+        d.guid = if name == "new/copy" { 77 } else { 1 };
+    }
+    if let Some(d) = f.ds.get_mut("new/a") {
+        d.guid = 1002;
+    }
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(
+        f.calls.contains(&"destroy new/copy".to_string()),
+        "{:?}",
+        f.calls
+    );
+}
+
+#[test]
+fn a_mount_point_read_under_the_altroot_is_not_set_again() {
+    // new/a's mount point is the one it had at t; zfs reads it under
+    // the altroot (review of #230, S3).
+    let mut f = case();
+    if let Some(d) = f.ds.get_mut("new/a") {
+        d.local.insert("mountpoint".into(), "/srv/a".into());
+    }
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(
+        !f.calls
+            .iter()
+            .any(|c| c.contains(" mountpoint ") && c.ends_with(" new/a")),
+        "{:?}",
+        f.calls
+    );
+    // One set after t is still inherited away.
+    assert!(
+        f.calls.contains(&"inherit mountpoint new/c".to_string()),
+        "{:?}",
+        f.calls
+    );
 }
 
 #[test]
@@ -513,4 +581,70 @@ fn a_browse_shows_each_members_snapshot_where_it_was_at_t_and_changes_nothing() 
     run::browse(&mut f, &o).expect("browsed");
     assert_eq!(f.ro_mounts[0].0, "new");
     assert!(f.ro_mounts.iter().all(|(s, _)| !s.contains('@')));
+}
+
+#[test]
+fn the_labels_are_read_at_the_group_of_the_clone_line() {
+    // The clone's label areas as at group 18, read at the case's group
+    // (4): every label was written after it, and the restore is refused
+    // before the tool. Read at any later group, they would be taken
+    // (review of #230, S2).
+    let (group, areas) = cuts_of("config")
+        .into_iter()
+        .find(|(g, _)| *g == 18)
+        .expect("the cut of group 18");
+    let mut f = case();
+    assert!(group > f.resolved.as_ref().map_or(0, |r| r.group));
+    if let Some(c) = f.clone.as_mut() {
+        c.areas = areas;
+    }
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("were all written after")),
+        "{e:?}"
+    );
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("tool")),
+        "{:?}",
+        f.calls
+    );
+    // And the refusal of a cut inside a reguid names the clone line's
+    // group.
+    let (group, areas) = cuts_of("config")
+        .into_iter()
+        .find(|(g, _)| *g == 20)
+        .expect("the cut of group 20");
+    let mut f = case();
+    if let (Some(r), Some(c)) = (f.resolved.as_mut(), f.clone.as_mut()) {
+        r.group = group;
+        c.areas = areas;
+    }
+    let e = run::browse(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("the cut (group 20)")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_member_that_is_a_clone_of_what_the_restore_destroys_is_refused_before_the_log() {
+    // tank/c is now a clone of a snapshot of new/made, which was made
+    // after t and which the restore destroys (review of #230, D6).
+    let mut f = case();
+    if let Some(d) = f.ds.get_mut("new/c") {
+        d.origin = Some("new/made@s".into());
+    }
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("new/c (a clone of new/made@s)")),
+        "{e:?}"
+    );
+    assert_eq!(steps(&f), ["resolve", "clone", "rewrite", "import"]);
+    assert!(!f.calls.iter().any(|c| c.starts_with("add-log")));
+    // A clone of a member's snapshot is no matter: both are kept.
+    let mut f = case();
+    if let Some(d) = f.ds.get_mut("new/c") {
+        d.origin = Some("new/a@t".into());
+    }
+    run::restore(&mut f, &options()).expect("restored");
 }
