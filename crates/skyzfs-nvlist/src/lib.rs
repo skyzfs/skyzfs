@@ -351,6 +351,15 @@ pub enum LabelError {
     /// The two pairs name another pool or another vdev: the field
     /// (`pool_guid`, `guid` or `top_guid`) that differs. Given at
     /// label 1.
+    ///
+    /// The cut falls inside a change of the pool's identity or shape:
+    /// `zpool reguid` (`pool_guid`), or `zpool attach` or `detach`
+    /// (`top_guid`, `guid`) wrote the new pair, and the cut came before
+    /// the old one was rewritten. As the lead ruled, such a cut is
+    /// refused, not read by its newer pair: a restore refuses it, says
+    /// this cause, and the user picks another snapshot. In the recorded
+    /// pools these are three cuts of `config` (groups 20, 25 and 35),
+    /// pinned by `every_recorded_cut_reads_its_labels`.
     OtherDevice(&'static str),
     /// Both pairs were written in a group after the cut's, which is
     /// given. Given at label 0.
