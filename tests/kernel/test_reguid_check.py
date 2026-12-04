@@ -156,6 +156,8 @@ class Facts:
                    + event(2, 'sysevent.fs.zfs.config_sync')
                    + event(3, 'sysevent.fs.zfs.pool_import', NEW_GUID)
                    + event(4, 'sysevent.fs.zfs.vdev_check', NEW_GUID))
+        for n in range(3):
+            self.write('events-%d.txt.rc' % n, '0\n')
         self.write('import.rc', '0\n')
         self.write('clone-guid.txt', '%d\n' % NEW_GUID)
         self.write('status-clone-import.txt', status_text('skzrgclone', aux=False))
@@ -620,6 +622,32 @@ class TestJudge(unittest.TestCase):
             f.write(event(3, 'resource.fs.zfs.statechange'))
         _, lines, code = self.f.judge()
         self.assertEqual((lines['orig_vdev_events_tool'][0], code), ('FAILED', 1))
+
+    def test_a_capture_that_failed_is_no_evidence(self):
+        self.f.write('events-1.txt', 'cannot open /dev/zfs\n')
+        self.f.write('events-1.txt.rc', '1\n')
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['orig_vdev_events_tool'][0], lines['orig_vdev_events_import'][0], code),
+                         ('ERROR', 'ERROR', 2))
+        self.assertIn('ended 1', lines['orig_vdev_events_tool'][1])
+
+    def test_a_capture_cut_or_without_status_or_header_is_no_evidence(self):
+        full = 'TIME CLASS\n' + 'x\n' * rc.EVENTS_BOUND
+        for rcode, text, said in (('141\n', None, 'ended 141'), (None, None, 'not captured'),
+                                  ('0\n', 'garbage\n', 'no header'), ('0\n', full, "the rig's bound")):
+            f = Facts()
+            try:
+                if text is not None:
+                    f.write('events-2.txt', text)
+                if rcode is None:
+                    f.remove('events-2.txt.rc')
+                else:
+                    f.write('events-2.txt.rc', rcode)
+                _, lines, code = f.judge()
+            finally:
+                f.close()
+            self.assertEqual((lines['orig_vdev_events_import'][0], code), ('ERROR', 2), said)
+            self.assertIn(said, lines['orig_vdev_events_import'][1])
 
     def test_an_event_in_the_import_window(self):
         with open(os.path.join(self.f.d, 'events-2.txt'), 'a') as f:

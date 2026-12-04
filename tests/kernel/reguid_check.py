@@ -362,6 +362,10 @@ def bios(path):
     return out
 
 
+# The lines reguid-rig.sh's zev keeps of `zpool events -v` at most.
+EVENTS_BOUND = 200000
+
+
 def events(text):
     """Records of `zpool events -v`: [{'class', 'eid', 'pool_guid',
     'pool'}]."""
@@ -757,11 +761,28 @@ class Judge:
                  (len(refused), len(ours), ' '.join(refused) or 'none') +
                  ('; never refused: ' + ' '.join(missing) if missing else ''))
 
+    def capture(self, fn):
+        """events-N.txt -> (text, None), or (None, why) where the capture
+        did not end 0, has no header or reached the rig's bound: a
+        capture that failed reads as no events, and is evidence of none
+        (Codex on #224, P2)."""
+        text = read(self.p(fn))
+        rc = read_int(self.p(fn + '.rc'))
+        if text is None or rc is None:
+            return None, '%s: not captured' % fn
+        if rc != 0:
+            return None, '%s: zpool events ended %d: %s' % (fn, rc, ' '.join(text.split())[:200])
+        lines = text.splitlines()
+        if not lines or not lines[0].startswith('TIME'):
+            return None, '%s: no header line: %s' % (fn, ' '.join(text.split())[:200])
+        if len(lines) >= EVENTS_BOUND:
+            return None, '%s: %d lines, the rig\'s bound: the capture is cut' % (fn, len(lines))
+        return text, None
+
     def events(self, key, before, after, pool_guid):
-        b = read(self.p(before))
-        a = read(self.p(after))
+        (b, why_b), (a, why_a) = self.capture(before), self.capture(after)
         if b is None or a is None:
-            self.add(key, 'ERROR', 'no events read')
+            self.add(key, 'ERROR', '; '.join(w for w in (why_b, why_a) if w))
             return
         new = new_vdev_events(b, a, pool_guid)
         self.pin(key, not new, ' '.join(e['class'] for e in new[:5]) or 'none')

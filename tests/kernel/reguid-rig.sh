@@ -94,7 +94,12 @@ majmin() {
 }
 
 zev() {   # zpool events -v, bounded (a pool in trouble posts without end)
-    lim 60 sh -c 'zpool events -v | head -n 200000' > "$1" 2>&1 || true
+    # Its status beside it, zpool's own under pipefail: a capture that
+    # failed or was cut is not evidence of no events (Codex on #224, P2).
+    # The bound is reguid_check.py's EVENTS_BOUND.
+    local rc=0
+    lim 60 bash -c 'set -o pipefail; zpool events -v | head -n 200000' > "$1" 2>&1 || rc=$?
+    echo "$rc" > "$1.rc"
 }
 
 snap() {  # N: the log's writes over 3 s, the writer's count, events
