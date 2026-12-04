@@ -824,24 +824,15 @@ fn the_import_configuration_refuses_what_it_cannot_say() {
     // A tree that is not the label's own leaf.
     let mut moved = config.clone();
     moved.vdev_tree.set("guid", Value::U64(config.guid + 1));
-    assert_eq!(
-        import_config(&moved, "/dev/clone"),
-        Err(ConfigError::Tree)
-    );
+    assert_eq!(import_config(&moved, "/dev/clone"), Err(ConfigError::Tree));
     // The label of a device inside a top-level vdev (its guid not the
     // top's): not the clone's leaf.
     let mut inside = config.clone();
     inside.top_guid = config.guid + 1;
-    assert_eq!(
-        import_config(&inside, "/dev/clone"),
-        Err(ConfigError::Tree)
-    );
+    assert_eq!(import_config(&inside, "/dev/clone"), Err(ConfigError::Tree));
     let mut far = config.clone();
     far.vdev_tree.set("id", Value::U64(2));
-    assert_eq!(
-        import_config(&far, "/dev/clone"),
-        Err(ConfigError::Tree)
-    );
+    assert_eq!(import_config(&far, "/dev/clone"), Err(ConfigError::Tree));
     let mut many = config.clone();
     many.vdev_children = MAX_CHILDREN + 1;
     assert_eq!(
