@@ -1,6 +1,15 @@
-## Review of #221 (M3.2f) at 356ffda
+## Review of #221 (M3.2f) at 6c6a297
 
-**Verdict: one finding blocks the merge, F1.** One refusal that what the directory holds decides still comes after `place`: the file `remote` naming another place. That goes against the lead's ruling that this package carries, and the fix is a few lines in `look_here`. F2 is my answer to the question the description puts to the lead. It needs the lead's decision but does not block. F3 to F5 are low and do not block. CI: CI_LINE
+This review covers 356ffda and the commit on top of it, 6c6a297. That commit changes only help text, doc comments and one refusal's wording (checked below).
+
+**Verdict: one finding blocks the merge, F1.** The file `remote`, which the directory holds, can decide a refusal, and that refusal still comes after `place`. That goes against the lead's ruling that this package carries. The fix is a few lines in `look_here`. The other reviewer's inline finding on `commands.rs:638` ([r4795626960](https://github.com/skyzfs/skyzfs/pull/221#discussion_r4795626960)) is the same defect, found on its own.
+
+The rest do not block:
+- F2 shows that the premise of the lead's ruling on `same_as_placed` does not hold in two cases. The lead may want to look at it again.
+- F3, F4 and F5 are low.
+- F6, the shared staging file, is also flagged P1 by the other reviewer. I rate it low, because the read-back after the volume catches it. The lead decides whether it holds the merge.
+
+CI: not complete at 6c6a297 as of 05:31 UTC. No job has failed so far. Most rigs are still queued or running, so this cannot merge until CI is green on the head.
 
 Everything else this package was asked to do holds:
 - N8: no record is put over another.
@@ -8,17 +17,29 @@ Everything else this package was asked to do holds:
 - S14, S15 and S16.
 - #217's S-1, S-2 and N-1.
 
-Earlier behaviour is intact: the eleven-line record and the eight `--kill-at` steps are as before, and the cache rig's clone courses pass on this head on both images (below). Each plant in the description's table fails the tests it names. Three plants of mine survive: M6, M14 and M19 (table below).
+Earlier behaviour is intact:
+- the eleven-line record and the eight `--kill-at` steps are as before;
+- the cache rig's clone courses pass on both images.
+
+Each plant in the description's table fails the tests it names. Three plants of mine survive: M6, M14 and M19 (table below).
+
+### 6c6a297
+
+`git diff 356ffda 6c6a297` touches two files:
+- `cli.rs`: the help for `clone`.
+- `commands.rs`: the module doc, the doc of `same_as_placed`, and the end of the race refusal, which now ends "…(the clone's delete, M3.7, is to), and this clone into another directory takes both".
+
+No code path changes. No test and no rig pins the old wording: I searched `commands/tests.rs`, `cli.rs`, `tests/kernel/` and `tests/lib/` for it. The re-run gates are below. Probes A to D were re-run at 6c6a297, and their output is quoted from that run.
 
 ### Defects
 
 **F1 (blocks; low severity; sure, probes C and F). The look does not read `remote`, so a refusal the directory decides comes after the pin and the clone.**
 
-Code: `bins/skyzfsd/src/commands.rs:630-643`, `:792-813` and `:1129-1153`.
+Code: `bins/skyzfsd/src/commands.rs:637-650`, `:806-827` and `:1144-1168`.
 
 A finished clone's directory holds three things: its record, its volume, and `remote`, which names the place it was cloned from. The run goes like this:
-- `look_here` (`:998`) returns `Looked::Volume` without reading `remote`.
-- `place` runs (`:631`).
+- `look_here` (`:1013`) returns `Looked::Volume` without reading `remote`.
+- `place` runs (`:638`).
 - `remote` is compared only in `finish_found`. That comes after `same_as_placed`, and after `--manifest-out` is written.
 
 I ran scratch tests in the commands' test module (not pushed). There are two outcomes:
@@ -31,71 +52,84 @@ I ran scratch tests in the commands' test module (not pushed). There are two out
   - This leaves a clone and a pin in the other bucket, and no command of this version removes them.
 - **Probe C: asked with a place that finds a clone matching the record**, for example the same storage under another endpoint name.
   - `place` is asked, and `--manifest-out` is written.
-  - Then it refuses with "DIR holds this clone's volume, but its place in object storage (DIR/remote) names …, not …. Nothing was done", plus the kept sentence (F3).
+  - Then it refuses with:
+    > DIR holds this clone's volume, but its place in object storage (DIR/remote) names volume pg-clone (…) in bucket volumes at …, not volume pg-clone (…) in bucket other-bucket at …. Nothing was done. The clone … is in object storage, and the same command takes it again
 
-The directory holds `remote`, so under the ruling this refusal belongs before `place`. The code and the description both say it already is:
-- The doc of `clone_with_blocks` (`:597-600`): "Everything decided from what the directory holds … is decided before `place`".
-- The module doc (`:55-58` and `:88-92`): "Of the refusals that what the directory holds decides, only another clone's record put there after the look (a race) comes so late".
-- The description lists two kinds of refusal after `place`. This is a third.
+The directory holds `remote`, so under the ruling this refusal belongs before `place`. Since 6c6a297, three texts state that only two refusals come after `place`, and this is a third:
+- the help (`cli.rs:290-298`): "…or anything else is refused before T is pinned. Two refusals come later…";
+- the module doc (`commands.rs:88-99`);
+- the doc of `clone_with_blocks` (`:603-606`): "Everything decided from what the directory holds … is decided before `place`".
 
 `a_finished_clone_run_again_is_done_and_another_place_is_refused` (`commands/tests.rs:1904`) gives it a `place` that finds, so it cannot see the order.
 
 Fix:
-- In `look_here`'s `Volume` arm, read `remote`. Refuse when it names a place other than the one asked, or cannot be read, before anything is placed.
-- `finish_found` can keep its check, for a `remote` written in the meantime.
+- In `look_here`'s `Volume` arm, read `remote`. Refuse when it names a place other than the one asked, before anything is placed.
+- A missing `remote` stays the step a cut-off run left.
+- `finish_found` keeps its check, for a `remote` written in the meantime.
 - Add a test with `not_placed`, as the other look refusals have.
 
-**F2 (does not block; low; sure of the mechanism, probe B; the lead decides). My answer to the question for the lead: the second kind of refusal after `place` is acceptable only where `place` finds the clone, and the record does not ensure that.**
+**F2 (does not block; low; sure of the mechanism, probes B and F; for the lead). The lead's ruling on `same_as_placed` rests on a premise that fails when the place asked is not the record's.**
 
-Code: `commands.rs:764-790` and `:844-847`, and `place` in `bins/skyzfsd/src/clone.rs`.
+Code: `commands.rs:770-804` and `:858-861`, and `place` in `bins/skyzfsd/src/clone.rs`.
 
-The description says "Such a record exists only because the command that wrote it had already placed this clone, so `place` finds it". That holds only when two things are true:
-- the command is asked for the record's endpoint and bucket;
+6c6a297 writes the ruling into three places:
+- the help: "the run that wrote that record placed the pin and NAME, and this run adds neither";
+- the module doc: "a late conflict that adds no pin and no clone … `place` finds them";
+- the doc of `same_as_placed`.
+
+That premise holds only when two things are true:
+- the command is asked for the endpoint and bucket of the run that wrote the record;
 - the clone is still there.
 
-The record names neither the endpoint nor the bucket, and `remote` is written last. So a directory whose command was cut off between its record and `remote` cannot tell.
+The record names neither the endpoint nor the bucket, and `remote` is written last. So a directory whose command was cut off between its record and `remote` cannot tell, and neither can a finished one, until F1 is fixed.
 
 Probe B:
 - Setup: this clone's record, cut off at `Step::Record`, and a `place` that makes a new clone. In real use that is another bucket holding the source, or the clone removed by hand.
 - `place` is asked once and makes the clone.
 - `same_as_placed` refuses: the record has first commit 0909…, object storage 0808….
 - The same command again is refused the same way. `place` now finds the clone it made, which is still not the record's.
-- So the run leaves a clone and a pin, and its kept sentence is wrong (F3).
+- So the run adds a pin and a clone, which the texts say it does not.
 
-My view on the two cases:
-- **`place` found an existing clone.** A refusal on what only object storage knows falls under "a conflict found late". This run added nothing.
-- **`place` made one.** It does not fall under that ruling. It can be avoided without splitting `place` into a read and a pin:
-  - Where the look found this clone's record (`Looked::Record` or `Looked::Volume`), `place` may only find.
-  - If no head is under the name, refuse before `vacant` and the pin, with something like "DIR holds a record of the clone N, which object storage at E in B does not hold".
-  - This never refuses a legitimate re-run, because the record is written only after `Step::Head`.
-  - With it, every refusal after `place` except the race adds nothing to object storage.
-  - Writing the endpoint and bucket into the record would also work, but it changes the record's format.
+The texts can be made true without splitting `place` into a read and a pin:
+- Where the look found this clone's record (`Looked::Record` or `Looked::Volume`), `place` may only find.
+- If no head is under the name, refuse before `vacant` and the pin, with something like "DIR holds a record of the clone N, which object storage at E in B does not hold".
+- This never refuses a legitimate re-run, because the record is written only after `Step::Head`.
 
-**F3 (does not block; low; sure, probes B, C and F). "The same command takes it again" is false on refusals that what DIR holds decides.**
+The alternative is to correct the texts and accept the orphan. Either way it is the lead's call, and I do not hold the merge on it.
 
-Code: `commands.rs:623-624` and `with_kept` at `:944`.
+**F3 (does not block; low; sure, probes A, B, C and F at 6c6a297). "The same command takes it again" is still added where the same command is refused again.**
 
-The sentence is added to every refusal after `place`. It is true after a failure to write (the manifest, the volume, `remote`), because the same command then finishes. It is false in three cases, where the same command into DIR is refused again:
-- `same_as_placed`'s refusal is repeated the same way (probes B and F).
-- `finish_found`'s refusal of another place is repeated (probe C).
-- After the race with another clone, the look refuses.
+Code: `commands.rs:629-631` and `with_kept` at `:959`.
 
-Each of these says "Clone into another directory" (the place refusal in probe C says only "Nothing was done"). A clone of the same name into another directory does take the clone, so the sentence should say that. For example: "…is in object storage, and a clone of it into another directory takes it". F1's fix removes one of the three cases.
+6c6a297 says, in the help and at the end of the race refusal, that the clone into another directory takes the pin and the clone. But `with_kept` still adds "…and the same command takes it again" to every refusal after `place`.
 
-**F4 (does not block; low; sure, probe A). The race refusal's advice is wrong when the other command is this same one.**
+The race refusal now says both. Probe A at 6c6a297:
+> …no command of this version removes either (the clone's delete, M3.7, is to), and this clone into another directory takes both. The clone volume pg-clone (…) … is in object storage, and the same command takes it again
 
-Code: `commands.rs:856-868`.
+The same command into DIR is refused again in three cases:
+- after `same_as_placed` (probes B and F);
+- after the other-place refusal (probe C);
+- after a race with another clone, where the look refuses.
 
-Two runs of the same command at once both look before either record lands, and the second to put its record is refused with: "another clone's record is now in DIR … another clone is being made into DIR at the same time. Clone into another directory".
+The kept sentence is true only after a failure to write (the manifest, the volume, `remote`). Fix: let those refusals pass their own kept sentence, "…is in object storage, and the same clone into another directory takes it", and keep the present one for failures to write.
 
-But the record is this clone's own: the same name, source and snapshot, and the same first commit, since only one clone is made under the name.
+**F4 (does not block; low; sure, probe A at 6c6a297). The race refusal's advice is wrong when the other command is this same one.**
 
-Probe A: the same command run again into DIR ends Done, with "its volume on this node found as the same command left it". Following the advice instead makes a second volume of the same clone on this node.
+Code: `commands.rs:870-883`.
+
+Two runs of the same command at once both look before either record lands. The second to put its record is told:
+> another clone's record is now in DIR … another clone is being made into DIR at the same time. Clone into another directory. … this clone into another directory takes both
+
+But the record is this clone's own: the same name, source and snapshot, and the first commit of the one clone under the name.
+
+The same command run again into DIR ends Done, with "(found as a clone left it) … its volume on this node found as the same command left it". Following the advice instead makes a second volume of the same clone on this node.
 
 Fix:
 - On `AlreadyExists`, read the record.
-- Where it is this clone's, say that the same command is running into DIR, and that running it again once that run ends takes the clone.
+- Where it is this clone's (`same_clone`), say that the same command is running into DIR, and that running it again once that run ends takes the clone.
 - Keep the present text for another clone's record.
+
+The comment above the refusal (`:871-874`, "The one refusal past the clone in object storage that what the directory holds decides") is stale since the ruling allows two.
 
 **F5 (does not block; low; sure by Rust's rules, not compiled). `clone/record.rs` uses `rustix` with no `cfg`.**
 
@@ -109,39 +143,43 @@ At the base, every product use of `rustix` is in a module gated on Linux: `serve
 
 Fix: gate `rename_noreplace` and `refuses_the_flag` on Linux, and use the `link(2)` path elsewhere. A hard link refuses an existing name on any POSIX system.
 
-### A known residue (not made by this PR)
+**F6 (does not block in my view; low; sure, probe E). Two writers share the staging file `clone.new`.**
 
-Two writers of `clone.new` at once happens when two clones into one DIR are both past the look. I checked it with a scratch test, probe E:
-- One write's rename puts the other's bytes at `clone` and returns `Ok`.
-- The other's rename then fails with `NotFound`, and is reported as a write failure.
+Code: `clone/record.rs:279-295`. The other reviewer's [r4795626671](https://github.com/skyzfs/skyzfs/pull/221#discussion_r4795626671) rates this P1.
 
-The read-back after the volume catches it (`commands.rs:888-910`) and says so, which leaves a volume that its record does not name.
+When two clones into one DIR are both past the look:
+- Each opens `clone.new` with truncation.
+- In probe E, one write's rename put the other's bytes at `clone` and returned `Ok`.
+- The other's rename then failed with `NotFound`, and is reported as "what the clone is made from could not be written … (No such file or directory)".
 
-Two ways to close it (optional):
-- A name per run, such as `clone.new.<local id>`, which the look accepts beside the record.
+The first then makes its volume and is refused by the read-back (`commands.rs:903-925`). DIR is left holding the other clone's record and a volume that record does not name. Both clones stay in object storage. Nothing is served or lost, but the directory then needs clearing by hand, and the read-back's text ("it was written over after this clone wrote it") is not what happened.
+
+`a_second_clone_into_the_directory_keeps_its_record` runs the two writes one after the other, so it cannot see this.
+
+Either fix would close it, and would also let the cleanup on `AlreadyExists` be unconditional (M6):
+- A staging name of the writer's own, created exclusively, such as `clone.new.<local id>`. The look then accepts that pattern beside the record, and the next run removes leftovers.
 - `O_TMPFILE` with `linkat`.
 
-Either one would also let the cleanup on `AlreadyExists` be unconditional (M6).
+I would not hold the merge on it alone. It needs two different clones into one directory at the same moment, and it is caught before anything is served. If F1 is fixed in this PR, this is cheap to take with it.
 
 ### Suggestions (none blocks)
 
-1. **A missing parent (probe D).** `clone` into `missing/volume` is refused before `place`, which is right. But it says "is on a file system whose block size could not be read (No such file or directory)…", where the base said "its parent directory does not exist". `block_size_here` (`:927-940`) could say the latter when the parent is not there.
+1. **A missing parent (probe D).** `clone` into `missing/volume` is refused before `place`, which is right. But it says "is on a file system whose block size could not be read (No such file or directory)…", where the base said "its parent directory does not exist". `block_size_here` (`:942-955`) could say the latter when the parent is not there.
 2. **Two plants survive that tests could catch.**
    - M14 (no write-unit check where the look found a record): a case in `a_write_unit_refusal_leaves_no_record` with a record cut off at `Step::Record` would catch it.
    - M6 (`clone.new` removed on `AlreadyExists` whatever it holds): a `write_with` test whose `noreplace` writes other bytes into `from` and returns `EEXIST` would catch it.
-3. **`same_as_placed`'s message** (`:771-789`) names the commit, the first commit and the manifest's length, but not its hash. A mismatch in the hash alone prints two identical triples.
+3. **`same_as_placed`'s message** (`:785-803`) names the commit, the first commit and the manifest's length, but not its hash. A mismatch in the hash alone prints two identical triples.
 4. **The fallback's two steps.**
    - When `hard_link` succeeds and the following `remove_file` fails, the error is reported as "could not be written … No volume was made", although the record is in place. The re-run adopts it, so only the wording is wrong.
    - A crash between the two steps leaves `clone.new` as a second name of the record. That is harmless: `write` runs only where there is no record.
 5. **Stale docs.**
    - `clone/record.rs:37-38`: "synced, renamed".
    - `clone/record.rs:43-46`: says the command finds its record "by all but its last line (`same_clone`)". It is now `names` at the look and `same_clone` after `place`.
-   - `commands.rs:55-58`, `:88-92` and `:597-600`: see F1.
+   - `commands.rs:871-874`: see F4.
    - `crates/skyzfs-ublk/src/status.rs:179` (state 9) and `:549-550` still give "the store kept a committed cut" as the only reason the uploader stops, which S16's comment says is not the only one.
    - `commands.rs:32` repeats "makes it (its last component only, mode 0700);". This comes from the base.
 6. **The description** says the clone course "is not re-run on this head by this PR". It is: the cache rig runs on this pull request (`bins/skyzfsd/**`) with clplain, clkill and clrefuse, and every one of their lines is ok on both images.
 7. **For the testing session, not this PR.** `tests/kernel/clone_check.py`'s `kept_record` still reads "the re-run's but its local volume". With adoption, the local volume is the same as well, and the judge could require that. Its docstring (`:65-67`, "which the re-run makes anew") is stale.
-8. **For the lead:** S-3 of #217 (the module doc of `row_codec.rs` claims more than this PR tests without node B's codec) stays open.
 
 ### The points asked
 
@@ -154,16 +192,16 @@ Either one would also let the cleanup on `AlreadyExists` be unconditional (M6).
 - No refusal before `place` leaves a file, a pin or a volume. The exception is F1, a refusal that should be before `place` and is not.
 
 **(2) The refusals after `place`.**
-- **The race** (`:856-868`) leaves:
+- **The race** (`:870-883`) leaves:
   - the clone (made or found) and its pin;
   - `--manifest-out`, written;
   - the other clone's record, untouched (P1, P4 and M18 are caught);
   - `clone.new` removed, if it still holds this write's bytes;
   - DIR as the other run left it (`in_directory` removes only a directory it made, and only when it is empty).
 
-  The advice is right for another clone: the same command into another directory finds the clone and makes its volume. It is wrong for this same clone (F4), and the kept sentence is ambiguous (F3).
-- **`same_as_placed`** (`:764`) leaves the clone and its pin, nothing in DIR, and `--manifest-out` not written (P17a and P17b are caught). That is acceptable where `place` found the clone, but not where it made one (F2). The same command into DIR is refused again (F3).
-- **The author's question to the lead:** see F2.
+  The advice is right for another clone: the same clone into another directory finds the clone and makes its volume. It is wrong for this same clone (F4), and the kept sentence contradicts it (F3).
+- **`same_as_placed`** (`:778`) leaves the clone and its pin, nothing in DIR, and `--manifest-out` not written (P17a and P17b are caught). That is acceptable where `place` found the clone. Where it made one, the ruling's premise does not hold (F2). The same command into DIR is refused again (F3).
+- **The author's question:** the lead has ruled. F2 is the evidence that bears on the ruling's premise.
 
 **(3) `record::write`.**
 - **`renameat2`.**
@@ -188,24 +226,26 @@ Either one would also let the cleanup on `AlreadyExists` be unconditional (M6).
   - `same_clone`, after `place`, compares every field but `local` by struct update, so a field added later is compared too.
   - The read-back compares the whole record (P6 is caught; S14).
 - **Two clone processes into one DIR.**
-  - Different clones: the second is refused at the look or at the put (`a_second_clone_into_the_directory_keeps_its_record`).
+  - Different clones: the second is refused at the look or at the put (`a_second_clone_into_the_directory_keeps_its_record`), except where their writes of `clone.new` overlap (F6).
   - The same clone: F4.
   - Both adopting one record from a cut-off run: the store's lock refuses one of them (from reading the code; not probed).
-  - The shared `clone.new` name: the residue above.
 
 ### #217's suggestions, and earlier behaviour
 
 - **S-1.** P10 (the commit's halves swapped on write) and M20 (the commit reversed) each fail `a_row_of_each_version_is_these_bytes` and `every_row_of_the_set_is_written_and_read_as_laid_out` in `row_codec.rs`, and three unit tests in `row.rs`.
 - **S-2.** P11 (`[0, 2]` read as version 2) and M21 (`[0, 3]` read as 3) fail `what_is_read_and_what_is_refused_is_the_tables_at_every_length`.
 - **N-1**, from reading the code: the messages name the filler, the version, the cut, the commit and the token.
+- **S-3** is closed by #218, as the description now says.
 - **S15:** P9 fails the new cache test. **S16:** P12 fails `status_prints_the_uploader`.
 - **The record** is still version 1 with eleven lines; `encode` is unchanged.
-- **The cache rig's clkill** shows:
+- **The cache rig's clkill** at 356ffda shows, on both images:
   - the eight steps (`kill_steps`);
   - every `left_STEP` as before;
   - `kept_record`, and `kept_volume` with the local volume taken back.
 
 ### Plants
+
+All plants ran at 356ffda. 6c6a297 changes no code path, so they hold at the new head.
 
 Each plant was applied alone and then restored, and the worktree was clean afterwards. The suites were `skyzfsd --features test-hooks --lib`, `skyzfs-upload`, and `skyzfs-ublk --lib`; P10 and M20 also ran against `row_codec` alone.
 
@@ -245,24 +285,40 @@ Each plant was applied alone and then restored, and the worktree was clean after
 | M20 the commit reversed on write | caught | two `row_codec` tests, three `row` unit tests |
 | M21 `[0, 3]` read as version 3 | caught | `what_is_read_and_what_is_refused_is_the_tables_at_every_length` |
 
-### Gates at 356ffda (rustc and clippy 1.100.1, current stable)
+### Gates (rustc and clippy 1.100.1, current stable)
 
+**At 6c6a297:**
 - `cargo fmt --all -- --check`: clean.
-- `cargo clippy --all-targets -- -D warnings`: clean for `skyzfsd` (plain, and with `test-hooks`), `skyzfs-upload` and `skyzfs-ublk`.
-- Tests, all with 0 failed:
-  - `skyzfsd` with `test-hooks`: 266 passed.
-  - `skyzfsd` plain: 207 passed.
-  - `skyzfs-upload`: 246 passed.
-  - `skyzfs-ublk`: 168 passed.
-- `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`: clean for `skyzfsd` (plain, and with `test-hooks`), `skyzfs-upload` and `skyzfs-ublk`.
+- `cargo clippy -p skyzfsd --all-targets -- -D warnings`: clean, plain and with `test-hooks`.
+- `cargo test -p skyzfsd`: 207 passed, 0 failed. With `test-hooks`: 266 passed, 0 failed.
+- `RUSTDOCFLAGS='-D warnings' cargo doc -p skyzfsd --no-deps`: clean, plain and with `test-hooks`.
+
+**At 356ffda** (6c6a297 does not touch these crates):
+- `skyzfs-upload`: clippy clean, 246 tests passed, 0 failed, doc clean.
+- `skyzfs-ublk`: clippy clean, 168 tests passed, 0 failed, doc clean.
 - `tests/kernel/` is not touched, so I did not run shellcheck or the Python suites.
-- The merge of the tip 22fe7f6 is mechanical: `git diff 07a803c 356ffda` equals `git diff 40c399b 22fe7f6`. 22fe7f6 is still the tip of `zfs-topology`.
 
-### CI at 356ffda
+**The merge of the tip 22fe7f6** is mechanical: `git diff 07a803c 356ffda` equals `git diff 40c399b 22fe7f6`. 22fe7f6 is still the tip of `zfs-topology`.
 
-CI_TABLE
+### CI at 6c6a297
 
-Codex had posted no comments or reviews when this was written.
+As of 05:31 UTC, no job has failed.
+
+| | jobs |
+|---|---|
+| done, success | the control rig on ubuntu-24.04 and 26.04-arm; shellcheck; the rigs' no-kernel logic jobs; gate; which jobs, which server, changes |
+| skipped by design | the skyzfs-ci lint, test and unit-arm64 runs (a pull request is open); the replay rig's reference jobs (no `tests/kernel/` change) |
+| running | the control rig on ubuntu-26.04; the replay rig "through skyzfsd" and "write into a hole" on 24.04; the k3s smokes |
+| queued | the daemon rig (every job, including which server); the cache rig (both images); cut-daemon (record through skyzfsd, three jobs); publish; restore (the stand-in's logic); ci (lint, test, unit-arm64, s3-backends, chart-lint); coverage; e2e; the replay rig on 26.04 |
+
+At 356ffda, before 6c6a297 was pushed, all of these had finished green except three:
+- the daemon rig on ubuntu-26.04, cancelled by the push;
+- the agent rig's job k, cancelled by the push;
+- one unit-arm64 run, still in progress at the push.
+
+Among the runs that finished green:
+- the daemon rig on ubuntu-24.04 and on ubuntu-26.04-arm (on 26.04-arm I read the table: it matched);
+- the cache rig's clone courses passed on both images.
 
 ---
 _Generated by [Claude Code](https://claude.ai/code)_
