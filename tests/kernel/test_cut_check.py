@@ -441,10 +441,22 @@ class Root(unittest.TestCase):
         w = list(self.words(self.WORDS24))
         w[1] += 8
         self.assertNotEqual(cut_check.zdb_root(self.ZDB24), cut_check.root_of(tuple(w)))
+        # Every copy counts, its size too, not the first alone (review of
+        # #231, P2): DVA[1]'s offset, DVA[2]'s size, DVA[2] gone.
+        for k, d in ((3, 8), (4, 1)):
+            w = list(self.words(self.WORDS24))
+            w[k] += d
+            self.assertNotEqual(cut_check.zdb_root(self.ZDB24), cut_check.root_of(tuple(w)), k)
+        w = list(self.words(self.WORDS24))
+        w[4] = w[5] = 0
+        self.assertNotEqual(cut_check.zdb_root(self.ZDB24), cut_check.root_of(tuple(w)))
+        moved = self.ZDB24.replace('DVA[1]=<0:215c000:1000>', 'DVA[1]=<0:2180000:1000>')
+        self.assertNotEqual(cut_check.zdb_root(moved), cut_check.root_of(self.words(self.WORDS24)))
 
     def test_no_root_line(self):
         self.assertIsNone(cut_check.zdb_root(self.ZDB22.replace('rootbp', 'other')))
         self.assertIsNone(cut_check.root_of(None))
+        self.assertIsNone(cut_check.zdb_root(self.ZDB22.replace('cksum=', 'sum=')))
 
     def test_judge_refuses_a_tie_with_another_root(self):
         """The pool's group and timestamp, but zdb's root is not the
@@ -491,6 +503,11 @@ class Root(unittest.TestCase):
         failed, detail, _, _ = ck.judge(cut, pred, kernel=False, stale=True)
         self.assertIsNone(failed, detail)
         self.assertNotIn('older copy', detail)
+        # an older copy of the same block in another place: not the cut's
+        # root (review of #231, P2, Astra's case)
+        at56[0] = (56, 1796387334, cut_check.zdb_root(self.ZDB24.replace('DVA[1]=<0:215c000:1000>',
+                                                                       'DVA[1]=<0:2180000:1000>')))
+        self.assertEqual(ck.judge(cut, pred, kernel=False, stale=True)[0], 'group')
         # a cut with no root block pointer names no root to match: an
         # older copy whose root zdb did not print is not the cut's state
         # (review of #231, G1)

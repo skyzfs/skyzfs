@@ -140,17 +140,22 @@ def as_expected(verdict, want):
 UB_TXG_RE = re.compile(r'^\s*txg = (\d+)\s*$', re.M)
 UB_TS_RE = re.compile(r'^\s*timestamp = (\d+)', re.M)
 # zdb -uuuu's root block pointer: `rootbp = ` (2.2, 2.4) or `bp = `.
-UB_ROOT_RE = re.compile(r'^\s*(?:root)?bp = .*?DVA\[0\]=<(\d+):([0-9a-f]+):[0-9a-f]+>'
-                        r'.*?cksum=([0-9a-f]+):([0-9a-f]+):([0-9a-f]+):([0-9a-f]+)', re.M)
+UB_ROOT_RE = re.compile(r'^\s*(?:root)?bp = (.*?DVA\[0\]=<.*?cksum=[0-9a-f:]+)', re.M)
+DVA_RE = re.compile(r'DVA\[\d\]=<(\d+):([0-9a-f]+):([0-9a-f]+)>')
+CKSUM_RE = re.compile(r'cksum=([0-9a-f]+):([0-9a-f]+):([0-9a-f]+):([0-9a-f]+)')
 
 
 def root_of(words):
-    """A root block pointer's 16 words (cut_ref) -> (vdev, offset in
-    bytes, checksum): its first copy's place and the checksum of the
-    block it points at, which tell two roots of one group apart."""
+    """A root block pointer's 16 words (cut_ref) -> (copies, checksum):
+    each copy's (vdev, offset in bytes, allocated size in bytes), and the
+    checksum of the block it points at, which tell two roots of one group
+    apart. Every copy counts: an older copy of a group that names the same
+    block in another place is not the same root (review of #231, P2)."""
     if not words:
         return None
-    return words[0] >> 32, (words[1] & ((1 << 63) - 1)) << 9, tuple(words[12:16])
+    copies = tuple((w0 >> 32, (w1 & ((1 << 63) - 1)) << 9, (w0 & 0xFFFFFF) << 9)
+                   for w0, w1 in zip(words[0:6:2], words[1:6:2]) if w0 or w1)
+    return copies, tuple(words[12:16])
 
 
 def zdb_root(out):
@@ -158,7 +163,11 @@ def zdb_root(out):
     m = UB_ROOT_RE.search(out)
     if not m:
         return None
-    return int(m.group(1)), int(m.group(2), 16), tuple(int(m.group(k), 16) for k in range(3, 7))
+    copies = tuple((int(v), int(off, 16), int(size, 16)) for v, off, size in DVA_RE.findall(m.group(1)))
+    ck = CKSUM_RE.search(m.group(1))
+    if not copies or not ck:
+        return None
+    return copies, tuple(int(ck.group(k), 16) for k in range(1, 5))
 
 
 class RigError(Exception):
