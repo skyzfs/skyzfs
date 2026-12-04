@@ -820,7 +820,7 @@ exports() { # STATUS:SAID... (one per failed try, the last try exports) -> the c
         export_held() { echo -n "held $1 $2;" >&3; }
         rig_error() { echo -n "rig_error $*" >&3; exit 2; }
         eval "$expfn"
-        { export_pool 2> /dev/null; echo -n done >&3; } 3>&1
+        { export_pool 2> /dev/null; echo -n 'done' >&3; } 3>&1
     )
 }
 B="1:cannot export 'p': pool is busy"
@@ -835,6 +835,12 @@ is "export_pool: a time limit is the rig's at once" "$(exports "124:")" \
     "end;${E}rig_error zpool export p failed (status 124)"
 is "export_pool: busy, then another failure" "$(exports "$B" "1:cannot export 'p': I/O error")" \
     "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, busy 1 times before)"
+# Only the export's own refusal is tried again (the review of #222, S1).
+is "export_pool: an unmount's busy is the rig's at once" \
+    "$(exports "1:cannot unmount '/p': pool or dataset is busy")" \
+    "end;${E}rig_error zpool export p failed (status 1)"
+is "export_pool: another pool's busy is the rig's at once" "$(exports "1:cannot export 'q': pool is busy")" \
+    "end;${E}rig_error zpool export p failed (status 1)"
 # pool_mounts: the pool's datasets and its snapshots (the clone kill
 # course's mounted .zfs/snapshot/ct), not another pool's.
 printf '%s\n' 'skzcut /skzcut zfs rw 0 0' 'skzcut/fs /skzcut/fs zfs rw 0 0' \
@@ -858,6 +864,25 @@ is "export_held: the line and the log" "$held" \
     "log rec: export of skz-no-such-pool-$$ busy (try 2), again in 4 s; mounts: none; open in them: none
 3	2	4	none	none
 6"
+
+# A mount that nothing has open: fuser ends 1, and export_held still
+# writes its line and returns under set -e (the review of #222, D1).
+# shellcheck disable=SC2034,SC2329
+held=$(
+    set -euo pipefail
+    RDIR=$T/h2; mkdir -p "$RDIR"; POOL=p; SESSION=1; NAME=rec
+    log() { :; }
+    eval "$heldfn"
+    pool_mounts() { echo /p; }
+    lim() { shift; "$@"; }
+    fuser() { echo "                     USER        PID ACCESS COMMAND"; return 1; }
+    ps() { return 1; }
+    export_held 1 1
+    echo returned
+    cut -f1-6 "$RDIR/export-busy.tsv"
+)
+is "export_held: fuser and ps that fail do not end it" "$held" "returned
+1	1	1	/p 	/p: ; 	none"
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))
