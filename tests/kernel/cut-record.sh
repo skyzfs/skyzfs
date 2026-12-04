@@ -335,6 +335,9 @@ export_pool() {
         # In C, so that the refusal's words are zpool's own (the review
         # of #222, N2).
         lim 120 env LC_ALL=C zpool export "$POOL" 2> "$err" || rc=$?
+        # And when it returned: a try begun while the pool was held can
+        # meet the export ioctl after the clear (Codex on 5ff5d74).
+        EXPORT_RETURNED_AT=$(date +%s.%N)
         cat "$err" >&2
         [ "$rc" != 0 ] || return 0
         # The export's own refusal, word for word: an unmount's "pool or
@@ -366,9 +369,10 @@ export_pool() {
 # RDIR/export-busy.tsv and the log: the pool's mounts (its snapshots'
 # included), the processes with a file open in each (`fuser -vm`), the
 # ZFS commands running, the only processes that can hold it from user
-# space once it is unmounted, and when the refused try began
-# (EXPORT_TRY_AT; Codex on f4ed019). WAIT is - for the last refusal,
-# after which no try is made.
+# space once it is unmounted, when the refused try began
+# (EXPORT_TRY_AT; Codex on f4ed019) and when its refusal returned
+# (EXPORT_RETURNED_AT; Codex on 5ff5d74). WAIT is - for the last
+# refusal, after which no try is made.
 # FILE (a copy of /proc/mounts): the mount points of POOL's datasets and
 # snapshots, one line each; another pool whose name begins with POOL's
 # is not one of them.
@@ -411,8 +415,8 @@ export_held() {
     out=$(lim 30 ps -eo pid=,etimes=,comm=,args=) || rc=$?
     procs=$(printf '%s\n' "$out" | awk '$3 ~ /^(zpool|zfs|zdb|zed)$/' | tr -s ' \n' ' ' | cut -c1-500)
     [ "$rc" != 124 ] || procs="${procs}limit"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$SESSION" "$1" "$2" "${mounts:-none}" "${users:-none}" "${procs:-none}" \
-        "${EXPORT_TRY_AT:--}" >> "$RDIR/export-busy.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$SESSION" "$1" "$2" "${mounts:-none}" "${users:-none}" \
+        "${procs:-none}" "${EXPORT_TRY_AT:--}" "${EXPORT_RETURNED_AT:--}" >> "$RDIR/export-busy.tsv"
     log "$NAME: export of $POOL busy (try $1), $([ "$2" = - ] && echo 'no try after it' || echo "again in $2 s"); mounts: ${mounts:-none}; open in them: ${users:-none}; ZFS commands: ${procs:-none}"
 }
 # The mark session-K-ready when the create or import has returned: the
@@ -2395,9 +2399,12 @@ busy_failed() {
 # an export before the clear's first mark (ZFS exported with the
 # handler in place, or the marks are off), or one between the clear's
 # two marks (neither). busy_refused counts only the refused tries that
-# began while the handler was in place, after busy-held and before
-# busy-releasing (each row's last field; Codex on f4ed019): refusals
-# with none among them do not show the handler holding the pool.
+# began and were refused while the handler was in place: begun at or
+# after busy-held (each row's 7th field; Codex on f4ed019) and returned
+# before busy-releasing (its 8th; Codex on 5ff5d74). A try that spans
+# the clear may have met the export ioctl after it, so its refusal is
+# not shown to be the handler's; refusals with none counted do not show
+# the handler holding the pool.
 busy_check() {
     local d=$2 refused=0 inside=0 rc=0 first held releasing released exported
     [ ! -s "$d/export-busy.tsv" ] || refused=$(grep -c . "$d/export-busy.tsv")
@@ -2407,18 +2414,18 @@ busy_check() {
     exported=$(cat "$d/busy-exported" 2>/dev/null || echo none)
     [ "$refused" = 0 ] || inside=$(awk -F '\t' -v h="$held" -v r="$releasing" '
         BEGIN { num = "^[0-9]+(\\.[0-9]+)?$" }
-        h ~ num && r ~ num && $NF ~ num && $NF + 0 >= h + 0 && $NF + 0 < r + 0 { k++ }
+        h ~ num && r ~ num && $7 ~ num && $8 ~ num && $7 + 0 >= h + 0 && $8 + 0 < r + 0 { k++ }
         END { print k + 0 }' "$d/export-busy.tsv")
     : > "$d/results.tsv"
     if [ "$refused" = 0 ]; then
         printf 'busy_refused\tERROR\tno export was refused: the handler did not hold the pool, the rig'"'"'s error\n' >> "$d/results.tsv"
         rc=2
     elif [ "$inside" = 0 ]; then
-        printf 'busy_refused\tERROR\t%s refused, none begun while the fault handler was in place (held %s, releasing %s): the refusals are not shown to be the handler'"'"'s, the rig'"'"'s error\n' \
+        printf 'busy_refused\tERROR\t%s refused, none begun and refused while the fault handler was in place (held %s, releasing %s): the refusals are not shown to be the handler'"'"'s, the rig'"'"'s error\n' \
             "$refused" "$held" "$releasing" >> "$d/results.tsv"
         rc=2
     else
-        printf 'busy_refused\tPASS\t%s of %s refused %s begun while the fault handler was in place\n' \
+        printf 'busy_refused\tPASS\t%s of %s refused %s begun and refused while the fault handler was in place\n' \
             "$inside" "$refused" "$([ "$refused" = 1 ] && echo try || echo tries)" >> "$d/results.tsv"
     fi
     if [ "$held" = none ] || [ "$releasing" = none ] || [ "$released" = none ] || [ "$exported" = none ]; then

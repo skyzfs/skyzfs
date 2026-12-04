@@ -869,20 +869,21 @@ held=$(
     log() { echo "log $*"; }
     lim() { shift; "$@"; }
     eval "$heldfn"; eval "$mountsfn"
-    EXPORT_TRY_AT=1700.25 export_held 2 4 | sed 's/; ZFS commands: .*//'
-    EXPORT_TRY_AT='' export_held 5 - | sed 's/; ZFS commands: .*//'
-    cut -f1-5,7 "$RDIR/export-busy.tsv"
+    EXPORT_TRY_AT=1700.25 EXPORT_RETURNED_AT=1700.5 export_held 2 4 | sed 's/; ZFS commands: .*//'
+    EXPORT_TRY_AT='' EXPORT_RETURNED_AT='' export_held 5 - | sed 's/; ZFS commands: .*//'
+    cut -f1-5,7,8 "$RDIR/export-busy.tsv"
     awk -F '\t' '{ print NF }' "$RDIR/export-busy.tsv"
 )
-# The try's start is the last field (Codex on f4ed019), - where unknown;
-# the last refusal has no wait after it.
+# The try's start (Codex on f4ed019) and its return (Codex on 5ff5d74)
+# are the last two fields, - where unknown; the last refusal has no wait
+# after it.
 is "export_held: the line and the log" "$held" \
     "log rec: export of skz-no-such-pool-$$ busy (try 2), again in 4 s; mounts: none; open in them: none
 log rec: export of skz-no-such-pool-$$ busy (try 5), no try after it; mounts: none; open in them: none
-3	2	4	none	none	1700.25
-3	5	-	none	none	-
-7
-7"
+3	2	4	none	none	1700.25	1700.5
+3	5	-	none	none	-	-
+8
+8"
 
 # export_held with the real lim.sh and stand-in programs on PATH, since
 # fuser runs in a shell of its own (the review of #220, D3): mountpoint
@@ -975,15 +976,19 @@ bfail=$(sed -n '/^busy_failed() {$/,/^}$/p' "$SCRIPT")
 is "busy_check and busy_failed are in the script" "$([ -n "$bcheck" ] && [ -n "$bfail" ] && echo yes)" yes
 # DIR REFUSED HELD RELEASED EXPORTED [RELEASING]: busy_check's status
 # and lines (RELEASING is RELEASED less 0.1 unless given). The rows'
-# tries began at BUSY_AT (one time per row), else at 100.5, 101.0, ...
+# tries began at BUSY_AT (one time per row), else at 100.5, 101.0, ...,
+# and returned at BUSY_BACK (one per row), else 0.25 s after they began.
 busy_case() {
-    local d=$T/busy/$1 k t
+    local d=$T/busy/$1 k t b
     rm -rf "$d"; mkdir -p "$d"
     # shellcheck disable=SC2206  # the times are words
     local at=(${BUSY_AT:-})
+    # shellcheck disable=SC2206  # the times are words
+    local back=(${BUSY_BACK:-})
     for k in $(seq 1 "$2"); do
         t=${at[$((k - 1))]:-$(awk -v k="$k" 'BEGIN { printf "%.1f", 100 + k / 2 }')}
-        printf '1\t%s\t1\tmounts\tusers\tprocs\t%s\n' "$k" "$t" >> "$d/export-busy.tsv"
+        b=${back[$((k - 1))]:-$(awk -v t="$t" 'BEGIN { if (t ~ /^[0-9.]+$/) printf "%.2f", t + 0.25; else print "-" }')}
+        printf '1\t%s\t1\tmounts\tusers\tprocs\t%s\t%s\n' "$k" "$t" "$b" >> "$d/export-busy.tsv"
     done
     [ "$3" = - ] || echo "$3" > "$d/busy-held"
     [ "$4" = - ] || echo "$4" > "$d/busy-released"
@@ -1015,9 +1020,9 @@ is "busy_check: exported while the handler was being cleared is the rig's error"
 is "busy_check: the line says between the marks" "$(busy_case g 2 100.0 106.0 105.5 105.0 >/dev/null; sed -n 2p "$T/busy/g/results.tsv" | cut -f3 | cut -c1-57)" \
     "exported while the handler was being cleared, between its"
 is "busy_check: 1 refused try" "$(busy_case h 1 100.0 106.0 107.0 >/dev/null; sed -n 1p "$T/busy/h/results.tsv" | cut -f3)" \
-    "1 of 1 refused try begun while the fault handler was in place"
+    "1 of 1 refused try begun and refused while the fault handler was in place"
 is "busy_check: the record's first line, tabs as spaces" "$(busy_case f 2 1 2 3 >/dev/null; sed -n 3p "$T/busy/f/results.tsv")" \
-    "busy_record	INFO	1 1 1 mounts users procs 100.5"
+    "busy_record	INFO	1 1 1 mounts users procs 100.5 100.75"
 # Codex on f4ed019: refusals of tries that began after the clear's first
 # mark, or before the hold, or at no known time, do not show the handler
 # holding the pool. The clear began at 105.9 here.
@@ -1026,11 +1031,28 @@ is "busy_check: refused only after the clear began is the rig's error" \
 is "busy_check: a try begun at the clear's first mark, before the hold, or at no known time is not counted" \
     "$(BUSY_AT="105.9 99.9 -" busy_case j 3 100.0 106.0 108.5)" "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
 is "busy_check: counts the tries begun while the handler was in place" \
-    "$(BUSY_AT="100.0 105.8 108.0" busy_case k 3 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/k/results.tsv")" \
-    "busy_refused	PASS	2 of 3 refused tries begun while the fault handler was in place"
+    "$(BUSY_AT="100.0 105.8 108.0" BUSY_BACK="100.5 105.85 108.5" busy_case k 3 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/k/results.tsv")" \
+    "busy_refused	PASS	2 of 3 refused tries begun and refused while the fault handler was in place"
 is "busy_check: the line says why no refusal counts" \
     "$(BUSY_AT="108.0" busy_case l 1 100.0 106.0 108.5 >/dev/null; sed -n 1p "$T/busy/l/results.tsv" | cut -f3)" \
-    "1 refused, none begun while the fault handler was in place (held 100.0, releasing 105.9): the refusals are not shown to be the handler's, the rig's error"
+    "1 refused, none begun and refused while the fault handler was in place (held 100.0, releasing 105.9): the refusals are not shown to be the handler's, the rig's error"
+# Codex on 5ff5d74: a try begun while held whose refusal returned at or
+# after the clear's first mark, or at no known time, may have met the
+# export ioctl after the clear: its refusal is not counted. Codex's case:
+# begun at 105.0, the clear from 105.5 to 106.0, refused at 107.0.
+is "busy_check: a refusal that returned after the clear began is not counted" \
+    "$(BUSY_AT="105.0" BUSY_BACK="107.0" busy_case m 1 100.0 106.0 108.5 105.5)" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: one returned at the clear's first mark, or at no known time, is not counted" \
+    "$(BUSY_AT="101.0 102.0" BUSY_BACK="105.9 -" busy_case n 2 100.0 106.0 108.5)" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: a row from before the return was kept is not counted" \
+    "$(busy_case o 1 100.0 106.0 108.5 >/dev/null; printf '1\t1\t1\tm\tu\tp\t101.0\n' > "$T/busy/o/export-busy.tsv"
+       (eval "$bcheck"; rc=0; busy_check busy "$T/busy/o" rec - 0 || rc=$?; echo "$rc|$(cut -f1,2 "$T/busy/o/results.tsv" | tr '\t\n' ': ')"))" \
+    "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
+is "busy_check: counts a refusal begun and returned inside the hold beside one that spans the clear" \
+    "$(BUSY_AT="101.0 105.0" BUSY_BACK="101.5 107.0" busy_case p 2 100.0 106.0 108.5 105.5 >/dev/null; sed -n 1p "$T/busy/p/results.tsv")" \
+    "busy_refused	PASS	1 of 2 refused tries begun and refused while the fault handler was in place"
 # MESSAGE RELEASED [TRY_AT]: busy_failed's status and verdict; the clear
 # returned at 106.0, the last try began at TRY_AT (107.0 by default).
 busy_hook() {
@@ -1071,9 +1093,12 @@ busy_hook_x() {
 }
 is "busy_failed: a clear's time that is not a number: the rig's error" \
     "$(busy_hook_x "zpool export skzcut failed (status 1, still busy after 5 refusals)")" 2
-is "export_pool: each try's start, before the try" \
-    "$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT" | grep -oE '^        (EXPORT_TRY_AT=\$\(date \+%s\.%N\)|lim 120 env LC_ALL=C zpool export)' | sed 's/^ *//; s/[=( ].*//' | tr '\n' ' ')" \
-    "EXPORT_TRY_AT lim "
+is "export_pool: each try's start before the try, and its return right after it" \
+    "$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT" | grep -oE '^        (EXPORT_(TRY|RETURNED)_AT=\$\(date \+%s\.%N\)|lim 120 env LC_ALL=C zpool export)' | sed 's/^ *//; s/[=( ].*//' | tr '\n' ' ')" \
+    "EXPORT_TRY_AT lim EXPORT_RETURNED_AT "
+is "export_pool: nothing between the try and its return's time" \
+    "$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT" | grep -v '^ *#' | grep -A1 'lim 120 env LC_ALL=C zpool export' | tail -n 1 | sed 's/^ *//; s/=.*//')" \
+    "EXPORT_RETURNED_AT"
 # D3: a refusal and then another failure is not the retry's verdict.
 is "busy_failed: refused and then another failure is the rig's error" \
     "$(busy_hook "zpool export skzcut failed (status 124, after 4 busy refusals and then another failure)" yes)" "2|"
