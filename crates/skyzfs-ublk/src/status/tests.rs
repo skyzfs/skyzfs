@@ -1377,8 +1377,8 @@ fn status_prints_the_uploader() {
                 state: UploadStateShown::Stopped,
                 ..UploadShown::default()
             },
-            "stopped: the store kept a committed cut, and nothing more is uploaded by this \
-             instance",
+            "stopped, with no reason given (a daemon from before M3.2), and nothing more is \
+             uploaded by this instance",
         ),
         (
             UploadShown {
