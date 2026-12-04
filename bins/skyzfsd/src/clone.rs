@@ -207,14 +207,47 @@ pub fn pin_holder(name: &str) -> String {
     format!("clone:{name}")
 }
 
+/// How [`place_as`] may take the clone's volume in object storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placing {
+    /// Make it and pin the snapshot, or find it as a clone of the
+    /// snapshot left it and pin the snapshot again.
+    MakeOrFind,
+    /// Only find it, with its pin on the snapshot there already: what
+    /// `skyzfsd clone` asks where the directory holds this clone's
+    /// record, which a run writes only once the clone is in object
+    /// storage, pinned (#221's review, F2, and the lead's ruling). With
+    /// no volume under the name, or no pin of the clone's on the
+    /// snapshot, it is refused with nothing pinned or made, so that a
+    /// run whose record names a clone that is not where it is asked
+    /// (another endpoint or bucket, or a clone removed) adds neither.
+    FindOnly,
+}
+
 /// Make the volume of `remote` as a clone of `source` in `store` and
 /// `refs`, or take it where a clone of it left it: see the module's
-/// documentation. The error says why it is refused.
+/// documentation. The error says why it is refused. [`place_as`] with
+/// [`Placing::MakeOrFind`].
 pub async fn place<S, R>(
     store: S,
     refs: R,
     remote: &Remote,
     source: &Source,
+) -> Result<Cloned, String>
+where
+    S: ObjectStore + Clone,
+    R: RefStore + Clone,
+{
+    place_as(store, refs, remote, source, Placing::MakeOrFind).await
+}
+
+/// [`place`], as `placing` allows.
+pub async fn place_as<S, R>(
+    store: S,
+    refs: R,
+    remote: &Remote,
+    source: &Source,
+    placing: Placing,
 ) -> Result<Cloned, String>
 where
     S: ObjectStore + Clone,
@@ -277,8 +310,18 @@ where
         found(&store, remote.id, &named, &head, size, source.id, commit)
             .await
             .map_err(NotFound::said)?;
-        pin(&refs, source, &row, (&remote.name, false), &of).await?;
+        match placing {
+            Placing::MakeOrFind => pin(&refs, source, &row, (&remote.name, false), &of).await?,
+            Placing::FindOnly => pinned(&refs, source, &remote.name, &of).await?,
+        }
         return Ok(cloned(Placed::Found, head.commit));
+    }
+    if placing == Placing::FindOnly {
+        return Err(format!(
+            "{named} is not there, where the record of this clone in the directory says it \
+             was placed: it is in another endpoint or bucket, or was removed. Nothing was \
+             pinned or made"
+        ));
     }
     // With no head, what a clone cut off before its head leaves under the
     // name (a superblock, a clone base) is looked at before the pin too:
@@ -516,6 +559,30 @@ async fn pin<R: RefStore>(
     }
 }
 
+/// Refused unless the snapshot `of` (`source`'s) holds the pin of the
+/// clone `name`: what [`Placing::FindOnly`] asks of a clone found, in
+/// place of taking the pin.
+async fn pinned<R: RefStore>(
+    refs: &R,
+    source: &Source,
+    name: &str,
+    of: &str,
+) -> Result<(), String> {
+    let holder = pin_holder(name);
+    let pins = refs
+        .pins(source.id, &snap_ref(&source.snapshot))
+        .await
+        .map_err(|e| format!("reading the pins of {of}: {e}"))?;
+    if pins.contains(&holder) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{of} holds no pin {holder}, which the run that wrote the record of this clone in \
+             the directory took, and this run takes none. Nothing was pinned or made"
+        ))
+    }
+}
+
 /// Why [`found`] does not take a volume, in words.
 #[derive(Debug)]
 enum NotFound {
@@ -676,6 +743,7 @@ pub enum NotCloned {
 pub fn place_within(
     remote: &Remote,
     source: &Source,
+    placing: Placing,
     kill_at: Option<Step>,
 ) -> Result<(Cloned, Labels), NotCloned> {
     let holder = pin_holder(&remote.name);
@@ -698,14 +766,14 @@ pub fn place_within(
                     step,
                     die,
                 ));
-                place_and_label(objects, refs, remote, source, &placed).await
+                place_and_label(objects, refs, (remote, source, placing), &placed).await
             }
-            None => place_and_label(objects, refs, remote, source, &placed).await,
+            None => place_and_label(objects, refs, (remote, source, placing), &placed).await,
         };
         #[cfg(not(all(target_os = "linux", feature = "test-hooks")))]
         let done = {
             let _ = kill_at;
-            place_and_label(objects, refs, remote, source, &placed).await
+            place_and_label(objects, refs, (remote, source, placing), &placed).await
         };
         done
     })
@@ -766,19 +834,18 @@ fn not_cloned(why: String, reached: &Reached, holder: &str) -> NotCloned {
     }
 }
 
-/// [`place`], then [`labels`]; `placed` is set once the place is done.
+/// [`place_as`], then [`labels`]; `placed` is set once the place is done.
 async fn place_and_label<S, R>(
     objects: S,
     refs: R,
-    remote: &Remote,
-    source: &Source,
+    (remote, source, placing): (&Remote, &Source, Placing),
     placed: &std::sync::atomic::AtomicBool,
 ) -> Result<(Cloned, Labels), String>
 where
     S: ObjectStore + Clone,
     R: RefStore + Clone,
 {
-    let cloned = place(objects.clone(), refs.clone(), remote, source).await?;
+    let cloned = place_as(objects.clone(), refs.clone(), remote, source, placing).await?;
     placed.store(true, std::sync::atomic::Ordering::Relaxed);
     let labels = labels(objects, refs, remote.id, &cloned).await?;
     Ok((cloned, labels))

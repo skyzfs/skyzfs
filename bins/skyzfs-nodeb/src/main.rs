@@ -136,14 +136,14 @@
 //!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
-//! for a row of any of the three versions with that cut (the rig reads a row's cut
-//! from `row` and passes it on), the other forms for exactly the row
-//! `--row` would write. Node B reads the row, and where it holds, its
-//! write holds the row at the bytes it read, in the same transaction: a
-//! daemon that committed a cut since the caller read the row moved the
-//! row with its head, and the command changes nothing, prints `row
-//! moved`, and ends with 6. The caller reads again and acts on what it
-//! finds (the review of #119, G2).
+//! for a row of any of the three versions with that cut (the rig reads
+//! a row's cut from `row` and passes it on), the other forms for
+//! exactly the row `--row` would write. Node B reads the row, and where
+//! it holds, its write holds the row at the bytes it read, in the same
+//! transaction: a daemon that committed a cut since the caller read the
+//! row moved the row with its head, and the command changes nothing,
+//! prints `row moved`, and ends with 6. The caller reads again and acts
+//! on what it finds (the review of #119, G2).
 //!
 //! Exit 0: done. Exit 6: `--expect-row` did not hold, `snap/T`
 //! moved under `move-snap`, or `copy-ref`'s NAME2 is there. Exit 3:
