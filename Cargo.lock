@@ -4317,6 +4317,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyzfs-nvlist"
+version = "0.0.1"
+dependencies = [
+ "flate2",
+ "skyzfs-uberblock",
+]
+
+[[package]]
 name = "skyzfs-uberblock"
 version = "0.0.1"
 dependencies = [

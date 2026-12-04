@@ -10,7 +10,10 @@ workspace.
 
 This is the spike: the agent does not call it yet, and the subcommands
 `create` and `config` exist for the trials only (the agent writes the
-configuration with its own codec, `skyzfs-nvlist`).
+configuration with its own codec, `crates/skyzfs-nvlist`). `config`,
+`golden` and `repack` are also how that codec is held to libnvpair:
+its goldens come from `config` and `golden`, and an ignored test of it
+runs `repack` (`crates/skyzfs-nvlist/golden/README.md`).
 
 ## Build
 

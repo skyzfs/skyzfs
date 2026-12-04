@@ -42,7 +42,17 @@
  *	LOG_ID:LOG_GUID:TYPE:PATH names one leaf for it (TYPE is "disk"
  *	or "file", as the pool's own configuration names the log
  *	device). The agent writes this configuration with its own codec
- *	(N4); this subcommand is how the spike tries the forms.
+ *	(N4); this subcommand is how the spike tries the forms, and what
+ *	the codec's goldens of the configuration come from.
+ *
+ *   skyzfs-reguid golden OUT
+ *	Write OUT: a list with every type crates/skyzfs-nvlist takes,
+ *	packed by libnvpair, the golden its tests compare their encoding
+ *	with (crates/skyzfs-nvlist/golden/README.md).
+ *
+ *   skyzfs-reguid repack IN OUT
+ *	Unpack IN with libnvpair and pack it again into OUT; the codec's
+ *	test libnvpair_reads_and_repacks_what_the_codec_writes uses it.
  *
  * Output lines: "<step>\tok\t..." or "<step>\tfailed\t<error>". Exit 0
  * when every step was ok, 1 on a refusal or a failed step, 2 on a usage
@@ -360,6 +370,112 @@ write_config(const char *device, const char *out, const char *leaf_path,
 	return (0);
 }
 
+/* A list of lists DEPTH deep, its innermost {"leaf": 1}. */
+static nvlist_t *
+nested(int depth)
+{
+	nvlist_t *list = fnvlist_alloc();
+
+	fnvlist_add_uint64(list, "leaf", 1);
+	for (int i = 0; i < depth; i++) {
+		nvlist_t *outer = fnvlist_alloc();
+		fnvlist_add_nvlist(outer, "in", list);
+		fnvlist_free(list);
+		list = outer;
+	}
+	return (list);
+}
+
+/*
+ * The list crates/skyzfs-nvlist's tests build (golden_list), packed by
+ * libnvpair: every type the codec takes, each edge of the padding and of
+ * the arrays.
+ */
+static int
+write_golden(const char *out)
+{
+	nvlist_t *inner, *empty, *deep, *list;
+	const nvlist_t *pair[2];
+	uint64_t words[3] = { 1, 2, UINT64_MAX };
+	char *packed = NULL;
+	size_t len = 0;
+	int fd, err;
+
+	inner = fnvlist_alloc();
+	fnvlist_add_uint64(inner, "x", 7);
+	fnvlist_add_string(inner, "y", "why");
+	empty = fnvlist_alloc();
+	deep = nested(19);
+
+	list = fnvlist_alloc();
+	fnvlist_add_boolean(list, "flag");
+	fnvlist_add_boolean_value(list, "true", B_TRUE);
+	fnvlist_add_boolean_value(list, "false", B_FALSE);
+	fnvlist_add_uint64(list, "zero", 0);
+	fnvlist_add_uint64(list, "max", UINT64_MAX);
+	fnvlist_add_string(list, "s0", "");
+	fnvlist_add_string(list, "s1", "a");
+	fnvlist_add_string(list, "s2", "ab");
+	fnvlist_add_string(list, "s3", "abc");
+	fnvlist_add_string(list, "s4", "abcd");
+	fnvlist_add_string(list, "s5", "abcde");
+	fnvlist_add_uint64(list, "a name of twenty-nine bytes..", 29);
+	fnvlist_add_uint64_array(list, "words", words, 3);
+	fnvlist_add_uint64_array(list, "nowords", NULL, 0);
+	fnvlist_add_nvlist(list, "inner", inner);
+	fnvlist_add_nvlist(list, "empty", empty);
+	pair[0] = inner;
+	pair[1] = empty;
+	fnvlist_add_nvlist_array(list, "lists", pair, 2);
+	fnvlist_add_nvlist_array(list, "nolists", NULL, 0);
+	fnvlist_add_nvlist(list, "deep", deep);
+	fnvlist_add_string(list, "utf8", "\xc3\xa9t\xc3\xa9");
+
+	if ((err = nvlist_pack(list, &packed, &len, NV_ENCODE_XDR, 0)) != 0)
+		return (failed("golden", err));
+	if ((fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0)
+		return (failed("golden", errno));
+	if (write(fd, packed, len) != (ssize_t)len || fsync(fd) != 0) {
+		err = errno;
+		(void) close(fd);
+		return (failed("golden", err));
+	}
+	(void) close(fd);
+	(void) printf("golden\tok\tbytes=%zu\n", len);
+	return (0);
+}
+
+static int read_config(const char *, nvlist_t **);
+
+/*
+ * Unpack IN with libnvpair and pack it again into OUT: how the codec's
+ * tests show that libnvpair reads what the codec writes, and writes it
+ * back the same.
+ */
+static int
+repack(const char *in, const char *out)
+{
+	nvlist_t *list;
+	char *packed = NULL;
+	size_t len = 0;
+	int fd, err;
+
+	if ((err = read_config(in, &list)) != 0)
+		return (failed("unpack", err));
+	if ((err = nvlist_pack(list, &packed, &len, NV_ENCODE_XDR, 0)) != 0)
+		return (failed("pack", err));
+	if ((fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0)
+		return (failed("pack", errno));
+	if (write(fd, packed, len) != (ssize_t)len) {
+		err = errno;
+		(void) close(fd);
+		return (failed("pack", err));
+	}
+	(void) close(fd);
+	(void) printf("repack\tok\tbytes=%zu\n", len);
+	return (0);
+}
+
 static int
 read_config(const char *path, nvlist_t **config)
 {
@@ -533,6 +649,10 @@ main(int argc, char **argv)
 	if ((argc == 5 || argc == 6) && strcmp(argv[1], "config") == 0)
 		return (write_config(argv[2], argv[3], argv[4],
 		    argc == 6 ? argv[5] : NULL));
+	if (argc == 4 && strcmp(argv[1], "repack") == 0)
+		return (repack(argv[2], argv[3]));
+	if (argc == 3 && strcmp(argv[1], "golden") == 0)
+		return (write_golden(argv[2]));
 	if (argc == 6 && strcmp(argv[1], "run") == 0) {
 		if (parse_u64(argv[3], &expected) != 0 ||
 		    parse_u64(argv[4], &newguid) != 0)
@@ -545,6 +665,8 @@ usage:
 	    "       skyzfs-reguid create NAME DATA_FILE LOG_FILE "
 	    "[CACHE_FILE [SPARE_FILE]]\n"
 	    "       skyzfs-reguid config DEVICE OUT LEAF_PATH "
-	    "[LOG_ID:LOG_GUID:TYPE:PATH]\n");
+	    "[LOG_ID:LOG_GUID:TYPE:PATH]\n"
+	    "       skyzfs-reguid golden OUT\n"
+	    "       skyzfs-reguid repack IN OUT\n");
 	return (2);
 }
