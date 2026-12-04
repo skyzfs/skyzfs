@@ -130,11 +130,11 @@ use skynbd_refs::{ActingRefStore, RefStore};
 use skynbd_store::{ObjectStore, Precondition, Result};
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_blk::Buf;
-use skyzfs_local::inplace::{BaseChange, CommittedCut, CutSlice};
+use skyzfs_local::inplace::{BaseChange, CommittedCut, CutSlice, PendingCut};
 use skyzfs_upload::publish::{Found, Progress, Request, Snapshot};
 use skyzfs_upload::{
-    Answer, Control, EngineRemote, Local, Observed, Queued, Released, Remote, RemoteError, Retired,
-    Uploadable,
+    Answer, Control, EngineRemote, Landed, Local, Observed, Queued, Released, Remote, RemoteError,
+    Retired, Token, Uploadable,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -840,8 +840,9 @@ impl<R: Remote> Remote for KillRemote<R> {
         &mut self,
         cut: CommittedCut,
         expected: Option<Vec<u8>>,
-    ) -> std::result::Result<CommitHash, RemoteError> {
-        let commit = self.inner.commit(cut, expected).await?;
+        token: Option<Token>,
+    ) -> std::result::Result<Landed, RemoteError> {
+        let commit = self.inner.commit(cut, expected, token).await?;
         self.swaps += 1;
         if self.at == Some(self.swaps) {
             (self.die)(&format!(
@@ -951,7 +952,7 @@ impl KillBases {
     fn changed(&self, change: &BaseChange) {
         use std::fmt::Write as _;
         let (n, reached) = match (self.at, change) {
-            (BaseAt::Pending, BaseChange::Pending(cut)) => {
+            (BaseAt::Pending, BaseChange::Pending(PendingCut { cut, .. })) => {
                 let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
                 (
                     n,

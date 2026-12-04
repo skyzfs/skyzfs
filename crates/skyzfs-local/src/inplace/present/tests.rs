@@ -466,10 +466,13 @@ fn damage_header(bytes: &mut [u8], at: usize, value: &[u8]) {
     }
 }
 
-const CUT: CommittedCut = CommittedCut {
-    state: [0x5a; 16],
-    number: 7,
-    group: 0x0102_0304_0506_0708,
+const CUT: PendingCut = PendingCut {
+    cut: CommittedCut {
+        state: [0x5a; 16],
+        number: 7,
+        group: 0x0102_0304_0506_0708,
+    },
+    token: Some(*b"0123456789abcdef"),
 };
 
 /// M3.1c: the pending cut is written in the header and read back, and
@@ -527,6 +530,82 @@ fn version_1_is_read_with_no_pending_cut_and_a_bad_flag_is_refused() {
         PresentMap::read(&two, shape, Mutants::default()),
         Err(Unreadable::Format(_))
     ));
+}
+
+/// S1 of #207's review: the pending cut's token is written at bytes
+/// 152..168 with its flag at 82, and the cut where the module docs say;
+/// the version is 3.
+#[test]
+fn the_pending_cuts_token_is_laid_out_as_documented() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    let mut bytes = file(shape, &map.write_begin());
+    map.set_base([0xab; 32]);
+    map.set_pending(CUT);
+    put(&mut bytes, &map.write_begin_header());
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    // The header's newest copy is the one read.
+    let header = (0..COPIES as usize)
+        .map(|c| &bytes[c * PAGE..(c + 1) * PAGE])
+        .max_by_key(|copy| u64::from_le_bytes(copy[8..16].try_into().unwrap()))
+        .unwrap();
+    assert_eq!(&header[24..28], &3u32.to_le_bytes());
+    assert_eq!((header[81], header[82]), (1, 1));
+    assert_eq!(&header[120..136], &[0x5a; 16]);
+    assert_eq!(&header[136..144], &7u64.to_le_bytes());
+    assert_eq!(&header[144..152], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(&header[152..168], b"0123456789abcdef");
+    assert!(header[168..SUM_AT].iter().all(|&b| b == 0));
+    assert_eq!(read.pending(), Some(CUT));
+    // A pending cut with no token writes neither flag nor bytes.
+    let untokened = PendingCut { token: None, ..CUT };
+    map.set_pending(untokened);
+    put(&mut bytes, &map.write_begin_header());
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(read.pending(), Some(untokened));
+}
+
+/// S1 of #207's review: a file of version 2 is read as one whose pending
+/// cut has no token, and refused where its token flag is not zero; a
+/// token flag with no pending cut, or that is neither 0 nor 1, is
+/// refused, and so are token bytes with no flag.
+#[test]
+fn version_2_is_read_with_no_token_and_a_stray_token_is_refused() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    map.set_base([0xab; 32]);
+    map.set_pending(PendingCut { token: None, ..CUT });
+    let bytes = file(shape, &map.write_begin());
+    let mut old = bytes.clone();
+    damage_header(&mut old, 24, &VERSION_NO_TOKEN.to_le_bytes());
+    let read = PresentMap::read(&old, shape, Mutants::default()).unwrap();
+    assert_eq!(read.pending(), Some(PendingCut { token: None, ..CUT }));
+    let refused = |bytes: &[u8], what: &str| {
+        assert!(
+            matches!(
+                PresentMap::read(bytes, shape, Mutants::default()),
+                Err(Unreadable::Format(_))
+            ),
+            "{what}"
+        );
+    };
+    let mut flagged = old.clone();
+    damage_header(&mut flagged, 82, &[1]);
+    refused(&flagged, "a token flag in version 2");
+    let mut two = bytes.clone();
+    damage_header(&mut two, 82, &[2]);
+    refused(&two, "a token flag of 2");
+    let mut stray = bytes.clone();
+    damage_header(&mut stray, 160, &[1]);
+    refused(&stray, "token bytes with no flag");
+    let mut alone = PresentMap::new(shape, BOOT, Mutants::default());
+    alone.set_base([0xab; 32]);
+    let mut alone = file(shape, &alone.write_begin());
+    damage_header(&mut alone, 82, &[1]);
+    refused(&alone, "a token flag with no pending cut");
+    let mut past = bytes.clone();
+    damage_header(&mut past, 168, &[1]);
+    refused(&past, "a byte past the token");
 }
 
 #[test]
