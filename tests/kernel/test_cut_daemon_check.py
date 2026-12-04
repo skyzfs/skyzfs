@@ -3,6 +3,7 @@
 need no kernel: a recorded pool's fixture (tests/fixtures/pools) written
 out as the daemon's request log would hold it, read back, and held to
 the reference."""
+import ast
 import hashlib
 import os
 import re
@@ -12,6 +13,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cut_daemon_check as cdc  # noqa: E402
+import test_cut_check  # noqa: E402
 import cut_ref  # noqa: E402
 from cut_check import RigError  # noqa: E402
 
@@ -2351,6 +2353,24 @@ class Unplaced(unittest.TestCase):
         recs += [{'flags': ['flush'], 'op': 'fua_flush', 'offset': 0, 'bytes': 0},
                  {'flags': ['discard'], 'op': 'write_zeroes', 'offset': 200 << 10, 'bytes': 4096}]
         self.assertEqual(cdc.unplaced(recs, dev), ['1 flushes after a write with FUA', '1 write-zeroes over a label'])
+
+
+class ExcusedWiring(unittest.TestCase):
+    def test_main_puts_the_excused_groups_from_the_kstats_it_judges(self):
+        # As the cut rig (the lead's terms on #226; S2 of #229's review).
+        test_cut_check.assert_kstat_wiring(self, cdc.main)
+
+    def test_sessions_are_judged_by_the_groups_counted_before_the_no_flush_ones_go(self):
+        # Astra on #229's a600cc1: noflush_kstats may empty a session's
+        # committed groups; "none counted" must read those before it.
+        t = test_cut_check.tree(cdc.main)
+        sv = test_cut_check.calls(t, 'session_verdicts')
+        self.assertEqual([[(k.arg, ast.unparse(k.value)) for k in c.keywords] for c in sv], [[('counted', 'counted')]])
+        assigned = [n for n in ast.walk(t) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'counted']
+        self.assertEqual([ast.unparse(n.value) for n in assigned], ['kstats'])
+        noflush = [n for n in ast.walk(t) if isinstance(n, ast.Assign) and test_cut_check.calls(n, 'noflush_kstats')]
+        self.assertEqual(len(noflush), 1)
+        self.assertLess(assigned[0].lineno, noflush[0].lineno, 'counted must be taken before the no-flush groups go')
 
 
 if __name__ == '__main__':

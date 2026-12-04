@@ -1,0 +1,16 @@
+[package]
+name = "skyzfs-nvlist"
+description = "ZFS's packed nvlists (libnvpair's XDR encoding) and the configuration in a vdev's labels, read and written strictly (M3.4, M3 notes N4). No I/O."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The label checksum and where the labels lie.
+skyzfs-uberblock = { workspace = true }
+
+[dev-dependencies]
+# For the recorded pools' records (`tests/fixtures/pools`), which are
+# gzipped.
+flate2 = { workspace = true }
