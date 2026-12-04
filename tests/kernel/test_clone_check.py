@@ -98,6 +98,7 @@ class Dir:
         rep = cc.Report(self.name)
         rep.lines = []
         kc.judge_course(self.name, self.rdir, self.k, SIZE, rep)
+        self.why = {ln.split('\t')[0]: '\t'.join(ln.split('\t')[2:]) for ln in rep.lines}
         return {ln.split('\t')[0]: ln.split('\t')[1] for ln in rep.lines}
 
     def close(self):
@@ -958,6 +959,66 @@ class Refuse(unittest.TestCase):
                 'the course\'s read is not UTF-8': lambda d: remote_refused(d, of0=b'volume\t\xff\n', of=nothing),
         }.items():
             self.assertEqual(errs(change), {'here_dremote': 'ERROR'}, how)
+
+    def test_the_other_name_must_reach_manbacks_own_clone(self):
+        # Astra on 44aae9a: clr-a is a clone of the same snapshot, with the
+        # same superblock and clone base; only its volume id tells it from
+        # manback's, which manback's record names.
+        def errs(change):
+            d = refuse()
+            try:
+                change(d)
+                return {k: x for k, x in d.judge().items() if x != 'ok'}
+            finally:
+                d.close()
+        sib = of_text('clr-a-clrefuse')
+        odd = 'not a record\n'
+        for how, change in {
+                'every read of the sibling': lambda d: remote_refused(d, of0=sib, of=sib),
+                'manback\'s record not of version 1': lambda d: (remote_refused(d, rec_after=odd),
+                                                                d.put('record-dremote.before', odd)),
+                'manback\'s record not UTF-8': lambda d: (remote_refused(d, rec_after=b'\xff\n'),
+                                                         d.put('record-dremote.before', b'\xff\n')),
+        }.items():
+            self.assertEqual(errs(change), {'here_dremote': 'ERROR'}, how)
+        d = refuse()
+        try:
+            remote_refused(d, of0=sib, of=sib)
+            d.judge()
+            self.assertIn('another clone\'s', d.why['here_dremote'])
+        finally:
+            d.close()
+
+    def test_a_written_manifest_stands_where_the_bucket_was_not_read(self):
+        # Astra on 44aae9a: the --manifest-out a refused run wrote is
+        # evidence of its own; a baseline missing or unreadable is added to
+        # the verdict, not put in its place.
+        def got(change, man_out):
+            d = refuse()
+            try:
+                remote_refused(d, man_out=man_out)
+                change(d)
+                return {k: x for k, x in d.judge().items() if x != 'ok'}, d.why.get('here_dremote', '')
+            finally:
+                d.close()
+        for how, change in {
+                'no baseline': lambda d: os.unlink(os.path.join(d.k, 'of-dremote-0.txt')),
+                'a baseline line cut short': lambda d: d.put('of-dremote-0.txt', 'volume\tclr-mb-clrefuse\nsuper'),
+                'no read after': lambda d: os.unlink(os.path.join(d.k, 'of-dremote.txt')),
+                'no pins before': lambda d: os.unlink(os.path.join(d.k, 'pins-dremote-0.txt')),
+                'no log after': lambda d: d.put('log-dremote.txt', 'commit\tshort\n'),
+                'no copy of remote before': lambda d: os.unlink(os.path.join(d.k, 'remote-dremote.before')),
+                'a copy of remote not UTF-8': lambda d: (d.put('remote-dremote.before', b'skyzfs-remote 1\n\xff\n'),
+                                                         d.put('remote-dremote.after', b'skyzfs-remote 1\n\xff\n')),
+                'no record after': lambda d: os.unlink(os.path.join(d.k, 'record-dremote.txt')),
+        }.items():
+            v, line = got(change, MANIFEST)
+            self.assertEqual(v.get('here_dremote'), 'FAILED', how)
+            self.assertIn('wrote --manifest-out', line, how)
+            self.assertIn('and not read: ', line, how)
+            v, line = got(change, None)
+            self.assertEqual(v, {'here_dremote': 'ERROR'}, how)
+            self.assertIn('not judged', line, how)
 
     def test_a_verdict_stands_where_the_other_name_is_not_shown_to_reach(self):
         # #225's third look, D1: a refusal that wrote --manifest-out, a
