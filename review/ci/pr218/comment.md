@@ -7,7 +7,7 @@
 - **The pin's verdicts are classed right:** `row_token none` is FAILED (exit 1); no token line, or a malformed one, is ERROR (exit 2). An absent or unreadable row never reaches the pin: the course stops at `rowcut` as the rig's error, as it did before this pull request.
 - **The pin's presence and its file reading are not tested** (S1). A plant that never prints the ok line, and one that reads a constant token, each pass all 45 tests. The cache rig has no `EXPECTED` table or list of required lines either, so a kernel run without the line would still end 0. The description lists `nodesc_facts` as not done; the missing ok line is not listed.
 - **#216's items are done.** Each plant of S1, S2 and N1 fails the new or changed tests. One plant survives (N4): it changes the wording only, after three fetches of one cut.
-- **CI:** CI_SUMMARY_PLACEHOLDER
+- **CI:** the cache rig ran all six courses on `ubuntu-26.04` and `ubuntu-26.04-arm`, and `nodesc_row_v3` reads ok with a token on both. The cut-daemon rig and the node B rig are green. When I read the runs, `ci`'s `test` and `unit-arm64` and `coverage` had not finished; read them before the merge.
 
 **How I formed this view.**
 - Base `zfs-topology`. The merge base is ea25fd3; `zfs-topology` is at 1c3ff2e now, a notes commit only.
@@ -200,7 +200,46 @@ So node B cannot read a row it wrote, a row from another course, or a row from a
 
 ---
 
-CI_SECTION_PLACEHOLDER
+### CI at 1744562, read job by job (from the job logs; the summaries are not served by the API)
+
+Every rig job built the merge 325b089: this head merged into ea25fd3. The cache rig built `skyzfsd` from that checkout (no `daemon_ref`), so it is #212's daemon, which writes version 3.
+
+**Cache rig, run 47249057358:**
+
+| image | cput, cpend, cswap, cadv | ckill | cnodesc | `nodesc_row_v3` | worst exit |
+|---|---|---|---|---|---|
+| ubuntu-26.04 | 16 ok, 1 INFO, CAUGHT 1 each | 14 ok, 3 INFO, CAUGHT 1 | 6 ok, 1 INFO | ok, token `f892e68cb9b9` | 0 |
+| ubuntu-26.04-arm | the same | the same | the same | ok, token `243efc9bb70e` | 0 |
+
+- **Each CAUGHT is the control `ctl_whole_base`.** No line is FAILED, ERROR or missing.
+- **The pin's row on 26.04 is the daemon's.** I read `cnodesc/c/` in the artifact:
+  - `nodesc-row.txt` names head `58113bc9…` (generation 11), the seed's head being `cf4b3019…` (generation 7);
+  - its row's state is `d43b9d5e…`, the seed's `3225728b…`;
+  - `row_commit` is head, and `row_token` is `f892e68cb9b996a672978bae8e964193`;
+  - `nodesc-before.txt` says `uploaded 4`, `upload_state idle`, `cuts_held 0`.
+- **The data S1's control and S4's pin would read is there.**
+  - In all six courses, `seed-row.txt` says `row_token none`.
+  - In the five kill courses, `kill-row.txt` and `end-row.txt` each carry a token, and all ten differ.
+
+**The other runs:**
+- **Cut-daemon rig, run 47249057242:**
+  - `ubuntu-26.04` recorded all 15 courses, worst exit 0, with no FAIL, ERROR or DIFFERS (PASS 160, CAUGHT 141, SAME 69, INFO 108).
+  - `ubuntu-26.04-upload`, the job that runs the watcher and the changed `daemons_fetches`, passed all eight upload courses (life, umoved, urow, ukill, ulease, ulost, uv1, uv1moved). Every `upload_*` line PASSed, worst exit 0, with no FAIL, ERROR or DIFFERS.
+  - `ubuntu-26.04-arm` is green.
+- **Node B rig:** both images green.
+- **`ci`:**
+  - `lint` is green: fmt; clippy `--workspace --all-targets` and with each feature; doc; `test_cache_check` 45, `test_cut_daemon_main` 43, `test_cut_watch` 17, `test_agent_bound_check` 85, `test_cut_daemon_check` 104; `test_cache_record.sh`, `test_cut_record.sh` and `test_bound_record.sh`.
+  - `shellcheck`, `s3-backends` and `chart-lint` are green.
+  - **`test`, `unit-arm64` and `coverage` were still running when I read the runs.** `test` is the one that runs the new node B tests in CI.
+- **`e2e-tier-a`:** green.
+
+**What was cancelled, and why that is right.** The author's comment lists it: the push runs, and on the pull request the agent, daemon, replay, cut (reference), publish and restore rigs and the kernel probe. I agree that none of them runs what changed:
+- `daemons_fetches` and `upload_lines` are used by `cut_daemon_check` alone. The publish and agent checks import only `parse_log`, `read_row`, `read_marks` and `records_of`.
+- `agent_bound_check.py` changes only in a premise's ERROR text, and its suite runs in `ci`'s `lint`.
+- `bound-record.sh` changes only in comments.
+- I also ran `test_publish_check` and `test_publish_check_main` locally, since their logic job was cancelled: both OK.
+
+**Codex** had posted nothing on #218 when I read it.
 
 ---
 
