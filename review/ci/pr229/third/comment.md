@@ -58,11 +58,46 @@ VERDICT
 
 ### 5. Plants, one at a time, at a600cc1
 
-PLANTS
+**27 plants, each run alone against `test_cut_check`, `test_cut_daemon_check` and `test_cut_daemon_main`: all 27 caught.**
+
+- **S5's rule**, ten plants. All are caught by `test_a_session_whose_every_group_was_excused_fails`:
+  - be2a66d's rule back (fail only with a cut);
+  - the rule removed (the session judged like any other, so no cut passes);
+  - an all-excused session made the rig's error;
+  - an all-excused session passing;
+  - the rule only for a single group that wrote;
+  - the rule only without a cut. A cut then goes to the comparison, which also fails, so only the words differ;
+  - the rule also failing a session with one committed group;
+  - the window of an all-excused session from the committed groups;
+  - the empty check on the committed groups;
+  - no empty check at all.
+- **S4**, two plants. Both are caught by `test_a_committed_row_without_its_writes_is_the_rigs_error`:
+  - the daemon `main` swallows the read error (it survived at be2a66d);
+  - the daemon `main` drops the file name from the error.
+- **The window and `wrote`**, nine plants, as in the second look:
+  - the window from the committed groups only, or only its low end, or only its high end;
+  - `outside_kstat` ignoring `wrote`;
+  - `wrote` without the excused groups;
+  - either `main` judging `sessions` without `wrote`;
+  - the controls judged without `wrote`;
+  - the daemon `main` setting `wrote` to the trimmed kstats.
+- **`sessions_excused`**, six plants:
+  - `ok` always true;
+  - `ok` only under `any`;
+  - `slog` given `none`;
+  - `multihost` given `any`;
+  - DIFFERS not failing either `main`.
+
+**Tests at a600cc1:** `test_cut_check` (50), `test_cut_daemon_check` (105), `test_cut_daemon_main` (47), `test_publish_check` (48) and `test_cut_ref` (41): OK. No changed line is longer than 120 characters.
+
+The merge of `zfs-topology` (dd58cd8) brings #228's reguid rig and does not touch the cut rig's files.
 
 ### Findings
 
-FINDINGS
+**None that block, and none I ask to change.**
+
+- S5 is taken as the lead ruled. The rule fails no legitimate session on the 270 real sessions I could judge. It is a FAIL with exit 1, the tests fail when it is removed or weakened, and it leaves the window and the excused-group rules as they were.
+- S4, N3 and N5 are taken. N4's case cannot arise today (part 4). O1 is recorded and goes to the next cut rig package.
 
 ### What I could not verify
 

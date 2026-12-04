@@ -146,7 +146,22 @@ Each was made alone in 249c994's `cut-record.sh`, run against `test_cut_record.s
 
 ### The cut rig's tables
 
-CUT_RIG_SECTION
+This is the first cut rig run to end since f5a21bc. The ones at 5b1341d and 3fca6a9 were cancelled by the next push: 3fca6a9's at 13:21, after its kernel jobs had run 27 minutes. I read run [47342863518](https://github.com/skyzfs/skyzfs/actions/runs/47342863518) from its four artifacts, with the head's `cut_summary.py`:
+
+| image | job ended | recordings | `slog`'s `sessions` | busy exports |
+|---|---|---|---|---|
+| ubuntu-26.04-arm | 13:52, green | 10, all checked, exit 0 | PASS, 25 of 31 cuts | none |
+| ubuntu-26.04 | 13:54, **red** | 10, all checked; `slog` exit 1, the rest 0 | **FAIL** | none |
+| ubuntu-24.04-arm | 13:59, green | 10, all checked, exit 0 | PASS, 23 of 29 | none |
+| ubuntu-24.04 | 14:00, green | 10, all checked, exit 0 | PASS, 24 of 30 | none |
+
+- **There is no other FAIL, ERROR, NOT JUDGED or NOT CHECKED line on any image.** On ubuntu-26.04, `slog`'s other lines pass, `cuts` with 30 of 30.
+- **The failure is f4ed019's flake again, not this commit.**
+  - **The line:** "session 2: the cuts give 21 groups, the kstat 22 committed; first difference at 9: cuts [30, 31, 33, 34, 35], committed [30, 31, 32, 33, 34]".
+  - **Group 32** in that session's `txgs` kstat is committed, with `ndirty 0`, `nwritten 8192` and `writes 1`. That is the shape group 40 had at f4ed019, and it is the only such group in the four `slog` records.
+  - **The data device's record** between group 31's cut (record 852) and group 33's (record 900) holds 46 writes and 446,464 bytes. That is group 33's kstat alone, and the same count for group 31 matches its kstat exactly. So group 32's one 8 KiB write never reached the data device, as testing [showed](https://github.com/skyzfs/skyzfs/pull/226#issuecomment-7409146613) for group 40. It is most likely a ZIL block on the log device, and `committed_txgs` in `cut_check.py` counts it as a commit.
+  - **This pull request does not touch** `cut_check.py` or the `slog` course. 249c994 changes only the busy course's functions and their tests.
+- **It is the second time today.** The cut rig's runs on this pull request that ended today had 28 kernel jobs. Two failed, both on this line: f4ed019 on ubuntu-24.04 ([47311708750](https://github.com/skyzfs/skyzfs/actions/runs/47311708750)), and this run on ubuntu-26.04. Testing put the first at one in about 30 green runs. The proxy's fix is to come in a package of its own, on the lead's word. Until then, any cut rig run can show this.
 
 ### CI at 249c994
 
