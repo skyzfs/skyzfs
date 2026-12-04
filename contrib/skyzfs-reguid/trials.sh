@@ -152,7 +152,10 @@ trial() {
 				>"$dir/create2.txt" 2>&1
 			echo "$case create under strace: status $?"
 			cat "$dir/create2.txt"
-			tail -n 60 "$dir/create.strace"
+			# The devices' calls, the calls that failed and where the
+			# abort was raised; not the threads' deaths that follow it.
+			grep -E '/dev/|ioctl|= -1 E|tgkill|SIGABRT|^[0-9]+ +write\(2,' "$dir/create.strace" |
+				grep -v 'killed by SIGABRT' | tail -n 150
 		fi
 		return 1
 	fi
