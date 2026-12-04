@@ -1051,6 +1051,12 @@ is "busy_check: begun before the clear and returned after its first mark is neit
     "exported by a try begun 2.0 s before th|exported 0.9"
 # N10: a clear's mark that is not a number is no time, not a PASS.
 # 1e2 is a number to awk (100) and would pass as a clear before the try.
+# D12 (the review of #226; Codex on 249c994): the holder's marks out of
+# order show no order. Codex's case: a clear begun at 105.0 whose return
+# reads 102.5, and an export from 103.0 to 104.0 that would otherwise pass.
+is "busy_check: the holder's marks out of order are the rig's error" \
+    "$(BUSY_AT=101.0 BUSY_BACK=102.0 BUSY_EXPORT_AT=103.0 busy_case o1 1 100.0 102.5 104.0 105.0)|$(busy_case o2 2 105.95 106.0 107.2 105.9 >/dev/null; sed -n 2p "$T/busy/o2/results.tsv" | cut -f1-3 | cut -c1-60)" \
+    "2|busy_refused:PASS busy_after_release:ERROR busy_record:INFO |busy_after_release	ERROR	the holder's marks are out of order"
 is "busy_check: an empty or non-numeric busy-released is no time" \
     "$(busy_case x 2 100.0 '' 107.2 106.0 >/dev/null; sed -n 2p "$T/busy/x/results.tsv" | cut -f1-3 | cut -c1-34)|$(busy_case x2 2 100.0 1e2 107.2 106.0 >/dev/null; sed -n 2p "$T/busy/x2/results.tsv" | cut -f1-3 | cut -c1-34)" \
     "busy_after_release	ERROR	no time (|busy_after_release	ERROR	no time ("
@@ -1109,13 +1115,15 @@ is "busy_check: a refusal that returned before it began is not inside the hold" 
 is "busy_check: refusals that all returned before they began are the rig's error" \
     "$(BUSY_AT="107.0" BUSY_BACK="101.0" busy_case w 1 100.0 106.0 108.5)" \
     "2|busy_refused:ERROR busy_after_release:PASS busy_record:INFO "
-# MESSAGE RELEASED [TRY_AT [RETURNED_AT]]: busy_failed's status and
-# verdict; the clear returned at 106.0, the last try began at TRY_AT
-# (107.0 by default) and returned at RETURNED_AT (108.0).
+# MESSAGE RELEASED [TRY_AT [RETURNED_AT [RELEASING]]]: busy_failed's
+# status and verdict; the clear began at RELEASING (105.9) and returned at
+# 106.0, the last try began at TRY_AT (107.0 by default) and returned at
+# RETURNED_AT (108.0).
 busy_hook() {
     local d=$T/busy/h
     rm -rf "$d"; mkdir -p "$d"
     [ "$2" = - ] || echo 106.0 > "$d/busy-released"
+    [ "$2" = - ] || [ "${5-105.9}" = - ] || echo "${5-105.9}" > "$d/busy-releasing"
     (
         # shellcheck disable=SC2034 # read by the eval'd function
         # The last try's return (the review of #226, N9): set as
@@ -1143,14 +1151,20 @@ is "busy_failed: a last try begun before the clear returned, or at an unknown ti
 is "busy_failed: a last try that returned before it began, or at no known time: the rig's error" \
     "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 106.5)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 '')/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 107.0)" \
     "2|/2|/1|busy_exported"
-# A clear's time that is not a number (the fifth argument replaces it).
+# D12 (the review of #226; Codex on 249c994): a clear marked as returned
+# before it began, or with no mark of its start, shows no order.
+is "busy_failed: a clear that returned before it began, or with no start: the rig's error" \
+    "$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 106.5)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 -)/$(busy_hook "zpool export skzcut failed (status 1, still busy after 5 refusals)" yes 107.0 108.0 106.0)" \
+    "2|/2|/1|busy_exported"
+# A clear's time that is not a number, all else as a verdict needs (N12).
 busy_hook_x() {
     local d=$T/busy/h
     rm -rf "$d"; mkdir -p "$d"
     echo x > "$d/busy-released"
+    echo 105.9 > "$d/busy-releasing"
     (
         # shellcheck disable=SC2034 # read by the eval'd function
-        POOL=skzcut RDIR=$d EXPORT_TRY_AT=107.0
+        POOL=skzcut RDIR=$d EXPORT_TRY_AT=107.0 EXPORT_RETURNED_AT=108.0
         eval "$bfail"
         rc=0; busy_failed "$1" || rc=$?
         echo "$rc"

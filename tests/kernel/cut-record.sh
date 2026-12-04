@@ -2389,11 +2389,13 @@ busy_failed() {
     case $1 in
     "zpool export $POOL failed (status "*", still busy after "*" refusals)")
         # A try that returned before it began (a clock stepped back)
-        # shows no order, as in busy_check (the review of #226, D11).
+        # shows no order, as in busy_check (the review of #226, D11), nor
+        # does a clear whose return is marked before its start (D12).
         if [ -s "$RDIR/busy-released" ] \
-            && awk -v r="$(cat "$RDIR/busy-released")" -v t="${EXPORT_TRY_AT:-}" -v e="${EXPORT_RETURNED_AT:-}" \
+            && awk -v q="$(cat "$RDIR/busy-releasing" 2>/dev/null)" -v r="$(cat "$RDIR/busy-released")" \
+                -v t="${EXPORT_TRY_AT:-}" -v e="${EXPORT_RETURNED_AT:-}" \
                 'BEGIN { n = "^[0-9]+(\\.[0-9]+)?$"
-                         exit !(r ~ n && t ~ n && e ~ n && r + 0 < t + 0 && t + 0 <= e + 0) }'; then
+                         exit !(q ~ n && r ~ n && t ~ n && e ~ n && q + 0 <= r + 0 && r + 0 < t + 0 && t + 0 <= e + 0) }'; then
             printf 'busy_exported\t%s, still refused after the holder let go\n' "$1" >> "$RDIR/verdicts.tsv"
             return 1
         fi ;;
@@ -2461,6 +2463,13 @@ busy_check() {
     if [ "$held" = none ] || [ "$releasing" = none ] || [ "$released" = none ] || [ "$exported" = none ]; then
         printf 'busy_after_release\tERROR\tno time (held %s, releasing %s, released %s, exported %s, begun %s)\n' \
             "$held" "$releasing" "$released" "$exported" "$began" >> "$d/results.tsv"
+        rc=2
+    elif ! awk -v h="$held" -v q="$releasing" -v r="$released" 'BEGIN { exit !(h + 0 <= q + 0 && q + 0 <= r + 0) }'; then
+        # The holder's three marks come from date: out of order (a clock
+        # stepped back) they show nothing about the retry (the review of
+        # #226, D12; Codex on 249c994).
+        printf 'busy_after_release\tERROR\tthe holder'"'"'s marks are out of order (held %s, releasing %s, released %s): they show no order, the rig'"'"'s error\n' \
+            "$held" "$releasing" "$released" >> "$d/results.tsv"
         rc=2
     elif [ -n "$backward" ]; then
         printf 'busy_after_release\tERROR\tthe successful try returned before it began (begun %s, returned %s): its times show no order, the rig'"'"'s error\n' \
