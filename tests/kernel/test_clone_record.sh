@@ -204,7 +204,7 @@ is "clrefuse: othersnap asks ct2 under the name of ct's clone made first" \
 
 # The wiring.
 is "cut-record.sh names the clone courses" "$(sed -n 's/^CLONE_NAMED="\(.*\)"$/\1/p' "$CUT")" "clplain clkill clrefuse"
-is "cut-record.sh knows them with the uploads" "$(grep -c '^\[ "\$UPLOAD" != 1 \] || .*KNOWN=.* \$CLONE_NAMED"; }$' "$CUT")" 1
+is "cut-record.sh knows them with the uploads" "$(grep -c '^\[ "\$UPLOAD" != 1 \] || .*KNOWN=.* \$CLONE_NAMED\( \$[A-Z_]*\)*"; }$' "$CUT")" 1
 is "cut-record.sh sources clone-record.sh after cache-record.sh" \
     "$(grep -nE '^\. "\$HERE/(cache|clone)-record.sh"$' "$CUT" | cut -d: -f2 | tr '\n' ' ')" \
     '. "$HERE/cache-record.sh" . "$HERE/clone-record.sh" '
