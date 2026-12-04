@@ -322,13 +322,19 @@ export_pool() {
     session_end
     for w in $EXPORT_WAITS ""; do
         rc=0
-        lim 120 zpool export "$POOL" 2> "$err" || rc=$?
+        # In C, so that the refusal's words are zpool's own (the review
+        # of #222, N2).
+        lim 120 env LC_ALL=C zpool export "$POOL" 2> "$err" || rc=$?
         cat "$err" >&2
         [ "$rc" != 0 ] || return 0
         # The export's own refusal, word for word: an unmount's "pool or
         # dataset is busy" is another failure (the review of #222, S1).
         if [ -z "$w" ] || ! grep -qxF "cannot export '$POOL': pool is busy" "$err"; then
-            [ "$n" = 0 ] || rc="$rc, busy $n times before"
+            case $n in
+            0) ;;
+            1) rc="$rc, after one busy refusal" ;;
+            *) rc="$rc, after $n busy refusals" ;;
+            esac
             rig_error "zpool export $POOL failed (status $rc)"
         fi
         n=$((n + 1))
@@ -351,12 +357,19 @@ export_held() {
     local mounts m users="" procs
     mounts=$(pool_mounts /proc/mounts | tr '\n' ' ')
     # Only a record: nothing here may end the recording under set -e
-    # (fuser ends 1 where nothing has the mount open; the review of #222,
-    # D1).
+    # (fuser ends 1 on a path that is gone, and lim 124 at its limit; the
+    # review of #222, D1 and N4). A mount point gone by the time it is
+    # looked at is recorded as gone (N5). ps is bounded too: reading a
+    # process's arguments can wait on a process stuck on a suspended pool
+    # (S2).
     for m in $mounts; do
-        users="$users$m: $( { lim 30 fuser -vm "$m" 2>&1 || true; } | tail -n +2 | tr -s ' \t\n' ' ' | cut -c1-300); "
+        if [ -e "$m" ]; then
+            users="$users$m: $( { lim 30 fuser -vm "$m" 2>&1 || true; } | tail -n +2 | tr -s ' \t\n' ' ' | cut -c1-300); "
+        else
+            users="$users$m: gone; "
+        fi
     done
-    procs=$( { ps -eo pid=,etimes=,comm=,args= || true; } | awk '$3 ~ /^(zpool|zfs|zdb|zed)$/' | tr -s ' \n' ' ' | cut -c1-500)
+    procs=$( { lim 30 ps -eo pid=,etimes=,comm=,args= || true; } | awk '$3 ~ /^(zpool|zfs|zdb|zed)$/' | tr -s ' \n' ' ' | cut -c1-500)
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$SESSION" "$1" "$2" "${mounts:-none}" "${users:-none}" "${procs:-none}" \
         >> "$RDIR/export-busy.tsv"
     log "$NAME: export of $POOL busy (try $1), again in $2 s; mounts: ${mounts:-none}; open in them: ${users:-none}; ZFS commands: ${procs:-none}"

@@ -820,21 +820,25 @@ exports() { # STATUS:SAID... (one per failed try, the last try exports) -> the c
         export_held() { echo -n "held $1 $2;" >&3; }
         rig_error() { echo -n "rig_error $*" >&3; exit 2; }
         eval "$expfn"
-        { export_pool 2> /dev/null; echo -n 'done' >&3; } 3>&1
+        { export_pool 2> "$RDIR/said"; echo -n 'done' >&3; } 3>&1
     )
 }
+exports_said() { # as exports -> what export_pool wrote to stderr
+    exports "$@" > /dev/null
+    cat "$T/x/said"
+}
 B="1:cannot export 'p': pool is busy"
-E="lim 120 zpool export p;"
+E="lim 120 env LC_ALL=C zpool export p;"
 is "export_pool: exported at once" "$(exports)" "end;${E}done"
 is "export_pool: busy once, then exported" "$(exports "$B")" "end;${E}held 1 1;sleep 1;${E}done"
 is "export_pool: busy at every try" "$(exports "$B" "$B" "$B" "$B" "$B")" \
-    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}rig_error zpool export p failed (status 1, busy 4 times before)"
+    "end;${E}held 1 1;sleep 1;${E}held 2 2;sleep 2;${E}held 3 4;sleep 4;${E}held 4 8;sleep 8;${E}rig_error zpool export p failed (status 1, after 4 busy refusals)"
 is "export_pool: any other failure is the rig's at once" "$(exports "1:cannot export 'p': no such pool")" \
     "end;${E}rig_error zpool export p failed (status 1)"
 is "export_pool: a time limit is the rig's at once" "$(exports "124:")" \
     "end;${E}rig_error zpool export p failed (status 124)"
 is "export_pool: busy, then another failure" "$(exports "$B" "1:cannot export 'p': I/O error")" \
-    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, busy 1 times before)"
+    "end;${E}held 1 1;sleep 1;${E}rig_error zpool export p failed (status 1, after one busy refusal)"
 # Only the export's own refusal is tried again (the review of #222, S1).
 is "export_pool: an unmount's busy is the rig's at once" \
     "$(exports "1:cannot unmount '/p': pool or dataset is busy")" \
@@ -855,6 +859,7 @@ held=$(
     set -euo pipefail
     RDIR=$T/h; mkdir -p "$RDIR"; POOL=skz-no-such-pool-$$; SESSION=3; NAME=rec
     log() { echo "log $*"; }
+    lim() { shift; "$@"; }
     eval "$heldfn"; eval "$mountsfn"
     export_held 2 4 | sed 's/; ZFS commands: .*//'
     cut -f1-5 "$RDIR/export-busy.tsv"
@@ -873,7 +878,7 @@ held=$(
     RDIR=$T/h2; mkdir -p "$RDIR"; POOL=p; SESSION=1; NAME=rec
     log() { :; }
     eval "$heldfn"
-    pool_mounts() { echo /p; }
+    pool_mounts() { echo /; }
     lim() { shift; "$@"; }
     fuser() { echo "                     USER        PID ACCESS COMMAND"; return 1; }
     ps() { return 1; }
@@ -882,7 +887,32 @@ held=$(
     cut -f1-6 "$RDIR/export-busy.tsv"
 )
 is "export_held: fuser and ps that fail do not end it" "$held" "returned
-1	1	1	/p 	/p: ; 	none"
+1	1	1	/ 	/: ; 	none"
+
+# What export_held records (the review of #222, S4): fuser's users of a
+# mount that is there, "gone" for one that is not, and only the ZFS
+# commands among the processes, each under lim.
+mkdir -p "$T/hm/live"
+# shellcheck disable=SC2034,SC2329
+held=$(
+    set -euo pipefail
+    RDIR=$T/h3; mkdir -p "$RDIR"; POOL=p; SESSION=2; NAME=rec
+    log() { :; }
+    eval "$heldfn"
+    pool_mounts() { printf '%s\n' "$T/hm/live" "$T/hm/gone"; }
+    lim() { echo "lim $2" >> "$RDIR/lims"; shift; "$@"; }
+    fuser() { printf '%s\n' "                     USER        PID ACCESS COMMAND" "$2:   root   4242 ..c.. zfs"; }
+    ps() { printf '%s\n' " 4242 7 zfs zfs list -t snapshot" " 4300 9 bash bash -c sleep" " 4301 2 zpool zpool sync p"; }
+    export_held 1 1
+    cut -f5,6 "$RDIR/export-busy.tsv"
+    sort -u "$RDIR/lims" | tr '\n' ' '
+)
+is "export_held: users, a gone mount, the ZFS commands, each under lim" "$held" \
+    "$T/hm/live: $T/hm/live: root 4242 ..c.. zfs ; $T/hm/gone: gone; 	 4242 7 zfs zfs list -t snapshot 4301 2 zpool zpool sync p 
+lim fuser lim ps "
+
+# zpool's own words reach the log at each try (S4).
+is "export_pool: zpool's refusal is in the log" "$(exports_said "$B")" "cannot export 'p': pool is busy"
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))
