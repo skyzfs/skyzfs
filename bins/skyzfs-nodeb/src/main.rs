@@ -71,9 +71,9 @@
 //! - `move-head`: opens the volume at head, writes one 4 KiB block of
 //!   0x5a bytes at OFFSET (a multiple of 4096), sets the commit's group
 //!   to G or none, and commits: head moves, the row does not;
-//!   `head HEX`. With `--row ROW` (the forms `v1:`, `hex:` and
-//!   `STATE:NUMBER:GROUP:COMMIT`, whose bytes do not depend on the head
-//!   being written) the commit also writes the row, in the same
+//!   `head HEX`. With `--row ROW` (the forms `v1:`, `hex:`,
+//!   `STATE:NUMBER:GROUP:COMMIT` and `STATE:NUMBER:GROUP:COMMIT:TOKEN`,
+//!   whose bytes do not depend on the head being written) the commit also writes the row, in the same
 //!   transaction, and it prints `row set ROW` and `row_commit HEX|none`
 //!   as set-row does: another writer that moves head and leaves a row of
 //!   version 1 in one step (the cut rig's uv1 courses);
@@ -494,8 +494,8 @@ enum RowSpec {
     /// `hex:BYTES`: these bytes, whatever they hold.
     Bytes(Vec<u8>),
     /// `STATE:NUMBER:GROUP`: as `--row`, version 2 with the commit head
-    /// holds when node B reads it; as `--expect-row`, a row of either
-    /// version with this cut.
+    /// holds when node B reads it; as `--expect-row`, a row of any of
+    /// the three versions with this cut.
     Cut([u8; 16], u64, u64),
     /// `STATE:NUMBER:GROUP:COMMIT`: version 2 with this commit;
     /// `STATE:NUMBER:GROUP:COMMIT:TOKEN`: version 3 with this commit and
@@ -848,7 +848,8 @@ async fn move_head(a: &Args) -> Result<u8, String> {
 
 /// move-head's `--row` -> the row's bytes to write with the commit, or
 /// None for no `--row`. Only the forms whose bytes are known before the
-/// commit: `v1:`, `hex:` and `STATE:NUMBER:GROUP:COMMIT`.
+/// commit: `v1:`, `hex:`, `STATE:NUMBER:GROUP:COMMIT` and
+/// `STATE:NUMBER:GROUP:COMMIT:TOKEN`.
 /// `STATE:NUMBER:GROUP` names the head being written, and `none` would
 /// delete the row: both are refused.
 fn move_head_row(r: &str) -> Result<Option<Vec<u8>>, String> {
@@ -858,7 +859,7 @@ fn move_head_row(r: &str) -> Result<Option<Vec<u8>>, String> {
     match row_spec(r)? {
         spec @ (RowSpec::V1(_) | RowSpec::Bytes(_) | RowSpec::WithCommit(_)) => row_value(&spec, None),
         _ => Err(format!(
-            "move-head --row {r}: only v1:, hex: and STATE:NUMBER:GROUP:COMMIT, whose bytes are known \
+            "move-head --row {r}: only v1:, hex: and STATE:NUMBER:GROUP:COMMIT[:TOKEN], whose bytes are known \
              before the commit (STATE:NUMBER:GROUP would name the head being written, and none would \
              delete the row)"
         )),
@@ -1402,11 +1403,12 @@ mod tests {
     use super::*;
 
     /// The review of #134, G3: node B's row codec against the uploader's
-    /// (`skyzfs_upload::row`). Each reads the other's rows of both
-    /// versions as written, and the two refuse the same bytes: each
-    /// version from 0 to 4, and versions whose high byte is not 0 (both
-    /// write the version as a little-endian u16), at every length up to
-    /// 80.
+    /// (`skyzfs_upload::row`). Each reads the other's rows of the three
+    /// versions as written (version 3 with its token, a `cache`
+    /// volume's), and the two refuse the same bytes: each version from 0
+    /// to 5, and versions whose high byte is not 0 (both write the
+    /// version as a little-endian u16), at every length up to 120 (past
+    /// version 3's 82 bytes), with two fillers.
     #[test]
     fn the_row_codec_is_the_uploaders() {
         use skyzfs_local::inplace::CommittedCut;
@@ -1418,6 +1420,7 @@ mod tests {
             ([0xff; 16], 1 << 40, 3 << 50),
         ];
         let commits = [[0u8; 32], [0xab; 32], *b"0123456789abcdef0123456789abcdef"];
+        let tokens = [[0u8; 16], [0xff; 16], *b"a pending token."];
         for (state, number, group) in cuts {
             let cut = CommittedCut {
                 state,
@@ -1443,7 +1446,38 @@ mod tests {
                 };
                 assert_eq!(encode_row(&ours), up);
                 let named = row::decode(&up).expect("the uploader reads node B's row");
-                assert_eq!((named.cut, named.commit), (cut, Some(commit)));
+                assert_eq!(
+                    (named.cut, named.commit, named.token),
+                    (cut, Some(commit), None)
+                );
+                for token in tokens {
+                    // The uploader's row of version 3, read by node B
+                    // with its token.
+                    let up = row::encode_with(&cut, &commit, Some(&token));
+                    assert_eq!(up.len(), ROW_LEN_V3);
+                    let read =
+                        decode_row(&up).expect("node B reads the uploader's row of version 3");
+                    assert_eq!(
+                        (read.state, read.number, read.group, read.commit, read.token),
+                        (state, number, group, Some(commit), Some(token))
+                    );
+                    // Node B's row of version 3: the same bytes, and the
+                    // uploader reads it with its token.
+                    let ours = RowCut {
+                        state,
+                        number,
+                        group,
+                        commit: Some(commit),
+                        token: Some(token),
+                    };
+                    assert_eq!(encode_row(&ours), up);
+                    let named =
+                        row::decode(&up).expect("the uploader reads node B's row of version 3");
+                    assert_eq!(
+                        (named.cut, named.commit, named.token),
+                        (cut, Some(commit), Some(token))
+                    );
+                }
             }
             // Node B's row of version 1 (`v1:`): the uploader reads the
             // cut and no commit.
@@ -1456,7 +1490,7 @@ mod tests {
             });
             assert_eq!(v1.len(), row::ROW_V1_LEN);
             let named = row::decode(&v1).expect("the uploader reads a row of version 1");
-            assert_eq!((named.cut, named.commit), (cut, None));
+            assert_eq!((named.cut, named.commit, named.token), (cut, None, None));
             let read = decode_row(&v1).expect("node B reads a row of version 1");
             assert_eq!(
                 (read.state, read.number, read.group, read.commit),
@@ -1465,20 +1499,39 @@ mod tests {
         }
         assert_eq!(row::ROW_LEN, ROW_LEN_V2);
         assert_eq!(row::ROW_V1_LEN, ROW_LEN_V1);
-        // The bytes one refuses, the other refuses too.
-        for version in [0u16, 1, 2, 3, 4, 0x0101, 0x0102, 0x0201, 0x0202, 0xffff] {
-            for len in 0..=80usize {
-                let mut b: Vec<u8> = (0..len).map(|k| (k * 37 + 11) as u8).collect();
-                if len >= 2 {
-                    b[..2].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(row::ROW_TOKEN_LEN, ROW_LEN_V3);
+        assert_eq!(row::ROW_VERSION_TOKEN, 3);
+        // The bytes one refuses, the other refuses too; each reads a
+        // version at its own length only.
+        let versions = [
+            0u16, 1, 2, 3, 4, 5, 0x0100, 0x0101, 0x0102, 0x0103, 0x0201, 0x0202, 0x0301, 0x0302,
+            0xffff,
+        ];
+        let fillers: [fn(usize) -> u8; 2] = [|k| (k * 37 + 11) as u8, |_| 0xff];
+        let mut read = 0;
+        for version in versions {
+            for fill in fillers {
+                for len in 0..=120usize {
+                    let mut b: Vec<u8> = (0..len).map(fill).collect();
+                    if len >= 2 {
+                        b[..2].copy_from_slice(&version.to_le_bytes());
+                    }
+                    let ours = decode_row(&b).is_some();
+                    assert_eq!(
+                        ours,
+                        row::decode(&b).is_ok(),
+                        "version {version}, {len} bytes"
+                    );
+                    let at_its_length = matches!(
+                        (version, len),
+                        (1, ROW_LEN_V1) | (2, ROW_LEN_V2) | (3, ROW_LEN_V3)
+                    );
+                    assert_eq!(ours, at_its_length, "version {version}, {len} bytes");
+                    read += usize::from(ours);
                 }
-                assert_eq!(
-                    decode_row(&b).is_some(),
-                    row::decode(&b).is_ok(),
-                    "version {version}, {len} bytes"
-                );
             }
         }
+        assert_eq!(read, 3 * fillers.len());
     }
 
     fn args(s: &str) -> Vec<String> {
@@ -2052,9 +2105,20 @@ mod tests {
             v2.as_deref().and_then(decode_row).and_then(|r| r.commit),
             Some([0xef; 32])
         );
+        // The five-field form: version 3, its 82 bytes known before the
+        // commit too.
+        let t = "0a".repeat(16);
+        let v3 = move_head_row(&format!("{s}:3:40:{c}:{t}"))
+            .expect("a named commit and token are taken");
+        assert_eq!(v3.as_ref().map(Vec::len), Some(ROW_LEN_V3));
+        assert_eq!(
+            v3.as_deref().and_then(decode_row).and_then(|r| r.token),
+            Some([0x0a; 16])
+        );
         for r in [format!("{s}:3:40"), "none".to_string()] {
             let err = move_head_row(&r).expect_err("refused");
             assert!(err.contains("only v1:"), "{err}");
+            assert!(err.contains("STATE:NUMBER:GROUP:COMMIT[:TOKEN]"), "{err}");
         }
         assert!(move_head_row("none")
             .unwrap_err()
