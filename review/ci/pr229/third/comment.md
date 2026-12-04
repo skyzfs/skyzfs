@@ -6,7 +6,7 @@ VERDICT
 
 ### 1. S5's rule in `session_verdicts`
 
-- **What it does** (`cut_check.py:316-335`).
+- **What it does** (`cut_check.py:320-331`).
   - A session with a group that wrote but none counted as committed (`want` empty, `span` not) is now `(k, False, …)`, with or without a cut in the window: "session K: no group counted as committed (groups A..B wrote), and N cuts in their window; a create or import commits one".
   - The window is still the groups that wrote. A session where no group wrote at all is still the rig's error (`None`), as before.
 - **It is a FAIL, not the rig's error.** Both `main`s raise `RigError` only on `None`. They put `False` into `bad`, write `sessions FAIL` and set exit 1 (`cut_check.py:882-893`, `cut_daemon_check.py:2316-2326`).
