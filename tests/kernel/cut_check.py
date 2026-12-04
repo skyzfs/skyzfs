@@ -24,7 +24,11 @@ claim that a cut's group cannot err high for a publish rests on it.
 And for each session of the pool (cut-record.sh's marks): the groups of
 the cuts whose uberblock write falls in the session equal, in order, the
 groups the pool's `txgs` kstat says were committed in it (those up to
-the kstat's last; the export's own come after it was read).
+the kstat's last; the export's own come after it was read). A group
+counts as committed when it wrote at least 4 times, one write for each
+of an uberblock's four labels; the kstat's counts include a log
+device's, and a committed group that wrote fewer times is named in
+obs_sessions_excused and left out (kstat_groups; run 47311708750).
 
 With LOG_DEVICE_IMAGE (the recording `slog`, the product's layout of
 design §6.1: a log device on another device, not recorded), every
@@ -159,17 +163,57 @@ class RigError(Exception):
     pass
 
 
-def committed_txgs(text):
-    """The `txgs` kstat -> the groups in state C that wrote to the pool
-    (nwritten above 0), in order. ZFS 2.4 commits groups that wrote
-    nothing and writes no uberblock for them (run 43631961753: in every
-    session the cuts were exactly the committed groups that wrote)."""
-    out = []
+# The fewest writes of a group that wrote its uberblock: one to each of
+# the four labels of a data leaf.
+UBERBLOCK_WRITES = 4
+
+
+def kstat_groups(text):
+    """The `txgs` kstat -> (committed, excused). committed: the groups in
+    state C that wrote to the pool (nwritten above 0) with at least
+    UBERBLOCK_WRITES writes, in order. excused: [(group, nwritten,
+    writes)] of the groups in state C that wrote with fewer.
+
+    ZFS 2.4 commits groups that wrote nothing and writes no uberblock for
+    them (run 43631961753: in every session the cuts were exactly the
+    committed groups that wrote). The kstat's counts are the whole
+    pool's, a log device's included: in run 47311708750 (slog, ubuntu-
+    24.04) group 40 wrote 8192 bytes in one write, to the log device,
+    and no uberblock. A group that writes its uberblock writes it to the
+    four labels of a data leaf (vdev_config_sync; a log device is never
+    chosen): of the 1886 committed groups that wrote in that run's four
+    images, every other one made 4 writes or more, and multihost's
+    groups that wrote only their uberblock made exactly 4.
+
+    This is a proxy, weaker than knowing where each write went: a group
+    that wrote 4 times or more to a log device alone would still count,
+    and the line obs_sessions_excused names every group left out, so
+    that a repeat is seen (the lead's terms on #226)."""
+    committed, excused = [], []
     for line in text.splitlines():
         f = line.split()
-        if len(f) >= 6 and f[0].isdigit() and f[2] == 'C' and f[5].isdigit() and int(f[5]) > 0:
-            out.append(int(f[0]))
-    return out
+        if len(f) >= 8 and f[0].isdigit() and f[2] == 'C' and f[5].isdigit() and int(f[5]) > 0:
+            if f[7].isdigit() and int(f[7]) >= UBERBLOCK_WRITES:
+                committed.append(int(f[0]))
+            else:
+                excused.append((int(f[0]), int(f[5]), int(f[7]) if f[7].isdigit() else None))
+    return committed, excused
+
+
+def committed_txgs(text):
+    """The committed groups of kstat_groups."""
+    return kstat_groups(text)[0]
+
+
+def excused_line(excused):
+    """obs_sessions_excused: {session: [(group, nwritten, writes)]} ->
+    (key, verdict, words)."""
+    named = [f'session {k} group {g}: {nw} bytes in {w if w is not None else "?"} write{"" if w == 1 else "s"}'
+             for k, groups in sorted(excused.items()) for g, nw, w in groups]
+    return ('obs_sessions_excused', 'INFO',
+            (f'{len(named)} committed group{"" if len(named) == 1 else "s"} that wrote, with fewer than '
+             f'{UBERBLOCK_WRITES} writes (no uberblock\'s four labels), not counted as committed: ' + '; '.join(named))
+            if named else f'none: every committed group that wrote made {UBERBLOCK_WRITES} writes or more')
 
 
 def marks_of(records, kind):
@@ -769,12 +813,13 @@ def main():
         if failures or not ok or not stale_ok:
             rc = 1
         # The sessions against the kstat.
-        kstats = {}
+        kstats, excused = {}, {}
         for fn in os.listdir(rdir):
             m = re.fullmatch(r'txgs-(\d+)\.txt', fn)
             if m:
                 with open(os.path.join(rdir, fn)) as f:
-                    kstats[int(m.group(1))] = committed_txgs(f.read())
+                    kstats[int(m.group(1))], excused[int(m.group(1))] = kstat_groups(f.read())
+        put(*excused_line(excused))
         sv = session_verdicts(cs, ck.records, kstats)
         if any(ok is None for _, ok, _ in sv):
             raise RigError('; '.join(d for _, ok, d in sv if ok is None))

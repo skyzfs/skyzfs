@@ -17,8 +17,8 @@ import cut_check  # noqa: E402
 KSTAT = """18 0 0x01 4 448 1234 5678
 txg      birth            state ndirty       nread        nwritten     reads    writes   otime        qtime        wtime        stime
 3        500              C     0            0            0            0        0        100          10           10           10
-4        1000             C     0            0            4096         0        1        100          10           10           10
-5        2000             C     0            0            8192         0        2        100          10           10           10
+4        1000             C     0            0            16384        0        4        100          10           10           10
+5        2000             C     0            0            311296       0        28       100          10           10           10
 6        3000             S     0            0            4096         0        1        100          10           0            0
 """
 
@@ -145,9 +145,32 @@ class Kimport(unittest.TestCase):
         self.assertEqual(calls[-1], 'losetup -d')
 
 
+# Run 47311708750, slog on ubuntu-24.04, session 2: group 40's one write
+# of 8192 bytes went to the log device, and it wrote no uberblock.
+KSTAT_SLOG = """txg      birth            state ndirty       nread        nwritten     reads    writes   otime        qtime        wtime        stime
+39       1162408940850    C     933888       0            507904       0        59       139224629    2313         14677        2875904
+40       1162548165479    C     0            0            8192         0        1        2907690      1683         9454         119248
+41       1162551073169    C     933888       0            471040       0        43       144255       1182         12885        2695594
+"""
+
+
 class Kstat(unittest.TestCase):
     def test_committed_groups_that_wrote_only(self):
         self.assertEqual(cut_check.committed_txgs(KSTAT), [4, 5])
+
+    def test_a_group_with_fewer_writes_than_an_uberblocks_labels_is_excused(self):
+        # The lead's terms on #226: 4 writes or more to count as committed,
+        # and the groups left out named.
+        self.assertEqual(cut_check.kstat_groups(KSTAT_SLOG), ([39, 41], [(40, 8192, 1)]))
+        self.assertEqual(cut_check.kstat_groups(KSTAT), ([4, 5], []))
+        three = KSTAT.replace('16384        0        4  ', '12288        0        3  ')
+        self.assertEqual(cut_check.kstat_groups(three), ([5], [(4, 12288, 3)]))
+        key, verdict, words = cut_check.excused_line({1: [], 2: [(40, 8192, 1)]})
+        self.assertEqual((key, verdict), ('obs_sessions_excused', 'INFO'))
+        self.assertEqual(words, '1 committed group that wrote, with fewer than 4 writes (no uberblock\'s four labels), '
+                                'not counted as committed: session 2 group 40: 8192 bytes in 1 write')
+        self.assertEqual(cut_check.excused_line({1: [], 2: []})[2],
+                         'none: every committed group that wrote made 4 writes or more')
 
 
 class Sessions(unittest.TestCase):
@@ -168,6 +191,16 @@ class Sessions(unittest.TestCase):
         v = cut_check.session_verdicts(cs, self.records, {1: [4, 5], 2: [9]})
         self.assertEqual([ok for _, ok, _ in v], [False, True])
         self.assertIn('first difference at 1', v[0][2])
+
+    def test_the_excused_group_does_not_fail_the_session(self):
+        # Run 47311708750's slog: cuts at 39 and 41 and none at 40, whose
+        # one write went to the log device.
+        cs = [cut(1, 4, 1), cut(2, 39, 7), cut(3, 41, 8)]
+        every = [int(line.split()[0]) for line in KSTAT_SLOG.splitlines()[1:]]
+        v = cut_check.session_verdicts(cs, self.records, {1: [4], 2: every})
+        self.assertEqual([ok for _, ok, _ in v], [True, False])
+        v = cut_check.session_verdicts(cs, self.records, {1: [4], 2: cut_check.committed_txgs(KSTAT_SLOG)})
+        self.assertEqual([ok for _, ok, _ in v], [True, True])
 
     def test_a_group_missed_fails(self):
         cs = [cut(1, 4, 1), cut(2, 9, 7)]
@@ -454,6 +487,18 @@ def control_lines(t, key):
             and isinstance(n.targets[0], ast.Subscript) and isinstance(n.targets[0].value, ast.Name)
             and n.targets[0].value.id == 'got' and isinstance(n.targets[0].slice, ast.Constant)
             and n.targets[0].slice.value == key]
+
+
+class ExcusedWiring(unittest.TestCase):
+    def test_main_puts_the_excused_groups_from_the_kstats_it_judges(self):
+        # The lead's terms on #226: each excused group is named in a line.
+        t = tree(cut_check.main)
+        self.assertEqual([names(c) for c in calls(t, 'kstat_groups')], [['kstat_groups', 'f']])
+        self.assertEqual(calls(t, 'committed_txgs'), [], 'a kstat read without its excused groups')
+        line = calls(t, 'excused_line')
+        self.assertEqual([names(c) for c in line], [['excused_line', 'excused']])
+        put = [c for c in calls(t, 'put') if any(a is line[0] for a in ast.walk(c))]
+        self.assertEqual(len(put), 1, 'excused_line is not put')
 
 
 def assert_pick_wiring(tc, func, key, cut_name):

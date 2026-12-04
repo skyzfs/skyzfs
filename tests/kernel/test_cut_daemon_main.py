@@ -188,7 +188,10 @@ def run_in(d, text, marks, records, read, dev, cs, status, name, tamper_kstat, a
         if tamper_kstat:
             groups = tamper_kstat(k, groups)
         with open(os.path.join(d, f'txgs-{k}.txt'), 'w') as f:
-            f.write(''.join(f'{g} 0 C 0 0 1\n' for g in groups))
+            # A group that wrote its uberblock: four writes, one a label.
+            # tamper_kstat may give (group, writes) for one that did not.
+            rows = [g if isinstance(g, tuple) else (g, 4) for g in groups]
+            f.write(''.join(f'{g} 0 C 0 0 {4096 * w} 0 {w} 0 0 0 0\n' for g, w in rows))
     argv = [cdc.__file__, as_name or name, d, log, '-', str(dev)]
     if held is None:
         rc = subprocess.run([sys.executable, '-I', '-B'] + argv, capture_output=True, text=True).returncode
@@ -319,6 +322,19 @@ class Main(unittest.TestCase):
         rc, lines = recording(tamper_kstat=lambda k, groups: groups + [groups[-1] + 1] if k == 1 else groups)
         self.assertEqual(lines['sessions'][0], 'FAIL', lines['sessions'])
         self.assertEqual(rc, 1)
+
+    def test_a_group_that_wrote_fewer_times_than_an_uberblocks_labels(self):
+        # The lead's terms on #226: such a group is excused and named, and
+        # the session is held against the others.
+        rc, lines = recording(tamper_kstat=lambda k, groups: groups + [(groups[-1] + 1, 1)] if k == 1 else groups)
+        self.assertEqual(lines['sessions'][0], 'PASS', lines['sessions'])
+        self.assertEqual(lines['obs_sessions_excused'][0], 'INFO')
+        self.assertIn('session 1 group ', lines['obs_sessions_excused'][1])
+        self.assertIn(': 4096 bytes in 1 write', lines['obs_sessions_excused'][1])
+        self.assertEqual(rc, 0)
+        rc, lines = recording()
+        self.assertEqual(lines['obs_sessions_excused'][1],
+                         'none: every committed group that wrote made 4 writes or more')
 
     def test_cut_numbers(self):
         rc, lines = recording(numbered(lambda k: k))

@@ -170,7 +170,9 @@ it is placed when that one runs it). Then:
   `mark-kept` (the mark kept on a created device), caught in takeover,
   which makes a mark wait across each (zfs_nocacheflush, between the
   marks `noflush-begin` and `noflush-end`; the groups synced there that
-  the reference cuts not are left out of `sessions`, obs_noflush_groups).
+  the reference cuts not are left out of `sessions`, obs_noflush_groups;
+  so is a committed group that wrote fewer than 4 times, as the cut
+  rig counts them, obs_sessions_excused).
 A cut counted and killed before its line was written is the rig's
 error (the next instance's number says so); a log with more than one
 instance and no holder is the rig's error too.
@@ -2302,12 +2304,13 @@ def main():
             raise RigError(f'{len(instances)} instances of the daemon and no holder: only a recording that holds '
                            'cuts starts the daemon again')
         # What ZFS says it synced, as the cut rig holds the reference to it.
-        kstats = {}
+        kstats, excused = {}, {}
         for fn in os.listdir(rdir):
             m = re.fullmatch(r'txgs-(\d+)\.txt', fn)
             if m:
                 with open(os.path.join(rdir, fn)) as f:
-                    kstats[int(m.group(1))] = cut_check.committed_txgs(f.read())
+                    kstats[int(m.group(1))], excused[int(m.group(1))] = cut_check.kstat_groups(f.read())
+        put(*cut_check.excused_line(excused))
         kstats, left = noflush_kstats(kstats, records, taken, cs)
         if left:
             put('obs_noflush_groups', 'INFO', f'groups {left} were synced with no flush and are not cut, by the '
