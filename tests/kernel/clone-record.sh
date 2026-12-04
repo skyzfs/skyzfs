@@ -77,7 +77,8 @@
 #   dremote, dnoplace), absent where it held none;
 # - of-LABEL.txt, log-LABEL.txt(.rc), pins-LABEL.txt: node B's clone-of
 #   and log of the clone, and the pins of snap/ct, after it (dremote-0:
-#   before the run dremote);
+#   before the run dremote); of-dremote-ep.txt and .rc: clone-of of
+#   manback's clone through the other name of the endpoint, before it;
 #   of-source.txt: clone-of of cut-NAME (its id);
 # - snaprow-ct.txt, manifest-ct.bucket: node B's snap-row of ct and the
 #   manifest it read; seed-row.txt; source-row-end.txt;
@@ -453,7 +454,7 @@ rec_clkill() {
     fi
 }
 rec_clrefuse() {
-    local good ep
+    local good ep ep_rc
     clone_begin || return 0
     good=$CDIR/manifest-ct.bucket
     clone_seed refuse
@@ -485,6 +486,12 @@ rec_clrefuse() {
         cache_verdict ctl_manifest_back "no clone of ct was made after its manifest was put back: $(tail -n 2 "$CDIR/clone-manback.err")"
         rig_error "the course needs the clone made after the manifest was put back"
     fi
+    # Here, before dother refuses a clone into this directory, so that a
+    # remote dother took away is not laid on manback (#225's review, N3).
+    if [ ! -f "$WORK/k-r-mb/remote" ]; then
+        cache_verdict ctl_manifest_back "the clone made after the manifest was put back left no file remote"
+        rig_error "the course needs manback's file remote"
+    fi
     # Refused for what the directory holds, or for its file system, before
     # anything is placed (M3.2f): a directory of another clone (manback's,
     # not yet served), one that `skyzfsd create` made, one with a stray
@@ -506,8 +513,12 @@ rec_clrefuse() {
     # endpoint alone (Astra on a2bea50). With no other name for the
     # course's endpoint, neither runs, dremote.skipped says why, and the
     # check reads both lines as the rig's error; the cases after them run.
+    # The other name must reach the same bucket: node B's clone-of of the
+    # clone through it (of-dremote-ep) must be what the course's endpoint
+    # gives (dremote-0), or the check reads both lines as the rig's error
+    # (#225's review, N2; Astra on 5a8295c).
     if [ ! -f "$WORK/k-r-mb/remote" ]; then
-        cache_verdict ctl_manifest_back "the clone made after the manifest was put back left no file remote"
+        cache_verdict here_dother "the refused clone dother took manback's file remote away"
         rig_error "the course needs manback's file remote"
     fi
     ep=$(clone_other_endpoint "$S3_ENDPOINT")
@@ -517,9 +528,13 @@ rec_clrefuse() {
     else
         ls -A "$WORK/k-r-mb" > "$CDIR/clone-dremote.before"
         cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.before"
-        rm -f "$CDIR/record-dremote.before" "$CDIR/man-dremote.out" "$CDIR/man-dremotectl.out"
+        rm -f "$CDIR/record-dremote.before" "$CDIR/man-dremote.out" "$CDIR/man-dremotectl.out" \
+            "$CDIR/of-dremote-ep.txt" "$CDIR/of-dremote-ep.rc"
         [ ! -f "$WORK/k-r-mb/clone" ] || cp "$WORK/k-r-mb/clone" "$CDIR/record-dremote.before"
         clone_facts dremote-0 "clr-mb-$NAME"
+        ep_rc=0
+        S3_ENDPOINT=$ep nodeb clone-of --volume "clr-mb-$NAME" > "$CDIR/of-dremote-ep.txt" 2>&1 || ep_rc=$?
+        echo "$ep_rc" > "$CDIR/of-dremote-ep.rc"
         S3_ENDPOINT=$ep clone_run dremote "clr-mb-$NAME" "$WORK/k-r-mb" --manifest-out "$CDIR/man-dremote.out"
         cp "$WORK/k-r-mb/remote" "$CDIR/remote-dremote.after" 2>/dev/null || echo absent > "$CDIR/remote-dremote.after"
         clone_facts dremote "clr-mb-$NAME"

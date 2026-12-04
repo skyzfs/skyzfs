@@ -278,6 +278,9 @@ def remote_refused(d, err=REMOTE_WHY, rc=1, listing=MB_FILES, after=REMOTE, of=N
         d.put(f'log-{facts}.txt', log_text([(H[1], None, None)]) if lg is None else lg)
         d.put(f'log-{facts}.rc', '0\n')
         d.put(f'pins-{facts}.txt', ''.join(f'pin\t{x}\n' for x in sorted(held if p is None else p)))
+    # node B's clone-of through the other name: what the course's endpoint gave before the run.
+    d.put('of-dremote-ep.txt', of_text(vol) if of0 is None else of0)
+    d.put('of-dremote-ep.rc', '0\n')
 
 
 def refuse():
@@ -635,6 +638,10 @@ class Kill(unittest.TestCase):
                 'made': lambda d: d.run('record-again', 'clk-record-clkill', 0, out='cloned (made)\n'),
                 'found, not here': lambda d: d.run('record-again', 'clk-record-clkill', 0,
                                                    out='cloned (found as a clone left it)\n'),
+                # #225's review, N4: the words of a found clone with a
+                # status that is not 0.
+                'found here, ended 1': lambda d: d.run('record-again', 'clk-record-clkill', 1,
+                                                       out='cloned (found as a clone left it)' + kc.FOUND_HERE + '\n'),
                 'not run': lambda d: os.unlink(os.path.join(d.k, 'clone-record-again.rc')),
         }.items():
             self.failed(change, ['found_record'])
@@ -809,6 +816,9 @@ class Refuse(unittest.TestCase):
             'the directory gone': lambda d: remote_refused(d, listing=None, rec_after=None),
             'remote rewritten': lambda d: remote_refused(d, after=REMOTE.replace('endpoint E', 'endpoint E2')),
             'remote gone': lambda d: remote_refused(d, after=None),
+            # #225's review, N1; Astra on 5a8295c: held as bytes.
+            'remote in CRLF': lambda d: remote_refused(d, after=REMOTE.replace('\n', '\r\n')),
+            'remote with no last newline': lambda d: remote_refused(d, after=REMOTE.rstrip('\n')),
             'the superblock gone': lambda d: remote_refused(d, of=of_text('clr-mb-clrefuse', size=None)),
             'a commit more': lambda d: remote_refused(d, log=log_text([(H[2], H[1], 9), (H[1], None, None)])),
             'its pin let go': lambda d: remote_refused(d, pins={'clone:clr-a-clrefuse'}),
@@ -906,8 +916,52 @@ class Refuse(unittest.TestCase):
                 '--manifest-out empty': lambda d: remote_refused(d, ctl_man=b''),
                 '--manifest-out another manifest': lambda d: remote_refused(d, ctl_man=MANIFEST + b'x\n'),
                 '--manifest-out in CRLF': lambda d: remote_refused(d, ctl_man=MANIFEST.replace(b'\n', b'\r\n')),
+                # #225's review, N4.
+                '--manifest-out without its last newline': lambda d: remote_refused(d, ctl_man=MANIFEST[:-1]),
+                'found here, ended 1': lambda d: d.run('dremotectl', 'clr-mb-clrefuse', 1, out=FOUND_OUT,
+                                                       listing=MB_FILES),
         }.items():
             self.assertEqual(self.here_failed(change), ['ctl_dremote'], how)
+
+    def test_the_other_name_must_reach_the_courses_bucket(self):
+        # #225's review, N2; Astra on 5a8295c: a name that serves something
+        # else shows nothing of the look, so both lines are the rig's error.
+        def errs(change):
+            d = refuse()
+            try:
+                change(d)
+                return {k: x for k, x in d.judge().items() if x != 'ok'}
+            finally:
+                d.close()
+        both = {'here_dremote': 'ERROR', 'ctl_dremote': 'ERROR'}
+        for how, change in {
+                'not read': lambda d: os.unlink(os.path.join(d.k, 'of-dremote-ep.rc')),
+                'no output kept': lambda d: os.unlink(os.path.join(d.k, 'of-dremote-ep.txt')),
+                'refused': lambda d: (d.put('of-dremote-ep.rc', '3\n'), d.put('of-dremote-ep.txt', 'no bucket\n')),
+                'ended 3, its output the same': lambda d: d.put('of-dremote-ep.rc', '3\n'),
+                'another volume': lambda d: d.put('of-dremote-ep.txt', of_text('clr-mb-clrefuse', size=None)),
+        }.items():
+            self.assertEqual(errs(change), both, how)
+
+    def test_the_file_remote_the_rig_cannot_read_is_this_lines(self):
+        # #225's review, N1: here_dremote's ERROR, and the course's other
+        # lines are still judged.
+        def errs(change):
+            d = refuse()
+            try:
+                change(d)
+                return {k: x for k, x in d.judge().items() if x != 'ok'}
+            finally:
+                d.close()
+        NOT_UTF8 = b'skyzfs-remote 1\n\xff\n'
+        for how, change in {
+                'version 2': lambda d: remote_refused(d, before=REMOTE.replace(' 1\n', ' 2\n', 1),
+                                                      after=REMOTE.replace(' 1\n', ' 2\n', 1)),
+                'not UTF-8': lambda d: remote_refused(d, before=NOT_UTF8, after=NOT_UTF8),
+                'before missing': lambda d: os.unlink(os.path.join(d.k, 'remote-dremote.before')),
+                'after missing': lambda d: os.unlink(os.path.join(d.k, 'remote-dremote.after')),
+        }.items():
+            self.assertEqual(errs(change), {'here_dremote': 'ERROR'}, how)
 
     def test_a_remote_file_the_rig_cannot_read_is_the_rigs(self):
         for text in ('skyzfs-remote 2\nendpoint E\nbucket B\nvolume v\nid I\n',
@@ -915,6 +969,9 @@ class Refuse(unittest.TestCase):
             with self.assertRaises(kc.RigError):
                 kc.remote_place(text)
         self.assertEqual(kc.remote_place(REMOTE), 'volume clr-mb-clrefuse (ID) in bucket B at E')
+        self.assertEqual(kc.remote_place(REMOTE.encode()), 'volume clr-mb-clrefuse (ID) in bucket B at E')
+        with self.assertRaises(kc.RigError):
+            kc.remote_place(b'skyzfs-remote 1\n\xff\n')
 
     def test_kept_said_is_the_daemons_sentence(self):
         # #225's review, B2: the pattern must match what the daemon writes.

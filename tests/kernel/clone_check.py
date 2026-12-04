@@ -434,8 +434,15 @@ def record_wrong(record):
     return [] if record[1] == record[0] else ['the record clone its directory held changed']
 
 
-def remote_place(text):
-    """The file `remote` (skyzfs-remote 1) -> its place in the daemon's words, `volume NAME (ID) in bucket B at E`."""
+def remote_place(data):
+    """The file `remote` (skyzfs-remote 1; its bytes or text) -> its place in the daemon's words, `volume NAME (ID)
+    in bucket B at E`."""
+    if isinstance(data, bytes):
+        try:
+            data = data.decode('utf-8')
+        except UnicodeDecodeError as e:
+            raise RigError(f'remote-dremote.before is not UTF-8: {e}') from None
+    text = data
     lines = (text or '').splitlines()
     if not lines or lines[0] != 'skyzfs-remote 1':
         raise RigError(f'remote-dremote.before is not a file remote of version 1: {cc.flat(text or "")[:200]!r}')
@@ -510,6 +517,40 @@ def judge_found(key, run, man=False, want=None):
         return key, 'ok', f'ended 0, its volume on this node found, --manifest-out the published manifest: ' \
                           f'{cc.flat(run["out"])[:200]}'
     return key, 'ok', f'ended 0, its volume on this node found: {cc.flat(run["out"])[:200]}'
+
+
+def other_name_reaches(cdir):
+    """Whether the other name of the course's endpoint reaches its bucket: node B's clone-of of manback's clone through
+    it (of-dremote-ep) must end 0 and be, byte for byte, what the course's own endpoint gave before the run
+    (of-dremote-0). '' where it does, else what is wrong, which makes the pair the rig's error: a name that serves
+    something else shows nothing of the look (#225's review, N2; Astra on 5a8295c)."""
+    rc = cc.text(cdir, 'of-dremote-ep.rc', must=False)
+    got = read_bytes(cdir, 'of-dremote-ep.txt')
+    if rc is None or got is None:
+        return 'the other name of the endpoint was not read through: no of-dremote-ep'
+    if rc.strip() != '0':
+        return (f'node B\'s clone-of through the other name of the endpoint ended {cc.flat(rc)}: '
+                f'{cc.flat(got.decode("utf-8", "replace"))[-200:]}')
+    if got != read_bytes(cdir, 'of-dremote-0.txt'):
+        return 'node B\'s clone-of through the other name of the endpoint differs from the course\'s endpoint\'s'
+    return ''
+
+
+def judge_dremote(cdir, name):
+    """here_dremote from the course's files. Its file remote is held as bytes: a text read hides a changed line
+    ending (#225's review, N1; Astra on 5a8295c). A file of the rig's that is missing or unreadable raises RigError."""
+    run = run_vol(cdir, 'dremote')
+    before = read_listing(cc.text(cdir, 'clone-dremote.before'))
+    remote = [read_bytes(cdir, f'remote-dremote.{w}') for w in ('before', 'after')]
+    for w, data in zip(('before', 'after'), remote):
+        if data is None:
+            raise RigError(f'remote-dremote.{w} is missing')
+    # A clone the course did not run is judge_remote's FAILED.
+    recs = (None, None) if run is None else records(cdir, 'dremote', before, run['dir'])
+    return judge_remote(run, before, (remote[0], None if remote[1] == b'absent\n' else remote[1]),
+                        clone_of(cdir, 'dremote-0', 'dremote', f'clr-mb-{name}'),
+                        clone_of(cdir, 'dremote', 'dremote', f'clr-mb-{name}'), recs,
+                        cc.text(cdir, 'man-dremote.out', must=False))
 
 
 def read_bytes(cdir, fn):
@@ -848,21 +889,20 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             for k in ('here_dremote', 'ctl_dremote'):
                 rep.put(k, 'ERROR', f'not run: {cc.flat(skipped)[:200]}')
         else:
-            run = run_vol(cdir, 'dremote')
-            remote = [cc.text(cdir, f'remote-dremote.{w}') for w in ('before', 'after')]
-            before = read_listing(cc.text(cdir, 'clone-dremote.before'))
-            try:
-                # A clone the course did not run is judge_remote's FAILED.
-                recs = (None, None) if run is None else records(cdir, 'dremote', before, run['dir'])
-            except RigError as e:
-                rep.put('here_dremote', 'ERROR', str(e))
+            reach = other_name_reaches(cdir)
+            if reach:
+                for k in ('here_dremote', 'ctl_dremote'):
+                    rep.put(k, 'ERROR', reach)
             else:
-                rep.put(*judge_remote(run, before, (remote[0], None if remote[1] == 'absent\n' else remote[1]),
-                                      clone_of(cdir, 'dremote-0', 'dremote', f'clr-mb-{name}'),
-                                      clone_of(cdir, 'dremote', 'dremote', f'clr-mb-{name}'), recs,
-                                      cc.text(cdir, 'man-dremote.out', must=False)))
-            rep.put(*judge_found('ctl_dremote', run_vol(cdir, 'dremotectl'),
-                                 read_bytes(cdir, 'man-dremotectl.out'), f['manifest']))
+                try:
+                    rep.put(*judge_dremote(cdir, name))
+                except RigError as e:
+                    # The daemon's own file, or the rig's copy of it, that
+                    # cannot be read: this line's, not the course's (#225's
+                    # review, N1).
+                    rep.put('here_dremote', 'ERROR', str(e))
+                rep.put(*judge_found('ctl_dremote', run_vol(cdir, 'dremotectl'),
+                                     read_bytes(cdir, 'man-dremotectl.out'), f['manifest']))
         rep.put(*judge_run('wunit_made_after', run_vol(cdir, 'wunitok'), 'made'))
         run = run_vol(cdir, 'empty')
         line = judge_refused('empty_refused', run, pins_ct0)

@@ -218,8 +218,9 @@ is "clkill: the hook is --kill-at, not --kill-at-upload" \
 # rig's error (the review of #219, D1): cache_judged then ends it 1.
 # Each such verdict is followed at once by the rig's error (rec_clrefuse
 # has two: manback failed, and manback left no file remote, #225's
-# review S5).
-for c in "rec_clplain clone_made 1" "rec_clkill again_found 1" "rec_clrefuse ctl_manifest_back 2"; do
+# review S5; and one more, a file remote dother took away, N3).
+for c in "rec_clplain clone_made 1" "rec_clkill again_found 1" "rec_clrefuse ctl_manifest_back 2" \
+    "rec_clrefuse here_dother 1"; do
     read -r fn pin n <<< "$c"
     is "$fn: a failed clone is the verdict $pin before the rig's error" \
         "$(body_of "$fn" | awk -v p="cache_verdict $pin " 'index($0, p) { v++; getline; if ($0 ~ /^ *rig_error "/) r++ } END { print v "|" r }')" \
@@ -262,7 +263,7 @@ is "clrefuse: dother into manback's directory, wunit and wunitok under one volum
 is "clrefuse: dremote asks manback's clone in manback's directory under another endpoint name, with --manifest-out, node B's facts before and after, then the control" \
     "$(body_of rec_clrefuse | grep -E 'clone_facts dremote|clone_run dremote|remote-dremote|record-dremote|man-dremote' | sed -E 's/^ +//; s/ \|\|.*//; s/ 2>.*//')" \
     "cp \"\$WORK/k-r-mb/remote\" \"\$CDIR/remote-dremote.before\"
-rm -f \"\$CDIR/record-dremote.before\" \"\$CDIR/man-dremote.out\" \"\$CDIR/man-dremotectl.out\"
+rm -f \"\$CDIR/record-dremote.before\" \"\$CDIR/man-dremote.out\" \"\$CDIR/man-dremotectl.out\" \\
 [ ! -f \"\$WORK/k-r-mb/clone\" ]
 clone_facts dremote-0 \"clr-mb-\$NAME\"
 S3_ENDPOINT=\$ep clone_run dremote \"clr-mb-\$NAME\" \"\$WORK/k-r-mb\" --manifest-out \"\$CDIR/man-dremote.out\"
@@ -301,17 +302,42 @@ dremote_block() { body_of rec_clrefuse | sed -n '/^    ep=\$(clone_other_endpoin
 is "clrefuse: the pair's block is found" "$(dremote_block | sed -n '1p;$p' | tr '\n' '|')" \
     '    ep=$(clone_other_endpoint "$S3_ENDPOINT")|    fi|'
 reset
+rm -f "$T/nodeb-calls"
 mkdir -p "$T/w/k-r-mb"
 printf 'skyzfs-remote 1\n' > "$T/w/k-r-mb/remote"
 in_course "
     # shellcheck disable=SC2329
     clone_facts() { :; }
+    # shellcheck disable=SC2329
+    nodeb() { echo \"\$S3_ENDPOINT \$*\" >> \"\$FAKE_T/nodeb-calls\"; [ -e \"\$FAKE_T/clone-calls\" ] && echo late >> \"\$FAKE_T/nodeb-calls\"; printf 'volume\\tV\\n'; }
     S3_ENDPOINT=http://127.0.0.1:9000
     $(dremote_block)" > "$T/out" 2>&1
+# The other name must reach the same bucket (#225's review, N2; Astra on
+# 5a8295c): node B's clone-of through it, before the pair, kept with its
+# status for the check.
+is "clrefuse: node B's clone-of of manback's clone through the other name, before the pair, kept with its status" \
+    "$(cat "$T/nodeb-calls")|$(cat "$T/r/k/of-dremote-ep.txt")|$(cat "$T/r/k/of-dremote-ep.rc")" \
+    "http://localhost:9000 clone-of --volume clr-mb-t|volume	V|0"
 is "clrefuse: dremote asks the course's endpoint as localhost, and the control the course's own" \
     "$(grep -oE -- '--endpoint [^ ]+|--manifest-out [^ ]+' "$T/clone-calls" | sed "s|$T/r/k/||" | tr '\n' ' ')" \
     "--endpoint http://localhost:9000 --manifest-out man-dremote.out --endpoint http://127.0.0.1:9000 --manifest-out man-dremotectl.out "
 is "clrefuse: with another name, no dremote.skipped" "$([ -e "$T/r/k/dremote.skipped" ] && echo there)" ""
+# A clone-of through the other name that fails: its status is kept, and
+# the pair still runs (the check reads both lines as the rig's error).
+reset
+mkdir -p "$T/w/k-r-mb"
+printf 'skyzfs-remote 1\n' > "$T/w/k-r-mb/remote"
+in_course "
+    # shellcheck disable=SC2329
+    clone_facts() { :; }
+    # shellcheck disable=SC2329
+    nodeb() { echo refused; return 3; }
+    S3_ENDPOINT=http://127.0.0.1:9000
+    $(dremote_block)
+    echo went on" > "$T/out" 2>&1
+is "clrefuse: a clone-of through the other name that fails: its status kept, the pair run, the course goes on" \
+    "$(cat "$T/r/k/of-dremote-ep.rc")|$(cat "$T/r/k/of-dremote-ep.txt")|$(grep -c -- '--manifest-out' "$T/clone-calls")|$(tail -n 1 "$T/out")" \
+    "3|refused|2|went on"
 # With no other name: neither runs, dremote.skipped says why, the course
 # goes on, and a dremote.skipped of an earlier run is taken away first.
 reset
@@ -338,8 +364,15 @@ in_course "
     S3_ENDPOINT=http://localhost:9000
     $(dremote_block)" > "$T/out" 2>&1
 is "clrefuse: an earlier dremote.skipped is taken away" "$([ -e "$T/r/k/dremote.skipped" ] && echo there)" ""
-is "clrefuse: the remote check comes before the pair's block" \
-    "$(order_of rec_clrefuse '^    (if \[ ! -f "\$WORK/k-r-mb/remote" \]|ep=\$\(clone_other_endpoint)' | tr '\n' ' ')" "if ep=\$(clone_other_endpoint "
+# manback's file remote is looked for before dother, and laid on manback;
+# one missing at the pair's block was taken away by dother, and is
+# dother's verdict (#225's review, N3).
+is "clrefuse: the remote check, manback's before dother, dother's before the pair's block" \
+    "$(order_of rec_clrefuse '^    (if \[ ! -f "\$WORK/k-r-mb/remote" \]|clone_refused_here dother|ep=\$\(clone_other_endpoint)' | tr '\n' ' ')" \
+    "if clone_refused_here if ep=\$(clone_other_endpoint "
+is "clrefuse: a remote missing before dother is manback's, after it dother's" \
+    "$(body_of rec_clrefuse | grep -oE 'cache_verdict (ctl_manifest_back|here_dother) "[^"]*remote[^"]*"' | sed -E 's/cache_verdict ([a-z_]+) .*/\1/' | tr '\n' ' ')" \
+    "ctl_manifest_back here_dother "
 is "clrefuse: dnoplace's record is manback's, in a directory of its own, under dnoplace's name" \
     "$(body_of rec_clrefuse | grep -cE 'clone_noplace_record "clr-np-\$NAME" "\$WORK/k-r-mb/clone" "\$WORK/k-r-np"$|clone_refused_here dnoplace "clr-np-\$NAME" "\$WORK/k-r-np"$')" 2
 # clone_noplace_record, run: the name and its id replaced, the rest kept;
