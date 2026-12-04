@@ -238,17 +238,26 @@ trial() {
 	# unguarded build and no isolation, and count the original's devices
 	# it opens. A list of cache or spare devices left in the clone's MOS
 	# is opened here; this is what a later import by the kernel would do.
-	local again=-
+	# The count stands only if that import ran to its end (exit 0 and
+	# its lists read back): an import that failed early opens nothing
+	# and would read as a clean 0. Otherwise it reads "failed:STATUS".
+	local again=- again_rc=0
 	if [ "$rc" = 0 ]; then
-		"$tool-trials" config "$clone" "$dir/clone/config2" "$clone" \
+		{ "$tool-trials" config "$clone" "$dir/clone/config2" "$clone" \
 			>"$dir/config2.txt" 2>&1 &&
 			strace -f -ff -o "$dir/again" "$tool-unguarded" run "$dir/clone/config2" \
-				"$devclone" "$new_guid" 5151515151 cloneagain >"$dir/again.txt" 2>&1
-		again=0
-		for f in "${names[@]}"; do
-			again=$((again + $(cat "$dir"/again.* |
-				grep -E "^(openat|open|creat)\\(.*\"${dev[$f]}\"" | grep -cv '= -1 ')))
-		done
+				"$devclone" "$new_guid" 5151515151 cloneagain >"$dir/again.txt" 2>&1; } ||
+			again_rc=$?
+		if [ "$again_rc" != 0 ] ||
+			! grep -q $'^lists\tok\tlog=0\tcache=0\tspare=0$' "$dir/again.txt"; then
+			again="failed:$again_rc"
+		else
+			again=0
+			for f in "${names[@]}"; do
+				again=$((again + $(cat "$dir"/again.* |
+					grep -E "^(openat|open|creat)\\(.*\"${dev[$f]}\"" | grep -cv '= -1 ')))
+			done
+		fi
 	fi
 	line+=" second_import_opens=$again"
 	echo "$line"
@@ -284,7 +293,12 @@ trial() {
 		return 1
 	fi
 	if [ "$rc" = 0 ] && [ "$again" != 0 ]; then
-		echo "  $case: the finished clone still names the original's devices" >&2
+		if [[ $again == failed:* ]]; then
+			echo "  $case: the second import of the finished clone did not run to its end ($again)" >&2
+			sed 's/^/    /' "$dir/config2.txt" "$dir/again.txt" >&2
+		else
+			echo "  $case: the finished clone still names the original's devices" >&2
+		fi
 		return 1
 	fi
 	return 0

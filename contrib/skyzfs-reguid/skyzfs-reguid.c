@@ -31,9 +31,11 @@
  *	libzpool opens files only through zfs_file_open, which this
  *	program wraps at link time (-Wl,--wrap=zfs_file_open): any path but
  *	the one leaf's is refused with ENOENT, before it is opened, and
- *	printed as "resolver\trefused\t<path>"; the leaf's path is opened,
- *	then checked with fstat(2) against DEVICE_NUMBER and closed and
- *	refused with ENXIO if it differs. The pool's own configuration
+ *	printed as "resolver\trefused\t<path>"; the leaf's path is opened
+ *	with O_EXCL, which a block device refuses with EBUSY while anything
+ *	holds it exclusively (a pool the kernel imported on it), then
+ *	checked with fstat(2) against DEVICE_NUMBER and closed and refused
+ *	with ENXIO if it differs. The pool's own configuration
  *	(MOS) names the original pool's devices, and libzpool opens the
  *	cache and spare devices it names during the load, before CONFIG's
  *	lists could replace them, so a configuration alone cannot keep
@@ -50,7 +52,8 @@
  * build named skyzfs-reguid-trials (SKYZFS_REGUID_TRIALS, built without
  * the resolver): the builds skyzfs-reguid and skyzfs-reguid-unguarded
  * have no subcommand but run (design section 5.4: the agent writes
- * the configuration with its own codec).
+ * the configuration with its own codec), and the trials build has no
+ * run (build.sh checks both).
  *
  *   skyzfs-reguid create NAME DATA LOG [CACHE [SPARE]]
  *	Create a pool in userland on DATA and LOG, the second as its log
@@ -85,9 +88,16 @@
  *	Unpack IN with libnvpair and pack it again into OUT; the codec's
  *	test libnvpair_reads_and_repacks_what_the_codec_writes uses it.
  *
- * Output lines: "<step>\tok\t..." or "<step>\tfailed\t<error>". Exit 0
- * when every step was ok, 1 on a refusal or a failed step, 2 on a usage
- * error.
+ * Output lines: "<step>\tok\t..." or "<step>\tfailed\t<error>", and
+ * the resolver's "resolver\trefused\t<path>[\t<why>]". Exit 0 when every
+ * step was ok, 1 on a refusal or a failed step, 2 on a usage error (a
+ * subcommand this build does not have, a wrong count of arguments, or a
+ * GUID or MAJOR:MINOR that does not parse).
+ *
+ * The environment is cleared first: libzpool reads ZFS_HOSTID (the
+ * hostid it writes), LIBZPOOL_PANIC_STOP (a panic then stops the whole
+ * process group) and ZFS_STACK_SIZE, and none of the caller's may
+ * reach the session.
  */
 
 #include <sys/zfs_context.h>
@@ -119,6 +129,7 @@ failed(const char *step, int err)
 	return (1);
 }
 
+#ifndef SKYZFS_REGUID_TRIALS
 static int
 parse_u64(const char *s, uint64_t *out)
 {
@@ -128,6 +139,7 @@ parse_u64(const char *s, uint64_t *out)
 	*out = strtoull(s, &end, 0);
 	return (errno != 0 || *s == '\0' || *end != '\0') ? EINVAL : 0;
 }
+#endif
 
 /*
  * Keeps libzpool away from every cache file. By default kernel_init
@@ -157,7 +169,13 @@ no_cache_file(void)
  * caller wrote, may be opened, and only when what it opens is the block
  * device with the clone's device number.
  */
-static const char *clone_path;
+#ifndef SKYZFS_REGUID_TRIALS
+/*
+ * A copy, not a pointer into the configuration: run frees that as soon
+ * as spa_import returns, and the wrapper compares every later open with
+ * this path.
+ */
+static char *clone_path;
 static unsigned int clone_major, clone_minor;
 
 static boolean_t
@@ -166,6 +184,7 @@ is_clone(const struct stat *st)
 	return (S_ISBLK(st->st_mode) && major(st->st_rdev) == clone_major &&
 	    minor(st->st_rdev) == clone_minor);
 }
+#endif
 
 extern int __real_zfs_file_open(const char *, int, int, zfs_file_t **);
 int __wrap_zfs_file_open(const char *, int, int, zfs_file_t **);
@@ -182,8 +201,18 @@ __wrap_zfs_file_open(const char *path, int flags, int mode,
 		(void) printf("resolver\trefused\t%s\n", path);
 		return (ENOENT);
 	}
-	if ((err = __real_zfs_file_open(path, flags, mode, fpp)) != 0)
+	/*
+	 * O_EXCL: on a block device, the open fails with EBUSY while
+	 * anything holds the device exclusively, a pool the kernel has
+	 * imported on it above all, so the session never writes under
+	 * the kernel. libzpool opens the leaf once at a time, so its own
+	 * opens do not conflict.
+	 */
+	if ((err = __real_zfs_file_open(path, flags | O_EXCL, mode, fpp)) != 0) {
+		(void) printf("resolver\trefused\t%s\topen: %s\n", path,
+		    strerror(err));
 		return (err);
+	}
 	if (fstat((*fpp)->f_fd, &st) != 0 || !is_clone(&st)) {
 		(void) printf("resolver\trefused\t%s\tnot the device %u:%u\n",
 		    path, clone_major, clone_minor);
@@ -203,8 +232,8 @@ __wrap_zfs_file_open(const char *path, int flags, int mode,
 	 * it). The trials build creates the original pool on loop devices
 	 * (cases P and I), so it clears O_DIRECT and uses the page cache;
 	 * libzpool's flushes are fsync(2) either way. Only `create` and
-	 * `create-mirror` open devices in this build; `run`, in the other
-	 * two, keeps libzpool's O_DIRECT.
+	 * `create-mirror` open devices in this build, which has no `run`;
+	 * `run`, in the other two, keeps libzpool's O_DIRECT.
 	 */
 	if (err == 0) {
 		int fl = fcntl((*fpp)->f_fd, F_GETFL);
@@ -220,12 +249,14 @@ __wrap_zfs_file_open(const char *path, int flags, int mode,
 #endif
 }
 
+#ifndef SKYZFS_REGUID_TRIALS
 /*
  * The path of the configuration's one leaf: CONFIG's tree must have
  * exactly one vdev with a path, of type "disk" or "file", directly
  * under the root; every other top-level vdev is "missing" or a hole.
- * Anything else (a second leaf, an interior vdev) is refused, so that
- * the resolver's one path is the clone's.
+ * Anything else (a second leaf, an interior vdev, a tree whose own type
+ * is not "root") is refused, so that the resolver's one path is the
+ * clone's.
  */
 static const char *
 one_leaf(nvlist_t *tree)
@@ -234,6 +265,9 @@ one_leaf(nvlist_t *tree)
 	uint_t children;
 	const char *type, *path, *leaf = NULL;
 
+	if (nvlist_lookup_string(tree, ZPOOL_CONFIG_TYPE, &type) != 0 ||
+	    strcmp(type, VDEV_TYPE_ROOT) != 0)
+		return (NULL);
 	if (nvlist_lookup_nvlist_array(tree, ZPOOL_CONFIG_CHILDREN, &child,
 	    &children) != 0)
 		return (NULL);
@@ -265,6 +299,7 @@ empty_array(nvlist_t *tree, const char *name)
 	return (nvlist_lookup_nvlist_array(tree, name, &list, &n) == 0 &&
 	    n == 0);
 }
+#endif /* !SKYZFS_REGUID_TRIALS */
 
 #ifdef SKYZFS_REGUID_TRIALS
 /* A leaf of type "disk" for a block device, "file" for anything else. */
@@ -632,6 +667,7 @@ read_config(const char *path, nvlist_t **config)
 	return (err);
 }
 
+#ifndef SKYZFS_REGUID_TRIALS
 /*
  * A packed nvlist object of the MOS, as spa.c's load_nvlist reads one
  * (that function is static there).
@@ -727,6 +763,7 @@ run(const char *config_path, const char *device, uint64_t expected,
     uint64_t newguid, char *newname)
 {
 	nvlist_t *config, *props, *tree;
+	const char *leaf;
 	spa_t *spa;
 	uint64_t guid;
 	uint_t logs, cache, spares;
@@ -735,8 +772,11 @@ run(const char *config_path, const char *device, uint64_t expected,
 	int err;
 
 	if (sscanf(device, "%u:%u%c", &clone_major, &clone_minor,
-	    &tail) != 2)
-		return (failed("identity", EINVAL));
+	    &tail) != 2) {
+		(void) fprintf(stderr, "skyzfs-reguid: MAJOR:MINOR expected, "
+		    "not %s\n", device);
+		return (2);
+	}
 	if ((err = read_config(config_path, &config)) != 0)
 		return (failed("config", err));
 	if (nvlist_lookup_uint64(config, ZPOOL_CONFIG_POOL_GUID, &guid) != 0)
@@ -746,14 +786,23 @@ run(const char *config_path, const char *device, uint64_t expected,
 		    (u_longlong_t)guid, (u_longlong_t)expected);
 		return (1);
 	}
-	if (newguid == 0 || newguid == guid)
-		return (failed("config", EINVAL));
+	if (newguid == 0) {
+		(void) printf("config\tfailed\tthe new pool GUID is 0\n");
+		return (1);
+	}
+	if (newguid == guid) {
+		(void) printf("config\tfailed\tthe new pool GUID is the "
+		    "pool's own\n");
+		return (1);
+	}
 	if (nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, &tree) != 0)
 		return (failed("config", EINVAL));
-	if ((clone_path = one_leaf(tree)) == NULL) {
+	if ((leaf = one_leaf(tree)) == NULL) {
 		(void) printf("config\tfailed\tnot one leaf\n");
 		return (1);
 	}
+	if ((clone_path = strdup(leaf)) == NULL)
+		return (failed("config", ENOMEM));
 	if (!empty_array(tree, ZPOOL_CONFIG_SPARES) ||
 	    !empty_array(tree, ZPOOL_CONFIG_L2CACHE)) {
 		(void) printf("config\tfailed\tno empty spares and l2cache\n");
@@ -850,12 +899,17 @@ run(const char *config_path, const char *device, uint64_t expected,
 	kernel_fini();
 	return (0);
 }
+#endif /* !SKYZFS_REGUID_TRIALS */
 
 int
 main(int argc, char **argv)
 {
+#ifndef SKYZFS_REGUID_TRIALS
 	uint64_t expected, newguid;
+#endif
 
+	if (clearenv() != 0)
+		return (failed("environment", errno));
 	(void) setvbuf(stdout, NULL, _IOLBF, 0);
 #ifdef SKYZFS_REGUID_TRIALS
 	if (argc >= 5 && argc <= 7 && strcmp(argv[1], "create") == 0)
@@ -873,6 +927,7 @@ main(int argc, char **argv)
 	if (argc == 3 && strcmp(argv[1], "golden") == 0)
 		return (write_golden(argv[2]));
 #endif
+#ifndef SKYZFS_REGUID_TRIALS
 	if (argc == 7 && strcmp(argv[1], "run") == 0) {
 		if (parse_u64(argv[4], &expected) != 0 ||
 		    parse_u64(argv[5], &newguid) != 0)
@@ -882,9 +937,9 @@ main(int argc, char **argv)
 usage:
 	(void) fputs("usage: skyzfs-reguid run CONFIG "
 	    "MAJOR:MINOR EXPECTED_POOL_GUID NEW_POOL_GUID NEW_NAME\n", stderr);
-#ifdef SKYZFS_REGUID_TRIALS
+#else
 	(void) fputs(
-	    "       skyzfs-reguid create NAME DATA LOG [CACHE [SPARE]]\n"
+	    "usage: skyzfs-reguid create NAME DATA LOG [CACHE [SPARE]]\n"
 	    "       skyzfs-reguid create-mirror NAME DATA OLD_LOG LOG_A "
 	    "LOG_B\n"
 	    "       skyzfs-reguid config DEVICE OUT LEAF_PATH "

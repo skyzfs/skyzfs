@@ -78,6 +78,17 @@ fi
 	# negative controls. skyzfs-reguid-trials: the trials' subcommands
 	# (create, create-mirror, config, golden, repack), without the
 	# resolver, since create opens the original's devices.
+	# The tool is compiled with the tree's own debug flags (configure
+	# writes them into the Makefile: --enable-debug or not), since a
+	# header's structures and inlines may differ between a debug and a
+	# release build and the tool shares them with libzpool.
+	dbg_cpp=$(sed -n 's/^DEBUG_CPPFLAGS = //p' Makefile)
+	dbg_c=$(sed -n 's/^DEBUG_CFLAGS = //p' Makefile)
+	if [ -z "$dbg_cpp" ]; then
+		echo "build.sh: no DEBUG_CPPFLAGS in the tree's Makefile" >&2
+		exit 1
+	fi
+	read -r -a debug <<<"$dbg_cpp $dbg_c"
 	for variant in guarded unguarded trials; do
 		case $variant in
 		guarded) define=() out="$work/skyzfs-reguid" ;;
@@ -95,7 +106,7 @@ fi
 			-I./lib/libspl/include/os/linux \
 			-D_GNU_SOURCE -D_REENTRANT -D_FILE_OFFSET_BITS=64 \
 			-D_LARGEFILE64_SOURCE -DTEXT_DOMAIN='"zfs-linux-user"' \
-			-DDEBUG -UNDEBUG -DZFS_DEBUG "${define[@]}" \
+			"${debug[@]}" "${define[@]}" \
 			-std=gnu99 -Wall -Wextra -Werror -Wno-sign-compare \
 			-Wno-missing-field-initializers -Wno-unused-parameter \
 			-fno-strict-aliasing -g -O2 \
@@ -118,13 +129,15 @@ for out in "$work/skyzfs-reguid" "$work/skyzfs-reguid-unguarded" \
 	fi
 done
 
-# The builds the agent may run have the subcommand run alone (design
-# section 5.4): each subcommand of the trials build, given as many
-# arguments as it takes, must be refused by name there (status 2, the
-# usage, nothing made), and taken by the trials build, which shows that
-# the check would see one (golden, which makes a file and opens no
-# device). So the split cannot rot unseen: a subcommand that reaches
-# skyzfs-reguid fails the build.
+# The production build, the only one the agent runs, and the unguarded
+# negative control have the subcommand run alone (design section 5.4):
+# each subcommand of the trials build, given as many arguments as it
+# takes, must be refused by name in both (status 2, the usage, nothing
+# made), and taken by the trials build, which shows that the check would
+# see one (golden, which makes a file and opens no device). So the split
+# cannot rot unseen: a subcommand that reaches skyzfs-reguid fails the
+# build. The other way round, the trials build, which has no resolver,
+# must refuse run.
 check=$(mktemp -d)
 trap 'rm -rf "$check"' EXIT
 for out in "$work/skyzfs-reguid" "$work/skyzfs-reguid-unguarded"; do
@@ -147,6 +160,15 @@ if ! "$work/skyzfs-reguid-trials" golden "$check/out" >"$check/stdout" 2>&1 ||
 	! [ -s "$check/out" ]; then
 	echo "build.sh: skyzfs-reguid-trials does not take golden; the check above sees nothing" >&2
 	cat "$check/stdout" >&2
+	exit 1
+fi
+rm -f "$check/out"
+rc=0
+"$work/skyzfs-reguid-trials" run "$check/conf" 1:1 1 2 clone \
+	>"$check/stdout" 2>"$check/stderr" || rc=$?
+if [ "$rc" != 2 ] || ! grep -q '^usage: skyzfs-reguid create ' "$check/stderr" ||
+	grep -q 'run' "$check/stderr" || [ -s "$check/stdout" ]; then
+	echo "build.sh: skyzfs-reguid-trials takes 'run' (status $rc): it has no resolver" >&2
 	exit 1
 fi
 echo "$work/skyzfs-reguid"
