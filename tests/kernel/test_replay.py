@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1320,6 +1321,13 @@ class Log(unittest.TestCase):
             self.assertEqual(replay_check.group_left(p.pid), [p.pid])
         finally:
             p.kill()
+        # SIGKILL is delivered, not done, when kill() returns: wait (at
+        # most 10 s) until the child is the zombie it stays until reaped
+        # (run 47487938097 read it still sleeping).
+        end = time.monotonic() + 10
+        while self.alive(p.pid) and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertFalse(self.alive(p.pid), 'the child did not end within 10 s of SIGKILL')
         self.assertEqual(replay_check.group_left(p.pid), [])      # a zombie until reaped
         p.wait()
 

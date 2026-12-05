@@ -85,18 +85,67 @@ def event(eid, cls, guid=POOL_GUID):
 
 
 FULL_CAPS = (1 << 41) - 1
+# The launcher of 053f702's judge: every capability but CAP_MKNOD and
+# CAP_SYS_ADMIN, which that judge took as isolated (#232's review, B2).
 DROPPED = FULL_CAPS & ~(1 << 27) & ~(1 << 21)
+TOOL_IDS = '65533:65533'
 
 
-def caps(bnd=DROPPED, prm=DROPPED, eff=DROPPED):
-    return ('CapInh:\t0000000000000000\nCapPrm:\t%016x\nCapEff:\t%016x\n'
-            'CapBnd:\t%016x\nCapAmb:\t0000000000000000\n' % (prm, eff, bnd))
+def caps(bnd=0, prm=0, eff=0, inh=0, amb=0):
+    return ('CapBnd:\t%016x\nCapAmb:\t%016x\nCapPrm:\t%016x\nCapEff:\t%016x\nCapInh:\t%016x\n'
+            % (bnd, amb, prm, eff, inh))
 
 
-RUN_MAIN = ('execve("/usr/sbin/chroot", ["chroot", "/mnt/skz-reguid/root", "/reguid"], 0x1) = 0\n'
-            'openat(AT_FDCWD</w>, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>\n'
-            'chroot("/mnt/skz-reguid/root") = 0\n'
-            'execve("/reguid", ["/reguid", "run", "/config"], 0x2 /* 61 vars */) = 0\n'
+# The launcher's own calls before its exec (M3.5): its mounts, nodes and
+# pivot_root are not the tool's.
+def probe_text(root='rw,nosuid,nodev', nnp=1, opened=(), pid='1 ppid 0', uid='65533 65533 65533',
+               gid='65533 65533 65533', groups=0, fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe')), env=0,
+               pdeathsig=9, netifs='lo:down', ipc='absent', **kw):
+    """The probe's lines (reguid_probe.c), as through the launcher."""
+    return ('root %s\n' % root + caps(**kw) + 'NoNewPrivs:\t%d\n' % nnp
+            + ''.join('opened %s\n' % o for o in opened) + 'opens %d\n' % len(opened)
+            + 'pid %s\nuid %s\ngid %s\ngroups %d\n' % (pid, uid, gid, groups)
+            + ''.join('fd %d %s\n' % f for f in fds) + 'fds %d\n' % len(fds)
+            + 'env %d\npdeathsig %d\nnetifs %s\nipc_queue %s\n' % (env, pdeathsig, netifs, ipc))
+
+
+# cargo test's output for the launcher's ignored tests, as the workflow keeps it.
+LAUNCHER_TESTS = (
+    '   Compiling skyzfs-reguid-launch v0.1.0\n    Finished `test` profile\n'
+    '     Running tests/in_namespace.rs (target/debug/deps/in_namespace-0f)\n\nrunning 4 tests\n'
+    'test ids_that_are_not_the_tools_own_are_refused ... ok\n'
+    'test a_standard_descriptor_that_is_not_a_pipe_or_the_null_device_is_refused ... ok\n'
+    'test the_tool_ends_when_its_launcher_is_killed ... ok\n'
+    'test the_tool_runs_as_pid_1_with_nothing_but_its_files_and_no_capability ... ok\n\n'
+    'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s\n\n')
+
+
+# The probe on the host, as root, without the launcher, under setpriv with
+# CAP_KILL inheritable and ambient: ctl_isolation's.
+CAP_KILL = 1 << 5
+HOST_PROBE = probe_text(root='rw', nnp=0, opened=('/proc/self/status', '/dev/null'), pid='3801 ppid 3790',
+                        uid='0 0 0', gid='0 0 0', fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe'), (3, 'dir')),
+                        env=31, pdeathsig=0, netifs='lo:up,eth0:up', ipc='present', bnd=FULL_CAPS, prm=FULL_CAPS,
+                        eff=FULL_CAPS, inh=CAP_KILL, amb=CAP_KILL)
+
+
+def layout_text(sector='512', ss=None, ashift=('9', '9')):
+    ss = sector if ss is None else ss
+    return ('sector %s\n' % sector
+            + ''.join('getss /dev/loop%d %s\n' % (i, ss) for i in range(4))
+            + 'getss /dev/mapper/skzrg-data %s\n' % ss
+            + ''.join('ashift %s\n' % a for a in ashift)
+            + 'getss /dev/loop5 %s\n' % ss)
+
+
+RUN_MAIN = ('execve("/w/skyzfs-reguid-launch", ["/w/skyzfs-reguid-launch", "/b/skyzfs-reguid"], 0x1) = 0\n'
+            'openat(AT_FDCWD</w>, "/b/skyzfs-reguid", O_RDONLY|O_CLOEXEC) = 3</b/skyzfs-reguid>\n'
+            'openat(AT_FDCWD</w>, "/mnt/skz-reguid/config", O_RDONLY|O_CLOEXEC) = 4</mnt/skz-reguid/config>\n'
+            'unshare(CLONE_NEWNS) = 0\n'
+            'mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID|MS_NODEV, NULL) = 0\n'
+            'mknodat(AT_FDCWD</>, "/tmp/stage/clone", S_IFBLK|0600, makedev(0x7, 0x5)) = 0\n'
+            'pivot_root(".", ".") = 0\n'
+            'execve("/reguid", ["/reguid", "run", "/config"], 0x2 /* 0 vars */) = 0\n'
             'openat(AT_FDCWD</>, "/config", O_RDONLY) = 3</mnt/skz-reguid/root/config>\n'
             'clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM'
             '|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7f1, '
@@ -141,8 +190,15 @@ class Facts:
         self.write('strace/run.402', 'openat(AT_FDCWD</>, "/dev/clone", O_RDWR|O_DIRECT) = '
                    '5</mnt/skz-reguid/root/dev/clone<block 7:5>>\n'
                    'pread64(5</mnt/skz-reguid/root/dev/clone<block 7:5>>, "\\0"..., 512, 0) = 512\n')
-        self.write('root-mount.txt', 'rw,nosuid,nodev,relatime,inode64\n')
-        self.write('tool-caps.txt', caps())
+        self.write('probe.txt', probe_text())
+        self.write('probe.rc', '0\n')
+        self.write('neg-probe.txt', HOST_PROBE)
+        self.write('neg-probe.rc', '0\n')
+        self.write('tool-ids.txt', TOOL_IDS + '\n')
+        self.write('launcher-tests.txt', LAUNCHER_TESTS)
+        self.write('launcher-tests.rc', '0\n')
+        self.write('launcher-tests.count', '4\n')
+        self.write('layout.txt', layout_text())
         self.write('ftrace.txt', trace_line('skyzfs-reguid', 400, '7,5')
                    + trace_line('reguid', 402, '7,5')
                    + trace_line('z_wr_iss', 900, '7,2')
@@ -281,7 +337,7 @@ class TestJudge(unittest.TestCase):
         j, lines, code = self.f.judge()
         self.assertEqual(code, 0, j.lines)
         for k in ('trials_exit', 'premise_log_busy', 'premise_probe_sees_clone',
-                  'premise_isolation', 'premise_strace_follows', 'probe_lost',
+                  'launch_isolation', 'launcher_tests', 'premise_layout', 'premise_strace_follows', 'probe_lost',
                   'strace_fd_devices', 'tool_opens',
                   'tool_exit', 'strace_names_original', 'probe_original',
                   'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import',
@@ -485,7 +541,7 @@ class TestJudge(unittest.TestCase):
 
     def test_no_exec_of_the_tool_or_a_failed_one(self):
         for main in (RUN_MAIN.replace('execve("/reguid"', 'execve("/other"'),
-                     RUN_MAIN.replace('0x2 /* 61 vars */) = 0', '0x2) = -1 ENOENT (No such file)')):
+                     RUN_MAIN.replace('0x2 /* 0 vars */) = 0', '0x2) = -1 ENOENT (No such file)')):
             self.f.write('strace/run.401', main)
             _, lines, code = self.f.judge()
             self.assertEqual((lines['premise_probe_sees_clone'][0], lines['tool_exit'][0], code),
@@ -493,7 +549,7 @@ class TestJudge(unittest.TestCase):
 
     def test_a_failed_exec_says_so(self):
         # The second look at #224, N3: a fault of the tool's build, said as such.
-        self.f.write('strace/run.401', RUN_MAIN.replace('0x2 /* 61 vars */) = 0',
+        self.f.write('strace/run.401', RUN_MAIN.replace('0x2 /* 0 vars */) = 0',
                                                         '0x2) = -1 ENOENT (No such file)'))
         _, lines, code = self.f.judge()
         self.assertEqual(code, 2)
@@ -504,8 +560,8 @@ class TestJudge(unittest.TestCase):
             self.assertNotIn('not traced', lines[k][1], k)
 
     def test_two_files_with_the_exec(self):
-        # N2: which file is the tool's is then not known; chroot's opens
-        # before its exec must not be read as the tool's.
+        # N2: which file is the tool's is then not known; the launcher's
+        # opens before its exec must not be read as the tool's.
         self.f.write('strace/run.399', RUN_MAIN.replace('clone3(', 'xclone3('))
         _, lines, code = self.f.judge()
         self.assertEqual(code, 2)
@@ -642,26 +698,235 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(len(rc.named(texts, ['/dev/loop2'])), 1)
         self.assertEqual(len(rc.named(texts, ['/dev/disk/by-loop-ref/\\x2fw\\x2flog.img'])), 1)
 
-    def test_isolation_is_a_premise(self):
-        for name, text in (('root-mount.txt', 'rw,nosuid,relatime\n'),
-                           ('tool-caps.txt', caps(bnd=FULL_CAPS)),
-                           ('tool-caps.txt', caps(eff=DROPPED | 1 << 27)),
-                           ('tool-caps.txt', 'CapBnd:\t0\n')):
+    def test_isolation_is_the_launchers(self):
+        """Each item of the isolation fails the line, alone: the five
+        capability sets each (B2: a launcher that kept all but CAP_MKNOD
+        and CAP_SYS_ADMIN passed 053f702's judge), and the namespace,
+        ids, descriptors, environment and death signal."""
+        plants = {'root nosuid': dict(root='rw,nosuid'), 'root nodev': dict(root='rw,nodev'),
+                  'bnd': dict(bnd=DROPPED), 'prm': dict(prm=DROPPED), 'eff': dict(eff=1 << 1),
+                  'inh': dict(inh=1 << 16), 'amb': dict(amb=1 << 12), 'nnp': dict(nnp=0),
+                  'opens': dict(opened=('/proc/self/status',)), 'pid': dict(pid='7 ppid 0'),
+                  'ppid': dict(pid='1 ppid 3790'), 'uid': dict(uid='65533 0 65533'),
+                  'gid': dict(gid='65533 65533 0'), 'groups': dict(groups=1),
+                  'fd 3': dict(fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe'), (3, 'dir'))),
+                  'fd reg': dict(fds=((0, 'chr:1:3'), (1, 'reg'), (2, 'pipe'))),
+                  'fd 2 gone': dict(fds=((0, 'chr:1:3'), (1, 'pipe'))),
+                  'fd chr': dict(fds=((0, 'chr:1:5'), (1, 'pipe'), (2, 'pipe'))),
+                  'env': dict(env=1), 'pdeathsig': dict(pdeathsig=0),
+                  'netifs up': dict(netifs='lo:up'), 'netifs eth0': dict(netifs='lo:down,eth0:up'),
+                  'ipc': dict(ipc='present')}
+        for name, kw in plants.items():
+            with self.subTest(plant=name):
+                f = Facts()
+                try:
+                    f.write('probe.txt', probe_text(**kw))
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), lines['launch_isolation'])
+                finally:
+                    f.close()
+        _, lines, _ = self.f.judge()
+        self.assertEqual(lines['launch_isolation'],
+                         ('ok', 'root rw,nosuid,nodev; CapBnd CapPrm CapEff CapInh CapAmb empty; no_new_privs 1; '
+                                'no host path opens; pid 1 ppid 0; uid and gid 65533:65533, no groups; '
+                                'fds 0 chr:1:3 1 pipe 2 pipe; no environment; death signal 9; lo down alone; '
+                                'the host\'s queue unseen'))
+
+    def test_a_probe_that_did_not_run_or_said_too_little_is_the_rigs(self):
+        text = probe_text()
+        cut = [ln for ln in text.splitlines(True) if not ln.startswith('fd ')]
+        cases = [('probe.txt', 'CapBnd:\t0\n'), ('probe.txt', text.replace('opens 0\n', '')),
+                 ('probe.txt', 'root failed: statvfs: EPERM\n' + text),
+                 ('probe.txt', ''.join(cut)), ('probe.rc', '3\n'), ('probe.txt', None), ('probe.rc', None)]
+        for k in ('CapAmb', 'CapInh', 'pid', 'uid', 'gid', 'groups', 'env', 'pdeathsig', 'netifs', 'ipc_queue'):
+            cases.append(('probe.txt', ''.join(ln for ln in text.splitlines(True) if not ln.startswith(k))))
+        cases.append(('probe.txt', text.replace('netifs lo:down', 'netifs failed: if_nameindex: EPERM')))
+        cases.append(('probe.txt', text.replace('ipc_queue absent', 'ipc_queue failed: msgget: EACCES')))
+        for name, t in cases:
+            with self.subTest(name=name, text=t):
+                f = Facts()
+                try:
+                    if t is None:
+                        f.remove(name)
+                    else:
+                        f.write(name, t)
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['launch_isolation'][0], code), ('ERROR', 2), (name, t))
+                finally:
+                    f.close()
+
+    def test_a_leak_a_line_shows_is_failed_whatever_line_is_missing(self):
+        """A probe with a line missing is the rig's error, unless another
+        line shows a leak: that is FAILED, with the missing line named
+        beside it (#232's second look)."""
+        text = probe_text(amb=CAP_KILL)
+        for drop in ('env', 'netifs', 'CapInh'):
+            with self.subTest(drop=drop):
+                f = Facts()
+                try:
+                    f.write('probe.txt', ''.join(ln for ln in text.splitlines(True) if not ln.startswith(drop)))
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1))
+                    self.assertIn('CapAmb 0000000000000020: capabilities held', lines['launch_isolation'][1])
+                    self.assertIn("(and the rig's: no %s line)" % drop, lines['launch_isolation'][1])
+                finally:
+                    f.close()
+        f = Facts()
+        try:
+            f.write('probe.txt', probe_text(fds=((0, 'pipe'), (1, 'pipe'), (2, 'pipe'), (3, 'dir')))
+                    .replace('fds 4', 'fds 5'))
+            _, lines, code = f.judge()
+            self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), 'a descriptor 3 shown')
+        finally:
+            f.close()
+
+    def test_the_rig_hands_the_probes_a_descriptor_3_and_the_control_capabilities(self):
+        """The descriptor the launcher's allow-list must close, and the
+        inheritable and ambient sets of ctl_isolation, are the rig's
+        (reguid-rig.sh): both probes get descriptor 3, the control under
+        setpriv."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reguid-rig.sh')) as fh:
+            rig = fh.read().replace('\\\n', ' ')
+        probes = [ln for ln in rig.splitlines() if ln.startswith('lim ') and '"$PROBE"' in ln]
+        self.assertEqual(len(probes), 2, probes)
+        for ln in probes:
+            self.assertIn('3< "$WORK"', ln)
+        neg = [ln for ln in probes if 'neg-probe.txt' in ln]
+        self.assertEqual(len(neg), 1)
+        self.assertIn('setpriv --inh-caps +kill --ambient-caps +kill "$PROBE" run', neg[0])
+
+    def test_the_tools_ids_are_the_rigs(self):
+        for t in (None, 'nobody\n', '65533\n'):
+            with self.subTest(ids=t):
+                f = Facts()
+                try:
+                    if t is None:
+                        f.remove('tool-ids.txt')
+                    else:
+                        f.write('tool-ids.txt', t)
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['launch_isolation'][0], lines['ctl_isolation'][0], code),
+                                     ('ERROR', 'ERROR', 2))
+                finally:
+                    f.close()
+        f = Facts()
+        try:
+            f.write('tool-ids.txt', '65534:65534\n')
+            _, lines, code = f.judge()
+            self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), 'not the ids the rig gave')
+        finally:
+            f.close()
+
+    def test_launcher_tests(self):
+        _, lines, _ = self.f.judge()
+        self.assertEqual(lines['launcher_tests'], ('ok', "4 of the file's 4 passed, 0 failed"))
+        one = LAUNCHER_TESTS.replace('killed ... ok', 'killed ... FAILED').replace(
+            'test result: ok. 4 passed; 0 failed', 'test result: FAILED. 3 passed; 1 failed')
+        cases = {'one failed': ({'launcher-tests.txt': one, 'launcher-tests.rc': '101\n'}, 'FAILED', 1),
+                 'fewer than the file has': ({'launcher-tests.count': '5\n'}, 'FAILED', 1),
+                 'ok with exit 1': ({'launcher-tests.rc': '1\n'}, 'ERROR', 2),
+                 'did not build': ({'launcher-tests.txt': 'error[E0425]: cannot find value\n',
+                                    'launcher-tests.rc': '101\n'}, 'ERROR', 2),
+                 'no count': ({'launcher-tests.count': None}, 'ERROR', 2),
+                 'a count of 0': ({'launcher-tests.count': '0\n'}, 'ERROR', 2),
+                 'none of them run': ({'launcher-tests.txt': LAUNCHER_TESTS.replace(
+                     'ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+                     'ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out')}, 'FAILED', 1),
+                 'a test hung': ({'launcher-tests.txt': LAUNCHER_TESTS.split('test the_tool_ends')[0],
+                                  'launcher-tests.rc': '124\n'}, 'FAILED', 1),
+                 'a build that hung': ({'launcher-tests.txt': '   Compiling skyzfs-reguid-launch v0.1.0\n',
+                                        'launcher-tests.rc': '124\n'}, 'ERROR', 2),
+                 'no output': ({'launcher-tests.txt': None}, 'ERROR', 2),
+                 'no exit': ({'launcher-tests.rc': None}, 'ERROR', 2)}
+        for name, (files, want, code) in cases.items():
+            with self.subTest(case=name):
+                f = Facts()
+                try:
+                    for fn, t in files.items():
+                        if t is None:
+                            f.remove(fn)
+                        else:
+                            f.write(fn, t)
+                    _, lines, got = f.judge()
+                    self.assertEqual((lines['launcher_tests'][0], got), (want, code), lines['launcher_tests'])
+                finally:
+                    f.close()
+        f = Facts()
+        try:
+            f.write('launcher-tests.txt', one)
+            f.write('launcher-tests.rc', '101\n')
+            _, lines, _ = f.judge()
+            self.assertIn('the_tool_ends_when_its_launcher_is_killed', lines['launcher_tests'][1])
+        finally:
+            f.close()
+
+    def test_ctl_isolation(self):
+        """The probe without the launcher must be caught on each item of
+        CTL_ISOLATION; one it is not caught on is a finding about the
+        rig's evidence (exit 1), and a control that did not run, ERROR."""
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['ctl_isolation'], code),
+                         (('CAUGHT', 'caught on CapAmb CapBnd CapEff CapInh CapPrm env fds gid ipc netifs nnp '
+                                     'opens pdeathsig pid root uid'), 0))
+        f = Facts()
+        try:
+            f.write('neg-probe.txt', HOST_PROBE.replace('fd 3 dir\n', '').replace('fds 4', 'fds 3'))
+            _, lines, code = f.judge()
+            self.assertEqual((lines['ctl_isolation'][0], code), ('MISSED', 1))
+            self.assertIn('not on fds', lines['ctl_isolation'][1])
+            f.write('neg-probe.txt', HOST_PROBE.replace('ipc_queue present', 'ipc_queue absent'))
+            _, lines, code = f.judge()
+            self.assertEqual((lines['ctl_isolation'][0], code), ('MISSED', 1))
+            self.assertIn('not on ipc', lines['ctl_isolation'][1])
+            self.assertIn('(EXPECTED CAUGHT)', lines['ctl_isolation'][1])
+            # Without setpriv root holds no inheritable or ambient capability:
+            # each set is an item of its own (#232's second look).
+            f.write('neg-probe.txt', HOST_PROBE.replace('CapInh:\t%016x' % CAP_KILL, 'CapInh:\t%016x' % 0)
+                    .replace('CapAmb:\t%016x' % CAP_KILL, 'CapAmb:\t%016x' % 0))
+            _, lines, code = f.judge()
+            self.assertEqual((lines['ctl_isolation'][0], code), ('MISSED', 1))
+            self.assertIn('; not on CapInh CapAmb', lines['ctl_isolation'][1])
+        finally:
+            f.close()
+        for name, t in (('neg-probe.txt', None), ('neg-probe.rc', None), ('neg-probe.rc', '1\n'),
+                        ('neg-probe.txt', HOST_PROBE.replace('env 31\n', ''))):
+            with self.subTest(name=name, text=t):
+                f = Facts()
+                try:
+                    if t is None:
+                        f.remove(name)
+                    else:
+                        f.write(name, t)
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['ctl_isolation'][0], code), ('ERROR', 2))
+                finally:
+                    f.close()
+
+    def test_the_launchers_own_calls_before_its_exec_are_not_the_tools(self):
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['tool_opens'][0], code), ('ok', 0))
+
+    def test_the_layout_is_a_premise(self):
+        for text, want in ((layout_text('4096', ashift=('12', '12')), 'ok'),
+                           (layout_text('512', ashift=('9', '12')), 'ok'),
+                           (layout_text('4096', ashift=('12', '9')), 'ERROR'),
+                           (layout_text('4096', ss='512', ashift=('12', '12')), 'ERROR'),
+                           (layout_text('512', ss='4096'), 'ERROR'),
+                           (layout_text('1024'), 'ERROR'),
+                           (layout_text('512', ashift=()), 'ERROR'),
+                           (None, 'ERROR')):
             f = Facts()
             try:
-                f.write(name, text)
+                if text is None:
+                    f.remove('layout.txt')
+                else:
+                    f.write('layout.txt', text)
                 _, lines, code = f.judge()
-                self.assertEqual((lines['premise_isolation'][0], code), ('ERROR', 2), text)
+                self.assertEqual((lines['premise_layout'][0], code), (want, 0 if want == 'ok' else 2), text)
             finally:
                 f.close()
-        for name in ('root-mount.txt', 'tool-caps.txt'):
-            f = Facts()
-            try:
-                f.remove(name)
-                _, lines, code = f.judge()
-                self.assertEqual((lines['premise_isolation'][0], code), ('ERROR', 2), name)
-            finally:
-                f.close()
+        _, lines, _ = self.f.judge()
+        self.assertEqual(lines['premise_layout'], ('ok', '512-byte sectors on 6 devices, ashift 9 9'))
 
     # D2: a trace that lost events.
     def test_lost_events(self):
@@ -1325,6 +1590,71 @@ class TestJudge(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(rc.main(['x', 'logvdev', os.path.join(self.f.d, 'zdb.txt')]), 0)
         self.assertEqual(out.getvalue(), '1 555\n')
+
+
+
+# The launcher of 1fa2b28 on (M3.5): it reads /proc and /etc on the host,
+# forks the tool as the first process of a PID namespace of its own, and
+# waits. The child execs /reguid; inside the namespace its threads are 2,
+# 3, ..., which strace --pidns-translation gives as the tids its files are
+# named by.
+FORK_PARENT = ('execve("/w/skyzfs-reguid-launch", ["/w/skyzfs-reguid-launch", "65533:65533"], 0x1) = 0\n'
+               'openat(AT_FDCWD</w>, "/etc/passwd", O_RDONLY|O_CLOEXEC) = 3</etc/passwd>\n'
+               'openat(AT_FDCWD</w>, "/proc/1/status", O_RDONLY|O_CLOEXEC) = 3</proc/1/status>\n'
+               'openat(AT_FDCWD</w>, "/b/skyzfs-reguid", O_RDONLY|O_CLOEXEC) = 3</b/skyzfs-reguid>\n'
+               'unshare(CLONE_NEWNS|CLONE_NEWIPC|CLONE_NEWPID|CLONE_NEWNET) = 0\n'
+               'mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID|MS_NODEV, NULL) = 0\n'
+               'clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, '
+               'child_tidptr=0x7f) = 501\n'
+               'wait4(501, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 501\n')
+FORK_CHILD = ('setresuid(65533, 65533, 65533) = 0\n'
+              'execve("/reguid", ["/reguid", "run", "/config"], 0x2 /* 0 vars */) = 0\n'
+              'openat(AT_FDCWD</>, "/config", O_RDONLY) = 3</config>\n'
+              'clone3({flags=CLONE_VM|CLONE_THREAD, child_tid=0x7f1, parent_tid=0x7f1, exit_signal=0, '
+              'stack=0x7f0, stack_size=0x7fff00, tls=0x7f2} => {parent_tid=[2]}, 88) '
+              "= 2 /* 502 in strace's PID NS */\n")
+FORK_THREAD = ('openat(AT_FDCWD</>, "/dev/clone", O_RDWR|O_DIRECT) = 4</dev/clone<block 7:4>>\n'
+               'clone3({flags=CLONE_VM|CLONE_THREAD, child_tid=0x7f3, parent_tid=0x7f3, exit_signal=0, '
+               "stack=0x7f0, stack_size=0x7fff00, tls=0x7f2}, 88) = 3 /* 503 in strace's PID NS */\n")
+FORK_GRANDTHREAD = 'openat(AT_FDCWD</>, "/dev/urandom", O_RDONLY) = 5</dev/urandom>\n'
+
+
+class ForkedTool(unittest.TestCase):
+    def texts(self):
+        return {500: FORK_PARENT, 501: FORK_CHILD, 502: FORK_THREAD, 503: FORK_GRANDTHREAD}
+
+    def test_the_tool_is_its_exec_and_what_it_spawned_at_any_depth(self):
+        tid, tool = rc.after_exec(self.texts())
+        self.assertEqual((tid, sorted(tool)), (501, [501, 502, 503]))
+        self.assertNotIn('setresuid', tool[501])
+        self.assertEqual(rc.tool_opens(tool), ({'/config': 1, '/dev/clone': 1, '/dev/urandom': 1}, []))
+
+    def test_the_launchers_host_opens_are_not_the_tools(self):
+        # Before the fork design (2032ae6) every file but the exec's was the
+        # tool's: the launcher's /etc/passwd and /proc reads would be.
+        _, tool = rc.after_exec(self.texts())
+        opens, wrong = rc.tool_opens(tool)
+        self.assertFalse({'/etc/passwd', '/proc/1/status', '/b/skyzfs-reguid'} & set(opens), opens)
+        self.assertEqual(wrong, [])
+
+    def test_a_tid_inside_the_namespace_is_read_as_strace_names_its_file(self):
+        self.assertEqual(rc.spawned(FORK_CHILD), {502})
+        self.assertEqual(rc.unfollowed(self.texts()), (3, [], [500]))
+
+    def test_with_no_translation_the_namespaces_tids_have_no_file(self):
+        untranslated = {k: v.replace(" /* 502 in strace's PID NS */", '').replace(" /* 503 in strace's PID NS */", '')
+                        for k, v in self.texts().items()}
+        spawned, missing, unmade = rc.unfollowed(untranslated)
+        self.assertEqual((spawned, missing, unmade), (3, [2, 3], [500, 502, 503]))
+        _, tool = rc.after_exec(untranslated)
+        self.assertEqual(sorted(tool), [501])
+
+    def test_a_thread_the_launcher_spawned_is_not_the_tools(self):
+        texts = self.texts()
+        texts[500] += 'clone3({flags=CLONE_VM|CLONE_THREAD}, 88) = 504\n'
+        texts[504] = 'openat(AT_FDCWD</>, "/etc/group", O_RDONLY) = 3</etc/group>\n'
+        _, tool = rc.after_exec(texts)
+        self.assertEqual(sorted(tool), [501, 502, 503])
 
 
 if __name__ == '__main__':

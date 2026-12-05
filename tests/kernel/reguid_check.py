@@ -16,9 +16,14 @@ Step 1 (no kernel):
 - trials_exit: contrib/skyzfs-reguid/trials.sh, the tool's userland
   trials with their own negative controls, ended 0.
 
-Step 2, the tool run alone (a private mount namespace, a tmpfs root
-with the tool, its configuration and the clone as /dev/clone) while the
-original is imported under a sync-write load:
+Step 2, the tool run through the agent's launcher
+(skyzfs-reguid-launch: a private mount namespace, a tmpfs root with the
+tool, its configuration and the clone as /dev/clone) while the original
+is imported under a sync-write load, on loop devices of 512-byte or
+4096-byte logical sectors (layout.txt):
+- premise_layout (rig): every loop device has the asked sector size,
+  and on 4096-byte sectors ZFS chose ashift 12 for every vdev (M3.5's
+  S5: the agent runs the tool on a ublk device of 4096-byte sectors).
 - premise_log_busy (rig): before the copy, the original's log took
   writes over a 3 s interval (`zpool iostat -y POOL 3 1`: the
   interval's rates, not averages since the import) and the load had
@@ -41,16 +46,41 @@ original is imported under a sync-write load:
   line that made a thread, for one that strace wrote in another form
   would leave "0 tids spawned" and nothing unfollowed (the review of
   #228).
-- premise_isolation (rig): the run's isolation is a chroot, nodev and
-  CAP_MKNOD and CAP_SYS_ADMIN dropped, not M3 notes N4's pivot: the
-  run's mount namespace still holds the host's tree, and the tool keeps
-  CAP_SYS_CHROOT, so a chroot escape would reach the host's /dev (the
-  second look at #224, D7; chroot is in MAKES, so tool_opens fails one).
-  The line pins its tmpfs root mounted nodev (root-mount.txt) and
-  neither CAP_MKNOD nor CAP_SYS_ADMIN in the process that becomes the
-  tool's strace (tool-caps.txt, read by that process before its exec:
-  bounding, permitted and effective sets, N7), so a node the tool made
-  itself could neither be made nor opened (D1).
+- launch_isolation: the launcher gave the tool design §5.4's
+  isolation, as the probe (reguid_probe.c, run by the launcher in the
+  tool's place with the run's arguments, and handed a descriptor 3 on a
+  directory of the host's) saw it from inside: the root mounted nodev
+  and nosuid; the bounding, permitted, effective, inheritable and
+  ambient capability sets all empty (#232's review, B2); no_new_privs
+  set; none of the probe's host paths (/proc, /sys, /dev/null, /etc,
+  /bin/sh, /tmp) opens; PID 1 with its parent outside its namespace
+  (getppid 0); the tool's user and group ids (tool-ids.txt, as the rig
+  gave them), real, effective and saved, and no supplementary group;
+  descriptors 0, 1 and 2 alone, each a pipe or the null device (the
+  launcher's allow-list closed 3); an empty environment; SIGKILL as its
+  parent-death signal; the loopback device alone, down (a network
+  namespace of its own); a System V message queue that the rig made on
+  the host (`reguid-probe ipc-make`) not seen (an IPC namespace of its
+  own). A verdict on the launcher; a probe that did not run or printed
+  no line of one of these is ERROR. Not shown here: the launcher's
+  refusals (launcher_tests). Before
+  M3.5 the rig made this isolation itself (a chroot), and the line was
+  its premise.
+- launcher_tests: the launcher's own tests, run as root by the workflow
+  (bins/skyzfs-reguid-launch/tests/in_namespace.rs, ignored tests): the
+  ids that are not the tool's and a standard descriptor that is not a
+  pipe or the null device refused, the tool ended with a killed
+  launcher, what the tool sees inside. Every ignored test the file has
+  (launcher-tests.count) passed: FAILED when one failed or fewer
+  passed, ERROR when they did not build or run (#232's review, D6).
+- ctl_isolation: the same probe run on the host as root, without the
+  launcher, with the same descriptor 3 and the queue, and under setpriv
+  with CAP_KILL in its inheritable and ambient sets: the judge of
+  launch_isolation must find it wrong on each of CTL_ISOLATION (CAUGHT),
+  each capability set an item of its own. It shows only that the probe
+  and the judge can see each item go wrong, not that the launcher could
+  fail on it (#232's second look). Not among them: groups (root on the
+  host may have none).
 - probe_lost (rig): no `[LOST N EVENTS]` line in the trace (D2); with
   one, the probe's lines are ERROR.
 - tool_args (rig): no output of config or run, the control's included,
@@ -174,7 +204,10 @@ import os
 import re
 import sys
 
-EXPECTED = {'ctl_strace': 'CAUGHT', 'ctl_probe': 'CAUGHT'}
+EXPECTED = {'ctl_strace': 'CAUGHT', 'ctl_probe': 'CAUGHT', 'ctl_isolation': 'CAUGHT'}
+# The controls of the build without the resolver, run once the original
+# is exported.
+NEG_CONTROLS = ('ctl_strace', 'ctl_probe')
 
 AUX = ('log', 'cache', 'spare')
 ORIG_DEVICES = ('data', 'data-loop') + AUX
@@ -191,13 +224,17 @@ MAKES = re.compile(r'^(mknodat?|mount|mount_setattr|open_tree|move_mount|fsmount
 EXEC = re.compile(r'^execve\("/reguid", .*\)\s*=\s*0$')
 EXEC_FAILED = re.compile(r'^execve\("/reguid", .*\)\s*=\s*-1 (\w+)')
 # A clone, clone3, fork or vfork that returned a tid (in the parent).
-SPAWN = re.compile(r'^(?:clone3?|v?fork)\(.*\)\s*=\s*(\d+)$')
+# A tid that a clone, clone3, fork or vfork returned. Inside the tool's PID
+# namespace the call returns the namespace's own tid, and strace
+# --pidns-translation gives the one its files are named by after it:
+# `= 2 /* 31868 in strace's PID NS */`, which is the one taken.
+SPAWN = re.compile(r'^(?:clone3?|v?fork)\(.*\)\s*=\s*(\d+)(?:\s*/\* (\d+) in strace\'s PID NS \*/)?$')
 LOST = re.compile(r'\[LOST \d+ EVENTS\]')
 FD_BLOCK = re.compile(r'<block (\d+):(\d+)>')
-CAP_MKNOD, CAP_SYS_ADMIN = 27, 21
+SECTORS = ('512', '4096')
 # Lines of step 2, shown NA when the rig called the tool wrongly (S3).
-STEP2 = ('premise_log_busy', 'premise_probe_sees_clone', 'premise_strace_follows',
-         'premise_isolation', 'probe_lost',
+STEP2 = ('premise_layout', 'premise_log_busy', 'premise_probe_sees_clone', 'premise_strace_follows',
+         'launch_isolation', 'probe_lost',
          'tool_exit', 'tool_identity', 'tool_lists_empty', 'tool_resolver',
          'strace_names_original', 'strace_fd_devices', 'tool_opens', 'probe_original',
          'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import', 'clone_online',
@@ -364,29 +401,45 @@ def unfollowed(texts):
     of those, the process strace started."""
     got = set()
     for text in texts.values():
-        for line in text.splitlines():
-            m = SPAWN.match(line)
-            if m:
-                got.add(int(m.group(1)))
+        got |= spawned(text)
     return (len(got), sorted(t for t in got if t not in texts),
             sorted(t for t in texts if t not in got))
 
 
+def spawned(text):
+    """The tids the clones, clone3s, forks and vforks of TEXT returned, as
+    strace names their files (SPAWN)."""
+    out = set()
+    for line in text.splitlines():
+        m = SPAWN.match(line)
+        if m:
+            out.add(int(m.group(2) or m.group(1)))
+    return out
+
+
 def after_exec(texts):
     """(tid, {tid: text}) of the run's strace from execve("/reguid") on:
-    the rest of the file of the thread that made it, and every other
-    file (chroot is one thread, so the others are the tool's). (None,
-    {}) unless exactly one file has such an exec that succeeded: with
-    none the run was not traced, with two or more which is the tool's
-    is not known (N2)."""
+    the rest of the file of the process that made it, and the file of
+    every thread and process made from there on, and from those, at any
+    depth. The launcher forks the tool as the first process of a PID
+    namespace of its own and waits for it (M3.5): its own file, and its
+    calls between the fork and the exec, are not the tool's. (None, {})
+    unless exactly one file has such an exec that succeeded: with none
+    the run was not traced, with two or more which is the tool's is not
+    known (N2)."""
     tids = execs(texts)
     if len(tids) != 1:
         return None, {}
     tid = tids[0]
     lines = texts[tid].splitlines()
     i = next(i for i, line in enumerate(lines) if EXEC.match(line))
-    out = {t: x for t, x in texts.items() if t != tid}
-    out[tid] = '\n'.join(lines[i + 1:])
+    out = {tid: '\n'.join(lines[i + 1:])}
+    todo = sorted(spawned(out[tid]))
+    while todo:
+        t = todo.pop()
+        if t in texts and t not in out:
+            out[t] = texts[t]
+            todo += sorted(spawned(texts[t]))
     return tid, out
 
 
@@ -428,22 +481,143 @@ def fd_devices(texts):
     return out
 
 
-def caps_without(text, bits):
-    """'' when the CapBnd, CapPrm and CapEff of /proc/PID/status's lines
-    in text hold none of bits, else why not."""
-    sets = {}
+def layout(text):
+    """(why, sector, [(device, logical sector size)], [ashift]) of
+    layout.txt; why is '' when it reads."""
+    if text is None:
+        return 'no layout.txt', None, [], []
+    sector, getss, ashift = None, [], []
+    for line in text.splitlines():
+        f = line.split()
+        if f[:1] == ['sector'] and len(f) == 2:
+            sector = f[1]
+        elif f[:1] == ['getss'] and len(f) >= 3:
+            getss.append((f[1], ' '.join(f[2:])))
+        elif f[:1] == ['ashift'] and len(f) == 2:
+            ashift.append(f[1])
+    if sector not in SECTORS:
+        return 'layout.txt names no sector size of %s' % ' or '.join(SECTORS), sector, getss, ashift
+    if len(getss) < 6 or not ashift:
+        return ('layout.txt has %d devices and %d ashifts: the rig wrote six devices and the pool\'s'
+                % (len(getss), len(ashift))), sector, getss, ashift
+    return '', sector, getss, ashift
+
+
+# The capability sets the probe prints, each of which must be empty
+# (design §5.4: "with no capability"; #232's review, B2).
+CAP_SETS = ('CapBnd', 'CapPrm', 'CapEff', 'CapInh', 'CapAmb')
+# The descriptors the launcher lets through (its allow-list): 0, 1 and
+# 2, each a pipe or the null device.
+FDS_ALLOWED = {0, 1, 2}
+FD_KINDS = ('pipe', 'chr:1:3')
+# What ctl_isolation, the probe on the host without the launcher, must be
+# caught on: each item the launcher makes and the host does not have. Each
+# capability set is an item of its own; the rig runs that probe with a
+# capability in the inheritable and ambient sets, which root on the host
+# does not otherwise hold (#232's second look).
+CTL_ISOLATION = CAP_SETS + ('env', 'fds', 'gid', 'ipc', 'netifs', 'nnp', 'opens', 'pdeathsig', 'pid', 'root', 'uid')
+
+
+def probe(text, ids):
+    """(why [the rig's], bad [(item, what) of the launcher's], seen) of
+    the probe's lines, with IDS the tool's (uid, gid): why when a line is
+    missing or a call failed inside it. Each item whose line was read is
+    judged even where why is not empty, so that a leak a line shows is not
+    hidden by another line that is missing (#232's second look). The
+    items: root (nodev and nosuid), each of CAP_SETS (empty), nnp (no_new_privs 1), opens (no
+    host path), pid (1, its parent outside: 0), uid and gid (the tool's,
+    real, effective and saved), groups (none), fds (FDS_ALLOWED, each of
+    FD_KINDS), env (empty), pdeathsig (SIGKILL, 9), netifs (lo alone,
+    down), ipc (the rig's System V queue on the host not seen)."""
+    why, bad = [], []
+    got = {}
+    opened, fds, sets = [], {}, {}
     for line in (text or '').splitlines():
-        k, _, v = line.partition(':')
-        if k in ('CapBnd', 'CapPrm', 'CapEff'):
+        f = line.split()
+        if not f:
+            continue
+        k = f[0].rstrip(':')
+        if len(f) >= 2 and f[1].rstrip(':') == 'failed':
+            why.append('the probe: ' + ' '.join(f))
+        elif k in CAP_SETS and len(f) == 2:
             try:
-                sets[k] = int(v.strip(), 16)
+                sets[k] = int(f[1], 16)
             except ValueError:
-                pass
-    if len(sets) != 3:
-        return 'no capability sets'
-    held = ['%s has %s' % (k, ' '.join(str(b) for b in bits if v >> b & 1))
-            for k, v in sorted(sets.items()) if any(v >> b & 1 for b in bits)]
-    return '; '.join(held)
+                why.append('the probe: %s' % line.strip())
+        elif k == 'root' and len(f) == 2:
+            got['root'] = f[1].split(',')
+        elif k == 'NoNewPrivs' and len(f) == 2:
+            got['nnp'] = f[1]
+        elif k == 'opened' and len(f) == 2:
+            opened.append(f[1])
+        elif k == 'fd' and len(f) == 3 and f[1].isdigit():
+            fds[int(f[1])] = f[2]
+        elif k in ('opens', 'fds', 'env', 'groups', 'pdeathsig') and len(f) == 2 and f[1].lstrip('-').isdigit():
+            got[k] = int(f[1])
+        elif k == 'pid' and len(f) == 4 and f[2] == 'ppid':
+            got['pid'] = (f[1], f[3])
+        elif k in ('uid', 'gid') and len(f) == 4:
+            got[k] = tuple(f[1:])
+        elif k == 'netifs' and len(f) == 2:
+            got['netifs'] = f[1].split(',')
+        elif k == 'ipc_queue' and len(f) == 2 and f[1] in ('present', 'absent'):
+            got['ipc_queue'] = f[1]
+    for k in ('root', 'nnp', 'opens', 'pid', 'uid', 'gid', 'groups', 'fds', 'env', 'pdeathsig', 'netifs',
+              'ipc_queue'):
+        if k not in got:
+            why.append('no %s line' % k)
+    missing = [k for k in CAP_SETS if k not in sets]
+    if missing:
+        why.append('no %s line' % ' '.join(missing))
+    if 'fds' in got and got['fds'] != len(fds):
+        why.append('fds %d with %d fd lines' % (got['fds'], len(fds)))
+    for flag in ('nodev', 'nosuid'):
+        if 'root' in got and flag not in got['root']:
+            bad.append(('root', 'root %s, without %s' % (','.join(got['root']), flag)))
+    for k in CAP_SETS:
+        if sets.get(k):
+            bad.append((k, '%s %016x: capabilities held' % (k, sets[k])))
+    if 'nnp' in got and got['nnp'] != '1':
+        bad.append(('nnp', 'no_new_privs %s' % got['nnp']))
+    if got.get('opens') or opened:
+        bad.append(('opens', '%d host paths opened inside: %s' % (max(got.get('opens', 0), len(opened)),
+                                                                 ' '.join(opened))))
+    if 'pid' in got and got['pid'] != ('1', '0'):
+        bad.append(('pid', 'pid %s ppid %s, not 1 and 0: not the first process of a PID namespace of its own'
+                    % got['pid']))
+    for k, want in (('uid', ids[0]), ('gid', ids[1])):
+        if k in got and got[k] != (str(want),) * 3:
+            bad.append((k, '%s %s, not %s three times' % (k, ' '.join(got[k]), want)))
+    if got.get('groups'):
+        bad.append(('groups', '%d supplementary groups' % got['groups']))
+    odd = ['%d %s' % (n, t) for n, t in sorted(fds.items()) if n not in FDS_ALLOWED or t not in FD_KINDS]
+    # A descriptor line that names one outside the allow-list is a leak
+    # whatever else is missing; one of 0, 1 or 2 not named is one only where
+    # every fd line the count says was read.
+    if odd or (got.get('fds') == len(fds) and set(fds) != FDS_ALLOWED):
+        bad.append(('fds', 'descriptors %s, want 0 1 2, each a pipe or the null device'
+                    % (', '.join('%d %s' % kv for kv in sorted(fds.items())) or 'none')))
+    if got.get('env'):
+        bad.append(('env', '%d environment strings' % got['env']))
+    if 'pdeathsig' in got and got['pdeathsig'] != 9:
+        bad.append(('pdeathsig', 'death signal %d, not SIGKILL' % got['pdeathsig']))
+    if 'netifs' in got and got['netifs'] != ['lo:down']:
+        bad.append(('netifs', 'network devices %s, not lo alone and down' % ','.join(got['netifs'])))
+    if got.get('ipc_queue') == 'present':
+        bad.append(('ipc', 'the host\'s System V queue seen: not an IPC namespace of its own'))
+    if why:
+        return why, bad, ''
+    return why, bad, ('root %s; %s empty; no_new_privs 1; no host path opens; pid 1 ppid 0; uid and gid %d:%d, '
+                      'no groups; fds %s; no environment; death signal 9; lo down alone; the host\'s queue unseen'
+                      % (','.join(got['root']), ' '.join(CAP_SETS), ids[0], ids[1],
+                         ' '.join('%d %s' % kv for kv in sorted(fds.items()))))
+
+
+def tool_ids(text):
+    """(uid, gid) of tool-ids.txt (UID:GID, as the rig gave the launcher),
+    or None."""
+    m = re.match(r'^(\d+):(\d+)\s*$', text or '')
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 FTRACE = re.compile(r'^\s*(.*)-(\d+)\s+(?:\(\s*[\d-]+\)\s+)?\[\d+\]\s.*?\s'
@@ -757,6 +931,7 @@ class Judge:
             return
 
         # The premises.
+        self.layout()
         w0 = iostat_wops(read(self.p('iostat-0.txt')), log_path)
         l0 = read_int(self.p('load-0.txt'))
         if w0 is None or l0 is None:
@@ -807,6 +982,7 @@ class Judge:
         self.add('probe_lost', 'ERROR' if lost else 'ok',
                  '; '.join(lost[:3]) if lost else 'no lost events')
         self.isolation()
+        self.launcher_tests()
 
         # The tool, alone.
         crc = read_int(self.p('config.rc'))
@@ -913,24 +1089,95 @@ class Judge:
         why = healthy(text)
         self.pin(key, not why, why or 'ONLINE, no errors')
 
-    def isolation(self):
-        """premise_isolation: nodev on the run's root, no CAP_MKNOD and no
-        CAP_SYS_ADMIN (D1)."""
-        mnt = read(self.p('root-mount.txt'))
-        caps = read(self.p('tool-caps.txt'))
-        why = []
-        if mnt is None:
-            why.append('no root-mount.txt')
-        elif 'nodev' not in mnt.strip().split(','):
-            why.append('root mounted %s, without nodev' % mnt.strip())
-        if caps is None:
-            why.append('no tool-caps.txt')
+    def layout(self):
+        """premise_layout: every loop of the asked sector size, ashift 12
+        on 4096-byte sectors (S5)."""
+        why, sector, getss, ashift = layout(read(self.p('layout.txt')))
+        if why:
+            self.add('premise_layout', 'ERROR', why)
+            return
+        bad = ['%s %s' % (d, v) for d, v in getss if v != sector]
+        if bad:
+            why = 'a loop not of %s-byte sectors: %s' % (sector, ', '.join(bad))
+        elif sector == '4096' and any(a != '12' for a in ashift):
+            why = 'ashift %s on 4096-byte sectors, not 12' % ' '.join(ashift)
+        self.add('premise_layout', 'ERROR' if why else 'ok', why or '%s-byte sectors on %d devices, ashift %s'
+                 % (sector, len(getss), ' '.join(ashift)))
+
+    def launcher_tests(self):
+        """launcher_tests: the launcher's own tests as root
+        (in_namespace.rs, run by the workflow): every ignored test of the
+        file passed. A run that timeout(1) ended after its tests began
+        (exit 124) is FAILED: a test hung."""
+        rc = read_int(self.p('launcher-tests.rc'))
+        want = read_int(self.p('launcher-tests.count'))
+        text = read(self.p('launcher-tests.txt'))
+        if rc is None or want is None or text is None or want < 1:
+            self.add('launcher_tests', 'ERROR', 'the launcher\'s tests did not run (launcher-tests.rc, .count, .txt)')
+            return
+        results = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed;', text, re.M)
+        failed = re.findall(r'^test (\S+) \.\.\. FAILED$', text, re.M)
+        if not results and rc == 124 and re.search(r'^running \d+ tests?$', text, re.M):
+            # timeout(1) ended a test that hung, as the control rig reads a
+            # kernel test that hangs: a verdict on the launcher.
+            self.add('launcher_tests', 'FAILED', 'a test did not end within the workflow\'s 900 s (exit 124): %s'
+                     % ' '.join(text.split()[-30:]))
+            return
+        if len(results) != 1:
+            self.add('launcher_tests', 'ERROR', 'ended %d with %d result lines: %s'
+                     % (rc, len(results), ' '.join(text.split()[-30:])))
+            return
+        word, passed, nfail = results[0][0], int(results[0][1]), int(results[0][2])
+        said = '%d of the file\'s %d passed, %d failed%s' % (passed, want, nfail,
+                                                             ': ' + ' '.join(failed) if failed else '')
+        if word == 'ok' and rc == 0 and passed == want and nfail == 0:
+            self.add('launcher_tests', 'ok', said)
+        elif word == 'FAILED' or nfail or passed < want:
+            self.add('launcher_tests', 'FAILED', said + ' (exit %d)' % rc)
         else:
-            c = caps_without(caps, (CAP_MKNOD, CAP_SYS_ADMIN))
-            if c:
-                why.append(c)
-        self.add('premise_isolation', 'ERROR' if why else 'ok',
-                 '; '.join(why) or 'root %s; no CAP_MKNOD, no CAP_SYS_ADMIN' % mnt.strip())
+            self.add('launcher_tests', 'ERROR', said + ' (exit %d)' % rc)
+
+    def isolation(self):
+        """launch_isolation: the probe's lines through the launcher;
+        ctl_isolation: the same probe on the host, without the launcher,
+        must be caught on each item of CTL_ISOLATION."""
+        ids = tool_ids(read(self.p('tool-ids.txt')))
+        if ids is None:
+            for k in ('launch_isolation', 'ctl_isolation'):
+                self.add(k, 'ERROR', 'no tool-ids.txt of UID:GID: the tool\'s ids are not known')
+            return
+        rc = read_int(self.p('probe.rc'))
+        text = read(self.p('probe.txt'))
+        if rc is None or text is None:
+            self.add('launch_isolation', 'ERROR', 'the probe did not run (no probe.rc or probe.txt)')
+        else:
+            why, bad, seen = probe(text, ids)
+            if rc != 0:
+                why.append('the probe through the launcher ended %d: %s' % (rc, ' '.join(text.split())[:200]))
+            if bad:
+                # A leak a line shows is a verdict, whatever else is missing.
+                also = ' (and the rig\'s: %s)' % '; '.join(why) if why else ''
+                self.pin('launch_isolation', False, '; '.join(m for _k, m in bad) + also)
+            elif why:
+                self.add('launch_isolation', 'ERROR', '; '.join(why))
+            else:
+                self.pin('launch_isolation', not bad, '; '.join(m for _k, m in bad) or seen)
+        rc = read_int(self.p('neg-probe.rc'))
+        text = read(self.p('neg-probe.txt'))
+        if rc is None or text is None:
+            self.add('ctl_isolation', 'ERROR', 'the probe without the launcher did not run (no neg-probe.rc '
+                     'or neg-probe.txt)')
+            return
+        why, bad, _seen = probe(text, ids)
+        if rc != 0:
+            why.append('the probe without the launcher ended %d: %s' % (rc, ' '.join(text.split())[:200]))
+        if why:
+            self.add('ctl_isolation', 'ERROR', '; '.join(why))
+            return
+        caught = sorted({k for k, _m in bad})
+        missed = [k for k in CTL_ISOLATION if k not in caught]
+        self.verdict('ctl_isolation', not missed, 'caught on %s%s' % (
+            ' '.join(caught) or 'nothing', '; not on %s' % ' '.join(missed) if missed else ''))
 
     def fd_devices(self, texts, orig_devs, clone_devs):
         got = fd_devices(texts)
@@ -1060,17 +1307,17 @@ class Judge:
         rc = read_int(self.p('neg-run.rc'))
         erc = read_int(self.p('export.rc'))
         if erc is None:
-            for k in EXPECTED:
+            for k in NEG_CONTROLS:
                 self.add(k, 'ERROR', 'the control did not run (no export.rc: the rig '
                          'stopped before it)')
             return
         if erc != 0:
-            for k in EXPECTED:
+            for k in NEG_CONTROLS:
                 self.add(k, 'ERROR', 'the original was not exported (export %s): the control '
                          'would open the live pool\'s devices and was not run' % erc)
             return
         if rc is None:
-            for k in EXPECTED:
+            for k in NEG_CONTROLS:
                 self.add(k, 'ERROR', 'the control did not run')
             return
         self.add('ctl_exit', 'INFO', 'export %s, config %s, run %d' % (
