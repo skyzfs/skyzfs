@@ -836,6 +836,15 @@ class TestJudge(unittest.TestCase):
                                   'launcher-tests.rc': '124\n'}, 'FAILED', 1),
                  'a build that hung': ({'launcher-tests.txt': '   Compiling skyzfs-reguid-launch v0.1.0\n',
                                         'launcher-tests.rc': '124\n'}, 'ERROR', 2),
+                 'a binary that died': ({'launcher-tests.txt': LAUNCHER_TESTS.split('test the_tool_ends')[0]
+                                         + 'error: test failed, to rerun pass `--test in_namespace`\n\nCaused by:\n'
+                                         '  process didn\'t exit successfully: `in_namespace-0f --ignored` '
+                                         '(signal: 11, SIGSEGV: invalid memory reference)\n',
+                                         'launcher-tests.rc': '101\n'}, 'FAILED', 1),
+                 'a binary killed': ({'launcher-tests.txt': LAUNCHER_TESTS.split('test the_tool_ends')[0],
+                                      'launcher-tests.rc': '137\n'}, 'FAILED', 1),
+                 'a build that failed': ({'launcher-tests.txt': '   Compiling skyzfs-reguid-launch v0.1.0\n'
+                                          'error: could not compile\n', 'launcher-tests.rc': '101\n'}, 'ERROR', 2),
                  'no output': ({'launcher-tests.txt': None}, 'ERROR', 2),
                  'no exit': ({'launcher-tests.rc': None}, 'ERROR', 2)}
         for name, (files, want, code) in cases.items():
