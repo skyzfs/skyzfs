@@ -1266,3 +1266,65 @@ fn clone_kill_at_takes_each_step_by_its_name() {
     }
     assert!(HOOKS_USAGE.contains("(manifest with --manifest-out only)"));
 }
+
+/// `delete --clone` takes the clone's place, its source and, where
+/// given, the directory of its volume; `--clone` and the place are
+/// needed, `--from` follows create's rule for a name, and `--kill-at`
+/// takes each step of the delete by its name in a build with the test
+/// hooks only.
+#[test]
+fn delete_clone_takes_a_place_a_source_and_a_directory() {
+    let line = "delete --clone --endpoint http://h --bucket b --volume v --from s";
+    match plain(line) {
+        Ok(Command::Delete(deleting)) => {
+            assert_eq!(deleting.remote.name, "v");
+            assert_eq!(deleting.remote.id, crate::remote::volume_id("v"));
+            assert_eq!(deleting.source, "s");
+            assert_eq!((deleting.dir, deleting.kill_at), (None, None));
+        }
+        other => panic!("{other:?}"),
+    }
+    match plain(&format!("{line} --dir /v/b")) {
+        Ok(Command::Delete(deleting)) => {
+            assert_eq!(deleting.dir.as_deref(), Some(Path::new("/v/b")));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        plain(&format!("{line} --dir /v/b")).map(|command| command.name()),
+        Ok("delete")
+    );
+    for (missing, name) in [
+        ("--clone ", "--clone"),
+        ("--endpoint http://h ", "--endpoint"),
+        ("--bucket b ", "--bucket"),
+        ("--volume v ", "--volume"),
+        (" --from s", "--from"),
+    ] {
+        assert_eq!(
+            plain(&line.replace(missing, "")),
+            Err(UsageError::Missing(name)),
+            "{missing}"
+        );
+    }
+    assert!(matches!(
+        plain(&line.replace("--from s", "--from .s")),
+        Err(UsageError::Value(..))
+    ));
+    assert!(plain(&format!("{line} --snapshot t")).is_err());
+    for step in crate::clone::delete::DeleteStep::ALL {
+        match hooked(&format!("{line} --kill-at {}", step.name())) {
+            Ok(Command::Delete(deleting)) => assert_eq!(deleting.kill_at, Some(step)),
+            other => panic!("{other:?}"),
+        }
+        assert!(plain(&format!("{line} --kill-at {}", step.name())).is_err());
+    }
+    assert!(HOOKS_USAGE.contains("delete ... [--kill-at head|clone-base|superblock|pins]"));
+    assert!(matches!(
+        hooked(&format!("{line} --kill-at pin")),
+        Err(UsageError::Value(..))
+    ));
+    assert!(USAGE.contains(
+        "skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]"
+    ));
+}

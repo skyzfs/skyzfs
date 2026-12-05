@@ -136,7 +136,8 @@ use skyzfs_ublk::records::{self, Files};
 use skyzfs_ublk::status::{self, Noted};
 use skyzfs_ublk::volume::StoreVolume;
 
-use crate::cli::{Ask, Cloning, Create, Exit, Volume};
+use crate::cli::{Ask, Cloning, Create, Deleting, Exit, Volume};
+use crate::clone::delete::{Deleted, NotDeleted};
 use crate::clone::record::{Record, CLONE};
 use crate::clone::{Cloned, Labels, NotCloned, Placing, Source, Step};
 use crate::control::{Reply, Request};
@@ -734,6 +735,107 @@ fn clone_with_blocks(
             cloned.row.cut.group,
         ),
         err: warning,
+    }
+}
+
+/// `delete --clone`: delete the clone `deleting.remote` of
+/// `deleting.source` in object storage through `delete`
+/// ([`crate::clone::delete::delete_within`]), with the volume in
+/// `deleting.dir`, where given and there, locked for the whole delete.
+///
+/// The directory is refused, with nothing deleted, while a daemon holds
+/// its lock (exit 5) or where it holds the record of another clone
+/// (exit 1); nothing in it is changed or removed, but its lock file is
+/// made where it is missing (the lock is taken as a create or a clone
+/// takes it, so that a serve started meanwhile is refused and not cut
+/// off under the delete). A directory that is not there is not looked
+/// at: the restore's undo removes its directory before it deletes the
+/// clone (M3.5b). The delete's own refusals: a clone in use is exit 5,
+/// anything else exit 1.
+///
+/// On success one line: `deleted the clone REMOTE, of SOURCE: WHAT. Its
+/// commits and segments are left in the bucket`, or, where nothing was
+/// left, `nothing to delete: the clone REMOTE, of SOURCE, has nothing
+/// left in object storage`.
+pub fn delete_clone(
+    deleting: &Deleting,
+    delete: impl FnOnce(&Remote, &str) -> Result<Deleted, NotDeleted>,
+) -> Output {
+    let remote = &deleting.remote;
+    let source = deleting.source.as_str();
+    let _lock = match &deleting.dir {
+        None => None,
+        Some(path) => match locked_for_delete(path, remote, source) {
+            Ok(lock) => lock,
+            Err(output) => return output,
+        },
+    };
+    match delete(remote, source) {
+        Ok(deleted) if deleted.nothing() => Output::said(
+            Exit::Done,
+            &format!(
+                "nothing to delete: the clone {remote}, of {source}, has nothing left in object \
+                 storage"
+            ),
+            "",
+        ),
+        Ok(deleted) => Output::said(
+            Exit::Done,
+            &format!(
+                "deleted the clone {remote}, of {source}: {}. Its commits and segments are \
+                 left in the bucket",
+                deleted.said(source)
+            ),
+            "",
+        ),
+        Err(NotDeleted::InUse(why)) => Output::said(Exit::RefusedHeld, "", &why),
+        Err(NotDeleted::Refused(why) | NotDeleted::Failed(why)) => {
+            Output::said(Exit::Error, "", &why)
+        }
+    }
+}
+
+/// The lock of the volume in `path` for [`delete_clone`]: none where
+/// `path` is not there; refused where a daemon holds it or the
+/// directory holds the record of another clone than `remote` of
+/// `source`.
+fn locked_for_delete(
+    path: &Path,
+    remote: &Remote,
+    source: &str,
+) -> Result<Option<<FsDir as skyzfs_local::io::Dir>::Lock>, Output> {
+    let shown = path.display();
+    let nothing = |why: &dyn std::fmt::Display| {
+        Output::error(format_args!("{shown}: {why}. Nothing was deleted"))
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(nothing(&e)),
+        Ok(meta) if !meta.is_dir() => return Err(nothing(&"not a directory")),
+        Ok(_) => {}
+    }
+    match crate::clone::record::read(path) {
+        Err(why) => return Err(nothing(&why)),
+        Ok(Some(record)) if record.volume != remote.name || record.source != source => {
+            return Err(nothing(&format_args!(
+                "it holds the record of the clone {} of {}, not of {} of {source}",
+                record.volume, record.source, remote.name
+            )))
+        }
+        Ok(_) => {}
+    }
+    let dir = FsDir::new(path).map_err(|e| nothing(&e))?;
+    match inplace::lock(&dir) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(OpenError::Locked) => Err(Output::said(
+            Exit::RefusedHeld,
+            "",
+            &format!(
+                "{shown}: a daemon serves the volume in it (another instance holds its lock). \
+                 Stop it first. Nothing was deleted"
+            ),
+        )),
+        Err(e) => Err(nothing(&e)),
     }
 }
 

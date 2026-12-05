@@ -5,6 +5,7 @@
 //!                [--endpoint URL --bucket BUCKET --volume NAME]
 //! skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
 //!                --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
+//! skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]
 //! skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--kernel-has-async-delete]
 //!                [--queues 1] [--depth N] [--io-threads N] [--hold-cuts]
 //!                [--intent-region-mib N] [--no-intent-header-sync]
@@ -141,6 +142,7 @@ pub const USAGE: &str = "usage:
                  [--endpoint URL --bucket BUCKET --volume NAME]
   skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
                  --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
+  skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]
   skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
@@ -167,6 +169,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
   skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
   skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]
                  (manifest with --manifest-out only)
+  skyzfsd delete ... [--kill-at head|clone-base|superblock|pins]
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]
@@ -271,10 +274,10 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       is refused, as is one whose ZFS manifest does not have the length
       and hash its row records. The snapshot is pinned for the clone
       (holder clone:NAME), in one step with a check that it was not
-      withdrawn or published again meanwhile; nothing in this version
-      takes away the pin of a clone that was made (one left by a clone
-      that was refused past it is released by the same command run
-      again). A pin keeps T from being retired only where
+      withdrawn or published again meanwhile; delete --clone takes away
+      the pin of a clone that was made (one left by a clone that was
+      refused past it is released by the same command run again, or by
+      delete --clone). A pin keeps T from being retired only where
       every skyzfsd and skyzfs-agent that retires SOURCE's snapshots is
       of this version or later: an older one retires T without looking
       for pins. NAME's first commit is the snapshot's data,
@@ -300,9 +303,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       clones made into one DIR at once), which keeps the pin and the
       NAME this run placed; and a record of NAME whose commit, first
       commit or manifest is not of the clone object storage holds,
-      which adds neither. No command of this version removes a pin and
-      NAME so kept (the clone's delete, M3.7, is to); the same clone
-      into another DIR takes them. NAME and SOURCE
+      which adds neither. delete --clone removes a pin and NAME so
+      kept; the same clone into another DIR takes them. NAME and SOURCE
       follow create's rule for a name, and T is 1 to 128 of A-Z, a-z,
       0-9, '.', '-' and '_'. --manifest-out PATH writes the checked
       manifest to PATH (replacing a file there, synced), before DIR is
@@ -314,6 +316,31 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       the size, the volume's id and identity, NAME, the snapshot's
       commit, and the pool's transaction group of the cut it was
       published from.
+
+  skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]
+      Delete the clone NAME of the volume SOURCE in object storage: its
+      head with the row of its last upload, its clone base and its
+      superblock, and then every pin clone:NAME on SOURCE's snapshots
+      with its row, in that order, so that a delete cut off leaves at
+      worst a pin with no clone, which keeps blocks of SOURCE and loses
+      none. The same command deletes what is left; on a name with
+      nothing left it says so and exits 0. A name under which only
+      a pin is left is accepted. NAME's commits and segments stay in the
+      bucket: nothing in this version removes them. Its lease row is
+      kept, so that a later serve of the name takes the lease at a newer
+      epoch; clone takes a name with no head whose lease is released or
+      run out. Refused with nothing deleted: a NAME whose lease is live
+      (a daemon serves it, or was killed less than a lease's time ago;
+      status 5); a NAME that is not a clone of SOURCE (a volume create
+      made, a clone of another volume, a superblock alone with no pin
+      on SOURCE); a clone with refs other than its head (snapshots of it
+      published) or rows other than that of its last upload (status 1).
+      With --dir DIR, the volume in DIR is locked for the whole delete,
+      and refused while a daemon serves it (status 5) or where DIR holds
+      the record of another clone (status 1); nothing in DIR is changed
+      or removed, and a DIR that is missing is not looked at. The keys
+      and the region are create's. One line is printed: what was
+      deleted.
 
   skyzfsd serve --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
@@ -700,6 +727,22 @@ pub struct Cloning {
     pub kill_at: Option<crate::clone::Step>,
 }
 
+/// `delete --clone`: delete a clone in object storage
+/// ([`crate::clone::delete`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deleting {
+    /// `--endpoint --bucket --volume`: the clone.
+    pub remote: Remote,
+    /// `--from`: the name of its source in the same bucket.
+    pub source: String,
+    /// `--dir`: the directory of the clone's volume on this node, locked
+    /// for the delete and refused while a daemon serves it.
+    pub dir: Option<PathBuf>,
+    /// Test hook `--kill-at STEP`: the step right after which the
+    /// daemon kills itself, as `kill -9` would.
+    pub kill_at: Option<crate::clone::delete::DeleteStep>,
+}
+
 /// `serve`: serve the volume until SIGTERM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Serve {
@@ -903,6 +946,8 @@ pub enum Command {
     Create(Create),
     /// `clone`.
     Clone(Cloning),
+    /// `delete --clone`.
+    Delete(Deleting),
     /// `serve`.
     Serve(Serve),
     /// `detach`.
@@ -939,6 +984,7 @@ impl Command {
         match self {
             Command::Create(_) => "create",
             Command::Clone(_) => "clone",
+            Command::Delete(_) => "delete",
             Command::Serve(_) => "serve",
             Command::Detach(_) => "detach",
             Command::Status(_) => "status",
@@ -985,6 +1031,16 @@ const CREATE: &[Opt] = &[
     opt("--bucket", true, false),
     opt("--volume", true, false),
     opt("--cache-of-head", false, true),
+];
+
+const DELETE: &[Opt] = &[
+    opt("--clone", false, false),
+    opt("--dir", true, false),
+    opt("--endpoint", true, false),
+    opt("--bucket", true, false),
+    opt("--volume", true, false),
+    opt("--from", true, false),
+    opt("--kill-at", true, true),
 ];
 
 const CLONE: &[Opt] = &[
@@ -1413,6 +1469,41 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     without_manifest: given.flag("--without-manifest"),
                 },
                 manifest_out,
+                kill_at,
+            }))
+        }
+        "delete" => {
+            let given = Given::collect(DELETE, args, hooks)?;
+            // The only kind of delete in this version: it is named, so
+            // that a later kind is not taken for it.
+            if !given.flag("--clone") {
+                return Err(UsageError::Missing("--clone"));
+            }
+            for name in ["--endpoint", "--bucket", "--volume"] {
+                given.get(name).ok_or(UsageError::Missing(name))?;
+            }
+            let remote = remote(&given)?.ok_or(UsageError::Missing("--endpoint"))?;
+            let from = given.get("--from").ok_or(UsageError::Missing("--from"))?;
+            crate::remote::check_name(from).map_err(|_| {
+                UsageError::Value(
+                    "--from".into(),
+                    "not 1 to 63 of A-Z, a-z, 0-9, '.', '-' and '_', beginning with a letter \
+                     or a digit",
+                )
+            })?;
+            let kill_at = given
+                .get("--kill-at")
+                .map(|step| {
+                    crate::clone::delete::DeleteStep::named(step).ok_or(UsageError::Value(
+                        "--kill-at".into(),
+                        "not head, clone-base, superblock or pins",
+                    ))
+                })
+                .transpose()?;
+            Ok(Command::Delete(Deleting {
+                remote,
+                source: from.to_owned(),
+                dir: given.get("--dir").map(PathBuf::from),
                 kill_at,
             }))
         }

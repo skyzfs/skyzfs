@@ -2869,3 +2869,171 @@ fn staged(dir: &Path) -> Vec<String> {
     names.sort();
     names
 }
+
+fn deleting(dir: Option<PathBuf>) -> Deleting {
+    Deleting {
+        remote: Remote::new("http://127.0.0.1:9000", "volumes", "pg-clone").expect("a place"),
+        source: "pg-data".into(),
+        dir,
+        kill_at: None,
+    }
+}
+
+/// `delete --clone` prints what was deleted, or that nothing was left,
+/// and exits 0; the delete's refusals are exit 5 for a clone in use and
+/// exit 1 otherwise, said on standard error. A `--dir` that is not
+/// there is not looked at.
+#[test]
+fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let gone = keep.path().join("gone");
+    let all = Deleted {
+        head: true,
+        row: false,
+        clone_base: true,
+        superblock: true,
+        pins: vec!["t".into(), "u".into()],
+    };
+    for (dir, answer, exit, out, err) in [
+        (
+            None,
+            Ok(all),
+            Exit::Done,
+            "deleted the clone volume pg-clone (",
+            "",
+        ),
+        (
+            Some(gone.clone()),
+            Ok(Deleted::default()),
+            Exit::Done,
+            "nothing to delete: the clone volume pg-clone (",
+            "",
+        ),
+        (
+            Some(gone.clone()),
+            Err(NotDeleted::InUse("in use".into())),
+            Exit::RefusedHeld,
+            "",
+            "skyzfsd: in use\n",
+        ),
+        (
+            None,
+            Err(NotDeleted::Refused("not a clone".into())),
+            Exit::Error,
+            "",
+            "skyzfsd: not a clone\n",
+        ),
+        (
+            None,
+            Err(NotDeleted::Failed("no answer".into())),
+            Exit::Error,
+            "",
+            "skyzfsd: no answer\n",
+        ),
+    ] {
+        let mut asked = None;
+        let output = delete_clone(&deleting(dir), |remote, source| {
+            asked = Some((remote.name.clone(), source.to_owned()));
+            answer
+        });
+        assert_eq!(asked, Some(("pg-clone".into(), "pg-data".into())));
+        assert_eq!(output.exit, exit, "{output:?}");
+        assert!(output.out.starts_with(out), "{output:?}");
+        assert_eq!(output.err, err, "{output:?}");
+    }
+    let output = delete_clone(&deleting(None), |_, _| {
+        Ok(Deleted {
+            head: true,
+            row: true,
+            clone_base: true,
+            superblock: true,
+            pins: vec!["t".into(), "u".into()],
+        })
+    });
+    assert!(
+        output.out.ends_with(
+            ", of pg-data: its head, the row of its last upload, its clone base, its superblock \
+             and its pins on the snapshots t, u of pg-data. Its commits and segments are left \
+             in the bucket\n"
+        ),
+        "{}",
+        output.out
+    );
+    assert!(!gone.exists(), "a missing --dir is not made");
+}
+
+/// With `--dir`, the volume there is locked for the whole delete: while
+/// another instance holds the lock, the delete is refused with exit 5
+/// and not asked; a directory with the record of another clone, or that
+/// is not a directory, is refused with exit 1; a directory with this
+/// clone's record, or with none, is locked while the delete runs.
+#[test]
+fn delete_clone_locks_the_directory_and_refuses_one_in_use_or_of_another_clone() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let dir = keep.path().join("volume");
+    std::fs::create_dir(&dir).expect("made");
+
+    // Held: refused, not asked.
+    let fs = FsDir::new(&dir).expect("the directory");
+    let held = inplace::lock(&fs).expect("locked");
+    let output = delete_clone(&deleting(Some(dir.clone())), |_, _| {
+        panic!("asked while the volume is held")
+    });
+    assert_eq!(output.exit, Exit::RefusedHeld, "{output:?}");
+    assert!(
+        output.err.contains("a daemon serves the volume in it")
+            && output.err.ends_with("Nothing was deleted\n"),
+        "{}",
+        output.err
+    );
+    drop(held);
+
+    // Free: locked while the delete runs, and let go after.
+    let output = delete_clone(&deleting(Some(dir.clone())), |_, _| {
+        let fs = FsDir::new(&dir).expect("the directory");
+        assert!(
+            matches!(inplace::lock(&fs), Err(OpenError::Locked)),
+            "the delete holds the lock"
+        );
+        Ok(Deleted::default())
+    });
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    inplace::lock(&FsDir::new(&dir).expect("the directory")).expect("let go");
+
+    // The record of this clone: deleted; of another clone or source:
+    // refused, not asked.
+    let asked = cloning(&dir, keep.path(), None);
+    let (given, _) = cloned(Placed::Made, CLONE_SIZE);
+    crate::clone::record::write(
+        &dir,
+        &Record::of(&asked.remote.name, &asked.source, &given, [1; 16]),
+    )
+    .expect("written");
+    let output = delete_clone(&deleting(Some(dir.clone())), |_, _| Ok(Deleted::default()));
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    for (name, source) in [("other", "pg-data"), ("pg-clone", "elsewhere")] {
+        let mut other = deleting(Some(dir.clone()));
+        other.remote = Remote::new("http://127.0.0.1:9000", "volumes", name).expect("a place");
+        other.source = source.into();
+        let output = delete_clone(&other, |_, _| panic!("asked for another clone's directory"));
+        assert_eq!(output.exit, Exit::Error, "{output:?}");
+        assert!(
+            output
+                .err
+                .contains("it holds the record of the clone pg-clone of pg-data, not of"),
+            "{}",
+            output.err
+        );
+    }
+
+    // Not a directory.
+    let file = keep.path().join("file");
+    std::fs::write(&file, b"x").expect("written");
+    let output = delete_clone(&deleting(Some(file)), |_, _| panic!("asked for a file"));
+    assert_eq!(output.exit, Exit::Error, "{output:?}");
+    assert!(
+        output.err.contains("not a directory. Nothing was deleted"),
+        "{}",
+        output.err
+    );
+}

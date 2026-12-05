@@ -51,12 +51,12 @@
 //!    a released one could lose them. A pin kept so, a stray one
 //!    included, is released by a later run of the same command that is
 //!    refused past its pin (the holder is the name's, not the run's), or
-//!    by M3.7's delete of the clone; nothing else in this version takes a
-//!    pin away (S8 of #210's review). Such a release is safe: in each of
-//!    those refusals no clone of that commit is under the name. That
-//!    delete should release every `clone:<name>` pin on
-//!    the source, not only the one on the snapshot it records, and
-//!    delete each pin's row (S5 of #210's review).
+//!    by `skyzfsd delete --clone` ([`delete`]); nothing else in this
+//!    version takes a pin away (S8 of #210's review). Such a release is
+//!    safe: in each of those refusals no clone of that commit is under
+//!    the name. The delete releases every `clone:<name>` pin on the
+//!    source, not only the one on the snapshot it records, and deletes
+//!    each pin's row (S5 of #210's review).
 //! 4. Where there is no volume under the name, it is made with
 //!    [`Engine::clone_volume_new`], whose
 //!    superblock and clone base are conditional writes: its first commit
@@ -68,7 +68,9 @@
 //!
 //! A name whose volume is there already is taken only where it is as a
 //! clone of this snapshot leaves it ([`Placed::Found`]): never served
-//! (no lease row), a superblock of the source's size, a clone base that
+//! (no lease row; a name with no head and a lease that is released or
+//! run out is one whose clone was deleted, and is taken as a name with
+//! nothing under it, [`delete`]), a superblock of the source's size, a clone base that
 //! names the source and the snapshot's commit, and head the first commit
 //! a clone makes, with the snapshot's shard index. So a clone cut off
 //! after its head and before the volume on this node was made is made
@@ -94,6 +96,7 @@ use skyzfs_upload::publish::{
 use crate::remote::Remote;
 use crate::upload::{engine_config, unserved, Placed};
 
+pub mod delete;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod kill;
 pub mod record;
@@ -261,7 +264,7 @@ where
             "{named} is the snapshot's own volume: a clone needs a name of its own"
         ));
     }
-    unserved(&refs, remote.id, &named).await?;
+    unserved_or_deleted(&refs, remote.id, &named, delete::now_ms()).await?;
     let (commit, row) = match look(&refs, source.id, &source.snapshot).await {
         Err(e) => return Err(format!("looking up {of}: {e}")),
         Ok(Seen::Absent) => return Err(format!("{of} is not published: there is no ref")),
@@ -429,6 +432,44 @@ async fn vacant<S: ObjectStore>(
                 "has no head and is begun as a clone of another volume or snapshot".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuse the name `vol` (`named` in words) where a daemon has served
+/// it ([`unserved`]), unless what is under it was deleted: with no head,
+/// a lease row is what a deleted clone leaves ([`delete`] keeps it, so
+/// that the name's epochs only grow), and it is refused only while it
+/// is live (expires after `now_ms`): a daemon serves the name, or one
+/// that served it was killed less than a lease's time ago.
+async fn unserved_or_deleted<R: RefStore>(
+    refs: &R,
+    vol: VolumeId,
+    named: &str,
+    now_ms: u64,
+) -> Result<(), String> {
+    let lease = refs
+        .lease_get(vol)
+        .await
+        .map_err(|e| format!("reading the lease of {named}: {e}"))?;
+    let Some(lease) = lease else {
+        return Ok(());
+    };
+    let head = refs
+        .get(vol, "head")
+        .await
+        .map_err(|e| format!("reading the head of {named}: {e}"))?;
+    if head.is_some() {
+        return unserved(refs, vol, named).await;
+    }
+    if lease.expires_at_ms > now_ms {
+        return Err(format!(
+            "{named} has no head and a live lease: it names {} at epoch {}, for {} ms more. \
+             A daemon serves the name; nothing was pinned or made",
+            lease.holder,
+            lease.epoch,
+            lease.expires_at_ms - now_ms
+        ));
     }
     Ok(())
 }
@@ -886,5 +927,7 @@ where
     Ok((cloned, labels))
 }
 
+#[cfg(test)]
+mod delete_tests;
 #[cfg(test)]
 mod tests;
