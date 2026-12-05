@@ -141,7 +141,8 @@ pub trait Ops {
     /// The clone of the snapshot, served.
     fn clone_volume(&mut self, snapshot: &str) -> Result<Clone, Error>;
     /// The device number of every leaf of every imported pool; `None`
-    /// for a leaf whose number cannot be read.
+    /// for a leaf whose number cannot be read. A leaf that is a regular
+    /// file is not listed: it cannot be the clone's block device.
     fn imported_leaves(&mut self) -> Result<Vec<Option<(u32, u32)>>, Error>;
     /// A new pool GUID: random, not 0.
     fn new_guid(&mut self) -> Result<u64, Error>;

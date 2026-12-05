@@ -21,7 +21,8 @@
 //!   four label areas are then read from the device.
 //! - [`Ops::imported_leaves`]: `zpool status -P -L` of every pool; each
 //!   word that begins a vdev's line with `/` is a leaf, and its device
-//!   number is read by `stat` ([`status_leaves`]).
+//!   number is read by `stat` ([`status_leaves`]). A leaf that is a
+//!   regular file is left out: it cannot be the clone's block device.
 //! - [`Ops::run_tool`]: the configuration written to `WORK/config`
 //!   (mode 0400), then `LAUNCHER UID:GID TOOL MAJOR:MINOR WORK/config
 //!   EXPECTED NEW NAME`, UID:GID the tool's own ids ([`Setup::tool_ids`]).
@@ -1341,10 +1342,16 @@ impl<H: Host> Ops for System<H> {
         let status = self.read("zpool", &["status", "-P", "-L"])?;
         let mut leaves = Vec::new();
         for path in status_leaves(&status) {
-            leaves.push(match self.host.stat(Path::new(&path)) {
-                Ok(Node::Block(rdev)) => Some(numbers(rdev)),
-                _ => None,
-            });
+            match self.host.stat(Path::new(&path)) {
+                Ok(Node::Block(rdev)) => leaves.push(Some(numbers(rdev))),
+                // A regular file (a file vdev, such as a log given as a
+                // file) cannot be the clone's block device: left out, so
+                // that a pool with one does not refuse every later
+                // restore on the machine (the testing session's kill rig,
+                // run 47501445104).
+                Ok(Node::File) => {}
+                Ok(Node::Other) | Err(_) => leaves.push(None),
+            }
         }
         Ok(leaves)
     }
@@ -3385,12 +3392,15 @@ mod tests {
         }
         host.ok(
             "zpool status -P -L",
-            "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE\n\ttank        ONLINE\n\t  /dev/sda  ONLINE\n\tlogs\n\t  /dev/sdb  ONLINE\n\nerrors: No known data errors\n",
+            "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE\n\ttank        ONLINE\n\t  /dev/sda  ONLINE\n\tlogs\n\t  /dev/sdb  ONLINE\n\t  /var/tmp/log.img  ONLINE\n\t  /dev/odd  ONLINE\n\nerrors: No known data errors\n",
         );
         host.nodes.insert(
             PathBuf::from("/dev/sda"),
             Node::Block(rustix::fs::makedev(8, 0)),
         );
+        host.nodes
+            .insert(PathBuf::from("/var/tmp/log.img"), Node::File);
+        host.nodes.insert(PathBuf::from("/dev/odd"), Node::Other);
         let mut system = System::new(host, setup, Limits::default(), None, Box::new(|_| {}));
         let alt = Path::new("/alt");
         system.import(4242, "new", alt, false).expect("import");
@@ -3414,8 +3424,10 @@ mod tests {
         assert_eq!(system.freeing("new").expect("freeing"), 123);
         assert_eq!(
             system.imported_leaves().expect("leaves"),
-            [Some((8, 0)), None],
-            "a leaf whose device number cannot be read is None"
+            [Some((8, 0)), None, None],
+            "a leaf whose device number cannot be read, or that is neither a block \
+             device nor a regular file, is None; a regular file (a file vdev) cannot \
+             be the clone's device and is left out"
         );
         let mut ran = given.to_vec();
         ran.push("zpool get -H -p -o value freeing new");
