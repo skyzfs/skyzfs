@@ -114,10 +114,13 @@ says so; it is still exit 2 here.
   host, and esc/b's mount point lies beneath it; ein holds c, a
   relative link to its own directory, and ein/c's mount point lies
   beneath it. d_escape_restore and d_escape_browse: the run ended 1
-  with the agent's words on esc/b, esc and ein/c are mounted where
+  with the agent's words on esc/b, esc and ein/c had been mounted where
   their places lie with their links followed (ein/c comes before esc/b
-  in the mount order), esc/b is not, the restore names what it left
-  mounted, and nothing was made in or mounted on the host's directory.
+  in the mount order) and esc/b not, as the undo's `undo unmount` lines
+  say; the run was undone (M3.5b, the lead's Q2: a failure in any step
+  is undone): nothing of the pool is mounted or imported after it; the
+  restore names what was mounted before it; nothing was made in or
+  mounted on the host's directory.
   snap/T3 (esc/b's place a directory again): dd/c's mount point is
   DD/l/../m with l an absolute link to the host's sub. snap/T4 (dd/c's
   set to DD/m): nl/c's is NL/l/nologin/../../x, a missing component
@@ -1371,7 +1374,26 @@ def browse_lines(f, r, pool):
 
 REFUSED = re.compile(r'(\S+): its mount point (\S+) is (\S+) with its links followed, '
                      r'not under the altroot (\S+); it was not mounted, nor anything after it in the order')
-LEFT = re.compile(r'; mounted before it and left mounted: (.*?); the members after it in the order keep canmount=off')
+# M3.5b (the lead's Q2): a failure in any step, the mount step included,
+# is undone, so the members mounted before the refused one are unmounted
+# again and the pool exported. The restore's error names them (c2c5d83's
+# words; `none` when there were none); the undo's `undo unmount SOURCE
+# PLACE` lines say where each was mounted.
+MOUNTED_BEFORE = re.compile(r'; mounted before it: (.*?); the members after it in the order were not mounted '
+                            r'\(canmount=off\)')
+UNDONE = 'skyzfs-agent: what the {kind} made is undone: '
+
+
+def undo_unmounts(out):
+    """{source: place} of the run's `undo unmount` lines."""
+    got = {}
+    for ln in out.splitlines():
+        w = ln.split()
+        if len(w) == 4 and w[:2] == ['undo', 'unmount']:
+            got[w[2]] = w[3]
+    return got
+
+
 # CASE -> what its refusing runs must show: the member refused, its mount
 # point under node A's, where it leads under the host's directory (esc),
 # the members mounted before it with where they lie under node A's mount
@@ -1427,10 +1449,12 @@ def refusal_judge(case, kind, e, r, host, pool):
     did wrong: [] when it ended 1 with the agent's words on the member
     (the clone's name in a restore, node A's in a browse; the mount point
     under the altroot as given, as ZFS has it; where it leads and the
-    altroot with their links followed), the members before it mounted
-    where they lie with their links followed, the member not mounted, and
-    nothing more in or on the host's directory. A restore also names what
-    it left mounted, which is what the pool has mounted. E is CASE.tsv's,
+    altroot with their links followed); the members before it had been
+    mounted where they lie with their links followed and the member not,
+    as the undo's unmount lines say; the run was undone (its words, the
+    pool exported, nothing of it mounted or imported after); and nothing
+    more in or on the host's directory. A restore also names what was
+    mounted before it, which is what the undo unmounted. E is CASE.tsv's,
     R run_files', HOST read_host's."""
     c, alt_real = CASES[case], host[0]
     bad = []
@@ -1441,20 +1465,29 @@ def refusal_judge(case, kind, e, r, host, pool):
     got = REFUSED.findall(r['err'])
     if got != [want]:
         bad.append(f'the agent\'s words {got}, want {[want]}')
-    mounts = {s: mp for s, mp, _o in r['seen']['mounts']}
+    unmounted = undo_unmounts(r['out'])
     for n, place in c['mounted']:
-        s, mp = mount_of(kind, mounts, pool, n), alt_real + e['mnt'] + place
-        if s is None or mounts[s] != mp:
-            bad.append(f'{n}: {s and mounts[s] or "not mounted"}, want mounted at {mp}')
+        s, mp = mount_of(kind, unmounted, pool, n), alt_real + e['mnt'] + place
+        if s is None or unmounted[s] != mp:
+            bad.append(f'{n}: {s and unmounted[s] or "not unmounted by the undo"}, want mounted at {mp} and '
+                       'unmounted by the undo')
     m = c['member']
-    bad += [f'{m} mounted: {s} at {mp}' for s, mp in sorted(mounts.items())
+    bad += [f'{m} was mounted: {s} at {mp}' for s, mp in sorted(unmounted.items())
             if s == f'{pool}/{m}' or s.startswith(f'{pool}/{m}@')]
+    if not any(ln.startswith(UNDONE.format(kind=kind)) for ln in r['err'].splitlines()):
+        bad.append(f'no "{UNDONE.format(kind=kind)}" line: {flat(r["err"])[-200:]}')
+    if f'undo export {pool}' not in r['out'].splitlines():
+        bad.append(f'no "undo export {pool}" line')
+    mounts = {s: mp for s, mp, _o in r['seen']['mounts']}
+    bad += [f'mounted after the undo: {s} at {mp}' for s, mp in sorted(mounts.items())]
+    if r['seen'].get('datasets') if kind == 'restore' else r['seen'].get('readonly') != 'not imported':
+        bad.append(f'{pool} is imported after the undo')
     if kind == 'restore':
-        left = LEFT.findall(r['err'])
-        up = sorted(s for s in mounts if '@' not in s)
-        if len(left) != 1 or sorted(left[0].split()) != (up or ['none']):
-            bad.append(f'left mounted as said {left}, as seen {up}')
-    return bad + host_untouched(e, host, mounts, c['entries'])
+        before = MOUNTED_BEFORE.findall(r['err'])
+        up = sorted(s for s in unmounted if '@' not in s)
+        if len(before) != 1 or sorted(before[0].split()) != (up or ['none']):
+            bad.append(f'mounted before it as said {before}, as unmounted {up}')
+    return bad + host_untouched(e, host, {**unmounted, **mounts}, c['entries'])
 
 
 def said(err, words):
@@ -1568,7 +1601,8 @@ def case_lines(case, cdir, text_of, verdicts):
             c = CASES[case]
             bad = refusal_judge(case, kind, e, r, host, pool)
             good = (f'exit 1 at {pool}\'s {c["member"]}, its place leading to {e["host"]}{c["real"]}; '
-                    f'{" and ".join(n for n, _p in c["mounted"])} mounted before it; the host\'s directory as made')
+                    f'{" and ".join(n for n, _p in c["mounted"])} mounted before it and the run undone; '
+                    'the host\'s directory as made')
         lines.append((key, 'FAILED', '; '.join(bad)) if bad else (key, 'ok', f'snap/{e["t"]}: {good}'))
     return lines
 
