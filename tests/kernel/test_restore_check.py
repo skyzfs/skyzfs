@@ -981,28 +981,76 @@ class RecCTests(unittest.TestCase):
                 self.assertEqual(got, dict({k: 'ERROR' for k in rc.C_SUBS}, premise_c_node_a='ERROR'))
 
 
+CLONE_OPEN = 'openat(AT_FDCWD, "/dev/clone", O_RDWR|O_EXCL|O_DIRECT) = 4</dev/clone<block 259:3>>'
+
+
 def trace_of(tool_lines, agent_lines=('openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = -1 EACCES (Permission denied)',)):
-    """{tid: text} of an strace -ff of the agent's tree: the agent (100)
-    spawns the launcher (101), which execs /reguid and spawns 102."""
+    """{tid: text} of an strace -ff --pidns-translation of the agent's
+    tree, as the real one is: the agent (100) spawns the launcher (101),
+    which opens node A's device before its exec (not the tool's) and
+    forks 102, PID 1 of a PID namespace of its own; 102 execs /reguid and
+    spawns a thread, 2 in its namespace and 103 in strace's, which opens
+    the clone (libzpool's I/O threads)."""
     return {100: '\n'.join(list(agent_lines) + ['execve("/usr/bin/skyzfs-agent", ["skyzfs-agent"], 0x1) = 0',
                                                 'clone3({flags=0}, 88) = 101', 'exit_group(0) = ?']),
             101: '\n'.join(['execve("/usr/bin/skyzfs-reguid-launch", ["l"], 0x1) = 0',
                             'openat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 3</dev/loop0<block 7:0>>',
-                            'execve("/reguid", ["/reguid", "run"], 0x2) = 0',
-                            'clone(child_stack=NULL, flags=CLONE_VM) = 102'] + list(tool_lines)),
-            102: 'openat(AT_FDCWD, "/clone", O_RDWR) = 4</clone<block 259:3>>'}
+                            'clone3({flags=CLONE_NEWPID|CLONE_NEWNS, exit_signal=SIGCHLD}, 88) = 102']),
+            102: '\n'.join(['execve("/reguid", ["/reguid", "run"], 0x2) = 0',
+                            'clone3({flags=CLONE_VM|CLONE_THREAD}, 88) = 2 /* 103 in strace\'s PID NS */']
+                           + list(tool_lines)),
+            103: CLONE_OPEN}
 
 
 class StraceTests(unittest.TestCase):
     def test_tool_tree(self):
         root, tree = rc.tool_tree(trace_of([]))
-        self.assertEqual((root, sorted(tree)), (101, [101, 102]))
-        self.assertNotIn('/dev/loop0', tree[101], 'before the exec is the launcher\'s')
+        self.assertEqual((root, sorted(tree)), (102, [102, 103]))
+        self.assertNotIn('execve', tree[102], 'from the exec on')
         self.assertEqual(rc.tool_tree({1: 'x'}), (None, {}))
+
+    def test_strace_translates_pids(self):
+        self.assertEqual(rc.STRACE, ['strace', '-I1', '-f', '-ff', '-yy', '--pidns-translation'])
+
+    def test_tool_tree_pidns(self):
+        """A thread the tool spawned is followed by the tid strace names
+        its file by, not the one its namespace returned (#232's review,
+        B1), at any depth."""
+        t = trace_of(['clone3({flags=CLONE_VM}, 88) = 3 /* 104 in strace\'s PID NS */'])
+        t[103] += '\nclone3({flags=CLONE_VM}, 88) = 4 /* 105 in strace\'s PID NS */'
+        t[104] = 'read(5, "", 1) = 0'
+        t[105] = 'read(5, "", 1) = 0'
+        t[2] = t[3] = t[4] = 'openat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 3</dev/loop0<block 7:0>>'
+        self.assertEqual(sorted(rc.tool_tree(t)[1]), [102, 103, 104, 105])
+
+    def test_tool_line_premises(self):
+        """ERROR where strace did not follow a thread, followed one no
+        read line made, or the tree holds no open of the clone."""
+        t = trace_of(['clone3({flags=CLONE_VM}, 88) = 3 /* 104 in strace\'s PID NS */'])
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual(v, 'ERROR')
+        self.assertIn('1 with no file of their own (104)', d)
+        t = trace_of([])
+        t[106] = 'read(5, "", 1) = 0'
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual(v, 'ERROR')
+        self.assertIn('2 files that no clone or fork made (100 106)', d)
+        t = trace_of([])
+        t[103] = 'openat(AT_FDCWD, "/dev/clone", O_RDWR) = -1 EBUSY (Device or resource busy)'
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual((v, d), ('ERROR', 'restore: the tool\'s 2 threads hold no open of /dev/clone: not the '
+                                           'tree that did the tool\'s I/O'))
+        # Without the translation the spawn names the namespace's tid: the
+        # tool's thread is not found (the fault of 053f702).
+        t = trace_of([])
+        t[102] = t[102].replace(' /* 103 in strace\'s PID NS */', '')
+        self.assertEqual(rc.tool_line(t, NODE_A, 'restore')[0], 'ERROR')
 
     def test_tool_line_both_ways(self):
         self.assertEqual(rc.tool_line(trace_of([]), NODE_A, 'restore'),
                          ('ok', 'restore: the tool\'s 2 threads opened none of node A\'s devices'))
+        self.assertNotIn('loop0', rc.tool_line(trace_of([]), NODE_A, 'restore')[1],
+                         'the launcher\'s open before the exec is not the tool\'s')
         plants = ['openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 5</dev/loop1<block 7:1>>',
                   'read(6</x<block 7:0>>, "", 4096) = 0',
                   'stat("/w/rlog.img", 0x1) = 0']
@@ -1010,11 +1058,14 @@ class StraceTests(unittest.TestCase):
             with self.subTest(plant=p):
                 self.assertEqual(rc.tool_line(trace_of([p]), NODE_A, 'restore')[0], 'FAILED')
         t = trace_of([])
-        t[102] = 'openat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 4</dev/loop0<block 7:0>>'
+        t[103] += '\nopenat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 4</dev/loop0<block 7:0>>'
         self.assertEqual(rc.tool_line(t, NODE_A, 'browse')[0], 'FAILED', 'a thread the tool spawned')
         t = trace_of([])
-        t[103] = t[101]
-        self.assertEqual(rc.tool_line(t, NODE_A, 'browse')[0], 'ERROR', 'two execs: which is the tool not known')
+        t[101] += '\nclone3({flags=0}, 88) = 104'
+        t[104] = t[102]
+        v, d = rc.tool_line(t, NODE_A, 'browse')
+        self.assertEqual(v, 'ERROR', 'two execs: which is the tool not known')
+        self.assertIn('2 execve("/reguid")', d)
         self.assertEqual(rc.tool_line({}, NODE_A, 'browse')[0], 'ERROR')
 
     def test_opens_by_program(self):
@@ -1022,8 +1073,30 @@ class StraceTests(unittest.TestCase):
         t[100] = 'openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 3</dev/loop1<block 7:1>>\n' + t[100]
         t[104] = 'openat(AT_FDCWD, "/dev/sda", O_RDONLY) = 3</dev/sda<block 7:1>>'
         t[100] += '\nvfork() = 104'
+        t[103] += '\nopenat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 5</dev/loop0<block 7:0>>'
         self.assertEqual(rc.opens_by_program(t, NODE_A),
-                         {'?': 1, 'skyzfs-reguid-launch': 1, 'reguid': 1, 'skyzfs-agent': 1})
+                         {'?': 1, 'skyzfs-reguid-launch': 1, 'reguid': 2, 'skyzfs-agent': 1},
+                         'the tool\'s thread through the PID namespace is the tool\'s')
+
+    def test_tool_control(self):
+        """ctl_c_tool: an open of node A's device planted in a thread the
+        tool spawned is caught; with the judge that reads the first
+        thread alone (053f702's) it is not."""
+        self.assertEqual(rc.tool_control(trace_of([]), NODE_A, 'restore'),
+                         ('CAUGHT', 'restore: an open of /dev/loop0 planted in thread 103 of 2'))
+        with mock.patch.object(rc, 'tool_tree', lambda texts: (102, {102: texts[102].split('\n', 1)[1]})):
+            self.assertEqual(rc.tool_control(trace_of([]), NODE_A, 'restore')[0], 'ERROR',
+                             'with the first thread alone there is no thread to plant in')
+        with mock.patch.object(rc, 'named', lambda tree, paths: []), \
+                mock.patch.object(rc, 'fd_devices', lambda tree: {}):
+            self.assertEqual(rc.tool_control(trace_of([]), NODE_A, 'restore')[0], 'FAILED')
+        bad = trace_of(['openat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 4</dev/loop0<block 7:0>>'])
+        self.assertEqual(rc.tool_control(bad, NODE_A, 'restore'),
+                         ('ERROR', 'restore: not made: the run\'s own rec_c_tool is FAILED'))
+        t = trace_of([])
+        t[102] += '\n' + CLONE_OPEN
+        t[103] = 'read(5, "", 1) = 0'
+        self.assertEqual(rc.tool_control(t, NODE_A, 'restore')[0], 'ERROR', 'only the first thread opened it')
 
 
 class LinesTests(unittest.TestCase):
@@ -1598,7 +1671,7 @@ class MainTests(unittest.TestCase):
         for k in rc.C_SUBS + ('rec_c', 'rec_c_tool', 'premise_c_node_a', 'premise_pause_points', 'd_restore_early',
                               'd_browse_exit', 'manifest_members'):
             self.assertEqual(lines[k], 'ok', k)
-        for k in rc.C_EXPECTED:
+        for k in tuple(rc.C_EXPECTED) + ('ctl_c_tool',):
             self.assertEqual(lines[k], 'CAUGHT', k)
         self.assertEqual((lines['info_c_opens'], lines['browse_overlay'], lines['rec_b']), ('INFO', 'NA', 'NA'))
         self.assertEqual(lines['info_count_limits'], 'INFO')
@@ -1609,10 +1682,12 @@ class MainTests(unittest.TestCase):
 
     def test_the_tools_open_is_a_verdict(self):
         self.course()
-        with open(os.path.join(self.r, 'browse-strace', 'run.102'), 'a') as fh:
+        # In the thread the tool spawned, through its PID namespace (B1).
+        with open(os.path.join(self.r, 'browse-strace', 'run.103'), 'a') as fh:
             fh.write('openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 5</dev/loop1<block 7:1>>\n')
         got, lines = self.main()
-        self.assertEqual((got, lines['rec_c_tool'], lines['rec_c']), (1, 'FAILED', 'FAILED'))
+        self.assertEqual((got, lines['rec_c_tool'], lines['rec_c'], lines['ctl_c_tool']),
+                         (1, 'FAILED', 'FAILED', 'ERROR'))
 
     def test_a_control_not_caught_is_a_verdict(self):
         def missed(_caps, trips):

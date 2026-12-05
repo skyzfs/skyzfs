@@ -32,7 +32,8 @@ BASE are not read. The other forms are the course's:
   point of POINTS_FILE (`--pause-at`, `--pause-file CDIR/LABEL.pause`);
   at each `paused POINT` line it looks at the mount table (no pool
   command) and then makes the pause file, which lets the agent go on.
-  With `trace`, under `strace -I1 -f -ff -yy -o CDIR/LABEL-strace/run`,
+  With `trace`, under `strace -I1 -f -ff -yy --pidns-translation -o
+  CDIR/LABEL-strace/run`,
   detached once the agent has ended (the serve it leaves running is not
   traced further). Its files: CDIR/LABEL.out, .err, .rc (the exit, or
   `timeout` after DRIVE_LIMIT_S), CDIR/LABEL-looks.jsonl (one look a
@@ -150,10 +151,14 @@ says so; it is still exit 2 here.
   at m2 past m0's), rec_c_tool (the GUID tool's process tree, from its
   execve("/reguid") on in the agent's strace, opened none of node A's
   devices: the reguid rig's pins strace_names_original and tool_opens,
-  here on the agent's own run) and rec_c, the five and the tool's
-  together. m0 not well (node A not ONLINE, the writer not writing)
-  is the rig's error. Each of the five has a control the course makes
-  in a short window of its own (ctl_c_*, C_EXPECTED, both directions).
+  here on the agent's own run; its premises: strace followed every
+  thread, and the tool's tree holds its open of /dev/clone) and rec_c,
+  the five and the tool's together. m0 not well (node A not ONLINE, the
+  writer not writing) is the rig's error. Each of the five has a
+  control the course makes in a short window of its own (ctl_c_*,
+  C_EXPECTED, both directions); rec_c_tool's, ctl_c_tool, is an open of
+  node A's device planted in the run's own trace, in a thread the tool
+  spawned, which must make it FAILED (tool_control).
   info_c_opens says which programs of the agent's tree opened node A's
   devices (strace), recorded and not judged;
 - the controls, run here after node A's pool is exported, each with a
@@ -203,8 +208,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cut_check import RigError  # noqa: E402
-from reguid_check import (EXEC, FD_BLOCK, OPEN, SPAWN, VDEV_CLASS, events, execs, fd_devices,  # noqa: E402
-                          healthy, iostat_wops, named, not_whole, strace_files, window)
+from reguid_check import (EXEC, FD_BLOCK, OPEN, VDEV_CLASS, events, execs, fd_devices,  # noqa: E402
+                          healthy, iostat_wops, named, not_whole, spawned, strace_files, unfollowed, window)
 
 FORMAT = 'skyzfs-manifest'
 RESTORE_STEPS = ('resolve', 'clone', 'rewrite', 'import', 'log', 'holds', 'members', 'aside', 'destroys',
@@ -975,6 +980,12 @@ def table_look():
         return {'t': time.monotonic_ns(), 'mounts': mount_rows(fh.read())}
 
 
+# The driver's strace. The tool is PID 1 of a PID namespace of its own:
+# its clones return the namespace's tids, and --pidns-translation adds
+# the ones strace names its files by (#232's review, B1).
+STRACE = ['strace', '-I1', '-f', '-ff', '-yy', '--pidns-translation']
+
+
 def drive(cdir, label, points, cmd, trace=False, limit=DRIVE_LIMIT_S, look=table_look):
     """Run CMD (the agent's restore or browse) paused at each of POINTS,
     looking at each pause; see the module's docs. -> its exit status, or
@@ -991,7 +1002,7 @@ def drive(cdir, label, points, cmd, trace=False, limit=DRIVE_LIMIT_S, look=table
     if trace:
         sdir = os.path.join(cdir, f'{label}-strace')
         os.makedirs(sdir, exist_ok=True)
-        argv = ['strace', '-I1', '-f', '-ff', '-yy', '-o', os.path.join(sdir, 'run')] + argv
+        argv = STRACE + ['-o', os.path.join(sdir, 'run')] + argv
     end = time.monotonic() + limit
     rc, n, buf, eof = None, 0, b'', False
     with open(path['out'], 'wb') as out, open(path['err'], 'wb') as err, \
@@ -1731,7 +1742,10 @@ def rec_c_lines(caps, looks, a):
 def tool_tree(texts):
     """(tid, {tid: text}) of the GUID tool's process tree in an strace -ff
     of the agent's tree: the thread whose execve("/reguid") succeeded, from
-    that call on, and every thread or process spawned from there on.
+    that call on, and every thread or process spawned from there on, by
+    the tid strace names its file by (reguid_check.spawned: inside the
+    tool's PID namespace a clone returns the namespace's tid, and strace
+    --pidns-translation gives the file's after it; #232's review, B1).
     (None, {}) unless exactly one such exec is in the trace."""
     tids = execs(texts)
     if len(tids) != 1:
@@ -1742,26 +1756,83 @@ def tool_tree(texts):
     out = {root: '\n'.join(lines[i + 1:])}
     todo = [root]
     while todo:
-        for ln in out[todo.pop()].splitlines():
-            m = SPAWN.match(ln)
-            if m and int(m.group(1)) in texts and int(m.group(1)) not in out:
-                out[int(m.group(1))] = texts[int(m.group(1))]
-                todo.append(int(m.group(1)))
+        for tid in sorted(spawned(out[todo.pop()])):
+            if tid in texts and tid not in out:
+                out[tid] = texts[tid]
+                todo.append(tid)
     return root, out
 
 
+# The tool's clone as the launcher's namespace names it (the reguid rig's
+# pin of the tool's four opens).
+TOOL_CLONE = '/dev/clone'
+
+
+def clone_openers(tree):
+    """The tids of TREE with an open of TOOL_CLONE that succeeded."""
+    out = []
+    for tid, text in sorted(tree.items()):
+        for ln in text.splitlines():
+            m = OPEN.match(ln)
+            if m and m.group(1) == TOOL_CLONE and int(m.group(2)) >= 0:
+                out.append(tid)
+                break
+    return out
+
+
 def tool_line(texts, a, label):
-    """(verdict, detail) of rec_c_tool for one run's strace."""
+    """(verdict, detail) of rec_c_tool for one run's strace. Its premises,
+    each ERROR where it does not hold (#232's review, B1): one execve of
+    /reguid; every tid a clone, clone3, fork or vfork returned has a file
+    of its own, and only the first file (the agent, which strace started)
+    has none that made it, as the reguid rig's premise_strace_follows;
+    the tool's tree holds the tool's own open of its clone (TOOL_CLONE),
+    so the tree is the one that did the tool's I/O."""
     root, tree = tool_tree(texts)
     if root is None:
         return 'ERROR', f'{label}: {len(execs(texts))} execve("/reguid") in the trace of {len(texts)} threads, ' \
                         'want one: the tool not seen'
+    n, missing, unmade = unfollowed(texts)
+    if missing or len(unmade) != 1:
+        return 'ERROR', f'{label}: strace did not follow the agent\'s tree: {n} tids spawned, {len(missing)} ' \
+            f'with no file of their own ({" ".join(map(str, missing[:5]))}), {len(unmade)} files that no ' \
+            f'clone or fork made ({" ".join(map(str, unmade[:5]))}), want 0 and 1'
+    if not clone_openers(tree):
+        return 'ERROR', f'{label}: the tool\'s {len(tree)} threads hold no open of {TOOL_CLONE}: not the tree ' \
+                        'that did the tool\'s I/O'
     hits = named(tree, a['paths'])
     devs = sorted(set(fd_devices(tree)) & set(a['devs']))
     if hits or devs:
         return 'FAILED', f'{label}: the tool\'s tree named node A\'s devices: ' + \
             '; '.join(hits[:3] + [f'an fd on {d}' for d in devs])
     return 'ok', f'{label}: the tool\'s {len(tree)} threads opened none of node A\'s devices'
+
+
+def tool_control(texts, a, label):
+    """(verdict, detail) of ctl_c_tool for one run: the run's own trace,
+    with an open of node A's first device planted in the last thread of
+    the tool's tree, other than its first, that opened TOOL_CLONE (a
+    thread of libzpool's, as the tool's I/O runs); CAUGHT where tool_line
+    then says FAILED. A kernel control cannot make the launched tool open
+    node A's devices, which its namespace does not hold; this one shows
+    that the judge reads the threads the tool spawned, on a real trace
+    (#232's review, B1). ERROR where the run's own line is not ok or the
+    tool spawned no thread that opened its clone."""
+    got = tool_line(texts, a, label)
+    if got[0] != 'ok':
+        return 'ERROR', f'{label}: not made: the run\'s own rec_c_tool is {got[0]}'
+    root, tree = tool_tree(texts)
+    at = [t for t in clone_openers(tree) if t != root]
+    if not at or not a['paths'] or not a['devs']:
+        return 'ERROR', f'{label}: not made: no thread the tool spawned opened {TOOL_CLONE}, or node A has ' \
+                        'no device'
+    path, dev = a['paths'][0], a['devs'][0].replace(',', ':')
+    planted = dict(texts)
+    planted[at[-1]] = texts[at[-1]] + f'\nopenat(AT_FDCWD, "{path}", O_RDONLY) = 9<{path}<block {dev}>>'
+    v, d = tool_line(planted, a, label)
+    if v == 'FAILED':
+        return 'CAUGHT', f'{label}: an open of {path} planted in thread {at[-1]} of {len(tree)}'
+    return 'FAILED', f'{label}: an open of {path} planted in thread {at[-1]} of {len(tree)} not caught: {v}: {d}'
 
 
 EXECVE = re.compile(r'^execve\("([^"]*)", .*\)\s*=\s*0$')
@@ -1774,10 +1845,8 @@ def opens_by_program(texts, a):
     spawner's."""
     parent = {}
     for tid, text in texts.items():
-        for ln in text.splitlines():
-            m = SPAWN.match(ln)
-            if m:
-                parent.setdefault(int(m.group(1)), tid)
+        for child in spawned(text):
+            parent.setdefault(child, tid)
     first = {}
     for tid, text in texts.items():
         for ln in text.splitlines():
@@ -1958,6 +2027,11 @@ def main(argv=None):
         worst = 'FAILED' if any(v == 'FAILED' for v, _d in tool) else 'ERROR' if any(v == 'ERROR' for v, _d in tool) \
             else 'ok'
         lines_c.append(('rec_c_tool', worst, '; '.join(d for _v, d in tool)))
+        ctl = [tool_control(strace_files(os.path.join(cdir, f'{x}-strace'), 'run'), a, x)
+               for x in ('restore', 'browse')]
+        worst = 'ERROR' if any(v == 'ERROR' for v, _d in ctl) else 'FAILED' if any(v == 'FAILED' for v, _d in ctl) \
+            else 'CAUGHT'
+        ctl_c_tool = ('ctl_c_tool', worst, '; '.join(d for _v, d in ctl))
         for line in lines_c:
             put(*line)
         verdicts = [v for k, v, _d in lines_c if k.startswith('rec_c_') or k == 'premise_c_node_a']
@@ -1966,6 +2040,7 @@ def main(argv=None):
         for key in C_EXPECTED:
             judged, why = judge_c(capture(cdir, f'{key}-b'), capture(cdir, f'{key}-a'), a)
             put(key, *judge_c_control(key, judged, why))
+        put(*ctl_c_tool)
         opens = {}
         for x in ('restore', 'browse'):
             for k, v in opens_by_program(strace_files(os.path.join(cdir, f'{x}-strace'), 'run'), a).items():
