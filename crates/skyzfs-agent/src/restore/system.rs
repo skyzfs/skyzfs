@@ -818,10 +818,19 @@ pub fn read_xattr(
 /// (`system.nfs4_acl`), which the bar does not parse, counts as one
 /// that grants write (review of #230 at efbfe31).
 fn seen(path: &Path) -> io::Result<Seen> {
+    seen_with(path, &mut |name, b| rustix::fs::lgetxattr(path, name, b))
+}
+
+/// Read the extended attribute NAME into BUF: `lgetxattr` of one path.
+type GetXattr<'a> = dyn FnMut(&str, &mut [u8]) -> Result<usize, rustix::io::Errno> + 'a;
+
+/// [`seen`], with each extended attribute read by `get(NAME, BUF)` (a
+/// test gives an NFSv4 ACL that no file system here keeps).
+fn seen_with(path: &Path, get: &mut GetXattr<'_>) -> io::Result<Seen> {
     use std::os::unix::fs::MetadataExt as _;
     let m = fs::symlink_metadata(path)?;
-    let posix = read_xattr(|b| rustix::fs::lgetxattr(path, "system.posix_acl_access", b))?;
-    let nfs4 = read_xattr(|b| rustix::fs::lgetxattr(path, "system.nfs4_acl", b))?;
+    let posix = read_xattr(|b| get("system.posix_acl_access", b))?;
+    let nfs4 = read_xattr(|b| get("system.nfs4_acl", b))?;
     let acl_write = posix.is_some_and(|v| acl_grants_write(&v)) || nfs4.is_some();
     Ok(Seen {
         path: path.to_path_buf(),
@@ -832,21 +841,49 @@ fn seen(path: &Path) -> io::Result<Seen> {
     })
 }
 
+/// Why [`private_dir`] refuses the altroot: a link on its typed path
+/// ([`typed_refusal`]), another fault of that path, or a private
+/// directory that does not keep other users out. Each is said in its
+/// own words (review of #230 at 0ce4c60, defect 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// `at`, a prefix of the typed path, is a symbolic link whose text
+    /// is `to`.
+    Link {
+        /// The link, as a prefix of the typed path.
+        at: PathBuf,
+        /// What the link holds, as it holds it.
+        to: PathBuf,
+    },
+    /// The typed path is not absolute, has a `.` or `..` component, or
+    /// has a component that is not a directory.
+    Path(String),
+    /// The private directory, or a directory above it, lets another
+    /// user in.
+    Open(String),
+}
+
+/// Whether `path` is absolute with no `.` or `..` component, judged on
+/// its text: [`Path::components`] drops an interior or trailing `.`, so
+/// it cannot see one (review of #230 at 0ce4c60, defect 1).
+fn dotless_absolute(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = path.as_os_str().as_bytes();
+    bytes.first() == Some(&b'/') && !bytes.split(|b| *b == b'/').any(|c| c == b"." || c == b"..")
+}
+
 /// The first link, or other thing that is not a directory, on the
 /// part of `path` that exists, read with `lstat` from the root down;
 /// `None` when every component that exists is a directory. `path` must
-/// be absolute with no `.` or `..`.
-fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
+/// be absolute with no `.` or `..` component, which is judged on its
+/// text ([`dotless_absolute`]).
+fn typed_refusal(path: &Path) -> io::Result<Option<Refusal>> {
     use std::path::Component;
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-    {
-        return Ok(Some(format!(
-            "the altroot {} must be absolute with no . or ..",
+    if !dotless_absolute(path) {
+        return Ok(Some(Refusal::Path(format!(
+            "the altroot {} must be absolute with no . or .. component",
             path.display()
-        )));
+        ))));
     }
     let mut at = PathBuf::from("/");
     for c in path.components() {
@@ -857,15 +894,13 @@ fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
         match fs::symlink_metadata(&at) {
             Ok(m) if m.file_type().is_symlink() => {
                 let to = fs::read_link(&at)?;
-                return Ok(Some(format!(
-                    "{} is a symbolic link (to {}): ZFS is given the altroot as typed, so \
-                     its path must hold no link; give the path the link leads to",
-                    at.display(),
-                    to.display()
-                )));
+                return Ok(Some(Refusal::Link { at, to }));
             }
             Ok(m) if !m.is_dir() => {
-                return Ok(Some(format!("{} is not a directory", at.display())));
+                return Ok(Some(Refusal::Path(format!(
+                    "{} is not a directory",
+                    at.display()
+                ))));
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -892,6 +927,11 @@ fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
 /// - D is made by the agent, mode 0700, when it does not exist; then D
 ///   is judged with them.
 ///
+/// - Where the check after the `mkdir` refuses D (a file system that
+///   ignores the mode or owner it is given: vfat, or NFS with
+///   root_squash), D is removed again, so a refusal leaves nothing made
+///   (review of #230 at 0ce4c60, defect 3).
+///
 /// `Ok(Ok(D))` when the bar holds, `Ok(Err(why))` when it does not;
 /// `Err` when a directory cannot be read.
 ///
@@ -899,33 +939,43 @@ fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
 /// is the altroot's parent, the nearest directory above it; an
 /// existing D is used as it is and not changed, so one that is not
 /// private is refused rather than made so.
-pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, String>> {
+pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, Refusal>> {
+    private_dir_seen(altroot, agent, &mut |p| seen(p))
+}
+
+/// [`private_dir`], with each directory read by `look` (a test gives
+/// one that reports what no local file system makes).
+fn private_dir_seen(
+    altroot: &Path,
+    agent: u32,
+    look: &mut dyn FnMut(&Path) -> io::Result<Seen>,
+) -> io::Result<Result<PathBuf, Refusal>> {
     if let Some(why) = typed_refusal(altroot)? {
         return Ok(Err(why));
     }
     let Some(d) = altroot.parent().filter(|d| d.parent().is_some()) else {
-        return Ok(Err(format!(
+        return Ok(Err(Refusal::Path(format!(
             "the altroot {} has no parent other than /, which is no private directory",
             altroot.display()
-        )));
+        ))));
     };
     let ancestors = match above(d)
         .iter()
-        .map(|a| seen(a))
+        .map(|a| look(a))
         .collect::<io::Result<Vec<_>>>()
     {
         Ok(a) => a,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(Err(format!(
+            return Ok(Err(Refusal::Path(format!(
                 "the private directory {} cannot be made: a directory above it does not \
                  exist ({e})",
                 d.display()
-            )));
+            ))));
         }
         Err(e) => return Err(e),
     };
     let there = match fs::symlink_metadata(d) {
-        Ok(_) => Some(seen(d)?),
+        Ok(_) => Some(look(d)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -940,22 +990,63 @@ pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, Str
     };
     let no = private_refusals(there.as_ref().unwrap_or(&to_make), &ancestors, agent);
     if !no.is_empty() {
-        return Ok(Err(no.join("; ")));
+        return Ok(Err(Refusal::Open(no.join("; "))));
     }
     if there.is_none() {
         use std::os::unix::fs::DirBuilderExt as _;
         if let Err(e) = fs::DirBuilder::new().mode(0o700).create(d) {
-            return Ok(Err(format!(
+            return Ok(Err(Refusal::Path(format!(
                 "the private directory {} cannot be made: {e}",
                 d.display()
-            )));
+            ))));
         }
-        let no = private_refusals(&seen(d)?, &ancestors, agent);
+        let made = match look(d) {
+            Ok(made) => made,
+            Err(e) => {
+                let _ = fs::remove_dir(d);
+                return Err(e);
+            }
+        };
+        let no = private_refusals(&made, &ancestors, agent);
         if !no.is_empty() {
-            return Ok(Err(no.join("; ")));
+            let mut why = no.join("; ");
+            if let Err(e) = fs::remove_dir(d) {
+                why.push_str(&format!(
+                    "; the directory {} made for it could not be removed: {e}",
+                    d.display()
+                ));
+            }
+            return Ok(Err(Refusal::Open(why)));
         }
     }
     Ok(Ok(d.to_path_buf()))
+}
+
+/// The refusal [`Ops::private_dir`] gives for `why`: a link on the
+/// altroot's path names the path to give instead, the path with its
+/// links followed ([`real_path`]); a fault of the path is said as it
+/// is; and only a directory that lets other users in is said to (review
+/// of #230 at 0ce4c60, defect 2).
+pub fn refusal_error(altroot: &Path, why: Refusal) -> Error {
+    match why {
+        Refusal::Link { at, to } => {
+            let give = real_path(altroot).map_or_else(
+                |_| "the path the link leads to".to_string(),
+                |p| p.display().to_string(),
+            );
+            Error::Refused(format!(
+                "the altroot {} holds a symbolic link: {} holds {}. ZFS is given the altroot \
+                 as typed, so its path must hold no link (design §5.4): give {give}",
+                altroot.display(),
+                at.display(),
+                to.display()
+            ))
+        }
+        Refusal::Path(why) => Error::Refused(why),
+        Refusal::Open(why) => Error::Refused(format!(
+            "the altroot's private directory does not keep other users out (design §5.4): {why}"
+        )),
+    }
 }
 
 impl<H: Host> Ops for System<H> {
@@ -1430,9 +1521,7 @@ impl<H: Host> Ops for System<H> {
         let agent = rustix::process::geteuid().as_raw();
         match private_dir(altroot, agent) {
             Ok(Ok(d)) => Ok(d),
-            Ok(Err(why)) => Err(Error::Refused(format!(
-                "the altroot's private directory does not keep other users out (design §5.4): {why}"
-            ))),
+            Ok(Err(why)) => Err(refusal_error(altroot, why)),
             Err(e) => Err(Error::Failed(format!(
                 "cannot read the directories above the altroot {}: {e}",
                 altroot.display()
@@ -1869,6 +1958,137 @@ mod tests {
         assert!(acl_grants_write(&v1));
     }
 
+    /// An NFSv4 ACL, which the bar does not parse, counts as one that
+    /// grants write, whatever it holds; a POSIX one is parsed; neither
+    /// is no grant (review of #230 at 0ce4c60, a test gap).
+    #[test]
+    fn an_nfs4_acl_counts_as_a_grant_of_write() {
+        use rustix::io::Errno;
+        let t = tempfile::tempdir().expect("dir");
+        let acl = |name: &'static str, value: Vec<u8>| {
+            move |n: &str, b: &mut [u8]| -> Result<usize, Errno> {
+                if n != name {
+                    return Err(Errno::NODATA);
+                }
+                if !b.is_empty() {
+                    b[..value.len()].copy_from_slice(&value);
+                }
+                Ok(value.len())
+            }
+        };
+        let s = seen_with(t.path(), &mut acl("system.nfs4_acl", vec![0, 0, 0, 1])).expect("seen");
+        assert!(s.acl_write);
+        let s = seen_with(t.path(), &mut |_, _| Err(Errno::NODATA)).expect("seen");
+        assert!(!s.acl_write);
+        let s = seen_with(t.path(), &mut |_, _| Err(Errno::OPNOTSUPP)).expect("seen");
+        assert!(!s.acl_write);
+        // A POSIX ACL with no write for anyone but the owner: no grant.
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for (tag, perm) in [(0x01u16, 7u16), (0x04, 5), (0x20, 5)] {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        let s = seen_with(t.path(), &mut acl("system.posix_acl_access", v)).expect("seen");
+        assert!(!s.acl_write);
+        // Another error fails closed.
+        assert!(seen_with(t.path(), &mut |_, _| Err(Errno::IO)).is_err());
+    }
+
+    /// `zfs get`'s value with exactly one newline taken off: a second
+    /// one is kept, so a value that differs from the place is seen to
+    /// (review of #230 at 0ce4c60, a test gap).
+    #[test]
+    fn a_mount_point_is_read_with_one_newline_taken_off() {
+        let words = "zfs get -H -o value mountpoint new/a";
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(words, "/alt/srv/a\n");
+        assert_eq!(quiet(host).mountpoint("new/a"), Ok("/alt/srv/a".into()));
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(words, "/alt/srv/a\n\n");
+        assert_eq!(quiet(host).mountpoint("new/a"), Ok("/alt/srv/a\n".into()));
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(words, "/alt/srv/a");
+        assert_eq!(quiet(host).mountpoint("new/a"), Ok("/alt/srv/a".into()));
+    }
+
+    /// A D the agent made that the check after the `mkdir` refuses (a
+    /// file system that ignores the mode given, which no local one here
+    /// does, so the look reports it) is removed again: a refusal leaves
+    /// nothing made (review of #230 at 0ce4c60, defect 3).
+    #[test]
+    fn a_made_directory_the_check_refuses_is_removed() {
+        let me = rustix::process::geteuid().as_raw();
+        let t = tempfile::tempdir().expect("dir");
+        let base = fs::canonicalize(t.path()).expect("real");
+        let d = base.join("d");
+        let mut look = |p: &Path| -> io::Result<Seen> {
+            let mut s = seen(p)?;
+            if p == d {
+                s.mode = 0o777;
+            }
+            Ok(s)
+        };
+        match private_dir_seen(&d.join("alt"), me, &mut look).expect("read") {
+            Err(Refusal::Open(why)) => {
+                assert!(
+                    why.contains(&format!("{} has mode 0777", d.display())),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!d.exists(), "the refused D is left");
+        // One that was there is not removed: it is not the agent's to.
+        fs::create_dir(&d).expect("mkdir");
+        assert!(matches!(
+            private_dir_seen(&d.join("alt"), me, &mut look).expect("read"),
+            Err(Refusal::Open(_))
+        ));
+        assert!(d.exists());
+    }
+
+    /// Each refusal in its own words: a link names the path to give
+    /// instead and is not said to let other users in (review of #230
+    /// at 0ce4c60, defect 2).
+    #[test]
+    fn each_refusal_of_the_altroot_is_said_in_its_own_words() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().expect("dir");
+        let base = fs::canonicalize(t.path()).expect("real");
+        fs::create_dir(base.join("real")).expect("mkdir");
+        symlink("real", base.join("ln")).expect("ln");
+        let alt = base.join("ln/d/alt");
+        let why = refusal_error(
+            &alt,
+            Refusal::Link {
+                at: base.join("ln"),
+                to: "real".into(),
+            },
+        );
+        assert_eq!(
+            why,
+            Error::Refused(format!(
+                "the altroot {} holds a symbolic link: {} holds real. ZFS is given the \
+                 altroot as typed, so its path must hold no link (design §5.4): give {}",
+                alt.display(),
+                base.join("ln").display(),
+                base.join("real/d/alt").display()
+            ))
+        );
+        assert_eq!(
+            refusal_error(&alt, Refusal::Path("p".into())),
+            Error::Refused("p".into())
+        );
+        assert_eq!(
+            refusal_error(&alt, Refusal::Open("o".into())),
+            Error::Refused(
+                "the altroot's private directory does not keep other users out (design §5.4): o"
+                    .into()
+            )
+        );
+    }
+
     /// The bar on real directories (design §5.4 at 1ad9eec): each
     /// refusal the lead named, and what passes. The cases that need a
     /// directory of another user are made with `chown` when the test
@@ -1888,10 +2108,18 @@ mod tests {
             mode(&p, m);
             p
         };
+        // Each kind of refusal as a line: `link: AT is a symbolic link
+        // (to TO)`, `path: WHY` or `open: WHY`.
         let refused = |alt: &Path| -> String {
             match private_dir(alt, me).expect("read") {
                 Ok(d) => panic!("{} passed with {}", alt.display(), d.display()),
-                Err(why) => why,
+                Err(Refusal::Link { at, to }) => format!(
+                    "link: {} is a symbolic link (to {})",
+                    at.display(),
+                    to.display()
+                ),
+                Err(Refusal::Path(why)) => format!("path: {why}"),
+                Err(Refusal::Open(why)) => format!("open: {why}"),
             }
         };
 
@@ -1933,8 +2161,36 @@ mod tests {
         assert!(why.contains("is a symbolic link"), "{why}");
         fs::write(base.join("f"), b"").expect("file");
         let why = refused(&base.join("f/d/alt"));
+        assert_eq!(
+            why,
+            format!("path: {} is not a directory", base.join("f").display())
+        );
+        // A `.` or `..` component, interior or last, judged on the text:
+        // `Path::components` drops a `.`, so it is not what judges
+        // (review of #230 at 0ce4c60, defect 1). Nothing is made.
+        for typed in [
+            "d/./alt",
+            "d/alt/.",
+            "./d/alt",
+            "x/../d/alt",
+            "d/alt/..",
+            "d//alt/.",
+        ] {
+            let alt = PathBuf::from(format!("{}/{typed}", base.display()));
+            let why = refused(&alt);
+            assert_eq!(
+                why,
+                format!(
+                    "path: the altroot {} must be absolute with no . or .. component",
+                    alt.display()
+                ),
+                "{typed}"
+            );
+        }
+        assert!(!base.join("x").exists());
+        let why = refused(Path::new("rel/d/alt"));
         assert!(
-            why.contains(&format!("{} is not a directory", base.join("f").display())),
+            why.starts_with("path: the altroot rel/d/alt must be absolute"),
             "{why}"
         );
 
@@ -1943,7 +2199,8 @@ mod tests {
         dir("open/d", 0o750);
         let why = refused(&base.join("open/d/alt"));
         assert!(
-            why.contains(&format!("{} has mode 0750", base.join("open/d").display())),
+            why.starts_with("open: ")
+                && why.contains(&format!("{} has mode 0750", base.join("open/d").display())),
             "{why}"
         );
         symlink(base.join("d"), base.join("ln")).expect("ln");
@@ -1958,7 +2215,8 @@ mod tests {
         );
         let why = refused(&base.join("gone/d/alt"));
         assert!(
-            why.contains("cannot be made: a directory above it does not exist"),
+            why.starts_with("path: ")
+                && why.contains("cannot be made: a directory above it does not exist"),
             "{why}"
         );
         assert!(!base.join("gone").exists());

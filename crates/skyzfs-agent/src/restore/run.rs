@@ -581,7 +581,7 @@ impl<'a, O: Ops> Run<'a, O> {
             return Ok(());
         }
         Err(refused(format!(
-            "mount points outside the altroot: {}",
+            "mount points refused before the log is added (design §5.4): {}",
             bad.join(", ")
         )))
     }
@@ -1071,7 +1071,7 @@ impl<'a, O: Ops> Run<'a, O> {
         let (places, (received, received_canmount)) = self.mount_places(m, at, &pool)?;
         let mut items = Vec::new();
         let mut differ = Vec::new();
-        let mut outside = Vec::new();
+        let mut refused_places = Vec::new();
         for (name, ds) in at {
             let Some(cm_local) = local.get(name) else {
                 continue;
@@ -1096,14 +1096,14 @@ impl<'a, O: Ops> Run<'a, O> {
                 // refused (design §5.4; review of #230 at 898357b, B1, and
                 // the lead's ruling on its look at efbfe31, B-2): checked
                 // as the browse checks it, before anything is mounted.
-                // Read as "any member that mounts": a member that does not
-                // is never given to `zfs mount`, and what its children
-                // inherit is checked as their own value (the reading the
-                // run held since 5fe5cf4, S1; put to the lead).
+                // Any member that mounts (design §5.4, as the lead ruled
+                // after #230 at 0ce4c60): a member that does not is never
+                // given to `zfs mount`, and what its children inherit is
+                // checked as their own value.
                 for p in place.iter().chain(std::iter::once(&zfs)) {
                     if p.starts_with('/') {
                         if let Err(e) = plan::under(&self.o.altroot, p) {
-                            outside.push(format!("{name}: {e}"));
+                            refused_places.push(format!("{name}: {e}"));
                         }
                     }
                 }
@@ -1132,14 +1132,14 @@ impl<'a, O: Ops> Run<'a, O> {
             std::iter::once(received_canmount.len().to_string())
                 .chain(received_canmount.iter().map(|(n, v)| format!("{n}:{v}"))),
         );
-        if !outside.is_empty() {
-            // Never passed by a control: no step skipped makes a mount
-            // outside the altroot something to look at.
-            outside.dedup();
+        if !refused_places.is_empty() {
+            // Never passed by a control: no step skipped makes a refused
+            // mount point something to look at.
+            refused_places.dedup();
             return Err(Error::Failed(format!(
-                "{} of the members' mount points, places or ZFS's values, are not under the altroot, and nothing was mounted: {}",
-                outside.len(),
-                outside.join(", ")
+                "{} of the members' mount points, places or ZFS's values, are refused (design §5.4), and nothing was mounted: {}",
+                refused_places.len(),
+                refused_places.join(", ")
             )));
         }
         if !differ.is_empty() {
