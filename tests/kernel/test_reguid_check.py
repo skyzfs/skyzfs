@@ -85,19 +85,34 @@ def event(eid, cls, guid=POOL_GUID):
 
 
 FULL_CAPS = (1 << 41) - 1
+# The launcher of 053f702's judge: every capability but CAP_MKNOD and
+# CAP_SYS_ADMIN, which that judge took as isolated (#232's review, B2).
 DROPPED = FULL_CAPS & ~(1 << 27) & ~(1 << 21)
+TOOL_IDS = '65533:65533'
 
 
-def caps(bnd=DROPPED, prm=DROPPED, eff=DROPPED):
-    return ('CapInh:\t0000000000000000\nCapPrm:\t%016x\nCapEff:\t%016x\n'
-            'CapBnd:\t%016x\nCapAmb:\t0000000000000000\n' % (prm, eff, bnd))
+def caps(bnd=0, prm=0, eff=0, inh=0, amb=0):
+    return ('CapBnd:\t%016x\nCapAmb:\t%016x\nCapPrm:\t%016x\nCapEff:\t%016x\nCapInh:\t%016x\n'
+            % (bnd, amb, prm, eff, inh))
 
 
 # The launcher's own calls before its exec (M3.5): its mounts, nodes and
 # pivot_root are not the tool's.
-def probe_text(root='rw,nosuid,nodev', nnp=1, opened=(), **kw):
+def probe_text(root='rw,nosuid,nodev', nnp=1, opened=(), pid='1 ppid 0', uid='65533 65533 65533',
+               gid='65533 65533 65533', groups=0, fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe')), env=0,
+               pdeathsig=9, netifs='lo:down', **kw):
+    """The probe's lines (reguid_probe.c), as through the launcher."""
     return ('root %s\n' % root + caps(**kw) + 'NoNewPrivs:\t%d\n' % nnp
-            + ''.join('opened %s\n' % o for o in opened) + 'opens %d\n' % len(opened))
+            + ''.join('opened %s\n' % o for o in opened) + 'opens %d\n' % len(opened)
+            + 'pid %s\nuid %s\ngid %s\ngroups %d\n' % (pid, uid, gid, groups)
+            + ''.join('fd %d %s\n' % f for f in fds) + 'fds %d\n' % len(fds)
+            + 'env %d\npdeathsig %d\nnetifs %s\n' % (env, pdeathsig, netifs))
+
+
+# The probe on the host, as root, without the launcher: ctl_isolation's.
+HOST_PROBE = probe_text(root='rw', nnp=0, opened=('/proc/self/status', '/dev/null'), pid='3801 ppid 3790',
+                        uid='0 0 0', gid='0 0 0', fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe'), (3, 'dir')),
+                        env=31, pdeathsig=0, netifs='lo:up,eth0:up', bnd=FULL_CAPS, prm=FULL_CAPS, eff=FULL_CAPS)
 
 
 def layout_text(sector='512', ss=None, ashift=('9', '9')):
@@ -163,6 +178,9 @@ class Facts:
                    'pread64(5</mnt/skz-reguid/root/dev/clone<block 7:5>>, "\\0"..., 512, 0) = 512\n')
         self.write('probe.txt', probe_text())
         self.write('probe.rc', '0\n')
+        self.write('neg-probe.txt', HOST_PROBE)
+        self.write('neg-probe.rc', '0\n')
+        self.write('tool-ids.txt', TOOL_IDS + '\n')
         self.write('layout.txt', layout_text())
         self.write('ftrace.txt', trace_line('skyzfs-reguid', 400, '7,5')
                    + trace_line('reguid', 402, '7,5')
@@ -664,36 +682,110 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(len(rc.named(texts, ['/dev/disk/by-loop-ref/\\x2fw\\x2flog.img'])), 1)
 
     def test_isolation_is_the_launchers(self):
-        for text in (probe_text(root='rw,nosuid'), probe_text(root='rw,nodev'),
-                     probe_text(bnd=FULL_CAPS), probe_text(eff=DROPPED | 1 << 27),
-                     probe_text(prm=DROPPED | 1 << 21), probe_text(nnp=0),
-                     probe_text(opened=('/proc/self/status',))):
-            f = Facts()
-            try:
-                f.write('probe.txt', text)
-                _, lines, code = f.judge()
-                self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), text)
-            finally:
-                f.close()
+        """Each item of the isolation fails the line, alone: the five
+        capability sets each (B2: a launcher that kept all but CAP_MKNOD
+        and CAP_SYS_ADMIN passed 053f702's judge), and the namespace,
+        ids, descriptors, environment and death signal."""
+        plants = {'root nosuid': dict(root='rw,nosuid'), 'root nodev': dict(root='rw,nodev'),
+                  'bnd': dict(bnd=DROPPED), 'prm': dict(prm=DROPPED), 'eff': dict(eff=1 << 1),
+                  'inh': dict(inh=1 << 16), 'amb': dict(amb=1 << 12), 'nnp': dict(nnp=0),
+                  'opens': dict(opened=('/proc/self/status',)), 'pid': dict(pid='7 ppid 0'),
+                  'ppid': dict(pid='1 ppid 3790'), 'uid': dict(uid='65533 0 65533'),
+                  'gid': dict(gid='65533 65533 0'), 'groups': dict(groups=1),
+                  'fd 3': dict(fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe'), (3, 'dir'))),
+                  'fd reg': dict(fds=((0, 'chr:1:3'), (1, 'reg'), (2, 'pipe'))),
+                  'fd 2 gone': dict(fds=((0, 'chr:1:3'), (1, 'pipe'))),
+                  'fd chr': dict(fds=((0, 'chr:1:5'), (1, 'pipe'), (2, 'pipe'))),
+                  'env': dict(env=1), 'pdeathsig': dict(pdeathsig=0),
+                  'netifs up': dict(netifs='lo:up'), 'netifs eth0': dict(netifs='lo:down,eth0:up')}
+        for name, kw in plants.items():
+            with self.subTest(plant=name):
+                f = Facts()
+                try:
+                    f.write('probe.txt', probe_text(**kw))
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), lines['launch_isolation'])
+                finally:
+                    f.close()
         _, lines, _ = self.f.judge()
         self.assertEqual(lines['launch_isolation'],
-                         ('ok', 'root rw,nosuid,nodev; no CAP_MKNOD, no CAP_SYS_ADMIN; no_new_privs 1; '
-                                'no host path opens'))
+                         ('ok', 'root rw,nosuid,nodev; CapBnd CapPrm CapEff CapInh CapAmb empty; no_new_privs 1; '
+                                'no host path opens; pid 1 ppid 0; uid and gid 65533:65533, no groups; '
+                                'fds 0 chr:1:3 1 pipe 2 pipe; no environment; death signal 9; lo down alone'))
 
     def test_a_probe_that_did_not_run_or_said_too_little_is_the_rigs(self):
-        for name, text in (('probe.txt', 'CapBnd:\t0\n'), ('probe.txt', probe_text().replace('opens 0\n', '')),
-                           ('probe.txt', 'root failed: statvfs: EPERM\n' + probe_text()),
-                           ('probe.rc', '3\n'), ('probe.txt', None), ('probe.rc', None)):
-            f = Facts()
-            try:
-                if text is None:
-                    f.remove(name)
-                else:
-                    f.write(name, text)
-                _, lines, code = f.judge()
-                self.assertEqual((lines['launch_isolation'][0], code), ('ERROR', 2), (name, text))
-            finally:
-                f.close()
+        text = probe_text()
+        cut = [ln for ln in text.splitlines(True) if not ln.startswith('fd ')]
+        cases = [('probe.txt', 'CapBnd:\t0\n'), ('probe.txt', text.replace('opens 0\n', '')),
+                 ('probe.txt', 'root failed: statvfs: EPERM\n' + text),
+                 ('probe.txt', ''.join(cut)), ('probe.rc', '3\n'), ('probe.txt', None), ('probe.rc', None)]
+        for k in ('CapAmb', 'CapInh', 'pid', 'uid', 'gid', 'groups', 'env', 'pdeathsig', 'netifs'):
+            cases.append(('probe.txt', ''.join(ln for ln in text.splitlines(True) if not ln.startswith(k))))
+        cases.append(('probe.txt', text.replace('netifs lo:down', 'netifs failed: if_nameindex: EPERM')))
+        for name, t in cases:
+            with self.subTest(name=name, text=t):
+                f = Facts()
+                try:
+                    if t is None:
+                        f.remove(name)
+                    else:
+                        f.write(name, t)
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['launch_isolation'][0], code), ('ERROR', 2), (name, t))
+                finally:
+                    f.close()
+
+    def test_the_tools_ids_are_the_rigs(self):
+        for t in (None, 'nobody\n', '65533\n'):
+            with self.subTest(ids=t):
+                f = Facts()
+                try:
+                    if t is None:
+                        f.remove('tool-ids.txt')
+                    else:
+                        f.write('tool-ids.txt', t)
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['launch_isolation'][0], lines['ctl_isolation'][0], code),
+                                     ('ERROR', 'ERROR', 2))
+                finally:
+                    f.close()
+        f = Facts()
+        try:
+            f.write('tool-ids.txt', '65534:65534\n')
+            _, lines, code = f.judge()
+            self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), 'not the ids the rig gave')
+        finally:
+            f.close()
+
+    def test_ctl_isolation(self):
+        """The probe without the launcher must be caught on each item of
+        CTL_ISOLATION; one it is not caught on is a finding about the
+        rig's evidence (exit 1), and a control that did not run, ERROR."""
+        _, lines, code = self.f.judge()
+        self.assertEqual((lines['ctl_isolation'], code),
+                         (('CAUGHT', 'caught on caps env fds gid netifs nnp opens pdeathsig pid root uid'), 0))
+        f = Facts()
+        try:
+            f.write('neg-probe.txt', HOST_PROBE.replace('fd 3 dir\n', '').replace('fds 4', 'fds 3'))
+            _, lines, code = f.judge()
+            self.assertEqual((lines['ctl_isolation'][0], code), ('MISSED', 1))
+            self.assertIn('not on fds', lines['ctl_isolation'][1])
+            self.assertIn('(EXPECTED CAUGHT)', lines['ctl_isolation'][1])
+        finally:
+            f.close()
+        for name, t in (('neg-probe.txt', None), ('neg-probe.rc', None), ('neg-probe.rc', '1\n'),
+                        ('neg-probe.txt', HOST_PROBE.replace('env 31\n', ''))):
+            with self.subTest(name=name, text=t):
+                f = Facts()
+                try:
+                    if t is None:
+                        f.remove(name)
+                    else:
+                        f.write(name, t)
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['ctl_isolation'][0], code), ('ERROR', 2))
+                finally:
+                    f.close()
 
     def test_the_launchers_own_calls_before_its_exec_are_not_the_tools(self):
         _, lines, code = self.f.judge()

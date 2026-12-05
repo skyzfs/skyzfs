@@ -10,8 +10,21 @@
  *   CapPrm:\tHEX        capget's permitted set
  *   CapEff:\tHEX        capget's effective set
  *   CapInh:\tHEX        capget's inheritable set
+ *   CapAmb:\tHEX        the ambient set, from PR_CAP_AMBIENT_IS_SET
  *   NoNewPrivs:\tN      PR_GET_NO_NEW_PRIVS
  *   opens N             how many of the paths in OPENS open for reading
+ *   pid P ppid Q        getpid and getppid (1 and 0 as the first process
+ *                       of a PID namespace whose parent is outside it)
+ *   uid R E S           getresuid
+ *   gid R E S           getresgid
+ *   groups N            how many supplementary groups (getgroups)
+ *   fd N TYPE           each open descriptor below 1024: pipe, chr:M:N,
+ *                       blk:M:N, dir, reg, sock or other (fstat)
+ *   fds N               how many
+ *   env N               how many environment strings
+ *   pdeathsig N         PR_GET_PDEATHSIG
+ *   netifs NAME:up|down,...  the network devices it sees (if_nameindex,
+ *                       SIOCGIFFLAGS)
  *
  * The Cap lines have /proc/PID/status's form, which the check reads.
  * Built static (gcc -static): the root holds no library. Exit 0 when
@@ -21,13 +34,20 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <net/if.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
+
+extern char **environ;
 
 /* Host paths the namespace must not hold: none should open. */
 static const char *const OPENS[] = {"/proc/self/status", "/sys/kernel", "/dev/null",
@@ -60,6 +80,21 @@ int main(void)
             bnd |= (uint64_t)1 << cap;
     }
     printf("CapBnd:\t%016llx\n", (unsigned long long)bnd);
+    /* The ambient set, up to the last capability the bounding loop found. */
+    uint64_t amb = 0;
+    int c;
+    for (c = 0; c < cap; c++) {
+        int r = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, c, 0, 0);
+        if (r < 0) {
+            printf("CapAmb failed: PR_CAP_AMBIENT_IS_SET %d: %s\n", c, strerror(errno));
+            rc = 1;
+            break;
+        }
+        if (r == 1)
+            amb |= (uint64_t)1 << c;
+    }
+    if (c == cap)
+        printf("CapAmb:\t%016llx\n", (unsigned long long)amb);
     struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
     struct __user_cap_data_struct d[2];
     memset(d, 0, sizeof d);
@@ -90,5 +125,85 @@ int main(void)
         }
     }
     printf("opens %d\n", n);
+    printf("pid %ld ppid %ld\n", (long)getpid(), (long)getppid());
+    uid_t ru, eu, su;
+    gid_t rg, eg, sg;
+    if (getresuid(&ru, &eu, &su) == 0)
+        printf("uid %lu %lu %lu\n", (unsigned long)ru, (unsigned long)eu, (unsigned long)su);
+    else {
+        printf("uid failed: getresuid: %s\n", strerror(errno));
+        rc = 1;
+    }
+    if (getresgid(&rg, &eg, &sg) == 0)
+        printf("gid %lu %lu %lu\n", (unsigned long)rg, (unsigned long)eg, (unsigned long)sg);
+    else {
+        printf("gid failed: getresgid: %s\n", strerror(errno));
+        rc = 1;
+    }
+    int ng = getgroups(0, NULL);
+    if (ng >= 0)
+        printf("groups %d\n", ng);
+    else {
+        printf("groups failed: getgroups: %s\n", strerror(errno));
+        rc = 1;
+    }
+    /* The descriptors, before this program opens any of its own below. */
+    int fd, nfd = 0;
+    for (fd = 0; fd < 1024; fd++) {
+        struct stat st;
+        if (fstat(fd, &st) != 0)
+            continue;
+        nfd++;
+        if (S_ISFIFO(st.st_mode))
+            printf("fd %d pipe\n", fd);
+        else if (S_ISCHR(st.st_mode))
+            printf("fd %d chr:%u:%u\n", fd, major(st.st_rdev), minor(st.st_rdev));
+        else if (S_ISBLK(st.st_mode))
+            printf("fd %d blk:%u:%u\n", fd, major(st.st_rdev), minor(st.st_rdev));
+        else if (S_ISDIR(st.st_mode))
+            printf("fd %d dir\n", fd);
+        else if (S_ISREG(st.st_mode))
+            printf("fd %d reg\n", fd);
+        else if (S_ISSOCK(st.st_mode))
+            printf("fd %d sock\n", fd);
+        else
+            printf("fd %d other\n", fd);
+    }
+    printf("fds %d\n", nfd);
+    int ne = 0;
+    char **e;
+    for (e = environ; e && *e; e++)
+        ne++;
+    printf("env %d\n", ne);
+    int sig = -1;
+    if (prctl(PR_GET_PDEATHSIG, &sig, 0, 0, 0) == 0)
+        printf("pdeathsig %d\n", sig);
+    else {
+        printf("pdeathsig failed: %s\n", strerror(errno));
+        rc = 1;
+    }
+    struct if_nameindex *ifs = if_nameindex();
+    int sk = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (ifs == NULL || sk < 0) {
+        printf("netifs failed: %s: %s\n", ifs == NULL ? "if_nameindex" : "socket", strerror(errno));
+        rc = 1;
+    } else {
+        struct if_nameindex *i;
+        printf("netifs ");
+        for (i = ifs; i->if_index != 0; i++) {
+            struct ifreq ifr;
+            memset(&ifr, 0, sizeof ifr);
+            strncpy(ifr.ifr_name, i->if_name, IFNAMSIZ - 1);
+            const char *state = "unknown";
+            if (ioctl(sk, SIOCGIFFLAGS, &ifr) == 0)
+                state = (ifr.ifr_flags & IFF_UP) ? "up" : "down";
+            printf("%s%s:%s", i == ifs ? "" : ",", i->if_name, state);
+        }
+        printf("\n");
+    }
+    if (ifs != NULL)
+        if_freenameindex(ifs);
+    if (sk >= 0)
+        close(sk);
     return rc;
 }

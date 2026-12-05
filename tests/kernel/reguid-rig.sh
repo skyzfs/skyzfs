@@ -52,7 +52,9 @@
 #
 # OUT: ids.env, devices.tsv (side, role, path, MAJ,MIN or -), trials
 # files from the workflow, config.rc/.txt, run.rc/.txt, strace/,
-# probe.rc/.txt (the probe through the launcher), layout.txt (SECTOR,
+# probe.rc/.txt (the probe through the launcher), neg-probe.rc/.txt (the
+# probe without it, ctl_isolation's control), tool-ids.txt (the UID:GID
+# the launcher was given), layout.txt (SECTOR,
 # each loop device's logical sector size, the pool's ashifts),
 # ftrace.txt, events-N.txt, iostat-N.txt, load-N.txt (N: 0 before the
 # copy, 1 after the tool, 2 after the clone's scrub), status-*.txt,
@@ -273,10 +275,19 @@ echo $? > "$OUT/config.rc"
 # shellcheck disable=SC2329 # run by lim
 piped() { "$@" < /dev/null 2>&1 | cat; }
 # The probe in the tool's place, through the launcher, with the run's
-# arguments: what the tool would have inside (probe.txt).
+# arguments: what the tool would have inside (probe.txt). It is handed a
+# descriptor 3 on a directory of the host's, which the launcher's
+# allow-list must close (reguid_check.py's launch_isolation). The same
+# probe on the host, without the launcher and with the same descriptor,
+# is ctl_isolation's control (neg-probe.txt): each item the launcher
+# makes must be seen wrong there.
+printf '%s\n' "$TOOL_IDS" > "$OUT/tool-ids.txt"
 lim 120 piped "$LAUNCHER" "$TOOL_IDS" "$PROBE" "$D_CLONE" "$WORK/config" "$pool_guid" "$new_guid" "$NEW_NAME" \
-    > "$OUT/probe.txt" 2>&1
+    > "$OUT/probe.txt" 2>&1 3< "$WORK"
 echo $? > "$OUT/probe.rc"
+lim 120 piped "$PROBE" run /config "$D_CLONE" "$pool_guid" "$new_guid" "$NEW_NAME" \
+    > "$OUT/neg-probe.txt" 2>&1 3< "$WORK"
+echo $? > "$OUT/neg-probe.rc"
 blktrace_mark "reguid-rig: run"
 # The launcher forks the tool as the first process of a PID namespace of
 # its own, which execs /reguid after the pivot_root: reguid_check.py's
