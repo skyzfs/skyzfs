@@ -142,6 +142,16 @@ says so; it is still exit 2 here.
   directory) and d_altroot_link_browse (the altroot a link to a private
   directory) end 5 as well, with the agent's words on the link, and
   nothing is made where the link leads;
+- the kill courses (M3.5b, tests/kernel/restore_kill.py, after the
+  bar): the agent's restore and browse killed (`--kill-at`, test hooks)
+  at each of their points and at each step of the undo, and the next
+  run in the same work directory, which must undo the record of a run
+  killed before its done state and restore, be refused with exit 5 on a
+  done one, and leave no pool with the killed run's GUID; one line per
+  course, the course's key; ctl_k_skipped (a fresh work directory, which
+  finds no record) must be CAUGHT by what run 1 left. The environment's
+  KILL_COURSES chooses them (restore_kill.chosen: pr, the default, all,
+  none or keys);
 - rec_c (design §9 (c), by the lead's ruling a verdict): node A beside
   the restore and the browse, from node A's state before the restore
   (capture m0), after the restore's cleanup (m1) and after the
@@ -214,6 +224,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cut_check import RigError  # noqa: E402
+import restore_kill  # noqa: E402
 from reguid_check import (EXEC, FD_BLOCK, OPEN, VDEV_CLASS, events, execs, fd_devices,  # noqa: E402
                           healthy, iostat_wops, named, not_whole, spawned, strace_files, unfollowed, window)
 
@@ -2048,24 +2059,34 @@ class Node:
         os.symlink(to, link)
         return (os.path.join(link, 'alt') if label == 'link-restore' else link), link, to
 
+    def args(self, cmd, label, pool, t, alt, work):
+        """The agent's command line for a run LABEL (its clone's name is
+        the label's), without --log."""
+        return [self.e['CUT_AGENT'], cmd, '--endpoint', self.e['SKZ_S3_ENDPOINT'], '--bucket',
+                self.e['SKZ_S3_BUCKET'], '--source', f'cut-{self.name}', '--snapshot', t,
+                '--clone', f'{self.name}-{label.replace("_", "-")}', '--pool', pool, '--altroot', alt,
+                '--work', work, '--launcher', self.e['CUT_LAUNCHER'], '--reguid', self.e['CUT_REGUID'],
+                '--skyzfsd', self.e['CUT_CLONE_SKYZFSD'], '--run-dir', os.path.join(self.work, 'crun')]
+
+    def log(self, label):
+        """A new log device's file for a restore LABEL, 256 MiB."""
+        log = os.path.join(self.work, f'ralog-{label}.img')
+        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.posix_fallocate(fd, 0, 256 << 20)
+        finally:
+            os.close(fd)
+        return log
+
     def go(self, cmd, label, pool, t, extra, points, alt=None, make=True):
         alt = alt or os.path.join(self.alts, label)
         work = os.path.join(self.work, f'ra-{label}')
         if make:
             os.makedirs(alt, exist_ok=True)
-        args = [self.e['CUT_AGENT'], cmd, '--endpoint', self.e['SKZ_S3_ENDPOINT'], '--bucket',
-                self.e['SKZ_S3_BUCKET'], '--source', f'cut-{self.name}', '--snapshot', t,
-                '--clone', f'{self.name}-{label.replace("_", "-")}', '--pool', pool, '--altroot', alt,
-                '--work', work, '--launcher', self.e['CUT_LAUNCHER'], '--reguid', self.e['CUT_REGUID'],
-                '--skyzfsd', self.e['CUT_CLONE_SKYZFSD'], '--run-dir', os.path.join(self.work, 'crun')]
+        args = self.args(cmd, label, pool, t, alt, work)
         log = None
         if cmd == 'restore':
-            log = os.path.join(self.work, f'ralog-{label}.img')
-            fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.posix_fallocate(fd, 0, 256 << 20)
-            finally:
-                os.close(fd)
+            log = self.log(label)
             args += ['--log', log]
         try:
             drive(self.cdir, label, points, args + extra)
@@ -2193,6 +2214,17 @@ def main(argv=None):
             bad = link_judge(cmd, c, cdir, label, link, to)
             put(key, *(('FAILED', '; '.join(bad)) if bad else
                        ('ok', f'exit 5 on the link {link} before any step, import or mount; nothing made in {to}')))
+        kill_set, unknown = restore_kill.chosen(os.environ.get('KILL_COURSES', 'pr'))
+        if unknown:
+            raise RigError(f'KILL_COURSES names no course {" ".join(unknown)}')
+        me = sys.modules[__name__]
+        for n, course in enumerate(kill_set):
+            try:
+                put(*restore_kill.run_course(me, node, f, t, course, n))
+            except RigError as e:
+                if str(e).startswith('cleaning up'):
+                    raise
+                put(course[0], 'ERROR', str(e))
     except RigError as e:
         if str(e):
             put('rig_error', 'ERROR', str(e))
