@@ -79,8 +79,10 @@ on:
       - tests/kernel/test_restore*
       - tests/kernel/agent-record.sh
       - tests/kernel/cut-record.sh
-      # cut-record.sh sources it for every course.
+      # cut-record.sh sources them for every course.
       - tests/kernel/cache-record.sh
+      - tests/kernel/bound-record.sh
+      - tests/kernel/clone-record.sh
       - tests/kernel/cut_check.py
       - tests/kernel/cut_summary.py
       - tests/kernel/cut_watch.py
@@ -103,6 +105,8 @@ on:
       - crates/skyzfs-blk/**
       - crates/skyzfs-uberblock/**
       - crates/skyzfs-mapped/**
+      # It writes the clone's configuration the GUID tool reads.
+      - crates/skyzfs-nvlist/**
       - crates/skynbd-engine/**
       - crates/skynbd-refs/**
       - crates/skynbd-store/**

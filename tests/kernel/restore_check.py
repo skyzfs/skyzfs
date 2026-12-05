@@ -131,7 +131,8 @@ says so; it is still exit 2 here.
   dangling link) and no other, and mounts dd/c at DD/m;
 - the bar (BARS), after the controls: d_bar_restore (the altroot's
   parent 0750) and d_bar_browse (its parent private, the one above 0777
-  and not sticky) each end 5 before any step, import, mount or clone;
+  and not sticky) each end 5 with the agent's words on that directory
+  and on nothing else (BAR_WHY) before any step, import, mount or clone;
   d_altroot_link_restore (the altroot's parent a link to a private
   directory) and d_altroot_link_browse (the altroot a link to a private
   directory) end 5 as well, with the agent's words on the link, and
@@ -1535,6 +1536,20 @@ def case_lines(case, cdir, text_of, verdicts):
 # clone served.
 BARS = (('d_bar_restore', 'restore', 'bar-restore', 'skzd0'),
         ('d_bar_browse', 'browse', 'bar-browse', 'skzd1'))
+# The agent's words for each bar (skyzfs-agent's private_refusals), on
+# the directory Node.bar_alt made with the bad mode: the whole of its
+# reason, so that a refusal for anything else, or for more, is FAILED
+# (#232's review, B3).
+PRIVATE_WORDS = "the altroot's private directory does not keep other users out (design §5.4): "
+BAR_WHY = {'bar-restore': '{top} has mode 0750: no group or other bit may be set',
+           'bar-browse': '{top} has mode 0777, and is not sticky: another user can write in it'}
+
+
+def bar_words(label, alt):
+    """The words the agent must end its refusal of the altroot ALT, which
+    Node.bar_alt made for LABEL, with."""
+    top = os.path.dirname(alt) if label == 'bar-restore' else os.path.dirname(os.path.dirname(alt))
+    return PRIVATE_WORDS + BAR_WHY[label].format(top=top)
 
 
 # An altroot given through a link (#230 at 0ce4c60, B-1): the restore's
@@ -1543,24 +1558,27 @@ BARS = (('d_bar_restore', 'restore', 'bar-restore', 'skzd0'),
 # anything, and nothing may be made where the link leads.
 LINKS = (('d_altroot_link_restore', 'restore', 'link-restore', 'skzd2'),
          ('d_altroot_link_browse', 'browse', 'link-browse', 'skzd3'))
-LINK_WORDS = ("the altroot's private directory does not keep other users out (design §5.4): {link} is a symbolic "
+LINK_WORDS = (PRIVATE_WORDS + "{link} is a symbolic "
               "link (to {to}): ZFS is given the altroot as typed, so its path must hold no link; give the path "
               "the link leads to")
 
 
 def link_judge(kind, r, cdir, label, link, to):
-    bad = bar_judge(kind, r, cdir, label)
-    words = LINK_WORDS.format(link=link, to=to)
-    if len(said(r['err'], words)) != 1:
-        bad.append(f'the agent\'s words {flat(r["err"])[-300:]!r}, want one line ending {words!r}')
+    bad = bar_judge(kind, r, cdir, label, LINK_WORDS.format(link=link, to=to))
     made = sorted(os.listdir(to))
     if made:
         bad.append(f'made where the link leads ({to}): {made}')
     return bad
 
 
-def bar_judge(kind, r, cdir, label):
+def bar_judge(kind, r, cdir, label, words):
+    """What the run R of KIND, which the agent must refuse with WORDS
+    before anything, did wrong: [] when it ended 5 with one line of the
+    agent's ending with WORDS, ran no step, imported and mounted nothing
+    and served no clone."""
     bad = [] if r['rc'] == 5 else [f'exit {r["rc"]}, want 5: {flat(r["err"])[-300:]}']
+    if len(said(r['err'], words)) != 1:
+        bad.append(f'the agent\'s words {flat(r["err"])[-300:]!r}, want one line ending {words!r}')
     got, _b = steps(r['out'], RESTORE_STEPS if kind == 'restore' else BROWSE_STEPS)
     if got:
         bad.append(f'steps run: {" ".join(s for s, *_x in got)}')
@@ -2065,9 +2083,12 @@ def main(argv=None):
                 premise, judged = None, judge_browse(f, c['seen'], pool, c['seen']['alt'])
             put(key, *judge_control(key, c['rc'], c['err'], judged, premise))
         for key, cmd, label, pool in BARS:
-            c = node.go(cmd, label, pool, t, [], [], alt=node.bar_alt(label))
-            bad = bar_judge(cmd, c, cdir, label)
-            put(key, *(('FAILED', '; '.join(bad)) if bad else ('ok', 'exit 5 before any step, import or mount')))
+            alt = node.bar_alt(label)
+            c = node.go(cmd, label, pool, t, [], [], alt=alt)
+            bad = bar_judge(cmd, c, cdir, label, bar_words(label, alt))
+            put(key, *(('FAILED', '; '.join(bad)) if bad else
+                       ('ok', f'exit 5 with the bar\'s words ({BAR_WHY[label].format(top="D")[2:]}) '
+                              'before any step, import or mount')))
         for key, cmd, label, pool in LINKS:
             alt, link, to = node.link_alt(label)
             c = node.go(cmd, label, pool, t, [], [], alt=alt, make=False)

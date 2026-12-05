@@ -1437,22 +1437,42 @@ class BarTests(unittest.TestCase):
     """The bar on the altroot's parent: each refusal ends 5 before
     anything; the rig's directories for it are as the bar refuses."""
 
-    def run_of(self, kind, **kw):
-        r = {'rc': 5, 'out': '', 'err': 'skyzfs-agent: error: the altroot\'s parent ...\n',
+    def run_of(self, kind, words=None, **kw):
+        """A run of the bar as the agent ends it: exit 5, with its words
+        on the directory of /w/skz-bar-KIND (bar_words), and nothing
+        imported or mounted."""
+        words = words or self.words(kind)
+        r = {'rc': 5, 'out': '', 'err': f'skyzfs-agent: refused: {words}\n',
              'seen': ({'datasets': [], 'mounts': []} if kind == 'restore'
                       else {'readonly': 'not imported', 'mounts': []})}
         r.update(kw)
         return r
 
+    @staticmethod
+    def alt(kind):
+        return '/w/skz-bar-restore/alt' if kind == 'restore' else '/w/skz-bar-browse/d/alt'
+
+    def words(self, kind):
+        return rc.bar_words(f'bar-{kind}', self.alt(kind))
+
+    def test_the_words(self):
+        self.assertEqual(self.words('restore'), "the altroot's private directory does not keep other users out "
+                         "(design §5.4): /w/skz-bar-restore has mode 0750: no group or other bit may be set")
+        self.assertEqual(self.words('browse'), "the altroot's private directory does not keep other users out "
+                         "(design §5.4): /w/skz-bar-browse has mode 0777, and is not sticky: another user can "
+                         "write in it")
+
     def test_as_it_should_be(self):
         with tempfile.TemporaryDirectory() as d:
             for kind in ('restore', 'browse'):
-                self.assertEqual(rc.bar_judge(kind, self.run_of(kind), d, f'bar-{kind}'), [], kind)
+                self.assertEqual(rc.bar_judge(kind, self.run_of(kind), d, f'bar-{kind}', self.words(kind)), [], kind)
 
     def test_each_fault_is_caught(self):
         with tempfile.TemporaryDirectory() as d:
             for kind in ('restore', 'browse'):
                 label = f'bar-{kind}'
+                words = self.words(kind)
+                other = 'restore' if kind == 'browse' else 'browse'
                 steps = rc.RESTORE_STEPS if kind == 'restore' else rc.BROWSE_STEPS
                 imported = ({'datasets': ['skzd0'], 'mounts': []} if kind == 'restore'
                             else {'readonly': 'on', 'mounts': []})
@@ -1460,11 +1480,18 @@ class BarTests(unittest.TestCase):
                                 ('a step', self.run_of(kind, out=f'step {steps[0]} 1 2\n')),
                                 ('imported', self.run_of(kind, seen=imported)),
                                 ('mounted', self.run_of(kind, seen=dict(self.run_of(kind)['seen'],
-                                                                        mounts=[['p', '/a', ['rw']]])))):
-                    self.assertNotEqual(rc.bar_judge(kind, r, d, label), [], f'{kind}: {name}')
+                                                                        mounts=[['p', '/a', ['rw']]]))),
+                                # B3: another refusal first, no words, the other bar's, one more reason, twice.
+                                ('another refusal', self.run_of(kind, words='the altroot /w/x exists: give a new one')),
+                                ('no words', self.run_of(kind, err='')),
+                                ("the other bar's", self.run_of(kind, words=self.words(other))),
+                                ('a reason more', self.run_of(kind, words=words + '; /w is owned by uid 7')),
+                                ('not the agent', self.run_of(kind, err=f'zpool: {words}\n')),
+                                ('twice', self.run_of(kind, err=f'skyzfs-agent: refused: {words}\n' * 2))):
+                    self.assertNotEqual(rc.bar_judge(kind, r, d, label, words), [], f'{kind}: {name}')
                 with open(os.path.join(d, f'{label}-serve.out'), 'w'):
                     pass
-                self.assertNotEqual(rc.bar_judge(kind, self.run_of(kind), d, label), [], f'{kind}: served')
+                self.assertNotEqual(rc.bar_judge(kind, self.run_of(kind), d, label, words), [], f'{kind}: served')
 
     def link_run(self, d, kind, words=True, **kw):
         to = os.path.join(d, 'to')
