@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Tests of the restore rig's stand-in (restore_agent.py) and check
-(restore_check.py), with no kernel: the plans, the parsers, the check's
-judgements, and the stand-in's whole restore and browse run against a
-pool kept in memory (FakeZfs), which answers the commands it runs."""
+"""Tests of the restore rig's check (restore_check.py), with no kernel:
+the parsers, the pauses and the driver (against a stand-in agent that
+speaks the real one's pause protocol), the judgements of the restore,
+the browse and rec_c, the strace readers, and main() on the course's
+files."""
 import json
 import os
 import shutil
@@ -13,7 +14,6 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import restore_agent as ra  # noqa: E402
 import restore_check as rc  # noqa: E402
 
 T = 'skz-1'
@@ -41,625 +41,9 @@ AT_T = [member(POOL, 1, {'mountpoint': '/skzcut', 'compression': 'off', 'skz:tag
         member(POOL + '/v', 7)]
 
 
-class FakeZfs:
-    """A pool on node B after a cut later than T: the members renamed and
-    moved as the course does, datasets made after T, properties changed,
-    a newer snapshot held with the agent's tag. It answers the stand-in's
-    commands and keeps what they change, and refuses what ZFS refuses
-    that the stand-in could get wrong: a mountpoint set or inherited
-    mounts the dataset and those that inherit it (libzfs's change list,
-    seen on the kernel in #200's first run), `zfs mount` of a mounted
-    dataset fails, a rollback past a later snapshot needs -r, a destroy
-    of a dataset with children or snapshots needs -r, a held snapshot is
-    not destroyed. Every mount is kept with its place under the altroot,
-    as the mount table has it."""
-
-    def __init__(self, work, alt, logs=('900',)):
-        self.work = work
-        self.alt = alt
-        self.pool = POOL
-        self.guid = '777'
-        self.logs = list(logs)
-        self.imported = False
-        self.readonly = False
-        self.fail_export = False
-        # zfs set canmount=on does not mount the dataset, as on ZFS 2.4.1
-        # (#200's kernel runs: 0 of 7 by canmount, 7 by zfs mount); True
-        # is a zfs that does, where the mount step has nothing left to do.
-        self.canmount_mounts = False
-        # A zfs that mounts on any mountpoint change, -u and canmount=off
-        # notwithstanding: what the rig's pin d_restore_early is for.
-        self.mounts_regardless = False
-        self.manifest = AT_T
-        self.mounted = {}  # source -> mount point (under the altroot)
-        # name -> {'local': {}, 'snaps': [(snap, guid, content)], 'content': str}
-        d = {}
-
-        def add(name, local, snaps):
-            d[name] = {'local': dict(local), 'snaps': list(snaps), 'content': 'later:' + name,
-                       'guid': 5000 + len(d)}
-        add(POOL, {'mountpoint': '/skzcut', 'compression': 'off', 'skz:tag': 'later'},
-            [(T, 1, 't:' + POOL), ('skz-later', 101, 'later')])
-        add(POOL + '/a', {'compression': 'off'}, [(T, 2, 't:skzcut/a'), ('skz-later', 102, 'later')])
-        add(POOL + '/a/b', {'compression': 'gzip', 'quota': '1073741824'}, [(T, 3, 't:skzcut/a/b'), ('skz-later', 103, 'later')])
-        add(POOL + '/a/c', {}, [('skz-later', 108, 'later')])
-        add(POOL + '/m', {'mountpoint': '/skz-m2'}, [(T, 4, 't:skzcut/m'), ('skz-later', 104, 'later')])
-        add(POOL + '/m/i', {'mountpoint': '/skz-i'}, [(T, 5, 't:skzcut/m/i'), ('skz-later', 105, 'later')])
-        add(POOL + '/r2', {'skz:new': '1'}, [(T, 6, 't:skzcut/r'), ('skz-later', 106, 'later')])
-        add(POOL + '/new', {}, [('skz-later', 109, 'later')])
-        add(POOL + '/new/v', {}, [(T, 7, 't:skzcut/v'), ('skz-later', 107, 'later')])
-        self.ds = d
-        self.holds = {f'{n}@skz-later': {'skyzfs-publish'} for n in d}
-        self.holds[POOL + '@' + T] = {'skyzfs-publish'}
-        self.calls = []
-
-    # What a command sees.
-    def mountpoint(self, name):
-        if 'mountpoint' in self.ds[name]['local']:
-            return self.ds[name]['local']['mountpoint']
-        if '/' not in name:
-            return '/' + name
-        parent, leaf = name.rsplit('/', 1)
-        return self.mountpoint(parent).rstrip('/') + '/' + leaf
-
-    def place(self, name):
-        return self.alt + self.mountpoint(name)
-
-    def rename_pool(self, new):
-        old = self.pool
-        if new == old:
-            return
-        self.ds = {new + k[len(old):]: v for k, v in self.ds.items()}
-        self.holds = {new + k[len(old):]: v for k, v in self.holds.items()}
-        self.pool = new
-
-    def snaps(self):
-        return [(f'{n}@{s}', g, 40 if s == T else 60) for n in sorted(self.ds) for s, g, _c in self.ds[n]['snaps']]
-
-    def zfs_mounts(self, pool):
-        out = [(src, mp, ['ro'] if self.readonly else ['rw']) for src, mp in self.mounted.items()
-               if src == pool or src.startswith(pool + '/') or src.startswith(pool + '@')]
-        return sorted(out, key=lambda x: (-x[1].rstrip('/').count('/'), x[1]))
-
-    def canmount(self, name):
-        return self.ds[name]['local'].get('canmount', 'on')
-
-    def remount(self, name):
-        """A mountpoint changed on name: it and those that inherit it
-        mount, where canmount is on (libzfs's changelist)."""
-        if self.readonly:
-            return
-        for k in sorted(self.ds):
-            if k == name or (k.startswith(name + '/') and 'mountpoint' not in self.ds[k]['local']):
-                if self.canmount(k) == 'on' or self.mounts_regardless:
-                    self.mounted[k] = self.place(k)
-
-    def run(self, cmd, timeout=300):
-        self.calls.append(cmd)
-        c = list(cmd)
-        if c[0].endswith('nodeb'):
-            return self.nodeb(c)
-        if c[0] == 'losetup':
-            return 0, '/dev/loop9\n', ''
-        if c[0] == 'zpool':
-            return self.zpool(c[1:])
-        if c[0] == 'zfs':
-            return self.zfs(c[1:])
-        if c[0] == 'mount':
-            src, target = c[-2], c[-1]
-            self.mounted[src] = target
-            return 0, '', ''
-        if c[0] == 'umount':
-            for k in [k for k, v in self.mounted.items() if v == c[1]]:
-                del self.mounted[k]
-            return 0, '', ''
-        return 1, '', f'fake: no {c[0]}'
-
-    def nodeb(self, c):
-        if c[1] == 'snap-row':
-            out = c[c.index('--out') + 1]
-            with open(out, 'wb') as fh:
-                fh.write(manifest_bytes(self.manifest))
-            return 0, ('ref\tabcd\t3\nsnaprow\t' + 'aa' * 16 + '\t2\t50\t' + 'cc' * 32 + '\t' + 'dd' * 16
-                       + '\t400\t' + 'ee' * 32 + '\nmanifest\t400\t' + 'ee' * 32 + '\tmatches\n'), ''
-        if c[1] == 'get':
-            out = c[c.index('--out') + 1]
-            with open(out, 'wb') as fh:
-                fh.write(b'\0' * 4096)
-            return 0, 'got\n', ''
-        return 2, '', 'fake nodeb'
-
-    def zpool(self, c):
-        if c[0] == 'import':
-            assert not self.imported, 'imported twice'
-            want = c[-2]
-            assert want in (self.guid,), f'import of {want}, the pool is {self.guid}'
-            if self.logs and '-m' not in c:
-                return 1, '', 'missing log device'
-            self.readonly = 'readonly=on' in c
-            self.rename_pool(c[-1])
-            self.imported = True
-            return 0, '', ''
-        if c[0] == 'status':
-            text = (f'  pool: {self.pool}\nconfig:\n\n\tNAME\tSTATE\n\t{self.pool}\tONLINE\n\t  12345\tONLINE\n')
-            if self.logs:
-                text += '\tlogs\t\n' + ''.join(f'\t  {g}\tUNAVAIL\n' for g in self.logs)
-            return 0, text + '\nerrors: No known data errors\n', ''
-        if c[0] == 'remove':
-            self.logs.remove(c[2])
-            return 0, '', ''
-        if c[0] == 'add':
-            assert not self.readonly and c[-2] == 'log', c
-            self.logs.append('950')
-            return 0, '', ''
-        if c[0] == 'reguid':
-            self.guid = '888'
-            return 0, '', ''
-        if c[0] == 'get':
-            return 0, self.guid + '\n', ''
-        if c[0] == 'export':
-            if self.fail_export:
-                return 1, '', 'pool is busy'
-            self.imported = False
-            self.mounted = {}
-            return 0, '', ''
-        if c[0] == 'list':
-            return (0, self.pool + '\n', '') if self.imported else (1, '', 'no such pool')
-        return 1, '', 'fake zpool'
-
-    def zfs(self, c):
-        assert self.imported, f'zfs {c} with no pool'
-        if c[0] == 'list' and 'snapshot' in c:
-            return 0, ''.join(f'{n}\t{g}\t{t}\n' for n, g, t in self.snaps()), ''
-        if c[0] == 'list':
-            return 0, ''.join(n + '\n' for n in sorted(self.ds)), ''
-        if c[0] == 'holds':
-            return 0, ''.join(f'{s}\t{t}\tnow\n' for s in c[2:] for t in sorted(self.holds.get(s, ()))), ''
-        if c[0] == 'release':
-            self.holds[c[2]].discard(c[1])
-            return 0, '', ''
-        ro = self.readonly
-        if c[0] == 'rename':
-            assert not ro
-            src, dst = c[-2], c[-1]
-            assert dst not in self.ds and src in self.ds, (src, dst)
-            assert dst.rsplit('/', 1)[0] in self.ds, f'no parent of {dst}'
-            assert '-u' in c, 'a rename without -u remounts'
-            moved = {k: v for k, v in self.ds.items() if k == src or k.startswith(src + '/')}
-            for k in moved:
-                del self.ds[k]
-                self.ds[dst + k[len(src):]] = moved[k]
-            self.holds = {(dst + k[len(src):] if k.split('@')[0] == src or k.startswith(src + '/') else k): v
-                          for k, v in self.holds.items()}
-            return 0, '', ''
-        if c[0] == 'destroy':
-            d = c[-1]
-            gone = [k for k in self.ds if k == d or k.startswith(d + '/')]
-            if '-r' not in c and (len(gone) > 1 or self.ds[d]['snaps']):
-                return 1, '', f'cannot destroy {d}: filesystem has children or snapshots'
-            for k in gone:
-                for s, _g, _c in self.ds[k]['snaps']:
-                    if self.holds.get(f'{k}@{s}'):
-                        return 1, '', f'{k}@{s} is held'
-            for k in gone:
-                del self.ds[k]
-                self.mounted.pop(k, None)
-            return 0, '', ''
-        if c[0] == 'get' and '-s' in c:
-            ds = self.ds[c[-1]]
-            out = ''
-            for k, v in sorted(ds['local'].items()):
-                out += f'{k}\t{self.alt + v if k == "mountpoint" else v}\n'
-            return 0, out, ''
-        if c[0] == 'get':
-            n = c[-1]
-            return 0, f'mountpoint\t{self.place(n)}\ntype\tfilesystem\ncanmount\t{self.canmount(n)}\n', ''
-        if c[0] == 'set':
-            assert not ro
-            args = [x for x in c[1:] if x != '-u']
-            k, v = args[0].split('=', 1)
-            ds = args[1]
-            if k in ra.NOT_INHERITED and v == 'none':
-                self.ds[ds]['local'].pop(k, None)  # 0, the default
-                return 0, '', ''
-            self.ds[ds]['local'][k] = v
-            if k == 'canmount' and v == 'off':
-                self.mounted.pop(ds, None)
-            elif k == 'canmount' and v == 'on' and self.canmount_mounts and ds not in self.mounted:
-                self.mounted[ds] = self.place(ds)
-            elif k == 'mountpoint' and ('-u' not in c or self.mounts_regardless):
-                self.remount(ds)
-            return 0, '', ''
-        if c[0] == 'inherit':
-            assert not ro
-            if c[1] in ra.NOT_INHERITED + ('canmount',):
-                return 1, '', f"'{c[1]}' property cannot be inherited"
-            del self.ds[c[2]]['local'][c[1]]
-            if c[1] == 'mountpoint':
-                self.remount(c[2])
-            return 0, '', ''
-        if c[0] == 'rollback':
-            assert not ro
-            n, s = c[-1].split('@')
-            snaps = self.ds[n]['snaps']
-            i = [x[0] for x in snaps].index(s)
-            if snaps[i + 1:] and '-r' not in c:
-                return 1, '', f'cannot rollback to {c[-1]}: more recent snapshots exist; use -r'
-            for later, _g, _c in snaps[i + 1:]:
-                if self.holds.get(f'{n}@{later}'):
-                    return 1, '', f'{n}@{later} is held'
-            self.ds[n]['content'] = snaps[i][2]
-            self.ds[n]['snaps'] = snaps[:i + 1]
-            return 0, '', ''
-        if c[0] == 'mount':
-            if c[-1] in self.mounted:
-                return 1, '', f"cannot mount '{c[-1]}': filesystem already mounted"
-            self.mounted[c[-1]] = self.place(c[-1])
-            return 0, '', ''
-        if c[0] == 'unmount':
-            if c[-1] not in self.mounted:
-                return 1, '', f"cannot unmount '{c[-1]}': not currently mounted"
-            del self.mounted[c[-1]]
-            return 0, '', ''
-        return 1, '', f'fake zfs: {c}'
-
-    # What the check's Node would see of it, with node A's files (facts()).
-    def seen_restore(self, f):
-        mounts = self.zfs_mounts(self.pool)
-        digest = {}
-        for src, _mp, _o in mounts:
-            if '@' in src:
-                continue
-            c = self.ds[src]['content']
-            n = c[2:] if c.startswith('t:') else None
-            digest[src] = dict(f['digest'][n]) if n else {'later': 'x'}
-        return {'datasets': sorted(self.ds), 'snapshots': sorted(s for s, _g, _t in self.snaps()),
-                'holds': [(s, t) for s, ts in sorted(self.holds.items()) for t in sorted(ts)
-                          if s.split('@')[0] in self.ds],
-                'local': {n: dict(v['local']) for n, v in self.ds.items() if v['local']},
-                'mounts': mounts, 'digest': digest, 'logs': list(self.logs)}
-
-    def seen_browse(self, f):
-        mounts = self.zfs_mounts(self.pool)
-        guids, digest = {}, {}
-        for src, mp, _o in mounts:
-            ds, _, snap = src.partition('@')
-            if snap:
-                g, c = [(g, c) for s, g, c in self.ds[ds]['snaps'] if s == snap][0]
-            else:
-                g, c = self.ds[ds]['guid'], self.ds[ds]['content']
-            guids[src] = g
-            n = c[2:] if c.startswith('t:') else None
-            digest[mp] = dict(f['digest'][n]) if n else {'later': 'x'}
-        return {'readonly': 'on' if self.readonly else 'off', 'mounts': mounts, 'guids': guids, 'digest': digest}
-
-
-class StandTests(unittest.TestCase):
-    def setUp(self):
-        self.work = tempfile.mkdtemp(prefix='restore-test-')
-        self.alt = os.path.join(self.work, 'alt')
-        self.fake = FakeZfs(self.work, self.alt)
-        self.saved = (ra.run, ra.emit, ra.zfs_mounts)
-        ra.run = self.fake.run
-        ra.zfs_mounts = lambda pool: self.fake.zfs_mounts(pool)
-        self.out = []
-        ra.emit = self.out.append
-
-    def tearDown(self):
-        ra.run, ra.emit, ra.zfs_mounts = self.saved
-        shutil.rmtree(self.work)
-
-    def stand(self, cmd='restore', pool='skzr', skip=(), head=False):
-        return ra.Stand({'cmd': cmd, 'nodeb': '/x/skyzfs-nodeb', 'endpoint': 'e', 'bucket': 'b',
-                         'volume': 'cut-rlater', 'snapshot': T, 'pool': pool, 'altroot': self.alt,
-                         'work': self.work, 'skip': list(skip), 'head': head})
-
-    def steps(self):
-        return [ln.split()[1] for ln in self.out if ln.startswith('step ')]
-
-    def fact(self, key):
-        got = [ln.split()[2:] for ln in self.out if ln.startswith(f'fact {key} ')]
-        self.assertEqual(len(got), 1, key)
-        return got[0]
-
-    def test_restore_brings_back_t(self):
-        self.stand().restore()
-        f = self.fake
-        self.assertEqual(sorted(f.ds), sorted('skzr' + m['name'][len(POOL):] for m in AT_T))
-        for m in AT_T:
-            n = 'skzr' + m['name'][len(POOL):]
-            # canmount=on, which the mount step sets, is the one local
-            # property more than at T (the lead's ruling on design §5.4).
-            self.assertEqual(f.ds[n]['local'], dict(m['local'], canmount='on'), n)
-            self.assertEqual(f.ds[n]['content'], 't:' + m['name'], n)
-            self.assertEqual([s for s, _g, _c in f.ds[n]['snaps']], [T], n)
-        self.assertEqual({k for k, v in f.holds.items() if v}, set())
-        self.assertEqual(f.mounted['skzr/m/i'], self.alt + '/skz-m/i')
-        self.assertEqual(f.mounted['skzr'], self.alt + '/skzcut')
-        self.assertEqual(len(f.mounted), len(AT_T))
-        self.assertEqual(self.steps(), list(ra.RESTORE_STEPS))
-        self.assertIn('fact logs_removed 1 900', self.out)
-        self.assertIn('fact pool_guid 777 888', self.out)
-        self.assertEqual(f.logs, ['950'])
-        self.assertEqual(self.fact('log_added'), ['/dev/loop9'])
-        self.assertEqual(self.fact('members_missing'), ['0'])
-        self.assertFalse(os.path.exists('/alt/skzcut'), 'nothing outside the test\'s altroot')
-
-    def test_properties_under_canmount_off_mount_nothing(self):
-        # The lead's ruling on design §5.4 (#200's kernel run: a mountpoint
-        # set or inherited mounted at once): canmount=off on every member
-        # before any property, sets with -u, quota set to none (it cannot
-        # be inherited), canmount set back after the rollback, parents
-        # first, and each mounted with zfs mount (canmount=on mounts
-        # nothing).
-        self.stand().restore()
-        self.assertEqual(self.fact('canmount_off'), [str(len(AT_T))])
-        self.assertEqual(self.fact('mounted_early'), ['0'])
-        self.assertEqual(self.fact('unmounted_early'), ['0'])
-        calls = [c for c in self.fake.calls if c[0] == 'zfs']
-        offs = [i for i, c in enumerate(calls) if c[1:3] == ['set', 'canmount=off']]
-        props = [i for i, c in enumerate(calls) if c[1] in ('set', 'inherit') and 'canmount' not in c[-2]]
-        self.assertEqual(len(offs), len(AT_T))
-        self.assertLess(max(offs), min(props))
-        self.assertTrue(all(c[2] == '-u' for c in calls if c[1] == 'set' and not c[2].startswith('canmount=')))
-        self.assertIn(['zfs', 'set', '-u', 'quota=none', 'skzr/a/b'], calls)
-        self.assertFalse([c for c in calls if c[1] == 'inherit' and c[2] in ra.NOT_INHERITED + ('canmount',)])
-        rollback = max(i for i, c in enumerate(calls) if c[1] == 'rollback')
-        ons = [c[-1] for c in calls[rollback:] if c[1:3] == ['set', 'canmount=on']]
-        self.assertEqual(len(ons), len(AT_T))
-        self.assertLess(ons.index('skzr'), ons.index('skzr/a'))
-        self.assertLess(ons.index('skzr/a'), ons.index('skzr/a/b'))
-        self.assertLess(ons.index('skzr/m'), ons.index('skzr/m/i'))
-        self.assertNotIn(['zfs', 'mount'], [c[:2] for c in calls[:rollback]])
-        self.assertEqual(self.fact('mounted'), [str(len(AT_T)), 'by_canmount', '0', 'explicit', str(len(AT_T))])
-        mounts = [c[-1] for c in calls[rollback:] if c[1] == 'mount']
-        self.assertEqual(len(mounts), len(AT_T))
-        self.assertLess(mounts.index('skzr'), mounts.index('skzr/a'))
-        self.assertLess(mounts.index('skzr/m'), mounts.index('skzr/m/i'))
-
-    def test_a_zfs_that_mounts_regardless_is_named_and_undone(self):
-        # The pin: were a mountpoint set (even with -u) or inherited to
-        # mount under canmount=off, each is named with the command that
-        # mounted it, unmounted before the rollback, and d_restore_early
-        # fails.
-        self.fake.mounts_regardless = True
-        self.stand().restore()
-        self.assertEqual(self.fact('mounted_early'), ['2', 'skzr/m=set:mountpoint:skzr/m',
-                                                      'skzr/m/i=inherit:mountpoint:skzr/m/i'])
-        self.assertEqual(self.fact('unmounted_early'), ['2', 'skzr/m/i', 'skzr/m'])
-        f = facts()
-        seen = self.fake.seen_restore(f)
-        seen['early'] = rc.mounted_early('\n'.join(self.out))
-        judged = rc.judge_restore(f, seen, 'skzr', self.alt)[0]
-        self.assertEqual(sorted(k for k, v in judged.items() if v), ['d_restore_early'])
-
-    def test_canmount_is_the_manifests(self):
-        # A member with canmount=noauto at T gets it back and is not
-        # mounted; the others get on.
-        self.fake.manifest = [dict(m, local=dict(m['local'], canmount='noauto')) if m['name'] == POOL + '/r' else m
-                              for m in AT_T]
-        self.stand().restore()
-        self.assertEqual(self.fake.ds['skzr/r']['local'].get('canmount'), 'noauto')
-        self.assertNotIn('skzr/r', self.fake.mounted)
-        self.assertEqual(self.fake.ds['skzr/a']['local'].get('canmount'), 'on')
-        self.assertEqual(self.fact('mounted')[0], str(len(AT_T) - 1))
-
-    def test_a_zfs_whose_canmount_mounts_leaves_the_mount_step_nothing(self):
-        self.fake.canmount_mounts = True
-        self.stand().restore()
-        self.assertEqual(self.fact('mounted'), [str(len(AT_T)), 'by_canmount', str(len(AT_T)), 'explicit', '0'])
-        self.assertEqual(len(self.fake.mounted), len(AT_T))
-        self.assertFalse([c for c in self.fake.calls if c[:2] == ['zfs', 'mount']])
-
-    def test_step_lines_are_monotonic(self):
-        self.stand().restore()
-        got, bad = rc.steps('\n'.join(self.out), ra.RESTORE_STEPS)
-        self.assertEqual(bad, [])
-        self.assertEqual(len(got), len(ra.RESTORE_STEPS))
-
-    def test_each_skip_leaves_its_mark(self):
-        for skip, look in (('rollback', lambda f: f.ds['skzr/a']['content'] == 'later:skzcut/a'),
-                           ('destroys', lambda f: 'skzr/new' in f.ds),
-                           ('renames', lambda f: 'skzr/r' not in f.ds),
-                           ('properties', lambda f: f.ds['skzr/m']['local'].get('mountpoint') == '/skz-m2')):
-            with self.subTest(skip=skip):
-                self.fake.__init__(self.work, self.alt)
-                self.out.clear()
-                self.stand(skip=[skip]).restore()
-                self.assertTrue(look(self.fake), skip)
-                self.assertNotIn(skip, self.steps())
-
-    def test_controls_make_the_expected_lines_fail(self):
-        # EXPECTED against the stand-in on the course's pool, each control
-        # run as the check runs it: the lines it catches are the table's.
-        f = facts()
-        for key, cmd, extra in rc.CONTROLS:
-            with self.subTest(control=key):
-                self.fake.__init__(self.work, self.alt)
-                self.out.clear()
-                a = ra.parse([cmd, '--nodeb', '/x/skyzfs-nodeb', '--endpoint', 'e', '--bucket', 'b', '--volume',
-                              'cut-rlater', '--snapshot', T, '--pool', 'skzc', '--altroot', self.alt,
-                              '--work', self.work] + extra)
-                s = ra.Stand(a)
-                s.restore() if cmd == 'restore' else s.browse()
-                if cmd == 'restore':
-                    seen = self.fake.seen_restore(f)
-                    seen['early'] = rc.mounted_early('\n'.join(self.out))
-                    judged = rc.judge_restore(f, seen, 'skzc', self.alt)[0]
-                else:
-                    judged = rc.judge_browse(f, self.fake.seen_browse(f), 'skzc', self.alt)
-                self.assertEqual(rc.judge_control(key, 0, '', judged), ('CAUGHT', f'by {" ".join(rc.EXPECTED[key])}'),
-                                 {k: v for k, v in judged.items() if v})
-                if key == 'ctl_early':
-                    # Caught by the import's mount alone: canmount=off
-                    # unmounts it, and nothing else mounts early.
-                    self.assertEqual(seen['early'], ['skzc=import'])
-                    self.assertEqual(self.fact('unmounted_early'), ['0'])
-                if key == 'ctl_unguarded':
-                    # Caught by the looks after a set and an inherit, on
-                    # the mounts the ruling is about (run 47012872868).
-                    self.assertEqual(seen['early'], ['skzc/m=set:mountpoint:skzc/m',
-                                                     'skzc/m/i=inherit:mountpoint:skzc/m/i'])
-                    self.assertEqual(self.fact('canmount_off'), ['0'])
-
-    def test_the_restore_and_browse_hold_on_the_fake(self):
-        # Every line holds: the fake mounts on a mountpoint change, as the
-        # kernel did in #200's first run, but not under canmount=off or
-        # with -u, and not on canmount=on.
-        f = facts()
-        self.stand().restore()
-        seen = self.fake.seen_restore(f)
-        seen['early'] = rc.mounted_early('\n'.join(self.out))
-        judged, note = rc.judge_restore(f, seen, 'skzr', self.alt)
-        self.assertEqual(sorted(k for k, v in judged.items() if v), [])
-        self.assertEqual(note, '7 of the 7 members with a place compared')
-        self.assertEqual(len(rc.accepted_local(f, seen, 'skzr')), len(AT_T))
-        self.assertEqual(rc.mount_fact('\n'.join(self.out)), '7 mounted: 0 by setting canmount, 7 with zfs mount')
-        self.fake.__init__(self.work, self.alt)
-        self.stand('browse', pool='skzr').browse()
-        judged = rc.judge_browse(f, self.fake.seen_browse(f), 'skzr', self.alt)
-        self.assertEqual({k: v for k, v in judged.items() if v}, {})
-
-    def test_member_missing_is_left_out_and_named(self):
-        # Design §5.4: a dataset destroyed with its snapshots between T and
-        # the cut is not in the cut; the restore lists what it found @T on.
-        del self.fake.ds[POOL + '/new/v']
-        self.stand().restore()
-        self.assertEqual(self.fact('members_missing'), ['1', 'skzcut/v'])
-        self.assertNotIn('skzr/v', self.fake.ds)
-        self.assertNotIn('skzr/new', self.fake.ds)
-
-    def test_member_whose_parent_is_missing_is_refused(self):
-        # The parent's @T is not in the cut but its child's is: the child
-        # has nowhere to be renamed back to. Refused before any rename.
-        self.fake.ds[POOL + '/a']['snaps'] = self.fake.ds[POOL + '/a']['snaps'][1:]
-        with self.assertRaises(ra.Refused) as e:
-            self.stand().restore()
-        self.assertIn('skzcut/a/b:skzcut/a', str(e.exception))
-        self.assertFalse([c for c in self.fake.calls if c[:2] == ['zfs', 'rename']])
-
-    def test_unmount_early_takes_a_snapshot_mount(self):
-        s = self.stand()
-        s.restore()
-        self.fake.mounted = {'skzr/m': self.alt + '/m', 'skzr/a@' + T: self.alt + '/snap'}
-        s.unmount_early()
-        self.assertEqual(self.fake.mounted, {})
-        self.assertIn(['umount', self.alt + '/snap'], self.fake.calls)
-        self.assertNotIn(['zfs', 'unmount', 'skzr/a@' + T], self.fake.calls)
-
-    def test_root_t_elsewhere_is_refused(self):
-        d = self.fake.ds
-        d[POOL]['snaps'][0], d[POOL + '/a']['snaps'][0] = ((T, 2, 'x'), (T, 1, 'y'))
-        with self.assertRaises(ra.Refused) as e:
-            self.stand().restore()
-        self.assertIn('root', str(e.exception))
-
-    def test_root_t_missing_is_refused(self):
-        self.fake.ds[POOL]['snaps'] = self.fake.ds[POOL]['snaps'][1:]
-        with self.assertRaises(ra.Refused) as e:
-            self.stand().restore()
-        self.assertIn('root', str(e.exception))
-
-    def test_members_fact_names_the_moved(self):
-        self.stand().restore()
-        line = self.fact('members')
-        self.assertEqual(line[:3], ['7', 'moved', '2'])
-        self.assertEqual(sorted(line[3:]), ['skzcut/r:skzr/r2', 'skzcut/v:skzr/new/v'])
-
-    def test_other_hold_the_restore_destroys_is_refused(self):
-        # A hold of another tag on a member's snapshot later than @T, or on
-        # any snapshot of a dataset that is not a member: refused before
-        # anything is renamed.
-        for snap in (POOL + '@skz-later', POOL + '/new@skz-later'):
-            with self.subTest(snap=snap):
-                self.fake.__init__(self.work, self.alt)
-                self.out.clear()
-                self.fake.holds[snap].add('person')
-                with self.assertRaises(ra.Refused) as e:
-                    self.stand().restore()
-                self.assertIn('person', str(e.exception))
-                self.assertFalse([c for c in self.fake.calls if c[:2] == ['zfs', 'rename']])
-
-    def test_other_hold_on_t_is_kept(self):
-        self.fake.holds[POOL + '/a@' + T] = {'person'}
-        self.stand().restore()
-        self.assertEqual(self.fact('holds_other'), ['1', 'skzr/a@' + T + ':person'])
-        self.assertEqual(self.fake.holds['skzr/a@' + T], {'person'})
-
-    def test_mount_early_is_seen_at_the_import(self):
-        a = ra.parse(['restore', '--nodeb', '/x/skyzfs-nodeb', '--endpoint', 'e', '--bucket', 'b', '--volume', 'v',
-                      '--snapshot', T, '--pool', 'skzr', '--altroot', self.alt, '--work', self.work, '--mount-early'])
-        ra.Stand(a).restore()
-        # canmount=off unmounts it again at the members step.
-        self.assertEqual(self.fact('mounted_early'), ['1', 'skzr=import'])
-        self.assertEqual(self.fact('unmounted_early'), ['0'])
-        self.assertEqual(self.fact('mounted')[0], str(len(AT_T)))
-
-    def test_browse_mounts_each_t_read_only_at_its_place(self):
-        self.stand('browse', pool='skzb').browse()
-        f = self.fake
-        self.assertTrue(f.readonly)
-        self.assertEqual(f.guid, '888', 'a browse rewrites the GUID too')
-        a = self.alt
-        want = {'skzb@' + T: a + '/skzcut', 'skzb/a@' + T: a + '/skzcut/a', 'skzb/a/b@' + T: a + '/skzcut/a/b',
-                'skzb/m@' + T: a + '/skz-m', 'skzb/m/i@' + T: a + '/skz-m/i', 'skzb/r2@' + T: a + '/skzcut/r',
-                'skzb/new/v@' + T: a + '/skzcut/v'}
-        self.assertEqual(f.mounted, want)
-        self.assertEqual(self.steps(), list(ra.BROWSE_STEPS))
-        mount_calls = [c for c in f.calls if c[0] == 'mount']
-        self.assertTrue(all(c[c.index('-o') + 1] == 'ro' for c in mount_calls))
-
-    def test_browse_head_mounts_the_live_datasets(self):
-        self.stand('browse', pool='skzb', head=True).browse()
-        self.assertTrue(all('@' not in s for s in self.fake.mounted))
-
-    def test_browse_place_that_cannot_be_made(self):
-        # The live m mounted read-only need not have the directory i had
-        # at T (#200's first run): the control goes on without it, a
-        # browse of the snapshots fails as an error.
-        os.makedirs(self.alt + '/skz-m')
-        with open(self.alt + '/skz-m/i', 'w'):
-            pass
-        self.stand('browse', pool='skzb', head=True).browse()
-        self.assertEqual(self.fact('browse_unplaced'), ['skzcut/m/i', self.alt + '/skz-m/i'])
-        self.fake.__init__(self.work, self.alt)
-        with self.assertRaises(ra.Failed):
-            self.stand('browse', pool='skzb').browse()
-
-    def test_a_place_outside_the_altroot_is_refused(self):
-        with self.assertRaises(ra.Refused):
-            ra.under('/alt', '/../etc')
-        self.assertEqual(ra.under('/alt/', '/skz-m/./i'), '/alt/skz-m/i')
-        self.assertEqual(ra.under('/alt', '/'), '/alt')
-        for rel in ('skz-m', '', 'none'):
-            with self.subTest(place=rel), self.assertRaises(ra.Refused):
-                ra.under('/alt', rel)
-
-    def test_clean_lets_go_when_the_export_fails(self):
-        self.stand().restore()
-        self.fake.fail_export = True
-        with self.assertRaises(ra.Failed):
-            self.stand().clean()
-        self.assertFalse(os.path.exists(os.path.join(self.work, 'loop')))
-        self.assertFalse(os.path.exists(os.path.join(self.work, 'clone.img')))
-        self.assertFalse(os.path.exists(os.path.join(self.work, 'log.img')))
-        self.assertEqual(os.listdir(os.path.join(self.work, 'dev')), [], 'no link to a loop left')
-        self.assertEqual(len([c for c in self.fake.calls if c[:2] == ['losetup', '-d']]), 2)
-
-    def test_an_error_of_the_system_is_exit_2(self):
-        saved = ra.Stand.restore
-        ra.Stand.restore = lambda self: (_ for _ in ()).throw(OSError(30, 'Read-only file system'))
-        try:
-            got = ra.main(['restore', '--nodeb', 'n', '--endpoint', 'e', '--bucket', 'b', '--volume', 'v',
-                           '--snapshot', T, '--pool', 'p', '--altroot', self.alt, '--work', self.work])
-        finally:
-            ra.Stand.restore = saved
-        self.assertEqual(got, 2)
-
-
 class PlanTests(unittest.TestCase):
     def test_manifest_parses_and_refuses(self):
-        m = ra.parse_manifest(manifest_bytes(AT_T), T)
+        m = rc.parse_manifest(manifest_bytes(AT_T), T)
         self.assertEqual(m['pool'], POOL)
         self.assertEqual(m['pool_guid'], 777)
         self.assertEqual(m['members'][3][4], {'mountpoint': '/skz-m'})
@@ -670,60 +54,21 @@ class PlanTests(unittest.TestCase):
                     manifest_bytes(AT_T).replace(b'"createtxg":40,', b''),
                     json.dumps({'format': 'skyzfs-manifest', 'version': 1, 'snapshot': T, 'pool': POOL,
                                 'pool_guid': 1, 'createtxg': 1, 'members': {'a': 1}}).encode()):
-            with self.assertRaises(ra.Refused):
-                ra.parse_manifest(bad, T)
+            with self.assertRaises(rc.Refused):
+                rc.parse_manifest(bad, T)
 
     def test_hex_values(self):
-        self.assertEqual(ra.local_value('k', {'encoding': 'hex', 'value': '6361c3a9'}), 'caé')
-        with self.assertRaises(ra.Refused):
-            ra.local_value('k', {'encoding': 'hex', 'value': 'ff'})
-        with self.assertRaises(ra.Refused):
-            ra.local_value('k', 5)
+        self.assertEqual(rc.local_value('k', {'encoding': 'hex', 'value': '6361c3a9'}), 'caé')
+        with self.assertRaises(rc.Refused):
+            rc.local_value('k', {'encoding': 'hex', 'value': 'ff'})
+        with self.assertRaises(rc.Refused):
+            rc.local_value('k', 5)
 
     def test_mapped(self):
-        self.assertEqual(ra.mapped('skzcut', 'skzcut', 'skzr'), 'skzr')
-        self.assertEqual(ra.mapped('skzcut/a/b', 'skzcut', 'skzr'), 'skzr/a/b')
-        with self.assertRaises(ra.Refused):
-            ra.mapped('skzcutx/a', 'skzcut', 'skzr')
-
-    def test_places(self):
-        m = ra.parse_manifest(manifest_bytes(AT_T + [
-            member(POOL + '/n', 8, {'mountpoint': 'none'}), member(POOL + '/n/k', 9),
-            member(POOL + '/o', 10, {'canmount': 'off'}), member(POOL + '/o/k', 11),
-            member(POOL + '/z', 12, kind='volume'), member(POOL + '/q', 13, {'canmount': 'noauto'})]), T)
-        p = ra.places(m['members'], 'skzcut')
-        self.assertEqual(p['skzcut/m/i'], '/skz-m/i')
-        self.assertEqual(p['skzcut/a/b'], '/skzcut/a/b')
-        self.assertIsNone(p['skzcut/n'])
-        self.assertIsNone(p['skzcut/n/k'])
-        self.assertIsNone(p['skzcut/o'])
-        self.assertEqual(p['skzcut/o/k'], '/skzcut/o/k')
-        self.assertIsNone(p['skzcut/z'])
-        self.assertIsNone(p['skzcut/q'])
-        m2 = ra.parse_manifest(manifest_bytes([member(POOL, 1), member(POOL + '/a', 2)]), T)
-        self.assertEqual(ra.places(m2['members'], 'skzcut')['skzcut/a'], '/skzcut/a')
-
-    def test_aside_deepest_first(self):
-        plan = ra.aside_plan(['p', 'p/a', 'p/a/b', 'p/new/v', 'p/r2'], 'p')
-        self.assertEqual([x[0] for x in plan], ['p/a/b', 'p/new/v', 'p/a', 'p/r2'])
-        self.assertEqual(plan[0][1], 'p/skz-restore-1')
-        self.assertNotIn('p', [x[0] for x in plan])
-
-    def test_destroy_plan(self):
-        got = ra.destroy_plan(['p', 'p/a', 'p/new', 'p/new/x', 'p/s-1/c', 'p/s-1'], {'p', 'p/a', 'p/s-1'})
-        self.assertEqual(got, ['p/new', 'p/s-1/c'])
-
-    def test_property_plan(self):
-        sets, inherit = ra.property_plan({'a': '1', 'b': '2'}, {'a': '1', 'b': '3', 'c': '4'})
-        self.assertEqual(sets, [('b', '2')])
-        self.assertEqual(inherit, ['c'])
-        # What cannot be inherited is set to none; canmount is the mount
-        # step's, in the manifest or not.
-        sets, inherit = ra.property_plan({'canmount': 'noauto', 'refquota': '5'},
-                                         {'quota': '9', 'refquota': '5', 'reservation': '1', 'canmount': 'off',
-                                          'refreservation': '2', 'c': '4'})
-        self.assertEqual(sets, [('quota', 'none'), ('refreservation', 'none'), ('reservation', 'none')])
-        self.assertEqual(inherit, ['c'])
+        self.assertEqual(rc.pool_mapped('skzcut', 'skzcut', 'skzr'), 'skzr')
+        self.assertEqual(rc.pool_mapped('skzcut/a/b', 'skzcut', 'skzr'), 'skzr/a/b')
+        with self.assertRaises(rc.Refused):
+            rc.pool_mapped('skzcutx/a', 'skzcut', 'skzr')
 
     def test_local_as_restored(self):
         self.assertEqual(rc.local_as_restored({'canmount': 'on', 'quota': '0', 'a': '1'}, {'a': '1'}),
@@ -734,60 +79,54 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(rc.local_as_restored({'quota': '9'}, {})[0], {'quota': '9'})
         self.assertEqual(rc.local_as_restored({'refquota': 'none'}, {'refquota': '5'})[0], {'refquota': 'none'})
 
+    def test_zfs_counts_are_left_out(self):
+        # Run 47405615872: ZFS added its counts to datasets renamed or
+        # made under a count limit, on node A after T as in the restore.
+        self.assertEqual(rc.settable({'filesystem_count': '1', 'snapshot_count': '2', 'quota': '5'}), {'quota': '5'})
+        self.assertEqual(rc.settable({'filesystem_limit': '8'}), {'filesystem_limit': '8'})
+        f = {'datasets': {POOL: ('filesystem', 1), POOL + '/a': ('filesystem', 2)}, 'pool': POOL,
+             'local': {POOL: {}, POOL + '/a': {'snapshot_count': '1'}}}
+        seen = {'local': {'skzr/a': {'filesystem_count': '1', 'snapshot_count': '2', 'compression': 'lz4'}}}
+        self.assertEqual(rc.zfs_counts(f, seen, 'skzr'),
+                         ['skzr/a: filesystem_count=1 snapshot_count=2 (at T snapshot_count=1)'])
+        self.assertEqual(rc.zfs_counts(f, {'local': {}}, 'skzr'), ['skzr/a: none (at T snapshot_count=1)'])
+
     def test_mount_fact(self):
         self.assertEqual(rc.mount_fact('fact mounted 7 by_canmount 5 explicit 2\n'),
                          '7 mounted: 5 by setting canmount, 2 with zfs mount')
         self.assertIn('did not reach', rc.mount_fact('fact mounted 7\n'))
 
     def test_strip_altroot(self):
-        self.assertEqual(ra.strip_altroot('/alt/skz-m', '/alt'), '/skz-m')
-        self.assertEqual(ra.strip_altroot('/alt', '/alt/'), '/')
-        self.assertEqual(ra.strip_altroot('/altx/a', '/alt'), '/altx/a')
-        self.assertEqual(ra.strip_altroot('none', '/alt'), 'none')
+        self.assertEqual(rc.strip_altroot('/alt/skz-m', '/alt'), '/skz-m')
+        self.assertEqual(rc.strip_altroot('/alt', '/alt/'), '/')
+        self.assertEqual(rc.strip_altroot('/altx/a', '/alt'), '/altx/a')
+        self.assertEqual(rc.strip_altroot('none', '/alt'), 'none')
 
     def test_log_devices(self):
         text = ('  pool: p\nconfig:\n\n\tNAME\t\tSTATE\n\tp\t\tONLINE\n\t  111\t\tONLINE\n'
                 '\tlogs\t\n\t  222\t\tUNAVAIL\n\t  333\t\tONLINE\n\t    444\tONLINE\n'
                 '\tcache\n\t  555\tONLINE\n\nerrors: No known data errors\n')
-        self.assertEqual(ra.log_devices(text), ['222', '333'])
+        self.assertEqual(rc.log_devices(text), ['222', '333'])
         mirror = ('\tp\tONLINE\n\t  111\tONLINE\n\tlogs\n\t  mirror-1\tONLINE\n\t    444\tONLINE\n'
                   '\t    445\tONLINE\n')
-        self.assertEqual(ra.log_devices(mirror), ['mirror-1'])
-        self.assertEqual(ra.log_devices('\tp\tONLINE\n\t  1\tONLINE\n'), [])
-
-    def test_parse_args(self):
-        base = ['--nodeb', 'n', '--endpoint', 'e', '--bucket', 'b', '--volume', 'v', '--snapshot', 't',
-                '--pool', 'p', '--altroot', '/a', '--work', '/w']
-        a = ra.parse(['restore'] + base + ['--skip', 'rollback'])
-        self.assertEqual(a['skip'], ['rollback'])
-        self.assertTrue(ra.parse(['browse'] + base + ['--head'])['head'])
-        self.assertTrue(ra.parse(['restore'] + base + ['--mount-early'])['mount_early'])
-        self.assertTrue(ra.parse(['restore'] + base + ['--unguarded'])['unguarded'])
-        self.assertNotIn('unguarded', ra.parse(['restore'] + base))
-        self.assertEqual(ra.parse(['clean', '--pool', 'p', '--work', '/w'])['pool'], 'p')
-        for bad in (['restore'] + base + ['--skip', 'resolve'], ['browse'] + base + ['--skip', 'rollback'],
-                    ['restore'] + base + ['--skip', 'aside'],
-                    ['restore'] + base + ['--head'], ['browse'] + base + ['--mount-early'],
-                    ['browse'] + base + ['--unguarded'],
-                    ['restore'] + base[2:], ['other'], [],
-                    ['restore'] + base + ['--pool', 'q']):
-            with self.assertRaises(ValueError, msg=bad):
-                ra.parse(bad)
+        self.assertEqual(rc.log_devices(mirror), ['mirror-1'])
+        self.assertEqual(rc.log_devices('\tp\tONLINE\n\t  1\tONLINE\n'), [])
 
     def test_snaprow_parse(self):
-        s = ra.parse_snaprow('ref\tab\t1\nsnaprow\tnone\nmanifest\tnone\n')
+        s = rc.parse_snaprow('ref\tab\t1\nsnaprow\tnone\nmanifest\tnone\n')
         self.assertEqual(s['snaprow'], ['none'])
         self.assertEqual(rc.snaprow_group('snaprow\ts\t2\t50\tc\tid\t4\th\n'), 50)
         self.assertIsNone(rc.snaprow_group('snaprow\tnone\n'))
         self.assertIsNone(rc.snaprow_group('snaprow\ts\t2\tx\tc\tid\t4\th\n'))
 
-    def test_blocking_holds(self):
-        snaps = [('p@t', 1, 40), ('p@later', 2, 60), ('p/a@early', 3, 30), ('p/a@t', 4, 40), ('p/new@x', 5, 50)]
-        found = [('q', 'p', 'p@t'), ('q/a', 'p/a', 'p/a@t')]
-        others = [('p@t', 'k'), ('p@later', 'k'), ('p/a@early', 'k'), ('p/new@x', 'k')]
-        self.assertEqual(ra.blocking_holds(others, snaps, found), ['p@later:k', 'p/new@x:k'])
-        # A held snapshot that is not in the list is not known to be kept.
-        self.assertEqual(ra.blocking_holds([('p/a@gone', 'k')], snaps, found), ['p/a@gone:k'])
+    def test_a_place_outside_the_altroot_is_refused(self):
+        with self.assertRaises(rc.Refused):
+            rc.under('/alt', '/../etc')
+        self.assertEqual(rc.under('/alt/', '/skz-m/./i'), '/alt/skz-m/i')
+        self.assertEqual(rc.under('/alt', '/'), '/alt')
+        for rel in ('skz-m', '', './x'):
+            with self.subTest(place=rel), self.assertRaises(rc.Refused):
+                rc.under('/alt', rel)
 
 
 def facts():
@@ -808,6 +147,7 @@ def facts():
             parent, leaf = n.rsplit('/', 1)
             mp[n] = (mp[parent][0] + '/' + leaf, 'inherited from ' + parent)
     f['mountpoints'] = mp
+    f['received'] = {POOL + '/v': {'quota': '536870912', 'snapshot_limit': '18446744073709551615'}}
     return f
 
 
@@ -817,6 +157,7 @@ def seen_restore(f, pool='skzr', alt='/alt'):
             'snapshots': sorted(x + '@' + T for x in names.values()),
             'holds': [],
             'local': {names[n]: dict(v) for n, v in f['local'].items() if v},
+            'received': {names[n]: dict(v) for n, v in f['received'].items()},
             'mounts': [(names[n], rc.under(alt, f['mountpoints'][n][0]), ['rw']) for n in f['datasets']],
             'digest': {names[n]: dict(f['digest'][n]) for n in f['datasets']},
             'logs': ['950']}
@@ -836,7 +177,8 @@ class JudgeTests(unittest.TestCase):
         bad, note = rc.judge_restore(f, seen_restore(f), 'skzr', '/alt')
         self.assertEqual({k: v for k, v in bad.items() if v}, {})
         self.assertEqual(sorted(bad), ['d_restore_content', 'd_restore_early', 'd_restore_holds', 'd_restore_local',
-                                       'd_restore_log', 'd_restore_mounts', 'd_restore_names', 'd_restore_snapshots'])
+                                       'd_restore_log', 'd_restore_mounts', 'd_restore_names', 'd_restore_received',
+                                       'd_restore_snapshots'])
         self.assertEqual(note, '7 of the 7 members with a place compared')
         s = seen_restore(f)
         s['mounts'] = [m for m in s['mounts'] if m[0] != 'skzr/a']
@@ -851,6 +193,7 @@ class JudgeTests(unittest.TestCase):
             'd_restore_snapshots': lambda s: s['snapshots'].append('skzr@skz-later'),
             'd_restore_holds': lambda s: s['holds'].append(('skzr@' + T, 'skyzfs-publish')),
             'd_restore_local': lambda s: s['local']['skzr/a'].update(compression='off'),
+            'd_restore_received': lambda s: s['received']['skzr/v'].pop('snapshot_limit'),
             'd_restore_mounts': lambda s: s['mounts'].__setitem__(3, ('skzr/m', '/alt/skz-m2', ['rw'])),
             'd_restore_content': lambda s: s['digest']['skzr/a/b'].update(b1='other'),
             'd_restore_log': lambda s: s.update(logs=[]),
@@ -865,6 +208,12 @@ class JudgeTests(unittest.TestCase):
                 self.assertEqual([k for k, v in bad.items() if v], [line])
         s = seen_restore(f)
         s['local']['skzr/r'] = {'skz:new': '1'}
+        self.assertTrue(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_local'])
+        # ZFS's own counts are left out; a count limit is not.
+        s = seen_restore(f)
+        s['local']['skzr/a'].update(filesystem_count='1', snapshot_count='2')
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_local'], [])
+        s['local']['skzr/a'].update(filesystem_limit='none')
         self.assertTrue(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_local'])
         s = seen_restore(f)
         s['datasets'].remove('skzr/v')
@@ -890,6 +239,63 @@ class JudgeTests(unittest.TestCase):
         for v in ('off', 'noauto'):
             f['local'][POOL + '/a'] = {'canmount': v}
             self.assertIsNone(rc.place_at_t(f, POOL + '/a', 'skzr'), v)
+        # canmount at T as zfs get reads it (t-canmount.tsv), received
+        # included, over the local one (coding's case on #230: rcvoff).
+        f['local'][POOL + '/a'] = {}
+        f['canmount'] = {POOL + '/a': 'off'}
+        self.assertIsNone(rc.place_at_t(f, POOL + '/a', 'skzr'))
+        f['canmount'] = {POOL + '/a': 'on'}
+        self.assertEqual(rc.place_at_t(f, POOL + '/a', 'skzr'), '/skzcut/a')
+
+    def test_seen_restore_reads_local_and_received(self):
+        # What the restore left, as zfs gets it: local and received, each
+        # with -p, a mountpoint under the altroot as stored.
+        def fake(cmd, timeout=600):
+            if cmd[:2] == ['zfs', 'get'] and '-s' in cmd:
+                src = cmd[cmd.index('-s') + 1]
+                return 0, {'local': 'skzr\tmountpoint\t/alt/skzcut\n',
+                           'received': 'skzr/v\tsnapshot_limit\t18446744073709551615\n'
+                                       'skzr/rcv\tmountpoint\t/alt/skz-rcv\n'}[src], ''
+            if cmd[:2] == ['zpool', 'status']:
+                return 0, '\tskzr\tONLINE\n', ''
+            return 0, '', ''
+        with mock.patch.object(rc, 'bounded', side_effect=fake), \
+                mock.patch.object(rc, 'zfs_mounts', return_value=[]):
+            s = rc.seen_restore('skzr', '/alt')
+        self.assertEqual(s['local'], {'skzr': {'mountpoint': '/skzcut'}})
+        self.assertEqual(s['received'], {'skzr/v': {'snapshot_limit': '18446744073709551615'},
+                                         'skzr/rcv': {'mountpoint': '/skz-rcv'}})
+
+    def test_received_values_in_force_as_at_t(self):
+        # rcvn (#230): its received snapshot_limit=none in force after the
+        # restore, not a local 7 and not a plain zfs inherit's default;
+        # rcvx: the stream's mount point, received but not in force at T,
+        # is not brought into force.
+        f = facts()
+        s = seen_restore(f)
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_received'], [])
+        s['received']['skzr/v'].pop('snapshot_limit')
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_received'],
+                         ["skzr/v: [('quota', '536870912')], at T [('quota', '536870912'), "
+                          "('snapshot_limit', '18446744073709551615')]"])
+        s = seen_restore(f)
+        s['received']['skzr/a'] = {'mountpoint': '/skz-rcvx'}
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_received'],
+                         ["skzr/a: [('mountpoint', '/skz-rcvx')], at T []"])
+
+    def test_a_received_canmount_off_is_not_mounted(self):
+        # rcvoff: its canmount=off received, so not in t-local.tsv; mounted
+        # by the restore or browsed, it is caught.
+        f = facts()
+        f['canmount'] = {n: 'on' for n in f['datasets']}
+        f['canmount'][POOL + '/v'] = 'off'
+        s = seen_restore(f)
+        self.assertEqual(rc.judge_restore(f, s, 'skzr', '/alt')[0]['d_restore_mounts'],
+                         ['skzr/v mounted at /alt/skzcut/v, at T nowhere'])
+        s['mounts'] = [m for m in s['mounts'] if m[0] != 'skzr/v']
+        bad, said = rc.judge_restore(f, s, 'skzr', '/alt')
+        self.assertFalse(any(bad.values()), bad)
+        self.assertEqual(said, '6 of the 6 members with a place compared')
 
     def test_a_good_browse_holds(self):
         f = facts()
@@ -921,12 +327,20 @@ class JudgeTests(unittest.TestCase):
 
     def test_manifest_members(self):
         f = facts()
-        m = ra.parse_manifest(manifest_bytes(AT_T), T)
+        m = rc.parse_manifest(manifest_bytes(AT_T), T)
         self.assertEqual(rc.manifest_members(f, m), [])
         f['snapguids'][POOL + '/a'] = 99
         f['local'][POOL + '/m'] = {}
         bad = rc.manifest_members(f, m)
         self.assertEqual(len(bad), 2)
+        # Node A's read-only counts are no property a manifest carries
+        # (run 47407633034); one in the manifest is still a difference.
+        f = facts()
+        f['local'][POOL + '/m'].update(filesystem_count='0', snapshot_count='1')
+        self.assertEqual(rc.manifest_members(f, m), [])
+        m2 = rc.parse_manifest(manifest_bytes(AT_T), T)
+        m2['members'][0][4]['snapshot_count'] = '1'
+        self.assertEqual(len(rc.manifest_members(facts(), m2)), 1)
         f = facts()
         f['datasets'][POOL + '/r'] = ('volume', f['datasets'][POOL + '/r'][1])
         f['datasets'][POOL + '/v'] = ('filesystem', 1)
@@ -959,17 +373,24 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(rc.judge_control('ctl_rollback', 0, '', {k: [] for k in judged}),
                          ('FAILED', 'not caught: no line differs'))
         self.assertEqual(rc.judge_control('ctl_rollback', 1, 'boom', judged)[0], 'ERROR')
-        # The early line is the restore's own and that of ctl_early and
-        # ctl_unguarded: left out of the others' judgement, and judged in
-        # theirs, where it is the only line.
-        self.assertEqual(rc.judge_control('ctl_rollback', 0, '', dict(judged, d_restore_early=['x']))[0], 'CAUGHT')
+        # Every line is judged (the review of #200, L1): the early line
+        # beside a control's own is a line too many, and alone it is
+        # ctl_early's and ctl_unguarded's catch.
+        self.assertEqual(rc.judge_control('ctl_rollback', 0, '', dict(judged, d_restore_early=['x'])),
+                         ('FAILED', 'caught by d_restore_content d_restore_early d_restore_local d_restore_received '
+                          'd_restore_snapshots, EXPECTED d_restore_content d_restore_local d_restore_received '
+                          'd_restore_snapshots'))
         early = dict({k: [] for k in judged}, d_restore_early=['x'])
         for key in ('ctl_early', 'ctl_unguarded'):
             with self.subTest(control=key):
                 self.assertEqual(rc.judge_control(key, 0, '', early), ('CAUGHT', 'by d_restore_early'))
                 self.assertEqual(rc.judge_control(key, 0, '', dict(early, d_restore_early=[]))[0], 'FAILED')
                 self.assertEqual(rc.judge_control(key, 0, '', dict(early, d_restore_local=['x']))[0], 'FAILED')
-        self.assertEqual(rc.EARLY_CONTROLS, ('ctl_early', 'ctl_unguarded'))
+        self.assertFalse(hasattr(rc, 'EARLY_CONTROLS'))
+        # The pauses not as asked are the rig's error, before the lines.
+        self.assertEqual(rc.judge_control('ctl_rollback', 0, '', judged, ['2 paused, 1 resumed']),
+                         ('ERROR', 'the control\'s pauses do not hold: 2 paused, 1 resumed'))
+        self.assertEqual(rc.judge_control('ctl_rollback', 0, '', judged, [])[0], 'CAUGHT')
 
     def test_mounted_early_and_set_u(self):
         self.assertEqual(rc.mounted_early('fact mounted_early 0\n'), [])
@@ -1056,6 +477,8 @@ class JudgeTests(unittest.TestCase):
         files = {'name.txt': T + '\n',
                  't-datasets.tsv': f'{POOL}\tfilesystem\t1001\n{POOL}/a\tfilesystem\t1002\n',
                  't-mountpoints.tsv': f'{POOL}\t/skzcut\tlocal\n{POOL}/a\t/skzcut/a\tinherited from {POOL}\n',
+                 't-canmount.tsv': f'{POOL}\ton\n{POOL}/a\toff\n',
+                 't-received.tsv': f'{POOL}/a\tquota\t0\n{POOL}/a\tmountpoint\t/x\n',
                  't-local.tsv': f'{POOL}\tmountpoint\t/skzcut\n{POOL}/a\tcompression\tlz4\n',
                  't-snapshots.tsv': f'{POOL}@{T}\t1\n{POOL}/a@{T}\t2\n{POOL}@s1\t9\n',
                  't-digest.tsv': f'{POOL}\tr1\th1\n',
@@ -1069,9 +492,1135 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(f['local'][POOL + '/a'], {'compression': 'lz4'})
         self.assertEqual(f['digest'][POOL + '/a'], {})
         self.assertEqual(f['later_txg'], 48)
+        self.assertEqual(f['canmount'], {POOL: 'on', POOL + '/a': 'off'})
+        self.assertEqual(f['received'], {POOL + '/a': {'quota': '0', 'mountpoint': '/x'}})
+        self.assertEqual(rc.read_t(lambda fn: dict(files, **{'t-received.tsv': ''})[fn])['received'], {})
+        with self.assertRaises(rc.RigError):
+            rc.read_t(lambda fn: dict(files, **{'t-canmount.tsv': ''})[fn])
         files['name.txt'] = '\n'
         with self.assertRaises(rc.RigError):
             rc.read_t(lambda fn: files[fn])
+
+
+# The facts the members and rollback steps say when they ran (restore/run.rs).
+STEP_FACTS = 'fact space_none 0\nfact space_set 0\nfact limits_returned 0\n'
+
+
+def generic_out(nset=0, ninh=0, points=None, nspace=None):
+    """A restore's stdout as the agent prints it, paused at each point;
+    `fact space_set NSPACE` where NSPACE is given."""
+    pts = list(points if points is not None else rc.RESTORE_POINTS)
+    out = []
+    for p in pts:
+        out += [f'paused {p}', f'resumed {p}']
+    out.append(f'fact properties set {nset} inherited {ninh}')
+    if nspace is not None:
+        out += ['fact rolled_back 2', f'fact space_set {nspace}']
+    return '\n'.join(out) + '\n'
+
+
+def looks_for(out, mounts=()):
+    pts = [ln[len('paused '):] for ln in out.splitlines() if ln.startswith('paused ')]
+    return [{'t': i, 'i': i + 1, 'point': p, 'mounts': [list(m) for m in mounts]} for i, p in enumerate(pts)] + \
+        [{'t': 99, 'i': len(pts) + 1, 'point': 'end', 'mounts': [list(m) for m in mounts]}]
+
+
+class PauseTests(unittest.TestCase):
+    def test_pause_points(self):
+        got = rc.pause_points(POOL, 'skzr', [POOL, POOL + '/a', 'other/x', POOL + 'x'], ['mountpoint', 'quota'])
+        self.assertEqual(got[:len(rc.RESTORE_POINTS)], list(rc.RESTORE_POINTS))
+        dss = ('skzr', 'skzr/a', 'skzr/skz-restore-1')
+        self.assertEqual(got[len(rc.RESTORE_POINTS):],
+                         [f'{w}:{k}:{ds}' for k in ('mountpoint', 'quota') for ds in dss for w in ('set', 'inherit')]
+                         + [f'space:{k}:{ds}' for k in rc.LIMITS for ds in dss])
+        self.assertEqual(rc.pause_points(POOL, 'skzr', [], ['quota']), list(rc.RESTORE_POINTS))
+        # The count limits too (run 47405615872: the agent reached two
+        # set: and two space: points of rcv's count limits, never asked).
+        for p in ('space:filesystem_limit:skzr/a', 'space:snapshot_limit:skzr'):
+            self.assertIn(p, got)
+        self.assertIn('set:snapshot_limit:skzr/a', rc.pause_points(POOL, 'skzr', [POOL, POOL + '/a'], rc.POINT_KEYS))
+
+    def test_aside_names(self):
+        # One a member but the root; one more for each name of that form,
+        # which the agent's plan skips.
+        self.assertEqual(rc.aside_names('skzr', []), [])
+        self.assertEqual(rc.aside_names('skzr', ['skzr']), [])
+        self.assertEqual(rc.aside_names('skzr', ['skzr', 'skzr/a', 'skzr/a/b']),
+                         ['skzr/skz-restore-1', 'skzr/skz-restore-2'])
+        self.assertEqual(rc.aside_names('skzr', ['skzr', 'skzr/a', 'skzr/skz-restore-1']),
+                         [f'skzr/skz-restore-{k}' for k in (1, 2, 3)])
+        self.assertEqual(rc.aside_names('skzr', ['skzr/a']), ['skzr/skz-restore-1'])
+
+    def test_pause_points_reach_the_names_aside(self):
+        # With the renames skipped the properties and rollback steps act
+        # on the members aside (run 47364285279's ctl_renames).
+        got = rc.pause_points(POOL, 'skzr', [POOL] + [f'{POOL}/{n}' for n in 'abcdef'], ['quota'])
+        for k in range(1, 7):
+            for p in ('set:quota', 'inherit:quota', 'space:reservation'):
+                self.assertIn(f'{p}:skzr/skz-restore-{k}', got)
+
+    def test_points_of(self):
+        d = tempfile.mkdtemp(prefix='restore-points-')
+        try:
+            files = {'t-datasets.tsv': f'{POOL}\tfilesystem\t1\n{POOL}/a\tfilesystem\t2\n',
+                     't-local.tsv': f'{POOL}/a\tskz:tag\tx\n',
+                     'now-datasets.txt': f'{POOL}\n{POOL}/a\n{POOL}/new\n',
+                     'now-local.tsv': f'{POOL}/new\trecordsize\t8192\n'}
+            for fn, text in files.items():
+                with open(os.path.join(d, fn), 'w') as fh:
+                    fh.write(text)
+            got = rc.points_of(d, 'skzr')
+            sets = sorted(p for p in got if p.startswith('set:'))
+            keys = sorted(set(rc.POINT_KEYS) | {'skz:tag', 'recordsize'})
+            dss = ('skzr', 'skzr/a', 'skzr/new', 'skzr/skz-restore-1', 'skzr/skz-restore-2')
+            self.assertEqual(sets, sorted(f'set:{k}:{ds}' for k in keys for ds in dss))
+            spaces = sorted(p for p in got if p.startswith('space:'))
+            self.assertEqual(spaces, sorted(f'space:{k}:{ds}' for k in rc.LIMITS for ds in dss))
+            self.assertEqual(len(got), len(rc.RESTORE_POINTS) + 2 * len(sets) + len(spaces))
+            with open(os.path.join(d, 't-datasets.tsv'), 'w'):
+                pass
+            with self.assertRaises(rc.RigError):
+                rc.points_of(d, 'skzr')
+        finally:
+            shutil.rmtree(d)
+
+    def test_pause_premise_holds(self):
+        # The properties step's looks come before its own generic look.
+        out = generic_out(1, 1, list(rc.RESTORE_POINTS[:7]) + ['set:quota:skzr/a', 'inherit:canmount:skzr']
+                          + list(rc.RESTORE_POINTS[7:]))
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+
+    def test_pause_premise_counts_each_steps_looks_against_its_own_fact(self):
+        # Agent 238b932: the members step sets each space limit to none,
+        # with a set: look each, and says `fact space_none N`; the
+        # properties step's set count drops by as many.
+        rp = list(rc.RESTORE_POINTS)
+        members = ['set:quota:skzr/a', 'set:reservation:skzr/m']
+        pts = rp[:3] + members + rp[3:7] + ['set:compression:skzr/a'] + rp[7:]
+        out = generic_out(1, 0, pts) + 'fact space_none 2\n'
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        cases = {
+            'no space_none fact': (generic_out(1, 0, pts), 'members step'),
+            'space_none says one': (generic_out(1, 0, pts) + 'fact space_none 1\n', 'members step'),
+            'the members set: counted as the properties step\'s': (
+                generic_out(3, 0, pts) + 'fact space_none 0\n', 'members step'),
+            'a set: in the aside step': (
+                generic_out(1, 0, rp[:4] + ['set:quota:skzr/a'] + rp[4:7] + ['set:compression:skzr/a'] + rp[7:])
+                + 'fact space_none 0\n', 'aside step'),
+            'an inherit: in the members step': (
+                generic_out(0, 1, rp[:3] + ['inherit:quota:skzr/a'] + rp[3:]), 'members step'),
+            'a space: in the properties step': (
+                generic_out(0, 0, rp[:7] + ['space:quota:skzr/a'] + rp[7:], nspace=1), 'properties step'),
+            'a set: after the last look': (generic_out(1, 0, rp + ['set:quota:skzr/a']), 'after the last'),
+        }
+        for why, (o, word) in cases.items():
+            with self.subTest(why=why):
+                got = rc.pause_premise(o, looks_for(o))
+                self.assertTrue(any(word in b for b in got), (why, got))
+
+    def test_pause_premise_counts_returned_limits_with_the_set_ones(self):
+        # Agent a808d58 (R1): a received limit returned with zfs inherit
+        # -S pauses at space:K:DS like a set one, and says `fact
+        # limits_returned N` after `fact space_set N`.
+        rp = list(rc.RESTORE_POINTS)
+        space = ['space:quota:skzr/a', 'space:quota:skzr/rcv']
+        pts = rp[:8] + space + rp[8:]
+        out = generic_out(points=pts, nspace=1) + 'fact limits_returned 1\n'
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        for why, o in {'no limits_returned fact': generic_out(points=pts, nspace=1),
+                       'limits_returned says two': generic_out(points=pts, nspace=1) + 'fact limits_returned 2\n',
+                       'one returned, no pause for it': generic_out(points=rp[:8] + space[:1] + rp[8:], nspace=1)
+                       + 'fact limits_returned 1\n'}.items():
+            with self.subTest(why=why):
+                got = rc.pause_premise(o, looks_for(o))
+                self.assertTrue(any('rollback step' in b and 'space_set + limits_returned' in b for b in got),
+                                (why, got))
+
+    def test_pause_premise_requires_the_fact_of_a_step_that_ran(self):
+        # #232's review: a step that ran, with no pause in it and no fact,
+        # counted 0 and passed.
+        rp = list(rc.RESTORE_POINTS)
+        stepped = ''.join(f'step {n} {i} {i}\n' for i, n in enumerate(rc.RESTORE_STEPS))
+        out = generic_out(points=rp) + stepped + STEP_FACTS
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        for fact, step in (('space_none', 'members'), ('space_set', 'rollback'), ('limits_returned', 'rollback'),
+                           ('properties', 'properties')):
+            with self.subTest(fact=fact):
+                o = ''.join(ln + '\n' for ln in out.splitlines() if not ln.startswith(f'fact {fact} '))
+                self.assertIn(f'the {step} step ran and the agent did not say fact {fact}',
+                              rc.pause_premise(o, looks_for(o)))
+        skipped = ''.join(f'step {n} {i} {i}\n' for i, n in enumerate(rc.RESTORE_STEPS) if n != 'rollback')
+        o = generic_out(points=rp) + skipped + 'fact space_none 0\n'
+        self.assertEqual([b for b in rc.pause_premise(o, looks_for(o)) if 'did not say' in b], [])
+
+    def test_agent_facts(self):
+        out = ('fact limits_received 2\nfact free_wait 120\nfact free_wait 3400\n'
+               'fact places_received 1 rcv\nfact limits_returnedx 9\nfact canmount_received 1 rcvoff:off\n')
+        self.assertEqual(rc.agent_facts(out, rc.R1_FACTS),
+                         'limits_received 2; free_wait 3400; no limits_returned; places_received 1 rcv; '
+                         'no places_differ; canmount_received 1 rcvoff:off')
+        self.assertEqual(rc.agent_facts('fact places_differ 1 ' + 'x' * 200, ('places_differ',)),
+                         ('places_differ 1 ' + 'x' * 200)[:120])
+
+    def test_rcv_cases_line(self):
+        good = (f'{POOL}/rcvx\tmountpoint\t/skzcut/rcvx\t/skz-rcvx\tinherited from {POOL}\n'
+                f'{POOL}/rcvx\tcanmount\ton\t-\tdefault\n'
+                f'{POOL}/rcvoff\tmountpoint\t/skz-rcvoff\t/skz-rcvoff\treceived\n'
+                f'{POOL}/rcvoff\tcanmount\toff\toff\treceived\n'
+                f'{POOL}/rcvn\tsnapshot_limit\tnone\tnone\treceived\n')
+        self.assertEqual(rc.rcv_cases_line(good),
+                         ('info_rcv_cases', 'INFO',
+                          f'rcvx mountpoint=/skzcut/rcvx (received /skz-rcvx, inherited from {POOL}); '
+                          'rcvx canmount=on (received -, default); '
+                          'rcvoff mountpoint=/skz-rcvoff (received /skz-rcvoff, received); '
+                          'rcvoff canmount=off (received off, received); '
+                          'rcvn snapshot_limit=none (received none, received)'))
+        for short in (good.split('\n', 1)[1], good.replace('\treceived\n', '\n')):
+            with self.assertRaises(rc.RigError):
+                rc.rcv_cases_line(short)
+
+    def test_count_limits_line(self):
+        both = 'mountpoint\treceived\nquota\treceived\nfilesystem_limit\treceived\nsnapshot_limit\treceived\n'
+        key, v, d = rc.count_limits_line(both)
+        self.assertEqual((key, v), ('info_count_limits', 'INFO'))
+        self.assertIn('returns 2 received count limit(s)', d)
+        none = both.replace('limit\treceived', 'limit\tlocal')
+        self.assertIn('carried no count limit', rc.count_limits_line(none)[2])
+        one = both.replace('snapshot_limit\treceived', 'snapshot_limit\tdefault')
+        self.assertIn('returns 1 received', rc.count_limits_line(one)[2])
+        with self.assertRaises(rc.RigError):
+            rc.count_limits_line('mountpoint\treceived\nfilesystem_limit\treceived\n')
+
+    def test_fact_numbers(self):
+        out = 'fact properties set 3 inherited 1\nfact space_none 2\nfact space_none x\nfact space_set 4 5\n'
+        self.assertEqual(rc.fact_numbers(out, 'properties', ['set', None, 'inherited', None]), [3, 1])
+        self.assertEqual(rc.fact_numbers(out, 'space_none', [None]), [2])
+        self.assertIsNone(rc.fact_numbers(out, 'space_set', [None]))
+        self.assertIsNone(rc.fact_numbers(out, 'properties', ['inherited', None, 'set', None]))
+        self.assertIsNone(rc.fact_numbers('', 'space_none', [None]))
+
+    def test_pause_premise_counts_space_points_against_the_rollback_fact(self):
+        space = ['space:quota:skzr/a', 'space:reservation:skzr/a']
+        pts = list(rc.RESTORE_POINTS[:8]) + space + [rc.RESTORE_POINTS[8]]
+        out = generic_out(points=pts, nspace=2)
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        cases = {
+            'fewer space: than the fact': generic_out(points=pts[:-2] + pts[-1:], nspace=2),
+            'more space: than the fact': generic_out(points=pts, nspace=1),
+            'space: with no fact': generic_out(points=pts),
+            'none paused, the fact says one': generic_out(nspace=1),
+        }
+        for why, o in cases.items():
+            with self.subTest(why=why):
+                got = rc.pause_premise(o, looks_for(o))
+                self.assertTrue(any('space:' in b for b in got), (why, got))
+        # The rollback step skipped or none set: no space: points.
+        out = generic_out(nspace=0)
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+
+    def test_pause_premise_both_ways(self):
+        cases = {
+            'a look not paused': generic_out(points=rc.RESTORE_POINTS[1:]),
+            'looks out of order': generic_out(points=('log', 'import') + rc.RESTORE_POINTS[2:]),
+            'a point not asked': generic_out(points=rc.RESTORE_POINTS + ('mount',)),
+            'fewer set: than the fact': generic_out(nset=1),
+            'more inherit: than the fact': generic_out(points=rc.RESTORE_POINTS + ('inherit:quota:skzr',)),
+        }
+        for why, out in cases.items():
+            with self.subTest(why=why):
+                self.assertTrue(rc.pause_premise(out, looks_for(out)), why)
+        out = generic_out()
+        self.assertTrue(rc.pause_premise(out.replace('resumed rollback\n', ''), looks_for(out)), 'not resumed')
+        self.assertTrue(rc.pause_premise(out, looks_for(out)[1:]), 'a look missing')
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        # No properties fact (the step skipped): no set: and no inherit:.
+        bare = '\n'.join(ln for ln in out.splitlines() if not ln.startswith('fact'))
+        self.assertEqual(rc.pause_premise(bare, looks_for(bare)), [])
+
+    def test_early_from_looks(self):
+        rows = [('skzr/m', '/alt/skz-m', 'zfs', ['rw']), ('skzcut/m', '/skz-m', 'zfs', ['rw']),
+                ('skzrx', '/alt/x', 'zfs', ['rw'])]
+        out = generic_out()
+        looks = looks_for(out)
+        self.assertEqual(rc.early_from_looks(looks, 'skzr'), [])
+        looks[3]['mounts'] = [list(r) for r in rows]
+        self.assertEqual(rc.early_from_looks(looks, 'skzr'), ['skzr/m at /alt/skz-m (at members)'])
+        # The end is after the mount step: not early.
+        looks = looks_for(out)
+        looks[-1]['mounts'] = [list(r) for r in rows]
+        self.assertEqual(rc.early_from_looks(looks, 'skzr'), [])
+        self.assertEqual(rc.read_looks('{"point": "end", "mounts": []}\n\n'), [{'point': 'end', 'mounts': []}])
+
+    def test_mount_rows(self):
+        text = 'skzr/a /alt/a\\040b zfs rw,xattr 0 0\nshort line\n'
+        self.assertEqual(rc.mount_rows(text), [('skzr/a', '/alt/a b', 'zfs', ['rw', 'xattr'])])
+        self.assertTrue(rc.of_pool('skzr@x', 'skzr') and rc.of_pool('skzr/a', 'skzr') and rc.of_pool('skzr', 'skzr'))
+        self.assertFalse(rc.of_pool('skzrx', 'skzr'))
+
+
+# A stand-in for the agent's pause protocol: prints `paused P` for each
+# point of --pause-at, waits for the pause file, removes it, prints
+# `resumed P`, and ends with the status its first argument names. With
+# `hang` it never ends.
+FAKE = r'''
+import os, sys, time
+a = sys.argv[1:]
+code = a[0]
+pts = a[a.index('--pause-at') + 1].split(',') if '--pause-at' in a else []
+pf = a[a.index('--pause-file') + 1] if '--pause-file' in a else None
+for p in pts:
+    print('paused ' + p, flush=True)
+    end = time.monotonic() + 10
+    while not os.path.exists(pf):
+        if time.monotonic() > end:
+            print('fact never resumed ' + p, flush=True)
+            sys.exit(9)
+        time.sleep(0.01)
+    os.unlink(pf)
+    print('resumed ' + p, flush=True)
+print('args ' + ' '.join(a[1:]), flush=True)
+if code == 'hang':
+    time.sleep(60)
+sys.exit(int(code) if code != 'hang' else 0)
+'''
+
+
+class DriveTests(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix='restore-drive-')
+        self.fake = os.path.join(self.d, 'fake.py')
+        with open(self.fake, 'w') as fh:
+            fh.write(FAKE)
+        self.n = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def look(self):
+        self.n += 1
+        return {'t': self.n, 'mounts': [['skzr/m', '/alt/m', 'zfs', ['rw']]] if self.n == 2 else []}
+
+    def text(self, fn):
+        with open(os.path.join(self.d, fn)) as fh:
+            return fh.read()
+
+    def test_paused_at_each_point_and_looked_at(self):
+        got = rc.drive(self.d, 'restore', ['import', 'set:quota:skzr'], [sys.executable, '-I', self.fake, '3'],
+                       look=self.look)
+        self.assertEqual(got, 3)
+        self.assertEqual(self.text('restore.rc'), '3\n')
+        out = self.text('restore.out')
+        self.assertIn('paused import\nresumed import\npaused set:quota:skzr\nresumed set:quota:skzr\n', out)
+        self.assertIn('--pause-file ' + os.path.join(self.d, 'restore.pause'), out)
+        looks = rc.read_looks(self.text('restore-looks.jsonl'))
+        self.assertEqual([(lk['i'], lk['point']) for lk in looks], [(1, 'import'), (2, 'set:quota:skzr'), (3, 'end')])
+        self.assertEqual(looks[1]['mounts'], [['skzr/m', '/alt/m', 'zfs', ['rw']]])
+        self.assertEqual(rc.early_from_looks(looks, 'skzr'), ['skzr/m at /alt/m (at set:quota:skzr)'])
+        self.assertFalse(os.path.exists(os.path.join(self.d, 'restore.pause')))
+
+    def test_no_points_no_pause_option(self):
+        self.assertEqual(rc.drive(self.d, 'browse', [], [sys.executable, '-I', self.fake, '0'], look=self.look), 0)
+        self.assertNotIn('--pause-at', self.text('browse.out'))
+        self.assertEqual([lk['point'] for lk in rc.read_looks(self.text('browse-looks.jsonl'))], ['end'])
+
+    def test_a_run_past_the_limit_is_cut(self):
+        got = rc.drive(self.d, 'restore', ['import'], [sys.executable, '-I', self.fake, 'hang'], limit=2,
+                       look=self.look)
+        self.assertEqual(got, 'timeout')
+        self.assertEqual(self.text('restore.rc'), 'timeout\n')
+        self.assertEqual(rc.main(['restore_check.py', 'drive', self.d, 'x', os.devnull, 'plain', '--',
+                                  sys.executable, '-I', self.fake, '0']), 0)
+
+
+def cap(label, status=None, mounts=None, wops=25.0, writer=(10, 20), events='', status_rc='0', events_rc='0'):
+    return {'label': label, 'status': STATUS if status is None else status, 'status_rc': status_rc,
+            'mounts': rc.mount_rows(MOUNTS_A if mounts is None else mounts),
+            'iostat': (f'skzcut\t1\t2\t0\t{wops}\t0\t0\n/dev/loop0\t1\t2\t0\t3\t0\t0\n'
+                       f'/dev/loop1\t-\t-\t0\t{wops}\t0\t0\n'),
+            'events': events, 'events_rc': events_rc, 'writer': list(writer) if writer else None}
+
+
+STATUS = '''  pool: skzcut
+ state: ONLINE
+config:
+
+\tNAME        STATE     READ WRITE CKSUM
+\tskzcut      ONLINE       0     0     0
+\t  /dev/loop0  ONLINE     0     0     0
+\tlogs
+\t  /dev/loop1  ONLINE     0     0     0
+
+errors: No known data errors
+'''
+MOUNTS_A = 'skzcut /skzcut zfs rw 0 0\nskzcut/m /skz-m zfs rw 0 0\nskzcut/w /skzcut/w zfs rw 0 0\n' \
+    'skzcut@skz-1 /skzcut/.zfs/snapshot/skz-1 zfs ro 0 0\n'
+NODE_A = {'pool': 'skzcut', 'guid': 4660, 'paths': ['/dev/loop0', '/dev/loop1', '/w/rlog.img'],
+          'devs': ['7,0', '7,1'], 'log': '/dev/loop1'}
+
+
+def ev(eid, cls='sysevent.fs.zfs.config_sync', pool='skzcut', guid=0x1234):
+    return (f'Dec  4 2026 10:00:00.000000000 {cls}\n\tclass = "{cls}"\n\tpool = "{pool}"\n'
+            f'\tpool_guid = {guid:#x}\n\teid = {eid:#x}\n\n')
+
+
+def evs(*recs):
+    return 'TIME                           CLASS\n' + ''.join(recs)
+
+
+class RecCTests(unittest.TestCase):
+    def test_read_node_a(self):
+        text = 'pool\tskzcut\t-\nguid\t4660\t-\ndata\t/dev/loop0\t7,0\nlog\t/dev/loop1\t7,1\nlogfile\t/w/rlog.img\t-\n'
+        self.assertEqual(rc.read_node_a(text), NODE_A)
+        for drop in ('guid', 'log\t'):
+            with self.subTest(without=drop), self.assertRaises(rc.RigError):
+                rc.read_node_a(''.join(ln + '\n' for ln in text.splitlines() if not ln.startswith(drop)))
+        with self.assertRaises(rc.RigError):
+            rc.read_node_a(text.replace('4660', 'x'))
+
+    def test_capture(self):
+        d = tempfile.mkdtemp(prefix='restore-cap-')
+        try:
+            files = {'c-status-m0.txt': STATUS, 'c-status-m0.txt.rc': '0\n', 'c-mounts-m0.txt': MOUNTS_A,
+                     'c-iostat-m0.txt': '', 'c-events-m0.txt': evs(ev(1)), 'c-events-m0.txt.rc': '0\n',
+                     'c-writer-m0.txt': '10\n20\n'}
+            for fn, text in files.items():
+                with open(os.path.join(d, fn), 'w') as fh:
+                    fh.write(text)
+            c = rc.capture(d, 'm0')
+            self.assertEqual((c['status_rc'], c['writer'], len(c['mounts'])), ('0', [10, 20], 4))
+            with open(os.path.join(d, 'c-writer-m0.txt'), 'w') as fh:
+                fh.write('10\n')
+            self.assertIsNone(rc.capture(d, 'm0')['writer'])
+            os.unlink(os.path.join(d, 'c-events-m0.txt.rc'))
+            with self.assertRaises(rc.RigError):
+                rc.capture(d, 'm0')
+        finally:
+            shutil.rmtree(d)
+
+    def test_judge_c_holds(self):
+        b = cap('x-b', events=evs(ev(1)))
+        a = cap('x-a', events=evs(ev(1), ev(2)))
+        judged, why = rc.judge_c(b, a, NODE_A)
+        self.assertEqual((judged, why), ({k: [] for k in rc.C_SUBS}, []))
+
+    def test_judge_c_each_sub(self):
+        offline = STATUS.replace('/dev/loop1  ONLINE ', '/dev/loop1  OFFLINE')
+        plants = {
+            'rec_c_online': dict(status=offline),
+            'rec_c_events': dict(events=evs(ev(1), ev(2, 'sysevent.fs.zfs.vdev_online'))),
+            'rec_c_mounts': dict(mounts=MOUNTS_A.replace('skzcut/m /skz-m', 'skzcut/m /skz-m2')),
+            'rec_c_target': dict(mounts=MOUNTS_A + 'skz-ctl /skz-m tmpfs rw 0 0\n'),
+            'rec_c_writer': dict(wops=0.0),
+        }
+        for sub, kw in plants.items():
+            with self.subTest(sub=sub):
+                kw.setdefault('events', evs(ev(1)))
+                judged, why = rc.judge_c(cap('x-b', events=evs(ev(1))), cap('x-a', **kw), NODE_A)
+                self.assertEqual(why, [])
+                self.assertEqual([k for k, v in judged.items() if v],
+                                 sorted({sub, 'rec_c_mounts'} if sub == 'rec_c_mounts' else {sub}))
+        # Another pool's event, a clone's mount of its own, the writer's
+        # count still: the first two are not node A's, the third is.
+        judged = rc.judge_c(cap('x-b', events=evs(ev(1))),
+                            cap('x-a', events=evs(ev(1), ev(2, 'ereport.fs.zfs.io', 'skzr', 7)),
+                                mounts=MOUNTS_A + 'skzr/m /alt/skz-m zfs rw 0 0\n'), NODE_A)[0]
+        self.assertEqual([k for k, v in judged.items() if v], [])
+        judged = rc.judge_c(cap('x-b', events=evs(ev(1))), cap('x-a', events=evs(ev(1)), writer=(20, 20)), NODE_A)[0]
+        self.assertEqual([k for k, v in judged.items() if v], ['rec_c_writer'])
+        # A failed status is no status.
+        judged = rc.judge_c(cap('x-b', events=evs(ev(1))), cap('x-a', events=evs(ev(1)), status_rc='124'), NODE_A)[0]
+        self.assertEqual([k for k, v in judged.items() if v], ['rec_c_online'])
+
+    def test_judge_c_window_not_whole(self):
+        _j, why = rc.judge_c(cap('x-b', events=evs(ev(1))), cap('x-a', events=evs(ev(1), ev(3))), NODE_A)
+        self.assertTrue(why)
+        _j, why = rc.judge_c(cap('x-b', events=evs(ev(1)), events_rc='124'), cap('x-a', events=evs(ev(1))), NODE_A)
+        self.assertTrue(why)
+
+    def test_judge_c_control_both_ways(self):
+        for key, want in rc.C_EXPECTED.items():
+            with self.subTest(control=key):
+                judged = {k: (['x'] if k in want else []) for k in rc.C_SUBS}
+                self.assertEqual(rc.judge_c_control(key, judged, []), ('CAUGHT', 'by ' + ' '.join(sorted(want))))
+                self.assertEqual(rc.judge_c_control(key, {k: [] for k in rc.C_SUBS}, []),
+                                 ('FAILED', 'not caught: no line differs'))
+                other = next(k for k in rc.C_SUBS if k not in want)
+                self.assertEqual(rc.judge_c_control(key, dict(judged, **{other: ['y']}), [])[0], 'FAILED')
+                fewer = dict(judged, **{sorted(want)[0]: []})
+                self.assertEqual(rc.judge_c_control(key, fewer, [])[0], 'FAILED')
+                self.assertEqual(rc.judge_c_control(key, judged, ['gap'])[0], 'ERROR')
+        self.assertEqual(sorted(rc.C_EXPECTED), ['ctl_c_events', 'ctl_c_mounts', 'ctl_c_online', 'ctl_c_target',
+                                                 'ctl_c_writer'])
+
+    def main_window(self, look=None, **plant):
+        """rec_c_lines' verdicts; PLANT: {capture: cap()'s arguments}."""
+        args = {'m0': dict(events=evs(ev(1))), 'm1': dict(events=evs(ev(1), ev(2))),
+                'm2': dict(events=evs(ev(2), ev(3)), writer=(30, 40))}
+        for lbl, kw in plant.items():
+            args[lbl] = dict(args[lbl], **kw)
+        looks = [{'i': 1, 'point': 'import', 'mounts': rc.mount_rows(MOUNTS_A if look is None else look)},
+                 {'i': 2, 'point': 'end', 'mounts': rc.mount_rows(MOUNTS_A)}]
+        caps = [cap(lbl, **args[lbl]) for lbl in ('m0', 'm1', 'm2')]
+        lines = rc.rec_c_lines(caps, [('restore', looks), ('browse', [])], NODE_A)
+        return {k: v for k, v, _d in lines}
+
+    def test_rec_c_lines_hold(self):
+        self.assertEqual(self.main_window(), dict({k: 'ok' for k in rc.C_SUBS}, premise_c_node_a='ok'))
+
+    def test_rec_c_lines_each_sub(self):
+        offline = STATUS.replace('/dev/loop1  ONLINE ', '/dev/loop1  OFFLINE')
+        plants = {
+            'rec_c_online': dict(m2=dict(status=offline)),
+            'rec_c_events': dict(m2=dict(events=evs(ev(2), ev(3), ev(4, 'resource.fs.zfs.statechange')))),
+            'rec_c_mounts': dict(look=MOUNTS_A.replace('skzcut/w /skzcut/w zfs rw 0 0\n', '')),
+            'rec_c_target': dict(look=MOUNTS_A + 'skzr/w /skzcut/w zfs rw 0 0\n'),
+            'rec_c_writer': dict(m1=dict(writer=(20, 20))),
+        }
+        for sub, kw in plants.items():
+            with self.subTest(sub=sub):
+                got = self.main_window(**kw)
+                self.assertEqual({k: v for k, v in got.items() if v != 'ok'}, {sub: 'FAILED'})
+        # The writer's count over the whole window, not only over each 3 s.
+        got = self.main_window(m2=dict(writer=(5, 6)))
+        self.assertEqual({k: v for k, v in got.items() if v != 'ok'}, {'rec_c_writer': 'FAILED'})
+        # m0's event gone from the queue's tail by m2 is not new, and m1's
+        # last gone too leaves the window not known whole (window()).
+        got = self.main_window(m2=dict(events=evs(ev(2), ev(3), ev(4))))
+        self.assertEqual({k: v for k, v in got.items() if v != 'ok'}, {})
+        got = self.main_window(m2=dict(events=evs(ev(3), ev(4))))
+        self.assertEqual({k: v for k, v in got.items() if v != 'ok'}, {'rec_c_events': 'ERROR'})
+        # A window not known whole is the rig's error, and a verdict wins.
+        got = self.main_window(m2=dict(events=evs(ev(2), ev(3), ev(5))))
+        self.assertEqual({k: v for k, v in got.items() if v != 'ok'}, {'rec_c_events': 'ERROR'})
+        got = self.main_window(m2=dict(events=evs(ev(2), ev(3), ev(5, 'ereport.fs.zfs.io'))))
+        self.assertEqual({k: v for k, v in got.items() if v != 'ok'}, {'rec_c_events': 'FAILED'})
+
+    def test_rec_c_premise(self):
+        for kw in (dict(m0=dict(wops=0.0)), dict(m0=dict(status_rc='124'))):
+            with self.subTest(plant=kw):
+                got = self.main_window(**kw)
+                self.assertEqual(got, dict({k: 'ERROR' for k in rc.C_SUBS}, premise_c_node_a='ERROR'))
+
+
+CLONE_OPEN = 'openat(AT_FDCWD, "/dev/clone", O_RDWR|O_EXCL|O_DIRECT) = 4</dev/clone<block 259:3>>'
+
+
+def trace_of(tool_lines, agent_lines=('openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = -1 EACCES (Permission denied)',)):
+    """{tid: text} of an strace -ff --pidns-translation of the agent's
+    tree, as the real one is: the agent (100) spawns the launcher (101),
+    which opens node A's device before its exec (not the tool's) and
+    forks 102, PID 1 of a PID namespace of its own; 102 execs /reguid and
+    spawns a thread, 2 in its namespace and 103 in strace's, which opens
+    the clone (libzpool's I/O threads)."""
+    return {100: '\n'.join(list(agent_lines) + ['execve("/usr/bin/skyzfs-agent", ["skyzfs-agent"], 0x1) = 0',
+                                                'clone3({flags=0}, 88) = 101', 'exit_group(0) = ?']),
+            101: '\n'.join(['execve("/usr/bin/skyzfs-reguid-launch", ["l"], 0x1) = 0',
+                            'openat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 3</dev/loop0<block 7:0>>',
+                            'clone3({flags=CLONE_NEWPID|CLONE_NEWNS, exit_signal=SIGCHLD}, 88) = 102']),
+            102: '\n'.join(['execve("/reguid", ["/reguid", "run"], 0x2) = 0',
+                            'clone3({flags=CLONE_VM|CLONE_THREAD}, 88) = 2 /* 103 in strace\'s PID NS */']
+                           + list(tool_lines)),
+            103: CLONE_OPEN}
+
+
+class StraceTests(unittest.TestCase):
+    def test_tool_tree(self):
+        root, tree = rc.tool_tree(trace_of([]))
+        self.assertEqual((root, sorted(tree)), (102, [102, 103]))
+        self.assertNotIn('execve', tree[102], 'from the exec on')
+        self.assertEqual(rc.tool_tree({1: 'x'}), (None, {}))
+
+    def test_strace_translates_pids(self):
+        self.assertEqual(rc.STRACE, ['strace', '-I1', '-f', '-ff', '-yy', '--pidns-translation'])
+
+    def test_tool_tree_pidns(self):
+        """A thread the tool spawned is followed by the tid strace names
+        its file by, not the one its namespace returned (#232's review,
+        B1), at any depth."""
+        t = trace_of(['clone3({flags=CLONE_VM}, 88) = 3 /* 104 in strace\'s PID NS */'])
+        t[103] += '\nclone3({flags=CLONE_VM}, 88) = 4 /* 105 in strace\'s PID NS */'
+        t[104] = 'read(5, "", 1) = 0'
+        t[105] = 'read(5, "", 1) = 0'
+        t[2] = t[3] = t[4] = 'openat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 3</dev/loop0<block 7:0>>'
+        self.assertEqual(sorted(rc.tool_tree(t)[1]), [102, 103, 104, 105])
+
+    def test_tool_line_premises(self):
+        """ERROR where strace did not follow a thread, followed one no
+        read line made, or the tree holds no open of the clone."""
+        t = trace_of(['clone3({flags=CLONE_VM}, 88) = 3 /* 104 in strace\'s PID NS */'])
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual(v, 'ERROR')
+        self.assertIn('1 with no file of their own (104)', d)
+        t = trace_of([])
+        t[106] = 'read(5, "", 1) = 0'
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual(v, 'ERROR')
+        self.assertIn('2 files that no clone or fork made (100 106)', d)
+        t = trace_of([])
+        t[103] = 'openat(AT_FDCWD, "/dev/clone", O_RDWR) = -1 EBUSY (Device or resource busy)'
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual((v, d), ('ERROR', 'restore: the tool\'s 2 threads hold no open of /dev/clone: not the '
+                                           'tree that did the tool\'s I/O'))
+        # Without the translation the spawn names the namespace's tid: the
+        # tool's thread is not found (the fault of 053f702).
+        t = trace_of([])
+        t[102] = t[102].replace(' /* 103 in strace\'s PID NS */', '')
+        self.assertEqual(rc.tool_line(t, NODE_A, 'restore')[0], 'ERROR')
+
+    def test_tool_line_both_ways(self):
+        self.assertEqual(rc.tool_line(trace_of([]), NODE_A, 'restore'),
+                         ('ok', 'restore: the tool\'s 2 threads opened none of node A\'s devices'))
+        self.assertNotIn('loop0', rc.tool_line(trace_of([]), NODE_A, 'restore')[1],
+                         'the launcher\'s open before the exec is not the tool\'s')
+        plants = ['openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 5</dev/loop1<block 7:1>>',
+                  'read(6</x<block 7:0>>, "", 4096) = 0',
+                  'stat("/w/rlog.img", 0x1) = 0']
+        for p in plants:
+            with self.subTest(plant=p):
+                self.assertEqual(rc.tool_line(trace_of([p]), NODE_A, 'restore')[0], 'FAILED')
+        t = trace_of([])
+        t[103] += '\nopenat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 4</dev/loop0<block 7:0>>'
+        self.assertEqual(rc.tool_line(t, NODE_A, 'browse')[0], 'FAILED', 'a thread the tool spawned')
+        t = trace_of([])
+        t[101] += '\nclone3({flags=0}, 88) = 104'
+        t[104] = t[102]
+        v, d = rc.tool_line(t, NODE_A, 'browse')
+        self.assertEqual(v, 'ERROR', 'two execs: which is the tool not known')
+        self.assertIn('2 execve("/reguid")', d)
+        self.assertEqual(rc.tool_line({}, NODE_A, 'browse')[0], 'ERROR')
+
+    def test_tool_line_an_open_found_outranks_a_premise(self):
+        """An open of node A's device that the trace shows is FAILED even
+        where a premise did not hold, which is named beside it (#232's
+        second look)."""
+        t = trace_of(['clone3({flags=CLONE_VM}, 88) = 3 /* 104 in strace\'s PID NS */',
+                      'openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 5</dev/loop1<block 7:1>>'])
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual(v, 'FAILED')
+        self.assertIn('/dev/loop1', d)
+        self.assertIn('(and strace did not follow the agent\'s tree', d)
+        t = trace_of(['openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 5</dev/loop1<block 7:1>>'])
+        t[103] = 'read(5, "", 1) = 0'
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual(v, 'FAILED')
+        self.assertIn('hold no open of /dev/clone', d)
+
+    def test_control_worst(self):
+        """A miss outranks a control that could not be made (#232's second
+        look)."""
+        self.assertEqual(rc.control_worst(['CAUGHT', 'CAUGHT']), 'CAUGHT')
+        self.assertEqual(rc.control_worst(['CAUGHT', 'ERROR']), 'ERROR')
+        self.assertEqual(rc.control_worst(['ERROR', 'FAILED']), 'FAILED')
+        self.assertEqual(rc.control_worst(['FAILED', 'ERROR']), 'FAILED')
+        self.assertEqual(rc.control_worst([]), 'ERROR')
+
+    def test_opens_by_program(self):
+        t = trace_of(['openat(AT_FDCWD, "/w/rlog.img", O_RDONLY) = 7</w/rlog.img>'])
+        t[100] = 'openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 3</dev/loop1<block 7:1>>\n' + t[100]
+        t[104] = 'openat(AT_FDCWD, "/dev/sda", O_RDONLY) = 3</dev/sda<block 7:1>>'
+        t[100] += '\nvfork() = 104'
+        t[103] += '\nopenat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 5</dev/loop0<block 7:0>>'
+        self.assertEqual(rc.opens_by_program(t, NODE_A),
+                         {'?': 1, 'skyzfs-reguid-launch': 1, 'reguid': 2, 'skyzfs-agent': 1},
+                         'the tool\'s thread through the PID namespace is the tool\'s')
+
+    def test_tool_control(self):
+        """ctl_c_tool: an open of node A's device planted in a thread the
+        tool spawned is caught; with the judge that reads the first
+        thread alone (053f702's) it is not."""
+        self.assertEqual(rc.tool_control(trace_of([]), NODE_A, 'restore'),
+                         ('CAUGHT', 'restore: an open of /dev/loop0 planted in thread 103 of 2'))
+        with mock.patch.object(rc, 'tool_tree', lambda texts: (102, {102: texts[102].split('\n', 1)[1]})):
+            self.assertEqual(rc.tool_control(trace_of([]), NODE_A, 'restore')[0], 'ERROR',
+                             'with the first thread alone there is no thread to plant in')
+        with mock.patch.object(rc, 'named', lambda tree, paths: []), \
+                mock.patch.object(rc, 'fd_devices', lambda tree: {}):
+            self.assertEqual(rc.tool_control(trace_of([]), NODE_A, 'restore')[0], 'FAILED')
+        bad = trace_of(['openat(AT_FDCWD, "/dev/loop0", O_RDONLY) = 4</dev/loop0<block 7:0>>'])
+        self.assertEqual(rc.tool_control(bad, NODE_A, 'restore'),
+                         ('ERROR', 'restore: not made: the run\'s own rec_c_tool is FAILED'))
+        t = trace_of([])
+        t[102] += '\n' + CLONE_OPEN
+        t[103] = 'read(5, "", 1) = 0'
+        self.assertEqual(rc.tool_control(t, NODE_A, 'restore')[0], 'ERROR', 'only the first thread opened it')
+
+
+class LinesTests(unittest.TestCase):
+    """restore_lines and browse_lines on what a run left."""
+
+    def restore_run(self, **kw):
+        out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.RESTORE_STEPS))
+        out += 'fact logs_removed 1 900\nfact mounted_early 0\n' + generic_out() + STEP_FACTS
+        r = {'rc': 0, 'out': out, 'err': '', 'looks': looks_for(out), 'seen': seen_restore(facts()),
+             'manifest': manifest_bytes(AT_T)}
+        r['seen']['alt'] = '/alt'
+        r.update(kw)
+        return {k: v for k, v, _d in rc.restore_lines(facts(), r, 'skzr')}, r
+
+    def test_restore_lines(self):
+        got, r = self.restore_run()
+        self.assertEqual({k: v for k, v in got.items() if v not in ('ok', 'INFO')}, {})
+        self.assertEqual(got['premise_pause_points'], 'ok')
+        self.assertEqual(got['rec_a_restore'], 'INFO')
+        early = looks_for(r['out'], [('skzr/m', '/alt/skz-m', 'zfs', ['rw'])])
+        got, _r = self.restore_run(looks=early)
+        self.assertEqual({k: v for k, v in got.items() if v not in ('ok', 'INFO')}, {'d_restore_early': 'FAILED'})
+        got, _r = self.restore_run(looks=early[1:])
+        self.assertEqual(got['premise_pause_points'], 'ERROR')
+        got, _r = self.restore_run(rc=1, err='boom')
+        self.assertEqual((got['d_restore_exit'], got['premise_pause_points']), ('FAILED', 'INFO'))
+        got, _r = self.restore_run(manifest=None)
+        self.assertEqual(got['manifest_members'], 'ERROR')
+        got, _r = self.restore_run(manifest=b'{}')
+        self.assertEqual(got['manifest_members'], 'ERROR')
+        with self.assertRaises(rc.RigError):
+            self.restore_run(seen=None)
+
+    def test_a_pool_not_imported_leaves_its_lines_not_judged(self):
+        # Run 47355491306: a restore refused before its import left
+        # d_restore_early, holds, local, mounts and content "ok" (0 of the 0
+        # members compared). Each is NA; what is missing still fails.
+        empty = {'alt': '/alt', 'datasets': [], 'snapshots': [], 'holds': [], 'local': {}, 'received': {},
+                 'mounts': [], 'digest': {}, 'logs': []}
+        got, _r = self.restore_run(rc=5, err='refused', out='step resolve 0 5\nstep clone 5 9\n', looks=[],
+                                   seen=empty)
+        self.assertEqual({k: v for k, v in got.items() if k.startswith('d_restore_') and v == 'NA'},
+                         {k: 'NA' for k in ('d_restore_early', 'd_restore_holds', 'd_restore_local',
+                                            'd_restore_received', 'd_restore_mounts', 'd_restore_content')})
+        self.assertEqual({k: got[k] for k in ('d_restore_exit', 'd_restore_names', 'd_restore_snapshots',
+                                              'd_restore_log')}, dict.fromkeys(('d_restore_exit', 'd_restore_names',
+                                                                                'd_restore_snapshots', 'd_restore_log'),
+                                                                               'FAILED'))
+        self.assertNotIn('ok', [v for k, v in got.items() if k.startswith('d_restore_')])
+        # Imported, the same lines are judged as before.
+        got, _r = self.restore_run()
+        self.assertNotIn('NA', got.values())
+
+    def test_browse_lines(self):
+        out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.BROWSE_STEPS))
+        out += 'fact logs_removed 1 900\n'
+        r = {'rc': 0, 'out': out, 'err': '', 'looks': [], 'seen': dict(seen_browse(facts()), alt='/alt')}
+        got = {k: v for k, v, _d in rc.browse_lines(facts(), r, 'skzb')}
+        self.assertEqual({k: v for k, v in got.items() if v not in ('ok', 'INFO')}, {})
+        got = {k: v for k, v, _d in rc.browse_lines(facts(), dict(r, rc=5), 'skzb')}
+        self.assertEqual(got['d_browse_exit'], 'FAILED')
+        # A browse that imported nothing (run 47355491306): live and
+        # content are not judged, readonly and mounts fail.
+        gone = {'alt': '/alt', 'readonly': 'not imported', 'mounts': [], 'guids': {}, 'digest': {}}
+        got = {k: v for k, v, _d in rc.browse_lines(facts(), dict(r, rc=5, seen=gone), 'skzb')}
+        self.assertEqual({k: got[k] for k in ('d_browse_exit', 'd_browse_readonly', 'd_browse_live',
+                                              'd_browse_mounts', 'd_browse_content')},
+                         {'d_browse_exit': 'FAILED', 'd_browse_readonly': 'FAILED', 'd_browse_live': 'NA',
+                          'd_browse_mounts': 'FAILED', 'd_browse_content': 'NA'})
+
+    def test_run_files(self):
+        d = tempfile.mkdtemp(prefix='restore-files-')
+        try:
+            with self.assertRaises(rc.RigError):
+                rc.run_files(d, 'restore')
+            for fn, text in (('restore.rc', 'timeout\n'), ('restore.out', 'x\n'), ('restore.err', '')):
+                with open(os.path.join(d, fn), 'w') as fh:
+                    fh.write(text)
+            r = rc.run_files(d, 'restore')
+            self.assertEqual((r['rc'], r['looks'], r['seen'], r['manifest']), ('timeout', [], None, None))
+        finally:
+            shutil.rmtree(d)
+
+
+CASE_E = {'esc': {'t': 'skz-T2', 'mnt': '/skzcut', 'host': '/w/esc-host', 'nodea': 'skzcut'},
+          'dd': {'t': 'skz-T3', 'mnt': '/skzcut', 'host': '/w/dd-host', 'nodea': 'skzcut'},
+          'nl': {'t': 'skz-T4', 'mnt': '/skzcut', 'host': '/w/nl-host', 'nodea': 'skzcut'},
+          'hd': {'t': 'skz-T5', 'mnt': '/skzcut', 'host': '/w/dd-host', 'nodea': 'skzcut'}}
+POOLS = {'restore-esc': 'skze', 'browse-esc': 'skzf', 'restore-dd': 'skzg', 'browse-dd': 'skzj',
+         'restore-nl': 'skzi', 'head-hd': 'skzh'}
+DOTTED = {'dd': ('dd/c', '/dd/l/../m'), 'nl': ('nl/c', '/nl/l/nologin/../../x')}
+
+
+def case_run(case, label):
+    """The run LABEL of CASE as it should be: [pool, label, rc, err, seen,
+    host-LABEL.tsv, out], the altroot as given unlike its real path."""
+    pool = POOLS[label]
+    kind = label.split('-')[0]
+    alt, real = f'/r/alts/{label}', f'/real/alts/{label}'
+    at = '@' + CASE_E[case]['t'] if kind == 'browse' else ''
+    if case == 'esc':
+        names = (('', ''), ('/ein', '/ein'), ('/esc', '/esc'), ('/ein/c', '/ein/real'))
+    elif case == 'hd':
+        names = (('', ''), ('/dd', '/dd'), ('/dd/c', '/dd/m'))
+    else:
+        names = ()
+    mounts = [[f'{pool}{n}{at}', f'{real}/skzcut{p}', ['rw']] for n, p in names]
+    err, out, code = '', '', 1
+    if case in DOTTED:
+        member, place = DOTTED[case]
+        code, out = 5, 'step resolve 1 2\nstep clone 2 3\n'
+        words = (f'skzcut/{member}: the place "/skzcut{place}" has a ".." component, and zfs mount makes each '
+                 'prefix of it a directory before it resolves the dots (design §5.4)')
+        if kind == 'restore':
+            words = 'mount points outside the altroot: ' + words
+        err = f'skyzfs-agent: refused: {words}\nskyzfs-agent: To clean up after a restore that did not end done: ...\n'
+    elif kind == 'head':
+        code = 0
+        out = ('fact browse_unplaced skzcut/hf/c no place at /r: Not a directory (os error 20)\n'
+               'fact browse_unplaced skzcut/hl/c /r/x: a dangling symbolic link\nfact mounted 3\n')
+    else:
+        member, place, to = (('esc/b', '/esc/b', '/w/esc-host') if case == 'esc'
+                             else ('dd/c', '/dd/l/../m', '/w/dd-host/m'))
+        who = f'{pool}/{member}' if kind == 'restore' else f'skzcut/{member}'
+        err = (f'skyzfs-agent: error: {who}: its mount point {alt}/skzcut{place} is {to} with its links followed, '
+               f'not under the altroot {real}; it was not mounted, nor anything after it in the order')
+        if kind == 'restore':
+            err += (f'; mounted before it and left mounted: {" ".join(m[0] for m in mounts)}; '
+                    'the members after it in the order keep canmount=off')
+        err += '\nskyzfs-agent: To clean up after a restore that did not end done: ...\n'
+    seen = {'alt': alt, 'mounts': mounts}
+    if kind == 'restore':
+        seen.update(datasets=[pool], snapshots=[], holds=[], local={}, received={}, digest={}, logs=[])
+    else:
+        seen.update(readonly='on', guids={}, digest={})
+    host = f'alt\t{real}\n' + ('entry\tsub\n' if case != 'esc' else '')
+    return [pool, label, code, err, seen, host, out]
+
+
+def put_cases(put, plant=None):
+    """Every case's files as the course writes them; PLANT(label, run)
+    may change a run (case_run's list)."""
+    for case, runs in rc.CASE_RUNS.items():
+        put(f'{case}.tsv', ''.join(f'{k}\t{v}\n' for k, v in CASE_E[case].items()))
+        for _key, _kind, label, _pool in runs:
+            r = case_run(case, label)
+            if plant:
+                plant(label, r)
+            _p, _l, code, err, seen, host, out = r
+            put(f'{label}.rc', f'{code}\n')
+            put(f'{label}.out', out)
+            put(f'{label}.err', err)
+            put(f'seen-{label}.json', json.dumps(seen))
+            put(f'host-{label}.tsv', host)
+
+
+def mounts_plant(f):
+    return lambda r: r[4].__setitem__('mounts', f(r[4]['mounts']))
+
+
+def err_plant(old, new):
+    return lambda r: r.__setitem__(3, r[3].replace(old, new))
+
+
+class CaseTests(unittest.TestCase):
+    """The cases after the controls: esc/b beneath an absolute link out of
+    the altroot, ein/c beneath a relative link inside (snap/T2); dd/c
+    whose .. comes after an absolute link out (T3); nl/c whose .. come
+    after a missing component under a link out (T4); and the heads' hf/c
+    and hl/c whose places are a file and a dangling link (T5)."""
+
+    def judge(self, case, label, plant=None):
+        r = case_run(case, label)
+        if plant:
+            plant(r)
+        pool, _label, code, err, seen, host, out = r
+        run = {'rc': code, 'err': err, 'seen': seen, 'out': out}
+        if label == 'head-hd':
+            return rc.head_judge(CASE_E[case], run, rc.read_host(host), pool)
+        if case in DOTTED:
+            return rc.dots_judge(case, label.split('-')[0], CASE_E[case], run, rc.read_host(host), pool)
+        return rc.refusal_judge(case, label.split('-')[0], CASE_E[case], run, rc.read_host(host), pool)
+
+    RUNS = (('esc', 'restore-esc'), ('esc', 'browse-esc'))
+    DOTS = (('dd', 'restore-dd'), ('dd', 'browse-dd'), ('nl', 'restore-nl'))
+
+    def test_as_they_should_be(self):
+        for case, label in self.RUNS + self.DOTS + (('hd', 'head-hd'),):
+            self.assertEqual(self.judge(case, label), [], label)
+
+    def test_each_fault_of_a_refusal_of_dots_is_caught(self):
+        faults = {
+            'exit 1': lambda r: r.__setitem__(2, 1),
+            'exit 0': lambda r: r.__setitem__(2, 0),
+            'no words': lambda r: r.__setitem__(3, 'skyzfs-agent: refused: cannot mount\n'),
+            'words twice': lambda r: r.__setitem__(3, r[3] + r[3]),
+            'the clone\'s name': err_plant(': skzcut/', ': skzg/'),
+            'the dots tidied': lambda r: r.__setitem__(3, r[3].replace('/l/../m', '/m')
+                                                       .replace('/nologin/../../x', '/x')),
+            'a "." component': err_plant('has a ".." component', 'has a "." component'),
+            'a member after it': lambda r: r.__setitem__(3, r[3].replace(
+                '(design §5.4)\n', '(design §5.4), skzcut/q: the place "/q/.." has a ".." component\n', 1)),
+            'a mount': mounts_plant(lambda m: m + [['skzg', '/real/alts/x/skzcut', ['rw']]]),
+            'a mount on the host': mounts_plant(lambda m: m + [['skz-a', '/w/dd-host/m', ['rw']],
+                                                                ['skz-b', '/w/nl-host/x', ['rw']]]),
+            'an entry made in the host': lambda r: r.__setitem__(5, r[5] + 'entry\tnologin\n'),
+            'the host\'s sub gone': lambda r: r.__setitem__(5, r[5].replace('entry\tsub\n', '')),
+            'a mount line on the host': lambda r: r.__setitem__(5, r[5] + 'mount\tx /w/nl-host/x zfs rw 0 0\n'),
+            'the mount step ran': lambda r: r.__setitem__(6, r[6] + 'step mount 3 4\n'),
+        }
+        for case, label in self.DOTS:
+            for name, plant in faults.items():
+                if name == 'the mount step ran' and label.startswith('browse'):
+                    continue
+                self.assertNotEqual(self.judge(case, label, plant), [], f'{label}: {name}')
+
+    def test_the_restore_names_the_dots_after_its_own_words_and_the_browse_without(self):
+        self.assertNotEqual(self.judge('dd', 'restore-dd', err_plant('mount points outside the altroot: ', '')), [])
+        r = case_run('dd', 'browse-dd')
+        self.assertNotIn('mount points outside the altroot', r[3])
+
+    def test_each_fault_of_a_refusal_is_caught(self):
+        faults = {
+            'exit 0': lambda r: r.__setitem__(2, 0),
+            'no words': lambda r: r.__setitem__(3, 'skyzfs-agent: error: cannot mount\n'),
+            'words twice': lambda r: r.__setitem__(3, r[3] + r[3]),
+            'another real path': err_plant(' is /w/', ' is /w/other/'),
+            'the altroot as given': err_plant('altroot /real/', 'altroot /r/'),
+            'another member': lambda r: r.__setitem__(3, r[3].replace('/b: its', '/x: its')
+                                                      .replace('/c: its', '/x: its')),
+            'nothing mounted before': mounts_plant(lambda m: m[:1]),
+            'the last mounted elsewhere': mounts_plant(lambda m: m[:-1] + [[m[-1][0], '/x', ['rw']]]),
+            'the member mounted': mounts_plant(lambda m: m + [[m[0][0].split('@')[0] + '/esc/b' + (
+                '@' + m[0][0].split('@')[1] if '@' in m[0][0] else ''), '/x', ['rw']],
+                [m[0][0].split('@')[0] + '/dd/c', '/y', ['rw']]]),
+            'a mount on the host': mounts_plant(lambda m: m + [['skz-a', '/w/esc-host/d', ['rw']],
+                                                                ['skz-b', '/w/dd-host/m', ['rw']]]),
+            'an entry in the host': lambda r: r.__setitem__(5, r[5] + 'entry\tskzcut\n'),
+            'a case entry missing': lambda r: r.__setitem__(5, r[5].replace('entry\tsub\n', '')
+                                                            if 'sub' in r[5] else r[5] + 'entry\tsub\n'),
+            'a mount line on the host': lambda r: r.__setitem__(5, r[5] + 'mount\tx /w/esc-host zfs rw 0 0\n'),
+        }
+        for case, label in self.RUNS:
+            for name, plant in faults.items():
+                self.assertNotEqual(self.judge(case, label, plant), [], f'{label}: {name}')
+
+    def test_the_restore_names_what_it_left_mounted(self):
+        for case, label in (('esc', 'restore-esc'),):
+            for plant in (err_plant('; mounted before it and left mounted: ', '; '),
+                          err_plant('left mounted: skz', 'left mounted: none skz'),
+                          mounts_plant(lambda m: m + [[m[0][0] + '/extra', '/real/x', ['rw']]])):
+                self.assertNotEqual(self.judge(case, label, plant), [], label)
+            self.assertEqual(self.judge(case, label, mounts_plant(lambda m: m[:0])) != [], True)
+        # A browse names none, and is not held to it.
+        r = case_run('esc', 'browse-esc')
+        self.assertNotIn('left mounted', r[3])
+
+    def test_the_restore_names_the_clone_and_the_browse_node_as(self):
+        swap = {'restore-esc': ('skze/esc/b:', 'skzcut/esc/b:'), 'browse-esc': ('skzcut/esc/b:', 'skzf/esc/b:')}
+        for label, (old, new) in swap.items():
+            self.assertNotEqual(self.judge(label.split('-')[1], label, err_plant(old, new)), [], label)
+
+    def test_each_fault_of_the_heads_is_caught(self):
+        faults = {
+            'exit 1': lambda r: r.__setitem__(2, 1),
+            'hl/c not unplaced': lambda r: r.__setitem__(6, r[6].replace('fact browse_unplaced skzcut/hl/c', 'x')),
+            'another unplaced': lambda r: r.__setitem__(6, r[6] + 'fact browse_unplaced skzcut/dd/c x\n'),
+            'dd/c through the link': mounts_plant(lambda m: [[s, p.replace('/dd/m', '/w/dd-host/m'), o]
+                                                             for s, p, o in m]),
+            'dd/c not mounted': mounts_plant(lambda m: m[:2]),
+            'a host entry': lambda r: r.__setitem__(5, r[5] + 'entry\tm\n'),
+        }
+        for name, plant in faults.items():
+            self.assertNotEqual(self.judge('hd', 'head-hd', plant), [], name)
+
+    def test_unplaced(self):
+        self.assertEqual(rc.unplaced('fact browse_unplaced a/b why it\nfact browse_unplaced c\nfact x a/z\n'
+                                     'fact browse_unplaced a/a e\n'), ['a/a', 'a/b'])
+
+    def test_read_host(self):
+        self.assertEqual(rc.read_host('alt\t/a\nentry\tx\nmount\tm l\n'), ('/a', ['x'], ['m l']))
+        for bad in ('', 'entry\tx\n', 'alt\t/a\nalt\t/b\n', 'alt\t/a\nother\tx\n'):
+            with self.assertRaises(rc.RigError, msg=bad):
+                rc.read_host(bad)
+
+    def lines(self, case, plant=None, verdicts=(), skip=False):
+        d = self.d = tempfile.mkdtemp(prefix='restore-case-')
+        self.addCleanup(shutil.rmtree, d)
+
+        def put(fn, text):
+            with open(os.path.join(d, fn), 'w') as fh:
+                fh.write(text)
+
+        def text_of(fn):
+            p = os.path.join(d, fn)
+            if not os.path.exists(p):
+                raise rc.RigError(f'no {fn}')
+            with open(p) as fh:
+                return fh.read()
+        if not skip:
+            put_cases(put, plant)
+        return rc.case_lines(case, d, text_of, list(verdicts))
+
+    def test_case_lines(self):
+        for case, keys in (('esc', ('d_escape_restore', 'd_escape_browse')),
+                           ('dd', ('d_dotdot_restore', 'd_dotdot_browse')),
+                           ('nl', ('d_nologin_restore',)), ('hd', ('d_head_unplaced',))):
+            got = self.lines(case)
+            self.assertEqual([(k, v) for k, v, _d in got], [(k, 'ok') for k in keys], case)
+            got = self.lines(case, lambda label, r: r.__setitem__(2, 7) if label.split('-')[0] in
+                             ('browse', 'head') else None)
+            want = [(keys[0], 'ok'), (keys[1], 'FAILED')] if len(keys) == 2 else [(keys[0], 'FAILED')]
+            if case == 'nl':
+                want = [(keys[0], 'ok')]
+            self.assertEqual([(k, v) for k, v, _d in got], want, case)
+
+    def test_a_case_file_not_as_the_course_writes_it_is_the_rigs_error(self):
+        for case in CASE_E:
+            for text in (f't2\t{CASE_E[case]["t"]}\nmnt\t/skzcut\nhost\t/w/h\nnodea\tskzcut\n',
+                         ''.join(f'{k}\t{v}\n' for k, v in CASE_E[case].items()) + 'more\tx\n'):
+                def put_after(label, r, case=case, text=text):
+                    with open(os.path.join(self.d, f'{case}.tsv'), 'w') as fh:
+                        fh.write(text)
+                with self.assertRaises(rc.RigError, msg=f'{case}: {text!r}'):
+                    self.lines(case, put_after)
+
+    def test_a_case_not_run_is_na_only_after_its_publish_failed(self):
+        for case in CASE_E:
+            got = self.lines(case, verdicts=[(f'publish_{case}', 'ended 1')], skip=True)
+            self.assertEqual({v for _k, v, _d in got}, {'NA'}, case)
+            other = 'publish_esc' if case == 'dd' else 'publish_dd'
+            for verdicts in ((), [('publish_exit', 'ended 1')], [(other, '')]):
+                with self.assertRaises(rc.RigError):
+                    self.lines(case, verdicts=verdicts, skip=True)
+
+
+class BarTests(unittest.TestCase):
+    """The bar on the altroot's parent: each refusal ends 5 before
+    anything; the rig's directories for it are as the bar refuses."""
+
+    def run_of(self, kind, words=None, **kw):
+        """A run of the bar as the agent ends it: exit 5, with its words
+        on the directory of /w/skz-bar-KIND (bar_words), and nothing
+        imported or mounted."""
+        words = words or self.words(kind)
+        r = {'rc': 5, 'out': '', 'err': f'skyzfs-agent: refused: {words}\n',
+             'seen': ({'datasets': [], 'mounts': []} if kind == 'restore'
+                      else {'readonly': 'not imported', 'mounts': []})}
+        r.update(kw)
+        return r
+
+    @staticmethod
+    def alt(kind):
+        return '/w/skz-bar-restore/alt' if kind == 'restore' else '/w/skz-bar-browse/d/alt'
+
+    def words(self, kind):
+        return rc.bar_words(f'bar-{kind}', self.alt(kind))
+
+    def test_the_words(self):
+        self.assertEqual(self.words('restore'), "the altroot's private directory does not keep other users out "
+                         "(design §5.4): /w/skz-bar-restore has mode 0750: no group or other bit may be set")
+        self.assertEqual(self.words('browse'), "the altroot's private directory does not keep other users out "
+                         "(design §5.4): /w/skz-bar-browse has mode 0777, and is not sticky: another user can "
+                         "write in it")
+
+    def test_the_rigs_directories_are_what_the_words_name(self):
+        """BARS wired as main runs them: for each, Node.bar_alt makes the
+        directory whose mode BAR_WHY names, at the place bar_words names,
+        and the altroot itself is not made (#232's second look)."""
+        self.assertEqual([(k, c, lb) for k, c, lb, _p in rc.BARS],
+                         [('d_bar_restore', 'restore', 'bar-restore'), ('d_bar_browse', 'browse', 'bar-browse')])
+        with tempfile.TemporaryDirectory() as d:
+            node = mock.Mock(alts=os.path.join(d, 'alts'))
+            os.mkdir(node.alts)
+            for _key, cmd, label, _pool in rc.BARS:
+                with self.subTest(label=label):
+                    alt = rc.Node.bar_alt(node, label)
+                    self.assertFalse(os.path.exists(alt))
+                    top = os.path.join(d, f'skz-{label}')
+                    words = rc.bar_words(label, alt)
+                    self.assertIn(f'{top} has mode', words)
+                    mode = os.stat(top).st_mode & 0o7777
+                    self.assertIn('has mode %04o' % mode, words)
+                    if cmd == 'browse':
+                        self.assertEqual(os.stat(os.path.dirname(alt)).st_mode & 0o7777, 0o700,
+                                         'the browse\'s parent is private: the bar is the one above')
+                    else:
+                        self.assertEqual(os.path.dirname(alt), top)
+
+    def test_as_it_should_be(self):
+        with tempfile.TemporaryDirectory() as d:
+            for kind in ('restore', 'browse'):
+                self.assertEqual(rc.bar_judge(kind, self.run_of(kind), d, f'bar-{kind}', self.words(kind)), [], kind)
+
+    def test_each_fault_is_caught(self):
+        with tempfile.TemporaryDirectory() as d:
+            for kind in ('restore', 'browse'):
+                label = f'bar-{kind}'
+                words = self.words(kind)
+                other = 'restore' if kind == 'browse' else 'browse'
+                steps = rc.RESTORE_STEPS if kind == 'restore' else rc.BROWSE_STEPS
+                imported = ({'datasets': ['skzd0'], 'mounts': []} if kind == 'restore'
+                            else {'readonly': 'on', 'mounts': []})
+                for name, r in (('exit 1', self.run_of(kind, rc=1)), ('exit 0', self.run_of(kind, rc=0)),
+                                ('a step', self.run_of(kind, out=f'step {steps[0]} 1 2\n')),
+                                ('imported', self.run_of(kind, seen=imported)),
+                                ('mounted', self.run_of(kind, seen=dict(self.run_of(kind)['seen'],
+                                                                        mounts=[['p', '/a', ['rw']]]))),
+                                # B3: another refusal first, no words, the other bar's, one more reason, twice.
+                                ('another refusal', self.run_of(kind, words='the altroot /w/x exists: give a new one')),
+                                ('no words', self.run_of(kind, err='')),
+                                ("the other bar's", self.run_of(kind, words=self.words(other))),
+                                ('a reason more', self.run_of(kind, words=words + '; /w is owned by uid 7')),
+                                ('not the agent', self.run_of(kind, err=f'zpool: {words}\n')),
+                                ('twice', self.run_of(kind, err=f'skyzfs-agent: refused: {words}\n' * 2))):
+                    self.assertNotEqual(rc.bar_judge(kind, r, d, label, words), [], f'{kind}: {name}')
+                with open(os.path.join(d, f'{label}-serve.out'), 'w'):
+                    pass
+                self.assertNotEqual(rc.bar_judge(kind, self.run_of(kind), d, label, words), [], f'{kind}: served')
+
+    def link_run(self, d, kind, words=True, **kw):
+        to = os.path.join(d, 'to')
+        os.makedirs(to, exist_ok=True)
+        link = os.path.join(d, 'skz-link')
+        err = (f"skyzfs-agent: refused: the altroot's private directory does not keep other users out (design §5.4): "
+               f"{link} is a symbolic link (to {to}): ZFS is given the altroot as typed, so its path must hold no "
+               "link; give the path the link leads to\n") if words else 'skyzfs-agent: refused: no\n'
+        return self.run_of(kind, err=err, **kw), link, to
+
+    def test_a_link_as_it_should_be_and_each_fault(self):
+        for kind in ('restore', 'browse'):
+            with tempfile.TemporaryDirectory() as d:
+                r, link, to = self.link_run(d, kind)
+                self.assertEqual(rc.link_judge(kind, r, d, f'link-{kind}', link, to), [], kind)
+                for name, (r2, link2, to2) in (('exit 1', self.link_run(d, kind, rc=1)),
+                                               ('no words', self.link_run(d, kind, words=False)),
+                                               ('a step', self.link_run(d, kind, out='step resolve 1 2\n'))):
+                    self.assertNotEqual(rc.link_judge(kind, r2, d, f'link-{kind}', link2, to2), [], f'{kind}: {name}')
+                other = os.path.join(d, 'other')
+                os.makedirs(other, exist_ok=True)
+                self.assertNotEqual(rc.link_judge(kind, r, d, f'link-{kind}', link, other), [],
+                                    f'{kind}: another target')
+                os.mkdir(os.path.join(to, 'alt'))
+                self.assertNotEqual(rc.link_judge(kind, r, d, f'link-{kind}', link, to), [], f'{kind}: made')
+
+    def test_the_link_directories(self):
+        with tempfile.TemporaryDirectory() as d:
+            node = rc.Node.__new__(rc.Node)
+            node.alts = os.path.join(d, 'alts')
+            os.mkdir(node.alts, 0o700)
+            for label, tail in (('link-restore', 'alt'), ('link-browse', None)):
+                for _again in (1, 2):
+                    if _again == 2:
+                        shutil.rmtree(os.path.join(node.alts, f'to-{label}'))
+                    alt, link, to = node.link_alt(label)
+                    self.assertEqual(link, os.path.join(d, f'skz-{label}'))
+                    self.assertEqual(os.readlink(link), to)
+                    self.assertEqual(to, os.path.join(node.alts, f'to-{label}'))
+                    self.assertEqual(os.stat(to).st_mode & 0o7777, 0o700)
+                    self.assertEqual(alt, os.path.join(link, tail) if tail else link)
+                    self.assertEqual(os.listdir(to), [])
+                    self.assertFalse(os.path.exists(os.path.join(to, 'alt')))
+
+    def test_the_bar_directories(self):
+        with tempfile.TemporaryDirectory() as d:
+            node = rc.Node.__new__(rc.Node)
+            node.alts = os.path.join(d, 'alts')
+            alt = node.bar_alt('bar-restore')
+            self.assertEqual(alt, os.path.join(d, 'skz-bar-restore', 'alt'))
+            self.assertEqual(os.stat(os.path.dirname(alt)).st_mode & 0o7777, 0o750)
+            alt = node.bar_alt('bar-browse')
+            self.assertEqual(alt, os.path.join(d, 'skz-bar-browse', 'd', 'alt'))
+            self.assertEqual(os.stat(os.path.dirname(alt)).st_mode & 0o7777, 0o700)
+            self.assertEqual(os.stat(os.path.dirname(os.path.dirname(alt))).st_mode & 0o7777, 0o777)
+            # Made afresh each time.
+            open(os.path.join(d, 'skz-bar-browse', 'left'), 'w').close()
+            node.bar_alt('bar-browse')
+            self.assertEqual(os.listdir(os.path.join(d, 'skz-bar-browse')), ['d'])
 
 
 class MainTests(unittest.TestCase):
@@ -1086,6 +1635,8 @@ class MainTests(unittest.TestCase):
         files = {'name.txt': T + '\n',
                  't-datasets.tsv': f'{POOL}\tfilesystem\t1001\n',
                  't-mountpoints.tsv': f'{POOL}\t/skzcut\tlocal\n',
+                 't-canmount.tsv': f'{POOL}\ton\n',
+                 't-received.tsv': '',
                  't-local.tsv': f'{POOL}\tmountpoint\t/skzcut\n',
                  't-snapshots.tsv': f'{POOL}@{T}\t1\n',
                  't-digest.tsv': '',
@@ -1142,11 +1693,112 @@ class MainTests(unittest.TestCase):
         self.assertEqual((got, lines['cut_holds_t'], lines['premise_later_cut']), (2, 'ok', 'ERROR'))
         self.assertNotIn('rig_error', lines)
 
-    def test_a_premise_met_goes_on_to_node_b(self):
-        # With no node B configured, the next step is the rig's error.
+    def test_a_premise_met_goes_on_to_the_runs(self):
+        # With no run kept, the next step is the rig's error.
         self.row(49)
         got, lines = self.main()
         self.assertEqual((got, lines['premise_later_cut'], lines['rig_error']), (2, 'ok', 'ERROR'))
+
+    def course(self, plant=None):
+        """Every file of the course up to the controls of the agent."""
+        self.row(49)
+        self.put('nodea.tsv', 'pool\tskzcut\t-\nguid\t4660\t-\ndata\t/dev/loop0\t7,0\nlog\t/dev/loop1\t7,1\n'
+                 'logfile\t/w/rlog.img\t-\n')
+        self.put('rcv-sources.tsv', 'mountpoint\treceived\nquota\treceived\nfilesystem_limit\treceived\n'
+                 'snapshot_limit\tlocal\n')
+        self.put('rcv-cases.tsv', ''.join(f'{POOL}/{n}\t{p}\t{v}\t{v}\treceived\n' for n, p, v in
+                                          (('rcvx', 'mountpoint', '/x'), ('rcvx', 'canmount', 'on'),
+                                           ('rcvoff', 'mountpoint', '/o'), ('rcvoff', 'canmount', 'off'),
+                                           ('rcvn', 'snapshot_limit', 'none'))))
+        out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.RESTORE_STEPS))
+        out += 'fact logs_removed 0\nfact mounted_early 0\n' + generic_out() + STEP_FACTS
+        bout = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.BROWSE_STEPS))
+        bout += 'fact logs_removed 0\n'
+        node_a = rc.mount_rows(MOUNTS_A)
+        restored = {'alt': '/alt', 'datasets': ['skzr'], 'snapshots': ['skzr@' + T], 'holds': [],
+                    'local': {'skzr': {'mountpoint': '/skzcut'}}, 'received': {},
+                    'mounts': [('skzr', '/alt/skzcut', ['rw'])],
+                    'digest': {'skzr': {}}, 'logs': ['950']}
+        runs = {'restore': (out, looks_for(out, node_a), restored),
+                'browse': (bout, [{'i': 1, 'point': 'end', 'mounts': [list(m) for m in node_a]}],
+                           {'alt': '/alt', 'readonly': 'on', 'mounts': [('skzb@' + T, '/alt/skzcut', ['ro'])],
+                            'guids': {'skzb@' + T: 1}, 'digest': {'/alt/skzcut': {}}})}
+        for label, (o, looks, seen) in runs.items():
+            self.put(f'{label}.rc', '0\n')
+            self.put(f'{label}.out', o)
+            self.put(f'{label}.err', '')
+            self.put(f'{label}-looks.jsonl', ''.join(json.dumps(lk) + '\n' for lk in looks))
+            self.put(f'seen-{label}.json', json.dumps(seen))
+            os.makedirs(os.path.join(self.r, f'{label}-strace'))
+            for tid, text in trace_of([]).items():
+                self.put(f'{label}-strace/run.{tid}', text + '\n')
+        with open(os.path.join(self.r, 'restore-manifest'), 'wb') as fh:
+            fh.write(manifest_bytes([member(POOL, 1, {'mountpoint': '/skzcut'})]))
+        put_cases(self.put)
+        offline = STATUS.replace('/dev/loop1  ONLINE ', '/dev/loop1  OFFLINE')
+        caps = {'m0': cap('m0', events=evs(ev(1))), 'm1': cap('m1', events=evs(ev(1), ev(2))),
+                'm2': cap('m2', events=evs(ev(1), ev(2), ev(3)), writer=(30, 40))}
+        trips = {'ctl_c_online': dict(status=offline, wops=0.0,
+                                      events=evs(ev(1), ev(2, 'resource.fs.zfs.statechange'))),
+                 'ctl_c_events': dict(events=evs(ev(1), ev(2, 'sysevent.fs.zfs.vdev_online'))),
+                 'ctl_c_mounts': dict(mounts=MOUNTS_A.replace('skzcut/w /skzcut/w zfs rw 0 0\n', '')),
+                 'ctl_c_target': dict(mounts=MOUNTS_A + 'skz-ctl /skz-m tmpfs rw 0 0\n'),
+                 'ctl_c_writer': dict(writer=(50, 50))}
+        if plant:
+            plant(caps, trips)
+        for key, kw in trips.items():
+            caps[key + '-b'] = cap(key + '-b', events=evs(ev(1)))
+            caps[key + '-a'] = cap(key + '-a', **dict(dict(events=evs(ev(1))), **kw))
+        for label, c in caps.items():
+            self.put(f'c-status-{label}.txt', c['status'])
+            self.put(f'c-status-{label}.txt.rc', c['status_rc'] + '\n')
+            self.put(f'c-mounts-{label}.txt',
+                     ''.join(f'{s} {mp} {k} {",".join(o)} 0 0\n' for s, mp, k, o in c['mounts']))
+            self.put(f'c-iostat-{label}.txt', c['iostat'])
+            self.put(f'c-events-{label}.txt', c['events'])
+            self.put(f'c-events-{label}.txt.rc', c['events_rc'] + '\n')
+            self.put(f'c-writer-{label}.txt', ' '.join(str(x) for x in c['writer']) + '\n')
+
+    def test_the_whole_course_up_to_the_controls(self):
+        self.course()
+        got, lines = self.main()
+        bad = {k: v for k, v in lines.items() if v not in ('ok', 'INFO', 'NA', 'CAUGHT')}
+        self.assertEqual(bad, {'rig_error': 'ERROR'}, 'the controls\' runs need the agent')
+        self.assertEqual(got, 2)
+        for k in rc.C_SUBS + ('rec_c', 'rec_c_tool', 'premise_c_node_a', 'premise_pause_points', 'd_restore_early',
+                              'd_browse_exit', 'manifest_members'):
+            self.assertEqual(lines[k], 'ok', k)
+        for k in tuple(rc.C_EXPECTED) + ('ctl_c_tool',):
+            self.assertEqual(lines[k], 'CAUGHT', k)
+        self.assertEqual((lines['info_c_opens'], lines['browse_overlay'], lines['rec_b']), ('INFO', 'NA', 'NA'))
+        self.assertEqual(lines['info_count_limits'], 'INFO')
+        self.assertEqual(lines['info_rcv_cases'], 'INFO')
+        for k in ('d_escape_restore', 'd_escape_browse', 'd_dotdot_restore', 'd_dotdot_browse', 'd_nologin_restore',
+                  'd_head_unplaced'):
+            self.assertEqual(lines[k], 'ok', k)
+
+    def test_the_tools_open_is_a_verdict(self):
+        self.course()
+        # In the thread the tool spawned, through its PID namespace (B1).
+        with open(os.path.join(self.r, 'browse-strace', 'run.103'), 'a') as fh:
+            fh.write('openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 5</dev/loop1<block 7:1>>\n')
+        got, lines = self.main()
+        self.assertEqual((got, lines['rec_c_tool'], lines['rec_c'], lines['ctl_c_tool']),
+                         (1, 'FAILED', 'FAILED', 'ERROR'))
+
+    def test_a_control_not_caught_is_a_verdict(self):
+        def missed(_caps, trips):
+            trips['ctl_c_target'] = {}
+        self.course(missed)
+        got, lines = self.main()
+        self.assertEqual((got, lines['ctl_c_target'], lines['rec_c']), (1, 'FAILED', 'ok'))
+
+    def test_a_window_not_whole_is_the_rigs(self):
+        def gap(caps, trips):
+            caps['m2'] = cap('m2', events=evs(ev(1), ev(2), ev(4)), writer=(30, 40))
+        self.course(gap)
+        got, lines = self.main()
+        self.assertEqual((got, lines['rec_c_events'], lines['rec_c']), (2, 'ERROR', 'ERROR'))
 
 
 if __name__ == '__main__':

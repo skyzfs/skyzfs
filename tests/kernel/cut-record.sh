@@ -270,6 +270,10 @@ NOFLUSH=/sys/module/zfs/parameters/zfs_nocacheflush
 # (the agent courses judge the cases done so far): where it returns 1, a
 # verdict it found, the recording ends 1, else 2.
 ON_RIG_ERROR=""
+# A course's own cleanup, run by cleanup before node A's pool is exported
+# (the restore course's: the run of the agent under way, its pool and
+# its serve).
+AT_CLEANUP=""
 # PIN TEXT: what the daemon did wrong in a step the courses share (a
 # serve that ended before it was ready, one that did not stop 0 on
 # SIGTERM). An agent course's ON_DAEMON_WRONG makes it a verdict and
@@ -488,6 +492,7 @@ cleanup() {
     [ -z "$WATCH_PID" ] || { kill "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null; }
     [ -z "$WRITER" ] || { touch "$WORK/writer.stop"; kill "$WRITER" 2>/dev/null; }
     [ -z "$AGENT_PID" ] || { kill -9 "$AGENT_PID" 2>/dev/null; wait "$AGENT_PID" 2>/dev/null; }
+    [ -z "$AT_CLEANUP" ] || "$AT_CLEANUP"
     [ -z "$S3_IS_DOWN" ] || bash -c "$S3_UP" > /dev/null 2>&1
     [ -z "$SERVE_PID" ] || kill -CONT "$SERVE_PID" 2>/dev/null
     [ -z "$ZFS_TUNED" ] || zfs_untune

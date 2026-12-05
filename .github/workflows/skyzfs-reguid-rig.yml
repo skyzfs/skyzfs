@@ -6,31 +6,60 @@ name: skyzfs-reguid-rig
 # imported and writing to its log, and no device of the original is
 # opened or written.
 #
-# Step 1 builds the tool from `tool_ref` (build.sh, OpenZFS 2.4.1 at a
-# pinned digest) and runs its userland trials (trials.sh, nine cases,
-# with its own negative controls); no kernel module. Step 2
-# (tests/kernel/reguid-rig.sh) does it on the kernel: the tool alone in
-# a mount namespace (a chroot, nodev, CAP_MKNOD and CAP_SYS_ADMIN
-# dropped; not N4's pivot, the second look at #224, D7; open item: once
-# M3.5 builds the agent's launcher, the tool runs through it, not this
-# chroot) under strace and
-# an ftrace block probe, the kernel's import of the clone beside the
-# original, a scrub, the original's log still taking writes, and a
-# negative control with the build that has
+# Step 1 builds the tool from `tool_ref`, by default the checkout's
+# (build.sh, OpenZFS 2.4.1 at a pinned digest), and runs its userland
+# trials (trials.sh, with its own negative controls); no kernel module. Step 2
+# (tests/kernel/reguid-rig.sh) does it on the kernel: the tool run
+# through the agent's launcher (bins/skyzfs-reguid-launch, M3.5, built
+# from `agent_ref`) under strace and an ftrace block probe, after a
+# probe (tests/kernel/reguid_probe.c) run by the launcher in the tool's
+# place has shown the isolation from inside; the kernel's
+# import of the clone beside the original, a scrub, the original's log
+# still taking writes, and a negative control with the build that has
 # no resolver. tests/kernel/reguid_check.py judges; its docstring says
 # what each line rests on, and the lines that rest on the rig alone are
 # the premise_* and probe_lost lines. Exit 1 is a verdict (on the tool, or a control that
 # differs from EXPECTED), exit 2 the rig's own error. A build that
 # fails ends the job with the build's logs in its summary.
 #
-# Dispatch; a push of the rig's files to a testing branch runs
-# ubuntu-26.04 alone.
+# Each image runs two layouts: loop devices of 512-byte and of
+# 4096-byte logical sectors (M3.5's S5: the agent runs the tool on a
+# ublk device of 4096-byte sectors, where ZFS picks ashift 12 and the
+# tool's O_DIRECT I/O must be aligned to 4096).
+#
+# Dispatch; a pull request that touches the launcher or the rig runs
+# ubuntu-26.04 and ubuntu-26.04-arm (the launcher's isolation is the
+# kernel's, and arm64 is a supported target: the lead's ruling on #232),
+# and a push of those files to a testing branch ubuntu-26.04 alone, both
+# layouts.
 on:
+  # A change to the launcher or to the rig runs it (#232's review, D6):
+  # launch_isolation and launcher_tests are what judge the launcher.
+  pull_request:
+    paths:
+      - tests/kernel/reguid*
+      - tests/kernel/test_reguid*
+      - tests/kernel/blktrace.sh
+      - bins/skyzfs-reguid-launch/**
+      - contrib/skyzfs-reguid/**
+      - crates/skyzfs-agent/**
+      - tests/lib/lim.sh
+      - tests/lib/net-try.sh
+      - tests/lib/apt-fallback.sh
+      # The launcher and the agent build with the workspace's lock and
+      # toolchain (#232's second look).
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - .github/workflows/skyzfs-reguid-rig.yml
   workflow_dispatch:
     inputs:
       tool_ref:
-        description: "the commit or branch whose contrib/skyzfs-reguid is built"
-        default: 82754340c8398335d76344b11caae2512b62b825
+        description: "the commit or branch whose contrib/skyzfs-reguid is built (the GUID tool). Empty: the checkout"
+        default: ""
+      agent_ref:
+        description: "build skyzfs-reguid-launch from this commit (40 hex digits) and not from the checkout. Empty: the checkout"
+        default: ""
       images:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-24.04","ubuntu-26.04-arm","ubuntu-24.04-arm"]'
@@ -41,9 +70,17 @@ on:
       - tests/kernel/test_reguid*
       # What reguid-rig.sh sources or the jobs run (the review of #224, S6).
       - tests/kernel/blktrace.sh
+      - bins/skyzfs-reguid-launch/**
+      - contrib/skyzfs-reguid/**
+      - crates/skyzfs-agent/**
       - tests/lib/lim.sh
       - tests/lib/net-try.sh
       - tests/lib/apt-fallback.sh
+      # The launcher and the agent build with the workspace's lock and
+      # toolchain (#232's second look).
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
       - .github/workflows/skyzfs-reguid-rig.yml
 
 concurrency:
@@ -62,15 +99,18 @@ jobs:
       - run: python3 tests/kernel/test_reguid_check.py -v
 
   rig:
-    name: reguid, ${{ matrix.image }}
+    name: reguid, ${{ matrix.image }}, ${{ matrix.sector }}-byte sectors
     runs-on: ${{ matrix.image }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+        image: ${{ fromJSON(inputs.images || (github.event_name == 'pull_request'
+          && '["ubuntu-26.04","ubuntu-26.04-arm"]' || '["ubuntu-26.04"]')) }}
+        sector: [512, 4096]
     env:
-      TOOL_REF: ${{ inputs.tool_ref || '82754340c8398335d76344b11caae2512b62b825' }}
+      # Empty: the checkout's own contrib/skyzfs-reguid (the lead's ruling on #232's D4).
+      TOOL_REF: ${{ inputs.tool_ref || '' }}
     steps:
       - uses: actions/checkout@v6
       - name: The tool's sources
@@ -94,7 +134,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
           sudo modprobe zfs
           uname -r; sudo zfs version; uname -m
-          echo "tool_ref $TOOL_REF at $(git -C tool-src rev-parse HEAD)" | tee reguid-out/tool-ref.txt
+          echo "tool_ref ${TOOL_REF:-the checkout} at $(git -C tool-src rev-parse HEAD)" | tee reguid-out/tool-ref.txt
       - name: Build the tool
         id: build
         run: |
@@ -102,7 +142,7 @@ jobs:
           start=$(date +%s)
           if ! bash tool-src/contrib/skyzfs-reguid/build.sh "$b" > reguid-out/build.txt 2>&1; then
             { echo "## skyzfs-reguid on ${{ matrix.image }}: the build failed"; echo
-              echo "tool_ref \`$TOOL_REF\`. The tail of each log:"; echo
+              echo "tool_ref \`${TOOL_REF:-the checkout}\`. The tail of each log:"; echo
               for f in reguid-out/build.txt "$b/configure.log" "$b/make.log" "$b/link.log"; do
                 [ -s "$f" ] || continue
                 echo "$(basename "$f"):"; echo '```'; tail -n 30 "$f"; echo '```'
@@ -120,6 +160,44 @@ jobs:
             fi
           done
           file "$b/skyzfs-reguid" "$b/skyzfs-reguid-unguarded" "$b/skyzfs-reguid-trials" | tee -a reguid-out/build-time.txt
+          # The probe the launcher runs in the tool's place: static, as
+          # the namespace's root holds no library.
+          gcc -static -O2 -Wall -Wextra -Werror -o "$b/reguid-probe" tests/kernel/reguid_probe.c
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the launcher
+        env:
+          AGENT_REF: ${{ inputs.agent_ref || '' }}
+        run: |
+          if [ -z "$AGENT_REF" ]; then src=$PWD
+          else
+            [[ $AGENT_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::agent_ref is a commit's 40 hex digits: '$AGENT_REF'"; exit 64; }
+            git fetch --no-tags --depth=1 origin "$AGENT_REF"
+            git worktree add --detach "$RUNNER_TEMP/agent-src" "$AGENT_REF"
+            src=$RUNNER_TEMP/agent-src
+            { echo "## The launcher"; echo; echo "Built from $AGENT_REF (input agent_ref), not the checkout."; echo; } \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+          (cd "$src" && cargo build --release --locked -p skyzfs-reguid-launch)
+          cp "$src/target/release/skyzfs-reguid-launch" "$RUNNER_TEMP/reguid-build/"
+          echo "launcher from ${AGENT_REF:-the checkout}" >> reguid-out/tool-ref.txt
+          echo "$src" > "$RUNNER_TEMP/launcher-src"
+      - name: The launcher's own tests, as root
+        # bins/skyzfs-reguid-launch/tests/in_namespace.rs: the refusals of
+        # ids and descriptors and the tool's end with a killed launcher,
+        # which the probe does not show (#232's review, D6). They are
+        # ignored tests (root and namespaces); the judge's line
+        # launcher_tests wants as many passed as the file has.
+        run: |
+          src=$(cat "$RUNNER_TEMP/launcher-src")
+          grep -c '#\[ignore' "$src/bins/skyzfs-reguid-launch/tests/in_namespace.rs" \
+            > reguid-out/launcher-tests.count || true
+          rc=0
+          sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "CARGO_TARGET_DIR=$RUNNER_TEMP/launcher-tests" \
+            sh -c "cd '$src' && timeout 900 cargo test --locked -p skyzfs-reguid-launch --test in_namespace -- --ignored" \
+            > reguid-out/launcher-tests.txt 2>&1 || rc=$?
+          echo "$rc" > reguid-out/launcher-tests.rc
+          tail -n 30 reguid-out/launcher-tests.txt
       - name: Step 1, the userland trials
         run: |
           b="$RUNNER_TEMP/reguid-build"
@@ -137,19 +215,22 @@ jobs:
       - name: Step 2, the kernel
         run: |
           rc=0
-          sudo bash tests/kernel/reguid-rig.sh "$PWD/reguid-out" "$RUNNER_TEMP/reguid-build" /mnt/skz-reguid || rc=$?
+          b="$RUNNER_TEMP/reguid-build"
+          sudo bash tests/kernel/reguid-rig.sh "$PWD/reguid-out" "$b" "$b/skyzfs-reguid-launch" "$b/reguid-probe" \
+            "${{ matrix.sector }}" /mnt/skz-reguid || rc=$?
           echo "reguid-rig.sh ended $rc"
       - name: Judge
         if: always() && steps.build.outcome == 'success'
         run: |
           sudo chmod -R a+rX reguid-out 2>/dev/null || true
           rc=0
-          python3 -I tests/kernel/reguid_check.py reguid-out "${{ matrix.image }}" > reguid-out/summary.md || rc=$?
+          python3 -I tests/kernel/reguid_check.py reguid-out "${{ matrix.image }}, ${{ matrix.sector }}-byte sectors" \
+            > reguid-out/summary.md || rc=$?
           cat reguid-out/summary.md >> "$GITHUB_STEP_SUMMARY"
           exit $rc
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: reguid-rig-${{ matrix.image }}
+          name: reguid-rig-${{ matrix.image }}-${{ matrix.sector }}
           path: reguid-out/
           retention-days: 30
