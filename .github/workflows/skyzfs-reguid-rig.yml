@@ -27,9 +27,22 @@ name: skyzfs-reguid-rig
 # ublk device of 4096-byte sectors, where ZFS picks ashift 12 and the
 # tool's O_DIRECT I/O must be aligned to 4096).
 #
-# Dispatch; a push of the rig's files to a testing branch runs
-# ubuntu-26.04 alone, both layouts.
+# Dispatch; a pull request that touches the launcher or the rig, and a
+# push of those files to a testing branch, run ubuntu-26.04 alone, both
+# layouts.
 on:
+  # A change to the launcher or to the rig runs it (#232's review, D6):
+  # launch_isolation and launcher_tests are what judge the launcher.
+  pull_request:
+    paths:
+      - tests/kernel/reguid*
+      - tests/kernel/test_reguid*
+      - tests/kernel/blktrace.sh
+      - bins/skyzfs-reguid-launch/**
+      - tests/lib/lim.sh
+      - tests/lib/net-try.sh
+      - tests/lib/apt-fallback.sh
+      - .github/workflows/skyzfs-reguid-rig.yml
   workflow_dispatch:
     inputs:
       tool_ref:
@@ -149,6 +162,24 @@ jobs:
           (cd "$src" && cargo build --release --locked -p skyzfs-reguid-launch)
           cp "$src/target/release/skyzfs-reguid-launch" "$RUNNER_TEMP/reguid-build/"
           echo "launcher from ${AGENT_REF:-the checkout}" >> reguid-out/tool-ref.txt
+          echo "$src" > "$RUNNER_TEMP/launcher-src"
+      - name: The launcher's own tests, as root
+        # bins/skyzfs-reguid-launch/tests/in_namespace.rs: the refusals of
+        # ids and descriptors and the tool's end with a killed launcher,
+        # which the probe does not show (#232's review, D6). They are
+        # ignored tests (root and namespaces); the judge's line
+        # launcher_tests wants as many passed as the file has.
+        run: |
+          src=$(cat "$RUNNER_TEMP/launcher-src")
+          grep -c '#\[ignore' "$src/bins/skyzfs-reguid-launch/tests/in_namespace.rs" \
+            > reguid-out/launcher-tests.count || true
+          rc=0
+          sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "CARGO_TARGET_DIR=$RUNNER_TEMP/launcher-tests" \
+            sh -c "cd '$src' && timeout 900 cargo test --locked -p skyzfs-reguid-launch --test in_namespace -- --ignored" \
+            > reguid-out/launcher-tests.txt 2>&1 || rc=$?
+          echo "$rc" > reguid-out/launcher-tests.rc
+          tail -n 30 reguid-out/launcher-tests.txt
       - name: Step 1, the userland trials
         run: |
           b="$RUNNER_TEMP/reguid-build"

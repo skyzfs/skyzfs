@@ -61,8 +61,16 @@ is imported under a sync-write load, on loop devices of 512-byte or
   parent-death signal; the loopback device alone, down (a network
   namespace of its own). A verdict on the launcher; a probe that did
   not run or printed no line of one of these is ERROR. Not shown here:
-  the IPC namespace, and the launcher's refusals. Before M3.5 the rig
-  made this isolation itself (a chroot), and the line was its premise.
+  the IPC namespace, and the launcher's refusals (launcher_tests). Before
+  M3.5 the rig made this isolation itself (a chroot), and the line was
+  its premise.
+- launcher_tests: the launcher's own tests, run as root by the workflow
+  (bins/skyzfs-reguid-launch/tests/in_namespace.rs, ignored tests): the
+  ids that are not the tool's and a standard descriptor that is not a
+  pipe or the null device refused, the tool ended with a killed
+  launcher, what the tool sees inside. Every ignored test the file has
+  (launcher-tests.count) passed: FAILED when one failed or fewer
+  passed, ERROR when they did not build or run (#232's review, D6).
 - ctl_isolation: the same probe run on the host as root, without the
   launcher, with the same descriptor 3: the judge of launch_isolation
   must find it wrong on each of CTL_ISOLATION (CAUGHT), so that each
@@ -955,6 +963,7 @@ class Judge:
         self.add('probe_lost', 'ERROR' if lost else 'ok',
                  '; '.join(lost[:3]) if lost else 'no lost events')
         self.isolation()
+        self.launcher_tests()
 
         # The tool, alone.
         crc = read_int(self.p('config.rc'))
@@ -1075,6 +1084,32 @@ class Judge:
             why = 'ashift %s on 4096-byte sectors, not 12' % ' '.join(ashift)
         self.add('premise_layout', 'ERROR' if why else 'ok', why or '%s-byte sectors on %d devices, ashift %s'
                  % (sector, len(getss), ' '.join(ashift)))
+
+    def launcher_tests(self):
+        """launcher_tests: the launcher's own tests as root
+        (in_namespace.rs, run by the workflow): every ignored test of the
+        file passed."""
+        rc = read_int(self.p('launcher-tests.rc'))
+        want = read_int(self.p('launcher-tests.count'))
+        text = read(self.p('launcher-tests.txt'))
+        if rc is None or want is None or text is None or want < 1:
+            self.add('launcher_tests', 'ERROR', 'the launcher\'s tests did not run (launcher-tests.rc, .count, .txt)')
+            return
+        results = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed;', text, re.M)
+        failed = re.findall(r'^test (\S+) \.\.\. FAILED$', text, re.M)
+        if len(results) != 1:
+            self.add('launcher_tests', 'ERROR', 'ended %d with %d result lines: %s'
+                     % (rc, len(results), ' '.join(text.split()[-30:])))
+            return
+        word, passed, nfail = results[0][0], int(results[0][1]), int(results[0][2])
+        said = '%d of the file\'s %d passed, %d failed%s' % (passed, want, nfail,
+                                                             ': ' + ' '.join(failed) if failed else '')
+        if word == 'ok' and rc == 0 and passed == want and nfail == 0:
+            self.add('launcher_tests', 'ok', said)
+        elif word == 'FAILED' or nfail or passed < want:
+            self.add('launcher_tests', 'FAILED', said + ' (exit %d)' % rc)
+        else:
+            self.add('launcher_tests', 'ERROR', said + ' (exit %d)' % rc)
 
     def isolation(self):
         """launch_isolation: the probe's lines through the launcher;

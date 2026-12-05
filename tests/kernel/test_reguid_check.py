@@ -109,6 +109,17 @@ def probe_text(root='rw,nosuid,nodev', nnp=1, opened=(), pid='1 ppid 0', uid='65
             + 'env %d\npdeathsig %d\nnetifs %s\n' % (env, pdeathsig, netifs))
 
 
+# cargo test's output for the launcher's ignored tests, as the workflow keeps it.
+LAUNCHER_TESTS = (
+    '   Compiling skyzfs-reguid-launch v0.1.0\n    Finished `test` profile\n'
+    '     Running tests/in_namespace.rs (target/debug/deps/in_namespace-0f)\n\nrunning 4 tests\n'
+    'test ids_that_are_not_the_tools_own_are_refused ... ok\n'
+    'test a_standard_descriptor_that_is_not_a_pipe_or_the_null_device_is_refused ... ok\n'
+    'test the_tool_ends_when_its_launcher_is_killed ... ok\n'
+    'test the_tool_runs_as_pid_1_with_nothing_but_its_files_and_no_capability ... ok\n\n'
+    'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s\n\n')
+
+
 # The probe on the host, as root, without the launcher: ctl_isolation's.
 HOST_PROBE = probe_text(root='rw', nnp=0, opened=('/proc/self/status', '/dev/null'), pid='3801 ppid 3790',
                         uid='0 0 0', gid='0 0 0', fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe'), (3, 'dir')),
@@ -181,6 +192,9 @@ class Facts:
         self.write('neg-probe.txt', HOST_PROBE)
         self.write('neg-probe.rc', '0\n')
         self.write('tool-ids.txt', TOOL_IDS + '\n')
+        self.write('launcher-tests.txt', LAUNCHER_TESTS)
+        self.write('launcher-tests.rc', '0\n')
+        self.write('launcher-tests.count', '4\n')
         self.write('layout.txt', layout_text())
         self.write('ftrace.txt', trace_line('skyzfs-reguid', 400, '7,5')
                    + trace_line('reguid', 402, '7,5')
@@ -320,7 +334,7 @@ class TestJudge(unittest.TestCase):
         j, lines, code = self.f.judge()
         self.assertEqual(code, 0, j.lines)
         for k in ('trials_exit', 'premise_log_busy', 'premise_probe_sees_clone',
-                  'launch_isolation', 'premise_layout', 'premise_strace_follows', 'probe_lost',
+                  'launch_isolation', 'launcher_tests', 'premise_layout', 'premise_strace_follows', 'probe_lost',
                   'strace_fd_devices', 'tool_opens',
                   'tool_exit', 'strace_names_original', 'probe_original',
                   'orig_online_after_tool', 'orig_vdev_events_tool', 'clone_import',
@@ -754,6 +768,42 @@ class TestJudge(unittest.TestCase):
             f.write('tool-ids.txt', '65534:65534\n')
             _, lines, code = f.judge()
             self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), 'not the ids the rig gave')
+        finally:
+            f.close()
+
+    def test_launcher_tests(self):
+        _, lines, _ = self.f.judge()
+        self.assertEqual(lines['launcher_tests'], ('ok', "4 of the file's 4 passed, 0 failed"))
+        one = LAUNCHER_TESTS.replace('killed ... ok', 'killed ... FAILED').replace(
+            'test result: ok. 4 passed; 0 failed', 'test result: FAILED. 3 passed; 1 failed')
+        cases = {'one failed': ({'launcher-tests.txt': one, 'launcher-tests.rc': '101\n'}, 'FAILED', 1),
+                 'fewer than the file has': ({'launcher-tests.count': '5\n'}, 'FAILED', 1),
+                 'ok with exit 1': ({'launcher-tests.rc': '1\n'}, 'ERROR', 2),
+                 'did not build': ({'launcher-tests.txt': 'error[E0425]: cannot find value\n',
+                                    'launcher-tests.rc': '101\n'}, 'ERROR', 2),
+                 'no count': ({'launcher-tests.count': None}, 'ERROR', 2),
+                 'a count of 0': ({'launcher-tests.count': '0\n'}, 'ERROR', 2),
+                 'no output': ({'launcher-tests.txt': None}, 'ERROR', 2),
+                 'no exit': ({'launcher-tests.rc': None}, 'ERROR', 2)}
+        for name, (files, want, code) in cases.items():
+            with self.subTest(case=name):
+                f = Facts()
+                try:
+                    for fn, t in files.items():
+                        if t is None:
+                            f.remove(fn)
+                        else:
+                            f.write(fn, t)
+                    _, lines, got = f.judge()
+                    self.assertEqual((lines['launcher_tests'][0], got), (want, code), lines['launcher_tests'])
+                finally:
+                    f.close()
+        f = Facts()
+        try:
+            f.write('launcher-tests.txt', one)
+            f.write('launcher-tests.rc', '101\n')
+            _, lines, _ = f.judge()
+            self.assertIn('the_tool_ends_when_its_launcher_is_killed', lines['launcher_tests'][1])
         finally:
             f.close()
 
