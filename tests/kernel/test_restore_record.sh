@@ -41,23 +41,37 @@ is "rlater: the log device is let go after the export" \
 # restore and the browse each between two captures of node A, then
 # rec_c's controls, then the writer ends before the export, and the
 # escape case is last, after node A's captures.
-is "restore_main: the writer, node A's devices, the points, m0, the restore, m1, the browse, m2, the controls, the writer's end, the escape case" \
-    "$(order_of restore_main '^    (restore_writer|restore_nodea|python3 -I .* points|cstate|restore_run|restore_c_controls|restore_writer_end|restore_escape)')" \
-    "restore_writer restore_nodea python3 cstate restore_run cstate restore_run cstate restore_c_controls restore_writer_end restore_escape "
+is "restore_main: the writer, node A's devices, the points, the altroots' directory and its premise, m0, the restore, m1, the browse, m2, the controls, the writer's end, the cases" \
+    "$(order_of restore_main '^    (restore_writer|restore_nodea|python3 -I .* points|rm -rf -- "\$RESTORE_ALTS"|mkdir -m 0700 "\$RESTORE_ALTS"|bar_premise|echo "\$RESTORE_ALTS"|cstate|restore_run|restore_c_controls|restore_writer_end|restore_escape|restore_dotdot)')" \
+    "restore_writer restore_nodea python3 rm mkdir bar_premise echo cstate restore_run cstate restore_run cstate restore_c_controls restore_writer_end restore_escape restore_dotdot "
+is "the altroots' directory is root's own, out of the runner's workspace" \
+    "$(grep -c '^RESTORE_ALTS=/root/skz-alts$' "$SCRIPT")" 1
+is "bar_premise: the directory root's, 0700 and no link; each directory above root's with no group or other write, or sticky; else the rig's error" \
+    "$(body_of bar_premise | grep -cE '"\$\(stat -c .%u %a. "\$d"\)" != "0 700"|\[ "\$o" != 0 \] \|\| \{ \[ \$\(\(8#\$m & 8#022\)\) != 0 \] && \[ \$\(\(8#\$m & 8#1000\)\) = 0 \]; \}|rig_error')" 4
 # The escape case (the lead's case on #230 at 1960f5b): each child is
 # unmounted on node A before its place becomes the link, so node A never
 # mounts through it; esc/b's link is absolute, to the host's directory;
 # ein/c's relative, inside; the publish of T2, node B's row, the facts,
 # then the restore and the browse, each with no pause points.
-is "restore_escape: the members and their links, then the publish, node B's row, the facts, the restore, the browse" \
-    "$(order_of restore_escape '^    (z 60 zfs (create|unmount)|rmdir|ln -s|mkdir \"\$MNT|acmd|if ! snaprow|printf|restore_run)')" \
-    "z z z rmdir ln z mkdir z z rmdir ln acmd snaprow printf restore_run restore_run "
+is "restore_escape: the members and their links, then the publish, then the restore and the browse" \
+    "$(order_of restore_escape '^    (z 60 zfs (create|unmount)|rmdir|ln -s|mkdir \"\$MNT|publish_case|    restore_run)')" \
+    "z z z rmdir ln z mkdir z z rmdir ln publish_case restore_run restore_run "
+is "publish_case: the publish, its snapshot from the trace, node B's row, the case's facts" \
+    "$(order_of publish_case '^    (acmd|CASE_T=\$\(awk|if ! snaprow|printf)')" \
+    "acmd CASE_T=\$(awk snaprow printf "
+is "publish_case: a publish that fails or that node B does not find is a verdict, and no run follows" \
+    "$(body_of publish_case | grep -cE '^        verdict "publish_\$c" |^        CASE_T=""$')" 4
+is "restore_dotdot: esc/b a directory again, dd/l a link to the host's sub, dd/c at DD/l/../m, hf/c a file, hl/c a dangling link, all unmounted, before the publish" \
+    "$(order_of restore_dotdot '^    (rm -- "\$MNT/esc/b"|mkdir "\$MNT/esc/b"|ln -s|z 60 zfs create|: > "\$MNT/hf/c"|got=|publish_case|    restore_run)')" \
+    "rm mkdir z ln z z z : z z ln got=\$(zfs publish_case restore_run restore_run "
+is "restore_dotdot: the children as made, or the rig's error" \
+    "$(body_of restore_dotdot | grep -cE '^    \[ "\$got" = "\$MNT/dd/l/\.\./m no \$MNT/hf/c no \$MNT/hl/c no " \]|^        \|\| rig_error "the dotdot case.s children are not as made')" 2
+is "restore_dotdot: the restore into skzg, the browse of the heads into skzh, neither paused" \
+    "$(body_of restore_dotdot | grep -cE '^        restore_run restore-dd restore skzg "\$CASE_T"$|^        restore_run head-dd browse skzh "\$CASE_T" --head$|^        : > "\$CDIR/points-(restore|head)-dd.txt"$')" 4
 is "restore_escape: esc/b a link to the host's directory, ein/c a relative link to real" \
     "$(body_of restore_escape | grep -cE '^    ln -s "\$ESC_HOST" "\$MNT/esc/b"|^    ln -s real "\$MNT/ein/c"|^    z 60 zfs unmount "\$POOL/(esc/b|ein/c)"$')" 4
 is "restore_escape: the restore into skze, the browse into skzf, neither paused, and the host's directory empty first" \
-    "$(body_of restore_escape | grep -cE '^    restore_run restore-esc restore skze "\$t2"$|^    restore_run browse-esc browse skzf "\$t2"$|^    : > "\$CDIR/points-(restore|browse)-esc.txt"$|^    rm -rf -- "\$ESC_HOST"$')" 5
-is "restore_escape: a publish that fails or that node B does not find is a verdict, and no run follows" \
-    "$(body_of restore_escape | grep -cE '^        verdict publish_esc ')" 2
+    "$(body_of restore_escape | grep -cE '^        restore_run restore-esc restore skze "\$CASE_T"$|^        restore_run browse-esc browse skzf "\$CASE_T"$|^        : > "\$CDIR/points-(restore|browse)-esc.txt"$|^    rm -rf -- "\$ESC_HOST"$')" 5
 is "restore_run: the escape case's look at the host's directory before the cleanup" \
     "$(order_of restore_run '^    (\[ -z "\$ESC_HOST" \]|restore_clean)')" \
     "[ restore_clean "
@@ -72,6 +86,10 @@ is "restore_run: the driver runs the agent paused and traced, with a clone, work
     "$(body_of restore_run | grep -cE 'drive "\$CDIR" "\$label" "\$CDIR/points-\$label.txt" trace --|--clone "\$NAME-\$label" --pool "\$pool" --altroot "\$alt" --work "\$work"')" 2
 is "restore_run: a cleanup that leaves the pool imported is the rig's error" \
     "$(body_of restore_run | grep -c '|| rig_error "the \$label.s cleanup left \$pool imported')" 1
+is "restore_run: the altroot a new directory of the run's own in the private directory" \
+    "$(body_of restore_run | grep -cE 'alt=\$RESTORE_ALTS/\$1 |^    mkdir "\$alt" \|\| rig_error')" 2
+is "restore_run: options after T go to the agent" \
+    "$(body_of restore_run | grep -cE '^    shift 4$|^    extra\+=\("\$@"\)$|^        "\$\{extra\[@\]\}" > "\$CDIR/\$label.drive" 2>&1')" 3
 is "restore_run: a restore gets a preallocated log of its own" \
     "$(body_of restore_run | grep -c 'fallocate -l 256M "\$WORK/ralog-\$label.img"')" 1
 is "restore_clean: what the check reads is kept, then the mounts, the export, the serve, the work directory" \

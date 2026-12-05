@@ -105,15 +105,26 @@ says so; it is still exit 2 here.
   d_browse_logs_removed, d_browse_readonly, d_browse_live (no live
   dataset mounted), d_browse_mounts (each member's @T, by GUID, mounted
   read-only at its place at T, and nothing else) and d_browse_content;
-- the escape case, after the controls of rec_c, in a publish of its own
-  (snap/T2): esc holds b, an absolute link to a directory of the host,
-  and esc/b's mount point lies beneath it; ein holds c, a relative link
-  to its own directory, and ein/c's mount point lies beneath it.
-  d_escape_restore and d_escape_browse: the run ended 1 with the
-  agent's words on esc/b, esc and ein/c are mounted where their places
-  lie with their links followed (ein/c comes before esc/b in the mount
-  order), esc/b is not, and nothing was made in or mounted on the
-  host's directory;
+- every run's altroot in one private directory (alts.txt), root's and
+  0700 under directories only root can write in, as the agent's bar
+  asks (design §5.4);
+- the cases after the controls of rec_c, each in a publish of its own
+  (CASES). snap/T2: esc holds b, an absolute link to a directory of the
+  host, and esc/b's mount point lies beneath it; ein holds c, a
+  relative link to its own directory, and ein/c's mount point lies
+  beneath it. d_escape_restore and d_escape_browse: the run ended 1
+  with the agent's words on esc/b, esc and ein/c are mounted where
+  their places lie with their links followed (ein/c comes before esc/b
+  in the mount order), esc/b is not, the restore names what it left
+  mounted, and nothing was made in or mounted on the host's directory.
+  snap/T3 (esc/b's place a directory again): dd/c's mount point is DD/l/../m with l an
+  absolute link to the host's sub; d_dotdot_restore as d_escape_restore
+  for dd/c, which leads to the host's m. d_head_unplaced: the browse of
+  T3's heads (--head) ends 0, skips hf/c (a file at its place) and hl/c
+  (a dangling link) and no other, and mounts dd/c at its place by text;
+- the bar (BARS), after the controls: d_bar_restore (the altroot's
+  parent 0750) and d_bar_browse (its parent private, the one above 0777
+  and not sticky) each end 5 before any step, import, mount or clone;
 - rec_c (design §9 (c), by the lead's ruling a verdict): node A beside
   the restore and the browse, from node A's state before the restore
   (capture m0), after the restore's cleanup (m1) and after the
@@ -1303,13 +1314,29 @@ def browse_lines(f, r, pool):
     return lines
 
 
-# The escape case (restore-record.sh's restore_escape, the lead's case on
-# #230 at 1960f5b): snap/T2 holds esc, with b an absolute link to a
-# directory of the host, and esc/b beneath it; and the control ein, with
-# c a relative link to its own directory real, and ein/c beneath it.
+# The cases after the controls of rec_c, each in a publish of its own
+# (restore-record.sh's restore_escape and restore_dotdot), whose runs must
+# refuse a mount point that leads out of the altroot with its links
+# followed. snap/T2 (esc): esc holds b, an absolute link to a directory
+# of the host, and esc/b lies beneath it; the control ein holds c, a
+# relative link to its own directory real, and ein/c lies beneath it.
+# snap/T3 (dd): dd holds l, an absolute link to the host's sub, and
+# dd/c's mount point is DD/l/../m, the host's m with the link followed
+# before the dots; hf/c's place is a file in hf and hl/c's a dangling
+# link in hl, for the browse of the heads.
 
-ESCAPE = re.compile(r'(\S+): its mount point (\S+) is (\S+) with its links followed, '
-                    r'not under the altroot (\S+); it was not mounted, nor anything after it in the order')
+REFUSED = re.compile(r'(\S+): its mount point (\S+) is (\S+) with its links followed, '
+                     r'not under the altroot (\S+); it was not mounted, nor anything after it in the order')
+LEFT = re.compile(r'; mounted before it and left mounted: (.*?); the members after it in the order keep canmount=off')
+# CASE -> what its refusing runs must show: the member refused, its mount
+# point under node A's, where it leads under the host's directory, the
+# members mounted before it with where they lie under node A's mount
+# point, and what the host's directory holds.
+CASES = {
+    'esc': {'member': 'esc/b', 'place': '/esc/b', 'real': '',
+            'mounted': (('esc', '/esc'), ('ein/c', '/ein/real')), 'entries': []},
+    'dd': {'member': 'dd/c', 'place': '/dd/l/../m', 'real': '/m', 'mounted': (('dd', '/dd'),), 'entries': ['sub']},
+}
 
 
 def read_host(text):
@@ -1322,64 +1349,145 @@ def read_host(text):
     return alt[0], [v for k, v in rows if k == 'entry'], [v for k, v in rows if k == 'mount']
 
 
-def escape_judge(kind, e, r, host, pool):
-    """What the escape run of KIND (restore, browse) into POOL did wrong:
-    [] when it ended 1 with the agent's words on esc/b, esc and ein/c
-    mounted where they lie with their links followed, esc/b not, and
-    nothing in or on the host's directory. E is esc.tsv's, R run_files',
-    HOST read_host's."""
-    alt_real, entries, on_host = host
-    bad = []
-    if r['rc'] != 1:
-        bad.append(f'exit {r["rc"]}, want 1: {flat(r["err"])[-300:]}')
-    who = f'{pool}/esc/b' if kind == 'restore' else f'{e["nodea"]}/esc/b'
-    want = (who, r['seen']['alt'].rstrip('/') + e['mnt'] + '/esc/b', e['host'], alt_real)
-    got = ESCAPE.findall(r['err'])
-    if got != [want]:
-        bad.append(f'the agent\'s words {got}, want {[want]}')
-    mounts = {s: mp for s, mp, _o in r['seen']['mounts']}
+def mount_of(kind, mounts, pool, n):
+    """The source of member N in the run's MOUNTS ({source: place}): the
+    dataset in a restore, its one snapshot in a browse of snapshots."""
+    if kind != 'browse':
+        return f'{pool}/{n}' if f'{pool}/{n}' in mounts else None
+    at = [s for s in mounts if s.startswith(f'{pool}/{n}@')]
+    return at[0] if len(at) == 1 else None
 
-    def source(n):
-        if kind == 'restore':
-            return f'{pool}/{n}' if f'{pool}/{n}' in mounts else None
-        at = [s for s in mounts if s.startswith(f'{pool}/{n}@')]
-        return at[0] if len(at) == 1 else None
-    for n, place in (('esc', '/esc'), ('ein/c', '/ein/real')):
-        s, mp = source(n), alt_real + e['mnt'] + place
-        if s is None or mounts[s] != mp:
-            bad.append(f'{n}: {s and mounts[s] or "not mounted"}, want mounted at {mp}')
-    bad += [f'esc/b mounted: {s} at {mp}' for s, mp in sorted(mounts.items())
-            if s == f'{pool}/esc/b' or s.startswith(f'{pool}/esc/b@')]
+
+def host_untouched(e, host, mounts, entries):
+    """What was made in or mounted on the host's directory beyond the
+    case's own ENTRIES."""
+    _alt, got, on_host = host
     h = e['host'].rstrip('/')
-    bad += [f'on the host\'s directory: {s} at {mp}' for s, mp in sorted(mounts.items())
-            if mp == h or mp.startswith(h + '/')]
+    bad = [f'on the host\'s directory: {s} at {mp}' for s, mp in sorted(mounts.items())
+           if mp == h or mp.startswith(h + '/')]
     bad += [f'mounted on the host\'s directory: {m}' for m in on_host]
-    bad += [f'made in the host\'s directory: {x}' for x in entries]
+    if sorted(got) != sorted(entries):
+        bad.append(f'the host\'s directory holds {sorted(got)}, want {sorted(entries)}')
     return bad
 
 
-def escape_lines(cdir, text_of, verdicts):
-    """The escape case's lines: d_escape_restore, d_escape_browse."""
-    keys = ('d_escape_restore', 'd_escape_browse')
-    if not os.path.exists(os.path.join(cdir, 'esc.tsv')):
-        if any(p == 'publish_esc' for p, _t in verdicts):
-            return [(k, 'NA', 'not run: snap/T2 was not published (course_publish_esc)') for k in keys]
-        raise RigError('no esc.tsv: the course did not run the escape case')
-    e = dict(tsv(text_of('esc.tsv'), 2))
-    if sorted(e) != ['host', 'mnt', 'nodea', 't2']:
-        raise RigError(f'esc.tsv not t2, mnt, host and nodea: {sorted(e)}')
+def refusal_judge(case, kind, e, r, host, pool):
+    """What the refusing run of KIND (restore, browse) of CASE into POOL
+    did wrong: [] when it ended 1 with the agent's words on the member
+    (the clone's name in a restore, node A's in a browse; the mount point
+    under the altroot as given, as ZFS has it; where it leads and the
+    altroot with their links followed), the members before it mounted
+    where they lie with their links followed, the member not mounted, and
+    nothing more in or on the host's directory. A restore also names what
+    it left mounted, which is what the pool has mounted. E is CASE.tsv's,
+    R run_files', HOST read_host's."""
+    c, alt_real = CASES[case], host[0]
+    bad = []
+    if r['rc'] != 1:
+        bad.append(f'exit {r["rc"]}, want 1: {flat(r["err"])[-300:]}')
+    who = f'{pool}/{c["member"]}' if kind == 'restore' else f'{e["nodea"]}/{c["member"]}'
+    want = (who, r['seen']['alt'].rstrip('/') + e['mnt'] + c['place'], e['host'] + c['real'], alt_real)
+    got = REFUSED.findall(r['err'])
+    if got != [want]:
+        bad.append(f'the agent\'s words {got}, want {[want]}')
+    mounts = {s: mp for s, mp, _o in r['seen']['mounts']}
+    for n, place in c['mounted']:
+        s, mp = mount_of(kind, mounts, pool, n), alt_real + e['mnt'] + place
+        if s is None or mounts[s] != mp:
+            bad.append(f'{n}: {s and mounts[s] or "not mounted"}, want mounted at {mp}')
+    m = c['member']
+    bad += [f'{m} mounted: {s} at {mp}' for s, mp in sorted(mounts.items())
+            if s == f'{pool}/{m}' or s.startswith(f'{pool}/{m}@')]
+    if kind == 'restore':
+        left = LEFT.findall(r['err'])
+        up = sorted(s for s in mounts if '@' not in s)
+        if len(left) != 1 or sorted(left[0].split()) != (up or ['none']):
+            bad.append(f'left mounted as said {left}, as seen {up}')
+    return bad + host_untouched(e, host, mounts, c['entries'])
+
+
+def unplaced(out):
+    """The members a browse of the heads skipped (fact browse_unplaced
+    NAME WHY)."""
+    return sorted(p[2] for p in (ln.split(None, 3) for ln in out.splitlines())
+                  if len(p) == 4 and p[0] == 'fact' and p[1] == 'browse_unplaced')
+
+
+def head_judge(e, r, host, pool):
+    """What the browse of the heads of snap/T3 did wrong: [] when it ended
+    0, skipped hf/c (a file at its place) and hl/c (a dangling link) and
+    no other, mounted dd/c at its place with the dots taken off by text
+    (the browse's own target, which does not pass through l), and left
+    the host's directory as made."""
+    alt_real = host[0]
+    bad = [] if r['rc'] == 0 else [f'exit {r["rc"]}, want 0: {flat(r["err"])[-300:]}']
+    want = sorted(f'{e["nodea"]}/{n}' for n in ('hf/c', 'hl/c'))
+    if unplaced(r['out']) != want:
+        bad.append(f'unplaced {unplaced(r["out"])}, want {want}')
+    mounts = {s: mp for s, mp, _o in r['seen']['mounts']}
+    mp = alt_real + e['mnt'] + '/dd/m'
+    if mounts.get(f'{pool}/dd/c') != mp:
+        bad.append(f'dd/c: {mounts.get(f"{pool}/dd/c", "not mounted")}, want mounted at {mp}')
+    return bad + host_untouched(e, host, mounts, CASES['dd']['entries'])
+
+
+# CASE -> its lines: (line, kind, label, pool).
+CASE_RUNS = {
+    'esc': (('d_escape_restore', 'restore', 'restore-esc', 'skze'),
+            ('d_escape_browse', 'browse', 'browse-esc', 'skzf')),
+    'dd': (('d_dotdot_restore', 'restore', 'restore-dd', 'skzg'),
+           ('d_head_unplaced', 'head', 'head-dd', 'skzh')),
+}
+
+
+def case_lines(case, cdir, text_of, verdicts):
+    """The lines of CASE's runs; NA where its publish was a verdict."""
+    keys = [k for k, *_x in CASE_RUNS[case]]
+    if not os.path.exists(os.path.join(cdir, f'{case}.tsv')):
+        if any(p == f'publish_{case}' for p, _t in verdicts):
+            return [(k, 'NA', f'not run: the case {case} was not published (course_publish_{case})') for k in keys]
+        raise RigError(f'no {case}.tsv: the course did not run the case {case}')
+    e = dict(tsv(text_of(f'{case}.tsv'), 2))
+    if sorted(e) != ['host', 'mnt', 'nodea', 't']:
+        raise RigError(f'{case}.tsv not t, mnt, host and nodea: {sorted(e)}')
     lines = []
-    for key, kind, label, pool in ((keys[0], 'restore', 'restore-esc', 'skze'),
-                                   (keys[1], 'browse', 'browse-esc', 'skzf')):
+    for key, kind, label, pool in CASE_RUNS[case]:
         r = run_files(cdir, label)
         if r['seen'] is None:
             raise RigError(f'no seen-{label}.json: the look at the {label}\'s pool failed')
-        bad = escape_judge(kind, e, r, read_host(text_of(f'host-{label}.tsv')), pool)
-        lines.append((key, 'FAILED', '; '.join(bad)) if bad else
-                     (key, 'ok', f'snap/{e["t2"]}: exit 1 at {pool}\'s esc/b, its place a link to {e["host"]}; '
-                                 f'esc and the control ein/c (a link inside) mounted; nothing in or on the host\'s '
-                                 f'directory'))
+        host = read_host(text_of(f'host-{label}.tsv'))
+        if kind == 'head':
+            bad, good = head_judge(e, r, host, pool), 'exit 0; hf/c and hl/c unplaced; dd/c at its place by text'
+        else:
+            c = CASES[case]
+            bad = refusal_judge(case, kind, e, r, host, pool)
+            good = (f'exit 1 at {pool}\'s {c["member"]}, its place leading to {e["host"]}{c["real"]}; '
+                    f'{" and ".join(n for n, _p in c["mounted"])} mounted before it; the host\'s directory as made')
+        lines.append((key, 'FAILED', '; '.join(bad)) if bad else (key, 'ok', f'snap/{e["t"]}: {good}'))
     return lines
+
+
+# The bar on the altroot's parent (design §5.4): a restore whose altroot's
+# parent is 0750, and a browse whose altroot's parent is private but
+# whose parent above is 0777 and not sticky, must each be refused (exit
+# 5) before anything: no step, no pool imported, nothing mounted, no
+# clone served.
+BARS = (('d_bar_restore', 'restore', 'bar-restore', 'skzd0'),
+        ('d_bar_browse', 'browse', 'bar-browse', 'skzd1'))
+
+
+def bar_judge(kind, r, cdir, label):
+    bad = [] if r['rc'] == 5 else [f'exit {r["rc"]}, want 5: {flat(r["err"])[-300:]}']
+    got, _b = steps(r['out'], RESTORE_STEPS if kind == 'restore' else BROWSE_STEPS)
+    if got:
+        bad.append(f'steps run: {" ".join(s for s, *_x in got)}')
+    s = r['seen']
+    if (s.get('datasets') if kind == 'restore' else s.get('readonly') != 'not imported'):
+        bad.append('the pool was imported')
+    bad += [f'mounted: {src} at {mp}' for src, mp, _o in s['mounts']]
+    bad += [f'the clone was served ({label}-{f})' for f in ('serve.out', 'serve.err')
+            if os.path.exists(os.path.join(cdir, f'{label}-{f}'))]
+    return bad
 
 
 # rec_c: node A beside the restore and the browse.
@@ -1644,13 +1752,30 @@ class Node:
         if missing:
             raise RigError(f'{" ".join(missing)} must be set')
         self.e, self.cdir, self.name = e, cdir, name
-        with open(os.path.join(cdir, 'work.txt')) as fh:
-            self.work = fh.read().strip()
-        if not self.work.startswith('/'):
-            raise RigError('work.txt names no absolute directory')
+        for key, fn in (('work', 'work.txt'), ('alts', 'alts.txt')):
+            with open(os.path.join(cdir, fn)) as fh:
+                setattr(self, key, fh.read().strip())
+            if not getattr(self, key).startswith('/'):
+                raise RigError(f'{fn} names no absolute directory')
 
-    def go(self, cmd, label, pool, t, extra, points):
-        alt = os.path.join(self.cdir, f'alt-{label}')
+    def bar_alt(self, label):
+        """An altroot the agent must refuse (BARS), beside the course's
+        private directory: under a parent of 0750 for the restore; under
+        a private parent whose own parent is 0777 and not sticky for the
+        browse."""
+        top = os.path.join(os.path.dirname(self.alts), f'skz-{label}')
+        shutil.rmtree(top, ignore_errors=True)
+        os.mkdir(top)
+        if label == 'bar-restore':
+            os.chmod(top, 0o750)
+            return os.path.join(top, 'alt')
+        os.chmod(top, 0o777)
+        os.mkdir(os.path.join(top, 'd'))
+        os.chmod(os.path.join(top, 'd'), 0o700)
+        return os.path.join(top, 'd', 'alt')
+
+    def go(self, cmd, label, pool, t, extra, points, alt=None):
+        alt = alt or os.path.join(self.alts, label)
         work = os.path.join(self.work, f'ra-{label}')
         os.makedirs(alt, exist_ok=True)
         args = [self.e['CUT_AGENT'], cmd, '--endpoint', self.e['SKZ_S3_ENDPOINT'], '--bucket',
@@ -1737,8 +1862,10 @@ def main(argv=None):
         b = run_files(cdir, 'browse')
         for line in browse_lines(f, b, 'skzb'):
             put(*line)
-        for line in escape_lines(cdir, text_of, read_verdicts(os.path.join(cdir, 'verdicts.tsv'))):
-            put(*line)
+        verdicts = read_verdicts(os.path.join(cdir, 'verdicts.tsv'))
+        for case in CASE_RUNS:
+            for line in case_lines(case, cdir, text_of, verdicts):
+                put(*line)
         caps = [capture(cdir, x) for x in ('m0', 'm1', 'm2')]
         lines_c = rec_c_lines(caps, [('restore', r['looks']), ('browse', b['looks'])], a)
         tool = [tool_line(strace_files(os.path.join(cdir, f'{x}-strace'), 'run'), a, x) for x in ('restore', 'browse')]
@@ -1776,6 +1903,10 @@ def main(argv=None):
             else:
                 premise, judged = None, judge_browse(f, c['seen'], pool, c['seen']['alt'])
             put(key, *judge_control(key, c['rc'], c['err'], judged, premise))
+        for key, cmd, label, pool in BARS:
+            c = node.go(cmd, label, pool, t, [], [], alt=node.bar_alt(label))
+            bad = bar_judge(cmd, c, cdir, label)
+            put(key, *(('FAILED', '; '.join(bad)) if bad else ('ok', 'exit 5 before any step, import or mount')))
     except RigError as e:
         if str(e):
             put('rig_error', 'ERROR', str(e))

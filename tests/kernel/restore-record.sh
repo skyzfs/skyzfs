@@ -84,12 +84,15 @@
 #   output) and .drive.rc, seen-LABEL.json and .err (what the pool held
 #   before the cleanup), LABEL-manifest, LABEL-serve.out and .err (kept
 #   from the run's work directory), LABEL.clean (the cleanup's output);
-# - the escape case (restore_escape): esc.tsv (snap/T2's name, node A's
-#   mount point, the host's directory with its links followed, node A's
-#   pool), publish-esc.{out,err,rc}, trace-esc.tsv, snaprow-esc.txt;
-#   for LABEL restore-esc and browse-esc the files of a LABEL above, and
-#   host-LABEL.tsv (the altroot with its links followed, what lies in
-#   the host's directory and what is mounted on it or beneath it);
+# - alts.txt, the private directory the runs' altroots are made in;
+# - for CASE esc (restore_escape, snap/T2) and dd (restore_dotdot,
+#   snap/T3): CASE.tsv (the snapshot's name, node A's mount point, the
+#   host's directory with its links followed, node A's pool),
+#   publish-CASE.{out,err,rc}, trace-CASE.tsv, snaprow-CASE.txt; for
+#   LABEL restore-esc, browse-esc, restore-dd and head-dd the files of a
+#   LABEL above, and host-LABEL.tsv (the altroot with its links
+#   followed, what lies in the host's directory and what is mounted on
+#   it or beneath it);
 # - c-{status,mounts,iostat,writer,events}-N.txt (status and events with
 #   their .rc): node A at capture N, m0, m1, m2, and CTL-b and CTL-a
 #   for each of rec_c's controls CTL.
@@ -363,12 +366,37 @@ RESTORE_LEFT=()
 restore_left() {
     [ "${#RESTORE_LEFT[@]}" = 0 ] || restore_clean "${RESTORE_LEFT[@]}" > /dev/null 2>&1 || true
 }
-# The escape case's directory on the host (restore_escape), looked at by
-# each of its runs before the cleanup.
+# The case's directory on the host (restore_escape, restore_dotdot),
+# looked at by each of its runs before the cleanup.
 ESC_HOST=""
+# The private directory every run's altroot is made in (design §5.4: the
+# agent refuses with exit 5 an altroot whose parent is not its own and
+# 0700, or with a directory above it that another user can write in). A
+# runner's workspace is the user runner's, so the altroots are not under
+# CDIR. restore_check.py's controls read it from CDIR/alts.txt.
+RESTORE_ALTS=/root/skz-alts
+# DIR: what the agent asks of an altroot's parent, as far as owners and
+# modes show it (no ACL is read), holds for DIR, or the rig's error: DIR
+# root's, 0700 and no link; every directory above it root's with no group
+# or other write, or sticky.
+bar_premise() {
+    local d=$1 p o m
+    if [ -L "$d" ] || [ "$(stat -c '%u %a' "$d")" != "0 700" ]; then
+        rig_error "$d is not root's, mode 700 and no link: $(stat -c '%U %a %F' "$d")"
+    fi
+    p=$(dirname "$(realpath "$d")")
+    while :; do
+        read -r o m < <(stat -c '%u %a' "$p")
+        if [ "$o" != 0 ] || { [ $((8#$m & 8#022)) != 0 ] && [ $((8#$m & 8#1000)) = 0 ]; }; then
+            rig_error "$p, above $d, is not root's with no group or other write, nor sticky: $(stat -c '%U %a' "$p")"
+        fi
+        [ "$p" != / ] || break
+        p=$(dirname "$p")
+    done
+}
 # LABEL ALT: what lies in ESC_HOST or is mounted on it or beneath it,
 # and the altroot with its links followed, into CDIR/host-LABEL.tsv
-# (restore_check.py's escape_lines).
+# (restore_check.py's case_lines).
 esc_look() {
     local label=$1 alt=$2 host
     host=$(realpath "$ESC_HOST") || rig_error "realpath of $ESC_HOST failed"
@@ -378,18 +406,20 @@ esc_look() {
         awk -v h="$host" '$2 == h || index($2, h "/") == 1 { print "mount\t" $0 }' /proc/self/mounts
     } > "$CDIR/host-$label.tsv" || rig_error "the look at $ESC_HOST after the $label failed"
 }
-# LABEL CMD POOL T: one run of the agent (restore or browse) on node A's
+# LABEL CMD POOL T [OPTION...]: one run of the agent (restore or browse) on node A's
 # machine, with a clone, a work directory, an altroot and a pool of its
 # own; paused at each point of points-LABEL.txt and traced; what the
 # pool holds once it has ended; its cleanup.
 restore_run() {
-    local label=$1 cmd=$2 pool=$3 t=$4 work=$WORK/ra-$1 alt=$CDIR/alt-$1 rc=0
+    local label=$1 cmd=$2 pool=$3 t=$4 work=$WORK/ra-$1 alt=$RESTORE_ALTS/$1 rc=0
     local extra=()
-    mkdir -p "$alt"
+    shift 4
+    extra+=("$@")
+    mkdir "$alt" || rig_error "mkdir of $alt failed"
     if [ "$cmd" = restore ]; then
         rm -f "$WORK/ralog-$label.img"
         fallocate -l 256M "$WORK/ralog-$label.img" || rig_error "fallocate of the $label's log failed"
-        extra=(--log "$WORK/ralog-$label.img")
+        extra+=(--log "$WORK/ralog-$label.img")
     fi
     RESTORE_LEFT=("$pool" "$work" "$label")
     mark "restore-$label-begin"
@@ -464,6 +494,10 @@ restore_main() {
     # A browse has no looks.
     : > "$CDIR/points-browse.txt"
     echo "$WORK" > "$CDIR/work.txt"
+    rm -rf -- "$RESTORE_ALTS"
+    mkdir -m 0700 "$RESTORE_ALTS" || rig_error "mkdir of $RESTORE_ALTS failed"
+    bar_premise "$RESTORE_ALTS"
+    echo "$RESTORE_ALTS" > "$CDIR/alts.txt"
     mkdir -p "$WORK/crun"
     # The restore and the browse queue an event for each command they
     # run, and rec_c_events reads the window from m0 to m2 in one queue:
@@ -482,6 +516,7 @@ restore_main() {
     restore_c_controls
     restore_writer_end
     restore_escape
+    restore_dotdot
 }
 # The lead's case on #230 at 1960f5b, in a publish of its own after the
 # main runs, since its restore and browse must end 1: esc, whose content
@@ -492,9 +527,8 @@ restore_main() {
 # esc/b (the same depth, and ein before esc), so the control mounts
 # before the run ends. Node A never mounts a child through its link:
 # each is unmounted before its place becomes the link. What the runs
-# must do is restore_check.py's escape_lines.
+# must do is restore_check.py's case_lines.
 restore_escape() {
-    local t2 prc
     ESC_HOST=$WORK/esc-host
     rm -rf -- "$ESC_HOST"
     mkdir -p "$ESC_HOST"
@@ -512,25 +546,83 @@ restore_escape() {
     z 60 zfs unmount "$POOL/ein/c"
     rmdir "$MNT/ein/c" || rig_error "rmdir of $MNT/ein/c failed"
     ln -s real "$MNT/ein/c" || rig_error "the link $MNT/ein/c failed"
-    acmd publish-esc publish --limit-s 600 --trace-points "$CDIR/trace-esc.tsv"
-    prc=$(cat "$CDIR/publish-esc.rc")
-    t2=$(awk -F '\t' 'NF >= 4 && $4 != "" { t = $4 } END { print t }' "$CDIR/trace-esc.tsv" 2>/dev/null)
-    if [ "$prc" != 0 ] || [ -z "$t2" ]; then
-        local why
-        why="the agent's publish of the escape case ended $prc, its trace naming '$t2'"
-        verdict publish_esc "$why: $(tail -n 2 "$CDIR/publish-esc.err")"
-        return 0
+    publish_case esc
+    if [ -n "$CASE_T" ]; then
+        : > "$CDIR/points-restore-esc.txt"
+        : > "$CDIR/points-browse-esc.txt"
+        restore_run restore-esc restore skze "$CASE_T"
+        restore_run browse-esc browse skzf "$CASE_T"
     fi
-    if ! snaprow "$t2" snaprow-esc.txt; then
-        verdict publish_esc "the agent's publish of $t2 ended 0 and node B finds no snap/$t2"
-        return 0
-    fi
-    printf 't2\t%s\nmnt\t%s\nhost\t%s\nnodea\t%s\n' "$t2" "$MNT" "$(realpath "$ESC_HOST")" "$POOL" > "$CDIR/esc.tsv"
-    : > "$CDIR/points-restore-esc.txt"
-    : > "$CDIR/points-browse-esc.txt"
-    restore_run restore-esc restore skze "$t2"
-    restore_run browse-esc browse skzf "$t2"
     ESC_HOST=""
+}
+# #230 at efbfe31, after the escape case, in a publish of its own
+# (snap/T3): esc/b's place is a directory again, so that the only place
+# that leads out is dd/c's (a browse checks every place before its first
+# mount, and a place that leads out ends even a browse of the heads);
+# dd/c comes before esc/b in the mount order all the same. dd holds l, an absolute link to the host's directory
+# sub, and dd/c's mount point is DD/l/../m: DD/m with its dots taken off
+# by text, the host's m with the link followed first, as the kernel and
+# zfs mount take it. Beside it, for the browse of the heads (--head),
+# hf/c's place is a file in hf, and hl/c's a dangling link in hl; in the
+# mount order both come after dd/c. The children are made with -u and
+# never mounted on node A. What the runs must do is restore_check.py's
+# case_lines.
+restore_dotdot() {
+    local got
+    ESC_HOST=$WORK/dd-host
+    rm -rf -- "$ESC_HOST"
+    mkdir -p "$ESC_HOST/sub"
+    rm -- "$MNT/esc/b" || rig_error "rm of the link $MNT/esc/b failed"
+    mkdir "$MNT/esc/b" || rig_error "mkdir of $MNT/esc/b failed"
+    z 60 zfs create "$POOL/dd"
+    ln -s "$ESC_HOST/sub" "$MNT/dd/l" || rig_error "the link $MNT/dd/l failed"
+    z 60 zfs create -u -o mountpoint="$MNT/dd/l/../m" "$POOL/dd/c"
+    z 60 zfs create "$POOL/hf"
+    z 60 zfs create -u "$POOL/hf/c"
+    : > "$MNT/hf/c" || rig_error "the file $MNT/hf/c failed"
+    z 60 zfs create "$POOL/hl"
+    z 60 zfs create -u "$POOL/hl/c"
+    ln -s "$WORK/dd-nowhere" "$MNT/hl/c" || rig_error "the link $MNT/hl/c failed"
+    # The case holds only if ZFS keeps the dots as written and no child
+    # was mounted.
+    got=$(zfs get -H -o value mountpoint,mounted "$POOL/dd/c" "$POOL/hf/c" "$POOL/hl/c" | tr '\n' ' ') \
+        || rig_error "zfs get of the dotdot case's children failed"
+    [ "$got" = "$MNT/dd/l/../m no $MNT/hf/c no $MNT/hl/c no " ] \
+        || rig_error "the dotdot case's children are not as made: $got"
+    publish_case dd
+    if [ -n "$CASE_T" ]; then
+        : > "$CDIR/points-restore-dd.txt"
+        : > "$CDIR/points-head-dd.txt"
+        restore_run restore-dd restore skzg "$CASE_T"
+        restore_run head-dd browse skzh "$CASE_T" --head
+    fi
+    ESC_HOST=""
+}
+# CASE: the agent's publish of node A as it is, for a case of the course
+# (publish-CASE, trace-CASE.tsv), node B's row of it (snaprow-CASE.txt)
+# and CASE.tsv (the snapshot's name, node A's mount point, the host's
+# directory with its links followed, node A's pool); the snapshot's name
+# in CASE_T. A publish that fails, or that node B does not find, is the
+# verdict publish_CASE, and CASE_T is empty.
+CASE_T=""
+publish_case() {
+    local c=$1 prc why
+    acmd "publish-$c" publish --limit-s 600 --trace-points "$CDIR/trace-$c.tsv"
+    prc=$(cat "$CDIR/publish-$c.rc")
+    CASE_T=$(awk -F '\t' 'NF >= 4 && $4 != "" { t = $4 } END { print t }' "$CDIR/trace-$c.tsv" 2>/dev/null)
+    if [ "$prc" != 0 ] || [ -z "$CASE_T" ]; then
+        why="the agent's publish of the case $c ended $prc, its trace naming '$CASE_T'"
+        verdict "publish_$c" "$why: $(tail -n 2 "$CDIR/publish-$c.err")"
+        CASE_T=""
+        return 0
+    fi
+    if ! snaprow "$CASE_T" "snaprow-$c.txt"; then
+        verdict "publish_$c" "the agent's publish of $CASE_T ended 0 and node B finds no snap/$CASE_T"
+        CASE_T=""
+        return 0
+    fi
+    printf 't\t%s\nmnt\t%s\nhost\t%s\nnodea\t%s\n' "$CASE_T" "$MNT" "$(realpath "$ESC_HOST")" "$POOL" \
+        > "$CDIR/$c.tsv"
 }
 rec_rlater() {
     local t
