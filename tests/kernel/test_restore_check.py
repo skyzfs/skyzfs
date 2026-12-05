@@ -1277,7 +1277,7 @@ def case_run(case, label):
         words = (f'skzcut/{member}: the place "/skzcut{place}" has a ".." component, and zfs mount makes each '
                  'prefix of it a directory before it resolves the dots (design §5.4)')
         if kind == 'restore':
-            words = 'mount points outside the altroot: ' + words
+            words = rc.DOTS_RESTORE + words
         err = f'skyzfs-agent: refused: {words}\nskyzfs-agent: To clean up after a restore that did not end done: ...\n'
     elif kind == 'head':
         code = 0
@@ -1383,9 +1383,12 @@ class CaseTests(unittest.TestCase):
                 self.assertNotEqual(self.judge(case, label, plant), [], f'{label}: {name}')
 
     def test_the_restore_names_the_dots_after_its_own_words_and_the_browse_without(self):
-        self.assertNotEqual(self.judge('dd', 'restore-dd', err_plant('mount points outside the altroot: ', '')), [])
+        self.assertNotEqual(self.judge('dd', 'restore-dd', err_plant(rc.DOTS_RESTORE, '')), [])
+        self.assertNotEqual(self.judge('dd', 'restore-dd', err_plant(rc.DOTS_RESTORE,
+                                                                     'mount points outside the altroot: ')), [],
+                            'the words before M3.5b')
         r = case_run('dd', 'browse-dd')
-        self.assertNotIn('mount points outside the altroot', r[3])
+        self.assertNotIn(rc.DOTS_RESTORE, r[3])
 
     def test_each_fault_of_a_refusal_is_caught(self):
         faults = {
@@ -1604,9 +1607,10 @@ class BarTests(unittest.TestCase):
         to = os.path.join(d, 'to')
         os.makedirs(to, exist_ok=True)
         link = os.path.join(d, 'skz-link')
-        err = (f"skyzfs-agent: refused: the altroot's private directory does not keep other users out (design §5.4): "
-               f"{link} is a symbolic link (to {to}): ZFS is given the altroot as typed, so its path must hold no "
-               "link; give the path the link leads to\n") if words else 'skyzfs-agent: refused: no\n'
+        alt, give = (f'{link}/alt', f'{to}/alt') if kind == 'restore' else (link, to)
+        err = (f"skyzfs-agent: refused: the altroot {alt} holds a symbolic link: {link} holds {to}. ZFS is given "
+               f"the altroot as typed, so its path must hold no link (design §5.4): give {give}\n"
+               "skyzfs-agent: nothing was made\n") if words else 'skyzfs-agent: refused: no\n'
         return self.run_of(kind, err=err, **kw), link, to
 
     def test_a_link_as_it_should_be_and_each_fault(self):
@@ -1616,6 +1620,13 @@ class BarTests(unittest.TestCase):
                 self.assertEqual(rc.link_judge(kind, r, d, f'link-{kind}', link, to), [], kind)
                 for name, (r2, link2, to2) in (('exit 1', self.link_run(d, kind, rc=1)),
                                                ('no words', self.link_run(d, kind, words=False)),
+                                               ('the words before M3.5b', (self.run_of(
+                                                   kind, err="skyzfs-agent: refused: the altroot's private "
+                                                   "directory does not keep other users out (design §5.4): "
+                                                   f"{os.path.join(d, 'skz-link')} is a symbolic link (to "
+                                                   f"{os.path.join(d, 'to')}): ZFS is given the altroot as typed, "
+                                                   "so its path must hold no link; give the path the link leads "
+                                                   "to\n"), os.path.join(d, 'skz-link'), os.path.join(d, 'to'))),
                                                ('a step', self.link_run(d, kind, out='step resolve 1 2\n'))):
                     self.assertNotEqual(rc.link_judge(kind, r2, d, f'link-{kind}', link2, to2), [], f'{kind}: {name}')
                 other = os.path.join(d, 'other')

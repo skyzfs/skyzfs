@@ -1383,6 +1383,9 @@ CASES = {
     'nl': {'member': 'nl/c', 'place': '/nl/l/nologin/../../x', 'entries': ['sub']},
     'hd': {'entries': ['sub']},
 }
+# A restore's refusal names them after its own words (M3.5b, 1518bc74:
+# not as lying outside the altroot, which a dotted place need not).
+DOTS_RESTORE = 'mount points refused before the log is added (design §5.4): '
 DOTS = ('the place "{place}" has a ".." component, and zfs mount makes each prefix of it a directory before it '
         'resolves the dots (design §5.4)')
 
@@ -1462,15 +1465,15 @@ def said(err, words):
 def dots_judge(case, kind, e, r, host, pool):
     """What the run of KIND (restore, browse) of CASE into POOL did wrong:
     [] when it ended 5 with the agent's words on the member's dotted place
-    (by node A's name; a restore's after "mount points outside the
-    altroot: ", naming no other member), nothing of the pool mounted (a
+    (by node A's name; a restore's after DOTS_RESTORE, naming no other
+    member), nothing of the pool mounted (a
     restore's mount step not run), and nothing in or on the host's
     directory."""
     c = CASES[case]
     bad = [] if r['rc'] == 5 else [f'exit {r["rc"]}, want 5: {flat(r["err"])[-300:]}']
     words = f'{e["nodea"]}/{c["member"]}: ' + DOTS.format(place=e['mnt'] + c['place'])
     if kind == 'restore':
-        words = 'mount points outside the altroot: ' + words
+        words = DOTS_RESTORE + words
     if len(said(r['err'], words)) != 1:
         bad.append(f'the agent\'s words {flat(r["err"])[-300:]!r}, want one line ending {words!r}')
     if kind == 'restore':
@@ -1599,13 +1602,18 @@ def bar_words(label, alt):
 # anything, and nothing may be made where the link leads.
 LINKS = (('d_altroot_link_restore', 'restore', 'link-restore', 'skzd2'),
          ('d_altroot_link_browse', 'browse', 'link-browse', 'skzd3'))
-LINK_WORDS = (PRIVATE_WORDS + "{link} is a symbolic "
-              "link (to {to}): ZFS is given the altroot as typed, so its path must hold no link; give the path "
-              "the link leads to")
+# The agent's words since M3.5b (1518bc74): a link on the typed path is
+# said in its own words, naming the path to give (the altroot with its
+# links followed), and not as a private directory that lets users in.
+LINK_WORDS = ("the altroot {alt} holds a symbolic link: {link} holds {to}. ZFS is given the altroot as typed, so its "
+              "path must hold no link (design §5.4): give {give}")
 
 
 def link_judge(kind, r, cdir, label, link, to):
-    bad = bar_judge(kind, r, cdir, label, LINK_WORDS.format(link=link, to=to))
+    """link_alt's altroot of KIND: the restore's lies beneath LINK, the
+    browse's is LINK."""
+    alt, give = (os.path.join(link, 'alt'), os.path.join(to, 'alt')) if kind == 'restore' else (link, to)
+    bad = bar_judge(kind, r, cdir, label, LINK_WORDS.format(alt=alt, link=link, to=to, give=give))
     made = sorted(os.listdir(to))
     if made:
         bad.append(f'made where the link leads ({to}): {made}')
