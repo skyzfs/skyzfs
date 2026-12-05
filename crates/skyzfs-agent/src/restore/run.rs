@@ -214,6 +214,15 @@ pub trait Ops {
     /// would make. A link whose target does not exist (dangling) is an
     /// error, as is a loop of links.
     fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error>;
+    /// The private directory above `altroot` (design §5.4 at 1ad9eec):
+    /// its parent, made by the agent with mode 0700 where it is not
+    /// there, owned by the agent with no group or other bit, and every
+    /// directory above it, read with `lstat` and no link followed,
+    /// owned by root or the agent with no group or other write bit (nor
+    /// an ACL that grants one), or sticky with the entry below it the
+    /// agent's. Returned resolved; a refusal where the bar does not
+    /// hold ([`super::system::private_dir`]).
+    fn private_dir(&mut self, altroot: &Path) -> Result<PathBuf, Error>;
 }
 
 /// How long the pool's `freeing` may go without falling before the
@@ -280,6 +289,10 @@ struct Run<'a, O: Ops> {
     /// before the log, for the members step (review of #230 at
     /// 898357b, S1).
     limits_feature: Option<String>,
+    /// The altroot with its links followed, strictly below the private
+    /// directory ([`Run::private`]); every mount's target is checked
+    /// against it.
+    alt_real: Option<PathBuf>,
 }
 
 impl<'a, O: Ops> Run<'a, O> {
@@ -315,6 +328,38 @@ impl<'a, O: Ops> Run<'a, O> {
             }
         }
         self.ops.pause(at)
+    }
+
+    /// Design §5.4 (1ad9eec): before anything else, so before the first
+    /// mount and before the log is added, the altroot's private
+    /// directory D ([`Ops::private_dir`]), and the altroot with its links
+    /// followed strictly below it: a mount at the altroot would hide any
+    /// mode set on it, and every place is checked to be under the
+    /// altroot ([`Run::through_links`]), so no place resolves to D.
+    /// Other users then cannot reach a member's files while each mount's
+    /// target is checked and mounted. The bar does not cover root or a
+    /// holder of `CAP_DAC_OVERRIDE`, another process of the agent's own
+    /// user, a user in another mount namespace, or a bind mount or copy
+    /// of the altroot elsewhere; mounting through `openat2` with
+    /// `RESOLVE_BENEATH` is the stronger form and not built in M3.
+    fn private(&mut self) -> Result<(), Error> {
+        let d = self.ops.private_dir(&self.o.altroot)?;
+        let alt = self.ops.real_path(&self.o.altroot)?;
+        if alt == d || !alt.starts_with(&d) {
+            return Err(refused(format!(
+                "the altroot {} is {} with its links followed, not below its private \
+                 directory {} (design §5.4)",
+                self.o.altroot.display(),
+                alt.display(),
+                d.display()
+            )));
+        }
+        self.fact(
+            "private_dir",
+            [d.display().to_string(), alt.display().to_string()],
+        );
+        self.alt_real = Some(alt);
+        Ok(())
     }
 
     fn resolve(&mut self) -> Result<Resolved, Error> {
@@ -976,30 +1021,11 @@ impl<'a, O: Ops> Run<'a, O> {
     /// missing directories of the target, which can land inside another
     /// member's live data; and a later mount can cover an earlier one
     /// when a link reverses the nesting. Both stay inside the altroot.
-    fn through_links(
-        &mut self,
-        who: &str,
-        target: &Path,
-        alt_real: &mut Option<PathBuf>,
-    ) -> Result<(), Error> {
-        let alt = match alt_real {
-            Some(a) => a.clone(),
-            None => {
-                let a = self.ops.real_path(&self.o.altroot)?;
-                *alt_real = Some(a.clone());
-                a
-            }
-        };
-        // An altroot that is the root with its links followed holds
-        // every path (review of #230 at 1960f5b, S1).
-        if alt.parent().is_none() {
-            return Err(Error::Failed(format!(
-                "{who}: the altroot {} is {} with its links followed; it was not mounted, \
-                 nor anything after it in the order",
-                self.o.altroot.display(),
-                alt.display()
-            )));
-        }
+    fn through_links(&mut self, who: &str, target: &Path) -> Result<(), Error> {
+        let alt = self
+            .alt_real
+            .clone()
+            .ok_or_else(|| Error::Failed("the altroot was not checked before the mounts".into()))?;
         let real = self.ops.real_path(target)?;
         if real.starts_with(&alt) {
             return Ok(());
@@ -1110,7 +1136,6 @@ impl<'a, O: Ops> Run<'a, O> {
             );
         }
         let (mut by_canmount, mut explicit) = (0usize, 0usize);
-        let mut alt_real = None;
         let mut up_so_far: Vec<String> = Vec::new();
         for item in plan::mount_order(items) {
             // Where the mount lands, links followed, now that its parents
@@ -1121,7 +1146,7 @@ impl<'a, O: Ops> Run<'a, O> {
             // of #230 at 1960f5b, B1).
             if item.mounts() {
                 let target = PathBuf::from(&item.at);
-                if let Err(e) = self.through_links(&item.dataset, &target, &mut alt_real) {
+                if let Err(e) = self.through_links(&item.dataset, &target) {
                     // What stays mounted, and that the rest are not
                     // (review of #230 at 1960f5b, S2).
                     self.fact(
@@ -1219,6 +1244,7 @@ impl<'a, O: Ops> Run<'a, O> {
             .log
             .clone()
             .ok_or_else(|| Error::Failed("a restore needs its local log device".into()))?;
+        self.private()?;
         let r = self.common(false)?;
         let m = &r.manifest;
         let pool = self.o.pool.clone();
@@ -1275,6 +1301,7 @@ impl<'a, O: Ops> Run<'a, O> {
     }
 
     fn browse(&mut self) -> Result<(), Error> {
+        self.private()?;
         let r = self.common(true)?;
         let m = &r.manifest;
         let (found, _) = self.members(m, false)?;
@@ -1312,9 +1339,8 @@ impl<'a, O: Ops> Run<'a, O> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut n = 0usize;
-            let mut alt_real = None;
             for (name, place, target) in todo {
-                s.through_links(name, &target, &mut alt_real)?;
+                s.through_links(name, &target)?;
                 let f = cur[name.as_str()];
                 let source = if head { &f.dataset } else { &f.snapshot };
                 match s.ops.mount_read_only(source, &target) {
@@ -1348,6 +1374,7 @@ pub fn restore<O: Ops>(ops: &mut O, o: &Options) -> Result<(), Error> {
         early: Vec::new(),
         seen: BTreeSet::new(),
         limits_feature: None,
+        alt_real: None,
     }
     .restore()
 }
@@ -1361,6 +1388,7 @@ pub fn browse<O: Ops>(ops: &mut O, o: &Options) -> Result<(), Error> {
         early: Vec::new(),
         seen: BTreeSet::new(),
         limits_feature: None,
+        alt_real: None,
     }
     .browse()
 }

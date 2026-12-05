@@ -119,6 +119,10 @@ pub struct Fake {
     /// for one of the node's own, always present), the link's path and
     /// where it points. [`Ops::real_path`] follows them.
     pub links: Vec<(Option<String>, PathBuf, PathBuf)>,
+    /// What `private_dir` gives: the altroot's parent unless set; a
+    /// refusal with this text when `private_refused` is set.
+    pub private_at: Option<PathBuf>,
+    pub private_refused: Option<String>,
 }
 
 /// One slice of `zpool wait -t free` in the model, in ns of its clock.
@@ -748,6 +752,18 @@ impl Ops for Fake {
             .collect();
         m.sort_by(|a, b| depth(&b.1).cmp(&depth(&a.1)).then(a.1.cmp(&b.1)));
         Ok(m)
+    }
+
+    fn private_dir(&mut self, altroot: &Path) -> Result<PathBuf, Error> {
+        self.call(&["private-dir", &altroot.display().to_string()])?;
+        if let Some(why) = &self.private_refused {
+            return Err(Error::Refused(why.clone()));
+        }
+        Ok(self.private_at.clone().unwrap_or_else(|| {
+            altroot
+                .parent()
+                .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
+        }))
     }
 
     fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error> {

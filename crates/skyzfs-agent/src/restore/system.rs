@@ -615,6 +615,237 @@ fn label_areas(path: &Path) -> io::Result<Areas> {
     Ok(areas)
 }
 
+/// One directory on the path down to the private directory, as `lstat`
+/// reads it (design §5.4 at 1ad9eec; [`private_dir`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    /// The directory.
+    pub path: PathBuf,
+    /// Its owner.
+    pub uid: u32,
+    /// Its mode's permission bits, with set-id and sticky.
+    pub mode: u32,
+    /// A directory, and not a symbolic link.
+    pub dir: bool,
+    /// Whether its POSIX access ACL grants write to anyone but the
+    /// owner ([`acl_grants_write`]).
+    pub acl_write: bool,
+}
+
+const STICKY: u32 = 0o1000;
+
+/// The design's bar (§5.4 at 1ad9eec), judged on what was read: `d` is
+/// the private directory, `ancestors` every directory above it from `/`
+/// down, `agent` the agent's effective uid. The reasons it fails, one
+/// for each directory that does; none when it holds.
+///
+/// - `d` is a directory the agent owns with no group or other bit at
+///   all (mode 0700 or less) and no ACL that grants write.
+/// - Each ancestor is a directory owned by root or the agent, and has
+///   no group or other write bit and no ACL that grants one, or is
+///   sticky with the entry below it on the path owned by the agent.
+///
+/// Conservative reading, marked: the design names the owners in the
+/// first branch; the sticky branch is held to them too, since the
+/// owner of a sticky directory can still rename or remove any entry
+/// in it.
+pub fn private_refusals(d: &Seen, ancestors: &[Seen], agent: u32) -> Vec<String> {
+    let mut no = Vec::new();
+    let path = |s: &Seen| s.path.display().to_string();
+    if !d.dir {
+        no.push(format!(
+            "{} is not a directory (a link is not followed)",
+            path(d)
+        ));
+    } else if d.uid != agent {
+        no.push(format!(
+            "{} is owned by uid {}, not the agent's {agent}",
+            path(d),
+            d.uid
+        ));
+    } else if d.mode & 0o077 != 0 || d.acl_write {
+        no.push(format!(
+            "{} has mode {:04o}{}: no group or other bit may be set",
+            path(d),
+            d.mode,
+            if d.acl_write {
+                " and an ACL that grants write"
+            } else {
+                ""
+            }
+        ));
+    }
+    for (i, a) in ancestors.iter().enumerate() {
+        let below = ancestors.get(i + 1).unwrap_or(d);
+        if !a.dir {
+            no.push(format!(
+                "{} is not a directory (a link is not followed)",
+                path(a)
+            ));
+        } else if a.uid != 0 && a.uid != agent {
+            no.push(format!(
+                "{} is owned by uid {}, neither root nor the agent's {agent}",
+                path(a),
+                a.uid
+            ));
+        } else if (a.mode & 0o022 != 0 || a.acl_write)
+            && !(a.mode & STICKY != 0 && below.uid == agent)
+        {
+            no.push(format!(
+                "{} has mode {:04o}{}, and {}",
+                path(a),
+                a.mode,
+                if a.acl_write {
+                    " and an ACL that grants write"
+                } else {
+                    ""
+                },
+                if a.mode & STICKY == 0 {
+                    "is not sticky: another user can write in it".to_string()
+                } else {
+                    format!(
+                        "is sticky, but {} below it is owned by uid {}, not the agent's {agent}",
+                        path(below),
+                        below.uid
+                    )
+                }
+            ));
+        }
+    }
+    no
+}
+
+/// Whether a POSIX access ACL, as the kernel stores it in the extended
+/// attribute `system.posix_acl_access` (a version 2 header, then 8-byte
+/// entries of tag, permissions and id, little-endian), grants write to
+/// anyone but the owner: a named user, the owning group or a named
+/// group with `w` while the mask, where there is one, has `w`, or the
+/// other entry with `w`. A value that does not parse counts as one that
+/// grants write. On Linux the mode's group bits are the mask, so the
+/// mode check sees the same thing; this reads it anyway.
+pub fn acl_grants_write(value: &[u8]) -> bool {
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    const W: u16 = 0o2;
+    let Some((head, rest)) = value.split_first_chunk::<4>() else {
+        return true;
+    };
+    if u32::from_le_bytes(*head) != 2 || rest.len() % 8 != 0 {
+        return true;
+    }
+    let entries: Vec<(u16, u16)> = rest
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|e| {
+            (
+                u16::from_le_bytes([e[0], e[1]]),
+                u16::from_le_bytes([e[2], e[3]]),
+            )
+        })
+        .collect();
+    let mask_w = entries
+        .iter()
+        .find(|(t, _)| *t == MASK)
+        .is_none_or(|(_, p)| p & W != 0);
+    entries.iter().any(|(tag, perm)| {
+        perm & W != 0
+            && match *tag {
+                USER | GROUP_OBJ | GROUP => mask_w,
+                OTHER => true,
+                _ => false,
+            }
+    })
+}
+
+/// Every directory above `d`, absolute and resolved, from `/` down to
+/// its parent.
+fn above(d: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut up = d.to_path_buf();
+    while up.pop() {
+        out.push(up.clone());
+    }
+    out.reverse();
+    out
+}
+
+/// `path` as `lstat` reads it, with its ACL ([`Seen`]).
+fn seen(path: &Path) -> io::Result<Seen> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = fs::symlink_metadata(path)?;
+    let acl = match rustix::fs::lgetxattr(path, "system.posix_acl_access", &mut [0u8; 1024][..]) {
+        Ok(n) => n,
+        Err(e) if e == rustix::io::Errno::NODATA || e == rustix::io::Errno::OPNOTSUPP => 0,
+        Err(e) => return Err(e.into()),
+    };
+    let acl_write = acl > 0 && {
+        let mut buf = vec![0u8; acl];
+        let n = rustix::fs::lgetxattr(path, "system.posix_acl_access", &mut buf[..])?;
+        acl_grants_write(&buf[..n.min(buf.len())])
+    };
+    Ok(Seen {
+        path: path.to_path_buf(),
+        uid: m.uid(),
+        mode: m.mode() & 0o7777,
+        dir: m.file_type().is_dir(),
+        acl_write,
+    })
+}
+
+/// The private directory D of design §5.4 (1ad9eec): the altroot's
+/// parent. Made by the agent, mode 0700, when it does not exist; its
+/// own parent must, so that every directory above it is one that was
+/// there and is checked. D itself must not be a link. Then D and each
+/// directory above it, on D's resolved path, read with `lstat` and no
+/// link followed, are judged by [`private_refusals`] for the agent's
+/// uid `agent`. `Ok(Ok(D))` resolved when the bar holds, `Ok(Err(why))`
+/// when it does not; `Err` when a directory cannot be read.
+///
+/// Conservative reading, marked: D is the altroot's parent, the
+/// nearest directory above it; an existing D is used as it is and not
+/// changed, so one that is not private is refused rather than made so.
+pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, String>> {
+    let Some(d) = altroot.parent().filter(|d| d.parent().is_some()) else {
+        return Ok(Err(format!(
+            "the altroot {} has no parent other than /, which is no private directory",
+            altroot.display()
+        )));
+    };
+    match fs::symlink_metadata(d) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            use std::os::unix::fs::DirBuilderExt as _;
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(d) {
+                return Ok(Err(format!(
+                    "the private directory {} cannot be made: {e}",
+                    d.display()
+                )));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let here = seen(d)?;
+    if !here.dir {
+        return Ok(Err(private_refusals(&here, &[], agent).join("; ")));
+    }
+    let real = fs::canonicalize(d)?;
+    let d_seen = seen(&real)?;
+    let ancestors = above(&real)
+        .iter()
+        .map(|a| seen(a))
+        .collect::<io::Result<Vec<_>>>()?;
+    let no = private_refusals(&d_seen, &ancestors, agent);
+    if no.is_empty() {
+        Ok(Ok(real))
+    } else {
+        Ok(Err(no.join("; ")))
+    }
+}
+
 impl<H: Host> Ops for System<H> {
     fn now_ns(&mut self) -> u64 {
         let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
@@ -1083,6 +1314,20 @@ impl<H: Host> Ops for System<H> {
         Ok(mount_lines(&table, pool))
     }
 
+    fn private_dir(&mut self, altroot: &Path) -> Result<PathBuf, Error> {
+        let agent = rustix::process::geteuid().as_raw();
+        match private_dir(altroot, agent) {
+            Ok(Ok(d)) => Ok(d),
+            Ok(Err(why)) => Err(Error::Refused(format!(
+                "the altroot's private directory does not keep other users out (design §5.4): {why}"
+            ))),
+            Err(e) => Err(Error::Failed(format!(
+                "cannot read the directories above the altroot {}: {e}",
+                altroot.display()
+            ))),
+        }
+    }
+
     fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error> {
         real_path(path)
             .map_err(|e| Error::Failed(format!("cannot resolve {}: {e}", path.display())))
@@ -1267,6 +1512,315 @@ mod tests {
         // directory.
         fs::write(alt.join("srv/a/file"), b"").expect("file");
         assert!(real_path(&alt.join("srv/a/file/x")).is_err());
+    }
+
+    /// Design §5.4 (1ad9eec): the judge of the private directory and
+    /// its ancestors, on what `lstat` would read.
+    #[test]
+    fn the_private_directory_and_its_ancestors_are_judged_by_the_bar() {
+        let s = |path: &str, uid: u32, mode: u32| Seen {
+            path: PathBuf::from(path),
+            uid,
+            mode,
+            dir: true,
+            acl_write: false,
+        };
+        let agent = 1000;
+        let up = |d: &[Seen]| d.to_vec();
+        let root = s("/", 0, 0o755);
+        let d = s("/a/d", agent, 0o700);
+        let ok = |a: &[Seen], d: &Seen| private_refusals(d, a, agent);
+        assert!(ok(&up(&[root.clone(), s("/a", agent, 0o755)]), &d).is_empty());
+        // D: the agent's, no group or other bit, not a link, no ACL.
+        for (bad, why) in [
+            (s("/a/d", 0, 0o700), "owned by uid 0"),
+            (s("/a/d", agent, 0o750), "mode 0750"),
+            (s("/a/d", agent, 0o701), "mode 0701"),
+            (
+                Seen {
+                    dir: false,
+                    ..d.clone()
+                },
+                "not a directory",
+            ),
+            (
+                Seen {
+                    acl_write: true,
+                    ..d.clone()
+                },
+                "an ACL that grants write",
+            ),
+        ] {
+            let no = ok(&up(&[root.clone(), s("/a", 0, 0o755)]), &bad);
+            assert!(
+                no.len() == 1 && no[0].starts_with("/a/d ") && no[0].contains(why),
+                "{no:?}"
+            );
+        }
+        // An ancestor: root's or the agent's, no group or other write.
+        for (a, why) in [
+            (
+                s("/a", 77, 0o755),
+                "owned by uid 77, neither root nor the agent's 1000",
+            ),
+            (s("/a", 0, 0o775), "mode 0775, and is not sticky"),
+            (s("/a", 0, 0o757), "mode 0757, and is not sticky"),
+            (
+                Seen {
+                    acl_write: true,
+                    ..s("/a", 0, 0o755)
+                },
+                "and an ACL that grants write",
+            ),
+            (
+                Seen {
+                    dir: false,
+                    ..s("/a", 0, 0o755)
+                },
+                "not a directory",
+            ),
+            // Sticky, but the entry below it is not the agent's.
+            (
+                s("/a", 0, 0o1777),
+                "is sticky, but /a/d below it is owned by uid 0",
+            ),
+            // Sticky and the agent's entry, but another user's directory.
+            (s("/a", 77, 0o1777), "owned by uid 77"),
+        ] {
+            let d = if why.contains("below it") {
+                s("/a/d", 0, 0o700)
+            } else {
+                d.clone()
+            };
+            let no = ok(&up(&[root.clone(), a]), &d);
+            assert!(
+                no.iter().any(|n| n.starts_with("/a ") && n.contains(why)),
+                "{why}: {no:?}"
+            );
+        }
+        // Sticky with the agent's entry below it: a `/tmp` is fine, and
+        // the entry below is the next on the path, not D.
+        assert!(ok(&up(&[root.clone(), s("/a", 0, 0o1777)]), &d).is_empty());
+        let deeper = s("/a/b/d", agent, 0o700);
+        assert!(ok(
+            &up(&[root.clone(), s("/a", 0, 0o1777), s("/a/b", agent, 0o755)]),
+            &deeper
+        )
+        .is_empty());
+        let no = ok(
+            &up(&[root.clone(), s("/a", 0, 0o1777), s("/a/b", 0, 0o755)]),
+            &deeper,
+        );
+        assert!(
+            no.len() == 1 && no[0].contains("/a/b below it is owned by uid 0"),
+            "{no:?}"
+        );
+        // The root itself is judged.
+        let no = ok(&up(&[s("/", 0, 0o777), s("/a", 0, 0o755)]), &d);
+        assert!(no.len() == 1 && no[0].starts_with("/ "), "{no:?}");
+    }
+
+    #[test]
+    fn every_directory_above_the_private_one_is_walked() {
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(above(Path::new("/a/b/d")), p(&["/", "/a", "/a/b"]));
+        assert_eq!(above(Path::new("/d")), p(&["/"]));
+    }
+
+    #[test]
+    fn a_posix_acl_that_grants_write_is_seen() {
+        let acl = |entries: &[(u16, u16)]| -> Vec<u8> {
+            let mut v = 2u32.to_le_bytes().to_vec();
+            for (tag, perm) in entries {
+                v.extend_from_slice(&tag.to_le_bytes());
+                v.extend_from_slice(&perm.to_le_bytes());
+                v.extend_from_slice(&u32::MAX.to_le_bytes());
+            }
+            v
+        };
+        let base = [(0x01, 7), (0x04, 5), (0x20, 5)];
+        assert!(!acl_grants_write(&acl(&base)));
+        assert!(acl_grants_write(&acl(&[(0x01, 7), (0x04, 7), (0x20, 5)])));
+        assert!(acl_grants_write(&acl(&[(0x01, 7), (0x04, 5), (0x20, 7)])));
+        // A named user or group with w, effective through the mask.
+        let named =
+            |tag: u16, mask: u16| acl(&[(0x01, 7), (tag, 7), (0x04, 5), (0x10, mask), (0x20, 5)]);
+        assert!(acl_grants_write(&named(0x02, 7)));
+        assert!(acl_grants_write(&named(0x08, 6)));
+        assert!(!acl_grants_write(&named(0x02, 5)));
+        assert!(!acl_grants_write(&named(0x08, 1)));
+        // The owner's own w is no grant to another.
+        assert!(!acl_grants_write(&acl(&[(0x01, 2), (0x04, 0), (0x20, 0)])));
+        // What does not parse counts as a grant.
+        assert!(acl_grants_write(&[2, 0, 0]));
+        assert!(acl_grants_write(&acl(&base)[..9]));
+        let mut v1 = acl(&base);
+        v1[0] = 1;
+        assert!(acl_grants_write(&v1));
+    }
+
+    /// The bar on real directories (design §5.4 at 1ad9eec): each
+    /// refusal the lead named, and what passes. The cases that need a
+    /// directory of another user are made with `chown` when the test
+    /// runs as root; otherwise the judge's test above holds them.
+    #[test]
+    fn the_private_directory_is_made_and_checked_on_real_directories() {
+        use std::os::unix::fs::{symlink, MetadataExt as _};
+        let me = rustix::process::geteuid().as_raw();
+        let t = tempfile::tempdir().expect("dir");
+        let base = fs::canonicalize(t.path()).expect("real");
+        let mode = |p: &Path, m: u32| {
+            fs::set_permissions(p, fs::Permissions::from_mode(m)).expect("chmod");
+        };
+        let dir = |rel: &str, m: u32| -> PathBuf {
+            let p = base.join(rel);
+            fs::create_dir_all(&p).expect("mkdir");
+            mode(&p, m);
+            p
+        };
+        let refused = |alt: &Path| -> String {
+            match private_dir(alt, me).expect("read") {
+                Ok(d) => panic!("{} passed with {}", alt.display(), d.display()),
+                Err(why) => why,
+            }
+        };
+
+        // A missing D is made, mode 0700, and returned resolved; one that
+        // is there and private is taken as it is.
+        let d = private_dir(&base.join("d/alt"), me)
+            .expect("read")
+            .expect("made");
+        assert_eq!(d, base.join("d"));
+        let m = fs::symlink_metadata(&d).expect("made");
+        assert_eq!((m.mode() & 0o7777, m.uid()), (0o700, me));
+        assert_eq!(
+            private_dir(&base.join("d/alt"), me).expect("read"),
+            Ok(base.join("d"))
+        );
+        // Reached through a link above it, D is judged on its real path.
+        symlink(&base, base.join("via")).expect("via");
+        assert_eq!(
+            private_dir(&base.join("via/d/alt"), me).expect("read"),
+            Ok(base.join("d"))
+        );
+
+        // D with a group or other bit; D a link; D's parent missing; an
+        // altroot with no parent but `/`.
+        dir("open/d", 0o750);
+        let why = refused(&base.join("open/d/alt"));
+        assert!(
+            why.contains(&format!("{} has mode 0750", base.join("open/d").display())),
+            "{why}"
+        );
+        symlink(base.join("d"), base.join("ln")).expect("ln");
+        let why = refused(&base.join("ln/alt"));
+        assert!(
+            why.contains("is not a directory (a link is not followed)"),
+            "{why}"
+        );
+        let why = refused(&base.join("gone/d/alt"));
+        assert!(why.contains("cannot be made"), "{why}");
+        assert!(!base.join("gone").exists());
+        let why = refused(Path::new("/alt"));
+        assert!(why.contains("no parent other than /"), "{why}");
+
+        // A group-writable parent, and a world-writable one that is not
+        // sticky.
+        for m in [0o775, 0o777, 0o757] {
+            let p = dir(&format!("w{m:o}"), m);
+            let why = refused(&p.join("d/alt"));
+            assert!(
+                why.contains(&format!(
+                    "{} has mode {m:04o}, and is not sticky",
+                    p.display()
+                )),
+                "{why}"
+            );
+        }
+        // A sticky world-writable parent whose entry below is the
+        // agent's passes, as `/tmp` does.
+        let s = dir("sticky", 0o1777);
+        assert_eq!(
+            private_dir(&s.join("d/alt"), me).expect("read"),
+            Ok(s.join("d"))
+        );
+
+        // An ACL that grants write to a named user, where the file
+        // system keeps ACLs (the kernel shows its mask in the mode's
+        // group bits too).
+        let a = dir("acl", 0o755);
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, 7u16, u32::MAX),
+            (0x02, 7, 4242),
+            (0x04, 5, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ] {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+        }
+        match rustix::fs::setxattr(
+            &a,
+            "system.posix_acl_access",
+            &v,
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            Ok(()) => {
+                assert!(seen(&a).expect("seen").acl_write);
+                let why = refused(&a.join("d/alt"));
+                assert!(
+                    why.contains(&format!(
+                        "{} has mode 0775 and an ACL that grants write",
+                        a.display()
+                    )),
+                    "{why}"
+                );
+            }
+            Err(e) => eprintln!("no POSIX ACL on this file system ({e}): the parser's test only"),
+        }
+
+        if me != 0 {
+            eprintln!("not root: the cases of another user's directory are the judge's test only");
+            return;
+        }
+        let other = 4242u32;
+        // A parent owned by another user.
+        let o = dir("other", 0o755);
+        std::os::unix::fs::chown(&o, Some(other), None).expect("chown");
+        let why = refused(&o.join("d/alt"));
+        assert!(
+            why.contains(&format!(
+                "{} is owned by uid {other}, neither root nor the agent's 0",
+                o.display()
+            )),
+            "{why}"
+        );
+        // A sticky parent with the entry below it owned by someone else.
+        let s2 = dir("sticky2", 0o1777);
+        let e = dir("sticky2/e", 0o755);
+        std::os::unix::fs::chown(&e, Some(other), None).expect("chown");
+        let why = refused(&e.join("d/alt"));
+        assert!(
+            why.contains(&format!(
+                "{} has mode 1777, and is sticky, but {} below it is owned by uid {other}",
+                s2.display(),
+                e.display()
+            )),
+            "{why}"
+        );
+        // D owned by another user.
+        let od = dir("od/d", 0o700);
+        std::os::unix::fs::chown(&od, Some(other), None).expect("chown");
+        let why = refused(&od.join("alt"));
+        assert!(
+            why.contains(&format!(
+                "{} is owned by uid {other}, not the agent's 0",
+                od.display()
+            )),
+            "{why}"
+        );
     }
 
     /// The clone's labels are read from the device as `skyzfs_nvlist`

@@ -1882,27 +1882,9 @@ fn the_root_dataset_and_the_altroot_are_checked_too() {
         );
     };
 
-    // An altroot whose links lead to `/` puts every place on the node's
-    // own (review S1): nothing is mounted.
-    let mut f = case();
-    f.links
-        .push((None, PathBuf::from("/alt"), PathBuf::from("/")));
-    let e = run::restore(&mut f, &options()).expect_err("failed");
-    refused(&f, &e, "the altroot /alt is / with its links followed; it was not mounted, nor anything after it in the order");
-    assert_eq!(fact(&f, "mounted_before_refusal"), vec!["0"]);
-    assert!(
-        matches!(&e, Error::Failed(w) if w.contains("mounted before it and left mounted: none")),
-        "{e:?}"
-    );
-    let mut f = case();
-    f.links
-        .push((None, PathBuf::from("/alt"), PathBuf::from("/")));
-    let e = run::browse(&mut f, &options()).expect_err("failed");
-    assert!(
-        matches!(&e, Error::Failed(w) if w.contains("the altroot /alt is / with its links followed")),
-        "{e:?}"
-    );
-    assert!(browsed(&f).is_empty(), "{:?}", browsed(&f));
+    // An altroot whose links lead to `/` (review S1 at 1960f5b) is
+    // refused before anything else:
+    // `the_altroot_must_lie_below_a_private_directory`.
 
     // The first in the order, the pool's root, is checked as the others
     // are: a link of the node's own where it mounts is followed.
@@ -1919,6 +1901,11 @@ fn the_root_dataset_and_the_altroot_are_checked_too() {
             root.display()
         ),
     );
+    assert_eq!(fact(&f, "mounted_before_refusal"), vec!["0"]);
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("mounted before it and left mounted: none")),
+        "{e:?}"
+    );
 
     // A sibling of the altroot that shares its name's first letters is
     // not under it: the comparison is by component.
@@ -1934,4 +1921,78 @@ fn the_root_dataset_and_the_altroot_are_checked_too() {
         "{e:?}"
     );
     assert!(!f.ds["new/a/b"].mounted);
+}
+
+#[test]
+fn the_altroot_must_lie_below_a_private_directory() {
+    // Design §5.4 (1ad9eec; review of #230 at 1960f5b, D2): the bar is
+    // asked first, so a refusal leaves the clone unmade, nothing
+    // imported, no log added and nothing mounted.
+    let nothing_after = |f: &Fake| {
+        let at = f
+            .calls
+            .iter()
+            .position(|c| c == "private-dir /alt")
+            .expect("asked");
+        assert_eq!(at, 0, "{:?}", f.calls);
+        assert!(
+            !f.calls.iter().any(|c| c.starts_with("resolve")
+                || c.starts_with("import")
+                || c.starts_with("add-log")
+                || c.starts_with("mount")),
+            "{:?}",
+            f.calls
+        );
+    };
+    for restore in [true, false] {
+        let go = |f: &mut Fake| {
+            if restore {
+                run::restore(f, &options())
+            } else {
+                run::browse(f, &options())
+            }
+        };
+        // The machine refuses the directories above the altroot.
+        let mut f = case();
+        f.private_refused = Some("/srv has mode 0777".into());
+        let e = go(&mut f).expect_err("refused");
+        assert!(
+            matches!(&e, Error::Refused(w) if w == "/srv has mode 0777"),
+            "{e:?}"
+        );
+        nothing_after(&f);
+
+        // An altroot whose links lead to `/` (review S1), to its private
+        // directory itself, or out of it.
+        for (link, d, real) in [
+            (Some("/"), None, "/"),
+            (None, Some("/alt"), "/alt"),
+            (Some("/elsewhere/alt"), Some("/p"), "/elsewhere/alt"),
+        ] {
+            let mut f = case();
+            if let Some(to) = link {
+                f.links
+                    .push((None, PathBuf::from("/alt"), PathBuf::from(to)));
+            }
+            f.private_at = d.map(PathBuf::from);
+            let d = d.unwrap_or("/");
+            let e = go(&mut f).expect_err("refused");
+            assert!(
+                matches!(&e, Error::Refused(w) if w.contains(&format!("the altroot /alt is {real} with its links followed, not below its private directory {d}"))),
+                "{e:?}"
+            );
+            assert!(
+                f.calls.iter().any(|c| c == "real-path /alt"),
+                "{:?}",
+                f.calls
+            );
+            nothing_after(&f);
+        }
+
+        // Below it, the run goes on and says where both are.
+        let mut f = case();
+        f.private_at = Some("/".into());
+        go(&mut f).expect("ran");
+        assert_eq!(fact(&f, "private_dir"), vec!["/", "/alt"]);
+    }
 }

@@ -252,8 +252,10 @@ pub fn execute<H: Host>(
                  skyzfsd (pid {pid}) from {vol}: after a reboot the device is gone until \
                  skyzfsd serve --dir {vol} --run-dir {run_dir} is started again, and the pool, \
                  imported with no cache file, is then imported by hand under its altroot and \
-                 with nothing mounted (zpool import -N -R {alt} {}); its members are then \
-                 mounted by hand, and zfs mount does not check where their links lead",
+                 with nothing mounted (zpool import -N -R {alt} {}); never import it without \
+                 the altroot or mount it at its stored mount points, which on the node that \
+                 holds the original are the original's, and a mount by hand is not checked \
+                 for where its links lead",
                 o.snapshot, o.pool, o.pool
             );
             exit::PUBLISHED
