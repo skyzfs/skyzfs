@@ -679,8 +679,9 @@ where:
        bit, and every directory above it root's or the agent's and
        writable by no one else unless sticky (/mnt and /tmp pass); every
        mount, its links followed, falls under it; WORK the restore's
-       own directory, missing or empty (it then holds the clone's
-       volume, served);
+       own directory, missing or empty, or holding the record of one cut
+       off, which is undone first (it then holds the clone's volume,
+       served, and the record; a restore or browse that fails is undone);
        LOG a local device or a preallocated file for the pool's log;
        PATH skyzfs-reguid-launch and the GUID tool skyzfs-reguid; UID:GID
        the ids the tool runs under, its own (65533:65533 by default);
@@ -692,6 +693,8 @@ test hooks (a build with the feature test-hooks):
            --mount-early  --unguarded
   browse:  --head
   restore, browse: --pause-at POINT[,POINT...] --pause-file FILE
+           --kill-at POINT (record:begun, record:log-add, record:done,
+           step:NAME, undo:STEP)  --keep-on-failure
 exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       5 premise refused (publish), 6 record corrupt or another volume's,
       or no agent's marker where holds would be released,
@@ -799,7 +802,14 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 5] = ["give-up", "retry", "mount-early", "unguarded", "head"];
+const FLAGS: [&str; 6] = [
+    "give-up",
+    "retry",
+    "mount-early",
+    "unguarded",
+    "head",
+    "keep-on-failure",
+];
 
 /// The options not yet taken.
 struct Options {
@@ -936,6 +946,17 @@ impl Options {
         controls.mount_early = self.hook_flag("mount-early")?;
         controls.unguarded = self.hook_flag("unguarded")?;
         controls.head = self.hook_flag("head")?;
+        let kill_at = self.hook("kill-at")?;
+        if let Some(point) = &kill_at {
+            let known = command::kill_points();
+            if !known.iter().any(|k| k == point) {
+                return Err(Usage(format!(
+                    "--kill-at: {point:?} is not one of {}",
+                    known.join(", ")
+                )));
+            }
+        }
+        let keep_on_failure = self.hook_flag("keep-on-failure")?;
         let points = self.hook("pause-at")?;
         self.hook_allowed("pause-file")?;
         let file = self.absolute("pause-file")?;
@@ -991,6 +1012,8 @@ impl Options {
                 controls,
             },
             pause,
+            kill_at,
+            keep_on_failure,
         })
     }
 

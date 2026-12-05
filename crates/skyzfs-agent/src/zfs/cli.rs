@@ -707,7 +707,7 @@ enum Scale {
 }
 
 /// `base` and `per` more for each of `n`, at most `most`.
-fn grown(base: Duration, per: Duration, most: Duration, n: u64) -> Duration {
+pub(crate) fn grown(base: Duration, per: Duration, most: Duration, n: u64) -> Duration {
     let more = u32::try_from(n)
         .ok()
         .and_then(|n| per.checked_mul(n))

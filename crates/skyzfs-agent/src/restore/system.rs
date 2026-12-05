@@ -99,12 +99,15 @@ use std::time::{Duration, Instant};
 
 use super::plan::{self, Dataset, Snap};
 use super::run::{Areas, Clone, Error, Ops, Resolved};
+use super::undo::{self, Found, Record, State, Undo};
 use crate::host::{Host, Node, Output};
 use crate::manifest::Manifest;
 use crate::zfs::cli::{holds_batches, match_values, parse_pairs, VALUE_MOST};
 
 /// The time limits of the commands, provisional (no figure of a run
-/// sets them yet).
+/// sets them yet). A command that reads or changes the pool has a limit
+/// that grows with the count of datasets, as far as the run has read
+/// it, up to a most (the lead's ruling on M3.5b's plan, point 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// `skyzfsd clone`: a place in object storage and four labels read.
@@ -117,6 +120,17 @@ pub struct Limits {
     pub read: Duration,
     /// A command that changes the pool (import, destroy, rollback...).
     pub change: Duration,
+    /// What `read` and `change` grow by for each dataset of the count
+    /// ([`Ops::scale`]; the lead's ruling on M3.5b's plan, point 3).
+    pub per_dataset: Duration,
+    /// The most `read` grows to.
+    pub read_most: Duration,
+    /// The most `change` grows to.
+    pub change_most: Duration,
+    /// How long `skyzfsd delete --clone` is tried again while it says the
+    /// clone is in use (exit 5): a lease that a killed serve left runs
+    /// out after skyzfsd's lease time (30 s by default).
+    pub delete_in_use: Duration,
 }
 
 impl Default for Limits {
@@ -127,6 +141,10 @@ impl Default for Limits {
             tool: Duration::from_secs(300),
             read: Duration::from_secs(300),
             change: Duration::from_secs(900),
+            per_dataset: Duration::from_millis(200),
+            read_most: Duration::from_secs(35 * 60),
+            change_most: Duration::from_secs(60 * 60),
+            delete_in_use: Duration::from_secs(90),
         }
     }
 }
@@ -187,9 +205,20 @@ pub struct System<H: Host> {
     pause: Option<Pause>,
     out: Box<dyn FnMut(&str)>,
     /// The serve started, kept so that it is not reaped as a zombie by
-    /// nothing; it is never waited for once ready.
+    /// nothing; it is never waited for once ready, but by the undo.
     serve: Option<Child>,
+    /// The count of datasets the limits grow with ([`Ops::scale`]).
+    datasets: u64,
+    /// The record's fields but its state and GUID ([`Ops::keep`]):
+    /// `None` keeps no record (the tests of the commands alone).
+    record: Option<Record>,
+    /// The test hook `--kill-at`: the point, and what kills the agent.
+    kill: Option<(String, Die)>,
 }
+
+/// What the test hook `--kill-at` calls at its point with the line to
+/// print: it kills the agent and does not return.
+pub type Die = Box<dyn FnMut(&str)>;
 
 impl<H: Host> System<H> {
     /// The adapter on `host`; each line of the output to `out`.
@@ -207,7 +236,46 @@ impl<H: Host> System<H> {
             pause,
             out,
             serve: None,
+            datasets: 0,
+            record: None,
+            kill: None,
         }
+    }
+
+    /// Keep the cleanup record in the work directory ([`super::undo`]):
+    /// `record`'s fields, with the state and GUID [`Ops::keep`] gives.
+    pub fn with_record(mut self, record: Record) -> Self {
+        self.record = Some(record);
+        self
+    }
+
+    /// The test hook `--kill-at POINT`: `die` is called with the line
+    /// [`kill_line`] when `point` is reached.
+    pub fn with_kill(mut self, point: String, die: Die) -> Self {
+        self.kill = Some((point, die));
+        self
+    }
+
+    /// The limit of a command that reads, grown with the count.
+    fn read_limit(&self) -> Duration {
+        let l = &self.limits;
+        crate::zfs::cli::grown(
+            l.read,
+            l.per_dataset,
+            l.read_most.max(l.read),
+            self.datasets,
+        )
+    }
+
+    /// The limit of a command that changes the pool, grown with the count.
+    fn change_limit(&self) -> Duration {
+        let l = &self.limits;
+        crate::zfs::cli::grown(
+            l.change,
+            l.per_dataset,
+            l.change_most.max(l.change),
+            self.datasets,
+        )
     }
 
     /// The pid of the serve this restore started, if it did.
@@ -236,18 +304,18 @@ impl<H: Host> System<H> {
     }
 
     fn zfs(&mut self, args: &[&str]) -> Result<String, Error> {
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         self.must("zfs", args, limit)
     }
 
     fn read(&mut self, program: &str, args: &[&str]) -> Result<String, Error> {
-        let limit = self.limits.read;
+        let limit = self.read_limit();
         self.must(program, args, limit)
     }
 
     /// `program args`, which must end 0: its standard output's bytes.
     fn read_bytes(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>, Error> {
-        let limit = self.limits.read;
+        let limit = self.read_limit();
         let out = self.run(program, args, limit)?;
         if out.code != Some(0) {
             return Err(Error::Failed(said(program, args, &out)));
@@ -842,7 +910,7 @@ fn seen_with(path: &Path, get: &mut GetXattr<'_>) -> io::Result<Seen> {
 }
 
 /// Why [`private_dir`] refuses the altroot: a link on its typed path
-/// ([`typed_refusal`]), another fault of that path, or a private
+/// (`typed_refusal`), another fault of that path, or a private
 /// directory that does not keep other users out. Each is said in its
 /// own words (review of #230 at 0ce4c60, defect 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1050,6 +1118,36 @@ pub fn refusal_error(altroot: &Path, why: Refusal) -> Error {
 }
 
 impl<H: Host> Ops for System<H> {
+    fn reached(&mut self, at: &str) {
+        if let Some((point, die)) = &mut self.kill {
+            if point == at {
+                die(&kill_line(at));
+            }
+        }
+    }
+
+    fn keep(&mut self, state: State, guid: u64) -> Result<(), Error> {
+        let Some(template) = &self.record else {
+            return Ok(());
+        };
+        let record = Record {
+            state,
+            guid,
+            ..template.clone()
+        };
+        undo::save(&crate::fs::Disk, &self.setup.work, &record).map_err(|e| {
+            Error::Failed(format!(
+                "the record {}/{}: {e}",
+                self.setup.work.display(),
+                undo::RECORD
+            ))
+        })
+    }
+
+    fn scale(&mut self, datasets: u64) {
+        self.datasets = self.datasets.max(datasets);
+    }
+
     fn now_ns(&mut self) -> u64 {
         let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0)
@@ -1312,12 +1410,12 @@ impl<H: Host> Ops for System<H> {
             args.extend(["-o", "readonly=on"]);
         }
         args.extend([guid.as_str(), pool]);
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         self.must("zpool", &args, limit).map(drop)
     }
 
     fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error> {
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         self.must("zpool", &["add", pool, "log", device], limit)
             .map(drop)
     }
@@ -1502,7 +1600,7 @@ impl<H: Host> Ops for System<H> {
     }
 
     fn unmount(&mut self, source: &str, place: &str) -> Result<(), Error> {
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         if source.contains('@') {
             // `zfs unmount` refuses a snapshot's mount.
             self.must("umount", &[place], limit).map(drop)
@@ -1545,7 +1643,7 @@ impl<H: Host> Ops for System<H> {
             "ro,zfsutil"
         };
         let target = target.to_string_lossy().into_owned();
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         self.must(
             "mount",
             &["-t", "zfs", "-o", options, source, &target],
@@ -1555,11 +1653,11 @@ impl<H: Host> Ops for System<H> {
     }
 }
 
-/// What a work directory holds that keeps a restore from starting in
-/// it: nothing where it is missing or empty (the lead's ruling on point
-/// 6 of the plan: until M3.5b's record, a restore does not start where
-/// another left its files).
-pub fn work_refusal(work: &Path) -> Result<Option<String>, io::Error> {
+/// Why the work directory cannot take a restore: it holds an entry
+/// other than the lock ([`undo::LOCK`]). With `record_decides`, one
+/// that holds a record ([`undo::RECORD`]) is not refused here: the
+/// record decides ([`undo::before`]). `None` where it is missing.
+pub fn work_refusal(work: &Path, record_decides: bool) -> Result<Option<String>, io::Error> {
     let entries = match fs::read_dir(work) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1568,22 +1666,24 @@ pub fn work_refusal(work: &Path) -> Result<Option<String>, io::Error> {
     let mut names: Vec<String> = entries
         .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
-    if names.is_empty() {
+    names.retain(|n| n != undo::LOCK);
+    if names.is_empty() || (record_decides && names.iter().any(|n| n == undo::RECORD)) {
         return Ok(None);
     }
     names.sort();
     let shown = work.display();
     Ok(Some(format!(
         "{shown} is not empty ({}): a restore starts only in a work directory that is missing \
-         or empty. {}",
+         or empty, or that holds the record of one cut off. {}",
         names.join(", "),
         cleanup(work, None, None)
     )))
 }
 
-/// What a person does with a work directory a restore left: the
-/// restored or browsed pool stays where it is wanted; otherwise each
-/// step undone by hand (M3.5b makes this the agent's). A log device
+/// What a person does with a work directory a restore left where no
+/// record that reads says what it made ([`undo::cleanup_of`] where one
+/// does): the restored or browsed pool stays where it is wanted;
+/// otherwise each step undone by hand. A log device
 /// the restore added leaves with the exported pool but keeps its
 /// labels, and a retry's `zpool add`, which has no `-f`, refuses a
 /// device of an exported pool: so its labels are cleared after the
@@ -1613,8 +1713,273 @@ pub fn cleanup(work: &Path, pool: Option<&str>, log: Option<&str>) -> String {
     format!(
         "To clean up after a restore that did not end done: {export}; {labels}; stop the \
          clone's server, whose pid is in {w}/serve.pid (kill PID); then remove {w}. The clone \
-         stays in object storage, pinned, until it is deleted (M3.7)"
+         stays in object storage, pinning its snapshot of the source, until it is deleted \
+         (skyzfsd delete --clone --endpoint URL --bucket B --volume CLONE --from SOURCE)"
     )
+}
+
+/// The line of standard error before a kill by the test hook
+/// `--kill-at POINT` (as the publish's, [`crate::program::kill_line`]).
+pub fn kill_line(point: &str) -> String {
+    format!("skyzfs-agent: test hook --kill-at: killed at {point}\n")
+}
+
+/// The pool names and GUIDs of `zpool list -H -p -o name,guid`.
+pub fn pool_lines(out: &str) -> Result<Vec<(String, u64)>, String> {
+    out.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (name, guid) = l
+                .split_once('\t')
+                .ok_or_else(|| format!("zpool list: a line that is not NAME<tab>GUID: {l:?}"))?;
+            let guid = guid
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("zpool list: a GUID that is not a number: {l:?}"))?;
+            Ok((name.to_string(), guid))
+        })
+        .collect()
+}
+
+/// Whether the arguments of a process (`/proc/PID/cmdline`, split at
+/// its NULs) are those of `skyzfsd serve --dir VOL ...`, the serve a
+/// restore starts ([`Ops::clone_volume`]).
+pub fn serves(cmdline: &[u8], vol: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    args.len() >= 4
+        && args[1] == b"serve"
+        && args[2] == b"--dir"
+        && args[3] == vol.as_os_str().as_bytes()
+}
+
+/// The mount points of `table` (`/proc/self/mounts`) at or under `dir`.
+pub fn mounts_under(table: &str, dir: &Path) -> Vec<String> {
+    table
+        .lines()
+        .filter_map(|l| l.split(' ').nth(1))
+        .map(unescape)
+        .filter(|p| Path::new(p).starts_with(dir))
+        .collect()
+}
+
+impl<H: Host> System<H> {
+    /// The pids of `skyzfsd serve --dir WORK/vol`: the one this process
+    /// started, the one `serve.pid` names, and any other that `/proc`
+    /// shows (one started before a kill left no `serve.pid`). A pid is
+    /// taken only where its arguments are those of the serve.
+    fn serve_pids(&mut self) -> Vec<u32> {
+        let vol = self.setup.volume();
+        let mut pids = BTreeSet::new();
+        if let Some(c) = &self.serve {
+            pids.insert(c.id());
+        }
+        if let Ok(text) = fs::read_to_string(self.setup.work.join("serve.pid")) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                pids.insert(pid);
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                if let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) {
+                    pids.insert(pid);
+                }
+            }
+        }
+        pids.into_iter()
+            .filter(|pid| fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| serves(&c, &vol)))
+            .collect()
+    }
+
+    /// Whether a process holds the lock of the work directory's volume.
+    fn volume_held(&self) -> Result<bool, Error> {
+        let path = self.setup.volume().join("lock");
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(Error::Failed(format!("{}: {e}", path.display()))),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => {
+                Err(Error::Failed(format!("{}: {e}", path.display())))
+            }
+        }
+    }
+}
+
+/// [`Undo`] on the machine ([`super::undo`]).
+impl<H: Host> Undo for System<H> {
+    fn emit(&mut self, line: &str) {
+        (self.out)(line);
+    }
+
+    fn reached(&mut self, point: &str) {
+        Ops::reached(self, point);
+    }
+
+    fn pools(&mut self) -> Result<Vec<(String, u64)>, Error> {
+        let out = self.read("zpool", &["list", "-H", "-p", "-o", "name,guid"])?;
+        pool_lines(&out).map_err(Error::Failed)
+    }
+
+    fn mounted(&mut self, pool: &str) -> Result<Vec<(String, String)>, Error> {
+        Ops::mounted(self, pool)
+    }
+
+    fn unmount(&mut self, source: &str, place: &str) -> Result<(), Error> {
+        Ops::unmount(self, source, place)
+    }
+
+    fn export(&mut self, pool: &str) -> Result<(), Error> {
+        let limit = self.change_limit();
+        self.must("zpool", &["export", pool], limit).map(drop)
+    }
+
+    fn labelled(&mut self, device: &str, guid: u64) -> Result<bool, Error> {
+        let path = Path::new(device);
+        let areas = match label_areas(path) {
+            Ok(a) => a,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            // Too small for four labels: none of a pool.
+            Err(e) if e.kind() == io::ErrorKind::Other => return Ok(false),
+            Err(e) => return Err(Error::Failed(format!("the labels of {device}: {e}"))),
+        };
+        Ok(areas.iter().any(|(at, area)| {
+            skyzfs_nvlist::read_label(*at, area).is_ok_and(|c| c.pool_guid == guid)
+        }))
+    }
+
+    fn labelclear(&mut self, device: &str) -> Result<(), Error> {
+        let limit = self.change_limit();
+        self.must("zpool", &["labelclear", "-f", device], limit)
+            .map(drop)
+    }
+
+    fn stop_serve(&mut self) -> Result<Vec<u32>, Error> {
+        let pids = self.serve_pids();
+        for pid in &pids {
+            let Some(p) = i32::try_from(*pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            else {
+                continue;
+            };
+            // SIGTERM: the serve stops in order and lets its lease go.
+            match rustix::process::kill_process(p, rustix::process::Signal::TERM) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(e) => return Err(Error::Failed(format!("kill -TERM {pid}: {e}"))),
+            }
+        }
+        let start = Instant::now();
+        loop {
+            if let Some(c) = self.serve.as_mut() {
+                if let Ok(Some(_)) = c.try_wait() {
+                    self.serve = None;
+                }
+            }
+            let left: Vec<u32> = self
+                .serve_pids()
+                .into_iter()
+                .filter(|p| pids.contains(p))
+                .collect();
+            if left.is_empty() && !self.volume_held()? {
+                return Ok(pids);
+            }
+            if start.elapsed() > self.limits.serve {
+                return Err(Error::Failed(format!(
+                    "the clone's server did not end within {} s of SIGTERM, or a process still \
+                     holds the lock of {} (serves left: {left:?}); nothing in the work \
+                     directory is removed",
+                    self.limits.serve.as_secs(),
+                    self.setup.volume().display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn clear_work(&mut self) -> Result<Vec<String>, Error> {
+        let work = self.setup.work.clone();
+        let table = fs::read_to_string("/proc/self/mounts")
+            .map_err(|e| Error::Failed(format!("/proc/self/mounts: {e}")))?;
+        let real = fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
+        let under = mounts_under(&table, &real);
+        if !under.is_empty() {
+            return Err(Error::Failed(format!(
+                "something is mounted in the work directory ({}): nothing in it is removed",
+                under.join(", ")
+            )));
+        }
+        let mut names = Vec::new();
+        let entries = match fs::read_dir(&work) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(names),
+            Err(e) => return Err(Error::Failed(format!("{}: {e}", work.display()))),
+        };
+        for e in entries {
+            let e = e.map_err(|e| Error::Failed(format!("{}: {e}", work.display())))?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == undo::RECORD || name == undo::LOCK {
+                continue;
+            }
+            let path = e.path();
+            // A link is removed, never followed.
+            let dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            let r = if dir {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            r.map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
+            names.push(name);
+        }
+        names.sort();
+        crate::fs::Fs::sync_dir(&crate::fs::Disk, &work)
+            .map_err(|e| Error::Failed(format!("{}: {e}", work.display())))?;
+        Ok(names)
+    }
+
+    fn delete_clone(&mut self, record: &Record) -> Result<bool, Error> {
+        let skyzfsd = self.setup.skyzfsd.clone();
+        let args = [
+            "delete",
+            "--clone",
+            "--endpoint",
+            &record.endpoint,
+            "--bucket",
+            &record.bucket,
+            "--volume",
+            &record.clone,
+            "--from",
+            &record.source,
+        ];
+        let start = Instant::now();
+        loop {
+            let out = self.run(&skyzfsd, &args, self.limits.clone)?;
+            match out.code {
+                Some(0) => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    return Ok(!text.starts_with("nothing to delete"));
+                }
+                Some(5) if start.elapsed() < self.limits.delete_in_use => {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                _ => return Err(Error::Failed(said(&skyzfsd, &args[..2], &out))),
+            }
+        }
+    }
+
+    fn remove_record(&mut self) -> Result<(), Error> {
+        undo::remove(&crate::fs::Disk, &self.setup.work)
+            .map_err(|e| Error::Failed(format!("the record: {e}")))
+    }
+
+    fn load_record(&mut self) -> Result<Found, Error> {
+        undo::load(&crate::fs::Disk, &self.setup.work)
+            .map_err(|e| Error::Failed(format!("the record: {e}")))
+    }
 }
 
 #[cfg(test)]
@@ -2536,16 +2901,88 @@ mod tests {
         assert!(snapshot_lines("p@t\tx\t40\n").is_err());
     }
 
+    /// M3.5b: the limits of a command that reads or changes the pool grow
+    /// with the larger count the run has read, up to their most (the
+    /// lead's ruling on its plan, point 3).
+    #[test]
+    fn the_limits_grow_with_the_count_of_datasets() {
+        let mut sys = quiet(crate::host::fake::Fake::default());
+        let l = Limits::default();
+        assert_eq!((sys.read_limit(), sys.change_limit()), (l.read, l.change));
+        Ops::scale(&mut sys, 1000);
+        assert_eq!(sys.read_limit(), l.read + l.per_dataset * 1000);
+        assert_eq!(sys.change_limit(), l.change + l.per_dataset * 1000);
+        // A smaller count later does not shrink them.
+        Ops::scale(&mut sys, 10);
+        assert_eq!(sys.read_limit(), l.read + l.per_dataset * 1000);
+        Ops::scale(&mut sys, 1_000_000);
+        assert_eq!(
+            (sys.read_limit(), sys.change_limit()),
+            (l.read_most, l.change_most)
+        );
+    }
+
+    /// The undo's readings: the pools with their GUIDs, the serve of the
+    /// work directory's volume by its arguments, and the mounts in the
+    /// work directory.
+    #[test]
+    fn the_undo_reads_pools_serves_and_mounts_as_they_are_written() {
+        assert_eq!(
+            pool_lines("tank\t17\nnew\t4242\n"),
+            Ok(vec![("tank".to_string(), 17), ("new".to_string(), 4242)])
+        );
+        assert!(pool_lines("tank 17\n").is_err());
+        assert!(pool_lines("tank\t-\n").is_err());
+        let vol = Path::new("/w/r1/vol");
+        assert!(serves(
+            b"skyzfsd\0serve\0--dir\0/w/r1/vol\0--run-dir\0/run/s\0",
+            vol
+        ));
+        assert!(serves(b"/usr/bin/skyzfsd\0serve\0--dir\0/w/r1/vol\0", vol));
+        assert!(!serves(b"skyzfsd\0serve\0--dir\0/w/r2/vol\0", vol));
+        assert!(!serves(b"skyzfsd\0clone\0--dir\0/w/r1/vol\0", vol));
+        assert!(!serves(b"skyzfsd\0serve\0--dir\0/w/r1/vol/x\0", vol));
+        assert!(!serves(b"skyzfsd\0serve\0", vol));
+        let table = "tank/a /w/r1/mnt zfs rw 0 0\n/dev/sda1 /w/r10 ext4 rw 0 0\n\
+                     tmpfs /w/r1 tmpfs rw 0 0\nnew/x /w/r1/a\\040b zfs rw 0 0\n";
+        assert_eq!(
+            mounts_under(table, Path::new("/w/r1")),
+            ["/w/r1/mnt", "/w/r1", "/w/r1/a b"]
+        );
+        assert!(mounts_under(table, Path::new("/w/r2")).is_empty());
+        assert_eq!(
+            kill_line("undo:export"),
+            "skyzfs-agent: test hook --kill-at: killed at undo:export\n"
+        );
+    }
+
+    /// Missing, empty, or holding the lock alone; and, where the record
+    /// decides, holding a record (M3.5b).
     #[test]
     fn a_work_directory_is_taken_only_missing_or_empty() {
         let d = tempfile::tempdir().expect("dir");
-        assert_eq!(work_refusal(&d.path().join("none")).expect("read"), None);
-        assert_eq!(work_refusal(d.path()).expect("read"), None);
+        for decides in [false, true] {
+            let none = work_refusal(&d.path().join("none"), decides).expect("read");
+            assert_eq!(none, None);
+            assert_eq!(work_refusal(d.path(), decides).expect("read"), None);
+        }
+        fs::write(d.path().join(undo::LOCK), "").expect("lock");
+        assert_eq!(work_refusal(d.path(), false).expect("read"), None);
         fs::write(d.path().join("serve.pid"), "1\n").expect("write");
         fs::create_dir(d.path().join("vol")).expect("dir");
-        let why = work_refusal(d.path()).expect("read").expect("refused");
-        assert!(why.contains("(serve.pid, vol)"), "{why}");
-        assert!(why.contains("stop the clone's server"), "{why}");
+        for decides in [false, true] {
+            let why = work_refusal(d.path(), decides)
+                .expect("read")
+                .expect("refused");
+            assert!(why.contains("(serve.pid, vol)"), "{why}");
+            assert!(why.contains("stop the clone's server"), "{why}");
+        }
+        fs::write(d.path().join(undo::RECORD), "x").expect("record");
+        assert_eq!(work_refusal(d.path(), true).expect("read"), None);
+        let why = work_refusal(d.path(), false)
+            .expect("read")
+            .expect("refused");
+        assert!(why.contains("(restore, serve.pid, vol)"), "{why}");
     }
 
     /// A log device keeps the exported pool's labels, and a retry's
@@ -2565,7 +3002,9 @@ mod tests {
         let why = {
             let d = tempfile::tempdir().expect("dir");
             fs::write(d.path().join("serve.pid"), "1\n").expect("write");
-            work_refusal(d.path()).expect("read").expect("refused")
+            work_refusal(d.path(), true)
+                .expect("read")
+                .expect("refused")
         };
         assert!(why.contains("zpool labelclear -f LOG"), "{why}");
     }
