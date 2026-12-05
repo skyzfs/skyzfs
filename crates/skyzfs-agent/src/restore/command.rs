@@ -251,7 +251,9 @@ pub fn execute<H: Host>(
                 "skyzfs-agent: restored snap/{} into the pool {}. Its device is served by \
                  skyzfsd (pid {pid}) from {vol}: after a reboot the device is gone until \
                  skyzfsd serve --dir {vol} --run-dir {run_dir} is started again, and the pool, \
-                 imported with no cache file, is then imported by hand (zpool import {})",
+                 imported with no cache file, is then imported by hand under its altroot and \
+                 with nothing mounted (zpool import -N -R {alt} {}); its members are then \
+                 mounted by hand, and zfs mount does not check where their links lead",
                 o.snapshot, o.pool, o.pool
             );
             exit::PUBLISHED

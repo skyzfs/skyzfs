@@ -206,10 +206,13 @@ pub trait Ops {
     /// A browse's mount: `source`, a snapshot (or, for the control, a
     /// live dataset), read-only at `target`, made if it is not there.
     fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error>;
-    /// `path`, absolute and without `.` or `..`, with every symbolic
-    /// link of the part that exists followed (`realpath(3)` of its
-    /// deepest existing ancestor, a dangling link included, which is an
-    /// error), and the rest, which a mount would make, as written.
+    /// `path`, absolute, resolved as the kernel and `mkdir -p` walk it:
+    /// one component at a time from the root, a symbolic link followed
+    /// where it is met (a `..` after it applies to where it led), a `.`
+    /// dropped, a `..` taking the last component off what is resolved,
+    /// and a component that does not exist kept as a directory a mount
+    /// would make. A link whose target does not exist (dangling) is an
+    /// error, as is a loop of links.
     fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error>;
 }
 
@@ -956,10 +959,23 @@ impl<'a, O: Ops> Run<'a, O> {
     /// `alt_real`); otherwise the run ends here, before this mount and
     /// any after it, with what is mounted left mounted.
     ///
-    /// Conservative reading, marked: the check and the mount are two
-    /// calls, and a link made in a mounted member between them is not
-    /// seen. Nothing of the agent's writes there; on a browse the
-    /// snapshots are read-only.
+    /// `target` is ZFS's own value as written in the restore, so that a
+    /// `..` after a link is resolved where the link led, as `zfs mount`
+    /// will (review of #230 at 1960f5b, B1); the browse passes its own
+    /// target, which it then mounts.
+    ///
+    /// Open, and the lead's to rule (review of #230 at 1960f5b, D2): the
+    /// check and the mount are two calls, and `zfs mount` resolves the
+    /// path again. The mounted members are live, with *t*'s owners and
+    /// modes, so a local user who can write a directory in one on a
+    /// later member's path can put a link there between them, and this
+    /// check does not see it. On a browse the snapshots are read-only.
+    ///
+    /// Two effects of a link that stays inside the altroot, which is
+    /// followed (the lead's ruling at 1960f5b): `zfs mount` makes the
+    /// missing directories of the target, which can land inside another
+    /// member's live data; and a later mount can cover an earlier one
+    /// when a link reverses the nesting. Both stay inside the altroot.
     fn through_links(
         &mut self,
         who: &str,
@@ -974,6 +990,16 @@ impl<'a, O: Ops> Run<'a, O> {
                 a
             }
         };
+        // An altroot that is the root with its links followed holds
+        // every path (review of #230 at 1960f5b, S1).
+        if alt.parent().is_none() {
+            return Err(Error::Failed(format!(
+                "{who}: the altroot {} is {} with its links followed; it was not mounted, \
+                 nor anything after it in the order",
+                self.o.altroot.display(),
+                alt.display()
+            )));
+        }
         let real = self.ops.real_path(target)?;
         if real.starts_with(&alt) {
             return Ok(());
@@ -1005,7 +1031,8 @@ impl<'a, O: Ops> Run<'a, O> {
                 cm_local.as_deref(),
                 received_canmount.get(name).map(String::as_str),
             );
-            let zfs = plan::strip_altroot(&self.ops.mountpoint(ds)?, &altroot);
+            let at = self.ops.mountpoint(ds)?;
+            let zfs = plan::strip_altroot(&at, &altroot);
             // Where ZFS would mount a member that mounts must be its
             // place, or nothing is mounted at all. One whose canmount in
             // force is not on is not mounted, and only passes its place
@@ -1040,6 +1067,7 @@ impl<'a, O: Ops> Run<'a, O> {
                 canmount,
                 local: cm_local.is_some(),
                 mountpoint: zfs,
+                at,
             });
         }
         self.fact(
@@ -1083,14 +1111,36 @@ impl<'a, O: Ops> Run<'a, O> {
         }
         let (mut by_canmount, mut explicit) = (0usize, 0usize);
         let mut alt_real = None;
+        let mut up_so_far: Vec<String> = Vec::new();
         for item in plan::mount_order(items) {
             // Where the mount lands, links followed, now that its parents
             // are mounted, and before its canmount is touched, which can
-            // mount it ([`Run::through_links`]).
+            // mount it ([`Run::through_links`]). The path is ZFS's own,
+            // as written: the kernel follows a link before a `..` that
+            // comes after it, which a lexical reading does not (review
+            // of #230 at 1960f5b, B1).
             if item.mounts() {
-                let target =
-                    plan::under(&self.o.altroot, &item.mountpoint).map_err(Error::Failed)?;
-                self.through_links(&item.dataset, &target, &mut alt_real)?;
+                let target = PathBuf::from(&item.at);
+                if let Err(e) = self.through_links(&item.dataset, &target, &mut alt_real) {
+                    // What stays mounted, and that the rest are not
+                    // (review of #230 at 1960f5b, S2).
+                    self.fact(
+                        "mounted_before_refusal",
+                        std::iter::once(up_so_far.len().to_string()).chain(up_so_far.clone()),
+                    );
+                    let Error::Failed(why) = e else {
+                        return Err(e);
+                    };
+                    let kept = if up_so_far.is_empty() {
+                        "none".to_string()
+                    } else {
+                        up_so_far.join(" ")
+                    };
+                    return Err(Error::Failed(format!(
+                        "{why}; mounted before it and left mounted: {kept}; the members \
+                         after it in the order keep canmount=off"
+                    )));
+                }
             }
             // The manifest's canmount is set; where it has none, the
             // members step's guard is cleared with `inherit -S`, which
@@ -1117,6 +1167,7 @@ impl<'a, O: Ops> Run<'a, O> {
                 self.ops.mount(&item.dataset)?;
                 explicit += 1;
             }
+            up_so_far.push(item.dataset.clone());
         }
         self.fact(
             "mounted",

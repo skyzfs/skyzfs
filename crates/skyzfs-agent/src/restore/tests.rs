@@ -634,6 +634,7 @@ fn item(dataset: &str, canmount: &str, mountpoint: &str) -> MountItem {
         canmount: canmount.into(),
         local: true,
         mountpoint: mountpoint.into(),
+        at: format!("/alt{mountpoint}"),
     }
 }
 

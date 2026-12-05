@@ -387,36 +387,80 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `path` with the symbolic links of its existing part followed: the
-/// deepest ancestor that exists (`lstat`; a dangling link counts, and
-/// then `realpath(3)` fails, which is an error), through
-/// `fs::canonicalize`, and the rest, which does not exist yet, joined
-/// as written. `path` is absolute and has no `.` or `..` ([`plan::under`]
-/// makes it so). [`Ops::real_path`].
+/// `path`, absolute, resolved as the kernel and libzfs's `mkdirp`
+/// walk it ([`Ops::real_path`]): one component at a time from the root,
+/// each looked at with `lstat`. A symbolic link is replaced by its
+/// target where it is met (from the root if absolute, else from the
+/// directory that holds it), so a `..` after it applies to where it
+/// led (review of #230 at 1960f5b, B1); `.` is dropped; `..` takes the
+/// last component off what is resolved, which holds no link; a
+/// component that does not exist is kept, as the directory a mount
+/// would make. A component that a link named and that does not exist
+/// is a dangling link: an error, as `mkdir -p` fails on one. More than
+/// 40 links is a loop (ELOOP).
 pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
-    let mut rest = Vec::new();
-    let mut at = path;
-    loop {
-        match fs::symlink_metadata(at) {
-            Ok(_) => {
-                let mut real = fs::canonicalize(at)?;
-                for part in rest.iter().rev() {
-                    real.push(part);
+    use std::collections::VecDeque;
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not absolute", path.display()),
+        ));
+    }
+    // (component, whether a link's target named it)
+    let mut todo: VecDeque<(std::ffi::OsString, bool)> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some((n.to_os_string(), false)),
+            Component::ParentDir => Some(("..".into(), false)),
+            _ => None,
+        })
+        .collect();
+    let mut done = PathBuf::from("/");
+    let mut links = 0usize;
+    while let Some((part, from_link)) = todo.pop_front() {
+        if part == ".." {
+            done.pop();
+            continue;
+        }
+        let next = done.join(&part);
+        match fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > 40 {
+                    return Err(io::Error::other(format!(
+                        "{}: too many levels of symbolic links",
+                        path.display()
+                    )));
                 }
-                return Ok(real);
+                let to = fs::read_link(&next)?;
+                if to.is_absolute() {
+                    done = PathBuf::from("/");
+                }
+                let mut front: Vec<(std::ffi::OsString, bool)> = to
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(n) => Some((n.to_os_string(), true)),
+                        Component::ParentDir => Some(("..".into(), true)),
+                        _ => None,
+                    })
+                    .collect();
+                while let Some(c) = front.pop() {
+                    todo.push_front(c);
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match (at.parent(), at.file_name()) {
-                    (Some(parent), Some(name)) => {
-                        rest.push(name.to_os_string());
-                        at = parent;
-                    }
-                    _ => return Err(e),
-                }
+            Ok(_) => done = next,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !from_link => done = next,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{}: a dangling symbolic link: {e}", next.display()),
+                ));
             }
             Err(e) => return Err(e),
         }
     }
+    Ok(done)
 }
 
 /// The pool's datasets and snapshots in the mount table `mounts`
@@ -1190,6 +1234,39 @@ mod tests {
             real_path(&alias.join("srv/a/b")).expect("alias"),
             alt.join("srv/a/b")
         );
+
+        // A `..` after a link applies to where the link led, as the
+        // kernel and `mkdir -p` walk it, not to the link's own parent
+        // (review of #230 at 1960f5b, B1): lexically each of these is
+        // under the altroot.
+        assert_eq!(
+            real_path(&alt.join("srv/a/out/../b")).expect("out .."),
+            root.join("b")
+        );
+        assert_eq!(
+            real_path(&alt.join("srv/a/rel/../x")).expect("rel .."),
+            alt.join("srv/x")
+        );
+        // A `..` after a component that does not exist takes it off, a
+        // `.` is dropped, and `..` at the root stays there.
+        assert_eq!(
+            real_path(&alt.join("srv/a/none/../c")).expect("none .."),
+            alt.join("srv/a/c")
+        );
+        assert_eq!(
+            real_path(&alt.join("./srv/a/out/./x")).expect("dots"),
+            host.join("x")
+        );
+        assert_eq!(real_path(Path::new("/..")).expect("root"), Path::new("/"));
+        // A loop of links is an error, as is a path that is not absolute.
+        symlink(alt.join("srv/a/l2"), alt.join("srv/a/l1")).expect("l1");
+        symlink(alt.join("srv/a/l1"), alt.join("srv/a/l2")).expect("l2");
+        assert!(real_path(&alt.join("srv/a/l1/x")).is_err());
+        assert!(real_path(Path::new("srv/a")).is_err());
+        // A path through a file is an error (ENOTDIR), not a missing
+        // directory.
+        fs::write(alt.join("srv/a/file"), b"").expect("file");
+        assert!(real_path(&alt.join("srv/a/file/x")).is_err());
     }
 
     /// The clone's labels are read from the device as `skyzfs_nvlist`

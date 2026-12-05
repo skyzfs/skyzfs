@@ -752,35 +752,55 @@ impl Ops for Fake {
 
     fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error> {
         self.call(&["real-path", &path.display().to_string()])?;
-        let mut p = path.to_path_buf();
-        // As the kernel walks a path: the link nearest the root first,
-        // and again from the top of what it gives.
-        for _ in 0..40 {
-            let hit = self
+        // As the kernel walks a path: a component at a time, a link of
+        // the table (whose dataset is mounted) replaced by its target
+        // where it is met, so that a `..` after it applies to where it
+        // led; `.` dropped and `..` taking a component off what is
+        // resolved. Nothing else is a link, and every other path is
+        // taken to exist.
+        let parts = |p: &Path| -> Vec<String> {
+            p.components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+                    std::path::Component::ParentDir => Some("..".to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut todo: VecDeque<String> = parts(path).into();
+        let mut done = PathBuf::from("/");
+        let mut links = 0usize;
+        while let Some(part) = todo.pop_front() {
+            if part == ".." {
+                done.pop();
+                continue;
+            }
+            let next = done.join(&part);
+            let to = self
                 .links
                 .iter()
-                .filter(|(owner, link, _)| {
-                    self.link_present(owner.as_deref()) && p.starts_with(link)
-                })
-                .min_by_key(|(_, link, _)| link.components().count())
-                .map(|(_, link, to)| (link.clone(), to.clone()));
-            let Some((link, to)) = hit else {
-                return Ok(p);
-            };
-            let rest = p
-                .strip_prefix(&link)
-                .map(Path::to_path_buf)
-                .unwrap_or_default();
-            p = if rest.as_os_str().is_empty() {
-                to
-            } else {
-                to.join(rest)
-            };
+                .find(|(owner, link, _)| self.link_present(owner.as_deref()) && *link == next)
+                .map(|(_, _, to)| to.clone());
+            match to {
+                Some(to) => {
+                    links += 1;
+                    if links > 40 {
+                        return Err(Error::Failed(format!(
+                            "cannot resolve {}: too many levels of symbolic links",
+                            path.display()
+                        )));
+                    }
+                    if to.is_absolute() {
+                        done = PathBuf::from("/");
+                    }
+                    for c in parts(&to).into_iter().rev() {
+                        todo.push_front(c);
+                    }
+                }
+                None => done = next,
+            }
         }
-        Err(Error::Failed(format!(
-            "cannot resolve {}: too many levels of symbolic links",
-            path.display()
-        )))
+        Ok(done)
     }
 
     fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error> {

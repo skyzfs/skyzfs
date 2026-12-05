@@ -846,8 +846,14 @@ pub struct MountItem {
     /// mount step sets; where it has none, the mount step returns the
     /// property with `zfs inherit -S` (a received value, else `on`).
     pub local: bool,
-    /// Its `mountpoint` as `zfs get` reads it now.
+    /// Its `mountpoint` as `zfs get` reads it now, the altroot taken
+    /// off.
     pub mountpoint: String,
+    /// Where `zfs mount` and a `canmount` set or inherit mount it: its
+    /// `mountpoint` as `zfs get` reads it, the altroot in front, as
+    /// written (a `..` in it is the kernel's to resolve, after any link
+    /// before it; review of #230 at 1960f5b, B1).
+    pub at: String,
 }
 
 impl MountItem {

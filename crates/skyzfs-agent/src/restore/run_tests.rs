@@ -1787,3 +1787,151 @@ fn a_link_in_a_parent_that_points_out_of_the_altroot_is_never_mounted_through() 
     );
     assert!(!b.iter().any(|(s, _)| s.starts_with("new/a/b")), "{b:?}");
 }
+
+#[test]
+fn a_dot_dot_after_a_link_is_resolved_where_the_link_led() {
+    // Review of #230 at 1960f5b, B1: the kernel follows a link before a
+    // `..` that comes after it, so `/srv/a/l/../b` with `l` a link to
+    // `/mnt/data` is `/mnt/b`, though the lexical reading is
+    // `/srv/a/b`. The restore checks ZFS's raw target, as `zfs mount`
+    // will use it.
+    let dotted = |f: &mut Fake| {
+        let r = f.resolved.as_mut().expect("resolved");
+        let b = r
+            .manifest
+            .members
+            .iter_mut()
+            .find(|m| m.name == "tank/a/b")
+            .expect("tank/a/b");
+        *b = member(
+            "tank/a/b",
+            Kind::Filesystem,
+            3,
+            &[("mountpoint", "/srv/a/l/../b")],
+        );
+    };
+    let link = || {
+        (
+            Some("new/a".to_string()),
+            PathBuf::from("/alt/srv/a/l"),
+            PathBuf::from("/mnt/data"),
+        )
+    };
+
+    let mut f = case();
+    dotted(&mut f);
+    f.links.push(link());
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("new/a/b: its mount point /alt/srv/a/l/../b is /mnt/b with its links followed, not under the altroot /alt")),
+        "{e:?}"
+    );
+    assert!(
+        f.calls.iter().any(|c| c == "real-path /alt/srv/a/l/../b"),
+        "{:?}",
+        f.calls
+    );
+    assert!(
+        !f.calls.iter().any(|c| c == "mount new/a/b"),
+        "{:?}",
+        f.calls
+    );
+    assert!(!f.ds["new/a/b"].mounted);
+    // What was mounted before the refusal stays, and is named
+    // (review S2).
+    let kept = fact(&f, "mounted_before_refusal");
+    assert!(
+        kept.len() >= 2 && kept[0] == (kept.len() - 1).to_string(),
+        "{kept:?}"
+    );
+    assert!(kept.contains(&"new/a"), "{kept:?}");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains(&format!("; mounted before it and left mounted: {}; the members after it in the order keep canmount=off", kept[1..].join(" ")))),
+        "{e:?}"
+    );
+
+    // Without the link the same value is under the altroot, and new/a/b
+    // is mounted.
+    let mut f = case();
+    dotted(&mut f);
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(f.ds["new/a/b"].mounted, "{:?}", f.calls);
+    assert!(fact_none(&f, "mounted_before_refusal"));
+
+    // The browse mounts at its own target, lexically resolved and then
+    // checked, so the link before the `..` is never walked.
+    let mut f = case();
+    dotted(&mut f);
+    f.links.push(link());
+    run::browse(&mut f, &options()).expect("browsed");
+    let b = browsed(&f);
+    assert!(
+        b.contains(&("new/a/b@t".into(), "/alt/srv/a/b".into())),
+        "{b:?}"
+    );
+}
+
+#[test]
+fn the_root_dataset_and_the_altroot_are_checked_too() {
+    let refused = |f: &Fake, e: &Error, what: &str| {
+        assert!(matches!(e, Error::Failed(w) if w.contains(what)), "{e:?}");
+        assert!(
+            !f.calls.iter().any(|c| c.starts_with("mount ")),
+            "{:?}",
+            f.calls
+        );
+    };
+
+    // An altroot whose links lead to `/` puts every place on the node's
+    // own (review S1): nothing is mounted.
+    let mut f = case();
+    f.links
+        .push((None, PathBuf::from("/alt"), PathBuf::from("/")));
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    refused(&f, &e, "the altroot /alt is / with its links followed; it was not mounted, nor anything after it in the order");
+    assert_eq!(fact(&f, "mounted_before_refusal"), vec!["0"]);
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("mounted before it and left mounted: none")),
+        "{e:?}"
+    );
+    let mut f = case();
+    f.links
+        .push((None, PathBuf::from("/alt"), PathBuf::from("/")));
+    let e = run::browse(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("the altroot /alt is / with its links followed")),
+        "{e:?}"
+    );
+    assert!(browsed(&f).is_empty(), "{:?}", browsed(&f));
+
+    // The first in the order, the pool's root, is checked as the others
+    // are: a link of the node's own where it mounts is followed.
+    // The import's altroot in front of the default `/new`.
+    let root = PathBuf::from("/alt/new");
+    let mut f = case();
+    f.links.push((None, root.clone(), PathBuf::from("/etc")));
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    refused(
+        &f,
+        &e,
+        &format!(
+            "new: its mount point {} is /etc with its links followed, not under the altroot /alt",
+            root.display()
+        ),
+    );
+
+    // A sibling of the altroot that shares its name's first letters is
+    // not under it: the comparison is by component.
+    let mut f = case();
+    f.links.push((
+        Some("new/a".into()),
+        PathBuf::from("/alt/srv/a/b"),
+        PathBuf::from("/alt2/b"),
+    ));
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("new/a/b: its mount point /alt/srv/a/b is /alt2/b with its links followed, not under the altroot /alt")),
+        "{e:?}"
+    );
+    assert!(!f.ds["new/a/b"].mounted);
+}
