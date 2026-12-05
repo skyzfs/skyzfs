@@ -1088,7 +1088,11 @@ impl<'a, O: Ops> Run<'a, O> {
     /// altroot as written, is resolved with its links followed and must
     /// be under the altroot as its own links resolve it (read once, into
     /// `alt_real`); otherwise the run ends here, before this mount and
-    /// any after it, with what is mounted left mounted.
+    /// any after it. Its error names what was mounted before it; the
+    /// run's undo then unmounts that and exports the pool
+    /// ([`super::undo::after`]), unless the test hook
+    /// `--keep-on-failure` keeps it (the lead's ruling on Q2 of M3.5b's
+    /// plan: a failure in the mount step is undone too).
     ///
     /// `target` is ZFS's own value as written in the restore, as `zfs
     /// mount` will walk it (review of #230 at 1960f5b, B1); it holds no
@@ -1266,8 +1270,8 @@ impl<'a, O: Ops> Run<'a, O> {
                         up_so_far.join(" ")
                     };
                     return Err(Error::Failed(format!(
-                        "{why}; mounted before it and left mounted: {kept}; the members \
-                         after it in the order keep canmount=off"
+                        "{why}; mounted before it: {kept}; the members after it in the \
+                         order were not mounted (canmount=off)"
                     )));
                 }
             }

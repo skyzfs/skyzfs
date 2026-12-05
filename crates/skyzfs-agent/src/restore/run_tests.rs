@@ -1737,7 +1737,7 @@ fn a_link_in_a_parent_that_points_out_of_the_altroot_is_never_mounted_through() 
     );
     assert!(kept.contains(&"new/a"), "{kept:?}");
     assert!(
-        matches!(&e, Error::Failed(w) if w.contains(&format!("; mounted before it and left mounted: {}; the members after it in the order keep canmount=off", kept[1..].join(" ")))),
+        matches!(&e, Error::Failed(w) if w.contains(&format!("; mounted before it: {}; the members after it in the order were not mounted (canmount=off)", kept[1..].join(" ")))),
         "{e:?}"
     );
     let at = f.calls.iter().position(|c| c == "mount new/a");
@@ -1853,7 +1853,7 @@ fn the_root_dataset_and_the_altroot_are_checked_too() {
     );
     assert_eq!(fact(&f, "mounted_before_refusal"), vec!["0"]);
     assert!(
-        matches!(&e, Error::Failed(w) if w.contains("mounted before it and left mounted: none")),
+        matches!(&e, Error::Failed(w) if w.contains("mounted before it: none; the members after it")),
         "{e:?}"
     );
 
@@ -2201,7 +2201,7 @@ fn a_failed_mount_names_what_it_left_mounted() {
         assert!(kept.contains(&"new"), "{at}: {kept:?}");
         assert!(!kept.contains(&"new/c"), "{at}: {kept:?}");
         assert!(
-            matches!(&e, Error::Failed(w) if w.starts_with("boom; mounted before it and left mounted: ") && w.contains(&kept[1..].join(" ")) && w.ends_with("the members after it in the order keep canmount=off")),
+            matches!(&e, Error::Failed(w) if w.starts_with("boom; mounted before it: ") && w.contains(&kept[1..].join(" ")) && w.ends_with("the members after it in the order were not mounted (canmount=off)")),
             "{at}: {e:?}"
         );
     }
