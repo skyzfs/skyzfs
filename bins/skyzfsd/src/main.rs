@@ -60,6 +60,9 @@ fn run(command: &Command) -> Output {
                 skyzfsd::clone::place_within(remote, source, placing, cloning.kill_at)
             })
         }
+        Command::Delete(deleting) => commands::delete_clone(deleting, |remote, source| {
+            skyzfsd::clone::delete::delete_within(remote, source, deleting.kill_at)
+        }),
         Command::Create(create) => {
             let id = match random_id() {
                 Ok(id) => id,
