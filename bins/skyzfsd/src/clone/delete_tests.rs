@@ -149,15 +149,16 @@ fn assert_deleted(world: &World, name: &str, lease: Option<Lease>) {
 }
 
 /// The lease row a delete leaves where `before` was the row it found:
-/// none where there was none; else the delete's, released, at the next
-/// epoch, or at the same where the delete held it already (one cut off).
+/// the delete's, released, at epoch 1 where there was none (a clone
+/// never served), at the next epoch where another holder had it, or at
+/// the same where the delete held it already (one cut off).
 fn fenced_from(before: Option<Lease>) -> Option<Lease> {
-    before.map(|before| Lease {
+    Some(Lease {
         holder: HOLDER.to_owned(),
-        epoch: if before.holder == HOLDER {
-            before.epoch
-        } else {
-            before.epoch + 1
+        epoch: match before {
+            None => 1,
+            Some(before) if before.holder == HOLDER => before.epoch,
+            Some(before) => before.epoch + 1,
         },
         expires_at_ms: 0,
     })
@@ -339,6 +340,8 @@ fn a_delete_cut_off_after_each_step_is_finished_by_the_next() {
             .clone("pg-clone", "t")
             .expect_err("held by the delete");
         assert!(refused.contains("held by a delete"), "{step:?}: {refused}");
+        let refused = create(&world, "pg-clone").expect_err("held by the delete");
+        assert!(refused.contains("held by a delete"), "{step:?}: {refused}");
         let something = left.head.is_some()
             || left.objects.contains(&keys::superblock(vol, 0))
             || left.objects.contains(&keys::clone_base(vol));
@@ -370,6 +373,67 @@ fn a_delete_cut_off_after_each_step_is_finished_by_the_next() {
         );
         assert_deleted(&world, "pg-clone", lease.clone());
     }
+}
+
+/// A delete cut off, whose lease then ran out without being let go,
+/// leaves a name `create` and `clone` refuse as a delete's; the same
+/// delete run again takes its own lease over at the same epoch (it is
+/// its holder's), finishes, and lets it go (the lead's ruling on #233's
+/// D1 and D3).
+#[test]
+fn a_cut_off_delete_whose_lease_ran_out_is_taken_up_by_the_next() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    let vol = clone_remote("pg-clone").id;
+    let cut = catch_unwind(AssertUnwindSafe(|| {
+        block_on(delete(
+            world.store.as_ref(),
+            world.refs().as_ref(),
+            &clone_remote("pg-clone"),
+            "pg-data",
+            now_ms(),
+            &|reached| {
+                if reached == DeleteStep::Head {
+                    panic!("killed at {}", reached.name());
+                }
+            },
+        ))
+    }));
+    assert!(cut.is_err(), "cut off");
+    let held = state(&world, "pg-clone").lease.expect("the delete's lease");
+    // The lease runs out: renewed by its own holder for 1 ms.
+    block_on(world.refs().lease_acquire(vol, HOLDER, 1)).expect("renewed");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let ran_out = state(&world, "pg-clone").lease.expect("the delete's lease");
+    assert_eq!(
+        (ran_out.holder.as_str(), ran_out.epoch),
+        (HOLDER, held.epoch)
+    );
+    assert!(
+        ran_out.expires_at_ms != 0 && ran_out.expires_at_ms <= now_ms(),
+        "run out, not let go: {ran_out:?}"
+    );
+    let refused = create(&world, "pg-clone").expect_err("held by a delete");
+    assert!(refused.contains("held by a delete"), "{refused}");
+    let refused = world.clone("pg-clone", "t").expect_err("held by a delete");
+    assert!(refused.contains("held by a delete"), "{refused}");
+
+    let rest = deleted(&world, "pg-clone", "pg-data").expect("taken up");
+    assert_eq!(rest.fenced, None, "its own lease, at the same epoch");
+    assert!(rest.superblock && rest.clone_base, "{rest:?}");
+    let after = state(&world, "pg-clone").lease.expect("kept");
+    assert_eq!(
+        after,
+        Lease {
+            holder: HOLDER.to_owned(),
+            epoch: held.epoch,
+            expires_at_ms: 0,
+        }
+    );
+    world
+        .clone("pg-clone", "t")
+        .expect("cloned again once let go");
 }
 
 /// A clone whose lease is live is refused as in use, with nothing
@@ -847,7 +911,17 @@ fn a_failed_step_ends_the_delete_and_the_next_finishes_it() {
         why.contains("deleting its head") && why.contains("Deleted before: nothing"),
         "{why}"
     );
-    assert_eq!(state(&world, "pg-clone"), before);
+    let left = state(&world, "pg-clone");
+    let held = left.lease.clone().expect("the delete's lease, kept");
+    assert_eq!((held.holder.as_str(), held.epoch), (HOLDER, 1));
+    assert_eq!(
+        State {
+            lease: None,
+            ..left
+        },
+        before,
+        "nothing else changed"
+    );
     deleted(&world, "pg-clone", "pg-data").expect("the rest");
     assert_deleted(&world, "pg-clone", None);
 
@@ -917,12 +991,30 @@ fn a_failed_step_ends_the_delete_and_the_next_finishes_it() {
 
 /// D3 of #233's review: a delete of a clone never served, cut off after
 /// its head or its superblock, leaves its clone base, so that `create`
-/// refuses the name; the same delete then finishes it.
+/// `create` of the name `name`, of the clones' size.
+fn create(world: &World, name: &str) -> Result<crate::upload::Placed, String> {
+    block_on(crate::upload::place(
+        world.store.clone(),
+        world.refs(),
+        &clone_remote(name),
+        super::tests::SIZE,
+    ))
+}
+
+/// A clone never served, whose delete is cut off after each step, is
+/// left with the delete's lease at epoch 1, live: `create` and `clone`
+/// refuse the name, saying a delete holds it, until the same command
+/// finishes, and then take it (the lead's ruling on D3 of #233's review:
+/// a name half deleted, with a pin left on the source, is not taken).
+/// The superblock goes before the clone base, so that one cut off
+/// between them has a clone base and no superblock.
 #[test]
-fn a_delete_cut_off_before_its_clone_base_leaves_a_name_create_refuses() {
-    for step in [DeleteStep::Head, DeleteStep::Superblock] {
+fn a_delete_cut_off_at_each_step_leaves_a_name_create_and_clone_refuse() {
+    for step in DeleteStep::ALL {
         let world = World::new();
         world.clone("pg-clone", "t").expect("made");
+        let vol = clone_remote("pg-clone").id;
+        assert_eq!(state(&world, "pg-clone").lease, None, "never served");
         let cut = catch_unwind(AssertUnwindSafe(|| {
             block_on(delete(
                 world.store.as_ref(),
@@ -938,20 +1030,104 @@ fn a_delete_cut_off_before_its_clone_base_leaves_a_name_create_refuses() {
             ))
         }));
         assert!(cut.is_err(), "{step:?}: cut off");
-        let refused = block_on(crate::upload::place(
-            world.store.clone(),
-            world.refs(),
-            &clone_remote("pg-clone"),
-            super::tests::SIZE,
-        ))
-        .expect_err("refused");
-        assert!(
-            refused.contains("a clone was begun under the name"),
-            "{step:?}: {refused}"
-        );
+        let left = state(&world, "pg-clone");
+        let held = left.lease.clone().expect("the delete's lease");
+        assert_eq!((held.holder.as_str(), held.epoch), (HOLDER, 1), "{step:?}");
+        assert!(held.expires_at_ms > now_ms(), "{step:?}: {held:?}");
+        if step == DeleteStep::Superblock {
+            assert!(
+                !left.objects.contains(&keys::superblock(vol, 0))
+                    && left.objects.contains(&keys::clone_base(vol)),
+                "the superblock goes first: {left:?}"
+            );
+        }
+        let refused = create(&world, "pg-clone").expect_err("held by the delete");
+        assert!(refused.contains("held by a delete"), "{step:?}: {refused}");
+        let refused = world
+            .clone("pg-clone", "t")
+            .expect_err("held by the delete");
+        assert!(refused.contains("held by a delete"), "{step:?}: {refused}");
         deleted(&world, "pg-clone", "pg-data").expect("the rest");
         assert_deleted(&world, "pg-clone", None);
+        assert_eq!(
+            create(&world, "pg-clone"),
+            Ok(crate::upload::Placed::Made),
+            "{step:?}: the name is free once the delete has let its lease go"
+        );
     }
+}
+
+/// A name with a head whose lease row names another holder is refused by
+/// `clone`, whether that lease is released or has run out: the volume
+/// under it has been served, and only a delete's lease that it let go
+/// is no serve.
+#[test]
+fn a_served_name_with_a_head_is_refused_whatever_its_lease() {
+    for released in [true, false] {
+        let world = World::new();
+        world.clone("pg-clone", "t").expect("made");
+        let vol = clone_remote("pg-clone").id;
+        let refs = world.refs();
+        if released {
+            block_on(refs.lease_acquire(vol, "node-a", 30_000)).expect("taken");
+            block_on(refs.lease_release(vol, "node-a")).expect("released");
+        } else {
+            block_on(refs.lease_acquire(vol, "node-a", 1)).expect("taken");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let lease = state(&world, "pg-clone").lease.expect("a lease row");
+        assert!(lease.expires_at_ms <= now_ms(), "not live: {lease:?}");
+        let refused = world.clone("pg-clone", "t").expect_err("served");
+        assert!(
+            refused.contains("has been served: its lease names node-a at epoch 1"),
+            "released {released}: {refused}"
+        );
+    }
+}
+
+/// [`super::delete::delete_within`]'s body deletes on what it connects
+/// to, and past its time limit fails, saying that what was deleted
+/// before is not known (the reviewer's plant of #233: `delete_within`
+/// read as nothing deleted).
+#[test]
+fn the_delete_runs_on_its_connection_within_its_limit() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    let (store, refs) = (world.store.clone(), world.refs());
+    let done = super::delete::connected_within(
+        &clone_remote("pg-clone"),
+        "pg-data",
+        std::time::Duration::from_secs(30),
+        move || async move { (store, refs) },
+        &|_| {},
+    )
+    .expect("deleted");
+    assert!(done.head && done.clone_base && done.superblock, "{done:?}");
+    assert_deleted(&world, "pg-clone", None);
+
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    let before = state(&world, "pg-clone");
+    let (store, refs) = (world.store.clone(), world.refs());
+    let late = super::delete::connected_within(
+        &clone_remote("pg-clone"),
+        "pg-data",
+        std::time::Duration::from_millis(20),
+        move || async move {
+            std::future::pending::<()>().await;
+            (store, refs)
+        },
+        &|_| {},
+    );
+    let Err(NotDeleted::Failed(why)) = late else {
+        panic!("{late:?}");
+    };
+    assert!(
+        why.contains("did not answer within")
+            && why.contains("What was deleted before is not known"),
+        "{why}"
+    );
+    assert_eq!(state(&world, "pg-clone"), before, "nothing deleted");
 }
 
 /// The pins of a name are matched whole, and on the source's snapshots

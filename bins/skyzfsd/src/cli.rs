@@ -326,20 +326,21 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       none. The same command deletes what is left; on a name with
       nothing left it says so and exits 0. A name under which only
       a pin is left is accepted. NAME's commits and segments stay in the
-      bucket: nothing in this version removes them. Where NAME was
-      served, its lease is taken first, at a newer epoch, which fences
+      bucket: nothing in this version removes them. NAME's lease is
+      taken first, at a newer epoch where NAME was served, which fences
       the daemon that served it, and let go at the end; the lease row is
       kept, so that a later serve of the name takes it at a newer epoch
-      still. clone takes the name again once the delete has let its
-      lease go, and refuses it while the delete holds it (a delete under
-      way or cut off: run it again). Refused with nothing deleted, status
+      still. clone and create take the name again once the delete has
+      let its lease go, and refuse it while the delete holds it (a delete
+      under way or cut off: run it again). Refused with nothing deleted, status
       5: a NAME whose lease is live (a daemon serves it, or was killed
       less than a lease's time ago), or whose head moved or lease was
       taken while it was being deleted. Refused with nothing deleted,
       status 1: a NAME that is not a clone of SOURCE (a volume create
       made, a clone of another volume, a superblock alone with no pin on
       SOURCE); a clone with refs other than its head (snapshots of it
-      published) or rows other than that of its last upload. Object
+      published) or rows other than that of its last upload; DIR a
+      symbolic link or not a directory. Object
       storage failing is status 1 too, and says what was deleted before.
       With --dir DIR, the volume in DIR is locked for the whole delete,
       and refused while a daemon serves it (status 5) or where DIR holds

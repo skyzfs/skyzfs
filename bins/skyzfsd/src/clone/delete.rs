@@ -26,16 +26,23 @@
 //! (`skynbd_refs::RefStore::transact_as`): it lands only while no other
 //! holder has taken the lease from the delete. The delete's holder has
 //! spaces in it, which no `--holder` may have (`crate::cli::check_holder`).
-//! `skyzfsd clone` takes a name whose lease the delete let go, with a
-//! head (the name cloned again since) or without, and a name with no
-//! head whose lease of another holder is not live; it refuses one whose
-//! lease the delete holds or did not let go
+//! `skyzfsd clone` and `create` take a name whose lease the delete let
+//! go, with a head (the name cloned again since) or without, and refuse
+//! one whose lease the delete holds or did not let go
+//! (`crate::upload::unserved`); `clone` also takes a name with no head
+//! whose lease of another holder is not live
 //! (`super::unserved_or_deleted`).
 //!
 //! # The order, and a delete cut off
 //!
-//! The lease is taken first, where the name has a lease row (a clone
-//! never served has none, and nothing to fence). The head goes next, in
+//! The lease is taken first, whenever there is anything to delete: at a
+//! newer epoch where another holder had it, and at epoch 1 where the
+//! name had no lease row (a clone never served, with nothing to fence).
+//! A delete cut off at any step after it so leaves the name with a
+//! lease of the delete not let go, which `create` and `clone` refuse,
+//! saying to run the delete to its end: a name half deleted is not taken
+//! for another volume, and the pins left on the source are let go by
+//! that run (D3 of #233's review, the lead's ruling). The head goes next, in
 //! one transaction with the row: once it lands,
 //! no engine opens the clone, and an upload of the clone's daemon is
 //! refused (its swap compares the head, and its lease is the delete's).
@@ -53,7 +60,10 @@
 //! `--kill-at` ([`DeleteStep`]) kills the daemon right after each step
 //! lands. A delete cut off while it holds the lease leaves it live for
 //! [`LEASE_MS`]: the same command takes it up again (it is its own
-//! holder's), and `clone` and `serve` are refused meanwhile.
+//! holder's), and `serve` is refused meanwhile; `clone` and `create` are
+//! refused until a delete lets it go. A name left with nothing but that
+//! lease is finished by the same command, which lets the lease go and
+//! says there is nothing to delete.
 //!
 //! # What is refused, with nothing deleted
 //!
@@ -361,11 +371,20 @@ where
             deleted.said(source)
         ))
     };
-    // The lease, taken at a newer epoch: the daemon that served the clone
-    // is fenced. A row the delete let go already is left as it is, so a
-    // second delete changes nothing.
-    let held = match &lease {
-        Some(lease) if !(lease.holder == HOLDER && lease.expires_at_ms == 0) => {
+    // The lease, taken whenever there is anything to delete, at a newer
+    // epoch where another holder had it: the daemon that served the clone
+    // is fenced, and a delete cut off leaves the lease to the delete, not
+    // let go, which `create` and `clone` refuse until the delete is run
+    // to its end (D3 of #233's review). A row the delete let go already
+    // is left as it is, so a second delete changes nothing; a name with
+    // nothing under it gets no lease row.
+    let let_go =
+        matches!(&lease, Some(lease) if lease.holder == HOLDER && lease.expires_at_ms == 0);
+    let anything = head.is_some() || row || superblock || base.is_some() || !pins.is_empty();
+    let held = if !anything && (lease.is_none() || let_go) {
+        None
+    } else {
+        {
             let taken = match refs.lease_acquire(vol, HOLDER, LEASE_MS).await {
                 Ok(LeaseOutcome::Acquired(taken)) => taken,
                 Ok(LeaseOutcome::Held(now)) => {
@@ -377,13 +396,15 @@ where
                 }
                 Err(e) => return Err(cut(&deleted, "its lease", &e)),
             };
-            if taken.epoch != lease.epoch {
+            if lease
+                .as_ref()
+                .is_some_and(|lease| taken.epoch != lease.epoch)
+            {
                 deleted.fenced = Some(taken.epoch);
             }
             reached(DeleteStep::Lease);
             Some(taken.epoch)
         }
-        _ => None,
     };
     if head.is_some() || row {
         head_and_row(refs, vol, head, row, held, &named)
@@ -590,9 +611,32 @@ pub fn delete_within(
             super::kill::sigkill()(step.name());
         }
     };
-    crate::upload::within(crate::upload::PLACE_LIMIT, async {
-        let (objects, refs) = crate::upload::connect(remote).await;
-        Ok(delete(&objects, &refs, remote, source, now_ms(), &reached).await)
+    connected_within(
+        remote,
+        source,
+        crate::upload::PLACE_LIMIT,
+        || crate::upload::connect(remote),
+        &reached,
+    )
+}
+
+/// [`delete`] on what `connect` connects to, within `limit`: the body of
+/// [`delete_within`], which the tests run on a store in memory.
+pub(super) fn connected_within<S, R, Fut>(
+    remote: &Remote,
+    source: &str,
+    limit: std::time::Duration,
+    connect: impl FnOnce() -> Fut,
+    reached: &dyn Fn(DeleteStep),
+) -> Result<Deleted, NotDeleted>
+where
+    S: ObjectStore,
+    R: RefStore,
+    Fut: std::future::Future<Output = (S, R)>,
+{
+    crate::upload::within(limit, async {
+        let (objects, refs) = connect().await;
+        Ok(delete(&objects, &refs, remote, source, now_ms(), reached).await)
     })
     .unwrap_or_else(|why| {
         Err(NotDeleted::Failed(format!(
