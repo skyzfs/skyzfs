@@ -212,7 +212,8 @@ pub trait Ops {
     /// dropped, a `..` taking the last component off what is resolved,
     /// and a component that does not exist kept as a directory a mount
     /// would make. A link whose target does not exist (dangling) is an
-    /// error, as is a loop of links.
+    /// error, as is a loop of links and a component that exists and is
+    /// not a directory.
     fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error>;
     /// The private directory above `altroot` (design §5.4 at 1ad9eec):
     /// its parent, made by the agent with mode 0700 where it is not
@@ -345,6 +346,17 @@ impl<'a, O: Ops> Run<'a, O> {
     fn private(&mut self) -> Result<(), Error> {
         let d = self.ops.private_dir(&self.o.altroot)?;
         let alt = self.ops.real_path(&self.o.altroot)?;
+        // ZFS is given the altroot as typed (`zpool import -R`), and the
+        // browse mounts under it: what is checked must be that path, so
+        // it may hold no link (review of #230 at efbfe31, B-1).
+        if alt != self.o.altroot {
+            return Err(refused(format!(
+                "the altroot {} is {} with its links followed: ZFS is given the altroot as \
+                 typed, so its path must hold no link (design §5.4)",
+                self.o.altroot.display(),
+                alt.display()
+            )));
+        }
         if alt == d || !alt.starts_with(&d) {
             return Err(refused(format!(
                 "the altroot {} is {} with its links followed, not below its private \
@@ -540,8 +552,9 @@ impl<'a, O: Ops> Run<'a, O> {
     }
 
     /// Before the log: a member found in the clone that the mount step
-    /// would mount, at a place a `..` takes out of the altroot, is
-    /// refused (design §5.4; review of #230 at 898357b, B1). The places
+    /// would mount, at a place with a `.` or `..` component, is refused
+    /// ([`plan::under`]; design §5.4; review of #230 at 898357b, B1, and
+    /// the lead's ruling on its look at efbfe31, B-2). The places
     /// are the mount step's and the browse's, by the one rule
     /// ([`Run::mount_places`]): the manifest's local values and the
     /// received ones in force, read here before the log, a place
@@ -1004,10 +1017,10 @@ impl<'a, O: Ops> Run<'a, O> {
     /// `alt_real`); otherwise the run ends here, before this mount and
     /// any after it, with what is mounted left mounted.
     ///
-    /// `target` is ZFS's own value as written in the restore, so that a
-    /// `..` after a link is resolved where the link led, as `zfs mount`
-    /// will (review of #230 at 1960f5b, B1); the browse passes its own
-    /// target, which it then mounts.
+    /// `target` is ZFS's own value as written in the restore, as `zfs
+    /// mount` will walk it (review of #230 at 1960f5b, B1); it holds no
+    /// `.` or `..` component, which is refused before any mount. The
+    /// browse passes its own target, which it then mounts.
     ///
     /// The check and the mount are two calls, and `zfs mount` resolves
     /// the path again (review of #230 at 1960f5b, D2). What keeps a link
@@ -1028,23 +1041,25 @@ impl<'a, O: Ops> Run<'a, O> {
     }
 
     /// The half of [`Run::through_links`] that judges: `real`, `target`
-    /// with its links followed, must be under the altroot as its own
-    /// links resolve it.
+    /// with its links followed, must be under the altroot. The
+    /// directories `zfs mount` makes on the way are then on the way to
+    /// `real` too, since no mount point with a `.` or `..` component
+    /// reaches this check ([`plan::under`]; design §5.4).
     fn inside(&self, who: &str, target: &Path, real: &Path) -> Result<(), Error> {
         let alt = self
             .alt_real
             .as_ref()
             .ok_or_else(|| Error::Failed("the altroot was not checked before the mounts".into()))?;
-        if real.starts_with(alt) {
-            return Ok(());
+        if !real.starts_with(alt) {
+            return Err(Error::Failed(format!(
+                "{who}: its mount point {} is {} with its links followed, not under the \
+                 altroot {}; it was not mounted, nor anything after it in the order",
+                target.display(),
+                real.display(),
+                alt.display()
+            )));
         }
-        Err(Error::Failed(format!(
-            "{who}: its mount point {} is {} with its links followed, not under the altroot {}; \
-             it was not mounted, nor anything after it in the order",
-            target.display(),
-            real.display(),
-            alt.display()
-        )))
+        Ok(())
     }
 
     fn mount(&mut self, m: &Manifest, at: &[(String, String)]) -> Result<(), Error> {
@@ -1077,10 +1092,14 @@ impl<'a, O: Ops> Run<'a, O> {
                     Some(p) => plan::same_place(p, &zfs),
                     None => !zfs.starts_with('/'),
                 };
-                // A place that a `..` takes out of the altroot would mount
-                // the member at a path of the node's own (design §5.4;
-                // review of #230 at 898357b, B1): checked as the browse
-                // checks it, before anything is mounted.
+                // A place or ZFS's value with a `.` or `..` component is
+                // refused (design §5.4; review of #230 at 898357b, B1, and
+                // the lead's ruling on its look at efbfe31, B-2): checked
+                // as the browse checks it, before anything is mounted.
+                // Read as "any member that mounts": a member that does not
+                // is never given to `zfs mount`, and what its children
+                // inherit is checked as their own value (the reading the
+                // run held since 5fe5cf4, S1; put to the lead).
                 for p in place.iter().chain(std::iter::once(&zfs)) {
                     if p.starts_with('/') {
                         if let Err(e) = plan::under(&self.o.altroot, p) {
@@ -1146,17 +1165,21 @@ impl<'a, O: Ops> Run<'a, O> {
         let (mut by_canmount, mut explicit) = (0usize, 0usize);
         let mut up_so_far: Vec<String> = Vec::new();
         for item in plan::mount_order(items) {
-            // Where the mount lands, links followed, now that its parents
-            // are mounted, and before its canmount is touched, which can
-            // mount it ([`Run::through_links`]). The path is ZFS's own,
-            // as written: the kernel follows a link before a `..` that
-            // comes after it, which a lexical reading does not (review
-            // of #230 at 1960f5b, B1).
-            if item.mounts() {
-                let target = PathBuf::from(&item.at);
-                if let Err(e) = self.through_links(&item.dataset, &target) {
-                    // What stays mounted, and that the rest are not
-                    // (review of #230 at 1960f5b, S2).
+            match self.mount_one(&item) {
+                Ok(None) => {}
+                Ok(Some(by)) => {
+                    if by {
+                        by_canmount += 1;
+                    } else {
+                        explicit += 1;
+                    }
+                    up_so_far.push(item.dataset.clone());
+                }
+                Err(e) => {
+                    // What stays mounted, and that the rest are not, for
+                    // a refusal of the check and a failure of `zfs set`,
+                    // `inherit` or `mount` alike (review of #230 at
+                    // 1960f5b, S2, and at efbfe31, defect 4).
                     self.fact(
                         "mounted_before_refusal",
                         std::iter::once(up_so_far.len().to_string()).chain(up_so_far.clone()),
@@ -1175,32 +1198,6 @@ impl<'a, O: Ops> Run<'a, O> {
                     )));
                 }
             }
-            // The manifest's canmount is set; where it has none, the
-            // members step's guard is cleared with `inherit -S`, which
-            // returns a received value, else the default `on`: a
-            // replica's `off` or `noauto` is carried as it is.
-            if item.local {
-                self.ops
-                    .set(&item.dataset, plan::CANMOUNT, &item.canmount, false)?;
-            } else {
-                self.ops.inherit(&item.dataset, plan::CANMOUNT)?;
-            }
-            if !item.mounts() {
-                continue;
-            }
-            let up: BTreeSet<String> = self
-                .ops
-                .mounted(&self.o.pool)?
-                .into_iter()
-                .map(|(s, _)| s)
-                .collect();
-            if up.contains(&item.dataset) {
-                by_canmount += 1;
-            } else {
-                self.ops.mount(&item.dataset)?;
-                explicit += 1;
-            }
-            up_so_far.push(item.dataset.clone());
         }
         self.fact(
             "mounted",
@@ -1213,6 +1210,44 @@ impl<'a, O: Ops> Run<'a, O> {
             ],
         );
         Ok(())
+    }
+
+    /// One member of the mount step: checked, its `canmount` set or
+    /// inherited, and mounted where it mounts. `Ok(None)` for one that
+    /// does not mount, `Ok(Some(true))` for one its `canmount` mounted,
+    /// `Ok(Some(false))` for one `zfs mount` mounted.
+    fn mount_one(&mut self, item: &plan::MountItem) -> Result<Option<bool>, Error> {
+        // Where the mount lands, links followed, now that its parents
+        // are mounted, and before its canmount is touched, which can
+        // mount it ([`Run::through_links`]). The path is ZFS's own, as
+        // written (review of #230 at 1960f5b, B1), with no `.` or `..`.
+        if item.mounts() {
+            self.through_links(&item.dataset, &PathBuf::from(&item.at))?;
+        }
+        // The manifest's canmount is set; where it has none, the
+        // members step's guard is cleared with `inherit -S`, which
+        // returns a received value, else the default `on`: a replica's
+        // `off` or `noauto` is carried as it is.
+        if item.local {
+            self.ops
+                .set(&item.dataset, plan::CANMOUNT, &item.canmount, false)?;
+        } else {
+            self.ops.inherit(&item.dataset, plan::CANMOUNT)?;
+        }
+        if !item.mounts() {
+            return Ok(None);
+        }
+        let up: BTreeSet<String> = self
+            .ops
+            .mounted(&self.o.pool)?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        if up.contains(&item.dataset) {
+            return Ok(Some(true));
+        }
+        self.ops.mount(&item.dataset)?;
+        Ok(Some(false))
     }
 
     /// For the members of `at` that `local` names (the file systems,
@@ -1343,7 +1378,7 @@ impl<'a, O: Ops> Run<'a, O> {
                 .map(|(name, place)| {
                     plan::under(&s.o.altroot, place)
                         .map(|t| (name, place, t))
-                        .map_err(Error::Refused)
+                        .map_err(|e| Error::Refused(format!("{name}: {e}")))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut n = 0usize;

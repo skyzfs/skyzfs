@@ -397,7 +397,10 @@ fn unescape(s: &str) -> String {
 /// component that does not exist is kept, as the directory a mount
 /// would make. A component that a link named and that does not exist
 /// is a dangling link: an error, as `mkdir -p` fails on one. More than
-/// 40 links is a loop (ELOOP).
+/// 40 links is a loop (ELOOP). A component that exists and is not a
+/// directory, the last one too, is an error (ENOTDIR), so that a `..`
+/// after a file is never taken off by text where the kernel would fail
+/// (review of #230 at efbfe31, defect 1).
 pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
     use std::collections::VecDeque;
     use std::path::Component;
@@ -448,6 +451,12 @@ pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
                 while let Some(c) = front.pop() {
                     todo.push_front(c);
                 }
+            }
+            Ok(m) if !m.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{}: not a directory", next.display()),
+                ));
             }
             Ok(_) => done = next,
             Err(e) if e.kind() == io::ErrorKind::NotFound && !from_link => done = next,
@@ -773,20 +782,47 @@ fn above(d: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `path` as `lstat` reads it, with its ACL ([`Seen`]).
+/// The value of the extended attribute that `get` reads (`lgetxattr`
+/// of one name on one path): `None` where there is none (`ENODATA`, or
+/// `EOPNOTSUPP` where the file system keeps none). Sized first with an
+/// empty buffer and read again while it grows (`ERANGE`), so that a
+/// large ACL is read whole (review of #230 at efbfe31, defect 2). Any
+/// other error is an error: the bar fails closed.
+pub fn read_xattr(
+    mut get: impl FnMut(&mut [u8]) -> Result<usize, rustix::io::Errno>,
+) -> io::Result<Option<Vec<u8>>> {
+    use rustix::io::Errno;
+    for _ in 0..8 {
+        let size = match get(&mut []) {
+            Ok(n) => n,
+            Err(e) if e == Errno::NODATA || e == Errno::OPNOTSUPP => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut buf = vec![0u8; size];
+        match get(&mut buf[..]) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(Some(buf));
+            }
+            Err(e) if e == Errno::RANGE => continue,
+            Err(e) if e == Errno::NODATA || e == Errno::OPNOTSUPP => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(io::Error::other(
+        "an extended attribute kept growing while it was read",
+    ))
+}
+
+/// `path` as `lstat` reads it, with its ACL ([`Seen`]). An NFSv4 ACL
+/// (`system.nfs4_acl`), which the bar does not parse, counts as one
+/// that grants write (review of #230 at efbfe31).
 fn seen(path: &Path) -> io::Result<Seen> {
     use std::os::unix::fs::MetadataExt as _;
     let m = fs::symlink_metadata(path)?;
-    let acl = match rustix::fs::lgetxattr(path, "system.posix_acl_access", &mut [0u8; 1024][..]) {
-        Ok(n) => n,
-        Err(e) if e == rustix::io::Errno::NODATA || e == rustix::io::Errno::OPNOTSUPP => 0,
-        Err(e) => return Err(e.into()),
-    };
-    let acl_write = acl > 0 && {
-        let mut buf = vec![0u8; acl];
-        let n = rustix::fs::lgetxattr(path, "system.posix_acl_access", &mut buf[..])?;
-        acl_grants_write(&buf[..n.min(buf.len())])
-    };
+    let posix = read_xattr(|b| rustix::fs::lgetxattr(path, "system.posix_acl_access", b))?;
+    let nfs4 = read_xattr(|b| rustix::fs::lgetxattr(path, "system.nfs4_acl", b))?;
+    let acl_write = posix.is_some_and(|v| acl_grants_write(&v)) || nfs4.is_some();
     Ok(Seen {
         path: path.to_path_buf(),
         uid: m.uid(),
@@ -796,54 +832,130 @@ fn seen(path: &Path) -> io::Result<Seen> {
     })
 }
 
+/// The first link, or other thing that is not a directory, on the
+/// part of `path` that exists, read with `lstat` from the root down;
+/// `None` when every component that exists is a directory. `path` must
+/// be absolute with no `.` or `..`.
+fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Ok(Some(format!(
+            "the altroot {} must be absolute with no . or ..",
+            path.display()
+        )));
+    }
+    let mut at = PathBuf::from("/");
+    for c in path.components() {
+        let Component::Normal(n) = c else {
+            continue;
+        };
+        at.push(n);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = fs::read_link(&at)?;
+                return Ok(Some(format!(
+                    "{} is a symbolic link (to {}): ZFS is given the altroot as typed, so \
+                     its path must hold no link; give the path the link leads to",
+                    at.display(),
+                    to.display()
+                )));
+            }
+            Ok(m) if !m.is_dir() => {
+                return Ok(Some(format!("{} is not a directory", at.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// The private directory D of design §5.4 (1ad9eec): the altroot's
-/// parent. Made by the agent, mode 0700, when it does not exist; its
-/// own parent must, so that every directory above it is one that was
-/// there and is checked. D itself must not be a link. Then D and each
-/// directory above it, on D's resolved path, read with `lstat` and no
-/// link followed, are judged by [`private_refusals`] for the agent's
-/// uid `agent`. `Ok(Ok(D))` resolved when the bar holds, `Ok(Err(why))`
-/// when it does not; `Err` when a directory cannot be read.
+/// parent, judged on the altroot's path as typed, which is the path
+/// ZFS is given (`zpool import -R`) and the browse mounts under.
 ///
-/// Conservative reading, marked: D is the altroot's parent, the
-/// nearest directory above it; an existing D is used as it is and not
-/// changed, so one that is not private is refused rather than made so.
+/// - No component of the typed path that exists may be a link or
+///   anything but a directory, so the typed path is the resolved one
+///   and what is checked is what ZFS uses (review of #230 at efbfe31,
+///   B-1).
+/// - D's own parent must exist, so that every directory above D is one
+///   that was there.
+/// - Every directory above D, read with `lstat`, is judged by
+///   [`private_refusals`] before D is made, so a refusal leaves nothing
+///   made (defect 3). Where D is still to be made, the entry below the
+///   last of them is the agent's.
+/// - D is made by the agent, mode 0700, when it does not exist; then D
+///   is judged with them.
+///
+/// `Ok(Ok(D))` when the bar holds, `Ok(Err(why))` when it does not;
+/// `Err` when a directory cannot be read.
+///
+/// Conservative reading, marked (confirmed by the lead at efbfe31): D
+/// is the altroot's parent, the nearest directory above it; an
+/// existing D is used as it is and not changed, so one that is not
+/// private is refused rather than made so.
 pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, String>> {
+    if let Some(why) = typed_refusal(altroot)? {
+        return Ok(Err(why));
+    }
     let Some(d) = altroot.parent().filter(|d| d.parent().is_some()) else {
         return Ok(Err(format!(
             "the altroot {} has no parent other than /, which is no private directory",
             altroot.display()
         )));
     };
-    match fs::symlink_metadata(d) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            use std::os::unix::fs::DirBuilderExt as _;
-            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(d) {
-                return Ok(Err(format!(
-                    "the private directory {} cannot be made: {e}",
-                    d.display()
-                )));
-            }
-        }
-        Err(e) => return Err(e),
-    }
-    let here = seen(d)?;
-    if !here.dir {
-        return Ok(Err(private_refusals(&here, &[], agent).join("; ")));
-    }
-    let real = fs::canonicalize(d)?;
-    let d_seen = seen(&real)?;
-    let ancestors = above(&real)
+    let ancestors = match above(d)
         .iter()
         .map(|a| seen(a))
-        .collect::<io::Result<Vec<_>>>()?;
-    let no = private_refusals(&d_seen, &ancestors, agent);
-    if no.is_empty() {
-        Ok(Ok(real))
-    } else {
-        Ok(Err(no.join("; ")))
+        .collect::<io::Result<Vec<_>>>()
+    {
+        Ok(a) => a,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Err(format!(
+                "the private directory {} cannot be made: a directory above it does not \
+                 exist ({e})",
+                d.display()
+            )));
+        }
+        Err(e) => return Err(e),
+    };
+    let there = match fs::symlink_metadata(d) {
+        Ok(_) => Some(seen(d)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    // Before anything is made: the ancestors, with the D the agent
+    // would make below the last of them.
+    let to_make = Seen {
+        path: d.to_path_buf(),
+        uid: agent,
+        mode: 0o700,
+        dir: true,
+        acl_write: false,
+    };
+    let no = private_refusals(there.as_ref().unwrap_or(&to_make), &ancestors, agent);
+    if !no.is_empty() {
+        return Ok(Err(no.join("; ")));
     }
+    if there.is_none() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(d) {
+            return Ok(Err(format!(
+                "the private directory {} cannot be made: {e}",
+                d.display()
+            )));
+        }
+        let no = private_refusals(&seen(d)?, &ancestors, agent);
+        if !no.is_empty() {
+            return Ok(Err(no.join("; ")));
+        }
+    }
+    Ok(Ok(d.to_path_buf()))
 }
 
 impl<H: Host> Ops for System<H> {
@@ -1272,7 +1384,7 @@ impl<H: Host> Ops for System<H> {
 
     fn mountpoint(&mut self, dataset: &str) -> Result<String, Error> {
         let out = self.read("zfs", &["get", "-H", "-o", "value", "mountpoint", dataset])?;
-        Ok(out.trim_end_matches('\n').to_string())
+        Ok(out.strip_suffix('\n').unwrap_or(&out).to_string())
     }
 
     fn received(&mut self, dataset: &str, prop: &str) -> Result<plan::Received, Error> {
@@ -1512,6 +1624,104 @@ mod tests {
         // directory.
         fs::write(alt.join("srv/a/file"), b"").expect("file");
         assert!(real_path(&alt.join("srv/a/file/x")).is_err());
+        // And so is a `..` after a file, which a lexical pop would take
+        // as the file's directory while the kernel fails with ENOTDIR,
+        // and a file as the last component (review of #230 at efbfe31,
+        // defect 1).
+        let e = real_path(&alt.join("srv/a/file/../b")).expect_err("file ..");
+        assert_eq!(e.kind(), io::ErrorKind::NotADirectory, "{e}");
+        assert!(real_path(&alt.join("srv/a/file")).is_err());
+    }
+
+    /// The sized read of an extended attribute: none where there is
+    /// none, the whole value however large and however it grows between
+    /// the two reads, and an error, never "none", for any other failure
+    /// (review of #230 at efbfe31, defect 2, and the plant that read
+    /// every error as no ACL).
+    #[test]
+    fn an_extended_attribute_is_read_whole_or_the_read_fails() {
+        use rustix::io::Errno;
+        for none in [Errno::NODATA, Errno::OPNOTSUPP] {
+            assert_eq!(read_xattr(|_| Err(none)).expect("none"), None);
+        }
+        for bad in [Errno::IO, Errno::ACCESS, Errno::NOMEM] {
+            assert!(read_xattr(|_| Err(bad)).is_err(), "{bad:?}");
+        }
+        // 4 KiB, larger than any first guess.
+        let big = vec![7u8; 4096];
+        let v = read_xattr(|b| {
+            if b.is_empty() {
+                Ok(big.len())
+            } else {
+                b[..big.len()].copy_from_slice(&big);
+                Ok(big.len())
+            }
+        })
+        .expect("read");
+        assert_eq!(v, Some(big.clone()));
+        // It grows once between the size and the read: read again.
+        let mut size = 8usize;
+        let mut asked = 0;
+        let v = read_xattr(|b| {
+            asked += 1;
+            if b.is_empty() {
+                return Ok(size);
+            }
+            if size == 8 {
+                size = 16;
+                return Err(Errno::RANGE);
+            }
+            b.fill(1);
+            Ok(b.len())
+        })
+        .expect("read");
+        assert_eq!(v, Some(vec![1u8; 16]));
+        assert_eq!(asked, 4);
+        // A failure of the read itself is an error too.
+        assert!(read_xattr(|b| if b.is_empty() { Ok(4) } else { Err(Errno::IO) }).is_err());
+        // One that keeps growing ends.
+        let mut n = 0usize;
+        assert!(read_xattr(|b| {
+            if b.is_empty() {
+                n += 8;
+                Ok(n)
+            } else {
+                Err(Errno::RANGE)
+            }
+        })
+        .is_err());
+        // On a real directory, a large ACL is read whole where the file
+        // system keeps ACLs (130 named users, about 1 KiB).
+        let d = tempfile::tempdir().expect("dir");
+        let mut v = 2u32.to_le_bytes().to_vec();
+        let mut entry = |tag: u16, perm: u16, id: u32| {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+        };
+        entry(0x01, 7, u32::MAX);
+        for id in 0..130 {
+            entry(0x02, 5, 10_000 + id);
+        }
+        entry(0x04, 5, u32::MAX);
+        entry(0x10, 5, u32::MAX);
+        entry(0x20, 5, u32::MAX);
+        match rustix::fs::setxattr(
+            d.path(),
+            "system.posix_acl_access",
+            &v,
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            Ok(()) => {
+                let got =
+                    read_xattr(|b| rustix::fs::lgetxattr(d.path(), "system.posix_acl_access", b))
+                        .expect("read")
+                        .expect("there");
+                assert_eq!(got.len(), v.len());
+                assert!(!seen(d.path()).expect("seen").acl_write);
+            }
+            Err(e) => eprintln!("no POSIX ACL on this file system ({e}): the getter's test only"),
+        }
     }
 
     /// Design §5.4 (1ad9eec): the judge of the private directory and
@@ -1697,11 +1907,35 @@ mod tests {
             private_dir(&base.join("d/alt"), me).expect("read"),
             Ok(base.join("d"))
         );
-        // Reached through a link above it, D is judged on its real path.
+        // A link anywhere on the altroot's path as typed is refused,
+        // and nothing is made where it leads: ZFS is given that path,
+        // not the one the check would resolve (review of #230 at
+        // efbfe31, B-1).
         symlink(&base, base.join("via")).expect("via");
-        assert_eq!(
-            private_dir(&base.join("via/d/alt"), me).expect("read"),
-            Ok(base.join("d"))
+        let why = refused(&base.join("via/d/alt"));
+        assert!(
+            why.contains(&format!(
+                "{} is a symbolic link (to {})",
+                base.join("via").display(),
+                base.display()
+            )),
+            "{why}"
+        );
+        let elsewhere = dir("host_etc", 0o755);
+        symlink(&elsewhere, base.join("p")).expect("p");
+        let why = refused(&base.join("p/nologin/alt"));
+        assert!(why.contains("is a symbolic link"), "{why}");
+        assert!(!elsewhere.join("nologin").exists());
+        // The altroot itself a link, and a path through a file.
+        dir("d2", 0o700);
+        symlink(base.join("d"), base.join("d2/alt")).expect("alt link");
+        let why = refused(&base.join("d2/alt"));
+        assert!(why.contains("is a symbolic link"), "{why}");
+        fs::write(base.join("f"), b"").expect("file");
+        let why = refused(&base.join("f/d/alt"));
+        assert!(
+            why.contains(&format!("{} is not a directory", base.join("f").display())),
+            "{why}"
         );
 
         // D with a group or other bit; D a link; D's parent missing; an
@@ -1715,11 +1949,18 @@ mod tests {
         symlink(base.join("d"), base.join("ln")).expect("ln");
         let why = refused(&base.join("ln/alt"));
         assert!(
-            why.contains("is not a directory (a link is not followed)"),
+            why.contains(&format!(
+                "{} is a symbolic link (to {})",
+                base.join("ln").display(),
+                base.join("d").display()
+            )),
             "{why}"
         );
         let why = refused(&base.join("gone/d/alt"));
-        assert!(why.contains("cannot be made"), "{why}");
+        assert!(
+            why.contains("cannot be made: a directory above it does not exist"),
+            "{why}"
+        );
         assert!(!base.join("gone").exists());
         let why = refused(Path::new("/alt"));
         assert!(why.contains("no parent other than /"), "{why}");
@@ -1736,6 +1977,9 @@ mod tests {
                 )),
                 "{why}"
             );
+            // Refused before D is made (review of #230 at efbfe31,
+            // defect 3).
+            assert!(!p.join("d").exists(), "{} made", p.join("d").display());
         }
         // A sticky world-writable parent whose entry below is the
         // agent's passes, as `/tmp` does.

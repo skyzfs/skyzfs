@@ -248,15 +248,8 @@ pub fn execute<H: Host>(
         Ok(()) if restore => {
             let _ = writeln!(
                 err,
-                "skyzfs-agent: restored snap/{} into the pool {}. Its device is served by \
-                 skyzfsd (pid {pid}) from {vol}: after a reboot the device is gone until \
-                 skyzfsd serve --dir {vol} --run-dir {run_dir} is started again, and the pool, \
-                 imported with no cache file, is then imported by hand under its altroot and \
-                 with nothing mounted (zpool import -N -R {alt} {}); never import it without \
-                 the altroot or mount it at its stored mount points, which on the node that \
-                 holds the original are the original's, and a mount by hand is not checked \
-                 for where its links lead",
-                o.snapshot, o.pool, o.pool
+                "{}",
+                restored_message(&o.snapshot, &o.pool, &pid, &vol, &run_dir, &alt)
             );
             exit::PUBLISHED
         }
@@ -288,9 +281,56 @@ pub fn execute<H: Host>(
     }
 }
 
+/// What the agent says after a restore: where the pool's device is
+/// served from, and how the pool is imported after a reboot, under its
+/// altroot and with nothing mounted (the lead's ruling on #230 at
+/// 1960f5b, P1).
+pub fn restored_message(
+    snapshot: &str,
+    pool: &str,
+    pid: &str,
+    vol: &dyn std::fmt::Display,
+    run_dir: &dyn std::fmt::Display,
+    alt: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "skyzfs-agent: restored snap/{snapshot} into the pool {pool}. Its device is served by \
+         skyzfsd (pid {pid}) from {vol}: after a reboot the device is gone until \
+         skyzfsd serve --dir {vol} --run-dir {run_dir} is started again, and the pool, \
+         imported with no cache file, is then imported by hand under its altroot and \
+         with nothing mounted (zpool import -N -R {alt} {pool}); never import it without \
+         the altroot or mount it at its stored mount points, which on the node that \
+         holds the original are the original's, and a mount by hand is not checked \
+         for where its links lead"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lead's ruling on #230 at 1960f5b (P1): after a reboot the
+    /// pool is imported under its altroot with nothing mounted, never
+    /// at its stored mount points.
+    #[test]
+    fn the_message_after_a_restore_says_how_to_import_it() {
+        let m = restored_message("t1", "back", "77", &"/w/vol", &"/w/run", &"/r/d/alt");
+        assert!(m.contains("(zpool import -N -R /r/d/alt back)"), "{m}");
+        assert!(
+            m.contains(
+                "never import it without the altroot or mount it at its stored mount points"
+            ),
+            "{m}"
+        );
+        assert!(
+            m.contains("skyzfsd serve --dir /w/vol --run-dir /w/run"),
+            "{m}"
+        );
+        assert!(
+            m.starts_with("skyzfs-agent: restored snap/t1 into the pool back."),
+            "{m}"
+        );
+    }
 
     #[test]
     fn the_tools_ids_are_its_own() {

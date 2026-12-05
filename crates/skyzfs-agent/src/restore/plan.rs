@@ -998,21 +998,26 @@ pub fn places(
 }
 
 /// `place`, an absolute mount point as stored, under the altroot
-/// `alt`: refused where it is not absolute or where a `..` would take
-/// it out of the altroot (`resolve`).
+/// `alt`: refused where it is not absolute, or where it has a `.` or
+/// `..` component (design §5.4, the lead's ruling on the review of
+/// #230 at efbfe31, B-2): `zfs mount` makes each prefix of ZFS's raw
+/// string a directory before the dots are resolved (libzfs `mkdirp`),
+/// so a `..` after a link out of the altroot and a component that does
+/// not exist would make that component outside the altroot, while the
+/// target comes back inside it.
 pub fn under(alt: &Path, place: &str) -> Result<PathBuf, String> {
     if !place.starts_with('/') {
         return Err(format!(
             "the place {place:?} is not an absolute mount point"
         ));
     }
-    let (parts, climbed) = resolve(place);
-    if climbed {
+    if let Some(dots) = place.split('/').find(|c| *c == "." || *c == "..") {
         return Err(format!(
-            "the place {place:?} is not under the altroot {}",
-            alt.display()
+            "the place {place:?} has a {dots:?} component, and zfs mount makes each prefix \
+             of it a directory before it resolves the dots (design §5.4)"
         ));
     }
+    let (parts, _) = resolve(place);
     let mut out = alt.to_path_buf();
     for part in parts {
         out.push(part);

@@ -1536,43 +1536,42 @@ fn a_received_count_limit_of_none_is_returned_only_over_a_local_value_with_the_f
 }
 
 #[test]
-fn a_parent_spelt_with_dot_components_is_mounted_before_its_child() {
+fn a_parent_spelt_with_dot_components_is_refused() {
     // Review of #230 at 898357b, B2 (and the bot's r4806433652): ZFS's
-    // name check lets `.` and `..` through and mount(2) resolves them;
-    // the order is that of the resolved path, in the restore and in the
-    // browse.
+    // name check lets `.` and `..` through. The order of such places
+    // was that of the resolved path; since the lead's ruling on the
+    // look at efbfe31 (B-2), a member that mounts at such a place is
+    // refused before anything is mounted, and so are the members that
+    // inherit it.
     for parent in ["/srv/././data", "/srv/x/../data"] {
-        let mut f = case();
-        set_manifest_local(&mut f, "tank/a", "mountpoint", parent);
-        set_manifest_local(&mut f, "tank/c", "mountpoint", "/srv/data/db");
-        run::restore(&mut f, &options()).expect("restored");
-        let at = |s: &str| {
-            f.calls
-                .iter()
-                .position(|c| c == s)
-                .unwrap_or_else(|| panic!("{s}: {:?}", f.calls))
-        };
-        assert!(
-            at("mount new/a") < at("mount new/c"),
-            "{parent}: {:?}",
-            f.calls
-        );
-
-        let mut f = case();
-        set_manifest_local(&mut f, "tank/a", "mountpoint", parent);
-        set_manifest_local(&mut f, "tank/c", "mountpoint", "/srv/data/db");
-        run::browse(&mut f, &options()).expect("browsed");
-        let got = browsed(&f);
-        let at = |s: &str| {
-            got.iter()
-                .position(|(x, _)| x == s)
-                .unwrap_or_else(|| panic!("{s}: {got:?}"))
-        };
-        assert!(at("new/a@t") < at("new/c@t"), "{parent}: {got:?}");
-        assert!(
-            got.contains(&("new/a@t".into(), "/alt/srv/data".into())),
-            "{got:?}"
-        );
+        for restore in [true, false] {
+            let mut f = case();
+            set_manifest_local(&mut f, "tank/a", "mountpoint", parent);
+            set_manifest_local(&mut f, "tank/c", "mountpoint", "/srv/data/db");
+            let e = if restore {
+                run::restore(&mut f, &options())
+            } else {
+                run::browse(&mut f, &options())
+            }
+            .expect_err("refused");
+            assert!(
+                matches!(&e, Error::Refused(w) if w.contains(&format!("tank/a: the place {parent:?} has a"))),
+                "{parent} {restore}: {e:?}"
+            );
+            if restore {
+                assert!(
+                    matches!(&e, Error::Refused(w) if w.contains(&format!("tank/a/b: the place \"{parent}/b\" has a"))),
+                    "{parent}: {e:?}"
+                );
+            }
+            assert!(
+                !f.calls
+                    .iter()
+                    .any(|c| c.starts_with("mount") || c.starts_with("add-log")),
+                "{parent} {restore}: {:?}",
+                f.calls
+            );
+        }
     }
 }
 
@@ -1592,7 +1591,7 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     set_manifest_local(&mut f, "tank/c", "mountpoint", "/../data");
     let e = run::restore(&mut f, &options()).expect_err("refused");
     assert!(
-        matches!(&e, Error::Refused(w) if w.contains("tank/c: the place \"/../data\" is not under the altroot /alt")),
+        matches!(&e, Error::Refused(w) if w.contains("tank/c: the place \"/../data\" has a \"..\" component")),
         "{e:?}"
     );
     assert!(
@@ -1678,7 +1677,7 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     set_manifest_local(&mut f, "tank/c", "mountpoint", "/../srv/z/w");
     let e = run::browse(&mut f, &options()).expect_err("refused");
     assert!(
-        matches!(&e, Error::Refused(w) if w.contains("is not under the altroot")),
+        matches!(&e, Error::Refused(w) if w.contains("tank/c: the place \"/../srv/z/w\" has a \"..\" component")),
         "{e:?}"
     );
     assert!(browsed(&f).is_empty(), "{:?}", browsed(&f));
@@ -1711,6 +1710,18 @@ fn a_link_in_a_parent_that_points_out_of_the_altroot_is_never_mounted_through() 
     let e = run::restore(&mut f, &options()).expect_err("failed");
     assert!(
         matches!(&e, Error::Failed(w) if w.contains("new/a/b: its mount point /alt/srv/a/b is /mnt/data with its links followed, not under the altroot /alt")),
+        "{e:?}"
+    );
+    // What was mounted before the refusal stays, and is named (review
+    // of #230 at 1960f5b, S2).
+    let kept = fact(&f, "mounted_before_refusal");
+    assert!(
+        kept.len() >= 2 && kept[0] == (kept.len() - 1).to_string(),
+        "{kept:?}"
+    );
+    assert!(kept.contains(&"new/a"), "{kept:?}");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains(&format!("; mounted before it and left mounted: {}; the members after it in the order keep canmount=off", kept[1..].join(" ")))),
         "{e:?}"
     );
     let at = f.calls.iter().position(|c| c == "mount new/a");
@@ -1749,14 +1760,20 @@ fn a_link_in_a_parent_that_points_out_of_the_altroot_is_never_mounted_through() 
         f.calls
     );
 
-    // The altroot is compared as its own links resolve it: an altroot
-    // that is a link is no refusal.
+    // An altroot that is a link is refused before the import: ZFS is
+    // given the altroot as typed, and every check is made on the path
+    // the links lead to, so the two must be one path (review of #230 at
+    // efbfe31, B-1).
     let mut f = case();
     f.links
         .push((None, PathBuf::from("/alt"), PathBuf::from("/real/alt")));
-    run::restore(&mut f, &options()).expect("restored");
+    let e = run::restore(&mut f, &options()).expect_err("refused");
     assert!(
-        f.calls.iter().any(|c| c == "real-path /alt"),
+        matches!(&e, Error::Refused(w) if w.contains("the altroot /alt is /real/alt with its links followed: ZFS is given the altroot as typed, so its path must hold no link")),
+        "{e:?}"
+    );
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("import")),
         "{:?}",
         f.calls
     );
@@ -1786,89 +1803,6 @@ fn a_link_in_a_parent_that_points_out_of_the_altroot_is_never_mounted_through() 
         "{b:?}"
     );
     assert!(!b.iter().any(|(s, _)| s.starts_with("new/a/b")), "{b:?}");
-}
-
-#[test]
-fn a_dot_dot_after_a_link_is_resolved_where_the_link_led() {
-    // Review of #230 at 1960f5b, B1: the kernel follows a link before a
-    // `..` that comes after it, so `/srv/a/l/../b` with `l` a link to
-    // `/mnt/data` is `/mnt/b`, though the lexical reading is
-    // `/srv/a/b`. The restore checks ZFS's raw target, as `zfs mount`
-    // will use it.
-    let dotted = |f: &mut Fake| {
-        let r = f.resolved.as_mut().expect("resolved");
-        let b = r
-            .manifest
-            .members
-            .iter_mut()
-            .find(|m| m.name == "tank/a/b")
-            .expect("tank/a/b");
-        *b = member(
-            "tank/a/b",
-            Kind::Filesystem,
-            3,
-            &[("mountpoint", "/srv/a/l/../b")],
-        );
-    };
-    let link = || {
-        (
-            Some("new/a".to_string()),
-            PathBuf::from("/alt/srv/a/l"),
-            PathBuf::from("/mnt/data"),
-        )
-    };
-
-    let mut f = case();
-    dotted(&mut f);
-    f.links.push(link());
-    let e = run::restore(&mut f, &options()).expect_err("failed");
-    assert!(
-        matches!(&e, Error::Failed(w) if w.contains("new/a/b: its mount point /alt/srv/a/l/../b is /mnt/b with its links followed, not under the altroot /alt")),
-        "{e:?}"
-    );
-    assert!(
-        f.calls.iter().any(|c| c == "real-path /alt/srv/a/l/../b"),
-        "{:?}",
-        f.calls
-    );
-    assert!(
-        !f.calls.iter().any(|c| c == "mount new/a/b"),
-        "{:?}",
-        f.calls
-    );
-    assert!(!f.ds["new/a/b"].mounted);
-    // What was mounted before the refusal stays, and is named
-    // (review S2).
-    let kept = fact(&f, "mounted_before_refusal");
-    assert!(
-        kept.len() >= 2 && kept[0] == (kept.len() - 1).to_string(),
-        "{kept:?}"
-    );
-    assert!(kept.contains(&"new/a"), "{kept:?}");
-    assert!(
-        matches!(&e, Error::Failed(w) if w.contains(&format!("; mounted before it and left mounted: {}; the members after it in the order keep canmount=off", kept[1..].join(" ")))),
-        "{e:?}"
-    );
-
-    // Without the link the same value is under the altroot, and new/a/b
-    // is mounted.
-    let mut f = case();
-    dotted(&mut f);
-    run::restore(&mut f, &options()).expect("restored");
-    assert!(f.ds["new/a/b"].mounted, "{:?}", f.calls);
-    assert!(fact_none(&f, "mounted_before_refusal"));
-
-    // The browse mounts at its own target, lexically resolved and then
-    // checked, so the link before the `..` is never walked.
-    let mut f = case();
-    dotted(&mut f);
-    f.links.push(link());
-    run::browse(&mut f, &options()).expect("browsed");
-    let b = browsed(&f);
-    assert!(
-        b.contains(&("new/a/b@t".into(), "/alt/srv/a/b".into())),
-        "{b:?}"
-    );
 }
 
 #[test]
@@ -1963,11 +1897,14 @@ fn the_altroot_must_lie_below_a_private_directory() {
         nothing_after(&f);
 
         // An altroot whose links lead to `/` (review S1), to its private
-        // directory itself, or out of it.
+        // directory itself, or out of it. One with a link on its path is
+        // refused as such, wherever it leads (review of #230 at efbfe31,
+        // B-1); one that is its private directory, as not below it.
         for (link, d, real) in [
             (Some("/"), None, "/"),
             (None, Some("/alt"), "/alt"),
             (Some("/elsewhere/alt"), Some("/p"), "/elsewhere/alt"),
+            (Some("/p/alt"), Some("/p"), "/p/alt"),
         ] {
             let mut f = case();
             if let Some(to) = link {
@@ -1977,8 +1914,13 @@ fn the_altroot_must_lie_below_a_private_directory() {
             f.private_at = d.map(PathBuf::from);
             let d = d.unwrap_or("/");
             let e = go(&mut f).expect_err("refused");
+            let want = if link.is_some() {
+                format!("the altroot /alt is {real} with its links followed: ZFS is given the altroot as typed, so its path must hold no link (design §5.4)")
+            } else {
+                format!("the altroot /alt is {real} with its links followed, not below its private directory {d}")
+            };
             assert!(
-                matches!(&e, Error::Refused(w) if w.contains(&format!("the altroot /alt is {real} with its links followed, not below its private directory {d}"))),
+                matches!(&e, Error::Refused(w) if w.contains(&want)),
                 "{e:?}"
             );
             assert!(
@@ -2032,6 +1974,30 @@ fn the_head_control_skips_a_member_whose_live_place_cannot_be_resolved() {
     assert_eq!(f.ro_mounts.len(), 6, "{:?}", f.ro_mounts);
     assert_eq!(fact(&f, "mounted"), ["6"]);
 
+    // A member early in the order is skipped and the walk goes on: the
+    // members after it are mounted (review of #230 at efbfe31, the plant
+    // that ended the loop at the first skip).
+    let mut f = case();
+    f.fail = Some((
+        "real-path /alt/tank/c".to_string(),
+        Error::Failed("cannot resolve /alt/tank/c: Not a directory (os error 20)".into()),
+    ));
+    run::browse(&mut f, &o).expect("browsed");
+    assert_eq!(fact(&f, "browse_unplaced")[0], "tank/c");
+    for later in ["new/d2", "new/q", "new/a/b"] {
+        assert!(
+            f.ro_mounts.iter().any(|(s, _)| s == later),
+            "{later}: {:?}",
+            f.ro_mounts
+        );
+    }
+    assert!(
+        !f.ro_mounts.iter().any(|(s, _)| s == "new/c"),
+        "{:?}",
+        f.ro_mounts
+    );
+    assert_eq!(fact(&f, "mounted"), ["6"]);
+
     // The browse of the snapshots: the same failure ends the run.
     let mut f = case();
     f.fail = not_dir();
@@ -2060,4 +2026,112 @@ fn the_head_control_skips_a_member_whose_live_place_cannot_be_resolved() {
         "{:?}",
         f.ro_mounts
     );
+}
+
+#[test]
+fn a_mount_point_with_dots_is_refused_before_any_mount() {
+    // The lead's ruling on the review of #230 at efbfe31, B-2 (design
+    // §5.4): `zfs mount` makes each prefix of ZFS's raw string a
+    // directory (libzfs `mkdirp`) before the dots are resolved, so
+    // `/srv/a/l/nologin/../../alt/srv/a/b`, with `l` a link of t's data
+    // to `/etc`, would make `/etc/nologin` on the node and then land
+    // under the altroot. A member whose mount point has a `.` or `..`
+    // component is refused, in the restore and the browse, before the
+    // log is added and before anything is mounted.
+    let dotted = |f: &mut Fake, value: &str| {
+        let r = f.resolved.as_mut().expect("resolved");
+        let b = r
+            .manifest
+            .members
+            .iter_mut()
+            .find(|m| m.name == "tank/a/b")
+            .expect("tank/a/b");
+        *b = member("tank/a/b", Kind::Filesystem, 3, &[("mountpoint", value)]);
+    };
+    for value in [
+        "/srv/a/l/nologin/../../alt/srv/a/b",
+        // A `..` after a link (review of #230 at 1960f5b, B1): refused
+        // as dots now, wherever the link leads.
+        "/srv/a/l/../b",
+        "/srv/a/none/../b",
+        "/srv/a/./b",
+        "/srv/a/b/.",
+        "/srv/a/b/..",
+    ] {
+        for restore in [true, false] {
+            let mut f = case();
+            dotted(&mut f, value);
+            f.links.push((
+                Some("new/a".to_string()),
+                PathBuf::from("/alt/srv/a/l"),
+                PathBuf::from("/etc"),
+            ));
+            let e = if restore {
+                run::restore(&mut f, &options())
+            } else {
+                run::browse(&mut f, &options())
+            }
+            .expect_err("refused");
+            let dots = if value.ends_with("/.") || value.contains("/./") {
+                "\".\""
+            } else {
+                "\"..\""
+            };
+            let want = format!("tank/a/b: the place {value:?} has a {dots} component, and zfs mount makes each prefix of it a directory before it resolves the dots (design §5.4)");
+            let want = if restore {
+                format!("mount points outside the altroot: {want}")
+            } else {
+                want
+            };
+            assert!(
+                matches!(&e, Error::Refused(w) if w.contains(&want)),
+                "{value} {restore}: {e:?}"
+            );
+            assert!(
+                !f.calls
+                    .iter()
+                    .any(|c| c.starts_with("add-log") || c.starts_with("mount")),
+                "{value} {restore}: {:?}",
+                f.calls
+            );
+            assert!(browsed(&f).is_empty(), "{:?}", browsed(&f));
+        }
+    }
+
+    // A member that does not mount is not refused for its place (the
+    // reading since 5fe5cf4, S1): it is never given to `zfs mount`, and
+    // a child that mounts is checked on the value it inherits.
+    for restore in [true, false] {
+        let mut f = case();
+        set_manifest_local(&mut f, "tank/a/b", "mountpoint", "/srv/a/x/../b");
+        set_manifest_local(&mut f, "tank/a/b", "canmount", "off");
+        if restore {
+            run::restore(&mut f, &options()).expect("restored");
+        } else {
+            run::browse(&mut f, &options()).expect("browsed");
+        }
+    }
+}
+
+#[test]
+fn a_failed_mount_names_what_it_left_mounted() {
+    // Review of #230 at efbfe31, defect 4: a failure of `zfs mount`,
+    // `set` or `inherit` part way leaves the members before it mounted,
+    // as the check's refusal does, and says so the same way.
+    for at in ["mount new/c", "inherit -S canmount new/c"] {
+        let mut f = case();
+        f.fail = Some((at.to_string(), Error::Failed("boom".into())));
+        let e = run::restore(&mut f, &options()).expect_err("failed");
+        let kept = fact(&f, "mounted_before_refusal");
+        assert!(
+            kept.len() >= 2 && kept[0] == (kept.len() - 1).to_string(),
+            "{at}: {kept:?}"
+        );
+        assert!(kept.contains(&"new"), "{at}: {kept:?}");
+        assert!(!kept.contains(&"new/c"), "{at}: {kept:?}");
+        assert!(
+            matches!(&e, Error::Failed(w) if w.starts_with("boom; mounted before it and left mounted: ") && w.contains(&kept[1..].join(" ")) && w.ends_with("the members after it in the order keep canmount=off")),
+            "{at}: {e:?}"
+        );
+    }
 }

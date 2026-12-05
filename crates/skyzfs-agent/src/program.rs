@@ -673,7 +673,11 @@ where:
        agent does not report again
   restore, browse: SRC the volume that published snap/T at URL in B; NAME
        the clone skyzfsd clone makes of it there; POOL the pool's name on
-       this node; ALT its altroot, not / and with no . or ..; every
+       this node; ALT its altroot, not / and with no . or .. and no
+       link on its path; ALT's parent is the agent's private directory,
+       made 0700 where missing, else the agent's with no group or other
+       bit, and every directory above it root's or the agent's and
+       writable by no one else unless sticky (/mnt and /tmp pass); every
        mount, its links followed, falls under it; WORK the restore's
        own directory, missing or empty (it then holds the clone's
        volume, served);

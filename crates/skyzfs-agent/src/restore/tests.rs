@@ -784,7 +784,20 @@ fn a_place_must_stay_under_the_altroot() {
         Path::new("/alt/srv/a")
     );
     assert_eq!(under(alt, "/").expect("under"), Path::new("/alt"));
-    assert_eq!(under(alt, "/a/../b").expect("under"), Path::new("/alt/b"));
+    // A `.` or `..` component is refused wherever it leads (design
+    // §5.4, the lead's ruling on the review of #230 at efbfe31, B-2).
+    for dotted in ["/a/../b", "/a/./b", "/a/b/.", "/a/b/..", "/./a", "/.."] {
+        let e = under(alt, dotted).expect_err(dotted);
+        assert!(
+            e.contains("component, and zfs mount makes each prefix"),
+            "{e}"
+        );
+    }
+    assert_eq!(under(alt, "//a//b/").expect("under"), Path::new("/alt/a/b"));
+    assert_eq!(
+        under(alt, "/a.b/..c/.d").expect("under"),
+        Path::new("/alt/a.b/..c/.d")
+    );
     assert!(under(alt, "/../etc").is_err());
     assert!(under(alt, "/a/../../etc").is_err());
     assert!(under(alt, "relative").is_err());
@@ -1184,14 +1197,8 @@ fn a_mount_point_is_resolved_lexically_for_comparison_order_and_the_altroot() {
         Ordering::Less
     );
     let alt = std::path::Path::new("/alt");
-    assert_eq!(
-        under(alt, "/a/../b/./c").expect("under"),
-        std::path::PathBuf::from("/alt/b/c")
-    );
-    assert_eq!(
-        under(alt, "/a/..").expect("under"),
-        std::path::PathBuf::from("/alt")
-    );
+    assert!(under(alt, "/a/../b/./c").is_err());
+    assert!(under(alt, "/a/..").is_err());
     assert!(under(alt, "/../data").is_err());
     assert!(under(alt, "/a/../../data").is_err());
     assert!(under(alt, "data").is_err());
