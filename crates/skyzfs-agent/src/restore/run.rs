@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::plan::{self, Dataset, Found, MountItem, Snap};
+use super::undo::State;
 use super::{labels, tool};
 use crate::manifest::{Kind, Manifest};
 
@@ -109,6 +110,11 @@ pub struct Clone {
     pub facts: Vec<(String, Vec<String>)>,
 }
 
+/// The test hook's points of a restore and a browse, besides each step's
+/// own (`step:NAME`, reached after its line), in order: each record
+/// written, synced, before the act it names ([`super::undo`]).
+pub const POINTS: [&str; 3] = ["record:begun", "record:log-add", "record:done"];
+
 /// What a restore runs on the machine. Every name of a dataset or
 /// snapshot is a full name in the imported pool.
 pub trait Ops {
@@ -119,6 +125,17 @@ pub trait Ops {
     /// The test hook: wait at the point `at` until let go. A build
     /// without test hooks does nothing.
     fn pause(&mut self, at: &str) -> Result<(), Error>;
+    /// The test hook `--kill-at`: the point `at` is reached ([`POINTS`],
+    /// [`super::undo::POINTS`]). A build without test hooks does nothing.
+    fn reached(&mut self, at: &str);
+    /// Write the cleanup record at `state`, with the pool's new GUID
+    /// `guid` ([`super::undo`]): synced before the call returns.
+    fn keep(&mut self, state: State, guid: u64) -> Result<(), Error>;
+    /// The count of datasets the commands' time limits grow with: the
+    /// larger of the manifest's members and the pool's datasets, as far
+    /// as the run has read them (the lead's ruling on M3.5b's plan,
+    /// point 3).
+    fn scale(&mut self, datasets: u64);
     /// `snap/T`'s row and manifest.
     fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error>;
     /// The clone of the snapshot, served.
@@ -235,6 +252,24 @@ pub trait Ops {
 /// stall.
 pub const FREE_STALL_NS: u64 = 300_000_000_000;
 
+/// The steps, by the names of their `step` lines (the test hook
+/// `--kill-at step:NAME`).
+pub const STEPS: [&str; 13] = [
+    "resolve",
+    "clone",
+    "rewrite",
+    "import",
+    "log",
+    "holds",
+    "members",
+    "aside",
+    "destroys",
+    "renames",
+    "properties",
+    "rollback",
+    "mount",
+];
+
 /// A step a control of the rig may leave out (test hooks only).
 pub const SKIPPABLE: [&str; 4] = ["destroys", "renames", "properties", "rollback"];
 
@@ -294,6 +329,8 @@ struct Run<'a, O: Ops> {
     /// directory ([`Run::private`]); every mount's target is checked
     /// against it.
     alt_real: Option<PathBuf>,
+    /// The most datasets seen ([`Run::count`]).
+    datasets: u64,
 }
 
 impl<'a, O: Ops> Run<'a, O> {
@@ -318,6 +355,7 @@ impl<'a, O: Ops> Run<'a, O> {
         let r = f(self)?;
         let t1 = self.ops.now_ns();
         self.ops.emit(&format!("step {name} {t0} {t1}"));
+        self.ops.reached(&format!("step:{name}"));
         Ok(Some(r))
     }
 
@@ -414,7 +452,7 @@ impl<'a, O: Ops> Run<'a, O> {
 
     /// The configuration from the labels, the clone's device checked
     /// against every imported pool's leaves, the tool run.
-    fn rewrite(&mut self, r: &Resolved, c: &Clone) -> Result<u64, Error> {
+    fn rewrite(&mut self, r: &Resolved, c: &Clone, new: u64) -> Result<u64, Error> {
         let (major, minor) = c.device;
         for leaf in self.ops.imported_leaves()? {
             match leaf {
@@ -445,8 +483,7 @@ impl<'a, O: Ops> Run<'a, O> {
                 label.pool_guid, r.manifest.pool_guid
             )));
         }
-        let new = self.ops.new_guid()?;
-        if new == 0 || new == label.pool_guid {
+        if new == label.pool_guid {
             return Err(Error::Failed(format!(
                 "the new GUID {new} cannot be the pool's"
             )));
@@ -468,24 +505,57 @@ impl<'a, O: Ops> Run<'a, O> {
         Ok(new)
     }
 
-    fn common(&mut self, readonly: bool) -> Result<Resolved, Error> {
+    /// The pool's new GUID, drawn before anything is made and written in
+    /// the cleanup record at [`State::Begun`] before `skyzfsd clone`
+    /// (M3 notes N5(b)): the record then names the pool the GUID tool
+    /// makes, whatever point a kill cuts the restore at.
+    fn begin(&mut self) -> Result<u64, Error> {
+        let new = self.ops.new_guid()?;
+        if new == 0 {
+            return Err(Error::Failed("a new GUID of 0".into()));
+        }
+        self.keep(State::Begun, new)?;
+        Ok(new)
+    }
+
+    /// The cleanup record at `state`, then the test hook's point.
+    fn keep(&mut self, state: State, guid: u64) -> Result<(), Error> {
+        self.ops.keep(state, guid)?;
+        self.ops
+            .reached(&format!("record:{}", super::undo::state_word(state)));
+        Ok(())
+    }
+
+    /// Note `n` datasets for the commands' time limits: the most seen.
+    fn count(&mut self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        if n > self.datasets {
+            self.datasets = n;
+            self.ops.scale(n);
+        }
+    }
+
+    fn common(&mut self, readonly: bool) -> Result<(Resolved, u64), Error> {
+        let new = self.begin()?;
         let r = self
             .step("resolve", |s| s.resolve())?
             .ok_or_else(|| refused("no resolve"))?;
+        self.count(r.manifest.members.len());
         let c = self
             .step("clone", |s| s.clone_volume())?
             .ok_or_else(|| refused("no clone"))?;
         let guid = self
-            .step("rewrite", |s| s.rewrite(&r, &c))?
+            .step("rewrite", |s| s.rewrite(&r, &c, new))?
             .ok_or_else(|| refused("no rewrite"))?;
         let (pool, alt) = (self.o.pool.clone(), self.o.altroot.clone());
         self.step("import", |s| s.ops.import(guid, &pool, &alt, readonly))?;
-        Ok(r)
+        Ok((r, guid))
     }
 
     fn members(&mut self, m: &Manifest, restore: bool) -> Result<(Vec<Found>, Vec<Snap>), Error> {
         let snaps = self.ops.snapshots(&self.o.pool)?;
         let datasets = self.ops.datasets(&self.o.pool)?;
+        self.count(datasets.len());
         let got = plan::find_members(m, &snaps, &datasets, &self.o.pool, restore)
             .map_err(Error::Refused)?;
         let mut moved = Vec::new();
@@ -522,6 +592,7 @@ impl<'a, O: Ops> Run<'a, O> {
     fn premises(&mut self, m: &Manifest) -> Result<(), Error> {
         let snaps = self.ops.snapshots(&self.o.pool)?;
         let datasets = self.ops.datasets(&self.o.pool)?;
+        self.count(datasets.len());
         let got =
             plan::find_members(m, &snaps, &datasets, &self.o.pool, true).map_err(Error::Refused)?;
         let names: Vec<String> = snaps.iter().map(|s| s.name.clone()).collect();
@@ -1288,7 +1359,7 @@ impl<'a, O: Ops> Run<'a, O> {
             .clone()
             .ok_or_else(|| Error::Failed("a restore needs its local log device".into()))?;
         self.private()?;
-        let r = self.common(false)?;
+        let (r, guid) = self.common(false)?;
         let m = &r.manifest;
         let pool = self.o.pool.clone();
         if self.o.controls.mount_early {
@@ -1296,6 +1367,7 @@ impl<'a, O: Ops> Run<'a, O> {
         }
         self.look("import")?;
         self.premises(m)?;
+        self.keep(State::LogAdd, guid)?;
         self.step("log", |s| {
             s.ops.add_log(&pool, &log)?;
             s.fact("log_added", [log.as_str()]);
@@ -1339,15 +1411,17 @@ impl<'a, O: Ops> Run<'a, O> {
             std::iter::once(early.len().to_string()).chain(early),
         );
         self.unmount_early()?;
+        self.keep(State::Done, guid)?;
         self.step("mount", |s| s.mount(m, &at))?;
         Ok(())
     }
 
     fn browse(&mut self) -> Result<(), Error> {
         self.private()?;
-        let r = self.common(true)?;
+        let (r, guid) = self.common(true)?;
         let m = &r.manifest;
         let (found, _) = self.members(m, false)?;
+        self.keep(State::Done, guid)?;
         let head = self.o.controls.head;
         self.step("mount", |s| {
             let at: Vec<(String, String)> = found
@@ -1431,6 +1505,7 @@ pub fn restore<O: Ops>(ops: &mut O, o: &Options) -> Result<(), Error> {
         seen: BTreeSet::new(),
         limits_feature: None,
         alt_real: None,
+        datasets: 0,
     }
     .restore()
 }
@@ -1445,6 +1520,7 @@ pub fn browse<O: Ops>(ops: &mut O, o: &Options) -> Result<(), Error> {
         seen: BTreeSet::new(),
         limits_feature: None,
         alt_real: None,
+        datasets: 0,
     }
     .browse()
 }
