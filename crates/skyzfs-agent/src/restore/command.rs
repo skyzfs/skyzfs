@@ -93,6 +93,10 @@ pub struct Restore {
     /// The test hook `--keep-on-failure`: a run that ends with an error
     /// is not undone ([`undo::after`]).
     pub keep_on_failure: bool,
+    /// The test hook `--undo-done`: a record of a run that reached its
+    /// mount step, found at the start, is undone and not refused
+    /// ([`undo::before`]).
+    pub undo_done: bool,
 }
 
 /// The points of the test hook `--kill-at`: each record written
@@ -258,7 +262,7 @@ pub fn execute<H: Host>(
         Err(e) => return failed(err, format!("{}/{}: {e}", work.display(), undo::LOCK)),
     };
     if !fresh {
-        if let Err(e) = undo::before(&mut system, &r.setup.skyzfsd, work) {
+        if let Err(e) = undo::before(&mut system, &r.setup.skyzfsd, work, r.undo_done) {
             return ended(err, e);
         }
         match work_refusal(work, false) {
@@ -507,6 +511,7 @@ mod tests {
             pause: None,
             kill_at: None,
             keep_on_failure: false,
+            undo_done: false,
         }
     }
 
@@ -589,6 +594,30 @@ mod tests {
         assert!(!work.join(undo::RECORD).exists() && !work.join("vol").exists());
         assert!(work.join(undo::LOCK).exists());
 
+        // A pool of the run's name with another GUID is not the record's:
+        // the undo leaves it, and the run is then refused for its name.
+        fill(undo::State::Begun);
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(list, "new\t17\n");
+        host.ok(delete, "deleted the clone c, of pg: ...\n");
+        let (code, err, ran, out) = execute_out(false, &r, host);
+        assert_eq!(code, exit::PREMISE, "{err}");
+        assert!(
+            err.contains("a pool named new is imported on this node"),
+            "{err}"
+        );
+        assert_eq!(
+            ran,
+            [list.to_string(), delete.to_string(), list.to_string()],
+            "{err}"
+        );
+        assert_eq!(
+            out.last().map(String::as_str),
+            Some("undo record"),
+            "{out:?}"
+        );
+        assert!(!work.join(undo::RECORD).exists() && !work.join("vol").exists());
+
         for (state, corrupt) in [(undo::State::Done, false), (undo::State::Begun, true)] {
             fill(state);
             if corrupt {
@@ -616,6 +645,70 @@ mod tests {
         );
         assert!(ran.is_empty());
         drop(lock);
+    }
+
+    /// M3.5b (Q2): a run that ends with an error is undone through the
+    /// command, with the record's words: here `skyzfsd clone` fails after
+    /// the record says begun, and the undo deletes the clone and removes
+    /// the record, keeping the lock. With `--keep-on-failure` the same
+    /// run leaves its record and runs nothing more.
+    #[test]
+    fn a_failed_run_is_undone_by_the_command() {
+        for keep in [false, true] {
+            let d = tempfile::tempdir().expect("dir");
+            let work = d.path().join("work");
+            let mut r = restore_in(&work, None);
+            r.keep_on_failure = keep;
+            let private = d.path().join("private");
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&private)
+                .expect("private");
+            r.options.altroot = private.join("alt");
+            let list = "zpool list -H -p -o name,guid";
+            let clone = format!(
+                "skyzfsd clone --dir {w}/vol --endpoint http://e --bucket b --volume c \
+                 --from pg --snapshot t --manifest-out {w}/manifest --run-dir /run/skyzfsd",
+                w = work.display()
+            );
+            let delete =
+                "skyzfsd delete --clone --endpoint http://e --bucket b --volume c --from pg";
+            let mut host = crate::host::fake::Fake::default();
+            host.ok(list, "tank\t17\n");
+            host.ok(delete, "deleted the clone c, of pg: ...\n");
+            let (code, err, ran, out) = execute_out(false, &r, host);
+            assert_eq!(code, exit::ERROR, "{err}");
+            assert!(out[1].starts_with("fact record begun "), "{out:?}");
+            if keep {
+                assert_eq!(ran, [list.to_string(), clone], "{err}");
+                assert_eq!(out[2..], ["undo kept"], "{err}");
+                assert!(work.join(undo::RECORD).exists());
+                continue;
+            }
+            assert_eq!(
+                ran,
+                [
+                    list.to_string(),
+                    clone,
+                    list.to_string(),
+                    delete.to_string()
+                ],
+                "{err}"
+            );
+            assert_eq!(
+                out[2..],
+                [
+                    "undo serve 0",
+                    "undo work 0",
+                    "undo clone deleted",
+                    "undo record"
+                ],
+                "{err}"
+            );
+            assert!(err.contains("what the browse made is undone"), "{err}");
+            assert!(!work.join(undo::RECORD).exists());
+            assert!(work.join(undo::LOCK).exists());
+        }
     }
 
     /// The fake host, with the commands it ran kept outside it.

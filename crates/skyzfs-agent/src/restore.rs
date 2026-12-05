@@ -132,6 +132,9 @@
 //!   of an undo, at a failure's or at the next run's).
 //! - both: `--keep-on-failure`: a run that ends with an error leaves
 //!   what it made and its record (`undo kept`), for the rig to look at.
+//! - both: `--undo-done`: a record that says `done`, found at the start,
+//!   is undone as a `begun` or `log-add` one is, and not refused. The
+//!   kill rig's control for a run killed after its `done` record.
 
 pub mod command;
 pub mod labels;

@@ -502,19 +502,19 @@ fn a_failed_step_ends_the_undo_with_the_record_kept() {
 fn a_record_found_at_the_start_is_undone_or_refused_by_its_state() {
     let work = Path::new(WORK);
     let mut m = Machine::default();
-    before(&mut m, "skyzfsd", work).expect("none");
+    before(&mut m, "skyzfsd", work, false).expect("none");
     assert!(m.calls.is_empty() && m.out.is_empty());
 
     for state in [State::Begun, State::LogAdd] {
         let mut m = with_a_twin(machine(state));
-        before(&mut m, "skyzfsd", work).expect("undone");
+        before(&mut m, "skyzfsd", work, false).expect("undone");
         undone(&m, state);
         let word = undo::state_word(state);
         assert_eq!(m.out[0], format!("undo found restore {word}"));
     }
 
     let mut m = with_a_twin(machine(State::Done));
-    let e = before(&mut m, "/usr/bin/skyzfsd", work).expect_err("refused");
+    let e = before(&mut m, "/usr/bin/skyzfsd", work, false).expect_err("refused");
     let Error::Refused(why) = &e else {
         panic!("{e:?}")
     };
@@ -530,9 +530,26 @@ fn a_record_found_at_the_start_is_undone_or_refused_by_its_state() {
     assert!(why.contains("zpool labelclear -f /dev/nvme0n1p3"), "{why}");
     assert!(m.calls.is_empty(), "{:?}", m.calls);
 
+    // The test hook --undo-done: a done record is undone as the others
+    // are; the hook changes nothing for the others or for a corrupt one.
+    let mut m = with_a_twin(machine(State::Done));
+    before(&mut m, "skyzfsd", work, true).expect("undone");
+    undone(&m, State::Done);
+    assert_eq!(m.out[0], "undo found restore done");
+    let mut m = with_a_twin(machine(State::LogAdd));
+    before(&mut m, "skyzfsd", work, true).expect("undone");
+    undone(&m, State::LogAdd);
+    let mut m = machine(State::Done);
+    m.record = Some(Found::Corrupt("its hash does not match".into()));
+    assert!(matches!(
+        before(&mut m, "skyzfsd", work, true),
+        Err(Error::Refused(_))
+    ));
+    assert!(m.calls.is_empty(), "{:?}", m.calls);
+
     let mut m = machine(State::Begun);
     m.record = Some(Found::Corrupt("its hash does not match".into()));
-    let e = before(&mut m, "skyzfsd", work).expect_err("refused");
+    let e = before(&mut m, "skyzfsd", work, false).expect_err("refused");
     assert!(
         matches!(&e, Error::Refused(w) if w.contains("does not read: its hash")),
         "{e:?}"
@@ -542,7 +559,7 @@ fn a_record_found_at_the_start_is_undone_or_refused_by_its_state() {
     // An undo that fails is an error, with what is left.
     let mut m = machine(State::Begun);
     m.held = true;
-    let e = before(&mut m, "skyzfsd", work).expect_err("failed");
+    let e = before(&mut m, "skyzfsd", work, false).expect_err("failed");
     assert!(
         matches!(&e, Error::Failed(w) if w.contains("its undo failed") && w.contains("To clean up by hand")),
         "{e:?}"
