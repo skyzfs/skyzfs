@@ -74,10 +74,13 @@ is imported under a sync-write load, on loop devices of 512-byte or
   (launcher-tests.count) passed: FAILED when one failed or fewer
   passed, ERROR when they did not build or run (#232's review, D6).
 - ctl_isolation: the same probe run on the host as root, without the
-  launcher, with the same descriptor 3 and the queue: the judge of
-  launch_isolation must find it wrong on each of CTL_ISOLATION
-  (CAUGHT), so that each of those items is shown able to fail. Not
-  among them: groups (root on the host may have none).
+  launcher, with the same descriptor 3 and the queue, and under setpriv
+  with CAP_KILL in its inheritable and ambient sets: the judge of
+  launch_isolation must find it wrong on each of CTL_ISOLATION (CAUGHT),
+  each capability set an item of its own. It shows only that the probe
+  and the judge can see each item go wrong, not that the launcher could
+  fail on it (#232's second look). Not among them: groups (root on the
+  host may have none).
 - probe_lost (rig): no `[LOST N EVENTS]` line in the trace (D2); with
   one, the probe's lines are ERROR.
 - tool_args (rig): no output of config or run, the control's included,
@@ -508,15 +511,20 @@ CAP_SETS = ('CapBnd', 'CapPrm', 'CapEff', 'CapInh', 'CapAmb')
 FDS_ALLOWED = {0, 1, 2}
 FD_KINDS = ('pipe', 'chr:1:3')
 # What ctl_isolation, the probe on the host without the launcher, must be
-# caught on: each item the launcher makes and the host does not have.
-CTL_ISOLATION = ('caps', 'env', 'fds', 'gid', 'ipc', 'netifs', 'nnp', 'opens', 'pdeathsig', 'pid', 'root', 'uid')
+# caught on: each item the launcher makes and the host does not have. Each
+# capability set is an item of its own; the rig runs that probe with a
+# capability in the inheritable and ambient sets, which root on the host
+# does not otherwise hold (#232's second look).
+CTL_ISOLATION = CAP_SETS + ('env', 'fds', 'gid', 'ipc', 'netifs', 'nnp', 'opens', 'pdeathsig', 'pid', 'root', 'uid')
 
 
 def probe(text, ids):
     """(why [the rig's], bad [(item, what) of the launcher's], seen) of
     the probe's lines, with IDS the tool's (uid, gid): why when a line is
-    missing or a call failed inside it. The items: root (nodev and
-    nosuid), caps (CAP_SETS all empty), nnp (no_new_privs 1), opens (no
+    missing or a call failed inside it. Each item whose line was read is
+    judged even where why is not empty, so that a leak a line shows is not
+    hidden by another line that is missing (#232's second look). The
+    items: root (nodev and nosuid), each of CAP_SETS (empty), nnp (no_new_privs 1), opens (no
     host path), pid (1, its parent outside: 0), uid and gid (the tool's,
     real, effective and saved), groups (none), fds (FDS_ALLOWED, each of
     FD_KINDS), env (empty), pdeathsig (SIGKILL, 9), netifs (lo alone,
@@ -563,39 +571,42 @@ def probe(text, ids):
         why.append('no %s line' % ' '.join(missing))
     if 'fds' in got and got['fds'] != len(fds):
         why.append('fds %d with %d fd lines' % (got['fds'], len(fds)))
-    if why:
-        return why, bad, ''
     for flag in ('nodev', 'nosuid'):
-        if flag not in got['root']:
+        if 'root' in got and flag not in got['root']:
             bad.append(('root', 'root %s, without %s' % (','.join(got['root']), flag)))
-    held = ['%s %016x' % (k, sets[k]) for k in CAP_SETS if sets[k]]
-    if held:
-        bad.append(('caps', 'capabilities held: ' + ', '.join(held)))
-    if got['nnp'] != '1':
+    for k in CAP_SETS:
+        if sets.get(k):
+            bad.append((k, '%s %016x: capabilities held' % (k, sets[k])))
+    if 'nnp' in got and got['nnp'] != '1':
         bad.append(('nnp', 'no_new_privs %s' % got['nnp']))
-    if got['opens'] or opened:
-        bad.append(('opens', '%d host paths opened inside: %s' % (max(got['opens'], len(opened)),
+    if got.get('opens') or opened:
+        bad.append(('opens', '%d host paths opened inside: %s' % (max(got.get('opens', 0), len(opened)),
                                                                  ' '.join(opened))))
-    if got['pid'] != ('1', '0'):
+    if 'pid' in got and got['pid'] != ('1', '0'):
         bad.append(('pid', 'pid %s ppid %s, not 1 and 0: not the first process of a PID namespace of its own'
                     % got['pid']))
     for k, want in (('uid', ids[0]), ('gid', ids[1])):
-        if got[k] != (str(want),) * 3:
+        if k in got and got[k] != (str(want),) * 3:
             bad.append((k, '%s %s, not %s three times' % (k, ' '.join(got[k]), want)))
-    if got['groups']:
+    if got.get('groups'):
         bad.append(('groups', '%d supplementary groups' % got['groups']))
     odd = ['%d %s' % (n, t) for n, t in sorted(fds.items()) if n not in FDS_ALLOWED or t not in FD_KINDS]
-    if odd or set(fds) != FDS_ALLOWED:
+    # A descriptor line that names one outside the allow-list is a leak
+    # whatever else is missing; one of 0, 1 or 2 not named is one only where
+    # every fd line the count says was read.
+    if odd or (got.get('fds') == len(fds) and set(fds) != FDS_ALLOWED):
         bad.append(('fds', 'descriptors %s, want 0 1 2, each a pipe or the null device'
                     % (', '.join('%d %s' % kv for kv in sorted(fds.items())) or 'none')))
-    if got['env']:
+    if got.get('env'):
         bad.append(('env', '%d environment strings' % got['env']))
-    if got['pdeathsig'] != 9:
+    if 'pdeathsig' in got and got['pdeathsig'] != 9:
         bad.append(('pdeathsig', 'death signal %d, not SIGKILL' % got['pdeathsig']))
-    if got['netifs'] != ['lo:down']:
+    if 'netifs' in got and got['netifs'] != ['lo:down']:
         bad.append(('netifs', 'network devices %s, not lo alone and down' % ','.join(got['netifs'])))
-    if got['ipc_queue'] != 'absent':
+    if got.get('ipc_queue') == 'present':
         bad.append(('ipc', 'the host\'s System V queue seen: not an IPC namespace of its own'))
+    if why:
+        return why, bad, ''
     return why, bad, ('root %s; %s empty; no_new_privs 1; no host path opens; pid 1 ppid 0; uid and gid %d:%d, '
                       'no groups; fds %s; no environment; death signal 9; lo down alone; the host\'s queue unseen'
                       % (','.join(got['root']), ' '.join(CAP_SETS), ids[0], ids[1],
@@ -1096,7 +1107,8 @@ class Judge:
     def launcher_tests(self):
         """launcher_tests: the launcher's own tests as root
         (in_namespace.rs, run by the workflow): every ignored test of the
-        file passed."""
+        file passed. A run that timeout(1) ended after its tests began
+        (exit 124) is FAILED: a test hung."""
         rc = read_int(self.p('launcher-tests.rc'))
         want = read_int(self.p('launcher-tests.count'))
         text = read(self.p('launcher-tests.txt'))
@@ -1105,6 +1117,12 @@ class Judge:
             return
         results = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed;', text, re.M)
         failed = re.findall(r'^test (\S+) \.\.\. FAILED$', text, re.M)
+        if not results and rc == 124 and re.search(r'^running \d+ tests?$', text, re.M):
+            # timeout(1) ended a test that hung, as the control rig reads a
+            # kernel test that hangs: a verdict on the launcher.
+            self.add('launcher_tests', 'FAILED', 'a test did not end within the workflow\'s 900 s (exit 124): %s'
+                     % ' '.join(text.split()[-30:]))
+            return
         if len(results) != 1:
             self.add('launcher_tests', 'ERROR', 'ended %d with %d result lines: %s'
                      % (rc, len(results), ' '.join(text.split()[-30:])))
@@ -1136,7 +1154,11 @@ class Judge:
             why, bad, seen = probe(text, ids)
             if rc != 0:
                 why.append('the probe through the launcher ended %d: %s' % (rc, ' '.join(text.split())[:200]))
-            if why:
+            if bad:
+                # A leak a line shows is a verdict, whatever else is missing.
+                also = ' (and the rig\'s: %s)' % '; '.join(why) if why else ''
+                self.pin('launch_isolation', False, '; '.join(m for _k, m in bad) + also)
+            elif why:
                 self.add('launch_isolation', 'ERROR', '; '.join(why))
             else:
                 self.pin('launch_isolation', not bad, '; '.join(m for _k, m in bad) or seen)

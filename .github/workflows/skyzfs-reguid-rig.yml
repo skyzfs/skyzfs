@@ -44,6 +44,11 @@ on:
       - tests/lib/lim.sh
       - tests/lib/net-try.sh
       - tests/lib/apt-fallback.sh
+      # The launcher and the agent build with the workspace's lock and
+      # toolchain (#232's second look).
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
       - .github/workflows/skyzfs-reguid-rig.yml
   workflow_dispatch:
     inputs:
@@ -69,6 +74,11 @@ on:
       - tests/lib/lim.sh
       - tests/lib/net-try.sh
       - tests/lib/apt-fallback.sh
+      # The launcher and the agent build with the workspace's lock and
+      # toolchain (#232's second look).
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
       - .github/workflows/skyzfs-reguid-rig.yml
 
 concurrency:

@@ -1089,6 +1089,31 @@ class StraceTests(unittest.TestCase):
         self.assertIn('2 execve("/reguid")', d)
         self.assertEqual(rc.tool_line({}, NODE_A, 'browse')[0], 'ERROR')
 
+    def test_tool_line_an_open_found_outranks_a_premise(self):
+        """An open of node A's device that the trace shows is FAILED even
+        where a premise did not hold, which is named beside it (#232's
+        second look)."""
+        t = trace_of(['clone3({flags=CLONE_VM}, 88) = 3 /* 104 in strace\'s PID NS */',
+                      'openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 5</dev/loop1<block 7:1>>'])
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual(v, 'FAILED')
+        self.assertIn('/dev/loop1', d)
+        self.assertIn('(and strace did not follow the agent\'s tree', d)
+        t = trace_of(['openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 5</dev/loop1<block 7:1>>'])
+        t[103] = 'read(5, "", 1) = 0'
+        v, d = rc.tool_line(t, NODE_A, 'restore')
+        self.assertEqual(v, 'FAILED')
+        self.assertIn('hold no open of /dev/clone', d)
+
+    def test_control_worst(self):
+        """A miss outranks a control that could not be made (#232's second
+        look)."""
+        self.assertEqual(rc.control_worst(['CAUGHT', 'CAUGHT']), 'CAUGHT')
+        self.assertEqual(rc.control_worst(['CAUGHT', 'ERROR']), 'ERROR')
+        self.assertEqual(rc.control_worst(['ERROR', 'FAILED']), 'FAILED')
+        self.assertEqual(rc.control_worst(['FAILED', 'ERROR']), 'FAILED')
+        self.assertEqual(rc.control_worst([]), 'ERROR')
+
     def test_opens_by_program(self):
         t = trace_of(['openat(AT_FDCWD, "/w/rlog.img", O_RDONLY) = 7</w/rlog.img>'])
         t[100] = 'openat(AT_FDCWD, "/dev/loop1", O_RDONLY) = 3</dev/loop1<block 7:1>>\n' + t[100]
@@ -1482,6 +1507,30 @@ class BarTests(unittest.TestCase):
         self.assertEqual(self.words('browse'), "the altroot's private directory does not keep other users out "
                          "(design §5.4): /w/skz-bar-browse has mode 0777, and is not sticky: another user can "
                          "write in it")
+
+    def test_the_rigs_directories_are_what_the_words_name(self):
+        """BARS wired as main runs them: for each, Node.bar_alt makes the
+        directory whose mode BAR_WHY names, at the place bar_words names,
+        and the altroot itself is not made (#232's second look)."""
+        self.assertEqual([(k, c, lb) for k, c, lb, _p in rc.BARS],
+                         [('d_bar_restore', 'restore', 'bar-restore'), ('d_bar_browse', 'browse', 'bar-browse')])
+        with tempfile.TemporaryDirectory() as d:
+            node = mock.Mock(alts=os.path.join(d, 'alts'))
+            os.mkdir(node.alts)
+            for _key, cmd, label, _pool in rc.BARS:
+                with self.subTest(label=label):
+                    alt = rc.Node.bar_alt(node, label)
+                    self.assertFalse(os.path.exists(alt))
+                    top = os.path.join(d, f'skz-{label}')
+                    words = rc.bar_words(label, alt)
+                    self.assertIn(f'{top} has mode', words)
+                    mode = os.stat(top).st_mode & 0o7777
+                    self.assertIn('has mode %04o' % mode, words)
+                    if cmd == 'browse':
+                        self.assertEqual(os.stat(os.path.dirname(alt)).st_mode & 0o7777, 0o700,
+                                         'the browse\'s parent is private: the bar is the one above')
+                    else:
+                        self.assertEqual(os.path.dirname(alt), top)
 
     def test_as_it_should_be(self):
         with tempfile.TemporaryDirectory() as d:

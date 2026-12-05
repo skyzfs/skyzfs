@@ -1103,9 +1103,9 @@ def fact_numbers(out, name, words):
 # space_set N` plus `fact limits_returned N`, the received limits
 # returned with zfs inherit -S since the agent's fix of R1, a808d58). A
 # step skipped counts none; a step that ran (its `step` line) and did not
-# say its fact is FAILED, as the agent says each at the step's end (#232's
-# review). Each entry: step, kind, [(fact, its words, which number)], what
-# was done.
+# say its fact makes premise_pause_points ERROR, as the agent says each at
+# the step's end (#232's review): the count cannot be read. Each entry:
+# step, kind, [(fact, its words, which number)], what was done.
 PROPS = ['set', None, 'inherited', None]
 STEP_LOOKS = (('members', 'set', [('space_none', [None], 0)], 'set to none'),
               ('properties', 'set', [('properties', PROPS, 0)], 'set'),
@@ -1812,24 +1812,32 @@ def tool_line(texts, a, label):
     of its own, and only the first file (the agent, which strace started)
     has none that made it, as the reguid rig's premise_strace_follows;
     the tool's tree holds the tool's own open of its clone (TOOL_CLONE),
-    so the tree is the one that did the tool's I/O."""
+    so the tree is the one that did the tool's I/O. An open of node A's
+    devices that the trace does show is FAILED whatever a premise says, the
+    premise that did not hold named beside it (#232's second look): a
+    premise that fails says that the trace may hide one, not that the
+    one it shows does not count."""
     root, tree = tool_tree(texts)
     if root is None:
         return 'ERROR', f'{label}: {len(execs(texts))} execve("/reguid") in the trace of {len(texts)} threads, ' \
                         'want one: the tool not seen'
+    why = []
     n, missing, unmade = unfollowed(texts)
     if missing or len(unmade) != 1:
-        return 'ERROR', f'{label}: strace did not follow the agent\'s tree: {n} tids spawned, {len(missing)} ' \
-            f'with no file of their own ({" ".join(map(str, missing[:5]))}), {len(unmade)} files that no ' \
-            f'clone or fork made ({" ".join(map(str, unmade[:5]))}), want 0 and 1'
+        why.append(f'strace did not follow the agent\'s tree: {n} tids spawned, {len(missing)} '
+                   f'with no file of their own ({" ".join(map(str, missing[:5]))}), {len(unmade)} files that no '
+                   f'clone or fork made ({" ".join(map(str, unmade[:5]))}), want 0 and 1')
     if not clone_openers(tree):
-        return 'ERROR', f'{label}: the tool\'s {len(tree)} threads hold no open of {TOOL_CLONE}: not the tree ' \
-                        'that did the tool\'s I/O'
+        why.append(f'the tool\'s {len(tree)} threads hold no open of {TOOL_CLONE}: not the tree '
+                   'that did the tool\'s I/O')
     hits = named(tree, a['paths'])
     devs = sorted(set(fd_devices(tree)) & set(a['devs']))
     if hits or devs:
+        also = f' (and {"; ".join(why)})' if why else ''
         return 'FAILED', f'{label}: the tool\'s tree named node A\'s devices: ' + \
-            '; '.join(hits[:3] + [f'an fd on {d}' for d in devs])
+            '; '.join(hits[:3] + [f'an fd on {d}' for d in devs]) + also
+    if why:
+        return 'ERROR', f'{label}: ' + '; '.join(why)
     return 'ok', f'{label}: the tool\'s {len(tree)} threads opened none of node A\'s devices'
 
 
@@ -1858,6 +1866,18 @@ def tool_control(texts, a, label):
     if v == 'FAILED':
         return 'CAUGHT', f'{label}: an open of {path} planted in thread {at[-1]} of {len(tree)}'
     return 'FAILED', f'{label}: an open of {path} planted in thread {at[-1]} of {len(tree)} not caught: {v}: {d}'
+
+
+def control_worst(verdicts):
+    """The verdict of a control made once per run: FAILED (missed) where
+    any run missed it, even where another could not be made, as a miss is
+    a verdict and ERROR is not (#232's second look); else ERROR where any
+    run could not make it; else CAUGHT."""
+    if any(v == 'FAILED' for v in verdicts):
+        return 'FAILED'
+    if not verdicts or any(v != 'CAUGHT' for v in verdicts):
+        return 'ERROR'
+    return 'CAUGHT'
 
 
 EXECVE = re.compile(r'^execve\("([^"]*)", .*\)\s*=\s*0$')
@@ -2054,9 +2074,7 @@ def main(argv=None):
         lines_c.append(('rec_c_tool', worst, '; '.join(d for _v, d in tool)))
         ctl = [tool_control(strace_files(os.path.join(cdir, f'{x}-strace'), 'run'), a, x)
                for x in ('restore', 'browse')]
-        worst = 'ERROR' if any(v == 'ERROR' for v, _d in ctl) else 'FAILED' if any(v == 'FAILED' for v, _d in ctl) \
-            else 'CAUGHT'
-        ctl_c_tool = ('ctl_c_tool', worst, '; '.join(d for _v, d in ctl))
+        ctl_c_tool = ('ctl_c_tool', control_worst([v for v, _d in ctl]), '; '.join(d for _v, d in ctl))
         for line in lines_c:
             put(*line)
         verdicts = [v for k, v, _d in lines_c if k.startswith('rec_c_') or k == 'premise_c_node_a']

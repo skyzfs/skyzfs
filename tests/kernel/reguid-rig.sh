@@ -291,8 +291,11 @@ printf '%s\n' "$TOOL_IDS" > "$OUT/tool-ids.txt"
 lim 120 piped "$LAUNCHER" "$TOOL_IDS" "$PROBE" "$D_CLONE" "$WORK/config" "$pool_guid" "$new_guid" "$NEW_NAME" \
     > "$OUT/probe.txt" 2>&1 3< "$WORK"
 echo $? > "$OUT/probe.rc"
-lim 120 piped "$PROBE" run /config "$D_CLONE" "$pool_guid" "$new_guid" "$NEW_NAME" \
-    > "$OUT/neg-probe.txt" 2>&1 3< "$WORK"
+# Root on the host holds no inheritable or ambient capability, so the
+# control is given one in each (CAP_KILL), so that the judge is seen to
+# catch each of the five sets.
+lim 120 piped setpriv --inh-caps +kill --ambient-caps +kill "$PROBE" run /config "$D_CLONE" "$pool_guid" \
+    "$new_guid" "$NEW_NAME" > "$OUT/neg-probe.txt" 2>&1 3< "$WORK"
 echo $? > "$OUT/neg-probe.rc"
 "$PROBE" ipc-remove > "$OUT/ipc-remove.txt" 2>&1 || rig_error "removing the probe's queue: $(cat "$OUT/ipc-remove.txt")"
 blktrace_mark "reguid-rig: run"

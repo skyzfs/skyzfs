@@ -120,11 +120,13 @@ LAUNCHER_TESTS = (
     'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s\n\n')
 
 
-# The probe on the host, as root, without the launcher: ctl_isolation's.
+# The probe on the host, as root, without the launcher, under setpriv with
+# CAP_KILL inheritable and ambient: ctl_isolation's.
+CAP_KILL = 1 << 5
 HOST_PROBE = probe_text(root='rw', nnp=0, opened=('/proc/self/status', '/dev/null'), pid='3801 ppid 3790',
                         uid='0 0 0', gid='0 0 0', fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe'), (3, 'dir')),
                         env=31, pdeathsig=0, netifs='lo:up,eth0:up', ipc='present', bnd=FULL_CAPS, prm=FULL_CAPS,
-                        eff=FULL_CAPS)
+                        eff=FULL_CAPS, inh=CAP_KILL, amb=CAP_KILL)
 
 
 def layout_text(sector='512', ss=None, ashift=('9', '9')):
@@ -753,6 +755,46 @@ class TestJudge(unittest.TestCase):
                 finally:
                     f.close()
 
+    def test_a_leak_a_line_shows_is_failed_whatever_line_is_missing(self):
+        """A probe with a line missing is the rig's error, unless another
+        line shows a leak: that is FAILED, with the missing line named
+        beside it (#232's second look)."""
+        text = probe_text(amb=CAP_KILL)
+        for drop in ('env', 'netifs', 'CapInh'):
+            with self.subTest(drop=drop):
+                f = Facts()
+                try:
+                    f.write('probe.txt', ''.join(ln for ln in text.splitlines(True) if not ln.startswith(drop)))
+                    _, lines, code = f.judge()
+                    self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1))
+                    self.assertIn('CapAmb 0000000000000020: capabilities held', lines['launch_isolation'][1])
+                    self.assertIn("(and the rig's: no %s line)" % drop, lines['launch_isolation'][1])
+                finally:
+                    f.close()
+        f = Facts()
+        try:
+            f.write('probe.txt', probe_text(fds=((0, 'pipe'), (1, 'pipe'), (2, 'pipe'), (3, 'dir')))
+                    .replace('fds 4', 'fds 5'))
+            _, lines, code = f.judge()
+            self.assertEqual((lines['launch_isolation'][0], code), ('FAILED', 1), 'a descriptor 3 shown')
+        finally:
+            f.close()
+
+    def test_the_rig_hands_the_probes_a_descriptor_3_and_the_control_capabilities(self):
+        """The descriptor the launcher's allow-list must close, and the
+        inheritable and ambient sets of ctl_isolation, are the rig's
+        (reguid-rig.sh): both probes get descriptor 3, the control under
+        setpriv."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reguid-rig.sh')) as fh:
+            rig = fh.read().replace('\\\n', ' ')
+        probes = [ln for ln in rig.splitlines() if ln.startswith('lim ') and '"$PROBE"' in ln]
+        self.assertEqual(len(probes), 2, probes)
+        for ln in probes:
+            self.assertIn('3< "$WORK"', ln)
+        neg = [ln for ln in probes if 'neg-probe.txt' in ln]
+        self.assertEqual(len(neg), 1)
+        self.assertIn('setpriv --inh-caps +kill --ambient-caps +kill "$PROBE" run', neg[0])
+
     def test_the_tools_ids_are_the_rigs(self):
         for t in (None, 'nobody\n', '65533\n'):
             with self.subTest(ids=t):
@@ -787,6 +829,13 @@ class TestJudge(unittest.TestCase):
                                     'launcher-tests.rc': '101\n'}, 'ERROR', 2),
                  'no count': ({'launcher-tests.count': None}, 'ERROR', 2),
                  'a count of 0': ({'launcher-tests.count': '0\n'}, 'ERROR', 2),
+                 'none of them run': ({'launcher-tests.txt': LAUNCHER_TESTS.replace(
+                     'ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+                     'ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out')}, 'FAILED', 1),
+                 'a test hung': ({'launcher-tests.txt': LAUNCHER_TESTS.split('test the_tool_ends')[0],
+                                  'launcher-tests.rc': '124\n'}, 'FAILED', 1),
+                 'a build that hung': ({'launcher-tests.txt': '   Compiling skyzfs-reguid-launch v0.1.0\n',
+                                        'launcher-tests.rc': '124\n'}, 'ERROR', 2),
                  'no output': ({'launcher-tests.txt': None}, 'ERROR', 2),
                  'no exit': ({'launcher-tests.rc': None}, 'ERROR', 2)}
         for name, (files, want, code) in cases.items():
@@ -817,7 +866,8 @@ class TestJudge(unittest.TestCase):
         rig's evidence (exit 1), and a control that did not run, ERROR."""
         _, lines, code = self.f.judge()
         self.assertEqual((lines['ctl_isolation'], code),
-                         (('CAUGHT', 'caught on caps env fds gid ipc netifs nnp opens pdeathsig pid root uid'), 0))
+                         (('CAUGHT', 'caught on CapAmb CapBnd CapEff CapInh CapPrm env fds gid ipc netifs nnp '
+                                     'opens pdeathsig pid root uid'), 0))
         f = Facts()
         try:
             f.write('neg-probe.txt', HOST_PROBE.replace('fd 3 dir\n', '').replace('fds 4', 'fds 3'))
@@ -829,6 +879,13 @@ class TestJudge(unittest.TestCase):
             self.assertEqual((lines['ctl_isolation'][0], code), ('MISSED', 1))
             self.assertIn('not on ipc', lines['ctl_isolation'][1])
             self.assertIn('(EXPECTED CAUGHT)', lines['ctl_isolation'][1])
+            # Without setpriv root holds no inheritable or ambient capability:
+            # each set is an item of its own (#232's second look).
+            f.write('neg-probe.txt', HOST_PROBE.replace('CapInh:\t%016x' % CAP_KILL, 'CapInh:\t%016x' % 0)
+                    .replace('CapAmb:\t%016x' % CAP_KILL, 'CapAmb:\t%016x' % 0))
+            _, lines, code = f.judge()
+            self.assertEqual((lines['ctl_isolation'][0], code), ('MISSED', 1))
+            self.assertIn('; not on CapInh CapAmb', lines['ctl_isolation'][1])
         finally:
             f.close()
         for name, t in (('neg-probe.txt', None), ('neg-probe.rc', None), ('neg-probe.rc', '1\n'),

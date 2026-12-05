@@ -215,16 +215,16 @@ int main(int argc, char **argv)
         printf("netifs failed: %s: %s\n", ifs == NULL ? "if_nameindex" : "socket", strerror(errno));
         rc = 1;
     } else {
-        struct if_nameindex *i;
+        struct if_nameindex *ni;
         printf("netifs ");
-        for (i = ifs; i->if_index != 0; i++) {
+        for (ni = ifs; ni->if_index != 0; ni++) {
             struct ifreq ifr;
             memset(&ifr, 0, sizeof ifr);
-            strncpy(ifr.ifr_name, i->if_name, IFNAMSIZ - 1);
+            strncpy(ifr.ifr_name, ni->if_name, IFNAMSIZ - 1);
             const char *state = "unknown";
             if (ioctl(sk, SIOCGIFFLAGS, &ifr) == 0)
                 state = (ifr.ifr_flags & IFF_UP) ? "up" : "down";
-            printf("%s%s:%s", i == ifs ? "" : ",", i->if_name, state);
+            printf("%s%s:%s", ni == ifs ? "" : ",", ni->if_name, state);
         }
         printf("\n");
     }
