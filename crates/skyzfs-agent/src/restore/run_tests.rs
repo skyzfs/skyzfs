@@ -1615,7 +1615,7 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     set_clone_received(&mut f, "new/c", "mountpoint", "/../data");
     let e = run::restore(&mut f, &options()).expect_err("refused");
     assert!(
-        matches!(&e, Error::Refused(w) if w.contains("mount points outside the altroot: tank/c: the place \"/../data\"")),
+        matches!(&e, Error::Refused(w) if w.contains("mount points refused before the log is added (design §5.4): tank/c: the place \"/../data\"")),
         "{e:?}"
     );
     assert!(before_log(&f), "{:?}", f.calls);
@@ -1628,7 +1628,7 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     set_manifest_local(&mut f, "tank/a", "canmount", "off");
     let e = run::restore(&mut f, &options()).expect_err("refused");
     assert!(
-        matches!(&e, Error::Refused(w) if w.contains("mount points outside the altroot: tank/a/b: the place \"/../srv/b\"")),
+        matches!(&e, Error::Refused(w) if w.contains("mount points refused before the log is added (design §5.4): tank/a/b: the place \"/../srv/b\"")),
         "{e:?}"
     );
     assert!(
@@ -1666,7 +1666,7 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     o.controls.skip = ["properties".to_string()].into_iter().collect();
     let e = run::restore(&mut f, &o).expect_err("failed");
     assert!(
-        matches!(&e, Error::Failed(w) if w.contains("not under the altroot, and nothing was mounted: tank/c: the place \"/../data\"")),
+        matches!(&e, Error::Failed(w) if w.contains("are refused (design §5.4), and nothing was mounted: tank/c: the place \"/../data\"")),
         "{e:?}"
     );
     assert!(no_mount(&f), "{:?}", f.calls);
@@ -1998,6 +1998,25 @@ fn the_head_control_skips_a_member_whose_live_place_cannot_be_resolved() {
     );
     assert_eq!(fact(&f, "mounted"), ["6"]);
 
+    // A failed read-only mount early in the order is skipped the same
+    // way, and the members after it are mounted (review of #230 at
+    // 0ce4c60: the plant that ended the loop at the second skip).
+    let mut f = case();
+    f.fail = Some((
+        "mount-ro new/c ".to_string(),
+        Error::Failed("mount: /alt/tank/c: wrong fs type".into()),
+    ));
+    run::browse(&mut f, &o).expect("browsed");
+    assert_eq!(fact(&f, "browse_unplaced")[0], "tank/c");
+    for later in ["new/d2", "new/q", "new/a/b"] {
+        assert!(
+            f.ro_mounts.iter().any(|(s, _)| s == later),
+            "{later}: {:?}",
+            f.ro_mounts
+        );
+    }
+    assert_eq!(fact(&f, "mounted"), ["6"]);
+
     // The browse of the snapshots: the same failure ends the run.
     let mut f = case();
     f.fail = not_dir();
@@ -2079,7 +2098,7 @@ fn a_mount_point_with_dots_is_refused_before_any_mount() {
             };
             let want = format!("tank/a/b: the place {value:?} has a {dots} component, and zfs mount makes each prefix of it a directory before it resolves the dots (design §5.4)");
             let want = if restore {
-                format!("mount points outside the altroot: {want}")
+                format!("mount points refused before the log is added (design §5.4): {want}")
             } else {
                 want
             };
@@ -2105,6 +2124,42 @@ fn a_mount_point_with_dots_is_refused_before_any_mount() {
         let mut f = case();
         set_manifest_local(&mut f, "tank/a/b", "mountpoint", "/srv/a/x/../b");
         set_manifest_local(&mut f, "tank/a/b", "canmount", "off");
+        if restore {
+            run::restore(&mut f, &options()).expect("restored");
+        } else {
+            run::browse(&mut f, &options()).expect("browsed");
+        }
+    }
+
+    // A parent that does not mount, with a dotted mount point, and a
+    // child that mounts and inherits it: the child is refused for the
+    // value it inherits, and the parent is not named (review of #230 at
+    // 0ce4c60, a test gap). A `noauto` leaf with dots is accepted.
+    for restore in [true, false] {
+        let mut f = case();
+        set_manifest_local(&mut f, "tank/a", "mountpoint", "/srv/x/../a");
+        set_manifest_local(&mut f, "tank/a", "canmount", "off");
+        let e = if restore {
+            run::restore(&mut f, &options())
+        } else {
+            run::browse(&mut f, &options())
+        }
+        .expect_err("refused");
+        let want = "tank/a/b: the place \"/srv/x/../a/b\" has a \"..\" component";
+        assert!(
+            matches!(&e, Error::Refused(w) if w.contains(want) && !w.contains("tank/a: ")),
+            "{restore}: {e:?}"
+        );
+        assert!(
+            !f.calls
+                .iter()
+                .any(|c| c.starts_with("add-log") || c.starts_with("mount")),
+            "{restore}: {:?}",
+            f.calls
+        );
+
+        let mut f = case();
+        set_manifest_local(&mut f, "tank/n", "mountpoint", "/srv/x/../n");
         if restore {
             run::restore(&mut f, &options()).expect("restored");
         } else {
