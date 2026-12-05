@@ -85,11 +85,12 @@
 #   before the cleanup), LABEL-manifest, LABEL-serve.out and .err (kept
 #   from the run's work directory), LABEL.clean (the cleanup's output);
 # - alts.txt, the private directory the runs' altroots are made in;
-# - for CASE esc (restore_escape, snap/T2) and dd (restore_dotdot,
-#   snap/T3): CASE.tsv (the snapshot's name, node A's mount point, the
-#   host's directory with its links followed, node A's pool),
-#   publish-CASE.{out,err,rc}, trace-CASE.tsv, snaprow-CASE.txt; for
-#   LABEL restore-esc, browse-esc, restore-dd and head-dd the files of a
+# - for CASE esc (restore_escape, snap/T2), dd (restore_dotdot, T3), nl
+#   (restore_nologin, T4) and hd (restore_heads, T5): CASE.tsv (the
+#   snapshot's name, node A's mount point, the host's directory with its
+#   links followed, node A's pool), publish-CASE.{out,err,rc},
+#   trace-CASE.tsv, snaprow-CASE.txt; for LABEL restore-esc, browse-esc,
+#   restore-dd, browse-dd, restore-nl and head-hd the files of a
 #   LABEL above, and host-LABEL.tsv (the altroot with its links
 #   followed, what lies in the host's directory and what is mounted on
 #   it or beneath it);
@@ -517,6 +518,8 @@ restore_main() {
     restore_writer_end
     restore_escape
     restore_dotdot
+    restore_nologin
+    restore_heads
 }
 # The lead's case on #230 at 1960f5b, in a publish of its own after the
 # main runs, since its restore and browse must end 1: esc, whose content
@@ -557,18 +560,12 @@ restore_escape() {
 }
 # #230 at efbfe31, after the escape case, in a publish of its own
 # (snap/T3): esc/b's place is a directory again, so that the only place
-# that leads out is dd/c's (a browse checks every place before its first
-# mount, and a place that leads out ends even a browse of the heads);
-# dd/c comes before esc/b in the mount order all the same. dd holds l, an absolute link to the host's directory
-# sub, and dd/c's mount point is DD/l/../m: DD/m with its dots taken off
-# by text, the host's m with the link followed first, as the kernel and
-# zfs mount take it. Beside it, for the browse of the heads (--head),
-# hf/c's place is a file in hf, and hl/c's a dangling link in hl; in the
-# mount order both come after dd/c. The children are made with -u and
-# never mounted on node A; dd/c's place by text, DD/m, is a directory of
-# dd, since a browse of the heads mounts dd read-only and cannot make it
-# (run 47472876063). What the runs must do is restore_check.py's
-# case_lines.
+# that leads out is dd/c's. dd holds l, an absolute link to the host's
+# directory sub, and dd/c's mount point is DD/l/../m: DD/m with its dots
+# taken off by text, the host's m with the link followed first, as the
+# kernel and zfs mount take it. dd/c is made with -u and never mounted
+# on node A. The restore and the browse must refuse the dots before any
+# mount (#230 at 0ce4c60, B-2): restore_check.py's case_lines.
 restore_dotdot() {
     local got
     ESC_HOST=$WORK/dd-host
@@ -580,24 +577,70 @@ restore_dotdot() {
     ln -s "$ESC_HOST/sub" "$MNT/dd/l" || rig_error "the link $MNT/dd/l failed"
     mkdir "$MNT/dd/m" || rig_error "mkdir of $MNT/dd/m failed"
     z 60 zfs create -u -o mountpoint="$MNT/dd/l/../m" "$POOL/dd/c"
+    # The case holds only if ZFS keeps the dots as written and dd/c was
+    # not mounted.
+    got=$(zfs get -H -o value mountpoint,mounted "$POOL/dd/c" | tr '\n' ' ') \
+        || rig_error "zfs get of dd/c failed"
+    [ "$got" = "$MNT/dd/l/../m no " ] || rig_error "dd/c is not as made: $got"
+    publish_case dd
+    if [ -n "$CASE_T" ]; then
+        : > "$CDIR/points-restore-dd.txt"
+        : > "$CDIR/points-browse-dd.txt"
+        restore_run restore-dd restore skzg "$CASE_T"
+        restore_run browse-dd browse skzj "$CASE_T"
+    fi
+    ESC_HOST=""
+}
+# The lead's case on #230 after efbfe31, in a publish of its own
+# (snap/T4): dd/c's mount point is set to DD/m (it mounts there on node
+# A), so that the only dotted mount point is nl/c's. nl holds l, an
+# absolute link to the host's directory sub, and nl/c's mount point is
+# NL/l/nologin/../../x: a missing component after the link, then two
+# dots, which leads to the host's x. nl/c is made with -u and never
+# mounted on node A. What the restore must do is case_lines.
+restore_nologin() {
+    local got
+    ESC_HOST=$WORK/nl-host
+    rm -rf -- "$ESC_HOST"
+    mkdir -p "$ESC_HOST/sub"
+    z 60 zfs set mountpoint="$MNT/dd/m" "$POOL/dd/c"
+    z 60 zfs create "$POOL/nl"
+    ln -s "$ESC_HOST/sub" "$MNT/nl/l" || rig_error "the link $MNT/nl/l failed"
+    z 60 zfs create -u -o mountpoint="$MNT/nl/l/nologin/../../x" "$POOL/nl/c"
+    got=$(zfs get -H -o value mountpoint,mounted "$POOL/nl/c" | tr '\n' ' ') \
+        || rig_error "zfs get of nl/c failed"
+    [ "$got" = "$MNT/nl/l/nologin/../../x no " ] || rig_error "nl/c is not as made: $got"
+    publish_case nl
+    if [ -n "$CASE_T" ]; then
+        : > "$CDIR/points-restore-nl.txt"
+        restore_run restore-nl restore skzi "$CASE_T"
+    fi
+    ESC_HOST=""
+}
+# The browse of the heads (--head), in a publish of its own (snap/T5):
+# nl/c's mount point is set to NL/x (it mounts there on node A), so that
+# no mount point is dotted and none leads out; hf/c's place is a file in
+# hf, and hl/c's a dangling link in hl, both made with -u and never
+# mounted on node A. The host's directory is dd-host, which nothing
+# leads to any more. What the browse must do is case_lines.
+restore_heads() {
+    local got
+    ESC_HOST=$WORK/dd-host
+    z 60 zfs set mountpoint="$MNT/nl/x" "$POOL/nl/c"
     z 60 zfs create "$POOL/hf"
     z 60 zfs create -u "$POOL/hf/c"
     : > "$MNT/hf/c" || rig_error "the file $MNT/hf/c failed"
     z 60 zfs create "$POOL/hl"
     z 60 zfs create -u "$POOL/hl/c"
     ln -s "$WORK/dd-nowhere" "$MNT/hl/c" || rig_error "the link $MNT/hl/c failed"
-    # The case holds only if ZFS keeps the dots as written and no child
-    # was mounted.
-    got=$(zfs get -H -o value mountpoint,mounted "$POOL/dd/c" "$POOL/hf/c" "$POOL/hl/c" | tr '\n' ' ') \
-        || rig_error "zfs get of the dotdot case's children failed"
-    [ "$got" = "$MNT/dd/l/../m no $MNT/hf/c no $MNT/hl/c no " ] \
-        || rig_error "the dotdot case's children are not as made: $got"
-    publish_case dd
+    got=$(zfs get -H -o value mountpoint,mounted "$POOL/dd/c" "$POOL/nl/c" "$POOL/hf/c" "$POOL/hl/c" \
+        | tr '\n' ' ') || rig_error "zfs get of the heads case's children failed"
+    [ "$got" = "$MNT/dd/m yes $MNT/nl/x yes $MNT/hf/c no $MNT/hl/c no " ] \
+        || rig_error "the heads case's children are not as made: $got"
+    publish_case hd
     if [ -n "$CASE_T" ]; then
-        : > "$CDIR/points-restore-dd.txt"
-        : > "$CDIR/points-head-dd.txt"
-        restore_run restore-dd restore skzg "$CASE_T"
-        restore_run head-dd browse skzh "$CASE_T" --head
+        : > "$CDIR/points-head-hd.txt"
+        restore_run head-hd browse skzh "$CASE_T" --head
     fi
     ESC_HOST=""
 }

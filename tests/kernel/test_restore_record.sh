@@ -42,8 +42,8 @@ is "rlater: the log device is let go after the export" \
 # rec_c's controls, then the writer ends before the export, and the
 # escape case is last, after node A's captures.
 is "restore_main: the writer, node A's devices, the points, the altroots' directory and its premise, m0, the restore, m1, the browse, m2, the controls, the writer's end, the cases" \
-    "$(order_of restore_main '^    (restore_writer|restore_nodea|python3 -I .* points|rm -rf -- "\$RESTORE_ALTS"|mkdir -m 0700 "\$RESTORE_ALTS"|bar_premise|echo "\$RESTORE_ALTS"|cstate|restore_run|restore_c_controls|restore_writer_end|restore_escape|restore_dotdot)')" \
-    "restore_writer restore_nodea python3 rm mkdir bar_premise echo cstate restore_run cstate restore_run cstate restore_c_controls restore_writer_end restore_escape restore_dotdot "
+    "$(order_of restore_main '^    (restore_writer|restore_nodea|python3 -I .* points|rm -rf -- "\$RESTORE_ALTS"|mkdir -m 0700 "\$RESTORE_ALTS"|bar_premise|echo "\$RESTORE_ALTS"|cstate|restore_run|restore_c_controls|restore_writer_end|restore_escape|restore_dotdot|restore_nologin|restore_heads)')" \
+    "restore_writer restore_nodea python3 rm mkdir bar_premise echo cstate restore_run cstate restore_run cstate restore_c_controls restore_writer_end restore_escape restore_dotdot restore_nologin restore_heads "
 is "the altroots' directory is root's own, out of the runner's workspace" \
     "$(grep -c '^RESTORE_ALTS=/root/skz-alts$' "$SCRIPT")" 1
 is "bar_premise: the directory root's, 0700 and no link; each directory above root's with no group or other write, or sticky; else the rig's error" \
@@ -61,13 +61,23 @@ is "publish_case: the publish, its snapshot from the trace, node B's row, the ca
     "acmd CASE_T=\$(awk snaprow printf "
 is "publish_case: a publish that fails or that node B does not find is a verdict, and no run follows" \
     "$(body_of publish_case | grep -cE '^        verdict "publish_\$c" |^        CASE_T=""$')" 4
-is "restore_dotdot: esc/b a directory again, dd/l a link to the host's sub, DD/m a directory, dd/c at DD/l/../m, hf/c a file, hl/c a dangling link, all unmounted, before the publish" \
-    "$(order_of restore_dotdot '^    (rm -- "\$MNT/esc/b"|mkdir "\$MNT/(esc/b|dd/m)"|ln -s|z 60 zfs create|: > "\$MNT/hf/c"|got=|publish_case|    restore_run)')" \
-    "rm mkdir z ln mkdir z z z : z z ln got=\$(zfs publish_case restore_run restore_run "
-is "restore_dotdot: the children as made, or the rig's error" \
-    "$(body_of restore_dotdot | grep -cE '^    \[ "\$got" = "\$MNT/dd/l/\.\./m no \$MNT/hf/c no \$MNT/hl/c no " \]|^        \|\| rig_error "the dotdot case.s children are not as made')" 2
-is "restore_dotdot: the restore into skzg, the browse of the heads into skzh, neither paused" \
-    "$(body_of restore_dotdot | grep -cE '^        restore_run restore-dd restore skzg "\$CASE_T"$|^        restore_run head-dd browse skzh "\$CASE_T" --head$|^        : > "\$CDIR/points-(restore|head)-dd.txt"$')" 4
+is "restore_dotdot: esc/b a directory again, dd/l a link to the host's sub, DD/m a directory, dd/c at DD/l/../m unmounted, before the publish" \
+    "$(order_of restore_dotdot '^    (rm -- "\$MNT/esc/b"|mkdir "\$MNT/(esc/b|dd/m)"|ln -s|z 60 zfs (create|set)|: > "\$MNT/hf/c"|got=|publish_case|    restore_run)')" \
+    "rm mkdir z ln mkdir z got=\$(zfs publish_case restore_run restore_run "
+is "restore_dotdot: dd/c as made, or the rig's error" \
+    "$(body_of restore_dotdot | grep -cE '^    \[ "\$got" = "\$MNT/dd/l/\.\./m no " \] \|\| rig_error "dd/c is not as made')" 1
+is "restore_dotdot: the restore into skzg, the browse into skzj, neither paused" \
+    "$(body_of restore_dotdot | grep -cE '^        restore_run restore-dd restore skzg "\$CASE_T"$|^        restore_run browse-dd browse skzj "\$CASE_T"$|^        : > "\$CDIR/points-(restore|browse)-dd.txt"$')" 4
+is "restore_nologin: dd/c set to DD/m, nl/l a link to the host's sub, nl/c at NL/l/nologin/../../x unmounted, before the publish, then the restore into skzi" \
+    "$(order_of restore_nologin '^    (z 60 zfs (create|set)|ln -s|got=|publish_case|    restore_run)')" \
+    "z z ln z got=\$(zfs publish_case restore_run "
+is "restore_nologin: the places as said, nl/c as made, the restore not paused" \
+    "$(body_of restore_nologin | grep -cE '^    z 60 zfs set mountpoint="\$MNT/dd/m" "\$POOL/dd/c"$|^    ln -s "\$ESC_HOST/sub" "\$MNT/nl/l" |^    z 60 zfs create -u -o mountpoint="\$MNT/nl/l/nologin/\.\./\.\./x" "\$POOL/nl/c"$|^    \[ "\$got" = "\$MNT/nl/l/nologin/\.\./\.\./x no " \] \|\| rig_error|^        restore_run restore-nl restore skzi "\$CASE_T"$|^        : > "\$CDIR/points-restore-nl.txt"$')" 6
+is "restore_heads: nl/c set to NL/x, hf/c a file, hl/c a dangling link, the four children as said, the publish, then the browse of the heads into skzh" \
+    "$(order_of restore_heads '^    (z 60 zfs (create|set)|: > "\$MNT/hf/c"|ln -s|got=|publish_case|    restore_run)')" \
+    "z z z : z z ln got=\$(zfs publish_case restore_run "
+is "restore_heads: the children as made, the browse of the heads not paused" \
+    "$(body_of restore_heads | grep -cE '^    \[ "\$got" = "\$MNT/dd/m yes \$MNT/nl/x yes \$MNT/hf/c no \$MNT/hl/c no " \] \\$|^        restore_run head-hd browse skzh "\$CASE_T" --head$|^        : > "\$CDIR/points-head-hd.txt"$')" 3
 is "restore_escape: esc/b a link to the host's directory, ein/c a relative link to real" \
     "$(body_of restore_escape | grep -cE '^    ln -s "\$ESC_HOST" "\$MNT/esc/b"|^    ln -s real "\$MNT/ein/c"|^    z 60 zfs unmount "\$POOL/(esc/b|ein/c)"$')" 4
 is "restore_escape: the restore into skze, the browse into skzf, neither paused, and the host's directory empty first" \

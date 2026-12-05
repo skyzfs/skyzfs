@@ -1109,25 +1109,38 @@ class LinesTests(unittest.TestCase):
 
 
 CASE_E = {'esc': {'t': 'skz-T2', 'mnt': '/skzcut', 'host': '/w/esc-host', 'nodea': 'skzcut'},
-          'dd': {'t': 'skz-T3', 'mnt': '/skzcut', 'host': '/w/dd-host', 'nodea': 'skzcut'}}
+          'dd': {'t': 'skz-T3', 'mnt': '/skzcut', 'host': '/w/dd-host', 'nodea': 'skzcut'},
+          'nl': {'t': 'skz-T4', 'mnt': '/skzcut', 'host': '/w/nl-host', 'nodea': 'skzcut'},
+          'hd': {'t': 'skz-T5', 'mnt': '/skzcut', 'host': '/w/dd-host', 'nodea': 'skzcut'}}
+POOLS = {'restore-esc': 'skze', 'browse-esc': 'skzf', 'restore-dd': 'skzg', 'browse-dd': 'skzj',
+         'restore-nl': 'skzi', 'head-hd': 'skzh'}
+DOTTED = {'dd': ('dd/c', '/dd/l/../m'), 'nl': ('nl/c', '/nl/l/nologin/../../x')}
 
 
 def case_run(case, label):
     """The run LABEL of CASE as it should be: [pool, label, rc, err, seen,
     host-LABEL.tsv, out], the altroot as given unlike its real path."""
-    pool = {'restore-esc': 'skze', 'browse-esc': 'skzf', 'restore-dd': 'skzg', 'head-dd': 'skzh'}[label]
+    pool = POOLS[label]
     kind = label.split('-')[0]
     alt, real = f'/r/alts/{label}', f'/real/alts/{label}'
     at = '@' + CASE_E[case]['t'] if kind == 'browse' else ''
     if case == 'esc':
         names = (('', ''), ('/ein', '/ein'), ('/esc', '/esc'), ('/ein/c', '/ein/real'))
-    elif kind == 'restore':
-        names = (('', ''), ('/dd', '/dd'))
-    else:
+    elif case == 'hd':
         names = (('', ''), ('/dd', '/dd'), ('/dd/c', '/dd/m'))
+    else:
+        names = ()
     mounts = [[f'{pool}{n}{at}', f'{real}/skzcut{p}', ['rw']] for n, p in names]
     err, out, code = '', '', 1
-    if kind == 'head':
+    if case in DOTTED:
+        member, place = DOTTED[case]
+        code, out = 5, 'step resolve 1 2\nstep clone 2 3\n'
+        words = (f'skzcut/{member}: the place "/skzcut{place}" has a ".." component, and zfs mount makes each '
+                 'prefix of it a directory before it resolves the dots (design §5.4)')
+        if kind == 'restore':
+            words = 'mount points outside the altroot: ' + words
+        err = f'skyzfs-agent: refused: {words}\nskyzfs-agent: To clean up after a restore that did not end done: ...\n'
+    elif kind == 'head':
         code = 0
         out = ('fact browse_unplaced skzcut/hf/c no place at /r: Not a directory (os error 20)\n'
                'fact browse_unplaced skzcut/hl/c /r/x: a dangling symbolic link\nfact mounted 3\n')
@@ -1146,7 +1159,7 @@ def case_run(case, label):
         seen.update(datasets=[pool], snapshots=[], holds=[], local={}, received={}, digest={}, logs=[])
     else:
         seen.update(readonly='on', guids={}, digest={})
-    host = f'alt\t{real}\n' + ('entry\tsub\n' if case == 'dd' else '')
+    host = f'alt\t{real}\n' + ('entry\tsub\n' if case != 'esc' else '')
     return [pool, label, code, err, seen, host, out]
 
 
@@ -1178,8 +1191,9 @@ def err_plant(old, new):
 class CaseTests(unittest.TestCase):
     """The cases after the controls: esc/b beneath an absolute link out of
     the altroot, ein/c beneath a relative link inside (snap/T2); dd/c
-    whose .. comes after an absolute link out, and the heads' hf/c and
-    hl/c whose places are a file and a dangling link (snap/T3)."""
+    whose .. comes after an absolute link out (T3); nl/c whose .. come
+    after a missing component under a link out (T4); and the heads' hf/c
+    and hl/c whose places are a file and a dangling link (T5)."""
 
     def judge(self, case, label, plant=None):
         r = case_run(case, label)
@@ -1187,15 +1201,49 @@ class CaseTests(unittest.TestCase):
             plant(r)
         pool, _label, code, err, seen, host, out = r
         run = {'rc': code, 'err': err, 'seen': seen, 'out': out}
-        if label == 'head-dd':
+        if label == 'head-hd':
             return rc.head_judge(CASE_E[case], run, rc.read_host(host), pool)
+        if case in DOTTED:
+            return rc.dots_judge(case, label.split('-')[0], CASE_E[case], run, rc.read_host(host), pool)
         return rc.refusal_judge(case, label.split('-')[0], CASE_E[case], run, rc.read_host(host), pool)
 
-    RUNS = (('esc', 'restore-esc'), ('esc', 'browse-esc'), ('dd', 'restore-dd'))
+    RUNS = (('esc', 'restore-esc'), ('esc', 'browse-esc'))
+    DOTS = (('dd', 'restore-dd'), ('dd', 'browse-dd'), ('nl', 'restore-nl'))
 
     def test_as_they_should_be(self):
-        for case, label in self.RUNS + (('dd', 'head-dd'),):
+        for case, label in self.RUNS + self.DOTS + (('hd', 'head-hd'),):
             self.assertEqual(self.judge(case, label), [], label)
+
+    def test_each_fault_of_a_refusal_of_dots_is_caught(self):
+        faults = {
+            'exit 1': lambda r: r.__setitem__(2, 1),
+            'exit 0': lambda r: r.__setitem__(2, 0),
+            'no words': lambda r: r.__setitem__(3, 'skyzfs-agent: refused: cannot mount\n'),
+            'words twice': lambda r: r.__setitem__(3, r[3] + r[3]),
+            'the clone\'s name': err_plant(': skzcut/', ': skzg/'),
+            'the dots tidied': lambda r: r.__setitem__(3, r[3].replace('/l/../m', '/m')
+                                                       .replace('/nologin/../../x', '/x')),
+            'a "." component': err_plant('has a ".." component', 'has a "." component'),
+            'a member after it': lambda r: r.__setitem__(3, r[3].replace(
+                '(design §5.4)\n', '(design §5.4), skzcut/q: the place "/q/.." has a ".." component\n', 1)),
+            'a mount': mounts_plant(lambda m: m + [['skzg', '/real/alts/x/skzcut', ['rw']]]),
+            'a mount on the host': mounts_plant(lambda m: m + [['skz-a', '/w/dd-host/m', ['rw']],
+                                                                ['skz-b', '/w/nl-host/x', ['rw']]]),
+            'an entry made in the host': lambda r: r.__setitem__(5, r[5] + 'entry\tnologin\n'),
+            'the host\'s sub gone': lambda r: r.__setitem__(5, r[5].replace('entry\tsub\n', '')),
+            'a mount line on the host': lambda r: r.__setitem__(5, r[5] + 'mount\tx /w/nl-host/x zfs rw 0 0\n'),
+            'the mount step ran': lambda r: r.__setitem__(6, r[6] + 'step mount 3 4\n'),
+        }
+        for case, label in self.DOTS:
+            for name, plant in faults.items():
+                if name == 'the mount step ran' and label.startswith('browse'):
+                    continue
+                self.assertNotEqual(self.judge(case, label, plant), [], f'{label}: {name}')
+
+    def test_the_restore_names_the_dots_after_its_own_words_and_the_browse_without(self):
+        self.assertNotEqual(self.judge('dd', 'restore-dd', err_plant('mount points outside the altroot: ', '')), [])
+        r = case_run('dd', 'browse-dd')
+        self.assertNotIn('mount points outside the altroot', r[3])
 
     def test_each_fault_of_a_refusal_is_caught(self):
         faults = {
@@ -1204,7 +1252,6 @@ class CaseTests(unittest.TestCase):
             'words twice': lambda r: r.__setitem__(3, r[3] + r[3]),
             'another real path': err_plant(' is /w/', ' is /w/other/'),
             'the altroot as given': err_plant('altroot /real/', 'altroot /r/'),
-            'the target with its dots off': err_plant('/l/../m is', '/m is'),
             'another member': lambda r: r.__setitem__(3, r[3].replace('/b: its', '/x: its')
                                                       .replace('/c: its', '/x: its')),
             'nothing mounted before': mounts_plant(lambda m: m[:1]),
@@ -1221,12 +1268,10 @@ class CaseTests(unittest.TestCase):
         }
         for case, label in self.RUNS:
             for name, plant in faults.items():
-                if name == 'the target with its dots off' and case == 'esc':
-                    continue
                 self.assertNotEqual(self.judge(case, label, plant), [], f'{label}: {name}')
 
     def test_the_restore_names_what_it_left_mounted(self):
-        for case, label in (('esc', 'restore-esc'), ('dd', 'restore-dd')):
+        for case, label in (('esc', 'restore-esc'),):
             for plant in (err_plant('; mounted before it and left mounted: ', '; '),
                           err_plant('left mounted: skz', 'left mounted: none skz'),
                           mounts_plant(lambda m: m + [[m[0][0] + '/extra', '/real/x', ['rw']]])):
@@ -1237,8 +1282,7 @@ class CaseTests(unittest.TestCase):
         self.assertNotIn('left mounted', r[3])
 
     def test_the_restore_names_the_clone_and_the_browse_node_as(self):
-        swap = {'restore-esc': ('skze/esc/b:', 'skzcut/esc/b:'), 'browse-esc': ('skzcut/esc/b:', 'skzf/esc/b:'),
-                'restore-dd': ('skzg/dd/c:', 'skzcut/dd/c:')}
+        swap = {'restore-esc': ('skze/esc/b:', 'skzcut/esc/b:'), 'browse-esc': ('skzcut/esc/b:', 'skzf/esc/b:')}
         for label, (old, new) in swap.items():
             self.assertNotEqual(self.judge(label.split('-')[1], label, err_plant(old, new)), [], label)
 
@@ -1253,7 +1297,7 @@ class CaseTests(unittest.TestCase):
             'a host entry': lambda r: r.__setitem__(5, r[5] + 'entry\tm\n'),
         }
         for name, plant in faults.items():
-            self.assertNotEqual(self.judge('dd', 'head-dd', plant), [], name)
+            self.assertNotEqual(self.judge('hd', 'head-hd', plant), [], name)
 
     def test_unplaced(self):
         self.assertEqual(rc.unplaced('fact browse_unplaced a/b why it\nfact browse_unplaced c\nfact x a/z\n'
@@ -1285,15 +1329,19 @@ class CaseTests(unittest.TestCase):
 
     def test_case_lines(self):
         for case, keys in (('esc', ('d_escape_restore', 'd_escape_browse')),
-                           ('dd', ('d_dotdot_restore', 'd_head_unplaced'))):
+                           ('dd', ('d_dotdot_restore', 'd_dotdot_browse')),
+                           ('nl', ('d_nologin_restore',)), ('hd', ('d_head_unplaced',))):
             got = self.lines(case)
             self.assertEqual([(k, v) for k, v, _d in got], [(k, 'ok') for k in keys], case)
             got = self.lines(case, lambda label, r: r.__setitem__(2, 7) if label.split('-')[0] in
                              ('browse', 'head') else None)
-            self.assertEqual([(k, v) for k, v, _d in got], [(keys[0], 'ok'), (keys[1], 'FAILED')], case)
+            want = [(keys[0], 'ok'), (keys[1], 'FAILED')] if len(keys) == 2 else [(keys[0], 'FAILED')]
+            if case == 'nl':
+                want = [(keys[0], 'ok')]
+            self.assertEqual([(k, v) for k, v, _d in got], want, case)
 
     def test_a_case_file_not_as_the_course_writes_it_is_the_rigs_error(self):
-        for case in ('esc', 'dd'):
+        for case in CASE_E:
             for text in (f't2\t{CASE_E[case]["t"]}\nmnt\t/skzcut\nhost\t/w/h\nnodea\tskzcut\n',
                          ''.join(f'{k}\t{v}\n' for k, v in CASE_E[case].items()) + 'more\tx\n'):
                 def put_after(label, r, case=case, text=text):
@@ -1303,7 +1351,7 @@ class CaseTests(unittest.TestCase):
                     self.lines(case, put_after)
 
     def test_a_case_not_run_is_na_only_after_its_publish_failed(self):
-        for case in ('esc', 'dd'):
+        for case in CASE_E:
             got = self.lines(case, verdicts=[(f'publish_{case}', 'ended 1')], skip=True)
             self.assertEqual({v for _k, v, _d in got}, {'NA'}, case)
             other = 'publish_esc' if case == 'dd' else 'publish_dd'
@@ -1344,6 +1392,49 @@ class BarTests(unittest.TestCase):
                 with open(os.path.join(d, f'{label}-serve.out'), 'w'):
                     pass
                 self.assertNotEqual(rc.bar_judge(kind, self.run_of(kind), d, label), [], f'{kind}: served')
+
+    def link_run(self, d, kind, words=True, **kw):
+        to = os.path.join(d, 'to')
+        os.makedirs(to, exist_ok=True)
+        link = os.path.join(d, 'skz-link')
+        err = (f"skyzfs-agent: refused: the altroot's private directory does not keep other users out (design §5.4): "
+               f"{link} is a symbolic link (to {to}): ZFS is given the altroot as typed, so its path must hold no "
+               "link; give the path the link leads to\n") if words else 'skyzfs-agent: refused: no\n'
+        return self.run_of(kind, err=err, **kw), link, to
+
+    def test_a_link_as_it_should_be_and_each_fault(self):
+        for kind in ('restore', 'browse'):
+            with tempfile.TemporaryDirectory() as d:
+                r, link, to = self.link_run(d, kind)
+                self.assertEqual(rc.link_judge(kind, r, d, f'link-{kind}', link, to), [], kind)
+                for name, (r2, link2, to2) in (('exit 1', self.link_run(d, kind, rc=1)),
+                                               ('no words', self.link_run(d, kind, words=False)),
+                                               ('a step', self.link_run(d, kind, out='step resolve 1 2\n'))):
+                    self.assertNotEqual(rc.link_judge(kind, r2, d, f'link-{kind}', link2, to2), [], f'{kind}: {name}')
+                other = os.path.join(d, 'other')
+                os.makedirs(other, exist_ok=True)
+                self.assertNotEqual(rc.link_judge(kind, r, d, f'link-{kind}', link, other), [],
+                                    f'{kind}: another target')
+                os.mkdir(os.path.join(to, 'alt'))
+                self.assertNotEqual(rc.link_judge(kind, r, d, f'link-{kind}', link, to), [], f'{kind}: made')
+
+    def test_the_link_directories(self):
+        with tempfile.TemporaryDirectory() as d:
+            node = rc.Node.__new__(rc.Node)
+            node.alts = os.path.join(d, 'alts')
+            os.mkdir(node.alts, 0o700)
+            for label, tail in (('link-restore', 'alt'), ('link-browse', None)):
+                for _again in (1, 2):
+                    if _again == 2:
+                        shutil.rmtree(os.path.join(node.alts, f'to-{label}'))
+                    alt, link, to = node.link_alt(label)
+                    self.assertEqual(link, os.path.join(d, f'skz-{label}'))
+                    self.assertEqual(os.readlink(link), to)
+                    self.assertEqual(to, os.path.join(node.alts, f'to-{label}'))
+                    self.assertEqual(os.stat(to).st_mode & 0o7777, 0o700)
+                    self.assertEqual(alt, os.path.join(link, tail) if tail else link)
+                    self.assertEqual(os.listdir(to), [])
+                    self.assertFalse(os.path.exists(os.path.join(to, 'alt')))
 
     def test_the_bar_directories(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1512,7 +1603,8 @@ class MainTests(unittest.TestCase):
         self.assertEqual((lines['info_c_opens'], lines['browse_overlay'], lines['rec_b']), ('INFO', 'NA', 'NA'))
         self.assertEqual(lines['info_count_limits'], 'INFO')
         self.assertEqual(lines['info_rcv_cases'], 'INFO')
-        for k in ('d_escape_restore', 'd_escape_browse', 'd_dotdot_restore', 'd_head_unplaced'):
+        for k in ('d_escape_restore', 'd_escape_browse', 'd_dotdot_restore', 'd_dotdot_browse', 'd_nologin_restore',
+                  'd_head_unplaced'):
             self.assertEqual(lines[k], 'ok', k)
 
     def test_the_tools_open_is_a_verdict(self):
