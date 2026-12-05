@@ -94,10 +94,10 @@ def courses():
 
 
 def chosen(spec):
-    """The courses SPEC names: 'pr' (PR_SET), 'all', 'none', or keys separated by
+    """The courses SPEC names: 'all' (the default), 'pr' (PR_SET), 'none', or keys separated by
     spaces or commas. -> (courses, [unknown keys])."""
     every = courses()
-    spec = (spec or 'pr').strip()
+    spec = (spec or 'all').strip()
     if spec == 'all':
         return every, []
     if spec == 'none':
@@ -141,9 +141,19 @@ def undo_lines(out):
     return found, steps
 
 
+# What the driver's wrapper shell (restore_check.drive, `sh -c`) writes on
+# the same standard error once its child was ended by SIGKILL; it comes
+# after all of the agent's own lines.
+SHELL_KILLED = 'Killed'
+
+
 def last_err_line(err):
-    lines = [ln for ln in err.splitlines() if ln.strip()]
-    return lines[-1].strip() if lines else ''
+    """The agent's last line on standard error: the last non-empty line,
+    the wrapper shell's SHELL_KILLED after it left out."""
+    lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+    if lines and lines[-1] == SHELL_KILLED:
+        lines.pop()
+    return lines[-1] if lines else ''
 
 
 def judge_killed(r, cmd, point):
@@ -389,6 +399,20 @@ def first_restore(rc, f, r, cmd, pool, alt, seen):
     return bad, (next(iter(guids)) if len(guids) == 1 else None)
 
 
+def loop_log(rc, node, label):
+    """(file, loop device) of a new log device for a restore LABEL: a
+    block device and not the file itself, since the agent refuses to
+    restore beside an imported pool with a leaf that is not one (run
+    47501445104: run 1's pool, killed with a file log, made run 2 of
+    ctl_k_skipped refused)."""
+    img = node.log(label)
+    code, out, err = rc.run(['losetup', '--find', '--show', img], 60)
+    if code or not out.strip().startswith('/dev/loop'):
+        os.unlink(img)
+        raise rc.RigError(f'losetup of {img}: exit {code}: {rc.flat(err or out)[-200:]}')
+    return img, out.strip()
+
+
 def run_course(rc, node, f, t, course, n):
     """Run COURSE (courses()) on NODE with pool skzkN. -> (key, verdict,
     detail)."""
@@ -398,8 +422,8 @@ def run_course(rc, node, f, t, course, n):
     work = os.path.join(node.work, f'ra-{key}')
     works = [work]
     os.makedirs(alt, exist_ok=True)
-    log = node.log(key) if cmd == 'restore' else None
-    logs = [log] if log else []
+    logs = [loop_log(rc, node, key)] if cmd == 'restore' else []
+    log = logs[0][1] if logs else None
     rs, invs = [], []
     guids = set()
     try:
@@ -412,8 +436,8 @@ def run_course(rc, node, f, t, course, n):
                 w, p, name = os.path.join(node.work, f'ra-{key}-2'), f'skzk{n}b', f'{key}-2'
                 works.append(w)
                 if cmd == 'restore':
-                    lg = node.log(f'{key}-2')
-                    logs.append(lg)
+                    logs.append(loop_log(rc, node, f'{key}-2'))
+                    lg = logs[-1][1]
             args = node.args(cmd, name, p, t, alt, w) + (['--log', lg] if lg else []) + extra
             label = f'{key}.{i + 1}'
             rc.drive(node.cdir, label, [], args)
@@ -431,9 +455,12 @@ def run_course(rc, node, f, t, course, n):
         for w, p, lb in ((work, pool, key), (os.path.join(node.work, f'ra-{key}-2'), f'skzk{n}b', f'{key}-2')):
             bad += rc.clean(p, w, node.cdir, lb)
         bad += sweep(rc, guids, works)
-        for lg in logs:
-            if os.path.exists(lg):
-                os.unlink(lg)
+        for img, loop in logs:
+            code, _o, err = rc.run(['losetup', '-d', loop], 60)
+            if code:
+                bad.append(f'losetup -d {loop}: exit {code}: {rc.flat(err)[-120:]}')
+            if os.path.exists(img):
+                os.unlink(img)
         if bad:
             raise rc.RigError(f'cleaning up {key} failed: {"; ".join(bad)}')
 
@@ -477,7 +504,8 @@ def judge_course(rc, f, t, course, pool, work, rs, invs, seen):
     bad += [f'left: {x}' for x in left]
     if bad:
         return 'FAILED', '; '.join(bad)[:800]
+    did = 'restored' if cmd == 'restore' else 'browsed'
     return 'ok', f'{len(rs)} runs: killed at {point}; ' + {
-        'kill': f'run 2 undid the {state} record and restored',
-        'done': 'run 2 refused the done record and changed nothing; run 3 (--undo-done) undid it and restored',
-        'undo': 'run 3 finished the undo and restored'}[kind] + f'; GUID {g1} gone, {g2} in place'
+        'kill': f'run 2 undid the {state} record and {did}',
+        'done': f'run 2 refused the done record and changed nothing; run 3 (--undo-done) undid it and {did}',
+        'undo': f'run 3 finished the undo and {did}'}[kind] + f'; GUID {g1} gone, {g2} in place'

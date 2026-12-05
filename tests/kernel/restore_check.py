@@ -150,7 +150,7 @@ says so; it is still exit 2 here.
   done one, and leave no pool with the killed run's GUID; one line per
   course, the course's key; ctl_k_skipped (a fresh work directory, which
   finds no record) must be CAUGHT by what run 1 left. The environment's
-  KILL_COURSES chooses them (restore_kill.chosen: pr, the default, all,
+  KILL_COURSES chooses them (restore_kill.chosen: all, the default, pr,
   none or keys);
 - rec_c (design §9 (c), by the lead's ruling a verdict): node A beside
   the restore and the browse, from node A's state before the restore
@@ -2214,7 +2214,7 @@ def main(argv=None):
             bad = link_judge(cmd, c, cdir, label, link, to)
             put(key, *(('FAILED', '; '.join(bad)) if bad else
                        ('ok', f'exit 5 on the link {link} before any step, import or mount; nothing made in {to}')))
-        kill_set, unknown = restore_kill.chosen(os.environ.get('KILL_COURSES', 'pr'))
+        kill_set, unknown = restore_kill.chosen(os.environ.get('KILL_COURSES', 'all'))
         if unknown:
             raise RigError(f'KILL_COURSES names no course {" ".join(unknown)}')
         me = sys.modules[__name__]
