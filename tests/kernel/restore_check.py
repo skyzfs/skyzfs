@@ -105,6 +105,15 @@ says so; it is still exit 2 here.
   d_browse_logs_removed, d_browse_readonly, d_browse_live (no live
   dataset mounted), d_browse_mounts (each member's @T, by GUID, mounted
   read-only at its place at T, and nothing else) and d_browse_content;
+- the escape case, after the controls of rec_c, in a publish of its own
+  (snap/T2): esc holds b, an absolute link to a directory of the host,
+  and esc/b's mount point lies beneath it; ein holds c, a relative link
+  to its own directory, and ein/c's mount point lies beneath it.
+  d_escape_restore and d_escape_browse: the run ended 1 with the
+  agent's words on esc/b, esc and ein/c are mounted where their places
+  lie with their links followed (ein/c comes before esc/b in the mount
+  order), esc/b is not, and nothing was made in or mounted on the
+  host's directory;
 - rec_c (design §9 (c), by the lead's ruling a verdict): node A beside
   the restore and the browse, from node A's state before the restore
   (capture m0), after the restore's cleanup (m1) and after the
@@ -1294,6 +1303,85 @@ def browse_lines(f, r, pool):
     return lines
 
 
+# The escape case (restore-record.sh's restore_escape, the lead's case on
+# #230 at 1960f5b): snap/T2 holds esc, with b an absolute link to a
+# directory of the host, and esc/b beneath it; and the control ein, with
+# c a relative link to its own directory real, and ein/c beneath it.
+
+ESCAPE = re.compile(r'(\S+): its mount point (\S+) is (\S+) with its links followed, '
+                    r'not under the altroot (\S+); it was not mounted, nor anything after it in the order')
+
+
+def read_host(text):
+    """host-LABEL.tsv -> (the altroot with its links followed, [entries
+    of the host's directory], [mount lines on it or beneath it])."""
+    rows = [ln.split('\t', 1) for ln in text.splitlines() if ln]
+    alt = [v for k, v in rows if k == 'alt']
+    if len(alt) != 1 or any(k not in ('alt', 'entry', 'mount') for k, _v in rows):
+        raise RigError(f'host look not alt, entry and mount rows with one alt: {text[:200]!r}')
+    return alt[0], [v for k, v in rows if k == 'entry'], [v for k, v in rows if k == 'mount']
+
+
+def escape_judge(kind, e, r, host, pool):
+    """What the escape run of KIND (restore, browse) into POOL did wrong:
+    [] when it ended 1 with the agent's words on esc/b, esc and ein/c
+    mounted where they lie with their links followed, esc/b not, and
+    nothing in or on the host's directory. E is esc.tsv's, R run_files',
+    HOST read_host's."""
+    alt_real, entries, on_host = host
+    bad = []
+    if r['rc'] != 1:
+        bad.append(f'exit {r["rc"]}, want 1: {flat(r["err"])[-300:]}')
+    who = f'{pool}/esc/b' if kind == 'restore' else f'{e["nodea"]}/esc/b'
+    want = (who, r['seen']['alt'].rstrip('/') + e['mnt'] + '/esc/b', e['host'], alt_real)
+    got = ESCAPE.findall(r['err'])
+    if got != [want]:
+        bad.append(f'the agent\'s words {got}, want {[want]}')
+    mounts = {s: mp for s, mp, _o in r['seen']['mounts']}
+
+    def source(n):
+        if kind == 'restore':
+            return f'{pool}/{n}' if f'{pool}/{n}' in mounts else None
+        at = [s for s in mounts if s.startswith(f'{pool}/{n}@')]
+        return at[0] if len(at) == 1 else None
+    for n, place in (('esc', '/esc'), ('ein/c', '/ein/real')):
+        s, mp = source(n), alt_real + e['mnt'] + place
+        if s is None or mounts[s] != mp:
+            bad.append(f'{n}: {s and mounts[s] or "not mounted"}, want mounted at {mp}')
+    bad += [f'esc/b mounted: {s} at {mp}' for s, mp in sorted(mounts.items())
+            if s == f'{pool}/esc/b' or s.startswith(f'{pool}/esc/b@')]
+    h = e['host'].rstrip('/')
+    bad += [f'on the host\'s directory: {s} at {mp}' for s, mp in sorted(mounts.items())
+            if mp == h or mp.startswith(h + '/')]
+    bad += [f'mounted on the host\'s directory: {m}' for m in on_host]
+    bad += [f'made in the host\'s directory: {x}' for x in entries]
+    return bad
+
+
+def escape_lines(cdir, text_of, verdicts):
+    """The escape case's lines: d_escape_restore, d_escape_browse."""
+    keys = ('d_escape_restore', 'd_escape_browse')
+    if not os.path.exists(os.path.join(cdir, 'esc.tsv')):
+        if any(p == 'publish_esc' for p, _t in verdicts):
+            return [(k, 'NA', 'not run: snap/T2 was not published (course_publish_esc)') for k in keys]
+        raise RigError('no esc.tsv: the course did not run the escape case')
+    e = dict(tsv(text_of('esc.tsv'), 2))
+    if sorted(e) != ['host', 'mnt', 'nodea', 't2']:
+        raise RigError(f'esc.tsv not t2, mnt, host and nodea: {sorted(e)}')
+    lines = []
+    for key, kind, label, pool in ((keys[0], 'restore', 'restore-esc', 'skze'),
+                                   (keys[1], 'browse', 'browse-esc', 'skzf')):
+        r = run_files(cdir, label)
+        if r['seen'] is None:
+            raise RigError(f'no seen-{label}.json: the look at the {label}\'s pool failed')
+        bad = escape_judge(kind, e, r, read_host(text_of(f'host-{label}.tsv')), pool)
+        lines.append((key, 'FAILED', '; '.join(bad)) if bad else
+                     (key, 'ok', f'snap/{e["t2"]}: exit 1 at {pool}\'s esc/b, its place a link to {e["host"]}; '
+                                 f'esc and the control ein/c (a link inside) mounted; nothing in or on the host\'s '
+                                 f'directory'))
+    return lines
+
+
 # rec_c: node A beside the restore and the browse.
 
 def read_node_a(text):
@@ -1648,6 +1736,8 @@ def main(argv=None):
             put(*line)
         b = run_files(cdir, 'browse')
         for line in browse_lines(f, b, 'skzb'):
+            put(*line)
+        for line in escape_lines(cdir, text_of, read_verdicts(os.path.join(cdir, 'verdicts.tsv'))):
             put(*line)
         caps = [capture(cdir, x) for x in ('m0', 'm1', 'm2')]
         lines_c = rec_c_lines(caps, [('restore', r['looks']), ('browse', b['looks'])], a)

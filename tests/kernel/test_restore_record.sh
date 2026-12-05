@@ -39,10 +39,28 @@ is "rlater: the log device is let go after the export" \
 
 # The runs on node A's machine (M3.5): node A imported and written, the
 # restore and the browse each between two captures of node A, then
-# rec_c's controls, then the writer ends before the export.
-is "restore_main: the writer, node A's devices, the points, m0, the restore, m1, the browse, m2, the controls, the writer's end" \
-    "$(order_of restore_main '^    (restore_writer|restore_nodea|python3 -I .* points|cstate|restore_run|restore_c_controls|restore_writer_end)')" \
-    "restore_writer restore_nodea python3 cstate restore_run cstate restore_run cstate restore_c_controls restore_writer_end "
+# rec_c's controls, then the writer ends before the export, and the
+# escape case is last, after node A's captures.
+is "restore_main: the writer, node A's devices, the points, m0, the restore, m1, the browse, m2, the controls, the writer's end, the escape case" \
+    "$(order_of restore_main '^    (restore_writer|restore_nodea|python3 -I .* points|cstate|restore_run|restore_c_controls|restore_writer_end|restore_escape)')" \
+    "restore_writer restore_nodea python3 cstate restore_run cstate restore_run cstate restore_c_controls restore_writer_end restore_escape "
+# The escape case (the lead's case on #230 at 1960f5b): each child is
+# unmounted on node A before its place becomes the link, so node A never
+# mounts through it; esc/b's link is absolute, to the host's directory;
+# ein/c's relative, inside; the publish of T2, node B's row, the facts,
+# then the restore and the browse, each with no pause points.
+is "restore_escape: the members and their links, then the publish, node B's row, the facts, the restore, the browse" \
+    "$(order_of restore_escape '^    (z 60 zfs (create|unmount)|rmdir|ln -s|mkdir \"\$MNT|acmd|if ! snaprow|printf|restore_run)')" \
+    "z z z rmdir ln z mkdir z z rmdir ln acmd snaprow printf restore_run restore_run "
+is "restore_escape: esc/b a link to the host's directory, ein/c a relative link to real" \
+    "$(body_of restore_escape | grep -cE '^    ln -s "\$ESC_HOST" "\$MNT/esc/b"|^    ln -s real "\$MNT/ein/c"|^    z 60 zfs unmount "\$POOL/(esc/b|ein/c)"$')" 4
+is "restore_escape: the restore into skze, the browse into skzf, neither paused, and the host's directory empty first" \
+    "$(body_of restore_escape | grep -cE '^    restore_run restore-esc restore skze "\$t2"$|^    restore_run browse-esc browse skzf "\$t2"$|^    : > "\$CDIR/points-(restore|browse)-esc.txt"$|^    rm -rf -- "\$ESC_HOST"$')" 5
+is "restore_escape: a publish that fails or that node B does not find is a verdict, and no run follows" \
+    "$(body_of restore_escape | grep -cE '^        verdict publish_esc ')" 2
+is "restore_run: the escape case's look at the host's directory before the cleanup" \
+    "$(order_of restore_run '^    (\[ -z "\$ESC_HOST" \]|restore_clean)')" \
+    "[ restore_clean "
 is "restore_main: the restore into skzr, the browse into skzb, and the browse has no pause points" \
     "$(body_of restore_main | grep -cE '^    restore_run restore restore skzr "\$t"$|^    restore_run browse browse skzb "\$t"$|^    : > "\$CDIR/points-browse.txt"$')" 3
 is "restore_main: cut-record.sh's cleanup cleans up a run under way" \

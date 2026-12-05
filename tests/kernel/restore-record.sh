@@ -84,6 +84,12 @@
 #   output) and .drive.rc, seen-LABEL.json and .err (what the pool held
 #   before the cleanup), LABEL-manifest, LABEL-serve.out and .err (kept
 #   from the run's work directory), LABEL.clean (the cleanup's output);
+# - the escape case (restore_escape): esc.tsv (snap/T2's name, node A's
+#   mount point, the host's directory with its links followed, node A's
+#   pool), publish-esc.{out,err,rc}, trace-esc.tsv, snaprow-esc.txt;
+#   for LABEL restore-esc and browse-esc the files of a LABEL above, and
+#   host-LABEL.tsv (the altroot with its links followed, what lies in
+#   the host's directory and what is mounted on it or beneath it);
 # - c-{status,mounts,iostat,writer,events}-N.txt (status and events with
 #   their .rc): node A at capture N, m0, m1, m2, and CTL-b and CTL-a
 #   for each of rec_c's controls CTL.
@@ -357,6 +363,21 @@ RESTORE_LEFT=()
 restore_left() {
     [ "${#RESTORE_LEFT[@]}" = 0 ] || restore_clean "${RESTORE_LEFT[@]}" > /dev/null 2>&1 || true
 }
+# The escape case's directory on the host (restore_escape), looked at by
+# each of its runs before the cleanup.
+ESC_HOST=""
+# LABEL ALT: what lies in ESC_HOST or is mounted on it or beneath it,
+# and the altroot with its links followed, into CDIR/host-LABEL.tsv
+# (restore_check.py's escape_lines).
+esc_look() {
+    local label=$1 alt=$2 host
+    host=$(realpath "$ESC_HOST") || rig_error "realpath of $ESC_HOST failed"
+    {
+        printf 'alt\t%s\n' "$(realpath "$alt")"
+        find "$host" -mindepth 1 -printf 'entry\t%P\n'
+        awk -v h="$host" '$2 == h || index($2, h "/") == 1 { print "mount\t" $0 }' /proc/self/mounts
+    } > "$CDIR/host-$label.tsv" || rig_error "the look at $ESC_HOST after the $label failed"
+}
 # LABEL CMD POOL T: one run of the agent (restore or browse) on node A's
 # machine, with a clone, a work directory, an altroot and a pool of its
 # own; paused at each point of points-LABEL.txt and traced; what the
@@ -384,6 +405,7 @@ restore_run() {
     lim 600 python3 -I "$HERE/restore_check.py" seen "$cmd" "$pool" "$alt" "$CDIR/seen-$label.json" \
         > "$CDIR/seen-$label.err" 2>&1 || rc=$?
     [ "$rc" = 0 ] || log "$NAME: the look at the $label's pool ended $rc (seen-$label.err)"
+    [ -z "$ESC_HOST" ] || esc_look "$label" "$alt"
     restore_clean "$pool" "$work" "$label" > "$CDIR/$label.clean" 2>&1 \
         || rig_error "the $label's cleanup left $pool imported ($label.clean)"
     RESTORE_LEFT=()
@@ -459,6 +481,56 @@ restore_main() {
     cstate m2
     restore_c_controls
     restore_writer_end
+    restore_escape
+}
+# The lead's case on #230 at 1960f5b, in a publish of its own after the
+# main runs, since its restore and browse must end 1: esc, whose content
+# holds b, an absolute link to a directory of the host (ESC_HOST), and
+# esc/b, whose mount point lies beneath that link; beside them the
+# control, ein, whose c is a relative link to its own directory real,
+# and ein/c beneath it. In the agent's mount order ein/c comes before
+# esc/b (the same depth, and ein before esc), so the control mounts
+# before the run ends. Node A never mounts a child through its link:
+# each is unmounted before its place becomes the link. What the runs
+# must do is restore_check.py's escape_lines.
+restore_escape() {
+    local t2 prc
+    ESC_HOST=$WORK/esc-host
+    rm -rf -- "$ESC_HOST"
+    mkdir -p "$ESC_HOST"
+    z 60 zfs create "$POOL/esc"
+    rfiles "$MNT/esc" e1
+    z 60 zfs create "$POOL/esc/b"
+    rfiles "$MNT/esc/b" e2
+    z 60 zfs unmount "$POOL/esc/b"
+    rmdir "$MNT/esc/b" || rig_error "rmdir of $MNT/esc/b failed"
+    ln -s "$ESC_HOST" "$MNT/esc/b" || rig_error "the link $MNT/esc/b failed"
+    z 60 zfs create "$POOL/ein"
+    mkdir "$MNT/ein/real" || rig_error "mkdir of $MNT/ein/real failed"
+    z 60 zfs create "$POOL/ein/c"
+    rfiles "$MNT/ein/c" c1
+    z 60 zfs unmount "$POOL/ein/c"
+    rmdir "$MNT/ein/c" || rig_error "rmdir of $MNT/ein/c failed"
+    ln -s real "$MNT/ein/c" || rig_error "the link $MNT/ein/c failed"
+    acmd publish-esc publish --limit-s 600 --trace-points "$CDIR/trace-esc.tsv"
+    prc=$(cat "$CDIR/publish-esc.rc")
+    t2=$(awk -F '\t' 'NF >= 4 && $4 != "" { t = $4 } END { print t }' "$CDIR/trace-esc.tsv" 2>/dev/null)
+    if [ "$prc" != 0 ] || [ -z "$t2" ]; then
+        local why
+        why="the agent's publish of the escape case ended $prc, its trace naming '$t2'"
+        verdict publish_esc "$why: $(tail -n 2 "$CDIR/publish-esc.err")"
+        return 0
+    fi
+    if ! snaprow "$t2" snaprow-esc.txt; then
+        verdict publish_esc "the agent's publish of $t2 ended 0 and node B finds no snap/$t2"
+        return 0
+    fi
+    printf 't2\t%s\nmnt\t%s\nhost\t%s\nnodea\t%s\n' "$t2" "$MNT" "$(realpath "$ESC_HOST")" "$POOL" > "$CDIR/esc.tsv"
+    : > "$CDIR/points-restore-esc.txt"
+    : > "$CDIR/points-browse-esc.txt"
+    restore_run restore-esc restore skze "$t2"
+    restore_run browse-esc browse skzf "$t2"
+    ESC_HOST=""
 }
 rec_rlater() {
     local t

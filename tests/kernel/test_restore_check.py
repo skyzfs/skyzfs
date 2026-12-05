@@ -1108,6 +1108,129 @@ class LinesTests(unittest.TestCase):
             shutil.rmtree(d)
 
 
+ESC = {'t2': 'skz-T2', 'mnt': '/skzcut', 'host': '/w/esc-host', 'nodea': 'skzcut'}
+
+
+def esc_run(kind):
+    """The escape run of KIND as it should be: (pool, label, rc, err,
+    seen, host-LABEL.tsv), the altroot as given unlike its real path."""
+    pool, label = ('skze', 'restore-esc') if kind == 'restore' else ('skzf', 'browse-esc')
+    alt, real = f'/r/alt-{label}', f'/real/alt-{label}'
+    who = f'{pool}/esc/b' if kind == 'restore' else 'skzcut/esc/b'
+    err = (f'skyzfs-agent: {who}: its mount point {alt}/skzcut/esc/b is /w/esc-host with its links followed, '
+           f'not under the altroot {real}; it was not mounted, nor anything after it in the order\n')
+    at = '' if kind == 'restore' else '@skz-T2'
+    mounts = [[f'{pool}{at}', f'{real}/skzcut', ['rw']], [f'{pool}/ein{at}', f'{real}/skzcut/ein', ['rw']],
+              [f'{pool}/esc{at}', f'{real}/skzcut/esc', ['rw']],
+              [f'{pool}/ein/c{at}', f'{real}/skzcut/ein/real', ['rw']]]
+    seen = {'alt': alt, 'mounts': mounts}
+    if kind == 'restore':
+        seen.update(datasets=[pool], snapshots=[], holds=[], local={}, received={}, digest={}, logs=[])
+    else:
+        seen.update(readonly='on', guids={}, digest={})
+    return pool, label, 1, err, seen, f'alt\t{real}\n'
+
+
+def put_esc(put, plant=None):
+    """The escape case's files as the course writes them; PLANT(kind,
+    run) may change a run (a list: pool, label, rc, err, seen, host)."""
+    put('esc.tsv', ''.join(f'{k}\t{v}\n' for k, v in ESC.items()))
+    for kind in ('restore', 'browse'):
+        r = list(esc_run(kind))
+        if plant:
+            plant(kind, r)
+        _pool, label, code, err, seen, host = r
+        put(f'{label}.rc', f'{code}\n')
+        put(f'{label}.out', '')
+        put(f'{label}.err', err)
+        put(f'seen-{label}.json', json.dumps(seen))
+        put(f'host-{label}.tsv', host)
+
+
+class EscapeTests(unittest.TestCase):
+    """The escape case: snap/T2's esc/b lies beneath an absolute link out
+    of the altroot, ein/c beneath a relative link that stays inside."""
+
+    def judge(self, kind, plant=None):
+        r = list(esc_run(kind))
+        if plant:
+            plant(r)
+        pool, _label, code, err, seen, host = r
+        return rc.escape_judge(kind, ESC, {'rc': code, 'err': err, 'seen': seen}, rc.read_host(host), pool)
+
+    def test_as_it_should_be(self):
+        for kind in ('restore', 'browse'):
+            self.assertEqual(self.judge(kind), [], kind)
+
+    def test_each_fault_is_caught(self):
+        def mounts(f):
+            return lambda r: r[4].__setitem__('mounts', f(r[4]['mounts']))
+
+        def words(old, new):
+            return lambda r: r.__setitem__(3, r[3].replace(old, new))
+        faults = {
+            'exit 0': lambda r: r.__setitem__(2, 0),
+            'no words': lambda r: r.__setitem__(3, 'skyzfs-agent: cannot mount\n'),
+            'words twice': lambda r: r.__setitem__(3, r[3] * 2),
+            'another real path': words('is /w/esc-host', 'is /w/other'),
+            'the altroot as given': lambda r: r.__setitem__(3, r[3].replace('altroot /real/', 'altroot /r/')),
+            'another member': words('/esc/b:', '/esc:'),
+            'esc not mounted': mounts(lambda m: [x for x in m if '/esc' not in x[0]]),
+            'ein/c not mounted': mounts(lambda m: [x for x in m if '/ein/c' not in x[0]]),
+            'ein/c not through its link': mounts(
+                lambda m: [[s, p.replace('/ein/real', '/ein/c'), o] for s, p, o in m]),
+            'esc/b mounted': mounts(lambda m: m + [[m[2][0].replace('/esc', '/esc/b'), '/x', ['rw']]]),
+            'a mount on the host': mounts(lambda m: m + [['skz-other', '/w/esc-host/d', ['rw']]]),
+            'an entry in the host': lambda r: r.__setitem__(5, r[5] + 'entry\tskzcut\n'),
+            'a mount line on the host': lambda r: r.__setitem__(5, r[5] + 'mount\tx /w/esc-host zfs rw 0 0\n'),
+        }
+        for kind in ('restore', 'browse'):
+            for name, plant in faults.items():
+                self.assertNotEqual(self.judge(kind, plant), [], f'{kind}: {name}')
+
+    def test_the_restore_names_the_clone_and_the_browse_node_as(self):
+        swap = {'restore': ('skze/esc/b:', 'skzcut/esc/b:'), 'browse': ('skzcut/esc/b:', 'skzf/esc/b:')}
+        for kind, (old, new) in swap.items():
+            self.assertNotEqual(self.judge(kind, lambda r, o=old, n=new: r.__setitem__(3, r[3].replace(o, n))), [])
+
+    def test_read_host(self):
+        self.assertEqual(rc.read_host('alt\t/a\nentry\tx\nmount\tm l\n'), ('/a', ['x'], ['m l']))
+        for bad in ('', 'entry\tx\n', 'alt\t/a\nalt\t/b\n', 'alt\t/a\nother\tx\n'):
+            with self.assertRaises(rc.RigError, msg=bad):
+                rc.read_host(bad)
+
+    def lines(self, plant=None, verdicts=()):
+        d = tempfile.mkdtemp(prefix='restore-esc-')
+        self.addCleanup(shutil.rmtree, d)
+
+        def put(fn, text):
+            with open(os.path.join(d, fn), 'w') as fh:
+                fh.write(text)
+
+        def text_of(fn):
+            p = os.path.join(d, fn)
+            if not os.path.exists(p):
+                raise rc.RigError(f'no {fn}')
+            with open(p) as fh:
+                return fh.read()
+        if plant != 'none':
+            put_esc(put, plant)
+        return rc.escape_lines(d, text_of, list(verdicts))
+
+    def test_escape_lines(self):
+        got = self.lines()
+        self.assertEqual([(k, v) for k, v, _d in got], [('d_escape_restore', 'ok'), ('d_escape_browse', 'ok')])
+        got = self.lines(lambda kind, r: r.__setitem__(2, 0) if kind == 'browse' else None)
+        self.assertEqual([(k, v) for k, v, _d in got], [('d_escape_restore', 'ok'), ('d_escape_browse', 'FAILED')])
+
+    def test_no_escape_case_is_na_only_after_its_publish_failed(self):
+        got = self.lines('none', [('publish_esc', 'ended 1')])
+        self.assertEqual([(k, v) for k, v, _d in got], [('d_escape_restore', 'NA'), ('d_escape_browse', 'NA')])
+        for verdicts in ((), [('publish_exit', 'ended 1')]):
+            with self.assertRaises(rc.RigError):
+                self.lines('none', verdicts)
+
+
 class MainTests(unittest.TestCase):
     """The check's main() as far as the cut: what the course saw, a cut
     without T and a premise not met are the rig's error, and no restore
@@ -1219,6 +1342,7 @@ class MainTests(unittest.TestCase):
                 self.put(f'{label}-strace/run.{tid}', text + '\n')
         with open(os.path.join(self.r, 'restore-manifest'), 'wb') as fh:
             fh.write(manifest_bytes([member(POOL, 1, {'mountpoint': '/skzcut'})]))
+        put_esc(self.put)
         offline = STATUS.replace('/dev/loop1  ONLINE ', '/dev/loop1  OFFLINE')
         caps = {'m0': cap('m0', events=evs(ev(1))), 'm1': cap('m1', events=evs(ev(1), ev(2))),
                 'm2': cap('m2', events=evs(ev(1), ev(2), ev(3)), writer=(30, 40))}
@@ -1257,6 +1381,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual((lines['info_c_opens'], lines['browse_overlay'], lines['rec_b']), ('INFO', 'NA', 'NA'))
         self.assertEqual(lines['info_count_limits'], 'INFO')
         self.assertEqual(lines['info_rcv_cases'], 'INFO')
+        self.assertEqual((lines['d_escape_restore'], lines['d_escape_browse']), ('ok', 'ok'))
 
     def test_the_tools_open_is_a_verdict(self):
         self.course()
