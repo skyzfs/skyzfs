@@ -789,11 +789,14 @@ class NoDescentMain(unittest.TestCase):
         rc, v = self.run_main()
         self.assertEqual((rc, v['nodesc_row_v3'][0]), (1, 'FAILED'))
 
-    def test_a_row_of_version_1_or_none(self):
-        """#220's third look, D1: row_commit none with row_token none is
-        FAILED at nodesc too."""
+    def test_a_row_of_version_1_or_2(self):
+        """#220's third look, D1: row_token none is FAILED at nodesc,
+        with row_commit none (version 1) and with head's own commit
+        (version 2). A row that names no cut ends the course before
+        node B's commit (#220's review, D2), so it is not given here
+        (#226's review, N2)."""
         for text in (f'head\t{H[5]}\t11\nrow\tuploaded\t11\t40\nrow_commit\tnone\nrow_token\tnone\n',
-                     f'head\t{H[5]}\t11\nrow\tnone\nrow_commit\tnone\nrow_token\tnone\n'):
+                     f'head\t{H[5]}\t11\nrow\tuploaded\t11\t40\nrow_commit\t{H[5]}\nrow_token\tnone\n'):
             self.write('nodesc-row.txt', text)
             rc, v = self.run_main()
             self.assertEqual((rc, v['nodesc_row_v3'][0]), (1, 'FAILED'), text)

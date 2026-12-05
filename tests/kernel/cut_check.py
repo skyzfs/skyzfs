@@ -24,7 +24,13 @@ claim that a cut's group cannot err high for a publish rests on it.
 And for each session of the pool (cut-record.sh's marks): the groups of
 the cuts whose uberblock write falls in the session equal, in order, the
 groups the pool's `txgs` kstat says were committed in it (those up to
-the kstat's last; the export's own come after it was read).
+the kstat's last; the export's own come after it was read). A group
+counts as committed when it wrote at least 4 times, one write for each
+of an uberblock's four labels; the kstat's counts include a log
+device's, and a committed group that wrote fewer times is named in
+sessions_excused and left out (kstat_groups; run 47311708750), its group
+still bounding the session's window; such a group is expected only in
+slog (EXPECTED_EXCUSED), and anywhere else the line DIFFERS.
 
 With LOG_DEVICE_IMAGE (the recording `slog`, the product's layout of
 design §6.1: a log device on another device, not recorded), every
@@ -134,17 +140,22 @@ def as_expected(verdict, want):
 UB_TXG_RE = re.compile(r'^\s*txg = (\d+)\s*$', re.M)
 UB_TS_RE = re.compile(r'^\s*timestamp = (\d+)', re.M)
 # zdb -uuuu's root block pointer: `rootbp = ` (2.2, 2.4) or `bp = `.
-UB_ROOT_RE = re.compile(r'^\s*(?:root)?bp = .*?DVA\[0\]=<(\d+):([0-9a-f]+):[0-9a-f]+>'
-                        r'.*?cksum=([0-9a-f]+):([0-9a-f]+):([0-9a-f]+):([0-9a-f]+)', re.M)
+UB_ROOT_RE = re.compile(r'^\s*(?:root)?bp = (.*?DVA\[0\]=<.*?cksum=[0-9a-f:]+)', re.M)
+DVA_RE = re.compile(r'DVA\[\d\]=<(\d+):([0-9a-f]+):([0-9a-f]+)>')
+CKSUM_RE = re.compile(r'cksum=([0-9a-f]+):([0-9a-f]+):([0-9a-f]+):([0-9a-f]+)')
 
 
 def root_of(words):
-    """A root block pointer's 16 words (cut_ref) -> (vdev, offset in
-    bytes, checksum): its first copy's place and the checksum of the
-    block it points at, which tell two roots of one group apart."""
+    """A root block pointer's 16 words (cut_ref) -> (copies, checksum):
+    each copy's (vdev, offset in bytes, allocated size in bytes), and the
+    checksum of the block it points at, which tell two roots of one group
+    apart. Every copy counts: an older copy of a group that names the same
+    block in another place is not the same root (review of #231, P2)."""
     if not words:
         return None
-    return words[0] >> 32, (words[1] & ((1 << 63) - 1)) << 9, tuple(words[12:16])
+    copies = tuple((w0 >> 32, (w1 & ((1 << 63) - 1)) << 9, (w0 & 0xFFFFFF) << 9)
+                   for w0, w1 in zip(words[0:6:2], words[1:6:2]) if w0 or w1)
+    return copies, tuple(words[12:16])
 
 
 def zdb_root(out):
@@ -152,24 +163,114 @@ def zdb_root(out):
     m = UB_ROOT_RE.search(out)
     if not m:
         return None
-    return int(m.group(1)), int(m.group(2), 16), tuple(int(m.group(k), 16) for k in range(3, 7))
+    copies = tuple((int(v), int(off, 16), int(size, 16)) for v, off, size in DVA_RE.findall(m.group(1)))
+    ck = CKSUM_RE.search(m.group(1))
+    if not copies or not ck:
+        return None
+    return copies, tuple(int(ck.group(k), 16) for k in range(1, 5))
 
 
 class RigError(Exception):
     pass
 
 
-def committed_txgs(text):
-    """The `txgs` kstat -> the groups in state C that wrote to the pool
-    (nwritten above 0), in order. ZFS 2.4 commits groups that wrote
-    nothing and writes no uberblock for them (run 43631961753: in every
-    session the cuts were exactly the committed groups that wrote)."""
-    out = []
+# The fewest writes of a group that wrote its uberblock: one to each of
+# the four labels of a leaf it is written to.
+UBERBLOCK_WRITES = 4
+# A committed group that wrote with fewer writes (kstat_groups) is
+# expected only where one was seen: slog, whose writer's O_SYNC writes go
+# to the log device (run 47311708750, group 40). No other recording has a
+# synchronous writer, so anywhere else the proxy does not explain it, and
+# the line sessions_excused DIFFERS (the lead's ruling on #229, S3 of its
+# review). A recording that adds one needs its own entry: its writer's
+# intent-log blocks go to the data device (N3 of the review).
+EXPECTED_EXCUSED = dict({r: 'none' for r in RECS}, slog='any')
+
+
+def kstat_groups(text):
+    """The `txgs` kstat -> (committed, excused). committed: the groups in
+    state C that wrote to the pool (nwritten above 0) with at least
+    UBERBLOCK_WRITES writes, in order. excused: [(group, nwritten,
+    writes)] of the groups in state C that wrote with fewer. A row in
+    state C without a count of bytes and of writes is the rig's error:
+    missing evidence must not excuse a group (#229).
+
+    ZFS 2.4 commits groups that wrote nothing and writes no uberblock for
+    them (run 43631961753: in every session the cuts were exactly the
+    committed groups that wrote). The kstat's counts are the whole
+    pool's, a log device's included: in run 47311708750 (slog, ubuntu-
+    24.04) group 40 wrote 8192 bytes in one write, to the log device,
+    and no uberblock. A group that writes its uberblock writes it to the
+    four labels of each leaf it is written to (vdev_config_sync: with a
+    clean configuration a log device is skipped, with a dirty one every
+    top-level vdev gets it), at least one of them a data leaf's: of the
+    1886 committed groups that wrote in that run's four images, all the
+    others made 4 writes or more, and multihost's groups that wrote only
+    their uberblock made exactly 4.
+
+    This is a proxy, weaker than knowing where each write went: a group
+    that wrote 4 times or more to a log device alone would still count
+    (and fail the session, as before #229), and one that wrote its
+    uberblock with fewer than 4 writes counted by ZFS (some of them
+    failed) would be excused. The line sessions_excused names every
+    group left out, and one outside EXPECTED_EXCUSED is a verdict."""
+    committed, excused = [], []
     for line in text.splitlines():
         f = line.split()
-        if len(f) >= 6 and f[0].isdigit() and f[2] == 'C' and f[5].isdigit() and int(f[5]) > 0:
-            out.append(int(f[0]))
-    return out
+        if len(f) < 3 or not f[0].isdigit() or f[2] != 'C':
+            continue
+        if len(f) < 8 or not f[5].isdigit() or not f[7].isdigit():
+            raise RigError(f'a committed group\'s row without a count of bytes and of writes: {line.strip()[:160]!r}')
+        if int(f[5]) == 0:
+            continue
+        if int(f[7]) >= UBERBLOCK_WRITES:
+            committed.append(int(f[0]))
+        else:
+            excused.append((int(f[0]), int(f[5]), int(f[7])))
+    return committed, excused
+
+
+def read_kstats(rdir):
+    """The sessions' kstats, txgs-K.txt in rdir -> (kstats, wrote,
+    excused), each {K: ...}: the committed groups and the excused ones
+    (kstat_groups), and every committed group that wrote, both kinds in
+    order, whose first and last bound the session's window (D1 of #229's
+    review: a cut at an excused group fails wherever it falls)."""
+    kstats, wrote, excused = {}, {}, {}
+    for fn in sorted(os.listdir(rdir)):
+        m = re.fullmatch(r'txgs-(\d+)\.txt', fn)
+        if not m:
+            continue
+        k = int(m.group(1))
+        with open(os.path.join(rdir, fn)) as f:
+            text = f.read()
+        try:
+            kstats[k], excused[k] = kstat_groups(text)
+        except RigError as e:
+            raise RigError(f'{fn}: {e}') from None
+        wrote[k] = sorted(kstats[k] + [g for g, _, _ in excused[k]])
+    return kstats, wrote, excused
+
+
+def committed_txgs(text):
+    """The committed groups of kstat_groups."""
+    return kstat_groups(text)[0]
+
+
+def excused_line(excused, name):
+    """sessions_excused: {session: [(group, nwritten, writes)]}, the
+    recording -> ((key, verdict, words), as EXPECTED_EXCUSED says). The
+    expectation and DIFFERS come first in the words, since the job's
+    summary shows only their first 400 characters; results.tsv in the
+    artifact keeps every group (Astra on #229)."""
+    named = [f'session {k} group {g}: {nw} bytes in {w} write{"" if w == 1 else "s"}'
+             for k, groups in sorted(excused.items()) for g, nw, w in groups]
+    want = EXPECTED_EXCUSED.get(name, 'none')
+    ok = not named or want == 'any'
+    words = ((f'{len(named)} committed group{"" if len(named) == 1 else "s"} that wrote, with fewer than '
+              f'{UBERBLOCK_WRITES} writes (no uberblock\'s four labels), not counted as committed: ' + '; '.join(named))
+             if named else f'none: every committed group that wrote made {UBERBLOCK_WRITES} writes or more')
+    return ('sessions_excused', str(len(named)), f"(expected: {want}{'' if ok else '; DIFFERS'}) {words}"), ok
 
 
 def marks_of(records, kind):
@@ -203,8 +304,15 @@ def synced_before_ready(cs, records):
     return out
 
 
-def session_verdicts(cs, records, kstats):
-    """Cuts, records, {K: committed groups} -> [(K, ok, detail)].
+def session_verdicts(cs, records, kstats, wrote=None, counted=None):
+    """Cuts, records, {K: committed groups}, {K: every committed group
+    that wrote} (read_kstats; the committed ones where not given) -> [(K,
+    ok, detail)]. The cuts compared are those between the first and last
+    group that wrote, so that a cut at an excused group fails wherever it
+    falls (D1 of #229's review). counted: {K: the groups ZFS counted as
+    committed} where kstats has had groups left out on purpose (the
+    daemon check's noflush_kstats: synced with no flush, so not cut);
+    kstats where not given.
 
     A stale cut (cut_ref.stale: the state of an older cut, from a
     multihost write applied late) is left out of the comparison; the
@@ -215,16 +323,27 @@ def session_verdicts(cs, records, kstats):
         if lo is None or hi is None:
             out.append((k, None, f'session {k} has no begin or no end mark'))
             continue
-        want = kstats.get(k)
-        if not want:
+        # The kstat begins after the create's or import's first group
+        # and was read before the export's. Where every group that wrote
+        # was excused, the window is theirs (Astra on #229), and the
+        # session fails whatever its cuts: a create or import commits a
+        # group with its uberblock before it returns (design §5.2), so a
+        # session with none counted contradicts ZFS (S5 of #229's review).
+        want = kstats.get(k) or []
+        ours = (kstats if counted is None else counted).get(k) or []
+        span = (wrote or {}).get(k) or ours
+        if not span:
             out.append((k, None, f'session {k}: no committed group in its kstat'))
             continue
-        # The kstat begins after the create's or import's first group
-        # and was read before the export's.
-        got = [c['txg'] for c in cs if lo < c['ub_record'] < hi and min(want) <= c['txg'] <= max(want)
+        got = [c['txg'] for c in cs if lo < c['ub_record'] < hi and min(span) <= c['txg'] <= max(span)
                and c['n'] not in skip]
-        if got == want:
-            out.append((k, True, f'session {k}: {len(got)} cuts, groups {want[0]}..{want[-1]} as committed'))
+        if not ours:
+            out.append((k, False, f'session {k}: no group counted as committed (groups {span[0]}..{span[-1]} '
+                        f'wrote), and {len(got)} cuts in their window; a create or import commits one'))
+        elif got == want:
+            out.append((k, True, f'session {k}: {len(got)} cuts, groups {want[0]}..{want[-1]} as committed' if want
+                        else f'session {k}: no cut, as none of its committed groups {ours[0]}..{ours[-1]} is to be '
+                        'cut (each was left out)'))
         else:
             first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
             out.append((k, False, f'session {k}: the cuts give {len(got)} groups, the kstat {len(want)} committed; '
@@ -275,7 +394,7 @@ def loaded_txg(dbgmsg):
     return int(found[-1]) if found else None
 
 
-def outside_kstat(cs, records, kstats):
+def outside_kstat(cs, records, kstats, wrote=None):
     """The order check where the kstat does not reach -> (cuts the kstat
     covered, [failure]). The session check compares the cuts inside each
     kstat's window; the create's first group, the export's groups (after
@@ -283,7 +402,8 @@ def outside_kstat(cs, records, kstats):
     (rewindf's -FX) are outside it (review of #94, S2). From one
     session's begin mark to the next one's, the groups of the cuts that
     are not stale must still increase strictly: a state counted twice, or
-    a group counted again, is a group that does not."""
+    a group counted again, is a group that does not. wrote: as
+    session_verdicts takes it."""
     skip = cut_ref.stale(cs)
     spans = sessions(records)
     begins = sorted(lo for lo, _ in spans.values() if lo is not None)
@@ -292,7 +412,7 @@ def outside_kstat(cs, records, kstats):
         if lo is None:
             continue
         nxt = next((b for b in begins if b > lo), float('inf'))
-        want = kstats.get(k) or []
+        want = (wrote or {}).get(k) or kstats.get(k) or []
         span = [c for c in cs if lo < c['ub_record'] < nxt and c['n'] not in skip]
         covered += sum(1 for c in span if hi is not None and c['ub_record'] < hi and want
                        and min(want) <= c['txg'] <= max(want))
@@ -623,7 +743,7 @@ class Check:
                 return 'import', said, bps
         return None, f"{counts.get('blocks', 0)} blocks, {counts.get('copies', 0)} copies", bps
 
-    def judge(self, cut, pred, kernel=True):
+    def judge(self, cut, pred, kernel=True, stale=False):
         """The checks at the image as it is, for this cut -> (failed check
         or None, detail, bps, what was seen).
 
@@ -632,7 +752,12 @@ class Check:
         A cut that opens as itself must be whole: every copy and the
         read-only import. One that does not (after a rewind import, or a
         stale cut) must be whole at its own group (zdb -t, import -T),
-        and the line says what the state zdb chose is."""
+        and the line says what the state zdb chose is. A STALE cut
+        (cut_ref.stale: an MMP write of an older group with a newer
+        timestamp) may find its own copy overwritten before the flush; zdb
+        -t then selects an older copy of the same group and root, which is
+        the state the cut names, and that passes (run 47333123765, O1).
+        Any other cut needs its own uberblock exactly."""
         seen = {'zdb_txg': None, 'itself': pred['itself'], 'whole': False}
         g, why = self.group()
         if g is None:
@@ -647,13 +772,19 @@ class Check:
             seen['whole'] = not failed
             return failed, detail, bps, seen
         g2, why = self.group(cut['txg'])
-        if g2 is None or g2 != (cut['txg'], cut['timestamp'], root_of(cut['rootbp'])):
+        own = (cut['txg'], cut['timestamp'], root_of(cut['rootbp']))
+        older = (stale and g2 is not None and g2 != own and g2[0] == own[0] and own[2] is not None
+                 and g2[2] == own[2] and g2[1] <= own[1])
+        if g2 is None or (g2 != own and not older):
             return 'group', f"zdb -t {cut['txg']} selects {g2[:2] if g2 else why}, not the cut's uberblock", [], seen
         failed, detail, bps = self.whole(cut, cut['txg'], kernel)
         seen['whole'] = not failed
         if failed:
             return failed, f'at its own group: {detail}', [], seen
         note = f"does not open as itself: the pool opens at group {g[0]}"
+        if older:
+            note += (f"; zdb -t {cut['txg']} selects an older copy of its group and root (timestamp {g2[1]}, the "
+                     f"cut's {own[1]}): the cut's own copy was overwritten before its flush")
         if kernel:
             f2, d2, _ = self.whole(cut, None, kernel)
             note += f", and that state is {'NOT whole: ' + f2 + ': ' + d2 if f2 else 'whole: ' + d2}"
@@ -729,7 +860,7 @@ def main():
         notself = []
         for c in cs:
             ck.advance(c['prefix'])
-            failed, detail, bps, seen = ck.judge(c, op[c['n']])
+            failed, detail, bps, seen = ck.judge(c, op[c['n']], stale=c['n'] in stale)
             opened[c['n']] = seen
             if not op[c['n']]['itself'] and not failed:
                 notself.append(f"cut {c['n']} (group {c['txg']}{', stale' if c['n'] in stale else ''}): {detail}")
@@ -769,17 +900,16 @@ def main():
         if failures or not ok or not stale_ok:
             rc = 1
         # The sessions against the kstat.
-        kstats = {}
-        for fn in os.listdir(rdir):
-            m = re.fullmatch(r'txgs-(\d+)\.txt', fn)
-            if m:
-                with open(os.path.join(rdir, fn)) as f:
-                    kstats[int(m.group(1))] = committed_txgs(f.read())
-        sv = session_verdicts(cs, ck.records, kstats)
+        kstats, wrote, excused = read_kstats(rdir)
+        line, excused_ok = excused_line(excused, name)
+        put(*line)
+        if not excused_ok:
+            rc = 1
+        sv = session_verdicts(cs, ck.records, kstats, wrote)
         if any(ok is None for _, ok, _ in sv):
             raise RigError('; '.join(d for _, ok, d in sv if ok is None))
         bad = [d for _, ok, d in sv if not ok]
-        covered, order = outside_kstat(cs, ck.records, kstats)
+        covered, order = outside_kstat(cs, ck.records, kstats, wrote)
         bad += order[:5]
         put('sessions', 'PASS' if not bad else 'FAIL', '; '.join(bad) if bad else
             f'{len(sv)} sessions as committed: {covered} of {len(cs) - len(stale)} cuts that are not stale within '
@@ -859,8 +989,8 @@ def main():
             if same:
                 got[rule] = ('same', same)
                 continue
-            rsv = session_verdicts(rcs, ck.records, kstats)
-            rbad = ([d for _, ok, d in rsv if not ok] + outside_kstat(rcs, ck.records, kstats)[1][:3]
+            rsv = session_verdicts(rcs, ck.records, kstats, wrote)
+            rbad = ([d for _, ok, d in rsv if not ok] + outside_kstat(rcs, ck.records, kstats, wrote)[1][:3]
                     + dropped_states(cs, rcs, op)[:3])
             got[rule] = ('caught' if rbad else 'missed', f'{len(rcs)} cuts against {len(cs)}: '
                          + ('; '.join(rbad) if rbad else 'every session as committed'))

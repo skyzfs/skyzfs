@@ -59,14 +59,23 @@ clkill:
   KILL_LEFT says for STEP, read from the file system and node B and not
   from the daemon's word: the directory's listing, whether
   --manifest-out was written, how far the clone got in the bucket, and
-  from head on that the re-run's head is the kill's); rerun_STEP (the
+  from head on that the re-run's head is the kill's; and that snap/ct's
+  pins are exactly the holders the course made so far, this clone's
+  among them: a stray pin the re-run would drop is caught here, the
+  next look at #219, S1); rerun_STEP (the
   same command again ended 0); said_STEP (the re-run says made or found
   as KILL_LEFT has it, and "its volume on this node found" at volume
   alone); kept_record and kept_volume (the file clone the kill left is
-  the re-run's: at record but its local volume, which the re-run makes
-  anew, and at volume whole, the volume taken back); shape_STEP and
-  reads_STEP. Without the hook, kills WAITING where the job built
-  another commit's daemon (`may-wait.txt`), else FAILED.
+  the re-run's, byte for byte: since #221 the re-run takes this
+  clone's record as it is, so at record the volume it makes has the
+  identity the record names, and at volume the volume is taken back);
+  found_record (the same command a third time at record ends 0 and says
+  its volume on this node found: the daemon's own look compares the
+  volume file's id with the record's, so the identity is pinned from the
+  disk and not from the re-run's word, #225's review S4); shape_STEP and
+  reads_STEP. Without the hook, kills FAILED: a daemon with clone has
+  had --kill-at in its test-hooks build since #210, and every build the
+  rig makes has the test hooks (the next look at #219, S3).
 
 clrefuse: refused_LABEL for other (a name another volume's), self (the
 source's name), nosnap (no snap/nosuch), othersnap (a name that is a
@@ -78,9 +87,51 @@ manifest (the refusals above were the manifest's). empty_refused (ct0,
 published with an empty manifest, without --without-manifest: refused,
 the error names the option) and empty_best_effort (with it: made, the
 line says best effort, --manifest-out empty, snap/ct0 pinned).
+here_LABEL for dother (a directory of another clone), dcreate (one
+`skyzfsd create` made), dstray (one with a stray file) and wunit (one
+on a ZFS dataset whose statfs block, wunit-bsize.txt, is 128 KiB): what
+the directory holds, or its file system, decides before anything is
+placed (M3.2f, the lead's rule), so the run ended 1 for the reason
+HERE_WHY has, said "Nothing was done" and not that the clone is kept
+in object storage (KEPT_SAID, in the daemon's words), left the
+directory's listing as it was before and a record it held (the file
+clone, dother and dnoplace) byte for byte, and left nothing anywhere: no pin of ct by its holder, no superblock, clone
+base or head of it in the bucket. here_dnoplace: a directory holding
+only a record of this clone (manback's, with clr-np's name and volume
+id), for a clone the bucket does not have: the place only finds (#221),
+so it is refused as here_LABEL, in its own words ("Nothing was pinned
+or made"). For wunit, a dataset whose block is not 128 KiB is
+here_wunit ERROR, and the lines after it are judged all the same.
+here_dremote: manback's finished clone asked of the same store under
+another endpoint name (localhost for 127.0.0.1; the daemon compares
+the place as text), with --manifest-out: refused from what the
+directory holds (#221's review, F1) for that reason, the place its file
+`remote` names being the one remote-dremote.before holds, "Nothing was
+done", not KEPT_SAID, --manifest-out not written, the directory, its
+record and `remote` as they were, and what the course's bucket holds of
+clr-mb (superblock, clone base, log, the pins of ct) the same as
+before. A daemon without that look finds the clone in that bucket,
+writes --manifest-out and is refused late in the words of a kept clone
+(#225's review, S1). ctl_dremote: the same command with the course's
+endpoint, with --manifest-out of its own, then ends 0, says its volume
+on this node found and writes the published manifest, so the pair
+differs in the endpoint alone (Astra on a2bea50). The other name is
+localhost for 127.0.0.1, 127.0.0.1 for localhost, else the host's first
+IPv4 address; with none (dremote.skipped) both lines are ERROR. The
+other name must be shown to reach the course's bucket: node B's
+clone-of of manback through it ends 0 and gives, byte for byte, what
+the course's endpoint gave before the run, which shows manback's
+superblock and clone base. Without that an ok of here_dremote is ERROR
+(it shows nothing of the look), a FAILED stands, and ctl_dremote, which
+does not use the other name, is judged as usual (#225's third look,
+D1, D2). Each record is compared as bytes, and a copy missing where the directory's
+listing names clone (or there where it does not) makes that line
+ERROR. wunit_made_after: the same command as wunit, into a good
+directory, ended 0 and said made: nothing of the clone had been placed.
 
-- clone_command: this skyzfsd's help has no clone command the rig can
-  read. WAITING where the job built another commit's daemon
+- clone_command: this skyzfsd's help names no clone command at all
+  (one it names but the rig cannot read is the rig's error, in the
+  course). WAITING where the job built another commit's daemon
   (`daemon_ref`, `may-wait.txt` yes), FAILED otherwise: since #210 the
   checkout's daemon has one. Nothing else is judged.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
@@ -131,6 +182,43 @@ REFUSED_WHY = {
     'manlen': re.compile(r'the manifest of .* holds (\d+) bytes, and its row says (\d+)'),
     'manhash': re.compile(r'the manifest of .* does not have the hash its row records'),
 }
+# clrefuse's refusals decided before anything is placed (M3.2f): what
+# the directory holds, or its file system's block. Each must leave
+# nothing anywhere, and say so ("Nothing was done") and not that the
+# clone is kept in object storage (KEPT_SAID).
+HERE_REFUSED = ('dother', 'dcreate', 'dstray', 'wunit', 'dnoplace')
+HERE_WHY = {
+    'dother': re.compile(r'holds the clone \S+ of the snapshot \S+ of \S+, not this clone'),
+    'dnoplace': re.compile(r'is not there, where the record of this clone in the directory says it was placed'),
+    'dcreate': re.compile(r"holds a volume with no clone's record"),
+    'dstray': re.compile(r'holds stray, which neither a clone nor a create leaves there'),
+    'wunit': re.compile(r'is on a file system with blocks of (\d+) bytes'),
+}
+NOTHING_DONE = 'Nothing was done'
+# dnoplace is refused by the place, which only finds (#221): it says so in its own words.
+NOTHING_SAID = {'dnoplace': 'Nothing was pinned or made'}
+# dremote: a finished clone asked of another bucket than its file `remote` names (#221's review, F1).
+REMOTE_WHY = re.compile(r"holds this clone's volume, but its place in object storage \((\S+/remote)\) names "
+                        r"(volume \S+ \(\S+\) in bucket \S+ at \S+), not (volume \S+ \(\S+\) in bucket \S+ at \S+)\. "
+                        r"Nothing was done")
+# The daemon's sentence of a kept clone: `The clone {remote} is in object storage, ...`, where Remote's Display is
+# `volume NAME (ID) in bucket B at E` (bins/skyzfsd/src/remote.rs; #225's review, B2).
+# What node B says where its log stops (exit 4): the commit and the
+# condition (skyzfs-nodeb's log, `unreadable`).
+NODEB_STOP = re.compile(r'the commit ([0-9a-f]{64}) (is not there|holds bytes of another hash|does not decode)')
+
+
+def stop_point(err):
+    """The commit and the condition node B named where its log stopped, from what it said; None where it named
+    none, or more than one."""
+    found = set(NODEB_STOP.findall(err))
+    return found.pop() if len(found) == 1 else None
+
+
+KEPT_SAID = re.compile(r'The clone volume \S+ \(\S+\) in bucket \S+ at \S+ is in object storage')
+# The block the ZFS dataset of wunit must give: above the largest write
+# unit (65536), or the case shows nothing of the check.
+WUNIT_BSIZE = 131072
 # What the course records of a start with object storage down
 # (start-1.txt, start-ctl.txt): anything else is the rig's own error.
 STARTS = {'ready': 'came ready and said nothing of the rings', 'rings': 'said it could not read the labels\' rings',
@@ -315,6 +403,371 @@ def judge_refused(key, run, pins, why=None):
     return key, 'ok', f'ended 1, nothing made, no pin: {cc.flat(run["err"])[:200]}'
 
 
+def judge_here(key, run, before, g, why, bsize=None, nothing=NOTHING_DONE, record=(None, None)):
+    """here_LABEL: a clone refused for what its directory holds or for its file system, before anything is placed.
+    run: its run; before: the directory's listing before it (None: absent); g: node B's facts of its volume right
+    after (clone_of); why: HERE_WHY's pattern; bsize: for wunit, the block the dataset's statfs gave; nothing:
+    the words that say nothing was done; record: the directory's file clone before and after the run (None where
+    there was none), which must be the same bytes."""
+    if bsize is not None and bsize != WUNIT_BSIZE:
+        return key, 'ERROR', (f'the ZFS dataset of {key} gives a block of {bsize} bytes, not {WUNIT_BSIZE}: the case '
+                              f'shows nothing of the write unit check')
+    wrong = []
+    err = cc.flat(run['err'])
+    if run['rc'] != 1:
+        wrong.append(f'ended {run["rc"]}, not 1')
+    else:
+        m = why.search(err)
+        if m is None:
+            wrong.append('refused, but not for the reason the case is named for')
+        elif bsize is not None and int(m.group(1)) != bsize:
+            wrong.append(f'refused for blocks of {m.group(1)} bytes, though statfs gives {bsize}')
+        if nothing not in err:
+            wrong.append(f'does not say "{nothing}"')
+        if KEPT_SAID.search(err):
+            wrong.append('says the clone is kept in object storage')
+    after = None if run['dir'] is None else sorted(run['dir'])
+    if after != (None if before is None else sorted(before)):
+        wrong.append(f'its directory held {"nothing" if before is None else sorted(before)} before and '
+                     f'{"nothing" if after is None else after} after')
+    wrong += record_wrong(record)
+    holder = f'clone:{g["vol"]}'
+    if holder in g['pins']:
+        wrong.append(f'{holder} pins the snapshot')
+    placed = [b for b, h in (('a superblock', g['of']['superblock']), ('a clone base', g['of']['clone_base']),
+                             ('a head', g['log'])) if h]
+    if placed:
+        wrong.append('the bucket holds ' + ', '.join(placed) + ' of it')
+    if wrong:
+        return key, 'FAILED', '; '.join(wrong) + f': {err[:300]}'
+    return key, 'ok', f'ended 1, the directory as it was, nothing in the bucket, no pin: {err[:200]}'
+
+
+def record_wrong(record):
+    """What is wrong with a directory's file clone across a refusal (before, after: bytes or None)."""
+    if record[0] is None:
+        return [] if record[1] is None else ['its directory holds a record clone it did not hold before']
+    if record[1] is None:
+        return ['the record clone its directory held is gone']
+    return [] if record[1] == record[0] else ['the record clone its directory held changed']
+
+
+def remote_place(data):
+    """The file `remote` (skyzfs-remote 1; its bytes or text) -> its place in the daemon's words, `volume NAME (ID)
+    in bucket B at E`."""
+    if isinstance(data, bytes):
+        try:
+            data = data.decode('utf-8')
+        except UnicodeDecodeError as e:
+            raise RigError(f'remote-dremote.before is not UTF-8: {e}') from None
+    text = data
+    lines = (text or '').splitlines()
+    if not lines or lines[0] != 'skyzfs-remote 1':
+        raise RigError(f'remote-dremote.before is not a file remote of version 1: {cc.flat(text or "")[:200]!r}')
+    kv = dict(ln.split(' ', 1) for ln in lines[1:] if ' ' in ln)
+    if not {'endpoint', 'bucket', 'volume', 'id'} <= set(kv):
+        raise RigError(f'remote-dremote.before lacks {sorted({"endpoint", "bucket", "volume", "id"} - set(kv))}')
+    return f'volume {kv["volume"]} ({kv["id"]}) in bucket {kv["bucket"]} at {kv["endpoint"]}'
+
+
+# A copy the rig could not read, where None means a file that is gone.
+NOT_READ = object()
+
+
+def judge_remote(run, before, remote, g0, g, record=(None, None), man_out=None, unread=()):
+    """here_dremote: manback's finished clone asked of the same store under another endpoint name (the file `remote`
+    names the course's). run: its run; before: the directory's listing before it; remote: `remote`'s bytes before and
+    after (before: None where its copy was not read; after: None where it is gone, NOT_READ where its copy was not
+    read); g0, g: node B's facts of the clone in the course's bucket before and after (bucket_facts: of, log and
+    pins, each left out where it was not read); record: the directory's file clone before and after; man_out: its
+    --manifest-out (None: not written; NOT_READ: there, and the rig cannot read it). UNREAD: what of the rig's
+    evidence could not be read; REMOTE, RECORD, G0 or G is then None, or lacks that part, and only what rests on it
+    is not judged: each fact whose inputs were read is compared (Codex on 8e5ddf7). A fault that the rest shows is
+    still FAILED, with UNREAD added, and otherwise the line is the rig's error: a --manifest-out written does not
+    hide behind a baseline missing (Astra on 44aae9a). A log before the run that node B stopped is not compared as
+    a whole, but the commits it printed are: a log after whose first commits differ, or a whole one with fewer, is
+    a changed bucket (Astra on 799357d), and so is one whose rows match where node B stopped at another commit
+    or read the whole chain after; identical partial reads stay the rig's error (Astra on 3604d7e)."""
+    key = 'here_dremote'
+    if run is None:
+        return key, 'FAILED', 'the course did not run this clone'
+    unread = list(unread)
+    printed0 = why0 = None
+    if g0 is not None and 'log_stopped' in g0:
+        # No whole log to hold the one after against (Astra's two stopped
+        # logs on cee245a stay the rig's error), but the rows node B
+        # printed before it stopped passed its hash check: where the log
+        # after differs in them, the bucket changed (Astra on 799357d).
+        unread.append(f'node B\'s log of {g0["vol"]} before the run ended 4, a commit it could not read: '
+                      f'{g0["log_stopped"]}')
+        printed0 = g0.get('log')
+        why0 = g0.get('log_why')
+        g0 = {k: v for k, v in g0.items() if k not in ('log', 'log_stopped', 'log_why')}
+    if g0 is not None and (('log' in g0 and not g0['log'])
+                           or ('pins' in g0 and f'clone:{g0["vol"]}' not in g0['pins'])):
+        return key, 'FAILED', f'{g0["vol"]} had no head or no pin in the bucket before: the case shows nothing'
+    wrong = []
+    err = cc.flat(run['err'])
+    if run['rc'] != 1:
+        wrong.append(f'ended {run["rc"]}, not 1')
+    else:
+        m = REMOTE_WHY.search(err)
+        if m is None:
+            wrong.append('refused, but not for the place its file remote names')
+        elif m.group(2) == m.group(3):
+            wrong.append(f'refused for a place {m.group(2)} that is the one asked')
+        elif remote is not None and remote[0] is not None:
+            try:
+                place = remote_place(remote[0])
+            except RigError as e:
+                unread.append(str(e))
+            else:
+                if m.group(2) != place:
+                    wrong.append(f'says its file remote names {m.group(2)}, but it names {place}')
+        if NOTHING_DONE not in err:
+            wrong.append(f'does not say "{NOTHING_DONE}"')
+        if KEPT_SAID.search(err):
+            wrong.append('says the clone is kept in object storage')
+    after = None if run['dir'] is None else sorted(run['dir'])
+    if before is None or after != sorted(before):
+        wrong.append(f'its directory held {"nothing" if before is None else sorted(before)} before and '
+                     f'{"nothing" if after is None else after} after')
+    if record is not None:
+        wrong += record_wrong(record)
+    if remote is not None and remote[0] is not None and remote[1] is not NOT_READ and remote[1] != remote[0]:
+        wrong.append('its file remote ' + ('is gone' if remote[1] is None else 'changed'))
+    if man_out is not None:
+        wrong.append('wrote --manifest-out (' + ('a file the rig cannot read' if man_out is NOT_READ
+                                                 else f'{len(man_out)} bytes') + ')')
+    def said(k, x):
+        if k == 'log':
+            return f'{len(x["log"])} commits' + (f' and then one node B could not read (exit 4: {x["log_stopped"]})'
+                                                if 'log_stopped' in x else '')
+        return str(x[k]) if k == 'of' else f'pins {sorted(x[k])}'
+    # A log after the run that node B stopped (exit 4) after a whole one
+    # before: a commit the clone had is gone or changed (#225's seventh
+    # look, D1).
+    changed = [k for k in ('of', 'log', 'pins') if g0 is not None and g is not None and k in g0 and k in g
+               and (g0[k] != g[k] or (k == 'log' and 'log_stopped' in g))]
+    if printed0 is not None and g is not None and 'log' in g:
+        n = min(len(printed0), len(g['log']))
+        if printed0[:n] != g['log'][:n]:
+            wrong.append(f'what the bucket holds of {g["vol"]} changed: the {len(printed0)} commits node B read '
+                         f'before the run, before it stopped, are not the first of the {said("log", g)} after')
+        elif 'log_stopped' not in g or len(g['log']) != len(printed0):
+            # The rows both printed match, but node B stopped at another
+            # commit, or read the whole chain after: a commit it could not
+            # read became readable, or one it read did not (Astra on
+            # 3604d7e). Only identical partial reads stay the rig's error.
+            wrong.append(f'what the bucket holds of {g["vol"]} changed: node B read {len(printed0)} commits before '
+                         f'the run and then stopped (exit 4), and {said("log", g)} after')
+        elif why0 is not None and g.get('log_why') is not None and why0 != g['log_why']:
+            # The same rows and the same depth, but node B named another
+            # commit, or another condition of it, where it stopped (Astra on
+            # ba16ac4). Where it named none the line stays the rig's error.
+            wrong.append(f'what the bucket holds of {g["vol"]} changed: node B stopped after the same '
+                         f'{len(printed0)} commits both times, but said the commit {why0[0]} {why0[1]} before the run '
+                         f'and the commit {g["log_why"][0]} {g["log_why"][1]} after')
+    if changed:
+        wrong.append(f'what the bucket holds of {g["vol"]} changed: '
+                     + ', '.join(said(k, g0) for k in changed) + ' before; '
+                     + ', '.join(said(k, g) for k in changed) + ' after')
+    if wrong:
+        return key, 'FAILED', '; '.join(wrong) + ('; and not read: ' + '; '.join(unread) if unread else '') + \
+            f': {err[:300]}'
+    if unread:
+        return key, 'ERROR', 'not judged, the rig\'s evidence not read: ' + '; '.join(unread)
+    return key, 'ok', (f'ended 1, the directory, its record and its file remote as they were, no --manifest-out, '
+                       f'the bucket as it was: {err[:200]}')
+
+
+def judge_found(key, run, man=False, want=None):
+    """A finished clone's same command again: ended 0 and said its volume on this node found. With WANT (the
+    published manifest), it was asked with --manifest-out, which must hold WANT (MAN: what it holds, None where it
+    was not written, NOT_READ where it is there and the rig cannot read it; Astra on a2bea50). The run's status and
+    words are judged before the manifest, so an unread manifest leaves a FAILED of the run standing (Astra on
+    799357d)."""
+    if run is None:
+        return key, 'FAILED', 'the course did not run this clone'
+    if run['rc'] != 0:
+        return key, 'FAILED', f'ended {run["rc"]}, not 0: {cc.flat(run["err"])[-300:]}'
+    if FOUND_HERE not in run['out']:
+        return key, 'FAILED', f'ended 0, but did not say its volume on this node found: {cc.flat(run["out"])[:300]}'
+    if want is not None:
+        if man is NOT_READ:
+            return key, 'ERROR', 'ended 0, its volume found, but its --manifest-out cannot be read: not judged'
+        if man is None:
+            return key, 'FAILED', f'ended 0, its volume found, but wrote no --manifest-out: {cc.flat(run["out"])[:200]}'
+        if man != want:
+            return key, 'FAILED', f'ended 0, its volume found, but --manifest-out holds {len(man)} bytes that are ' \
+                                  'not the published manifest\'s'
+        return key, 'ok', f'ended 0, its volume on this node found, --manifest-out the published manifest: ' \
+                          f'{cc.flat(run["out"])[:200]}'
+    return key, 'ok', f'ended 0, its volume on this node found: {cc.flat(run["out"])[:200]}'
+
+
+def other_name_reaches(cdir, f):
+    """other_name_unchecked, with a file there that cannot be read (read_bytes' RigError) said as what is wrong
+    (Astra on 4ef6db6)."""
+    try:
+        return other_name_unchecked(cdir, f)
+    except RigError as e:
+        return str(e)
+
+
+def other_name_unchecked(cdir, f):
+    """Whether the other name of the course's endpoint reaches its bucket: node B's clone-of of manback's clone through
+    it (of-dremote-ep) must end 0 and be, byte for byte, what the course's own endpoint gave before the run
+    (of-dremote-0), and that must show manback's volume id (its record's, record-dremote.before; Astra on 44aae9a),
+    superblock and clone base (the source's size, shard, volume and commit): two reads that both find nothing are
+    the same bytes from any bucket (#225's third look, D2; Astra on 70b16e4). '' where it does, else what is
+    wrong, which makes an ok of here_dremote the rig's error: a name that
+    serves something else shows nothing of the look (#225's review, N2; Astra on 5a8295c)."""
+    base = read_bytes(cdir, 'of-dremote-0.txt')
+    if base is None:
+        return 'the course\'s own clone-of of manback before the run is missing: no of-dremote-0.txt'
+    try:
+        of = read_of(base.decode('utf-8'))
+    except (UnicodeDecodeError, RigError) as e:
+        return f'the course\'s own clone-of of manback before the run cannot be read: {e}'
+    if of['superblock'] != (f['size'], f['shard']) or of['clone_base'] != (f['source_id'], f['commit']):
+        return (f'the course\'s own clone-of of manback before the run shows superblock {of["superblock"]} and '
+                f'clone base {of["clone_base"]}, not manback\'s: a read through the other name has nothing to match')
+    # Another clone of the same snapshot has the same superblock and clone
+    # base; only its volume id tells it from manback's (Astra on 44aae9a).
+    rec = read_bytes(cdir, 'record-dremote.before')
+    try:
+        rec = None if rec is None else read_record(rec.decode('utf-8'))
+    except UnicodeDecodeError:
+        rec = None
+    if rec is None:
+        return 'manback\'s record before the run is missing or not of version 1: no volume id to match'
+    if of['volume'] != rec['volume-id']:
+        return (f'the course\'s own clone-of of manback before the run shows volume {of["volume"]}, not '
+                f'{rec["volume-id"]} that manback\'s record names: it is another clone\'s')
+    rc = read_bytes(cdir, 'of-dremote-ep.rc')
+    rc = None if rc is None else rc.decode('utf-8', 'replace')
+    got = read_bytes(cdir, 'of-dremote-ep.txt')
+    if rc is None or got is None:
+        return 'the other name of the endpoint was not read through: no of-dremote-ep'
+    if rc.strip() != '0':
+        return (f'node B\'s clone-of through the other name of the endpoint ended {cc.flat(rc)}: '
+                f'{cc.flat(got.decode("utf-8", "replace"))[-200:]}')
+    if got != base:
+        return 'node B\'s clone-of through the other name of the endpoint differs from the course\'s endpoint\'s'
+    return ''
+
+
+def judge_dremote(cdir, name):
+    """here_dremote from the course's files. Its file remote is held as bytes: a text read hides a changed line
+    ending (#225's review, N1; Astra on 5a8295c). The copy of `remote`, the record and node B's reads of the bucket
+    that are missing or unreadable are passed to judge_remote as unread, so that what the run itself shows is still
+    judged (Astra on 44aae9a); the run's own files and the listing still raise RigError."""
+    run = run_vol(cdir, 'dremote')
+    before = read_listing(cc.text(cdir, 'clone-dremote.before'))
+    unread = []
+    remote = []
+    for w in ('before', 'after'):
+        try:
+            data = read_bytes(cdir, f'remote-dremote.{w}')
+            if data is None:
+                unread.append(f'remote-dremote.{w} is missing')
+        except RigError as e:
+            unread.append(str(e))
+            data = None
+        remote.append(data)
+    remote = (remote[0], NOT_READ if remote[1] is None else None if remote[1] == b'absent\n' else remote[1])
+    # A clone the course did not run is judge_remote's FAILED.
+    recs = (None, None)
+    if run is not None:
+        try:
+            recs = records(cdir, 'dremote', before, run['dir'])
+        except RigError as e:
+            unread.append(str(e))
+            recs = None
+    bucket = [bucket_facts(cdir, facts, f'clr-mb-{name}', unread) for facts in ('dremote-0', 'dremote')]
+    # A --manifest-out that is there was written, read or not (Astra on
+    # 799357d).
+    try:
+        man = read_bytes(cdir, 'man-dremote.out')
+    except RigError:
+        man = NOT_READ
+    return judge_remote(run, before, remote, bucket[0], bucket[1], recs, man, unread)
+
+
+def bucket_facts(cdir, facts, vol, unread):
+    """Node B's reads of VOL's of, log and pins (of-, log-, pins-FACTS.txt), each alone: a fact whose file is missing
+    or cannot be read is left out and named in UNREAD, and the others stand (Codex on 8e5ddf7). Node B writes at
+    least one line for each, so an empty file was not read. A log is read where node B ended it with 0 or 4
+    (log-FACTS.rc), and any other status, or none, leaves it not read (Codex on cee245a). 4 is node B's finding that
+    a commit of the clone is not there, holds bytes of another hash or does not decode (log_on): the log then holds
+    the commits above that one, perhaps none, and g['log_stopped'] says what node B said; judge_remote holds it as
+    evidence about the bucket (#225's seventh look, D1)."""
+    g = {'vol': vol}
+    for k, parse in (('of', read_of), ('log', cc.read_log), ('pins', read_pins)):
+        try:
+            got = cc.text(cdir, f'{k}-{facts}.txt')
+            stopped = None
+            if k == 'log':
+                rc = cc.text(cdir, f'log-{facts}.rc', must=False)
+                if rc is None or rc.strip() not in ('0', '4'):
+                    err = cc.text(cdir, f'log-{facts}.err', must=False) or ''
+                    raise RigError('node B\'s log ' + ('left no status' if rc is None else f'ended {cc.flat(rc)}')
+                                   + f', not 0 or 4: {cc.flat(err)[-200:]}')
+                if rc.strip() == '4':
+                    # The status is the finding; what node B said is read
+                    # on its own (Astra on 799357d).
+                    try:
+                        said_err = cc.text(cdir, f'log-{facts}.err', must=False) or ''
+                        stopped = cc.flat(said_err)[-200:]
+                        g['log_why'] = stop_point(said_err)
+                    except OSError as e:
+                        stopped = f'(what node B said, log-{facts}.err, cannot be read: {e})'
+            if not got.strip() and stopped is None:
+                raise RigError('it is empty, and node B writes at least one line')
+            g[k] = parse(got)
+            if stopped is not None:
+                g['log_stopped'] = stopped
+        except (RigError, OSError) as e:
+            unread.append(f'node B\'s read of the bucket ({k}-{facts}.txt): {e}')
+    return g
+
+
+def read_bytes(cdir, fn):
+    """FN's bytes, or None where it is not there; RigError where it is there and cannot be read (Astra on
+    4ef6db6)."""
+    p = os.path.join(cdir, fn)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, 'rb') as fh:
+            return fh.read()
+    except OSError as e:
+        raise RigError(f'{fn} cannot be read: {e}') from None
+
+
+def records(cdir, label, before, after):
+    """A refusal's record: the directory's file clone before (record-LABEL.before) and after (record-LABEL.txt),
+    as bytes (Astra on a2bea50: a text read hides a changed line ending). BEFORE, AFTER: the directory's listings
+    (None: absent). A copy that is missing where its listing names clone, or there where it does not, is the rig's
+    error: missing evidence is not an unchanged record."""
+    out = []
+    for fn, listing in ((f'record-{label}.before', before), (f'record-{label}.txt', after)):
+        data = read_bytes(cdir, fn)
+        listed = listing is not None and 'clone' in listing
+        if listed != (data is not None):
+            raise RigError(f'{fn} is {"missing" if data is None else "there"}, though the directory\'s listing '
+                           f'{"names" if listed else "does not name"} clone')
+        out.append(data)
+    return tuple(out)
+
+
+def read_listing(text):
+    """clone-LABEL.before -> the names it lists, or None where the directory was absent."""
+    listing = text.split()
+    return None if listing == ['absent'] else listing
+
+
 def may_wait(cdir, why):
     """(VERDICT, DETAIL) for something the daemon's help lacks: WAITING where the job built another commit's daemon,
     which may be older than the clone command (may-wait.txt yes), else FAILED."""
@@ -360,11 +813,16 @@ def reached(g, rc):
     return n - 1
 
 
-def judge_left(step, kill, gk, rc, man, rerun_log, f):
+def judge_left(step, kill, gk, rc, man, rerun_log, f, holders):
     """left_STEP: what the kill at STEP left. kill: its run (dir); gk: node B's facts after it (clone_of); rc:
-    their log's exit; man: its --manifest-out bytes or None; rerun_log: node B's log after the re-run."""
+    their log's exit; man: its --manifest-out bytes or None; rerun_log: node B's log after the re-run; holders:
+    the holders the course made so far, this clone's among them, which must be snap/ct's pins exactly."""
     want_dir, want_man, want_bucket, _ = KILL_LEFT[step]
     wrong = []
+    if gk['pins'] != holders:
+        extra, lack = sorted(gk['pins'] - holders), sorted(holders - gk['pins'])
+        wrong.append('snap/ct\'s pins after the kill ' + '; '.join(
+            ([f'add {", ".join(extra)}'] if extra else []) + ([f'lack {", ".join(lack)}'] if lack else [])))
     listing = None if kill['dir'] is None else set(kill['dir'])
     if want_dir is None and listing is not None:
         wrong.append(f'its directory holds {sorted(listing)}, not absent')
@@ -395,7 +853,7 @@ def judge_left(step, kill, gk, rc, man, rerun_log, f):
     return f'left_{step}', 'ok', (f'directory {"absent" if listing is None else " ".join(sorted(listing))}, '
                                   f'--manifest-out {"written" if want_man else "not written"}, the bucket up to '
                                   f'{want_bucket}' + (', the re-run\'s head the kill\'s' if want_bucket == 'head'
-                                                      else ''))
+                                                      else '') + f', {len(holders)} pins, the holders made so far')
 
 
 def judge_said(step, run):
@@ -419,15 +877,14 @@ def judge_kept(step, kill_rec, rerun_rec):
     if a is None or b is None:
         return key, 'FAILED', (f'the file clone {"the kill left" if a is None else "after the re-run"} is not there '
                                f'or not of version 1')
-    if step == 'volume':
-        if kill_rec != rerun_rec:
-            return key, 'FAILED', ('the re-run\'s record is not the one the kill left: ' +
-                                   ', '.join(k for k in RECORD_KEYS if a[k] != b[k]))
-        return key, 'ok', f'the record the kill left is the re-run\'s, local volume {a["local-volume"]} taken back'
-    diff = [k for k in RECORD_KEYS if k != 'local-volume' and a[k] != b[k]]
-    if diff:
-        return key, 'FAILED', 'the re-run\'s record differs from the one the kill left in ' + ', '.join(diff)
-    return key, 'ok', f'the record the kill left is the re-run\'s but its local volume, base {cc.short(a["base"])}'
+    # Since #221 the re-run takes this clone's record as it is, the local
+    # volume it names included, at record as at volume.
+    if kill_rec != rerun_rec:
+        return key, 'FAILED', ('the re-run\'s record is not the one the kill left: ' +
+                               (', '.join(k for k in RECORD_KEYS if a[k] != b[k]) or 'the same keys, other bytes'))
+    took = 'taken back' if step == 'volume' else 'made under the record\'s identity'
+    return key, 'ok', (f'the record the kill left is the re-run\'s, base {cc.short(a["base"])}, '
+                       f'local volume {a["local-volume"]} {took}')
 
 
 def judge_plain(f):
@@ -549,7 +1006,8 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
         got, err = read_of_sums(cdir, 'again')
         rep.put(*judge_reads('reads_again', got, err, f['ct_sums']))
         if cc.text(cdir, 'kill-hook.txt').strip() != 'yes':
-            rep.put('kills', *may_wait(cdir, 'this skyzfsd has no clone --kill-at: no step was killed'))
+            rep.put('kills', 'FAILED', 'this skyzfsd has clone but no clone --kill-at: no step was killed (every '
+                                       'build the rig makes has the test hooks, and clone has had the hook since #210)')
             return
         rep.put(*judge_kill_steps(cc.text(cdir, 'clone-usage.txt')))
         for step in STEPS:
@@ -564,7 +1022,7 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
                 gk = clone_of(cdir, f'{step}-kill', f'{step}-kill', vol)
                 rc = cc.text(cdir, f'log-{step}-kill.rc').strip()
                 rep.put(*judge_left(step, kill, gk, int(rc) if rc.isdigit() else rc, gk['man_out'],
-                                    [] if g is None else g['log'], f))
+                                    [] if g is None else g['log'], f, set(holders)))
             if run is None or run['rc'] != 0:
                 rep.put(f'rerun_{step}', 'FAILED', 'the same command again did not run' if run is None else
                         f'the same command again ended {run["rc"]}: {cc.flat(run["err"])[-300:]}')
@@ -574,6 +1032,8 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             if step in ('record', 'volume'):
                 rep.put(*judge_kept(step, cc.text(cdir, f'record-{step}-kill.txt', must=False),
                                     cc.text(cdir, f'record-{step}.txt', must=False)))
+            if step == 'record':
+                rep.put(*judge_found('found_record', run_vol(cdir, 'record-again')))
             rep.put(*judge_shape(step, f, g, set(holders)))
             got, err = read_of_sums(cdir, step)
             rep.put(*judge_reads(f'reads_{step}', got, err, f['ct_sums']))
@@ -590,6 +1050,53 @@ def judge_course(name, rdir, cdir, dev_bytes, rep, node_b=None):
             line = ('ctl_manifest_back',) + judge_shape('manback', f, clone_of(cdir, 'refuse', 'manback',
                                                                                 f'clr-mb-{name}'))[1:]
         rep.put(*line)
+        bsize = cc.text(cdir, 'wunit-bsize.txt').strip()
+        if not bsize.isdigit():
+            raise RigError(f'wunit-bsize.txt is not a size: {bsize!r}')
+        for label in HERE_REFUSED:
+            run = run_vol(cdir, label)
+            if run is None:
+                rep.put(f'here_{label}', 'FAILED', 'the course did not run this clone')
+                continue
+            before = read_listing(cc.text(cdir, f'clone-{label}.before'))
+            try:
+                recs = records(cdir, label, before, run['dir'])
+            except RigError as e:
+                rep.put(f'here_{label}', 'ERROR', str(e))
+                continue
+            rep.put(*judge_here(f'here_{label}', run, before,
+                                clone_of(cdir, label, label, run['vol']), HERE_WHY[label],
+                                int(bsize) if label == 'wunit' else None, NOTHING_SAID.get(label, NOTHING_DONE),
+                                recs))
+        skipped = cc.text(cdir, 'dremote.skipped', must=False)
+        if skipped is not None:
+            for k in ('here_dremote', 'ctl_dremote'):
+                rep.put(k, 'ERROR', f'not run: {cc.flat(skipped)[:200]}')
+        else:
+            try:
+                line = judge_dremote(cdir, name)
+            except RigError as e:
+                # The daemon's own file, or the rig's copy of it, that
+                # cannot be read: this line's, not the course's (#225's
+                # review, N1).
+                line = ('here_dremote', 'ERROR', str(e))
+            # Without a read through the other name that shows manback's
+            # clone, an ok shows nothing of the look; a FAILED still stands,
+            # and the control does not use the other name (#225's third
+            # look, D1).
+            reach = other_name_reaches(cdir, f)
+            if reach and line[1] == 'ok':
+                line = (line[0], 'ERROR', f'{reach}; refused as asked, but that shows nothing of the look')
+            elif reach and line[1] == 'FAILED':
+                line = (line[0], line[1], f'{line[2]}; and {reach}')
+            rep.put(*line)
+            try:
+                man = read_bytes(cdir, 'man-dremotectl.out')
+            except RigError as e:
+                man, why = NOT_READ, str(e)
+            line = judge_found('ctl_dremote', run_vol(cdir, 'dremotectl'), man, f['manifest'])
+            rep.put(*(line if man is not NOT_READ or line[1] != 'ERROR' else (line[0], line[1], f'{line[2]}: {why}')))
+        rep.put(*judge_run('wunit_made_after', run_vol(cdir, 'wunitok'), 'made'))
         run = run_vol(cdir, 'empty')
         line = judge_refused('empty_refused', run, pins_ct0)
         if line[1] == 'ok' and '--without-manifest' not in run['err']:
