@@ -18,7 +18,10 @@
  *   uid R E S           getresuid
  *   gid R E S           getresgid
  *   groups N            how many supplementary groups (getgroups)
- *   fd N TYPE           each open descriptor below 1024: pipe, chr:M:N,
+ *   fd N TYPE           each open descriptor below the larger of the two
+ *                       RLIMIT_NOFILE limits (at most 2^20, the kernel's
+ *                       default nr_open), so that one above the soft limit
+ *                       is seen too: pipe, chr:M:N,
  *                       blk:M:N, dir, reg, sock or other (fstat)
  *   fds N               how many
  *   env N               how many environment strings
@@ -49,6 +52,7 @@
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -175,8 +179,14 @@ int main(int argc, char **argv)
         rc = 1;
     }
     /* The descriptors, before this program opens any of its own below. */
-    int fd, nfd = 0;
-    for (fd = 0; fd < 1024; fd++) {
+    int fd, nfd = 0, top = 1 << 20;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rlim_t m = rl.rlim_max > rl.rlim_cur ? rl.rlim_max : rl.rlim_cur;
+        if (m != RLIM_INFINITY && m < (rlim_t)top)
+            top = (int)m;
+    }
+    for (fd = 0; fd < top; fd++) {
         struct stat st;
         if (fstat(fd, &st) != 0)
             continue;
