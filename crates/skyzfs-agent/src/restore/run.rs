@@ -1009,12 +1009,13 @@ impl<'a, O: Ops> Run<'a, O> {
     /// will (review of #230 at 1960f5b, B1); the browse passes its own
     /// target, which it then mounts.
     ///
-    /// Open, and the lead's to rule (review of #230 at 1960f5b, D2): the
-    /// check and the mount are two calls, and `zfs mount` resolves the
-    /// path again. The mounted members are live, with *t*'s owners and
-    /// modes, so a local user who can write a directory in one on a
-    /// later member's path can put a link there between them, and this
-    /// check does not see it. On a browse the snapshots are read-only.
+    /// The check and the mount are two calls, and `zfs mount` resolves
+    /// the path again (review of #230 at 1960f5b, D2). What keeps a link
+    /// from being put on the path between them is the bar of
+    /// [`Run::private`], checked before anything else: no other user can
+    /// write in the altroot's private directory or above it (design
+    /// §5.4). Root, the agent's own user, other mount namespaces and bind
+    /// mounts are not covered, as the design says.
     ///
     /// Two effects of a link that stays inside the altroot, which is
     /// followed (the lead's ruling at 1960f5b): `zfs mount` makes the
@@ -1022,12 +1023,19 @@ impl<'a, O: Ops> Run<'a, O> {
     /// member's live data; and a later mount can cover an earlier one
     /// when a link reverses the nesting. Both stay inside the altroot.
     fn through_links(&mut self, who: &str, target: &Path) -> Result<(), Error> {
+        let real = self.ops.real_path(target)?;
+        self.inside(who, target, &real)
+    }
+
+    /// The half of [`Run::through_links`] that judges: `real`, `target`
+    /// with its links followed, must be under the altroot as its own
+    /// links resolve it.
+    fn inside(&self, who: &str, target: &Path, real: &Path) -> Result<(), Error> {
         let alt = self
             .alt_real
-            .clone()
+            .as_ref()
             .ok_or_else(|| Error::Failed("the altroot was not checked before the mounts".into()))?;
-        let real = self.ops.real_path(target)?;
-        if real.starts_with(&alt) {
+        if real.starts_with(alt) {
             return Ok(());
         }
         Err(Error::Failed(format!(
@@ -1340,7 +1348,20 @@ impl<'a, O: Ops> Run<'a, O> {
                 .collect::<Result<Vec<_>, _>>()?;
             let mut n = 0usize;
             for (name, place, target) in todo {
-                s.through_links(name, &target)?;
+                // The control: a directory of the snapshot can since have
+                // become a file in the live parent, or a link there can
+                // dangle; nothing can be mounted at that place, and the
+                // member is skipped as one whose mount fails is (review
+                // of #230). A place that leads out still ends the run.
+                let real = match s.ops.real_path(&target) {
+                    Ok(real) => real,
+                    Err(e) if head => {
+                        s.fact("browse_unplaced", [name.clone(), e.to_string()]);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                s.inside(name, &target, &real)?;
                 let f = cur[name.as_str()];
                 let source = if head { &f.dataset } else { &f.snapshot };
                 match s.ops.mount_read_only(source, &target) {

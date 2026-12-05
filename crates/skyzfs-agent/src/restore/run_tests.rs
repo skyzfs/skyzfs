@@ -1996,3 +1996,68 @@ fn the_altroot_must_lie_below_a_private_directory() {
         assert_eq!(fact(&f, "private_dir"), vec!["/", "/alt"]);
     }
 }
+
+#[test]
+fn the_head_control_skips_a_member_whose_live_place_cannot_be_resolved() {
+    // Review of #230 (thread on run.rs): in `browse --head` a directory
+    // of the snapshot can since have become a file in the live parent,
+    // and the walk of `new/a/b`'s place then fails (ENOTDIR). The
+    // control skips that member, as it skips one whose read-only mount
+    // fails, and mounts the rest. A place that leads out of the altroot
+    // still ends the run, and so does a failed walk in the browse
+    // itself.
+    let not_dir = || {
+        Some((
+            "real-path /alt/srv/a/b".to_string(),
+            Error::Failed("cannot resolve /alt/srv/a/b: Not a directory (os error 20)".into()),
+        ))
+    };
+    let mut f = case();
+    f.fail = not_dir();
+    let mut o = options();
+    o.controls.head = true;
+    run::browse(&mut f, &o).expect("browsed");
+    assert_eq!(
+        fact(&f, "browse_unplaced"),
+        [
+            "tank/a/b",
+            "error:_cannot_resolve_/alt/srv/a/b:_Not_a_directory_(os_error_20)"
+        ]
+    );
+    assert!(
+        !f.ro_mounts.iter().any(|(s, _)| s == "new/a/b"),
+        "{:?}",
+        f.ro_mounts
+    );
+    assert_eq!(f.ro_mounts.len(), 6, "{:?}", f.ro_mounts);
+    assert_eq!(fact(&f, "mounted"), ["6"]);
+
+    // The browse of the snapshots: the same failure ends the run.
+    let mut f = case();
+    f.fail = not_dir();
+    let e = run::browse(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("Not a directory")),
+        "{e:?}"
+    );
+    assert!(
+        !f.ro_mounts.iter().any(|(s, _)| s == "new/a/b@t"),
+        "{:?}",
+        f.ro_mounts
+    );
+
+    // A place that leads out ends the control too.
+    let mut f = case();
+    f.links
+        .push((None, PathBuf::from("/alt/srv/a/b"), PathBuf::from("/etc")));
+    let e = run::browse(&mut f, &o).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("is /etc with its links followed, not under the altroot /alt")),
+        "{e:?}"
+    );
+    assert!(
+        !f.ro_mounts.iter().any(|(s, _)| s == "new/a/b"),
+        "{:?}",
+        f.ro_mounts
+    );
+}
