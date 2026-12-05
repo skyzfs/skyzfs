@@ -521,8 +521,9 @@ impl<'a, O: Ops> Run<'a, O> {
     /// The cleanup record at `state`, then the test hook's point.
     fn keep(&mut self, state: State, guid: u64) -> Result<(), Error> {
         self.ops.keep(state, guid)?;
-        self.ops
-            .reached(&format!("record:{}", super::undo::state_word(state)));
+        let word = super::undo::state_word(state);
+        self.fact("record", [word.to_string(), guid.to_string()]);
+        self.ops.reached(&format!("record:{word}"));
         Ok(())
     }
 

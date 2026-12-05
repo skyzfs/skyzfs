@@ -32,6 +32,9 @@
 //! was killed) undoes it first, then starts anew. One that finds a
 //! record of [`State::Done`], or a record that does not read, is refused
 //! and makes nothing: a person decides ([`super::system::cleanup`]).
+//! Under the test hook `--undo-done`, one of [`State::Done`] is undone
+//! as the others are: the kill rig's control for a run killed after
+//! its `done` record.
 //!
 //! # The undo
 //!
@@ -377,10 +380,20 @@ pub fn undo<U: Undo + ?Sized>(u: &mut U, record: &Record) -> Result<(), Error> {
 /// has ended; one of [`State::Done`], or one that does not read, is a
 /// refusal, with what a person does ([`cleanup_of`]). The line `undo
 /// found KIND STATE` comes before the undo's.
-pub fn before<U: Undo + ?Sized>(u: &mut U, skyzfsd: &str, work: &Path) -> Result<(), Error> {
+///
+/// `undo_done` is the test hook `--undo-done`: a record of
+/// [`State::Done`] is undone as one of a run cut off before its mount
+/// step is. It is the kill rig's control: a run killed after it wrote
+/// `done`, then a run with the hook, must end as a first run does.
+pub fn before<U: Undo + ?Sized>(
+    u: &mut U,
+    skyzfsd: &str,
+    work: &Path,
+    undo_done: bool,
+) -> Result<(), Error> {
     match u.load_record()? {
         Found::Absent => Ok(()),
-        Found::Present(r) if r.state < State::Done => {
+        Found::Present(r) if r.state < State::Done || undo_done => {
             line(
                 u,
                 "found",
@@ -391,9 +404,10 @@ pub fn before<U: Undo + ?Sized>(u: &mut U, skyzfsd: &str, work: &Path) -> Result
             );
             undo(u, &r).map_err(|e| {
                 Error::Failed(format!(
-                    "the work directory held the record of a {} that was cut off before it \
-                     was done, and its undo failed: {e}. {}",
+                    "the work directory held the record of a {} that was cut off ({}), and \
+                     its undo failed: {e}. {}",
                     kind_word(r.kind),
+                    state_word(r.state),
                     cleanup_of(&r, skyzfsd, work)
                 ))
             })

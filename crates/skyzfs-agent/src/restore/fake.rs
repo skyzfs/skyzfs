@@ -126,6 +126,8 @@ pub struct Fake {
     pub private_refused: Option<String>,
     /// The points reached ([`Ops::reached`]), in order.
     pub reached: Vec<String>,
+    /// For each point reached, how many records had been kept by then.
+    pub reached_kept: Vec<usize>,
     /// The records kept ([`Ops::keep`]): state and GUID, in order.
     pub kept: Vec<(State, u64)>,
     /// The counts the limits were grown with ([`Ops::scale`]), in order.
@@ -289,6 +291,7 @@ impl Ops for Fake {
 
     fn reached(&mut self, at: &str) {
         self.reached.push(at.to_string());
+        self.reached_kept.push(self.kept.len());
     }
 
     fn keep(&mut self, state: State, guid: u64) -> Result<(), Error> {

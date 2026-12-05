@@ -2326,6 +2326,32 @@ fn the_record_is_kept_before_what_each_state_names() {
     .map(|s| s.to_string())
     .collect();
     assert_eq!(f.reached, want);
+    // Each record kept says so, for the kill rig: `fact record STATE GUID`.
+    let records: Vec<&str> = f
+        .out
+        .iter()
+        .filter(|l| l.starts_with("fact record "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        records,
+        [
+            "fact record begun 4242",
+            "fact record log-add 4242",
+            "fact record done 4242"
+        ]
+    );
+    // A record's point comes after that record is kept, never before.
+    for (p, n) in f.reached.iter().zip(&f.reached_kept) {
+        if let Some(state) = p.strip_prefix("record:") {
+            let last = n.checked_sub(1).map(|i| f.kept[i].0);
+            assert_eq!(
+                last.map(super::undo::state_word),
+                Some(state),
+                "{p} reached with {n} records kept"
+            );
+        }
+    }
     for p in &f.reached {
         assert!(
             super::command::kill_points().contains(p),

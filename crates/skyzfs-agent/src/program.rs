@@ -694,7 +694,7 @@ test hooks (a build with the feature test-hooks):
   browse:  --head
   restore, browse: --pause-at POINT[,POINT...] --pause-file FILE
            --kill-at POINT (record:begun, record:log-add, record:done,
-           step:NAME, undo:STEP)  --keep-on-failure
+           step:NAME, undo:STEP)  --keep-on-failure  --undo-done
 exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       5 premise refused (publish), 6 record corrupt or another volume's,
       or no agent's marker where holds would be released,
@@ -802,13 +802,14 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 6] = [
+const FLAGS: [&str; 7] = [
     "give-up",
     "retry",
     "mount-early",
     "unguarded",
     "head",
     "keep-on-failure",
+    "undo-done",
 ];
 
 /// The options not yet taken.
@@ -957,6 +958,7 @@ impl Options {
             }
         }
         let keep_on_failure = self.hook_flag("keep-on-failure")?;
+        let undo_done = self.hook_flag("undo-done")?;
         let points = self.hook("pause-at")?;
         self.hook_allowed("pause-file")?;
         let file = self.absolute("pause-file")?;
@@ -1014,6 +1016,7 @@ impl Options {
             pause,
             kill_at,
             keep_on_failure,
+            undo_done,
         })
     }
 

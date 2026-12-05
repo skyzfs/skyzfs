@@ -131,6 +131,8 @@ pub struct Limits {
     /// clone is in use (exit 5): a lease that a killed serve left runs
     /// out after skyzfsd's lease time (30 s by default).
     pub delete_in_use: Duration,
+    /// The pause between two tries of an in-use delete.
+    pub delete_wait: Duration,
 }
 
 impl Default for Limits {
@@ -145,6 +147,7 @@ impl Default for Limits {
             read_most: Duration::from_secs(35 * 60),
             change_most: Duration::from_secs(60 * 60),
             delete_in_use: Duration::from_secs(90),
+            delete_wait: Duration::from_secs(5),
         }
     }
 }
@@ -214,6 +217,8 @@ pub struct System<H: Host> {
     record: Option<Record>,
     /// The test hook `--kill-at`: the point, and what kills the agent.
     kill: Option<(String, Die)>,
+    /// The mount table read (`/proc/self/mounts`; another in the tests).
+    mount_table: PathBuf,
 }
 
 /// What the test hook `--kill-at` calls at its point with the line to
@@ -239,7 +244,21 @@ impl<H: Host> System<H> {
             datasets: 0,
             record: None,
             kill: None,
+            mount_table: PathBuf::from("/proc/self/mounts"),
         }
+    }
+
+    /// The mounts read from `path` and not `/proc/self/mounts`.
+    #[cfg(test)]
+    fn with_mount_table(mut self, path: PathBuf) -> Self {
+        self.mount_table = path;
+        self
+    }
+
+    /// The mount table's text.
+    fn mount_table(&self) -> Result<String, Error> {
+        fs::read_to_string(&self.mount_table)
+            .map_err(|e| Error::Failed(format!("{}: {e}", self.mount_table.display())))
     }
 
     /// Keep the cleanup record in the work directory ([`super::undo`]):
@@ -1610,8 +1629,7 @@ impl<H: Host> Ops for System<H> {
     }
 
     fn mounted(&mut self, pool: &str) -> Result<Vec<(String, String)>, Error> {
-        let table = fs::read_to_string("/proc/self/mounts")
-            .map_err(|e| Error::Failed(format!("/proc/self/mounts: {e}")))?;
+        let table = self.mount_table()?;
         Ok(mount_lines(&table, pool))
     }
 
@@ -1902,8 +1920,7 @@ impl<H: Host> Undo for System<H> {
 
     fn clear_work(&mut self) -> Result<Vec<String>, Error> {
         let work = self.setup.work.clone();
-        let table = fs::read_to_string("/proc/self/mounts")
-            .map_err(|e| Error::Failed(format!("/proc/self/mounts: {e}")))?;
+        let table = self.mount_table()?;
         let real = fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
         let under = mounts_under(&table, &real);
         if !under.is_empty() {
@@ -1964,7 +1981,7 @@ impl<H: Host> Undo for System<H> {
                     return Ok(!text.starts_with("nothing to delete"));
                 }
                 Some(5) if start.elapsed() < self.limits.delete_in_use => {
-                    std::thread::sleep(Duration::from_secs(5));
+                    std::thread::sleep(self.limits.delete_wait);
                 }
                 _ => return Err(Error::Failed(said(&skyzfsd, &args[..2], &out))),
             }
@@ -2954,6 +2971,220 @@ mod tests {
             kill_line("undo:export"),
             "skyzfs-agent: test hook --kill-at: killed at undo:export\n"
         );
+    }
+
+    /// A system whose work directory is `work`, with `limits`.
+    fn at(
+        host: crate::host::fake::Fake,
+        work: &Path,
+        limits: Limits,
+    ) -> System<crate::host::fake::Fake> {
+        let mut sys = quiet(host);
+        sys.setup.work = work.to_path_buf();
+        sys.limits = limits;
+        sys
+    }
+
+    /// A label area as ZFS writes it at `at`: the configuration of a
+    /// device of the pool `pool`, sealed with its checksum; or, unsealed,
+    /// one whose checksum does not hold.
+    fn label(at: u64, pool: u64, sealed: bool) -> Vec<u8> {
+        use skyzfs_nvlist::{NvList, Value};
+        let mut list = NvList::new();
+        for (name, n) in [
+            ("version", 5000),
+            ("state", 0),
+            ("txg", 9),
+            ("pool_guid", pool),
+            ("top_guid", 11),
+            ("guid", 12),
+            ("vdev_children", 1),
+        ] {
+            list.set(name, Value::U64(n));
+        }
+        list.set("name", Value::Str("pool".into()));
+        list.set("vdev_tree", Value::List(NvList::new()));
+        list.set("features_for_read", Value::List(NvList::new()));
+        let bytes = skyzfs_nvlist::encode(&list).expect("encoded");
+        let mut area = vec![0u8; skyzfs_nvlist::PHYS_SIZE];
+        area[..bytes.len()].copy_from_slice(&bytes);
+        if sealed {
+            skyzfs_uberblock::seal(&mut area, at, skyzfs_uberblock::ByteOrder::Little);
+        }
+        area
+    }
+
+    /// A device is taken as holding a label of the record's pool only
+    /// where one of its four labels reads (its checksum holds at its
+    /// place) and names the pool's GUID: a label of another pool, one
+    /// whose checksum does not hold, a missing device and one too small
+    /// for four labels are not the pool's.
+    #[test]
+    fn a_device_holds_the_pools_label_only_by_its_guid() {
+        use std::io::Write as _;
+        let d = tempfile::tempdir().expect("dir");
+        let mut sys = at(Default::default(), d.path(), Limits::default());
+        let write = |name: &str, size: u64, labels: &[(usize, u64, bool)]| {
+            let path = d.path().join(name);
+            let mut f = fs::File::create(&path).expect("made");
+            f.set_len(size).expect("sized");
+            let offsets = skyzfs_nvlist::phys_offsets(size).expect("four labels");
+            for &(n, pool, sealed) in labels {
+                f.seek(SeekFrom::Start(offsets[n])).expect("seek");
+                f.write_all(&label(offsets[n], pool, sealed))
+                    .expect("written");
+            }
+            path.to_string_lossy().into_owned()
+        };
+        let size = 64 << 20;
+        // One label of the pool, the third, is enough; the others zero.
+        let ours = write("ours", size, &[(2, 4242, true)]);
+        assert!(Undo::labelled(&mut sys, &ours, 4242).expect("read"));
+        assert!(!Undo::labelled(&mut sys, &ours, 7).expect("read"));
+        // Every label of another pool.
+        let theirs = write(
+            "theirs",
+            size,
+            &[(0, 7, true), (1, 7, true), (2, 7, true), (3, 7, true)],
+        );
+        assert!(!Undo::labelled(&mut sys, &theirs, 4242).expect("read"));
+        assert!(Undo::labelled(&mut sys, &theirs, 7).expect("read"));
+        // The pool's GUID in a label whose checksum does not hold.
+        let torn = write("torn", size, &[(0, 4242, false)]);
+        assert!(!Undo::labelled(&mut sys, &torn, 4242).expect("read"));
+        let gone = d.path().join("gone").to_string_lossy().into_owned();
+        assert!(!Undo::labelled(&mut sys, &gone, 4242).expect("missing"));
+        let small = d.path().join("small");
+        fs::File::create(&small)
+            .and_then(|f| f.set_len(4096))
+            .expect("small");
+        let small = small.to_string_lossy().into_owned();
+        assert!(!Undo::labelled(&mut sys, &small, 4242).expect("small"));
+    }
+
+    /// The undo empties the work directory but for the record and its
+    /// lock, and removes a link without following it; and it removes
+    /// nothing while anything is mounted in it (M3.5b).
+    #[test]
+    fn the_work_directory_is_emptied_only_with_nothing_mounted_in_it() {
+        let d = tempfile::tempdir().expect("dir");
+        let work = d.path().join("w");
+        let outside = d.path().join("outside");
+        fs::create_dir_all(work.join("vol")).expect("vol");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("kept"), "x").expect("kept");
+        fs::write(work.join("vol/image"), "x").expect("image");
+        for name in [undo::RECORD, undo::LOCK, "serve.pid", "manifest"] {
+            fs::write(work.join(name), "x").expect("file");
+        }
+        std::os::unix::fs::symlink(&outside, work.join("dev")).expect("link");
+        let real = fs::canonicalize(&work).expect("real");
+        let table = d.path().join("mounts");
+        fs::write(
+            &table,
+            format!("new/a {}/vol/mnt zfs rw 0 0\n", real.display()),
+        )
+        .expect("table");
+        let mut sys =
+            at(Default::default(), &work, Limits::default()).with_mount_table(table.clone());
+        match Undo::clear_work(&mut sys) {
+            Err(Error::Failed(why)) => assert!(why.contains("mounted in the work"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(work.join("vol/image").exists() && work.join("manifest").exists());
+        fs::write(&table, "tank/a /elsewhere zfs rw 0 0\n").expect("table");
+        assert_eq!(
+            Undo::clear_work(&mut sys).expect("cleared"),
+            ["dev", "manifest", "serve.pid", "vol"]
+        );
+        let mut left: Vec<String> = fs::read_dir(&work)
+            .expect("read")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [undo::RECORD, undo::LOCK]);
+        assert!(outside.join("kept").exists(), "the link was followed");
+        assert_eq!(
+            Undo::clear_work(&mut sys).expect("again"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// `skyzfsd delete --clone`: a clone deleted, one with nothing left
+    /// ("nothing to delete"), one in use tried again until it is not or
+    /// its time is out, and any other exit an error (M3.5b).
+    #[test]
+    fn the_clone_is_deleted_by_skyzfsd_and_tried_again_while_in_use() {
+        let words = "skyzfsd delete --clone --endpoint http://r --bucket rb --volume \
+                     pg-restore --from src";
+        let record = undo::Record {
+            kind: undo::Kind::Restore,
+            state: State::Begun,
+            snapshot: "t".into(),
+            clone: "pg-restore".into(),
+            source: "src".into(),
+            endpoint: "http://r".into(),
+            bucket: "rb".into(),
+            pool: "new".into(),
+            guid: 4242,
+            log: None,
+        };
+        let quick = Limits {
+            delete_wait: Duration::ZERO,
+            ..Limits::default()
+        };
+        let d = tempfile::tempdir().expect("dir");
+        let mut host = crate::host::fake::Fake::default();
+        host.fails(words, 5, "in use")
+            .fails(words, 5, "in use")
+            .ok(words, "deleted the clone pg-restore, of src: ...\n");
+        let mut sys = at(host, d.path(), quick);
+        assert_eq!(Undo::delete_clone(&mut sys, &record), Ok(true));
+        assert_eq!(sys.host.words(), [words, words, words]);
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(words, "nothing to delete: pg-restore has no head\n");
+        let mut sys = at(host, d.path(), quick);
+        assert_eq!(Undo::delete_clone(&mut sys, &record), Ok(false));
+        let mut host = crate::host::fake::Fake::default();
+        host.fails(words, 5, "in use");
+        let never = Limits {
+            delete_in_use: Duration::ZERO,
+            ..quick
+        };
+        let mut sys = at(host, d.path(), never);
+        assert!(matches!(
+            Undo::delete_clone(&mut sys, &record),
+            Err(Error::Failed(_))
+        ));
+        let mut host = crate::host::fake::Fake::default();
+        host.fails(words, 1, "not a clone of src");
+        let mut sys = at(host, d.path(), quick);
+        match Undo::delete_clone(&mut sys, &record) {
+            Err(Error::Failed(why)) => assert!(why.contains("not a clone of src"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(sys.host.words(), [words]);
+    }
+
+    /// The serve's stop ends only once the volume's lock is free: a
+    /// process that still holds it ends the undo with an error (M3.5b).
+    #[test]
+    fn the_serve_is_stopped_only_with_the_volume_lock_free() {
+        let d = tempfile::tempdir().expect("dir");
+        fs::create_dir_all(d.path().join("vol")).expect("vol");
+        let lock = fs::File::create(d.path().join("vol/lock")).expect("lock");
+        lock.lock().expect("held");
+        let short = Limits {
+            serve: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let mut sys = at(Default::default(), d.path(), short);
+        match Undo::stop_serve(&mut sys) {
+            Err(Error::Failed(why)) => assert!(why.contains("holds the lock"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        lock.unlock().expect("let go");
+        assert_eq!(Undo::stop_serve(&mut sys), Ok(vec![]));
     }
 
     /// Missing, empty, or holding the lock alone; and, where the record
