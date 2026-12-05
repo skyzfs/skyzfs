@@ -620,7 +620,7 @@ restore_nologin() {
 # The browse of the heads (--head), in a publish of its own (snap/T5):
 # nl/c's mount point is set to NL/x (it mounts there on node A), so that
 # no mount point is dotted and none leads out; hf/c's place is a file in
-# hf, and hl/c's a dangling link in hl, both made with -u and never
+# hf, and hl/c's a relative dangling link in hl, both made with -u and never
 # mounted on node A. The host's directory is dd-host, which nothing
 # leads to any more. What the browse must do is case_lines.
 restore_heads() {
@@ -632,7 +632,9 @@ restore_heads() {
     : > "$MNT/hf/c" || rig_error "the file $MNT/hf/c failed"
     z 60 zfs create "$POOL/hl"
     z 60 zfs create -u "$POOL/hl/c"
-    ln -s "$WORK/dd-nowhere" "$MNT/hl/c" || rig_error "the link $MNT/hl/c failed"
+    # Relative, and to nowhere inside hl: dangling and not leading out
+    # (#232's review), which the escape and dots cases test.
+    ln -s nowhere "$MNT/hl/c" || rig_error "the link $MNT/hl/c failed"
     # zfs get lists the datasets by name, not in the order given.
     got=$(zfs get -H -o value mountpoint,mounted "$POOL/dd/c" "$POOL/hf/c" "$POOL/hl/c" "$POOL/nl/c" \
         | tr '\n' ' ') || rig_error "zfs get of the heads case's children failed"

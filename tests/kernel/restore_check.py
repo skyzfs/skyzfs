@@ -366,7 +366,8 @@ def tsv(text, n):
 
 
 # The manifest and the names, as the agent reads them (moved here from
-# the stand-in, restore_agent.py, when the real agent took its place).
+# the restore rig's first stand-in agent when the real agent took its
+# place).
 
 def local_value(key, v):
     """A local property's value as text: a JSON string, or the hex form.
@@ -1101,8 +1102,10 @@ def fact_numbers(out, name, words):
 # properties set N inherited M`), the rollback step's `space:` (`fact
 # space_set N` plus `fact limits_returned N`, the received limits
 # returned with zfs inherit -S since the agent's fix of R1, a808d58). A
-# step skipped, or an agent from before a fact, counts none for it. Each
-# entry: step, kind, [(fact, its words, which number)], what was done.
+# step skipped counts none; a step that ran (its `step` line) and did not
+# say its fact is FAILED, as the agent says each at the step's end (#232's
+# review). Each entry: step, kind, [(fact, its words, which number)], what
+# was done.
 PROPS = ['set', None, 'inherited', None]
 STEP_LOOKS = (('members', 'set', [('space_none', [None], 0)], 'set to none'),
               ('properties', 'set', [('properties', PROPS, 0)], 'set'),
@@ -1138,6 +1141,10 @@ def pause_premise(out, looks):
     if pending:
         bad.append(f'{len(pending)} {pending[0]}: points paused after the last look of a step')
     allowed = {(step, kind) for step, kind, *_ in STEP_LOOKS}
+    ran = {name for name, *_x in steps(out, RESTORE_STEPS)[0]}
+    unsaid = sorted({(step, fact) for step, _k, counts, _v in STEP_LOOKS for fact, words, _i in counts
+                     if step in ran and fact_numbers(out, fact, words) is None})
+    bad += [f'the {step} step ran and the agent did not say fact {fact}' for step, fact in unsaid]
     for (step, kind), n in sorted(within.items()):
         if (step, kind) not in allowed:
             bad.append(f'{n} {kind}: points paused in the {step} step, which has none')

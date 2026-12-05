@@ -502,6 +502,10 @@ class JudgeTests(unittest.TestCase):
             rc.read_t(lambda fn: files[fn])
 
 
+# The facts the members and rollback steps say when they ran (restore/run.rs).
+STEP_FACTS = 'fact space_none 0\nfact space_set 0\nfact limits_returned 0\n'
+
+
 def generic_out(nset=0, ninh=0, points=None, nspace=None):
     """A restore's stdout as the agent prints it, paused at each point;
     `fact space_set NSPACE` where NSPACE is given."""
@@ -631,6 +635,23 @@ class PauseTests(unittest.TestCase):
                 got = rc.pause_premise(o, looks_for(o))
                 self.assertTrue(any('rollback step' in b and 'space_set + limits_returned' in b for b in got),
                                 (why, got))
+
+    def test_pause_premise_requires_the_fact_of_a_step_that_ran(self):
+        # #232's review: a step that ran, with no pause in it and no fact,
+        # counted 0 and passed.
+        rp = list(rc.RESTORE_POINTS)
+        stepped = ''.join(f'step {n} {i} {i}\n' for i, n in enumerate(rc.RESTORE_STEPS))
+        out = generic_out(points=rp) + stepped + STEP_FACTS
+        self.assertEqual(rc.pause_premise(out, looks_for(out)), [])
+        for fact, step in (('space_none', 'members'), ('space_set', 'rollback'), ('limits_returned', 'rollback'),
+                           ('properties', 'properties')):
+            with self.subTest(fact=fact):
+                o = ''.join(ln + '\n' for ln in out.splitlines() if not ln.startswith(f'fact {fact} '))
+                self.assertIn(f'the {step} step ran and the agent did not say fact {fact}',
+                              rc.pause_premise(o, looks_for(o)))
+        skipped = ''.join(f'step {n} {i} {i}\n' for i, n in enumerate(rc.RESTORE_STEPS) if n != 'rollback')
+        o = generic_out(points=rp) + skipped + 'fact space_none 0\n'
+        self.assertEqual([b for b in rc.pause_premise(o, looks_for(o)) if 'did not say' in b], [])
 
     def test_agent_facts(self):
         out = ('fact limits_received 2\nfact free_wait 120\nfact free_wait 3400\n'
@@ -1104,7 +1125,7 @@ class LinesTests(unittest.TestCase):
 
     def restore_run(self, **kw):
         out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.RESTORE_STEPS))
-        out += 'fact logs_removed 1 900\nfact mounted_early 0\n' + generic_out()
+        out += 'fact logs_removed 1 900\nfact mounted_early 0\n' + generic_out() + STEP_FACTS
         r = {'rc': 0, 'out': out, 'err': '', 'looks': looks_for(out), 'seen': seen_restore(facts()),
              'manifest': manifest_bytes(AT_T)}
         r['seen']['alt'] = '/alt'
@@ -1641,7 +1662,7 @@ class MainTests(unittest.TestCase):
                                            ('rcvoff', 'mountpoint', '/o'), ('rcvoff', 'canmount', 'off'),
                                            ('rcvn', 'snapshot_limit', 'none'))))
         out = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.RESTORE_STEPS))
-        out += 'fact logs_removed 0\nfact mounted_early 0\n' + generic_out()
+        out += 'fact logs_removed 0\nfact mounted_early 0\n' + generic_out() + STEP_FACTS
         bout = ''.join(f'step {s} {i * 10} {i * 10 + 5}\n' for i, s in enumerate(rc.BROWSE_STEPS))
         bout += 'fact logs_removed 0\n'
         node_a = rc.mount_rows(MOUNTS_A)
