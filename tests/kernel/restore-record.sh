@@ -565,7 +565,9 @@ restore_escape() {
 # zfs mount take it. Beside it, for the browse of the heads (--head),
 # hf/c's place is a file in hf, and hl/c's a dangling link in hl; in the
 # mount order both come after dd/c. The children are made with -u and
-# never mounted on node A. What the runs must do is restore_check.py's
+# never mounted on node A; dd/c's place by text, DD/m, is a directory of
+# dd, since a browse of the heads mounts dd read-only and cannot make it
+# (run 47472876063). What the runs must do is restore_check.py's
 # case_lines.
 restore_dotdot() {
     local got
@@ -576,6 +578,7 @@ restore_dotdot() {
     mkdir "$MNT/esc/b" || rig_error "mkdir of $MNT/esc/b failed"
     z 60 zfs create "$POOL/dd"
     ln -s "$ESC_HOST/sub" "$MNT/dd/l" || rig_error "the link $MNT/dd/l failed"
+    mkdir "$MNT/dd/m" || rig_error "mkdir of $MNT/dd/m failed"
     z 60 zfs create -u -o mountpoint="$MNT/dd/l/../m" "$POOL/dd/c"
     z 60 zfs create "$POOL/hf"
     z 60 zfs create -u "$POOL/hf/c"

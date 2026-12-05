@@ -61,9 +61,9 @@ is "publish_case: the publish, its snapshot from the trace, node B's row, the ca
     "acmd CASE_T=\$(awk snaprow printf "
 is "publish_case: a publish that fails or that node B does not find is a verdict, and no run follows" \
     "$(body_of publish_case | grep -cE '^        verdict "publish_\$c" |^        CASE_T=""$')" 4
-is "restore_dotdot: esc/b a directory again, dd/l a link to the host's sub, dd/c at DD/l/../m, hf/c a file, hl/c a dangling link, all unmounted, before the publish" \
-    "$(order_of restore_dotdot '^    (rm -- "\$MNT/esc/b"|mkdir "\$MNT/esc/b"|ln -s|z 60 zfs create|: > "\$MNT/hf/c"|got=|publish_case|    restore_run)')" \
-    "rm mkdir z ln z z z : z z ln got=\$(zfs publish_case restore_run restore_run "
+is "restore_dotdot: esc/b a directory again, dd/l a link to the host's sub, DD/m a directory, dd/c at DD/l/../m, hf/c a file, hl/c a dangling link, all unmounted, before the publish" \
+    "$(order_of restore_dotdot '^    (rm -- "\$MNT/esc/b"|mkdir "\$MNT/(esc/b|dd/m)"|ln -s|z 60 zfs create|: > "\$MNT/hf/c"|got=|publish_case|    restore_run)')" \
+    "rm mkdir z ln mkdir z z z : z z ln got=\$(zfs publish_case restore_run restore_run "
 is "restore_dotdot: the children as made, or the rig's error" \
     "$(body_of restore_dotdot | grep -cE '^    \[ "\$got" = "\$MNT/dd/l/\.\./m no \$MNT/hf/c no \$MNT/hl/c no " \]|^        \|\| rig_error "the dotdot case.s children are not as made')" 2
 is "restore_dotdot: the restore into skzg, the browse of the heads into skzh, neither paused" \
