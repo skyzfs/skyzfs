@@ -77,7 +77,7 @@ is "restore_heads: nl/c set to NL/x, hf/c a file, hl/c a dangling link, the four
     "$(order_of restore_heads '^    (z 60 zfs (create|set)|: > "\$MNT/hf/c"|ln -s|got=|publish_case|    restore_run)')" \
     "z z z : z z ln got=\$(zfs publish_case restore_run "
 is "restore_heads: the children as made, the browse of the heads not paused" \
-    "$(body_of restore_heads | grep -cE '^    \[ "\$got" = "\$MNT/dd/m yes \$MNT/nl/x yes \$MNT/hf/c no \$MNT/hl/c no " \] \\$|^        restore_run head-hd browse skzh "\$CASE_T" --head$|^        : > "\$CDIR/points-head-hd.txt"$')" 3
+    "$(body_of restore_heads | grep -cE '^    \[ "\$got" = "\$MNT/dd/m yes \$MNT/hf/c no \$MNT/hl/c no \$MNT/nl/x yes " \] \\$|^        restore_run head-hd browse skzh "\$CASE_T" --head$|^        : > "\$CDIR/points-head-hd.txt"$')" 3
 is "restore_escape: esc/b a link to the host's directory, ein/c a relative link to real" \
     "$(body_of restore_escape | grep -cE '^    ln -s "\$ESC_HOST" "\$MNT/esc/b"|^    ln -s real "\$MNT/ein/c"|^    z 60 zfs unmount "\$POOL/(esc/b|ein/c)"$')" 4
 is "restore_escape: the restore into skze, the browse into skzf, neither paused, and the host's directory empty first" \

@@ -633,9 +633,10 @@ restore_heads() {
     z 60 zfs create "$POOL/hl"
     z 60 zfs create -u "$POOL/hl/c"
     ln -s "$WORK/dd-nowhere" "$MNT/hl/c" || rig_error "the link $MNT/hl/c failed"
-    got=$(zfs get -H -o value mountpoint,mounted "$POOL/dd/c" "$POOL/nl/c" "$POOL/hf/c" "$POOL/hl/c" \
+    # zfs get lists the datasets by name, not in the order given.
+    got=$(zfs get -H -o value mountpoint,mounted "$POOL/dd/c" "$POOL/hf/c" "$POOL/hl/c" "$POOL/nl/c" \
         | tr '\n' ' ') || rig_error "zfs get of the heads case's children failed"
-    [ "$got" = "$MNT/dd/m yes $MNT/nl/x yes $MNT/hf/c no $MNT/hl/c no " ] \
+    [ "$got" = "$MNT/dd/m yes $MNT/hf/c no $MNT/hl/c no $MNT/nl/x yes " ] \
         || rig_error "the heads case's children are not as made: $got"
     publish_case hd
     if [ -n "$CASE_T" ]; then
