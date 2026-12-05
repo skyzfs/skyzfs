@@ -99,6 +99,15 @@ class UndoTests(unittest.TestCase):
         self.assertEqual(rk.judge_undo(r, 'restore', 'step:import', 'begun'), [])
         self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:log', 'log-add'), [], 'state, and no labelclear')
 
+    def test_the_wrapper_shells_line_after_it(self):
+        r = killed('restore', 'step:log')
+        r['err'] += 'Killed\n'
+        self.assertEqual(rk.judge_killed(r, 'restore', 'step:log')[0], [])
+        r['err'] = f'{rk.KILL_LINE.format(point="step:log")}\nKilled\nKilled\n'
+        self.assertNotEqual(rk.judge_killed(r, 'restore', 'step:log')[0], [], 'only the one line is the shell\'s')
+        r['err'] = 'skyzfs-agent: step x\nKilled\n'
+        self.assertNotEqual(rk.judge_killed(r, 'restore', 'step:log')[0], [], 'no kill line')
+
     def test_each_fault(self):
         faults = {
             'no undo': {'out': 'fact record begun 1\n'},

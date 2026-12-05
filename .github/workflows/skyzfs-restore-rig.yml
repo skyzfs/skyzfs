@@ -74,8 +74,8 @@ on:
         description: "the commit or branch whose contrib/skyzfs-reguid is built (the GUID tool). Empty: the checkout"
         default: ""
       kill_courses:
-        description: "the kill courses (M3.5b, tests/kernel/restore_kill.py): pr (a pull request's set), all, none, or course keys separated by spaces"
-        default: "pr"
+        description: "the kill courses (M3.5b, tests/kernel/restore_kill.py): all (the default: 31 courses), pr (13 of them), none, or course keys separated by spaces"
+        default: "all"
   pull_request:
     paths:
       - tests/kernel/restore*
@@ -177,7 +177,7 @@ jobs:
       matrix:
         image: ${{ fromJSON(needs.plan.outputs.images) }}
     env:
-      KILL_COURSES: ${{ inputs.kill_courses || 'pr' }}
+      KILL_COURSES: ${{ inputs.kill_courses || 'all' }}
       # Empty: the checkout's own contrib/skyzfs-reguid (the lead's ruling on #232's D4).
       TOOL_REF: ${{ inputs.tool_ref || '' }}
       AGENT_REF: ${{ inputs.agent_ref || '' }}
