@@ -1105,6 +1105,26 @@ class StraceTests(unittest.TestCase):
         self.assertEqual(v, 'FAILED')
         self.assertIn('hold no open of /dev/clone', d)
 
+    def test_line_worst(self):
+        """rec_c_tool over the two runs: a failure outranks a run that
+        could not be judged (#232's third look)."""
+        self.assertEqual(rc.line_worst(['ok', 'ok']), 'ok')
+        self.assertEqual(rc.line_worst(['ok', 'ERROR']), 'ERROR')
+        self.assertEqual(rc.line_worst(['ERROR', 'FAILED']), 'FAILED')
+        self.assertEqual(rc.line_worst(['FAILED', 'ERROR']), 'FAILED')
+        self.assertEqual(rc.line_worst(['ok', 'NA']), 'ERROR', 'only ok counts as ok')
+        self.assertEqual(rc.line_worst([]), 'ERROR')
+
+    def test_main_takes_both_runs_through_the_two_functions(self):
+        """main's rec_c_tool and ctl_c_tool are line_worst and
+        control_worst over the two runs, not an expression of their own
+        (#232's third look)."""
+        with open(rc.__file__) as fh:
+            src = fh.read()
+        self.assertEqual(src.count("('rec_c_tool', line_worst([v for v, _d in tool])"), 1)
+        self.assertEqual(src.count("('ctl_c_tool', control_worst([v for v, _d in ctl])"), 1)
+        self.assertNotIn("any(v == 'FAILED' for v, _d in", src)
+
     def test_control_worst(self):
         """A miss outranks a control that could not be made (#232's second
         look)."""
@@ -1261,8 +1281,11 @@ def case_run(case, label):
         err = f'skyzfs-agent: refused: {words}\nskyzfs-agent: To clean up after a restore that did not end done: ...\n'
     elif kind == 'head':
         code = 0
-        out = ('fact browse_unplaced skzcut/hf/c no place at /r: Not a directory (os error 20)\n'
-               'fact browse_unplaced skzcut/hl/c /r/x: a dangling symbolic link\nfact mounted 3\n')
+        # As run 47493926371 wrote them.
+        out = ('fact browse_unplaced skzcut/hf/c error:_cannot_resolve_/r/skzcut/hf/c:_/r/skzcut/hf/c:_'
+               'not_a_directory\n'
+               'fact browse_unplaced skzcut/hl/c error:_cannot_resolve_/r/skzcut/hl/c:_/r/skzcut/hl/nowhere:_'
+               'a_dangling_symbolic_link:_No_such_file_or_directory_(os_error_2)\nfact mounted 3\n')
     else:
         member, place, to = (('esc/b', '/esc/b', '/w/esc-host') if case == 'esc'
                              else ('dd/c', '/dd/l/../m', '/w/dd-host/m'))
@@ -1441,9 +1464,23 @@ class CaseTests(unittest.TestCase):
                                                              for s, p, o in m]),
             'dd/c not mounted': mounts_plant(lambda m: m[:2]),
             'a host entry': lambda r: r.__setitem__(5, r[5] + 'entry\tm\n'),
+            # The other guard (mount_read_only) skipped them: the resolver
+            # did not refuse (#232's third look).
+            'hf/c skipped by the mount': lambda r: r.__setitem__(6, r[6].replace(
+                'skzcut/hf/c error:_cannot_resolve_/r/skzcut/hf/c:_/r/skzcut/hf/c:_not_a_directory',
+                'skzcut/hf/c error:_no_place_at_/r/skzcut/hf/c:_File_exists_(os_error_17)')),
+            'hl/c skipped by the mount': lambda r: r.__setitem__(6, r[6].replace(
+                'skzcut/hl/c error:_cannot_resolve_', 'skzcut/hl/c error:_no_place_at_')),
+            'hf/c and hl/c reasons swapped': lambda r: r.__setitem__(6, r[6].replace(
+                'not_a_directory', 'X').replace('a_dangling_symbolic_link', 'not_a_directory').replace(
+                'X', 'a_dangling_symbolic_link')),
         }
         for name, plant in faults.items():
             self.assertNotEqual(self.judge('hd', 'head-hd', plant), [], name)
+
+    def test_unplaced_why(self):
+        self.assertEqual(rc.unplaced_why('fact browse_unplaced a/b why_it\nfact browse_unplaced c\nfact x a/z q\n'),
+                         {'a/b': 'why_it', 'c': ''})
 
     def test_unplaced(self):
         self.assertEqual(rc.unplaced('fact browse_unplaced a/b why it\nfact browse_unplaced c\nfact x a/z\n'
