@@ -73,6 +73,9 @@ on:
       tool_ref:
         description: "the commit or branch whose contrib/skyzfs-reguid is built (the GUID tool). Empty: the checkout"
         default: ""
+      kill_courses:
+        description: "the kill courses (M3.5b, tests/kernel/restore_kill.py): pr (a pull request's set), all, none, or course keys separated by spaces"
+        default: "pr"
   pull_request:
     paths:
       - tests/kernel/restore*
@@ -140,6 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: python3 tests/kernel/test_restore_check.py -v
+      - run: python3 tests/kernel/test_restore_kill.py -v
       - run: bash tests/kernel/test_restore_record.sh
 
   plan:
@@ -167,12 +171,13 @@ jobs:
     name: restore and browse beside node A, ${{ matrix.image }}
     needs: plan
     runs-on: ${{ matrix.image }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         image: ${{ fromJSON(needs.plan.outputs.images) }}
     env:
+      KILL_COURSES: ${{ inputs.kill_courses || 'pr' }}
       # Empty: the checkout's own contrib/skyzfs-reguid (the lead's ruling on #232's D4).
       TOOL_REF: ${{ inputs.tool_ref || '' }}
       AGENT_REF: ${{ inputs.agent_ref || '' }}
@@ -292,7 +297,7 @@ jobs:
       - name: Publish from a later cut, then restore and browse beside node A
         run: |
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
-            CUT_AGENT="$AGENT_BIN" \
+            CUT_AGENT="$AGENT_BIN" KILL_COURSES="$KILL_COURSES" \
             CUT_LAUNCHER="$LAUNCHER" CUT_REGUID="$REGUID" CUT_CLONE_SKYZFSD="$CLONE_SKYZFSD" \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
             SKZ_S3_ENDPOINT=http://127.0.0.1:9000 \

@@ -101,6 +101,7 @@ jobs:
       - run: python3 tests/kernel/test_nodeb_check.py
       - run: python3 tests/kernel/test_agent_check.py
       - run: python3 tests/kernel/test_restore_check.py
+      - run: python3 tests/kernel/test_restore_kill.py
       - run: python3 tests/kernel/test_cache_check.py
       - run: python3 tests/kernel/test_clone_check.py
       - run: python3 tests/kernel/test_reguid_check.py
