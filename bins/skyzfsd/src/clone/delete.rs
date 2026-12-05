@@ -505,7 +505,7 @@ async fn head_and_row<R: RefStore>(
         if let Some(head) = &head {
             ops.push(RefOp::CasRef {
                 name: "head".into(),
-                expected: Some(head.clone()),
+                expected: Some(*head),
                 new_commit: None,
             });
         }
