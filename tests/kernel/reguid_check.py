@@ -59,9 +59,11 @@ is imported under a sync-write load, on loop devices of 512-byte or
   descriptors 0, 1 and 2 alone, each a pipe or the null device (the
   launcher's allow-list closed 3); an empty environment; SIGKILL as its
   parent-death signal; the loopback device alone, down (a network
-  namespace of its own). A verdict on the launcher; a probe that did
-  not run or printed no line of one of these is ERROR. Not shown here:
-  the IPC namespace, and the launcher's refusals (launcher_tests). Before
+  namespace of its own); a System V message queue that the rig made on
+  the host (`reguid-probe ipc-make`) not seen (an IPC namespace of its
+  own). A verdict on the launcher; a probe that did not run or printed
+  no line of one of these is ERROR. Not shown here: the launcher's
+  refusals (launcher_tests). Before
   M3.5 the rig made this isolation itself (a chroot), and the line was
   its premise.
 - launcher_tests: the launcher's own tests, run as root by the workflow
@@ -72,9 +74,10 @@ is imported under a sync-write load, on loop devices of 512-byte or
   (launcher-tests.count) passed: FAILED when one failed or fewer
   passed, ERROR when they did not build or run (#232's review, D6).
 - ctl_isolation: the same probe run on the host as root, without the
-  launcher, with the same descriptor 3: the judge of launch_isolation
-  must find it wrong on each of CTL_ISOLATION (CAUGHT), so that each
-  of those items is shown able to fail.
+  launcher, with the same descriptor 3 and the queue: the judge of
+  launch_isolation must find it wrong on each of CTL_ISOLATION
+  (CAUGHT), so that each of those items is shown able to fail. Not
+  among them: groups (root on the host may have none).
 - probe_lost (rig): no `[LOST N EVENTS]` line in the trace (D2); with
   one, the probe's lines are ERROR.
 - tool_args (rig): no output of config or run, the control's included,
@@ -506,7 +509,7 @@ FDS_ALLOWED = {0, 1, 2}
 FD_KINDS = ('pipe', 'chr:1:3')
 # What ctl_isolation, the probe on the host without the launcher, must be
 # caught on: each item the launcher makes and the host does not have.
-CTL_ISOLATION = ('caps', 'env', 'fds', 'netifs', 'nnp', 'opens', 'pdeathsig', 'pid', 'uid')
+CTL_ISOLATION = ('caps', 'env', 'fds', 'gid', 'ipc', 'netifs', 'nnp', 'opens', 'pdeathsig', 'pid', 'root', 'uid')
 
 
 def probe(text, ids):
@@ -517,7 +520,7 @@ def probe(text, ids):
     host path), pid (1, its parent outside: 0), uid and gid (the tool's,
     real, effective and saved), groups (none), fds (FDS_ALLOWED, each of
     FD_KINDS), env (empty), pdeathsig (SIGKILL, 9), netifs (lo alone,
-    down)."""
+    down), ipc (the rig's System V queue on the host not seen)."""
     why, bad = [], []
     got = {}
     opened, fds, sets = [], {}, {}
@@ -549,7 +552,10 @@ def probe(text, ids):
             got[k] = tuple(f[1:])
         elif k == 'netifs' and len(f) == 2:
             got['netifs'] = f[1].split(',')
-    for k in ('root', 'nnp', 'opens', 'pid', 'uid', 'gid', 'groups', 'fds', 'env', 'pdeathsig', 'netifs'):
+        elif k == 'ipc_queue' and len(f) == 2 and f[1] in ('present', 'absent'):
+            got['ipc_queue'] = f[1]
+    for k in ('root', 'nnp', 'opens', 'pid', 'uid', 'gid', 'groups', 'fds', 'env', 'pdeathsig', 'netifs',
+              'ipc_queue'):
         if k not in got:
             why.append('no %s line' % k)
     missing = [k for k in CAP_SETS if k not in sets]
@@ -588,8 +594,10 @@ def probe(text, ids):
         bad.append(('pdeathsig', 'death signal %d, not SIGKILL' % got['pdeathsig']))
     if got['netifs'] != ['lo:down']:
         bad.append(('netifs', 'network devices %s, not lo alone and down' % ','.join(got['netifs'])))
+    if got['ipc_queue'] != 'absent':
+        bad.append(('ipc', 'the host\'s System V queue seen: not an IPC namespace of its own'))
     return why, bad, ('root %s; %s empty; no_new_privs 1; no host path opens; pid 1 ppid 0; uid and gid %d:%d, '
-                      'no groups; fds %s; no environment; death signal 9; lo down alone'
+                      'no groups; fds %s; no environment; death signal 9; lo down alone; the host\'s queue unseen'
                       % (','.join(got['root']), ' '.join(CAP_SETS), ids[0], ids[1],
                          ' '.join('%d %s' % kv for kv in sorted(fds.items()))))
 

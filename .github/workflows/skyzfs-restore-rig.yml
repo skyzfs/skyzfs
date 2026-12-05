@@ -71,8 +71,8 @@ on:
         description: "build skyzfs-agent, skyzfs-reguid-launch and the clone's skyzfsd from this commit (40 hex digits) and not from the checkout. Empty: the checkout"
         default: ""
       tool_ref:
-        description: "the commit or branch whose contrib/skyzfs-reguid is built (the GUID tool)"
-        default: 82754340c8398335d76344b11caae2512b62b825
+        description: "the commit or branch whose contrib/skyzfs-reguid is built (the GUID tool). Empty: the checkout"
+        default: ""
   pull_request:
     paths:
       - tests/kernel/restore*
@@ -94,6 +94,8 @@ on:
       - bins/skyzfs-agent/**
       - crates/skyzfs-agent/**
       - bins/skyzfs-reguid-launch/**
+      # The GUID tool, built from the checkout unless tool_ref names one.
+      - contrib/skyzfs-reguid/**
       - bins/skyzfs-nodeb/**
       - bins/skyzfsd/**
       - crates/skyzfs-upload/**
@@ -171,7 +173,8 @@ jobs:
       matrix:
         image: ${{ fromJSON(needs.plan.outputs.images) }}
     env:
-      TOOL_REF: ${{ inputs.tool_ref || '82754340c8398335d76344b11caae2512b62b825' }}
+      # Empty: the checkout's own contrib/skyzfs-reguid (the lead's ruling on #232's D4).
+      TOOL_REF: ${{ inputs.tool_ref || '' }}
       AGENT_REF: ${{ inputs.agent_ref || '' }}
     steps:
       - uses: actions/checkout@v6
@@ -211,13 +214,13 @@ jobs:
             exit 2
           fi
           uname -r; sudo zfs version
-          echo "tool_ref $TOOL_REF at $(git -C tool-src rev-parse HEAD)" | tee restore-out/tool-ref.txt
+          echo "tool_ref ${TOOL_REF:-the checkout} at $(git -C tool-src rev-parse HEAD)" | tee restore-out/tool-ref.txt
       - name: Build the GUID tool
         run: |
           b="$RUNNER_TEMP/reguid-build"
           if ! bash tool-src/contrib/skyzfs-reguid/build.sh "$b" > restore-out/tool-build.txt 2>&1 || [ ! -x "$b/skyzfs-reguid" ]; then
             { echo "## Restore rig: the rig's own error, not a verdict"; echo
-              echo "The GUID tool did not build from tool_ref \`$TOOL_REF\`. The tail of each log:"; echo
+              echo "The GUID tool did not build from tool_ref \`${TOOL_REF:-the checkout}\`. The tail of each log:"; echo
               for f in restore-out/tool-build.txt "$b/configure.log" "$b/make.log" "$b/link.log"; do
                 [ -s "$f" ] || continue
                 echo "$(basename "$f"):"; echo '```'; tail -n 30 "$f"; echo '```'

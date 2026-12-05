@@ -6,9 +6,9 @@ name: skyzfs-reguid-rig
 # imported and writing to its log, and no device of the original is
 # opened or written.
 #
-# Step 1 builds the tool from `tool_ref` (build.sh, OpenZFS 2.4.1 at a
-# pinned digest) and runs its userland trials (trials.sh, nine cases,
-# with its own negative controls); no kernel module. Step 2
+# Step 1 builds the tool from `tool_ref`, by default the checkout's
+# (build.sh, OpenZFS 2.4.1 at a pinned digest), and runs its userland
+# trials (trials.sh, with its own negative controls); no kernel module. Step 2
 # (tests/kernel/reguid-rig.sh) does it on the kernel: the tool run
 # through the agent's launcher (bins/skyzfs-reguid-launch, M3.5, built
 # from `agent_ref`) under strace and an ftrace block probe, after a
@@ -39,6 +39,8 @@ on:
       - tests/kernel/test_reguid*
       - tests/kernel/blktrace.sh
       - bins/skyzfs-reguid-launch/**
+      - contrib/skyzfs-reguid/**
+      - crates/skyzfs-agent/**
       - tests/lib/lim.sh
       - tests/lib/net-try.sh
       - tests/lib/apt-fallback.sh
@@ -46,8 +48,8 @@ on:
   workflow_dispatch:
     inputs:
       tool_ref:
-        description: "the commit or branch whose contrib/skyzfs-reguid is built"
-        default: 82754340c8398335d76344b11caae2512b62b825
+        description: "the commit or branch whose contrib/skyzfs-reguid is built (the GUID tool). Empty: the checkout"
+        default: ""
       agent_ref:
         description: "build skyzfs-reguid-launch from this commit (40 hex digits) and not from the checkout. Empty: the checkout"
         default: ""
@@ -62,6 +64,8 @@ on:
       # What reguid-rig.sh sources or the jobs run (the review of #224, S6).
       - tests/kernel/blktrace.sh
       - bins/skyzfs-reguid-launch/**
+      - contrib/skyzfs-reguid/**
+      - crates/skyzfs-agent/**
       - tests/lib/lim.sh
       - tests/lib/net-try.sh
       - tests/lib/apt-fallback.sh
@@ -92,7 +96,8 @@ jobs:
         image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
         sector: [512, 4096]
     env:
-      TOOL_REF: ${{ inputs.tool_ref || '82754340c8398335d76344b11caae2512b62b825' }}
+      # Empty: the checkout's own contrib/skyzfs-reguid (the lead's ruling on #232's D4).
+      TOOL_REF: ${{ inputs.tool_ref || '' }}
     steps:
       - uses: actions/checkout@v6
       - name: The tool's sources
@@ -116,7 +121,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
           sudo modprobe zfs
           uname -r; sudo zfs version; uname -m
-          echo "tool_ref $TOOL_REF at $(git -C tool-src rev-parse HEAD)" | tee reguid-out/tool-ref.txt
+          echo "tool_ref ${TOOL_REF:-the checkout} at $(git -C tool-src rev-parse HEAD)" | tee reguid-out/tool-ref.txt
       - name: Build the tool
         id: build
         run: |
@@ -124,7 +129,7 @@ jobs:
           start=$(date +%s)
           if ! bash tool-src/contrib/skyzfs-reguid/build.sh "$b" > reguid-out/build.txt 2>&1; then
             { echo "## skyzfs-reguid on ${{ matrix.image }}: the build failed"; echo
-              echo "tool_ref \`$TOOL_REF\`. The tail of each log:"; echo
+              echo "tool_ref \`${TOOL_REF:-the checkout}\`. The tail of each log:"; echo
               for f in reguid-out/build.txt "$b/configure.log" "$b/make.log" "$b/link.log"; do
                 [ -s "$f" ] || continue
                 echo "$(basename "$f"):"; echo '```'; tail -n 30 "$f"; echo '```'

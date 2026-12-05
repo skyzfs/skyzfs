@@ -54,7 +54,8 @@
 # files from the workflow, config.rc/.txt, run.rc/.txt, strace/,
 # probe.rc/.txt (the probe through the launcher), neg-probe.rc/.txt (the
 # probe without it, ctl_isolation's control), tool-ids.txt (the UID:GID
-# the launcher was given), layout.txt (SECTOR,
+# the launcher was given), ipc-make.txt and ipc-remove.txt (the
+# probe's queue on the host), layout.txt (SECTOR,
 # each loop device's logical sector size, the pool's ashifts),
 # ftrace.txt, events-N.txt, iostat-N.txt, load-N.txt (N: 0 before the
 # copy, 1 after the tool, 2 after the clone's scrub), status-*.txt,
@@ -282,12 +283,18 @@ piped() { "$@" < /dev/null 2>&1 | cat; }
 # is ctl_isolation's control (neg-probe.txt): each item the launcher
 # makes must be seen wrong there.
 printf '%s\n' "$TOOL_IDS" > "$OUT/tool-ids.txt"
+# A System V message queue on the host, which the probe must not see
+# through the launcher (an IPC namespace of its own) and must see
+# without it.
+"$PROBE" ipc-remove > /dev/null 2>&1 || true
+"$PROBE" ipc-make > "$OUT/ipc-make.txt" 2>&1 || rig_error "the probe's queue on the host: $(cat "$OUT/ipc-make.txt")"
 lim 120 piped "$LAUNCHER" "$TOOL_IDS" "$PROBE" "$D_CLONE" "$WORK/config" "$pool_guid" "$new_guid" "$NEW_NAME" \
     > "$OUT/probe.txt" 2>&1 3< "$WORK"
 echo $? > "$OUT/probe.rc"
 lim 120 piped "$PROBE" run /config "$D_CLONE" "$pool_guid" "$new_guid" "$NEW_NAME" \
     > "$OUT/neg-probe.txt" 2>&1 3< "$WORK"
 echo $? > "$OUT/neg-probe.rc"
+"$PROBE" ipc-remove > "$OUT/ipc-remove.txt" 2>&1 || rig_error "removing the probe's queue: $(cat "$OUT/ipc-remove.txt")"
 blktrace_mark "reguid-rig: run"
 # The launcher forks the tool as the first process of a PID namespace of
 # its own, which execs /reguid after the pivot_root: reguid_check.py's

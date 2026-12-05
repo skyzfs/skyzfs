@@ -25,6 +25,13 @@
  *   pdeathsig N         PR_GET_PDEATHSIG
  *   netifs NAME:up|down,...  the network devices it sees (if_nameindex,
  *                       SIOCGIFFLAGS)
+ *   ipc_queue present|absent  whether the System V message queue of key
+ *                       IPC_KEY, which the rig makes on the host first
+ *                       (`reguid-probe ipc-make`), is seen: absent in an
+ *                       IPC namespace of its own
+ *
+ * `reguid-probe ipc-make` makes that queue and `reguid-probe ipc-remove`
+ * removes it, on the host; each exits 0 when it did.
  *
  * The Cap lines have /proc/PID/status's form, which the check reads.
  * Built static (gcc -static): the root holds no library. Exit 0 when
@@ -39,6 +46,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/ipc.h>
+#include <sys/msg.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -49,13 +58,31 @@
 
 extern char **environ;
 
+/* "SKZQ": the rig's queue, made on the host before the probe runs. */
+#define IPC_KEY ((key_t)0x534b5a51)
+
 /* Host paths the namespace must not hold: none should open. */
 static const char *const OPENS[] = {"/proc/self/status", "/sys/kernel", "/dev/null",
                                     "/etc/passwd", "/bin/sh", "/tmp"};
 
-int main(void)
+int main(int argc, char **argv)
 {
     int rc = 0;
+    if (argc == 2 && strcmp(argv[1], "ipc-make") == 0) {
+        if (msgget(IPC_KEY, IPC_CREAT | IPC_EXCL | 0600) < 0) {
+            printf("ipc-make failed: msgget: %s\n", strerror(errno));
+            return 1;
+        }
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "ipc-remove") == 0) {
+        int q = msgget(IPC_KEY, 0);
+        if (q < 0 || msgctl(q, IPC_RMID, NULL) < 0) {
+            printf("ipc-remove failed: %s\n", strerror(errno));
+            return 1;
+        }
+        return 0;
+    }
     struct statvfs sv;
     if (statvfs("/", &sv) == 0) {
         printf("root %s%s%s%s\n", (sv.f_flag & ST_RDONLY) ? "ro" : "rw",
@@ -205,5 +232,13 @@ int main(void)
         if_freenameindex(ifs);
     if (sk >= 0)
         close(sk);
+    if (msgget(IPC_KEY, 0) >= 0)
+        printf("ipc_queue present\n");
+    else if (errno == ENOENT)
+        printf("ipc_queue absent\n");
+    else {
+        printf("ipc_queue failed: msgget: %s\n", strerror(errno));
+        rc = 1;
+    }
     return rc;
 }

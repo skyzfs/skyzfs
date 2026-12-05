@@ -100,13 +100,13 @@ def caps(bnd=0, prm=0, eff=0, inh=0, amb=0):
 # pivot_root are not the tool's.
 def probe_text(root='rw,nosuid,nodev', nnp=1, opened=(), pid='1 ppid 0', uid='65533 65533 65533',
                gid='65533 65533 65533', groups=0, fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe')), env=0,
-               pdeathsig=9, netifs='lo:down', **kw):
+               pdeathsig=9, netifs='lo:down', ipc='absent', **kw):
     """The probe's lines (reguid_probe.c), as through the launcher."""
     return ('root %s\n' % root + caps(**kw) + 'NoNewPrivs:\t%d\n' % nnp
             + ''.join('opened %s\n' % o for o in opened) + 'opens %d\n' % len(opened)
             + 'pid %s\nuid %s\ngid %s\ngroups %d\n' % (pid, uid, gid, groups)
             + ''.join('fd %d %s\n' % f for f in fds) + 'fds %d\n' % len(fds)
-            + 'env %d\npdeathsig %d\nnetifs %s\n' % (env, pdeathsig, netifs))
+            + 'env %d\npdeathsig %d\nnetifs %s\nipc_queue %s\n' % (env, pdeathsig, netifs, ipc))
 
 
 # cargo test's output for the launcher's ignored tests, as the workflow keeps it.
@@ -123,7 +123,8 @@ LAUNCHER_TESTS = (
 # The probe on the host, as root, without the launcher: ctl_isolation's.
 HOST_PROBE = probe_text(root='rw', nnp=0, opened=('/proc/self/status', '/dev/null'), pid='3801 ppid 3790',
                         uid='0 0 0', gid='0 0 0', fds=((0, 'chr:1:3'), (1, 'pipe'), (2, 'pipe'), (3, 'dir')),
-                        env=31, pdeathsig=0, netifs='lo:up,eth0:up', bnd=FULL_CAPS, prm=FULL_CAPS, eff=FULL_CAPS)
+                        env=31, pdeathsig=0, netifs='lo:up,eth0:up', ipc='present', bnd=FULL_CAPS, prm=FULL_CAPS,
+                        eff=FULL_CAPS)
 
 
 def layout_text(sector='512', ss=None, ashift=('9', '9')):
@@ -711,7 +712,8 @@ class TestJudge(unittest.TestCase):
                   'fd 2 gone': dict(fds=((0, 'chr:1:3'), (1, 'pipe'))),
                   'fd chr': dict(fds=((0, 'chr:1:5'), (1, 'pipe'), (2, 'pipe'))),
                   'env': dict(env=1), 'pdeathsig': dict(pdeathsig=0),
-                  'netifs up': dict(netifs='lo:up'), 'netifs eth0': dict(netifs='lo:down,eth0:up')}
+                  'netifs up': dict(netifs='lo:up'), 'netifs eth0': dict(netifs='lo:down,eth0:up'),
+                  'ipc': dict(ipc='present')}
         for name, kw in plants.items():
             with self.subTest(plant=name):
                 f = Facts()
@@ -725,7 +727,8 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(lines['launch_isolation'],
                          ('ok', 'root rw,nosuid,nodev; CapBnd CapPrm CapEff CapInh CapAmb empty; no_new_privs 1; '
                                 'no host path opens; pid 1 ppid 0; uid and gid 65533:65533, no groups; '
-                                'fds 0 chr:1:3 1 pipe 2 pipe; no environment; death signal 9; lo down alone'))
+                                'fds 0 chr:1:3 1 pipe 2 pipe; no environment; death signal 9; lo down alone; '
+                                'the host\'s queue unseen'))
 
     def test_a_probe_that_did_not_run_or_said_too_little_is_the_rigs(self):
         text = probe_text()
@@ -733,9 +736,10 @@ class TestJudge(unittest.TestCase):
         cases = [('probe.txt', 'CapBnd:\t0\n'), ('probe.txt', text.replace('opens 0\n', '')),
                  ('probe.txt', 'root failed: statvfs: EPERM\n' + text),
                  ('probe.txt', ''.join(cut)), ('probe.rc', '3\n'), ('probe.txt', None), ('probe.rc', None)]
-        for k in ('CapAmb', 'CapInh', 'pid', 'uid', 'gid', 'groups', 'env', 'pdeathsig', 'netifs'):
+        for k in ('CapAmb', 'CapInh', 'pid', 'uid', 'gid', 'groups', 'env', 'pdeathsig', 'netifs', 'ipc_queue'):
             cases.append(('probe.txt', ''.join(ln for ln in text.splitlines(True) if not ln.startswith(k))))
         cases.append(('probe.txt', text.replace('netifs lo:down', 'netifs failed: if_nameindex: EPERM')))
+        cases.append(('probe.txt', text.replace('ipc_queue absent', 'ipc_queue failed: msgget: EACCES')))
         for name, t in cases:
             with self.subTest(name=name, text=t):
                 f = Facts()
@@ -813,13 +817,17 @@ class TestJudge(unittest.TestCase):
         rig's evidence (exit 1), and a control that did not run, ERROR."""
         _, lines, code = self.f.judge()
         self.assertEqual((lines['ctl_isolation'], code),
-                         (('CAUGHT', 'caught on caps env fds gid netifs nnp opens pdeathsig pid root uid'), 0))
+                         (('CAUGHT', 'caught on caps env fds gid ipc netifs nnp opens pdeathsig pid root uid'), 0))
         f = Facts()
         try:
             f.write('neg-probe.txt', HOST_PROBE.replace('fd 3 dir\n', '').replace('fds 4', 'fds 3'))
             _, lines, code = f.judge()
             self.assertEqual((lines['ctl_isolation'][0], code), ('MISSED', 1))
             self.assertIn('not on fds', lines['ctl_isolation'][1])
+            f.write('neg-probe.txt', HOST_PROBE.replace('ipc_queue present', 'ipc_queue absent'))
+            _, lines, code = f.judge()
+            self.assertEqual((lines['ctl_isolation'][0], code), ('MISSED', 1))
+            self.assertIn('not on ipc', lines['ctl_isolation'][1])
             self.assertIn('(EXPECTED CAUGHT)', lines['ctl_isolation'][1])
         finally:
             f.close()
