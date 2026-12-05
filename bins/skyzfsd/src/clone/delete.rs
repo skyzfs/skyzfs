@@ -7,23 +7,42 @@
 //! clone base, its commits and segments, its lease row where it was
 //! served, and the pin `clone:<name>` on a snapshot of its source with
 //! that pin's row ([`super::pin_holder`], `skyzfs_upload::publish::pin_row_key`).
-//! The delete takes away the head with the row, the clone base, the
-//! superblock and every pin `clone:<name>` on the source with its row,
+//! The delete takes away the head with the row, the superblock, the
+//! clone base and every pin `clone:<name>` on the source with its row,
 //! in that order ([`delete`]). Its commits and segments are left in the
 //! bucket: nothing in this version removes them (left to retention, M3
-//! notes L4). The lease row is kept, released or run out as it was, so
-//! that the epochs of the name only grow: a daemon that serves the name
-//! again takes the lease at a newer epoch, and one that served the
-//! deleted clone is fenced. `skyzfsd clone` takes a name that has no
-//! head and a lease that is not live (`super::unserved_or_deleted`), so
-//! the name can be cloned again.
+//! notes L4). The lease row is kept, so that the epochs of the name only
+//! grow (the lead's ruling on #233's question 1). Kept as it was, it
+//! would not fence the daemon that served the deleted clone: a lease
+//! released or run out is renewed by its holder at its epoch
+//! (`skynbd_refs::RefStore::lease_renew`), until another holder takes
+//! it. So the delete takes the lease itself, under the holder
+//! [`HOLDER`], which moves it to a newer epoch, and lets it go at its
+//! end: from then on the daemon that served the clone can neither renew
+//! the lease nor commit under it, and a daemon that serves the name
+//! again takes it at a newer epoch still. Held by the delete, the lease
+//! also keeps a `serve` of the name from starting while the delete runs,
+//! and the head goes in a transaction fenced by it
+//! (`skynbd_refs::RefStore::transact_as`): it lands only while no other
+//! holder has taken the lease from the delete. The delete's holder has
+//! spaces in it, which no `--holder` may have (`crate::cli::check_holder`).
+//! `skyzfsd clone` takes a name whose lease the delete let go, with a
+//! head (the name cloned again since) or without, and a name with no
+//! head whose lease of another holder is not live; it refuses one whose
+//! lease the delete holds or did not let go
+//! (`super::unserved_or_deleted`).
 //!
 //! # The order, and a delete cut off
 //!
-//! The head goes first, in one transaction with the row: once it lands,
+//! The lease is taken first, where the name has a lease row (a clone
+//! never served has none, and nothing to fence). The head goes next, in
+//! one transaction with the row: once it lands,
 //! no engine opens the clone, and an upload of the clone's daemon is
-//! refused (its swap compares the head). The clone base and the
-//! superblock go next, then the pins. So until the clone's last object
+//! refused (its swap compares the head, and its lease is the delete's).
+//! The superblock and the clone base go next, in that order, so that a
+//! name left with a clone base and nothing else is one `create` refuses
+//! (a clone begun under it); then the pins, and the lease is let go
+//! last. So until the clone's last object
 //! is gone, its pin on the source is kept, and the source keeps the
 //! blocks the clone reads: a delete cut off at any point leaves at
 //! worst a pin without a clone, which keeps blocks and loses none (M3
@@ -32,13 +51,17 @@
 //! run on a name with nothing left it says so and exits 0: it is safe
 //! to run twice (the lead's addition to M3.5b's plan). The test hook
 //! `--kill-at` ([`DeleteStep`]) kills the daemon right after each step
-//! lands.
+//! lands. A delete cut off while it holds the lease leaves it live for
+//! [`LEASE_MS`]: the same command takes it up again (it is its own
+//! holder's), and `clone` and `serve` are refused meanwhile.
 //!
 //! # What is refused, with nothing deleted
 //!
 //! - A clone whose lease is live: a daemon serves it now, or did until
 //!   it was killed less than a lease's time ago ([`NotDeleted::InUse`]).
-//!   A released lease, or one run out, is not in the way.
+//!   A released lease, or one run out, is not in the way, nor a live one
+//!   of [`HOLDER`]: a delete cut off, or two at once, which are each
+//!   safe to run again.
 //! - A volume under the name that is not a clone of the source named:
 //!   a head with no clone base (a volume `create` made), a clone base
 //!   that names another volume, or, with no head, a superblock with no
@@ -59,15 +82,17 @@
 //! this version leaves one (a retire is refused while a pin holds the
 //! snapshot, and a pin's row goes with it).
 //!
-//! A delete and another command on the same name at the same time
-//! (a `clone`, a `serve`) are not guarded against beyond the head's
-//! compare: the operator runs one command on a name at a time.
+//! A delete and a `serve` of the same name at the same time are kept
+//! apart by the lease, where the name has a lease row. A delete and a
+//! `clone` of the same name at the same time are not guarded against
+//! beyond the head's compare: the operator runs one command on a name at
+//! a time.
 
 use std::collections::BTreeSet;
 
 use skynbd_engine::keys;
 use skynbd_format::{CloneBase, Codec as _};
-use skynbd_refs::{RefOp, RefStore, TxnOutcome};
+use skynbd_refs::{LeaseOutcome, RefOp, RefStore, TxnOutcome};
 use skynbd_store::ObjectStore;
 use skynbd_types::VolumeId;
 use skyzfs_upload::publish::{pin_row_key, snap_ref, PIN_ROW_PREFIX};
@@ -75,32 +100,46 @@ use skyzfs_upload::publish::{pin_row_key, snap_ref, PIN_ROW_PREFIX};
 use super::pin_holder;
 use crate::remote::Remote;
 
+/// The holder under which a delete takes the clone's lease, to move it
+/// to a newer epoch (the module's documentation). No daemon takes this
+/// name: a daemon's holder is its host's name and machine id, or what
+/// `--holder` says.
+pub const HOLDER: &str = "skyzfsd delete --clone";
+
+/// How long the delete's lease lasts: how long a delete killed while it
+/// holds the lease keeps a `serve` or a `clone` of the name away.
+pub const LEASE_MS: u64 = 60_000;
+
 /// A step of the delete, as `--kill-at` takes it (test hooks only):
 /// right after it lands, the daemon kills itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteStep {
+    /// The lease is taken, at a newer epoch.
+    Lease,
     /// The head and the row of the last upload are gone.
     Head,
-    /// The clone base is gone.
-    CloneBase,
     /// The superblock is gone.
     Superblock,
+    /// The clone base is gone.
+    CloneBase,
     /// The pins on the source and their rows are gone.
     Pins,
 }
 
 impl DeleteStep {
     /// Every step, in the order the delete takes them.
-    pub const ALL: [DeleteStep; 4] = [
+    pub const ALL: [DeleteStep; 5] = [
+        DeleteStep::Lease,
         DeleteStep::Head,
-        DeleteStep::CloneBase,
         DeleteStep::Superblock,
+        DeleteStep::CloneBase,
         DeleteStep::Pins,
     ];
 
     /// Its name, as `--kill-at` takes it and the kill's line says it.
     pub fn name(self) -> &'static str {
         match self {
+            DeleteStep::Lease => "lease",
             DeleteStep::Head => "head",
             DeleteStep::CloneBase => "clone-base",
             DeleteStep::Superblock => "superblock",
@@ -117,6 +156,10 @@ impl DeleteStep {
 /// What [`delete`] took away.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Deleted {
+    /// The epoch the lease was moved to, where the delete took it from
+    /// another holder; `None` where there was no lease row or the delete
+    /// held it already (a delete cut off).
+    pub fenced: Option<u64>,
     /// The head, with the row of the last upload where there was one.
     pub head: bool,
     /// The row of the last upload.
@@ -140,17 +183,20 @@ impl Deleted {
     /// the snapshots a, b of SOURCE".
     pub fn said(&self, source: &str) -> String {
         let mut parts = Vec::new();
+        if let Some(epoch) = self.fenced {
+            parts.push(format!("its lease, taken over at epoch {epoch}"));
+        }
         if self.head {
             parts.push("its head".to_owned());
         }
         if self.row {
             parts.push("the row of its last upload".to_owned());
         }
-        if self.clone_base {
-            parts.push("its clone base".to_owned());
-        }
         if self.superblock {
             parts.push("its superblock".to_owned());
+        }
+        if self.clone_base {
+            parts.push("its clone base".to_owned());
         }
         match self.pins.as_slice() {
             [] => {}
@@ -210,12 +256,12 @@ where
     };
     let refused = |why: String| NotDeleted::Refused(format!("{named}: {why}. Nothing was deleted"));
 
-    if let Some(lease) = refs
+    let lease = refs
         .lease_get(vol)
         .await
-        .map_err(|e| failed("its lease", &e))?
-    {
-        if lease.expires_at_ms > now_ms {
+        .map_err(|e| failed("its lease", &e))?;
+    if let Some(lease) = &lease {
+        if lease.expires_at_ms > now_ms && lease.holder != HOLDER {
             return Err(NotDeleted::InUse(format!(
                 "{named} is served: its lease names {} at epoch {}, live for {} ms more. \
                  Stop its daemon first (a daemon killed lets the lease run out). Nothing was \
@@ -315,33 +361,52 @@ where
             deleted.said(source)
         ))
     };
-    if head.is_some() || row {
-        let mut ops = Vec::new();
-        if let Some(head) = head {
-            ops.push(RefOp::CasRef {
-                name: "head".into(),
-                expected: Some(head),
-                new_commit: None,
-            });
-        }
-        if row {
-            ops.push(RefOp::MetaDelete {
-                key: skyzfs_upload::ROW_KEY.into(),
-            });
-        }
-        match refs.transact(vol, ops).await {
-            Ok(TxnOutcome::Committed) => {}
-            Ok(TxnOutcome::Conflict { .. }) => {
-                return Err(NotDeleted::InUse(format!(
-                    "{named}: its head moved while it was being deleted: a daemon uploads to \
-                     it. Nothing was deleted"
-                )))
+    // The lease, taken at a newer epoch: the daemon that served the clone
+    // is fenced. A row the delete let go already is left as it is, so a
+    // second delete changes nothing.
+    let held = match &lease {
+        Some(lease) if !(lease.holder == HOLDER && lease.expires_at_ms == 0) => {
+            let taken = match refs.lease_acquire(vol, HOLDER, LEASE_MS).await {
+                Ok(LeaseOutcome::Acquired(taken)) => taken,
+                Ok(LeaseOutcome::Held(now)) => {
+                    return Err(NotDeleted::InUse(format!(
+                        "{named}: its lease was taken while it was being deleted: it names {} \
+                         at epoch {}. Nothing was deleted",
+                        now.holder, now.epoch
+                    )))
+                }
+                Err(e) => return Err(cut(&deleted, "its lease", &e)),
+            };
+            if taken.epoch != lease.epoch {
+                deleted.fenced = Some(taken.epoch);
             }
-            Err(e) => return Err(cut(&deleted, "its head", &e)),
+            reached(DeleteStep::Lease);
+            Some(taken.epoch)
         }
+        _ => None,
+    };
+    if head.is_some() || row {
+        head_and_row(refs, vol, head, row, held, &named)
+            .await
+            .map_err(|e| match e {
+                HeadNotDeleted::Moved(why) => NotDeleted::InUse(why),
+                HeadNotDeleted::Failed(e) => cut(&deleted, "its head", &e),
+            })?;
         deleted.head = head.is_some();
         deleted.row = row;
         reached(DeleteStep::Head);
+    }
+    // The superblock before the clone base: a name left with a clone base
+    // and no head is one `create` refuses (a clone was begun under it),
+    // where one left with a superblock alone, of the clone's size, is one
+    // `create` would take (D3 of #233's review).
+    if superblock {
+        store
+            .delete(&superblock_key)
+            .await
+            .map_err(|e| cut(&deleted, "its superblock", &e))?;
+        deleted.superblock = true;
+        reached(DeleteStep::Superblock);
     }
     if base.is_some() {
         store
@@ -350,14 +415,6 @@ where
             .map_err(|e| cut(&deleted, "its clone base", &e))?;
         deleted.clone_base = true;
         reached(DeleteStep::CloneBase);
-    }
-    if superblock {
-        store
-            .delete(&superblock_key)
-            .await
-            .map_err(|e| cut(&deleted, "its superblock", &e))?;
-        deleted.superblock = true;
-        reached(DeleteStep::Superblock);
     }
     if !pins.is_empty() {
         let holder = pin_holder(&remote.name);
@@ -385,7 +442,97 @@ where
         deleted.pins = pins.into_iter().collect();
         reached(DeleteStep::Pins);
     }
+    if held.is_some() {
+        refs.lease_release(vol, HOLDER).await.map_err(|e| {
+            NotDeleted::Failed(format!(
+                "{named}: deleted {}, but letting its lease go failed: {e}. The same command \
+                     lets it go",
+                deleted.said(source)
+            ))
+        })?;
+    }
     Ok(deleted)
+}
+
+/// Why [`head_and_row`] did not delete the head.
+enum HeadNotDeleted {
+    /// The head moved, or the lease was taken: nothing was deleted.
+    Moved(String),
+    /// Object storage failed or did not answer.
+    Failed(skynbd_refs::RefError),
+}
+
+/// Delete the head `head` of `vol` (`named` in words) and, where `row`,
+/// the row of its last upload, in one transaction: fenced by the lease
+/// where the delete holds it (`held`, its epoch), so that it lands only
+/// while no daemon has taken the lease from the delete. A conflict is
+/// read again: where the head is gone already (the transaction landed,
+/// and a retry of it met its own result), what is left of the row is
+/// deleted and the step counts as landed; where it moved, a daemon
+/// uploads to the clone (D5 of #233's review).
+async fn head_and_row<R: RefStore>(
+    refs: &R,
+    vol: VolumeId,
+    head: Option<skynbd_refs::RefValue>,
+    row: bool,
+    held: Option<u64>,
+    named: &str,
+) -> Result<(), HeadNotDeleted> {
+    let (mut head, mut row) = (head, row);
+    for _ in 0..2 {
+        let mut ops = Vec::new();
+        if let Some(head) = &head {
+            ops.push(RefOp::CasRef {
+                name: "head".into(),
+                expected: Some(head.clone()),
+                new_commit: None,
+            });
+        }
+        if row {
+            ops.push(RefOp::MetaDelete {
+                key: skyzfs_upload::ROW_KEY.into(),
+            });
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let landed = match held {
+            Some(epoch) => refs.transact_as(vol, ops, HOLDER, epoch).await,
+            None => refs.transact(vol, ops).await,
+        };
+        match landed {
+            Ok(TxnOutcome::Committed) => return Ok(()),
+            Ok(TxnOutcome::Conflict { .. }) => {}
+            Err(skynbd_refs::RefError::LeaseLost { holder, epoch, .. }) => {
+                return Err(HeadNotDeleted::Moved(format!(
+                    "{named}: its lease was taken while it was being deleted: it names \
+                     {holder} at epoch {epoch}. Nothing was deleted"
+                )))
+            }
+            Err(e) => return Err(HeadNotDeleted::Failed(e)),
+        }
+        let now = refs
+            .get(vol, "head")
+            .await
+            .map_err(HeadNotDeleted::Failed)?;
+        if now.is_some() {
+            return Err(HeadNotDeleted::Moved(format!(
+                "{named}: its head moved while it was being deleted: a daemon uploads to it. \
+                 Nothing was deleted"
+            )));
+        }
+        head = None;
+        row = refs
+            .meta_list(vol, skyzfs_upload::ROW_KEY)
+            .await
+            .map_err(HeadNotDeleted::Failed)?
+            .iter()
+            .any(|(key, _)| key == skyzfs_upload::ROW_KEY);
+    }
+    Err(HeadNotDeleted::Moved(format!(
+        "{named}: its row changed while it was being deleted: a daemon uploads to it. \
+         Nothing was deleted"
+    )))
 }
 
 /// The snapshots of the volume `source` on which the clone `name` holds

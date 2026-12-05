@@ -364,7 +364,7 @@ where
         // A served one may be a clone of this snapshot, whose pin this is
         // too: its pin is kept.
         Err(EngineError::Conflict) => {
-            unserved(&refs, remote.id, &named).await?;
+            unserved_or_deleted(&refs, remote.id, &named, delete::now_ms()).await?;
             refs.get(remote.id, "head")
                 .await
                 .map_err(|e| format!("reading the head of {named}: {e}"))?
@@ -437,11 +437,22 @@ async fn vacant<S: ObjectStore>(
 }
 
 /// Refuse the name `vol` (`named` in words) where a daemon has served
-/// it ([`unserved`]), unless what is under it was deleted: with no head,
-/// a lease row is what a deleted clone leaves ([`delete`] keeps it, so
-/// that the name's epochs only grow), and it is refused only while it
-/// is live (expires after `now_ms`): a daemon serves the name, or one
-/// that served it was killed less than a lease's time ago.
+/// it ([`unserved`]), unless what is under it was deleted. A deleted
+/// clone leaves its lease row, let go by the delete under its own holder
+/// ([`delete::HOLDER`]) at a newer epoch, so that the name's epochs only
+/// grow and the daemon that served it is fenced:
+///
+/// - a lease of the delete that it let go is no serve, with a head or
+///   without: the name was cloned again since, and is taken again (D1
+///   of #233's review: a clone cut off after its head, run again);
+/// - a lease of the delete not let go (live, or run out: a delete under
+///   way or cut off) is refused, so that the delete is run to its end
+///   first;
+/// - with no head, another holder's lease is refused only while it is
+///   live (expires after `now_ms`): a daemon serves the name, or one
+///   that served it was killed less than a lease's time ago;
+/// - with a head, another holder's lease is refused: the volume under
+///   the name has been served.
 async fn unserved_or_deleted<R: RefStore>(
     refs: &R,
     vol: VolumeId,
@@ -455,6 +466,21 @@ async fn unserved_or_deleted<R: RefStore>(
     let Some(lease) = lease else {
         return Ok(());
     };
+    if lease.holder == delete::HOLDER {
+        if lease.expires_at_ms == 0 {
+            return Ok(());
+        }
+        let left = if lease.expires_at_ms > now_ms {
+            format!("for {} ms more", lease.expires_at_ms - now_ms)
+        } else {
+            "run out: the delete was cut off".to_owned()
+        };
+        return Err(format!(
+            "{named}: its lease is held by a delete, at epoch {}, {left}. A delete of the name \
+             is under way or was cut off: run it again to its end. Nothing was pinned or made",
+            lease.epoch
+        ));
+    }
     let head = refs
         .get(vol, "head")
         .await

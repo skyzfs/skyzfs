@@ -2888,6 +2888,7 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
     let keep = tempfile::tempdir().expect("a directory");
     let gone = keep.path().join("gone");
     let all = Deleted {
+        fenced: None,
         head: true,
         row: false,
         clone_base: true,
@@ -2906,7 +2907,8 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
             Some(gone.clone()),
             Ok(Deleted::default()),
             Exit::Done,
-            "nothing to delete: the clone volume pg-clone (",
+            "nothing to delete: no head, superblock, clone base or pin of the clone volume \
+             pg-clone (",
             "",
         ),
         (
@@ -2943,6 +2945,7 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
     }
     let output = delete_clone(&deleting(None), |_, _| {
         Ok(Deleted {
+            fenced: Some(3),
             head: true,
             row: true,
             clone_base: true,
@@ -2952,7 +2955,7 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
     });
     assert!(
         output.out.ends_with(
-            ", of pg-data: its head, the row of its last upload, its clone base, its superblock \
+            ", of pg-data: its lease, taken over at epoch 3, its head, the row of its last upload, its superblock, its clone base \
              and its pins on the snapshots t, u of pg-data. Its commits and segments are left \
              in the bucket\n"
         ),
@@ -2972,6 +2975,15 @@ fn delete_clone_locks_the_directory_and_refuses_one_in_use_or_of_another_clone()
     let keep = tempfile::tempdir().expect("a directory");
     let dir = keep.path().join("volume");
     std::fs::create_dir(&dir).expect("made");
+
+    // No volume lock in it (D4 of #233's review): no daemon has served
+    // from it, so it is not locked and no lock file is made in it.
+    let output = delete_clone(&deleting(Some(dir.clone())), |_, _| Ok(Deleted::default()));
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert!(
+        !dir.join(skyzfs_local::fs::LOCK_NAME).exists(),
+        "a lock file made in a directory with none"
+    );
 
     // Held: refused, not asked.
     let fs = FsDir::new(&dir).expect("the directory");

@@ -774,8 +774,9 @@ pub fn delete_clone(
         Ok(deleted) if deleted.nothing() => Output::said(
             Exit::Done,
             &format!(
-                "nothing to delete: the clone {remote}, of {source}, has nothing left in object \
-                 storage"
+                "nothing to delete: no head, superblock, clone base or pin of the clone \
+                 {remote}, of {source}, is left in object storage (its commits and segments are \
+                 left in the bucket)"
             ),
             "",
         ),
@@ -796,9 +797,12 @@ pub fn delete_clone(
 }
 
 /// The lock of the volume in `path` for [`delete_clone`]: none where
-/// `path` is not there; refused where a daemon holds it or the
-/// directory holds the record of another clone than `remote` of
-/// `source`.
+/// `path` is not there or holds no lock file (no daemon has served or
+/// made a volume there, and nothing is made in it: D4 of #233's
+/// review); refused where a daemon holds it or the directory holds the
+/// record of another clone than `remote` of `source`, read before the
+/// lock and again under it. A link is refused as not a directory. The
+/// record names no endpoint or bucket, which are not compared.
 fn locked_for_delete(
     path: &Path,
     remote: &Remote,
@@ -814,29 +818,39 @@ fn locked_for_delete(
         Ok(meta) if !meta.is_dir() => return Err(nothing(&"not a directory")),
         Ok(_) => {}
     }
-    match crate::clone::record::read(path) {
-        Err(why) => return Err(nothing(&why)),
+    let of_this = || match crate::clone::record::read(path) {
+        Err(why) => Err(nothing(&why)),
         Ok(Some(record)) if record.volume != remote.name || record.source != source => {
-            return Err(nothing(&format_args!(
+            Err(nothing(&format_args!(
                 "it holds the record of the clone {} of {}, not of {} of {source}",
                 record.volume, record.source, remote.name
             )))
         }
+        Ok(_) => Ok(()),
+    };
+    of_this()?;
+    match std::fs::symlink_metadata(path.join(skyzfs_local::fs::LOCK_NAME)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(nothing(&e)),
         Ok(_) => {}
     }
     let dir = FsDir::new(path).map_err(|e| nothing(&e))?;
-    match inplace::lock(&dir) {
-        Ok(lock) => Ok(Some(lock)),
-        Err(OpenError::Locked) => Err(Output::said(
-            Exit::RefusedHeld,
-            "",
-            &format!(
-                "{shown}: a daemon serves the volume in it (another instance holds its lock). \
-                 Stop it first. Nothing was deleted"
-            ),
-        )),
-        Err(e) => Err(nothing(&e)),
-    }
+    let lock = match inplace::lock(&dir) {
+        Ok(lock) => lock,
+        Err(OpenError::Locked) => {
+            return Err(Output::said(
+                Exit::RefusedHeld,
+                "",
+                &format!(
+                    "{shown}: a daemon serves the volume in it (another instance holds its \
+                     lock). Stop it first. Nothing was deleted"
+                ),
+            ))
+        }
+        Err(e) => return Err(nothing(&e)),
+    };
+    of_this()?;
+    Ok(Some(lock))
 }
 
 /// `place`, the clone in object storage, for `cloning`; refused unless

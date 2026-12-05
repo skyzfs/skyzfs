@@ -169,7 +169,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
   skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
   skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]
                  (manifest with --manifest-out only)
-  skyzfsd delete ... [--kill-at head|clone-base|superblock|pins]
+  skyzfsd delete ... [--kill-at lease|head|superblock|clone-base|pins]
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]
@@ -319,28 +319,34 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
 
   skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]
       Delete the clone NAME of the volume SOURCE in object storage: its
-      head with the row of its last upload, its clone base and its
-      superblock, and then every pin clone:NAME on SOURCE's snapshots
+      head with the row of its last upload, its superblock and its
+      clone base, and then every pin clone:NAME on SOURCE's snapshots
       with its row, in that order, so that a delete cut off leaves at
       worst a pin with no clone, which keeps blocks of SOURCE and loses
       none. The same command deletes what is left; on a name with
       nothing left it says so and exits 0. A name under which only
       a pin is left is accepted. NAME's commits and segments stay in the
-      bucket: nothing in this version removes them. Its lease row is
-      kept, so that a later serve of the name takes the lease at a newer
-      epoch; clone takes a name with no head whose lease is released or
-      run out. Refused with nothing deleted: a NAME whose lease is live
-      (a daemon serves it, or was killed less than a lease's time ago;
-      status 5); a NAME that is not a clone of SOURCE (a volume create
-      made, a clone of another volume, a superblock alone with no pin
-      on SOURCE); a clone with refs other than its head (snapshots of it
-      published) or rows other than that of its last upload (status 1).
+      bucket: nothing in this version removes them. Where NAME was
+      served, its lease is taken first, at a newer epoch, which fences
+      the daemon that served it, and let go at the end; the lease row is
+      kept, so that a later serve of the name takes it at a newer epoch
+      still. clone takes the name again once the delete has let its
+      lease go, and refuses it while the delete holds it (a delete under
+      way or cut off: run it again). Refused with nothing deleted, status
+      5: a NAME whose lease is live (a daemon serves it, or was killed
+      less than a lease's time ago), or whose head moved or lease was
+      taken while it was being deleted. Refused with nothing deleted,
+      status 1: a NAME that is not a clone of SOURCE (a volume create
+      made, a clone of another volume, a superblock alone with no pin on
+      SOURCE); a clone with refs other than its head (snapshots of it
+      published) or rows other than that of its last upload. Object
+      storage failing is status 1 too, and says what was deleted before.
       With --dir DIR, the volume in DIR is locked for the whole delete,
       and refused while a daemon serves it (status 5) or where DIR holds
       the record of another clone (status 1); nothing in DIR is changed
-      or removed, and a DIR that is missing is not looked at. The keys
-      and the region are create's. One line is printed: what was
-      deleted.
+      or removed, and a DIR that is missing, or holds no volume lock, is
+      not locked. The keys and the region are create's. One line is
+      printed: what was deleted.
 
   skyzfsd serve --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
@@ -1496,7 +1502,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 .map(|step| {
                     crate::clone::delete::DeleteStep::named(step).ok_or(UsageError::Value(
                         "--kill-at".into(),
-                        "not head, clone-base, superblock or pins",
+                        "not lease, head, superblock, clone-base or pins",
                     ))
                 })
                 .transpose()?;
