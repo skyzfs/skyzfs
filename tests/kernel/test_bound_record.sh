@@ -143,6 +143,37 @@ is "bound_keys: KEY=VALUE of each key, tab-separated, in BOUND_KEYS' order" "$ke
 is "BOUND_KEYS has what the check reads" \
     "$(for k in uploaded uploaded_whole upload_rule upload_blocks upload_zero_blocks upload_cut publish_last cuts_abandoned upload_mismatches upload_abandoned_at_mismatch; do grep -c "^BOUND_KEYS=.*\b$k\b" "$SCRIPT"; done | tr -d '\n')" 1111111111
 
+# A rig error after a verdict ends the recording 1, not 2 (#226's review,
+# S7): each course sets cache_judged as its hook before its first
+# rig_error or verdict, and rig_error, cache_judged and verdict, as the
+# scripts have them, end 1 with a line in b/verdicts.tsv, else 2.
+for c in rec_abound rec_aboundd; do
+    first=$(body_of "$c" | grep -v '^ *#' | grep -nE 'ON_RIG_ERROR=|rig_error|verdict ' | head -n 1 | cut -d: -f2- | sed 's/^ *//')
+    is "$c: cache_judged is its hook before its first rig_error or verdict" "$first" "ON_RIG_ERROR=cache_judged"
+done
+bound_rig() { # COURSE VERDICT(yes|no) -> rig_error's exit status, recordings.tsv's second column
+    local t rc
+    t=$(mktemp -d)
+    (
+        OUT=$t; : > "$OUT/recordings.tsv"; NAME=${1#rec_}; RDIR=$t/r; CDIR=$RDIR/b; mkdir -p "$CDIR"
+        # shellcheck disable=SC2329 # the eval'd functions call it
+        log() { :; }
+        eval "$(sed -n '/^rig_error() {$/,/^}$/p' "$CUT")"
+        eval "$(sed -n '/^cache_judged() {$/,/^}$/p' "$HERE/cache-record.sh")"
+        eval "$(sed -n '/^verdict() {$/,/^}$/p' "$HERE/agent-record.sh")"
+        eval "$(body_of "$1" | grep -E '^    ON_RIG_ERROR=')"
+        [ "$2" != yes ] || verdict publish_exit "the agent's publish of t ended 1"
+        rig_error "node B row failed"
+    )
+    rc=$?
+    echo "$rc $(cut -f2 "$t/recordings.tsv" | tr '\n' ';')"
+    rm -rf "$t"
+}
+for c in rec_abound rec_aboundd; do
+    is "$c: a rig error after a verdict ends 1" "$(bound_rig "$c" yes)" "1 rig error;"
+    is "$c: a rig error with no verdict ends 2" "$(bound_rig "$c" no)" "2 rig error;"
+done
+
 # Wiring.
 is "cut-record.sh knows abound and aboundd by name only, with the uploads" \
     "$(grep -c '^BOUND_NAMED="abound aboundd"$' "$CUT")" 1
