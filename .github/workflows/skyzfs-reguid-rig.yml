@@ -27,8 +27,10 @@ name: skyzfs-reguid-rig
 # ublk device of 4096-byte sectors, where ZFS picks ashift 12 and the
 # tool's O_DIRECT I/O must be aligned to 4096).
 #
-# Dispatch; a pull request that touches the launcher or the rig, and a
-# push of those files to a testing branch, run ubuntu-26.04 alone, both
+# Dispatch; a pull request that touches the launcher or the rig runs
+# ubuntu-26.04 and ubuntu-26.04-arm (the launcher's isolation is the
+# kernel's, and arm64 is a supported target: the lead's ruling on #232),
+# and a push of those files to a testing branch ubuntu-26.04 alone, both
 # layouts.
 on:
   # A change to the launcher or to the rig runs it (#232's review, D6):
@@ -103,7 +105,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+        image: ${{ fromJSON(inputs.images || (github.event_name == 'pull_request'
+          && '["ubuntu-26.04","ubuntu-26.04-arm"]' || '["ubuntu-26.04"]')) }}
         sector: [512, 4096]
     env:
       # Empty: the checkout's own contrib/skyzfs-reguid (the lead's ruling on #232's D4).
