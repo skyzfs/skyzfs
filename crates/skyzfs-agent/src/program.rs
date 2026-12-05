@@ -673,8 +673,10 @@ where:
        agent does not report again
   restore, browse: SRC the volume that published snap/T at URL in B; NAME
        the clone skyzfsd clone makes of it there; POOL the pool's name on
-       this node; ALT its altroot; WORK the restore's own directory,
-       missing or empty (it then holds the clone's volume, served);
+       this node; ALT its altroot, not / and with no . or ..; every
+       mount, its links followed, falls under it; WORK the restore's
+       own directory, missing or empty (it then holds the clone's
+       volume, served);
        LOG a local device or a preallocated file for the pool's log;
        PATH skyzfs-reguid-launch and the GUID tool skyzfs-reguid; UID:GID
        the ids the tool runs under, its own (65533:65533 by default);
@@ -880,6 +882,24 @@ impl Options {
             .ok_or_else(|| Usage(format!("--{key} is needed")))
     }
 
+    /// `--altroot`: absolute, not `/`, and with no `.` or `..` component.
+    /// Every mount point is checked against it as written, lexically and
+    /// then with its links followed, so a spelling that climbs (`/alt/..`)
+    /// or the root itself would let a mount fall on the node's own paths.
+    fn altroot(&mut self) -> Result<PathBuf, Usage> {
+        let p = self.required_absolute("altroot")?;
+        let text = p.to_string_lossy();
+        if text.split('/').any(|c| c == "." || c == "..") {
+            return Err(Usage(format!(
+                "--altroot: {text:?} has a . or .. component"
+            )));
+        }
+        if text.split('/').all(str::is_empty) {
+            return Err(Usage(format!("--altroot: {text:?} is the root")));
+        }
+        Ok(p)
+    }
+
     /// `restore` (`restore` true) and `browse`: [`crate::restore::command`].
     fn restore(&mut self, restore: bool) -> Result<crate::restore::command::Restore, Usage> {
         use crate::restore::command::{self, Restore};
@@ -962,7 +982,7 @@ impl Options {
             options: Options {
                 snapshot,
                 pool,
-                altroot: self.required_absolute("altroot")?,
+                altroot: self.altroot()?,
                 log,
                 controls,
             },

@@ -1609,12 +1609,65 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     run::restore(&mut f, &options()).expect("restored");
     assert!(!f.calls.iter().any(|c| c == "mount new/c"), "{:?}", f.calls);
 
-    // A received value, known only at the mount step: nothing mounted.
+    // A received value is read before the log too, by the mount step's
+    // own rule, and refused there (review of #230 at 5fe5cf4, S1).
+    let before_log = |f: &Fake| !f.calls.iter().any(|c| c.starts_with("add-log"));
     let mut f = case();
     set_clone_received(&mut f, "new/c", "mountpoint", "/../data");
-    let e = run::restore(&mut f, &options()).expect_err("failed");
+    let e = run::restore(&mut f, &options()).expect_err("refused");
     assert!(
-        matches!(&e, Error::Failed(w) if w.contains("1 of the members' places are not under the altroot, and nothing was mounted: tank/c")),
+        matches!(&e, Error::Refused(w) if w.contains("mount points outside the altroot: tank/c: the place \"/../data\"")),
+        "{e:?}"
+    );
+    assert!(before_log(&f), "{:?}", f.calls);
+    assert!(no_mount(&f), "{:?}", f.calls);
+
+    // A place inherited from a member that does not mount: tank/a with
+    // canmount off at /../srv passes /../srv/b to tank/a/b, which does.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/a", "mountpoint", "/../srv");
+    set_manifest_local(&mut f, "tank/a", "canmount", "off");
+    let e = run::restore(&mut f, &options()).expect_err("refused");
+    assert!(
+        matches!(&e, Error::Refused(w) if w.contains("mount points outside the altroot: tank/a/b: the place \"/../srv/b\"")),
+        "{e:?}"
+    );
+    assert!(
+        matches!(&e, Error::Refused(w) if !w.contains("tank/a:")),
+        "{e:?}"
+    );
+    assert!(before_log(&f), "{:?}", f.calls);
+
+    // Not refused where the mount step would not mount: a received
+    // canmount of off in force, or a member the clone does not hold.
+    let mut f = case();
+    set_manifest_local(&mut f, "tank/c", "mountpoint", "/../data");
+    set_clone_received(&mut f, "new/c", "canmount", "off");
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(!f.calls.iter().any(|c| c == "mount new/c"), "{:?}", f.calls);
+    let mut f = case();
+    if let Some(r) = f.resolved.as_mut() {
+        r.manifest.members.push(member(
+            "tank/gone",
+            Kind::Filesystem,
+            99,
+            &[("mountpoint", "/../gone")],
+        ));
+    }
+    run::restore(&mut f, &options()).expect("restored");
+
+    // ZFS's value alone outside, the place inside, with the properties
+    // step skipped so that the manifest's value is never set and no
+    // `differ` refusal comes first: the check of ZFS's value is what
+    // stops it, and no control passes it (review of #230 at 5fe5cf4,
+    // T1).
+    let mut f = case();
+    set_clone_local(&mut f, "new/c", "mountpoint", "/../data");
+    let mut o = options();
+    o.controls.skip = ["properties".to_string()].into_iter().collect();
+    let e = run::restore(&mut f, &o).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("not under the altroot, and nothing was mounted: tank/c: the place \"/../data\"")),
         "{e:?}"
     );
     assert!(no_mount(&f), "{:?}", f.calls);
@@ -1629,4 +1682,108 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
         "{e:?}"
     );
     assert!(browsed(&f).is_empty(), "{:?}", browsed(&f));
+}
+
+#[test]
+fn a_link_in_a_parent_that_points_out_of_the_altroot_is_never_mounted_through() {
+    // The lead's ruling at 5fe5cf4 (design §5.4): a parent member's
+    // content is t's data, and an absolute link in it is resolved from
+    // the node's root, so a child mounted through it would cover a path
+    // of the node's own. Each mount's target is resolved, links
+    // followed, after its parent is mounted and before anything that
+    // could mount it.
+    let out = || {
+        (
+            Some("new/a".to_string()),
+            PathBuf::from("/alt/srv/a/b"),
+            PathBuf::from("/mnt/data"),
+        )
+    };
+    let after = |f: &Fake, call: &str| -> Vec<String> {
+        let at = f.calls.iter().position(|c| c == call).expect(call);
+        f.calls[at + 1..].to_vec()
+    };
+
+    // The restore: new/a is mounted, then new/a/b's target is resolved
+    // and refused before its canmount is touched or it is mounted.
+    let mut f = case();
+    f.links.push(out());
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("new/a/b: its mount point /alt/srv/a/b is /mnt/data with its links followed, not under the altroot /alt")),
+        "{e:?}"
+    );
+    let at = f.calls.iter().position(|c| c == "mount new/a");
+    let check = f.calls.iter().position(|c| c == "real-path /alt/srv/a/b");
+    assert!(
+        at.is_some() && check.is_some() && at < check,
+        "{:?}",
+        f.calls
+    );
+    // Nothing touches new/a/b once its parent is mounted: not its
+    // canmount, which can mount it, nor a mount.
+    assert!(
+        !after(&f, "mount new/a")
+            .iter()
+            .any(|c| c.contains("new/a/b")),
+        "{:?}",
+        f.calls
+    );
+    assert!(
+        !f.ds["new/a/b"].mounted && !f.mounts().iter().any(|(_, p)| p.starts_with("/mnt")),
+        "{:?}",
+        f.mounts()
+    );
+
+    // A link that stays under the altroot is followed and mounted.
+    let mut f = case();
+    f.links.push((
+        Some("new/a".into()),
+        PathBuf::from("/alt/srv/a/b"),
+        PathBuf::from("/alt/srv/other"),
+    ));
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(
+        f.calls.iter().any(|c| c == "mount new/a/b"),
+        "{:?}",
+        f.calls
+    );
+
+    // The altroot is compared as its own links resolve it: an altroot
+    // that is a link is no refusal.
+    let mut f = case();
+    f.links
+        .push((None, PathBuf::from("/alt"), PathBuf::from("/real/alt")));
+    run::restore(&mut f, &options()).expect("restored");
+    assert!(
+        f.calls.iter().any(|c| c == "real-path /alt"),
+        "{:?}",
+        f.calls
+    );
+
+    // The link of a member that is not mounted is not there, so the
+    // child is mounted.
+    let mut f = case();
+    f.links.push((
+        Some("new/n".into()),
+        PathBuf::from("/alt/srv/a/b"),
+        PathBuf::from("/mnt/data"),
+    ));
+    run::restore(&mut f, &options()).expect("restored");
+
+    // The browse: tank/a's snapshot is mounted, then tank/a/b's target
+    // is refused before its mount.
+    let mut f = case();
+    f.links.push(out());
+    let e = run::browse(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("tank/a/b: its mount point /alt/srv/a/b is /mnt/data with its links followed, not under the altroot /alt")),
+        "{e:?}"
+    );
+    let b = browsed(&f);
+    assert!(
+        b.contains(&("new/a@t".into(), "/alt/srv/a".into())),
+        "{b:?}"
+    );
+    assert!(!b.iter().any(|(s, _)| s.starts_with("new/a/b")), "{b:?}");
 }

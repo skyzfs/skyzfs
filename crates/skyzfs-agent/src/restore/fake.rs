@@ -114,6 +114,11 @@ pub struct Fake {
     pub freeing: VecDeque<Result<u64, Error>>,
     /// The pool's features' states by name; `active` where none is given.
     pub features: BTreeMap<String, String>,
+    /// Symbolic links: the dataset whose content holds one (present
+    /// while it is mounted, or its snapshot mounted by the browse; `None`
+    /// for one of the node's own, always present), the link's path and
+    /// where it points. [`Ops::real_path`] follows them.
+    pub links: Vec<(Option<String>, PathBuf, PathBuf)>,
 }
 
 /// One slice of `zpool wait -t free` in the model, in ns of its clock.
@@ -231,6 +236,19 @@ impl Fake {
             .filter(|n| *n == ds || n.starts_with(&format!("{ds}/")))
             .cloned()
             .collect()
+    }
+
+    /// Whether the links of `owner`'s content are there: the node's own
+    /// always, a dataset's while it or its snapshot is mounted.
+    fn link_present(&self, owner: Option<&str>) -> bool {
+        let Some(ds) = owner else {
+            return true;
+        };
+        self.ds.get(ds).is_some_and(|d| d.mounted)
+            || self
+                .ro_mounts
+                .iter()
+                .any(|(s, _)| s == ds || s.starts_with(&format!("{ds}@")))
     }
 
     /// The model's mounts, as (source, place), for checks.
@@ -730,6 +748,39 @@ impl Ops for Fake {
             .collect();
         m.sort_by(|a, b| depth(&b.1).cmp(&depth(&a.1)).then(a.1.cmp(&b.1)));
         Ok(m)
+    }
+
+    fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error> {
+        self.call(&["real-path", &path.display().to_string()])?;
+        let mut p = path.to_path_buf();
+        // As the kernel walks a path: the link nearest the root first,
+        // and again from the top of what it gives.
+        for _ in 0..40 {
+            let hit = self
+                .links
+                .iter()
+                .filter(|(owner, link, _)| {
+                    self.link_present(owner.as_deref()) && p.starts_with(link)
+                })
+                .min_by_key(|(_, link, _)| link.components().count())
+                .map(|(_, link, to)| (link.clone(), to.clone()));
+            let Some((link, to)) = hit else {
+                return Ok(p);
+            };
+            let rest = p
+                .strip_prefix(&link)
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            p = if rest.as_os_str().is_empty() {
+                to
+            } else {
+                to.join(rest)
+            };
+        }
+        Err(Error::Failed(format!(
+            "cannot resolve {}: too many levels of symbolic links",
+            path.display()
+        )))
     }
 
     fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error> {

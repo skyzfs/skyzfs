@@ -56,6 +56,8 @@
 //!   the run takes the altroot off ([`plan::strip_altroot`]).
 //!   [`Ops::feature`]: `zpool get -H -o value feature@NAME POOL`,
 //!   `disabled`, `enabled` or `active` and a newline.
+//! - [`Ops::real_path`]: no command; [`real_path`], `lstat` up to the
+//!   deepest part that exists, then `realpath(3)` of it.
 //! - The rest are the commands their docs name, with `-H` and `-p`
 //!   where they read.
 //!
@@ -383,6 +385,38 @@ fn unescape(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `path` with the symbolic links of its existing part followed: the
+/// deepest ancestor that exists (`lstat`; a dangling link counts, and
+/// then `realpath(3)` fails, which is an error), through
+/// `fs::canonicalize`, and the rest, which does not exist yet, joined
+/// as written. `path` is absolute and has no `.` or `..` ([`plan::under`]
+/// makes it so). [`Ops::real_path`].
+pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        match fs::symlink_metadata(at) {
+            Ok(_) => {
+                let mut real = fs::canonicalize(at)?;
+                for part in rest.iter().rev() {
+                    real.push(part);
+                }
+                return Ok(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match (at.parent(), at.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        rest.push(name.to_os_string());
+                        at = parent;
+                    }
+                    _ => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// The pool's datasets and snapshots in the mount table `mounts`
@@ -1005,6 +1039,11 @@ impl<H: Host> Ops for System<H> {
         Ok(mount_lines(&table, pool))
     }
 
+    fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error> {
+        real_path(path)
+            .map_err(|e| Error::Failed(format!("cannot resolve {}: {e}", path.display())))
+    }
+
     fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error> {
         fs::create_dir_all(target)
             .map_err(|e| Error::Failed(format!("no place at {}: {e}", target.display())))?;
@@ -1094,6 +1133,63 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// A mount's target is resolved as the kernel would walk it: links
+    /// in the part that exists followed, an absolute one from the root,
+    /// the part a mount would make kept as written; a dangling link is
+    /// an error, not a path to make (the lead's ruling on #230 at
+    /// 5fe5cf4).
+    #[test]
+    fn a_mount_target_is_resolved_through_the_links_that_exist() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().expect("dir");
+        let root = fs::canonicalize(d.path()).expect("real");
+        let alt = root.join("alt");
+        let host = root.join("host");
+        fs::create_dir_all(alt.join("srv/a")).expect("alt");
+        fs::create_dir_all(alt.join("srv/in")).expect("in");
+        fs::create_dir_all(&host).expect("host");
+        // In a mounted parent: an absolute link out, a relative one
+        // that stays in, and a dangling one.
+        symlink(&host, alt.join("srv/a/out")).expect("out");
+        symlink("../in", alt.join("srv/a/rel")).expect("rel");
+        symlink(root.join("gone"), alt.join("srv/a/dead")).expect("dead");
+
+        assert_eq!(real_path(&alt).expect("alt"), alt);
+        assert_eq!(
+            real_path(&alt.join("srv/a/b/c")).expect("made"),
+            alt.join("srv/a/b/c")
+        );
+        assert_eq!(real_path(&alt.join("srv/a/out")).expect("out"), host);
+        assert_eq!(
+            real_path(&alt.join("srv/a/out/x/y")).expect("below out"),
+            host.join("x/y")
+        );
+        assert_eq!(
+            real_path(&alt.join("srv/a/rel/z")).expect("rel"),
+            alt.join("srv/in/z")
+        );
+        assert!(real_path(&alt.join("srv/a/dead/z")).is_err());
+
+        // And so through the machine's Ops, a failure an error of the run.
+        let mut system = quiet(crate::host::fake::Fake::default());
+        assert_eq!(
+            Ops::real_path(&mut system, &alt.join("srv/a/out/x")).expect("ops"),
+            host.join("x")
+        );
+        assert!(matches!(
+            Ops::real_path(&mut system, &alt.join("srv/a/dead/z")),
+            Err(Error::Failed(_))
+        ));
+
+        // An altroot that is itself a link resolves to where it points.
+        let alias = root.join("alias");
+        symlink(&alt, &alias).expect("alias");
+        assert_eq!(
+            real_path(&alias.join("srv/a/b")).expect("alias"),
+            alt.join("srv/a/b")
+        );
     }
 
     /// The clone's labels are read from the device as `skyzfs_nvlist`

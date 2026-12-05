@@ -1171,6 +1171,12 @@ fn a_mount_point_is_resolved_lexically_for_comparison_order_and_the_altroot() {
     assert_eq!(tidy_place("/a/.."), "/");
     assert!(same_place("/srv/x/../data", "/srv//data"));
     assert!(!same_place("/srv/x/../data", "/srv/x/data"));
+    // A climb above the root is kept apart: /../data is not /data, nor
+    // does it name the root's /data under an altroot (review of #230 at
+    // 5fe5cf4, S2).
+    assert!(!same_place("/../data", "/data"));
+    assert!(!same_place("/data", "/x/../../data"));
+    assert!(same_place("/../data", "/x/../../data"));
     assert_eq!(place_order("/srv/././data", "/srv/data/db"), Ordering::Less);
     assert_eq!(
         place_order("/srv/x/../data", "/srv/data/db"),

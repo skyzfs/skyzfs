@@ -4757,6 +4757,26 @@ fn restore_and_browse_refuse_what_they_do_not_take() {
             format!("browse {RESTORE} --reguid-ids 65534:65534"),
             "--reguid-ids",
         ),
+        (
+            format!("restore {RESTORE} --log /l").replace("--altroot /alt", "--altroot alt"),
+            "--altroot: \"alt\" is not an absolute path",
+        ),
+        (
+            format!("restore {RESTORE} --log /l").replace("--altroot /alt", "--altroot /"),
+            "--altroot: \"/\" is the root",
+        ),
+        (
+            format!("browse {RESTORE}").replace("--altroot /alt", "--altroot //"),
+            "--altroot: \"//\" is the root",
+        ),
+        (
+            format!("restore {RESTORE} --log /l").replace("--altroot /alt", "--altroot /alt/.."),
+            "--altroot: \"/alt/..\" has a . or .. component",
+        ),
+        (
+            format!("browse {RESTORE}").replace("--altroot /alt", "--altroot /./alt"),
+            "--altroot: \"/./alt\" has a . or .. component",
+        ),
     ] {
         let got = refused(&line, true);
         assert!(got.contains(why), "{line:?}: {got:?}");

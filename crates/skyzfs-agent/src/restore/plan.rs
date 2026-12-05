@@ -746,10 +746,17 @@ pub fn mounted_by(canmount: &str) -> bool {
 /// value, a `/` and its name, so `/srv/a/` gives the child `/srv/a//b`
 /// (review of #230 at a808d58, F4), and its name check lets `.` and
 /// `..` through, which `mount(2)` resolves (review of #230 at 898357b,
-/// B2): paths are compared as [`tidy_place`] gives them. A value that
-/// is not a path (`none`, `legacy`, `-`) is compared as it is.
+/// B2): two paths are compared as `resolve` reads them, the flag that
+/// a `..` climbed above the root included, so `/../data` is not
+/// `/data` (review of #230 at 5fe5cf4, S2). A value that is not a path
+/// (`none`, `legacy`, `-`) is compared as it is, and is never the same
+/// place as a path.
 pub fn same_place(a: &str, b: &str) -> bool {
-    tidy_place(a) == tidy_place(b)
+    match (a.starts_with('/'), b.starts_with('/')) {
+        (true, true) => resolve(a) == resolve(b),
+        (false, false) => a == b,
+        _ => false,
+    }
 }
 
 /// The components of an absolute mount point, resolved as a path is
@@ -759,9 +766,10 @@ pub fn same_place(a: &str, b: &str) -> bool {
 /// one reading of a mount point for the comparison ([`same_place`]),
 /// the order ([`place_order`]) and the altroot check ([`under`]).
 ///
-/// A conservative reading of mine: lexical, not through symbolic
-/// links, since the places are directories the restore makes under the
-/// altroot and a `..` is not expected in one at all.
+/// Lexical, not through symbolic links: a member mounted before a
+/// child holds the snapshot's data, links included, and what those
+/// links lead to is checked at each mount, with the links followed, by
+/// the run's `through_links` (the lead's ruling on #230 at 5fe5cf4).
 fn resolve(p: &str) -> (Vec<&str>, bool) {
     let mut out: Vec<&str> = Vec::new();
     let mut climbed = false;

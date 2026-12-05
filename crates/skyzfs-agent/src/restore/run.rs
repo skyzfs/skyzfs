@@ -45,6 +45,19 @@ use crate::manifest::{Kind, Manifest};
 /// The received `mountpoint` and `canmount` in force, by manifest name
 /// ([`Run::received_in_force`]).
 type ReceivedInForce = (BTreeMap<String, String>, BTreeMap<String, String>);
+
+/// The manifest's local `canmount` of each file system member, by name
+/// (`None` where it has none).
+fn local_canmount(m: &Manifest) -> Result<BTreeMap<String, Option<String>>, Error> {
+    let mut local = BTreeMap::new();
+    for member in &m.members {
+        if member.kind == Kind::Filesystem {
+            let cm = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
+            local.insert(member.name.clone(), cm);
+        }
+    }
+    Ok(local)
+}
 use crate::zfs::HOLD_TAG;
 
 /// Why a restore stopped.
@@ -193,6 +206,11 @@ pub trait Ops {
     /// A browse's mount: `source`, a snapshot (or, for the control, a
     /// live dataset), read-only at `target`, made if it is not there.
     fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error>;
+    /// `path`, absolute and without `.` or `..`, with every symbolic
+    /// link of the part that exists followed (`realpath(3)` of its
+    /// deepest existing ancestor, a dangling link included, which is an
+    /// error), and the rest, which a mount would make, as written.
+    fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error>;
 }
 
 /// How long the pool's `freeing` may go without falling before the
@@ -469,28 +487,32 @@ impl<'a, O: Ops> Run<'a, O> {
                 blocked.join(" ")
             )));
         }
-        self.places_under_altroot(m)?;
+        self.places_under_altroot(m, &got.found)?;
         self.count_limits_returnable(m, &got.found)
     }
 
-    /// Before the log: a member the manifest may have mounted, whose
-    /// local mount point a `..` takes out of the altroot, is refused
-    /// (design §5.4; review of #230 at 898357b, B1). The mount step
-    /// checks every place again, received ones included, before any
-    /// mount.
-    fn places_under_altroot(&self, m: &Manifest) -> Result<(), Error> {
+    /// Before the log: a member found in the clone that the mount step
+    /// would mount, at a place a `..` takes out of the altroot, is
+    /// refused (design §5.4; review of #230 at 898357b, B1). The places
+    /// are the mount step's and the browse's, by the one rule
+    /// ([`Run::mount_places`]): the manifest's local values and the
+    /// received ones in force, read here before the log, a place
+    /// inherited from a member that does not mount included, and a
+    /// member that does not mount or is not in the clone left out
+    /// (review of #230 at 5fe5cf4, S1). The mount step checks again,
+    /// ZFS's own value as well, before any mount.
+    fn places_under_altroot(&mut self, m: &Manifest, found: &[Found]) -> Result<(), Error> {
+        let at: Vec<(String, String)> = found
+            .iter()
+            .map(|f| (f.name.clone(), f.dataset.clone()))
+            .collect();
+        let pool = self.o.pool.clone();
+        let (places, _) = self.mount_places(m, &at, &pool)?;
         let mut bad = Vec::new();
-        for member in m.members.iter().filter(|x| x.kind == Kind::Filesystem) {
-            let canmount = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
-            if canmount.as_deref().is_some_and(|c| !plan::mounted_by(c)) {
-                continue;
-            }
-            let Some(mp) = plan::text_local(member, "mountpoint").map_err(Error::Refused)? else {
-                continue;
-            };
-            if mp.starts_with('/') {
-                if let Err(e) = plan::under(&self.o.altroot, &mp) {
-                    bad.push(format!("{}: {e}", member.name));
+        for (name, _) in &at {
+            if let Some(Some(p)) = places.get(name) {
+                if let Err(e) = plan::under(&self.o.altroot, p) {
+                    bad.push(format!("{name}: {e}"));
                 }
             }
         }
@@ -501,6 +523,26 @@ impl<'a, O: Ops> Run<'a, O> {
             "mount points outside the altroot: {}",
             bad.join(", ")
         )))
+    }
+
+    /// Where the members of `at` (manifest name, dataset) are mounted,
+    /// by manifest name, with the root's place `/ROOT_NAME`: the one rule
+    /// of the premise, the mount step and the browse ([`plan::places`]:
+    /// a place where the `canmount` in force is `on`, else `None`), and
+    /// the received `mountpoint` and `canmount` in force that it rests
+    /// on ([`Run::received_in_force`]).
+    fn mount_places(
+        &mut self,
+        m: &Manifest,
+        at: &[(String, String)],
+        root_name: &str,
+    ) -> Result<(BTreeMap<String, Option<String>>, ReceivedInForce), Error> {
+        let local = local_canmount(m)?;
+        let altroot = self.o.altroot.display().to_string();
+        let (received, received_canmount) = self.received_in_force(at, &local, &altroot)?;
+        let places =
+            plan::places(m, root_name, &received, &received_canmount).map_err(Error::Refused)?;
+        Ok((places, (received, received_canmount)))
     }
 
     /// Design §5.4: a member whose received count limit `zfs inherit -S`
@@ -904,19 +946,54 @@ impl<'a, O: Ops> Run<'a, O> {
         Ok(())
     }
 
-    fn mount(&mut self, m: &Manifest, at: &[(String, String)]) -> Result<(), Error> {
-        let mut local = BTreeMap::new();
-        for member in &m.members {
-            if member.kind == Kind::Filesystem {
-                let cm = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
-                local.insert(member.name.clone(), cm);
+    /// Design §5.4 (the lead's ruling on #230 at 5fe5cf4): a member's
+    /// content is *t*'s data, and a symbolic link in a parent member
+    /// that is mounted (an absolute `/mnt/data` is an ordinary one) is
+    /// resolved from the node's root, so a child mounted through it
+    /// would land on a path of the node's own. `target`, under the
+    /// altroot as written, is resolved with its links followed and must
+    /// be under the altroot as its own links resolve it (read once, into
+    /// `alt_real`); otherwise the run ends here, before this mount and
+    /// any after it, with what is mounted left mounted.
+    ///
+    /// Conservative reading, marked: the check and the mount are two
+    /// calls, and a link made in a mounted member between them is not
+    /// seen. Nothing of the agent's writes there; on a browse the
+    /// snapshots are read-only.
+    fn through_links(
+        &mut self,
+        who: &str,
+        target: &Path,
+        alt_real: &mut Option<PathBuf>,
+    ) -> Result<(), Error> {
+        let alt = match alt_real {
+            Some(a) => a.clone(),
+            None => {
+                let a = self.ops.real_path(&self.o.altroot)?;
+                *alt_real = Some(a.clone());
+                a
             }
+        };
+        let real = self.ops.real_path(target)?;
+        if real.starts_with(&alt) {
+            return Ok(());
         }
+        Err(Error::Failed(format!(
+            "{who}: its mount point {} is {} with its links followed, not under the altroot {}; \
+             it was not mounted, nor anything after it in the order",
+            target.display(),
+            real.display(),
+            alt.display()
+        )))
+    }
+
+    fn mount(&mut self, m: &Manifest, at: &[(String, String)]) -> Result<(), Error> {
+        let local = local_canmount(m)?;
         let altroot = self.o.altroot.display().to_string();
-        let (received, received_canmount) = self.received_in_force(at, &local, &altroot)?;
-        // The one rule for a member's place, shared with the browse; the
-        // restored pool's root is its own name.
-        let places = plan::member_places(m, &self.o.pool, &received).map_err(Error::Refused)?;
+        // The one rule for a member's place, shared with the premise and
+        // the browse; the restored pool's root is its own name.
+        let pool = self.o.pool.clone();
+        let (places, (received, received_canmount)) = self.mount_places(m, at, &pool)?;
         let mut items = Vec::new();
         let mut differ = Vec::new();
         let mut outside = Vec::new();
@@ -979,7 +1056,7 @@ impl<'a, O: Ops> Run<'a, O> {
             // outside the altroot something to look at.
             outside.dedup();
             return Err(Error::Failed(format!(
-                "{} of the members' places are not under the altroot, and nothing was mounted: {}",
+                "{} of the members' mount points, places or ZFS's values, are not under the altroot, and nothing was mounted: {}",
                 outside.len(),
                 outside.join(", ")
             )));
@@ -1005,7 +1082,16 @@ impl<'a, O: Ops> Run<'a, O> {
             );
         }
         let (mut by_canmount, mut explicit) = (0usize, 0usize);
+        let mut alt_real = None;
         for item in plan::mount_order(items) {
+            // Where the mount lands, links followed, now that its parents
+            // are mounted, and before its canmount is touched, which can
+            // mount it ([`Run::through_links`]).
+            if item.mounts() {
+                let target =
+                    plan::under(&self.o.altroot, &item.mountpoint).map_err(Error::Failed)?;
+                self.through_links(&item.dataset, &target, &mut alt_real)?;
+            }
             // The manifest's canmount is set; where it has none, the
             // members step's guard is cleared with `inherit -S`, which
             // returns a received value, else the default `on`: a
@@ -1143,21 +1229,11 @@ impl<'a, O: Ops> Run<'a, O> {
         let (found, _) = self.members(m, false)?;
         let head = self.o.controls.head;
         self.step("mount", |s| {
-            let altroot = s.o.altroot.display().to_string();
-            let mut local = BTreeMap::new();
-            for member in &m.members {
-                if member.kind == Kind::Filesystem {
-                    let cm = plan::text_local(member, plan::CANMOUNT).map_err(Error::Refused)?;
-                    local.insert(member.name.clone(), cm);
-                }
-            }
             let at: Vec<(String, String)> = found
                 .iter()
                 .map(|f| (f.name.clone(), f.dataset.clone()))
                 .collect();
-            let (received, received_canmount) = s.received_in_force(&at, &local, &altroot)?;
-            let places =
-                plan::places(m, &m.pool, &received, &received_canmount).map_err(Error::Refused)?;
+            let (places, (received, received_canmount)) = s.mount_places(m, &at, &m.pool)?;
             s.fact(
                 "places_received",
                 std::iter::once(received.len().to_string()).chain(received.keys().cloned()),
@@ -1185,7 +1261,9 @@ impl<'a, O: Ops> Run<'a, O> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut n = 0usize;
+            let mut alt_real = None;
             for (name, place, target) in todo {
+                s.through_links(name, &target, &mut alt_real)?;
                 let f = cur[name.as_str()];
                 let source = if head { &f.dataset } else { &f.snapshot };
                 match s.ops.mount_read_only(source, &target) {
