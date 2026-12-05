@@ -519,6 +519,15 @@ impl fmt::Display for PoolState {
 /// The user property of the agent's sync task ([`Zfs::assist`]).
 pub const ASSIST_PROPERTY: &str = "skyzfs:assist";
 
+/// Properties that `zfs get -s local` lists but the manifest does not
+/// carry. `filesystem_count` and `snapshot_count` are counters, not
+/// settings: libzfs gives them the source `local` wherever ZFS keeps
+/// them (`get_numeric_property` in `libzfs_dataset.c`: "not default,
+/// must be local"), which it does once a limit is set on the dataset or
+/// above it. `snapshot_count` grows with the take itself, so that the
+/// reads before and after it would never agree (Codex on #157).
+pub const COUNTERS: [&str; 2] = ["filesystem_count", "snapshot_count"];
+
 pub mod cli;
 
 #[cfg(test)]

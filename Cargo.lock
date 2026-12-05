@@ -4207,11 +4207,13 @@ name = "skyzfs-agent"
 version = "0.0.1"
 dependencies = [
  "blake3",
+ "flate2",
  "postcard",
  "rustix 1.1.4",
  "serde",
  "serde_json",
  "skyzfs-control",
+ "skyzfs-nvlist",
  "skyzfs-uberblock",
  "tempfile",
  "thiserror 2.0.19",
@@ -4322,6 +4324,15 @@ version = "0.0.1"
 dependencies = [
  "flate2",
  "skyzfs-uberblock",
+]
+
+[[package]]
+name = "skyzfs-reguid-launch"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "rustix 1.1.4",
+ "tempfile",
 ]
 
 [[package]]

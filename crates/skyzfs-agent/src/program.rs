@@ -18,7 +18,12 @@
 //!                      [--abandoned-keep-s S]
 //! skyzfs-agent record  --dir DIR
 //! skyzfs-agent forget  --name T --dir DIR
+//! skyzfs-agent restore ...
+//! skyzfs-agent browse  ...
 //! ```
+//!
+//! `restore` and `browse` (M3.5) are [`crate::restore`]'s: their options,
+//! output, exit codes and test hooks are documented there.
 //!
 //! - `VOL` is the volume's directory, as `skyzfsd create` made it: the
 //!   agent reads the volume's id from its file `remote` ([`volume_id`]).
@@ -550,6 +555,11 @@ pub enum Command {
         /// The name.
         name: String,
     },
+    /// Restore a published snapshot into a pool of this node (design
+    /// §5.4; [`crate::restore`]).
+    Restore(Box<crate::restore::command::Restore>),
+    /// Show a published snapshot read-only (design §5.4).
+    Browse(Box<crate::restore::command::Restore>),
     /// Print the usage.
     Help,
 }
@@ -642,6 +652,11 @@ usage:
                        [--abandoned-keep-s S]
   skyzfs-agent record  --dir DIR
   skyzfs-agent forget  --name T --dir DIR
+  skyzfs-agent restore --endpoint URL --bucket B --source SRC --snapshot T --clone NAME
+                       --pool POOL --altroot ALT --work WORK --log LOG
+                       --launcher PATH --reguid PATH [--reguid-ids UID:GID]
+                       [--skyzfsd PATH] [--run-dir RUN]
+  skyzfs-agent browse  as restore, without --log
 where:
   VOL  the volume's directory, as skyzfsd create made it
   RUN  the run directory of skyzfsd serve (its --run-dir, /run/skyzfsd by
@@ -656,9 +671,27 @@ where:
        touches no ref: before it, a person keeps snap/T or deletes it,
        and either way destroys pool@T and every member's @T, which the
        agent does not report again
+  restore, browse: SRC the volume that published snap/T at URL in B; NAME
+       the clone skyzfsd clone makes of it there; POOL the pool's name on
+       this node; ALT its altroot, not / and with no . or .. and no
+       link on its path; ALT's parent is the agent's private directory,
+       made 0700 where missing, else the agent's with no group or other
+       bit, and every directory above it root's or the agent's and
+       writable by no one else unless sticky (/mnt and /tmp pass); every
+       mount, its links followed, falls under it; WORK the restore's
+       own directory, missing or empty (it then holds the clone's
+       volume, served);
+       LOG a local device or a preallocated file for the pool's log;
+       PATH skyzfs-reguid-launch and the GUID tool skyzfs-reguid; UID:GID
+       the ids the tool runs under, its own (65533:65533 by default);
+       two restores at once on one node need different ids
 test hooks (a build with the feature test-hooks):
   --kill-at EFFECT:before|after[:N]  --trace-points FILE
   --assist-after-s S  --age-max-s S
+  restore: --skip STEP[,STEP...] (destroys, renames, properties, rollback)
+           --mount-early  --unguarded
+  browse:  --head
+  restore, browse: --pause-at POINT[,POINT...] --pause-file FILE
 exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       5 premise refused (publish), 6 record corrupt or another volume's,
       or no agent's marker where holds would be released,
@@ -670,7 +703,8 @@ exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       publish, settle: 11 the volume lost (the agent's 11 and 12 are not
       skyzfsd's codes);
       forget: 0 forgotten, 1 not (the name not stopped other, or no
-      record), 6 record corrupt, 8 as above";
+      record), 6 record corrupt, 8 as above;
+      restore, browse: 0 done, 1 error, 5 refused";
 
 /// Parse the arguments after the program's name. `hooks` says whether
 /// the build takes the test hooks.
@@ -754,6 +788,8 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
             name: take.required("name")?,
             dir: take.required("dir")?.into(),
         },
+        "restore" => Command::Restore(Box::new(take.restore(true)?)),
+        "browse" => Command::Browse(Box::new(take.restore(false)?)),
         other => return usage(format!("no command {other:?}")),
     };
     match take.options.first() {
@@ -763,7 +799,7 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 2] = ["give-up", "retry"];
+const FLAGS: [&str; 5] = ["give-up", "retry", "mount-early", "unguarded", "head"];
 
 /// The options not yet taken.
 struct Options {
@@ -829,6 +865,133 @@ impl Options {
     fn hook_seconds(&mut self, key: &str) -> Result<Option<Duration>, Usage> {
         self.hook_allowed(key)?;
         self.seconds(key)
+    }
+
+    fn hook_flag(&mut self, key: &str) -> Result<bool, Usage> {
+        self.hook_allowed(key)?;
+        self.flag(key)
+    }
+
+    /// An absolute path.
+    fn absolute(&mut self, key: &str) -> Result<Option<PathBuf>, Usage> {
+        match self.optional(key)? {
+            Some(p) if p.starts_with('/') => Ok(Some(PathBuf::from(p))),
+            Some(p) => Err(Usage(format!("--{key}: {p:?} is not an absolute path"))),
+            None => Ok(None),
+        }
+    }
+
+    fn required_absolute(&mut self, key: &str) -> Result<PathBuf, Usage> {
+        self.absolute(key)?
+            .ok_or_else(|| Usage(format!("--{key} is needed")))
+    }
+
+    /// `--altroot`: absolute, not `/`, and with no `.` or `..` component.
+    /// Every mount point is checked against it as written, lexically and
+    /// then with its links followed, so a spelling that climbs (`/alt/..`)
+    /// or the root itself would let a mount fall on the node's own paths.
+    fn altroot(&mut self) -> Result<PathBuf, Usage> {
+        let p = self.required_absolute("altroot")?;
+        let text = p.to_string_lossy();
+        if text.split('/').any(|c| c == "." || c == "..") {
+            return Err(Usage(format!(
+                "--altroot: {text:?} has a . or .. component"
+            )));
+        }
+        if text.split('/').all(str::is_empty) {
+            return Err(Usage(format!("--altroot: {text:?} is the root")));
+        }
+        Ok(p)
+    }
+
+    /// `restore` (`restore` true) and `browse`: [`crate::restore::command`].
+    fn restore(&mut self, restore: bool) -> Result<crate::restore::command::Restore, Usage> {
+        use crate::restore::command::{self, Restore};
+        use crate::restore::run::{Controls, Options, SKIPPABLE};
+        use crate::restore::system::{Pause, Setup};
+        let verb = if restore { "restore" } else { "browse" };
+        for (key, only) in [
+            ("skip", true),
+            ("mount-early", true),
+            ("unguarded", true),
+            ("log", true),
+            ("head", false),
+        ] {
+            if only != restore && self.options.iter().any(|(k, _)| k == key) {
+                return Err(Usage(format!("{verb} takes no option --{key}")));
+            }
+        }
+        let mut controls = Controls::default();
+        if let Some(steps) = self.hook("skip")? {
+            for step in steps.split(',') {
+                if !SKIPPABLE.contains(&step) {
+                    return Err(Usage(format!(
+                        "--skip: {step:?} is not one of {}",
+                        SKIPPABLE.join(", ")
+                    )));
+                }
+                controls.skip.insert(step.to_string());
+            }
+        }
+        controls.mount_early = self.hook_flag("mount-early")?;
+        controls.unguarded = self.hook_flag("unguarded")?;
+        controls.head = self.hook_flag("head")?;
+        let points = self.hook("pause-at")?;
+        self.hook_allowed("pause-file")?;
+        let file = self.absolute("pause-file")?;
+        let pause = match (points, file) {
+            (None, None) => None,
+            (Some(points), Some(file)) => Some(Pause {
+                points: points.split(',').map(str::to_string).collect(),
+                file,
+            }),
+            _ => return Err(Usage("--pause-at and --pause-file go together".into())),
+        };
+        let snapshot = self.required("snapshot")?;
+        command::snapshot_name(&snapshot).map_err(Usage)?;
+        let pool = self.required("pool")?;
+        command::pool_name(&pool).map_err(Usage)?;
+        let log = if restore {
+            Some(
+                self.required_absolute("log")?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            None
+        };
+        let launcher = self.required_absolute("launcher")?;
+        let tool = self.required_absolute("reguid")?;
+        let tool_ids = match self.optional("reguid-ids")? {
+            Some(ids) => command::tool_ids(&ids).map_err(Usage)?,
+            None => command::TOOL_IDS,
+        };
+        Ok(Restore {
+            setup: Setup {
+                skyzfsd: self
+                    .optional("skyzfsd")?
+                    .unwrap_or_else(|| "skyzfsd".into()),
+                launcher,
+                tool,
+                tool_ids,
+                endpoint: self.required("endpoint")?,
+                bucket: self.required("bucket")?,
+                source: self.required("source")?,
+                clone: self.required("clone")?,
+                run_dir: self
+                    .absolute("run-dir")?
+                    .unwrap_or_else(|| PathBuf::from(command::RUN_DIR)),
+                work: self.required_absolute("work")?,
+            },
+            options: Options {
+                snapshot,
+                pool,
+                altroot: self.altroot()?,
+                log,
+                controls,
+            },
+            pause,
+        })
     }
 
     /// `--keep` and `--abandoned-keep-s`.

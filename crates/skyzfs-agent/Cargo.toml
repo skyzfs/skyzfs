@@ -12,11 +12,15 @@ postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
 # Kills a timed-out command's process group (`host`).
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process", "time"] }
 skyzfs-control = { workspace = true }
+# The clone's labels and the configuration the GUID tool reads (M3.5).
+skyzfs-nvlist = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The recorded pools' records (`tests/fixtures/pools`), which are gzipped.
+flate2 = { workspace = true }
 # The ring's size, for the bound on the syncs after a rewind import
 # (`engine::SYNC_PAST_MAX`); the agent links nothing of the daemon.
 skyzfs-uberblock = { workspace = true }

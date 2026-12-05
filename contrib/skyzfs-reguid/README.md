@@ -55,7 +55,12 @@ Two means, each sufficient alone (cases G and N below):
    `zfs_file_open`; the program wraps it at link time and refuses every
    path but the clone's, before it is opened. The clone's path is the
    one leaf the configuration may have: a configuration with any other
-   leaf, or an interior vdev, is refused before the import (case L).
+   leaf, or an interior vdev, is refused before the import (case L),
+   and so is a one leaf that is a log device (`is_log` set: the clone
+   would be a copy of the original's log, case O). The clone itself is
+   opened with `O_EXCL`, so while anything holds it exclusively, a
+   pool the kernel has imported on it above all, the open fails with
+   EBUSY and the import with it, having written nothing (case X).
    This is the only guard inside the process for the log, cache and
    spare devices, which libzpool opens by the paths in the pool's own
    configuration during the load, whatever the given configuration
@@ -68,7 +73,23 @@ Two means, each sufficient alone (cases G and N below):
    The namespace also covers libzpool's own reads, which do not go
    through `zfs_file_open`: when the cache file it is given (the tool
    gives it none, below) cannot be read, it reads
-   `/boot/zfs/zpool.cache` at start.
+   `/boot/zfs/zpool.cache` at start. The agent runs the tool through
+   `skyzfs-reguid-launch` (`bins/skyzfs-reguid-launch`), which makes
+   this root and also gives the tool PID, network and IPC namespaces
+   of its own (it runs as their PID 1), user and group ids of its own
+   (not 0 and not nobody's, refused while a process holds the user id;
+   the agent's `--reguid-ids`, 65533:65533 by default) with no
+   supplementary group, and no capability at all: an empty bounding,
+   permitted, effective, inheritable and ambient set, with
+   `no_new_privs`. The clone's node and the files the launcher stages
+   are owned by those ids. The tool ends when its launcher does: it
+   takes its ids before `PR_SET_PDEATHSIG`, and the launcher takes the
+   same ids after the start. The launcher closes every descriptor it
+   inherited above 2 and takes only a pipe or the null device as 0, 1
+   and 2 (a terminal too with `--terminal`, for a person who runs it).
+   The trials here build their own root and do not use the launcher;
+   its own root-only test (`tests/in_namespace.rs` there) runs a probe
+   in its place.
 
 And the clone is checked to be the clone: `stat(2)` of the leaf's path
 must give a block device with the device number the tool was given,

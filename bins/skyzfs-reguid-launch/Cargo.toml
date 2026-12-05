@@ -1,0 +1,19 @@
+[package]
+name = "skyzfs-reguid-launch"
+description = "Runs the offline GUID tool (skyzfs-reguid) in a private mount namespace that holds nothing but the tool, its configuration and the clone (design §5.4; M3.5)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The namespace: unshare, the mounts, the device nodes, pivot_root, the
+# tool's ids and the capabilities dropped before the tool runs, and
+# isatty for the standard descriptors.
+rustix = { version = "1", features = ["event", "fs", "mount", "process", "termios", "thread"] }
+# close_range, which rustix 1.1 does not have.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -189,7 +189,7 @@
 //! - `skyzfs:assist`, the agent's own ([`ASSIST_PROPERTY`]), is left out,
 //!   and so are `filesystem_count` and `snapshot_count`, which libzfs
 //!   calls local though they are counters, and which no read alone
-//!   fetches (`COUNTERS`).
+//!   fetches ([`COUNTERS`]).
 //! - A dataset that (2) or (3) names and (1) did not list was created
 //!   after the list: it is no member of the take, and is left out. The
 //!   engine's check reads the pool again after its take, and a pool that
@@ -360,6 +360,7 @@ use serde_json::Value;
 
 use super::{
     Dataset, Held, Layout, PoolState, Props, Snap, Vdev, VdevKind, Zfs, ZfsError, ASSIST_PROPERTY,
+    COUNTERS,
 };
 use crate::host::{Host, Node, Output};
 use crate::manifest::Kind;
@@ -2060,15 +2061,6 @@ fn member_order(pool: &str, a: &str, b: &str) -> std::cmp::Ordering {
 /// The most bytes a property's value can have: `ZFS_MAXPROPLEN` less
 /// its terminating NUL.
 pub const VALUE_MOST: usize = 8191;
-
-/// Properties that `zfs get -s local` lists but the manifest does not
-/// carry. `filesystem_count` and `snapshot_count` are counters, not
-/// settings: libzfs gives them the source `local` wherever ZFS keeps
-/// them (`get_numeric_property` in `libzfs_dataset.c`: "not default,
-/// must be local"), which it does once a limit is set on the dataset or
-/// above it. `snapshot_count` grows with the take itself, so that the
-/// reads before and after it would never agree (Codex on #157).
-const COUNTERS: [&str; 2] = ["filesystem_count", "snapshot_count"];
 
 /// Whether the manifest carries a property that `zfs get -s local`
 /// lists: not the agent's own (it is not the pool's), not a counter.

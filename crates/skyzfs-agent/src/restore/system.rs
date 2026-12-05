@@ -1,0 +1,2581 @@
+//! [`Ops`] on the machine: `skyzfsd clone` and `skyzfsd serve` for the
+//! clone (the lead's ruling on the plan of M3.5, point 1), the GUID tool
+//! through `skyzfs-reguid-launch`, and the `zfs` and `zpool` commands,
+//! each within a time limit, in the locale `C` ([`Host`]).
+//!
+//! # What each call runs
+//!
+//! - [`Ops::resolve`]: `skyzfsd clone --dir WORK/vol --endpoint URL
+//!   --bucket B --volume CLONE --from SOURCE --snapshot T --manifest-out
+//!   WORK/manifest --run-dir RUN`. The daemon reads the snapshot's row,
+//!   checks the manifest against it, pins the snapshot for the clone,
+//!   makes the clone in object storage and a cache volume of it in
+//!   `WORK/vol` ([`clone_line`] reads its line, which names the cut's
+//!   group). The agent has no reader of object storage of its own.
+//! - [`Ops::clone_volume`]: `skyzfsd serve --dir WORK/vol --run-dir
+//!   RUN`, started in a process group of its own with its output in
+//!   `WORK/serve.out` and `WORK/serve.err`, and left running: the
+//!   restored pool's device is the one it serves. Its first line,
+//!   `ready /dev/ublkbN` ([`ready_line`]), is waited for, at most
+//!   [`Limits::serve`]; its pid is written to `WORK/serve.pid`. The
+//!   four label areas are then read from the device.
+//! - [`Ops::imported_leaves`]: `zpool status -P -L` of every pool; each
+//!   word that begins a vdev's line with `/` is a leaf, and its device
+//!   number is read by `stat` ([`status_leaves`]).
+//! - [`Ops::run_tool`]: the configuration written to `WORK/config`
+//!   (mode 0400), then `LAUNCHER UID:GID TOOL MAJOR:MINOR WORK/config
+//!   EXPECTED NEW NAME`, UID:GID the tool's own ids ([`Setup::tool_ids`]).
+//! - [`Ops::import`]: `zpool import -d WORK/dev -o cachefile=none -N -R
+//!   ALTROOT [-o readonly=on] GUID POOL`, where `WORK/dev` holds one
+//!   entry, a link to the clone's device, so that no other device is
+//!   scanned. No `-f`: the tool exported the pool (this module's
+//!   reading; the stand-in forced the read-only import).
+//! - [`Ops::add_log`]: `zpool add POOL log DEVICE`, without `-f`: a
+//!   device that holds a label or a file system is refused by ZFS, and
+//!   a person decides.
+//! - [`Ops::inherit`]: `zfs inherit -S PROP DATASET`, back to a value
+//!   received with a send, or else inherited or the default (design
+//!   §5.4). Plain `zfs inherit` would hide a received value, and it
+//!   refuses the limits; with `-S`, libzfs, `zfs` and the kernel
+//!   (`zfs_ioc_inherit_prop`) refuse only `volsize` and `version`
+//!   (OpenZFS's source; no kernel run of this module has shown it yet).
+//! - [`Ops::limits`]: `zfs get -H -p -o property,value,received,source
+//!   LIMITS DATASET`, each of the six lines checked
+//!   ([`plan::limit_lines`]).
+//! - [`Ops::wait_free`]: `zpool wait -t free POOL` for at most
+//!   [`FREE_SLICE`]. Past it the command is killed, as [`Host::run`]
+//!   kills one past its limit, and the call answers `false`; the wait
+//!   is in the kernel's interruptible sleep (`cv_wait_sig`), so it ends
+//!   at once, and the host counts it among its children left running
+//!   until it is reaped. [`Ops::freeing`]: `zpool get -H -p -o value
+//!   freeing POOL`, one number and a newline, or the read fails.
+//! - [`Ops::received`]: `zfs get -H -o received,source PROP DATASET`,
+//!   one line of two fields read by [`plan::received_line`]; `-` is
+//!   none. A received path reads under the altroot as a local one does
+//!   (libzfs's `zfs_prop_get_recvd` goes through `zfs_prop_get`), and
+//!   the run takes the altroot off ([`plan::strip_altroot`]).
+//!   [`Ops::feature`]: `zpool get -H -o value feature@NAME POOL`,
+//!   `disabled`, `enabled` or `active` and a newline.
+//! - [`Ops::real_path`]: no command; [`real_path`], `lstat` up to the
+//!   deepest part that exists, then `realpath(3)` of it.
+//! - The rest are the commands their docs name, with `-H` and `-p`
+//!   where they read.
+//!
+//! A command that does not end 0 is [`Error::Failed`], with its words.
+//!
+//! # The holds' lines
+//!
+//! `zfs holds -H` prints `SNAPSHOT\tTAG\tWHEN`, and a tag may hold a tab
+//! or a newline. Here every line must be three fields and name a
+//! snapshot asked for, or the read fails ([`hold_lines`]). A forged
+//! line can still add a hold that is not there, which makes the restore
+//! release a tag that is not held (an error) or refuse for a hold that
+//! is not there: never one that hides a hold, since a forged line only
+//! adds. The clone's pool is the restore's own; a person releases such
+//! a tag by hand. The count against `userrefs` that the publish's reads
+//! make ([`crate::zfs::cli`]) is not made here.
+//!
+//! # Local properties
+//!
+//! Read as the publisher reads them ([`crate::zfs::cli`], "The
+//! manifest's read"; review of #230, D4), since a value may hold a
+//! newline and a tab: `zfs get -H -p -s local -o name,property all DS`
+//! lists the pairs (names hold neither), `zfs get -H -p -s local -o
+//! name,property,value all DS` reads the values, taken only where its
+//! lines name exactly those pairs in their order, and otherwise each
+//! value is read alone, `zfs get -H -p -o value PROPERTY DS`, which
+//! prints it and one newline. A value that still cannot be read fails
+//! the read. So a value with a newline is read whole, and a forged line
+//! sets nothing ([`local_values`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::plan::{self, Dataset, Snap};
+use super::run::{Areas, Clone, Error, Ops, Resolved};
+use crate::host::{Host, Node, Output};
+use crate::manifest::Manifest;
+use crate::zfs::cli::{holds_batches, match_values, parse_pairs, VALUE_MOST};
+
+/// The time limits of the commands, provisional (no figure of a run
+/// sets them yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// `skyzfsd clone`: a place in object storage and four labels read.
+    pub clone: Duration,
+    /// From `skyzfsd serve`'s start to its `ready` line.
+    pub serve: Duration,
+    /// The GUID tool.
+    pub tool: Duration,
+    /// A command that reads.
+    pub read: Duration,
+    /// A command that changes the pool (import, destroy, rollback...).
+    pub change: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            clone: Duration::from_secs(600),
+            serve: Duration::from_secs(120),
+            tool: Duration::from_secs(300),
+            read: Duration::from_secs(300),
+            change: Duration::from_secs(900),
+        }
+    }
+}
+
+/// How long one `zpool wait -t free` runs before the rollback step reads
+/// the pool's `freeing` ([`super::run::FREE_STALL_NS`]); the wait has no
+/// total limit.
+pub const FREE_SLICE: Duration = Duration::from_secs(10);
+
+/// Where the restore's files are, and the programs it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setup {
+    /// `skyzfsd`.
+    pub skyzfsd: String,
+    /// `skyzfs-reguid-launch`, an absolute path.
+    pub launcher: PathBuf,
+    /// The GUID tool, an absolute path.
+    pub tool: PathBuf,
+    /// The user and group ids the launcher runs the tool under.
+    pub tool_ids: (u32, u32),
+    /// The object storage's endpoint.
+    pub endpoint: String,
+    /// The bucket.
+    pub bucket: String,
+    /// The volume that published the snapshot.
+    pub source: String,
+    /// The clone's name in object storage.
+    pub clone: String,
+    /// The daemons' run directory.
+    pub run_dir: PathBuf,
+    /// The restore's own directory, missing or empty at the start.
+    pub work: PathBuf,
+}
+
+impl Setup {
+    /// The clone's volume.
+    pub fn volume(&self) -> PathBuf {
+        self.work.join("vol")
+    }
+}
+
+/// The test hook's pause: at each of `points`, the line `paused POINT`,
+/// then a wait until `file` is there, which is then removed, and the
+/// line `resumed POINT`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pause {
+    /// The points ([`super::run`]'s looks).
+    pub points: BTreeSet<String>,
+    /// The file that lets the restore go on.
+    pub file: PathBuf,
+}
+
+/// [`Ops`] on the machine ([module docs](self)).
+pub struct System<H: Host> {
+    host: H,
+    setup: Setup,
+    limits: Limits,
+    pause: Option<Pause>,
+    out: Box<dyn FnMut(&str)>,
+    /// The serve started, kept so that it is not reaped as a zombie by
+    /// nothing; it is never waited for once ready.
+    serve: Option<Child>,
+}
+
+impl<H: Host> System<H> {
+    /// The adapter on `host`; each line of the output to `out`.
+    pub fn new(
+        host: H,
+        setup: Setup,
+        limits: Limits,
+        pause: Option<Pause>,
+        out: Box<dyn FnMut(&str)>,
+    ) -> Self {
+        System {
+            host,
+            setup,
+            limits,
+            pause,
+            out,
+            serve: None,
+        }
+    }
+
+    /// The pid of the serve this restore started, if it did.
+    pub fn serve_pid(&self) -> Option<u32> {
+        self.serve.as_ref().map(Child::id)
+    }
+
+    fn run(&mut self, program: &str, args: &[&str], limit: Duration) -> Result<Output, Error> {
+        self.host
+            .run(program, args, &[], limit)
+            .map_err(|e| Error::Failed(format!("{program} {}: {e}", args.join(" "))))
+    }
+
+    /// `program args`, which must end 0: its standard output.
+    fn must(&mut self, program: &str, args: &[&str], limit: Duration) -> Result<String, Error> {
+        let out = self.run(program, args, limit)?;
+        if out.code != Some(0) {
+            return Err(Error::Failed(said(program, args, &out)));
+        }
+        String::from_utf8(out.stdout).map_err(|_| {
+            Error::Failed(format!(
+                "{program} {}: its output is not UTF-8",
+                args.join(" ")
+            ))
+        })
+    }
+
+    fn zfs(&mut self, args: &[&str]) -> Result<String, Error> {
+        let limit = self.limits.change;
+        self.must("zfs", args, limit)
+    }
+
+    fn read(&mut self, program: &str, args: &[&str]) -> Result<String, Error> {
+        let limit = self.limits.read;
+        self.must(program, args, limit)
+    }
+
+    /// `program args`, which must end 0: its standard output's bytes.
+    fn read_bytes(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>, Error> {
+        let limit = self.limits.read;
+        let out = self.run(program, args, limit)?;
+        if out.code != Some(0) {
+            return Err(Error::Failed(said(program, args, &out)));
+        }
+        Ok(out.stdout)
+    }
+}
+
+/// A failed command's words: the command, its status and the end of
+/// its standard error (or output).
+fn said(program: &str, args: &[&str], out: &Output) -> String {
+    let words = if out.stderr.is_empty() {
+        &out.stdout
+    } else {
+        &out.stderr
+    };
+    let text = String::from_utf8_lossy(words);
+    let text = text.trim();
+    let tail: String = {
+        let n = text.chars().count();
+        text.chars().skip(n.saturating_sub(600)).collect()
+    };
+    let status = out
+        .code
+        .map_or_else(|| "a signal".to_string(), |c| format!("status {c}"));
+    format!("{program} {}: {status}: {tail}", args.join(" "))
+}
+
+/// The group named on `skyzfsd clone`'s line (`cloned ...: ..., the
+/// pool's transaction group G[...]`). Only the one line that starts
+/// `cloned ` is read, and the phrase must be on it once: a `--dir` path
+/// that holds the phrase is refused, not read first (review of #230,
+/// N1).
+pub fn clone_line(out: &str) -> Result<u64, String> {
+    let at = "the pool's transaction group ";
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("cloned ")).collect();
+    let [line] = lines[..] else {
+        return Err(format!(
+            "skyzfsd clone printed {} lines that start `cloned `, not one: {}",
+            lines.len(),
+            out.trim()
+        ));
+    };
+    let found: Vec<usize> = line.match_indices(at).map(|(i, _)| i).collect();
+    let i = match found[..] {
+        [i] => i,
+        [] => {
+            return Err(format!(
+                "skyzfsd clone's line names no transaction group (a skyzfsd older than this \
+                 agent?): {}",
+                line.trim()
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "skyzfsd clone's line names a transaction group more than once: {}",
+                line.trim()
+            ))
+        }
+    };
+    // The group runs to a comma, a space or the end of the line, and is
+    // decimal digits only: `812x` or `+812` is not read as 812.
+    let word = line[i + at.len()..]
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "skyzfsd clone's group cannot be read: {}",
+            line.trim()
+        ));
+    }
+    word.parse()
+        .map_err(|_| format!("skyzfsd clone's group cannot be read: {}", line.trim()))
+}
+
+/// The device of `skyzfsd serve`'s line `ready /dev/ublkbN`, where
+/// `out` holds it as a whole line.
+pub fn ready_line(out: &str) -> Option<&str> {
+    // Only whole lines: the file may be read as the line is written.
+    let whole = &out[..out.rfind('\n')?];
+    whole
+        .lines()
+        .find_map(|l| l.strip_prefix("ready "))
+        .filter(|d| d.starts_with("/dev/") && !d.contains(char::is_whitespace))
+}
+
+/// The leaves of `zpool status -P -L`: the first word of each line of
+/// a pool's configuration that begins with `/`.
+pub fn status_leaves(status: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in status.lines() {
+        let s = line.trim();
+        if s.starts_with("config:") {
+            inside = true;
+            continue;
+        }
+        if s.starts_with("errors:") || s.starts_with("pool:") {
+            inside = false;
+            continue;
+        }
+        if inside {
+            if let Some(word) = s.split_whitespace().next() {
+                if word.starts_with('/') {
+                    out.push(word.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Undo the mount table's escapes (`\040` and the like).
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(u8::is_ascii_digit)
+            && b[i + 1..i + 4].iter().all(|c| *c <= b'7')
+        {
+            let v = u32::from(b[i + 1] - b'0') * 64
+                + u32::from(b[i + 2] - b'0') * 8
+                + u32::from(b[i + 3] - b'0');
+            if let Ok(v) = u8::try_from(v) {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `path`, absolute, resolved as the kernel and libzfs's `mkdirp`
+/// walk it ([`Ops::real_path`]): one component at a time from the root,
+/// each looked at with `lstat`. A symbolic link is replaced by its
+/// target where it is met (from the root if absolute, else from the
+/// directory that holds it), so a `..` after it applies to where it
+/// led (review of #230 at 1960f5b, B1); `.` is dropped; `..` takes the
+/// last component off what is resolved, which holds no link; a
+/// component that does not exist is kept, as the directory a mount
+/// would make. A component that a link named and that does not exist
+/// is a dangling link: an error, as `mkdir -p` fails on one. More than
+/// 40 links is a loop (ELOOP). A component that exists and is not a
+/// directory, the last one too, is an error (ENOTDIR), so that a `..`
+/// after a file is never taken off by text where the kernel would fail
+/// (review of #230 at efbfe31, defect 1).
+pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not absolute", path.display()),
+        ));
+    }
+    // (component, whether a link's target named it)
+    let mut todo: VecDeque<(std::ffi::OsString, bool)> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some((n.to_os_string(), false)),
+            Component::ParentDir => Some(("..".into(), false)),
+            _ => None,
+        })
+        .collect();
+    let mut done = PathBuf::from("/");
+    let mut links = 0usize;
+    while let Some((part, from_link)) = todo.pop_front() {
+        if part == ".." {
+            done.pop();
+            continue;
+        }
+        let next = done.join(&part);
+        match fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > 40 {
+                    return Err(io::Error::other(format!(
+                        "{}: too many levels of symbolic links",
+                        path.display()
+                    )));
+                }
+                let to = fs::read_link(&next)?;
+                if to.is_absolute() {
+                    done = PathBuf::from("/");
+                }
+                let mut front: Vec<(std::ffi::OsString, bool)> = to
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(n) => Some((n.to_os_string(), true)),
+                        Component::ParentDir => Some(("..".into(), true)),
+                        _ => None,
+                    })
+                    .collect();
+                while let Some(c) = front.pop() {
+                    todo.push_front(c);
+                }
+            }
+            Ok(m) if !m.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{}: not a directory", next.display()),
+                ));
+            }
+            Ok(_) => done = next,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !from_link => done = next,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{}: a dangling symbolic link: {e}", next.display()),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
+}
+
+/// The pool's datasets and snapshots in the mount table `mounts`
+/// (`/proc/self/mounts`): `(source, place)`, the deepest place first.
+pub fn mount_lines(mounts: &str, pool: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = mounts
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            if f.len() < 4 || f[2] != "zfs" {
+                return None;
+            }
+            let source = unescape(f[0]);
+            let ours = source == pool
+                || source.starts_with(&format!("{pool}/"))
+                || source.starts_with(&format!("{pool}@"));
+            ours.then(|| (source, unescape(f[1])))
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let depth = |p: &str| p.trim_end_matches('/').matches('/').count();
+        depth(&b.1).cmp(&depth(&a.1)).then_with(|| a.1.cmp(&b.1))
+    });
+    out
+}
+
+/// `zfs holds -H`'s lines for `asked`: `(snapshot, tag)`; a line that
+/// is not three fields, or names a snapshot not asked, is an error
+/// ([module docs](self)).
+pub fn hold_lines(out: &str, asked: &BTreeSet<&str>) -> Result<Vec<(String, String)>, String> {
+    let mut holds = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 3 || !asked.contains(f[0]) {
+            return Err(format!(
+                "zfs holds gave a line that is not a hold of a snapshot asked: {line:?} (a \
+                 tag with a tab or a newline: release it by hand)"
+            ));
+        }
+        holds.push((f[0].to_string(), f[1].to_string()));
+    }
+    Ok(holds)
+}
+
+/// A dataset's local values from the two reads of [the module
+/// docs](self) ("Local properties"): `pairs`, the output of `-o
+/// name,property`, and `values`, that of `-o name,property,value`.
+/// `Ok(Err(properties))` where the values cannot be trusted and each of
+/// those properties must be read alone; an error where the pairs are
+/// not those of `dataset`.
+#[allow(clippy::type_complexity)]
+pub fn local_values(
+    dataset: &str,
+    pairs: &[u8],
+    values: &[u8],
+) -> Result<Result<BTreeMap<String, Vec<u8>>, Vec<String>>, String> {
+    let pairs = parse_pairs(pairs)?;
+    if let Some((name, _)) = pairs.iter().find(|(name, _)| name != dataset) {
+        return Err(format!("zfs get of {dataset} listed a property of {name}"));
+    }
+    let (mut read, again) = match_values(&pairs, values);
+    if !again.is_empty() {
+        return Ok(Err(pairs.into_iter().map(|(_, p)| p).collect()));
+    }
+    Ok(Ok(pairs
+        .into_iter()
+        .filter_map(|pair| {
+            let value = read.remove(&pair)?;
+            Some((pair.1, value))
+        })
+        .collect()))
+}
+
+/// `zfs get -H -p -o value PROPERTY DS`'s output: the value and one
+/// newline, exactly, and no longer than a value can be.
+pub fn one_value(out: &[u8]) -> Option<Vec<u8>> {
+    match out.strip_suffix(b"\n") {
+        Some(value) if value.len() <= VALUE_MOST => Some(value.to_vec()),
+        _ => None,
+    }
+}
+
+/// `zfs list -H -p -t filesystem,volume -o name,guid,origin`'s lines.
+pub fn dataset_lines(out: &str) -> Result<Vec<Dataset>, String> {
+    out.lines()
+        .map(|line| match line.split('\t').collect::<Vec<_>>()[..] {
+            [name, guid, origin] if !name.is_empty() => Ok(Dataset {
+                name: name.to_string(),
+                guid: decimal(guid).ok_or_else(|| format!("a GUID: {line:?}"))?,
+                origin: match origin {
+                    "-" => None,
+                    o if o.contains('@') => Some(o.to_string()),
+                    _ => return Err(format!("an origin: {line:?}")),
+                },
+            }),
+            _ => Err(format!(
+                "zfs list gave a line that is not a dataset: {line:?}"
+            )),
+        })
+        .collect()
+}
+
+/// Decimal digits only, as a `u64`.
+fn decimal(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// `zfs list -H -p -t snapshot -o name,guid,createtxg`'s lines.
+pub fn snapshot_lines(out: &str) -> Result<Vec<Snap>, String> {
+    out.lines()
+        .map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f[..] {
+                [name, guid, txg] => Ok(Snap {
+                    name: name.to_string(),
+                    guid: guid.parse().map_err(|_| format!("a GUID: {line:?}"))?,
+                    createtxg: txg.parse().map_err(|_| format!("a createtxg: {line:?}"))?,
+                }),
+                _ => Err(format!(
+                    "zfs list gave a line that is not a snapshot: {line:?}"
+                )),
+            }
+        })
+        .collect()
+}
+
+/// A device number's major and minor.
+fn numbers(rdev: u64) -> (u32, u32) {
+    (rustix::fs::major(rdev), rustix::fs::minor(rdev))
+}
+
+/// The four label areas of the device at `path`, as
+/// `skyzfs_nvlist::read_labels` takes them: each label's `vdev_phys_t`
+/// (`PHYS_SIZE` bytes) with its offset on the device, the end labels
+/// placed on the device's size rounded down to a whole label, as ZFS
+/// places them ([`skyzfs_nvlist::phys_offsets`]).
+fn label_areas(path: &Path) -> io::Result<Areas> {
+    let mut f = fs::File::open(path)?;
+    let size = f.seek(SeekFrom::End(0))?;
+    let offsets = skyzfs_nvlist::phys_offsets(size)
+        .ok_or_else(|| io::Error::other(format!("{size} bytes, too small for four labels")))?;
+    let mut areas = Vec::with_capacity(offsets.len());
+    for at in offsets {
+        let mut buf = vec![0u8; skyzfs_nvlist::PHYS_SIZE];
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(&mut buf)?;
+        areas.push((at, buf));
+    }
+    Ok(areas)
+}
+
+/// One directory on the path down to the private directory, as `lstat`
+/// reads it (design §5.4 at 1ad9eec; [`private_dir`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    /// The directory.
+    pub path: PathBuf,
+    /// Its owner.
+    pub uid: u32,
+    /// Its mode's permission bits, with set-id and sticky.
+    pub mode: u32,
+    /// A directory, and not a symbolic link.
+    pub dir: bool,
+    /// Whether its POSIX access ACL grants write to anyone but the
+    /// owner ([`acl_grants_write`]).
+    pub acl_write: bool,
+}
+
+const STICKY: u32 = 0o1000;
+
+/// The design's bar (§5.4 at 1ad9eec), judged on what was read: `d` is
+/// the private directory, `ancestors` every directory above it from `/`
+/// down, `agent` the agent's effective uid. The reasons it fails, one
+/// for each directory that does; none when it holds.
+///
+/// - `d` is a directory the agent owns with no group or other bit at
+///   all (mode 0700 or less) and no ACL that grants write.
+/// - Each ancestor is a directory owned by root or the agent, and has
+///   no group or other write bit and no ACL that grants one, or is
+///   sticky with the entry below it on the path owned by the agent.
+///
+/// Conservative reading, marked: the design names the owners in the
+/// first branch; the sticky branch is held to them too, since the
+/// owner of a sticky directory can still rename or remove any entry
+/// in it.
+pub fn private_refusals(d: &Seen, ancestors: &[Seen], agent: u32) -> Vec<String> {
+    let mut no = Vec::new();
+    let path = |s: &Seen| s.path.display().to_string();
+    if !d.dir {
+        no.push(format!(
+            "{} is not a directory (a link is not followed)",
+            path(d)
+        ));
+    } else if d.uid != agent {
+        no.push(format!(
+            "{} is owned by uid {}, not the agent's {agent}",
+            path(d),
+            d.uid
+        ));
+    } else if d.mode & 0o077 != 0 || d.acl_write {
+        no.push(format!(
+            "{} has mode {:04o}{}: no group or other bit may be set",
+            path(d),
+            d.mode,
+            if d.acl_write {
+                " and an ACL that grants write"
+            } else {
+                ""
+            }
+        ));
+    }
+    for (i, a) in ancestors.iter().enumerate() {
+        let below = ancestors.get(i + 1).unwrap_or(d);
+        if !a.dir {
+            no.push(format!(
+                "{} is not a directory (a link is not followed)",
+                path(a)
+            ));
+        } else if a.uid != 0 && a.uid != agent {
+            no.push(format!(
+                "{} is owned by uid {}, neither root nor the agent's {agent}",
+                path(a),
+                a.uid
+            ));
+        } else if (a.mode & 0o022 != 0 || a.acl_write)
+            && !(a.mode & STICKY != 0 && below.uid == agent)
+        {
+            no.push(format!(
+                "{} has mode {:04o}{}, and {}",
+                path(a),
+                a.mode,
+                if a.acl_write {
+                    " and an ACL that grants write"
+                } else {
+                    ""
+                },
+                if a.mode & STICKY == 0 {
+                    "is not sticky: another user can write in it".to_string()
+                } else {
+                    format!(
+                        "is sticky, but {} below it is owned by uid {}, not the agent's {agent}",
+                        path(below),
+                        below.uid
+                    )
+                }
+            ));
+        }
+    }
+    no
+}
+
+/// Whether a POSIX access ACL, as the kernel stores it in the extended
+/// attribute `system.posix_acl_access` (a version 2 header, then 8-byte
+/// entries of tag, permissions and id, little-endian), grants write to
+/// anyone but the owner: a named user, the owning group or a named
+/// group with `w` while the mask, where there is one, has `w`, or the
+/// other entry with `w`. A value that does not parse counts as one that
+/// grants write. On Linux the mode's group bits are the mask, so the
+/// mode check sees the same thing; this reads it anyway.
+pub fn acl_grants_write(value: &[u8]) -> bool {
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    const W: u16 = 0o2;
+    let Some((head, rest)) = value.split_first_chunk::<4>() else {
+        return true;
+    };
+    if u32::from_le_bytes(*head) != 2 || rest.len() % 8 != 0 {
+        return true;
+    }
+    let entries: Vec<(u16, u16)> = rest
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|e| {
+            (
+                u16::from_le_bytes([e[0], e[1]]),
+                u16::from_le_bytes([e[2], e[3]]),
+            )
+        })
+        .collect();
+    let mask_w = entries
+        .iter()
+        .find(|(t, _)| *t == MASK)
+        .is_none_or(|(_, p)| p & W != 0);
+    entries.iter().any(|(tag, perm)| {
+        perm & W != 0
+            && match *tag {
+                USER | GROUP_OBJ | GROUP => mask_w,
+                OTHER => true,
+                _ => false,
+            }
+    })
+}
+
+/// Every directory above `d`, absolute and resolved, from `/` down to
+/// its parent.
+fn above(d: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut up = d.to_path_buf();
+    while up.pop() {
+        out.push(up.clone());
+    }
+    out.reverse();
+    out
+}
+
+/// The value of the extended attribute that `get` reads (`lgetxattr`
+/// of one name on one path): `None` where there is none (`ENODATA`, or
+/// `EOPNOTSUPP` where the file system keeps none). Sized first with an
+/// empty buffer and read again while it grows (`ERANGE`), so that a
+/// large ACL is read whole (review of #230 at efbfe31, defect 2). Any
+/// other error is an error: the bar fails closed.
+pub fn read_xattr(
+    mut get: impl FnMut(&mut [u8]) -> Result<usize, rustix::io::Errno>,
+) -> io::Result<Option<Vec<u8>>> {
+    use rustix::io::Errno;
+    for _ in 0..8 {
+        let size = match get(&mut []) {
+            Ok(n) => n,
+            Err(e) if e == Errno::NODATA || e == Errno::OPNOTSUPP => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut buf = vec![0u8; size];
+        match get(&mut buf[..]) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(Some(buf));
+            }
+            Err(e) if e == Errno::RANGE => continue,
+            Err(e) if e == Errno::NODATA || e == Errno::OPNOTSUPP => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(io::Error::other(
+        "an extended attribute kept growing while it was read",
+    ))
+}
+
+/// `path` as `lstat` reads it, with its ACL ([`Seen`]). An NFSv4 ACL
+/// (`system.nfs4_acl`), which the bar does not parse, counts as one
+/// that grants write (review of #230 at efbfe31).
+fn seen(path: &Path) -> io::Result<Seen> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = fs::symlink_metadata(path)?;
+    let posix = read_xattr(|b| rustix::fs::lgetxattr(path, "system.posix_acl_access", b))?;
+    let nfs4 = read_xattr(|b| rustix::fs::lgetxattr(path, "system.nfs4_acl", b))?;
+    let acl_write = posix.is_some_and(|v| acl_grants_write(&v)) || nfs4.is_some();
+    Ok(Seen {
+        path: path.to_path_buf(),
+        uid: m.uid(),
+        mode: m.mode() & 0o7777,
+        dir: m.file_type().is_dir(),
+        acl_write,
+    })
+}
+
+/// The first link, or other thing that is not a directory, on the
+/// part of `path` that exists, read with `lstat` from the root down;
+/// `None` when every component that exists is a directory. `path` must
+/// be absolute with no `.` or `..`.
+fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Ok(Some(format!(
+            "the altroot {} must be absolute with no . or ..",
+            path.display()
+        )));
+    }
+    let mut at = PathBuf::from("/");
+    for c in path.components() {
+        let Component::Normal(n) = c else {
+            continue;
+        };
+        at.push(n);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = fs::read_link(&at)?;
+                return Ok(Some(format!(
+                    "{} is a symbolic link (to {}): ZFS is given the altroot as typed, so \
+                     its path must hold no link; give the path the link leads to",
+                    at.display(),
+                    to.display()
+                )));
+            }
+            Ok(m) if !m.is_dir() => {
+                return Ok(Some(format!("{} is not a directory", at.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+/// The private directory D of design §5.4 (1ad9eec): the altroot's
+/// parent, judged on the altroot's path as typed, which is the path
+/// ZFS is given (`zpool import -R`) and the browse mounts under.
+///
+/// - No component of the typed path that exists may be a link or
+///   anything but a directory, so the typed path is the resolved one
+///   and what is checked is what ZFS uses (review of #230 at efbfe31,
+///   B-1).
+/// - D's own parent must exist, so that every directory above D is one
+///   that was there.
+/// - Every directory above D, read with `lstat`, is judged by
+///   [`private_refusals`] before D is made, so a refusal leaves nothing
+///   made (defect 3). Where D is still to be made, the entry below the
+///   last of them is the agent's.
+/// - D is made by the agent, mode 0700, when it does not exist; then D
+///   is judged with them.
+///
+/// `Ok(Ok(D))` when the bar holds, `Ok(Err(why))` when it does not;
+/// `Err` when a directory cannot be read.
+///
+/// Conservative reading, marked (confirmed by the lead at efbfe31): D
+/// is the altroot's parent, the nearest directory above it; an
+/// existing D is used as it is and not changed, so one that is not
+/// private is refused rather than made so.
+pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, String>> {
+    if let Some(why) = typed_refusal(altroot)? {
+        return Ok(Err(why));
+    }
+    let Some(d) = altroot.parent().filter(|d| d.parent().is_some()) else {
+        return Ok(Err(format!(
+            "the altroot {} has no parent other than /, which is no private directory",
+            altroot.display()
+        )));
+    };
+    let ancestors = match above(d)
+        .iter()
+        .map(|a| seen(a))
+        .collect::<io::Result<Vec<_>>>()
+    {
+        Ok(a) => a,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Err(format!(
+                "the private directory {} cannot be made: a directory above it does not \
+                 exist ({e})",
+                d.display()
+            )));
+        }
+        Err(e) => return Err(e),
+    };
+    let there = match fs::symlink_metadata(d) {
+        Ok(_) => Some(seen(d)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    // Before anything is made: the ancestors, with the D the agent
+    // would make below the last of them.
+    let to_make = Seen {
+        path: d.to_path_buf(),
+        uid: agent,
+        mode: 0o700,
+        dir: true,
+        acl_write: false,
+    };
+    let no = private_refusals(there.as_ref().unwrap_or(&to_make), &ancestors, agent);
+    if !no.is_empty() {
+        return Ok(Err(no.join("; ")));
+    }
+    if there.is_none() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(d) {
+            return Ok(Err(format!(
+                "the private directory {} cannot be made: {e}",
+                d.display()
+            )));
+        }
+        let no = private_refusals(&seen(d)?, &ancestors, agent);
+        if !no.is_empty() {
+            return Ok(Err(no.join("; ")));
+        }
+    }
+    Ok(Ok(d.to_path_buf()))
+}
+
+impl<H: Host> Ops for System<H> {
+    fn now_ns(&mut self) -> u64 {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0)
+    }
+
+    fn emit(&mut self, line: &str) {
+        (self.out)(line);
+    }
+
+    fn pause(&mut self, at: &str) -> Result<(), Error> {
+        let Some(p) = &self.pause else {
+            return Ok(());
+        };
+        if !p.points.contains(at) {
+            return Ok(());
+        }
+        let file = p.file.clone();
+        (self.out)(&format!("paused {at}"));
+        loop {
+            match fs::remove_file(&file) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    return Err(Error::Failed(format!(
+                        "the pause's file {}: {e}",
+                        file.display()
+                    )))
+                }
+            }
+        }
+        (self.out)(&format!("resumed {at}"));
+        Ok(())
+    }
+
+    fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error> {
+        let s = self.setup.clone();
+        let vol = s.volume();
+        let manifest = s.work.join("manifest");
+        let (vol, manifest_s, run_dir) = (
+            vol.to_string_lossy().into_owned(),
+            manifest.to_string_lossy().into_owned(),
+            s.run_dir.to_string_lossy().into_owned(),
+        );
+        let args = [
+            "clone",
+            "--dir",
+            &vol,
+            "--endpoint",
+            &s.endpoint,
+            "--bucket",
+            &s.bucket,
+            "--volume",
+            &s.clone,
+            "--from",
+            &s.source,
+            "--snapshot",
+            snapshot,
+            "--manifest-out",
+            &manifest_s,
+            "--run-dir",
+            &run_dir,
+        ];
+        let out = self.run(&s.skyzfsd, &args, self.limits.clone)?;
+        // skyzfsd's 1 is any error not named by another status, an
+        // object storage or I/O error as well as a refusal: it is not
+        // read as a refusal of the restore's premises (review of #230,
+        // D8). Its words go with the failure.
+        if out.code != Some(0) {
+            return Err(Error::Failed(said(&s.skyzfsd, &args[..2], &out)));
+        }
+        let line = String::from_utf8_lossy(&out.stdout).into_owned();
+        let group = clone_line(&line).map_err(Error::Failed)?;
+        let bytes = fs::read(&manifest)
+            .map_err(|e| Error::Failed(format!("the manifest {}: {e}", manifest.display())))?;
+        if bytes.is_empty() {
+            return Err(Error::Refused(format!(
+                "snap/{snapshot} was published with no manifest: no restore is made of it"
+            )));
+        }
+        let manifest = Manifest::decode(&bytes)
+            .map_err(|e| Error::Refused(format!("the manifest of snap/{snapshot}: {e}")))?;
+        Ok(Resolved {
+            manifest,
+            group,
+            facts: vec![(
+                "cloned".into(),
+                vec![s.clone.clone(), s.source.clone(), group.to_string()],
+            )],
+        })
+    }
+
+    fn clone_volume(&mut self, _snapshot: &str) -> Result<Clone, Error> {
+        let s = self.setup.clone();
+        let out_path = s.work.join("serve.out");
+        let err_path = s.work.join("serve.err");
+        let file = |p: &Path| {
+            fs::File::create(p).map_err(|e| Error::Failed(format!("{}: {e}", p.display())))
+        };
+        let (stdout, stderr) = (file(&out_path)?, file(&err_path)?);
+        let child = Command::new(&s.skyzfsd)
+            .arg("serve")
+            .arg("--dir")
+            .arg(s.volume())
+            .arg("--run-dir")
+            .arg(&s.run_dir)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .process_group(0)
+            .spawn()
+            .map_err(|e| Error::Failed(format!("{} serve: {e}", s.skyzfsd)))?;
+        let pid = child.id();
+        self.serve = Some(child);
+        fs::write(s.work.join("serve.pid"), format!("{pid}\n"))
+            .map_err(|e| Error::Failed(format!("serve.pid: {e}")))?;
+        let start = Instant::now();
+        let device = loop {
+            let text = fs::read_to_string(&out_path).unwrap_or_default();
+            if let Some(d) = ready_line(&text) {
+                break d.to_string();
+            }
+            let ended = match self.serve.as_mut().map(Child::try_wait) {
+                Some(Ok(Some(status))) => Some(status.to_string()),
+                Some(Err(e)) => Some(e.to_string()),
+                _ => None,
+            };
+            if let Some(how) = ended {
+                let err = fs::read_to_string(&err_path).unwrap_or_default();
+                return Err(Error::Failed(format!(
+                    "skyzfsd serve of the clone ended ({how}) before its device was ready: {}",
+                    err.trim()
+                )));
+            }
+            if start.elapsed() > self.limits.serve {
+                return Err(Error::Failed(format!(
+                    "skyzfsd serve of the clone (pid {pid}) gave no device within {} s; it is \
+                     left running",
+                    self.limits.serve.as_secs()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let rdev = match self.host.stat(Path::new(&device)) {
+            Ok(Node::Block(rdev)) => rdev,
+            Ok(_) => return Err(Error::Failed(format!("{device} is not a block device"))),
+            Err(e) => return Err(Error::Failed(format!("{device}: {e}"))),
+        };
+        let areas = label_areas(Path::new(&device))
+            .map_err(|e| Error::Failed(format!("the labels of {device}: {e}")))?;
+        let dev = s.work.join("dev");
+        let name = Path::new(&device)
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("clone"));
+        fs::create_dir(&dev)
+            .and_then(|()| std::os::unix::fs::symlink(&device, dev.join(name)))
+            .map_err(|e| Error::Failed(format!("{}: {e}", dev.display())))?;
+        let (major, minor) = numbers(rdev);
+        Ok(Clone {
+            device: (major, minor),
+            areas,
+            facts: vec![(
+                "served".into(),
+                vec![device, format!("{major}:{minor}"), pid.to_string()],
+            )],
+        })
+    }
+
+    fn imported_leaves(&mut self) -> Result<Vec<Option<(u32, u32)>>, Error> {
+        let status = self.read("zpool", &["status", "-P", "-L"])?;
+        let mut leaves = Vec::new();
+        for path in status_leaves(&status) {
+            leaves.push(match self.host.stat(Path::new(&path)) {
+                Ok(Node::Block(rdev)) => Some(numbers(rdev)),
+                _ => None,
+            });
+        }
+        Ok(leaves)
+    }
+
+    fn new_guid(&mut self) -> Result<u64, Error> {
+        let mut f = fs::File::open("/dev/urandom")
+            .map_err(|e| Error::Failed(format!("/dev/urandom: {e}")))?;
+        loop {
+            let mut b = [0u8; 8];
+            f.read_exact(&mut b)
+                .map_err(|e| Error::Failed(format!("/dev/urandom: {e}")))?;
+            let g = u64::from_le_bytes(b);
+            if g != 0 {
+                return Ok(g);
+            }
+        }
+    }
+
+    fn run_tool(
+        &mut self,
+        config: &[u8],
+        device: (u32, u32),
+        expected: u64,
+        new: u64,
+        name: &str,
+    ) -> Result<(String, Option<i32>), Error> {
+        let path = self.setup.work.join("config");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&path)
+            .map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
+        io::Write::write_all(&mut f, config)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o400));
+        let launcher = self.setup.launcher.to_string_lossy().into_owned();
+        let tool = self.setup.tool.to_string_lossy().into_owned();
+        let config = path.to_string_lossy().into_owned();
+        let numbers = format!("{}:{}", device.0, device.1);
+        let ids = format!("{}:{}", self.setup.tool_ids.0, self.setup.tool_ids.1);
+        let (expected, new) = (expected.to_string(), new.to_string());
+        let out = self.run(
+            &launcher,
+            &[&ids, &tool, &numbers, &config, &expected, &new, name],
+            self.limits.tool,
+        )?;
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.code != Some(0) && !out.stderr.is_empty() {
+            // The launcher's own failure is on both; the tool's words
+            // are on its standard error.
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !text.contains(err.trim()) {
+                text.push_str(&format!("stderr\t{}\n", err.trim().replace('\n', " | ")));
+            }
+        }
+        Ok((text, out.code))
+    }
+
+    fn import(
+        &mut self,
+        guid: u64,
+        pool: &str,
+        altroot: &Path,
+        readonly: bool,
+    ) -> Result<(), Error> {
+        let dev = self.setup.work.join("dev").to_string_lossy().into_owned();
+        let alt = altroot.to_string_lossy().into_owned();
+        let guid = guid.to_string();
+        let mut args = vec![
+            "import",
+            "-d",
+            &dev,
+            "-o",
+            "cachefile=none",
+            "-N",
+            "-R",
+            &alt,
+        ];
+        if readonly {
+            args.extend(["-o", "readonly=on"]);
+        }
+        args.extend([guid.as_str(), pool]);
+        let limit = self.limits.change;
+        self.must("zpool", &args, limit).map(drop)
+    }
+
+    fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error> {
+        let limit = self.limits.change;
+        self.must("zpool", &["add", pool, "log", device], limit)
+            .map(drop)
+    }
+
+    fn snapshots(&mut self, pool: &str) -> Result<Vec<Snap>, Error> {
+        let out = self.read(
+            "zfs",
+            &[
+                "list",
+                "-H",
+                "-p",
+                "-t",
+                "snapshot",
+                "-o",
+                "name,guid,createtxg",
+                "-r",
+                pool,
+            ],
+        )?;
+        snapshot_lines(&out).map_err(Error::Failed)
+    }
+
+    fn holds(&mut self, snapshots: &[String]) -> Result<Vec<(String, String)>, Error> {
+        let names: Vec<&str> = snapshots.iter().map(String::as_str).collect();
+        let mut all = Vec::new();
+        for batch in holds_batches(&names) {
+            let mut args = vec!["holds", "-H"];
+            args.extend(batch.iter().copied());
+            let out = self.read("zfs", &args)?;
+            let asked: BTreeSet<&str> = batch.iter().copied().collect();
+            all.extend(hold_lines(&out, &asked).map_err(Error::Failed)?);
+        }
+        Ok(all)
+    }
+
+    fn release(&mut self, tag: &str, snapshot: &str) -> Result<(), Error> {
+        self.zfs(&["release", tag, snapshot]).map(drop)
+    }
+
+    fn datasets(&mut self, pool: &str) -> Result<Vec<Dataset>, Error> {
+        let out = self.read(
+            "zfs",
+            &[
+                "list",
+                "-H",
+                "-p",
+                "-o",
+                "name,guid,origin",
+                "-t",
+                "filesystem,volume",
+                "-r",
+                pool,
+            ],
+        )?;
+        dataset_lines(&out).map_err(Error::Failed)
+    }
+
+    fn set(
+        &mut self,
+        dataset: &str,
+        prop: &str,
+        value: &str,
+        unmounted: bool,
+    ) -> Result<(), Error> {
+        let kv = format!("{prop}={value}");
+        let mut args = vec!["set"];
+        if unmounted {
+            args.push("-u");
+        }
+        args.extend([kv.as_str(), dataset]);
+        self.zfs(&args).map(drop)
+    }
+
+    fn inherit(&mut self, dataset: &str, prop: &str) -> Result<(), Error> {
+        self.zfs(&["inherit", "-S", prop, dataset]).map(drop)
+    }
+
+    fn limits(&mut self, dataset: &str) -> Result<BTreeMap<String, plan::Limit>, Error> {
+        let props = plan::LIMITS.join(",");
+        let args = [
+            "get",
+            "-H",
+            "-p",
+            "-o",
+            "property,value,received,source",
+            props.as_str(),
+            dataset,
+        ];
+        let out = self.read("zfs", &args)?;
+        plan::limit_lines(&out).map_err(|e| Error::Failed(format!("zfs {}: {e}", args.join(" "))))
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        self.zfs(&["rename", "-u", from, to]).map(drop)
+    }
+
+    fn destroy(&mut self, dataset: &str) -> Result<(), Error> {
+        self.zfs(&["destroy", "-r", dataset]).map(drop)
+    }
+
+    fn local(&mut self, dataset: &str) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        let get = |columns| {
+            [
+                "get", "-H", "-p", "-s", "local", "-o", columns, "all", dataset,
+            ]
+        };
+        let pairs = self.read_bytes("zfs", &get("name,property"))?;
+        let values = self.read_bytes("zfs", &get("name,property,value"))?;
+        let one_by_one = match local_values(dataset, &pairs, &values).map_err(Error::Failed)? {
+            Ok(read) => return Ok(read),
+            Err(properties) => properties,
+        };
+        let mut read = BTreeMap::new();
+        for property in one_by_one {
+            let args = ["get", "-H", "-p", "-o", "value", property.as_str(), dataset];
+            let out = self.read_bytes("zfs", &args)?;
+            let value = one_value(&out).ok_or_else(|| {
+                Error::Failed(format!(
+                    "zfs {}: the value cannot be read ({} bytes)",
+                    args.join(" "),
+                    out.len()
+                ))
+            })?;
+            read.insert(property, value);
+        }
+        Ok(read)
+    }
+
+    fn rollback(&mut self, snapshot: &str) -> Result<(), Error> {
+        self.zfs(&["rollback", "-r", snapshot]).map(drop)
+    }
+
+    fn wait_free(&mut self, pool: &str) -> Result<bool, Error> {
+        let args = ["wait", "-t", "free", pool];
+        match self.host.run("zpool", &args, &[], FREE_SLICE) {
+            Ok(out) if out.code == Some(0) => Ok(true),
+            Ok(out) => Err(Error::Failed(said("zpool", &args, &out))),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(e) => Err(Error::Failed(format!("zpool {}: {e}", args.join(" ")))),
+        }
+    }
+
+    fn freeing(&mut self, pool: &str) -> Result<u64, Error> {
+        let args = ["get", "-H", "-p", "-o", "value", "freeing", pool];
+        let out = self.read("zpool", &args)?;
+        out.strip_suffix('\n')
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| {
+                Error::Failed(format!(
+                    "zpool {}: not a number of bytes: {out:?}",
+                    args.join(" ")
+                ))
+            })
+    }
+
+    fn mountpoint(&mut self, dataset: &str) -> Result<String, Error> {
+        let out = self.read("zfs", &["get", "-H", "-o", "value", "mountpoint", dataset])?;
+        Ok(out.strip_suffix('\n').unwrap_or(&out).to_string())
+    }
+
+    fn received(&mut self, dataset: &str, prop: &str) -> Result<plan::Received, Error> {
+        let args = ["get", "-H", "-o", "received,source", prop, dataset];
+        let out = self.read("zfs", &args)?;
+        plan::received_line(&out).map_err(|e| Error::Failed(format!("zfs {}: {e}", args.join(" "))))
+    }
+
+    fn feature(&mut self, pool: &str, name: &str) -> Result<String, Error> {
+        let prop = format!("feature@{name}");
+        let args = ["get", "-H", "-o", "value", prop.as_str(), pool];
+        let out = self.read("zpool", &args)?;
+        match out.strip_suffix('\n') {
+            Some(v @ ("disabled" | "enabled" | "active")) => Ok(v.to_string()),
+            _ => Err(Error::Failed(format!(
+                "zpool {}: not a feature's state: {out:?}",
+                args.join(" ")
+            ))),
+        }
+    }
+
+    fn mount(&mut self, dataset: &str) -> Result<(), Error> {
+        self.zfs(&["mount", dataset]).map(drop)
+    }
+
+    fn unmount(&mut self, source: &str, place: &str) -> Result<(), Error> {
+        let limit = self.limits.change;
+        if source.contains('@') {
+            // `zfs unmount` refuses a snapshot's mount.
+            self.must("umount", &[place], limit).map(drop)
+        } else {
+            self.zfs(&["unmount", source]).map(drop)
+        }
+    }
+
+    fn mounted(&mut self, pool: &str) -> Result<Vec<(String, String)>, Error> {
+        let table = fs::read_to_string("/proc/self/mounts")
+            .map_err(|e| Error::Failed(format!("/proc/self/mounts: {e}")))?;
+        Ok(mount_lines(&table, pool))
+    }
+
+    fn private_dir(&mut self, altroot: &Path) -> Result<PathBuf, Error> {
+        let agent = rustix::process::geteuid().as_raw();
+        match private_dir(altroot, agent) {
+            Ok(Ok(d)) => Ok(d),
+            Ok(Err(why)) => Err(Error::Refused(format!(
+                "the altroot's private directory does not keep other users out (design §5.4): {why}"
+            ))),
+            Err(e) => Err(Error::Failed(format!(
+                "cannot read the directories above the altroot {}: {e}",
+                altroot.display()
+            ))),
+        }
+    }
+
+    fn real_path(&mut self, path: &Path) -> Result<PathBuf, Error> {
+        real_path(path)
+            .map_err(|e| Error::Failed(format!("cannot resolve {}: {e}", path.display())))
+    }
+
+    fn mount_read_only(&mut self, source: &str, target: &Path) -> Result<(), Error> {
+        fs::create_dir_all(target)
+            .map_err(|e| Error::Failed(format!("no place at {}: {e}", target.display())))?;
+        // A live dataset whose mountpoint is not legacy mounts through
+        // mount(8) only with zfsutil (the browse's control).
+        let options = if source.contains('@') {
+            "ro"
+        } else {
+            "ro,zfsutil"
+        };
+        let target = target.to_string_lossy().into_owned();
+        let limit = self.limits.change;
+        self.must(
+            "mount",
+            &["-t", "zfs", "-o", options, source, &target],
+            limit,
+        )
+        .map(drop)
+    }
+}
+
+/// What a work directory holds that keeps a restore from starting in
+/// it: nothing where it is missing or empty (the lead's ruling on point
+/// 6 of the plan: until M3.5b's record, a restore does not start where
+/// another left its files).
+pub fn work_refusal(work: &Path) -> Result<Option<String>, io::Error> {
+    let entries = match fs::read_dir(work) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut names: Vec<String> = entries
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    names.sort();
+    let shown = work.display();
+    Ok(Some(format!(
+        "{shown} is not empty ({}): a restore starts only in a work directory that is missing \
+         or empty. {}",
+        names.join(", "),
+        cleanup(work, None, None)
+    )))
+}
+
+/// What a person does with a work directory a restore left: the
+/// restored or browsed pool stays where it is wanted; otherwise each
+/// step undone by hand (M3.5b makes this the agent's). A log device
+/// the restore added leaves with the exported pool but keeps its
+/// labels, and a retry's `zpool add`, which has no `-f`, refuses a
+/// device of an exported pool: so its labels are cleared after the
+/// export (review of #230 at 238b932, R3). `log` is the restore's
+/// `--log`, or `None` where it is not known (a browse adds none).
+pub fn cleanup(work: &Path, pool: Option<&str>, log: Option<&str>) -> String {
+    let w = work.display();
+    let export = pool.map_or_else(
+        || "export the pool it imported, if any (zpool export POOL; a browse's mounts are \
+            unmounted first)"
+            .to_string(),
+        |p| format!("export the pool {p}, if it was imported (zpool export {p}; a browse's mounts are unmounted first)"),
+    );
+    let labels = log.map_or_else(
+        || {
+            "if a restore added its log device to the pool, clear that device's labels after \
+            the export (zpool labelclear -f LOG), or a retry's zpool add refuses it"
+                .to_string()
+        },
+        |l| {
+            format!(
+                "if the log device {l} was added to the pool, clear its labels after the export \
+                 (zpool labelclear -f {l}), or a retry's zpool add refuses it"
+            )
+        },
+    );
+    format!(
+        "To clean up after a restore that did not end done: {export}; {labels}; stop the \
+         clone's server, whose pid is in {w}/serve.pid (kill PID); then remove {w}. The clone \
+         stays in object storage, pinned, until it is deleted (M3.7)"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// A mount's target is resolved as the kernel would walk it: links
+    /// in the part that exists followed, an absolute one from the root,
+    /// the part a mount would make kept as written; a dangling link is
+    /// an error, not a path to make (the lead's ruling on #230 at
+    /// 5fe5cf4).
+    #[test]
+    fn a_mount_target_is_resolved_through_the_links_that_exist() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().expect("dir");
+        let root = fs::canonicalize(d.path()).expect("real");
+        let alt = root.join("alt");
+        let host = root.join("host");
+        fs::create_dir_all(alt.join("srv/a")).expect("alt");
+        fs::create_dir_all(alt.join("srv/in")).expect("in");
+        fs::create_dir_all(&host).expect("host");
+        // In a mounted parent: an absolute link out, a relative one
+        // that stays in, and a dangling one.
+        symlink(&host, alt.join("srv/a/out")).expect("out");
+        symlink("../in", alt.join("srv/a/rel")).expect("rel");
+        symlink(root.join("gone"), alt.join("srv/a/dead")).expect("dead");
+
+        assert_eq!(real_path(&alt).expect("alt"), alt);
+        assert_eq!(
+            real_path(&alt.join("srv/a/b/c")).expect("made"),
+            alt.join("srv/a/b/c")
+        );
+        assert_eq!(real_path(&alt.join("srv/a/out")).expect("out"), host);
+        assert_eq!(
+            real_path(&alt.join("srv/a/out/x/y")).expect("below out"),
+            host.join("x/y")
+        );
+        assert_eq!(
+            real_path(&alt.join("srv/a/rel/z")).expect("rel"),
+            alt.join("srv/in/z")
+        );
+        assert!(real_path(&alt.join("srv/a/dead/z")).is_err());
+
+        // And so through the machine's Ops, a failure an error of the run.
+        let mut system = quiet(crate::host::fake::Fake::default());
+        assert_eq!(
+            Ops::real_path(&mut system, &alt.join("srv/a/out/x")).expect("ops"),
+            host.join("x")
+        );
+        assert!(matches!(
+            Ops::real_path(&mut system, &alt.join("srv/a/dead/z")),
+            Err(Error::Failed(_))
+        ));
+
+        // An altroot that is itself a link resolves to where it points.
+        let alias = root.join("alias");
+        symlink(&alt, &alias).expect("alias");
+        assert_eq!(
+            real_path(&alias.join("srv/a/b")).expect("alias"),
+            alt.join("srv/a/b")
+        );
+
+        // A `..` after a link applies to where the link led, as the
+        // kernel and `mkdir -p` walk it, not to the link's own parent
+        // (review of #230 at 1960f5b, B1): lexically each of these is
+        // under the altroot.
+        assert_eq!(
+            real_path(&alt.join("srv/a/out/../b")).expect("out .."),
+            root.join("b")
+        );
+        assert_eq!(
+            real_path(&alt.join("srv/a/rel/../x")).expect("rel .."),
+            alt.join("srv/x")
+        );
+        // A `..` after a component that does not exist takes it off, a
+        // `.` is dropped, and `..` at the root stays there.
+        assert_eq!(
+            real_path(&alt.join("srv/a/none/../c")).expect("none .."),
+            alt.join("srv/a/c")
+        );
+        assert_eq!(
+            real_path(&alt.join("./srv/a/out/./x")).expect("dots"),
+            host.join("x")
+        );
+        assert_eq!(real_path(Path::new("/..")).expect("root"), Path::new("/"));
+        // A loop of links is an error, as is a path that is not absolute.
+        symlink(alt.join("srv/a/l2"), alt.join("srv/a/l1")).expect("l1");
+        symlink(alt.join("srv/a/l1"), alt.join("srv/a/l2")).expect("l2");
+        assert!(real_path(&alt.join("srv/a/l1/x")).is_err());
+        assert!(real_path(Path::new("srv/a")).is_err());
+        // A path through a file is an error (ENOTDIR), not a missing
+        // directory.
+        fs::write(alt.join("srv/a/file"), b"").expect("file");
+        assert!(real_path(&alt.join("srv/a/file/x")).is_err());
+        // And so is a `..` after a file, which a lexical pop would take
+        // as the file's directory while the kernel fails with ENOTDIR,
+        // and a file as the last component (review of #230 at efbfe31,
+        // defect 1).
+        let e = real_path(&alt.join("srv/a/file/../b")).expect_err("file ..");
+        assert_eq!(e.kind(), io::ErrorKind::NotADirectory, "{e}");
+        assert!(real_path(&alt.join("srv/a/file")).is_err());
+    }
+
+    /// The sized read of an extended attribute: none where there is
+    /// none, the whole value however large and however it grows between
+    /// the two reads, and an error, never "none", for any other failure
+    /// (review of #230 at efbfe31, defect 2, and the plant that read
+    /// every error as no ACL).
+    #[test]
+    fn an_extended_attribute_is_read_whole_or_the_read_fails() {
+        use rustix::io::Errno;
+        for none in [Errno::NODATA, Errno::OPNOTSUPP] {
+            assert_eq!(read_xattr(|_| Err(none)).expect("none"), None);
+        }
+        for bad in [Errno::IO, Errno::ACCESS, Errno::NOMEM] {
+            assert!(read_xattr(|_| Err(bad)).is_err(), "{bad:?}");
+        }
+        // 4 KiB, larger than any first guess.
+        let big = vec![7u8; 4096];
+        let v = read_xattr(|b| {
+            if b.is_empty() {
+                Ok(big.len())
+            } else {
+                b[..big.len()].copy_from_slice(&big);
+                Ok(big.len())
+            }
+        })
+        .expect("read");
+        assert_eq!(v, Some(big.clone()));
+        // It grows once between the size and the read: read again.
+        let mut size = 8usize;
+        let mut asked = 0;
+        let v = read_xattr(|b| {
+            asked += 1;
+            if b.is_empty() {
+                return Ok(size);
+            }
+            if size == 8 {
+                size = 16;
+                return Err(Errno::RANGE);
+            }
+            b.fill(1);
+            Ok(b.len())
+        })
+        .expect("read");
+        assert_eq!(v, Some(vec![1u8; 16]));
+        assert_eq!(asked, 4);
+        // A failure of the read itself is an error too.
+        assert!(read_xattr(|b| if b.is_empty() { Ok(4) } else { Err(Errno::IO) }).is_err());
+        // One that keeps growing ends.
+        let mut n = 0usize;
+        assert!(read_xattr(|b| {
+            if b.is_empty() {
+                n += 8;
+                Ok(n)
+            } else {
+                Err(Errno::RANGE)
+            }
+        })
+        .is_err());
+        // On a real directory, a large ACL is read whole where the file
+        // system keeps ACLs (130 named users, about 1 KiB).
+        let d = tempfile::tempdir().expect("dir");
+        let mut v = 2u32.to_le_bytes().to_vec();
+        let mut entry = |tag: u16, perm: u16, id: u32| {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+        };
+        entry(0x01, 7, u32::MAX);
+        for id in 0..130 {
+            entry(0x02, 5, 10_000 + id);
+        }
+        entry(0x04, 5, u32::MAX);
+        entry(0x10, 5, u32::MAX);
+        entry(0x20, 5, u32::MAX);
+        match rustix::fs::setxattr(
+            d.path(),
+            "system.posix_acl_access",
+            &v,
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            Ok(()) => {
+                let got =
+                    read_xattr(|b| rustix::fs::lgetxattr(d.path(), "system.posix_acl_access", b))
+                        .expect("read")
+                        .expect("there");
+                assert_eq!(got.len(), v.len());
+                assert!(!seen(d.path()).expect("seen").acl_write);
+            }
+            Err(e) => eprintln!("no POSIX ACL on this file system ({e}): the getter's test only"),
+        }
+    }
+
+    /// Design §5.4 (1ad9eec): the judge of the private directory and
+    /// its ancestors, on what `lstat` would read.
+    #[test]
+    fn the_private_directory_and_its_ancestors_are_judged_by_the_bar() {
+        let s = |path: &str, uid: u32, mode: u32| Seen {
+            path: PathBuf::from(path),
+            uid,
+            mode,
+            dir: true,
+            acl_write: false,
+        };
+        let agent = 1000;
+        let up = |d: &[Seen]| d.to_vec();
+        let root = s("/", 0, 0o755);
+        let d = s("/a/d", agent, 0o700);
+        let ok = |a: &[Seen], d: &Seen| private_refusals(d, a, agent);
+        assert!(ok(&up(&[root.clone(), s("/a", agent, 0o755)]), &d).is_empty());
+        // D: the agent's, no group or other bit, not a link, no ACL.
+        for (bad, why) in [
+            (s("/a/d", 0, 0o700), "owned by uid 0"),
+            (s("/a/d", agent, 0o750), "mode 0750"),
+            (s("/a/d", agent, 0o701), "mode 0701"),
+            (
+                Seen {
+                    dir: false,
+                    ..d.clone()
+                },
+                "not a directory",
+            ),
+            (
+                Seen {
+                    acl_write: true,
+                    ..d.clone()
+                },
+                "an ACL that grants write",
+            ),
+        ] {
+            let no = ok(&up(&[root.clone(), s("/a", 0, 0o755)]), &bad);
+            assert!(
+                no.len() == 1 && no[0].starts_with("/a/d ") && no[0].contains(why),
+                "{no:?}"
+            );
+        }
+        // An ancestor: root's or the agent's, no group or other write.
+        for (a, why) in [
+            (
+                s("/a", 77, 0o755),
+                "owned by uid 77, neither root nor the agent's 1000",
+            ),
+            (s("/a", 0, 0o775), "mode 0775, and is not sticky"),
+            (s("/a", 0, 0o757), "mode 0757, and is not sticky"),
+            (
+                Seen {
+                    acl_write: true,
+                    ..s("/a", 0, 0o755)
+                },
+                "and an ACL that grants write",
+            ),
+            (
+                Seen {
+                    dir: false,
+                    ..s("/a", 0, 0o755)
+                },
+                "not a directory",
+            ),
+            // Sticky, but the entry below it is not the agent's.
+            (
+                s("/a", 0, 0o1777),
+                "is sticky, but /a/d below it is owned by uid 0",
+            ),
+            // Sticky and the agent's entry, but another user's directory.
+            (s("/a", 77, 0o1777), "owned by uid 77"),
+        ] {
+            let d = if why.contains("below it") {
+                s("/a/d", 0, 0o700)
+            } else {
+                d.clone()
+            };
+            let no = ok(&up(&[root.clone(), a]), &d);
+            assert!(
+                no.iter().any(|n| n.starts_with("/a ") && n.contains(why)),
+                "{why}: {no:?}"
+            );
+        }
+        // Sticky with the agent's entry below it: a `/tmp` is fine, and
+        // the entry below is the next on the path, not D.
+        assert!(ok(&up(&[root.clone(), s("/a", 0, 0o1777)]), &d).is_empty());
+        let deeper = s("/a/b/d", agent, 0o700);
+        assert!(ok(
+            &up(&[root.clone(), s("/a", 0, 0o1777), s("/a/b", agent, 0o755)]),
+            &deeper
+        )
+        .is_empty());
+        let no = ok(
+            &up(&[root.clone(), s("/a", 0, 0o1777), s("/a/b", 0, 0o755)]),
+            &deeper,
+        );
+        assert!(
+            no.len() == 1 && no[0].contains("/a/b below it is owned by uid 0"),
+            "{no:?}"
+        );
+        // The root itself is judged.
+        let no = ok(&up(&[s("/", 0, 0o777), s("/a", 0, 0o755)]), &d);
+        assert!(no.len() == 1 && no[0].starts_with("/ "), "{no:?}");
+    }
+
+    #[test]
+    fn every_directory_above_the_private_one_is_walked() {
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(above(Path::new("/a/b/d")), p(&["/", "/a", "/a/b"]));
+        assert_eq!(above(Path::new("/d")), p(&["/"]));
+    }
+
+    #[test]
+    fn a_posix_acl_that_grants_write_is_seen() {
+        let acl = |entries: &[(u16, u16)]| -> Vec<u8> {
+            let mut v = 2u32.to_le_bytes().to_vec();
+            for (tag, perm) in entries {
+                v.extend_from_slice(&tag.to_le_bytes());
+                v.extend_from_slice(&perm.to_le_bytes());
+                v.extend_from_slice(&u32::MAX.to_le_bytes());
+            }
+            v
+        };
+        let base = [(0x01, 7), (0x04, 5), (0x20, 5)];
+        assert!(!acl_grants_write(&acl(&base)));
+        assert!(acl_grants_write(&acl(&[(0x01, 7), (0x04, 7), (0x20, 5)])));
+        assert!(acl_grants_write(&acl(&[(0x01, 7), (0x04, 5), (0x20, 7)])));
+        // A named user or group with w, effective through the mask.
+        let named =
+            |tag: u16, mask: u16| acl(&[(0x01, 7), (tag, 7), (0x04, 5), (0x10, mask), (0x20, 5)]);
+        assert!(acl_grants_write(&named(0x02, 7)));
+        assert!(acl_grants_write(&named(0x08, 6)));
+        assert!(!acl_grants_write(&named(0x02, 5)));
+        assert!(!acl_grants_write(&named(0x08, 1)));
+        // The owner's own w is no grant to another.
+        assert!(!acl_grants_write(&acl(&[(0x01, 2), (0x04, 0), (0x20, 0)])));
+        // What does not parse counts as a grant.
+        assert!(acl_grants_write(&[2, 0, 0]));
+        assert!(acl_grants_write(&acl(&base)[..9]));
+        let mut v1 = acl(&base);
+        v1[0] = 1;
+        assert!(acl_grants_write(&v1));
+    }
+
+    /// The bar on real directories (design §5.4 at 1ad9eec): each
+    /// refusal the lead named, and what passes. The cases that need a
+    /// directory of another user are made with `chown` when the test
+    /// runs as root; otherwise the judge's test above holds them.
+    #[test]
+    fn the_private_directory_is_made_and_checked_on_real_directories() {
+        use std::os::unix::fs::{symlink, MetadataExt as _};
+        let me = rustix::process::geteuid().as_raw();
+        let t = tempfile::tempdir().expect("dir");
+        let base = fs::canonicalize(t.path()).expect("real");
+        let mode = |p: &Path, m: u32| {
+            fs::set_permissions(p, fs::Permissions::from_mode(m)).expect("chmod");
+        };
+        let dir = |rel: &str, m: u32| -> PathBuf {
+            let p = base.join(rel);
+            fs::create_dir_all(&p).expect("mkdir");
+            mode(&p, m);
+            p
+        };
+        let refused = |alt: &Path| -> String {
+            match private_dir(alt, me).expect("read") {
+                Ok(d) => panic!("{} passed with {}", alt.display(), d.display()),
+                Err(why) => why,
+            }
+        };
+
+        // A missing D is made, mode 0700, and returned resolved; one that
+        // is there and private is taken as it is.
+        let d = private_dir(&base.join("d/alt"), me)
+            .expect("read")
+            .expect("made");
+        assert_eq!(d, base.join("d"));
+        let m = fs::symlink_metadata(&d).expect("made");
+        assert_eq!((m.mode() & 0o7777, m.uid()), (0o700, me));
+        assert_eq!(
+            private_dir(&base.join("d/alt"), me).expect("read"),
+            Ok(base.join("d"))
+        );
+        // A link anywhere on the altroot's path as typed is refused,
+        // and nothing is made where it leads: ZFS is given that path,
+        // not the one the check would resolve (review of #230 at
+        // efbfe31, B-1).
+        symlink(&base, base.join("via")).expect("via");
+        let why = refused(&base.join("via/d/alt"));
+        assert!(
+            why.contains(&format!(
+                "{} is a symbolic link (to {})",
+                base.join("via").display(),
+                base.display()
+            )),
+            "{why}"
+        );
+        let elsewhere = dir("host_etc", 0o755);
+        symlink(&elsewhere, base.join("p")).expect("p");
+        let why = refused(&base.join("p/nologin/alt"));
+        assert!(why.contains("is a symbolic link"), "{why}");
+        assert!(!elsewhere.join("nologin").exists());
+        // The altroot itself a link, and a path through a file.
+        dir("d2", 0o700);
+        symlink(base.join("d"), base.join("d2/alt")).expect("alt link");
+        let why = refused(&base.join("d2/alt"));
+        assert!(why.contains("is a symbolic link"), "{why}");
+        fs::write(base.join("f"), b"").expect("file");
+        let why = refused(&base.join("f/d/alt"));
+        assert!(
+            why.contains(&format!("{} is not a directory", base.join("f").display())),
+            "{why}"
+        );
+
+        // D with a group or other bit; D a link; D's parent missing; an
+        // altroot with no parent but `/`.
+        dir("open/d", 0o750);
+        let why = refused(&base.join("open/d/alt"));
+        assert!(
+            why.contains(&format!("{} has mode 0750", base.join("open/d").display())),
+            "{why}"
+        );
+        symlink(base.join("d"), base.join("ln")).expect("ln");
+        let why = refused(&base.join("ln/alt"));
+        assert!(
+            why.contains(&format!(
+                "{} is a symbolic link (to {})",
+                base.join("ln").display(),
+                base.join("d").display()
+            )),
+            "{why}"
+        );
+        let why = refused(&base.join("gone/d/alt"));
+        assert!(
+            why.contains("cannot be made: a directory above it does not exist"),
+            "{why}"
+        );
+        assert!(!base.join("gone").exists());
+        let why = refused(Path::new("/alt"));
+        assert!(why.contains("no parent other than /"), "{why}");
+
+        // A group-writable parent, and a world-writable one that is not
+        // sticky.
+        for m in [0o775, 0o777, 0o757] {
+            let p = dir(&format!("w{m:o}"), m);
+            let why = refused(&p.join("d/alt"));
+            assert!(
+                why.contains(&format!(
+                    "{} has mode {m:04o}, and is not sticky",
+                    p.display()
+                )),
+                "{why}"
+            );
+            // Refused before D is made (review of #230 at efbfe31,
+            // defect 3).
+            assert!(!p.join("d").exists(), "{} made", p.join("d").display());
+        }
+        // A sticky world-writable parent whose entry below is the
+        // agent's passes, as `/tmp` does.
+        let s = dir("sticky", 0o1777);
+        assert_eq!(
+            private_dir(&s.join("d/alt"), me).expect("read"),
+            Ok(s.join("d"))
+        );
+
+        // An ACL that grants write to a named user, where the file
+        // system keeps ACLs (the kernel shows its mask in the mode's
+        // group bits too).
+        let a = dir("acl", 0o755);
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, 7u16, u32::MAX),
+            (0x02, 7, 4242),
+            (0x04, 5, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ] {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+        }
+        match rustix::fs::setxattr(
+            &a,
+            "system.posix_acl_access",
+            &v,
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            Ok(()) => {
+                assert!(seen(&a).expect("seen").acl_write);
+                let why = refused(&a.join("d/alt"));
+                assert!(
+                    why.contains(&format!(
+                        "{} has mode 0775 and an ACL that grants write",
+                        a.display()
+                    )),
+                    "{why}"
+                );
+            }
+            Err(e) => eprintln!("no POSIX ACL on this file system ({e}): the parser's test only"),
+        }
+
+        if me != 0 {
+            eprintln!("not root: the cases of another user's directory are the judge's test only");
+            return;
+        }
+        let other = 4242u32;
+        // A parent owned by another user.
+        let o = dir("other", 0o755);
+        std::os::unix::fs::chown(&o, Some(other), None).expect("chown");
+        let why = refused(&o.join("d/alt"));
+        assert!(
+            why.contains(&format!(
+                "{} is owned by uid {other}, neither root nor the agent's 0",
+                o.display()
+            )),
+            "{why}"
+        );
+        // A sticky parent with the entry below it owned by someone else.
+        let s2 = dir("sticky2", 0o1777);
+        let e = dir("sticky2/e", 0o755);
+        std::os::unix::fs::chown(&e, Some(other), None).expect("chown");
+        let why = refused(&e.join("d/alt"));
+        assert!(
+            why.contains(&format!(
+                "{} has mode 1777, and is sticky, but {} below it is owned by uid {other}",
+                s2.display(),
+                e.display()
+            )),
+            "{why}"
+        );
+        // D owned by another user.
+        let od = dir("od/d", 0o700);
+        std::os::unix::fs::chown(&od, Some(other), None).expect("chown");
+        let why = refused(&od.join("alt"));
+        assert!(
+            why.contains(&format!(
+                "{} is owned by uid {other}, not the agent's 0",
+                od.display()
+            )),
+            "{why}"
+        );
+    }
+
+    /// The clone's labels are read from the device as `skyzfs_nvlist`
+    /// takes them: each label's `vdev_phys_t` at its offset, the end
+    /// labels where ZFS puts them on a device whose size is not a
+    /// multiple of a label. The recording `config`'s first cut, written
+    /// into a device file of its size and of that size and 12 KiB more,
+    /// reads back as the same areas and the same configuration.
+    #[test]
+    fn the_clones_labels_are_read_where_zfs_puts_them() {
+        use std::io::Write;
+        let (group, areas) = crate::restore::tests::cuts_of("config")
+            .into_iter()
+            .next()
+            .expect("a cut");
+        let shape = |a: &Areas| a.iter().map(|(at, b)| (*at, b.len())).collect::<Vec<_>>();
+        let expected = super::super::labels::configuration(
+            std::array::from_fn(|i| (areas[i].0, areas[i].1.as_slice())),
+            group,
+        )
+        .expect("the cut reads");
+        let size = 512 << 20;
+        for extra in [0, 12 << 10] {
+            let d = tempfile::tempdir().expect("dir");
+            let path = d.path().join("dev");
+            let mut f = fs::File::create(&path).expect("create");
+            f.set_len(size + extra).expect("size");
+            for (at, area) in &areas {
+                f.seek(SeekFrom::Start(*at)).expect("seek");
+                f.write_all(area).expect("write");
+            }
+            drop(f);
+            let read = label_areas(&path).expect("the labels read");
+            assert_eq!(shape(&read), shape(&areas), "extra {extra}");
+            assert!(read == areas, "extra {extra}: the bytes differ");
+            let got = super::super::labels::configuration(
+                std::array::from_fn(|i| (read[i].0, read[i].1.as_slice())),
+                group,
+            )
+            .expect("the device's labels read");
+            assert_eq!(got, expected, "extra {extra}");
+        }
+        let d = tempfile::tempdir().expect("dir");
+        let small = d.path().join("small");
+        fs::File::create(&small)
+            .and_then(|f| f.set_len(4 * (256 << 10) - 1))
+            .expect("small");
+        let e = label_areas(&small).expect_err("too small");
+        assert!(e.to_string().contains("too small for four labels"), "{e}");
+    }
+
+    #[test]
+    fn the_clone_line_names_its_group() {
+        let line = "cloned /w/vol: 1048576 bytes, volume aa, identity bb, in object storage \
+                    e/b/c (made), a clone of the snapshot t of pg at commit 03, the pool's \
+                    transaction group 812\n";
+        assert_eq!(clone_line(line), Ok(812));
+        let found = line.replace("812\n", "812, found here\n");
+        assert_eq!(clone_line(&found), Ok(812));
+        let old = "cloned /w/vol: ... a clone of the snapshot t of pg at commit 03\n";
+        assert!(clone_line(old).unwrap_err().contains("older"));
+        let cloned =
+            |tail: &str| format!("cloned /w/vol: 1 bytes, the pool's transaction group {tail}\n");
+        assert!(clone_line(&cloned("x")).is_err());
+        for bad in ["812x", "+812", "", "99999999999999999999"] {
+            assert!(clone_line(&cloned(bad)).is_err(), "{bad:?}");
+        }
+        // Only the line that starts `cloned `, once, and the phrase on it
+        // once.
+        assert!(clone_line("the pool's transaction group 5\n").is_err());
+        assert_eq!(clone_line(&format!("a warning\n{line}")), Ok(812));
+        assert!(clone_line(&format!("{line}{line}")).is_err());
+        let dir = line.replace("/w/vol", "/w/the pool's transaction group 5");
+        let e = clone_line(&dir).expect_err("twice");
+        assert!(e.contains("more than once"), "{e}");
+        let best = line.replace(
+            "812\n",
+            "812, with no manifest: best effort, and no restore can be made from it\n",
+        );
+        assert_eq!(clone_line(&best), Ok(812));
+    }
+
+    #[test]
+    fn the_ready_line_is_taken_whole() {
+        assert_eq!(ready_line("ready /dev/ublkb3\n"), Some("/dev/ublkb3"));
+        assert_eq!(
+            ready_line("note\nready /dev/ublkb12\nmore"),
+            Some("/dev/ublkb12")
+        );
+        // Cut as it is written: not yet.
+        assert_eq!(ready_line("ready /dev/ublk"), None);
+        assert_eq!(ready_line("ready nowhere\n"), None);
+        assert_eq!(ready_line(""), None);
+    }
+
+    #[test]
+    fn the_status_gives_every_leaf_of_every_pool() {
+        let status =
+            "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME          STATE\n\ttank          \
+                      ONLINE\n\t  mirror-0    ONLINE\n\t    /dev/sda1 ONLINE\n\t    /dev/sdb1 \
+                      ONLINE\n\tlogs\n\t  /dev/nvme0n1p3 ONLINE\n\nerrors: No known data \
+                      errors\n\n  pool: other\nconfig:\n\tother ONLINE\n\t  /var/f.img ONLINE\n";
+        assert_eq!(
+            status_leaves(status),
+            ["/dev/sda1", "/dev/sdb1", "/dev/nvme0n1p3", "/var/f.img"]
+        );
+        assert!(status_leaves("no pools available\n").is_empty());
+    }
+
+    #[test]
+    fn the_mount_table_gives_the_pools_mounts_deepest_first() {
+        let table = "new /alt/new zfs rw 0 0\n\
+                     newer /alt/newer zfs rw 0 0\n\
+                     new/a /alt/srv/a zfs rw 0 0\n\
+                     new/a\\040b /alt/srv/a\\040b/x zfs rw 0 0\n\
+                     new@t /alt/snap zfs ro 0 0\n\
+                     new/b /mnt/b tmpfs rw 0 0\n\
+                     /dev/sda1 / ext4 rw 0 0\n";
+        assert_eq!(
+            mount_lines(table, "new"),
+            [
+                ("new/a b".to_string(), "/alt/srv/a b/x".to_string()),
+                ("new/a".to_string(), "/alt/srv/a".to_string()),
+                ("new".to_string(), "/alt/new".to_string()),
+                ("new@t".to_string(), "/alt/snap".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hold_line_that_is_not_one_fails_the_read() {
+        let asked: BTreeSet<&str> = ["p@a", "p@b"].into_iter().collect();
+        assert_eq!(
+            hold_lines("p@a\tskyzfs-publish\tThu\np@b\tx\tThu\n", &asked),
+            Ok(vec![
+                ("p@a".into(), "skyzfs-publish".into()),
+                ("p@b".into(), "x".into())
+            ])
+        );
+        assert!(hold_lines("p@a\tx\n", &asked).is_err());
+        assert!(hold_lines("p@c\tx\tThu\n", &asked).is_err());
+        assert!(hold_lines("p@a\tx\ty\tThu\n", &asked).is_err());
+        assert_eq!(hold_lines("", &asked), Ok(vec![]));
+    }
+
+    #[test]
+    fn local_properties_and_snapshots_read_or_fail() {
+        let pairs = b"p/a\tmountpoint\np/a\tuser:x\n";
+        let l = local_values(
+            "p/a",
+            pairs,
+            b"p/a\tmountpoint\t/srv/a\np/a\tuser:x\ta\tb\n",
+        )
+        .expect("read")
+        .expect("trusted");
+        assert_eq!(l["mountpoint"], b"/srv/a");
+        assert_eq!(l["user:x"], b"a\tb");
+        // A value with a newline: its line ends early, and the rest
+        // reads as a line of its own. Nothing of that read is taken; each
+        // property is read again alone (review of #230, D4).
+        let again = local_values(
+            "p/a",
+            pairs,
+            b"p/a\tmountpoint\t/srv/a\np/a\tuser:x\tone\ntwo\n",
+        )
+        .expect("read");
+        assert_eq!(again, Err(s(&["mountpoint", "user:x"])));
+        // A value that forges a line of a property not local is caught
+        // by the pairs: compression is not one the first read listed.
+        let again = local_values(
+            "p/a",
+            b"p/a\tuser:x\n",
+            b"p/a\tuser:x\ta\np/a\tcompression\tlz4\n",
+        )
+        .expect("read");
+        assert_eq!(again, Err(s(&["user:x"])));
+        // The pairs: of the dataset asked, a property once each.
+        assert!(local_values("p/a", b"p/b\tuser:x\n", b"").is_err());
+        assert!(local_values("p/a", b"p/a\tuser:x\np/a\tuser:x\n", b"").is_err());
+        assert!(local_values("p/a", b"p/a\n", b"").is_err());
+        assert_eq!(local_values("p/a", b"", b""), Ok(Ok(BTreeMap::new())));
+        // A value read alone is its whole output but the last newline.
+        assert_eq!(one_value(b"one\ntwo\n"), Some(b"one\ntwo".to_vec()));
+        assert_eq!(one_value(b"\n"), Some(vec![]));
+        assert_eq!(one_value(b"cut"), None);
+        assert_eq!(one_value(&[b'x'; VALUE_MOST + 2][..]), None);
+        let d = dataset_lines("p\t17\t-\np/c\t18\tp/a@s\n").expect("read");
+        assert_eq!(
+            d,
+            [
+                Dataset {
+                    name: "p".into(),
+                    guid: 17,
+                    origin: None
+                },
+                Dataset {
+                    name: "p/c".into(),
+                    guid: 18,
+                    origin: Some("p/a@s".into())
+                }
+            ]
+        );
+        assert!(dataset_lines("p\t17\n").is_err());
+        assert!(dataset_lines("p\t+17\t-\n").is_err());
+        assert!(dataset_lines("p\t17\tp/a\n").is_err());
+        assert!(dataset_lines("\t17\t-\n").is_err());
+        let s = snapshot_lines("p@t\t17\t40\np/a@t\t18\t40\n").expect("read");
+        assert_eq!(s[1].name, "p/a@t");
+        assert_eq!((s[1].guid, s[1].createtxg), (18, 40));
+        assert!(snapshot_lines("p@t\t17\n").is_err());
+        assert!(snapshot_lines("p@t\tx\t40\n").is_err());
+    }
+
+    #[test]
+    fn a_work_directory_is_taken_only_missing_or_empty() {
+        let d = tempfile::tempdir().expect("dir");
+        assert_eq!(work_refusal(&d.path().join("none")).expect("read"), None);
+        assert_eq!(work_refusal(d.path()).expect("read"), None);
+        fs::write(d.path().join("serve.pid"), "1\n").expect("write");
+        fs::create_dir(d.path().join("vol")).expect("dir");
+        let why = work_refusal(d.path()).expect("read").expect("refused");
+        assert!(why.contains("(serve.pid, vol)"), "{why}");
+        assert!(why.contains("stop the clone's server"), "{why}");
+    }
+
+    /// A log device keeps the exported pool's labels, and a retry's
+    /// `zpool add` (no `-f`) refuses it: the cleanup clears them after
+    /// the export, naming the device where it is known.
+    #[test]
+    fn the_cleanup_clears_the_log_devices_labels_after_the_export() {
+        let w = Path::new("/w");
+        let known = cleanup(w, Some("new"), Some("/dev/nvme1n1"));
+        let export = known.find("zpool export new").expect("export");
+        let clear = known
+            .find("zpool labelclear -f /dev/nvme1n1")
+            .expect("labelclear");
+        assert!(export < clear, "{known}");
+        let unknown = cleanup(w, None, None);
+        assert!(unknown.contains("zpool labelclear -f LOG"), "{unknown}");
+        let why = {
+            let d = tempfile::tempdir().expect("dir");
+            fs::write(d.path().join("serve.pid"), "1\n").expect("write");
+            work_refusal(d.path()).expect("read").expect("refused")
+        };
+        assert!(why.contains("zpool labelclear -f LOG"), "{why}");
+    }
+
+    fn quiet(host: crate::host::fake::Fake) -> System<crate::host::fake::Fake> {
+        let setup = Setup {
+            skyzfsd: "skyzfsd".into(),
+            launcher: "/l".into(),
+            tool: "/t".into(),
+            tool_ids: (64000, 64001),
+            endpoint: "http://e".into(),
+            bucket: "b".into(),
+            source: "pg".into(),
+            clone: "c".into(),
+            run_dir: "/run/skyzfsd".into(),
+            work: PathBuf::from("/w"),
+        };
+        System::new(host, setup, Limits::default(), None, Box::new(|_| {}))
+    }
+
+    #[test]
+    fn a_datasets_local_values_are_read_in_two_passes_or_one_by_one() {
+        let pairs = "zfs get -H -p -s local -o name,property all new/a";
+        let values = "zfs get -H -p -s local -o name,property,value all new/a";
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(pairs, "new/a\tuser:x\nnew/a\tmountpoint\n");
+        host.ok(
+            values,
+            "new/a\tuser:x\tone\tx\nnew/a\tmountpoint\t/alt/srv\n",
+        );
+        let mut system = quiet(host);
+        let got = system.local("new/a").expect("read");
+        assert_eq!(got["user:x"], b"one\tx");
+        assert_eq!(got["mountpoint"], b"/alt/srv");
+        assert_eq!(system.host.words(), [pairs, values]);
+        // A value with a newline that forges a line: each read alone.
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(pairs, "new/a\tuser:x\nnew/a\tmountpoint\n");
+        host.ok(
+            values,
+            "new/a\tuser:x\tone\nnew/a\tcompression\tlz4\nnew/a\tmountpoint\t/alt/srv\n",
+        );
+        let one = "zfs get -H -p -o value user:x new/a";
+        let two = "zfs get -H -p -o value mountpoint new/a";
+        host.ok(one, "one\nnew/a\tcompression\tlz4\n");
+        host.ok(two, "/alt/srv\n");
+        let mut system = quiet(host);
+        let got = system.local("new/a").expect("read");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got["user:x"], b"one\nnew/a\tcompression\tlz4");
+        assert_eq!(system.host.words(), [pairs, values, one, two]);
+        // A read alone that is cut fails the read.
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(pairs, "new/a\tuser:x\n");
+        host.ok(values, "new/a\tuser:x\tone\ntwo\n");
+        host.ok(one, "one");
+        assert!(quiet(host).local("new/a").is_err());
+        // The datasets, with their GUIDs and origins.
+        let mut host = crate::host::fake::Fake::default();
+        let list = "zfs list -H -p -o name,guid,origin -t filesystem,volume -r new";
+        host.ok(list, "new\t5\t-\nnew/c\t6\tnew/a@s\n");
+        let mut system = quiet(host);
+        let got = system.datasets("new").expect("read");
+        assert_eq!(got[1].origin.as_deref(), Some("new/a@s"));
+        assert_eq!(system.host.words(), [list]);
+    }
+
+    #[test]
+    fn a_clone_that_ends_with_any_status_but_0_fails_the_restore() {
+        let clone = "skyzfsd clone --dir /w/vol --endpoint http://e --bucket b --volume c \
+                     --from pg --snapshot t --manifest-out /w/manifest --run-dir /run/skyzfsd";
+        for code in [1, 3, 9] {
+            let mut host = crate::host::fake::Fake::default();
+            host.fails(clone, code, "skyzfsd: the object store: connection reset");
+            let e = quiet(host).resolve("t").expect_err("ended");
+            assert!(
+                matches!(&e, Error::Failed(w) if w.contains(&format!("status {code}"))
+                    && w.contains("connection reset")),
+                "{code}: {e:?}"
+            );
+        }
+    }
+
+    /// The GUID tool is run through the launcher with the tool's own
+    /// ids first (design §5.4), its configuration written to the work
+    /// directory read-only, and the device, GUIDs and pool name after.
+    #[test]
+    fn the_tool_is_run_through_the_launcher_under_its_own_ids() {
+        let d = tempfile::tempdir().expect("dir");
+        let config = d.path().join("config");
+        let words = format!("/l 64000:64001 /t 259:3 {} 17 42 new", config.display());
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(&words, "done\n");
+        let mut system = quiet(host);
+        system.setup.work = d.path().to_path_buf();
+        let (text, code) = system
+            .run_tool(b"cfg", (259, 3), 17, 42, "new")
+            .expect("run");
+        assert_eq!((text.as_str(), code), ("done\n", Some(0)));
+        assert_eq!(system.host.words(), [words.as_str()]);
+        assert_eq!(fs::read(&config).expect("read"), b"cfg");
+        let mode = fs::metadata(&config).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
+    }
+
+    /// The commands the restore runs that change or import a pool, word
+    /// for word: the import searches only the work directory's `dev`,
+    /// writes no cache file, mounts nothing, has an altroot and no `-f`
+    /// (a pool in use elsewhere is refused, not taken); the log is added
+    /// with no `-f`; a set in the members, properties or rollback step
+    /// is `-u`, and so is a
+    /// rename (design §5.4: nothing is mounted before the mount step);
+    /// destroys and the rollback are `-r` (the snapshots after *t* go).
+    /// And a leaf of an imported pool is read by its device number, or
+    /// is `None` where it cannot be.
+    #[test]
+    fn the_commands_on_the_machine_are_those_the_restore_names() {
+        let work = PathBuf::from("/w");
+        let setup = Setup {
+            skyzfsd: "skyzfsd".into(),
+            launcher: "/l".into(),
+            tool: "/t".into(),
+            tool_ids: (64000, 64001),
+            endpoint: "http://e".into(),
+            bucket: "b".into(),
+            source: "pg".into(),
+            clone: "c".into(),
+            run_dir: "/run/skyzfsd".into(),
+            work,
+        };
+        let mut host = crate::host::fake::Fake::default();
+        let given = [
+            "zpool import -d /w/dev -o cachefile=none -N -R /alt 4242 new",
+            "zpool import -d /w/dev -o cachefile=none -N -R /alt -o readonly=on 4242 new",
+            "zpool add new log /dev/sdz",
+            "zfs set -u mountpoint=/srv new/a",
+            "zfs set canmount=off new/a",
+            "zfs rename -u new/x new/y",
+            "zfs destroy -r new/kid",
+            "zfs rollback -r new/a@t",
+            "zfs inherit -S compression new/a",
+            "zfs inherit -S canmount new/a",
+            "zpool wait -t free new",
+        ];
+        for words in given {
+            host.ok(words, "");
+        }
+        host.ok(
+            "zpool status -P -L",
+            "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE\n\ttank        ONLINE\n\t  /dev/sda  ONLINE\n\tlogs\n\t  /dev/sdb  ONLINE\n\nerrors: No known data errors\n",
+        );
+        host.nodes.insert(
+            PathBuf::from("/dev/sda"),
+            Node::Block(rustix::fs::makedev(8, 0)),
+        );
+        let mut system = System::new(host, setup, Limits::default(), None, Box::new(|_| {}));
+        let alt = Path::new("/alt");
+        system.import(4242, "new", alt, false).expect("import");
+        system.import(4242, "new", alt, true).expect("import");
+        system.add_log("new", "/dev/sdz").expect("add");
+        system
+            .set("new/a", "mountpoint", "/srv", true)
+            .expect("set");
+        system.set("new/a", "canmount", "off", false).expect("set");
+        system.rename("new/x", "new/y").expect("rename");
+        system.destroy("new/kid").expect("destroy");
+        system.rollback("new/a@t").expect("rollback");
+        system.inherit("new/a", "compression").expect("inherit");
+        // The mount step returns canmount with -S: a kernel refuses a
+        // plain inherit of it.
+        system.inherit("new/a", "canmount").expect("inherit");
+        assert!(system.wait_free("new").expect("wait"));
+        system
+            .host
+            .ok("zpool get -H -p -o value freeing new", "123\n");
+        assert_eq!(system.freeing("new").expect("freeing"), 123);
+        assert_eq!(
+            system.imported_leaves().expect("leaves"),
+            [Some((8, 0)), None],
+            "a leaf whose device number cannot be read is None"
+        );
+        let mut ran = given.to_vec();
+        ran.push("zpool get -H -p -o value freeing new");
+        ran.push("zpool status -P -L");
+        assert_eq!(system.host.words(), ran);
+        assert_eq!(
+            system.host.ran[10].limit, FREE_SLICE,
+            "a slice of the wait for the frees"
+        );
+    }
+
+    /// Design §5.4: the wait for the frees is `zpool wait -t free` a
+    /// slice at a time (one past its slice is `false`, not an error),
+    /// and `freeing` is read as a number, or the read fails; the limits
+    /// are read with their source and received value.
+    #[test]
+    fn the_frees_are_waited_for_a_slice_at_a_time_and_freeing_is_a_number() {
+        let mut host = crate::host::fake::Fake::default();
+        let wait = "zpool wait -t free new";
+        host.give(wait, Err(io::ErrorKind::TimedOut));
+        host.fails(wait, 1, "cannot wait: pool I/O is currently suspended");
+        host.give(wait, Err(io::ErrorKind::PermissionDenied));
+        let get = "zpool get -H -p -o value freeing new";
+        host.ok(get, "5\n");
+        host.ok(get, "-\n");
+        host.ok(get, "5");
+        host.fails(get, 1, "cannot open 'new': no such pool");
+        let mut system = quiet(host);
+        assert!(!system.wait_free("new").expect("a slice ended"));
+        let e = system.wait_free("new").expect_err("status 1");
+        assert!(e.to_string().contains("suspended"), "{e}");
+        assert!(system.wait_free("new").is_err());
+        assert_eq!(system.freeing("new").expect("5"), 5);
+        for _ in 0..3 {
+            assert!(system.freeing("new").is_err());
+        }
+        let limits = "zfs get -H -p -o property,value,received,source \
+                      quota,refquota,reservation,refreservation,filesystem_limit,snapshot_limit new/a";
+        let mut out = String::new();
+        for k in plan::LIMITS {
+            out += &format!("{k}\tnone\t-\tdefault\n");
+        }
+        system.host.ok(
+            limits,
+            &out.replacen("quota\tnone\t-\tdefault", "quota\t5\t5\treceived", 1),
+        );
+        let read = system.limits("new/a").expect("limits");
+        assert_eq!(read["quota"].received.as_deref(), Some("5"));
+        system.host.commands.remove(limits);
+        system.host.ok(limits, "quota\t5\t5\treceived\n");
+        assert!(system.limits("new/a").is_err(), "five limits missing");
+    }
+
+    /// A received mount point is the `received` column, `-` for none,
+    /// and anything but one value is an error.
+    #[test]
+    fn a_received_value_is_read_with_its_source_and_a_feature_with_its_state() {
+        let mut host = crate::host::fake::Fake::default();
+        let get = "zfs get -H -o received,source mountpoint new/a";
+        host.ok(get, "/alt/srv/r\treceived\n");
+        host.ok(get, "/alt/srv/r\tinherited from new\n");
+        host.ok(get, "-\tdefault\n");
+        host.ok(get, "/alt/x\treceived\n/alt/y\treceived\n");
+        host.ok(get, "");
+        host.ok(get, "/alt/x\tsomewhere\n");
+        host.fails(get, 1, "cannot open 'new/a': dataset does not exist");
+        let cm = "zfs get -H -o received,source canmount new/a";
+        host.ok(cm, "off\tlocal\n");
+        let feature = "zpool get -H -o value feature@filesystem_limits new";
+        host.ok(feature, "disabled\n");
+        host.ok(feature, "on\n");
+        let mut system = quiet(host);
+        let r = system.received("new/a", "mountpoint").expect("received");
+        assert_eq!(r.in_force(), Some("/alt/srv/r"));
+        let r = system.received("new/a", "mountpoint").expect("inherited");
+        assert_eq!(r.value.as_deref(), Some("/alt/srv/r"));
+        assert_eq!(r.in_force(), None);
+        let r = system.received("new/a", "mountpoint").expect("none");
+        assert_eq!((r.value, r.source.as_str()), (None, "default"));
+        for _ in 0..4 {
+            assert!(system.received("new/a", "mountpoint").is_err());
+        }
+        let r = system.received("new/a", "canmount").expect("local");
+        assert_eq!(r.in_force(), Some("off"));
+        assert_eq!(
+            system.feature("new", "filesystem_limits").expect("a state"),
+            "disabled"
+        );
+        assert!(system.feature("new", "filesystem_limits").is_err());
+    }
+}

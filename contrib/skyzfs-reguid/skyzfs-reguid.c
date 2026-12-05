@@ -93,7 +93,7 @@
  * step was ok, 1 on a refusal or a failed step, 2 on a usage error (a
  * subcommand this build does not have, a wrong count of arguments, or a
  * GUID or MAJOR:MINOR that does not parse: MAJOR and MINOR are decimal
- * digits, each below 2^32, and a GUID begins with a digit).
+ * digits, each below 2^32, and a GUID is decimal digits below 2^64).
  *
  * The environment is cleared first: libzpool reads ZFS_HOSTID (the
  * hostid it writes), LIBZPOOL_PANIC_STOP (a panic then stops the whole
@@ -133,9 +133,10 @@ failed(const char *step, int err)
 
 #ifndef SKYZFS_REGUID_TRIALS
 /*
- * A GUID, in decimal or with 0x in hex. It must begin with a digit:
- * strtoull also takes a sign and leading space, and "-1" would read
- * as 2^64 - 1.
+ * A GUID, in decimal digits only, as zpool and zfs print one: a leading
+ * zero does not make it octal ("010" is ten), and no 0x, sign or space
+ * is taken (strtoull takes a sign and leading space, and would read "-1"
+ * as 2^64 - 1).
  */
 static int
 parse_u64(const char *s, uint64_t *out)
@@ -145,7 +146,7 @@ parse_u64(const char *s, uint64_t *out)
 	if (*s < '0' || *s > '9')
 		return (EINVAL);
 	errno = 0;
-	*out = strtoull(s, &end, 0);
+	*out = strtoull(s, &end, 10);
 	return (errno != 0 || *end != '\0') ? EINVAL : 0;
 }
 
