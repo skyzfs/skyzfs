@@ -17,28 +17,28 @@ use super::*;
 use crate::remote::Remote;
 use crate::upload::{place as create, runtime, Placed};
 
-const SIZE: u64 = 64 << 20;
-const BLOCK: usize = 4096;
-const MANIFEST: &[u8] = b"skyzfs-manifest 1\nthe members\n";
+pub(super) const SIZE: u64 = 64 << 20;
+pub(super) const BLOCK: usize = 4096;
+pub(super) const MANIFEST: &[u8] = b"skyzfs-manifest 1\nthe members\n";
 
-type Mem = Arc<MemoryStore>;
+pub(super) type Mem = Arc<MemoryStore>;
 
-fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+pub(super) fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     runtime()
         .expect("a runtime")
         .block_on(future)
         .expect("the runtime runs")
 }
 
-fn source_remote() -> Remote {
+pub(super) fn source_remote() -> Remote {
     Remote::new("http://127.0.0.1:9000", "volumes", "pg-data").expect("a place")
 }
 
-fn clone_remote(name: &str) -> Remote {
+pub(super) fn clone_remote(name: &str) -> Remote {
     Remote::new("http://127.0.0.1:9000", "volumes", name).expect("a place")
 }
 
-fn source(snapshot: &str) -> Source {
+pub(super) fn source(snapshot: &str) -> Source {
     let remote = source_remote();
     Source {
         name: remote.name,
@@ -50,16 +50,16 @@ fn source(snapshot: &str) -> Source {
 
 /// A bucket in memory with the volume `pg-data`, written and published
 /// as `snap/t`.
-struct World {
-    store: Mem,
+pub(super) struct World {
+    pub(super) store: Mem,
     /// The snapshot's commit.
-    commit: skynbd_types::CommitHash,
+    pub(super) commit: skynbd_types::CommitHash,
     /// The source's content at the snapshot.
-    at_snapshot: Vec<u8>,
+    pub(super) at_snapshot: Vec<u8>,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let store: Mem = Arc::new(MemoryStore::new());
         let world = Self {
             store,
@@ -78,13 +78,13 @@ impl World {
         world
     }
 
-    fn refs(&self) -> Arc<ObjectRefStore<Mem>> {
+    pub(super) fn refs(&self) -> Arc<ObjectRefStore<Mem>> {
         Arc::new(ObjectRefStore::new(Arc::clone(&self.store)))
     }
 
     /// Write two blocks of `byte` to the source, commit them with group
     /// `group`, and give the commit.
-    fn write_source(&self, group: u64, byte: u8) -> skynbd_types::CommitHash {
+    pub(super) fn write_source(&self, group: u64, byte: u8) -> skynbd_types::CommitHash {
         block_on(async {
             let mut engine = Engine::open(
                 self.store.clone(),
@@ -102,7 +102,7 @@ impl World {
         })
     }
 
-    fn read(&self, vol: VolumeId) -> Vec<u8> {
+    pub(super) fn read(&self, vol: VolumeId) -> Vec<u8> {
         block_on(async {
             let engine = Engine::open(self.store.clone(), self.refs(), vol, engine_config(0))
                 .await
@@ -112,7 +112,7 @@ impl World {
     }
 
     /// Publish `commit` of the source as `snap/<name>`, with `manifest`.
-    fn publish(&self, name: &str, commit: skynbd_types::CommitHash, manifest: &[u8]) {
+    pub(super) fn publish(&self, name: &str, commit: skynbd_types::CommitHash, manifest: &[u8]) {
         let snap = SnapId(ulid::Ulid::new());
         let row = SnapRow {
             cut: CommittedCut {
@@ -153,7 +153,7 @@ impl World {
         });
     }
 
-    fn clone(&self, name: &str, snapshot: &str) -> Result<Cloned, String> {
+    pub(super) fn clone(&self, name: &str, snapshot: &str) -> Result<Cloned, String> {
         block_on(place(
             self.store.clone(),
             self.refs(),
@@ -162,12 +162,12 @@ impl World {
         ))
     }
 
-    fn pins(&self, snapshot: &str) -> Vec<String> {
+    pub(super) fn pins(&self, snapshot: &str) -> Vec<String> {
         block_on(self.refs().pins(source_remote().id, &snap_ref(snapshot))).expect("the pins")
     }
 
     /// The row of the pin of the clone `name` on `snap/<snapshot>`.
-    fn pin_row(&self, snapshot: &str, name: &str) -> Option<Vec<u8>> {
+    pub(super) fn pin_row(&self, snapshot: &str, name: &str) -> Option<Vec<u8>> {
         block_on(self.refs().meta_get(
             source_remote().id,
             &pin_row_key(snapshot, &pin_holder(name)),
@@ -175,13 +175,13 @@ impl World {
         .expect("the pin's row")
     }
 
-    fn head(&self, vol: VolumeId) -> Option<skynbd_types::CommitHash> {
+    pub(super) fn head(&self, vol: VolumeId) -> Option<skynbd_types::CommitHash> {
         block_on(self.refs().get(vol, "head"))
             .expect("read")
             .map(|head| head.commit)
     }
 
-    fn objects(&self, vol: VolumeId) -> Vec<(String, Vec<u8>)> {
+    pub(super) fn objects(&self, vol: VolumeId) -> Vec<(String, Vec<u8>)> {
         block_on(async {
             let mut keys = self
                 .store

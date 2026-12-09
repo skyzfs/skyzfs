@@ -444,8 +444,14 @@ where
     found(&store, vol, &named, &head, size).await
 }
 
-/// No lease row for `vol`, `named` in words: a volume that a daemon has
-/// served is not one a create left.
+/// No lease row for `vol`, `named` in words, or one that a delete of the
+/// name let go: a volume that a daemon has served is not one a create
+/// left. A lease of `skyzfsd delete --clone` ([`crate::clone::delete::HOLDER`])
+/// is no serve at any epoch once it is let go: what was under the name
+/// is deleted, and what is there now was made since (the lead's ruling
+/// on #233's D1 and D3). One not let go is refused: the delete was cut
+/// off, or runs now, and what it leaves is neither another volume nor
+/// free (a pin may be left on its source).
 pub(crate) async fn unserved<R: RefStore>(
     refs: &R,
     vol: skynbd_types::VolumeId,
@@ -456,12 +462,24 @@ pub(crate) async fn unserved<R: RefStore>(
         .await
         .map_err(|e| format!("reading the lease of {named}: {e}"))?;
     match lease {
+        None => Ok(()),
+        Some(lease) if lease.holder == crate::clone::delete::HOLDER => {
+            if lease.expires_at_ms == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{named}: its lease is held by a delete, at epoch {}: a delete of the name \
+                     was cut off or runs now. Run `skyzfsd delete --clone` of the name, with its \
+                     source, to its end first",
+                    lease.epoch
+                ))
+            }
+        }
         Some(lease) => Err(format!(
             "{named} has been served: its lease names {} at epoch {}. The name is another \
              volume's",
             lease.holder, lease.epoch
         )),
-        None => Ok(()),
     }
 }
 
