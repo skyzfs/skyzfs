@@ -27,7 +27,7 @@ class CoursesTests(unittest.TestCase):
         c = rk.courses()
         keys = [k for k, *_x in c]
         self.assertEqual(len(keys), len(set(keys)))
-        self.assertEqual(len(c), 17 + 8 + 7 + 1)
+        self.assertEqual(len(c), 17 + 8 + 7 + 1 + 2)
         kinds = {k: kind for k, kind, *_x in c}
         self.assertEqual(kinds['k_restore_record-done'], 'done')
         self.assertEqual(kinds['k_restore_step-mount'], 'done')
@@ -48,6 +48,8 @@ class CoursesTests(unittest.TestCase):
                                   ('browse', 'done')})
         self.assertEqual(len(rk.chosen('all')[0]), len(rk.courses()))
         self.assertEqual(rk.chosen('k_undo_work, nope')[1], ['nope'])
+        self.assertEqual({'k_leak_same', 'k_leak_other'} - {k for k, *_x in got}, set())
+        self.assertEqual(len(got), 18)
 
     def test_states(self):
         self.assertEqual(rk.state_at('restore', 'record:begun'), 'begun')
@@ -347,3 +349,157 @@ class CourseTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LogLabelsTests(unittest.TestCase):
+    """A restore's log must have labels to read, naming the new GUID: no
+    labels read is a fault, not a pass (review of #235)."""
+
+    def left(self, **kw):
+        inv_ = {'pools': {'skzk': G2}, 'serves': {'/w/k': [77]}, 'mounts': [('skzk', '/alt')], 'log_guids': [G2]}
+        inv_.update(kw)
+        return rk.judge_left(inv_, kw.get('cmd', 'restore'), 'skzk', G1, G2, '/w/k')
+
+    def test_labels_of_the_new_pool(self):
+        self.assertEqual(self.left(), [])
+
+    def test_no_labels_is_a_fault(self):
+        bad = self.left(log_guids=[])
+        self.assertNotEqual(bad, [])
+        self.assertIn('no labels', bad[0])
+
+    def test_labels_of_another_pool_are_a_fault(self):
+        self.assertNotEqual(self.left(log_guids=[G1]), [])
+        self.assertNotEqual(self.left(log_guids=[G2, G1]), [])
+
+    def test_a_browse_has_no_log(self):
+        self.assertEqual(rk.judge_left({'pools': {'skzk': G2}, 'serves': {'/w/k': [77]}, 'mounts': [],
+                                        'log_guids': []}, 'browse', 'skzk', G1, G2, '/w/k'), [])
+
+
+class SameGuidTests(unittest.TestCase):
+    def test_a_new_guid_is_fine(self):
+        self.assertEqual(rk.judge_new_guid(G1, G2, 2), [])
+        self.assertEqual(rk.judge_new_guid(None, G2, 2), [])
+
+    def test_the_killed_runs_guid_is_a_fault(self):
+        bad = rk.judge_new_guid(G1, G1, 3)
+        self.assertEqual(len(bad), 1)
+        self.assertIn('run 3', bad[0])
+
+    def test_a_run_with_no_guid_is_left_to_the_record_lines(self):
+        self.assertEqual(rk.judge_new_guid(G1, None, 2), [])
+
+
+class FirstRestoreTests(unittest.TestCase):
+    def run_of(self, rc=0, states=('begun', 'cloned', 'log-add', 'done'), guids=None, err=''):
+        g = guids or [G2] * len(states)
+        return {'rc': rc, 'err': err, 'out': ''.join(f'fact record {s} {x}\n' for s, x in zip(states, g))}
+
+    def test_whole_record_lines(self):
+        self.assertEqual(rk.first_restore(None, None, self.run_of(), 'restore', 'skzk', '/a', None), ([], G2))
+        r = self.run_of(states=('begun', 'cloned', 'done'))
+        self.assertEqual(rk.first_restore(None, None, r, 'browse', 'skzk', '/a', None), ([], G2))
+
+    def test_each_fault(self):
+        faults = {
+            'a missing record': self.run_of(states=('begun', 'log-add', 'done')),
+            'no records': self.run_of(states=()),
+            'a record too many': self.run_of(states=('begun', 'cloned', 'log-add', 'done', 'done')),
+            'out of order': self.run_of(states=('begun', 'log-add', 'cloned', 'done')),
+            'a browse\'s records for a restore': self.run_of(states=('begun', 'cloned', 'done')),
+            'exit 1': self.run_of(rc=1, err='skyzfs-agent: error: x\n'),
+        }
+        for name, r in faults.items():
+            self.assertNotEqual(rk.first_restore(None, None, r, 'restore', 'skzk', '/a', None)[0], [], name)
+
+    def test_two_guids_name_none(self):
+        r = self.run_of(guids=[G2, G2, G1, G1])
+        self.assertIsNone(rk.first_restore(None, None, r, 'restore', 'skzk', '/a', None)[1])
+
+
+class RecordLastTests(unittest.TestCase):
+    def test_an_undo_that_removed_the_record_is_not_found_again(self):
+        self.assertEqual(rk.judge_record_removed({'out': 'fact record begun 1\n'}), [])
+
+    def test_a_found_record_is_a_fault(self):
+        self.assertNotEqual(rk.judge_record_removed({'out': undo_out('restore', 'log-add', ['record'])}), [])
+
+    def test_the_undo_ends_at_the_record(self):
+        r = {'out': undo_out('restore', 'log-add', ['export skzk', 'labelclear /dev/loop9', 'serve 1 4242',
+                                                    'work 2 a b', 'clone deleted', 'record'])}
+        self.assertEqual(rk.judge_undo(r, 'restore', 'step:log', 'log-add'), [])
+        for name, steps in {'record before the clone': ['export skzk', 'labelclear /dev/loop9', 'serve 1 4242',
+                                                       'work 2 a b', 'record', 'clone deleted'],
+                            'no record': ['export skzk', 'labelclear /dev/loop9', 'serve 1 4242', 'work 2 a b',
+                                          'clone deleted'],
+                            'a step after the record': ['export skzk', 'labelclear /dev/loop9', 'serve 1 4242',
+                                                        'work 2 a b', 'clone deleted', 'record', 'work 0']}.items():
+            self.assertNotEqual(rk.judge_undo({'out': undo_out('restore', 'log-add', steps)}, 'restore', 'step:log',
+                                              'log-add'), [], name)
+
+
+class LeakTests(unittest.TestCase):
+    """The leaked-clone window: no `undo clone` line before the record says
+    cloned, so no clone is deleted that the record does not name."""
+
+    BEGUN = ['serve 0', 'work 1 vol', 'record']
+
+    def test_leak_same_undo_says_nothing_of_the_clone(self):
+        r = {'out': undo_out('restore', 'begun', self.BEGUN)}
+        self.assertEqual(rk.judge_undo(r, 'restore', 'record:begun', 'begun'), [])
+
+    def test_each_fault_of_the_undo_of_a_leaked_clone(self):
+        faults = {'deleted': ['serve 0', 'work 1 vol', 'clone deleted', 'record'],
+                  'gone': ['serve 0', 'work 1 vol', 'clone gone', 'record'],
+                  'a serve': ['serve 1 9', 'work 1 vol', 'record']}
+        for name, steps in faults.items():
+            self.assertNotEqual(rk.judge_undo({'out': undo_out('restore', 'begun', steps)}, 'restore',
+                                              'record:begun', 'begun'), [], name)
+
+    def runs(self, **kw):
+        other = dict(killed('restore', 'step:clone'))
+        one = dict(killed('restore', 'record:begun'))
+        two = {'rc': 1, 'err': 'skyzfs-agent: error: skyzfsd clone: skz-x has been served: its lease names a at '
+                               'epoch 3. The name is another\'s\n',
+               'out': undo_out('restore', 'begun', ['serve 0', 'work 1 vol', 'record']) + f'fact record begun {G2}\n'}
+        two.update(kw)
+        return [other, one, two]
+
+    GOOD = (0, 'deleted\n')
+
+    def test_the_other_clone_survives(self):
+        self.assertEqual(rk.judge_leak_other(self.runs(), self.GOOD, {}), [])
+
+    def test_each_fault(self):
+        faults = {
+            'run 2 ended 0': (self.runs(rc=0), self.GOOD, {}),
+            'run 2 was killed': (self.runs(rc=rk.KILLED), self.GOOD, {}),
+            'words do not say served': (self.runs(err='skyzfs-agent: error: boom\n'), self.GOOD, {}),
+            'no undo found': (self.runs(out=f'fact record begun {G2}\n'), self.GOOD, {}),
+            'the undo deleted the clone': (self.runs(out=undo_out('restore', 'begun', ['serve 0', 'work 1 vol',
+                                                                                         'clone deleted', 'record'])
+                                                     + f'fact record begun {G2}\n'), self.GOOD, {}),
+            'the undo said gone': (self.runs(out=undo_out('restore', 'begun', ['serve 0', 'work 1 vol',
+                                                                                  'clone gone', 'record'])
+                                              + f'fact record begun {G2}\n'), self.GOOD, {}),
+            'the record said cloned': (self.runs(out=undo_out('restore', 'begun', self.BEGUN)
+                                                 + f'fact record begun {G2}\nfact record cloned {G2}\n'),
+                                       self.GOOD, {}),
+            'the clone was already gone': (self.runs(), (0, 'nothing to delete\n'), {}),
+            'the delete failed': (self.runs(), (1, 'boom'), {}),
+            'a pool is imported': (self.runs(), self.GOOD, {'skzk': G2}),
+            'the other run was not killed there': ([killed('restore', 'step:log')] + self.runs()[1:], self.GOOD,
+                                                   {}),
+            'run 1 was not killed there': ([self.runs()[0], killed('restore', 'step:log'), self.runs()[2]],
+                                           self.GOOD, {}),
+        }
+        for name, (rs, deleted, pools) in faults.items():
+            self.assertNotEqual(rk.judge_leak_other(rs, deleted, pools), [], name)
+
+    def test_option_and_clone_lines(self):
+        self.assertEqual(rk.option(['x', '--clone', 'c1', '--pool', 'p'], '--clone'), 'c1')
+        self.assertEqual(rk.clone_lines({'out': undo_out('restore', 'cloned', ['serve 0', 'clone deleted'])}),
+                         ['deleted'])
+        self.assertEqual(rk.clone_lines({'out': undo_out('restore', 'begun', ['serve 0'])}), [])
+        self.assertEqual(rk.clone_lines({'out': 'fact record begun 1\n'}), [])
