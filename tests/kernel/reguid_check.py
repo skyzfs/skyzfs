@@ -61,7 +61,10 @@ is imported under a sync-write load, on loop devices of 512-byte or
   parent-death signal; the loopback device alone, down (a network
   namespace of its own); a System V message queue that the rig made on
   the host (`reguid-probe ipc-make`) not seen (an IPC namespace of its
-  own). A verdict on the launcher; a probe that did not run or printed
+  own). A verdict on the launcher. Each item whose line the probe
+  printed is judged: a leak one line shows is FAILED even where another
+  line is missing or a call failed, which is named beside it (#232's
+  second look); with no leak shown, a probe that did not run or printed
   no line of one of these is ERROR. Not shown here: the launcher's
   refusals (launcher_tests). Before
   M3.5 the rig made this isolation itself (a chroot), and the line was
@@ -72,7 +75,10 @@ is imported under a sync-write load, on loop devices of 512-byte or
   pipe or the null device refused, the tool ended with a killed
   launcher, what the tool sees inside. Every ignored test the file has
   (launcher-tests.count) passed: FAILED when one failed or fewer
-  passed, ERROR when they did not build or run (#232's review, D6).
+  passed, or when the binary ended non-zero after its tests began with
+  no result line (a test that hung past the workflow's limit, exit 124,
+  or a binary that died); ERROR when they did not build or did not run
+  (#232's review, D6, and third look).
 - ctl_isolation: the same probe run on the host as root, without the
   launcher, with the same descriptor 3 and the queue, and under setpriv
   with CAP_KILL in its inheritable and ambient sets: the judge of
@@ -1107,8 +1113,11 @@ class Judge:
     def launcher_tests(self):
         """launcher_tests: the launcher's own tests as root
         (in_namespace.rs, run by the workflow): every ignored test of the
-        file passed. A run that timeout(1) ended after its tests began
-        (exit 124) is FAILED: a test hung."""
+        file passed. A run that ended non-zero after its tests began
+        (`running N tests`) with no result line is FAILED, as the control
+        rig reads its kernel tests (#232's third look): exit 124, timeout(1)
+        ended a test that hung; any other, the test binary died (a signal,
+        a panic that aborted)."""
         rc = read_int(self.p('launcher-tests.rc'))
         want = read_int(self.p('launcher-tests.count'))
         text = read(self.p('launcher-tests.txt'))
@@ -1117,11 +1126,13 @@ class Judge:
             return
         results = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed;', text, re.M)
         failed = re.findall(r'^test (\S+) \.\.\. FAILED$', text, re.M)
-        if not results and rc == 124 and re.search(r'^running \d+ tests?$', text, re.M):
-            # timeout(1) ended a test that hung, as the control rig reads a
-            # kernel test that hangs: a verdict on the launcher.
-            self.add('launcher_tests', 'FAILED', 'a test did not end within the workflow\'s 900 s (exit 124): %s'
-                     % ' '.join(text.split()[-30:]))
+        if not results and rc != 0 and re.search(r'^running \d+ tests?$', text, re.M):
+            # The tests began and the binary did not end them: a verdict on
+            # the launcher, as control-rig.sh reads its kernel tests.
+            how = ('a test had not ended when the workflow\'s 900 s limit (the build\'s time and the tests\') '
+                   'ran out (exit 124)' if rc == 124 else
+                   'the test binary ended %d after its tests began, with no result line' % rc)
+            self.add('launcher_tests', 'FAILED', '%s: %s' % (how, ' '.join(text.split()[-30:])))
             return
         if len(results) != 1:
             self.add('launcher_tests', 'ERROR', 'ended %d with %d result lines: %s'

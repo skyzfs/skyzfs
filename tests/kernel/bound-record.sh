@@ -103,6 +103,9 @@ rec_abound() {
     mkdir -p "$ADIR"
     : > "$RDIR/published.tsv"; : > "$RDIR/published-gone.tsv"
     ON_DAEMON_WRONG=agent_daemon_wrong
+    # A rig error after a verdict (b/verdicts.tsv) ends the recording 1,
+    # as the cache and clone courses' (#226's review, S7).
+    ON_RIG_ERROR=cache_judged
     # The lease first, with nothing on the volume: the seed is then the
     # volume's first cut, and nothing commits before the thaw.
     bound_until_word b/status-leased.txt lease held 60 || rig_error "the daemon held no lease 60 s after its start (b/status-leased.txt)"
@@ -235,6 +238,9 @@ rec_aboundd() {
     mkdir -p "$ADIR"
     : > "$RDIR/published.tsv"; : > "$RDIR/published-gone.tsv"
     ON_DAEMON_WRONG=agent_daemon_wrong
+    # A rig error after a verdict (b/verdicts.tsv) ends the recording 1,
+    # as the cache and clone courses' (#226's review, S7).
+    ON_RIG_ERROR=cache_judged
     bound_until_word b/status-leased.txt lease held 60 || rig_error "the daemon held no lease 60 s after its start (b/status-leased.txt)"
     create_pool
     # shellcheck disable=SC2046 # the names are t1 to tN

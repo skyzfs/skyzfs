@@ -131,7 +131,9 @@ says so; it is still exit 2 here.
   nothing made in or mounted on the host's directory. snap/T5 (nl/c's
   set to NL/x, no dotted mount point): d_head_unplaced, the browse of the
   heads (--head) ends 0, skips hf/c (a file at its place) and hl/c (a
-  dangling link) and no other, and mounts dd/c at DD/m;
+  dangling link) and no other, each for the resolver's own reason
+  (HEAD_WHY: `cannot resolve`, not a directory and a dangling link) and
+  not the mount's, and mounts dd/c at DD/m;
 - the bar (BARS), after the controls: d_bar_restore (the altroot's
   parent 0750) and d_bar_browse (its parent private, the one above 0777
   and not sticky) each end 5 with the agent's words on that directory
@@ -140,6 +142,16 @@ says so; it is still exit 2 here.
   directory) and d_altroot_link_browse (the altroot a link to a private
   directory) end 5 as well, with the agent's words on the link, and
   nothing is made where the link leads;
+- the kill courses (M3.5b, tests/kernel/restore_kill.py, after the
+  bar): the agent's restore and browse killed (`--kill-at`, test hooks)
+  at each of their points and at each step of the undo, and the next
+  run in the same work directory, which must undo the record of a run
+  killed before its done state and restore, be refused with exit 5 on a
+  done one, and leave no pool with the killed run's GUID; one line per
+  course, the course's key; ctl_k_skipped (a fresh work directory, which
+  finds no record) must be CAUGHT by what run 1 left. The environment's
+  KILL_COURSES chooses them (restore_kill.chosen: all, the default, pr,
+  none or keys);
 - rec_c (design §9 (c), by the lead's ruling a verdict): node A beside
   the restore and the browse, from node A's state before the restore
   (capture m0), after the restore's cleanup (m1) and after the
@@ -212,6 +224,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cut_check import RigError  # noqa: E402
+import restore_kill  # noqa: E402
 from reguid_check import (EXEC, FD_BLOCK, OPEN, VDEV_CLASS, events, execs, fd_devices,  # noqa: E402
                           healthy, iostat_wops, named, not_whole, spawned, strace_files, unfollowed, window)
 
@@ -1512,16 +1525,37 @@ def unplaced(out):
                   if len(p) == 4 and p[0] == 'fact' and p[1] == 'browse_unplaced')
 
 
+# Why the browse of the heads skips hf/c and hl/c: the resolver's own
+# refusal (`cannot resolve PATH: ...`, the agent's real_path), with the
+# kind of place, so that the line shows which guard acted and not only
+# that the member was skipped; mount_read_only's `no place at` would
+# skip them too (#232's third look). The fact's words, as the agent
+# writes them (run 47493926371), with spaces as `_`.
+HEAD_WHY = {'hf/c': re.compile(r'^(error:_)?cannot_resolve_.*not_a_directory', re.I),
+            'hl/c': re.compile(r'^(error:_)?cannot_resolve_.*a_dangling_symbolic_link', re.I)}
+
+
+def unplaced_why(out):
+    """{member: why} of fact browse_unplaced NAME WHY."""
+    return {p[2]: (p[3] if len(p) == 4 else '') for p in (ln.split(None, 3) for ln in out.splitlines())
+            if len(p) >= 3 and p[0] == 'fact' and p[1] == 'browse_unplaced'}
+
+
 def head_judge(e, r, host, pool):
     """What the browse of the heads of snap/T5 did wrong: [] when it ended
     0, skipped hf/c (a file at its place) and hl/c (a dangling link) and
-    no other, mounted dd/c at its place DD/m, and left the host's
-    directory as made."""
+    no other, each for the resolver's reason (HEAD_WHY), mounted dd/c at
+    its place DD/m, and left the host's directory as made."""
     alt_real = host[0]
     bad = [] if r['rc'] == 0 else [f'exit {r["rc"]}, want 0: {flat(r["err"])[-300:]}']
     want = sorted(f'{e["nodea"]}/{n}' for n in ('hf/c', 'hl/c'))
     if unplaced(r['out']) != want:
         bad.append(f'unplaced {unplaced(r["out"])}, want {want}')
+    why = unplaced_why(r['out'])
+    for m, words in HEAD_WHY.items():
+        got = why.get(f'{e["nodea"]}/{m}')
+        if got is not None and not words.search(got.strip()):
+            bad.append(f'{m} unplaced for "{got.strip()[:200]}", want the resolver\'s ({words.pattern})')
     mounts = {s: mp for s, mp, _o in r['seen']['mounts']}
     mp = alt_real + e['mnt'] + '/dd/m'
     if mounts.get(f'{pool}/dd/c') != mp:
@@ -1908,6 +1942,18 @@ def tool_control(texts, a, label):
     return 'FAILED', f'{label}: an open of {path} planted in thread {at[-1]} of {len(tree)} not caught: {v}: {d}'
 
 
+def line_worst(verdicts):
+    """The verdict of a line judged once per run: FAILED where any run
+    failed, even where another could not be judged, as a failure is a
+    verdict and ERROR is not (#232's third look); else ERROR where any
+    run could not be judged, or none was; else ok."""
+    if any(v == 'FAILED' for v in verdicts):
+        return 'FAILED'
+    if not verdicts or any(v != 'ok' for v in verdicts):
+        return 'ERROR'
+    return 'ok'
+
+
 def control_worst(verdicts):
     """The verdict of a control made once per run: FAILED (missed) where
     any run missed it, even where another could not be made, as a miss is
@@ -2013,24 +2059,34 @@ class Node:
         os.symlink(to, link)
         return (os.path.join(link, 'alt') if label == 'link-restore' else link), link, to
 
+    def args(self, cmd, label, pool, t, alt, work):
+        """The agent's command line for a run LABEL (its clone's name is
+        the label's), without --log."""
+        return [self.e['CUT_AGENT'], cmd, '--endpoint', self.e['SKZ_S3_ENDPOINT'], '--bucket',
+                self.e['SKZ_S3_BUCKET'], '--source', f'cut-{self.name}', '--snapshot', t,
+                '--clone', f'{self.name}-{label.replace("_", "-")}', '--pool', pool, '--altroot', alt,
+                '--work', work, '--launcher', self.e['CUT_LAUNCHER'], '--reguid', self.e['CUT_REGUID'],
+                '--skyzfsd', self.e['CUT_CLONE_SKYZFSD'], '--run-dir', os.path.join(self.work, 'crun')]
+
+    def log(self, label):
+        """A new log device's file for a restore LABEL, 256 MiB."""
+        log = os.path.join(self.work, f'ralog-{label}.img')
+        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.posix_fallocate(fd, 0, 256 << 20)
+        finally:
+            os.close(fd)
+        return log
+
     def go(self, cmd, label, pool, t, extra, points, alt=None, make=True):
         alt = alt or os.path.join(self.alts, label)
         work = os.path.join(self.work, f'ra-{label}')
         if make:
             os.makedirs(alt, exist_ok=True)
-        args = [self.e['CUT_AGENT'], cmd, '--endpoint', self.e['SKZ_S3_ENDPOINT'], '--bucket',
-                self.e['SKZ_S3_BUCKET'], '--source', f'cut-{self.name}', '--snapshot', t,
-                '--clone', f'{self.name}-{label.replace("_", "-")}', '--pool', pool, '--altroot', alt,
-                '--work', work, '--launcher', self.e['CUT_LAUNCHER'], '--reguid', self.e['CUT_REGUID'],
-                '--skyzfsd', self.e['CUT_CLONE_SKYZFSD'], '--run-dir', os.path.join(self.work, 'crun')]
+        args = self.args(cmd, label, pool, t, alt, work)
         log = None
         if cmd == 'restore':
-            log = os.path.join(self.work, f'ralog-{label}.img')
-            fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.posix_fallocate(fd, 0, 256 << 20)
-            finally:
-                os.close(fd)
+            log = self.log(label)
             args += ['--log', log]
         try:
             drive(self.cdir, label, points, args + extra)
@@ -2109,9 +2165,7 @@ def main(argv=None):
         caps = [capture(cdir, x) for x in ('m0', 'm1', 'm2')]
         lines_c = rec_c_lines(caps, [('restore', r['looks']), ('browse', b['looks'])], a)
         tool = [tool_line(strace_files(os.path.join(cdir, f'{x}-strace'), 'run'), a, x) for x in ('restore', 'browse')]
-        worst = 'FAILED' if any(v == 'FAILED' for v, _d in tool) else 'ERROR' if any(v == 'ERROR' for v, _d in tool) \
-            else 'ok'
-        lines_c.append(('rec_c_tool', worst, '; '.join(d for _v, d in tool)))
+        lines_c.append(('rec_c_tool', line_worst([v for v, _d in tool]), '; '.join(d for _v, d in tool)))
         ctl = [tool_control(strace_files(os.path.join(cdir, f'{x}-strace'), 'run'), a, x)
                for x in ('restore', 'browse')]
         ctl_c_tool = ('ctl_c_tool', control_worst([v for v, _d in ctl]), '; '.join(d for _v, d in ctl))
@@ -2160,6 +2214,17 @@ def main(argv=None):
             bad = link_judge(cmd, c, cdir, label, link, to)
             put(key, *(('FAILED', '; '.join(bad)) if bad else
                        ('ok', f'exit 5 on the link {link} before any step, import or mount; nothing made in {to}')))
+        kill_set, unknown = restore_kill.chosen(os.environ.get('KILL_COURSES', 'all'))
+        if unknown:
+            raise RigError(f'KILL_COURSES names no course {" ".join(unknown)}')
+        me = sys.modules[__name__]
+        for n, course in enumerate(kill_set):
+            try:
+                put(*restore_kill.run_course(me, node, f, t, course, n))
+            except RigError as e:
+                if str(e).startswith('cleaning up'):
+                    raise
+                put(course[0], 'ERROR', str(e))
     except RigError as e:
         if str(e):
             put('rig_error', 'ERROR', str(e))
