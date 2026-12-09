@@ -1156,7 +1156,7 @@ fn parent_of(dir: &Path) -> Option<&Path> {
 
 /// Put `bytes` at `dir/name` in one step: written beside it, synced,
 /// renamed over it, and the directory synced.
-fn replace(fs: &impl Fs, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(fs: &impl Fs, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     fs.write(&tmp, bytes)?;
     fs.sync_file(&tmp)?;

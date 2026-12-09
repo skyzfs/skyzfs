@@ -6,16 +6,22 @@
 //!
 //! In this order, each a refusal (exit 5) that makes nothing:
 //!
-//! 1. The work directory is missing or empty ([`work_refusal`]). A
-//!    restore leaves its files there, done or not: a restore that is
-//!    done keeps the clone's volume there, served, and one that is not
-//!    is cleaned up by hand ([`cleanup`]) until M3.5b makes that the
-//!    agent's (the lead's ruling on point 6 of the plan).
+//! 1. The work directory is missing, or empty, or holds only the
+//!    record's lock, or holds a record ([`work_refusal`]): files
+//!    without a record are those of an M3.5 restore, or of one whose
+//!    record is gone, and a person decides ([`super::system::cleanup`]).
 //! 2. For a restore, the log device (`--log`) is a block device, or a
 //!    regular file all of whose bytes are allocated ([`log_refusal`]):
 //!    the design makes the log allocated storage, and the agent makes
 //!    no file of its own (the lead's ruling on point 2).
-//! 3. No pool of the name `--pool` is imported on this node.
+//! 3. The lock `WORK/restore.lock` is free: another restore, browse or
+//!    undo of the same `WORK` is refused, and not undone under it.
+//! 4. A record in `WORK` goes to the record ([`undo::before`]): one of a
+//!    run cut off before its mount step is undone (`undo found ...`, an
+//!    error of exit 1 when its undo fails); one of a run that reached
+//!    its mount step, or one that does not read, is refused. After the
+//!    undo, `WORK` must hold nothing but the lock (1. again).
+//! 5. No pool of the name `--pool` is imported on this node.
 //!
 //! # At the end
 //!
@@ -24,16 +30,18 @@
 //! running. After a reboot the device is gone until that serve is
 //! started again for the work directory's volume (who starts it is not
 //! M3.5: the lead's ruling on point 1). A browse that is done says how
-//! to end it. A restore or browse that is not done says what it left
-//! and how to clean it up.
+//! to end it. A restore or browse that is not done says whether it made
+//! nothing, or what it made is undone ([`undo::after`]), or what it
+//! made is left (its undo failed, or the test hook `--keep-on-failure`)
+//! and how to clean it up by hand ([`undo::cleanup_of`]).
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::Path;
-use std::time::Duration;
 
 use super::run::{self, Error, Options};
-use super::system::{cleanup, work_refusal, Limits, Pause, Setup, System};
+use super::system::{work_refusal, Die, Limits, Pause, Setup, System};
+use super::undo::{self, After, Record};
 use crate::host::Host;
 use crate::program::exit;
 
@@ -80,6 +88,27 @@ pub struct Restore {
     pub options: Options,
     /// The test hook's pause.
     pub pause: Option<Pause>,
+    /// The test hook `--kill-at POINT` ([`kill_points`]).
+    pub kill_at: Option<String>,
+    /// The test hook `--keep-on-failure`: a run that ends with an error
+    /// is not undone ([`undo::after`]).
+    pub keep_on_failure: bool,
+    /// The test hook `--undo-done`: a record of a run that reached its
+    /// mount step, found at the start, is undone and not refused
+    /// ([`undo::before`]).
+    pub undo_done: bool,
+}
+
+/// The points of the test hook `--kill-at`: each record written
+/// ([`run::POINTS`]), each step ended (`step:NAME`, [`run::STEPS`]) and
+/// each step of the undo ([`undo::POINTS`]).
+pub fn kill_points() -> Vec<String> {
+    run::POINTS
+        .iter()
+        .map(|p| p.to_string())
+        .chain(run::STEPS.iter().map(|s| format!("step:{s}")))
+        .chain(undo::POINTS.iter().map(|p| p.to_string()))
+        .collect()
 }
 
 /// A snapshot's name as `skyzfsd clone` takes it: 1 to 128 of `A-Z`,
@@ -151,36 +180,16 @@ pub fn log_refusal(log: &Path) -> Option<String> {
     None
 }
 
-/// Whether `zpool list -H -o name` names `pool`.
-fn imported<H: Host>(host: &mut H, pool: &str) -> Result<bool, String> {
-    let out = host
-        .run(
-            "zpool",
-            &["list", "-H", "-o", "name"],
-            &[],
-            Duration::from_secs(60),
-        )
-        .map_err(|e| format!("zpool list: {e}"))?;
-    if out.code != Some(0) {
-        return Err(format!(
-            "zpool list: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|l| l == pool))
-}
-
 /// Run `restore` (`restore` true) or `browse` with `r` on `host`; the
 /// output lines to `out`, the rest to `err`. The exit code: 0 done, 1
-/// an error, 5 refused.
+/// an error, 5 refused. `die` is the test hook `--kill-at`'s kill.
 pub fn execute<H: Host>(
     restore: bool,
     r: &Restore,
-    mut host: H,
+    host: H,
     out: Box<dyn FnMut(&str)>,
     err: &mut dyn Write,
+    die: Option<Die>,
 ) -> i32 {
     let work = &r.setup.work;
     let o = &r.options;
@@ -188,39 +197,32 @@ pub fn execute<H: Host>(
         let _ = writeln!(err, "skyzfs-agent: refused: {why}");
         exit::PREMISE
     };
-    match work_refusal(work) {
-        Ok(None) => {}
-        Ok(Some(why)) => return refused(err, why),
-        Err(e) => {
-            let _ = writeln!(err, "skyzfs-agent: error: {}: {e}", work.display());
-            return exit::ERROR;
+    let failed = |err: &mut dyn Write, why: String| {
+        let _ = writeln!(err, "skyzfs-agent: error: {why}");
+        exit::ERROR
+    };
+    let ended = |err: &mut dyn Write, e: Error| match e {
+        Error::Refused(why) => refused(err, why),
+        Error::Failed(why) => failed(err, why),
+    };
+    let fresh = match fs::symlink_metadata(work) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(m) if m.is_dir() => false,
+        Ok(_) => return refused(err, format!("{} is not a directory", work.display())),
+        Err(e) => return failed(err, format!("{}: {e}", work.display())),
+    };
+    // A work directory with a record goes to the record ([`undo::before`]);
+    // any other that is not empty is refused, and nothing is made in it.
+    if !fresh {
+        match work_refusal(work, true) {
+            Ok(None) => {}
+            Ok(Some(why)) => return refused(err, why),
+            Err(e) => return failed(err, format!("{}: {e}", work.display())),
         }
     }
     if let Some(log) = &o.log {
         if let Some(why) = log_refusal(Path::new(log)) {
             return refused(err, why);
-        }
-    }
-    match imported(&mut host, &o.pool) {
-        Ok(false) => {}
-        Ok(true) => {
-            return refused(
-                err,
-                format!(
-                    "a pool named {} is imported on this node: give another --pool",
-                    o.pool
-                ),
-            )
-        }
-        Err(e) => {
-            let _ = writeln!(err, "skyzfs-agent: error: {e}");
-            return exit::ERROR;
-        }
-    }
-    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(work) {
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            let _ = writeln!(err, "skyzfs-agent: error: {}: {e}", work.display());
-            return exit::ERROR;
         }
     }
     let mut system = System::new(
@@ -229,7 +231,49 @@ pub fn execute<H: Host>(
         Limits::default(),
         r.pause.clone(),
         out,
-    );
+    )
+    .with_record(template(restore, r));
+    if let (Some(point), Some(die)) = (&r.kill_at, die) {
+        system = system.with_kill(point.clone(), die);
+    }
+    if fresh {
+        if let Err(e) = no_pool_named(&mut system, &o.pool) {
+            return ended(err, e);
+        }
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(work) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return failed(err, format!("{}: {e}", work.display()));
+            }
+        }
+    }
+    // Held to the end of the run and of its undo.
+    let _lock = match crate::fs::Fs::lock(&crate::fs::Disk, &work.join(undo::LOCK)) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            return refused(
+                err,
+                format!(
+                    "another restore, browse or undo holds {}/{}",
+                    work.display(),
+                    undo::LOCK
+                ),
+            )
+        }
+        Err(e) => return failed(err, format!("{}/{}: {e}", work.display(), undo::LOCK)),
+    };
+    if !fresh {
+        if let Err(e) = undo::before(&mut system, &r.setup.skyzfsd, work, r.undo_done) {
+            return ended(err, e);
+        }
+        match work_refusal(work, false) {
+            Ok(None) => {}
+            Ok(Some(why)) => return refused(err, why),
+            Err(e) => return failed(err, format!("{}: {e}", work.display())),
+        }
+        if let Err(e) = no_pool_named(&mut system, &o.pool) {
+            return ended(err, e);
+        }
+    }
     let result = if restore {
         run::restore(&mut system, o)
     } else {
@@ -244,41 +288,110 @@ pub fn execute<H: Host>(
         o.altroot.display(),
         r.setup.run_dir.display(),
     );
-    match result {
+    let e = match result {
         Ok(()) if restore => {
             let _ = writeln!(
                 err,
                 "{}",
                 restored_message(&o.snapshot, &o.pool, &pid, &vol, &run_dir, &alt)
             );
-            exit::PUBLISHED
+            return exit::PUBLISHED;
         }
         Ok(()) => {
-            let _ = writeln!(
-                err,
-                "skyzfs-agent: snap/{} is shown read-only under {alt} from the pool {}, \
-                 served by skyzfsd (pid {pid}) from {vol}. To end it: unmount its mounts under \
-                 {alt}, zpool export {}, stop the server (kill {pid}), and remove {}",
-                o.snapshot,
-                o.pool,
-                o.pool,
-                work.display()
-            );
-            exit::PUBLISHED
-        }
-        Err(e) => {
-            let code = match e {
-                Error::Refused(_) => exit::PREMISE,
-                Error::Failed(_) => exit::ERROR,
+            // The record as kept, with the pool's GUID.
+            let record = match undo::Undo::load_record(&mut system) {
+                Ok(undo::Found::Present(record)) => record,
+                _ => template(false, r),
             };
             let _ = writeln!(
                 err,
-                "skyzfs-agent: {e}\nskyzfs-agent: {}",
-                cleanup(work, Some(&o.pool), o.log.as_deref())
+                "{}",
+                browsed_message(&record, &pid, &alt, &r.setup.skyzfsd, work)
+            );
+            return exit::PUBLISHED;
+        }
+        Err(e) => e,
+    };
+    let code = match e {
+        Error::Refused(_) => exit::PREMISE,
+        Error::Failed(_) => exit::ERROR,
+    };
+    let _ = writeln!(err, "skyzfs-agent: {e}");
+    match undo::after(&mut system, r.keep_on_failure, &r.setup.skyzfsd, work) {
+        After::Nothing => {
+            let _ = writeln!(err, "skyzfs-agent: nothing was made");
+            code
+        }
+        After::Undone => {
+            let _ = writeln!(
+                err,
+                "skyzfs-agent: what the {} made is undone: the pool exported, the clone's \
+                 server stopped, {} emptied and the clone deleted in object storage",
+                undo::kind_word(if restore {
+                    undo::Kind::Restore
+                } else {
+                    undo::Kind::Browse
+                }),
+                work.display()
             );
             code
         }
+        After::Left(why) => {
+            let _ = writeln!(err, "skyzfs-agent: what it made is left: {why}");
+            exit::ERROR
+        }
     }
+}
+
+/// Refused where a pool of the name `pool` is imported on this node.
+fn no_pool_named<U: undo::Undo>(u: &mut U, pool: &str) -> Result<(), Error> {
+    if u.pools()?.iter().any(|(name, _)| name == pool) {
+        return Err(Error::Refused(format!(
+            "a pool named {pool} is imported on this node: give another --pool"
+        )));
+    }
+    Ok(())
+}
+
+/// The record a restore or browse with `r` keeps ([`undo`]), with its
+/// state and GUID to be given ([`run::Ops::keep`]).
+pub fn template(restore: bool, r: &Restore) -> Record {
+    let (s, o) = (&r.setup, &r.options);
+    Record {
+        kind: if restore {
+            undo::Kind::Restore
+        } else {
+            undo::Kind::Browse
+        },
+        state: undo::State::Begun,
+        snapshot: o.snapshot.clone(),
+        clone: s.clone.clone(),
+        source: s.source.clone(),
+        endpoint: s.endpoint.clone(),
+        bucket: s.bucket.clone(),
+        pool: o.pool.clone(),
+        guid: 1,
+        log: if restore { o.log.clone() } else { None },
+    }
+}
+
+/// What the agent says after a browse: how to end it, which is the
+/// undo's steps by hand ([`undo::cleanup_of`]).
+pub fn browsed_message(
+    record: &Record,
+    pid: &str,
+    alt: &dyn std::fmt::Display,
+    skyzfsd: &str,
+    work: &Path,
+) -> String {
+    format!(
+        "skyzfs-agent: snap/{} is shown read-only under {alt} from the pool {}, served by \
+         skyzfsd (pid {pid}) from {}. To end it: {}",
+        record.snapshot,
+        record.pool,
+        work.join("vol").display(),
+        undo::cleanup_of(record, skyzfsd, work).trim_start_matches("To clean up by hand: ")
+    )
 }
 
 /// What the agent says after a restore: where the pool's device is
@@ -308,6 +421,7 @@ pub fn restored_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// The lead's ruling on #230 at 1960f5b (P1): after a reboot the
     /// pool is imported under its altroot with nothing mounted, never
@@ -395,6 +509,9 @@ mod tests {
                 controls: Default::default(),
             },
             pause: None,
+            kill_at: None,
+            keep_on_failure: false,
+            undo_done: false,
         }
     }
 
@@ -405,17 +522,210 @@ mod tests {
         r: &Restore,
         host: crate::host::fake::Fake,
     ) -> (i32, String, Vec<String>) {
+        let (code, err, ran, _) = execute_out(restore, r, host);
+        (code, err, ran)
+    }
+
+    /// [`execute_on`], with the lines of its output too.
+    fn execute_out(
+        restore: bool,
+        r: &Restore,
+        host: crate::host::fake::Fake,
+    ) -> (i32, String, Vec<String>, Vec<String>) {
         let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut err = Vec::new();
+        let kept = lines.clone();
         let code = execute(
             restore,
             r,
             Recorder(host, ran.clone()),
-            Box::new(|_| {}),
+            Box::new(move |l: &str| kept.borrow_mut().push(l.to_string())),
             &mut err,
+            None,
         );
         let ran = ran.borrow().clone();
-        (code, String::from_utf8_lossy(&err).into_owned(), ran)
+        let lines = lines.borrow().clone();
+        (code, String::from_utf8_lossy(&err).into_owned(), ran, lines)
+    }
+
+    /// M3.5b: a work directory with a record goes to the record. One of
+    /// a run cut off before its mount step is undone (here: no pool of
+    /// its GUID, no serve, its files removed, the clone deleted where the
+    /// record says cloned, and not touched where it says begun) and the
+    /// run starts anew; one that reached it, or that does not read, is
+    /// refused with nothing run or removed; a work directory another
+    /// agent holds is refused.
+    #[test]
+    fn a_work_directory_with_a_record_goes_to_the_record() {
+        use crate::fs::Disk;
+        let d = tempfile::tempdir().expect("dir");
+        let work = d.path().join("work");
+        let r = restore_in(&work, None);
+        let fill = |state: undo::State| {
+            fs::create_dir_all(work.join("vol")).expect("vol");
+            fs::write(work.join("serve.pid"), "999999999\n").expect("pid");
+            let rec = Record {
+                state,
+                guid: 4242,
+                ..template(true, &r)
+            };
+            undo::save(&Disk, &work, &rec).expect("save");
+        };
+        let list = "zpool list -H -p -o name,guid";
+        let delete = "skyzfsd delete --clone --endpoint http://e --bucket b --volume c --from pg";
+
+        fill(undo::State::Cloned);
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(list, "tank\t17\n");
+        host.ok(delete, "deleted the clone c, of pg: ...\n");
+        let (_, err, ran, out) = execute_out(false, &r, host);
+        assert_eq!(ran[..2], [list.to_string(), delete.to_string()], "{err}");
+        assert_eq!(
+            out[..5],
+            [
+                "undo found restore cloned",
+                "undo serve 0",
+                "undo work 2 serve.pid vol",
+                "undo clone deleted",
+                "undo record",
+            ],
+            "{err}"
+        );
+        assert!(!work.join(undo::RECORD).exists() && !work.join("vol").exists());
+        assert!(work.join(undo::LOCK).exists());
+
+        // A pool of the run's name with another GUID is not the record's:
+        // the undo leaves it, and the run is then refused for its name.
+        // The record says begun: it does not say the run made the clone,
+        // so the clone's name is not deleted (review of #234; another
+        // restore's clone may hold it).
+        fill(undo::State::Begun);
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(list, "new\t17\n");
+        host.ok(delete, "deleted the clone c, of pg: ...\n");
+        let (code, err, ran, out) = execute_out(false, &r, host);
+        assert_eq!(code, exit::PREMISE, "{err}");
+        assert!(
+            err.contains("a pool named new is imported on this node"),
+            "{err}"
+        );
+        assert_eq!(ran, [list.to_string(), list.to_string()], "{err}");
+        assert_eq!(
+            out,
+            [
+                "undo found restore begun",
+                "undo serve 0",
+                "undo work 2 serve.pid vol",
+                "undo record",
+            ],
+            "{err}"
+        );
+        assert!(!work.join(undo::RECORD).exists() && !work.join("vol").exists());
+
+        for (state, corrupt) in [(undo::State::Done, false), (undo::State::Begun, true)] {
+            fill(state);
+            if corrupt {
+                fs::write(work.join(undo::RECORD), b"SZRU").expect("corrupt");
+            }
+            let (code, err, ran, out) = execute_out(true, &r, Default::default());
+            assert_eq!(code, exit::PREMISE, "{err}");
+            let said = if corrupt {
+                "does not read"
+            } else {
+                "reached its mount step"
+            };
+            assert!(err.contains(said), "{err}");
+            assert!(ran.is_empty() && out.is_empty(), "{ran:?} {out:?}");
+            assert!(work.join("vol").exists() && work.join(undo::RECORD).exists());
+        }
+
+        // Held by another: refused before the record is read.
+        let lock = crate::fs::Fs::lock(&Disk, &work.join(undo::LOCK)).expect("lock");
+        let (code, err, ran) = execute_on(true, &r, Default::default());
+        assert_eq!(code, exit::PREMISE, "{err}");
+        assert!(
+            err.contains("another restore, browse or undo holds"),
+            "{err}"
+        );
+        assert!(ran.is_empty());
+        drop(lock);
+    }
+
+    /// M3.5b (Q2): a run that ends with an error is undone through the
+    /// command, with the record's words. Here `skyzfsd clone` ends 0 and
+    /// what it printed does not read, after the record says cloned: the
+    /// undo deletes the run's clone and removes the record, keeping the
+    /// lock. With `--keep-on-failure` the same run leaves its record and
+    /// runs nothing more, and its words say to delete the clone. Where
+    /// `skyzfsd clone` fails instead (review of #234: as it does for a
+    /// name whose clone another restore made and served), the record
+    /// says begun and nothing deletes the clone, nor do the words say to.
+    #[test]
+    fn a_failed_run_is_undone_by_the_command() {
+        for (keep, made) in [(false, true), (true, true), (false, false), (true, false)] {
+            let d = tempfile::tempdir().expect("dir");
+            let work = d.path().join("work");
+            let mut r = restore_in(&work, None);
+            r.keep_on_failure = keep;
+            let private = d.path().join("private");
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&private)
+                .expect("private");
+            r.options.altroot = private.join("alt");
+            let list = "zpool list -H -p -o name,guid";
+            let clone = format!(
+                "skyzfsd clone --dir {w}/vol --endpoint http://e --bucket b --volume c \
+                 --from pg --snapshot t --manifest-out {w}/manifest --run-dir /run/skyzfsd",
+                w = work.display()
+            );
+            let delete =
+                "skyzfsd delete --clone --endpoint http://e --bucket b --volume c --from pg";
+            let mut host = crate::host::fake::Fake::default();
+            host.ok(list, "tank\t17\n");
+            host.ok(delete, "deleted the clone c, of pg: ...\n");
+            if made {
+                host.ok(&clone, "cloned c\n");
+            } else {
+                host.fails(
+                    &clone,
+                    1,
+                    "skyzfsd: the volume c was served: not a clone to take",
+                );
+            }
+            let (code, err, ran, out) = execute_out(false, &r, host);
+            assert_eq!(code, exit::ERROR, "{err}");
+            assert!(out[1].starts_with("fact record begun "), "{out:?}");
+            let records = if made {
+                assert!(out[2].starts_with("fact record cloned "), "{out:?}");
+                3
+            } else {
+                assert!(err.contains("the volume c was served"), "{err}");
+                2
+            };
+            let told = err.contains("delete --clone");
+            if keep {
+                assert_eq!(ran, [list.to_string(), clone], "{err}");
+                assert_eq!(out[records..], ["undo kept"], "{err}");
+                assert!(work.join(undo::RECORD).exists());
+                assert_eq!(told, made, "{err}");
+                continue;
+            }
+            let mut want = vec![list.to_string(), clone, list.to_string()];
+            let mut lines = vec!["undo serve 0", "undo work 0"];
+            if made {
+                want.push(delete.to_string());
+                lines.push("undo clone deleted");
+            }
+            lines.push("undo record");
+            assert_eq!(ran, want, "{err}");
+            assert_eq!(out[records..], lines, "{err}");
+            assert!(!told, "{err}");
+            assert!(err.contains("what the browse made is undone"), "{err}");
+            assert!(!work.join(undo::RECORD).exists());
+            assert!(work.join(undo::LOCK).exists());
+        }
     }
 
     /// The fake host, with the commands it ran kept outside it.
@@ -493,9 +803,9 @@ mod tests {
             "the work directory is made after the refusals"
         );
         // A pool of the name imported: refused after the one read.
-        let list = "zpool list -H -o name";
+        let list = "zpool list -H -p -o name,guid";
         let mut host = crate::host::fake::Fake::default();
-        host.ok(list, "tank\nnew\n");
+        host.ok(list, "tank\t17\nnew\t4242\n");
         let (code, err, ran) = execute_on(true, &restore_in(&work, None), host);
         assert_eq!(code, exit::PREMISE, "{err}");
         assert!(err.contains("a pool named new is imported"), "{err}");

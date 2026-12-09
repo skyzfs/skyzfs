@@ -4847,3 +4847,54 @@ fn the_restores_controls_and_pause_are_test_hooks() {
         assert!(got.contains(why), "{line:?}: {got:?}");
     }
 }
+
+/// M3.5b's test hooks: `--kill-at POINT`, a point of the record, of a
+/// step or of the undo, `--keep-on-failure` and `--undo-done`; refused in a build
+/// without the hooks, and a point that is none refused.
+#[test]
+fn restore_takes_its_kill_points_keep_on_failure_and_undo_done_as_test_hooks() {
+    let r = restore_of(&format!("restore {RESTORE} --log /l"), true);
+    assert_eq!(
+        (r.kill_at.as_deref(), r.keep_on_failure, r.undo_done),
+        (None, false, false)
+    );
+    for point in [
+        "record:begun",
+        "record:log-add",
+        "record:done",
+        "step:clone",
+        "step:mount",
+        "undo:export",
+        "undo:record",
+    ] {
+        let r = restore_of(
+            &format!("restore {RESTORE} --log /l --kill-at {point} --keep-on-failure --undo-done"),
+            true,
+        );
+        assert_eq!(r.kill_at.as_deref(), Some(point));
+        assert!(r.keep_on_failure && r.undo_done);
+        let b = restore_of(&format!("browse {RESTORE} --kill-at {point}"), true);
+        assert_eq!(b.kill_at.as_deref(), Some(point));
+    }
+    for (line, why) in [
+        (
+            format!("restore {RESTORE} --log /l --kill-at step:nothing"),
+            "--kill-at: \"step:nothing\" is not one of record:begun",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --kill-at clone:after"),
+            "is not one of",
+        ),
+    ] {
+        match parse(&args(&line), true) {
+            Err(Usage(w)) => assert!(w.contains(why), "{line}: {w}"),
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    for hook in ["--kill-at record:begun", "--keep-on-failure", "--undo-done"] {
+        match parse(&args(&format!("restore {RESTORE} --log /l {hook}")), false) {
+            Err(Usage(w)) => assert!(w.contains("is a test hook"), "{hook}: {w}"),
+            other => panic!("{hook}: {other:?}"),
+        }
+    }
+}

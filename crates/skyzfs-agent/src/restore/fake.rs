@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 
 use super::plan::{no_space_limit, Dataset, Limit, Received, Snap, COUNT_LIMITS, LIMITS, SPACE};
 use super::run::{Clone, Error, Ops, Resolved};
+use super::undo::{state_word, State};
 use crate::manifest::Kind;
 
 /// A dataset of the model.
@@ -123,6 +124,14 @@ pub struct Fake {
     /// refusal with this text when `private_refused` is set.
     pub private_at: Option<PathBuf>,
     pub private_refused: Option<String>,
+    /// The points reached ([`Ops::reached`]), in order.
+    pub reached: Vec<String>,
+    /// For each point reached, how many records had been kept by then.
+    pub reached_kept: Vec<usize>,
+    /// The records kept ([`Ops::keep`]): state and GUID, in order.
+    pub kept: Vec<(State, u64)>,
+    /// The counts the limits were grown with ([`Ops::scale`]), in order.
+    pub scales: Vec<u64>,
 }
 
 /// One slice of `zpool wait -t free` in the model, in ns of its clock.
@@ -280,7 +289,27 @@ impl Ops for Fake {
         Ok(())
     }
 
-    fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error> {
+    fn reached(&mut self, at: &str) {
+        self.reached.push(at.to_string());
+        self.reached_kept.push(self.kept.len());
+    }
+
+    fn keep(&mut self, state: State, guid: u64) -> Result<(), Error> {
+        self.call(&["keep", state_word(state), &guid.to_string()])?;
+        self.kept.push((state, guid));
+        Ok(())
+    }
+
+    fn scale(&mut self, datasets: u64) {
+        self.scales.push(datasets);
+    }
+
+    fn make_clone(&mut self, snapshot: &str) -> Result<String, Error> {
+        self.call(&["make-clone", snapshot])?;
+        Ok(String::new())
+    }
+
+    fn resolve(&mut self, snapshot: &str, _said: &str) -> Result<Resolved, Error> {
         self.call(&["resolve", snapshot])?;
         self.resolved
             .clone()
@@ -437,6 +466,23 @@ impl Ops for Fake {
                 "cannot set property for '{dataset}': out of space"
             )));
         }
+        // A count limit set to a value activates the pool's
+        // feature@filesystem_limits where it is enabled, for good, and is
+        // refused where it is disabled (`dsl_dir_activate_fs_ss_limit`).
+        if COUNT_LIMITS.contains(&prop) && value != "none" {
+            match self.features.get("filesystem_limits").map(String::as_str) {
+                Some("disabled") => {
+                    return Err(Error::Failed(format!(
+                        "cannot set property for '{dataset}': operation not supported"
+                    )))
+                }
+                Some("enabled") => {
+                    self.features
+                        .insert("filesystem_limits".into(), "active".into());
+                }
+                _ => {}
+            }
+        }
         self.get_mut(dataset)?
             .local
             .insert(prop.into(), value.into());
@@ -461,6 +507,14 @@ impl Ops for Fake {
             return Err(Error::Failed(format!(
                 "cannot inherit {prop} for '{dataset}': operation not supported"
             )));
+        }
+        // `inherit -S` of a count limit activates an enabled feature
+        // (`dsl_dir_activate_fs_ss_limit`, before the value is changed).
+        if COUNT_LIMITS.contains(&prop)
+            && self.features.get("filesystem_limits").map(String::as_str) == Some("enabled")
+        {
+            self.features
+                .insert("filesystem_limits".into(), "active".into());
         }
         let back = self.get(dataset)?.received.get(prop).cloned();
         if let Some(v) = &back {

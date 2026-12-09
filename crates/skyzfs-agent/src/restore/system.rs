@@ -21,7 +21,8 @@
 //!   four label areas are then read from the device.
 //! - [`Ops::imported_leaves`]: `zpool status -P -L` of every pool; each
 //!   word that begins a vdev's line with `/` is a leaf, and its device
-//!   number is read by `stat` ([`status_leaves`]).
+//!   number is read by `stat` ([`status_leaves`]). A leaf that is a
+//!   regular file is left out: it cannot be the clone's block device.
 //! - [`Ops::run_tool`]: the configuration written to `WORK/config`
 //!   (mode 0400), then `LAUNCHER UID:GID TOOL MAJOR:MINOR WORK/config
 //!   EXPECTED NEW NAME`, UID:GID the tool's own ids ([`Setup::tool_ids`]).
@@ -99,12 +100,15 @@ use std::time::{Duration, Instant};
 
 use super::plan::{self, Dataset, Snap};
 use super::run::{Areas, Clone, Error, Ops, Resolved};
+use super::undo::{self, Found, Record, State, Undo};
 use crate::host::{Host, Node, Output};
 use crate::manifest::Manifest;
 use crate::zfs::cli::{holds_batches, match_values, parse_pairs, VALUE_MOST};
 
 /// The time limits of the commands, provisional (no figure of a run
-/// sets them yet).
+/// sets them yet). A command that reads or changes the pool has a limit
+/// that grows with the count of datasets, as far as the run has read
+/// it, up to a most (the lead's ruling on M3.5b's plan, point 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// `skyzfsd clone`: a place in object storage and four labels read.
@@ -117,6 +121,19 @@ pub struct Limits {
     pub read: Duration,
     /// A command that changes the pool (import, destroy, rollback...).
     pub change: Duration,
+    /// What `read` and `change` grow by for each dataset of the count
+    /// ([`Ops::scale`]; the lead's ruling on M3.5b's plan, point 3).
+    pub per_dataset: Duration,
+    /// The most `read` grows to.
+    pub read_most: Duration,
+    /// The most `change` grows to.
+    pub change_most: Duration,
+    /// How long `skyzfsd delete --clone` is tried again while it says the
+    /// clone is in use (exit 5): a lease that a killed serve left runs
+    /// out after skyzfsd's lease time (30 s by default).
+    pub delete_in_use: Duration,
+    /// The pause between two tries of an in-use delete.
+    pub delete_wait: Duration,
 }
 
 impl Default for Limits {
@@ -127,6 +144,11 @@ impl Default for Limits {
             tool: Duration::from_secs(300),
             read: Duration::from_secs(300),
             change: Duration::from_secs(900),
+            per_dataset: Duration::from_millis(200),
+            read_most: Duration::from_secs(35 * 60),
+            change_most: Duration::from_secs(60 * 60),
+            delete_in_use: Duration::from_secs(90),
+            delete_wait: Duration::from_secs(5),
         }
     }
 }
@@ -187,9 +209,22 @@ pub struct System<H: Host> {
     pause: Option<Pause>,
     out: Box<dyn FnMut(&str)>,
     /// The serve started, kept so that it is not reaped as a zombie by
-    /// nothing; it is never waited for once ready.
+    /// nothing; it is never waited for once ready, but by the undo.
     serve: Option<Child>,
+    /// The count of datasets the limits grow with ([`Ops::scale`]).
+    datasets: u64,
+    /// The record's fields but its state and GUID ([`Ops::keep`]):
+    /// `None` keeps no record (the tests of the commands alone).
+    record: Option<Record>,
+    /// The test hook `--kill-at`: the point, and what kills the agent.
+    kill: Option<(String, Die)>,
+    /// The mount table read (`/proc/self/mounts`; another in the tests).
+    mount_table: PathBuf,
 }
+
+/// What the test hook `--kill-at` calls at its point with the line to
+/// print: it kills the agent and does not return.
+pub type Die = Box<dyn FnMut(&str)>;
 
 impl<H: Host> System<H> {
     /// The adapter on `host`; each line of the output to `out`.
@@ -207,7 +242,60 @@ impl<H: Host> System<H> {
             pause,
             out,
             serve: None,
+            datasets: 0,
+            record: None,
+            kill: None,
+            mount_table: PathBuf::from("/proc/self/mounts"),
         }
+    }
+
+    /// The mounts read from `path` and not `/proc/self/mounts`.
+    #[cfg(test)]
+    fn with_mount_table(mut self, path: PathBuf) -> Self {
+        self.mount_table = path;
+        self
+    }
+
+    /// The mount table's text.
+    fn mount_table(&self) -> Result<String, Error> {
+        fs::read_to_string(&self.mount_table)
+            .map_err(|e| Error::Failed(format!("{}: {e}", self.mount_table.display())))
+    }
+
+    /// Keep the cleanup record in the work directory ([`super::undo`]):
+    /// `record`'s fields, with the state and GUID [`Ops::keep`] gives.
+    pub fn with_record(mut self, record: Record) -> Self {
+        self.record = Some(record);
+        self
+    }
+
+    /// The test hook `--kill-at POINT`: `die` is called with the line
+    /// [`kill_line`] when `point` is reached.
+    pub fn with_kill(mut self, point: String, die: Die) -> Self {
+        self.kill = Some((point, die));
+        self
+    }
+
+    /// The limit of a command that reads, grown with the count.
+    fn read_limit(&self) -> Duration {
+        let l = &self.limits;
+        crate::zfs::cli::grown(
+            l.read,
+            l.per_dataset,
+            l.read_most.max(l.read),
+            self.datasets,
+        )
+    }
+
+    /// The limit of a command that changes the pool, grown with the count.
+    fn change_limit(&self) -> Duration {
+        let l = &self.limits;
+        crate::zfs::cli::grown(
+            l.change,
+            l.per_dataset,
+            l.change_most.max(l.change),
+            self.datasets,
+        )
     }
 
     /// The pid of the serve this restore started, if it did.
@@ -236,18 +324,18 @@ impl<H: Host> System<H> {
     }
 
     fn zfs(&mut self, args: &[&str]) -> Result<String, Error> {
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         self.must("zfs", args, limit)
     }
 
     fn read(&mut self, program: &str, args: &[&str]) -> Result<String, Error> {
-        let limit = self.limits.read;
+        let limit = self.read_limit();
         self.must(program, args, limit)
     }
 
     /// `program args`, which must end 0: its standard output's bytes.
     fn read_bytes(&mut self, program: &str, args: &[&str]) -> Result<Vec<u8>, Error> {
-        let limit = self.limits.read;
+        let limit = self.read_limit();
         let out = self.run(program, args, limit)?;
         if out.code != Some(0) {
             return Err(Error::Failed(said(program, args, &out)));
@@ -612,8 +700,8 @@ fn numbers(rdev: u64) -> (u32, u32) {
 fn label_areas(path: &Path) -> io::Result<Areas> {
     let mut f = fs::File::open(path)?;
     let size = f.seek(SeekFrom::End(0))?;
-    let offsets = skyzfs_nvlist::phys_offsets(size)
-        .ok_or_else(|| io::Error::other(format!("{size} bytes, too small for four labels")))?;
+    let offsets =
+        skyzfs_nvlist::phys_offsets(size).ok_or_else(|| io::Error::other(TooSmall(size)))?;
     let mut areas = Vec::with_capacity(offsets.len());
     for at in offsets {
         let mut buf = vec![0u8; skyzfs_nvlist::PHYS_SIZE];
@@ -623,6 +711,20 @@ fn label_areas(path: &Path) -> io::Result<Areas> {
     }
     Ok(areas)
 }
+
+/// The error of [`label_areas`] for a device of this many bytes, too
+/// small for four labels: told apart from any other error by its type,
+/// not by [`io::ErrorKind::Other`], which other errors may have too.
+#[derive(Debug)]
+struct TooSmall(u64);
+
+impl std::fmt::Display for TooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes, too small for four labels", self.0)
+    }
+}
+
+impl std::error::Error for TooSmall {}
 
 /// One directory on the path down to the private directory, as `lstat`
 /// reads it (design §5.4 at 1ad9eec; [`private_dir`]).
@@ -818,10 +920,19 @@ pub fn read_xattr(
 /// (`system.nfs4_acl`), which the bar does not parse, counts as one
 /// that grants write (review of #230 at efbfe31).
 fn seen(path: &Path) -> io::Result<Seen> {
+    seen_with(path, &mut |name, b| rustix::fs::lgetxattr(path, name, b))
+}
+
+/// Read the extended attribute NAME into BUF: `lgetxattr` of one path.
+type GetXattr<'a> = dyn FnMut(&str, &mut [u8]) -> Result<usize, rustix::io::Errno> + 'a;
+
+/// [`seen`], with each extended attribute read by `get(NAME, BUF)` (a
+/// test gives an NFSv4 ACL that no file system here keeps).
+fn seen_with(path: &Path, get: &mut GetXattr<'_>) -> io::Result<Seen> {
     use std::os::unix::fs::MetadataExt as _;
     let m = fs::symlink_metadata(path)?;
-    let posix = read_xattr(|b| rustix::fs::lgetxattr(path, "system.posix_acl_access", b))?;
-    let nfs4 = read_xattr(|b| rustix::fs::lgetxattr(path, "system.nfs4_acl", b))?;
+    let posix = read_xattr(|b| get("system.posix_acl_access", b))?;
+    let nfs4 = read_xattr(|b| get("system.nfs4_acl", b))?;
     let acl_write = posix.is_some_and(|v| acl_grants_write(&v)) || nfs4.is_some();
     Ok(Seen {
         path: path.to_path_buf(),
@@ -832,21 +943,49 @@ fn seen(path: &Path) -> io::Result<Seen> {
     })
 }
 
+/// Why [`private_dir`] refuses the altroot: a link on its typed path
+/// (`typed_refusal`), another fault of that path, or a private
+/// directory that does not keep other users out. Each is said in its
+/// own words (review of #230 at 0ce4c60, defect 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// `at`, a prefix of the typed path, is a symbolic link whose text
+    /// is `to`.
+    Link {
+        /// The link, as a prefix of the typed path.
+        at: PathBuf,
+        /// What the link holds, as it holds it.
+        to: PathBuf,
+    },
+    /// The typed path is not absolute, has a `.` or `..` component, or
+    /// has a component that is not a directory.
+    Path(String),
+    /// The private directory, or a directory above it, lets another
+    /// user in.
+    Open(String),
+}
+
+/// Whether `path` is absolute with no `.` or `..` component, judged on
+/// its text: [`Path::components`] drops an interior or trailing `.`, so
+/// it cannot see one (review of #230 at 0ce4c60, defect 1).
+fn dotless_absolute(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = path.as_os_str().as_bytes();
+    bytes.first() == Some(&b'/') && !bytes.split(|b| *b == b'/').any(|c| c == b"." || c == b"..")
+}
+
 /// The first link, or other thing that is not a directory, on the
 /// part of `path` that exists, read with `lstat` from the root down;
 /// `None` when every component that exists is a directory. `path` must
-/// be absolute with no `.` or `..`.
-fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
+/// be absolute with no `.` or `..` component, which is judged on its
+/// text ([`dotless_absolute`]).
+fn typed_refusal(path: &Path) -> io::Result<Option<Refusal>> {
     use std::path::Component;
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-    {
-        return Ok(Some(format!(
-            "the altroot {} must be absolute with no . or ..",
+    if !dotless_absolute(path) {
+        return Ok(Some(Refusal::Path(format!(
+            "the altroot {} must be absolute with no . or .. component",
             path.display()
-        )));
+        ))));
     }
     let mut at = PathBuf::from("/");
     for c in path.components() {
@@ -857,15 +996,13 @@ fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
         match fs::symlink_metadata(&at) {
             Ok(m) if m.file_type().is_symlink() => {
                 let to = fs::read_link(&at)?;
-                return Ok(Some(format!(
-                    "{} is a symbolic link (to {}): ZFS is given the altroot as typed, so \
-                     its path must hold no link; give the path the link leads to",
-                    at.display(),
-                    to.display()
-                )));
+                return Ok(Some(Refusal::Link { at, to }));
             }
             Ok(m) if !m.is_dir() => {
-                return Ok(Some(format!("{} is not a directory", at.display())));
+                return Ok(Some(Refusal::Path(format!(
+                    "{} is not a directory",
+                    at.display()
+                ))));
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -892,6 +1029,11 @@ fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
 /// - D is made by the agent, mode 0700, when it does not exist; then D
 ///   is judged with them.
 ///
+/// - Where the check after the `mkdir` refuses D (a file system that
+///   ignores the mode or owner it is given: vfat, or NFS with
+///   root_squash), D is removed again, so a refusal leaves nothing made
+///   (review of #230 at 0ce4c60, defect 3).
+///
 /// `Ok(Ok(D))` when the bar holds, `Ok(Err(why))` when it does not;
 /// `Err` when a directory cannot be read.
 ///
@@ -899,33 +1041,43 @@ fn typed_refusal(path: &Path) -> io::Result<Option<String>> {
 /// is the altroot's parent, the nearest directory above it; an
 /// existing D is used as it is and not changed, so one that is not
 /// private is refused rather than made so.
-pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, String>> {
+pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, Refusal>> {
+    private_dir_seen(altroot, agent, &mut |p| seen(p))
+}
+
+/// [`private_dir`], with each directory read by `look` (a test gives
+/// one that reports what no local file system makes).
+fn private_dir_seen(
+    altroot: &Path,
+    agent: u32,
+    look: &mut dyn FnMut(&Path) -> io::Result<Seen>,
+) -> io::Result<Result<PathBuf, Refusal>> {
     if let Some(why) = typed_refusal(altroot)? {
         return Ok(Err(why));
     }
     let Some(d) = altroot.parent().filter(|d| d.parent().is_some()) else {
-        return Ok(Err(format!(
+        return Ok(Err(Refusal::Path(format!(
             "the altroot {} has no parent other than /, which is no private directory",
             altroot.display()
-        )));
+        ))));
     };
     let ancestors = match above(d)
         .iter()
-        .map(|a| seen(a))
+        .map(|a| look(a))
         .collect::<io::Result<Vec<_>>>()
     {
         Ok(a) => a,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(Err(format!(
+            return Ok(Err(Refusal::Path(format!(
                 "the private directory {} cannot be made: a directory above it does not \
                  exist ({e})",
                 d.display()
-            )));
+            ))));
         }
         Err(e) => return Err(e),
     };
     let there = match fs::symlink_metadata(d) {
-        Ok(_) => Some(seen(d)?),
+        Ok(_) => Some(look(d)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -940,25 +1092,96 @@ pub fn private_dir(altroot: &Path, agent: u32) -> io::Result<Result<PathBuf, Str
     };
     let no = private_refusals(there.as_ref().unwrap_or(&to_make), &ancestors, agent);
     if !no.is_empty() {
-        return Ok(Err(no.join("; ")));
+        return Ok(Err(Refusal::Open(no.join("; "))));
     }
     if there.is_none() {
         use std::os::unix::fs::DirBuilderExt as _;
         if let Err(e) = fs::DirBuilder::new().mode(0o700).create(d) {
-            return Ok(Err(format!(
+            return Ok(Err(Refusal::Path(format!(
                 "the private directory {} cannot be made: {e}",
                 d.display()
-            )));
+            ))));
         }
-        let no = private_refusals(&seen(d)?, &ancestors, agent);
+        let made = match look(d) {
+            Ok(made) => made,
+            Err(e) => {
+                let _ = fs::remove_dir(d);
+                return Err(e);
+            }
+        };
+        let no = private_refusals(&made, &ancestors, agent);
         if !no.is_empty() {
-            return Ok(Err(no.join("; ")));
+            let mut why = no.join("; ");
+            if let Err(e) = fs::remove_dir(d) {
+                why.push_str(&format!(
+                    "; the directory {} made for it could not be removed: {e}",
+                    d.display()
+                ));
+            }
+            return Ok(Err(Refusal::Open(why)));
         }
     }
     Ok(Ok(d.to_path_buf()))
 }
 
+/// The refusal [`Ops::private_dir`] gives for `why`: a link on the
+/// altroot's path names the path to give instead, the path with its
+/// links followed ([`real_path`]); a fault of the path is said as it
+/// is; and only a directory that lets other users in is said to (review
+/// of #230 at 0ce4c60, defect 2).
+pub fn refusal_error(altroot: &Path, why: Refusal) -> Error {
+    match why {
+        Refusal::Link { at, to } => {
+            let give = real_path(altroot).map_or_else(
+                |_| "the path the link leads to".to_string(),
+                |p| p.display().to_string(),
+            );
+            Error::Refused(format!(
+                "the altroot {} holds a symbolic link: {} holds {}. ZFS is given the altroot \
+                 as typed, so its path must hold no link (design §5.4): give {give}",
+                altroot.display(),
+                at.display(),
+                to.display()
+            ))
+        }
+        Refusal::Path(why) => Error::Refused(why),
+        Refusal::Open(why) => Error::Refused(format!(
+            "the altroot's private directory does not keep other users out (design §5.4): {why}"
+        )),
+    }
+}
+
 impl<H: Host> Ops for System<H> {
+    fn reached(&mut self, at: &str) {
+        if let Some((point, die)) = &mut self.kill {
+            if point == at {
+                die(&kill_line(at));
+            }
+        }
+    }
+
+    fn keep(&mut self, state: State, guid: u64) -> Result<(), Error> {
+        let Some(template) = &self.record else {
+            return Ok(());
+        };
+        let record = Record {
+            state,
+            guid,
+            ..template.clone()
+        };
+        undo::save(&crate::fs::Disk, &self.setup.work, &record).map_err(|e| {
+            Error::Failed(format!(
+                "the record {}/{}: {e}",
+                self.setup.work.display(),
+                undo::RECORD
+            ))
+        })
+    }
+
+    fn scale(&mut self, datasets: u64) {
+        self.datasets = self.datasets.max(datasets);
+    }
+
     fn now_ns(&mut self) -> u64 {
         let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0)
@@ -995,7 +1218,7 @@ impl<H: Host> Ops for System<H> {
         Ok(())
     }
 
-    fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error> {
+    fn make_clone(&mut self, snapshot: &str) -> Result<String, Error> {
         let s = self.setup.clone();
         let vol = s.volume();
         let manifest = s.work.join("manifest");
@@ -1031,8 +1254,13 @@ impl<H: Host> Ops for System<H> {
         if out.code != Some(0) {
             return Err(Error::Failed(said(&s.skyzfsd, &args[..2], &out)));
         }
-        let line = String::from_utf8_lossy(&out.stdout).into_owned();
-        let group = clone_line(&line).map_err(Error::Failed)?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn resolve(&mut self, snapshot: &str, line: &str) -> Result<Resolved, Error> {
+        let s = self.setup.clone();
+        let manifest = s.work.join("manifest");
+        let group = clone_line(line).map_err(Error::Failed)?;
         let bytes = fs::read(&manifest)
             .map_err(|e| Error::Failed(format!("the manifest {}: {e}", manifest.display())))?;
         if bytes.is_empty() {
@@ -1133,10 +1361,16 @@ impl<H: Host> Ops for System<H> {
         let status = self.read("zpool", &["status", "-P", "-L"])?;
         let mut leaves = Vec::new();
         for path in status_leaves(&status) {
-            leaves.push(match self.host.stat(Path::new(&path)) {
-                Ok(Node::Block(rdev)) => Some(numbers(rdev)),
-                _ => None,
-            });
+            match self.host.stat(Path::new(&path)) {
+                Ok(Node::Block(rdev)) => leaves.push(Some(numbers(rdev))),
+                // A regular file (a file vdev, such as a log given as a
+                // file) cannot be the clone's block device: left out, so
+                // that a pool with one does not refuse every later
+                // restore on the machine (the testing session's kill rig,
+                // run 47501445104).
+                Ok(Node::File) => {}
+                Ok(Node::Other) | Err(_) => leaves.push(None),
+            }
         }
         Ok(leaves)
     }
@@ -1221,12 +1455,12 @@ impl<H: Host> Ops for System<H> {
             args.extend(["-o", "readonly=on"]);
         }
         args.extend([guid.as_str(), pool]);
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         self.must("zpool", &args, limit).map(drop)
     }
 
     fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error> {
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         self.must("zpool", &["add", pool, "log", device], limit)
             .map(drop)
     }
@@ -1411,7 +1645,7 @@ impl<H: Host> Ops for System<H> {
     }
 
     fn unmount(&mut self, source: &str, place: &str) -> Result<(), Error> {
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         if source.contains('@') {
             // `zfs unmount` refuses a snapshot's mount.
             self.must("umount", &[place], limit).map(drop)
@@ -1421,8 +1655,7 @@ impl<H: Host> Ops for System<H> {
     }
 
     fn mounted(&mut self, pool: &str) -> Result<Vec<(String, String)>, Error> {
-        let table = fs::read_to_string("/proc/self/mounts")
-            .map_err(|e| Error::Failed(format!("/proc/self/mounts: {e}")))?;
+        let table = self.mount_table()?;
         Ok(mount_lines(&table, pool))
     }
 
@@ -1430,9 +1663,7 @@ impl<H: Host> Ops for System<H> {
         let agent = rustix::process::geteuid().as_raw();
         match private_dir(altroot, agent) {
             Ok(Ok(d)) => Ok(d),
-            Ok(Err(why)) => Err(Error::Refused(format!(
-                "the altroot's private directory does not keep other users out (design §5.4): {why}"
-            ))),
+            Ok(Err(why)) => Err(refusal_error(altroot, why)),
             Err(e) => Err(Error::Failed(format!(
                 "cannot read the directories above the altroot {}: {e}",
                 altroot.display()
@@ -1456,7 +1687,7 @@ impl<H: Host> Ops for System<H> {
             "ro,zfsutil"
         };
         let target = target.to_string_lossy().into_owned();
-        let limit = self.limits.change;
+        let limit = self.change_limit();
         self.must(
             "mount",
             &["-t", "zfs", "-o", options, source, &target],
@@ -1466,11 +1697,11 @@ impl<H: Host> Ops for System<H> {
     }
 }
 
-/// What a work directory holds that keeps a restore from starting in
-/// it: nothing where it is missing or empty (the lead's ruling on point
-/// 6 of the plan: until M3.5b's record, a restore does not start where
-/// another left its files).
-pub fn work_refusal(work: &Path) -> Result<Option<String>, io::Error> {
+/// Why the work directory cannot take a restore: it holds an entry
+/// other than the lock ([`undo::LOCK`]). With `record_decides`, one
+/// that holds a record ([`undo::RECORD`]) is not refused here: the
+/// record decides ([`undo::before`]). `None` where it is missing.
+pub fn work_refusal(work: &Path, record_decides: bool) -> Result<Option<String>, io::Error> {
     let entries = match fs::read_dir(work) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1479,22 +1710,24 @@ pub fn work_refusal(work: &Path) -> Result<Option<String>, io::Error> {
     let mut names: Vec<String> = entries
         .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
-    if names.is_empty() {
+    names.retain(|n| n != undo::LOCK);
+    if names.is_empty() || (record_decides && names.iter().any(|n| n == undo::RECORD)) {
         return Ok(None);
     }
     names.sort();
     let shown = work.display();
     Ok(Some(format!(
         "{shown} is not empty ({}): a restore starts only in a work directory that is missing \
-         or empty. {}",
+         or empty, or that holds the record of one cut off. {}",
         names.join(", "),
         cleanup(work, None, None)
     )))
 }
 
-/// What a person does with a work directory a restore left: the
-/// restored or browsed pool stays where it is wanted; otherwise each
-/// step undone by hand (M3.5b makes this the agent's). A log device
+/// What a person does with a work directory a restore left where no
+/// record that reads says what it made ([`undo::cleanup_of`] where one
+/// does): the restored or browsed pool stays where it is wanted;
+/// otherwise each step undone by hand. A log device
 /// the restore added leaves with the exported pool but keeps its
 /// labels, and a retry's `zpool add`, which has no `-f`, refuses a
 /// device of an exported pool: so its labels are cleared after the
@@ -1524,8 +1757,273 @@ pub fn cleanup(work: &Path, pool: Option<&str>, log: Option<&str>) -> String {
     format!(
         "To clean up after a restore that did not end done: {export}; {labels}; stop the \
          clone's server, whose pid is in {w}/serve.pid (kill PID); then remove {w}. The clone \
-         stays in object storage, pinned, until it is deleted (M3.7)"
+         stays in object storage, pinning its snapshot of the source, until it is deleted \
+         (skyzfsd delete --clone --endpoint URL --bucket B --volume CLONE --from SOURCE)"
     )
+}
+
+/// The line of standard error before a kill by the test hook
+/// `--kill-at POINT` (as the publish's, [`crate::program::kill_line`]).
+pub fn kill_line(point: &str) -> String {
+    format!("skyzfs-agent: test hook --kill-at: killed at {point}\n")
+}
+
+/// The pool names and GUIDs of `zpool list -H -p -o name,guid`.
+pub fn pool_lines(out: &str) -> Result<Vec<(String, u64)>, String> {
+    out.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (name, guid) = l
+                .split_once('\t')
+                .ok_or_else(|| format!("zpool list: a line that is not NAME<tab>GUID: {l:?}"))?;
+            let guid = guid
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("zpool list: a GUID that is not a number: {l:?}"))?;
+            Ok((name.to_string(), guid))
+        })
+        .collect()
+}
+
+/// Whether the arguments of a process (`/proc/PID/cmdline`, split at
+/// its NULs) are those of `skyzfsd serve --dir VOL ...`, the serve a
+/// restore starts ([`Ops::clone_volume`]).
+pub fn serves(cmdline: &[u8], vol: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    args.len() >= 4
+        && args[1] == b"serve"
+        && args[2] == b"--dir"
+        && args[3] == vol.as_os_str().as_bytes()
+}
+
+/// The mount points of `table` (`/proc/self/mounts`) at or under `dir`.
+pub fn mounts_under(table: &str, dir: &Path) -> Vec<String> {
+    table
+        .lines()
+        .filter_map(|l| l.split(' ').nth(1))
+        .map(unescape)
+        .filter(|p| Path::new(p).starts_with(dir))
+        .collect()
+}
+
+impl<H: Host> System<H> {
+    /// The pids of `skyzfsd serve --dir WORK/vol`: the one this process
+    /// started, the one `serve.pid` names, and any other that `/proc`
+    /// shows (one started before a kill left no `serve.pid`). A pid is
+    /// taken only where its arguments are those of the serve.
+    fn serve_pids(&mut self) -> Vec<u32> {
+        let vol = self.setup.volume();
+        let mut pids = BTreeSet::new();
+        if let Some(c) = &self.serve {
+            pids.insert(c.id());
+        }
+        if let Ok(text) = fs::read_to_string(self.setup.work.join("serve.pid")) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                pids.insert(pid);
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                if let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) {
+                    pids.insert(pid);
+                }
+            }
+        }
+        pids.into_iter()
+            .filter(|pid| fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| serves(&c, &vol)))
+            .collect()
+    }
+
+    /// Whether a process holds the lock of the work directory's volume.
+    fn volume_held(&self) -> Result<bool, Error> {
+        let path = self.setup.volume().join("lock");
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(Error::Failed(format!("{}: {e}", path.display()))),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => {
+                Err(Error::Failed(format!("{}: {e}", path.display())))
+            }
+        }
+    }
+}
+
+/// [`Undo`] on the machine ([`super::undo`]).
+impl<H: Host> Undo for System<H> {
+    fn emit(&mut self, line: &str) {
+        (self.out)(line);
+    }
+
+    fn reached(&mut self, point: &str) {
+        Ops::reached(self, point);
+    }
+
+    fn pools(&mut self) -> Result<Vec<(String, u64)>, Error> {
+        let out = self.read("zpool", &["list", "-H", "-p", "-o", "name,guid"])?;
+        pool_lines(&out).map_err(Error::Failed)
+    }
+
+    fn mounted(&mut self, pool: &str) -> Result<Vec<(String, String)>, Error> {
+        Ops::mounted(self, pool)
+    }
+
+    fn unmount(&mut self, source: &str, place: &str) -> Result<(), Error> {
+        Ops::unmount(self, source, place)
+    }
+
+    fn export(&mut self, pool: &str) -> Result<(), Error> {
+        let limit = self.change_limit();
+        self.must("zpool", &["export", pool], limit).map(drop)
+    }
+
+    fn labelled(&mut self, device: &str, guid: u64) -> Result<bool, Error> {
+        let path = Path::new(device);
+        let areas = match label_areas(path) {
+            Ok(a) => a,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            // Too small for four labels: none of a pool. Any other error
+            // is one: nothing is known of the device's labels.
+            Err(e) if e.get_ref().is_some_and(|i| i.is::<TooSmall>()) => return Ok(false),
+            Err(e) => return Err(Error::Failed(format!("the labels of {device}: {e}"))),
+        };
+        Ok(areas.iter().any(|(at, area)| {
+            skyzfs_nvlist::read_label(*at, area).is_ok_and(|c| c.pool_guid == guid)
+        }))
+    }
+
+    fn labelclear(&mut self, device: &str) -> Result<(), Error> {
+        let limit = self.change_limit();
+        self.must("zpool", &["labelclear", "-f", device], limit)
+            .map(drop)
+    }
+
+    fn stop_serve(&mut self) -> Result<Vec<u32>, Error> {
+        let pids = self.serve_pids();
+        for pid in &pids {
+            let Some(p) = i32::try_from(*pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            else {
+                continue;
+            };
+            // SIGTERM: the serve stops in order and lets its lease go.
+            match rustix::process::kill_process(p, rustix::process::Signal::TERM) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(e) => return Err(Error::Failed(format!("kill -TERM {pid}: {e}"))),
+            }
+        }
+        let start = Instant::now();
+        loop {
+            if let Some(c) = self.serve.as_mut() {
+                if let Ok(Some(_)) = c.try_wait() {
+                    self.serve = None;
+                }
+            }
+            let left: Vec<u32> = self
+                .serve_pids()
+                .into_iter()
+                .filter(|p| pids.contains(p))
+                .collect();
+            if left.is_empty() && !self.volume_held()? {
+                return Ok(pids);
+            }
+            if start.elapsed() > self.limits.serve {
+                return Err(Error::Failed(format!(
+                    "the clone's server did not end within {} s of SIGTERM, or a process still \
+                     holds the lock of {} (serves left: {left:?}); nothing in the work \
+                     directory is removed",
+                    self.limits.serve.as_secs(),
+                    self.setup.volume().display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn clear_work(&mut self) -> Result<Vec<String>, Error> {
+        let work = self.setup.work.clone();
+        let table = self.mount_table()?;
+        let real = fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
+        let under = mounts_under(&table, &real);
+        if !under.is_empty() {
+            return Err(Error::Failed(format!(
+                "something is mounted in the work directory ({}): nothing in it is removed",
+                under.join(", ")
+            )));
+        }
+        let mut names = Vec::new();
+        let entries = match fs::read_dir(&work) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(names),
+            Err(e) => return Err(Error::Failed(format!("{}: {e}", work.display()))),
+        };
+        for e in entries {
+            let e = e.map_err(|e| Error::Failed(format!("{}: {e}", work.display())))?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == undo::RECORD || name == undo::LOCK {
+                continue;
+            }
+            let path = e.path();
+            // A link is removed, never followed.
+            let dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            let r = if dir {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            r.map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
+            names.push(name);
+        }
+        names.sort();
+        crate::fs::Fs::sync_dir(&crate::fs::Disk, &work)
+            .map_err(|e| Error::Failed(format!("{}: {e}", work.display())))?;
+        Ok(names)
+    }
+
+    fn delete_clone(&mut self, record: &Record) -> Result<bool, Error> {
+        let skyzfsd = self.setup.skyzfsd.clone();
+        let args = [
+            "delete",
+            "--clone",
+            "--endpoint",
+            &record.endpoint,
+            "--bucket",
+            &record.bucket,
+            "--volume",
+            &record.clone,
+            "--from",
+            &record.source,
+        ];
+        let start = Instant::now();
+        loop {
+            let out = self.run(&skyzfsd, &args, self.limits.clone)?;
+            match out.code {
+                Some(0) => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    return Ok(!text.starts_with("nothing to delete"));
+                }
+                Some(5) if start.elapsed() < self.limits.delete_in_use => {
+                    std::thread::sleep(self.limits.delete_wait);
+                }
+                _ => return Err(Error::Failed(said(&skyzfsd, &args[..2], &out))),
+            }
+        }
+    }
+
+    fn remove_record(&mut self) -> Result<(), Error> {
+        undo::remove(&crate::fs::Disk, &self.setup.work)
+            .map_err(|e| Error::Failed(format!("the record: {e}")))
+    }
+
+    fn load_record(&mut self) -> Result<Found, Error> {
+        undo::load(&crate::fs::Disk, &self.setup.work)
+            .map_err(|e| Error::Failed(format!("the record: {e}")))
+    }
 }
 
 #[cfg(test)]
@@ -1869,6 +2367,137 @@ mod tests {
         assert!(acl_grants_write(&v1));
     }
 
+    /// An NFSv4 ACL, which the bar does not parse, counts as one that
+    /// grants write, whatever it holds; a POSIX one is parsed; neither
+    /// is no grant (review of #230 at 0ce4c60, a test gap).
+    #[test]
+    fn an_nfs4_acl_counts_as_a_grant_of_write() {
+        use rustix::io::Errno;
+        let t = tempfile::tempdir().expect("dir");
+        let acl = |name: &'static str, value: Vec<u8>| {
+            move |n: &str, b: &mut [u8]| -> Result<usize, Errno> {
+                if n != name {
+                    return Err(Errno::NODATA);
+                }
+                if !b.is_empty() {
+                    b[..value.len()].copy_from_slice(&value);
+                }
+                Ok(value.len())
+            }
+        };
+        let s = seen_with(t.path(), &mut acl("system.nfs4_acl", vec![0, 0, 0, 1])).expect("seen");
+        assert!(s.acl_write);
+        let s = seen_with(t.path(), &mut |_, _| Err(Errno::NODATA)).expect("seen");
+        assert!(!s.acl_write);
+        let s = seen_with(t.path(), &mut |_, _| Err(Errno::OPNOTSUPP)).expect("seen");
+        assert!(!s.acl_write);
+        // A POSIX ACL with no write for anyone but the owner: no grant.
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for (tag, perm) in [(0x01u16, 7u16), (0x04, 5), (0x20, 5)] {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        let s = seen_with(t.path(), &mut acl("system.posix_acl_access", v)).expect("seen");
+        assert!(!s.acl_write);
+        // Another error fails closed.
+        assert!(seen_with(t.path(), &mut |_, _| Err(Errno::IO)).is_err());
+    }
+
+    /// `zfs get`'s value with exactly one newline taken off: a second
+    /// one is kept, so a value that differs from the place is seen to
+    /// (review of #230 at 0ce4c60, a test gap).
+    #[test]
+    fn a_mount_point_is_read_with_one_newline_taken_off() {
+        let words = "zfs get -H -o value mountpoint new/a";
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(words, "/alt/srv/a\n");
+        assert_eq!(quiet(host).mountpoint("new/a"), Ok("/alt/srv/a".into()));
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(words, "/alt/srv/a\n\n");
+        assert_eq!(quiet(host).mountpoint("new/a"), Ok("/alt/srv/a\n".into()));
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(words, "/alt/srv/a");
+        assert_eq!(quiet(host).mountpoint("new/a"), Ok("/alt/srv/a".into()));
+    }
+
+    /// A D the agent made that the check after the `mkdir` refuses (a
+    /// file system that ignores the mode given, which no local one here
+    /// does, so the look reports it) is removed again: a refusal leaves
+    /// nothing made (review of #230 at 0ce4c60, defect 3).
+    #[test]
+    fn a_made_directory_the_check_refuses_is_removed() {
+        let me = rustix::process::geteuid().as_raw();
+        let t = tempfile::tempdir().expect("dir");
+        let base = fs::canonicalize(t.path()).expect("real");
+        let d = base.join("d");
+        let mut look = |p: &Path| -> io::Result<Seen> {
+            let mut s = seen(p)?;
+            if p == d {
+                s.mode = 0o777;
+            }
+            Ok(s)
+        };
+        match private_dir_seen(&d.join("alt"), me, &mut look).expect("read") {
+            Err(Refusal::Open(why)) => {
+                assert!(
+                    why.contains(&format!("{} has mode 0777", d.display())),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!d.exists(), "the refused D is left");
+        // One that was there is not removed: it is not the agent's to.
+        fs::create_dir(&d).expect("mkdir");
+        assert!(matches!(
+            private_dir_seen(&d.join("alt"), me, &mut look).expect("read"),
+            Err(Refusal::Open(_))
+        ));
+        assert!(d.exists());
+    }
+
+    /// Each refusal in its own words: a link names the path to give
+    /// instead and is not said to let other users in (review of #230
+    /// at 0ce4c60, defect 2).
+    #[test]
+    fn each_refusal_of_the_altroot_is_said_in_its_own_words() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().expect("dir");
+        let base = fs::canonicalize(t.path()).expect("real");
+        fs::create_dir(base.join("real")).expect("mkdir");
+        symlink("real", base.join("ln")).expect("ln");
+        let alt = base.join("ln/d/alt");
+        let why = refusal_error(
+            &alt,
+            Refusal::Link {
+                at: base.join("ln"),
+                to: "real".into(),
+            },
+        );
+        assert_eq!(
+            why,
+            Error::Refused(format!(
+                "the altroot {} holds a symbolic link: {} holds real. ZFS is given the \
+                 altroot as typed, so its path must hold no link (design §5.4): give {}",
+                alt.display(),
+                base.join("ln").display(),
+                base.join("real/d/alt").display()
+            ))
+        );
+        assert_eq!(
+            refusal_error(&alt, Refusal::Path("p".into())),
+            Error::Refused("p".into())
+        );
+        assert_eq!(
+            refusal_error(&alt, Refusal::Open("o".into())),
+            Error::Refused(
+                "the altroot's private directory does not keep other users out (design §5.4): o"
+                    .into()
+            )
+        );
+    }
+
     /// The bar on real directories (design §5.4 at 1ad9eec): each
     /// refusal the lead named, and what passes. The cases that need a
     /// directory of another user are made with `chown` when the test
@@ -1888,10 +2517,18 @@ mod tests {
             mode(&p, m);
             p
         };
+        // Each kind of refusal as a line: `link: AT is a symbolic link
+        // (to TO)`, `path: WHY` or `open: WHY`.
         let refused = |alt: &Path| -> String {
             match private_dir(alt, me).expect("read") {
                 Ok(d) => panic!("{} passed with {}", alt.display(), d.display()),
-                Err(why) => why,
+                Err(Refusal::Link { at, to }) => format!(
+                    "link: {} is a symbolic link (to {})",
+                    at.display(),
+                    to.display()
+                ),
+                Err(Refusal::Path(why)) => format!("path: {why}"),
+                Err(Refusal::Open(why)) => format!("open: {why}"),
             }
         };
 
@@ -1933,8 +2570,36 @@ mod tests {
         assert!(why.contains("is a symbolic link"), "{why}");
         fs::write(base.join("f"), b"").expect("file");
         let why = refused(&base.join("f/d/alt"));
+        assert_eq!(
+            why,
+            format!("path: {} is not a directory", base.join("f").display())
+        );
+        // A `.` or `..` component, interior or last, judged on the text:
+        // `Path::components` drops a `.`, so it is not what judges
+        // (review of #230 at 0ce4c60, defect 1). Nothing is made.
+        for typed in [
+            "d/./alt",
+            "d/alt/.",
+            "./d/alt",
+            "x/../d/alt",
+            "d/alt/..",
+            "d//alt/.",
+        ] {
+            let alt = PathBuf::from(format!("{}/{typed}", base.display()));
+            let why = refused(&alt);
+            assert_eq!(
+                why,
+                format!(
+                    "path: the altroot {} must be absolute with no . or .. component",
+                    alt.display()
+                ),
+                "{typed}"
+            );
+        }
+        assert!(!base.join("x").exists());
+        let why = refused(Path::new("rel/d/alt"));
         assert!(
-            why.contains(&format!("{} is not a directory", base.join("f").display())),
+            why.starts_with("path: the altroot rel/d/alt must be absolute"),
             "{why}"
         );
 
@@ -1943,7 +2608,8 @@ mod tests {
         dir("open/d", 0o750);
         let why = refused(&base.join("open/d/alt"));
         assert!(
-            why.contains(&format!("{} has mode 0750", base.join("open/d").display())),
+            why.starts_with("open: ")
+                && why.contains(&format!("{} has mode 0750", base.join("open/d").display())),
             "{why}"
         );
         symlink(base.join("d"), base.join("ln")).expect("ln");
@@ -1958,7 +2624,8 @@ mod tests {
         );
         let why = refused(&base.join("gone/d/alt"));
         assert!(
-            why.contains("cannot be made: a directory above it does not exist"),
+            why.starts_with("path: ")
+                && why.contains("cannot be made: a directory above it does not exist"),
             "{why}"
         );
         assert!(!base.join("gone").exists());
@@ -2278,16 +2945,309 @@ mod tests {
         assert!(snapshot_lines("p@t\tx\t40\n").is_err());
     }
 
+    /// M3.5b: the limits of a command that reads or changes the pool grow
+    /// with the larger count the run has read, up to their most (the
+    /// lead's ruling on its plan, point 3).
+    #[test]
+    fn the_limits_grow_with_the_count_of_datasets() {
+        let mut sys = quiet(crate::host::fake::Fake::default());
+        let l = Limits::default();
+        assert_eq!((sys.read_limit(), sys.change_limit()), (l.read, l.change));
+        Ops::scale(&mut sys, 1000);
+        assert_eq!(sys.read_limit(), l.read + l.per_dataset * 1000);
+        assert_eq!(sys.change_limit(), l.change + l.per_dataset * 1000);
+        // A smaller count later does not shrink them.
+        Ops::scale(&mut sys, 10);
+        assert_eq!(sys.read_limit(), l.read + l.per_dataset * 1000);
+        Ops::scale(&mut sys, 1_000_000);
+        assert_eq!(
+            (sys.read_limit(), sys.change_limit()),
+            (l.read_most, l.change_most)
+        );
+    }
+
+    /// The undo's readings: the pools with their GUIDs, the serve of the
+    /// work directory's volume by its arguments, and the mounts in the
+    /// work directory.
+    #[test]
+    fn the_undo_reads_pools_serves_and_mounts_as_they_are_written() {
+        assert_eq!(
+            pool_lines("tank\t17\nnew\t4242\n"),
+            Ok(vec![("tank".to_string(), 17), ("new".to_string(), 4242)])
+        );
+        assert!(pool_lines("tank 17\n").is_err());
+        assert!(pool_lines("tank\t-\n").is_err());
+        let vol = Path::new("/w/r1/vol");
+        assert!(serves(
+            b"skyzfsd\0serve\0--dir\0/w/r1/vol\0--run-dir\0/run/s\0",
+            vol
+        ));
+        assert!(serves(b"/usr/bin/skyzfsd\0serve\0--dir\0/w/r1/vol\0", vol));
+        assert!(!serves(b"skyzfsd\0serve\0--dir\0/w/r2/vol\0", vol));
+        assert!(!serves(b"skyzfsd\0clone\0--dir\0/w/r1/vol\0", vol));
+        assert!(!serves(b"skyzfsd\0serve\0--dir\0/w/r1/vol/x\0", vol));
+        assert!(!serves(b"skyzfsd\0serve\0", vol));
+        let table = "tank/a /w/r1/mnt zfs rw 0 0\n/dev/sda1 /w/r10 ext4 rw 0 0\n\
+                     tmpfs /w/r1 tmpfs rw 0 0\nnew/x /w/r1/a\\040b zfs rw 0 0\n";
+        assert_eq!(
+            mounts_under(table, Path::new("/w/r1")),
+            ["/w/r1/mnt", "/w/r1", "/w/r1/a b"]
+        );
+        assert!(mounts_under(table, Path::new("/w/r2")).is_empty());
+        assert_eq!(
+            kill_line("undo:export"),
+            "skyzfs-agent: test hook --kill-at: killed at undo:export\n"
+        );
+    }
+
+    /// A system whose work directory is `work`, with `limits`.
+    fn at(
+        host: crate::host::fake::Fake,
+        work: &Path,
+        limits: Limits,
+    ) -> System<crate::host::fake::Fake> {
+        let mut sys = quiet(host);
+        sys.setup.work = work.to_path_buf();
+        sys.limits = limits;
+        sys
+    }
+
+    /// A label area as ZFS writes it at `at`: the configuration of a
+    /// device of the pool `pool`, sealed with its checksum; or, unsealed,
+    /// one whose checksum does not hold.
+    fn label(at: u64, pool: u64, sealed: bool) -> Vec<u8> {
+        use skyzfs_nvlist::{NvList, Value};
+        let mut list = NvList::new();
+        for (name, n) in [
+            ("version", 5000),
+            ("state", 0),
+            ("txg", 9),
+            ("pool_guid", pool),
+            ("top_guid", 11),
+            ("guid", 12),
+            ("vdev_children", 1),
+        ] {
+            list.set(name, Value::U64(n));
+        }
+        list.set("name", Value::Str("pool".into()));
+        list.set("vdev_tree", Value::List(NvList::new()));
+        list.set("features_for_read", Value::List(NvList::new()));
+        let bytes = skyzfs_nvlist::encode(&list).expect("encoded");
+        let mut area = vec![0u8; skyzfs_nvlist::PHYS_SIZE];
+        area[..bytes.len()].copy_from_slice(&bytes);
+        if sealed {
+            skyzfs_uberblock::seal(&mut area, at, skyzfs_uberblock::ByteOrder::Little);
+        }
+        area
+    }
+
+    /// A device is taken as holding a label of the record's pool only
+    /// where one of its four labels reads (its checksum holds at its
+    /// place) and names the pool's GUID: a label of another pool, one
+    /// whose checksum does not hold, a missing device and one too small
+    /// for four labels are not the pool's.
+    #[test]
+    fn a_device_holds_the_pools_label_only_by_its_guid() {
+        use std::io::Write as _;
+        let d = tempfile::tempdir().expect("dir");
+        let mut sys = at(Default::default(), d.path(), Limits::default());
+        let write = |name: &str, size: u64, labels: &[(usize, u64, bool)]| {
+            let path = d.path().join(name);
+            let mut f = fs::File::create(&path).expect("made");
+            f.set_len(size).expect("sized");
+            let offsets = skyzfs_nvlist::phys_offsets(size).expect("four labels");
+            for &(n, pool, sealed) in labels {
+                f.seek(SeekFrom::Start(offsets[n])).expect("seek");
+                f.write_all(&label(offsets[n], pool, sealed))
+                    .expect("written");
+            }
+            path.to_string_lossy().into_owned()
+        };
+        let size = 64 << 20;
+        // One label of the pool, the third, is enough; the others zero.
+        let ours = write("ours", size, &[(2, 4242, true)]);
+        assert!(Undo::labelled(&mut sys, &ours, 4242).expect("read"));
+        assert!(!Undo::labelled(&mut sys, &ours, 7).expect("read"));
+        // Every label of another pool.
+        let theirs = write(
+            "theirs",
+            size,
+            &[(0, 7, true), (1, 7, true), (2, 7, true), (3, 7, true)],
+        );
+        assert!(!Undo::labelled(&mut sys, &theirs, 4242).expect("read"));
+        assert!(Undo::labelled(&mut sys, &theirs, 7).expect("read"));
+        // The pool's GUID in a label whose checksum does not hold.
+        let torn = write("torn", size, &[(0, 4242, false)]);
+        assert!(!Undo::labelled(&mut sys, &torn, 4242).expect("read"));
+        let gone = d.path().join("gone").to_string_lossy().into_owned();
+        assert!(!Undo::labelled(&mut sys, &gone, 4242).expect("missing"));
+        let small = d.path().join("small");
+        fs::File::create(&small)
+            .and_then(|f| f.set_len(4096))
+            .expect("small");
+        let small = small.to_string_lossy().into_owned();
+        assert!(!Undo::labelled(&mut sys, &small, 4242).expect("small"));
+        // A device that cannot be read for any other reason is an error,
+        // not a device with no label.
+        let under = format!("{small}/x");
+        assert!(
+            matches!(Undo::labelled(&mut sys, &under, 4242), Err(Error::Failed(w)) if w.contains("the labels of")),
+            "{under}"
+        );
+    }
+
+    /// The undo empties the work directory but for the record and its
+    /// lock, and removes a link without following it; and it removes
+    /// nothing while anything is mounted in it (M3.5b).
+    #[test]
+    fn the_work_directory_is_emptied_only_with_nothing_mounted_in_it() {
+        let d = tempfile::tempdir().expect("dir");
+        let work = d.path().join("w");
+        let outside = d.path().join("outside");
+        fs::create_dir_all(work.join("vol")).expect("vol");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("kept"), "x").expect("kept");
+        fs::write(work.join("vol/image"), "x").expect("image");
+        for name in [undo::RECORD, undo::LOCK, "serve.pid", "manifest"] {
+            fs::write(work.join(name), "x").expect("file");
+        }
+        std::os::unix::fs::symlink(&outside, work.join("dev")).expect("link");
+        let real = fs::canonicalize(&work).expect("real");
+        let table = d.path().join("mounts");
+        fs::write(
+            &table,
+            format!("new/a {}/vol/mnt zfs rw 0 0\n", real.display()),
+        )
+        .expect("table");
+        let mut sys =
+            at(Default::default(), &work, Limits::default()).with_mount_table(table.clone());
+        match Undo::clear_work(&mut sys) {
+            Err(Error::Failed(why)) => assert!(why.contains("mounted in the work"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(work.join("vol/image").exists() && work.join("manifest").exists());
+        fs::write(&table, "tank/a /elsewhere zfs rw 0 0\n").expect("table");
+        assert_eq!(
+            Undo::clear_work(&mut sys).expect("cleared"),
+            ["dev", "manifest", "serve.pid", "vol"]
+        );
+        let mut left: Vec<String> = fs::read_dir(&work)
+            .expect("read")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [undo::RECORD, undo::LOCK]);
+        assert!(outside.join("kept").exists(), "the link was followed");
+        assert_eq!(
+            Undo::clear_work(&mut sys).expect("again"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// `skyzfsd delete --clone`: a clone deleted, one with nothing left
+    /// ("nothing to delete"), one in use tried again until it is not or
+    /// its time is out, and any other exit an error (M3.5b).
+    #[test]
+    fn the_clone_is_deleted_by_skyzfsd_and_tried_again_while_in_use() {
+        let words = "skyzfsd delete --clone --endpoint http://r --bucket rb --volume \
+                     pg-restore --from src";
+        let record = undo::Record {
+            kind: undo::Kind::Restore,
+            state: State::Begun,
+            snapshot: "t".into(),
+            clone: "pg-restore".into(),
+            source: "src".into(),
+            endpoint: "http://r".into(),
+            bucket: "rb".into(),
+            pool: "new".into(),
+            guid: 4242,
+            log: None,
+        };
+        let quick = Limits {
+            delete_wait: Duration::ZERO,
+            ..Limits::default()
+        };
+        let d = tempfile::tempdir().expect("dir");
+        let mut host = crate::host::fake::Fake::default();
+        host.fails(words, 5, "in use")
+            .fails(words, 5, "in use")
+            .ok(words, "deleted the clone pg-restore, of src: ...\n");
+        let mut sys = at(host, d.path(), quick);
+        assert_eq!(Undo::delete_clone(&mut sys, &record), Ok(true));
+        assert_eq!(sys.host.words(), [words, words, words]);
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(words, "nothing to delete: pg-restore has no head\n");
+        let mut sys = at(host, d.path(), quick);
+        assert_eq!(Undo::delete_clone(&mut sys, &record), Ok(false));
+        let mut host = crate::host::fake::Fake::default();
+        host.fails(words, 5, "in use");
+        let never = Limits {
+            delete_in_use: Duration::ZERO,
+            ..quick
+        };
+        let mut sys = at(host, d.path(), never);
+        assert!(matches!(
+            Undo::delete_clone(&mut sys, &record),
+            Err(Error::Failed(_))
+        ));
+        let mut host = crate::host::fake::Fake::default();
+        host.fails(words, 1, "not a clone of src");
+        let mut sys = at(host, d.path(), quick);
+        match Undo::delete_clone(&mut sys, &record) {
+            Err(Error::Failed(why)) => assert!(why.contains("not a clone of src"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(sys.host.words(), [words]);
+    }
+
+    /// The serve's stop ends only once the volume's lock is free: a
+    /// process that still holds it ends the undo with an error (M3.5b).
+    #[test]
+    fn the_serve_is_stopped_only_with_the_volume_lock_free() {
+        let d = tempfile::tempdir().expect("dir");
+        fs::create_dir_all(d.path().join("vol")).expect("vol");
+        let lock = fs::File::create(d.path().join("vol/lock")).expect("lock");
+        lock.lock().expect("held");
+        let short = Limits {
+            serve: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let mut sys = at(Default::default(), d.path(), short);
+        match Undo::stop_serve(&mut sys) {
+            Err(Error::Failed(why)) => assert!(why.contains("holds the lock"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        lock.unlock().expect("let go");
+        assert_eq!(Undo::stop_serve(&mut sys), Ok(vec![]));
+    }
+
+    /// Missing, empty, or holding the lock alone; and, where the record
+    /// decides, holding a record (M3.5b).
     #[test]
     fn a_work_directory_is_taken_only_missing_or_empty() {
         let d = tempfile::tempdir().expect("dir");
-        assert_eq!(work_refusal(&d.path().join("none")).expect("read"), None);
-        assert_eq!(work_refusal(d.path()).expect("read"), None);
+        for decides in [false, true] {
+            let none = work_refusal(&d.path().join("none"), decides).expect("read");
+            assert_eq!(none, None);
+            assert_eq!(work_refusal(d.path(), decides).expect("read"), None);
+        }
+        fs::write(d.path().join(undo::LOCK), "").expect("lock");
+        assert_eq!(work_refusal(d.path(), false).expect("read"), None);
         fs::write(d.path().join("serve.pid"), "1\n").expect("write");
         fs::create_dir(d.path().join("vol")).expect("dir");
-        let why = work_refusal(d.path()).expect("read").expect("refused");
-        assert!(why.contains("(serve.pid, vol)"), "{why}");
-        assert!(why.contains("stop the clone's server"), "{why}");
+        for decides in [false, true] {
+            let why = work_refusal(d.path(), decides)
+                .expect("read")
+                .expect("refused");
+            assert!(why.contains("(serve.pid, vol)"), "{why}");
+            assert!(why.contains("stop the clone's server"), "{why}");
+        }
+        fs::write(d.path().join(undo::RECORD), "x").expect("record");
+        assert_eq!(work_refusal(d.path(), true).expect("read"), None);
+        let why = work_refusal(d.path(), false)
+            .expect("read")
+            .expect("refused");
+        assert!(why.contains("(restore, serve.pid, vol)"), "{why}");
     }
 
     /// A log device keeps the exported pool's labels, and a retry's
@@ -2307,7 +3267,9 @@ mod tests {
         let why = {
             let d = tempfile::tempdir().expect("dir");
             fs::write(d.path().join("serve.pid"), "1\n").expect("write");
-            work_refusal(d.path()).expect("read").expect("refused")
+            work_refusal(d.path(), true)
+                .expect("read")
+                .expect("refused")
         };
         assert!(why.contains("zpool labelclear -f LOG"), "{why}");
     }
@@ -2382,7 +3344,7 @@ mod tests {
         for code in [1, 3, 9] {
             let mut host = crate::host::fake::Fake::default();
             host.fails(clone, code, "skyzfsd: the object store: connection reset");
-            let e = quiet(host).resolve("t").expect_err("ended");
+            let e = quiet(host).make_clone("t").expect_err("ended");
             assert!(
                 matches!(&e, Error::Failed(w) if w.contains(&format!("status {code}"))
                     && w.contains("connection reset")),
@@ -2457,12 +3419,15 @@ mod tests {
         }
         host.ok(
             "zpool status -P -L",
-            "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE\n\ttank        ONLINE\n\t  /dev/sda  ONLINE\n\tlogs\n\t  /dev/sdb  ONLINE\n\nerrors: No known data errors\n",
+            "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE\n\ttank        ONLINE\n\t  /dev/sda  ONLINE\n\tlogs\n\t  /dev/sdb  ONLINE\n\t  /var/tmp/log.img  ONLINE\n\t  /dev/odd  ONLINE\n\nerrors: No known data errors\n",
         );
         host.nodes.insert(
             PathBuf::from("/dev/sda"),
             Node::Block(rustix::fs::makedev(8, 0)),
         );
+        host.nodes
+            .insert(PathBuf::from("/var/tmp/log.img"), Node::File);
+        host.nodes.insert(PathBuf::from("/dev/odd"), Node::Other);
         let mut system = System::new(host, setup, Limits::default(), None, Box::new(|_| {}));
         let alt = Path::new("/alt");
         system.import(4242, "new", alt, false).expect("import");
@@ -2486,8 +3451,10 @@ mod tests {
         assert_eq!(system.freeing("new").expect("freeing"), 123);
         assert_eq!(
             system.imported_leaves().expect("leaves"),
-            [Some((8, 0)), None],
-            "a leaf whose device number cannot be read is None"
+            [Some((8, 0)), None, None],
+            "a leaf whose device number cannot be read, or that is neither a block \
+             device nor a regular file, is None; a regular file (a file vdev) cannot \
+             be the clone's device and is left out"
         );
         let mut ran = given.to_vec();
         ran.push("zpool get -H -p -o value freeing new");

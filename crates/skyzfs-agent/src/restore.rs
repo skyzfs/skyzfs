@@ -24,7 +24,30 @@
 //! clone`, served by the `skyzfsd serve` the restore started and left
 //! running), `manifest`, `config` (the GUID tool's), `dev` (one link to
 //! the clone's device, the import's only search place), `serve.out`,
-//! `serve.err` and `serve.pid`.
+//! `serve.err` and `serve.pid`; and the cleanup record `restore` with
+//! its lock `restore.lock` ([`undo`]).
+//!
+//! # The record and the undo
+//!
+//! Before it makes anything, a restore or a browse writes the record
+//! of what it will make in `WORK`, and moves it on once `skyzfsd clone`
+//! has made the clone, before the log device is added and before the
+//! mount step ([`undo`]). A run that ends with an error is undone at
+//! once by its record: the pool exported, the log device's labels of
+//! the pool cleared, the clone's server stopped, `WORK` emptied and,
+//! where the record says the run made it, the clone deleted in object
+//! storage (`skyzfsd delete --clone`). One that is killed before its
+//! mount step is undone by the next restore or browse given the same
+//! `WORK`, which then starts anew. One that reached its mount step is
+//! never undone: the next run into that `WORK` is refused with what a
+//! person does (the lead's ruling on Q2 of M3.5b's plan, which replaces
+//! M3.5's reading that a kill at any point was left for a person).
+//!
+//! Conservative reading, the design being silent: the record of a
+//! restore or a browse that is done stays in `WORK` with its state
+//! [`undo::State::Done`]. So a second run into the `WORK` of one that is
+//! done, or of one still served, is refused and touches nothing, as it
+//! was in M3.5 by the files `WORK` held.
 //!
 //! # The output
 //!
@@ -60,11 +83,19 @@
 //!   mounted and that ZFS mounts elsewhere than their place. Without
 //!   `--skip` that ends the restore with an error before any mount.
 //! - `paused POINT` and `resumed POINT` (the test hook's pause, below).
+//! - The undo's lines ([`undo::undo`], [`undo::before`]): `undo found
+//!   KIND STATE` (a record of a run cut off, found at the start), `undo
+//!   unmount SOURCE PLACE`, `undo export POOL`, `undo labelclear
+//!   DEVICE`, `undo serve N PID...`, `undo work N NAME...`, `undo clone
+//!   deleted|gone` (only where the record says the run made the
+//!   clone), `undo record`; `undo kept` where the test hook
+//!   `--keep-on-failure` keeps what a failed run made.
 //!
 //! On standard error, at the end: a restore that is done says where its
 //! device comes from and what a reboot needs; a browse that is done,
-//! how to end it; one that is not done, `refused: ...` or `error: ...`
-//! and how to clean up what it left.
+//! how to end it; one that is not done, `refused: ...` or `error: ...`,
+//! then `nothing was made`, `what the KIND made is undone: ...` or
+//! `what it made is left: ...` with how to clean it up by hand.
 //!
 //! # Exit codes
 //!
@@ -93,6 +124,19 @@
 //!   and inside the rollback step `space:PROP:DATASET` after each limit
 //!   set or returned (design §5.4: nothing is mounted before the mount
 //!   step; the rig looks while paused). The wait has no limit.
+//! - both: `--kill-at POINT`. At the point, the line `skyzfs-agent: test
+//!   hook --kill-at: killed at POINT` on standard error, then `SIGKILL`
+//!   to the agent itself. The points: `record:begun`, `record:cloned`,
+//!   `record:log-add` and `record:done` (right after the record of that state is
+//!   synced), `step:NAME` (right after the step's line), and
+//!   `undo:unmount`, `undo:export`, `undo:labelclear`, `undo:serve`,
+//!   `undo:work`, `undo:delete` and `undo:record` (right after that step
+//!   of an undo, at a failure's or at the next run's).
+//! - both: `--keep-on-failure`: a run that ends with an error leaves
+//!   what it made and its record (`undo kept`), for the rig to look at.
+//! - both: `--undo-done`: a record that says `done`, found at the start,
+//!   is undone as a `begun`, `cloned` or `log-add` one is, and not refused. The
+//!   kill rig's control for a run killed after its `done` record.
 
 pub mod command;
 pub mod labels;
@@ -100,6 +144,7 @@ pub mod plan;
 pub mod run;
 pub mod system;
 pub mod tool;
+pub mod undo;
 
 #[cfg(test)]
 mod fake;
@@ -107,3 +152,5 @@ mod fake;
 mod run_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_tests;

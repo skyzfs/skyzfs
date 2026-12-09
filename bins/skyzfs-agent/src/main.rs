@@ -61,7 +61,28 @@ fn run() -> i32 {
 /// standard output as it is made.
 fn restore(restore: bool, r: &skyzfs_agent::restore::command::Restore) -> i32 {
     let out = Box::new(|line: &str| print_out(&format!("{line}\n")));
-    skyzfs_agent::restore::command::execute(restore, r, System, out, &mut io::stderr())
+    skyzfs_agent::restore::command::execute(restore, r, System, out, &mut io::stderr(), die())
+}
+
+/// The test hook `--kill-at`'s kill: the line on standard error, then
+/// `SIGKILL` to the agent itself.
+#[cfg(feature = "test-hooks")]
+fn die() -> Option<skyzfs_agent::restore::system::Die> {
+    Some(Box::new(|line: &str| {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(line.as_bytes());
+        let _ = err.flush();
+        let me = rustix::process::getpid();
+        let _ = rustix::process::kill_process(me, rustix::process::Signal::KILL);
+        std::process::abort();
+    }))
+}
+
+/// A build without the test hooks kills nothing ([`program::parse`]
+/// refuses `--kill-at`).
+#[cfg(not(feature = "test-hooks"))]
+fn die() -> Option<skyzfs_agent::restore::system::Die> {
+    None
 }
 
 /// Write `text` to standard output. A pipe closed by its reader (`|

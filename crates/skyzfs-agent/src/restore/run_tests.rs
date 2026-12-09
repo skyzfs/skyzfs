@@ -12,8 +12,9 @@ use std::path::PathBuf;
 
 use super::fake::{Ds, Fake, TIGHT};
 use super::labels;
-use super::run::{self, Areas, Clone, Controls, Error, Options, Resolved};
+use super::run::{self, Areas, Clone, Controls, Error, Ops, Options, Resolved};
 use super::tests::cuts_of;
+use super::undo::State;
 use crate::manifest::{Kind, Manifest, Member};
 use crate::zfs::HOLD_TAG;
 
@@ -1395,11 +1396,22 @@ fn a_received_count_limit_is_refused_before_the_log_where_the_feature_is_disable
     if let Some(d) = f.ds.get_mut("new/q") {
         d.inherited.insert("snapshot_limit".into());
     }
-    // The manifest's 7 is set, which the model allows on a pool with the
-    // feature disabled; ZFS refuses it there (ENOTSUP), and a local count
-    // limit at t means the feature was enabled then: the case is the
-    // model's, to show that a manifest value is no refusal.
-    run::restore(&mut f, &options()).expect("restored");
+    // A local count limit at t means the feature was enabled then: the
+    // case is the model's, to show that a manifest value is no refusal
+    // of the premise. The 7 is set after the rollback, which ZFS refuses
+    // on a pool with the feature disabled (ENOTSUP), as the model does
+    // since M3.5b (review of #230 at 5fe5cf4, S4): the run ends there,
+    // with the limit at none.
+    let r = run::restore(&mut f, &options());
+    assert!(
+        matches!(&r, Err(Error::Failed(w)) if w.contains("new/a snapshot_limit") && w.contains("operation not supported")),
+        "{r:?}"
+    );
+    assert!(
+        f.calls.iter().any(|c| c.starts_with("add-log")),
+        "the premise refused: {:?}",
+        f.calls
+    );
     assert!(
         !f.calls
             .iter()
@@ -1501,6 +1513,9 @@ fn a_received_count_limit_of_none_is_returned_only_over_a_local_value_with_the_f
         assert!(!local(&f, "snapshot_limit", "new/c"), "{state}");
         assert_eq!(fact(&f, "limits_returned"), ["0"], "{state}");
         assert_eq!(reads(&f), 1, "{state}: {:?}", f.calls);
+        // The model activates the feature as ZFS does (review of #230
+        // at 5fe5cf4, S4): the restore never activates it.
+        assert_eq!(f.features["filesystem_limits"], state, "{:?}", f.calls);
     }
 
     // With the feature enabled or disabled, ZFS lets only a local none
@@ -1523,6 +1538,7 @@ fn a_received_count_limit_of_none_is_returned_only_over_a_local_value_with_the_f
         assert_eq!(f.value("new/c", "snapshot_limit"), "none", "{state}");
         assert_eq!(fact(&f, "limits_returned"), ["0"], "{state}");
         assert_eq!(reads(&f), 1, "{state}: {:?}", f.calls);
+        assert_eq!(f.features["filesystem_limits"], state, "{:?}", f.calls);
     }
 
     // A local none over a received none where the feature is active is
@@ -1615,7 +1631,7 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     set_clone_received(&mut f, "new/c", "mountpoint", "/../data");
     let e = run::restore(&mut f, &options()).expect_err("refused");
     assert!(
-        matches!(&e, Error::Refused(w) if w.contains("mount points outside the altroot: tank/c: the place \"/../data\"")),
+        matches!(&e, Error::Refused(w) if w.contains("mount points refused before the log is added (design §5.4): tank/c: the place \"/../data\"")),
         "{e:?}"
     );
     assert!(before_log(&f), "{:?}", f.calls);
@@ -1628,7 +1644,7 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     set_manifest_local(&mut f, "tank/a", "canmount", "off");
     let e = run::restore(&mut f, &options()).expect_err("refused");
     assert!(
-        matches!(&e, Error::Refused(w) if w.contains("mount points outside the altroot: tank/a/b: the place \"/../srv/b\"")),
+        matches!(&e, Error::Refused(w) if w.contains("mount points refused before the log is added (design §5.4): tank/a/b: the place \"/../srv/b\"")),
         "{e:?}"
     );
     assert!(
@@ -1666,7 +1682,7 @@ fn a_place_that_climbs_out_of_the_altroot_is_never_mounted() {
     o.controls.skip = ["properties".to_string()].into_iter().collect();
     let e = run::restore(&mut f, &o).expect_err("failed");
     assert!(
-        matches!(&e, Error::Failed(w) if w.contains("not under the altroot, and nothing was mounted: tank/c: the place \"/../data\"")),
+        matches!(&e, Error::Failed(w) if w.contains("are refused (design §5.4), and nothing was mounted: tank/c: the place \"/../data\"")),
         "{e:?}"
     );
     assert!(no_mount(&f), "{:?}", f.calls);
@@ -1721,7 +1737,7 @@ fn a_link_in_a_parent_that_points_out_of_the_altroot_is_never_mounted_through() 
     );
     assert!(kept.contains(&"new/a"), "{kept:?}");
     assert!(
-        matches!(&e, Error::Failed(w) if w.contains(&format!("; mounted before it and left mounted: {}; the members after it in the order keep canmount=off", kept[1..].join(" ")))),
+        matches!(&e, Error::Failed(w) if w.contains(&format!("; mounted before it: {}; the members after it in the order were not mounted (canmount=off)", kept[1..].join(" ")))),
         "{e:?}"
     );
     let at = f.calls.iter().position(|c| c == "mount new/a");
@@ -1837,7 +1853,7 @@ fn the_root_dataset_and_the_altroot_are_checked_too() {
     );
     assert_eq!(fact(&f, "mounted_before_refusal"), vec!["0"]);
     assert!(
-        matches!(&e, Error::Failed(w) if w.contains("mounted before it and left mounted: none")),
+        matches!(&e, Error::Failed(w) if w.contains("mounted before it: none; the members after it")),
         "{e:?}"
     );
 
@@ -1998,6 +2014,25 @@ fn the_head_control_skips_a_member_whose_live_place_cannot_be_resolved() {
     );
     assert_eq!(fact(&f, "mounted"), ["6"]);
 
+    // A failed read-only mount early in the order is skipped the same
+    // way, and the members after it are mounted (review of #230 at
+    // 0ce4c60: the plant that ended the loop at the second skip).
+    let mut f = case();
+    f.fail = Some((
+        "mount-ro new/c ".to_string(),
+        Error::Failed("mount: /alt/tank/c: wrong fs type".into()),
+    ));
+    run::browse(&mut f, &o).expect("browsed");
+    assert_eq!(fact(&f, "browse_unplaced")[0], "tank/c");
+    for later in ["new/d2", "new/q", "new/a/b"] {
+        assert!(
+            f.ro_mounts.iter().any(|(s, _)| s == later),
+            "{later}: {:?}",
+            f.ro_mounts
+        );
+    }
+    assert_eq!(fact(&f, "mounted"), ["6"]);
+
     // The browse of the snapshots: the same failure ends the run.
     let mut f = case();
     f.fail = not_dir();
@@ -2079,7 +2114,7 @@ fn a_mount_point_with_dots_is_refused_before_any_mount() {
             };
             let want = format!("tank/a/b: the place {value:?} has a {dots} component, and zfs mount makes each prefix of it a directory before it resolves the dots (design §5.4)");
             let want = if restore {
-                format!("mount points outside the altroot: {want}")
+                format!("mount points refused before the log is added (design §5.4): {want}")
             } else {
                 want
             };
@@ -2111,6 +2146,42 @@ fn a_mount_point_with_dots_is_refused_before_any_mount() {
             run::browse(&mut f, &options()).expect("browsed");
         }
     }
+
+    // A parent that does not mount, with a dotted mount point, and a
+    // child that mounts and inherits it: the child is refused for the
+    // value it inherits, and the parent is not named (review of #230 at
+    // 0ce4c60, a test gap). A `noauto` leaf with dots is accepted.
+    for restore in [true, false] {
+        let mut f = case();
+        set_manifest_local(&mut f, "tank/a", "mountpoint", "/srv/x/../a");
+        set_manifest_local(&mut f, "tank/a", "canmount", "off");
+        let e = if restore {
+            run::restore(&mut f, &options())
+        } else {
+            run::browse(&mut f, &options())
+        }
+        .expect_err("refused");
+        let want = "tank/a/b: the place \"/srv/x/../a/b\" has a \"..\" component";
+        assert!(
+            matches!(&e, Error::Refused(w) if w.contains(want) && !w.contains("tank/a: ")),
+            "{restore}: {e:?}"
+        );
+        assert!(
+            !f.calls
+                .iter()
+                .any(|c| c.starts_with("add-log") || c.starts_with("mount")),
+            "{restore}: {:?}",
+            f.calls
+        );
+
+        let mut f = case();
+        set_manifest_local(&mut f, "tank/n", "mountpoint", "/srv/x/../n");
+        if restore {
+            run::restore(&mut f, &options()).expect("restored");
+        } else {
+            run::browse(&mut f, &options()).expect("browsed");
+        }
+    }
 }
 
 #[test]
@@ -2130,8 +2201,253 @@ fn a_failed_mount_names_what_it_left_mounted() {
         assert!(kept.contains(&"new"), "{at}: {kept:?}");
         assert!(!kept.contains(&"new/c"), "{at}: {kept:?}");
         assert!(
-            matches!(&e, Error::Failed(w) if w.starts_with("boom; mounted before it and left mounted: ") && w.contains(&kept[1..].join(" ")) && w.ends_with("the members after it in the order keep canmount=off")),
+            matches!(&e, Error::Failed(w) if w.starts_with("boom; mounted before it: ") && w.contains(&kept[1..].join(" ")) && w.ends_with("the members after it in the order were not mounted (canmount=off)")),
             "{at}: {e:?}"
         );
     }
+}
+
+/// The model's `feature@filesystem_limits` as ZFS keeps it (review of
+/// #230 at 5fe5cf4, S4): a count limit set to a value, or `inherit -S`
+/// of one, activates an enabled feature; a set to none does not.
+#[test]
+fn the_model_activates_the_feature_as_zfs_does() {
+    let enabled = || {
+        let mut f = case();
+        f.features
+            .insert("filesystem_limits".into(), "enabled".into());
+        f
+    };
+    let mut f = enabled();
+    f.set("new/c", "snapshot_limit", "none", true).expect("set");
+    assert_eq!(f.features["filesystem_limits"], "enabled");
+    f.set("new/c", "snapshot_limit", "7", true).expect("set");
+    assert_eq!(f.features["filesystem_limits"], "active");
+    let mut f = enabled();
+    f.inherit("new/c", "filesystem_limit").expect("inherit");
+    assert_eq!(f.features["filesystem_limits"], "active");
+    let mut f = case();
+    f.features
+        .insert("filesystem_limits".into(), "disabled".into());
+    assert!(f.set("new/c", "snapshot_limit", "7", true).is_err());
+    assert!(f.inherit("new/c", "snapshot_limit").is_err());
+    assert_eq!(f.features["filesystem_limits"], "disabled");
+}
+
+/// A failed read of the feature ends the restore before the log device
+/// is added and before the record says so (review of #230 at 5fe5cf4,
+/// S4).
+#[test]
+fn a_failed_read_of_the_feature_ends_the_restore_before_the_log() {
+    let mut f = case();
+    f.fail = Some((
+        "feature".into(),
+        Error::Failed("zpool get: no such pool".into()),
+    ));
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("no such pool")),
+        "{e:?}"
+    );
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("add-log")),
+        "{:?}",
+        f.calls
+    );
+    assert!(
+        !f.kept.iter().any(|(s, _)| *s >= State::LogAdd),
+        "{:?}",
+        f.kept
+    );
+    assert!(f.mount_log.is_empty(), "{:?}", f.mount_log);
+}
+
+/// M3.5b: the record is written before what each state names: begun
+/// before the clone, with the GUID that the tool writes; cloned once
+/// `skyzfsd clone` has made it and before its manifest is read; log-add
+/// before `zpool add`; done after everything but the mount step. Each write
+/// and each step is a point of the test hook `--kill-at`.
+#[test]
+fn the_record_is_kept_before_what_each_state_names() {
+    let mut f = case();
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(
+        f.kept,
+        [
+            (State::Begun, 4242),
+            (State::Cloned, 4242),
+            (State::LogAdd, 4242),
+            (State::Done, 4242)
+        ]
+    );
+    let call = |f: &Fake, p: &str| {
+        f.calls
+            .iter()
+            .position(|c| c.starts_with(p))
+            .unwrap_or_else(|| panic!("{p}: {:?}", f.calls))
+    };
+    assert!(
+        call(&f, "keep begun") < call(&f, "make-clone"),
+        "{:?}",
+        f.calls
+    );
+    assert!(
+        call(&f, "make-clone") < call(&f, "keep cloned")
+            && call(&f, "keep cloned") < call(&f, "resolve"),
+        "{:?}",
+        f.calls
+    );
+    assert!(
+        call(&f, "keep log-add") < call(&f, "add-log"),
+        "{:?}",
+        f.calls
+    );
+    assert!(call(&f, "keep done") < call(&f, "mount "), "{:?}", f.calls);
+    // The tool writes the GUID the record holds.
+    assert!(
+        f.calls
+            .iter()
+            .any(|c| c.starts_with("tool ") && c.contains(" 4242 ")),
+        "{:?}",
+        f.calls
+    );
+    // Each point once, in order: the records and the steps.
+    let want: Vec<String> = [
+        "record:begun",
+        "record:cloned",
+        "step:resolve",
+        "step:clone",
+        "step:rewrite",
+        "step:import",
+        "record:log-add",
+        "step:log",
+        "step:holds",
+        "step:members",
+        "step:aside",
+        "step:destroys",
+        "step:renames",
+        "step:properties",
+        "step:rollback",
+        "record:done",
+        "step:mount",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(f.reached, want);
+    // Each record kept says so, for the kill rig: `fact record STATE GUID`.
+    let records: Vec<&str> = f
+        .out
+        .iter()
+        .filter(|l| l.starts_with("fact record "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        records,
+        [
+            "fact record begun 4242",
+            "fact record cloned 4242",
+            "fact record log-add 4242",
+            "fact record done 4242"
+        ]
+    );
+    // A record's point comes after that record is kept, never before.
+    for (p, n) in f.reached.iter().zip(&f.reached_kept) {
+        if let Some(state) = p.strip_prefix("record:") {
+            let last = n.checked_sub(1).map(|i| f.kept[i].0);
+            assert_eq!(
+                last.map(super::undo::state_word),
+                Some(state),
+                "{p} reached with {n} records kept"
+            );
+        }
+    }
+    for p in &f.reached {
+        assert!(
+            super::command::kill_points().contains(p),
+            "{p} is not a point --kill-at takes"
+        );
+    }
+    // The limits grow with the larger of the manifest's members (9) and
+    // the pool's datasets (12 here).
+    assert_eq!(f.scales.first(), Some(&9), "{:?}", f.scales);
+    assert_eq!(f.scales.iter().max(), Some(&12), "{:?}", f.scales);
+    assert!(f.scales.windows(2).all(|w| w[0] < w[1]), "{:?}", f.scales);
+
+    // A browse: begun, then done before its mount step; no log.
+    let mut f = case();
+    run::browse(&mut f, &options()).expect("browsed");
+    assert_eq!(
+        f.kept,
+        [
+            (State::Begun, 4242),
+            (State::Cloned, 4242),
+            (State::Done, 4242)
+        ]
+    );
+    assert!(
+        call(&f, "keep done") < call(&f, "mount-ro"),
+        "{:?}",
+        f.calls
+    );
+}
+
+/// Nothing is made before the record is: a GUID that cannot be drawn,
+/// or a record that cannot be written, ends the run before the clone.
+#[test]
+fn nothing_is_made_before_the_record_is_written() {
+    let made = |f: &Fake| {
+        f.calls.iter().any(|c| {
+            c.starts_with("make-clone") || c.starts_with("resolve") || c.starts_with("clone")
+        })
+    };
+    let mut f = case();
+    f.guid = 0;
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert!(f.kept.is_empty() && !made(&f), "{:?}", f.calls);
+    let mut f = case();
+    f.fail = Some(("keep begun".into(), Error::Failed("disk full".into())));
+    let e = run::restore(&mut f, &options()).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w.contains("disk full")),
+        "{e:?}"
+    );
+    assert!(f.kept.is_empty() && !made(&f), "{:?}", f.calls);
+    assert_eq!(f.calls.last().map(String::as_str), Some("keep begun 4242"));
+    // A failed write of a later state ends the run before its act.
+    // Review of #234: a `skyzfsd clone` that fails leaves the record at
+    // begun, which does not say the run made the clone, so its undo
+    // never deletes one of that name; a record of cloned that cannot be
+    // written ends the run before the manifest is read.
+    let mut f = case();
+    f.fail = Some((
+        "make-clone".into(),
+        Error::Failed("skyzfsd clone: the name was served".into()),
+    ));
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert_eq!(f.kept, [(State::Begun, 4242)]);
+    assert_eq!(f.calls.last().map(String::as_str), Some("make-clone t"));
+    let mut f = case();
+    f.fail = Some(("keep cloned".into(), Error::Failed("disk full".into())));
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert_eq!(f.kept, [(State::Begun, 4242)]);
+    assert_eq!(f.calls.last().map(String::as_str), Some("keep cloned 4242"));
+    // A manifest refused after the clone was made: the record says
+    // cloned, so the undo deletes the run's clone.
+    let mut f = case();
+    f.resolved = None;
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert_eq!(f.kept, [(State::Begun, 4242), (State::Cloned, 4242)]);
+    let mut f = case();
+    f.fail = Some(("keep log-add".into(), Error::Failed("disk full".into())));
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("add-log")),
+        "{:?}",
+        f.calls
+    );
+    let mut f = case();
+    f.fail = Some(("keep done".into(), Error::Failed("disk full".into())));
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert!(f.mount_log.is_empty(), "{:?}", f.mount_log);
 }
