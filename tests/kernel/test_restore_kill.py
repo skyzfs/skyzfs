@@ -27,7 +27,7 @@ class CoursesTests(unittest.TestCase):
         c = rk.courses()
         keys = [k for k, *_x in c]
         self.assertEqual(len(keys), len(set(keys)))
-        self.assertEqual(len(c), 16 + 7 + 7 + 1)
+        self.assertEqual(len(c), 17 + 8 + 7 + 1)
         kinds = {k: kind for k, kind, *_x in c}
         self.assertEqual(kinds['k_restore_record-done'], 'done')
         self.assertEqual(kinds['k_restore_step-mount'], 'done')
@@ -43,13 +43,17 @@ class CoursesTests(unittest.TestCase):
         self.assertEqual(unknown, [])
         self.assertEqual([k for k, *_x in got], [k for k, *_x in rk.courses() if k in rk.PR_SET])
         states = {(cmd, rk.state_at(cmd, p)) for _k, kind, cmd, p, _r in got if kind in ('kill', 'done')}
-        self.assertEqual(states, {('restore', 'begun'), ('restore', 'log-add'), ('restore', 'done'),
-                                  ('browse', 'begun'), ('browse', 'done')})
+        self.assertEqual(states, {('restore', 'begun'), ('restore', 'cloned'), ('restore', 'log-add'),
+                                  ('restore', 'done'), ('browse', 'begun'), ('browse', 'cloned'),
+                                  ('browse', 'done')})
         self.assertEqual(len(rk.chosen('all')[0]), len(rk.courses()))
         self.assertEqual(rk.chosen('k_undo_work, nope')[1], ['nope'])
 
     def test_states(self):
-        self.assertEqual(rk.state_at('restore', 'step:import'), 'begun')
+        self.assertEqual(rk.state_at('restore', 'record:begun'), 'begun')
+        self.assertEqual(rk.state_at('restore', 'record:cloned'), 'cloned')
+        self.assertEqual(rk.state_at('restore', 'step:import'), 'cloned')
+        self.assertEqual(rk.state_at('browse', 'record:cloned'), 'cloned')
         self.assertEqual(rk.state_at('restore', 'record:log-add'), 'log-add')
         self.assertEqual(rk.state_at('browse', 'step:mount'), 'done')
         with self.assertRaises(ValueError):
@@ -84,19 +88,26 @@ class UndoTests(unittest.TestCase):
         self.assertEqual(rk.judge_undo(r, 'restore', 'step:log', 'log-add'), [])
 
     def test_what_the_point_decides(self):
-        r = {'out': undo_out('restore', 'begun', ['serve 0', 'work 0', 'clone gone', 'record'])}
+        # Before the record says cloned the undo does not touch the clone
+        # and prints no `undo clone` line (M3.5b, #234).
+        r = {'out': undo_out('restore', 'begun', ['serve 0', 'work 0', 'record'])}
         self.assertEqual(rk.judge_undo(r, 'restore', 'record:begun', 'begun'), [])
-        self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:resolve', 'begun'), [], 'the clone was made')
-        r = {'out': undo_out('restore', 'begun', ['serve 0', 'work 1 vol', 'clone deleted', 'record'])}
-        self.assertEqual(rk.judge_undo(r, 'restore', 'step:resolve', 'begun'), [])
-        self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:clone', 'begun'), [], 'the serve was started')
-        r = {'out': undo_out('restore', 'begun', ['serve 1 9', 'work 1 vol', 'clone deleted', 'record'])}
-        self.assertEqual(rk.judge_undo(r, 'restore', 'step:clone', 'begun'), [])
-        self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:resolve', 'begun'), [], 'no serve yet')
-        self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:import', 'begun'), [], 'the pool was imported')
-        r = {'out': undo_out('restore', 'begun', ['export skzk', 'serve 1 9', 'work 1 a', 'clone deleted',
-                                                   'record'])}
-        self.assertEqual(rk.judge_undo(r, 'restore', 'step:import', 'begun'), [])
+        self.assertNotEqual(rk.judge_undo(r, 'restore', 'record:cloned', 'cloned'), [], 'the clone was made')
+        r = {'out': undo_out('restore', 'begun', ['serve 0', 'work 0', 'clone gone', 'record'])}
+        self.assertNotEqual(rk.judge_undo(r, 'restore', 'record:begun', 'begun'), [], 'a clone line before cloned')
+        r = {'out': undo_out('restore', 'cloned', ['serve 0', 'work 1 vol', 'clone deleted', 'record'])}
+        self.assertEqual(rk.judge_undo(r, 'restore', 'record:cloned', 'cloned'), [])
+        self.assertEqual(rk.judge_undo(r, 'restore', 'step:resolve', 'cloned'), [])
+        self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:clone', 'cloned'), [], 'the serve was started')
+        r = {'out': undo_out('restore', 'cloned', ['serve 0', 'work 1 vol', 'record'])}
+        self.assertNotEqual(rk.judge_undo(r, 'restore', 'record:cloned', 'cloned'), [], 'no clone line')
+        r = {'out': undo_out('restore', 'cloned', ['serve 1 9', 'work 1 vol', 'clone deleted', 'record'])}
+        self.assertEqual(rk.judge_undo(r, 'restore', 'step:clone', 'cloned'), [])
+        self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:resolve', 'cloned'), [], 'no serve yet')
+        self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:import', 'cloned'), [], 'the pool was imported')
+        r = {'out': undo_out('restore', 'cloned', ['export skzk', 'serve 1 9', 'work 1 a', 'clone deleted',
+                                                    'record'])}
+        self.assertEqual(rk.judge_undo(r, 'restore', 'step:import', 'cloned'), [])
         self.assertNotEqual(rk.judge_undo(r, 'restore', 'step:log', 'log-add'), [], 'state, and no labelclear')
 
     def test_the_wrapper_shells_line_after_it(self):
@@ -111,7 +122,7 @@ class UndoTests(unittest.TestCase):
     def test_each_fault(self):
         faults = {
             'no undo': {'out': 'fact record begun 1\n'},
-            'another state': {'out': undo_out('restore', 'begun', self.FULL)},
+            'another state': {'out': undo_out('restore', 'cloned', self.FULL)},
             'browse for restore': {'out': undo_out('browse', 'log-add', self.FULL)},
             'no export': {'out': undo_out('restore', 'log-add', self.FULL[1:])},
             'no labelclear': {'out': undo_out('restore', 'log-add', [self.FULL[0]] + self.FULL[2:])},

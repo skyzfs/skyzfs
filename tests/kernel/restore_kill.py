@@ -6,9 +6,10 @@ what the next run in the same work directory finds and undoes.
 The agent (a test-hooks build) takes `--kill-at POINT` and kills itself
 right after POINT, with the line `skyzfs-agent: test hook --kill-at:
 killed at POINT` on stderr. It writes its record (WORK/restore, binary)
-at record:begun, record:log-add and record:done, and says each with
+at record:begun, record:cloned (once `skyzfsd clone` has ended 0),
+record:log-add and record:done, and says each with
 `fact record STATE GUID`, GUID the pool's new one. A run that finds a
-record of state begun or log-add undoes it first (`undo found CMD
+record of state begun, cloned or log-add undoes it first (`undo found CMD
 STATE`, then one line per undo step, `undo record` last) and goes on with
 its own restore; one that finds a done record is refused with exit 5 and
 touches nothing; `--undo-done` (test hooks) undoes a done record too.
@@ -45,27 +46,27 @@ KILLED = 137
 # The points in the order a run passes them (a step left out by --skip has
 # none), each with the state of the record it leaves.
 RESTORE_POINTS = (
-    ('record:begun', 'begun'), ('step:resolve', 'begun'), ('step:clone', 'begun'),
-    ('step:rewrite', 'begun'), ('step:import', 'begun'),
+    ('record:begun', 'begun'), ('record:cloned', 'cloned'), ('step:resolve', 'cloned'),
+    ('step:clone', 'cloned'), ('step:rewrite', 'cloned'), ('step:import', 'cloned'),
     ('record:log-add', 'log-add'), ('step:log', 'log-add'), ('step:holds', 'log-add'),
     ('step:members', 'log-add'), ('step:aside', 'log-add'), ('step:destroys', 'log-add'),
     ('step:renames', 'log-add'), ('step:properties', 'log-add'), ('step:rollback', 'log-add'),
     ('record:done', 'done'), ('step:mount', 'done'))
 BROWSE_POINTS = (
-    ('record:begun', 'begun'), ('step:resolve', 'begun'), ('step:clone', 'begun'),
-    ('step:rewrite', 'begun'), ('step:import', 'begun'),
+    ('record:begun', 'begun'), ('record:cloned', 'cloned'), ('step:resolve', 'cloned'),
+    ('step:clone', 'cloned'), ('step:rewrite', 'cloned'), ('step:import', 'cloned'),
     ('record:done', 'done'), ('step:mount', 'done'))
 POINTS = {'restore': RESTORE_POINTS, 'browse': BROWSE_POINTS}
-STATES = {'restore': ('begun', 'log-add', 'done'), 'browse': ('begun', 'done')}
+STATES = {'restore': ('begun', 'cloned', 'log-add', 'done'), 'browse': ('begun', 'cloned', 'done')}
 # The undo's steps, in order, each with its point and its line's word.
 UNDO_STEPS = ('unmount', 'export', 'labelclear', 'serve', 'work', 'delete', 'record')
 UNDO_WORD = {'delete': 'clone'}
 
 # A pull request's set: each state of each command, the first and last
 # step of an undo, and the control.
-PR_SET = ('k_restore_record-begun', 'k_restore_step-import', 'k_restore_record-log-add', 'k_restore_step-log',
+PR_SET = ('k_restore_record-begun', 'k_restore_record-cloned', 'k_restore_step-import', 'k_restore_record-log-add', 'k_restore_step-log',
           'k_restore_step-rollback', 'k_restore_record-done', 'k_restore_step-mount',
-          'k_browse_step-import', 'k_browse_record-done',
+          'k_browse_record-begun', 'k_browse_record-cloned', 'k_browse_step-import', 'k_browse_record-done',
           'k_undo_export', 'k_undo_delete', 'k_undo_record', 'ctl_k_skipped')
 
 
@@ -185,16 +186,20 @@ def expect_undo(cmd, point, state, done_steps=()):
     """{step: want} of the undo of a run killed at POINT (state STATE):
     'line' where the step must print a line, 'none' where it must print
     none, 'serve0' or 'serve1' (`undo serve 0` or `undo serve N PID...`
-    with N >= 1), 'deleted' or 'gone' for the clone. Serve, work, clone
-    and record always print a line (the agent's words, 222d154). The step
-    resolve makes the clone (skyzfsd clone) and clone starts its serve.
+    with N >= 1), 'deleted' or 'gone' for the clone. Serve, work and
+    record always print a line (the agent's words, 222d154). The step
+    resolve makes the clone (skyzfsd clone) and the record at `cloned`
+    follows it at once (record:cloned), and clone starts its serve. The
+    undo deletes the clone only where the record reached `cloned` (M3.5b,
+    #234: a clone of the record's name may be another's), so before it the
+    undo prints no `undo clone` line; where it did, `deleted`.
     DONE_STEPS were finished by an undo killed after them."""
     e = {'unmount': 'line' if point == 'step:mount' else 'none',
          'export': 'line' if at_or_after(cmd, point, 'step:import') else 'none',
          'labelclear': 'line' if cmd == 'restore' and at_or_after(cmd, point, 'step:log') else 'none',
          'serve': 'serve1' if at_or_after(cmd, point, 'step:clone') else 'serve0',
          'work': 'line',
-         'delete': 'deleted' if at_or_after(cmd, point, 'step:resolve') else 'gone',
+         'delete': 'deleted' if at_or_after(cmd, point, 'record:cloned') else 'none',
          'record': 'line'}
     for s in done_steps:
         if s in ('unmount', 'export', 'labelclear'):
