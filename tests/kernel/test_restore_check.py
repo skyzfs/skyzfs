@@ -1257,7 +1257,7 @@ def case_run(case, label):
         words = (f'skzcut/{member}: the place "/skzcut{place}" has a ".." component, and zfs mount makes each '
                  'prefix of it a directory before it resolves the dots (design §5.4)')
         if kind == 'restore':
-            words = 'mount points outside the altroot: ' + words
+            words = rc.DOTS_RESTORE + words
         err = f'skyzfs-agent: refused: {words}\nskyzfs-agent: To clean up after a restore that did not end done: ...\n'
     elif kind == 'head':
         code = 0
@@ -1270,14 +1270,20 @@ def case_run(case, label):
         err = (f'skyzfs-agent: error: {who}: its mount point {alt}/skzcut{place} is {to} with its links followed, '
                f'not under the altroot {real}; it was not mounted, nor anything after it in the order')
         if kind == 'restore':
-            err += (f'; mounted before it and left mounted: {" ".join(m[0] for m in mounts)}; '
-                    'the members after it in the order keep canmount=off')
-        err += '\nskyzfs-agent: To clean up after a restore that did not end done: ...\n'
+            err += (f'; mounted before it: {" ".join(m[0] for m in mounts)}; '
+                    'the members after it in the order were not mounted (canmount=off)')
+        err += (f'\nskyzfs-agent: what the {kind} made is undone: the pool exported, the clone\'s server stopped, '
+                f'/w/ra-{label} emptied and the clone deleted in object storage\n')
+        # As run 47503315221 wrote them: the undo unmounts what mounted, deepest first, and exports.
+        out = (''.join(f'undo unmount {src} {mp}\n' for src, mp, _o in sorted(mounts, key=lambda m: -len(m[1])))
+               + f'undo export {pool}\nundo serve 1 9\nundo work 1 vol\nundo clone deleted\nundo record\n')
+        mounts = []
     seen = {'alt': alt, 'mounts': mounts}
     if kind == 'restore':
-        seen.update(datasets=[pool], snapshots=[], holds=[], local={}, received={}, digest={}, logs=[])
+        seen.update(datasets=[] if case == 'esc' else [pool], snapshots=[], holds=[], local={}, received={},
+                    digest={}, logs=[])
     else:
-        seen.update(readonly='on', guids={}, digest={})
+        seen.update(readonly='not imported' if case == 'esc' else 'on', guids={}, digest={})
     host = f'alt\t{real}\n' + ('entry\tsub\n' if case != 'esc' else '')
     return [pool, label, code, err, seen, host, out]
 
@@ -1301,6 +1307,16 @@ def put_cases(put, plant=None):
 
 def mounts_plant(f):
     return lambda r: r[4].__setitem__('mounts', f(r[4]['mounts']))
+
+
+def unmounts_plant(f):
+    """F changes the run's undo unmount lines, as [[source, place]]."""
+    def plant(r):
+        lines = r[6].splitlines()
+        un = [ln.split()[2:] for ln in lines if ln.startswith('undo unmount ')]
+        rest = [ln for ln in lines if not ln.startswith('undo unmount ')]
+        r[6] = ''.join(f'undo unmount {s} {p}\n' for s, p in f(un)) + ''.join(ln + '\n' for ln in rest)
+    return plant
 
 
 def err_plant(old, new):
@@ -1360,9 +1376,12 @@ class CaseTests(unittest.TestCase):
                 self.assertNotEqual(self.judge(case, label, plant), [], f'{label}: {name}')
 
     def test_the_restore_names_the_dots_after_its_own_words_and_the_browse_without(self):
-        self.assertNotEqual(self.judge('dd', 'restore-dd', err_plant('mount points outside the altroot: ', '')), [])
+        self.assertNotEqual(self.judge('dd', 'restore-dd', err_plant(rc.DOTS_RESTORE, '')), [])
+        self.assertNotEqual(self.judge('dd', 'restore-dd', err_plant(rc.DOTS_RESTORE,
+                                                                     'mount points outside the altroot: ')), [],
+                            'the words before M3.5b')
         r = case_run('dd', 'browse-dd')
-        self.assertNotIn('mount points outside the altroot', r[3])
+        self.assertNotIn(rc.DOTS_RESTORE, r[3])
 
     def test_each_fault_of_a_refusal_is_caught(self):
         faults = {
@@ -1373,13 +1392,19 @@ class CaseTests(unittest.TestCase):
             'the altroot as given': err_plant('altroot /real/', 'altroot /r/'),
             'another member': lambda r: r.__setitem__(3, r[3].replace('/b: its', '/x: its')
                                                       .replace('/c: its', '/x: its')),
-            'nothing mounted before': mounts_plant(lambda m: m[:1]),
-            'the last mounted elsewhere': mounts_plant(lambda m: m[:-1] + [[m[-1][0], '/x', ['rw']]]),
-            'the member mounted': mounts_plant(lambda m: m + [[m[0][0].split('@')[0] + '/esc/b' + (
-                '@' + m[0][0].split('@')[1] if '@' in m[0][0] else ''), '/x', ['rw']],
-                [m[0][0].split('@')[0] + '/dd/c', '/y', ['rw']]]),
-            'a mount on the host': mounts_plant(lambda m: m + [['skz-a', '/w/esc-host/d', ['rw']],
-                                                                ['skz-b', '/w/dd-host/m', ['rw']]]),
+            'nothing mounted before': unmounts_plant(lambda m: [x for x in m if '/ein/real' not in x[1]
+                                                                and not x[1].endswith('/esc')]),
+            'one mounted elsewhere': unmounts_plant(lambda m: [[s, '/x' if p.endswith('/ein/real') else p]
+                                                               for s, p in m]),
+            'the member mounted': unmounts_plant(lambda m: m + [[m[0][0].split('@')[0].split('/')[0] + '/esc/b' + (
+                '@' + m[0][0].split('@')[1] if '@' in m[0][0] else ''), '/x']]),
+            'a mount on the host': unmounts_plant(lambda m: m + [['skz-a', '/w/esc-host/d'],
+                                                                  ['skz-b', '/w/dd-host/m']]),
+            'left mounted after the undo': mounts_plant(lambda m: m + [['skze', '/real/alts/x/skzcut', ['rw']]]),
+            'still imported': lambda r: r[4].update(datasets=['skze'], readonly='on'),
+            'not exported by the undo': lambda r: r.__setitem__(6, r[6].replace('undo export ', 'undo exported ')),
+            'no words of the undo': err_plant(' made is undone: ', ' made is left: '),
+            'the words before c2c5d83': err_plant('; mounted before it: ', '; mounted before it and left mounted: '),
             'an entry in the host': lambda r: r.__setitem__(5, r[5] + 'entry\tskzcut\n'),
             'a case entry missing': lambda r: r.__setitem__(5, r[5].replace('entry\tsub\n', '')
                                                             if 'sub' in r[5] else r[5] + 'entry\tsub\n'),
@@ -1387,18 +1412,20 @@ class CaseTests(unittest.TestCase):
         }
         for case, label in self.RUNS:
             for name, plant in faults.items():
+                if name == 'the words before c2c5d83' and label.startswith('browse'):
+                    continue  # a browse names nothing mounted before it
                 self.assertNotEqual(self.judge(case, label, plant), [], f'{label}: {name}')
 
     def test_the_restore_names_what_it_left_mounted(self):
         for case, label in (('esc', 'restore-esc'),):
-            for plant in (err_plant('; mounted before it and left mounted: ', '; '),
-                          err_plant('left mounted: skz', 'left mounted: none skz'),
-                          mounts_plant(lambda m: m + [[m[0][0] + '/extra', '/real/x', ['rw']]])):
+            for plant in (err_plant('; mounted before it: ', '; '),
+                          err_plant('mounted before it: skz', 'mounted before it: none skz'),
+                          unmounts_plant(lambda m: m + [[m[0][0] + '/extra', '/real/x']])):
                 self.assertNotEqual(self.judge(case, label, plant), [], label)
-            self.assertEqual(self.judge(case, label, mounts_plant(lambda m: m[:0])) != [], True)
+            self.assertNotEqual(self.judge(case, label, unmounts_plant(lambda m: m[:0])), [])
         # A browse names none, and is not held to it.
         r = case_run('esc', 'browse-esc')
-        self.assertNotIn('left mounted', r[3])
+        self.assertNotIn('mounted before it', r[3])
 
     def test_the_restore_names_the_clone_and_the_browse_node_as(self):
         swap = {'restore-esc': ('skze/esc/b:', 'skzcut/esc/b:'), 'browse-esc': ('skzcut/esc/b:', 'skzf/esc/b:')}
