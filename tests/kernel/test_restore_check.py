@@ -1567,9 +1567,10 @@ class BarTests(unittest.TestCase):
         to = os.path.join(d, 'to')
         os.makedirs(to, exist_ok=True)
         link = os.path.join(d, 'skz-link')
-        err = (f"skyzfs-agent: refused: the altroot's private directory does not keep other users out (design §5.4): "
-               f"{link} is a symbolic link (to {to}): ZFS is given the altroot as typed, so its path must hold no "
-               "link; give the path the link leads to\n") if words else 'skyzfs-agent: refused: no\n'
+        alt, give = (os.path.join(link, 'alt'), os.path.join(to, 'alt')) if kind == 'restore' else (link, to)
+        err = (f"skyzfs-agent: refused: the altroot {alt} holds a symbolic link: {link} holds {to}. ZFS is given "
+               f"the altroot as typed, so its path must hold no link (design §5.4): give {give}\n"
+               "skyzfs-agent: nothing was made\n") if words else 'skyzfs-agent: refused: no\n'
         return self.run_of(kind, err=err, **kw), link, to
 
     def test_a_link_as_it_should_be_and_each_fault(self):

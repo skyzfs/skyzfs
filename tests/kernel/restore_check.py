@@ -1565,13 +1565,16 @@ def bar_words(label, alt):
 # anything, and nothing may be made where the link leads.
 LINKS = (('d_altroot_link_restore', 'restore', 'link-restore', 'skzd2'),
          ('d_altroot_link_browse', 'browse', 'link-browse', 'skzd3'))
-LINK_WORDS = (PRIVATE_WORDS + "{link} is a symbolic "
-              "link (to {to}): ZFS is given the altroot as typed, so its path must hold no link; give the path "
-              "the link leads to")
+LINK_WORDS = ("the altroot {alt} holds a symbolic link: {link} holds {to}. ZFS is given the altroot "
+              "as typed, so its path must hold no link (design §5.4): give {give}")
 
 
 def link_judge(kind, r, cdir, label, link, to):
-    bad = bar_judge(kind, r, cdir, label, LINK_WORDS.format(link=link, to=to))
+    # The restore's altroot lies beneath the link and the browse's is the
+    # link; the agent names the path to give instead: the altroot with the
+    # link followed.
+    alt, give = ((os.path.join(link, 'alt'), os.path.join(to, 'alt')) if kind == 'restore' else (link, to))
+    bad = bar_judge(kind, r, cdir, label, LINK_WORDS.format(alt=alt, link=link, to=to, give=give))
     made = sorted(os.listdir(to))
     if made:
         bad.append(f'made where the link leads ({to}): {made}')
