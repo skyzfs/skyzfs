@@ -2263,8 +2263,9 @@ fn a_failed_read_of_the_feature_ends_the_restore_before_the_log() {
 }
 
 /// M3.5b: the record is written before what each state names: begun
-/// before the clone, with the GUID that the tool writes; log-add before
-/// `zpool add`; done after everything but the mount step. Each write
+/// before the clone, with the GUID that the tool writes; cloned once
+/// `skyzfsd clone` has made it and before its manifest is read; log-add
+/// before `zpool add`; done after everything but the mount step. Each write
 /// and each step is a point of the test hook `--kill-at`.
 #[test]
 fn the_record_is_kept_before_what_each_state_names() {
@@ -2274,6 +2275,7 @@ fn the_record_is_kept_before_what_each_state_names() {
         f.kept,
         [
             (State::Begun, 4242),
+            (State::Cloned, 4242),
             (State::LogAdd, 4242),
             (State::Done, 4242)
         ]
@@ -2285,7 +2287,13 @@ fn the_record_is_kept_before_what_each_state_names() {
             .unwrap_or_else(|| panic!("{p}: {:?}", f.calls))
     };
     assert!(
-        call(&f, "keep begun") < call(&f, "resolve"),
+        call(&f, "keep begun") < call(&f, "make-clone"),
+        "{:?}",
+        f.calls
+    );
+    assert!(
+        call(&f, "make-clone") < call(&f, "keep cloned")
+            && call(&f, "keep cloned") < call(&f, "resolve"),
         "{:?}",
         f.calls
     );
@@ -2306,6 +2314,7 @@ fn the_record_is_kept_before_what_each_state_names() {
     // Each point once, in order: the records and the steps.
     let want: Vec<String> = [
         "record:begun",
+        "record:cloned",
         "step:resolve",
         "step:clone",
         "step:rewrite",
@@ -2337,6 +2346,7 @@ fn the_record_is_kept_before_what_each_state_names() {
         records,
         [
             "fact record begun 4242",
+            "fact record cloned 4242",
             "fact record log-add 4242",
             "fact record done 4242"
         ]
@@ -2367,7 +2377,14 @@ fn the_record_is_kept_before_what_each_state_names() {
     // A browse: begun, then done before its mount step; no log.
     let mut f = case();
     run::browse(&mut f, &options()).expect("browsed");
-    assert_eq!(f.kept, [(State::Begun, 4242), (State::Done, 4242)]);
+    assert_eq!(
+        f.kept,
+        [
+            (State::Begun, 4242),
+            (State::Cloned, 4242),
+            (State::Done, 4242)
+        ]
+    );
     assert!(
         call(&f, "keep done") < call(&f, "mount-ro"),
         "{:?}",
@@ -2380,9 +2397,9 @@ fn the_record_is_kept_before_what_each_state_names() {
 #[test]
 fn nothing_is_made_before_the_record_is_written() {
     let made = |f: &Fake| {
-        f.calls
-            .iter()
-            .any(|c| c.starts_with("resolve") || c.starts_with("clone"))
+        f.calls.iter().any(|c| {
+            c.starts_with("make-clone") || c.starts_with("resolve") || c.starts_with("clone")
+        })
     };
     let mut f = case();
     f.guid = 0;
@@ -2398,6 +2415,29 @@ fn nothing_is_made_before_the_record_is_written() {
     assert!(f.kept.is_empty() && !made(&f), "{:?}", f.calls);
     assert_eq!(f.calls.last().map(String::as_str), Some("keep begun 4242"));
     // A failed write of a later state ends the run before its act.
+    // Review of #234: a `skyzfsd clone` that fails leaves the record at
+    // begun, which does not say the run made the clone, so its undo
+    // never deletes one of that name; a record of cloned that cannot be
+    // written ends the run before the manifest is read.
+    let mut f = case();
+    f.fail = Some((
+        "make-clone".into(),
+        Error::Failed("skyzfsd clone: the name was served".into()),
+    ));
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert_eq!(f.kept, [(State::Begun, 4242)]);
+    assert_eq!(f.calls.last().map(String::as_str), Some("make-clone t"));
+    let mut f = case();
+    f.fail = Some(("keep cloned".into(), Error::Failed("disk full".into())));
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert_eq!(f.kept, [(State::Begun, 4242)]);
+    assert_eq!(f.calls.last().map(String::as_str), Some("keep cloned 4242"));
+    // A manifest refused after the clone was made: the record says
+    // cloned, so the undo deletes the run's clone.
+    let mut f = case();
+    f.resolved = None;
+    assert!(run::restore(&mut f, &options()).is_err());
+    assert_eq!(f.kept, [(State::Begun, 4242), (State::Cloned, 4242)]);
     let mut f = case();
     f.fail = Some(("keep log-add".into(), Error::Failed("disk full".into())));
     assert!(run::restore(&mut f, &options()).is_err());

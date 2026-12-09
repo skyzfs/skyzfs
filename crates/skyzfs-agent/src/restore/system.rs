@@ -700,8 +700,8 @@ fn numbers(rdev: u64) -> (u32, u32) {
 fn label_areas(path: &Path) -> io::Result<Areas> {
     let mut f = fs::File::open(path)?;
     let size = f.seek(SeekFrom::End(0))?;
-    let offsets = skyzfs_nvlist::phys_offsets(size)
-        .ok_or_else(|| io::Error::other(format!("{size} bytes, too small for four labels")))?;
+    let offsets =
+        skyzfs_nvlist::phys_offsets(size).ok_or_else(|| io::Error::other(TooSmall(size)))?;
     let mut areas = Vec::with_capacity(offsets.len());
     for at in offsets {
         let mut buf = vec![0u8; skyzfs_nvlist::PHYS_SIZE];
@@ -711,6 +711,20 @@ fn label_areas(path: &Path) -> io::Result<Areas> {
     }
     Ok(areas)
 }
+
+/// The error of [`label_areas`] for a device of this many bytes, too
+/// small for four labels: told apart from any other error by its type,
+/// not by [`io::ErrorKind::Other`], which other errors may have too.
+#[derive(Debug)]
+struct TooSmall(u64);
+
+impl std::fmt::Display for TooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes, too small for four labels", self.0)
+    }
+}
+
+impl std::error::Error for TooSmall {}
 
 /// One directory on the path down to the private directory, as `lstat`
 /// reads it (design §5.4 at 1ad9eec; [`private_dir`]).
@@ -1204,7 +1218,7 @@ impl<H: Host> Ops for System<H> {
         Ok(())
     }
 
-    fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error> {
+    fn make_clone(&mut self, snapshot: &str) -> Result<String, Error> {
         let s = self.setup.clone();
         let vol = s.volume();
         let manifest = s.work.join("manifest");
@@ -1240,8 +1254,13 @@ impl<H: Host> Ops for System<H> {
         if out.code != Some(0) {
             return Err(Error::Failed(said(&s.skyzfsd, &args[..2], &out)));
         }
-        let line = String::from_utf8_lossy(&out.stdout).into_owned();
-        let group = clone_line(&line).map_err(Error::Failed)?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn resolve(&mut self, snapshot: &str, line: &str) -> Result<Resolved, Error> {
+        let s = self.setup.clone();
+        let manifest = s.work.join("manifest");
+        let group = clone_line(line).map_err(Error::Failed)?;
         let bytes = fs::read(&manifest)
             .map_err(|e| Error::Failed(format!("the manifest {}: {e}", manifest.display())))?;
         if bytes.is_empty() {
@@ -1867,8 +1886,9 @@ impl<H: Host> Undo for System<H> {
         let areas = match label_areas(path) {
             Ok(a) => a,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            // Too small for four labels: none of a pool.
-            Err(e) if e.kind() == io::ErrorKind::Other => return Ok(false),
+            // Too small for four labels: none of a pool. Any other error
+            // is one: nothing is known of the device's labels.
+            Err(e) if e.get_ref().is_some_and(|i| i.is::<TooSmall>()) => return Ok(false),
             Err(e) => return Err(Error::Failed(format!("the labels of {device}: {e}"))),
         };
         Ok(areas.iter().any(|(at, area)| {
@@ -3067,6 +3087,13 @@ mod tests {
             .expect("small");
         let small = small.to_string_lossy().into_owned();
         assert!(!Undo::labelled(&mut sys, &small, 4242).expect("small"));
+        // A device that cannot be read for any other reason is an error,
+        // not a device with no label.
+        let under = format!("{small}/x");
+        assert!(
+            matches!(Undo::labelled(&mut sys, &under, 4242), Err(Error::Failed(w)) if w.contains("the labels of")),
+            "{under}"
+        );
     }
 
     /// The undo empties the work directory but for the record and its
@@ -3317,7 +3344,7 @@ mod tests {
         for code in [1, 3, 9] {
             let mut host = crate::host::fake::Fake::default();
             host.fails(clone, code, "skyzfsd: the object store: connection reset");
-            let e = quiet(host).resolve("t").expect_err("ended");
+            let e = quiet(host).make_clone("t").expect_err("ended");
             assert!(
                 matches!(&e, Error::Failed(w) if w.contains(&format!("status {code}"))
                     && w.contains("connection reset")),

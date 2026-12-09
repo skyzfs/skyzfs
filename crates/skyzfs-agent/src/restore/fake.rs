@@ -304,7 +304,12 @@ impl Ops for Fake {
         self.scales.push(datasets);
     }
 
-    fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error> {
+    fn make_clone(&mut self, snapshot: &str) -> Result<String, Error> {
+        self.call(&["make-clone", snapshot])?;
+        Ok(String::new())
+    }
+
+    fn resolve(&mut self, snapshot: &str, _said: &str) -> Result<Resolved, Error> {
         self.call(&["resolve", snapshot])?;
         self.resolved
             .clone()

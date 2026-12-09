@@ -113,7 +113,12 @@ pub struct Clone {
 /// The test hook's points of a restore and a browse, besides each step's
 /// own (`step:NAME`, reached after its line), in order: each record
 /// written, synced, before the act it names ([`super::undo`]).
-pub const POINTS: [&str; 3] = ["record:begun", "record:log-add", "record:done"];
+pub const POINTS: [&str; 4] = [
+    "record:begun",
+    "record:cloned",
+    "record:log-add",
+    "record:done",
+];
 
 /// What a restore runs on the machine. Every name of a dataset or
 /// snapshot is a full name in the imported pool.
@@ -136,8 +141,13 @@ pub trait Ops {
     /// as the run has read them (the lead's ruling on M3.5b's plan,
     /// point 3).
     fn scale(&mut self, datasets: u64);
-    /// `snap/T`'s row and manifest.
-    fn resolve(&mut self, snapshot: &str) -> Result<Resolved, Error>;
+    /// `skyzfsd clone` of `snap/T`: an error unless it ended 0, else
+    /// what it printed. The clone is the run's own once this returns
+    /// ([`State::Cloned`]).
+    fn make_clone(&mut self, snapshot: &str) -> Result<String, Error>;
+    /// `snap/T`'s row and manifest, from what `skyzfsd clone` printed
+    /// (`said`) and the manifest it wrote.
+    fn resolve(&mut self, snapshot: &str, said: &str) -> Result<Resolved, Error>;
     /// The clone of the snapshot, served.
     fn clone_volume(&mut self, snapshot: &str) -> Result<Clone, Error>;
     /// The device number of every leaf of every imported pool; `None`
@@ -413,8 +423,13 @@ impl<'a, O: Ops> Run<'a, O> {
         Ok(())
     }
 
-    fn resolve(&mut self) -> Result<Resolved, Error> {
-        let r = self.ops.resolve(&self.o.snapshot)?;
+    /// `skyzfsd clone`, the record at [`State::Cloned`] as soon as it
+    /// ended 0 (so that a manifest refused after it is undone with the
+    /// clone), then the manifest.
+    fn resolve(&mut self, new: u64) -> Result<Resolved, Error> {
+        let said = self.ops.make_clone(&self.o.snapshot)?;
+        self.keep(State::Cloned, new)?;
+        let r = self.ops.resolve(&self.o.snapshot, &said)?;
         if r.manifest.snapshot != self.o.snapshot {
             return Err(refused(format!(
                 "the manifest is of {:?}, not {:?}",
@@ -540,7 +555,7 @@ impl<'a, O: Ops> Run<'a, O> {
     fn common(&mut self, readonly: bool) -> Result<(Resolved, u64), Error> {
         let new = self.begin()?;
         let r = self
-            .step("resolve", |s| s.resolve())?
+            .step("resolve", |s| s.resolve(new))?
             .ok_or_else(|| refused("no resolve"))?;
         self.count(r.manifest.members.len());
         let c = self

@@ -30,11 +30,12 @@
 //! # The record and the undo
 //!
 //! Before it makes anything, a restore or a browse writes the record
-//! of what it will make in `WORK`, and moves it on before the log
-//! device is added and before the mount step ([`undo`]). A run that
-//! ends with an error is undone at once by its record: the pool
-//! exported, the log device's labels of the pool cleared, the clone's
-//! server stopped, `WORK` emptied and the clone deleted in object
+//! of what it will make in `WORK`, and moves it on once `skyzfsd clone`
+//! has made the clone, before the log device is added and before the
+//! mount step ([`undo`]). A run that ends with an error is undone at
+//! once by its record: the pool exported, the log device's labels of
+//! the pool cleared, the clone's server stopped, `WORK` emptied and,
+//! where the record says the run made it, the clone deleted in object
 //! storage (`skyzfsd delete --clone`). One that is killed before its
 //! mount step is undone by the next restore or browse given the same
 //! `WORK`, which then starts anew. One that reached its mount step is
@@ -86,7 +87,8 @@
 //!   KIND STATE` (a record of a run cut off, found at the start), `undo
 //!   unmount SOURCE PLACE`, `undo export POOL`, `undo labelclear
 //!   DEVICE`, `undo serve N PID...`, `undo work N NAME...`, `undo clone
-//!   deleted|gone`, `undo record`; `undo kept` where the test hook
+//!   deleted|gone` (only where the record says the run made the
+//!   clone), `undo record`; `undo kept` where the test hook
 //!   `--keep-on-failure` keeps what a failed run made.
 //!
 //! On standard error, at the end: a restore that is done says where its
@@ -124,8 +126,8 @@
 //!   step; the rig looks while paused). The wait has no limit.
 //! - both: `--kill-at POINT`. At the point, the line `skyzfs-agent: test
 //!   hook --kill-at: killed at POINT` on standard error, then `SIGKILL`
-//!   to the agent itself. The points: `record:begun`, `record:log-add`
-//!   and `record:done` (right after the record of that state is
+//!   to the agent itself. The points: `record:begun`, `record:cloned`,
+//!   `record:log-add` and `record:done` (right after the record of that state is
 //!   synced), `step:NAME` (right after the step's line), and
 //!   `undo:unmount`, `undo:export`, `undo:labelclear`, `undo:serve`,
 //!   `undo:work`, `undo:delete` and `undo:record` (right after that step
@@ -133,7 +135,7 @@
 //! - both: `--keep-on-failure`: a run that ends with an error leaves
 //!   what it made and its record (`undo kept`), for the rig to look at.
 //! - both: `--undo-done`: a record that says `done`, found at the start,
-//!   is undone as a `begun` or `log-add` one is, and not refused. The
+//!   is undone as a `begun`, `cloned` or `log-add` one is, and not refused. The
 //!   kill rig's control for a run killed after its `done` record.
 
 pub mod command;

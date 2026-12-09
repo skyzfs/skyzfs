@@ -551,7 +551,8 @@ mod tests {
 
     /// M3.5b: a work directory with a record goes to the record. One of
     /// a run cut off before its mount step is undone (here: no pool of
-    /// its GUID, no serve, its files removed, the clone deleted) and the
+    /// its GUID, no serve, its files removed, the clone deleted where the
+    /// record says cloned, and not touched where it says begun) and the
     /// run starts anew; one that reached it, or that does not read, is
     /// refused with nothing run or removed; a work directory another
     /// agent holds is refused.
@@ -574,7 +575,7 @@ mod tests {
         let list = "zpool list -H -p -o name,guid";
         let delete = "skyzfsd delete --clone --endpoint http://e --bucket b --volume c --from pg";
 
-        fill(undo::State::Begun);
+        fill(undo::State::Cloned);
         let mut host = crate::host::fake::Fake::default();
         host.ok(list, "tank\t17\n");
         host.ok(delete, "deleted the clone c, of pg: ...\n");
@@ -583,7 +584,7 @@ mod tests {
         assert_eq!(
             out[..5],
             [
-                "undo found restore begun",
+                "undo found restore cloned",
                 "undo serve 0",
                 "undo work 2 serve.pid vol",
                 "undo clone deleted",
@@ -596,6 +597,9 @@ mod tests {
 
         // A pool of the run's name with another GUID is not the record's:
         // the undo leaves it, and the run is then refused for its name.
+        // The record says begun: it does not say the run made the clone,
+        // so the clone's name is not deleted (review of #234; another
+        // restore's clone may hold it).
         fill(undo::State::Begun);
         let mut host = crate::host::fake::Fake::default();
         host.ok(list, "new\t17\n");
@@ -606,15 +610,16 @@ mod tests {
             err.contains("a pool named new is imported on this node"),
             "{err}"
         );
+        assert_eq!(ran, [list.to_string(), list.to_string()], "{err}");
         assert_eq!(
-            ran,
-            [list.to_string(), delete.to_string(), list.to_string()],
+            out,
+            [
+                "undo found restore begun",
+                "undo serve 0",
+                "undo work 2 serve.pid vol",
+                "undo record",
+            ],
             "{err}"
-        );
-        assert_eq!(
-            out.last().map(String::as_str),
-            Some("undo record"),
-            "{out:?}"
         );
         assert!(!work.join(undo::RECORD).exists() && !work.join("vol").exists());
 
@@ -648,13 +653,17 @@ mod tests {
     }
 
     /// M3.5b (Q2): a run that ends with an error is undone through the
-    /// command, with the record's words: here `skyzfsd clone` fails after
-    /// the record says begun, and the undo deletes the clone and removes
-    /// the record, keeping the lock. With `--keep-on-failure` the same
-    /// run leaves its record and runs nothing more.
+    /// command, with the record's words. Here `skyzfsd clone` ends 0 and
+    /// what it printed does not read, after the record says cloned: the
+    /// undo deletes the run's clone and removes the record, keeping the
+    /// lock. With `--keep-on-failure` the same run leaves its record and
+    /// runs nothing more, and its words say to delete the clone. Where
+    /// `skyzfsd clone` fails instead (review of #234: as it does for a
+    /// name whose clone another restore made and served), the record
+    /// says begun and nothing deletes the clone, nor do the words say to.
     #[test]
     fn a_failed_run_is_undone_by_the_command() {
-        for keep in [false, true] {
+        for (keep, made) in [(false, true), (true, true), (false, false), (true, false)] {
             let d = tempfile::tempdir().expect("dir");
             let work = d.path().join("work");
             let mut r = restore_in(&work, None);
@@ -676,35 +685,43 @@ mod tests {
             let mut host = crate::host::fake::Fake::default();
             host.ok(list, "tank\t17\n");
             host.ok(delete, "deleted the clone c, of pg: ...\n");
+            if made {
+                host.ok(&clone, "cloned c\n");
+            } else {
+                host.fails(
+                    &clone,
+                    1,
+                    "skyzfsd: the volume c was served: not a clone to take",
+                );
+            }
             let (code, err, ran, out) = execute_out(false, &r, host);
             assert_eq!(code, exit::ERROR, "{err}");
             assert!(out[1].starts_with("fact record begun "), "{out:?}");
+            let records = if made {
+                assert!(out[2].starts_with("fact record cloned "), "{out:?}");
+                3
+            } else {
+                assert!(err.contains("the volume c was served"), "{err}");
+                2
+            };
+            let told = err.contains("delete --clone");
             if keep {
                 assert_eq!(ran, [list.to_string(), clone], "{err}");
-                assert_eq!(out[2..], ["undo kept"], "{err}");
+                assert_eq!(out[records..], ["undo kept"], "{err}");
                 assert!(work.join(undo::RECORD).exists());
+                assert_eq!(told, made, "{err}");
                 continue;
             }
-            assert_eq!(
-                ran,
-                [
-                    list.to_string(),
-                    clone,
-                    list.to_string(),
-                    delete.to_string()
-                ],
-                "{err}"
-            );
-            assert_eq!(
-                out[2..],
-                [
-                    "undo serve 0",
-                    "undo work 0",
-                    "undo clone deleted",
-                    "undo record"
-                ],
-                "{err}"
-            );
+            let mut want = vec![list.to_string(), clone, list.to_string()];
+            let mut lines = vec!["undo serve 0", "undo work 0"];
+            if made {
+                want.push(delete.to_string());
+                lines.push("undo clone deleted");
+            }
+            lines.push("undo record");
+            assert_eq!(ran, want, "{err}");
+            assert_eq!(out[records..], lines, "{err}");
+            assert!(!told, "{err}");
             assert!(err.contains("what the browse made is undone"), "{err}");
             assert!(!work.join(undo::RECORD).exists());
             assert!(work.join(undo::LOCK).exists());

@@ -16,6 +16,9 @@ use crate::fs::model::{Cut, Model};
 
 const WORK: &str = "/var/lib/skyzfs-agent/restore-1";
 
+/// Every state, in order.
+const STATES: [State; 4] = [State::Begun, State::Cloned, State::LogAdd, State::Done];
+
 fn record(state: State) -> Record {
     Record {
         kind: Kind::Restore,
@@ -33,7 +36,7 @@ fn record(state: State) -> Record {
 
 #[test]
 fn a_record_reads_back_and_anything_else_is_refused() {
-    for state in [State::Begun, State::LogAdd, State::Done] {
+    for state in STATES {
         let r = record(state);
         let bytes = r.encode().expect("encode");
         assert_eq!(Record::decode(&bytes), Ok(r));
@@ -97,7 +100,7 @@ fn a_power_cut_leaves_the_record_before_or_after_each_save() {
     let work = Path::new(WORK);
     let fs = Model::default();
     fs.base(work);
-    let states = [State::Begun, State::LogAdd, State::Done];
+    let states = STATES;
     let mut was: Option<Record> = None;
     let mut wrong = Vec::new();
     let found = |m: &Model| match load(m, work) {
@@ -288,6 +291,9 @@ impl Undo for Machine {
         if self.dead {
             return Err(Error::Failed("killed".into()));
         }
+        if self.fail.as_deref() == Some("load-record") {
+            return Err(Error::Failed("load-record: failed".into()));
+        }
         Ok(self.record.clone().unwrap_or(Found::Absent))
     }
 }
@@ -363,7 +369,20 @@ fn undone(m: &Machine, state: State) {
         );
     }
     assert_eq!(m.serve, None);
-    assert!(m.work.is_empty() && !m.bucket);
+    assert!(m.work.is_empty());
+    if state >= State::Cloned {
+        assert!(!m.bucket, "{state:?}: the run's clone is left");
+    } else {
+        assert!(
+            m.bucket,
+            "begun: the record does not say the run made the clone, which is not touched"
+        );
+        assert!(
+            !m.calls.iter().any(|c| c.starts_with("delete")),
+            "{:?}",
+            m.calls
+        );
+    }
     assert_eq!(m.record, Some(Found::Absent));
     for c in &m.calls {
         for other in ["tank", "/dev/sdb", " new", "/new/x"] {
@@ -374,7 +393,7 @@ fn undone(m: &Machine, state: State) {
 
 #[test]
 fn the_undo_takes_away_what_the_record_names_and_nothing_else() {
-    for state in [State::Begun, State::LogAdd, State::Done] {
+    for state in STATES {
         let mut m = with_a_twin(machine(state));
         undo(&mut m, &record(state)).expect("undone");
         undone(&m, state);
@@ -391,9 +410,11 @@ fn the_undo_takes_away_what_the_record_names_and_nothing_else() {
         want.extend([
             "undo serve 1 31",
             "undo work 6 dev manifest serve.err serve.out serve.pid vol",
-            "undo clone deleted",
-            "undo record",
         ]);
+        if state >= State::Cloned {
+            want.push("undo clone deleted");
+        }
+        want.push("undo record");
         assert_eq!(lines, want, "{state:?}");
         assert_eq!(m.reached, POINTS, "{state:?}");
         // Unmounts before the export, the export before the labels, the
@@ -408,8 +429,11 @@ fn the_undo_takes_away_what_the_record_names_and_nothing_else() {
         assert!(at("unmount") < at("export"));
         assert!(at("export") < at("stop-serve"));
         assert!(at("stop-serve") < at("clear-work"));
-        assert!(at("clear-work") < at("delete"));
-        assert!(at("delete") < at("remove-record"));
+        if state >= State::Cloned {
+            assert!(at("clear-work") < at("delete"));
+            assert!(at("delete") < at("remove-record"));
+        }
+        assert!(at("clear-work") < at("remove-record"));
         if state >= State::LogAdd {
             assert!(at("export") < at("labelclear") && at("labelclear") < at("stop-serve"));
         }
@@ -421,7 +445,7 @@ fn the_undo_takes_away_what_the_record_names_and_nothing_else() {
 /// run again once done finds nothing to do.
 #[test]
 fn an_undo_cut_off_at_each_point_is_finished_by_the_next() {
-    for state in [State::Begun, State::LogAdd, State::Done] {
+    for state in STATES {
         for point in POINTS {
             let mut m = with_a_twin(machine(state));
             m.kill_at = Some(point.to_string());
@@ -446,16 +470,12 @@ fn an_undo_cut_off_at_each_point_is_finished_by_the_next() {
         undo(&mut m, &record(state)).expect("first");
         m.out.clear();
         undo(&mut m, &record(state)).expect("second");
-        assert_eq!(
-            m.out,
-            [
-                "undo serve 0",
-                "undo work 0",
-                "undo clone gone",
-                "undo record"
-            ],
-            "{state:?}"
-        );
+        let mut want = vec!["undo serve 0", "undo work 0"];
+        if state >= State::Cloned {
+            want.push("undo clone gone");
+        }
+        want.push("undo record");
+        assert_eq!(m.out, want, "{state:?}");
         undone(&m, state);
     }
 }
@@ -472,6 +492,7 @@ fn a_failed_step_ends_the_undo_with_the_record_kept() {
         "stop-serve",
         "clear-work",
         "delete",
+        "remove-record",
     ] {
         let mut m = with_a_twin(machine(State::LogAdd));
         m.fail = Some(fail.into());
@@ -483,7 +504,7 @@ fn a_failed_step_ends_the_undo_with_the_record_kept() {
         if ["unmount", "export", "labelclear", "stop-serve"].contains(&fail) {
             assert!(!m.work.is_empty(), "{fail}: the files went");
         }
-        assert!(m.bucket, "{fail}: the clone was deleted");
+        assert_eq!(m.bucket, fail != "remove-record", "{fail}");
         m.fail = None;
         undo(&mut m, &record(State::LogAdd)).expect("again");
         undone(&m, State::LogAdd);
@@ -505,7 +526,7 @@ fn a_record_found_at_the_start_is_undone_or_refused_by_its_state() {
     before(&mut m, "skyzfsd", work, false).expect("none");
     assert!(m.calls.is_empty() && m.out.is_empty());
 
-    for state in [State::Begun, State::LogAdd] {
+    for state in [State::Begun, State::Cloned, State::LogAdd] {
         let mut m = with_a_twin(machine(state));
         before(&mut m, "skyzfsd", work, false).expect("undone");
         undone(&m, state);
@@ -572,7 +593,7 @@ fn a_record_found_at_the_start_is_undone_or_refused_by_its_state() {
 #[test]
 fn a_failed_run_is_undone_whatever_its_state() {
     let work = Path::new(WORK);
-    for state in [State::Begun, State::LogAdd, State::Done] {
+    for state in STATES {
         let mut m = with_a_twin(machine(state));
         assert_eq!(after(&mut m, false, "skyzfsd", work), After::Undone);
         undone(&m, state);
@@ -603,6 +624,80 @@ fn a_failed_run_is_undone_whatever_its_state() {
         "{left:?}"
     );
     assert!(m.calls.is_empty());
+    // A record that cannot be read at all: nothing is touched, and the
+    // words say so.
+    let mut m = machine(State::LogAdd);
+    m.fail = Some("load-record".into());
+    let left = after(&mut m, false, "skyzfsd", work);
+    assert!(
+        matches!(&left, After::Left(w) if w.contains("its record could not be read: ") && w.contains("load-record: failed")
+            && w.contains("To clean up after a restore that did not end done")),
+        "{left:?}"
+    );
+    assert!(m.calls.is_empty() && m.out.is_empty(), "{:?}", m.calls);
+}
+
+/// Review of #234: a record that says begun does not say the run made
+/// the clone (`skyzfsd clone` may have failed, for a name another
+/// restore's clone holds), so no undo deletes it and no text tells a
+/// person to: a run that failed, one found at the start, and the text
+/// of an undo that failed. One that says cloned or later does.
+#[test]
+fn a_clone_the_record_does_not_say_the_run_made_is_never_deleted() {
+    let work = Path::new(WORK);
+    // Another's clone of the record's name is in object storage.
+    let others = |m: &Machine| {
+        assert!(m.bucket, "the other's clone was deleted: {:?}", m.calls);
+        assert!(
+            !m.calls.iter().any(|c| c.starts_with("delete")),
+            "{:?}",
+            m.calls
+        );
+        assert!(
+            !m.out.iter().any(|l| l.starts_with("undo clone")),
+            "{:?}",
+            m.out
+        );
+    };
+    let mut m = with_a_twin(machine(State::Begun));
+    assert_eq!(after(&mut m, false, "skyzfsd", work), After::Undone);
+    others(&m);
+    assert_eq!(m.reached, POINTS);
+    let mut m = with_a_twin(machine(State::Begun));
+    before(&mut m, "skyzfsd", work, false).expect("undone");
+    others(&m);
+    let mut m = machine(State::Begun);
+    m.held = true;
+    let left = after(&mut m, false, "/usr/bin/skyzfsd", work);
+    let After::Left(why) = &left else {
+        panic!("{left:?}")
+    };
+    assert!(!why.contains("delete --clone"), "{why}");
+    assert!(
+        why.contains("does not say that this restore made the clone pg-restore"),
+        "{why}"
+    );
+    others(&m);
+    let mut m = machine(State::Begun);
+    m.held = true;
+    let e = before(&mut m, "/usr/bin/skyzfsd", work, false).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if !w.contains("delete --clone") && w.contains("not deleted from here")),
+        "{e:?}"
+    );
+    others(&m);
+
+    // Cloned: the run's own, deleted, and the text says to.
+    let mut m = with_a_twin(machine(State::Cloned));
+    assert_eq!(after(&mut m, false, "skyzfsd", work), After::Undone);
+    assert!(!m.bucket && m.out.contains(&"undo clone deleted".to_string()));
+    let mut m = machine(State::Cloned);
+    m.held = true;
+    let left = after(&mut m, false, "/usr/bin/skyzfsd", work);
+    assert!(
+        matches!(&left, After::Left(w) if w.contains("/usr/bin/skyzfsd delete --clone")),
+        "{left:?}"
+    );
 }
 
 /// The text by hand names the undo's steps in its order, the log
@@ -619,4 +714,18 @@ fn the_text_by_hand_follows_the_undo() {
     assert!(t.contains("only where a label of /dev/nvme0n1p3 names the pool GUID 4242"));
     let begun = cleanup_of(&record(State::Begun), "skyzfsd", work);
     assert!(!begun.contains("labelclear"), "{begun}");
+    assert!(!begun.contains("delete --clone"), "{begun}");
+    assert!(
+        begun.contains("a clone of that name may be another's, so it is not deleted"),
+        "{begun}"
+    );
+    assert!(begun.ends_with("Remove /var/lib/skyzfs-agent/restore-1/restore last"));
+    let cloned = cleanup_of(&record(State::Cloned), "skyzfsd", work);
+    assert!(!cloned.contains("labelclear"), "{cloned}");
+    assert!(
+        cloned.contains(
+            "skyzfsd delete --clone --endpoint http://e --bucket b --volume pg-restore --from pg"
+        ),
+        "{cloned}"
+    );
 }

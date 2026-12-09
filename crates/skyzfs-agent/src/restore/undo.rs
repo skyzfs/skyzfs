@@ -15,14 +15,27 @@
 //! clone's name and its source, the object storage's endpoint and
 //! bucket, the pool's name here, the pool's new GUID (drawn before
 //! anything is made, so that the record holds it before the GUID tool
-//! writes it) and the log device. Its state moves three times, each
-//! written and synced before the act it names:
+//! writes it) and the log device. Its state moves four times, each
+//! written and synced before the act it names (the second, right after
+//! the act whose end it records):
 //!
 //! 1. [`State::Begun`], before `skyzfsd clone`: from here something may
-//!    be made, in object storage, in the work directory or on the node.
-//! 2. [`State::LogAdd`], before `zpool add POOL log DEVICE` (a restore
+//!    be made, in the work directory or on the node.
+//! 2. [`State::Cloned`], once `skyzfsd clone` has ended 0 and before
+//!    anything else: from here the clone in object storage is the run's
+//!    own. Before it the record does not say so, and the clone is never
+//!    deleted by it: a clone of the record's name may be another's (a
+//!    restore into another work directory whose serve has stopped,
+//!    which `skyzfsd clone` refuses to take), and N5 has the agent never
+//!    delete a volume someone has. So a kill between the end of `skyzfsd
+//!    clone` and this record, or a `skyzfsd clone` that fails after it
+//!    wrote something, leaves the clone in object storage: a clone
+//!    leaked, never one deleted that was not the run's. A rerun into
+//!    the same work directory makes a clone the kill left again
+//!    (`skyzfsd clone` takes a name never served) and records it.
+//! 3. [`State::LogAdd`], before `zpool add POOL log DEVICE` (a restore
 //!    only): from here the log device may hold a label of the pool.
-//! 3. [`State::Done`], before the mount step: what a kill leaves from
+//! 4. [`State::Done`], before the mount step: what a kill leaves from
 //!    here is never undone (the lead's ruling on Q2 of the plan).
 //!
 //! A restore that ends with an error, in any step and the mount step
@@ -56,8 +69,9 @@
 //!    then be free: a process that still holds it ends the undo with an
 //!    error, and nothing in the work directory is removed.
 //! 4. The work directory is emptied but for the record and its lock.
-//! 5. The clone is deleted in object storage (`skyzfsd delete --clone`,
-//!    which releases its pins on the source).
+//! 5. Where the record reached [`State::Cloned`]: the clone is deleted
+//!    in object storage (`skyzfsd delete --clone`, which releases its
+//!    pins on the source). Before it, the clone is not touched.
 //! 6. The record is removed.
 //!
 //! The record is kept until the clone is deleted: removed before, a kill
@@ -89,8 +103,10 @@ pub const LOCK: &str = "restore.lock";
 /// The record's magic.
 pub const MAGIC: [u8; 4] = *b"SZRU";
 
-/// The record's version.
-pub const VERSION: u16 = 1;
+/// The record's version: 2 since [`State::Cloned`], which moved the
+/// later states' numbers in the body, so that a record of version 1
+/// does not read (one of `done` would read as `log-add` and be undone).
+pub const VERSION: u16 = 2;
 
 const HEAD: usize = 4 + 2 + 2 + 4;
 const SUM: usize = 32;
@@ -109,6 +125,8 @@ pub enum Kind {
 pub enum State {
     /// Before `skyzfsd clone`.
     Begun,
+    /// After `skyzfsd clone` ended 0: the clone is the run's own.
+    Cloned,
     /// Before `zpool add POOL log DEVICE`.
     LogAdd,
     /// Before the mount step.
@@ -144,6 +162,7 @@ pub struct Record {
 pub fn state_word(state: State) -> &'static str {
     match state {
         State::Begun => "begun",
+        State::Cloned => "cloned",
         State::LogAdd => "log-add",
         State::Done => "done",
     }
@@ -317,7 +336,8 @@ fn line<U: Undo + ?Sized>(u: &mut U, key: &str, values: &[String]) {
 /// it was cut off. The output, one line a step: `undo unmount SOURCE
 /// PLACE` for each mount, `undo export POOL`, `undo labelclear DEVICE`,
 /// `undo serve N PID...`, `undo work N NAME...`, `undo clone
-/// deleted|gone`, `undo record`.
+/// deleted|gone` (where the record reached [`State::Cloned`]; none
+/// before), `undo record`.
 pub fn undo<U: Undo + ?Sized>(u: &mut U, record: &Record) -> Result<(), Error> {
     let ours: Vec<String> = u
         .pools()?
@@ -364,9 +384,11 @@ pub fn undo<U: Undo + ?Sized>(u: &mut U, record: &Record) -> Result<(), Error> {
             .collect::<Vec<_>>(),
     );
     u.reached("undo:work");
-    let deleted = u.delete_clone(record)?;
-    let said = if deleted { "deleted" } else { "gone" };
-    line(u, "clone", &[said.to_string()]);
+    if record.state >= State::Cloned {
+        let deleted = u.delete_clone(record)?;
+        let said = if deleted { "deleted" } else { "gone" };
+        line(u, "clone", &[said.to_string()]);
+    }
     u.reached("undo:delete");
     u.remove_record()?;
     line(u, "record", &[]);
@@ -375,9 +397,9 @@ pub fn undo<U: Undo + ?Sized>(u: &mut U, record: &Record) -> Result<(), Error> {
 }
 
 /// What a restore or browse does with the record it finds at its start
-/// ([module docs](self)): none, nothing; one of [`State::Begun`] or
-/// [`State::LogAdd`] is undone, and the run starts anew once the undo
-/// has ended; one of [`State::Done`], or one that does not read, is a
+/// ([module docs](self)): none, nothing; one of [`State::Begun`],
+/// [`State::Cloned`] or [`State::LogAdd`] is undone, and the run starts
+/// anew once the undo has ended; one of [`State::Done`], or one that does not read, is a
 /// refusal, with what a person does ([`cleanup_of`]). The line `undo
 /// found KIND STATE` comes before the undo's.
 ///
@@ -490,7 +512,9 @@ pub fn kind_word(kind: Kind) -> &'static str {
 /// What a person does to undo what `record` names by hand, in the
 /// undo's order ([module docs](self)), or to have the agent do it: a
 /// record that is not [`State::Done`] is undone by the next restore or
-/// browse given the work directory.
+/// browse given the work directory. The clone is named to be deleted
+/// only where the record reached [`State::Cloned`]: before it, the
+/// clone of the record's name may be another's.
 pub fn cleanup_of(record: &Record, skyzfsd: &str, work: &Path) -> String {
     let w = work.display();
     let pool = &record.pool;
@@ -502,13 +526,25 @@ pub fn cleanup_of(record: &Record, skyzfsd: &str, work: &Path) -> String {
         ),
         _ => String::new(),
     };
+    let clone = if record.state >= State::Cloned {
+        format!(
+            " Then delete the clone in object storage, which lets its pins on {} go: {skyzfsd} \
+             delete --clone --endpoint {} --bucket {} --volume {} --from {}.",
+            record.source, record.endpoint, record.bucket, record.clone, record.source
+        )
+    } else {
+        format!(
+            " The record does not say that this {} made the clone {} in object storage: a \
+             clone of that name may be another's, so it is not deleted from here.",
+            kind_word(record.kind),
+            record.clone
+        )
+    };
     format!(
         "To clean up by hand: unmount what is mounted of the pool whose GUID is {guid} (named \
          {pool} here; zpool list -H -o name,guid), the deepest first, and export it (zpool \
          export {pool}).{labels} Stop the clone's server, whose pid is in {w}/serve.pid \
-         (kill PID, which lets its lease go), and remove everything in {w} but {LOCK} and {RECORD}. Then \
-         delete the clone in object storage, which lets its pins on {} go: {skyzfsd} delete \
-         --clone --endpoint {} --bucket {} --volume {} --from {}. Remove {w}/{RECORD} last",
-        record.source, record.endpoint, record.bucket, record.clone, record.source
+         (kill PID, which lets its lease go), and remove everything in {w} but {LOCK} and \
+         {RECORD}.{clone} Remove {w}/{RECORD} last"
     )
 }

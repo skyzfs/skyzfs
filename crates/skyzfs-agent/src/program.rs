@@ -693,8 +693,8 @@ test hooks (a build with the feature test-hooks):
            --mount-early  --unguarded
   browse:  --head
   restore, browse: --pause-at POINT[,POINT...] --pause-file FILE
-           --kill-at POINT (record:begun, record:log-add, record:done,
-           step:NAME, undo:STEP)  --keep-on-failure  --undo-done
+           --kill-at POINT (record:begun, record:cloned, record:log-add,
+           record:done, step:NAME, undo:STEP)  --keep-on-failure  --undo-done
 exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       5 premise refused (publish), 6 record corrupt or another volume's,
       or no agent's marker where holds would be released,
