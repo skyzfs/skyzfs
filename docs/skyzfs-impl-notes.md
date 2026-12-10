@@ -21,7 +21,8 @@
 | M0 I/O model | Done | `skynbd-postgres-study.md` §10; summary in design §1.1 |
 | M1 Linux prototype | Done; exited on 2026-11-14 | Below |
 | M2 Cuts and visibility | Exited on 2026-12-03; the evidence's gaps are closed (M2 exit evidence, below) | Below |
-| M3 to M9 | Not started | None yet; their design is in the design document |
+| M3 Restore and clone | In progress | Fetch, clone, the GUID tool, restore and browse merged; hydration, eviction under a bound not started ("M3 to M9", below) |
+| M4 to M9 | Not started | None yet; their design is in the design document |
 
 ## M0: I/O model
 
@@ -1378,7 +1379,9 @@ Work-disk writes a transaction: S1 models 3.56 to 3.63, c0 5.15, d0 4.85, b0 3.9
 
 ## M3 to M9
 
-No work package has started. Their design is in the design document: restore and clone in §5.4, the frontend for macOS and Windows in §4.3, streaming the intent log in §5.5. Each milestone gets its section here when its first package is planned.
+**M3 is in progress.** Its design notes, rulings and as-built entries are in `skyzfs-m3-notes.md`. Merged into `zfs-topology`: M3.3, control protocol 4 with `read` and `volume` (#195); M3.1a, the present map (#198); M3.1b, the fetcher, `serve --read-ahead-kib` and the stop limit (#203); M3.1c, the delta rule on a mismatch of a `cache` volume (#207); M3.2, `skyzfsd clone` from a ref, with pins (#210, follow-up #227); M3.4, the offline GUID rewrite, `contrib/skyzfs-reguid` (#223); M3.5, restore and browse (#230); M3.5b-1, `skyzfsd delete --clone` (#233); M3.5b, a restore that fails undoes everything it made, by a record of version 2 with the state `cloned` (#234), with the restore rig's kill courses (#235), their follow-up (#236) and the review leftovers of #233 and #234 (#237). Not started: background hydration and promotion (M3.7), eviction under a bound, which the `cache` policy still lacks (M3.8), and the pooled layout of the cut state's maps (M3 notes N1). Planned next, in this order: M3.8a, kernel probes for held writes and reads (in progress); M3.8; M3.7; M3.9, the exit run and gate G2.
+
+M4 to M9: no work package has started. Their design is in the design document: the frontend for macOS and Windows in §4.3, streaming the intent log in §5.5. Each milestone gets its section here when its first package is planned.
 
 ## Review record
 
