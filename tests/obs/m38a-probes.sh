@@ -666,9 +666,9 @@ main_course() {
     "${P[@]}" reader "$mnt/cold/cold.bin" "$OUT/main-reads.tsv" "$WORK/main-reader.stop" &
     local READER=$!
     T0=$(now)
-    # It ends by its own -T about AFTER_S after the release, so that its
-    # exit status is its own verdict (0, or 2 when a client aborted).
-    pgbench_bg $((WARM_S + HOLD_S + AFTER_S)) "$OUT/main-pgbench.out" "$OUT/main-pgbench.err"
+    # Long enough for any hold (the commands of check 4 can make it run
+    # past HOLD_S); stopped AFTER_S after the release.
+    pgbench_bg $((WARM_S + HOLD_S + AFTER_S + 3600)) "$OUT/main-pgbench.out" "$OUT/main-pgbench.err"
     local PGB=$PGB_PID
     until_t "$(awk -v t="$T0" -v w="$WARM_S" 'BEGIN { printf "%.3f", t + w }')"
 
@@ -727,18 +727,24 @@ main_course() {
     rec main_filler_exit "$fill_err"
     until_t "$(awk -v t="$H1" -v w="$AFTER_S" 'BEGIN { printf "%.3f", t + w }')"
     E=$(now)
-    # Its -T ends it about now. One still there 120 s later did not end
-    # (124, an application error) and is stopped with TERM: a job begun
-    # with & ignores SIGINT.
-    wait_pid "$PGB" 120 > /dev/null; rc=$?
-    PGEND=$(now)
-    if [ "$rc" = 124 ]; then
+    if alive "$PGB"; then
+        # Still running, as it should: stopped here with TERM (a job begun
+        # with & ignores SIGINT). Its status must then be that of TERM,
+        # 143; that one alone is read as 0. An error that had ended it
+        # is in its lines and its status.
         pkill -TERM -x pgbench
-        wait_pid "$PGB" 30 > /dev/null
-        rec main_pgbench_end "still running 120 s past its -T: stopped by the probe with TERM, status read as 124"
+        wait_pid "$PGB" 60 > /dev/null; rc=$?
+        if [ "$rc" = 143 ]; then
+            rec main_pgbench_end "running until the probe stopped it with TERM $(sub "$E" "$H1") s after the release: status 143, read as 0"
+            rc=0
+        else
+            rec main_pgbench_end "running $(sub "$E" "$H1") s after the release, but TERM did not end it with 143: status $rc"
+        fi
     else
-        rec main_pgbench_end "ended by its -T $(sub "$(now)" "$H1") s after the release, status $rc"
+        wait "$PGB"; rc=$?
+        rec main_pgbench_end "ended by itself before the probe stopped it, status $rc"
     fi
+    PGEND=$(now)
     touch "$WORK/main-reader.stop"
     wait_pid "$READER" 60 > /dev/null
     sampler_off "$WORK/main-sampler.stop"
