@@ -207,6 +207,8 @@ leaves `complete` with a stale map file, which a start removes. Demotion (`compl
 
 ## N3. The `cache` policy's bound
 
+> **Revised (2026-12-10):** the floor, the fallback past the bound, the refusal at `create` and `clone`, `failmode=wait` only and the admin commands barred during a hold are ruled in "M3.8a: the held-write probes and the ruling on the half-written group"; CLOCK's passes, the check before a write, the reserve, the status, the start, the build order and the rig plan are revised in "M3.8: design note (coding, 2026-12-10)", both at the end. Where they differ from this section, they govern. "Status version 18" below is stale: the tip is at 23.
+
 **Decision.**
 
 - *What counts.* The bytes on flash that belong to the volume: the image's present blocks
@@ -624,3 +626,91 @@ Measured by #238 and #239 (probes in `tests/obs/m38a-probes.sh`, dispatch only; 
 - *Tags.* In the hold the daemon takes no tag from the transport, and reads went on only under dm-delay. With 346 writes outstanding against a depth of 64, the daemon's held writes could take every tag. M3.8 either sizes the depth for the floor or holds writes outside the tags, and a write-hold rig check pins which.
 - The floor, the overshoot, the regions written since the last cut and which hold is on are in the status.
 - **Not covered by the runs:** other RAM sizes, pools with no log device, older, fuller or more fragmented pools, small random sync writes, several pools on one node sharing the parameter, cuts held for upload, AWS and other clouds. M3.9's exit run repeats the held-write course under the chosen floor.
+
+## M3.8: design note (coding, 2026-12-10)
+
+N3 revised as the ruling above requires; the ruling is not reopened. Names are the code's at 7d98ca7d. **Out of scope:** the pooled maps of the cut state (N1, "Not solved by this note"; `state/maps.rs`), a later package. Where the ruling or N3 left a choice, the choice made here is marked (Qn) and listed under "Open questions for the lead". Not built, as ruled: exact-block eviction (the later way to drop the fallback); the ruling's "about 0.2 more" for a pool with no log device is not added to *F*.
+
+**Words.** **Floor** *F*: 3 × `zfs_dirty_data_max`, rounded up to whole 4 MiB regions (the ruling). **Since-cut regions**: the regions the intent map names (`IntentMap::named_count`, already in the status as `intent_named`). The intent map's invariant ("a region whose content may differ from the newest cut committed has its bit set") is the ruling's "regions written since the last cut's instant, which no committed cut holds", cuts taken and not committed included. **Share**: the image's share of the bound: the bound less the copies' bound (`state::default_bound`) and the state (`present.map`, `intent.map`, the small files). **Used**: N3's count.
+
+**1. N3 revised: the count, CLOCK and the passes.**
+
+1. *The count* is N3's: each chunk with a slot counts its present bytes and at least 256 KiB; `copies.img` as it is; `present.map`, `intent.map` and the small files.
+2. *CLOCK over chunks.* One reference bit a slot, in memory only (the slot's flags word in the file stays unused), set by a read served from the image, a write and a fill. The hand walks the slots of `PresentMap` in slot order. A chunk is a candidate only if N1 says it is evictable: not a label's chunk (the first and last 512 KiB); its intent region not named; no request on it in flight or waiting; eviction allowed (`Cache::eviction_allowed`, set by `allow_cache_eviction` from the uploader's check, M3.1c); and the present map's synced base the commit it is evicted against (B3). A candidate with its bit set has it cleared and is passed; one without is evicted in N1's order: marks cleared in memory, page written, map synced, then the punch (`File::deallocate`).
+3. *The passes, against the floor.* A pass starts when the image's used bytes reach 95 % of the share and stops at 90 %, or after one whole turn of the hand with nothing evicted; it then waits for a release (`release_cut`, `intent_committed`), an `allow_cache_eviction(true)`, or used to reach 95 % again. The share is at least *F* (item 3). The since-cut regions, which no pass may touch, were at most 1.73 × `zfs_dirty_data_max` in M3.8a, about 58 % of *F*: so on a volume at its floor the pass reaches its 90 % while ZFS behaves as measured, and where it cannot, it stops after one turn and the write path decides (point 4).
+4. *The check before a write that allocates* (a `cache` write with a block not present; a `complete` write where `File::data_from` does not say data), in this order. A write that allocates nothing goes on, as N3 says.
+   1. Used plus the write's new chunks within the bound, and the file system's free space (`fstatfs`, on the timer) at or above the reserve: it goes on.
+   2. Over the bound, and the since-cut regions (the write's own region counted if it is not named yet) × the region's bytes above the share: **the fallback**. It goes on past the bound, nothing since-cut is evicted, and the status says so (Q1).
+   3. Over the bound, and the since-cut regions within the share: **the bound's hold** (§5.1's third regime). Held in the lane of N1 until a punch or a release makes room.
+   4. Under the reserve: **the free-space hold**, except a write of the fallback, which goes on into the reserve (Q2).
+   5. A direct write that returns ENOSPC (`mutated`): **the ENOSPC hold**, retried on the timer and at each punch or release (N3).
+5. *The reserve* is *F* for both policies (the ruling: the floor goes into the reserve; its floor applies to `complete` too). N3 gave no other figure (Q2).
+6. *A release never waits on ZFS.* Held writes go on only at a punch, a `release_cut` after the uploader's commit, or the timer; none needs a further request from ZFS, so a half-written group cannot hold its own release.
+7. *During a hold* (status `cache_writes_held` above 0) the agent issues none of `scrub`, `clear`, `online`, `offline`, `attach`, `detach`, `remove`, `add`, `reopen`, `split`: it waits for the hold's end and says why, and a user's request through it is refused with that reason. It serves no volume on a module whose `zfs_deadman_failmode` is anything but `wait`, nor with `kernel.hung_task_panic` set (N3, item 3, widened by the ruling). zed's `vdev_fault` is not the agent's to stop (Q7).
+
+**2. The status.** The file's next version (24; 23 at the tip), fields after 23's, nothing moved; 23 still read. The store's figures come from `InPlace::cache_figures` (`CacheFigures`, extended), reach the file through `serve.rs`'s `store_shown` (a new `cache` part beside `intent`), and `skyzfsd status` prints each as a line. The agent reads the file for its reports at 60 s and 240 s (N3) and for point 7 of item 1.
+
+| Field | What | Read from |
+|---|---|---|
+| `cache_bound` | the bound; 0 unbounded | the volume file, version 3 (item 3) |
+| `cache_dirty_data_max` | `zfs_dirty_data_max` now; 0 not readable | `/sys/module/zfs/parameters/zfs_dirty_data_max`, read by `serve` at the start and on the free-space timer and handed to the store |
+| `cache_floor` | *F* from that value, or from the value the volume file recorded at create when none is readable | computed by the store |
+| `cache_under_floor` | 1 where the bound is below the least bound of item 3 with the floor now | computed by the store at each read |
+| `cache_used_image`, `cache_used_copies`, `cache_used_state` | used, by kind | the store's count |
+| `cache_evictable` | bytes of candidates now | the hand's last turn |
+| `cache_overshoot`, `cache_overshoot_max` | used less the bound where above 0; the most since the start | the store's count |
+| `cache_past_bound` | times the fallback was entered since the start | the write check |
+| `cache_hold` | 0 none, 1 the bound's, 2 free space, 3 ENOSPC (the oldest held write's) | the held lane |
+| `cache_writes_held`, `cache_writes_held_max`, `cache_held_oldest_ms` | writes held now, the most at once, the oldest's age | the held lane |
+| `cache_fs_free`, `cache_reserve` | free bytes at the last `fstatfs`; the reserve | the timer |
+
+The since-cut regions are `intent_named` (offset 376) × `intent_region_bytes`, already in the file; `status` also prints their bytes as `cache_since_cut` on a `cache` volume. The figures already in `CacheFigures` (present blocks, slots used, fetches, fills, reads waiting) are written too. One line goes to standard error at the first held write of a hold, at entering the fallback, and at a start under the floor.
+
+**3. The check at `create` and `clone`.** `--bound BYTES` on `clone`, and on `create` with `--cache-of-head` (the only `cache` create today; Q8). The volume file gets version 3 (`SKYZVOL3`): version 2 plus the bound and the `zfs_dirty_data_max` read at create; version 2 reads as unbounded. The least bound is the labels (1 MiB: the first and last chunk), the copies' bound (`state::default_bound` of the size), the state (`present::Shape::file_len`, `intent::Shape::file_len`, the small files) and *F*: N3's minimum plus the floor. Checked before anything is made (no directory, no pin, no object written), with exit 2 (`Exit::Usage`, "nothing was done"). The words:
+
+```text
+skyzfsd clone: --bound <B> is under the least this node allows, <M> bytes:
+the floor <F> (3 x zfs_dirty_data_max <D>, in 4 MiB regions), the copies' bound <C>,
+the state <S> and the labels 1048576. Give --bound <M> or more, or lower
+zfs_dirty_data_max on this node. Nothing was made.
+```
+
+Where the parameter cannot be read (the module not loaded) the command refuses with exit 1, naming the file it read (Q6).
+
+**4. A start after `zfs_dirty_data_max` changed.** Nothing derived is stored but the value at create. At the start `serve` reads the parameter, the store computes *F* and the least bound again, and where the bound is now below it the volume starts all the same (the ruling: it ran before), with `cache_under_floor` 1 and the standard-error line naming the bound, the floor and both values. Behaviour does not change: the fallback (point 1, check 4.2) does not use *F*, so a bound under the floor runs past itself only when the since-cut regions need it, and says so. The same when the agent changes the parameter while the volume runs: the timer reads it. Unreadable at a start (ZFS may load after the device is served): the floor and the reserve come from the value recorded at create, and the status shows 0 for the value now (Q6).
+
+**5. Tags or depth.** Not decided here. The decision is the lead's, recorded in this file after step 7 of the build (item 6) and before step 8 builds it; the check that pins it is **`chtags`**, a new course of the cache rig (item 7). It holds writes by the bound on the real daemon (not dm-delay) at the default depth 64 under tpcb with the M3.8a writer and reader, and records the most writes held at once (`cache_writes_held_max`) against the depth, and the local reads during the hold (count, p99, the longest gap; the M3.8a watcher's 2 s). Pass: the reads go on with no gap of 2 s at the depth chosen. Control: at depth 64, if the held writes reach 64 (M3.8a saw 346 outstanding), the reads' stall must be caught. Recommendation in Q4.
+
+**6. The build, in order** (each step a pull request with its test; nothing evicts before step 4).
+
+1. *The volume file v3, `--bound`, the floor, the refusal.* Tests: the floor's rounding and each term of the least bound; the refusal's words and exit 2 with nothing made (no directory, no pin, nothing in the fake bucket); a cross-version decode test (v2 as unbounded, v3 round trip).
+2. *The count and the status v24*, no eviction, no hold. Tests: the store's count after writes, fills, copies and a release equals the files' sizes; status round trip and v23 still read (`status/tests.rs`'s pattern).
+3. *The free-space and ENOSPC holds*, both policies (no eviction needed). Tests: the simulated disk gains an ENOSPC fault and a free-space figure; a write held and then retried, nothing failed, R9 against the model; mutant: ENOSPC fails the volume as today.
+4. *Eviction*: CLOCK, the candidate test, N1's order, the passes. Tests on the simulated disk: a death after every store and page write of the eviction, then a power cut after each (N1's list), R9 and R10 against a base that is not zeros. Mutants: the punch before the map's sync; a named region evicted; eviction while not allowed; a label's chunk evicted; a chunk with a request in flight evicted.
+5. *The bound's hold and the fallback.* Tests: past the bound with nothing evictable, a write is held and a `release_cut` lets it go; a half-written group whose regions exceed the share completes with no release (the fallback), overshoot shown. Mutants: the fallback holds (the test hangs past its limit); the fallback evicts a since-cut region.
+6. *The agent*: the failmode and hung-task refusals, the periodic scrub off, the commands barred during a hold, the 60 s and 240 s reports; N3's scrub pass-through (a control request). Tests: the agent's fakes of `Zfs` for each refusal and each barred command; the agent's own scrub waits during a hold and a user's is refused.
+7. *The rig courses of item 7*, `chtags` first.
+8. *Tags or depth*, as the lead rules on `chtags`.
+
+**7. The rig plan** (testing's). New courses of `skyzfs-cache-rig.yml` unless said; hooks in the test build only.
+
+- **`chold`**: N3's exit course: MinIO stopped ten minutes under tpcb, the bound below the working set's writes; no application error, `zpool status` clean, error counts zero, `cache_hold` 1 and the held and waiting figures in the status, throughput back within a stated time; zed's events and the vdev's state recorded (ONLINE pinned, Q7). Control: the hold replaced by an error (`--plant hold-error`) must be caught (the pool suspends).
+- **`chtags`**: item 5.
+- **`cfloor`**: the bound at exactly the least bound, MinIO stopped, the M3.8a writer dirtying as fast as it can: the since-cut regions' most, `cache_past_bound` and the overshoot recorded against *F*; after MinIO returns, throughput back and the overshoot evicted down to the bound. Plant: a build with no fallback (`--plant no-fallback`) must be caught: the writers stall past MinIO's return.
+- **`cunder`**: `zfs_dirty_data_max` raised between two serves until the bound is under the floor: the start serves, `cache_under_floor` 1, the course runs.
+- **`cfull`** (the hole rig): a small file system filled to the brim; the free-space hold, then ENOSPC from a direct write, retried, and the next sync succeeds (N3 item 5); `cache_hold` 2 then 3; `complete` and `cache`.
+- **Kill points**: `serve --kill-at-evict mark:N|page:N|sync:N|punch:N` (the pattern of `--kill-at-upload`), each followed by a start and a read of every block against the record; and `kill -9` during a hold, the held writes reissued by the kernel to the next server. Power-cut points for the same four steps in the power-cut rig.
+- **Barred commands** (agent rig): during a hold a user's scrub through the agent is refused with the reason, and the agent's own waits. INFO only, not a pin: a `zpool scrub` issued directly during a hold, the read stall of M3.8a (seen only sometimes).
+- **A figure, not a pin** (N3): blocks an import fetches on a cold cache and its time at a 10 ms origin.
+- M3.9's exit run repeats the held-write course under the chosen floor (the ruling).
+
+**Open questions for the lead** (each with a recommendation).
+
+- **Q1. The fallback's line.** The ruling says "would exceed the bound"; read here against the share, so that the copies and the state filling the rest cannot hold a write the fallback should let through. Recommend the share.
+- **Q2. The reserve.** "The floor goes into the reserve" read as: allocating writes are held below a reserve of *F*, and fallback writes go on into it until ENOSPC. Volumes sharing a file system each keep their own reserve, not summed (several pools sharing the parameter are not covered by M3.8a). Recommend as read.
+- **Q3. The region size.** The floor is counted in 4 MiB regions and measured only there; `serve --intent-region-mib` takes 1 to 1024. Recommend: a bounded `cache` volume refuses any region but 4 MiB in M3.8.
+- **Q4. Tags or depth.** Recommend sizing the depth: the most held writes `chtags` measures plus the default 64, as a power of two up to 4096, so that no acknowledged data waits in memory outside a tag; the read-ahead's memory (about 3 × depth × read-ahead, M3.1b) then needs a bound of its own. Hold outside the tags only if the measure exceeds 4096 less 64.
+- **Q5. The slot table.** N1 sizes it from the bound; past the bound a bound-sized table runs out (`Full`, which fails the volume). Recommend keeping `Shape::for_volume` in M3.8 (3 × 80 B a MiB of volume on flash, in the state term) and sizing from the bound with the pooled maps.
+- **Q6. `zfs_dirty_data_max` unreadable.** Recommend: refused at `create` and `clone`; at a start, the value recorded at create; a `complete` volume (none recorded) has no reserve hold until it is readable, ENOSPC alone.
+- **Q7. zed's `vdev_fault`.** The agent cannot stop zed. Recommend relying on M3.8a (zed left the vdev ONLINE through 900 s), pinned in `chold`, with no change to zed's configuration in M3.8.
+- **Q8. Defaults and scope.** A `clone` with no `--bound` stays unbounded (no eviction, the free-space hold only); a `cache` `create` with an empty base and a change of the bound after create are not M3.8's; the stop's operator exit (N-5 of the M3.1c vet, named for M3.8) is a package of its own after step 5. Recommend as listed.
