@@ -1744,7 +1744,11 @@ pub fn work_refusal(work: &Path, record_decides: bool) -> Result<Option<String>,
 /// What a person does with a work directory a restore left where no
 /// record that reads says what it made ([`undo::cleanup_of`] where one
 /// does): the restored or browsed pool stays where it is wanted;
-/// otherwise each step undone by hand. A log device
+/// otherwise each step undone by hand. With no record that reads,
+/// nothing says that the restore made the clone, which may be another's
+/// (as [`undo::cleanup_of`] says of a record before
+/// [`undo::State::Cloned`]): `delete --clone` is named only with that
+/// warning, for a person who knows it is the restore's. A log device
 /// the restore added leaves with the exported pool but keeps its
 /// labels, and a retry's `zpool add`, which has no `-f`, refuses a
 /// device of an exported pool: so its labels are cleared after the
@@ -1773,9 +1777,13 @@ pub fn cleanup(work: &Path, pool: Option<&str>, log: Option<&str>) -> String {
     );
     format!(
         "To clean up after a restore that did not end done: {export}; {labels}; stop the \
-         clone's server, whose pid is in {w}/serve.pid (kill PID); then remove {w}. The clone \
-         stays in object storage, pinning its snapshot of the source, until it is deleted \
-         (skyzfsd delete --clone --endpoint URL --bucket B --volume CLONE --from SOURCE)"
+         clone's server, whose pid is in {w}/serve.pid (kill PID); then remove {w}. A clone \
+         the restore made stays in object storage, pinning its snapshot of the source, until \
+         it is deleted. Nothing here says that the restore made one: a clone of that name may \
+         be another's (made by a restore into another work directory, where this restore's \
+         skyzfsd clone was refused), and its delete takes it from whoever has it. So delete it \
+         only where you know that this restore made it (skyzfsd delete --clone --endpoint URL \
+         --bucket B --volume CLONE --from SOURCE)"
     )
 }
 
