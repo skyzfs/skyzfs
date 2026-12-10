@@ -382,7 +382,7 @@ class JudgeTests(unittest.TestCase):
                          "main_pool_state_after\tONLINE\nmain_resume_s\t5.0\nmain_reads_n\t900\n"
                          "main_reads_errors\t0\nmain_reads_gap_s\t0.3\nmain_dev_reads\t880\n"
                          "main_failmode\twait\nmain_txgs_committed\t0\nmain_cmd_status_returned\tyes\n"
-                         "main_cmd_sync_waited\tyes\nmain_cmd_all_ended\tyes\n"
+                         "main_cmd_sync_waited\tyes\nmain_cmd_all_ended\tyes\nmain_reader_stalls\t0\n"
                          "ctl_rh_reads_n\t0\nctl_rh_reads_errors\t0\nctl_rh_reads_gap_s\t40.0\nctl_rh_dev_reads\t0\n"
                          "ctl_param_failmode\tcontinue\n")
         for pin in m.PINS:
@@ -417,14 +417,15 @@ class ResumeTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("within 4.7 s of the release", why)
 
-    def test_the_planted_release_at_the_end_is_caught(self):
-        # The control of pin1_resume: the same run, the release moved to
-        # its end, so that no progress follows it.
+    def test_a_release_at_the_end_measures_nothing(self):
+        # The release moved to the end of the run (the control before
+        # M3.8a-2): no progress follows it, so the pin fails for want of
+        # resume_s, which a control may not count (ResumeControlTests).
         err = PG_OK.splitlines()
         k = kv(m.pgbench(err, "0", 995, 1006, 1040, 1040))
         self.assertEqual(kv(m.pgbench(err, "0", 995, 1006, 1026, 1040))["resume_s"], "4.0")
         self.assertEqual(k["resume_s"], "-")
-        self.assertFalse(m.pin_resume(k)[0])
+        self.assertEqual(m.pin_resume(k), (False, "no measurement: resume_s (-)"))
 
 
 def write(path, text):
@@ -616,6 +617,268 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(m.verify(out, 4096), "chunks=10 bad=1")
             with open(flog) as f:
                 self.assertEqual(kv(m.filled(f, 0))["bytes"], str(10 * 4096))
+
+
+# The control of pin1_resume: writes held from 1006, the server stopped
+# at 1036, the writes released at H1 = 1042, the server let go at
+# H2 = 1117. pgbench's progress goes on at 0 tps until the server runs.
+PG_LATE = "pgbench (18.7)\n" + "".join(
+    "progress: %d.000 s, %s tps, lat 15.9 ms stddev 3.1, 0 failed\n" % (t, "0.0" if 1010 <= t <= 1115 else "480.0")
+    for t in range(995, 1150, 5))
+
+
+class ResumeControlTests(unittest.TestCase):
+    def results(self, text):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "results.tsv")
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def test_a_late_resume_is_measured_and_caught(self):
+        k = kv(m.pgbench(PG_LATE.splitlines(), "0", 995, 1006, 1042, 1147))
+        self.assertEqual(k["resume_s"], "78.0")
+        ok, why = m.pin_resume(k)
+        self.assertFalse(ok, why)
+        p = self.results("ctl_resume_resume_s\t%s\n" % k["resume_s"])
+        self.assertEqual(m.control(p, "ctl_resume_", "resume"),
+                         "CAUGHT: work resumed within 78.0 s of the release (from the 5 s progress grid)")
+
+    def test_the_same_run_at_the_true_release_passes(self):
+        k = kv(m.pgbench(PG_LATE.splitlines(), "0", 995, 1006, 1117, 1147))
+        self.assertEqual(k["resume_s"], "3.0")
+        self.assertTrue(m.pin_resume(k)[0])
+
+    def test_a_control_without_its_measurement_is_missed(self):
+        # What ctl1_resume_caught was before: the release moved to the end
+        # of the run, so that no progress follows it and resume_s is "-".
+        k = kv(m.pgbench(PG_OK.splitlines(), "0", 995, 1006, 1040, 1040))
+        self.assertEqual(k["resume_s"], "-")
+        p = self.results("ctl_resume_resume_s\t-\n")
+        self.assertTrue(m.control(p, "ctl_resume_", "resume").startswith(
+            "MISSED: the pin failed for want of a measurement"), m.control(p, "ctl_resume_", "resume"))
+        p = self.results("")
+        self.assertTrue(m.control(p, "ctl_resume_", "resume").startswith("MISSED: "))
+
+    def test_a_resume_within_the_limit_is_missed(self):
+        p = self.results("ctl_resume_resume_s\t4.7\n")
+        self.assertTrue(m.control(p, "ctl_resume_", "resume").startswith("MISSED: work resumed within 4.7 s"))
+
+
+def txg_row(txg, birth_s, state, ndirty, nwritten, sync_end_s):
+    # birth, then otime qtime wtime stime adding up to the end of the sync.
+    b = int(birth_s * 1e9)
+    rest = int(sync_end_s * 1e9) - b
+    return "%d %d %s %d 0 %d 0 1 %d %d %d %d\n" % (txg, b, state, ndirty, nwritten, rest - 3, 1, 1, 1)
+
+
+def zil_line(t, normal, slog=0):
+    return "%.3f zil_commit_count=1 zil_itx_metaslab_normal_bytes=%d zil_itx_metaslab_slog_bytes=%d\n" % (
+        t, normal, slog)
+
+
+class CostTests(unittest.TestCase):
+    """Mono clock 10.0 is epoch 1000.0. Group 37 (slot 5) ends at mono 11.4
+    before the hold (h0 = 1005); group 38 (slot 6) is open at the hold
+    and ends at mono 30.6, after the release (h1 = 1020)."""
+
+    def trace(self):
+        out = [mark(10.0, "start", 1000.0)]
+        # 37: 4 MiB of data and 2 MiB of the intent log's blocks.
+        out += [bio(10.5, 2 * 8192, 8192), bio(11.0, 4 * 8192, 4096), bio(11.4, RING + 8 * 5, 8, "WFS")]
+        # 38: 1 MiB before the hold, 3 MiB after the release.
+        out += [bio(14.0, 10 * 8192, 2048), bio(30.5, 12 * 8192, 6144), bio(30.6, RING + 8 * 6, 8, "WFS")]
+        return out
+
+    def timeline(self):
+        return (sample(1001.5, "txgs", "txg birth state ndirty nread nwritten reads writes otime qtime wtime stime\n"
+                       + txg_row(37, 5.0, "C", 4 * MIB, 6 * MIB, 11.41)
+                       + txg_row(38, 6.0, "S", MIB, 0, 0))
+                + sample(1030.0, "txgs", txg_row(37, 5.0, "C", 4 * MIB, 6 * MIB, 11.41)
+                         + txg_row(38, 6.0, "C", 2 * MIB, 9 * MIB, 30.61)
+                         # Slot 6 again, 32 groups later: not this group.
+                         + txg_row(70, 9.0, "C", MIB, MIB, 60.0)))
+
+    def zils(self):
+        # 2 MiB to the normal class during 37; 1 MiB during the hold; 0.5
+        # MiB in the 0.1 s after the release.
+        return m.zil_samples([zil_line(1000.5, 0), zil_line(1001.4, 2 * MIB), zil_line(1005.0, 2 * MIB),
+                              zil_line(1020.0, 3 * MIB), zil_line(1020.6, 3.5 * MIB), "garbage\n"])
+
+    def joined(self):
+        gs = m.groups(self.trace(), 1005.0, 1020.0)[0]
+        return m.cost(gs, m.trace_offset(self.trace()), m.txg_hist(self.timeline()), self.zils())
+
+    def test_the_join(self):
+        j = self.joined()
+        self.assertEqual([r["txg"] if r else None for _g, r, _z in j], [37, 38])
+        self.assertEqual([round(z / MIB, 2) for _g, _r, z in j], [2.0, 1.5])
+
+    def test_a_group_with_no_row_near_it_is_not_joined(self):
+        gs = m.groups(self.trace(), 1005.0, 1020.0)[0]
+        j = m.cost(gs, m.trace_offset(self.trace()) + 10, m.txg_hist(self.timeline()), self.zils())
+        self.assertEqual([r for _g, r, _z in j], [None, None])
+        self.assertEqual(m.cost(gs, None, m.txg_hist(self.timeline()), [])[0][1:], (None, None))
+
+    def test_the_summary(self):
+        k = kv(m.cost_summary(self.joined(), self.zils(), 1005.0, 1020.0))
+        self.assertEqual(k["joined"], "2 of 2 groups")
+        self.assertEqual((k["stalled_txg"], k["stalled_trace_mib"], k["stalled_ndirty_mib"]), ("38", "4.0", "2.0"))
+        self.assertEqual((k["stalled_gap_mib"], k["stalled_zil_normal_mib"], k["stalled_residual_mib"]),
+                         ("2.0", "1.5", "0.5"))
+        self.assertEqual((k["stalled_zil_normal_before_hold_mib"], k["stalled_zil_normal_hold_mib"],
+                          k["stalled_zil_normal_after_release_mib"]), ("0.0", "1.0", "0.5"))
+        # 4 MiB in 3 regions of 4 MiB (the ring's, 10 and 12): 12 MiB of
+        # regions over 2 MiB dirty, over 4 MiB exact.
+        self.assertEqual((k["stalled_regions_mib"], k["stalled_regions_over_ndirty"],
+                          k["stalled_regions_over_exact"]), ("12", "6.00", "3.00"))
+        self.assertEqual((k["before_trace_over_ndirty_p50"], k["before_gap_mib"], k["before_zil_normal_mib"],
+                          k["before_residual_mib"]), ("1.50", "2.0", "2.0", "0.0"))
+        self.assertEqual(k["zil_normal_hold_mib"], "1.0")
+        # 37 and 38 have three regions each: the first is the largest.
+        self.assertEqual(k["largest_txg"], "37")
+        rows = list(m.cost_rows(self.joined()))
+        self.assertEqual(rows[2].split("\t")[3:9], ["38", "4.00", "2.00", "9.00", "1.50", "0.50"])
+
+    def test_no_group_open_at_the_hold(self):
+        k = kv(m.cost_summary(self.joined(), self.zils(), 1100.0, 1200.0))
+        self.assertEqual(k["stalled_txg"], "-")
+
+    def test_counters(self):
+        z = self.zils()
+        self.assertIsNone(m.counter_at(z, m.ZIL_NORMAL, 1000.0))
+        self.assertIsNone(m.counter_at(z, m.ZIL_NORMAL, 1021.0))
+        self.assertAlmostEqual(m.counter_at(z, m.ZIL_NORMAL, 1000.95), MIB, places=3)
+        self.assertIsNone(m.counter_at(z, "nothing", 1001.0))
+        self.assertIsNone(m.counter_delta(z, m.ZIL_NORMAL, 990.0, 1001.0))
+
+    def test_the_timeline_zil_sections_stand_in(self):
+        text = (sample(1000, "zil", "1 1 0x01\nname type data\nzil_itx_metaslab_normal_bytes 4 0\n")
+                + sample(1010, "zil", "1 1 0x01\nname type data\nzil_itx_metaslab_normal_bytes 4 %d\n" % MIB))
+        z = m.zil_from_timeline(text)
+        self.assertEqual(m.counter_delta(z, m.ZIL_NORMAL, 1000, 1005), MIB / 2)
+
+    def test_the_command_line(self):
+        d = tempfile.mkdtemp()
+        tr, tl, zf, out = (os.path.join(d, x) for x in ("bio.trace", "tl.txt", "zil.txt", "cost.tsv"))
+        write(tr, "".join(self.trace()))
+        write(tl, self.timeline())
+        write(zf, zil_line(1000.0, 0) + zil_line(1031.0, 4 * MIB))
+        r = subprocess.run([sys.executable, os.path.join(HERE, "m38a_probe.py"), "cost", tr, tl, zf,
+                            "1005", "1020", out], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        k = dict(l.split("\t", 1) for l in r.stdout.splitlines())
+        self.assertEqual((k["cost_stalled_txg"], k["cost_joined"]), ("38", "2 of 2 groups"))
+        with open(out) as f:
+            self.assertEqual(len(f.read().splitlines()), 3)
+
+
+class ZilSamplerTests(unittest.TestCase):
+    def test_lines_until_the_stopfile(self):
+        d = tempfile.mkdtemp()
+        kstat, out, stop = (os.path.join(d, x) for x in ("zil", "zil.txt", "stop"))
+        write(kstat, "23 1 0x01 21 5712 1 2\nname type data\nzil_commit_count 4 7\n"
+                     "zil_itx_metaslab_normal_bytes 4 4096\n")
+        ticks = []
+
+        def sleep(_s):
+            ticks.append(1)
+            if len(ticks) == 3:
+                write(stop, "")
+        n = m.zil_sampler(kstat, out, stop, clock=lambda: 1000.0 + len(ticks), sleep=sleep)
+        self.assertEqual(n, 3)
+        with open(out) as f:
+            z = m.zil_samples(f)
+        self.assertEqual([t for t, _ in z], [1000.0, 1001.0, 1002.0])
+        self.assertEqual(z[0][1], {"zil_commit_count": 7, "zil_itx_metaslab_normal_bytes": 4096})
+
+
+READER_STACK = ("[<0>] folio_wait_bit_common+0x13c/0x350\n[<0>] filemap_read+0x2f0/0x3a0\n"
+                "[<0>] zpl_iter_read+0xa1/0x120 [zfs]\n[<0>] vfs_read+0x25a/0x380\n")
+
+
+class WatchReaderTests(unittest.TestCase):
+    def proc(self, state="D"):
+        d = tempfile.mkdtemp()
+        base = os.path.join(d, "900")
+        write(os.path.join(base, "stat"), "900 (python3) %s 1 1 1 0 -1\n" % state)
+        write(os.path.join(base, "task", "900", "stat"), "900 (python3) %s 1 1 1 0 -1\n" % state)
+        write(os.path.join(base, "task", "900", "wchan"), "folio_wait_bit_common")
+        write(os.path.join(base, "task", "900", "stack"), READER_STACK)
+        write(os.path.join(base, "cmdline"), "python3\0m38a_probe.py\0reader\0")
+        # Another task in D: the scrub's.
+        write(os.path.join(d, "950", "stat"), "950 (zpool) D 1 1 1 0 -1\n")
+        write(os.path.join(d, "950", "wchan"), "txg_wait_synced")
+        write(os.path.join(d, "950", "stack"), "[<0>] txg_wait_synced+0x1/0x2 [zfs]\n")
+        return d
+
+    def test_frames(self):
+        self.assertEqual(m.frames(READER_STACK, 3), "folio_wait_bit_common<filemap_read<zpl_iter_read")
+        self.assertEqual(m.frames(None), "-")
+
+    def test_a_stall_is_written_once_and_again_every_period(self):
+        proc = self.proc()
+        d = tempfile.mkdtemp()
+        log, stop, out = os.path.join(d, "reads.tsv"), os.path.join(d, "stop"), os.path.join(d, "watch")
+        write(log, "1.0\t0.001\t0\n")
+        os.utime(log, (1000.0, 1000.0))
+        now = [1000.0]
+
+        def sleep(s):
+            now[0] += s
+            if now[0] >= 1080.0:
+                write(stop, "")
+        n = m.watch_reader(proc, 900, log, stop, out, stall_s=2.0, every_s=30.0, tick=1.0,
+                           clock=lambda: now[0], sleep=sleep)
+        # At 1002, 1032 and 1062.
+        self.assertEqual(n, 3)
+        with open(os.path.join(out, "reader-watch.tsv")) as f:
+            rows = [l.rstrip("\n").split("\t") for l in f]
+        self.assertEqual([r[0] for r in rows], ["1002.000", "1032.000", "1062.000"])
+        self.assertEqual(rows[0][2:6], ["2.0", "D", "folio_wait_bit_common",
+                                        "folio_wait_bit_common<filemap_read<zpl_iter_read<vfs_read"])
+        self.assertEqual(rows[0][6], "zpool:950@txg_wait_synced")
+        with open(os.path.join(out, "reader-stall-01.txt")) as f:
+            text = f.read()
+        self.assertIn("reader task 900 (python3) state D wchan folio_wait_bit_common", text)
+        self.assertIn("zpl_iter_read", text)
+        self.assertIn("txg_wait_synced+0x1", text)
+        with open(os.path.join(out, "reader-watch.tsv")) as f:
+            lines = f.readlines()
+        k = kv(m.readerwatch(lines, 990.0, 1100.0))
+        self.assertEqual(k["reader_stalls"], "1")
+        self.assertEqual(k["reader_stall_longest_seen_s"], "62.0")
+        self.assertTrue(k["reader_stall_first"].startswith(
+            "began 10.0 s into the hold, seen for 62 s (3 snapshots): state D, wchan folio_wait_bit_common"),
+            k["reader_stall_first"])
+        # A stall that began outside the window is not one of it.
+        self.assertEqual(kv(m.readerwatch(lines, 1001.0, 1100.0))["reader_stalls"], "0")
+        # The control of the watcher: a held read it saw is caught.
+        ok, why = m.pin_nostall(k)
+        self.assertFalse(ok)
+        self.assertIn("stalls the watcher saw: 1 (began 10.0 s into the hold", why)
+        self.assertTrue(m.pin_nostall({"reader_stalls": "0"})[0])
+        self.assertEqual(m.pin_nostall({}), (False, "no measurement: reader_stalls (missing)"))
+
+    def test_a_reader_that_keeps_reading_is_not_written(self):
+        proc = self.proc(state="S")
+        d = tempfile.mkdtemp()
+        log, stop, out = os.path.join(d, "reads.tsv"), os.path.join(d, "stop"), os.path.join(d, "watch")
+        write(log, "")
+        now = [1000.0]
+
+        def sleep(s):
+            now[0] += s
+            os.utime(log, (now[0], now[0]))
+            if now[0] >= 1010.0:
+                write(stop, "")
+        os.utime(log, (now[0], now[0]))
+        self.assertEqual(m.watch_reader(proc, 900, log, stop, out, tick=1.0, clock=lambda: now[0], sleep=sleep), 0)
+
+    def test_a_reader_that_is_gone_ends_the_watch(self):
+        d = tempfile.mkdtemp()
+        self.assertEqual(m.watch_reader(d, 900, os.path.join(d, "x"), os.path.join(d, "stop"),
+                                        os.path.join(d, "w"), sleep=lambda s: None), 0)
 
 
 if __name__ == "__main__":

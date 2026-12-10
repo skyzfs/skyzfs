@@ -35,15 +35,21 @@ on:
         description: "seconds the main course holds the writes"
         default: "900"
       env:
-        description: "variables for the script, NAME=VALUE separated by spaces (DATA_GB=64 AGE_ROUNDS=3 CONT_HOLD_S=90 ...)"
+        description: "variables for the script, NAME=VALUE separated by spaces (DATA_GB=64 AGE_ROUNDS=3 CHECK4=off CONT_HOLD_S=90 ...)"
         default: ""
+      runs:
+        description: "a JSON list of run numbers: each image runs once per number, on a machine of its own ([1,2,3] for three)"
+        default: '[1]'
   push:
     branches: ['skyzfs-testing*']
     paths:
       - .github/workflows/skyzfs-m38a-probes.yml
 
+# A push cancels the run of the push before it. Each dispatch is a group
+# of its own: dispatches with different inputs run side by side (in one
+# group a third would cancel the second while it waits).
 concurrency:
-  group: m38a-probes-${{ github.ref }}-${{ github.event_name }}
+  group: m38a-probes-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
@@ -51,17 +57,19 @@ permissions:
 
 jobs:
   probe:
-    name: held ${{ inputs.hold_s || '60' }} s, ${{ matrix.image }}
+    name: held ${{ inputs.hold_s || '60' }} s, ${{ matrix.image }}, run ${{ matrix.run }}
     runs-on: ${{ matrix.image }}
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+        run: ${{ fromJSON(inputs.runs || '[1]') }}
     env:
       COURSES: ${{ inputs.courses || 'main ctl' }}
       HOLD_S: ${{ inputs.hold_s || '60' }}
       PROBE_ENV: ${{ inputs.env || '' }}
+      RUNS: ${{ inputs.runs || '[1]' }}
     steps:
       - uses: actions/checkout@v6
       # While the names of the image's package mirrors do not resolve,
@@ -72,6 +80,7 @@ jobs:
         run: |
           [[ $COURSES =~ ^(main|ctl|continue)(\ (main|ctl|continue))*$ ]] || { echo "::error::courses are main, ctl and continue: '$COURSES'"; exit 64; }
           [[ $HOLD_S =~ ^[1-9][0-9]*$ ]] || { echo "::error::hold_s is a count of seconds: '$HOLD_S'"; exit 64; }
+          [[ $RUNS =~ ^\[[1-9][0-9]?(,\ ?[1-9][0-9]?)*\]$ ]] || { echo "::error::runs is a JSON list of run numbers: '$RUNS'"; exit 64; }
           [[ $PROBE_ENV =~ ^([A-Z][A-Z0-9_]*=[0-9A-Za-z._-]+( |$))*$ ]] || { echo "::error::env is NAME=VALUE separated by spaces: '$PROBE_ENV'"; exit 64; }
       - name: Probe (main, ctl)
         id: probe
@@ -88,7 +97,7 @@ jobs:
         run: |
           sudo chmod -R a+rX obs-out 2>/dev/null || true
           {
-            echo "## Writes held ${HOLD_S} s, reads let through, ${{ matrix.image }}"
+            echo "## Writes held ${HOLD_S} s, reads let through, ${{ matrix.image }}, run ${{ matrix.run }}"
             echo
             echo "| | |"
             echo "|---|---|"
@@ -98,7 +107,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: m38a-probes-${{ matrix.image }}
+          name: m38a-probes-${{ matrix.image }}-run${{ matrix.run }}
           path: obs-out/
           retention-days: 90
       # Last and alone: `continue` lets ZFS re-issue a write the device
@@ -112,7 +121,7 @@ jobs:
         run: |
           sudo chmod -R a+rX obs-continue 2>/dev/null || true
           {
-            echo "## zfs_deadman_failmode wait and continue, ${{ matrix.image }}"
+            echo "## zfs_deadman_failmode wait and continue, ${{ matrix.image }}, run ${{ matrix.run }}"
             echo
             echo "| | |"
             echo "|---|---|"
@@ -122,6 +131,6 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: ${{ always() && contains(env.COURSES, 'continue') }}
         with:
-          name: m38a-continue-${{ matrix.image }}
+          name: m38a-continue-${{ matrix.image }}-run${{ matrix.run }}
           path: obs-continue/
           retention-days: 90

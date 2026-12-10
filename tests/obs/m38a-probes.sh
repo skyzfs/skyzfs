@@ -34,9 +34,15 @@
 #         does not keep (primarycache=metadata, so every read reaches
 #         the device), a writer that dirties as fast as it can from
 #         FILL_AT_S into the hold, and the zpool and zfs commands of
-#         item 4, each under `lim`, from half the hold. ftrace records
-#         every write ZFS hands the held device (the groups' blocks and
-#         regions). Then a shorter hold, SHUT_HOLD_S, in which
+#         item 4, each under `lim`, from half the hold (CHECK4: `on`,
+#         the default; `off`, none; `scrub`, the scrub and the status
+#         after it alone). ftrace records every write ZFS hands the held
+#         device (the groups' blocks and regions); the zil kstat is read
+#         every 0.1 s (what of a group is the intent log's); a watcher
+#         writes where the reader waits whenever a read has not ended
+#         for 2 s. Then the control of check 1's resume: a short hold
+#         whose release is followed by a server that stays stopped
+#         CTLR_LATE_S. Then a shorter hold, SHUT_HOLD_S, in which
 #         postgres is stopped and the pool exported, as a shutdown
 #         would; then the pool is imported again, postgres checked and
 #         a scrub run.
@@ -90,6 +96,17 @@ CONT_HOLD_S=${CONT_HOLD_S:-150}
 SAMPLE_S=${SAMPLE_S:-5}
 DATA_GB=${DATA_GB:-16}
 COLD_MB=${COLD_MB:-2048}
+# Check 4's commands during the main hold: on (all of them), off (none:
+# the hold with no admin command), scrub (`zpool scrub` and the status
+# after it alone).
+CHECK4=${CHECK4:-on}
+case $CHECK4 in on|off|scrub) ;; *) echo "CHECK4 is on, off or scrub: $CHECK4" >&2; exit 64 ;; esac
+# The control of check 1's resume: writes held CTLR_HOLD_S under
+# pgbench, then the server stopped (SIGSTOP), the writes released, and
+# the server let go on CTLR_LATE_S later: work that resumes late after a
+# release, which pin1_resume must fail on.
+CTLR_HOLD_S=${CTLR_HOLD_S:-30}
+CTLR_LATE_S=${CTLR_LATE_S:-75}
 # Aging the main pool before the hold (0: a new pool): rounds of filling
 # a dataset to AGE_PCT of the device with files of random sizes and
 # deleting a random half of them.
@@ -99,7 +116,7 @@ AGE_PCT=${AGE_PCT:-50}
     || { echo "DATA_GB, AGE_ROUNDS and AGE_PCT are counts (AGE_PCT 1 to 99): $DATA_GB $AGE_ROUNDS $AGE_PCT" >&2; exit 64; }
 # Each course's limit, past the longest it takes when every `lim` in it
 # runs to its end; and the cleanup's.
-MAIN_LIM_S=${MAIN_LIM_S:-$(( WARM_S + HOLD_S + AFTER_S + SHUT_HOLD_S + 2400 + AGE_ROUNDS * 900 ))}
+MAIN_LIM_S=${MAIN_LIM_S:-$(( WARM_S + HOLD_S + AFTER_S + SHUT_HOLD_S + CTLR_HOLD_S + CTLR_LATE_S + 2600 + AGE_ROUNDS * 900 ))}
 CTL_LIM_S=${CTL_LIM_S:-$(( 4 * CTL_HOLD_S + 1200 ))}
 CONT_LIM_S=${CONT_LIM_S:-$(( 2 * CONT_HOLD_S + 1800 ))}
 CLEANUP_LIM_S=${CLEANUP_LIM_S:-900}
@@ -387,6 +404,8 @@ cleanup_body() {
     trace_off
     touch "$WORK/stop-all"
     pkill -x pgbench 2>/dev/null
+    # The control of check 1's resume stops the server; never leave it so.
+    pkill -CONT -x postgres 2>/dev/null
     local p n v
     if [ -r "$WORK/params.saved" ]; then
         while read -r n v; do pset "$n" "$v"; done < "$WORK/params.saved"
@@ -415,7 +434,7 @@ cleanup() {
     [ $? = 124 ] && rec hang_cleanup "HANG: the cleanup did not end within $cl s (left: ${LIMITED_LEFT:-none}); see hang-cleanup/"
     dmesg > "$OUT/dmesg.txt" 2>/dev/null
     local p
-    for p in "$OUT"/*.trace "$OUT"/*-timeline.txt "$OUT"/*-reads.tsv "$OUT"/*-fill.tsv "$OUT"/*-xtrace.txt; do [ -s "$p" ] && gzip -f "$p"; done
+    for p in "$OUT"/*.trace "$OUT"/*-timeline.txt "$OUT"/*-reads.tsv "$OUT"/*-fill.tsv "$OUT"/*-xtrace.txt "$OUT"/*-zil.txt; do [ -s "$p" ] && gzip -f "$p"; done
     chmod -R a+rX "$OUT"
 }
 trap cleanup EXIT
@@ -516,6 +535,8 @@ course() { # course limit_s
 # ------------------------------------------------------------ setup
 step "setup"
 rec kernel "$(uname -r) $(uname -m)"
+# Which cloud the runner is on (the kernel's flavour says it too: -azure, -aws).
+rec machine_cloud "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo unknown) / $(cat /sys/class/dmi/id/product_name 2>/dev/null || echo unknown)"
 # shellcheck disable=SC1091
 rec os "$(. /etc/os-release && echo "$PRETTY_NAME")"
 rec machine "$(nproc) CPUs, $(awk '/MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo), work on $(df -h --output=source,size,avail "$WORK" | tail -n 1 | tr -s ' ')"
@@ -627,7 +648,7 @@ wait_pid() { # pid seconds: the exit status, or 124 when still there
 }
 
 main_course() {
-    local pool=m38a mnt=$WORK/mnt/m38a slog T0 H0 H1 E PGEND tl rc mark pglines pgstop fill_err pg_err s
+    local pool=m38a mnt=$WORK/mnt/m38a slog T0 H0 H1 E tl rc mark pglines pgstop fill_err pg_err s
     step "main: the pool"
     mkdev main "$DATA_GB" || { rec main_setup "FAILED: the held device"; return 1; }
     rec main_data_gb "$DATA_GB"
@@ -681,6 +702,15 @@ main_course() {
     rm -f "$WORK/main-reader.stop" "$WORK/main-fill.stop"
     "${P[@]}" reader "$mnt/cold/cold.bin" "$OUT/main-reads.tsv" "$WORK/main-reader.stop" &
     local READER=$!
+    # The intent log's counters every 0.1 s: what of a group's writes are
+    # its blocks. Where the reader waits whenever a read has not ended for
+    # 2 s (the read held 362 s in run 48491172335, 26.04-arm).
+    rm -f "$WORK/main-zil.stop"
+    "${P[@]}" zilsampler /proc/spl/kstat/zfs/zil "$OUT/main-zil.txt" "$WORK/main-zil.stop" > /dev/null &
+    local ZILS=$!
+    "${P[@]}" watchreader /proc "$READER" "$OUT/main-reads.tsv" "$WORK/main-reader.stop" "$OUT/reader-watch" \
+        > "$OUT/reader-watch.count" 2>&1 &
+    local WATCH=$!
     T0=$(now)
     # Long enough for any hold (the commands of check 4 can make it run
     # past HOLD_S); stopped AFTER_S after the release.
@@ -705,26 +735,33 @@ main_course() {
     local FILLER=$!
     until_t "$(awk -v t="$H0" -v w="$CMD_AT_S" 'BEGIN { printf "%.3f", t + w }')"
 
-    step "main: commands during the hold (check 4)"
+    step "main: commands during the hold (check 4: $CHECK4)"
     local cf=$OUT/main-cmds.tsv
     printf 'name\tneeds_sync\tbegan\tran\trc\toutcome\tgone\n' > "$cf"
-    runc "$cf" status 0 "$CMD_LIM_S" zpool status -p "$pool"
-    runc "$cf" list 0 "$CMD_LIM_S" zfs list -r -p "$pool"
-    runc "$cf" get 0 "$CMD_LIM_S" zpool get -p all "$pool"
-    runc "$cf" set 1 "$CMD_LIM_S" zfs set org.skyzfs:held=1 "$pool/misc"
-    runc "$cf" snapshot 1 "$CMD_LIM_S" zfs snapshot "$pool/misc@held"
-    runc "$cf" create 1 "$CMD_LIM_S" zfs create "$pool/heldnew"
-    runc "$cf" sync 1 "$CMD_LIM_S" zpool sync "$pool"
-    # A zpool status after each command that may keep a lock every pool
-    # command takes: the first one that does not return names it.
-    runc "$cf" status_after_sync 0 "$CMD_LIM_S" zpool status -p "$pool"
-    runc "$cf" scrub 0 "$CMD_LIM_S" zpool scrub "$pool"
-    runc "$cf" status_after_scrub 0 "$CMD_LIM_S" zpool status -p "$pool"
-    runc "$cf" scrubstop 0 "$CMD_LIM_S" zpool scrub -s "$pool"
-    runc "$cf" status_after_scrubstop 0 "$CMD_LIM_S" zpool status -p "$pool"
-    runc "$cf" clear 0 "$CMD_LIM_S" zpool clear "$pool"
-    runc "$cf" status_after_clear 0 "$CMD_LIM_S" zpool status -p "$pool"
-    runc "$cf" sync_other 0 "$CMD_LIM_S" sync
+    rec main_check4 "$CHECK4"
+    if [ "$CHECK4" = scrub ]; then
+        runc "$cf" scrub 0 "$CMD_LIM_S" zpool scrub "$pool"
+        runc "$cf" status_after_scrub 0 "$CMD_LIM_S" zpool status -p "$pool"
+    fi
+    if [ "$CHECK4" = on ]; then
+        runc "$cf" status 0 "$CMD_LIM_S" zpool status -p "$pool"
+        runc "$cf" list 0 "$CMD_LIM_S" zfs list -r -p "$pool"
+        runc "$cf" get 0 "$CMD_LIM_S" zpool get -p all "$pool"
+        runc "$cf" set 1 "$CMD_LIM_S" zfs set org.skyzfs:held=1 "$pool/misc"
+        runc "$cf" snapshot 1 "$CMD_LIM_S" zfs snapshot "$pool/misc@held"
+        runc "$cf" create 1 "$CMD_LIM_S" zfs create "$pool/heldnew"
+        runc "$cf" sync 1 "$CMD_LIM_S" zpool sync "$pool"
+        # A zpool status after each command that may keep a lock every pool
+        # command takes: the first one that does not return names it.
+        runc "$cf" status_after_sync 0 "$CMD_LIM_S" zpool status -p "$pool"
+        runc "$cf" scrub 0 "$CMD_LIM_S" zpool scrub "$pool"
+        runc "$cf" status_after_scrub 0 "$CMD_LIM_S" zpool status -p "$pool"
+        runc "$cf" scrubstop 0 "$CMD_LIM_S" zpool scrub -s "$pool"
+        runc "$cf" status_after_scrubstop 0 "$CMD_LIM_S" zpool status -p "$pool"
+        runc "$cf" clear 0 "$CMD_LIM_S" zpool clear "$pool"
+        runc "$cf" status_after_clear 0 "$CMD_LIM_S" zpool status -p "$pool"
+        runc "$cf" sync_other 0 "$CMD_LIM_S" sync
+    fi
     until_t "$(awk -v t="$H0" -v w="$HOLD_S" 'BEGIN { printf "%.3f", t + w }')"
 
     step "main: the release"
@@ -763,11 +800,16 @@ main_course() {
         wait "$PGB"; rc=$?
         rec main_pgbench_end "ended by itself before the probe stopped it, status $rc"
     fi
-    PGEND=$(now)
     touch "$WORK/main-reader.stop"
     wait_pid "$READER" 60 > /dev/null
+    wait_pid "$WATCH" 60 > /dev/null
     sampler_off "$WORK/main-sampler.stop"
+    # The txgs kstat whole, once more: the rows of the groups that
+    # committed after the sampler's last look.
+    { echo "@@ $(now) txgs"; lim 10 cat "/proc/spl/kstat/zfs/$pool/txgs"; } >> "$tl" 2>&1
     trace_off
+    touch "$WORK/main-zil.stop"
+    wait_pid "$ZILS" 30 > /dev/null
     klog_rec "$mark" main_ "$OUT/main-klog.txt"
 
     step "main: what was measured"
@@ -793,26 +835,79 @@ main_course() {
     rec main_effects "set: $(lim 30 zfs get -H -o value org.skyzfs:held "$pool/misc" 2>&1); snapshot: $(lim 30 zfs list -H -o name "$pool/misc@held" 2>&1); create: $(lim 30 zfs list -H -o name "$pool/heldnew" 2>&1); scan: $(lim 30 zpool status "$pool" | sed -n 's/^ *scan: //p' | head -c 160)"
     if [ -s "$OUT/main-bio.trace" ]; then
         "${P[@]}" groups "$OUT/main-bio.trace" "$H0" "$H1" "$OUT/main-groups.tsv" | recall main_
+        # Each group against its txg's dirty data and the intent log's
+        # blocks on the held device.
+        "${P[@]}" cost "$OUT/main-bio.trace" "$tl" "$OUT/main-zil.txt" "$H0" "$H1" "$OUT/main-cost.tsv" | recall main_
     else
         rec main_groups "no trace"
     fi
+    # Where the writers stopped against zfs_dirty_data_max.
+    local dmax
+    dmax=$(param zfs_dirty_data_max)
+    rec main_dirty_max_mib "$(awk -v d="$dmax" 'BEGIN { printf "%.0f", d / 1048576 }')"
+    rec main_stall_over_dirty_max "$(awk -F'\t' -v d="$dmax" '$1 == "main_anon_max_mib" { v = $2 } END { if (v == "" || v == "-" || d + 0 == 0) print "-"; else printf "%.2f", v * 1048576 / d }' "$R")"
+    "${P[@]}" readerwatch "$OUT/reader-watch/reader-watch.tsv" "$H0" "$H1" 2>/dev/null | recall main_ \
+        || rec main_reader_stalls "- (no watch)"
     pin main_ app pin1_app
     pin main_ pool pin1_pool
     pin main_ resume pin1_resume
     pin main_ reads pin2_reads
     pin main_ nocommit pin3_nocommit
-    pin main_ status pin4_status
-    pin main_ waited pin4_waited
-    pin main_ ended pin4_ended
-    # The control of pin1_resume, planted in what the judge reads: the
-    # same pgbench run with the release moved to the end of it, so that
-    # no work follows it.
-    "${P[@]}" pgbench "$OUT/main-pgbench.err" "$rc" "$T0" "$H0" "$PGEND" "$PGEND" | recall ctl_resume_
-    rec ctl_resume_resume_s "$(awk -F'\t' '$1 == "ctl_resume_pg_resume_s" { v = $2 } END { print v }' "$R")"
-    ctl ctl_resume_ resume ctl1_resume_caught
+    if [ "$CHECK4" = on ]; then
+        pin main_ status pin4_status
+        pin main_ waited pin4_waited
+        pin main_ ended pin4_ended
+    else
+        for s in pin4_status pin4_waited pin4_ended; do rec "$s" "SKIPPED: check 4's commands not run (CHECK4=$CHECK4)"; done
+    fi
+    resume_control "$pool"
 
     shutdown_course "$pool" "$mnt" "$slog"
     return 0
+}
+
+# The control of pin1_resume: work that resumes late after a release.
+# Writes held CTLR_HOLD_S under pgbench; then the server is stopped
+# (SIGSTOP to every postgres process), and a progress interval later
+# the writes are released: H1, the release the judge is told about. The
+# server is let go on CTLR_LATE_S after H1 (H2). pgbench commits nothing
+# from the stop to H2, so the first interval with work in it ends about
+# CTLR_LATE_S after H1, and pin1_resume must fail on that measurement
+# (a control caught for want of one is MISSED). The same run judged at
+# H2 must pass: that is what shows the pin's failure is the late
+# resume's and not a pgbench that never came back.
+resume_control() { # pool
+    local T0 H0 H1 H2 E rc
+    step "control of check 1's resume: the server let go ${CTLR_LATE_S} s after the release"
+    pgbench_bg $(( 20 + CTLR_HOLD_S + CTLR_LATE_S + 3600 )) "$OUT/ctlr-pgbench.out" "$OUT/ctlr-pgbench.err"
+    local PGB=$PGB_PID
+    T0=$(now)
+    sleep 20
+    H0=$(now)
+    rec ctlr_hold_begin_s "$(retable main "$(table main 0 "$FOREVER_MS")")"
+    sleep "$CTLR_HOLD_S"
+    pkill -STOP -x postgres
+    rec ctlr_server_stopped "$(pgrep -c -x postgres) postgres processes stopped"
+    # Past one progress interval (5 s), so that no interval that ends
+    # after H1 holds a transaction from before the stop.
+    sleep 6
+    H1=$(now)
+    rec ctlr_release_s "$(retable main "$(table main 0 0)")"
+    sleep "$CTLR_LATE_S"
+    pkill -CONT -x postgres
+    H2=$(now)
+    rec ctlr_late_s "$(sub "$H2" "$H1")"
+    sleep 30
+    E=$(now)
+    pkill -TERM -x pgbench
+    wait_pid "$PGB" 60 > /dev/null; rc=$?
+    [ "$rc" = 143 ] && rc=0
+    "${P[@]}" pgbench "$OUT/ctlr-pgbench.err" "$rc" "$T0" "$H0" "$H1" "$E" | recall ctl_resume_
+    rec ctl_resume_resume_s "$(awk -F'\t' '$1 == "ctl_resume_pg_resume_s" { v = $2 } END { print v }' "$R")"
+    ctl ctl_resume_ resume ctl1_resume_caught
+    "${P[@]}" pgbench "$OUT/ctlr-pgbench.err" "$rc" "$T0" "$H0" "$H2" "$E" | recall ctl_resume_true_
+    rec ctl_resume_true_resume_s "$(awk -F'\t' '$1 == "ctl_resume_true_pg_resume_s" { v = $2 } END { print v }' "$R")"
+    pin ctl_resume_true_ resume ctl1_resume_valid
 }
 
 shutdown_course() { # pool mnt slog
@@ -900,6 +995,11 @@ ctl_course() {
     sampler_on "$pool" ctl "$tl" "$WORK/ctl-sampler.stop"
     "${P[@]}" reader "$mnt/cold/cold.bin" "$OUT/ctl-rh-reads.tsv" "$WORK/ctl-reader.stop" &
     READER=$!
+    # The watcher of the main course's reader, on a read held for sure:
+    # it must see the stall and say where the reader waits.
+    "${P[@]}" watchreader /proc "$READER" "$OUT/ctl-rh-reads.tsv" "$WORK/ctl-reader.stop" "$OUT/ctl-rh-watch" \
+        > /dev/null 2>&1 &
+    local WATCH=$!
     sleep 10
     H0=$(now)
     rec ctl_rh_hold_begin_s "$(retable ctl "$(table ctl "$FOREVER_MS" "$FOREVER_MS")")"
@@ -909,7 +1009,12 @@ ctl_course() {
     sleep 5
     touch "$WORK/ctl-reader.stop"
     wait_pid "$READER" 60 > /dev/null
+    wait_pid "$WATCH" 60 > /dev/null
     sampler_off "$WORK/ctl-sampler.stop"
+    # From a second before: the read that is held began before the table
+    # that holds it was in place.
+    "${P[@]}" readerwatch "$OUT/ctl-rh-watch/reader-watch.tsv" "$(awk -v t="$H0" 'BEGIN { printf "%.3f", t - 1 }')" "$H1" 2>/dev/null | recall ctl_rh_
+    ctl ctl_rh_ nostall ctl2_watch_caught
     "${P[@]}" reads "$OUT/ctl-rh-reads.tsv" "$(awk -v t="$H0" 'BEGIN { printf "%.3f", t + 5 }')" "$H1" | recall ctl_rh_
     "${P[@]}" timeline "$tl" "$H0" "$H1" | grep -E '^dev_reads' | recall ctl_rh_
     ctl ctl_rh_ reads ctl2_reads_caught
