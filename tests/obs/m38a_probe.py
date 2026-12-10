@@ -13,10 +13,11 @@ Every time is in seconds since the epoch unless said otherwise.
         EVERY_S seconds (0.01), until STOPFILE exists. One line a read:
             T0  SECONDS  ERR        ERR is 0, an errno, or "short"
 
-    m38a_probe.py filler FILE LOG STOPFILE [CHUNK [LIMIT [FSYNC_EVERY]]]
+    m38a_probe.py filler FILE LOG STOPFILE [CHUNK [LIMIT [FSYNC_EVERY [PAUSE_S]]]]
         Write CHUNK bytes (1 MiB) at a time at the end of FILE until
         STOPFILE exists or LIMIT bytes (6 GiB) went in; with
-        FSYNC_EVERY > 0, fsync after every FSYNC_EVERY-th write. A
+        FSYNC_EVERY > 0, fsync after every FSYNC_EVERY-th write; with
+        PAUSE_S, sleep that long after each write. A
         write or fsync that fails is a line and the writer goes on half
         a second later. One line a write:
             T0  SECONDS  BYTES  TOTAL  ERR
@@ -115,7 +116,7 @@ def pattern(chunk):
     return random.Random(FILLER_SEED).randbytes(chunk)
 
 
-def filler(path, log, stopfile, chunk=MIB, limit=6 << 30, fsync_every=0):
+def filler(path, log, stopfile, chunk=MIB, limit=6 << 30, fsync_every=0, pause=0.0):
     buf = pattern(chunk)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     total = 0
@@ -136,6 +137,8 @@ def filler(path, log, stopfile, chunk=MIB, limit=6 << 30, fsync_every=0):
             out.write("%.6f\t%.6f\t%d\t%d\t%s\n" % (t0, now() - t0, n, total, err))
             if err:
                 time.sleep(0.5)
+            elif pause:
+                time.sleep(pause)
     os.close(fd)
 
 
@@ -363,7 +366,9 @@ def status(lines):
 
 def timeline(text, h0, h1, grace=15.0):
     secs = sections(text)
-    dirty = []  # (t, bytes in groups not committed)
+    anon = []  # (t, arcstats anon_size: dirty data not yet written)
+    arc_c = []  # (t, arcstats c)
+    largest = None  # (nwritten, txg, ndirty) of a committed group, from the kstat
     tx = []  # (t, dmu_tx dict)
     infl = []  # (t, reads, writes)
     dstat = []  # (t, read ios, write ios)
@@ -379,8 +384,9 @@ def timeline(text, h0, h1, grace=15.0):
     for t, name, lines in secs:
         if name == "txgs":
             rows = txg_rows(lines)
-            if rows:
-                dirty.append((t, sum(nd for _, st, nd, _ in rows if st != "C")))
+            for txg, st, nd, nw in rows:
+                if st == "C" and (largest is None or nw > largest[0]):
+                    largest = (nw, txg, nd)
             done = [txg for txg, st, _nd, _nw in rows if st == "C"]
             if rows:
                 txg_samples.append((t, max(done, default=-1)))
@@ -388,6 +394,12 @@ def timeline(text, h0, h1, grace=15.0):
                 committed_at.setdefault(txg, t)
         elif name == "dmu_tx":
             tx.append((t, kstat_named(lines)))
+        elif name == "arc":
+            k = kstat_named(lines)
+            if "anon_size" in k:
+                anon.append((t, k["anon_size"]))
+            if "c" in k:
+                arc_c.append((t, k["c"]))
         elif name == "dm_inflight":
             f = " ".join(lines).split()
             if len(f) >= 2:
@@ -427,7 +439,7 @@ def timeline(text, h0, h1, grace=15.0):
                 best = s
         return best or (series[0] if series else None)
 
-    hold_dirty = [d for t, d in dirty if h0 <= t <= h1]
+    hold_anon = [d for t, d in anon if h0 <= t <= h1]
     # The groups committed while the writes were held: newer than the
     # newest committed at the last sample by h0 + grace, and read as
     # committed by h1. The grace lets a group whose writes all ended
@@ -435,18 +447,24 @@ def timeline(text, h0, h1, grace=15.0):
     ref = [x for x in txg_samples if x[0] <= h0 + grace]
     ref_t, base = ref[-1] if ref else (h0 + grace, -1)
     in_hold = sorted(txg for txg, t in committed_at.items() if ref_t < t <= h1 and txg > base)
-    out = [("dirty_max_mib", fmt(max(hold_dirty) / MIB if hold_dirty else None))]
+    c0 = at(arc_c, h0)
+    out = [("anon_max_mib", fmt(max(hold_anon) / MIB if hold_anon else None)),
+           ("arc_c_at_hold_mib", fmt(c0[1] / MIB if c0 else None)),
+           ("largest_group_kstat", "-" if largest is None else "txg %d: %.1f MiB written, %.1f MiB dirty" % (
+               largest[1], largest[0] / MIB, largest[2] / MIB))]
     tx0 = at(tx, h0)
     tx1 = at(tx, h1)
     for k in ("dmu_tx_dirty_throttle", "dmu_tx_dirty_delay", "dmu_tx_dirty_over_max",
-              "dmu_tx_delay", "dmu_tx_suspended", "dmu_tx_error"):
+              "dmu_tx_delay", "dmu_tx_memory_reserve", "dmu_tx_memory_reclaim", "dmu_tx_group",
+              "dmu_tx_wrlog_delay", "dmu_tx_suspended", "dmu_tx_error"):
         if tx0 and tx1 and k in tx0[1] and k in tx1[1]:
             out.append((k.replace("dmu_tx_", "tx_"), str(tx1[1][k] - tx0[1][k])))
         else:
             out.append((k.replace("dmu_tx_", "tx_"), "-"))
-    # The dirty data when the throttle first counted, during the hold.
+    # The dirty data when each throttle first counted, during the hold.
     for k, name in (("dmu_tx_dirty_delay", "dirty_at_first_delay_mib"),
-                    ("dmu_tx_dirty_over_max", "dirty_at_over_max_mib")):
+                    ("dmu_tx_dirty_over_max", "dirty_at_over_max_mib"),
+                    ("dmu_tx_memory_reserve", "dirty_at_memory_reserve_mib")):
         first = None
         if tx0 and k in tx0[1]:
             base = tx0[1][k]
@@ -454,7 +472,7 @@ def timeline(text, h0, h1, grace=15.0):
                 if h0 <= t <= h1 and d.get(k, base) > base:
                     first = t
                     break
-        d = at(dirty, first) if first is not None else None
+        d = at(anon, first) if first is not None else None
         out.append((name, fmt(d[1] / MIB if d else None)))
         out.append((name.replace("_mib", "_s").replace("dirty_at_", "t_"),
                     fmt(None if first is None else first - h0)))
@@ -464,7 +482,9 @@ def timeline(text, h0, h1, grace=15.0):
     d0 = at(dstat, h0)
     d1 = at(dstat, h1)
     out.append(("dev_reads", str(d1[1] - d0[1]) if d0 and d1 else "-"))
-    out.append(("dev_writes_done", str(d1[2] - d0[2]) if d0 and d1 else "-"))
+    # Writes that completed while held: from the grace on.
+    g0 = at(dstat, h0 + grace)
+    out.append(("dev_writes_done", str(d1[2] - g0[2]) if g0 and d1 and g0[0] <= d1[0] else "-"))
     out.append(("txgs_committed", str(len(in_hold))))
     out.append(("txgs_committed_list", ",".join(map(str, in_hold[:10])) or "-"))
     out.append(("vdev_states", " ".join(sorted(states)) or "-"))
@@ -606,15 +626,15 @@ def group_summary(gs, h0, h1, lost, discards, flushes):
         out.append(("open_at_hold", "-"))
     queued = sum(g.held_writes for g in gs)
     out.append(("writes_queued_in_hold", str(queued)))
-    # The groups that were in flight: those that ended within a minute
-    # after the release, the first of them included.
-    flight = [g for g in done if h1 <= g.end <= h1 + 60]
-    out.append(("after_release_groups", str(len(flight))))
-    for i, g in enumerate(flight[:3]):
+    # The groups in flight at the release: ZFS keeps at most three
+    # (syncing, quiesced, open), so the first three to end after it; the
+    # last of them goes on taking writes after the release.
+    flight = [g for g in done if g.end >= h1][:3]
+    for i, g in enumerate(flight):
         out.append(("after_release_%d" % (i + 1), desc(g)))
     if flight:
         regions = set().union(*(g.regions for g in flight))
-        blocks = sum(len(g.blocks) for g in flight)
+        blocks = len(set().union(*(g.blocks for g in flight)))
         out.append(("in_flight_union", "%d regions of 4 MiB (%d MiB), %d blocks of 4 KiB (%.1f MiB)" % (
             len(regions), len(regions) * 4, blocks, blocks * BLOCK / MIB)))
     out.append(("after_hold", str(len(after))))
@@ -793,7 +813,7 @@ def main(argv):
     if cmd == "reader":
         reader(a[0], a[1], a[2], *(float(x) for x in a[3:4]), *(int(x) for x in a[4:5]))
     elif cmd == "filler":
-        filler(a[0], a[1], a[2], *(int(x) for x in a[3:6]))
+        filler(a[0], a[1], a[2], *(int(x) for x in a[3:6]), *(float(x) for x in a[6:7]))
     elif cmd == "verify":
         print(verify(a[0], *(int(x) for x in a[1:2])))
     elif cmd == "reads":

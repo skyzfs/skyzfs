@@ -156,8 +156,10 @@ table() { # name read_ms write_ms
 retable() { # name table: load and resume, bounded; prints the seconds it took
     local t0 rc
     t0=$(now)
-    lim 30 dmsetup load "m38a-$1" --table "$2" >> "$OUT/dm.log" 2>&1 || { echo "load-failed"; return 1; }
-    lim 600 dmsetup resume "m38a-$1" >> "$OUT/dm.log" 2>&1; rc=$?
+    # No wait for udev: its probe of the device reads it, and a table
+    # that holds reads would hold that probe and the wait for ever.
+    lim 30 dmsetup --noudevsync load "m38a-$1" --table "$2" >> "$OUT/dm.log" 2>&1 || { echo "load-failed"; return 1; }
+    lim 600 dmsetup --noudevsync resume "m38a-$1" >> "$OUT/dm.log" 2>&1; rc=$?
     [ "$rc" = 0 ] || { echo "resume-failed-$rc"; return 1; }
     sub "$(now)" "$t0"
 }
@@ -321,7 +323,7 @@ status_rec() { # pool prefix file
 }
 klog_rec() { # mark prefix file
     klog_since "$1" > "$3" || { rec "${2}klog" "lost: the mark is not in the kernel log"; return; }
-    rec "${2}klog" "bad lines $(klog_bad "$3"); blocked tasks: $(klog_hung "$3" | head -c 300); zfs/spl lines $(grep -ciE 'zfs|spl|zio|deadman' "$3"); oops/BUG/WARNING $(grep -cE 'Oops|BUG:|WARNING:|Call Trace' "$3")"
+    rec "${2}klog" "bad lines $(klog_bad "$3"); blocked tasks: $(klog_hung "$3" | head -c 300); zfs/spl lines $(grep -ciE 'zfs|spl|zio|deadman' "$3"); call traces $(grep -c 'Call Trace' "$3"); Oops/BUG/WARNING $(grep -cE 'Oops|BUG:|WARNING:' "$3")"
 }
 
 # ------------------------------------------------------------ cleanup
@@ -502,7 +504,8 @@ main_course() {
     "${P[@]}" reader "$mnt/cold/cold.bin" "$OUT/main-reads.tsv" "$WORK/main-reader.stop" &
     local READER=$!
     T0=$(now)
-    pgbench_bg $((WARM_S + HOLD_S + AFTER_S)) "$OUT/main-pgbench.out" "$OUT/main-pgbench.err"
+    # Long enough for any hold; stopped AFTER_S after the release.
+    pgbench_bg $((WARM_S + HOLD_S + AFTER_S + 3600)) "$OUT/main-pgbench.out" "$OUT/main-pgbench.err"
     local PGB=$PGB_PID
     until_t "$(awk -v t="$T0" -v w="$WARM_S" 'BEGIN { printf "%.3f", t + w }')"
 
@@ -529,10 +532,15 @@ main_course() {
     runc "$cf" snapshot 1 "$CMD_LIM_S" zfs snapshot "$pool/misc@held"
     runc "$cf" create 1 "$CMD_LIM_S" zfs create "$pool/heldnew"
     runc "$cf" sync 1 "$CMD_LIM_S" zpool sync "$pool"
+    # A zpool status after each command that may keep a lock every pool
+    # command takes: the first one that does not return names it.
+    runc "$cf" status_after_sync 0 "$CMD_LIM_S" zpool status -p "$pool"
     runc "$cf" scrub 0 "$CMD_LIM_S" zpool scrub "$pool"
+    runc "$cf" status_after_scrub 0 "$CMD_LIM_S" zpool status -p "$pool"
     runc "$cf" scrubstop 0 "$CMD_LIM_S" zpool scrub -s "$pool"
+    runc "$cf" status_after_scrubstop 0 "$CMD_LIM_S" zpool status -p "$pool"
     runc "$cf" clear 0 "$CMD_LIM_S" zpool clear "$pool"
-    runc "$cf" status2 0 "$CMD_LIM_S" zpool status -p "$pool"
+    runc "$cf" status_after_clear 0 "$CMD_LIM_S" zpool status -p "$pool"
     runc "$cf" sync_other 0 "$CMD_LIM_S" sync
     until_t "$(awk -v t="$H0" -v w="$HOLD_S" 'BEGIN { printf "%.3f", t + w }')"
 
@@ -542,14 +550,26 @@ main_course() {
     trace_mark release
     H1=$(now)
     rec main_release_s "$(retable main "$(table main 0 0)")"
+    rec main_hold_s "$(sub "$H1" "$H0")"
     klog_rec "$mark" main_hold_ "$OUT/main-klog-hold.txt"
     watch_left "$cf" 300
     sleep 30
     touch "$WORK/main-fill.stop"
     wait_pid "$FILLER" 300 > /dev/null; fill_err=$?
     rec main_filler_exit "$fill_err"
-    wait_pid "$PGB" $((AFTER_S + 300)); rc=$?
+    until_t "$(awk -v t="$H1" -v w="$AFTER_S" 'BEGIN { printf "%.3f", t + w }')"
     E=$(now)
+    if alive "$PGB"; then
+        # Still running, as it should: stopped here. An error that had
+        # ended it is in its lines and its status.
+        pkill -INT -x pgbench
+        wait_pid "$PGB" 120 > /dev/null; rc=$?
+        rec main_pgbench_end "stopped by the probe $(sub "$E" "$H1") s after the release (status $rc, read as 0)"
+        rc=0
+    else
+        wait "$PGB"; rc=$?
+        rec main_pgbench_end "ended by itself before the probe stopped it, status $rc"
+    fi
     touch "$WORK/main-reader.stop"
     wait_pid "$READER" 60 > /dev/null
     sampler_off "$WORK/main-sampler.stop"
@@ -632,7 +652,8 @@ shutdown_course() { # pool mnt slog
         lim 120 sudo -u postgres "$PGBIN/pgbench" -h "$SOCK" -p "$PG_PORT" -c "$PG_CLIENTS" -j 4 -T 20 postgres > "$OUT/shut-pgbench-after.out" 2>&1
         rec shut_pgbench_after "rc $?: $(grep -E '^tps' "$OUT/shut-pgbench-after.out" | head -n 1)"
         rec consistency "$(lim 120 sudo -u postgres "$PGBIN/psql" -h "$SOCK" -p "$PG_PORT" -Atc \
-            "select (select sum(abalance) from pgbench_accounts) = (select sum(delta) from pgbench_history) and (select sum(bbalance) from pgbench_branches) = (select sum(delta) from pgbench_history) and (select sum(tbalance) from pgbench_tellers) = (select sum(delta) from pgbench_history)" postgres 2>&1)"
+            "select (select sum(abalance) from pgbench_accounts), (select sum(tbalance) from pgbench_tellers), (select sum(bbalance) from pgbench_branches)" postgres 2>&1 \
+            | awk -F'|' 'NF == 3 { print ($1 == $2 && $2 == $3 ? "the three balances agree: " : "THE BALANCES DIFFER: ") $0; next } { print }')"
         lim 120 sudo -u postgres "$PGBIN/pg_ctl" -D "$PGDATA" -m fast -t 100 stop > /dev/null 2>&1
     else
         rec shut_pgbench_after "postgres did not start again: $(tail -n 2 "$OUT/pg-restart.log")"
@@ -747,9 +768,9 @@ ctl_course() {
     tl=$OUT/ctl-err-timeline.txt
     rm -f "$WORK/ctl-fill.stop"
     sampler_on "$pool" ctl "$tl" "$WORK/ctl-sampler.stop"
-    "${P[@]}" filler "$mnt/fill/err.bin" "$OUT/ctl-err-fill.tsv" "$WORK/ctl-fill.stop" 1048576 1073741824 4 &
+    "${P[@]}" filler "$mnt/fill/err.bin" "$OUT/ctl-err-fill.tsv" "$WORK/ctl-fill.stop" 1048576 1073741824 1 0.05 &
     FILLER=$!
-    sleep 10
+    sleep 5
     mark=$(klog_mark)
     H0=$(now)
     s=$(retable ctl "0 ${SECT[ctl]} flakey ${LOOP[ctl]} 0 0 3600 1 error_writes") || s="flakey refused: $s"

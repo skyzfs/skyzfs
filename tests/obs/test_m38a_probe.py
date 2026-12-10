@@ -119,11 +119,16 @@ def txgs(rows):
     return head + "".join("%d 1 %s %d 0 %d 0 0 1 1 1 1\n" % r for r in rows)
 
 
-def dmu_tx(delay, over, throttle=0):
+def dmu_tx(delay, over, throttle=0, reserve=0):
     return ("13 1 0x01 13 3536 1 1\nname type data\n"
             "dmu_tx_assigned 4 100\ndmu_tx_delay 4 0\ndmu_tx_error 4 0\ndmu_tx_suspended 4 0\n"
+            "dmu_tx_memory_reserve 4 %d\n"
             "dmu_tx_dirty_throttle 4 %d\ndmu_tx_dirty_delay 4 %d\ndmu_tx_dirty_over_max 4 %d\n"
-            % (throttle, delay, over))
+            % (reserve, throttle, delay, over))
+
+
+def arc(anon, c=4096 * MIB):
+    return "c 4 %d\nsize 4 %d\nanon_size 4 %d\n" % (c, c, anon)
 
 
 STATUS = """  pool: m38a
@@ -156,24 +161,32 @@ class TimelineTests(unittest.TestCase):
         out += sample(95, "dmu_tx", dmu_tx(0, 0))
         out += sample(95, "dm_inflight", "0 0")
         out += sample(95, "dm_stat", "100 0 800 0 50 0 400 0 0 0 0")
+        out += sample(95, "arc", arc(10 * MIB, 2048 * MIB))
+        out += sample(110, "dm_stat", "150 0 1200 0 60 0 480 0 0 0 0")
         out += sample(130, "txgs", txgs([(10, "C", 5 * MIB, 6 * MIB), (11, "S", 4 * MIB, 0),
                                           (12, "Q", 300 * MIB, 0), (13, "O", 700 * MIB, 0)]))
-        out += sample(130, "dmu_tx", dmu_tx(7, 0))
+        out += sample(130, "dmu_tx", dmu_tx(7, 0, 0, 3))
+        out += sample(130, "arc", arc(1004 * MIB))
+
         out += sample(130, "dm_inflight", "0 12")
         out += sample(130, "status", status_text(slow=3))
         out += sample(130, "events", "42")
         rows = [(10, "C", 5 * MIB, 6 * MIB), (11, "C" if commit_in_hold else "S", 4 * MIB, 0),
                 (12, "Q", 300 * MIB, 0), (13, "O", 1200 * MIB, 0)]
         out += sample(190, "txgs", txgs(rows))
-        out += sample(190, "dmu_tx", dmu_tx(20, 5, 1))
+        out += sample(190, "dmu_tx", dmu_tx(20, 5, 1, 3))
+        out += sample(190, "arc", arc(1504 * MIB))
         out += sample(190, "dm_inflight", "1 20")
-        out += sample(190, "dm_stat", "180 0 1440 0 50 0 400 0 0 0 0")
+        out += sample(190, "dm_stat", "180 0 1440 0 60 0 480 0 0 0 0")
         out += sample(210, "status", status_text(werr=0, slow=9, vstate="DEGRADED"))
         return out
 
     def test_a_hold_that_held(self):
         k = kv(m.timeline(self.held(), 100, 200))
-        self.assertEqual(k["dirty_max_mib"], "1504.0")
+        self.assertEqual(k["anon_max_mib"], "1504.0")
+        self.assertEqual(k["arc_c_at_hold_mib"], "2048.0")
+        self.assertEqual(k["largest_group_kstat"], "txg 10: 6.0 MiB written, 5.0 MiB dirty")
+        self.assertEqual((k["tx_memory_reserve"], k["dirty_at_memory_reserve_mib"]), ("3", "1004.0"))
         self.assertEqual(k["tx_dirty_delay"], "20")
         self.assertEqual(k["tx_dirty_over_max"], "5")
         self.assertEqual(k["dirty_at_first_delay_mib"], "1004.0")
@@ -181,6 +194,7 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(k["dirty_at_over_max_mib"], "1504.0")
         self.assertEqual(k["inflight_writes_max"], "20")
         self.assertEqual(k["dev_reads"], "80")
+        # Ten writes ended before the grace was over, none after.
         self.assertEqual(k["dev_writes_done"], "0")
         self.assertEqual(k["txgs_committed"], "0")
         self.assertEqual(k["vdev_states"], "loop5=ONLINE m38a-main=ONLINE m38a=ONLINE")
@@ -211,7 +225,7 @@ class TimelineTests(unittest.TestCase):
 
     def test_an_empty_file_measures_nothing(self):
         k = kv(m.timeline("", 100, 200))
-        self.assertEqual((k["dirty_max_mib"], k["dev_reads"], k["inflight_writes_max"]), ("-", "-", "-"))
+        self.assertEqual((k["anon_max_mib"], k["dev_reads"], k["inflight_writes_max"]), ("-", "-", "-"))
 
 
 class StatusTests(unittest.TestCase):
@@ -276,7 +290,9 @@ class GroupsTests(unittest.TestCase):
         self.assertEqual(k["open_at_hold_before"], "1 writes, 256 blocks of 4 KiB, 1 regions of 4 MiB")
         self.assertEqual(k["open_at_hold_held"], "2 writes into 2 regions of 4 MiB")
         self.assertEqual(k["writes_queued_in_hold"], "2")
-        self.assertEqual(k["after_release_groups"], "2")
+        self.assertEqual(k["after_release_2"][:8], "2 writes")
+        self.assertNotIn("after_release_3", k)
+        self.assertTrue(k["in_flight_union"].startswith("6 regions of 4 MiB"), k["in_flight_union"])
         self.assertTrue(k["largest_by_regions"].startswith("5 writes, 1.0 MiB, 260 blocks"), k["largest_by_regions"])
         rows = list(m.group_rows(gs))
         self.assertEqual(len(rows), 4)
