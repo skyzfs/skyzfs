@@ -28,6 +28,12 @@ Every time is in seconds since the epoch unless said otherwise.
         Whether every whole CHUNK of FILE holds the filler's pattern:
         "chunks=N bad=M".
 
+    m38a_probe.py age DIR TOTAL ROUNDS [SEED]
+        Age a dataset before a hold: in each of ROUNDS rounds, write
+        files of 4 KiB to 1 MiB (log-uniform sizes) into DIR until the
+        files in it hold TOTAL bytes, then delete a random half of them.
+        Prints "files=N bytes=B written=W deleted=D".
+
     m38a_probe.py reads LOG T0 T1 [GAP_S]
         The reads that ended in [T0, T1]: key<TAB>value lines.
 
@@ -66,6 +72,14 @@ Every time is in seconds since the epoch unless said otherwise.
     m38a_probe.py control RESULTS PREFIX PIN
         The same pin on a control: "CAUGHT: why" when the pin fails,
         "MISSED: why" when it passes.
+
+    m38a_probe.py stuck PROC OUTFILE [PID...]
+        The tasks under PROC (/proc) in uninterruptible sleep (state D),
+        threads included, and the PIDs given whatever their state: each
+        with its parent, command line, wait channel and kernel stack in
+        OUTFILE; key<TAB>value lines on stdout (stuck_d, the count;
+        stuck_list, "comm:pid@wchan" of the first STUCK_LIST; stuck_tree,
+        "pid:comm:state" of the PIDs given that are still there).
 """
 import os
 import random
@@ -153,6 +167,34 @@ def verify(path, chunk=MIB):
             chunks += 1
             bad += b != want
     return "chunks=%d bad=%d" % (chunks, bad)
+
+
+def age(path, total, rounds, seed=FILLER_SEED, lo=4096, hi=MIB):
+    """Fill PATH to TOTAL bytes with files of random sizes and delete a
+    random half of them, ROUNDS times: the free space left is in holes
+    of every size, as on a pool that has been written for a while."""
+    rnd = random.Random(seed)
+    os.makedirs(path, exist_ok=True)
+    live = {}
+    written = deleted = 0
+    blob = bytes(rnd.getrandbits(8) for _ in range(4096)) * (hi // 4096)
+    n = have = 0
+    for _ in range(rounds):
+        while have < total:
+            size = int(lo * (hi / lo) ** rnd.random()) // 512 * 512 or 512
+            name = os.path.join(path, "a%08d" % n)
+            n += 1
+            with open(name, "wb") as f:
+                f.write(blob[:size])
+            live[name] = size
+            written += size
+            have += size
+        for name in rnd.sample(sorted(live), len(live) // 2):
+            os.unlink(name)
+            size = live.pop(name)
+            deleted += size
+            have -= size
+    return "files=%d bytes=%d written=%d deleted=%d" % (len(live), have, written, deleted)
 
 
 # ---------------------------------------------------------------- summaries
@@ -372,6 +414,7 @@ def timeline(text, h0, h1, grace=15.0):
     largest = None  # (nwritten, txg, ndirty) of a committed group, from the kstat
     tx = []  # (t, dmu_tx dict)
     infl = []  # (t, reads, writes)
+    held = []  # (t, reads, writes) that dm-delay holds, from its status
     dstat = []  # (t, read ios, write ios)
     committed_at = {}
     txg_samples = []  # (t, newest committed txg)
@@ -407,6 +450,12 @@ def timeline(text, h0, h1, grace=15.0):
             f = " ".join(lines).split()
             if len(f) >= 2:
                 infl.append((t, int(f[0]), int(f[1])))
+        elif name == "dm_held":
+            f = " ".join(lines).split()
+            if "delay" in f:
+                n = [int(x) for x in f[f.index("delay") + 1:] if x.isdigit()]
+                if len(n) >= 2:
+                    held.append((t, n[0], n[1]))
         elif name == "dm_stat":
             f = " ".join(lines).split()
             if len(f) >= 5:
@@ -485,6 +534,11 @@ def timeline(text, h0, h1, grace=15.0):
     hi = [s for s in infl if h0 <= s[0] <= h1]
     out.append(("inflight_writes_max", str(max(w for _, _, w in hi)) if hi else "-"))
     out.append(("inflight_reads_max", str(max(r for _, r, _ in hi)) if hi else "-"))
+    # dm's own in-flight counter reads 0 for a request its delay target
+    # holds; the target's status counts what it holds.
+    hh = [s for s in held if h0 <= s[0] <= h1]
+    out.append(("held_writes_max", str(max(w for _, _, w in hh)) if hh else "-"))
+    out.append(("held_reads_max", str(max(r for _, r, _ in hh)) if hh else "-"))
     d0 = at(dstat, h0)
     d1 = at(dstat, h1)
     out.append(("dev_reads", str(d1[1] - d0[1]) if d0 and d1 else "-"))
@@ -707,6 +761,95 @@ def cmds(lines, h0, h1, settle=120.0):
     return out
 
 
+# ---------------------------------------------------------------- a course that does not end
+
+STUCK_LIST = 20
+
+
+def proc_stat(text):
+    """pid, comm, state and ppid of a /proc/PID/stat line. The command
+    name is in parentheses and may hold spaces and parentheses itself,
+    so it ends at the last ')'."""
+    left, right = text.index("("), text.rindex(")")
+    rest = text[right + 2:].split()
+    return int(text[:left]), text[left + 1:right], rest[0], int(rest[1])
+
+
+def _read(path, binary=False):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return data if binary else data.decode("utf-8", "replace")
+
+
+def _tasks(proc):
+    """Every task directory under PROC: each thread of a process that has
+    a task/ directory, else the process itself."""
+    for name in sorted(os.listdir(proc), key=lambda n: (len(n), n)):
+        if not name.isdigit():
+            continue
+        tdir = os.path.join(proc, name, "task")
+        try:
+            tids = [t for t in os.listdir(tdir) if t.isdigit()]
+        except OSError:
+            tids = []
+        if tids:
+            for t in sorted(tids, key=int):
+                yield os.path.join(tdir, t)
+        else:
+            yield os.path.join(proc, name)
+
+
+def stuck(proc, pids=()):
+    """The tasks in state D and the PIDS given, whatever their state, as
+    dicts sorted by pid; a task that ended while being read is left out."""
+    want = {int(p) for p in pids}
+    seen, out = set(), []
+    for base in _tasks(proc):
+        text = _read(os.path.join(base, "stat"))
+        if text is None:
+            continue
+        try:
+            pid, comm, state, ppid = proc_stat(text)
+        except (ValueError, IndexError):
+            continue
+        if pid in seen or (state != "D" and pid not in want):
+            continue
+        seen.add(pid)
+        cmd = _read(os.path.join(base, "cmdline"), binary=True) or b""
+        out.append({
+            "pid": pid, "comm": comm, "state": state, "ppid": ppid,
+            "wchan": (_read(os.path.join(base, "wchan")) or "").strip() or "-",
+            "cmdline": cmd.replace(b"\0", b" ").decode("utf-8", "replace").strip() or "[%s]" % comm,
+            "stack": _read(os.path.join(base, "stack")),
+            "given": pid in want,
+        })
+    out.sort(key=lambda t: t["pid"])
+    return out
+
+
+def stuck_report(tasks):
+    """The text of OUTFILE and the key/value pairs of `stuck`."""
+    text = []
+    for t in tasks:
+        text.append("== pid %d ppid %d state %s comm %s wchan %s%s" % (
+            t["pid"], t["ppid"], t["state"], t["comm"], t["wchan"], " (given)" if t["given"] else ""))
+        text.append("cmdline: " + t["cmdline"])
+        stack = t["stack"]
+        text.append("stack:" if stack is not None else "stack: unreadable")
+        if stack:
+            text.extend(stack.rstrip("\n").split("\n"))
+    d = [t for t in tasks if t["state"] == "D"]
+    listed = " ".join("%s:%d@%s" % (t["comm"], t["pid"], t["wchan"]) for t in d[:STUCK_LIST])
+    if len(d) > STUCK_LIST:
+        listed += " and %d more" % (len(d) - STUCK_LIST)
+    tree = " ".join("%d:%s:%s" % (t["pid"], t["comm"], t["state"]) for t in tasks if t["given"])
+    pairs = [("stuck_d", str(len(d))), ("stuck_list", listed or "-"), ("stuck_tree", tree or "-")]
+    return "\n".join(text) + ("\n" if text else ""), pairs
+
+
 # ---------------------------------------------------------------- the pins
 
 def _num(v):
@@ -736,7 +879,9 @@ def pin_resume(k):
     r = _num(k.get("resume_s"))
     if r is None:
         return False, "no measurement: resume_s (%s)" % k.get("resume_s", "missing")
-    return r <= 60, "work resumed %.1f s after the release" % r
+    # pgbench reports progress every 5 s, so the first interval with
+    # work in it ends within this many seconds of the release.
+    return r <= 60, "work resumed within %.1f s of the release (from the 5 s progress grid)" % r
 
 
 def pin_reads(k, gap_max=10.0):
@@ -779,10 +924,28 @@ def pin_ended(k):
     return v == "yes", "every waiting command ended within 120 s of the release: %s" % v
 
 
+def pin_limit(k):
+    """That a course ended within its limit. It fails only when the limit
+    ended the course as it should: status 124, none of the course's
+    tasks left (none of the planted one's sleeps uninterruptibly), and
+    the evidence written. A course stopped any other way, or a key
+    missing, passes, so that the control of the limit cannot be caught
+    by a missing measurement."""
+    rc, left, ev = k.get("rc"), _num(k.get("left")), _num(k.get("evidence"))
+    if rc != "124":
+        return True, "the course ended by itself, status %s" % rc
+    if left is None or ev is None:
+        return True, "cut at its limit, but no measurement: left %s, evidence %s" % (
+            k.get("left"), k.get("evidence"))
+    if left != 0 or ev <= 0:
+        return True, "cut at its limit, but %d of its tasks were left and %d evidence files written" % (left, ev)
+    return False, "cut at its limit (status 124), no task of it left, %d evidence files written" % ev
+
+
 PINS = {
     "app": pin_app, "pool": pin_pool, "resume": pin_resume, "reads": pin_reads,
     "param": pin_param, "nocommit": pin_nocommit, "status": pin_status,
-    "waited": pin_waited, "ended": pin_ended,
+    "waited": pin_waited, "ended": pin_ended, "limit": pin_limit,
 }
 
 
@@ -820,6 +983,8 @@ def main(argv):
         reader(a[0], a[1], a[2], *(float(x) for x in a[3:4]), *(int(x) for x in a[4:5]))
     elif cmd == "filler":
         filler(a[0], a[1], a[2], *(int(x) for x in a[3:6]), *(float(x) for x in a[6:7]))
+    elif cmd == "age":
+        print(age(a[0], int(a[1]), int(a[2]), *(int(x) for x in a[3:4])))
     elif cmd == "verify":
         print(verify(a[0], *(int(x) for x in a[1:2])))
     elif cmd == "reads":
@@ -860,6 +1025,11 @@ def main(argv):
         print(judge(a[0], a[1], a[2]))
     elif cmd == "control":
         print(control(a[0], a[1], a[2]))
+    elif cmd == "stuck":
+        text, pairs = stuck_report(stuck(a[0], a[2:]))
+        with open(a[1], "w") as f:
+            f.write(text)
+        emit(pairs)
     else:
         print("unknown command: " + cmd, file=sys.stderr)
         return 64

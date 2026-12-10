@@ -24,7 +24,9 @@
 # hands every held write on at once. To ZFS a held write is what the
 # daemon's would be, a request that does not complete; unlike the
 # daemon's, it takes no tag of the device below (its count is measured:
-# inflight_writes_max, against skyzfsd's default depth of 64).
+# held_writes_max, from dm-delay's status, against skyzfsd's default
+# depth of 64; dm's own in-flight counter, inflight_writes_max, reads 0
+# for a request the target holds).
 #
 #   main  a pool with a local log device (not held), postgres under
 #         pgbench (tpcb-like) for WARM_S, the writes held HOLD_S, AFTER_S
@@ -63,6 +65,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/../lib/gnu-dd.sh"
 # shellcheck source=tests/kernel/klog.sh
 . "$HERE/../kernel/klog.sh"
+# shellcheck source=tests/obs/m38a-limit.sh
+. "$HERE/m38a-limit.sh"
 
 OUT=${1:?usage: m38a-probes.sh OUT WORK [COURSES [HOLD_S]]}
 WORK=${2:?work directory}
@@ -86,6 +90,19 @@ CONT_HOLD_S=${CONT_HOLD_S:-150}
 SAMPLE_S=${SAMPLE_S:-5}
 DATA_GB=${DATA_GB:-16}
 COLD_MB=${COLD_MB:-2048}
+# Aging the main pool before the hold (0: a new pool): rounds of filling
+# a dataset to AGE_PCT of the device with files of random sizes and
+# deleting a random half of them.
+AGE_ROUNDS=${AGE_ROUNDS:-0}
+AGE_PCT=${AGE_PCT:-50}
+[[ $DATA_GB =~ ^[1-9][0-9]*$ && $AGE_ROUNDS =~ ^[0-9]+$ && $AGE_PCT =~ ^[1-9][0-9]?$ ]] \
+    || { echo "DATA_GB, AGE_ROUNDS and AGE_PCT are counts (AGE_PCT 1 to 99): $DATA_GB $AGE_ROUNDS $AGE_PCT" >&2; exit 64; }
+# Each course's limit, past the longest it takes when every `lim` in it
+# runs to its end; and the cleanup's.
+MAIN_LIM_S=${MAIN_LIM_S:-$(( WARM_S + HOLD_S + AFTER_S + SHUT_HOLD_S + 2400 + AGE_ROUNDS * 900 ))}
+CTL_LIM_S=${CTL_LIM_S:-$(( 4 * CTL_HOLD_S + 1200 ))}
+CONT_LIM_S=${CONT_LIM_S:-$(( 2 * CONT_HOLD_S + 1800 ))}
+CLEANUP_LIM_S=${CLEANUP_LIM_S:-900}
 PG_SCALE=${PG_SCALE:-50}
 PG_CLIENTS=${PG_CLIENTS:-8}
 PG_PORT=5444
@@ -96,6 +113,8 @@ mkdir -p "$OUT" "$WORK"
 OUT=$(cd "$OUT" && pwd)
 WORK=$(cd "$WORK" && pwd)
 R=$OUT/results.tsv
+# What an earlier run in WORK left is not this run's.
+rm -f "$WORK/state.sh" "$WORK/params.saved"
 [ -e "$R" ] || : > "$R"
 export DEBIAN_FRONTEND=noninteractive
 P=(python3 "$HERE/m38a_probe.py")
@@ -123,6 +142,20 @@ sub() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", a - b }'; }
 alive() { [ -n "$1" ] && [ -e "/proc/$1" ] && [ "$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -c1)" != Z ]; }
 param() { cat "$PZ/$1" 2>/dev/null || echo unreadable; }
 
+# ------------------------------------------------------------ state
+# Each course runs in a subshell of its own (below, "the courses"), and
+# what it made has to be undone by the shell that outlives it: the
+# devices, the log devices, the pools and postgres are written to
+# WORK/state.sh as they are made, and read back by the next course and
+# by the cleanup.
+state_save() {
+    declare -p LOOP SECT POOLS SLOGS DM3 PGBIN PGDATA 2>/dev/null \
+        | sed 's/^declare -- /declare -g /; s/^declare -\([A-Za-z]*\) /declare -g\1 /' > "$WORK/state.sh.new" \
+        && mv "$WORK/state.sh.new" "$WORK/state.sh"
+}
+# shellcheck disable=SC1091
+state_load() { [ -r "$WORK/state.sh" ] && . "$WORK/state.sh"; return 0; }
+
 # ------------------------------------------------------------ devices
 # NAME: a loop device on WORK/NAME.img and the dm-delay device
 # /dev/mapper/m38a-NAME on it; LOOP_<NAME>, SECT_<NAME>.
@@ -134,6 +167,7 @@ mkdev() { # name gigabytes
     l=$(losetup --find --show --direct-io=on "$img" 2>/dev/null || losetup --find --show "$img") || return 1
     s=$(blockdev --getsz "$l")
     LOOP[$name]=$l; SECT[$name]=$s
+    state_save
     if [ -z "$DM3" ]; then
         if dmsetup create "m38a-$name" --table "0 $s delay $l 0 0 $l 0 0 $l 0 0" 2>> "$OUT/dm.log"; then
             DM3=yes
@@ -146,6 +180,7 @@ mkdev() { # name gigabytes
     else
         dmsetup create "m38a-$name" --table "$(table "$name" 0 0)" 2>> "$OUT/dm.log" || return 1
     fi
+    state_save
     udevadm settle 2>/dev/null
 }
 table() { # name read_ms write_ms
@@ -173,6 +208,7 @@ mkslog() { # name megabytes: SLOG, the loop device
     "$DD" if=/dev/zero of="$f" bs=1M count="$2" conv=fsync status=none || return 1
     SLOG=$(losetup --find --show --direct-io=on "$f" 2>/dev/null || losetup --find --show "$f") || return 1
     SLOGS+=("$SLOG")
+    state_save
 }
 
 # ------------------------------------------------------------ the sampler
@@ -191,6 +227,9 @@ sampler() { # pool dmname file stopfile
             echo "@@ $t txgs"; tail -n 14 "/proc/spl/kstat/zfs/$pool/txgs" 2>&1
             echo "@@ $t dmu_tx"; cat /proc/spl/kstat/zfs/dmu_tx 2>&1
             echo "@@ $t dm_inflight"; cat "/sys/block/$dm/inflight" 2>&1
+            # The delay target's status: the reads, writes (and flushes)
+            # it holds. An ioctl that does not wait for the device.
+            echo "@@ $t dm_held"; lim 5 dmsetup status "m38a-$2" 2>&1
             echo "@@ $t dm_stat"; cat "/sys/block/$dm/stat" 2>&1
             echo "@@ $t pool_state"; cat "/proc/spl/kstat/zfs/$pool/state" 2>&1
             echo "@@ $t arc"; grep -E '^(size|c|c_max|anon_size|anon_data|anon_metadata|memory_free_bytes|memory_throttle_count) ' /proc/spl/kstat/zfs/arcstats 2>&1
@@ -332,26 +371,130 @@ klog_rec() { # mark prefix file
 
 # ------------------------------------------------------------ cleanup
 POOLS=()
-# shellcheck disable=SC2317,SC2329  # reached through the trap
-cleanup() {
+pool_add() { POOLS+=("$1"); state_save; }
+# What a course made, undone; the parameters a course changed, put back.
+# Every command that can wait on a pool or a device is under `lim`, and
+# the whole of it under a limit of its own (CLEANUP_LIM_S).
+# shellcheck disable=SC2329  # called by cleanup, through the trap
+cleanup_body() {
     set +e
     trace_off
-    [ -n "$SAMPLER_PID" ] && kill "$SAMPLER_PID" 2>/dev/null
     touch "$WORK/stop-all"
     pkill -x pgbench 2>/dev/null
-    local p n
+    local p n v
+    if [ -r "$WORK/params.saved" ]; then
+        while read -r n v; do echo "$v" > "$PZ/$n" 2>/dev/null; done < "$WORK/params.saved"
+        echo "the parameters put back by the cleanup: $(tr '\n' ' ' < "$WORK/params.saved")"
+    fi
     for n in main ctl cont; do
         [ -e "/dev/mapper/m38a-$n" ] && [ -n "${LOOP[$n]:-}" ] && retable "$n" "$(table "$n" 0 0)" > /dev/null
     done
     [ -n "${PGBIN:-}" ] && [ -d "${PGDATA:-/nonexistent}" ] && lim 60 sudo -u postgres "$PGBIN/pg_ctl" -D "$PGDATA" -m immediate stop > /dev/null 2>&1
     for p in "${POOLS[@]}"; do lim 60 zpool export -f "$p" > /dev/null 2>&1 || lim 60 zpool destroy -f "$p" > /dev/null 2>&1; done
     for n in main ctl cont; do lim 30 dmsetup remove "m38a-$n" > /dev/null 2>&1; done
-    for p in "${SLOGS[@]}" "${LOOP[@]}"; do losetup -d "$p" 2>/dev/null; done
+    for p in "${SLOGS[@]}" "${LOOP[@]}"; do lim 30 losetup -d "$p" > /dev/null 2>&1; done
+    return 0
+}
+# shellcheck disable=SC2317,SC2329  # reached through the trap
+cleanup() {
+    set +e
+    [ -n "$SAMPLER_PID" ] && kill "$SAMPLER_PID" 2>/dev/null
+    state_load
+    HANG_COURSE=cleanup
+    cleanup_body &
+    limit_wait "$!" "$CLEANUP_LIM_S" hang_evidence
+    [ $? = 124 ] && rec hang_cleanup "HANG: the cleanup did not end within $CLEANUP_LIM_S s (left: ${LIMITED_LEFT:-none}); see hang-cleanup/"
     dmesg > "$OUT/dmesg.txt" 2>/dev/null
-    for p in "$OUT"/*.trace "$OUT"/*-timeline.txt "$OUT"/*-reads.tsv "$OUT"/*-fill.tsv; do [ -s "$p" ] && gzip -f "$p"; done
+    local p
+    for p in "$OUT"/*.trace "$OUT"/*-timeline.txt "$OUT"/*-reads.tsv "$OUT"/*-fill.tsv "$OUT"/*-xtrace.txt; do [ -s "$p" ] && gzip -f "$p"; done
     chmod -R a+rX "$OUT"
 }
 trap cleanup EXIT
+
+# ------------------------------------------------------------ a course that does not end
+# hang_evidence PID: what the machine says while HANG_COURSE's tasks are
+# stuck, into OUT/hang-COURSE/, and its rows hang_COURSE_*: the tasks in
+# uninterruptible sleep and the course's own with their kernel stacks,
+# the kernel's list of blocked tasks (sysrq w) and its hung-task lines,
+# the deadman's parameters, zpool status and events, the pools' states,
+# ZFS's debug log, the devices, and the last commands the course began
+# (its xtrace, without the polling of lim and of the sampler).
+# shellcheck disable=SC2329  # called by limit_wait
+hang_evidence() {
+    local c=$HANG_COURSE pid=$1 d p n
+    d=$OUT/hang-$c
+    mkdir -p "$d"
+    tree_pids "$pid" > "$d/tree.txt"
+    # shellcheck disable=SC2046  # one pid a word
+    "${P[@]}" stuck /proc "$d/stuck.txt" $(cat "$d/tree.txt") | recall "hang_${c}_"
+    echo w > /proc/sysrq-trigger 2>/dev/null
+    sleep 2
+    dmesg > "$d/dmesg.txt" 2>&1
+    rec "hang_${c}_klog" "blocked tasks: $(klog_hung "$d/dmesg.txt" | head -c 300); sysrq w dumps $(grep -c 'Show Blocked State' "$d/dmesg.txt"); Oops/BUG/WARNING $(grep -cE 'Oops|BUG:|WARNING:' "$d/dmesg.txt")"
+    for p in "$PZ"/zfs_deadman_* "$PZ"/zio_slow_io_ms; do printf '%s=%s\n' "${p##*/}" "$(cat "$p" 2>/dev/null)"; done > "$d/params.txt"
+    rec "hang_${c}_params" "$(tr '\n' ' ' < "$d/params.txt")"
+    for p in /proc/spl/kstat/zfs/*/state; do [ -e "$p" ] && printf '%s %s\n' "$(basename "$(dirname "$p")")" "$(cat "$p" 2>/dev/null)"; done > "$d/pool-states.txt"
+    rec "hang_${c}_pools" "$(tr '\n' ' ' < "$d/pool-states.txt")"
+    lim 30 zpool status -p -s > "$d/zpool-status.txt" 2>&1 || echo "zpool status: rc $? (lim 30)" >> "$d/zpool-status.txt"
+    lim 60 bash -c 'zpool events -v 2>/dev/null | head -n 200000' > "$d/zpool-events.txt" 2>&1 || echo "zpool events: rc $? (lim 60)" >> "$d/zpool-events.txt"
+    rec "hang_${c}_events" "$(sed -n 's/^ *class = "\(.*\)"$/\1/p' "$d/zpool-events.txt" | sort | uniq -c | sort -rn | awk '{ printf "%s %s; ", $2, $1 }')"
+    tail -n 5000 /proc/spl/kstat/zfs/dbgmsg > "$d/dbgmsg.txt" 2>/dev/null
+    { lim 20 dmsetup table; lim 20 dmsetup status; lim 20 dmsetup info -c; lim 20 losetup -a
+      for p in /sys/block/dm-*; do [ -e "$p/inflight" ] && echo "${p##*/} inflight $(cat "$p/inflight")"; done
+    } > "$d/devices.txt" 2>&1
+    if [ -s "$OUT/$c-xtrace.txt" ]; then
+        grep -avE '^\++ [0-9.]+ (lim|sampler|alive|task_state|until_t|now|sub|wait_pid):' "$OUT/$c-xtrace.txt" | tail -n 300 > "$d/xtrace-tail.txt"
+        rec "hang_${c}_last" "$(tail -n 3 "$d/xtrace-tail.txt" | cut -c1-200)"
+    fi
+    n=$(find "$d" -type f -size +0 | wc -l)
+    rec "hang_${c}_evidence" "$n"
+}
+
+# ------------------------------------------------------------ the courses
+# Each course runs in a subshell of its own under a limit (COURSE_LIM_S
+# and the like below). One that is still there at its limit is a row
+# "hang_COURSE  HANG: ...", with the evidence of hang_evidence, and the
+# courses after it do not run: what the machine is left in is not known.
+# A hang of main or ctl counts as a failure (their pins did not run); a
+# hang of continue, which pins nothing, is a measurement.
+HUNG=""
+course_body() { # course: in the subshell
+    local xfd
+    exec {xfd}>> "$OUT/$1-xtrace.txt"
+    BASH_XTRACEFD=$xfd
+    PS4='+ ${EPOCHREALTIME:-} ${FUNCNAME[0]:-top}:${LINENO}: '
+    state_load
+    FAILS=0
+    set -x
+    case $1 in
+        main) main_course || { rec main "did not run to its end"; FAILS=$((FAILS + 1)); } ;;
+        ctl) ctl_course ;;
+        continue) cont_course || rec cont "did not run to its end" ;;
+    esac
+    set +x
+    exit $(( FAILS > 100 ? 100 : FAILS ))
+}
+course() { # course limit_s
+    local c=$1 rc
+    if [ -n "$HUNG" ]; then
+        rec "${c}_course" "not run: the course $HUNG did not end within its limit"
+        [ "$c" = continue ] || FAILS=$((FAILS + 1))
+        return 0
+    fi
+    rec "${c}_limit_s" "$2"
+    HANG_COURSE=$c
+    course_body "$c" &
+    limit_wait "$!" "$2" hang_evidence; rc=$?
+    state_load
+    if [ "$rc" = 124 ]; then
+        HUNG=$c
+        rec "hang_$c" "HANG: the course $c did not end within $2 s; tasks left after TERM and KILL: ${LIMITED_LEFT:-none}; see hang-$c/"
+        [ "$c" = continue ] || FAILS=$((FAILS + 1))
+    else
+        FAILS=$((FAILS + rc))
+    fi
+    return 0
+}
 
 # ------------------------------------------------------------ setup
 step "setup"
@@ -434,6 +577,7 @@ pg_setup() { # mountpoint
     [ -x "$PGBIN/initdb" ] || { rec main_setup "FAILED: no postgres binaries"; return 1; }
     systemctl stop postgresql > /dev/null 2>&1
     PGDATA=$1/data
+    state_save
     mkdir -p "$SOCK"
     chown postgres: "$1" "$SOCK"
     : > "$WORK/pg.log"; chown postgres: "$WORK/pg.log"
@@ -466,16 +610,17 @@ wait_pid() { # pid seconds: the exit status, or 124 when still there
 }
 
 main_course() {
-    local pool=m38a mnt=$WORK/mnt/m38a slog T0 H0 H1 E tl rc mark pglines fill_err pg_err s
+    local pool=m38a mnt=$WORK/mnt/m38a slog T0 H0 H1 E PGEND tl rc mark pglines fill_err pg_err s
     step "main: the pool"
     mkdev main "$DATA_GB" || { rec main_setup "FAILED: the held device"; return 1; }
+    rec main_data_gb "$DATA_GB"
     mkslog main 1024 || { rec main_setup "FAILED: the log device"; return 1; }
     slog=$SLOG
     mkdir -p "$mnt"
     lim 180 zpool create -f -o ashift=12 -o cachefile=none -o failmode=wait -O mountpoint="$mnt" -O compression=off \
         -O atime=off "$pool" /dev/mapper/m38a-main log "$slog" > "$OUT/main-create.log" 2>&1 \
         || { rec main_setup "FAILED: zpool create: $(tail -n 1 "$OUT/main-create.log")"; return 1; }
-    POOLS+=("$pool")
+    pool_add "$pool"
     rec main_vdev "$(zpool status -P "$pool" | grep -E 'mapper|loop' | awk '{ print $1 }' | tr '\n' ' '); partitions: $(find /dev/mapper -name 'm38a-main?*' | tr '\n' ' ')"
     lim 30 zpool get all "$pool" > "$OUT/main-zpool-get.txt" 2>&1
     rec main_pool_deadman_props "$(grep -ci deadman "$OUT/main-zpool-get.txt") pool properties named deadman"
@@ -485,6 +630,18 @@ main_course() {
     zfs create -o primarycache=metadata "$pool/cold"
     zfs create "$pool/fill"
     zfs create "$pool/misc"
+    if [ "$AGE_ROUNDS" -gt 0 ]; then
+        # An aged pool: its free space in holes of every size, so that
+        # the groups' writes land as on a pool used for a while, and not
+        # in the long runs of a new one.
+        step "main: aging the pool, $AGE_ROUNDS rounds to $AGE_PCT% of $DATA_GB GiB"
+        zfs create "$pool/age"
+        s=$(lim 7200 "${P[@]}" age "$mnt/age" $(( DATA_GB * AGE_PCT * 1073741824 / 100 )) "$AGE_ROUNDS" 2>&1)
+        lim 300 zpool sync "$pool"
+        rec main_age "$s; $(lim 30 zpool list -H -p -o frag,cap,free "$pool" | awk '{ printf "frag %s%%, cap %s%%, free %.0f MiB", $1, $2, $3 / 1048576 }')"
+    else
+        rec main_age "not aged: a new pool"
+    fi
     "$DD" if=/dev/urandom of="$mnt/cold/cold.bin" bs=1M count="$COLD_MB" conv=fsync status=none
     pg_setup "$mnt/pg" || return 1
     param_course
@@ -508,8 +665,9 @@ main_course() {
     "${P[@]}" reader "$mnt/cold/cold.bin" "$OUT/main-reads.tsv" "$WORK/main-reader.stop" &
     local READER=$!
     T0=$(now)
-    # Long enough for any hold; stopped AFTER_S after the release.
-    pgbench_bg $((WARM_S + HOLD_S + AFTER_S + 3600)) "$OUT/main-pgbench.out" "$OUT/main-pgbench.err"
+    # It ends by its own -T about AFTER_S after the release, so that its
+    # exit status is its own verdict (0, or 2 when a client aborted).
+    pgbench_bg $((WARM_S + HOLD_S + AFTER_S)) "$OUT/main-pgbench.out" "$OUT/main-pgbench.err"
     local PGB=$PGB_PID
     until_t "$(awk -v t="$T0" -v w="$WARM_S" 'BEGIN { printf "%.3f", t + w }')"
 
@@ -564,16 +722,17 @@ main_course() {
     rec main_filler_exit "$fill_err"
     until_t "$(awk -v t="$H1" -v w="$AFTER_S" 'BEGIN { printf "%.3f", t + w }')"
     E=$(now)
-    if alive "$PGB"; then
-        # Still running, as it should: stopped here. An error that had
-        # ended it is in its lines and its status.
-        pkill -INT -x pgbench
-        wait_pid "$PGB" 120 > /dev/null; rc=$?
-        rec main_pgbench_end "stopped by the probe $(sub "$E" "$H1") s after the release (status $rc, read as 0)"
-        rc=0
+    # Its -T ends it about now. One still there 120 s later did not end
+    # (124, an application error) and is stopped with TERM: a job begun
+    # with & ignores SIGINT.
+    wait_pid "$PGB" 120 > /dev/null; rc=$?
+    PGEND=$(now)
+    if [ "$rc" = 124 ]; then
+        pkill -TERM -x pgbench
+        wait_pid "$PGB" 30 > /dev/null
+        rec main_pgbench_end "still running 120 s past its -T: stopped by the probe with TERM, status read as 124"
     else
-        wait "$PGB"; rc=$?
-        rec main_pgbench_end "ended by itself before the probe stopped it, status $rc"
+        rec main_pgbench_end "ended by its -T $(sub "$(now)" "$H1") s after the release, status $rc"
     fi
     touch "$WORK/main-reader.stop"
     wait_pid "$READER" 60 > /dev/null
@@ -614,6 +773,12 @@ main_course() {
     pin main_ status pin4_status
     pin main_ waited pin4_waited
     pin main_ ended pin4_ended
+    # The control of pin1_resume, planted in what the judge reads: the
+    # same pgbench run with the release moved to the end of it, so that
+    # no work follows it.
+    "${P[@]}" pgbench "$OUT/main-pgbench.err" "$rc" "$T0" "$H0" "$PGEND" "$PGEND" | recall ctl_resume_
+    rec ctl_resume_resume_s "$(awk -F'\t' '$1 == "ctl_resume_pg_resume_s" { v = $2 } END { print v }' "$R")"
+    ctl ctl_resume_ resume ctl1_resume_caught
 
     shutdown_course "$pool" "$mnt" "$slog"
     return 0
@@ -682,7 +847,7 @@ ctl_course() {
     lim 180 zpool create -f -o ashift=12 -o cachefile=none -o failmode=wait -O mountpoint="$mnt" -O compression=off \
         -O atime=off "$pool" /dev/mapper/m38a-ctl log "$slog" > "$OUT/ctl-create.log" 2>&1 \
         || { rec ctl_setup "FAILED: zpool create: $(tail -n 1 "$OUT/ctl-create.log")"; FAILS=$((FAILS + 1)); return 1; }
-    POOLS+=("$pool")
+    pool_add "$pool"
     zfs create -o primarycache=metadata "$pool/cold"
     zfs create "$pool/fill"
     zfs create "$pool/misc"
@@ -743,6 +908,14 @@ ctl_course() {
     "${P[@]}" cmds "$cf" "$H0" "$H1" | recall ctl_nh_
     ctl ctl_nh_ nocommit ctl3_nocommit_caught
     ctl ctl_nh_ waited ctl4_waited_caught
+
+    step "control of check 4's status: a status that does not return within its limit"
+    cf=$OUT/ctl-st-cmds.tsv
+    printf 'name\tneeds_sync\tbegan\tran\trc\toutcome\tgone\n' > "$cf"
+    H0=$(now)
+    runc "$cf" status 0 2 sleep 30
+    "${P[@]}" cmds "$cf" "$H0" "$(now)" | recall ctl_st_
+    ctl ctl_st_ status ctl4_status_caught
 
     step "observation: an export of a held pool that nothing uses"
     "$DD" if=/dev/urandom of="$mnt/fill/dirty.bin" bs=1M count=64 status=none
@@ -814,6 +987,8 @@ cont_course() {
     local n
     for n in "${names[@]}"; do saved+=("$(param "$n")"); done
     rec cont_saved "${names[*]} = ${saved[*]}"
+    # For the cleanup, should the course not come to its end.
+    for i in "${!names[@]}"; do printf '%s %s\n' "${names[$i]}" "${saved[$i]}"; done > "$WORK/params.saved"
     mkdev cont 16 || { rec cont_setup "FAILED: the device"; return 1; }
     mkslog cont 256 || { rec cont_setup "FAILED: the log device"; return 1; }
     slog=$SLOG
@@ -821,7 +996,7 @@ cont_course() {
     lim 180 zpool create -f -o ashift=12 -o cachefile=none -o failmode=wait -O mountpoint="$mnt" -O compression=off \
         -O atime=off "$pool" /dev/mapper/m38a-cont log "$slog" > "$OUT/cont-create.log" 2>&1 \
         || { rec cont_setup "FAILED: zpool create"; return 1; }
-    POOLS+=("$pool")
+    pool_add "$pool"
     echo 20000 > "$PZ/zfs_deadman_ziotime_ms"
     echo 40000 > "$PZ/zfs_deadman_synctime_ms"
     echo 5000 > "$PZ/zfs_deadman_checktime_ms"
@@ -858,16 +1033,33 @@ cont_course() {
         lim 600 zpool scrub -w "$pool" > /dev/null 2>&1
         status_rec "$pool" "cont_${mode}_" "$OUT/cont-$mode-status.txt"
         rec "cont_${mode}_verify" "$(lim 300 "${P[@]}" verify "$mnt/$mode.bin" 2>&1)"
-        rm -f "$mnt/$mode.bin"
+        # An unlink needs a group's sync: on a suspended pool it waits
+        # for ever, uninterruptibly.
+        lim 60 rm -f "$mnt/$mode.bin" > "$OUT/cont-$mode-rm.log" 2>&1
+        rec "cont_${mode}_rm" "rc $?"
     done
     for i in "${!names[@]}"; do echo "${saved[$i]}" > "$PZ/${names[$i]}"; done
+    rm -f "$WORK/params.saved"
     rec cont_restored "$(for n in "${names[@]}"; do printf '%s ' "$(param "$n")"; done)"
     return 0
 }
 
-want main && { main_course || { rec main "did not run to its end"; FAILS=$((FAILS + 1)); }; }
-want ctl && ctl_course
-want continue && { cont_course || rec cont "did not run to its end"; }
+# The control of the limit: a course that ignores TERM and does not end
+# within a limit of a few seconds must be cut there, its tasks ended and
+# its evidence written.
+step "control of the course limit: a course that does not end"
+planted() { trap '' TERM; sleep 3600 & wait; }
+HANG_COURSE=planted
+planted &
+limit_wait "$!" 3 hang_evidence; rec ctl_hang_rc "$?"
+# shellcheck disable=SC2086  # one pid a word
+rec ctl_hang_left "$(left_pids $LIMITED_TREE | wc -l)"
+rec ctl_hang_evidence "$(awk -F'\t' '$1 == "hang_planted_evidence" { v = $2 } END { print v + 0 }' "$R")"
+ctl ctl_hang_ limit ctl_hang_caught
+
+want main && course main "$MAIN_LIM_S"
+want ctl && course ctl "$CTL_LIM_S"
+want continue && course continue "$CONT_LIM_S"
 rec failures "$FAILS"
 [ "$FAILS" = 0 ] || exit 1
 exit 0

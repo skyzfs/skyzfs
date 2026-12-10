@@ -160,6 +160,7 @@ class TimelineTests(unittest.TestCase):
         out += sample(95, "txgs", txgs([(10, "C", 5 * MIB, 6 * MIB), (11, "S", 4 * MIB, 0), (12, "O", MIB, 0)]))
         out += sample(95, "dmu_tx", dmu_tx(0, 0))
         out += sample(95, "dm_inflight", "0 0")
+        out += sample(95, "dm_held", "0 33554432 delay 0 0 0")
         out += sample(95, "dm_stat", "100 0 800 0 50 0 400 0 0 0 0")
         out += sample(95, "arc", arc(10 * MIB, 2048 * MIB))
         out += sample(110, "dm_stat", "150 0 1200 0 60 0 480 0 0 0 0")
@@ -169,6 +170,7 @@ class TimelineTests(unittest.TestCase):
         out += sample(130, "arc", arc(1004 * MIB))
 
         out += sample(130, "dm_inflight", "0 12")
+        out += sample(130, "dm_held", "0 33554432 delay 0 37 0")
         out += sample(130, "status", status_text(slow=3))
         out += sample(130, "events", "42")
         rows = [(10, "C", 5 * MIB, 6 * MIB), (11, "C" if commit_in_hold else "S", 4 * MIB, 0),
@@ -177,6 +179,11 @@ class TimelineTests(unittest.TestCase):
         out += sample(190, "dmu_tx", dmu_tx(20, 5, 1, 3))
         out += sample(190, "arc", arc(1504 * MIB, throttled=4))
         out += sample(190, "dm_inflight", "1 20")
+        out += sample(190, "dm_held", "0 33554432 delay 1 52 0")
+        # A status that could not be read is no sample.
+        out += sample(195, "dm_held", "device-mapper: status ioctl on m38a-main failed")
+        # After the release: not in the hold.
+        out += sample(205, "dm_held", "0 33554432 delay 0 90")
         out += sample(190, "dm_stat", "180 0 1440 0 60 0 480 0 0 0 0")
         out += sample(210, "status", status_text(werr=0, slow=9, vstate="DEGRADED"))
         return out
@@ -194,6 +201,7 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(k["t_first_delay_s"], "30.0")
         self.assertEqual(k["dirty_at_over_max_mib"], "1504.0")
         self.assertEqual(k["inflight_writes_max"], "20")
+        self.assertEqual((k["held_writes_max"], k["held_reads_max"]), ("52", "1"))
         self.assertEqual(k["dev_reads"], "80")
         # Ten writes ended before the grace was over, none after.
         self.assertEqual(k["dev_writes_done"], "0")
@@ -227,6 +235,7 @@ class TimelineTests(unittest.TestCase):
     def test_an_empty_file_measures_nothing(self):
         k = kv(m.timeline("", 100, 200))
         self.assertEqual((k["anon_max_mib"], k["dev_reads"], k["inflight_writes_max"]), ("-", "-", "-"))
+        self.assertEqual(k["held_writes_max"], "-")
 
 
 class StatusTests(unittest.TestCase):
@@ -391,6 +400,168 @@ class JudgeTests(unittest.TestCase):
         r = subprocess.run([sys.executable, os.path.join(HERE, "m38a_probe.py"), "nonsense"],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 64)
+
+
+class ResumeTests(unittest.TestCase):
+    def test_the_words_say_within(self):
+        ok, why = m.pin_resume({"resume_s": "4.7"})
+        self.assertTrue(ok)
+        self.assertIn("within 4.7 s of the release", why)
+
+    def test_the_planted_release_at_the_end_is_caught(self):
+        # The control of pin1_resume: the same run, the release moved to
+        # its end, so that no progress follows it.
+        err = PG_OK.splitlines()
+        k = kv(m.pgbench(err, "0", 995, 1006, 1040, 1040))
+        self.assertEqual(kv(m.pgbench(err, "0", 995, 1006, 1026, 1040))["resume_s"], "4.0")
+        self.assertEqual(k["resume_s"], "-")
+        self.assertFalse(m.pin_resume(k)[0])
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+class StuckTests(unittest.TestCase):
+    def proc(self):
+        d = tempfile.mkdtemp()
+        tasks = [
+            (1, "systemd", "S", 0, "", ""),
+            (200, "txg_sync", "D", 2, "txg_sync_thread", "[<0>] cv_wait_common+0x1\n[<0>] txg_sync_thread+0x2\n"),
+            (300, "rm", "D", 250, "txg_wait_synced", "[<0>] txg_wait_synced+0x9\n"),
+            (250, "bash", "S", 1, "do_wait", "[<0>] do_wait+0x1\n"),
+            (400, "a b) (c", "D", 1, "io_schedule", None),
+            (500, "zombie", "Z", 250, "", ""),
+        ]
+        for pid, comm, state, ppid, wchan, stack in tasks:
+            base = os.path.join(d, str(pid))
+            write(os.path.join(base, "stat"), "%d (%s) %s %d 1 1 0 -1\n" % (pid, comm, state, ppid))
+            write(os.path.join(base, "wchan"), wchan)
+            if stack is not None:
+                write(os.path.join(base, "stack"), stack)
+            with open(os.path.join(base, "cmdline"), "wb") as f:
+                f.write(b"" if comm == "txg_sync" else comm.encode() + b"\0-f\0x\0")
+        # A thread of a process in D while its leader sleeps.
+        write(os.path.join(d, "600", "stat"), "600 (python3) S 250 1 1 0 -1\n")
+        write(os.path.join(d, "600", "task", "600", "stat"), "600 (python3) S 250 1 1 0 -1\n")
+        write(os.path.join(d, "600", "task", "601", "stat"), "601 (python3) D 250 1 1 0 -1\n")
+        write(os.path.join(d, "600", "task", "601", "wchan"), "zfs_write")
+        write(os.path.join(d, "self", "stat"), "garbage")
+        write(os.path.join(d, "700", "stat"), "not a stat line")
+        return d
+
+    def test_the_tasks_in_d_and_the_tree(self):
+        ts = m.stuck(self.proc(), ["250", "300", "999"])
+        self.assertEqual([t["pid"] for t in ts], [200, 250, 300, 400, 601])
+        by = {t["pid"]: t for t in ts}
+        self.assertEqual((by[400]["comm"], by[400]["state"], by[400]["ppid"]), ("a b) (c", "D", 1))
+        self.assertEqual(by[200]["cmdline"], "[txg_sync]")
+        self.assertEqual(by[300]["cmdline"], "rm -f x")
+        self.assertEqual(by[601]["wchan"], "zfs_write")
+        self.assertTrue(by[250]["given"])
+        self.assertFalse(by[200]["given"])
+
+    def test_the_report(self):
+        text, pairs = m.stuck_report(m.stuck(self.proc(), ["250", "300"]))
+        k = kv(pairs)
+        self.assertEqual(k["stuck_d"], "4")
+        self.assertEqual(k["stuck_list"], "txg_sync:200@txg_sync_thread rm:300@txg_wait_synced "
+                                          "a b) (c:400@io_schedule python3:601@zfs_write")
+        self.assertEqual(k["stuck_tree"], "250:bash:S 300:rm:D")
+        self.assertIn("== pid 300 ppid 250 state D comm rm wchan txg_wait_synced (given)\n", text)
+        self.assertIn("[<0>] txg_wait_synced+0x9\n", text)
+        self.assertIn("stack: unreadable", text)
+
+    def test_nothing_stuck(self):
+        d = tempfile.mkdtemp()
+        text, pairs = m.stuck_report(m.stuck(d))
+        self.assertEqual((text, kv(pairs)), ("", {"stuck_d": "0", "stuck_list": "-", "stuck_tree": "-"}))
+
+    def test_the_list_is_cut(self):
+        ts = [{"pid": i, "comm": "z", "state": "D", "ppid": 1, "wchan": "w", "cmdline": "z", "stack": "",
+               "given": False} for i in range(m.STUCK_LIST + 3)]
+        self.assertTrue(kv(m.stuck_report(ts)[1])["stuck_list"].endswith(" and 3 more"))
+
+    def test_the_command_line_on_this_machine(self):
+        out = os.path.join(tempfile.mkdtemp(), "stuck.txt")
+        r = subprocess.run([sys.executable, os.path.join(HERE, "m38a_probe.py"), "stuck", "/proc", out,
+                            str(os.getpid())], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        k = kv(l.split("\t", 1) for l in r.stdout.splitlines())
+        self.assertIn("%d:" % os.getpid(), k["stuck_tree"])
+        self.assertTrue(os.path.exists(out))
+
+
+class LimitPinTests(unittest.TestCase):
+    def test_a_course_cut_cleanly_is_caught(self):
+        k = {"rc": "124", "left": "0", "evidence": "9"}
+        self.assertFalse(m.pin_limit(k)[0])
+
+    def test_anything_else_is_missed(self):
+        for k in ({"rc": "0", "left": "0", "evidence": "9"},
+                  {"rc": "124", "left": "1", "evidence": "9"},
+                  {"rc": "124", "left": "0", "evidence": "0"},
+                  {"rc": "124"}, {}):
+            self.assertTrue(m.pin_limit(k)[0], k)
+
+
+LIMIT_SH = os.path.join(HERE, "m38a-limit.sh")
+
+
+def limited(script, timeout=60):
+    """Run SCRIPT in bash with m38a-limit.sh sourced; its stdout."""
+    r = subprocess.run(["bash", "-c", '. "$0"; ' + script, LIMIT_SH], capture_output=True, text=True,
+                       timeout=timeout)
+    return r.returncode, r.stdout
+
+
+class LimitShellTests(unittest.TestCase):
+    def test_a_course_that_ends_gives_its_status(self):
+        rc, out = limited('on_hang() { echo CALLED; }; run_limited 10 on_hang bash -c "exit 7"; echo "rc=$?"')
+        self.assertEqual(out, "rc=7\n")
+
+    def test_a_course_that_does_not_end_is_cut(self):
+        # The planted fault: a course that ignores TERM and never ends.
+        rc, out = limited(
+            'on_hang() { echo "hang $1 tree $(tree_pids "$1" | wc -l)"; }\n'
+            'planted() { trap "" TERM; sleep 600 & wait; }\n'
+            't0=$(date +%s); planted & limit_wait $! 2 on_hang; echo "rc=$?"\n'
+            'echo "took $(( $(date +%s) - t0 ))"\n'
+            'echo "left=[$LIMITED_LEFT] alive=$(left_pids $LIMITED_TREE | wc -l) tree=$(echo $LIMITED_TREE | wc -w)"')
+        lines = out.splitlines()
+        self.assertRegex(lines[0], r"^hang \d+ tree 2$")
+        self.assertEqual(lines[1], "rc=124")
+        self.assertLess(int(lines[2].split()[1]), 20)
+        self.assertEqual(lines[3], "left=[] alive=0 tree=2")
+
+    def test_the_tree(self):
+        rc, out = limited('bash -c "sleep 30 & sleep 30 & wait" & p=$!; sleep 1; tree_pids $p | wc -l; '
+                          'kill $(tree_pids $p)')
+        self.assertEqual(out.strip(), "3")
+
+    def test_states(self):
+        rc, out = limited('task_state $$; echo "[$(task_state 999999999)]"; left_pids $$ 999999999')
+        lines = out.splitlines()
+        self.assertIn(lines[0], ("R", "S"))
+        self.assertEqual(lines[1:], ["[]", lines[2]])
+        self.assertEqual(len(lines), 3)
+
+
+class AgeTests(unittest.TestCase):
+    def test_rounds_leave_holes(self):
+        d = os.path.join(tempfile.mkdtemp(), "age")
+        r = dict(x.split("=") for x in m.age(d, 64 * 4096, 3, 1, 4096, 16384).split())
+        files = os.listdir(d)
+        self.assertEqual(int(r["files"]), len(files))
+        self.assertEqual(int(r["bytes"]), sum(os.path.getsize(os.path.join(d, f)) for f in files))
+        self.assertEqual(int(r["written"]) - int(r["deleted"]), int(r["bytes"]))
+        # Three rounds: written past the total, about half of it deleted.
+        self.assertGreater(int(r["written"]), 64 * 4096)
+        self.assertGreater(int(r["deleted"]), 0)
+        self.assertLess(int(r["bytes"]), 64 * 4096)
+        self.assertEqual(m.age(os.path.join(tempfile.mkdtemp(), "a"), 0, 2), "files=0 bytes=0 written=0 deleted=0")
 
 
 class ProcessTests(unittest.TestCase):
