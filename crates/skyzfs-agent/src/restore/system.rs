@@ -726,6 +726,23 @@ impl std::fmt::Display for TooSmall {
 
 impl std::error::Error for TooSmall {}
 
+/// Whether the label areas of `device`, as [`label_areas`] read them,
+/// hold a label of the pool `guid` ([`Undo::labelled`]). A device not
+/// there, or too small for four labels, holds none of a pool. Any other
+/// error of the read is an error: nothing is known of the device's
+/// labels, whatever its kind.
+fn holds_label(device: &str, areas: io::Result<Areas>, guid: u64) -> Result<bool, Error> {
+    let areas = match areas {
+        Ok(a) => a,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.get_ref().is_some_and(|i| i.is::<TooSmall>()) => return Ok(false),
+        Err(e) => return Err(Error::Failed(format!("the labels of {device}: {e}"))),
+    };
+    Ok(areas
+        .iter()
+        .any(|(at, area)| skyzfs_nvlist::read_label(*at, area).is_ok_and(|c| c.pool_guid == guid)))
+}
+
 /// One directory on the path down to the private directory, as `lstat`
 /// reads it (design §5.4 at 1ad9eec; [`private_dir`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1882,18 +1899,7 @@ impl<H: Host> Undo for System<H> {
     }
 
     fn labelled(&mut self, device: &str, guid: u64) -> Result<bool, Error> {
-        let path = Path::new(device);
-        let areas = match label_areas(path) {
-            Ok(a) => a,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            // Too small for four labels: none of a pool. Any other error
-            // is one: nothing is known of the device's labels.
-            Err(e) if e.get_ref().is_some_and(|i| i.is::<TooSmall>()) => return Ok(false),
-            Err(e) => return Err(Error::Failed(format!("the labels of {device}: {e}"))),
-        };
-        Ok(areas.iter().any(|(at, area)| {
-            skyzfs_nvlist::read_label(*at, area).is_ok_and(|c| c.pool_guid == guid)
-        }))
+        holds_label(device, label_areas(Path::new(device)), guid)
     }
 
     fn labelclear(&mut self, device: &str) -> Result<(), Error> {
@@ -3094,6 +3100,27 @@ mod tests {
             matches!(Undo::labelled(&mut sys, &under, 4242), Err(Error::Failed(w)) if w.contains("the labels of")),
             "{under}"
         );
+    }
+
+    /// Review of #234: of the errors of a label read, only a device not
+    /// there or too small for four labels is taken as holding no label.
+    /// Another error of the kind `Other`, which [`TooSmall`]'s has too,
+    /// is an error of the undo, not a device with no label.
+    #[test]
+    fn only_a_device_too_small_or_missing_is_taken_as_holding_no_label() {
+        let small = holds_label("/dev/x", Err(io::Error::other(TooSmall(4096))), 1);
+        assert!(matches!(small, Ok(false)), "{small:?}");
+        let gone = holds_label("/dev/x", Err(io::ErrorKind::NotFound.into()), 1);
+        assert!(matches!(gone, Ok(false)), "{gone:?}");
+        let planted = io::Error::other("planted");
+        assert_eq!(planted.kind(), io::ErrorKind::Other);
+        let other = holds_label("/dev/x", Err(planted), 1);
+        assert!(
+            matches!(&other, Err(Error::Failed(w)) if w == "the labels of /dev/x: planted"),
+            "{other:?}"
+        );
+        let denied = holds_label("/dev/x", Err(io::ErrorKind::PermissionDenied.into()), 1);
+        assert!(matches!(denied, Err(Error::Failed(_))), "{denied:?}");
     }
 
     /// The undo empties the work directory but for the record and its
