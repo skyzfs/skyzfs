@@ -193,7 +193,7 @@ sampler() { # pool dmname file stopfile
             echo "@@ $t dm_inflight"; cat "/sys/block/$dm/inflight" 2>&1
             echo "@@ $t dm_stat"; cat "/sys/block/$dm/stat" 2>&1
             echo "@@ $t pool_state"; cat "/proc/spl/kstat/zfs/$pool/state" 2>&1
-            echo "@@ $t arc"; grep -E '^(size|c|anon_size|memory_free_bytes) ' /proc/spl/kstat/zfs/arcstats 2>&1
+            echo "@@ $t arc"; grep -E '^(size|c|c_max|anon_size|anon_data|anon_metadata|memory_free_bytes|memory_throttle_count) ' /proc/spl/kstat/zfs/arcstats 2>&1
         } >> "$file"
         if [ $((i % 3)) = 0 ]; then
             st_pid=$(cat "$sf" 2>/dev/null)
@@ -202,7 +202,11 @@ sampler() { # pool dmname file stopfile
             else
                 # shellcheck disable=SC2016  # expanded by the inner shell
                 { echo "@@ $t status"
-                  lim 10 bash -c 'echo $$ > "$0"; exec zpool status -p -s "$1"' "$sf" "$pool" 2>&1 || echo "zpool status: rc $?"
+                  lim 10 bash -c 'echo $$ > "$0"; zpool status -p -s "$1"' "$sf" "$pool" 2>&1 || echo "zpool status: rc $?"
+                  # How full the log device is: its own section, so that
+                  # the status parse does not read it.
+                  echo "@@ $t list"
+                  lim 10 bash -c 'echo $$ > "$0"; exec zpool list -v -p -H "$1"' "$sf" "$pool" 2>&1 || echo "zpool list: rc $?"
                 } >> "$file"
             fi
         fi
@@ -545,6 +549,7 @@ main_course() {
     until_t "$(awk -v t="$H0" -v w="$HOLD_S" 'BEGIN { printf "%.3f", t + w }')"
 
     step "main: the release"
+    cp /proc/spl/kstat/zfs/arcstats "$OUT/main-arcstats-hold.txt" 2>/dev/null
     rec main_dbgmsg_hold "$(dbgmsg "$OUT/main-dbgmsg.txt")"
     rec main_events_hold "$(events_dump "$OUT/main-events-hold.txt")"
     trace_mark release
@@ -809,7 +814,7 @@ cont_course() {
     local n
     for n in "${names[@]}"; do saved+=("$(param "$n")"); done
     rec cont_saved "${names[*]} = ${saved[*]}"
-    mkdev cont 4 || { rec cont_setup "FAILED: the device"; return 1; }
+    mkdev cont 16 || { rec cont_setup "FAILED: the device"; return 1; }
     mkslog cont 256 || { rec cont_setup "FAILED: the log device"; return 1; }
     slog=$SLOG
     mkdir -p "$mnt"
@@ -829,7 +834,9 @@ cont_course() {
         tl=$OUT/cont-$mode-timeline.txt
         rm -f "$WORK/cont-fill.stop"
         sampler_on "$pool" cont "$tl" "$WORK/cont-sampler.stop"
-        "${P[@]}" filler "$mnt/$mode.bin" "$OUT/cont-$mode-fill.tsv" "$WORK/cont-fill.stop" 1048576 1073741824 8 &
+        # Paced (about 50 MiB/s), so that it is still writing when the
+        # writes are held and goes on until ZFS stops it.
+        "${P[@]}" filler "$mnt/$mode.bin" "$OUT/cont-$mode-fill.tsv" "$WORK/cont-fill.stop" 1048576 6442450944 8 0.02 &
         FILLER=$!
         sleep 10
         mark=$(klog_mark)
@@ -837,6 +844,7 @@ cont_course() {
         rec "cont_${mode}_hold_begin_s" "$(retable cont "$(table cont 0 "$FOREVER_MS")")"
         sleep "$CONT_HOLD_S"
         rec "cont_${mode}_dbgmsg" "$(dbgmsg "$OUT/cont-$mode-dbgmsg.txt")"
+        cp /proc/spl/kstat/zfs/arcstats "$OUT/cont-$mode-arcstats-hold.txt" 2>/dev/null
         H1=$(now)
         rec "cont_${mode}_release_s" "$(retable cont "$(table cont 0 0)")"
         sleep 20
@@ -850,6 +858,7 @@ cont_course() {
         lim 600 zpool scrub -w "$pool" > /dev/null 2>&1
         status_rec "$pool" "cont_${mode}_" "$OUT/cont-$mode-status.txt"
         rec "cont_${mode}_verify" "$(lim 300 "${P[@]}" verify "$mnt/$mode.bin" 2>&1)"
+        rm -f "$mnt/$mode.bin"
     done
     for i in "${!names[@]}"; do echo "${saved[$i]}" > "$PZ/${names[$i]}"; done
     rec cont_restored "$(for n in "${names[@]}"; do printf '%s ' "$(param "$n")"; done)"

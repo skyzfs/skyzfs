@@ -127,8 +127,8 @@ def dmu_tx(delay, over, throttle=0, reserve=0):
             % (reserve, throttle, delay, over))
 
 
-def arc(anon, c=4096 * MIB):
-    return "c 4 %d\nsize 4 %d\nanon_size 4 %d\n" % (c, c, anon)
+def arc(anon, c=4096 * MIB, throttled=0):
+    return "c 4 %d\nsize 4 %d\nanon_size 4 %d\nmemory_throttle_count 4 %d\n" % (c, c, anon, throttled)
 
 
 STATUS = """  pool: m38a
@@ -175,7 +175,7 @@ class TimelineTests(unittest.TestCase):
                 (12, "Q", 300 * MIB, 0), (13, "O", 1200 * MIB, 0)]
         out += sample(190, "txgs", txgs(rows))
         out += sample(190, "dmu_tx", dmu_tx(20, 5, 1, 3))
-        out += sample(190, "arc", arc(1504 * MIB))
+        out += sample(190, "arc", arc(1504 * MIB, throttled=4))
         out += sample(190, "dm_inflight", "1 20")
         out += sample(190, "dm_stat", "180 0 1440 0 60 0 480 0 0 0 0")
         out += sample(210, "status", status_text(werr=0, slow=9, vstate="DEGRADED"))
@@ -184,6 +184,7 @@ class TimelineTests(unittest.TestCase):
     def test_a_hold_that_held(self):
         k = kv(m.timeline(self.held(), 100, 200))
         self.assertEqual(k["anon_max_mib"], "1504.0")
+        self.assertEqual(k["arc_memory_throttle"], "4")
         self.assertEqual(k["arc_c_at_hold_mib"], "2048.0")
         self.assertEqual(k["largest_group_kstat"], "txg 10: 6.0 MiB written, 5.0 MiB dirty")
         self.assertEqual((k["tx_memory_reserve"], k["dirty_at_memory_reserve_mib"]), ("3", "1004.0"))

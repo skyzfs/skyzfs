@@ -368,6 +368,7 @@ def timeline(text, h0, h1, grace=15.0):
     secs = sections(text)
     anon = []  # (t, arcstats anon_size: dirty data not yet written)
     arc_c = []  # (t, arcstats c)
+    throttle = []  # (t, arcstats memory_throttle_count)
     largest = None  # (nwritten, txg, ndirty) of a committed group, from the kstat
     tx = []  # (t, dmu_tx dict)
     infl = []  # (t, reads, writes)
@@ -400,6 +401,8 @@ def timeline(text, h0, h1, grace=15.0):
                 anon.append((t, k["anon_size"]))
             if "c" in k:
                 arc_c.append((t, k["c"]))
+            if "memory_throttle_count" in k:
+                throttle.append((t, k["memory_throttle_count"]))
         elif name == "dm_inflight":
             f = " ".join(lines).split()
             if len(f) >= 2:
@@ -452,6 +455,9 @@ def timeline(text, h0, h1, grace=15.0):
            ("arc_c_at_hold_mib", fmt(c0[1] / MIB if c0 else None)),
            ("largest_group_kstat", "-" if largest is None else "txg %d: %.1f MiB written, %.1f MiB dirty" % (
                largest[1], largest[0] / MIB, largest[2] / MIB))]
+    m0 = at(throttle, h0)
+    m1 = at(throttle, h1)
+    out.append(("arc_memory_throttle", str(m1[1] - m0[1]) if m0 and m1 else "-"))
     tx0 = at(tx, h0)
     tx1 = at(tx, h1)
     for k in ("dmu_tx_dirty_throttle", "dmu_tx_dirty_delay", "dmu_tx_dirty_over_max",
