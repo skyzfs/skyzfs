@@ -58,6 +58,33 @@ Every time is in seconds since the epoch unless said otherwise.
         4 MiB regions. Markers "m38a T EPOCH" in the trace give its
         clock.
 
+    m38a_probe.py cost TRACE TIMELINE ZILS H0 H1 OUTTSV [LABEL0_SECTOR]
+        The groups of `groups`, each joined with its txg's row of the
+        txgs kstat (from the sampler's file: ndirty, nwritten) and with
+        the intent log's blocks written to the normal class (the held
+        device) during it, from ZILS, the fast sampler's lines
+        "T NAME=VALUE ..." of the zil kstat: what a group wrote beyond
+        its dirty data, and how much of that the intent log was. Per
+        group in OUTTSV; the group open at the hold, the largest and the
+        groups before the hold on stdout.
+
+    m38a_probe.py zilsampler KSTAT OUT STOPFILE [EVERY_S]
+        Every EVERY_S seconds (0.1) until STOPFILE exists, the counters
+        of KSTAT (/proc/spl/kstat/zfs/zil) as one line "T NAME=VALUE ..."
+        appended to OUT: the ZILS of `cost`.
+
+    m38a_probe.py watchreader PROC PID LOG STOPFILE OUTDIR [STALL_S [EVERY_S [MOST]]]
+        Watch the reader PID: when its LOG has had no new line for
+        STALL_S seconds (2), write what its tasks wait in (state, wait
+        channel, kernel stack) and every task in uninterruptible sleep
+        to OUTDIR/reader-stall-NN.txt, and a line to
+        OUTDIR/reader-watch.tsv; again every EVERY_S seconds (30) of
+        the same stall, at most MOST times (30). Until STOPFILE exists
+        or PID is gone.
+
+    m38a_probe.py readerwatch TSV H0 H1
+        The stalls of the reader that `watchreader` saw in [H0, H1].
+
     m38a_probe.py cmds FILE H0 H1
         The commands run during a hold (check 4): one line per command.
 
@@ -70,8 +97,10 @@ Every time is in seconds since the epoch unless said otherwise.
         missing fails and names the key. The pins are in PINS.
 
     m38a_probe.py control RESULTS PREFIX PIN
-        The same pin on a control: "CAUGHT: why" when the pin fails,
-        "MISSED: why" when it passes.
+        The same pin on a control: "CAUGHT: why" when the pin fails on
+        a measurement, "MISSED: why" when it passes or when it fails for
+        want of a measurement (a control must be caught by what the
+        planted fault did, not by a key that is missing).
 
     m38a_probe.py stuck PROC OUTFILE [PID...]
         The tasks under PROC (/proc) in uninterruptible sleep (state D),
@@ -728,6 +757,190 @@ def group_rows(gs):
             "%.1f" % (len(g.regions) * REGION / exact) if exact else "-")
 
 
+# ---------------------------------------------------------------- what a group wrote beyond its dirty data
+
+TXG_SLOTS = (UB_RING[1] - UB_RING[0]) // BLOCK  # uberblocks of 4 KiB (ashift 12) in a ring
+JOIN_S = 3.0  # a group's last uberblock write and its txg's end of sync, at most this far apart
+
+
+def txg_hist(text):
+    """The committed rows of every txgs section of the sampler's file, by
+    txg: dicts with birth (ns of the raw monotonic clock), ndirty,
+    nwritten (bytes, every vdev) and the end of the sync (ns)."""
+    out = {}
+    for _t, name, lines in sections(text):
+        if name != "txgs":
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) < 12 or not f[0].isdigit() or f[2] != "C":
+                continue
+            try:
+                n = [int(x) for x in (f[0], f[1], f[3], f[5], f[8], f[9], f[10], f[11])]
+            except ValueError:
+                continue
+            out[n[0]] = {"txg": n[0], "birth": n[1], "ndirty": n[2], "nwritten": n[3],
+                         "end": n[1] + n[4] + n[5] + n[6] + n[7], "stime": n[7]}
+    return out
+
+
+def zil_sampler(kstat, out, stopfile, every=0.1, clock=time.time, sleep=time.sleep):
+    """Every EVERY seconds until STOPFILE exists, one line of KSTAT (the
+    zil kstat) to OUT: "T NAME=VALUE ..." of its counters."""
+    n = 0
+    with open(out, "a", buffering=1) as f:
+        while not os.path.exists(stopfile):
+            text = _read(kstat)
+            if text is not None:
+                k = kstat_named(text.splitlines())
+                f.write("%.6f %s\n" % (clock(), " ".join("%s=%d" % x for x in sorted(k.items()))))
+                n += 1
+            sleep(every)
+    return n
+
+
+def zil_samples(lines):
+    """The fast sampler's lines "T NAME=VALUE ...": [(t, {name: value})] by t."""
+    out = []
+    for line in lines:
+        f = line.split()
+        if not f:
+            continue
+        try:
+            t = float(f[0])
+        except ValueError:
+            continue
+        d = {}
+        for kv_ in f[1:]:
+            k, _, v = kv_.partition("=")
+            if v.isdigit():
+                d[k] = int(v)
+        out.append((t, d))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def zil_from_timeline(text):
+    """The zil kstat of the sampler's own sections (every SAMPLE_S), for
+    a run without the fast sampler: the same form as zil_samples."""
+    return sorted(((t, kstat_named(lines)) for t, name, lines in sections(text) if name == "zil"),
+                  key=lambda x: x[0])
+
+
+def counter_at(samples, name, t):
+    """A counter at t, linear between the two samples around it; None
+    outside the samples."""
+    xs = [(s, d[name]) for s, d in samples if name in d]
+    if not xs or t < xs[0][0] or t > xs[-1][0]:
+        return None
+    for (a, va), (b, vb) in zip(xs, xs[1:]):
+        if a <= t <= b:
+            return va if b == a else va + (vb - va) * (t - a) / (b - a)
+    return xs[-1][1]
+
+
+def counter_delta(samples, name, a, b):
+    va, vb = counter_at(samples, name, a), counter_at(samples, name, b)
+    return None if va is None or vb is None else vb - va
+
+
+def trace_offset(lines):
+    """Epoch minus the trace's clock, from its first marker; None without one."""
+    for line in lines:
+        m = MARK.search(line)
+        if m:
+            return float(m.group(3)) - float(m.group(1))
+    return None
+
+
+ZIL_NORMAL = "zil_itx_metaslab_normal_bytes"
+
+
+def cost(gs, off, rows, zils):
+    """Each ended group with its txg's row and the intent log's bytes to
+    the normal class while it was written: [(group, row or None, zil or None)].
+    A group is its txg when the ring slot is the txg's and its last write
+    is within JOIN_S of the txg's end of sync (the kstat's clock is the
+    raw monotonic one, the trace's the monotonic one)."""
+    out = []
+    for g in gs:
+        if g.end is None:
+            continue
+        best = None
+        if off is not None:
+            for row in rows.values():
+                if g.slot is None or row["txg"] % TXG_SLOTS != g.slot:
+                    continue
+                d = abs(row["end"] / 1e9 + off - g.end)
+                if d <= JOIN_S and (best is None or d < best[0]):
+                    best = (d, row)
+        out.append((g, best[1] if best else None, counter_delta(zils, ZIL_NORMAL, g.start, g.end)))
+    return out
+
+
+def cost_rows(joined):
+    yield ("start\tend\tslot\ttxg\ttrace_mib\tndirty_mib\tnwritten_mib\tzil_normal_mib\tresidual_mib"
+           "\texact_mib\tregions_mib\tregions_over_ndirty")
+    for g, row, z in joined:
+        nd = row["ndirty"] if row else None
+        res = g.bytes - nd - z if row and z is not None else None
+        yield "%.3f\t%.3f\t%s\t%s\t%.2f\t%s\t%s\t%s\t%s\t%.2f\t%d\t%s" % (
+            g.start, g.end, "-" if g.slot is None else g.slot, row["txg"] if row else "-",
+            g.bytes / MIB, fmt(None if nd is None else nd / MIB, 1, 2),
+            fmt(row["nwritten"] / MIB if row else None, 1, 2), fmt(None if z is None else z / MIB, 1, 2),
+            fmt(None if res is None else res / MIB, 1, 2), len(g.blocks) * BLOCK / MIB, len(g.regions) * 4,
+            fmt(len(g.regions) * REGION / nd if nd else None, 1, 2))
+
+
+def cost_summary(joined, zils, h0, h1):
+    """What the group open at the hold, the largest group by regions and
+    the groups before the hold wrote, against their dirty data and the
+    intent log."""
+    out = [("joined", "%d of %d groups" % (sum(1 for _g, r, _z in joined if r), len(joined)))]
+    before = [(g, r, z) for g, r, z in joined if g.end < h0 and r and r["ndirty"] > 0 and z is not None]
+    ratios = [g.bytes / r["ndirty"] for g, r, _z in before]
+    out.append(("before_trace_over_ndirty_p50", fmt(statistics.median(ratios) if ratios else None, 1, 2)))
+    gap = sum(g.bytes - r["ndirty"] for g, r, _z in before)
+    zil = sum(z for _g, _r, z in before)
+    out.append(("before_gap_mib", fmt(gap / MIB if before else None)))
+    out.append(("before_zil_normal_mib", fmt(zil / MIB if before else None)))
+    out.append(("before_residual_mib", fmt((gap - zil) / MIB if before else None)))
+    hz = counter_delta(zils, ZIL_NORMAL, h0, h1)
+    out.append(("zil_normal_hold_mib", fmt(None if hz is None else hz / MIB)))
+
+    def one(prefix, g, r, z):
+        nd = r["ndirty"] if r else None
+        exact = len(g.blocks) * BLOCK
+        reg = len(g.regions) * REGION
+        out.append((prefix + "txg", str(r["txg"]) if r else "-"))
+        out.append((prefix + "trace_mib", fmt(g.bytes / MIB)))
+        out.append((prefix + "ndirty_mib", fmt(None if nd is None else nd / MIB)))
+        out.append((prefix + "nwritten_mib", fmt(r["nwritten"] / MIB if r else None)))
+        out.append((prefix + "gap_mib", fmt(None if nd is None else (g.bytes - nd) / MIB)))
+        out.append((prefix + "zil_normal_mib", fmt(None if z is None else z / MIB)))
+        out.append((prefix + "residual_mib", fmt(None if nd is None or z is None else (g.bytes - nd - z) / MIB)))
+        out.append((prefix + "exact_mib", fmt(exact / MIB)))
+        out.append((prefix + "regions_mib", str(len(g.regions) * 4)))
+        out.append((prefix + "regions_over_ndirty", fmt(reg / nd if nd else None, 1, 2)))
+        out.append((prefix + "regions_over_exact", fmt(reg / exact if exact else None, 1, 2)))
+
+    stalled = next(((g, r, z) for g, r, z in joined if g.start < h0 <= g.end), None)
+    if stalled:
+        g, r, z = stalled
+        one("stalled_", g, r, z)
+        # The intent log's part of it before the hold, while held, after
+        # the release.
+        for name, a, b in (("before_hold", g.start, h0), ("hold", h0, h1), ("after_release", h1, g.end)):
+            d = counter_delta(zils, ZIL_NORMAL, a, b) if b > a else 0
+            out.append(("stalled_zil_normal_%s_mib" % name, fmt(None if d is None else d / MIB)))
+    else:
+        out.append(("stalled_txg", "-"))
+    big = max(joined, key=lambda x: len(x[0].regions), default=None)
+    if big:
+        one("largest_", *big)
+    return out
+
+
 def cmds(lines, h0, h1, settle=120.0):
     """FILE lines: NAME NEEDS_SYNC BEGAN RAN RC OUTCOME GONE. OUTCOME:
     ended (returned within its limit of RAN s), killed (the limit's kill
@@ -869,6 +1082,117 @@ def stuck_report(tasks):
     return "\n".join(text) + ("\n" if text else ""), pairs
 
 
+# ---------------------------------------------------------------- a read that does not end
+
+FRAME = re.compile(r"\]\s+([A-Za-z0-9_.]+)\+0x")
+
+
+def frames(stack, n=6):
+    """The first N function names of a kernel stack, innermost first:
+    "a<b<c"; "-" for none."""
+    names = FRAME.findall(stack or "")
+    return "<".join(names[:n]) or "-"
+
+
+def reader_snapshot(proc, pid, t, since):
+    """What the reader's tasks wait in, and every task in uninterruptible
+    sleep: (text for the file, "state<TAB>wchan<TAB>frames<TAB>D tasks")."""
+    mine = [x for x in stuck(proc, [pid]) if x["pid"] == int(pid)]
+    tdir = os.path.join(proc, str(pid), "task")
+    try:
+        tids = sorted((x for x in os.listdir(tdir) if x.isdigit()), key=int)
+    except OSError:
+        tids = []
+    tasks = []
+    for tid in tids:
+        text = _read(os.path.join(tdir, tid, "stat"))
+        if text is None:
+            continue
+        try:
+            _p, comm, state, _pp = proc_stat(text)
+        except (ValueError, IndexError):
+            continue
+        tasks.append((int(tid), comm, state, (_read(os.path.join(tdir, tid, "wchan")) or "").strip() or "-",
+                      _read(os.path.join(tdir, tid, "stack"))))
+    if not tasks and mine:
+        x = mine[0]
+        tasks = [(x["pid"], x["comm"], x["state"], x["wchan"], x["stack"])]
+    others = [x for x in stuck(proc) if x["pid"] != int(pid)]
+    text = ["== at %.3f, the reader's log %.1f s without a new line" % (t, since)]
+    for tid, comm, state, wchan, stack in tasks:
+        text.append("== reader task %d (%s) state %s wchan %s" % (tid, comm, state, wchan))
+        text.append(stack.rstrip("\n") if stack else "stack: unreadable")
+    body, _pairs = stuck_report(others)
+    text.append("== every other task in uninterruptible sleep: %d" % len(others))
+    text.append(body.rstrip("\n"))
+    # The reader's own task (the one that reads) is the first; with
+    # threads, the first that is not sleeping in the interpreter.
+    lead = next((x for x in tasks if x[2] == "D"), tasks[0] if tasks else None)
+    d = " ".join("%s:%d@%s" % (x["comm"], x["pid"], x["wchan"]) for x in others[:8]) or "-"
+    if lead is None:
+        line = "-\t-\t-\t" + d
+    else:
+        line = "%s\t%s\t%s\t%s" % (lead[2], lead[3], frames(lead[4]), d)
+    return "\n".join(text) + "\n", line
+
+
+def watch_reader(proc, pid, log, stopfile, outdir, stall_s=2.0, every_s=30.0, most=30, tick=0.5,
+                 clock=time.time, sleep=time.sleep):
+    """The loop of `watchreader`; the count of snapshots written."""
+    os.makedirs(outdir, exist_ok=True)
+    dumps = 0
+    stall = last = None
+    with open(os.path.join(outdir, "reader-watch.tsv"), "a", buffering=1) as out:
+        while not os.path.exists(stopfile) and _read(os.path.join(proc, str(pid), "stat")) is not None:
+            try:
+                mt = os.stat(log).st_mtime
+            except OSError:
+                mt = None
+            t = clock()
+            if mt is not None and t - mt >= stall_s and dumps < most and (stall != mt or t - last >= every_s):
+                dumps += 1
+                text, line = reader_snapshot(proc, pid, t, t - mt)
+                with open(os.path.join(outdir, "reader-stall-%02d.txt" % dumps), "w") as f:
+                    f.write(text)
+                out.write("%.3f\t%.3f\t%.1f\t%s\n" % (t, mt, t - mt, line))
+                stall, last = mt, t
+            sleep(tick)
+    return dumps
+
+
+def readerwatch(lines, h0, h1):
+    """The stalls `watch_reader` saw that began in [h0, h1]: one per log
+    time; the first one's wait in words."""
+    stalls = {}
+    for line in lines:
+        f = line.rstrip("\n").split("\t")
+        if len(f) < 7:
+            continue
+        try:
+            t, mt, since = float(f[0]), float(f[1]), float(f[2])
+        except ValueError:
+            continue
+        if not h0 <= mt <= h1:
+            continue
+        s = stalls.setdefault(mt, {"first": (t, f[3], f[4], f[5], f[6]), "since": since, "n": 0})
+        s["since"] = max(s["since"], since)
+        s["n"] += 1
+    out = [("reader_stalls", str(len(stalls)))]
+    if stalls:
+        mt = min(stalls)
+        s = stalls[mt]
+        _t, state, wchan, fr, d = s["first"]
+        out.append(("reader_stall_first", "began %.1f s into the hold, seen for %.0f s (%d snapshots): "
+                    "state %s, wchan %s, stack %s; in D besides: %s" % (
+                        mt - h0, s["since"], s["n"], state, wchan, fr, d)))
+        longest = max(stalls.values(), key=lambda x: x["since"])
+        out.append(("reader_stall_longest_seen_s", fmt(longest["since"])))
+    else:
+        out.append(("reader_stall_first", "-"))
+        out.append(("reader_stall_longest_seen_s", "-"))
+    return out
+
+
 # ---------------------------------------------------------------- the pins
 
 def _num(v):
@@ -985,6 +1309,8 @@ def judge(path, prefix, pin):
 
 def control(path, prefix, pin):
     ok, why = PINS[pin](load(path, prefix))
+    if not ok and why.startswith("no measurement"):
+        return "MISSED: the pin failed for want of a measurement, not on the fault: " + why
     return ("MISSED: " if ok else "CAUGHT: ") + why
 
 
@@ -1030,6 +1356,34 @@ def main(argv):
             for row in group_rows(gs):
                 f.write(row + "\n")
         emit(group_summary(gs, h0, h1, lost, disc, fl), "groups_")
+    elif cmd == "cost":
+        h0, h1 = float(a[3]), float(a[4])
+        with open(a[0], errors="replace") as f:
+            off = trace_offset(f)
+        with open(a[0], errors="replace") as f:
+            gs = groups(f, h0, h1, *(int(x) for x in a[6:7]))[0]
+        with open(a[1], errors="replace") as f:
+            tl = f.read()
+        rows = txg_hist(tl)
+        zils = []
+        if os.path.exists(a[2]):
+            with open(a[2], errors="replace") as f:
+                zils = zil_samples(f)
+        if not zils:
+            zils = zil_from_timeline(tl)
+        joined = cost(gs, off, rows, zils)
+        with open(a[5], "w") as f:
+            for row in cost_rows(joined):
+                f.write(row + "\n")
+        emit(cost_summary(joined, zils, h0, h1), "cost_")
+    elif cmd == "zilsampler":
+        print(zil_sampler(a[0], a[1], a[2], *(float(x) for x in a[3:4])))
+    elif cmd == "watchreader":
+        print(watch_reader(a[0], int(a[1]), a[2], a[3], a[4], *(float(x) for x in a[5:7]),
+                           *(int(x) for x in a[7:8])))
+    elif cmd == "readerwatch":
+        with open(a[0]) as f:
+            emit(readerwatch(f, float(a[1]), float(a[2])))
     elif cmd == "cmds":
         with open(a[0]) as f:
             emit(cmds(f, float(a[1]), float(a[2])))
