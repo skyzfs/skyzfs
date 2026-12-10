@@ -627,7 +627,7 @@ wait_pid() { # pid seconds: the exit status, or 124 when still there
 }
 
 main_course() {
-    local pool=m38a mnt=$WORK/mnt/m38a slog T0 H0 H1 E PGEND tl rc mark pglines fill_err pg_err s
+    local pool=m38a mnt=$WORK/mnt/m38a slog T0 H0 H1 E PGEND tl rc mark pglines pgstop fill_err pg_err s
     step "main: the pool"
     mkdev main "$DATA_GB" || { rec main_setup "FAILED: the held device"; return 1; }
     rec main_data_gb "$DATA_GB"
@@ -743,6 +743,9 @@ main_course() {
     rec main_filler_exit "$fill_err"
     until_t "$(awk -v t="$H1" -v w="$AFTER_S" 'BEGIN { printf "%.3f", t + w }')"
     E=$(now)
+    # The server's log is judged up to here: the TERM below ends the
+    # clients' connections, which the server logs as FATAL.
+    pgstop=$(wc -l < "$WORK/pg.log")
     if alive "$PGB"; then
         # Still running, as it should: stopped here with TERM (a job begun
         # with & ignores SIGINT). Its status must then be that of TERM,
@@ -768,7 +771,8 @@ main_course() {
     klog_rec "$mark" main_ "$OUT/main-klog.txt"
 
     step "main: what was measured"
-    tail -n +"$((pglines + 1))" "$WORK/pg.log" > "$OUT/main-pg.log"
+    sed -n "$((pglines + 1)),${pgstop}p" "$WORK/pg.log" > "$OUT/main-pg.log"
+    tail -n +"$((pgstop + 1))" "$WORK/pg.log" > "$OUT/main-pg-after-stop.log"
     "${P[@]}" pgbench "$OUT/main-pgbench.err" "$rc" "$T0" "$H0" "$H1" "$E" "$OUT/main-pg.log" | recall main_
     "${P[@]}" reads "$OUT/main-reads.tsv" "$(awk -v t="$H0" 'BEGIN { printf "%.3f", t + 5 }')" "$H1" | recall main_
     "${P[@]}" reads "$OUT/main-reads.tsv" "$(awk -v t="$T0" 'BEGIN { printf "%.3f", t + 10 }')" "$H0" | recall main_before_
