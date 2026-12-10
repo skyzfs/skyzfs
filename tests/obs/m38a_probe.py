@@ -415,6 +415,7 @@ def timeline(text, h0, h1, grace=15.0):
     tx = []  # (t, dmu_tx dict)
     infl = []  # (t, reads, writes)
     held = []  # (t, reads, writes) that dm-delay holds, from its status
+    zil = []  # (t, zil kstat dict)
     dstat = []  # (t, read ios, write ios)
     committed_at = {}
     txg_samples = []  # (t, newest committed txg)
@@ -450,6 +451,8 @@ def timeline(text, h0, h1, grace=15.0):
             f = " ".join(lines).split()
             if len(f) >= 2:
                 infl.append((t, int(f[0]), int(f[1])))
+        elif name == "zil":
+            zil.append((t, kstat_named(lines)))
         elif name == "dm_held":
             f = " ".join(lines).split()
             if "delay" in f:
@@ -539,6 +542,17 @@ def timeline(text, h0, h1, grace=15.0):
     out.append(("inflight_reads_max", str(max(r for _, r, _ in hi)) if hi else "-"))
     # dm's own in-flight counter reads 0 for a request its delay target
     # holds; the target's status counts what it holds.
+    # Where the intent log's blocks went during the hold: to the log
+    # device, or to the held data device when the log device could not
+    # take them (normal), and the data written by dmu_sync (indirect).
+    z0, z1 = at(zil, h0), at(zil, h1)
+    for k in ZIL_KEYS:
+        v = "-"
+        if z0 and z1 and k in z0[1] and k in z1[1]:
+            v = str(z1[1][k] - z0[1][k])
+            if k.endswith("_bytes"):
+                v = fmt((z1[1][k] - z0[1][k]) / MIB)
+        out.append((k.replace("zil_itx_", "zil_").replace("_bytes", "_mib") + "_hold", v))
     hh = [s for s in held if h0 <= s[0] <= h1]
     out.append(("held_writes_max", str(max(w for _, _, w in hh)) if hh else "-"))
     out.append(("held_reads_max", str(max(r for _, r, _ in hh)) if hh else "-"))
@@ -767,6 +781,8 @@ def cmds(lines, h0, h1, settle=120.0):
 # ---------------------------------------------------------------- a course that does not end
 
 STUCK_LIST = 20
+ZIL_KEYS = ("zil_commit_count", "zil_itx_copied_bytes", "zil_itx_needcopy_bytes", "zil_itx_indirect_bytes",
+            "zil_itx_metaslab_normal_bytes", "zil_itx_metaslab_slog_bytes")
 
 
 def proc_stat(text):

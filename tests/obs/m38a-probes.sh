@@ -226,6 +226,7 @@ sampler() { # pool dmname file stopfile
         {
             echo "@@ $t txgs"; tail -n 14 "/proc/spl/kstat/zfs/$pool/txgs" 2>&1
             echo "@@ $t dmu_tx"; cat /proc/spl/kstat/zfs/dmu_tx 2>&1
+            echo "@@ $t zil"; cat /proc/spl/kstat/zfs/zil 2>&1
             echo "@@ $t dm_inflight"; cat "/sys/block/$dm/inflight" 2>&1
             # The delay target's status: the reads, writes (and flushes)
             # it holds. An ioctl that does not wait for the device.

@@ -172,6 +172,10 @@ class TimelineTests(unittest.TestCase):
 
         out += sample(130, "dm_inflight", "0 12")
         out += sample(130, "dm_held", "0 33554432 delay 0 37 0")
+        out += sample(95, "zil", "1 1 0x01 2 3 4 5\nname type data\nzil_commit_count 4 10\n"
+                                 "zil_itx_metaslab_normal_bytes 4 0\nzil_itx_metaslab_slog_bytes 4 1048576\n")
+        out += sample(190, "zil", "1 1 0x01 2 3 4 5\nname type data\nzil_commit_count 4 25\n"
+                                  "zil_itx_metaslab_normal_bytes 4 3145728\nzil_itx_metaslab_slog_bytes 4 9437184\n")
         out += sample(130, "status", status_text(slow=3))
         out += sample(130, "events", "42")
         rows = [(10, "C", 5 * MIB, 6 * MIB), (11, "C" if commit_in_hold else "S", 4 * MIB, 0),
@@ -205,6 +209,8 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual((k["tx_quota"], k["dirty_at_quota_mib"], k["t_quota_s"]), ("2", "1504.0", "90.0"))
         self.assertEqual(k["inflight_writes_max"], "20")
         self.assertEqual((k["held_writes_max"], k["held_reads_max"]), ("52", "1"))
+        self.assertEqual((k["zil_commit_count_hold"], k["zil_metaslab_normal_mib_hold"],
+                          k["zil_metaslab_slog_mib_hold"], k["zil_indirect_mib_hold"]), ("15", "3.0", "8.0", "-"))
         self.assertEqual(k["dev_reads"], "80")
         # Ten writes ended before the grace was over, none after.
         self.assertEqual(k["dev_writes_done"], "0")
