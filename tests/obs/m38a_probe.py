@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""The helpers and the judge of the M3.8a probes (tests/obs/m38a-probes.sh).
+
+Writes held on a pool's only data device, reads let through, for
+minutes (docs/skyzfs-m3-notes.md, "Unverified, to pin on a kernel
+before M3.8 is built", items 1 to 4, and the half-written group of
+"The bound can deadlock"). The script holds the writes; this file runs
+the probes' own processes and reads what they and the kernel wrote.
+Every time is in seconds since the epoch unless said otherwise.
+
+    m38a_probe.py reader FILE LOG STOPFILE [EVERY_S [BS]]
+        Read BS bytes (131072) at a random multiple of BS in FILE, every
+        EVERY_S seconds (0.01), until STOPFILE exists. One line a read:
+            T0  SECONDS  ERR        ERR is 0, an errno, or "short"
+
+    m38a_probe.py filler FILE LOG STOPFILE [CHUNK [LIMIT [FSYNC_EVERY]]]
+        Write CHUNK bytes (1 MiB) at a time at the end of FILE until
+        STOPFILE exists or LIMIT bytes (6 GiB) went in; with
+        FSYNC_EVERY > 0, fsync after every FSYNC_EVERY-th write. A
+        write or fsync that fails is a line and the writer goes on half
+        a second later. One line a write:
+            T0  SECONDS  BYTES  TOTAL  ERR
+        Every chunk holds the same bytes, drawn from FILLER_SEED, so
+        that `verify` can read them back.
+
+    m38a_probe.py verify FILE [CHUNK]
+        Whether every whole CHUNK of FILE holds the filler's pattern:
+        "chunks=N bad=M".
+
+    m38a_probe.py reads LOG T0 T1 [GAP_S]
+        The reads that ended in [T0, T1]: key<TAB>value lines.
+
+    m38a_probe.py filled LOG T0
+        The writes that began at or after T0: when they were first
+        delayed (a write of SLOW_S or more) and first blocked (BLOCK_S),
+        and the bytes written before each.
+
+    m38a_probe.py pgbench ERR RC T0 H0 H1 T1 [SERVERLOG]
+        pgbench's progress lines (stderr, --progress-timestamp) and its
+        errors; the server's log cut by the caller.
+
+    m38a_probe.py timeline FILE H0 H1 [GRACE_S]
+        The sampler's file ("@@ T NAME" then the raw text): dirty data,
+        the dmu_tx throttle, the groups committed during [H0+GRACE, H1],
+        the device's requests in flight, the vdevs' states and errors.
+
+    m38a_probe.py groups TRACE H0 H1 OUTTSV [LABEL0_SECTOR]
+        The writes ZFS handed the held device (ftrace block_bio_queue),
+        cut into groups at each write of label 0's uberblock ring: per
+        group its writes, bytes, distinct 4 KiB blocks and distinct
+        4 MiB regions. Markers "m38a T EPOCH" in the trace give its
+        clock.
+
+    m38a_probe.py cmds FILE H0 H1
+        The commands run during a hold (check 4): one line per command.
+
+    m38a_probe.py status FILE
+        The vdevs of a `zpool status -p [-s]`: state and error counts.
+
+    m38a_probe.py judge RESULTS PREFIX PIN
+        One pin from the keys in RESULTS (key<TAB>value) that begin
+        with PREFIX: "PASS: why" or "FAIL: why". A pin with a key
+        missing fails and names the key. The pins are in PINS.
+
+    m38a_probe.py control RESULTS PREFIX PIN
+        The same pin on a control: "CAUGHT: why" when the pin fails,
+        "MISSED: why" when it passes.
+"""
+import os
+import random
+import re
+import statistics
+import sys
+import time
+
+SECTOR = 512
+BLOCK = 4096
+REGION = 4 << 20
+MIB = 1 << 20
+# Label 0's uberblock ring: 128 KiB into the device, 128 KiB long
+# (vdev_impl.h: VDEV_UBERBLOCK_RING; the ring follows the 8 KiB pad,
+# the 8 KiB boot header and the 112 KiB of name-value pairs). A group's
+# sync writes its uberblock into each label's ring once.
+UB_RING = (128 << 10, 256 << 10)
+FILLER_SEED = 38
+SLOW_S = 0.01
+BLOCK_S = 2.0
+
+
+def now():
+    return time.time()
+
+
+# ---------------------------------------------------------------- the processes
+
+def reader(path, log, stopfile, every=0.01, bs=131072):
+    fd = os.open(path, os.O_RDONLY)
+    n = max(1, os.fstat(fd).st_size // bs)
+    rnd = random.Random(1)
+    with open(log, "w", buffering=1) as out:
+        while not os.path.exists(stopfile):
+            off = rnd.randrange(n) * bs
+            t0 = now()
+            try:
+                err = 0 if len(os.pread(fd, bs, off)) == bs else "short"
+            except OSError as e:
+                err = e.errno
+            out.write("%.6f\t%.6f\t%s\n" % (t0, now() - t0, err))
+            if every:
+                time.sleep(every)
+    os.close(fd)
+
+
+def pattern(chunk):
+    return random.Random(FILLER_SEED).randbytes(chunk)
+
+
+def filler(path, log, stopfile, chunk=MIB, limit=6 << 30, fsync_every=0):
+    buf = pattern(chunk)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    total = 0
+    i = 0
+    with open(log, "w", buffering=1) as out:
+        while total < limit and not os.path.exists(stopfile):
+            i += 1
+            t0 = now()
+            err = 0
+            n = 0
+            try:
+                n = os.write(fd, buf)
+                if fsync_every and i % fsync_every == 0:
+                    os.fsync(fd)
+            except OSError as e:
+                err = e.errno
+            total += n
+            out.write("%.6f\t%.6f\t%d\t%d\t%s\n" % (t0, now() - t0, n, total, err))
+            if err:
+                time.sleep(0.5)
+    os.close(fd)
+
+
+def verify(path, chunk=MIB):
+    want = pattern(chunk)
+    chunks = bad = 0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if len(b) < chunk:
+                break
+            chunks += 1
+            bad += b != want
+    return "chunks=%d bad=%d" % (chunks, bad)
+
+
+# ---------------------------------------------------------------- summaries
+
+def _floats(line, n):
+    f = line.rstrip("\n").split("\t")
+    if len(f) < n:
+        return None
+    try:
+        return [float(x) for x in f[:2]] + f[2:]
+    except ValueError:
+        return None
+
+
+def pct(xs, p):
+    if not xs:
+        return None
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(round(p / 100.0 * (len(xs) - 1))))]
+
+
+def fmt(x, unit=1.0, nd=1):
+    return "-" if x is None else ("%." + str(nd) + "f") % (x * unit)
+
+
+def reads(lines, t0, t1, gap_s=10.0):
+    """Reads that ended in [t0, t1]: count, errors, latency, longest gap."""
+    done = []
+    errs = 0
+    for line in lines:
+        r = _floats(line, 3)
+        if r is None:
+            continue
+        start, secs, err = r[0], r[1], r[2]
+        end = start + secs
+        if t0 <= end <= t1:
+            done.append((end, secs))
+            if err != "0":
+                errs += 1
+    ends = sorted(e for e, _ in done)
+    edges = [t0] + ends + [t1]
+    gap = max(b - a for a, b in zip(edges, edges[1:])) if t1 > t0 else 0.0
+    lats = [s for _, s in done]
+    out = [
+        ("n", str(len(done))),
+        ("errors", str(errs)),
+        ("p50_ms", fmt(pct(lats, 50), 1000, 2)),
+        ("p99_ms", fmt(pct(lats, 99), 1000, 2)),
+        ("max_ms", fmt(max(lats) if lats else None, 1000, 2)),
+        ("per_s", fmt(len(done) / (t1 - t0) if t1 > t0 else None)),
+        ("gap_s", fmt(gap, 1, 2)),
+        ("window_s", fmt(t1 - t0)),
+    ]
+    return out
+
+
+def filled(lines, t0):
+    """When a writer that began at t0 was first delayed, first blocked."""
+    first_slow = first_block = None
+    bytes_before_slow = bytes_before_block = None
+    total = 0
+    errs = 0
+    n = 0
+    longest = 0.0
+    for line in lines:
+        r = _floats(line, 5)
+        if r is None or r[0] < t0:
+            continue
+        start, secs = r[0], r[1]
+        try:
+            nbytes = int(r[2])
+        except ValueError:
+            continue
+        n += 1
+        errs += r[4] != "0"
+        longest = max(longest, secs)
+        if first_slow is None and secs >= SLOW_S:
+            first_slow, bytes_before_slow = start, total
+        if first_block is None and secs >= BLOCK_S:
+            first_block, bytes_before_block = start, total
+        total += nbytes
+    return [
+        ("writes", str(n)),
+        ("errors", str(errs)),
+        ("bytes", str(total)),
+        ("first_delay_s", fmt(None if first_slow is None else first_slow - t0)),
+        ("mib_before_delay", fmt(None if bytes_before_slow is None else bytes_before_slow / MIB)),
+        ("first_block_s", fmt(None if first_block is None else first_block - t0)),
+        ("mib_before_block", fmt(None if bytes_before_block is None else bytes_before_block / MIB)),
+        ("longest_write_s", fmt(longest, 1, 2)),
+    ]
+
+
+PROGRESS = re.compile(r"^progress: ([0-9.]+) s, ([0-9.]+) tps")
+APP_ERROR = re.compile(r"error|abort|fatal|panic", re.I)
+SERVER_ERROR = re.compile(r"\b(ERROR|FATAL|PANIC):")
+
+
+def pgbench(err_lines, rc, t0, h0, h1, t1, server_lines=()):
+    """pgbench's progress around a hold [h0, h1], and its errors."""
+    prog = []
+    errors = []
+    for line in err_lines:
+        m = PROGRESS.match(line)
+        if m:
+            prog.append((float(m.group(1)), float(m.group(2))))
+        elif APP_ERROR.search(line):
+            errors.append(line.strip())
+
+    def mean(a, b):
+        xs = [tps for t, tps in prog if a < t <= b]
+        return statistics.mean(xs) if xs else None
+
+    resume = None
+    for t, tps in prog:
+        if t > h1 and tps > 0:
+            # The progress line covers the interval that ends at t.
+            resume = max(0.0, t - h1)
+            break
+    zero = [t for t, tps in prog if h0 < t <= h1 and tps == 0]
+    first_zero = (min(zero) - h0) if zero else None
+    server = [l.strip() for l in server_lines if SERVER_ERROR.search(l)]
+    out = [
+        ("rc", str(rc)),
+        ("tps_before", fmt(mean(max(t0, h0 - 60), h0))),
+        ("tps_hold_first30", fmt(mean(h0, h0 + 30))),
+        ("tps_hold", fmt(mean(h0, h1))),
+        ("tps_after", fmt(mean(h1 + 30, t1))),
+        ("hold_zero_from_s", fmt(first_zero)),
+        ("hold_zero_intervals", str(len(zero))),
+        ("resume_s", fmt(resume)),
+        ("progress_lines", str(len(prog))),
+        ("client_errors", str(len(errors))),
+        ("server_errors", str(len(server))),
+        ("app_errors", str(len(errors) + len(server) + (0 if str(rc) == "0" else 1))),
+        ("first_error", (errors + server + ["-"])[0][:200]),
+    ]
+    return out
+
+
+def sections(text):
+    """The sampler's file: [(t, name, [lines])]."""
+    out = []
+    cur = None
+    for line in text.splitlines():
+        if line.startswith("@@ "):
+            f = line.split()
+            try:
+                cur = (float(f[1]), f[2], [])
+            except (IndexError, ValueError):
+                cur = None
+                continue
+            out.append(cur)
+        elif cur is not None:
+            cur[2].append(line)
+    return out
+
+
+def txg_rows(lines):
+    """txgs kstat rows: (txg, state, ndirty, nwritten)."""
+    out = []
+    for line in lines:
+        f = line.split()
+        if len(f) < 12 or not f[0].isdigit():
+            continue
+        try:
+            out.append((int(f[0]), f[2], int(f[3]), int(f[5])))
+        except ValueError:
+            continue
+    return out
+
+
+def kstat_named(lines):
+    out = {}
+    for line in lines:
+        f = line.split()
+        if len(f) == 3 and f[1].isdigit():
+            try:
+                out[f[0]] = int(f[2])
+            except ValueError:
+                pass
+    return out
+
+
+STATUS_ROW = re.compile(r"^\s+(\S+)\s+(ONLINE|DEGRADED|FAULTED|OFFLINE|UNAVAIL|REMOVED|SUSPENDED)"
+                        r"\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+(\d+|-))?")
+
+
+def status(lines):
+    """zpool status -p [-s]: pool state and per vdev (name, state, r, w, c, slow)."""
+    state = None
+    vdevs = []
+    in_config = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("state:"):
+            state = s.split(":", 1)[1].strip()
+        if s.startswith("NAME") and "STATE" in s:
+            in_config = True
+            continue
+        if s.startswith("errors:"):
+            in_config = False
+        if in_config:
+            m = STATUS_ROW.match(line)
+            if m:
+                slow = m.group(6)
+                vdevs.append((m.group(1), m.group(2), int(m.group(3)), int(m.group(4)),
+                              int(m.group(5)), int(slow) if slow and slow != "-" else 0))
+    return state, vdevs
+
+
+def timeline(text, h0, h1, grace=15.0):
+    secs = sections(text)
+    dirty = []  # (t, bytes in groups not committed)
+    tx = []  # (t, dmu_tx dict)
+    infl = []  # (t, reads, writes)
+    dstat = []  # (t, read ios, write ios)
+    committed_at = {}
+    txg_samples = []  # (t, newest committed txg)
+    states = set()
+    pool_states = set()
+    err_max = 0
+    slow_max = 0
+    after_states = set()
+    after_err = after_slow = 0
+    events_max = None
+    for t, name, lines in secs:
+        if name == "txgs":
+            rows = txg_rows(lines)
+            if rows:
+                dirty.append((t, sum(nd for _, st, nd, _ in rows if st != "C")))
+            done = [txg for txg, st, _nd, _nw in rows if st == "C"]
+            if rows:
+                txg_samples.append((t, max(done, default=-1)))
+            for txg in done:
+                committed_at.setdefault(txg, t)
+        elif name == "dmu_tx":
+            tx.append((t, kstat_named(lines)))
+        elif name == "dm_inflight":
+            f = " ".join(lines).split()
+            if len(f) >= 2:
+                infl.append((t, int(f[0]), int(f[1])))
+        elif name == "dm_stat":
+            f = " ".join(lines).split()
+            if len(f) >= 5:
+                dstat.append((t, int(f[0]), int(f[4])))
+        elif name == "status" and h0 <= t <= h1:
+            st, vdevs = status(lines)
+            if st:
+                pool_states.add(st)
+            for v in vdevs:
+                states.add("%s=%s" % (v[0], v[1]))
+                err_max = max(err_max, v[2], v[3], v[4])
+                slow_max = max(slow_max, v[5])
+        elif name == "status" and t > h1:
+            st, vdevs = status(lines)
+            if st:
+                after_states.add("pool=" + st)
+            for v in vdevs:
+                after_states.add("%s=%s" % (v[0], v[1]))
+                after_err = max(after_err, v[2], v[3], v[4])
+                after_slow = max(after_slow, v[5])
+        elif name == "events" and h0 <= t <= h1:
+            try:
+                n = int(lines[0].split()[0])
+                events_max = n if events_max is None else max(events_max, n)
+            except (IndexError, ValueError):
+                pass
+
+    def at(series, t):
+        """The last sample at or before t, else the first after."""
+        best = None
+        for s in series:
+            if s[0] <= t:
+                best = s
+        return best or (series[0] if series else None)
+
+    hold_dirty = [d for t, d in dirty if h0 <= t <= h1]
+    # The groups committed while the writes were held: newer than the
+    # newest committed at the last sample by h0 + grace, and read as
+    # committed by h1. The grace lets a group whose writes all ended
+    # just before the hold commit.
+    ref = [x for x in txg_samples if x[0] <= h0 + grace]
+    ref_t, base = ref[-1] if ref else (h0 + grace, -1)
+    in_hold = sorted(txg for txg, t in committed_at.items() if ref_t < t <= h1 and txg > base)
+    out = [("dirty_max_mib", fmt(max(hold_dirty) / MIB if hold_dirty else None))]
+    tx0 = at(tx, h0)
+    tx1 = at(tx, h1)
+    for k in ("dmu_tx_dirty_throttle", "dmu_tx_dirty_delay", "dmu_tx_dirty_over_max",
+              "dmu_tx_delay", "dmu_tx_suspended", "dmu_tx_error"):
+        if tx0 and tx1 and k in tx0[1] and k in tx1[1]:
+            out.append((k.replace("dmu_tx_", "tx_"), str(tx1[1][k] - tx0[1][k])))
+        else:
+            out.append((k.replace("dmu_tx_", "tx_"), "-"))
+    # The dirty data when the throttle first counted, during the hold.
+    for k, name in (("dmu_tx_dirty_delay", "dirty_at_first_delay_mib"),
+                    ("dmu_tx_dirty_over_max", "dirty_at_over_max_mib")):
+        first = None
+        if tx0 and k in tx0[1]:
+            base = tx0[1][k]
+            for t, d in tx:
+                if h0 <= t <= h1 and d.get(k, base) > base:
+                    first = t
+                    break
+        d = at(dirty, first) if first is not None else None
+        out.append((name, fmt(d[1] / MIB if d else None)))
+        out.append((name.replace("_mib", "_s").replace("dirty_at_", "t_"),
+                    fmt(None if first is None else first - h0)))
+    hi = [s for s in infl if h0 <= s[0] <= h1]
+    out.append(("inflight_writes_max", str(max(w for _, _, w in hi)) if hi else "-"))
+    out.append(("inflight_reads_max", str(max(r for _, r, _ in hi)) if hi else "-"))
+    d0 = at(dstat, h0)
+    d1 = at(dstat, h1)
+    out.append(("dev_reads", str(d1[1] - d0[1]) if d0 and d1 else "-"))
+    out.append(("dev_writes_done", str(d1[2] - d0[2]) if d0 and d1 else "-"))
+    out.append(("txgs_committed", str(len(in_hold))))
+    out.append(("txgs_committed_list", ",".join(map(str, in_hold[:10])) or "-"))
+    out.append(("vdev_states", " ".join(sorted(states)) or "-"))
+    out.append(("pool_states", " ".join(sorted(pool_states)) or "-"))
+    out.append(("pool_errors_max", str(err_max)))
+    out.append(("slow_ios_max", str(slow_max)))
+    out.append(("events_max", "-" if events_max is None else str(events_max)))
+    out.append(("after_states", " ".join(sorted(after_states)) or "-"))
+    out.append(("after_errors_max", str(after_err)))
+    out.append(("after_slow_ios_max", str(after_slow)))
+    return out
+
+
+TRACE = re.compile(r"\s(\d+\.\d+): block_bio_queue: (\d+),(\d+) (\S+) (\d+) \+ (\d+)")
+MARK = re.compile(r"\s(\d+\.\d+): tracing_mark_write: m38a (\S+) ([0-9.]+)")
+LOST = re.compile(r"\[LOST (\d+) EVENTS\]")
+
+
+class Group:
+    def __init__(self, start):
+        self.start = start
+        self.end = None
+        self.slot = None
+        self.writes = 0
+        self.bytes = 0
+        self.blocks = set()
+        self.regions = set()
+        # Before h0, and in [h0, h1]: for the group open when the writes
+        # were first held.
+        self.before_writes = 0
+        self.before_blocks = set()
+        self.before_regions = set()
+        self.held_writes = 0
+        self.held_regions = set()
+
+    def add(self, t, sector, nsect, h0, h1):
+        self.writes += 1
+        self.bytes += nsect * SECTOR
+        b = range(sector * SECTOR // BLOCK, (sector + nsect) * SECTOR // BLOCK
+                  + bool((sector + nsect) * SECTOR % BLOCK))
+        r = range(sector * SECTOR // REGION, ((sector + nsect) * SECTOR - 1) // REGION + 1)
+        self.blocks.update(b)
+        self.regions.update(r)
+        if t < h0:
+            self.before_writes += 1
+            self.before_blocks.update(b)
+            self.before_regions.update(r)
+        elif t <= h1:
+            self.held_writes += 1
+            self.held_regions.update(r)
+
+
+def groups(lines, h0, h1, label0=0):
+    """Cut the trace's writes into groups; (list of Group, lost events, marks, discards, flushes)."""
+    off = None
+    marks = {}
+    lost = 0
+    discards = flushes = 0
+    gs = []
+    cur = None
+    ring0 = label0 + UB_RING[0] // SECTOR
+    ring1 = label0 + UB_RING[1] // SECTOR
+    pending = []
+    for line in lines:
+        m = MARK.search(line)
+        if m:
+            mono, what, epoch = float(m.group(1)), m.group(2), float(m.group(3))
+            if off is None:
+                off = epoch - mono
+            marks[what] = epoch
+            continue
+        m = LOST.search(line)
+        if m:
+            lost += int(m.group(1))
+            continue
+        m = TRACE.search(line)
+        if not m:
+            continue
+        rwbs, sector, nsect = m.group(4), int(m.group(5)), int(m.group(6))
+        if "D" in rwbs:
+            discards += 1
+            continue
+        if nsect == 0:
+            flushes += "F" in rwbs
+            continue
+        if "W" not in rwbs:
+            continue
+        pending.append((float(m.group(1)), sector, nsect))
+    if off is None:
+        return [], lost, marks, discards, flushes
+    for mono, sector, nsect in pending:
+        t = mono + off
+        if cur is None:
+            cur = Group(t)
+            gs.append(cur)
+        cur.add(t, sector, nsect, h0, h1)
+        if ring0 <= sector < ring1:
+            cur.end = t
+            cur.slot = (sector - ring0) * SECTOR // BLOCK
+            cur = None
+    return gs, lost, marks, discards, flushes
+
+
+def group_summary(gs, h0, h1, lost, discards, flushes):
+    done = [g for g in gs if g.end is not None]
+    out = [("n", str(len(done))), ("lost_events", str(lost)),
+           ("discards", str(discards)), ("flushes", str(flushes))]
+
+    def desc(g):
+        if g is None:
+            return "-"
+        return "%d writes, %.1f MiB, %d blocks of 4 KiB (%.1f MiB), %d regions of 4 MiB (%d MiB)" % (
+            g.writes, g.bytes / MIB, len(g.blocks), len(g.blocks) * BLOCK / MIB,
+            len(g.regions), len(g.regions) * 4)
+
+    before = [g for g in done if g.end < h0]
+    after = [g for g in done if g.start > h1]
+    big_before = max(before, key=lambda g: len(g.regions), default=None)
+    big_all = max(done, key=lambda g: len(g.regions), default=None)
+    big_blocks = max(done, key=lambda g: len(g.blocks), default=None)
+    out.append(("largest_before_hold", desc(big_before)))
+    out.append(("largest_before_hold_regions", str(len(big_before.regions)) if big_before else "-"))
+    out.append(("largest_before_hold_blocks", str(len(big_before.blocks)) if big_before else "-"))
+    regs = [len(g.regions) for g in before]
+    out.append(("before_hold_regions_p50", str(pct(regs, 50)) if regs else "-"))
+    out.append(("before_hold_regions_p99", str(pct(regs, 99)) if regs else "-"))
+    out.append(("largest_by_regions", desc(big_all)))
+    out.append(("largest_by_blocks", desc(big_blocks)))
+    # The group that was open when the writes were first held: the
+    # first that ended after h0 and began before it.
+    held = next((g for g in gs if g.start < h0 and (g.end is None or g.end >= h0)), None)
+    if held is not None:
+        out.append(("open_at_hold", desc(held)))
+        out.append(("open_at_hold_before", "%d writes, %d blocks of 4 KiB, %d regions of 4 MiB" % (
+            held.before_writes, len(held.before_blocks), len(held.before_regions))))
+        out.append(("open_at_hold_held", "%d writes into %d regions of 4 MiB" %
+                    (held.held_writes, len(held.held_regions))))
+    else:
+        out.append(("open_at_hold", "-"))
+    queued = sum(g.held_writes for g in gs)
+    out.append(("writes_queued_in_hold", str(queued)))
+    # The groups that were in flight: those that ended within a minute
+    # after the release, the first of them included.
+    flight = [g for g in done if h1 <= g.end <= h1 + 60]
+    out.append(("after_release_groups", str(len(flight))))
+    for i, g in enumerate(flight[:3]):
+        out.append(("after_release_%d" % (i + 1), desc(g)))
+    if flight:
+        regions = set().union(*(g.regions for g in flight))
+        blocks = sum(len(g.blocks) for g in flight)
+        out.append(("in_flight_union", "%d regions of 4 MiB (%d MiB), %d blocks of 4 KiB (%.1f MiB)" % (
+            len(regions), len(regions) * 4, blocks, blocks * BLOCK / MIB)))
+    out.append(("after_hold", str(len(after))))
+    return out
+
+
+def group_rows(gs):
+    yield "start\tend\tslot\twrites\tmib\tblocks_4k\tregions_4m\tregion_over_exact"
+    for g in gs:
+        exact = len(g.blocks) * BLOCK
+        yield "%.3f\t%s\t%s\t%d\t%.2f\t%d\t%d\t%s" % (
+            g.start, "-" if g.end is None else "%.3f" % g.end, "-" if g.slot is None else g.slot,
+            g.writes, g.bytes / MIB, len(g.blocks), len(g.regions),
+            "%.1f" % (len(g.regions) * REGION / exact) if exact else "-")
+
+
+def cmds(lines, h0, h1, settle=120.0):
+    """FILE lines: NAME NEEDS_SYNC BEGAN RAN RC OUTCOME GONE. OUTCOME:
+    ended (returned within its limit of RAN s), killed (the limit's kill
+    ended it: it waited where a signal reaches), stuck (still there
+    after the kill: an uninterruptible wait). GONE: when a stuck one was
+    no longer there, or "-"."""
+    out = []
+    must_wait = 0
+    status_ok = None
+    waited_ok = True
+    ended_ok = True
+    seen = 0
+    for line in lines:
+        f = line.rstrip("\n").split("\t")
+        if len(f) < 7 or f[0] == "name":
+            continue
+        name, need, began, ran, rc, outcome, gone = f[:7]
+        try:
+            began, ran = float(began), float(ran)
+        except ValueError:
+            continue
+        gone = None if gone in ("-", "") else float(gone)
+        seen += 1
+        rel = began - h0
+        returned_in_hold = outcome == "ended" and began + ran <= h1
+        if outcome == "ended":
+            when = "during the hold" if returned_in_hold else "after the release (+%.1f s)" % (began + ran - h1)
+            desc = "rc %s after %.1f s, %s" % (rc, ran, when)
+        elif outcome == "killed":
+            desc = "killed at its limit of %.0f s (a wait a signal ends)" % ran
+        elif gone is not None:
+            desc = "stuck at its limit of %.0f s; gone %.1f s after the release" % (ran, gone - h1)
+        else:
+            desc = "stuck at its limit of %.0f s; still there at the end" % ran
+        out.append(("cmd_" + name, "began %.0f s into the hold: %s" % (rel, desc)))
+        if name == "status" and began < h1:
+            status_ok = returned_in_hold and rc == "0"
+        if need == "1" and began < h1:
+            must_wait += 1
+            if returned_in_hold:
+                waited_ok = False
+            if outcome == "stuck" and (gone is None or gone > h1 + settle):
+                ended_ok = False
+    out.append(("cmd_count", str(seen)))
+    out.append(("cmd_status_returned", "-" if status_ok is None else ("yes" if status_ok else "no")))
+    out.append(("cmd_sync_waited", ("yes" if waited_ok else "no") if must_wait else "-"))
+    out.append(("cmd_all_ended", ("yes" if ended_ok else "no") if must_wait else "-"))
+    return out
+
+
+# ---------------------------------------------------------------- the pins
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def pin_app(k):
+    n = _num(k.get("app_errors"))
+    if n is None:
+        return False, "no measurement: app_errors"
+    return n == 0, "application errors: %s (%s)" % (k["app_errors"], k.get("first_error", "-"))
+
+
+def pin_pool(k):
+    for key in ("pool_errors_max", "pool_errors_after", "pool_state_after"):
+        if key not in k:
+            return False, "no measurement: " + key
+    ok = k["pool_errors_max"] == "0" and k["pool_errors_after"] == "0" and k["pool_state_after"] == "ONLINE"
+    return ok, "pool errors during %s, after %s, state after %s" % (
+        k["pool_errors_max"], k["pool_errors_after"], k["pool_state_after"])
+
+
+def pin_resume(k):
+    r = _num(k.get("resume_s"))
+    if r is None:
+        return False, "no measurement: resume_s (%s)" % k.get("resume_s", "missing")
+    return r <= 60, "work resumed %.1f s after the release" % r
+
+
+def pin_reads(k, gap_max=10.0):
+    for key in ("reads_n", "reads_errors", "reads_gap_s", "dev_reads"):
+        if _num(k.get(key)) is None:
+            return False, "no measurement: " + key
+    n, e, g, d = (_num(k[x]) for x in ("reads_n", "reads_errors", "reads_gap_s", "dev_reads"))
+    ok = n > 0 and e == 0 and g <= gap_max and d > 0
+    return ok, "%d reads ended in the hold, %d errors, longest gap %.1f s (at most %.0f), %d reads reached the device" % (
+        n, e, g, gap_max, d)
+
+
+def pin_param(k):
+    v = k.get("failmode")
+    if v is None:
+        return False, "no measurement: failmode"
+    ok = v == "wait"
+    return ok, "zfs_deadman_failmode reads %r" % v
+
+
+def pin_nocommit(k):
+    n = _num(k.get("txgs_committed"))
+    if n is None:
+        return False, "no measurement: txgs_committed"
+    return n == 0, "groups committed while the writes were held: %d (%s)" % (n, k.get("txgs_committed_list", "-"))
+
+
+def pin_status(k):
+    v = k.get("cmd_status_returned")
+    return v == "yes", "zpool status during the hold returned: %s" % v
+
+
+def pin_waited(k):
+    v = k.get("cmd_sync_waited")
+    return v == "yes", "every command that needs a group's sync waited for the release: %s" % v
+
+
+def pin_ended(k):
+    v = k.get("cmd_all_ended")
+    return v == "yes", "every waiting command ended within 120 s of the release: %s" % v
+
+
+PINS = {
+    "app": pin_app, "pool": pin_pool, "resume": pin_resume, "reads": pin_reads,
+    "param": pin_param, "nocommit": pin_nocommit, "status": pin_status,
+    "waited": pin_waited, "ended": pin_ended,
+}
+
+
+def load(path, prefix):
+    k = {}
+    with open(path) as f:
+        for line in f:
+            key, _, v = line.rstrip("\n").partition("\t")
+            if key.startswith(prefix):
+                k[key[len(prefix):]] = v
+    return k
+
+
+def judge(path, prefix, pin):
+    ok, why = PINS[pin](load(path, prefix))
+    return ("PASS: " if ok else "FAIL: ") + why
+
+
+def control(path, prefix, pin):
+    ok, why = PINS[pin](load(path, prefix))
+    return ("MISSED: " if ok else "CAUGHT: ") + why
+
+
+def emit(pairs, prefix=""):
+    for k, v in pairs:
+        print("%s%s\t%s" % (prefix, k, v))
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 64
+    cmd, a = argv[1], argv[2:]
+    if cmd == "reader":
+        reader(a[0], a[1], a[2], *(float(x) for x in a[3:4]), *(int(x) for x in a[4:5]))
+    elif cmd == "filler":
+        filler(a[0], a[1], a[2], *(int(x) for x in a[3:6]))
+    elif cmd == "verify":
+        print(verify(a[0], *(int(x) for x in a[1:2])))
+    elif cmd == "reads":
+        with open(a[0]) as f:
+            emit(reads(f, float(a[1]), float(a[2]), *(float(x) for x in a[3:4])), "reads_")
+    elif cmd == "filled":
+        with open(a[0]) as f:
+            emit(filled(f, float(a[1])), "fill_")
+    elif cmd == "pgbench":
+        server = []
+        if len(a) > 6 and os.path.exists(a[6]):
+            with open(a[6], errors="replace") as f:
+                server = f.readlines()
+        with open(a[0], errors="replace") as f:
+            emit(pgbench(f, a[1], *(float(x) for x in a[2:6]), server), "pg_")
+    elif cmd == "timeline":
+        with open(a[0], errors="replace") as f:
+            emit(timeline(f.read(), float(a[1]), float(a[2]), *(float(x) for x in a[3:4])))
+    elif cmd == "groups":
+        h0, h1 = float(a[1]), float(a[2])
+        with open(a[0], errors="replace") as f:
+            gs, lost, _marks, disc, fl = groups(f, h0, h1, *(int(x) for x in a[4:5]))
+        with open(a[3], "w") as f:
+            for row in group_rows(gs):
+                f.write(row + "\n")
+        emit(group_summary(gs, h0, h1, lost, disc, fl), "groups_")
+    elif cmd == "cmds":
+        with open(a[0]) as f:
+            emit(cmds(f, float(a[1]), float(a[2])))
+    elif cmd == "status":
+        with open(a[0], errors="replace") as f:
+            st, vdevs = status(f)
+        print("state\t%s" % st)
+        print("errors\t%d" % max([max(v[2], v[3], v[4]) for v in vdevs] or [0]))
+        print("slow\t%d" % max([v[5] for v in vdevs] or [0]))
+        print("vdevs\t%s" % (" ".join("%s=%s" % (v[0], v[1]) for v in vdevs) or "-"))
+    elif cmd == "judge":
+        print(judge(a[0], a[1], a[2]))
+    elif cmd == "control":
+        print(control(a[0], a[1], a[2]))
+    else:
+        print("unknown command: " + cmd, file=sys.stderr)
+        return 64
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
