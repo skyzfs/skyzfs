@@ -4860,6 +4860,7 @@ fn restore_takes_its_kill_points_keep_on_failure_and_undo_done_as_test_hooks() {
     );
     for point in [
         "record:begun",
+        "record:cloned",
         "record:log-add",
         "record:done",
         "step:clone",
@@ -4879,7 +4880,8 @@ fn restore_takes_its_kill_points_keep_on_failure_and_undo_done_as_test_hooks() {
     for (line, why) in [
         (
             format!("restore {RESTORE} --log /l --kill-at step:nothing"),
-            "--kill-at: \"step:nothing\" is not one of record:begun",
+            "--kill-at: \"step:nothing\" is not one of record:begun, record:cloned, \
+             record:log-add, record:done, step:",
         ),
         (
             format!("restore {RESTORE} --log /l --kill-at clone:after"),

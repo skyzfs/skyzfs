@@ -729,3 +729,165 @@ fn the_text_by_hand_follows_the_undo() {
         "{cloned}"
     );
 }
+
+/// Review of #234 (as 730a6a1b for a record that reads): a record that
+/// does not read, corrupt or of an older version, does not say that the
+/// run made the clone, so the text that a person is given with it names
+/// `delete --clone` only with the warning that a clone of that name may
+/// be another's, and nothing is touched.
+#[test]
+fn a_record_that_does_not_read_warns_that_the_clone_may_be_anothers() {
+    let work = Path::new(WORK);
+    let mut old = record(State::Cloned).encode().expect("encode");
+    old[4..6].copy_from_slice(&1u16.to_le_bytes());
+    let old = Record::decode(&old).expect_err("version 1");
+    assert_eq!(old, "a record of version 1, not 2");
+    let warned = |what: &str, text: &str| {
+        let at = |s: &str| {
+            text.find(s)
+                .unwrap_or_else(|| panic!("{what}: {s}: {text}"))
+        };
+        assert!(
+            at("a clone of that name may be another's") < at("delete --clone"),
+            "{what}: {text}"
+        );
+        assert!(
+            at("only where you know that this restore made it") < at("delete --clone"),
+            "{what}: {text}"
+        );
+    };
+    for why in [old, "its hash does not match".to_string()] {
+        let mut m = machine(State::Cloned);
+        m.record = Some(Found::Corrupt(why.clone()));
+        let e = before(&mut m, "skyzfsd", work, false).expect_err("refused");
+        let Error::Refused(text) = &e else {
+            panic!("{e:?}")
+        };
+        assert!(text.contains(&why), "{text}");
+        warned("before", text);
+        assert!(m.calls.is_empty() && m.out.is_empty(), "{:?}", m.calls);
+
+        let mut m = machine(State::Cloned);
+        m.record = Some(Found::Corrupt(why.clone()));
+        let left = after(&mut m, false, "skyzfsd", work);
+        let After::Left(text) = &left else {
+            panic!("{left:?}")
+        };
+        assert!(text.contains(&why), "{text}");
+        warned("after", text);
+        assert!(m.calls.is_empty() && m.out.is_empty(), "{:?}", m.calls);
+        assert!(m.bucket, "the clone is kept");
+    }
+}
+
+/// Review of #234: the record's remove, the undo's last step, fails.
+/// The error reaches the caller of `after` and of `before`, with the
+/// text by hand; all that the record names is undone but the record,
+/// which is kept (no `undo record` line, no `undo:record` point), so
+/// that the next run finds it and finishes the undo, which finds the
+/// clone gone.
+#[test]
+fn a_failed_remove_of_the_record_reaches_the_caller_and_keeps_the_record() {
+    let work = Path::new(WORK);
+    let kept = |m: &Machine| {
+        assert_eq!(m.record, Some(Found::Present(record(State::Cloned))));
+        assert!(!m.bucket, "the clone was deleted before");
+        assert!(m.work.is_empty() && m.serve.is_none(), "{m:?}");
+        assert!(!m.pools.contains_key("renamed"), "{:?}", m.pools);
+        assert_eq!(m.out.last().map(String::as_str), Some("undo clone deleted"));
+        assert_eq!(m.reached.last().map(String::as_str), Some("undo:delete"));
+        assert!(
+            !m.calls.iter().any(|c| c == "remove-record"),
+            "{:?}",
+            m.calls
+        );
+    };
+    let mut m = with_a_twin(machine(State::Cloned));
+    m.fail = Some("remove-record".into());
+    let left = after(&mut m, false, "skyzfsd", work);
+    assert!(
+        matches!(&left, After::Left(w)
+            if w.starts_with("its undo failed: error: remove-record: failed. To clean up by hand")),
+        "{left:?}"
+    );
+    kept(&m);
+    // The next run finds the record and finishes the undo.
+    m.fail = None;
+    m.out.clear();
+    before(&mut m, "skyzfsd", work, false).expect("finished");
+    assert_eq!(
+        m.out,
+        [
+            "undo found restore cloned",
+            "undo serve 0",
+            "undo work 0",
+            "undo clone gone",
+            "undo record"
+        ]
+    );
+    undone(&m, State::Cloned);
+
+    let mut m = with_a_twin(machine(State::Cloned));
+    m.fail = Some("remove-record".into());
+    let e = before(&mut m, "skyzfsd", work, false).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w)
+            if w.contains("(cloned), and its undo failed: error: remove-record: failed. To clean up by hand")),
+        "{e:?}"
+    );
+    kept(&m);
+}
+
+/// Review of #234: the record cannot be read at all (`load_record`
+/// fails). `after`, with `--keep-on-failure` or not, touches nothing and
+/// says so, with the text by hand of a run whose record is not known;
+/// `before` ends with that error, touching nothing.
+#[test]
+fn a_record_that_cannot_be_read_reaches_the_caller_with_nothing_touched() {
+    let work = Path::new(WORK);
+    for keep in [false, true] {
+        let mut m = with_a_twin(machine(State::Cloned));
+        m.fail = Some("load-record".into());
+        let planted = format!("{m:?}");
+        let left = after(&mut m, keep, "skyzfsd", work);
+        assert!(
+            matches!(&left, After::Left(w)
+                if w.starts_with("its record could not be read: error: load-record: failed. To clean up \
+                                  after a restore that did not end done")),
+            "{left:?}"
+        );
+        assert_eq!(format!("{m:?}"), planted, "touched");
+    }
+    let mut m = with_a_twin(machine(State::Cloned));
+    m.fail = Some("load-record".into());
+    let planted = format!("{m:?}");
+    let e = before(&mut m, "skyzfsd", work, false).expect_err("failed");
+    assert!(
+        matches!(&e, Error::Failed(w) if w == "load-record: failed"),
+        "{e:?}"
+    );
+    assert_eq!(format!("{m:?}"), planted, "touched");
+}
+
+/// The record's remove made to fail at each call of the file system
+/// (the unlink, the directory's sync): an error, and the remove asked
+/// again lands.
+#[test]
+fn a_failed_remove_of_the_record_is_an_error_and_lands_when_asked_again() {
+    let work = Path::new(WORK);
+    let mut failed = 0;
+    for n in 0..4 {
+        let fs = Model::default();
+        fs.base(work);
+        save(&fs, work, &record(State::Cloned)).expect("saved");
+        fs.fail_at(Some(fs.calls() + n));
+        if remove(&fs, work).is_ok() {
+            continue;
+        }
+        failed += 1;
+        fs.fail_at(None);
+        remove(&fs, work).expect("again");
+        assert_eq!(load(&fs, work).expect("load"), Found::Absent, "call {n}");
+    }
+    assert_eq!(failed, 2, "the unlink and the sync each failed once");
+}

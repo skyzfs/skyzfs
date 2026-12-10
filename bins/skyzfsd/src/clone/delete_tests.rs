@@ -630,6 +630,19 @@ enum Meddling {
     StealLease,
     /// The transaction fails, and nothing lands.
     Fail,
+    /// The head goes and the row of the last upload is written anew by
+    /// another first: the transaction meets a conflict on the head.
+    HeadGoneRowWritten,
+    /// The head and the row go by another first: the transaction meets
+    /// a conflict on the head.
+    HeadAndRowGone,
+    /// The head goes by another first, and this transaction and every
+    /// later one on the volume is answered with a conflict, with nothing
+    /// landed.
+    HeadGoneThenConflicts,
+    /// Every transaction goes through, and the delete's release of the
+    /// lease fails, with nothing released.
+    FailRelease,
 }
 
 /// The refs, with the delete's first transaction on `vol` (or on any
@@ -669,9 +682,51 @@ impl<R: RefStore> Meddle<R> {
             first
         };
         if !first {
+            if self.how == Meddling::HeadGoneThenConflicts && self.on.is_none_or(|on| on == vol) {
+                return Ok(TxnOutcome::Conflict {
+                    op_index: 0,
+                    actual: None,
+                });
+            }
             return run().await;
         }
+        let head_gone = |row: Option<Vec<u8>>| async move {
+            let head = self.inner.get(vol, "head").await?;
+            let mut ops = vec![RefOp::CasRef {
+                name: "head".into(),
+                expected: head,
+                new_commit: None,
+            }];
+            ops.push(match row {
+                Some(value) => RefOp::MetaPut {
+                    key: skyzfs_upload::ROW_KEY.into(),
+                    value,
+                },
+                None => RefOp::MetaDelete {
+                    key: skyzfs_upload::ROW_KEY.into(),
+                },
+            });
+            let gone = self.inner.transact(vol, ops).await?;
+            assert_eq!(gone, TxnOutcome::Committed);
+            skynbd_refs::Result::Ok(())
+        };
         match self.how {
+            Meddling::HeadGoneRowWritten => {
+                head_gone(Some(vec![9; 82])).await?;
+                run().await
+            }
+            Meddling::HeadAndRowGone => {
+                head_gone(None).await?;
+                run().await
+            }
+            Meddling::HeadGoneThenConflicts => {
+                head_gone(Some(vec![9; 82])).await?;
+                Ok(TxnOutcome::Conflict {
+                    op_index: 0,
+                    actual: None,
+                })
+            }
+            Meddling::FailRelease => run().await,
             Meddling::MoveHead => {
                 let head = self.inner.get(vol, "head").await?;
                 let moved = self
@@ -796,6 +851,9 @@ impl<R: RefStore> RefStore for Meddle<R> {
         vol: skynbd_types::VolumeId,
         holder: &str,
     ) -> skynbd_refs::Result<()> {
+        if self.how == Meddling::FailRelease && self.on.is_none_or(|on| on == vol) {
+            return Err(skynbd_refs::RefError::Backend("injected".into()));
+        }
         self.inner.lease_release(vol, holder).await
     }
     async fn lease_get(&self, vol: skynbd_types::VolumeId) -> skynbd_refs::Result<Option<Lease>> {
@@ -865,6 +923,147 @@ fn a_head_that_moved_is_refused_and_one_already_gone_is_taken_as_deleted() {
         "{done:?}"
     );
     assert_eq!(done.pins, ["t"]);
+    assert_deleted(&world, "pg-clone", lease);
+}
+
+/// D5 of #233's review, the read again after a conflict on the head's
+/// transaction (review of #233's leftovers): where the head is gone,
+/// the row is read again, and a row written anew meanwhile is deleted
+/// in a transaction of its own, one gone with the head is taken as
+/// deleted; either way the step counts as landed and the delete goes on
+/// to its end. Where the row's transaction is answered with a conflict
+/// again, the delete is refused as in use, with the lease kept by the
+/// delete and nothing deleted after the head; the same command then
+/// deletes the rest.
+#[test]
+fn a_conflict_on_the_head_reads_the_row_again() {
+    for how in [Meddling::HeadGoneRowWritten, Meddling::HeadAndRowGone] {
+        let world = World::new();
+        world.clone("pg-clone", "t").expect("made");
+        served(&world, "pg-clone");
+        let lease = state(&world, "pg-clone").lease;
+        let done = meddled(&world, "pg-clone", how, false).expect("deleted");
+        assert_eq!(
+            done,
+            Deleted {
+                fenced: Some(2),
+                head: true,
+                row: true,
+                clone_base: true,
+                superblock: true,
+                pins: vec!["t".into()],
+            },
+            "{how:?}"
+        );
+        assert_deleted(&world, "pg-clone", lease);
+    }
+
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    let before = state(&world, "pg-clone");
+    let refused =
+        meddled(&world, "pg-clone", Meddling::HeadGoneThenConflicts, false).expect_err("refused");
+    assert_eq!(
+        refused,
+        NotDeleted::InUse(
+            "the clone pg-clone of pg-data: its row changed while it was being deleted: a \
+             daemon uploads to it. Nothing was deleted"
+                .into()
+        )
+    );
+    let left = state(&world, "pg-clone");
+    assert_eq!(left.head, None, "the head as the other left it");
+    assert_eq!(
+        left.rows,
+        [(skyzfs_upload::ROW_KEY.to_owned(), vec![9; 82])],
+        "the row as the other wrote it"
+    );
+    assert_eq!(left.objects, before.objects, "nothing else deleted");
+    assert_eq!((left.pins, left.pin_rows), (before.pins, before.pin_rows));
+    let held = left.lease.expect("the lease");
+    assert_eq!(
+        (
+            held.holder.as_str(),
+            held.epoch,
+            held.expires_at_ms > now_ms()
+        ),
+        (HOLDER, 2, true),
+        "the delete's lease, kept"
+    );
+    let rest = deleted(&world, "pg-clone", "pg-data").expect("the rest");
+    assert_eq!(
+        rest,
+        Deleted {
+            row: true,
+            clone_base: true,
+            superblock: true,
+            pins: vec!["t".into()],
+            ..Deleted::default()
+        }
+    );
+    assert_deleted(&world, "pg-clone", before.lease);
+}
+
+/// The read again after a conflict on the head's transaction, where it
+/// matters (review of #237): a clone never served has a head and no row,
+/// so the delete's transaction holds the head alone. Another takes the
+/// head and writes the row first; the delete meets a conflict on the
+/// head, reads the row again, finds it and deletes it. Without the read
+/// again, nothing would be left to do and the row would outlive the
+/// delete.
+#[test]
+fn a_conflict_on_the_head_of_a_clone_never_served_deletes_a_row_written_meanwhile() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    let before = state(&world, "pg-clone");
+    assert!(before.head.is_some(), "a head");
+    assert_eq!(before.rows, [], "no row: never served");
+    let done = meddled(&world, "pg-clone", Meddling::HeadGoneRowWritten, false).expect("deleted");
+    assert!(done.head && done.clone_base && done.superblock, "{done:?}");
+    assert_eq!(done.fenced, None, "{done:?}");
+    assert_eq!(done.pins, ["t"]);
+    assert_deleted(&world, "pg-clone", before.lease);
+}
+
+/// The delete's release of the lease, its last step, fails (review of
+/// #233's leftovers: a plant that swallowed it was not caught). It is
+/// not swallowed: the delete ends with the error, saying all it deleted
+/// and that the same command lets the lease go. Everything else is
+/// deleted, and the lease is the delete's, live; the same command then
+/// lets it go, with nothing left to delete.
+#[test]
+fn a_failed_release_of_the_lease_is_an_error_and_the_next_lets_it_go() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    let lease = state(&world, "pg-clone").lease;
+    let failed = meddled(&world, "pg-clone", Meddling::FailRelease, false).expect_err("failed");
+    assert_eq!(
+        failed,
+        NotDeleted::Failed(
+            "the clone pg-clone of pg-data: deleted its lease, taken over at epoch 2, its head, \
+             the row of its last upload, its superblock, its clone base and its pin on the \
+             snapshot t of pg-data, but letting its lease go failed: backend error: injected. The \
+             same command lets it go"
+                .into()
+        )
+    );
+    let left = state(&world, "pg-clone");
+    assert_eq!((left.head, left.rows.len()), (None, 0));
+    assert!(world.pins("t").is_empty());
+    let held = left.lease.expect("the lease");
+    assert_eq!(
+        (
+            held.holder.as_str(),
+            held.epoch,
+            held.expires_at_ms > now_ms()
+        ),
+        (HOLDER, 2, true),
+        "the delete's lease, not let go"
+    );
+    let rest = deleted(&world, "pg-clone", "pg-data").expect("let go");
+    assert!(rest.nothing(), "{rest:?}");
     assert_deleted(&world, "pg-clone", lease);
 }
 
