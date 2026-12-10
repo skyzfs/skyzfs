@@ -3131,6 +3131,36 @@ mod tests {
         assert!(matches!(denied, Err(Error::Failed(_))), "{denied:?}");
     }
 
+    /// Review of #234: the record's read and its remove made to fail on
+    /// the machine (a directory where the record is): each is an error
+    /// that names the record, `after` says that the record could not be
+    /// read, and the directory is left as it was.
+    #[test]
+    fn a_record_that_cannot_be_read_or_removed_is_an_error() {
+        let d = tempfile::tempdir().expect("dir");
+        let mut sys = at(Default::default(), d.path(), Limits::default());
+        let planted = d.path().join(undo::RECORD).join("x");
+        fs::create_dir_all(&planted).expect("planted");
+        let e = Undo::load_record(&mut sys).expect_err("a directory");
+        assert!(
+            matches!(&e, Error::Failed(w) if w.starts_with("the record: ")),
+            "{e:?}"
+        );
+        let e = Undo::remove_record(&mut sys).expect_err("a directory");
+        assert!(
+            matches!(&e, Error::Failed(w) if w.starts_with("the record: ")),
+            "{e:?}"
+        );
+        assert!(planted.is_dir());
+        let left = undo::after(&mut sys, false, "skyzfsd", d.path());
+        assert!(
+            matches!(&left, undo::After::Left(w)
+                if w.starts_with("its record could not be read: error: the record: ")),
+            "{left:?}"
+        );
+        assert!(planted.is_dir());
+    }
+
     /// The undo empties the work directory but for the record and its
     /// lock, and removes a link without following it; and it removes
     /// nothing while anything is mounted in it (M3.5b).
