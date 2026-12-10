@@ -141,6 +141,11 @@ until_t() { # epoch: sleep until then
 sub() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", a - b }'; }
 alive() { [ -n "$1" ] && [ -e "/proc/$1" ] && [ "$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -c1)" != Z ]; }
 param() { cat "$PZ/$1" 2>/dev/null || echo unreadable; }
+# pset NAME VALUE: write a module parameter, under a limit. Setting
+# zfs_deadman_failmode takes the pools' namespace lock and waits for
+# ever while a stuck pool command holds it (26.04-arm, run 48480378992).
+# shellcheck disable=SC2016  # expanded by the inner shell
+pset() { lim 20 bash -c 'echo "$1" > "$0"' "$PZ/$1" "$2" > /dev/null 2>&1; }
 
 # ------------------------------------------------------------ state
 # Each course runs in a subshell of its own (below, "the courses"), and
@@ -384,7 +389,7 @@ cleanup_body() {
     pkill -x pgbench 2>/dev/null
     local p n v
     if [ -r "$WORK/params.saved" ]; then
-        while read -r n v; do echo "$v" > "$PZ/$n" 2>/dev/null; done < "$WORK/params.saved"
+        while read -r n v; do pset "$n" "$v"; done < "$WORK/params.saved"
         echo "the parameters put back by the cleanup: $(tr '\n' ' ' < "$WORK/params.saved")"
     fi
     for n in main ctl cont; do
@@ -402,9 +407,12 @@ cleanup() {
     [ -n "$SAMPLER_PID" ] && kill "$SAMPLER_PID" 2>/dev/null
     state_load
     HANG_COURSE=cleanup
+    local cl=$CLEANUP_LIM_S
+    # After a course that hung, much of the cleanup waits as well.
+    [ -n "$HUNG" ] && [ "$cl" -gt 300 ] && cl=300
     cleanup_body &
-    limit_wait "$!" "$CLEANUP_LIM_S" hang_evidence
-    [ $? = 124 ] && rec hang_cleanup "HANG: the cleanup did not end within $CLEANUP_LIM_S s (left: ${LIMITED_LEFT:-none}); see hang-cleanup/"
+    limit_wait "$!" "$cl" hang_evidence
+    [ $? = 124 ] && rec hang_cleanup "HANG: the cleanup did not end within $cl s (left: ${LIMITED_LEFT:-none}); see hang-cleanup/"
     dmesg > "$OUT/dmesg.txt" 2>/dev/null
     local p
     for p in "$OUT"/*.trace "$OUT"/*-timeline.txt "$OUT"/*-reads.tsv "$OUT"/*-fill.tsv "$OUT"/*-xtrace.txt; do [ -s "$p" ] && gzip -f "$p"; done
@@ -427,21 +435,29 @@ hang_evidence() {
     mkdir -p "$d"
     tree_pids "$pid" > "$d/tree.txt"
     # shellcheck disable=SC2046  # one pid a word
-    "${P[@]}" stuck /proc "$d/stuck.txt" $(cat "$d/tree.txt") | recall "hang_${c}_"
+    lim 60 "${P[@]}" stuck /proc "$d/stuck.txt" $(cat "$d/tree.txt") | recall "hang_${c}_"
     echo w > /proc/sysrq-trigger 2>/dev/null
     sleep 2
     dmesg > "$d/dmesg.txt" 2>&1
     rec "hang_${c}_klog" "blocked tasks: $(klog_hung "$d/dmesg.txt" | head -c 300); sysrq w dumps $(grep -c 'Show Blocked State' "$d/dmesg.txt"); Oops/BUG/WARNING $(grep -cE 'Oops|BUG:|WARNING:' "$d/dmesg.txt")"
-    for p in "$PZ"/zfs_deadman_* "$PZ"/zio_slow_io_ms; do printf '%s=%s\n' "${p##*/}" "$(cat "$p" 2>/dev/null)"; done > "$d/params.txt"
+    # Each read that can wait on a pool is under a limit: what holds the
+    # course can hold these as well.
+    rec "hang_${c}_klog_first" "$(grep -m1 'blocked for more than' "$d/dmesg.txt" | cut -c1-160)"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    lim 20 bash -c 'for p in "$0"/zfs_deadman_* "$0"/zio_slow_io_ms; do printf "%s=%s\n" "${p##*/}" "$(cat "$p")"; done' "$PZ" > "$d/params.txt" 2>&1 \
+        || echo "rc $? (lim 20)" >> "$d/params.txt"
     rec "hang_${c}_params" "$(tr '\n' ' ' < "$d/params.txt")"
-    for p in /proc/spl/kstat/zfs/*/state; do [ -e "$p" ] && printf '%s %s\n' "$(basename "$(dirname "$p")")" "$(cat "$p" 2>/dev/null)"; done > "$d/pool-states.txt"
+    # shellcheck disable=SC2016
+    lim 20 bash -c 'for p in /proc/spl/kstat/zfs/*/state; do [ -e "$p" ] && printf "%s %s\n" "$(basename "$(dirname "$p")")" "$(cat "$p")"; done' > "$d/pool-states.txt" 2>&1 \
+        || echo "rc $? (lim 20)" >> "$d/pool-states.txt"
     rec "hang_${c}_pools" "$(tr '\n' ' ' < "$d/pool-states.txt")"
     lim 30 zpool status -p -s > "$d/zpool-status.txt" 2>&1 || echo "zpool status: rc $? (lim 30)" >> "$d/zpool-status.txt"
     lim 60 bash -c 'zpool events -v 2>/dev/null | head -n 200000' > "$d/zpool-events.txt" 2>&1 || echo "zpool events: rc $? (lim 60)" >> "$d/zpool-events.txt"
     rec "hang_${c}_events" "$(sed -n 's/^ *class = "\(.*\)"$/\1/p' "$d/zpool-events.txt" | sort | uniq -c | sort -rn | awk '{ printf "%s %s; ", $2, $1 }')"
-    tail -n 5000 /proc/spl/kstat/zfs/dbgmsg > "$d/dbgmsg.txt" 2>/dev/null
+    lim 30 tail -n 5000 /proc/spl/kstat/zfs/dbgmsg > "$d/dbgmsg.txt" 2>&1
+    # shellcheck disable=SC2016
     { lim 20 dmsetup table; lim 20 dmsetup status; lim 20 dmsetup info -c; lim 20 losetup -a
-      for p in /sys/block/dm-*; do [ -e "$p/inflight" ] && echo "${p##*/} inflight $(cat "$p/inflight")"; done
+      lim 20 bash -c 'for p in /sys/block/dm-*; do [ -e "$p/inflight" ] && echo "${p##*/} inflight $(cat "$p/inflight")"; done'
     } > "$d/devices.txt" 2>&1
     if [ -s "$OUT/$c-xtrace.txt" ]; then
         grep -avE '^\++ [0-9.]+ (lim|sampler|alive|task_state|until_t|now|sub|wait_pid):' "$OUT/$c-xtrace.txt" | tail -n 300 > "$d/xtrace-tail.txt"
@@ -489,7 +505,7 @@ course() { # course limit_s
     state_load
     if [ "$rc" = 124 ]; then
         HUNG=$c
-        rec "hang_$c" "HANG: the course $c did not end within $2 s; tasks left after TERM and KILL: ${LIMITED_LEFT:-none}; see hang-$c/"
+        rec "hang_$c" "HANG: the course $c did not end within $2 s; tasks left after TERM and KILL: ${LIMITED_LEFT:-none}; evidence $LIMITED_EVIDENCE; see hang-$c/"
         [ "$c" = continue ] || FAILS=$((FAILS + 1))
     else
         FAILS=$((FAILS + rc))
@@ -993,7 +1009,7 @@ ctl_course() {
 
 # ------------------------------------------------------------ continue
 cont_course() {
-    local pool=m38k mnt=$WORK/mnt/m38k slog mode H0 H1 mark tl FILLER saved=()
+    local pool=m38k mnt=$WORK/mnt/m38k slog mode H0 H1 mark tl FILLER s saved=()
     local names=(zfs_deadman_failmode zfs_deadman_ziotime_ms zfs_deadman_synctime_ms zfs_deadman_checktime_ms)
     local n
     for n in "${names[@]}"; do saved+=("$(param "$n")"); done
@@ -1008,12 +1024,12 @@ cont_course() {
         -O atime=off "$pool" /dev/mapper/m38a-cont log "$slog" > "$OUT/cont-create.log" 2>&1 \
         || { rec cont_setup "FAILED: zpool create"; return 1; }
     pool_add "$pool"
-    echo 20000 > "$PZ/zfs_deadman_ziotime_ms"
-    echo 40000 > "$PZ/zfs_deadman_synctime_ms"
-    echo 5000 > "$PZ/zfs_deadman_checktime_ms"
+    pset zfs_deadman_ziotime_ms 20000
+    pset zfs_deadman_synctime_ms 40000
+    pset zfs_deadman_checktime_ms 5000
     for mode in wait continue; do
         step "continue course: failmode $mode, writes held $CONT_HOLD_S s"
-        echo "$mode" > "$PZ/zfs_deadman_failmode"
+        pset zfs_deadman_failmode "$mode" || { rec "cont_${mode}" "not run: the write of zfs_deadman_failmode=$mode did not return within 20 s"; continue; }
         rec "cont_${mode}_params" "failmode=$(param zfs_deadman_failmode) ziotime=$(param zfs_deadman_ziotime_ms) synctime=$(param zfs_deadman_synctime_ms) checktime=$(param zfs_deadman_checktime_ms)"
         lim 30 zpool events -c > /dev/null 2>&1
         echo 0 > /proc/spl/kstat/zfs/dbgmsg 2>/dev/null
@@ -1041,6 +1057,17 @@ cont_course() {
         "${P[@]}" filled "$OUT/cont-$mode-fill.tsv" "$H0" | recall "cont_${mode}_"
         rec "cont_${mode}_events" "$(events_dump "$OUT/cont-$mode-events.txt")"
         klog_rec "$mark" "cont_${mode}_" "$OUT/cont-$mode-klog.txt"
+        # What the pool is left in: its health, SUSPENDED, or WEDGED when a
+        # pool command does not return (a group's sync waits for a write
+        # that never ends, and a command holding the namespace lock waits
+        # behind it: every pool command and the parameter write wait too).
+        lim 30 zpool list -H -o health "$pool" > "$OUT/cont-$mode-health.txt" 2>&1; s=$?
+        if [ "$s" = 124 ]; then
+            rec "cont_${mode}_outcome" "WEDGED: zpool list did not return within 30 s; the kernel's blocked tasks: $(klog_hung "$OUT/cont-$mode-klog.txt")"
+            rec "cont_${mode}_verify" "skipped: the pool is wedged"
+            continue
+        fi
+        rec "cont_${mode}_outcome" "$(head -n 1 "$OUT/cont-$mode-health.txt") (rc $s)"
         lim 600 zpool scrub -w "$pool" > /dev/null 2>&1
         status_rec "$pool" "cont_${mode}_" "$OUT/cont-$mode-status.txt"
         rec "cont_${mode}_verify" "$(lim 300 "${P[@]}" verify "$mnt/$mode.bin" 2>&1)"
@@ -1049,8 +1076,13 @@ cont_course() {
         lim 60 rm -f "$mnt/$mode.bin" > "$OUT/cont-$mode-rm.log" 2>&1
         rec "cont_${mode}_rm" "rc $?"
     done
-    for i in "${!names[@]}"; do echo "${saved[$i]}" > "$PZ/${names[$i]}"; done
-    rm -f "$WORK/params.saved"
+    local unset_=""
+    for i in "${!names[@]}"; do pset "${names[$i]}" "${saved[$i]}" || unset_+="${names[$i]} "; done
+    if [ -n "$unset_" ]; then
+        rec cont_restore "FAILED: the write of ${unset_}did not return within 20 s"
+    else
+        rm -f "$WORK/params.saved"
+    fi
     rec cont_restored "$(for n in "${names[@]}"; do printf '%s ' "$(param "$n")"; done)"
     return 0
 }

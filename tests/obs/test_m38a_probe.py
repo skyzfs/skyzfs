@@ -545,6 +545,21 @@ class LimitShellTests(unittest.TestCase):
         self.assertLess(int(lines[2].split()[1]), 20)
         self.assertEqual(lines[3], "left=[] alive=0 tree=2")
 
+    def test_evidence_that_hangs_is_cut_too(self):
+        # The planted fault: what writes the evidence is caught by what
+        # holds the course (a read of a pool's kstat on a wedged pool).
+        rc, out = limited(
+            'LIMITED_EVIDENCE_S=2; on_hang() { sleep 600; }\n'
+            't0=$(date +%s); sleep 600 & limit_wait $! 1 on_hang; echo "rc=$? evidence=$LIMITED_EVIDENCE"\n'
+            'echo "took $(( $(date +%s) - t0 ))"')
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "rc=124 evidence=cut")
+        self.assertLess(int(lines[1].split()[1]), 20)
+
+    def test_evidence_that_ends(self):
+        rc, out = limited('on_hang() { :; }; sleep 600 & limit_wait $! 1 on_hang; echo "rc=$? evidence=$LIMITED_EVIDENCE"')
+        self.assertEqual(out, "rc=124 evidence=ended\n")
+
     def test_the_tree(self):
         rc, out = limited('bash -c "sleep 30 & sleep 30 & wait" & p=$!; sleep 1; tree_pids $p | wc -l; '
                           'kill $(tree_pids $p)')

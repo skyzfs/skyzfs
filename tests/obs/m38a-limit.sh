@@ -41,19 +41,25 @@ left_pids() {
 
 # limit_wait PID LIMIT_S ON_HANG: wait for PID, a background job of the
 # calling shell; its status, or 124 when it was still there LIMIT_S
-# seconds later. Then `ON_HANG PID` is called first, with the tree still
-# there, and then the tree is ended. LIMITED_LEFT holds the pids of the
-# tree still there after the KILL (empty when it ended), LIMITED_TREE
-# the tree as it was.
+# seconds later. Then `ON_HANG PID` is run first, with the tree still
+# there, in the background and for at most LIMITED_EVIDENCE_S seconds
+# (it may itself be caught by what holds the course), and then the tree
+# is ended. LIMITED_LEFT holds the pids of the tree still there after
+# the KILL (empty when it ended), LIMITED_TREE the tree as it was, and
+# LIMITED_EVIDENCE "ended" or "cut" for ON_HANG.
 # shellcheck disable=SC2034  # read by the caller
 LIMITED_LEFT=""
 # shellcheck disable=SC2034
 LIMITED_TREE=""
 # shellcheck disable=SC2034
+LIMITED_EVIDENCE=""
+LIMITED_EVIDENCE_S=${LIMITED_EVIDENCE_S:-300}
+# shellcheck disable=SC2034
 limit_wait() {
-    local pid=$1 secs=$2 on_hang=$3 end s tree
+    local pid=$1 secs=$2 on_hang=$3 end s tree hp i
     LIMITED_LEFT=""
     LIMITED_TREE=""
+    LIMITED_EVIDENCE=""
     end=$(( $(date +%s) + secs ))
     while :; do
         s=$(task_state "$pid")
@@ -63,7 +69,17 @@ limit_wait() {
     done
     tree=$(tree_pids "$pid")
     LIMITED_TREE=$(echo "$tree" | tr '\n' ' ')
-    "$on_hang" "$pid"
+    "$on_hang" "$pid" &
+    hp=$!
+    for (( i = 0; i < LIMITED_EVIDENCE_S; i++ )); do
+        case $(task_state "$hp") in ''|Z|X) break ;; esac
+        sleep 1
+    done
+    # shellcheck disable=SC2046  # one pid a word
+    case $(task_state "$hp") in
+        ''|Z|X) wait "$hp" 2>/dev/null; LIMITED_EVIDENCE="ended" ;;
+        *) kill -KILL $(tree_pids "$hp") 2>/dev/null; LIMITED_EVIDENCE="cut" ;;
+    esac
     # shellcheck disable=SC2086  # one pid a word
     kill -TERM $tree 2>/dev/null
     sleep 5
