@@ -1005,6 +1005,27 @@ fn a_conflict_on_the_head_reads_the_row_again() {
     assert_deleted(&world, "pg-clone", before.lease);
 }
 
+/// The read again after a conflict on the head's transaction, where it
+/// matters (review of #237): a clone never served has a head and no row,
+/// so the delete's transaction holds the head alone. Another takes the
+/// head and writes the row first; the delete meets a conflict on the
+/// head, reads the row again, finds it and deletes it. Without the read
+/// again, nothing would be left to do and the row would outlive the
+/// delete.
+#[test]
+fn a_conflict_on_the_head_of_a_clone_never_served_deletes_a_row_written_meanwhile() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    let before = state(&world, "pg-clone");
+    assert!(before.head.is_some(), "a head");
+    assert_eq!(before.rows, [], "no row: never served");
+    let done = meddled(&world, "pg-clone", Meddling::HeadGoneRowWritten, false).expect("deleted");
+    assert!(done.head && done.clone_base && done.superblock, "{done:?}");
+    assert_eq!(done.fenced, None, "{done:?}");
+    assert_eq!(done.pins, ["t"]);
+    assert_deleted(&world, "pg-clone", before.lease);
+}
+
 /// The delete's release of the lease, its last step, fails (review of
 /// #233's leftovers: a plant that swallowed it was not caught). It is
 /// not swallowed: the delete ends with the error, saying all it deleted

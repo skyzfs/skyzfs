@@ -1781,9 +1781,10 @@ pub fn cleanup(work: &Path, pool: Option<&str>, log: Option<&str>) -> String {
          the restore made stays in object storage, pinning its snapshot of the source, until \
          it is deleted. Nothing here says that the restore made one: a clone of that name may \
          be another's (made by a restore into another work directory, where this restore's \
-         skyzfsd clone was refused), and its delete takes it from whoever has it. So delete it \
-         only where you know that this restore made it (skyzfsd delete --clone --endpoint URL \
-         --bucket B --volume CLONE --from SOURCE)"
+         skyzfsd clone was refused), and its delete does not ask who made it: it refuses \
+         the clone only while a daemon serves it (its lease is live). So delete it only where \
+         you know that this restore made it (skyzfsd delete --clone --endpoint URL --bucket B \
+         --volume CLONE --from SOURCE)"
     )
 }
 
