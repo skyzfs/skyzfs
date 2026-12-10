@@ -511,7 +511,7 @@ def timeline(text, h0, h1, grace=15.0):
     tx1 = at(tx, h1)
     for k in ("dmu_tx_dirty_throttle", "dmu_tx_dirty_delay", "dmu_tx_dirty_over_max",
               "dmu_tx_delay", "dmu_tx_memory_reserve", "dmu_tx_memory_reclaim", "dmu_tx_group",
-              "dmu_tx_wrlog_delay", "dmu_tx_suspended", "dmu_tx_error"):
+              "dmu_tx_wrlog_delay", "dmu_tx_suspended", "dmu_tx_error", "dmu_tx_quota"):
         if tx0 and tx1 and k in tx0[1] and k in tx1[1]:
             out.append((k.replace("dmu_tx_", "tx_"), str(tx1[1][k] - tx0[1][k])))
         else:
@@ -519,7 +519,10 @@ def timeline(text, h0, h1, grace=15.0):
     # The dirty data when each throttle first counted, during the hold.
     for k, name in (("dmu_tx_dirty_delay", "dirty_at_first_delay_mib"),
                     ("dmu_tx_dirty_over_max", "dirty_at_over_max_mib"),
-                    ("dmu_tx_memory_reserve", "dirty_at_memory_reserve_mib")):
+                    ("dmu_tx_memory_reserve", "dirty_at_memory_reserve_mib"),
+                    # A transaction sent to wait for a group's sync for
+                    # want of space (dsl_dir_tempreserve_space: ERESTART).
+                    ("dmu_tx_quota", "dirty_at_quota_mib")):
         first = None
         if tx0 and k in tx0[1]:
             base = tx0[1][k]

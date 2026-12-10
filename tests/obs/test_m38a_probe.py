@@ -119,12 +119,13 @@ def txgs(rows):
     return head + "".join("%d 1 %s %d 0 %d 0 0 1 1 1 1\n" % r for r in rows)
 
 
-def dmu_tx(delay, over, throttle=0, reserve=0):
+def dmu_tx(delay, over, throttle=0, reserve=0, quota=0):
     return ("13 1 0x01 13 3536 1 1\nname type data\n"
             "dmu_tx_assigned 4 100\ndmu_tx_delay 4 0\ndmu_tx_error 4 0\ndmu_tx_suspended 4 0\n"
             "dmu_tx_memory_reserve 4 %d\n"
             "dmu_tx_dirty_throttle 4 %d\ndmu_tx_dirty_delay 4 %d\ndmu_tx_dirty_over_max 4 %d\n"
-            % (reserve, throttle, delay, over))
+            "dmu_tx_quota 4 %d\n"
+            % (reserve, throttle, delay, over, quota))
 
 
 def arc(anon, c=4096 * MIB, throttled=0):
@@ -176,7 +177,7 @@ class TimelineTests(unittest.TestCase):
         rows = [(10, "C", 5 * MIB, 6 * MIB), (11, "C" if commit_in_hold else "S", 4 * MIB, 0),
                 (12, "Q", 300 * MIB, 0), (13, "O", 1200 * MIB, 0)]
         out += sample(190, "txgs", txgs(rows))
-        out += sample(190, "dmu_tx", dmu_tx(20, 5, 1, 3))
+        out += sample(190, "dmu_tx", dmu_tx(20, 5, 1, 3, 2))
         out += sample(190, "arc", arc(1504 * MIB, throttled=4))
         out += sample(190, "dm_inflight", "1 20")
         out += sample(190, "dm_held", "0 33554432 delay 1 52 0")
@@ -200,6 +201,8 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(k["dirty_at_first_delay_mib"], "1004.0")
         self.assertEqual(k["t_first_delay_s"], "30.0")
         self.assertEqual(k["dirty_at_over_max_mib"], "1504.0")
+        # The writers sent to wait for want of space: first seen at 190.
+        self.assertEqual((k["tx_quota"], k["dirty_at_quota_mib"], k["t_quota_s"]), ("2", "1504.0", "90.0"))
         self.assertEqual(k["inflight_writes_max"], "20")
         self.assertEqual((k["held_writes_max"], k["held_reads_max"]), ("52", "1"))
         self.assertEqual(k["dev_reads"], "80")

@@ -525,7 +525,7 @@ for p in zfs_deadman_enabled zfs_deadman_failmode zfs_deadman_ziotime_ms zfs_dea
     zfs_dirty_data_sync_percent zfs_delay_min_dirty_percent zfs_delay_scale zfs_txg_timeout zfs_wrlog_data_max \
     zfs_vdev_async_write_max_active zfs_vdev_async_write_min_active zfs_vdev_sync_write_max_active \
     zfs_vdev_sync_read_max_active zfs_vdev_async_read_max_active zfs_vdev_max_active zfs_vdev_aggregation_limit \
-    zfs_arc_max zfs_zevent_len_max zfs_dbgmsg_enable; do
+    zfs_arc_max zfs_zevent_len_max zfs_dbgmsg_enable spa_asize_inflation spa_slop_shift; do
     ps_+="$p=$(param "$p") "
 done
 rec params "$ps_"
@@ -672,6 +672,10 @@ main_course() {
     until_t "$(awk -v t="$T0" -v w="$WARM_S" 'BEGIN { printf "%.3f", t + w }')"
 
     step "main: writes held for $HOLD_S s"
+    # The space a transaction is reserved against (dsl_dir_tempreserve_space
+    # reserves spa_asize_inflation times its size): what the writers
+    # stop at, when it is not zfs_dirty_data_max.
+    rec main_space_at_hold "$(lim 10 zfs get -H -p -o value available "$pool" | awk '{ printf "available %.0f MiB", $1 / 1048576 }'); $(lim 10 zpool list -H -p -o size,alloc,free "$pool" | awk '{ printf "size %.0f MiB, alloc %.0f MiB, free %.0f MiB", $1 / 1048576, $2 / 1048576, $3 / 1048576 }')"
     mark=$(klog_mark)
     trace_mark hold
     H0=$(now)
