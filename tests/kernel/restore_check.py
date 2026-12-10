@@ -147,7 +147,11 @@ says so; it is still exit 2 here.
   at each of their points and at each step of the undo, and the next
   run in the same work directory, which must undo the record of a run
   killed before its done state and restore, be refused with exit 5 on a
-  done one, and leave no pool with the killed run's GUID; one line per
+  done one, and leave no pool with the killed run's GUID, and the two
+  courses of the window before the record says cloned (k_leak_same: a
+  clone made by hand after a kill at record:begun is not deleted by the
+  undo and is taken again; k_leak_other: a clone served from another work
+  directory under the same name is never deleted); one line per
   course, the course's key; ctl_k_skipped (a fresh work directory, which
   finds no record) must be CAUGHT by what run 1 left. The environment's
   KILL_COURSES chooses them (restore_kill.chosen: all, the default, pr,

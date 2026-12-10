@@ -22,6 +22,20 @@ and log. Its kinds (COURSES):
   (the control that a done record can be undone at all).
 - undo: run 1 killed at step:log; run 2 killed at undo:X; run 3 plain
   finishes the undo and restores.
+- leak_same (k_leak_same): run 1 killed at record:begun (the clone is not
+  made yet); `skyzfsd clone` is run by hand under the name the run uses,
+  in its work directory, as if the kill had come after it ended and
+  before the record said cloned; run 2 plain undoes the begun record
+  without a word of a clone (it does not delete what the record does not
+  name) and restores, taking the leaked clone again.
+- leak_other (k_leak_other): another work directory's run is killed after
+  its clone is served (step:clone) and its serve ended, so that the name
+  has been served; run 1 in this work directory is killed at
+  record:begun with the same clone name; run 2 plain undoes without a
+  word of a clone, is refused by `skyzfsd clone` (the name is another's)
+  and its own failure is undone again without one; the other's clone is
+  still there (`skyzfsd delete --clone` by hand deletes it, and does not
+  say `nothing to delete`).
 - ctl_k_skipped: run 1 killed at step:log; run 2 in a fresh work directory
   with a new pool, which finds no record and undoes nothing: the
   inventory must find run 1's pool by its GUID (CAUGHT).
@@ -64,7 +78,7 @@ UNDO_WORD = {'delete': 'clone'}
 
 # A pull request's set: each state of each command, the first and last
 # step of an undo, and the control.
-PR_SET = ('k_restore_record-begun', 'k_restore_record-cloned', 'k_restore_step-import', 'k_restore_record-log-add', 'k_restore_step-log',
+PR_SET = ('k_leak_same', 'k_leak_other', 'k_restore_record-begun', 'k_restore_record-cloned', 'k_restore_step-import', 'k_restore_record-log-add', 'k_restore_step-log',
           'k_restore_step-rollback', 'k_restore_record-done', 'k_restore_step-mount',
           'k_browse_record-begun', 'k_browse_record-cloned', 'k_browse_step-import', 'k_browse_record-done',
           'k_undo_export', 'k_undo_delete', 'k_undo_record', 'ctl_k_skipped')
@@ -91,6 +105,13 @@ def courses():
         out.append((f'k_undo_{step}', 'undo', 'restore', f'undo:{step}',
                     [['--kill-at', 'step:log'], ['--kill-at', f'undo:{step}'], []]))
     out.append(('ctl_k_skipped', 'skipped', 'restore', 'step:log', [['--kill-at', 'step:log'], []]))
+    # The window before the record says cloned (M3.5b, undo.rs): a clone
+    # that skyzfsd made and the record does not name is leaked, never
+    # deleted by the undo, and a run in the same work directory takes it
+    # again; one under the name of another work directory's is never
+    # deleted either.
+    out.append(('k_leak_same', 'leak_same', 'restore', 'record:begun', [['--kill-at', 'record:begun'], []]))
+    out.append(('k_leak_other', 'leak_other', 'restore', 'record:begun', [['--kill-at', 'record:begun'], []]))
     return out
 
 
@@ -288,8 +309,12 @@ def judge_left(inv, cmd, pool, g_old, g_new, work):
                                                                    or src.startswith(pool + '@'))]
     if stray:
         bad.append('mounts under the altroot not of ' + pool + ': ' + '; '.join(stray[:5]))
-    if cmd == 'restore' and g_new is not None and inv['log_guids'] and set(inv['log_guids']) != {str(g_new)}:
-        bad.append(f'the log\'s labels name pool GUIDs {" ".join(sorted(set(inv["log_guids"])))}, want {g_new}')
+    if cmd == 'restore' and g_new is not None:
+        if not inv['log_guids']:
+            # A log with no labels read (zdb failed, or the log is gone) is not a log that names G_NEW.
+            bad.append(f'the log has no labels to read, want them to name {g_new}')
+        elif set(inv['log_guids']) != {str(g_new)}:
+            bad.append(f'the log\'s labels name pool GUIDs {" ".join(sorted(set(inv["log_guids"])))}, want {g_new}')
     return bad
 
 
@@ -422,6 +447,8 @@ def run_course(rc, node, f, t, course, n):
     """Run COURSE (courses()) on NODE with pool skzkN. -> (key, verdict,
     detail)."""
     key, kind, cmd, point, runs = course
+    if kind == 'leak_other':
+        return run_leak_other(rc, node, f, t, course, n)
     pool = f'skzk{n}'
     alt = os.path.join(node.alts, key)
     work = os.path.join(node.work, f'ra-{key}')
@@ -450,6 +477,8 @@ def run_course(rc, node, f, t, course, n):
             rs.append(r)
             guids |= {g for _s, g in records(r['out'])}
             invs.append(inventory(rc, alt, works, lg))
+            if kind == 'leak_same' and i == 0:
+                clone_by_hand(rc, node, args, t, w)
         seen = (rc.seen_restore if cmd == 'restore' else rc.seen_browse)(
             pool if kind != 'skipped' else f'skzk{n}b', alt)
         with open(os.path.join(node.cdir, f'seen-{key}.json'), 'w') as fh:
@@ -470,6 +499,169 @@ def run_course(rc, node, f, t, course, n):
             raise rc.RigError(f'cleaning up {key} failed: {"; ".join(bad)}')
 
 
+def option(args, name):
+    """The value of the option NAME in the agent's command line ARGS."""
+    return args[args.index(name) + 1]
+
+
+def clone_by_hand(rc, node, args, t, work):
+    """`skyzfsd clone` as the agent runs it (system.rs, make_clone), for
+    the agent command line ARGS, into WORK's volume directory: the clone
+    a kill leaves between the end of skyzfsd clone and the record that
+    says cloned. A refusal is the rig's error, not a verdict."""
+    argv = [node.e['CUT_CLONE_SKYZFSD'], 'clone', '--dir', os.path.join(work, 'vol'),
+            '--endpoint', option(args, '--endpoint'), '--bucket', option(args, '--bucket'),
+            '--volume', option(args, '--clone'), '--from', option(args, '--source'), '--snapshot', t,
+            '--manifest-out', os.path.join(work, 'manifest'), '--run-dir', option(args, '--run-dir')]
+    code, out, err = rc.run(argv, 300)
+    if code:
+        raise rc.RigError(f'skyzfsd clone by hand ({option(args, "--clone")}): exit {code}: '
+                          f'{rc.flat(err or out)[-300:]}')
+    for x in judge_hand_clone(work, out):
+        raise rc.RigError(f'skyzfsd clone by hand ({option(args, "--clone")}): {x}')
+
+
+def judge_hand_clone(work, out):
+    """What the by-hand clone did not do: [] when it said its line (the
+    clone's) and wrote the manifest into WORK, so that a clone is there for
+    the next run to find. Without it the course would pass with no clone
+    made."""
+    bad = []
+    if not out.strip():
+        bad.append('it said nothing')
+    try:
+        if os.path.getsize(os.path.join(work, 'manifest')) == 0:
+            bad.append('the manifest it wrote is empty')
+    except OSError as e:
+        bad.append(f'it left no manifest: {e}')
+    return bad
+
+
+def delete_clone_by_hand(rc, node, args):
+    """`skyzfsd delete --clone`, as the undo runs it. -> (exit status,
+    output)."""
+    argv = [node.e['CUT_CLONE_SKYZFSD'], 'delete', '--clone', '--endpoint', option(args, '--endpoint'),
+            '--bucket', option(args, '--bucket'), '--volume', option(args, '--clone'),
+            '--from', option(args, '--source')]
+    code, out, err = rc.run(argv, 300)
+    return code, out if code == 0 else err
+
+
+NOTHING_TO_DELETE = 'nothing to delete'
+
+
+def clone_lines(r):
+    """The undo's `clone` lines in run R's output, as `deleted` or `gone`."""
+    return [rest for w, rest in undo_lines(r['out'])[1] if w == 'clone']
+
+
+def judge_leak_other(rs, deleted, sources):
+    """What the course k_leak_other did wrong. RS: the runs in the order
+    the course makes them: [0] the other work directory's, killed at
+    step:clone; [1] this one's, killed at record:begun; [2] this one's
+    plain run, whose clone is refused. DELETED: (exit status, output) of
+    the by-hand `skyzfsd delete --clone` of the other's clone afterwards.
+    SOURCES: {name: GUID} of the course's pools still imported after the
+    last run."""
+    bad = []
+    bad += [f'other run: {x}' for x in judge_killed(rs[0], 'restore', 'step:clone')[0]]
+    bad += [f'run 1: {x}' for x in judge_killed(rs[1], 'restore', 'record:begun')[0]]
+    r = rs[2]
+    if r['rc'] in (0, KILLED) or not isinstance(r['rc'], int):
+        bad.append(f'run 2 ended {r["rc"]}, want the refusal of skyzfsd clone (not 0)')
+    elif 'served' not in r['err']:
+        bad.append(f'run 2\'s words do not say the name was served: {" ".join(r["err"].split())[-250:]}')
+    found, steps = undo_lines(r['out'])
+    if found != ('restore', 'begun'):
+        bad.append(f'run 2: undo found {" ".join(found) if found else "nothing"}, want restore begun')
+    if clone_lines(r):
+        bad.append(f'run 2: the undo said {" | ".join(clone_lines(r))} of a clone that no record named')
+    states = [s for s, _g in records(r['out'])]
+    if states != ['begun']:
+        bad.append(f'run 2\'s record lines {" ".join(states) or "none"}, want begun alone (the clone is refused '
+                   'before the record says cloned)')
+    if deleted[0] != 0:
+        bad.append(f'the other work directory\'s clone: skyzfsd delete --clone ended {deleted[0]}: '
+                   f'{" ".join(str(deleted[1]).split())[:200]}')
+    elif str(deleted[1]).lstrip().startswith(NOTHING_TO_DELETE):
+        bad.append('the other work directory\'s clone was gone before its own delete: something deleted it')
+    bad += [f'a pool of the course is still imported: {n}' for n in sorted(sources)]
+    return bad
+
+
+def run_leak_other(rc, node, f, t, course, n):
+    """The course k_leak_other (see the module's docs). -> (key, verdict,
+    detail)."""
+    key, _kind, cmd, _point, _runs = course
+    pool, other_pool = f'skzk{n}', f'skzk{n}b'
+    alt = os.path.join(node.alts, key)
+    work, other = os.path.join(node.work, f'ra-{key}'), os.path.join(node.work, f'ra-{key}-2')
+    works = [work, other]
+    name = f'{key}-2'  # the clone's name of the other: this work directory's runs take it too
+    os.makedirs(alt, exist_ok=True)
+    logs = [loop_log(rc, node, key), loop_log(rc, node, name)]
+    rs, guids = [], set()
+    args_of = {}
+    try:
+        for i, (w, p, lg, extra) in enumerate((
+                (other, other_pool, logs[1][1], ['--kill-at', 'step:clone']),
+                (work, pool, logs[0][1], ['--kill-at', 'record:begun']),
+                (work, pool, logs[0][1], []))):
+            args = node.args(cmd, name, p, t, alt, w) + ['--log', lg] + extra
+            args_of[i] = args
+            label = f'{key}.{i + 1}'
+            rc.drive(node.cdir, label, [], args)
+            r = rc.run_files(node.cdir, label)
+            rs.append(r)
+            guids |= {g for _s, g in records(r['out'])}
+            if i == 0:
+                # The other's serve ends, as a serve that was stopped.
+                for pid in serves_of(procs(), works)[other]:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                end = time.monotonic() + 60
+                while time.monotonic() < end and serves_of(procs(), works)[other]:
+                    time.sleep(0.25)
+                if serves_of(procs(), works)[other]:
+                    raise rc.RigError(f'{key}: the other\'s serve outlived SIGTERM')
+        inv = inventory(rc, alt, works, logs[0][1])
+        deleted = delete_clone_by_hand(rc, node, args_of[2])
+        pools = {nm: g for nm, g in inv['pools'].items() if g in guids}
+        k = judge_leak_other(rs, deleted, pools)
+        if k:
+            return key, 'FAILED', '; '.join(k)[:800]
+        return key, 'ok', ('3 runs: the other work directory\'s clone, served, was not deleted by the undo of a '
+                           'run killed at record:begun nor by its own failure\'s; its delete found it')
+    finally:
+        bad = []
+        for w, p, lb in ((work, pool, key), (other, other_pool, name)):
+            bad += rc.clean(p, w, node.cdir, lb)
+        bad += sweep(rc, guids, works)
+        for img, loop in logs:
+            code, _o, err = rc.run(['losetup', '-d', loop], 60)
+            if code:
+                bad.append(f'losetup -d {loop}: exit {code}: {rc.flat(err)[-120:]}')
+            if os.path.exists(img):
+                os.unlink(img)
+        if bad:
+            raise rc.RigError(f'cleaning up {key} failed: {"; ".join(bad)}')
+
+
+def judge_new_guid(g1, g2, n):
+    """What run N did wrong as to the pool's GUID: [] when it has one of
+    its own (G2), not the killed run's G1; a run with no GUID is left to
+    first_restore's record lines."""
+    return [f'run {n} has the killed run\'s GUID {g1}'] if g2 is not None and g2 == g1 else []
+
+
+def judge_record_removed(r):
+    """What the run after an undo killed at undo:record did wrong: [] when
+    it found no record (that undo had removed it)."""
+    return ['it found a record that the undo before it had removed'] if undo_lines(r['out'])[0] is not None else []
+
+
 def judge_course(rc, f, t, course, pool, work, rs, invs, seen):
     """(verdict, detail) of a course from its runs RS, the inventory after
     each (INVS) and what the last left (SEEN)."""
@@ -478,7 +670,7 @@ def judge_course(rc, f, t, course, pool, work, rs, invs, seen):
     bad = [f'run 1: {b}' for b in bad]
     first_point = 'step:log' if kind in ('undo', 'skipped') else point
     state = state_at(cmd, first_point)
-    if kind == 'kill':
+    if kind in ('kill', 'leak_same'):
         bad += [f'run 2: {b}' for b in judge_undo(rs[1], cmd, point, state)]
     elif kind == 'done':
         bad += [f'run 2: {b}' for b in judge_refused(rs[1], cmd, t, pool, invs[0], invs[1])]
@@ -489,8 +681,7 @@ def judge_course(rc, f, t, course, pool, work, rs, invs, seen):
         bad += [f'run 2: {b}' for b in b2]
         bad += [f'run 2: {b}' for b in judge_undo(rs[1], cmd, first_point, state, killed_at=step)]
         if step == 'record':
-            if undo_lines(rs[2]['out'])[0] is not None:
-                bad.append('run 3: it found a record that run 2\'s undo had removed')
+            bad += [f'run 3: {x}' for x in judge_record_removed(rs[2])]
         else:
             done = UNDO_STEPS[:UNDO_STEPS.index(step) + 1]
             bad += [f'run 3: {b}' for b in judge_undo(rs[2], cmd, first_point, state, done_steps=done)]
@@ -498,8 +689,7 @@ def judge_course(rc, f, t, course, pool, work, rs, invs, seen):
     pool_now = pool if kind != 'skipped' else pool + 'b'
     b, g2 = first_restore(rc, f, last, cmd, pool_now, seen['alt'] if seen else '', seen)
     bad += [f'run {len(rs)}: {x}' for x in b]
-    if g2 is not None and g2 == g1:
-        bad.append(f'run {len(rs)} has the killed run\'s GUID {g1}')
+    bad += judge_new_guid(g1, g2, len(rs))
     left = judge_left(invs[-1], cmd, pool_now, g1, g2, work if kind != 'skipped' else work + '-2')
     if kind == 'skipped':
         if bad:
@@ -512,5 +702,6 @@ def judge_course(rc, f, t, course, pool, work, rs, invs, seen):
     did = 'restored' if cmd == 'restore' else 'browsed'
     return 'ok', f'{len(rs)} runs: killed at {point}; ' + {
         'kill': f'run 2 undid the {state} record and {did}',
+        'leak_same': f'run 2 undid the {state} record, left the leaked clone alone and {did} on it',
         'done': f'run 2 refused the done record and changed nothing; run 3 (--undo-done) undid it and {did}',
         'undo': f'run 3 finished the undo and {did}'}[kind] + f'; GUID {g1} gone, {g2} in place'

@@ -74,7 +74,7 @@ on:
         description: "the commit or branch whose contrib/skyzfs-reguid is built (the GUID tool). Empty: the checkout"
         default: ""
       kill_courses:
-        description: "the kill courses (M3.5b, tests/kernel/restore_kill.py): all (the default: 31 courses), pr (13 of them), none, or course keys separated by spaces"
+        description: "the kill courses (M3.5b, tests/kernel/restore_kill.py): all (the default: 35 courses), pr (18 of them), none, or course keys separated by spaces"
         default: "all"
   pull_request:
     paths:
