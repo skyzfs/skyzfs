@@ -1237,6 +1237,16 @@ def pin_reads(k, gap_max=10.0):
         n, e, g, gap_max, d)
 
 
+def pin_nostall(k):
+    """That the watcher saw no read stall (no read without an end for
+    its STALL_S) in the window. Not a pin of the main course, where
+    pin2_reads judges the reads themselves; the control of the watcher."""
+    n = _num(k.get("reader_stalls"))
+    if n is None:
+        return False, "no measurement: reader_stalls (%s)" % k.get("reader_stalls", "missing")
+    return n == 0, "stalls the watcher saw: %d (%s)" % (n, k.get("reader_stall_first", "-"))
+
+
 def pin_param(k):
     v = k.get("failmode")
     if v is None:
@@ -1288,7 +1298,7 @@ def pin_limit(k):
 PINS = {
     "app": pin_app, "pool": pin_pool, "resume": pin_resume, "reads": pin_reads,
     "param": pin_param, "nocommit": pin_nocommit, "status": pin_status,
-    "waited": pin_waited, "ended": pin_ended, "limit": pin_limit,
+    "waited": pin_waited, "ended": pin_ended, "limit": pin_limit, "nostall": pin_nostall,
 }
 
 

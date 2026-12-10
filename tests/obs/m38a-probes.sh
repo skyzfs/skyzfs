@@ -995,6 +995,11 @@ ctl_course() {
     sampler_on "$pool" ctl "$tl" "$WORK/ctl-sampler.stop"
     "${P[@]}" reader "$mnt/cold/cold.bin" "$OUT/ctl-rh-reads.tsv" "$WORK/ctl-reader.stop" &
     READER=$!
+    # The watcher of the main course's reader, on a read held for sure:
+    # it must see the stall and say where the reader waits.
+    "${P[@]}" watchreader /proc "$READER" "$OUT/ctl-rh-reads.tsv" "$WORK/ctl-reader.stop" "$OUT/ctl-rh-watch" \
+        > /dev/null 2>&1 &
+    local WATCH=$!
     sleep 10
     H0=$(now)
     rec ctl_rh_hold_begin_s "$(retable ctl "$(table ctl "$FOREVER_MS" "$FOREVER_MS")")"
@@ -1004,7 +1009,12 @@ ctl_course() {
     sleep 5
     touch "$WORK/ctl-reader.stop"
     wait_pid "$READER" 60 > /dev/null
+    wait_pid "$WATCH" 60 > /dev/null
     sampler_off "$WORK/ctl-sampler.stop"
+    # From a second before: the read that is held began before the table
+    # that holds it was in place.
+    "${P[@]}" readerwatch "$OUT/ctl-rh-watch/reader-watch.tsv" "$(awk -v t="$H0" 'BEGIN { printf "%.3f", t - 1 }')" "$H1" 2>/dev/null | recall ctl_rh_
+    ctl ctl_rh_ nostall ctl2_watch_caught
     "${P[@]}" reads "$OUT/ctl-rh-reads.tsv" "$(awk -v t="$H0" 'BEGIN { printf "%.3f", t + 5 }')" "$H1" | recall ctl_rh_
     "${P[@]}" timeline "$tl" "$H0" "$H1" | grep -E '^dev_reads' | recall ctl_rh_
     ctl ctl_rh_ reads ctl2_reads_caught

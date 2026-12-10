@@ -382,7 +382,7 @@ class JudgeTests(unittest.TestCase):
                          "main_pool_state_after\tONLINE\nmain_resume_s\t5.0\nmain_reads_n\t900\n"
                          "main_reads_errors\t0\nmain_reads_gap_s\t0.3\nmain_dev_reads\t880\n"
                          "main_failmode\twait\nmain_txgs_committed\t0\nmain_cmd_status_returned\tyes\n"
-                         "main_cmd_sync_waited\tyes\nmain_cmd_all_ended\tyes\n"
+                         "main_cmd_sync_waited\tyes\nmain_cmd_all_ended\tyes\nmain_reader_stalls\t0\n"
                          "ctl_rh_reads_n\t0\nctl_rh_reads_errors\t0\nctl_rh_reads_gap_s\t40.0\nctl_rh_dev_reads\t0\n"
                          "ctl_param_failmode\tcontinue\n")
         for pin in m.PINS:
@@ -853,6 +853,12 @@ class WatchReaderTests(unittest.TestCase):
             k["reader_stall_first"])
         # A stall that began outside the window is not one of it.
         self.assertEqual(kv(m.readerwatch(lines, 1001.0, 1100.0))["reader_stalls"], "0")
+        # The control of the watcher: a held read it saw is caught.
+        ok, why = m.pin_nostall(k)
+        self.assertFalse(ok)
+        self.assertIn("stalls the watcher saw: 1 (began 10.0 s into the hold", why)
+        self.assertTrue(m.pin_nostall({"reader_stalls": "0"})[0])
+        self.assertEqual(m.pin_nostall({}), (False, "no measurement: reader_stalls (missing)"))
 
     def test_a_reader_that_keeps_reading_is_not_written(self):
         proc = self.proc(state="S")
