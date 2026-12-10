@@ -517,6 +517,24 @@ def clone_by_hand(rc, node, args, t, work):
     if code:
         raise rc.RigError(f'skyzfsd clone by hand ({option(args, "--clone")}): exit {code}: '
                           f'{rc.flat(err or out)[-300:]}')
+    for x in judge_hand_clone(work, out):
+        raise rc.RigError(f'skyzfsd clone by hand ({option(args, "--clone")}): {x}')
+
+
+def judge_hand_clone(work, out):
+    """What the by-hand clone did not do: [] when it said its line (the
+    clone's) and wrote the manifest into WORK, so that a clone is there for
+    the next run to find. Without it the course would pass with no clone
+    made."""
+    bad = []
+    if not out.strip():
+        bad.append('it said nothing')
+    try:
+        if os.path.getsize(os.path.join(work, 'manifest')) == 0:
+            bad.append('the manifest it wrote is empty')
+    except OSError as e:
+        bad.append(f'it left no manifest: {e}')
+    return bad
 
 
 def delete_clone_by_hand(rc, node, args):

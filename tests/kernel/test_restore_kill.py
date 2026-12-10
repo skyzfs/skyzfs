@@ -2,6 +2,7 @@
 """Tests of restore_kill.py, the judge of the restore rig's kill courses."""
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -347,9 +348,6 @@ class CourseTests(unittest.TestCase):
         self.assertEqual(rk.chosen('k_undo_record nope')[1], ['nope'])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 class LogLabelsTests(unittest.TestCase):
     """A restore's log must have labels to read, naming the new GUID: no
@@ -497,9 +495,41 @@ class LeakTests(unittest.TestCase):
         for name, (rs, deleted, pools) in faults.items():
             self.assertNotEqual(rk.judge_leak_other(rs, deleted, pools), [], name)
 
+    def test_a_hand_clone_that_was_not_made_is_the_rigs_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertNotEqual(rk.judge_hand_clone(d, 'cloned c\n'), [], 'no manifest')
+            open(os.path.join(d, 'manifest'), 'wb').close()
+            self.assertNotEqual(rk.judge_hand_clone(d, 'cloned c\n'), [], 'an empty manifest')
+            with open(os.path.join(d, 'manifest'), 'wb') as fh:
+                fh.write(b'x')
+            self.assertEqual(rk.judge_hand_clone(d, 'cloned c\n'), [])
+            self.assertNotEqual(rk.judge_hand_clone(d, ''), [], 'it said nothing')
+
+    def test_leak_same_without_its_kill_is_a_fault(self):
+        course = ('k_leak_same', 'leak_same', 'restore', 'record:begun', [['--kill-at', 'record:begun'], []])
+        killed1 = killed('restore', 'record:begun')
+        plain = {'rc': 0, 'err': '', 'out': undo_out('restore', 'begun', self.BEGUN)
+                 + ''.join(f'fact record {s} {G2}\n' for s in ('begun', 'cloned', 'log-add', 'done'))}
+        inv_ = inv({'skzk': G2}, work='/w/ra-k_leak_same')
+        good = rk.judge_course(None, None, 'T', course, 'skzk', '/w/ra-k_leak_same', [killed1, plain],
+                               [inv_, inv_], None)
+        self.assertEqual(good[0], 'ok', good)
+        for name, first in {'run 1 ran to the end': dict(plain), 'run 1 exit 0': dict(killed1, rc=0)}.items():
+            bad = rk.judge_course(None, None, 'T', course, 'skzk', '/w/ra-k_leak_same', [first, plain],
+                                  [inv_, inv_], None)
+            self.assertEqual(bad[0], 'FAILED', name)
+        deleted = dict(plain, out=undo_out('restore', 'begun', ['serve 0', 'work 1 vol', 'clone deleted', 'record'])
+                       + plain['out'].split('\n', 4)[-1])
+        self.assertEqual(rk.judge_course(None, None, 'T', course, 'skzk', '/w/ra-k_leak_same', [killed1, deleted],
+                                         [inv_, inv_], None)[0], 'FAILED')
+
     def test_option_and_clone_lines(self):
         self.assertEqual(rk.option(['x', '--clone', 'c1', '--pool', 'p'], '--clone'), 'c1')
         self.assertEqual(rk.clone_lines({'out': undo_out('restore', 'cloned', ['serve 0', 'clone deleted'])}),
                          ['deleted'])
         self.assertEqual(rk.clone_lines({'out': undo_out('restore', 'begun', ['serve 0'])}), [])
         self.assertEqual(rk.clone_lines({'out': 'fact record begun 1\n'}), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
