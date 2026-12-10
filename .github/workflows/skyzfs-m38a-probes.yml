@@ -45,8 +45,11 @@ on:
     paths:
       - .github/workflows/skyzfs-m38a-probes.yml
 
+# A push cancels the run of the push before it. Each dispatch is a group
+# of its own: dispatches with different inputs run side by side (in one
+# group a third would cancel the second while it waits).
 concurrency:
-  group: m38a-probes-${{ github.ref }}-${{ github.event_name }}
+  group: m38a-probes-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
