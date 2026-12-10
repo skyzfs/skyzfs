@@ -1,0 +1,127 @@
+name: skyzfs-m38a-probes
+
+# M3.8a: what a pool does when the writes to its only data device are
+# held for minutes while its reads go through, the way M3.8's daemon
+# holds writes when its local store is full (docs/skyzfs-m3-notes.md,
+# "Unverified, to pin on a kernel before M3.8 is built", items 1 to 4,
+# and the numbers for "The bound can deadlock with a half-written
+# group"). All the logic is tests/obs/m38a-probes.sh and
+# tests/obs/m38a_probe.py; the hold is dm-delay with reads let through.
+# The job is red when a pin (`pin*`) fails or a control (`ctl*_caught`)
+# is missed, and exits 2 when the machine could not be set up. Read the
+# summary's table.
+#
+# Dispatch only, and once on a push of this file to a testing branch
+# (a workflow that has never run cannot be dispatched from a branch),
+# as a short run: a 60 s hold on Ubuntu 26.04. About 45 minutes a job
+# at the default hold of 900 s, ten more with the course `continue`.
+#
+# Each course runs under a limit of the script's own (MAIN_LIM_S and the
+# like in the script): one that does not end is the row `hang_COURSE`
+# (HANG) with its evidence in hang-COURSE/ of the artifact, and not a
+# job that hangs. The steps' and the job's limits are above the
+# script's, so that the artifacts are uploaded in any case; a hold_s
+# past about 5000 s needs them raised.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04"]'
+      courses:
+        description: "main ctl continue (continue runs in its own step, last)"
+        default: "main ctl continue"
+      hold_s:
+        description: "seconds the main course holds the writes"
+        default: "900"
+      env:
+        description: "variables for the script, NAME=VALUE separated by spaces (DATA_GB=64 AGE_ROUNDS=3 CONT_HOLD_S=90 ...)"
+        default: ""
+  push:
+    branches: ['skyzfs-testing*']
+    paths:
+      - .github/workflows/skyzfs-m38a-probes.yml
+
+concurrency:
+  group: m38a-probes-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: held ${{ inputs.hold_s || '60' }} s, ${{ matrix.image }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+    env:
+      COURSES: ${{ inputs.courses || 'main ctl' }}
+      HOLD_S: ${{ inputs.hold_s || '60' }}
+      PROBE_ENV: ${{ inputs.env || '' }}
+    steps:
+      - uses: actions/checkout@v6
+      # While the names of the image's package mirrors do not resolve,
+      # use a mirror outside ubuntu.com (tests/lib/apt-fallback.sh).
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Check the inputs
+        run: |
+          [[ $COURSES =~ ^(main|ctl|continue)(\ (main|ctl|continue))*$ ]] || { echo "::error::courses are main, ctl and continue: '$COURSES'"; exit 64; }
+          [[ $HOLD_S =~ ^[1-9][0-9]*$ ]] || { echo "::error::hold_s is a count of seconds: '$HOLD_S'"; exit 64; }
+          [[ $PROBE_ENV =~ ^([A-Z][A-Z0-9_]*=[0-9A-Za-z._-]+( |$))*$ ]] || { echo "::error::env is NAME=VALUE separated by spaces: '$PROBE_ENV'"; exit 64; }
+      - name: Probe (main, ctl)
+        id: probe
+        timeout-minutes: 200
+        run: |
+          set -o pipefail
+          c=""
+          for x in $COURSES; do [ "$x" = continue ] || c="$c $x"; done
+          if [ -z "$c" ]; then echo "no course but continue"; exit 0; fi
+          # shellcheck disable=SC2086  # NAME=VALUE words
+          sudo env $PROBE_ENV tests/obs/m38a-probes.sh "$PWD/obs-out" /mnt/skz-m38a "${c# }" "$HOLD_S"
+      - name: Summary
+        if: always()
+        run: |
+          sudo chmod -R a+rX obs-out 2>/dev/null || true
+          {
+            echo "## Writes held ${HOLD_S} s, reads let through, ${{ matrix.image }}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            sed 's/|/\//g; s/\t/` | /; s/^/| `/; s/$/ |/' obs-out/results.tsv 2>/dev/null || echo "| no results | |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -P '^hang_[a-z]+\t' obs-out/results.tsv 2>/dev/null | sed 's/^/::warning::/' || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: m38a-probes-${{ matrix.image }}
+          path: obs-out/
+          retention-days: 90
+      # Last and alone: `continue` lets ZFS re-issue a write the device
+      # still holds, and what came before is uploaded already.
+      - name: Probe (continue)
+        if: ${{ always() && contains(env.COURSES, 'continue') }}
+        timeout-minutes: 75
+        run: sudo env $PROBE_ENV tests/obs/m38a-probes.sh "$PWD/obs-continue" /mnt/skz-m38a-continue continue "$HOLD_S"
+      - name: Summary (continue)
+        if: ${{ always() && contains(env.COURSES, 'continue') }}
+        run: |
+          sudo chmod -R a+rX obs-continue 2>/dev/null || true
+          {
+            echo "## zfs_deadman_failmode wait and continue, ${{ matrix.image }}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            sed 's/|/\//g; s/\t/` | /; s/^/| `/; s/$/ |/' obs-continue/results.tsv 2>/dev/null || echo "| no results | |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -P '^hang_[a-z]+\t' obs-continue/results.tsv 2>/dev/null | sed 's/^/::warning::/' || true
+      - uses: actions/upload-artifact@v6
+        if: ${{ always() && contains(env.COURSES, 'continue') }}
+        with:
+          name: m38a-continue-${{ matrix.image }}
+          path: obs-continue/
+          retention-days: 90
