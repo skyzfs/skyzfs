@@ -231,8 +231,8 @@
 //! | 1536 | 8 | `cache_evictable`: bytes of candidates for eviction at the hand's last turn. 0 from a daemon before M3.8's eviction (step 4) |
 //! | 1544 | 8 | `cache_overshoot`: used (the three counts) less the bound, where above 0; 0 unbounded |
 //! | 1552 | 8 | `cache_overshoot_max`: the most overshoot since this daemon started serving: it stays at its peak when the overshoot falls |
-//! | 1560 | 8 | `cache_past_bound`: the times the fallback was entered since this daemon started serving. 0 before step 5 |
-//! | 1568 | 8 | `cache_hold`: the oldest held write's hold: 0 none, 1 the bound's, 2 free space, 3 ENOSPC. Any other value is read as "not said". 2 and 3 from M3.8's step 3, on both policies; 1 from step 5. 3 is latched (skyzfs/skyzfs#246): shown from the last ENOSPC for at least a second and until every write that met it is answered, whichever is later, so that a status written every 100 ms posts it though the timer's next turn holds the write again for free space; it may so be shown with no write held |
+//! | 1560 | 8 | `cache_past_bound`: the times the fallback was entered since this daemon started serving. 0 from a daemon before M3.8's step 4 |
+//! | 1568 | 8 | `cache_hold`: the oldest held write's hold: 0 none, 1 the bound's, 2 free space, 3 ENOSPC. Any other value is read as "not said". 2 and 3 from M3.8's step 3, on both policies; 1 from step 4, on a bounded `cache` volume. 3 is latched (skyzfs/skyzfs#246): shown from the last ENOSPC for at least a second and until every write that met it is answered, whichever is later, so that a status written every 100 ms posts it though the timer's next turn holds the write again for free space; it may so be shown with no write held |
 //! | 1576 | 24 | the held writes: held now (`cache_writes_held`), the most at once (`cache_writes_held_max`), the oldest's age in milliseconds (`cache_held_oldest_ms`), since it was first held. 0 before M3.8's step 3 |
 //! | 1600 | 8 | `cache_fs_free`: the image's file system's free bytes (`f_bavail`) at the last `fstatfs` of the free-space timer, once a second while writes are held; 0 where it cannot be read, and before M3.8's step 3 |
 //! | 1608 | 8 | `cache_reserve`: the reserve, the floor (`cache_floor`), on both policies: an allocating write is held while `cache_fs_free` is under it, but a write of the fallback; 0 where no value of `zfs_dirty_data_max` is known (a `complete` volume while ZFS is not loaded), and then ENOSPC alone holds |
@@ -661,7 +661,7 @@ coded! {
     /// Which hold a volume's oldest held write is in (M3.8, item 2).
     /// Nothing holds a write before M3.8's step 3; the free-space and
     /// ENOSPC holds are step 3's, on both policies, and the bound's is
-    /// step 5's.
+    /// step 4's, on a bounded `cache` volume.
     HoldShown {
         /// No write is held.
         #[default]
@@ -681,8 +681,8 @@ coded! {
 /// but the held writes, the free space, the reserve, and
 /// `zfs_dirty_data_max` and the floor the reserve comes from, which
 /// both policies have (M3.8, step 3). Those of eviction and of the
-/// fallback, which later steps of M3.8 build, are written as zeros by
-/// this version: `evictable` and `past_bound`.
+/// fallback, `evictable` and `past_bound`, are M3.8's step 4's: a
+/// daemon before it writes them as zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheShown {
     /// Whether the volume is a `cache` volume.
@@ -701,7 +701,8 @@ pub struct CacheShown {
     pub used_copies: u64,
     /// N3's count of the state.
     pub used_state: u64,
-    /// Bytes of candidates for eviction now (0 before eviction).
+    /// Bytes of candidates for eviction at the hand's last whole turn
+    /// (0 before eviction).
     pub evictable: u64,
     /// Used less the bound, where above 0.
     pub overshoot: u64,

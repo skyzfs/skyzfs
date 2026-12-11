@@ -274,6 +274,7 @@ pub use state::{
     SLICE_ZERO_RUNS,
 };
 
+pub use evict::EvictFigures;
 pub use space::{Hold, SpaceFigures};
 pub use start::{
     create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
@@ -1842,6 +1843,7 @@ impl<D: Dir> InPlace<D> {
                 });
             }
             Op::Read { offset, mut buf } => {
+                self.touch(offset, buf.len() as u64, evict::Touch::Read);
                 if self.pool.is_some() {
                     let end = offset + buf.len() as u64;
                     return self.on_thread(id, (offset, end, false), Job::Read { id, offset, buf });
@@ -1888,7 +1890,16 @@ impl<D: Dir> InPlace<D> {
     /// for free space where the check says so (`space.rs`), otherwise
     /// begun once its regions' bits are durable in the intent map.
     fn execute_write(&mut self, id: RequestId, op: Op) {
-        if self.held_for_space(&op) {
+        // The check before a write that allocates (M3.8, item 1, point
+        // 4): the bound's checks first (`evict.rs`), then the free
+        // space's (`space.rs`).
+        let check = self.bound_check(&op);
+        self.bound_checked(check);
+        if check == evict::BoundCheck::Held {
+            return self.hold(id, op, space::Hold::Bound);
+        }
+        if self.held_for_space(&op, check == evict::BoundCheck::Fallback) {
+            self.held_for_space_wakes();
             return self.hold(id, op, space::Hold::FreeSpace);
         }
         match op {
@@ -1913,6 +1924,7 @@ impl<D: Dir> InPlace<D> {
     /// write itself, on the threads or here.
     fn write(&mut self, id: RequestId, offset: u64, data: Buf) {
         let len = data.len() as u64;
+        self.touch(offset, len, evict::Touch::Write);
         if self.mutants.has(Mutants::CACHE_MARK_BEFORE_WRITE)
             && self.mark_present(offset, len).is_err()
         {
@@ -1962,13 +1974,17 @@ impl<D: Dir> InPlace<D> {
         if self.mutants.has(Mutants::CACHE_MARK_BEFORE_WRITE) {
             return Ok(());
         }
-        self.mark_present(offset, len)
+        self.mark_present(offset, len)?;
+        // A chunk the write gave a slot to is referenced (M3.8, step 4).
+        self.touch(offset, len, evict::Touch::Write);
+        Ok(())
     }
 
     /// A write-zeroes whose regions the intent map holds durably (or
     /// that the store keeps no map for): its copies for the held cuts,
     /// then the zeros, here.
     fn write_zeroes(&mut self, id: RequestId, offset: u64, len: u64) {
+        self.touch(offset, len, evict::Touch::Write);
         if let Err(e) = self.note_change(offset, len) {
             let result = self.mutated(Err(e));
             return self.complete(id, result, None);
@@ -2497,6 +2513,7 @@ impl<D: Dir> BlockTarget for InPlace<D> {
         }
         self.ids.insert(request.id);
         self.accept(request);
+        self.run_pass();
         Ok(())
     }
 
@@ -2509,6 +2526,7 @@ impl<D: Dir> BlockTarget for InPlace<D> {
         self.settle_intent(false);
         self.collect(Duration::ZERO);
         self.settle(false);
+        self.run_pass();
         self.hand_out(out)
     }
 
@@ -2552,6 +2570,7 @@ impl<D: Dir> BlockTarget for InPlace<D> {
                 self.collect(timeout);
             }
         }
+        self.run_pass();
         self.hand_out(out)
     }
 }
@@ -2623,6 +2642,7 @@ impl<D: Dir> InPlace<D> {
 pub mod bound;
 mod cache;
 mod cuts;
+mod evict;
 #[cfg(test)]
 pub(crate) mod harness;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -3937,8 +3957,11 @@ impl<D: Dir> InPlace<D> {
             .state
             .as_mut()
             .is_some_and(|state| state.release(number));
-        // A release runs the writes held for space again, without the
-        // timer (M3.8, item 1, point 6).
+        // A release wakes the pass (M3.8, item 1, point 3): its regions
+        // may be candidates now. It runs the held writes again, without
+        // the timer (point 6).
+        self.wake_pass();
+        self.run_pass();
         if !self.mutants.has(Mutants::RELEASE_NOT_RETRYING) {
             self.run_held();
         }

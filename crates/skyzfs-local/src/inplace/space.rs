@@ -58,7 +58,7 @@
 //! cannot hold its own release. A write tried again goes through the
 //! check as if it had just come, and keeps the time it was first held.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,11 @@ pub(crate) const ENOSPC_SHOWN: Duration = Duration::from_secs(1);
 /// Which hold a write is in (the status's `cache_hold`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hold {
+    /// The bound's hold (point 4.3, `evict.rs`): over the bound, the
+    /// since-cut regions within the share; it goes on at the punch that
+    /// makes room, or, while eviction is not allowed, once it is allowed
+    /// or a release makes room.
+    Bound,
     /// The free-space hold: the file system's free bytes under the
     /// reserve (point 4.4).
     FreeSpace,
@@ -102,10 +107,11 @@ pub(super) struct Space {
     /// The file system's free bytes at the last `fstatfs`; `None` where
     /// it could not be read.
     fs_free: Option<u64>,
-    /// The line said at the first held write of a hold, until `serve`
-    /// takes it ([`InPlace::take_hold_said`]). A hold is while `since`
-    /// is not empty.
-    said: Option<String>,
+    /// The lines said, until `serve` takes them
+    /// ([`InPlace::take_hold_said`]): at the first held write of a hold
+    /// (a hold is while `since` is not empty), and at entering the
+    /// fallback (`evict.rs`).
+    said: VecDeque<String>,
     /// When a write of the image last met ENOSPC: the status's word
     /// `enospc` is latched from then ([`ENOSPC_SHOWN`]).
     enospc_at: Option<Instant>,
@@ -151,6 +157,24 @@ impl Space {
         })
     }
 
+    /// Whether a write is held in `hold`.
+    pub(super) fn holds(&self, hold: Hold) -> bool {
+        self.held.iter().any(|held| held.hold == hold)
+    }
+
+    /// The writes held in `hold`.
+    pub(super) fn held_in(&self, hold: Hold) -> impl Iterator<Item = &Op> + '_ {
+        self.held
+            .iter()
+            .filter(move |held| held.hold == hold)
+            .map(|held| &held.request.op)
+    }
+
+    /// A line for `serve` to say.
+    pub(super) fn say(&mut self, said: String) {
+        self.said.push_back(said);
+    }
+
     /// Request `id` has completed: it is held no more.
     pub(super) fn completed(&mut self, id: RequestId) {
         self.since.remove(&id);
@@ -188,7 +212,7 @@ impl<D: Dir> InPlace<D> {
     /// `complete` one, where [`File::data_from`] does not say its range
     /// is data (where it cannot say, it allocates). A write-zeroes that
     /// deallocates allocates nothing.
-    fn allocates(&self, op: &Op) -> bool {
+    pub(super) fn allocates(&self, op: &Op) -> bool {
         let Some((offset, len)) = mutation_span(op) else {
             return false;
         };
@@ -207,45 +231,15 @@ impl<D: Dir> InPlace<D> {
         )
     }
 
-    /// Whether `op` is a write of the fallback (point 4.2, Q1): on a
-    /// bounded `cache` volume that holds cuts, used plus what the write
-    /// adds to the count over the bound, and the since-cut regions, the
-    /// write's own counted where not named yet, above the share.
-    fn of_the_fallback(&self, op: &Op) -> bool {
-        let (Some(cache), Some(intent)) = (&self.cache, &self.intent) else {
-            return false;
-        };
-        let (Some(bound), Some((offset, len))) = (cache.bound, mutation_span(op)) else {
-            return false;
-        };
-        let (first, count) = blocks_of(offset, len);
-        let Some((image, copies, state)) = self.used_by_kind() else {
-            return false;
-        };
-        let used = image + copies + state + cache.map.used_by_marking(first, count);
-        if used <= bound.bytes {
-            return false;
-        }
-        let shape = intent.map.shape();
-        let region = shape.region_blocks * skyzfs_blk::BLOCK_SIZE;
-        let since_cut =
-            (intent.map.named_count() + intent.map.unnamed_of(first, count)).saturating_mul(region);
-        let share = bound
-            .bytes
-            .saturating_sub(super::state::default_bound(self.geometry.size_bytes()))
-            .saturating_sub(state);
-        since_cut > share
-    }
-
     /// Whether `op`, a write or a write-zeroes come now or tried again,
     /// is to be held for free space (point 4.4): it allocates, the free
-    /// space is under the reserve, and it is not a write of the
-    /// fallback.
-    pub(super) fn held_for_space(&self, op: &Op) -> bool {
+    /// space is under the reserve, and it is not a write of the fallback
+    /// (`fallback`: point 4.2, Q1, as [`InPlace::bound_check`] found).
+    pub(super) fn held_for_space(&self, op: &Op, fallback: bool) -> bool {
         if !self.short_of_space() || !self.allocates(op) {
             return false;
         }
-        self.mutants.has(Mutants::FALLBACK_HELD) || !self.of_the_fallback(op)
+        self.mutants.has(Mutants::FALLBACK_HELD) || !fallback
     }
 
     /// Hold `op` in the lane, in `hold`. The first held write of a hold
@@ -260,7 +254,8 @@ impl<D: Dir> InPlace<D> {
             return self.complete(id, Ok(()), buf);
         }
         if self.space.since.is_empty() {
-            self.space.said = Some(self.hold_said(hold));
+            let said = self.hold_said(hold);
+            self.space.say(said);
         }
         self.space.since.entry(id).or_insert_with(Instant::now);
         self.space.held.push(Held {
@@ -278,6 +273,13 @@ impl<D: Dir> InPlace<D> {
             "complete"
         };
         match hold {
+            Hold::Bound => format!(
+                "writes are held on this {policy} volume: it is at its bound (the bound's \
+                 hold, cache_hold bound), and the regions written since the last committed cut \
+                 are within the image's share, so eviction can make room. They go on, and \
+                 nothing fails, as a pass of eviction punches room, or, while eviction is not \
+                 allowed, once it is allowed or a release makes room"
+            ),
             Hold::FreeSpace => format!(
                 "writes are held on this {policy} volume: its image's file system has {} \
                  bytes free, under the reserve of {} (the free-space hold, cache_hold \
@@ -348,6 +350,11 @@ impl<D: Dir> InPlace<D> {
             self.space.fs_free = self.home.free_space().ok();
             return;
         }
+        // While writes are held by the bound, the timer wakes the pass
+        // (point 3: a request in flight ending, or the map's next sync,
+        // can make a candidate with nothing else to wake it).
+        self.wake_pass_if_bound_held();
+        self.run_pass();
         self.run_held();
     }
 
@@ -368,7 +375,7 @@ impl<D: Dir> InPlace<D> {
     /// The line to say at the first held write of a hold, once: `serve`
     /// puts it on its standard error.
     pub fn take_hold_said(&mut self) -> Option<String> {
-        self.space.said.take()
+        self.space.said.pop_front()
     }
 
     /// Whether the status's word `enospc` is latched (skyzfs/skyzfs#246,

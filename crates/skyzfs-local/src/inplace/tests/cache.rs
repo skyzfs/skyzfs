@@ -3120,8 +3120,9 @@ fn the_fallback_begins_just_over_a_share_above_0() {
 /// eviction (M3.8, item 1, point 3: only the bound's hold wakes one): on
 /// a bounded volume over its bound, with eviction allowed, nothing
 /// present is dropped and nothing in the image is written or punched
-/// while it is held and the timer runs. No pass exists before step 4;
-/// this pins it for then.
+/// while it is held and the timer runs. Every chunk of this 1 MiB
+/// volume holds a label, so no pass could evict one: the test with
+/// candidates, and its planted defect, is `tests/evict.rs`'s (step 4).
 #[test]
 fn a_write_held_for_space_starts_no_pass() {
     let (disk, mut store) = bounded_cut_cache(105, 256 << 10, 0);

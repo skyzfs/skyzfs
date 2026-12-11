@@ -623,6 +623,7 @@ fn one_line_per_hold(hold: Hold, io: IoMode) -> Result<(), String> {
         match hold {
             Hold::Enospc => disk.fill_up(HOME_NAME),
             Hold::FreeSpace => disk.set_free(Some(RESERVE - 1)),
+            Hold::Bound => unreachable!("a complete volume has no bound"),
         }
         store.space_timer();
         submit(&mut store, first, write_op(5 + round as u64 * 4, 0x55));
@@ -908,6 +909,7 @@ fn space_program(seed: u64, mutants: u128, io: IoMode) -> Result<[bool; 2], Stri
         match store.space_figures().hold {
             Some(Hold::Enospc) => seen[0] = true,
             Some(Hold::FreeSpace) => seen[1] = true,
+            Some(Hold::Bound) => return Err("a bound's hold on a complete volume".into()),
             None => {}
         }
     }
