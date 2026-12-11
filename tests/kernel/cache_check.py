@@ -140,7 +140,9 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
 The clone courses (clplain, clkill, clrefuse; clone-record.sh) are
 handed to clone_check.py, which says their lines, cunder
 (cache-under-record.sh, M3.8) to cache_under_check.py, and cfull, cfullb
-and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py.
+and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py,
+and cevict, cevictne and cevictnw (cache-evict-record.sh, M3.8) to
+cache_evict_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -161,6 +163,8 @@ CLONE_COURSES = ('clplain', 'clkill', 'clrefuse')
 UNDER_COURSES = ('cunder',)
 # cache-full-record.sh's courses (M3.8 step 3), which cache_full_check.py judges.
 FULL_COURSES = ('cfull', 'cfullb', 'cfullu')
+# cache-evict-record.sh's course and its controls (M3.8), which cache_evict_check.py judges.
+EVICT_COURSES = ('cevict', 'cevictne', 'cevictnw')
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -853,6 +857,10 @@ def main(node_b=real_node_b):
         # A file system filled to the brim (M3.8 step 3): its check.
         import cache_full_check
         return cache_full_check.main()
+    if sys.argv[1] in EVICT_COURSES:
+        # Eviction within the bound (M3.8): its check.
+        import cache_evict_check
+        return cache_evict_check.main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     t0 = time.monotonic()
     rep = Report(name)

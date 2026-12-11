@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Tests of the course cevict's check and its controls'
+(cache_evict_check.py): a course directory made here as
+cache-evict-record.sh leaves it, from a daemon that evicts as the M3.8
+design note and #248 say, passes every line (the keys coding has still
+to add read WAITING while absent); each pin is then shown to catch a
+fault planted in what a daemon did (a poll past the bound, the
+fallback entered, the since-cut regions over the share, a hold for
+free space with room, a hold of the bound that lasts, an age that runs
+ahead, no pass down to 90 %, a file that reads back changed, a scrub
+with errors, a writer held), a file the course did not leave reads
+ERROR, and the controls read CAUGHT, missed or WAITING as they should.
+No kernel, no daemon.
+
+Run: python3 tests/kernel/test_cache_evict_check.py
+"""
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import cache_check as cc  # noqa: E402
+import cache_evict_check as ec  # noqa: E402
+import cache_under_check as uc  # noqa: E402
+
+MIB = 1 << 20
+SIZE = 512 * MIB
+D = 16 * MIB
+F = uc.floor_of(D)
+STATE = 3 * MIB
+LEAST = F + uc.copies_bound(SIZE) + STATE + MIB
+BOUND = LEAST + 16 * MIB
+SHARE = BOUND - uc.copies_bound(SIZE) - STATE
+T0 = 1_765_000_000_000
+COLS = ['ms'] + ('state cache_bound cache_used_image cache_used_copies cache_used_state cache_overshoot '
+                 'cache_overshoot_max cache_past_bound cache_hold cache_writes_held cache_writes_held_max '
+                 'cache_held_oldest_ms cache_since_cut cache_evictable cache_evicted cache_passes cache_fs_free '
+                 'cache_reserve upload_eviction upload_state').split()
+DIGEST = 'ab' * 32
+
+
+def digest(n):
+    return f'{n:064x}'
+
+
+class Course:
+    """A course's DIR as cache-evict-record.sh leaves it after a daemon that evicts as #248 does. With
+    EVICT_KEYS, its statuses have cache_evicted and cache_passes."""
+
+    def __init__(self, name='cevict', evict_keys=False, plant=None):
+        self.name, self.kind = name, ec.COURSES[name]
+        self.evict_keys = evict_keys
+        self.rdir = tempfile.mkdtemp()
+        self.e = os.path.join(self.rdir, 'e')
+        os.makedirs(self.e)
+        self.held_max = 0
+        self.evicted = 0
+        self.passes = 0
+        w = self.w
+        w('kind.txt', self.kind + '\n')
+        w('plant.txt', (plant if plant is not None else ('none' if self.kind == 'plain' else self.kind)) + '\n')
+        w('size.txt', f'{SIZE}\n')
+        w('dirty.txt', f'{D}\n')
+        w('least.txt', f'{LEAST}\n')
+        w('bound.txt', f'{BOUND}\n')
+        w('verdicts.tsv', '')
+        w('fs.txt', f'{40 << 30}\n')
+        self.status('s0', image=0)
+        self.rows = []
+        t = T0
+        # The image fills to 95 % of the share; a pass takes it to 88 %; a write held by the bound for 300 ms
+        # and 1300 ms in two polls, then gone; it fills again and a pass takes it down; the read-back.
+        plan = [(10, {}), (40, {}), (80, {}), (96, {'passes': 1}), (88, {'evicted': 40}),
+                (95, {'hold': 'bound', 'held': 3, 'age': 300}), (94, {'hold': 'bound', 'held': 2, 'age': 1300}),
+                (89, {'evicted': 20}), (70, {}), (85, {}), (89, {})]
+        for p, ex in plan:
+            t += 1000
+            self.passes += ex.get('passes', 0)
+            self.evicted += ex.get('evicted', 0)
+            self.held_max = max(self.held_max, ex.get('held', 0))
+            self.rows.append(self.row(t, image=SHARE * p // 100, hold=ex.get('hold', 'none'), held=ex.get('held', 0),
+                                      age=ex.get('age', 0)))
+        self.write_poll()
+        w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{3 * BOUND + 3 * MIB}\nrc\t0\nended\tyes\nseconds\t40\n'
+                      'stall\tnone\nrescued\tno\n')
+        w('writer.err', '')
+        w('files.tsv', ''.join(f'e{k % 4}\t{digest(k)}\t{k}\n' for k in range(1, 13)))
+        w('digests.tsv', ''.join(f'e{k % 4}\t{digest(k)}\t{digest(k)}\n' for k in range(9, 13)))
+        sums = ''.join(f'{digest(100 + k)}  f{k}\n' for k in range(1, 5))
+        w('seed-want.sha256', sums)
+        w('seed-read.sha256', sums)
+        w('seed-snap.txt', 's2\n')
+        w('scrub.rc', '0\n')
+        w('scrub.out', '')
+        w('pool-status.txt', pool_status())
+        w('scrub-status.txt', pool_status(scan='  scan: scrub repaired 0B in 00:00:03 with 0 errors on Fri Dec 11\n'))
+        self.status('work', image=SHARE * 89 // 100)
+        self.status('end', image=SHARE * 89 // 100, first='seconds 1\n')
+        self.status('rest', image=SHARE * 89 // 100)
+
+    def w(self, fn, text):
+        with open(os.path.join(self.e, fn), 'w') as fh:
+            fh.write(text)
+
+    def fields(self, image, hold='none', held=0, age=0, past=0, since=None, state='serving'):
+        f = {'state': state, 'cache_bound': BOUND, 'cache_used_image': image, 'cache_used_copies': 0,
+             'cache_used_state': STATE, 'cache_overshoot': max(image + STATE - BOUND, 0),
+             'cache_overshoot_max': 0, 'cache_past_bound': past, 'cache_hold': hold, 'cache_writes_held': held,
+             'cache_writes_held_max': self.held_max, 'cache_held_oldest_ms': age,
+             'cache_since_cut': SHARE // 3 if since is None else since, 'cache_evictable': 8 * MIB,
+             'cache_fs_free': 40 << 30, 'cache_reserve': F, 'upload_eviction': 'allowed', 'upload_state': 'idle'}
+        if self.evict_keys:
+            f['cache_evicted'] = self.evicted
+            f['cache_passes'] = self.passes
+        return f
+
+    def row(self, t, **kw):
+        f = self.fields(**kw)
+        f['ms'] = t
+        return f
+
+    def write_poll(self):
+        text = '\t'.join(COLS) + '\n'
+        for r in self.rows:
+            text += '\t'.join(str(r.get(c, '')) for c in COLS) + '\n'
+        # A read that found no status: every column empty but the time.
+        text += f'{self.rows[-1]["ms"] + 500}' + '\t' * (len(COLS) - 1) + '\n'
+        self.w('poll.tsv', text)
+
+    def status(self, label, first='', **kw):
+        f = self.fields(**kw)
+        f.update(cache_volume=1, cache_under_floor=0, cuts_held=0)
+        fn = 'end-status.txt' if label == 'end' else f'status-{label}.txt'
+        self.w(fn, first + ''.join(f'{k} {v}\n' for k, v in f.items()))
+
+    def edit_rows(self, i, **kw):
+        self.rows[i].update(kw)
+        self.write_poll()
+
+    def lines(self, waiting=None):
+        rep = cc.Report(self.name)
+        with redirect_stdout(io.StringIO()):
+            try:
+                ec.judge(self.name, self.rdir, rep, waiting)
+            except cc.RigError as e:
+                rep.put('rig_error', 'ERROR', str(e))
+        return {ln.split('\t')[0]: ln.split('\t')[1] for ln in rep.lines}, rep
+
+    def done(self):
+        shutil.rmtree(self.rdir)
+
+
+def pool_status(scan='', cksum='0', errors='No known data errors'):
+    return (f'  pool: skzcut\n state: ONLINE\n{scan}config:\n\n\tNAME        STATE     READ WRITE CKSUM\n'
+            f'\tskzcut      ONLINE       0     0     {cksum}\n\t  ublkb0   ONLINE       0     0     {cksum}\n\n'
+            f'errors: {errors}\n')
+
+
+class Good(unittest.TestCase):
+    def test_every_line_ok_and_the_keys_to_come_waiting(self):
+        c = Course()
+        got, rep = c.lines()
+        bad = {k: v for k, v in got.items() if v not in ('ok', 'INFO')}
+        self.assertEqual(bad, {'evicted': 'WAITING', 'passes': 'WAITING'})
+        self.assertEqual(rep.rc, 0)
+        c.done()
+
+    def test_with_the_keys_and_the_table_flipped_every_line_ok(self):
+        c = Course(evict_keys=True)
+        got, rep = c.lines(waiting={})
+        self.assertEqual({k: v for k, v in got.items() if v not in ('ok', 'INFO')}, {})
+        self.assertEqual(rep.rc, 0)
+        c.done()
+
+    def test_the_keys_met_while_waiting_fail_so_the_table_is_flipped(self):
+        c = Course(evict_keys=True)
+        got, _ = c.lines()
+        self.assertEqual((got['evicted'], got['passes']), ('FAILED', 'FAILED'))
+        c.done()
+
+    def test_the_share_is_the_bound_less_the_copies_bound_and_the_state(self):
+        self.assertEqual(ec.share_of(BOUND, STATE, SIZE), F + MIB + 16 * MIB)
+        self.assertEqual(ec.pct(1000, 95), 950)
+        self.assertEqual(ec.pct(1099, 90), 989)
+
+
+class Planted(unittest.TestCase):
+    def setUp(self):
+        self.c = Course()
+
+    def tearDown(self):
+        self.c.done()
+
+    def verdict(self, key, waiting=None):
+        return self.c.lines(waiting)[0].get(key)
+
+    def test_start_under_the_floor(self):
+        self.c.status('s0', image=0)
+        with open(os.path.join(self.c.e, 'status-s0.txt')) as fh:
+            t = fh.read().replace('cache_under_floor 0', 'cache_under_floor 1')
+        self.c.w('status-s0.txt', t)
+        self.assertEqual(self.verdict('start'), 'FAILED')
+
+    def test_start_another_bound(self):
+        self.c.w('bound.txt', f'{BOUND + 4096}\n')
+        self.assertEqual(self.verdict('start'), 'FAILED')
+
+    def test_the_writer_held_and_rescued(self):
+        self.c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{3 * BOUND}\nrc\t0\nended\tyes\nseconds\t200\n'
+                             'stall\t95\nrescued\tyes\n')
+        self.assertEqual(self.verdict('workload'), 'FAILED')
+
+    def test_the_writer_never_ended(self):
+        self.c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{BOUND}\nrc\tnone\nended\tlimit\nseconds\t1200\n'
+                             'stall\t60\nrescued\tyes\n')
+        self.c.w('lost.txt', 'the writer had not ended 1200 s on\n')
+        got, _ = self.c.lines()
+        self.assertEqual((got['workload'], got['not_failed']), ('FAILED', 'FAILED'))
+        self.assertNotIn('digests', got)
+
+    def test_the_writer_failed(self):
+        self.c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{BOUND}\nrc\t3\nended\tyes\nseconds\t20\n'
+                             'stall\tnone\nrescued\tno\n')
+        self.assertEqual(self.verdict('workload'), 'FAILED')
+
+    def test_the_writer_wrote_less(self):
+        self.c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{BOUND}\nrc\t0\nended\tyes\nseconds\t20\n'
+                             'stall\tnone\nrescued\tno\n')
+        self.assertEqual(self.verdict('workload'), 'ERROR')
+
+    def test_the_writer_said_something(self):
+        self.c.w('writer.err', 'cp: error writing: Input/output error\n')
+        self.assertEqual(self.verdict('writer_err'), 'FAILED')
+
+    def test_a_file_reads_back_changed(self):
+        self.c.w('digests.tsv', ''.join(f'e{k % 4}\t{digest(k)}\t{digest(k + (k == 10))}\n' for k in range(9, 13)))
+        self.assertEqual(self.verdict('digests'), 'FAILED')
+
+    def test_a_file_reads_back_as_an_earlier_write(self):
+        # e1's last write is k=9; one that reads back as k=5 (an evicted chunk filled from an older base).
+        rows = [(f'e{k % 4}', digest(k), digest(5 if k == 9 else k)) for k in range(9, 13)]
+        self.c.w('digests.tsv', ''.join('\t'.join(r) + '\n' for r in rows))
+        self.assertEqual(self.verdict('digests'), 'FAILED')
+
+    def test_a_file_not_read_back(self):
+        self.c.w('digests.tsv', ''.join(f'e{k % 4}\t{digest(k)}\t{digest(k)}\n' for k in range(10, 13)))
+        self.assertEqual(self.verdict('digests'), 'FAILED')
+
+    def test_a_seed_file_changed(self):
+        self.c.w('seed-read.sha256', ''.join(f'{digest(100 + k + (k == 2))}  f{k}\n' for k in range(1, 5)))
+        self.assertEqual(self.verdict('seed_digests'), 'FAILED')
+
+    def test_the_scrub_failed_or_found_errors(self):
+        self.c.w('scrub.rc', '1\n')
+        self.assertEqual(self.verdict('scrub'), 'FAILED')
+        self.c.w('scrub.rc', '0\n')
+        self.c.w('scrub-status.txt', pool_status(scan='  scan: scrub repaired 4K in 00:00:03 with 2 errors on x\n',
+                                                 cksum='2', errors='2 data errors, use -v for a list'))
+        got, _ = self.c.lines()
+        self.assertEqual((got['scrub'], got['pool_clean_read']), ('FAILED', 'FAILED'))
+
+    def test_the_pool_after_the_work_not_clean(self):
+        self.c.w('pool-status.txt', pool_status(cksum='1'))
+        self.assertEqual(self.verdict('pool_clean'), 'FAILED')
+
+    def test_a_poll_past_the_bound(self):
+        self.c.edit_rows(4, cache_used_copies=BOUND)
+        self.assertEqual(self.verdict('used_bound'), 'FAILED')
+
+    def test_the_overshoot_at_rest(self):
+        self.c.status('rest', image=SHARE * 89 // 100)
+        with open(os.path.join(self.c.e, 'status-rest.txt')) as fh:
+            t = fh.read().replace('cache_overshoot 0\n', 'cache_overshoot 4096\n')
+        self.c.w('status-rest.txt', t)
+        self.assertEqual(self.verdict('overshoot_rest'), 'FAILED')
+
+    def test_the_fallback_entered(self):
+        self.c.edit_rows(6, cache_past_bound=1)
+        self.assertEqual(self.verdict('past_bound'), 'FAILED')
+
+    def test_the_since_cut_regions_over_the_share(self):
+        self.c.edit_rows(3, cache_since_cut=SHARE + 4 * MIB)
+        self.assertEqual(self.verdict('since_cut'), 'FAILED')
+
+    def test_the_since_cut_regions_never_said(self):
+        for i in range(len(self.c.rows)):
+            self.c.rows[i].pop('cache_since_cut')
+        self.c.write_poll()
+        self.assertEqual(self.verdict('since_cut'), 'FAILED')
+
+    def test_no_write_held_by_the_bound_is_the_rigs(self):
+        for i in range(len(self.c.rows)):
+            self.c.rows[i].update(cache_writes_held_max=0, cache_hold='none', cache_writes_held=0,
+                                  cache_held_oldest_ms=0)
+        self.c.write_poll()
+        for label in ('end', 'rest'):
+            self.c.held_max = 0
+            self.c.status(label, image=SHARE * 89 // 100, first='seconds 1\n' if label == 'end' else '')
+        got, rep = self.c.lines()
+        self.assertEqual(got['held_by_bound'], 'ERROR')
+        self.assertEqual(rep.rc, 2)
+
+    def test_a_hold_for_free_space_with_room(self):
+        self.c.edit_rows(5, cache_hold='free_space')
+        self.assertEqual(self.verdict('hold_words'), 'FAILED')
+
+    def test_enospc_with_room(self):
+        self.c.edit_rows(5, cache_hold='enospc')
+        self.assertEqual(self.verdict('hold_words'), 'FAILED')
+
+    def test_a_hold_for_free_space_with_the_file_system_short_is_the_rigs(self):
+        self.c.edit_rows(5, cache_hold='free_space', cache_fs_free=F - MIB)
+        self.assertEqual(self.verdict('hold_words'), 'ERROR')
+
+    def test_a_word_that_is_not_one(self):
+        self.c.edit_rows(5, cache_hold='1')
+        self.assertEqual(self.verdict('hold_words'), 'FAILED')
+
+    def test_the_word_and_the_count_disagree(self):
+        self.c.edit_rows(5, cache_hold='none')
+        self.assertEqual(self.verdict('hold_held'), 'FAILED')
+        self.c.edit_rows(5, cache_hold='bound')
+        self.c.edit_rows(2, cache_hold='bound')
+        self.assertEqual(self.verdict('hold_held'), 'FAILED')
+
+    def test_the_age_runs_ahead_of_the_hold(self):
+        self.c.edit_rows(6, cache_held_oldest_ms=9000)
+        self.assertEqual(self.verdict('held_age'), 'FAILED')
+
+    def test_an_age_with_nothing_held(self):
+        self.c.edit_rows(2, cache_held_oldest_ms=500)
+        self.assertEqual(self.verdict('held_age'), 'FAILED')
+
+    def test_a_hold_of_the_bound_that_lasts(self):
+        t = self.c.rows[-1]['ms']
+        for k in range(1, 13):
+            self.c.rows.append(self.c.row(t + 1000 * k, image=SHARE * 96 // 100, hold='bound', held=4,
+                                          age=1000 * k - 500))
+        self.c.write_poll()
+        got, _ = self.c.lines()
+        self.assertEqual(got['bound_brief'], 'FAILED')
+        self.assertEqual(got['held_age'], 'ok')
+
+    def test_evicted_and_passes_built_and_wrong(self):
+        c = Course(evict_keys=True)
+        c.evicted, c.passes = 0, 0
+        c.status('rest', image=SHARE * 89 // 100)
+        got, _ = c.lines()
+        self.assertEqual((got['evicted'], got['passes']), ('FAILED', 'FAILED'))
+        _, rep = c.lines()
+        self.assertTrue(any('built, and wrong' in ln for ln in rep.lines if ln.startswith('evicted')))
+        c.done()
+
+    def test_no_pass_down_to_90(self):
+        for i in range(4, len(self.c.rows)):
+            self.c.rows[i]['cache_used_image'] = SHARE * 96 // 100
+        self.c.write_poll()
+        self.assertEqual(self.verdict('pass_90'), 'FAILED')
+
+    def test_the_image_never_reached_95_is_the_rigs(self):
+        for r in self.c.rows:
+            r['cache_used_image'] = SHARE // 2
+        self.c.write_poll()
+        self.assertEqual(self.verdict('pass_90'), 'ERROR')
+
+    def test_at_rest_over_95(self):
+        self.c.status('rest', image=SHARE * 97 // 100)
+        self.assertEqual(self.verdict('pass_end_95'), 'FAILED')
+
+    def test_a_poll_that_says_failed(self):
+        self.c.edit_rows(7, state='failed')
+        self.assertEqual(self.verdict('not_failed'), 'FAILED')
+
+    def test_a_verdict_of_the_course(self):
+        self.c.w('verdicts.tsv', 'daemon_ready\tserve 2 ended\n')
+        self.assertEqual(self.verdict('course_daemon_ready'), 'FAILED')
+
+    def test_a_file_the_course_did_not_leave_is_the_rigs(self):
+        for fn, key in (('digests.tsv', 'digests'), ('scrub.rc', 'scrub'), ('status-rest.txt', 'pass_end_95'),
+                        ('seed-read.sha256', 'seed_digests')):
+            c = Course()
+            os.remove(os.path.join(c.e, fn))
+            self.assertEqual(c.lines()[0].get(key), 'ERROR', fn)
+            c.done()
+        c = Course()
+        os.remove(os.path.join(c.e, 'poll.tsv'))
+        got, rep = c.lines()
+        self.assertEqual((got.get('rig_error'), rep.rc), ('ERROR', 2))
+        c.done()
+
+
+class Controls(unittest.TestCase):
+    def test_a_plant_the_daemon_does_not_offer_waits(self):
+        for name in ('cevictne', 'cevictnw'):
+            c = Course(name, plant=f'missing {ec.COURSES[name]}')
+            got, rep = c.lines()
+            self.assertEqual(got, {ec.CTL[ec.COURSES[name]]: 'WAITING'})
+            self.assertEqual(rep.rc, 0)
+            c.done()
+
+    def no_evict(self):
+        """A daemon that evicts nothing: the image stays over 95 %, the held write never goes on, the writer is
+        rescued."""
+        c = Course('cevictne', evict_keys=True)
+        c.evicted = 0
+        t = c.rows[3]['ms']
+        c.rows = c.rows[:4]
+        for k in range(1, 70):
+            c.rows.append(c.row(t + 1000 * k, image=SHARE * 99 // 100, hold='bound', held=5, age=1000 * k))
+        c.write_poll()
+        c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{BOUND}\nrc\t0\nended\tyes\nseconds\t300\nstall\t60\n'
+                        'rescued\tyes\n')
+        c.status('rest', image=SHARE * 99 // 100)
+        return c
+
+    def test_no_evict_caught_once_the_table_is_flipped(self):
+        c = self.no_evict()
+        got, rep = c.lines(waiting={})
+        self.assertEqual(got['ctl_no_evict'], 'ok')
+        self.assertEqual(rep.rc, 0)
+        self.assertTrue(all(v == 'INFO' for k, v in got.items() if k != 'ctl_no_evict'))
+        got, _ = c.lines()
+        self.assertEqual(got['ctl_no_evict'], 'FAILED')
+        c.done()
+
+    def test_a_plant_not_caught(self):
+        c = Course('cevictnw')
+        got, rep = c.lines(waiting={})
+        self.assertEqual(got['ctl_no_wake'], 'FAILED')
+        self.assertEqual(rep.rc, 1)
+        c.done()
+
+    def test_a_plant_not_caught_with_no_hold_of_the_bound_is_the_rigs(self):
+        c = Course('cevictnw')
+        for r in c.rows:
+            r.update(cache_writes_held_max=0, cache_hold='none', cache_writes_held=0, cache_held_oldest_ms=0)
+        c.write_poll()
+        c.held_max = 0
+        c.status('end', image=SHARE * 89 // 100, first='seconds 1\n')
+        c.status('rest', image=SHARE * 89 // 100)
+        got, _ = c.lines(waiting={})
+        self.assertEqual(got['ctl_no_wake'], 'ERROR')
+        c.done()
+
+    def test_the_tables_name_known_pins(self):
+        c = Course(evict_keys=True)
+        got, _ = c.lines(waiting={})
+        for kind, pins in ec.EXPECTED.items():
+            for p in pins:
+                self.assertTrue(p in got or p.startswith('course_'), (kind, p))
+        self.assertEqual(set(ec.CTL), set(ec.EXPECTED))
+        c.done()
+
+
+if __name__ == '__main__':
+    unittest.main()
