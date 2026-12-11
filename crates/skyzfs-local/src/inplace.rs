@@ -653,6 +653,14 @@ impl Mutants {
     pub(crate) const ENOSPC_LATCH_KEPT: u128 = 1 << 115;
     /// The latch of `enospc` lasts 300 ms, not 1 s.
     pub(crate) const ENOSPC_LATCH_SHORT: u128 = 1 << 116;
+    /// The deferred requests are run from the back (#245's review).
+    pub(crate) const DEFERRED_REVERSED: u128 = 1 << 117;
+    /// After each deferred request that runs, the one after it is
+    /// skipped in that pass (#245's review).
+    pub(crate) const DEFERRED_SKIPS_NEXT: u128 = 1 << 118;
+    /// What waits ahead of a request is looked at from the back
+    /// (#245's review).
+    pub(crate) const WAITS_BEHIND_REVERSED: u128 = 1 << 119;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -2241,7 +2249,12 @@ impl<D: Dir> InPlace<D> {
         let mine = span(op);
         // The ranges of the held writes and of what waits for them.
         let mut on_hold: Vec<(u64, u64, bool)> = self.space.ranges().collect();
-        for waiting in self.deferred.iter().take(ahead) {
+        let mut ahead_of: Vec<&Request> = self.deferred.iter().take(ahead).collect();
+        if self.mutants.has(Mutants::WAITS_BEHIND_REVERSED) {
+            // The defect: what waits ahead looked at from the back.
+            ahead_of.reverse();
+        }
+        for waiting in ahead_of {
             if matches!(waiting.op, Op::Flush) {
                 if self.mutants.has(Mutants::PASSES_WAITING_FLUSH) {
                     // The defect: a flush that waits is passed.
@@ -2386,6 +2399,18 @@ impl<D: Dir> InPlace<D> {
     /// one that waits for a held write holds up only those that must
     /// not pass it ([`InPlace::waits_behind`]).
     fn run_deferred(&mut self) {
+        if self.mutants.has(Mutants::DEFERRED_REVERSED) {
+            // The defect: run from the back, once.
+            for index in (0..self.deferred.len()).rev() {
+                if self.may_go_on(index) {
+                    if let Some(Request { id, op }) = self.deferred.remove(index) {
+                        self.execute(id, op);
+                    }
+                }
+            }
+            return;
+        }
+        let skips = self.mutants.has(Mutants::DEFERRED_SKIPS_NEXT);
         let mut index = 0;
         while index < self.deferred.len() {
             if !self.may_go_on(index) {
@@ -2396,6 +2421,10 @@ impl<D: Dir> InPlace<D> {
                 break;
             };
             self.execute(id, op);
+            if skips {
+                // The defect: the one that took its place is passed.
+                index += 1;
+            }
         }
     }
 

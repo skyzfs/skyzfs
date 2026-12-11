@@ -3403,6 +3403,67 @@ mod tests {
         );
     }
 
+    /// Where both values of `zfs_dirty_data_max` are known, the one read
+    /// now and the one the volume file recorded, the value now is the
+    /// one used (M3.8, item 4, Q6: the recorded value stands only where
+    /// none is readable): the store's reserve is the floor from it, and
+    /// the line a start under the reserve says names it, not the value
+    /// recorded, whether the value now is above or below it. The two
+    /// sides are planted swapped by hand (the line's preference in
+    /// [`under_reserve_said`], the store's in its reserve), each caught.
+    #[test]
+    fn a_start_under_the_reserve_with_both_values_known_uses_the_value_now() {
+        use skyzfs_local::fetch::FakeFetch;
+        use skyzfs_local::inplace::{create_cache_bounded, lock, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        use skyzfs_local::volume::Bound;
+        const MIB: u64 = 1 << 20;
+        let recorded = 64 * MIB;
+        for now in [2 * recorded, recorded / 2] {
+            let disk = SimDisk::new(5);
+            disk.set_write_unit(4096);
+            disk.set_page_size(4096);
+            disk.set_block_size(Some(4096));
+            let config = VolumeConfig {
+                volume: *b"a cache volume..",
+                size_mib: 2,
+                base: skyzfs_blk::Base::Empty,
+                write_unit: 4096,
+            };
+            let bound = Bound {
+                bytes: skyzfs_local::inplace::bound::least(2 * MIB, recorded).total(),
+                dirty_data_max: recorded,
+            };
+            create_cache_bounded(&disk, &config, [0xc0; 32], &[], &|_| false, Some(bound))
+                .expect("a cache volume");
+            let mut opened = Opened::open(
+                disk.clone(),
+                lock(&disk).expect("the lock"),
+                OpenOptions::default(),
+            )
+            .map_err(|(e, _)| e)
+            .expect("opens");
+            let (fetch, _control) = FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
+            opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
+            let mut served = opened.start(None).expect("started");
+            disk.set_free(Some(MIB));
+            let said = told_at_start(&mut served, 2 * MIB, Some(bound), Some(now));
+            let reserve = 3 * now;
+            assert_eq!(served.space_figures().reserve, reserve, "now {now}");
+            assert_eq!(
+                said.last(),
+                Some(&format!(
+                    "the image's file system has {MIB} bytes free, under the reserve of \
+                     {reserve} bytes (3 x zfs_dirty_data_max {now} now, in 4 MiB regions). \
+                     The volume is served all the same: a write that allocates is held until \
+                     there is room (the free-space hold), and its status says so \
+                     (cache_fs_free, cache_reserve)"
+                )),
+                "now {now}"
+            );
+        }
+    }
+
     /// A start under the floor (M3.8, item 4): the bound under the least
     /// bound with `zfs_dirty_data_max` now. The volume serves all the
     /// same, and one line on the standard error names the bound, the
