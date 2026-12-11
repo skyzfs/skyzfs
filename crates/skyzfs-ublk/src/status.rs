@@ -23,9 +23,10 @@
 //! 1472): N3's count of what the volume holds on flash, by kind; the
 //! bound, `zfs_dirty_data_max` now, the floor, whether the bound is
 //! under the least bound with it, the overshoot, the most overshoot
-//! and the reserve; the figures of eviction and of the held writes,
-//! which later steps of M3.8 build and which this version writes as
-//! zeros; and the figures of
+//! and the reserve; the held writes and the free space (step 3, on
+//! both policies); the figures of eviction and of the fallback, which
+//! later steps of M3.8 build and which this version writes as zeros;
+//! and the figures of
 //! the present map and the fetch the store kept already. Nothing is
 //! dropped or moved. The twenty-third (`SKYZST23`, 1472 bytes) is still
 //! read, without the part, and `status` prints none of its lines for
@@ -221,9 +222,9 @@
 //! | 1448 | 8 | `stop_left`: the requests a stop left unanswered because its limit (`serve --stop-limit-s`) had passed while the store still held them (M3.1b): the daemon ended as after a kill, and the kernel issues them again to the next server. 0 unless the stop was forced; `status` prints `stop_forced` 1 where it is not 0, and 0 where it is |
 //! | 1456 | 8 | `upload_bases_advanced`: the times a `cache` volume's base was advanced to a commit since this daemon started serving (M3.1c): after each of the uploader's commits, and at a check that found head to be the commit of the cut recorded as pending. 0 for a `complete` volume |
 //! | 1464 | 8 | `upload_eviction`: whether a `cache` volume's eviction may go on, as the uploader's last check told the store (M3.1c): 0 not told (a `complete` volume, or no check yet), 1 allowed (head descends from the base), 2 stopped (it does not). Any other value is read as "not said" |
-//! | 1472 | 8 | `cache_volume`: 1 where the volume is a `cache` volume (M3.8); 0 for a `complete` volume, whose daemon writes every field of the part as 0. `status` prints every `cache_` line of a file of this version, and `cache_since_cut` (the intent map's regions named, `intent_named`, times `intent_region_bytes`: the regions written since the last cut, which no eviction may touch) only where this is 1. Any other value is read as 0 |
+//! | 1472 | 8 | `cache_volume`: 1 where the volume is a `cache` volume (M3.8); 0 for a `complete` volume, whose daemon writes every field of the part as 0 but `cache_dirty_data_max`, `cache_floor`, the held writes' (`cache_hold` to `cache_held_oldest_ms`), `cache_fs_free` and `cache_reserve`, which both policies have (M3.8, step 3; 0 from a daemon before it). `status` prints every `cache_` line of a file of this version, and `cache_since_cut` (the intent map's regions named, `intent_named`, times `intent_region_bytes`: the regions written since the last cut, which no eviction may touch) only where this is 1. Any other value is read as 0 |
 //! | 1480 | 8 | `cache_bound`: the bound the volume file records (version 3); 0 unbounded |
-//! | 1488 | 8 | `cache_dirty_data_max`: `zfs_dirty_data_max` as `serve` read it last, at the start and as the status is posted; 0 where it cannot be read (the module not loaded) |
+//! | 1488 | 8 | `cache_dirty_data_max`: `zfs_dirty_data_max` as `serve` read it last, at the start and on the free-space timer (once a second at most, as the queue turns, and once a second while writes are held); 0 where it cannot be read (the module not loaded). Both policies from M3.8's step 3 |
 //! | 1496 | 8 | `cache_floor`: the floor *F*, 3 x that value rounded up to whole 4 MiB regions, or from the value the volume file recorded where none is readable; 0 on an unbounded volume while none is |
 //! | 1504 | 8 | `cache_under_floor`: 1 where the bound is below the least bound with the floor now (the volume serves all the same, and the start said so on its standard error); 0 otherwise and unbounded. Any other value is read as 0 |
 //! | 1512 | 24 | N3's count, by kind: `cache_used_image` (each chunk of the image with a slot of the present map its present bytes and at least 256 KiB, not the image's size on disk), `cache_used_copies` (`copies.img`'s length) and `cache_used_state` (`present.map`'s and `intent.map`'s lengths, and the small files' allowance of the least bound, a fixed 64 KiB, not their sizes). A daemon that holds no cuts (`serve --serve-without-upload`) counts the `copies.img` and `intent.map` it finds |
@@ -231,10 +232,10 @@
 //! | 1544 | 8 | `cache_overshoot`: used (the three counts) less the bound, where above 0; 0 unbounded |
 //! | 1552 | 8 | `cache_overshoot_max`: the most overshoot since this daemon started serving: it stays at its peak when the overshoot falls |
 //! | 1560 | 8 | `cache_past_bound`: the times the fallback was entered since this daemon started serving. 0 before step 5 |
-//! | 1568 | 8 | `cache_hold`: the oldest held write's hold: 0 none, 1 the bound's, 2 free space, 3 ENOSPC. Any other value is read as "not said". 0 before M3.8's holds (steps 3 and 5) |
-//! | 1576 | 24 | the held writes: held now (`cache_writes_held`), the most at once (`cache_writes_held_max`), the oldest's age in milliseconds (`cache_held_oldest_ms`). 0 before M3.8's holds |
-//! | 1600 | 8 | `cache_fs_free`: the file system's free bytes at the last `fstatfs` of the free-space timer. 0 before M3.8's step 3 |
-//! | 1608 | 8 | `cache_reserve`: the reserve, the floor (`cache_floor`) |
+//! | 1568 | 8 | `cache_hold`: the oldest held write's hold: 0 none, 1 the bound's, 2 free space, 3 ENOSPC. Any other value is read as "not said". 2 and 3 from M3.8's step 3, on both policies; 1 from step 5 |
+//! | 1576 | 24 | the held writes: held now (`cache_writes_held`), the most at once (`cache_writes_held_max`), the oldest's age in milliseconds (`cache_held_oldest_ms`), since it was first held. 0 before M3.8's step 3 |
+//! | 1600 | 8 | `cache_fs_free`: the image's file system's free bytes (`f_bavail`) at the last `fstatfs` of the free-space timer, once a second while writes are held; 0 where it cannot be read, and before M3.8's step 3 |
+//! | 1608 | 8 | `cache_reserve`: the reserve, the floor (`cache_floor`), on both policies: an allocating write is held while `cache_fs_free` is under it, but a write of the fallback; 0 where no value of `zfs_dirty_data_max` is known (a `complete` volume while ZFS is not loaded), and then ENOSPC alone holds |
 //! | 1616 | 48 | the present map and the fetch since this daemon started serving: blocks present (`cache_present_blocks`), slots in use (`cache_slots_used`), fetches begun (`cache_fetches`), blocks filled (`cache_filled`), reads that waited for a fetch (`cache_reads_waited`) and reads waiting now (`cache_reads_waiting`) |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
@@ -657,9 +658,10 @@ coded! {
 }
 
 coded! {
-    /// Which hold a `cache` volume's oldest held write is in (M3.8,
-    /// item 2). Nothing holds a write before M3.8's step 3: a daemon of
-    /// this version writes `None`.
+    /// Which hold a volume's oldest held write is in (M3.8, item 2).
+    /// Nothing holds a write before M3.8's step 3; the free-space and
+    /// ENOSPC holds are step 3's, on both policies, and the bound's is
+    /// step 5's.
     HoldShown {
         /// No write is held.
         #[default]
@@ -675,11 +677,12 @@ coded! {
 
 /// A `cache` volume's count, bound and holds, as the status file says
 /// them (M3 notes, "M3.8: design note", item 2). A daemon serving a
-/// `complete` volume writes them as zeros ([`CacheShown::volume`]
-/// false). Those of eviction and of the holds, which later steps of
-/// M3.8 build, are written as zeros by this version: `evictable`,
-/// `past_bound`, `hold`, `writes_held`, `writes_held_max`,
-/// `held_oldest_ms` and `fs_free`.
+/// `complete` volume ([`CacheShown::volume`] false) writes as zeros all
+/// but the held writes, the free space, the reserve, and
+/// `zfs_dirty_data_max` and the floor the reserve comes from, which
+/// both policies have (M3.8, step 3). Those of eviction and of the
+/// fallback, which later steps of M3.8 build, are written as zeros by
+/// this version: `evictable` and `past_bound`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheShown {
     /// Whether the volume is a `cache` volume.

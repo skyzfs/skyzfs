@@ -205,8 +205,8 @@ use std::time::{Duration, Instant};
 
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::inplace::{
-    CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, HoldCuts, InPlace, IntentAtStart,
-    IntentFigures, OpenOptions, Opened, StartError,
+    CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, Hold, HoldCuts, InPlace,
+    IntentAtStart, IntentFigures, OpenOptions, Opened, SpaceFigures, StartError,
 };
 use skyzfs_local::store::{FailureObserver, Waker, Zeroes};
 use skyzfs_local::volume::{Policy, VolumeError, LEGACY_NAME, VOLUME_NAME};
@@ -549,6 +549,11 @@ struct Flags {
     /// `SIGUSR2` arrived: the test build reads a command about held cuts
     /// (`cut_commands.rs`).
     command: AtomicBool,
+    /// The store holds writes for space (M3.8, step 3): the main thread
+    /// wakes the queue's thread once a second for the free-space timer,
+    /// which an idle device would not give (the queue's wait ends by
+    /// itself only after 20 s).
+    held: AtomicBool,
 }
 
 /// What the failure line says of the requests the daemon held, from
@@ -624,19 +629,38 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
         // board keeps.
         upload: None,
         channel: None,
-        cache: Some(cache_shown_of(store.cache_figures())),
+        cache: Some(cache_shown_of(store.cache_figures(), store.space_figures())),
     }
 }
 
-/// A `cache` volume's part of the status (M3.8, step 2) from the
-/// store's figures, `None` for a `complete` volume, whose part is all
-/// zeros. What eviction and the holds will give, which later steps of
-/// M3.8 build, is 0 here: the candidates, the times past the bound, the
-/// hold and the held writes, and the file system's free bytes (the
-/// free-space timer's).
-fn cache_shown_of(figures: Option<CacheFigures>) -> CacheShown {
+/// A `cache` volume's part of the status (M3.8, steps 2 and 3) from the
+/// store's figures, `None` for a `complete` volume, and the held lane's
+/// figures (`space`), which both policies have: the hold, the held
+/// writes, the free bytes the timer read, the reserve, and
+/// `zfs_dirty_data_max` and the floor it comes from. A `complete`
+/// volume's other fields are zeros. What eviction and the fallback will
+/// give, which later steps of M3.8 build, is 0 here: the candidates and
+/// the times past the bound.
+fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheShown {
+    let held = CacheShown {
+        hold: match space.hold {
+            None => HoldShown::None,
+            Some(Hold::FreeSpace) => HoldShown::FreeSpace,
+            Some(Hold::Enospc) => HoldShown::Enospc,
+        },
+        writes_held: space.writes_held,
+        writes_held_max: space.writes_held_max,
+        held_oldest_ms: space.held_oldest_ms,
+        fs_free: space.fs_free,
+        reserve: space.reserve,
+        ..CacheShown::default()
+    };
     let Some(f) = figures else {
-        return CacheShown::default();
+        return CacheShown {
+            dirty_data_max: space.dirty_data_max,
+            floor: space.reserve,
+            ..held
+        };
     };
     CacheShown {
         volume: true,
@@ -651,18 +675,13 @@ fn cache_shown_of(figures: Option<CacheFigures>) -> CacheShown {
         overshoot: f.overshoot,
         overshoot_max: f.overshoot_max,
         past_bound: 0,
-        hold: HoldShown::None,
-        writes_held: 0,
-        writes_held_max: 0,
-        held_oldest_ms: 0,
-        fs_free: 0,
-        reserve: f.reserve,
         present_blocks: f.present_blocks,
         slots_used: f.slots_used,
         fetches: f.fetches,
         filled: f.filled,
         reads_waited: f.reads_waited,
         reads_waiting: f.reads_waiting,
+        ..held
     }
 }
 
@@ -674,11 +693,35 @@ fn dirty_data_max_now() -> Option<u64> {
     crate::bound::read_dirty_data_max(Path::new(crate::bound::DIRTY_DATA_MAX)).ok()
 }
 
-/// How often the queue's thread reads `zfs_dirty_data_max` again as it
-/// posts the status: once a second at most, so that the read costs
-/// nothing a turn of the queue would show. The free-space timer, which
-/// reads it too, is a later step's (M3.8, item 2).
-const DIRTY_DATA_MAX_EVERY: Duration = Duration::from_secs(1);
+/// The free-space timer (M3.8, item 1, point 4, and item 2): how often
+/// the queue's thread reads `zfs_dirty_data_max` again and has the store
+/// read `fstatfs` and run its held writes again
+/// ([`InPlace::space_timer`]). Once a second at most, so that the reads
+/// cost nothing a turn of the queue would show; while writes are held
+/// the main thread wakes the queue's thread at this pace
+/// ([`Flags::held`]).
+const SPACE_TIMER_EVERY: Duration = Duration::from_secs(1);
+
+/// The free-space timer's turn (M3.8, step 3), on the queue's thread:
+/// `zfs_dirty_data_max` read again (`now`) and told to the store, then
+/// its timer.
+fn space_timer<D: skyzfs_local::io::Dir>(store: &mut InPlace<D>, now: Option<u64>) {
+    store.set_dirty_data_max(now);
+    store.space_timer();
+}
+
+/// After a turn of the queue's thread (M3.8, step 3): the line of the
+/// first held write of a hold, said once; whether writes are held now,
+/// for the main thread's wakes; and whether a held write went on in the
+/// turn (`held_before` held at its start), when the queue's thread must
+/// turn again to hand out its answer: an idle device would not turn it.
+fn after_space_turn<D: skyzfs_local::io::Dir>(
+    store: &mut InPlace<D>,
+    held_before: usize,
+) -> (Option<String>, bool, bool) {
+    let held = store.writes_held();
+    (store.take_hold_said(), held > 0, held < held_before)
+}
 
 /// The line a start says where a `cache` volume of `size` bytes with
 /// `bound` is under the least bound with `zfs_dirty_data_max` `now`
@@ -709,11 +752,13 @@ fn under_floor_said(
     })
 }
 
-/// A `cache` volume's start (M3.8, items 2 and 4): the store is told
-/// `zfs_dirty_data_max` as read `now`, so that the status's first post
-/// has the floor, the reserve and `cache_under_floor` from it (the
-/// queue's thread reads it again only a second later), and the line a
-/// start under the floor says ([`under_floor_said`]) is given back.
+/// A volume's start (M3.8, items 2 and 4, and step 3): the store is
+/// told `zfs_dirty_data_max` as read `now`, so that the status's first
+/// post and the first writes have the floor and the reserve from it,
+/// and a `cache` volume's `cache_under_floor` (the queue's thread reads
+/// it again only a second later), and the line a start under the floor
+/// says ([`under_floor_said`]) is given back: `bound` is a `cache`
+/// volume's, `None` for a `complete` one.
 fn told_at_start<D: skyzfs_local::io::Dir>(
     served: &mut InPlace<D>,
     size: u64,
@@ -1421,9 +1466,14 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     // `zfs_dirty_data_max` now, for a `cache` volume's floor (M3.8,
     // items 2 and 4): a bound under the least with it is served all the
     // same, and said so.
-    if volume_file.policy == Policy::Cache {
+    // Both policies: the reserve is the floor (M3.8, item 1, point 5);
+    // only a `cache` volume has a bound to be under.
+    {
         let now = dirty_data_max_now();
-        if let Some(said) = told_at_start(&mut served, volume_file.size, volume_file.bound, now) {
+        let bound = volume_file
+            .bound
+            .filter(|_| volume_file.policy == Policy::Cache);
+        if let Some(said) = told_at_start(&mut served, volume_file.size, bound, now) {
             say(said);
         }
     }
@@ -1525,9 +1575,6 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     #[cfg(feature = "test-hooks")]
     let mut commands = crate::cut_commands::Commands::new(records.volume_run_dir().to_owned())
         .uploading(uploads.is_some());
-    // A `cache` volume's `zfs_dirty_data_max`, read again as the status
-    // is posted (M3.8, step 2).
-    let cache_volume = volume_file.policy == Policy::Cache;
     let body = {
         let (board, flags, wake) = (board.clone(), flags.clone(), wake.clone());
         let desk = desk.clone();
@@ -1548,10 +1595,12 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             // outcome: the volume's lock is held until the main
             // thread lets go of it.
             pumped(pump_for(queue, served, stop_limit), |pump, ended| {
+                let held_before = pump.target().writes_held();
                 answer_if_failed(pump, &flags, &|| again.wake());
-                if cache_volume && parameter_read.elapsed() >= DIRTY_DATA_MAX_EVERY {
+                // The free-space timer, for both policies (M3.8, step 3).
+                if parameter_read.elapsed() >= SPACE_TIMER_EVERY {
                     parameter_read = Instant::now();
-                    pump.target().set_dirty_data_max(dirty_data_max_now());
+                    space_timer(pump.target(), dirty_data_max_now());
                 }
                 post(&board, pump);
                 if !ended {
@@ -1572,6 +1621,16 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                     desk.close();
                 } else {
                     desk.answer(pump.target());
+                }
+                // A release that the desk answered runs the held writes
+                // again too.
+                let (said, held, went_on) = after_space_turn(pump.target(), held_before);
+                if let Some(said) = said {
+                    say(said);
+                }
+                flags.held.store(held, Ordering::SeqCst);
+                if went_on && !ended {
+                    again.wake();
                 }
             })
         })
@@ -1886,12 +1945,18 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let why = if failed_at_start {
         Why::Failed
     } else {
+        let mut timer_woken = Instant::now();
         loop {
             if flags.failed.load(Ordering::SeqCst) {
                 break Why::Failed;
             }
             if serving.is_finished() {
                 break Why::Ended;
+            }
+            // The free-space timer while writes are held (M3.8, step 3).
+            if flags.held.load(Ordering::SeqCst) && timer_woken.elapsed() >= SPACE_TIMER_EVERY {
+                timer_woken = Instant::now();
+                wake.wake();
             }
             match signals::wait(LOOK) {
                 Some(Signal::Stop) => break Why::Stop,
@@ -2984,11 +3049,22 @@ mod tests {
     }
 
     /// The status carries a `cache` volume's figures as the store gives
-    /// them (M3.8, step 2), the most overshoot included, and those of
-    /// eviction and of the holds, which later steps build, as zeros; a
-    /// `complete` volume's part is all zeros.
+    /// them (M3.8, step 2), the most overshoot included, and the held
+    /// lane's (step 3); those of eviction and of the fallback, which
+    /// later steps build, as zeros. A `complete` volume's part has the
+    /// held lane's figures, `zfs_dirty_data_max` and the floor, which is
+    /// its reserve, and zeros for the rest.
     #[test]
     fn the_status_carries_the_stores_cache_figures() {
+        let space = SpaceFigures {
+            hold: Some(Hold::Enospc),
+            writes_held: 21,
+            writes_held_max: 22,
+            held_oldest_ms: 23,
+            fs_free: 24,
+            reserve: 25,
+            dirty_data_max: 26,
+        };
         let figures = CacheFigures {
             present_blocks: 1,
             slots_used: 2,
@@ -3009,7 +3085,7 @@ mod tests {
             reserve: 14,
         };
         assert_eq!(
-            cache_shown_of(Some(figures)),
+            cache_shown_of(Some(figures), space),
             status::CacheShown {
                 volume: true,
                 bound: 10,
@@ -3023,12 +3099,12 @@ mod tests {
                 overshoot: 13,
                 overshoot_max: 15,
                 past_bound: 0,
-                hold: status::HoldShown::None,
-                writes_held: 0,
-                writes_held_max: 0,
-                held_oldest_ms: 0,
-                fs_free: 0,
-                reserve: 14,
+                hold: status::HoldShown::Enospc,
+                writes_held: 21,
+                writes_held_max: 22,
+                held_oldest_ms: 23,
+                fs_free: 24,
+                reserve: 25,
                 present_blocks: 1,
                 slots_used: 2,
                 fetches: 3,
@@ -3037,8 +3113,93 @@ mod tests {
                 reads_waiting: 6,
             }
         );
-        assert_eq!(cache_shown_of(None), status::CacheShown::default());
-        assert!(!cache_shown_of(None).volume);
+        assert_eq!(
+            cache_shown_of(None, SpaceFigures::default()),
+            status::CacheShown::default()
+        );
+        let free = SpaceFigures {
+            hold: Some(Hold::FreeSpace),
+            ..space
+        };
+        assert_eq!(
+            cache_shown_of(None, free),
+            status::CacheShown {
+                volume: false,
+                dirty_data_max: 26,
+                floor: 25,
+                hold: status::HoldShown::FreeSpace,
+                writes_held: 21,
+                writes_held_max: 22,
+                held_oldest_ms: 23,
+                fs_free: 24,
+                reserve: 25,
+                ..status::CacheShown::default()
+            }
+        );
+    }
+
+    /// The free-space timer's turn on a `complete` volume (M3.8, step
+    /// 3): the parameter told, then the store's timer, which lets a
+    /// write held under the reserve go once the file system has room;
+    /// after the turn, the line of the first held write once, whether
+    /// writes are held, and whether one went on (the queue's thread then
+    /// turns again to hand its answer out).
+    #[test]
+    fn the_free_space_timer_lets_a_held_write_go() {
+        use skyzfs_blk::{BlockTarget, Buf, Op, Request, RequestId};
+        use skyzfs_local::inplace::{create, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        const MIB: u64 = 1 << 20;
+        let disk = SimDisk::new(2);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a complete one..",
+            size_mib: 1,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        create(&disk, &config).expect("a volume");
+        let opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("opens");
+        let mut served = opened.start(None).expect("started");
+        // 1 MiB of dirty data: the reserve is 4 MiB, the floor's regions.
+        assert_eq!(told_at_start(&mut served, MIB, None, Some(MIB)), None);
+        disk.set_free(Some(MIB));
+        space_timer(&mut served, Some(MIB));
+        let held_before = served.writes_held();
+        let write = Request {
+            id: RequestId(1),
+            op: Op::Write {
+                offset: 0,
+                data: Buf::filled(1, 0x11),
+            },
+        };
+        served.submit(write).expect("submitted");
+        let (said, held, went_on) = after_space_turn(&mut served, held_before);
+        assert!(said.is_some_and(|said| said.contains("free-space hold")));
+        assert!(held && !went_on);
+        assert_eq!(
+            cache_shown_of(served.cache_figures(), served.space_figures()).reserve,
+            4 * MIB
+        );
+        assert_eq!(after_space_turn(&mut served, 1), (None, true, false));
+        disk.set_free(Some(8 * MIB));
+        space_timer(&mut served, Some(MIB));
+        assert_eq!(after_space_turn(&mut served, 1), (None, false, true));
+        let mut done = Vec::new();
+        let began = std::time::Instant::now();
+        while done.is_empty() && began.elapsed() < Duration::from_secs(10) {
+            served.wait(&mut done, Duration::from_millis(10));
+        }
+        assert_eq!(done.len(), 1);
+        assert!(done[0].result.is_ok());
     }
 
     /// A `cache` volume's start tells the store `zfs_dirty_data_max`
@@ -3082,7 +3243,9 @@ mod tests {
         let (fetch, _control) = FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
         opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
         let mut served = opened.start(None).expect("started");
-        let shown = |served: &InPlace<SimDisk>| cache_shown_of(served.cache_figures());
+        let shown = |served: &InPlace<SimDisk>| {
+            cache_shown_of(served.cache_figures(), served.space_figures())
+        };
         assert_eq!(shown(&served).dirty_data_max, 0, "not told yet");
         // Raised since the creation: the bound is under the floor now.
         let raised = 2 * recorded;
