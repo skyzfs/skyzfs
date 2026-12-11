@@ -85,20 +85,21 @@ printf '#!/bin/sh\nexit 0\n' > "$T/kbin/zpool"; chmod +x "$T/kbin/zpool"
 is "the kick: copied, synced, its source removed, its handle forgotten after the wait" \
     "$(tr '\t\n' ': ' < "$T/k/kick-1.tsv")|$(sha256sum < "$T/k/pool/k1" | cmp -s - "$T/k/want" && echo same)|$([ -e "$T/k/src-1" ] || echo gone)|$(cat "$T/k/after")" \
     "cp:0 sync:0 |same|gone|none"
-printf '#!/bin/sh\nexec sleep 30\n' > "$T/kbin/zpool"
+# The fake sync keeps its own pid, so that the test looks at it alone.
+printf '#!/bin/sh\necho $$ > %s/k/sync.pid\nexec sleep 30\n' "$T" > "$T/kbin/zpool"
 (
     load; CDIR=$T/k; MNT=$T/k/pool; POOL=p; PATH=$T/kbin:$PATH
     head -c 4096 /dev/urandom > "$T/k/src-2"
     full_kick 2 "$T/k/src-2" & FULL_KICKS=" $!"
     sleep 1
-    pgrep -f "^sleep 30$" > "$T/k/before" || true
+    { [ -s "$T/k/sync.pid" ] && kill -0 "$(cat "$T/k/sync.pid")" && echo running; } > "$T/k/before" 2>/dev/null || true
     t0=$(date +%s)
     full_kicks_kill
     echo "$(($(date +%s) - t0)) ${FULL_KICKS:-none}" > "$T/k/killed"
 )
 sleep 0.5
 is "a kick that hangs is killed with its sync, at once" \
-    "$([ -s "$T/k/before" ] && echo running)|$(cut -d' ' -f2 "$T/k/killed")|$(awk '{ print ($1 <= 2) }' "$T/k/killed")|$(pgrep -f "^sleep 30$" | grep -cxF -f "$T/k/before")" \
+    "$(cat "$T/k/before")|$(cut -d' ' -f2 "$T/k/killed")|$(awk '{ print ($1 <= 2) }' "$T/k/killed")|$(kill -0 "$(cat "$T/k/sync.pid")" 2>/dev/null && echo alive || echo 0)" \
     "running|none|1|0"
 is "a lost volume and the cleanup kill the kicks" \
     "$(body_of full_lost | grep -c '^    full_kicks_kill$')$(body_of full_cleanup | grep -c '^    full_kicks_kill$')" 11
