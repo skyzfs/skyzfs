@@ -38,9 +38,10 @@
 #    taken down (CUT_S3_DOWN), and a writer writes UNDER_WRITE_FACTOR x M
 #    in 4 MiB files rewritten in turn (UNDER_FILES of them, so the pool
 #    does not fill), within UNDER_WORK_S; then the status and `zpool
-#    status -p` with the store still down, the store brought back
-#    (CUT_S3_UP), the export and the uploader's rest. end() stops serve
-#    2. The store is down for the work because a pass evicts what a
+#    status -p` (with the store still down, or, where the work brought
+#    it back, after it came back), the store brought back where it is
+#    still down (CUT_S3_UP), the export and the uploader's rest. end()
+#    stops serve 2. The store is down for the work because a pass evicts what a
 #    committed cut holds (M3.8 step 4, the design note's item 1, point
 #    3): while the uploads commit, the passes keep the volume within its
 #    bound and the course would show nothing past it. With no commit,
@@ -50,8 +51,11 @@
 #    8, check 4.2): what the count's pin needs. Reads of absent blocks
 #    wait for the store (design §5.1); should the writer not have ended
 #    UNDER_DOWN_S after the store went down, the store is brought back
-#    then and work.tsv says so (its writes held are still the verdict
-#    at UNDER_WORK_S).
+#    then and work.tsv says so (store back N), and the status that
+#    follows is read with the store back; writes held are still the
+#    verdict at UNDER_WORK_S, a deadline in seconds from the store's
+#    going down that the time the store takes to come back does not
+#    move.
 #
 # Its files are in DIR/u:
 # - size.txt: the volume's size; dirty-0.txt, dirty-low.txt and
@@ -275,13 +279,17 @@ under_store() {
 # eighth; work.tsv says how it ended. The store is brought back
 # UNDER_DOWN_S after it went down if the writer has not ended by then,
 # and stays down otherwise (the course brings it back). A writer that
-# has not ended in UNDER_WORK_S is the course's verdict, and the course
-# ends there (the pool cannot be exported under it).
+# has not ended UNDER_WORK_S after the store went down is the course's
+# verdict, and the course ends there (the pool cannot be exported under
+# it). The limit is a deadline on the clock and not a count of passes:
+# CUT_S3_UP may take a minute, and a count would move the limit by that
+# much.
 under_work() {
-    local want=$1 _i t0 how=yes rc=0 store=down
+    local want=$1 t0 deadline how=yes rc=0 store=down
     rm -f "$CDIR/work-written.txt"
     under_store down
     t0=$SECONDS
+    deadline=$((t0 + UNDER_WORK_S))
     ( w=0; k=0
       while [ "$w" -lt "$want" ]; do
           k=$((k + 1))
@@ -292,7 +300,7 @@ under_work() {
       done
       zpool sync "$POOL" || exit 4 ) > "$CDIR/work.log" 2>&1 &
     WRITER=$!
-    for _i in $(seq 1 $((UNDER_WORK_S * 4))); do
+    while [ "$SECONDS" -lt "$deadline" ]; do
         kill -0 "$WRITER" 2>/dev/null || break
         if [ "$store" = down ] && [ $((SECONDS - t0)) -ge "$UNDER_DOWN_S" ]; then
             under_store up

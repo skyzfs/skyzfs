@@ -231,17 +231,19 @@ is "at rest: the second read as the first, and the status between" \
 # The work with the store down: a writer that ends at once leaves the
 # store down for the course to bring back; one that has not ended
 # UNDER_DOWN_S after the store went down has it brought back then; a
-# writer not ended at UNDER_WORK_S is the verdict whatever the store.
-# FAST: the fake dd's seconds a file. Prints the calls of the store and
-# the course's verdicts and rig errors, then work.tsv's store and ended.
-work_with() { # FAST DOWN_S WORK_S
+# writer not ended at UNDER_WORK_S is the verdict whatever the store,
+# and however long the store takes to come back.
+# FAST: the fake dd's seconds a file; UP_S: the seconds CUT_S3_UP takes
+# (0 by default). Prints the calls of the store and the course's
+# verdicts and rig errors, then work.tsv's store and ended.
+work_with() { # FAST DOWN_S WORK_S [UP_S]
     rm -rf "${T:?}/wk"; mkdir -p "$T/wk/u" "$T/wk/mnt"
     (
         RECS=""; UPLOAD=1
         # shellcheck source=tests/kernel/cache-under-record.sh
         . "$SCRIPT"
         CDIR=$T/wk/u; MNT=$T/wk/mnt; POOL=p; NAME=cunder; S3_IS_DOWN=""
-        S3_DOWN="echo down >> $T/wk/calls"; S3_UP="echo up >> $T/wk/calls"
+        S3_DOWN="echo down >> $T/wk/calls"; S3_UP="sleep ${4:-0}; echo up >> $T/wk/calls"
         UNDER_DOWN_S=$2; UNDER_WORK_S=$3
         log() { :; }
         rig_error() { echo "rig_error $*" >> "$T/wk/calls"; exit 2; }
@@ -262,6 +264,13 @@ is "a writer not ended UNDER_DOWN_S after the store went down: the store brought
 is "... after UNDER_DOWN_S and before the writer ended" "$(sed -n 's/.*|back \([0-9]*\)|.*/\1/p' <<< "$got")" 1
 is "a writer not ended at UNDER_WORK_S: the verdict, with the store brought back first" \
     "$(work_with 5 1 2 | cut -d'|' -f1)" "down up verdict workload rig_error the writer did not end in 2 s: writes held "
+# The writer ends 5 s on (two files of 2.5 s); the store comes back 3 s
+# after it was asked to, from the first second on, so past the 3 s
+# limit. A limit counted in passes of the loop would be pushed back by
+# those 3 s and see the writer end.
+is "a store slow to come back does not move UNDER_WORK_S: the writer not ended at it is the verdict" \
+    "$(work_with 2.5 1 3 3 | cut -d'|' -f1)" "down up verdict workload rig_error the writer did not end in 3 s: writes held "
+is "... and work.tsv says it was the limit" "$(sed -n 's/^ended\t//p' "$T/wk/u/work.tsv")" limit
 is "the store's steps in store.tsv, with the course's second" \
     "$(cut -f1 "$T/wk/u/store.tsv" | tr '\n' ' ')$(awk -F'\t' '$2 !~ /^[0-9]+$/' "$T/wk/u/store.tsv" | wc -l)" "down up 0"
 (
@@ -298,7 +307,7 @@ is "the course: the seed, the value lowered and read back, the runs at it, then 
 is "the raise between serve 1's stop and serve 2's start, read back, then the runs again, before serve 2" \
     "$(order_of rec_cunder '^    (if .*under_serve 1|    cache_stop 1|zfs_untune|under_dirty dirty-raised|under_runs raised|under_serve 2)')" \
     "if cache_stop zfs_untune under_dirty under_runs under_serve "
-is "after serve 2: the pool, the work, the status and zpool status with the store down, the store back, export, drain, the files at rest" \
+is "after serve 2: the pool, the work, the status and zpool status (the store down, or back where the work brought it back), the store back, export, drain, the files at rest" \
     "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|under_store|export_pool|drain|under_at_rest)')" \
     "import_pool under_work timeout lim under_store export_pool drain under_at_rest "
 is "the store brought back once in the course, after the work" \
