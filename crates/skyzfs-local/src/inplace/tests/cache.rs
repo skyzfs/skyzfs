@@ -2640,6 +2640,19 @@ fn the_stores_count_is_the_count_worked_out_afresh() {
     let (_, copies, _) = count_kept(&store);
     assert!(copies >= 8 * BLOCK, "copies made: {copies}");
     assert_eq!(count_kept(&store), count_afresh(&store, &disk), "copies");
+    // A restart while the copies are held: the start counts
+    // `copies.img` as it finds it, not from nothing.
+    let held = count_kept(&store);
+    drop(store);
+    disk.kill();
+    let mut store = start_cut_cache_on(&disk, &region, 0);
+    assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp));
+    assert_eq!(
+        count_kept(&store),
+        count_afresh(&store, &disk),
+        "a restart with copies held"
+    );
+    assert_eq!(count_kept(&store), held, "a restart with copies held");
     assert!(store.release_cut(1));
     assert_eq!(count_kept(&store), count_afresh(&store, &disk), "a release");
     super::cuts::group(&mut store, 30, 8, 80);
@@ -2654,6 +2667,35 @@ fn the_stores_count_is_the_count_worked_out_afresh() {
         copies,
         "the slots freed are taken again"
     );
+
+    // A start that holds no cuts (`serve --serve-without-upload`) still
+    // counts `copies.img` and `intent.map`, which are on the disk.
+    drop(store);
+    disk.kill();
+    let (store, _control) = start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    assert!(store.held_cuts().is_empty());
+    let (_, unheld_copies, unheld_state) = count_kept(&store);
+    assert_eq!(unheld_copies, copies, "no cuts held: copies.img counted");
+    assert!(
+        unheld_state > len_of_present(&store) + bound::SMALL_FILES,
+        "no cuts held: intent.map counted"
+    );
+    assert_eq!(
+        count_kept(&store),
+        count_afresh(&store, &disk),
+        "a start that holds no cuts"
+    );
+}
+
+/// The present map's file length of `store`'s volume.
+fn len_of_present(store: &InPlace<SimDisk>) -> u64 {
+    store
+        .cache
+        .as_ref()
+        .expect("a cache volume")
+        .map
+        .shape()
+        .file_len()
 }
 
 /// A `cache` volume of 2 MiB on a simulated disk, made with `bound`.
@@ -2787,4 +2829,62 @@ fn the_store_figures_the_bound_the_floor_and_the_overshoot() {
     let used = f.used_image + f.used_copies + f.used_state;
     assert_eq!(f.used_image, size);
     assert_eq!(f.overshoot, used - MIB, "{f:?}");
+}
+
+/// The most overshoot since the start (`cache_overshoot_max`, M3 notes,
+/// "M3.8: design note", item 2) keeps the peak: the overshoot rises with
+/// writes past the bound, falls when marks are cleared (eviction's
+/// clearing, step 4, done here by hand), and rises again less than
+/// before; the most stays at the peak throughout, and a new peak raises
+/// it. Plants: the most set to the overshoot now (reset by a fall), or
+/// never raised.
+#[test]
+fn the_most_overshoot_keeps_the_peak_after_the_overshoot_falls() {
+    const KIB: u64 = 1 << 10;
+    let figures = |store: &InPlace<SimDisk>| store.cache_figures().expect("a cache volume");
+    // A chunk is 256 blocks, 1 MiB; the volume has two.
+    let write = |store: &mut InPlace<SimDisk>, id: u64, blocks: std::ops::Range<u64>| {
+        for (i, first) in blocks.step_by(64).enumerate() {
+            let done = run(store, id + i as u64, write_op(first, 64, 0x42));
+            assert!(done.result.is_ok());
+        }
+    };
+    let disk = bounded_cache_disk(
+        98,
+        Some(crate::volume::Bound {
+            bytes: 256 * KIB,
+            dirty_data_max: 64 << 20,
+        }),
+    );
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    // The state alone is under the bound.
+    let f = figures(&store);
+    assert_eq!((f.used_image, f.overshoot, f.overshoot_max), (0, 0, 0));
+    // 1.5 MiB of image: the peak.
+    write(&mut store, 0, 0..384);
+    let f = figures(&store);
+    let peak = f.overshoot;
+    assert_eq!(peak, 1536 * KIB + f.used_state - 256 * KIB, "{f:?}");
+    assert_eq!(f.overshoot_max, peak, "a rise raises the most");
+    // Chunk 0 cleared: the overshoot falls by 1 MiB.
+    store
+        .cache
+        .as_mut()
+        .expect("a cache volume")
+        .map
+        .clear(0, 256);
+    let f = figures(&store);
+    assert_eq!(f.overshoot, peak - 1024 * KIB, "{f:?}");
+    assert_eq!(f.overshoot_max, peak, "a fall leaves the most");
+    // Half of chunk 0 again: a rise that stays under the peak.
+    write(&mut store, 100, 0..128);
+    let f = figures(&store);
+    assert_eq!(f.overshoot, peak - 512 * KIB, "{f:?}");
+    assert_eq!(f.overshoot_max, peak, "a rise under the peak leaves it");
+    // The whole volume: a new peak.
+    write(&mut store, 200, 0..512);
+    let f = figures(&store);
+    assert_eq!(f.overshoot, peak + 512 * KIB, "{f:?}");
+    assert_eq!(f.overshoot_max, f.overshoot, "a new peak raises the most");
 }

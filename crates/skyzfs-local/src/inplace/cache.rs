@@ -208,11 +208,14 @@ pub struct CacheFigures {
     pub used_image: u64,
     /// N3's count of the copies of held cuts: `copies.img` as it is, its
     /// length, which a release does not shorten (its slots are taken
-    /// again by later copies).
+    /// again by later copies). A start that holds no cuts counts the
+    /// file it finds, which it does not use.
     pub used_copies: u64,
     /// N3's count of the state: `present.map` and `intent.map` at their
-    /// lengths, and the small files at the least bound's allowance for
-    /// them ([`super::bound::SMALL_FILES`]).
+    /// lengths (a start that holds no cuts counts the `intent.map` it
+    /// finds), and the small files at the least bound's allowance for
+    /// them ([`super::bound::SMALL_FILES`], a fixed 64 KiB, not their
+    /// sizes).
     pub used_state: u64,
     /// The bound the volume file records; 0 unbounded.
     pub bound: u64,
@@ -230,6 +233,10 @@ pub struct CacheFigures {
     /// Used (the three counts above together) less the bound, where
     /// above 0; 0 on an unbounded volume.
     pub overshoot: u64,
+    /// The most overshoot since this store started: kept at each change
+    /// that can raise it (a mark, a write of copies, the start), so that
+    /// a fall of the overshoot leaves it.
+    pub overshoot_max: u64,
     /// The reserve: the floor (item 1, point 5).
     pub reserve: u64,
 }
@@ -309,6 +316,59 @@ impl<D: Dir> InPlace<D> {
     /// (M3.8, step 2; the free-space timer is a later step's).
     pub fn set_dirty_data_max(&mut self, now: Option<u64>) {
         self.dirty_data_max = now;
+    }
+
+    /// N3's count of a `cache` volume by kind, the image's, the
+    /// copies' and the state's (M3 notes, "M3.8: design note", item 1,
+    /// point 1); `None` for a `complete` one.
+    fn used_by_kind(&self) -> Option<(u64, u64, u64)> {
+        let cache = self.cache.as_ref()?;
+        let intent = self
+            .intent
+            .as_ref()
+            .map_or(self.intent_len_found, |intent| {
+                intent.map.shape().file_len()
+            });
+        let state = cache.map.shape().file_len() + intent + super::bound::SMALL_FILES;
+        Some((cache.map.used(), self.copies_len, state))
+    }
+
+    /// Used less the bound, where above 0; 0 on an unbounded volume.
+    fn overshoot(&self) -> u64 {
+        let Some(cache) = &self.cache else {
+            return 0;
+        };
+        match (cache.bound, self.used_by_kind()) {
+            (Some(bound), Some((image, copies, state))) => {
+                (image + copies + state).saturating_sub(bound.bytes)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Raise the most overshoot since the start
+    /// ([`CacheFigures::overshoot_max`]) to the overshoot now. Called
+    /// wherever the count may have grown: at the start, after a mark,
+    /// and after the copies of a change.
+    pub(super) fn note_overshoot(&mut self) {
+        let now = self.overshoot();
+        if let Some(cache) = &mut self.cache {
+            cache.figures.overshoot_max = cache.figures.overshoot_max.max(now);
+        }
+    }
+
+    /// A `cache` volume's start that holds no cuts counts the copies
+    /// file and the intent map it finds (`serve
+    /// --serve-without-upload`): a start that holds cuts left them, and
+    /// they take room on the disk though this one does not use them. A
+    /// file that is not there, or whose length cannot be read, counts 0.
+    pub(super) fn count_files_found(&mut self) {
+        if self.cache.is_none() {
+            return;
+        }
+        let len = |name: &str| self.dir.open(name).and_then(|file| file.len()).unwrap_or(0);
+        self.copies_len = len(super::COPIES_NAME);
+        self.intent_len_found = len(super::intent::INTENT_NAME);
     }
 
     /// Whether `len` bytes at `offset` have a block that is absent: a
@@ -638,6 +698,7 @@ impl<D: Dir> InPlace<D> {
             Err(full) => Err(io::Error::other(full.to_string())),
             Ok(_) => write_pages(cache, direct),
         };
+        self.note_overshoot();
         if written.is_err() {
             self.fail();
             self.settle_failed();
@@ -1153,15 +1214,10 @@ impl<D: Dir> InPlace<D> {
     /// this costs nothing in proportion to the volume: the status takes
     /// it at every turn of the queue.
     pub fn cache_figures(&self) -> Option<CacheFigures> {
+        let (used_image, used_copies, used_state) = self.used_by_kind()?;
+        let overshoot = self.overshoot();
         self.cache.as_ref().map(|cache| {
             let (present_blocks, slots_used) = cache.map.figures();
-            let intent = self
-                .intent
-                .as_ref()
-                .map_or(0, |intent| intent.map.shape().file_len());
-            let (used_image, used_copies) = (cache.map.used(), self.copies_len);
-            let used_state = cache.map.shape().file_len() + intent + super::bound::SMALL_FILES;
-            let used = used_image + used_copies + used_state;
             // The value now, else the one recorded (Q6); an unbounded
             // volume recorded none.
             let parameter = self
@@ -1189,11 +1245,7 @@ impl<D: Dir> InPlace<D> {
                 dirty_data_max: self.dirty_data_max.unwrap_or(0),
                 floor,
                 under_floor,
-                overshoot: if bound == 0 {
-                    0
-                } else {
-                    used.saturating_sub(bound)
-                },
+                overshoot,
                 // The reserve is the floor, for both policies (item 1,
                 // point 5, and Q2).
                 reserve: floor,

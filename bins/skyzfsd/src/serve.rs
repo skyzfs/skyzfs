@@ -631,9 +631,9 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
 /// A `cache` volume's part of the status (M3.8, step 2) from the
 /// store's figures, `None` for a `complete` volume, whose part is all
 /// zeros. What eviction and the holds will give, which later steps of
-/// M3.8 build, is 0 here: the candidates, the most overshoot, the times
-/// past the bound, the hold and the held writes, and the file system's
-/// free bytes (the free-space timer's).
+/// M3.8 build, is 0 here: the candidates, the times past the bound, the
+/// hold and the held writes, and the file system's free bytes (the
+/// free-space timer's).
 fn cache_shown_of(figures: Option<CacheFigures>) -> CacheShown {
     let Some(f) = figures else {
         return CacheShown::default();
@@ -649,7 +649,7 @@ fn cache_shown_of(figures: Option<CacheFigures>) -> CacheShown {
         used_state: f.used_state,
         evictable: 0,
         overshoot: f.overshoot,
-        overshoot_max: 0,
+        overshoot_max: f.overshoot_max,
         past_bound: 0,
         hold: HoldShown::None,
         writes_held: 0,
@@ -707,6 +707,21 @@ fn under_floor_said(
             bound.dirty_data_max,
         )
     })
+}
+
+/// A `cache` volume's start (M3.8, items 2 and 4): the store is told
+/// `zfs_dirty_data_max` as read `now`, so that the status's first post
+/// has the floor, the reserve and `cache_under_floor` from it (the
+/// queue's thread reads it again only a second later), and the line a
+/// start under the floor says ([`under_floor_said`]) is given back.
+fn told_at_start<D: skyzfs_local::io::Dir>(
+    served: &mut InPlace<D>,
+    size: u64,
+    bound: Option<skyzfs_local::volume::Bound>,
+    now: Option<u64>,
+) -> Option<String> {
+    served.set_dirty_data_max(now);
+    under_floor_said(size, bound, now)
 }
 
 /// The intent map as the status file says it.
@@ -1408,8 +1423,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     // same, and said so.
     if volume_file.policy == Policy::Cache {
         let now = dirty_data_max_now();
-        served.set_dirty_data_max(now);
-        if let Some(said) = under_floor_said(volume_file.size, volume_file.bound, now) {
+        if let Some(said) = told_at_start(&mut served, volume_file.size, volume_file.bound, now) {
             say(said);
         }
     }
@@ -2970,9 +2984,9 @@ mod tests {
     }
 
     /// The status carries a `cache` volume's figures as the store gives
-    /// them (M3.8, step 2), and those of eviction and of the holds,
-    /// which later steps build, as zeros; a `complete` volume's part is
-    /// all zeros.
+    /// them (M3.8, step 2), the most overshoot included, and those of
+    /// eviction and of the holds, which later steps build, as zeros; a
+    /// `complete` volume's part is all zeros.
     #[test]
     fn the_status_carries_the_stores_cache_figures() {
         let figures = CacheFigures {
@@ -2991,6 +3005,7 @@ mod tests {
             floor: 12,
             under_floor: true,
             overshoot: 13,
+            overshoot_max: 15,
             reserve: 14,
         };
         assert_eq!(
@@ -3006,7 +3021,7 @@ mod tests {
                 used_state: 9,
                 evictable: 0,
                 overshoot: 13,
-                overshoot_max: 0,
+                overshoot_max: 15,
                 past_bound: 0,
                 hold: status::HoldShown::None,
                 writes_held: 0,
@@ -3024,6 +3039,73 @@ mod tests {
         );
         assert_eq!(cache_shown_of(None), status::CacheShown::default());
         assert!(!cache_shown_of(None).volume);
+    }
+
+    /// A `cache` volume's start tells the store `zfs_dirty_data_max`
+    /// as read (M3.8, items 2 and 4), so that the status's first post
+    /// has the value, the floor from it and `cache_under_floor`, and
+    /// gives back the line a start under the floor says. Plant: the
+    /// store not told, so the status shows the value recorded's floor
+    /// and no value now until the queue's thread reads it a second
+    /// later.
+    #[test]
+    fn a_cache_volumes_start_tells_the_store_the_parameter_read() {
+        use skyzfs_local::fetch::FakeFetch;
+        use skyzfs_local::inplace::{create_cache_bounded, lock, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        use skyzfs_local::volume::Bound;
+        const MIB: u64 = 1 << 20;
+        let disk = SimDisk::new(1);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a cache volume..",
+            size_mib: 2,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        let recorded = 64 * MIB;
+        let bound = Bound {
+            bytes: skyzfs_local::inplace::bound::least(2 * MIB, recorded).total(),
+            dirty_data_max: recorded,
+        };
+        create_cache_bounded(&disk, &config, [0xc0; 32], &[], &|_| false, Some(bound))
+            .expect("a cache volume");
+        let mut opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("opens");
+        let (fetch, _control) = FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
+        opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
+        let mut served = opened.start(None).expect("started");
+        let shown = |served: &InPlace<SimDisk>| cache_shown_of(served.cache_figures());
+        assert_eq!(shown(&served).dirty_data_max, 0, "not told yet");
+        // Raised since the creation: the bound is under the floor now.
+        let raised = 2 * recorded;
+        let said = told_at_start(&mut served, 2 * MIB, Some(bound), Some(raised));
+        assert_eq!(said, under_floor_said(2 * MIB, Some(bound), Some(raised)));
+        assert!(said.is_some());
+        let part = shown(&served);
+        assert_eq!(
+            (
+                part.dirty_data_max,
+                part.floor,
+                part.reserve,
+                part.under_floor
+            ),
+            (raised, 3 * raised, 3 * raised, true)
+        );
+        // Not readable: the floor from the value recorded, 0 for now.
+        assert_eq!(told_at_start(&mut served, 2 * MIB, Some(bound), None), None);
+        let part = shown(&served);
+        assert_eq!(
+            (part.dirty_data_max, part.floor, part.under_floor),
+            (0, 3 * recorded, false)
+        );
     }
 
     /// A start under the floor (M3.8, item 4): the bound under the least

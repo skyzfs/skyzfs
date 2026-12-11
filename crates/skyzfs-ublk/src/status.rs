@@ -22,9 +22,10 @@
 //! after the twenty-third's fields, a `cache` volume's part (offset
 //! 1472): N3's count of what the volume holds on flash, by kind; the
 //! bound, `zfs_dirty_data_max` now, the floor, whether the bound is
-//! under the least bound with it, the overshoot and the reserve; the
-//! figures of eviction and of the held writes, which later steps of
-//! M3.8 build and which this version writes as zeros; and the figures of
+//! under the least bound with it, the overshoot, the most overshoot
+//! and the reserve; the figures of eviction and of the held writes,
+//! which later steps of M3.8 build and which this version writes as
+//! zeros; and the figures of
 //! the present map and the fetch the store kept already. Nothing is
 //! dropped or moved. The twenty-third (`SKYZST23`, 1472 bytes) is still
 //! read, without the part, and `status` prints none of its lines for
@@ -225,10 +226,10 @@
 //! | 1488 | 8 | `cache_dirty_data_max`: `zfs_dirty_data_max` as `serve` read it last, at the start and as the status is posted; 0 where it cannot be read (the module not loaded) |
 //! | 1496 | 8 | `cache_floor`: the floor *F*, 3 x that value rounded up to whole 4 MiB regions, or from the value the volume file recorded where none is readable; 0 on an unbounded volume while none is |
 //! | 1504 | 8 | `cache_under_floor`: 1 where the bound is below the least bound with the floor now (the volume serves all the same, and the start said so on its standard error); 0 otherwise and unbounded. Any other value is read as 0 |
-//! | 1512 | 24 | N3's count, by kind: `cache_used_image` (each chunk of the image with a slot of the present map its present bytes and at least 256 KiB, not the image's size on disk), `cache_used_copies` (`copies.img`'s length) and `cache_used_state` (`present.map`'s and `intent.map`'s lengths, and the small files' allowance of the least bound, 64 KiB) |
+//! | 1512 | 24 | N3's count, by kind: `cache_used_image` (each chunk of the image with a slot of the present map its present bytes and at least 256 KiB, not the image's size on disk), `cache_used_copies` (`copies.img`'s length) and `cache_used_state` (`present.map`'s and `intent.map`'s lengths, and the small files' allowance of the least bound, a fixed 64 KiB, not their sizes). A daemon that holds no cuts (`serve --serve-without-upload`) counts the `copies.img` and `intent.map` it finds |
 //! | 1536 | 8 | `cache_evictable`: bytes of candidates for eviction at the hand's last turn. 0 from a daemon before M3.8's eviction (step 4) |
 //! | 1544 | 8 | `cache_overshoot`: used (the three counts) less the bound, where above 0; 0 unbounded |
-//! | 1552 | 8 | `cache_overshoot_max`: the most overshoot since this daemon started serving. 0 from a daemon before M3.8's fallback (step 5) |
+//! | 1552 | 8 | `cache_overshoot_max`: the most overshoot since this daemon started serving: it stays at its peak when the overshoot falls |
 //! | 1560 | 8 | `cache_past_bound`: the times the fallback was entered since this daemon started serving. 0 before step 5 |
 //! | 1568 | 8 | `cache_hold`: the oldest held write's hold: 0 none, 1 the bound's, 2 free space, 3 ENOSPC. Any other value is read as "not said". 0 before M3.8's holds (steps 3 and 5) |
 //! | 1576 | 24 | the held writes: held now (`cache_writes_held`), the most at once (`cache_writes_held_max`), the oldest's age in milliseconds (`cache_held_oldest_ms`). 0 before M3.8's holds |
@@ -677,8 +678,8 @@ coded! {
 /// `complete` volume writes them as zeros ([`CacheShown::volume`]
 /// false). Those of eviction and of the holds, which later steps of
 /// M3.8 build, are written as zeros by this version: `evictable`,
-/// `overshoot_max`, `past_bound`, `hold`, `writes_held`,
-/// `writes_held_max`, `held_oldest_ms` and `fs_free`.
+/// `past_bound`, `hold`, `writes_held`, `writes_held_max`,
+/// `held_oldest_ms` and `fs_free`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheShown {
     /// Whether the volume is a `cache` volume.
@@ -701,7 +702,7 @@ pub struct CacheShown {
     pub evictable: u64,
     /// Used less the bound, where above 0.
     pub overshoot: u64,
-    /// The most overshoot since the start (0 before the fallback).
+    /// The most overshoot since the start.
     pub overshoot_max: u64,
     /// Times the fallback was entered since the start.
     pub past_bound: u64,

@@ -726,6 +726,30 @@ impl PresentMap {
         TakeUp::OtherBoot(runs)
     }
 
+    /// Clear the marks of blocks `first..first + count` in memory, as
+    /// M3.8's eviction will (step 4), for the tests of what a fall of
+    /// the count does before eviction exists. Nothing is written.
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self, first: u64, count: u64) {
+        let end = first.saturating_add(count).min(self.shape.blocks);
+        for block in first..end {
+            let chunk = block / CHUNK_BLOCKS;
+            let Some(&index) = self.by_chunk.get(&chunk) else {
+                continue;
+            };
+            let before = self.slot_count(index);
+            let (word, mask) = place(block % CHUNK_BLOCKS);
+            let slot = &mut self.slots[index];
+            slot.firm[word] &= !mask;
+            slot.tentative[word] &= !mask;
+            self.free_if_empty(index);
+            if self.slots[index].chunk == FREE {
+                self.tentative.remove(&index);
+            }
+            self.recount(index, before);
+        }
+    }
+
     /// Give slot `index` back if it holds no mark.
     fn free_if_empty(&mut self, index: usize) {
         let slot = &mut self.slots[index];

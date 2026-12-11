@@ -807,8 +807,14 @@ pub struct InPlace<D: Dir> {
     /// The copies file's length, as the start found it and each write
     /// of copies left it: N3's count of the copies (M3.8, step 2). The
     /// file grows a slot at a time and never shrinks: a release frees
-    /// slots for later copies and leaves the length.
+    /// slots for later copies and leaves the length. A start that holds
+    /// no cuts counts the file it finds all the same: it is on the disk.
     copies_len: u64,
+    /// The intent map's file length as a `cache` volume's start that
+    /// holds no cuts found it (`serve --serve-without-upload`): the
+    /// file is on the disk, unused, and counted in N3's count of the
+    /// state. 0 where the start holds cuts: their intent map is counted.
+    intent_len_found: u64,
     /// The sync of the copies file for an upload, under way or ended
     /// ([`InPlace::sync_cut_copies`]).
     copies_sync: Option<CopiesSync>,
@@ -1345,6 +1351,7 @@ impl<D: Dir> InPlace<D> {
             state: None,
             copies: None,
             copies_len: 0,
+            intent_len_found: 0,
             dirty_data_max: None,
             copies_sync: None,
             intent: None,
@@ -1397,7 +1404,10 @@ impl<D: Dir> InPlace<D> {
         store.write_present().map_err(StartError::Present)?;
         if let Some(cuts) = parts.cuts {
             store.take_up_cut_state(cuts)?;
+        } else {
+            store.count_files_found();
         }
+        store.note_overshoot();
         store.empty_cache().map_err(StartError::CacheKept)?;
         store.read_rings();
         store.set_up_io().map_err(StartError::Io)?;
@@ -3284,7 +3294,10 @@ impl<D: Dir> InPlace<D> {
                 .filter(|_| !mutants.has(Mutants::CACHE_COPIES_READ_ABSENT))
                 .map(|cache| &cache.map),
         };
-        state.change(first, end - first, &mut files)
+        let changed = state.change(first, end - first, &mut files);
+        // The copies may have grown, even by a write that failed.
+        self.note_overshoot();
+        changed
     }
 
     /// The held cuts, oldest first.
