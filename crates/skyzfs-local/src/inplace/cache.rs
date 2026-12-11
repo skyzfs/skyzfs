@@ -148,7 +148,7 @@ pub(crate) struct Cache<F> {
     /// eviction reads it.
     eviction_allowed: bool,
     /// The bound the volume file records (M3.8); `None`: unbounded.
-    bound: Option<crate::volume::Bound>,
+    pub(super) bound: Option<crate::volume::Bound>,
     pub(crate) figures: CacheFigures,
 }
 
@@ -321,7 +321,7 @@ impl<D: Dir> InPlace<D> {
     /// N3's count of a `cache` volume by kind, the image's, the
     /// copies' and the state's (M3 notes, "M3.8: design note", item 1,
     /// point 1); `None` for a `complete` one.
-    fn used_by_kind(&self) -> Option<(u64, u64, u64)> {
+    pub(super) fn used_by_kind(&self) -> Option<(u64, u64, u64)> {
         let cache = self.cache.as_ref()?;
         let intent = self
             .intent

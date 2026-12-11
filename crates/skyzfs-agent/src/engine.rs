@@ -2034,10 +2034,18 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         }
     }
 
-    /// The premise for the pool now: the leaf's GUID, or why not.
+    /// The premise for the pool now: the leaf's GUID, or why not. A
+    /// node where a write the daemon holds for space would end it is
+    /// refused too ([`zfs::holds_safe`], M3.8): the agent works on no
+    /// volume there.
     fn premise(&mut self, props: &zfs::Props) -> Result<Result<u64, zfs::Refusal>, Error> {
         let layout = self.zfs.layout(&self.pool)?;
         let nocacheflush = self.zfs.nocacheflush()?;
+        let failmode = self.zfs.deadman_failmode()?;
+        let hung_task_panic = self.zfs.hung_task_panic()?;
+        if let Err(refusal) = zfs::holds_safe(&failmode, hung_task_panic) {
+            return Ok(Err(refusal));
+        }
         let device = match self.daemon.device() {
             Ok(device) => {
                 self.device = Some(device);

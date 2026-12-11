@@ -794,6 +794,19 @@ impl File for FsFile {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// `f_bavail` of `fstatfs`, in fragments of `f_frsize` bytes (of
+    /// `f_bsize` where the kernel gives no fragment size).
+    #[cfg(target_os = "linux")]
+    fn free_space(&self) -> io::Result<u64> {
+        let stat = retried(|| rustix::fs::fstatfs(&self.file))?;
+        let unit = u64::try_from(stat.f_frsize)
+            .ok()
+            .filter(|unit| *unit > 0)
+            .map_or_else(|| said_block_size(stat.f_bsize), Ok)?;
+        let blocks: u64 = stat.f_bavail;
+        Ok(blocks.saturating_mul(unit))
+    }
+
     fn len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
     }
@@ -1126,6 +1139,23 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// A real file's free space is its file system's `f_bavail` in
+    /// bytes: above 0 on the test's file system, and what `statvfs`
+    /// says to within what others wrote between the two calls (M3.8,
+    /// step 3, the free-space timer).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_file_says_its_file_systems_free_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = FsDir::new(tmp.path()).unwrap();
+        let f = dir.create("a").unwrap();
+        let free = f.free_space().unwrap();
+        let stat = rustix::fs::statvfs(tmp.path()).unwrap();
+        let said = stat.f_bavail * stat.f_frsize;
+        assert!(free > 0);
+        assert!(free.abs_diff(said) < 64 << 20, "{free} and {said}");
     }
 
     /// Real files: create, write, read back, rename, list, reopen and

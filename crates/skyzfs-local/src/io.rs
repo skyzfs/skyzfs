@@ -293,6 +293,17 @@ pub trait File {
     /// `fstatfs`.
     fn block_size(&self) -> io::Result<u64>;
 
+    /// The free bytes of the file system the file is on, as an
+    /// unprivileged writer may use them (M3 notes, "M3.8: design note",
+    /// item 1, point 4: the free-space check, read on a timer and not
+    /// per write). Linux: `f_bavail` of `fstatfs`. Fails with
+    /// [`io::ErrorKind::Unsupported`] where the platform has no such
+    /// call, which is this default: the caller then holds no write for
+    /// free space, and ENOSPC alone holds one.
+    fn free_space(&self) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// The file's length in bytes.
     fn len(&self) -> io::Result<u64>;
 

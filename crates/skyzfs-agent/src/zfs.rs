@@ -19,7 +19,12 @@
 //! - the pool and the leaf are the ones the agent enrolled, where it
 //!   has enrolled one (the lead's Q4);
 //! - `multihost=off`, there is no checkpoint, the pool is not read-only,
-//!   and `zfs_nocacheflush` is 0.
+//!   and `zfs_nocacheflush` is 0;
+//! - a write the volume's daemon holds for space cannot end the node
+//!   ([`holds_safe`]; M3 notes, "M3.8: design note", item 1, point 7):
+//!   `zfs_deadman_failmode` is `wait` and `kernel.hung_task_panic` is
+//!   not set. The daemon holds such a write without limit (N3), so the
+//!   agent works on no volume of a module that would panic or fail it.
 //!
 //! Log, cache and spare devices are allowed (the lead's Q3): the log is
 //! not in a cut (design D2), and a cache or a spare not in use holds
@@ -137,6 +142,11 @@ pub enum Refusal {
     Readonly,
     /// `zfs_nocacheflush` is set.
     Nocacheflush,
+    /// `zfs_deadman_failmode` is not `wait`: this value, `panic` and
+    /// `continue` among them.
+    Failmode(String),
+    /// `kernel.hung_task_panic` is set.
+    HungTaskPanic,
 }
 
 impl fmt::Display for Refusal {
@@ -155,6 +165,19 @@ impl fmt::Display for Refusal {
             Refusal::Checkpoint => write!(f, "the pool has a checkpoint"),
             Refusal::Readonly => write!(f, "the pool is read-only"),
             Refusal::Nocacheflush => write!(f, "zfs_nocacheflush is set"),
+            Refusal::Failmode(mode) => {
+                write!(
+                f,
+                "zfs_deadman_failmode is `{mode}`, not `wait`: a write the volume's daemon holds \
+                 for space would {} the node's pool; set it to `wait`",
+                if mode == "panic" { "panic the node with" } else { "fail" }
+            )
+            }
+            Refusal::HungTaskPanic => write!(
+                f,
+                "kernel.hung_task_panic is set: a write the volume's daemon holds for space \
+                 would panic the node after the kernel's hung-task time-out; set it to 0"
+            ),
         }
     }
 }
@@ -213,6 +236,26 @@ pub fn premise(
         return Err(Refusal::Nocacheflush);
     }
     Ok(leaf.guid)
+}
+
+/// Whether a write the volume's daemon holds for space, without limit
+/// (M3.8; N3), is safe on this node (M3 notes, "M3.8: design note",
+/// item 1, point 7, as the ruling of M3.8a widened N3's item 3): ZFS's
+/// `zfs_deadman_failmode` (`failmode`, as read, with its new line) is
+/// `wait`, which only reports slow I/O, and not `panic`, which ends the
+/// node, nor `continue`, which M3.8a saw fail writes and degrade the
+/// pool; and the kernel's `hung_task_panic` is not set, which would end
+/// the node at the hung-task time-out. The failmode is said first where
+/// both refuse.
+pub fn holds_safe(failmode: &str, hung_task_panic: bool) -> Result<(), Refusal> {
+    let mode = failmode.trim();
+    if mode != "wait" {
+        return Err(Refusal::Failmode(mode.to_owned()));
+    }
+    if hung_task_panic {
+        return Err(Refusal::HungTaskPanic);
+    }
+    Ok(())
 }
 
 /// A file system or volume of the pool, as the manifest's read gives it
@@ -389,6 +432,11 @@ pub trait Zfs {
     fn props(&mut self, pool: &str) -> Result<Props, ZfsError>;
     /// Whether the module parameter `zfs_nocacheflush` is set.
     fn nocacheflush(&mut self) -> Result<bool, ZfsError>;
+    /// The module parameter `zfs_deadman_failmode`: `wait`, `continue`
+    /// or `panic` ([`holds_safe`]).
+    fn deadman_failmode(&mut self) -> Result<String, ZfsError>;
+    /// Whether the kernel's `hung_task_panic` is set ([`holds_safe`]).
+    fn hung_task_panic(&mut self) -> Result<bool, ZfsError>;
     /// How many file systems and volumes the pool has. The count sets
     /// the time limits of the calls that follow it, until the next count
     /// (the adapter's `Limits`; the lead's rule on M2.6c-2b). Where it

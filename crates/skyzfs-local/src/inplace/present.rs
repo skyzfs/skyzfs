@@ -759,6 +759,32 @@ impl PresentMap {
         }
     }
 
+    /// How much N3's count of the image ([`PresentMap::used`]) would
+    /// grow if blocks `first..first + count` were marked: for each chunk
+    /// they touch, its blocks not present yet, and a chunk with no slot
+    /// at least [`CHUNK_COUNTED`]. The check before a write that
+    /// allocates reads it (M3 notes, "M3.8: design note", item 1,
+    /// point 4: used plus the write's new chunks).
+    pub(crate) fn used_by_marking(&self, first: u64, count: u64) -> u64 {
+        let end = first.saturating_add(count).min(self.shape.blocks);
+        if first >= end {
+            return 0;
+        }
+        let mut more = 0;
+        for chunk in first / CHUNK_BLOCKS..(end - 1) / CHUNK_BLOCKS + 1 {
+            let from = first.max(chunk * CHUNK_BLOCKS) - chunk * CHUNK_BLOCKS;
+            let to = end.min((chunk + 1) * CHUNK_BLOCKS) - chunk * CHUNK_BLOCKS;
+            let index = self.by_chunk.get(&chunk).copied();
+            let (blocks, used) = index.map_or((0, 0), |index| self.slot_count(index));
+            let slot = index.map(|index| &self.slots[index]);
+            let added = (from..to)
+                .filter(|&bit| !slot.is_some_and(|slot| slot.present(bit)))
+                .count() as u64;
+            more += ((blocks + added) * BLOCK_SIZE).max(CHUNK_COUNTED) - used;
+        }
+        more
+    }
+
     /// Whether block `block` is present.
     #[cfg(test)]
     pub(crate) fn is_present(&self, block: u64) -> bool {

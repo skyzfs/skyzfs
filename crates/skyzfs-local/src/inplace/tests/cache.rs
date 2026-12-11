@@ -2888,3 +2888,289 @@ fn the_most_overshoot_keeps_the_peak_after_the_overshoot_falls() {
     assert_eq!(f.overshoot, peak + 512 * KIB, "{f:?}");
     assert_eq!(f.overshoot_max, f.overshoot, "a new peak raises the most");
 }
+
+/// A store started over its bound shows the most overshoot at once, not
+/// 0 until its first write (the review of #243: the start raises it
+/// too). The volume is filled past its bound, flushed and started again:
+/// before any request, the most is the overshoot.
+#[test]
+fn a_store_started_over_its_bound_shows_the_most_overshoot_at_once() {
+    const KIB: u64 = 1 << 10;
+    let figures = |store: &InPlace<SimDisk>| store.cache_figures().expect("a cache volume");
+    let disk = bounded_cache_disk(
+        99,
+        Some(crate::volume::Bound {
+            bytes: 256 * KIB,
+            dirty_data_max: 64 << 20,
+        }),
+    );
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    for (i, first) in (0..384).step_by(64).enumerate() {
+        let done = run(&mut store, i as u64, write_op(first, 64, 0x42));
+        assert!(done.result.is_ok());
+    }
+    assert!(run(&mut store, 100, Op::Flush).result.is_ok(), "flushes");
+    let before = figures(&store).overshoot;
+    assert!(before > 0);
+    drop(store);
+    let (store, _control) = start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    let f = figures(&store);
+    assert_eq!(f.overshoot, before, "{f:?}");
+    assert_eq!(f.overshoot_max, before, "the start raises the most: {f:?}");
+}
+
+/// Poll `store` for `ms` milliseconds, gathering what completes.
+fn settle_for(store: &mut InPlace<SimDisk>, done: &mut Vec<Completion>, ms: u64) {
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_millis(ms) {
+        store.wait(done, Duration::from_millis(5));
+        std::thread::yield_now();
+    }
+}
+
+/// A write of an absent block that meets ENOSPC on a `cache` volume is
+/// held and not failed (M3.8, step 3): its block stays absent while it
+/// is held (it is marked only once written, N1), and the timer that
+/// finds room writes it, marks it and answers it.
+#[test]
+fn a_cache_write_held_for_enospc_is_marked_once_written() {
+    for io in [IoMode::default(), IoMode::for_tests(true, 0)] {
+        let disk = cache_disk(101, 0);
+        let (mut store, _control) = start_cache(&disk, 0, io, BOOT, false).expect("starts");
+        let mut done = Vec::new();
+        disk.fill_up(crate::store::HOME_NAME);
+        submit(&mut store, 1, write_op(5, 1, 0x55));
+        settle_for(&mut store, &mut done, 50);
+        assert!(done.is_empty(), "{io:?}: answered while held: {done:?}");
+        assert_eq!(store.space_figures().hold, Some(Hold::Enospc), "{io:?}");
+        assert!(!present_blocks(&store).contains(&5), "{io:?}");
+        disk.make_room();
+        store.space_timer();
+        let c = completed(&mut store, &mut done, 1);
+        assert!(c.result.is_ok(), "{io:?}: {:?}", c.result);
+        assert!(present_blocks(&store).contains(&5), "{io:?}");
+        assert_eq!(content(&mut store, 5), Ok(vec![0x55; BLOCK_USIZE]));
+        assert_eq!(store.space_figures().writes_held, 0);
+        assert!(!store.is_failed());
+    }
+}
+
+/// A 1 MiB `cache` volume made with `bound`, started holding cuts, so
+/// that it keeps an intent map: the since-cut regions of the fallback.
+fn bounded_cut_cache(seed: u64, bound: u64, mutants: u128) -> (SimDisk, InPlace<SimDisk>) {
+    let disk = SimDisk::new(seed);
+    disk.set_write_unit(4096);
+    disk.set_page_size(4096);
+    disk.set_block_size(Some(4096));
+    let config = VolumeConfig {
+        volume: *b"a cache volume..",
+        size_mib: 1,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    let bound = crate::volume::Bound {
+        bytes: bound,
+        dirty_data_max: 1 << 20,
+    };
+    create_cache_bounded(&disk, &config, COMMIT, &[], &|_| false, Some(bound))
+        .expect("a cache volume");
+    let store = start_cut_cache_on(&disk, &super::cuts::region(), mutants);
+    (disk, store)
+}
+
+/// Under the reserve on a `cache` volume (M3.8, item 1, point 4): a
+/// write that allocates is held for free space, on an unbounded volume
+/// and on a bounded one within its bound, and one that allocates nothing
+/// (its blocks present) goes on; a write of the fallback (over the
+/// bound, the since-cut regions above the share) goes on into the
+/// reserve (Q2). A planted defect that holds the fallback's write is
+/// noticed.
+fn cache_reserve(mutants: u128) -> Result<(), String> {
+    const MIB: u64 = 1 << 20;
+    // The floor of 1 MiB of dirty data: 3 MiB, in whole regions 4 MiB.
+    let short = |disk: &SimDisk, store: &mut InPlace<SimDisk>| {
+        store.set_dirty_data_max(Some(MIB));
+        disk.set_free(Some(MIB));
+        store.space_timer();
+    };
+    let held = |store: &mut InPlace<SimDisk>, id: u64, block: u64| -> Result<bool, String> {
+        let mut done = Vec::new();
+        submit(store, id, write_op(block, 1, 0x77));
+        settle_for(store, &mut done, 30);
+        match done.iter().find(|c| c.id.0 == id) {
+            Some(c) if c.result.is_ok() => Ok(false),
+            Some(c) => Err(format!("write {id} failed: {:?}", c.result)),
+            None => Ok(true),
+        }
+    };
+    // Unbounded.
+    let disk = cache_disk(102, 0);
+    let (mut store, _control) =
+        start_cache(&disk, mutants, IoMode::default(), BOOT, false).map_err(|e| e.to_string())?;
+    if run(&mut store, 1, write_op(7, 1, 0x07)).result.is_err() {
+        return Err("a write with room".into());
+    }
+    short(&disk, &mut store);
+    if store.space_figures().reserve != 4 * MIB {
+        return Err(format!("the reserve: {:?}", store.space_figures()));
+    }
+    if held(&mut store, 2, 7)? {
+        return Err("a write of a present block was held".into());
+    }
+    if !held(&mut store, 3, 9)? || store.space_figures().hold != Some(Hold::FreeSpace) {
+        return Err("a write of an absent block under the reserve was not held".into());
+    }
+    drop(store);
+    // Bounded, far within the bound: held.
+    let (disk, mut store) = bounded_cut_cache(103, 1 << 40, mutants);
+    short(&disk, &mut store);
+    if !held(&mut store, 1, 9)? {
+        return Err("a write within the bound under the reserve was not held".into());
+    }
+    drop(store);
+    // Bounded at 256 KiB: the state alone is over it, and the share
+    // (the bound less the copies' bound and the state) is 0, under any
+    // since-cut region. The write is of the fallback.
+    let (disk, mut store) = bounded_cut_cache(104, 256 << 10, mutants);
+    short(&disk, &mut store);
+    if held(&mut store, 1, 9)? {
+        return Err("a write of the fallback was held under the reserve".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cache_write_under_the_reserve_is_held_and_one_of_the_fallback_goes_into_it() {
+    cache_reserve(0).unwrap_or_else(|e| panic!("{e}"));
+    assert!(cache_reserve(Mutants::FALLBACK_HELD).is_err());
+    assert!(cache_reserve(Mutants::RESERVE_IGNORED).is_err());
+}
+
+/// The fallback's edge with a share above 0 (Q1, point 4.2): over the
+/// bound and under the reserve, a write of an absent block whose region
+/// is not named yet counts that region with the regions named since the
+/// cut; where they come to just over the share it is of the fallback
+/// and goes on, and where they come to the share or just under it, it
+/// is held for free space. The bound puts the share where each case
+/// needs it; the copies' length is set over the bound, as copies of a
+/// volume larger than these tests' would make it, and the intent map
+/// names region 0 alone, as after a cut committed with nothing changed
+/// since but there (the write's block is in region 1).
+fn fallback_edge(mutants: u128) -> Result<(), String> {
+    const MIB: u64 = 1 << 20;
+    const BLOCK_OF: u64 = 100;
+    let started = |bound: u64| {
+        let (disk, mut store) = bounded_cut_cache(107, bound, mutants);
+        let intent = store.intent.as_mut().expect("holds cuts");
+        intent.map.clear(|first, _| first == 0);
+        (disk, store)
+    };
+    let figures = |store: &InPlace<SimDisk>| {
+        let (_, _, state) = store.used_by_kind().expect("a cache volume");
+        let intent = store.intent.as_ref().expect("holds cuts");
+        let named = intent.map.named_count();
+        let unnamed = intent.map.unnamed_of(BLOCK_OF, 1);
+        let region = intent.map.shape().region_blocks * BLOCK;
+        (state, (named + unnamed) * region, unnamed)
+    };
+    let (_disk, probe) = started(1 << 40);
+    let (state, since_cut, unnamed) = figures(&probe);
+    let region = probe.intent_figures().map_or(0, |f| f.region_bytes);
+    drop(probe);
+    if (unnamed, since_cut) != (1, 2 * region) {
+        return Err(format!("the regions: {unnamed} unnamed, {since_cut} bytes"));
+    }
+    let copies_bound = super::state::default_bound(MIB);
+    // (The share less the since-cut regions, whether the write is held.)
+    for (past, held_expected) in [(-1i64, false), (0, true), (1, true)] {
+        let share = since_cut.saturating_add_signed(past);
+        let bound = copies_bound + state + share;
+        let (disk, mut store) = started(bound);
+        if figures(&store) != (state, since_cut, unnamed) {
+            return Err(format!("the figures moved: {:?}", figures(&store)));
+        }
+        store.copies_len = bound + 1;
+        store.set_dirty_data_max(Some(MIB));
+        disk.set_free(Some(MIB));
+        store.space_timer();
+        let mut done = Vec::new();
+        submit(&mut store, 1, write_op(BLOCK_OF, 1, 0x77));
+        settle_for(&mut store, &mut done, 30);
+        let held = match done.iter().find(|c| c.id.0 == 1) {
+            Some(c) if c.result.is_ok() => false,
+            Some(c) => return Err(format!("the write failed: {:?}", c.result)),
+            None => true,
+        };
+        if held != held_expected {
+            return Err(format!(
+                "share {share}, since-cut regions {since_cut}: held {held}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fallback_begins_just_over_a_share_above_0() {
+    fallback_edge(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A write held for free space, or for ENOSPC, starts no pass of
+/// eviction (M3.8, item 1, point 3: only the bound's hold wakes one): on
+/// a bounded volume over its bound, with eviction allowed, nothing
+/// present is dropped and nothing in the image is written or punched
+/// while it is held and the timer runs. No pass exists before step 4;
+/// this pins it for then.
+#[test]
+fn a_write_held_for_space_starts_no_pass() {
+    let (disk, mut store) = bounded_cut_cache(105, 256 << 10, 0);
+    for (i, first) in (0..256).step_by(64).enumerate() {
+        assert!(run(&mut store, 10 + i as u64, write_op(first, 32, 0x42))
+            .result
+            .is_ok());
+    }
+    store.allow_cache_eviction(true);
+    let present = present_blocks(&store);
+    let figures = store.cache_figures().expect("a cache volume");
+    assert!(figures.overshoot > 0, "{figures:?}");
+    store.set_dirty_data_max(Some(1 << 20));
+    disk.set_free(Some(0));
+    store.space_timer();
+    // Block 40 is absent: with the share at 0 its write is of the
+    // fallback and goes on into the reserve, and meets the full file
+    // system: the ENOSPC hold.
+    disk.fill_up(crate::store::HOME_NAME);
+    let mut done = Vec::new();
+    submit(&mut store, 1, write_op(40, 1, 0x40));
+    settle_for(&mut store, &mut done, 30);
+    assert_eq!(store.space_figures().hold, Some(Hold::Enospc));
+    let writes = disk.writes_of(crate::store::HOME_NAME);
+    for _ in 0..5 {
+        store.space_timer();
+        settle_for(&mut store, &mut done, 10);
+    }
+    assert_eq!(present_blocks(&store), present);
+    assert_eq!(disk.writes_of(crate::store::HOME_NAME), writes);
+    assert!(done.is_empty(), "{done:?}");
+    drop(store);
+    // Free space: within a bound far off, the write is held for it.
+    let (disk, mut store) = bounded_cut_cache(106, 1 << 40, 0);
+    assert!(run(&mut store, 10, write_op(0, 64, 0x42)).result.is_ok());
+    store.allow_cache_eviction(true);
+    let present = present_blocks(&store);
+    store.set_dirty_data_max(Some(1 << 20));
+    disk.set_free(Some(0));
+    store.space_timer();
+    submit(&mut store, 1, write_op(100, 1, 0x40));
+    settle_for(&mut store, &mut done, 30);
+    assert_eq!(store.space_figures().hold, Some(Hold::FreeSpace));
+    let writes = disk.writes_of(crate::store::HOME_NAME);
+    for _ in 0..5 {
+        store.space_timer();
+        settle_for(&mut store, &mut done, 10);
+    }
+    assert_eq!(present_blocks(&store), present);
+    assert_eq!(disk.writes_of(crate::store::HOME_NAME), writes);
+    assert!(done.is_empty(), "{done:?}");
+}

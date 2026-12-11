@@ -423,6 +423,12 @@ struct State {
     sync_fault_of: Option<String>,
     /// The file whose writes all fail, and the one whose reads do.
     write_fault_of: Option<String>,
+    /// The file whose file system is full: its writes that allocate
+    /// fail with ENOSPC ([`SimDisk::fill_up`]).
+    full_of: Option<String>,
+    /// The file system's free bytes, as `fstatfs` gives them
+    /// ([`SimDisk::set_free`]); `None`: it cannot be asked.
+    free: Option<u64>,
     read_fault_of: Option<String>,
     read_fault: Option<Fault>,
     /// The file whose direct reads and writes are refused, as on a file
@@ -686,6 +692,8 @@ impl SimDisk {
                 sync_fault: None,
                 sync_fault_of: None,
                 write_fault_of: None,
+                full_of: None,
+                free: None,
                 read_fault_of: None,
                 read_fault: None,
                 direct_refused_of: None,
@@ -762,6 +770,7 @@ impl SimDisk {
         state.sync_fault = None;
         state.sync_fault_of = None;
         state.write_fault_of = None;
+        state.full_of = None;
         state.writeback_fault_of = None;
         state.read_fault_of = None;
         state.direct_refused_of = None;
@@ -856,6 +865,29 @@ impl SimDisk {
     /// cut: for a test that needs one particular file to refuse.
     pub fn fail_write_of(&self, name: &str) {
         self.lock().write_fault_of = Some(name.to_owned());
+    }
+
+    /// The file system of the file called `name` is full: from now on a
+    /// write to that file that allocates, one that touches a sector the
+    /// file was never handed (by a write or a deallocation), fails with
+    /// ENOSPC ([`io::ErrorKind::StorageFull`]) and writes nothing, through
+    /// the cache or direct, until [`SimDisk::make_room`], the faults are
+    /// cleared or the power is cut. A write that allocates nothing goes
+    /// on. The free-space figure ([`SimDisk::set_free`]) is not changed:
+    /// other users of a file system make the two disagree.
+    pub fn fill_up(&self, name: &str) {
+        self.lock().full_of = Some(name.to_owned());
+    }
+
+    /// Room again where [`SimDisk::fill_up`] left none.
+    pub fn make_room(&self) {
+        self.lock().full_of = None;
+    }
+
+    /// The free bytes the file system says it has ([`File::free_space`]),
+    /// on every file; `None`, the default: it cannot be asked.
+    pub fn set_free(&self, bytes: Option<u64>) {
+        self.lock().free = bytes;
     }
 
     /// Every direct read and write of the file called `name` is refused
@@ -1031,6 +1063,7 @@ impl SimDisk {
         state.sync_fault = None;
         state.sync_fault_of = None;
         state.write_fault_of = None;
+        state.full_of = None;
         state.writeback_fault_of = None;
         state.read_fault_of = None;
         state.direct_refused_of = None;
@@ -1491,6 +1524,18 @@ impl SimFile {
             && state.write_fault_of.as_deref() == state.name_of(self.inode)
         {
             return Err(injected("write"));
+        }
+        if state.full_of.is_some() && state.full_of.as_deref() == state.name_of(self.inode) {
+            let inode = state.inodes.get(&self.inode).ok_or_else(gone)?;
+            let end = offset.saturating_add(data.len() as u64);
+            let allocates = (offset / SECTOR..end.div_ceil(SECTOR))
+                .any(|index| !inode.sectors.contains_key(&index));
+            if allocates {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "the simulated file system is full",
+                ));
+            }
         }
         state.stats.writes += 1;
         state.stats.written += data.len() as u64;
@@ -1976,6 +2021,12 @@ impl File for SimFile {
         state
             .block_size_of(self.inode)
             .ok_or_else(|| io::Error::other("the file system does not say"))
+    }
+
+    fn free_space(&self) -> io::Result<u64> {
+        let state = self.disk.lock();
+        self.check(&state)?;
+        state.free.ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
 
     /// The file's pages leave the cache: what a failed sync left only

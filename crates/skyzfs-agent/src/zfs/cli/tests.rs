@@ -413,6 +413,32 @@ fn nocacheflush_is_read_from_the_module() {
     assert!(cli(Fake::default()).nocacheflush().is_err());
 }
 
+/// `zfs_deadman_failmode` and `kernel.hung_task_panic` are read from
+/// their files (M3.8, step 3). Mutants: either value ignored.
+#[test]
+fn the_failmode_and_hung_task_panic_are_read() {
+    for text in ["wait\n", "panic\n", "continue\n"] {
+        let mut fake = Fake::default();
+        fake.files
+            .insert(PathBuf::from(DEADMAN_FAILMODE), text.into());
+        assert_eq!(cli(fake).deadman_failmode(), Ok(text.trim().to_owned()));
+    }
+    assert!(cli(Fake::default()).deadman_failmode().is_err());
+    for (text, want) in [("0\n", Ok(false)), ("1\n", Ok(true)), ("2\n", Ok(true))] {
+        let mut fake = Fake::default();
+        fake.files
+            .insert(PathBuf::from(HUNG_TASK_PANIC), text.into());
+        assert_eq!(cli(fake).hung_task_panic(), want);
+    }
+    let mut fake = Fake::default();
+    fake.files
+        .insert(PathBuf::from(HUNG_TASK_PANIC), b"x\n".to_vec());
+    assert!(cli(fake).hung_task_panic().is_err());
+    // A kernel without the setting (built without the hung-task
+    // detector) cannot panic on a hung task.
+    assert_eq!(cli(Fake::default()).hung_task_panic(), Ok(false));
+}
+
 const REOPEN: &str = "zpool reopen tank";
 
 /// The reopen is `zpool reopen POOL` within its own limit, whatever the

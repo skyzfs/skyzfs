@@ -1238,7 +1238,7 @@ const TAKING_OVER: Coming = Coming {
 
 /// Start on `disk` with the cut state in `region`, taking the device
 /// over.
-fn start_on(
+pub(super) fn start_on(
     disk: &SimDisk,
     mutants: u128,
     region: &state::MemRegion,
