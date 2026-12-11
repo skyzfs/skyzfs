@@ -752,21 +752,43 @@ fn under_floor_said(
     })
 }
 
+/// The line a start says where the image's file system has `free`
+/// bytes, under the volume's `reserve` (M3.8, item 1, points 4 and 5):
+/// both figures. The volume serves all the same, and a write that
+/// allocates is held until there is room. `None` where it is not under
+/// it ([`InPlace::under_reserve`] gives both figures only where it is).
+fn under_reserve_said(under: Option<(u64, u64)>) -> Option<String> {
+    let (free, reserve) = under?;
+    Some(format!(
+        "the image's file system has {free} bytes free, under the reserve of {reserve} bytes \
+         ({} x zfs_dirty_data_max, in 4 MiB regions). The volume is served all the same: a \
+         write that allocates is held until there is room (the free-space hold), and its \
+         status says so (cache_fs_free, cache_reserve)",
+        skyzfs_local::inplace::bound::FLOOR_MULTIPLE,
+    ))
+}
+
 /// A volume's start (M3.8, items 2 and 4, and step 3): the store is
 /// told `zfs_dirty_data_max` as read `now`, so that the status's first
 /// post and the first writes have the floor and the reserve from it,
 /// and a `cache` volume's `cache_under_floor` (the queue's thread reads
-/// it again only a second later), and the line a start under the floor
-/// says ([`under_floor_said`]) is given back: `bound` is a `cache`
-/// volume's, `None` for a `complete` one.
+/// it again only a second later), and runs its free-space timer once,
+/// so that they have the free bytes too. The lines the start says are
+/// given back: under the floor ([`under_floor_said`]), where `bound`,
+/// a `cache` volume's (`None` for a `complete` one), is under it; and
+/// under the reserve ([`under_reserve_said`]), on both policies.
 fn told_at_start<D: skyzfs_local::io::Dir>(
     served: &mut InPlace<D>,
     size: u64,
     bound: Option<skyzfs_local::volume::Bound>,
     now: Option<u64>,
-) -> Option<String> {
+) -> Vec<String> {
     served.set_dirty_data_max(now);
+    served.space_timer();
     under_floor_said(size, bound, now)
+        .into_iter()
+        .chain(under_reserve_said(served.under_reserve()))
+        .collect()
 }
 
 /// The intent map as the status file says it.
@@ -1473,7 +1495,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         let bound = volume_file
             .bound
             .filter(|_| volume_file.policy == Policy::Cache);
-        if let Some(said) = told_at_start(&mut served, volume_file.size, bound, now) {
+        for said in told_at_start(&mut served, volume_file.size, bound, now) {
             say(said);
         }
     }
@@ -3170,7 +3192,7 @@ mod tests {
         .expect("opens");
         let mut served = opened.start(None).expect("started");
         // 1 MiB of dirty data: the reserve is 4 MiB, the floor's regions.
-        assert_eq!(told_at_start(&mut served, MIB, None, Some(MIB)), None);
+        assert!(told_at_start(&mut served, MIB, None, Some(MIB)).is_empty());
         disk.set_free(Some(MIB));
         space_timer(&mut served, Some(MIB));
         let held_before = served.writes_held();
@@ -3250,8 +3272,9 @@ mod tests {
         // Raised since the creation: the bound is under the floor now.
         let raised = 2 * recorded;
         let said = told_at_start(&mut served, 2 * MIB, Some(bound), Some(raised));
-        assert_eq!(said, under_floor_said(2 * MIB, Some(bound), Some(raised)));
-        assert!(said.is_some());
+        let under = under_floor_said(2 * MIB, Some(bound), Some(raised));
+        assert!(under.is_some());
+        assert_eq!(said, Vec::from_iter(under));
         let part = shown(&served);
         assert_eq!(
             (
@@ -3263,7 +3286,7 @@ mod tests {
             (raised, 3 * raised, 3 * raised, true)
         );
         // Not readable: the floor from the value recorded, 0 for now.
-        assert_eq!(told_at_start(&mut served, 2 * MIB, Some(bound), None), None);
+        assert!(told_at_start(&mut served, 2 * MIB, Some(bound), None).is_empty());
         let part = shown(&served);
         assert_eq!(
             (part.dirty_data_max, part.floor, part.under_floor),
@@ -3305,6 +3328,55 @@ mod tests {
                 6u64 << 30,
             ))
         );
+    }
+
+    /// A start where the image's file system is already under the
+    /// reserve (M3.8, item 1, points 4 and 5) says so in one line, with
+    /// the free bytes and the reserve; a start above it says nothing. On
+    /// a `complete` volume with 1 MiB of dirty data: the reserve is the
+    /// floor's 4 MiB.
+    #[test]
+    fn a_start_under_the_reserve_says_so_with_the_free_bytes_and_the_reserve() {
+        use skyzfs_local::inplace::{create, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        const MIB: u64 = 1 << 20;
+        let started = |free: u64| {
+            let disk = SimDisk::new(3);
+            disk.set_write_unit(4096);
+            disk.set_page_size(4096);
+            disk.set_block_size(Some(4096));
+            let config = VolumeConfig {
+                volume: *b"a complete one..",
+                size_mib: 1,
+                base: skyzfs_blk::Base::Empty,
+                write_unit: 4096,
+            };
+            create(&disk, &config).expect("a volume");
+            let opened = Opened::open(
+                disk.clone(),
+                lock(&disk).expect("the lock"),
+                OpenOptions::default(),
+            )
+            .map_err(|(e, _)| e)
+            .expect("opens");
+            disk.set_free(Some(free));
+            let mut served = opened.start(None).expect("started");
+            told_at_start(&mut served, MIB, None, Some(MIB))
+        };
+        let said = started(MIB);
+        assert_eq!(
+            said,
+            vec![format!(
+                "the image's file system has {MIB} bytes free, under the reserve of {} bytes \
+                 (3 x zfs_dirty_data_max, in 4 MiB regions). The volume is served all the \
+                 same: a write that allocates is held until there is room (the free-space \
+                 hold), and its status says so (cache_fs_free, cache_reserve)",
+                4 * MIB
+            )]
+        );
+        assert!(started(4 * MIB).is_empty());
+        assert!(started(8 * MIB).is_empty());
+        assert_eq!(under_reserve_said(None), None);
     }
 
     /// The status carries the store's figures of the header's sync as the

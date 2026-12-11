@@ -169,8 +169,7 @@ impl<D: Dir> InPlace<D> {
         if self.mutants.has(Mutants::RESERVE_IGNORED) {
             return false;
         }
-        let reserve = self.reserve();
-        reserve > 0 && self.space.fs_free.is_some_and(|free| free < reserve)
+        self.under_reserve().is_some()
     }
 
     /// Whether `op`, a write or a write-zeroes, allocates in the image:
@@ -337,6 +336,15 @@ impl<D: Dir> InPlace<D> {
             return;
         }
         self.run_held();
+    }
+
+    /// The file system's free bytes and the reserve, where the free
+    /// bytes the timer last read are under the reserve; `None` where
+    /// they are not, could not be read, or there is no reserve.
+    pub fn under_reserve(&self) -> Option<(u64, u64)> {
+        let reserve = self.reserve();
+        let free = self.space.fs_free?;
+        (reserve > 0 && free < reserve).then_some((free, reserve))
     }
 
     /// Writes held now.
