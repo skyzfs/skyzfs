@@ -2888,3 +2888,34 @@ fn the_most_overshoot_keeps_the_peak_after_the_overshoot_falls() {
     assert_eq!(f.overshoot, peak + 512 * KIB, "{f:?}");
     assert_eq!(f.overshoot_max, f.overshoot, "a new peak raises the most");
 }
+
+/// A store started over its bound shows the most overshoot at once, not
+/// 0 until its first write (the review of #243: the start raises it
+/// too). The volume is filled past its bound, flushed and started again:
+/// before any request, the most is the overshoot.
+#[test]
+fn a_store_started_over_its_bound_shows_the_most_overshoot_at_once() {
+    const KIB: u64 = 1 << 10;
+    let figures = |store: &InPlace<SimDisk>| store.cache_figures().expect("a cache volume");
+    let disk = bounded_cache_disk(
+        99,
+        Some(crate::volume::Bound {
+            bytes: 256 * KIB,
+            dirty_data_max: 64 << 20,
+        }),
+    );
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    for (i, first) in (0..384).step_by(64).enumerate() {
+        let done = run(&mut store, i as u64, write_op(first, 64, 0x42));
+        assert!(done.result.is_ok());
+    }
+    assert!(run(&mut store, 100, Op::Flush).result.is_ok(), "flushes");
+    let before = figures(&store).overshoot;
+    assert!(before > 0);
+    drop(store);
+    let (store, _control) = start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    let f = figures(&store);
+    assert_eq!(f.overshoot, before, "{f:?}");
+    assert_eq!(f.overshoot_max, before, "the start raises the most: {f:?}");
+}
