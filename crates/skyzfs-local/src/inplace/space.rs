@@ -41,10 +41,13 @@
 //! A held write waits in a lane of its own (N1), not in `deferred`: a
 //! request received after it goes on unless it overlaps it, which then
 //! waits for it as for a write on the threads ([`InPlace::must_wait`]),
-//! so that two writes of one block keep their order. A flush does not
-//! wait for a held write (N3: R7 covers acknowledged writes, and a held
-//! one is not). A held write is answered only once it is written; the
-//! kernel never times a ublk request out.
+//! so that two writes of one block keep their order. What waits for a
+//! held write holds up only what overlaps it in turn
+//! ([`InPlace::waits_behind`]): reads of present blocks and writes
+//! elsewhere go on during a hold. A flush does not wait for a held
+//! write, nor for one that waits for it (N3: R7 covers acknowledged
+//! writes, and neither is). A held write is answered only once it is
+//! written; the kernel never times a ublk request out.
 //!
 //! # Going on by itself (point 6)
 //!
@@ -96,7 +99,8 @@ pub(super) struct Space {
     /// it could not be read.
     fs_free: Option<u64>,
     /// The line said at the first held write of a hold, until `serve`
-    /// takes it ([`InPlace::take_hold_said`]).
+    /// takes it ([`InPlace::take_hold_said`]). A hold is while `since`
+    /// is not empty.
     said: Option<String>,
 }
 
@@ -235,14 +239,17 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// Hold `op` in the lane, in `hold`. The first held write of a hold
-    /// leaves the line `serve` says.
+    /// leaves the line `serve` says: a hold lasts from the first held
+    /// write until none is held, and a write tried again is held until
+    /// it is answered, on a thread too, so the turns of the timer within
+    /// one hold say nothing more.
     pub(super) fn hold(&mut self, id: RequestId, op: Op, hold: Hold) {
         if self.mutants.has(Mutants::HELD_ACKED) {
             // The defect: answered as written, and never written.
             let buf = buffer_of(op);
             return self.complete(id, Ok(()), buf);
         }
-        if self.space.held.is_empty() {
+        if self.space.since.is_empty() {
             self.space.said = Some(self.hold_said(hold));
         }
         self.space.since.entry(id).or_insert_with(Instant::now);

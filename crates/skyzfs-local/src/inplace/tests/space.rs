@@ -247,6 +247,153 @@ fn the_reserve_test_notices_each_defect_of_the_hold() {
     }
 }
 
+/// The bytes request `id` read, once answered: `None` while it is not.
+fn read_of(done: &[Completion], id: u64) -> Option<Result<Vec<u8>, BlkError>> {
+    let c = done.iter().find(|c| c.id.0 == id)?;
+    Some(
+        c.result
+            .map(|()| c.buf.as_ref().map_or_else(Vec::new, |b| b.to_vec())),
+    )
+}
+
+/// During a hold only what overlaps a held write waits (the held lane,
+/// N3): a read of a present block and a write that allocates nothing,
+/// received after a request that waits for a held write, are answered
+/// at once; a write over the held one, a read of the held block, and a
+/// read of a block that only the waiting write covers wait, and are
+/// answered after the release in the order they came.
+fn unrelated_go_on(io: IoMode) -> Result<(), String> {
+    let disk = created(86, 0);
+    let mut store = start_io(&disk, 0, false, io).map_err(|e| e.to_string())?;
+    let mut done = Vec::new();
+    store.set_dirty_data_max(Some(DIRTY));
+    disk.set_free(Some(RESERVE - 1));
+    store.space_timer();
+    submit(&mut store, 1, write_op(5, 0x55));
+    until_held(&mut store, &mut done, 1);
+    // Blocks 5 and 6: over the held write, so it waits for it.
+    submit(
+        &mut store,
+        2,
+        Op::Write {
+            offset: 5 * BLOCK,
+            data: Buf::filled(2, 0x56),
+        },
+    );
+    // Block 3 was written at the creation: present, and its write
+    // allocates nothing.
+    submit(&mut store, 3, read_op(3));
+    if !answered(&mut store, &mut done, 3) {
+        return Err("a read of a present block waited for the hold".into());
+    }
+    if read_of(&done, 3) != Some(Ok(vec![0x33; BLOCK_USIZE])) {
+        return Err(format!("the read of block 3: {:?}", read_of(&done, 3)));
+    }
+    submit(&mut store, 4, write_op(3, 0x34));
+    if !answered(&mut store, &mut done, 4) {
+        return Err("a write that allocates nothing waited for the hold".into());
+    }
+    // A flush passes the held write (N3), and so the write that waits
+    // for it; a read behind the flush goes on too.
+    submit(&mut store, 7, Op::Flush);
+    if !answered(&mut store, &mut done, 7) {
+        return Err("a flush waited for a write that waits for the hold".into());
+    }
+    submit(&mut store, 8, read_op(3));
+    if read_of(&done, 7).is_some_and(|r| r.is_err()) || !answered(&mut store, &mut done, 8) {
+        return Err("a read behind the flush waited for the hold".into());
+    }
+    // Overlapping: the held block, and block 6, which only the waiting
+    // write covers.
+    submit(&mut store, 5, read_op(5));
+    submit(&mut store, 6, read_op(6));
+    settle_for(&mut store, &mut done, 30);
+    if let Some(id) = [1, 2, 5, 6]
+        .into_iter()
+        .find(|id| done.iter().any(|c| c.id.0 == *id))
+    {
+        return Err(format!("request {id} passed the held write it overlaps"));
+    }
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    for id in [1, 2, 5, 6] {
+        if !answered(&mut store, &mut done, id) {
+            return Err(format!("request {id} not answered once there was room"));
+        }
+    }
+    if done.iter().any(|c| c.result.is_err()) {
+        return Err(format!("a request failed: {done:?}"));
+    }
+    for id in [5, 6] {
+        if read_of(&done, id) != Some(Ok(vec![0x56; BLOCK_USIZE])) {
+            return Err(format!("read {id} out of order: {:?}", read_of(&done, id)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn during_a_hold_only_what_overlaps_a_held_write_waits() {
+    for io in each_io() {
+        unrelated_go_on(io).unwrap_or_else(|e| panic!("{io:?}: {e}"));
+    }
+}
+
+/// One line per hold, not per turn of the timer: a hold lasts from the
+/// first held write until none is held (a write tried again on a thread
+/// is still held until it is answered). Several turns of the timer
+/// during one hold give one line; a hold after the lane emptied gives
+/// another. For each hold, on each I/O.
+fn one_line_per_hold(hold: Hold, io: IoMode) -> Result<(), String> {
+    let disk = created(87, 0);
+    let mut store = start_io(&disk, 0, false, io).map_err(|e| e.to_string())?;
+    let mut done = Vec::new();
+    store.set_dirty_data_max(Some(DIRTY));
+    let mut lines = 0;
+    for (round, (first, second)) in [(1, 2), (3, 4)].into_iter().enumerate() {
+        match hold {
+            Hold::Enospc => disk.fill_up(HOME_NAME),
+            Hold::FreeSpace => disk.set_free(Some(RESERVE - 1)),
+        }
+        store.space_timer();
+        submit(&mut store, first, write_op(5 + round as u64 * 4, 0x55));
+        until_held(&mut store, &mut done, 1);
+        submit(&mut store, second, write_op(6 + round as u64 * 4, 0x56));
+        for _ in 0..5 {
+            settle_for(&mut store, &mut done, 10);
+            lines += usize::from(store.take_hold_said().is_some());
+            store.space_timer();
+        }
+        settle_for(&mut store, &mut done, 10);
+        lines += usize::from(store.take_hold_said().is_some());
+        if lines != round + 1 {
+            return Err(format!("{lines} lines after hold {}", round + 1));
+        }
+        disk.make_room();
+        disk.set_free(Some(RESERVE * 4));
+        store.space_timer();
+        for id in [first, second] {
+            if !answered(&mut store, &mut done, id) {
+                return Err(format!("write {id} not answered once there was room"));
+            }
+        }
+        lines += usize::from(store.take_hold_said().is_some());
+    }
+    if lines != 2 {
+        return Err(format!("{lines} lines for two holds"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hold_says_its_line_once_however_many_turns_it_lasts() {
+    for hold in [Hold::FreeSpace, Hold::Enospc] {
+        for io in each_io() {
+            one_line_per_hold(hold, io).unwrap_or_else(|e| panic!("{hold:?} {io:?}: {e}"));
+        }
+    }
+}
+
 /// A release of a cut runs the held writes again at once, without the
 /// timer (item 1, point 6: a release never waits on ZFS, nor on the
 /// timer).

@@ -793,8 +793,9 @@ pub struct InPlace<D: Dir> {
     /// is a write.
     busy: BTreeMap<RequestId, (u64, u64, bool)>,
     /// Requests that wait, in their order, for one on the threads that
-    /// they must not run beside ([`InPlace::must_wait`]). Everything
-    /// received after one of them waits behind it.
+    /// they must not run beside ([`InPlace::must_wait`]), or for a write
+    /// held for space. What is received after one of them waits behind
+    /// it only where it must not pass it ([`InPlace::waits_behind`]).
     deferred: VecDeque<Request>,
     /// The queue's counts and highs; the current figures are those of
     /// `busy` and `deferred`.
@@ -1113,10 +1114,7 @@ impl<D: Dir> Drop for InPlace<D> {
             // and nothing else, is left undone with it, as a kill leaves
             // it: the kernel hands both to the next server.
             let stuck = !(on_threads || for_map)
-                && self
-                    .deferred
-                    .front()
-                    .is_some_and(|front| self.must_wait(&front.op));
+                && !(0..self.deferred.len()).any(|index| self.may_go_on(index));
             if stuck {
                 break;
             }
@@ -2208,16 +2206,63 @@ impl<D: Dir> InPlace<D> {
             .any(|(from, to, busy_write)| (write || busy_write) && from < end && offset < to)
     }
 
+    /// Whether `op` must wait behind one of the first `ahead` requests
+    /// that wait in `deferred`: behind a flush, whatever it is (nothing
+    /// received after a flush that waits begins before it, its barrier);
+    /// behind one it overlaps where either writes, so that overlapping
+    /// requests keep their order; and, for a flush, behind every write,
+    /// as it waits for those on the threads, except a write that waits
+    /// for a write held for space, by overlapping it or by overlapping
+    /// one that waits for it (N3: a flush does not wait for a held
+    /// write). Nothing else waits: a request that waits for a held write
+    /// holds up only what overlaps it, and reads of present blocks and
+    /// writes elsewhere go on during a hold.
+    fn waits_behind(&self, op: &Op, ahead: usize) -> bool {
+        let span = |op: &Op| match op {
+            Op::Read { offset, buf } => Some((*offset, buf.len() as u64, false)),
+            Op::Write { .. } | Op::WriteZeroes { .. } => {
+                mutation_span(op).map(|(offset, len)| (offset, len, true))
+            }
+            Op::Flush | Op::Discard { .. } => None,
+        };
+        let overlap = |(from, len, write): (u64, u64, bool),
+                       (start, end, other): (u64, u64, bool)| {
+            (write || other) && from < end && start < from.saturating_add(len)
+        };
+        let flush = matches!(op, Op::Flush);
+        let mine = span(op);
+        // The ranges of the held writes and of what waits for them.
+        let mut on_hold: Vec<(u64, u64, bool)> = self.space.ranges().collect();
+        for waiting in self.deferred.iter().take(ahead) {
+            if matches!(waiting.op, Op::Flush) {
+                if self.mutants.has(Mutants::PASSES_WAITING_FLUSH) {
+                    // The defect: a flush that waits is passed.
+                    continue;
+                }
+                return true;
+            }
+            let Some(theirs) = span(&waiting.op) else {
+                continue;
+            };
+            let range = (theirs.0, theirs.0.saturating_add(theirs.1), theirs.2);
+            let held_up = on_hold.iter().any(|&held| overlap(theirs, held));
+            if held_up {
+                on_hold.push(range);
+            }
+            if mine.is_some_and(|mine| overlap(mine, range)) || (flush && theirs.2 && !held_up) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Execute `request` now, or let it wait behind what waits already
-    /// or behind a request on the threads it must not run beside.
+    /// that it must not pass ([`InPlace::waits_behind`]) or behind a
+    /// request on the threads it must not run beside.
     fn accept(&mut self, request: Request) {
         self.cuts.received(request.id, &request.op);
         self.record_cuts();
-        let mut behind = !self.deferred.is_empty();
-        if self.mutants.has(Mutants::PASSES_WAITING_FLUSH) {
-            // The defect: only flushes wait ahead, and they are passed.
-            behind &= !self.deferred.iter().all(|r| matches!(r.op, Op::Flush));
-        }
+        let behind = self.waits_behind(&request.op, self.deferred.len());
         if behind || self.must_wait(&request.op) {
             self.deferred.push_back(request);
             self.queue.waited += 1;
@@ -2320,13 +2365,26 @@ impl<D: Dir> InPlace<D> {
         self.run_deferred();
     }
 
-    /// Execute, in order, the requests that wait and no longer have to.
+    /// Whether the request that waits at `index` in `deferred` may go on
+    /// now: nothing on the threads, and nothing that waits ahead of it,
+    /// holds it back.
+    fn may_go_on(&self, index: usize) -> bool {
+        self.deferred
+            .get(index)
+            .is_some_and(|r| !self.must_wait(&r.op) && !self.waits_behind(&r.op, index))
+    }
+
+    /// Execute, in order, the requests that wait and no longer have to:
+    /// one that waits for a held write holds up only those that must
+    /// not pass it ([`InPlace::waits_behind`]).
     fn run_deferred(&mut self) {
-        while let Some(front) = self.deferred.front() {
-            if self.must_wait(&front.op) {
-                break;
+        let mut index = 0;
+        while index < self.deferred.len() {
+            if !self.may_go_on(index) {
+                index += 1;
+                continue;
             }
-            let Some(Request { id, op }) = self.deferred.pop_front() else {
+            let Some(Request { id, op }) = self.deferred.remove(index) else {
                 break;
             };
             self.execute(id, op);
