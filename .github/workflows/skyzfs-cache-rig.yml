@@ -55,6 +55,18 @@ name: skyzfs-cache-rig
 # lengths and the reserve the floor) are required: a daemon from before
 # step 2 (daemon_ref) fails them.
 #
+# The courses cfull, cfullb and cfullu (M3.8 step 3, by name only until
+# #245 merges; tests/kernel/cache-full-record.sh, judged by
+# tests/kernel/cache_full_check.py): the volume's image on a small ext4
+# filled to the brim, a complete volume, a bounded clone and an
+# unbounded one. The free-space hold, then ENOSPC from a direct write,
+# each held and retried; the next sync succeeds, nothing failed, nothing
+# answered before it was written, every file reads back; the status's
+# words and fields of the hold and serve's lines, each pinned on its own.
+# cfull also runs the agent (bins/skyzfs-agent, built from the daemon's
+# source) on this node with zfs_deadman_failmode continue and panic and
+# with kernel.hung_task_panic 1, each refused, and as it wants it.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -69,10 +81,10 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder. Empty: all ten"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu. Empty: the ten"
         default: ""
       daemon_ref:
-        description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
+        description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
         default: ""
   pull_request:
     paths:
@@ -143,6 +155,8 @@ jobs:
       - run: bash tests/kernel/test_clone_record.sh
       - run: python3 tests/kernel/test_cache_under_check.py -v
       - run: bash tests/kernel/test_cache_under_record.sh
+      - run: python3 tests/kernel/test_cache_full_check.py -v
+      - run: bash tests/kernel/test_cache_full_record.sh
 
   plan:
     name: which jobs
@@ -212,19 +226,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: cut-daemon-${{ matrix.image }}
-      - name: Build skyzfsd with its test hooks
+      # The agent (cfull's refusals, M3.8 step 3) from the daemon's source.
+      - name: Build skyzfsd with its test hooks, and the agent
         env:
           DAEMON_REF: ${{ inputs.daemon_ref || '' }}
         run: |
           if [ -z "$DAEMON_REF" ]; then
             cargo build --release --locked -p skyzfsd --features test-hooks
+            cargo build --release --locked -p skyzfs-agent-cli
             echo "SKYZFSD=$PWD/target/release/skyzfsd" >> "$GITHUB_ENV"
+            echo "SKYZFS_AGENT=$PWD/target/release/skyzfs-agent" >> "$GITHUB_ENV"
           else
             [[ $DAEMON_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::daemon_ref is a commit's 40 hex digits: '$DAEMON_REF'"; exit 64; }
             git fetch --no-tags --depth=1 origin "$DAEMON_REF"
             git worktree add --detach "$RUNNER_TEMP/daemon-src" "$DAEMON_REF"
             (cd "$RUNNER_TEMP/daemon-src" && cargo build --release --locked -p skyzfsd --features test-hooks)
+            (cd "$RUNNER_TEMP/daemon-src" && cargo build --release --locked -p skyzfs-agent-cli)
             echo "SKYZFSD=$RUNNER_TEMP/daemon-src/target/release/skyzfsd" >> "$GITHUB_ENV"
+            echo "SKYZFS_AGENT=$RUNNER_TEMP/daemon-src/target/release/skyzfs-agent" >> "$GITHUB_ENV"
             { echo "## The daemon"; echo; echo "Built from $DAEMON_REF (input daemon_ref), not the checkout."; echo; } \
               >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -239,7 +258,7 @@ jobs:
           # A daemon built from daemon_ref may be older than clone: only then
           # may the clone courses say WAITING (the review of #219, D2).
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
-            CUT_CLONE_MAY_WAIT="${DAEMON_REF:+1}" \
+            CUT_CLONE_MAY_WAIT="${DAEMON_REF:+1}" CUT_AGENT="$SKYZFS_AGENT" \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
             SKZ_S3_ENDPOINT=http://127.0.0.1:9000 \
             SKZ_S3_BUCKET="skyzfs-cache-${{ github.run_id }}-${{ github.run_attempt }}" \
