@@ -83,7 +83,17 @@ for v in "$VOLUME_MB" "$WRITES" "$FLUSH_EVERY" "$TAIL" "$SAMPLE" "$BUDGET_S"; do
 done
 for f in "${FSES[@]}"; do case $f in ext4|xfs) ;; *) echo "RIG_HOLE_FS: ext4 or xfs, not $f" >&2; exit 64 ;; esac; done
 for k in "${KINDS[@]}"; do case $k in sparse|fallocate|zero-fill) ;; *) echo "RIG_HOLE_KINDS: sparse, fallocate or zero-fill, not $k" >&2; exit 64 ;; esac; done
-LOWER_MB=$((VOLUME_MB * 4))
+# The room for a volume's reserve (M3.8, tests/lib/skz-room.sh): the
+# daemon holds a write into a hole of the image while the file system
+# has less free than the floor F (3 x zfs_dirty_data_max). The rig loads
+# no ZFS, so there is none to keep and the sizes are as they were; were
+# ZFS loaded, the lower disk is made larger by F and a margin, and each
+# course checks the room before it serves (a shortfall is the course's
+# own error, not a write held for ever).
+# shellcheck source=tests/lib/skz-room.sh
+. "$HERE/../lib/skz-room.sh"
+LOWER_MB=$(skz_room_mb $((VOLUME_MB * 4)))
+rm -f "$OUT/hole-room.md"
 LOG_MB=2048
 LW=skz-hole-lw
 RUN=/run/skz-hole-rec
@@ -194,6 +204,13 @@ course() {
     if [ "$kind" = fallocate ]; then
         lim 300 fallocate -l $((VOLUME_MB << 20)) "$VOL/home.img" || { course_json "$fs" "$kind" error "fallocate of the home image failed"; course_end; return 0; }
     fi
+    local rrc=0
+    skz_room_check "$MNT" "$VOL/home.img" || rrc=$?
+    echo "- $fs, $kind: lower disk of $LOWER_MB MiB; $SKZ_ROOM_LINE" >> "$OUT/hole-room.md"
+    if [ "$rrc" != 0 ]; then
+        course_json "$fs" "$kind" error "$SKZ_ROOM_LINE"
+        course_end; return 0
+    fi
     # What the image is made of, as the file system says: an observation.
     { echo "# $fs, $kind: filefrag -v of the home image before the course"; lim 60 filefrag -v "$VOL/home.img" | head -n 40; } > "$OUT/hole-$fs-$kind-extents.txt" 2>&1 || true
     lim 120 sync -f "$VOL/home.img" || true
@@ -250,5 +267,6 @@ for fs in "${FSES[@]}"; do
 done
 rc=0
 python3 -I "$HERE/replay_hole.py" summary "$OUT"/hole-result-*.json --kernel "$(uname -r)" --daemon "${RIG_DAEMON_FROM:-}" --out "$OUT/hole-summary.md" > /dev/null || rc=$?
+[ ! -s "$OUT/hole-room.md" ] || { printf '\nThe room for the reserve, before each course served (M3.8):\n\n'; cat "$OUT/hole-room.md"; } >> "$OUT/hole-summary.md"
 cat "$OUT/hole-summary.md"
 exit "$rc"
