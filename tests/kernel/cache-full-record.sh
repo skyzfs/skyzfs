@@ -83,7 +83,8 @@
 # - files.tsv (NAME SHA-256) and writer.tsv (rc, files, ended
 #   yes|limit); digests.tsv (NAME WANT GOT); pool-status.txt (after the
 #   next sync) and pool-status-read.txt (after the read-back);
-# - poll.tsv; fill-K.txt (the bytes the fill took); tries.txt;
+# - poll.tsv; fill-K.txt (the bytes the fill took); kick-K.tsv (how
+#   the kick's copy into the pool and its sync ended); tries.txt;
 # - agent-L.{set,rc,out,err} (cfull): the setting, the agent's publish;
 # - lost.txt: why the course ended early (the volume failed, or serve
 #   ended); verdicts.tsv; the seed's files (cfullb, cfullu).
@@ -121,7 +122,7 @@ FULL_MNT=$WORK/cfull-fs
 # last is the node as the agent wants it.
 FULL_AGENT_CASES="continue:continue:0 panic:panic:0 hung:wait:1 accepted:wait:0"
 AGENT=${CUT_AGENT:-}
-FULL_POLL=""; FULL_SYNC=""; FULL_SAVED_FAILMODE=""; FULL_SAVED_HUNG=""
+FULL_POLL=""; FULL_SYNC=""; FULL_KICKS=""; FULL_SAVED_FAILMODE=""; FULL_SAVED_HUNG=""
 for r in $RECS; do
     [[ " $FULL_NAMED " == *" $r "* ]] || continue
     [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
@@ -182,6 +183,7 @@ full_pre() {
 full_cleanup() {
     [ -z "$FULL_POLL" ] || { touch "$WORK/cfull.poll.stop"; kill "$FULL_POLL" 2>/dev/null; }
     [ -z "$FULL_SYNC" ] || kill "$FULL_SYNC" 2>/dev/null
+    full_kicks_kill
     full_agent_restore
 }
 full_agent_restore() {
@@ -283,6 +285,7 @@ full_lost() {
     full_poll_stop
     [ -z "$WRITER" ] || { touch "$WORK/writer.stop"; kill -9 "$WRITER" 2>/dev/null || true; WRITER=""; }
     [ -z "$FULL_SYNC" ] || { kill "$FULL_SYNC" 2>/dev/null || true; FULL_SYNC=""; }
+    full_kicks_kill
     POOL_LOST=1
     DAEMON_GONE=1
     if [ -n "$SERVE_PID" ]; then
@@ -325,15 +328,48 @@ full_until_free() {
 # the direct writes all saw the free-space hold alone, and on ubuntu-24.04
 # (run 48761383970) a sync with no file of its own took up to four tries.
 full_fill() {
-    local free s tmp=$WORK/cfull-kick.tmp
-    head -c $((FULL_KICK_MB << 20)) /dev/urandom > "$tmp"
-    s=$(sha256sum < "$tmp")
+    local free s src=$WORK/cfull-kick-$1.tmp
+    head -c $((FULL_KICK_MB << 20)) /dev/urandom > "$src"
+    s=$(sha256sum < "$src")
     printf 'k%s\t%s\n' "$1" "${s%% *}" >> "$CDIR/files.tsv"
     free=$(full_fs_free)
     [ "$free" -le $((256 << 10)) ] || fallocate -l $((free - (256 << 10))) "$FULL_MNT/fill-$1" 2>/dev/null || true
-    ( { cp "$tmp" "$MNT/k$1" && lim 600 zpool sync "$POOL"; } > /dev/null 2>&1 & )
+    full_kick "$1" "$src" &
+    FULL_KICKS="$FULL_KICKS $!"
     "$DD" if=/dev/zero of="$FULL_MNT/fill-$1.d" bs=4096 oflag=direct status=none 2>/dev/null || true
     echo "$free" > "$CDIR/fill-$1.txt"
+}
+
+# The kick of try K, in the background: its own source copied into the
+# pool and a sync, each under lim; kick-K.tsv says how each ended. The
+# source is the try's own, so a copy that is slow does not read the next
+# try's.
+full_kick() {
+    local crc=0 src=0
+    lim 600 cp "$2" "$MNT/k$1" > /dev/null 2>&1 || crc=$?
+    lim 600 zpool sync "$POOL" > /dev/null 2>&1 || src=$?
+    rm -f "$2"
+    printf 'cp\t%s\nsync\t%s\n' "$crc" "$src" > "$CDIR/kick-$1.tsv"
+}
+
+# Every kick ended before the final sync and the read-back: each is given
+# FULL_WAKE_S, then it and what it runs are killed (its kick-K.tsv then
+# missing, and its file's digest says what the pool kept).
+full_kicks_wait() {
+    local p _i
+    for p in $FULL_KICKS; do
+        for _i in $(seq 1 $((FULL_WAKE_S * 4))); do kill -0 "$p" 2>/dev/null || break; sleep 0.25; done
+    done
+    full_kicks_kill
+}
+full_kicks_kill() {
+    local p
+    for p in $FULL_KICKS; do
+        pkill -9 -P "$p" 2>/dev/null || true
+        kill -9 "$p" 2>/dev/null || true
+        wait "$p" 2>/dev/null || true
+    done
+    FULL_KICKS=""
 }
 # Phase A, the free-space hold. 1 where the volume was lost.
 full_phase_a() {
@@ -374,7 +410,6 @@ full_phase_b() {
     full_mark "b$k-begin"
     full_until_free || true
     sleep 2
-    off=$(stat -c %s "$SERVE_LOG")
     # The writer at full speed and a sync at once: writes come to the
     # device before the timer's next read (run 48755121339: cfullu's three
     # tries at the pace saw the free-space hold alone).
@@ -382,6 +417,8 @@ full_phase_b() {
     # before the fill has returned (run 48757436246: cfull's ENOSPC line
     # fell before a mark taken after it).
     full_mark "b$k-fill"
+    # The offset the check reads the try from: the mark's own.
+    off=$(tail -n 1 "$CDIR/phases.tsv" | cut -f3)
     rm -f "$WORK/cfull.pace"
     full_fill "$k"
     if ! full_until_held; then
@@ -490,6 +527,7 @@ full_course() {
         [ ! -s "$CDIR/tries.txt" ] || break
     done
     full_writer_end
+    full_kicks_wait
     rm -f "$CDIR/sync-final.tsv"
     full_sync_bg final
     full_sync_wait final

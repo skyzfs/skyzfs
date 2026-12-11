@@ -80,7 +80,8 @@ The end:
 - pool_clean: `zpool status -p` after it, and again after the export, an
   import and every file read back: ONLINE, no read, write or checksum
   errors, no known data errors (pool_clean_read for the second).
-- digests: every file the writer wrote reads back with its SHA-256.
+- digests: every file of the manifest (files.tsv: the writer's and the kicks') is read back
+  once, under its name, with the SHA-256 the manifest kept.
 - cfull only, the agent on this node (item 1, point 7): agent_continue,
   agent_panic (zfs_deadman_failmode `continue`, `panic`) and agent_hung
   (`wait` and kernel.hung_task_panic 1): exit 5 (the premise refused)
@@ -198,12 +199,16 @@ class Facts:
         return int(f[0]), int(f[1]), int(f[2])
 
     def poll(self):
-        """poll.tsv -> [(ms, hold, held, fs_free, state, the rig's free bytes)]."""
+        """poll.tsv -> [(ms, hold, held, fs_free, state, the rig's free bytes)].
+
+        A row of five columns (a recording from before the rig read the
+        free bytes itself) gives '' for the sixth: no reading of the rig's.
+        """
         out = []
         for ln in (self.text('poll.tsv') or '').splitlines():
             f = ln.split('\t')
-            if len(f) == 6 and f[0].isdigit():
-                out.append((int(f[0]), f[1], f[2], f[3], f[4], f[5]))
+            if len(f) in (5, 6) and f[0].isdigit():
+                out.append((int(f[0]), f[1], f[2], f[3], f[4], f[5] if len(f) == 6 else ''))
         return out
 
 
@@ -430,15 +435,20 @@ def judge_phase_b(f, kind, rep):
             first = k
     told = (f.text('tries.txt') or '').strip()
     rep.put('b_tries', 'INFO', '; '.join(seen) + (f' (tries.txt {told})' if told else ''))
+    provoked = True
     if first is None:
         if any(s.endswith('none held') for s in seen):
             rep.put('b_enospc_line', 'FAILED', 'a try filled the file system and no write was held: ' + '; '.join(seen))
         elif all(s.endswith('free space') for s in seen):
+            provoked = False
             rep.put('b_enospc_line', 'ERROR', ('every try was held for free space first (the timer read the full file '
                                                'system before a write came): ENOSPC was not provoked'))
         else:
             rep.put('b_enospc_line', 'FAILED', 'no try said the ENOSPC hold\'s line first: ' + '; '.join(seen))
-        rep.put('b_enospc_line_policy', 'FAILED', 'no ENOSPC line to read')
+        if provoked:
+            rep.put('b_enospc_line_policy', 'FAILED', 'no ENOSPC line to read')
+        else:
+            rep.put('b_enospc_line_policy', 'ERROR', 'ENOSPC was not provoked: no ENOSPC line to read')
         k = tries[-1]
     else:
         k = first
@@ -456,6 +466,8 @@ def judge_phase_b(f, kind, rep):
                 words.append(p[1])
     if fill is None or not f.poll():
         rep.put('b_enospc_word', 'ERROR', 'no fill in phases.tsv, or no poll.tsv')
+    elif not provoked:
+        rep.put('b_enospc_word', 'ERROR', f'ENOSPC was not provoked, so no cache_hold {WORD_ENOSPC} to look for')
     elif WORD_ENOSPC in words:
         rep.put('b_enospc_word', 'ok', f'try {k}: cache_hold {WORD_ENOSPC} seen')
     else:
@@ -520,16 +532,35 @@ def judge_digests(f):
     t, files = f.text('digests.tsv'), f.text('files.tsv')
     if t is None or files is None:
         return 'digests', 'ERROR', 'no digests.tsv or files.tsv'
-    want = [ln.split('\t') for ln in files.splitlines() if ln]
-    rows = [ln.split('\t') for ln in t.splitlines() if ln]
+    # The manifest (files.tsv) is the truth: each of its files read back
+    # once, under its own name, with the digest the manifest kept.
+    want = {}
+    for ln in files.splitlines():
+        if not ln:
+            continue
+        r = ln.split('\t')
+        if len(r) != 2 or r[0] in want:
+            return 'digests', 'ERROR', f'files.tsv: a line that is not NAME DIGEST, or a name twice: {ln[:120]}'
+        want[r[0]] = r[1]
     if not want:
         return 'digests', 'ERROR', 'the writer wrote no file'
-    if len(rows) != len(want):
-        return 'digests', 'FAILED', f'{len(rows)} files read back of {len(want)} written'
-    bad = [r[0] for r in rows if len(r) != 3 or r[1] != r[2]]
-    if bad:
-        return 'digests', 'FAILED', f'{len(bad)} of {len(rows)} differ: {" ".join(bad[:10])}'
-    return 'digests', 'ok', f'{len(rows)} files as written'
+    got, bad, extra = {}, [], []
+    for ln in t.splitlines():
+        if not ln:
+            continue
+        r = ln.split('\t')
+        if len(r) != 3 or r[0] not in want or r[0] in got:
+            extra.append(r[0])
+            continue
+        got[r[0]] = r[2]
+        if r[1] != want[r[0]] or r[2] != want[r[0]]:
+            bad.append(r[0])
+    missing = [n for n in want if n not in got]
+    if missing or extra or bad:
+        return 'digests', 'FAILED', (f'of {len(want)} files written: {len(missing)} not read back '
+                                     f'({" ".join(missing[:10])}), {len(extra)} rows not of the manifest or twice '
+                                     f'({" ".join(extra[:10])}), {len(bad)} differ ({" ".join(bad[:10])})')
+    return 'digests', 'ok', f'{len(got)} files as written'
 
 
 def judge_agent(f, label):

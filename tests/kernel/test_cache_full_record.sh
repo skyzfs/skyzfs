@@ -68,7 +68,41 @@ printf '#!/bin/sh\nsleep 1\nexit 0\n' > "$T/bin/zpool"; chmod +x "$T/bin/zpool"
 is "a sync still in the kernel at the release reads pending" "$(cat "$T/s/sync-a-at-release.txt")" pending
 is "the sync, once returned: begun, returned, status 0" "$(awk -F '\t' '{ print NF, ($2 >= $1), $3 }' "$T/s/sync-a.tsv")" "3 1 0"
 
-# A volume lost: serve has ended.
+# The kick: its own source copied into the pool, a sync, how each ended;
+# the source removed. One that hangs is killed with what it runs, and
+# the handle forgotten.
+mkdir -p "$T/k/pool" "$T/kbin"
+printf '#!/bin/sh\nexit 0\n' > "$T/kbin/zpool"; chmod +x "$T/kbin/zpool"
+(
+    load; CDIR=$T/k; MNT=$T/k/pool; POOL=p; PATH=$T/kbin:$PATH
+    head -c 4096 /dev/urandom > "$T/k/src-1"
+    sha256sum < "$T/k/src-1" > "$T/k/want"
+    full_kick 1 "$T/k/src-1" & FULL_KICKS=" $!"
+    FULL_WAKE_S=10
+    full_kicks_wait
+    echo "${FULL_KICKS:-none}" > "$T/k/after"
+)
+is "the kick: copied, synced, its source removed, its handle forgotten after the wait" \
+    "$(tr '\t\n' ': ' < "$T/k/kick-1.tsv")|$(sha256sum < "$T/k/pool/k1" | cmp -s - "$T/k/want" && echo same)|$([ -e "$T/k/src-1" ] || echo gone)|$(cat "$T/k/after")" \
+    "cp:0 sync:0 |same|gone|none"
+printf '#!/bin/sh\nexec sleep 30\n' > "$T/kbin/zpool"
+(
+    load; CDIR=$T/k; MNT=$T/k/pool; POOL=p; PATH=$T/kbin:$PATH
+    head -c 4096 /dev/urandom > "$T/k/src-2"
+    full_kick 2 "$T/k/src-2" & FULL_KICKS=" $!"
+    sleep 1
+    pgrep -f "^sleep 30$" > "$T/k/before" || true
+    t0=$(date +%s)
+    full_kicks_kill
+    echo "$(($(date +%s) - t0)) ${FULL_KICKS:-none}" > "$T/k/killed"
+)
+sleep 0.5
+is "a kick that hangs is killed with its sync, at once" \
+    "$([ -s "$T/k/before" ] && echo running)|$(cut -d' ' -f2 "$T/k/killed")|$(awk '{ print ($1 <= 2) }' "$T/k/killed")|$(pgrep -f "^sleep 30$" | grep -cxF -f "$T/k/before")" \
+    "running|none|1|0"
+is "a lost volume and the cleanup kill the kicks" \
+    "$(body_of full_lost | grep -c '^    full_kicks_kill$')$(body_of full_cleanup | grep -c '^    full_kicks_kill$')" 11
+
 (
     load; CDIR=$T/l; mkdir -p "$CDIR"; : > "$CDIR/verdicts.tsv"
     SERVE_LOG=$T/l/serve.log; echo "skyzfsd: the volume failed: write: No space left on device" > "$SERVE_LOG"
@@ -109,12 +143,14 @@ is "phase B: the lane empty, the mark, the writer unpaced, the fill and a sync a
     "full_until_free full_mark rm full_fill full_mark full_status full_sync_bg full_status full_sync_at_release full_mark touch rm full_sync_wait full_until_free full_status "
 is "phase B's first rm unpaces the writer; the writer sleeps only while paced" \
     "$(body_of full_phase_b | grep -c '^    rm -f "\$WORK/cfull.pace"$')$(body_of full_writer_start | grep -c '\[ ! -e "\$WORK/cfull.pace" \] || sleep "\$FULL_PACE_S"')" 11
-is "the course: the start's status, the poll, A, B, the writer's end, the next sync, zpool status, export, import, digests, the agent" \
-    "$(order_of full_course '^    (full_status s0|full_poll_start|if ! full_phase_a|if ! full_phase_b|full_writer_end|full_sync_bg final|lim 60 zpool status|export_pool|import_pool|full_digests|\[ "\$1" != complete \] \|\| full_agents|full_status end)')" \
-    "full_status full_poll_start if full_writer_end full_sync_bg lim export_pool import_pool full_digests lim [ full_status export_pool "
+is "the course: the start's status, the poll, A, B, the writer's end, the kicks ended, the next sync, zpool status, export, import, digests, the agent" \
+    "$(order_of full_course '^    (full_status s0|full_poll_start|if ! full_phase_a|if ! full_phase_b|full_writer_end|full_kicks_wait|full_sync_bg final|lim 60 zpool status|export_pool|import_pool|full_digests|\[ "\$1" != complete \] \|\| full_agents|full_status end)')" \
+    "full_status full_poll_start if full_writer_end full_kicks_wait full_sync_bg lim export_pool import_pool full_digests lim [ full_status export_pool "
 is "the tries of phase B end at the one with the ENOSPC line" "$(body_of full_course | grep -c 'tries.txt" \] || break')" 1
-is "the fill takes every byte: the kick's digest kept, fallocate, the kick and a sync at once, then direct writes" \
-    "$(order_of full_fill '^    (printf|\[ "\$free"|\( \{ cp "\$tmp" "\$MNT/k\$1" && lim 600 zpool sync|"\$DD")')" 'printf [ ( "$DD" '
+is "the fill takes every byte: the kick's own source and digest, fallocate, the kick at once with its handle kept, then direct writes" \
+    "$(order_of full_fill '^    (local free s src=\$WORK/cfull-kick-\$1.tmp|printf|\[ "\$free"|full_kick "\$1" "\$src" &|FULL_KICKS="\$FULL_KICKS \$!"|"\$DD")')" 'local printf [ full_kick FULL_KICKS="$FULL_KICKS "$DD" '
+is "phase B's tries are read from the fill mark's own offset" \
+    "$(body_of full_phase_b | grep -A2 '^    full_mark "b\$k-fill"$' | grep -c '^    off=\$(tail -n 1 "\$CDIR/phases.tsv" | cut -f3)$')$(body_of full_phase_b | grep -c 'stat -c %s')" 10
 is "the writer's pace is slower than the reserve a second (8 MiB/s against 48 MiB)" \
     "$( (load; awk -v p="$FULL_PACE_S" -v m="$FULL_FILE_MB" -v d="$FULL_D" 'BEGIN { print (m / p < 3 * d / 1048576) }') )" 1
 

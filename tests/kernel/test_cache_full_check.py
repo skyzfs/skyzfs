@@ -494,6 +494,22 @@ class PhaseB(Base):
         lines, rc = self.judged()
         self.assertEqual(lines['b_enospc_line'], 'ERROR')
 
+    def test_enospc_not_provoked_judges_no_enospc_pin_failed(self):
+        # A missed race is the rig's: no ENOSPC verdict is FAILED, so the
+        # course ends 2, not 1 (the review of #246).
+        c = self.c
+        c.log = [free_line('cache') if 'ENOSPC' in ln else ln for ln in c.log]
+        shift = len(free_line('cache').encode()) - len(enospc_line('cache').encode())
+        c.phases = [p if not p.startswith(('b1-held', 'b1-release', 'b1-end')) else
+                    '\t'.join(p.split('\t')[:2] + [str(int(p.split('\t')[2]) + shift)]) + '\n' for p in c.phases]
+        c.poll = [p.replace('\tenospc\t', '\tfree_space\t') for p in c.poll]
+        c.flush()
+        lines, rc = self.judged()
+        for key in ('b_enospc_line', 'b_enospc_line_policy', 'b_enospc_word'):
+            self.assertEqual(lines[key], 'ERROR', key)
+        self.assertNotIn('FAILED', lines.values())
+        self.assertEqual(rc, 2)
+
     def test_the_full_file_system_and_nothing_held(self):
         c = self.c
         c.phases = [p for p in c.phases if not p.startswith('b1-held')]
@@ -564,6 +580,27 @@ class TheEnd(Base):
     def test_a_digest_differs(self):
         self.c.edit('digests.tsv', f'w7\t{"%064x" % 7}\t{"%064x" % 7}', f'w7\t{"%064x" % 7}\t{"%064x" % 8}')
         self.assertCaught('digests')
+
+    def test_every_row_a_copy_of_the_first_is_caught(self):
+        self.c.w('digests.tsv', f'w1\t{"%064x" % 1}\t{"%064x" % 1}\n' * 30)
+        self.assertCaught('digests')
+
+    def test_a_file_read_back_under_the_wrong_digest_of_the_manifest(self):
+        # The row agrees with itself and not with files.tsv.
+        self.c.edit('digests.tsv', f'w7\t{"%064x" % 7}\t{"%064x" % 7}', f'w7\t{"%064x" % 9}\t{"%064x" % 9}')
+        self.assertCaught('digests')
+
+    def test_a_row_not_of_the_manifest_in_place_of_one(self):
+        self.c.edit('digests.tsv', f'w7\t{"%064x" % 7}\t{"%064x" % 7}', f'x7\t{"%064x" % 7}\t{"%064x" % 7}')
+        self.assertCaught('digests')
+
+    def test_a_poll_of_five_columns_reads(self):
+        # A recording from before the rig read the free bytes itself.
+        c = self.c
+        c.poll = ['\t'.join(p.split('\t')[:5]) + '\n' for p in c.poll]
+        c.flush()
+        lines, rc = self.judged()
+        self.assertEqual(rc, 0, {k: v for k, v in lines.items() if v not in ('ok', 'INFO')})
 
     def test_a_file_not_read_back(self):
         self.c.edit('digests.tsv', f'w30\t{"%064x" % 30}\t{"%064x" % 30}\n', '')
