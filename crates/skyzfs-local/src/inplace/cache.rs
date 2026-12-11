@@ -299,6 +299,21 @@ impl<F> Cache<F> {
             && matches!(self.header, HeaderJob::Idle | HeaderJob::Ended(_))
     }
 
+    /// The fetches begun and not ended, as `(first, count)` in blocks:
+    /// eviction takes no chunk one covers, for its fill would write the
+    /// base it was begun on into the blocks the eviction made absent
+    /// (M3.8, step 4).
+    pub(super) fn fetches(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.fetching.iter().map(|(&first, &count)| (first, count))
+    }
+
+    /// Whether a sync of the image is under way that took the tentative
+    /// bits as they were when it began ([`Firming`]): eviction takes no
+    /// chunk with a tentative mark while it is (M3.8, step 4).
+    pub(super) fn firming(&self) -> bool {
+        self.firming.is_some()
+    }
+
     /// Whether blocks `first..first + count` all lie in a fetch under
     /// way.
     fn fetched(&self, first: u64, count: u64) -> bool {

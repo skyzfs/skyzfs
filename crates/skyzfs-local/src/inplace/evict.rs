@@ -19,15 +19,35 @@
 //!   held for upload, are named);
 //! - no request on it is in flight or waiting: on the threads, deferred,
 //!   waiting for the intent map, held for space, waiting for a fetch;
+//! - no fetch under way covers a block of it, whatever asked for it (a
+//!   read of the kernel's, the channel's, the read-ahead): the fetch
+//!   reads the base it was begun on, and its fill, at its end, writes
+//!   that into the blocks that are absent then. Were the chunk evicted
+//!   meanwhile, a block written since, and committed in a newer base,
+//!   would be filled with the old base's content (R9; #248's review,
+//!   blocker 1). Coding's choice over dropping the fill of evicted
+//!   blocks: the smaller rule, and the fill stays as it is;
 //! - eviction is allowed ([`InPlace::allow_cache_eviction`], from the
 //!   uploader's check);
 //! - the present map's synced base is the base its absent blocks are
-//!   fetched from (B3: [`super::present::PresentMap::synced_base`]);
-//! - no mark of it is tentative. Coding's reading, not the note's: a
-//!   sync of the image under way took the tentative bits as they were
-//!   when it began ([`super::present::Firming`]), and would make firm,
-//!   when it ends, a bit set again after an eviction that its sync did
-//!   not cover. A tentative mark is made firm by the next flush.
+//!   fetched from (B3: [`super::present::PresentMap::synced_base`]).
+//!   Kept as a guard, but no test can make it refuse: a pass walks only
+//!   while the map's file is idle ([`InPlace::map_file_idle`]), and a
+//!   change of the base keeps the file busy from the write of its
+//!   header to the end of that header's sync, which makes the synced
+//!   base the base (a failed sync fails the volume). So the planted
+//!   defect "B3's check removed" fails no test, and none is built;
+//! - while a sync of the image is under way, no mark of it is
+//!   tentative. Coding's reading, not the note's: that sync took the
+//!   tentative bits as they were when it began
+//!   ([`super::present::Firming`]), and would make firm, when it ends,
+//!   a bit set again after an eviction that it did not cover. With no
+//!   such sync under way a tentative chunk is a candidate: the eviction
+//!   clears its marks before its punch as for any other, and ZFS sends
+//!   no flush while a write of its is held by the bound, so a rule that
+//!   waited for the next flush would hold that write for good when
+//!   every evictable chunk had been filled since the last flush (#248's
+//!   review, blocker 2).
 //!
 //! A candidate whose bit is set has it cleared and is passed; one whose
 //! bit is clear is evicted.
@@ -70,10 +90,25 @@
 //! by the image's used bytes reaching 95 % again, once they have been
 //! under it. The free-space and ENOSPC holds wake no pass.
 //!
-//! A step of a pass evicts at most [`EVICT_BATCH`] chunks, so that the
-//! queue's thread is not held long; the pass stays on, and `serve`
-//! turns the queue's thread again at once while it does
-//! ([`InPlace::evicting`]). Each punch runs the held writes again.
+//! A step of a pass evicts at most [`EVICT_BATCH`] chunks, and visits
+//! at most [`EVICT_VISITS`] slots, so that the queue's thread is not
+//! held long, by the evictions nor by a turn that finds no candidate in
+//! a large table; the pass stays on, and `serve` turns the queue's
+//! thread again at once while it does ([`InPlace::evicting`]). The
+//! hand, the slots walked in the turn and whether it found a candidate
+//! are kept from one step to the next, so the pass still stops only
+//! after a whole turn with no candidate. A chunk batched in a step is
+//! not batched nor counted again when the hand comes back to it in the
+//! same step (#248's review, blocker 3). Each punch runs the held
+//! writes again.
+//!
+//! What the benchmark is to measure of a step (not built here): the
+//! queue's thread is held, for each step that evicts, by the write of
+//! the map's pages, one sync of `present.map` and up to [`EVICT_BATCH`]
+//! punches. The figures: a step's length with a full batch of 64
+//! chunks on the target's file system, and the requests' p99 latency
+//! with passes running against the same load without; they say whether
+//! 64 is the batch.
 //!
 //! # The check before a write that allocates
 //!
@@ -102,6 +137,14 @@ use crate::io::{Dir, File};
 /// The most chunks one step of a pass evicts: one sync of the map
 /// covers them.
 pub(crate) const EVICT_BATCH: usize = 64;
+
+/// The most slots one step of a pass visits: a turn that finds no
+/// candidate in a large table is walked over several steps, so that the
+/// queue's thread is not held for the whole table. The turn's count of
+/// slots walked and whether it found a candidate are kept from one
+/// step to the next, so a pass still stops only after a whole turn with
+/// no candidate.
+pub(crate) const EVICT_VISITS: usize = 4096;
 
 /// The first and the last bytes of the volume that are a label's, and
 /// are never evicted (N3: the four labels are pinned).
@@ -146,6 +189,19 @@ impl EvictMutants {
     pub(crate) const HELD_CUTS_EVICTED: u64 = 1 << 12;
     /// A write held for free space wakes a pass.
     pub(crate) const FREE_SPACE_WAKES: u64 = 1 << 13;
+    /// A chunk that a fetch under way covers is a candidate.
+    pub(crate) const FETCH_EVICTED: u64 = 1 << 14;
+    /// A chunk with a tentative mark is no candidate, whether or not a
+    /// sync of the image is under way.
+    pub(crate) const TENTATIVE_REFUSED: u64 = 1 << 15;
+    /// A chunk with a tentative mark is a candidate while a sync of the
+    /// image is under way.
+    pub(crate) const TENTATIVE_EVICTED: u64 = 1 << 16;
+    /// A chunk batched in a step is batched and counted again when the
+    /// hand comes back to it in the same step.
+    pub(crate) const COUNTED_TWICE: u64 = 1 << 17;
+    /// A step walks the hand with no bound on the slots it visits.
+    pub(crate) const VISITS_UNBOUNDED: u64 = 1 << 18;
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
@@ -212,6 +268,9 @@ pub(crate) struct Clock {
     evicted: u64,
     /// Passes begun since the start.
     passes: u64,
+    /// The most slots a step visits, where the tests set one other than
+    /// [`EVICT_VISITS`].
+    visit_limit: Option<usize>,
     pub(crate) mutants: EvictMutants,
 }
 
@@ -489,12 +548,23 @@ impl<D: Dir> InPlace<D> {
     /// Whether the chunk of slot `index` is a candidate (point 2), with
     /// its chunk and its share of N3's count; `requests` are the byte
     /// ranges of the requests in flight or waiting
-    /// ([`InPlace::requests_on`]).
-    fn candidate(&self, index: usize, requests: &[(u64, u64)]) -> Option<(u64, u64)> {
+    /// ([`InPlace::requests_on`]), `fetches` the blocks of the fetches
+    /// under way, `(first, end)`.
+    fn candidate(
+        &self,
+        index: usize,
+        requests: &[(u64, u64)],
+        fetches: &[(u64, u64)],
+    ) -> Option<(u64, u64)> {
         let cache = self.cache.as_ref()?;
         let m = cache.clock.mutants;
         let (chunk, bytes, tentative) = cache.map.slot_at(index)?;
-        if tentative {
+        let refused = if m.has(EvictMutants::TENTATIVE_REFUSED) {
+            tentative
+        } else {
+            tentative && cache.firming() && !m.has(EvictMutants::TENTATIVE_EVICTED)
+        };
+        if refused {
             return None;
         }
         if !m.has(EvictMutants::LABEL_EVICTED) && self.holds_a_label(chunk) {
@@ -523,6 +593,13 @@ impl<D: Dir> InPlace<D> {
         let (from, to) = (first * BLOCK_SIZE, (first + count) * BLOCK_SIZE);
         if !m.has(EvictMutants::IN_FLIGHT_EVICTED)
             && requests.iter().any(|&(lo, hi)| lo < to && from < hi)
+        {
+            return None;
+        }
+        if !m.has(EvictMutants::FETCH_EVICTED)
+            && fetches
+                .iter()
+                .any(|&(lo, hi)| lo < first + count && first < hi)
         {
             return None;
         }
@@ -577,7 +654,8 @@ impl<D: Dir> InPlace<D> {
     /// bytes reach 95 % of the share or the pass is woken, then walk the
     /// hand, clearing the bits of candidates that have one set and
     /// evicting the others, until the pass stops (at 90 %, or after a
-    /// turn with no candidate) or [`EVICT_BATCH`] chunks are evicted.
+    /// turn with no candidate), [`EVICT_BATCH`] chunks are evicted, or
+    /// [`EVICT_VISITS`] slots are visited.
     /// Called at each submit, poll and wait, and where the pass is
     /// woken.
     pub(super) fn run_pass(&mut self) {
@@ -617,8 +695,22 @@ impl<D: Dir> InPlace<D> {
             return;
         }
         let requests = self.requests_on();
+        let fetches: Vec<(u64, u64)> = self.cache.as_ref().map_or(Vec::new(), |cache| {
+            cache
+                .fetches()
+                .map(|(first, count)| (first, first + count))
+                .collect()
+        });
+        let limit = self.cache.as_ref().map_or(EVICT_VISITS, |cache| {
+            if cache.clock.mutants.has(EvictMutants::VISITS_UNBOUNDED) {
+                usize::MAX
+            } else {
+                cache.clock.visit_limit.unwrap_or(EVICT_VISITS)
+            }
+        });
         let mut batch: Vec<(usize, u64)> = Vec::new();
         let mut freed = 0;
+        let mut visits = 0;
         loop {
             let Some(cache) = &self.cache else {
                 return;
@@ -632,7 +724,7 @@ impl<D: Dir> InPlace<D> {
                 }
                 break;
             }
-            if batch.len() >= EVICT_BATCH || slots == 0 {
+            if batch.len() >= EVICT_BATCH || visits >= limit || slots == 0 {
                 break;
             }
             if cache.clock.walked >= slots {
@@ -654,7 +746,17 @@ impl<D: Dir> InPlace<D> {
                 cache.clock.begin_turn();
             }
             let index = self.cache.as_ref().map_or(0, |cache| cache.clock.hand);
-            let found = self.candidate(index, &requests);
+            // A chunk batched in this step and not punched yet is no
+            // candidate when the hand comes back to it: it is neither
+            // batched nor counted again.
+            let batched =
+                !m.has(EvictMutants::COUNTED_TWICE) && batch.iter().any(|&(i, _)| i == index);
+            let found = if batched {
+                None
+            } else {
+                self.candidate(index, &requests, &fetches)
+            };
+            visits += 1;
             let Some(cache) = &mut self.cache else {
                 return;
             };
@@ -785,6 +887,12 @@ impl Clock {
         self.on = false;
         self.armed = false;
         self.woken = false;
+    }
+
+    /// Visit at most `limit` slots a step, for the test of the bound.
+    #[cfg(test)]
+    pub(crate) fn set_visit_limit(&mut self, limit: usize) {
+        self.visit_limit = Some(limit);
     }
 
     /// Clear every reference bit, for the tests of what sets one.

@@ -381,8 +381,9 @@ fn the_eviction_test_notices_a_punch_before_the_sync() {
 /// share at 0, so that a pass evicts every candidate: nothing while
 /// eviction is not allowed; never a label's chunk; never a chunk whose
 /// intent region is named (written since the committed cut); never a
-/// chunk with a request on it waiting (a read that waits for a fetch);
-/// never a chunk of a held cut not committed (the uplink gone, point
+/// chunk with a request on it waiting (a read that waits for a fetch)
+/// or in flight (a read held by the test hook); never a chunk of a held
+/// cut not committed (the uplink gone, point
 /// 8). Every block still reads as written.
 fn candidates(ev: u64) -> Result<(), String> {
     // Not allowed: the pass finds no candidate and ends.
@@ -448,6 +449,33 @@ fn candidates(ev: u64) -> Result<(), String> {
     let mut done = Vec::new();
     assert!(until_done(&mut store, &mut done, 1), "the read ends");
     rig.check(&mut store, "a request waiting")?;
+    drop(store);
+
+    // A read of chunk 2 served from the image, held in flight (the test
+    // hook), with no fetch under way: the fetch's own rule does not
+    // cover it.
+    let (rig, mut store, _control) = committed(405, ev);
+    set_share(&mut store, 0);
+    store.hold_one_read(2 * CHUNK * BLOCK, Duration::from_millis(50), None);
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: read_op(2 * CHUNK, 1),
+        })
+        .expect("submitted");
+    if !store.holds_a_read() {
+        return Err("the read is not held".into());
+    }
+    store.allow_cache_eviction(true);
+    if present_of(&store, WRITTEN) != [2] {
+        return Err(format!(
+            "a request in flight: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    let mut done = Vec::new();
+    assert!(until_done(&mut store, &mut done, 1), "the read ends");
+    rig.check(&mut store, "a request in flight")?;
     drop(store);
 
     // The uplink gone: cut 2 held, never committed, holds chunk 4's
@@ -805,4 +833,235 @@ fn a_write_held_for_free_space_wakes_no_pass() {
 #[test]
 fn the_free_space_test_notices_a_pass_it_wakes() {
     assert!(free_space_hold(EvictMutants::FREE_SPACE_WAKES).is_err());
+}
+
+/// Commit held cut `number` of group `group` as `commit`: the pending
+/// cut, the advance, the release.
+fn commit_as(store: &mut InPlace<SimDisk>, number: u64, group: u64, commit: [u8; 32]) {
+    let pending = PendingCut {
+        cut: CommittedCut {
+            state: [0x5b; 16],
+            number,
+            group,
+        },
+        token: Some(*b"the next cut tok"),
+    };
+    for change in [BaseChange::Pending(pending), BaseChange::Advance(commit)] {
+        store.change_cache_base(change).expect("asked");
+        store
+            .cache_base_changed(true)
+            .expect("under way")
+            .expect("changed");
+    }
+    assert!(store.release_cut(number));
+}
+
+/// A fetch under way covers its chunk (#248's review, blocker 1): the
+/// channel's read of block X of chunk 5, never written, begins a fetch
+/// that object storage holds back; X is written, cut 2 taken, committed
+/// and released, its marks firm; a pass with the share at 0 must not
+/// evict chunk 5, for the fetch, once it ends, fills what was absent
+/// with the base it was begun on, which no longer holds X. X reads as
+/// written (R9).
+fn fetch_under_way(ev: u64) -> Result<(), String> {
+    const NEWER: [u8; 32] = [0xc2; 32];
+    let (mut rig, mut store, control) = committed(1001, ev);
+    let x = 5 * CHUNK + 100;
+    control.hold(true);
+    let mut buf = Buf::zeroed(1);
+    if store.read_volume(x, &mut buf).ok() != Some(false) {
+        return Err("the channel's read of X did not wait".into());
+    }
+    rig.write(&mut store, 1, x, 1, 0xAB);
+    super::cuts::group(&mut store, 10, 8, 80);
+    commit_as(&mut store, 2, 8, NEWER);
+    assert!(run(&mut store, 20, Op::Flush).result.is_ok());
+    set_share(&mut store, 0);
+    store.allow_cache_eviction(true);
+    // The fetch ends with the base it was begun on: object storage
+    // holds the new commit only after it.
+    control.hold(false);
+    for _ in 0..5 {
+        store.wait(&mut Vec::new(), Duration::from_millis(5));
+    }
+    rig.remote.commit(&rig.model);
+    rig.check(&mut store, "a fetch under way")
+}
+
+#[test]
+fn a_chunk_under_a_fetch_under_way_is_not_evicted() {
+    fetch_under_way(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_fetch_test_notices_a_chunk_evicted_under_a_fetch() {
+    assert!(fetch_under_way(EvictMutants::FETCH_EVICTED).is_err());
+}
+
+/// Tentative marks (#248's review, blocker 2). Chunks 1 to 6 are
+/// evicted, then filled again, no flush since: every mark of them is
+/// tentative. With no sync of the image under way, a write held by the
+/// bound goes on: a pass evicts a tentative chunk (ZFS sends no flush
+/// while its write is held). With a flush's sync of the image under way,
+/// a pass evicts no tentative chunk: the sync took their bits as they
+/// were when it began, and would make firm at its end a bit set again
+/// after the eviction, which it did not cover.
+fn tentative(ev: u64) -> Result<(), String> {
+    let mut done = Vec::new();
+    for syncing in [false, true] {
+        let (rig, mut store, _control) = committed(1101, ev);
+        set_share(&mut store, 0);
+        store.allow_cache_eviction(true);
+        if !present_of(&store, WRITTEN).is_empty() {
+            return Err(format!(
+                "evicted: present {:?}",
+                present_of(&store, WRITTEN)
+            ));
+        }
+        set_share(&mut store, 1 << 40);
+        rig.check(&mut store, "filled again")?;
+        if present_of(&store, WRITTEN) != [1, 2, 3, 4, 5, 6] {
+            return Err(format!("filled: present {:?}", present_of(&store, WRITTEN)));
+        }
+        if syncing {
+            rig.disk.hold_syncs_of(HOME_NAME);
+            store
+                .submit(Request {
+                    id: RequestId(1),
+                    op: Op::Flush,
+                })
+                .expect("submitted");
+            set_share(&mut store, 0);
+            store.allow_cache_eviction(true);
+            if present_of(&store, WRITTEN) != [1, 2, 3, 4, 5, 6] {
+                return Err(format!(
+                    "a sync under way: present {:?}",
+                    present_of(&store, WRITTEN)
+                ));
+            }
+            rig.disk.release_syncs();
+            if !answered(&mut store, &mut done, 1) {
+                return Err("the flush not answered".into());
+            }
+        } else {
+            let share = image(&store) + COUNTED / 2;
+            set_share(&mut store, share);
+            store.clock_mut().expect("a cache volume").stop_unarmed();
+            let first = 7 * CHUNK;
+            store
+                .submit(Request {
+                    id: RequestId(1),
+                    op: write_op(first, 64, 0x77),
+                })
+                .expect("submitted");
+            if !answered(&mut store, &mut done, 1) {
+                return Err(format!(
+                    "the held write not answered: {:?}, {:?}",
+                    store.space_figures(),
+                    store.evict_figures()
+                ));
+            }
+            if store.evict_figures().evicted <= 6 {
+                return Err(format!("no tentative chunk: {:?}", store.evict_figures()));
+            }
+        }
+        done.clear();
+        rig.check(&mut store, "tentative marks")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tentative_chunk_is_evicted_unless_a_sync_of_the_image_is_under_way() {
+    tentative(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_tentative_test_notices_each_defect_of_the_rule() {
+    for ev in [
+        EvictMutants::TENTATIVE_REFUSED,
+        EvictMutants::TENTATIVE_EVICTED,
+    ] {
+        assert!(tentative(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
+/// A chunk is counted once in a step (#248's review, blocker 3): the
+/// bits of chunks 3 to 6 set, those of 1 and 2 clear, a pass that needs
+/// three chunks evicts 1 and 2, clears the others' bits, and in the
+/// same step turns again: chunks 1 and 2, batched and not punched yet,
+/// are not counted again, and chunk 3 is evicted, down to 90 %.
+fn counted_once(ev: u64) -> Result<(), String> {
+    let (rig, mut store, _control) = committed(1201, ev);
+    store
+        .clock_mut()
+        .expect("a cache volume")
+        .clear_referenced();
+    for chunk in 3..=6 {
+        assert!(run(&mut store, chunk, read_op(chunk * CHUNK, 1))
+            .result
+            .is_ok());
+    }
+    let share = share_for(&store, 3);
+    set_share(&mut store, share);
+    store.allow_cache_eviction(true);
+    let f = store.evict_figures();
+    if f.evicted != 3
+        || present_of(&store, WRITTEN) != [4, 5, 6]
+        || image(&store) > share / 100 * 90
+    {
+        return Err(format!(
+            "{f:?}, present {:?}, image {} of {share}",
+            present_of(&store, WRITTEN),
+            image(&store)
+        ));
+    }
+    rig.check(&mut store, "counted once")
+}
+
+#[test]
+fn a_chunk_batched_in_a_step_is_counted_once() {
+    counted_once(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_count_test_notices_a_chunk_counted_twice() {
+    assert!(counted_once(EvictMutants::COUNTED_TWICE).is_err());
+}
+
+/// A step visits a bounded number of slots ([`super::evict::EVICT_VISITS`],
+/// here three): with eviction not allowed, a pass that the share at 0
+/// starts finds no candidate, and its turn of the table's slots is
+/// walked over several steps; the pass stays on until the whole turn
+/// is walked, then stops, once.
+fn visits_bounded(ev: u64) -> Result<(), String> {
+    let (_rig, mut store, _control) = committed(1301, ev);
+    store
+        .clock_mut()
+        .expect("a cache volume")
+        .set_visit_limit(3);
+    set_share(&mut store, 0);
+    store.poll(&mut Vec::new());
+    let f = store.evict_figures();
+    if (f.on, f.passes, f.evicted) != (true, 2, 0) {
+        return Err(format!("the first step: {f:?}"));
+    }
+    for _ in 0..10 {
+        store.poll(&mut Vec::new());
+    }
+    let f = store.evict_figures();
+    if (f.on, f.passes, f.evicted) != (false, 2, 0) {
+        return Err(format!("the turn: {f:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_step_visits_a_bounded_number_of_slots() {
+    visits_bounded(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_visit_test_notices_an_unbounded_step() {
+    assert!(visits_bounded(EvictMutants::VISITS_UNBOUNDED).is_err());
 }
