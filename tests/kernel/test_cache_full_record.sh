@@ -202,7 +202,17 @@ is "the course's hooks are set before the file system is made, the step after th
 # A mount that fails after the loop device is made: the cleanup still
 # takes the loop device and its file down.
 mkdir -p "$T/p/bin"
-printf '#!/bin/sh\necho "$*" >> %s/p/calls\necho /dev/loop9\n' "$T" > "$T/p/bin/losetup"
+# The fake loop device: attached at --find, listed by -j while attached,
+# detached by -d.
+cat > "$T/p/bin/losetup" <<EOF
+#!/bin/sh
+echo "\$*" >> $T/p/calls
+case "\$1" in
+    --find) touch $T/p/attached; echo /dev/loop9 ;;
+    -n) [ ! -e $T/p/attached ] || echo /dev/loop9 ;;
+    -d) rm -f $T/p/attached ;;
+esac
+EOF
 printf '#!/bin/sh\nexit 0\n' > "$T/p/bin/mkfs.ext4"
 printf '#!/bin/sh\nexit 32\n' > "$T/p/bin/mount"
 printf '#!/bin/sh\nexit 1\n' > "$T/p/bin/mountpoint"
@@ -213,8 +223,9 @@ chmod +x "$T/p/bin/"*
     rig_error() { echo "$*" > "$T/p/error"; [ -z "$AFTER_DETACH" ] || "$AFTER_DETACH"; exit 2; }
     full_pre cfull
 ) > /dev/null
-is "a mount that fails: the rig's error, and the file system's file and loop device taken down" \
-    "$(grep -c 'mounting /dev/loop9' "$T/p/error")|$([ -e "$T/p/fs.img" ] && echo left || echo gone)|$(grep -c -- '^-n -O NAME -j' "$T/p/calls")" "1|gone|2"
+is "a mount that fails: the rig's error, the loop device detached and its file removed" \
+    "$(grep -c 'mounting /dev/loop9' "$T/p/error")|$([ -e "$T/p/fs.img" ] && echo left || echo gone)|$(grep -c -- '^-d /dev/loop9$' "$T/p/calls")|$([ -e "$T/p/attached" ] && echo attached || echo detached)" \
+    "1|gone|1|detached"
 is "cache_check.py hands them to their check" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(c.FULL_COURSES)' "$HERE")" \
     "('cfull', 'cfullb', 'cfullu')"
