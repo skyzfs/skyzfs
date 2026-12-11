@@ -107,6 +107,7 @@ FULL_D=${CUT_FULL_D:-$((16 << 20))}
 FULL_FS_MB=${CUT_FULL_FS_MB:-512}
 FULL_ROOM=$((32 << 20))
 FULL_FILE_MB=4
+FULL_KICK_MB=8
 FULL_PACE_S=0.5
 FULL_FILES_MAX=80
 FULL_HOLD_S=10
@@ -232,7 +233,7 @@ full_writer_end() {
     touch "$WORK/writer.stop"
     for _i in $(seq 1 480); do kill -0 "$WRITER" 2>/dev/null || break; sleep 0.25; done
     if kill -0 "$WRITER" 2>/dev/null; then how=limit; rc=none; else wait "$WRITER" || rc=$?; fi
-    printf 'rc\t%s\nfiles\t%s\nended\t%s\n' "$rc" "$(grep -c . "$CDIR/files.tsv")" "$how" > "$CDIR/writer.tsv"
+    printf 'rc\t%s\nfiles\t%s\nended\t%s\n' "$rc" "$(grep -c "^w" "$CDIR/files.tsv")" "$how" > "$CDIR/writer.tsv"
     WRITER=""
 }
 # LABEL: `zpool sync` in the background; sync-LABEL.tsv when it returns.
@@ -315,16 +316,22 @@ full_until_free() {
     return 1
 }
 # K: every free byte of the file system taken at once, into fill-K and
-# fill-K.d; fill-K.txt says how many bytes. A `zpool sync` is begun as
-# soon as the fallocate returns, before the last bytes are taken by
-# direct writes, so that the pool's writes come before the timer's next
-# read (run 48757436246, arm64: cfullb's five tries with the sync begun
-# after the direct writes all saw the free-space hold alone).
+# fill-K.d; fill-K.txt says how many bytes. As soon as the fallocate
+# returns, before the last bytes are taken by direct writes, a file kK of
+# FULL_KICK_MB (its SHA-256 in files.tsv with the writer's) is written to
+# the pool and a `zpool sync` begun, in the background: allocating
+# writes come to the device at once, before the timer's next read. On
+# arm64 (run 48757436246) cfullb's five tries with a sync begun only after
+# the direct writes all saw the free-space hold alone, and on ubuntu-24.04
+# (run 48761383970) a sync with no file of its own took up to four tries.
 full_fill() {
-    local free
+    local free s tmp=$WORK/cfull-kick.tmp
+    head -c $((FULL_KICK_MB << 20)) /dev/urandom > "$tmp"
+    s=$(sha256sum < "$tmp")
+    printf 'k%s\t%s\n' "$1" "${s%% *}" >> "$CDIR/files.tsv"
     free=$(full_fs_free)
     [ "$free" -le $((256 << 10)) ] || fallocate -l $((free - (256 << 10))) "$FULL_MNT/fill-$1" 2>/dev/null || true
-    ( lim 600 zpool sync "$POOL" > /dev/null 2>&1 & )
+    ( { cp "$tmp" "$MNT/k$1" && lim 600 zpool sync "$POOL"; } > /dev/null 2>&1 & )
     "$DD" if=/dev/zero of="$FULL_MNT/fill-$1.d" bs=4096 oflag=direct status=none 2>/dev/null || true
     echo "$free" > "$CDIR/fill-$1.txt"
 }

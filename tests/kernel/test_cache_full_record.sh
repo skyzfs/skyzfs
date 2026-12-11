@@ -113,8 +113,8 @@ is "the course: the start's status, the poll, A, B, the writer's end, the next s
     "$(order_of full_course '^    (full_status s0|full_poll_start|if ! full_phase_a|if ! full_phase_b|full_writer_end|full_sync_bg final|lim 60 zpool status|export_pool|import_pool|full_digests|\[ "\$1" != complete \] \|\| full_agents|full_status end)')" \
     "full_status full_poll_start if full_writer_end full_sync_bg lim export_pool import_pool full_digests lim [ full_status export_pool "
 is "the tries of phase B end at the one with the ENOSPC line" "$(body_of full_course | grep -c 'tries.txt" \] || break')" 1
-is "the fill takes every byte: fallocate, a sync begun at once, then direct writes until it is full" \
-    "$(order_of full_fill '^    (\[ "\$free"|\( lim 600 zpool sync|"\$DD")')" '[ ( "$DD" '
+is "the fill takes every byte: the kick's digest kept, fallocate, the kick and a sync at once, then direct writes" \
+    "$(order_of full_fill '^    (printf|\[ "\$free"|\( \{ cp "\$tmp" "\$MNT/k\$1" && lim 600 zpool sync|"\$DD")')" 'printf [ ( "$DD" '
 is "the writer's pace is slower than the reserve a second (8 MiB/s against 48 MiB)" \
     "$( (load; awk -v p="$FULL_PACE_S" -v m="$FULL_FILE_MB" -v d="$FULL_D" 'BEGIN { print (m / p < 3 * d / 1048576) }') )" 1
 
