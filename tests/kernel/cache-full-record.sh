@@ -131,7 +131,14 @@ for r in $RECS; do
     fi
 done
 
-full_now() { date +%s%3N; }
+# The time in ms since the epoch, from bash's own clock and not date(1):
+# Ubuntu 26.04's date is uutils', whose `%3N` drops the zeros that lead
+# the nanoseconds (0.0691 s printed as 691 ms; uu_date 0.9.0 to 0.12.0),
+# so a time in the first 100 ms of a second read up to 900 ms late (run
+# 48887222597: the release mark 214069 written 214691, and a sync that
+# returned 566 ms after it judged 56 ms before it). EPOCHREALTIME has
+# six digits after its separator, which the locale names.
+full_now() { local t=${EPOCHREALTIME/[^0-9]/}; echo $((10#$t / 1000)); }
 # KEY: its value in the status on stdin.
 full_key() { sed -n "s/^$1 //p" | head -n 1; }
 # The file system's free bytes as an unprivileged writer has them.
