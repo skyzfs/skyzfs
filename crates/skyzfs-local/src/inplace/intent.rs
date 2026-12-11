@@ -453,6 +453,18 @@ impl IntentMap {
             .all(|region| self.is_set(&self.bits, region) && self.is_set(&self.durable, region))
     }
 
+    /// How many of the regions that blocks `first..first + count` touch
+    /// the map does not name: what a write there would add to the
+    /// since-cut regions (M3 notes, "M3.8: design note", item 1,
+    /// point 4.2: the write's own region counted if it is not named
+    /// yet).
+    pub(crate) fn unnamed_of(&self, first: u64, count: u64) -> u64 {
+        self.shape
+            .regions_of(first, count)
+            .filter(|&region| !self.is_set(&self.bits, region))
+            .count() as u64
+    }
+
     /// Name every region that blocks `first..first + count` touch: their
     /// pages are to be written and synced before a write there begins.
     pub(crate) fn set(&mut self, first: u64, count: u64) {

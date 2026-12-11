@@ -274,6 +274,7 @@ pub use state::{
     SLICE_ZERO_RUNS,
 };
 
+pub use space::{Hold, SpaceFigures};
 pub use start::{
     create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
     identity_of, lock, CutRegion, HoldCuts, OpenError, OpenOptions, Opened, Under, VolumeConfig,
@@ -623,6 +624,27 @@ impl Mutants {
     /// A change of the base is answered with no sync of the header
     /// (M3.1c).
     pub(crate) const CACHE_BASE_UNSYNCED: u128 = 1 << 106;
+    /// ENOSPC from a write of the image fails the volume, as before
+    /// M3.8 (step 3).
+    pub(crate) const ENOSPC_FAILS: u128 = 1 << 107;
+    /// The oldest held write is dropped when the lane is run again,
+    /// never answered (M3.8, step 3).
+    pub(crate) const HELD_LOST: u128 = 1 << 108;
+    /// A write is answered as written when it is held, and never
+    /// written (M3.8, step 3).
+    pub(crate) const HELD_ACKED: u128 = 1 << 109;
+    /// A write that allocates under the reserve is not held (M3.8,
+    /// step 3).
+    pub(crate) const RESERVE_IGNORED: u128 = 1 << 110;
+    /// A write of the fallback is held under the reserve, where it goes
+    /// into it (M3.8, step 3, Q2).
+    pub(crate) const FALLBACK_HELD: u128 = 1 << 111;
+    /// The free-space timer reads `fstatfs` and runs no held write
+    /// again (M3.8, step 3).
+    pub(crate) const TIMER_NOT_RETRYING: u128 = 1 << 112;
+    /// A release of a cut runs no held write again: they wait for the
+    /// timer (M3.8, step 3).
+    pub(crate) const RELEASE_NOT_RETRYING: u128 = 1 << 113;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -836,6 +858,9 @@ pub struct InPlace<D: Dir> {
     rings_unread: Vec<(u64, String)>,
     /// A `cache` volume's present map and fetch (`cache.rs`).
     cache: Option<cache::Cache<D::File>>,
+    /// The writes held for space, and the free space the timer read
+    /// (`space.rs`, M3.8 step 3).
+    space: space::Space,
     /// The test build's read held in the store (`hold.rs`).
     #[cfg(any(test, feature = "test-hooks"))]
     hold: hold::HoldRead,
@@ -1047,6 +1072,7 @@ impl<D: Dir> InPlace<D> {
         self.busy.clear();
         self.deferred.clear();
         self.held_early.clear();
+        self.drop_held();
     }
 }
 
@@ -1081,6 +1107,17 @@ impl<D: Dir> Drop for InPlace<D> {
             });
             let on_threads = self.pool.is_some() && !self.busy.is_empty();
             if !(on_threads || for_map || !self.deferred.is_empty()) {
+                break;
+            }
+            // What waits behind a write held for space (M3.8, step 3),
+            // and nothing else, is left undone with it, as a kill leaves
+            // it: the kernel hands both to the next server.
+            let stuck = !(on_threads || for_map)
+                && self
+                    .deferred
+                    .front()
+                    .is_some_and(|front| self.must_wait(&front.op));
+            if stuck {
                 break;
             }
             // Under the defect, a write that waited behind another is
@@ -1361,6 +1398,7 @@ impl<D: Dir> InPlace<D> {
             cuts_at_start: None,
             rings_unread: Vec::new(),
             cache: None,
+            space: space::Space::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             hold: hold::HoldRead::Off,
         };
@@ -1411,6 +1449,9 @@ impl<D: Dir> InPlace<D> {
         store.empty_cache().map_err(StartError::CacheKept)?;
         store.read_rings();
         store.set_up_io().map_err(StartError::Io)?;
+        // The free space before the first request, as the timer will
+        // read it (M3.8, step 3).
+        store.run_held();
         Ok(store)
     }
 
@@ -1723,6 +1764,7 @@ impl<D: Dir> InPlace<D> {
 
     fn complete(&mut self, id: RequestId, result: Result<(), BlkError>, buf: Option<Buf>) {
         self.cuts.ended(id);
+        self.space.completed(id);
         if let Some(number) = self.flushing.remove(&id) {
             if let Some(state) = &mut self.state {
                 if result.is_ok() {
@@ -1756,6 +1798,8 @@ impl<D: Dir> InPlace<D> {
             let buf = buffer_of(op);
             self.complete(id, Err(BlkError::Failed), buf);
         }
+        // And every write held for space.
+        self.fail_held();
         // And every read that waits for a fetch.
         self.run_reads();
         // And the test build's held read.
@@ -1810,18 +1854,7 @@ impl<D: Dir> InPlace<D> {
                 let buf = buffer_of(op);
                 self.complete(id, Err(BlkError::ReadOnly), buf);
             }
-            Op::Write { offset, data } => {
-                if !self.name_in_intent(offset, data.len() as u64) {
-                    return self.wait_for_intent(id, Op::Write { offset, data });
-                }
-                self.write(id, offset, data);
-            }
-            Op::WriteZeroes { offset, len } => {
-                if !self.name_in_intent(offset, len) {
-                    return self.wait_for_intent(id, Op::WriteZeroes { offset, len });
-                }
-                self.write_zeroes(id, offset, len);
-            }
+            op @ (Op::Write { .. } | Op::WriteZeroes { .. }) => self.execute_write(id, op),
             // Rule R6 lets a discarded block keep its content. The
             // discard still counts as a change for the flush behind
             // it: a flush after a client's change always syncs, so it
@@ -1834,6 +1867,30 @@ impl<D: Dir> InPlace<D> {
                 // not note it (`state.rs`): a cut holds the content.
                 self.complete(id, Ok(()), None)
             }
+        }
+    }
+
+    /// A write or a write-zeroes, come now or held and tried again: held
+    /// for free space where the check says so (`space.rs`), otherwise
+    /// begun once its regions' bits are durable in the intent map.
+    fn execute_write(&mut self, id: RequestId, op: Op) {
+        if self.held_for_space(&op) {
+            return self.hold(id, op, space::Hold::FreeSpace);
+        }
+        match op {
+            Op::Write { offset, data } => {
+                if !self.name_in_intent(offset, data.len() as u64) {
+                    return self.wait_for_intent(id, Op::Write { offset, data });
+                }
+                self.write(id, offset, data);
+            }
+            Op::WriteZeroes { offset, len } => {
+                if !self.name_in_intent(offset, len) {
+                    return self.wait_for_intent(id, Op::WriteZeroes { offset, len });
+                }
+                self.write_zeroes(id, offset, len);
+            }
+            op => self.execute(id, op),
         }
     }
 
@@ -1871,6 +1928,9 @@ impl<D: Dir> InPlace<D> {
         if after {
             let _ = self.note_change(offset, len);
         }
+        if self.holds_enospc(&written) {
+            return self.hold_enospc(id, Op::Write { offset, data });
+        }
         let result = self
             .mutated(written)
             .and_then(|()| self.marked(offset, len));
@@ -1905,6 +1965,9 @@ impl<D: Dir> InPlace<D> {
             return self.complete(id, Err(BlkError::Failed), None);
         }
         let zeroed = self.zero(offset, len);
+        if self.holds_enospc(&zeroed) {
+            return self.hold_enospc(id, Op::WriteZeroes { offset, len });
+        }
         let result = self.mutated(zeroed).and_then(|()| self.marked(offset, len));
         if result.is_ok() {
             self.cuts.zeroed(id);
@@ -2125,15 +2188,14 @@ impl<D: Dir> InPlace<D> {
             .map(|intent| intent.waiting_ranges())
             .into_iter()
             .flatten();
-        let mut busy = self.busy.values().copied().chain(waiting).peekable();
-        if busy.peek().is_none() {
-            return false;
-        }
+        let mut busy = self.busy.values().copied().chain(waiting);
         let (offset, len, write) = match op {
             Op::Read { offset, buf } => (*offset, buf.len() as u64, false),
             Op::Write { offset, data } => (*offset, data.len() as u64, true),
             Op::WriteZeroes { offset, len } => (*offset, *len, true),
             Op::Flush if self.mutants.has(Mutants::FLUSH_PASSES_WRITES) => return false,
+            // A write held for space is not waited for (N3): R7 covers
+            // what was acknowledged, and it is not.
             Op::Flush => return busy.any(|(_, _, write)| write),
             Op::Discard { .. } => return false,
         };
@@ -2141,7 +2203,9 @@ impl<D: Dir> InPlace<D> {
             return false;
         }
         let end = offset.saturating_add(len);
-        busy.any(|(from, to, busy_write)| (write || busy_write) && from < end && offset < to)
+        // A write held for space counts as a write on the threads.
+        busy.chain(self.space.ranges())
+            .any(|(from, to, busy_write)| (write || busy_write) && from < end && offset < to)
     }
 
     /// Execute `request` now, or let it wait behind what waits already
@@ -2219,6 +2283,12 @@ impl<D: Dir> InPlace<D> {
                 // Acknowledged already, under the defect.
                 let _ = self.mutated(result);
                 continue;
+            }
+            if let Some((offset, _, true)) = range.filter(|_| write && !self.failed) {
+                if self.holds_enospc(&result) {
+                    self.hold_enospc(id, Op::Write { offset, data: buf });
+                    continue;
+                }
             }
             let result = if write {
                 let result = self.mutated(result);
@@ -2467,6 +2537,7 @@ pub use hold::OnHold;
 pub(crate) mod intent;
 mod pool;
 pub(crate) mod present;
+mod space;
 pub use cache::{BaseChange, CacheFigures, TakenUp};
 pub use present::{PendingCut, PRESENT_NAME};
 mod start;
@@ -3767,9 +3838,16 @@ impl<D: Dir> InPlace<D> {
             // for what finds it after).
             return true;
         }
-        self.state
+        let released = self
+            .state
             .as_mut()
-            .is_some_and(|state| state.release(number))
+            .is_some_and(|state| state.release(number));
+        // A release runs the writes held for space again, without the
+        // timer (M3.8, item 1, point 6).
+        if !self.mutants.has(Mutants::RELEASE_NOT_RETRYING) {
+            self.run_held();
+        }
+        released
     }
 
     /// Cut `number` of this cut state, of group `group`, is committed in
