@@ -195,7 +195,26 @@ is "cut-record.sh sources the courses" "$(grep -c '^\. "\$HERE/cache-full-record
 is "record() sets them up before begin; cleanup takes the file system down last, after the detach" \
     "$(grep -c '^        cfull|cfullb|cfullu) full_pre "\$1" ;;$' "$CUT")$(sed -n '/^cleanup() {$/,/^}$/p' "$CUT" | grep -nE 'detach --dir|AFTER_DETACH" \] \|\||exit "\$rc"' | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' ')$(grep -c 'AFTER_END' "$CUT" "$SCRIPT" | awk -F: '{ s += $2 } END { print s }')" \
     '1lim [ exit 0'
-is "the course's step after the detach is the file system's taking down" "$(body_of full_pre | grep -c '^    AFTER_DETACH=full_fs_down$')" 1
+is "the course's hooks are set before the file system is made, the step after the detach its taking down" \
+    "$(order_of full_pre '^    (AT_CLEANUP=full_cleanup|AFTER_DETACH=full_fs_down|full_fs_up|zfs_tune)')" \
+    "AT_CLEANUP=full_cleanup AFTER_DETACH=full_fs_down full_fs_up zfs_tune "
+
+# A mount that fails after the loop device is made: the cleanup still
+# takes the loop device and its file down.
+mkdir -p "$T/p/bin"
+printf '#!/bin/sh\necho "$*" >> %s/p/calls\necho /dev/loop9\n' "$T" > "$T/p/bin/losetup"
+printf '#!/bin/sh\nexit 0\n' > "$T/p/bin/mkfs.ext4"
+printf '#!/bin/sh\nexit 32\n' > "$T/p/bin/mount"
+printf '#!/bin/sh\nexit 1\n' > "$T/p/bin/mountpoint"
+chmod +x "$T/p/bin/"*
+(
+    load; PATH=$T/p/bin:$PATH; FULL_IMG=$T/p/fs.img; FULL_MNT=$T/p/mnt
+    zfs_tune() { :; }
+    rig_error() { echo "$*" > "$T/p/error"; [ -z "$AFTER_DETACH" ] || "$AFTER_DETACH"; exit 2; }
+    full_pre cfull
+) > /dev/null
+is "a mount that fails: the rig's error, and the file system's file and loop device taken down" \
+    "$(grep -c 'mounting /dev/loop9' "$T/p/error")|$([ -e "$T/p/fs.img" ] && echo left || echo gone)|$(grep -c -- '^-n -O NAME -j' "$T/p/calls")" "1|gone|2"
 is "cache_check.py hands them to their check" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(c.FULL_COURSES)' "$HERE")" \
     "('cfull', 'cfullb', 'cfullu')"

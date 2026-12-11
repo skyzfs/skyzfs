@@ -172,11 +172,13 @@ full_fs_up() {
 # Before begin (record): the file system, the parameter, and for cfull
 # the volume's place on it (begin_daemon makes the volume at VOL).
 full_pre() {
+    # The hooks first: a mkfs, mount or tuning that fails still has the
+    # loop device and its file taken down by the cleanup.
+    AT_CLEANUP=full_cleanup
+    AFTER_DETACH=full_fs_down
     full_fs_up
     zfs_tune "$FULL_PARAM" "$FULL_D"
     [ "$1" != cfull ] || VOL=$FULL_MNT/vol
-    AT_CLEANUP=full_cleanup
-    AFTER_DETACH=full_fs_down
 }
 # The course's own cleanup (cut-record.sh's AT_CLEANUP): the poller, a
 # sync left, and the agent's two settings put back.
