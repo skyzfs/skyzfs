@@ -45,6 +45,7 @@ pub(super) fn source(snapshot: &str) -> Source {
         id: remote.id,
         snapshot: snapshot.into(),
         without_manifest: false,
+        bound: None,
     }
 }
 
@@ -1023,6 +1024,79 @@ fn a_source_of_no_whole_number_of_mib_is_refused_with_nothing_made() {
     assert!(world.objects(vol).is_empty());
 }
 
+/// A clone's bound under the least this node allows for the snapshot's
+/// size (M3.8, step 1) is refused once the size is read and before
+/// anything is pinned or made: no pin, nothing under the clone's name
+/// in the bucket, and the refusal is the bound's own ([`Unplaced::Bound`],
+/// exit 2 at the command), in the design note's words. A bound of
+/// exactly the least is placed.
+#[test]
+fn a_clone_bound_under_the_least_is_refused_before_the_pin_with_nothing_made() {
+    let world = World::new();
+    let dirty_data_max = 64 << 20;
+    let least = skyzfs_local::inplace::bound::least(SIZE, dirty_data_max);
+    let bounded = |bytes: u64| Source {
+        bound: Some(skyzfs_local::volume::Bound {
+            bytes,
+            dirty_data_max,
+        }),
+        ..source("t")
+    };
+    let remote = clone_remote("pg-bounded");
+    let under = least.total() - 1;
+    let words = crate::bound::under_least("clone", under, &least, dirty_data_max);
+    assert!(words.starts_with(&format!(
+        "skyzfsd clone: --bound {under} is under the least this node allows, {} bytes:",
+        least.total()
+    )));
+    let refused = block_on(place_checked(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &bounded(under),
+        Placing::MakeOrFind,
+    ))
+    .expect_err("refused");
+    assert_eq!(refused, Unplaced::Bound(words.clone()));
+    assert!(world.pins("t").is_empty());
+    assert!(world.objects(remote.id).is_empty());
+    // `place` says it in the same words.
+    let refused = block_on(place(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &bounded(under),
+    ))
+    .expect_err("refused");
+    assert_eq!(refused, words);
+    assert!(world.pins("t").is_empty());
+    assert!(world.objects(remote.id).is_empty());
+    // The command's path keeps it apart: the inner refusal, with the
+    // place not done.
+    let reached = Reached::default();
+    let refused = block_on(place_and_label(
+        world.store.clone(),
+        world.refs(),
+        (&remote, &bounded(under), Placing::MakeOrFind),
+        &reached.placed,
+    ));
+    assert_eq!(refused.map(|done| done.map(|_| ())), Ok(Err(words)));
+    assert!(!reached.placed.load(Ordering::Relaxed));
+    assert!(world.pins("t").is_empty());
+    assert!(world.objects(remote.id).is_empty());
+    // At exactly the least: made and pinned.
+    let made = block_on(place(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &bounded(least.total()),
+    ))
+    .expect("placed");
+    assert_eq!(made.placed, Placed::Made);
+    assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
+    assert!(!world.objects(remote.id).is_empty());
+}
+
 /// `create` refuses a name with no head under which a clone was begun,
 /// with nothing written; the clone's own command then takes it (D3 of
 /// #210's review).
@@ -1511,4 +1585,115 @@ fn a_place_that_only_finds_pins_and_makes_nothing() {
     );
     assert!(world.pins("t").is_empty(), "no pin is taken");
     assert_eq!(world.head(remote.id), Some(made.base));
+}
+
+/// `skyzfsd clone`'s own path with this bucket (M3.8, step 1, and the
+/// review of #241): the command for `cloning`, with the place and the
+/// labels as `skyzfsd clone` asks them ([`place_and_label`]), here.
+fn clone_here(world: &World, cloning: &crate::cli::Cloning) -> crate::commands::Output {
+    crate::commands::clone_placed(
+        cloning,
+        *b"0123456789abcdef",
+        None,
+        |remote, source, placing| {
+            let reached = Reached::default();
+            match block_on(place_and_label(
+                world.store.clone(),
+                world.refs(),
+                (remote, source, placing),
+                &reached.placed,
+            )) {
+                Ok(Ok(done)) => Ok(done),
+                Ok(Err(words)) => Err(NotCloned::Bound(words)),
+                Err(why) => Err(NotCloned::Refused(why)),
+            }
+        },
+    )
+}
+
+/// Every file in `dir`, by name, with its bytes.
+fn files_in(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .expect("the directory")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(entry.path()).expect("its bytes"))
+        })
+        .collect()
+}
+
+/// A bounded clone run again with its bound, through the real place,
+/// after this node's `zfs_dirty_data_max` was raised so that the least
+/// for the snapshot's size is now above that bound, is done (the lead's
+/// ruling for M3.8's ruling (3) and the note's item 4: a volume that
+/// ran before keeps running; the floor is checked where a clone is
+/// made, not on a run again): exit 0, its volume found as the same
+/// command left it, every file in its directory as it was (the volume
+/// file keeps the parameter it recorded), no pin added and nothing
+/// added under the clone's name in the bucket. A new clone with that
+/// bound on that node is refused with exit 2 and nothing made. Mutants:
+/// the bound checked on the find-only place; the find-only place given
+/// the bound with the parameter read now.
+#[test]
+fn a_bounded_clone_run_again_after_dirty_data_max_was_raised_is_done_as_it_was() {
+    use crate::cli::Exit;
+    let world = World::new();
+    let keep = tempfile::tempdir().expect("a directory");
+    let parameter = keep.path().join("zfs_dirty_data_max");
+    let gib: u64 = 1 << 30;
+    std::fs::write(&parameter, format!("{gib}\n")).expect("the parameter");
+    let bound = skyzfs_local::inplace::bound::least(SIZE, gib).total();
+    let asked = |dir: &str, name: &str| crate::cli::Cloning {
+        dir: keep.path().join(dir),
+        run_dir: keep.path().join("run"),
+        remote: clone_remote(name),
+        source: source("t"),
+        manifest_out: None,
+        kill_at: None,
+        bound: Some(bound),
+        dirty_data_max: parameter.clone(),
+    };
+    let first = asked("volume", "pg-bounded");
+    let made = clone_here(&world, &first);
+    assert_eq!(made.exit, Exit::Done, "{}", made.err);
+    assert!(made.out.contains("(made)"), "{}", made.out);
+    let before = files_in(&first.dir);
+    let objects = world.objects(first.remote.id);
+    assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
+
+    // The parameter doubled: the bound is now under the least.
+    std::fs::write(&parameter, format!("{}\n", 2 * gib)).expect("the parameter");
+    let raised = skyzfs_local::inplace::bound::least(SIZE, 2 * gib).total();
+    assert!(bound < raised, "{bound} {raised}");
+
+    let again = clone_here(&world, &first);
+    assert_eq!(again.exit, Exit::Done, "{}", again.err);
+    assert!(
+        again.out.contains("found as the same command left it"),
+        "{}",
+        again.out
+    );
+    assert_eq!(files_in(&first.dir), before, "the directory was changed");
+    let volume = skyzfs_local::volume::Volume::read(
+        &skyzfs_local::fs::FsDir::new(&first.dir).expect("the directory"),
+    )
+    .expect("its file");
+    assert_eq!(
+        volume.bound,
+        Some(skyzfs_local::volume::Bound {
+            bytes: bound,
+            dirty_data_max: gib
+        })
+    );
+    assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
+    assert_eq!(world.objects(first.remote.id), objects);
+
+    // A new clone with that bound on this node: exit 2, nothing made.
+    let other = asked("other", "pg-other");
+    let refused = clone_here(&world, &other);
+    assert_eq!(refused.exit, Exit::Usage, "{refused:?}");
+    assert!(refused.err.contains("Nothing was made"), "{}", refused.err);
+    assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
+    assert!(world.objects(other.remote.id).is_empty());
 }

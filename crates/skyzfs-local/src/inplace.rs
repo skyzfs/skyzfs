@@ -275,9 +275,9 @@ pub use state::{
 };
 
 pub use start::{
-    create, create_cache, create_cache_given, create_zero_filled, identity_of, lock, CutRegion,
-    HoldCuts, OpenError, OpenOptions, Opened, Under, VolumeConfig, DEFAULT_READ_AHEAD,
-    MAX_READ_AHEAD,
+    create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
+    identity_of, lock, CutRegion, HoldCuts, OpenError, OpenOptions, Opened, Under, VolumeConfig,
+    DEFAULT_READ_AHEAD, MAX_READ_AHEAD,
 };
 
 /// Defects, for the tests that show each rule is tested.
@@ -2433,6 +2433,7 @@ impl<D: Dir> InPlace<D> {
     }
 }
 
+pub mod bound;
 mod cache;
 mod cuts;
 #[cfg(test)]

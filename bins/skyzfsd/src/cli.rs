@@ -4,7 +4,8 @@
 //! skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
 //!                [--endpoint URL --bucket BUCKET --volume NAME]
 //! skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
-//!                --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
+//!                --from SOURCE --snapshot T [--bound BYTES] [--manifest-out PATH] [--without-manifest]
+//!                [--run-dir DIR]
 //! skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]
 //! skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--kernel-has-async-delete]
 //!                [--queues 1] [--depth N] [--io-threads N] [--hold-cuts]
@@ -40,7 +41,8 @@
 //! - `create --base-pattern SEED`: a base that is not zeros;
 //! - `create --cache-of-head` (with `--endpoint --bucket --volume`): a
 //!   `cache` volume whose base is that volume's head in object storage,
-//!   which uploads to it (M3.1c's rigs);
+//!   which uploads to it (M3.1c's rigs), and with it `--bound BYTES`,
+//!   the bound of that `cache` volume, as `clone` takes it (M3.8);
 //! - `serve --fail-log-after N`: the volume fails, as after a failed
 //!   sync of its image, once N requests that change it are completed:
 //!   writes, write-zeroes and discards. Reads and flushes do not count.
@@ -141,7 +143,8 @@ pub const USAGE: &str = "usage:
   skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
                  [--endpoint URL --bucket BUCKET --volume NAME]
   skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
-                 --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
+                 --from SOURCE --snapshot T [--bound BYTES] [--manifest-out PATH]
+                 [--without-manifest] [--run-dir DIR]
   skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]
   skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
@@ -166,7 +169,7 @@ pub const USAGE: &str = "usage:
 /// the module documentation). The kernel rig reads this list to see
 /// what a build takes (`serve --help`, a usage error, prints it).
 pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
-  skyzfsd create ... [--base-pattern SEED] [--cache-of-head]
+  skyzfsd create ... [--base-pattern SEED] [--cache-of-head [--bound BYTES]]
   skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]
                  (manifest with --manifest-out only)
   skyzfsd delete ... [--kill-at lease|head|superblock|clone-base|pins]
@@ -265,7 +268,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       given a place later.
 
   skyzfsd clone --dir DIR --endpoint URL --bucket BUCKET --volume NAME
-                --from SOURCE --snapshot T [--manifest-out PATH] [--without-manifest] [--run-dir DIR]
+                --from SOURCE --snapshot T [--bound BYTES] [--manifest-out PATH]
+                [--without-manifest] [--run-dir DIR]
       Make the volume NAME in object storage a clone of the snapshot T
       that the volume SOURCE in the same bucket published, and a cache
       volume of it in DIR (as create makes DIR) that serve serves by
@@ -316,6 +320,20 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       the size, the volume's id and identity, NAME, the snapshot's
       commit, and the pool's transaction group of the cut it was
       published from.
+      --bound BYTES gives the cache volume a bound: the most bytes on
+      this node's flash it may hold, its image, the copies of held cuts
+      and its state together. It is recorded in DIR with the node's
+      zfs_dirty_data_max, read from
+      /sys/module/zfs/parameters/zfs_dirty_data_max (a clone with
+      --bound refuses with status 1, naming that file, where it cannot
+      be read). BYTES must be at least the least this node allows for
+      the clone's size: 3 x zfs_dirty_data_max rounded up to whole
+      4 MiB regions, the copies' bound, the state's files and the
+      labels' 1 MiB. A bound under it is refused, once the snapshot's
+      size is read and before anything is pinned or made, with status 2
+      and the least in words. This version only records the bound: the
+      volume is served as one with no bound. Without --bound the volume
+      has none, and zfs_dirty_data_max is not read.
 
   skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]
       Delete the clone NAME of the volume SOURCE in object storage: its
@@ -711,6 +729,12 @@ pub struct Create {
     /// which it uploads to: for the rigs of M3.1c, until `clone` (M3.2)
     /// makes cache volumes from published snapshots.
     pub cache_of_head: bool,
+    /// Test hook `--bound BYTES`, with `--cache-of-head` only: the bound
+    /// of that `cache` volume, as `clone`'s ([`Cloning::bound`]).
+    pub bound: Option<u64>,
+    /// Where `zfs_dirty_data_max` is read, where `--bound` is given:
+    /// [`crate::bound::DIRTY_DATA_MAX`] (the tests give another file).
+    pub dirty_data_max: PathBuf,
 }
 
 /// `clone`: make a clone of a published snapshot, in object storage and
@@ -732,6 +756,15 @@ pub struct Cloning {
     /// Test hook `--kill-at STEP`: the step right after which the
     /// daemon kills itself, as `kill -9` would (`crate::clone::Step`).
     pub kill_at: Option<crate::clone::Step>,
+    /// `--bound BYTES`: the `cache` volume's bound (M3.8, step 1), not
+    /// checked here: the command reads `zfs_dirty_data_max` and gives
+    /// the bound with it to the place ([`crate::clone::Source::bound`]),
+    /// which refuses one under the least for the snapshot's size before
+    /// anything is pinned or made. `None`: unbounded (Q8).
+    pub bound: Option<u64>,
+    /// Where `zfs_dirty_data_max` is read, where `--bound` is given:
+    /// [`crate::bound::DIRTY_DATA_MAX`] (the tests give another file).
+    pub dirty_data_max: PathBuf,
 }
 
 /// `delete --clone`: delete a clone in object storage
@@ -1038,6 +1071,7 @@ const CREATE: &[Opt] = &[
     opt("--bucket", true, false),
     opt("--volume", true, false),
     opt("--cache-of-head", false, true),
+    opt("--bound", true, true),
 ];
 
 const DELETE: &[Opt] = &[
@@ -1060,6 +1094,7 @@ const CLONE: &[Opt] = &[
     opt("--snapshot", true, false),
     opt("--manifest-out", true, false),
     opt("--without-manifest", false, false),
+    opt("--bound", true, false),
     opt("--kill-at", true, true),
 ];
 
@@ -1409,6 +1444,14 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .into(),
                 ));
             }
+            let bound = given.number("--bound")?;
+            if bound.is_some() && !cache_of_head {
+                return Err(UsageError::Refused(
+                    "--bound is the bound of a cache volume: create takes it with \
+                     --cache-of-head only"
+                        .into(),
+                ));
+            }
             Ok(Command::Create(Create {
                 dir,
                 size,
@@ -1417,6 +1460,8 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 zero_fill: given.flag("--zero-fill"),
                 remote,
                 cache_of_head,
+                bound,
+                dirty_data_max: crate::bound::DIRTY_DATA_MAX.into(),
             }))
         }
         "clone" => {
@@ -1474,9 +1519,12 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     id: crate::remote::volume_id(from),
                     snapshot: snapshot.to_owned(),
                     without_manifest: given.flag("--without-manifest"),
+                    bound: None,
                 },
                 manifest_out,
                 kill_at,
+                bound: given.number("--bound")?,
+                dirty_data_max: crate::bound::DIRTY_DATA_MAX.into(),
             }))
         }
         "delete" => {
