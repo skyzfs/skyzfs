@@ -34,11 +34,24 @@
 #    unbounded clone with M (each refused with exit 2, naming both
 #    bounds, nothing changed).
 # 6. Serve 2 takes the device over and must come ready; its status
-#    (cache_under_floor 1). The pool is imported and a writer writes
-#    UNDER_WRITE_FACTOR x M in 4 MiB files rewritten in turn (UNDER_FILES
-#    of them, so the pool does not fill), within UNDER_WORK_S; then the
-#    status, `zpool status -p`, the export and the uploader's rest. end()
-#    stops serve 2.
+#    (cache_under_floor 1). The pool is imported, object storage is
+#    taken down (CUT_S3_DOWN), and a writer writes UNDER_WRITE_FACTOR x M
+#    in 4 MiB files rewritten in turn (UNDER_FILES of them, so the pool
+#    does not fill), within UNDER_WORK_S; then the status and `zpool
+#    status -p` with the store still down, the store brought back
+#    (CUT_S3_UP), the export and the uploader's rest. end() stops serve
+#    2. The store is down for the work because a pass evicts what a
+#    committed cut holds (M3.8 step 4, the design note's item 1, point
+#    3): while the uploads commit, the passes keep the volume within its
+#    bound and the course would show nothing past it. With no commit,
+#    every region the writer touches is written since the last committed
+#    cut, none of it may be evicted, and once those regions pass the
+#    image's share the writes go past the bound by the fallback (point
+#    8, check 4.2): what the count's pin needs. Reads of absent blocks
+#    wait for the store (design §5.1); should the writer not have ended
+#    UNDER_DOWN_S after the store went down, the store is brought back
+#    then and work.tsv says so (its writes held are still the verdict
+#    at UNDER_WORK_S).
 #
 # Its files are in DIR/u:
 # - size.txt: the volume's size; dirty-0.txt, dirty-low.txt and
@@ -54,8 +67,11 @@
 #   run-LABEL.skipped: why a run was not made;
 # - start-K.txt (ready, `ended STATUS` or none), status-K.txt and
 #   serve-K.log: serve K;
-# - work.tsv (written, rc, ended yes|limit, seconds), work.log,
-#   status-work.txt, pool-status.txt, end-status.txt (the drain);
+# - work.tsv (written, rc, ended yes|limit, seconds, and store: `down`
+#   where the writer ended with the store down, `back N` where it was
+#   brought back N s into the work), work.log, store.tsv (down or up and
+#   the course's second, one a line) and store.log, status-work.txt,
+#   pool-status.txt, end-status.txt (the drain);
 # - sizes-a.txt, status-sizes.txt, sizes-b.txt (under_at_rest): the
 #   lengths of the volume's copies.img, present.map and intent.map, a
 #   status, and the lengths again;
@@ -91,6 +107,8 @@ UNDER_CASES="crprobe:create:probe:low:- clprobe:clone:probe:low:- clunder:clone:
 UNDER_WRITE_FACTOR=${CUT_UNDER_WRITE_FACTOR:-2}
 UNDER_FILES=16
 UNDER_WORK_S=${CUT_UNDER_WORK_S:-900}
+# How long the store stays down while the writer has not ended.
+UNDER_DOWN_S=${CUT_UNDER_DOWN_S:-300}
 UNDER_READY_S=120
 # How long under_at_rest waits between the lengths and the status: the
 # status is posted as the queue turns, at least once a second.
@@ -101,6 +119,7 @@ S3_LIST=${CUT_S3_LIST:-}
 for r in $RECS; do
     [ "$r" = cunder ] || continue
     [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
+    [ -n "$S3_DOWN" ] && [ -n "$S3_UP" ] || { echo "$r needs CUT_S3_DOWN and CUT_S3_UP" >&2; exit 64; }
 done
 
 # FILE: the bucket's listing into DIR/u/FILE, sorted, with FILE.rc; with
@@ -235,13 +254,34 @@ under_serve() {
     SERVE_PID=""
     return 1
 }
-# BYTES: a writer on the pool until it has written BYTES, in 4 MiB files
-# rewritten in turn and a sync every eighth; work.tsv says how it ended.
-# One that has not ended in UNDER_WORK_S is the course's verdict, and
-# the course ends there (the pool cannot be exported under it).
+# down|up: object storage taken down (CUT_S3_DOWN) or brought back
+# (CUT_S3_UP; nothing where it is not down), and the course's second in
+# store.tsv. The cleanup (end) brings back a store left down.
+under_store() {
+    case $1 in
+    down)
+        S3_IS_DOWN=1
+        bash -c "$S3_DOWN" >> "$CDIR/store.log" 2>&1 || rig_error "CUT_S3_DOWN failed: $(tail -n 2 "$CDIR/store.log")" ;;
+    up)
+        [ -n "$S3_IS_DOWN" ] || return 0
+        bash -c "$S3_UP" >> "$CDIR/store.log" 2>&1 || rig_error "CUT_S3_UP failed: $(tail -n 2 "$CDIR/store.log")"
+        S3_IS_DOWN="" ;;
+    *) rig_error "no store step $1" ;;
+    esac
+    printf '%s\t%s\n' "$1" "$SECONDS" >> "$CDIR/store.tsv"
+}
+# BYTES: object storage taken down, then a writer on the pool until it
+# has written BYTES, in 4 MiB files rewritten in turn and a sync every
+# eighth; work.tsv says how it ended. The store is brought back
+# UNDER_DOWN_S after it went down if the writer has not ended by then,
+# and stays down otherwise (the course brings it back). A writer that
+# has not ended in UNDER_WORK_S is the course's verdict, and the course
+# ends there (the pool cannot be exported under it).
 under_work() {
-    local want=$1 _i t0=$SECONDS how=yes rc=0
+    local want=$1 _i t0 how=yes rc=0 store=down
     rm -f "$CDIR/work-written.txt"
+    under_store down
+    t0=$SECONDS
     ( w=0; k=0
       while [ "$w" -lt "$want" ]; do
           k=$((k + 1))
@@ -252,10 +292,18 @@ under_work() {
       done
       zpool sync "$POOL" || exit 4 ) > "$CDIR/work.log" 2>&1 &
     WRITER=$!
-    for _i in $(seq 1 $((UNDER_WORK_S * 4))); do kill -0 "$WRITER" 2>/dev/null || break; sleep 0.25; done
+    for _i in $(seq 1 $((UNDER_WORK_S * 4))); do
+        kill -0 "$WRITER" 2>/dev/null || break
+        if [ "$store" = down ] && [ $((SECONDS - t0)) -ge "$UNDER_DOWN_S" ]; then
+            under_store up
+            store="back $((SECONDS - t0))"
+            log "$NAME: the writer had not ended $UNDER_DOWN_S s after the store went down: the store brought back"
+        fi
+        sleep 0.25
+    done
     if kill -0 "$WRITER" 2>/dev/null; then how=limit; else wait "$WRITER" || rc=$?; fi
-    printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\n' "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" \
-        "$rc" "$how" "$((SECONDS - t0))" > "$CDIR/work.tsv"
+    printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\n' \
+        "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$store" > "$CDIR/work.tsv"
     if [ "$how" = limit ]; then
         kill -9 "$WRITER" 2>/dev/null
         cache_verdict workload "the writer had not ended $UNDER_WORK_S s on, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written"
@@ -321,6 +369,7 @@ rec_cunder() {
     under_work $((least * UNDER_WRITE_FACTOR))
     timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$CDIR/status-work.txt" 2>&1 || true
     lim 60 zpool status -p "$POOL" > "$CDIR/pool-status.txt" 2>&1 || true
+    under_store up
     export_pool
     drain end-drain.txt idle 1
     cp "$RDIR/end-drain.txt" "$CDIR/end-status.txt"

@@ -228,6 +228,69 @@ is "at rest: the second read as the first, and the status between" \
     "$(cmp -s "$T/rest/sizes-a.txt" "$T/rest/sizes-b.txt" && echo same) $(cat "$T/rest/status-sizes.txt")" \
     "same cache_used_copies 8192"
 
+# The work with the store down: a writer that ends at once leaves the
+# store down for the course to bring back; one that has not ended
+# UNDER_DOWN_S after the store went down has it brought back then; a
+# writer not ended at UNDER_WORK_S is the verdict whatever the store.
+# FAST: the fake dd's seconds a file. Prints the calls of the store and
+# the course's verdicts and rig errors, then work.tsv's store and ended.
+work_with() { # FAST DOWN_S WORK_S
+    rm -rf "${T:?}/wk"; mkdir -p "$T/wk/u" "$T/wk/mnt"
+    (
+        RECS=""; UPLOAD=1
+        # shellcheck source=tests/kernel/cache-under-record.sh
+        . "$SCRIPT"
+        CDIR=$T/wk/u; MNT=$T/wk/mnt; POOL=p; NAME=cunder; S3_IS_DOWN=""
+        S3_DOWN="echo down >> $T/wk/calls"; S3_UP="echo up >> $T/wk/calls"
+        UNDER_DOWN_S=$2; UNDER_WORK_S=$3
+        log() { :; }
+        rig_error() { echo "rig_error $*" >> "$T/wk/calls"; exit 2; }
+        cache_verdict() { echo "verdict $1" >> "$T/wk/calls"; }
+        eval "dd() { sleep $1; }"
+        zpool() { :; }
+        under_work $((8 << 20))
+        echo "down:${S3_IS_DOWN:-no}" >> "$T/wk/calls"
+    ) > "$T/wk/out" 2>&1
+    printf '%s|%s|%s\n' "$(tr '\n' ' ' < "$T/wk/calls")" "$(sed -n 's/^store\t//p' "$T/wk/u/work.tsv")" \
+        "$(sed -n 's/^ended\t//p' "$T/wk/u/work.tsv")"
+}
+is "a writer that ends with the store down: the store left down, work.tsv says down" \
+    "$(work_with 0 30 60)" "down down:1 |down|yes"
+got=$(work_with 2 1 60)
+is "a writer not ended UNDER_DOWN_S after the store went down: the store brought back then" \
+    "${got%%|*}|$(cut -d'|' -f2 <<< "$got" | tr -d 0-9)|${got##*|}" "down up down:no |back |yes"
+is "... after UNDER_DOWN_S and before the writer ended" "$(sed -n 's/.*|back \([0-9]*\)|.*/\1/p' <<< "$got")" 1
+is "a writer not ended at UNDER_WORK_S: the verdict, with the store brought back first" \
+    "$(work_with 5 1 2 | cut -d'|' -f1)" "down up verdict workload rig_error the writer did not end in 2 s: writes held "
+is "the store's steps in store.tsv, with the course's second" \
+    "$(cut -f1 "$T/wk/u/store.tsv" | tr '\n' ' ')$(awk -F'\t' '$2 !~ /^[0-9]+$/' "$T/wk/u/store.tsv" | wc -l)" "down up 0"
+(
+    RECS=""; UPLOAD=1
+    # shellcheck source=tests/kernel/cache-under-record.sh
+    . "$SCRIPT"
+    CDIR=$T/wk/u; S3_IS_DOWN=""; S3_UP="echo up >> $T/wk/again"
+    under_store up
+)
+is "the store brought back where it is not down: nothing done" "$([ -e "$T/wk/again" ] && echo called || echo nothing)" nothing
+# VAR: cache-under-record.sh sourced for cunder with the store's two
+# commands given but VAR (none: both); its status.
+sourced_without() {
+    (
+        RECS="cunder"; UPLOAD=1; S3_DOWN=x; S3_UP=x
+        [ -z "$1" ] || eval "$1="
+        # shellcheck source=tests/kernel/cache-under-record.sh
+        . "$SCRIPT"
+    ) > /dev/null 2>&1 || return $?
+}
+for v in S3_DOWN S3_UP; do
+    rc=0; sourced_without "$v" || rc=$?
+    is "the course needs $v" "$rc" 64
+done
+rc=0; sourced_without "" || rc=$?
+is "... and starts with both" "$rc" 0
+is "the rig's workflow gives the store's commands" \
+    "$(grep -c 'CUT_S3_DOWN="docker stop minio"' "$HERE/../../.github/workflows/skyzfs-cache-rig.yml")$(grep -c "CUT_S3_UP='docker start minio" "$HERE/../../.github/workflows/skyzfs-cache-rig.yml")" 11
+
 # The course's order.
 is "the course: the seed, the value lowered and read back, the runs at it, then a serve of its own" \
     "$(order_of rec_cunder '^    (under_dirty dirty-(0|low)|clone_seed|zfs_tune|under_runs low|DAEMON_GONE=1)')" \
@@ -235,9 +298,13 @@ is "the course: the seed, the value lowered and read back, the runs at it, then 
 is "the raise between serve 1's stop and serve 2's start, read back, then the runs again, before serve 2" \
     "$(order_of rec_cunder '^    (if .*under_serve 1|    cache_stop 1|zfs_untune|under_dirty dirty-raised|under_runs raised|under_serve 2)')" \
     "if cache_stop zfs_untune under_dirty under_runs under_serve "
-is "after serve 2: the pool, the work, the status, zpool status, export, drain, the files at rest" \
-    "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|export_pool|drain|under_at_rest)')" \
-    "import_pool under_work timeout lim export_pool drain under_at_rest "
+is "after serve 2: the pool, the work, the status and zpool status with the store down, the store back, export, drain, the files at rest" \
+    "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|under_store|export_pool|drain|under_at_rest)')" \
+    "import_pool under_work timeout lim under_store export_pool drain under_at_rest "
+is "the store brought back once in the course, after the work" \
+    "$(body_of rec_cunder | grep -c '^    under_store up$')" 1
+is "the work takes the store down before its writer starts" \
+    "$(order_of under_work '^    (under_store down|\( w=0|WRITER=\$!)')" "under_store ( WRITER=\$! "
 is "at rest: the lengths, the status, the lengths again" \
     "$(order_of under_at_rest '^    (under_sizes|sleep|timeout 30)')" "under_sizes sleep timeout under_sizes "
 is "the work writes UNDER_WRITE_FACTOR times the bound served" \
