@@ -6,7 +6,7 @@
 //!
 //! - the **labels** ([`LABELS`], 1 MiB: the first and last chunk of the
 //!   image, 512 KiB each, which nothing evicts);
-//! - the **copies' bound** ([`super::state::default_bound`] of the size);
+//! - the **copies' bound** (`state::default_bound` of the size);
 //! - the **state**: the present map's file
 //!   (`present::Shape::file_len`, with a slot for each chunk, as
 //!   `present::Shape::for_volume` sizes it until the pooled maps), the
@@ -57,7 +57,7 @@ pub fn floor(dirty_data_max: u64) -> u64 {
 pub struct Least {
     /// The floor *F* ([`floor`]).
     pub floor: u64,
-    /// The copies' bound ([`super::state::default_bound`]).
+    /// The copies' bound (`state::default_bound`).
     pub copies: u64,
     /// The state: the present map, the intent map and the small files.
     pub state: u64,
