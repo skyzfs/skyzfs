@@ -952,7 +952,9 @@ pub enum KillAtEvict {
 
 /// `--plant NAME`: a rule of the holds or of eviction that the store
 /// breaks on purpose (M3.8, step 4c), so that a rig can show its check
-/// catches it (`skyzfs_local::inplace`'s `plant.rs`).
+/// catches it (`skyzfs_local::inplace`'s `plant.rs`). `no-fallback`,
+/// `no-evict` and `punch-first` are refused but on a `cache` volume
+/// whose file records a bound: they would change nothing elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plant {
     /// `hold-error`: a write that a hold (the bound's, free space's,

@@ -26,6 +26,12 @@
 //!   and punched in the image: a block reads as zeros
 //!   (`EvictMutants::PUNCH_BEFORE_PAGES`). A `cache` volume only. With
 //!   it the kill points come as `mark`, the punches, `page`, `sync`.
+//!
+//! `skyzfsd serve` also refuses the three of a `cache` volume on one
+//! whose file records no bound: no pass runs there and no write is held
+//! by a bound, so they would change nothing. `hold-error` and `no-wake`
+//! are taken there: the free-space and ENOSPC holds, and a release's
+//! run of the held writes, are there with no bound.
 
 use super::evict::EvictMutants;
 use super::{InPlace, Mutants};

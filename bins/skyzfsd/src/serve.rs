@@ -1091,8 +1091,11 @@ fn volume_of(serve: &Serve) -> Option<skyzfs_local::volume::Volume> {
 /// for any but a `cache` volume, and a `cache` volume with no place in
 /// object storage is refused: it has nowhere to read its base from.
 /// The test build's `--kill-at-evict` is refused for a `cache` volume
-/// whose file records no bound (M3.8, step 4c): it never evicts. All
-/// are refused before the store is opened or a device touched.
+/// whose file records no bound (M3.8, step 4c): it never evicts. So is
+/// its `--plant` of eviction or the bound (`no-evict`, `punch-first`,
+/// `no-fallback`): it would change nothing there, and a rig would read
+/// a pass of its check as a catch; the plants of the holds are taken.
+/// All are refused before the store is opened or a device touched.
 ///
 /// Where the base is read: the volume's own place (its file `remote`),
 /// at the commit its present map names. The design does not yet say
@@ -1101,6 +1104,15 @@ fn volume_of(serve: &Serve) -> Option<skyzfs_local::volume::Volume> {
 /// reads nothing the volume was not created with.
 fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
     let volume = volume_of(serve);
+    // The plants of eviction and the bound: they change nothing where no
+    // bound is, a `complete` volume or a `cache` one whose file records
+    // none. Those of the holds (`hold-error`, `no-wake`) change the
+    // free-space and ENOSPC holds too, which any volume takes.
+    let bound_plant = serve
+        .hooks
+        .plant
+        .map(plant_name)
+        .filter(|name| !matches!(*name, "hold-error" | "no-wake"));
     if volume.map(|volume| volume.policy) != Some(Policy::Cache) {
         if serve.read_ahead_kib.is_some() {
             return Err(format!(
@@ -1114,12 +1126,7 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
                 serve.dir.display()
             ));
         }
-        if let Some(name) = serve
-            .hooks
-            .plant
-            .map(plant_name)
-            .filter(|name| !matches!(*name, "hold-error" | "no-wake"))
-        {
+        if let Some(name) = bound_plant {
             return Err(format!(
                 "{} is not a cache volume: --plant {name} would change nothing",
                 serve.dir.display()
@@ -1127,12 +1134,21 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
         }
         return Ok(None);
     }
-    if serve.hooks.kill_at_evict.is_some() && volume.is_some_and(|volume| volume.bound.is_none()) {
-        return Err(format!(
-            "{} is a cache volume with no bound: no eviction will ever run, so \
-             --kill-at-evict would never be reached",
-            serve.dir.display()
-        ));
+    if volume.is_some_and(|volume| volume.bound.is_none()) {
+        if serve.hooks.kill_at_evict.is_some() {
+            return Err(format!(
+                "{} is a cache volume with no bound: no eviction will ever run, so \
+                 --kill-at-evict would never be reached",
+                serve.dir.display()
+            ));
+        }
+        if let Some(name) = bound_plant {
+            return Err(format!(
+                "{} is a cache volume with no bound: no eviction will ever run and no \
+                 write is held by a bound, so --plant {name} would change nothing",
+                serve.dir.display()
+            ));
+        }
     }
     let Some(remote) = crate::remote::read(&serve.dir)? else {
         return Err(format!(
@@ -3030,6 +3046,122 @@ mod tests {
                 assert!(refused.contains("no eviction will ever run"), "{refused}");
             }
         }
+    }
+
+    /// The fetch of `serve --plant name` on a `cache` volume with a
+    /// place, whose file records `bound`.
+    #[cfg(feature = "test-hooks")]
+    fn planted_on_a_cache_volume(
+        name: &str,
+        bound: Option<skyzfs_local::volume::Bound>,
+    ) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
+        use skyzfs_local::volume::Volume;
+        let volume = Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Cache,
+            bound,
+        };
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let fs = FsDir::new(dir).expect("a directory");
+        volume.create(&fs).expect("a volume file");
+        let remote =
+            crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
+        crate::remote::write(dir, &remote).expect("written");
+        fetch_of(&serving(dir, &format!("--plant {name}")))
+    }
+
+    /// A bound for [`planted_on_a_cache_volume`].
+    #[cfg(feature = "test-hooks")]
+    fn a_bound() -> Option<skyzfs_local::volume::Bound> {
+        Some(skyzfs_local::volume::Bound {
+            bytes: 1 << 30,
+            dirty_data_max: 1 << 20,
+        })
+    }
+
+    /// `serve --plant name` on a `cache` volume with no bound is
+    /// refused, naming the plant and the missing bound; with a bound it
+    /// is taken.
+    #[cfg(feature = "test-hooks")]
+    fn refused_with_no_bound(name: &str) {
+        let refused = planted_on_a_cache_volume(name, None)
+            .err()
+            .expect("a plant that changes nothing");
+        assert!(refused.contains(&format!("--plant {name}")), "{refused}");
+        assert!(refused.contains("cache volume with no bound"), "{refused}");
+        assert!(refused.contains("would change nothing"), "{refused}");
+        let served = planted_on_a_cache_volume(name, a_bound());
+        assert!(matches!(served, Ok(Some(_))), "{name} on a bounded volume");
+    }
+
+    /// `serve --plant name` on a `cache` volume is taken, with a bound
+    /// or without.
+    #[cfg(feature = "test-hooks")]
+    fn taken_with_or_without_a_bound(name: &str) {
+        for bound in [None, a_bound()] {
+            let served = planted_on_a_cache_volume(name, bound);
+            assert!(matches!(served, Ok(Some(_))), "{name}, bound {bound:?}");
+        }
+    }
+
+    /// `serve --plant no-evict` on a `cache` volume with no bound is
+    /// refused (M3.8, step 4c): no pass ever starts there, planted or
+    /// not, so a rig would read a pass of its check as a catch.
+    ///
+    /// Mutant: the refusal removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_evict_is_refused_on_a_volume_with_no_bound() {
+        refused_with_no_bound("no-evict");
+    }
+
+    /// `serve --plant punch-first` on a `cache` volume with no bound is
+    /// refused (M3.8, step 4c): there is no eviction whose order it
+    /// could break.
+    ///
+    /// Mutant: the refusal removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_punch_first_is_refused_on_a_volume_with_no_bound() {
+        refused_with_no_bound("punch-first");
+    }
+
+    /// `serve --plant no-fallback` on a `cache` volume with no bound is
+    /// refused (M3.8, step 4c): with no bound no write is past it, and
+    /// none is held by it.
+    ///
+    /// Mutant: the refusal removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_fallback_is_refused_on_a_volume_with_no_bound() {
+        refused_with_no_bound("no-fallback");
+    }
+
+    /// `serve --plant hold-error` on a `cache` volume with no bound is
+    /// taken (M3.8, step 4c): the free-space and ENOSPC holds it fails
+    /// are taken with no bound.
+    ///
+    /// Mutant: the plants of the holds refused with those of eviction.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_hold_error_is_taken_on_a_volume_with_no_bound() {
+        taken_with_or_without_a_bound("hold-error");
+    }
+
+    /// `serve --plant no-wake` on a `cache` volume with no bound is
+    /// taken (M3.8, step 4c): a release still runs the writes held for
+    /// free space or ENOSPC again, which the plant leaves to the timer.
+    ///
+    /// Mutant: the plants of the holds refused with those of eviction.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_wake_is_taken_on_a_volume_with_no_bound() {
+        taken_with_or_without_a_bound("no-wake");
     }
 
     /// Since M3.1c, a `cache` volume with a place in object storage is
