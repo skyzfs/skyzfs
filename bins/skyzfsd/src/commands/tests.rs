@@ -2226,6 +2226,238 @@ fn a_finished_clone_run_again_is_done_and_another_place_is_refused() {
     assert_eq!(crate::remote::read(&dir), Ok(Some(elsewhere)));
 }
 
+/// Every file in `dir`, by name, with its bytes: what a refusal must
+/// leave as it was.
+fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .expect("the directory")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(entry.path()).expect("its bytes"))
+        })
+        .collect()
+}
+
+/// A clone in `dir` made with `bound` (`None`: unbounded), the
+/// parameter read from `file`: done, its volume file as asked.
+fn clone_made_with(dir: &Path, run_dir: &Path, file: &Path, bound: Option<u64>) -> Cloning {
+    let asked = Cloning {
+        bound,
+        dirty_data_max: file.into(),
+        ..cloning(dir, run_dir, None)
+    };
+    let made = clone_placed(&asked, *b"0123456789abcdef", Some(BOOT), |_, _, _| {
+        Ok(cloned(Placed::Made, CLONE_SIZE))
+    });
+    assert_eq!(made.exit, Exit::Done, "{}", made.err);
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(dir).expect("the directory"))
+        .expect("its file");
+    assert_eq!(volume.bound.map(|bound| bound.bytes), bound);
+    asked
+}
+
+/// The same clone run again with `bound` (`None`: no `--bound`) and
+/// the parameter in `file`, into a directory that holds its volume. A
+/// refusal must come before the place in object storage, before the
+/// manifest and before anything is written.
+fn clone_again_with(asked: &Cloning, file: &Path, bound: Option<u64>, manifest: &Path) -> Output {
+    clone_with(
+        &Cloning {
+            bound,
+            dirty_data_max: file.into(),
+            manifest_out: Some(manifest.into()),
+            ..asked.clone()
+        },
+        *b"fedcba9876543210",
+        Some(BOOT),
+        |_, _, placing| {
+            assert_eq!(placing, Placing::FindOnly, "its record is here");
+            Ok(cloned(Placed::Found, CLONE_SIZE))
+        },
+        |_, _| panic!("the file remote was written again"),
+        |_| {},
+    )
+}
+
+/// The refusal of a clone run again with a bound that is not the one
+/// its volume was made with: exit 2, the two bounds, what to do, and
+/// nothing done (the lead's ruling on #241). Asserted whole here.
+fn other_bound(dir: &Path, recorded: &str, given: &str) -> String {
+    let shown = dir.display();
+    format!(
+        "skyzfsd: {shown} holds this clone's volume, made with {recorded}, and this command \
+         gives {given}: a clone's bound is set when its volume is made, and running the command \
+         again does not change it. Run it with {recorded} to take the volume as it is, or delete \
+         the clone (skyzfsd delete --clone ... --dir {shown}) and clone it again with {given}. \
+         Nothing was done\n"
+    )
+}
+
+/// A bounded clone run again with the bound its volume was made with is
+/// done, as any clone run again (M3.8, step 1; the lead's ruling on
+/// #241): its volume is found as the same command left it, and its
+/// volume file is not changed. The bound is the bytes given: a node
+/// whose `zfs_dirty_data_max` changed since keeps the parameter the
+/// volume file recorded.
+#[test]
+fn a_bounded_clone_run_again_with_its_bound_is_done_and_keeps_its_volume_file() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let file = parameter(keep.path());
+    let asked = clone_made_with(&dir, &run_dir, &file, Some(LEAST_8_MIB));
+    let before = files_in(&dir);
+    let doubled = keep.path().join("doubled");
+    std::fs::write(&doubled, b"2147483648\n").expect("written");
+    for file in [&file, &doubled] {
+        let manifest = keep.path().join("manifest");
+        let again = clone_again_with(&asked, file, Some(LEAST_8_MIB), &manifest);
+        assert_eq!(again.exit, Exit::Done, "{}", again.err);
+        assert!(
+            again.out.contains(&hex(b"0123456789abcdef"))
+                && again.out.contains("found as the same command left it"),
+            "{}",
+            again.out
+        );
+        assert_eq!(files_in(&dir), before, "the directory was changed");
+        std::fs::remove_file(&manifest).expect("the manifest was written out");
+    }
+}
+
+/// A bounded clone run again with another bound, larger or smaller, is
+/// refused with exit 2 before anything is placed (the lead's ruling on
+/// #241): the refusal names the bound recorded and the bound given, and
+/// says what to do; the volume file and every other file in the
+/// directory are as they were, the place in object storage is not asked
+/// for (no pin), the manifest is not written out and `remote` is not
+/// written again.
+#[test]
+fn a_bounded_clone_run_again_with_another_bound_is_refused_with_exit_2_and_nothing_done() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let file = parameter(keep.path());
+    let asked = clone_made_with(&dir, &run_dir, &file, Some(LEAST_8_MIB));
+    let before = files_in(&dir);
+    let manifest = keep.path().join("manifest");
+    for given in [LEAST_8_MIB + (4 << 20), LEAST_8_MIB - 1, 1] {
+        let again = clone_with(
+            &Cloning {
+                bound: Some(given),
+                dirty_data_max: file.clone(),
+                manifest_out: Some(manifest.clone()),
+                ..asked.clone()
+            },
+            *b"fedcba9876543210",
+            Some(BOOT),
+            not_placed,
+            |_, _| panic!("the file remote was written again"),
+            |_| {},
+        );
+        assert_eq!(again.exit, Exit::Usage, "{again:?}");
+        assert_eq!(again.exit.status(), 2);
+        assert_eq!(again.out, "");
+        assert_eq!(
+            again.err,
+            other_bound(
+                &dir,
+                &format!("--bound {LEAST_8_MIB}"),
+                &format!("--bound {given}")
+            )
+        );
+        assert_eq!(files_in(&dir), before, "{given}: the directory was changed");
+        assert!(!manifest.exists());
+    }
+}
+
+/// The two neighbours of a bound changed (the lead's ruling on #241): a
+/// bounded clone run again with no `--bound`, which would serve a
+/// bounded volume to a caller that thinks it unbounded, and an
+/// unbounded clone (volume file version 2) run again with a `--bound`,
+/// are refused the same way, exit 2 and nothing done.
+#[test]
+fn a_clone_run_again_with_a_bound_or_none_where_its_volume_has_none_or_one_is_refused() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let run_dir = keep.path().join("run");
+    let file = parameter(keep.path());
+    let manifest = keep.path().join("manifest");
+    let bounded = keep.path().join("bounded");
+    let unbounded = keep.path().join("unbounded");
+    let cases = [
+        (&bounded, Some(LEAST_8_MIB), None),
+        (&unbounded, None, Some(LEAST_8_MIB)),
+    ];
+    for (dir, made, given) in cases {
+        let asked = clone_made_with(dir, &run_dir, &file, made);
+        let before = files_in(dir);
+        let again = clone_with(
+            &Cloning {
+                bound: given,
+                dirty_data_max: file.clone(),
+                manifest_out: Some(manifest.clone()),
+                ..asked.clone()
+            },
+            *b"fedcba9876543210",
+            Some(BOOT),
+            not_placed,
+            |_, _| panic!("the file remote was written again"),
+            |_| {},
+        );
+        let said = |bound: Option<u64>| {
+            bound.map_or_else(|| "no --bound".to_string(), |b| format!("--bound {b}"))
+        };
+        assert_eq!(again.exit, Exit::Usage, "{again:?}");
+        assert_eq!(again.out, "");
+        assert_eq!(again.err, other_bound(dir, &said(made), &said(given)));
+        assert_eq!(files_in(dir), before, "the directory was changed");
+        assert!(!manifest.exists());
+    }
+    // Each run again as it was made is done.
+    for (dir, made) in [(&bounded, Some(LEAST_8_MIB)), (&unbounded, None)] {
+        let asked = cloning(dir, &run_dir, None);
+        let again = clone_again_with(&asked, &file, made, &manifest);
+        assert_eq!(again.exit, Exit::Done, "{}", again.err);
+        std::fs::remove_file(&manifest).expect("the manifest was written out");
+    }
+}
+
+/// `create --cache-of-head --bound` has no run again that takes a
+/// volume made: a directory that holds one is refused (exit 1, as any
+/// create into it), and its volume file, bound and all, is left as it
+/// was.
+#[test]
+fn create_cache_of_head_with_another_bound_into_its_volume_is_refused_and_keeps_its_bound() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let file = parameter(keep.path());
+    let asked = |bound| Create {
+        cache_of_head: true,
+        bound,
+        dirty_data_max: file.clone(),
+        ..placed_at(&dir, &run_dir)
+    };
+    let made = create_placed(&asked(Some(LEAST_8_MIB)), [1; 16], Some(BOOT), |_, _| {
+        Ok(Placed::Head([9; 32]))
+    });
+    assert_eq!(made.exit, Exit::Done, "{made:?}");
+    let before = files_in(&dir);
+    for bound in [Some(LEAST_8_MIB), Some(LEAST_8_MIB + (4 << 20)), None] {
+        let again = create_placed(&asked(bound), [2; 16], Some(BOOT), |_, _| {
+            Ok(Placed::Head([9; 32]))
+        });
+        assert_eq!(again.exit, Exit::Error, "{again:?}");
+        assert!(
+            again.err.contains("holds a volume already"),
+            "{}",
+            again.err
+        );
+        assert_eq!(
+            files_in(&dir),
+            before,
+            "{bound:?}: the directory was changed"
+        );
+    }
+}
+
 /// What a directory holds that this clone did not leave is refused by
 /// name, before the manifest, and left as it was: another clone's record
 /// with no volume (it was cut off there), another clone's volume and

@@ -133,8 +133,11 @@
 //! volume file records the bound and the parameter (version 3); the
 //! volume is served as an unbounded one in this step. With no `--bound`
 //! nothing is read, and the volume is unbounded, as before. A clone that
-//! finds its volume made by an earlier run of the command takes it with
-//! the bound that run recorded.
+//! finds its volume made by an earlier run of the command takes it only
+//! where that run's bound is the one given, `--bound` or none; another
+//! bound, or a bound on a volume made with none, or none on a volume
+//! made with one, is refused with exit 2 and nothing done, before the
+//! place, naming both (the lead's ruling on #241).
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -1348,8 +1351,10 @@ struct Here {
 /// or a volume of the log store. The last two are what the store
 /// refuses as well, but by then the record would have been written into
 /// a directory that the refusal says was left as it was (#210's review,
-/// N5). Each refusal says what to do, and none advises removing a
-/// directory that may hold another clone's volume (#210's review, N8).
+/// N5). This clone's volume made with another bound than the one given
+/// is refused too, with exit 2 ([`other_bound`]). Each refusal says
+/// what to do, and none advises removing a directory that may hold
+/// another clone's volume (#210's review, N8).
 fn look_here(path: &Path, remote: &Remote, source: &Source) -> Result<Looked, Output> {
     let shown = path.display();
     let name = &remote.name;
@@ -1430,6 +1435,7 @@ fn look_here(path: &Path, remote: &Remote, source: &Source) -> Result<Looked, Ou
             // which `finish_found` writes; it checks again one written
             // meanwhile.
             other_place(path, remote)?;
+            other_bound(path, volume.bound, source.bound)?;
             Ok(Looked::Volume {
                 there,
                 here: Here {
@@ -1441,6 +1447,36 @@ fn look_here(path: &Path, remote: &Remote, source: &Source) -> Result<Looked, Ou
             })
         }
     }
+}
+
+/// Refuse to take the volume of this clone in `path`, made with the
+/// bound `recorded`, where the command gives another, `given` (`None`:
+/// no `--bound`, unbounded): a bound is set when the volume is made, and
+/// a run again neither changes it nor serves the volume as the caller
+/// did not ask (the lead's ruling on #241). The bound is its bytes: a
+/// `zfs_dirty_data_max` read otherwise now is no other bound. Exit 2,
+/// as a usage error, with nothing done: it comes before the place in
+/// object storage, so no pin.
+fn other_bound(path: &Path, recorded: Option<Bound>, given: Option<Bound>) -> Result<(), Output> {
+    let bytes = |bound: Option<Bound>| bound.map(|bound| bound.bytes);
+    if bytes(recorded) == bytes(given) {
+        return Ok(());
+    }
+    let said = |bound: Option<Bound>| {
+        bytes(bound).map_or_else(|| "no --bound".to_string(), |b| format!("--bound {b}"))
+    };
+    let (shown, recorded, given) = (path.display(), said(recorded), said(given));
+    Err(Output::said(
+        Exit::Usage,
+        "",
+        &format!(
+            "{shown} holds this clone's volume, made with {recorded}, and this command gives \
+             {given}: a clone's bound is set when its volume is made, and running the command \
+             again does not change it. Run it with {recorded} to take the volume as it is, or \
+             delete the clone (skyzfsd delete --clone ... --dir {shown}) and clone it again \
+             with {given}. Nothing was done"
+        ),
+    ))
 }
 
 /// Refuse a directory `path` that holds no volume, where a clone's
