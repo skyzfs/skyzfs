@@ -140,9 +140,11 @@
 //! place, naming both (the lead's ruling on #241). The same bound is
 //! not checked against the least again: the volume keeps the parameter
 //! its file recorded, and is taken whatever `zfs_dirty_data_max` is
-//! now (M3.8's ruling (3) and the note's item 4). A record with no
-//! volume holds no bound: the volume is made with the one given, which
-//! the place checks as for a new clone.
+//! now (M3.8's ruling (3) and the note's item 4); nor is the parameter
+//! read for it, so a run again that finds its volume needs none (the
+//! review of #241). A record with no volume holds no bound: the volume
+//! is made with the one given, which the place checks as for a new
+//! clone, with the parameter read as for one.
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -720,27 +722,15 @@ fn clone_with_blocks(
 ) -> Output {
     let shown = cloning.dir.display();
     let remote = &cloning.remote;
-    // The bound's parameter before anything (M3.8, step 1): the place
-    // checks the bound against the least for the snapshot's size, which
-    // only object storage gives, before anything is pinned or made.
-    let bound = match asked_bound(
-        cloning.bound,
-        &cloning.dirty_data_max,
-        "cloned",
-        &cloning.dir,
-    ) {
-        Ok(bound) => bound,
-        Err(output) => return output,
-    };
-    let source = &Source {
-        bound,
-        ..cloning.source.clone()
-    };
+    let source = &cloning.source;
     // Once the clone is in object storage, pinned, a failure says so, and
     // what takes it up again ([`Refusal`]).
     let kept =
         format!("The clone {remote} is in object storage, and the same command takes it again");
-    let looked = match look_here(&cloning.dir, remote, source) {
+    // The bound given is compared by its bytes with the one a volume
+    // found here records: the parameter is not needed for that, and is
+    // read only where a volume is to be made (below).
+    let looked = match look_here(&cloning.dir, remote, source, cloning.bound) {
         Ok(looked) => looked,
         Err(output) => return output,
     };
@@ -754,12 +744,10 @@ fn clone_with_blocks(
         // not checked again, so that a volume that ran before keeps
         // running whatever `zfs_dirty_data_max` is now (M3.8's ruling
         // (3) and the note's item 4; the review of #241).
+        // Nor is the parameter read: a run again that finds its volume
+        // needs none (the review of #241, step 1's leftover).
         Looked::Volume { there, here, size } => {
-            let found = &Source {
-                bound: None,
-                ..source.clone()
-            };
-            placed(place, (found, Placing::FindOnly), cloning, &kept).and_then(|(cloned, _)| {
+            placed(place, (source, Placing::FindOnly), cloning, &kept).and_then(|(cloned, _)| {
                 let (made, found) =
                     finish_volume(cloning, &cloned, &there, here, size, write, &reached)
                         .map_err(|refusal| refusal.said(remote))?;
@@ -773,6 +761,20 @@ fn clone_with_blocks(
             })
         }
         Looked::Nothing | Looked::Record(_) => (|| {
+            // The bound's parameter before anything is placed (M3.8,
+            // step 1): the place checks the bound against the least for
+            // the snapshot's size, which only object storage gives,
+            // before anything is pinned or made.
+            let bound = asked_bound(
+                cloning.bound,
+                &cloning.dirty_data_max,
+                "cloned",
+                &cloning.dir,
+            )?;
+            let source = &Source {
+                bound,
+                ..source.clone()
+            };
             // The write unit before anything is placed (#210's review,
             // N9, and the lead's ruling for M3.2f): a refusal of the
             // directory's file system leaves nothing anywhere.
@@ -1369,11 +1371,17 @@ struct Here {
 /// or a volume of the log store. The last two are what the store
 /// refuses as well, but by then the record would have been written into
 /// a directory that the refusal says was left as it was (#210's review,
-/// N5). This clone's volume made with another bound than the one given
-/// is refused too, with exit 2 ([`other_bound`]). Each refusal says
+/// N5). This clone's volume made with another bound than `bound`, the
+/// bytes given (`None`: no `--bound`), is refused too, with exit 2
+/// ([`other_bound`]). Each refusal says
 /// what to do, and none advises removing a directory that may hold
 /// another clone's volume (#210's review, N8).
-fn look_here(path: &Path, remote: &Remote, source: &Source) -> Result<Looked, Output> {
+fn look_here(
+    path: &Path,
+    remote: &Remote,
+    source: &Source,
+    bound: Option<u64>,
+) -> Result<Looked, Output> {
     let shown = path.display();
     let name = &remote.name;
     let file = path.join(CLONE);
@@ -1453,7 +1461,7 @@ fn look_here(path: &Path, remote: &Remote, source: &Source) -> Result<Looked, Ou
             // which `finish_found` writes; it checks again one written
             // meanwhile.
             other_place(path, remote)?;
-            other_bound(path, volume.bound, source.bound)?;
+            other_bound(path, volume.bound.map(|recorded| recorded.bytes), bound)?;
             Ok(Looked::Volume {
                 there,
                 here: Here {
@@ -1468,20 +1476,19 @@ fn look_here(path: &Path, remote: &Remote, source: &Source) -> Result<Looked, Ou
 }
 
 /// Refuse to take the volume of this clone in `path`, made with the
-/// bound `recorded`, where the command gives another, `given` (`None`:
-/// no `--bound`, unbounded): a bound is set when the volume is made, and
+/// bound of `recorded` bytes, where the command gives another, `given`
+/// (`None`: no `--bound`, unbounded): a bound is set when the volume is made, and
 /// a run again neither changes it nor serves the volume as the caller
 /// did not ask (the lead's ruling on #241). The bound is its bytes: a
 /// `zfs_dirty_data_max` read otherwise now is no other bound. Exit 2,
 /// as a usage error, with nothing done: it comes before the place in
 /// object storage, so no pin.
-fn other_bound(path: &Path, recorded: Option<Bound>, given: Option<Bound>) -> Result<(), Output> {
-    let bytes = |bound: Option<Bound>| bound.map(|bound| bound.bytes);
-    if bytes(recorded) == bytes(given) {
+fn other_bound(path: &Path, recorded: Option<u64>, given: Option<u64>) -> Result<(), Output> {
+    if recorded == given {
         return Ok(());
     }
-    let said = |bound: Option<Bound>| {
-        bytes(bound).map_or_else(|| "no --bound".to_string(), |b| format!("--bound {b}"))
+    let said = |bytes: Option<u64>| {
+        bytes.map_or_else(|| "no --bound".to_string(), |b| format!("--bound {b}"))
     };
     let (shown, recorded, given) = (path.display(), said(recorded), said(given));
     Err(Output::said(
