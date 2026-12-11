@@ -71,6 +71,8 @@ class Course:
         w('verdicts.tsv', '')
         w('fs.txt', f'{40 << 30}\n')
         self.status('s0', image=0)
+        # A poll before the writer: a new state names every region (kept apart from the rows the tests edit).
+        self.pre = self.row(T0, image=0, since=SIZE)
         self.rows = []
         t = T0
         # The image fills to 95 % of the share; a pass takes it to 88 %; a write held by the bound for 300 ms
@@ -87,7 +89,7 @@ class Course:
                                       age=ex.get('age', 0)))
         self.write_poll()
         w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{3 * BOUND + 3 * MIB}\nrc\t0\nended\tyes\nseconds\t40\n'
-                      'stall\tnone\nrescued\tno\n')
+                      f'stall\tnone\nrescued\tno\nfirst\t4\nstart_ms\t{T0 + 500}\n')
         w('writer.err', '')
         w('files.tsv', ''.join(f'e{k % 4}\t{digest(k)}\t{k}\n' for k in range(1, 13)))
         w('digests.tsv', ''.join(f'e{k % 4}\t{digest(k)}\t{digest(k)}\n' for k in range(9, 13)))
@@ -126,7 +128,7 @@ class Course:
 
     def write_poll(self):
         text = '\t'.join(COLS) + '\n'
-        for r in self.rows:
+        for r in [self.pre] + self.rows:
             text += '\t'.join(str(r.get(c, '')) for c in COLS) + '\n'
         # A read that found no status: every column empty but the time.
         text += f'{self.rows[-1]["ms"] + 500}' + '\t' * (len(COLS) - 1) + '\n'
@@ -286,6 +288,18 @@ class Planted(unittest.TestCase):
     def test_the_since_cut_regions_over_the_share(self):
         self.c.edit_rows(3, cache_since_cut=SHARE + 4 * MIB)
         self.assertEqual(self.verdict('since_cut'), 'FAILED')
+
+    def test_the_since_cut_regions_over_the_share_before_the_writer_are_not_judged(self):
+        self.assertEqual(self.c.pre['cache_since_cut'], SIZE)
+        self.assertEqual(self.verdict('since_cut'), 'ok')
+
+    def test_no_first_commit(self):
+        with open(os.path.join(self.c.e, 'work.tsv')) as fh:
+            t = fh.read().replace('first\t4', 'first\tnone')
+        self.c.w('work.tsv', t)
+        self.assertEqual(self.verdict('first_commit'), 'FAILED')
+        self.c.w('work.tsv', t.replace('first\tnone\n', ''))
+        self.assertEqual(self.verdict('first_commit'), 'ERROR')
 
     def test_the_since_cut_regions_never_said(self):
         for i in range(len(self.c.rows)):

@@ -115,6 +115,8 @@ work_with() { # HANG_FROM RESCUE(yes|no) STALL_S WORK_S
         cache_verdict() { echo "verdict $1" >> "$T/w/calls"; }
         eval "evict_rescue() { echo rescue >> '$T/w/calls'; [ '$2' = no ] || touch '$T/w/rescued'; }"
         zpool() { :; }
+        evict_first_commit() { echo 3; }
+        EVICT_PACE_S=0
         eval "cp() {
             local n; n=\$(ls '$T/w/mnt' | wc -l)
             if [ \"\$n\" -ge $1 ]; then while [ ! -e '$T/w/rescued' ]; do sleep 0.2; done; fi
@@ -124,18 +126,42 @@ work_with() { # HANG_FROM RESCUE(yes|no) STALL_S WORK_S
         echo "rc $rc" >> "$T/w/calls"
     ) > "$T/w/out" 2>&1
     printf '%s|%s\n' "$(tr '\n' ' ' < "$T/w/calls" 2>/dev/null)" \
-        "$(awk -F'\t' '$1 ~ /^(ended|stall|rescued|rc)$/ { printf "%s=%s ", $1, ($1 == "stall" && $2 != "none" ? "N" : $2) }' "$T/w/e/work.tsv")"
+        "$(awk -F'\t' '$1 ~ /^(ended|stall|rescued|rc|first)$/ { printf "%s=%s ", $1, ($1 == "stall" && $2 != "none" ? "N" : $2) }' "$T/w/e/work.tsv")"
 }
-is "a writer that ends: work.tsv says so, no rescue" "$(work_with 99 yes 5 60)" "rc 0 |rc=0 ended=yes stall=none rescued=no "
+is "a writer that ends: work.tsv says so, no rescue" "$(work_with 99 yes 5 60)" "rc 0 |rc=0 ended=yes stall=none rescued=no first=3 "
 is "... each write's digest kept, the files rewritten in turn" \
     "$(cut -f1,3 "$T/w/e/files.tsv" | tr '\t\n' ': ')" "e1:1 e2:2 e3:3 e4:4 e5:5 e6:6 "
 is "... and each digest is the file's" \
     "$(cd "$T/w/mnt" && sha256sum e3 | cut -d' ' -f1)" "$(awk -F'\t' '$1 == "e3" { print $2 }' "$T/w/e/files.tsv")"
 is "a writer held: rescued once, and work.tsv says when" "$(work_with 2 yes 1 60)" \
-    "rescue rc 0 |rc=0 ended=yes stall=N rescued=yes "
+    "rescue rc 0 |rc=0 ended=yes stall=N rescued=yes first=3 "
 is "a writer held for good: a verdict, lost.txt, and the course ends" "$(work_with 2 no 1 4)" \
-    "rescue verdict workload rc 1 |rc=none ended=limit stall=N rescued=yes "
+    "rescue verdict workload rc 1 |rc=none ended=limit stall=N rescued=yes first=3 "
 is "... lost.txt says why" "$(grep -c 'had not ended 4 s on' "$T/w/e/lost.txt")" 1
+
+is "... and the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $2 ~ /^[0-9]{13}$/' "$T/w/e/work.tsv" | wc -l)" 1
+
+# The share from a status, and the wait for the first commit: a fake
+# status whose cache_since_cut falls under the share on its third read.
+share=$( (src; CDIR=$T; echo $((512 << 20)) > "$T/size.txt"
+          printf 'cache_bound %s\ncache_used_state %s\n' $((340 << 20)) $((3 << 20)) | evict_share) )
+is "the share: the bound less the copies' bound (256 MiB at least) and the state" "$share" $((81 << 20))
+first_with() { # READS-UNTIL-UNDER FIRST_S
+    rm -f "$T/reads"
+    cat > "$T/st-skyzfsd" <<EOF2
+#!/bin/bash
+echo x >> "$T/reads"; n=\$(wc -l < "$T/reads")
+printf 'cache_bound %s\ncache_used_state %s\n' $((340 << 20)) $((3 << 20))
+if [ "\$n" -ge $1 ]; then echo "cache_since_cut 4194304"; else echo "cache_since_cut 536870912"; fi
+EOF2
+    chmod +x "$T/st-skyzfsd"
+    (src; CDIR=$T; SKYZFSD=$T/st-skyzfsd; VOL=v; RUN=r; EVICT_FIRST_S=$2; sleep() { :; }; evict_first_commit)
+}
+is "the first commit seen once cache_since_cut is within the share" "$(first_with 3 10)|$(wc -l < "$T/reads")" "0|3"
+is "... none where it never is" "$(first_with 99 2)|$(wc -l < "$T/reads")" "none|4"
+is "the writer waits for the first commit, and a missing one is a verdict" \
+    "$(order_of evict_work '^    (first=\$\(evict_first_commit\)|\[ "\$first" != none \] \|\| cache_verdict first_commit|start_ms=|\( w=0)')" \
+    'first=$(evict_first_commit) [ start_ms=$(evict_now) ( '
 
 # The read-back: the last digest of each name; the seed's own sums kept.
 (

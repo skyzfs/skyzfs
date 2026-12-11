@@ -36,7 +36,9 @@
 #    naming the columns, then one row a read).
 # 5. The work: a writer of EVICT_WRITE_FACTOR x the bound, in 4 MiB files
 #    e0..e15 rewritten in turn, each one's SHA-256 kept, a `zpool sync`
-#    every eighth. Where the bytes written do not move for EVICT_STALL_S,
+#    after each (EVICT_SYNC_EVERY) and EVICT_PACE_S between files, once
+#    the first commit has cleared the since-cut regions that a new state
+#    names (up to EVICT_FIRST_S; a verdict where it does not). Where the bytes written do not move for EVICT_STALL_S,
 #    the writer is held: serve is killed with -9 and serve 2 (no plant)
 #    takes the device over, the held writes reissued to it (work.tsv
 #    says when); a writer not ended EVICT_WORK_S on is a verdict, and the
@@ -61,7 +63,8 @@
 # - poll.tsv; files.tsv (NAME SHA-256 K, one a write, the last of a name
 #   its content); writer.err; work.tsv (want, written, rc, ended yes or
 #   limit, seconds, stall: none or the second the writer was found held,
-#   rescued: no or yes);
+#   rescued: no or yes, first: the seconds the first commit took or none,
+#   start_ms: the writer's start);
 # - pool-status.txt (after the work's sync), digests.tsv (NAME WANT GOT),
 #   seed-read.sha256 and seed-snap.txt, scrub.rc, scrub-status.txt (after
 #   the scrub);
@@ -97,6 +100,17 @@ EVICT_POLL_S=1
 EVICT_STALL_S=${CUT_EVICT_STALL_S:-60}
 EVICT_WORK_S=${CUT_EVICT_WORK_S:-1200}
 EVICT_REST_S=2
+# The writer's pace: a `zpool sync` after every EVICT_SYNC_EVERY files and
+# EVICT_PACE_S between files. Unpaced (run 48889709417, 26.04-arm: about
+# 60 MB/s) the writer outran the uploads, the since-cut regions passed
+# the share and the writes went past the bound by the fallback, as the
+# design note's item 1, point 4.2 says they must: that is not this
+# course's premise, which is eviction while the uploads commit.
+EVICT_PACE_S=${CUT_EVICT_PACE_S:-0.25}
+EVICT_SYNC_EVERY=${CUT_EVICT_SYNC_EVERY:-1}
+# How long the course waits, before the writer, for the volume's first
+# commit to clear the since-cut regions a new state names (all of them).
+EVICT_FIRST_S=${CUT_EVICT_FIRST_S:-300}
 # The status's keys the poller keeps, in its columns' order after ms.
 EVICT_KEYS="state cache_bound cache_used_image cache_used_copies cache_used_state cache_overshoot cache_overshoot_max cache_past_bound cache_hold cache_writes_held cache_writes_held_max cache_held_oldest_ms cache_since_cut cache_evictable cache_evicted cache_passes cache_fs_free cache_reserve upload_eviction upload_state"
 EVICT_POLL=""
@@ -188,12 +202,40 @@ evict_rescue() {
     SERVE_ARGS=()
     serve_start 2
 }
-# BYTES: the writer, until it has written BYTES; work.tsv says how it
-# ended. 1 where it had not ended EVICT_WORK_S on (a verdict, lost.txt).
+# The image's share of the bound, from a status on stdin: the bound less
+# the copies' bound (state::default_bound: the size / 256, 256 MiB at
+# least) and cache_used_state; nothing where a field is missing.
+evict_share() {
+    awk -v size="$(cat "$CDIR/size.txt")" '$1 == "cache_bound" { b = $2 } $1 == "cache_used_state" { s = $2 }
+        END { if (b == "" || s == "") exit; c = int(size / 256); if (c < 268435456) c = 268435456
+              v = b - c - s; print (v > 0 ? v : 0) }'
+}
+# Up to EVICT_FIRST_S for cache_since_cut to be within the share: a new
+# state names every region until its first cut is committed. The second
+# it took, or none, goes to work.tsv (first).
+evict_first_commit() {
+    local _i st share since t0=$SECONDS
+    for _i in $(seq 1 $((EVICT_FIRST_S * 2))); do
+        st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+        share=$(evict_share <<< "$st")
+        since=$(sed -n 's/^cache_since_cut //p' <<< "$st" | head -n 1)
+        if [ -n "$share" ] && [ -n "$since" ] && [ "$since" -le "$share" ]; then
+            echo $((SECONDS - t0)); return 0
+        fi
+        sleep 0.5
+    done
+    echo none
+}
+# BYTES: the writer, until it has written BYTES, once the first commit
+# has cleared the since-cut regions; work.tsv says how it ended. 1 where
+# it had not ended EVICT_WORK_S on (a verdict, lost.txt).
 evict_work() {
-    local want=$1 t0 deadline last=-1 last_t how=yes rc=0 stall=none rescued=no cur
+    local want=$1 t0 deadline last=-1 last_t how=yes rc=0 stall=none rescued=no cur first start_ms
     rm -f "$CDIR/work-written.txt"
     : > "$CDIR/files.tsv"
+    first=$(evict_first_commit)
+    [ "$first" != none ] || cache_verdict first_commit "cache_since_cut was not within the share $EVICT_FIRST_S s after serve 1 came ready, MinIO up: no first commit"
+    start_ms=$(evict_now)
     t0=$SECONDS; last_t=$t0; deadline=$((t0 + EVICT_WORK_S))
     ( w=0; k=0; tmp=$WORK/cevict-w.tmp
       while [ "$w" -lt "$want" ]; do
@@ -204,7 +246,8 @@ evict_work() {
           printf '%s\t%s\t%s\n' "$n" "${s%% *}" "$k" >> "$CDIR/files.tsv"
           w=$((w + (EVICT_FILE_MB << 20)))
           echo "$w" > "$CDIR/work-written.txt"
-          [ $((k % 8)) != 0 ] || zpool sync "$POOL" || { echo "zpool sync failed" >&2; exit 4; }
+          [ $((k % EVICT_SYNC_EVERY)) != 0 ] || zpool sync "$POOL" || { echo "zpool sync failed" >&2; exit 4; }
+          sleep "$EVICT_PACE_S"
       done
       zpool sync "$POOL" || { echo "zpool sync failed" >&2; exit 4; }
       rm -f "$tmp" ) > "$CDIR/work.log" 2> "$CDIR/writer.err" &
@@ -222,9 +265,9 @@ evict_work() {
         sleep 0.25
     done
     if kill -0 "$WRITER" 2>/dev/null; then how=limit; rc=none; else wait "$WRITER" || rc=$?; fi
-    printf 'want\t%s\nwritten\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstall\t%s\nrescued\t%s\n' "$want" \
-        "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$stall" "$rescued" \
-        > "$CDIR/work.tsv"
+    printf 'want\t%s\nwritten\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstall\t%s\nrescued\t%s\nfirst\t%s\nstart_ms\t%s\n' \
+        "$want" "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$stall" \
+        "$rescued" "$first" "$start_ms" > "$CDIR/work.tsv"
     [ "$how" = limit ] || { WRITER=""; return 0; }
     echo "the writer had not ended $EVICT_WORK_S s on (held at $stall s, rescued $rescued)" > "$CDIR/lost.txt"
     cache_verdict workload "$(cat "$CDIR/lost.txt")"

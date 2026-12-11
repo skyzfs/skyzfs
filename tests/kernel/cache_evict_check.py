@@ -36,7 +36,12 @@ serve 1's start to the end.
   status-rest.txt).
 - past_bound: cache_past_bound 0 at every poll and at rest: the fallback
   was never entered while the uploads commit.
-- since_cut: cache_since_cut at or under the share at every poll.
+- first_commit: before the writer, the volume's first commit cleared the
+  since-cut regions a new state names (all of them) within EVICT_FIRST_S,
+  MinIO up (work.tsv's first).
+- since_cut: cache_since_cut at or under the share at every poll from the
+  writer's start (work.tsv's start_ms; before it the new state names
+  every region).
 - held_by_bound: cache_writes_held_max above 0 (a write was held by the
   bound, and the workload line says it went on). ERROR where it is 0:
   the rig did not take the volume to its bound.
@@ -374,9 +379,21 @@ def judge_past_bound(rows, f, at_rest=True):
     return 'past_bound', 'ok', f'0 in {len(rows)} polls' + (' and at rest' if at_rest else '')
 
 
-def judge_since_cut(rows, size):
+def judge_first_commit(work):
+    if work is None or 'first' not in work:
+        return 'first_commit', 'ERROR', 'work.tsv does not say when the first commit cleared the since-cut regions'
+    if work['first'] == 'none':
+        return 'first_commit', 'FAILED', ('cache_since_cut was not within the share before the writer: no first '
+                                          'commit with MinIO up')
+    return 'first_commit', 'ok', f'within the share {work["first"]} s after serve 1 came ready'
+
+
+def judge_since_cut(rows, size, start_ms=None):
+    """since_cut at every poll from START_MS (the writer's start; None: every poll)."""
     seen, over = 0, []
     for r in rows:
+        if start_ms is not None and r['ms'] < start_ms:
+            continue
         c, s = counted(r), number(r.get('cache_since_cut'))
         if c is None or s is None:
             continue
@@ -600,7 +617,8 @@ def judge_pins(f, rep):
     rep.put(*judge_not_failed(rows, f))
     rep.put(*judge_used_bound(rows, bound))
     rep.put(*judge_past_bound(rows, f, f.text('lost.txt') is None))
-    rep.put(*judge_since_cut(rows, size))
+    rep.put(*judge_first_commit(work))
+    rep.put(*judge_since_cut(rows, size, number((work or {}).get('start_ms'))))
     rep.put(*judge_held_by_bound(rows, f))
     rep.put(*judge_hold_words(rows))
     rep.put(*judge_hold_held(rows))
