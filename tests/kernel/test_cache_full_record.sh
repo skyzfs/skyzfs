@@ -106,15 +106,15 @@ is "phase A: the ballast, the writer, the hold seen, its statuses around the syn
     "[ full_writer_start if full_mark full_status full_sync_bg sleep full_status full_sync_at_release full_mark rm full_sync_wait full_until_free full_status "
 is "phase B: the lane empty, the mark, the writer unpaced, the fill and a sync at once, the hold seen, the sync, the release after the look at it, paced again" \
     "$(order_of full_phase_b '^    (full_until_free|full_fill|\( lim 600 zpool sync|full_mark "b\$k-(fill|held|release)"|full_sync_bg|full_sync_at_release|rm -f|touch|full_sync_wait|full_status)')" \
-    "full_until_free full_mark rm full_fill ( full_mark full_status full_sync_bg full_status full_sync_at_release full_mark touch rm full_sync_wait full_until_free full_status "
+    "full_until_free full_mark rm full_fill full_mark full_status full_sync_bg full_status full_sync_at_release full_mark touch rm full_sync_wait full_until_free full_status "
 is "phase B's first rm unpaces the writer; the writer sleeps only while paced" \
     "$(body_of full_phase_b | grep -c '^    rm -f "\$WORK/cfull.pace"$')$(body_of full_writer_start | grep -c '\[ ! -e "\$WORK/cfull.pace" \] || sleep "\$FULL_PACE_S"')" 11
 is "the course: the start's status, the poll, A, B, the writer's end, the next sync, zpool status, export, import, digests, the agent" \
     "$(order_of full_course '^    (full_status s0|full_poll_start|if ! full_phase_a|if ! full_phase_b|full_writer_end|full_sync_bg final|lim 60 zpool status|export_pool|import_pool|full_digests|\[ "\$1" != complete \] \|\| full_agents|full_status end)')" \
     "full_status full_poll_start if full_writer_end full_sync_bg lim export_pool import_pool full_digests lim [ full_status export_pool "
 is "the tries of phase B end at the one with the ENOSPC line" "$(body_of full_course | grep -c 'tries.txt" \] || break')" 1
-is "the fill takes every byte: fallocate, then direct writes until it is full" \
-    "$(order_of full_fill '^    (\[ "\$free"|"\$DD")')" '[ "$DD" '
+is "the fill takes every byte: fallocate, a sync begun at once, then direct writes until it is full" \
+    "$(order_of full_fill '^    (\[ "\$free"|\( lim 600 zpool sync|"\$DD")')" '[ ( "$DD" '
 is "the writer's pace is slower than the reserve a second (8 MiB/s against 48 MiB)" \
     "$( (load; awk -v p="$FULL_PACE_S" -v m="$FULL_FILE_MB" -v d="$FULL_D" 'BEGIN { print (m / p < 3 * d / 1048576) }') )" 1
 

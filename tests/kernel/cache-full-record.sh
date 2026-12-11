@@ -315,11 +315,16 @@ full_until_free() {
     return 1
 }
 # K: every free byte of the file system taken at once, into fill-K and
-# fill-K.d; fill-K.txt says how many bytes.
+# fill-K.d; fill-K.txt says how many bytes. A `zpool sync` is begun as
+# soon as the fallocate returns, before the last bytes are taken by
+# direct writes, so that the pool's writes come before the timer's next
+# read (run 48757436246, arm64: cfullb's five tries with the sync begun
+# after the direct writes all saw the free-space hold alone).
 full_fill() {
     local free
     free=$(full_fs_free)
-    [ "$free" -le $((1 << 20)) ] || fallocate -l $((free - (1 << 20))) "$FULL_MNT/fill-$1" 2>/dev/null || true
+    [ "$free" -le $((256 << 10)) ] || fallocate -l $((free - (256 << 10))) "$FULL_MNT/fill-$1" 2>/dev/null || true
+    ( lim 600 zpool sync "$POOL" > /dev/null 2>&1 & )
     "$DD" if=/dev/zero of="$FULL_MNT/fill-$1.d" bs=4096 oflag=direct status=none 2>/dev/null || true
     echo "$free" > "$CDIR/fill-$1.txt"
 }
@@ -372,7 +377,6 @@ full_phase_b() {
     full_mark "b$k-fill"
     rm -f "$WORK/cfull.pace"
     full_fill "$k"
-    ( lim 600 zpool sync "$POOL" > /dev/null 2>&1 & )
     if ! full_until_held; then
         [ ! -s "$CDIR/lost.txt" ] || return 1
         full_status "b$k-1"
