@@ -48,7 +48,9 @@
 #    is above the reserve, so a write that comes before its next read
 #    passes the check and its direct write finds ENOSPC. Held (b1), a
 #    sync begun, FULL_HOLD_S (b2), the fill removed, the sync and the
-#    lane's end (b3). Tried FULL_TRIES times at most, until serve's
+#    lane's end (b3). The writer runs unpaced from the fill to the
+#    release, and a `zpool sync` is begun with the fill, so that writes
+#    come before the timer's next read. Tried FULL_TRIES times at most, until serve's
 #    standard error has the ENOSPC hold's line in the try (the timer can
 #    read the file system before any write comes: that try saw the
 #    free-space hold alone).
@@ -109,7 +111,7 @@ FULL_FILES_MAX=80
 FULL_HOLD_S=10
 FULL_SEE_S=60
 FULL_WAKE_S=60
-FULL_TRIES=3
+FULL_TRIES=5
 FULL_POLL_S=0.1
 FULL_IMG=$WORK/cfull-fs.img
 FULL_MNT=$WORK/cfull-fs
@@ -207,6 +209,7 @@ full_poll_stop() {
 # The writer on the pool, until WORK/writer.stop or FULL_FILES_MAX files.
 full_writer_start() {
     rm -f "$WORK/writer.stop"
+    touch "$WORK/cfull.pace"
     : > "$CDIR/files.tsv"
     (
         local k=0 s tmp=$WORK/cfull-w.tmp
@@ -216,7 +219,7 @@ full_writer_start() {
             s=$(sha256sum < "$tmp")
             cp "$tmp" "$MNT/w$k" || { echo "writing w$k failed" >&2; exit 3; }
             printf 'w%s\t%s\n' "$k" "${s%% *}" >> "$CDIR/files.tsv"
-            sleep "$FULL_PACE_S"
+            [ ! -e "$WORK/cfull.pace" ] || sleep "$FULL_PACE_S"
         done
     ) 2> "$CDIR/writer.err" &
     WRITER=$!
@@ -359,12 +362,18 @@ full_phase_b() {
     full_until_free || true
     sleep 2
     off=$(stat -c %s "$SERVE_LOG")
+    # The writer at full speed and a sync at once: writes come to the
+    # device before the timer's next read (run 48755121339: cfullu's three
+    # tries at the pace saw the free-space hold alone).
+    rm -f "$WORK/cfull.pace"
     full_fill "$k"
+    ( lim 600 zpool sync "$POOL" > /dev/null 2>&1 & )
     full_mark "b$k-fill"
     if ! full_until_held; then
         [ ! -s "$CDIR/lost.txt" ] || return 1
         full_status "b$k-1"
         full_mark "b$k-none"
+        touch "$WORK/cfull.pace"
         rm -f "$FULL_MNT/fill-$k" "$FULL_MNT/fill-$k.d"
         return 0
     fi
@@ -376,6 +385,7 @@ full_phase_b() {
     full_alive || return 1
     full_sync_at_release "b$k"
     full_mark "b$k-release"
+    touch "$WORK/cfull.pace"
     rm -f "$FULL_MNT/fill-$k" "$FULL_MNT/fill-$k.d"
     full_sync_wait "b$k"
     full_until_free || true

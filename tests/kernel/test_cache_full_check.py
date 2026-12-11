@@ -357,6 +357,23 @@ class PhaseA(Base):
         finally:
             shutil.rmtree(c2.rdir, ignore_errors=True)
 
+    def test_the_line_said_each_second(self):
+        # As #245 at 8a351ca5 does (run 48755121339): the timer runs the lane again, the lane is empty for a
+        # moment, and the first write held again says the line again. The count fails; the fields are read.
+        c2 = Course(self.kind)
+        try:
+            extra = free_line(c2.policy) * 10
+            c2.log.insert(2, extra)
+            shift = len(extra.encode())
+            c2.phases = [p if p.split('\t')[0] in ('a-begin', 'a-held') else
+                         '\t'.join(p.split('\t')[:2] + [str(int(p.split('\t')[2]) + shift)]) + '\n' for p in c2.phases]
+            c2.flush()
+            lines, _ = c2.lines()
+            self.assertEqual(lines['a_line'], 'FAILED')
+            self.assertEqual([lines[k] for k in ('a_line_policy', 'a_line_free', 'a_line_reserve')], ['ok'] * 3)
+        finally:
+            shutil.rmtree(c2.rdir, ignore_errors=True)
+
     def test_each_field_of_the_line(self):
         for key, line in (('a_line_policy', free_line('cache')),
                           ('a_line_free', free_line(free=F + 4096)),

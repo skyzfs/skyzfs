@@ -385,12 +385,15 @@ def judge_line_a(f, kind, floor, ph, rep):
     free = [m for m in (FREE_LINE.fullmatch(ln) for ln in lines) if m]
     if len(lines) != 1 or len(free) != 1:
         rep.put('a_line', 'FAILED', f'{len(lines)} lines of a hold in phase A, {len(free)} of the free-space hold\'s '
-                                    f'words, not one: {" | ".join(lines)[:400] or "none"}')
+                                    f'words, not one at the hold\'s first write: {" | ".join(lines)[:400] or "none"}')
+    else:
+        rep.put('a_line', 'ok', 'one line, the free-space hold\'s words')
+    # The fields are read from the first line of the free-space hold, whatever a_line says of the count.
+    if not free:
         for key in keys[1:]:
             rep.put(key, 'FAILED', 'no line of the free-space hold to read')
         return
     m = free[0]
-    rep.put('a_line', 'ok', 'one line, the free-space hold\'s words')
     want = POLICY[kind]
     rep.put('a_line_policy', *(('ok', want) if m['policy'] == want else ('FAILED', f'{m["policy"]}, not {want}')))
     fr, res = int(m['free']), int(m['reserve'])
