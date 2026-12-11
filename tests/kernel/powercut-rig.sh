@@ -89,6 +89,17 @@ for m in ublk_drv dm_log_writes dm_snapshot zfs; do modprobe "$m" 2>/dev/null ||
 dmsetup targets | grep -q '^log-writes' || need "no dm-log-writes target in this kernel"
 dmsetup targets | grep -q '^snapshot ' || need "no dm-snapshot target in this kernel"
 
+# The room for a volume's reserve (M3.8, tests/lib/skz-room.sh): the
+# daemon holds a write into a hole of the image while the file system
+# has less free than the floor F (3 x zfs_dirty_data_max), about 5 GB on
+# a hosted runner. This rig does not test the floor, so the lower disk
+# is made larger by F and a margin, and a disk still too small is the
+# rig's own error before anything is served, not a pool that hangs.
+# shellcheck source=tests/lib/skz-room.sh
+. "$HERE/../lib/skz-room.sh"
+LOWER_MB=$(skz_room_mb $((VOLUME_MB * 3)))
+ROOM_LINE=""
+
 LOWER_LOOP=""; LOG_LOOP=""; LOWER_MOUNTED=""; SERVE_PID=""; LW_UP=""
 # shellcheck disable=SC2317,SC2329 # the EXIT trap calls it
 cleanup() {
@@ -160,7 +171,7 @@ one_sync() {
 rm -rf "$REC_RUN" "$LOWER_MNT"
 mkdir -p "$LOWER_MNT"
 : > "$WORK/lower.img"
-truncate -s "$((VOLUME_MB * 3))M" "$WORK/lower.img"
+truncate -s "${LOWER_MB}M" "$WORK/lower.img"
 LOWER_LOOP=$(losetup --find --show --direct-io=on "$WORK/lower.img" 2>/dev/null || losetup --find --show "$WORK/lower.img")
 mkfs.xfs -q -f "$LOWER_LOOP"
 mount "$LOWER_LOOP" "$LOWER_MNT"; LOWER_MOUNTED=1
@@ -169,6 +180,10 @@ timeout 300 "$SKZ_NODEB" bucket --endpoint "$SKZ_S3_ENDPOINT" --bucket "$SKZ_S3_
 timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VOLUME_MB << 20)) --run-dir "$REC_RUN" \
     --endpoint "$SKZ_S3_ENDPOINT" --bucket "$SKZ_S3_BUCKET" --volume "$VOLNAME" > "$WORK/create.log" 2>&1 \
     || rig_error "skyzfsd create failed: $(tail -n 2 "$WORK/create.log")"
+rrc=0; skz_room_check "$LOWER_MNT" "$VOL/home.img" || rrc=$?
+ROOM_LINE="Lower disk of $LOWER_MB MiB; $SKZ_ROOM_LINE"
+[ "$rrc" = 0 ] || rig_error "$ROOM_LINE"
+log "$ROOM_LINE"
 umount "$LOWER_MNT"; LOWER_MOUNTED=""
 losetup -d "$LOWER_LOOP"; LOWER_LOOP=""
 cp --sparse=always "$WORK/lower.img" "$WORK/base.img"
@@ -243,4 +258,5 @@ python3 -I "$HERE/powercut_check.py" --work "$WORK/check" --out "$OUT" --log "$W
     --skyzfsd "$SKYZFSD" --volume vol --volume-name "$VOLNAME" --holder "$HOLDER" \
     --s3-data "$S3_DATA" --s3-frozen "$WORK/s3-frozen" --s3-down "$S3_DOWN" --s3-up "$S3_UP" \
     --pool-mnt "$PMNT" --budget "$BUDGET" || rc=$?
+[ ! -f "$OUT/summary.md" ] || printf '\n%s\n' "$ROOM_LINE" >> "$OUT/summary.md"
 exit "$rc"

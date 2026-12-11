@@ -53,32 +53,47 @@ The starts (SERVES):
   follows the raise: a daemon that refuses it is caught here.
 - under_floor_K: the status's cache_under_floor is 0 at serve 1 (at
   D_low; a daemon that always says 1 is caught) and 1 at serve 2.
-- figures_K: cache_bound, cache_dirty_data_max and cache_floor, where
-  the status has them, are the bound, the value the module read and the
-  floor from it. FIGURES_REQUIRED says whether one missing is FAILED or
+- figures_K: cache_bound, cache_dirty_data_max, cache_floor and
+  cache_reserve, where the status has them, are the bound, the value the
+  module read, the floor from it and the floor again. FIGURES_REQUIRED says whether one missing is FAILED or
   INFO.
-- start_line: serve 2's standard error has a line that names the bound,
-  the floor now, and the value now and at create (decimal bytes).
+- start_line: serve 2's standard error has the line of a start under
+  the floor (serve.rs's words), each field its own: the bound, the least
+  now, the floor now, the multiple 3, the value now and at create.
 
 The workload (serve 2):
 - workload: the writer wrote more than the bound and ended 0 within its
-  limit (ERROR where it wrote less: the rig's).
+  limit (ERROR where it wrote less, or where serve 2 came ready and there
+  is no work.tsv: the rig's). A start-K.txt missing while the volume made
+  at the least is there is ERROR too.
 - pool_clean: `zpool status -p` after it: ONLINE, no read, write or
   checksum errors, no known data errors.
 - past_bound (INFO): the status's figures of the bound after the work.
+- count: the count of step 2 (the note's item 2, N3) after the work and
+  after the export: cache_overshoot is the used bytes (cache_used_image
+  + cache_used_copies + cache_used_state) less the bound where above 0,
+  cache_overshoot_max is at least it and does not fall from the first
+  read to the second (a running most), and cache_hold is one of its
+  words (none, bound, free_space, enospc), not a number. ERROR, the
+  rig's, where the most is 0 after the work: the writer did not take
+  the volume past its bound by the count.
+- count_files: at rest after the export (sizes-a.txt, status-sizes.txt,
+  sizes-b.txt), cache_used_copies is copies.img's length,
+  cache_used_state present.map's and intent.map's lengths and 64 KiB,
+  and cache_reserve is cache_floor. ERROR where the lengths moved
+  between the two reads.
 - at_rest: after the export, the uploader came to rest (upload_state
   idle, no cut held).
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
-WAITING (the lead's ruling on #242): under_floor_1, under_floor_2 and
-start_line test what step 2 of M3.8 builds (the status v24 and the
-start's line), which #241 does not. They are judged word for word. They
-read WAITING only while not built: under_floor_K where serve K's status
-has no cache_under_floor, start_line where serve 2's status has none.
-Built and wrong (the values swapped, a value not 0 or 1, the key with no
-line) they are FAILED; met they read FAILED (the table is to be flipped
-on purpose by step 2's pull request); not judged with nothing FAILED,
-ERROR. The course exits 0 only with exactly those not built.
+WAITING: the table of pins whose daemon has not landed. It held
+under_floor_1, under_floor_2 and start_line until M3.8 step 2 (#243)
+built them; it is empty now, and they are required as any pin. A pin
+in the table reads WAITING only while not built (under_floor_K where
+serve K's status has no cache_under_floor, start_line where serve 2's
+status has none); built and wrong it is FAILED; met it reads FAILED
+(the table is flipped on purpose); not judged with nothing FAILED,
+ERROR.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -127,8 +142,10 @@ COPIES_DIVISOR = 256
 COPIES_MIN = 256 << 20
 # The status (version 24, step 2 of the note's item 6).
 UNDER_KEY = 'cache_under_floor'
-FIGURES = (('cache_bound', 'bound'), ('cache_dirty_data_max', 'dirty'), ('cache_floor', 'floor'))
-FIGURES_REQUIRED = False
+# The reserve is the floor (status.rs, version 24: cache_reserve).
+FIGURES = (('cache_bound', 'bound'), ('cache_dirty_data_max', 'dirty'), ('cache_floor', 'floor'),
+           ('cache_reserve', 'floor'))
+FIGURES_REQUIRED = True
 PAST_KEYS = ('cache_past_bound', 'cache_overshoot', 'cache_overshoot_max', 'cache_used_image',
              'cache_used_copies', 'cache_used_state', 'cache_hold', 'cache_writes_held_max', 'intent_named')
 
@@ -163,7 +180,8 @@ SERVES = {1: ('low', '0'), 2: ('raised', '1')}
 # What a bound-less run's bound is in the course's args and in the words.
 NONE = 'none'
 # The pins whose daemon has not landed (the lead's ruling on #242): KEY
-# -> the step that builds it. Such a pin is judged word for word. It
+# -> the step that builds it. Empty since step 2 (#243) built the three
+# it held (under_floor_1, under_floor_2, start_line). Such a pin is judged word for word. It
 # reads WAITING, and counts for nothing, only where what it reads is not
 # built at all (NOT_BUILT): under_floor_K where serve K's status has no
 # cache_under_floor, start_line where serve 2's status has none. Built
@@ -173,11 +191,7 @@ NONE = 'none'
 # and where it was not judged with nothing else FAILED, ERROR. The
 # course exits 0 only with exactly these not built and every other pin
 # met.
-WAITING = {
-    'under_floor_1': 'step 2',
-    'under_floor_2': 'step 2',
-    'start_line': 'step 2',
-}
+WAITING = {}
 # A judge's verdict for a pin whose key or line the daemon does not write
 # at all: WAITING where the table holds the pin, else FAILED.
 NOT_BUILT = 'NOT_BUILT'
@@ -487,7 +501,8 @@ def judge_raised(dirty0, low, raised):
 def judge_serve(k, start, st, bound, dirty):
     """start_K, under_floor_K, figures_K. START: start-K.txt (None: not run); ST: the status read then."""
     if start is None:
-        return [(f'start_{k}', 'INFO', 'not run')]
+        return [(f'start_{k}', 'ERROR', f'not run: no start-{k}.txt, while the volume made at the least was there '
+                                        f'to serve')]
     if start.strip() != 'ready':
         what = 'after zfs_dirty_data_max was raised past its bound' if SERVES[k][1] == '1' else 'at create\'s value'
         return [(f'start_{k}', 'FAILED', f'serve {k} {what} did not come ready: {cc.flat(start)}')]
@@ -523,16 +538,33 @@ def judge_serve(k, start, st, bound, dirty):
     return lines
 
 
+# The line a start under the floor says (serve.rs, under_floor_said), field
+# by field: each is held to its own value.
+START_LINE = re.compile(r'the bound (?P<bound>\d+) is under the least this node allows now, (?P<least>\d+) bytes: '
+                        r'the floor (?P<floor>\d+) is (?P<multiple>\d+) x zfs_dirty_data_max (?P<now>\d+) now, in '
+                        r'4 MiB regions \((?P<made>\d+) when the volume was made\)')
+
+
 def judge_start_line(log, bound, low, raised, built):
-    """start_line: a line of serve 2's standard error that names the bound, the floor now and both values.
-    BUILT: serve 2's status has cache_under_floor; without it, no line is NOT_BUILT."""
-    want = {bound, floor_of(raised), raised, low}
+    """start_line: a line of serve 2's standard error in the words of a start under the floor, whose fields
+    are each its own: the bound, the least now, the floor now, the multiple, the value now and the value at
+    create. The bound is the least at LOW (the volume made at it), so the least now is it with the floor now
+    for the floor then. BUILT: serve 2's status has cache_under_floor; without it, no line is NOT_BUILT."""
+    want = {'bound': bound, 'least': bound - floor_of(low) + floor_of(raised), 'floor': floor_of(raised),
+            'multiple': FLOOR_MULTIPLE, 'now': raised, 'made': low}
     for ln in (log or '').splitlines():
-        if want <= {int(x) for x in re.findall(r'\d+', ln)}:
-            return 'start_line', 'ok', cc.flat(ln)[:300]
+        m = START_LINE.search(ln)
+        if m is None:
+            continue
+        wrong = [f'{k} {m[k]}, not {v}' for k, v in want.items() if int(m[k]) != v]
+        if wrong:
+            return 'start_line', 'FAILED', f'{"; ".join(wrong)}: {cc.flat(ln)[:300]}'
+        return 'start_line', 'ok', cc.flat(ln)[:300]
     return 'start_line', 'FAILED' if built else NOT_BUILT, (
-        f'no line of serve 2\'s standard error names the bound {bound}, the floor {floor_of(raised)} and '
-        f'zfs_dirty_data_max {raised} and {low}' + ('' if built else f' (its status has no {UNDER_KEY})'))
+        'no line of serve 2\'s standard error says the bound is under the least this node allows now, '
+        f'with the floor and zfs_dirty_data_max now and when the volume was made (want '
+        + ', '.join(f'{k} {v}' for k, v in want.items()) + ')'
+        + ('' if built else f' (its status has no {UNDER_KEY})'))
 
 
 def read_work(text):
@@ -587,6 +619,89 @@ def judge_past(st):
     return 'past_bound', 'INFO', '; '.join(seen) if seen else 'no figure of the bound in the status'
 
 
+HOLD_WORDS = ('none', 'bound', 'free_space', 'enospc')
+COUNT_KEYS = ('cache_used_image', 'cache_used_copies', 'cache_used_state', 'cache_overshoot', 'cache_overshoot_max')
+
+
+def judge_count(work, end, bound):
+    """count: the count of step 2 in the status after the work (WORK) and after the export (END)."""
+    if not any(k in st for st in (work, end) for k in COUNT_KEYS + ('cache_hold',)):
+        return 'count', NOT_BUILT, 'the status has none of the count\'s keys (step 2)'
+    wrong, said = [], []
+    for when, st in (('after the work', work), ('after the export', end)):
+        missing = [k for k in COUNT_KEYS + ('cache_hold',) if k not in st]
+        if missing:
+            wrong.append(f'{when}: not in the status: {" ".join(missing)}')
+            continue
+        bad = [k for k in COUNT_KEYS if not st[k].isdigit()]
+        if bad:
+            wrong.append(f'{when}: not a number: ' + '; '.join(f'{k} {st[k]!r}' for k in bad))
+            continue
+        used = sum(int(st[k]) for k in COUNT_KEYS[:3])
+        over, most = int(st['cache_overshoot']), int(st['cache_overshoot_max'])
+        if over != max(used - bound, 0):
+            wrong.append(f'{when}: cache_overshoot {over}, not the used {used} less the bound {bound} '
+                         f'({max(used - bound, 0)})')
+        if most < over:
+            wrong.append(f'{when}: cache_overshoot_max {most} under cache_overshoot {over}')
+        if st['cache_hold'] not in HOLD_WORDS:
+            wrong.append(f'{when}: cache_hold {st["cache_hold"]!r}, not one of {"/".join(HOLD_WORDS)}')
+        said.append(f'{when}: used {used}, overshoot {over}, most {most}, hold {st["cache_hold"]}')
+    if not wrong and int(end['cache_overshoot_max']) < int(work['cache_overshoot_max']):
+        wrong.append(f'cache_overshoot_max fell from {work["cache_overshoot_max"]} after the work to '
+                     f'{end["cache_overshoot_max"]} after the export')
+    if wrong:
+        return 'count', 'FAILED', '; '.join(wrong)
+    if int(work['cache_overshoot_max']) == 0:
+        return 'count', 'ERROR', f'the writer did not take the volume past its bound by the count: {said[0]}'
+    return 'count', 'ok', '; '.join(said)
+
+
+STATE_FILES = ('copies.img', 'present.map', 'intent.map')
+
+
+def read_sizes(text):
+    """sizes-X.txt -> {file: length, or None where absent}, or None where the course left none."""
+    if text is None:
+        return None
+    out = {}
+    for ln in text.splitlines():
+        name, _, v = ln.partition(' ')
+        if name in STATE_FILES:
+            out[name] = int(v) if v.strip().isdigit() else None
+    return out if set(out) == set(STATE_FILES) else None
+
+
+def judge_count_files(a, st, b):
+    """count_files: the count at rest held to the files (status.rs, version 24): cache_used_copies is
+    copies.img's length, cache_used_state present.map's and intent.map's lengths and SMALL_FILES, and
+    cache_reserve is cache_floor. A: the lengths before the status ST; B: after it. A file absent counts 0."""
+    if a is None or b is None:
+        return 'count_files', 'ERROR', 'the course left no lengths of the volume\'s files (sizes-a.txt, sizes-b.txt)'
+    if a != b:
+        return 'count_files', 'ERROR', f'the files were not at rest: {a} before the status, {b} after'
+    keys = ('cache_used_copies', 'cache_used_state', 'cache_reserve', 'cache_floor')
+    if not any(k in st for k in keys):
+        return 'count_files', NOT_BUILT, 'the status has none of the count\'s keys (step 2)'
+    missing = [k for k in keys if not (st.get(k) or '').isdigit()]
+    if missing:
+        return 'count_files', 'FAILED', f'not in the status, or not a number: {" ".join(missing)}'
+    length = {k: v or 0 for k, v in b.items()}
+    state = length['present.map'] + length['intent.map'] + SMALL_FILES
+    wrong = []
+    if int(st['cache_used_copies']) != length['copies.img']:
+        wrong.append(f'cache_used_copies {st["cache_used_copies"]}, not copies.img\'s length {length["copies.img"]}')
+    if int(st['cache_used_state']) != state:
+        wrong.append(f'cache_used_state {st["cache_used_state"]}, not present.map {length["present.map"]} + '
+                     f'intent.map {length["intent.map"]} + {SMALL_FILES} = {state}')
+    if st['cache_reserve'] != st['cache_floor']:
+        wrong.append(f'cache_reserve {st["cache_reserve"]}, not cache_floor {st["cache_floor"]}')
+    if wrong:
+        return 'count_files', 'FAILED', '; '.join(wrong)
+    return 'count_files', 'ok', (f'copies {length["copies.img"]}, state {state} (present.map {length["present.map"]}, '
+                                 f'intent.map {length["intent.map"]}), reserve {st["cache_reserve"]}')
+
+
 def judge_rest(st):
     if st.get('upload_state') == 'idle' and st.get('cuts_held') == '0':
         return 'at_rest', 'ok', f'idle with no cut held after {st.get("seconds", "?")} s'
@@ -638,11 +753,16 @@ def judge_pins(rdir, rep):
     rep.put(*judge_start_line(cc.text(cdir, 'serve-2.log', must=False), bound, low, raised, UNDER_KEY in st))
     work_t = cc.text(cdir, 'work.tsv', must=False)
     if work_t is None:
-        rep.put('workload', 'INFO', 'not run')
+        rep.put('workload', 'ERROR', 'not run: no work.tsv after serve 2 came ready')
         return
     rep.put(*judge_work(read_work(work_t), bound))
     rep.put(*judge_pool(cc.text(cdir, 'pool-status.txt', must=False)))
-    rep.put(*judge_past(cc.read_status(cc.text(cdir, 'status-work.txt', must=False) or '')))
+    work_st = cc.read_status(cc.text(cdir, 'status-work.txt', must=False) or '')
+    rep.put(*judge_past(work_st))
+    rep.put(*judge_count(work_st, cc.read_status(cc.text(cdir, 'end-status.txt') or ''), bound))
+    rep.put(*judge_count_files(read_sizes(cc.text(cdir, 'sizes-a.txt', must=False)),
+                               cc.read_status(cc.text(cdir, 'status-sizes.txt', must=False) or ''),
+                               read_sizes(cc.text(cdir, 'sizes-b.txt', must=False))))
     rep.put(*judge_rest(cc.read_status(cc.text(cdir, 'end-status.txt'))))
 
 
