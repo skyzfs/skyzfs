@@ -982,3 +982,104 @@ fn the_space_programs_notice_each_defect_of_the_holds() {
         assert!(noticed, "mutant {mutant:#x} not noticed");
     }
 }
+
+/// `serve --plant hold-error` (M3.8, step 4c) on a `complete` volume: a
+/// write under the reserve, and one that meets ENOSPC, are held with
+/// the plant off; with it on each fails with the volume instead, as an
+/// ENOSPC did before step 3, and nothing is held. `None` where the
+/// write was held, else its answer.
+fn hold_error(plant: bool, hold: Hold, io: IoMode) -> Result<Option<Result<(), BlkError>>, String> {
+    let disk = created(84, 0);
+    let mut store = start_io(&disk, 0, false, io).map_err(|e| e.to_string())?;
+    if plant && !store.plant(Plant::HoldError) {
+        return Err("not planted".into());
+    }
+    match hold {
+        Hold::FreeSpace => {
+            store.set_dirty_data_max(Some(DIRTY));
+            disk.set_free(Some(RESERVE - 1));
+            store.space_timer();
+        }
+        _ => disk.fill_up(HOME_NAME),
+    }
+    let mut done = Vec::new();
+    submit(&mut store, 1, write_op(5, 0x55));
+    settle_for(&mut store, &mut done, 50);
+    let f = store.space_figures();
+    let answer = done.iter().find(|c| c.id.0 == 1).map(|c| c.result);
+    let held = (f.hold, f.writes_held) == (Some(hold), 1);
+    if held == answer.is_some() || store.is_failed() != answer.is_some() {
+        return Err(format!("{f:?}, {done:?}, failed {}", store.is_failed()));
+    }
+    Ok(answer)
+}
+
+#[test]
+fn the_plant_hold_error_fails_a_write_instead_of_holding_it() {
+    for hold in [Hold::FreeSpace, Hold::Enospc] {
+        for io in each_io() {
+            let what = format!("{hold:?} {io:?}");
+            assert_eq!(hold_error(false, hold, io), Ok(None), "{what}");
+            assert_eq!(
+                hold_error(true, hold, io),
+                Ok(Some(Err(BlkError::Failed))),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// `serve --plant no-wake` (M3.8, step 4c) on a `complete` volume: the
+/// release of [`released`] no longer runs the held write again; the
+/// timer's turn still does.
+#[test]
+fn the_plant_no_wake_leaves_a_write_held_past_a_release_to_the_timer() {
+    for io in each_io() {
+        let disk = created(85, 0);
+        let region = super::cuts::region();
+        let mut store = super::cuts::start_on(&disk, 0, &region, io);
+        assert!(store.plant(Plant::NoWake));
+        assert_eq!(store.planted(), [Plant::NoWake]);
+        write(&mut store, 5, 0x55).expect("written");
+        super::cuts::group(&mut store, 100, 7, 70);
+        let mut done = Vec::new();
+        disk.fill_up(HOME_NAME);
+        submit(&mut store, 1, write_op(9, 0x99));
+        until_held(&mut store, &mut done, 1);
+        disk.make_room();
+        assert!(store.release_cut(1), "{io:?}");
+        settle_for(&mut store, &mut done, 50);
+        assert!(done.is_empty(), "{io:?}: the release ran it: {done:?}");
+        store.space_timer();
+        assert!(answered(&mut store, &mut done, 1), "{io:?}: the timer");
+        assert!(done[0].result.is_ok(), "{io:?}: {done:?}");
+    }
+}
+
+/// The plants' names, as `serve --plant` takes them; the three of a
+/// `cache` volume plant nothing on a `complete` one.
+#[test]
+fn the_plants_are_named_and_those_of_a_cache_volume_refused_on_a_complete_one() {
+    let names: Vec<_> = Plant::ALL.iter().map(|plant| plant.name()).collect();
+    assert_eq!(
+        names,
+        [
+            "hold-error",
+            "no-fallback",
+            "no-evict",
+            "no-wake",
+            "punch-first"
+        ]
+    );
+    for plant in Plant::ALL {
+        assert_eq!(Plant::named(plant.name()), Some(plant));
+    }
+    assert_eq!(Plant::named("no-evict "), None);
+    assert_eq!(Plant::named("punch"), None);
+    let disk = created(86, 0);
+    let mut store = start_io(&disk, 0, false, IoMode::default()).expect("started");
+    for plant in Plant::ALL {
+        assert_eq!(store.plant(plant), !plant.cache_only(), "{plant:?}");
+    }
+    assert_eq!(store.planted(), [Plant::HoldError, Plant::NoWake]);
+}

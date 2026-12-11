@@ -1109,6 +1109,17 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
                 serve.dir.display()
             ));
         }
+        if let Some(name) = serve
+            .hooks
+            .plant
+            .map(plant_name)
+            .filter(|name| !matches!(*name, "hold-error" | "no-wake"))
+        {
+            return Err(format!(
+                "{} is not a cache volume: --plant {name} would change nothing",
+                serve.dir.display()
+            ));
+        }
         return Ok(None);
     }
     let Some(remote) = crate::remote::read(&serve.dir)? else {
@@ -1585,6 +1596,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         hold_in_store(&mut served, serve, Box::new(said_held));
         // The kill point inside an eviction (`--kill-at-evict`).
         kill_at_evict(&mut served, serve, crate::kill::evict_sigkill());
+        // The rule broken on purpose (`--plant`).
+        plant(&mut served, serve)?;
         served
     };
     // Its `publish` lines: the channel's and the uploader's, each on a
@@ -2181,6 +2194,47 @@ fn kill_at_evict<D: skyzfs_local::io::Dir>(
         Some(KillAtEvict::Punch(n)) => (EvictPoint::Punch, n),
     };
     served.kill_at_evict(point, n, die);
+}
+
+/// `--plant NAME`'s name, as the command line takes it.
+fn plant_name(plant: crate::cli::Plant) -> &'static str {
+    use crate::cli::Plant;
+    match plant {
+        Plant::HoldError => "hold-error",
+        Plant::NoFallback => "no-fallback",
+        Plant::NoEvict => "no-evict",
+        Plant::NoWake => "no-wake",
+        Plant::PunchFirst => "punch-first",
+    }
+}
+
+/// The test build's plant, as `--plant NAME` asks, if it does: the store
+/// breaks one rule of the holds or of eviction on purpose, from the
+/// start of serving (`skyzfs_local::inplace`'s `plant.rs`), and the
+/// daemon says so on standard error. A plant of a `cache` volume on a
+/// `complete` one is refused (`fetch_of` refuses it first).
+#[cfg(feature = "test-hooks")]
+fn plant<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+) -> Result<(), String> {
+    use skyzfs_local::inplace::Plant;
+    let Some(name) = serve.hooks.plant.map(plant_name) else {
+        return Ok(());
+    };
+    let Some(plant) = Plant::named(name) else {
+        return Err(format!("--plant {name}: no such plant in the store"));
+    };
+    if !served.plant(plant) {
+        return Err(format!(
+            "{} is not a cache volume: --plant {name} would change nothing",
+            serve.dir.display()
+        ));
+    }
+    crate::to_stderr(&format!(
+        "skyzfsd: test hook --plant {name}: planted, the store breaks this rule on purpose\n"
+    ));
+    Ok(())
 }
 
 /// What the daemon says when the store begins to hold the read of
@@ -2879,6 +2933,19 @@ mod tests {
                 .expect("a kill point never reached");
             assert!(refused.contains("--kill-at-evict"), "{refused}");
             assert!(refused.contains("not a cache volume"), "{refused}");
+            // The plants of eviction and the bound would change nothing
+            // there; those of the holds are served.
+            for name in ["no-fallback", "no-evict", "punch-first"] {
+                let refused = fetch_of(&serving(dir, &format!("--plant {name}")))
+                    .err()
+                    .expect("a plant that changes nothing");
+                assert!(refused.contains(&format!("--plant {name}")), "{refused}");
+                assert!(refused.contains("not a cache volume"), "{refused}");
+            }
+            for name in ["hold-error", "no-wake"] {
+                let served = fetch_of(&serving(dir, &format!("--plant {name}")));
+                assert!(matches!(served, Ok(None)), "{name}");
+            }
         }
 
         let keep = tempfile::tempdir().expect("a directory");
@@ -4335,6 +4402,77 @@ mod tests {
             let mut served = opened.start(None).expect("the start");
             kill_at_evict(&mut served, &serve, Box::new(|_| {}));
             assert_eq!(served.kill_at_evict_armed(), want, "{extra:?}");
+        }
+    }
+
+    /// `--plant NAME` plants the store's plant through `run`'s own
+    /// [`plant`], each of the five as named, on a `cache` volume; with
+    /// no `--plant` nothing is planted. On a `complete` volume the two
+    /// of the holds are planted and the three of a `cache` volume
+    /// refused. The store's tests (`skyzfs_local`'s
+    /// `inplace/tests/evict.rs` and `space.rs`, `the_plant_*`) show
+    /// what each changes.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_is_planted_as_asked() {
+        use skyzfs_local::inplace::{
+            create, create_cache, lock, OpenOptions, Opened, Plant, VolumeConfig,
+        };
+        use skyzfs_local::sim::SimDisk;
+        let keep = tempfile::tempdir().expect("a directory");
+        for cache in [true, false] {
+            for (extra, want) in [
+                ("", None),
+                ("--plant hold-error", Some(Plant::HoldError)),
+                ("--plant no-fallback", Some(Plant::NoFallback)),
+                ("--plant no-evict", Some(Plant::NoEvict)),
+                ("--plant no-wake", Some(Plant::NoWake)),
+                ("--plant punch-first", Some(Plant::PunchFirst)),
+            ] {
+                let serve = serving(keep.path(), extra);
+                let disk = SimDisk::new(1);
+                disk.set_write_unit(4096);
+                disk.set_page_size(4096);
+                disk.set_block_size(Some(4096));
+                let config = VolumeConfig {
+                    volume: *b"in-place volume.",
+                    size_mib: 1,
+                    base: skyzfs_blk::Base::Empty,
+                    write_unit: 4096,
+                };
+                if cache {
+                    create_cache(&disk, &config, [0xc0; 32]).expect("the volume");
+                } else {
+                    create(&disk, &config).expect("the volume");
+                }
+                let mut opened = Opened::open(
+                    disk.clone(),
+                    lock(&disk).expect("the lock"),
+                    OpenOptions::default(),
+                )
+                .map_err(|(e, _)| e)
+                .expect("the open");
+                if cache {
+                    let content: skyzfs_local::fetch::BaseContent =
+                        std::sync::Arc::new(|_, into: &mut [u8]| into.fill(0));
+                    let (fetch, _control) = skyzfs_local::fetch::FakeFetch::new(content);
+                    opened.serve_cache(Box::new(fetch), *b"the plants boot.");
+                }
+                let mut served = opened.start(None).expect("the start");
+                let planted = plant(&mut served, &serve);
+                let what = format!("{extra:?}, cache {cache}");
+                match want {
+                    Some(p) if !cache && p.cache_only() => {
+                        let refused = planted.expect_err(&what);
+                        assert!(refused.contains("not a cache volume"), "{what}: {refused}");
+                        assert_eq!(served.planted(), [], "{what}");
+                    }
+                    want => {
+                        planted.expect(&what);
+                        assert_eq!(served.planted(), Vec::from_iter(want), "{what}");
+                    }
+                }
+            }
         }
     }
 

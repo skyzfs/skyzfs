@@ -1018,7 +1018,9 @@ impl<D: Dir> InPlace<D> {
         if allowed {
             self.wake_pass();
             self.run_pass();
-            self.run_held();
+            if !self.mutants.has(super::Mutants::HELD_WOKEN_BY_TIMER_ONLY) {
+                self.run_held();
+            }
         }
     }
 

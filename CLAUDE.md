@@ -413,7 +413,14 @@ there, and the user decides when it merges.
   (SIGKILL inside the Nth eviction of a bounded `cache` volume, after its
   marks' clear, its page write or its map sync, or after the Nth chunk's
   punch, with one line on stderr), for a restart in the middle of an
-  eviction.
+  eviction. Since M3.8 step 4c it also has `serve --plant
+  hold-error|no-fallback|no-evict|no-wake|punch-first`, one rule of the
+  holds or of eviction broken on purpose so that a rig shows its check
+  catches it (a hold fails the write and the volume; no write goes past
+  the bound; no pass; a held write runs again only on the once-a-second
+  timer; the punch before the map's pages and sync, so `--kill-at-evict
+  punch:N` loses a block); the last three only on a `cache` volume, and
+  a default build refuses the option (exit 2).
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the
