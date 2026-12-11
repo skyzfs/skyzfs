@@ -233,5 +233,27 @@ is "the workflow runs both tests" \
     "$(grep -c 'python3 tests/kernel/test_cache_full_check.py -v' "$WF")$(grep -c 'bash tests/kernel/test_cache_full_record.sh' "$WF")" 11
 is "the workflow builds the agent from the daemon's source and hands it to the courses" \
     "$(grep -c 'cargo build --release --locked -p skyzfs-agent-cli' "$WF")$(grep -c 'CUT_AGENT="\$SKYZFS_AGENT"' "$WF")" 21
+# The three run on every pull request and dispatch with no recordings
+# (M3.8 step 4, #248): each is a word of the run step's default list,
+# and the input's description names that list.
+in_default() { # WORKFLOW -> one 1 or 0 per course, then the description's
+    local list c
+    list=$(sed -n 's/^ *read -r -a recs <<< "\${RECORDINGS:-\(.*\)}"$/\1/p' "$1")
+    for c in cfull cfullb cfullu; do
+        case " $list " in *" $c "*) printf 1 ;; *) printf 0 ;; esac
+    done
+    grep -c "description: \"courses separated by spaces: $list\. Empty: the thirteen\"" "$1"
+}
+is "the workflow's default list has cfull, cfullb and cfullu, and its description says so" "$(in_default "$WF")" 1111
+# Planted: a workflow whose default list lost one of them (each in turn),
+# and one whose description still calls them by name only.
+for c in cfull cfullb cfullu; do
+    sed "/^ *read -r -a recs <<< /s/ $c\([ }]\)/\1/" "$WF" > "$T/wf-$c.yml"
+    is "planted: $c dropped from the default list is caught" \
+        "$([ "$(in_default "$T/wf-$c.yml")" != 1111 ] && echo caught || echo missed)" caught
+done
+sed 's/cunder cfull cfullb cfullu\. Empty/cunder, and by name cfull cfullb cfullu. Empty/' "$WF" > "$T/wf-desc.yml"
+is "planted: a description that still names them by name only is caught" \
+    "$([ "$(in_default "$T/wf-desc.yml")" != 1111 ] && echo caught || echo missed)" caught
 
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
