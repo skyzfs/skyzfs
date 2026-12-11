@@ -151,7 +151,7 @@ class Dir:
         self.put('status-2.txt', status(2, step2))
         self.put('serve-1.log', 'serving device 0 (added)\n')
         self.put('serve-2.log', 'serving device 0 (taken over)\n' + step2 * start_line())
-        self.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t41\n')
+        self.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t41\nstore\tdown\n')
         self.put('status-work.txt', status(2, step2, WORK))
         self.put('pool-status.txt', POOL_OK)
         self.put('end-status.txt', 'seconds 4\n' + status(2, step2, END))
@@ -853,11 +853,20 @@ class PlantedStarts(Base):
         self.assertIn('did not take the volume past its bound', self.caught('count', 'ERROR')['count'][1])
 
     def test_writes_held(self):
-        self.d.put('work.tsv', f'written\t{M // 2}\nrc\t-\nended\tlimit\nseconds\t900\n')
+        self.d.put('work.tsv', f'written\t{M // 2}\nrc\t-\nended\tlimit\nseconds\t900\nstore\tback 300\n')
         self.assertIn('writes held', self.caught('workload')['workload'][1])
 
+    def test_the_store_brought_back_during_the_work(self):
+        """The writer ended after the course brought the store back: ok, and the line says when."""
+        self.d.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t340\nstore\tback 300\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['workload'], rc), ('ok', 0), lines)
+        self.assertIn('brought back 300 s in', lines['workload'][1])
+        self.d.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t41\nstore\tdown\n')
+        self.assertIn('down throughout', self.d.lines()[0]['workload'][1])
+
     def test_a_write_that_fails(self):
-        self.d.put('work.tsv', f'written\t{M}\nrc\t3\nended\tyes\nseconds\t9\n')
+        self.d.put('work.tsv', f'written\t{M}\nrc\t3\nended\tyes\nseconds\t9\nstore\tdown\n')
         self.caught('workload')
 
     def test_pool_errors(self):
@@ -883,8 +892,22 @@ class TheRigsOwn(Base):
     """What the rig did not do reads ERROR, not a verdict."""
 
     def test_wrote_too_little(self):
-        self.d.put('work.tsv', f'written\t{M}\nrc\t0\nended\tyes\nseconds\t9\n')
+        self.d.put('work.tsv', f'written\t{M}\nrc\t0\nended\tyes\nseconds\t9\nstore\tdown\n')
         self.caught('workload', 'ERROR')
+
+    def test_the_store_not_down_for_the_work(self):
+        """A work.tsv with no store field (a course that left the store up, as before step 4), or one the check
+        does not know: ERROR, the rig's, not a pass."""
+        for store in ('', 'store\tup\n', 'store\tback\n', 'store\tback 3x\n'):
+            self.d.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t41\n{store}')
+            self.assertIn('object storage was down', self.caught('workload', 'ERROR')['workload'][1], store)
+
+    def test_writes_held_stays_the_verdict_whatever_the_store(self):
+        """A writer not ended at its limit is FAILED with or without the store's field: the check of the store
+        does not come before the verdict."""
+        for store in ('', 'store\tdown\n', 'store\tback 300\n'):
+            self.d.put('work.tsv', f'written\t{M // 2}\nrc\t-\nended\tlimit\nseconds\t900\n{store}')
+            self.assertIn('writes held', self.caught('workload')['workload'][1])
 
     def test_not_raised(self):
         self.d.put('dirty-raised.txt', f'{D_LOW}\n')

@@ -46,7 +46,11 @@ name: skyzfs-cache-rig
 # be taken with nothing changed, and with another bound, none, or a bound
 # on a clone made with none, refused with exit 2 naming both (#241); the
 # volume must start all the same, say cache_under_floor 1 and a line on
-# standard error, and serve a writer of twice its bound. The bucket is
+# standard error, and serve a writer of twice its bound. The writer runs
+# with MinIO stopped (CUT_S3_DOWN): while the uploads commit, M3.8 step
+# 4's eviction keeps the volume within its bound, and with none
+# committed nothing written may be evicted, so the fallback takes the
+# writes past the bound. The bucket is
 # listed through MinIO's data directory (CUT_S3_LIST). The pins of what
 # M3.8 step 2 built (cache_under_floor at each start, the figures, the
 # start's line field by field, and the count after the work: the
