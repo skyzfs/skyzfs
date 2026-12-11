@@ -137,7 +137,12 @@
 //! where that run's bound is the one given, `--bound` or none; another
 //! bound, or a bound on a volume made with none, or none on a volume
 //! made with one, is refused with exit 2 and nothing done, before the
-//! place, naming both (the lead's ruling on #241).
+//! place, naming both (the lead's ruling on #241). The same bound is
+//! not checked against the least again: the volume keeps the parameter
+//! its file recorded, and is taken whatever `zfs_dirty_data_max` is
+//! now (M3.8's ruling (3) and the note's item 4). A record with no
+//! volume holds no bound: the volume is made with the one given, which
+//! the place checks as for a new clone.
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -743,9 +748,18 @@ fn clone_with_blocks(
         // Where the directory holds this clone's record, the run that
         // wrote it placed the clone, pinned: the place only finds it, and
         // adds no pin and no clone (#221's review, F2, and the lead's
-        // ruling).
+        // ruling). Its bound is the one its volume file records, the
+        // same bytes as the one given (`look_here` refused another), and
+        // was checked against the least when the volume was made: it is
+        // not checked again, so that a volume that ran before keeps
+        // running whatever `zfs_dirty_data_max` is now (M3.8's ruling
+        // (3) and the note's item 4; the review of #241).
         Looked::Volume { there, here, size } => {
-            placed(place, (source, Placing::FindOnly), cloning, &kept).and_then(|(cloned, _)| {
+            let found = &Source {
+                bound: None,
+                ..source.clone()
+            };
+            placed(place, (found, Placing::FindOnly), cloning, &kept).and_then(|(cloned, _)| {
                 let (made, found) =
                     finish_volume(cloning, &cloned, &there, here, size, write, &reached)
                         .map_err(|refusal| refusal.said(remote))?;
@@ -766,6 +780,10 @@ fn clone_with_blocks(
             let write_unit = write_unit_on(block_size_here(&cloning.dir, block_size))
                 .map_err(|why| Output::error(format_args!("{shown} {why}. Nothing was done")))?;
             let (there, placing) = match &looked {
+                // A record with no volume holds no bound: the volume is
+                // made here with the bound given now, so the place checks
+                // that bound, with the parameter read now, as for a new
+                // clone (M3.8, step 1).
                 Looked::Record(there) => (Some(there), Placing::FindOnly),
                 Looked::Nothing | Looked::Volume { .. } => (None, Placing::MakeOrFind),
             };

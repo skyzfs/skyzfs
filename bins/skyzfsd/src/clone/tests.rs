@@ -1586,3 +1586,114 @@ fn a_place_that_only_finds_pins_and_makes_nothing() {
     assert!(world.pins("t").is_empty(), "no pin is taken");
     assert_eq!(world.head(remote.id), Some(made.base));
 }
+
+/// `skyzfsd clone`'s own path with this bucket (M3.8, step 1, and the
+/// review of #241): the command for `cloning`, with the place and the
+/// labels as `skyzfsd clone` asks them ([`place_and_label`]), here.
+fn clone_here(world: &World, cloning: &crate::cli::Cloning) -> crate::commands::Output {
+    crate::commands::clone_placed(
+        cloning,
+        *b"0123456789abcdef",
+        None,
+        |remote, source, placing| {
+            let reached = Reached::default();
+            match block_on(place_and_label(
+                world.store.clone(),
+                world.refs(),
+                (remote, source, placing),
+                &reached.placed,
+            )) {
+                Ok(Ok(done)) => Ok(done),
+                Ok(Err(words)) => Err(NotCloned::Bound(words)),
+                Err(why) => Err(NotCloned::Refused(why)),
+            }
+        },
+    )
+}
+
+/// Every file in `dir`, by name, with its bytes.
+fn files_in(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .expect("the directory")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(entry.path()).expect("its bytes"))
+        })
+        .collect()
+}
+
+/// A bounded clone run again with its bound, through the real place,
+/// after this node's `zfs_dirty_data_max` was raised so that the least
+/// for the snapshot's size is now above that bound, is done (the lead's
+/// ruling for M3.8's ruling (3) and the note's item 4: a volume that
+/// ran before keeps running; the floor is checked where a clone is
+/// made, not on a run again): exit 0, its volume found as the same
+/// command left it, every file in its directory as it was (the volume
+/// file keeps the parameter it recorded), no pin added and nothing
+/// added under the clone's name in the bucket. A new clone with that
+/// bound on that node is refused with exit 2 and nothing made. Mutants:
+/// the bound checked on the find-only place; the find-only place given
+/// the bound with the parameter read now.
+#[test]
+fn a_bounded_clone_run_again_after_dirty_data_max_was_raised_is_done_as_it_was() {
+    use crate::cli::Exit;
+    let world = World::new();
+    let keep = tempfile::tempdir().expect("a directory");
+    let parameter = keep.path().join("zfs_dirty_data_max");
+    let gib: u64 = 1 << 30;
+    std::fs::write(&parameter, format!("{gib}\n")).expect("the parameter");
+    let bound = skyzfs_local::inplace::bound::least(SIZE, gib).total();
+    let asked = |dir: &str, name: &str| crate::cli::Cloning {
+        dir: keep.path().join(dir),
+        run_dir: keep.path().join("run"),
+        remote: clone_remote(name),
+        source: source("t"),
+        manifest_out: None,
+        kill_at: None,
+        bound: Some(bound),
+        dirty_data_max: parameter.clone(),
+    };
+    let first = asked("volume", "pg-bounded");
+    let made = clone_here(&world, &first);
+    assert_eq!(made.exit, Exit::Done, "{}", made.err);
+    assert!(made.out.contains("(made)"), "{}", made.out);
+    let before = files_in(&first.dir);
+    let objects = world.objects(first.remote.id);
+    assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
+
+    // The parameter doubled: the bound is now under the least.
+    std::fs::write(&parameter, format!("{}\n", 2 * gib)).expect("the parameter");
+    let raised = skyzfs_local::inplace::bound::least(SIZE, 2 * gib).total();
+    assert!(bound < raised, "{bound} {raised}");
+
+    let again = clone_here(&world, &first);
+    assert_eq!(again.exit, Exit::Done, "{}", again.err);
+    assert!(
+        again.out.contains("found as the same command left it"),
+        "{}",
+        again.out
+    );
+    assert_eq!(files_in(&first.dir), before, "the directory was changed");
+    let volume = skyzfs_local::volume::Volume::read(
+        &skyzfs_local::fs::FsDir::new(&first.dir).expect("the directory"),
+    )
+    .expect("its file");
+    assert_eq!(
+        volume.bound,
+        Some(skyzfs_local::volume::Bound {
+            bytes: bound,
+            dirty_data_max: gib
+        })
+    );
+    assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
+    assert_eq!(world.objects(first.remote.id), objects);
+
+    // A new clone with that bound on this node: exit 2, nothing made.
+    let other = asked("other", "pg-other");
+    let refused = clone_here(&world, &other);
+    assert_eq!(refused.exit, Exit::Usage, "{refused:?}");
+    assert!(refused.err.contains("Nothing was made"), "{}", refused.err);
+    assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
+    assert!(world.objects(other.remote.id).is_empty());
+}

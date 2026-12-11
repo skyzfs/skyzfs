@@ -2299,7 +2299,10 @@ fn other_bound(dir: &Path, recorded: &str, given: &str) -> String {
 /// #241): its volume is found as the same command left it, and its
 /// volume file is not changed. The bound is the bytes given: a node
 /// whose `zfs_dirty_data_max` changed since keeps the parameter the
-/// volume file recorded.
+/// volume file recorded. The place is not the real one here: the run
+/// again with the parameter raised over the bound's least, through the
+/// real place, is the clone module's
+/// `a_bounded_clone_run_again_after_dirty_data_max_was_raised_is_done_as_it_was`.
 #[test]
 fn a_bounded_clone_run_again_with_its_bound_is_done_and_keeps_its_volume_file() {
     let keep = tempfile::tempdir().expect("a directory");
@@ -2367,6 +2370,50 @@ fn a_bounded_clone_run_again_with_another_bound_is_refused_with_exit_2_and_nothi
         assert_eq!(files_in(&dir), before, "{given}: the directory was changed");
         assert!(!manifest.exists());
     }
+}
+
+/// A clone cut off at its record, before its volume, left no bound in
+/// the directory: a record holds none. Run again with another bound, it
+/// is not refused as one changed: the volume is made with the bound
+/// given now (the place checks that one, as for a new clone).
+#[test]
+fn a_clone_cut_off_before_its_volume_takes_the_bound_given_again() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let file = parameter(keep.path());
+    let asked = Cloning {
+        bound: Some(LEAST_8_MIB),
+        dirty_data_max: file.clone(),
+        ..cloning(&dir, &run_dir, None)
+    };
+    clone_cut_off_at(&asked, *b"0123456789abcdef", CLONE_SIZE, Step::Record);
+    assert!(!dir.join(skyzfs_local::volume::VOLUME_NAME).exists());
+    let given = LEAST_8_MIB + (4 << 20);
+    let again = clone_with(
+        &Cloning {
+            bound: Some(given),
+            ..asked.clone()
+        },
+        *b"fedcba9876543210",
+        Some(BOOT),
+        |_, source, placing| {
+            assert_eq!(placing, Placing::FindOnly, "its record is here");
+            assert_eq!(source.bound.map(|bound| bound.bytes), Some(given));
+            Ok(cloned(Placed::Found, CLONE_SIZE))
+        },
+        crate::remote::write,
+        |_| {},
+    );
+    assert_eq!(again.exit, Exit::Done, "{}", again.err);
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("the directory"))
+        .expect("its file");
+    assert_eq!(
+        volume.bound,
+        Some(skyzfs_local::volume::Bound {
+            bytes: given,
+            dirty_data_max: 1 << 30
+        })
+    );
 }
 
 /// The two neighbours of a bound changed (the lead's ruling on #241): a
