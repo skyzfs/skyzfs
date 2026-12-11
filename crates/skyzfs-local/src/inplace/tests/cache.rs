@@ -3047,6 +3047,75 @@ fn a_cache_write_under_the_reserve_is_held_and_one_of_the_fallback_goes_into_it(
     assert!(cache_reserve(Mutants::RESERVE_IGNORED).is_err());
 }
 
+/// The fallback's edge with a share above 0 (Q1, point 4.2): over the
+/// bound and under the reserve, a write of an absent block whose region
+/// is not named yet counts that region with the regions named since the
+/// cut; where they come to just over the share it is of the fallback
+/// and goes on, and where they come to the share or just under it, it
+/// is held for free space. The bound puts the share where each case
+/// needs it; the copies' length is set over the bound, as copies of a
+/// volume larger than these tests' would make it, and the intent map
+/// names region 0 alone, as after a cut committed with nothing changed
+/// since but there (the write's block is in region 1).
+fn fallback_edge(mutants: u128) -> Result<(), String> {
+    const MIB: u64 = 1 << 20;
+    const BLOCK_OF: u64 = 100;
+    let started = |bound: u64| {
+        let (disk, mut store) = bounded_cut_cache(107, bound, mutants);
+        let intent = store.intent.as_mut().expect("holds cuts");
+        intent.map.clear(|first, _| first == 0);
+        (disk, store)
+    };
+    let figures = |store: &InPlace<SimDisk>| {
+        let (_, _, state) = store.used_by_kind().expect("a cache volume");
+        let intent = store.intent.as_ref().expect("holds cuts");
+        let named = intent.map.named_count();
+        let unnamed = intent.map.unnamed_of(BLOCK_OF, 1);
+        let region = intent.map.shape().region_blocks * BLOCK;
+        (state, (named + unnamed) * region, unnamed)
+    };
+    let (_disk, probe) = started(1 << 40);
+    let (state, since_cut, unnamed) = figures(&probe);
+    let region = probe.intent_figures().map_or(0, |f| f.region_bytes);
+    drop(probe);
+    if (unnamed, since_cut) != (1, 2 * region) {
+        return Err(format!("the regions: {unnamed} unnamed, {since_cut} bytes"));
+    }
+    let copies_bound = super::state::default_bound(MIB);
+    // (The share less the since-cut regions, whether the write is held.)
+    for (past, held_expected) in [(-1i64, false), (0, true), (1, true)] {
+        let share = since_cut.saturating_add_signed(past);
+        let bound = copies_bound + state + share;
+        let (disk, mut store) = started(bound);
+        if figures(&store) != (state, since_cut, unnamed) {
+            return Err(format!("the figures moved: {:?}", figures(&store)));
+        }
+        store.copies_len = bound + 1;
+        store.set_dirty_data_max(Some(MIB));
+        disk.set_free(Some(MIB));
+        store.space_timer();
+        let mut done = Vec::new();
+        submit(&mut store, 1, write_op(BLOCK_OF, 1, 0x77));
+        settle_for(&mut store, &mut done, 30);
+        let held = match done.iter().find(|c| c.id.0 == 1) {
+            Some(c) if c.result.is_ok() => false,
+            Some(c) => return Err(format!("the write failed: {:?}", c.result)),
+            None => true,
+        };
+        if held != held_expected {
+            return Err(format!(
+                "share {share}, since-cut regions {since_cut}: held {held}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fallback_begins_just_over_a_share_above_0() {
+    fallback_edge(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// A write held for free space, or for ENOSPC, starts no pass of
 /// eviction (M3.8, item 1, point 3: only the bound's hold wakes one): on
 /// a bounded volume over its bound, with eviction allowed, nothing
