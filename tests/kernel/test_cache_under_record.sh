@@ -209,6 +209,25 @@ is "a start refused after the raise: start-2 says how it ended" "$(cat "$T/r/u/s
 )
 is "no CUT_S3_LIST: the listing's status 127" "$(cat "$T/nolist.txt.rc")" 127
 
+# The files at rest: each length, absent where there is no file, and the
+# status taken between the two reads.
+(
+    RECS=""; UPLOAD=1
+    # shellcheck source=tests/kernel/cache-under-record.sh
+    . "$SCRIPT"
+    CDIR=$T/rest; VOL=$T/rest/vol; RUN=$T/rest/run; UNDER_REST_S=0
+    mkdir -p "$VOL"
+    head -c 8192 /dev/zero > "$VOL/copies.img"; head -c 4096 /dev/zero > "$VOL/present.map"
+    printf '#!/bin/sh\necho "cache_used_copies $(stat -c %%s %s/copies.img)"\n' "$VOL" > "$T/rest/skyzfsd"
+    chmod +x "$T/rest/skyzfsd"; SKYZFSD=$T/rest/skyzfsd
+    under_at_rest
+)
+is "at rest: the lengths of the three files, absent where none" "$(tr '\n' ' ' < "$T/rest/sizes-a.txt")" \
+    "copies.img 8192 present.map 4096 intent.map absent "
+is "at rest: the second read as the first, and the status between" \
+    "$(cmp -s "$T/rest/sizes-a.txt" "$T/rest/sizes-b.txt" && echo same) $(cat "$T/rest/status-sizes.txt")" \
+    "same cache_used_copies 8192"
+
 # The course's order.
 is "the course: the seed, the value lowered and read back, the runs at it, then a serve of its own" \
     "$(order_of rec_cunder '^    (under_dirty dirty-(0|low)|clone_seed|zfs_tune|under_runs low|DAEMON_GONE=1)')" \
@@ -216,9 +235,11 @@ is "the course: the seed, the value lowered and read back, the runs at it, then 
 is "the raise between serve 1's stop and serve 2's start, read back, then the runs again, before serve 2" \
     "$(order_of rec_cunder '^    (if .*under_serve 1|    cache_stop 1|zfs_untune|under_dirty dirty-raised|under_runs raised|under_serve 2)')" \
     "if cache_stop zfs_untune under_dirty under_runs under_serve "
-is "after serve 2: the pool, the work, the status, zpool status, export, drain" \
-    "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|export_pool|drain)')" \
-    "import_pool under_work timeout lim export_pool drain "
+is "after serve 2: the pool, the work, the status, zpool status, export, drain, the files at rest" \
+    "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|export_pool|drain|under_at_rest)')" \
+    "import_pool under_work timeout lim export_pool drain under_at_rest "
+is "at rest: the lengths, the status, the lengths again" \
+    "$(order_of under_at_rest '^    (under_sizes|sleep|timeout 30)')" "under_sizes sleep timeout under_sizes "
 is "the work writes UNDER_WRITE_FACTOR times the bound served" \
     "$(body_of rec_cunder | grep -c 'under_work \$((least \* UNDER_WRITE_FACTOR))')" 1
 is "a writer past its limit is a verdict, and the course ends there" \

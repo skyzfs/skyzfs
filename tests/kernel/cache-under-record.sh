@@ -56,6 +56,9 @@
 #   serve-K.log: serve K;
 # - work.tsv (written, rc, ended yes|limit, seconds), work.log,
 #   status-work.txt, pool-status.txt, end-status.txt (the drain);
+# - sizes-a.txt, status-sizes.txt, sizes-b.txt (under_at_rest): the
+#   lengths of the volume's copies.img, present.map and intent.map, a
+#   status, and the lengths again;
 # - the seed's files, as clone_seed leaves them; verdicts.tsv.
 #
 # The names this file uses that cut-record.sh, cache-record.sh,
@@ -89,6 +92,9 @@ UNDER_WRITE_FACTOR=${CUT_UNDER_WRITE_FACTOR:-2}
 UNDER_FILES=16
 UNDER_WORK_S=${CUT_UNDER_WORK_S:-900}
 UNDER_READY_S=120
+# How long under_at_rest waits between the lengths and the status: the
+# status is posted as the queue turns, at least once a second.
+UNDER_REST_S=2
 # The command that lists the bucket, one entry a line (the workflow's:
 # MinIO's data directory of the bucket, through docker cp).
 S3_LIST=${CUT_S3_LIST:-}
@@ -257,6 +263,23 @@ under_work() {
     fi
     WRITER=""
 }
+# DIR/u/FILE: the lengths of the volume's files that the count's copies
+# and state are (NAME LENGTH, or NAME absent).
+under_sizes() {
+    local f
+    for f in copies.img present.map intent.map; do
+        printf '%s %s\n' "$f" "$(stat -c %s "$VOL/$f" 2>/dev/null || echo absent)"
+    done > "$CDIR/$1"
+}
+# The count against the files at rest: their lengths, a status taken
+# UNDER_REST_S later (the queue posts it as it turns), their lengths
+# again. The check holds the status to them where both agree.
+under_at_rest() {
+    under_sizes sizes-a.txt
+    sleep "$UNDER_REST_S"
+    timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$CDIR/status-sizes.txt" 2>&1 || true
+    under_sizes sizes-b.txt
+}
 # DIR/u/FILE: the value of the parameter now.
 under_dirty() {
     cat "$ZFS_PARAMS/$UNDER_PARAM" > "$CDIR/$1" 2>&1 || rig_error "reading $ZFS_PARAMS/$UNDER_PARAM failed: $(cat "$CDIR/$1")"
@@ -301,4 +324,5 @@ rec_cunder() {
     export_pool
     drain end-drain.txt idle 1
     cp "$RDIR/end-drain.txt" "$CDIR/end-status.txt"
+    under_at_rest
 }
