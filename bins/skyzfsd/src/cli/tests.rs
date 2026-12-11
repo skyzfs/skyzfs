@@ -573,6 +573,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             refuse_fetch: Some(FetchRefusal::Recovery),
             kill_at: Some(KillAt::Put(3)),
             hold_in_store: None,
+            kill_at_evict: None,
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -619,6 +620,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
         assert!(matches!(kill(bad), Err(UsageError::Value(..))), "{bad:?}");
     }
     assert_eq!(serve("serve --dir /v/a").hooks.kill_at, None);
+    assert_eq!(serve("serve --dir /v/a").hooks.kill_at_evict, None);
     let fetch = |spec: &str| hooked(&format!("serve --dir /v/a --refuse-one-fetch {spec}"));
     assert!(matches!(
         fetch("start"),
@@ -745,6 +747,56 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
     ));
 }
 
+/// `--kill-at-evict` (M3.8, step 4b): each of the four points of an
+/// eviction with its N, from 1; anything else is refused in the words
+/// of `--kill-at-upload`, naming the forms.
+#[test]
+fn the_kill_points_of_an_eviction_are_parsed() {
+    let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-evict {spec}"));
+    for (spec, want) in [
+        ("mark:1", KillAtEvict::Mark(1)),
+        ("mark:7", KillAtEvict::Mark(7)),
+        ("page:1", KillAtEvict::Page(1)),
+        ("page:2", KillAtEvict::Page(2)),
+        ("sync:1", KillAtEvict::Sync(1)),
+        ("sync:3", KillAtEvict::Sync(3)),
+        ("punch:1", KillAtEvict::Punch(1)),
+        ("punch:12", KillAtEvict::Punch(12)),
+    ] {
+        let Ok(Command::Serve(serve)) = kill(spec) else {
+            panic!("{spec:?}: {:?}", kill(spec));
+        };
+        assert_eq!(serve.hooks.kill_at_evict, Some(want), "{spec:?}");
+        assert_eq!(serve.hooks.kill_at, None, "{spec:?}");
+    }
+    for bad in [
+        "mark:0",
+        "mark",
+        "page:",
+        "page:x",
+        "sync:-1",
+        "punch:0",
+        "punch:1:2",
+        ":1",
+        "clear:1",
+        "write:1",
+        "Mark:1",
+        "put:1",
+        "evict:1",
+    ] {
+        let refused = kill(bad);
+        assert_eq!(
+            refused,
+            Err(UsageError::Value(
+                "--kill-at-evict".into(),
+                "expected mark:N, page:N, sync:N or punch:N, N from 1"
+            )),
+            "{bad:?}"
+        );
+    }
+    assert!(HOOKS_USAGE.contains("[--kill-at-evict mark:N|page:N|sync:N|punch:N]"));
+}
+
 /// The fault hooks are not in a default build: each is a usage error
 /// there, so a production daemon cannot be told to fail its log.
 #[test]
@@ -759,6 +811,8 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --refuse-one-fetch start",
         "serve --dir /v/a --kill-at-upload swap:1",
         "serve --dir /v/a --hold-read-in-store 60:4096",
+        "serve --dir /v/a --kill-at-evict mark:1",
+        "serve --dir /v/a --kill-at-evict punch:3",
         "create --dir /v/a --size 1048576 --base-pattern 1",
         "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
         "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \

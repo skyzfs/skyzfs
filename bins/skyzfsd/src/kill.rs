@@ -118,6 +118,14 @@
 //! also says on standard error, without killing, when it arms (publish N
 //! accepted, with its name, *C* and *G*), when it chooses a cut or lets
 //! a choice go, and when it gives up (S1 of the review of #150).
+//!
+//! # `serve --kill-at-evict`
+//!
+//! The kill points inside an eviction of a bounded `cache` volume
+//! (M3.8, step 4b) are the store's own (`skyzfs_local::inplace`'s
+//! `evict.rs`, "The kill points"), reached on the queue's thread; this
+//! module gives only their hook, [`evict_sigkill`], which kills as
+//! `--kill-at-upload`'s does and says `test hook --kill-at-evict`.
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -156,16 +164,26 @@ pub fn said() -> Say {
 /// The daemon's: say what was reached on standard error, then SIGKILL
 /// to the daemon itself.
 pub fn sigkill() -> Die {
-    Arc::new(|reached: &str| {
-        crate::to_stderr(&format!(
-            "skyzfsd: test hook --kill-at-upload: killed {reached}\n"
-        ));
-        let me = rustix::process::getpid();
-        let _ = rustix::process::kill_process(me, rustix::process::Signal::KILL);
-        // The signal is delivered before the call returns to this thread;
-        // should it not be, the daemon still goes no further.
-        std::process::abort();
-    })
+    Arc::new(|reached: &str| killed("--kill-at-upload", reached))
+}
+
+/// The daemon's hook of `serve --kill-at-evict` (M3.8, step 4b), which
+/// the store calls on the queue's thread at the point of an eviction
+/// named (`skyzfs_local::inplace`'s `evict.rs`, "The kill points"): as
+/// [`sigkill`], one line on standard error, then SIGKILL.
+pub fn evict_sigkill() -> skyzfs_local::inplace::EvictDie {
+    Box::new(|reached: &str| killed("--kill-at-evict", reached))
+}
+
+/// Say on standard error that `hook` killed the daemon at `reached`,
+/// then SIGKILL to the daemon itself.
+fn killed(hook: &str, reached: &str) -> ! {
+    crate::to_stderr(&format!("skyzfsd: test hook {hook}: killed {reached}\n"));
+    let me = rustix::process::getpid();
+    let _ = rustix::process::kill_process(me, rustix::process::Signal::KILL);
+    // The signal is delivered before the call returns to this thread;
+    // should it not be, the daemon still goes no further.
+    std::process::abort();
 }
 
 /// The remote the uploader makes ([`crate::upload::maker`]), with its

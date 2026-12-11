@@ -181,7 +181,8 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--kill-at-upload put:N|swap:N|manifest:N|publish:N|retire:N]
                  [--kill-at-upload carry-put:N|carry-swap:N]
                  [--kill-at-upload pending:N|advance:N]
-                 [--hold-read-in-store SECONDS:OFFSET]";
+                 [--hold-read-in-store SECONDS:OFFSET]
+                 [--kill-at-evict mark:N|page:N|sync:N|punch:N]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.
@@ -876,6 +877,9 @@ pub struct Hooks {
     pub kill_at: Option<KillAt>,
     /// The read the store holds, past a stop.
     pub hold_in_store: Option<HoldInStore>,
+    /// Where an eviction kills the daemon (`crate::serve`'s
+    /// `kill_at_evict`).
+    pub kill_at_evict: Option<KillAtEvict>,
 }
 
 /// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
@@ -920,6 +924,26 @@ pub enum KillAt {
     /// `carry-swap:N`: once the commit of the cut chosen to carry the Nth
     /// publish accepted has landed, before the cut is let go.
     CarrySwap(u64),
+}
+
+/// `--kill-at-evict`: the point of an eviction of a bounded `cache`
+/// volume (M3.8, step 4b) at which the queue's thread kills the daemon,
+/// as `kill -9` would (`skyzfs_local::inplace`'s `evict.rs`, "The kill
+/// points"). N counts from 1, over the serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillAtEvict {
+    /// `mark:N`: once the Nth eviction has cleared its chunks' marks in
+    /// memory, before the map's pages are written.
+    Mark(u64),
+    /// `page:N`: once the Nth eviction's write of the map's pages has
+    /// come back, before the map's sync.
+    Page(u64),
+    /// `sync:N`: once the Nth eviction's sync of the map has come back,
+    /// before its first punch.
+    Sync(u64),
+    /// `punch:N`: once the Nth chunk's punch has come back, counted over
+    /// every eviction.
+    Punch(u64),
 }
 
 /// `--refuse-one-fetch`: at which start tag 0's first fetch is sent with
@@ -1129,6 +1153,7 @@ const SERVE: &[Opt] = &[
     opt("--refuse-one-fetch", true, true),
     opt("--kill-at-upload", true, true),
     opt("--hold-read-in-store", true, true),
+    opt("--kill-at-evict", true, true),
 ];
 
 const VOLUME: &[Opt] = &[opt("--dir", true, false), opt("--run-dir", true, false)];
@@ -1348,6 +1373,27 @@ fn kill_at(text: &str) -> Result<KillAt, UsageError> {
         "carry-swap" => Ok(KillAt::CarrySwap(n)),
         "pending" => Ok(KillAt::Pending(n)),
         "advance" => Ok(KillAt::Advance(n)),
+        _ => Err(bad()),
+    }
+}
+
+/// `--kill-at-evict`: `mark:N`, `page:N`, `sync:N` or `punch:N`, N
+/// from 1.
+fn kill_at_evict(text: &str) -> Result<KillAtEvict, UsageError> {
+    let name = "--kill-at-evict";
+    let bad = || {
+        UsageError::Value(
+            name.into(),
+            "expected mark:N, page:N, sync:N or punch:N, N from 1",
+        )
+    };
+    let (kind, n) = text.split_once(':').ok_or_else(bad)?;
+    let n = number(name, n).ok().filter(|&n| n >= 1).ok_or_else(bad)?;
+    match kind {
+        "mark" => Ok(KillAtEvict::Mark(n)),
+        "page" => Ok(KillAtEvict::Page(n)),
+        "sync" => Ok(KillAtEvict::Sync(n)),
+        "punch" => Ok(KillAtEvict::Punch(n)),
         _ => Err(bad()),
     }
 }
@@ -1660,6 +1706,10 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     hold_in_store: given
                         .get("--hold-read-in-store")
                         .map(hold_in_store)
+                        .transpose()?,
+                    kill_at_evict: given
+                        .get("--kill-at-evict")
+                        .map(kill_at_evict)
                         .transpose()?,
                 },
             }))
