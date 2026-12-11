@@ -135,7 +135,7 @@ class Course:
     def tick(self, ms, hold, held, fs_free=F + (32 << 20)):
         for _ in range(max(ms // 100, 1)):
             self.t += 100
-            self.poll.append(f'{self.t}\t{hold}\t{held}\t{fs_free}\tserving\n')
+            self.poll.append(f'{self.t}\t{hold}\t{held}\t{fs_free}\tserving\t{fs_free}\n')
 
     def status(self, label, hold='none', held=0, fs_free=400 << 20, age=0, most=0, **over):
         d = {'state': 'serving', 'cut_state': 'x', 'cache_volume': '0' if self.kind == 'complete' else '1',
@@ -296,9 +296,21 @@ class PhaseA(Base):
         self.c.w('fs-a1.txt', f'{F - (8 << 20)}\n')
         self.assertCaught('a_held')
 
+    def test_the_reserve_ignored_by_the_rigs_own_reads(self):
+        # A daemon before step 3 writes cache_fs_free 0: only the rig's column says the file system was low.
+        self.c.phases = [p for p in self.c.phases if not p.startswith('a-held')]
+        self.c.poll = [p.replace(f'\t{F - (3 << 20)}\tserving\t', '\t0\tserving\t') for p in self.c.poll]
+        self.c.flush()
+        self.c.w('fs-a1.txt', f'{F + (9 << 20)}\n')
+        self.assertCaught('a_held')
+        self.c.poll = [p.rsplit('\t', 1)[0] + f'\t{F + (9 << 20)}\n' for p in self.c.poll]
+        self.c.flush()
+        lines, _ = self.judged()
+        self.assertEqual(lines['a_held'], 'ERROR')
+
     def test_never_under_the_reserve_is_the_rigs(self):
         self.c.phases = [p for p in self.c.phases if not p.startswith('a-held')]
-        self.c.poll = [p.replace(f'\t{F - (3 << 20)}\t', f'\t{F + (9 << 20)}\t') for p in self.c.poll]
+        self.c.poll = [p.replace(f'\t{F - (3 << 20)}', f'\t{F + (9 << 20)}') for p in self.c.poll]
         self.c.flush()
         self.c.w('fs-a1.txt', f'{F + (9 << 20)}\n')
         lines, rc = self.judged()

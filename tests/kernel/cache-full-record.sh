@@ -59,7 +59,8 @@
 #    `zpool status -p` again; cfull: the agent's refusals; the export.
 #
 # A poller beside the course reads the status every FULL_POLL_S into
-# poll.tsv: when, cache_hold, cache_writes_held, cache_fs_free, state.
+# poll.tsv: when, cache_hold, cache_writes_held, cache_fs_free, state,
+# and the file system's free bytes as the rig reads them.
 # A daemon that fails the volume, or ends, ends the course there: the
 # pool is left (it may be suspended, with no server: POOL_LOST), a
 # verdict, and the check judges what was recorded.
@@ -192,9 +193,9 @@ full_poll_start() {
         local st
         while [ ! -e "$WORK/cfull.poll.stop" ]; do
             st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || true
-            printf '%s\t%s\t%s\t%s\t%s\n' "$(full_now)" "$(full_key cache_hold <<< "$st")" \
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(full_now)" "$(full_key cache_hold <<< "$st")" \
                 "$(full_key cache_writes_held <<< "$st")" "$(full_key cache_fs_free <<< "$st")" \
-                "$(full_key state <<< "$st")"
+                "$(full_key state <<< "$st")" "$(full_fs_free 2>/dev/null)"
             sleep "$FULL_POLL_S"
         done
     ) >> "$CDIR/poll.tsv" 2>/dev/null &

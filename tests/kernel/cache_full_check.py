@@ -198,12 +198,12 @@ class Facts:
         return int(f[0]), int(f[1]), int(f[2])
 
     def poll(self):
-        """poll.tsv -> [(ms, hold, held, fs_free, state)]."""
+        """poll.tsv -> [(ms, hold, held, fs_free, state, the rig's free bytes)]."""
         out = []
         for ln in (self.text('poll.tsv') or '').splitlines():
             f = ln.split('\t')
-            if len(f) == 5 and f[0].isdigit():
-                out.append((int(f[0]), f[1], f[2], f[3], f[4]))
+            if len(f) == 6 and f[0].isdigit():
+                out.append((int(f[0]), f[1], f[2], f[3], f[4], f[5]))
         return out
 
 
@@ -315,11 +315,12 @@ def judge_phase_a(f, kind, dirty, rep):
     if 'a-held' not in ph:
         # Phase A's window: from the ballast to the end of its look (a-none), or phase B's begin.
         end = ph.get('a-none', ph.get('b1-begin', (float('inf'),)))[0]
-        low = [p for p in f.poll() if ph['a-begin'][0] <= p[0] <= end and p[3].isdigit() and int(p[3]) < floor]
+        # The rig's own reads of the file system, not the daemon's cache_fs_free.
+        low = [int(p[5]) for p in f.poll() if ph['a-begin'][0] <= p[0] <= end and p[5].isdigit() and int(p[5]) < floor]
         fs1 = f.num('fs-a1.txt')
         if low or (fs1 is not None and fs1 < floor):
             rep.put('a_held', 'FAILED', (f'no write held, with the file system\'s free bytes under the reserve {floor} '
-                                         f'(the rig read {fs1})'))
+                                         f'(the rig read {min(low + ([fs1] if fs1 is not None else []))})'))
         else:
             rep.put('a_held', 'ERROR', f'no write held, and the free bytes did not go under the reserve {floor} '
                                        f'(the rig read {fs1}): the ballast did not bring it there')
