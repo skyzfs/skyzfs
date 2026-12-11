@@ -5,7 +5,9 @@
 # under the floor, one that writes to the bucket as it refuses, one with
 # no --bound at all, and a start that ends after the raise, each caught;
 # the order of the course's steps, on which the check's premises rest;
-# and the wiring into cut-record.sh and cache_check.py. No kernel, no
+# a run again of a clone with its own bound refused after the raise, or
+# with another bound taken, each caught; and the wiring into
+# cut-record.sh and cache_check.py. No kernel, no
 # daemon.
 # Run: bash tests/kernel/test_cache_under_record.sh
 # The patterns are single-quoted: they match the script's text, not expand.
@@ -30,15 +32,22 @@ C=$((256 << 20))
 S=$(((3 << 20) + 12345))
 M=$((F + C + S + (1 << 20)))
 
-# A fake skyzfsd: create and clone refuse a bound under M with the note's
-# words and exit 2, and make DIR (and an entry in the fake bucket) at M
-# or more. FAKE=accepts makes under M too; FAKE=spills refuses but puts
-# an object in the bucket first; FAKE=nobound knows no --bound (a usage
-# error, exit 2). serve says ready on a fake device unless FAKE_SERVE=end.
+# A fake skyzfsd, as #241 behaves: create and clone refuse a bound under
+# M with its words and exit 2, and make DIR (its file volume records the
+# bound, and an entry goes in the fake bucket) at M or more, or with no
+# bound. A clone into a directory that holds its volume is taken (exit 0,
+# nothing changed) with the bound it records, and refused with exit 2 and
+# the other bound's words with another. FAKE=accepts makes under M too;
+# FAKE=spills refuses but puts an object in the bucket first;
+# FAKE=nobound knows no --bound (a usage error, exit 2); FAKE=recheck
+# checks a run again against the least at the value now (FAKE_M_NOW), as
+# #241 did before its review; FAKE=anybound takes a run again whatever
+# its bound and writes the bound given. serve says ready on a fake device
+# unless FAKE_SERVE=end.
 cat > "$T/skyzfsd" <<'EOF'
 #!/bin/bash
 cmd=$1; shift
-bound=""; dir=""; vol=""
+bound=none; dir=""; vol=""
 while [ $# -gt 0 ]; do
     case $1 in
     --bound) [ "$FAKE" != nobound ] || { echo "skyzfsd $cmd: unknown option --bound" >&2; exit 2; }; bound=$2; shift ;;
@@ -47,17 +56,37 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+said() { if [ "$1" = none ]; then echo "no --bound"; else echo "--bound $1"; fi; }
+under() { # BOUND LEAST
+    printf '%s\n' "skyzfsd $cmd: --bound $1 is under the least this node allows, $2 bytes:" \
+        "the floor $FAKE_F (3 x zfs_dirty_data_max $FAKE_D, in 4 MiB regions), the copies' bound $FAKE_C," \
+        "the state $FAKE_S and the labels 1048576. Give --bound $2 or more, or lower" \
+        "zfs_dirty_data_max on this node. Nothing was made." >&2
+    exit 2
+}
 case $cmd in
 create|clone)
-    if [ "$bound" -lt "$FAKE_M" ] && [ "$FAKE" != accepts ]; then
-        [ "$FAKE" != spills ] || echo "b/$vol/spilled-$bound/xl.meta" >> "$FAKE_BUCKET"
-        printf '%s\n' "skyzfsd $cmd: --bound $bound is under the least this node allows, $FAKE_M bytes:" \
-            "the floor $FAKE_F (3 x zfs_dirty_data_max $FAKE_D, in 4 MiB regions), the copies' bound $FAKE_C," \
-            "the state $FAKE_S and the labels 1048576. Give --bound $FAKE_M or more, or lower" \
-            "zfs_dirty_data_max on this node. Nothing was made." >&2
-        exit 2
+    if [ "$cmd" = clone ] && [ -f "$dir/volume" ]; then
+        recorded=$(cat "$dir/volume")
+        if [ "$FAKE" = recheck ] && [ "$recorded" = "$bound" ] && [ "$bound" != none ] && [ "$bound" -lt "$FAKE_M_NOW" ]; then
+            under "$bound" "$FAKE_M_NOW"
+        fi
+        if [ "$recorded" != "$bound" ] && [ "$FAKE" != anybound ]; then
+            r=$(said "$recorded"); g=$(said "$bound")
+            echo "skyzfsd: $dir holds this clone's volume, made with $r, and this command gives $g: a clone's bound" \
+                "is set when its volume is made, and running the command again does not change it. Run it with $r" \
+                "to take the volume as it is, or delete the clone (skyzfsd delete --clone ... --dir $dir) and" \
+                "clone it again with $g. Nothing was done" >&2
+            exit 2
+        fi
+        [ "$FAKE" != anybound ] || echo "$bound" > "$dir/volume"
+        echo "cloned $vol (found as a clone left it)"; exit 0
     fi
-    mkdir -p "$dir"; echo x > "$dir/volume"
+    if [ "$bound" != none ] && [ "$bound" -lt "$FAKE_M" ] && [ "$FAKE" != accepts ]; then
+        [ "$FAKE" != spills ] || echo "b/$vol/spilled-$bound/xl.meta" >> "$FAKE_BUCKET"
+        under "$bound" "$FAKE_M"
+    fi
+    mkdir -p "$dir"; echo "$bound" > "$dir/volume"
     echo "b/$vol-$cmd-$bound/xl.meta" >> "$FAKE_BUCKET"
     echo "${cmd}d $vol" ;;
 serve)
@@ -69,7 +98,7 @@ status) printf 'cut_state x\ncache_under_floor %s\n' "$FAKE_UNDER" ;;
 esac
 EOF
 chmod +x "$T/skyzfsd"
-export FAKE_M=$M FAKE_F=$F FAKE_D=$D FAKE_C=$C FAKE_S=$S FAKE_BUCKET=$T/bucket FAKE_DEV=$T/dev FAKE_UNDER=1
+export FAKE_M=$M FAKE_M_NOW=$((M * 16)) FAKE_F=$F FAKE_D=$D FAKE_C=$C FAKE_S=$S FAKE_BUCKET=$T/bucket FAKE_DEV=$T/dev FAKE_UNDER=1
 
 # FAKE [FAKE_SERVE]: the runs of UNDER_CASES against the fake into
 # $T/r/u, then the check's lines for them (KEY VERDICT, one a line, in
@@ -95,7 +124,8 @@ run_course() {
         : > "$T/dev"
         echo "$SIZE" > "$CDIR/size.txt"
         echo "$D" > "$CDIR/dirty-low.txt"
-        under_runs
+        under_runs low
+        under_runs raised
         # A block device is what serve's ready names; a file stands in.
         under_serve_test() {
             sed -e 's/\[ -b "\$DEV" \]/[ -e "$DEV" ]/' -e 's|\\/dev\\/ublkb\[0-9\]\*|[^ ]*|' <<< "$(declare -f under_serve)"
@@ -112,7 +142,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import cache_under_check as uc
 runs = {label: uc.run_facts(sys.argv[2], label) for label in uc.CASES}
-for key, verdict, _ in uc.judge_runs(runs, int(sys.argv[3]), int(sys.argv[4])):
+for key, verdict, _ in uc.judge_runs(runs, int(sys.argv[3]), int(sys.argv[4]), list(uc.CASES), raised=1):
     print(key, verdict)
 EOF
 }
@@ -122,13 +152,19 @@ not_ok() { awk '$2 != "ok" { printf "%s=%s ", $1, $2 }' "$T/r/lines"; }
 run_course good
 is "a daemon as the note says: the course ends 0" "$(cat "$T/r/rc")" 0
 is "a daemon as the note says: every line of the runs ok" "$(not_ok)" ""
-is "the runs: probes at 4096, M - 1 refused, M made, for each command" \
-    "$(for c in crprobe clprobe clunder clat crunder crat; do sed -n 2p "$T/r/u/run-$c.args"; done | tr '\n' ' ')" \
-    "4096 4096 $((M - 1)) $M $((M - 1)) $M "
-is "the create at the least is the volume served, the others' directories removed" \
-    "$(sed -n 3p "$T/r/u/run-crat.args")|$(find "$T/w" -maxdepth 1 -name 'u-*' | wc -l)" "$T/w/vol|0"
+is "the runs: probes at 4096, M - 1 refused, M made, none made, then M, M + 4096, none and M again" \
+    "$(for c in crprobe clprobe clunder clat clfree crunder crat clagain clother clnone clextra; do sed -n 2p "$T/r/u/run-$c.args"; done | tr '\n' ' ')" \
+    "4096 4096 $((M - 1)) $M none $((M - 1)) $M $M $((M + 4096)) none $M "
+is "the create at the least is the volume served; the clones made stay in their directories" \
+    "$(sed -n 3p "$T/r/u/run-crat.args")|$(cd "$T/w" && find . -maxdepth 1 -name 'u-*' | sort | tr '\n' ' ')" \
+    "$T/w/vol|./u-clat ./u-clfree "
+is "a run again is in its clone's directory, with its volume" \
+    "$(for c in clagain clextra; do sed -n '3,4p' "$T/r/u/run-$c.args"; done | tr '\n' ' ')" \
+    "$T/w/u-clat clu-clat-cunder $T/w/u-clfree clu-clfree-cunder "
 is "the clones are named apart" "$(grep -o 'clu-cl[a-z]*-cunder' "$T/bucket" | sort -u | tr '\n' ' ')" \
-    "clu-clat-cunder "
+    "clu-clat-cunder clu-clfree-cunder "
+is "a run again keeps the digests of its clone's files on both sides" \
+    "$(grep -c ' ./volume$' "$T/r/u/run-clother.sum.before" "$T/r/u/run-clother.sum.after" | cut -d: -f2 | tr '\n' ' ')" "1 1 "
 is "serve 2 came ready and its status has the key" \
     "$(cat "$T/r/u/start-2.txt")|$(grep -c '^cache_under_floor 1$' "$T/r/u/status-2.txt")" "ready|1"
 
@@ -148,6 +184,18 @@ run_course nobound
 is "a daemon with no --bound: its usage error, exit 2 with nothing made, is not taken for the refusal" \
     "$(verdict refused_crprobe) $(verdict refused_clprobe) $(verdict nothing_made_crprobe)" "FAILED FAILED ok"
 
+run_course recheck
+is "a run again with its own bound checked against the least now: caught" \
+    "$(verdict again_clagain) $(verdict unchanged_clagain)" "FAILED ok"
+is "... the others still refused for their bound" \
+    "$(verdict refused_clother) $(verdict refused_clnone)" "ok ok"
+
+run_course anybound
+is "a run again that takes any bound and rewrites it: each refusal and its change caught" \
+    "$(verdict refused_clother) $(verdict unchanged_clother) $(verdict refused_clnone) $(verdict refused_clextra)" \
+    "FAILED FAILED FAILED FAILED"
+is "... and the run again with its own bound is ok" "$(verdict again_clagain)" "ok"
+
 run_course good end
 is "a start refused after the raise: start-2 says how it ended" "$(cat "$T/r/u/start-2.txt")" "ended 4"
 
@@ -162,12 +210,12 @@ is "a start refused after the raise: start-2 says how it ended" "$(cat "$T/r/u/s
 is "no CUT_S3_LIST: the listing's status 127" "$(cat "$T/nolist.txt.rc")" 127
 
 # The course's order.
-is "the course: the seed, the value lowered and read back, the runs, then a serve of its own" \
-    "$(order_of rec_cunder '^    (under_dirty dirty-(0|low)|clone_seed|zfs_tune|under_runs|DAEMON_GONE=1)')" \
+is "the course: the seed, the value lowered and read back, the runs at it, then a serve of its own" \
+    "$(order_of rec_cunder '^    (under_dirty dirty-(0|low)|clone_seed|zfs_tune|under_runs low|DAEMON_GONE=1)')" \
     "under_dirty clone_seed zfs_tune under_dirty under_runs DAEMON_GONE=1 "
-is "the raise between serve 1's stop and serve 2's start, read back before it" \
-    "$(order_of rec_cunder '^    (if ! under_serve 1|cache_stop 1|zfs_untune|under_dirty dirty-raised|under_serve 2)')" \
-    "if cache_stop zfs_untune under_dirty under_serve "
+is "the raise between serve 1's stop and serve 2's start, read back, then the runs again, before serve 2" \
+    "$(order_of rec_cunder '^    (if .*under_serve 1|    cache_stop 1|zfs_untune|under_dirty dirty-raised|under_runs raised|under_serve 2)')" \
+    "if cache_stop zfs_untune under_dirty under_runs under_serve "
 is "after serve 2: the pool, the work, the status, zpool status, export, drain" \
     "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|export_pool|drain)')" \
     "import_pool under_work timeout lim export_pool drain "
@@ -176,8 +224,8 @@ is "the work writes UNDER_WRITE_FACTOR times the bound served" \
 is "a writer past its limit is a verdict, and the course ends there" \
     "$(body_of under_work | grep -c 'cache_verdict workload')" 1
 is "every run keeps the directory, the bucket and the pins on both sides" \
-    "$(order_of under_run '^    (under_ls|under_bucket|under_pins|case|echo)')" \
-    "under_ls under_bucket under_pins case echo under_ls under_bucket under_pins "
+    "$(order_of under_run '^    (under_ls|under_sums|under_bucket|under_pins|case|echo)')" \
+    "under_ls under_sums under_bucket under_pins case echo under_ls under_sums under_bucket under_pins "
 
 # Wiring.
 is "cut-record.sh knows cunder by name, with the uploads" \
@@ -189,7 +237,7 @@ is "cache_check.py hands cunder to its check" \
 # shellcheck source=tests/kernel/cache-under-record.sh
 cases=$( (RECS=""; UPLOAD=1; . "$SCRIPT"; echo "$UNDER_CASES") )
 is "the course's runs are the check's table, in its order" "$cases" \
-    "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_under_check as u; print(" ".join(f"{k}:{c}:{r}" for k, (c, r, _) in u.CASES.items()))' "$HERE")"
+    "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_under_check as u; print(" ".join(f"{k}:{c}:{r}:{w}:{o or chr(45)}" for k, (c, r, _, w, o) in u.CASES.items()))' "$HERE")"
 is "the rig's workflow lists the bucket for the course" \
     "$(grep -c 'CUT_S3_LIST=' "$HERE/../../.github/workflows/skyzfs-cache-rig.yml")" 1
 

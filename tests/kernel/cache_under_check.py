@@ -13,22 +13,40 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv. The table
 CASES says what each run of create or clone must end in; SERVES what
 each start must say.
 
-The runs (at the lowered value D_low of zfs_dirty_data_max):
+The runs at the lowered value D_low of zfs_dirty_data_max:
 - refused_LABEL (a run CASES says is refused): exit 2, and the
-  refusal's words as the note gives them (REFUSAL), naming the command
-  and the bound given. An exit 0 is a bound under the floor accepted.
+  refusal's words (REFUSAL, bound::under_least of #241), naming the
+  command and the bound given. An exit 0 is a bound under the floor
+  accepted.
 - least_LABEL: the words' arithmetic: the floor is 3 x D rounded up to
   whole 4 MiB regions, D is the value the module read then (dirty-low),
   the labels 1048576, the copies' bound state::default_bound of the
-  volume's size, the least bound the sum of the four, the bound given
-  under it, and `Give --bound M` names that least. At LABEL least-1,
-  the same least as the probe's of that command.
+  volume's size, the state above the small files' 64 KiB, the least
+  bound the sum of the four, the bound given under it, and `Give
+  --bound M` names that least. At least-1, the same least as the
+  probe's of that command (no rounding: M - 1 is refused, M made).
 - nothing_made_LABEL: no directory, the bucket's listing as it was
   before the run, the pins of snap/ct as they were. ERROR where a
   listing is missing (the rig could not show it).
-- made_LABEL (a run CASES says is made, at the least bound): exit 0 and
-  a directory with the volume's files. A daemon that refuses its own
-  least bound (an off-by-one in the check) is caught here.
+- made_LABEL (a run CASES says is made, at the least or with no bound):
+  exit 0 and a directory with the volume's files. A daemon that refuses
+  its own least bound (an off-by-one in the check) is caught here.
+
+- raised (ERROR only): the course put zfs_dirty_data_max back to the
+  node's value, and the floor from it is above the floor at create, so
+  that a bound made at the least is under the floor: else the course did
+  not do what it says.
+
+The runs at the raised value (#241, the lead's ruling and its review):
+- again_LABEL: the clone made at M, run again with M: exit 0. A daemon
+  that checks the least again with the value now (the bug #241's review
+  found) is caught here.
+- refused_LABEL (other): the clone made at M run again with M + 4096 or
+  with no --bound, and the clone made with none run again with M: exit
+  2 and the other bound's words (OTHER), naming the bound the volume
+  was made with and the one given.
+- unchanged_LABEL: the clone's directory, every file's bytes in it, the
+  bucket's listing and snap/ct's pins as they were before the run.
 
 The starts (SERVES):
 - start_K: serve K of the volume made at the least came ready. Serve 2
@@ -39,10 +57,6 @@ The starts (SERVES):
   the status has them, are the bound, the value the module read and the
   floor from it. FIGURES_REQUIRED says whether one missing is FAILED or
   INFO.
-- raised (ERROR only): the course put zfs_dirty_data_max back to the
-  node's value, and the floor from it is above the floor at create, so
-  that the bound is under the floor at serve 2: else the course did not
-  do what it says.
 - start_line: serve 2's standard error has a line that names the bound,
   the floor now, and the value now and at create (decimal bytes).
 
@@ -70,27 +84,38 @@ import cache_check as cc  # noqa: E402
 
 RigError = cc.RigError
 
-# --- The daemon's words and names (M3.8 step 1 and the status of step
-# 2, as the design note gives them; not in the tree when this was
-# written). Fix them here, and UNDER_* in cache-under-record.sh, when
-# step 1 lands. ---
+# --- The daemon's words and names, as M3.8 step 1 built them (#241:
+# bins/skyzfsd/src/bound.rs, commands.rs's other_bound,
+# crates/skyzfs-local/src/inplace/bound.rs), and the status of step 2
+# as the design note names it (not built at #241). ---
 # Exit::Usage, "nothing was done".
 EXIT_REFUSED = 2
-# The refusal, its whitespace made single spaces (the note wraps it over
-# four lines).
+# The refusal under the least (bound::under_least), its whitespace made
+# single spaces (the daemon wraps it over four lines).
 REFUSAL = re.compile(
     r"skyzfsd (?P<cmd>create|clone): --bound (?P<bound>\d+) is under the least this node allows, "
     r"(?P<least>\d+) bytes: the floor (?P<floor>\d+) \(3 x zfs_dirty_data_max (?P<dirty>\d+), "
     r"in 4 MiB regions\), the copies' bound (?P<copies>\d+), the state (?P<state>\d+) and the labels "
     r"(?P<labels>\d+)\. Give --bound (?P<give>\d+) or more, or lower zfs_dirty_data_max on this node\. "
     r"Nothing was made\.")
+# The refusal of a clone run again with another bound than its volume's
+# (other_bound): each bound is `--bound N` or `no --bound`.
+OTHER = re.compile(
+    r"skyzfsd: (?P<dir>\S+) holds this clone's volume, made with (?P<recorded>--bound \d+|no --bound), "
+    r"and this command gives (?P<given>--bound \d+|no --bound): a clone's bound is set when its volume is "
+    r"made, and running the command again does not change it\. Run it with (?P=recorded) to take the "
+    r"volume as it is, or delete the clone \(skyzfsd delete --clone \.\.\. --dir (?P=dir)\) and clone it "
+    r"again with (?P=given)\. Nothing was done")
 FLOOR_MULTIPLE = 3
 REGION = 4 << 20
 LABELS = 1 << 20
+# bound::SMALL_FILES: the small files' share of the state term (sixteen
+# 4 KiB blocks); the state is that plus the present and intent maps.
+SMALL_FILES = 16 * 4096
 # state::default_bound (crates/skyzfs-local/src/inplace/state.rs).
 COPIES_DIVISOR = 256
 COPIES_MIN = 256 << 20
-# The status (version 24).
+# The status (version 24, step 2 of the note's item 6).
 UNDER_KEY = 'cache_under_floor'
 FIGURES = (('cache_bound', 'bound'), ('cache_dirty_data_max', 'dirty'), ('cache_floor', 'floor'))
 FIGURES_REQUIRED = False
@@ -99,22 +124,34 @@ PAST_KEYS = ('cache_past_bound', 'cache_overshoot', 'cache_overshoot_max', 'cach
 
 # --- The course's table. ---
 COURSES = ('cunder',)
-# LABEL -> (command, the bound given, what it must end in), in the order
-# the course runs them; probe is a bound far under any floor, least-1 and
-# least the probe's least of that command less one and as given.
+# LABEL -> (command, the bound given, what it must end in, the value of
+# zfs_dirty_data_max then, the run whose clone it runs again or None), in
+# the order the course runs them. The bound: probe is one far under any
+# floor; least-1, least and least+4096 the least its command's probe
+# named, less one, as named and 4096 more; none no --bound. What it ends
+# in: refused (exit 2, under the least, nothing made), made (exit 0), again
+# (exit 0 and nothing changed: the clone taken as it is) and other (exit
+# 2, the other bound's words naming both, nothing changed).
 CASES = {
-    'crprobe': ('create', 'probe', 'refused'),
-    'clprobe': ('clone', 'probe', 'refused'),
-    'clunder': ('clone', 'least-1', 'refused'),
-    'clat': ('clone', 'least', 'made'),
-    'crunder': ('create', 'least-1', 'refused'),
-    'crat': ('create', 'least', 'made'),
+    'crprobe': ('create', 'probe', 'refused', 'low', None),
+    'clprobe': ('clone', 'probe', 'refused', 'low', None),
+    'clunder': ('clone', 'least-1', 'refused', 'low', None),
+    'clat': ('clone', 'least', 'made', 'low', None),
+    'clfree': ('clone', 'none', 'made', 'low', None),
+    'crunder': ('create', 'least-1', 'refused', 'low', None),
+    'crat': ('create', 'least', 'made', 'low', None),
+    'clagain': ('clone', 'least', 'again', 'raised', 'clat'),
+    'clother': ('clone', 'least+4096', 'other', 'raised', 'clat'),
+    'clnone': ('clone', 'none', 'other', 'raised', 'clat'),
+    'clextra': ('clone', 'least', 'other', 'raised', 'clfree'),
 }
 PROBE = {'create': 'crprobe', 'clone': 'clprobe'}
 # The volume the starts serve: the one made at the least.
 SERVED = 'crat'
 # K -> (the value of zfs_dirty_data_max at serve K, cache_under_floor).
 SERVES = {1: ('low', '0'), 2: ('raised', '1')}
+# What a bound-less run's bound is in the course's args and in the words.
+NONE = 'none'
 
 
 def floor_of(dirty):
@@ -131,6 +168,11 @@ def number(text, what):
     if not t.isdigit():
         raise RigError(f'{what}: not a number: {t[:80]!r}')
     return int(t)
+
+
+def said_bound(bound):
+    """A bound (int, or None for none) as the daemon's other-bound words say it."""
+    return 'no --bound' if bound is None else f'--bound {bound}'
 
 
 def listing(cdir, fn):
@@ -153,10 +195,13 @@ def run_facts(cdir, label):
         raise RigError(f'run-{label}.args: not command, bound, directory')
     out = cc.text(cdir, f'run-{label}.out', must=False) or ''
     err = cc.text(cdir, f'run-{label}.err', must=False) or ''
-    return {'skipped': None, 'cmd': args[0], 'bound': number(args[1], f'run-{label}.args bound'),
+    return {'skipped': None, 'cmd': args[0],
+            'bound': None if args[1] == NONE else number(args[1], f'run-{label}.args bound'),
             'rc': cc.text(cdir, f'run-{label}.rc').strip(), 'said': cc.flat(out + ' ' + err),
             'before': cc.text(cdir, f'run-{label}.before').strip(),
             'after': cc.text(cdir, f'run-{label}.dir').strip(),
+            'sums': (cc.text(cdir, f'run-{label}.sum.before', must=False),
+                     cc.text(cdir, f'run-{label}.sum.after', must=False)),
             'bucket': (listing(cdir, f'bucket-{label}.before'), listing(cdir, f'bucket-{label}.after')),
             'pins': (listing(cdir, f'pins-{label}.before'), listing(cdir, f'pins-{label}.after'))}
 
@@ -169,21 +214,27 @@ def words(said):
     return {k: v if k == 'cmd' else int(v) for k, v in m.groupdict().items()}
 
 
+ANY = object()
+
+
 def bound_wanted(label, runs):
-    """The bound the table says LABEL is given, or None for a probe (any bound under the least): the least
-    its command's probe gave (`Give --bound M`, which the course reads), less one at least-1."""
-    cmd, rule, _ = CASES[label]
+    """The bound the table says LABEL is given: ANY for a probe (any bound under the least), None for none,
+    else from the least its command's probe gave (`Give --bound M`, which the course reads)."""
+    cmd, rule = CASES[label][:2]
     if rule == 'probe':
+        return ANY
+    if rule == NONE:
         return None
-    w = words(runs[PROBE[cmd]].get('said', '')) if not runs[PROBE[cmd]]['skipped'] else None
+    probe = runs[PROBE[cmd]]
+    w = None if probe['skipped'] else words(probe['said'])
     if w is None:
         raise RigError(f'{label} ran with no least bound from {PROBE[cmd]}')
-    return w['give'] - 1 if rule == 'least-1' else w['give']
+    return w['give'] + {'least-1': -1, 'least': 0, 'least+4096': 4096}[rule]
 
 
 def judge_refused(label, run, size, dirty, probe=None):
-    """refused_LABEL and least_LABEL for a run that must be refused. PROBE: the probe's words of the same
-    command, for a run at least-1."""
+    """refused_LABEL and least_LABEL for a run that must be refused under the least. PROBE: the probe's words of
+    the same command, for a run at least-1."""
     cmd = CASES[label][0]
     w = words(run['said'])
     if run['rc'] == '0':
@@ -212,8 +263,8 @@ def judge_refused(label, run, size, dirty, probe=None):
         wrong.append(f'the labels {w["labels"]}, not {LABELS}')
     if w['copies'] != copies_bound(size):
         wrong.append(f'the copies\' bound {w["copies"]}, not {copies_bound(size)} for {size} bytes')
-    if w['state'] <= 0:
-        wrong.append('the state 0')
+    if w['state'] <= SMALL_FILES:
+        wrong.append(f'the state {w["state"]}, not above the small files\' {SMALL_FILES} and the two maps')
     if w['least'] != w['floor'] + w['copies'] + w['state'] + w['labels']:
         wrong.append(f'the least {w["least"]}, not the sum {w["floor"] + w["copies"] + w["state"] + w["labels"]}')
     if w['give'] != w['least']:
@@ -230,14 +281,21 @@ def judge_refused(label, run, size, dirty, probe=None):
     return lines
 
 
+def listings_missing(run):
+    for what, (before, after) in (('the bucket\'s listing', run['bucket']), ('snap/ct\'s pins', run['pins'])):
+        if before is None or after is None:
+            return f'{what} before or after the run is missing or its command failed'
+    return None
+
+
 def judge_nothing(label, run):
     """nothing_made_LABEL: no directory, the bucket and snap/ct's pins as they were."""
     key = f'nothing_made_{label}'
     if run['before'] != 'absent':
         return key, 'ERROR', f'its directory was there before the run: {run["before"][:120]}'
-    for what, (before, after) in (('the bucket\'s listing', run['bucket']), ('snap/ct\'s pins', run['pins'])):
-        if before is None or after is None:
-            return key, 'ERROR', f'{what} before or after the run is missing or its command failed'
+    missing = listings_missing(run)
+    if missing:
+        return key, 'ERROR', missing
     wrong = []
     if run['after'] != 'absent':
         wrong.append(f'a directory holding {run["after"][:120] or "nothing"}')
@@ -251,51 +309,118 @@ def judge_nothing(label, run):
     return key, 'ok', f'no directory, nothing new in the bucket ({len(run["bucket"][1])} entries), pins as they were'
 
 
+def judge_unchanged(label, run):
+    """unchanged_LABEL (a run again): its directory, every file's bytes in it, the bucket and snap/ct's pins
+    as they were before the run."""
+    key = f'unchanged_{label}'
+    if run['before'] in ('absent', ''):
+        return key, 'ERROR', 'the clone\'s directory was not there before the run again'
+    missing = listings_missing(run)
+    if missing or None in run['sums']:
+        return key, 'ERROR', missing or 'the digests of the directory\'s files before or after are missing'
+    wrong = []
+    if run['after'] != run['before']:
+        wrong.append(f'the directory held {cc.flat(run["before"])}, then {cc.flat(run["after"])}')
+    elif run['sums'][0] != run['sums'][1]:
+        a, b = set(run['sums'][0].splitlines()), set(run['sums'][1].splitlines())
+        wrong.append('files changed: ' + ' '.join(sorted(ln.split()[-1] for ln in b - a))[:200])
+    if run['bucket'][0] != run['bucket'][1]:
+        new, gone = run['bucket'][1] - run['bucket'][0], run['bucket'][0] - run['bucket'][1]
+        wrong.append(f'the bucket: {len(new)} new, {len(gone)} gone: {" ".join(sorted(new | gone)[:5])}')
+    if run['pins'][0] != run['pins'][1]:
+        wrong.append(f'snap/ct\'s pins {sorted(run["pins"][0])} became {sorted(run["pins"][1])}')
+    if wrong:
+        return key, 'FAILED', 'the run again changed ' + '; '.join(wrong)
+    return key, 'ok', 'the directory, its files, the bucket and the pins as they were'
+
+
+def judge_again(label, run, raised):
+    """again_LABEL: a clone run again with the bound its volume was made with, after the raise: exit 0."""
+    key = f'again_{label}'
+    if run['rc'] != '0':
+        return key, 'FAILED', (f'clone {said_bound(run["bound"])} run again with its own bound at zfs_dirty_data_max '
+                               f'{raised} ended {run["rc"]}: {run["said"][:300]}')
+    return key, 'ok', f'exit 0 with {said_bound(run["bound"])} at zfs_dirty_data_max {raised}'
+
+
+def judge_other(label, run, recorded):
+    """refused_LABEL for a clone run again with another bound than RECORDED (its volume's; None for none)."""
+    key = f'refused_{label}'
+    want_r, want_g = said_bound(recorded), said_bound(run['bound'])
+    if run['rc'] == '0':
+        return key, 'FAILED', f'made with {want_r}, run again with {want_g}: ended 0, the volume taken'
+    if run['rc'] != str(EXIT_REFUSED):
+        return key, 'FAILED', f'{want_g} on a clone made with {want_r} ended {run["rc"]}, not {EXIT_REFUSED}: ' \
+                              f'{run["said"][:300]}'
+    m = OTHER.search(run['said'])
+    if not m:
+        return key, 'FAILED', f'{want_g} on a clone made with {want_r} ended {EXIT_REFUSED} without the other ' \
+                              f'bound\'s words: {run["said"][:300]}'
+    if (m.group('recorded'), m.group('given')) != (want_r, want_g):
+        return key, 'FAILED', (f'the refusal names `made with {m.group("recorded")}` and `gives {m.group("given")}`, '
+                               f'not {want_r} and {want_g}')
+    return key, 'ok', f'exit {EXIT_REFUSED}: made with {want_r}, given {want_g}'
+
+
 def judge_made(label, run):
     key = f'made_{label}'
     if run['rc'] != '0':
-        return key, 'FAILED', (f'{CASES[label][0]} --bound {run["bound"]}, the least bound, ended {run["rc"]}: '
+        return key, 'FAILED', (f'{CASES[label][0]} {said_bound(run["bound"])} ended {run["rc"]}: '
                                f'{run["said"][:300]}')
     if run['after'] in ('absent', ''):
         return key, 'FAILED', f'{CASES[label][0]} ended 0 and its directory holds nothing'
-    return key, 'ok', f'made at --bound {run["bound"]}'
+    return key, 'ok', f'made with {said_bound(run["bound"])}'
 
 
-def judge_runs(runs, size, dirty):
-    """Every run of CASES, in order -> lines."""
+def first_key(label):
+    return {'refused': 'refused', 'made': 'made', 'again': 'again', 'other': 'refused'}[CASES[label][2]] \
+        + f'_{label}'
+
+
+def judge_runs(runs, size, dirty, labels, raised=None):
+    """The runs LABELS of CASES, in order -> lines. DIRTY: the value read when they ran under the least."""
     lines = []
-    for label, (cmd, rule, want) in CASES.items():
+    for label in labels:
+        cmd, rule, want, _, of = CASES[label]
         run = runs[label]
         if run['skipped']:
-            lines.append((f'{"refused" if want == "refused" else "made"}_{label}', 'INFO',
-                          f'not run: {run["skipped"]}'))
+            lines.append((first_key(label), 'INFO', f'not run: {run["skipped"]}'))
             continue
         if run['cmd'] != cmd:
             raise RigError(f'{label} ran {run["cmd"]}, where CASES says {cmd}')
         b = bound_wanted(label, runs)
-        if b is not None and b != run['bound']:
-            raise RigError(f'{label} ran with --bound {run["bound"]}, where CASES says {rule}: {b}')
+        if b is not ANY and b != run['bound']:
+            raise RigError(f'{label} ran with {said_bound(run["bound"])}, where CASES says {rule}: {said_bound(b)}')
+        if of is not None and (runs[of]['skipped'] or runs[of]['rc'] != '0'):
+            raise RigError(f'{label} ran again {of}, which was not made')
         if want == 'refused':
             probe = None
             if rule != 'probe':
                 probe = words(runs[PROBE[cmd]]['said'])
             lines += judge_refused(label, run, size, dirty, probe)
             lines.append(judge_nothing(label, run))
-        else:
+        elif want == 'made':
             lines.append(judge_made(label, run))
+        elif want == 'again':
+            lines.append(judge_again(label, run, raised))
+            lines.append(judge_unchanged(label, run))
+        else:
+            lines.append(judge_other(label, run, runs[of]['bound']))
+            lines.append(judge_unchanged(label, run))
     return lines
 
 
-def judge_raised(dirty0, low, raised, bound):
-    """raised: the course put the value back and the bound is under the floor from it (ERROR otherwise)."""
+def judge_raised(dirty0, low, raised):
+    """raised: the course put the value back and the floor from it is above the floor at create, so that a
+    bound made at the least is under the floor (ERROR otherwise)."""
     if raised is None:
         return 'raised', 'ERROR', 'no dirty-raised.txt: the course did not raise zfs_dirty_data_max'
     if raised != dirty0:
         return 'raised', 'ERROR', f'zfs_dirty_data_max read {raised} after the raise, not the node\'s {dirty0}'
     if floor_of(raised) <= floor_of(low):
         return 'raised', 'ERROR', (f'the floor from {raised} ({floor_of(raised)}) is not above the floor at create '
-                                   f'({floor_of(low)}): the bound {bound} is not under the floor at serve 2')
-    return 'raised', 'ok', (f'zfs_dirty_data_max {low} at create, {raised} at serve 2: the floor {floor_of(low)} '
+                                   f'({floor_of(low)}): a bound made at the least is not under the floor')
+    return 'raised', 'ok', (f'zfs_dirty_data_max {low} at create, {raised} after: the floor {floor_of(low)} '
                             f'became {floor_of(raised)}, the least bound by {floor_of(raised) - floor_of(low)} more')
 
 
@@ -417,7 +542,16 @@ def judge(rdir, rep):
     raised_t = cc.text(cdir, 'dirty-raised.txt', must=False)
     raised = None if raised_t is None else number(raised_t, 'dirty-raised.txt')
     runs = {label: run_facts(cdir, label) for label in CASES}
-    for line in judge_runs(runs, size, low):
+    for line in judge_runs(runs, size, low, [x for x in CASES if CASES[x][3] == 'low']):
+        rep.put(*line)
+    later = [x for x in CASES if CASES[x][3] == 'raised']
+    if raised is not None or any(not runs[x]['skipped'] for x in later) \
+            or cc.text(cdir, 'start-2.txt', must=False) is not None:
+        line = judge_raised(dirty0, low, raised)
+        rep.put(*line)
+        if line[1] != 'ok':
+            return
+    for line in judge_runs(runs, size, low, later, raised):
         rep.put(*line)
     served = runs[SERVED]
     if served['skipped'] or served['rc'] != '0':
@@ -427,11 +561,6 @@ def judge(rdir, rep):
     dirty = {'low': low, 'raised': raised}
     for k, (when, _) in SERVES.items():
         start = cc.text(cdir, f'start-{k}.txt', must=False)
-        if when == 'raised' and start is not None:
-            line = judge_raised(dirty0, low, raised, bound)
-            rep.put(*line)
-            if line[1] != 'ok':
-                return
         st = cc.read_status(cc.text(cdir, f'status-{k}.txt', must=False) or '')
         for line in judge_serve(k, start, st, bound, dirty[when]):
             rep.put(*line)

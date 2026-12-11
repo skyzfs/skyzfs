@@ -40,9 +40,12 @@ name: skyzfs-cache-rig
 # least the node allows must be refused (exit 2, the design note's words,
 # no directory, nothing new in the bucket, no pin) and made at the least;
 # the volume made at the least serves at that value (cache_under_floor
-# 0), and once the value is put back, which raises the floor far past
-# its bound, must start all the same, say cache_under_floor 1 and a line
-# on standard error, and serve a writer of twice its bound. The bucket is
+# 0). Once the value is put back, which raises the floor far past the
+# bounds made, the clone made at the least run again with its bound must
+# be taken with nothing changed, and with another bound, none, or a bound
+# on a clone made with none, refused with exit 2 naming both (#241); the
+# volume must start all the same, say cache_under_floor 1 and a line on
+# standard error, and serve a writer of twice its bound. The bucket is
 # listed through MinIO's data directory (CUT_S3_LIST).
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel

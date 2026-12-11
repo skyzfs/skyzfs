@@ -17,29 +17,38 @@
 #    is small enough for the volume (the copies' bound alone is 256 MiB).
 #    No pool is imported while it is low but the course's own, at serve
 #    1, which imports nothing.
-# 3. The runs of CASES (cache_under_check.py), in its order: create and
-#    clone with a bound far under any floor (the probes: their words
-#    name the least bound M of the node), with M - 1 (refused), and with
-#    M (made; the create's volume at VOL is the one served). Each run
-#    keeps its directory's listing before and after, the bucket's
-#    listing (CUT_S3_LIST) and node B's pins of snap/ct around it.
+# 3. The runs of CASES (cache_under_check.py) made at the low value, in
+#    its order: create and clone with a bound far under any floor (the
+#    probes: their words name the least bound M of the node), with M - 1
+#    (refused), and with M (made; the create's volume at VOL is the one
+#    served); a clone with no --bound (made, unbounded). Each run keeps
+#    its directory's listing and its files' digests before and after,
+#    the bucket's listing (CUT_S3_LIST) and node B's pins of snap/ct
+#    around it.
 # 4. Serve 1 of the volume at the low value: its status (cache_under_floor
 #    0). Stopped with SIGTERM; the device stays.
 # 5. zfs_dirty_data_max put back to the node's value (the raise: the
-#    floor from it is far above M). Serve 2 takes the device over and
-#    must come ready; its status (cache_under_floor 1). The pool is
-#    imported and a writer writes UNDER_WRITE_FACTOR x M in 4 MiB files
-#    rewritten in turn (UNDER_FILES of them, so the pool does not fill),
-#    within UNDER_WORK_S; then the status, `zpool status -p`, the export
-#    and the uploader's rest. end() stops serve 2.
+#    floor from it is far above M). The runs made at the raised value:
+#    the clone made at M run again with M (taken as it is, nothing
+#    changed: #241's review), with M + 4096 and with no --bound, and the
+#    unbounded clone with M (each refused with exit 2, naming both
+#    bounds, nothing changed).
+# 6. Serve 2 takes the device over and must come ready; its status
+#    (cache_under_floor 1). The pool is imported and a writer writes
+#    UNDER_WRITE_FACTOR x M in 4 MiB files rewritten in turn (UNDER_FILES
+#    of them, so the pool does not fill), within UNDER_WORK_S; then the
+#    status, `zpool status -p`, the export and the uploader's rest. end()
+#    stops serve 2.
 #
 # Its files are in DIR/u:
 # - size.txt: the volume's size; dirty-0.txt, dirty-low.txt and
 #   dirty-raised.txt: zfs_dirty_data_max as the module read it before,
 #   once lowered and once put back;
-# - run-LABEL.{args,out,err,rc}: each run (args: the command, the bound,
-#   the directory); run-LABEL.before and run-LABEL.dir: the directory's
-#   listing before and after (`absent` where there was none);
+# - run-LABEL.{args,out,err,rc}: each run (args: the command, the bound
+#   or none, the directory, the volume); run-LABEL.before and
+#   run-LABEL.dir: the directory's listing before and after (`absent`
+#   where there was none); run-LABEL.sum.{before,after}: its files'
+#   SHA-256;
 #   bucket-LABEL.{before,after} with .rc and .err: the bucket's listing;
 #   pins-LABEL.{before,after}: node B's pins of snap/ct;
 #   run-LABEL.skipped: why a run was not made;
@@ -54,9 +63,9 @@
 # here.
 # shellcheck disable=SC2034,SC2153,SC2329
 
-# --- The daemon's names (M3.8 step 1, as the design note gives them;
-# not in the tree when this was written). Fix them here, and the words
-# in cache_under_check.py, when step 1 lands. ---
+# --- The daemon's names, as M3.8 step 1 built them (#241); the status
+# key is step 2's, as the design note names it. Fix them here and the
+# words in cache_under_check.py together. ---
 # The option of create and clone that gives the bound, in bytes.
 UNDER_OPT=--bound
 # The module parameter the floor is 3 times.
@@ -72,8 +81,10 @@ UNDER_GIVE_SED='s/.*Give --bound \([0-9][0-9]*\) or more.*/\1/p'
 UNDER_D_LOW=${CUT_UNDER_D_LOW:-$((16 << 20))}
 # The probes' bound: under any floor.
 UNDER_PROBE=4096
-# The runs, in cache_under_check.py's CASES order: LABEL COMMAND RULE.
-UNDER_CASES="crprobe:create:probe clprobe:clone:probe clunder:clone:least-1 clat:clone:least crunder:create:least-1 crat:create:least"
+# The runs, in cache_under_check.py's CASES order:
+# LABEL:COMMAND:RULE:WHEN:OF, OF the run whose clone it runs again (- for
+# none). RULE: probe, least-1, least, least+4096 or none (no --bound).
+UNDER_CASES="crprobe:create:probe:low:- clprobe:clone:probe:low:- clunder:clone:least-1:low:- clat:clone:least:low:- clfree:clone:none:low:- crunder:create:least-1:low:- crat:create:least:low:- clagain:clone:least:raised:clat clother:clone:least+4096:raised:clat clnone:clone:none:raised:clat clextra:clone:least:raised:clfree"
 UNDER_WRITE_FACTOR=${CUT_UNDER_WRITE_FACTOR:-2}
 UNDER_FILES=16
 UNDER_WORK_S=${CUT_UNDER_WORK_S:-900}
@@ -99,35 +110,42 @@ under_bucket() {
 }
 # DIR -> its listing, or `absent`.
 under_ls() { if [ -e "$1" ]; then ls -A "$1"; else echo absent; fi; }
+# DIR -> the SHA-256 of each file in it, by name, or `absent`.
+under_sums() {
+    if [ -d "$1" ]; then (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --); else echo absent; fi
+}
 # FILE: node B's pins of snap/ct of cut-NAME into DIR/u/FILE.
 under_pins() {
     nodeb pins --ref "snap/$CLONE_T" > "$CDIR/$1" 2>&1 || rig_error "node B's pins failed: $(tail -n 2 "$CDIR/$1")"
 }
-# LABEL COMMAND BOUND DIR: create (a cache volume of cut-NAME's head) or
-# clone (of ct, as clu-LABEL-NAME) into DIR with the bound, and what was
-# there around it.
+# LABEL COMMAND BOUND DIR VOLUME: create (a cache volume of cut-NAME's
+# head) or clone (of ct, as VOLUME) into DIR with the bound (none: no
+# --bound), and what was there around it.
 under_run() {
-    local label=$1 cmd=$2 bound=$3 dir=$4 rc=0
-    printf '%s\n' "$cmd" "$bound" "$dir" > "$CDIR/run-$label.args"
+    local label=$1 cmd=$2 bound=$3 dir=$4 vol=$5 rc=0 opt=()
+    [ "$bound" = none ] || opt=("$UNDER_OPT" "$bound")
+    printf '%s\n' "$cmd" "$bound" "$dir" "$vol" > "$CDIR/run-$label.args"
     under_ls "$dir" > "$CDIR/run-$label.before"
+    under_sums "$dir" > "$CDIR/run-$label.sum.before"
     under_bucket "bucket-$label.before"
     under_pins "pins-$label.before"
     case $cmd in
     create)
         timeout 180 "$SKYZFSD" create --dir "$dir" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-            --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" \
-            "$UNDER_OPT" "$bound" > "$CDIR/run-$label.out" 2> "$CDIR/run-$label.err" || rc=$? ;;
+            --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "$vol" "${CACHE_CREATE[@]}" \
+            "${opt[@]}" > "$CDIR/run-$label.out" 2> "$CDIR/run-$label.err" || rc=$? ;;
     clone)
         timeout 180 "$SKYZFSD" clone --dir "$dir" --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" \
-            --volume "clu-$label-$NAME" --from "cut-$NAME" --snapshot "$CLONE_T" --run-dir "$RUN" \
-            "$UNDER_OPT" "$bound" > "$CDIR/run-$label.out" 2> "$CDIR/run-$label.err" || rc=$? ;;
+            --volume "$vol" --from "cut-$NAME" --snapshot "$CLONE_T" --run-dir "$RUN" \
+            "${opt[@]}" > "$CDIR/run-$label.out" 2> "$CDIR/run-$label.err" || rc=$? ;;
     *) rig_error "no command $cmd for $label" ;;
     esac
     echo "$rc" > "$CDIR/run-$label.rc"
     under_ls "$dir" > "$CDIR/run-$label.dir"
+    under_sums "$dir" > "$CDIR/run-$label.sum.after"
     under_bucket "bucket-$label.after"
     under_pins "pins-$label.after"
-    log "$NAME: $cmd $UNDER_OPT $bound ($label) ended $rc: $(tail -n 1 "$CDIR/run-$label.err" "$CDIR/run-$label.out" | tr '\n' ' ')"
+    log "$NAME: $cmd ${opt[*]:-(no bound)} ($label) ended $rc: $(tail -n 1 "$CDIR/run-$label.err" "$CDIR/run-$label.out" | tr '\n' ' ')"
 }
 # LABEL -> the least bound its words name, or nothing.
 under_give() {
@@ -135,36 +153,41 @@ under_give() {
 }
 # LABEL WHY: a run not made.
 under_skip() { echo "$2" > "$CDIR/run-$1.skipped"; log "$NAME: $1 not run: $2"; }
-# LABEL -> COMMAND RULE of UNDER_CASES.
-under_case() {
-    local c
-    for c in $UNDER_CASES; do
-        [ "${c%%:*}" = "$1" ] || continue
-        c=${c#*:}; echo "${c%%:*} ${c#*:}"; return 0
-    done
-    rig_error "no case $1 in UNDER_CASES"
-}
-# Each run of UNDER_CASES, its bound from its command's probe. The
-# create at the least makes the volume at VOL; the other directories are
-# WORK/u-LABEL, removed after.
+# WHEN: each run of UNDER_CASES made at WHEN (low or raised), its bound
+# from its command's probe. The create at the least makes the volume at
+# VOL; any other run is in WORK/u-LABEL (a clone as clu-LABEL-NAME), or,
+# where it runs OF's clone again, in OF's directory with OF's volume. A
+# run of a clone that was not made, or with no least named, is not made.
 under_runs() {
-    local c label cmd rule least bound dir
+    local c label cmd rule when of least bound dir vol
     for c in $UNDER_CASES; do
-        label=${c%%:*}
-        read -r cmd rule <<< "$(under_case "$label")"
-        dir=$WORK/u-$label
-        [ "$label" != crat ] || dir=$VOL
+        IFS=: read -r label cmd rule when of <<< "$c"
+        [ "$when" = "$1" ] || continue
+        if [ "$of" = - ]; then
+            dir=$WORK/u-$label; vol=clu-$label-$NAME
+            [ "$cmd" = clone ] || vol=cut-$NAME
+            [ "$label" != crat ] || dir=$VOL
+            rm -rf "${dir:?}"
+        else
+            dir=$WORK/u-$of; vol=clu-$of-$NAME
+            if [ "$(cat "$CDIR/run-$of.rc" 2>/dev/null)" != 0 ]; then
+                under_skip "$label" "$of, whose clone it runs again, was not made"; continue
+            fi
+        fi
         case $rule in
         probe) bound=$UNDER_PROBE ;;
-        least|least-1)
+        none) bound=none ;;
+        least|least-1|least+4096)
             least=$(under_give "$([ "$cmd" = create ] && echo crprobe || echo clprobe)")
             if [ -z "$least" ]; then under_skip "$label" "the probe's words of $cmd named no least bound"; continue; fi
-            bound=$least
-            [ "$rule" = least ] || bound=$((least - 1)) ;;
+            case $rule in
+            least) bound=$least ;;
+            least-1) bound=$((least - 1)) ;;
+            *) bound=$((least + 4096)) ;;
+            esac ;;
+        *) rig_error "no rule $rule for $label" ;;
         esac
-        rm -rf "${dir:?}"
-        under_run "$label" "$cmd" "$bound" "$dir"
-        [ "$dir" = "$VOL" ] || rm -rf "${dir:?}"
+        under_run "$label" "$cmd" "$bound" "$dir" "$vol"
     done
 }
 # K: serve K of VOL; start-K.txt says ready, `ended STATUS` (it ended
@@ -239,7 +262,7 @@ under_dirty() {
     cat "$ZFS_PARAMS/$UNDER_PARAM" > "$CDIR/$1" 2>&1 || rig_error "reading $ZFS_PARAMS/$UNDER_PARAM failed: $(cat "$CDIR/$1")"
 }
 rec_cunder() {
-    local least
+    local least served
     CDIR=$RDIR/u
     mkdir -p "$CDIR"
     : > "$CDIR/verdicts.tsv"
@@ -253,19 +276,21 @@ rec_cunder() {
     under_dirty dirty-low.txt
     [ "$(cat "$CDIR/dirty-low.txt")" = "$UNDER_D_LOW" ] \
         || rig_error "$UNDER_PARAM reads $(cat "$CDIR/dirty-low.txt") after it was set to $UNDER_D_LOW"
-    under_runs
+    under_runs low
     # The seed's serve was stopped: from here a serve of the course's
     # own, or none (end() then stops nothing).
     DAEMON_GONE=1
-    if [ ! -s "$CDIR/run-crat.rc" ] || [ "$(cat "$CDIR/run-crat.rc")" != 0 ]; then
-        zfs_untune
-        return 0
+    served=""
+    if [ "$(cat "$CDIR/run-crat.rc" 2>/dev/null)" = 0 ] && under_serve 1; then
+        cache_stop 1
+        served=1
     fi
-    if ! under_serve 1; then zfs_untune; return 0; fi
-    cache_stop 1
-    # The raise: the node's own value, whose floor is far above the bound.
+    # The raise: the node's own value, whose floor is far above the
+    # bounds made at the least.
     zfs_untune
     under_dirty dirty-raised.txt
+    under_runs raised
+    [ -n "$served" ] || return 0
     under_serve 2 || return 0
     DAEMON_GONE=""
     import_pool
