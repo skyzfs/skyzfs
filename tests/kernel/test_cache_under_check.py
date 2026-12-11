@@ -279,6 +279,59 @@ class PlantedWaiting(Base):
         self.assertEqual((v['under_floor_1'], v['under_floor_2'], v['start_line'], rc),
                          ('FAILED', 'WAITING', 'WAITING', 1), lines)
 
+    def test_the_values_swapped_fail(self):
+        """A step-2 build that says 1 at serve 1 and 0 at serve 2, writes no line, and has its figures right:
+        built and wrong, so FAILED and not WAITING (the review of #242)."""
+        self.d.close()
+        self.d = Dir(step2=True)
+        self.d.put('status-1.txt', status(1, cache_under_floor='1'))
+        self.d.put('status-2.txt', status(2, cache_under_floor='0'))
+        self.d.put('serve-2.log', 'serving device 0 (taken over)\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['under_floor_1'], v['under_floor_2'], v['start_line'], rc),
+                         ('FAILED', 'FAILED', 'FAILED', 1), lines)
+        self.assertEqual((v['figures_1'], v['figures_2']), ('ok', 'ok'), lines)
+        for k in uc.WAITING:
+            self.assertIn('built, and wrong', lines[k][1])
+
+    def test_garbage_values_fail(self):
+        for k, garbage in ((1, 'yes'), (2, 'yes'), (1, ''), (2, '2'), (2, '-1')):
+            with self.subTest(k=k, garbage=garbage):
+                d = Dir(step2=False)
+                try:
+                    d.put(f'status-{k}.txt', status(k, False, cache_under_floor=garbage))
+                    lines, rc = d.lines()
+                    self.assertEqual((lines[f'under_floor_{k}'][0], rc), ('FAILED', 1), lines)
+                    self.assertEqual(lines[f'under_floor_{3 - k}'][0], 'WAITING', lines)
+                finally:
+                    d.close()
+
+    def test_a_status_with_the_key_and_no_line_fails(self):
+        """Serve 2's status has cache_under_floor right and the start writes no line: the line is built and
+        missing, so FAILED (the status of serve 1 alone is as #241's)."""
+        self.d.put('status-2.txt', status(2, cache_under_floor='1'))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['under_floor_1'], v['under_floor_2'], v['start_line'], rc),
+                         ('WAITING', 'FAILED', 'FAILED', 1), lines)
+        self.assertIn('take it out of WAITING', lines['under_floor_2'][1])
+        self.assertIn('built, and wrong', lines['start_line'][1])
+
+    def test_a_line_and_no_key_waits(self):
+        """No status key in serve 2's status: the line, even one that names the figures, is not judged met by
+        itself (only the key says step 2 is built), so a line that does not name them all still WAITS."""
+        self.d.put('serve-2.log', f'the bound {M} is under the floor {uc.floor_of(D0)}\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['start_line'], rc), ('WAITING', 0), lines)
+        self.assertIn(f'its status has no {uc.UNDER_KEY}', lines['start_line'][1])
+
+    def test_not_built_outside_the_table_fails(self):
+        """With the table flipped, a pin not built is FAILED with the same words."""
+        lines, rc = self.d.lines({})
+        self.assertEqual(rc, 1, lines)
+        for k in uc.WAITING:
+            self.assertEqual(lines[k][0], 'FAILED', (k, lines))
+        self.assertIn('the status has no cache_under_floor', lines['under_floor_1'][1])
+
     def test_a_waiting_pin_not_judged_is_the_rigs(self):
         for fn in ('start-1.txt', 'start-2.txt'):
             self.d.rm(fn)

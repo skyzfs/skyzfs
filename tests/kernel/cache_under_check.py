@@ -72,10 +72,13 @@ The workload (serve 2):
 
 WAITING (the lead's ruling on #242): under_floor_1, under_floor_2 and
 start_line test what step 2 of M3.8 builds (the status v24 and the
-start's line), which #241 does not. They are judged word for word; unmet
-they read WAITING, met they read FAILED (the table is to be flipped on
-purpose by step 2's pull request), and not judged with nothing FAILED,
-ERROR. The course exits 0 only with exactly those unmet.
+start's line), which #241 does not. They are judged word for word. They
+read WAITING only while not built: under_floor_K where serve K's status
+has no cache_under_floor, start_line where serve 2's status has none.
+Built and wrong (the values swapped, a value not 0 or 1, the key with no
+line) they are FAILED; met they read FAILED (the table is to be flipped
+on purpose by step 2's pull request); not judged with nothing FAILED,
+ERROR. The course exits 0 only with exactly those not built.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -160,17 +163,24 @@ SERVES = {1: ('low', '0'), 2: ('raised', '1')}
 # What a bound-less run's bound is in the course's args and in the words.
 NONE = 'none'
 # The pins whose daemon has not landed (the lead's ruling on #242): KEY
-# -> the step that builds it. Such a pin is judged word for word; where
-# it is unmet (FAILED) it reads WAITING and counts for nothing, where it
-# passes it reads FAILED, so that the step that builds it flips this
-# table on purpose, and where it was not judged with nothing else
-# FAILED, ERROR. The course exits 0 only with exactly these unmet and
-# every other pin met.
+# -> the step that builds it. Such a pin is judged word for word. It
+# reads WAITING, and counts for nothing, only where what it reads is not
+# built at all (NOT_BUILT): under_floor_K where serve K's status has no
+# cache_under_floor, start_line where serve 2's status has none. Built
+# and wrong (values swapped, a value that is not 0 or 1, a status with
+# the key and no line) it is FAILED as any pin. Where it passes it reads
+# FAILED, so that the step that builds it flips this table on purpose,
+# and where it was not judged with nothing else FAILED, ERROR. The
+# course exits 0 only with exactly these not built and every other pin
+# met.
 WAITING = {
     'under_floor_1': 'step 2',
     'under_floor_2': 'step 2',
     'start_line': 'step 2',
 }
+# A judge's verdict for a pin whose key or line the daemon does not write
+# at all: WAITING where the table holds the pin, else FAILED.
+NOT_BUILT = 'NOT_BUILT'
 
 
 class Waiting:
@@ -183,11 +193,16 @@ class Waiting:
         step = self.waiting.get(key)
         if step is not None:
             self.seen.add(key)
-            if verdict == 'FAILED':
+        if verdict == NOT_BUILT:
+            if step is not None:
                 verdict, detail = 'WAITING', f'({step}, not built yet) {detail}'
-            elif verdict == 'ok':
-                verdict, detail = 'FAILED', (f'met, while WAITING marks it as {step}\'s: take it out of WAITING in '
-                                             f'cache_under_check.py ({cc.flat(detail)})')
+            else:
+                verdict = 'FAILED'
+        elif step is not None and verdict == 'FAILED':
+            detail = f'built, and wrong (WAITING holds it only while not built: {step}) {cc.flat(detail)}'
+        elif step is not None and verdict == 'ok':
+            verdict, detail = 'FAILED', (f'met, while WAITING marks it as {step}\'s: take it out of WAITING in '
+                                         f'cache_under_check.py ({cc.flat(detail)})')
         self.rep.put(key, verdict, detail)
 
     def finish(self):
@@ -480,7 +495,7 @@ def judge_serve(k, start, st, bound, dirty):
     want = SERVES[k][1]
     got = st.get(UNDER_KEY)
     if got is None:
-        lines.append((f'under_floor_{k}', 'FAILED', f'the status has no {UNDER_KEY}'))
+        lines.append((f'under_floor_{k}', NOT_BUILT, f'the status has no {UNDER_KEY}'))
     elif got != want:
         lines.append((f'under_floor_{k}', 'FAILED', f'{UNDER_KEY} {got}, not {want} (bound {bound}, floor '
                                                     f'{floor_of(dirty)})'))
@@ -508,14 +523,16 @@ def judge_serve(k, start, st, bound, dirty):
     return lines
 
 
-def judge_start_line(log, bound, low, raised):
-    """start_line: a line of serve 2's standard error that names the bound, the floor now and both values."""
+def judge_start_line(log, bound, low, raised, built):
+    """start_line: a line of serve 2's standard error that names the bound, the floor now and both values.
+    BUILT: serve 2's status has cache_under_floor; without it, no line is NOT_BUILT."""
     want = {bound, floor_of(raised), raised, low}
     for ln in (log or '').splitlines():
         if want <= {int(x) for x in re.findall(r'\d+', ln)}:
             return 'start_line', 'ok', cc.flat(ln)[:300]
-    return 'start_line', 'FAILED', (f'no line of serve 2\'s standard error names the bound {bound}, the floor '
-                                    f'{floor_of(raised)} and zfs_dirty_data_max {raised} and {low}')
+    return 'start_line', 'FAILED' if built else NOT_BUILT, (
+        f'no line of serve 2\'s standard error names the bound {bound}, the floor {floor_of(raised)} and '
+        f'zfs_dirty_data_max {raised} and {low}' + ('' if built else f' (its status has no {UNDER_KEY})'))
 
 
 def read_work(text):
@@ -618,7 +635,7 @@ def judge_pins(rdir, rep):
             rep.put(*line)
         if start is None or start.strip() != 'ready':
             return
-    rep.put(*judge_start_line(cc.text(cdir, 'serve-2.log', must=False), bound, low, raised))
+    rep.put(*judge_start_line(cc.text(cdir, 'serve-2.log', must=False), bound, low, raised, UNDER_KEY in st))
     work_t = cc.text(cdir, 'work.tsv', must=False)
     if work_t is None:
         rep.put('workload', 'INFO', 'not run')
