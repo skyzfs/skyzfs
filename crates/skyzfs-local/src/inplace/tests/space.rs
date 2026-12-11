@@ -123,8 +123,9 @@ fn enospc_held(mutants: u128, io: IoMode) -> Result<(), String> {
     if read(&mut store, 5).map_err(|e| e.to_string())? != vec![0x55; BLOCK_USIZE] {
         return Err("the held write did not reach the image".into());
     }
+    // The hold's word stays `enospc` a while yet (its latch, below).
     let f = store.space_figures();
-    if (f.hold, f.writes_held, f.writes_held_max) != (None, 0, 1) || store.is_failed() {
+    if (f.writes_held, f.writes_held_max) != (0, 1) || store.is_failed() {
         return Err(format!("after the hold: {f:?}"));
     }
     Ok(())
@@ -154,6 +155,88 @@ fn the_enospc_test_notices_each_defect_of_the_hold() {
                 "mutant {mutant:#x} not noticed on {io:?}"
             );
         }
+    }
+}
+
+/// The status's word `enospc` is latched (skyzfs/skyzfs#246, the lead's
+/// ruling): the status is written at most every 100 ms, and the timer's
+/// next turn, which finds the file system under the reserve, holds the
+/// write again for free space, so a word that followed the oldest held
+/// write would often never be posted. It is shown from the ENOSPC for at
+/// least `ENOSPC_SHOWN` (1 s), and for as long as a
+/// write that met ENOSPC is not answered, whichever is later. Here a
+/// look between the ENOSPC and the timer's turn, one after the turn, one
+/// after the retry has succeeded, and one half a second after the ENOSPC
+/// each find `enospc`; one after the second has passed finds none.
+fn enospc_latched(mutants: u128, io: IoMode) -> Result<(), String> {
+    let disk = created(88, 0);
+    let mut store = start_io(&disk, mutants, false, io).map_err(|e| e.to_string())?;
+    let mut done = Vec::new();
+    store.set_dirty_data_max(Some(DIRTY));
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    disk.fill_up(HOME_NAME);
+    submit(&mut store, 1, write_op(5, 0x55));
+    until_held(&mut store, &mut done, 1);
+    let met = std::time::Instant::now();
+    let hold = |store: &InPlace<SimDisk>| store.space_figures().hold;
+    if hold(&store) != Some(Hold::Enospc) {
+        return Err(format!("before the timer: {:?}", store.space_figures()));
+    }
+    // The timer's turn finds the file system under the reserve: the
+    // write is held again, for free space, and the word stays.
+    disk.set_free(Some(RESERVE - 1));
+    store.space_timer();
+    settle_for(&mut store, &mut done, 10);
+    if store.writes_held() != 1 || hold(&store) != Some(Hold::Enospc) {
+        return Err(format!("after the timer: {:?}", store.space_figures()));
+    }
+    // Room: the retry succeeds, and the word stays for the second.
+    disk.make_room();
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    if !answered(&mut store, &mut done, 1) {
+        return Err("not answered once there was room".into());
+    }
+    if store.writes_held() != 0 || hold(&store) != Some(Hold::Enospc) {
+        return Err(format!("after the retry: {:?}", store.space_figures()));
+    }
+    let until = |at: Duration| {
+        if let Some(left) = at.checked_sub(met.elapsed()) {
+            std::thread::sleep(left);
+        }
+    };
+    until(Duration::from_millis(500));
+    if hold(&store) != Some(Hold::Enospc) {
+        return Err(format!("half a second on: {:?}", store.space_figures()));
+    }
+    until(crate::inplace::space::ENOSPC_SHOWN + Duration::from_millis(100));
+    if hold(&store).is_some() {
+        return Err(format!("after the second: {:?}", store.space_figures()));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_enospc_word_is_latched_for_a_second_or_until_its_write_is_answered() {
+    for io in [IoMode::default(), OTHER_IO[1]] {
+        enospc_latched(0, io).unwrap_or_else(|e| panic!("{io:?}: {e}"));
+    }
+}
+
+/// Each defect of the latch fails its test: no latch (the word flips at
+/// the timer's turn), a latch never released, a latch of 300 ms.
+#[test]
+fn the_latch_test_notices_each_defect_of_the_latch() {
+    for mutant in [
+        Mutants::ENOSPC_UNLATCHED,
+        Mutants::ENOSPC_LATCH_KEPT,
+        Mutants::ENOSPC_LATCH_SHORT,
+    ] {
+        assert!(
+            enospc_latched(mutant, IoMode::default()).is_err(),
+            "mutant {mutant:#x} not noticed"
+        );
     }
 }
 
@@ -339,6 +422,114 @@ fn during_a_hold_only_what_overlaps_a_held_write_waits() {
     }
 }
 
+/// The requests that wait behind a held write go on, when it does, in
+/// one pass of the deferred queue, and in the order they came where
+/// they overlap (#245's review: the reverse-order and skip-next mutants
+/// of `run_deferred` survived). On the caller's thread, where each runs
+/// to its end at once: after the timer's turn that lets the held write
+/// go, and before any poll, nothing waits, the answers are in the order
+/// the requests came, and each read sees the write before it. Plants:
+/// the deferred run from the back; one skipped after each that runs.
+fn deferred_in_one_pass(mutants: u128) -> Result<(), String> {
+    let disk = created(89, 0);
+    let mut store = start_io(&disk, mutants, false, OTHER_IO[1]).map_err(|e| e.to_string())?;
+    let mut done = Vec::new();
+    store.set_dirty_data_max(Some(DIRTY));
+    disk.set_free(Some(RESERVE - 1));
+    store.space_timer();
+    submit(&mut store, 1, write_op(5, 0x01));
+    until_held(&mut store, &mut done, 1);
+    submit(&mut store, 2, write_op(5, 0x02));
+    submit(&mut store, 3, read_op(5));
+    submit(&mut store, 4, write_op(5, 0x04));
+    submit(&mut store, 5, read_op(5));
+    submit(&mut store, 6, read_op(5));
+    if store.deferred.len() != 5 || !done.is_empty() {
+        return Err(format!(
+            "not all waiting: {} {done:?}",
+            store.deferred.len()
+        ));
+    }
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    if !store.deferred.is_empty() {
+        let left: Vec<u64> = store.deferred.iter().map(|r| r.id.0).collect();
+        return Err(format!("left waiting after the pass: {left:?}"));
+    }
+    store.poll(&mut done);
+    let order: Vec<u64> = done.iter().map(|c| c.id.0).collect();
+    if order != [1, 2, 3, 4, 5, 6] {
+        return Err(format!("answered in the order {order:?}"));
+    }
+    for (id, byte) in [(3, 0x02), (5, 0x04), (6, 0x04)] {
+        if read_of(&done, id) != Some(Ok(vec![byte; BLOCK_USIZE])) {
+            return Err(format!("read {id}: {:?}", read_of(&done, id)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn what_waits_behind_a_held_write_goes_on_in_one_pass_and_in_order() {
+    deferred_in_one_pass(0).unwrap_or_else(|e| panic!("{e}"));
+    for mutant in [Mutants::DEFERRED_REVERSED, Mutants::DEFERRED_SKIPS_NEXT] {
+        assert!(
+            deferred_in_one_pass(mutant).is_err(),
+            "mutant {mutant:#x} not noticed"
+        );
+    }
+}
+
+/// A flush passes a chain of writes that wait for a held write: one
+/// that overlaps the held write, and one that overlaps only that one.
+/// What waits ahead is looked at in the order it came, so the second is
+/// known to wait for the hold through the first (#245's review: the
+/// reverse-order mutant of `waits_behind` survived). Plant: what waits
+/// ahead looked at from the back, which takes the second for a write
+/// the flush must wait for, and the flush waits for the hold.
+fn flush_passes_a_chain(mutants: u128, io: IoMode) -> Result<(), String> {
+    let disk = created(90, 0);
+    let mut store = start_io(&disk, mutants, false, io).map_err(|e| e.to_string())?;
+    let mut done = Vec::new();
+    store.set_dirty_data_max(Some(DIRTY));
+    disk.set_free(Some(RESERVE - 1));
+    store.space_timer();
+    submit(&mut store, 1, write_op(5, 0x01));
+    until_held(&mut store, &mut done, 1);
+    let two = |block: u64, byte: u8| Op::Write {
+        offset: block * BLOCK,
+        data: Buf::filled(2, byte),
+    };
+    submit(&mut store, 2, two(5, 0x02));
+    submit(&mut store, 3, two(6, 0x03));
+    submit(&mut store, 4, Op::Flush);
+    if !answered(&mut store, &mut done, 4) {
+        return Err("the flush waited for the hold".into());
+    }
+    if let Some(c) = done.iter().find(|c| c.id.0 != 4) {
+        return Err(format!("request {} passed the held write", c.id.0));
+    }
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    for id in [1, 2, 3] {
+        if !answered(&mut store, &mut done, id) {
+            return Err(format!("request {id} not answered once there was room"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_flush_passes_a_chain_of_writes_that_wait_for_a_held_write() {
+    for io in each_io() {
+        flush_passes_a_chain(0, io).unwrap_or_else(|e| panic!("{io:?}: {e}"));
+        assert!(
+            flush_passes_a_chain(Mutants::WAITS_BEHIND_REVERSED, io).is_err(),
+            "the reverse-order mutant not noticed on {io:?}"
+        );
+    }
+}
+
 /// A request deferred behind a busy request on the threads, and queued
 /// behind one that waits for a held write it does not overlap, is
 /// answered once the busy one ends, not when the hold does: the
@@ -432,6 +623,7 @@ fn one_line_per_hold(hold: Hold, io: IoMode) -> Result<(), String> {
         match hold {
             Hold::Enospc => disk.fill_up(HOME_NAME),
             Hold::FreeSpace => disk.set_free(Some(RESERVE - 1)),
+            Hold::Bound => unreachable!("a complete volume has no bound"),
         }
         store.space_timer();
         submit(&mut store, first, write_op(5 + round as u64 * 4, 0x55));
@@ -717,6 +909,7 @@ fn space_program(seed: u64, mutants: u128, io: IoMode) -> Result<[bool; 2], Stri
         match store.space_figures().hold {
             Some(Hold::Enospc) => seen[0] = true,
             Some(Hold::FreeSpace) => seen[1] = true,
+            Some(Hold::Bound) => return Err("a bound's hold on a complete volume".into()),
             None => {}
         }
     }

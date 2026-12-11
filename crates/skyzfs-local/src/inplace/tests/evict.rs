@@ -1,0 +1,1227 @@
+//! Eviction of a bounded `cache` volume (M3 notes, "M3.8: design note",
+//! item 1, points 2, 3, 4 and 8; build step 4): a death at each write,
+//! sync and punch of an eviction, then a power cut, keeps every block
+//! (R9, R10) against a base that is not zeros; the candidate test; the
+//! reference bits; the passes; the bound's hold; the fallback with the
+//! uplink gone. Each rule has a planted defect that fails its test
+//! ([`EvictMutants`]).
+//!
+//! The tests' volume is 8 MiB, eight chunks: chunks 0 and 7 hold the
+//! labels, and chunks 1 to 6 each have their first 64 blocks written
+//! (256 KiB of N3's count each) and committed as cut 1, the base the
+//! fetch reads from then on. The share is set white-box: the copies'
+//! length is set to their bound, so that used is over the bound exactly
+//! where the image is over its share.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::fetch::{BaseContent, FakeControl, FakeFetch};
+use crate::inplace::evict::EvictMutants;
+use crate::sim::{BySector, Fate, KeepAll};
+
+/// The base's commit at the creation, and the commit cut 1 makes.
+const COMMIT: [u8; 32] = [0xc0; 32];
+const NEXT: [u8; 32] = [0xc1; 32];
+/// The tests' boots.
+const BOOT: [u8; 16] = *b"eviction's boot.";
+const LATER: [u8; 16] = *b"a boot after it.";
+/// The volume, in MiB and in blocks; a chunk, in blocks; N3's count of
+/// a chunk of at most 64 blocks.
+const VOLUME_MIB: u64 = 8;
+const VOLUME_BLOCKS: u64 = VOLUME_MIB * 256;
+const CHUNK: u64 = 256;
+const COUNTED: u64 = 256 << 10;
+/// The chunks the tests write, and how many blocks of each.
+const WRITTEN: std::ops::RangeInclusive<u64> = 1..=6;
+const WRITTEN_BLOCKS: u64 = 64;
+/// The cut state's bound: larger than the tests' writes, so that no
+/// cut is abandoned.
+const CUT_BOUND: u64 = 1024 * BLOCK;
+/// The I/O on the caller's thread: a halt falls at the same point of an
+/// eviction every time.
+const ON_CALLER: IoMode = OTHER_IO[1];
+/// The cut recorded as pending before the base advances to `NEXT`.
+const PENDING: PendingCut = PendingCut {
+    cut: CommittedCut {
+        state: [0x5a; 16],
+        number: 1,
+        group: 7,
+    },
+    token: Some(*b"the pending tokn"),
+};
+
+/// The base before any commit: no block of it is zeros, so a block read
+/// from a hole is told from it.
+fn base_block(block: u64, into: &mut [u8]) {
+    for (i, byte) in into.iter_mut().enumerate() {
+        *byte = (block as u8).wrapping_mul(29) ^ (i as u8) ^ 0x5a | 0x01;
+    }
+}
+
+/// The blocks as object storage holds them at the newest commit: those
+/// written before it, each filled with one byte, and the base's own
+/// elsewhere.
+#[derive(Clone, Default)]
+struct Remote(Arc<Mutex<BTreeMap<u64, u8>>>);
+
+impl Remote {
+    fn content(&self) -> BaseContent {
+        let remote = self.0.clone();
+        Arc::new(move |block, into: &mut [u8]| {
+            match remote.lock().expect("the remote").get(&block) {
+                Some(&byte) => into.fill(byte),
+                None => base_block(block, into),
+            }
+        })
+    }
+
+    /// A commit of `model`: what the volume holds.
+    fn commit(&self, model: &BTreeMap<u64, u8>) {
+        *self.0.lock().expect("the remote") = model.clone();
+    }
+}
+
+/// What a test keeps of its volume: the disk, the cut state's region,
+/// object storage, every block written (one byte each), and the I/O its
+/// starts take.
+struct Rig {
+    disk: SimDisk,
+    region: state::MemRegion,
+    remote: Remote,
+    model: BTreeMap<u64, u8>,
+    io: IoMode,
+}
+
+impl Rig {
+    /// Write `count` blocks from `first` with `byte`, and note them.
+    fn write(&mut self, store: &mut InPlace<SimDisk>, id: u64, first: u64, count: u64, byte: u8) {
+        let done = run(store, id, write_op(first, count, byte));
+        assert!(done.result.is_ok(), "write {id}: {:?}", done.result);
+        for block in first..first + count {
+            self.model.insert(block, byte);
+        }
+    }
+
+    /// Start on the rig's disk in `boot`: the open, the fetch from the
+    /// rig's object storage, the start; acknowledging a failure where
+    /// the start without refuses.
+    fn start(&self, boot: [u8; 16]) -> Result<(InPlace<SimDisk>, FakeControl), String> {
+        self.start_once(boot, false)
+            .or_else(|_| self.start_once(boot, true))
+    }
+
+    fn start_once(
+        &self,
+        boot: [u8; 16],
+        acknowledge: bool,
+    ) -> Result<(InPlace<SimDisk>, FakeControl), String> {
+        let options = OpenOptions {
+            acknowledge_failure: acknowledge,
+            io: self.io,
+            read_ahead: Some(BLOCK),
+            hold_cuts: Some(HoldCuts {
+                region: CutRegion::Memory(self.region.clone()),
+                boot,
+                bound: Some(CUT_BOUND),
+                intent_region: Some(super::cuts::TEST_INTENT_REGION),
+                intent_header_sync: false,
+            }),
+            ..OpenOptions::default()
+        };
+        let lock = lock(&self.disk).map_err(|e| e.to_string())?;
+        let mut opened =
+            Opened::open(self.disk.clone(), lock, options).map_err(|(e, _)| e.to_string())?;
+        let (fetch, control) = FakeFetch::new(self.remote.content());
+        opened.serve_cache(Box::new(fetch), boot);
+        let store = opened
+            .start_with(None, Mutants(0))
+            .map_err(|e| e.to_string())?;
+        Ok((store, control))
+    }
+
+    /// Every block of the written chunks reads as the rig wrote it, or
+    /// as object storage holds it (R9; R10 after a power cut).
+    fn check(&self, store: &mut InPlace<SimDisk>, what: &str) -> Result<(), String> {
+        for chunk in WRITTEN {
+            for part in 0..CHUNK / 64 {
+                let first = chunk * CHUNK + part * 64;
+                let done = run(store, 90_000 + first, read_op(first, 64));
+                if let Err(e) = done.result {
+                    return Err(format!("{what}: the read of {first}: {e:?}"));
+                }
+                let got = done.buf.expect("a buffer").to_vec();
+                for (i, block) in (first..first + 64).enumerate() {
+                    let mut want = vec![0; BLOCK_USIZE];
+                    match self.model.get(&block) {
+                        Some(&byte) => want.fill(byte),
+                        None => base_block(block, &mut want),
+                    }
+                    if got[i * BLOCK_USIZE..(i + 1) * BLOCK_USIZE] != want[..] {
+                        return Err(format!("{what}: block {block} is not what it held"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_op(block: u64, count: u64) -> Op {
+    Op::Read {
+        offset: block * BLOCK,
+        buf: Buf::filled(count as usize, 0xEE),
+    }
+}
+
+fn write_op(block: u64, count: u64, byte: u8) -> Op {
+    Op::Write {
+        offset: block * BLOCK,
+        data: Buf::filled(count as usize, byte),
+    }
+}
+
+/// Set the image's share of the bound to `share`, white-box: the bound
+/// is the copies' bound, the state and the share, and the copies'
+/// length is their bound.
+fn set_share(store: &mut InPlace<SimDisk>, share: u64) {
+    let copies = state::default_bound(store.geometry.size_bytes());
+    let (_, _, state) = store.used_by_kind().expect("a cache volume");
+    store.copies_len = copies;
+    store.cache.as_mut().expect("a cache volume").bound = Some(crate::volume::Bound {
+        bytes: copies + state + share,
+        dirty_data_max: 1 << 20,
+    });
+}
+
+/// The share under which a pass that starts now evicts `k` chunks of
+/// [`COUNTED`] bytes: 90 % of it lies half a chunk above the image less
+/// `k` chunks.
+fn share_for(store: &InPlace<SimDisk>, k: u64) -> u64 {
+    let (image, _, _) = store.used_by_kind().expect("a cache volume");
+    (image - k * COUNTED + COUNTED / 2) * 10 / 9
+}
+
+fn image(store: &InPlace<SimDisk>) -> u64 {
+    store.used_by_kind().expect("a cache volume").0
+}
+
+/// Whether block `block` is present.
+fn present(store: &InPlace<SimDisk>, block: u64) -> bool {
+    store
+        .present_runs(block, 1)
+        .iter()
+        .any(|&(first, count)| first <= block && block < first + count)
+}
+
+/// The chunks of `chunks` with a block present.
+fn present_of(store: &InPlace<SimDisk>, chunks: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    chunks
+        .into_iter()
+        .filter(|&chunk| !store.present_runs(chunk * CHUNK, CHUNK).is_empty())
+        .collect()
+}
+
+/// A new volume, with eviction's defects `ev` planted: chunks 1 to 6
+/// written, cut 1 taken, committed as `NEXT` (object storage holds what
+/// was written) and released. Eviction is not allowed yet, and the
+/// share is far off.
+fn committed(seed: u64, ev: u64) -> (Rig, InPlace<SimDisk>, FakeControl) {
+    committed_io(seed, ev, ON_CALLER)
+}
+
+/// As [`committed`], on `io`.
+fn committed_io(seed: u64, ev: u64, io: IoMode) -> (Rig, InPlace<SimDisk>, FakeControl) {
+    let disk = SimDisk::new(seed);
+    disk.set_write_unit(4096);
+    disk.set_page_size(4096);
+    disk.set_block_size(Some(4096));
+    let config = VolumeConfig {
+        volume: *b"a cache volume..",
+        size_mib: VOLUME_MIB,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    create_cache(&disk, &config, COMMIT).expect("a cache volume");
+    let region = state::MemRegion::new(state::words_for(
+        VOLUME_BLOCKS,
+        state::records_for(CUT_BOUND),
+    ));
+    let mut rig = Rig {
+        disk,
+        region,
+        remote: Remote::default(),
+        model: BTreeMap::new(),
+        io,
+    };
+    let (mut store, control) = rig.start(BOOT).expect("started");
+    store.plant_eviction(ev);
+    set_share(&mut store, 1 << 40);
+    for chunk in WRITTEN {
+        rig.write(
+            &mut store,
+            chunk,
+            chunk * CHUNK,
+            WRITTEN_BLOCKS,
+            0x10 + chunk as u8,
+        );
+    }
+    super::cuts::group(&mut store, 100, 7, 70);
+    rig.remote.commit(&rig.model);
+    commit(&mut store);
+    assert_eq!(control.base(), Some(NEXT), "the fetch reads the new base");
+    // The release's pass has ended, the image far under the share: the
+    // next look arms the pass, as the share set later finds it.
+    store.poll(&mut Vec::new());
+    (rig, store, control)
+}
+
+/// Commit held cut 1 as `NEXT`: the pending cut, the advance, the
+/// release.
+fn commit(store: &mut InPlace<SimDisk>) {
+    for change in [BaseChange::Pending(PENDING), BaseChange::Advance(NEXT)] {
+        store.change_cache_base(change).expect("asked");
+        store
+            .cache_base_changed(true)
+            .expect("under way")
+            .expect("changed");
+    }
+    assert!(store.release_cut(1));
+}
+
+/// What a power cut leaves.
+#[derive(Debug, Clone, Copy)]
+enum Loss {
+    /// Everything not synced is lost.
+    All,
+    /// Nothing is lost.
+    Nothing,
+    /// The image keeps everything (the punch), every other file loses
+    /// what was not synced (the map's pages).
+    MapOnly,
+    /// Drawn from a seed, sector by sector.
+    Seeded(u64),
+}
+
+fn power_cut(disk: &SimDisk, loss: Loss) {
+    match loss {
+        Loss::All => disk.power_cut(LoseAll),
+        Loss::Nothing => disk.power_cut(KeepAll),
+        Loss::MapOnly => disk.power_cut(BySector(|name: Option<&str>, _| {
+            if name == Some(HOME_NAME) {
+                Fate::Latest
+            } else {
+                Fate::Durable
+            }
+        })),
+        Loss::Seeded(seed) => disk.power_cut(SeededCut::new(seed)),
+    }
+}
+
+/// N1's list for an eviction: the machine halts after each write, sync
+/// and punch of an eviction of two chunks (the map's pages, its sync,
+/// each punch), or not at all; then a power cut of each kind, right
+/// away, or after a death and a start in the same boot that serves.
+/// Every start serves every block as written or as object storage
+/// holds it. The eviction itself makes no store to the cut state's
+/// region (its bits are in memory).
+fn evict_cut_short(ev: u64) -> Result<(), String> {
+    let losses = [Loss::All, Loss::Nothing, Loss::MapOnly, Loss::Seeded(0)];
+    for halt in 0..40 {
+        let mut whole = false;
+        for (i, &loss) in losses.iter().enumerate() {
+            let loss = match loss {
+                Loss::Seeded(_) => Loss::Seeded(halt * 8 + i as u64),
+                loss => loss,
+            };
+            for death_first in [false, true] {
+                let what = format!("halted after {halt}, {loss:?}, a death first: {death_first}");
+                let (rig, mut store, _control) = committed(300 + halt, ev);
+                let share = share_for(&store, 2);
+                set_share(&mut store, share);
+                rig.disk.halt_after(halt);
+                store.allow_cache_eviction(true);
+                whole = !store.is_failed();
+                if whole {
+                    rig.disk.clear_faults();
+                    let f = store.evict_figures();
+                    if f.evicted != 2 || present_of(&store, WRITTEN) != [3, 4, 5, 6] {
+                        return Err(format!(
+                            "{what}: {f:?}, present {:?}",
+                            present_of(&store, WRITTEN)
+                        ));
+                    }
+                    rig.check(&mut store, &format!("{what}, the instance"))?;
+                }
+                drop(store);
+                if death_first {
+                    rig.disk.kill();
+                    rig.disk.clear_faults();
+                    let (mut store, _control) = rig.start(BOOT)?;
+                    rig.check(&mut store, &format!("{what}, the same boot"))?;
+                }
+                power_cut(&rig.disk, loss);
+                let (mut store, _control) = rig.start(LATER)?;
+                rig.check(&mut store, &format!("{what}, after the cut"))?;
+            }
+        }
+        if whole {
+            return Ok(());
+        }
+    }
+    Err("the eviction never ended".into())
+}
+
+#[test]
+fn an_eviction_cut_short_anywhere_keeps_every_block() {
+    evict_cut_short(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The punch before the map's sync fails the test: a power cut that
+/// keeps the punch and loses the page leaves the chunk present, holes.
+#[test]
+fn the_eviction_test_notices_a_punch_before_the_sync() {
+    assert!(evict_cut_short(EvictMutants::PUNCH_BEFORE_SYNC).is_err());
+}
+
+/// The candidate test (point 2), each rule on its own volume with the
+/// share at 0, so that a pass evicts every candidate: nothing while
+/// eviction is not allowed; never a label's chunk; never a chunk whose
+/// intent region is named (written since the committed cut); never a
+/// chunk with a request on it waiting (a read that waits for a fetch)
+/// or in flight (a read held by the test hook); never a chunk of a held
+/// cut not committed (the uplink gone, point
+/// 8). Every block still reads as written.
+fn candidates(ev: u64) -> Result<(), String> {
+    // Not allowed: the pass finds no candidate and ends.
+    let (rig, mut store, _control) = committed(401, ev);
+    set_share(&mut store, 0);
+    rig.check(&mut store, "not allowed")?;
+    let f = store.evict_figures();
+    if f.evicted != 0 || f.passes == 0 || f.on {
+        return Err(format!("not allowed: {f:?}"));
+    }
+    drop(store);
+
+    // Labels, and a chunk written since the cut.
+    let (mut rig, mut store, _control) = committed(402, ev);
+    rig.write(&mut store, 1, 3 * CHUNK, 1, 0x99);
+    assert!(run(&mut store, 2, Op::Flush).result.is_ok());
+    set_share(&mut store, 0);
+    let labels: Vec<u64> = [0, VOLUME_BLOCKS - 1]
+        .into_iter()
+        .flat_map(|chunk_block| {
+            let first = chunk_block / CHUNK * CHUNK;
+            store
+                .present_runs(first, CHUNK)
+                .into_iter()
+                .flat_map(|(first, count)| first..first + count)
+        })
+        .collect();
+    if labels.is_empty() {
+        return Err("no label block is present".into());
+    }
+    store.allow_cache_eviction(true);
+    let f = store.evict_figures();
+    if present_of(&store, WRITTEN) != [3] || f.on || f.evicted != 5 {
+        return Err(format!(
+            "a named chunk: present {:?}, {f:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    if let Some(block) = labels.iter().find(|&&block| !present(&store, block)) {
+        return Err(format!("label block {block} evicted"));
+    }
+    rig.check(&mut store, "named")?;
+    drop(store);
+
+    // A read that waits for a fetch of an absent block of chunk 2.
+    let (rig, mut store, control) = committed(403, ev);
+    set_share(&mut store, 0);
+    control.hold(true);
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: read_op(2 * CHUNK + 100, 1),
+        })
+        .expect("submitted");
+    store.allow_cache_eviction(true);
+    if present_of(&store, WRITTEN) != [2] {
+        return Err(format!(
+            "a request waiting: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    control.hold(false);
+    let mut done = Vec::new();
+    assert!(until_done(&mut store, &mut done, 1), "the read ends");
+    rig.check(&mut store, "a request waiting")?;
+    drop(store);
+
+    // A read of chunk 2 served from the image, held in flight (the test
+    // hook), with no fetch under way: the fetch's own rule does not
+    // cover it.
+    let (rig, mut store, _control) = committed(405, ev);
+    set_share(&mut store, 0);
+    store.hold_one_read(2 * CHUNK * BLOCK, Duration::from_millis(50), None);
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: read_op(2 * CHUNK, 1),
+        })
+        .expect("submitted");
+    if !store.holds_a_read() {
+        return Err("the read is not held".into());
+    }
+    store.allow_cache_eviction(true);
+    if present_of(&store, WRITTEN) != [2] {
+        return Err(format!(
+            "a request in flight: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    let mut done = Vec::new();
+    assert!(until_done(&mut store, &mut done, 1), "the read ends");
+    rig.check(&mut store, "a request in flight")?;
+    drop(store);
+
+    // The uplink gone: cut 2 held, never committed, holds chunk 4's
+    // new blocks; chunk 5's are written after it.
+    let (mut rig, mut store, _control) = committed(404, ev);
+    store.allow_cache_eviction(true);
+    rig.write(&mut store, 1, 4 * CHUNK + 64, 8, 0x44);
+    super::cuts::group(&mut store, 10, 8, 80);
+    rig.write(&mut store, 20, 5 * CHUNK + 64, 8, 0x55);
+    assert!(run(&mut store, 21, Op::Flush).result.is_ok());
+    set_share(&mut store, 0);
+    store.allow_cache_eviction(true);
+    if present_of(&store, WRITTEN) != [4, 5] {
+        return Err(format!(
+            "a held cut: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    rig.check(&mut store, "a held cut")?;
+    Ok(())
+}
+
+#[test]
+fn only_a_candidate_is_evicted() {
+    candidates(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_candidate_test_notices_each_defect_of_the_rule() {
+    for ev in [
+        EvictMutants::NOT_ALLOWED_EVICTED,
+        EvictMutants::LABEL_EVICTED,
+        EvictMutants::NAMED_EVICTED,
+        EvictMutants::IN_FLIGHT_EVICTED,
+        EvictMutants::HELD_CUTS_EVICTED,
+    ] {
+        assert!(candidates(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
+/// A read served from the image, a write and a fill each set the
+/// reference bit of their chunk (point 2), and nothing else does: here
+/// a read of chunk 1, a write into chunk 2, and the channel's read of
+/// an absent block of chunk 3, whose fill alone touches it.
+fn ref_bits(ev: u64) -> Result<(), String> {
+    let (_rig, mut store, _control) = committed(501, ev);
+    store
+        .clock_mut()
+        .expect("a cache volume")
+        .clear_referenced();
+    let bits = |store: &InPlace<SimDisk>| -> Vec<u64> {
+        (0..VOLUME_BLOCKS / CHUNK)
+            .filter(|&chunk| store.referenced(chunk))
+            .collect()
+    };
+    if !bits(&store).is_empty() {
+        return Err(format!("cleared: {:?}", bits(&store)));
+    }
+    assert!(run(&mut store, 1, read_op(CHUNK, 1)).result.is_ok());
+    assert!(run(&mut store, 2, write_op(2 * CHUNK, 1, 0x22))
+        .result
+        .is_ok());
+    let mut buf = Buf::zeroed(1);
+    let began = std::time::Instant::now();
+    while store.read_volume(3 * CHUNK + 100, &mut buf).ok() != Some(true) {
+        if began.elapsed() > Duration::from_secs(10) {
+            return Err("the channel's read never ended".into());
+        }
+        let mut done = Vec::new();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    if bits(&store) != [1, 2, 3] {
+        return Err(format!("set: {:?}", bits(&store)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_read_a_write_and_a_fill_set_the_reference_bit() {
+    ref_bits(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_reference_test_notices_each_bit_left_unset() {
+    for ev in [
+        EvictMutants::NO_REF_ON_READ,
+        EvictMutants::NO_REF_ON_WRITE,
+        EvictMutants::NO_REF_ON_FILL,
+    ] {
+        assert!(ref_bits(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
+/// The passes (point 3). Every candidate's bit is set (each was
+/// written): the first turn only clears them, and the pass goes on to
+/// evict in slot order (the chunk's own slot) down to 90 % of the share
+/// and no further, two chunks; the candidates' bytes at the whole turn
+/// are the status's `cache_evictable`. The hand keeps its place: a
+/// second pass evicts the chunk after the last one evicted, passing
+/// chunk 1, filled again since (its bit set); a third evicts the next,
+/// not chunk 1, whose bit the second cleared.
+fn passes(ev: u64) -> Result<(), String> {
+    let (rig, mut store, _control) = committed(601, ev);
+    let share = share_for(&store, 2);
+    set_share(&mut store, share);
+    store.allow_cache_eviction(true);
+    let f = store.evict_figures();
+    let stop = share / 100 * 90;
+    if (f.evicted, f.passes, f.on) != (2, 2, false)
+        || present_of(&store, WRITTEN) != [3, 4, 5, 6]
+        || image(&store) > stop
+    {
+        return Err(format!(
+            "the first pass: {f:?}, present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    if f.evictable != 6 * COUNTED {
+        return Err(format!("evictable: {f:?}"));
+    }
+    // Chunk 1 is filled again.
+    let mut buf = Buf::zeroed(1);
+    let began = std::time::Instant::now();
+    while store.read_volume(CHUNK, &mut buf).ok() != Some(true) {
+        if began.elapsed() > Duration::from_secs(10) {
+            return Err("the channel's read never ended".into());
+        }
+        let mut done = Vec::new();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    // Its marks firm: a tentative mark is no candidate.
+    assert!(run(&mut store, 1, Op::Flush).result.is_ok());
+    for (pass, gone) in [(2, 3), (3, 4)] {
+        let share = share_for(&store, 1);
+        set_share(&mut store, share);
+        store.allow_cache_eviction(true);
+        if present(&store, gone * CHUNK) || !present(&store, CHUNK) {
+            return Err(format!(
+                "pass {pass}: present {:?}",
+                present_of(&store, WRITTEN)
+            ));
+        }
+    }
+    rig.check(&mut store, "the passes")?;
+    Ok(())
+}
+
+#[test]
+fn a_pass_clears_then_evicts_down_to_90_percent_from_where_the_hand_stopped() {
+    passes(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_pass_test_notices_each_defect_of_the_passes() {
+    for ev in [
+        EvictMutants::STOPS_WITHOUT_EVICTION,
+        EvictMutants::PAST_TARGET,
+        EvictMutants::HAND_FROM_START,
+    ] {
+        assert!(passes(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
+/// Wait, for at most a second, until request `id` is among `done`.
+fn answered(store: &mut InPlace<SimDisk>, done: &mut Vec<Completion>, id: u64) -> bool {
+    let began = std::time::Instant::now();
+    while !done.iter().any(|c| c.id.0 == id) {
+        if began.elapsed() > Duration::from_secs(1) {
+            return false;
+        }
+        store.wait(done, Duration::from_millis(5));
+    }
+    true
+}
+
+/// The bound's hold (point 4, check 4.3): the image just under 95 % of
+/// its share and no pass on, a write of 128 new blocks of chunk 6 would
+/// take used past the bound, and its two regions are within the share.
+/// With eviction allowed it is held, wakes a pass, and goes on at the
+/// punch that makes room. While eviction is not allowed it stays held,
+/// shown as the bound's, through the timer's turns, and goes on once it
+/// is allowed.
+fn bound_hold(ev: u64) -> Result<(), String> {
+    let mut done = Vec::new();
+    for allowed in [true, false] {
+        let (mut rig, mut store, _control) = committed(701, ev);
+        if allowed {
+            store.allow_cache_eviction(true);
+        }
+        let share = image(&store) + COUNTED / 2;
+        set_share(&mut store, share);
+        store.clock_mut().expect("a cache volume").stop_unarmed();
+        let first = 6 * CHUNK + 64;
+        store
+            .submit(Request {
+                id: RequestId(1),
+                op: write_op(first, 128, 0x66),
+            })
+            .expect("submitted");
+        if !allowed {
+            for _ in 0..3 {
+                store.space_timer();
+                store.wait(&mut done, Duration::from_millis(5));
+            }
+            let f = store.space_figures();
+            if (f.hold, f.writes_held) != (Some(Hold::Bound), 1) || !done.is_empty() {
+                return Err(format!("not allowed: {f:?}, {done:?}"));
+            }
+            store.allow_cache_eviction(true);
+        }
+        if !answered(&mut store, &mut done, 1) {
+            return Err(format!(
+                "allowed {allowed}: the held write not answered: {:?}, {:?}",
+                store.space_figures(),
+                store.evict_figures()
+            ));
+        }
+        done.clear();
+        for block in first..first + 128 {
+            rig.model.insert(block, 0x66);
+        }
+        let f = store.space_figures();
+        if f.writes_held_max != 1 || store.evict_figures().evicted != 2 {
+            return Err(format!(
+                "allowed {allowed}: {f:?} {:?}",
+                store.evict_figures()
+            ));
+        }
+        rig.check(&mut store, "the bound's hold")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_write_held_by_the_bound_wakes_a_pass_and_goes_on_at_its_punch() {
+    bound_hold(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_bound_test_notices_a_held_write_that_wakes_no_pass() {
+    assert!(bound_hold(EvictMutants::HELD_WRITE_NO_WAKE).is_err());
+}
+
+/// The uplink gone (point 8): with the share at one chunk, a pass
+/// evicts every candidate, and writes after it go past the bound as the
+/// fallback's (their regions since the cut are above the share): the
+/// fallback entered once (`cache_past_bound` 1, its line once), an
+/// overshoot, and nothing since the cut evicted by the passes after,
+/// with cut 2 held and never committed. Fills go past the bound too.
+/// The stop is ENOSPC's hold, not the bound's.
+fn uplink_gone(ev: u64) -> Result<(), String> {
+    let (mut rig, mut store, _control) = committed(801, ev);
+    store.allow_cache_eviction(true);
+    set_share(&mut store, COUNTED);
+    store.allow_cache_eviction(true);
+    if store.evict_figures().evicted != 6 || !present_of(&store, WRITTEN).is_empty() {
+        return Err(format!("the first pass: {:?}", store.evict_figures()));
+    }
+    rig.write(&mut store, 1, 3 * CHUNK + 64, 128, 0x33);
+    let said = store.take_hold_said().ok_or("no line at the fallback")?;
+    if !said.contains("past the bound") {
+        return Err(format!("the line: {said}"));
+    }
+    rig.write(&mut store, 2, 4 * CHUNK + 64, 128, 0x44);
+    super::cuts::group(&mut store, 10, 8, 80);
+    rig.write(&mut store, 20, 5 * CHUNK + 64, 128, 0x55);
+    assert!(run(&mut store, 21, Op::Flush).result.is_ok());
+    let figures = store.cache_figures().expect("a cache volume");
+    if store.evict_figures().past_bound != 1
+        || store.take_hold_said().is_some()
+        || figures.past_bound != 1
+        || figures.overshoot == 0
+    {
+        return Err(format!("{figures:?}, {:?}", store.evict_figures()));
+    }
+    store.allow_cache_eviction(true);
+    if present_of(&store, WRITTEN) != [3, 4, 5] {
+        return Err(format!(
+            "since the cut: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    // The check's reads fill chunks 1, 2 and 6 again, over the bound:
+    // a fill passes through (point 9).
+    let before = store.cache_figures().expect("a cache volume").overshoot;
+    rig.check(&mut store, "the uplink gone")?;
+    let after = store.cache_figures().expect("a cache volume").overshoot;
+    if present_of(&store, WRITTEN) != [1, 2, 3, 4, 5, 6] || after <= before {
+        return Err(format!("the fills: overshoot {before} then {after}"));
+    }
+    // Block 1848 of chunk 7 was never written nor punched: its write
+    // allocates on the full file system.
+    rig.disk.fill_up(HOME_NAME);
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(30),
+            op: write_op(VOLUME_BLOCKS - 200, 1, 0x66),
+        })
+        .expect("submitted");
+    store.wait(&mut done, Duration::from_millis(5));
+    if store.space_figures().hold != Some(Hold::Enospc) || !done.is_empty() {
+        return Err(format!("the stop: {:?}, {done:?}", store.space_figures()));
+    }
+    Ok(())
+}
+
+#[test]
+fn with_the_uplink_gone_writes_go_past_the_bound_and_nothing_since_the_cut_is_evicted() {
+    uplink_gone(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_uplink_test_notices_a_held_cut_evicted() {
+    assert!(uplink_gone(EvictMutants::HELD_CUTS_EVICTED).is_err());
+}
+
+/// A write held for free space starts no pass (point 3): the image
+/// between 90 % and 95 % of its share, a write within the bound is held
+/// under the reserve, and the timer's turns evict nothing.
+fn free_space_hold(ev: u64) -> Result<(), String> {
+    let (rig, mut store, _control) = committed(901, ev);
+    store.allow_cache_eviction(true);
+    let share = image(&store) * 1000 / 925;
+    set_share(&mut store, share);
+    store.set_dirty_data_max(Some(1 << 20));
+    rig.disk.set_free(Some(0));
+    store.space_timer();
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: write_op(6 * CHUNK + 64, 1, 0x66),
+        })
+        .expect("submitted");
+    for _ in 0..5 {
+        store.space_timer();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let f = store.space_figures();
+    if (f.hold, f.writes_held) != (Some(Hold::FreeSpace), 1) {
+        return Err(format!("not held for free space: {f:?}"));
+    }
+    if store.evict_figures().evicted != 0 {
+        return Err(format!("a pass: {:?}", store.evict_figures()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_write_held_for_free_space_wakes_no_pass() {
+    free_space_hold(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_free_space_test_notices_a_pass_it_wakes() {
+    assert!(free_space_hold(EvictMutants::FREE_SPACE_WAKES).is_err());
+}
+
+/// Commit held cut `number` of group `group` as `commit`: the pending
+/// cut, the advance, the release.
+fn commit_as(store: &mut InPlace<SimDisk>, number: u64, group: u64, commit: [u8; 32]) {
+    let pending = PendingCut {
+        cut: CommittedCut {
+            state: [0x5b; 16],
+            number,
+            group,
+        },
+        token: Some(*b"the next cut tok"),
+    };
+    for change in [BaseChange::Pending(pending), BaseChange::Advance(commit)] {
+        store.change_cache_base(change).expect("asked");
+        store
+            .cache_base_changed(true)
+            .expect("under way")
+            .expect("changed");
+    }
+    assert!(store.release_cut(number));
+}
+
+/// A fetch under way covers its chunk (#248's review, blocker 1): the
+/// channel's read of block X of chunk 5, never written, begins a fetch
+/// that object storage holds back; X is written, cut 2 taken, committed
+/// and released, its marks firm; a pass with the share at 0 must not
+/// evict chunk 5, for the fetch, once it ends, fills what was absent
+/// with the base it was begun on, which no longer holds X. X reads as
+/// written (R9).
+fn fetch_under_way(ev: u64) -> Result<(), String> {
+    const NEWER: [u8; 32] = [0xc2; 32];
+    let (mut rig, mut store, control) = committed(1001, ev);
+    let x = 5 * CHUNK + 100;
+    control.hold(true);
+    let mut buf = Buf::zeroed(1);
+    if store.read_volume(x, &mut buf).ok() != Some(false) {
+        return Err("the channel's read of X did not wait".into());
+    }
+    rig.write(&mut store, 1, x, 1, 0xAB);
+    super::cuts::group(&mut store, 10, 8, 80);
+    commit_as(&mut store, 2, 8, NEWER);
+    assert!(run(&mut store, 20, Op::Flush).result.is_ok());
+    set_share(&mut store, 0);
+    store.allow_cache_eviction(true);
+    // The fetch ends with the base it was begun on: object storage
+    // holds the new commit only after it.
+    control.hold(false);
+    for _ in 0..5 {
+        store.wait(&mut Vec::new(), Duration::from_millis(5));
+    }
+    rig.remote.commit(&rig.model);
+    rig.check(&mut store, "a fetch under way")
+}
+
+#[test]
+fn a_chunk_under_a_fetch_under_way_is_not_evicted() {
+    fetch_under_way(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_fetch_test_notices_a_chunk_evicted_under_a_fetch() {
+    assert!(fetch_under_way(EvictMutants::FETCH_EVICTED).is_err());
+}
+
+/// Tentative marks (#248's review, blocker 2). Chunks 1 to 6 are
+/// evicted, then filled again, no flush since: every mark of them is
+/// tentative. With no sync of the image under way, a write held by the
+/// bound goes on: a pass evicts a tentative chunk (ZFS sends no flush
+/// while its write is held). With a flush's sync of the image under way,
+/// a pass evicts no tentative chunk: the sync took their bits as they
+/// were when it began, and would make firm at its end a bit set again
+/// after the eviction, which it did not cover.
+fn tentative(ev: u64) -> Result<(), String> {
+    let mut done = Vec::new();
+    for syncing in [false, true] {
+        let (rig, mut store, _control) = committed(1101, ev);
+        set_share(&mut store, 0);
+        store.allow_cache_eviction(true);
+        if !present_of(&store, WRITTEN).is_empty() {
+            return Err(format!(
+                "evicted: present {:?}",
+                present_of(&store, WRITTEN)
+            ));
+        }
+        set_share(&mut store, 1 << 40);
+        rig.check(&mut store, "filled again")?;
+        if present_of(&store, WRITTEN) != [1, 2, 3, 4, 5, 6] {
+            return Err(format!("filled: present {:?}", present_of(&store, WRITTEN)));
+        }
+        if syncing {
+            rig.disk.hold_syncs_of(HOME_NAME);
+            store
+                .submit(Request {
+                    id: RequestId(1),
+                    op: Op::Flush,
+                })
+                .expect("submitted");
+            set_share(&mut store, 0);
+            store.allow_cache_eviction(true);
+            if present_of(&store, WRITTEN) != [1, 2, 3, 4, 5, 6] {
+                return Err(format!(
+                    "a sync under way: present {:?}",
+                    present_of(&store, WRITTEN)
+                ));
+            }
+            rig.disk.release_syncs();
+            if !answered(&mut store, &mut done, 1) {
+                return Err("the flush not answered".into());
+            }
+        } else {
+            let share = image(&store) + COUNTED / 2;
+            set_share(&mut store, share);
+            store.clock_mut().expect("a cache volume").stop_unarmed();
+            let first = 7 * CHUNK;
+            store
+                .submit(Request {
+                    id: RequestId(1),
+                    op: write_op(first, 64, 0x77),
+                })
+                .expect("submitted");
+            if !answered(&mut store, &mut done, 1) {
+                return Err(format!(
+                    "the held write not answered: {:?}, {:?}",
+                    store.space_figures(),
+                    store.evict_figures()
+                ));
+            }
+            if store.evict_figures().evicted <= 6 {
+                return Err(format!("no tentative chunk: {:?}", store.evict_figures()));
+            }
+        }
+        done.clear();
+        rig.check(&mut store, "tentative marks")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tentative_chunk_is_evicted_unless_a_sync_of_the_image_is_under_way() {
+    tentative(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_tentative_test_notices_each_defect_of_the_rule() {
+    for ev in [
+        EvictMutants::TENTATIVE_REFUSED,
+        EvictMutants::TENTATIVE_EVICTED,
+    ] {
+        assert!(tentative(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
+/// A chunk is counted once in a step (#248's review, blocker 3): the
+/// bits of chunks 3 to 6 set, those of 1 and 2 clear, a pass that needs
+/// three chunks evicts 1 and 2, clears the others' bits, and in the
+/// same step turns again: chunks 1 and 2, batched and not punched yet,
+/// are not counted again, and chunk 3 is evicted, down to 90 %.
+fn counted_once(ev: u64) -> Result<(), String> {
+    let (rig, mut store, _control) = committed(1201, ev);
+    store
+        .clock_mut()
+        .expect("a cache volume")
+        .clear_referenced();
+    for chunk in 3..=6 {
+        assert!(run(&mut store, chunk, read_op(chunk * CHUNK, 1))
+            .result
+            .is_ok());
+    }
+    let share = share_for(&store, 3);
+    set_share(&mut store, share);
+    store.allow_cache_eviction(true);
+    let f = store.evict_figures();
+    if f.evicted != 3
+        || present_of(&store, WRITTEN) != [4, 5, 6]
+        || image(&store) > share / 100 * 90
+    {
+        return Err(format!(
+            "{f:?}, present {:?}, image {} of {share}",
+            present_of(&store, WRITTEN),
+            image(&store)
+        ));
+    }
+    rig.check(&mut store, "counted once")
+}
+
+#[test]
+fn a_chunk_batched_in_a_step_is_counted_once() {
+    counted_once(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_count_test_notices_a_chunk_counted_twice() {
+    assert!(counted_once(EvictMutants::COUNTED_TWICE).is_err());
+}
+
+/// A step visits a bounded number of slots ([`super::evict::EVICT_VISITS`],
+/// here three): with eviction not allowed, a pass that the share at 0
+/// starts finds no candidate, and its turn of the table's slots is
+/// walked over several steps; the pass stays on until the whole turn
+/// is walked, then stops, once.
+fn visits_bounded(ev: u64) -> Result<(), String> {
+    let (_rig, mut store, _control) = committed(1301, ev);
+    store
+        .clock_mut()
+        .expect("a cache volume")
+        .set_visit_limit(3);
+    set_share(&mut store, 0);
+    store.poll(&mut Vec::new());
+    let f = store.evict_figures();
+    if (f.on, f.passes, f.evicted) != (true, 2, 0) {
+        return Err(format!("the first step: {f:?}"));
+    }
+    for _ in 0..10 {
+        store.poll(&mut Vec::new());
+    }
+    let f = store.evict_figures();
+    if (f.on, f.passes, f.evicted) != (false, 2, 0) {
+        return Err(format!("the turn: {f:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_step_visits_a_bounded_number_of_slots() {
+    visits_bounded(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_visit_test_notices_an_unbounded_step() {
+    assert!(visits_bounded(EvictMutants::VISITS_UNBOUNDED).is_err());
+}
+
+/// A request busy on the threads covers its chunk (#248's review): on
+/// the I/O with threads, a read of chunk 2 served from the image, or a
+/// write into it, is held busy on a thread (the disk holds its direct
+/// I/O); with the share at 0, the pass evicts every other candidate and
+/// not chunk 2, and evicts it once the request has ended. A write names
+/// its region too, which keeps the chunk on its own: its part sets that
+/// rule aside ([`EvictMutants::NAMED_EVICTED`]), so that only the
+/// request keeps the chunk, and object storage is given what it wrote,
+/// as an upload would. Every block still reads as written.
+fn busy_on_threads(ev: u64, io: IoMode, writing: bool) -> Result<(), String> {
+    let what = format!("{io:?}, writing {writing}");
+    let ev = if writing {
+        ev | EvictMutants::NAMED_EVICTED
+    } else {
+        ev
+    };
+    let (mut rig, mut store, _control) = committed_io(1401, ev, io);
+    let first = 2 * CHUNK;
+    if writing {
+        // Its region named and durable: the held write goes on at once,
+        // to a thread.
+        rig.write(&mut store, 1, first, 1, 0x21);
+    }
+    set_share(&mut store, 0);
+    rig.disk.hold_direct_io(1);
+    let _release = Releases(&rig.disk);
+    let op = if writing {
+        write_op(first, 1, 0x22)
+    } else {
+        read_op(first, 1)
+    };
+    store
+        .submit(Request {
+            id: RequestId(2),
+            op,
+        })
+        .expect("submitted");
+    super::until_held(&rig.disk);
+    store.allow_cache_eviction(true);
+    if present_of(&store, WRITTEN) != [2] {
+        return Err(format!(
+            "{what}: busy: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    rig.disk.release_direct_io();
+    let mut done = Vec::new();
+    if !until_done(&mut store, &mut done, 2) {
+        return Err(format!("{what}: the request never ended"));
+    }
+    if let Some(c) = done.iter().find(|c| c.result.is_err()) {
+        return Err(format!("{what}: {c:?}"));
+    }
+    if writing {
+        rig.model.insert(first, 0x22);
+        rig.remote.commit(&rig.model);
+    }
+    store.allow_cache_eviction(true);
+    if !present_of(&store, WRITTEN).is_empty() {
+        return Err(format!(
+            "{what}: ended: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    rig.check(&mut store, &what)
+}
+
+#[test]
+fn a_chunk_under_a_request_busy_on_a_thread_is_evicted_only_once_it_ends() {
+    for io in [IoMode::default(), OTHER_IO[0]] {
+        for writing in [false, true] {
+            busy_on_threads(0, io, writing).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+#[test]
+fn the_busy_test_notices_a_busy_request_left_out() {
+    for writing in [false, true] {
+        assert!(
+            busy_on_threads(EvictMutants::BUSY_LEFT_OUT, OTHER_IO[0], writing).is_err(),
+            "writing {writing}"
+        );
+    }
+}
+
+/// Whether a turn found a candidate is kept from one step to the next
+/// (#248's review): three slots a step, the only candidates in the three
+/// slots from the hand, their bits set; the other chunks written are
+/// named by a write since the cut. The first turn, walked over several
+/// steps, only clears the candidates' bits, in its first step; it found
+/// candidates, so the pass goes on, evicts them in its second turn, and
+/// stops after a turn with none.
+fn turn_over_steps(ev: u64) -> Result<(), String> {
+    let (mut rig, mut store, _control) = committed(1501, ev);
+    // The share far off: the pass this wakes stops at once.
+    store.allow_cache_eviction(true);
+    let clock = store.clock_mut().expect("a cache volume");
+    clock.set_visit_limit(3);
+    let hand = clock.hand();
+    let map = &store.cache.as_ref().expect("a cache volume").map;
+    let slots = map.slots_len();
+    let first_step: Vec<usize> = (0..3).map(|i| (hand + i) % slots).collect();
+    let (candidates, others): (Vec<u64>, Vec<u64>) = WRITTEN.partition(|&chunk| {
+        map.slot_of(chunk)
+            .is_some_and(|slot| first_step.contains(&slot))
+    });
+    if candidates.is_empty() || slots <= 3 {
+        return Err(format!(
+            "slots {slots}, the hand at {hand}, candidates {candidates:?}"
+        ));
+    }
+    for (id, &chunk) in (10..).zip(&others) {
+        rig.write(&mut store, id, chunk * CHUNK + 200, 1, 0x70 + chunk as u8);
+    }
+    for &chunk in &candidates {
+        assert!(run(&mut store, 20 + chunk, read_op(chunk * CHUNK, 1))
+            .result
+            .is_ok());
+        if !store.referenced(chunk) {
+            return Err(format!("chunk {chunk}'s bit is clear"));
+        }
+    }
+    set_share(&mut store, 0);
+    store.poll(&mut Vec::new());
+    let f = store.evict_figures();
+    if f.evicted != 0 || !f.on {
+        return Err(format!("the first step: {f:?}"));
+    }
+    for _ in 0..20 {
+        store.poll(&mut Vec::new());
+    }
+    let f = store.evict_figures();
+    if f.evicted != candidates.len() as u64 || f.on || present_of(&store, WRITTEN) != others {
+        return Err(format!(
+            "the pass: {f:?}, present {:?}, candidates {candidates:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    rig.check(&mut store, "a turn over steps")
+}
+
+#[test]
+fn a_turn_walked_over_several_steps_keeps_what_it_found() {
+    turn_over_steps(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_turn_test_notices_what_a_turn_found_forgotten_at_each_step() {
+    assert!(turn_over_steps(EvictMutants::FOUND_RESET_EACH_STEP).is_err());
+}

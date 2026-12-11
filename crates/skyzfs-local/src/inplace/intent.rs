@@ -175,7 +175,7 @@ impl Shape {
     }
 
     /// The regions `first..first + count` blocks touch.
-    fn regions_of(&self, first: u64, count: u64) -> std::ops::Range<u64> {
+    pub(crate) fn regions_of(&self, first: u64, count: u64) -> std::ops::Range<u64> {
         let end = first.saturating_add(count).min(self.blocks);
         if count == 0 || first >= end {
             return 0..0;
