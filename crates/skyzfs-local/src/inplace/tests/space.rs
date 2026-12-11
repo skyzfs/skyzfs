@@ -339,6 +339,84 @@ fn during_a_hold_only_what_overlaps_a_held_write_waits() {
     }
 }
 
+/// A request deferred behind a busy request on the threads, and queued
+/// behind one that waits for a held write it does not overlap, is
+/// answered once the busy one ends, not when the hold does: the
+/// deferred queue is run past what must still wait. The write that
+/// waits for the hold is still not answered then. On the I/O with
+/// threads, where a request can be busy while others are received. A
+/// store left with a request that waits is leaked, not dropped: its
+/// drop would wait for it, and the test would hang, not fail.
+fn deferred_go_on_past_the_held(io: IoMode) -> Result<(), String> {
+    let disk = created(88, 0);
+    let mut store = start_io(&disk, 0, false, io).map_err(|e| e.to_string())?;
+    let result = deferred_go_on_with(&disk, &mut store);
+    if result.is_err() {
+        disk.release_direct_io();
+        std::mem::forget(store);
+    }
+    result
+}
+
+fn deferred_go_on_with(disk: &SimDisk, store: &mut InPlace<SimDisk>) -> Result<(), String> {
+    let mut done = Vec::new();
+    store.set_dirty_data_max(Some(DIRTY));
+    disk.set_free(Some(RESERVE - 1));
+    store.space_timer();
+    submit(store, 1, write_op(5, 0x55));
+    until_held(store, &mut done, 1);
+    // Over the held write: it waits, first in the deferred queue.
+    submit(store, 2, write_op(5, 0x56));
+    // A write that allocates nothing (block 3 was written at the
+    // creation), kept busy on a thread.
+    disk.hold_direct_io(1);
+    let _release = Releases(disk);
+    submit(store, 3, write_op(3, 0x34));
+    super::until_held(disk);
+    // A read of block 3: it waits for the busy write, behind write 2.
+    submit(store, 4, read_op(3));
+    settle_for(store, &mut done, 20);
+    if let Some(id) = [2, 3, 4]
+        .into_iter()
+        .find(|id| done.iter().any(|c| c.id.0 == *id))
+    {
+        return Err(format!("request {id} answered while it had to wait"));
+    }
+    disk.release_direct_io();
+    for id in [3, 4] {
+        if !answered(store, &mut done, id) {
+            return Err(format!("request {id} waited for the hold"));
+        }
+    }
+    if read_of(&done, 4) != Some(Ok(vec![0x34; BLOCK_USIZE])) {
+        return Err(format!("the read of block 3: {:?}", read_of(&done, 4)));
+    }
+    if done.iter().any(|c| c.id.0 == 2) {
+        return Err("write 2 passed the held write it overlaps".into());
+    }
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    for id in [1, 2] {
+        if !answered(store, &mut done, id) {
+            return Err(format!("write {id} not answered once there was room"));
+        }
+    }
+    if done.iter().any(|c| c.result.is_err()) {
+        return Err(format!("a request failed: {done:?}"));
+    }
+    if read(store, 5).map_err(|e| e.to_string())? != vec![0x56; BLOCK_USIZE] {
+        return Err("the two writes of block 5 out of order".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_request_deferred_behind_a_busy_one_goes_on_past_one_that_waits_for_a_hold() {
+    for io in each_io().filter(|io| io.threads > 0) {
+        deferred_go_on_past_the_held(io).unwrap_or_else(|e| panic!("{io:?}: {e}"));
+    }
+}
+
 /// One line per hold, not per turn of the timer: a hold lasts from the
 /// first held write until none is held (a write tried again on a thread
 /// is still held until it is answered). Several turns of the timer
