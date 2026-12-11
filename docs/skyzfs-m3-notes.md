@@ -732,3 +732,16 @@ After step 8 and before M3.9 begins: the stop's operator exit (Q8), a package of
 - **Q6. `zfs_dirty_data_max` unreadable.** Recommend: refused at `create` and `clone`; at a start, the value recorded at create; a `complete` volume (none recorded) has no reserve hold until it is readable, ENOSPC alone. **Decided by the lead 2026-12-10:** as recommended.
 - **Q7. zed's `vdev_fault`.** The agent cannot stop zed. Recommend relying on M3.8a (zed left the vdev ONLINE through 900 s), pinned in `chold`, with no change to zed's configuration in M3.8. **Decided by the lead 2026-12-10:** as recommended, and `chold` records zed's slow-I/O settings beside its events.
 - **Q8. Defaults and scope.** A `clone` with no `--bound` stays unbounded (no eviction, the free-space hold only); a `cache` `create` with an empty base and a change of the bound after create are not M3.8's; the stop's operator exit (N-5 of the M3.1c vet, named for M3.8) is a package of its own. Recommend as listed. **Decided by the lead 2026-12-10:** as listed, with the operator exit built after step 8 of item 6 and before M3.9 begins.
+
+## M3.8 step 2 and `cunder`: what the rig measured (#243, #244)
+
+`cunder` (cache rig, run 48736993678, merged #244) after step 2 (the count in the store, status v24): `cache_under_floor` 0 at the start and 1 after `zfs_dirty_data_max` is raised between two serves, on all three images; the start line says the value now, the value at create, the least bound and the floor, each pinned separately.
+
+| | Ubuntu 26.04 | Ubuntu 24.04 | 26.04 arm64 |
+|---|---|---|---|
+| floor (bytes) | 5028970496 | 5028970496 | 5016387584 |
+| least bound (bytes) | 5298675712 | 5298675712 | 5286092800 |
+| overshoot after the work (bytes) | 95440896 | 101093376 | 87691264 |
+| `cache_hold` | none | none | none |
+
+The state counted on 26.04 was 221184 bytes: `present.map` 147456 + `intent.map` 8192 + 64 KiB for the small files; `cache_reserve` equalled the floor. The rig's work ends 1.27 to 1.46 times over the bound, which is why `count` treats an overshoot of 0 as the rig's own error. `cache_fs_free` reads 0 until step 3's timer; it is not judged.
