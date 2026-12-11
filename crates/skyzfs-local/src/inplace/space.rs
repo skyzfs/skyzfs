@@ -409,7 +409,7 @@ impl<D: Dir> InPlace<D> {
 
     /// The held lane's figures (item 2), on both policies. The hold is
     /// the oldest held write's, except that `enospc` is latched
-    /// ([`InPlace::enospc_latched`]).
+    /// for a second at least ([`InPlace::hold_shown`]).
     pub fn space_figures(&self) -> SpaceFigures {
         let oldest = self
             .space
