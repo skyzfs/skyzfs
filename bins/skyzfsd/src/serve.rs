@@ -549,10 +549,11 @@ struct Flags {
     /// `SIGUSR2` arrived: the test build reads a command about held cuts
     /// (`cut_commands.rs`).
     command: AtomicBool,
-    /// The store holds writes for space (M3.8, step 3): the main thread
-    /// wakes the queue's thread once a second for the free-space timer,
-    /// which an idle device would not give (the queue's wait ends by
-    /// itself only after 20 s).
+    /// The store holds writes for space (M3.8, step 3), or its status
+    /// still shows the word `enospc` latched (skyzfs/skyzfs#246): the
+    /// main thread wakes the queue's thread once a second for the
+    /// free-space timer and the status's post, which an idle device
+    /// would not give (the queue's wait ends by itself only after 20 s).
     held: AtomicBool,
 }
 
@@ -711,16 +712,23 @@ fn space_timer<D: skyzfs_local::io::Dir>(store: &mut InPlace<D>, now: Option<u64
 }
 
 /// After a turn of the queue's thread (M3.8, step 3): the line of the
-/// first held write of a hold, said once; whether writes are held now,
-/// for the main thread's wakes; and whether a held write went on in the
-/// turn (`held_before` held at its start), when the queue's thread must
-/// turn again to hand out its answer: an idle device would not turn it.
+/// first held write of a hold, said once; whether the status shows a
+/// hold now ([`InPlace::hold_shown`]: writes held, or the word `enospc`
+/// latched, skyzfs/skyzfs#246), for the main thread's wakes, which then
+/// also post the status again when the latch ends on an idle device;
+/// and whether a held write went on in the turn (`held_before` held at
+/// its start), when the queue's thread must turn again to hand out its
+/// answer: an idle device would not turn it.
 fn after_space_turn<D: skyzfs_local::io::Dir>(
     store: &mut InPlace<D>,
     held_before: usize,
 ) -> (Option<String>, bool, bool) {
     let held = store.writes_held();
-    (store.take_hold_said(), held > 0, held < held_before)
+    (
+        store.take_hold_said(),
+        store.hold_shown(),
+        held < held_before,
+    )
 }
 
 /// The line a start says where a `cache` volume of `size` bytes with
@@ -3241,6 +3249,72 @@ mod tests {
         }
         assert_eq!(done.len(), 1);
         assert!(done[0].result.is_ok());
+    }
+
+    /// The status's word `enospc` is latched (skyzfs/skyzfs#246): after
+    /// the write that met ENOSPC has gone on, the status still shows
+    /// `enospc` for the rest of the second, and the turn says the hold is
+    /// shown, so that the main thread goes on waking the queue's thread
+    /// and the status is posted again when the latch ends on an idle
+    /// device; once it has, the status shows no hold and the wakes stop.
+    /// Plant: the turn's `held` from the held writes alone (the status
+    /// would keep `enospc` until the next request).
+    #[test]
+    fn the_enospc_word_stays_a_second_and_the_turns_go_on_until_it_ends() {
+        use skyzfs_blk::{BlockTarget, Buf, Op, Request, RequestId};
+        use skyzfs_local::inplace::{create, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        let disk = SimDisk::new(4);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a complete one..",
+            size_mib: 1,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        create(&disk, &config).expect("a volume");
+        let opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("opens");
+        let mut served = opened.start(None).expect("started");
+        let shown = |served: &InPlace<SimDisk>| {
+            cache_shown_of(served.cache_figures(), served.space_figures()).hold
+        };
+        disk.fill_up(skyzfs_local::store::HOME_NAME);
+        let write = Request {
+            id: RequestId(1),
+            op: Op::Write {
+                offset: 0,
+                data: Buf::filled(1, 0x11),
+            },
+        };
+        served.submit(write).expect("submitted");
+        let met = std::time::Instant::now();
+        let mut done = Vec::new();
+        served.wait(&mut done, Duration::from_millis(50));
+        assert_eq!(served.writes_held(), 1);
+        let (said, held, _) = after_space_turn(&mut served, 0);
+        assert!(said.is_some_and(|said| said.contains("ENOSPC")));
+        assert!(held);
+        assert_eq!(shown(&served), HoldShown::Enospc);
+        disk.make_room();
+        space_timer(&mut served, None);
+        while done.is_empty() && met.elapsed() < Duration::from_millis(500) {
+            served.wait(&mut done, Duration::from_millis(10));
+        }
+        assert!(done.len() == 1 && done[0].result.is_ok(), "{done:?}");
+        assert_eq!(served.writes_held(), 0);
+        assert_eq!(after_space_turn(&mut served, 1), (None, true, true));
+        assert_eq!(shown(&served), HoldShown::Enospc, "latched");
+        std::thread::sleep(Duration::from_millis(1100).saturating_sub(met.elapsed()));
+        assert_eq!(after_space_turn(&mut served, 0), (None, false, false));
+        assert_eq!(shown(&served), HoldShown::None);
     }
 
     /// A `cache` volume's start tells the store `zfs_dirty_data_max`

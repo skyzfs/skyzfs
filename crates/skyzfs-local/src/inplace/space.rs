@@ -58,15 +58,19 @@
 //! cannot hold its own release. A write tried again goes through the
 //! check as if it had just come, and keeps the time it was first held.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use skyzfs_blk::{BlkError, Op, Request, RequestId};
 
 use super::{blocks_of, buffer_of, mutation_span, InPlace, Mutants};
 use crate::io::{Dir, File};
 use crate::store::Zeroes;
+
+/// How long the status's word `enospc` is shown at least, from the
+/// last ENOSPC met (skyzfs/skyzfs#246): see [`InPlace::space_figures`].
+pub(crate) const ENOSPC_SHOWN: Duration = Duration::from_secs(1);
 
 /// Which hold a write is in (the status's `cache_hold`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +106,12 @@ pub(super) struct Space {
     /// takes it ([`InPlace::take_hold_said`]). A hold is while `since`
     /// is not empty.
     said: Option<String>,
+    /// When a write of the image last met ENOSPC: the status's word
+    /// `enospc` is latched from then ([`ENOSPC_SHOWN`]).
+    enospc_at: Option<Instant>,
+    /// The held writes that met ENOSPC, until each is answered: the word
+    /// stays while one is held, in whichever hold it is now.
+    met_enospc: BTreeSet<RequestId>,
 }
 
 /// The held lane's figures, for the status (M3 notes, "M3.8: design
@@ -144,6 +154,7 @@ impl Space {
     /// Request `id` has completed: it is held no more.
     pub(super) fn completed(&mut self, id: RequestId) {
         self.since.remove(&id);
+        self.met_enospc.remove(&id);
     }
 }
 
@@ -295,6 +306,8 @@ impl<D: Dir> InPlace<D> {
     pub(super) fn hold_enospc(&mut self, id: RequestId, op: Op) {
         // What the write left of itself is a change all the same.
         self.unsynced = true;
+        self.space.enospc_at = Some(Instant::now());
+        self.space.met_enospc.insert(id);
         self.hold(id, op, Hold::Enospc);
     }
 
@@ -358,7 +371,45 @@ impl<D: Dir> InPlace<D> {
         self.space.said.take()
     }
 
-    /// The held lane's figures (item 2), on both policies.
+    /// Whether the status's word `enospc` is latched (skyzfs/skyzfs#246,
+    /// the lead's ruling): the timer's next turn, a second at most after
+    /// an ENOSPC, finds the file system under the reserve and holds the
+    /// write again for free space, and the status is written at most
+    /// every 100 ms, so a word that followed the oldest held write would
+    /// often never be posted. The word is shown from the last ENOSPC for
+    /// at least [`ENOSPC_SHOWN`], and until every held write that met it
+    /// is answered (its retry succeeded), whichever is later; it may so
+    /// be shown a while with no write held. The status's layout (v24)
+    /// does not change.
+    fn enospc_latched(&self) -> bool {
+        let Some(at) = self.space.enospc_at else {
+            return false;
+        };
+        if self.mutants.has(Mutants::ENOSPC_UNLATCHED) {
+            return false;
+        }
+        if self.mutants.has(Mutants::ENOSPC_LATCH_KEPT) {
+            return true;
+        }
+        let shown = if self.mutants.has(Mutants::ENOSPC_LATCH_SHORT) {
+            Duration::from_millis(300)
+        } else {
+            ENOSPC_SHOWN
+        };
+        at.elapsed() < shown || !self.space.met_enospc.is_empty()
+    }
+
+    /// Whether the status's hold is shown now: a write is held, or the
+    /// word `enospc` is latched. `serve` keeps the queue's thread turning
+    /// once a second while it is, so that the status is posted again
+    /// when the latch ends on an idle device.
+    pub fn hold_shown(&self) -> bool {
+        !self.space.held.is_empty() || self.enospc_latched()
+    }
+
+    /// The held lane's figures (item 2), on both policies. The hold is
+    /// the oldest held write's, except that `enospc` is latched
+    /// ([`InPlace::enospc_latched`]).
     pub fn space_figures(&self) -> SpaceFigures {
         let oldest = self
             .space
@@ -366,8 +417,13 @@ impl<D: Dir> InPlace<D> {
             .iter()
             .filter_map(|held| Some((*self.space.since.get(&held.request.id)?, held.hold)))
             .min_by_key(|(since, _)| *since);
+        let hold = if self.enospc_latched() {
+            Some(Hold::Enospc)
+        } else {
+            oldest.map(|(_, hold)| hold)
+        };
         SpaceFigures {
-            hold: oldest.map(|(_, hold)| hold),
+            hold,
             writes_held: self.space.held.len() as u64,
             writes_held_max: self.space.held_max,
             held_oldest_ms: oldest.map_or(0, |(since, _)| since.elapsed().as_millis() as u64),

@@ -645,6 +645,14 @@ impl Mutants {
     /// A release of a cut runs no held write again: they wait for the
     /// timer (M3.8, step 3).
     pub(crate) const RELEASE_NOT_RETRYING: u128 = 1 << 113;
+    /// The status's `enospc` is not latched: it is the oldest held
+    /// write's hold, and flips to `free_space` at the timer's next turn
+    /// (skyzfs/skyzfs#246).
+    pub(crate) const ENOSPC_UNLATCHED: u128 = 1 << 114;
+    /// The latch of `enospc` is never released.
+    pub(crate) const ENOSPC_LATCH_KEPT: u128 = 1 << 115;
+    /// The latch of `enospc` lasts 300 ms, not 1 s.
+    pub(crate) const ENOSPC_LATCH_SHORT: u128 = 1 << 116;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0

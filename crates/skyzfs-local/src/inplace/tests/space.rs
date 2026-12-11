@@ -123,8 +123,9 @@ fn enospc_held(mutants: u128, io: IoMode) -> Result<(), String> {
     if read(&mut store, 5).map_err(|e| e.to_string())? != vec![0x55; BLOCK_USIZE] {
         return Err("the held write did not reach the image".into());
     }
+    // The hold's word stays `enospc` a while yet (its latch, below).
     let f = store.space_figures();
-    if (f.hold, f.writes_held, f.writes_held_max) != (None, 0, 1) || store.is_failed() {
+    if (f.writes_held, f.writes_held_max) != (0, 1) || store.is_failed() {
         return Err(format!("after the hold: {f:?}"));
     }
     Ok(())
@@ -154,6 +155,88 @@ fn the_enospc_test_notices_each_defect_of_the_hold() {
                 "mutant {mutant:#x} not noticed on {io:?}"
             );
         }
+    }
+}
+
+/// The status's word `enospc` is latched (skyzfs/skyzfs#246, the lead's
+/// ruling): the status is written at most every 100 ms, and the timer's
+/// next turn, which finds the file system under the reserve, holds the
+/// write again for free space, so a word that followed the oldest held
+/// write would often never be posted. It is shown from the ENOSPC for at
+/// least `ENOSPC_SHOWN` (1 s), and for as long as a
+/// write that met ENOSPC is not answered, whichever is later. Here a
+/// look between the ENOSPC and the timer's turn, one after the turn, one
+/// after the retry has succeeded, and one half a second after the ENOSPC
+/// each find `enospc`; one after the second has passed finds none.
+fn enospc_latched(mutants: u128, io: IoMode) -> Result<(), String> {
+    let disk = created(88, 0);
+    let mut store = start_io(&disk, mutants, false, io).map_err(|e| e.to_string())?;
+    let mut done = Vec::new();
+    store.set_dirty_data_max(Some(DIRTY));
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    disk.fill_up(HOME_NAME);
+    submit(&mut store, 1, write_op(5, 0x55));
+    until_held(&mut store, &mut done, 1);
+    let met = std::time::Instant::now();
+    let hold = |store: &InPlace<SimDisk>| store.space_figures().hold;
+    if hold(&store) != Some(Hold::Enospc) {
+        return Err(format!("before the timer: {:?}", store.space_figures()));
+    }
+    // The timer's turn finds the file system under the reserve: the
+    // write is held again, for free space, and the word stays.
+    disk.set_free(Some(RESERVE - 1));
+    store.space_timer();
+    settle_for(&mut store, &mut done, 10);
+    if store.writes_held() != 1 || hold(&store) != Some(Hold::Enospc) {
+        return Err(format!("after the timer: {:?}", store.space_figures()));
+    }
+    // Room: the retry succeeds, and the word stays for the second.
+    disk.make_room();
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    if !answered(&mut store, &mut done, 1) {
+        return Err("not answered once there was room".into());
+    }
+    if store.writes_held() != 0 || hold(&store) != Some(Hold::Enospc) {
+        return Err(format!("after the retry: {:?}", store.space_figures()));
+    }
+    let until = |at: Duration| {
+        if let Some(left) = at.checked_sub(met.elapsed()) {
+            std::thread::sleep(left);
+        }
+    };
+    until(Duration::from_millis(500));
+    if hold(&store) != Some(Hold::Enospc) {
+        return Err(format!("half a second on: {:?}", store.space_figures()));
+    }
+    until(crate::inplace::space::ENOSPC_SHOWN + Duration::from_millis(100));
+    if hold(&store).is_some() {
+        return Err(format!("after the second: {:?}", store.space_figures()));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_enospc_word_is_latched_for_a_second_or_until_its_write_is_answered() {
+    for io in [IoMode::default(), OTHER_IO[1]] {
+        enospc_latched(0, io).unwrap_or_else(|e| panic!("{io:?}: {e}"));
+    }
+}
+
+/// Each defect of the latch fails its test: no latch (the word flips at
+/// the timer's turn), a latch never released, a latch of 300 ms.
+#[test]
+fn the_latch_test_notices_each_defect_of_the_latch() {
+    for mutant in [
+        Mutants::ENOSPC_UNLATCHED,
+        Mutants::ENOSPC_LATCH_KEPT,
+        Mutants::ENOSPC_LATCH_SHORT,
+    ] {
+        assert!(
+            enospc_latched(mutant, IoMode::default()).is_err(),
+            "mutant {mutant:#x} not noticed"
+        );
     }
 }
 
