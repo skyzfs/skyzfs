@@ -209,8 +209,8 @@ CLONE_NAMED="clplain clkill clrefuse"
 # workflow names it in its default list (since M3.8 step 2, #243).
 UNDER_NAMED="cunder"
 # A small file system filled to the brim (cache-full-record.sh, the cache
-# rig, M3.8 step 3), by name only: the courses need the free-space and
-# ENOSPC holds of step 3 (#245) to pass.
+# rig, M3.8 step 3), by name only: not in the cache rig's default list
+# until M3.8 step 4.
 FULL_NAMED="cfull cfullb cfullu"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
@@ -286,9 +286,11 @@ ON_RIG_ERROR=""
 # (the restore course's: the run of the agent under way, its pool and
 # its serve).
 AT_CLEANUP=""
-# A course's step after end() (its check included): cfull's file system
-# taken down once its volume is detached.
-AFTER_END=""
+# A course's last step, at the end of cleanup, after the device is
+# detached and on every path (a volume lost, the rig's error): cfull's
+# file system taken down. Not after end(): there, on a lost volume, the
+# volume's directory would be gone before cleanup detaches its device.
+AFTER_DETACH=""
 # PIN TEXT: what the daemon did wrong in a step the courses share (a
 # serve that ended before it was ready, one that did not stop 0 on
 # SIGTERM). An agent course's ON_DAEMON_WRONG makes it a verdict and
@@ -532,6 +534,7 @@ cleanup() {
     for l in "$VLOOP" "$LLOOP" "$MLOOP" "$SLOOP"; do [ -z "$l" ] || losetup -d "$l" 2>/dev/null; done
     [ -z "$MH_SAVED" ] || mmp_restore
     [ ! -w "$NOFLUSH" ] || echo 0 > "$NOFLUSH"
+    [ -z "$AFTER_DETACH" ] || "$AFTER_DETACH"
     exit "$rc"
 }
 trap cleanup EXIT
@@ -2550,7 +2553,6 @@ record() {
     if [ "$1" = stray ]; then begin "$1" delay-end; else begin "$1"; fi
     "rec_$1"
     end
-    [ -z "$AFTER_END" ] || "$AFTER_END"
     exit "$WORST"
 }
 

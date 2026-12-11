@@ -176,7 +176,7 @@ full_pre() {
     zfs_tune "$FULL_PARAM" "$FULL_D"
     [ "$1" != cfull ] || VOL=$FULL_MNT/vol
     AT_CLEANUP=full_cleanup
-    AFTER_END=full_fs_down
+    AFTER_DETACH=full_fs_down
 }
 # The course's own cleanup (cut-record.sh's AT_CLEANUP): the poller, a
 # sync left, and the agent's two settings put back.
@@ -280,7 +280,8 @@ full_alive() {
 # suspended with no server, is not exported (POOL_LOST), and a serve
 # still running with its volume failed is killed, so that end() stops
 # no daemon (a stop and a detach under a suspended pool would be the
-# rig's error before the check); the cleanup detaches the device.
+# rig's error before the check); the cleanup detaches the device, and
+# only then takes the file system down (AFTER_DETACH).
 full_lost() {
     full_poll_stop
     [ -z "$WRITER" ] || { touch "$WORK/writer.stop"; kill -9 "$WRITER" 2>/dev/null || true; WRITER=""; }

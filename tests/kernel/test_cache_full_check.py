@@ -386,6 +386,37 @@ class PhaseA(Base):
         finally:
             shutil.rmtree(c2.rdir, ignore_errors=True)
 
+    def test_an_enospc_line_in_place_of_the_free_space_line(self):
+        # Phase A must say the free-space hold's words: an ENOSPC line there is not taken for it.
+        c2 = Course(self.kind)
+        try:
+            i = c2.log.index(free_line(c2.policy))
+            c2.log[i] = enospc_line(c2.policy)
+            shift = len(enospc_line(c2.policy).encode()) - len(free_line(c2.policy).encode())
+            c2.phases = [p if p.split('\t')[0] in ('a-begin',) else
+                         '\t'.join(p.split('\t')[:2] + [str(int(p.split('\t')[2]) + shift)]) + '\n' for p in c2.phases]
+            c2.flush()
+            lines, _ = c2.lines()
+            self.assertEqual(lines['a_line'], 'FAILED')
+            self.assertEqual(lines['a_line_policy'], 'FAILED')
+        finally:
+            shutil.rmtree(c2.rdir, ignore_errors=True)
+
+    def test_an_enospc_line_beside_the_free_space_line(self):
+        # One free-space line and an ENOSPC line in phase A: two lines of a hold, not one.
+        c2 = Course(self.kind)
+        try:
+            i = c2.log.index(free_line(c2.policy))
+            c2.log.insert(i + 1, enospc_line(c2.policy))
+            shift = len(enospc_line(c2.policy).encode())
+            c2.phases = [p if p.split('\t')[0] in ('a-begin', 'a-held') else
+                         '\t'.join(p.split('\t')[:2] + [str(int(p.split('\t')[2]) + shift)]) + '\n' for p in c2.phases]
+            c2.flush()
+            lines, _ = c2.lines()
+            self.assertEqual(lines['a_line'], 'FAILED')
+        finally:
+            shutil.rmtree(c2.rdir, ignore_errors=True)
+
     def test_each_field_of_the_line(self):
         for key, line in (('a_line_policy', free_line('cache')),
                           ('a_line_free', free_line(free=F + 4096)),
@@ -404,6 +435,11 @@ class PhaseA(Base):
                     self.assertEqual(lines['a_line'], 'ok')
                 finally:
                     shutil.rmtree(c2.rdir, ignore_errors=True)
+
+    def test_after_with_writes_still_held(self):
+        # cache_hold none, and writes still held: a_after reads both.
+        self.c.status('a3', hold='none', held=2, most=5)
+        self.assertCaught('a_after')
 
     def test_acked_before_the_retry(self):
         # The sync begun in the hold returned in it: the held writes were answered unwritten.
@@ -483,6 +519,23 @@ class PhaseB(Base):
         c.flush()
         lines = self.assertCaught('b_enospc_line')
         self.assertEqual(lines['b_enospc_line_policy'], 'FAILED')
+
+    def test_an_enospc_line_after_the_first_line_of_the_hold(self):
+        # The try's first line is the free-space hold's: an ENOSPC line after it is not the ENOSPC hold's start.
+        c = self.c
+        i = c.log.index(enospc_line('cache'))
+        c.log.insert(i, free_line('cache'))
+        shift = len(free_line('cache').encode())
+        c.phases = [p if not p.startswith(('b1-held', 'b1-release', 'b1-end')) else
+                    '\t'.join(p.split('\t')[:2] + [str(int(p.split('\t')[2]) + shift)]) + '\n' for p in c.phases]
+        c.flush()
+        lines, rep = c.lines()
+        self.assertNotEqual(lines['b_enospc_line'], 'ok')
+        self.assertIn('1: free space', ''.join(ln for ln in rep.lines if ln.startswith('b_tries\t')))
+
+    def test_after_the_enospc_hold_with_writes_still_held(self):
+        self.c.status('b1-3', hold='none', held=1, most=5)
+        self.assertCaught('b_after')
 
     def test_every_try_held_for_free_space_first_is_the_rigs(self):
         c = self.c
@@ -649,6 +702,14 @@ class TheAgent(Base):
         self.c.w('agent-accepted.rc', '5\n')
         self.c.w('agent-accepted.err', agent_err('continue', '0'))
         self.assertCaught('agent_accepted')
+
+    def test_the_node_as_wanted_failed_with_no_words(self):
+        # Not a refusal, and not a publish: any exit but 0 fails.
+        for rc in ('1', '2', '124'):
+            with self.subTest(rc=rc):
+                self.c.w('agent-accepted.rc', f'{rc}\n')
+                self.c.w('agent-accepted.err', '')
+                self.assertCaught('agent_accepted')
 
     def test_a_setting_that_did_not_hold_is_the_rigs(self):
         self.c.w('agent-panic.set', 'wait 0\n')

@@ -56,7 +56,7 @@ name: skyzfs-cache-rig
 # step 2 (daemon_ref) fails them.
 #
 # The courses cfull, cfullb and cfullu (M3.8 step 3, by name only until
-# #245 merges; tests/kernel/cache-full-record.sh, judged by
+# step 4; tests/kernel/cache-full-record.sh, judged by
 # tests/kernel/cache_full_check.py): the volume's image on a small ext4
 # filled to the brim, a complete volume, a bounded clone and an
 # unbounded one. The free-space hold, then ENOSPC from a direct write,

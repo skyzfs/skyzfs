@@ -104,6 +104,39 @@ is "a kick that hangs is killed with its sync, at once" \
 is "a lost volume and the cleanup kill the kicks" \
     "$(body_of full_lost | grep -c '^    full_kicks_kill$')$(body_of full_cleanup | grep -c '^    full_kicks_kill$')" 11
 
+# A sync that returned before the release reads returned, not pending.
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/zpool"
+(
+    load; CDIR=$T/s2; mkdir -p "$CDIR"; POOL=p; PATH=$T/bin:$PATH
+    full_sync_bg a
+    FULL_WAKE_S=10
+    full_sync_wait a
+    full_sync_at_release a
+)
+is "a sync that returned before the release reads returned" "$(cat "$T/s2/sync-a-at-release.txt")" returned
+
+# The agent's settings put back by the cleanup when the course ends in
+# the middle of a run (the rig's error, a kill), and left alone where
+# nothing was saved.
+mkdir -p "$T/r/params"
+echo wait > "$T/r/params/zfs_deadman_failmode"; echo 0 > "$T/r/hung"
+(
+    load; CDIR=$T/r; ZFS_PARAMS=$T/r/params; FULL_HUNG=$T/r/hung
+    trap full_cleanup EXIT
+    FULL_SAVED_FAILMODE=$(cat "$ZFS_PARAMS/$FULL_FAILMODE"); FULL_SAVED_HUNG=$(cat "$FULL_HUNG")
+    echo panic > "$ZFS_PARAMS/$FULL_FAILMODE"; echo 1 > "$FULL_HUNG"
+    exit 2
+)
+is "a course ended in the middle of the agent's runs: the settings put back" \
+    "$(cat "$T/r/params/zfs_deadman_failmode") $(cat "$T/r/hung")" "wait 0"
+echo continue > "$T/r/params/zfs_deadman_failmode"
+(
+    load; CDIR=$T/r; ZFS_PARAMS=$T/r/params; FULL_HUNG=$T/r/hung
+    full_cleanup
+)
+is "nothing saved: the cleanup leaves the node's settings alone" "$(cat "$T/r/params/zfs_deadman_failmode")" continue
+
+# A volume lost: serve has ended.
 (
     load; CDIR=$T/l; mkdir -p "$CDIR"; : > "$CDIR/verdicts.tsv"
     SERVE_LOG=$T/l/serve.log; echo "skyzfsd: the volume failed: write: No space left on device" > "$SERVE_LOG"
@@ -159,8 +192,10 @@ is "the writer's pace is slower than the reserve a second (8 MiB/s against 48 Mi
 is "cut-record.sh knows the three by name, with the uploads" \
     "$(grep -c '^FULL_NAMED="cfull cfullb cfullu"$' "$CUT")$(grep -c 'KNOWN="\$ALL .* \$FULL_NAMED[ \"]' "$CUT")" 11
 is "cut-record.sh sources the courses" "$(grep -c '^\. "\$HERE/cache-full-record.sh"$' "$CUT")" 1
-is "record() sets them up before begin and takes the file system down after end" \
-    "$(grep -c '^        cfull|cfullb|cfullu) full_pre "\$1" ;;$' "$CUT")$(grep -c '^    \[ -z "\$AFTER_END" \] || "\$AFTER_END"$' "$CUT")" 11
+is "record() sets them up before begin; cleanup takes the file system down last, after the detach" \
+    "$(grep -c '^        cfull|cfullb|cfullu) full_pre "\$1" ;;$' "$CUT")$(sed -n '/^cleanup() {$/,/^}$/p' "$CUT" | grep -nE 'detach --dir|AFTER_DETACH" \] \|\||exit "\$rc"' | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' ')$(grep -c 'AFTER_END' "$CUT" "$SCRIPT" | awk -F: '{ s += $2 } END { print s }')" \
+    '1lim [ exit 0'
+is "the course's step after the detach is the file system's taking down" "$(body_of full_pre | grep -c '^    AFTER_DETACH=full_fs_down$')" 1
 is "cache_check.py hands them to their check" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(c.FULL_COURSES)' "$HERE")" \
     "('cfull', 'cfullb', 'cfullu')"
