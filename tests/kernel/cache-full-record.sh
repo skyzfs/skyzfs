@@ -366,10 +366,13 @@ full_phase_b() {
     # The writer at full speed and a sync at once: writes come to the
     # device before the timer's next read (run 48755121339: cfullu's three
     # tries at the pace saw the free-space hold alone).
+    # The mark before the fill: a write can find ENOSPC, and serve say so,
+    # before the fill has returned (run 48757436246: cfull's ENOSPC line
+    # fell before a mark taken after it).
+    full_mark "b$k-fill"
     rm -f "$WORK/cfull.pace"
     full_fill "$k"
     ( lim 600 zpool sync "$POOL" > /dev/null 2>&1 & )
-    full_mark "b$k-fill"
     if ! full_until_held; then
         [ ! -s "$CDIR/lost.txt" ] || return 1
         full_status "b$k-1"

@@ -104,9 +104,9 @@ is "the node's settings put back" "$(cat "$T/a/params/zfs_deadman_failmode") $(c
 is "phase A: the ballast, the writer, the hold seen, its statuses around the sync, the release after the look at the sync" \
     "$(order_of full_phase_a '^    (\[ "\$ballast"|full_writer_start|if ! full_until_held|full_mark a-held|full_status a[123]|full_sync_bg|sleep|full_sync_at_release|full_mark a-release|rm -f|full_sync_wait|full_until_free)')" \
     "[ full_writer_start if full_mark full_status full_sync_bg sleep full_status full_sync_at_release full_mark rm full_sync_wait full_until_free full_status "
-is "phase B: the lane empty, the writer unpaced, the fill and a sync at once, the hold seen, the sync, the release after the look at it, paced again" \
+is "phase B: the lane empty, the mark, the writer unpaced, the fill and a sync at once, the hold seen, the sync, the release after the look at it, paced again" \
     "$(order_of full_phase_b '^    (full_until_free|full_fill|\( lim 600 zpool sync|full_mark "b\$k-(fill|held|release)"|full_sync_bg|full_sync_at_release|rm -f|touch|full_sync_wait|full_status)')" \
-    "full_until_free rm full_fill ( full_mark full_mark full_status full_sync_bg full_status full_sync_at_release full_mark touch rm full_sync_wait full_until_free full_status "
+    "full_until_free full_mark rm full_fill ( full_mark full_status full_sync_bg full_status full_sync_at_release full_mark touch rm full_sync_wait full_until_free full_status "
 is "phase B's first rm unpaces the writer; the writer sleeps only while paced" \
     "$(body_of full_phase_b | grep -c '^    rm -f "\$WORK/cfull.pace"$')$(body_of full_writer_start | grep -c '\[ ! -e "\$WORK/cfull.pace" \] || sleep "\$FULL_PACE_S"')" 11
 is "the course: the start's status, the poll, A, B, the writer's end, the next sync, zpool status, export, import, digests, the agent" \
