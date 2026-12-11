@@ -84,12 +84,14 @@ impl Remote {
 }
 
 /// What a test keeps of its volume: the disk, the cut state's region,
-/// object storage, and every block written (one byte each).
+/// object storage, every block written (one byte each), and the I/O its
+/// starts take.
 struct Rig {
     disk: SimDisk,
     region: state::MemRegion,
     remote: Remote,
     model: BTreeMap<u64, u8>,
+    io: IoMode,
 }
 
 impl Rig {
@@ -117,7 +119,7 @@ impl Rig {
     ) -> Result<(InPlace<SimDisk>, FakeControl), String> {
         let options = OpenOptions {
             acknowledge_failure: acknowledge,
-            io: ON_CALLER,
+            io: self.io,
             read_ahead: Some(BLOCK),
             hold_cuts: Some(HoldCuts {
                 region: CutRegion::Memory(self.region.clone()),
@@ -226,6 +228,11 @@ fn present_of(store: &InPlace<SimDisk>, chunks: impl IntoIterator<Item = u64>) -
 /// was written) and released. Eviction is not allowed yet, and the
 /// share is far off.
 fn committed(seed: u64, ev: u64) -> (Rig, InPlace<SimDisk>, FakeControl) {
+    committed_io(seed, ev, ON_CALLER)
+}
+
+/// As [`committed`], on `io`.
+fn committed_io(seed: u64, ev: u64, io: IoMode) -> (Rig, InPlace<SimDisk>, FakeControl) {
     let disk = SimDisk::new(seed);
     disk.set_write_unit(4096);
     disk.set_page_size(4096);
@@ -246,6 +253,7 @@ fn committed(seed: u64, ev: u64) -> (Rig, InPlace<SimDisk>, FakeControl) {
         region,
         remote: Remote::default(),
         model: BTreeMap::new(),
+        io,
     };
     let (mut store, control) = rig.start(BOOT).expect("started");
     store.plant_eviction(ev);
@@ -1064,4 +1072,156 @@ fn a_step_visits_a_bounded_number_of_slots() {
 #[test]
 fn the_visit_test_notices_an_unbounded_step() {
     assert!(visits_bounded(EvictMutants::VISITS_UNBOUNDED).is_err());
+}
+
+/// A request busy on the threads covers its chunk (#248's review): on
+/// the I/O with threads, a read of chunk 2 served from the image, or a
+/// write into it, is held busy on a thread (the disk holds its direct
+/// I/O); with the share at 0, the pass evicts every other candidate and
+/// not chunk 2, and evicts it once the request has ended. A write names
+/// its region too, which keeps the chunk on its own: its part sets that
+/// rule aside ([`EvictMutants::NAMED_EVICTED`]), so that only the
+/// request keeps the chunk, and object storage is given what it wrote,
+/// as an upload would. Every block still reads as written.
+fn busy_on_threads(ev: u64, io: IoMode, writing: bool) -> Result<(), String> {
+    let what = format!("{io:?}, writing {writing}");
+    let ev = if writing {
+        ev | EvictMutants::NAMED_EVICTED
+    } else {
+        ev
+    };
+    let (mut rig, mut store, _control) = committed_io(1401, ev, io);
+    let first = 2 * CHUNK;
+    if writing {
+        // Its region named and durable: the held write goes on at once,
+        // to a thread.
+        rig.write(&mut store, 1, first, 1, 0x21);
+    }
+    set_share(&mut store, 0);
+    rig.disk.hold_direct_io(1);
+    let _release = Releases(&rig.disk);
+    let op = if writing {
+        write_op(first, 1, 0x22)
+    } else {
+        read_op(first, 1)
+    };
+    store
+        .submit(Request {
+            id: RequestId(2),
+            op,
+        })
+        .expect("submitted");
+    super::until_held(&rig.disk);
+    store.allow_cache_eviction(true);
+    if present_of(&store, WRITTEN) != [2] {
+        return Err(format!(
+            "{what}: busy: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    rig.disk.release_direct_io();
+    let mut done = Vec::new();
+    if !until_done(&mut store, &mut done, 2) {
+        return Err(format!("{what}: the request never ended"));
+    }
+    if let Some(c) = done.iter().find(|c| c.result.is_err()) {
+        return Err(format!("{what}: {c:?}"));
+    }
+    if writing {
+        rig.model.insert(first, 0x22);
+        rig.remote.commit(&rig.model);
+    }
+    store.allow_cache_eviction(true);
+    if !present_of(&store, WRITTEN).is_empty() {
+        return Err(format!(
+            "{what}: ended: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    rig.check(&mut store, &what)
+}
+
+#[test]
+fn a_chunk_under_a_request_busy_on_a_thread_is_evicted_only_once_it_ends() {
+    for io in [IoMode::default(), OTHER_IO[0]] {
+        for writing in [false, true] {
+            busy_on_threads(0, io, writing).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+#[test]
+fn the_busy_test_notices_a_busy_request_left_out() {
+    for writing in [false, true] {
+        assert!(
+            busy_on_threads(EvictMutants::BUSY_LEFT_OUT, OTHER_IO[0], writing).is_err(),
+            "writing {writing}"
+        );
+    }
+}
+
+/// Whether a turn found a candidate is kept from one step to the next
+/// (#248's review): three slots a step, the only candidates in the three
+/// slots from the hand, their bits set; the other chunks written are
+/// named by a write since the cut. The first turn, walked over several
+/// steps, only clears the candidates' bits, in its first step; it found
+/// candidates, so the pass goes on, evicts them in its second turn, and
+/// stops after a turn with none.
+fn turn_over_steps(ev: u64) -> Result<(), String> {
+    let (mut rig, mut store, _control) = committed(1501, ev);
+    // The share far off: the pass this wakes stops at once.
+    store.allow_cache_eviction(true);
+    let clock = store.clock_mut().expect("a cache volume");
+    clock.set_visit_limit(3);
+    let hand = clock.hand();
+    let map = &store.cache.as_ref().expect("a cache volume").map;
+    let slots = map.slots_len();
+    let first_step: Vec<usize> = (0..3).map(|i| (hand + i) % slots).collect();
+    let (candidates, others): (Vec<u64>, Vec<u64>) = WRITTEN.partition(|&chunk| {
+        map.slot_of(chunk)
+            .is_some_and(|slot| first_step.contains(&slot))
+    });
+    if candidates.is_empty() || slots <= 3 {
+        return Err(format!(
+            "slots {slots}, the hand at {hand}, candidates {candidates:?}"
+        ));
+    }
+    for (id, &chunk) in (10..).zip(&others) {
+        rig.write(&mut store, id, chunk * CHUNK + 200, 1, 0x70 + chunk as u8);
+    }
+    for &chunk in &candidates {
+        assert!(run(&mut store, 20 + chunk, read_op(chunk * CHUNK, 1))
+            .result
+            .is_ok());
+        if !store.referenced(chunk) {
+            return Err(format!("chunk {chunk}'s bit is clear"));
+        }
+    }
+    set_share(&mut store, 0);
+    store.poll(&mut Vec::new());
+    let f = store.evict_figures();
+    if f.evicted != 0 || !f.on {
+        return Err(format!("the first step: {f:?}"));
+    }
+    for _ in 0..20 {
+        store.poll(&mut Vec::new());
+    }
+    let f = store.evict_figures();
+    if f.evicted != candidates.len() as u64 || f.on || present_of(&store, WRITTEN) != others {
+        return Err(format!(
+            "the pass: {f:?}, present {:?}, candidates {candidates:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    rig.check(&mut store, "a turn over steps")
+}
+
+#[test]
+fn a_turn_walked_over_several_steps_keeps_what_it_found() {
+    turn_over_steps(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_turn_test_notices_what_a_turn_found_forgotten_at_each_step() {
+    assert!(turn_over_steps(EvictMutants::FOUND_RESET_EACH_STEP).is_err());
 }

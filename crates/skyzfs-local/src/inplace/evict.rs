@@ -202,6 +202,12 @@ impl EvictMutants {
     pub(crate) const COUNTED_TWICE: u64 = 1 << 17;
     /// A step walks the hand with no bound on the slots it visits.
     pub(crate) const VISITS_UNBOUNDED: u64 = 1 << 18;
+    /// The requests busy on the threads are left out of those in flight:
+    /// a chunk under one is a candidate.
+    pub(crate) const BUSY_LEFT_OUT: u64 = 1 << 19;
+    /// Whether the turn under way found a candidate is forgotten at each
+    /// step: a turn walked over several steps ends as if it found none.
+    pub(crate) const FOUND_RESET_EACH_STEP: u64 = 1 << 20;
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
@@ -525,11 +531,14 @@ impl<D: Dir> InPlace<D> {
             Op::Read { offset, buf } => Some((*offset, *offset + buf.len() as u64)),
             op => mutation_span(op).map(|(offset, len)| (offset, offset + len)),
         };
-        let mut ranges: Vec<(u64, u64)> = self
-            .busy
-            .values()
-            .map(|&(from, to, _)| (from, to))
-            .collect();
+        let mut ranges: Vec<(u64, u64)> = if self.evict_mutants().has(EvictMutants::BUSY_LEFT_OUT) {
+            Vec::new()
+        } else {
+            self.busy
+                .values()
+                .map(|&(from, to, _)| (from, to))
+                .collect()
+        };
         ranges.extend(self.deferred.iter().filter_map(|r| span(&r.op)));
         if let Some(intent) = &self.intent {
             ranges.extend(intent.waiting_ranges().map(|(from, to, _)| (from, to)));
@@ -689,6 +698,9 @@ impl<D: Dir> InPlace<D> {
             clock.begin_turn();
         }
         clock.woken = false;
+        if clock.mutants.has(EvictMutants::FOUND_RESET_EACH_STEP) {
+            clock.found = false;
+        }
         if !idle {
             // The map's file has a sync under way: its end wakes the
             // queue's thread, and the pass goes on then.
@@ -893,6 +905,13 @@ impl Clock {
     #[cfg(test)]
     pub(crate) fn set_visit_limit(&mut self, limit: usize) {
         self.visit_limit = Some(limit);
+    }
+
+    /// The slot the hand is at, for the test of a turn walked over
+    /// several steps.
+    #[cfg(test)]
+    pub(crate) fn hand(&self) -> usize {
+        self.hand
     }
 
     /// Clear every reference bit, for the tests of what sets one.
