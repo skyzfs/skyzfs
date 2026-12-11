@@ -988,6 +988,7 @@ impl<D: Dir> Opened<D> {
                 fetch,
                 boot,
                 read_ahead: read_ahead_blocks(self.options.read_ahead).unwrap_or(1),
+                bound: self.volume.bound,
             }),
         };
         let marker: MarkerWriter = {

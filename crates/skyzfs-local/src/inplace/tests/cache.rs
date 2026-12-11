@@ -2544,3 +2544,247 @@ fn a_file_of_the_callers_kind_that_appears_while_the_volume_is_made_is_kept() {
         }
     }
 }
+
+/// N3's count (M3.8, step 2) worked out afresh, not from the store's
+/// figures: from the present runs of the store's map, each chunk with a
+/// present block its present bytes and at least 256 KiB (so not the
+/// image's size on disk), and from the files on `disk`: `copies.img` at
+/// its length, and the state, `present.map` and `intent.map` at theirs
+/// with the small files' allowance of the least bound.
+fn count_afresh(store: &InPlace<SimDisk>, disk: &SimDisk) -> (u64, u64, u64) {
+    let mut chunks: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    for block in present_blocks(store) {
+        *chunks.entry(block / 256).or_default() += 1;
+    }
+    let image = chunks.values().map(|&n| (n * BLOCK).max(256 << 10)).sum();
+    let len = |name: &str| match disk.open(name) {
+        Ok(file) => file.len().expect("its length"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("{name}: {e}"),
+    };
+    let state = len(PRESENT_NAME) + len(intent::INTENT_NAME) + bound::SMALL_FILES;
+    (image, len("copies.img"), state)
+}
+
+/// The store's count, by kind.
+fn count_kept(store: &InPlace<SimDisk>) -> (u64, u64, u64) {
+    let figures = store.cache_figures().expect("a cache volume");
+    (figures.used_image, figures.used_copies, figures.used_state)
+}
+
+/// The store's count of a `cache` volume (M3 notes, "M3.8: design
+/// note", item 1 point 1, build step 2) equals the count worked out
+/// afresh ([`count_afresh`]) after writes, fills, a start in another
+/// boot that drops tentative marks, copies of held cuts, a release, and
+/// copies again into the slots the release freed (the file does not
+/// grow, and the count does not either).
+#[test]
+fn the_stores_count_is_the_count_worked_out_afresh() {
+    // Two chunks, no cuts: writes and fills in both, a chunk of fewer
+    // than 64 blocks counted at 256 KiB, one of more at its bytes.
+    let disk = cache_disk(91, 0);
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    assert_eq!(
+        count_kept(&store),
+        count_afresh(&store, &disk),
+        "at the start"
+    );
+    assert_eq!(count_kept(&store).0, 0);
+    assert!(run(&mut store, 1, write_op(3, 1, 0x33)).result.is_ok());
+    let (image, _, _) = count_kept(&store);
+    assert_eq!(image, 256 << 10, "one block counts 256 KiB, not 4 KiB");
+    assert_eq!(count_kept(&store), count_afresh(&store, &disk), "a write");
+    assert!(run(&mut store, 2, write_op(300, 100, 0x34)).result.is_ok());
+    assert_eq!(
+        count_kept(&store),
+        count_afresh(&store, &disk),
+        "a write of 100"
+    );
+    assert!(run(&mut store, 3, read_op(450, 4)).result.is_ok());
+    assert_eq!(count_kept(&store), count_afresh(&store, &disk), "a fill");
+    assert!(run(&mut store, 4, write_op(301, 2, 0x35)).result.is_ok());
+    assert_eq!(count_kept(&store), count_afresh(&store, &disk), "present");
+    assert_eq!(count_kept(&store).0, (256 << 10) + 104 * BLOCK);
+    // Block 3's mark is synced; blocks 500 and 501 are written after the
+    // flush, tentative, and a power cut's start in another boot drops
+    // them.
+    assert!(run(&mut store, 5, Op::Flush).result.is_ok());
+    assert!(run(&mut store, 6, write_op(500, 2, 0x36)).result.is_ok());
+    assert_eq!(count_kept(&store), count_afresh(&store, &disk), "tentative");
+    drop(store);
+    disk.power_cut(crate::sim::KeepAll);
+    let (store, _control) = start_cache(&disk, 0, IoMode::default(), LATER, false).expect("starts");
+    assert_eq!(
+        count_kept(&store),
+        count_afresh(&store, &disk),
+        "another boot"
+    );
+    assert_eq!(count_kept(&store).0, (256 << 10) + 104 * BLOCK);
+    drop(store);
+
+    // One chunk, cuts held: copies, a release, and copies again.
+    let disk = cut_cache_disk(93);
+    let region = super::cuts::region();
+    let mut store = start_cut_cache_on(&disk, &region, 0);
+    assert_eq!(
+        count_kept(&store),
+        count_afresh(&store, &disk),
+        "cuts: the start"
+    );
+    assert!(run(&mut store, 1, write_op(100, 8, 0x64)).result.is_ok());
+    super::cuts::group(&mut store, 10, 7, 70);
+    assert_eq!(count_kept(&store), count_afresh(&store, &disk), "a cut");
+    // The held cut reads blocks 100 to 107: these writes copy them.
+    assert!(run(&mut store, 20, write_op(100, 8, 0x65)).result.is_ok());
+    let (_, copies, _) = count_kept(&store);
+    assert!(copies >= 8 * BLOCK, "copies made: {copies}");
+    assert_eq!(count_kept(&store), count_afresh(&store, &disk), "copies");
+    assert!(store.release_cut(1));
+    assert_eq!(count_kept(&store), count_afresh(&store, &disk), "a release");
+    super::cuts::group(&mut store, 30, 8, 80);
+    assert!(run(&mut store, 40, write_op(100, 8, 0x66)).result.is_ok());
+    assert_eq!(
+        count_kept(&store),
+        count_afresh(&store, &disk),
+        "copies again"
+    );
+    assert_eq!(
+        count_kept(&store).1,
+        copies,
+        "the slots freed are taken again"
+    );
+}
+
+/// A `cache` volume of 2 MiB on a simulated disk, made with `bound`.
+fn bounded_cache_disk(seed: u64, bound: Option<crate::volume::Bound>) -> SimDisk {
+    let disk = SimDisk::new(seed);
+    disk.set_write_unit(4096);
+    disk.set_page_size(4096);
+    disk.set_block_size(Some(4096));
+    let config = VolumeConfig {
+        volume: *b"a cache volume..",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    create_cache_bounded(&disk, &config, COMMIT, &[], &|_| false, bound).expect("a cache volume");
+    disk
+}
+
+/// The store's figures of the bound (M3 notes, "M3.8: design note",
+/// item 2, build step 2): the bound the volume file records (0
+/// unbounded); `zfs_dirty_data_max` as `serve` last told it (0 not
+/// readable, or not told); the floor *F* from that value, or from the
+/// one the volume file recorded where none is readable, and the reserve
+/// with it; whether the bound is under the least bound with the floor
+/// now; and the overshoot, used less the bound where above 0.
+#[test]
+fn the_store_figures_the_bound_the_floor_and_the_overshoot() {
+    const MIB: u64 = 1 << 20;
+    let size = 2 * MIB;
+    let figures = |store: &InPlace<SimDisk>| store.cache_figures().expect("a cache volume");
+    // Unbounded: no bound, no overshoot, never under the floor; the
+    // floor and the reserve only where the parameter is told.
+    let disk = bounded_cache_disk(95, None);
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    let f = figures(&store);
+    assert_eq!(
+        (
+            f.bound,
+            f.dirty_data_max,
+            f.floor,
+            f.reserve,
+            f.under_floor,
+            f.overshoot
+        ),
+        (0, 0, 0, 0, false, 0)
+    );
+    store.set_dirty_data_max(Some(64 * MIB));
+    let f = figures(&store);
+    assert_eq!(
+        (
+            f.bound,
+            f.dirty_data_max,
+            f.floor,
+            f.reserve,
+            f.under_floor,
+            f.overshoot
+        ),
+        (0, 64 * MIB, 192 * MIB, 192 * MIB, false, 0)
+    );
+    drop(store);
+
+    // Bounded at exactly the least for the parameter it recorded.
+    let recorded = 64 * MIB;
+    let least = bound::least(size, recorded).total();
+    let disk = bounded_cache_disk(
+        96,
+        Some(crate::volume::Bound {
+            bytes: least,
+            dirty_data_max: recorded,
+        }),
+    );
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    let f = figures(&store);
+    // Not told: the floor from the value recorded.
+    assert_eq!(
+        (
+            f.bound,
+            f.dirty_data_max,
+            f.floor,
+            f.reserve,
+            f.under_floor,
+            f.overshoot
+        ),
+        (least, 0, 192 * MIB, 192 * MIB, false, 0)
+    );
+    // Raised by a region's worth and a byte: the floor grows by one
+    // region, and the bound is under the least now.
+    store.set_dirty_data_max(Some(recorded + 1));
+    let f = figures(&store);
+    assert_eq!(
+        (f.dirty_data_max, f.floor, f.under_floor),
+        (recorded + 1, 196 * MIB, true)
+    );
+    store.set_dirty_data_max(Some(recorded / 2));
+    let f = figures(&store);
+    assert_eq!(
+        (f.dirty_data_max, f.floor, f.reserve, f.under_floor),
+        (recorded / 2, 96 * MIB, 96 * MIB, false)
+    );
+    store.set_dirty_data_max(None);
+    let f = figures(&store);
+    assert_eq!(
+        (f.dirty_data_max, f.floor, f.under_floor),
+        (0, 192 * MIB, false)
+    );
+    drop(store);
+
+    // A bound of 1 MiB, under everything (the store serves it all the
+    // same; nothing evicts in this step): the overshoot is what is used
+    // past it.
+    let disk = bounded_cache_disk(
+        97,
+        Some(crate::volume::Bound {
+            bytes: MIB,
+            dirty_data_max: recorded,
+        }),
+    );
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    let f = figures(&store);
+    assert!(f.under_floor);
+    assert_eq!(f.overshoot, 0, "{f:?}");
+    for (i, first) in (0..512).step_by(64).enumerate() {
+        assert!(run(&mut store, i as u64, write_op(first, 64, 0x42))
+            .result
+            .is_ok());
+    }
+    let f = figures(&store);
+    let used = f.used_image + f.used_copies + f.used_state;
+    assert_eq!(f.used_image, size);
+    assert_eq!(f.overshoot, used - MIB, "{f:?}");
+}

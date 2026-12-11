@@ -800,6 +800,15 @@ pub struct InPlace<D: Dir> {
     state: Option<CutState<state::StoreRegion>>,
     /// The copies file, once opened.
     copies: Option<D::File>,
+    /// `zfs_dirty_data_max` as `serve` last told it
+    /// ([`InPlace::set_dirty_data_max`]); `None`: not readable, or not
+    /// told.
+    dirty_data_max: Option<u64>,
+    /// The copies file's length, as the start found it and each write
+    /// of copies left it: N3's count of the copies (M3.8, step 2). The
+    /// file grows a slot at a time and never shrinks: a release frees
+    /// slots for later copies and leaves the length.
+    copies_len: u64,
     /// The sync of the copies file for an upload, under way or ended
     /// ([`InPlace::sync_cut_copies`]).
     copies_sync: Option<CopiesSync>,
@@ -1335,6 +1344,8 @@ impl<D: Dir> InPlace<D> {
             cuts: CutRule::new(parts.geometry.size_bytes(), mutants),
             state: None,
             copies: None,
+            copies_len: 0,
+            dirty_data_max: None,
             copies_sync: None,
             intent: None,
             intent_at_start: None,
@@ -1358,6 +1369,7 @@ impl<D: Dir> InPlace<D> {
                 start.file,
                 start.fetch,
                 start.read_ahead,
+                start.bound,
             ));
             store
                 .take_up_marks(start.boot)
@@ -2514,6 +2526,9 @@ struct Copies<'a, D: Dir> {
     dir: &'a D,
     home: &'a D::File,
     copies: &'a mut Option<D::File>,
+    /// The copies file's length (the store's `copies_len`), set again at
+    /// each write.
+    copies_len: &'a mut u64,
     direct: bool,
     /// A `cache` volume's present map: an absent block is never read
     /// from the image (N2, rows 3 and 4). A copy of one is refused, and
@@ -2543,11 +2558,18 @@ impl<D: Dir> state::Copier for Copies<'_, D> {
     fn write_copies(&mut self, first: u32, buf: &[u8]) -> io::Result<()> {
         let at = u64::from(first) * skyzfs_blk::BLOCK_SIZE;
         let file = open_copies(self.dir, self.copies)?;
-        if self.direct {
+        let written = if self.direct {
             file.write_direct_at(at, buf)
         } else {
             file.write_at(at, buf)
-        }
+        };
+        // Even a write that failed may have grown the file. Where its
+        // length cannot be read, what the write reached at most.
+        let reached = at + buf.len() as u64;
+        *self.copies_len = file
+            .len()
+            .unwrap_or_else(|_| (*self.copies_len).max(reached));
+        written
     }
 }
 
@@ -3180,6 +3202,7 @@ impl<D: Dir> InPlace<D> {
         match self.dir.open(COPIES_NAME) {
             Ok(mut file) => {
                 let synced = file.sync();
+                self.copies_len = file.len().unwrap_or(0);
                 self.copies = Some(file);
                 match synced {
                     Ok(()) => CopiesAtStart::Synced,
@@ -3239,6 +3262,7 @@ impl<D: Dir> InPlace<D> {
             dir,
             home,
             copies,
+            copies_len,
             io,
             cache,
             mutants,
@@ -3253,6 +3277,7 @@ impl<D: Dir> InPlace<D> {
             dir: &*dir,
             home: &*home,
             copies,
+            copies_len,
             direct: io.direct,
             present: cache
                 .as_ref()

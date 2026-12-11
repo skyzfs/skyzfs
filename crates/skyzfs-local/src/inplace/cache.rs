@@ -93,6 +93,8 @@ pub(crate) struct CacheStart<F> {
     pub(crate) boot: [u8; 16],
     /// The read-ahead window, in blocks ([`super::OpenOptions::read_ahead`]).
     pub(crate) read_ahead: u64,
+    /// The bound the volume file records (M3.8); `None`: unbounded.
+    pub(crate) bound: Option<crate::volume::Bound>,
 }
 
 /// The channel's reads kept waiting for absent blocks, at most.
@@ -145,6 +147,8 @@ pub(crate) struct Cache<F> {
     /// false until a check found head descending from the base. M3.8's
     /// eviction reads it.
     eviction_allowed: bool,
+    /// The bound the volume file records (M3.8); `None`: unbounded.
+    bound: Option<crate::volume::Bound>,
     pub(crate) figures: CacheFigures,
 }
 
@@ -197,6 +201,37 @@ pub struct CacheFigures {
     /// What the start did with the marks: tentative marks made firm in
     /// the same boot, or blocks dropped in another.
     pub taken_up: TakenUp,
+    /// N3's count of the image (M3 notes, "M3.8: design note", item 1,
+    /// point 1): each chunk with a slot of the present map its present
+    /// bytes and at least [`super::bound::CHUNK_COUNTED`]; not the
+    /// image's size on disk.
+    pub used_image: u64,
+    /// N3's count of the copies of held cuts: `copies.img` as it is, its
+    /// length, which a release does not shorten (its slots are taken
+    /// again by later copies).
+    pub used_copies: u64,
+    /// N3's count of the state: `present.map` and `intent.map` at their
+    /// lengths, and the small files at the least bound's allowance for
+    /// them ([`super::bound::SMALL_FILES`]).
+    pub used_state: u64,
+    /// The bound the volume file records; 0 unbounded.
+    pub bound: u64,
+    /// `zfs_dirty_data_max` as `serve` last told it
+    /// ([`InPlace::set_dirty_data_max`]); 0 not readable, or not told.
+    pub dirty_data_max: u64,
+    /// The floor *F* ([`super::bound::floor`]) from that value, or from
+    /// the one the volume file recorded where none is readable; 0 on an
+    /// unbounded volume while none is.
+    pub floor: u64,
+    /// Whether the bound is under the least bound
+    /// ([`super::bound::least`]) with the floor now: the volume serves
+    /// all the same (item 4). Never on an unbounded volume.
+    pub under_floor: bool,
+    /// Used (the three counts above together) less the bound, where
+    /// above 0; 0 on an unbounded volume.
+    pub overshoot: u64,
+    /// The reserve: the floor (item 1, point 5).
+    pub reserve: u64,
 }
 
 /// What the start did with the marks it found.
@@ -214,7 +249,13 @@ pub enum TakenUp {
 }
 
 impl<F> Cache<F> {
-    pub(crate) fn new(map: PresentMap, file: F, fetch: Box<dyn Fetch>, read_ahead: u64) -> Self {
+    pub(crate) fn new(
+        map: PresentMap,
+        file: F,
+        fetch: Box<dyn Fetch>,
+        read_ahead: u64,
+        bound: Option<crate::volume::Bound>,
+    ) -> Self {
         Self {
             map,
             file,
@@ -228,6 +269,7 @@ impl<F> Cache<F> {
             header: HeaderJob::Idle,
             flush_waits: false,
             eviction_allowed: false,
+            bound,
             figures: CacheFigures::default(),
         }
     }
@@ -258,6 +300,17 @@ fn blocks(offset: u64, len: u64) -> (u64, u64) {
 }
 
 impl<D: Dir> InPlace<D> {
+    /// `zfs_dirty_data_max` as `serve` has just read it (M3 notes,
+    /// "M3.8: design note", items 2 and 4): `None` where it cannot be
+    /// read (the module not loaded). The floor, the reserve and whether
+    /// the bound is under the least bound come from it, or, where it is
+    /// `None`, from the value the volume file recorded at the creation
+    /// (Q6). `serve` reads it at the start and as the status is posted
+    /// (M3.8, step 2; the free-space timer is a later step's).
+    pub fn set_dirty_data_max(&mut self, now: Option<u64>) {
+        self.dirty_data_max = now;
+    }
+
     /// Whether `len` bytes at `offset` have a block that is absent: a
     /// read of them waits for a fetch.
     pub(super) fn absent(&self, offset: u64, len: u64) -> bool {
@@ -1096,13 +1149,54 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// The figures of a `cache` volume; `None` for a `complete` one.
+    /// Each is kept as it changes or read off what is kept, so that
+    /// this costs nothing in proportion to the volume: the status takes
+    /// it at every turn of the queue.
     pub fn cache_figures(&self) -> Option<CacheFigures> {
         self.cache.as_ref().map(|cache| {
             let (present_blocks, slots_used) = cache.map.figures();
+            let intent = self
+                .intent
+                .as_ref()
+                .map_or(0, |intent| intent.map.shape().file_len());
+            let (used_image, used_copies) = (cache.map.used(), self.copies_len);
+            let used_state = cache.map.shape().file_len() + intent + super::bound::SMALL_FILES;
+            let used = used_image + used_copies + used_state;
+            // The value now, else the one recorded (Q6); an unbounded
+            // volume recorded none.
+            let parameter = self
+                .dirty_data_max
+                .or(cache.bound.map(|bound| bound.dirty_data_max));
+            let floor = parameter.map_or(0, super::bound::floor);
+            let size = self.geometry.size_bytes();
+            let (bound, under_floor) = match cache.bound {
+                Some(bound) => (
+                    bound.bytes,
+                    parameter.is_some_and(|parameter| {
+                        bound.bytes < super::bound::least(size, parameter).total()
+                    }),
+                ),
+                None => (0, false),
+            };
             CacheFigures {
                 present_blocks,
                 slots_used,
                 reads_waiting: cache.reads.len() as u64,
+                used_image,
+                used_copies,
+                used_state,
+                bound,
+                dirty_data_max: self.dirty_data_max.unwrap_or(0),
+                floor,
+                under_floor,
+                overshoot: if bound == 0 {
+                    0
+                } else {
+                    used.saturating_sub(bound)
+                },
+                // The reserve is the floor, for both policies (item 1,
+                // point 5, and Q2).
+                reserve: floor,
                 ..cache.figures
             }
         })

@@ -131,7 +131,8 @@
 //! ([`crate::clone::fit`]). Under the least: exit 2, the design note's
 //! words, and nothing made, no directory, no pin and no object. The
 //! volume file records the bound and the parameter (version 3); the
-//! volume is served as an unbounded one in this step. With no `--bound`
+//! volume is served as an unbounded one until M3.8's eviction, its
+//! status showing the bound beside what it holds. With no `--bound`
 //! nothing is read, and the volume is unbounded, as before. A clone that
 //! finds its volume made by an earlier run of the command takes it only
 //! where that run's bound is the one given, `--bound` or none; another
