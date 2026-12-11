@@ -4,7 +4,9 @@
 //! (R9, R10) against a base that is not zeros; the candidate test; the
 //! reference bits; the passes; the bound's hold; the fallback with the
 //! uplink gone. Each rule has a planted defect that fails its test
-//! ([`EvictMutants`]).
+//! ([`EvictMutants`]). The test build's kill points (step 4b, `serve
+//! --kill-at-evict`) each fire once, at their operation of the Nth
+//! eviction or punch, and a start after the kill keeps every block.
 //!
 //! The tests' volume is 8 MiB, eight chunks: chunks 0 and 7 hold the
 //! labels, and chunks 1 to 6 each have their first 64 blocks written
@@ -19,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::fetch::{BaseContent, FakeControl, FakeFetch};
 use crate::inplace::evict::EvictMutants;
+use crate::inplace::EvictPoint;
 use crate::sim::{BySector, Fate, KeepAll};
 
 /// The base's commit at the creation, and the commit cut 1 makes.
@@ -383,6 +386,163 @@ fn an_eviction_cut_short_anywhere_keeps_every_block() {
 #[test]
 fn the_eviction_test_notices_a_punch_before_the_sync() {
     assert!(evict_cut_short(EvictMutants::PUNCH_BEFORE_SYNC).is_err());
+}
+
+/// What the disk had had when the kill hook fired: the map's writes
+/// and syncs, and the bytes punched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    map_writes: u64,
+    map_syncs: u64,
+    punched: u64,
+}
+
+fn counts(disk: &SimDisk) -> Counts {
+    Counts {
+        map_writes: disk.writes_of(PRESENT_NAME),
+        map_syncs: disk.syncs_of(PRESENT_NAME),
+        punched: disk.stats().deallocated,
+    }
+}
+
+/// `serve --kill-at-evict POINT:N` (step 4b), on the store: the hook
+/// armed at `point` with each N of `ns`, its kill a halt of the disk
+/// (nothing after it lands, as after a `kill -9`). Two evictions run:
+/// the first of two chunks (punches 1 and 2), the second of one (punch
+/// 3). The hook fires once, in the eviction and at the operation the
+/// point and N name, and says so; an N past the last eviction's never
+/// fires, and both evictions end whole. Then a death, a start in the
+/// same boot, a power cut of each kind and a start in a later boot:
+/// every start reads every block as written or as object storage holds
+/// it, against a base that is not zeros (R9; R10 after the cut).
+fn kill_points(point: EvictPoint, ns: &[u64]) -> Result<(), String> {
+    let losses = [Loss::All, Loss::Nothing, Loss::MapOnly, Loss::Seeded(0)];
+    for &n in ns {
+        for (i, &loss) in losses.iter().enumerate() {
+            let loss = match loss {
+                Loss::Seeded(_) => Loss::Seeded(n * 8 + i as u64),
+                loss => loss,
+            };
+            let what = format!("{}:{n}, {loss:?}", point.name());
+            killed_at(point, n, loss, 500 + n * 8 + i as u64)
+                .map_err(|e| format!("{what}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn killed_at(point: EvictPoint, n: u64, loss: Loss, seed: u64) -> Result<(), String> {
+    let (rig, mut store, _control) = committed(seed, 0);
+    let fired: Arc<Mutex<Vec<(String, Counts)>>> = Arc::default();
+    store.kill_at_evict(
+        point,
+        n,
+        Box::new({
+            let (disk, fired) = (rig.disk.clone(), fired.clone());
+            move |said: &str| {
+                fired
+                    .lock()
+                    .expect("the record")
+                    .push((said.to_owned(), counts(&disk)));
+                disk.halt_after(0);
+            }
+        }),
+    );
+    if store.kill_at_evict_armed() != Some((point, n)) {
+        return Err(format!("armed {:?}", store.kill_at_evict_armed()));
+    }
+    // The first eviction: two chunks.
+    let mut before = [counts(&rig.disk); 2];
+    let share = share_for(&store, 2);
+    set_share(&mut store, share);
+    store.allow_cache_eviction(true);
+    let in_first = fired.lock().expect("the record").len();
+    if in_first == 0 {
+        let f = store.evict_figures();
+        if store.is_failed() || f.evicted != 2 {
+            return Err(format!("the first eviction: {f:?}"));
+        }
+        // The second: one chunk.
+        before[1] = counts(&rig.disk);
+        let share = share_for(&store, 1);
+        set_share(&mut store, share);
+        store.allow_cache_eviction(true);
+    }
+    let fired = fired.lock().expect("the record").clone();
+    // Which eviction the point and N name, and what the disk has had
+    // in it by then: the map's pages written or not, its sync, the
+    // chunks punched.
+    let chunk_bytes = CHUNK * BLOCK;
+    let (eviction, written, synced, punched) = match point {
+        EvictPoint::Mark => (n, false, 0, 0),
+        EvictPoint::Page => (n, true, 0, 0),
+        EvictPoint::Sync => (n, true, 1, 0),
+        EvictPoint::Punch if n <= 2 => (1, true, 1, n),
+        EvictPoint::Punch => (2, true, 1, n - 2),
+    };
+    let punches_in = |e: u64| if e == 1 { 2 } else { 1 };
+    if eviction > 2 || (point == EvictPoint::Punch && punched > punches_in(eviction)) {
+        if !fired.is_empty() {
+            return Err(format!("fired past the last eviction: {fired:?}"));
+        }
+        let f = store.evict_figures();
+        if store.is_failed() || f.evicted != 3 {
+            return Err(format!("the second eviction: {f:?}"));
+        }
+    } else {
+        let [(said, at)] = &fired[..] else {
+            return Err(format!("fired {fired:?}"));
+        };
+        if (in_first > 0) != (eviction == 1) {
+            return Err(format!("fired in the wrong eviction: {said}"));
+        }
+        let from = before[eviction as usize - 1];
+        let want = (written, synced, punched * chunk_bytes);
+        let got = (
+            at.map_writes > from.map_writes,
+            at.map_syncs - from.map_syncs,
+            at.punched - from.punched,
+        );
+        if got != want {
+            return Err(format!(
+                "fired at {got:?} (written, synced, bytes punched), not {want:?}: {said}"
+            ));
+        }
+        let named = format!("{}:{n}: ", point.name());
+        if !said.starts_with(&named) {
+            return Err(format!("said {said:?}, not {named:?}"));
+        }
+    }
+    // The death, a start in the same boot, the power cut, a start.
+    drop(store);
+    rig.disk.kill();
+    rig.disk.clear_faults();
+    let (mut store, _control) = rig.start(BOOT)?;
+    rig.check(&mut store, "the same boot")?;
+    drop(store);
+    power_cut(&rig.disk, loss);
+    let (mut store, _control) = rig.start(LATER)?;
+    rig.check(&mut store, "after the cut")
+}
+
+#[test]
+fn a_kill_at_mark_fires_at_the_nth_eviction_and_every_block_reads_back() {
+    kill_points(EvictPoint::Mark, &[1, 2, 3]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_kill_at_page_fires_at_the_nth_eviction_and_every_block_reads_back() {
+    kill_points(EvictPoint::Page, &[1, 2, 3]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_kill_at_sync_fires_at_the_nth_eviction_and_every_block_reads_back() {
+    kill_points(EvictPoint::Sync, &[1, 2, 3]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_kill_at_punch_fires_at_the_nth_punch_and_every_block_reads_back() {
+    kill_points(EvictPoint::Punch, &[1, 2, 3, 4]).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// The candidate test (point 2), each rule on its own volume with the
