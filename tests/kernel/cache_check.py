@@ -138,7 +138,8 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
 The clone courses (clplain, clkill, clrefuse; clone-record.sh) are
-handed to clone_check.py, which says their lines.
+handed to clone_check.py, which says their lines, and cunder
+(cache-under-record.sh, M3.8) to cache_under_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -155,6 +156,8 @@ COURSES = {'cput': 'put:1', 'cpend': 'pending:1', 'cswap': 'swap:1', 'cadv': 'ad
            'cnodesc': 'none'}
 # clone-record.sh's courses, which clone_check.py judges (main hands them over).
 CLONE_COURSES = ('clplain', 'clkill', 'clrefuse')
+# cache-under-record.sh's course (M3.8), which cache_under_check.py judges.
+UNDER_COURSES = ('cunder',)
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -839,6 +842,10 @@ def main(node_b=real_node_b):
         # The clone courses (M3.2) run under this rig as well: their check.
         import clone_check
         return clone_check.main()
+    if sys.argv[1] in UNDER_COURSES:
+        # The bound under the floor (M3.8): its check.
+        import cache_under_check
+        return cache_under_check.main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     t0 = time.monotonic()
     rep = Report(name)

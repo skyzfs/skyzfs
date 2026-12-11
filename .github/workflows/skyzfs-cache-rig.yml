@@ -34,6 +34,24 @@ name: skyzfs-cache-rig
 # another length or hash, an empty manifest). A daemon with no clone
 # command gives one WAITING line a course and runs nothing.
 #
+# The course cunder (M3.8, tests/kernel/cache-under-record.sh, judged by
+# tests/kernel/cache_under_check.py; by name only): with
+# zfs_dirty_data_max lowered, create and clone with a bound under the
+# least the node allows must be refused (exit 2, the design note's words,
+# no directory, nothing new in the bucket, no pin) and made at the least;
+# the volume made at the least serves at that value (cache_under_floor
+# 0). Once the value is put back, which raises the floor far past the
+# bounds made, the clone made at the least run again with its bound must
+# be taken with nothing changed, and with another bound, none, or a bound
+# on a clone made with none, refused with exit 2 naming both (#241); the
+# volume must start all the same, say cache_under_floor 1 and a line on
+# standard error, and serve a writer of twice its bound. The bucket is
+# listed through MinIO's data directory (CUT_S3_LIST). The pins of what
+# M3.8 step 2 builds (cache_under_floor at each start, the start's line)
+# are WAITING in the check's table: unmet they read WAITING, met they
+# fail the course until the table is flipped, and the course exits 0
+# only with exactly those unmet.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -48,7 +66,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse. Empty: all nine"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse, and by name only cunder. Empty: the first nine"
         default: ""
       daemon_ref:
         description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -120,6 +138,8 @@ jobs:
       - run: bash tests/kernel/test_cache_record.sh
       - run: python3 tests/kernel/test_clone_check.py -v
       - run: bash tests/kernel/test_clone_record.sh
+      - run: python3 tests/kernel/test_cache_under_check.py -v
+      - run: bash tests/kernel/test_cache_under_record.sh
 
   plan:
     name: which jobs
@@ -222,6 +242,7 @@ jobs:
             SKZ_S3_BUCKET="skyzfs-cache-${{ github.run_id }}-${{ github.run_attempt }}" \
             AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
             CUT_S3_DOWN="docker stop minio" \
+            CUT_S3_LIST='docker cp "minio:/data/$SKZ_S3_BUCKET" - | tar -tf -' \
             CUT_S3_UP='docker start minio && end=$((SECONDS + 60)) && while [ "$SECONDS" -lt "$end" ]; do curl -sf -m 2 -o /dev/null http://127.0.0.1:9000/minio/health/live && exit 0; sleep 0.5; done; echo "MinIO did not answer 60 s after docker start" >&2; exit 1' \
             CUT_CHECK="python3 -I $PWD/tests/kernel/cache_check.py" \
             bash tests/kernel/cut-record.sh "$PWD/cache-out" /mnt/skz-cut "${recs[@]}"

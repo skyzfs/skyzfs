@@ -1,0 +1,741 @@
+#!/usr/bin/env python3
+"""Tests of the course cunder's check (cache_under_check.py): a course
+directory made here as cache-under-record.sh leaves it, from a daemon
+that does what the M3.8 design note says, passes every line; each line
+is then shown to catch a fault planted in what a daemon did (one that
+accepts a bound under the floor, refuses with other words or leaves
+something behind, refuses its own least bound, refuses to start after
+the raise, has no cache_under_floor in its status, stalls the writes),
+and the rig's own errors read ERROR, not FAILED. No kernel, no daemon.
+
+Run: python3 tests/kernel/test_cache_under_check.py
+"""
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cache_check as cc  # noqa: E402
+import cache_under_check as uc  # noqa: E402
+
+SIZE = 512 << 20
+D0 = 1717986918           # 10 % of 16 GiB, a hosted runner's default
+D_LOW = 16 << 20
+STATE = (3 << 20) + 12345
+COPIES = uc.copies_bound(SIZE)
+
+
+def least(dirty):
+    return uc.floor_of(dirty) + COPIES + STATE + uc.LABELS
+
+
+def refusal(cmd, bound, dirty=D_LOW, floor=None, copies=COPIES, state=STATE, labels=uc.LABELS, lst=None, give=None):
+    """The refusal's words as the design note gives them, wrapped as there."""
+    floor = uc.floor_of(dirty) if floor is None else floor
+    lst = floor + copies + state + labels if lst is None else lst
+    give = lst if give is None else give
+    return (f'skyzfsd {cmd}: --bound {bound} is under the least this node allows, {lst} bytes:\n'
+            f'the floor {floor} (3 x zfs_dirty_data_max {dirty}, in 4 MiB regions), the copies\' bound {copies},\n'
+            f'the state {state} and the labels {labels}. Give --bound {give} or more, or lower\n'
+            f'zfs_dirty_data_max on this node. Nothing was made.\n')
+
+
+BUCKET = 'b/\nb/cut-cunder/\nb/cut-cunder/xl.meta\n'
+PINS = 'pin\tnone\n'
+M = least(D_LOW)
+
+
+def status(k, step2=True, **over):
+    """Serve K's status; without STEP2, as #241's daemon writes it (none of the cache_* keys)."""
+    d = {'cut_state': 'x', 'upload_state': 'idle', 'cuts_held': '0'}
+    if not step2:
+        pass
+    elif k == 1:
+        d.update(cache_bound=str(M), cache_under_floor='0', cache_dirty_data_max=str(D_LOW),
+                 cache_floor=str(uc.floor_of(D_LOW)))
+    else:
+        d.update(cache_bound=str(M), cache_under_floor='1', cache_dirty_data_max=str(D0),
+                 cache_floor=str(uc.floor_of(D0)))
+    d.update(over)
+    return ''.join(f'{k} {v}\n' for k, v in d.items() if v is not None)
+
+
+POOL_OK = ('  pool: skzcut\n state: ONLINE\nconfig:\n\n\tNAME          STATE     READ WRITE CKSUM\n'
+           '\tskzcut        ONLINE       0     0     0\n\t  ublkb0      ONLINE       0     0     0\n\n'
+           'errors: No known data errors\n')
+
+
+CLONE_DIR = 'clone\nhome.img\nlock\nremote\nvolume\n'
+CLONE_SUMS = ''.join(f'{"%064x" % k}  ./{f}\n' for k, f in enumerate(('clone', 'home.img', 'remote', 'volume')))
+
+
+def bound_of(rule, least):
+    return {'probe': 4096, 'least-1': least - 1, 'least': least, 'least+4096': least + 4096, 'none': None}[rule]
+
+
+def other(d, recorded, given):
+    """The refusal of a clone run again with another bound, as other_bound words it."""
+    r, g = uc.said_bound(recorded), uc.said_bound(given)
+    return (f'skyzfsd: {d} holds this clone\'s volume, made with {r}, and this command gives {g}: a clone\'s bound '
+            f'is set when its volume is made, and running the command again does not change it. Run it with {r} '
+            f'to take the volume as it is, or delete the clone (skyzfsd delete --clone ... --dir {d}) and clone it '
+            f'again with {g}. Nothing was done\n')
+
+
+class Dir:
+    """A cunder directory DIR/u, as cache-under-record.sh leaves it after a daemon that does what #241 built
+    (step 1): no cache_* key in its status, no line at a start under the floor. With STEP2, a daemon that
+    does what the note says of step 2 too."""
+
+    def __init__(self, step2=False):
+        self.rdir = tempfile.mkdtemp()
+        self.u = os.path.join(self.rdir, 'u')
+        self.least = {}
+        os.makedirs(self.u)
+        self.put('size.txt', f'{SIZE}\n')
+        self.put('dirty-0.txt', f'{D0}\n')
+        self.put('dirty-low.txt', f'{D_LOW}\n')
+        self.put('dirty-raised.txt', f'{D0}\n')
+        self.put('verdicts.tsv', '')
+        for label in uc.CASES:
+            self.case(label, M)
+        self.put('start-1.txt', 'ready\n')
+        self.put('status-1.txt', status(1, step2))
+        self.put('start-2.txt', 'ready\n')
+        self.put('status-2.txt', status(2, step2))
+        self.put('serve-1.log', 'serving device 0 (added)\n')
+        self.put('serve-2.log', 'serving device 0 (taken over)\n' + step2 * (
+            f'skyzfsd serve: the bound {M} is under the floor {uc.floor_of(D0)} (zfs_dirty_data_max {D0} now, '
+            f'{D_LOW} at create): it runs past its bound where it must\n'))
+        self.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t41\n')
+        self.put('status-work.txt', status(2, step2, cache_past_bound='3', cache_overshoot_max='123')
+                 if step2 else status(2, False))
+        self.put('pool-status.txt', POOL_OK)
+        self.put('end-status.txt', 'seconds 4\n' + status(2, step2))
+
+    def put(self, fn, text):
+        with open(os.path.join(self.u, fn), 'w') as fh:
+            fh.write(text)
+
+    def rm(self, fn):
+        os.remove(os.path.join(self.u, fn))
+
+    def run(self, label, cmd, bound, rc, out='', err='', after='absent\n', bucket_after=BUCKET, pins_after=PINS,
+            before='absent\n', sums=('absent\n', 'absent\n'), of=None):
+        self.put(f'run-{label}.args', f'{cmd}\n{"none" if bound is None else bound}\n/w/u-{of or label}\nv\n')
+        self.put(f'run-{label}.out', out)
+        self.put(f'run-{label}.err', err)
+        self.put(f'run-{label}.rc', f'{rc}\n')
+        self.put(f'run-{label}.before', before)
+        self.put(f'run-{label}.dir', after)
+        self.put(f'run-{label}.sum.before', sums[0])
+        self.put(f'run-{label}.sum.after', sums[1])
+        for side, b, p in (('before', BUCKET, PINS), ('after', bucket_after, pins_after)):
+            self.put(f'bucket-{label}.{side}', b)
+            self.put(f'bucket-{label}.{side}.rc', '0\n')
+            self.put(f'pins-{label}.{side}', p)
+
+    def again(self, label, rc, out='', err='', after=CLONE_DIR, sums=(CLONE_SUMS, CLONE_SUMS), before=CLONE_DIR,
+              **kw):
+        """A run again of a clone in its directory, which holds CLONE_DIR."""
+        cmd, rule, _, _, of = uc.CASES[label]
+        self.run(label, cmd, bound_of(rule, self.least[cmd]), rc, out=out, err=err, after=after, before=before,
+                 sums=sums, of=of, **kw)
+
+    def case(self, label, least, **kw):
+        """LABEL as a daemon that does what #241 does makes it, with LEAST its command's least bound and KW the
+        words' figures."""
+        cmd, rule, want, _, of = uc.CASES[label]
+        self.least[cmd] = least
+        bound = bound_of(rule, least)
+        if want == 'refused':
+            self.run(label, cmd, bound, rc=2, err=refusal(cmd, bound, **kw))
+        elif want == 'made':
+            self.run(label, cmd, bound, rc=0, out=f'{cmd}d\n', after=CLONE_DIR, sums=('absent\n', CLONE_SUMS))
+        elif want == 'again':
+            self.again(label, rc=0, out='cloned (found as a clone left it)\n')
+        else:
+            recorded = bound_of(uc.CASES[of][1], least)
+            self.again(label, rc=2, err=other(f'/w/u-{of}', recorded, bound))
+
+    def plant(self, cmd, **kw):
+        """A daemon whose words for CMD are refusal(**kw): its probe, and the runs whose bound the course takes
+        from the probe's words, as the course would make them."""
+        give = uc.words(cc.flat(refusal(cmd, 4096, **kw)))['give']
+        for label, (c, *_) in uc.CASES.items():
+            if c == cmd:
+                self.case(label, give, **kw)
+
+    def skip(self, label, why='the probe named no least bound'):
+        for fn in os.listdir(self.u):
+            if fn.startswith((f'run-{label}.', f'bucket-{label}.', f'pins-{label}.')):
+                self.rm(fn)
+        self.put(f'run-{label}.skipped', why + '\n')
+
+    def lines(self, waiting=None):
+        """The check's lines, with the table WAITING (or WAITING given: {} for step 2's table flipped)."""
+        rep = cc.Report('cunder')
+        with redirect_stdout(io.StringIO()):
+            try:
+                uc.judge(self.rdir, rep, waiting)
+            except uc.RigError as e:
+                rep.put('rig_error', 'ERROR', str(e))
+        return {ln.split('\t')[0]: ln.split('\t')[1:] for ln in rep.lines}, rep.rc
+
+    def close(self):
+        shutil.rmtree(self.rdir)
+
+
+class Base(unittest.TestCase):
+    # The daemon the directory is made after, and the table WAITING it is judged with (None: the check's).
+    STEP2 = False
+    TABLE = None
+
+    def setUp(self):
+        self.d = Dir(self.STEP2)
+
+    def tearDown(self):
+        self.d.close()
+
+    def verdicts(self):
+        lines, rc = self.d.lines(self.TABLE)
+        return {k: v[0] for k, v in lines.items()}, rc, lines
+
+    def caught(self, key, verdict='FAILED'):
+        v, rc, lines = self.verdicts()
+        self.assertEqual(v.get(key), verdict, lines)
+        self.assertEqual(rc, 1 if verdict == 'FAILED' else 2 if verdict == 'ERROR' else rc, lines)
+        return lines
+
+
+def every_pin(test, v, lines, waiting):
+    """Every pin but WAITING's ok, and those WAITING."""
+    for label, (_, _, want, _, _) in uc.CASES.items():
+        keys = {'refused': ('refused', 'least', 'nothing_made'), 'made': ('made',),
+                'again': ('again', 'unchanged'), 'other': ('refused', 'unchanged')}[want]
+        for k in keys:
+            test.assertEqual(v[f'{k}_{label}'], 'ok', (label, lines))
+    for k in ('start_1', 'under_floor_1', 'raised', 'start_2', 'under_floor_2', 'start_line', 'workload',
+              'pool_clean', 'at_rest'):
+        test.assertEqual(v[k], 'WAITING' if k in waiting else 'ok', (k, lines))
+    test.assertEqual([k for k, x in v.items() if x not in ('ok', 'INFO')], sorted(waiting, key=list(v).index))
+
+
+class TheGoodDaemon(Base):
+    def test_step_1_exactly_the_three_waiting(self):
+        """#241's daemon: exit 0 with exactly the three pins of step 2 WAITING, and the figures INFO."""
+        v, rc, lines = self.verdicts()
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(sorted(uc.WAITING), ['start_line', 'under_floor_1', 'under_floor_2'])
+        every_pin(self, v, lines, uc.WAITING)
+        self.assertIn('(step 2, not built yet) the status has no cache_under_floor', lines['under_floor_2'][1])
+        self.assertEqual((v['figures_1'], v['figures_2'], v['past_bound']), ('INFO', 'INFO', 'INFO'))
+
+    def test_step_2_with_the_table_flipped(self):
+        """A daemon of step 2, with WAITING emptied as its pull request will: every pin ok, exit 0."""
+        self.d.close()
+        self.d = Dir(step2=True)
+        lines, rc = self.d.lines({})
+        v = {k: x[0] for k, x in lines.items()}
+        self.assertEqual(rc, 0, lines)
+        every_pin(self, v, lines, {})
+        self.assertEqual((v['figures_1'], v['figures_2']), ('ok', 'ok'))
+        self.assertIn('cache_past_bound 3', lines['past_bound'][1])
+
+
+class PlantedWaiting(Base):
+    """The table WAITING read both ways (the lead's ruling on #242)."""
+
+    def test_an_extra_red_pin_fails(self):
+        self.d.put('pool-status.txt', POOL_OK.replace('state: ONLINE', 'state: SUSPENDED'))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['pool_clean'], rc), ('FAILED', 1), lines)
+        self.assertEqual(v['under_floor_2'], 'WAITING')
+
+    def test_an_extra_red_run_fails(self):
+        self.d.again('clother', rc=0)
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['refused_clother'], rc), ('FAILED', 1), lines)
+
+    def test_a_waiting_pin_that_passes_fails(self):
+        """A daemon of step 2 under the table of step 1: each of the three FAILED, so the table is flipped on
+        purpose."""
+        self.d.close()
+        self.d = Dir(step2=True)
+        v, rc, lines = self.verdicts()
+        self.assertEqual(rc, 1, lines)
+        for k in uc.WAITING:
+            self.assertEqual(v[k], 'FAILED', (k, lines))
+            self.assertIn('take it out of WAITING', lines[k][1])
+
+    def test_one_waiting_pin_that_passes_fails(self):
+        self.d.put('status-1.txt', status(1, cache_under_floor='0'))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['under_floor_1'], v['under_floor_2'], v['start_line'], rc),
+                         ('FAILED', 'WAITING', 'WAITING', 1), lines)
+
+    def test_the_values_swapped_fail(self):
+        """A step-2 build that says 1 at serve 1 and 0 at serve 2, writes no line, and has its figures right:
+        built and wrong, so FAILED and not WAITING (the review of #242)."""
+        self.d.close()
+        self.d = Dir(step2=True)
+        self.d.put('status-1.txt', status(1, cache_under_floor='1'))
+        self.d.put('status-2.txt', status(2, cache_under_floor='0'))
+        self.d.put('serve-2.log', 'serving device 0 (taken over)\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['under_floor_1'], v['under_floor_2'], v['start_line'], rc),
+                         ('FAILED', 'FAILED', 'FAILED', 1), lines)
+        self.assertEqual((v['figures_1'], v['figures_2']), ('ok', 'ok'), lines)
+        for k in uc.WAITING:
+            self.assertIn('built, and wrong', lines[k][1])
+
+    def test_garbage_values_fail(self):
+        for k, garbage in ((1, 'yes'), (2, 'yes'), (1, ''), (2, '2'), (2, '-1')):
+            with self.subTest(k=k, garbage=garbage):
+                d = Dir(step2=False)
+                try:
+                    d.put(f'status-{k}.txt', status(k, False, cache_under_floor=garbage))
+                    lines, rc = d.lines()
+                    self.assertEqual((lines[f'under_floor_{k}'][0], rc), ('FAILED', 1), lines)
+                    self.assertEqual(lines[f'under_floor_{3 - k}'][0], 'WAITING', lines)
+                finally:
+                    d.close()
+
+    def test_a_status_with_the_key_and_no_line_fails(self):
+        """Serve 2's status has cache_under_floor right and the start writes no line: the line is built and
+        missing, so FAILED (the status of serve 1 alone is as #241's)."""
+        self.d.put('status-2.txt', status(2, cache_under_floor='1'))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['under_floor_1'], v['under_floor_2'], v['start_line'], rc),
+                         ('WAITING', 'FAILED', 'FAILED', 1), lines)
+        self.assertIn('take it out of WAITING', lines['under_floor_2'][1])
+        self.assertIn('built, and wrong', lines['start_line'][1])
+
+    def test_a_line_and_no_key_waits(self):
+        """No status key in serve 2's status: the line, even one that names the figures, is not judged met by
+        itself (only the key says step 2 is built), so a line that does not name them all still WAITS."""
+        self.d.put('serve-2.log', f'the bound {M} is under the floor {uc.floor_of(D0)}\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['start_line'], rc), ('WAITING', 0), lines)
+        self.assertIn(f'its status has no {uc.UNDER_KEY}', lines['start_line'][1])
+
+    def test_not_built_outside_the_table_fails(self):
+        """With the table flipped, a pin not built is FAILED with the same words."""
+        lines, rc = self.d.lines({})
+        self.assertEqual(rc, 1, lines)
+        for k in uc.WAITING:
+            self.assertEqual(lines[k][0], 'FAILED', (k, lines))
+        self.assertIn('the status has no cache_under_floor', lines['under_floor_1'][1])
+
+    def test_a_waiting_pin_not_judged_is_the_rigs(self):
+        for fn in ('start-1.txt', 'start-2.txt'):
+            self.d.rm(fn)
+        v, rc, lines = self.verdicts()
+        self.assertEqual(rc, 2, lines)
+        for k in uc.WAITING:
+            self.assertEqual(v[k], 'ERROR', (k, lines))
+
+    def test_a_waiting_pin_not_judged_after_a_verdict(self):
+        self.d.put('start-2.txt', 'ended 4\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['start_2'], rc), ('FAILED', 1), lines)
+        self.assertNotIn('under_floor_2', v)
+
+    def test_the_table_waits_only_for_pins_it_holds(self):
+        d = Dir(step2=True)
+        try:
+            lines, _ = d.lines({})
+            self.assertLessEqual(set(uc.WAITING), set(lines))
+        finally:
+            d.close()
+
+
+    def test_the_table_is_the_courses(self):
+        """Each command is probed, refused one byte under its least and made at it; the clone made at the least
+        is run again after the raise with its bound, another and none, and the unbounded one with a bound."""
+        for cmd in ('create', 'clone'):
+            rules = sorted((r, w) for c, r, w, at, _ in uc.CASES.values() if c == cmd and at == 'low')
+            want = [('least', 'made'), ('least-1', 'refused'), ('probe', 'refused')]
+            self.assertEqual(rules, sorted(want + [('none', 'made')] * (cmd == 'clone')), cmd)
+        again = sorted((r, w, of) for c, r, w, at, of in uc.CASES.values() if at == 'raised')
+        self.assertEqual(again, [('least', 'again', 'clat'), ('least', 'other', 'clfree'),
+                                 ('least+4096', 'other', 'clat'), ('none', 'other', 'clat')])
+        self.assertEqual((uc.CASES['clat'][1], uc.CASES['clfree'][1]), ('least', 'none'))
+        self.assertEqual(uc.CASES[uc.SERVED][:1], ('create',))
+        self.assertEqual(uc.SERVES, {1: ('low', '0'), 2: ('raised', '1')})
+
+    def test_the_floor(self):
+        self.assertEqual(uc.floor_of(16 << 20), 48 << 20)
+        self.assertEqual(uc.floor_of((16 << 20) + 1), 52 << 20)
+        self.assertEqual(uc.floor_of(1), 4 << 20)
+        self.assertEqual(uc.copies_bound(512 << 20), 256 << 20)
+        self.assertEqual(uc.copies_bound(1 << 40), (1 << 40) // 256)
+
+    def test_the_words_read_through_their_wrapping(self):
+        w = uc.words(cc.flat(refusal('clone', 7)))
+        self.assertEqual((w['cmd'], w['bound'], w['least'], w['give']), ('clone', 7, M, M))
+
+
+class PlantedRefusals(Base):
+    """A fault planted in each refusal is caught."""
+
+    def test_accepts_a_create_under_the_floor(self):
+        self.d.run('crunder', 'create', M - 1, rc=0, out='created\n', after='volume\n')
+        lines = self.caught('refused_crunder')
+        self.assertIn('made, not refused', lines['refused_crunder'][1])
+        self.assertEqual(lines['nothing_made_crunder'][0], 'FAILED')
+
+    def test_accepts_a_clone_under_the_floor(self):
+        self.d.run('clunder', 'clone', M - 1, rc=0, out='cloned\n', after='volume\n',
+                   bucket_after=BUCKET + 'b/clu-clunder/xl.meta\n', pins_after='pin\tclone:clu-clunder-cunder\n')
+        lines = self.caught('refused_clunder')
+        self.assertIn('new in the bucket', lines['nothing_made_clunder'][1])
+        self.assertIn('pins', lines['nothing_made_clunder'][1])
+
+    def test_accepts_the_probe(self):
+        self.d.run('crprobe', 'create', 4096, rc=0, after='volume\n')
+        for label in ('crunder', 'crat'):
+            self.d.skip(label)
+        self.caught('refused_crprobe')
+
+    def test_refuses_with_another_exit(self):
+        self.d.run('clprobe', 'clone', 4096, rc=1, err=refusal('clone', 4096))
+        self.assertIn('ended 1, not 2', self.caught('refused_clprobe')['refused_clprobe'][1])
+
+    def test_refuses_without_the_words(self):
+        # A daemon without --bound at all: its usage error is exit 2 with nothing made.
+        self.d.run('crunder', 'create', M - 1, rc=2, err='skyzfsd create: unknown option --bound\n')
+        lines = self.caught('refused_crunder')
+        self.assertIn('without the refusal\'s words', lines['refused_crunder'][1])
+        self.assertEqual(lines['least_crunder'][0], 'INFO')
+
+    def test_words_of_the_other_command(self):
+        self.d.run('clunder', 'clone', M - 1, rc=2, err=refusal('create', M - 1))
+        self.caught('refused_clunder')
+
+    def test_words_of_another_bound(self):
+        self.d.run('clunder', 'clone', M - 1, rc=2, err=refusal('clone', M))
+        self.caught('refused_clunder')
+
+    def test_a_floor_of_two(self):
+        f = -(-2 * D_LOW // uc.REGION) * uc.REGION
+        self.d.plant('create', floor=f)
+        self.assertIn('the floor', self.caught('least_crprobe')['least_crprobe'][1])
+
+    def test_a_floor_not_in_regions(self):
+        self.d.plant('create', dirty=D_LOW + 1, floor=3 * (D_LOW + 1))
+        self.caught('least_crprobe')
+
+    def test_a_value_not_the_modules(self):
+        self.d.plant('create', dirty=D0)
+        self.assertIn('where the module read', self.caught('least_crprobe')['least_crprobe'][1])
+
+    def test_the_copies_bound(self):
+        self.d.plant('clone', copies=SIZE // 256)
+        self.caught('least_clprobe')
+
+    def test_the_labels(self):
+        self.d.plant('clone', labels=512 << 10)
+        self.caught('least_clprobe')
+
+    def test_a_least_that_is_not_the_sum(self):
+        self.d.plant('create', lst=M - uc.LABELS)
+        self.caught('least_crprobe')
+
+    def test_give_not_the_least(self):
+        self.d.plant('create', give=M + 1)
+        self.caught('least_crprobe')
+
+    def test_a_least_that_moves(self):
+        self.d.run('crunder', 'create', M - 1, rc=2, err=refusal('create', M - 1, state=STATE + 4096))
+        self.assertIn('where the probe said', self.caught('least_crunder')['least_crunder'][1])
+
+    def test_a_refusal_that_leaves_a_directory(self):
+        self.d.run('crunder', 'create', M - 1, rc=2, err=refusal('create', M - 1), after='volume.lock\n')
+        self.assertIn('a directory', self.caught('nothing_made_crunder')['nothing_made_crunder'][1])
+
+    def test_a_refusal_that_writes_to_the_bucket(self):
+        self.d.run('crprobe', 'create', 4096, rc=2, err=refusal('create', 4096),
+                   bucket_after=BUCKET + 'b/cut-cunder/pin-x/xl.meta\n')
+        self.caught('nothing_made_crprobe')
+
+    def test_a_refusal_that_pins(self):
+        self.d.run('clprobe', 'clone', 4096, rc=2, err=refusal('clone', 4096),
+                   pins_after='pin\tclone:clu-clprobe-cunder\n')
+        self.caught('nothing_made_clprobe')
+
+    def test_refuses_its_own_least(self):
+        self.d.run('crat', 'create', M, rc=2, err=refusal('create', M))
+        lines = self.caught('made_crat')
+        self.assertEqual(lines['start_1'][0], 'INFO')
+
+    def test_refuses_the_clones_least(self):
+        self.d.run('clat', 'clone', M, rc=2, err=refusal('clone', M))
+        for label in ('clagain', 'clother', 'clnone'):
+            self.d.skip(label, 'clat, whose clone it runs again, was not made')
+        self.caught('made_clat')
+
+
+class PlantedRunsAgain(Base):
+    """A fault planted in a clone run again after the raise is caught (#241: the lead's ruling and its
+    review)."""
+
+    def test_its_own_bound_refused_after_the_raise(self):
+        # The bug #241's review found: the find-only place checked the least again with the value now.
+        self.d.again('clagain', rc=2, err=refusal('clone', M, dirty=D0, lst=least(D0), give=least(D0)))
+        self.assertIn(f'zfs_dirty_data_max {D0} ended 2', self.caught('again_clagain')['again_clagain'][1])
+
+    def test_its_own_bound_that_rewrites_a_file(self):
+        self.d.again('clagain', rc=0, sums=(CLONE_SUMS, CLONE_SUMS.replace('0' * 63 + '3', 'f' * 64)))
+        self.assertIn('./volume', self.caught('unchanged_clagain')['unchanged_clagain'][1])
+
+    def test_its_own_bound_that_adds_a_file(self):
+        self.d.again('clagain', rc=0, after=CLONE_DIR + 'volume.tmp\n')
+        self.caught('unchanged_clagain')
+
+    def test_its_own_bound_that_pins_again(self):
+        self.d.again('clagain', rc=0, pins_after='pin\tclone:clu-clat-cunder\npin\tclone:x\n')
+        self.caught('unchanged_clagain')
+
+    def test_its_own_bound_that_writes_to_the_bucket(self):
+        self.d.again('clagain', rc=0, bucket_after=BUCKET + 'b/clu-clat-cunder/commit-2/xl.meta\n')
+        self.assertIn('1 new', self.caught('unchanged_clagain')['unchanged_clagain'][1])
+
+    def test_another_bound_taken(self):
+        self.d.again('clother', rc=0, out='cloned (found as a clone left it)\n')
+        self.assertIn('the volume taken', self.caught('refused_clother')['refused_clother'][1])
+
+    def test_no_bound_taken(self):
+        self.d.again('clnone', rc=0)
+        self.caught('refused_clnone')
+
+    def test_a_bound_on_an_unbounded_clone_taken(self):
+        self.d.again('clextra', rc=0)
+        self.caught('refused_clextra')
+
+    def test_another_bound_refused_with_exit_1(self):
+        self.d.again('clother', rc=1, err=other('/w/u-clat', M, M + 4096))
+        self.caught('refused_clother')
+
+    def test_another_bound_refused_without_the_words(self):
+        self.d.again('clnone', rc=2, err='skyzfsd: /w/u-clat holds another volume. Nothing was done\n')
+        self.assertIn('without the other bound', self.caught('refused_clnone')['refused_clnone'][1])
+
+    def test_the_words_naming_the_wrong_bounds(self):
+        self.d.again('clother', rc=2, err=other('/w/u-clat', M + 4096, M))
+        self.caught('refused_clother')
+        self.d.again('clextra', rc=2, err=other('/w/u-clfree', M, M))
+        self.caught('refused_clextra')
+
+    def test_a_refusal_that_removes_a_file(self):
+        self.d.again('clextra', rc=2, err=other('/w/u-clfree', None, M), after=CLONE_DIR.replace('lock\n', ''))
+        self.caught('unchanged_clextra')
+
+    def test_the_state_without_its_small_files(self):
+        self.d.plant('clone', state=4096)
+        self.assertIn('small files', self.caught('least_clprobe')['least_clprobe'][1])
+
+    def test_a_run_again_of_a_clone_not_there(self):
+        self.d.again('clagain', rc=0, before='absent\n')
+        self.caught('unchanged_clagain', 'ERROR')
+
+    def test_a_run_again_of_a_clone_not_made(self):
+        self.d.run('clfree', 'clone', None, rc=1, err='refused\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['made_clfree'], v['rig_error'], rc), ('FAILED', 'ERROR', 1), lines)
+
+    def test_no_run_again_when_the_raise_is_wrong(self):
+        self.d.put('dirty-raised.txt', f'{D_LOW}\n')
+        lines = self.caught('raised', 'ERROR')
+        self.assertNotIn('again_clagain', lines)
+
+
+class PlantedStarts(Base):
+    """A fault planted in a start, its status or its work is caught: against a daemon of step 2, with the table
+    WAITING flipped as step 2's pull request will flip it, so that the pins it holds are shown word for word."""
+    STEP2 = True
+    TABLE = {}
+
+    def test_refuses_the_start_after_the_raise(self):
+        self.d.put('start-2.txt', 'ended 2\n')
+        lines = self.caught('start_2')
+        self.assertIn('raised past its bound', lines['start_2'][1])
+        self.assertNotIn('under_floor_2', lines)
+
+    def test_never_ready_after_the_raise(self):
+        self.d.put('start-2.txt', 'none\n')
+        self.caught('start_2')
+
+    def test_refuses_the_first_start(self):
+        self.d.put('start-1.txt', 'ended 1\n')
+        lines = self.caught('start_1')
+        self.assertNotIn('start_2', lines)
+
+    def test_a_status_without_under_floor(self):
+        self.d.put('status-2.txt', status(2, cache_under_floor=None))
+        self.assertIn('has no cache_under_floor', self.caught('under_floor_2')['under_floor_2'][1])
+
+    def test_a_status_that_says_zero_under_the_floor(self):
+        self.d.put('status-2.txt', status(2, cache_under_floor='0'))
+        self.caught('under_floor_2')
+
+    def test_a_status_that_always_says_one(self):
+        self.d.put('status-1.txt', status(1, cache_under_floor='1'))
+        self.caught('under_floor_1')
+
+    def test_a_floor_from_the_value_at_create(self):
+        self.d.put('status-2.txt', status(2, cache_floor=str(uc.floor_of(D_LOW))))
+        self.caught('figures_2')
+
+    def test_a_bound_not_the_ones_given(self):
+        self.d.put('status-1.txt', status(1, cache_bound=str(M - 4096)))
+        self.caught('figures_1')
+
+    def test_the_figures_absent(self):
+        self.d.put('status-2.txt', status(2, cache_bound=None, cache_floor=None, cache_dirty_data_max=None))
+        v, rc, lines = self.verdicts()
+        self.assertEqual(v['figures_2'], 'FAILED' if uc.FIGURES_REQUIRED else 'INFO', lines)
+        with mock.patch.object(uc, 'FIGURES_REQUIRED', True):
+            self.caught('figures_2')
+
+    def test_no_line_at_a_start_under_the_floor(self):
+        self.d.put('serve-2.log', 'serving device 0 (taken over)\n')
+        self.caught('start_line')
+
+    def test_a_line_without_the_value_at_create(self):
+        self.d.put('serve-2.log', f'the bound {M} is under the floor {uc.floor_of(D0)}, zfs_dirty_data_max {D0}\n')
+        self.caught('start_line')
+
+    def test_writes_held(self):
+        self.d.put('work.tsv', f'written\t{M // 2}\nrc\t-\nended\tlimit\nseconds\t900\n')
+        self.assertIn('writes held', self.caught('workload')['workload'][1])
+
+    def test_a_write_that_fails(self):
+        self.d.put('work.tsv', f'written\t{M}\nrc\t3\nended\tyes\nseconds\t9\n')
+        self.caught('workload')
+
+    def test_pool_errors(self):
+        self.d.put('pool-status.txt', POOL_OK.replace('ublkb0      ONLINE       0     0     0',
+                                                      'ublkb0      ONLINE       0     2     0'))
+        self.assertIn('write 2', self.caught('pool_clean')['pool_clean'][1])
+
+    def test_pool_suspended(self):
+        self.d.put('pool-status.txt', POOL_OK.replace('state: ONLINE', 'state: SUSPENDED')
+                   .replace('No known data errors', '2 data errors'))
+        self.caught('pool_clean')
+
+    def test_uploads_not_at_rest(self):
+        self.d.put('end-status.txt', 'seconds 300\n' + status(2, upload_state='uploading', cuts_held='2'))
+        self.caught('at_rest')
+
+    def test_a_course_verdict(self):
+        self.d.put('verdicts.tsv', 'daemon_stopped\tserve 1 ended with 3 on SIGTERM\n')
+        self.caught('course_daemon_stopped')
+
+
+class TheRigsOwn(Base):
+    """What the rig did not do reads ERROR, not a verdict."""
+
+    def test_wrote_too_little(self):
+        self.d.put('work.tsv', f'written\t{M}\nrc\t0\nended\tyes\nseconds\t9\n')
+        self.caught('workload', 'ERROR')
+
+    def test_not_raised(self):
+        self.d.put('dirty-raised.txt', f'{D_LOW}\n')
+        lines = self.caught('raised', 'ERROR')
+        self.assertNotIn('start_2', lines)
+
+    def test_a_node_whose_value_is_low(self):
+        for fn in ('dirty-0.txt', 'dirty-raised.txt'):
+            self.d.put(fn, f'{D_LOW}\n')
+        self.caught('raised', 'ERROR')
+
+    def test_no_raise_recorded(self):
+        self.d.rm('dirty-raised.txt')
+        self.caught('raised', 'ERROR')
+
+    def test_a_bucket_not_listed(self):
+        self.d.put('bucket-crunder.after.rc', '127\n')
+        self.caught('nothing_made_crunder', 'ERROR')
+
+    def test_a_directory_there_before(self):
+        self.d.put('run-clunder.before', 'volume\n')
+        self.caught('nothing_made_clunder', 'ERROR')
+
+    def test_a_bound_not_the_tables(self):
+        self.d.run('crunder', 'create', M - 2, rc=2, err=refusal('create', M - 2))
+        self.caught('rig_error', 'ERROR')
+
+    def test_a_command_not_the_tables(self):
+        self.d.run('crunder', 'clone', M - 1, rc=2, err=refusal('clone', M - 1))
+        self.caught('rig_error', 'ERROR')
+
+    def test_no_pool_status(self):
+        self.d.rm('pool-status.txt')
+        self.caught('pool_clean', 'ERROR')
+
+
+class NotRun(Base):
+    def test_a_daemon_without_the_option(self):
+        """No --bound: every probe's usage error is FAILED, and the runs that need its least are not made."""
+        for label, cmd in (('crprobe', 'create'), ('clprobe', 'clone')):
+            self.d.run(label, cmd, 4096, rc=2, err=f'skyzfsd {cmd}: unknown option --bound\n')
+        for label in ('clunder', 'clat', 'crunder', 'crat', 'clagain', 'clother', 'clnone', 'clextra'):
+            self.d.skip(label)
+        for fn in ('start-1.txt', 'start-2.txt'):
+            self.d.rm(fn)
+        v, rc, lines = self.verdicts()
+        self.assertEqual(rc, 1, lines)
+        self.assertEqual((v['refused_crprobe'], v['refused_clprobe']), ('FAILED', 'FAILED'))
+        for k in ('refused_clunder', 'made_clat', 'refused_crunder', 'made_crat', 'again_clagain',
+                  'refused_clother', 'refused_clextra', 'start_1'):
+            self.assertEqual(v[k], 'INFO', (k, lines))
+
+    def test_a_skipped_run_with_words_is_the_rigs(self):
+        self.d.skip('crunder')
+        lines = self.caught('refused_crunder', 'INFO')
+        self.assertEqual(lines['refused_crunder'][0], 'INFO')
+
+    def test_no_work(self):
+        self.d.rm('work.tsv')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['workload'], rc), ('INFO', 0), lines)
+
+
+class Main(unittest.TestCase):
+    def test_cache_check_hands_cunder_over(self):
+        d = Dir()
+        try:
+            argv = ['cache_check.py', 'cunder', d.rdir, '-', '-', str(SIZE)]
+            with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()):
+                self.assertEqual(cc.main(), 0)
+            with open(os.path.join(d.rdir, 'results.tsv')) as fh:
+                keys = [ln.split('\t')[0] for ln in fh]
+            self.assertIn('refused_crunder', keys)
+            self.assertEqual(keys[-1], 'time')
+            d.put('status-2.txt', status(2, cache_under_floor='1'))
+            with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()):
+                self.assertEqual(cc.main(), 1)
+            d.rm('size.txt')
+            with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()):
+                self.assertEqual(cc.main(), 2)
+        finally:
+            d.close()
+
+    def test_another_name(self):
+        d = Dir()
+        try:
+            with mock.patch.object(sys, 'argv', ['x', 'cput', d.rdir, '-', '-', '1']), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(uc.main(), 2)
+        finally:
+            d.close()
+
+
+if __name__ == '__main__':
+    unittest.main()
