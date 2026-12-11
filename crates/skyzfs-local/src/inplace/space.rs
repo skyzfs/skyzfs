@@ -395,8 +395,8 @@ impl<D: Dir> InPlace<D> {
     /// often never be posted. The word is shown from the last ENOSPC for
     /// at least [`ENOSPC_SHOWN`], and until every held write that met it
     /// is answered (its retry succeeded), whichever is later; it may so
-    /// be shown a while with no write held. The status's layout (v24)
-    /// does not change.
+    /// be shown a while with no write held. The status's layout (v24,
+    /// then) did not change.
     fn enospc_latched(&self) -> bool {
         let Some(at) = self.space.enospc_at else {
             return false;

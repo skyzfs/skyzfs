@@ -243,6 +243,12 @@ impl EvictMutants {
     /// leaves a chunk present in the map and punched in the image
     /// (`serve --plant punch-first`, step 4c).
     pub(crate) const PUNCH_BEFORE_PAGES: u64 = 1 << 23;
+    /// An eviction's batch is not added to the chunks evicted since the
+    /// start (the status's `cache_evicted`, step 4c).
+    pub(crate) const EVICTED_NOT_COUNTED: u64 = 1 << 24;
+    /// The passes since the start (the status's `cache_passes`, step 4c)
+    /// count each step of a pass, not each pass.
+    pub(crate) const PASSES_PER_STEP: u64 = 1 << 25;
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
@@ -824,6 +830,9 @@ impl<D: Dir> InPlace<D> {
                 clock.hand = 0;
             }
             clock.begin_turn();
+        } else if clock.mutants.has(EvictMutants::PASSES_PER_STEP) {
+            // The plant: a pass counted again at each of its later steps.
+            clock.passes += 1;
         }
         clock.woken = false;
         if clock.mutants.has(EvictMutants::FOUND_RESET_EACH_STEP) {
@@ -964,7 +973,9 @@ impl<D: Dir> InPlace<D> {
                 chunks.push(chunk);
             }
         }
-        cache.clock.evicted += chunks.len() as u64;
+        if !cache.clock.mutants.has(EvictMutants::EVICTED_NOT_COUNTED) {
+            cache.clock.evicted += chunks.len() as u64;
+        }
         let kill = &mut self.evict_kill;
         kill.reached(EvictPoint::Mark, |e| {
             format!(

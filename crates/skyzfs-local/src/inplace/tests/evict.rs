@@ -1234,6 +1234,69 @@ fn the_visit_test_notices_an_unbounded_step() {
     assert!(visits_bounded(EvictMutants::VISITS_UNBOUNDED).is_err());
 }
 
+/// Step `store`'s pass until it is off, by polls: the steps taken,
+/// `None` if it was still on after many.
+fn until_off(store: &mut InPlace<SimDisk>) -> Option<u64> {
+    let mut steps = 0;
+    while store.evict_figures().on {
+        if steps > 100 {
+            return None;
+        }
+        store.poll(&mut Vec::new());
+        steps += 1;
+    }
+    Some(steps)
+}
+
+/// The status's running totals (M3.8, step 4c): `cache_evicted`, the
+/// chunks evicted since the start, and `cache_passes`, the passes run,
+/// as the store gives them to the status ([`InPlace::cache_figures`]).
+/// Three slots a step and every bit clear: a pass that must evict four
+/// chunks takes several steps, a batch each; a second pass evicts one
+/// more. The totals grow by the chunks gone, five, and by the passes,
+/// two, however many steps and batches they took.
+fn running_totals(ev: u64) -> Result<(), String> {
+    let (rig, mut store, _control) = committed(1601, ev);
+    // The share far off: the pass this wakes stops at once.
+    store.allow_cache_eviction(true);
+    let clock = store.clock_mut().expect("a cache volume");
+    clock.set_visit_limit(3);
+    clock.clear_referenced();
+    let before = store.cache_figures().expect("a cache volume");
+    let mut steps = 0;
+    for k in [4, 1] {
+        let share = share_for(&store, k);
+        set_share(&mut store, share);
+        // The pass is woken, and takes its first step.
+        store.allow_cache_eviction(true);
+        steps += 1 + until_off(&mut store).ok_or("a pass that never ends")?;
+    }
+    let f = store.cache_figures().expect("a cache volume");
+    let gone = (WRITTEN.count() - present_of(&store, WRITTEN).len()) as u64;
+    let totals = (f.evicted - before.evicted, f.passes - before.passes);
+    if gone != 5 || totals != (gone, 2) || steps < 3 {
+        return Err(format!(
+            "evicted and passes {totals:?}, {gone} chunks gone in {steps} steps: {f:?}"
+        ));
+    }
+    rig.check(&mut store, "the running totals")
+}
+
+#[test]
+fn the_status_counts_the_chunks_evicted_and_the_passes_since_the_start() {
+    running_totals(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_totals_test_notices_a_batch_not_counted_and_a_pass_counted_per_step() {
+    for ev in [
+        EvictMutants::EVICTED_NOT_COUNTED,
+        EvictMutants::PASSES_PER_STEP,
+    ] {
+        assert!(running_totals(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
 /// A request busy on the threads covers its chunk (#248's review): on
 /// the I/O with threads, a read of chunk 2 served from the image, or a
 /// write into it, is held busy on a thread (the disk holds its direct

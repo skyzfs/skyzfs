@@ -640,7 +640,8 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
 /// writes, the free bytes the timer read, the reserve, and
 /// `zfs_dirty_data_max` and the floor it comes from. A `complete`
 /// volume's other fields are zeros, eviction's and the fallback's among
-/// them (step 4): the candidates' bytes and the times past the bound.
+/// them (step 4): the candidates' bytes, the times past the bound, and
+/// the chunks evicted and the passes run (step 4c).
 fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheShown {
     let held = CacheShown {
         hold: match space.hold {
@@ -676,6 +677,8 @@ fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheSh
         overshoot: f.overshoot,
         overshoot_max: f.overshoot_max,
         past_bound: f.past_bound,
+        evicted: f.evicted,
+        passes: f.passes,
         present_blocks: f.present_blocks,
         slots_used: f.slots_used,
         fetches: f.fetches,
@@ -1074,13 +1077,12 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
         .map_err(|e| format!("the uploader's runtime: {e}"))
 }
 
-/// The volume's policy, as its file says; `None` where the file cannot
-/// be read (the store's open then says why).
-fn policy_of(serve: &Serve) -> Option<Policy> {
+/// The volume's file; `None` where it cannot be read (the store's open
+/// then says why).
+fn volume_of(serve: &Serve) -> Option<skyzfs_local::volume::Volume> {
     FsDir::new(&serve.dir)
         .ok()
         .and_then(|dir| skyzfs_local::volume::Volume::read(&dir).ok())
-        .map(|volume| volume.policy)
 }
 
 /// The fetch of a `cache` volume's absent blocks (M3.1b): `None` for a
@@ -1088,7 +1090,9 @@ fn policy_of(serve: &Serve) -> Option<Policy> {
 /// read (the store's open then says why). `--read-ahead-kib` is refused
 /// for any but a `cache` volume, and a `cache` volume with no place in
 /// object storage is refused: it has nowhere to read its base from.
-/// Both are refused before the store is opened or a device touched.
+/// The test build's `--kill-at-evict` is refused for a `cache` volume
+/// whose file records no bound (M3.8, step 4c): it never evicts. All
+/// are refused before the store is opened or a device touched.
 ///
 /// Where the base is read: the volume's own place (its file `remote`),
 /// at the commit its present map names. The design does not yet say
@@ -1096,7 +1100,8 @@ fn policy_of(serve: &Serve) -> Option<Policy> {
 /// (M3.2's clone settles it); this is the conservative reading, which
 /// reads nothing the volume was not created with.
 fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
-    if policy_of(serve) != Some(Policy::Cache) {
+    let volume = volume_of(serve);
+    if volume.map(|volume| volume.policy) != Some(Policy::Cache) {
         if serve.read_ahead_kib.is_some() {
             return Err(format!(
                 "{} is not a cache volume: --read-ahead-kib is for a cache volume",
@@ -1121,6 +1126,13 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
             ));
         }
         return Ok(None);
+    }
+    if serve.hooks.kill_at_evict.is_some() && volume.is_some_and(|volume| volume.bound.is_none()) {
+        return Err(format!(
+            "{} is a cache volume with no bound: no eviction will ever run, so \
+             --kill-at-evict would never be reached",
+            serve.dir.display()
+        ));
     }
     let Some(remote) = crate::remote::read(&serve.dir)? else {
         return Err(format!(
@@ -2973,6 +2985,53 @@ mod tests {
         assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
     }
 
+    /// `serve --kill-at-evict` on a `cache` volume with no bound is
+    /// refused (M3.8, step 4c): such a volume never evicts, so the kill
+    /// point would never be reached. With a bound the volume file
+    /// records, it is taken. (A `complete` volume's refusal is
+    /// [`a_cache_volume_is_fetched_from_its_place_and_the_read_ahead_is_its_alone`].)
+    ///
+    /// Mutant: the refusal removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_kill_point_inside_an_eviction_is_refused_on_a_volume_with_no_bound() {
+        use skyzfs_local::volume::{Bound, Volume};
+        let unbounded = Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Cache,
+            bound: None,
+        };
+        let bounded = Volume {
+            bound: Some(Bound {
+                bytes: 1 << 30,
+                dirty_data_max: 1 << 20,
+            }),
+            ..unbounded
+        };
+        for volume in [unbounded, bounded] {
+            let keep = tempfile::tempdir().expect("a directory");
+            let dir = keep.path();
+            let fs = FsDir::new(dir).expect("a directory");
+            volume.create(&fs).expect("a volume file");
+            let remote = crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1")
+                .expect("a place");
+            crate::remote::write(dir, &remote).expect("written");
+            let served = fetch_of(&serving(dir, "--kill-at-evict punch:1"));
+            if volume.bound.is_some() {
+                assert!(matches!(served, Ok(Some(_))), "a bounded volume");
+            } else {
+                let refused = served.err().expect("a kill point never reached");
+                assert!(refused.contains("--kill-at-evict"), "{refused}");
+                assert!(refused.contains("no bound"), "{refused}");
+                assert!(refused.contains("no eviction will ever run"), "{refused}");
+            }
+        }
+    }
+
     /// Since M3.1c, a `cache` volume with a place in object storage is
     /// served with uploads like a `complete` one: the options that ask for
     /// cuts or uploads are taken, and the channel's refusal with no
@@ -3242,6 +3301,8 @@ mod tests {
             reserve: 14,
             evictable: 16,
             past_bound: 17,
+            evicted: 18,
+            passes: 19,
         };
         assert_eq!(
             cache_shown_of(Some(figures), space),
@@ -3270,6 +3331,8 @@ mod tests {
                 filled: 4,
                 reads_waited: 5,
                 reads_waiting: 6,
+                evicted: 18,
+                passes: 19,
             }
         );
         assert_eq!(
