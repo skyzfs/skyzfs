@@ -754,16 +754,31 @@ fn under_floor_said(
 
 /// The line a start says where the image's file system has `free`
 /// bytes, under the volume's `reserve` (M3.8, item 1, points 4 and 5):
-/// both figures. The volume serves all the same, and a write that
-/// allocates is held until there is room. `None` where it is not under
-/// it ([`InPlace::under_reserve`] gives both figures only where it is).
-fn under_reserve_said(under: Option<(u64, u64)>) -> Option<String> {
+/// both figures, and where the reserve came from: `zfs_dirty_data_max`
+/// read `now`, else the value a bounded `cache` volume's file
+/// `recorded` (Q6), as the store takes it. The volume serves all the
+/// same, and a write that allocates is held until there is room.
+/// `None` where it is not under it ([`InPlace::under_reserve`] gives
+/// both figures only where it is).
+fn under_reserve_said(
+    under: Option<(u64, u64)>,
+    now: Option<u64>,
+    recorded: Option<u64>,
+) -> Option<String> {
     let (free, reserve) = under?;
+    let from = match (now, recorded) {
+        (Some(now), _) => format!("zfs_dirty_data_max {now} now"),
+        (None, Some(recorded)) => format!(
+            "zfs_dirty_data_max {recorded} as the volume file recorded it, the parameter not \
+             readable now"
+        ),
+        (None, None) => "zfs_dirty_data_max".to_string(),
+    };
     Some(format!(
         "the image's file system has {free} bytes free, under the reserve of {reserve} bytes \
-         ({} x zfs_dirty_data_max, in 4 MiB regions). The volume is served all the same: a \
-         write that allocates is held until there is room (the free-space hold), and its \
-         status says so (cache_fs_free, cache_reserve)",
+         ({} x {from}, in 4 MiB regions). The volume is served all the same: a write that \
+         allocates is held until there is room (the free-space hold), and its status says so \
+         (cache_fs_free, cache_reserve)",
         skyzfs_local::inplace::bound::FLOOR_MULTIPLE,
     ))
 }
@@ -787,7 +802,11 @@ fn told_at_start<D: skyzfs_local::io::Dir>(
     served.space_timer();
     under_floor_said(size, bound, now)
         .into_iter()
-        .chain(under_reserve_said(served.under_reserve()))
+        .chain(under_reserve_said(
+            served.under_reserve(),
+            now,
+            bound.map(|bound| bound.dirty_data_max),
+        ))
         .collect()
 }
 
@@ -3227,7 +3246,9 @@ mod tests {
     /// A `cache` volume's start tells the store `zfs_dirty_data_max`
     /// as read (M3.8, items 2 and 4), so that the status's first post
     /// has the value, the floor from it and `cache_under_floor`, and
-    /// gives back the line a start under the floor says. Plant: the
+    /// gives back the line a start under the floor says; where the
+    /// parameter cannot be read, the line a start under the reserve says
+    /// names the value recorded as its source. Plant: the
     /// store not told, so the status shows the value recorded's floor
     /// and no value now until the queue's thread reads it a second
     /// later.
@@ -3291,6 +3312,20 @@ mod tests {
         assert_eq!(
             (part.dirty_data_max, part.floor, part.under_floor),
             (0, 3 * recorded, false)
+        );
+        // Under the reserve with the parameter not readable: the line
+        // says the reserve came from the value recorded, not from one now.
+        disk.set_free(Some(MIB));
+        assert_eq!(
+            told_at_start(&mut served, 2 * MIB, Some(bound), None),
+            vec![format!(
+                "the image's file system has {MIB} bytes free, under the reserve of {} bytes \
+                 (3 x zfs_dirty_data_max {recorded} as the volume file recorded it, the \
+                 parameter not readable now, in 4 MiB regions). The volume is served all the \
+                 same: a write that allocates is held until there is room (the free-space \
+                 hold), and its status says so (cache_fs_free, cache_reserve)",
+                3 * recorded
+            )]
         );
     }
 
@@ -3368,15 +3403,15 @@ mod tests {
             said,
             vec![format!(
                 "the image's file system has {MIB} bytes free, under the reserve of {} bytes \
-                 (3 x zfs_dirty_data_max, in 4 MiB regions). The volume is served all the \
-                 same: a write that allocates is held until there is room (the free-space \
-                 hold), and its status says so (cache_fs_free, cache_reserve)",
+                 (3 x zfs_dirty_data_max {MIB} now, in 4 MiB regions). The volume is served \
+                 all the same: a write that allocates is held until there is room (the \
+                 free-space hold), and its status says so (cache_fs_free, cache_reserve)",
                 4 * MIB
             )]
         );
         assert!(started(4 * MIB).is_empty());
         assert!(started(8 * MIB).is_empty());
-        assert_eq!(under_reserve_said(None), None);
+        assert_eq!(under_reserve_said(None, Some(MIB), None), None);
     }
 
     /// The status carries the store's figures of the header's sync as the
