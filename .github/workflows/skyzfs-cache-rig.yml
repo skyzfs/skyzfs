@@ -49,9 +49,11 @@ name: skyzfs-cache-rig
 # standard error, and serve a writer of twice its bound. The bucket is
 # listed through MinIO's data directory (CUT_S3_LIST). The pins of what
 # M3.8 step 2 built (cache_under_floor at each start, the figures, the
-# start's line, and the count after the work: the overshoot is the used
-# bytes less the bound, its most a running most, the hold a word) are
-# required: a daemon from before step 2 (daemon_ref) fails them.
+# start's line field by field, and the count after the work: the
+# overshoot is the used bytes less the bound, its most a running most,
+# the hold a word; at rest, the copies and the state are the files'
+# lengths and the reserve the floor) are required: a daemon from before
+# step 2 (daemon_ref) fails them.
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not

@@ -13,6 +13,7 @@ Run: python3 tests/kernel/test_cache_under_check.py
 """
 import io
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -52,7 +53,7 @@ M = least(D_LOW)
 # The pins step 2 (#243) built, and the table WAITING as it was before (#242), with the pin count (added
 # with the flip) in it as a pin of step 2.
 STEP2_PINS = ('under_floor_1', 'under_floor_2', 'start_line')
-STEP1_TABLE = {k: 'step 2' for k in STEP2_PINS + ('count',)}
+STEP1_TABLE = {k: 'step 2' for k in STEP2_PINS + ('count', 'count_files')}
 
 
 def counted(image, copies=0, state=221184, most=None):
@@ -64,9 +65,16 @@ def counted(image, copies=0, state=221184, most=None):
             'cache_past_bound': '0', 'cache_hold': 'none', 'cache_writes_held_max': '0'}
 
 
-# The count after the work and after the export, as in run 48725565863 (ubuntu-26.04).
+# The count after the work and after the export, as in run 48725565863 (ubuntu-26.04), and the files'
+# lengths at rest that END's copies and state are: 221184 = present.map + intent.map + 64 KiB.
 WORK = counted(386252800, 80003072)
 END = counted(386387968, 80003072)
+SIZES = {'copies.img': 80003072, 'present.map': 122880, 'intent.map': 32768}
+
+
+def sizes(**over):
+    d = dict(SIZES, **over)
+    return ''.join(f'{k} {"absent" if v is None else v}\n' for k, v in d.items())
 
 
 def status(k, step2=True, count=None, **over):
@@ -76,10 +84,12 @@ def status(k, step2=True, count=None, **over):
         pass
     elif k == 1:
         d.update(cache_volume='1', cache_bound=str(M), cache_dirty_data_max=str(D_LOW),
-                 cache_floor=str(uc.floor_of(D_LOW)), cache_under_floor='0', **(count or counted(2621440)))
+                 cache_floor=str(uc.floor_of(D_LOW)), cache_reserve=str(uc.floor_of(D_LOW)), cache_under_floor='0',
+                 **(count or counted(2621440)))
     else:
         d.update(cache_volume='1', cache_bound=str(M), cache_dirty_data_max=str(D0),
-                 cache_floor=str(uc.floor_of(D0)), cache_under_floor='1', **(count or counted(2621440)))
+                 cache_floor=str(uc.floor_of(D0)), cache_reserve=str(uc.floor_of(D0)), cache_under_floor='1',
+                 **(count or counted(2621440)))
     d.update(over)
     return ''.join(f'{k} {v}\n' for k, v in d.items() if v is not None)
 
@@ -106,12 +116,16 @@ def other(d, recorded, given):
             f'again with {g}. Nothing was done\n')
 
 
-def start_line(bound=M, low=D_LOW, now=D0):
-    """The line a start under the floor says, word for word as serve.rs's under_floor_said."""
-    lst = bound - uc.floor_of(low) + uc.floor_of(now)
-    return (f'skyzfsd: the bound {bound} is under the least this node allows now, {lst} bytes: the floor '
-            f'{uc.floor_of(now)} is 3 x zfs_dirty_data_max {now} now, in 4 MiB regions ({low} when the volume was '
-            f'made). The volume is served all the same, and its status says so (cache_under_floor 1)\n')
+def start_line(bound=M, low=D_LOW, now=D0, **over):
+    """The line a start under the floor says, word for word as serve.rs's under_floor_said. OVER: a field of
+    the line (bound, least, floor, multiple, now, made) said as given."""
+    f = {'bound': bound, 'least': bound - uc.floor_of(low) + uc.floor_of(now), 'floor': uc.floor_of(now),
+         'multiple': 3, 'now': now, 'made': low}
+    f.update(over)
+    return (f'skyzfsd: the bound {f["bound"]} is under the least this node allows now, {f["least"]} bytes: the '
+            f'floor {f["floor"]} is {f["multiple"]} x zfs_dirty_data_max {f["now"]} now, in 4 MiB regions '
+            f'({f["made"]} when the volume was made). The volume is served all the same, and its status says so '
+            f'(cache_under_floor 1)\n')
 
 
 class Dir:
@@ -141,6 +155,9 @@ class Dir:
         self.put('status-work.txt', status(2, step2, WORK))
         self.put('pool-status.txt', POOL_OK)
         self.put('end-status.txt', 'seconds 4\n' + status(2, step2, END))
+        self.put('sizes-a.txt', sizes())
+        self.put('status-sizes.txt', status(2, step2, END))
+        self.put('sizes-b.txt', sizes())
 
     def put(self, fn, text):
         with open(os.path.join(self.u, fn), 'w') as fh:
@@ -245,7 +262,7 @@ def every_pin(test, v, lines, waiting):
         for k in keys:
             test.assertEqual(v[f'{k}_{label}'], 'ok', (label, lines))
     for k in ('start_1', 'under_floor_1', 'raised', 'start_2', 'under_floor_2', 'start_line', 'workload',
-              'pool_clean', 'count', 'at_rest'):
+              'pool_clean', 'count', 'count_files', 'at_rest'):
         test.assertEqual(v[k], 'WAITING' if k in waiting else 'ok', (k, lines))
     test.assertEqual([k for k, x in v.items() if x not in ('ok', 'INFO')], sorted(waiting, key=list(v).index))
 
@@ -680,8 +697,31 @@ class PlantedStarts(Base):
         self.caught('start_line')
 
     def test_a_line_without_the_value_at_create(self):
-        self.d.put('serve-2.log', f'the bound {M} is under the floor {uc.floor_of(D0)}, zfs_dirty_data_max {D0}\n')
+        """The real line with only the value at create taken out: FAILED for that alone (the review of #244)."""
+        line = start_line()
+        self.assertIn(f' ({D_LOW} when the volume was made)', line)
+        self.d.put('serve-2.log', line.replace(f' ({D_LOW} when the volume was made)', ''))
         self.caught('start_line')
+
+    def test_a_line_with_the_values_swapped(self):
+        """The value now and the value at create swapped in the line, every other field right (Codex on #244)."""
+        self.d.put('serve-2.log', start_line(now=D_LOW, made=D0, least=M - uc.floor_of(D_LOW) + uc.floor_of(D0),
+                                             floor=uc.floor_of(D0)))
+        detail = self.caught('start_line')['start_line'][1]
+        self.assertIn(f'now {D_LOW}, not {D0}', detail)
+        self.assertIn(f'made {D0}, not {D_LOW}', detail)
+
+    def test_each_field_of_the_line(self):
+        """Each field off by 4096 (the multiple by 1), every other right: FAILED, naming that field."""
+        right = {'bound': M, 'least': M - uc.floor_of(D_LOW) + uc.floor_of(D0), 'floor': uc.floor_of(D0),
+                 'multiple': 3, 'now': D0, 'made': D_LOW}
+        for field, value in right.items():
+            with self.subTest(field=field):
+                wrong = value + (1 if field == 'multiple' else 4096)
+                self.d.put('serve-2.log', start_line(**{field: wrong}))
+                detail = self.caught('start_line')['start_line'][1]
+                self.assertIn(f'{field} {wrong}, not {value}', detail)
+        self.assertEqual(sorted(right), sorted(uc.START_LINE.groupindex))
 
     def test_the_real_line_is_met(self):
         v, _, lines = self.verdicts()
@@ -735,8 +775,19 @@ class PlantedStarts(Base):
                 self.d.put('end-status.txt', 'seconds 4\n' + status(2, count=dict(END, cache_hold=said)))
                 self.assertIn('cache_hold', self.caught('count')['count'][1])
 
+    def test_the_hold_words_are_status_rs(self):
+        """The words are pinned here and read from status.rs's HoldShown: a word dropped from either fails."""
+        self.assertEqual(uc.HOLD_WORDS, ('none', 'bound', 'free_space', 'enospc'))
+        rs = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'crates', 'skyzfs-ublk', 'src',
+                          'status.rs')
+        with open(rs) as fh:
+            text = fh.read()
+        body = re.search(r'\n    HoldShown \{(.*?)\n    \}', text, re.S)
+        self.assertIsNotNone(body, 'no HoldShown in status.rs')
+        self.assertEqual(tuple(re.findall(r'= \d+, "([a-z_]+)";', body[1])), uc.HOLD_WORDS)
+
     def test_each_hold_word(self):
-        for said in uc.HOLD_WORDS:
+        for said in ('none', 'bound', 'free_space', 'enospc'):
             with self.subTest(said=said):
                 self.d.put('status-work.txt', status(2, count=dict(WORK, cache_hold=said)))
                 v, _, lines = self.verdicts()
@@ -749,6 +800,52 @@ class PlantedStarts(Base):
     def test_a_count_not_a_number(self):
         self.d.put('end-status.txt', 'seconds 4\n' + status(2, count=dict(END, cache_used_image='-1')))
         self.caught('count')
+
+    def test_count_files_ok(self):
+        v, _, lines = self.verdicts()
+        self.assertEqual(v['count_files'], 'ok', lines)
+        self.assertIn('copies 80003072, state 221184', lines['count_files'][1])
+
+    def test_copies_not_copies_img(self):
+        self.d.put('sizes-a.txt', sizes(**{'copies.img': 80003072 + 4096}))
+        self.d.put('sizes-b.txt', sizes(**{'copies.img': 80003072 + 4096}))
+        self.assertIn('not copies.img', self.caught('count_files')['count_files'][1])
+
+    def test_state_without_the_small_files(self):
+        self.d.put('status-sizes.txt', status(2, count=dict(END, cache_used_state=str(122880 + 32768))))
+        self.assertIn('not present.map', self.caught('count_files')['count_files'][1])
+
+    def test_state_without_the_intent_map(self):
+        self.d.put('status-sizes.txt', status(2, count=dict(END, cache_used_state=str(122880 + 65536))))
+        self.caught('count_files')
+
+    def test_an_intent_map_absent_counts_0(self):
+        self.d.put('sizes-a.txt', sizes(**{'intent.map': None}))
+        self.d.put('sizes-b.txt', sizes(**{'intent.map': None}))
+        self.d.put('status-sizes.txt', status(2, count=dict(END, cache_used_state=str(122880 + 65536))))
+        v, _, lines = self.verdicts()
+        self.assertEqual(v['count_files'], 'ok', lines)
+
+    def test_a_reserve_not_the_floor(self):
+        self.d.put('status-sizes.txt', status(2, count=END, cache_reserve=str(uc.floor_of(D_LOW))))
+        self.assertIn('cache_reserve', self.caught('count_files')['count_files'][1])
+        self.d.put('status-sizes.txt', status(2, count=END))
+        self.d.put('status-1.txt', status(1, cache_reserve=str(uc.floor_of(D_LOW) + (4 << 20))))
+        self.assertIn('cache_reserve', self.caught('figures_1')['figures_1'][1])
+
+    def test_count_files_keys_missing(self):
+        self.d.put('status-sizes.txt', status(2, count=dict(END, cache_used_copies=None)))
+        self.assertIn('cache_used_copies', self.caught('count_files')['count_files'][1])
+        self.d.put('status-sizes.txt', status(2, False))
+        self.caught('count_files')
+
+    def test_files_not_at_rest_is_the_rigs(self):
+        self.d.put('sizes-b.txt', sizes(**{'copies.img': 80003072 + 4096}))
+        self.assertIn('not at rest', self.caught('count_files', 'ERROR')['count_files'][1])
+
+    def test_no_lengths_is_the_rigs(self):
+        self.d.rm('sizes-a.txt')
+        self.caught('count_files', 'ERROR')
 
     def test_never_past_the_bound_is_the_rigs(self):
         self.d.put('status-work.txt', status(2, count=counted(1 << 20)))
@@ -845,10 +942,23 @@ class NotRun(Base):
         lines = self.caught('refused_crunder', 'INFO')
         self.assertEqual(lines['refused_crunder'][0], 'INFO')
 
-    def test_no_work(self):
+    def test_no_work_is_the_rigs(self):
+        """Serve 2 came ready and there is no work.tsv: ERROR, not a pass (the review of #244)."""
         self.d.rm('work.tsv')
         v, rc, lines = self.verdicts()
-        self.assertEqual((v['workload'], rc), ('INFO', 0), lines)
+        self.assertEqual((v['workload'], rc), ('ERROR', 2), lines)
+
+    def test_no_start_is_the_rigs(self):
+        """The volume made at the least is there and a start-K.txt is missing: ERROR, not a pass."""
+        for k in (1, 2):
+            with self.subTest(k=k):
+                d = Dir()
+                try:
+                    d.rm(f'start-{k}.txt')
+                    lines, rc = d.lines()
+                    self.assertEqual((lines[f'start_{k}'][0], rc), ('ERROR', 2), lines)
+                finally:
+                    d.close()
 
 
 class Main(unittest.TestCase):
