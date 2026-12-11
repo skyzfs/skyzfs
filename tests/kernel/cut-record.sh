@@ -205,7 +205,8 @@ CACHE_NAMED="cput cpend cswap cadv ckill cnodesc"
 # The clone courses (clone-record.sh, the cache rig), by name only.
 CLONE_NAMED="clplain clkill clrefuse"
 # The bound under the floor (cache-under-record.sh, the cache rig, M3.8),
-# by name only.
+# by name only here, as the cache rig's other courses: the cache rig's
+# workflow names it in its default list (since M3.8 step 2, #243).
 UNDER_NAMED="cunder"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
