@@ -205,8 +205,8 @@ use std::time::{Duration, Instant};
 
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::inplace::{
-    CutFigures, CutHoles, CutRegion, CutsTakenUp, HoldCuts, InPlace, IntentAtStart, IntentFigures,
-    OpenOptions, Opened, StartError,
+    CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, HoldCuts, InPlace, IntentAtStart,
+    IntentFigures, OpenOptions, Opened, StartError,
 };
 use skyzfs_local::store::{FailureObserver, Waker, Zeroes};
 use skyzfs_local::volume::{Policy, VolumeError, LEGACY_NAME, VOLUME_NAME};
@@ -214,8 +214,9 @@ use skyzfs_ublk::lifecycle::{self, Control, Reason, Records, Stop, Undeleted, Wa
 use skyzfs_ublk::pump::{Pump, Stopped, STOP_LOOK};
 use skyzfs_ublk::records::{self, Files};
 use skyzfs_ublk::status::{
-    self, Board, ChannelShown, ChannelStateShown, CutHolesShown, CutStateShown, HeaderSyncShown,
-    HeldShown, HolesShown, IntentShown, Pace, Status, StoreShown, ZeroesShown,
+    self, Board, CacheShown, ChannelShown, ChannelStateShown, CutHolesShown, CutStateShown,
+    HeaderSyncShown, HeldShown, HoldShown, HolesShown, IntentShown, Pace, Status, StoreShown,
+    ZeroesShown,
 };
 use skyzfs_ublk::volume::StoreVolume;
 use skyzfs_ublk_sys::control::{block_device, Kernel};
@@ -623,7 +624,104 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
         // board keeps.
         upload: None,
         channel: None,
+        cache: Some(cache_shown_of(store.cache_figures())),
     }
+}
+
+/// A `cache` volume's part of the status (M3.8, step 2) from the
+/// store's figures, `None` for a `complete` volume, whose part is all
+/// zeros. What eviction and the holds will give, which later steps of
+/// M3.8 build, is 0 here: the candidates, the times past the bound, the
+/// hold and the held writes, and the file system's free bytes (the
+/// free-space timer's).
+fn cache_shown_of(figures: Option<CacheFigures>) -> CacheShown {
+    let Some(f) = figures else {
+        return CacheShown::default();
+    };
+    CacheShown {
+        volume: true,
+        bound: f.bound,
+        dirty_data_max: f.dirty_data_max,
+        floor: f.floor,
+        under_floor: f.under_floor,
+        used_image: f.used_image,
+        used_copies: f.used_copies,
+        used_state: f.used_state,
+        evictable: 0,
+        overshoot: f.overshoot,
+        overshoot_max: f.overshoot_max,
+        past_bound: 0,
+        hold: HoldShown::None,
+        writes_held: 0,
+        writes_held_max: 0,
+        held_oldest_ms: 0,
+        fs_free: 0,
+        reserve: f.reserve,
+        present_blocks: f.present_blocks,
+        slots_used: f.slots_used,
+        fetches: f.fetches,
+        filled: f.filled,
+        reads_waited: f.reads_waited,
+        reads_waiting: f.reads_waiting,
+    }
+}
+
+/// `zfs_dirty_data_max` now, for the store (M3.8, items 2 and 4):
+/// `None` where it cannot be read (the module not loaded, which is no
+/// refusal of a start: the floor and the reserve then come from the
+/// value the volume file recorded, Q6).
+fn dirty_data_max_now() -> Option<u64> {
+    crate::bound::read_dirty_data_max(Path::new(crate::bound::DIRTY_DATA_MAX)).ok()
+}
+
+/// How often the queue's thread reads `zfs_dirty_data_max` again as it
+/// posts the status: once a second at most, so that the read costs
+/// nothing a turn of the queue would show. The free-space timer, which
+/// reads it too, is a later step's (M3.8, item 2).
+const DIRTY_DATA_MAX_EVERY: Duration = Duration::from_secs(1);
+
+/// The line a start says where a `cache` volume of `size` bytes with
+/// `bound` is under the least bound with `zfs_dirty_data_max` `now`
+/// (M3.8, item 4): the bound, the least, the floor, and the value now
+/// and the one recorded at the creation. The volume serves all the
+/// same. `None` where it is not under it, is unbounded, or where the
+/// parameter cannot be read now: the value recorded stands then, which
+/// the bound was checked against.
+fn under_floor_said(
+    size: u64,
+    bound: Option<skyzfs_local::volume::Bound>,
+    now: Option<u64>,
+) -> Option<String> {
+    let (bound, now) = (bound?, now?);
+    let least = skyzfs_local::inplace::bound::least(size, now);
+    (bound.bytes < least.total()).then(|| {
+        format!(
+            "the bound {} is under the least this node allows now, {} bytes: the floor {} is \
+             {} x zfs_dirty_data_max {now} now, in 4 MiB regions ({} when the volume was \
+             made). The volume is served all the same, and its status says so \
+             (cache_under_floor 1)",
+            bound.bytes,
+            least.total(),
+            least.floor,
+            skyzfs_local::inplace::bound::FLOOR_MULTIPLE,
+            bound.dirty_data_max,
+        )
+    })
+}
+
+/// A `cache` volume's start (M3.8, items 2 and 4): the store is told
+/// `zfs_dirty_data_max` as read `now`, so that the status's first post
+/// has the floor, the reserve and `cache_under_floor` from it (the
+/// queue's thread reads it again only a second later), and the line a
+/// start under the floor says ([`under_floor_said`]) is given back.
+fn told_at_start<D: skyzfs_local::io::Dir>(
+    served: &mut InPlace<D>,
+    size: u64,
+    bound: Option<skyzfs_local::volume::Bound>,
+    now: Option<u64>,
+) -> Option<String> {
+    served.set_dirty_data_max(now);
+    under_floor_said(size, bound, now)
 }
 
 /// The intent map as the status file says it.
@@ -1264,11 +1362,12 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         let wake = wake.clone();
         move || wake.wake()
     });
+    let volume_file = ready.store.volume();
     // The home image is synced and its cache dropped, and the I/O
     // threads start; a flush's sync runs on the image's helper thread,
     // which wakes the queue's thread when it ends, as do the I/O threads
     // with their results.
-    let served = match ready.store.start(Some(waker)) {
+    let mut served = match ready.store.start(Some(waker)) {
         Ok(store) => store,
         // The disk failed under the start: the volume has failed, and it
         // goes the way of a volume that fails while it is served: the
@@ -1318,6 +1417,15 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     };
     if let Some(said) = rings_unread_said(served.rings_unread()) {
         say(said);
+    }
+    // `zfs_dirty_data_max` now, for a `cache` volume's floor (M3.8,
+    // items 2 and 4): a bound under the least with it is served all the
+    // same, and said so.
+    if volume_file.policy == Policy::Cache {
+        let now = dirty_data_max_now();
+        if let Some(said) = told_at_start(&mut served, volume_file.size, volume_file.bound, now) {
+            say(said);
+        }
     }
 
     match served.cuts_at_start() {
@@ -1417,10 +1525,14 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     #[cfg(feature = "test-hooks")]
     let mut commands = crate::cut_commands::Commands::new(records.volume_run_dir().to_owned())
         .uploading(uploads.is_some());
+    // A `cache` volume's `zfs_dirty_data_max`, read again as the status
+    // is posted (M3.8, step 2).
+    let cache_volume = volume_file.policy == Policy::Cache;
     let body = {
         let (board, flags, wake) = (board.clone(), flags.clone(), wake.clone());
         let desk = desk.clone();
         queue_body(move |queue| {
+            let mut parameter_read = Instant::now();
             let again = wake.clone();
             // Next to the kernel: the one commit sent with no
             // buffer, for the driver to refuse.
@@ -1437,6 +1549,10 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             // thread lets go of it.
             pumped(pump_for(queue, served, stop_limit), |pump, ended| {
                 answer_if_failed(pump, &flags, &|| again.wake());
+                if cache_volume && parameter_read.elapsed() >= DIRTY_DATA_MAX_EVERY {
+                    parameter_read = Instant::now();
+                    pump.target().set_dirty_data_max(dirty_data_max_now());
+                }
                 post(&board, pump);
                 if !ended {
                     faults(pump, &flags, &mut fail_after);
@@ -2865,6 +2981,167 @@ mod tests {
         let unsynced = parsed("serve --dir /v/a --hold-cuts --no-intent-header-sync");
         let hold = hold_cuts_of(&unsynced, false, path, boot).expect("cuts are held");
         assert!(!hold.intent_header_sync);
+    }
+
+    /// The status carries a `cache` volume's figures as the store gives
+    /// them (M3.8, step 2), the most overshoot included, and those of
+    /// eviction and of the holds, which later steps build, as zeros; a
+    /// `complete` volume's part is all zeros.
+    #[test]
+    fn the_status_carries_the_stores_cache_figures() {
+        let figures = CacheFigures {
+            present_blocks: 1,
+            slots_used: 2,
+            fetches: 3,
+            filled: 4,
+            reads_waited: 5,
+            reads_waiting: 6,
+            taken_up: Default::default(),
+            used_image: 7,
+            used_copies: 8,
+            used_state: 9,
+            bound: 10,
+            dirty_data_max: 11,
+            floor: 12,
+            under_floor: true,
+            overshoot: 13,
+            overshoot_max: 15,
+            reserve: 14,
+        };
+        assert_eq!(
+            cache_shown_of(Some(figures)),
+            status::CacheShown {
+                volume: true,
+                bound: 10,
+                dirty_data_max: 11,
+                floor: 12,
+                under_floor: true,
+                used_image: 7,
+                used_copies: 8,
+                used_state: 9,
+                evictable: 0,
+                overshoot: 13,
+                overshoot_max: 15,
+                past_bound: 0,
+                hold: status::HoldShown::None,
+                writes_held: 0,
+                writes_held_max: 0,
+                held_oldest_ms: 0,
+                fs_free: 0,
+                reserve: 14,
+                present_blocks: 1,
+                slots_used: 2,
+                fetches: 3,
+                filled: 4,
+                reads_waited: 5,
+                reads_waiting: 6,
+            }
+        );
+        assert_eq!(cache_shown_of(None), status::CacheShown::default());
+        assert!(!cache_shown_of(None).volume);
+    }
+
+    /// A `cache` volume's start tells the store `zfs_dirty_data_max`
+    /// as read (M3.8, items 2 and 4), so that the status's first post
+    /// has the value, the floor from it and `cache_under_floor`, and
+    /// gives back the line a start under the floor says. Plant: the
+    /// store not told, so the status shows the value recorded's floor
+    /// and no value now until the queue's thread reads it a second
+    /// later.
+    #[test]
+    fn a_cache_volumes_start_tells_the_store_the_parameter_read() {
+        use skyzfs_local::fetch::FakeFetch;
+        use skyzfs_local::inplace::{create_cache_bounded, lock, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        use skyzfs_local::volume::Bound;
+        const MIB: u64 = 1 << 20;
+        let disk = SimDisk::new(1);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a cache volume..",
+            size_mib: 2,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        let recorded = 64 * MIB;
+        let bound = Bound {
+            bytes: skyzfs_local::inplace::bound::least(2 * MIB, recorded).total(),
+            dirty_data_max: recorded,
+        };
+        create_cache_bounded(&disk, &config, [0xc0; 32], &[], &|_| false, Some(bound))
+            .expect("a cache volume");
+        let mut opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("opens");
+        let (fetch, _control) = FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
+        opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
+        let mut served = opened.start(None).expect("started");
+        let shown = |served: &InPlace<SimDisk>| cache_shown_of(served.cache_figures());
+        assert_eq!(shown(&served).dirty_data_max, 0, "not told yet");
+        // Raised since the creation: the bound is under the floor now.
+        let raised = 2 * recorded;
+        let said = told_at_start(&mut served, 2 * MIB, Some(bound), Some(raised));
+        assert_eq!(said, under_floor_said(2 * MIB, Some(bound), Some(raised)));
+        assert!(said.is_some());
+        let part = shown(&served);
+        assert_eq!(
+            (
+                part.dirty_data_max,
+                part.floor,
+                part.reserve,
+                part.under_floor
+            ),
+            (raised, 3 * raised, 3 * raised, true)
+        );
+        // Not readable: the floor from the value recorded, 0 for now.
+        assert_eq!(told_at_start(&mut served, 2 * MIB, Some(bound), None), None);
+        let part = shown(&served);
+        assert_eq!(
+            (part.dirty_data_max, part.floor, part.under_floor),
+            (0, 3 * recorded, false)
+        );
+    }
+
+    /// A start under the floor (M3.8, item 4): the bound under the least
+    /// bound with `zfs_dirty_data_max` now. The volume serves all the
+    /// same, and one line on the standard error names the bound, the
+    /// least, the floor and both values of the parameter. None where the
+    /// bound is at the least or over it, where the volume is unbounded,
+    /// or where the parameter cannot be read now (the value recorded,
+    /// which the bound was checked against at the creation, stands).
+    #[test]
+    fn a_start_under_the_floor_says_so_naming_the_bound_the_floor_and_both_values() {
+        use skyzfs_local::inplace::bound::least;
+        use skyzfs_local::volume::Bound;
+        let size = 64 << 30;
+        let recorded = 1 << 30;
+        let bytes = least(size, recorded).total();
+        let bound = Some(Bound {
+            bytes,
+            dirty_data_max: recorded,
+        });
+        assert_eq!(under_floor_said(size, bound, Some(recorded)), None);
+        assert_eq!(under_floor_said(size, bound, Some(recorded / 2)), None);
+        assert_eq!(under_floor_said(size, bound, None), None);
+        assert_eq!(under_floor_said(size, None, Some(4 << 30)), None);
+        let raised = recorded * 2;
+        assert_eq!(
+            under_floor_said(size, bound, Some(raised)),
+            Some(format!(
+                "the bound {bytes} is under the least this node allows now, {} bytes: the \
+                 floor {} is 3 x zfs_dirty_data_max {raised} now, in 4 MiB regions \
+                 ({recorded} when the volume was made). The volume is served all the same, \
+                 and its status says so (cache_under_floor 1)",
+                least(size, raised).total(),
+                6u64 << 30,
+            ))
+        );
     }
 
     /// The status carries the store's figures of the header's sync as the

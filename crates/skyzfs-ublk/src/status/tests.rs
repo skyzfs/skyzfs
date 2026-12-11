@@ -102,7 +102,39 @@ fn sample() -> Status {
                 malformed: 72,
                 hung_up: Some(82),
             }),
+            cache: Some(sample_cache()),
         },
+    }
+}
+
+/// A `cache` volume's part, with every field set apart: the held
+/// write's hold is the ENOSPC one.
+fn sample_cache() -> CacheShown {
+    CacheShown {
+        volume: true,
+        bound: 85,
+        dirty_data_max: 86,
+        floor: 87,
+        under_floor: true,
+        used_image: 88,
+        used_copies: 89,
+        used_state: 90,
+        evictable: 91,
+        overshoot: 92,
+        overshoot_max: 93,
+        past_bound: 94,
+        hold: HoldShown::Enospc,
+        writes_held: 95,
+        writes_held_max: 96,
+        held_oldest_ms: 97,
+        fs_free: 98,
+        reserve: 99,
+        present_blocks: 110,
+        slots_used: 111,
+        fetches: 112,
+        filled: 113,
+        reads_waited: 114,
+        reads_waiting: 115,
     }
 }
 
@@ -160,8 +192,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1472);
-    assert_eq!(&bytes[..8], b"SKYZST23");
+    assert_eq!(bytes.len(), 1664);
+    assert_eq!(&bytes[..8], b"SKYZST24");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -250,6 +282,33 @@ fn the_file_has_the_documented_layout() {
         (1448, 83),
         (1456, 84),
         (1464, 2),
+    ]);
+    // A `cache` volume's part (M3.8), each field after the last.
+    fields.extend([
+        (1472, 1),
+        (1480, 85),
+        (1488, 86),
+        (1496, 87),
+        (1504, 1),
+        (1512, 88),
+        (1520, 89),
+        (1528, 90),
+        (1536, 91),
+        (1544, 92),
+        (1552, 93),
+        (1560, 94),
+        (1568, 3),
+        (1576, 95),
+        (1584, 96),
+        (1592, 97),
+        (1600, 98),
+        (1608, 99),
+        (1616, 110),
+        (1624, 111),
+        (1632, 112),
+        (1640, 113),
+        (1648, 114),
+        (1656, 115),
     ]);
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
@@ -357,6 +416,7 @@ fn as_of(version: u32) -> Status {
     status.shown.intent = None;
     status.shown.upload = None;
     status.shown.channel = None;
+    status.shown.cache = None;
     status.counters.stop_left = 0;
     if version < 10 {
         status.counters.commands_aborted = 0;
@@ -444,7 +504,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 16] = [
+    let versions: [(&[u8; 8], usize); 17] = [
+        (b"SKYZST24", 1664),
         (b"SKYZST23", 1472),
         (b"SKYZST22", 1456),
         (b"SKYZST21", 1448),
@@ -639,10 +700,153 @@ fn a_file_of_the_fourteenth_version_is_read_without_the_uploader() {
         .any(|(key, _)| key.starts_with("upload") || key.starts_with("lease")));
 }
 
+/// What a file before the twenty-fourth version does not say: a
+/// `cache` volume's count, bound and holds (M3.8).
+fn without_cache(status: &mut Status) {
+    status.shown.cache = None;
+}
+
+/// A file of the twenty-third version (1472 bytes, `SKYZST23`): this
+/// version's fields up to the eviction, at the same places.
+fn twenty_third_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..1472].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST23");
+    bytes
+}
+
+/// A file of the twenty-third version is still read, without the
+/// `cache` part, and `status` prints none of its lines for it; a
+/// twenty-fourth prints every one, after the channel's, and
+/// `cache_since_cut`, the bytes of the regions the intent map names, on
+/// a `cache` volume only (M3.8, step 2).
+///
+/// Mutants: the fields read from a file of the twenty-third version;
+/// the lines printed for it; a field of the part moved; the order of
+/// the lines; the codes of the hold's words.
+#[test]
+fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
+    let read = decode(&twenty_third_file()).expect("a status");
+    let mut expected = sample();
+    expected.version = 23;
+    without_cache(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "upload_eviction"), Some("stopped"));
+    assert!(
+        !lines.iter().any(|(key, _)| key.starts_with("cache_")),
+        "{lines:?}"
+    );
+
+    let twenty_fourth = decode(&encode(&sample())).expect("a status");
+    assert_eq!(twenty_fourth.version, 24);
+    let lines = lines_of(&twenty_fourth);
+    let keys: Vec<&str> = lines
+        .iter()
+        .map(|(key, _)| *key)
+        .filter(|key| key.starts_with("cache_"))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "cache_volume",
+            "cache_bound",
+            "cache_dirty_data_max",
+            "cache_floor",
+            "cache_under_floor",
+            "cache_used_image",
+            "cache_used_copies",
+            "cache_used_state",
+            "cache_evictable",
+            "cache_overshoot",
+            "cache_overshoot_max",
+            "cache_past_bound",
+            "cache_hold",
+            "cache_writes_held",
+            "cache_writes_held_max",
+            "cache_held_oldest_ms",
+            "cache_fs_free",
+            "cache_reserve",
+            "cache_present_blocks",
+            "cache_slots_used",
+            "cache_fetches",
+            "cache_filled",
+            "cache_reads_waited",
+            "cache_reads_waiting",
+            "cache_since_cut",
+        ]
+    );
+    for (key, said) in [
+        ("cache_volume", "1"),
+        ("cache_bound", "85"),
+        ("cache_dirty_data_max", "86"),
+        ("cache_floor", "87"),
+        ("cache_under_floor", "1"),
+        ("cache_used_image", "88"),
+        ("cache_used_copies", "89"),
+        ("cache_used_state", "90"),
+        ("cache_evictable", "91"),
+        ("cache_overshoot", "92"),
+        ("cache_overshoot_max", "93"),
+        ("cache_past_bound", "94"),
+        ("cache_hold", "enospc"),
+        ("cache_writes_held", "95"),
+        ("cache_writes_held_max", "96"),
+        ("cache_held_oldest_ms", "97"),
+        ("cache_fs_free", "98"),
+        ("cache_reserve", "99"),
+        ("cache_present_blocks", "110"),
+        ("cache_slots_used", "111"),
+        ("cache_fetches", "112"),
+        ("cache_filled", "113"),
+        ("cache_reads_waited", "114"),
+        ("cache_reads_waiting", "115"),
+        // The intent map's 36 regions named, of 34 bytes each.
+        ("cache_since_cut", "1224"),
+    ] {
+        assert_eq!(value(&lines, key), Some(said), "{key}");
+    }
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    assert_eq!(at("cache_volume"), at("control_hung_up") + 1);
+    assert_eq!(at("pid"), at("cache_since_cut") + 1);
+
+    // A `complete` volume's daemon writes zeros, and no line of the
+    // regions since the cut.
+    let mut complete = sample();
+    complete.shown.cache = Some(CacheShown::default());
+    let lines = lines_of(&decode(&encode(&complete)).expect("a status"));
+    assert_eq!(value(&lines, "cache_volume"), Some("0"));
+    assert_eq!(value(&lines, "cache_under_floor"), Some("0"));
+    assert_eq!(value(&lines, "cache_hold"), Some("none"));
+    assert_eq!(value(&lines, "cache_since_cut"), None);
+
+    for (hold, code, said) in [
+        (HoldShown::None, 0, "none"),
+        (HoldShown::Bound, 1, "bound"),
+        (HoldShown::FreeSpace, 2, "free_space"),
+        (HoldShown::Enospc, 3, "enospc"),
+    ] {
+        assert_eq!(hold.code(), code);
+        assert_eq!(HoldShown::of(code), hold);
+        assert_eq!(hold.said(), said);
+    }
+    assert_eq!(HoldShown::of(4), HoldShown::Unsaid);
+}
+
 /// What a file before the twenty-third version does not say: the
 /// times a `cache` volume's base was advanced and whether its eviction
-/// may go on (M3.1c).
+/// may go on (M3.1c), and what a file before the twenty-fourth does not
+/// say.
 fn without_base_or_eviction(status: &mut Status) {
+    without_cache(status);
     if let Some(upload) = &mut status.shown.upload {
         upload.figures.bases_advanced = None;
         upload.figures.eviction = None;
@@ -687,7 +891,7 @@ fn a_file_of_the_twenty_second_version_is_read_without_the_base_or_the_eviction(
     assert_eq!(value(&lines, "upload_bases_advanced"), None);
     assert_eq!(value(&lines, "upload_eviction"), None);
 
-    let twenty_third = decode(&encode(&sample())).expect("a status");
+    let twenty_third = decode(&twenty_third_file()).expect("a status");
     assert_eq!(twenty_third.version, 23);
     let lines = lines_of(&twenty_third);
     assert_eq!(value(&lines, "upload_bases_advanced"), Some("84"));
@@ -1571,6 +1775,7 @@ fn a_file_of_the_twelfth_version_is_read_without_held_cuts() {
     expected.shown.channel = None;
     expected.shown.held = None;
     expected.shown.intent = None;
+    expected.shown.cache = None;
     expected.counters.stop_left = 0;
     assert_eq!(read, expected);
     let lines = report(
@@ -1685,6 +1890,7 @@ fn a_file_of_the_eleventh_version_is_read_without_whether_the_cut_opens_as_itsel
     expected.shown.channel = None;
     expected.shown.held = None;
     expected.shown.intent = None;
+    expected.shown.cache = None;
     expected.counters.stop_left = 0;
     if let Some(CutsShown {
         newest: Some(cut), ..
@@ -2201,6 +2407,31 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "control_peer",
             "control_malformed",
             "control_hung_up",
+            "cache_volume",
+            "cache_bound",
+            "cache_dirty_data_max",
+            "cache_floor",
+            "cache_under_floor",
+            "cache_used_image",
+            "cache_used_copies",
+            "cache_used_state",
+            "cache_evictable",
+            "cache_overshoot",
+            "cache_overshoot_max",
+            "cache_past_bound",
+            "cache_hold",
+            "cache_writes_held",
+            "cache_writes_held_max",
+            "cache_held_oldest_ms",
+            "cache_fs_free",
+            "cache_reserve",
+            "cache_present_blocks",
+            "cache_slots_used",
+            "cache_fetches",
+            "cache_filled",
+            "cache_reads_waited",
+            "cache_reads_waiting",
+            "cache_since_cut",
             "pid",
             "counters"
         ]
@@ -2611,7 +2842,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twenty_third = encode(&sample()).to_vec();
+    let mut twenty_fourth = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -2629,6 +2860,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("21", b"SKYZST21"),
         ("22", b"SKYZST22"),
         ("23", b"SKYZST23"),
+        ("24", b"SKYZST24"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -2646,7 +2878,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "20" => twentieth_file(),
             "21" => twenty_first_file(),
             "22" => twenty_second_file(),
-            _ => std::mem::take(&mut twenty_third),
+            "23" => twenty_third_file(),
+            _ => std::mem::take(&mut twenty_fourth),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -2661,7 +2894,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 23);
+    assert_eq!(VERSION, 24);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.

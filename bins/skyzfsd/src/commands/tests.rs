@@ -2299,9 +2299,12 @@ fn other_bound(dir: &Path, recorded: &str, given: &str) -> String {
 /// #241): its volume is found as the same command left it, and its
 /// volume file is not changed. The bound is the bytes given: a node
 /// whose `zfs_dirty_data_max` changed since keeps the parameter the
-/// volume file recorded. The place is not the real one here: the run
-/// again with the parameter raised over the bound's least, through the
-/// real place, is the clone module's
+/// volume file recorded, and one whose parameter cannot be read now
+/// (the module not loaded) needs none: the parameter is read only where
+/// a new volume would be made (a new clone, or one cut off before its
+/// volume, which still refuse with exit 1 without it). The place is not
+/// the real one here: the run again with the parameter raised over the
+/// bound's least, through the real place, is the clone module's
 /// `a_bounded_clone_run_again_after_dirty_data_max_was_raised_is_done_as_it_was`.
 #[test]
 fn a_bounded_clone_run_again_with_its_bound_is_done_and_keeps_its_volume_file() {
@@ -2312,7 +2315,8 @@ fn a_bounded_clone_run_again_with_its_bound_is_done_and_keeps_its_volume_file() 
     let before = files_in(&dir);
     let doubled = keep.path().join("doubled");
     std::fs::write(&doubled, b"2147483648\n").expect("written");
-    for file in [&file, &doubled] {
+    let absent = keep.path().join("no-zfs-module-here");
+    for file in [&file, &doubled, &absent] {
         let manifest = keep.path().join("manifest");
         let again = clone_again_with(&asked, file, Some(LEAST_8_MIB), &manifest);
         assert_eq!(again.exit, Exit::Done, "{}", again.err);
@@ -2387,6 +2391,27 @@ fn a_clone_cut_off_before_its_volume_takes_the_bound_given_again() {
         ..cloning(&dir, &run_dir, None)
     };
     clone_cut_off_at(&asked, *b"0123456789abcdef", CLONE_SIZE, Step::Record);
+    assert!(!dir.join(skyzfs_local::volume::VOLUME_NAME).exists());
+    // Its volume is still to be made, so the parameter is needed: one
+    // that cannot be read refuses the run with exit 1, before the place.
+    let absent = keep.path().join("no-zfs-module-here");
+    let refused = clone_with(
+        &Cloning {
+            dirty_data_max: absent.clone(),
+            ..asked.clone()
+        },
+        *b"fedcba9876543210",
+        Some(BOOT),
+        not_placed,
+        |_, _| panic!("the file remote was written"),
+        |_| {},
+    );
+    assert_eq!(refused.exit, Exit::Error, "{refused:?}");
+    assert!(
+        refused.err.contains(&absent.display().to_string()),
+        "{}",
+        refused.err
+    );
     assert!(!dir.join(skyzfs_local::volume::VOLUME_NAME).exists());
     let given = LEAST_8_MIB + (4 << 20);
     let again = clone_with(

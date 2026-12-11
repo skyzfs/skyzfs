@@ -324,16 +324,19 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       this node's flash it may hold, its image, the copies of held cuts
       and its state together. It is recorded in DIR with the node's
       zfs_dirty_data_max, read from
-      /sys/module/zfs/parameters/zfs_dirty_data_max (a clone with
-      --bound refuses with status 1, naming that file, where it cannot
-      be read). BYTES must be at least the least this node allows for
-      the clone's size: 3 x zfs_dirty_data_max rounded up to whole
-      4 MiB regions, the copies' bound, the state's files and the
-      labels' 1 MiB. A bound under it is refused, once the snapshot's
-      size is read and before anything is pinned or made, with status 2
-      and the least in words. This version only records the bound: the
-      volume is served as one with no bound. Without --bound the volume
-      has none, and zfs_dirty_data_max is not read.
+      /sys/module/zfs/parameters/zfs_dirty_data_max where the volume is
+      to be made (a clone with --bound then refuses with status 1,
+      naming that file, where it cannot be read; a run again that finds
+      its volume reads nothing). BYTES must be at least the least this
+      node allows for the clone's size: 3 x zfs_dirty_data_max rounded
+      up to whole 4 MiB regions, the copies' bound, the state's files
+      and the labels' 1 MiB. A bound under it is refused, once the
+      snapshot's size is read and before anything is pinned or made,
+      with status 2 and the least in words. This version records the
+      bound, and status shows it with what the volume holds (its cache_
+      lines), but nothing is evicted: the volume is served as one with
+      no bound. Without --bound the volume has none, and
+      zfs_dirty_data_max is not read.
 
   skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]
       Delete the clone NAME of the volume SOURCE in object storage: its

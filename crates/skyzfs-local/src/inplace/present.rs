@@ -140,8 +140,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use skyzfs_blk::Buf;
+use skyzfs_blk::{Buf, BLOCK_SIZE};
 
+use super::bound::CHUNK_COUNTED;
 use super::intent::Base as CommittedCut;
 use super::Mutants;
 
@@ -382,6 +383,12 @@ pub(crate) struct PresentMap {
     unsynced: BTreeMap<u64, u64>,
     /// The copies the sync under way covers.
     syncing: Option<BTreeMap<u64, u64>>,
+    /// The blocks present, kept as the marks change.
+    present: u64,
+    /// N3's count of the image, kept as the marks change: each slot in
+    /// use its present bytes and at least [`CHUNK_COUNTED`] bytes
+    /// ([`PresentMap::used`]).
+    used: u64,
     mutants: Mutants,
 }
 
@@ -408,8 +415,41 @@ impl PresentMap {
             copies: vec![Copies::default(); shape.pages() as usize],
             unsynced: BTreeMap::new(),
             syncing: None,
+            present: 0,
+            used: 0,
             mutants,
         }
+    }
+
+    /// Slot `index`'s blocks present and its share of N3's count: its
+    /// present bytes and at least [`CHUNK_COUNTED`] where it is in use,
+    /// nothing where it is free.
+    fn slot_count(&self, index: usize) -> (u64, u64) {
+        let slot = &self.slots[index];
+        if slot.chunk == FREE {
+            return (0, 0);
+        }
+        let blocks: u64 = (0..WORDS)
+            .map(|w| u64::from((slot.firm[w] | slot.tentative[w]).count_ones()))
+            .sum();
+        (blocks, (blocks * BLOCK_SIZE).max(CHUNK_COUNTED))
+    }
+
+    /// Take slot `index`'s count, `before` a change of it, out of the
+    /// map's, and put its count now in.
+    fn recount(&mut self, index: usize, before: (u64, u64)) {
+        let (blocks, used) = self.slot_count(index);
+        self.present = self.present - before.0 + blocks;
+        self.used = self.used - before.1 + used;
+    }
+
+    /// N3's count of the image (M3 notes, "M3.8: design note", item 1,
+    /// point 1): each chunk with a slot counts its present bytes and at
+    /// least [`CHUNK_COUNTED`], whatever the image's file holds on disk
+    /// (a chunk filled in part may hold a whole file-system block or
+    /// none).
+    pub(crate) fn used(&self) -> u64 {
+        self.used
     }
 
     /// The map in `bytes`, the whole file as read, checked against
@@ -578,10 +618,12 @@ impl PresentMap {
                 map.tentative.insert(index);
             }
         }
+        for index in 0..map.slots.len() {
+            map.recount(index, (0, 0));
+        }
         Ok(map)
     }
 
-    #[cfg(test)]
     pub(crate) fn shape(&self) -> Shape {
         self.shape
     }
@@ -663,6 +705,7 @@ impl PresentMap {
         }
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for index in std::mem::take(&mut self.tentative) {
+            let before = self.slot_count(index);
             let slot = &mut self.slots[index];
             let chunk = slot.chunk;
             for bit in 0..CHUNK_BLOCKS {
@@ -678,8 +721,33 @@ impl PresentMap {
             slot.tentative = [0; WORDS];
             self.dirty.insert(index as u64 / SLOTS_PER_PAGE + 1);
             self.free_if_empty(index);
+            self.recount(index, before);
         }
         TakeUp::OtherBoot(runs)
+    }
+
+    /// Clear the marks of blocks `first..first + count` in memory, as
+    /// M3.8's eviction will (step 4), for the tests of what a fall of
+    /// the count does before eviction exists. Nothing is written.
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self, first: u64, count: u64) {
+        let end = first.saturating_add(count).min(self.shape.blocks);
+        for block in first..end {
+            let chunk = block / CHUNK_BLOCKS;
+            let Some(&index) = self.by_chunk.get(&chunk) else {
+                continue;
+            };
+            let before = self.slot_count(index);
+            let (word, mask) = place(block % CHUNK_BLOCKS);
+            let slot = &mut self.slots[index];
+            slot.firm[word] &= !mask;
+            slot.tentative[word] &= !mask;
+            self.free_if_empty(index);
+            if self.slots[index].chunk == FREE {
+                self.tentative.remove(&index);
+            }
+            self.recount(index, before);
+        }
     }
 
     /// Give slot `index` back if it holds no mark.
@@ -731,17 +799,7 @@ impl PresentMap {
 
     /// How many blocks are present, and how many slots are in use.
     pub(crate) fn figures(&self) -> (u64, u64) {
-        let blocks = self
-            .by_chunk
-            .values()
-            .map(|&index| {
-                let slot = &self.slots[index];
-                (0..WORDS)
-                    .map(|w| u64::from((slot.firm[w] | slot.tentative[w]).count_ones()))
-                    .sum::<u64>()
-            })
-            .sum();
-        (blocks, self.by_chunk.len() as u64)
+        (self.present, self.by_chunk.len() as u64)
     }
 
     /// Mark blocks `first..first + count` present, tentative: their data
@@ -770,15 +828,15 @@ impl PresentMap {
         }
         let mut changed = false;
         for chunk in chunks {
-            let index = match self.by_chunk.get(&chunk) {
-                Some(&index) => index,
+            let (index, before) = match self.by_chunk.get(&chunk) {
+                Some(&index) => (index, self.slot_count(index)),
                 None => {
                     let Some(index) = self.free_slot(chunk) else {
                         return Err(Full { chunk });
                     };
                     self.slots[index].chunk = chunk;
                     self.by_chunk.insert(chunk, index);
-                    index
+                    (index, (0, 0))
                 }
             };
             let from = first.max(chunk * CHUNK_BLOCKS) - chunk * CHUNK_BLOCKS;
@@ -792,6 +850,7 @@ impl PresentMap {
                     touched = true;
                 }
             }
+            self.recount(index, before);
             if touched {
                 changed = true;
                 self.tentative.insert(index);

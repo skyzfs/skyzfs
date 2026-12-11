@@ -93,6 +93,8 @@ pub(crate) struct CacheStart<F> {
     pub(crate) boot: [u8; 16],
     /// The read-ahead window, in blocks ([`super::OpenOptions::read_ahead`]).
     pub(crate) read_ahead: u64,
+    /// The bound the volume file records (M3.8); `None`: unbounded.
+    pub(crate) bound: Option<crate::volume::Bound>,
 }
 
 /// The channel's reads kept waiting for absent blocks, at most.
@@ -145,6 +147,8 @@ pub(crate) struct Cache<F> {
     /// false until a check found head descending from the base. M3.8's
     /// eviction reads it.
     eviction_allowed: bool,
+    /// The bound the volume file records (M3.8); `None`: unbounded.
+    bound: Option<crate::volume::Bound>,
     pub(crate) figures: CacheFigures,
 }
 
@@ -197,6 +201,44 @@ pub struct CacheFigures {
     /// What the start did with the marks: tentative marks made firm in
     /// the same boot, or blocks dropped in another.
     pub taken_up: TakenUp,
+    /// N3's count of the image (M3 notes, "M3.8: design note", item 1,
+    /// point 1): each chunk with a slot of the present map its present
+    /// bytes and at least [`super::bound::CHUNK_COUNTED`]; not the
+    /// image's size on disk.
+    pub used_image: u64,
+    /// N3's count of the copies of held cuts: `copies.img` as it is, its
+    /// length, which a release does not shorten (its slots are taken
+    /// again by later copies). A start that holds no cuts counts the
+    /// file it finds, which it does not use.
+    pub used_copies: u64,
+    /// N3's count of the state: `present.map` and `intent.map` at their
+    /// lengths (a start that holds no cuts counts the `intent.map` it
+    /// finds), and the small files at the least bound's allowance for
+    /// them ([`super::bound::SMALL_FILES`], a fixed 64 KiB, not their
+    /// sizes).
+    pub used_state: u64,
+    /// The bound the volume file records; 0 unbounded.
+    pub bound: u64,
+    /// `zfs_dirty_data_max` as `serve` last told it
+    /// ([`InPlace::set_dirty_data_max`]); 0 not readable, or not told.
+    pub dirty_data_max: u64,
+    /// The floor *F* ([`super::bound::floor`]) from that value, or from
+    /// the one the volume file recorded where none is readable; 0 on an
+    /// unbounded volume while none is.
+    pub floor: u64,
+    /// Whether the bound is under the least bound
+    /// ([`super::bound::least`]) with the floor now: the volume serves
+    /// all the same (item 4). Never on an unbounded volume.
+    pub under_floor: bool,
+    /// Used (the three counts above together) less the bound, where
+    /// above 0; 0 on an unbounded volume.
+    pub overshoot: u64,
+    /// The most overshoot since this store started: kept at each change
+    /// that can raise it (a mark, a write of copies, the start), so that
+    /// a fall of the overshoot leaves it.
+    pub overshoot_max: u64,
+    /// The reserve: the floor (item 1, point 5).
+    pub reserve: u64,
 }
 
 /// What the start did with the marks it found.
@@ -214,7 +256,13 @@ pub enum TakenUp {
 }
 
 impl<F> Cache<F> {
-    pub(crate) fn new(map: PresentMap, file: F, fetch: Box<dyn Fetch>, read_ahead: u64) -> Self {
+    pub(crate) fn new(
+        map: PresentMap,
+        file: F,
+        fetch: Box<dyn Fetch>,
+        read_ahead: u64,
+        bound: Option<crate::volume::Bound>,
+    ) -> Self {
         Self {
             map,
             file,
@@ -228,6 +276,7 @@ impl<F> Cache<F> {
             header: HeaderJob::Idle,
             flush_waits: false,
             eviction_allowed: false,
+            bound,
             figures: CacheFigures::default(),
         }
     }
@@ -258,6 +307,70 @@ fn blocks(offset: u64, len: u64) -> (u64, u64) {
 }
 
 impl<D: Dir> InPlace<D> {
+    /// `zfs_dirty_data_max` as `serve` has just read it (M3 notes,
+    /// "M3.8: design note", items 2 and 4): `None` where it cannot be
+    /// read (the module not loaded). The floor, the reserve and whether
+    /// the bound is under the least bound come from it, or, where it is
+    /// `None`, from the value the volume file recorded at the creation
+    /// (Q6). `serve` reads it at the start and as the status is posted
+    /// (M3.8, step 2; the free-space timer is a later step's).
+    pub fn set_dirty_data_max(&mut self, now: Option<u64>) {
+        self.dirty_data_max = now;
+    }
+
+    /// N3's count of a `cache` volume by kind, the image's, the
+    /// copies' and the state's (M3 notes, "M3.8: design note", item 1,
+    /// point 1); `None` for a `complete` one.
+    fn used_by_kind(&self) -> Option<(u64, u64, u64)> {
+        let cache = self.cache.as_ref()?;
+        let intent = self
+            .intent
+            .as_ref()
+            .map_or(self.intent_len_found, |intent| {
+                intent.map.shape().file_len()
+            });
+        let state = cache.map.shape().file_len() + intent + super::bound::SMALL_FILES;
+        Some((cache.map.used(), self.copies_len, state))
+    }
+
+    /// Used less the bound, where above 0; 0 on an unbounded volume.
+    fn overshoot(&self) -> u64 {
+        let Some(cache) = &self.cache else {
+            return 0;
+        };
+        match (cache.bound, self.used_by_kind()) {
+            (Some(bound), Some((image, copies, state))) => {
+                (image + copies + state).saturating_sub(bound.bytes)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Raise the most overshoot since the start
+    /// ([`CacheFigures::overshoot_max`]) to the overshoot now. Called
+    /// wherever the count may have grown: at the start, after a mark,
+    /// and after the copies of a change.
+    pub(super) fn note_overshoot(&mut self) {
+        let now = self.overshoot();
+        if let Some(cache) = &mut self.cache {
+            cache.figures.overshoot_max = cache.figures.overshoot_max.max(now);
+        }
+    }
+
+    /// A `cache` volume's start that holds no cuts counts the copies
+    /// file and the intent map it finds (`serve
+    /// --serve-without-upload`): a start that holds cuts left them, and
+    /// they take room on the disk though this one does not use them. A
+    /// file that is not there, or whose length cannot be read, counts 0.
+    pub(super) fn count_files_found(&mut self) {
+        if self.cache.is_none() {
+            return;
+        }
+        let len = |name: &str| self.dir.open(name).and_then(|file| file.len()).unwrap_or(0);
+        self.copies_len = len(super::COPIES_NAME);
+        self.intent_len_found = len(super::intent::INTENT_NAME);
+    }
+
     /// Whether `len` bytes at `offset` have a block that is absent: a
     /// read of them waits for a fetch.
     pub(super) fn absent(&self, offset: u64, len: u64) -> bool {
@@ -585,6 +698,7 @@ impl<D: Dir> InPlace<D> {
             Err(full) => Err(io::Error::other(full.to_string())),
             Ok(_) => write_pages(cache, direct),
         };
+        self.note_overshoot();
         if written.is_err() {
             self.fail();
             self.settle_failed();
@@ -1096,13 +1210,45 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// The figures of a `cache` volume; `None` for a `complete` one.
+    /// Each is kept as it changes or read off what is kept, so that
+    /// this costs nothing in proportion to the volume: the status takes
+    /// it at every turn of the queue.
     pub fn cache_figures(&self) -> Option<CacheFigures> {
+        let (used_image, used_copies, used_state) = self.used_by_kind()?;
+        let overshoot = self.overshoot();
         self.cache.as_ref().map(|cache| {
             let (present_blocks, slots_used) = cache.map.figures();
+            // The value now, else the one recorded (Q6); an unbounded
+            // volume recorded none.
+            let parameter = self
+                .dirty_data_max
+                .or(cache.bound.map(|bound| bound.dirty_data_max));
+            let floor = parameter.map_or(0, super::bound::floor);
+            let size = self.geometry.size_bytes();
+            let (bound, under_floor) = match cache.bound {
+                Some(bound) => (
+                    bound.bytes,
+                    parameter.is_some_and(|parameter| {
+                        bound.bytes < super::bound::least(size, parameter).total()
+                    }),
+                ),
+                None => (0, false),
+            };
             CacheFigures {
                 present_blocks,
                 slots_used,
                 reads_waiting: cache.reads.len() as u64,
+                used_image,
+                used_copies,
+                used_state,
+                bound,
+                dirty_data_max: self.dirty_data_max.unwrap_or(0),
+                floor,
+                under_floor,
+                overshoot,
+                // The reserve is the floor, for both policies (item 1,
+                // point 5, and Q2).
+                reserve: floor,
                 ..cache.figures
             }
         })

@@ -10,9 +10,10 @@
 //! file it read (Q6); where the bound is under the least, with exit 2
 //! (`Exit::Usage`: nothing was done) and [`under_least`]'s words. Both
 //! come before anything is made: no directory, no pin, nothing written
-//! in object storage. A bounded volume is only recorded in this step:
-//! its volume file (version 3) holds the bound and the parameter read
-//! ([`Bound`]); it is served as an unbounded one.
+//! in object storage. A bounded volume's volume file (version 3) holds
+//! the bound and the parameter read ([`Bound`]); the status shows the
+//! bound beside N3's count (M3.8, step 2), and nothing is evicted before
+//! M3.8's step 4: it is served as an unbounded one.
 
 use std::path::Path;
 

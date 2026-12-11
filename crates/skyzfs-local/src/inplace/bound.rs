@@ -41,6 +41,12 @@ pub const LABELS: u64 = 1 << 20;
 /// one 4 KiB block each. Each is well under a block.
 pub const SMALL_FILES: u64 = 16 * 4096;
 
+/// N3's count gives each chunk of the image that has a slot of the
+/// present map at least this many bytes, whatever few blocks it holds
+/// (M3 notes, "M3.8: design note", item 1, point 1), so that the slots
+/// cannot run out before the bytes do: 256 KiB, a quarter of a chunk.
+pub const CHUNK_COUNTED: u64 = 256 << 10;
+
 /// The floor *F* for a node whose `zfs_dirty_data_max` is
 /// `dirty_data_max` bytes: [`FLOOR_MULTIPLE`] times it, rounded up to
 /// whole [`FLOOR_REGION`]s. It does not wrap: a parameter so large that
