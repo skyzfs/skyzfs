@@ -1518,6 +1518,42 @@ fn a_publish_s_age_is_read_on_the_clock_that_does_not_step_in_its_process() {
     );
 }
 
+/// On a module whose `zfs_deadman_failmode` is not `wait` (`panic`
+/// included), or with `kernel.hung_task_panic` set, the agent works on
+/// no volume (M3.8, step 3): its publish is refused at the premise,
+/// with the words, and takes nothing. With `wait` and no hung-task
+/// panic it publishes. Mutants: `panic` accepted; `hung_task_panic`
+/// ignored; either read and not checked.
+#[test]
+fn the_agent_refuses_a_node_where_a_held_write_would_end_it() {
+    let refused = [
+        ("panic", false, zfs::Refusal::Failmode("panic".into())),
+        ("continue", false, zfs::Refusal::Failmode("continue".into())),
+        ("wait", true, zfs::Refusal::HungTaskPanic),
+    ];
+    for (failmode, hung_task_panic, refusal) in refused {
+        let world = World::new(Mode::Busy);
+        world.borrow_mut().failmode = failmode.into();
+        world.borrow_mut().hung_task_panic = hung_task_panic;
+        let keep = MemKeep::default();
+        let mut agent = agent(&world, &keep);
+        match agent.begin() {
+            Err(Error::Premise(got)) => assert_eq!(got, refusal, "{failmode}"),
+            other => panic!("{failmode} {hung_task_panic}: {other:?}"),
+        }
+        let world = world.borrow();
+        assert!(world.programs.is_empty(), "{failmode}");
+        assert!(world.refs.is_empty(), "{failmode}");
+        assert!(keep.0.borrow().record.is_none(), "{failmode}");
+    }
+    let world = World::new(Mode::Busy);
+    let keep = MemKeep::default();
+    let mut agent = agent(&world, &keep);
+    agent
+        .begin()
+        .expect("begun with wait and no hung-task panic");
+}
+
 /// A refused premise takes nothing and publishes nothing.
 #[test]
 fn a_pool_refused_its_premise_gets_no_snapshot() {
@@ -4663,6 +4699,12 @@ impl Zfs for ThroughCli {
     fn nocacheflush(&mut self) -> Result<bool, ZfsError> {
         self.0.nocacheflush()
     }
+    fn deadman_failmode(&mut self) -> Result<String, ZfsError> {
+        self.0.deadman_failmode()
+    }
+    fn hung_task_panic(&mut self) -> Result<bool, ZfsError> {
+        self.0.hung_task_panic()
+    }
     fn count(&mut self, pool: &str) -> Result<u64, ZfsError> {
         self.0.count(pool)
     }
@@ -4825,6 +4867,12 @@ impl Zfs for DestroyedBetween {
     }
     fn nocacheflush(&mut self) -> Result<bool, ZfsError> {
         self.zfs.nocacheflush()
+    }
+    fn deadman_failmode(&mut self) -> Result<String, ZfsError> {
+        self.zfs.deadman_failmode()
+    }
+    fn hung_task_panic(&mut self) -> Result<bool, ZfsError> {
+        self.zfs.hung_task_panic()
     }
     fn count(&mut self, pool: &str) -> Result<u64, ZfsError> {
         self.zfs.count(pool)

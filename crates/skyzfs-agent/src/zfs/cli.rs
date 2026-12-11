@@ -17,6 +17,10 @@
 //!   is asked, and its `no such pool` gives [`ZfsError::NoPool`].
 //! - [`Zfs::nocacheflush`]: the module parameter's file,
 //!   [`NOCACHEFLUSH`].
+//! - [`Zfs::deadman_failmode`] and [`Zfs::hung_task_panic`]: the module
+//!   parameter's file, [`DEADMAN_FAILMODE`], and the kernel's setting,
+//!   [`HUNG_TASK_PANIC`] (a kernel without that file has no hung-task
+//!   panic).
 //! - [`Zfs::snapshot`]: `zfs snapshot -r POOL@T` ("The take", below).
 //! - [`Zfs::members`]: a read-only channel program (`zfs program -n
 //!   -j`), `members.lua`, beside this file, on its standard input.
@@ -368,6 +372,13 @@ use crate::record::Member;
 
 /// The module parameter that says whether ZFS sends cache flushes.
 pub const NOCACHEFLUSH: &str = "/sys/module/zfs/parameters/zfs_nocacheflush";
+
+/// The module parameter that says what ZFS does with I/O that its
+/// deadman finds hung: `wait`, `continue` or `panic`.
+pub const DEADMAN_FAILMODE: &str = "/sys/module/zfs/parameters/zfs_deadman_failmode";
+
+/// The kernel's setting that panics the node at a hung task.
+pub const HUNG_TASK_PANIC: &str = "/proc/sys/kernel/hung_task_panic";
 
 /// The directory of the kernel's statistics of each imported pool, one
 /// directory a pool ([`Zfs::pool_state`] reads `POOL/state` there).
@@ -1423,6 +1434,30 @@ impl<H: Host> Zfs for ZfsCli<H> {
             Ok(n) => Ok(n != 0),
             Err(_) => Err(ZfsError::Other(format!(
                 "{NOCACHEFLUSH}: `{}` is not a number",
+                text.trim()
+            ))),
+        }
+    }
+
+    fn deadman_failmode(&mut self) -> Result<String, ZfsError> {
+        let bytes = self
+            .host
+            .read(Path::new(DEADMAN_FAILMODE))
+            .map_err(|e| ZfsError::Other(format!("{DEADMAN_FAILMODE}: {e}")))?;
+        Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+    }
+
+    fn hung_task_panic(&mut self) -> Result<bool, ZfsError> {
+        let bytes = match self.host.read(Path::new(HUNG_TASK_PANIC)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(ZfsError::Other(format!("{HUNG_TASK_PANIC}: {e}"))),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        match text.trim().parse::<i64>() {
+            Ok(n) => Ok(n != 0),
+            Err(_) => Err(ZfsError::Other(format!(
+                "{HUNG_TASK_PANIC}: `{}` is not a number",
                 text.trim()
             ))),
         }

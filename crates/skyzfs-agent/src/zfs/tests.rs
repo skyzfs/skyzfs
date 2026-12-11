@@ -222,3 +222,35 @@ fn a_pool_is_one_leaf_disk_on_the_volume_and_nothing_else_it_must_not_be() {
         );
     }
 }
+
+/// A write the daemon holds for space (M3.8) is held without limit: the
+/// agent works on no volume of a module whose `zfs_deadman_failmode` is
+/// anything but `wait`, `panic` and `continue` alike, nor with
+/// `kernel.hung_task_panic` set (M3 notes, "M3.8: design note", item 1,
+/// point 7). Mutants: `panic` accepted; `continue` accepted;
+/// `hung_task_panic` ignored.
+#[test]
+fn a_held_write_is_safe_only_with_failmode_wait_and_no_hung_task_panic() {
+    assert_eq!(holds_safe("wait", false), Ok(()));
+    assert_eq!(holds_safe("wait\n", false), Ok(()));
+    for mode in ["panic", "continue", "", "WAIT"] {
+        assert_eq!(
+            holds_safe(mode, false),
+            Err(Refusal::Failmode(mode.trim().to_owned())),
+            "{mode}"
+        );
+    }
+    assert_eq!(holds_safe("wait", true), Err(Refusal::HungTaskPanic));
+    // The failmode first, where both refuse.
+    assert_eq!(
+        holds_safe("panic", true),
+        Err(Refusal::Failmode("panic".into()))
+    );
+    let said = Refusal::Failmode("panic".into()).to_string();
+    assert!(
+        said.contains("zfs_deadman_failmode is `panic`, not `wait`"),
+        "{said}"
+    );
+    let said = Refusal::HungTaskPanic.to_string();
+    assert!(said.contains("kernel.hung_task_panic is set"), "{said}");
+}

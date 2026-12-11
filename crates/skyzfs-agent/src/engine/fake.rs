@@ -545,6 +545,12 @@ pub struct World {
     /// The device's number as the daemon's adapter reads it, where it is
     /// not [`DEVICE`] (a new device after a restart; M2.7c).
     pub device_now: Option<u64>,
+    /// `zfs_deadman_failmode` ([`Zfs::deadman_failmode`]): `wait`
+    /// unless a test sets another.
+    pub failmode: String,
+    /// `kernel.hung_task_panic` ([`Zfs::hung_task_panic`]): unset unless
+    /// a test sets it.
+    pub hung_task_panic: bool,
     abandon_next: bool,
     err_low_next: bool,
     erred_low: bool,
@@ -559,6 +565,8 @@ impl World {
             now_ms: EPOCH_MS,
             mode,
             pool: None,
+            failmode: "wait".into(),
+            hung_task_panic: false,
             daemon: FakeDaemonState::new([0xa1; 16], [0x5e; 16], 0, Vec::new()),
             refs: BTreeMap::new(),
             commits: BTreeMap::new(),
@@ -1553,6 +1561,14 @@ impl Zfs for FakeZfs {
 
     fn nocacheflush(&mut self) -> Result<bool, ZfsError> {
         Ok(false)
+    }
+
+    fn deadman_failmode(&mut self) -> Result<String, ZfsError> {
+        Ok(self.0.borrow().failmode.clone())
+    }
+
+    fn hung_task_panic(&mut self) -> Result<bool, ZfsError> {
+        Ok(self.0.borrow().hung_task_panic)
     }
 
     fn count(&mut self, pool: &str) -> Result<u64, ZfsError> {
