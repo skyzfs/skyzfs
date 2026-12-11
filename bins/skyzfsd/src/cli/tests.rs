@@ -76,6 +76,8 @@ fn create_takes_a_directory_and_a_size_in_bytes() {
         zero_fill: false,
         remote: None,
         cache_of_head: false,
+        bound: None,
+        dirty_data_max: crate::bound::DIRTY_DATA_MAX.into(),
     });
     assert_eq!(plain("create --dir /v/a --size 67108864"), Ok(want.clone()));
     assert_eq!(plain("create --size=67108864 --dir=/v/a"), Ok(want));
@@ -1116,9 +1118,15 @@ fn clone_takes_a_place_a_source_and_a_snapshot() {
                     id: crate::remote::volume_id("pg-1"),
                     snapshot: "t.1".into(),
                     without_manifest: false,
+                    bound: None,
                 }
             );
             assert_eq!(cloning.manifest_out, None);
+            assert_eq!(cloning.bound, None);
+            assert_eq!(
+                cloning.dirty_data_max,
+                Path::new("/sys/module/zfs/parameters/zfs_dirty_data_max")
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -1215,7 +1223,64 @@ fn create_cache_of_head_needs_a_place_and_no_pattern() {
             "{refused}"
         );
     }
-    assert!(HOOKS_USAGE.contains("[--cache-of-head]"));
+    assert!(HOOKS_USAGE.contains("[--cache-of-head [--bound BYTES]]"));
+}
+
+/// `--bound BYTES` (M3.8, step 1): on `clone`, in every build; on
+/// `create`, only with `--cache-of-head`, the one `cache` create, and so
+/// only in a build with the test hooks. Decimal bytes; whether it is
+/// enough is the command's to say, not the parser's, since it needs the
+/// node's `zfs_dirty_data_max` (and a clone's size, from object
+/// storage). The source's bound is set by the command, not here.
+#[test]
+fn bound_is_taken_by_clone_and_by_a_cache_of_head_create() {
+    let place = "--endpoint http://h:9000 --bucket b --volume pg-2";
+    let clone = format!("clone --dir /v/b {place} --from pg-1 --snapshot t");
+    for parse in [plain, hooked] {
+        match parse(&format!("{clone} --bound 13170581504")) {
+            Ok(Command::Clone(cloning)) => {
+                assert_eq!(cloning.bound, Some(13_170_581_504));
+                assert_eq!(cloning.source.bound, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&format!("{clone} --bound=0")) {
+            Ok(Command::Clone(cloning)) => assert_eq!(cloning.bound, Some(0)),
+            other => panic!("{other:?}"),
+        }
+        for bad in ["--bound 1G", "--bound -1", "--bound", "--bound 1 --bound 2"] {
+            assert!(
+                matches!(
+                    parse(&format!("{clone} {bad}")),
+                    Err(UsageError::Value(..) | UsageError::Twice(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
+    match hooked(&format!("{placed} --cache-of-head --bound 4194304")) {
+        Ok(Command::Create(create)) => {
+            assert!(create.cache_of_head);
+            assert_eq!(create.bound, Some(4 << 20));
+        }
+        other => panic!("{other:?}"),
+    }
+    match hooked(&format!("{placed} --cache-of-head")) {
+        Ok(Command::Create(create)) => assert_eq!(create.bound, None),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        hooked(&format!("{placed} --bound 4194304")),
+        Err(UsageError::Refused(why)) if why.contains("--cache-of-head")
+    ));
+    assert_eq!(
+        plain(&format!("{placed} --bound 4194304")),
+        Err(UsageError::TestOnly("--bound".into()))
+    );
+    assert!(USAGE.contains("--snapshot T [--bound BYTES]"));
+    assert!(HOOKS_USAGE.contains("[--cache-of-head [--bound BYTES]]"));
+    assert!(HELP.contains("--bound BYTES"));
 }
 
 /// `clone --kill-at STEP` (test hooks): each of the eight steps by its

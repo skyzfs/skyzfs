@@ -2601,6 +2601,7 @@ mod tests {
             write_unit: 4096,
             identity: [2; 16],
             policy: Policy::Complete,
+            bound: None,
         };
         let fs = FsDir::new(dir).expect("a directory");
         complete.create(&fs).expect("a volume file");
@@ -2655,6 +2656,7 @@ mod tests {
             write_unit: 4096,
             identity: [2; 16],
             policy: Policy::Cache,
+            bound: None,
         };
         volume.create(&fs).expect("a volume file");
         let remote =

@@ -31,11 +31,24 @@
 //! | 56 | 4 | the policy ([`Policy`]): 0 `complete`, 1 `cache` |
 //! | 60 | 4 | CRC-32C of bytes 0 to 59 |
 //!
+//! **Version 3** (`SKYZVOL3`, 80 bytes; M3.8) has the fields of
+//! version 2 at the same offsets, the policy always 1 (`cache`), then:
+//!
+//! | Offset | Bytes | Field |
+//! |---|---|---|
+//! | 60 | 8 | the bound in bytes ([`Bound::bytes`]), above zero |
+//! | 68 | 8 | `zfs_dirty_data_max` as read at the creation ([`Bound::dirty_data_max`]) |
+//! | 76 | 4 | CRC-32C of bytes 0 to 75 |
+//!
 //! A `complete` volume is written as version 1, so that every volume
 //! made before M3 and every one made since without a base reads the
 //! same to an older daemon; version 2 is written for `cache` volumes
-//! only, which an older daemon refuses as unknown rather than serving
-//! the image's holes as zeros (M3 notes, N2). Both versions are read.
+//! with no bound only, which an older daemon refuses as unknown rather
+//! than serving the image's holes as zeros (M3 notes, N2); version 3
+//! for bounded `cache` volumes only, which a daemon before M3.8 refuses
+//! as unknown rather than serving them with no bound. All three are
+//! read; a version 2 file is an unbounded `cache` volume (M3 notes,
+//! "M3.8: design note", item 3).
 //!
 //! # The start token
 //!
@@ -113,6 +126,8 @@ const MAGIC: &[u8; 8] = b"SKYZVOL1";
 const LEN: usize = 60;
 const MAGIC_2: &[u8; 8] = b"SKYZVOL2";
 const LEN_2: usize = 64;
+const MAGIC_3: &[u8; 8] = b"SKYZVOL3";
+const LEN_3: usize = 80;
 
 /// What the volume holds locally (design §5.1; M3 notes N1 and N2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -147,6 +162,22 @@ pub struct Volume {
     pub identity: [u8; 16],
     /// What the volume holds locally.
     pub policy: Policy,
+    /// A `cache` volume's bound (M3.8), as `clone --bound` or
+    /// `create --cache-of-head --bound` gave it; `None`: unbounded.
+    pub bound: Option<Bound>,
+}
+
+/// A `cache` volume's bound, and what the node's ZFS said when it was
+/// set (M3 notes, "M3.8: design note", items 3 and 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    /// The most bytes on flash the volume may hold (N3's count): above
+    /// zero.
+    pub bytes: u64,
+    /// `zfs_dirty_data_max` as read at the creation, in bytes: the
+    /// floor and the reserve come from it at a start where the
+    /// parameter cannot be read (Q6). Nothing derived from it is kept.
+    pub dirty_data_max: u64,
 }
 
 /// Why a directory's volume file cannot be read. None of these fails
@@ -227,15 +258,22 @@ impl Volume {
                 "the size is not a whole number of blocks",
             ));
         }
-        Ok(())
+        match self.bound {
+            Some(_) if self.policy != Policy::Cache => Err(VolumeError::Damaged(
+                "a bound on a volume that is not a cache volume",
+            )),
+            Some(bound) if bound.bytes == 0 => Err(VolumeError::Damaged("a bound of nothing")),
+            _ => Ok(()),
+        }
     }
 
     /// The file's bytes: version 1 for a `complete` volume, version 2
-    /// for a `cache` one.
+    /// for an unbounded `cache` one, version 3 for a bounded one.
     fn encode(&self) -> Vec<u8> {
-        let (magic, len) = match self.policy {
-            Policy::Complete => (MAGIC, LEN),
-            Policy::Cache => (MAGIC_2, LEN_2),
+        let (magic, len) = match (self.policy, self.bound) {
+            (Policy::Complete, _) => (MAGIC, LEN),
+            (Policy::Cache, None) => (MAGIC_2, LEN_2),
+            (Policy::Cache, Some(_)) => (MAGIC_3, LEN_3),
         };
         let mut bytes = vec![0u8; len];
         bytes[..8].copy_from_slice(magic);
@@ -246,6 +284,10 @@ impl Volume {
         bytes[40..56].copy_from_slice(&self.identity);
         if self.policy == Policy::Cache {
             bytes[56..60].copy_from_slice(&1u32.to_le_bytes());
+            if let Some(bound) = self.bound {
+                bytes[60..68].copy_from_slice(&bound.bytes.to_le_bytes());
+                bytes[68..76].copy_from_slice(&bound.dirty_data_max.to_le_bytes());
+            }
         }
         let crc = crc32c::crc32c(&bytes[..len - 4]);
         bytes[len - 4..].copy_from_slice(&crc.to_le_bytes());
@@ -255,7 +297,8 @@ impl Volume {
     fn decode(bytes: &[u8]) -> Result<Self, VolumeError> {
         let version_1 = bytes.len() == LEN && &bytes[..8] == MAGIC;
         let version_2 = bytes.len() == LEN_2 && &bytes[..8] == MAGIC_2;
-        if !version_1 && !version_2 {
+        let version_3 = bytes.len() == LEN_3 && &bytes[..8] == MAGIC_3;
+        if !version_1 && !version_2 && !version_3 {
             let magic = bytes.get(..8).unwrap_or(bytes);
             return Err(VolumeError::Unknown {
                 magic: String::from_utf8_lossy(magic).into_owned(),
@@ -269,11 +312,22 @@ impl Volume {
         if u32_at(sum_at) != crc32c::crc32c(&bytes[..sum_at]) {
             return Err(VolumeError::Damaged("its checksum does not match"));
         }
-        let policy = match (version_2, u32_at(56)) {
-            (false, _) | (true, 0) => Policy::Complete,
-            (true, 1) => Policy::Cache,
-            (true, _) => return Err(VolumeError::Damaged("the policy is not one a volume has")),
+        let u64_at = |at: usize| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[at..at + 8]);
+            u64::from_le_bytes(word)
         };
+        let policy = match (version_1, u32_at(56)) {
+            (true, _) | (false, 0) => Policy::Complete,
+            (false, 1) => Policy::Cache,
+            (false, _) => return Err(VolumeError::Damaged("the policy is not one a volume has")),
+        };
+        // Version 2 is a `cache` volume with no bound: not a bound of
+        // nothing, which no file holds.
+        let bound = version_3.then(|| Bound {
+            bytes: u64_at(60),
+            dirty_data_max: u64_at(68),
+        });
         let mut id = [0u8; 16];
         id.copy_from_slice(&bytes[8..24]);
         let mut size = [0u8; 8];
@@ -287,6 +341,7 @@ impl Volume {
             write_unit: u32_at(36),
             identity,
             policy,
+            bound,
         };
         volume.check()?;
         Ok(volume)

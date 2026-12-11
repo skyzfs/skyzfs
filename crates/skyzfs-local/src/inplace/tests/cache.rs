@@ -2316,6 +2316,47 @@ fn a_cache_volume_made_with_its_labels_reads_its_rings_at_the_first_start() {
     assert_eq!(control.asked(), [(after, 1)]);
 }
 
+/// A bounded `cache` volume (M3.8, step 1) is made as an unbounded one
+/// is, with the bound and the parameter it was given in its volume
+/// file (version 3), and is served as before: the bound is only
+/// recorded. With no bound the file is version 2, as before M3.8.
+#[test]
+fn a_bounded_cache_volume_records_its_bound_and_is_served_as_before() {
+    let config = VolumeConfig {
+        volume: *b"a cloned volume.",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    let given = given_labels();
+    let ranges: Vec<(u64, &[u8])> = given.iter().map(|(at, d)| (*at, d.as_slice())).collect();
+    let bound = crate::volume::Bound {
+        bytes: 3 << 30,
+        dirty_data_max: 1 << 30,
+    };
+    for (seed, asked) in [(72, Some(bound)), (73, None)] {
+        let disk = SimDisk::new(seed);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let made = create_cache_bounded(&disk, &config, COMMIT, &ranges, &|_| false, asked)
+            .expect("a cache volume");
+        assert_eq!(made.bound, asked);
+        disk.power_cut(LoseAll);
+        let read = crate::volume::Volume::read(&disk).expect("its file");
+        assert_eq!(read.policy, crate::volume::Policy::Cache);
+        assert_eq!(read.bound, asked);
+        let len = disk.open(crate::volume::VOLUME_NAME).expect("open").len();
+        assert_eq!(len.expect("len"), if asked.is_some() { 80 } else { 64 });
+        let (mut store, control) =
+            start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("started");
+        assert!(store.rings_unread().is_empty());
+        let after = given[1].0 / BLOCK + skyzfs_uberblock::LABEL_SIZE / BLOCK;
+        assert_eq!(content(&mut store, after).expect("reads"), base_of(after));
+        assert_eq!(control.asked(), [(after, 1)]);
+    }
+}
+
 /// A given range that is not whole blocks, or not within the volume, is
 /// refused with nothing made.
 #[test]

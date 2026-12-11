@@ -45,6 +45,7 @@ pub(super) fn source(snapshot: &str) -> Source {
         id: remote.id,
         snapshot: snapshot.into(),
         without_manifest: false,
+        bound: None,
     }
 }
 
@@ -1021,6 +1022,79 @@ fn a_source_of_no_whole_number_of_mib_is_refused_with_nothing_made() {
     assert!(refused.contains("not a whole number of MiB"), "{refused}");
     assert!(world.pins("t").is_empty());
     assert!(world.objects(vol).is_empty());
+}
+
+/// A clone's bound under the least this node allows for the snapshot's
+/// size (M3.8, step 1) is refused once the size is read and before
+/// anything is pinned or made: no pin, nothing under the clone's name
+/// in the bucket, and the refusal is the bound's own ([`Unplaced::Bound`],
+/// exit 2 at the command), in the design note's words. A bound of
+/// exactly the least is placed.
+#[test]
+fn a_clone_bound_under_the_least_is_refused_before_the_pin_with_nothing_made() {
+    let world = World::new();
+    let dirty_data_max = 64 << 20;
+    let least = skyzfs_local::inplace::bound::least(SIZE, dirty_data_max);
+    let bounded = |bytes: u64| Source {
+        bound: Some(skyzfs_local::volume::Bound {
+            bytes,
+            dirty_data_max,
+        }),
+        ..source("t")
+    };
+    let remote = clone_remote("pg-bounded");
+    let under = least.total() - 1;
+    let words = crate::bound::under_least("clone", under, &least, dirty_data_max);
+    assert!(words.starts_with(&format!(
+        "skyzfsd clone: --bound {under} is under the least this node allows, {} bytes:",
+        least.total()
+    )));
+    let refused = block_on(place_checked(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &bounded(under),
+        Placing::MakeOrFind,
+    ))
+    .expect_err("refused");
+    assert_eq!(refused, Unplaced::Bound(words.clone()));
+    assert!(world.pins("t").is_empty());
+    assert!(world.objects(remote.id).is_empty());
+    // `place` says it in the same words.
+    let refused = block_on(place(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &bounded(under),
+    ))
+    .expect_err("refused");
+    assert_eq!(refused, words);
+    assert!(world.pins("t").is_empty());
+    assert!(world.objects(remote.id).is_empty());
+    // The command's path keeps it apart: the inner refusal, with the
+    // place not done.
+    let reached = Reached::default();
+    let refused = block_on(place_and_label(
+        world.store.clone(),
+        world.refs(),
+        (&remote, &bounded(under), Placing::MakeOrFind),
+        &reached.placed,
+    ));
+    assert_eq!(refused.map(|done| done.map(|_| ())), Ok(Err(words)));
+    assert!(!reached.placed.load(Ordering::Relaxed));
+    assert!(world.pins("t").is_empty());
+    assert!(world.objects(remote.id).is_empty());
+    // At exactly the least: made and pinned.
+    let made = block_on(place(
+        world.store.clone(),
+        world.refs(),
+        &remote,
+        &bounded(least.total()),
+    ))
+    .expect("placed");
+    assert_eq!(made.placed, Placed::Made);
+    assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
+    assert!(!world.objects(remote.id).is_empty());
 }
 
 /// `create` refuses a name with no head under which a clone was begun,

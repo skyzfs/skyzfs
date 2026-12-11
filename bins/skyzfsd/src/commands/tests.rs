@@ -506,7 +506,36 @@ fn creating(dir: &Path, run_dir: &Path, size: u64, base_pattern: Option<u64>) ->
         zero_fill: false,
         remote: None,
         cache_of_head: false,
+        bound: None,
+        // No parameter file: a create with no bound reads none.
+        dirty_data_max: run_dir.join("no-zfs-module-here"),
     }
+}
+
+/// `zfs_dirty_data_max` as the module gives it, in a file of `keep`: 1 GiB.
+fn parameter(keep: &Path) -> PathBuf {
+    let file = keep.join("zfs_dirty_data_max");
+    std::fs::write(&file, b"1073741824\n").expect("the parameter");
+    file
+}
+
+/// The least bound of a volume of 8 MiB on a node whose
+/// `zfs_dirty_data_max` is 1 GiB, worked out by hand: the floor 3 GiB,
+/// the copies' bound 256 MiB, the state 98 304 (the present map's two
+/// pages, three copies each, the intent map's two, sixteen small files
+/// of 4 KiB) and the labels 1 MiB.
+const LEAST_8_MIB: u64 = 3_490_807_808;
+
+/// The refusal of a bound under the least, as the M3.8 design note
+/// words it (item 3), for `command` and a volume of 8 MiB on a node of
+/// 1 GiB of `zfs_dirty_data_max`.
+fn under_least(command: &str, bound: u64) -> String {
+    format!(
+        "skyzfsd {command}: --bound {bound} is under the least this node allows, 3490807808 \
+         bytes:\nthe floor 3221225472 (3 x zfs_dirty_data_max 1073741824, in 4 MiB regions), the \
+         copies' bound 268435456,\nthe state 98304 and the labels 1048576. Give --bound \
+         3490807808 or more, or lower\nzfs_dirty_data_max on this node. Nothing was made.\n"
+    )
 }
 
 fn placed_at(dir: &Path, run_dir: &Path) -> Create {
@@ -611,6 +640,109 @@ fn create_cache_of_head_makes_a_cache_volume_on_the_head() {
     );
     assert_eq!(output.exit, Exit::Done);
     assert_eq!(open(&plain).expect("opened").cache_base(), None);
+}
+
+/// `create --cache-of-head --bound` (M3.8, step 1): a bound under the
+/// least this node allows is refused before anything is made, with
+/// exit 2 and the design note's words: the place in object storage is
+/// not asked for, and no directory is made. A bound of exactly the
+/// least is taken, and the volume file records it with the parameter
+/// read; a bound of nothing is under any least.
+#[test]
+fn create_cache_of_head_with_a_bound_under_the_least_makes_nothing_and_exits_2() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let file = parameter(keep.path());
+    for bound in [LEAST_8_MIB - 1, 0, 1] {
+        let asked = Create {
+            cache_of_head: true,
+            bound: Some(bound),
+            dirty_data_max: file.clone(),
+            ..placed_at(&dir, &run_dir)
+        };
+        let output = create_placed(&asked, *b"0123456789abcdef", Some(BOOT), |_, _| {
+            panic!("asked of object storage before the bound was checked")
+        });
+        assert_eq!(output.exit, Exit::Usage, "{output:?}");
+        assert_eq!(output.exit.status(), 2);
+        assert_eq!(output.err, under_least("create", bound));
+        assert!(output.out.is_empty());
+        assert!(!dir.exists(), "{bound}: a directory was made");
+    }
+    let asked = Create {
+        cache_of_head: true,
+        bound: Some(LEAST_8_MIB),
+        dirty_data_max: file,
+        ..placed_at(&dir, &run_dir)
+    };
+    let output = create_placed(&asked, *b"0123456789abcdef", Some(BOOT), |_, _| {
+        Ok(Placed::Head([9; 32]))
+    });
+    assert_eq!(
+        (output.exit, output.err.as_str()),
+        (Exit::Done, ""),
+        "{output:?}"
+    );
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("the directory"))
+        .expect("its file");
+    assert_eq!(volume.policy, skyzfs_local::volume::Policy::Cache);
+    assert_eq!(
+        volume.bound,
+        Some(skyzfs_local::volume::Bound {
+            bytes: LEAST_8_MIB,
+            dirty_data_max: 1 << 30,
+        })
+    );
+    assert_eq!(open(&dir).expect("opens").cache_base(), Some([9; 32]));
+}
+
+/// With `--bound`, a `zfs_dirty_data_max` that cannot be read (the
+/// module not loaded) or is not a number refuses the create with exit 1,
+/// naming the file it read, before anything is made (Q6). Without
+/// `--bound` the parameter is not read: the create is as before, and
+/// its volume unbounded.
+#[test]
+fn create_with_a_bound_and_no_parameter_is_refused_with_exit_1_naming_the_file() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let garbled = keep.path().join("garbled");
+    std::fs::write(&garbled, b"lots\n").expect("written");
+    for file in [keep.path().join("absent"), garbled] {
+        let asked = Create {
+            cache_of_head: true,
+            bound: Some(LEAST_8_MIB),
+            dirty_data_max: file.clone(),
+            ..placed_at(&dir, &run_dir)
+        };
+        let output = create_placed(&asked, *b"0123456789abcdef", Some(BOOT), |_, _| {
+            panic!("asked of object storage with no parameter")
+        });
+        assert_eq!(output.exit, Exit::Error, "{output:?}");
+        assert!(
+            output.err.contains(&file.display().to_string())
+                && output.err.contains("zfs_dirty_data_max")
+                && output.err.contains("Nothing was made"),
+            "{}",
+            output.err
+        );
+        assert!(!dir.exists());
+    }
+    let asked = Create {
+        cache_of_head: true,
+        ..placed_at(&dir, &run_dir)
+    };
+    assert!(!asked.dirty_data_max.exists());
+    let output = create_placed(&asked, *b"0123456789abcdef", Some(BOOT), |_, _| {
+        Ok(Placed::Head([9; 32]))
+    });
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("the directory"))
+        .expect("its file");
+    assert_eq!(volume.bound, None);
+    let len = std::fs::metadata(dir.join(VOLUME_NAME))
+        .expect("its file")
+        .len();
+    assert_eq!(len, 64, "an unbounded cache volume is version 2");
 }
 
 /// A place refused (the name is another volume's, or object storage
@@ -1435,9 +1567,13 @@ fn cloning(dir: &Path, run_dir: &Path, manifest_out: Option<PathBuf>) -> Cloning
             id: crate::remote::volume_id(from),
             snapshot: "t".into(),
             without_manifest: false,
+            bound: None,
         },
         manifest_out,
         kill_at: None,
+        bound: None,
+        // No parameter file: a clone with no bound reads none.
+        dirty_data_max: run_dir.join("no-zfs-module-here"),
     }
 }
 
@@ -1618,6 +1754,111 @@ fn clone_makes_it_in_object_storage_first_then_a_cache_volume_with_its_labels() 
     );
     assert_eq!(std::fs::read(&empty).expect("the manifest"), b"");
     assert_eq!(open(&again).expect("opens").cache_base(), Some([9; 32]));
+}
+
+/// `clone --bound` (M3.8, step 1): the command reads the parameter and
+/// gives the bound to the place with it, which checks it against the
+/// least for the clone's size before anything is pinned or made
+/// ([`crate::clone::fit`]). Under the least: exit 2, the design note's
+/// words, and nothing made, no directory and no manifest. At exactly
+/// the least: made, and the volume file records the bound and the
+/// parameter. With no bound the place is given none, no parameter is
+/// read, and the volume is unbounded, as before (Q8).
+#[test]
+fn clone_with_a_bound_under_the_least_makes_nothing_and_exits_2() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let manifest = keep.path().join("manifest");
+    let file = parameter(keep.path());
+    let bounded = |bound: u64| Cloning {
+        bound: Some(bound),
+        dirty_data_max: file.clone(),
+        ..cloning(&dir, &run_dir, Some(manifest.clone()))
+    };
+    let fitting =
+        |_: &Remote, source: &Source, _: Placing| -> Result<(Cloned, Labels), NotCloned> {
+            crate::clone::fit(source, CLONE_SIZE).map_err(NotCloned::Bound)?;
+            Ok(cloned(Placed::Made, CLONE_SIZE))
+        };
+    for bound in [LEAST_8_MIB - 1, 0] {
+        let given = std::cell::Cell::new(None);
+        let output = clone_placed(
+            &bounded(bound),
+            *b"0123456789abcdef",
+            Some(BOOT),
+            |remote, source, placing| {
+                given.set(source.bound);
+                fitting(remote, source, placing)
+            },
+        );
+        assert_eq!(
+            given.get(),
+            Some(skyzfs_local::volume::Bound {
+                bytes: bound,
+                dirty_data_max: 1 << 30,
+            })
+        );
+        assert_eq!(output.exit, Exit::Usage, "{output:?}");
+        assert_eq!(output.err, under_least("clone", bound));
+        assert!(output.out.is_empty());
+        assert!(!dir.exists(), "{bound}: a directory was made");
+        assert!(!manifest.exists());
+    }
+    let output = clone_placed(
+        &bounded(LEAST_8_MIB),
+        *b"0123456789abcdef",
+        Some(BOOT),
+        fitting,
+    );
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&dir).expect("the directory"))
+        .expect("its file");
+    assert_eq!(
+        volume.bound,
+        Some(skyzfs_local::volume::Bound {
+            bytes: LEAST_8_MIB,
+            dirty_data_max: 1 << 30,
+        })
+    );
+    // No bound: none given, none recorded, no parameter read.
+    let plain = keep.path().join("plain");
+    let asked = cloning(&plain, &run_dir, None);
+    assert!(!asked.dirty_data_max.exists());
+    let output = clone_placed(&asked, *b"0123456789abcdef", Some(BOOT), |_, source, _| {
+        assert_eq!(source.bound, None);
+        Ok(cloned(Placed::Made, CLONE_SIZE))
+    });
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    let volume = skyzfs_local::volume::Volume::read(&FsDir::new(&plain).expect("the directory"))
+        .expect("its file");
+    assert_eq!(volume.bound, None);
+}
+
+/// With `--bound`, a parameter that cannot be read refuses the clone
+/// with exit 1, naming the file it read, before the directory is looked
+/// at or anything is asked of object storage (Q6).
+#[test]
+fn clone_with_a_bound_and_no_parameter_is_refused_with_exit_1_naming_the_file() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (dir, run_dir) = (keep.path().join("volume"), keep.path().join("run"));
+    let manifest = keep.path().join("manifest");
+    let absent = keep.path().join("absent");
+    let asked = Cloning {
+        bound: Some(LEAST_8_MIB),
+        dirty_data_max: absent.clone(),
+        ..cloning(&dir, &run_dir, Some(manifest.clone()))
+    };
+    let output = clone_placed(&asked, *b"0123456789abcdef", Some(BOOT), not_placed);
+    assert_eq!(output.exit, Exit::Error, "{output:?}");
+    assert!(
+        output.err.contains(&absent.display().to_string())
+            && output.err.contains("zfs_dirty_data_max")
+            && output.err.contains("Nothing was made"),
+        "{}",
+        output.err
+    );
+    assert!(!dir.exists());
+    assert!(!manifest.exists());
 }
 
 /// A clone refused in object storage is exit 1, says why, and makes

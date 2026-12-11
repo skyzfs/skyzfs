@@ -117,6 +117,24 @@
 //! made, the directory is kept with the record in it, and the same
 //! command takes it again. The manifest's place in this order is this
 //! module's reading: the design does not give one.
+//!
+//! # A bound
+//!
+//! `clone --bound` and `create --cache-of-head --bound` (M3.8, step 1)
+//! read the node's `zfs_dirty_data_max` first of all
+//! ([`crate::bound`]): where it cannot be read the command refuses with
+//! exit 1, naming the file, and nothing is made. A create checks the
+//! bound against the least for its size before its place in object
+//! storage; a clone gives the bound to its place
+//! ([`crate::clone::Source::bound`]), which checks it once it has read
+//! the snapshot's size and before it pins or makes anything
+//! ([`crate::clone::fit`]). Under the least: exit 2, the design note's
+//! words, and nothing made, no directory, no pin and no object. The
+//! volume file records the bound and the parameter (version 3); the
+//! volume is served as an unbounded one in this step. With no `--bound`
+//! nothing is read, and the volume is unbounded, as before. A clone that
+//! finds its volume made by an earlier run of the command takes it with
+//! the bound that run recorded.
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -129,7 +147,7 @@ use skyzfs_blk::Base;
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::inplace::{self, OpenError, OpenOptions, VolumeConfig};
 use skyzfs_local::volume::{
-    system_write_unit, write_unit_for, VolumeError, LEGACY_NAME, VOLUME_NAME,
+    system_write_unit, write_unit_for, Bound, VolumeError, LEGACY_NAME, VOLUME_NAME,
 };
 use skyzfs_ublk::lifecycle::{self, Control, Detached, Held, Whose};
 use skyzfs_ublk::records::{self, Files};
@@ -471,6 +489,47 @@ pub fn detach(
     }
 }
 
+/// The bound `asked` of a command that would have `done` (`created`,
+/// `cloned`) a volume in `dir`, with this node's `zfs_dirty_data_max`
+/// read from `file` (M3.8, step 1). Nothing is read where no bound is
+/// asked for: the volume is unbounded, as before (Q8). A parameter that
+/// cannot be read refuses the command with exit 1, naming the file
+/// (Q6), before anything is made.
+fn asked_bound(
+    asked: Option<u64>,
+    file: &Path,
+    done: &str,
+    dir: &Path,
+) -> Result<Option<Bound>, Output> {
+    let Some(bytes) = asked else {
+        return Ok(None);
+    };
+    let shown = dir.display();
+    crate::bound::read_dirty_data_max(file)
+        .map(|dirty_data_max| {
+            Some(Bound {
+                bytes,
+                dirty_data_max,
+            })
+        })
+        .map_err(|why| {
+            Output::error(format_args!(
+                "{shown}: not {done}: --bound needs this node's zfs_dirty_data_max: {why}. \
+                 Nothing was made"
+            ))
+        })
+}
+
+/// The refusal of a bound under the least ([`crate::bound::under_least`]'s
+/// `words`): exit 2, as a usage error, since nothing was done.
+fn under_least(words: &str) -> Output {
+    Output {
+        exit: Exit::Usage,
+        out: String::new(),
+        err: format!("{words}\n"),
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, byte| {
         let _ = write!(text, "{byte:02x}");
@@ -521,6 +580,17 @@ fn create_with(
     write: impl FnOnce(&Path, &Remote) -> io::Result<()>,
 ) -> Output {
     let shown = create.dir.display();
+    // The bound before anything is made: no place, no directory (M3.8,
+    // step 1).
+    let bound = match asked_bound(create.bound, &create.dirty_data_max, "created", &create.dir) {
+        Ok(bound) => bound,
+        Err(output) => return output,
+    };
+    if let Some(bound) = bound {
+        if let Err(words) = crate::bound::fit("create", create.size, bound) {
+            return under_least(&words);
+        }
+    }
     let placed = match &create.remote {
         None => None,
         Some(remote) => match place(remote, create.size) {
@@ -537,7 +607,7 @@ fn create_with(
         _ => None,
     };
     let made = in_directory(&create.dir, |dir| {
-        let made = make(create, dir, id, cache)?;
+        let made = make(create, dir, id, cache, bound)?;
         if let Some((remote, _)) = placed {
             write(&create.dir, remote).map_err(|e| {
                 Output::error(format_args!(
@@ -642,7 +712,22 @@ fn clone_with_blocks(
 ) -> Output {
     let shown = cloning.dir.display();
     let remote = &cloning.remote;
-    let source = &cloning.source;
+    // The bound's parameter before anything (M3.8, step 1): the place
+    // checks the bound against the least for the snapshot's size, which
+    // only object storage gives, before anything is pinned or made.
+    let bound = match asked_bound(
+        cloning.bound,
+        &cloning.dirty_data_max,
+        "cloned",
+        &cloning.dir,
+    ) {
+        Ok(bound) => bound,
+        Err(output) => return output,
+    };
+    let source = &Source {
+        bound,
+        ..cloning.source.clone()
+    };
     // Once the clone is in object storage, pinned, a failure says so, and
     // what takes it up again ([`Refusal`]).
     let kept =
@@ -656,8 +741,8 @@ fn clone_with_blocks(
         // wrote it placed the clone, pinned: the place only finds it, and
         // adds no pin and no clone (#221's review, F2, and the lead's
         // ruling).
-        Looked::Volume { there, here, size } => placed(place, Placing::FindOnly, cloning, &kept)
-            .and_then(|(cloned, _)| {
+        Looked::Volume { there, here, size } => {
+            placed(place, (source, Placing::FindOnly), cloning, &kept).and_then(|(cloned, _)| {
                 let (made, found) =
                     finish_volume(cloning, &cloned, &there, here, size, write, &reached)
                         .map_err(|refusal| refusal.said(remote))?;
@@ -668,7 +753,8 @@ fn clone_with_blocks(
                     id,
                     ", its volume on this node found as the same command left it",
                 ))
-            }),
+            })
+        }
         Looked::Nothing | Looked::Record(_) => (|| {
             // The write unit before anything is placed (#210's review,
             // N9, and the lead's ruling for M3.2f): a refusal of the
@@ -680,13 +766,14 @@ fn clone_with_blocks(
                 Looked::Record(there) => (Some(there), Placing::FindOnly),
                 Looked::Nothing | Looked::Volume { .. } => (None, Placing::MakeOrFind),
             };
-            let (cloned, labels) = placed(place, placing, cloning, &kept)?;
+            let (cloned, labels) = placed(place, (source, placing), cloning, &kept)?;
             let (made, record) = make_here(
                 cloning,
                 Making {
                     id,
                     there,
                     write_unit,
+                    bound,
                 },
                 (&cloned, &labels),
                 write,
@@ -858,14 +945,17 @@ fn locked_for_delete(
 /// says that nothing was made; one past it adds `kept`.
 fn placed(
     place: impl FnOnce(&Remote, &Source, Placing) -> Result<(Cloned, Labels), NotCloned>,
-    placing: Placing,
+    (source, placing): (&Source, Placing),
     cloning: &Cloning,
     kept: &str,
 ) -> Result<(Cloned, Labels), Output> {
     let shown = cloning.dir.display();
     let remote = &cloning.remote;
-    let (cloned, labels) = match place(remote, &cloning.source, placing) {
+    let (cloned, labels) = match place(remote, source, placing) {
         Ok(done) => done,
+        // Under the least: refused before the pin, in the design note's
+        // words, with exit 2 (M3.8, step 1).
+        Err(NotCloned::Bound(words)) => return Err(under_least(&words)),
         Err(NotCloned::Refused(why)) => {
             return Err(Output::error(format_args!(
                 "{shown}: not cloned: {remote}: {why}. Nothing was made in {shown}"
@@ -977,12 +1067,13 @@ fn finish_volume(
 
 /// What [`make_here`] makes: the volume's id `id`, unless the directory
 /// holds this clone's record from a command cut off before its volume
-/// (`there`), whose id is taken; and the write unit already checked
-/// ([`block_size_here`]).
+/// (`there`), whose id is taken; the write unit already checked
+/// ([`block_size_here`]); and the bound the place checked, if any.
 struct Making<'a> {
     id: [u8; 16],
     there: Option<&'a Record>,
     write_unit: u32,
+    bound: Option<Bound>,
 }
 
 /// Past the clone in object storage `cloned` and its `labels`: the
@@ -1031,8 +1122,7 @@ fn make_here(
         let made = make_clone(
             &cloning.dir,
             dir,
-            record.local,
-            making.write_unit,
+            (record.local, making.write_unit, making.bound),
             cloned,
             labels,
         )?;
@@ -1453,13 +1543,13 @@ fn finish_found(
 }
 
 /// Make the `cache` volume of `cloned` in `dir` (`path`), with `labels`
-/// present, beside the clone's record written before it; its identity
-/// and the write unit it was given.
+/// present and the id, write unit and bound given, beside the clone's
+/// record written before it; its identity and the write unit it was
+/// given.
 fn make_clone(
     path: &Path,
     dir: FsDir,
-    id: [u8; 16],
-    write_unit: u32,
+    (id, write_unit, bound): ([u8; 16], u32, Option<Bound>),
     cloned: &Cloned,
     labels: &Labels,
 ) -> Result<([u8; 16], u32), Output> {
@@ -1473,7 +1563,7 @@ fn make_clone(
         .iter()
         .map(|(at, data)| (*at, data.as_slice()))
         .collect();
-    inplace::create_cache_given(&dir, &config, cloned.base, &given, &beside)
+    inplace::create_cache_bounded(&dir, &config, cloned.base, &given, &beside, bound)
         .map(|made| (made.identity, write_unit))
         .map_err(|e| clone_refusal(e, path))
 }
@@ -1661,12 +1751,14 @@ fn write_unit_note(unit: u32, page: u32) -> Option<String> {
 
 /// Make the volume of `create` in `dir`; its identity and the write
 /// unit it was given. With `cache`, a `cache` volume whose base is that
-/// commit (test hook `--cache-of-head`).
+/// commit (test hook `--cache-of-head`), with `bound` where one was
+/// asked for and checked.
 fn make(
     create: &Create,
     dir: FsDir,
     id: [u8; 16],
     cache: Option<[u8; 32]>,
+    bound: Option<Bound>,
 ) -> Result<([u8; 16], u32), Output> {
     use skyzfs_local::io::Dir as _;
     let shown = create.dir.display();
@@ -1684,7 +1776,7 @@ fn make(
     let zero_fill = create.zero_fill && create.base_pattern.is_none();
     let began = std::time::Instant::now();
     let made = if let Some(base) = cache {
-        inplace::create_cache(&dir, &config, base)
+        inplace::create_cache_bounded(&dir, &config, base, &[], &|_| false, bound)
     } else if zero_fill {
         inplace::create_zero_filled(&dir, &config)
     } else {

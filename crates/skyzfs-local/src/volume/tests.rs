@@ -10,6 +10,20 @@ fn sample() -> Volume {
         write_unit: 4096,
         identity: [9; 16],
         policy: Policy::Complete,
+        bound: None,
+    }
+}
+
+/// A bounded `cache` volume (M3.8): 64 MiB of bound, recorded with a
+/// `zfs_dirty_data_max` of 4 GiB.
+fn bounded() -> Volume {
+    Volume {
+        policy: Policy::Cache,
+        bound: Some(Bound {
+            bytes: 64 << 20,
+            dirty_data_max: 4 << 30,
+        }),
+        ..sample()
     }
 }
 
@@ -76,6 +90,119 @@ fn a_cache_volume_is_written_as_version_2() {
         Volume::decode(&torn),
         Err(VolumeError::Damaged(_))
     ));
+}
+
+/// A bounded `cache` volume's file is version 3 (M3.8, item 3): the
+/// fields of version 2 at their offsets, then the bound and the
+/// `zfs_dirty_data_max` read at the creation, and a checksum of all
+/// before it. It reads back with both. A version 3 file that says
+/// `complete`, or a bound of nothing, is no file this daemon writes and
+/// is refused as damaged.
+#[test]
+fn a_bounded_cache_volume_is_written_as_version_3_and_reads_back() {
+    let volume = bounded();
+    let bytes = volume.encode();
+    let unbounded = Volume {
+        bound: None,
+        ..volume
+    };
+    let mut expected = unbounded.encode()[..60].to_vec();
+    expected[..8].copy_from_slice(b"SKYZVOL3");
+    expected.extend((64u64 << 20).to_le_bytes());
+    expected.extend((4u64 << 30).to_le_bytes());
+    expected.extend(crc32c::crc32c(&expected).to_le_bytes());
+    assert_eq!(bytes, expected);
+    assert_eq!(bytes.len(), 80);
+    assert_eq!(Volume::decode(&bytes), Ok(volume));
+    let disk = SimDisk::new(12);
+    volume.create(&disk).unwrap();
+    let read = Volume::read(&disk).unwrap();
+    assert_eq!(read, volume);
+    assert_eq!(
+        read.bound,
+        Some(Bound {
+            bytes: 64 << 20,
+            dirty_data_max: 4 << 30
+        })
+    );
+    // A recorded parameter of zero is kept as it was read.
+    let zero = Volume {
+        bound: Some(Bound {
+            bytes: 1,
+            dirty_data_max: 0,
+        }),
+        ..volume
+    };
+    assert_eq!(Volume::decode(&zero.encode()), Ok(zero));
+    let reseal = |at: usize, value: &[u8]| {
+        let mut bytes = expected.clone();
+        bytes[at..at + value.len()].copy_from_slice(value);
+        let sum = crc32c::crc32c(&bytes[..76]);
+        bytes[76..].copy_from_slice(&sum.to_le_bytes());
+        Volume::decode(&bytes)
+    };
+    assert!(matches!(
+        reseal(56, &0u32.to_le_bytes()),
+        Err(VolumeError::Damaged(_))
+    ));
+    assert!(matches!(
+        reseal(60, &0u64.to_le_bytes()),
+        Err(VolumeError::Damaged(_))
+    ));
+    let mut torn = expected.clone();
+    torn[70] ^= 1;
+    assert!(matches!(
+        Volume::decode(&torn),
+        Err(VolumeError::Damaged(_))
+    ));
+    // Neither can be made: a bound is a `cache` volume's, and is not
+    // nothing.
+    for wrong in [
+        Volume {
+            policy: Policy::Complete,
+            ..volume
+        },
+        Volume {
+            bound: Some(Bound {
+                bytes: 0,
+                dirty_data_max: 1,
+            }),
+            ..volume
+        },
+    ] {
+        let disk = SimDisk::new(13);
+        let refused = wrong.create(&disk).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{wrong:?}");
+        assert_eq!(Volume::read(&disk), Err(VolumeError::Missing));
+    }
+}
+
+/// Across versions: a version 2 file, as a daemon before M3.8 wrote it,
+/// reads as an unbounded `cache` volume (no bound, not a bound of
+/// nothing), and a version 1 file as an unbounded `complete` one. An
+/// unbounded `cache` volume is still written as version 2, so a daemon
+/// before M3.8 reads it.
+#[test]
+fn version_2_reads_as_unbounded_and_an_unbounded_cache_volume_is_still_version_2() {
+    let mut v2 = Vec::new();
+    v2.extend(b"SKYZVOL2");
+    v2.extend([7; 16]);
+    v2.extend((1u64 << 20).to_le_bytes());
+    v2.extend(4096u32.to_le_bytes());
+    v2.extend(4096u32.to_le_bytes());
+    v2.extend([9; 16]);
+    v2.extend(1u32.to_le_bytes());
+    v2.extend(crc32c::crc32c(&v2).to_le_bytes());
+    let read = Volume::decode(&v2).unwrap();
+    assert_eq!(read.policy, Policy::Cache);
+    assert_eq!(read.bound, None);
+    let unbounded = Volume {
+        bound: None,
+        ..bounded()
+    };
+    assert_eq!(read, unbounded);
+    assert_eq!(unbounded.encode(), v2);
+    assert_eq!(Volume::decode(&sample().encode()).unwrap().bound, None);
 }
 
 /// A create that returned is durable: a power cut right after it, which

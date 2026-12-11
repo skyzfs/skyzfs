@@ -185,6 +185,49 @@ pub struct Source {
     /// such a snapshot is refused (the lead's Q3 on M3.2's plan): M3.5's
     /// restore cannot import the pool of a clone with no manifest.
     pub without_manifest: bool,
+    /// The bound asked for the clone's `cache` volume, with the node's
+    /// `zfs_dirty_data_max` as `skyzfsd clone` read it (M3.8, step 1):
+    /// [`place`] refuses one under the least for the snapshot's size
+    /// ([`fit`]) before anything is pinned or made. `None`: unbounded,
+    /// and nothing is checked. The parser leaves it `None`; the command
+    /// sets it from `--bound` once it has read the parameter.
+    pub bound: Option<skyzfs_local::volume::Bound>,
+}
+
+/// Whether `source`'s bound fits a clone of `size` bytes
+/// ([`crate::bound::fit`]); else the refusal in the design note's words.
+/// A source with no bound fits.
+pub fn fit(source: &Source, size: u64) -> Result<(), String> {
+    match source.bound {
+        None => Ok(()),
+        Some(bound) => crate::bound::fit("clone", size, bound),
+    }
+}
+
+/// Why [`place_checked`] placed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unplaced {
+    /// Refused, or failed, as the words say.
+    Refused(String),
+    /// The source's bound is under the least for the snapshot's size
+    /// ([`fit`]): refused before anything was pinned or made, in the
+    /// design note's words. `skyzfsd clone` exits 2 on it.
+    Bound(String),
+}
+
+impl Unplaced {
+    /// The words, whichever it is.
+    pub fn said(self) -> String {
+        match self {
+            Unplaced::Refused(why) | Unplaced::Bound(why) => why,
+        }
+    }
+}
+
+impl From<String> for Unplaced {
+    fn from(why: String) -> Self {
+        Unplaced::Refused(why)
+    }
 }
 
 /// What [`place`] made or found.
@@ -257,19 +300,38 @@ where
     S: ObjectStore + Clone,
     R: RefStore + Clone,
 {
+    place_checked(store, refs, remote, source, placing)
+        .await
+        .map_err(Unplaced::said)
+}
+
+/// [`place_as`], with a bound under the least told apart from the other
+/// refusals ([`Unplaced::Bound`]).
+pub async fn place_checked<S, R>(
+    store: S,
+    refs: R,
+    remote: &Remote,
+    source: &Source,
+    placing: Placing,
+) -> Result<Cloned, Unplaced>
+where
+    S: ObjectStore + Clone,
+    R: RefStore + Clone,
+{
     let named = format!("the volume {} in object storage", remote.name);
     let of = format!("the snapshot {} of {}", source.snapshot, source.name);
     if source.id == remote.id {
         return Err(format!(
             "{named} is the snapshot's own volume: a clone needs a name of its own"
-        ));
+        )
+        .into());
     }
     unserved_or_deleted(&refs, remote.id, &named, delete::now_ms()).await?;
     let (commit, row) = match look(&refs, source.id, &source.snapshot).await {
-        Err(e) => return Err(format!("looking up {of}: {e}")),
-        Ok(Seen::Absent) => return Err(format!("{of} is not published: there is no ref")),
+        Err(e) => return Err(format!("looking up {of}: {e}").into()),
+        Ok(Seen::Absent) => return Err(format!("{of} is not published: there is no ref").into()),
         Ok(Seen::Unreadable { why, .. }) => {
-            return Err(format!("{of} has a ref and no row of its own: {why:?}"))
+            return Err(format!("{of} has a ref and no row of its own: {why:?}").into())
         }
         Ok(Seen::Snap { commit, row }) => (commit, row),
     };
@@ -278,7 +340,8 @@ where
         return Err(format!(
             "{of} was published with no ZFS manifest, from which no restore can be made; \
              --without-manifest clones it all the same, as best effort"
-        ));
+        )
+        .into());
     }
     let read = |what: &str, e: &dyn std::fmt::Display| format!("reading the {what} of {of}: {e}");
     let block = store
@@ -294,8 +357,12 @@ where
         return Err(format!(
             "{of} is of a volume of {size} bytes, not a whole number of MiB, and a volume on \
              this node is: nothing was pinned or made"
-        ));
+        )
+        .into());
     }
+    // The bound, where one is asked for, against the least for this size
+    // (M3.8, step 1): here too, before anything is pinned or made.
+    fit(source, size).map_err(Unplaced::Bound)?;
     let cloned = |placed, base| Cloned {
         placed,
         base,
@@ -326,7 +393,8 @@ where
              was placed: it is in another endpoint or bucket, or was removed. Nothing was \
              pinned or made. Run the command with the endpoint and bucket of the run that wrote \
              the record, or clone into another directory"
-        ));
+        )
+        .into());
     }
     // With no head, what a clone cut off before its head leaves under the
     // name (a superblock, a clone base) is looked at before the pin too:
@@ -356,7 +424,11 @@ where
     let head = match made {
         Ok(engine) => return Ok(cloned(Placed::Made, engine.head_commit_hash())),
         Err(EngineError::VolumeExists(why)) => {
-            return Err(another(format!("{named}: {why}. The name is another volume's")).await)
+            return Err(
+                another(format!("{named}: {why}. The name is another volume's"))
+                    .await
+                    .into(),
+            )
         }
         // Another clone of the name swapped its head in first: what it
         // made is looked at as any volume found under the name, its lease
@@ -370,12 +442,12 @@ where
                 .map_err(|e| format!("reading the head of {named}: {e}"))?
                 .ok_or_else(|| format!("making {named}: {}", EngineError::Conflict))?
         }
-        Err(e) => return Err(format!("making {named}: {e}")),
+        Err(e) => return Err(format!("making {named}: {e}").into()),
     };
     match found(&store, remote.id, &named, &head, size, source.id, commit).await {
         Ok(()) => Ok(cloned(Placed::Found, head.commit)),
-        Err(NotFound::Another(why)) => Err(another(why).await),
-        Err(NotFound::Written(why) | NotFound::Unread(why)) => Err(why),
+        Err(NotFound::Another(why)) => Err(another(why).await.into()),
+        Err(NotFound::Written(why) | NotFound::Unread(why)) => Err(why.into()),
     }
 }
 
@@ -820,6 +892,10 @@ pub enum NotCloned {
     /// (its labels could not be read, or the limit ran out): the same
     /// command takes it again (S2 of #210's review).
     Placed(String),
+    /// The bound asked for is under the least for the snapshot's size
+    /// ([`Unplaced::Bound`]): refused before anything was pinned or made,
+    /// in the design note's words. `skyzfsd clone` exits 2.
+    Bound(String),
 }
 
 /// [`place`] and then [`labels`] in the bucket `remote` names, within
@@ -866,6 +942,9 @@ pub fn place_within(
         };
         done
     })
+    // A bound under the least is refused before the pin, and told apart
+    // from the other refusals: the command exits 2 on it.
+    .and_then(|done| done.map_err(NotCloned::Bound))
 }
 
 /// `work` within `limit`, told where to mark that the place is done, and
@@ -923,21 +1002,27 @@ fn not_cloned(why: String, reached: &Reached, holder: &str) -> NotCloned {
     }
 }
 
-/// [`place_as`], then [`labels`]; `placed` is set once the place is done.
+/// [`place_checked`], then [`labels`]; `placed` is set once the place is
+/// done. A bound under the least is the inner error, in the design
+/// note's words ([`Unplaced::Bound`]).
 async fn place_and_label<S, R>(
     objects: S,
     refs: R,
     (remote, source, placing): (&Remote, &Source, Placing),
     placed: &std::sync::atomic::AtomicBool,
-) -> Result<(Cloned, Labels), String>
+) -> Result<Result<(Cloned, Labels), String>, String>
 where
     S: ObjectStore + Clone,
     R: RefStore + Clone,
 {
-    let cloned = place_as(objects.clone(), refs.clone(), remote, source, placing).await?;
+    let cloned = match place_checked(objects.clone(), refs.clone(), remote, source, placing).await {
+        Ok(cloned) => cloned,
+        Err(Unplaced::Bound(words)) => return Ok(Err(words)),
+        Err(Unplaced::Refused(why)) => return Err(why),
+    };
     placed.store(true, std::sync::atomic::Ordering::Relaxed);
     let labels = labels(objects, refs, remote.id, &cloned).await?;
-    Ok((cloned, labels))
+    Ok(Ok((cloned, labels)))
 }
 
 #[cfg(test)]

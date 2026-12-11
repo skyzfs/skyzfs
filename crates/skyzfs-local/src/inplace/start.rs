@@ -59,6 +59,7 @@ impl VolumeConfig {
             write_unit: self.write_unit,
             identity,
             policy: crate::volume::Policy::Complete,
+            bound: None,
         };
         volume.valid().then_some(volume)
     }
@@ -386,6 +387,7 @@ pub fn create_cache<D: Dir>(
             base_commit,
             given: &[],
             beside: &|_| false,
+            bound: None,
         }),
         Mutants::default(),
     )
@@ -423,6 +425,25 @@ pub fn create_cache_given<D: Dir>(
     given: &[(u64, &[u8])],
     beside: &dyn Fn(&str) -> bool,
 ) -> Result<Volume, OpenError> {
+    create_cache_bounded(dir, config, base_commit, given, beside, None)
+}
+
+/// [`create_cache_given`], with the volume's `bound` (M3.8, step 1):
+/// `Some`, the volume file is version 3 and records it, and the
+/// parameter it was checked against ([`crate::volume::Bound`]); `None`,
+/// unbounded, as [`create_cache_given`]. The bound is only recorded:
+/// nothing here checks it against the least bound
+/// ([`super::bound::least`]), which the caller does before anything is
+/// made, and the store serves a bounded volume as an unbounded one
+/// until eviction (M3.8, step 4).
+pub fn create_cache_bounded<D: Dir>(
+    dir: &D,
+    config: &VolumeConfig,
+    base_commit: [u8; 32],
+    given: &[(u64, &[u8])],
+    beside: &dyn Fn(&str) -> bool,
+    bound: Option<crate::volume::Bound>,
+) -> Result<Volume, OpenError> {
     make(
         dir,
         config,
@@ -431,18 +452,20 @@ pub fn create_cache_given<D: Dir>(
             base_commit,
             given,
             beside,
+            bound,
         }),
         Mutants::default(),
     )
 }
 
-/// What [`create_cache_given`] passes to [`make`]: the base commit, the
-/// blocks given, and the test of the caller's names.
+/// What [`create_cache_bounded`] passes to [`make`]: the base commit,
+/// the blocks given, the test of the caller's names, and the bound.
 #[derive(Clone, Copy)]
 struct Cache<'a> {
     base_commit: [u8; 32],
     given: Given<'a>,
     beside: &'a dyn Fn(&str) -> bool,
+    bound: Option<crate::volume::Bound>,
 }
 
 /// [`create`], with defects planted for the tests.
@@ -492,8 +515,12 @@ fn make<D: Dir>(
     let mut identity = [0u8; 16];
     getrandom::fill(&mut identity).map_err(|_| OpenError::NoRandomness)?;
     let mut volume = config.volume(identity).ok_or(OpenError::InvalidConfig)?;
-    if cache.is_some() {
+    if let Some(cache) = cache {
         volume.policy = crate::volume::Policy::Cache;
+        volume.bound = cache.bound;
+        if !volume.valid() {
+            return Err(OpenError::InvalidConfig);
+        }
     }
     let unit = u64::from(volume.write_unit);
     // Before anything is made: every file of the volume is created in
