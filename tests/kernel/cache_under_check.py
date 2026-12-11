@@ -70,6 +70,13 @@ The workload (serve 2):
   idle, no cut held).
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
+WAITING (the lead's ruling on #242): under_floor_1, under_floor_2 and
+start_line test what step 2 of M3.8 builds (the status v24 and the
+start's line), which #241 does not. They are judged word for word; unmet
+they read WAITING, met they read FAILED (the table is to be flipped on
+purpose by step 2's pull request), and not judged with nothing FAILED,
+ERROR. The course exits 0 only with exactly those unmet.
+
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
 """
@@ -152,6 +159,44 @@ SERVED = 'crat'
 SERVES = {1: ('low', '0'), 2: ('raised', '1')}
 # What a bound-less run's bound is in the course's args and in the words.
 NONE = 'none'
+# The pins whose daemon has not landed (the lead's ruling on #242): KEY
+# -> the step that builds it. Such a pin is judged word for word; where
+# it is unmet (FAILED) it reads WAITING and counts for nothing, where it
+# passes it reads FAILED, so that the step that builds it flips this
+# table on purpose, and where it was not judged with nothing else
+# FAILED, ERROR. The course exits 0 only with exactly these unmet and
+# every other pin met.
+WAITING = {
+    'under_floor_1': 'step 2',
+    'under_floor_2': 'step 2',
+    'start_line': 'step 2',
+}
+
+
+class Waiting:
+    """A report that reads the pins of WAITING as the table says."""
+
+    def __init__(self, rep, waiting=None):
+        self.rep, self.waiting, self.seen = rep, dict(WAITING if waiting is None else waiting), set()
+
+    def put(self, key, verdict, detail):
+        step = self.waiting.get(key)
+        if step is not None:
+            self.seen.add(key)
+            if verdict == 'FAILED':
+                verdict, detail = 'WAITING', f'({step}, not built yet) {detail}'
+            elif verdict == 'ok':
+                verdict, detail = 'FAILED', (f'met, while WAITING marks it as {step}\'s: take it out of WAITING in '
+                                             f'cache_under_check.py ({cc.flat(detail)})')
+        self.rep.put(key, verdict, detail)
+
+    def finish(self):
+        """A pin of WAITING that was not judged, with no verdict to explain it: the rig's."""
+        if self.rep.failed:
+            return
+        for key in self.waiting:
+            if key not in self.seen:
+                self.rep.put(key, 'ERROR', f'WAITING ({self.waiting[key]}), and not judged')
 
 
 def floor_of(dirty):
@@ -532,7 +577,14 @@ def judge_rest(st):
                                  f'{st.get("cuts_held", "missing")} {st.get("seconds", "?")} s after the export')
 
 
-def judge(rdir, rep):
+def judge(rdir, rep, waiting=None):
+    """The course's lines into REP, the pins of WAITING (or of the table WAITING given) read as it says."""
+    w = Waiting(rep, waiting)
+    judge_pins(rdir, w)
+    w.finish()
+
+
+def judge_pins(rdir, rep):
     cdir = os.path.join(rdir, 'u')
     for pin, why in cc.read_verdicts(cc.text(cdir, 'verdicts.tsv', must=False) or ''):
         rep.put(f'course_{pin}', 'FAILED', why)

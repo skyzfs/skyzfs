@@ -50,12 +50,17 @@ PINS = 'pin\tnone\n'
 M = least(D_LOW)
 
 
-def status(k, **over):
-    d = {'cut_state': 'x', 'upload_state': 'idle', 'cuts_held': '0', 'cache_bound': str(M)}
-    if k == 1:
-        d.update(cache_under_floor='0', cache_dirty_data_max=str(D_LOW), cache_floor=str(uc.floor_of(D_LOW)))
+def status(k, step2=True, **over):
+    """Serve K's status; without STEP2, as #241's daemon writes it (none of the cache_* keys)."""
+    d = {'cut_state': 'x', 'upload_state': 'idle', 'cuts_held': '0'}
+    if not step2:
+        pass
+    elif k == 1:
+        d.update(cache_bound=str(M), cache_under_floor='0', cache_dirty_data_max=str(D_LOW),
+                 cache_floor=str(uc.floor_of(D_LOW)))
     else:
-        d.update(cache_under_floor='1', cache_dirty_data_max=str(D0), cache_floor=str(uc.floor_of(D0)))
+        d.update(cache_bound=str(M), cache_under_floor='1', cache_dirty_data_max=str(D0),
+                 cache_floor=str(uc.floor_of(D0)))
     d.update(over)
     return ''.join(f'{k} {v}\n' for k, v in d.items() if v is not None)
 
@@ -83,10 +88,11 @@ def other(d, recorded, given):
 
 
 class Dir:
-    """A cunder directory DIR/u, as cache-under-record.sh leaves it after a daemon that does what the note
-    says."""
+    """A cunder directory DIR/u, as cache-under-record.sh leaves it after a daemon that does what #241 built
+    (step 1): no cache_* key in its status, no line at a start under the floor. With STEP2, a daemon that
+    does what the note says of step 2 too."""
 
-    def __init__(self):
+    def __init__(self, step2=False):
         self.rdir = tempfile.mkdtemp()
         self.u = os.path.join(self.rdir, 'u')
         self.least = {}
@@ -99,18 +105,18 @@ class Dir:
         for label in uc.CASES:
             self.case(label, M)
         self.put('start-1.txt', 'ready\n')
-        self.put('status-1.txt', status(1))
+        self.put('status-1.txt', status(1, step2))
         self.put('start-2.txt', 'ready\n')
-        self.put('status-2.txt', status(2))
+        self.put('status-2.txt', status(2, step2))
         self.put('serve-1.log', 'serving device 0 (added)\n')
-        self.put('serve-2.log', 'serving device 0 (taken over)\n'
-                                f'skyzfsd serve: the bound {M} is under the floor {uc.floor_of(D0)} '
-                                f'(zfs_dirty_data_max {D0} now, {D_LOW} at create): it runs past its bound '
-                                f'where it must\n')
+        self.put('serve-2.log', 'serving device 0 (taken over)\n' + step2 * (
+            f'skyzfsd serve: the bound {M} is under the floor {uc.floor_of(D0)} (zfs_dirty_data_max {D0} now, '
+            f'{D_LOW} at create): it runs past its bound where it must\n'))
         self.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t41\n')
-        self.put('status-work.txt', status(2, cache_past_bound='3', cache_overshoot_max='123'))
+        self.put('status-work.txt', status(2, step2, cache_past_bound='3', cache_overshoot_max='123')
+                 if step2 else status(2, False))
         self.put('pool-status.txt', POOL_OK)
-        self.put('end-status.txt', 'seconds 4\n' + status(2))
+        self.put('end-status.txt', 'seconds 4\n' + status(2, step2))
 
     def put(self, fn, text):
         with open(os.path.join(self.u, fn), 'w') as fh:
@@ -171,11 +177,12 @@ class Dir:
                 self.rm(fn)
         self.put(f'run-{label}.skipped', why + '\n')
 
-    def lines(self):
+    def lines(self, waiting=None):
+        """The check's lines, with the table WAITING (or WAITING given: {} for step 2's table flipped)."""
         rep = cc.Report('cunder')
         with redirect_stdout(io.StringIO()):
             try:
-                uc.judge(self.rdir, rep)
+                uc.judge(self.rdir, rep, waiting)
             except uc.RigError as e:
                 rep.put('rig_error', 'ERROR', str(e))
         return {ln.split('\t')[0]: ln.split('\t')[1:] for ln in rep.lines}, rep.rc
@@ -185,14 +192,18 @@ class Dir:
 
 
 class Base(unittest.TestCase):
+    # The daemon the directory is made after, and the table WAITING it is judged with (None: the check's).
+    STEP2 = False
+    TABLE = None
+
     def setUp(self):
-        self.d = Dir()
+        self.d = Dir(self.STEP2)
 
     def tearDown(self):
         self.d.close()
 
     def verdicts(self):
-        lines, rc = self.d.lines()
+        lines, rc = self.d.lines(self.TABLE)
         return {k: v[0] for k, v in lines.items()}, rc, lines
 
     def caught(self, key, verdict='FAILED'):
@@ -202,20 +213,94 @@ class Base(unittest.TestCase):
         return lines
 
 
+def every_pin(test, v, lines, waiting):
+    """Every pin but WAITING's ok, and those WAITING."""
+    for label, (_, _, want, _, _) in uc.CASES.items():
+        keys = {'refused': ('refused', 'least', 'nothing_made'), 'made': ('made',),
+                'again': ('again', 'unchanged'), 'other': ('refused', 'unchanged')}[want]
+        for k in keys:
+            test.assertEqual(v[f'{k}_{label}'], 'ok', (label, lines))
+    for k in ('start_1', 'under_floor_1', 'raised', 'start_2', 'under_floor_2', 'start_line', 'workload',
+              'pool_clean', 'at_rest'):
+        test.assertEqual(v[k], 'WAITING' if k in waiting else 'ok', (k, lines))
+    test.assertEqual([k for k, x in v.items() if x not in ('ok', 'INFO')], sorted(waiting, key=list(v).index))
+
+
 class TheGoodDaemon(Base):
-    def test_every_line_passes(self):
+    def test_step_1_exactly_the_three_waiting(self):
+        """#241's daemon: exit 0 with exactly the three pins of step 2 WAITING, and the figures INFO."""
         v, rc, lines = self.verdicts()
         self.assertEqual(rc, 0, lines)
-        for label, (_, _, want, _, _) in uc.CASES.items():
-            keys = {'refused': ('refused', 'least', 'nothing_made'), 'made': ('made',),
-                    'again': ('again', 'unchanged'), 'other': ('refused', 'unchanged')}[want]
-            for k in keys:
-                self.assertEqual(v[f'{k}_{label}'], 'ok', (label, lines))
-        for k in ('start_1', 'under_floor_1', 'figures_1', 'raised', 'start_2', 'under_floor_2', 'figures_2',
-                  'start_line', 'workload', 'pool_clean', 'at_rest'):
-            self.assertEqual(v[k], 'ok', (k, lines))
-        self.assertEqual(v['past_bound'], 'INFO')
+        self.assertEqual(sorted(uc.WAITING), ['start_line', 'under_floor_1', 'under_floor_2'])
+        every_pin(self, v, lines, uc.WAITING)
+        self.assertIn('(step 2, not built yet) the status has no cache_under_floor', lines['under_floor_2'][1])
+        self.assertEqual((v['figures_1'], v['figures_2'], v['past_bound']), ('INFO', 'INFO', 'INFO'))
+
+    def test_step_2_with_the_table_flipped(self):
+        """A daemon of step 2, with WAITING emptied as its pull request will: every pin ok, exit 0."""
+        self.d.close()
+        self.d = Dir(step2=True)
+        lines, rc = self.d.lines({})
+        v = {k: x[0] for k, x in lines.items()}
+        self.assertEqual(rc, 0, lines)
+        every_pin(self, v, lines, {})
+        self.assertEqual((v['figures_1'], v['figures_2']), ('ok', 'ok'))
         self.assertIn('cache_past_bound 3', lines['past_bound'][1])
+
+
+class PlantedWaiting(Base):
+    """The table WAITING read both ways (the lead's ruling on #242)."""
+
+    def test_an_extra_red_pin_fails(self):
+        self.d.put('pool-status.txt', POOL_OK.replace('state: ONLINE', 'state: SUSPENDED'))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['pool_clean'], rc), ('FAILED', 1), lines)
+        self.assertEqual(v['under_floor_2'], 'WAITING')
+
+    def test_an_extra_red_run_fails(self):
+        self.d.again('clother', rc=0)
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['refused_clother'], rc), ('FAILED', 1), lines)
+
+    def test_a_waiting_pin_that_passes_fails(self):
+        """A daemon of step 2 under the table of step 1: each of the three FAILED, so the table is flipped on
+        purpose."""
+        self.d.close()
+        self.d = Dir(step2=True)
+        v, rc, lines = self.verdicts()
+        self.assertEqual(rc, 1, lines)
+        for k in uc.WAITING:
+            self.assertEqual(v[k], 'FAILED', (k, lines))
+            self.assertIn('take it out of WAITING', lines[k][1])
+
+    def test_one_waiting_pin_that_passes_fails(self):
+        self.d.put('status-1.txt', status(1, cache_under_floor='0'))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['under_floor_1'], v['under_floor_2'], v['start_line'], rc),
+                         ('FAILED', 'WAITING', 'WAITING', 1), lines)
+
+    def test_a_waiting_pin_not_judged_is_the_rigs(self):
+        for fn in ('start-1.txt', 'start-2.txt'):
+            self.d.rm(fn)
+        v, rc, lines = self.verdicts()
+        self.assertEqual(rc, 2, lines)
+        for k in uc.WAITING:
+            self.assertEqual(v[k], 'ERROR', (k, lines))
+
+    def test_a_waiting_pin_not_judged_after_a_verdict(self):
+        self.d.put('start-2.txt', 'ended 4\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['start_2'], rc), ('FAILED', 1), lines)
+        self.assertNotIn('under_floor_2', v)
+
+    def test_the_table_waits_only_for_pins_it_holds(self):
+        d = Dir(step2=True)
+        try:
+            lines, _ = d.lines({})
+            self.assertLessEqual(set(uc.WAITING), set(lines))
+        finally:
+            d.close()
+
 
     def test_the_table_is_the_courses(self):
         """Each command is probed, refused one byte under its least and made at it; the clone made at the least
@@ -418,7 +503,10 @@ class PlantedRunsAgain(Base):
 
 
 class PlantedStarts(Base):
-    """A fault planted in a start, its status or its work is caught."""
+    """A fault planted in a start, its status or its work is caught: against a daemon of step 2, with the table
+    WAITING flipped as step 2's pull request will flip it, so that the pins it holds are shown word for word."""
+    STEP2 = True
+    TABLE = {}
 
     def test_refuses_the_start_after_the_raise(self):
         self.d.put('start-2.txt', 'ended 2\n')
@@ -577,7 +665,7 @@ class Main(unittest.TestCase):
                 keys = [ln.split('\t')[0] for ln in fh]
             self.assertIn('refused_crunder', keys)
             self.assertEqual(keys[-1], 'time')
-            d.put('status-2.txt', status(2, cache_under_floor=None))
+            d.put('status-2.txt', status(2, cache_under_floor='1'))
             with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()):
                 self.assertEqual(cc.main(), 1)
             d.rm('size.txt')

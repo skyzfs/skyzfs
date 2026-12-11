@@ -46,7 +46,11 @@ name: skyzfs-cache-rig
 # on a clone made with none, refused with exit 2 naming both (#241); the
 # volume must start all the same, say cache_under_floor 1 and a line on
 # standard error, and serve a writer of twice its bound. The bucket is
-# listed through MinIO's data directory (CUT_S3_LIST).
+# listed through MinIO's data directory (CUT_S3_LIST). The pins of what
+# M3.8 step 2 builds (cache_under_floor at each start, the start's line)
+# are WAITING in the check's table: unmet they read WAITING, met they
+# fail the course until the table is flipped, and the course exits 0
+# only with exactly those unmet.
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
