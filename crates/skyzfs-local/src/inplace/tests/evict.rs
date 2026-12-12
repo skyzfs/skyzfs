@@ -2001,13 +2001,22 @@ fn the_plants_no_fallback_and_punch_first_compose() {
 /// eviction allowed, wakes a pass that evicts two chunks; it goes on at
 /// the punch. With the plant the pass still evicts, but the held write
 /// is not run again by it, nor by an `allow_cache_eviction(true)`: it
-/// waits for the free-space timer's turn, and goes on then.
+/// waits for the free-space timer's turn, and goes on then, but only
+/// at a turn 600 ms or more after the allow (a turn at once leaves it
+/// held), so that a rig's check of the allow, looking every 100 to
+/// 200 ms, never takes the timer's run for the allow's. Without the
+/// plant no allow is recorded and the timer never waits.
 fn no_wake(plant: bool) -> Result<bool, String> {
     let (mut rig, mut store, _control) = committed(1431, 0);
     if plant && !store.plant(Plant::NoWake) {
         return Err("not planted".into());
     }
     store.allow_cache_eviction(true);
+    if !plant
+        && (store.no_wake_allowed_at.is_some() || store.no_wake_waits(std::time::Instant::now()))
+    {
+        return Err("an allow recorded for the timer without the plant".into());
+    }
     let share = image(&store) + COUNTED / 2;
     set_share(&mut store, share);
     store.clock_mut().expect("a cache volume").stop_unarmed();
@@ -2027,6 +2036,25 @@ fn no_wake(plant: bool) -> Result<bool, String> {
         }
         if store.space_figures().hold != Some(Hold::Bound) {
             return Err(format!("not held: {:?}", store.space_figures()));
+        }
+        // The timer's turn at once after an allow leaves it held; the
+        // wait ends 600 ms after the allow.
+        store.allow_cache_eviction(true);
+        let allowed = store.no_wake_allowed_at.ok_or("the allow not recorded")?;
+        let waits =
+            [0, 599, 600, 1000].map(|ms| store.no_wake_waits(allowed + Duration::from_millis(ms)));
+        if waits != [true, true, false, false] {
+            return Err(format!(
+                "the timer waits at 0, 599, 600, 1000 ms: {waits:?}"
+            ));
+        }
+        store.space_timer();
+        if answered(&mut store, &mut done, 1) {
+            return Err("the timer ran the held write at once after the allow".into());
+        }
+        // `answered` gave up after a second: the wait is over.
+        if allowed.elapsed() < Duration::from_millis(600) {
+            return Err("less than 600 ms after the allow".into());
         }
         store.space_timer();
         if !answered(&mut store, &mut done, 1) {
