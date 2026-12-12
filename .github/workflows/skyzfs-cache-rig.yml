@@ -109,6 +109,21 @@ name: skyzfs-cache-rig
 # with `--plant punch-first` (a punch before the map's pages) and must be
 # CAUGHT: the restart reads zeros.
 #
+# The course chtags and its control chtagsc (M3.8 item 5, by name only
+# until they have run stable; tests/kernel/cache-tags-record.sh, judged by
+# tests/kernel/cache_tags_check.py): writes held by the bound (serve 2
+# takes the lease, MinIO is stopped, then the pool is imported, so that
+# eviction is not allowed and a check is to come) with ZFS taken to more
+# writes outstanding than the device's depth (zfs_vdev_async_write_max
+# and min_active 1000), and a reader of present blocks meanwhile. The pin:
+# at the depth the daemon sizes (256), no read takes 2 s and no 2 s pass
+# with no read ending while writes are held. Whether ZFS had more writes
+# outstanding than the depth is said (`reached`, INFO when not), not
+# forced. chtagsc (`serve --depth 1`: one held write takes the only
+# tag) must be caught, and is the rig's
+# ERROR where its held writes never took every tag. Postgres under tpcb
+# is not here: that leg is in G2's exit run.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -203,6 +218,8 @@ jobs:
       - run: bash tests/kernel/test_cache_evict_record.sh
       - run: python3 tests/kernel/test_cache_kevict_check.py -v
       - run: bash tests/kernel/test_cache_kevict_record.sh
+      - run: python3 tests/kernel/test_cache_tags_check.py -v
+      - run: bash tests/kernel/test_cache_tags_record.sh
 
   plan:
     name: which jobs
