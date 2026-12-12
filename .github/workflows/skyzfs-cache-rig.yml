@@ -72,6 +72,18 @@ name: skyzfs-cache-rig
 # source) on this node with zfs_deadman_failmode continue and panic and
 # with kernel.hung_task_panic 1, each refused, and as it wants it.
 #
+# The course chtags and its control chtagsc (M3.8 item 5, by name only
+# until they have run stable; tests/kernel/cache-tags-record.sh, judged by
+# tests/kernel/cache_tags_check.py): writes held by the bound (serve 2
+# takes the lease, MinIO is stopped, then the pool is imported, so that
+# eviction is not allowed and a check is to come) with ZFS taken to more
+# writes outstanding than the device's depth (zfs_vdev_async_write_max
+# and min_active 1000), and a reader of present blocks meanwhile. The pin:
+# at the depth the daemon sizes (256), no read takes 2 s and no 2 s pass
+# with no read ending while writes are held; the case must be reached
+# (ZFS's active writes above the depth, or every tag held), else ERROR.
+# chtagsc (`serve --depth 16`) must be caught.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -162,6 +174,8 @@ jobs:
       - run: bash tests/kernel/test_cache_under_record.sh
       - run: python3 tests/kernel/test_cache_full_check.py -v
       - run: bash tests/kernel/test_cache_full_record.sh
+      - run: python3 tests/kernel/test_cache_tags_check.py -v
+      - run: bash tests/kernel/test_cache_tags_record.sh
 
   plan:
     name: which jobs
