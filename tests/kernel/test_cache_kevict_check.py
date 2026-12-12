@@ -127,10 +127,11 @@ class Recording:
         w(f'{label}-read.rc', '0\n')
         w(f'{label}-after.txt', status())
         w(f'{label}-prenamed.txt', status(cache_evicted=0))
-        restart = 'skyzfsd: serving device 0 (taken over)\n'
-        if plant:
-            restart += daemon_plant_line(kc.RESTART_PLANT) + '\n'
-        w(f'{label}-restart.log', restart)
+        # Every restart under no-evict until its reads are done.
+        w(f'{label}-restart.log', 'skyzfsd: serving device 0 (taken over)\n'
+          + daemon_plant_line(kc.RESTART_PLANT) + '\n')
+        if not plant:
+            w(f'{label}-evict.txt', status())
 
     def write(self, name, text):
         with open(os.path.join(self.k, name), 'w') as fh:
@@ -176,8 +177,8 @@ class Check(unittest.TestCase):
         got, rc = self.verdicts()
         self.assertEqual(rc, 0, got)
         for p in kc.POINTS:
-            for pin in ('reached', 'ready', 'status_version', 'named', 'blocks', 'zeros', 'present', 'cover',
-                        'evicted_after'):
+            for pin in ('reached', 'ready', 'restart', 'status_version', 'named', 'blocks', 'zeros', 'present',
+                        'cover', 'evicted_after'):
                 self.assertEqual(got[f'{p}_{pin}'], 'ok', f'{p}_{pin}')
         for p in kc.POINTS + ('ctl',):
             for pin in ('fill', 'record'):
@@ -331,12 +332,73 @@ class Check(unittest.TestCase):
         self.assertLine('sync_cover', 'FAILED')
 
     def test_no_eviction_after_the_restart_fails(self):
-        self.r.write('punch-after.txt', status(cache_evicted=0))
+        self.r.write('punch-evict.txt', status(cache_evicted=0))
         self.assertLine('punch_evicted_after', 'FAILED')
 
+    def test_no_status_of_the_serve_after_the_restart_is_the_rigs(self):
+        self.r.remove('page-evict.txt')
+        self.assertLine('page_evicted_after', 'ERROR')
+
     def test_no_cache_evicted_key_fails(self):
-        self.r.write('mark-after.txt', status(cache_evicted='DROP'))
+        self.r.write('mark-evict.txt', status(cache_evicted='DROP'))
         self.assertLine('mark_evicted_after', 'FAILED')
+
+    # Codex on 5678f86: a restart that evicts before its named read could
+    # fetch a chunk the kill left wrong and hide it; every restart is
+    # under no-evict until its reads are done.
+    def test_a_restart_that_evicted_before_the_named_read_is_the_rigs(self):
+        self.r.write('punch-prenamed.txt', status(cache_evicted=8))
+        self.assertLine('punch_restart', 'ERROR')
+
+    def test_a_restart_not_under_no_evict_is_the_rigs(self):
+        self.r.write('mark-restart.log', 'skyzfsd: serving device 0 (taken over)\n')
+        self.assertLine('mark_restart', 'ERROR')
+
+    def test_a_restart_with_no_status_before_the_named_read_is_the_rigs(self):
+        self.r.remove('sync-prenamed.txt')
+        self.assertLine('sync_restart', 'ERROR')
+
+    # Codex on 5678f86: a reader that could not open the device issued no
+    # read; its status 1 is the rig's, never a failure nor a catch.
+    def test_a_named_read_that_could_not_open_the_device_is_the_rigs(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            out = os.path.join(tmp, 'named.tsv')
+            rc = kc.read_device(os.path.join(tmp, 'none'), out, [2], direct=False)
+            with open(out) as fh:
+                text = fh.read()
+        finally:
+            shutil.rmtree(tmp)
+        self.r.write('punch-named.tsv', text)
+        self.r.write('punch-named.rc', f'{rc}\n')
+        self.assertLine('punch_named', 'ERROR')
+        self.r.write('ctl-named.tsv', text)
+        self.r.write('ctl-named.rc', f'{rc}\n')
+        self.r.write('ctl-read.tsv', read_text(range(CHUNKS)))
+        got, code = self.assertLine('ctl_punch_first', 'ERROR')
+        self.assertEqual(code, 2)
+
+    def test_a_control_whose_named_read_stopped_on_an_error_is_the_rigs(self):
+        self.r.write('ctl-named.tsv', 'end\t0\tchunk 2: [Errno 5] Input/output error\n')
+        self.r.write('ctl-named.rc', '1\n')
+        self.r.write('ctl-read.tsv', read_text(range(CHUNKS)))
+        self.assertLine('ctl_punch_first', 'ERROR')
+
+    def test_a_control_whose_whole_read_stopped_on_an_error_is_the_rigs(self):
+        self.r.write('ctl-named.tsv', read_text([2]))
+        self.r.write('ctl-read.tsv', read_text(range(2), status='chunk 2: [Errno 5] Input/output error'))
+        self.r.write('ctl-read.rc', '1\n')
+        self.assertLine('ctl_punch_first', 'ERROR')
+
+    # Codex on 5678f86: the control's preparation must be whole.
+    def test_a_control_whose_fill_was_short_is_the_rigs(self):
+        self.r.write('ctl-fill.tsv', read_text([0, 1]))
+        got, code = self.assertLine('ctl_punch_first', 'ERROR')
+        self.assertEqual(code, 2)
+
+    def test_a_control_whose_restart_was_not_ready_is_the_rigs(self):
+        self.r.write('ctl-start.txt', status(state='failed', cache_evicted=0))
+        self.assertLine('ctl_punch_first', 'ERROR')
 
     def test_a_round_not_run_is_the_rigs(self):
         self.r.write('rounds.tsv', 'mark\tmark\t-\npage\tpage\t-\n')

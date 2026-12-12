@@ -65,6 +65,11 @@ For each round P of POINTS:
   FAILED where the course recorded P_daemon_ready.
 - P_status_version: the restart's status_version is at least
   STATUS_VERSION (25: cache_evicted and cache_passes).
+- P_restart: the restart said the no-evict plant's line
+  (RESTART_PLANT_LINE) and its cache_evicted just before the named read
+  (P-prenamed.txt) is 0; ERROR otherwise: a pass of its own could have
+  evicted a chunk the kill left wrong and fetched it whole before the rig
+  read it.
 - P_named: the chunks the hook's line names (mark's batch, punch's
   chunk; page and sync name none, `ok` with nothing to read) were read
   first after the restart, whole, and equal the round's record; ERROR
@@ -86,17 +91,17 @@ For each round P of POINTS:
 - P_cover: every block the whole read read was present at the restart's
   start or filled since: start's cache_present_blocks plus the after
   status's cache_filled at least DEV_BYTES / 4096.
-- P_evicted_after: the restart evicted (cache_evicted above 0 after its
-  reads and its nudge): the image past its share again, and at punch the
-  chunks left unpunched by the kill are evicted again.
-- P_evicted_before_named (INFO): the restart's cache_evicted just before
-  its named read (the armed serve's held cuts can let the restart's
-  check allow eviction at its start).
+- P_evicted_after: the serve after the restart, with no plant, evicted
+  (cache_evicted above 0 after its nudge, P-evict.txt): the image past
+  its share again, and at punch the chunks left unpunched by the kill
+  are evicted again.
 
 A read is evidence only where its reader ended by itself (status 0, or
 1 where the device failed a read): a missing status, the limit (124) or
-any other is ERROR, never FAILED, so that the control is never CAUGHT
-on the rig's bookkeeping.
+any other is ERROR, never FAILED, and so is a reader that could not open
+the device (`end 0 open: ...`), so that the control is never CAUGHT on
+the rig's bookkeeping. Under the plant a read that stopped on the
+device's error is ERROR too: punch-first punches, it fails no read.
 
 The pool, imported read-only after the rounds (nothing written):
 - pool_import: the import returned 0.
@@ -108,17 +113,13 @@ The control (ctl, `--plant punch-first --kill-at-evict punch:1`):
 - ctl_planted: the armed serve said a line that begins with the plant's
   (PLANT_LINE; the daemon goes on `, the store breaks this rule on
   purpose`); ERROR otherwise.
-- ctl_restart (INFO): the restart served under `--plant no-evict` (its
-  line, RESTART_PLANT_LINE) and its cache_evicted before the named read
-  (ctl-prenamed.txt): its own passes must not evict the punched chunk
-  again before the rig reads it.
-- ctl_fill, ctl_record, ctl_told, ctl_reached, ctl_named, ctl_blocks,
-  ctl_zeros: judged as a round's, each written INFO with its verdict
-  under the plant.
+- ctl_fill, ctl_record, ctl_told, ctl_reached, ctl_restart, ctl_named,
+  ctl_blocks, ctl_zeros: judged as a round's, each written INFO with its
+  verdict under the plant.
 - ctl_punch_first: ERROR where the premise does not hold: no plant line,
   punch:1 not reached, the restart not under no-evict or with an
-  eviction before the named read, or a pin ERROR (which comes before any
-  catch). Otherwise CAUGHT where one of EXPECTED['ctl'] is FAILED under
+  eviction before the named read, a fill, record or restart that is not
+  ok, or a pin ERROR (which comes before any catch). Otherwise CAUGHT where one of EXPECTED['ctl'] is FAILED under
   the plant, and FAILED where none is: the course does not see the
   defect.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
@@ -167,6 +168,8 @@ LABEL = 512 << 10
 # The pins that catch the control: one of them FAILED under the plant.
 EXPECTED = {'ctl': ('named', 'blocks', 'zeros')}
 CTL_KEY = 'ctl_punch_first'
+# The control's premise pins: each must be ok before a catch counts.
+PREMISE = ('fill', 'record', 'reached', 'ready', 'restart')
 
 
 # --- The reader. ---
@@ -486,6 +489,9 @@ def read_rc(f, label):
         return f'{label}\'s read did not end in its limit'
     if rc not in ('0', '1'):
         return f'{label}\'s reader ended {rc!r}, not 0 or 1'
+    t = f.text(f'{label}.tsv') or ''
+    if any(ln.startswith('end\t0\topen: ') for ln in t.splitlines()):
+        return f'{label}\'s reader could not open the device: no read was issued'
     return None
 
 
@@ -509,7 +515,7 @@ def judge_named(f, rec, label, point):
         return 'named', 'ERROR', f'the record is zeros in chunk {" ".join(map(str, empty))}: its read shows nothing'
     missing = [i for i in named if i not in got.chunks]
     if missing or got.status != 'ok' or rc != '0':
-        return 'named', 'FAILED', (f'chunks {" ".join(map(str, missing))} of {" ".join(map(str, named))} not read '
+        return 'named', 'ERROR' if label == 'ctl' else 'FAILED', (f'chunks {" ".join(map(str, missing))} of {" ".join(map(str, named))} not read '
                                    f'whole after the restart (read {rc or "?"}: {got.status})')
     differ, zeros = compare(rec, got, named)
     if differ:
@@ -526,7 +532,7 @@ def judge_blocks(f, rec, label, size):
     if why:
         return 'blocks', 'ERROR', f'{why} ({got.bytes} bytes read)'
     if rc != '0' or not got.whole(size):
-        return 'blocks', 'FAILED', (f'the read after the restart ended {rc or "?"}: {got.bytes} of {size} bytes, '
+        return 'blocks', 'ERROR' if label == 'ctl' else 'FAILED', (f'the read after the restart ended {rc or "?"}: {got.bytes} of {size} bytes, '
                                     f'{got.status}')
     differ, zeros = compare(rec, got, sorted(rec.chunks))
     if differ:
@@ -610,22 +616,35 @@ def judge_cover(f, label, size):
 
 
 def judge_evicted(f, label):
-    st = f.status(f'{label}-after.txt')
+    st = f.status(f'{label}-evict.txt')
     if st is None:
-        return 'evicted_after', 'ERROR', f'no {label}-after.txt'
+        return 'evicted_after', 'ERROR', f'no {label}-evict.txt'
     v = number(st, 'cache_evicted')
     if v is None:
-        return 'evicted_after', 'FAILED', 'no cache_evicted in the restart\'s status'
+        return 'evicted_after', 'FAILED', 'no cache_evicted in the status of the serve after the restart'
     if v < 1:
-        return 'evicted_after', 'FAILED', (f'cache_evicted 0 after the restart read the whole device, '
+        return 'evicted_after', 'FAILED', (f'cache_evicted 0 after the serve after the restart was nudged, '
                                            f'cache_passes {st.get("cache_passes")}')
     return 'evicted_after', 'ok', f'cache_evicted {v}, cache_passes {st.get("cache_passes")}'
+
+
+def judge_restart(f, label):
+    """The restart under no-evict, nothing evicted before its named read."""
+    planted = said(f.text(f'{label}-restart.log'), RESTART_PLANT_LINE)
+    evicted = evicted_before_named(f, label)
+    if not planted:
+        return 'restart', 'ERROR', (f'the restart said no `{RESTART_PLANT_LINE}...`: its own passes could evict a '
+                                    'named chunk again before the rig read it')
+    if evicted is None or evicted > 0:
+        return 'restart', 'ERROR', (f'the restart\'s cache_evicted before the named read is {evicted}, not 0: a '
+                                    'named chunk may have been evicted again and fetched whole')
+    return 'restart', 'ok', f'under --plant {RESTART_PLANT}, cache_evicted 0 before the named read'
 
 
 def round_lines(f, label, point, size, verdicts):
     """A round's pins, each (pin, verdict, detail) with the pin unprefixed."""
     rec, lines = judge_round_record(f, label, size)
-    lines += [judge_reached(f, label, point), judge_ready(f, label, verdicts)]
+    lines += [judge_reached(f, label, point), judge_ready(f, label, verdicts), judge_restart(f, label)]
     if label != 'ctl':
         lines.append(judge_version(f, label))
     if rec is None:
@@ -635,8 +654,6 @@ def round_lines(f, label, point, size, verdicts):
         lines += [judge_named(f, rec, label, point), judge_blocks(f, rec, label, size), judge_zeros(f, rec, label)]
     if label != 'ctl':
         lines += [judge_present(f, label), judge_cover(f, label, size), judge_evicted(f, label)]
-        lines.append(('evicted_before_named', 'INFO', f'the restart\'s cache_evicted before the named read: '
-                                                      f'{evicted_before_named(f, label)}'))
     return lines
 
 
@@ -713,6 +730,12 @@ def judge_control(lines, planted, restart_planted, evicted):
     if evicted is None or evicted > 0:
         return CTL_KEY, 'ERROR', (f'the restart\'s cache_evicted before the named read is {evicted}, not 0: the '
                                   'punched chunk may have been evicted again, the control shows nothing either way')
+    # The round's preparation and restart: a fill, record or restart that
+    # is not whole is no premise for a catch (Codex on 5678f86).
+    unready = [p for p, v, _ in lines if p in PREMISE and v != 'ok']
+    if unready:
+        return CTL_KEY, 'ERROR', (f'{" ".join(unready)} not ok under the plant: the control shows nothing '
+                                  'either way')
     errors = [p for p, v, _ in lines if v == 'ERROR']
     if errors:
         return CTL_KEY, 'ERROR', (f'{" ".join(errors)} read ERROR under the plant: the control shows nothing '
@@ -768,9 +791,6 @@ def judge(rdir, size, rep):
                 'the plant\'s line said' if planted else f'no `{PLANT_LINE}...` on the armed serve\'s standard error')
         restart_planted = said(f.text('ctl-restart.log'), RESTART_PLANT_LINE)
         evicted = evicted_before_named(f, 'ctl')
-        rep.put('ctl_restart', 'INFO', f'the restart under --plant {RESTART_PLANT}: '
-                                       f'{"said" if restart_planted else "not said"}; cache_evicted before the named '
-                                       f'read {evicted}')
         lines = round_lines(f, 'ctl', 'punch', size, verdicts)
         for pin, v, d in lines:
             rep.put(f'ctl_{pin}', 'INFO', f'{v} under the plant: {d}')

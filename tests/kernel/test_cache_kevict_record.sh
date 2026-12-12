@@ -167,6 +167,7 @@ fakes() {
     kev_read() { echo "read $*" >> "$CALLS"; echo 0 > "$CDIR/$1.rc"; }
     kev_status() { echo "status $1" >> "$CALLS"; }
     kev_nudge() { echo "nudge $1" >> "$CALLS"; }
+    cache_stop() { echo "stop $1" >> "$CALLS"; }
     under_store() { echo "store $1" >> "$CALLS"; [ "$1" != up ] || touch "$T/store-up"; [ "$1" != down ] || touch "$T/store-down"; }
     drain() { echo "drain $*" >> "$CALLS"; : > "$RDIR/$1"; }
     status_until() { echo "until $*" >> "$CALLS"; echo "cache_evicted 1" > "$RDIR/$1"; }
@@ -206,11 +207,11 @@ mkdir -p "$T/w2/k"
     kev_round mark mark
     echo "$KEV_K" > "$T/w2/k-after"
 )
-is "a round: armed with the lease, the fill, the store down, the nudge, the record and its status, the store back, the kill, the restart, the named chunks, the whole device, a nudge, the drain, the eviction awaited" \
+is "a round: armed with the lease, the fill, the store down, the nudge, the record and its status, the store back, the kill, the restart under no-evict, the named chunks, the whole device, its status, then a serve with no plant, a nudge, the drain, the eviction awaited" \
     "$(tr '\n' '|' < "$T/w2/calls")" \
-    "armed 3 --lease-ttl-s 900 --kill-at-evict mark:1|read mark-fill|store down|nudge mark|read mark-record|status mark-record|store up|start 4 |read mark-named 5 9|read mark-read|nudge mark-r|drain mark-drain.txt idle 1|until mark-after.txt cache_evicted 1 120|"
-is "the kill by the hook after the store came back: status 137, how hook; the drain and the after status kept" \
-    "$(cut -f1,2 "$T/w2/k/mark-kill.tsv" | tr '\t' ' ')|$(cat "$T/w2/k-after")|$(n=0; for x in drain after; do [ -e "$T/w2/k/mark-$x.txt" ] && n=$((n + 1)); done; echo "$n")" "137 hook|4|2"
+    "armed 3 --lease-ttl-s 900 --kill-at-evict mark:1|read mark-fill|store down|nudge mark|read mark-record|status mark-record|store up|start 4 --plant no-evict|read mark-named 5 9|read mark-read|ustatus mark-after.txt|stop 4|start 5 |nudge mark-r|drain mark-drain.txt idle 1|until mark-evict.txt cache_evicted 1 120|"
+is "the kill by the hook after the store came back: status 137, how hook; KEV_K counts three serves; the after, drain and evict statuses and both logs kept" \
+    "$(cut -f1,2 "$T/w2/k/mark-kill.tsv" | tr '\t' ' ')|$(cat "$T/w2/k-after")|$(n=0; for x in after.txt drain.txt evict.txt restart.log evict.log; do [ -e "$T/w2/k/mark-$x" ] && n=$((n + 1)); done; echo "$n")" "137 hook|5|5"
 
 # An armed serve whose hook fires while the store is down: the round's
 # verdict armed_alive, and the rig's error.
@@ -247,9 +248,9 @@ chmod +x "$T/r/bin/skyzfsd-dies"
 is "an armed serve that dies with no hook's line: the round's daemon_ready verdict, and the rig's error" \
     "$(cut -f1 "$T/r2/k/verdicts.tsv")|$(grep -c 'with no line of its hook' "$T/rig-error.txt")" "sync_daemon_ready|1"
 
-is "only the control's restart is under no-evict, and it is set before the restart" \
-    "$(body_of kev_round | grep -nE '^    (\[ -z "\$plant" \] \|\| SERVE_ARGS=\("\$KEV_PLANT_OPT" "\$KEV_RESTART_PLANT"\)|serve_start "\$KEV_K")$' | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
-    "[ serve_start "
+is "every restart is under no-evict, set before it serves; the serve after it has no plant" \
+    "$(body_of kev_round | grep -E '^ +(SERVE_ARGS=.*|serve_start "\$KEV_K")$' | sed 's/^ *//' | tr '\n' '|')" \
+    'SERVE_ARGS=("$KEV_PLANT_OPT" "$KEV_RESTART_PLANT")|serve_start "$KEV_K"|SERVE_ARGS=()|serve_start "$KEV_K"|'
 
 # The clock: bash's, not date(1).
 is "the times come from EPOCHREALTIME, never a command date" \

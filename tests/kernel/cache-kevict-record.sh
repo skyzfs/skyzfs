@@ -60,25 +60,24 @@
 #       and the hook kills the serve at P:1. The rig waits up to
 #       KEV_KILL_S, and kills it where the hook was never reached
 #       (P-kill.tsv says how);
-#    f. serve K+1 with no hook takes the device over (the restart), and
+#    f. serve K+1 with no hook and `--plant no-evict` takes the device
+#       over (the restart: it has the armed serve's held cuts, and its
+#       first pass could evict a named chunk again before it is read), and
 #       at once the chunks the hook's line names (mark's batch, punch's
 #       chunk) are read (P-named.tsv), then the whole device (P-read.tsv),
-#       each against P-record.tsv;
-#    g. a nudge with the store up, so that the restart has a cut, is
-#       checked and evicts; the uploader drained; the status until
-#       cache_evicted is above 0 (P-after.txt). The restart stops with
-#       SIGTERM before the next round.
+#       each against P-record.tsv; its status (P-after.txt);
+#    g. the restart stopped with SIGTERM, serve K+2 with no plant, a nudge
+#       with the store up so that it is checked and evicts; the uploader
+#       drained; the status until cache_evicted is above 0
+#       (P-evict.txt). It stops with SIGTERM before the next round.
 #    A serve that ends before e (its hook fired with the store down, or
 #    it died) is the round's verdict and the rig's error.
 # 5. The pool imported read-only (nothing written), every file the
 #    writer wrote and the seed's last snapshot's files read back,
 #    `zpool status -p`, the export.
 # 6. The control's round (ctl): as a round, with `--plant punch-first
-#    --kill-at-evict punch:1`, its restart under `--plant no-evict` (it
-#    has the armed serve's held cuts, so its check would allow eviction,
-#    and its first pass could evict the punched chunk again before the
-#    named read), and no nudge at g (ctl-after.txt is read once). The
-#    restart is left serving for end().
+#    --kill-at-evict punch:1`, and no step g. Its restart is left serving
+#    for end().
 #
 # Where the daemon's help offers no `--kill-at-evict` or no
 # `--plant punch-first` or `no-evict`, the course records it (hooks.txt)
@@ -100,8 +99,9 @@
 #   the ms from the store's return to its end), L-armed.log (the armed
 #   serve's standard error), L-start.txt (the restart's status once
 #   ready), L-prenamed.txt (its status just before the named read),
-#   L-named.tsv and .rc, L-read.tsv and .rc, L-drain.txt (not for ctl),
-#   L-after.txt, L-restart.log;
+#   L-named.tsv and .rc, L-read.tsv and .rc, L-after.txt (its status
+#   after the reads), L-restart.log; and for every round but ctl
+#   L-drain.txt, L-evict.txt and L-evict.log (step g);
 # - pool: ro-import.rc, digests.tsv (NAME WANT GOT), seed-snap.txt,
 #   seed-want.sha256, seed-read.sha256, pool-status.txt;
 # - verdicts.tsv; the seed's files (cache_seed's).
@@ -373,12 +373,12 @@ kev_round() {
     printf '%s\t%s\t%s\n' "$SERVE_RC" "$how" "$(($(kev_now) - t0))" > "$CDIR/$label-kill.tsv"
     cp "$SERVE_LOG" "$CDIR/$label-armed.log"
     KEV_K=$((KEV_K + 1))
-    SERVE_ARGS=()
-    # The control's restart under no-evict: it has the armed serve's held
-    # cuts, so its check allows eviction, and its first pass (the bits
-    # clear, the hand at slot 0) could evict the punched chunk again and
-    # fetch it whole before the named read (#255's review, B2).
-    [ -z "$plant" ] || SERVE_ARGS=("$KEV_PLANT_OPT" "$KEV_RESTART_PLANT")
+    # Every restart under no-evict until its reads are done: it has the
+    # armed serve's held cuts, so its check allows eviction, and its first
+    # pass (the bits clear, the hand at slot 0) could evict a named chunk
+    # again and fetch it whole before the rig reads it, hiding a chunk the
+    # kill left punched and present (#255's review, B2; Codex on 5678f86).
+    SERVE_ARGS=("$KEV_PLANT_OPT" "$KEV_RESTART_PLANT")
     serve_start "$KEV_K"
     cp "$RDIR/status-start-$KEV_K.txt" "$CDIR/$label-start.txt"
     # cache_evicted just before the named read: the control counts only
@@ -394,18 +394,24 @@ kev_round() {
         echo 0 > "$CDIR/$label-named.rc"
     fi
     kev_read "$label-read"
+    ustatus "$label-after.txt"
+    mv "$RDIR/$label-after.txt" "$CDIR/"
+    cp "$SERVE_LOG" "$CDIR/$label-restart.log"
     if [ -z "$plant" ]; then
-        # A cut, so that the restart is checked and evicts (step 4g), and
-        # none left held for the next armed serve's start.
+        # Served again with no plant, and a cut, so that it is checked and
+        # evicts (step 4g), and none is left held for the next armed
+        # serve's start.
+        cache_stop "$KEV_K"
+        KEV_K=$((KEV_K + 1))
+        SERVE_ARGS=()
+        serve_start "$KEV_K"
         kev_nudge "$label-r"
         drain "$label-drain.txt" idle 1
         mv "$RDIR/$label-drain.txt" "$CDIR/"
-        status_until "$label-after.txt" cache_evicted 1 "$KEV_EVICT_S" || true
-    else
-        ustatus "$label-after.txt"
+        status_until "$label-evict.txt" cache_evicted 1 "$KEV_EVICT_S" || true
+        mv "$RDIR/$label-evict.txt" "$CDIR/"
+        cp "$SERVE_LOG" "$CDIR/$label-evict.log"
     fi
-    mv "$RDIR/$label-after.txt" "$CDIR/"
-    cp "$SERVE_LOG" "$CDIR/$label-restart.log"
     KEV_ROUND=""
 }
 # Step 5: the pool imported read-only, its files read back.
