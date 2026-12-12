@@ -1676,3 +1676,94 @@ fn the_plant_hold_error_fails_a_write_the_bound_would_hold() {
     assert_eq!(bound_hold_error(false), Ok(None));
     assert_eq!(bound_hold_error(true), Ok(Some(Err(BlkError::Failed))));
 }
+
+/// A write held by the bound is unaffected by a scrub's miss (M3.8,
+/// step 6b; item 5 of the note's reasons for the read-ahead's cap hold
+/// for the pass-through too): eviction not allowed and a write held by
+/// the bound, a scrub passed through and a miss whose fetch object
+/// storage holds back; a write that allocates nothing goes on, an
+/// `allow_cache_eviction(true)` lets the held write go at once, with the
+/// fetch still held; the miss is then answered with the base and stores
+/// nothing, and every block reads as written, through the scrub (R9).
+/// The planted defect waits for the fetch on the queue's thread.
+fn scrub_beside_a_held_write(mutants: u128) -> Result<(), String> {
+    let mut done = Vec::new();
+    let (mut rig, mut store, control) = committed(1301, 0);
+    store.mutants = Mutants(mutants);
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.clock_mut().expect("a cache volume").stop_unarmed();
+    let first = 6 * CHUNK + 64;
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: write_op(first, 128, 0x66),
+        })
+        .expect("submitted");
+    for _ in 0..3 {
+        store.space_timer();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let f = store.space_figures();
+    if (f.hold, f.writes_held) != (Some(Hold::Bound), 1) || !done.is_empty() {
+        return Err(format!("not held: {f:?}, {done:?}"));
+    }
+    store.pass_scrub_through(true);
+    control.hold(true);
+    let x = 5 * CHUNK + 100;
+    let began = std::time::Instant::now();
+    store
+        .submit(Request {
+            id: RequestId(2),
+            op: read_op(x, 1),
+        })
+        .expect("submitted");
+    store
+        .submit(Request {
+            id: RequestId(3),
+            op: write_op(CHUNK, 1, 0x31),
+        })
+        .expect("submitted");
+    if !answered(&mut store, &mut done, 3) {
+        return Err("the write that allocates nothing did not go on".into());
+    }
+    store.allow_cache_eviction(true);
+    if !answered(&mut store, &mut done, 1) {
+        return Err(format!("the held write: {:?}", store.space_figures()));
+    }
+    if began.elapsed() > Duration::from_secs(2) {
+        return Err(format!(
+            "the held write went on after {:?}",
+            began.elapsed()
+        ));
+    }
+    if done.iter().any(|c| c.id.0 == 2) {
+        return Err("the miss was answered before its fetch".into());
+    }
+    control.hold(false);
+    if !answered(&mut store, &mut done, 2) {
+        return Err("the miss was not answered".into());
+    }
+    let at = done.iter().position(|c| c.id.0 == 2).expect("there");
+    let read = done.remove(at);
+    let mut want = vec![0; BLOCK_USIZE];
+    base_block(x, &mut want);
+    if read.buf.map(|b| b.to_vec()) != Some(want) || present(&store, x) {
+        return Err("the miss read other than the base, or was stored".into());
+    }
+    for block in first..first + 128 {
+        rig.model.insert(block, 0x66);
+    }
+    rig.model.insert(CHUNK, 0x31);
+    rig.check(&mut store, "beside a held write")
+}
+
+#[test]
+fn a_scrubs_miss_leaves_a_write_held_by_the_bound_as_it_was() {
+    scrub_beside_a_held_write(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_held_write_test_notices_a_miss_that_waits_for_its_fetch() {
+    assert!(scrub_beside_a_held_write(Mutants::PASS_THROUGH_WAITS).is_err());
+}

@@ -68,8 +68,8 @@
 //! ([`Zfs::scrubbing`]), so that a scrub's end, or one begun around the
 //! agent, is told within a round. A refusal or no answer is said once
 //! and is not an error: the scrub then reads through the cache. The
-//! daemon's side is not built (the control protocol's docs); `skyzfsd`
-//! refuses the request.
+//! daemon's side is built from M3.8's step 6b (the control protocol's
+//! docs); a daemon before it refuses the request `malformed`.
 //!
 //! # The agent's own scrub
 //!

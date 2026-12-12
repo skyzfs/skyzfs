@@ -234,11 +234,17 @@
 //!   says what the daemon holds now. Asking twice is asking once. The
 //!   agent says `yes` before a scrub it starts, and at each round of
 //!   `run` what the pool's `zpool status` shows (`crates/skyzfs-agent`,
-//!   `program`). **The daemon's side is not built**: the pass-through is
-//!   the store's, a later package, and `skyzfsd` refuses `scrub`
-//!   `malformed`, as a daemon that does not know the verb does; the
-//!   agent reads any refusal as "not passed through" and goes on, the
-//!   scrub then reading through the cache.
+//!   `program`). The daemon tells its store at the next turn of its
+//!   queue (M3.8 step 6b) and answers once the store has it, with or
+//!   without an uploader; a `complete` volume has no miss, and the
+//!   answer echoes all the same. The daemon keeps it in memory only:
+//!   each start begins with no scrub passed through, and nothing ends
+//!   it but `scrub running=no` (the agent says what `zpool status`
+//!   shows at each round, so an agent that died mid-scrub leaves the
+//!   pass-through on until the next agent's round). A daemon before
+//!   step 6b refuses `scrub` `malformed`, as a daemon that does not
+//!   know the verb does; the agent reads any refusal as "not passed
+//!   through" and goes on, the scrub then reading through the cache.
 //!
 //! A name T that no publish can have
 //! ([`valid_name`]) is refused `name` by each of

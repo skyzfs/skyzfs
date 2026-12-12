@@ -641,7 +641,8 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
 /// `zfs_dirty_data_max` and the floor it comes from. A `complete`
 /// volume's other fields are zeros, eviction's and the fallback's among
 /// them (step 4): the candidates' bytes, the times past the bound, and
-/// the chunks evicted and the passes run (step 4c).
+/// the chunks evicted and the passes run (step 4c), and whether a scrub
+/// is passed through and the blocks passed (step 6b).
 fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheShown {
     let held = CacheShown {
         hold: match space.hold {
@@ -679,6 +680,8 @@ fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheSh
         past_bound: f.past_bound,
         evicted: f.evicted,
         passes: f.passes,
+        scrub: f.scrub,
+        passed: f.passed,
         present_blocks: f.present_blocks,
         slots_used: f.slots_used,
         fetches: f.fetches,
@@ -3435,6 +3438,8 @@ mod tests {
             past_bound: 17,
             evicted: 18,
             passes: 19,
+            scrub: true,
+            passed: 20,
         };
         assert_eq!(
             cache_shown_of(Some(figures), space),
@@ -3465,6 +3470,8 @@ mod tests {
                 reads_waiting: 6,
                 evicted: 18,
                 passes: 19,
+                scrub: true,
+                passed: 20,
             }
         );
         assert_eq!(

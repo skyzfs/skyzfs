@@ -674,6 +674,16 @@ impl Mutants {
     /// by a release, an `allow_cache_eviction(true)` or a pass's punch
     /// (`serve --plant no-wake`, M3.8 step 4c).
     pub(crate) const HELD_WOKEN_BY_TIMER_ONLY: u128 = 1 << 121;
+    /// While a scrub is passed through, a miss's fetch is filled into
+    /// the image all the same (M3.8, step 6b; N3's "not stored").
+    pub(crate) const PASS_THROUGH_STORES: u128 = 1 << 122;
+    /// While a scrub is passed through, a miss waits on the queue's
+    /// thread for its fetch to end, as [`Mutants::CACHE_WAITS_FOR_FETCH`]
+    /// does (M3.8, step 6b).
+    pub(crate) const PASS_THROUGH_WAITS: u128 = 1 << 123;
+    /// While a scrub is passed through, a miss is widened to its
+    /// read-ahead window all the same (M3.8, step 6b).
+    pub(crate) const PASS_THROUGH_WIDENS: u128 = 1 << 124;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0

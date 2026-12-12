@@ -563,7 +563,8 @@ pub struct World {
     pub status_reads: u32,
     /// What each `scrub` request told the daemon.
     pub scrub_told: Vec<bool>,
-    /// Whether the daemon refuses `scrub` (`malformed`, as `skyzfsd`).
+    /// Whether the daemon refuses `scrub` (`malformed`, as `skyzfsd`
+    /// before M3.8's step 6b).
     pub scrub_refused: bool,
     /// Each barred command run ([`Zfs::barred`]), at its time, as a line.
     pub barred: Vec<(u64, String)>,
