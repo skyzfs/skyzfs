@@ -253,7 +253,8 @@ async fn a_swap_that_never_landed_is_judged_by_the_same_rule_again() {
 /// head (which leaves the row). Descent is `Base` again, but the row is
 /// no longer the approved one: the next whole cut is a mismatch (head
 /// moved), and nothing goes over the rollback. Without the rollback,
-/// the check's advance to the landed commit clears the mark.
+/// the check's advance to the landed commit clears the mark, pinned
+/// right after the check, before the upload's own advance.
 #[tokio::test]
 async fn the_rule_does_not_outlive_the_approved_row() {
     for rolled_back in [true, false] {
@@ -286,6 +287,17 @@ async fn the_rule_does_not_outlive_the_approved_row() {
         fx.write(&mut store, 13, 0x13);
         fx.group(&mut store, 10);
         let mut up = fx.driver(store, 8);
+        if !rolled_back {
+            // The check's own advance (`Descent::Pending`), pinned
+            // before the upload's advance could hide a defect of it.
+            assert_eq!(up.doing(), Doing::Checking);
+            up.step().await.expect("the check");
+            assert_eq!(up.figures().bases_advanced, 1, "the check's advance");
+            assert_eq!(up.local().cache_base(), Some(landed.head));
+            assert_eq!(up.local().cache_pending(), None);
+            assert_eq!(up.local().cache_rebased(), None, "the check's advance");
+            assert_eq!(header_version(&fx.disk), 3, "the check's advance");
+        }
         let steps = up.run().await.expect("the check");
         if rolled_back {
             assert!(
@@ -308,7 +320,7 @@ async fn the_rule_does_not_outlive_the_approved_row() {
             assert_eq!(up.local().cache_rebased(), Some(approved(&head)));
         } else {
             assert_eq!(up.figures().bases_advanced, 2, "{steps:?}");
-            assert_eq!(up.local().cache_rebased(), None, "the check's advance");
+            assert_eq!(up.local().cache_rebased(), None, "the upload's advance");
             fx.died(up);
             assert_eq!(header_version(&fx.disk), 3);
         }

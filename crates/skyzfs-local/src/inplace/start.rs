@@ -344,6 +344,36 @@ fn within_unit(what: Under, block: io::Result<u64>, unit: u64) -> Result<(), Ope
     }
 }
 
+/// `volume`'s home image in `dir`, opened and checked as every open
+/// checks it: there, its block within the write unit where `blocks`,
+/// and of the volume's size. A rebase checks it the same way before it
+/// changes anything ([`super::rebase::stored`]). Nothing is written.
+pub(super) fn open_home<D: Dir>(
+    dir: &D,
+    volume: &Volume,
+    blocks: bool,
+) -> Result<D::File, OpenError> {
+    let home = match dir.open(HOME_NAME) {
+        Ok(home) => home,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(OpenError::Damaged("there is no home image"))
+        }
+        Err(e) => return Err(io_error("opening the home image")(e)),
+    };
+    // The image is checked for itself: it can lie on another file
+    // system than its directory (a mount point, a link elsewhere).
+    if blocks {
+        within_unit(Under::Home, home.block_size(), u64::from(volume.write_unit))?;
+    }
+    let size = home.len().map_err(io_error("reading the home image"))?;
+    if size != volume.size {
+        return Err(OpenError::Damaged(
+            "the home image is not of the volume's size",
+        ));
+    }
+    Ok(home)
+}
+
 /// Take the lock of the volume in `dir` and nothing else: nothing is
 /// read or written. While another instance has the lock this fails
 /// with [`OpenError::Locked`]. Dropping the lock releases it.
@@ -840,24 +870,11 @@ impl<D: Dir> Opened<D> {
         if blocks {
             within_unit(Under::Directory, dir.block_size(), unit)?;
         }
-        let home = match dir.open(HOME_NAME) {
-            Ok(home) => home,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(OpenError::Damaged("there is no home image"))
-            }
-            Err(e) => return Err(io_error("opening the home image")(e)),
-        };
-        // The image is checked for itself: it can lie on another file
-        // system than its directory (a mount point, a link elsewhere).
-        if blocks && !mutants.has(Mutants::HOME_ANY_BLOCKS) {
-            within_unit(Under::Home, home.block_size(), unit)?;
-        }
-        let size = home.len().map_err(io_error("reading the home image"))?;
-        if size != volume.size {
-            return Err(OpenError::Damaged(
-                "the home image is not of the volume's size",
-            ));
-        }
+        let home = open_home(
+            dir,
+            &volume,
+            blocks && !mutants.has(Mutants::HOME_ANY_BLOCKS),
+        )?;
         let geometry = Geometry::new(
             volume.size / SIZE_UNIT,
             options.queue_depth,

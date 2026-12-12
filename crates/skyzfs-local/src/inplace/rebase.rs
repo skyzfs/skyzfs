@@ -52,7 +52,9 @@
 //! then a re-run, converges.
 //!
 //! - R1 ([`begin`]): the record, by a temporary file, synced, renamed,
-//!   and the directory synced.
+//!   and the directory synced. [`finish`] syncs the directory again
+//!   before R2: where a run died, or saw that sync fail, after the
+//!   rename, the re-run's mark "begun" cannot outlive the record.
 //! - R2: the present map's header marked "begun" with the approved head
 //!   and row (version 4), synced.
 //! - R3: a new start token, synced: the held cuts' state and
@@ -418,14 +420,18 @@ pub enum NotStored {
     Other(String),
 }
 
-/// What the volume in `dir` stores ([`Stored`]): the volume file, and
-/// the present map read as an open reads it (the file synced first,
-/// which writes nothing). Nothing is written.
+/// What the volume in `dir` stores ([`Stored`]): the volume file, the
+/// home image checked as an open checks it (there, its block within the
+/// write unit, of the volume's size: a volume the open refuses is not
+/// rebased, and its local data stays as it is), and the present map
+/// read as an open reads it (the file synced first, which writes
+/// nothing). Nothing is written.
 pub fn stored<D: Dir>(dir: &D) -> Result<Stored, NotStored> {
     let volume = Volume::read(dir).map_err(|e| NotStored::Other(e.to_string()))?;
     if volume.policy != Policy::Cache {
         return Err(NotStored::NotCache);
     }
+    super::start::open_home(dir, &volume, true).map_err(|e| NotStored::Other(e.to_string()))?;
     let (map, _) = super::start::read_present(dir, &volume, super::Mutants::default())
         .map_err(|e| NotStored::Other(e.to_string()))?;
     let base = map
@@ -498,6 +504,15 @@ pub(crate) fn finish_with<D: Dir>(
             "{REBASE_NAME} is another volume's (identity {}), not this one's",
             hex(&record.identity)
         ));
+    }
+    // R1's directory sync, again: a run before this one may have died,
+    // or seen that sync fail, after the record was renamed in, and the
+    // record must be durable before R2 marks the header begun (a power
+    // cut would otherwise leave the mark with no record, which neither a
+    // start nor a re-run gets out of).
+    if !mutants.has(RebaseMutants::RERUN_SKIPS_DIR_SYNC) {
+        dir.sync()
+            .map_err(|e| format!("syncing the directory: {e}"))?;
     }
     let (mut map, mut file) = super::start::read_present(dir, &volume, super::Mutants::default())
         .map_err(|e: Unreadable| e.to_string())?;

@@ -437,3 +437,91 @@ fn a_record_of_another_volume_is_refused() {
     assert!(finish(&disk, &other, &mut on).is_err());
     assert!(disk.image() == before);
 }
+
+/// R1's directory sync failed (or the run died before it) after the
+/// rename: the re-run finds the record and goes on from R2, which syncs
+/// the directory first, so that a power cut after R2 still leaves the
+/// record beside the header marked begun, and a re-run converges. The
+/// defect leaves the mark with no record: a start refuses it, and no
+/// re-run of the daemon's takes it (`skyzfsd rebase` exits 1).
+#[test]
+fn a_rerun_after_r1s_directory_sync_failed_makes_the_record_durable_first() {
+    for (mutants, holds) in [
+        (RebaseMutants::default(), true),
+        (RebaseMutants(RebaseMutants::RERUN_SKIPS_DIR_SYNC), false),
+    ] {
+        let disk = stopped_volume(46);
+        let record = record(&disk);
+        let mut on = |_: Step| ControlFlow::Continue(());
+        // The record's sync, then the directory's, which fails.
+        disk.fail_sync(1, false);
+        assert!(begin(&disk, &record, &mut on).is_err(), "{mutants:?}");
+        disk.kill();
+        assert_eq!(
+            read_record(&disk),
+            Ok(Some(record)),
+            "{mutants:?}: the rename is seen"
+        );
+        let mut at_begun = |step: Step| {
+            if step == Step::Begun {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        assert_eq!(
+            finish_with(&disk, &record, &mut at_begun, mutants),
+            Ok(Discarded::Stopped(Step::Begun)),
+            "{mutants:?}"
+        );
+        disk.power_cut(crate::sim::LoseAll);
+        let found = stored(&disk).expect("stored");
+        assert!(
+            matches!(found.mark, Some(RebaseMark::Begun(_))),
+            "{mutants:?}: R2 was synced"
+        );
+        assert!(matches!(
+            start(&disk, RebaseMutants::default()),
+            Err(OpenError::RebaseBegun(_))
+        ));
+        let kept = read_record(&disk).expect("readable");
+        assert_eq!(kept.is_some(), holds, "{mutants:?}: the record");
+        if holds {
+            assert_eq!(
+                rebase(&disk, None, RebaseMutants::default()),
+                Discarded::Done { punched: true }
+            );
+            assert_discarded(&disk, "a re-run after R1's sync failed");
+            start(&disk, RebaseMutants::default()).expect("served after the re-run");
+        }
+    }
+}
+
+/// A volume whose home image the open refuses (here one block longer
+/// than the volume) is not rebased: `stored` refuses it as the open
+/// does, before the record, and the volume's files are as they were.
+#[test]
+fn a_home_image_the_open_refuses_is_refused_with_nothing_changed() {
+    let disk = stopped_volume(47);
+    let mut home = disk.open(crate::store::HOME_NAME).expect("the image");
+    let len = home.len().expect("its length");
+    home.extend(len + BLOCK).expect("one block more");
+    home.sync().expect("synced");
+    drop(home);
+    disk.kill();
+    let before = disk.image();
+    assert!(matches!(
+        start(&disk, RebaseMutants::default()),
+        Err(OpenError::Damaged(_))
+    ));
+    disk.kill();
+    match stored(&disk) {
+        Err(crate::inplace::rebase::NotStored::Other(why)) => {
+            assert!(why.contains("not of the volume's size"), "{why}")
+        }
+        other => panic!("stored is {other:?}"),
+    }
+    disk.kill();
+    assert!(disk.image() == before, "nothing written");
+    assert_eq!(read_record(&disk), Ok(None));
+}

@@ -295,6 +295,10 @@ impl RebaseMutants {
     pub(crate) const OPEN_IGNORES_RECORD: u16 = 1 << 6;
     /// A start takes no notice of a header marked begun.
     pub(crate) const OPEN_IGNORES_BEGUN: u16 = 1 << 7;
+    /// Steps R2 to R6 start without syncing the directory: a record a
+    /// run before renamed in, and did not make durable, stays so under
+    /// the header marked begun.
+    pub(crate) const RERUN_SKIPS_DIR_SYNC: u16 = 1 << 8;
 
     pub(crate) fn has(self, flag: u16) -> bool {
         self.0 & flag != 0
