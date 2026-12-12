@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::fetch::{BaseContent, FakeControl, FakeFetch};
+use crate::inplace::cache::ScrubMutants;
 
 /// The base's commit, as the tests' volumes name it.
 const COMMIT: [u8; 32] = [0xc0; 32];
@@ -3178,4 +3179,329 @@ fn a_write_held_for_space_starts_no_pass() {
     assert_eq!(present_blocks(&store), present);
     assert_eq!(disk.writes_of(crate::store::HOME_NAME), writes);
     assert!(done.is_empty(), "{done:?}");
+}
+
+/// While a scrub is passed through (M3.8, step 6b; N3, "Scrub"), a miss
+/// is fetched, returned and not stored: no block present, no slot, no
+/// fill, no read-ahead, and the same block asked again is fetched again;
+/// a hit is read from the image as usual; a read of present and absent
+/// blocks together returns each as it is. With the scrub off again the
+/// next miss fills, widened to its window. Each check says what it found
+/// wrong, for the planted defects.
+fn scrub_misses(mutants: u8) -> Result<(), String> {
+    let disk = cache_disk(21, 0);
+    let (mut store, control) = start_cache_with(&disk, 0, IoMode::default(), BOOT, false, None)?;
+    store.plant_scrub(mutants);
+    let check = |store: &mut InPlace<SimDisk>, id: u64, first: u64, want: Vec<Vec<u8>>| {
+        let done = run(store, id, read_op(first, want.len() as u64));
+        let got = done.buf.ok_or("no buffer")?;
+        for (i, want) in want.iter().enumerate() {
+            if got[i * BLOCK_USIZE..(i + 1) * BLOCK_USIZE] != want[..] {
+                return Err(format!("read {id}: block {} is wrong", first + i as u64));
+            }
+        }
+        Ok::<(), String>(())
+    };
+    if !run(&mut store, 1, write_op(20, 1, 0x20)).result.is_ok() {
+        return Err("the write failed".into());
+    }
+    let before = store.cache_figures().expect("a cache volume");
+    store.pass_scrub_through(true);
+    if store.scrub_passed_through() != Some(true) {
+        return Err("not passed through".into());
+    }
+    check(&mut store, 2, 70, vec![base_of(70), base_of(71)])?;
+    if control.asked() != [(70, 2)] {
+        return Err(format!("widened: {:?}", control.asked()));
+    }
+    let after = store.cache_figures().expect("a cache volume");
+    if (after.present_blocks, after.slots_used, after.filled)
+        != (before.present_blocks, before.slots_used, before.filled)
+        || !store.present_runs(70, 2).is_empty()
+    {
+        return Err(format!("stored: {before:?} then {after:?}"));
+    }
+    if (after.scrub, after.passed, after.reads_waiting) != (true, 2, 0) {
+        return Err(format!("the figures: {after:?}"));
+    }
+    // Not stored, so fetched again.
+    check(&mut store, 3, 71, vec![base_of(71)])?;
+    if control.asked() != [(70, 2), (71, 1)] {
+        return Err(format!("asked again: {:?}", control.asked()));
+    }
+    // A hit is read from the image, and asks nothing.
+    check(&mut store, 4, 20, vec![vec![0x20; BLOCK_USIZE]])?;
+    // Present and absent together.
+    check(
+        &mut store,
+        5,
+        19,
+        vec![base_of(19), vec![0x20; BLOCK_USIZE], base_of(21)],
+    )?;
+    if control.asked()[2..] != [(19, 1), (21, 1)] {
+        return Err(format!("the mixed read asked {:?}", control.asked()));
+    }
+    let during = store.cache_figures().expect("a cache volume");
+    if (during.present_blocks, during.passed) != (before.present_blocks, 5) {
+        return Err(format!("stored: {during:?}"));
+    }
+    // The scrub off again: the next miss fills its window.
+    store.pass_scrub_through(false);
+    check(&mut store, 6, 70, vec![base_of(70)])?;
+    if control.asked()[4..] != [(64, 64)] {
+        return Err(format!("after the scrub: {:?}", control.asked()));
+    }
+    let off = store.cache_figures().expect("a cache volume");
+    if off.scrub || off.present_blocks != before.present_blocks + 64 || off.passed != 5 {
+        return Err(format!("after the scrub: {off:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_miss_during_a_scrub_is_returned_and_not_stored() {
+    scrub_misses(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_scrub_test_notices_a_miss_stored_or_widened() {
+    for mutant in [ScrubMutants::STORES, ScrubMutants::WIDENS] {
+        assert!(scrub_misses(mutant).is_err(), "mutant {mutant:#x}");
+    }
+}
+
+/// A write that comes while a scrub's miss waits for its fetch does not
+/// wait for it, and the read sees it (R3 allows it, as without a scrub;
+/// R9: what it returns is the write, or the base, block by block); the
+/// blocks the fetch brought stay absent and the write's is present.
+/// Then a miss whose blocks a fetch begun before the scrub is bringing:
+/// no second fetch, and once it ends during the scrub nothing of it is
+/// stored, both reads answered.
+#[test]
+fn a_write_beside_a_passed_through_miss_is_seen_and_kept() {
+    for io in [IoMode::default(), OTHER_IO[1]] {
+        let disk = cache_disk(22, 0);
+        let (mut store, control) =
+            start_cache_with(&disk, 0, io, BOOT, false, None).expect("starts");
+        store.pass_scrub_through(true);
+        control.hold(true);
+        let mut done = Vec::new();
+        submit(&mut store, 1, read_op(10, 2));
+        submit(&mut store, 2, write_op(11, 1, 0x77));
+        assert!(completed(&mut store, &mut done, 2).result.is_ok());
+        store.poll(&mut done);
+        assert!(done.is_empty(), "the read waits for its fetch");
+        control.hold(false);
+        let c = completed(&mut store, &mut done, 1);
+        assert!(c.result.is_ok());
+        let got = c.buf.expect("a buffer");
+        assert_eq!(&got[..BLOCK_USIZE], &base_of(10)[..]);
+        assert_eq!(&got[BLOCK_USIZE..], &[0x77; BLOCK_USIZE][..]);
+        assert_eq!(store.present_runs(0, 64), vec![(11, 1)]);
+        assert_eq!(control.asked(), vec![(10, 2)]);
+        assert_eq!(
+            content(&mut store, 11).expect("reads"),
+            vec![0x77; BLOCK_USIZE]
+        );
+        assert_eq!(content(&mut store, 10).expect("reads"), base_of(10));
+
+        // A fetch begun before the scrub, widened, and held.
+        store.pass_scrub_through(false);
+        control.hold(true);
+        submit(&mut store, 3, read_op(130, 1));
+        store.poll(&mut done);
+        assert_eq!(control.asked()[2..], [(128, 64)]);
+        store.pass_scrub_through(true);
+        submit(&mut store, 4, read_op(150, 2));
+        store.poll(&mut done);
+        assert_eq!(control.asked().len(), 3, "no second fetch");
+        control.hold(false);
+        let three = completed(&mut store, &mut done, 3);
+        let four = completed(&mut store, &mut done, 4);
+        assert_eq!(three.buf.expect("a buffer").to_vec(), base_of(130));
+        let got = four.buf.expect("a buffer");
+        assert_eq!(&got[..BLOCK_USIZE], &base_of(150)[..]);
+        assert_eq!(&got[BLOCK_USIZE..], &base_of(151)[..]);
+        assert!(store.present_runs(128, 64).is_empty(), "nothing stored");
+        let f = store.cache_figures().expect("a cache volume");
+        assert_eq!((f.passed, f.reads_waiting), (3 + 64, 0));
+    }
+}
+
+/// A fetch of 100 ms during a scrub delays no read or write of present
+/// blocks: the store asks for it and goes on, as without a scrub. The
+/// planted defect waits for it on the queue's thread while a scrub is
+/// passed through.
+fn a_slow_scrub_fetch_delays(mutants: u8) -> Result<(), String> {
+    let disk = cache_disk(23, 0);
+    let (mut store, control) = start_cache(&disk, 0, IoMode::default(), BOOT, false)?;
+    store.plant_scrub(mutants);
+    for (id, block) in [(1, 10), (2, 11)] {
+        if run(&mut store, id, write_op(block, 1, 0x77))
+            .result
+            .is_err()
+        {
+            return Err("a write failed".into());
+        }
+    }
+    store.pass_scrub_through(true);
+    control.delay(Some(Duration::from_millis(100)));
+    let mut done = Vec::new();
+    submit(&mut store, 3, read_op(300, 1));
+    submit(&mut store, 4, read_op(10, 1));
+    submit(&mut store, 5, write_op(11, 1, 0x78));
+    let read = completed(&mut store, &mut done, 4);
+    let write = completed(&mut store, &mut done, 5);
+    let present_done = std::time::Instant::now();
+    if read.buf.map(|b| b.to_vec()) != Some(vec![0x77; BLOCK_USIZE]) || write.result.is_err() {
+        return Err("the present block's read or write went wrong".into());
+    }
+    let absent = completed(&mut store, &mut done, 3);
+    if absent.buf.map(|b| b.to_vec()) != Some(base_of(300)) {
+        return Err("the absent block read other than the base".into());
+    }
+    match control.ended_at().first() {
+        Some(&ended) if present_done < ended => Ok(()),
+        Some(_) => Err("the present block's read and write ended after the fetch".into()),
+        None => Err("no fetch ended".into()),
+    }
+}
+
+#[test]
+fn a_slow_fetch_during_a_scrub_delays_no_request_on_present_blocks() {
+    a_slow_scrub_fetch_delays(0).expect("not delayed");
+}
+
+#[test]
+fn the_slow_scrub_fetch_test_notices_a_wait_on_the_queues_thread() {
+    assert_eq!(
+        a_slow_scrub_fetch_delays(ScrubMutants::WAITS),
+        Err("the present block's read and write ended after the fetch".to_owned())
+    );
+}
+
+/// The channel's read during a scrub is the agent's, not the scrub's:
+/// the fetch of its blocks is filled, as without a scrub, and it is
+/// answered.
+#[test]
+fn the_channels_read_during_a_scrub_fills_as_before() {
+    let disk = cache_disk(24, 0);
+    let (mut store, _control) =
+        start_cache(&disk, 0, IoMode::default(), BOOT, false).expect("starts");
+    store.pass_scrub_through(true);
+    let mut buf = Buf::zeroed(2);
+    let began = std::time::Instant::now();
+    loop {
+        match store.read_volume(40, &mut buf) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => panic!("{e}"),
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "never read");
+        store.wait(&mut Vec::new(), Duration::from_millis(5));
+    }
+    assert_eq!(&buf[..BLOCK_USIZE], &base_of(40)[..]);
+    assert_eq!(store.present_runs(40, 2), vec![(40, 2)]);
+    assert_eq!(store.cache_figures().expect("cache").passed, 0);
+}
+
+/// What ends a scrub's pass-through where the agent that said it runs
+/// says nothing more (M3.8, step 6b, the lead's ruling): the agent says
+/// `scrub running=yes` again every 30 s while its scrub runs, and the
+/// store ends the pass-through [`SCRUB_EXPIRES`] (90 s) after the last
+/// `yes`, counted in `scrub_expired`. On a fake clock: one `yes` and no
+/// more is still passed through just before 90 s, ends at 90 s and
+/// counts one expiry, and a later look counts none; a `yes` every 30 s
+/// keeps it on well past 90 s, and its looks count none; `no` ends it
+/// with no expiry counted, and a look past 90 s after it counts none.
+/// Each check says what it found wrong, for the planted defects.
+fn scrub_expiry(mutants: u8) -> Result<(), String> {
+    let disk = cache_disk(23, 0);
+    let (mut store, _control) = start_cache_with(&disk, 0, IoMode::default(), BOOT, false, None)?;
+    store.plant_scrub(mutants);
+    let figures = |store: &InPlace<SimDisk>| {
+        let f = store.cache_figures().expect("a cache volume");
+        (f.scrub, f.scrub_expired)
+    };
+    let secs = Duration::from_secs;
+    let t0 = std::time::Instant::now();
+    if SCRUB_EXPIRES != secs(90) {
+        return Err(format!("the expiry is {SCRUB_EXPIRES:?}"));
+    }
+    // One `yes`, and no more.
+    store.pass_scrub_through_at(true, t0);
+    if store.scrub_timer(t0 + secs(90) - Duration::from_millis(1)) {
+        return Err("ended before 90 s".into());
+    }
+    if figures(&store) != (true, 0) {
+        return Err(format!("before 90 s: {:?}", figures(&store)));
+    }
+    if !store.scrub_timer(t0 + secs(90)) {
+        return Err("not ended at 90 s with no `yes`".into());
+    }
+    if store.scrub_passed_through() != Some(false) || figures(&store) != (false, 1) {
+        return Err(format!("at 90 s: {:?}", figures(&store)));
+    }
+    if store.scrub_timer(t0 + secs(200)) || figures(&store) != (false, 1) {
+        return Err(format!("a later look: {:?}", figures(&store)));
+    }
+    // A `yes` every 30 s: still on at 150 s, no expiry counted.
+    let t1 = t0 + secs(300);
+    for k in 0..5u64 {
+        let told = t1 + secs(30 * k);
+        store.pass_scrub_through_at(true, told);
+        for look in [secs(1), secs(29), secs(30) - Duration::from_millis(1)] {
+            if store.scrub_timer(told + look) {
+                return Err(format!(
+                    "ended {look:?} after the `yes` at {} s, with a `yes` every 30 s",
+                    30 * k
+                ));
+            }
+        }
+    }
+    if store.scrub_passed_through() != Some(true) || figures(&store) != (true, 1) {
+        return Err(format!("with a `yes` every 30 s: {:?}", figures(&store)));
+    }
+    // `no` ends it, and no expiry is counted then or later.
+    store.pass_scrub_through_at(false, t1 + secs(150));
+    for look in [secs(150), secs(240), secs(1000)] {
+        if store.scrub_timer(t1 + look) {
+            return Err(format!("an expiry counted after `no`, at {look:?}"));
+        }
+    }
+    if store.scrub_passed_through() != Some(false) || figures(&store) != (false, 1) {
+        return Err(format!("after `no`: {:?}", figures(&store)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scrub_passed_through_ends_90_s_after_the_last_yes() {
+    scrub_expiry(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_expiry_test_notices_no_expiry_or_a_yes_that_does_not_renew() {
+    for mutant in [ScrubMutants::NEVER_EXPIRES, ScrubMutants::YES_NOT_RENEWED] {
+        let found = scrub_expiry(mutant);
+        assert!(found.is_err(), "mutant {mutant:#x}");
+    }
+    assert_eq!(
+        scrub_expiry(ScrubMutants::NEVER_EXPIRES),
+        Err("not ended at 90 s with no `yes`".into())
+    );
+    assert!(scrub_expiry(ScrubMutants::YES_NOT_RENEWED)
+        .is_err_and(|e| e.contains("with a `yes` every 30 s")));
+}
+
+/// A `complete` volume has nothing to pass through, and so nothing to
+/// end: the timer ends nothing.
+#[test]
+fn the_scrub_timer_ends_nothing_on_a_complete_volume() {
+    let disk = created(24, 0);
+    let mut store = start(&disk, 0, false).expect("starts");
+    let t0 = std::time::Instant::now();
+    store.pass_scrub_through_at(true, t0);
+    assert!(!store.scrub_timer(t0 + Duration::from_secs(1000)));
+    assert_eq!(store.scrub_passed_through(), None);
 }

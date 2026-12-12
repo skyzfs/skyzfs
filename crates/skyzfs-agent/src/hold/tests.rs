@@ -92,10 +92,11 @@ fn the_fields_are_read_where_the_daemon_writes_them() {
     );
 }
 
-/// The twenty-fourth version is read at the same places; earlier ones
-/// are no status; a file of another length, a foreign magic or a later
-/// version is an error. Mutants: v24 not read, an earlier version read
-/// as an error, a later one as no status, the length not checked.
+/// The twenty-fourth to the twenty-sixth versions are read at the same
+/// places; earlier ones are no status; a file of another length, a
+/// foreign magic or a later version is an error. Mutants: v24 or v25 not
+/// read (v26 is what the daemon writes), an earlier version read as an
+/// error, a later one as no status, the length not checked.
 #[test]
 fn only_the_versions_with_the_fields_are_read() {
     let bytes = written(Some(CacheShown {
@@ -116,13 +117,18 @@ fn only_the_versions_with_the_fields_are_read() {
         }),
     });
     assert_eq!(decode(&v24), Ok(held));
+    let mut v25 = bytes[..1680].to_vec();
+    v25[..8].copy_from_slice(b"SKYZST25");
+    assert_eq!(decode(&v25), Ok(held));
+    assert_eq!((bytes.len(), &bytes[..8]), (1704, &b"SKYZST26"[..]));
+    assert_eq!(decode(&bytes), Ok(held));
     for magic in [b"SKYZSTA8", b"SKYZSTA9", b"SKYZST10", b"SKYZST23"] {
         let mut old = vec![0u8; 1472];
         old[..8].copy_from_slice(magic);
         assert_eq!(decode(&old), Ok(None), "{magic:?}");
     }
     let mut later = bytes.clone();
-    later[..8].copy_from_slice(b"SKYZST26");
+    later[..8].copy_from_slice(b"SKYZST27");
     let mut foreign = bytes.clone();
     foreign[..8].copy_from_slice(b"NOTMINE!");
     let mut short = bytes.clone();

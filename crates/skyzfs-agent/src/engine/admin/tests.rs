@@ -373,3 +373,113 @@ fn each_round_tells_the_daemon_whether_a_scrub_runs() {
     assert_eq!(tended.expect("tended").scrubbing, None);
     assert!(complete.borrow().scrub_told.is_empty());
 }
+
+/// Run's waits on the fake clock: the agent asked whether the note has
+/// news every [`crate::program::WAKE`], as `run` asks it while it waits
+/// for a tick, until `until_ms` on the clock that does not step.
+fn waits(world: &Rc<RefCell<World>>, agent: &mut FakeAgent, until_ms: u64) {
+    while world.borrow().now_ms - EPOCH_MS < until_ms {
+        let _ = agent.note_came();
+        world.borrow_mut().advance(crate::program::WAKE);
+    }
+}
+
+/// While a scrub the agent told runs, it says `scrub running=yes` again
+/// every [`SCRUB_TOLD_EVERY`] (30 s; the lead's ruling on M3.8 step 6b:
+/// the daemon ends the pass-through 90 s after the last), at the points
+/// where it asks whether to go on; once `zpool status` shows it ended,
+/// it says `no`, once, and nothing more. During a hold it says `yes`
+/// again without asking ZFS, and once the hold has ended it asks again.
+/// What a re-send could not tell is said at the next round's care.
+/// Mutants: no re-send (the daemon then ends the pass-through at 90 s);
+/// another period; `no` never said at the scrub's end; `yes` said again
+/// after the end.
+#[test]
+fn a_scrub_told_is_told_again_every_30_s_and_no_at_its_end() {
+    assert_eq!(SCRUB_TOLD_EVERY, Duration::from_secs(30));
+    let world = world(true, false);
+    world.borrow_mut().scrubbing = true;
+    let mut agent = agent(&world);
+    let t0 = world.borrow().now_ms - EPOCH_MS;
+    let (tended, said) = tend(&mut agent, None);
+    assert_eq!(tended.expect("tended").scrubbing, Some(true));
+    assert!(said.is_empty(), "{said:?}");
+    waits(&world, &mut agent, t0 + 100_000);
+    assert_eq!(
+        world.borrow().scrub_told_at,
+        [
+            (t0, true),
+            (t0 + 30_000, true),
+            (t0 + 60_000, true),
+            (t0 + 90_000, true)
+        ]
+    );
+    // The scrub ends: `no` at the next look, once.
+    world.borrow_mut().scrubbing = false;
+    waits(&world, &mut agent, t0 + 300_000);
+    assert_eq!(
+        world.borrow().scrub_told_at[4..],
+        [(t0 + 120_000, false)],
+        "{:?}",
+        world.borrow().scrub_told_at
+    );
+
+    // During a hold: `yes` again without asking ZFS (which would say
+    // the scrub ended), then `no` once the hold has ended.
+    let world = self::world(true, false);
+    world.borrow_mut().scrubbing = true;
+    let mut agent = self::agent(&world);
+    let t0 = world.borrow().now_ms - EPOCH_MS;
+    let _ = tend(&mut agent, None);
+    world.borrow_mut().scrubbing = false;
+    world.borrow_mut().status = Some(Shown {
+        cache: true,
+        held: Some(HELD),
+    });
+    waits(&world, &mut agent, t0 + 65_000);
+    world.borrow_mut().status = Some(Shown {
+        cache: true,
+        held: None,
+    });
+    waits(&world, &mut agent, t0 + 200_000);
+    assert_eq!(
+        world.borrow().scrub_told_at,
+        [
+            (t0, true),
+            (t0 + 30_000, true),
+            (t0 + 60_000, true),
+            (t0 + 90_000, false)
+        ]
+    );
+
+    // A refusal of a re-send is said once, at the next round's care.
+    let world = self::world(true, false);
+    world.borrow_mut().scrubbing = true;
+    let mut agent = self::agent(&world);
+    let t0 = world.borrow().now_ms - EPOCH_MS;
+    let _ = tend(&mut agent, None);
+    world.borrow_mut().scrub_refused = true;
+    waits(&world, &mut agent, t0 + 70_000);
+    assert_eq!(world.borrow().scrub_told.len(), 3);
+    let (_, said) = tend(&mut agent, None);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("refused malformed"), "{said:?}");
+}
+
+/// A round that tells `no` sends nothing more, and one on a `complete`
+/// volume tells nothing to keep: the waits say nothing. Mutant: the
+/// re-send from any round's word, `no` included.
+#[test]
+fn nothing_is_told_again_after_no_or_on_a_complete_volume() {
+    let world = world(true, false);
+    let mut agent = agent(&world);
+    let _ = tend(&mut agent, None);
+    waits(&world, &mut agent, 200_000);
+    assert_eq!(world.borrow().scrub_told, [false]);
+    let complete = self::world(false, false);
+    complete.borrow_mut().scrubbing = true;
+    let mut agent = self::agent(&complete);
+    let _ = tend(&mut agent, None);
+    waits(&complete, &mut agent, 200_000);
+    assert!(complete.borrow().scrub_told.is_empty());
+}

@@ -259,6 +259,18 @@ pub trait Store {
     fn check_pending(&mut self, pending: bool) {
         let _ = pending;
     }
+
+    /// Whether a scrub of the pool runs, as the agent says on the
+    /// daemon's channel (`scrub running=yes|no`, M3.8 step 6b): not one
+    /// of the uploader's calls, but asked at the desk beside them
+    /// (`Desk::scrub_now`). While one runs a `cache` volume passes its
+    /// misses through: fetched, returned, not stored
+    /// (`InPlace::pass_scrub_through`). In memory only, and waits on
+    /// nothing. By default nothing: a volume that is not `cache` has no
+    /// miss.
+    fn pass_scrub_through(&mut self, running: bool) {
+        let _ = running;
+    }
 }
 
 /// The refusal of a base change on a volume that is not `cache`.
@@ -391,6 +403,10 @@ impl<D: Dir> Store for InPlace<D> {
 
     fn check_pending(&mut self, pending: bool) {
         self.uploader_check_pending(pending);
+    }
+
+    fn pass_scrub_through(&mut self, running: bool) {
+        InPlace::pass_scrub_through(self, running);
     }
 
     fn cuts(&mut self) -> CutsNow {

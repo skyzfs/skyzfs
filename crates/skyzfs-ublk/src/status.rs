@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1680
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1704
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,7 +18,21 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-fifth version (M3.8, step 4c). It adds,
+//! This is the file's twenty-sixth version (M3.8, step 6b). It adds,
+//! after the twenty-fifth's fields, at the end of a `cache` volume's
+//! part, N3's "whether a scrub is passed through": 1 while the agent
+//! has said that a scrub runs (`cache_scrub`, offset 1680), and the
+//! blocks fetched and not stored while one did, since this daemon
+//! started serving (`cache_passed`, offset 1688), and the times the
+//! pass-through ended because no `scrub running=yes` came for 90 s
+//! (`cache_scrub_expired`, offset 1696; the lead's ruling on step 6b).
+//! The design note's status table had no slot for it, so it takes a
+//! new version. Nothing is dropped or moved. The twenty-fifth
+//! (`SKYZST25`, 1680 bytes) and the twenty-fourth are still read, with
+//! the three as 0, and `status` prints the three lines as 0 for them. A reader of an earlier version
+//! refuses this file by its magic.
+//!
+//! The twenty-fifth version (M3.8, step 4c) added,
 //! after the twenty-fourth's fields, at the end of a `cache` volume's
 //! part, eviction's running totals: the chunks evicted since this
 //! daemon started serving (`cache_evicted`, offset 1664) and the passes
@@ -26,7 +40,7 @@
 //! part still begins at 1472, and every field of the twenty-fourth keeps
 //! its place and its key. The twenty-fourth (`SKYZST24`, 1664 bytes) is
 //! still read, with both as 0, and `status` prints both lines as 0 for
-//! it. A reader of an earlier version refuses this file by its magic.
+//! it.
 //!
 //! The twenty-fourth version (M3.8, step 2) added,
 //! after the twenty-third's fields, a `cache` volume's part (offset
@@ -162,7 +176,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST25` |
+//! | 0 | 8 | magic `SKYZST26` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -249,6 +263,9 @@
 //! | 1616 | 48 | the present map and the fetch since this daemon started serving: blocks present (`cache_present_blocks`), slots in use (`cache_slots_used`), fetches begun (`cache_fetches`), blocks filled (`cache_filled`), reads that waited for a fetch (`cache_reads_waited`) and reads waiting now (`cache_reads_waiting`) |
 //! | 1664 | 8 | `cache_evicted`: the chunks evicted since this daemon started serving, a running total: each eviction's batch added as its marks are cleared (M3.8, step 4c). 0 for a `complete` volume and in a file of the twenty-fourth version |
 //! | 1672 | 8 | `cache_passes`: the passes of eviction run since this daemon started serving, each counted once as it starts, however many steps it takes (M3.8, step 4c). 0 for a `complete` volume and in a file of the twenty-fourth version |
+//! | 1680 | 8 | `cache_scrub`: 1 while a scrub is passed through, the agent having said `scrub running=yes` on the channel within the last 90 s and not `no` since (M3.8, step 6b; N3); 0 otherwise. Kept in memory, 0 at each start. 0 for a `complete` volume and in a file of the twenty-fifth version or before |
+//! | 1688 | 8 | `cache_passed`: the blocks fetched while a scrub was passed through, and not stored, since this daemon started serving, a running total (M3.8, step 6b). 0 for a `complete` volume and in a file of the twenty-fifth version or before |
+//! | 1696 | 8 | `cache_scrub_expired`: the times the pass-through ended because no `scrub running=yes` came for 90 s (the agent says it every 30 s while its scrub runs), since this daemon started serving, a running total (M3.8, step 6b, the lead's ruling). 0 for a `complete` volume and in a file of the twenty-fifth version or before |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -300,10 +317,19 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST25";
+const MAGIC: &[u8; 8] = b"SKYZST26";
 /// The version this crate writes.
-pub const VERSION: u32 = 25;
-const LEN: usize = 1680;
+pub const VERSION: u32 = 26;
+const LEN: usize = 1704;
+
+/// The twenty-fifth version, still read: up to the scrub passed
+/// through, at the same places; its `cache` part has
+/// [`TWENTY_FIFTH_CACHE_FIELDS`] fields, and the scrub and the blocks
+/// passed through and the expiries are read as 0.
+const TWENTY_FIFTH_MAGIC: &[u8; 8] = b"SKYZST25";
+const TWENTY_FIFTH_LEN: usize = 1680;
+/// The fields of the twenty-fifth version's `cache` part.
+const TWENTY_FIFTH_CACHE_FIELDS: usize = 26;
 
 /// The twenty-fourth version, still read: up to the chunks evicted, at
 /// the same places; its `cache` part has [`TWENTY_FOURTH_CACHE_FIELDS`]
@@ -322,7 +348,7 @@ const TWENTY_THIRD_LEN: usize = 1472;
 /// of 8 bytes, in the order of [`cache_fields`].
 const CACHE_AT: usize = 1472;
 /// The fields of a `cache` volume's part.
-const CACHE_FIELDS: usize = 26;
+const CACHE_FIELDS: usize = 29;
 
 /// The twenty-second version, still read: up to the stop's requests
 /// left, at the same places.
@@ -704,7 +730,10 @@ coded! {
 /// fallback, `evictable` and `past_bound`, are M3.8's step 4's: a
 /// daemon before it writes them as zeros. Eviction's running totals,
 /// `evicted` and `passes`, are the twenty-fifth version's (step 4c): a
-/// file of the twenty-fourth reads them as 0.
+/// file of the twenty-fourth reads them as 0. Whether a scrub is passed
+/// through, `scrub`, the blocks passed through, `passed`, and the
+/// pass-through's expiries, `scrub_expired`, are the twenty-sixth
+/// version's (step 6b): a file of an earlier one reads them as 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheShown {
     /// Whether the volume is a `cache` volume.
@@ -762,6 +791,17 @@ pub struct CacheShown {
     /// Passes of eviction run since the start (0 in a file of the
     /// twenty-fourth version).
     pub passes: u64,
+    /// Whether a scrub is passed through now (false in a file of the
+    /// twenty-fifth version or before).
+    pub scrub: bool,
+    /// Blocks fetched while a scrub was passed through, and not stored,
+    /// since the start (0 in a file of the twenty-fifth version or
+    /// before).
+    pub passed: u64,
+    /// Times the pass-through ended because no `scrub running=yes`
+    /// came for 90 s, since the start (0 in a file of the twenty-fifth
+    /// version or before).
+    pub scrub_expired: u64,
 }
 
 coded! {
@@ -1515,6 +1555,9 @@ fn cache_fields(cache: &CacheShown) -> [u64; CACHE_FIELDS] {
         cache.reads_waiting,
         cache.evicted,
         cache.passes,
+        u64::from(cache.scrub),
+        cache.passed,
+        cache.scrub_expired,
     ]
 }
 
@@ -1548,6 +1591,9 @@ fn cache_of(fields: &[u64; CACHE_FIELDS]) -> CacheShown {
         reads_waiting: fields[23],
         evicted: fields[24],
         passes: fields[25],
+        scrub: fields[26] == 1,
+        passed: fields[27],
+        scrub_expired: fields[28],
     }
 }
 
@@ -1582,6 +1628,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        26
+    } else if is(TWENTY_FIFTH_LEN, TWENTY_FIFTH_MAGIC) {
         25
     } else if is(TWENTY_FOURTH_LEN, TWENTY_FOURTH_MAGIC) {
         24
@@ -1756,12 +1804,14 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             upload,
             channel,
             // The twenty-fourth version's part ends before the chunks
-            // evicted: they and the passes read as 0.
+            // evicted: they and the passes read as 0; the twenty-fifth's
+            // before the scrub: it, the blocks passed and the expiries
+            // read as 0.
             cache: (version >= 24).then(|| {
-                let fields = if version >= 25 {
-                    CACHE_FIELDS
-                } else {
-                    TWENTY_FOURTH_CACHE_FIELDS
+                let fields = match version {
+                    24 => TWENTY_FOURTH_CACHE_FIELDS,
+                    25 => TWENTY_FIFTH_CACHE_FIELDS,
+                    _ => CACHE_FIELDS,
                 };
                 cache_of(&std::array::from_fn(|i| {
                     if i < fields {
@@ -2309,6 +2359,9 @@ const CACHE_KEYS: [&str; CACHE_FIELDS] = [
     "cache_reads_waiting",
     "cache_evicted",
     "cache_passes",
+    "cache_scrub",
+    "cache_passed",
+    "cache_scrub_expired",
 ];
 
 /// What `status` prints: keys and values, in order.
@@ -2613,9 +2666,10 @@ pub fn report(
         }
         // A `cache` volume's part, from a file of the twenty-fourth
         // version on (M3.8; the chunks evicted and the passes from the
-        // twenty-fifth, 0 for the twenty-fourth): every key, whatever
-        // the volume, and the
-        // bytes of the regions written since the last cut on a `cache`
+        // twenty-fifth, 0 for the twenty-fourth; the scrub, the
+        // blocks passed through and the expiries from the
+        // twenty-sixth, 0 before): every key, whatever the volume, and
+        // the bytes of the regions written since the last cut on a `cache`
         // volume.
         if let Some(cache) = shown.cache {
             let fields = cache_fields(&cache);

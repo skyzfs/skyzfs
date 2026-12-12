@@ -143,7 +143,9 @@ handed to clone_check.py, which says their lines, cunder
 and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py,
 and cevict and cevictne (cache-evict-record.sh, M3.8) to
 cache_evict_check.py, and chold, choldhe, choldnw, cfloor and
-cfloornf (cache-hold-record.sh, M3.8) to cache_hold_check.py.
+cfloornf (cache-hold-record.sh, M3.8) to cache_hold_check.py, and
+ckevict (cache-kevict-record.sh, M3.8) to cache_kevict_check.py, and
+chtags and chtagsc (cache-tags-record.sh, M3.8) to cache_tags_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -168,6 +170,10 @@ FULL_COURSES = ('cfull', 'cfullb', 'cfullu')
 EVICT_COURSES = ('cevict', 'cevictne')
 # cache-hold-record.sh's courses and controls (M3.8), which cache_hold_check.py judges.
 HOLD_COURSES = ('chold', 'choldhe', 'choldnw', 'cfloor', 'cfloornf')
+# cache-kevict-record.sh's course (M3.8), which cache_kevict_check.py judges.
+KEVICT_COURSES = ('ckevict',)
+# cache-tags-record.sh's course and control (M3.8), which cache_tags_check.py judges.
+TAGS_COURSES = ('chtags', 'chtagsc')
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -868,6 +874,14 @@ def main(node_b=real_node_b):
         # The bound's hold and the floor (M3.8): their check.
         import cache_hold_check
         return cache_hold_check.main()
+    if sys.argv[1] in KEVICT_COURSES:
+        # A restart in the middle of an eviction (M3.8): its check.
+        import cache_kevict_check
+        return cache_kevict_check.main()
+    if sys.argv[1] in TAGS_COURSES:
+        # Writes held beyond the tag depth (M3.8): their check.
+        import cache_tags_check
+        return cache_tags_check.main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     t0 = time.monotonic()
     rep = Report(name)
