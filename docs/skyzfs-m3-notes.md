@@ -740,13 +740,13 @@ After step 8 and before M3.9 begins: the stop's operator exit (Q8), a package of
 - **Q7. zed's `vdev_fault`.** The agent cannot stop zed. Recommend relying on M3.8a (zed left the vdev ONLINE through 900 s), pinned in `chold`, with no change to zed's configuration in M3.8. **Decided by the lead 2026-12-10:** as recommended, and `chold` records zed's slow-I/O settings beside its events.
 - **Q8. Defaults and scope.** A `clone` with no `--bound` stays unbounded (no eviction, the free-space hold only); a `cache` `create` with an empty base and a change of the bound after create are not M3.8's; the stop's operator exit (N-5 of the M3.1c vet, named for M3.8) is a package of its own. Recommend as listed. **Decided by the lead 2026-12-10:** as listed, with the operator exit built after step 8 of item 6 and before M3.9 begins.
 
-## M3.8 Q8: the operator exit of the stop (plan, coding, 2026-12-12; revised after the review's vet, commit comment 214912232 on cc5d80fb; for the lead's vet before code)
+## M3.8 Q8: the operator exit of the stop (plan, coding, 2026-12-12; revised after the review's vet, commit comment 214912232 on cc5d80fb, and its re-vet, comment 214913168 on cee379cf; for the lead's vet before code)
 
-**The lead's rulings on the vet.** The first package is `--discard-local` only, offline only. `--keep-local` is a later package of its own (it rewrites history and needs the old base readable); its design is the last paragraph, not built now. The command is built around `no_descent` alone: `Stopped` (the base's advance not synced) is `--acknowledge-failure`'s, and the forced stop (exit 11) needs no exit, since the next start serves.
+**The lead's rulings on the vet.** On the re-vet: the pool check is the agent's, the new whole rule is narrow, and the codes are `skyzfsd` 12 and 13 and agent 14, with the agent mapping `skyzfsd rebase`'s status rather than passing it through (below). The first package is `--discard-local` only, offline only. `--keep-local` is a later package of its own (it rewrites history and needs the old base readable); its design is the last paragraph, not built now. The command is built around `no_descent` alone: `Stopped` (the base's advance not synced) is `--acknowledge-failure`'s, and the forced stop (exit 11) needs no exit, since the next start serves.
 
 **What the stop is.** `Descent::None` (`crates/skyzfs-upload/src/check.rs`, `descent`; `driver.rs`, `Step::NoDescent`): head is neither the present map's base nor the commit of its pending cut on that base. Nothing is uploaded, eviction stops, the held cuts stay held and the volume keeps serving. A restart judges again at its start check (#267) and stops again. The reason already names head, base and the pending cut (D1 is built: `no_descent_why`, `crates/skyzfs-upload/src/uploader.rs:367`). What remains of the status is its text, `crates/skyzfs-ublk/src/status.rs:1066` ("an operator's way out is M3.8's", pinned at `status/tests.rs:1113`, and the same words in `driver.rs`'s docs): it becomes "the way out is `skyzfsd rebase` (or `skyzfs-agent rebase`), with the volume stopped and its pool exported". There is no new key and the status version stays.
 
-**The command.** `skyzfsd rebase VOLUME --discard-local --pool-exported [--onto HEAD --yes]`, through the agent as `skyzfs-agent rebase --volume VOL --run RUN --device DEV --pool POOL --dir DIR --discard-local [--onto HEAD --yes]` (finding 3 below). Without `--yes` it only reads and prints: head, base, pending cut, the row, the lease's holder and expiry (head is read without the lease, which is safe: a head moved later just stops the volume again), the held cuts' bytes and the present bytes that are dropped. It then exits 2. With `--yes`, `--onto` must name the head that was printed. If head has moved since, the command refuses with exit 2 and changes nothing, so the head written into the volume is always one the operator saw. The help says what "mine wins" is in this package: while `no_descent` holds, the volume still serves, so the operator copies what is wanted out of the live pool, then exports, detaches and discards.
+**The command.** `skyzfsd rebase VOLUME --discard-local --pool-exported [--onto HEAD --yes]`, through the agent as `skyzfs-agent rebase --volume VOL --run RUN --device DEV --pool POOL --dir DIR --discard-local [--onto HEAD --yes]` (finding 3 below). Without `--yes` it only reads and prints: head, base, pending cut, the row, the lease's holder and expiry (head is read without the lease, which is safe: a head moved later just stops the volume again), the held cuts' bytes and the present bytes that are dropped. It then exits 2. With `--yes`, `--onto` must name the head that was printed. If head has moved since, the command refuses with exit 2 and changes nothing, so the head written into the volume is always one the operator saw. The row read in the same `--yes` run, with head, is the **approved row**: absent, or the `Named` it decodes to (its cut, commit and token). It goes into the record and the version 4 header with the approved head (finding 2). An unreadable row is refused with exit 2 and nothing changed, since no rule would upload under it. The help says what "mine wins" is in this package: while `no_descent` holds, the volume still serves, so the operator copies what is wanted out of the live pool, gives up the agent's publishes under way, then exports, detaches and discards.
 
 **Exit 12 is judged offline.** The command reads the base and the pending cut from the stored present map (`present.map`, not the status file, which is the last serve's and may predate #267's check). It reads head, head's parent and the row from object storage, then applies `check::descent`. `None` goes on. `Base` or `Pending` exits 12 (`NoStop`: "head descends from the base, or is its pending cut's commit, which the next start advances to: nothing to rebase"). A re-run after a complete rebase finds no record and head equal to the base, so it exits 12. A re-run that finds the record finishes it and exits 0.
 
@@ -754,7 +754,7 @@ After step 8 and before M3.9 begins: the stop's operator exit (Q8), a package of
 - R1. `rebase.record` (finding 4) is written by temp file, fsync, rename and directory fsync.
 - R2. The present map's header is written as version 4 with "rebase begun" and the approved head, then synced.
 - R3. A new start token (`volume.start`) is written and synced, as every open does. The held cuts' state and `intent.map` are then not taken up again (`crates/skyzfs-local/src/volume.rs`, "The start token"), and `copies.img` is truncated to 0. The next start begins a new state with no intent map trusted, so its first cut is the M3.1c counterpart of a whole cut: every present block, onto the base (`begin_cache_state`, `inplace.rs:2990`).
-- R4. The present map is written: every slot empty, base := the approved head, no pending cut, the header's mark changed from "begun" to "rebased" (still version 4). All of it is synced.
+- R4. The present map is written: every slot empty, base := the approved head, no pending cut, the header's mark changed from "begun" to "rebased" with the approved head and row (still version 4). The slot pages are written and synced first, then the header, then synced. A re-run rewrites every slot whatever the header's mark says: "rebased" is no shortcut, so a torn R4 (header written, slots not) is mended by the re-run, and until then the record makes every start exit 13.
 - R5. **The image is punched** (deallocated over its whole length, `home.img`). This comes only after R4's sync, in N1's order: a block is given up only once the map says it is absent. The image is a sparse file and the emptied map makes every block absent, so nothing in it is ever read again. Its allocated blocks would still hold the file system's space (the free-space hold reads the file system) and the dropped history's bytes. `cache_used_image` is counted from the map's slots, so it reads 0 either way. A file system that cannot deallocate keeps the blocks and the command says so, as `take_up_marks` does. Nothing is written to object storage, so a second daemon cannot be harmed.
 - R6. `rebase.record` is removed and the directory synced.
 
@@ -765,7 +765,14 @@ The output says what was lost: the held cuts' bytes and the present bytes.
 - A head moved by an operator's write, `Engine::rollback` or `Engine::set_group`, which leave the row (`driver.rs:59-63`): the row names the old cut with a commit that is not H. The verdict is `Mismatch(HeadMoved)`, then `abandon_all`, then the next whole cut is `HeadMoved` again. Nothing ever uploads.
 - A row that is absent while head has a group: `HeadMoved` as well.
 
-The package therefore changes `judge` for a `cache` cut, narrowly. While the present map's header carries the "rebased" mark with approved head H, a whole cut whose descent is `Base` and whose head is H gets `Upload(Rule::Whole)`, whatever cut the row names. An unreadable row stays `Mismatch::Unreadable`, and a cut that is not whole keeps today's rules. The commit goes through the normal `cache` path: pending recorded and synced, then the swap (expecting the row as the check read it, and writing a version 3 row that names this cut, its commit and its token), then the base advanced. The advance clears the mark in the same synced header, which goes back to version 3. From then on, every rule is as today. If head moves after the approval, descent is `None` again and the volume stops again: nothing goes onto a head nobody approved.
+The package therefore changes `judge` for a `cache` cut, narrowly. The "rebased" header carries the approved head H and the approved row R (absent, or R's cut, commit and token). A whole cut gets `Upload(Rule::Whole)` only where all three hold: its descent is `Base`, head is H, and the row read at this check equals R (both absent, or `Named` equal in cut, commit and token). The row may then name any cut. An unreadable row stays `Mismatch::Unreadable`, a row other than R keeps today's rules, and so does a cut that is not whole.
+
+The commit goes through the normal `cache` path: pending recorded and synced (`BaseChange::Pending`, which keeps the mark), then the swap, then the base advanced. The swap expects the row as the check read it and writes a version 3 row that names this cut, its commit and its token.
+- A kill between the pending record and the swap finds head H and row R still, and the whole cut is judged by the same exception again.
+- Any swap, ours or another instance's, changes the row, so the exception ends there. A retry after a conflict loses nothing, because descent is `None` there anyway.
+- **Every** `BaseChange::Advance` clears the mark and the approved row in the same synced header, which goes back to version 3. There are two such advances: the one in `uploaded` (`driver.rs:1059`) and the one at the check on `Descent::Pending` (`driver.rs:713`). From then on, every rule is as today.
+- The re-vet's sequence: the first commit lands C on H, so the row is now (P, token, C), and the advance is lost (a kill, or `base_not_synced`). An operator then rolls head back to H with `Engine::rollback`, which leaves the row. At the restart, descent is `Base`, but the row is not R, so today's rule gives `HeadMoved` and nothing goes over the rollback (Q5). Without the rollback, descent is `Pending(C)`, and that advance clears the mark.
+- If head moves after the approval, descent is `None` again and the volume stops again: nothing goes onto a head nobody approved.
 
 **Finding 3: the pool must be exported, not only its device detached.** A pool whose device was deleted stays imported (CLAUDE.md). The checks are split by who can see what:
 - **`skyzfsd`** has no view of pools: it runs no `zpool`, and nothing in `bins/skyzfsd` knows a pool's name. It checks what it owns, as `detach` does (`commands.rs`, the table above `detach`). It refuses with exit 5 when:
@@ -773,8 +780,12 @@ The package therefore changes `judge` for a `cache` cut, narrowly. While the pre
   - a server is live;
   - any device sits under this boot's recorded number, whether attached or deleted and still held open. The held case is `detach`'s exit 6, "a pool that was not exported".
 
-  It also refuses with exit 2 without `--pool-exported`. That flag is a statement that the agent checked, or that an operator checked by hand. The help says to use the agent.
-- **`skyzfs-agent rebase`** does the pool check. It takes the record directory (exit 8 while a `run` agent holds it). It checks that `zpool list -H -o name` does not list POOL and that no imported pool, under any name, has DEV as a vdev (`zpool list -v -H -P`). That read runs under a time limit, since a command on a suspended pool may never return (`tests/lib/lim.sh`), and a timeout counts as a refusal. Only then does it run `skyzfsd rebase ... --pool-exported` and pass its status through. A new agent exit 14 (`IMPORTED`) means the pool is imported or could not be read: nothing was done.
+  It also refuses with exit 2 without `--pool-exported`. That flag is a statement, like `--yes`, and is not checked. The help says that `--pool-exported` given by hand is the operator's statement and that the agent's form is the supported one. The agent passes `--pool-exported=agent`; the bare flag is the operator's. `rebase.record` records which party made the statement (`agent` or `operator`).
+- **`skyzfs-agent rebase`** does the pool check. It takes the record directory (exit 8 while a `run` agent holds it). It refuses with exit 1, nothing done, while its record holds a publish under way (`Record::under_way` not empty): such a publish's snapshot may exist only in the dropped history. The operator ends each one first, with the pool still imported (`skyzfs-agent recover NAME`, giving it up). It then checks the pool, matching by GUID and not by name alone, since a deleted device's path may show as `by-id` or not at all:
+  - no imported pool is named POOL or has the record's enrolled pool GUID (`Enrolled::pool_guid`; `zpool list -H -o name,guid`);
+  - no imported pool, under any name, has DEV (by its `-P` path) or the enrolled leaf GUID (`Enrolled::leaf_guid`) as a vdev (`zpool status -P` and `zpool status -g`).
+
+  A record with no enrollment (no first publish) is matched by name and path only, and the output says so. The reads run under a time limit, since a command on a suspended pool may never return (`tests/lib/lim.sh`), and a timeout counts as a refusal. Only then does it run `skyzfsd rebase ... --pool-exported=agent`. It maps that run's status onto its own table (below) and prints `skyzfsd`'s status in a line. A new agent exit 14 (`IMPORTED`) means the pool is imported or could not be read: nothing was done.
 
 A pool that cannot be exported (suspended over the deleted device) leaves the volume to a reboot, as the agent's exit 11 already says.
 
@@ -783,11 +794,13 @@ A pool that cannot be exported (suspended over the deleted device) leaves the vo
 - the volume's identity;
 - the mode (`discard`);
 - the old base and the old pending cut with its token;
-- the approved head.
+- the approved head and the approved row;
+- who stated the pool exported (`agent` or `operator`).
 
-It is written at R1, before any change. A re-run that finds it skips the descent check, since head may have moved again, and finishes R2 to R6 with the record's head. A re-run naming another mode, or an `--onto` that is not the record's, is refused with exit 2 and nothing changed. This is what makes a later `--keep-local` safe against a half-done discard.
+It is written at R1, before any change. A re-run that finds it skips the descent check, since head may have moved again, and finishes R2 to R6 with the record's head and row. A re-run naming another mode, or an `--onto` that is not the record's, is refused with exit 2 and nothing changed. This is what makes a later `--keep-local` safe against a half-done discard.
 - A start (`serve`) of this package that finds the record, or a header marked "begun", refuses with a new exit 13 (`RebaseBegun`): "re-run `skyzfsd rebase`".
-- **A pre-package daemon** reads present-map versions 1 to 3 only and refuses any other at open: `Unreadable::Version`, "the present map is of version 4, and this daemon reads version 3" (`present.rs:489`). That is an open error, exit 1. Version 4 is written from R2 until the first commit after the rebase, then the header is written as version 3 again. An older daemon therefore refuses exactly the volumes that are half-rebased or awaiting that first commit. It would otherwise serve the first kind, or loop on `HeadMoved` with the second. A kill before R2 leaves nothing changed for it to misread.
+- **A pre-package daemon** reads present-map versions 1 to 3 only and refuses any other at open: `Unreadable::Version`, "the present map is of version 4, and this daemon reads version 3" (`present.rs:489`). That is an open error, exit 1. Version 4 is written from R2 until the first base advance after the rebase, then the header is written as version 3 again. An older daemon refuses the volumes that are half-rebased or awaiting that advance. It would otherwise serve the first kind, or loop on `HeadMoved` with the second. A kill before R2 leaves nothing changed for it to misread.
+  - It is refused somewhat longer than that. The reader refuses an unknown version on *any* copy of page 0 that carries the magic, not only the newest (`present.rs:483-492`). The two older copies keep version 4 after the header goes back to version 3, so a pre-package daemon is refused until two more header writes, about one more commit. This errs safe and is kept on purpose; a unit test pins it, so that nobody "fixes" it.
 
 **Exit codes of `skyzfsd rebase`.**
 - 0: done, or a begun record finished.
@@ -797,11 +810,31 @@ It is written at R1, before any change. A re-run that finds it skips the descent
   - an `--onto` that is not head;
   - no `--pool-exported`;
   - a re-run whose mode or head is not the record's;
+  - an unreadable row;
   - the volume is not `cache`.
 - 5: held (lock, live server, or a device under the recorded number).
 - 12: `NoStop`.
 
-`serve` gains 13. `skyzfs-agent rebase` exits with 2, 8 or 14 for its own refusals and otherwise with `skyzfsd rebase`'s status. Its table is its own, as `run`'s 11 and 12 are.
+`serve` gains 13. The agent's `run` does not start `serve` and does not read its status: a `serve` refused with 13 is, to `run`, a daemon that is not there, handled as today.
+
+**Exit codes of `skyzfs-agent rebase`.** The agent does not pass `skyzfsd`'s status through: `skyzfsd`'s 5 and 12 are the agent's `PREMISE` and `MOVED`, and the lead's ruling on F5 of #173's review (`program.rs:510-519`) keeps the agent's codes from reusing `skyzfsd`'s with another meaning. Its own refusals:
+- 1 (`ERROR`): a publish under way in its record, or any other error;
+- 2 (`USAGE`);
+- 8 (`HELD`);
+- 14 (`IMPORTED`), new.
+
+It maps `skyzfsd rebase`'s status, and prints that status in a line:
+
+| `skyzfsd rebase` | agent |
+|---|---|
+| 0 | 0 |
+| 1 | 1 (`ERROR`) |
+| 2 (refused) | 2 (`USAGE`; its doc gains "or refused by `skyzfsd rebase`") |
+| 5 (held) | 15 (`DAEMON_HELD`), new |
+| 12 (`NoStop`) | 16 (`NO_STOP`), new |
+| any other, or a signal | 1 (`ERROR`) |
+
+The agent's 14, 15 and 16 are free in both tables (`skyzfsd` uses 0 to 13 after this package). `skyzfsd`'s new 12 and 13 share numbers with the agent's `MOVED` and `BARRED`, but they never reach the agent's status: rebase's 12 is mapped, and `serve`'s status is not read.
 
 **What the rigs must pin** (testing's, a new course).
 - The stop. A second writer moves the head under a held cut. The stop shows, the reason names both hashes, and the status text names `skyzfsd rebase`.
@@ -809,36 +842,37 @@ It is written at R1, before any change. A re-run that finds it skips the descent
   - exit 5 while the daemon serves, while the lock is held, and while the device is deleted but held open;
   - with the pool still imported over the detached device: `skyzfs-agent rebase` exits 14, and `skyzfsd rebase` without `--pool-exported` exits 2;
   - exit 12 on a volume whose head is the base or its pending cut's commit;
-  - exit 2 with an `--onto` that is not head.
+  - exit 2 with an `--onto` that is not head, and with an unreadable row;
+  - `skyzfs-agent rebase` exits 1 while its record holds a publish under way, 14 with the pool imported under another name (matched by GUID), and 15 where `skyzfsd rebase` exits 5, with that 5 printed.
 - The discard, then a start, with head moved in two ways: (a) a second instance's swap; (b) `Engine::rollback` to a snapshot, which leaves the row naming the old cut. In both:
   - every block reads as the approved head's content;
   - `cache_used` is 0 and the image's allocated size is near 0;
   - the first cut is judged `Upload(Whole)` (`last_rule whole`) and commits with the approved head as its parent;
   - the row names it, the base advances, the header is version 3 again, and eviction resumes.
 - The stop again. With (c), head moved again between the approval and the start, the volume stops again.
-- Kills and re-runs. A kill at each of R1 to R6, then:
+- The exception does not outlive the approved row. With (d), the first commit lands and its advance is lost (a kill after the swap), then head is rolled back to the approved head: the start judges `HeadMoved` and uploads nothing. With (e), the same kill without the rollback: the check's `Descent::Pending` advance clears the mark, and the header is version 3.
+- Kills and re-runs. A kill at each of R1 to R6, and between R4's slot pages and its header, then:
   - a start in between refuses with 13;
   - a re-run converges, and a re-run with another `--onto` is refused;
   - a re-run after a complete rebase exits 12.
 - Unit tests:
-  - `judge`'s new row, with the mark and without it;
-  - the current reader refusing a version 4 header, as the pre-package daemon does. The rig cannot hold an older binary.
+  - `judge`'s new row: with the mark and row R, with the mark and another row, and without the mark;
+  - each of the two advances clears the mark and the approved row;
+  - a re-run's R4 rewrites every slot under a header already marked "rebased";
+  - a reader with a pre-package daemon's versions (1 to 3) refuses a version 4 header, and a map whose newest copy of page 0 is version 3 while an older copy is still version 4. The rig cannot hold an older binary.
 
 **Risks.**
-- (a) Discard loses acknowledged writes. Hence the dry run, `--yes` with `--onto`, the printed sizes, the refusals while the pool is imported or the device held, and the help's copy-out advice.
-- (b) The new whole rule goes onto a head the row does not name. It is limited to the head the operator approved, and only until the first commit after.
-- (c) `skyzfsd rebase` run by hand relies on the operator's `--pool-exported`; only the agent's form checks the pool.
+- (a) Discard loses acknowledged writes. Hence the dry run, `--yes` with `--onto`, the printed sizes, the refusals while the pool is imported, the device held or a publish under way, and the help's copy-out advice.
+- (b) The new whole rule goes onto a head the row does not name. It is limited to the head and the row the operator approved, and ends at the first swap or the first base advance, whichever comes first.
+- (c) `skyzfsd rebase` run by hand relies on the operator's `--pool-exported`; only the agent's form checks the pool, and the record says which made the statement. `skyzfsd`'s own refusal (5) still catches a device held under this boot's number.
 - (d) A suspended pool that cannot be exported leaves the volume to a reboot.
 - (e) Several clones of one host (S1) are not told apart, which stays open.
-- (f) A downgrade is refused while version 4 is written; after that, it is as after F1.
+- (f) A downgrade is refused while version 4 is written, and for about one commit after (the older copies of page 0); after that, it is as after F1.
 
-**Questions for the lead.**
-- (1) Should the pool check be the agent's (`skyzfs-agent rebase` wrapping `skyzfsd rebase --pool-exported`), or should `skyzfsd` take `--pool` and run `zpool` itself? Recommend the agent: ZFS stays the agent's, and the agent already lists pools and finds them by device or GUID (`restore/undo.rs`).
-- (2) Should the new whole rule be narrow (only under the "rebased" mark, as above) or general (any `cache` whole cut whose descent is `Base`, whatever the row names)? Exact descent is the stronger test, so the general rule looks sound. Recommend narrow for this package, with the general rule left to a later vet.
-- (3) Are the new codes acceptable: `skyzfsd` 12 `NoStop` and 13 `RebaseBegun`, and agent 14 `IMPORTED`? Recommend them as named.
+**The lead's questions** are answered (top of this section). The general whole rule is not sound: without any rebase, the re-vet's sequence (pending landed, advance lost, rollback to the base) gives `Base`, and the general rule would overwrite the rollback.
 
 **Later package: `--keep-local` (design only, not built now).** Same record, with mode `keep`, and the same fence (header version 4, "begun"). The steps:
 - K1. Check the free space for the absent bytes plus the reserve. The image exceeds the bound until the first cut commits, and the output says so.
 - K2. Fetch every absent block from the old base, under the old base: the fetcher's base is the map's header, which is unchanged so far. Mark each fetched block present, in N1's order. A fetch that fails partway leaves more blocks present, which is harmless, and a re-run goes on. If the old base cannot be read (collected, since M4's pinning is not built), the command refuses, clears the record and the mark (header version 3), and the operator can still discard.
-- K3. In one synced header: base := the approved head, no block absent, the "rebased" mark set.
+- K3. In one synced header: base := the approved head, no block absent, the "rebased" mark set with the approved head and row.
 - K4. Abandon the held cuts with every region named (R3's new start token). The next cut is the delta of every present block, which is every block, onto exactly that head. It is judged by the same narrow whole rule, and stops again if head moved after the approval.
