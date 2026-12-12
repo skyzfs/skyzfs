@@ -206,7 +206,7 @@ pub fn execute<H: Host>(
         Error::Failed(why) => failed(err, why),
         Error::Barred(why) => {
             let _ = writeln!(err, "skyzfs-agent: {why}");
-            exit::BARRED
+            exit_of(&Error::Barred(why))
         }
     };
     let fresh = match fs::symlink_metadata(work) {
@@ -316,11 +316,7 @@ pub fn execute<H: Host>(
         }
         Err(e) => e,
     };
-    let code = match e {
-        Error::Refused(_) => exit::PREMISE,
-        Error::Failed(_) => exit::ERROR,
-        Error::Barred(_) => exit::BARRED,
-    };
+    let code = exit_of(&e);
     let _ = writeln!(err, "skyzfs-agent: {e}");
     match undo::after(&mut system, r.keep_on_failure, &r.setup.skyzfsd, work) {
         After::Nothing => {
@@ -349,6 +345,18 @@ pub fn execute<H: Host>(
 }
 
 /// Refused where a pool of the name `pool` is imported on this node.
+/// The exit code of a restore or browse that ended with `e`: 5 refused,
+/// 1 an error, 13 barred during a hold (M3.8, step 6: restore's `zpool
+/// add` of its log device while the clone's daemon holds a write), as
+/// `skyzfs-agent zpool`'s bar ends.
+fn exit_of(e: &Error) -> i32 {
+    match e {
+        Error::Refused(_) => exit::PREMISE,
+        Error::Failed(_) => exit::ERROR,
+        Error::Barred(_) => exit::BARRED,
+    }
+}
+
 fn no_pool_named<U: undo::Undo>(u: &mut U, pool: &str) -> Result<(), Error> {
     if u.pools()?.iter().any(|(name, _)| name == pool) {
         return Err(Error::Refused(format!(
@@ -449,6 +457,18 @@ mod tests {
             m.starts_with("skyzfs-agent: restored snap/t1 into the pool back."),
             "{m}"
         );
+    }
+
+    /// A restore barred during a hold ends with 13, as a person's barred
+    /// command does, and not with an error's 1 (review of #258); a
+    /// refusal with 5, an error with 1. Mutant: the bar's code 1.
+    #[test]
+    fn a_barred_restore_ends_with_thirteen() {
+        assert_eq!(exit_of(&Error::Barred("held".into())), 13);
+        assert_eq!(exit::BARRED, 13);
+        assert_eq!(exit_of(&Error::Refused("no".into())), exit::PREMISE);
+        assert_eq!(exit_of(&Error::Failed("no".into())), exit::ERROR);
+        assert_ne!(exit::ERROR, 13);
     }
 
     #[test]
