@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1664
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1680
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,7 +18,17 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-fourth version (M3.8, step 2). It adds,
+//! This is the file's twenty-fifth version (M3.8, step 4c). It adds,
+//! after the twenty-fourth's fields, at the end of a `cache` volume's
+//! part, eviction's running totals: the chunks evicted since this
+//! daemon started serving (`cache_evicted`, offset 1664) and the passes
+//! run (`cache_passes`, offset 1672). Nothing is dropped or moved: the
+//! part still begins at 1472, and every field of the twenty-fourth keeps
+//! its place and its key. The twenty-fourth (`SKYZST24`, 1664 bytes) is
+//! still read, with both as 0, and `status` prints both lines as 0 for
+//! it. A reader of an earlier version refuses this file by its magic.
+//!
+//! The twenty-fourth version (M3.8, step 2) added,
 //! after the twenty-third's fields, a `cache` volume's part (offset
 //! 1472): N3's count of what the volume holds on flash, by kind; the
 //! bound, `zfs_dirty_data_max` now, the floor, whether the bound is
@@ -30,7 +40,7 @@
 //! the present map and the fetch the store kept already. Nothing is
 //! dropped or moved. The twenty-third (`SKYZST23`, 1472 bytes) is still
 //! read, without the part, and `status` prints none of its lines for
-//! it. A reader of an earlier version refuses this file by its magic.
+//! it.
 //!
 //! The twenty-third version (M3.1c) added, after the
 //! twenty-second's fields, the times a `cache` volume's base was
@@ -152,7 +162,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST24` |
+//! | 0 | 8 | magic `SKYZST25` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -237,6 +247,8 @@
 //! | 1600 | 8 | `cache_fs_free`: the image's file system's free bytes (`f_bavail`) at the last `fstatfs` of the free-space timer, once a second while writes are held; 0 where it cannot be read, and before M3.8's step 3 |
 //! | 1608 | 8 | `cache_reserve`: the reserve, the floor (`cache_floor`), on both policies: an allocating write is held while `cache_fs_free` is under it, but a write of the fallback; 0 where no value of `zfs_dirty_data_max` is known (a `complete` volume while ZFS is not loaded), and then ENOSPC alone holds |
 //! | 1616 | 48 | the present map and the fetch since this daemon started serving: blocks present (`cache_present_blocks`), slots in use (`cache_slots_used`), fetches begun (`cache_fetches`), blocks filled (`cache_filled`), reads that waited for a fetch (`cache_reads_waited`) and reads waiting now (`cache_reads_waiting`) |
+//! | 1664 | 8 | `cache_evicted`: the chunks evicted since this daemon started serving, a running total: each eviction's batch added as its marks are cleared (M3.8, step 4c). 0 for a `complete` volume and in a file of the twenty-fourth version |
+//! | 1672 | 8 | `cache_passes`: the passes of eviction run since this daemon started serving, each counted once as it starts, however many steps it takes (M3.8, step 4c). 0 for a `complete` volume and in a file of the twenty-fourth version |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -288,10 +300,18 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST24";
+const MAGIC: &[u8; 8] = b"SKYZST25";
 /// The version this crate writes.
-pub const VERSION: u32 = 24;
-const LEN: usize = 1664;
+pub const VERSION: u32 = 25;
+const LEN: usize = 1680;
+
+/// The twenty-fourth version, still read: up to the chunks evicted, at
+/// the same places; its `cache` part has [`TWENTY_FOURTH_CACHE_FIELDS`]
+/// fields, and the chunks evicted and the passes are read as 0.
+const TWENTY_FOURTH_MAGIC: &[u8; 8] = b"SKYZST24";
+const TWENTY_FOURTH_LEN: usize = 1664;
+/// The fields of the twenty-fourth version's `cache` part.
+const TWENTY_FOURTH_CACHE_FIELDS: usize = 24;
 
 /// The twenty-third version, still read: up to the eviction, at the
 /// same places.
@@ -302,7 +322,7 @@ const TWENTY_THIRD_LEN: usize = 1472;
 /// of 8 bytes, in the order of [`cache_fields`].
 const CACHE_AT: usize = 1472;
 /// The fields of a `cache` volume's part.
-const CACHE_FIELDS: usize = 24;
+const CACHE_FIELDS: usize = 26;
 
 /// The twenty-second version, still read: up to the stop's requests
 /// left, at the same places.
@@ -682,7 +702,9 @@ coded! {
 /// `zfs_dirty_data_max` and the floor the reserve comes from, which
 /// both policies have (M3.8, step 3). Those of eviction and of the
 /// fallback, `evictable` and `past_bound`, are M3.8's step 4's: a
-/// daemon before it writes them as zeros.
+/// daemon before it writes them as zeros. Eviction's running totals,
+/// `evicted` and `passes`, are the twenty-fifth version's (step 4c): a
+/// file of the twenty-fourth reads them as 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheShown {
     /// Whether the volume is a `cache` volume.
@@ -734,6 +756,12 @@ pub struct CacheShown {
     pub reads_waited: u64,
     /// Reads waiting now.
     pub reads_waiting: u64,
+    /// Chunks evicted since the start (0 in a file of the twenty-fourth
+    /// version).
+    pub evicted: u64,
+    /// Passes of eviction run since the start (0 in a file of the
+    /// twenty-fourth version).
+    pub passes: u64,
 }
 
 coded! {
@@ -1485,6 +1513,8 @@ fn cache_fields(cache: &CacheShown) -> [u64; CACHE_FIELDS] {
         cache.filled,
         cache.reads_waited,
         cache.reads_waiting,
+        cache.evicted,
+        cache.passes,
     ]
 }
 
@@ -1516,6 +1546,8 @@ fn cache_of(fields: &[u64; CACHE_FIELDS]) -> CacheShown {
         filled: fields[21],
         reads_waited: fields[22],
         reads_waiting: fields[23],
+        evicted: fields[24],
+        passes: fields[25],
     }
 }
 
@@ -1550,6 +1582,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        25
+    } else if is(TWENTY_FOURTH_LEN, TWENTY_FOURTH_MAGIC) {
         24
     } else if is(TWENTY_THIRD_LEN, TWENTY_THIRD_MAGIC) {
         23
@@ -1721,8 +1755,22 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             intent,
             upload,
             channel,
-            cache: (version >= 24)
-                .then(|| cache_of(&std::array::from_fn(|i| field(CACHE_AT + 8 * i)))),
+            // The twenty-fourth version's part ends before the chunks
+            // evicted: they and the passes read as 0.
+            cache: (version >= 24).then(|| {
+                let fields = if version >= 25 {
+                    CACHE_FIELDS
+                } else {
+                    TWENTY_FOURTH_CACHE_FIELDS
+                };
+                cache_of(&std::array::from_fn(|i| {
+                    if i < fields {
+                        field(CACHE_AT + 8 * i)
+                    } else {
+                        0
+                    }
+                }))
+            }),
         };
         (field(112), field(120), field(128), shown)
     } else {
@@ -2259,6 +2307,8 @@ const CACHE_KEYS: [&str; CACHE_FIELDS] = [
     "cache_filled",
     "cache_reads_waited",
     "cache_reads_waiting",
+    "cache_evicted",
+    "cache_passes",
 ];
 
 /// What `status` prints: keys and values, in order.
@@ -2562,7 +2612,9 @@ pub fn report(
             }
         }
         // A `cache` volume's part, from a file of the twenty-fourth
-        // version on (M3.8): every key, whatever the volume, and the
+        // version on (M3.8; the chunks evicted and the passes from the
+        // twenty-fifth, 0 for the twenty-fourth): every key, whatever
+        // the volume, and the
         // bytes of the regions written since the last cut on a `cache`
         // volume.
         if let Some(cache) = shown.cache {

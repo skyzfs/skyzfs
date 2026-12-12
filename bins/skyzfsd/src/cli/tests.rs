@@ -574,6 +574,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             kill_at: Some(KillAt::Put(3)),
             hold_in_store: None,
             kill_at_evict: None,
+            plant: None,
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -797,6 +798,45 @@ fn the_kill_points_of_an_eviction_are_parsed() {
     assert!(HOOKS_USAGE.contains("[--kill-at-evict mark:N|page:N|sync:N|punch:N]"));
 }
 
+/// `--plant NAME` (M3.8, step 4c): each of the five plants; an unknown
+/// name is refused, naming them.
+#[test]
+fn the_plants_are_parsed() {
+    let planted = |name: &str| hooked(&format!("serve --dir /v/a --plant {name}"));
+    for (name, want) in [
+        ("hold-error", Plant::HoldError),
+        ("no-fallback", Plant::NoFallback),
+        ("no-evict", Plant::NoEvict),
+        ("no-wake", Plant::NoWake),
+        ("punch-first", Plant::PunchFirst),
+    ] {
+        let Ok(Command::Serve(serve)) = planted(name) else {
+            panic!("{name:?}: {:?}", planted(name));
+        };
+        assert_eq!(serve.hooks.plant, Some(want), "{name:?}");
+        assert_eq!(serve.hooks.kill_at_evict, None, "{name:?}");
+    }
+    for bad in [
+        "nonsense",
+        "hold",
+        "Hold-Error",
+        "no_evict",
+        "punch-first,no-wake",
+        "evict",
+    ] {
+        assert_eq!(
+            planted(bad),
+            Err(UsageError::Value(
+                "--plant".into(),
+                "expected hold-error, no-fallback, no-evict, no-wake or punch-first"
+            )),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(serve("serve --dir /v/a").hooks.plant, None);
+    assert!(HOOKS_USAGE.contains("[--plant hold-error|no-fallback|no-evict|no-wake|punch-first]"));
+}
+
 /// The fault hooks are not in a default build: each is a usage error
 /// there, so a production daemon cannot be told to fail its log.
 #[test]
@@ -813,6 +853,11 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --hold-read-in-store 60:4096",
         "serve --dir /v/a --kill-at-evict mark:1",
         "serve --dir /v/a --kill-at-evict punch:3",
+        "serve --dir /v/a --plant hold-error",
+        "serve --dir /v/a --plant no-fallback",
+        "serve --dir /v/a --plant no-evict",
+        "serve --dir /v/a --plant no-wake",
+        "serve --dir /v/a --plant punch-first",
         "create --dir /v/a --size 1048576 --base-pattern 1",
         "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
         "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \
@@ -824,6 +869,11 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         );
         assert!(hooked(hook).is_ok(), "{hook}");
     }
+    // A default build refuses --plant before its name is looked at.
+    assert!(matches!(
+        plain("serve --dir /v/a --plant nonsense"),
+        Err(UsageError::TestOnly(_))
+    ));
     // The build decides for the public entry point.
     let built = parse(args("serve --dir /v/a --commit-delay-ms 1"));
     assert_eq!(built.is_ok(), cfg!(feature = "test-hooks"));

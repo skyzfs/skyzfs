@@ -126,6 +126,9 @@
 //! `evict.rs`, "The kill points"), reached on the queue's thread; this
 //! module gives only their hook, [`evict_sigkill`], which kills as
 //! `--kill-at-upload`'s does and says `test hook --kill-at-evict`.
+//! `serve` refuses the option for a volume that never evicts: one that
+//! is not a `cache` volume, and a `cache` volume with no bound (step
+//! 4c).
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
