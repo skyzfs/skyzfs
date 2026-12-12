@@ -865,6 +865,21 @@ class PlantedStarts(Base):
         self.d.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t41\nstore\tdown\n')
         self.assertIn('down throughout', self.d.lines()[0]['workload'][1])
 
+    def test_the_writer_asked_the_status(self):
+        """work.tsv's past and files: said on the workload's line; past no leaves the count the rig's ERROR."""
+        self.d.put('work.tsv', f'written\t{2 * M + (8 << 20)}\nrc\t0\nended\tyes\nseconds\t41\nstore\tdown\n'
+                               f'past\tyes\nfiles\t40\nlive_files\t16\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['workload'], rc), ('ok', 0), lines)
+        self.assertIn('the status said past the bound after 40 files, 2.5 passes of 16 files', lines['workload'][1])
+        self.d.put('work.tsv', f'written\t{2 * M + (8 << 20)}\nrc\t0\nended\tyes\nseconds\t720\nstore\tback 300\n'
+                               f'past\tno\nfiles\t400\nlive_files\t16\n')
+        self.d.put('status-work.txt', status(2, count=counted(1 << 20)))
+        self.d.put('end-status.txt', 'seconds 4\n' + status(2, count=counted(1 << 20)))
+        lines = self.caught('count', 'ERROR')
+        self.assertEqual(lines['workload'][0], 'ok')
+        self.assertIn('not past the bound at UNDER_PAST_S after 400 files, 25.0 passes', lines['workload'][1])
+
     def test_a_write_that_fails(self):
         self.d.put('work.tsv', f'written\t{M}\nrc\t3\nended\tyes\nseconds\t9\nstore\tdown\n')
         self.caught('workload')
