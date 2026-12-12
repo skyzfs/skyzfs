@@ -185,6 +185,15 @@ class Good(unittest.TestCase):
         self.assertEqual((got['evicted'], got['passes']), ('FAILED', 'FAILED'))
         c.done()
 
+    def test_the_summary_states_the_bound_the_copies_term_and_the_share(self):
+        c = Course()
+        _, rep = c.lines()
+        line = [ln for ln in rep.lines if ln.startswith('bound_terms\t')]
+        self.assertEqual(len(line), 1)
+        for v in (BOUND, LEAST, uc.copies_bound(SIZE), STATE, SHARE):
+            self.assertIn(str(v), line[0])
+        c.done()
+
     def test_the_share_is_the_bound_less_the_copies_bound_and_the_state(self):
         self.assertEqual(ec.share_of(BOUND, STATE, SIZE), F + MIB + 16 * MIB)
         self.assertEqual(ec.pct(1000, 95), 950)

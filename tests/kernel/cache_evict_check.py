@@ -64,6 +64,8 @@ serve 1's start to the end.
   the rig did not take them there). pass_end_95: at rest, at or under 95
   % of the share.
 - not_failed: no lost.txt, and every poll and status says serving.
+- bound_terms (INFO): the bound, the least bound, the copies' term, the
+  state at s0 and the share, the figures every other line rests on.
 - figures (INFO): the most used, image, since-cut, overshoot, writes held.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
@@ -578,6 +580,16 @@ def judge_not_failed(rows, f):
     return 'not_failed', 'ok', f'serving in {len(rows)} polls and the statuses'
 
 
+def bound_terms(f, bound, least, size):
+    st = f.status('s0') or {}
+    state = number(st.get('cache_used_state'))
+    said = (f'bound {bound} (the least {least} + {bound - least}), the copies\' term {uc.copies_bound(size)}, '
+            f'the state at s0 {state if state is not None else "missing"}')
+    if state is not None:
+        said += f', the share {share_of(bound, state, size)}'
+    return 'bound_terms', 'INFO', said
+
+
 def figures(rows, size):
     c = [(counted(r), r) for r in rows if counted(r)]
     if not c:
@@ -586,7 +598,9 @@ def figures(rows, size):
     said = {
         'share': share,
         'used_max': max(x[0] for x, _ in c),
+        'used_min': min(x[0] for x, _ in c),
         'image_max': max(x[1] for x, _ in c),
+        'held_oldest_ms_max': max((number(r.get('cache_held_oldest_ms')) or 0) for _, r in c),
         'since_cut_max': max((number(r.get('cache_since_cut')) or 0) for _, r in c),
         'overshoot_max': max((number(r.get('cache_overshoot_max')) or 0) for _, r in c),
         'writes_held_max': max((number(r.get('cache_writes_held_max')) or 0) for _, r in c),
@@ -609,6 +623,7 @@ def judge_pins(f, rep):
     if bound <= least:
         raise RigError(f'the bound {bound} is not above the least {least}')
     rep.put(*judge_start(f, bound))
+    rep.put(*bound_terms(f, bound, least, size))
     rows = f.poll()
     if rows is None:
         raise RigError('no poll.tsv')
