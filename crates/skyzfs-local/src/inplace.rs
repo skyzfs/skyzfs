@@ -684,6 +684,13 @@ impl Mutants {
     /// While a scrub is passed through, a miss is widened to its
     /// read-ahead window all the same (M3.8, step 6b).
     pub(crate) const PASS_THROUGH_WIDENS: u128 = 1 << 124;
+    /// A scrub's pass-through never expires: only `scrub running=no`
+    /// ends it (M3.8, step 6b, the lead's ruling).
+    pub(crate) const SCRUB_NEVER_EXPIRES: u128 = 1 << 125;
+    /// A `scrub running=yes` while a scrub is passed through does not
+    /// move its end: it expires 90 s after the first `yes` (M3.8, step
+    /// 6b).
+    pub(crate) const SCRUB_YES_NOT_RENEWED: u128 = 1 << 126;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -2681,7 +2688,7 @@ mod plant;
 mod pool;
 pub(crate) mod present;
 mod space;
-pub use cache::{BaseChange, CacheFigures, TakenUp};
+pub use cache::{BaseChange, CacheFigures, TakenUp, SCRUB_EXPIRES};
 pub use present::{PendingCut, PRESENT_NAME};
 mod start;
 pub(crate) mod state;

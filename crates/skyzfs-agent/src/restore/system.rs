@@ -3410,7 +3410,7 @@ mod tests {
         let mut system = setup(crate::host::fake::Fake::default());
         assert!(matches!(System::status(&mut system), Ok(None)));
         // Four writes held by free space, the oldest 61 s.
-        let mut bytes = vec![0u8; 1696];
+        let mut bytes = vec![0u8; 1704];
         bytes[..8].copy_from_slice(b"SKYZST26");
         bytes[1472] = 1;
         bytes[1568] = 2;

@@ -238,10 +238,14 @@
 //!   queue (M3.8 step 6b) and answers once the store has it, with or
 //!   without an uploader; a `complete` volume has no miss, and the
 //!   answer echoes all the same. The daemon keeps it in memory only:
-//!   each start begins with no scrub passed through, and nothing ends
-//!   it but `scrub running=no` (the agent says what `zpool status`
-//!   shows at each round, so an agent that died mid-scrub leaves the
-//!   pass-through on until the next agent's round). A daemon before
+//!   each start begins with no scrub passed through. It ends at
+//!   `scrub running=no`, or 90 s after the last `scrub running=yes`
+//!   (the lead's ruling on step 6b; `skyzfs_local`'s `SCRUB_EXPIRES`),
+//!   which the daemon says on standard error and counts in its status
+//!   (`cache_scrub_expired`): the agent says `yes` again every 30 s
+//!   while its scrub runs (`crates/skyzfs-agent`, `SCRUB_TOLD_EVERY`),
+//!   so an agent that dies mid-scrub leaves the pass-through on for
+//!   90 s at most. A daemon before
 //!   step 6b refuses `scrub` `malformed`, as a daemon that does not
 //!   know the verb does; the agent reads any refusal as "not passed
 //!   through" and goes on, the scrub then reading through the cache.

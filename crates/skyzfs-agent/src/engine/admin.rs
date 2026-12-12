@@ -71,6 +71,27 @@
 //! daemon's side is built from M3.8's step 6b (the control protocol's
 //! docs); a daemon before it refuses the request `malformed`.
 //!
+//! **Told again** (the lead's ruling on step 6b): the daemon ends the
+//! pass-through 90 s after the last `scrub running=yes`
+//! (`skyzfs_local`'s `SCRUB_EXPIRES`), so that an agent that dies
+//! mid-scrub leaves it on for 90 s at most. While a scrub the agent
+//! told runs, it says `yes` again every [`SCRUB_TOLD_EVERY`] (30 s)
+//! ([`Agent::keep_scrub_told`]): at the points where `run` asks whether
+//! to go on and looks at the failure note ([`Agent::note_came`]),
+//! within the engine's work and every quarter second while it waits for
+//! a tick. At each, where no write is held, `zpool status` says whether
+//! the scrub still runs, and once it has ended the agent says `no`,
+//! once, and nothing more until a round tells `yes` again. During a
+//! hold (or with a status that cannot be read) it says `yes` again
+//! without asking ZFS, as a round tells nothing then. What such a word
+//! could not tell is said once, at the next round's care. A single call
+//! of the engine that takes longer than 60 s between two such points
+//! (a large send, say) can let the daemon end the pass-through; the
+//! next point tells `yes` again. A person's scrub through `skyzfs-agent
+//! zpool` is told once, by that process: `run`'s next round finds it in
+//! `zpool status` and keeps it told from then, and where that round is
+//! more than 90 s away the daemon ends the pass-through in between.
+//!
 //! # The agent's own scrub
 //!
 //! `run --scrub-every-s S`: on a `cache` volume, at a round where no
@@ -94,6 +115,13 @@ use crate::zfs::{
 /// How often the agent's own barred command looks at the status again
 /// while it waits for a hold to end.
 pub const HOLD_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the agent says `scrub running=yes` again while a scrub it
+/// told runs ([module docs](self), "The scrub's pass-through"): 30 s, a
+/// third of the 90 s after which the daemon ends the pass-through with
+/// no `yes` (`skyzfs_local`'s `SCRUB_EXPIRES`; the lead's ruling on
+/// M3.8 step 6b), so that two told late or lost end nothing.
+pub const SCRUB_TOLD_EVERY: Duration = Duration::from_secs(30);
 
 /// Why a barred `command` on `pool` may not run now ([module
 /// docs](self), "The bar"); `None` where it may.
@@ -208,10 +236,15 @@ pub struct Tended {
 }
 
 /// What the agent keeps in this process of the scrub's pass-through:
-/// the last reason the daemon did not take it, said once.
+/// the last reason the daemon did not take it, said once; when it last
+/// told `yes`, where its last word was `yes`, on the clock that does
+/// not step; and what a word told between rounds has to say, said at
+/// the next round's care.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Tending {
     not_passed: Option<String>,
+    told_yes_ms: Option<u64>,
+    said: Vec<String>,
 }
 
 impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
@@ -233,6 +266,9 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
             .daemon
             .status()
             .map_err(|e| Error::Daemon(format!("its status: {e}")))?;
+        for line in std::mem::take(&mut self.tending.said) {
+            say(&line);
+        }
         let Some(shown) = shown else {
             return Ok(Tended::default());
         };
@@ -295,6 +331,7 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
     /// it stays the same ([module docs](self), "The scrub's
     /// pass-through").
     fn tell_scrub(&mut self, running: bool, say: &mut dyn FnMut(&str)) {
+        self.tending.told_yes_ms = running.then(|| self.clock.mono_ms());
         match tell(&mut self.daemon, running) {
             Ok(()) => self.tending.not_passed = None,
             Err(why) => {
@@ -304,6 +341,32 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
                 }
             }
         }
+    }
+
+    /// Say `scrub running=yes` again where a scrub the agent told runs
+    /// and [`SCRUB_TOLD_EVERY`] has passed since it last did, or `no`
+    /// where it has ended ([module docs](self), "The scrub's
+    /// pass-through", told again). Nothing where its last word was `no`
+    /// or nothing. Where no write is held, `zpool status` says whether
+    /// it still runs (an error of ZFS keeps `yes`: the round reports
+    /// it); during a hold, or with a status that cannot be read, `yes`
+    /// is said again without asking ZFS. What the daemon did not take is
+    /// said at the next round's care ([`Agent::tend`]), once while it
+    /// stays the same. Asked by [`Agent::note_came`].
+    pub fn keep_scrub_told(&mut self) {
+        let Some(told) = self.tending.told_yes_ms else {
+            return;
+        };
+        if self.clock.mono_ms().saturating_sub(told) < super::ms(SCRUB_TOLD_EVERY) {
+            return;
+        }
+        let running = match self.daemon.status() {
+            Ok(Some(Shown { held: Some(_), .. })) | Err(_) => true,
+            Ok(_) => self.zfs.scrubbing(&self.pool).unwrap_or(true),
+        };
+        let mut said = Vec::new();
+        self.tell_scrub(running, &mut |line: &str| said.push(line.to_string()));
+        self.tending.said.extend(said);
     }
 
     /// Whether the agent's own scrub is due: [`SCRUBBED`] not set, not a

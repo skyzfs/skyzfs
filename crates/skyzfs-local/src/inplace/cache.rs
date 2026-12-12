@@ -55,6 +55,18 @@
 //! it takes none a fetch under way covers. The flag is in memory only,
 //! false at each start.
 //!
+//! **What ends it** is the agent's `scrub running=no`, or
+//! [`SCRUB_EXPIRES`] (90 s) with no `scrub running=yes` (the lead's
+//! ruling on step 6b): the agent says `yes` again every 30 s while its
+//! scrub runs (`skyzfs-agent`'s `SCRUB_TOLD_EVERY`), so that an agent
+//! that dies mid-scrub leaves the pass-through on for 90 s at most, not
+//! until the next agent's round or the daemon's restart. Each `yes`
+//! sets the end 90 s from it; the store's thread looks at it with
+//! [`InPlace::scrub_timer`], arithmetic on the time it is given and
+//! nothing that waits, and counts each expiry (`scrub_expired`, the
+//! status's `cache_scrub_expired`); the daemon says each on standard
+//! error. An expiry ends it as `no` does.
+//!
 //! # Writes and flushes
 //!
 //! A write or a write-zeroes marks its absent blocks once its data
@@ -100,6 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::time::{Duration, Instant};
 
 use skyzfs_blk::{BlkError, Buf, Op, Request, RequestId, BLOCK_SIZE};
 
@@ -180,10 +193,22 @@ pub(crate) struct Cache<F> {
     /// agent's `scrub running=yes|no`, in memory only, false at the
     /// start.
     scrub: bool,
+    /// When the scrub's pass-through ends with no further `yes`: the
+    /// last `yes` plus [`SCRUB_EXPIRES`]; `None` while none is passed
+    /// through.
+    scrub_until: Option<Instant>,
     /// The content of fetches that ended while a scrub was passed
     /// through, kept, not stored, while a waiting read overlaps it.
     passed: Vec<Passed>,
 }
+
+/// How long a scrub stays passed through after the agent's last
+/// `scrub running=yes` (the cache's module docs, "A scrub passed
+/// through"; [`InPlace::scrub_timer`]):
+/// 90 s, three of the agent's periods of 30 s between its `yes`
+/// (`skyzfs-agent`'s `SCRUB_TOLD_EVERY`), so that two told late or
+/// lost end nothing.
+pub const SCRUB_EXPIRES: Duration = Duration::from_secs(90);
 
 /// A fetch's content kept for the reads that wait for it while a scrub
 /// is passed through ([module docs](self)).
@@ -312,6 +337,10 @@ pub struct CacheFigures {
     /// Blocks fetched while a scrub was passed through, and not stored,
     /// since the start: a running total (M3.8, step 6b).
     pub passed: u64,
+    /// Times the pass-through ended because no `scrub running=yes`
+    /// came for [`SCRUB_EXPIRES`], since the start: a running total
+    /// (M3.8, step 6b, the lead's ruling).
+    pub scrub_expired: u64,
 }
 
 /// What the start did with the marks it found.
@@ -353,6 +382,7 @@ impl<F> Cache<F> {
             figures: CacheFigures::default(),
             clock: super::evict::Clock::new(),
             scrub: false,
+            scrub_until: None,
             passed: Vec::new(),
         }
     }
@@ -761,10 +791,51 @@ impl<D: Dir> InPlace<D> {
     /// read overlaps it. Kept in memory only, false at each start;
     /// nothing on a `complete` volume. Turning it off changes no read
     /// waiting: content kept for one still answers it, and a fetch
-    /// that ends from then on is filled.
+    /// that ends from then on is filled. Each `yes` ends it
+    /// [`SCRUB_EXPIRES`] from now unless another comes
+    /// ([`InPlace::scrub_timer`]); told now, on the monotonic clock
+    /// ([`InPlace::pass_scrub_through_at`]).
     pub fn pass_scrub_through(&mut self, running: bool) {
+        self.pass_scrub_through_at(running, Instant::now());
+    }
+
+    /// [`InPlace::pass_scrub_through`], told at `now`: a `yes` sets the
+    /// end at `now` plus [`SCRUB_EXPIRES`], a `no` clears it.
+    pub fn pass_scrub_through_at(&mut self, running: bool, now: Instant) {
+        let renews = !self.mutants.has(Mutants::SCRUB_YES_NOT_RENEWED);
         if let Some(cache) = &mut self.cache {
+            let until = match (running, cache.scrub_until) {
+                (false, _) => None,
+                (true, Some(until)) if cache.scrub && !renews => Some(until),
+                (true, _) => now.checked_add(SCRUB_EXPIRES),
+            };
             cache.scrub = running;
+            cache.scrub_until = until;
+        }
+    }
+
+    /// The scrub's expiry (the cache's module docs, "A scrub passed
+    /// through"), looked at `now` by the store's thread: where a scrub
+    /// is passed through and no `scrub running=yes` came in the last
+    /// [`SCRUB_EXPIRES`], the pass-through ends, as at `no`, and the
+    /// expiry is counted (`scrub_expired`). Whether it ended now, for
+    /// the daemon's line. Arithmetic only: nothing waits or sleeps.
+    /// Nothing on a `complete` volume.
+    pub fn scrub_timer(&mut self, now: Instant) -> bool {
+        if self.mutants.has(Mutants::SCRUB_NEVER_EXPIRES) {
+            return false;
+        }
+        let Some(cache) = &mut self.cache else {
+            return false;
+        };
+        match cache.scrub_until {
+            Some(until) if cache.scrub && now >= until => {
+                cache.scrub = false;
+                cache.scrub_until = None;
+                cache.figures.scrub_expired += 1;
+                true
+            }
+            _ => false,
         }
     }
 

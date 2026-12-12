@@ -3398,3 +3398,104 @@ fn the_channels_read_during_a_scrub_fills_as_before() {
     assert_eq!(store.present_runs(40, 2), vec![(40, 2)]);
     assert_eq!(store.cache_figures().expect("cache").passed, 0);
 }
+
+/// What ends a scrub's pass-through where the agent that said it runs
+/// says nothing more (M3.8, step 6b, the lead's ruling): the agent says
+/// `scrub running=yes` again every 30 s while its scrub runs, and the
+/// store ends the pass-through [`SCRUB_EXPIRES`] (90 s) after the last
+/// `yes`, counted in `scrub_expired`. On a fake clock: one `yes` and no
+/// more is still passed through just before 90 s, ends at 90 s and
+/// counts one expiry, and a later look counts none; a `yes` every 30 s
+/// keeps it on well past 90 s, and its looks count none; `no` ends it
+/// with no expiry counted, and a look past 90 s after it counts none.
+/// Each check says what it found wrong, for the planted defects.
+fn scrub_expiry(mutants: u128) -> Result<(), String> {
+    let disk = cache_disk(23, 0);
+    let (mut store, _control) =
+        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None)?;
+    let figures = |store: &InPlace<SimDisk>| {
+        let f = store.cache_figures().expect("a cache volume");
+        (f.scrub, f.scrub_expired)
+    };
+    let secs = Duration::from_secs;
+    let t0 = std::time::Instant::now();
+    if SCRUB_EXPIRES != secs(90) {
+        return Err(format!("the expiry is {SCRUB_EXPIRES:?}"));
+    }
+    // One `yes`, and no more.
+    store.pass_scrub_through_at(true, t0);
+    if store.scrub_timer(t0 + secs(90) - Duration::from_millis(1)) {
+        return Err("ended before 90 s".into());
+    }
+    if figures(&store) != (true, 0) {
+        return Err(format!("before 90 s: {:?}", figures(&store)));
+    }
+    if !store.scrub_timer(t0 + secs(90)) {
+        return Err("not ended at 90 s with no `yes`".into());
+    }
+    if store.scrub_passed_through() != Some(false) || figures(&store) != (false, 1) {
+        return Err(format!("at 90 s: {:?}", figures(&store)));
+    }
+    if store.scrub_timer(t0 + secs(200)) || figures(&store) != (false, 1) {
+        return Err(format!("a later look: {:?}", figures(&store)));
+    }
+    // A `yes` every 30 s: still on at 150 s, no expiry counted.
+    let t1 = t0 + secs(300);
+    for k in 0..5u64 {
+        let told = t1 + secs(30 * k);
+        store.pass_scrub_through_at(true, told);
+        for look in [secs(1), secs(29), secs(30) - Duration::from_millis(1)] {
+            if store.scrub_timer(told + look) {
+                return Err(format!(
+                    "ended {look:?} after the `yes` at {} s, with a `yes` every 30 s",
+                    30 * k
+                ));
+            }
+        }
+    }
+    if store.scrub_passed_through() != Some(true) || figures(&store) != (true, 1) {
+        return Err(format!("with a `yes` every 30 s: {:?}", figures(&store)));
+    }
+    // `no` ends it, and no expiry is counted then or later.
+    store.pass_scrub_through_at(false, t1 + secs(150));
+    for look in [secs(150), secs(240), secs(1000)] {
+        if store.scrub_timer(t1 + look) {
+            return Err(format!("an expiry counted after `no`, at {look:?}"));
+        }
+    }
+    if store.scrub_passed_through() != Some(false) || figures(&store) != (false, 1) {
+        return Err(format!("after `no`: {:?}", figures(&store)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scrub_passed_through_ends_90_s_after_the_last_yes() {
+    scrub_expiry(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_expiry_test_notices_no_expiry_or_a_yes_that_does_not_renew() {
+    for mutant in [Mutants::SCRUB_NEVER_EXPIRES, Mutants::SCRUB_YES_NOT_RENEWED] {
+        let found = scrub_expiry(mutant);
+        assert!(found.is_err(), "mutant {mutant:#x}");
+    }
+    assert_eq!(
+        scrub_expiry(Mutants::SCRUB_NEVER_EXPIRES),
+        Err("not ended at 90 s with no `yes`".into())
+    );
+    assert!(scrub_expiry(Mutants::SCRUB_YES_NOT_RENEWED)
+        .is_err_and(|e| e.contains("with a `yes` every 30 s")));
+}
+
+/// A `complete` volume has nothing to pass through, and so nothing to
+/// end: the timer ends nothing.
+#[test]
+fn the_scrub_timer_ends_nothing_on_a_complete_volume() {
+    let disk = created(24, 0);
+    let mut store = start(&disk, 0, false).expect("starts");
+    let t0 = std::time::Instant::now();
+    store.pass_scrub_through_at(true, t0);
+    assert!(!store.scrub_timer(t0 + Duration::from_secs(1000)));
+    assert_eq!(store.scrub_passed_through(), None);
+}

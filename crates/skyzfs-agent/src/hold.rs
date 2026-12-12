@@ -11,7 +11,7 @@
 //! the file `skyzfsd status` reads (`skyzfs_ublk::status`), replaced
 //! whole by a rename, never torn. The agent reads it in its
 //! twenty-fourth version (`SKYZST24`, 1664 bytes), its twenty-fifth
-//! (`SKYZST25`, 1680 bytes) and its twenty-sixth (`SKYZST26`, 1696
+//! (`SKYZST25`, 1680 bytes) and its twenty-sixth (`SKYZST26`, 1704
 //! bytes, M3.8 step 6b: the scrub passed through, after these), which
 //! keep these fields at the same places, each 8 bytes little endian:
 //!
@@ -78,7 +78,7 @@ const MAGIC_STEM: &[u8; 6] = b"SKYZST";
 const READ: [(&[u8; 8], usize); 3] = [
     (b"SKYZST24", 1664),
     (b"SKYZST25", 1680),
-    (b"SKYZST26", 1696),
+    (b"SKYZST26", 1704),
 ];
 
 /// The places of the fields read ([module docs](self)).

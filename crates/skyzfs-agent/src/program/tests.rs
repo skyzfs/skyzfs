@@ -5135,3 +5135,46 @@ fn a_round_on_a_cache_volume_tends_the_scrub() {
     assert!(rounds(&out).iter().all(|r| r.contains(" ok ")), "{out}");
     assert_eq!(world.borrow().barred.len(), 1);
 }
+
+/// `run` says `scrub running=yes` again every 30 s while a scrub runs,
+/// between its rounds too (the lead's ruling on M3.8 step 6b: the daemon
+/// ends the pass-through 90 s after the last `yes`), with rounds 600 s
+/// apart; once the scrub has ended (at 100 s here) it says `no` at its
+/// next look, 30 s after the last `yes`, once, and nothing more.
+/// Mutants: the word told only at the rounds (the daemon would end the
+/// pass-through at 90 s); `no` not said until the next round.
+#[test]
+fn run_tells_a_scrub_again_every_30_s_between_its_rounds() {
+    use crate::hold::Shown;
+    let world = World::new(Mode::Idle);
+    world.borrow_mut().status = Some(Shown {
+        cache: true,
+        held: None,
+    });
+    world.borrow_mut().scrubbing = true;
+    let keep = MemKeep::default();
+    let mut agent = agent_on(&world, FakeDaemon(world.clone()), &keep);
+    let start = mono(&world);
+    let w = world.clone();
+    let mut go = move || {
+        let now = mono(&w);
+        if now >= start + 100_000 {
+            w.borrow_mut().scrubbing = false;
+        }
+        now < start + 300_000
+    };
+    let (code, out, err) = scheduled(&mut agent, Duration::from_secs(600), &mut go);
+    assert_eq!(code, exit::PUBLISHED, "{out}{err}");
+    assert_eq!(rounds(&out).len(), 1, "{out}");
+    let told = world.borrow().scrub_told_at.clone();
+    assert_eq!(
+        told.iter().map(|(_, yes)| *yes).collect::<Vec<_>>(),
+        [true, true, true, true, false],
+        "{told:?}"
+    );
+    assert!(told[0].0 < start + 1_000, "{told:?}");
+    for pair in told.windows(2) {
+        let gap = pair[1].0 - pair[0].0;
+        assert!((30_000..30_000 + 250).contains(&gap), "{told:?}");
+    }
+}

@@ -120,7 +120,7 @@ fn only_the_versions_with_the_fields_are_read() {
     let mut v25 = bytes[..1680].to_vec();
     v25[..8].copy_from_slice(b"SKYZST25");
     assert_eq!(decode(&v25), Ok(held));
-    assert_eq!((bytes.len(), &bytes[..8]), (1696, &b"SKYZST26"[..]));
+    assert_eq!((bytes.len(), &bytes[..8]), (1704, &b"SKYZST26"[..]));
     assert_eq!(decode(&bytes), Ok(held));
     for magic in [b"SKYZSTA8", b"SKYZSTA9", b"SKYZST10", b"SKYZST23"] {
         let mut old = vec![0u8; 1472];

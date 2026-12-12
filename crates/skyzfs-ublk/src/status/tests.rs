@@ -139,6 +139,7 @@ fn sample_cache() -> CacheShown {
         passes: 117,
         scrub: true,
         passed: 118,
+        scrub_expired: 119,
     }
 }
 
@@ -196,7 +197,7 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1696);
+    assert_eq!(bytes.len(), 1704);
     assert_eq!(&bytes[..8], b"SKYZST26");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
@@ -319,6 +320,7 @@ fn the_file_has_the_documented_layout() {
         // The twenty-sixth version's (M3.8, step 6b).
         (1680, 1),
         (1688, 118),
+        (1696, 119),
     ]);
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
@@ -515,7 +517,7 @@ fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
     let versions: [(&[u8; 8], usize); 19] = [
-        (b"SKYZST26", 1696),
+        (b"SKYZST26", 1704),
         (b"SKYZST25", 1680),
         (b"SKYZST24", 1664),
         (b"SKYZST23", 1472),
@@ -730,12 +732,13 @@ fn without_evictions(status: &mut Status) {
 }
 
 /// What a file of the twenty-fifth version does not say, and reads as
-/// 0: whether a scrub is passed through and the blocks passed (M3.8,
-/// step 6b).
+/// 0: whether a scrub is passed through, the blocks passed and the
+/// pass-through's expiries (M3.8, step 6b).
 fn without_scrub(status: &mut Status) {
     if let Some(cache) = &mut status.shown.cache {
         cache.scrub = false;
         cache.passed = 0;
+        cache.scrub_expired = 0;
     }
 }
 
@@ -748,12 +751,12 @@ fn twenty_fifth_file() -> Vec<u8> {
 }
 
 /// A file of the twenty-fifth version is still read, every field of its
-/// `cache` part at its place, with the scrub and the blocks passed
-/// through as 0, and `status` prints both lines for it as 0, after
-/// `cache_passes`; the twenty-sixth (M3.8, step 6b) carries them at
-/// 1680 and 1688 and `status` prints them.
+/// `cache` part at its place, with the scrub, the blocks passed through
+/// and the expiries as 0, and `status` prints the three lines for it as
+/// 0, after `cache_passes`; the twenty-sixth (M3.8, step 6b) carries
+/// them at 1680, 1688 and 1696 and `status` prints them.
 ///
-/// Mutants: the two fields read from past a file of the twenty-fifth
+/// Mutants: the three fields read from past a file of the twenty-fifth
 /// version; a key written at another place; the version written as 25;
 /// the flag read as set from any value but 1.
 #[test]
@@ -777,20 +780,24 @@ fn a_file_of_the_twenty_fifth_version_is_read_with_no_scrub_passed() {
     assert_eq!(value(&lines, "cache_passes"), Some("117"));
     assert_eq!(value(&lines, "cache_scrub"), Some("0"));
     assert_eq!(value(&lines, "cache_passed"), Some("0"));
+    assert_eq!(value(&lines, "cache_scrub_expired"), Some("0"));
 
     let mut bytes = encode(&sample());
-    assert_eq!((bytes.len(), &bytes[..8]), (1696, &b"SKYZST26"[..]));
+    assert_eq!((bytes.len(), &bytes[..8]), (1704, &b"SKYZST26"[..]));
     assert_eq!(u64_at(&bytes, 1680), 1, "cache_scrub");
     assert_eq!(u64_at(&bytes, 1688), 118, "cache_passed");
+    assert_eq!(u64_at(&bytes, 1696), 119, "cache_scrub_expired");
     let twenty_sixth = decode(&bytes).expect("a status");
     assert_eq!(twenty_sixth, sample());
     let lines = lines_of(&twenty_sixth);
     assert_eq!(value(&lines, "status_version"), Some("26"));
     assert_eq!(value(&lines, "cache_scrub"), Some("1"));
     assert_eq!(value(&lines, "cache_passed"), Some("118"));
+    assert_eq!(value(&lines, "cache_scrub_expired"), Some("119"));
     let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
     assert_eq!(at("cache_scrub"), at("cache_passes") + 1);
     assert_eq!(at("cache_passed"), at("cache_scrub") + 1);
+    assert_eq!(at("cache_scrub_expired"), at("cache_passed") + 1);
     // A flag is set only at 1.
     bytes[1680..1688].copy_from_slice(&2u64.to_le_bytes());
     let read = decode(&bytes).expect("a status");
@@ -932,6 +939,7 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
             "cache_passes",
             "cache_scrub",
             "cache_passed",
+            "cache_scrub_expired",
             "cache_since_cut",
         ]
     );
@@ -964,6 +972,7 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
         ("cache_passes", "117"),
         ("cache_scrub", "1"),
         ("cache_passed", "118"),
+        ("cache_scrub_expired", "119"),
         // The intent map's 36 regions named, of 34 bytes each.
         ("cache_since_cut", "1224"),
     ] {
@@ -2590,6 +2599,7 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "cache_passes",
             "cache_scrub",
             "cache_passed",
+            "cache_scrub_expired",
             "cache_since_cut",
             "pid",
             "counters"
