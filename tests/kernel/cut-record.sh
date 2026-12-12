@@ -208,10 +208,14 @@ CLONE_NAMED="clplain clkill clrefuse"
 # by name only here, as the cache rig's other courses: the cache rig's
 # workflow names it in its default list (since M3.8 step 2, #243).
 UNDER_NAMED="cunder"
+# A small file system filled to the brim (cache-full-record.sh, the cache
+# rig, M3.8 step 3), by name only: not in the cache rig's default list
+# until M3.8 step 4.
+FULL_NAMED="cfull cfullb cfullu"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -247,6 +251,8 @@ fi
 . "$HERE/clone-record.sh"
 # shellcheck source=tests/kernel/cache-under-record.sh
 . "$HERE/cache-under-record.sh"
+# shellcheck source=tests/kernel/cache-full-record.sh
+. "$HERE/cache-full-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file
@@ -280,6 +286,11 @@ ON_RIG_ERROR=""
 # (the restore course's: the run of the agent under way, its pool and
 # its serve).
 AT_CLEANUP=""
+# A course's last step, at the end of cleanup, after the device is
+# detached and on every path (a volume lost, the rig's error): cfull's
+# file system taken down. Not after end(): there, on a lost volume, the
+# volume's directory would be gone before cleanup detaches its device.
+AFTER_DETACH=""
 # PIN TEXT: what the daemon did wrong in a step the courses share (a
 # serve that ended before it was ready, one that did not stop 0 on
 # SIGTERM). An agent course's ON_DAEMON_WRONG makes it a verdict and
@@ -523,6 +534,7 @@ cleanup() {
     for l in "$VLOOP" "$LLOOP" "$MLOOP" "$SLOOP"; do [ -z "$l" ] || losetup -d "$l" 2>/dev/null; done
     [ -z "$MH_SAVED" ] || mmp_restore
     [ ! -w "$NOFLUSH" ] || echo 0 > "$NOFLUSH"
+    [ -z "$AFTER_DETACH" ] || "$AFTER_DETACH"
     exit "$rc"
 }
 trap cleanup EXIT
@@ -2536,6 +2548,7 @@ record() {
         aboundd) SERVE_ARGS=("${AGENT_SERVE[@]}"); CREATE_ARGS=(--zero-fill); VDEV_MB=1024 ;;
         ulost) SERVE_ARGS=(--lease-ttl-s 3); DRAIN_STATE=lease_lost; DRAIN_HELD="" ;;
         busy) [ "$CHECK" = none ] || CHECK=busy_check ;;
+        cfull|cfullb|cfullu) full_pre "$1" ;;
     esac
     if [ "$1" = stray ]; then begin "$1" delay-end; else begin "$1"; fi
     "rec_$1"

@@ -205,8 +205,8 @@ use std::time::{Duration, Instant};
 
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::inplace::{
-    CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, HoldCuts, InPlace, IntentAtStart,
-    IntentFigures, OpenOptions, Opened, StartError,
+    CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, Hold, HoldCuts, InPlace,
+    IntentAtStart, IntentFigures, OpenOptions, Opened, SpaceFigures, StartError,
 };
 use skyzfs_local::store::{FailureObserver, Waker, Zeroes};
 use skyzfs_local::volume::{Policy, VolumeError, LEGACY_NAME, VOLUME_NAME};
@@ -549,6 +549,12 @@ struct Flags {
     /// `SIGUSR2` arrived: the test build reads a command about held cuts
     /// (`cut_commands.rs`).
     command: AtomicBool,
+    /// The store holds writes for space (M3.8, step 3), or its status
+    /// still shows the word `enospc` latched (skyzfs/skyzfs#246): the
+    /// main thread wakes the queue's thread once a second for the
+    /// free-space timer and the status's post, which an idle device
+    /// would not give (the queue's wait ends by itself only after 20 s).
+    held: AtomicBool,
 }
 
 /// What the failure line says of the requests the daemon held, from
@@ -624,19 +630,39 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
         // board keeps.
         upload: None,
         channel: None,
-        cache: Some(cache_shown_of(store.cache_figures())),
+        cache: Some(cache_shown_of(store.cache_figures(), store.space_figures())),
     }
 }
 
-/// A `cache` volume's part of the status (M3.8, step 2) from the
-/// store's figures, `None` for a `complete` volume, whose part is all
-/// zeros. What eviction and the holds will give, which later steps of
-/// M3.8 build, is 0 here: the candidates, the times past the bound, the
-/// hold and the held writes, and the file system's free bytes (the
-/// free-space timer's).
-fn cache_shown_of(figures: Option<CacheFigures>) -> CacheShown {
+/// A `cache` volume's part of the status (M3.8, steps 2 to 4) from the
+/// store's figures, `None` for a `complete` volume, and the held lane's
+/// figures (`space`), which both policies have: the hold, the held
+/// writes, the free bytes the timer read, the reserve, and
+/// `zfs_dirty_data_max` and the floor it comes from. A `complete`
+/// volume's other fields are zeros, eviction's and the fallback's among
+/// them (step 4): the candidates' bytes, the times past the bound, and
+/// the chunks evicted and the passes run (step 4c).
+fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheShown {
+    let held = CacheShown {
+        hold: match space.hold {
+            None => HoldShown::None,
+            Some(Hold::Bound) => HoldShown::Bound,
+            Some(Hold::FreeSpace) => HoldShown::FreeSpace,
+            Some(Hold::Enospc) => HoldShown::Enospc,
+        },
+        writes_held: space.writes_held,
+        writes_held_max: space.writes_held_max,
+        held_oldest_ms: space.held_oldest_ms,
+        fs_free: space.fs_free,
+        reserve: space.reserve,
+        ..CacheShown::default()
+    };
     let Some(f) = figures else {
-        return CacheShown::default();
+        return CacheShown {
+            dirty_data_max: space.dirty_data_max,
+            floor: space.reserve,
+            ..held
+        };
     };
     CacheShown {
         volume: true,
@@ -647,22 +673,19 @@ fn cache_shown_of(figures: Option<CacheFigures>) -> CacheShown {
         used_image: f.used_image,
         used_copies: f.used_copies,
         used_state: f.used_state,
-        evictable: 0,
+        evictable: f.evictable,
         overshoot: f.overshoot,
         overshoot_max: f.overshoot_max,
-        past_bound: 0,
-        hold: HoldShown::None,
-        writes_held: 0,
-        writes_held_max: 0,
-        held_oldest_ms: 0,
-        fs_free: 0,
-        reserve: f.reserve,
+        past_bound: f.past_bound,
+        evicted: f.evicted,
+        passes: f.passes,
         present_blocks: f.present_blocks,
         slots_used: f.slots_used,
         fetches: f.fetches,
         filled: f.filled,
         reads_waited: f.reads_waited,
         reads_waiting: f.reads_waiting,
+        ..held
     }
 }
 
@@ -674,11 +697,42 @@ fn dirty_data_max_now() -> Option<u64> {
     crate::bound::read_dirty_data_max(Path::new(crate::bound::DIRTY_DATA_MAX)).ok()
 }
 
-/// How often the queue's thread reads `zfs_dirty_data_max` again as it
-/// posts the status: once a second at most, so that the read costs
-/// nothing a turn of the queue would show. The free-space timer, which
-/// reads it too, is a later step's (M3.8, item 2).
-const DIRTY_DATA_MAX_EVERY: Duration = Duration::from_secs(1);
+/// The free-space timer (M3.8, item 1, point 4, and item 2): how often
+/// the queue's thread reads `zfs_dirty_data_max` again and has the store
+/// read `fstatfs` and run its held writes again
+/// ([`InPlace::space_timer`]). Once a second at most, so that the reads
+/// cost nothing a turn of the queue would show; while writes are held
+/// the main thread wakes the queue's thread at this pace
+/// ([`Flags::held`]).
+const SPACE_TIMER_EVERY: Duration = Duration::from_secs(1);
+
+/// The free-space timer's turn (M3.8, step 3), on the queue's thread:
+/// `zfs_dirty_data_max` read again (`now`) and told to the store, then
+/// its timer.
+fn space_timer<D: skyzfs_local::io::Dir>(store: &mut InPlace<D>, now: Option<u64>) {
+    store.set_dirty_data_max(now);
+    store.space_timer();
+}
+
+/// After a turn of the queue's thread (M3.8, steps 3 and 4): the lines
+/// to say, each once (at the first held write of a hold, at entering
+/// the fallback); whether the status shows a hold now
+/// ([`InPlace::hold_shown`]: writes held, or the word `enospc` latched,
+/// skyzfs/skyzfs#246), for the main thread's wakes, which then also post
+/// the status again when the latch ends on an idle device; and whether
+/// the queue's thread must turn again at once, which an idle device
+/// would not make it: a held write went on in the turn (`held_before`
+/// held at its start) and has its answer to hand out, or a pass of
+/// eviction is on and can go on ([`InPlace::evicting`]).
+fn after_space_turn<D: skyzfs_local::io::Dir>(
+    store: &mut InPlace<D>,
+    held_before: usize,
+) -> (Vec<String>, bool, bool) {
+    let held = store.writes_held();
+    let said = std::iter::from_fn(|| store.take_hold_said()).collect();
+    let again = held < held_before || store.evicting();
+    (said, store.hold_shown(), again)
+}
 
 /// The line a start says where a `cache` volume of `size` bytes with
 /// `bound` is under the least bound with `zfs_dirty_data_max` `now`
@@ -709,19 +763,62 @@ fn under_floor_said(
     })
 }
 
-/// A `cache` volume's start (M3.8, items 2 and 4): the store is told
-/// `zfs_dirty_data_max` as read `now`, so that the status's first post
-/// has the floor, the reserve and `cache_under_floor` from it (the
-/// queue's thread reads it again only a second later), and the line a
-/// start under the floor says ([`under_floor_said`]) is given back.
+/// The line a start says where the image's file system has `free`
+/// bytes, under the volume's `reserve` (M3.8, item 1, points 4 and 5):
+/// both figures, and where the reserve came from: `zfs_dirty_data_max`
+/// read `now`, else the value a bounded `cache` volume's file
+/// `recorded` (Q6), as the store takes it. The volume serves all the
+/// same, and a write that allocates is held until there is room.
+/// `None` where it is not under it ([`InPlace::under_reserve`] gives
+/// both figures only where it is).
+fn under_reserve_said(
+    under: Option<(u64, u64)>,
+    now: Option<u64>,
+    recorded: Option<u64>,
+) -> Option<String> {
+    let (free, reserve) = under?;
+    let from = match (now, recorded) {
+        (Some(now), _) => format!("zfs_dirty_data_max {now} now"),
+        (None, Some(recorded)) => format!(
+            "zfs_dirty_data_max {recorded} as the volume file recorded it, the parameter not \
+             readable now"
+        ),
+        (None, None) => "zfs_dirty_data_max".to_string(),
+    };
+    Some(format!(
+        "the image's file system has {free} bytes free, under the reserve of {reserve} bytes \
+         ({} x {from}, in 4 MiB regions). The volume is served all the same: a write that \
+         allocates is held until there is room (the free-space hold), and its status says so \
+         (cache_fs_free, cache_reserve)",
+        skyzfs_local::inplace::bound::FLOOR_MULTIPLE,
+    ))
+}
+
+/// A volume's start (M3.8, items 2 and 4, and step 3): the store is
+/// told `zfs_dirty_data_max` as read `now`, so that the status's first
+/// post and the first writes have the floor and the reserve from it,
+/// and a `cache` volume's `cache_under_floor` (the queue's thread reads
+/// it again only a second later), and runs its free-space timer once,
+/// so that they have the free bytes too. The lines the start says are
+/// given back: under the floor ([`under_floor_said`]), where `bound`,
+/// a `cache` volume's (`None` for a `complete` one), is under it; and
+/// under the reserve ([`under_reserve_said`]), on both policies.
 fn told_at_start<D: skyzfs_local::io::Dir>(
     served: &mut InPlace<D>,
     size: u64,
     bound: Option<skyzfs_local::volume::Bound>,
     now: Option<u64>,
-) -> Option<String> {
+) -> Vec<String> {
     served.set_dirty_data_max(now);
+    served.space_timer();
     under_floor_said(size, bound, now)
+        .into_iter()
+        .chain(under_reserve_said(
+            served.under_reserve(),
+            now,
+            bound.map(|bound| bound.dirty_data_max),
+        ))
+        .collect()
 }
 
 /// The intent map as the status file says it.
@@ -980,13 +1077,12 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
         .map_err(|e| format!("the uploader's runtime: {e}"))
 }
 
-/// The volume's policy, as its file says; `None` where the file cannot
-/// be read (the store's open then says why).
-fn policy_of(serve: &Serve) -> Option<Policy> {
+/// The volume's file; `None` where it cannot be read (the store's open
+/// then says why).
+fn volume_of(serve: &Serve) -> Option<skyzfs_local::volume::Volume> {
     FsDir::new(&serve.dir)
         .ok()
         .and_then(|dir| skyzfs_local::volume::Volume::read(&dir).ok())
-        .map(|volume| volume.policy)
 }
 
 /// The fetch of a `cache` volume's absent blocks (M3.1b): `None` for a
@@ -994,7 +1090,12 @@ fn policy_of(serve: &Serve) -> Option<Policy> {
 /// read (the store's open then says why). `--read-ahead-kib` is refused
 /// for any but a `cache` volume, and a `cache` volume with no place in
 /// object storage is refused: it has nowhere to read its base from.
-/// Both are refused before the store is opened or a device touched.
+/// The test build's `--kill-at-evict` is refused for a `cache` volume
+/// whose file records no bound (M3.8, step 4c): it never evicts. So is
+/// its `--plant` of eviction or the bound (`no-evict`, `punch-first`,
+/// `no-fallback`): it would change nothing there, and a rig would read
+/// a pass of its check as a catch; the plants of the holds are taken.
+/// All are refused before the store is opened or a device touched.
 ///
 /// Where the base is read: the volume's own place (its file `remote`),
 /// at the commit its present map names. The design does not yet say
@@ -1002,14 +1103,52 @@ fn policy_of(serve: &Serve) -> Option<Policy> {
 /// (M3.2's clone settles it); this is the conservative reading, which
 /// reads nothing the volume was not created with.
 fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
-    if policy_of(serve) != Some(Policy::Cache) {
+    let volume = volume_of(serve);
+    // The plants of eviction and the bound: they change nothing where no
+    // bound is, a `complete` volume or a `cache` one whose file records
+    // none. Those of the holds (`hold-error`, `no-wake`) change the
+    // free-space and ENOSPC holds too, which any volume takes.
+    let bound_plant = serve
+        .hooks
+        .plant
+        .map(plant_name)
+        .filter(|name| !matches!(*name, "hold-error" | "no-wake"));
+    if volume.map(|volume| volume.policy) != Some(Policy::Cache) {
         if serve.read_ahead_kib.is_some() {
             return Err(format!(
                 "{} is not a cache volume: --read-ahead-kib is for a cache volume",
                 serve.dir.display()
             ));
         }
+        if serve.hooks.kill_at_evict.is_some() {
+            return Err(format!(
+                "{} is not a cache volume: --kill-at-evict would never be reached",
+                serve.dir.display()
+            ));
+        }
+        if let Some(name) = bound_plant {
+            return Err(format!(
+                "{} is not a cache volume: --plant {name} would change nothing",
+                serve.dir.display()
+            ));
+        }
         return Ok(None);
+    }
+    if volume.is_some_and(|volume| volume.bound.is_none()) {
+        if serve.hooks.kill_at_evict.is_some() {
+            return Err(format!(
+                "{} is a cache volume with no bound: no eviction will ever run, so \
+                 --kill-at-evict would never be reached",
+                serve.dir.display()
+            ));
+        }
+        if let Some(name) = bound_plant {
+            return Err(format!(
+                "{} is a cache volume with no bound: no eviction will ever run and no \
+                 write is held by a bound, so --plant {name} would change nothing",
+                serve.dir.display()
+            ));
+        }
     }
     let Some(remote) = crate::remote::read(&serve.dir)? else {
         return Err(format!(
@@ -1421,9 +1560,14 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     // `zfs_dirty_data_max` now, for a `cache` volume's floor (M3.8,
     // items 2 and 4): a bound under the least with it is served all the
     // same, and said so.
-    if volume_file.policy == Policy::Cache {
+    // Both policies: the reserve is the floor (M3.8, item 1, point 5);
+    // only a `cache` volume has a bound to be under.
+    {
         let now = dirty_data_max_now();
-        if let Some(said) = told_at_start(&mut served, volume_file.size, volume_file.bound, now) {
+        let bound = volume_file
+            .bound
+            .filter(|_| volume_file.policy == Policy::Cache);
+        for said in told_at_start(&mut served, volume_file.size, bound, now) {
             say(said);
         }
     }
@@ -1478,6 +1622,10 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         }
         // The read held in the store (`--hold-read-in-store`).
         hold_in_store(&mut served, serve, Box::new(said_held));
+        // The kill point inside an eviction (`--kill-at-evict`).
+        kill_at_evict(&mut served, serve, crate::kill::evict_sigkill());
+        // The rule broken on purpose (`--plant`).
+        plant(&mut served, serve)?;
         served
     };
     // Its `publish` lines: the channel's and the uploader's, each on a
@@ -1525,9 +1673,6 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     #[cfg(feature = "test-hooks")]
     let mut commands = crate::cut_commands::Commands::new(records.volume_run_dir().to_owned())
         .uploading(uploads.is_some());
-    // A `cache` volume's `zfs_dirty_data_max`, read again as the status
-    // is posted (M3.8, step 2).
-    let cache_volume = volume_file.policy == Policy::Cache;
     let body = {
         let (board, flags, wake) = (board.clone(), flags.clone(), wake.clone());
         let desk = desk.clone();
@@ -1548,10 +1693,12 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             // outcome: the volume's lock is held until the main
             // thread lets go of it.
             pumped(pump_for(queue, served, stop_limit), |pump, ended| {
+                let held_before = pump.target().writes_held();
                 answer_if_failed(pump, &flags, &|| again.wake());
-                if cache_volume && parameter_read.elapsed() >= DIRTY_DATA_MAX_EVERY {
+                // The free-space timer, for both policies (M3.8, step 3).
+                if parameter_read.elapsed() >= SPACE_TIMER_EVERY {
                     parameter_read = Instant::now();
-                    pump.target().set_dirty_data_max(dirty_data_max_now());
+                    space_timer(pump.target(), dirty_data_max_now());
                 }
                 post(&board, pump);
                 if !ended {
@@ -1572,6 +1719,16 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                     desk.close();
                 } else {
                     desk.answer(pump.target());
+                }
+                // A release that the desk answered runs the held writes
+                // again too.
+                let (said, held, went_on) = after_space_turn(pump.target(), held_before);
+                for said in said {
+                    say(said);
+                }
+                flags.held.store(held, Ordering::SeqCst);
+                if went_on && !ended {
+                    again.wake();
                 }
             })
         })
@@ -1886,12 +2043,18 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let why = if failed_at_start {
         Why::Failed
     } else {
+        let mut timer_woken = Instant::now();
         loop {
             if flags.failed.load(Ordering::SeqCst) {
                 break Why::Failed;
             }
             if serving.is_finished() {
                 break Why::Ended;
+            }
+            // The free-space timer while writes are held (M3.8, step 3).
+            if flags.held.load(Ordering::SeqCst) && timer_woken.elapsed() >= SPACE_TIMER_EVERY {
+                timer_woken = Instant::now();
+                wake.wake();
             }
             match signals::wait(LOOK) {
                 Some(Signal::Stop) => break Why::Stop,
@@ -2037,6 +2200,69 @@ fn hold_in_store<D: skyzfs_local::io::Dir>(
     if let Some(hold) = serve.hooks.hold_in_store {
         served.hold_one_read(hold.offset, Duration::from_secs(hold.seconds), Some(told));
     }
+}
+
+/// The test build's kill point inside an eviction, as `--kill-at-evict
+/// POINT:N` asks, if it does: the store calls `die` the Nth time it
+/// reaches the point (`skyzfs_local::inplace`'s `evict.rs`, "The kill
+/// points"). `run` arms it here with [`crate::kill::evict_sigkill`].
+#[cfg(feature = "test-hooks")]
+fn kill_at_evict<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+    die: skyzfs_local::inplace::EvictDie,
+) {
+    use crate::cli::KillAtEvict;
+    use skyzfs_local::inplace::EvictPoint;
+    let (point, n) = match serve.hooks.kill_at_evict {
+        None => return,
+        Some(KillAtEvict::Mark(n)) => (EvictPoint::Mark, n),
+        Some(KillAtEvict::Page(n)) => (EvictPoint::Page, n),
+        Some(KillAtEvict::Sync(n)) => (EvictPoint::Sync, n),
+        Some(KillAtEvict::Punch(n)) => (EvictPoint::Punch, n),
+    };
+    served.kill_at_evict(point, n, die);
+}
+
+/// `--plant NAME`'s name, as the command line takes it.
+fn plant_name(plant: crate::cli::Plant) -> &'static str {
+    use crate::cli::Plant;
+    match plant {
+        Plant::HoldError => "hold-error",
+        Plant::NoFallback => "no-fallback",
+        Plant::NoEvict => "no-evict",
+        Plant::NoWake => "no-wake",
+        Plant::PunchFirst => "punch-first",
+    }
+}
+
+/// The test build's plant, as `--plant NAME` asks, if it does: the store
+/// breaks one rule of the holds or of eviction on purpose, from the
+/// start of serving (`skyzfs_local::inplace`'s `plant.rs`), and the
+/// daemon says so on standard error. A plant of a `cache` volume on a
+/// `complete` one is refused (`fetch_of` refuses it first).
+#[cfg(feature = "test-hooks")]
+fn plant<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+) -> Result<(), String> {
+    use skyzfs_local::inplace::Plant;
+    let Some(name) = serve.hooks.plant.map(plant_name) else {
+        return Ok(());
+    };
+    let Some(plant) = Plant::named(name) else {
+        return Err(format!("--plant {name}: no such plant in the store"));
+    };
+    if !served.plant(plant) {
+        return Err(format!(
+            "{} is not a cache volume: --plant {name} would change nothing",
+            serve.dir.display()
+        ));
+    }
+    crate::to_stderr(&format!(
+        "skyzfsd: test hook --plant {name}: planted, the store breaks this rule on purpose\n"
+    ));
+    Ok(())
 }
 
 /// What the daemon says when the store begins to hold the read of
@@ -2726,6 +2952,29 @@ mod tests {
             .err()
             .expect("a complete volume");
         assert!(refused.contains("not a cache volume"), "{refused}");
+        // A complete volume evicts nothing: the kill point inside an
+        // eviction would never be reached.
+        #[cfg(feature = "test-hooks")]
+        {
+            let refused = fetch_of(&serving(dir, "--kill-at-evict punch:1"))
+                .err()
+                .expect("a kill point never reached");
+            assert!(refused.contains("--kill-at-evict"), "{refused}");
+            assert!(refused.contains("not a cache volume"), "{refused}");
+            // The plants of eviction and the bound would change nothing
+            // there; those of the holds are served.
+            for name in ["no-fallback", "no-evict", "punch-first"] {
+                let refused = fetch_of(&serving(dir, &format!("--plant {name}")))
+                    .err()
+                    .expect("a plant that changes nothing");
+                assert!(refused.contains(&format!("--plant {name}")), "{refused}");
+                assert!(refused.contains("not a cache volume"), "{refused}");
+            }
+            for name in ["hold-error", "no-wake"] {
+                let served = fetch_of(&serving(dir, &format!("--plant {name}")));
+                assert!(matches!(served, Ok(None)), "{name}");
+            }
+        }
 
         let keep = tempfile::tempdir().expect("a directory");
         let dir = keep.path();
@@ -2750,6 +2999,169 @@ mod tests {
             "nothing asked"
         );
         assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
+    }
+
+    /// `serve --kill-at-evict` on a `cache` volume with no bound is
+    /// refused (M3.8, step 4c): such a volume never evicts, so the kill
+    /// point would never be reached. With a bound the volume file
+    /// records, it is taken. (A `complete` volume's refusal is
+    /// [`a_cache_volume_is_fetched_from_its_place_and_the_read_ahead_is_its_alone`].)
+    ///
+    /// Mutant: the refusal removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_kill_point_inside_an_eviction_is_refused_on_a_volume_with_no_bound() {
+        use skyzfs_local::volume::{Bound, Volume};
+        let unbounded = Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Cache,
+            bound: None,
+        };
+        let bounded = Volume {
+            bound: Some(Bound {
+                bytes: 1 << 30,
+                dirty_data_max: 1 << 20,
+            }),
+            ..unbounded
+        };
+        for volume in [unbounded, bounded] {
+            let keep = tempfile::tempdir().expect("a directory");
+            let dir = keep.path();
+            let fs = FsDir::new(dir).expect("a directory");
+            volume.create(&fs).expect("a volume file");
+            let remote = crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1")
+                .expect("a place");
+            crate::remote::write(dir, &remote).expect("written");
+            let served = fetch_of(&serving(dir, "--kill-at-evict punch:1"));
+            if volume.bound.is_some() {
+                assert!(matches!(served, Ok(Some(_))), "a bounded volume");
+            } else {
+                let refused = served.err().expect("a kill point never reached");
+                assert!(refused.contains("--kill-at-evict"), "{refused}");
+                assert!(refused.contains("no bound"), "{refused}");
+                assert!(refused.contains("no eviction will ever run"), "{refused}");
+            }
+        }
+    }
+
+    /// The fetch of `serve --plant name` on a `cache` volume with a
+    /// place, whose file records `bound`.
+    #[cfg(feature = "test-hooks")]
+    fn planted_on_a_cache_volume(
+        name: &str,
+        bound: Option<skyzfs_local::volume::Bound>,
+    ) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
+        use skyzfs_local::volume::Volume;
+        let volume = Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Cache,
+            bound,
+        };
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let fs = FsDir::new(dir).expect("a directory");
+        volume.create(&fs).expect("a volume file");
+        let remote =
+            crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
+        crate::remote::write(dir, &remote).expect("written");
+        fetch_of(&serving(dir, &format!("--plant {name}")))
+    }
+
+    /// A bound for [`planted_on_a_cache_volume`].
+    #[cfg(feature = "test-hooks")]
+    fn a_bound() -> Option<skyzfs_local::volume::Bound> {
+        Some(skyzfs_local::volume::Bound {
+            bytes: 1 << 30,
+            dirty_data_max: 1 << 20,
+        })
+    }
+
+    /// `serve --plant name` on a `cache` volume with no bound is
+    /// refused, naming the plant and the missing bound; with a bound it
+    /// is taken.
+    #[cfg(feature = "test-hooks")]
+    fn refused_with_no_bound(name: &str) {
+        let refused = planted_on_a_cache_volume(name, None)
+            .err()
+            .expect("a plant that changes nothing");
+        assert!(refused.contains(&format!("--plant {name}")), "{refused}");
+        assert!(refused.contains("cache volume with no bound"), "{refused}");
+        assert!(refused.contains("would change nothing"), "{refused}");
+        let served = planted_on_a_cache_volume(name, a_bound());
+        assert!(matches!(served, Ok(Some(_))), "{name} on a bounded volume");
+    }
+
+    /// `serve --plant name` on a `cache` volume is taken, with a bound
+    /// or without.
+    #[cfg(feature = "test-hooks")]
+    fn taken_with_or_without_a_bound(name: &str) {
+        for bound in [None, a_bound()] {
+            let served = planted_on_a_cache_volume(name, bound);
+            assert!(matches!(served, Ok(Some(_))), "{name}, bound {bound:?}");
+        }
+    }
+
+    /// `serve --plant no-evict` on a `cache` volume with no bound is
+    /// refused (M3.8, step 4c): no pass ever starts there, planted or
+    /// not, so a rig would read a pass of its check as a catch.
+    ///
+    /// Mutant: the refusal removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_evict_is_refused_on_a_volume_with_no_bound() {
+        refused_with_no_bound("no-evict");
+    }
+
+    /// `serve --plant punch-first` on a `cache` volume with no bound is
+    /// refused (M3.8, step 4c): there is no eviction whose order it
+    /// could break.
+    ///
+    /// Mutant: the refusal removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_punch_first_is_refused_on_a_volume_with_no_bound() {
+        refused_with_no_bound("punch-first");
+    }
+
+    /// `serve --plant no-fallback` on a `cache` volume with no bound is
+    /// refused (M3.8, step 4c): with no bound no write is past it, and
+    /// none is held by it.
+    ///
+    /// Mutant: the refusal removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_fallback_is_refused_on_a_volume_with_no_bound() {
+        refused_with_no_bound("no-fallback");
+    }
+
+    /// `serve --plant hold-error` on a `cache` volume with no bound is
+    /// taken (M3.8, step 4c): the free-space and ENOSPC holds it fails
+    /// are taken with no bound.
+    ///
+    /// Mutant: the plants of the holds refused with those of eviction.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_hold_error_is_taken_on_a_volume_with_no_bound() {
+        taken_with_or_without_a_bound("hold-error");
+    }
+
+    /// `serve --plant no-wake` on a `cache` volume with no bound is
+    /// taken (M3.8, step 4c): a release still runs the writes held for
+    /// free space or ENOSPC again, which the plant leaves to the timer.
+    ///
+    /// Mutant: the plants of the holds refused with those of eviction.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_wake_is_taken_on_a_volume_with_no_bound() {
+        taken_with_or_without_a_bound("no-wake");
     }
 
     /// Since M3.1c, a `cache` volume with a place in object storage is
@@ -2984,11 +3396,23 @@ mod tests {
     }
 
     /// The status carries a `cache` volume's figures as the store gives
-    /// them (M3.8, step 2), the most overshoot included, and those of
-    /// eviction and of the holds, which later steps build, as zeros; a
-    /// `complete` volume's part is all zeros.
+    /// them (M3.8, step 2), the most overshoot included, the held lane's
+    /// (step 3), and eviction's and the fallback's (step 4): the
+    /// candidates' bytes, the times past the bound, and the bound's hold.
+    /// A `complete` volume's part has the
+    /// held lane's figures, `zfs_dirty_data_max` and the floor, which is
+    /// its reserve, and zeros for the rest.
     #[test]
     fn the_status_carries_the_stores_cache_figures() {
+        let space = SpaceFigures {
+            hold: Some(Hold::Enospc),
+            writes_held: 21,
+            writes_held_max: 22,
+            held_oldest_ms: 23,
+            fs_free: 24,
+            reserve: 25,
+            dirty_data_max: 26,
+        };
         let figures = CacheFigures {
             present_blocks: 1,
             slots_used: 2,
@@ -3007,9 +3431,13 @@ mod tests {
             overshoot: 13,
             overshoot_max: 15,
             reserve: 14,
+            evictable: 16,
+            past_bound: 17,
+            evicted: 18,
+            passes: 19,
         };
         assert_eq!(
-            cache_shown_of(Some(figures)),
+            cache_shown_of(Some(figures), space),
             status::CacheShown {
                 volume: true,
                 bound: 10,
@@ -3019,32 +3447,195 @@ mod tests {
                 used_image: 7,
                 used_copies: 8,
                 used_state: 9,
-                evictable: 0,
+                evictable: 16,
                 overshoot: 13,
                 overshoot_max: 15,
-                past_bound: 0,
-                hold: status::HoldShown::None,
-                writes_held: 0,
-                writes_held_max: 0,
-                held_oldest_ms: 0,
-                fs_free: 0,
-                reserve: 14,
+                past_bound: 17,
+                hold: status::HoldShown::Enospc,
+                writes_held: 21,
+                writes_held_max: 22,
+                held_oldest_ms: 23,
+                fs_free: 24,
+                reserve: 25,
                 present_blocks: 1,
                 slots_used: 2,
                 fetches: 3,
                 filled: 4,
                 reads_waited: 5,
                 reads_waiting: 6,
+                evicted: 18,
+                passes: 19,
             }
         );
-        assert_eq!(cache_shown_of(None), status::CacheShown::default());
-        assert!(!cache_shown_of(None).volume);
+        assert_eq!(
+            cache_shown_of(None, SpaceFigures::default()),
+            status::CacheShown::default()
+        );
+        let bound = SpaceFigures {
+            hold: Some(Hold::Bound),
+            ..space
+        };
+        assert_eq!(
+            cache_shown_of(Some(figures), bound).hold,
+            status::HoldShown::Bound
+        );
+        let free = SpaceFigures {
+            hold: Some(Hold::FreeSpace),
+            ..space
+        };
+        assert_eq!(
+            cache_shown_of(None, free),
+            status::CacheShown {
+                volume: false,
+                dirty_data_max: 26,
+                floor: 25,
+                hold: status::HoldShown::FreeSpace,
+                writes_held: 21,
+                writes_held_max: 22,
+                held_oldest_ms: 23,
+                fs_free: 24,
+                reserve: 25,
+                ..status::CacheShown::default()
+            }
+        );
+    }
+
+    /// The free-space timer's turn on a `complete` volume (M3.8, step
+    /// 3): the parameter told, then the store's timer, which lets a
+    /// write held under the reserve go once the file system has room;
+    /// after the turn, the line of the first held write once, whether
+    /// writes are held, and whether one went on (the queue's thread then
+    /// turns again to hand its answer out).
+    #[test]
+    fn the_free_space_timer_lets_a_held_write_go() {
+        use skyzfs_blk::{BlockTarget, Buf, Op, Request, RequestId};
+        use skyzfs_local::inplace::{create, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        const MIB: u64 = 1 << 20;
+        let disk = SimDisk::new(2);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a complete one..",
+            size_mib: 1,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        create(&disk, &config).expect("a volume");
+        let opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("opens");
+        let mut served = opened.start(None).expect("started");
+        // 1 MiB of dirty data: the reserve is 4 MiB, the floor's regions.
+        assert!(told_at_start(&mut served, MIB, None, Some(MIB)).is_empty());
+        disk.set_free(Some(MIB));
+        space_timer(&mut served, Some(MIB));
+        let held_before = served.writes_held();
+        let write = Request {
+            id: RequestId(1),
+            op: Op::Write {
+                offset: 0,
+                data: Buf::filled(1, 0x11),
+            },
+        };
+        served.submit(write).expect("submitted");
+        let (said, held, went_on) = after_space_turn(&mut served, held_before);
+        assert!(said.len() == 1 && said[0].contains("free-space hold"));
+        assert!(held && !went_on);
+        assert_eq!(
+            cache_shown_of(served.cache_figures(), served.space_figures()).reserve,
+            4 * MIB
+        );
+        assert_eq!(after_space_turn(&mut served, 1), (vec![], true, false));
+        disk.set_free(Some(8 * MIB));
+        space_timer(&mut served, Some(MIB));
+        assert_eq!(after_space_turn(&mut served, 1), (vec![], false, true));
+        let mut done = Vec::new();
+        let began = std::time::Instant::now();
+        while done.is_empty() && began.elapsed() < Duration::from_secs(10) {
+            served.wait(&mut done, Duration::from_millis(10));
+        }
+        assert_eq!(done.len(), 1);
+        assert!(done[0].result.is_ok());
+    }
+
+    /// The status's word `enospc` is latched (skyzfs/skyzfs#246): after
+    /// the write that met ENOSPC has gone on, the status still shows
+    /// `enospc` for the rest of the second, and the turn says the hold is
+    /// shown, so that the main thread goes on waking the queue's thread
+    /// and the status is posted again when the latch ends on an idle
+    /// device; once it has, the status shows no hold and the wakes stop.
+    /// Plant: the turn's `held` from the held writes alone (the status
+    /// would keep `enospc` until the next request).
+    #[test]
+    fn the_enospc_word_stays_a_second_and_the_turns_go_on_until_it_ends() {
+        use skyzfs_blk::{BlockTarget, Buf, Op, Request, RequestId};
+        use skyzfs_local::inplace::{create, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        let disk = SimDisk::new(4);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a complete one..",
+            size_mib: 1,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        create(&disk, &config).expect("a volume");
+        let opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("opens");
+        let mut served = opened.start(None).expect("started");
+        let shown = |served: &InPlace<SimDisk>| {
+            cache_shown_of(served.cache_figures(), served.space_figures()).hold
+        };
+        disk.fill_up(skyzfs_local::store::HOME_NAME);
+        let write = Request {
+            id: RequestId(1),
+            op: Op::Write {
+                offset: 0,
+                data: Buf::filled(1, 0x11),
+            },
+        };
+        served.submit(write).expect("submitted");
+        let met = std::time::Instant::now();
+        let mut done = Vec::new();
+        served.wait(&mut done, Duration::from_millis(50));
+        assert_eq!(served.writes_held(), 1);
+        let (said, held, _) = after_space_turn(&mut served, 0);
+        assert!(said.len() == 1 && said[0].contains("ENOSPC"));
+        assert!(held);
+        assert_eq!(shown(&served), HoldShown::Enospc);
+        disk.make_room();
+        space_timer(&mut served, None);
+        while done.is_empty() && met.elapsed() < Duration::from_millis(500) {
+            served.wait(&mut done, Duration::from_millis(10));
+        }
+        assert!(done.len() == 1 && done[0].result.is_ok(), "{done:?}");
+        assert_eq!(served.writes_held(), 0);
+        assert_eq!(after_space_turn(&mut served, 1), (vec![], true, true));
+        assert_eq!(shown(&served), HoldShown::Enospc, "latched");
+        std::thread::sleep(Duration::from_millis(1100).saturating_sub(met.elapsed()));
+        assert_eq!(after_space_turn(&mut served, 0), (vec![], false, false));
+        assert_eq!(shown(&served), HoldShown::None);
     }
 
     /// A `cache` volume's start tells the store `zfs_dirty_data_max`
     /// as read (M3.8, items 2 and 4), so that the status's first post
     /// has the value, the floor from it and `cache_under_floor`, and
-    /// gives back the line a start under the floor says. Plant: the
+    /// gives back the line a start under the floor says; where the
+    /// parameter cannot be read, the line a start under the reserve says
+    /// names the value recorded as its source. Plant: the
     /// store not told, so the status shows the value recorded's floor
     /// and no value now until the queue's thread reads it a second
     /// later.
@@ -3082,13 +3673,16 @@ mod tests {
         let (fetch, _control) = FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
         opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
         let mut served = opened.start(None).expect("started");
-        let shown = |served: &InPlace<SimDisk>| cache_shown_of(served.cache_figures());
+        let shown = |served: &InPlace<SimDisk>| {
+            cache_shown_of(served.cache_figures(), served.space_figures())
+        };
         assert_eq!(shown(&served).dirty_data_max, 0, "not told yet");
         // Raised since the creation: the bound is under the floor now.
         let raised = 2 * recorded;
         let said = told_at_start(&mut served, 2 * MIB, Some(bound), Some(raised));
-        assert_eq!(said, under_floor_said(2 * MIB, Some(bound), Some(raised)));
-        assert!(said.is_some());
+        let under = under_floor_said(2 * MIB, Some(bound), Some(raised));
+        assert!(under.is_some());
+        assert_eq!(said, Vec::from_iter(under));
         let part = shown(&served);
         assert_eq!(
             (
@@ -3100,12 +3694,87 @@ mod tests {
             (raised, 3 * raised, 3 * raised, true)
         );
         // Not readable: the floor from the value recorded, 0 for now.
-        assert_eq!(told_at_start(&mut served, 2 * MIB, Some(bound), None), None);
+        assert!(told_at_start(&mut served, 2 * MIB, Some(bound), None).is_empty());
         let part = shown(&served);
         assert_eq!(
             (part.dirty_data_max, part.floor, part.under_floor),
             (0, 3 * recorded, false)
         );
+        // Under the reserve with the parameter not readable: the line
+        // says the reserve came from the value recorded, not from one now.
+        disk.set_free(Some(MIB));
+        assert_eq!(
+            told_at_start(&mut served, 2 * MIB, Some(bound), None),
+            vec![format!(
+                "the image's file system has {MIB} bytes free, under the reserve of {} bytes \
+                 (3 x zfs_dirty_data_max {recorded} as the volume file recorded it, the \
+                 parameter not readable now, in 4 MiB regions). The volume is served all the \
+                 same: a write that allocates is held until there is room (the free-space \
+                 hold), and its status says so (cache_fs_free, cache_reserve)",
+                3 * recorded
+            )]
+        );
+    }
+
+    /// Where both values of `zfs_dirty_data_max` are known, the one read
+    /// now and the one the volume file recorded, the value now is the
+    /// one used (M3.8, item 4, Q6: the recorded value stands only where
+    /// none is readable): the store's reserve is the floor from it, and
+    /// the line a start under the reserve says names it, not the value
+    /// recorded, whether the value now is above or below it. The two
+    /// sides are planted swapped by hand (the line's preference in
+    /// [`under_reserve_said`], the store's in its reserve), each caught.
+    #[test]
+    fn a_start_under_the_reserve_with_both_values_known_uses_the_value_now() {
+        use skyzfs_local::fetch::FakeFetch;
+        use skyzfs_local::inplace::{create_cache_bounded, lock, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        use skyzfs_local::volume::Bound;
+        const MIB: u64 = 1 << 20;
+        let recorded = 64 * MIB;
+        for now in [2 * recorded, recorded / 2] {
+            let disk = SimDisk::new(5);
+            disk.set_write_unit(4096);
+            disk.set_page_size(4096);
+            disk.set_block_size(Some(4096));
+            let config = VolumeConfig {
+                volume: *b"a cache volume..",
+                size_mib: 2,
+                base: skyzfs_blk::Base::Empty,
+                write_unit: 4096,
+            };
+            let bound = Bound {
+                bytes: skyzfs_local::inplace::bound::least(2 * MIB, recorded).total(),
+                dirty_data_max: recorded,
+            };
+            create_cache_bounded(&disk, &config, [0xc0; 32], &[], &|_| false, Some(bound))
+                .expect("a cache volume");
+            let mut opened = Opened::open(
+                disk.clone(),
+                lock(&disk).expect("the lock"),
+                OpenOptions::default(),
+            )
+            .map_err(|(e, _)| e)
+            .expect("opens");
+            let (fetch, _control) = FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
+            opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
+            let mut served = opened.start(None).expect("started");
+            disk.set_free(Some(MIB));
+            let said = told_at_start(&mut served, 2 * MIB, Some(bound), Some(now));
+            let reserve = 3 * now;
+            assert_eq!(served.space_figures().reserve, reserve, "now {now}");
+            assert_eq!(
+                said.last(),
+                Some(&format!(
+                    "the image's file system has {MIB} bytes free, under the reserve of \
+                     {reserve} bytes (3 x zfs_dirty_data_max {now} now, in 4 MiB regions). \
+                     The volume is served all the same: a write that allocates is held until \
+                     there is room (the free-space hold), and its status says so \
+                     (cache_fs_free, cache_reserve)"
+                )),
+                "now {now}"
+            );
+        }
     }
 
     /// A start under the floor (M3.8, item 4): the bound under the least
@@ -3142,6 +3811,55 @@ mod tests {
                 6u64 << 30,
             ))
         );
+    }
+
+    /// A start where the image's file system is already under the
+    /// reserve (M3.8, item 1, points 4 and 5) says so in one line, with
+    /// the free bytes and the reserve; a start above it says nothing. On
+    /// a `complete` volume with 1 MiB of dirty data: the reserve is the
+    /// floor's 4 MiB.
+    #[test]
+    fn a_start_under_the_reserve_says_so_with_the_free_bytes_and_the_reserve() {
+        use skyzfs_local::inplace::{create, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        const MIB: u64 = 1 << 20;
+        let started = |free: u64| {
+            let disk = SimDisk::new(3);
+            disk.set_write_unit(4096);
+            disk.set_page_size(4096);
+            disk.set_block_size(Some(4096));
+            let config = VolumeConfig {
+                volume: *b"a complete one..",
+                size_mib: 1,
+                base: skyzfs_blk::Base::Empty,
+                write_unit: 4096,
+            };
+            create(&disk, &config).expect("a volume");
+            let opened = Opened::open(
+                disk.clone(),
+                lock(&disk).expect("the lock"),
+                OpenOptions::default(),
+            )
+            .map_err(|(e, _)| e)
+            .expect("opens");
+            disk.set_free(Some(free));
+            let mut served = opened.start(None).expect("started");
+            told_at_start(&mut served, MIB, None, Some(MIB))
+        };
+        let said = started(MIB);
+        assert_eq!(
+            said,
+            vec![format!(
+                "the image's file system has {MIB} bytes free, under the reserve of {} bytes \
+                 (3 x zfs_dirty_data_max {MIB} now, in 4 MiB regions). The volume is served \
+                 all the same: a write that allocates is held until there is room (the \
+                 free-space hold), and its status says so (cache_fs_free, cache_reserve)",
+                4 * MIB
+            )]
+        );
+        assert!(started(4 * MIB).is_empty());
+        assert!(started(8 * MIB).is_empty());
+        assert_eq!(under_reserve_said(None, Some(MIB), None), None);
     }
 
     /// The status carries the store's figures of the header's sync as the
@@ -3837,6 +4555,120 @@ mod tests {
         assert_eq!(stopped, Some(Stopped::Forced { left: 1 }));
         assert!(committed.lock().expect("lock").is_empty());
         assert!(flushed.load(Ordering::SeqCst));
+    }
+
+    /// `--kill-at-evict POINT:N` arms the store's kill point through
+    /// `run`'s own [`kill_at_evict`], each of the four points as named
+    /// and with its N; with no `--kill-at-evict` nothing is armed. The store's tests
+    /// (`skyzfs_local`'s `inplace/tests/evict.rs`) show each point
+    /// fires at its operation of the Nth eviction or punch.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_kill_point_of_an_eviction_is_armed_as_asked() {
+        use skyzfs_local::inplace::{create, lock, EvictPoint, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        let keep = tempfile::tempdir().expect("a directory");
+        for (extra, want) in [
+            ("", None),
+            ("--kill-at-evict mark:1", Some((EvictPoint::Mark, 1))),
+            ("--kill-at-evict page:2", Some((EvictPoint::Page, 2))),
+            ("--kill-at-evict sync:3", Some((EvictPoint::Sync, 3))),
+            ("--kill-at-evict punch:4", Some((EvictPoint::Punch, 4))),
+        ] {
+            let serve = serving(keep.path(), extra);
+            let disk = SimDisk::new(1);
+            disk.set_write_unit(4096);
+            disk.set_page_size(4096);
+            disk.set_block_size(Some(4096));
+            let config = VolumeConfig {
+                volume: *b"in-place volume.",
+                size_mib: 1,
+                base: skyzfs_blk::Base::Empty,
+                write_unit: 4096,
+            };
+            create(&disk, &config).expect("the volume");
+            let opened = Opened::open(
+                disk.clone(),
+                lock(&disk).expect("the lock"),
+                OpenOptions::default(),
+            )
+            .map_err(|(e, _)| e)
+            .expect("the open");
+            let mut served = opened.start(None).expect("the start");
+            kill_at_evict(&mut served, &serve, Box::new(|_| {}));
+            assert_eq!(served.kill_at_evict_armed(), want, "{extra:?}");
+        }
+    }
+
+    /// `--plant NAME` plants the store's plant through `run`'s own
+    /// [`plant`], each of the five as named, on a `cache` volume; with
+    /// no `--plant` nothing is planted. On a `complete` volume the two
+    /// of the holds are planted and the three of a `cache` volume
+    /// refused. The store's tests (`skyzfs_local`'s
+    /// `inplace/tests/evict.rs` and `space.rs`, `the_plant_*`) show
+    /// what each changes.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_is_planted_as_asked() {
+        use skyzfs_local::inplace::{
+            create, create_cache, lock, OpenOptions, Opened, Plant, VolumeConfig,
+        };
+        use skyzfs_local::sim::SimDisk;
+        let keep = tempfile::tempdir().expect("a directory");
+        for cache in [true, false] {
+            for (extra, want) in [
+                ("", None),
+                ("--plant hold-error", Some(Plant::HoldError)),
+                ("--plant no-fallback", Some(Plant::NoFallback)),
+                ("--plant no-evict", Some(Plant::NoEvict)),
+                ("--plant no-wake", Some(Plant::NoWake)),
+                ("--plant punch-first", Some(Plant::PunchFirst)),
+            ] {
+                let serve = serving(keep.path(), extra);
+                let disk = SimDisk::new(1);
+                disk.set_write_unit(4096);
+                disk.set_page_size(4096);
+                disk.set_block_size(Some(4096));
+                let config = VolumeConfig {
+                    volume: *b"in-place volume.",
+                    size_mib: 1,
+                    base: skyzfs_blk::Base::Empty,
+                    write_unit: 4096,
+                };
+                if cache {
+                    create_cache(&disk, &config, [0xc0; 32]).expect("the volume");
+                } else {
+                    create(&disk, &config).expect("the volume");
+                }
+                let mut opened = Opened::open(
+                    disk.clone(),
+                    lock(&disk).expect("the lock"),
+                    OpenOptions::default(),
+                )
+                .map_err(|(e, _)| e)
+                .expect("the open");
+                if cache {
+                    let content: skyzfs_local::fetch::BaseContent =
+                        std::sync::Arc::new(|_, into: &mut [u8]| into.fill(0));
+                    let (fetch, _control) = skyzfs_local::fetch::FakeFetch::new(content);
+                    opened.serve_cache(Box::new(fetch), *b"the plants boot.");
+                }
+                let mut served = opened.start(None).expect("the start");
+                let planted = plant(&mut served, &serve);
+                let what = format!("{extra:?}, cache {cache}");
+                match want {
+                    Some(p) if !cache && p.cache_only() => {
+                        let refused = planted.expect_err(&what);
+                        assert!(refused.contains("not a cache volume"), "{what}: {refused}");
+                        assert_eq!(served.planted(), [], "{what}");
+                    }
+                    want => {
+                        planted.expect(&what);
+                        assert_eq!(served.planted(), Vec::from_iter(want), "{what}");
+                    }
+                }
+            }
+        }
     }
 
     /// A queue that hands over three requests at its first wait and

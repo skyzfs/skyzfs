@@ -1193,7 +1193,7 @@ is "busy_failed: refused and then another failure is the rig's error" \
     "$(busy_hook "zpool export skzcut failed (status 124, after 4 busy refusals and then another failure)" yes)" "2|"
 # By name only: in KNOWN with and without uploads, never in ALL; its own check.
 is "busy: by name only, with its own check" \
-    "$(grep -c '^BUSY_NAMED="busy"$' "$SCRIPT") $(grep -c '^KNOWN="\$ALL \$BUSY_NAMED"$' "$SCRIPT") $(grep -c 'UNDER_NAMED \$BUSY_NAMED"; }$' "$SCRIPT") $(grep -cE '^ALL=.*busy' "$SCRIPT") $(grep -c '^        busy) \[ "\$CHECK" = none \] || CHECK=busy_check ;;$' "$SCRIPT")" \
+    "$(grep -c '^BUSY_NAMED="busy"$' "$SCRIPT") $(grep -c '^KNOWN="\$ALL \$BUSY_NAMED"$' "$SCRIPT") $(grep -c 'FULL_NAMED \$BUSY_NAMED"; }$' "$SCRIPT") $(grep -cE '^ALL=.*busy' "$SCRIPT") $(grep -c '^        busy) \[ "\$CHECK" = none \] || CHECK=busy_check ;;$' "$SCRIPT")" \
     "1 1 1 0 1"
 # Codex on f5a21bc and D10: the successful try's start and return as
 # export_pool sampled them, not a clock read after it, are what

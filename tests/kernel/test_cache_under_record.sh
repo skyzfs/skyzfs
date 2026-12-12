@@ -228,6 +228,142 @@ is "at rest: the second read as the first, and the status between" \
     "$(cmp -s "$T/rest/sizes-a.txt" "$T/rest/sizes-b.txt" && echo same) $(cat "$T/rest/status-sizes.txt")" \
     "same cache_used_copies 8192"
 
+# The work with the store down: a writer that ends at once leaves the
+# store down for the course to bring back; one that has not ended
+# UNDER_DOWN_S after the store went down has it brought back then; a
+# writer not ended at UNDER_WORK_S is the verdict whatever the store,
+# and however long the store takes to come back.
+# FAST: the fake dd's seconds a file; UP_S: the seconds CUT_S3_UP takes
+# (0 by default); PAST: the statuses that read not past the bound before
+# one that reads past it (never: none does; bound: each reads
+# cache_past_bound 1 and no overshoot; 0 by default); PAST_S:
+# UNDER_PAST_S (WORK_S - 1 by default). WSCRIPT, where set, is the
+# course's file to source (a mutant). Prints the calls of the store and
+# the course's verdicts and rig errors, then work.tsv's store and ended.
+work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
+    rm -rf "${T:?}/wk"; mkdir -p "$T/wk/u" "$T/wk/mnt"
+    : > "$T/wk/n"
+    printf '#!/bin/bash\n[ "$1" = status ] || exit 9\necho x >> %s/wk/n\nn=$(wc -l < %s/wk/n)\n' "$T" "$T" > "$T/wk/skz"
+    if [ "${5:-0}" = bound ]; then
+        printf 'printf "cache_bound 9\\ncache_overshoot 0\\ncache_overshoot_max 0\\ncache_past_bound 1\\n"\n' >> "$T/wk/skz"
+    elif [ "${5:-0}" = never ]; then
+        printf 'printf "cache_bound 9\\ncache_overshoot 0\\ncache_overshoot_max 0\\ncache_past_bound 0\\n"\n' >> "$T/wk/skz"
+    else
+        printf 'if [ "$n" -gt %s ]; then o=4096; else o=0; fi\nprintf "cache_bound 9\\ncache_overshoot $o\\ncache_overshoot_max $o\\ncache_past_bound 0\\n"\n' "${5:-0}" >> "$T/wk/skz"
+    fi
+    chmod +x "$T/wk/skz"
+    (
+        RECS=""; UPLOAD=1
+        # shellcheck source=tests/kernel/cache-under-record.sh
+        . "${WSCRIPT:-$SCRIPT}"
+        CDIR=$T/wk/u; MNT=$T/wk/mnt; POOL=p; NAME=cunder; S3_IS_DOWN=""; SKYZFSD=$T/wk/skz; VOL=v; RUN=r
+        S3_DOWN="echo down >> $T/wk/calls"; S3_UP="sleep ${4:-0}; echo up >> $T/wk/calls"
+        UNDER_DOWN_S=$2; UNDER_WORK_S=$3; UNDER_PAST_S=${6:-$(($3 - 1))}
+        log() { :; }
+        rig_error() { echo "rig_error $*" >> "$T/wk/calls"; exit 2; }
+        cache_verdict() { echo "verdict $1" >> "$T/wk/calls"; }
+        eval "dd() { sleep $1; }"
+        zpool() { :; }
+        under_work $((8 << 20))
+        echo "down:${S3_IS_DOWN:-no}" >> "$T/wk/calls"
+    ) > "$T/wk/out" 2>&1
+    printf '%s|%s|%s\n' "$(tr '\n' ' ' < "$T/wk/calls")" "$(sed -n 's/^store\t//p' "$T/wk/u/work.tsv")" \
+        "$(sed -n 's/^ended\t//p' "$T/wk/u/work.tsv")"
+}
+# KEY: its value in the last work.tsv.
+work_key() { sed -n "s/^$1\t//p" "$T/wk/u/work.tsv" 2> /dev/null; }
+is "a writer that ends with the store down: the store left down, work.tsv says down" \
+    "$(work_with 0 30 60)" "down down:1 |down|yes"
+got=$(work_with 2 1 60)
+is "a writer not ended UNDER_DOWN_S after the store went down: the store brought back then" \
+    "${got%%|*}|$(cut -d'|' -f2 <<< "$got" | tr -d 0-9)|${got##*|}" "down up down:no |back |yes"
+is "... after UNDER_DOWN_S and before the writer ended" "$(sed -n 's/.*|back \([0-9]*\)|.*/\1/p' <<< "$got")" 1
+is "a writer not ended at UNDER_WORK_S: the verdict, with the store brought back first" \
+    "$(work_with 5 1 2 | cut -d'|' -f1)" "down up verdict workload rig_error the writer did not end in 2 s: writes held "
+# The writer ends 5 s on (two files of 2.5 s); the store comes back 3 s
+# after it was asked to, from the first second on, so past the 3 s
+# limit. A limit counted in passes of the loop would be pushed back by
+# those 3 s and see the writer end.
+is "a store slow to come back does not move UNDER_WORK_S: the writer not ended at it is the verdict" \
+    "$(work_with 2.5 1 3 3 | cut -d'|' -f1)" "down up verdict workload rig_error the writer did not end in 3 s: writes held "
+is "... and work.tsv says it was the limit" "$(work_key ended)" limit
+
+is "the store's steps in store.tsv, with the course's second" \
+    "$(cut -f1 "$T/wk/u/store.tsv" | tr '\n' ' ')$(awk -F'\t' '$2 !~ /^[0-9]+$/' "$T/wk/u/store.tsv" | wc -l)" "down up 0"
+(
+    RECS=""; UPLOAD=1
+    # shellcheck source=tests/kernel/cache-under-record.sh
+    . "$SCRIPT"
+    CDIR=$T/wk/u; S3_IS_DOWN=""; S3_UP="echo up >> $T/wk/again"
+    under_store up
+)
+is "the store brought back where it is not down: nothing done" "$([ -e "$T/wk/again" ] && echo called || echo nothing)" nothing
+# The writer goes on past BYTES (two files here) until the status says
+# the volume went past its bound: three statuses not past, the fourth
+# past at the fifth, so five files, and the status's figures kept.
+past_course() { # [WSCRIPT]
+    WSCRIPT=$1 work_with 0 30 60 0 3 > /dev/null
+    printf '%s %s %s %s %s' "$(work_key past)" "$(work_key files)" "$(work_key written)" "$(work_key ended)" \
+        "$(grep -c 'verdict\|rig_error' "$T/wk/calls")"
+}
+is "the writer goes on past its bytes until the status says past the bound" \
+    "$(past_course)" "yes 5 $((5 << 22)) yes 0"
+is "... with the figures of the status it read last" "$(cat "$T/wk/u/work-status.txt")" \
+    "cache_bound 9 cache_overshoot 4096 cache_overshoot_max 4096 cache_past_bound 0 "
+is "... and work.tsv says the files of how many in turn" "$(work_key live_files)" 16
+# A status with cache_past_bound 1 and no overshoot (the count went over
+# and came back) is past too.
+is "a status with cache_past_bound 1 and no overshoot is past" \
+    "$(work_with 0 30 60 0 bound > /dev/null; work_key past) $(work_key files)" "yes 2"
+# The status never past: the writer stops asking at UNDER_PAST_S (2 s,
+# files of 0.2 s), ends 0 before UNDER_WORK_S (6 s), and work.tsv says
+# past no: no verdict, no error of the course; the count's pin is the
+# check's ERROR.
+never_course() { # [WSCRIPT]
+    WSCRIPT=$1 work_with 0.2 30 6 0 never 2 > /dev/null
+    printf '%s %s %s' "$(work_key past)" "$(work_key ended)" "$(grep -c 'verdict\|rig_error' "$T/wk/calls")"
+}
+is "a status never past: the writer stops at UNDER_PAST_S, ends, and says past no" "$(never_course)" "no yes 0"
+is "... before UNDER_WORK_S" "$(( $(work_key seconds) < 6 ))" 1
+is "UNDER_PAST_S under UNDER_WORK_S, or the course's own error" \
+    "$(work_with 0 30 6 0 0 6 2> /dev/null | cut -d'|' -f1)" "rig_error UNDER_PAST_S 6 is not under UNDER_WORK_S 6 "
+# The planted faults: a writer that stops at its bytes without asking
+# the status, and one that asks with no end but UNDER_WORK_S. Each is
+# caught by the tests above.
+sed 's/^          if under_past; then echo yes/          if true; then echo yes/' "$SCRIPT" > "$T/early.sh"
+is "planted: a writer that stops at its bytes is caught" \
+    "$(grep -c 'if true; then echo yes' "$T/early.sh") $([ "$(past_course "$T/early.sh")" = "yes 5 $((5 << 22)) yes 0" ] && echo missed || echo caught)" \
+    "1 caught"
+sed '/^          if \[ "\$SECONDS" -ge "\$past_until" \]/d' "$SCRIPT" > "$T/nodeadline.sh"
+is "planted: a writer that asks until UNDER_WORK_S is caught" \
+    "$(grep -c 'past_until" ]' "$T/nodeadline.sh") $([ "$(never_course "$T/nodeadline.sh")" = "no yes 0" ] && echo missed || echo caught)" \
+    "0 caught"
+live=$(
+    RECS=""; UPLOAD=1
+    # shellcheck source=tests/kernel/cache-under-record.sh
+    . "$SCRIPT"
+    echo $((UNDER_FILES * 4 <= 128))
+)
+is "the live data rewritten in turn stays a quarter of the pool or less: UNDER_FILES x 4 MiB <= 128 MiB" "$live" 1
+# VAR: cache-under-record.sh sourced for cunder with the store's two
+# commands given but VAR (none: both); its status.
+sourced_without() {
+    (
+        RECS="cunder"; UPLOAD=1; S3_DOWN=x; S3_UP=x
+        [ -z "$1" ] || eval "$1="
+        # shellcheck source=tests/kernel/cache-under-record.sh
+        . "$SCRIPT"
+    ) > /dev/null 2>&1 || return $?
+}
+for v in S3_DOWN S3_UP; do
+    rc=0; sourced_without "$v" || rc=$?
+    is "the course needs $v" "$rc" 64
+done
+rc=0; sourced_without "" || rc=$?
+is "... and starts with both" "$rc" 0
+is "the rig's workflow gives the store's commands" \
+    "$(grep -c 'CUT_S3_DOWN="docker stop minio"' "$HERE/../../.github/workflows/skyzfs-cache-rig.yml")$(grep -c "CUT_S3_UP='docker start minio" "$HERE/../../.github/workflows/skyzfs-cache-rig.yml")" 11
+
 # The course's order.
 is "the course: the seed, the value lowered and read back, the runs at it, then a serve of its own" \
     "$(order_of rec_cunder '^    (under_dirty dirty-(0|low)|clone_seed|zfs_tune|under_runs low|DAEMON_GONE=1)')" \
@@ -235,9 +371,13 @@ is "the course: the seed, the value lowered and read back, the runs at it, then 
 is "the raise between serve 1's stop and serve 2's start, read back, then the runs again, before serve 2" \
     "$(order_of rec_cunder '^    (if .*under_serve 1|    cache_stop 1|zfs_untune|under_dirty dirty-raised|under_runs raised|under_serve 2)')" \
     "if cache_stop zfs_untune under_dirty under_runs under_serve "
-is "after serve 2: the pool, the work, the status, zpool status, export, drain, the files at rest" \
-    "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|export_pool|drain|under_at_rest)')" \
-    "import_pool under_work timeout lim export_pool drain under_at_rest "
+is "after serve 2: the pool, the work, the status and zpool status (the store down, or back where the work brought it back), the store back, export, drain, the files at rest" \
+    "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|under_store|export_pool|drain|under_at_rest)')" \
+    "import_pool under_work timeout lim under_store export_pool drain under_at_rest "
+is "the store brought back once in the course, after the work" \
+    "$(body_of rec_cunder | grep -c '^    under_store up$')" 1
+is "the work takes the store down before its writer starts" \
+    "$(order_of under_work '^    (under_store down|\( w=0|WRITER=\$!)')" "under_store ( WRITER=\$! "
 is "at rest: the lengths, the status, the lengths again" \
     "$(order_of under_at_rest '^    (under_sizes|sleep|timeout 30)')" "under_sizes sleep timeout under_sizes "
 is "the work writes UNDER_WRITE_FACTOR times the bound served" \

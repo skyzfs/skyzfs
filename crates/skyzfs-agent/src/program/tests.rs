@@ -1603,6 +1603,12 @@ impl crate::zfs::Zfs for SlowCount {
     fn nocacheflush(&mut self) -> Result<bool, crate::zfs::ZfsError> {
         self.zfs.nocacheflush()
     }
+    fn deadman_failmode(&mut self) -> Result<String, crate::zfs::ZfsError> {
+        self.zfs.deadman_failmode()
+    }
+    fn hung_task_panic(&mut self) -> Result<bool, crate::zfs::ZfsError> {
+        self.zfs.hung_task_panic()
+    }
     fn count(&mut self, pool: &str) -> Result<u64, crate::zfs::ZfsError> {
         self.zfs.0.borrow_mut().advance(self.slow);
         self.zfs.count(pool)

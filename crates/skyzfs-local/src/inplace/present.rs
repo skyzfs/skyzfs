@@ -367,6 +367,14 @@ pub(crate) struct PresentMap {
     boot: [u8; 16],
     /// The base commit the header names (amendment B3).
     base: Option<[u8; 32]>,
+    /// The base the newest synced copy of the header names: eviction
+    /// relies on no other (B3; M3 notes, "M3.8: design note", item 1,
+    /// point 2). The copy read at the open is taken as synced.
+    synced_base: Option<[u8; 32]>,
+    /// The base of the header's copy written since the last sync began,
+    /// and of the one the sync under way covers.
+    header_written: Option<Option<[u8; 32]>>,
+    header_syncing: Option<Option<[u8; 32]>>,
     /// The cut recorded as about to be committed onto `base` (M3.1c),
     /// by its identity and not by a commit (see `BaseChange::Pending`).
     pending: Option<PendingCut>,
@@ -407,6 +415,9 @@ impl PresentMap {
             shape,
             boot,
             base: None,
+            synced_base: None,
+            header_written: None,
+            header_syncing: None,
             pending: None,
             slots: vec![Slot::EMPTY; shape.slots as usize],
             by_chunk: BTreeMap::new(),
@@ -547,6 +558,7 @@ impl PresentMap {
             other => return Err(Unreadable::Format(format!("token flag {other}"))),
         };
         map.pending = cut.map(|cut| PendingCut { cut, token });
+        map.synced_base = map.base;
         // Nothing else is written: bytes this version leaves zero and
         // are not are refused, which keeps them for a later version (nit
         // 4 of #198's review).
@@ -643,6 +655,12 @@ impl PresentMap {
     /// The base commit the header names.
     pub(crate) fn base(&self) -> Option<[u8; 32]> {
         self.base
+    }
+
+    /// The base commit the newest synced copy of the header names (B3):
+    /// eviction evicts a chunk only where it is [`PresentMap::base`].
+    pub(crate) fn synced_base(&self) -> Option<[u8; 32]> {
+        self.synced_base
     }
 
     /// Name `base` as the commit the volume's absent blocks are read
@@ -750,6 +768,48 @@ impl PresentMap {
         }
     }
 
+    /// The table's slots, in use or free: the hand of eviction walks
+    /// them in order (M3 notes, "M3.8: design note", item 1, point 2).
+    pub(crate) fn slots_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The slot of chunk `chunk`, where it has one.
+    pub(crate) fn slot_of(&self, chunk: u64) -> Option<usize> {
+        self.by_chunk.get(&chunk).copied()
+    }
+
+    /// Slot `index`'s chunk, its share of N3's count, and whether a mark
+    /// of it is tentative; `None` where it is free.
+    pub(crate) fn slot_at(&self, index: usize) -> Option<(u64, u64, bool)> {
+        let slot = self.slots.get(index)?;
+        if slot.chunk == FREE {
+            return None;
+        }
+        let (_, used) = self.slot_count(index);
+        Some((slot.chunk, used, slot.tentative != [0; WORDS]))
+    }
+
+    /// Clear every mark of slot `index`'s chunk in memory, and give the
+    /// slot back, for eviction (N1's order: then the page is written,
+    /// the map synced, and only then the chunk punched). Its page is to
+    /// be written. The chunk, where the slot was in use.
+    pub(crate) fn evict(&mut self, index: usize) -> Option<u64> {
+        let chunk = self.slots.get(index)?.chunk;
+        if chunk == FREE {
+            return None;
+        }
+        let before = self.slot_count(index);
+        let slot = &mut self.slots[index];
+        slot.firm = [0; WORDS];
+        slot.tentative = [0; WORDS];
+        self.tentative.remove(&index);
+        self.free_if_empty(index);
+        self.recount(index, before);
+        self.dirty.insert(index as u64 / SLOTS_PER_PAGE + 1);
+        Some(chunk)
+    }
+
     /// Give slot `index` back if it holds no mark.
     fn free_if_empty(&mut self, index: usize) {
         let slot = &mut self.slots[index];
@@ -757,6 +817,32 @@ impl PresentMap {
             self.by_chunk.remove(&slot.chunk);
             slot.chunk = FREE;
         }
+    }
+
+    /// How much N3's count of the image ([`PresentMap::used`]) would
+    /// grow if blocks `first..first + count` were marked: for each chunk
+    /// they touch, its blocks not present yet, and a chunk with no slot
+    /// at least [`CHUNK_COUNTED`]. The check before a write that
+    /// allocates reads it (M3 notes, "M3.8: design note", item 1,
+    /// point 4: used plus the write's new chunks).
+    pub(crate) fn used_by_marking(&self, first: u64, count: u64) -> u64 {
+        let end = first.saturating_add(count).min(self.shape.blocks);
+        if first >= end {
+            return 0;
+        }
+        let mut more = 0;
+        for chunk in first / CHUNK_BLOCKS..(end - 1) / CHUNK_BLOCKS + 1 {
+            let from = first.max(chunk * CHUNK_BLOCKS) - chunk * CHUNK_BLOCKS;
+            let to = end.min((chunk + 1) * CHUNK_BLOCKS) - chunk * CHUNK_BLOCKS;
+            let index = self.by_chunk.get(&chunk).copied();
+            let (blocks, used) = index.map_or((0, 0), |index| self.slot_count(index));
+            let slot = index.map(|index| &self.slots[index]);
+            let added = (from..to)
+                .filter(|&bit| !slot.is_some_and(|slot| slot.present(bit)))
+                .count() as u64;
+            more += ((blocks + added) * BLOCK_SIZE).max(CHUNK_COUNTED) - used;
+        }
+        more
     }
 
     /// Whether block `block` is present.
@@ -995,6 +1081,7 @@ impl PresentMap {
             image[8..16].copy_from_slice(&seq.to_le_bytes());
             if page == 0 {
                 self.header_into(&mut image);
+                self.header_written = Some(self.base);
             } else {
                 let from = ((page - 1) * SLOTS_PER_PAGE) as usize;
                 let to = (from + SLOTS_PER_PAGE as usize).min(self.slots.len());
@@ -1040,6 +1127,9 @@ impl PresentMap {
     /// each of which the caller has seen end, and no later one.
     pub(crate) fn sync_begin(&mut self) {
         let covered = std::mem::take(&mut self.unsynced);
+        if let Some(base) = self.header_written.take() {
+            self.header_syncing = Some(base);
+        }
         match &mut self.syncing {
             // Not reached: one sync at a time. Kept whole all the same.
             Some(syncing) => syncing.extend(covered),
@@ -1054,8 +1144,12 @@ impl PresentMap {
         let Some(covered) = self.syncing.take() else {
             return;
         };
+        let header = self.header_syncing.take();
         if !ok {
             return;
+        }
+        if let Some(base) = header {
+            self.synced_base = base;
         }
         for (page, copy) in covered {
             self.copies[page as usize].synced = Some(copy);

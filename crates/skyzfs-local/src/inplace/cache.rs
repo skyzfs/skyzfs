@@ -131,7 +131,7 @@ pub(crate) struct Cache<F> {
     awaited: VecDeque<Awaited>,
     /// The reads that wait for blocks to be present, in the order they
     /// came.
-    reads: VecDeque<Request>,
+    pub(super) reads: VecDeque<Request>,
     /// The tentative bits the image's sync under way began with.
     firming: Option<Firming>,
     /// Whether the map's sync for a flush is under way, or waits for
@@ -146,10 +146,12 @@ pub(crate) struct Cache<F> {
     /// Whether eviction may go on (M3.1c): set by the uploader's check,
     /// false until a check found head descending from the base. M3.8's
     /// eviction reads it.
-    eviction_allowed: bool,
+    pub(super) eviction_allowed: bool,
     /// The bound the volume file records (M3.8); `None`: unbounded.
-    bound: Option<crate::volume::Bound>,
+    pub(super) bound: Option<crate::volume::Bound>,
     pub(crate) figures: CacheFigures,
+    /// Eviction's hand, bits and passes (M3.8, step 4; `evict.rs`).
+    pub(crate) clock: super::evict::Clock,
 }
 
 /// A change of a `cache` volume's base, which the uploader asks for
@@ -239,6 +241,20 @@ pub struct CacheFigures {
     pub overshoot_max: u64,
     /// The reserve: the floor (item 1, point 5).
     pub reserve: u64,
+    /// The candidates' bytes at eviction's last whole turn of the hand
+    /// (item 2, M3.8 step 4).
+    pub evictable: u64,
+    /// Times the fallback was entered since the start (item 1, point
+    /// 4.2).
+    pub past_bound: u64,
+    /// Chunks evicted since the start: a running total, each batch's
+    /// chunks added at its eviction (the status's `cache_evicted`, M3.8
+    /// step 4c).
+    pub evicted: u64,
+    /// Passes of eviction run since the start, each counted once at its
+    /// start however many steps it takes (the status's `cache_passes`,
+    /// step 4c).
+    pub passes: u64,
 }
 
 /// What the start did with the marks it found.
@@ -278,7 +294,32 @@ impl<F> Cache<F> {
             eviction_allowed: false,
             bound,
             figures: CacheFigures::default(),
+            clock: super::evict::Clock::new(),
         }
+    }
+
+    /// Whether the map's file has no sync under way or waiting: a
+    /// flush's, or a change of the base's (eviction syncs it on the
+    /// store's thread, and the file takes one sync at a time).
+    pub(crate) fn file_idle(&self) -> bool {
+        !self.syncing
+            && !self.flush_waits
+            && matches!(self.header, HeaderJob::Idle | HeaderJob::Ended(_))
+    }
+
+    /// The fetches begun and not ended, as `(first, count)` in blocks:
+    /// eviction takes no chunk one covers, for its fill would write the
+    /// base it was begun on into the blocks the eviction made absent
+    /// (M3.8, step 4).
+    pub(super) fn fetches(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.fetching.iter().map(|(&first, &count)| (first, count))
+    }
+
+    /// Whether a sync of the image is under way that took the tentative
+    /// bits as they were when it began ([`Firming`]): eviction takes no
+    /// chunk with a tentative mark while it is (M3.8, step 4).
+    pub(super) fn firming(&self) -> bool {
+        self.firming.is_some()
     }
 
     /// Whether blocks `first..first + count` all lie in a fetch under
@@ -321,7 +362,7 @@ impl<D: Dir> InPlace<D> {
     /// N3's count of a `cache` volume by kind, the image's, the
     /// copies' and the state's (M3 notes, "M3.8: design note", item 1,
     /// point 1); `None` for a `complete` one.
-    fn used_by_kind(&self) -> Option<(u64, u64, u64)> {
+    pub(super) fn used_by_kind(&self) -> Option<(u64, u64, u64)> {
         let cache = self.cache.as_ref()?;
         let intent = self
             .intent
@@ -636,6 +677,11 @@ impl<D: Dir> InPlace<D> {
                 {
                     return;
                 }
+                self.touch(
+                    at * BLOCK_SIZE,
+                    (to - at) * BLOCK_SIZE,
+                    super::evict::Touch::Fill,
+                );
                 if let Some(cache) = &mut self.cache {
                     cache.figures.filled += to - at;
                 }
@@ -857,7 +903,13 @@ impl<D: Dir> InPlace<D> {
             BaseChange::Pending(cut) => cache.map.set_pending(cut),
             // The defect: the base moves and the pending cut stays.
             BaseChange::Advance(commit) if keeps_pending => cache.map.set_base(commit),
-            BaseChange::Advance(commit) => cache.map.advance(commit),
+            BaseChange::Advance(commit) => {
+                cache.map.advance(commit);
+                // The fetch reads the new base from here on: an evicted
+                // block holds what it holds (M3.8, step 4). Blocks never
+                // written hold the same in either.
+                cache.fetch.set_base(commit);
+            }
         }
         let pages = cache.map.write_begin_header();
         if let Err(e) = write_these(cache, direct, pages) {
@@ -968,6 +1020,15 @@ impl<D: Dir> InPlace<D> {
     pub fn allow_cache_eviction(&mut self, allowed: bool) {
         if let Some(cache) = &mut self.cache {
             cache.eviction_allowed = allowed;
+        }
+        // Allowed, it wakes the pass, and the writes held by the bound
+        // are tried again (M3.8, item 1, points 3 and 6).
+        if allowed {
+            self.wake_pass();
+            self.run_pass();
+            if !self.mutants.has(super::Mutants::HELD_WOKEN_BY_TIMER_ONLY) {
+                self.run_held();
+            }
         }
     }
 
@@ -1216,6 +1277,7 @@ impl<D: Dir> InPlace<D> {
     pub fn cache_figures(&self) -> Option<CacheFigures> {
         let (used_image, used_copies, used_state) = self.used_by_kind()?;
         let overshoot = self.overshoot();
+        let evicted = self.evict_figures();
         self.cache.as_ref().map(|cache| {
             let (present_blocks, slots_used) = cache.map.figures();
             // The value now, else the one recorded (Q6); an unbounded
@@ -1249,6 +1311,10 @@ impl<D: Dir> InPlace<D> {
                 // The reserve is the floor, for both policies (item 1,
                 // point 5, and Q2).
                 reserve: floor,
+                evictable: evicted.evictable,
+                past_bound: evicted.past_bound,
+                evicted: evicted.evicted,
+                passes: evicted.passes,
                 ..cache.figures
             }
         })
@@ -1256,7 +1322,7 @@ impl<D: Dir> InPlace<D> {
 }
 
 /// Write the map's pages that are to be written.
-fn write_pages<F: File>(cache: &mut Cache<F>, direct: bool) -> io::Result<()> {
+pub(super) fn write_pages<F: File>(cache: &mut Cache<F>, direct: bool) -> io::Result<()> {
     let pages = cache.map.write_begin();
     write_these(cache, direct, pages)
 }

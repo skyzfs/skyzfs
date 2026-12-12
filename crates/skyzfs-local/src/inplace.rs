@@ -274,6 +274,12 @@ pub use state::{
     SLICE_ZERO_RUNS,
 };
 
+pub use evict::EvictFigures;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use evict::{EvictDie, EvictPoint};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use plant::Plant;
+pub use space::{Hold, SpaceFigures};
 pub use start::{
     create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
     identity_of, lock, CutRegion, HoldCuts, OpenError, OpenOptions, Opened, Under, VolumeConfig,
@@ -623,6 +629,51 @@ impl Mutants {
     /// A change of the base is answered with no sync of the header
     /// (M3.1c).
     pub(crate) const CACHE_BASE_UNSYNCED: u128 = 1 << 106;
+    /// ENOSPC from a write of the image fails the volume, as before
+    /// M3.8 (step 3).
+    pub(crate) const ENOSPC_FAILS: u128 = 1 << 107;
+    /// The oldest held write is dropped when the lane is run again,
+    /// never answered (M3.8, step 3).
+    pub(crate) const HELD_LOST: u128 = 1 << 108;
+    /// A write is answered as written when it is held, and never
+    /// written (M3.8, step 3).
+    pub(crate) const HELD_ACKED: u128 = 1 << 109;
+    /// A write that allocates under the reserve is not held (M3.8,
+    /// step 3).
+    pub(crate) const RESERVE_IGNORED: u128 = 1 << 110;
+    /// A write of the fallback is held under the reserve, where it goes
+    /// into it (M3.8, step 3, Q2).
+    pub(crate) const FALLBACK_HELD: u128 = 1 << 111;
+    /// The free-space timer reads `fstatfs` and runs no held write
+    /// again (M3.8, step 3).
+    pub(crate) const TIMER_NOT_RETRYING: u128 = 1 << 112;
+    /// A release of a cut runs no held write again: they wait for the
+    /// timer (M3.8, step 3).
+    pub(crate) const RELEASE_NOT_RETRYING: u128 = 1 << 113;
+    /// The status's `enospc` is not latched: it is the oldest held
+    /// write's hold, and flips to `free_space` at the timer's next turn
+    /// (skyzfs/skyzfs#246).
+    pub(crate) const ENOSPC_UNLATCHED: u128 = 1 << 114;
+    /// The latch of `enospc` is never released.
+    pub(crate) const ENOSPC_LATCH_KEPT: u128 = 1 << 115;
+    /// The latch of `enospc` lasts 300 ms, not 1 s.
+    pub(crate) const ENOSPC_LATCH_SHORT: u128 = 1 << 116;
+    /// The deferred requests are run from the back (#245's review).
+    pub(crate) const DEFERRED_REVERSED: u128 = 1 << 117;
+    /// After each deferred request that runs, the one after it is
+    /// skipped in that pass (#245's review).
+    pub(crate) const DEFERRED_SKIPS_NEXT: u128 = 1 << 118;
+    /// What waits ahead of a request is looked at from the back
+    /// (#245's review).
+    pub(crate) const WAITS_BEHIND_REVERSED: u128 = 1 << 119;
+    /// A write that a hold would take (the bound's, free space's or
+    /// ENOSPC's) fails instead, with the volume, as an ENOSPC did before
+    /// M3.8's step 3 (`serve --plant hold-error`, step 4c).
+    pub(crate) const HOLD_FAILS: u128 = 1 << 120;
+    /// The held writes are run again by the free-space timer only: not
+    /// by a release, an `allow_cache_eviction(true)` or a pass's punch
+    /// (`serve --plant no-wake`, M3.8 step 4c).
+    pub(crate) const HELD_WOKEN_BY_TIMER_ONLY: u128 = 1 << 121;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -771,8 +822,9 @@ pub struct InPlace<D: Dir> {
     /// is a write.
     busy: BTreeMap<RequestId, (u64, u64, bool)>,
     /// Requests that wait, in their order, for one on the threads that
-    /// they must not run beside ([`InPlace::must_wait`]). Everything
-    /// received after one of them waits behind it.
+    /// they must not run beside ([`InPlace::must_wait`]), or for a write
+    /// held for space. What is received after one of them waits behind
+    /// it only where it must not pass it ([`InPlace::waits_behind`]).
     deferred: VecDeque<Request>,
     /// The queue's counts and highs; the current figures are those of
     /// `busy` and `deferred`.
@@ -836,9 +888,15 @@ pub struct InPlace<D: Dir> {
     rings_unread: Vec<(u64, String)>,
     /// A `cache` volume's present map and fetch (`cache.rs`).
     cache: Option<cache::Cache<D::File>>,
+    /// The writes held for space, and the free space the timer read
+    /// (`space.rs`, M3.8 step 3).
+    space: space::Space,
     /// The test build's read held in the store (`hold.rs`).
     #[cfg(any(test, feature = "test-hooks"))]
     hold: hold::HoldRead,
+    /// The test build's kill point inside an eviction (`evict.rs`, "The
+    /// kill points"); empty in a default build.
+    evict_kill: evict::KillPoint,
 }
 
 /// Writes the failure marker, on whichever thread runs it.
@@ -1047,6 +1105,7 @@ impl<D: Dir> InPlace<D> {
         self.busy.clear();
         self.deferred.clear();
         self.held_early.clear();
+        self.drop_held();
     }
 }
 
@@ -1081,6 +1140,14 @@ impl<D: Dir> Drop for InPlace<D> {
             });
             let on_threads = self.pool.is_some() && !self.busy.is_empty();
             if !(on_threads || for_map || !self.deferred.is_empty()) {
+                break;
+            }
+            // What waits behind a write held for space (M3.8, step 3),
+            // and nothing else, is left undone with it, as a kill leaves
+            // it: the kernel hands both to the next server.
+            let stuck = !(on_threads || for_map)
+                && !(0..self.deferred.len()).any(|index| self.may_go_on(index));
+            if stuck {
                 break;
             }
             // Under the defect, a write that waited behind another is
@@ -1361,8 +1428,10 @@ impl<D: Dir> InPlace<D> {
             cuts_at_start: None,
             rings_unread: Vec::new(),
             cache: None,
+            space: space::Space::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             hold: hold::HoldRead::Off,
+            evict_kill: evict::KillPoint::default(),
         };
         // What the instance before this one wrote by direct I/O may be
         // in the device's volatile cache only: this sync makes it
@@ -1411,6 +1480,9 @@ impl<D: Dir> InPlace<D> {
         store.empty_cache().map_err(StartError::CacheKept)?;
         store.read_rings();
         store.set_up_io().map_err(StartError::Io)?;
+        // The free space before the first request, as the timer will
+        // read it (M3.8, step 3).
+        store.run_held();
         Ok(store)
     }
 
@@ -1723,6 +1795,7 @@ impl<D: Dir> InPlace<D> {
 
     fn complete(&mut self, id: RequestId, result: Result<(), BlkError>, buf: Option<Buf>) {
         self.cuts.ended(id);
+        self.space.completed(id);
         if let Some(number) = self.flushing.remove(&id) {
             if let Some(state) = &mut self.state {
                 if result.is_ok() {
@@ -1756,6 +1829,8 @@ impl<D: Dir> InPlace<D> {
             let buf = buffer_of(op);
             self.complete(id, Err(BlkError::Failed), buf);
         }
+        // And every write held for space.
+        self.fail_held();
         // And every read that waits for a fetch.
         self.run_reads();
         // And the test build's held read.
@@ -1784,6 +1859,7 @@ impl<D: Dir> InPlace<D> {
                 });
             }
             Op::Read { offset, mut buf } => {
+                self.touch(offset, buf.len() as u64, evict::Touch::Read);
                 if self.pool.is_some() {
                     let end = offset + buf.len() as u64;
                     return self.on_thread(id, (offset, end, false), Job::Read { id, offset, buf });
@@ -1810,18 +1886,7 @@ impl<D: Dir> InPlace<D> {
                 let buf = buffer_of(op);
                 self.complete(id, Err(BlkError::ReadOnly), buf);
             }
-            Op::Write { offset, data } => {
-                if !self.name_in_intent(offset, data.len() as u64) {
-                    return self.wait_for_intent(id, Op::Write { offset, data });
-                }
-                self.write(id, offset, data);
-            }
-            Op::WriteZeroes { offset, len } => {
-                if !self.name_in_intent(offset, len) {
-                    return self.wait_for_intent(id, Op::WriteZeroes { offset, len });
-                }
-                self.write_zeroes(id, offset, len);
-            }
+            op @ (Op::Write { .. } | Op::WriteZeroes { .. }) => self.execute_write(id, op),
             // Rule R6 lets a discarded block keep its content. The
             // discard still counts as a change for the flush behind
             // it: a flush after a client's change always syncs, so it
@@ -1837,11 +1902,45 @@ impl<D: Dir> InPlace<D> {
         }
     }
 
+    /// A write or a write-zeroes, come now or held and tried again: held
+    /// for free space where the check says so (`space.rs`), otherwise
+    /// begun once its regions' bits are durable in the intent map.
+    fn execute_write(&mut self, id: RequestId, op: Op) {
+        // The check before a write that allocates (M3.8, item 1, point
+        // 4): the bound's checks first (`evict.rs`), then the free
+        // space's (`space.rs`).
+        let check = self.bound_check(&op);
+        self.bound_checked(check);
+        if check == evict::BoundCheck::Held {
+            return self.hold(id, op, space::Hold::Bound);
+        }
+        if self.held_for_space(&op, check == evict::BoundCheck::Fallback) {
+            self.held_for_space_wakes();
+            return self.hold(id, op, space::Hold::FreeSpace);
+        }
+        match op {
+            Op::Write { offset, data } => {
+                if !self.name_in_intent(offset, data.len() as u64) {
+                    return self.wait_for_intent(id, Op::Write { offset, data });
+                }
+                self.write(id, offset, data);
+            }
+            Op::WriteZeroes { offset, len } => {
+                if !self.name_in_intent(offset, len) {
+                    return self.wait_for_intent(id, Op::WriteZeroes { offset, len });
+                }
+                self.write_zeroes(id, offset, len);
+            }
+            op => self.execute(id, op),
+        }
+    }
+
     /// A write whose regions the intent map holds durably (or that the
     /// store keeps no map for): its copies for the held cuts, then the
     /// write itself, on the threads or here.
     fn write(&mut self, id: RequestId, offset: u64, data: Buf) {
         let len = data.len() as u64;
+        self.touch(offset, len, evict::Touch::Write);
         if self.mutants.has(Mutants::CACHE_MARK_BEFORE_WRITE)
             && self.mark_present(offset, len).is_err()
         {
@@ -1871,6 +1970,9 @@ impl<D: Dir> InPlace<D> {
         if after {
             let _ = self.note_change(offset, len);
         }
+        if self.holds_enospc(&written) {
+            return self.hold_enospc(id, Op::Write { offset, data });
+        }
         let result = self
             .mutated(written)
             .and_then(|()| self.marked(offset, len));
@@ -1888,13 +1990,17 @@ impl<D: Dir> InPlace<D> {
         if self.mutants.has(Mutants::CACHE_MARK_BEFORE_WRITE) {
             return Ok(());
         }
-        self.mark_present(offset, len)
+        self.mark_present(offset, len)?;
+        // A chunk the write gave a slot to is referenced (M3.8, step 4).
+        self.touch(offset, len, evict::Touch::Write);
+        Ok(())
     }
 
     /// A write-zeroes whose regions the intent map holds durably (or
     /// that the store keeps no map for): its copies for the held cuts,
     /// then the zeros, here.
     fn write_zeroes(&mut self, id: RequestId, offset: u64, len: u64) {
+        self.touch(offset, len, evict::Touch::Write);
         if let Err(e) = self.note_change(offset, len) {
             let result = self.mutated(Err(e));
             return self.complete(id, result, None);
@@ -1905,6 +2011,9 @@ impl<D: Dir> InPlace<D> {
             return self.complete(id, Err(BlkError::Failed), None);
         }
         let zeroed = self.zero(offset, len);
+        if self.holds_enospc(&zeroed) {
+            return self.hold_enospc(id, Op::WriteZeroes { offset, len });
+        }
         let result = self.mutated(zeroed).and_then(|()| self.marked(offset, len));
         if result.is_ok() {
             self.cuts.zeroed(id);
@@ -2125,15 +2234,14 @@ impl<D: Dir> InPlace<D> {
             .map(|intent| intent.waiting_ranges())
             .into_iter()
             .flatten();
-        let mut busy = self.busy.values().copied().chain(waiting).peekable();
-        if busy.peek().is_none() {
-            return false;
-        }
+        let mut busy = self.busy.values().copied().chain(waiting);
         let (offset, len, write) = match op {
             Op::Read { offset, buf } => (*offset, buf.len() as u64, false),
             Op::Write { offset, data } => (*offset, data.len() as u64, true),
             Op::WriteZeroes { offset, len } => (*offset, *len, true),
             Op::Flush if self.mutants.has(Mutants::FLUSH_PASSES_WRITES) => return false,
+            // A write held for space is not waited for (N3): R7 covers
+            // what was acknowledged, and it is not.
             Op::Flush => return busy.any(|(_, _, write)| write),
             Op::Discard { .. } => return false,
         };
@@ -2141,19 +2249,73 @@ impl<D: Dir> InPlace<D> {
             return false;
         }
         let end = offset.saturating_add(len);
-        busy.any(|(from, to, busy_write)| (write || busy_write) && from < end && offset < to)
+        // A write held for space counts as a write on the threads.
+        busy.chain(self.space.ranges())
+            .any(|(from, to, busy_write)| (write || busy_write) && from < end && offset < to)
+    }
+
+    /// Whether `op` must wait behind one of the first `ahead` requests
+    /// that wait in `deferred`: behind a flush, whatever it is (nothing
+    /// received after a flush that waits begins before it, its barrier);
+    /// behind one it overlaps where either writes, so that overlapping
+    /// requests keep their order; and, for a flush, behind every write,
+    /// as it waits for those on the threads, except a write that waits
+    /// for a write held for space, by overlapping it or by overlapping
+    /// one that waits for it (N3: a flush does not wait for a held
+    /// write). Nothing else waits: a request that waits for a held write
+    /// holds up only what overlaps it, and reads of present blocks and
+    /// writes elsewhere go on during a hold.
+    fn waits_behind(&self, op: &Op, ahead: usize) -> bool {
+        let span = |op: &Op| match op {
+            Op::Read { offset, buf } => Some((*offset, buf.len() as u64, false)),
+            Op::Write { .. } | Op::WriteZeroes { .. } => {
+                mutation_span(op).map(|(offset, len)| (offset, len, true))
+            }
+            Op::Flush | Op::Discard { .. } => None,
+        };
+        let overlap = |(from, len, write): (u64, u64, bool),
+                       (start, end, other): (u64, u64, bool)| {
+            (write || other) && from < end && start < from.saturating_add(len)
+        };
+        let flush = matches!(op, Op::Flush);
+        let mine = span(op);
+        // The ranges of the held writes and of what waits for them.
+        let mut on_hold: Vec<(u64, u64, bool)> = self.space.ranges().collect();
+        let mut ahead_of: Vec<&Request> = self.deferred.iter().take(ahead).collect();
+        if self.mutants.has(Mutants::WAITS_BEHIND_REVERSED) {
+            // The defect: what waits ahead looked at from the back.
+            ahead_of.reverse();
+        }
+        for waiting in ahead_of {
+            if matches!(waiting.op, Op::Flush) {
+                if self.mutants.has(Mutants::PASSES_WAITING_FLUSH) {
+                    // The defect: a flush that waits is passed.
+                    continue;
+                }
+                return true;
+            }
+            let Some(theirs) = span(&waiting.op) else {
+                continue;
+            };
+            let range = (theirs.0, theirs.0.saturating_add(theirs.1), theirs.2);
+            let held_up = on_hold.iter().any(|&held| overlap(theirs, held));
+            if held_up {
+                on_hold.push(range);
+            }
+            if mine.is_some_and(|mine| overlap(mine, range)) || (flush && theirs.2 && !held_up) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Execute `request` now, or let it wait behind what waits already
-    /// or behind a request on the threads it must not run beside.
+    /// that it must not pass ([`InPlace::waits_behind`]) or behind a
+    /// request on the threads it must not run beside.
     fn accept(&mut self, request: Request) {
         self.cuts.received(request.id, &request.op);
         self.record_cuts();
-        let mut behind = !self.deferred.is_empty();
-        if self.mutants.has(Mutants::PASSES_WAITING_FLUSH) {
-            // The defect: only flushes wait ahead, and they are passed.
-            behind &= !self.deferred.iter().all(|r| matches!(r.op, Op::Flush));
-        }
+        let behind = self.waits_behind(&request.op, self.deferred.len());
         if behind || self.must_wait(&request.op) {
             self.deferred.push_back(request);
             self.queue.waited += 1;
@@ -2220,6 +2382,12 @@ impl<D: Dir> InPlace<D> {
                 let _ = self.mutated(result);
                 continue;
             }
+            if let Some((offset, _, true)) = range.filter(|_| write && !self.failed) {
+                if self.holds_enospc(&result) {
+                    self.hold_enospc(id, Op::Write { offset, data: buf });
+                    continue;
+                }
+            }
             let result = if write {
                 let result = self.mutated(result);
                 if self.failed {
@@ -2250,16 +2418,45 @@ impl<D: Dir> InPlace<D> {
         self.run_deferred();
     }
 
-    /// Execute, in order, the requests that wait and no longer have to.
+    /// Whether the request that waits at `index` in `deferred` may go on
+    /// now: nothing on the threads, and nothing that waits ahead of it,
+    /// holds it back.
+    fn may_go_on(&self, index: usize) -> bool {
+        self.deferred
+            .get(index)
+            .is_some_and(|r| !self.must_wait(&r.op) && !self.waits_behind(&r.op, index))
+    }
+
+    /// Execute, in order, the requests that wait and no longer have to:
+    /// one that waits for a held write holds up only those that must
+    /// not pass it ([`InPlace::waits_behind`]).
     fn run_deferred(&mut self) {
-        while let Some(front) = self.deferred.front() {
-            if self.must_wait(&front.op) {
-                break;
+        if self.mutants.has(Mutants::DEFERRED_REVERSED) {
+            // The defect: run from the back, once.
+            for index in (0..self.deferred.len()).rev() {
+                if self.may_go_on(index) {
+                    if let Some(Request { id, op }) = self.deferred.remove(index) {
+                        self.execute(id, op);
+                    }
+                }
             }
-            let Some(Request { id, op }) = self.deferred.pop_front() else {
+            return;
+        }
+        let skips = self.mutants.has(Mutants::DEFERRED_SKIPS_NEXT);
+        let mut index = 0;
+        while index < self.deferred.len() {
+            if !self.may_go_on(index) {
+                index += 1;
+                continue;
+            }
+            let Some(Request { id, op }) = self.deferred.remove(index) else {
                 break;
             };
             self.execute(id, op);
+            if skips {
+                // The defect: the one that took its place is passed.
+                index += 1;
+            }
         }
     }
 
@@ -2332,6 +2529,7 @@ impl<D: Dir> BlockTarget for InPlace<D> {
         }
         self.ids.insert(request.id);
         self.accept(request);
+        self.run_pass();
         Ok(())
     }
 
@@ -2344,6 +2542,7 @@ impl<D: Dir> BlockTarget for InPlace<D> {
         self.settle_intent(false);
         self.collect(Duration::ZERO);
         self.settle(false);
+        self.run_pass();
         self.hand_out(out)
     }
 
@@ -2387,6 +2586,7 @@ impl<D: Dir> BlockTarget for InPlace<D> {
                 self.collect(timeout);
             }
         }
+        self.run_pass();
         self.hand_out(out)
     }
 }
@@ -2458,6 +2658,7 @@ impl<D: Dir> InPlace<D> {
 pub mod bound;
 mod cache;
 mod cuts;
+mod evict;
 #[cfg(test)]
 pub(crate) mod harness;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -2465,8 +2666,11 @@ mod hold;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hold::OnHold;
 pub(crate) mod intent;
+#[cfg(any(test, feature = "test-hooks"))]
+mod plant;
 mod pool;
 pub(crate) mod present;
+mod space;
 pub use cache::{BaseChange, CacheFigures, TakenUp};
 pub use present::{PendingCut, PRESENT_NAME};
 mod start;
@@ -3767,9 +3971,21 @@ impl<D: Dir> InPlace<D> {
             // for what finds it after).
             return true;
         }
-        self.state
+        let released = self
+            .state
             .as_mut()
-            .is_some_and(|state| state.release(number))
+            .is_some_and(|state| state.release(number));
+        // A release wakes the pass (M3.8, item 1, point 3): its regions
+        // may be candidates now. It runs the held writes again, without
+        // the timer (point 6).
+        self.wake_pass();
+        self.run_pass();
+        if !self.mutants.has(Mutants::RELEASE_NOT_RETRYING)
+            && !self.mutants.has(Mutants::HELD_WOKEN_BY_TIMER_ONLY)
+        {
+            self.run_held();
+        }
+        released
     }
 
     /// Cut `number` of this cut state, of group `group`, is committed in

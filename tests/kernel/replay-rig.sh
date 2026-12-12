@@ -152,6 +152,15 @@ rig_error() {
 if [ -n "$SKYZFSD" ] && ! skz_store_args "$SKYZFSD" "${SERVE_ARGS[@]}"; then
     rig_error "RIG_SERVE_ARGS (${RIG_SERVE_ARGS:-}): $SKZ_STORE_WHY"
 fi
+# The room for a volume's reserve (M3.8, tests/lib/skz-room.sh): the
+# daemon holds a write into a hole of the image while the file system
+# has less free than the floor F (3 x zfs_dirty_data_max), about 5 GB on
+# a hosted runner. This rig does not test the floor, so the lower disk
+# is made larger by F and a margin, and a disk still too small is the
+# rig's own error before anything is served, not a pool that hangs.
+# shellcheck source=tests/lib/skz-room.sh
+. "$HERE/../lib/skz-room.sh"
+ROOM_LINE=""
 # The daemon failed at something it is judged on (its start, its stop,
 # its detach, the pool's writes through it) before the check: a verdict
 # against the daemon (exit 1), as the same events are in the check.
@@ -280,6 +289,8 @@ if [ -n "$SKYZFSD" ]; then
     command -v ublk >/dev/null || { echo "no ublk command: the check deletes the devices of its starts with it (build-ublksrv.sh)" >&2; exit 64; }
     command -v mkfs.xfs >/dev/null || { echo "no mkfs.xfs" >&2; exit 64; }
     rm -rf "$REC_RUN"
+    # zfs is loaded above: the reserve is the one the daemon will keep.
+    LOWER_MB=$(skz_room_mb "$LOWER_MB")
     : > "$WORK/lower.img"
     truncate -s "${LOWER_MB}M" "$WORK/lower.img"
     LOWER_LOOP=$(losetup --find --show --direct-io=on "$WORK/lower.img" 2>/dev/null || losetup --find --show "$WORK/lower.img")
@@ -287,6 +298,10 @@ if [ -n "$SKYZFSD" ]; then
     mkdir -p "$LOWER_MNT"
     mount "$LOWER_LOOP" "$LOWER_MNT"; LOWER_MOUNTED=1
     "$SKYZFSD" create --dir "$VOL" --size $((VOLUME_MB << 20)) >&2 || rig_error "skyzfsd create failed"
+    rrc=0; skz_room_check "$LOWER_MNT" "$VOL/home.img" || rrc=$?
+    ROOM_LINE="Lower disk of $LOWER_MB MiB; $SKZ_ROOM_LINE"
+    [ "$rrc" = 0 ] || rig_error "$ROOM_LINE"
+    log "$ROOM_LINE"
     serve_up
     log "device under test: $DEVICE, skyzfsd over $VOL (xfs on a loop file); serve options: ${SERVE_ARGS[*]:-none}"
 elif [ -z "$DEVICE" ]; then
@@ -478,6 +493,7 @@ if [ -n "$SKYZFSD" ]; then
     # a failed check and the scratch directory.
     crc=0
     python3 "$HERE/replay_daemon.py" "${args[@]}" || crc=$?
+    [ ! -f "$OUT/replay-summary.md" ] || printf '\n%s\n' "$ROOM_LINE" >> "$OUT/replay-summary.md"
     exit "$crc"
 fi
 

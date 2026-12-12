@@ -61,11 +61,20 @@ The starts (SERVES):
   the floor (serve.rs's words), each field its own: the bound, the least
   now, the floor now, the multiple 3, the value now and at create.
 
-The workload (serve 2):
+The workload (serve 2), with object storage down (M3.8 step 4: while
+the uploads commit, a pass evicts what a committed cut holds and keeps
+the volume within its bound; with none committed, nothing the writer
+wrote may be evicted, and the fallback takes the writes past the bound,
+the design note's item 1, points 3, 4.2 and 8):
 - workload: the writer wrote more than the bound and ended 0 within its
-  limit (ERROR where it wrote less, or where serve 2 came ready and there
+  limit; the line says whether the status said the volume past its
+  bound before the writer stopped asking (work.tsv's past), after how
+  many files (ERROR where it wrote less, or where serve 2 came ready and there
   is no work.tsv: the rig's). A start-K.txt missing while the volume made
-  at the least is there is ERROR too.
+  at the least is there is ERROR too. ERROR where work.tsv does not say
+  the store was down for the work (`store down`, or `back N` where the
+  course brought it back N s in with the writer not ended, which the
+  line says).
 - pool_clean: `zpool status -p` after it: ONLINE, no read, write or
   checksum errors, no known data errors.
 - past_bound (INFO): the status's figures of the bound after the work.
@@ -578,15 +587,41 @@ def read_work(text):
     return out
 
 
+STORE_BACK = re.compile(r'back (\d+)')
+
+
 def judge_work(work, bound):
     w = number(work['written'], 'work.tsv written')
     if work['ended'] != 'yes':
         return 'workload', 'FAILED', f'the writer had not ended at its limit, {w} bytes written: writes held'
     if work['rc'] != '0':
         return 'workload', 'FAILED', f'the writer ended {work["rc"]} after {w} bytes'
+    store = work.get('store')
+    back = STORE_BACK.fullmatch(store or '')
+    if store != 'down' and not back:
+        return 'workload', 'ERROR', (f'work.tsv does not say object storage was down for the work (store '
+                                     f'{store or "missing"}): the course did not do what it says')
     if w <= bound:
         return 'workload', 'ERROR', f'the writer wrote {w} bytes, not more than the bound {bound}'
-    return 'workload', 'ok', f'{w} bytes written, {w / bound:.1f} x the bound, in {work.get("seconds", "?")} s'
+    said = ('object storage down throughout' if not back else
+            f'object storage brought back {back.group(1)} s in, the writer not ended')
+    return 'workload', 'ok', (f'{w} bytes written, {w / bound:.1f} x the bound, in {work.get("seconds", "?")} s, '
+                              f'{said}{said_past(work)}')
+
+
+PAST_SAID = {'yes': 'the status said past the bound', 'no': 'the status not past the bound at UNDER_PAST_S'}
+
+
+def said_past(work):
+    """How the writer's asking for more ended (work.tsv's past, files and live_files), or '' where work.tsv
+    has none (a course from before the writer asked the status)."""
+    past, files, live = work.get('past'), work.get('files', ''), work.get('live_files', '')
+    if past not in PAST_SAID:
+        return ''
+    passes = ''
+    if files.isdigit() and live.isdigit() and int(live):
+        passes = f', {int(files) / int(live):.1f} passes of {live} files'
+    return f'; {PAST_SAID[past]} after {files or "?"} files{passes}'
 
 
 def judge_pool(text):

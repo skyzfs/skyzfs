@@ -175,7 +175,7 @@ impl Shape {
     }
 
     /// The regions `first..first + count` blocks touch.
-    fn regions_of(&self, first: u64, count: u64) -> std::ops::Range<u64> {
+    pub(crate) fn regions_of(&self, first: u64, count: u64) -> std::ops::Range<u64> {
         let end = first.saturating_add(count).min(self.blocks);
         if count == 0 || first >= end {
             return 0..0;
@@ -451,6 +451,18 @@ impl IntentMap {
         self.shape
             .regions_of(first, count)
             .all(|region| self.is_set(&self.bits, region) && self.is_set(&self.durable, region))
+    }
+
+    /// How many of the regions that blocks `first..first + count` touch
+    /// the map does not name: what a write there would add to the
+    /// since-cut regions (M3 notes, "M3.8: design note", item 1,
+    /// point 4.2: the write's own region counted if it is not named
+    /// yet).
+    pub(crate) fn unnamed_of(&self, first: u64, count: u64) -> u64 {
+        self.shape
+            .regions_of(first, count)
+            .filter(|&region| !self.is_set(&self.bits, region))
+            .count() as u64
     }
 
     /// Name every region that blocks `first..first + count` touch: their

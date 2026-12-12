@@ -84,6 +84,7 @@ jobs:
       # As root: the rigs refuse to start without it before they reach
       # the check it tests. Their tools are made up; nothing is set up.
       - run: sudo bash tests/lib/test_skz_store.sh
+      - run: bash tests/lib/test_skz_room.sh
       - run: bash tests/bench/test_copy_limit.sh
       - run: bash tests/bench/test_agent_beside.sh
       - run: bash tests/kernel/test_zfs_stuck.sh
