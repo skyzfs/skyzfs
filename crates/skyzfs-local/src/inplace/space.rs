@@ -367,6 +367,11 @@ impl<D: Dir> InPlace<D> {
         // can make a candidate with nothing else to wake it).
         self.wake_pass_if_bound_held();
         self.run_pass();
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.no_wake_waits(Instant::now()) {
+            self.space.fs_free = self.home.free_space().ok();
+            return;
+        }
         self.run_held();
     }
 

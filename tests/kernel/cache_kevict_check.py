@@ -66,7 +66,8 @@ For each round P of POINTS:
 - P_ready: the restart came ready and its status says `state serving`;
   FAILED where the course recorded P_daemon_ready.
 - P_status_version: the restart's status_version is at least
-  STATUS_VERSION (25: cache_evicted and cache_passes).
+  STATUS_VERSION (25: cache_evicted and cache_passes; 26, #264, read the
+  same).
 - P_restart: the restart said the no-evict plant's line
   (RESTART_PLANT_LINE) and its cache_evicted just before the named read
   (P-prenamed.txt) and after the whole read (P-after.txt) is 0; ERROR

@@ -136,6 +136,20 @@ name: skyzfs-cache-rig
 # with `--plant punch-first` (a punch before the map's pages) and must be
 # CAUGHT: the restart reads zeros.
 #
+# The course cbar (M3.8 steps 6 and 6b, by name only until it has run
+# stable; tests/kernel/cache-bar-record.sh, judged by
+# tests/kernel/cache_bar_check.py): a cache volume held at its bound as
+# cevictne holds it (`serve --plant no-evict`); a person's `zpool scrub`
+# through the agent (`skyzfs-agent zpool ... -- scrub POOL`) must be
+# refused with exit 13 and the reason, and no scrub begun. Serve 2 (no
+# plant) takes the device over and lets the writes go; the same command
+# then tells the daemon `scrub running=yes` and scrubs: its misses are
+# passed through (cache_scrub 1, cache_passed rising, cache_filled
+# still), every block checked; with no `yes` again the pass-through ends
+# 90 s on (cache_scrub_expired 1, serve's line; the status may say it up
+# to 20 s late). The control, a scrub issued directly and not told, must
+# be CAUGHT: its misses are stored. The keys of status v26 (#264) wait
+# while the daemon's status has none.
 # The course chtags and its control chtagsc (M3.8 item 5, by name only
 # until they have run stable; tests/kernel/cache-tags-record.sh, judged by
 # tests/kernel/cache_tags_check.py): writes held by the bound (serve 2
@@ -165,7 +179,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne ckevict"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne cbar ckevict"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -247,6 +261,8 @@ jobs:
       - run: bash tests/kernel/test_cache_evict_record.sh
       - run: python3 tests/kernel/test_cache_kevict_check.py -v
       - run: bash tests/kernel/test_cache_kevict_record.sh
+      - run: python3 tests/kernel/test_cache_bar_check.py -v
+      - run: bash tests/kernel/test_cache_bar_record.sh
       - run: python3 tests/kernel/test_cache_tags_check.py -v
       - run: bash tests/kernel/test_cache_tags_record.sh
 
