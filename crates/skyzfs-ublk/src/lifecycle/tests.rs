@@ -1293,6 +1293,23 @@ fn a_refusal_after_the_open_stops_the_daemon_and_leaves_the_device() {
     }
 }
 
+/// A rebase begun and not ended (M3.8 Q8): the store refuses it at the
+/// open, and the start stops with it, touching no device and no record.
+#[test]
+fn a_rebase_begun_stops_the_daemon_and_leaves_the_device() {
+    for state in [DeviceState::Waiting, DeviceState::Live, DeviceState::Dead] {
+        let mut world = World::new().attached(4, state, EARLIER);
+        world
+            .opens
+            .push_back(OpenError::RebaseBegun("begun".into()));
+        assert_eq!(
+            untouched(world, 0, |s| *s == Stop::RebaseBegun("begun".into())),
+            Ok(()),
+            "{state:?}"
+        );
+    }
+}
+
 /// A refusal after an open that acknowledged a failure leaves the
 /// failure note: the next start judges the failure as this one did.
 #[test]

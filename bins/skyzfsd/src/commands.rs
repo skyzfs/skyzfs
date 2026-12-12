@@ -304,7 +304,7 @@ impl<F: FnMut() -> io::Result<Box<dyn Control>>> Control for Lazy<F> {
 }
 
 /// The records of the volume in `dir`, if `dir` holds a volume.
-fn files(volume: &Volume, boot: [u8; 16]) -> Result<Files, Output> {
+pub(crate) fn files(volume: &Volume, boot: [u8; 16]) -> Result<Files, Output> {
     let dir: &Path = &volume.dir;
     let holds = |name: &str| dir.join(name).try_exists();
     match holds(VOLUME_NAME).and_then(|found| Ok(found || holds(LEGACY_NAME)?)) {

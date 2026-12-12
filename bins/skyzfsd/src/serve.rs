@@ -1490,6 +1490,10 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             return Ok(Exit::LeaseHeld);
         }
         Err(Stop::Unsupported(why)) => return Err(not_served(&why)),
+        Err(Stop::RebaseBegun(why)) => {
+            say(why);
+            return Ok(Exit::RebaseBegun);
+        }
         Err(Stop::Held) => {
             say("another instance or a live server holds the volume");
             return Ok(Exit::RefusedHeld);

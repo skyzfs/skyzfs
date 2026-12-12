@@ -386,6 +386,10 @@ pub enum OpenError {
     /// storage (M2.4c). What the open wrote stays (its start token); no
     /// device is touched. [`Stop::Refused`].
     Refused(String),
+    /// An operator's rebase of the volume (`skyzfsd rebase`, M3.8 Q8)
+    /// has begun and not ended, said here: the store refused it before
+    /// it wrote anything. No device is touched. [`Stop::RebaseBegun`].
+    RebaseBegun(String),
     /// Anything else: it may pass.
     Other(String),
 }
@@ -451,6 +455,11 @@ pub enum Stop {
     /// failed volume's waiting device before the open, as every
     /// acknowledging start does.) Exit status 10.
     Refused(String),
+    /// The store refused the volume because an operator's rebase of it
+    /// has begun and not ended ([`OpenError::RebaseBegun`], M3.8 Q8):
+    /// run the rebase again to its end. Nothing was written, no device
+    /// was touched, and the volume is not failed. Exit status 13.
+    RebaseBegun(String),
     /// Something else went wrong. No device was deleted. Exit status 1.
     Error(String),
 }
@@ -705,6 +714,7 @@ fn open<C: Control, R: Records, V: Volume>(
             // --acknowledge-failure (the operator did acknowledge, and
             // the open's new start token makes the next cut whole).
             Err((OpenError::Refused(why), _)) => return Err(Stop::Refused(why)),
+            Err((OpenError::RebaseBegun(why), _)) => return Err(Stop::RebaseBegun(why)),
             Err((OpenError::MarkedFailed, lock)) => (Reason::Marked, lock),
         };
         // The log's own marker, and no failure note of this boot: if
