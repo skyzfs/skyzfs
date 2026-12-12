@@ -1103,6 +1103,12 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
                 serve.dir.display()
             ));
         }
+        if serve.hooks.kill_at_evict.is_some() {
+            return Err(format!(
+                "{} is not a cache volume: --kill-at-evict would never be reached",
+                serve.dir.display()
+            ));
+        }
         return Ok(None);
     }
     let Some(remote) = crate::remote::read(&serve.dir)? else {
@@ -1577,6 +1583,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         }
         // The read held in the store (`--hold-read-in-store`).
         hold_in_store(&mut served, serve, Box::new(said_held));
+        // The kill point inside an eviction (`--kill-at-evict`).
+        kill_at_evict(&mut served, serve, crate::kill::evict_sigkill());
         served
     };
     // Its `publish` lines: the channel's and the uploader's, each on a
@@ -2151,6 +2159,28 @@ fn hold_in_store<D: skyzfs_local::io::Dir>(
     if let Some(hold) = serve.hooks.hold_in_store {
         served.hold_one_read(hold.offset, Duration::from_secs(hold.seconds), Some(told));
     }
+}
+
+/// The test build's kill point inside an eviction, as `--kill-at-evict
+/// POINT:N` asks, if it does: the store calls `die` the Nth time it
+/// reaches the point (`skyzfs_local::inplace`'s `evict.rs`, "The kill
+/// points"). `run` arms it here with [`crate::kill::evict_sigkill`].
+#[cfg(feature = "test-hooks")]
+fn kill_at_evict<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+    die: skyzfs_local::inplace::EvictDie,
+) {
+    use crate::cli::KillAtEvict;
+    use skyzfs_local::inplace::EvictPoint;
+    let (point, n) = match serve.hooks.kill_at_evict {
+        None => return,
+        Some(KillAtEvict::Mark(n)) => (EvictPoint::Mark, n),
+        Some(KillAtEvict::Page(n)) => (EvictPoint::Page, n),
+        Some(KillAtEvict::Sync(n)) => (EvictPoint::Sync, n),
+        Some(KillAtEvict::Punch(n)) => (EvictPoint::Punch, n),
+    };
+    served.kill_at_evict(point, n, die);
 }
 
 /// What the daemon says when the store begins to hold the read of
@@ -2840,6 +2870,16 @@ mod tests {
             .err()
             .expect("a complete volume");
         assert!(refused.contains("not a cache volume"), "{refused}");
+        // A complete volume evicts nothing: the kill point inside an
+        // eviction would never be reached.
+        #[cfg(feature = "test-hooks")]
+        {
+            let refused = fetch_of(&serving(dir, "--kill-at-evict punch:1"))
+                .err()
+                .expect("a kill point never reached");
+            assert!(refused.contains("--kill-at-evict"), "{refused}");
+            assert!(refused.contains("not a cache volume"), "{refused}");
+        }
 
         let keep = tempfile::tempdir().expect("a directory");
         let dir = keep.path();
@@ -4253,6 +4293,49 @@ mod tests {
         assert_eq!(stopped, Some(Stopped::Forced { left: 1 }));
         assert!(committed.lock().expect("lock").is_empty());
         assert!(flushed.load(Ordering::SeqCst));
+    }
+
+    /// `--kill-at-evict POINT:N` arms the store's kill point through
+    /// `run`'s own [`kill_at_evict`], each of the four points as named
+    /// and with its N; with no `--kill-at-evict` nothing is armed. The store's tests
+    /// (`skyzfs_local`'s `inplace/tests/evict.rs`) show each point
+    /// fires at its operation of the Nth eviction or punch.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_kill_point_of_an_eviction_is_armed_as_asked() {
+        use skyzfs_local::inplace::{create, lock, EvictPoint, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        let keep = tempfile::tempdir().expect("a directory");
+        for (extra, want) in [
+            ("", None),
+            ("--kill-at-evict mark:1", Some((EvictPoint::Mark, 1))),
+            ("--kill-at-evict page:2", Some((EvictPoint::Page, 2))),
+            ("--kill-at-evict sync:3", Some((EvictPoint::Sync, 3))),
+            ("--kill-at-evict punch:4", Some((EvictPoint::Punch, 4))),
+        ] {
+            let serve = serving(keep.path(), extra);
+            let disk = SimDisk::new(1);
+            disk.set_write_unit(4096);
+            disk.set_page_size(4096);
+            disk.set_block_size(Some(4096));
+            let config = VolumeConfig {
+                volume: *b"in-place volume.",
+                size_mib: 1,
+                base: skyzfs_blk::Base::Empty,
+                write_unit: 4096,
+            };
+            create(&disk, &config).expect("the volume");
+            let opened = Opened::open(
+                disk.clone(),
+                lock(&disk).expect("the lock"),
+                OpenOptions::default(),
+            )
+            .map_err(|(e, _)| e)
+            .expect("the open");
+            let mut served = opened.start(None).expect("the start");
+            kill_at_evict(&mut served, &serve, Box::new(|_| {}));
+            assert_eq!(served.kill_at_evict_armed(), want, "{extra:?}");
+        }
     }
 
     /// A queue that hands over three requests at its first wait and

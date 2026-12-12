@@ -110,6 +110,31 @@
 //! with passes running against the same load without; they say whether
 //! 64 is the batch.
 //!
+//! # The kill points (test build)
+//!
+//! `skyzfsd serve --kill-at-evict POINT:N` (M3.8, step 4b) kills the
+//! daemon inside an eviction, where a rig cannot by timing, so that it
+//! can start the volume again and read every block. The points are
+//! N1's operations, in their order:
+//!
+//! - `mark`: an eviction has cleared its chunks' marks in memory, and
+//!   its write of the map's pages has not begun;
+//! - `page`: the write of the map's pages has come back, and the map's
+//!   sync has not begun;
+//! - `sync`: the map's sync has come back, and no chunk is punched;
+//! - `punch`: a chunk's punch has come back (one the file system does
+//!   not offer counts as come back), and the next has not begun.
+//!
+//! `mark`, `page` and `sync` count evictions (the steps of a pass that
+//! evict a batch), `punch` counts chunks over every eviction; each from
+//! 1 at the start, and only an operation that came back is counted: a
+//! write or a sync that fails fails the volume and is no point reached.
+//! The Nth time the point named is reached, the store calls the hook
+//! with what it reached (`page:2: eviction 2 wrote the map's pages`),
+//! once: the daemon's says so on standard error and sends itself
+//! SIGKILL (`InPlace::kill_at_evict` arms it). In a default build the
+//! hook cannot be armed, and reaching a point does nothing.
+//!
 //! # The check before a write that allocates
 //!
 //! Point 4, before the free-space check of `space.rs`
@@ -211,6 +236,75 @@ impl EvictMutants {
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
+    }
+}
+
+/// A point of an eviction at which the test build's hook kills: see
+/// "The kill points" in the documentation of `inplace/evict.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictPoint {
+    /// The marks of an eviction's chunks cleared in memory, before the
+    /// map's pages are written.
+    Mark,
+    /// The map's pages written, before its sync.
+    Page,
+    /// The map synced, before the first punch.
+    Sync,
+    /// A chunk punched.
+    Punch,
+}
+
+impl EvictPoint {
+    /// The point's name, as `serve --kill-at-evict` takes it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn name(self) -> &'static str {
+        match self {
+            EvictPoint::Mark => "mark",
+            EvictPoint::Page => "page",
+            EvictPoint::Sync => "sync",
+            EvictPoint::Punch => "punch",
+        }
+    }
+}
+
+/// What the kill point does once reached, given what was reached
+/// (`page:2: eviction 2 wrote the map's pages, ...`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub type EvictDie = Box<dyn FnOnce(&str) + Send>;
+
+/// The test build's kill point of eviction, armed or not, and how many
+/// times each point has been reached since the start. Empty in a
+/// default build, where reaching a point does nothing.
+#[derive(Default)]
+pub(super) struct KillPoint {
+    /// The point, its N, and the hook until it is called.
+    #[cfg(any(test, feature = "test-hooks"))]
+    armed: Option<(EvictPoint, u64, Option<EvictDie>)>,
+    /// The times each point has been reached, by [`EvictPoint`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    reached: [u64; 4],
+}
+
+impl KillPoint {
+    /// `point` is reached; `what` says what was reached, given the
+    /// eviction's number. The Nth time the armed point is reached, its
+    /// hook is called.
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(unused_variables))]
+    fn reached(&mut self, point: EvictPoint, what: impl FnOnce(u64) -> String) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let index = point as usize;
+            self.reached[index] += 1;
+            let count = self.reached[index];
+            let eviction = self.reached[EvictPoint::Mark as usize];
+            if let Some((armed, n, die)) = &mut self.armed {
+                if *armed == point && *n == count {
+                    if let Some(die) = die.take() {
+                        die(&format!("{}:{count}: {}", point.name(), what(eviction)));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -341,6 +435,24 @@ impl<D: Dir> InPlace<D> {
         if let Some(cache) = &mut self.cache {
             cache.clock.mutants = EvictMutants(mutants);
         }
+    }
+
+    /// The test build's kill point (`serve --kill-at-evict POINT:N`):
+    /// `die` is called the `n`th time `point` is reached, from 1, and
+    /// then never again. See "The kill points" in the documentation of
+    /// `inplace/evict.rs`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn kill_at_evict(&mut self, point: EvictPoint, n: u64, die: EvictDie) {
+        self.evict_kill.armed = Some((point, n, Some(die)));
+    }
+
+    /// The kill point armed, and its N.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn kill_at_evict_armed(&self) -> Option<(EvictPoint, u64)> {
+        self.evict_kill
+            .armed
+            .as_ref()
+            .map(|&(point, n, _)| (point, n))
     }
 
     fn evict_mutants(&self) -> EvictMutants {
@@ -835,11 +947,23 @@ impl<D: Dir> InPlace<D> {
             }
         }
         cache.clock.evicted += chunks.len() as u64;
+        let kill = &mut self.evict_kill;
+        kill.reached(EvictPoint::Mark, |e| {
+            format!(
+                "eviction {e} cleared the marks of chunks {chunks:?} in memory, before the \
+                 map's pages are written"
+            )
+        });
         let written = super::cache::write_pages(cache, direct);
+        if written.is_ok() {
+            kill.reached(EvictPoint::Page, |e| {
+                format!("eviction {e} wrote the map's pages, before the map's sync")
+            });
+        }
         let mut done = written.and_then(|()| {
             if punch_first {
                 // The defect: the punch before the map's sync.
-                punch(&mut self.home, &chunks, size)?;
+                punch(&mut self.home, &chunks, size, kill)?;
             }
             let Some(cache) = &mut self.cache else {
                 return Ok(());
@@ -847,10 +971,15 @@ impl<D: Dir> InPlace<D> {
             cache.map.sync_begin();
             let synced = cache.file.sync();
             cache.map.synced(synced.is_ok());
+            if synced.is_ok() {
+                kill.reached(EvictPoint::Sync, |e| {
+                    format!("eviction {e} synced the map, before its punches")
+                });
+            }
             synced
         });
         if done.is_ok() && !punch_first {
-            done = punch(&mut self.home, &chunks, size);
+            done = punch(&mut self.home, &chunks, size, &mut self.evict_kill);
         }
         if done.is_err() {
             self.fail();
@@ -922,9 +1051,10 @@ impl Clock {
 }
 
 /// Punch each of `chunks` out of the image, clipped to the volume's
-/// `size`. A file system that cannot punch keeps the blocks: they are
-/// absent all the same, and only space is lost.
-fn punch<F: File>(home: &mut F, chunks: &[u64], size: u64) -> io::Result<()> {
+/// `size`, `kill`'s point reached after each. A file system that cannot
+/// punch keeps the blocks: they are absent all the same, and only space
+/// is lost.
+fn punch<F: File>(home: &mut F, chunks: &[u64], size: u64, kill: &mut KillPoint) -> io::Result<()> {
     let chunk_bytes = CHUNK_BLOCKS * BLOCK_SIZE;
     for &chunk in chunks {
         let from = chunk * chunk_bytes;
@@ -934,6 +1064,9 @@ fn punch<F: File>(home: &mut F, chunks: &[u64], size: u64) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
             Err(e) => return Err(e),
         }
+        kill.reached(EvictPoint::Punch, |e| {
+            format!("eviction {e} punched chunk {chunk}")
+        });
     }
     Ok(())
 }

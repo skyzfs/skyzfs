@@ -408,7 +408,12 @@ there, and the user decides when it merges.
   refuses `release` in a daemon that uploads, and has `serve
   --kill-at-upload put:N|swap:N` (SIGKILL after the Nth segment PUT, or
   after the Nth commit's swap and before its release, with one line on
-  stderr), which the upload courses use instead of timing.
+  stderr), which the upload courses use instead of timing. Since M3.8
+  step 4b it also has `serve --kill-at-evict mark:N|page:N|sync:N|punch:N`
+  (SIGKILL inside the Nth eviction of a bounded `cache` volume, after its
+  marks' clear, its page write or its map sync, or after the Nth chunk's
+  punch, with one line on stderr), for a restart in the middle of an
+  eviction.
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the
