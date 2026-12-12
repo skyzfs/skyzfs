@@ -91,6 +91,33 @@ name: skyzfs-cache-rig
 # chold (uploads stopped); in cevictne the plant evicts nothing, the
 # bound holds the writer, and serve 2 takes that hold over.
 #
+# The courses chold and cfloor and their controls (M3.8, by name only
+# until they have run stable; tests/kernel/cache-hold-record.sh, judged
+# by tests/kernel/cache_hold_check.py). chold: the hold with eviction
+# not allowed (design note item 5.1). A cache volume of 1536 MiB at the
+# least bound plus two copies' terms; serve 1 fills and commits the image
+# to 85 % of the share; serve 2 (with the course's plant) takes the
+# device over with MinIO up, so its uploader holds the lease and a check
+# is to come; MinIO is stopped and a writer writes new files until the
+# image is over the bound: a write held by the bound
+# (cache_writes_held_max; a pass with none held and nothing failed is
+# ERROR, and names cache_past_bound where the writes went past the bound
+# instead), MinIO back 2 s after the first held write, every held write
+# let go within 200 ms of the first status that says eviction allowed,
+# the hold no longer than the outage and 15 s (30 s on arm64), used back
+# at the bound with none held within that, every file read back.
+# Rewrites into present blocks never hold (they allocate nothing), so
+# the case needs new blocks. choldhe (`serve --plant hold-error`) is
+# caught by the writer's error or the volume's failure, and is ERROR
+# only where no write was held and nothing failed; choldnw (`--plant
+# no-wake`) is caught by wake on a pass that held.
+# cfloor: the bound at the least, MinIO stopped 12 s (24 s on arm64), a
+# writer as fast as it can: the fallback entered during the outage
+# (cache_past_bound), the overshoot under its most, the since-cut
+# regions never falling while nothing commits, and used back at the
+# bound within 15 s (30 s on arm64) of MinIO's return; cfloornf
+# (`--plant no-fallback`, the bound under the floor) must be caught.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -181,6 +208,8 @@ jobs:
       - run: bash tests/kernel/test_cache_under_record.sh
       - run: python3 tests/kernel/test_cache_full_check.py -v
       - run: bash tests/kernel/test_cache_full_record.sh
+      - run: python3 tests/kernel/test_cache_hold_check.py -v
+      - run: bash tests/kernel/test_cache_hold_record.sh
       - run: python3 tests/kernel/test_cache_evict_check.py -v
       - run: bash tests/kernel/test_cache_evict_record.sh
 
