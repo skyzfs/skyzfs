@@ -197,7 +197,8 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--kill-at-upload pending:N|advance:N]
                  [--hold-read-in-store SECONDS:OFFSET]
                  [--kill-at-evict mark:N|page:N|sync:N|punch:N]
-                 [--plant hold-error|no-fallback|no-evict|no-wake|punch-first]";
+                 [--plant hold-error|no-fallback|no-evict|no-wake|punch-first]
+  skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.
@@ -1146,6 +1147,10 @@ pub struct Rebasing {
     pub onto: Option<[u8; 32]>,
     /// `--yes`: discard; without it, only read and print.
     pub yes: bool,
+    /// Test hook `--kill-at-rebase STEP`: the step of the discard right
+    /// after which the daemon kills itself, as `kill -9` would
+    /// ([`crate::rebase::reached`]).
+    pub kill_at: Option<skyzfs_local::inplace::rebase::Step>,
 }
 
 /// A parsed command line.
@@ -1364,6 +1369,7 @@ const REBASE: &[Opt] = &[
     flag_with_value("--pool-exported"),
     opt("--onto", true, false),
     opt("--yes", false, false),
+    opt("--kill-at-rebase", true, true),
 ];
 
 const DETACH: &[Opt] = &[
@@ -1966,11 +1972,21 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     "needs --onto HEAD, the head the dry run printed",
                 ));
             }
+            let kill_at = given
+                .get("--kill-at-rebase")
+                .map(|step| {
+                    skyzfs_local::inplace::rebase::Step::named(step).ok_or(UsageError::Value(
+                        "--kill-at-rebase".into(),
+                        "not record, begun, token, slots, map, punch or removed",
+                    ))
+                })
+                .transpose()?;
             Ok(Command::Rebase(Rebasing {
                 volume: volume(&given)?,
                 stated,
                 onto,
                 yes,
+                kill_at,
             }))
         }
         "status" => Ok(Command::Status(volume(&Given::collect(

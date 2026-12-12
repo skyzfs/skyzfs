@@ -215,6 +215,7 @@ impl Setup {
             stated: Stated::Operator,
             onto,
             yes,
+            kill_at: None,
         }
     }
 

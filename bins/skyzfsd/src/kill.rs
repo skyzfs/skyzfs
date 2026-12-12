@@ -178,6 +178,14 @@ pub fn evict_sigkill() -> skyzfs_local::inplace::EvictDie {
     Box::new(|reached: &str| killed("--kill-at-evict", reached))
 }
 
+/// The daemon's hook of `rebase --kill-at-rebase STEP` (M3.8 Q8), right
+/// after the discard's step named `reached` (`skyzfs_local`'s
+/// `inplace::rebase::Step`): as [`sigkill`], one line on standard
+/// error, then SIGKILL.
+pub fn rebase_killed(reached: &str) -> ! {
+    killed("--kill-at-rebase", reached)
+}
+
 /// Say on standard error that `hook` killed the daemon at `reached`,
 /// then SIGKILL to the daemon itself.
 fn killed(hook: &str, reached: &str) -> ! {

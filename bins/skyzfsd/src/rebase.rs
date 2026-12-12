@@ -483,9 +483,20 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// Continue past every step: the discard as it runs outside the tests.
-pub fn every_step(_: Step) -> ControlFlow<()> {
-    ControlFlow::Continue(())
+/// What the daemon's discard is told at each step: in a build with the
+/// test hooks, `kill_at` (`--kill-at-rebase STEP`) kills the daemon
+/// right after that step, as `kill -9` would (`crate::kill`); else
+/// every step goes on.
+pub fn reached(kill_at: Option<Step>) -> impl FnMut(Step) -> ControlFlow<()> {
+    move |step| {
+        #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+        if kill_at == Some(step) {
+            crate::kill::rebase_killed(step.name());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "test-hooks")))]
+        let _ = (kill_at, step);
+        ControlFlow::Continue(())
+    }
 }
 
 #[cfg(test)]

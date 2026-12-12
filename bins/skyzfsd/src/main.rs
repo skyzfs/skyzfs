@@ -55,7 +55,7 @@ fn run(command: &Command) -> Output {
                 &mut kernel(),
                 now.boot,
                 skyzfsd::rebase::look_within,
-                &mut skyzfsd::rebase::every_step,
+                &mut skyzfsd::rebase::reached(rebasing.kill_at),
             ),
             Err(e) => failed(format!("reading the boot id: {e}")),
         },

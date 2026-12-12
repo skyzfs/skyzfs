@@ -89,6 +89,7 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
             stated: Stated::Operator,
             onto: None,
             yes: false,
+            kill_at: None,
         }
     );
     assert_eq!(
@@ -104,6 +105,7 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
             stated: Stated::Agent,
             onto: Some([0x4e; 32]),
             yes: true,
+            kill_at: None,
         }
     );
     assert_eq!(
@@ -158,6 +160,33 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
         assert_eq!(plain(&line), Err(error), "{line}");
     }
     assert!(USAGE.contains("skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent]"));
+    // The test hook: each step of the discard by name, in a build with
+    // the hooks only.
+    use skyzfs_local::inplace::rebase::Step;
+    let line = format!("rebase --dir /v/a --discard-local --pool-exported --onto {head} --yes");
+    for step in Step::ALL {
+        let hooked_line = format!("{line} --kill-at-rebase {}", step.name());
+        match hooked(&hooked_line) {
+            Ok(Command::Rebase(rebasing)) => assert_eq!(rebasing.kill_at, Some(step)),
+            other => panic!("{hooked_line}: {other:?}"),
+        }
+        assert_eq!(
+            plain(&hooked_line),
+            Err(UsageError::TestOnly("--kill-at-rebase".into()))
+        );
+        assert!(
+            HOOKS_USAGE.contains(&format!("|{}", step.name()))
+                || HOOKS_USAGE.contains(&format!("--kill-at-rebase {}|", step.name())),
+            "{step:?}"
+        );
+    }
+    assert_eq!(
+        hooked(&format!("{line} --kill-at-rebase pin")),
+        Err(UsageError::Value(
+            "--kill-at-rebase".into(),
+            "not record, begun, token, slots, map, punch or removed"
+        ))
+    );
     assert!(HELP.contains("--pool-exported=agent, which skyzfs-agent passes"));
 }
 
