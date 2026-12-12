@@ -671,8 +671,9 @@ impl Mutants {
     /// M3.8's step 3 (`serve --plant hold-error`, step 4c).
     pub(crate) const HOLD_FAILS: u128 = 1 << 120;
     /// The held writes are run again by the free-space timer only: not
-    /// by a release, an `allow_cache_eviction(true)` or a pass's punch
-    /// (`serve --plant no-wake`, M3.8 step 4c).
+    /// by a release, an `allow_cache_eviction(true)`, an
+    /// `uploader_check_pending(false)` or a pass's punch (`serve --plant
+    /// no-wake`, M3.8 step 4c).
     pub(crate) const HELD_WOKEN_BY_TIMER_ONLY: u128 = 1 << 121;
 
     pub(crate) fn has(self, flag: u128) -> bool {
@@ -1914,7 +1915,7 @@ impl<D: Dir> InPlace<D> {
         if check == evict::BoundCheck::Held {
             return self.hold(id, op, space::Hold::Bound);
         }
-        if self.held_for_space(&op, check == evict::BoundCheck::Fallback) {
+        if self.held_for_space(&op, self.goes_into_reserve(check)) {
             self.held_for_space_wakes();
             return self.hold(id, op, space::Hold::FreeSpace);
         }
@@ -3539,17 +3540,20 @@ impl<D: Dir> InPlace<D> {
     /// against (M2.4, the uploader's check): every held cut is
     /// abandoned, each counted among the cuts abandoned, their copies
     /// let go, and the next cut holds the whole volume. The numbers of
-    /// the cuts abandoned, oldest first. The intent map is left as it
-    /// is: nothing new was committed, and a start that does not take up
-    /// the cut state counts what the map names against a base the
+    /// the cuts abandoned, oldest first. The intent map's base is left as
+    /// it is: nothing new was committed, and a start that does not take
+    /// up the cut state counts what the map names against a base the
     /// uploader's check will find again that the row does not match.
     ///
     /// On a `cache` volume (M3.1c, the delta rule) the next cut counts
     /// every present block and no absent one: a delta of them onto the
     /// present map's base ([`InPlace::cache_base`]), the counterpart of a
     /// whole cut. An absent block holds the base's content, so no cut
-    /// holds one.
+    /// holds one. Every region of the intent map is named until that
+    /// delta commits (M3.8, item 1, point 9:
+    /// `name_every_region_at_mismatch`, in `inplace/evict.rs`).
     pub fn abandon_all_cuts(&mut self) -> Vec<u64> {
+        self.name_every_region_at_mismatch();
         if self.cache.is_some() && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT) {
             let blocks = self.geometry.size_bytes() / skyzfs_blk::BLOCK_SIZE;
             let present = self.present_runs(0, blocks);
@@ -3977,11 +3981,14 @@ impl<D: Dir> InPlace<D> {
             .is_some_and(|state| state.release(number));
         // A release wakes the pass (M3.8, item 1, point 3): its regions
         // may be candidates now. It runs the held writes again, without
-        // the timer (point 6).
-        self.wake_pass();
+        // the timer (point 6): where it leaves no cut held while eviction
+        // is not allowed, a write the bound held goes past the bound, for
+        // no check will come (`evict.rs`, `BoundCheck::NoCheck`).
+        self.wake_pass_at_release();
         self.run_pass();
         if !self.mutants.has(Mutants::RELEASE_NOT_RETRYING)
             && !self.mutants.has(Mutants::HELD_WOKEN_BY_TIMER_ONLY)
+            && self.release_reruns_held()
         {
             self.run_held();
         }

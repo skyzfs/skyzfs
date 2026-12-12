@@ -147,6 +147,12 @@ pub(crate) struct Cache<F> {
     /// false until a check found head descending from the base. M3.8's
     /// eviction reads it.
     pub(super) eviction_allowed: bool,
+    /// Whether the uploader's check of a held cut is to come (M3.8,
+    /// step 5, the lead's ruling on #257's review): told by the upload
+    /// driver, false until it says so, and false again once it rests
+    /// for good (head not descending from the base, a base it could not
+    /// record, the lease lost). Check 4.3 reads it (`evict.rs`).
+    pub(super) check_pending: bool,
     /// The bound the volume file records (M3.8); `None`: unbounded.
     pub(super) bound: Option<crate::volume::Bound>,
     pub(crate) figures: CacheFigures,
@@ -292,6 +298,7 @@ impl<F> Cache<F> {
             header: HeaderJob::Idle,
             flush_waits: false,
             eviction_allowed: false,
+            check_pending: false,
             bound,
             figures: CacheFigures::default(),
             clock: super::evict::Clock::new(),
@@ -1030,6 +1037,30 @@ impl<D: Dir> InPlace<D> {
                 self.run_held();
             }
         }
+    }
+
+    /// Whether the uploader's check of a held cut is to come (M3.8,
+    /// step 5): the upload driver says so while it can run a check, and
+    /// says not once it rests for good. Kept in memory only, and false
+    /// at each start until the driver says so. Told it is not, the
+    /// writes held by the bound are tried again: with eviction not
+    /// allowed they go past the bound (`evict.rs`, `BoundCheck::NoCheck`).
+    pub fn uploader_check_pending(&mut self, pending: bool) {
+        if let Some(cache) = &mut self.cache {
+            cache.check_pending = pending;
+        }
+        if !pending
+            && self.unpending_reruns_held()
+            && !self.mutants.has(super::Mutants::HELD_WOKEN_BY_TIMER_ONLY)
+        {
+            self.run_held();
+        }
+    }
+
+    /// Whether the uploader's check is to come, as the driver last said;
+    /// `None` for a `complete` volume.
+    pub fn cache_check_pending(&self) -> Option<bool> {
+        self.cache.as_ref().map(|cache| cache.check_pending)
     }
 
     /// Whether a `cache` volume's eviction may go on; `None` for a
