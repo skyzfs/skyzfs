@@ -910,6 +910,11 @@ pub struct InPlace<D: Dir> {
     /// The test build's read held in the store (`hold.rs`).
     #[cfg(any(test, feature = "test-hooks"))]
     hold: hold::HoldRead,
+    /// The plant `no-wake`'s last `allow_cache_eviction(true)`, whose
+    /// timer waits 600 ms after it (`plant.rs`); `None` without the
+    /// plant.
+    #[cfg(any(test, feature = "test-hooks"))]
+    no_wake_allowed_at: Option<std::time::Instant>,
     /// The test build's kill point inside an eviction (`evict.rs`, "The
     /// kill points"); empty in a default build.
     evict_kill: evict::KillPoint,
@@ -1447,6 +1452,8 @@ impl<D: Dir> InPlace<D> {
             space: space::Space::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             hold: hold::HoldRead::Off,
+            #[cfg(any(test, feature = "test-hooks"))]
+            no_wake_allowed_at: None,
             evict_kill: evict::KillPoint::default(),
         };
         // What the instance before this one wrote by direct I/O may be
