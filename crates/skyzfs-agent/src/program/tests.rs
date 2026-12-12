@@ -5178,3 +5178,85 @@ fn run_tells_a_scrub_again_every_30_s_between_its_rounds() {
         assert!((30_000..30_000 + 250).contains(&gap), "{told:?}");
     }
 }
+
+/// `rebase` (M3.8 Q8): `--discard-local` needed, `--onto` 64
+/// hexadecimal digits, `--yes` only with `--onto`, `--skyzfsd` taken,
+/// and `--pool-exported` refused: the agent states it to `skyzfsd`
+/// itself, once it has checked. The usage names the command and its
+/// codes. Mutants: `--yes` without `--onto` let through; the operator's
+/// statement taken from the agent's command line.
+#[test]
+fn rebase_is_parsed_with_its_options() {
+    let head = "ab".repeat(32);
+    let parsed = parse(
+        &args(&format!(
+            "rebase {COMMON} --discard-local --onto {head} --yes --skyzfsd /bin/skyzfsd"
+        )),
+        false,
+    );
+    assert_eq!(
+        parsed,
+        Ok(Command::Rebase(rebase::Rebase {
+            volume: "/v".into(),
+            run: "/r".into(),
+            device: "/dev/ublkb0".into(),
+            pool: "tank".into(),
+            dir: "/d".into(),
+            onto: Some([0xab; 32]),
+            yes: true,
+            skyzfsd: "/bin/skyzfsd".into(),
+        }))
+    );
+    assert_eq!(
+        parse(&args(&format!("rebase {COMMON} --discard-local")), false),
+        Ok(Command::Rebase(rebase::Rebase {
+            volume: "/v".into(),
+            run: "/r".into(),
+            device: "/dev/ublkb0".into(),
+            pool: "tank".into(),
+            dir: "/d".into(),
+            onto: None,
+            yes: false,
+            skyzfsd: "skyzfsd".into(),
+        }))
+    );
+    for (line, says) in [
+        (format!("rebase {COMMON}"), "--discard-local"),
+        (
+            format!("rebase {COMMON} --discard-local --yes"),
+            "--yes needs --onto HEAD",
+        ),
+        (
+            format!("rebase {COMMON} --discard-local --onto abc"),
+            "not 64 hexadecimal digits",
+        ),
+        (
+            format!("rebase {COMMON} --discard-local --pool-exported"),
+            "the agent checks that the pool is exported",
+        ),
+        (
+            format!("rebase {COMMON} --discard-local --pool-exported=agent"),
+            "the agent checks that the pool is exported",
+        ),
+        (
+            format!("rebase {COMMON} --discard-local --limit-s 5"),
+            "rebase takes no option --limit-s",
+        ),
+        (
+            "rebase --volume /v --run /r --device /dev/ublkb0 --dir /d --discard-local".to_string(),
+            "--pool is needed",
+        ),
+        (
+            format!("publish {COMMON} --yes"),
+            "publish takes no option --yes",
+        ),
+    ] {
+        let why = refused(&line, false);
+        assert!(why.contains(says), "{line}: {why}");
+    }
+    assert!(USAGE.contains("skyzfs-agent rebase  --volume VOL"));
+    assert!(USAGE.contains("--pool-exported=agent"));
+    assert!(USAGE.contains("14 the pool imported"));
+    assert!(USAGE.contains("15 skyzfsd rebase refused as held"));
+    assert!(USAGE.contains("16 nothing to rebase"));
+}

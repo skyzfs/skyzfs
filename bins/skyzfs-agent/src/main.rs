@@ -55,7 +55,23 @@ fn run() -> i32 {
         Command::Zpool(asked) => zpool(&asked),
         Command::Restore(r) => restore(true, &r),
         Command::Browse(r) => restore(false, &r),
+        Command::Rebase(asked) => rebase(&asked),
     }
+}
+
+/// `rebase` (M3.8 Q8): the pool's check, then `skyzfsd rebase`
+/// ([`program::rebase`]).
+fn rebase(asked: &program::rebase::Rebase) -> i32 {
+    let mut zfs = ZfsCli::new(System, Limits::default());
+    program::rebase::rebase(
+        asked,
+        || program::volume_in(&asked.volume),
+        |dir: &Path| Store::open(dir),
+        &mut zfs,
+        &mut System,
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )
 }
 
 /// `restore` (`restore` true) or `browse`: each line of its output on
