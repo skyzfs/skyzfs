@@ -258,7 +258,8 @@ in_default() { # WORKFLOW -> one 1 or 0 per course, then the description's
     for c in cfull cfullb cfullu; do
         case " $list " in *" $c "*) printf 1 ;; *) printf 0 ;; esac
     done
-    grep -c "description: \"courses separated by spaces: $list\. Empty: the thirteen\"" "$1"
+    # Courses run by name only may follow (ckevict).
+    grep -cE "description: \"courses separated by spaces: $list\. Empty: the thirteen(\. By name: [a-z ]+)?\"" "$1"
 }
 is "the workflow's default list has cfull, cfullb and cfullu, and its description says so" "$(in_default "$WF")" 1111
 # Planted: a workflow whose default list lost one of them (each in turn),

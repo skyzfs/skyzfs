@@ -322,7 +322,7 @@ is "the courses by name" "$(grep -cE '^rec_chtags\(\) \{ ct_course chtags; \}$|^
 
 # The wiring.
 is "cut-record.sh names them by name only and sources the file" \
-    "$(grep -c '^CTAGS_NAMED="chtags chtagsc"$' "$CUT") $(grep -c '\$EVICT_NAMED \$CTAGS_NAMED \$BUSY_NAMED"; }$' "$CUT") $(grep -cE '^ALL=.*chtags' "$CUT") $(grep -c '^\. "\$HERE/cache-tags-record.sh"$' "$CUT")" \
+    "$(grep -c '^CTAGS_NAMED="chtags chtagsc"$' "$CUT") $(grep -c '\$KEVICT_NAMED \$CTAGS_NAMED \$BUSY_NAMED"; }$' "$CUT") $(grep -cE '^ALL=.*chtags' "$CUT") $(grep -c '^\. "\$HERE/cache-tags-record.sh"$' "$CUT")" \
     "1 1 0 1"
 is "... and gives them their volume" "$(grep -c '^        chtags|chtagsc) VDEV_MB=\$CT_VDEV_MB ;;$' "$CUT")" 1
 is "cache_check.py hands them to their check" \

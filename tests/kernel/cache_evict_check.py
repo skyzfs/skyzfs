@@ -98,6 +98,29 @@ else CAUGHT where one of the pins EXPECTED names for it is FAILED, and
 FAILED where none is. A FAILED pin outside EXPECTED does not catch it. WAITING where the daemon's help offers no such plant
 (plant.txt `missing`).
 
+- takeover_lifts (cevictne only, a verdict and not INFO: serve 2 serves
+  with no plant): serve 2, which takes the device over at the bound
+  (work.tsv's rescued yes) with eviction not allowed until its uploader's
+  first check, lifts the hold, as #257 (M3.8 step 5) has it: with no
+  check to come its writes go past the bound into the reserve (NoCheck),
+  so its cache_past_bound, counted from its own start, is above 0 in a
+  read of serve 2 (a poll from work.tsv's rescue_ms on, when serve 2 came
+  ready, or the statuses work, end and rest), and its last read (rest,
+  else end, else the last such poll) has cache_writes_held 0, and the
+  writer ended (no lost.txt). FAILED where the hold stays: a write held at
+  the last read, cache_past_bound 0 in every read, or the writer not
+  ended; the detail gives serve 2's poll lines (the time from rescue_ms,
+  hold, held, past_bound, upload_eviction, upload_state). Before #257 a
+  restart at the bound left upload_eviction not_told and 2 writes held
+  for over 1000 s. WAITING only while no read of serve 2 has
+  cache_past_bound or cache_writes_held. ERROR where there was no
+  take-over (the writer never held, so the plant never took the volume
+  to the bound), no rescue_ms, no read of serve 2, or serve 1's last
+  poll before rescue_ms not showing cache_hold bound with
+  cache_writes_held above 0 (the writer stalled for another reason:
+  serve 2 did not start at the bound): nothing to judge.
+  Not among the lines ctl_no_evict reads.
+
 WAITING (#254 built what the table names): a pin in the table reads
 WAITING only while what it reads is missing (NOT_BUILT: a status with no
 such key, a help with no such plant, as from a daemon_ref from before
@@ -132,7 +155,11 @@ WAITING = {
     'passes': 'the status key cache_passes (status v25, #254)',
     'pass_90': 'the status keys cache_passes and cache_evicted (status v25, #254)',
     'ctl_no_evict': 'serve --plant no-evict (#254, a test-hooks build)',
+    'takeover_lifts': 'the status keys cache_past_bound and cache_writes_held (M3.8 steps 3 and 4)',
 }
+# The keys takeover_lifts reads, and the columns of serve 2's poll lines it gives.
+TAKEOVER_KEYS = ('cache_past_bound', 'cache_writes_held')
+TAKEOVER_SAID = ('cache_hold', 'cache_writes_held', 'cache_past_bound', 'upload_eviction', 'upload_state')
 NOT_BUILT = uc.NOT_BUILT
 
 WORDS_OK = ('none', 'bound')
@@ -689,6 +716,68 @@ def rename(line, key):
     return (key,) + tuple(line[1:])
 
 
+def poll_line(r, rescue_ms):
+    """One poll of serve 2 as the detail gives it: the time from rescue_ms and TAKEOVER_SAID."""
+    return f'+{r["ms"] - rescue_ms}ms ' + ' '.join(f'{k.removeprefix("cache_")}={r.get(k, "-")}' for k in TAKEOVER_SAID)
+
+
+def judge_takeover(rows, f, work):
+    """takeover_lifts: serve 2, at the bound after the take-over, lifts the hold (#257)."""
+    key = 'takeover_lifts'
+    if work is None:
+        return key, 'ERROR', 'no work.tsv'
+    if work.get('rescued') != 'yes':
+        return key, 'ERROR', (f'no take-over: the writer was never held (stall {work.get("stall", "missing")}, '
+                              f'rescued {work.get("rescued", "missing")}), so the course never took the volume to a '
+                              'take-over at the bound and there is nothing to judge')
+    rescue_ms = number(work.get('rescue_ms'))
+    if rescue_ms is None:
+        return key, 'ERROR', f'work.tsv does not say when serve 2 came ready (rescue_ms {work.get("rescue_ms")})'
+    polls = [r for r in rows if r['ms'] >= rescue_ms]
+    statuses = [(label, f.status(label)) for label in ('work', 'end', 'rest') if f.status(label) is not None]
+    reads = [(f'poll +{r["ms"] - rescue_ms}ms', r) for r in polls] + statuses
+    if not reads:
+        return key, 'ERROR', f'no read of serve 2: no poll from rescue_ms {rescue_ms} on, no status work, end or rest'
+    if not any(all(k in st for k in TAKEOVER_KEYS) for _, st in reads):
+        return key, NOT_BUILT, f'no read of serve 2 has {" and ".join(TAKEOVER_KEYS)}'
+    # The case: serve 1 killed with writes held by the bound. Its status file stays until serve 2's first write,
+    # so its last poll before rescue_ms is its last word.
+    before = [r for r in rows if r['ms'] < rescue_ms]
+    if not before:
+        return key, 'ERROR', f'no poll of serve 1 before rescue_ms {rescue_ms}: whether it was at the bound is unknown'
+    s1 = before[-1]
+    s1_held = number(s1.get('cache_writes_held'))
+    if s1.get('cache_hold') != 'bound' or not s1_held:
+        return key, 'ERROR', (f'serve 1\'s last poll before the take-over ({rescue_ms - s1["ms"]} ms before '
+                              f'rescue_ms): cache_hold {s1.get("cache_hold", "missing")}, cache_writes_held '
+                              f'{s1.get("cache_writes_held", "missing")}, not writes held by the bound: the writer '
+                              'stalled for another reason, the rig did not reach the case, nothing to judge')
+    past = [(w, number(st.get('cache_past_bound'))) for w, st in reads if 'cache_past_bound' in st]
+    most = max((v for _, v in past if v is not None), default=0)
+    last = next(((label, st) for label, st in statuses[::-1] if label in ('rest', 'end')), None)
+    if last is None:
+        last = reads[len(polls) - 1] if polls else statuses[-1]
+    held = last[1].get('cache_writes_held', 'missing')
+    wrong = []
+    if held != '0':
+        wrong.append(f'{last[0]}: cache_writes_held {held} (cache_hold {last[1].get("cache_hold", "-")}), the hold '
+                     'stayed')
+    if most <= 0:
+        wrong.append(f'cache_past_bound 0 in every read of serve 2 ({len(past)}): no write went past the bound')
+    lost = f.text('lost.txt')
+    if lost is not None:
+        wrong.append(f'the writer did not end: {cc.flat(lost)}')
+    upload = last[1].get('upload_eviction', '-')
+    if wrong:
+        shown = polls if len(polls) <= 8 else polls[:3] + polls[-5:]
+        return key, 'FAILED', ('serve 2 took over at the bound and did not lift the hold: ' + '; '.join(wrong)
+                               + f'; upload_eviction {upload} at the last read; serve 2\'s polls ({len(polls)}): '
+                               + ' | '.join(poll_line(r, rescue_ms) for r in shown))
+    return key, 'ok', (f'serve 2 lifted the hold: cache_past_bound {most} (past the bound into the reserve, no check '
+                       f'to come), cache_writes_held 0 at {last[0]}, upload_eviction {upload}, '
+                       f'{len(polls)} polls of serve 2')
+
+
 def judge_control(kind, lines):
     """The control's line from the pins judged under the plant."""
     key = CTL[kind]
@@ -733,6 +822,8 @@ def judge(name, rdir, rep, waiting=None):
     for key, verdict, detail in lines.lines:
         rep.put(key, 'ERROR' if verdict == 'ERROR' else 'INFO', f'(under --plant {kind}) {verdict}: {cc.flat(detail)}')
     out.put(*judge_control(kind, lines))
+    # Serve 2 has no plant: its pin is a verdict.
+    out.put(*judge_takeover(f.poll(), f, f.work()))
 
 
 def main():

@@ -126,20 +126,24 @@ work_with() { # HANG_FROM RESCUE(yes|no) STALL_S WORK_S
         echo "rc $rc" >> "$T/w/calls"
     ) > "$T/w/out" 2>&1
     printf '%s|%s\n' "$(tr '\n' ' ' < "$T/w/calls" 2>/dev/null)" \
-        "$(awk -F'\t' '$1 ~ /^(ended|stall|rescued|rc|first)$/ { printf "%s=%s ", $1, ($1 == "stall" && $2 != "none" ? "N" : $2) }' "$T/w/e/work.tsv")"
+        "$(awk -F'\t' '$1 ~ /^(ended|stall|rescued|rc|first|rescue_ms)$/ { printf "%s=%s ", $1, ($1 ~ /^(stall|rescue_ms)$/ && $2 != "none" ? "N" : $2) }' "$T/w/e/work.tsv")"
 }
-is "a writer that ends: work.tsv says so, no rescue" "$(work_with 99 yes 5 60)" "rc 0 |rc=0 ended=yes stall=none rescued=no first=3 "
+is "a writer that ends: work.tsv says so, no rescue" "$(work_with 99 yes 5 60)" "rc 0 |rc=0 ended=yes stall=none rescued=no first=3 rescue_ms=none "
 is "... each write's digest kept, the files rewritten in turn" \
     "$(cut -f1,3 "$T/w/e/files.tsv" | tr '\t\n' ': ')" "e1:1 e2:2 e3:3 e4:4 e5:5 e6:6 "
 is "... and each digest is the file's" \
     "$(cd "$T/w/mnt" && sha256sum e3 | cut -d' ' -f1)" "$(awk -F'\t' '$1 == "e3" { print $2 }' "$T/w/e/files.tsv")"
 is "a writer held: rescued once, and work.tsv says when" "$(work_with 2 yes 1 60)" \
-    "rescue rc 0 |rc=0 ended=yes stall=N rescued=yes first=3 "
+    "rescue rc 0 |rc=0 ended=yes stall=N rescued=yes first=3 rescue_ms=N "
 is "a writer held for good: a verdict, lost.txt, and the course ends" "$(work_with 2 no 1 4)" \
-    "rescue verdict workload rc 1 |rc=none ended=limit stall=N rescued=yes first=3 "
+    "rescue verdict workload rc 1 |rc=none ended=limit stall=N rescued=yes first=3 rescue_ms=N "
 is "... lost.txt says why" "$(grep -c 'had not ended 4 s on' "$T/w/e/lost.txt")" 1
 
 is "... and the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $2 ~ /^[0-9]{13}$/' "$T/w/e/work.tsv" | wc -l)" 1
+is "... and when serve 2 came ready, after the writer's start" \
+    "$(awk -F'\t' '$1 == "start_ms" { s = $2 } $1 == "rescue_ms" && $2 ~ /^[0-9]{13}$/ && $2 >= s { n++ } END { print n + 0 }' "$T/w/e/work.tsv")" 1
+is "the time serve 2 came ready is taken after the rescue, before the writer is watched again" \
+    "$(body_of evict_work | grep -cE '^ *evict_rescue; rescue_ms=\$\(evict_now\)$')" 1
 
 # The time owes nothing to date(1): a date that prints the time as uutils'
 # date 0.9.0 to 0.12.0 does in the first 100 ms of a second (0.0691 s as
