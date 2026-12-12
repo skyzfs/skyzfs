@@ -448,6 +448,7 @@ mod socket {
                 Request::Retire(r) => format!("retire {}", r.name),
                 Request::Read(r) => format!("read {}", r.offset),
                 Request::Volume => "volume".to_string(),
+                Request::Scrub(_) => "scrub".to_string(),
             };
             if let Ok(mut names) = asked.lock() {
                 names.push(name.clone());
@@ -1663,6 +1664,29 @@ mod uploader {
             handler(&read(8192, 3 * 4096), Vec::new()),
             Reply::Data(pattern(2, 3))
         );
+    }
+
+    /// `scrub` (M3.8, step 6) is refused `malformed` by either handler,
+    /// as a daemon that does not know the verb refuses it: the store does
+    /// not pass a scrub's misses through, and the agent reads any refusal
+    /// so. Mutant: `scrub` answered as taken, or `no-upload` without an
+    /// uploader.
+    #[test]
+    fn a_scrub_is_refused_as_not_passed_through() {
+        let (tx, _rx) = mpsc::channel(handler::INBOX);
+        let uploading = handler::uploader(A, tx, served(answered_desk()), no_snapshots, LIMIT)
+            .expect("a handler");
+        let refusing = handler::no_upload("none".into(), served(answered_desk()), LIMIT);
+        for mut handler in [uploading, refusing] {
+            for running in [true, false] {
+                match handler(&Request::Scrub(running), Vec::new()) {
+                    Reply::Refused(Code::Malformed, why) => {
+                        assert!(why.contains("pass-through is not built"), "{why}")
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
     }
 
     /// `read` answers the store's bytes from the desk, on either handler;

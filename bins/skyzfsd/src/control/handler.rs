@@ -21,7 +21,12 @@
 //! answers with or without an uploader ([`Served`]): `read` is asked at
 //! the store's desk as `cuts` is ([`Desk::read_now`]), and `volume` is
 //! what the daemon serves, known at its start. A daemon with no uploader
-//! refuses every other request `no-upload`.
+//! refuses every other request `no-upload`, but `scrub`.
+//!
+//! `scrub` (M3.8, step 6) is refused `malformed` with or without an
+//! uploader, as a daemon that does not know the verb refuses it: the
+//! pass-through of a scrub's misses (the M3 notes' N3) is the store's,
+//! a later package.
 
 use std::future::Future;
 use std::io;
@@ -70,6 +75,7 @@ pub fn no_upload(why: String, served: Served, limit: Duration) -> Handler {
     let runtime = crate::upload::runtime().map_err(|e| format!("the channel's runtime: {e}"));
     Box::new(move |request: &Request, _: Vec<u8>| match request {
         Request::Volume => Reply::Volume(volume),
+        Request::Scrub(_) => not_passed(),
         Request::Read(range) => match &runtime {
             Ok(runtime) => {
                 let waiter = Waiter {
@@ -259,7 +265,22 @@ fn answer<R: RefStore>(
         }
         Request::Read(range) => read(waiter, desk, volume, *range)?,
         Request::Volume => Reply::Volume(*volume),
+        Request::Scrub(_) => not_passed(),
     })
+}
+
+/// The answer to `scrub` (M3.8, step 6): refused `malformed`, as a
+/// daemon that does not know the verb answers it, with or without an
+/// uploader. The pass-through of a scrub's misses (N3) is the store's,
+/// a later package; the agent reads the refusal as "not passed through"
+/// and its scrub reads through the cache.
+fn not_passed() -> Reply {
+    Reply::Refused(
+        Code::Malformed,
+        "`scrub` is not taken by this daemon: it does not pass a scrub's misses through \
+         (M3.8: the store's pass-through is not built), so a scrub reads through the cache"
+            .into(),
+    )
 }
 
 /// The volume's bytes in `range`, read at the desk on the store's queue

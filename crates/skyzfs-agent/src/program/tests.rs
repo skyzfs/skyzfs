@@ -29,6 +29,7 @@ fn run() -> Run {
         dir: "/d".into(),
         limit: LIMIT_DEFAULT,
         expiry: None,
+        scrub_every: None,
         hooks: Hooks::default(),
     }
 }
@@ -4905,4 +4906,232 @@ fn restore_takes_its_kill_points_keep_on_failure_and_undo_done_as_test_hooks() {
             other => panic!("{hook}: {other:?}"),
         }
     }
+}
+
+/// `run --scrub-every-s` sets the period of the agent's own scrub; no
+/// other command takes it. Mutants: the option dropped, taken by
+/// `publish`.
+#[test]
+fn run_takes_the_period_of_its_own_scrub() {
+    assert_eq!(
+        parse(&args(&format!("run {COMMON} --scrub-every-s 86400")), false),
+        Ok(Command::Run {
+            run: Run {
+                scrub_every: Some(Duration::from_secs(86_400)),
+                ..run()
+            },
+            every: EVERY_DEFAULT,
+            kept: Kept::default(),
+        })
+    );
+    assert!(
+        refused(&format!("publish {COMMON} --scrub-every-s 5"), false)
+            .contains("publish takes no option --scrub-every-s")
+    );
+    assert!(refused(&format!("run {COMMON} --scrub-every-s 0"), false).contains("at least 1"));
+    let agent = configured(
+        agent_on(&World::new(Mode::Idle), NoStatus, &MemKeep::default()),
+        &Run {
+            scrub_every: Some(Duration::from_secs(9)),
+            ..run()
+        },
+    );
+    assert_eq!(agent.scrub_every(), Some(Duration::from_secs(9)));
+}
+
+/// A daemon with no status, for a test that needs none of the world's.
+struct NoStatus;
+
+impl Daemon for NoStatus {
+    fn ask(&mut self, _: &Request, _: &[u8]) -> io::Result<Reply> {
+        Err(io::Error::new(io::ErrorKind::NotFound, "no daemon"))
+    }
+    fn device(&mut self) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::NotFound, "no device"))
+    }
+    fn failure(&mut self) -> io::Result<Option<Noted>> {
+        Ok(None)
+    }
+}
+
+/// `zpool` takes the volume, the run directory and the pool, then `--`
+/// and one of the barred commands with arguments that name the pool.
+/// Mutants: a command not barred taken; arguments not naming the pool
+/// taken; the words after `--` read as options.
+#[test]
+fn zpool_is_parsed_with_its_command_after_a_double_dash() {
+    for command in Barred::ALL {
+        let line = format!(
+            "zpool --volume /v --run /r --pool tank -- {} -f tank --x",
+            command.word()
+        );
+        assert_eq!(
+            parse(&args(&line), false),
+            Ok(Command::Zpool(Zpool {
+                volume: "/v".into(),
+                run: "/r".into(),
+                pool: "tank".into(),
+                command,
+                args: vec!["-f".into(), "tank".into(), "--x".into()],
+            })),
+            "{line}"
+        );
+    }
+    let rows = [
+        (
+            "zpool --volume /v --run /r --pool tank",
+            "needs `-- COMMAND",
+        ),
+        (
+            "zpool --volume /v --run /r --pool tank --",
+            "needs `-- COMMAND",
+        ),
+        (
+            "zpool --volume /v --run /r --pool tank -- status tank",
+            "\"status\" is not one of the commands barred",
+        ),
+        (
+            "zpool --volume /v --run /r --pool tank -- scrub other",
+            "do not name the pool \"tank\"",
+        ),
+        ("zpool --run /r --pool tank -- scrub tank", "--volume"),
+        (
+            "zpool --volume /v --run /r --pool tank --dir /d -- scrub tank",
+            "zpool takes no option --dir",
+        ),
+    ];
+    for (line, why) in rows {
+        let got = refused(line, false);
+        assert!(got.contains(why), "{line:?}: {got}");
+    }
+    assert!(USAGE.contains("skyzfs-agent zpool "));
+    assert!(USAGE.contains("13 refused"));
+}
+
+/// `zpool` runs the person's command where no write is held, and is
+/// refused with 13 and the reason while one is (M3.8, step 6). Mutants:
+/// the refusal's code 1; the command run during the hold.
+#[test]
+fn zpool_is_refused_with_13_during_a_hold() {
+    use crate::hold::{Held, Hold, Shown};
+    let world = World::new(Mode::Idle);
+    world.borrow_mut().status = Some(Shown {
+        cache: true,
+        held: Some(Held {
+            writes: 1,
+            oldest_ms: 70_000,
+            hold: Hold::Bound,
+        }),
+    });
+    let asked = Zpool {
+        volume: "/v".into(),
+        run: "/r".into(),
+        pool: POOL.into(),
+        command: Barred::Clear,
+        args: vec![POOL.into()],
+    };
+    let mut err = Shared::default();
+    let code = zpool(
+        &mut FakeZfs(world.clone()),
+        &mut FakeDaemon(world.clone()),
+        &asked,
+        &mut err,
+    );
+    assert_eq!(code, exit::BARRED);
+    assert_eq!(exit::BARRED, 13);
+    let said = err.text();
+    assert!(
+        said.starts_with("skyzfs-agent: `zpool clear` on tank is barred: "),
+        "{said}"
+    );
+    assert!(world.borrow().barred.is_empty());
+    world.borrow_mut().hold_ends_at = Some(0);
+    let mut err = Shared::default();
+    let code = zpool(
+        &mut FakeZfs(world.clone()),
+        &mut FakeDaemon(world.clone()),
+        &asked,
+        &mut err,
+    );
+    assert_eq!((code, err.text().as_str()), (exit::PUBLISHED, ""));
+    assert_eq!(world.borrow().barred.len(), 1);
+}
+
+/// `run`'s watch says a hold at 60 s and at 240 s, from the status as
+/// read; an unread status says nothing and keeps what was told. Mutant:
+/// an unread status taken as the hold's end (60 s told again).
+#[test]
+fn the_watch_reports_a_hold_at_60_and_240_seconds() {
+    use crate::hold::{Held, Hold, Shown};
+    let shown = |oldest_ms| {
+        Ok(Some(Shown {
+            cache: true,
+            held: Some(Held {
+                writes: 2,
+                oldest_ms,
+                hold: Hold::Enospc,
+            }),
+        }))
+    };
+    let mut reports = Reports::default();
+    assert_eq!(held_report("tank", shown(30_000), &mut reports), None);
+    let line = held_report("tank", shown(60_500), &mut reports).expect("60 s");
+    assert!(
+        line.starts_with("skyzfs-agent: held tank after_s=60 writes=2 oldest_s=60 hold=enospc"),
+        "{line}"
+    );
+    let unread = Err(io::Error::new(io::ErrorKind::InvalidData, "torn"));
+    assert_eq!(held_report("tank", unread, &mut reports), None);
+    assert_eq!(held_report("tank", shown(61_000), &mut reports), None);
+    let line = held_report("tank", shown(240_000), &mut reports).expect("240 s");
+    assert!(line.contains(" after_s=240 "), "{line}");
+    assert_eq!(held_report("tank", Ok(None), &mut reports), None);
+}
+
+/// A round of `run` on a `cache` volume sets the periodic scrub off and
+/// says so, and with `--scrub-every-s` begins the agent's own scrub once
+/// the hold ends, saying first why it waits; the round line is as
+/// before. Mutants: the care not taken in `run`; its words not said.
+#[test]
+fn a_round_on_a_cache_volume_tends_the_scrub() {
+    use crate::hold::{Held, Hold, Shown};
+    let world = World::new(Mode::Busy);
+    world.borrow_mut().status = Some(Shown {
+        cache: true,
+        held: Some(Held {
+            writes: 4,
+            oldest_ms: 2_000,
+            hold: Hold::Bound,
+        }),
+    });
+    world.borrow_mut().hold_ends_at = Some(crate::engine::fake::EPOCH_MS + 3_000);
+    let keep = MemKeep::default();
+    let mut agent = agent_on(&world, FakeDaemon(world.clone()), &keep)
+        .with_scrub_every(Duration::from_secs(24 * 3600));
+    let start = mono(&world);
+    let (code, out, err) = scheduled(
+        &mut agent,
+        Duration::from_secs(60),
+        &mut until(&world, start + 90_000),
+    );
+    assert_eq!(code, exit::PUBLISHED, "{out}{err}");
+    let lines: Vec<&str> = err.lines().collect();
+    assert!(
+        lines[0].starts_with(
+            "skyzfs-agent: round 1: the agent's own scrub of tank waits for the hold's end: "
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        lines[1], "skyzfs-agent: round 1: the agent's own scrub of tank begun (waited_ms=3000)",
+        "{err}"
+    );
+    assert!(
+        lines[2].starts_with("skyzfs-agent: round 2: the periodic scrub of tank is off"),
+        "{err}"
+    );
+    assert_eq!(lines.len(), 3, "{err}");
+    assert_eq!(rounds(&out).len(), 2, "{out}");
+    assert!(rounds(&out).iter().all(|r| r.contains(" ok ")), "{out}");
+    assert_eq!(world.borrow().barred.len(), 1);
 }

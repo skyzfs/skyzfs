@@ -6,10 +6,10 @@
 //! ([`skyzfs_control::socket_path`]), asked with [`skyzfs_control::ask`]: one deadline for each
 //! request, [`skyzfs_control::ASK_LIMIT`] by default. The device is the
 //! volume's `/dev/ublkbN`, as `skyzfsd serve` prints it (`ready
-//! /dev/ublkbN`): the agent links nothing of the daemon and does not read
-//! its status file, so it is given the path. Its device number is read
-//! at each call, since the daemon may have been restarted on another
-//! device.
+//! /dev/ublkbN`): the agent links nothing of the daemon, and reads of its
+//! status file only the holds' fields ([`crate::hold`]), so it is given
+//! the path. Its device number is read at each call, since the daemon
+//! may have been restarted on another device.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -81,6 +81,23 @@ impl<H: Host> Daemon for DaemonSocket<H> {
             )
         })?;
         Ok((stored.boot == boot).then_some(Noted::Failed(stored.failure)))
+    }
+
+    /// The status is [`crate::hold::STATUS`] beside the socket, read at
+    /// each call ([`crate::hold::decode`]).
+    fn status(&mut self) -> io::Result<Option<crate::hold::Shown>> {
+        let path = self.socket.with_file_name(crate::hold::STATUS);
+        let bytes = match self.host.read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        crate::hold::decode(&bytes).map_err(|why| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {why}", path.display()),
+            )
+        })
     }
 }
 
