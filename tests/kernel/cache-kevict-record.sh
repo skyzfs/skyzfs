@@ -48,10 +48,12 @@
 #    holds), every file the writer wrote and the seed's last snapshot's
 #    files read back, `zpool status -p`, the export.
 # 6. The control's round (ctl): as a round, with `--plant punch-first
-#    --kill-at-evict punch:1`. The restart is left serving for end().
+#    --kill-at-evict punch:1`, and its restart under `--plant no-evict`
+#    (its own first pass would otherwise evict the punched chunk again
+#    before the named read). The restart is left serving for end().
 #
 # Where the daemon's help offers no `--kill-at-evict` or no
-# `--plant punch-first`, the course records it (hooks.txt) and runs
+# `--plant punch-first` or `no-evict`, the course records it (hooks.txt) and runs
 # nothing: its lines wait.
 #
 # Its files are in DIR/k:
@@ -65,7 +67,8 @@
 #   ended: hook, early (before it was ready, by the hook) or rig, and
 #   the second it ended after the trigger began), L-armed.log (the armed
 #   serve's standard error), L-trigger.rc, L-start.txt (the restart's
-#   status once ready), L-named.tsv and L-named.rc, L-read.tsv and
+#   status once ready), L-prenamed.txt (its status just before the
+#   named read), L-named.tsv and L-named.rc, L-read.tsv and
 #   L-read.rc, L-after.txt, L-restart.log;
 # - pool: ro-import.rc, digests.tsv (NAME WANT GOT), seed-snap.txt,
 #   seed-want.sha256, seed-read.sha256, pool-status.txt;
@@ -81,6 +84,9 @@
 KEV_KILL_OPT=--kill-at-evict
 KEV_PLANT_OPT=--plant
 KEV_PLANT=punch-first
+# The control's restart serves with this plant: no pass of its own may
+# evict the punched chunk again before the rig reads it.
+KEV_RESTART_PLANT=no-evict
 # The hook's line on standard error, up to the point: then `P:N: what`.
 KEV_HOOK_LINE='skyzfsd: test hook --kill-at-evict: killed '
 # The points, in N1's order; the control's round is ctl, at punch.
@@ -131,9 +137,12 @@ kev_hooks_known() {
     if ! grep -qE -- "${KEV_KILL_OPT} mark:N\|page:N\|sync:N\|punch:N" "$CDIR/help.txt"; then
         echo "missing $KEV_KILL_OPT" > "$CDIR/hooks.txt"; return 1
     fi
-    if ! grep -qE -- "${KEV_PLANT_OPT}[^]]*(^|[^a-z-])${KEV_PLANT}([^a-z-]|$)" "$CDIR/help.txt"; then
-        echo "missing $KEV_PLANT_OPT $KEV_PLANT" > "$CDIR/hooks.txt"; return 1
-    fi
+    local p
+    for p in "$KEV_PLANT" "$KEV_RESTART_PLANT"; do
+        if ! grep -qE -- "${KEV_PLANT_OPT}[^]]*(^|[^a-z-])${p}([^a-z-]|$)" "$CDIR/help.txt"; then
+            echo "missing $KEV_PLANT_OPT $p" > "$CDIR/hooks.txt"; return 1
+        fi
+    done
     echo ok > "$CDIR/hooks.txt"
 }
 # Every free block of the seed's pool written with initialize's pattern.
@@ -311,8 +320,16 @@ kev_round() {
     # are the kernel's to hand it.
     KEV_K=$((KEV_K + 1))
     SERVE_ARGS=()
+    # The control's restart under no-evict: its first pass (the bits
+    # clear, the hand at slot 0, the image still past 95 % since the
+    # batch's clear never reached the disk) would evict the punched chunk
+    # again and fetch it whole before the named read (#255's review, B2).
+    [ -z "$plant" ] || SERVE_ARGS=("$KEV_PLANT_OPT" "$KEV_RESTART_PLANT")
     serve_start "$KEV_K"
     cp "$RDIR/status-start-$KEV_K.txt" "$CDIR/$label-start.txt"
+    # cache_evicted just before the named read: the control counts only
+    # where it is 0.
+    timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$CDIR/$label-prenamed.txt" 2>&1 || true
     # The chunks the hook named first, before the restart's own passes
     # can come to them.
     read -r -a named <<< "$(kev_named "$CDIR/$label-armed.log")"

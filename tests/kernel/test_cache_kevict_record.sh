@@ -53,13 +53,14 @@ is "the rig reads the hook's lines as the daemon writes them" \
 # The hooks offered, against the help the daemon's source prints.
 mkdir -p "$T/h/k"
 sed -n '/^pub const HOOKS_USAGE: &str = "/,/";$/p' "$CLI" > "$T/h/usage"
-for v in full nokill noplant; do
+for v in full nokill noplant nonoevict; do
     {
         echo "usage: skyzfsd create ..."
         case $v in
             full) cat "$T/h/usage" ;;
             nokill) grep -v -- '--kill-at-evict' "$T/h/usage" ;;
             noplant) sed 's/|punch-first\]/]/' "$T/h/usage" ;;
+            nonoevict) sed 's/|no-evict|/|/' "$T/h/usage" ;;
         esac
     } > "$T/h/help-$v"
     printf '#!/bin/sh\ncat %s\n' "$T/h/help-$v" > "$T/h/skyzfsd-$v"; chmod +x "$T/h/skyzfsd-$v"
@@ -68,6 +69,7 @@ done
 is "the source's help offers both hooks" "$(cat "$T/h/got-full")" "0 ok"
 is "a help with no --kill-at-evict: the course waits" "$(cat "$T/h/got-nokill")" "1 missing --kill-at-evict"
 is "a help with no punch-first: the course waits" "$(cat "$T/h/got-noplant")" "1 missing --plant punch-first"
+is "a help with no no-evict (the control's restart): the course waits" "$(cat "$T/h/got-nonoevict")" "1 missing --plant no-evict"
 is "the source's help has the plant and the kill points" \
     "$(grep -c 'punch-first' "$T/h/usage")$(grep -c 'kill-at-evict mark:N|page:N|sync:N|punch:N' "$T/h/usage")" 11
 
@@ -113,6 +115,10 @@ is "a daemon without the hooks: the course records it and runs nothing" "$(cat "
 # A round, against a fake daemon: the armed serve is killed by its hook
 # while the trigger reads, and the restart serves; the files the check reads.
 mkdir -p "$T/r/k" "$T/r/bin"
+# The plants' line as the daemon's source says it (serve.rs), not the
+# check's constant (#255's review, B1).
+PLANTED=$(sed -n 's/.*"\(skyzfsd: test hook --plant {name}: planted[^"\\]*\)\\n".*/\1/p' "$HERE/../../bins/skyzfsd/src/serve.rs" | head -n 1)
+is "the daemon's source says a plant's line" "$(grep -c ', the store breaks this rule on purpose$' <<< "$PLANTED")" 1
 cat > "$T/r/bin/skyzfsd" <<EOF
 #!/bin/bash
 case "\$1" in
@@ -120,7 +126,7 @@ case "\$1" in
     serve)
         if [[ " \$* " == *" --kill-at-evict punch:1 "* ]]; then
             echo "skyzfsd: serving device 0 (taken over)" >&2
-            [[ " \$* " != *" --plant punch-first "* ]] || echo "skyzfsd: test hook --plant punch-first: planted" >&2
+            [[ " \$* " != *" --plant punch-first "* ]] || echo "${PLANTED/\{name\}/punch-first}" >&2
             echo "skyzfsd: test hook --kill-at-evict: killed punch:1: eviction 1 punched chunk 7" >&2
             kill -9 \$\$
         fi
@@ -141,8 +147,10 @@ chmod +x "$T/r/bin/skyzfsd"
 is "the armed serve killed by its hook before ready: early, status 137, the plant's and the hook's lines kept" \
     "$(cut -f1,2 "$T/r/k/ctl-kill.tsv" | tr '\t' ' ')|$(grep -c 'planted' "$T/r/k/ctl-armed.log")$(grep -c 'killed punch:1' "$T/r/k/ctl-armed.log")" \
     "137 early|11"
-is "the restart with no hook, then the named chunk first, the whole device, the eviction awaited" \
-    "$(tr '\n' '|' < "$T/r/calls")" "start 6 |read ctl-named 7|read ctl-read|until ctl-after.txt cache_evicted 1 $(cd "$HERE" && (load; echo "$KEV_EVICT_S"))|"
+is "the control's restart under no-evict; its status before the named read kept" \
+    "$(grep -c '^cache_evicted 2$' "$T/r/k/ctl-prenamed.txt")" 1
+is "the restart with no hook (no-evict for the control), then the named chunk first, the whole device, the eviction awaited" \
+    "$(tr '\n' '|' < "$T/r/calls")" "start 6 --plant no-evict|read ctl-named 7|read ctl-read|until ctl-after.txt cache_evicted 1 $(cd "$HERE" && (load; echo "$KEV_EVICT_S"))|"
 is "the round recorded with its point and plant; no trigger after an early end; KEV_K counts both serves" \
     "$(cat "$T/r/k/rounds.tsv" | tr '\t' ' ')|$(cat "$T/r/k/ctl-trigger.rc")|$(cat "$T/r/k-after")|$([ -e "$T/r/k/ctl-after.txt" ] && echo after)" \
     "ctl punch punch-first|none|6|after"
@@ -162,6 +170,10 @@ chmod +x "$T/r/bin/skyzfsd-dies"
 ) 2> /dev/null
 is "an armed serve that dies with no hook's line: the round's daemon_ready verdict, and the rig's error" \
     "$(cut -f1 "$T/r2/k/verdicts.tsv")|$(grep -c 'with no line of its hook' "$T/rig-error.txt")" "sync_daemon_ready|1"
+
+is "only the control's restart is under no-evict, and it is set before the restart" \
+    "$(body_of kev_round | grep -nE '^    (\[ -z "\$plant" \] \|\| SERVE_ARGS=\("\$KEV_PLANT_OPT" "\$KEV_RESTART_PLANT"\)|serve_start "\$KEV_K")$' | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "[ serve_start "
 
 # The clock: bash's, not date(1).
 is "the times come from EPOCHREALTIME, never a command date" \

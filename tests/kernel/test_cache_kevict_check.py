@@ -32,6 +32,20 @@ config:
 
 errors: No known data errors
 """
+
+
+def daemon_plant_line(name):
+    """The line the daemon says for `--plant NAME`, from its source
+    (bins/skyzfsd/src/serve.rs), not from the check's constant."""
+    import re
+    with open(os.path.join(HERE, '..', '..', 'bins', 'skyzfsd', 'src', 'serve.rs')) as fh:
+        src = fh.read()
+    m = re.search(r'"(skyzfsd: test hook --plant \{name\}: planted[^"\\]*)\\n"', src)
+    if not m:
+        raise AssertionError('serve.rs says no line for a plant')
+    return m.group(1).replace('{name}', name)
+
+
 LINES = {
     'mark': 'mark:1: eviction 1 cleared the marks of chunks [2, 3] in memory, before the map\'s pages are written',
     'page': 'page:1: eviction 1 wrote the map\'s pages, before the map\'s sync',
@@ -95,7 +109,7 @@ class Recording:
         w(f'{label}-kill.tsv', '137\thook\t812\n')
         log = 'skyzfsd: serving device 0 (taken over)\n'
         if plant:
-            log += kc.PLANT_LINE + '\n'
+            log += daemon_plant_line(kc.PLANT) + '\n'
         w(f'{label}-armed.log', log + kc.HOOK_LINE + LINES[point] + '\n')
         w(f'{label}-start.txt', status(cache_evicted=0))
         named = kc.named_in(kc.HOOK_LINE + LINES[point])
@@ -105,6 +119,11 @@ class Recording:
         w(f'{label}-read.rc', '0\n')
         w(f'{label}-after.txt', status())
         w(f'{label}-trigger.rc', '0\n')
+        w(f'{label}-prenamed.txt', status(cache_evicted=0))
+        restart = 'skyzfsd: serving device 0 (taken over)\n'
+        if plant:
+            restart += daemon_plant_line(kc.RESTART_PLANT) + '\n'
+        w(f'{label}-restart.log', restart)
 
     def write(self, name, text):
         with open(os.path.join(self.k, name), 'w') as fh:
@@ -331,6 +350,12 @@ class Check(unittest.TestCase):
         self.r.write('digests.tsv', 'k1\t' + 'b' * 64 + '\tunreadable\nk2\t' + 'c' * 64 + '\t' + 'c' * 64 + '\n')
         self.assertLine('pool_files', 'FAILED')
 
+    def test_a_digest_row_whose_want_is_not_the_writers_is_the_rigs(self):
+        # Codex on 4c28d4f (P2): GOT is held against files.tsv, not
+        # against the row's own WANT.
+        self.r.write('digests.tsv', 'k1\t' + 'e' * 64 + '\t' + 'e' * 64 + '\nk2\t' + 'c' * 64 + '\t' + 'c' * 64 + '\n')
+        self.assertLine('rig_error', 'ERROR')
+
     def test_a_file_missing_from_the_digests_fails(self):
         self.r.write('digests.tsv', 'k1\t' + 'b' * 64 + '\t' + 'b' * 64 + '\n')
         self.assertLine('pool_files', 'FAILED')
@@ -364,6 +389,72 @@ class Check(unittest.TestCase):
         self.r.write('ctl-named.tsv', read_text([2]))
         self.r.write('ctl-read.rc', '124\n')
         self.assertLine('ctl_punch_first', 'ERROR')
+
+    # #255's review, B1: the daemon's own line, with its words after
+    # `planted`, is the plant's.
+    def test_the_plants_line_is_matched_as_the_daemon_says_it(self):
+        line = daemon_plant_line(kc.PLANT)
+        self.assertTrue(line.startswith(kc.PLANT_LINE) and line != kc.PLANT_LINE, line)
+        self.assertTrue(daemon_plant_line(kc.RESTART_PLANT).startswith(kc.RESTART_PLANT_LINE))
+        self.assertLine('ctl_planted', 'ok')
+
+    def test_a_plant_line_of_another_plant_is_not_the_plants(self):
+        self.r.write('ctl-armed.log', daemon_plant_line('no-wake') + '\n' + kc.HOOK_LINE + LINES['punch'] + '\n')
+        self.assertLine('ctl_punch_first', 'ERROR')
+
+    # B2: the restart under no-evict, nothing evicted before the named read.
+    def test_a_control_restart_not_under_no_evict_is_the_rigs(self):
+        self.r.write('ctl-restart.log', 'skyzfsd: serving device 0 (taken over)\n')
+        self.assertLine('ctl_punch_first', 'ERROR')
+
+    def test_a_control_restart_that_evicted_before_the_named_read_is_the_rigs(self):
+        self.r.write('ctl-prenamed.txt', status(cache_evicted=3))
+        self.assertLine('ctl_punch_first', 'ERROR')
+
+    def test_a_control_with_no_status_before_the_named_read_is_the_rigs(self):
+        self.r.remove('ctl-prenamed.txt')
+        self.assertLine('ctl_punch_first', 'ERROR')
+
+    # B3 and Codex's P1: a read with no status or cut by its limit is no
+    # evidence, never a catch.
+    def test_a_control_whose_named_read_was_cut_is_the_rigs(self):
+        self.r.write('ctl-named.tsv', read_text([2]))
+        for rc in ('124\n', None, '2\n'):
+            if rc is None:
+                self.r.remove('ctl-named.rc')
+            else:
+                self.r.write('ctl-named.rc', rc)
+            got, code = self.assertLine('ctl_punch_first', 'ERROR')
+            self.assertEqual((got['ctl_named'], code), ('INFO', 2), rc)
+
+    def test_a_control_whose_whole_read_has_no_status_is_the_rigs(self):
+        self.r.write('ctl-named.tsv', read_text([2]))
+        self.r.remove('ctl-read.rc')
+        self.assertLine('ctl_punch_first', 'ERROR')
+
+    def test_a_named_read_cut_by_its_limit_is_the_rigs_not_a_failure(self):
+        self.r.write('punch-named.rc', '124\n')
+        self.assertLine('punch_named', 'ERROR')
+
+    def test_a_whole_read_with_no_status_is_the_rigs_not_a_failure(self):
+        self.r.remove('sync-read.rc')
+        got, _ = self.assertLine('sync_blocks', 'ERROR')
+        self.assertEqual(got['sync_zeros'], 'ERROR')
+
+    def test_zeros_in_a_read_cut_by_its_limit_are_the_rigs(self):
+        self.r.write('mark-read.tsv', read_text([0, 1, 2, (3, sha(3, 'e'))], zeros={3: 1}))
+        self.r.write('mark-read.rc', '124\n')
+        self.assertLine('mark_zeros', 'ERROR')
+
+    def test_a_record_with_no_status_is_the_rigs(self):
+        self.r.remove('record.rc')
+        self.assertLine('record', 'ERROR')
+
+    # Codex on 4c28d4f (P2): a pin ERROR comes before a catch.
+    def test_a_catch_with_a_pin_in_error_is_the_rigs(self):
+        self.r.remove('ctl-read.tsv')
+        got, code = self.assertLine('ctl_punch_first', 'ERROR')
+        self.assertEqual(code, 2)
 
     def test_a_control_round_not_run_is_the_rigs(self):
         self.r.write('rounds.tsv', ''.join(f'{p}\t{p}\t-\n' for p in kc.POINTS))
