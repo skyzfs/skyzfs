@@ -848,6 +848,11 @@ impl<D: Dir> InPlace<D> {
             return;
         }
         let Some((image, share)) = self.image_and_share() else {
+            // No bound: no pass, but the wake is consumed, or `serve`
+            // would turn the queue's thread again for good.
+            if let Some(cache) = &mut self.cache {
+                cache.clock.woken = false;
+            }
             return;
         };
         let start = share / 100 * 95 + share % 100 * 95 / 100;
@@ -859,6 +864,9 @@ impl<D: Dir> InPlace<D> {
         };
         let clock = &mut cache.clock;
         if clock.mutants.has(EvictMutants::NO_PASS) {
+            // The plant: no pass, but the wake is consumed, or `serve`
+            // would turn the queue's thread again for good.
+            clock.woken = false;
             return;
         }
         if image < start {

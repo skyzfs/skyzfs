@@ -1550,6 +1550,39 @@ fn the_plant_no_evict_starts_no_pass() {
     assert_eq!(on, (0, 0, WRITTEN.collect::<Vec<_>>()));
 }
 
+/// Whether a wake is still pending (`InPlace::evicting`, which makes
+/// `serve` turn the queue's thread again at once) after an
+/// `allow_cache_eviction(true)` and a poll, where no pass can run: the
+/// no-evict plant on a bounded volume (`plant`), or no bound
+/// (`!plant`). The wake must be consumed even so, or `serve` spins.
+fn wake_left_pending(plant: bool) -> Result<bool, String> {
+    let (_rig, mut store, _control) = committed(1412, 0);
+    if plant {
+        if !store.plant(Plant::NoEvict) {
+            return Err("not planted".into());
+        }
+        let share = share_for(&store, 2);
+        set_share(&mut store, share);
+    } else {
+        store.cache.as_mut().expect("a cache volume").bound = None;
+    }
+    store.allow_cache_eviction(true);
+    store.poll(&mut Vec::new());
+    let pending = store.evicting();
+    store.wake_pass();
+    store.poll(&mut Vec::new());
+    if store.evict_figures().evicted != 0 {
+        return Err(format!("a pass evicted: {:?}", store.evict_figures()));
+    }
+    Ok(pending || store.evicting())
+}
+
+#[test]
+fn a_wake_with_no_pass_to_run_is_consumed() {
+    assert_eq!(wake_left_pending(true), Ok(false), "the no-evict plant");
+    assert_eq!(wake_left_pending(false), Ok(false), "no bound");
+}
+
 /// `serve --plant no-fallback` (step 4c): the uplink gone, every
 /// candidate evicted and the share one chunk, a write of new blocks is
 /// of the fallback: it goes past the bound (`cache_past_bound` 1). With
