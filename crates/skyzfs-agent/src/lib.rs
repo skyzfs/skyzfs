@@ -10,7 +10,8 @@
 //! says what to do next from what is seen ([`plan`]), what the agent
 //! asks of ZFS and what it must find there ([`zfs`]), and the engine,
 //! which acts on the planner's word and keeps the record ([`engine`]),
-//! on the file system's calls ([`fs`]).
+//! on the file system's calls ([`fs`]), and what it reads of the
+//! daemon's status: whether it holds writes ([`hold`]; M3.8).
 //! The adapters run it on the machine ([`host`]): `zfs` and `zpool`
 //! ([`zfs::cli`]) and the daemon's socket and device ([`daemon`]). The
 //! program `skyzfs-agent` (`bins/skyzfs-agent`) is a thin shell over
@@ -23,6 +24,7 @@
 pub mod daemon;
 pub mod engine;
 pub mod fs;
+pub mod hold;
 pub mod host;
 pub mod manifest;
 pub mod names;

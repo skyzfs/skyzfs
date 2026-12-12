@@ -93,8 +93,8 @@
 //!
 //! On standard error, at the end: a restore that is done says where its
 //! device comes from and what a reboot needs; a browse that is done,
-//! how to end it; one that is not done, `refused: ...` or `error: ...`,
-//! then `nothing was made`, `what the KIND made is undone: ...` or
+//! how to end it; one that is not done, `refused: ...`, `error: ...` or
+//! the reason of a bar (below), then `nothing was made`, `what the KIND made is undone: ...` or
 //! `what it made is left: ...` with how to clean it up by hand.
 //!
 //! # Exit codes
@@ -102,7 +102,13 @@
 //! 0 done; 1 an error; 2 the command line; 5 refused (a premise, or a
 //! refusal of a step: the snapshot, its manifest, the clone's labels at
 //! the cut's group, a hold that keeps a member, the clone's device a
-//! leaf of an imported pool).
+//! leaf of an imported pool); 13 barred during a hold (M3.8, step 6):
+//! the clone's daemon holds a write, or its status cannot be read, so
+//! the restore issued no `zpool add` ([`run`]: before its record says
+//! log-add, so the undo that follows clears no label, and what it made
+//! is undone as after any other error). The undo's `zpool labelclear`
+//! is not barred: it is not among M3.8a's commands, and it takes no
+//! imported pool's config lock.
 //!
 //! # Test hooks
 //!

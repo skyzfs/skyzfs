@@ -252,7 +252,7 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Result<(Request, Vec<u8
     // reads or records it: the request log writes names into lines of
     // tab-separated columns (a minor point of the review of #127).
     let name = match &request {
-        Request::Cuts | Request::Read(_) | Request::Volume => None,
+        Request::Cuts | Request::Read(_) | Request::Volume | Request::Scrub(_) => None,
         Request::Publish(p) => Some(&p.name),
         Request::Progress(name) | Request::Withdraw(name) | Request::Look(name) => Some(name),
         Request::Retire(r) => Some(&r.name),

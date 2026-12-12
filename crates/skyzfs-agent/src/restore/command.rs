@@ -182,7 +182,7 @@ pub fn log_refusal(log: &Path) -> Option<String> {
 
 /// Run `restore` (`restore` true) or `browse` with `r` on `host`; the
 /// output lines to `out`, the rest to `err`. The exit code: 0 done, 1
-/// an error, 5 refused. `die` is the test hook `--kill-at`'s kill.
+/// an error, 5 refused, 13 barred during a hold. `die` is the test hook `--kill-at`'s kill.
 pub fn execute<H: Host>(
     restore: bool,
     r: &Restore,
@@ -204,6 +204,10 @@ pub fn execute<H: Host>(
     let ended = |err: &mut dyn Write, e: Error| match e {
         Error::Refused(why) => refused(err, why),
         Error::Failed(why) => failed(err, why),
+        Error::Barred(why) => {
+            let _ = writeln!(err, "skyzfs-agent: {why}");
+            exit::BARRED
+        }
     };
     let fresh = match fs::symlink_metadata(work) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => true,
@@ -315,6 +319,7 @@ pub fn execute<H: Host>(
     let code = match e {
         Error::Refused(_) => exit::PREMISE,
         Error::Failed(_) => exit::ERROR,
+        Error::Barred(_) => exit::BARRED,
     };
     let _ = writeln!(err, "skyzfs-agent: {e}");
     match undo::after(&mut system, r.keep_on_failure, &r.setup.skyzfsd, work) {

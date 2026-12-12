@@ -3647,3 +3647,72 @@ fn only_the_commands_own_pool_is_looked_for() {
         "{read:?}"
     );
 }
+
+/// Each barred command is `zpool WORD ARGS...` as given, within the
+/// limit of a change, and its failure is ZFS's words (M3.8, step 6).
+/// Mutants: the word or an argument dropped, the read limit.
+#[test]
+fn a_barred_command_runs_as_given() {
+    for command in Barred::ALL {
+        let words = format!("zpool {} -f tank sdb", command.word());
+        let mut fake = Fake::default();
+        fake.ok(&words, "");
+        let mut zfs = cli(fake);
+        let args = ["-f", "tank", "sdb"].map(String::from);
+        assert_eq!(zfs.barred(command, &args), Ok(()), "{command}");
+        assert_eq!(zfs.host().words(), std::slice::from_ref(&words));
+        assert_eq!(zfs.host().ran[0].limit, Limits::default().change);
+        let mut fake = Fake::default();
+        fake.fails(&words, 1, "cannot do it: pool is busy\n");
+        let mut zfs = cli(fake);
+        match zfs.barred(command, &args) {
+            Err(ZfsError::Other(why)) => assert!(why.contains("pool is busy"), "{why}"),
+            other => panic!("{command}: {other:?}"),
+        }
+    }
+}
+
+/// A user property set locally on the pool's root is read as its value,
+/// one not set as none; a value is set with `zfs set`, none with `zfs
+/// inherit`. Mutants: the source not limited to local; the line feed
+/// kept; `none` set as a value.
+#[test]
+fn a_local_user_property_is_read_set_and_inherited() {
+    let get = "zfs get -H -p -s local -o value org.debian:periodic-scrub tank";
+    let mut fake = Fake::default();
+    fake.ok(get, "auto\n");
+    assert_eq!(
+        cli(fake).local("tank", "org.debian:periodic-scrub"),
+        Ok(Some("auto".into()))
+    );
+    let mut fake = Fake::default();
+    fake.ok(get, "");
+    assert_eq!(
+        cli(fake).local("tank", "org.debian:periodic-scrub"),
+        Ok(None)
+    );
+    let mut fake = Fake::default();
+    fake.ok("zfs set org.debian:periodic-scrub=disable tank", "")
+        .ok("zfs inherit org.debian:periodic-scrub tank", "");
+    let mut zfs = cli(fake);
+    assert_eq!(
+        zfs.set_local("tank", "org.debian:periodic-scrub", Some("disable")),
+        Ok(())
+    );
+    assert_eq!(
+        zfs.set_local("tank", "org.debian:periodic-scrub", None),
+        Ok(())
+    );
+    assert_eq!(
+        zfs.host().words(),
+        [
+            "zfs set org.debian:periodic-scrub=disable tank",
+            "zfs inherit org.debian:periodic-scrub tank"
+        ]
+    );
+    assert!(zfs
+        .host()
+        .ran
+        .iter()
+        .all(|r| r.limit == Limits::default().change));
+}

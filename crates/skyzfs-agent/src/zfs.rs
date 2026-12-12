@@ -543,7 +543,156 @@ pub trait Zfs {
     /// that answers while a command on the pool would wait. `None`
     /// where the pool is not imported (no such file).
     fn pool_state(&mut self, pool: &str) -> Result<Option<PoolState>, ZfsError>;
+    /// `zpool COMMAND ARGS...` of a command barred during a hold
+    /// ([`Barred`]), within its limit: the agent's own scrub, or a
+    /// person's command through the agent (M3.8, step 6). Only
+    /// [`crate::engine::admin`] asks it, once the volume's daemon shows
+    /// no held write. An adapter that offers none refuses it.
+    fn barred(&mut self, command: Barred, args: &[String]) -> Result<(), ZfsError> {
+        let _ = args;
+        Err(ZfsError::Other(format!(
+            "zpool {}: not offered by this adapter",
+            command.word()
+        )))
+    }
+    /// Whether a scrub of the pool is under way: its `zpool status`
+    /// shows `scrub in progress` on its `scan:` line (a scrub paused or
+    /// cancelled, or a resilver, is not one; M3.8, step 6). What the
+    /// agent tells the daemon at each round ([`skyzfs_control::Request::Scrub`]).
+    fn scrubbing(&mut self, pool: &str) -> Result<bool, ZfsError> {
+        Err(ZfsError::Other(format!(
+            "zpool status {pool}: not offered by this adapter"
+        )))
+    }
+    /// The value of the property `name` set locally on the pool's root
+    /// dataset (`zfs get -s local`); `None` where it is not set there.
+    /// For the user properties of the periodic scrub
+    /// ([`PERIODIC_SCRUB`], [`PERIODIC_SCRUB_WAS`], [`SCRUBBED`]).
+    fn local(&mut self, pool: &str, name: &str) -> Result<Option<String>, ZfsError> {
+        Err(ZfsError::Other(format!(
+            "zfs get {name} {pool}: not offered by this adapter"
+        )))
+    }
+    /// `zfs set NAME=VALUE POOL`, or with `None` `zfs inherit NAME POOL`:
+    /// a user property of the pool's root dataset, as [`Zfs::local`]
+    /// reads it. A set is a sync task: it waits for its group, so the
+    /// agent sets nothing while a write is held.
+    fn set_local(&mut self, pool: &str, name: &str, value: Option<&str>) -> Result<(), ZfsError> {
+        Err(ZfsError::Other(format!(
+            "zfs set {name}={} {pool}: not offered by this adapter",
+            value.unwrap_or("-")
+        )))
+    }
 }
+
+/// The `zpool` commands the agent issues none of while the volume's
+/// daemon holds a write (M3 notes, "M3.8: design note", item 1, point
+/// 7, from the ruling of M3.8a): each takes the pool's config lock as a
+/// writer, so that one waiting for the hold's release blocks every new
+/// I/O of the pool, local reads included, until the release (M3.8a saw
+/// it of a waiting `zpool scrub`; the others from reading the source).
+/// zed's `vdev_fault` takes the same lock and is not the agent's to stop
+/// (Q7). `zpool status`, `list` and `get` are not barred (`status` hangs
+/// only once a scrub waits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Barred {
+    /// `zpool scrub`.
+    Scrub,
+    /// `zpool clear`.
+    Clear,
+    /// `zpool online`.
+    Online,
+    /// `zpool offline`.
+    Offline,
+    /// `zpool attach`.
+    Attach,
+    /// `zpool detach`.
+    Detach,
+    /// `zpool remove`.
+    Remove,
+    /// `zpool add`.
+    Add,
+    /// `zpool reopen`. The agent's own reopen of a lost volume's pool
+    /// ([`Zfs::reopen`]) is not barred: the daemon that held is gone,
+    /// and the reopen is how the pool learns it (the engine's `lost`).
+    Reopen,
+    /// `zpool split`.
+    Split,
+}
+
+impl Barred {
+    /// Every barred command, in the order of the ruling's list.
+    pub const ALL: [Barred; 10] = [
+        Barred::Scrub,
+        Barred::Clear,
+        Barred::Online,
+        Barred::Offline,
+        Barred::Attach,
+        Barred::Detach,
+        Barred::Remove,
+        Barred::Add,
+        Barred::Reopen,
+        Barred::Split,
+    ];
+
+    /// The command's word, as `zpool` takes it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Barred::Scrub => "scrub",
+            Barred::Clear => "clear",
+            Barred::Online => "online",
+            Barred::Offline => "offline",
+            Barred::Attach => "attach",
+            Barred::Detach => "detach",
+            Barred::Remove => "remove",
+            Barred::Add => "add",
+            Barred::Reopen => "reopen",
+            Barred::Split => "split",
+        }
+    }
+
+    /// The command of `word`; `None` for one that is not barred.
+    pub fn from_word(word: &str) -> Option<Barred> {
+        Barred::ALL.into_iter().find(|c| c.word() == word)
+    }
+}
+
+impl fmt::Display for Barred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.word())
+    }
+}
+
+/// The user property by which Debian's and Ubuntu's periodic scrub
+/// (`/usr/lib/zfs-linux/scrub`, from the package's cron job) skips a
+/// pool, set on its root dataset to [`PERIODIC_SCRUB_OFF`] (N3; the
+/// M3 notes' "Unverified", item 6: from memory, for the agent rig to
+/// pin). The agent turns it off for a pool on a `cache` volume, whose
+/// scrub would read through the cache with no pass-through and could
+/// wait during a hold ([`crate::engine::admin`]).
+pub const PERIODIC_SCRUB: &str = "org.debian:periodic-scrub";
+
+/// The value of [`PERIODIC_SCRUB`] that turns the periodic scrub off.
+pub const PERIODIC_SCRUB_OFF: &str = "disable";
+
+/// The agent's own user property, on the pool's root dataset, that says
+/// it turned the periodic scrub off and what [`PERIODIC_SCRUB`] was set
+/// to locally before: the value, or [`WAS_UNSET`] where it was not set.
+/// Set before the change, inherited after it is undone, so that a
+/// crash between leaves it to be found. The manifest carries it with
+/// the property it restores, so that a pool restored onto a `complete`
+/// volume gets its periodic scrub back.
+pub const PERIODIC_SCRUB_WAS: &str = "skyzfs:periodic-scrub-was";
+
+/// [`PERIODIC_SCRUB_WAS`]'s value where [`PERIODIC_SCRUB`] was not set
+/// locally.
+pub const WAS_UNSET: &str = "-";
+
+/// The agent's own user property, on the pool's root dataset: when it
+/// last began its own scrub of the pool (`run --scrub-every-s`), in
+/// milliseconds since 1970, so that the period outlives a restart of
+/// `run`. The manifest does not carry it ([`ASSIST_PROPERTY`]'s rule).
+pub const SCRUBBED: &str = "skyzfs:scrubbed";
 
 /// A pool's state as the kernel's kstat says it ([`Zfs::pool_state`]):
 /// one word, such as `ONLINE`, `DEGRADED` or `SUSPENDED`.

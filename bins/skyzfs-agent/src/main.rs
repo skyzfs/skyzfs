@@ -52,6 +52,7 @@ fn run() -> i32 {
         Command::Settle(run) => settle(&run, &Task::Settle),
         Command::Recover { run, name, choice } => settle(&run, &Task::Recover(name, choice)),
         Command::Run { run, every, kept } => scheduled(&run, every, kept),
+        Command::Zpool(asked) => zpool(&asked),
         Command::Restore(r) => restore(true, &r),
         Command::Browse(r) => restore(false, &r),
     }
@@ -212,12 +213,72 @@ fn scheduled(run: &Run, every: std::time::Duration, kept: program::Kept) -> i32 
     }
     match agent(run) {
         Ok(mut agent) => {
+            let watch = watch_holds(run, Arc::clone(&told));
             let (mut out, mut err) = (io::stdout(), io::stderr());
             let mut go = || !told.load(Ordering::SeqCst);
-            program::schedule(&mut agent, every, kept, &mut go, &mut out, &mut err)
+            let code = program::schedule(&mut agent, every, kept, &mut go, &mut out, &mut err);
+            told.store(true, Ordering::SeqCst);
+            if let Some(watch) = watch {
+                let _ = watch.join();
+            }
+            code
         }
         Err(code) => code,
     }
+}
+
+/// `run`'s watch on the volume's holds (M3.8, step 6; the library's
+/// `hold`, "The reports"): on a thread of its own, since the engine's
+/// may wait in a ZFS command that the hold holds, the daemon's status
+/// read about once a second ([`program::held_report`]) until `told`.
+/// `None` where the volume's run directory cannot be named (the agent's
+/// own start then fails on it too).
+fn watch_holds(run: &Run, told: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
+    let socket = skyzfs_control::socket_path(&run.run, &run.volume).ok()?;
+    let mut daemon = DaemonSocket::new(
+        socket,
+        run.device.clone(),
+        skyzfs_control::ASK_LIMIT,
+        System,
+    );
+    let pool = run.pool.clone();
+    std::thread::Builder::new()
+        .name("holds".into())
+        .spawn(move || {
+            let mut reports = program::Reports::default();
+            while !told.load(Ordering::SeqCst) {
+                let shown = skyzfs_agent::engine::Daemon::status(&mut daemon);
+                if let Some(line) = program::held_report(&pool, shown, &mut reports) {
+                    let mut err = io::stderr().lock();
+                    let _ = err.write_all(line.as_bytes());
+                    let _ = err.flush();
+                }
+                std::thread::sleep(program::WAKE * 4);
+            }
+        })
+        .ok()
+}
+
+/// `zpool`: the person's barred command, unless the volume's daemon
+/// holds a write ([`program::zpool`]).
+fn zpool(asked: &program::Zpool) -> i32 {
+    let socket = match skyzfs_control::socket_path(&asked.run, &asked.volume) {
+        Ok(socket) => socket,
+        Err(e) => {
+            eprintln!("skyzfs-agent: {}: {e}", asked.volume.display());
+            return exit::ERROR;
+        }
+    };
+    // The command asks the channel and reads the status, and reads no
+    // device.
+    let mut daemon = DaemonSocket::new(
+        socket,
+        std::path::PathBuf::new(),
+        skyzfs_control::ASK_LIMIT,
+        System,
+    );
+    let mut zfs = ZfsCli::new(System, Limits::default());
+    program::zpool(&mut zfs, &mut daemon, asked, &mut io::stderr())
 }
 
 /// The test hooks' points ([`program::points`]).

@@ -1049,7 +1049,8 @@ fn onward(publish: &Publish, taken: &Taken, asked: Option<(u64, u64)>, seen: &Se
         | Reply::Retired
         | Reply::Gone
         | Reply::Data(_)
-        | Reply::Volume(_) => Action::Wait,
+        | Reply::Volume(_)
+        | Reply::Scrub(_) => Action::Wait,
     }
 }
 

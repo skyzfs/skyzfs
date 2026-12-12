@@ -164,3 +164,55 @@ fn a_note_whose_boot_cannot_be_told_is_an_error() {
         .failure()
         .is_err());
 }
+
+/// The status is read beside the socket at each call ([`crate::hold`];
+/// M3.8, step 6): none where there is no file, the holds where there
+/// is, an error where it is not a status this agent reads or cannot be
+/// read. Mutants: the status read anywhere else; a file that is not a
+/// status taken for none; a read error taken for none.
+#[test]
+fn the_status_is_read_beside_the_socket() {
+    let mut bytes = vec![0u8; 1680];
+    bytes[..8].copy_from_slice(b"SKYZST25");
+    bytes[1472] = 1;
+    bytes[1568] = 2;
+    bytes[1576] = 4;
+    bytes[1592..1600].copy_from_slice(&61_000u64.to_le_bytes());
+    let at = |file: Option<Vec<u8>>, error: Option<io::ErrorKind>| {
+        let mut fake = Fake::default();
+        if let Some(file) = file {
+            fake.files.insert(PathBuf::from("/run/v-1-2/status"), file);
+        }
+        if let Some(kind) = error {
+            fake.read_errors
+                .insert(PathBuf::from("/run/v-1-2/status"), kind);
+        }
+        DaemonSocket::new(
+            PathBuf::from("/run/v-1-2/control"),
+            PathBuf::from("/dev/ublkb3"),
+            Duration::from_millis(100),
+            fake,
+        )
+    };
+    assert_eq!(
+        at(Some(bytes.clone()), None).status().expect("read"),
+        Some(crate::hold::Shown {
+            cache: true,
+            held: Some(crate::hold::Held {
+                writes: 4,
+                oldest_ms: 61_000,
+                hold: crate::hold::Hold::FreeSpace,
+            }),
+        })
+    );
+    assert_eq!(at(None, None).status().expect("read"), None);
+    let e = at(Some(bytes[..1679].to_vec()), None)
+        .status()
+        .expect_err("not a status");
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+    assert!(e.to_string().starts_with("/run/v-1-2/status: "), "{e}");
+    let e = at(Some(bytes), Some(io::ErrorKind::PermissionDenied))
+        .status()
+        .expect_err("unread");
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+}
