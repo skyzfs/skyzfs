@@ -1126,6 +1126,7 @@ impl Command {
                 crate::control::Request::Retire(_) => "retire",
                 crate::control::Request::Read(_) => "read",
                 crate::control::Request::Volume => "volume",
+                crate::control::Request::Scrub(_) => "scrub",
             },
             Command::Help => "help",
         }

@@ -302,7 +302,14 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
     /// [`NOTE_EVERY`]), and a yes stays until the watch is set again.
     /// A read that fails is not news: the next round's own read reports
     /// it. No with no watch set.
+    ///
+    /// It also keeps a scrub told ([`Agent::keep_scrub_told`], M3.8 step
+    /// 6b): these are the points where `run` looks at the world while it
+    /// works and waits, every quarter second while it waits for a tick,
+    /// so the daemon hears `scrub running=yes` again every 30 s while a
+    /// scrub the agent told runs, with a watch set or not.
     pub fn note_came(&mut self) -> bool {
+        self.keep_scrub_told();
         let now = self.clock.mono_ms();
         let due = match &self.watch {
             None => return false,

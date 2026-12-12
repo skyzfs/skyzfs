@@ -17,6 +17,11 @@
 //! `properties`, `rollback`, `mount`. A browse's: `resolve`, `clone`,
 //! `rewrite`, `import`, `mount`. A step that fails writes no line.
 //!
+//! The `log` step's `zpool add` is barred while the clone's daemon holds
+//! a write, or its status cannot be read (M3.8, step 6; [`Ops::status`],
+//! [`crate::hold::bar`]): the restore ends with [`Error::Barred`] before
+//! its record says log-add, so its undo clears no label.
+//!
 //! # Nothing is mounted before the mount step
 //!
 //! The ruling on design §5.4 (M3 notes, "§5.4 property changes and
@@ -41,6 +46,7 @@ use std::path::{Path, PathBuf};
 use super::plan::{self, Dataset, Found, MountItem, Snap};
 use super::undo::State;
 use super::{labels, tool};
+use crate::hold;
 use crate::manifest::{Kind, Manifest};
 
 /// The received `mountpoint` and `canmount` in force, by manifest name
@@ -59,7 +65,7 @@ fn local_canmount(m: &Manifest) -> Result<BTreeMap<String, Option<String>>, Erro
     }
     Ok(local)
 }
-use crate::zfs::HOLD_TAG;
+use crate::zfs::{Barred, HOLD_TAG};
 
 /// Why a restore stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +76,10 @@ pub enum Error {
     Refused(String),
     /// A command or the system failed.
     Failed(String),
+    /// A command barred during a hold ([`crate::hold`]): the clone's
+    /// daemon holds a write, or its status cannot be read, so the
+    /// command was not run (M3.8, step 6): why, in words for a person.
+    Barred(String),
 }
 
 impl std::fmt::Display for Error {
@@ -77,6 +87,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Refused(why) => write!(f, "refused: {why}"),
             Error::Failed(why) => write!(f, "error: {why}"),
+            Error::Barred(why) => write!(f, "{why}"),
         }
     }
 }
@@ -175,6 +186,9 @@ pub trait Ops {
         altroot: &Path,
         readonly: bool,
     ) -> Result<(), Error>;
+    /// The status of the clone's daemon ([`crate::hold`]): `None` where
+    /// no daemon serves it, an error where it cannot be read.
+    fn status(&mut self) -> std::io::Result<Option<crate::hold::Shown>>;
     /// `zpool add POOL log DEVICE`.
     fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error>;
     /// Every snapshot of the pool.
@@ -1388,6 +1402,13 @@ impl<'a, O: Ops> Run<'a, O> {
         }
         self.look("import")?;
         self.premises(m)?;
+        // Barred during a hold (M3.8, step 6), before the record says
+        // log-add: the undo then clears no label.
+        if let Some(why) = hold::bar(self.ops.status(), |held| {
+            hold::why_barred(Barred::Add, &pool, held)
+        }) {
+            return Err(Error::Barred(why));
+        }
         self.keep(State::LogAdd, guid)?;
         self.step("log", |s| {
             s.ops.add_log(&pool, &log)?;

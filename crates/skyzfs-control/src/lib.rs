@@ -99,6 +99,7 @@
 //! | `retire name=T commit=H` | `retired`, `gone` |
 //! | `read off=O len=L` | `data len=L`, then L bytes |
 //! | `volume` | `volume id=V size=Z block=B uploads=U base=X` |
+//! | `scrub running=R` | `scrub running=R` |
 //!
 //! Any request can be answered `refused CODE TEXT`: CODE is one word
 //! ([`Code`]) and TEXT says why in words, for a person.
@@ -224,6 +225,30 @@
 //!   was made from (64 hex digits), or `none` where it began empty. No
 //!   volume is made from a commit before M3's clone; until then X is
 //!   `none`. A daemon answers `volume` with or without an uploader.
+//! - `scrub` (added in version 4 by version 4's tolerance, M3.8 step 6;
+//!   N3 of the M3 notes, "Scrub"): the agent says that a scrub of the
+//!   pool on the volume runs (R `yes`) or no longer runs (R `no`), so
+//!   that a `cache` volume's daemon passes a miss through while one
+//!   runs: fetched, returned and not stored, so that a scrub does not
+//!   evict the working set for blocks nobody reads again. The answer
+//!   says what the daemon holds now. Asking twice is asking once. The
+//!   agent says `yes` before a scrub it starts, and at each round of
+//!   `run` what the pool's `zpool status` shows (`crates/skyzfs-agent`,
+//!   `program`). The daemon tells its store at the next turn of its
+//!   queue (M3.8 step 6b) and answers once the store has it, with or
+//!   without an uploader; a `complete` volume has no miss, and the
+//!   answer echoes all the same. The daemon keeps it in memory only:
+//!   each start begins with no scrub passed through. It ends at
+//!   `scrub running=no`, or 90 s after the last `scrub running=yes`
+//!   (the lead's ruling on step 6b; `skyzfs_local`'s `SCRUB_EXPIRES`),
+//!   which the daemon says on standard error and counts in its status
+//!   (`cache_scrub_expired`): the agent says `yes` again every 30 s
+//!   while its scrub runs (`crates/skyzfs-agent`, `SCRUB_TOLD_EVERY`),
+//!   so an agent that dies mid-scrub leaves the pass-through on for
+//!   90 s at most. A daemon before
+//!   step 6b refuses `scrub` `malformed`, as a daemon that does not
+//!   know the verb does; the agent reads any refusal as "not passed
+//!   through" and goes on, the scrub then reading through the cache.
 //!
 //! A name T that no publish can have
 //! ([`valid_name`]) is refused `name` by each of
@@ -373,6 +398,9 @@ pub enum Request {
     Read(ReadRange),
     /// `volume` (version 4).
     Volume,
+    /// `scrub running=yes|no` (version 4's tolerance, M3.8): whether a
+    /// scrub of the pool runs.
+    Scrub(bool),
 }
 
 /// What `read` names: a range of the volume, in bytes. A parsed request
@@ -466,6 +494,8 @@ pub enum Reply {
     Data(Vec<u8>),
     /// `volume` (version 4).
     Volume(VolumeReply),
+    /// `scrub` (M3.8): whether the daemon now holds that a scrub runs.
+    Scrub(bool),
     /// Refused, and why.
     Refused(Code, String),
 }
@@ -766,6 +796,22 @@ fn number(pairs: &[(&str, &str)], key: &str) -> Result<u64, String> {
         .map_err(|_| format!("`{key}` is out of range: `{text}`"))
 }
 
+fn yes_no(pairs: &[(&str, &str)], key: &str) -> Result<bool, String> {
+    match take(pairs, key)? {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        other => Err(format!("`{key}` is not yes or no: `{other}`")),
+    }
+}
+
+fn yes_or_no(yes: bool) -> &'static str {
+    if yes {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
 fn id(pairs: &[(&str, &str)], key: &str) -> Result<[u8; 16], String> {
     let text = take(pairs, key)?;
     unhex(text).ok_or_else(|| format!("`{key}` is not 32 hex digits: `{text}`"))
@@ -851,6 +897,10 @@ impl Request {
                 pairs(rest, &[])?;
                 Ok(Request::Volume)
             }
+            "scrub" => Ok(Request::Scrub(yes_no(
+                &pairs(rest, &["running"])?,
+                "running",
+            )?)),
             other => Err(format!("`{other}` is not a request")),
         }
     }
@@ -880,6 +930,7 @@ impl Request {
             Request::Retire(r) => format!("retire name={} commit={}", r.name, hex(&r.commit)),
             Request::Read(r) => format!("read off={} len={}", r.offset, r.len),
             Request::Volume => "volume".into(),
+            Request::Scrub(running) => format!("scrub running={}", yes_or_no(*running)),
         }
     }
 }
@@ -999,6 +1050,10 @@ impl Reply {
                     },
                 }))
             }
+            "scrub" => Ok(Reply::Scrub(yes_no(
+                &answer_pairs(rest, &["running"])?,
+                "running",
+            )?)),
             other => Err(format!("`{other}` is not an answer")),
         }
     }
@@ -1053,6 +1108,7 @@ impl Reply {
                 if v.uploads { "yes" } else { "no" },
                 v.base.map_or_else(|| "none".into(), |b| hex(&b))
             ),
+            Reply::Scrub(running) => format!("scrub running={}", yes_or_no(*running)),
             Reply::Refused(code, text) => {
                 let text: String = text
                     .chars()

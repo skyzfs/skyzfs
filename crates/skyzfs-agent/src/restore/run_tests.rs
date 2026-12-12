@@ -15,6 +15,7 @@ use super::labels;
 use super::run::{self, Areas, Clone, Controls, Error, Ops, Options, Resolved};
 use super::tests::cuts_of;
 use super::undo::State;
+use crate::hold::{Held, Hold};
 use crate::manifest::{Kind, Manifest, Member};
 use crate::zfs::HOLD_TAG;
 
@@ -658,6 +659,45 @@ fn a_member_that_is_a_clone_of_what_the_restore_destroys_is_refused_before_the_l
         d.origin = Some("new/a@t".into());
     }
     run::restore(&mut f, &options()).expect("restored");
+}
+
+/// M3.8, step 6 (the lead's ruling on #258): while the clone's daemon
+/// holds a write, the restore issues no `zpool add`, which takes the
+/// pool's config lock: it ends barred with the reason, as a person's
+/// `zpool add` through the agent is, before its record says log-add, so
+/// that its undo clears no label. Once the hold has ended, the same
+/// restore runs.
+#[test]
+fn a_hold_bars_the_log_add_before_the_record_says_it() {
+    let mut f = case();
+    f.writes_held = Some(Held {
+        writes: 2,
+        oldest_ms: 7_000,
+        hold: Hold::Bound,
+    });
+    let e = run::restore(&mut f, &options()).expect_err("barred");
+    assert!(
+        matches!(&e, Error::Barred(w) if w.starts_with(
+            "`zpool add` on new is barred: the volume's daemon holds 2 writes (hold bound, the \
+             oldest for 7 s)"
+        )),
+        "{e:?}"
+    );
+    assert!(
+        !f.calls.iter().any(|c| c.starts_with("add-log")),
+        "{:?}",
+        f.calls
+    );
+    assert!(f.logs.is_empty());
+    assert!(
+        f.kept.iter().all(|(state, _)| *state < State::LogAdd),
+        "{:?}",
+        f.kept
+    );
+    assert_eq!(steps(&f), ["resolve", "clone", "rewrite", "import"]);
+    let mut f = case();
+    run::restore(&mut f, &options()).expect("restored");
+    assert_eq!(f.logs, ["/dev/nvme0n1p3"]);
 }
 
 fn set_manifest_local(f: &mut Fake, name: &str, k: &str, v: &str) {

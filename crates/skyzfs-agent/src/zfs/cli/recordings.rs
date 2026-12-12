@@ -578,6 +578,42 @@ fn a_resilver_is_busy_and_a_scrub_is_not_as_recorded() {
     }
 }
 
+/// A scrub under way reads as one, and a scrub paused or cancelled, a
+/// resilver and a pool that never scrubbed do not (M3.8, step 6: what
+/// the agent tells the daemon); a scrub started, as the agent starts
+/// one, is `zpool scrub POOL`. Mutants: `in progress` of a resilver
+/// read as a scrub; a paused scrub read as under way.
+#[test]
+fn a_scrub_under_way_reads_as_recorded() {
+    for rec in recordings() {
+        for (named, scrubbing) in [
+            ("rig-status", false),
+            ("rig-scrub-status", true),
+            ("rig-scrub-paused", false),
+            ("rig-scrub-canceled", false),
+            ("rig-resilver-status", false),
+            ("mirror-scrub-status", true),
+        ] {
+            let mut zfs = rec.adapter(&[named]);
+            let pool = if named.starts_with("rig") {
+                RIG
+            } else {
+                MIRROR
+            };
+            assert_eq!(zfs.scrubbing(pool), Ok(scrubbing), "{} {named}", rec.image);
+            assert_eq!(ran(&mut zfs), rec.words(&[named]));
+        }
+        let mut zfs = rec.adapter(&["rig-scrub"]);
+        assert_eq!(
+            zfs.barred(Barred::Scrub, &[RIG.to_string()]),
+            Ok(()),
+            "{}",
+            rec.image
+        );
+        assert_eq!(ran(&mut zfs), rec.words(&["rig-scrub"]));
+    }
+}
+
 #[test]
 fn a_pool_that_does_not_exist_reads_as_recorded() {
     for rec in recordings() {

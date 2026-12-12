@@ -25,3 +25,7 @@ flate2 = { workspace = true }
 # (`engine::SYNC_PAST_MAX`); the agent links nothing of the daemon.
 skyzfs-uberblock = { workspace = true }
 tempfile = { workspace = true }
+# The daemon's status file, written by the daemon's own code, against
+# which `hold` reads its fields (M3.8, step 6); the agent links nothing
+# of the daemon.
+skyzfs-ublk = { workspace = true }

@@ -190,8 +190,9 @@
 //!   on a snapshot only the properties set on the snapshot itself
 //!   (`dsl_prop_get_ds` reads any other through the dataset's directory).
 //!   Only those set locally are carried, not received ones.
-//! - `skyzfs:assist`, the agent's own ([`ASSIST_PROPERTY`]), is left out,
-//!   and so are `filesystem_count` and `snapshot_count`, which libzfs
+//! - `skyzfs:assist` and `skyzfs:scrubbed`, the agent's own
+//!   ([`ASSIST_PROPERTY`], [`SCRUBBED`]), are left out, and so are
+//!   `filesystem_count` and `snapshot_count`, which libzfs
 //!   calls local though they are counters, and which no read alone
 //!   fetches ([`COUNTERS`]).
 //! - A dataset that (2) or (3) names and (1) did not list was created
@@ -363,8 +364,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{
-    Dataset, Held, Layout, PoolState, Props, Snap, Vdev, VdevKind, Zfs, ZfsError, ASSIST_PROPERTY,
-    COUNTERS,
+    Barred, Dataset, Held, Layout, PoolState, Props, Snap, Vdev, VdevKind, Zfs, ZfsError,
+    ASSIST_PROPERTY, COUNTERS, SCRUBBED,
 };
 use crate::host::{Host, Node, Output};
 use crate::manifest::Kind;
@@ -1759,6 +1760,48 @@ impl<H: Host> Zfs for ZfsCli<H> {
         let path = state_path(pool)?;
         read_state(&mut self.host, &path)
     }
+
+    /// `zpool WORD ARGS...`, within the limit of a change: a scrub, as
+    /// the others, returns once it has begun (without `-w`), and each
+    /// waits for its own sync task.
+    fn barred(&mut self, command: Barred, args: &[String]) -> Result<(), ZfsError> {
+        let mut words = vec![command.word()];
+        words.extend(args.iter().map(String::as_str));
+        let output = self.exec("zpool", &words, &[], self.change_limit())?;
+        if output.code == Some(0) {
+            return Ok(());
+        }
+        Err(failure("zpool", &words, &output, false))
+    }
+
+    /// From `zpool status -P POOL`, the command [`Zfs::layout`] reads
+    /// first: `scrub in progress` on its `scan:` line (recorded: a scrub
+    /// under way, paused, cancelled).
+    fn scrubbing(&mut self, pool: &str) -> Result<bool, ZfsError> {
+        Ok(self.status(pool, false)?.scrubbing)
+    }
+
+    /// `zfs get -H -p -s local -o value NAME POOL`: nothing where the
+    /// property is not set locally on the pool's root.
+    fn local(&mut self, pool: &str, name: &str) -> Result<Option<String>, ZfsError> {
+        let args = ["get", "-H", "-p", "-s", "local", "-o", "value", name, pool];
+        let out = self.zfs(&args, self.read_limit(), false, pool)?;
+        let value = out.strip_suffix('\n').unwrap_or(&out);
+        Ok((!value.is_empty()).then(|| value.to_string()))
+    }
+
+    fn set_local(&mut self, pool: &str, name: &str, value: Option<&str>) -> Result<(), ZfsError> {
+        match value {
+            Some(value) => {
+                let set = format!("{name}={value}");
+                self.zfs(&["set", &set, pool], self.change_limit(), false, pool)?;
+            }
+            None => {
+                self.zfs(&["inherit", name, pool], self.change_limit(), false, pool)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The file of `pool`'s state as the kernel keeps it.
@@ -1877,6 +1920,8 @@ pub(crate) struct Status {
     pub(crate) busy: Option<String>,
     /// The `remove:` line, under way or done.
     pub(crate) removed: Option<String>,
+    /// A scrub under way: `scrub in progress` on a `scan:` line.
+    pub(crate) scrubbing: bool,
 }
 
 impl Status {
@@ -1921,12 +1966,14 @@ pub(crate) fn parse_status(text: &str, pool: &str) -> Result<Status, String> {
     let mut named = None;
     let mut busy = None;
     let mut removed = None;
+    let mut scrubbing = false;
     for line in lines.by_ref() {
         let trimmed = line.trim_start();
         if let Some(name) = trimmed.strip_prefix("pool:") {
             named = Some(name.trim().to_string());
         } else if let Some(scan) = trimmed.strip_prefix("scan:") {
             let scan = scan.trim();
+            scrubbing |= scan.starts_with("scrub in progress");
             if scan.contains("in progress")
                 && (scan.contains("resilver") || scan.contains("rebuild"))
             {
@@ -2008,6 +2055,7 @@ pub(crate) fn parse_status(text: &str, pool: &str) -> Result<Status, String> {
         classes,
         busy,
         removed,
+        scrubbing,
     })
 }
 
@@ -2100,7 +2148,7 @@ pub const VALUE_MOST: usize = 8191;
 /// Whether the manifest carries a property that `zfs get -s local`
 /// lists: not the agent's own (it is not the pool's), not a counter.
 fn carried(property: &str) -> bool {
-    property != ASSIST_PROPERTY && !COUNTERS.contains(&property)
+    property != ASSIST_PROPERTY && property != SCRUBBED && !COUNTERS.contains(&property)
 }
 
 /// The columns of `zfs get` that list the local properties.

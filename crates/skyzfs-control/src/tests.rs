@@ -77,6 +77,10 @@ fn the_lines_are_version_4s_words() {
     assert_eq!(HELLO, "skyzfs-control 4");
     assert_eq!(read(8192, 4096).line(), "read off=8192 len=4096");
     assert_eq!(Request::Volume.line(), "volume");
+    assert_eq!(Request::Scrub(true).line(), "scrub running=yes");
+    assert_eq!(Request::Scrub(false).line(), "scrub running=no");
+    assert_eq!(Reply::Scrub(true).line(), "scrub running=yes");
+    assert_eq!(Reply::Scrub(false).line(), "scrub running=no");
     assert_eq!(Reply::Data(vec![7; 3]).line(), "data len=3");
     assert_eq!(
         volume(false, None).line(),
@@ -223,6 +227,8 @@ fn every_line_reads_back_as_written() {
         read(u64::MAX - 4095, READ_MAX),
         read(1 << 40, 12288),
         Request::Volume,
+        Request::Scrub(true),
+        Request::Scrub(false),
     ];
     for request in requests {
         assert_eq!(Request::parse(&request.line()), Ok(request));
@@ -256,6 +262,8 @@ fn every_line_reads_back_as_written() {
         // them (`a_data_answer_carries_its_bytes`).
         Reply::Data(Vec::new()),
         Reply::Data(vec![0; READ_MAX]),
+        Reply::Scrub(true),
+        Reply::Scrub(false),
     ];
     replies.extend(EVERY_UNREAD.map(unreadable));
     for state in [None, Some(S)] {
@@ -605,6 +613,32 @@ fn a_read_names_whole_blocks_within_the_limit() {
     ] {
         assert!(Request::parse(bad).is_err(), "`{bad}` parsed");
     }
+}
+
+/// `scrub` (M3.8) takes `running=yes|no` and nothing else, each way; an
+/// answer, by version 4's tolerance, ignores a key it does not take.
+/// Mutants: another word read as yes, the key not required, a key of
+/// another verb taken.
+#[test]
+fn a_scrub_says_yes_or_no() {
+    for bad in [
+        "scrub",
+        "scrub running=",
+        "scrub running=1",
+        "scrub running=YES",
+        "scrub running=yes running=no",
+        "scrub running=yes name=t",
+        "scrub ",
+    ] {
+        assert!(Request::parse(bad).is_err(), "`{bad}` parsed");
+    }
+    for bad in ["scrub", "scrub running=1", "scrub running=on"] {
+        assert!(Reply::parse(bad).is_err(), "`{bad}` parsed");
+    }
+    assert_eq!(
+        Reply::parse("scrub running=no passed=later"),
+        Ok(Reply::Scrub(false))
+    );
 }
 
 /// Mutant: a key taken twice, a key of another verb, or a value parsed
