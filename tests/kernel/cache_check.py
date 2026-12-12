@@ -143,7 +143,8 @@ handed to clone_check.py, which says their lines, cunder
 and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py,
 and cevict and cevictne (cache-evict-record.sh, M3.8) to
 cache_evict_check.py, ckevict (cache-kevict-record.sh, M3.8) to
-cache_kevict_check.py, and cbar (cache-bar-record.sh, M3.8 steps 6 and
+cache_kevict_check.py, chtags and chtagsc (cache-tags-record.sh, M3.8) to
+cache_tags_check.py, and cbar (cache-bar-record.sh, M3.8 steps 6 and
 6b) to cache_bar_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
@@ -169,6 +170,8 @@ FULL_COURSES = ('cfull', 'cfullb', 'cfullu')
 EVICT_COURSES = ('cevict', 'cevictne')
 # cache-kevict-record.sh's course (M3.8), which cache_kevict_check.py judges.
 KEVICT_COURSES = ('ckevict',)
+# cache-tags-record.sh's course and control (M3.8), which cache_tags_check.py judges.
+TAGS_COURSES = ('chtags', 'chtagsc')
 # cache-bar-record.sh's course (M3.8 steps 6 and 6b), which cache_bar_check.py judges.
 BAR_COURSES = ('cbar',)
 # The points at which no commit of serve 2's has landed, and those at
@@ -871,6 +874,10 @@ def main(node_b=real_node_b):
         # A restart in the middle of an eviction (M3.8): its check.
         import cache_kevict_check
         return cache_kevict_check.main()
+    if sys.argv[1] in TAGS_COURSES:
+        # Writes held beyond the tag depth (M3.8): their check.
+        import cache_tags_check
+        return cache_tags_check.main()
     if sys.argv[1] in BAR_COURSES:
         # The bar during a hold and the scrub's pass-through (M3.8 steps 6 and 6b): its check.
         import cache_bar_check
