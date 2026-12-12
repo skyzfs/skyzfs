@@ -275,6 +275,8 @@ pub use state::{
 };
 
 pub use evict::EvictFigures;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use evict::{EvictDie, EvictPoint};
 pub use space::{Hold, SpaceFigures};
 pub use start::{
     create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
@@ -882,6 +884,9 @@ pub struct InPlace<D: Dir> {
     /// The test build's read held in the store (`hold.rs`).
     #[cfg(any(test, feature = "test-hooks"))]
     hold: hold::HoldRead,
+    /// The test build's kill point inside an eviction (`evict.rs`, "The
+    /// kill points"); empty in a default build.
+    evict_kill: evict::KillPoint,
 }
 
 /// Writes the failure marker, on whichever thread runs it.
@@ -1416,6 +1421,7 @@ impl<D: Dir> InPlace<D> {
             space: space::Space::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             hold: hold::HoldRead::Off,
+            evict_kill: evict::KillPoint::default(),
         };
         // What the instance before this one wrote by direct I/O may be
         // in the device's volatile cache only: this sync makes it

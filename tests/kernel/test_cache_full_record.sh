@@ -54,6 +54,22 @@ done
 is "a mark names the length of standard error then" "$(cut -f1,3 "$T/m/phases.tsv" | tr '\t\n' ': ')" "a-begin:4 a-held:9 "
 is "a mark's time is in ms" "$(cut -f2 "$T/m/phases.tsv" | head -n 1 | grep -cE '^[0-9]{13}$')" 1
 
+# The time owes nothing to date(1): a date that prints the time as uutils'
+# date 0.9.0 to 0.12.0 does in the first 100 ms of a second (`%3N` with
+# the nanoseconds' leading zeros dropped: 0.0691 s as 691 ms, run
+# 48887222597) is not read, and the times rise as the clock does.
+mkdir -p "$T/dbin"
+printf '#!/bin/sh\necho 1797029214691\n' > "$T/dbin/date"; chmod +x "$T/dbin/date"
+(
+    load; PATH=$T/dbin:$PATH
+    a=$(full_now)
+    t=${EPOCHREALTIME/[^0-9]/}
+    prev=0; down=0
+    for _i in $(seq 1 300); do n=$(full_now); [ "$n" -ge "$prev" ] || down=$((down + 1)); prev=$n; done
+    echo "$(( a - 10#$t / 1000 <= 0 && 10#$t / 1000 - a <= 100 )) $down" > "$T/m/now.txt"
+)
+is "the time is bash's clock in ms, not a date that misprints it, and never goes back" "$(cat "$T/m/now.txt")" "1 0"
+
 # The sync in the background: pending while zpool sync has not returned,
 # then begun, returned and its status.
 mkdir -p "$T/bin"
