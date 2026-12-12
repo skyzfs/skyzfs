@@ -125,8 +125,12 @@ fn a_persons_scrub_tells_the_daemon_first() {
     assert_eq!(person_asks(&world, Barred::Scrub).expect("run"), None);
     assert_eq!(world.borrow().scrub_told, [true]);
     let log = world.borrow().log.clone();
-    let told = log.iter().position(|l| l == "zpool scrub tank");
-    assert!(told.is_some(), "{log:?}");
+    let told = log.iter().position(|l| l == "scrub running=yes");
+    let scrub = log.iter().position(|l| l == "zpool scrub tank");
+    assert!(
+        told.zip(scrub).is_some_and(|(told, scrub)| told < scrub),
+        "the tell before the scrub: {log:?}"
+    );
     for stop in ["-s", "-p", "-ws"] {
         let args = [stop.to_string(), POOL.to_string()];
         assert!(!starts_scrub(Barred::Scrub, &args), "{stop}");

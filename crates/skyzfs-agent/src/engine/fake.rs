@@ -1480,6 +1480,10 @@ impl World {
             }
             Request::Scrub(running) => {
                 self.scrub_told.push(*running);
+                self.log.push(format!(
+                    "scrub running={}",
+                    if *running { "yes" } else { "no" }
+                ));
                 if self.scrub_refused {
                     Reply::Refused(Code::Malformed, "`scrub` is not taken".into())
                 } else {
