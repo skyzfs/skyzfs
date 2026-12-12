@@ -193,6 +193,36 @@ class Check(unittest.TestCase):
         self.assertEqual(got['ctl_punch_first'], 'CAUGHT')
         self.assertEqual(got['ctl_named'], 'INFO')
 
+    def as_version(self, version, keys):
+        """Every status the recording holds rewritten as of VERSION, with KEYS added."""
+        n = 0
+        for fn in os.listdir(self.r.k):
+            path = os.path.join(self.r.k, fn)
+            with open(path) as fh:
+                text = fh.read()
+            if 'status_version 25\n' not in text:
+                continue
+            text = text.replace('status_version 25\n', f'status_version {version}\n')
+            with open(path, 'w') as fh:
+                fh.write(text + ''.join(f'{k} {v}\n' for k, v in keys.items()))
+            n += 1
+        self.assertGreater(n, 4)
+
+    def test_a_recording_of_status_v26_passes(self):
+        # #264's status (1704 bytes): the scrub's three keys after cache_passes, nothing moved.
+        self.as_version(26, {'cache_scrub': 0, 'cache_passed': 0, 'cache_scrub_expired': 0})
+        got, rc = self.verdicts()
+        self.assertEqual(rc, 0, got)
+        for p in kc.POINTS:
+            self.assertEqual(got[f'{p}_status_version'], 'ok')
+
+    def test_a_recording_of_status_v25_still_passes(self):
+        self.as_version(25, {})
+        got, rc = self.verdicts()
+        self.assertEqual(rc, 0, got)
+        for p in kc.POINTS:
+            self.assertEqual(got[f'{p}_status_version'], 'ok')
+
     def test_a_daemon_without_the_hooks_waits(self):
         self.r.write('hooks.txt', 'missing --kill-at-evict\n')
         got, rc = self.verdicts()

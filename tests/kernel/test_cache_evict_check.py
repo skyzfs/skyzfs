@@ -192,6 +192,26 @@ class Good(unittest.TestCase):
         self.assertEqual(rep.rc, 0)
         c.done()
 
+    def with_version(self, c, version, keys):
+        """Every status of the course given status_version VERSION and KEYS."""
+        n = 0
+        for fn in os.listdir(c.e):
+            if fn.startswith('status-') or fn == 'end-status.txt':
+                with open(os.path.join(c.e, fn), 'a') as fh:
+                    fh.write(f'status_version {version}\n' + ''.join(f'{k} {v}\n' for k, v in keys.items()))
+                n += 1
+        self.assertGreater(n, 2)
+
+    def test_statuses_of_v26_read_as_v25s(self):
+        # #264's status adds cache_scrub, cache_passed and cache_scrub_expired after cache_passes, nothing moved.
+        for version, keys in ((26, {'cache_scrub': 1, 'cache_passed': 7, 'cache_scrub_expired': 1}), (25, {})):
+            c = Course(evict_keys=True)
+            self.with_version(c, version, keys)
+            got, rep = c.lines()
+            self.assertEqual({k: v for k, v in got.items() if v not in ('ok', 'INFO')}, {}, version)
+            self.assertEqual(rep.rc, 0, version)
+            c.done()
+
     def test_a_key_missing_from_one_serves_status_only_waits_where_no_status_has_it(self):
         # The keys in the poll but not at rest (a rest status from a daemon that lacks them): read from the poll.
         c = Course(evict_keys=True)
