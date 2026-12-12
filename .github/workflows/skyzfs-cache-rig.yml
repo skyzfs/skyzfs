@@ -71,6 +71,21 @@ name: skyzfs-cache-rig
 # source) on this node with zfs_deadman_failmode continue and panic and
 # with kernel.hung_task_panic 1, each refused, and as it wants it.
 #
+# The courses chold and cfloor and their controls (M3.8, by name only
+# until they have run stable; tests/kernel/cache-hold-record.sh, judged
+# by tests/kernel/cache_hold_check.py). chold: a cache volume at the
+# least bound with copies.img at the copies' term (the count an uplink
+# gone long leaves), the uploads committing, a writer of three times the
+# bound: a write held by the bound (cache_hold bound, its age), let go at
+# the punch or the release well under a second, never held long, every
+# file read back; choldhe (`serve --plant hold-error`) and choldnw
+# (`--plant no-wake`) must be caught. cfloor: the bound at the least,
+# MinIO stopped, a writer as fast as it can: the fallback entered
+# (cache_past_bound), the overshoot under its most, the since-cut
+# regions never falling while nothing commits, and the return to the
+# bound once MinIO is back; cfloornf (`--plant no-fallback`, the bound
+# under the floor) must be caught.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -85,7 +100,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu. Empty: the ten"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu chold choldhe choldnw cfloor cfloornf. Empty: the ten"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -161,6 +176,8 @@ jobs:
       - run: bash tests/kernel/test_cache_under_record.sh
       - run: python3 tests/kernel/test_cache_full_check.py -v
       - run: bash tests/kernel/test_cache_full_record.sh
+      - run: python3 tests/kernel/test_cache_hold_check.py -v
+      - run: bash tests/kernel/test_cache_hold_record.sh
 
   plan:
     name: which jobs
