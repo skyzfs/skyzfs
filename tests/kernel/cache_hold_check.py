@@ -41,14 +41,26 @@ Both families:
   or enospc is FAILED, ERROR where a poll saw cache_fs_free under
   cache_reserve: the rig's file system had no room); hold_held: `none`
   exactly where cache_writes_held is 0, and cache_held_oldest_ms 0 there.
-- held_short: the bound holds a write no longer than a pass takes
-  (item 1, point 8: not cache_hold 1 for the stop): no run of polls with
-  cache_hold `bound` spans more than HOLD_LIMIT_MS, and no such poll's
-  cache_held_oldest_ms is above it. INFO where no poll saw the word.
+- held_short: cfloor: the bound holds a write no longer than a pass
+  takes (item 1, point 8: not cache_hold 1 for the stop): no run of polls
+  with cache_hold `bound` spans more than HOLD_LIMIT_MS, and no such
+  poll's cache_held_oldest_ms is above it. chold: its hold lasts while
+  eviction is not allowed, the outage: the limit is the outage (store.tsv,
+  down to up) and RECOVER_MS. INFO where no poll saw the word.
 - held_age: cache_held_oldest_ms within AGE_SLACK_MS of the real age:
   never above the time since the last poll with no write held, nor
   growing faster than the time between two polls. INFO where no poll saw
   a held write.
+- since_cut_rises: from the store's going down to its return, no poll's
+  cache_since_cut under the one before (nothing commits, so nothing
+  since-cut is let go), and `uploaded` not rising (ERROR where it does:
+  the store was not down).
+- recovery: after the store's return, a poll with cache_overshoot 0, used
+  at or under the bound and no write held within RECOVER_MS of the return
+  (store.tsv's up), 15 s on amd64 and 30 s on arm64 (arch.txt); FAILED
+  where the first such poll, or back.tsv's seconds where no poll has one,
+  is later or never. backoff (INFO): the uploader's states and its
+  longest wait (upload_wait_ms) from the down to the recovery.
 - after the work (not where the course was lost): writer_err, pool_clean
   (`zpool status -p` after the work's sync), digests (every file read
   back with its last digest), seed_digests, scrub (`zpool scrub -w`
@@ -64,29 +76,34 @@ Both families:
 
 The hold word (cache_hold `bound`) is racy: a hold of under WAKE_MS can
 fall between two polls CH_POLL_S apart. A poll's sighting of it, or its
-absence, is therefore INFO, never ERROR, in every pin but the control
-no-wake's line, which needs a sighting to show anything.
+absence, is therefore INFO, never ERROR: held_by_bound reads the
+daemon's running most, not the word.
 
-chold (the wide range held, the uplink gone: node B holds the lease,
-nothing commits or is let go again, object storage up):
-- uplink: uplink.tsv says upload_state lease_lost once node B took the
-  lease, no poll after it has `uploaded` above the first after it, and
-  wide.tsv says the uploader had taken the wide range's cut when the
-  serve was stopped (taken checking or reading: copies are made only
-  for the cut being uploaded), cuts_held above 0, and `uploaded` once
-  the uplink was gone what it was before the wide range (the wide
-  range's cut was not committed). ERROR otherwise (the rig's premise).
-- copies, wide (INFO): the most cache_used_copies against the copies'
-  term and the bound; wide.tsv's figures.
+chold (serve 1 commits an image of CH_COMMIT_PCT % of the share; serve 2,
+with the plant, starts with the store up and no cut held, so eviction is
+not allowed and the uploader's check is to come; the store goes down, the
+pool is imported and new files are written, which allocate: design 5.1's
+hold "while eviction is disallowed"; a rewrite of present blocks is never
+held, cache-hold-record.sh's header says why):
+- premise: hold.tsv (serve 2's figures before the store went down) says
+  upload_eviction not `allowed`, and the since-cut regions with the bytes
+  to write within the share; no poll of the outage says upload_eviction
+  `allowed`. ERROR otherwise (the rig did not set the case up).
+- outage, fill, copies (INFO): the outage's uploader states and eviction
+  words, cuts_held, cache_past_bound and the first held write; fill.tsv's
+  figures; the most cache_used_copies against the copies' term.
 - held_by_bound: a write held by the bound: the last read of
-  cache_writes_held_max above 0. None held is ERROR, whatever else the
-  pass shows (the rig did not reach the case): never FAILED, and the
-  controls hold-error and no-wake read ERROR on such a pass too.
+  cache_writes_held_max above 0. None held and the volume failed (the
+  plant hold-error fails the write before it is counted) is INFO: the
+  failure is not_failed's and the writer's to say. None held and nothing
+  failed is ERROR (the rig did not reach the case), and says where
+  cache_past_bound rose in the outage (the writes went past the bound).
   held_seen (INFO): the polls that saw `bound` with a write held.
-- wake: a held write goes on at the punch or the release that makes
-  room, well under the free-space timer's second: no poll with cache_hold
-  `bound` has a cache_held_oldest_ms above WAKE_MS. INFO where no poll
-  saw the word; ERROR where a poll saw it with no age.
+- wake: once the uploader's check allows eviction after the store's
+  return (the first poll after it with upload_eviction `allowed`), the
+  held writes go on at the allow or the punch that makes room: no poll
+  with eviction allowed has a write held WAKE_MS or more after that first
+  poll. ERROR where no poll after the return says `allowed`.
 - past_bound (INFO): cache_past_bound at rest.
 
 cfloor (the store down, the bound at the least; cfloornf under it). The
@@ -106,28 +123,21 @@ before the up.
   outage where the fallback entered, or where the premise held, is
   FAILED (under no-fallback that is the plant caught); with neither,
   ERROR.
-- since_cut_rises: from the store's going down to its return, no poll's
-  cache_since_cut under the one before (nothing commits, so nothing
-  since-cut is let go), and `uploaded` not rising (ERROR where it does:
-  the store was not down).
-- recovery: after the store's return, a poll with cache_overshoot 0 and
-  used at or under the bound within RECOVER_MS of the return (store.tsv's
-  up), 15 s on amd64 and 30 s on arm64 (arch.txt); FAILED where the
-  first such poll, or back.tsv's seconds where no poll has one, is later
-  or never. backoff (INFO): the uploader's states and its longest wait
-  (upload_wait_ms) from the down to the recovery.
+- since_cut_rises, recovery and backoff: as above.
 
 The controls (`serve --plant PLANT`): the same pins are judged and each
 is written as INFO, but an ERROR stays ERROR (the rig's, under a plant
 as without) and a WAITING stays WAITING; the line CTL[PLANT] is ok
-(CAUGHT) where one of the pins EXPECTED names for it is FAILED, but for
-hold-error and no-wake only on a pass whose held_by_bound is ok (ERROR
-where it is not, WAITING where it waits); else
-WAITING where one of them is WAITING; else ERROR where a pin is ERROR
-(nothing is shown either way), or, for no-wake, where no poll saw the
-word (wake INFO: the control needs a sighting); else FAILED. A FAILED
-pin outside EXPECTED does not catch it. WAITING where the daemon's help
-offers no such plant (plant.txt `missing`).
+(CAUGHT) where one of the pins EXPECTED names for it is FAILED; else
+WAITING where one of them is WAITING. hold-error is judged by what it
+does, a failure for a hold: caught by the volume's failure, the writer's
+error or a sync that fails; missed (FAILED) on a pass whose held_by_bound
+is ok (a write held, nothing failed); ERROR where the case was not
+reached (no write held, nothing failed). no-wake needs a pass that held
+(held_by_bound ok; ERROR where it is not, WAITING where it waits). Else
+ERROR where a pin is ERROR (nothing is shown either way); else FAILED. A
+FAILED pin outside EXPECTED does not catch it. WAITING where the daemon's
+help offers no such plant (plant.txt `missing`).
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -160,8 +170,10 @@ EXPECTED = {
 HOLD_LIMIT_MS = 10000
 # cache_held_oldest_ms against the real age.
 AGE_SLACK_MS = 5000
-# Well under the free-space timer's second.
-WAKE_MS = 500
+# Well under the free-space timer's second: a held write still held this
+# long after eviction is allowed waits for the timer (the plant no-wake
+# lets it go at the timer's next turn, 0 to 1 s on).
+WAKE_MS = 200
 # The return to the bound after the store's return, by the machine's
 # architecture (uname -m).
 RECOVER_MS = {'aarch64': 30000, 'arm64': 30000}
@@ -319,41 +331,6 @@ def judge_start(f, bound, under):
     if wrong:
         return 'start', 'FAILED', '; '.join(wrong)
     return 'start', 'ok', f'a cache volume, bound {bound}, cache_under_floor {under}'
-
-
-def judge_uplink(rows, f):
-    w = f.table('wide.tsv')
-    if w is None:
-        return 'uplink', 'ERROR', 'no wide.tsv: the wide range was not written'
-    held, up0, up1 = number(w.get('cuts_held')), number(w.get('uploaded_before')), number(w.get('uploaded_gone'))
-    if w.get('taken') not in ('checking', 'reading'):
-        return 'uplink', 'ERROR', (f'wide.tsv: taken {w.get("taken")}: the serve was not stopped while the uploader '
-                                   'checked or read the wide range\'s cut, so no copy is made for it')
-    if not held:
-        return 'uplink', 'ERROR', f'wide.tsv: cuts_held {w.get("cuts_held")} once the uplink was gone: no cut held'
-    if up0 is None or up1 is None or up1 != up0:
-        return 'uplink', 'ERROR', (f'wide.tsv: `uploaded` {w.get("uploaded_before")} before the wide range and '
-                                   f'{w.get("uploaded_gone")} once the uplink was gone: the wide range\'s cut may have '
-                                   'been committed')
-    u = f.table('uplink.tsv')
-    if u is None:
-        return 'uplink', 'ERROR', 'no uplink.tsv: the uplink was not taken away'
-    gone = number(u.get('gone_ms'))
-    if u.get('state') != 'lease_lost' or gone is None:
-        return 'uplink', 'ERROR', (f'uplink.tsv: upload_state {u.get("state")} once node B took the lease, not '
-                                   'lease_lost: the rig\'s premise, the uplink gone, does not hold')
-    after = [number(r.get('uploaded')) for r in rows if r['t'] >= gone and number(r.get('uploaded')) is not None]
-    if after and max(after) > after[0]:
-        return 'uplink', 'ERROR', (f'`uploaded` rose from {after[0]} to {max(after)} after the uplink was gone: '
-                                   'the rig\'s premise does not hold')
-    return 'uplink', 'ok', (f'upload_state lease_lost from {gone} on, `uploaded` {after[0] if after else "unread"} '
-                            f'in every poll after it ({len(after)}) and before the wide range; cuts_held {held}')
-
-
-def info_wide(f):
-    w = f.table('wide.tsv') or {}
-    return 'wide', 'INFO', ', '.join(f'{k} {w.get(k, "missing")}' for k in (
-        'avail', 'fill', 'wide', 'taken', 'uploaded_before', 'uploaded_gone', 'cuts_held', 'copies', 'since_cut', 'evictable'))
 
 
 def info_copies(rows, size):
@@ -563,29 +540,42 @@ def is_held(r):
     return (number(r.get('cache_writes_held')) or 0) > 0
 
 
-def judge_held_short(rows):
+def hold_limit(f, family):
+    """The longest the bound may hold a write: HOLD_LIMIT_MS (cfloor), or chold's outage and RECOVER_MS; None
+    where chold's store.tsv has no outage."""
+    if family != 'hold':
+        return HOLD_LIMIT_MS
+    down, up = f.store()
+    if down is None or up is None:
+        return None
+    return up - down + recover_ms(f)
+
+
+def judge_held_short(rows, limit=HOLD_LIMIT_MS):
     miss = absent(rows, 'cache_hold')
     if miss:
         return waiting('held_short', miss)
     rs = runs(rows, is_bound)
     if not rs:
         return 'held_short', 'INFO', 'no poll saw cache_hold bound'
-    long_runs = [(rows[a]['t'], rows[b]['t'] - rows[a]['t']) for a, b in rs if rows[b]['t'] - rows[a]['t'] > HOLD_LIMIT_MS]
+    if limit is None:
+        return 'held_short', 'ERROR', 'store.tsv has no outage (down and up) to hold the bound\'s hold against'
+    long_runs = [(rows[a]['t'], rows[b]['t'] - rows[a]['t']) for a, b in rs if rows[b]['t'] - rows[a]['t'] > limit]
     old = [(r['ms'], number(r.get('cache_held_oldest_ms'))) for r in rows
-           if is_bound(r) and (number(r.get('cache_held_oldest_ms')) or 0) > HOLD_LIMIT_MS]
+           if is_bound(r) and (number(r.get('cache_held_oldest_ms')) or 0) > limit]
     span = max(rows[b]['t'] - rows[a]['t'] for a, b in rs)
     most = max((number(r.get('cache_held_oldest_ms')) or 0) for r in rows if is_bound(r))
     if long_runs or old:
         said = []
         if long_runs:
-            said.append(f'{len(long_runs)} runs of cache_hold bound longer than {HOLD_LIMIT_MS} ms: '
+            said.append(f'{len(long_runs)} runs of cache_hold bound longer than {limit} ms: '
                         + ' '.join(f'{t}+{d}' for t, d in long_runs[:4]))
         if old:
-            said.append(f'{len(old)} polls with cache_hold bound and cache_held_oldest_ms above {HOLD_LIMIT_MS}: '
+            said.append(f'{len(old)} polls with cache_hold bound and cache_held_oldest_ms above {limit}: '
                         + ' '.join(f'{ms}:{a}' for ms, a in old[:4]))
         return 'held_short', 'FAILED', '; '.join(said)
     return 'held_short', 'ok', (f'{len(rs)} runs of cache_hold bound, the longest {span} ms between its first and '
-                                f'last poll, cache_held_oldest_ms at most {most}, the limit {HOLD_LIMIT_MS}')
+                                f'last poll, cache_held_oldest_ms at most {most}, the limit {limit}')
 
 
 def judge_held_age(rows):
@@ -625,6 +615,65 @@ def recover_ms(f):
 
 # --- chold. ---
 
+def judge_premise(rows, f):
+    h = f.table('hold.tsv')
+    if h is None:
+        return 'premise', 'ERROR', 'no hold.tsv: serve 2 was not started with the store down'
+    since, want, share = number(h.get('since_cut')), number(h.get('want')), number(h.get('share'))
+    if h.get('upload_eviction') == 'allowed':
+        return 'premise', 'ERROR', ('hold.tsv: upload_eviction allowed at serve 2\'s start, before the store went down: '
+                                    'a check came, and the bound\'s hold with eviction not allowed is not reached')
+    if since is None or want is None or share is None:
+        return 'premise', 'ERROR', f'hold.tsv: since_cut {h.get("since_cut")}, want {h.get("want")}, share {h.get("share")}'
+    if since + want > share:
+        return 'premise', 'ERROR', (f'hold.tsv: the since-cut regions {since} with {want} bytes to write pass the share '
+                                    f'{share}: the writes go by the fallback, not the hold')
+    dr = window(rows, f)
+    if dr is None:
+        return 'premise', 'ERROR', 'store.tsv says the store never went down'
+    allowed = [r for r in dr if r.get('upload_eviction') == 'allowed']
+    if allowed:
+        return 'premise', 'ERROR', (f'upload_eviction allowed at {allowed[0]["ms"]} with the store down: eviction was '
+                                    'allowed in the outage, the case is not reached')
+    return 'premise', 'ok', (f'serve 2: upload_state {h.get("upload_state")}, upload_eviction {h.get("upload_eviction")}, '
+                             f'since-cut {since} with {want} to write within the share {share}; no poll of the outage '
+                             f'({len(dr)}) with eviction allowed')
+
+
+def info_fill(f):
+    w = f.table('fill.tsv') or {}
+    h = f.table('hold.tsv') or {}
+    return 'fill', 'INFO', (', '.join(f'{k} {w.get(k, "missing")}' for k in ('image_before', 'share', 'fill', 'image',
+                                                                             'since_cut', 'passes'))
+                            + '; serve 2: ' + ', '.join(f'{k} {h.get(k, "missing")}' for k in (
+                                'image', 'since_cut', 'state', 'want', 'import_s')))
+
+
+def info_outage(rows, f):
+    dr = window(rows, f)
+    if dr is None:
+        return 'outage', 'INFO', 'the store never went down'
+    down, up = f.store()
+
+    def words(key):
+        out = []
+        for r in dr:
+            w = r.get(key, '-')
+            if not out or out[-1] != w:
+                out.append(w)
+        return ' '.join(out[:10]) or 'unread'
+    held = next((r for r in dr if is_held(r)), None)
+    cuts = [number(r.get('cuts_held')) for r in dr if number(r.get('cuts_held')) is not None]
+    past = [number(r.get('cache_past_bound')) for r in dr if number(r.get('cache_past_bound')) is not None]
+    return 'outage', 'INFO', (f'{(up - down) if up is not None else "unended"} ms, {len(dr)} polls: upload_state '
+                              f'{words("upload_state")}; upload_eviction {words("upload_eviction")}; cuts_held '
+                              f'{min(cuts) if cuts else "unread"} to {max(cuts) if cuts else "unread"}; cache_past_bound '
+                              f'{min(past) if past else "unread"} to {max(past) if past else "unread"}; the first held '
+                              f'write {held["ms"] - down if held else "none"} ms after the down'
+                              + (f' (cache_hold {held.get("cache_hold")}, cache_writes_held {held.get("cache_writes_held")}, '
+                                 f'cuts_held {held.get("cuts_held", "unread")})' if held else ''))
+
+
 def judge_held_by_bound(rows, f):
     got = None
     for label in ('rest', 'end', 'work'):
@@ -642,9 +691,19 @@ def judge_held_by_bound(rows, f):
             return waiting('held_by_bound', ['cache_writes_held_max'])
         return 'held_by_bound', 'ERROR', 'no read of cache_writes_held_max'
     if got[1] == 0:
-        said = ' (the volume failed)' if failed_seen(rows, f) else ''
-        return 'held_by_bound', 'ERROR', (f'{got[0]}: cache_writes_held_max 0{said}: the rig did not reach the case, '
-                                          'a write held by the bound')
+        if failed_seen(rows, f):
+            return 'held_by_bound', 'INFO', (f'{got[0]}: cache_writes_held_max 0, the volume failed: no write was '
+                                             'counted held, the failure is not_failed\'s to judge')
+        dr = window(rows, f) or []
+        past = [number(r.get('cache_past_bound')) for r in dr if number(r.get('cache_past_bound')) is not None]
+        went = ''
+        if past and max(past) > min(past):
+            r = next(r for r in dr if number(r.get('cache_past_bound')) == max(past))
+            went = (f'; cache_past_bound rose from {min(past)} to {max(past)} in the outage (at {r["ms"]}: '
+                    f'upload_state {r.get("upload_state")}, upload_eviction {r.get("upload_eviction")}, cuts_held '
+                    f'{r.get("cuts_held", "unread")}, cache_hold {r.get("cache_hold")}): the writes went past the bound')
+        return 'held_by_bound', 'ERROR', (f'{got[0]}: cache_writes_held_max 0 and the volume did not fail: the rig did '
+                                          f'not reach the case, a write held by the bound{went}')
     return 'held_by_bound', 'ok', f'{got[0]}: cache_writes_held_max {got[1]}'
 
 
@@ -655,25 +714,28 @@ def info_held_seen(rows):
     return 'held_seen', 'INFO', f'{len(word)} polls saw cache_hold bound with a write held, the first at {word[0]["ms"]}'
 
 
-def judge_wake(rows):
-    miss = absent(rows, 'cache_hold', 'cache_held_oldest_ms')
+def judge_wake(rows, f):
+    """Once eviction is allowed after the store's return, the held writes go on at the allow or a punch: none
+    still held WAKE_MS after the first poll that says allowed."""
+    miss = absent(rows, 'cache_writes_held', 'upload_eviction')
     if miss:
         return waiting('wake', miss)
-    held = [(r['ms'], number(r.get('cache_held_oldest_ms'))) for r in rows if is_bound(r) and is_held(r)]
-    if not held:
-        return 'wake', 'INFO', ('no poll saw cache_hold bound with a write held (the word is racy: a hold under '
-                                f'{WAKE_MS} ms falls between polls): nothing to judge')
-    late = [(ms, a) for ms, a in held if a is not None and a > WAKE_MS]
-    noage = [ms for ms, a in held if a is None]
-    most = max((a or 0) for _, a in held)
+    _, up = f.store()
+    if up is None:
+        return 'wake', 'ERROR', 'store.tsv says the store never came back'
+    first = next((r for r in rows if r['t'] >= up and r.get('upload_eviction') == 'allowed'), None)
+    if first is None:
+        return 'wake', 'ERROR', ('no poll after the store\'s return says upload_eviction allowed: the uploader\'s check '
+                                 'that lets the held writes go never came')
+    ta = first['t']
+    held = [r for r in rows if r['t'] >= ta and r.get('upload_eviction') == 'allowed' and is_held(r)]
+    late = [r for r in held if r['t'] - ta >= WAKE_MS]
     if late:
-        return 'wake', 'FAILED', (f'{len(late)} of {len(held)} polls with a write held by the bound for more than '
-                                  f'{WAKE_MS} ms (most {most}): not let go at the punch or the release that makes '
-                                  f'room: ' + ' '.join(f'{ms}:{a}' for ms, a in late[:6]))
-    if noage:
-        return 'wake', 'ERROR', (f'{len(noage)} of {len(held)} polls with a write held by the bound and no '
-                                 f'cache_held_oldest_ms: ' + ' '.join(str(ms) for ms in noage[:6]))
-    return 'wake', 'ok', f'{len(held)} polls with a write held by the bound, the oldest at most {most} ms (limit {WAKE_MS})'
+        return 'wake', 'FAILED', (f'{len(late)} polls with eviction allowed and a write held {WAKE_MS} ms or more after '
+                                  f'the first that said allowed (at {first["ms"]}): not let go at the allow or the punch '
+                                  'that makes room: ' + ' '.join(f'{r["ms"]}:+{r["t"] - ta}' for r in late[:6]))
+    return 'wake', 'ok', (f'eviction allowed from {first["ms"]}, {ta - up} ms after the store\'s return; '
+                          f'{len(held)} polls with it allowed saw a write held, none {WAKE_MS} ms on')
 
 
 def info_past(f):
@@ -806,7 +868,8 @@ def judge_since_cut_rises(rows, f, bound, size):
 
 
 def back_poll(rows, f, bound):
-    """The first poll after the store's return with cache_overshoot 0 and used at or under the bound."""
+    """The first poll after the store's return with cache_overshoot 0, used at or under the bound and no write
+    held."""
     _, up = f.store()
     if up is None:
         return None
@@ -814,7 +877,7 @@ def back_poll(rows, f, bound):
         if r['t'] < up:
             continue
         c = counted(r)
-        if r.get('cache_overshoot') == '0' and (c is None or c[0] <= bound):
+        if r.get('cache_overshoot') == '0' and (c is None or c[0] <= bound) and not is_held(r):
             return r
     return None
 
@@ -830,16 +893,17 @@ def judge_recovery(rows, f, bound):
     if r is not None:
         d = r['t'] - up
         if d > limit:
-            return 'recovery', 'FAILED', (f'used at or under the bound {d} ms after the store\'s return, past the limit '
-                                          f'of {limit} ms')
-        return 'recovery', 'ok', f'used at or under the bound {d} ms after the store\'s return (limit {limit} ms)'
+            return 'recovery', 'FAILED', (f'used at or under the bound with no write held {d} ms after the store\'s '
+                                          f'return, past the limit of {limit} ms')
+        return 'recovery', 'ok', (f'used at or under the bound with no write held {d} ms after the store\'s return '
+                                  f'(limit {limit} ms)')
     b = f.table('back.tsv') or {}
     sec = number(b.get('seconds'))
     if sec is not None and sec * 1000 <= limit:
         return 'recovery', 'ok', (f'no poll saw it, back.tsv: no overshoot {sec} s after the store\'s return '
                                   f'(limit {limit} ms)')
-    return 'recovery', 'FAILED', (f'no poll with cache_overshoot 0 and used at or under the bound within {limit} ms of '
-                                  f'the store\'s return; back.tsv: {b.get("seconds", "missing")} s (its own limit '
+    return 'recovery', 'FAILED', (f'no poll with cache_overshoot 0, used at or under the bound and no write held '
+                                  f'within {limit} ms of the store\'s return; back.tsv: {b.get("seconds", "missing")} s (its own limit '
                                   f'{b.get("limit", "missing")} s)')
 
 
@@ -964,24 +1028,26 @@ def judge_pins(f, rep, name):
     rep.put(*judge_first_commit(work))
     rep.put(*judge_hold_words(rows))
     rep.put(*judge_hold_held(rows))
-    rep.put(*judge_held_short(rows))
+    rep.put(*judge_held_short(rows, hold_limit(f, family)))
     rep.put(*judge_held_age(rows))
     if family == 'hold':
-        rep.put(*judge_uplink(rows, f))
+        rep.put(*judge_premise(rows, f))
+        rep.put(*info_fill(f))
+        rep.put(*info_outage(rows, f))
         rep.put(*info_copies(rows, size))
-        rep.put(*info_wide(f))
         rep.put(*judge_held_by_bound(rows, f))
         rep.put(*info_held_seen(rows))
-        rep.put(*judge_wake(rows))
+        if not lost:
+            rep.put(*judge_wake(rows, f))
         rep.put(*info_past(f))
     else:
         rep.put(*judge_past_bound(rows, f, bound, size, work))
         rep.put(*judge_overshoot(rows, f, bound, size, work))
-        rep.put(*judge_since_cut_rises(rows, f, bound, size))
         rep.put(*since_most(rows, f, bound, size))
-        if not lost:
-            rep.put(*judge_recovery(rows, f, bound))
-        rep.put(*info_backoff(rows, f, bound))
+    rep.put(*judge_since_cut_rises(rows, f, bound, size))
+    if not lost:
+        rep.put(*judge_recovery(rows, f, bound))
+    rep.put(*info_backoff(rows, f, bound))
     rep.put(*figures(rows, bound, size))
     if lost:
         r = f.table('rescue.tsv') or {}
@@ -1005,8 +1071,8 @@ def rename(line, key):
 def judge_control(kind, lines):
     """The control's line from the pins judged under the plant."""
     key = CTL[kind]
-    if kind in ('hold-error', 'no-wake'):
-        hb = next((v for k, v, _ in lines.lines if k == 'held_by_bound'), None)
+    hb = next((v for k, v, _ in lines.lines if k == 'held_by_bound'), None)
+    if kind == 'no-wake':
         if hb == 'WAITING':
             return key, 'WAITING', f'--plant {kind}: held_by_bound WAITING, this daemon\'s status has not the key'
         if hb != 'ok':
@@ -1018,9 +1084,14 @@ def judge_control(kind, lines):
     wait = [k for k, v, _ in lines.lines if v == 'WAITING' and k in EXPECTED[kind]]
     if wait:
         return key, 'WAITING', f'--plant {kind}: {" ".join(wait)} WAITING, this daemon\'s status has not the keys'
-    if kind == 'no-wake' and any(k == 'wake' and v == 'INFO' for k, v, _ in lines.lines):
-        return key, 'ERROR', ('--plant no-wake: no poll saw cache_hold bound with a write held, so the control '
-                              'shows nothing either way (it needs a sighting)')
+    if kind == 'hold-error':
+        if hb == 'WAITING':
+            return key, 'WAITING', f'--plant {kind}: held_by_bound WAITING, this daemon\'s status has not the key'
+        if hb == 'ok':
+            return key, 'FAILED', (f'--plant {kind}: a write was held by the bound and nothing failed: the hold was '
+                                   'not replaced by a failure')
+        return key, 'ERROR', (f'--plant {kind}: no write held and nothing failed (held_by_bound {hb or "not judged"}): '
+                              'the pass did not reach the case, the control shows nothing either way')
     errors = [k for k, v, _ in lines.lines if v == 'ERROR']
     if errors:
         return key, 'ERROR', (f'--plant {kind} caught by none of {" ".join(EXPECTED[kind])}, and {" ".join(errors)} '

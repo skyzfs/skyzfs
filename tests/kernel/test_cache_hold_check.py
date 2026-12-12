@@ -2,15 +2,18 @@
 """Tests of the courses chold and cfloor's check and their controls'
 (cache_hold_check.py): a course directory made here as
 cache-hold-record.sh leaves it, from a daemon that holds and falls back
-as the M3.8 design note, #248 and #254 say, passes every line; each pin
-is then shown to catch a fault planted in what a daemon did (a hold of
-the bound that lasts, an age that runs ahead of the clock, a held write
-not let go at the punch, none held and the volume failed, the fallback
-never entered in the outage, an overshoot above its most, the since-cut
-regions falling with nothing committed, no return to the bound within
-the limit from the store's return, a hold for free space with room, a
-file that reads back changed, a scrub with errors, a writer held, a sync
-that failed, an uplink that was not gone), a file the course did not
+as the M3.8 design note, #248, #254 and #257 say, passes every line;
+each pin is then shown to catch a fault planted in what a daemon did (a
+hold of the bound past the outage and the time to recover, an age that
+runs ahead of the clock, a write still held once eviction is allowed,
+none held and nothing failed, writes let past the bound instead of
+held, the fallback never entered in the outage, an overshoot above its
+most, the since-cut regions falling with nothing committed, no return to
+the bound within the limit from the store's return, a hold for free
+space with room, a file that reads back changed, a scrub with errors, a
+writer held, a sync that failed), a premise the course did not set
+(eviction allowed before or during the outage, the since-cut regions
+and the writes past the share) reads ERROR, a file the course did not
 leave reads ERROR (never a pass), a status key an older daemon lacks
 reads WAITING, the racy hold word is INFO, and each control reads
 CAUGHT (with the check's exit 0), missed, ERROR or WAITING as it should.
@@ -44,7 +47,7 @@ COLS = ['ms'] + ('state age_ms cache_bound cache_floor cache_under_floor cache_u
                  'cache_used_state cache_overshoot cache_overshoot_max cache_past_bound cache_hold cache_writes_held '
                  'cache_writes_held_max cache_held_oldest_ms cache_since_cut cache_evictable cache_evicted '
                  'cache_passes cache_fs_free cache_reserve cache_reads_waiting uploaded upload_state '
-                 'upload_wait_ms upload_errors upload_eviction').split()
+                 'upload_wait_ms upload_errors upload_eviction cuts_held').split()
 
 
 def digest(n):
@@ -66,8 +69,8 @@ class Course:
         self.rdir = tempfile.mkdtemp()
         self.h = os.path.join(self.rdir, 'h')
         os.makedirs(self.h)
-        self.bound = LEAST if self.family == 'floor' else LEAST + TERM
-        self.copies = TERM if self.family == 'hold' else 2 * MIB
+        self.bound = LEAST if self.family == 'floor' else LEAST + 2 * TERM
+        self.copies = 2 * MIB
         self.share = self.bound - TERM - STATE
         self.under = '1' if self.kind == 'no-fallback' else '0'
         w = self.w
@@ -82,10 +85,12 @@ class Course:
         w('bound.txt', f'{self.bound}\n')
         w('verdicts.tsv', '')
         if self.family == 'hold':
-            w('uplink.tsv', f'gone_ms\t{T0 + 50}\nstate\tlease_lost\n')
-            w('wide.tsv', f'avail\t{300 * MIB}\nfill\t{84 * MIB}\nwide\t{200 * MIB}\ntaken\treading\nuploaded_before\t5\n'
-                          f'uploaded_gone\t5\ncuts_held\t2\ncopies\t{MIB}\nsince_cut\t{204 * MIB}\n'
-                          f'evictable\t{80 * MIB}\n')
+            self.committed = self.share * 85 // 100
+            want = self.bound - STATE - self.committed + 64 * MIB
+            w('fill.tsv', f'image_before\t{8 * MIB}\nshare\t{self.share}\nfill\t{self.committed - 8 * MIB}\n'
+                          f'image\t{self.committed}\nsince_cut\t{4 * MIB}\npasses\t0\n')
+            w('hold.tsv', f'image\t{self.committed}\nsince_cut\t{4 * MIB}\nstate\t{STATE}\nshare\t{self.share}\n'
+                          f'upload_state\tidle\nupload_eviction\tnot_told\nwant\t{want}\nimport_s\t2\n')
         w('sync.tsv', 'rc\t0\nseconds\t2\nlimit\t300\n')
         self.past = 0
         self.held_max = 0
@@ -116,21 +121,29 @@ class Course:
         self.status('work', image=self.share * 89 // 100)
         self.status('end', image=self.share * 89 // 100, first='seconds 1\n')
         self.status('rest', image=self.share * 89 // 100)
-        if self.family == 'floor':
-            w('back.tsv', f'seconds\t1\nlimit\t600\nup_ms\t{self.up}\n')
-            w('prescrub.rc', '0\n')
+        w('back.tsv', f'seconds\t1\nlimit\t600\nup_ms\t{self.up}\n')
+        w('prescrub.rc', '0\n')
 
     def plan_hold(self):
-        # The image climbs to the share; a write held by the bound for 30 ms and 60 ms in two polls, let go;
-        # again 20 ms; the image down to 89 %.
-        plan = [(10, {}), (60, {}), (94, {}), (99, {'hold': 'bound', 'held': 3, 'age': 30}),
-                (99, {'hold': 'bound', 'held': 2, 'age': 60}), (90, {}), (95, {}),
-                (99, {'hold': 'bound', 'held': 1, 'age': 20}), (89, {}), (89, {})]
-        for p, ex in plan:
+        # Serve 2 with the committed image, eviction not told; the store down at T0 + 250; new blocks raise the
+        # image and the since-cut regions; from T0 + 500 two writes held by the bound, used over it, the hold
+        # growing to 730 ms; the store back at T0 + 1150; at T0 + 1300 eviction allowed, none held, the image
+        # evicted to 89 % of the share.
+        self.down, self.up = T0 + 250, T0 + 1150
+        self.w('store.tsv', f'down\t{self.down}\nup\t{self.up}\n')
+        over = self.share + TERM
+        plan = [(self.committed, 4, {}), (self.committed, 4, {}),
+                (self.committed + 40 * MIB, 40, {'up': 'backoff'}), (self.committed + 120 * MIB, 120, {'up': 'backoff'})]
+        plan += [(over, 200, {'up': 'backoff', 'hold': 'bound', 'held': 2, 'age': 30 + 100 * k}) for k in range(7)]
+        plan += [(over, 200, {'up': 'checking', 'hold': 'bound', 'held': 2, 'age': 730}),
+                 (self.share * 89 // 100, 8, {'ev': 'allowed', 'up': 'idle'}),
+                 (self.share * 89 // 100, 8, {'ev': 'allowed', 'up': 'idle'})]
+        for image, since, ex in plan:
             self.t += 100
             self.held_max = max(self.held_max, ex.get('held', 0))
-            self.rows.append(self.row(self.t, image=self.share * p // 100, hold=ex.get('hold', 'none'),
-                                      held=ex.get('held', 0), age=ex.get('age', 0)))
+            self.rows.append(self.row(self.t, image=image, since=since * MIB, hold=ex.get('hold', 'none'),
+                                      held=ex.get('held', 0), age=ex.get('age', 0), upload_state=ex.get('up', 'idle'),
+                                      eviction=ex.get('ev', 'not_told'), cuts=2 if self.t > self.down else 0))
 
     def plan_floor(self):
         # Before the store goes: since-cut small; then rising past the share, the fallback entered, the
@@ -155,7 +168,7 @@ class Course:
             fh.write(text)
 
     def fields(self, image, hold='none', held=0, age=0, since=None, state='serving', uploaded=5,
-               upload_state='idle', upload_wait_ms=0):
+               upload_state='idle', upload_wait_ms=0, eviction='allowed', cuts=0):
         over = max(image + self.copies + STATE - self.bound, 0)
         self.over_max = max(self.over_max, over)
         return {'state': state, 'age_ms': 10, 'cache_bound': self.bound, 'cache_floor': F,
@@ -166,7 +179,8 @@ class Course:
                 'cache_since_cut': 4 * MIB if since is None else since, 'cache_evictable': 8 * MIB,
                 'cache_evicted': 40, 'cache_passes': 3, 'cache_fs_free': 40 << 30, 'cache_reserve': F,
                 'cache_reads_waiting': 0, 'uploaded': uploaded, 'upload_state': upload_state,
-                'upload_wait_ms': upload_wait_ms, 'upload_errors': 0, 'upload_eviction': 'allowed'}
+                'upload_wait_ms': upload_wait_ms, 'upload_errors': 0, 'upload_eviction': eviction,
+                'cuts_held': cuts}
 
     def row(self, t, **kw):
         f = self.fields(**kw)
@@ -243,52 +257,50 @@ class Base(unittest.TestCase):
 
 
 class TestHold(Base):
+    # The fixture's rows: 0-1 before the down (T0 + 250); 2-3 the image rising with none held; 4-10 two writes
+    # held by the bound; 11 still held after the store's return (T0 + 1150); 12-13 eviction allowed, none held.
+
     def test_a_daemon_that_holds_as_built_passes(self):
         got = self.c.judge()
         bad = {k: v for k, v in got.items() if v[0] not in ('ok', 'INFO')}
         self.assertEqual(bad, {})
-        for k in ('start', 'uplink', 'workload', 'sync', 'not_failed', 'first_commit', 'hold_words', 'hold_held',
-                  'held_short', 'held_age', 'held_by_bound', 'wake', 'writer_err', 'pool_clean',
-                  'digests', 'seed_digests', 'scrub', 'pool_clean_read', 'overshoot_rest'):
+        for k in ('start', 'premise', 'workload', 'sync', 'not_failed', 'first_commit', 'hold_words', 'hold_held',
+                  'held_short', 'held_age', 'held_by_bound', 'wake', 'since_cut_rises', 'recovery', 'writer_err',
+                  'pool_clean', 'digests', 'seed_digests', 'scrub', 'pool_clean_read', 'overshoot_rest'):
             self.assertEqual(got[k][0], 'ok', k)
-        for k in ('bound_terms', 'figures', 'zed', 'past_bound', 'copies', 'held_seen'):
+        for k in ('bound_terms', 'figures', 'zed', 'past_bound', 'copies', 'held_seen', 'fill', 'outage', 'backoff'):
             self.assertEqual(got[k][0], 'INFO', k)
-        self.assertIn('at the term', got['copies'][1])
-        self.assertNotIn('recovery', got)
+        self.assertIn('never at the term', got['copies'][1])
+        self.assertIn('the limit 15900', got['held_short'][1])
+        self.assertNotIn('uplink', got)
         self.assertEqual(self.c.rc, 0)
 
     def test_start_catches_a_bound_or_floor_other_than_made(self):
-        self.c.edit_status('s0', 'cache_bound', LEAST + 4096)
+        self.c.edit_status('s0', 'cache_bound', self.c.bound + 4096)
         self.assertEqual(self.verdict('start'), 'FAILED')
-        self.c.edit_status('s0', 'cache_bound', LEAST)
+        self.c.edit_status('s0', 'cache_bound', self.c.bound)
         self.c.edit_status('s0', 'cache_under_floor', 1)
         self.assertEqual(self.verdict('start'), 'FAILED')
 
-    def test_uplink_is_the_rigs_where_the_lease_was_not_lost_or_uploads_went_on(self):
-        self.c.w('uplink.tsv', f'gone_ms\t{T0 + 50}\nstate\tidle\n')
-        self.assertEqual(self.verdict('uplink'), 'ERROR')
-        self.c.w('uplink.tsv', f'gone_ms\t{T0 + 50}\nstate\tlease_lost\n')
-        self.edit_rows(lambda i, r: i >= 6, uploaded=6)
-        self.assertEqual(self.verdict('uplink'), 'ERROR')
-        self.c.gone('uplink.tsv')
-        self.assertEqual(self.verdict('uplink'), 'ERROR')
+    def test_premise_is_the_rigs_where_the_case_was_not_set(self):
+        hold = 'image\t1\nsince_cut\t%d\nstate\t1\nshare\t%d\nupload_state\tidle\nupload_eviction\t%s\nwant\t%d\n'
+        share = self.c.share
+        self.c.w('hold.tsv', hold % (4 * MIB, share, 'allowed', 64 * MIB))
+        self.assertEqual(self.verdict('premise'), 'ERROR')
+        self.assertEqual(self.c.rc, 2)
+        # The since-cut regions and the writes pass the share: the fallback's case, not the hold's.
+        self.c.w('hold.tsv', hold % (share - 32 * MIB, share, 'not_told', 64 * MIB))
+        self.assertEqual(self.verdict('premise'), 'ERROR')
+        self.c.w('hold.tsv', hold % (share - 64 * MIB, share, 'not_told', 64 * MIB))
+        self.assertEqual(self.verdict('premise'), 'ok')
+        self.c.gone('hold.tsv')
+        self.assertEqual(self.verdict('premise'), 'ERROR')
 
-    def test_uplink_is_the_rigs_where_the_wide_range_was_committed_or_no_cut_held(self):
-        wide = f'avail\t1\nfill\t1\nwide\t{200 * MIB}\ntaken\t%s\nuploaded_before\t5\nuploaded_gone\t%s\ncuts_held\t%s\n'
-        self.c.w('wide.tsv', wide % ('none', 5, 2))
-        self.assertEqual(self.verdict('uplink'), 'ERROR')
-        self.c.w('wide.tsv', wide % ('checking', 5, 2))
-        self.assertEqual(self.verdict('uplink'), 'ok')
-        wide = wide.replace('taken\t%s', 'taken\treading')
-        self.c.w('wide.tsv', wide % (6, 2))
-        self.assertEqual(self.verdict('uplink'), 'ERROR')
-        self.c.w('wide.tsv', wide % (5, 0))
-        self.assertEqual(self.verdict('uplink'), 'ERROR')
-        self.c.w('wide.tsv', wide % (5, 2))
-        self.assertEqual(self.verdict('uplink'), 'ok')
-        self.c.gone('wide.tsv')
-        self.assertEqual(self.verdict('uplink'), 'ERROR')
-        self.assertEqual(self.c.judge()['wide'][0], 'INFO')
+    def test_premise_is_the_rigs_where_eviction_was_allowed_in_the_outage(self):
+        self.edit_rows(lambda i, r: i == 6, upload_eviction='allowed')
+        self.assertEqual(self.verdict('premise'), 'ERROR')
+        self.c.w('store.tsv', f'down\tnone\nup\t{self.c.up}\n')
+        self.assertEqual(self.verdict('premise'), 'ERROR')
 
     def test_sync_catches_a_sync_that_failed_or_was_held(self):
         self.c.w('sync.tsv', 'rc\t1\nseconds\t3\nlimit\t300\n')
@@ -304,61 +316,90 @@ class TestHold(Base):
     def test_a_key_the_daemons_status_lacks_waits(self):
         self.drop('cache_hold', 'cache_held_oldest_ms')
         got = self.c.judge()
-        for k in ('hold_words', 'hold_held', 'held_short', 'held_age', 'wake'):
+        for k in ('hold_words', 'hold_held', 'held_short', 'held_age'):
             self.assertEqual(got[k][0], 'WAITING', k)
         self.assertEqual(self.c.rc, 0)
+        self.drop('upload_eviction')
+        self.assertEqual(self.verdict('wake'), 'WAITING')
 
-    def test_copies_info_says_where_they_never_reached_the_term(self):
-        self.edit_rows(lambda i, r: True, cache_used_copies=MIB)
+    def test_copies_info_says_where_they_reached_the_term(self):
+        self.edit_rows(lambda i, r: i >= 5, cache_used_copies=TERM)
         got = self.c.judge()
         self.assertEqual(got['copies'][0], 'INFO')
-        self.assertIn('never at the term', got['copies'][1])
+        self.assertIn('at the term from', got['copies'][1])
 
-    def test_held_short_catches_a_hold_of_the_bound_that_lasts(self):
-        # Every poll from the 4th on held by the bound: a run of 700 ms; with the limit at 500 ms it fails.
-        self.edit_rows(lambda i, r: i >= 3, cache_hold='bound', cache_writes_held=1, cache_held_oldest_ms=40)
-        old = hc.HOLD_LIMIT_MS
-        try:
-            hc.HOLD_LIMIT_MS = 500
-            self.assertEqual(self.verdict('held_short'), 'FAILED')
-        finally:
-            hc.HOLD_LIMIT_MS = old
+    def test_held_short_is_the_outage_and_the_recovery_limit(self):
+        # The bound's hold from row 2 to row 12: 1000 ms, past an outage of 900 ms with no time to recover.
+        self.edit_rows(lambda i, r: 2 <= i <= 12, cache_hold='bound', cache_writes_held=1, cache_held_oldest_ms=40)
         self.assertEqual(self.verdict('held_short'), 'ok')
+        old = hc.RECOVER_DEFAULT_MS
+        try:
+            hc.RECOVER_DEFAULT_MS = 0
+            self.assertEqual(self.verdict('held_short'), 'FAILED')
+            self.c.w('arch.txt', 'aarch64\n')
+            self.assertEqual(self.verdict('held_short'), 'ok')
+        finally:
+            hc.RECOVER_DEFAULT_MS = old
 
     def test_held_short_catches_an_oldest_held_write_past_the_limit(self):
-        self.edit_rows(lambda i, r: i == 3, cache_held_oldest_ms=hc.HOLD_LIMIT_MS + 1)
+        self.edit_rows(lambda i, r: i == 8, cache_held_oldest_ms=900 + hc.RECOVER_DEFAULT_MS + 1)
         self.assertEqual(self.verdict('held_short'), 'FAILED')
+        self.edit_rows(lambda i, r: i == 8, cache_held_oldest_ms=900 + hc.RECOVER_DEFAULT_MS)
+        self.assertEqual(self.verdict('held_short'), 'ok')
+
+    def test_held_short_with_no_outage_is_the_rigs(self):
+        self.c.w('store.tsv', f'down\t{self.c.down}\nup\tnone\n')
+        self.assertEqual(self.verdict('held_short'), 'ERROR')
 
     def test_held_age_catches_an_age_older_than_the_hold(self):
-        # 30 ms after a poll with none held, an age of 6 s.
-        self.edit_rows(lambda i, r: i == 3, cache_held_oldest_ms=6000)
+        # 100 ms after a poll with none held, an age of 6 s.
+        self.edit_rows(lambda i, r: i == 4, cache_held_oldest_ms=6000)
         self.assertEqual(self.verdict('held_age'), 'FAILED')
 
     def test_held_age_catches_an_age_that_runs_ahead_of_the_clock(self):
-        # Two polls 100 ms apart, the age 5.2 s more: the second runs ahead (the first is within its slack).
-        self.edit_rows(lambda i, r: i == 3, cache_held_oldest_ms=4000)
-        self.edit_rows(lambda i, r: i == 4, cache_held_oldest_ms=9300)
+        # Two polls 100 ms apart, the age 5.3 s more: the second runs ahead (the first is within its slack).
+        self.edit_rows(lambda i, r: i == 4, cache_held_oldest_ms=4000)
+        self.edit_rows(lambda i, r: i == 5, cache_held_oldest_ms=9300)
         self.assertEqual(self.verdict('held_age'), 'FAILED')
 
     def test_held_age_takes_the_status_age_into_the_time(self):
-        # The status written 4 s before the poll read it: its age is of then, and 4.2 s after the last poll
+        # The status written 4.1 s before the poll read it: its age is of then, and 4.2 s after the last poll
         # with none held reads as within the time held.
-        self.edit_rows(lambda i, r: i == 3, age_ms=0)
-        self.edit_rows(lambda i, r: i == 2, age_ms=4100)
-        self.edit_rows(lambda i, r: i == 3, cache_held_oldest_ms=9200)
+        self.edit_rows(lambda i, r: i == 4, age_ms=0)
+        self.edit_rows(lambda i, r: i == 3, age_ms=4100)
+        self.edit_rows(lambda i, r: i == 4, cache_held_oldest_ms=9200)
         self.assertEqual(self.verdict('held_age'), 'ok')
+        self.edit_rows(lambda i, r: i == 4, cache_held_oldest_ms=9201)
+        self.assertEqual(self.verdict('held_age'), 'FAILED')
 
-    def test_held_by_bound_none_held_is_the_rigs_serving_or_failed(self):
+    def none_held(self):
         self.edit_rows(lambda i, r: True, cache_hold='none', cache_writes_held=0, cache_writes_held_max=0,
                        cache_held_oldest_ms=0)
         for label in ('work', 'end', 'rest'):
             self.c.edit_status(label, 'cache_writes_held_max', 0)
-        self.assertEqual(self.verdict('held_by_bound'), 'ERROR')
+
+    def test_held_by_bound_none_held_and_nothing_failed_is_the_rigs(self):
+        self.none_held()
+        got = self.c.judge()
+        self.assertEqual(got['held_by_bound'][0], 'ERROR')
+        self.assertNotIn('past the bound', got['held_by_bound'][1])
         self.assertEqual(self.c.rc, 2)
-        # The volume failed as well: still the rig's, never FAILED.
+
+    def test_held_by_bound_names_writes_that_went_past_the_bound(self):
+        # The case the hold is for, with the writes let past the bound instead: the rig says so, with the words.
+        self.none_held()
+        self.edit_rows(lambda i, r: i >= 5, cache_past_bound=3)
+        got = self.c.judge()
+        self.assertEqual(got['held_by_bound'][0], 'ERROR')
+        self.assertIn('cache_past_bound rose from 0 to 3', got['held_by_bound'][1])
+        self.assertIn('upload_eviction not_told, cuts_held 2', got['held_by_bound'][1])
+
+    def test_held_by_bound_none_held_and_the_volume_failed_is_info(self):
+        self.none_held()
         self.edit_rows(lambda i, r: i >= 5, state='failed')
-        self.assertEqual(self.verdict('held_by_bound'), 'ERROR')
-        self.assertEqual(self.verdict('not_failed'), 'FAILED')
+        got = self.c.judge()
+        self.assertEqual(got['held_by_bound'][0], 'INFO')
+        self.assertEqual(got['not_failed'][0], 'FAILED')
 
     def test_a_hold_no_poll_saw_is_info_not_error(self):
         # The word is racy: the running most pins the hold, a sighting is INFO either way.
@@ -366,22 +407,43 @@ class TestHold(Base):
         got = self.c.judge()
         self.assertEqual(got['held_by_bound'][0], 'ok')
         self.assertEqual(got['held_seen'][0], 'INFO')
-        self.assertEqual(got['wake'][0], 'INFO')
+        self.assertEqual(got['held_short'][0], 'INFO')
+        self.assertEqual(got['wake'][0], 'ok')
         self.assertEqual(self.c.rc, 0)
 
-    def test_wake_a_sighting_with_no_age_is_the_rigs_and_catches_nothing(self):
-        self.drop()
-        del self.c.rows[3]['cache_held_oldest_ms']
-        self.c.write_poll()
+    def test_wake_catches_a_held_write_not_let_go_at_the_allow(self):
+        # Eviction allowed from row 11 (T0 + 1200), a write still held at row 13, 200 ms on.
+        self.edit_rows(lambda i, r: i == 11, upload_eviction='allowed')
+        self.edit_rows(lambda i, r: i == 13, cache_writes_held=1, cache_held_oldest_ms=900)
+        self.assertEqual(self.verdict('wake'), 'FAILED')
+        # 100 ms on is within WAKE_MS.
+        self.edit_rows(lambda i, r: i == 13, cache_writes_held=0, cache_held_oldest_ms=0)
+        self.edit_rows(lambda i, r: i == 12, cache_writes_held=1, cache_held_oldest_ms=800)
+        self.assertEqual(self.verdict('wake'), 'ok')
+
+    def test_wake_is_the_rigs_where_eviction_was_never_allowed(self):
+        self.edit_rows(lambda i, r: True, upload_eviction='not_told')
+        got = self.c.judge()
+        self.assertEqual(got['wake'][0], 'ERROR')
+        self.c.w('store.tsv', f'down\t{self.c.down}\nup\tnone\n')
         self.assertEqual(self.verdict('wake'), 'ERROR')
 
-    def test_wake_catches_a_held_write_let_go_only_by_the_timer(self):
-        self.edit_rows(lambda i, r: i == 4, cache_held_oldest_ms=hc.WAKE_MS + 200)
-        self.assertEqual(self.verdict('wake'), 'FAILED')
-        self.assertEqual(self.verdict('held_short'), 'ok')
+    def test_recovery_waits_for_no_write_held(self):
+        # Used back at the bound at row 12 but a write still held there and at row 13: no return, and back.tsv
+        # (which waits for none held as well) says none came.
+        self.edit_rows(lambda i, r: i >= 12, cache_writes_held=1, cache_held_oldest_ms=900)
+        self.assertEqual(self.verdict('recovery'), 'ok')
+        self.c.w('back.tsv', f'seconds\tnone\nlimit\t600\nup_ms\t{self.c.up}\n')
+        self.assertEqual(self.verdict('recovery'), 'FAILED')
+        self.edit_rows(lambda i, r: i == 13, cache_writes_held=0, cache_held_oldest_ms=0)
+        self.assertEqual(self.verdict('recovery'), 'ok')
+
+    def test_since_cut_rises_catches_a_fall_in_the_outage(self):
+        self.edit_rows(lambda i, r: i == 7, cache_since_cut=8 * MIB)
+        self.assertEqual(self.verdict('since_cut_rises'), 'FAILED')
 
     def test_hold_words_catches_a_free_space_hold_with_room(self):
-        self.edit_rows(lambda i, r: i == 3, cache_hold='free_space')
+        self.edit_rows(lambda i, r: i == 5, cache_hold='free_space')
         self.assertEqual(self.verdict('hold_words'), 'FAILED')
         self.edit_rows(lambda i, r: True, cache_fs_free=F - 1)
         self.assertEqual(self.verdict('hold_words'), 'ERROR')
@@ -423,7 +485,8 @@ class TestHold(Base):
 
     def test_a_file_the_course_did_not_leave_is_the_rigs(self):
         for fn, key in (('digests.tsv', 'digests'), ('scrub.rc', 'scrub'), ('pool-status.txt', 'pool_clean'),
-                        ('status-rest.txt', 'overshoot_rest'), ('work.tsv', 'workload'), ('status-s0.txt', 'start')):
+                        ('status-rest.txt', 'overshoot_rest'), ('work.tsv', 'workload'), ('status-s0.txt', 'start'),
+                        ('hold.tsv', 'premise')):
             c = Course('chold')
             try:
                 c.gone(fn)
@@ -437,11 +500,10 @@ class TestHold(Base):
         self.c.w('lost.txt', 'the writer wrote nothing for 60 s with the store up\n')
         self.c.w('work.tsv', f'want\t{3 * LEAST}\nwritten\t{MIB}\nrc\tnone\nended\tstall\nseconds\t60\nfirst\t4\n')
         got = self.c.judge()
-        self.assertEqual(got['not_failed'][0], 'FAILED')
         self.assertEqual(got['workload'][0], 'FAILED')
-        self.assertIn('wake', got)
-        self.assertNotIn('digests', got)
-        self.assertNotIn('scrub', got)
+        self.assertIn('held_by_bound', got)
+        for k in ('wake', 'recovery', 'digests', 'scrub'):
+            self.assertNotIn(k, got)
         self.assertEqual(got['rescue'][0], 'INFO')
 
     def test_a_course_verdict_is_failed(self):
@@ -582,67 +644,90 @@ class TestControls(unittest.TestCase):
         finally:
             c.close()
 
-    def test_hold_error_caught_by_the_failure_on_a_pass_that_held(self):
-        # cache_writes_held_max above 0 (the fixture's), then the volume failed; no poll saw the word.
-        c = Course('choldhe')
+    def none_held(self, c):
         for r in c.rows:
-            r.update(cache_hold='none', cache_writes_held=0, cache_held_oldest_ms=0)
-        for r in c.rows[4:]:
+            r.update(cache_hold='none', cache_writes_held=0, cache_writes_held_max=0, cache_held_oldest_ms=0)
+        for label in ('work', 'end', 'rest'):
+            c.edit_status(label, 'cache_writes_held_max', 0)
+
+    def failed_at(self, c, k):
+        # The plant as it acts: the held write fails, the volume fails, the writer stalls, the course is lost.
+        for r in c.rows[k:]:
             r['state'] = 'failed'
         c.write_poll()
         c.w('lost.txt', 'the writer wrote nothing for 60 s with the store up\n')
         c.w('work.tsv', f'want\t{3 * LEAST}\nwritten\t{MIB}\nrc\tnone\nended\tstall\nseconds\t60\nfirst\t4\n')
+
+    def test_hold_error_caught_by_the_failure_before_anything_was_counted(self):
+        # The write fails where the daemon would hold it: nothing counted held, the volume failed.
+        c = Course('choldhe')
+        self.none_held(c)
+        self.failed_at(c, 4)
         got = self.judged(c)
         self.assertEqual(got['ctl_hold_error'][0], 'ok')
         self.assertIn('not_failed', got['ctl_hold_error'][1])
         self.assertEqual(got['not_failed'][0], 'INFO')
-        self.assertEqual(got['wake'][0], 'INFO')
         self.assertEqual(got['held_by_bound'][0], 'INFO')
         self.assertEqual(c.rc, 0)
 
-    def test_hold_error_on_a_pass_with_none_held_is_error_even_where_it_failed(self):
+    def test_hold_error_caught_by_the_writers_error_alone(self):
         c = Course('choldhe')
-        for r in c.rows:
-            r.update(cache_hold='none', cache_writes_held=0, cache_writes_held_max=0, cache_held_oldest_ms=0)
-        for r in c.rows[4:]:
-            r['state'] = 'failed'
+        self.none_held(c)
         c.write_poll()
-        for label in ('work', 'end', 'rest'):
-            c.edit_status(label, 'cache_writes_held_max', 0)
-        c.w('lost.txt', 'the writer wrote nothing for 60 s with the store up\n')
+        c.w('writer.err', 'dd: error writing \'n7\': No space left on device\n')
+        got = self.judged(c)
+        self.assertEqual(got['ctl_hold_error'][0], 'ok')
+        self.assertIn('writer_err', got['ctl_hold_error'][1])
+
+    def test_hold_error_caught_on_a_pass_that_held_before_it_failed(self):
+        c = Course('choldhe')
+        self.failed_at(c, 6)
+        got = self.judged(c)
+        self.assertEqual(got['ctl_hold_error'][0], 'ok')
+
+    def test_hold_error_with_none_held_and_nothing_failed_is_error(self):
+        c = Course('choldhe')
+        self.none_held(c)
+        c.write_poll()
         got = self.judged(c)
         self.assertEqual(got['ctl_hold_error'][0], 'ERROR')
         self.assertEqual(got['held_by_bound'][0], 'ERROR')
         self.assertEqual(c.rc, 2)
 
-    def test_hold_error_missed_where_nothing_fails(self):
+    def test_hold_error_missed_where_a_write_was_held_and_nothing_failed(self):
         got = self.judged(Course('choldhe'))
         self.assertEqual(got['ctl_hold_error'][0], 'FAILED')
+        self.assertIn('held by the bound and nothing failed', got['ctl_hold_error'][1])
+
+    def test_hold_error_waits_on_a_daemon_without_the_key(self):
+        c = Course('choldhe')
+        for r in c.rows:
+            r.pop('cache_writes_held_max', None)
+        c.write_poll()
+        for label in ('work', 'end', 'rest'):
+            c.edit_status(label, 'cache_writes_held_max', '')
+        got = self.judged(c)
+        self.assertEqual(got['ctl_hold_error'][0], 'WAITING')
+
+    def late_wake(self, c):
+        # Eviction allowed from row 11, a write still held at row 13, 200 ms on: the timer's, not the allow's.
+        c.rows[11]['upload_eviction'] = 'allowed'
+        c.rows[13].update(cache_writes_held=1, cache_held_oldest_ms=900)
+        c.write_poll()
 
     def test_no_wake_caught_by_wake_and_missed_without(self):
         c = Course('choldnw')
-        for r in c.rows[3:5]:
-            r['cache_held_oldest_ms'] = 900
-        c.write_poll()
+        self.late_wake(c)
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'ok')
         self.assertIn('wake', got['ctl_no_wake'][1])
         self.assertEqual(c.rc, 0)
         self.assertEqual(self.judged(Course('choldnw'))['ctl_no_wake'][0], 'FAILED')
 
-    def test_no_wake_a_missing_age_does_not_catch(self):
-        c = Course('choldnw')
-        del c.rows[3]['cache_held_oldest_ms']
-        c.write_poll()
-        got = self.judged(c)
-        self.assertNotEqual(got['ctl_no_wake'][0], 'ok')
-        self.assertEqual(got['wake'][0], 'ERROR')
-        self.assertEqual(c.rc, 2)
-
     def test_no_wake_waits_on_a_daemon_without_the_keys(self):
         c = Course('choldnw')
         for r in c.rows:
-            r.pop('cache_held_oldest_ms', None)
+            r.pop('upload_eviction', None)
         c.write_poll()
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'WAITING')
@@ -654,28 +739,25 @@ class TestControls(unittest.TestCase):
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'FAILED')
 
-    def test_no_wake_on_a_pass_with_none_held_is_error_even_with_late_ages(self):
+    def test_no_wake_on_a_pass_with_none_held_is_error_even_with_a_late_wake(self):
         c = Course('choldnw')
-        for r in c.rows:
-            r['cache_writes_held_max'] = 0
-        for r in c.rows[3:5]:
-            r['cache_held_oldest_ms'] = 900
+        self.late_wake(c)
+        self.none_held(c)
+        c.rows[13]['cache_writes_held'] = 1
         c.write_poll()
-        for label in ('work', 'end', 'rest'):
-            c.edit_status(label, 'cache_writes_held_max', 0)
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'ERROR')
         self.assertEqual(got['held_by_bound'][0], 'ERROR')
         self.assertEqual(c.rc, 2)
 
-    def test_no_wake_with_the_rig_failed_is_error(self):
+    def test_no_wake_where_eviction_was_never_allowed_is_error(self):
         c = Course('choldnw')
         for r in c.rows:
-            r.update(cache_hold='none', cache_writes_held=0, cache_held_oldest_ms=0)
+            r['upload_eviction'] = 'not_told'
         c.write_poll()
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'ERROR')
-        self.assertEqual(got['wake'][0], 'INFO')
+        self.assertEqual(got['wake'][0], 'ERROR')
         self.assertEqual(c.rc, 2)
 
     def test_no_fallback_caught_by_past_bound(self):

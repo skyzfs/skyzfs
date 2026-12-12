@@ -129,76 +129,101 @@ is "... and no copies.img made by the rig" "$([ -e "$T/v/vol/copies.img" ] && ec
 create_with 0
 is "cfloor's: the least itself" "$(cat "$T/v/bound.txt")" "$M"
 
-# The uplink gone (chold): serve stopped past its lease, node B's take,
-# serve let go on, and its status read until lease_lost.
-uplink_with() { # NODEB-LINE LOST-FROM
-    rm -rf "${T:?}/u"; mkdir -p "$T/u"
-    printf '#!/bin/bash\necho x >> %s/reads; n=$(wc -l < %s/reads)\nif [ "$n" -ge %s ]; then echo "upload_state lease_lost"; else echo "upload_state idle"; fi\n' \
-        "$T/u" "$T/u" "$2" > "$T/u/st"
-    chmod +x "$T/u/st"
-    sleep 60 & local pid=$!
-    (src; CDIR=$T/u; SKYZFSD=$T/u/st; VOL=v; RUN=r; NAME=chold; SERVE_PID=$pid
+# chold's committed image (ch_commit_fill): the scrub, a filler to
+# CH_COMMIT_PCT % of the share, synced, committed; fill.tsv. A fake
+# status: size 512 MiB (the term 256 MiB), the bound 600 MiB, the state
+# 4 MiB: the share 340 MiB; the image IMAGE MiB.
+fill_with() { # IMAGE-MIB SETTLED(yes|no)
+    rm -rf "${T:?}/f"; mkdir -p "$T/f/mnt"
+    printf '#!/bin/bash\nprintf "cache_bound %s\\ncache_used_state %s\\ncache_used_image %s\\ncache_since_cut 4096\\ncache_passes 0\\nupload_state idle\\n"\n' \
+        $((600 << 20)) $((4 << 20)) $(($1 << 20)) > "$T/f/st"
+    chmod +x "$T/f/st"
+    echo $((512 << 20)) > "$T/f/size.txt"
+    (src; CDIR=$T/f; MNT=$T/f/mnt; POOL=p; SKYZFSD=$T/f/st; VOL=v; RUN=r; NAME=chold
      log() { :; }
-     rig_error() { echo "rig_error" >> "$T/u/calls"; exit 2; }
-     sleep() { echo "sleep $1" >> "$T/u/calls"; }
-     kill() { echo "kill $1" >> "$T/u/calls"; command kill "$@"; }
-     eval "nodeb() { echo \"nodeb \$*\" >> '$T/u/calls'; printf '%s\n' '$1'; }"
-     ch_uplink_gone)
-    command kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-    printf '%s|%s\n' "$(tr '\n' ' ' < "$T/u/calls" | sed 's/sleep 0.25 //g')" \
-        "$(awk -F'\t' '$1 == "state" { s = $2 } $1 == "gone_ms" { g = ($2 ~ /^[0-9]{13}$/) } END { print s, g }' "$T/u/uplink.tsv" 2>/dev/null)"
-}
-is "the uplink gone: stopped past the lease, node B takes it, let go on, lease_lost read" \
-    "$(uplink_with "$(printf 'lease\tacquired\t2')" 3)" \
-    "kill -STOP sleep 8 nodeb lease --holder other-node --ttl-s 3600 kill -CONT |lease_lost 1"
-is "... node B that did not take it: the rig's error" \
-    "$(uplink_with "$(printf 'lease\theld\tx')" 1)" \
-    "kill -STOP sleep 8 nodeb lease --holder other-node --ttl-s 3600 kill -CONT rig_error |"
-is "... a state never lost is kept for the check" \
-    "$(uplink_with "$(printf 'lease\tacquired\t2')" 999 | cut -d'|' -f2)" "idle 1"
-is "chold's serve 1 has --hold-cuts and the lease of CH_LEASE_TTL_S, cfloor's not" \
-    "$(body_of ch_course | grep -c '\[ "\$family" = floor \] || SERVE_ARGS+=(--hold-cuts --lease-ttl-s "\$CH_LEASE_TTL_S")')$( (src; echo " $CH_LEASE_TTL_S") )" "1 3"
-
-# The wide range (chold): the scrub, the filler to leave the wide range
-# and its spare, the filler committed, the store down, the wide range
-# written and synced, the store back after CH_WIDE_DOWN_S, the uplink
-# gone, cuts_held read, the wide file removed; wide.tsv.
-wide_with() { # AVAIL-MIB SETTLED(yes|no) HELD STATE-ONCE-UP
-    rm -rf "${T:?}/x"; mkdir -p "$T/x/mnt"
-    cat > "$T/x/st" <<EOF2
-#!/bin/bash
-if [ -e "$T/x/up" ]; then echo "upload_state $4"; else echo "upload_state idle"; fi
-printf 'cache_since_cut %s\nuploaded 7\nupload_cut 5\ncuts_held $3\ncache_used_copies 9\ncache_evictable 8\n' $([ "$2" = yes ] && echo 1024 || echo 999999999)
-EOF2
-    chmod +x "$T/x/st"
-    (src; CDIR=$T/x; MNT=$T/x/mnt; POOL=p; SKYZFSD=$T/x/st; VOL=v; RUN=r; NAME=chold; CH_FIRST_S=1
-     CH_WIDE_MB=3; CH_WIDE_SPARE_MB=1; CH_WIDE_DOWN_S=0
-     log() { :; }
-     rig_error() { echo "rig_error" >> "$T/x/calls"; exit 2; }
-     sleep() { SECONDS=$((SECONDS + 1)); }
-     eval "zfs() { echo \"zfs \$1\" >> '$T/x/calls'; echo $(( $1 << 20 )); }"
-     zpool() { echo "zpool $1" >> "$T/x/calls"; }
+     rig_error() { echo "rig_error" >> "$T/f/calls"; exit 2; }
      lim() { shift; "$@"; }
-     dd() { local a; for a in "$@"; do case $a in of=*) echo "dd ${a#of="$MNT"/}" >> "$T/x/calls" ;; count=*) echo "count ${a#count=}" >> "$T/x/calls" ;; esac; done; }
-     ch_store() { echo "store $1" >> "$T/x/calls"; [ "$1" != up ] || touch "$T/x/up"; }
-     ch_uplink_gone() { echo uplink >> "$T/x/calls"; }
-     touch "$MNT/wide"
-     ch_wide; echo "files $CH_NFILES" >> "$T/x/calls")
-    printf '%s|%s|%s\n' "$(tr '\n' ' ' < "$T/x/calls")" "$(tr '\t\n' ': ' 2>/dev/null < "$T/x/wide.tsv")" \
-        "$([ -e "$T/x/mnt/wide" ] && echo kept || echo removed)"
+     zpool() { echo "zpool $1 $2" >> "$T/f/calls"; }
+     dd() { local a; for a in "$@"; do case $a in of=*) echo "dd ${a#of="$MNT"/}" >> "$T/f/calls" ;; count=*) echo "count ${a#count=}" >> "$T/f/calls" ;; esac; done; }
+     eval "ch_settled() { echo settled >> '$T/f/calls'; [ $2 = yes ]; }"
+     ch_commit_fill)
+    printf '%s|%s\n' "$(tr '\n' ' ' < "$T/f/calls")" "$(tr '\t\n' ': ' 2>/dev/null < "$T/f/fill.tsv")"
 }
-is "the wide range: filler, committed, store down, wide, store up, the cut taken, uplink gone, the file removed" \
-    "$(wide_with 10 yes 2 reading)" \
-    "zpool scrub zfs get dd fill count 6 zpool sync store down dd wide count 3 zpool sync store up uplink zpool sync files 0 |avail:10485760 fill:6291456 wide:3145728 taken:reading uploaded_before:7 uploaded_gone:7 cuts_held:2 copies:9 since_cut:1024 evictable:8 |removed"
-is "... checking is taken too" "$(wide_with 10 yes 2 checking | grep -o 'taken:[a-z]*')" "taken:checking"
-is "... a cut not taken in 60 s, or one already committing, is kept as none for the check" \
-    "$(wide_with 10 yes 2 idle | grep -o 'taken:[a-z]*') $(wide_with 10 yes 2 committing | grep -o 'taken:[a-z]*')" "taken:none taken:none"
-is "... a pool with no room for it: the rig's" "$(wide_with 3 yes 2 reading | cut -d'|' -f1)" "zpool scrub zfs get rig_error "
-is "... a filler never committed: the rig's" "$(wide_with 10 no 2 reading | cut -d'|' -f1)" \
-    "zpool scrub zfs get dd fill count 6 zpool sync rig_error "
-is "... no cut held is kept for the check" "$(wide_with 10 yes 0 reading | cut -d'|' -f2 | grep -o 'cuts_held:[0-9]*')" "cuts_held:0"
-is "... the writer's files in the wide range less its spare" "$( (src; CH_WIDE_MB=200; CH_WIDE_SPARE_MB=16; echo $(( (CH_WIDE_MB - CH_WIDE_SPARE_MB) / CH_FILE_MB ))) )" 46
-is "... and the writer rewrites that many" "$(grep -c 'n=h\$((k % \${CH_NFILES:-\$CH_FILES}))' "$SCRIPT")" 1
+is "chold's image: every block fetched, the filler to 85 % of the share, synced, committed; fill.tsv" \
+    "$(fill_with 100 yes)" \
+    "zpool scrub -w dd fill count 189 zpool sync p settled |image_before:104857600 share:356515840 fill:198180864 image:104857600 since_cut:4096 passes:0 "
+is "... a filler not committed: the rig's" "$(fill_with 100 no | cut -d'|' -f1)" "zpool scrub -w dd fill count 189 zpool sync p settled rig_error "
+is "... an image at 85 % already: the rig's" "$(fill_with 289 yes | cut -d'|' -f1)" "zpool scrub -w rig_error "
+is "... the scrub's exit kept for the check" "$(cat "$T/f/prescrub.rc" 2>/dev/null)" 0
+is "... committed: since-cut at most 64 MiB and the uploader idle" \
+    "$( (src; printf '%s %s ' "$CH_SETTLED" "$CH_COMMIT_PCT"); body_of ch_settled | grep -c '\[ "\$since" -le "\$CH_SETTLED" \] && \[ "\$state" = idle \]')" "67108864 85 1"
+
+# chold's serve 2 (ch_restart): serve 1 let go with no cut held, serve 2
+# with the plant and a long lease, up to 30 s for its uploader idle.
+restart_with() { # IDLE-FROM
+    rm -rf "${T:?}/s2"; mkdir -p "$T/s2/h"
+    (src; CDIR=$T/s2/h; RDIR=$T/s2; NAME=chold
+     export_pool() { echo export >> "$T/s2/calls"; }
+     drain() { echo "drain $*" >> "$T/s2/calls"; echo "seconds 1" > "$RDIR/$1"; }
+     cache_stop() { echo "stop $1" >> "$T/s2/calls"; }
+     serve_start() { echo "serve $1 ${SERVE_ARGS[*]}" >> "$T/s2/calls"; }
+     sleep() { :; }
+     eval "ch_status() { echo status >> '$T/s2/calls'; n=\$(grep -c status '$T/s2/calls')
+         if [ \"\$n\" -ge $1 ]; then echo 'upload_state idle' > \"\$CDIR/status-\$1.txt\"; else echo 'upload_state reading' > \"\$CDIR/status-\$1.txt\"; fi; }"
+     ch_restart --plant no-wake)
+    printf '%s|%s\n' "$(tr '\n' ' ' < "$T/s2/calls" | sed 's/\(status \)\{2,\}/statuses /')" "$(head -n 1 "$T/s2/h/s1-drain.txt" 2>/dev/null)"
+}
+is "serve 2: serve 1's pool exported and drained with no cut held, stopped, serve 2 with the plant and the lease, its uploader idle" \
+    "$(restart_with 3)" "export drain s1-drain.txt idle 1 stop 1 serve 2 --plant no-wake --lease-ttl-s 600 statuses |seconds 1"
+is "... the first idle status ends the wait" "$(restart_with 1 | cut -d'|' -f1)" \
+    "export drain s1-drain.txt idle 1 stop 1 serve 2 --plant no-wake --lease-ttl-s 600 status "
+is "... and none in 120 reads leaves it to the check" "$(restart_with 999 | cut -d'|' -f1)" \
+    "export drain s1-drain.txt idle 1 stop 1 serve 2 --plant no-wake --lease-ttl-s 600 statuses "
+
+# The bytes to write (ch_want): the bound less the state and the image,
+# CH_OVER_MB more, in whole files; the rig's error past the share. Size
+# 1536 MiB (the term 256 MiB), the bound 820 MiB, the state 3 MiB: the
+# share 561 MiB.
+want_with() { # IMAGE-MIB SINCE-MIB
+    rm -rf "${T:?}/wa"; mkdir -p "$T/wa"
+    echo $((1536 << 20)) > "$T/wa/size.txt"; echo $((820 << 20)) > "$T/wa/bound.txt"
+    printf 'cache_bound %s\ncache_used_state %s\ncache_used_image %s\ncache_since_cut %s\n' \
+        $((820 << 20)) $((3 << 20)) $(($1 << 20)) $(($2 << 20)) > "$T/wa/status-s2.txt"
+    (src; CDIR=$T/wa
+     rig_error() { echo rig_error; exit 2; }
+     ch_want; echo $((CH_WANT >> 20)))
+}
+is "the bytes to write: the bound less the state and the image, 64 MiB more, in whole files" \
+    "$(want_with 477 4) $(want_with 478 4)" "404 404"
+is "... where they would pass the share with 64 MiB more: the rig's" "$(want_with 477 94) $(want_with 477 93)" "rig_error 404"
+is "... a status without the figures: the rig's" "$(: > "$T/wa/status-s2.txt"; (src; CDIR=$T/wa; rig_error() { echo rig_error; exit 2; }; ch_want))" rig_error
+
+# chold's course of the hold (ch_hold): the first commit, the image
+# committed, serve 2, the bytes, the store down, the import, the writer.
+hold_with() { # FIRST
+    rm -rf "${T:?}/ho"; mkdir -p "$T/ho"
+    (src; CDIR=$T/ho; NAME=chold
+     log() { :; }
+     eval "ch_first_commit() { echo $1; }"
+     cache_verdict() { echo "verdict $1" >> "$T/ho/calls"; }
+     ch_commit_fill() { echo fill >> "$T/ho/calls"; }
+     echo $((512 << 20)) > "$CDIR/size.txt"
+     ch_restart() { echo "restart $*" >> "$T/ho/calls"
+         printf 'cache_bound %s\ncache_used_state 3\ncache_used_image 5\ncache_since_cut 6\nupload_state idle\nupload_eviction not_told\n' $((300 << 20)) > "$CDIR/status-s2.txt"; }
+     ch_want() { echo want >> "$T/ho/calls"; CH_WANT=77; }
+     ch_store() { echo "store $1" >> "$T/ho/calls"; }
+     import_pool() { echo import >> "$T/ho/calls"; }
+     ch_work() { echo "work $*" >> "$T/ho/calls"; }
+     ch_hold --plant hold-error)
+    printf '%s|%s\n' "$(tr '\n' ' ' < "$T/ho/calls")" "$(tr '\t\n' ': ' < "$T/ho/hold.tsv" | sed 's/import_s:[0-9]* /import_s:N /')"
+}
+is "the hold: the first commit, the image committed, serve 2 with the plant, the bytes, the store down, the import, the writer; hold.tsv" \
+    "$(hold_with 3)" \
+    "fill restart --plant hold-error want store down import work hold 77 3 |image:5 since_cut:6 state:3 share:$(((300 << 20) - (256 << 20) - 3)) upload_state:idle upload_eviction:not_told want:77 import_s:N "
+is "... no first commit: a verdict, and on" "$(hold_with none | cut -d'|' -f1)" \
+    "verdict first_commit fill restart --plant hold-error want store down import work hold 77 none "
+is "chold's volume: CH_HOLD_VDEV_MB, 1536 MiB unless given, set by record()" \
+    "$( (src; echo "$CH_HOLD_VDEV_MB") ) $(grep -c '^        chold|choldhe|choldnw) VDEV_MB=\$CH_HOLD_VDEV_MB ;;$' "$CUT")" "1536 1"
 
 # The time owes nothing to date(1) (#253).
 mkdir -p "$T/dbin"
@@ -225,14 +250,13 @@ EOF2
     (
         src
         CDIR=$T/w/h; WORK=$T/w; MNT=$T/w/mnt; POOL=p; NAME=chold; SKYZFSD=$T/w/st; VOL=v; RUN=r
-        CH_STALL_S=$3; CH_WORK_S=$4; CH_DOWN_S=$5; CH_MORE_S=$6; CH_FILE_MB=1; CH_PACE_S=0
+        CH_STALL_S=$3; CH_WORK_S=$4; CH_DOWN_S=$5; CH_MORE_S=$6; CH_FILE_MB=1
         log() { :; }
         rig_error() { echo "rig_error $*" >> "$T/w/calls"; exit 2; }
         cache_verdict() { echo "verdict $1" >> "$T/w/calls"; }
         lim() { shift; "$@"; }
         zpool() { echo "zpool $1" >> "$T/w/zpool"; }
         ch_first_commit() { echo 3; }
-        ch_wide() { echo wide >> "$T/w/calls"; }
         S3_DOWN="echo down >> '$T/w/calls'"; S3_UP="echo up >> '$T/w/calls'"
         [ "${8:-yes}" = no ] || S3_UP="$S3_UP; touch '$T/w/go'"
         eval "cp() {
@@ -250,19 +274,6 @@ EOF2
     printf '%s|%s\n' "$(tr '\n' ' ' < "$T/w/calls" 2>/dev/null)" \
         "$(awk -F'\t' '$1 ~ /^(ended|rc|first)$/ { printf "%s=%s ", $1, $2 } $1 == "past_ms" { printf "past=%s ", ($2 == "none" ? "none" : "yes") }' "$T/w/h/work.tsv")"
 }
-is "chold: the wide range and the uplink gone, then a writer that ends: work.tsv says so" "$(work_with hold 99 5 60 99 99 99)" "wide rc 0 |rc=0 ended=yes first=3 past=none "
-is "... each write's digest kept, the files rewritten in turn" \
-    "$(cut -f1,3 "$T/w/h/files.tsv" | tr '\t\n' ': ')" "h1:1 h2:2 h3:3 h4:4 h5:5 h6:6 "
-is "... and each digest is the file's" \
-    "$(cd "$T/w/mnt" && sha256sum h3 | cut -d' ' -f1)" "$(awk -F'\t' '$1 == "h3" { print $2 }' "$T/w/h/files.tsv")"
-is "... a sync after each file" "$(grep -c 'zpool sync' "$T/w/zpool")" 6
-is "... the store never down, no scrub before" "$(grep -c 'down\|scrub' "$T/w/calls" "$T/w/zpool" | cut -d: -f2 | tr '\n' ' ')" "0 0 "
-is "chold: a writer held with the store up: a verdict, lost.txt, and the course ends" "$(work_with hold 2 1 60 99 99 99)" \
-    "wide verdict workload rc 1 |rc=none ended=stall first=3 past=none "
-is "... lost.txt says why" "$(grep -c 'wrote nothing for 1 s with the store up' "$T/w/h/lost.txt")" 1
-is "a writer not ended at the limit: a verdict" "$(work_with hold 2 99 2 99 99 99)" \
-    "wide verdict workload rc 1 |rc=none ended=limit first=3 past=none "
-is "... and the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $2 ~ /^[0-9]{13}$/' "$T/w/h/work.tsv" | wc -l)" 1
 is "cfloor: the scrub, the store down, the writer until MORE_S past the fallback's entry, the store left down" \
     "$(work_with floor 99 5 60 99 1 3)" "down still-down rc 0 |rc=0 ended=yes first=3 past=yes "
 is "... no sync in the writer, the scrub before the store goes" "$(tr '\n' ' ' < "$T/w/zpool")" "zpool scrub "
@@ -276,6 +287,67 @@ is "cfloor: a writer held while down is not a stall; the store back at DOWN_S le
     "$(work_with floor 2 2 60 2 99 99)" "down up rc 0 |rc=0 ended=yes first=3 past=none "
 is "cfloor: held still once the store is back: a verdict" \
     "$( (work_with floor 2 1 60 1 99 99 no) | sed 's/ up / UP /')" "down UP verdict workload rc 1 |rc=none ended=stall first=3 past=none "
+
+# chold's writer and its watch (ch_work hold): the store down already
+# (ch_hold), new files n1.. none written twice and no sync, the store
+# brought back CH_HELD_S after the first status with a write held, at once
+# at a state not serving, or CH_HOLD_WAIT_S on. The fake cp of the Kth
+# file and after hangs until WORK/go exists; the fake status says
+# cache_writes_held 2 from the HELD_FROMth read and state failed from the
+# STATE_FROMth.
+hwork_with() { # HELD_FROM STATE_FROM HELD_S WAIT_S HANG_FROM STALL_S WORK_S [GO_ON_UP: yes|no]
+    rm -rf "${T:?}/hw"; mkdir -p "$T/hw/h" "$T/hw/mnt"
+    cat > "$T/hw/st" <<EOF2
+#!/bin/bash
+echo x >> "$T/hw/reads"; n=\$(wc -l < "$T/hw/reads")
+if [ "\$n" -ge $1 ]; then echo "cache_writes_held 2"; else echo "cache_writes_held 0"; fi
+if [ "\$n" -ge $2 ]; then echo "state failed"; else echo "state serving"; fi
+EOF2
+    chmod +x "$T/hw/st"
+    (
+        src
+        CDIR=$T/hw/h; WORK=$T/hw; MNT=$T/hw/mnt; POOL=p; NAME=chold; SKYZFSD=$T/hw/st; VOL=v; RUN=r
+        CH_HELD_S=$3; CH_HOLD_WAIT_S=$4; CH_STALL_S=$6; CH_WORK_S=$7; CH_FILE_MB=1
+        log() { :; }
+        rig_error() { echo "rig_error $*" >> "$T/hw/calls"; exit 2; }
+        cache_verdict() { echo "verdict $1" >> "$T/hw/calls"; }
+        lim() { shift; "$@"; }
+        zpool() { echo "zpool $1" >> "$T/hw/calls"; }
+        ch_first_commit() { echo first >> "$T/hw/calls"; echo 9; }
+        S3_IS_DOWN=1; S3_UP="echo up >> '$T/hw/calls'"
+        [ "${8:-yes}" = no ] || S3_UP="$S3_UP; touch '$T/hw/go'"
+        eval "cp() {
+            local n; n=\$(ls '$T/hw/mnt' | wc -l)
+            if [ \"\$n\" -ge $5 ]; then while [ ! -e '$T/hw/go' ]; do sleep 0.2; done; fi
+            command cp \"\$@\"
+        }"
+        rc=0; ch_work hold $((6 << 20)) 3 || rc=$?
+        [ -z "$WRITER" ] || { kill "$WRITER" 2>/dev/null; wait "$WRITER" 2>/dev/null; }
+        [ -z "$S3_IS_DOWN" ] || echo still-down >> "$T/hw/calls"
+        echo "rc $rc" >> "$T/hw/calls"
+    ) > "$T/hw/out" 2>&1
+    touch "$T/hw/go"
+    printf '%s|%s\n' "$(tr '\n' ' ' < "$T/hw/calls" 2>/dev/null)" \
+        "$(awk -F'\t' '$1 ~ /^(ended|rc|first)$/ { printf "%s=%s ", $1, $2 } $1 == "held_ms" { printf "held=%s ", ($2 == "none" ? "none" : ($2 ~ /^[0-9]{13}$/ ? "yes" : $2)) }' "$T/hw/h/work.tsv")"
+}
+is "chold: a write held, the store back CH_HELD_S on, the writer let go and ended; work.tsv says when it was held" \
+    "$(hwork_with 2 999 0 99 1 5 60)" "up rc 0 |rc=0 ended=yes first=3 held=yes "
+is "... new files, each written once, each digest kept" \
+    "$(cut -f1,3 "$T/hw/h/files.tsv" | tr '\t\n' ': ')" "n1:1 n2:2 n3:3 n4:4 n5:5 n6:6 "
+is "... and each digest is the file's" \
+    "$(cd "$T/hw/mnt" && sha256sum n3 | cut -d' ' -f1)" "$(awk -F'\t' '$1 == "n3" { print $2 }' "$T/hw/h/files.tsv")"
+is "... no sync, no scrub, no first commit of its own, the store not taken down here" \
+    "$(grep -c 'zpool\|first\|down' "$T/hw/calls")" 0
+is "... a write held is kept CH_HELD_S before the store comes back: not before the limit" \
+    "$(hwork_with 2 999 99 99 1 5 3)" "verdict workload still-down rc 1 |rc=none ended=limit first=3 held=yes "
+is "... a volume not serving: the store back at once, none held" \
+    "$(hwork_with 999 2 99 99 1 5 60)" "up rc 0 |rc=0 ended=yes first=3 held=none "
+is "... none held CH_HOLD_WAIT_S on: the store back" \
+    "$(hwork_with 999 999 99 1 1 5 60)" "up rc 0 |rc=0 ended=yes first=3 held=none "
+is "... a writer held with the store back: a verdict, lost.txt, and the course ends" \
+    "$(hwork_with 2 999 0 99 1 1 60 no)" "up verdict workload rc 1 |rc=none ended=stall first=3 held=yes "
+is "... lost.txt says why" "$(grep -c 'wrote nothing for 1 s with the store up' "$T/hw/h/lost.txt")" 1
+is "... the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $2 ~ /^[0-9]{13}$/' "$T/hw/h/work.tsv" | wc -l)" 1
 
 # The return to the bound: a fake status with overshoot from the third read.
 back_with() { # READS-UNTIL-ZERO BACK_S
@@ -356,23 +428,21 @@ is "a plant not offered: plant.txt says so and the course runs nothing" \
     "missing no-wake no-wake hold nothing"
 
 # The course's order.
-is "the course: the plant, the seed, the value lowered and read back, the metaslabs, the volume, serve's arguments, serve, the poll, the work" \
-    "$(order_of ch_course '^    (if \[ "\$kind" = plain|elif ch_plant_known|cache_seed|zfs_tune|cat "\$ZFS_PARAMS/\$UNDER_PARAM" > "\$CDIR/dirty.txt"|ch_tune_loaded|ch_create|\[ "\$family" = floor \] \|\| SERVE_ARGS|serve_start|import_pool|ch_poll_start|if ! ch_work)')" \
-    'if elif cache_seed zfs_tune cat ch_tune_loaded ch_create [ serve_start import_pool ch_poll_start if import_pool '
+is "the course: the plant, the seed, the value lowered and read back, the metaslabs, the volume, serve's arguments, serve, the poll, the hold or the floor's work" \
+    "$(order_of ch_course '^    (if \[ "\$kind" = plain|elif ch_plant_known|cache_seed|zfs_tune|cat "\$ZFS_PARAMS/\$UNDER_PARAM" > "\$CDIR/dirty.txt"|ch_tune_loaded|ch_create|\[ "\$family" = hold \] \|\| SERVE_ARGS|serve_start|import_pool|ch_poll_start|if \[ "\$family" = hold \]; then$|elif ! ch_work)')" \
+    'if elif cache_seed zfs_tune cat ch_tune_loaded ch_create [ serve_start import_pool ch_poll_start if elif import_pool '
+is "... chold: the hold with the plant, a course lost ends there; cfloor: its work, the same" \
+    "$(body_of ch_course | grep -c '^        if ! ch_hold "\${plant\[@\]}"; then ch_lost; return 0; fi$')$(body_of ch_course | grep -c '^    elif ! ch_work floor 0; then$')" 11
 is "cfloornf: the value put back after the create and before serve, read as serve finds it" \
     "$(order_of ch_course '^    (ch_create|if \[ "\$kind" = no-fallback \]|cat "\$ZFS_PARAMS/\$UNDER_PARAM" > "\$CDIR/dirty-serve.txt"|serve_start)')" \
     'ch_create if cat serve_start '
 is "... from dirty-0.txt, the node's value before the course" \
     "$(body_of ch_course | grep -c 'cat "\$CDIR/dirty-0.txt" > "\$ZFS_PARAMS/\$UNDER_PARAM"')" 1
-is "cfloor's bound is the least, chold's the least plus CH_EXTRA, the copies' term unless given" \
-    "$(body_of ch_course | grep -c '\[ "\$family" = floor \] || extra=\${CH_EXTRA:-\$(ch_term \$((VDEV_MB << 20)))}')$( (src; echo " ${CH_EXTRA:-unset}") )" "1 unset"
-is "after the work: the store back, a status, sync, the return (cfloor), zpool status, zed, export, import, read-back, scrub, status, export, drain, rest, the poll stopped" \
-    "$(order_of ch_course '^    (ch_store up|ch_status|if ! ch_sync; then ch_lost; return 0; fi|\[ "\$family" = hold \] \|\| ch_back|lim 60 zpool status|ch_zed|export_pool|import_pool|ch_read_back|lim 900 zpool scrub|if \[ "\$family" = hold \]; then drain|ch_poll_stop)')" \
-    "import_pool ch_status ch_store ch_status if [ lim ch_zed export_pool import_pool ch_read_back lim lim export_pool if ch_status ch_poll_stop "
-is "... the drain: chold's uploader at lease_lost, cfloor's idle with no cut held" \
-    "$(body_of ch_course | grep -c 'if \[ "\$family" = hold \]; then drain end-drain.txt lease_lost ""; else drain end-drain.txt idle 1; fi')" 1
-is "a writer held or never ended ends the course with the pool left" \
-    "$(body_of ch_course | grep -c 'if ! ch_work .*; then ch_lost; return 0; fi')" 1
+is "cfloor's bound is the least, chold's the least plus CH_EXTRA, two copies' terms unless given" \
+    "$(body_of ch_course | grep -c '\[ "\$family" = floor \] || extra=\${CH_EXTRA:-\$((2 \* \$(ch_term \$((VDEV_MB << 20)))))}')$( (src; echo " ${CH_EXTRA:-unset}") )" "1 unset"
+is "after the work: the store back, a status, sync, the return, zpool status, zed, export, import, read-back, scrub, status, export, drain, rest, the poll stopped" \
+    "$(order_of ch_course '^    (ch_store up|ch_status|if ! ch_sync; then ch_lost; return 0; fi|ch_back|lim 60 zpool status|ch_zed|export_pool|import_pool|ch_read_back|lim 900 zpool scrub|drain end-drain.txt idle 1|ch_poll_stop)')" \
+    "import_pool ch_status ch_store ch_status if ch_back lim ch_zed export_pool import_pool ch_read_back lim lim export_pool drain ch_status ch_poll_stop "
 is "the course lost: serve killed with -9, the pool left until the rescue" \
     "$(order_of ch_lost '^    (ch_status|ch_poll_stop|POOL_LOST=1|DAEMON_GONE=1|if \[ -n "\$SERVE_PID" \]|ch_rescue)') $(body_of ch_lost | grep -c 'kill -9 "\$SERVE_PID"')" \
     "ch_status ch_poll_stop POOL_LOST=1 DAEMON_GONE=1 if ch_rescue  1"
@@ -399,18 +469,12 @@ is "... an export that fails leaves the pool lost" "$(rescue_with ready 1)" \
     "zpool clear p zpool sync p zpool export p lost 1 pid set |ready:yes export:1 |01"
 is "... a serve refused (a volume failed with a client) leaves it, and no daemon" "$(rescue_with refused 0)" \
     "lost 1 pid  |ready:no export:none |01"
-is "the seed is served with no plant, serve 1 with it" \
-    "$(body_of ch_course | grep -nE '^    (SERVE_ARGS=\(\)|cache_seed|SERVE_ARGS=\("\$\{plant)' | cut -d: -f2 | sed 's/^ *//' | tr '\n' ' ')" \
-    'SERVE_ARGS=() cache_seed SERVE_ARGS=("${plant[@]}") '
-is "the first commit waited for before the writer, a missing one a verdict" \
-    "$(order_of ch_work '^    (first=\$\(ch_first_commit\)|\[ "\$first" != none \] \|\| cache_verdict first_commit|start_ms=|ch_writer)')" \
-    'first=$(ch_first_commit) [ start_ms=$(ch_now) ch_writer '
-
-is "chold: the wide range after the first commit and before the writer; cfloor: the scrub, past_before, the store down" \
-    "$(body_of ch_work | grep -nE '^ +(first=\$\(ch_first_commit\)|ch_wide|rc=0; lim 900 zpool scrub|base=\$\(timeout|ch_store down|start_ms=|ch_writer)' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
-    'first=$(ch_first_commit) ch_wide rc=0; base=$(timeout ch_store start_ms=$(ch_now) ch_writer '
-is "chold's writer: the wide range's size times the factor" \
-    "$(body_of ch_course | grep -c 'if \[ "\$family" = hold \]; then want=\$(((CH_WIDE_MB << 20) \* CH_WRITE_FACTOR)); else want=0; fi')" 1
+is "the seed is served with no plant, cfloor's serve 1 with it, chold's serve 1 with none (serve 2 has it)" \
+    "$(body_of ch_course | grep -nE '^    (SERVE_ARGS=\(\)|cache_seed|\[ "\$family" = hold \] \|\| SERVE_ARGS=\("\$\{plant)' | cut -d: -f2 | sed 's/^ *//' | tr '\n' ' ')" \
+    'SERVE_ARGS=() cache_seed SERVE_ARGS=() [ "$family" = hold ] || SERVE_ARGS=("${plant[@]}") '
+is "cfloor: the first commit waited for, the scrub, past_before, the store down, then the writer; chold: none of these here" \
+    "$(body_of ch_work | grep -nE '^ +(first=\$\(ch_first_commit\)|first=\$3; store=down|\[ "\$first" != none \] \|\| cache_verdict first_commit|rc=0; lim 900 zpool scrub|base=\$\(timeout|ch_store down|start_ms=|ch_writer)' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    'first=$3; first=$(ch_first_commit) [ rc=0; base=$(timeout ch_store start_ms=$(ch_now) ch_writer '
 
 # Wiring.
 is "cut-record.sh knows the five by name, with the uploads" \

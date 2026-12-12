@@ -2562,6 +2562,9 @@ record() {
         ulost) SERVE_ARGS=(--lease-ttl-s 3); DRAIN_STATE=lease_lost; DRAIN_HELD="" ;;
         busy) [ "$CHECK" = none ] || CHECK=busy_check ;;
         cfull|cfullb|cfullu) full_pre "$1" ;;
+        # A volume larger than the bound: the committed image and the new
+        # blocks the bound holds (cache-hold-record.sh, ch_hold).
+        chold|choldhe|choldnw) VDEV_MB=$CH_HOLD_VDEV_MB ;;
     esac
     if [ "$1" = stray ]; then begin "$1" delay-end; else begin "$1"; fi
     "rec_$1"
