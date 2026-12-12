@@ -1609,3 +1609,81 @@ fn pending_n_and_advance_n_fall_once_the_nth_change_of_their_kind_is_synced() {
     assert!(KillBases::new(Some(KillAt::Swap(1)), noted(&Said::default())).is_none());
     assert!(KillBases::new(None, noted(&Said::default())).is_none());
 }
+
+/// A store that writes down each word of the eviction and of the
+/// driver's check it is told, for the hooks' wrappers.
+#[derive(Default)]
+struct Flags {
+    told: Vec<(&'static str, bool)>,
+}
+
+impl Local for Flags {
+    async fn uploadable(&mut self) -> Option<Uploadable> {
+        None
+    }
+    async fn read(&mut self, _: u64, _: u64, buf: Buf) -> (Buf, std::io::Result<CutSlice>) {
+        (
+            buf,
+            Err(std::io::Error::other("nothing read in these tests")),
+        )
+    }
+    async fn sync_copies(&mut self, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+    async fn release(&mut self, _: u64) -> Released {
+        Released::LetGo
+    }
+    async fn name_committed(&mut self, _: u64, _: u64) -> bool {
+        false
+    }
+    async fn abandon_all(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+    async fn allow_eviction(&mut self, allowed: bool) {
+        self.told.push(("evict", allowed));
+    }
+    async fn check_pending(&mut self, pending: bool) {
+        self.told.push(("pending", pending));
+    }
+}
+
+/// Tell `local` each word of the eviction and of the driver's check,
+/// true then false.
+fn tell(local: &mut impl Local) {
+    block_on(async {
+        for word in [true, false] {
+            local.allow_eviction(word).await;
+            local.check_pending(word).await;
+        }
+    });
+}
+
+/// The words told every way.
+const TOLD: [(&str, bool); 4] = [
+    ("evict", true),
+    ("pending", true),
+    ("evict", false),
+    ("pending", false),
+];
+
+/// The hooks' wrappers of the uploader's store pass on the eviction
+/// allowed and the driver's word that a check is to come (M3.8, step 5)
+/// as they were told: a word dropped leaves a `cache` volume's store at
+/// false under the hooks (non-blocking 1 of #257's re-review).
+///
+/// Mutants: [`KillLocal`]'s or [`BaseLocal`]'s `allow_eviction` or
+/// `check_pending` drops the word, or passes it to the other.
+#[test]
+fn the_hooks_wrappers_pass_on_the_eviction_and_the_drivers_word() {
+    let said = Said::default();
+    let carry =
+        Carry::new(Some(KillAt::CarryPut(1)), noted(&said), heard(&said)).expect("a carry hook");
+    let mut local = KillLocal::new(Flags::default(), carry);
+    tell(&mut local);
+    assert_eq!(local.inner_mut().told, TOLD);
+    let hook = KillBases::new(Some(KillAt::Pending(1)), noted(&said)).expect("a hook");
+    let mut local = BaseLocal::new(Flags::default(), hook);
+    tell(&mut local);
+    assert_eq!(local.inner.told, TOLD);
+    assert!(taken(&said).is_empty(), "nothing fell");
+}
