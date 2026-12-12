@@ -54,7 +54,7 @@ pub use backoff::Backoff;
 pub use check::{judge, Mismatch, Rule, Verdict};
 pub use driver::{Checked, Doing, Driver, Figures, Step, SLICE_BLOCKS};
 pub use lease::{Keeper, LeaseState};
-pub use local::{CutsNow, Local, Released, Store, Uploadable};
+pub use local::{CacheBase, CutsNow, Local, Released, Store, Uploadable};
 pub use look::{Seen, Unread};
 pub use publish::{Answer, Known, Progress, PublishFigures, Publishing, Refusal, Request};
 pub use queued::{Desk, Queued};

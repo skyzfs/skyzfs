@@ -164,6 +164,15 @@ pub trait Local {
         Err(not_cache())
     }
 
+    /// A `cache` volume's base and pending cut, as its present map
+    /// records them now, whether a cut is held or not (M3.8, the start
+    /// check): what the driver judges head against at its first step
+    /// where no cut is held. By default `None`: a volume that is not
+    /// `cache` has none.
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        None
+    }
+
     /// Whether a `cache` volume's eviction may go on (M3.1c): true once
     /// a check found head descending from the base, false when one did
     /// not. M3.8's eviction reads it; nothing else does yet. By default
@@ -250,6 +259,10 @@ pub trait Store {
         let _ = wait;
         None
     }
+    /// [`Local::base_recorded`]. By default `None`.
+    fn base_recorded(&mut self) -> Option<CacheBase> {
+        None
+    }
     /// [`Local::allow_eviction`]. By default nothing: a volume that is
     /// not `cache` evicts nothing.
     fn allow_eviction(&mut self, allowed: bool) {
@@ -306,6 +319,10 @@ impl<S: Store> Local for S {
         Store::base_changed(self, true).unwrap_or_else(|| Err(not_ended()))
     }
 
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        Store::base_recorded(self)
+    }
+
     async fn allow_eviction(&mut self, allowed: bool) {
         Store::allow_eviction(self, allowed);
     }
@@ -328,10 +345,7 @@ impl<D: Dir> Store for InPlace<D> {
             whole: self.cut_is_whole(first.number),
             itself: first.itself,
             base: self.committed_cut(),
-            cache: self.cache_base().map(|base| CacheBase {
-                base,
-                pending: self.cache_pending(),
-            }),
+            cache: Store::base_recorded(self),
             rewound: InPlace::cuts(self).rewound,
         })
     }
@@ -383,6 +397,13 @@ impl<D: Dir> Store for InPlace<D> {
 
     fn base_changed(&mut self, wait: bool) -> Option<io::Result<()>> {
         self.cache_base_changed(wait)
+    }
+
+    fn base_recorded(&mut self) -> Option<CacheBase> {
+        self.cache_base().map(|base| CacheBase {
+            base,
+            pending: self.cache_pending(),
+        })
     }
 
     fn allow_eviction(&mut self, allowed: bool) {

@@ -1060,7 +1060,7 @@ fn the_status_shows_why_a_cache_volumes_cut_waits_whole() {
         (None, None, "no cut pending"),
     ] {
         let why = skyzfs_upload::no_descent_why(
-            4_000_000_000,
+            Some(4_000_000_000),
             &[0xab; 32],
             &[0xcd; 32],
             pending,
@@ -1210,11 +1210,20 @@ fn the_status_shows_the_uploader_as_it_is() {
         ),
         (
             skyzfs_upload::Step::BaseNotSynced {
-                number: 4,
+                number: Some(4),
                 why: "the store is no longer served".into(),
             },
             "stopped: cut 4: the base not recorded: the store is no longer served, and \
              nothing more is uploaded by this instance",
+        ),
+        // At the start check, with no cut held (M3.8).
+        (
+            skyzfs_upload::Step::BaseNotSynced {
+                number: None,
+                why: "the store is no longer served".into(),
+            },
+            "stopped: the start check: the base not recorded: the store is no longer served, \
+             and nothing more is uploaded by this instance",
         ),
     ] {
         let said = skyzfs_upload::stopped_why(&step).expect("a stop");

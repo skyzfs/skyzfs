@@ -95,6 +95,24 @@
 //! over the bound for a check that will not come (M3.8, step 5, the
 //! lead's ruling on #257's review).
 //!
+//! **The start check** (M3.8, the lead's ruling). Eviction is not
+//! allowed at a start until a check allows it, and a cut's check comes
+//! only with a cut: a `cache` volume restarted with no cut held (its
+//! pool exported, or read only) would never allow it, while its fills,
+//! which are not checked, grow its image. So where the driver's step
+//! finds no cut held and has judged nothing since it began, it judges
+//! head once against the base the present map records
+//! ([`Local::base_recorded`]), with the rules of a cut's check: head
+//! the base allows eviction; head the pending cut's commit onto the base
+//! advances the base to it, then allows eviction (or stops,
+//! [`Step::BaseNotSynced`], where the advance cannot be recorded);
+//! anything else stops uploads and eviction ([`Step::NoDescent`]), with
+//! no cut named. A check that cannot reach object storage fails as a
+//! step does, and is made again at the next step. Once judged, by this
+//! check or a cut's, it is not made again: a later head is judged at
+//! the next cut's check, as before (M3.1c's Q3, "a restart judges
+//! again at its next cut").
+//!
 //! **Whose swap it was** (S1 and S2 of #207's review, the lead's
 //! ruling). A copy of the volume's directory started elsewhere holds the
 //! same cuts, so it records the same cut as pending and can swap its own
@@ -137,6 +155,9 @@ pub const SLICE_BLOCKS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// No cut is being uploaded: none is held whose flush has completed.
+    /// The start check that found head descending from the base (and
+    /// advanced the base, where head was the pending cut's commit) is
+    /// told so too ([module docs](self)).
     Idle,
     /// The row names the cut being uploaded: its commit had landed. It is
     /// let go, and nothing is uploaded.
@@ -207,8 +228,9 @@ pub enum Step {
     /// [`Descent::None`]): nothing is uploaded and eviction stops, for
     /// the rest of this instance ([`Doing::NoDescent`]).
     NoDescent {
-        /// The cut that waits.
-        number: u64,
+        /// The cut that waits; `None` at the start check, with no cut
+        /// held ([module docs](self)).
+        number: Option<u64>,
         /// Head, as the check read it.
         head: CommitHash,
         /// The base, as the present map records it.
@@ -233,8 +255,8 @@ pub enum Step {
     /// swap nothing is committed; after it the cut stays held, and the
     /// next instance's check finds head to be the pending cut's commit.
     BaseNotSynced {
-        /// The cut.
-        number: u64,
+        /// The cut; `None` at the start check, with no cut held.
+        number: Option<u64>,
         /// Why.
         why: String,
     },
@@ -446,6 +468,20 @@ pub struct Driver<L, R> {
     /// What the store was last told of a check to come
     /// ([`Local::check_pending`]); `None` before the first step.
     pending: Option<bool>,
+    /// Whether the start check is still to be made: nothing judged
+    /// since the driver began ([module docs](self)).
+    start_check: bool,
+}
+
+/// What a `cache` volume's check found of head and the base.
+enum Judged {
+    /// Head descends from the base: eviction is allowed. The base as it
+    /// stands now (advanced to head where head was the pending cut's
+    /// commit).
+    Descends(CacheBase),
+    /// The step that ends the check: [`Step::NoDescent`], or
+    /// [`Step::BaseNotSynced`] where the advance could not be recorded.
+    Ends(Step),
 }
 
 impl<L: Local, R: Remote> Driver<L, R> {
@@ -465,6 +501,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
             publishing: Publishing::default(),
             stepped: None,
             pending: None,
+            start_check: true,
         }
     }
 
@@ -693,7 +730,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
 
     async fn check(&mut self) -> (Stage, Result<Step, RemoteError>) {
         let Some(mut cut) = self.local.uploadable().await else {
-            return (Stage::Check, Ok(Step::Idle));
+            return self.start_check().await;
         };
         self.publishing.set_state(cut.state);
         // Before the cut can be committed and given to a publish: a
@@ -703,40 +740,13 @@ impl<L: Local, R: Remote> Driver<L, R> {
             Ok(seen) => seen,
             Err(e) => return (Stage::Check, Err(e)),
         };
+        // A cut's check judges what the start check would have.
+        self.start_check = false;
         let row = Row::of(seen.row.as_deref());
         if let Some(cache) = cut.cache {
-            match descent(&cache, &row, seen.head, seen.head_parent) {
-                Descent::Base => self.allow_eviction(true).await,
-                Descent::Pending(head) => {
-                    // The pending cut's commit landed, and the base was
-                    // not advanced to it: it is now, before anything.
-                    if let Err(e) = self.local.change_base(BaseChange::Advance(head)).await {
-                        self.allow_eviction(false).await;
-                        let step = self.base_not_synced(cut.number, e);
-                        return (Self::after(&step), Ok(step));
-                    }
-                    self.figures.bases_advanced += 1;
-                    cut.cache = Some(CacheBase {
-                        base: head,
-                        pending: None,
-                    });
-                    self.allow_eviction(true).await;
-                }
-                Descent::None => {
-                    self.allow_eviction(false).await;
-                    self.figures.checked = Checked::NoDescent;
-                    let step = Step::NoDescent {
-                        number: cut.number,
-                        head: seen.head,
-                        base: cache.base,
-                        pending: cache.pending,
-                        on_head: cache.pending.and_then(|pending| {
-                            row.naming(&pending.cut)
-                                .filter(|named| named.commit == Some(seen.head))
-                        }),
-                    };
-                    return (Self::after(&step), Ok(step));
-                }
+            match self.descends(Some(cut.number), cache, &row, &seen).await {
+                Judged::Descends(cache) => cut.cache = Some(cache),
+                Judged::Ends(step) => return (Self::after(&step), Ok(step)),
             }
         }
         match judge(&cut, &row, seen.head, seen.head_group) {
@@ -777,6 +787,79 @@ impl<L: Local, R: Remote> Driver<L, R> {
                     rule,
                 };
                 (Stage::Read(upload), Ok(began))
+            }
+        }
+    }
+
+    /// The start check ([module docs](self)): with no cut held, judge a
+    /// `cache` volume's head against its recorded base, once. Nothing to
+    /// judge, or judged already: [`Step::Idle`]. An error from object
+    /// storage leaves the check to be made at the next step.
+    async fn start_check(&mut self) -> (Stage, Result<Step, RemoteError>) {
+        if !self.start_check {
+            return (Stage::Check, Ok(Step::Idle));
+        }
+        let Some(cache) = self.local.base_recorded().await else {
+            // Not a `cache` volume: nothing to judge.
+            self.start_check = false;
+            return (Stage::Check, Ok(Step::Idle));
+        };
+        let seen = match self.remote.observe().await {
+            Ok(seen) => seen,
+            Err(e) => return (Stage::Check, Err(e)),
+        };
+        self.start_check = false;
+        let row = Row::of(seen.row.as_deref());
+        match self.descends(None, cache, &row, &seen).await {
+            Judged::Descends(_) => (Stage::Check, Ok(Step::Idle)),
+            Judged::Ends(step) => (Self::after(&step), Ok(step)),
+        }
+    }
+
+    /// Judge a `cache` volume's head, as `seen` with `row`, against its
+    /// base `cache` ([`crate::check::descent`]), for cut `number` (`None`
+    /// at the start check), and tell the store whether eviction may go
+    /// on. Where head is the pending cut's commit onto the base, the
+    /// base is advanced to it first.
+    async fn descends(
+        &mut self,
+        number: Option<u64>,
+        cache: CacheBase,
+        row: &Row,
+        seen: &Observed,
+    ) -> Judged {
+        match descent(&cache, row, seen.head, seen.head_parent) {
+            Descent::Base => {
+                self.allow_eviction(true).await;
+                Judged::Descends(cache)
+            }
+            Descent::Pending(head) => {
+                // The pending cut's commit landed, and the base was not
+                // advanced to it: it is now, before anything.
+                if let Err(e) = self.local.change_base(BaseChange::Advance(head)).await {
+                    self.allow_eviction(false).await;
+                    return Judged::Ends(self.base_not_synced(number, e));
+                }
+                self.figures.bases_advanced += 1;
+                self.allow_eviction(true).await;
+                Judged::Descends(CacheBase {
+                    base: head,
+                    pending: None,
+                })
+            }
+            Descent::None => {
+                self.allow_eviction(false).await;
+                self.figures.checked = Checked::NoDescent;
+                Judged::Ends(Step::NoDescent {
+                    number,
+                    head: seen.head,
+                    base: cache.base,
+                    pending: cache.pending,
+                    on_head: cache.pending.and_then(|pending| {
+                        row.naming(&pending.cut)
+                            .filter(|named| named.commit == Some(seen.head))
+                    }),
+                })
             }
         }
     }
@@ -850,8 +933,8 @@ impl<L: Local, R: Remote> Driver<L, R> {
     }
 
     /// A change of a `cache` volume's base that the store could not
-    /// record, for cut `number`: stop.
-    fn base_not_synced(&mut self, number: u64, e: std::io::Error) -> Step {
+    /// record, for cut `number` (`None` at the start check): stop.
+    fn base_not_synced(&mut self, number: Option<u64>, e: std::io::Error) -> Step {
         Step::BaseNotSynced {
             number,
             why: e.to_string(),
@@ -988,7 +1071,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
                     // a change of the base that could not be made.
                     Err(e) => {
                         self.remote.discard();
-                        let step = self.base_not_synced(number, e);
+                        let step = self.base_not_synced(Some(number), e);
                         return (Self::after(&step), Ok(step));
                     }
                 },
@@ -1002,7 +1085,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
             });
             if let Err(e) = self.local.change_base(pending).await {
                 self.remote.discard();
-                let step = self.base_not_synced(number, e);
+                let step = self.base_not_synced(Some(number), e);
                 return (Self::after(&step), Ok(step));
             }
         }
@@ -1057,7 +1140,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         }
         if let (Some(_), Some(commit), true) = (upload.cut.cache, commit, descends) {
             if let Err(e) = self.local.change_base(BaseChange::Advance(commit)).await {
-                return self.base_not_synced(number, e);
+                return self.base_not_synced(Some(number), e);
             }
             self.figures.bases_advanced += 1;
         } else if upload.cut.cache.is_some() {

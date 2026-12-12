@@ -86,6 +86,50 @@ async fn a_cut_goes_up_through_the_desk_answered_on_the_stores_thread() {
     assert_eq!(desk.answered(), answered);
 }
 
+/// The start check (M3.8) through the desk: a `cache` volume started
+/// with no cut held has its recorded base read on the store's thread,
+/// and its eviction allowed at the uploader's first step, where head is
+/// that base.
+///
+/// Plant: `Queued` that answers no recorded base (the trait's default),
+/// so that eviction is never allowed.
+#[tokio::test]
+async fn the_start_check_goes_through_the_desk() {
+    let fx = Fixture::cache(95).await;
+    let store = fx.start();
+    let base = fx.base.expect("a base");
+    assert!(store.held_cuts().is_empty());
+    assert_eq!(store.cache_eviction_allowed(), Some(false), "at the start");
+
+    let (wake, woken) = std::sync::mpsc::channel();
+    let desk = Desk::new(move || {
+        let _ = wake.send(());
+    });
+    let queue = queue_thread(Arc::clone(&desk), store, woken);
+    let mut queued = Queued::new(Arc::clone(&desk));
+    let recorded = queued.base_recorded().await.expect("a recorded base");
+    assert_eq!((recorded.base, recorded.pending), (base, None));
+
+    let refs = Arc::new(ObjectRefStore::new(fx.store.clone()));
+    let lease = Keeper::new(refs, fx.vol, "node-a", 30_000);
+    let mut remote = Some(fx.remote());
+    let make = move |_epoch| remote.take().expect("made once");
+    let mut up = Uploader::with_slices(queued, lease, make, 16);
+    for _ in 0..200 {
+        up.turn().await;
+        if up.shown().figures.eviction.is_some() {
+            break;
+        }
+    }
+    assert_eq!(up.shown().figures.eviction, Some(true));
+    assert_eq!(up.shown().state, State::Idle);
+
+    desk.close();
+    let store = queue.join().expect("the queue's thread");
+    assert_eq!(store.cache_eviction_allowed(), Some(true));
+    assert_eq!(store.cache_check_pending(), Some(true));
+}
+
 /// The queue's thread, counting its turns and timing the longest answer.
 fn timed_queue_thread(
     desk: Arc<Desk>,

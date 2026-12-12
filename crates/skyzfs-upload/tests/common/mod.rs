@@ -41,8 +41,8 @@ use skyzfs_local::sim::{LoseAll, SimDisk};
 use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
 use skyzfs_upload::publish::{Found, Snapshot};
 use skyzfs_upload::{
-    row, Doing, Driver, EngineRemote, Landed, Local, Named, Observed, Released, RemoteError,
-    Retired, Token, Uploadable, ROW_KEY,
+    row, CacheBase, Doing, Driver, EngineRemote, Landed, Local, Named, Observed, Released,
+    RemoteError, Retired, Token, Uploadable, ROW_KEY,
 };
 
 pub const KIB: u64 = 1 << 10;
@@ -693,6 +693,10 @@ impl Local for Racing {
 
     async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
         Local::change_base(&mut self.store, change).await
+    }
+
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        Local::base_recorded(&mut self.store).await
     }
 
     async fn allow_eviction(&mut self, allowed: bool) {

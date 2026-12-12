@@ -364,8 +364,11 @@ fn hex(bytes: &[u8]) -> String {
 /// another live instance's swap of the same cut (S-2 of #212's review),
 /// and the reason says so in place of the pending cut's group, to stay
 /// within the 128 bytes.
+///
+/// At the start check, with no cut held (`number` `None`, M3.8), the
+/// reason begins "no cut held" in place of the cut that waits.
 pub fn no_descent_why(
-    number: u64,
+    number: Option<u64>,
     head: &CommitHash,
     base: &CommitHash,
     pending: Option<PendingCut>,
@@ -386,8 +389,12 @@ pub fn no_descent_why(
         }
         None => "no cut pending".to_string(),
     };
+    let who = match number {
+        Some(number) => format!("cut {number} waits"),
+        None => "no cut held".to_string(),
+    };
     format!(
-        "cut {number} waits: head {} not from base {}, {pending}",
+        "{who}: head {} not from base {}, {pending}",
         hex(&head[..8]),
         hex(&base[..8])
     )
@@ -399,8 +406,12 @@ pub fn no_descent_why(
 pub fn stopped_why(step: &Step) -> Option<String> {
     match step {
         Step::Kept { number } => Some(format!("the store kept cut {number}")),
-        Step::BaseNotSynced { number, why } => {
-            Some(format!("cut {number}: the base not recorded: {why}"))
+        Step::BaseNotSynced {
+            number: Some(number),
+            why,
+        } => Some(format!("cut {number}: the base not recorded: {why}")),
+        Step::BaseNotSynced { number: None, why } => {
+            Some(format!("the start check: the base not recorded: {why}"))
         }
         _ => None,
     }

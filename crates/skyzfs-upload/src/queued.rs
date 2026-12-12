@@ -61,7 +61,7 @@ use skyzfs_blk::Buf;
 use skyzfs_local::inplace::{BaseChange, CutSlice};
 use tokio::sync::oneshot;
 
-use crate::local::{not_ended, CutsNow, Local, Released, Store, Uploadable};
+use crate::local::{not_ended, CacheBase, CutsNow, Local, Released, Store, Uploadable};
 
 /// A call of [`Local`], as it travels.
 #[derive(Debug)]
@@ -92,6 +92,8 @@ pub enum Call {
     AbandonAll,
     /// [`Local::change_base`].
     ChangeBase(BaseChange),
+    /// [`Local::base_recorded`].
+    BaseRecorded,
     /// [`Local::allow_eviction`].
     AllowEviction(bool),
     /// [`Local::check_pending`].
@@ -115,6 +117,8 @@ pub enum Answer {
     AbandonAll(Vec<u64>),
     /// To [`Call::ChangeBase`].
     ChangeBase(io::Result<()>),
+    /// To [`Call::BaseRecorded`].
+    BaseRecorded(Option<CacheBase>),
     /// To [`Call::AllowEviction`].
     AllowEviction,
     /// To [`Call::CheckPending`].
@@ -180,6 +184,7 @@ pub fn answer_from(store: &mut impl Store, call: Call) -> Answer {
                 .begin_change_base(change)
                 .and_then(|()| store.base_changed(true).unwrap_or_else(|| Err(not_ended()))),
         ),
+        Call::BaseRecorded => Answer::BaseRecorded(store.base_recorded()),
         Call::AllowEviction(allowed) => {
             store.allow_eviction(allowed);
             Answer::AllowEviction
@@ -568,6 +573,13 @@ impl Local for Queued {
         match self.desk.ask(Call::ChangeBase(change)).await {
             Some(Answer::ChangeBase(changed)) => changed,
             _ => Err(gone()),
+        }
+    }
+
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        match self.desk.ask(Call::BaseRecorded).await {
+            Some(Answer::BaseRecorded(recorded)) => recorded,
+            _ => None,
         }
     }
 
