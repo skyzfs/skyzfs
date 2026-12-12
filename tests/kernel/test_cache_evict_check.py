@@ -670,6 +670,53 @@ class Controls(unittest.TestCase):
         self.assertIn(f'+{c.rows[-1]["ms"] - self.rescue_ms}ms', line)
         c.done()
 
+    def test_planted_the_old_stay_as_the_rig_leaves_it(self):
+        # Before #257, as the course ended: the writer at its limit (evict_lost: lost.txt, work.tsv ended limit and
+        # rc none, no status work, end or rest), serve 2's polls with 2 writes held, nothing past the bound and
+        # upload_eviction not_told to the last.
+        c = self.no_evict()
+        self.kept(c)
+        for fn in ('status-work.txt', 'end-status.txt', 'status-rest.txt'):
+            os.remove(os.path.join(c.e, fn))
+        c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{BOUND}\nrc\tnone\nended\tlimit\nseconds\t1200\nstall\t60\n'
+                        f'rescued\tyes\nfirst\t4\nstart_ms\t{T0 + 500}\nrescue_ms\t{self.rescue_ms}\n')
+        c.w('lost.txt', 'the writer had not ended 1200 s on (held at 60 s, rescued yes)\n')
+        got, rep = c.lines()
+        self.assertEqual((got['takeover_lifts'], rep.rc), ('FAILED', 1))
+        line = [ln for ln in rep.lines if ln.startswith('takeover_lifts\t')][0]
+        self.assertIn(f'poll +{c.rows[-1]["ms"] - self.rescue_ms}ms: cache_writes_held 2', line)
+        self.assertIn('upload_eviction not_told', line)
+        self.assertIn('the writer did not end', line)
+        c.done()
+
+    def test_serve_1_not_at_the_bound_is_the_rigs(self):
+        # The writer stalled for another reason: serve 1's last poll before rescue_ms held nothing by the bound.
+        # Serve 2 then starts within the bound and nothing goes past it; that is no verdict on the lift.
+        for hold, held in (('none', 0), ('bound', 0), ('free_space', 3)):
+            c = self.no_evict()
+            for r in c.rows:
+                if r['ms'] < self.rescue_ms:
+                    r.update(cache_hold=hold, cache_writes_held=held)
+            self.kept(c, past=0, held=0)
+            c.status('rest', image=SHARE * 99 // 100)
+            got, rep = c.lines()
+            self.assertEqual((got['takeover_lifts'], rep.rc), ('ERROR', 2), (hold, held))
+            line = [ln for ln in rep.lines if ln.startswith('takeover_lifts\t')][0]
+            self.assertIn(f'cache_hold {hold}, cache_writes_held {held}', line)
+            c.done()
+        # Only serve 1's last poll is read: held earlier and not at the end is not the case.
+        c = self.no_evict()
+        last1 = [r for r in c.rows if r['ms'] < self.rescue_ms][-1]
+        last1.update(cache_hold='none', cache_writes_held=0)
+        c.write_poll()
+        self.assertEqual(c.lines()[0]['takeover_lifts'], 'ERROR')
+        # No poll of serve 1 at all.
+        c.rows = [r for r in c.rows if r['ms'] >= self.rescue_ms]
+        c.pre['ms'] = self.rescue_ms + 1
+        c.write_poll()
+        self.assertEqual(c.lines()[0]['takeover_lifts'], 'ERROR')
+        c.done()
+
     def test_planted_held_only_at_the_end(self):
         # Past the bound once, and a write held at the last read: the hold came back and stayed.
         c = self.no_evict()

@@ -115,7 +115,10 @@ FAILED where none is. A FAILED pin outside EXPECTED does not catch it. WAITING w
   for over 1000 s. WAITING only while no read of serve 2 has
   cache_past_bound or cache_writes_held. ERROR where there was no
   take-over (the writer never held, so the plant never took the volume
-  to the bound), no rescue_ms, or no read of serve 2: nothing to judge.
+  to the bound), no rescue_ms, no read of serve 2, or serve 1's last
+  poll before rescue_ms not showing cache_hold bound with
+  cache_writes_held above 0 (the writer stalled for another reason:
+  serve 2 did not start at the bound): nothing to judge.
   Not among the lines ctl_no_evict reads.
 
 WAITING (#254 built what the table names): a pin in the table reads
@@ -737,6 +740,18 @@ def judge_takeover(rows, f, work):
         return key, 'ERROR', f'no read of serve 2: no poll from rescue_ms {rescue_ms} on, no status work, end or rest'
     if not any(all(k in st for k in TAKEOVER_KEYS) for _, st in reads):
         return key, NOT_BUILT, f'no read of serve 2 has {" and ".join(TAKEOVER_KEYS)}'
+    # The case: serve 1 killed with writes held by the bound. Its status file stays until serve 2's first write,
+    # so its last poll before rescue_ms is its last word.
+    before = [r for r in rows if r['ms'] < rescue_ms]
+    if not before:
+        return key, 'ERROR', f'no poll of serve 1 before rescue_ms {rescue_ms}: whether it was at the bound is unknown'
+    s1 = before[-1]
+    s1_held = number(s1.get('cache_writes_held'))
+    if s1.get('cache_hold') != 'bound' or not s1_held:
+        return key, 'ERROR', (f'serve 1\'s last poll before the take-over ({rescue_ms - s1["ms"]} ms before '
+                              f'rescue_ms): cache_hold {s1.get("cache_hold", "missing")}, cache_writes_held '
+                              f'{s1.get("cache_writes_held", "missing")}, not writes held by the bound: the writer '
+                              'stalled for another reason, the rig did not reach the case, nothing to judge')
     past = [(w, number(st.get('cache_past_bound'))) for w, st in reads if 'cache_past_bound' in st]
     most = max((v for _, v in past if v is not None), default=0)
     last = next(((label, st) for label, st in statuses[::-1] if label in ('rest', 'end')), None)
