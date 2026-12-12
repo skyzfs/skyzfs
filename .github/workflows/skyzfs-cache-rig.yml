@@ -91,6 +91,24 @@ name: skyzfs-cache-rig
 # chold (uploads stopped); in cevictne the plant evicts nothing, the
 # bound holds the writer, and serve 2 takes that hold over.
 #
+# The course ckevict (M3.8, by name only until it has run stable;
+# tests/kernel/cache-kevict-record.sh, judged by
+# tests/kernel/cache_kevict_check.py): a cache volume with a bound a
+# little above the least the node allows (zfs_dirty_data_max lowered, as
+# cunder), on a base that is not zeros (the seed's free blocks hold zpool
+# initialize's pattern, its zero chunks are filled). Then for each point
+# of an eviction (mark, page, sync, punch) serve is armed with its own
+# hook (`serve --kill-at-evict POINT:1`, test hooks), its device read
+# whole so that every block is present, a cut made with MinIO stopped,
+# the device read whole by O_DIRECT as the round's record, and MinIO
+# started again: the uploader's check allows eviction, a pass begins and
+# the hook kills serve. Served again, the device is read whole: every
+# block the record's, none zeros where the record has data,
+# the present map's figures consistent, the restart evicting again. The
+# pool imported read-only then reads its files back. The control serves
+# with `--plant punch-first` (a punch before the map's pages) and must be
+# CAUGHT: the restart reads zeros.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -105,7 +123,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne ckevict"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -183,6 +201,8 @@ jobs:
       - run: bash tests/kernel/test_cache_full_record.sh
       - run: python3 tests/kernel/test_cache_evict_check.py -v
       - run: bash tests/kernel/test_cache_evict_record.sh
+      - run: python3 tests/kernel/test_cache_kevict_check.py -v
+      - run: bash tests/kernel/test_cache_kevict_record.sh
 
   plan:
     name: which jobs

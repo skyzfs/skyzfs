@@ -217,10 +217,14 @@ FULL_NAMED="cfull cfullb cfullu"
 # the cache rig, M3.8), by name only: not in the cache rig's default list
 # until it has run stable.
 EVICT_NAMED="cevict cevictne"
+# A restart in the middle of an eviction and its control
+# (cache-kevict-record.sh, the cache rig, M3.8), by name only: not in the
+# cache rig's default list until it has run stable.
+KEVICT_NAMED="ckevict"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $KEVICT_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -260,6 +264,8 @@ fi
 . "$HERE/cache-full-record.sh"
 # shellcheck source=tests/kernel/cache-evict-record.sh
 . "$HERE/cache-evict-record.sh"
+# shellcheck source=tests/kernel/cache-kevict-record.sh
+. "$HERE/cache-kevict-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file
