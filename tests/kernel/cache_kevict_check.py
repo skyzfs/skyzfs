@@ -4,11 +4,13 @@
 "Kill points"): a bounded `cache` volume killed by its own hook at each
 point of an eviction (`serve --kill-at-evict POINT:1`: mark, page, sync,
 punch), served again on the same volume, and every block read back
-against a record taken before the first kill; then the control, the same
-round under `serve --plant punch-first`.
+against the round's record, taken in the armed serve just before its
+eviction was allowed; then the control, the same round under
+`serve --plant punch-first`.
 
 Usage: cache_kevict_check.py NAME DIR LOG BASE DEV_BYTES
        cache_kevict_check.py --read DEVICE OUT [CHUNK...] [--no-direct]
+       cache_kevict_check.py --fill-zeros DEVICE OUT [--no-direct]
 
 Called by cache_check.py (the cache rig's CUT_CHECK) for ckevict. What
 the course recorded is in DIR/k (cache-kevict-record.sh says each file).
@@ -21,19 +23,40 @@ a time, every chunk or the CHUNKs given, into OUT: a line
 `C INDEX SHA256 ZEROS` a chunk read whole (ZEROS: a hex number whose bit
 J is set where the chunk's block J is all zeros), then
 `end BYTES STATUS` (STATUS `ok`, or the error that stopped the read).
+`--fill-zeros` is the seed's: every chunk of DEVICE that reads all zeros
+and holds no label (the first and the last LABEL bytes) written with
+random bytes by O_DIRECT, then synced: a line `F INDEX` each, then
+`end BYTES STATUS` (the bytes read). An all-zero 1 MiB chunk holds
+nothing a pool reads: a block the pool wrote holds its data or a
+compressed form of it, and the seed's pool writes random files.
 `--no-direct` is for the tests (tmpfs has no O_DIRECT).
 
 The lines:
 - hooks: WAITING where the daemon's help offers no --kill-at-evict or no
   --plant punch-first (hooks.txt), and then no other line.
-- record: the record was read whole (every chunk of DEV_BYTES, `end ...
-  ok`, status 0); a read that failed is FAILED (serve 1 had no kill).
-- base_not_zeros: at least BASE_MIN of the record's blocks are not
-  zeros (the seed's free blocks hold zpool initialize's pattern), else
-  ERROR: zeros read back would then show nothing.
+- seed_fill (INFO): the seed's chunks filled (seed-fill.tsv); ERROR
+  where it is missing or did not end ok.
+- record: the first record was read whole (every chunk of DEV_BYTES,
+  `end ... ok`, status 0); a read that failed is FAILED (serve 1 had no
+  kill).
+- base_not_zeros: at least BASE_MIN of the first record's blocks are
+  not zeros (the seed's free blocks hold zpool initialize's pattern and
+  its zero chunks were filled), else ERROR: zeros read back would then
+  show nothing.
 - evicted_before (INFO): serve 1's cache_evicted after the record.
 
 For each round P of POINTS:
+- P_fill: the armed serve's whole read before the store went down was
+  whole (P-fill.tsv), so that every block was present; FAILED where it
+  stopped on the device's error.
+- P_record: the round's record (P-record.tsv), read with the store down,
+  whole; FAILED where it stopped on the device's error (every block was
+  present: the read needed nothing from the store); ERROR where fewer
+  than BASE_MIN of its blocks are not zeros. The round's reads are held
+  against it, not against the first record: the nudges wrote since.
+- P_told (INFO): the armed serve's upload_eviction and cache_evicted at
+  the record (status-P-record.txt): not_told and 0 where the premise
+  holds, so that the store's return is what lets its eviction begin.
 - P_reached: the armed serve said the hook's line for `P:1` on standard
   error (HOOK_LINE) and ended with status 137 (SIGKILL); FAILED where the
   rig had to kill it (P-kill.tsv `rig`) or the line or the status is
@@ -44,10 +67,11 @@ For each round P of POINTS:
   STATUS_VERSION (25: cache_evicted and cache_passes).
 - P_named: the chunks the hook's line names (mark's batch, punch's
   chunk; page and sync name none, `ok` with nothing to read) were read
-  first after the restart, whole, and equal the record; ERROR where the
-  record is zeros in one of them (the read shows nothing there).
+  first after the restart, whole, and equal the round's record; ERROR
+  where the record is zeros in one of them (the read shows nothing
+  there).
 - P_blocks: the whole device read after the restart (P-read.tsv), whole,
-  every chunk's SHA-256 the record's.
+  every chunk's SHA-256 the round's record's.
 - P_zeros: no block of the named or the whole read is zeros where the
   record's is not (an evicted chunk punched and still present in the
   map, design note N1).
@@ -63,11 +87,11 @@ For each round P of POINTS:
   start or filled since: start's cache_present_blocks plus the after
   status's cache_filled at least DEV_BYTES / 4096.
 - P_evicted_after: the restart evicted (cache_evicted above 0 after its
-  reads): the image past its share again, and at punch the chunks left
-  unpunched by the kill are evicted again as they are filled.
-- P_trigger (INFO): how the trigger's read ended.
+  reads and its nudge): the image past its share again, and at punch the
+  chunks left unpunched by the kill are evicted again.
 - P_evicted_before_named (INFO): the restart's cache_evicted just before
-  its named read.
+  its named read (the armed serve's held cuts can let the restart's
+  check allow eviction at its start).
 
 A read is evidence only where its reader ended by itself (status 0, or
 1 where the device failed a read): a missing status, the limit (124) or
@@ -88,8 +112,9 @@ The control (ctl, `--plant punch-first --kill-at-evict punch:1`):
   line, RESTART_PLANT_LINE) and its cache_evicted before the named read
   (ctl-prenamed.txt): its own passes must not evict the punched chunk
   again before the rig reads it.
-- ctl_reached, ctl_named, ctl_blocks, ctl_zeros: judged as a round's,
-  each written INFO with its verdict under the plant.
+- ctl_fill, ctl_record, ctl_told, ctl_reached, ctl_named, ctl_blocks,
+  ctl_zeros: judged as a round's, each written INFO with its verdict
+  under the plant.
 - ctl_punch_first: ERROR where the premise does not hold: no plant line,
   punch:1 not reached, the restart not under no-evict or with an
   eviction before the named read, or a pin ERROR (which comes before any
@@ -136,6 +161,9 @@ STATUS_VERSION = 25
 KILLED = 137
 # The share of the record's blocks that must not be zeros.
 BASE_MIN = 0.9
+# The bytes at each end of the device that hold the labels: no chunk
+# that holds any of them is filled (the daemon's LABEL_BYTES, evict.rs).
+LABEL = 512 << 10
 # The pins that catch the control: one of them FAILED under the plant.
 EXPECTED = {'ctl': ('named', 'blocks', 'zeros')}
 CTL_KEY = 'ctl_punch_first'
@@ -180,6 +208,62 @@ def read_device(dev, out, chunks=None, direct=True):
                         zeros |= 1 << j
                 fh.write(f'C\t{i}\t{hashlib.sha256(data).hexdigest()}\t{zeros:x}\n')
                 done += want
+        finally:
+            os.close(fd)
+        fh.write(f'end\t{done}\t{status}\n')
+    return 0 if status == 'ok' else 1
+
+
+def holds_a_label(i, size):
+    """Whether chunk I of a device of SIZE bytes holds label bytes."""
+    return i * CHUNK < LABEL or (i + 1) * CHUNK > size - LABEL
+
+
+def fill_zeros(dev, out, direct=True):
+    """DEV's all-zero chunks that hold no label written with random
+    bytes, as the module's documentation says. Returns 0, or 1 where it
+    stopped on an error."""
+    flags = os.O_RDWR | (os.O_DIRECT if direct else 0)
+    status, done = 'ok', 0
+    with open(out, 'w') as fh:
+        try:
+            fd = os.open(dev, flags)
+        except OSError as e:
+            fh.write(f'end\t0\topen: {e}\n')
+            return 1
+        try:
+            size = os.lseek(fd, 0, os.SEEK_END)
+            buf = mmap.mmap(-1, CHUNK)
+            view = memoryview(buf)
+            zero = bytes(CHUNK)
+            for i in range(size // CHUNK):
+                at = i * CHUNK
+                try:
+                    got = os.preadv(fd, [view], at)
+                except OSError as e:
+                    status = f'chunk {i}: {e}'
+                    break
+                if got != CHUNK:
+                    status = f'chunk {i}: {got} bytes of {CHUNK}'
+                    break
+                done += got
+                if holds_a_label(i, size) or buf[:] != zero:
+                    continue
+                buf[:] = os.urandom(CHUNK)
+                try:
+                    put = os.pwritev(fd, [view], at)
+                except OSError as e:
+                    status = f'chunk {i}: write: {e}'
+                    break
+                if put != CHUNK:
+                    status = f'chunk {i}: {put} bytes written of {CHUNK}'
+                    break
+                fh.write(f'F\t{i}\n')
+            if status == 'ok':
+                try:
+                    os.fsync(fd)
+                except OSError as e:
+                    status = f'fsync: {e}'
         finally:
             os.close(fd)
         fh.write(f'end\t{done}\t{status}\n')
@@ -276,25 +360,65 @@ def named_in(line):
 
 # --- The pins. ---
 
-def judge_record(f, size):
-    rec, rc = f.read('record'), (f.text('record.rc') or '').strip()
+def judge_whole(f, label, size, pin, what):
+    """LABEL.tsv read whole -> (the read or None, (PIN, verdict, detail));
+    WHAT says which read it was, for a FAILED."""
+    rec, rc = f.read(label), (f.text(f'{label}.rc') or '').strip()
     if rec is None:
-        return None, ('record', 'ERROR', 'no record.tsv')
-    why = read_rc(f, 'record')
+        return None, (pin, 'ERROR', f'no {label}.tsv')
+    why = read_rc(f, label)
     if why:
-        return None, ('record', 'ERROR', why)
+        return None, (pin, 'ERROR', why)
     if rc != '0' or not rec.whole(size):
-        return None, ('record', 'FAILED', f'the record\'s read ended {rc or "?"}: {rec.bytes} of {size} bytes, '
-                                          f'{rec.status} (serve 1, no kill)')
-    return rec, ('record', 'ok', f'{len(rec.chunks)} chunks, {rec.bytes} bytes')
+        return None, (pin, 'FAILED', f'{what} ended {rc or "?"}: {rec.bytes} of {size} bytes, {rec.status}')
+    return rec, (pin, 'ok', f'{len(rec.chunks)} chunks, {rec.bytes} bytes')
 
 
-def judge_base(rec, size):
+def judge_record(f, size):
+    return judge_whole(f, 'record', size, 'record', 'the record\'s read (serve 1, no kill)')
+
+
+def judge_base(rec, size, pin='base_not_zeros'):
     good, total = nonzero_blocks(rec, size)
     if good < BASE_MIN * total:
-        return 'base_not_zeros', 'ERROR', (f'{good} of {total} blocks of the record are not zeros, under '
-                                           f'{BASE_MIN:.0%}: zeros read back would show nothing')
-    return 'base_not_zeros', 'ok', f'{good} of {total} blocks of the record are not zeros'
+        return pin, 'ERROR', (f'{good} of {total} blocks of the record are not zeros, under '
+                              f'{BASE_MIN:.0%}: zeros read back would show nothing')
+    return pin, 'ok', f'{good} of {total} blocks of the record are not zeros'
+
+
+def judge_round_record(f, label, size):
+    """The round's fill and record -> (its record or None, [lines])."""
+    _, fill = judge_whole(f, f'{label}-fill', size, 'fill', 'the armed serve\'s fill (the store up)')
+    rec, line = judge_whole(f, f'{label}-record', size, 'record',
+                            'the round\'s record (the store down, every block present)')
+    if rec is not None:
+        b = judge_base(rec, size, 'record')
+        if b[1] != 'ok':
+            rec, line = None, b
+        else:
+            line = ('record', 'ok', f'{line[2]}; {b[2]}')
+    st = f.status(f'status-{label}-record.txt')
+    told = ('told', 'INFO', 'no status at the record' if st is None else
+            f'at the record: upload_eviction {st.get("upload_eviction")}, cache_evicted {st.get("cache_evicted")}')
+    return rec, [fill, line, told]
+
+
+def judge_seed_fill(f):
+    t = f.text('seed-fill.tsv')
+    if t is None:
+        return 'seed_fill', 'ERROR', 'no seed-fill.tsv: the seed\'s zero chunks were not filled'
+    filled, end = [], None
+    for ln in t.splitlines():
+        r = ln.split('\t')
+        if r[0] == 'F' and len(r) == 2 and r[1].isdigit() and end is None:
+            filled.append(r[1])
+        elif r[0] == 'end' and len(r) == 3 and end is None:
+            end = r[2]
+        else:
+            raise RigError(f'seed-fill.tsv: a line that is not the filler\'s: {ln[:120]!r}')
+    if end != 'ok':
+        return 'seed_fill', 'ERROR', f'the seed\'s fill did not end ok: {end}'
+    return 'seed_fill', 'INFO', f'{len(filled)} chunks of zeros filled: {" ".join(filled[:16])}'
 
 
 def judge_reached(f, label, point):
@@ -312,7 +436,7 @@ def judge_reached(f, label, point):
         return 'reached', 'FAILED', f'the armed serve ended ({how}, status {rc}) with no line of the hook at {point}:1'
     if rc != str(KILLED):
         return 'reached', 'FAILED', f'the hook said {cc.flat(line)[:160]}, and the serve ended {rc}, not {KILLED}'
-    return 'reached', 'ok', f'{how}, {k[2]} ms after the trigger began: {cc.flat(line)[len(HOOK_LINE):][:200]}'
+    return 'reached', 'ok', f'{how}, {k[2]} ms after the store came back: {cc.flat(line)[len(HOOK_LINE):][:200]}'
 
 
 def judge_ready(f, label, verdicts):
@@ -498,20 +622,19 @@ def judge_evicted(f, label):
     return 'evicted_after', 'ok', f'cache_evicted {v}, cache_passes {st.get("cache_passes")}'
 
 
-def round_lines(f, rec, label, point, size, verdicts):
+def round_lines(f, label, point, size, verdicts):
     """A round's pins, each (pin, verdict, detail) with the pin unprefixed."""
-    lines = [judge_reached(f, label, point), judge_ready(f, label, verdicts)]
+    rec, lines = judge_round_record(f, label, size)
+    lines += [judge_reached(f, label, point), judge_ready(f, label, verdicts)]
     if label != 'ctl':
         lines.append(judge_version(f, label))
     if rec is None:
         for pin in ('named', 'blocks', 'zeros'):
-            lines.append((pin, 'ERROR', 'no whole record'))
+            lines.append((pin, 'ERROR', 'no whole record of the round'))
     else:
         lines += [judge_named(f, rec, label, point), judge_blocks(f, rec, label, size), judge_zeros(f, rec, label)]
     if label != 'ctl':
         lines += [judge_present(f, label), judge_cover(f, label, size), judge_evicted(f, label)]
-        rc = f.text(f'{label}-trigger.rc')
-        lines.append(('trigger', 'INFO', f'ended {rc.strip()}' if rc else 'none'))
         lines.append(('evicted_before_named', 'INFO', f'the restart\'s cache_evicted before the named read: '
                                                       f'{evicted_before_named(f, label)}'))
     return lines
@@ -610,6 +733,7 @@ def judge(rdir, size, rep):
                                     'the course waits for it')
         return
     rep.put('hooks', 'ok', '--kill-at-evict and --plant punch-first offered')
+    rep.put(*judge_seed_fill(f))
     verdicts = cc.read_verdicts(f.text('verdicts.tsv') or '')
     rec, line = judge_record(f, size)
     rep.put(*line)
@@ -630,7 +754,7 @@ def judge(rdir, size, rep):
             continue
         if rounds[p] != (p, '-'):
             raise RigError(f'rounds.tsv: round {p} ran as {rounds[p]}')
-        for pin, v, d in round_lines(f, rec, p, p, size, verdicts):
+        for pin, v, d in round_lines(f, p, p, size, verdicts):
             rep.put(f'{p}_{pin}', v, d)
     for k, v, d in judge_pool(f):
         rep.put(k, v, d)
@@ -647,7 +771,7 @@ def judge(rdir, size, rep):
         rep.put('ctl_restart', 'INFO', f'the restart under --plant {RESTART_PLANT}: '
                                        f'{"said" if restart_planted else "not said"}; cache_evicted before the named '
                                        f'read {evicted}')
-        lines = round_lines(f, rec, 'ctl', 'punch', size, verdicts)
+        lines = round_lines(f, 'ctl', 'punch', size, verdicts)
         for pin, v, d in lines:
             rep.put(f'ctl_{pin}', 'INFO', f'{v} under the plant: {d}')
         rep.put(*judge_control(lines, planted, restart_planted, evicted))
@@ -664,9 +788,19 @@ def reader(argv):
     return read_device(args[0], args[1], chunks, direct)
 
 
+def filler(argv):
+    direct = '--no-direct' not in argv
+    args = [a for a in argv if a != '--no-direct']
+    if len(args) != 2:
+        sys.exit(__doc__)
+    return fill_zeros(args[0], args[1], direct)
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == '--read':
         return reader(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == '--fill-zeros':
+        return filler(sys.argv[2:])
     if len(sys.argv) not in (6, 7):
         sys.exit(__doc__)
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])

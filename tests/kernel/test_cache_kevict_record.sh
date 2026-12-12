@@ -1,12 +1,15 @@
 #!/bin/bash
 # Tests of the course ckevict (cache-kevict-record.sh): the chunks read
 # from each hook's line, the hooks offered as the daemon's help says them,
-# the seed's initialize between its create and its files, the course's
-# order (the record before the first kill, a stop before each round, the
-# pool before the control, the control last with its plant), a round's
-# kill and restart against fakes, an armed serve killed before it is
-# ready, and the wiring into cut-record.sh, cache_check.py and the cache
-# rig's workflow. No kernel, no daemon.
+# the seed's initialize between its create and its files and its fill at
+# the export, the course's order (the record before the first kill, a
+# stop before each round, the pool before the control, the control last
+# with its plant), a round's steps against fakes (the fill, the store
+# down, the nudge, the record, the store back, the kill, the restart, the
+# reads, the restart's nudge), an armed serve killed with the store down,
+# an armed serve killed before it is ready, and the wiring into
+# cut-record.sh, cache_check.py and the cache rig's workflow. No kernel,
+# no daemon.
 # Run: bash tests/kernel/test_cache_kevict_record.sh
 # The patterns are single-quoted: they match the script's text, not expand.
 # shellcheck disable=SC2016,SC2030,SC2031,SC2034,SC2317,SC2329
@@ -74,16 +77,38 @@ is "the source's help has the plant and the kill points" \
     "$(grep -c 'punch-first' "$T/h/usage")$(grep -c 'kill-at-evict mark:N|page:N|sync:N|punch:N' "$T/h/usage")" 11
 
 # The seed: the pool's free blocks initialized after its create and
-# before its files.
+# before its files; at its export the zero chunks filled, and the pool
+# imported and exported again; both put back after the seed.
 (
     load; : > "$T/seed"
     create_pool() { echo "create $*" >> "$T/seed"; }
+    export_pool() { echo export >> "$T/seed"; }
+    import_pool() { echo import >> "$T/seed"; }
+    kev_fill() { echo fill >> "$T/seed"; }
     z() { shift; echo "$*" >> "$T/seed"; }
-    cache_seed() { create_pool -o x; echo load >> "$T/seed"; }
+    cache_seed() { create_pool -o x; echo load >> "$T/seed"; export_pool; echo end_row >> "$T/seed"; }
     POOL=skzcut
     kev_seed
+    echo "after" >> "$T/seed"
+    create_pool -o y; export_pool
 )
-is "the seed: create, then zpool initialize -w, then its files" "$(tr '\n' '|' < "$T/seed")" "create -o x|zpool initialize -w skzcut|load|"
+is "the seed: create, zpool initialize -w, its files, the export, the fill, an import and an export; both put back" \
+    "$(tr '\n' '|' < "$T/seed")" \
+    "create -o x|zpool initialize -w skzcut|load|export|fill|import|export|end_row|after|create -o y|export|"
+# The fill, against a file: the check's filler, by O_DIRECT, its status
+# kept, and a fill that does not end 0 is the rig's error.
+(
+    load; CDIR=$T/f; mkdir -p "$CDIR"; DEV=$T/f/dev; head -c $((3 << 20)) /dev/zero > "$DEV"; KEV_FILL_S=60
+    eval "$(sed -n '/^kev_fill() {$/,/^}$/p' "$SCRIPT" | sed 's/--fill-zeros "\$DEV"/--fill-zeros "$DEV" --no-direct/')"
+    kev_fill
+    echo "$(cat "$CDIR/seed-fill.rc") $(tr '\n' ' ' < "$CDIR/seed-fill.tsv")"
+    DEV=$T/f/none
+    kev_fill
+) > "$T/f-got" 2> /dev/null
+is "the seed's fill: the chunk with no label filled, its status kept; a fill that fails is the rig's error" \
+    "$(head -n 1 "$T/f-got")|$(grep -c "filling the seed's zero chunks ended 1" "$T/rig-error.txt")" "0 F	1 end	3145728	ok |1"
+is "the fill goes through the check's filler, with no --no-direct" \
+    "$(body_of kev_fill | grep -c 'cache_kevict_check.py" --fill-zeros "\$DEV"')" 1
 
 # The course's order, against fakes of its steps.
 (
@@ -113,7 +138,8 @@ is "the course: seed, D lowered, the volume, its files, the record, then each po
 is "a daemon without the hooks: the course records it and runs nothing" "$(cat "$T/c2/order")$(cat "$T/c2/k/hooks.txt")" "missing --plant punch-first"
 
 # A round, against a fake daemon: the armed serve is killed by its hook
-# while the trigger reads, and the restart serves; the files the check reads.
+# before it is ready (the control's early end), and the restart serves;
+# the files the check reads.
 mkdir -p "$T/r/k" "$T/r/bin"
 # The plants' line as the daemon's source says it (serve.rs), not the
 # check's constant (#255's review, B1).
@@ -135,12 +161,20 @@ case "\$1" in
 esac
 EOF
 chmod +x "$T/r/bin/skyzfsd"
+# The fakes a round's later steps call: each says itself in CALLS.
+fakes() {
+    serve_start() { echo "start $1 ${SERVE_ARGS[*]}" >> "$CALLS"; echo "state serving" > "$RDIR/status-start-$1.txt"; SERVE_LOG=$RDIR/serve-$1.log; : > "$SERVE_LOG"; }
+    kev_read() { echo "read $*" >> "$CALLS"; echo 0 > "$CDIR/$1.rc"; }
+    kev_status() { echo "status $1" >> "$CALLS"; }
+    kev_nudge() { echo "nudge $1" >> "$CALLS"; }
+    under_store() { echo "store $1" >> "$CALLS"; [ "$1" != up ] || touch "$T/store-up"; [ "$1" != down ] || touch "$T/store-down"; }
+    drain() { echo "drain $*" >> "$CALLS"; : > "$RDIR/$1"; }
+    status_until() { echo "until $*" >> "$CALLS"; echo "cache_evicted 1" > "$RDIR/$1"; }
+    ustatus() { echo "ustatus $1" >> "$CALLS"; echo "cache_evicted 0" > "$RDIR/$1"; }
+}
 (
-    load; RDIR=$T/r; CDIR=$T/r/k; VOL=$T/r/vol; RUN=$T/r/run; DEV=/dev/null; SKYZFSD=$T/r/bin/skyzfsd; KEV_K=4
-    : > "$CDIR/rounds.tsv"; : > "$RDIR/instances.tsv"
-    serve_start() { echo "start $1 ${SERVE_ARGS[*]}" >> "$T/r/calls"; echo "state serving" > "$RDIR/status-start-$1.txt"; SERVE_LOG=$RDIR/serve-$1.log; : > "$SERVE_LOG"; }
-    kev_read() { echo "read $*" >> "$T/r/calls"; echo 0 > "$CDIR/$1.rc"; }
-    status_until() { echo "until $*" >> "$T/r/calls"; echo "cache_evicted 1" > "$RDIR/$1"; }
+    load; fakes; RDIR=$T/r; CDIR=$T/r/k; VOL=$T/r/vol; RUN=$T/r/run; DEV=/dev/null; SKYZFSD=$T/r/bin/skyzfsd; KEV_K=4
+    CALLS=$T/r/calls; : > "$CDIR/rounds.tsv"; : > "$RDIR/instances.tsv"
     kev_round ctl punch punch-first
     echo "$KEV_K" > "$T/r/k-after"
 )
@@ -149,11 +183,53 @@ is "the armed serve killed by its hook before ready: early, status 137, the plan
     "137 early|11"
 is "the control's restart under no-evict; its status before the named read kept" \
     "$(grep -c '^cache_evicted 2$' "$T/r/k/ctl-prenamed.txt")" 1
-is "the restart with no hook (no-evict for the control), then the named chunk first, the whole device, the eviction awaited" \
-    "$(tr '\n' '|' < "$T/r/calls")" "start 6 --plant no-evict|read ctl-named 7|read ctl-read|until ctl-after.txt cache_evicted 1 $(cd "$HERE" && (load; echo "$KEV_EVICT_S"))|"
-is "the round recorded with its point and plant; no trigger after an early end; KEV_K counts both serves" \
-    "$(cat "$T/r/k/rounds.tsv" | tr '\t' ' ')|$(cat "$T/r/k/ctl-trigger.rc")|$(cat "$T/r/k-after")|$([ -e "$T/r/k/ctl-after.txt" ] && echo after)" \
-    "ctl punch punch-first|none|6|after"
+is "an early end: no fill, no record; the restart with no hook (no-evict for the control), the named chunk first, the whole device, no nudge, the status once" \
+    "$(tr '\n' '|' < "$T/r/calls")" "start 6 --plant no-evict|read ctl-named 7|read ctl-read|ustatus ctl-after.txt|"
+is "the round recorded with its point and plant; KEV_K counts both serves; the after status kept" \
+    "$(cat "$T/r/k/rounds.tsv" | tr '\t' ' ')|$(cat "$T/r/k-after")|$([ -e "$T/r/k/ctl-after.txt" ] && echo after)" \
+    "ctl punch punch-first|6|after"
+
+# A whole round, against a fake armed serve that its hook kills once the
+# store is back (as the uploader's check would let the pass begin).
+mkdir -p "$T/w2/k"
+(
+    load; fakes; RDIR=$T/w2; CDIR=$T/w2/k; VOL=$T/w2/vol; RUN=$T/w2/run; DEV=/dev/null; SKYZFSD=$T/r/bin/skyzfsd; KEV_K=2
+    CALLS=$T/w2/calls; : > "$CDIR/rounds.tsv"; : > "$CDIR/verdicts.tsv"; rm -f "$T/store-up" "$T/store-down"
+    kev_serve_armed() {
+        echo "armed $1 ${*:2}" >> "$CALLS"
+        SERVE_LOG=$RDIR/serve-$1.log; : > "$SERVE_LOG"
+        ( trap '' TERM; for _ in $(seq 1 200); do [ -e "$T/store-up" ] && break; sleep 0.05; done
+          echo "skyzfsd: test hook --kill-at-evict: killed mark:1: eviction 1 cleared the marks of chunks [5, 9] in memory, before the map's pages are written" >> "$SERVE_LOG"
+          kill -9 "$BASHPID" ) &
+        SERVE_PID=$!; KEV_READY=yes
+    }
+    kev_round mark mark
+    echo "$KEV_K" > "$T/w2/k-after"
+)
+is "a round: armed with the lease, the fill, the store down, the nudge, the record and its status, the store back, the kill, the restart, the named chunks, the whole device, a nudge, the drain, the eviction awaited" \
+    "$(tr '\n' '|' < "$T/w2/calls")" \
+    "armed 3 --lease-ttl-s 900 --kill-at-evict mark:1|read mark-fill|store down|nudge mark|read mark-record|status mark-record|store up|start 4 |read mark-named 5 9|read mark-read|nudge mark-r|drain mark-drain.txt idle 1|until mark-after.txt cache_evicted 1 120|"
+is "the kill by the hook after the store came back: status 137, how hook; the drain and the after status kept" \
+    "$(cut -f1,2 "$T/w2/k/mark-kill.tsv" | tr '\t' ' ')|$(cat "$T/w2/k-after")|$(n=0; for x in drain after; do [ -e "$T/w2/k/mark-$x.txt" ] && n=$((n + 1)); done; echo "$n")" "137 hook|4|2"
+
+# An armed serve whose hook fires while the store is down: the round's
+# verdict armed_alive, and the rig's error.
+mkdir -p "$T/w3/k"
+(
+    load; fakes; RDIR=$T/w3; CDIR=$T/w3/k; VOL=$T/w3/vol; RUN=$T/w3/run; DEV=/dev/null; SKYZFSD=$T/r/bin/skyzfsd; KEV_K=2
+    CALLS=$T/w3/calls; : > "$CDIR/rounds.tsv"; : > "$CDIR/verdicts.tsv"; rm -f "$T/store-up" "$T/store-down"
+    kev_serve_armed() {
+        SERVE_LOG=$RDIR/serve-$1.log; : > "$SERVE_LOG"
+        ( for _ in $(seq 1 200); do [ -e "$T/store-down" ] && break; sleep 0.05; done
+          echo "skyzfsd: test hook --kill-at-evict: killed page:1: eviction 1 wrote the map's pages" >> "$SERVE_LOG"
+          kill -9 "$BASHPID" ) &
+        SERVE_PID=$!; KEV_READY=yes
+    }
+    under_store() { echo "store $1" >> "$CALLS"; [ "$1" != down ] || { touch "$T/store-down"; sleep 1; }; }
+    kev_round page page
+) 2> /dev/null
+is "a hook that fires with the store down: the round's armed_alive verdict, and the rig's error" \
+    "$(cut -f1 "$T/w3/k/verdicts.tsv")|$(grep -c 'before object storage came back' "$T/rig-error.txt")" "page_armed_alive|1"
 
 # An armed serve that ends before ready with no line of its hook: a
 # verdict of the round, and the rig's error.
@@ -183,10 +259,12 @@ is "the times come from EPOCHREALTIME, never a command date" \
     echo $(( a - 10#$t / 1000 <= 0 && 10#$t / 1000 - a <= 100 ))
 ) > "$T/now"
 is "kev_now is the epoch in ms" "$(cat "$T/now")" 1
-# The reads are the check's reader, by O_DIRECT; the trigger GNU dd's.
+# The reads are the check's reader, by O_DIRECT.
 is "every read goes through the check's reader, with no --no-direct" \
     "$(body_of kev_read | grep -c 'cache_kevict_check.py" --read "\$DEV"')$(grep -c -- '--no-direct' "$SCRIPT")" 10
-is "the trigger is \$DD with iflag=direct" "$(body_of kev_trigger | grep -c '"\$DD" if="\$DEV" of=/dev/null iflag=direct')" 1
+is "the nudge: an import, 64 KiB written, a sync, the export" \
+    "$(body_of kev_nudge | grep -cE '^    (import_pool|head -c 65536 /dev/urandom > "\$MNT/nudge-\$1".*|z 60 zpool sync "\$POOL"|export_pool)$')" 4
+is "the course needs the store's down and up" "$(grep -c 'needs CUT_S3_DOWN and CUT_S3_UP' "$SCRIPT")" 1
 is "the pool is imported read-only" "$(body_of kev_pool | grep -c 'zpool import -d "\$DEV" -o cachefile=none -o readonly=on')" 1
 
 # Wiring.

@@ -17,59 +17,91 @@
 # (rec_ckevict).
 #
 # The course:
-# 1. The seed (cache_seed, with zpool initialize after the create): a
-#    pool on the complete volume cut-NAME whose every free block holds
-#    initialize's pattern, two rounds of files, exported and uploaded.
-#    The cache volume's base is then not zeros: a chunk that reads as
-#    zeros where the record has data is a punch the map does not know.
+# 1. The seed (cache_seed, with zpool initialize after the create and a
+#    fill at its export): a pool on the complete volume cut-NAME whose
+#    every free block holds initialize's pattern, two rounds of files,
+#    exported; then every chunk of the device that still reads all zeros
+#    (the boot region, what lies past the last metaslab, and the few
+#    chunks initialize leaves), but those that hold a label, written with
+#    random bytes (`cache_kevict_check.py --fill-zeros`: an all-zero
+#    1 MiB chunk holds nothing the pool reads), and the pool imported and
+#    exported again so that a cut holds them; uploaded. The cache
+#    volume's base is then not zeros: a chunk that reads as zeros where
+#    the record has data is a punch the map does not know.
 # 2. zfs_dirty_data_max lowered to KEV_D_LOW (as cunder and cevict), a
 #    probe for the least bound M, and the cache volume made at
 #    M + KEV_EXTRA, served (serve 1), the pool imported, KEV_FILES files
 #    of 1 MiB written (files.tsv, their digests), the pool exported and
 #    the uploader drained.
-# 3. The record: every block of the device read by O_DIRECT
+# 3. The first record: every block of the device read by O_DIRECT
 #    (`cache_kevict_check.py --read`: per 1 MiB chunk its SHA-256 and
 #    which of its blocks are zeros) into record.tsv. Serve 1 stops with
 #    SIGTERM.
-# 4. A round for each point P of KEV_POINTS: serve K with
-#    `--kill-at-evict P:1` (the armed serve), a reader of the device's
-#    first KEV_TRIGGER_MB MiB by O_DIRECT (the trigger: its fills take
-#    the image past 95 % of its share and a pass begins; the record's
-#    read left the device's last chunks present, not its first), the
-#    armed serve's end waited for
-#    up to KEV_KILL_S (where the hook was never reached, the rig kills
-#    it: P-kill.tsv says how). Serve K+1 with no hook takes the device
-#    over (the restart), and at once the chunks the hook's line names
-#    (mark's batch, punch's chunk) are read (P-named.tsv), then the
-#    whole device (P-read.tsv), then the status until cache_evicted is
-#    above 0 (P-after.txt). The restart stops with SIGTERM before the
-#    next round.
-# 5. The pool imported read-only (nothing written: the record still
-#    holds), every file the writer wrote and the seed's last snapshot's
-#    files read back, `zpool status -p`, the export.
+# 4. A round for each point P of KEV_POINTS. Eviction runs only once the
+#    uploader's check has allowed it, and a serve checks only when it
+#    has a cut to upload: a restarted volume whose pool is exported takes
+#    no cut and never evicts (run 48928317465: every armed serve was
+#    killed by the rig, cache_evicted 0). So the armed serve's eviction
+#    is brought about, with a record of what it must keep:
+#    a. serve K with `--kill-at-evict P:1` and a lease of KEV_LEASE_S
+#       (the armed serve; the store is down below for longer than the
+#       default lease);
+#    b. the whole device read (P-fill.tsv): every chunk evicted before is
+#       fetched, and every block is then present; nothing is evicted yet
+#       (no cut, no check);
+#    c. object storage down (CUT_S3_DOWN), the pool imported, a file of
+#       64 KiB written, synced and the pool exported (the nudge): the
+#       cuts it makes are held, and no check can run. Every block is
+#       present, so no write allocates and none is held by the bound;
+#    d. the round's record: the whole device read again (P-record.tsv),
+#       and the status (status-P-record.txt). Nothing writes after it;
+#    e. object storage back (CUT_S3_UP): the uploader's check allows
+#       eviction, the image is far past 95 % of its share, a pass begins,
+#       and the hook kills the serve at P:1. The rig waits up to
+#       KEV_KILL_S, and kills it where the hook was never reached
+#       (P-kill.tsv says how);
+#    f. serve K+1 with no hook takes the device over (the restart), and
+#       at once the chunks the hook's line names (mark's batch, punch's
+#       chunk) are read (P-named.tsv), then the whole device (P-read.tsv),
+#       each against P-record.tsv;
+#    g. a nudge with the store up, so that the restart has a cut, is
+#       checked and evicts; the uploader drained; the status until
+#       cache_evicted is above 0 (P-after.txt). The restart stops with
+#       SIGTERM before the next round.
+#    A serve that ends before e (its hook fired with the store down, or
+#    it died) is the round's verdict and the rig's error.
+# 5. The pool imported read-only (nothing written), every file the
+#    writer wrote and the seed's last snapshot's files read back,
+#    `zpool status -p`, the export.
 # 6. The control's round (ctl): as a round, with `--plant punch-first
-#    --kill-at-evict punch:1`, and its restart under `--plant no-evict`
-#    (its own first pass would otherwise evict the punched chunk again
-#    before the named read). The restart is left serving for end().
+#    --kill-at-evict punch:1`, its restart under `--plant no-evict` (it
+#    has the armed serve's held cuts, so its check would allow eviction,
+#    and its first pass could evict the punched chunk again before the
+#    named read), and no nudge at g (ctl-after.txt is read once). The
+#    restart is left serving for end().
 #
 # Where the daemon's help offers no `--kill-at-evict` or no
-# `--plant punch-first` or `no-evict`, the course records it (hooks.txt) and runs
-# nothing: its lines wait.
+# `--plant punch-first` or `no-evict`, the course records it (hooks.txt)
+# and runs nothing: its lines wait.
 #
 # Its files are in DIR/k:
 # - hooks.txt (ok, or `missing WHAT`); help.txt; size.txt;
+# - seed-fill.tsv (`F INDEX` a chunk filled, then `end BYTES STATUS`),
+#   seed-fill.rc;
 # - dirty-0.txt, dirty.txt; probe.{out,err,rc}; least.txt; bound.txt;
 #   create.{out,err,rc}; status-s0.txt;
 # - files.tsv (NAME SHA-256), drain-record.txt, record.tsv, record.rc,
 #   status-record.txt;
 # - rounds.tsv: LABEL POINT PLANT (- for none), one a round begun;
-# - for each round L: L-kill.tsv (the armed serve's exit status, how it
-#   ended: hook, early (before it was ready, by the hook) or rig, and
-#   the second it ended after the trigger began), L-armed.log (the armed
-#   serve's standard error), L-trigger.rc, L-start.txt (the restart's
-#   status once ready), L-prenamed.txt (its status just before the
-#   named read), L-named.tsv and L-named.rc, L-read.tsv and
-#   L-read.rc, L-after.txt, L-restart.log;
+# - store.log, store.tsv (each `down` or `up` and the second);
+# - for each round L: L-fill.tsv and .rc, L-record.tsv and .rc,
+#   status-L-record.txt, L-kill.tsv (the armed serve's exit status, how
+#   it ended: hook, early (before it was ready, by the hook) or rig, and
+#   the ms from the store's return to its end), L-armed.log (the armed
+#   serve's standard error), L-start.txt (the restart's status once
+#   ready), L-prenamed.txt (its status just before the named read),
+#   L-named.tsv and .rc, L-read.tsv and .rc, L-drain.txt (not for ctl),
+#   L-after.txt, L-restart.log;
 # - pool: ro-import.rc, digests.tsv (NAME WANT GOT), seed-snap.txt,
 #   seed-want.sha256, seed-read.sha256, pool-status.txt;
 # - verdicts.tsv; the seed's files (cache_seed's).
@@ -97,19 +129,22 @@ KEV_D_LOW=${CUT_KEV_D_LOW:-$((16 << 20))}
 # The bound over the least: four 4 MiB regions.
 KEV_EXTRA=${CUT_KEV_EXTRA:-$((16 << 20))}
 KEV_FILES=${CUT_KEV_FILES:-24}
-# How long the armed serve has to reach its point once the trigger reads.
+# How long the armed serve has to reach its point once the store is back
+# (the uploader's tries while it was down wait up to 64 s between them).
 KEV_KILL_S=${CUT_KEV_KILL_S:-180}
+# The armed serve's lease: longer than the store is down.
+KEV_LEASE_S=${CUT_KEV_LEASE_S:-900}
 # A whole read of the device, at most.
 KEV_READ_S=${CUT_KEV_READ_S:-900}
-# How long the restart has, after its read, to evict.
+# How long the restart has, after its nudge, to evict.
 KEV_EVICT_S=${CUT_KEV_EVICT_S:-120}
-# The trigger's read, and how long it has to end once the restart serves.
-KEV_TRIGGER_MB=${CUT_KEV_TRIGGER_MB:-160}
-KEV_TRIGGER_S=${CUT_KEV_TRIGGER_S:-300}
-KEV_TRIGGER=""; KEV_READY=""; KEV_ROUND=""; KEV_K=0
+# The seed's fill of its zero chunks, at most.
+KEV_FILL_S=${CUT_KEV_FILL_S:-600}
+KEV_READY=""; KEV_ROUND=""; KEV_K=0
 for r in $RECS; do
     [[ " $KEVICT_NAMED " == *" $r "* ]] || continue
     [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
+    if [ -z "$S3_DOWN" ] || [ -z "$S3_UP" ]; then echo "$r needs CUT_S3_DOWN and CUT_S3_UP" >&2; exit 64; fi
 done
 
 # The time in ms since the epoch, from bash's clock and not date(1)
@@ -121,10 +156,6 @@ kev_wrong() { cache_verdict "${KEV_ROUND:-course}_$1" "$2"; }
 # LABEL: a status into status-LABEL.txt.
 kev_status() {
     timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$CDIR/status-$1.txt" 2>&1 || true
-}
-# The course's own cleanup (cut-record.sh's AT_CLEANUP).
-kev_cleanup() {
-    [ -z "$KEV_TRIGGER" ] || kill -9 "$KEV_TRIGGER" 2>/dev/null || true
 }
 # Whether this skyzfsd's help offers both hooks; hooks.txt says which is
 # missing. A help that ends nonzero is the rig's error.
@@ -149,13 +180,27 @@ kev_hooks_known() {
 kev_initialize() {
     z 900 zpool initialize -w "$POOL"
 }
+# The seed's zero chunks filled (step 1), the pool exported: into
+# seed-fill.tsv; a fill that does not end 0 is the rig's error.
+kev_fill() {
+    local rc=0
+    lim "$KEV_FILL_S" python3 -I "$HERE/cache_kevict_check.py" --fill-zeros "$DEV" "$CDIR/seed-fill.tsv" \
+        > /dev/null 2> "$CDIR/seed-fill.err" || rc=$?
+    echo "$rc" > "$CDIR/seed-fill.rc"
+    [ "$rc" = 0 ] || rig_error "filling the seed's zero chunks ended $rc: $(tail -n 2 "$CDIR/seed-fill.err")"
+}
 # The seed: cache_seed, with the pool's free blocks initialized after its
-# create. The recording runs in a subshell of its own, so create_pool is
-# changed for this recording only.
+# create, and at its export the zero chunks filled and the pool imported
+# and exported again (a cut holds the fill). Both are put back after the
+# seed.
 kev_seed() {
     eval "kev_create_pool() $(declare -f create_pool | sed 1d)"
+    eval "kev_export_pool() $(declare -f export_pool | sed 1d)"
     create_pool() { kev_create_pool "$@"; kev_initialize; }
+    export_pool() { kev_export_pool; kev_fill; import_pool; kev_export_pool; }
     cache_seed
+    eval "create_pool() $(declare -f kev_create_pool | sed 1d)"
+    eval "export_pool() $(declare -f kev_export_pool | sed 1d)"
 }
 # The probe, then the volume at VOL with the bound the least plus
 # KEV_EXTRA, served (serve 1), its pool imported.
@@ -265,49 +310,60 @@ kev_serve_armed() {
     done
     rig_error "skyzfsd serve $k ($*) was not ready, or did not say how, in 120 s"
 }
-# The trigger: the first KEV_TRIGGER_MB MiB of the device read by
-# O_DIRECT in the background. Their fills take the image past 95 % of
-# its share, and a pass begins once eviction is allowed.
-kev_trigger() {
-    "$DD" if="$DEV" of=/dev/null iflag=direct bs=1M count="$KEV_TRIGGER_MB" status=none 2> "$CDIR/$1-trigger.err" &
-    KEV_TRIGGER=$!
+# LABEL: the pool imported, a file of 64 KiB written (nudge-LABEL) and
+# synced, the pool exported: a cut to upload.
+kev_nudge() {
+    import_pool
+    head -c 65536 /dev/urandom > "$MNT/nudge-$1" || rig_error "writing nudge-$1 failed"
+    z 60 zpool sync "$POOL"
+    export_pool
 }
-# LABEL: the trigger's end, after the restart, into LABEL-trigger.rc:
-# its status, `limit` where it had not ended KEV_TRIGGER_S on (killed
-# then), `none` where there was none.
-kev_trigger_end() {
-    local rc=0 _i
-    if [ -z "$KEV_TRIGGER" ]; then
-        echo none > "$CDIR/$1-trigger.rc"
-        return 0
-    fi
-    for _i in $(seq 1 $((KEV_TRIGGER_S * 4))); do kill -0 "$KEV_TRIGGER" 2>/dev/null || break; sleep 0.25; done
-    if kill -0 "$KEV_TRIGGER" 2>/dev/null; then
-        rc=limit
-        kill -9 "$KEV_TRIGGER" 2>/dev/null || true
+# WHEN: the armed serve still runs. Where it has ended, the round's
+# verdict armed_alive (its hook fired before the store came back: a pass
+# evicted before a check allowed it; or it died) and the rig's error.
+kev_alive() {
+    local m
+    kill -0 "$SERVE_PID" 2>/dev/null && return 0
+    if grep -qF -- "$KEV_HOOK_LINE" "$SERVE_LOG"; then
+        m="the armed serve's hook fired $1, before object storage came back: a pass evicted before the uploader's check allowed it: $(grep -F -- "$KEV_HOOK_LINE" "$SERVE_LOG" | head -n 1)"
     else
-        wait "$KEV_TRIGGER" || rc=$?
+        m="the armed serve ended $1 with no line of its hook: $(tail -n 3 "$SERVE_LOG")"
     fi
-    echo "$rc" > "$CDIR/$1-trigger.rc"
-    KEV_TRIGGER=""
+    kev_wrong armed_alive "$m"
+    rig_error "$m"
 }
-# LABEL POINT [PLANT]: a round (step 4): the armed serve, its kill, the
-# restart, the reads. KEV_K is the last serve's number.
+# LABEL POINT [PLANT]: a round (step 4): the armed serve, the fill, the
+# nudge with the store down, the record, the store back and the kill, the
+# restart, the reads, the restart's eviction. KEV_K is the last serve's
+# number.
 kev_round() {
-    local label=$1 point=$2 plant=${3:-} args how=hook t0 _i named
+    local label=$1 point=$2 plant=${3:-} args how=hook t0 _i named rc
     KEV_ROUND=$label
     printf '%s\t%s\t%s\n' "$label" "$point" "${plant:--}" >> "$CDIR/rounds.tsv"
-    args=("$KEV_KILL_OPT" "$point:1")
+    args=(--lease-ttl-s "$KEV_LEASE_S" "$KEV_KILL_OPT" "$point:1")
     [ -z "$plant" ] || args=("$KEV_PLANT_OPT" "$plant" "${args[@]}")
     KEV_K=$((KEV_K + 1))
     kev_serve_armed "$KEV_K" "${args[@]}"
     t0=$(kev_now)
     if [ "$KEV_READY" = yes ]; then
-        kev_trigger "$label"
+        kev_read "$label-fill"
+        rc=$(cat "$CDIR/$label-fill.rc")
+        [ "$rc" = 0 ] || rig_error "the round's fill ended $rc: $(tail -n 1 "$CDIR/$label-fill.tsv")"
+        kev_alive "after the fill"
+        under_store down
+        kev_alive "with object storage down"
+        kev_nudge "$label"
+        kev_read "$label-record"
+        kev_status "$label-record"
+        kev_alive "after the record"
+        rc=$(cat "$CDIR/$label-record.rc")
+        [ "$rc" = 0 ] || rig_error "the round's record ended $rc: $(tail -n 1 "$CDIR/$label-record.tsv")"
+        under_store up
+        t0=$(kev_now)
         for _i in $(seq 1 $((KEV_KILL_S * 4))); do kill -0 "$SERVE_PID" 2>/dev/null || break; sleep 0.25; done
         if kill -0 "$SERVE_PID" 2>/dev/null; then
             how=rig
-            log "$NAME: serve $KEV_K had not reached $point:1 $KEV_KILL_S s into the trigger: the rig kills it"
+            log "$NAME: serve $KEV_K had not reached $point:1 $KEV_KILL_S s after the store came back: the rig kills it"
             kill -9 "$SERVE_PID" 2>/dev/null || true
         fi
     else
@@ -316,14 +372,12 @@ kev_round() {
     serve_end 10 || rig_error "serve $KEV_K did not end 10 s after its kill"
     printf '%s\t%s\t%s\n' "$SERVE_RC" "$how" "$(($(kev_now) - t0))" > "$CDIR/$label-kill.tsv"
     cp "$SERVE_LOG" "$CDIR/$label-armed.log"
-    # The restart takes the device over; the trigger's requests in flight
-    # are the kernel's to hand it.
     KEV_K=$((KEV_K + 1))
     SERVE_ARGS=()
-    # The control's restart under no-evict: its first pass (the bits
-    # clear, the hand at slot 0, the image still past 95 % since the
-    # batch's clear never reached the disk) would evict the punched chunk
-    # again and fetch it whole before the named read (#255's review, B2).
+    # The control's restart under no-evict: it has the armed serve's held
+    # cuts, so its check allows eviction, and its first pass (the bits
+    # clear, the hand at slot 0) could evict the punched chunk again and
+    # fetch it whole before the named read (#255's review, B2).
     [ -z "$plant" ] || SERVE_ARGS=("$KEV_PLANT_OPT" "$KEV_RESTART_PLANT")
     serve_start "$KEV_K"
     cp "$RDIR/status-start-$KEV_K.txt" "$CDIR/$label-start.txt"
@@ -339,9 +393,17 @@ kev_round() {
         printf 'end\t0\tnone named\n' > "$CDIR/$label-named.tsv"
         echo 0 > "$CDIR/$label-named.rc"
     fi
-    kev_trigger_end "$label"
     kev_read "$label-read"
-    status_until "$label-after.txt" cache_evicted 1 "$KEV_EVICT_S" || true
+    if [ -z "$plant" ]; then
+        # A cut, so that the restart is checked and evicts (step 4g), and
+        # none left held for the next armed serve's start.
+        kev_nudge "$label-r"
+        drain "$label-drain.txt" idle 1
+        mv "$RDIR/$label-drain.txt" "$CDIR/"
+        status_until "$label-after.txt" cache_evicted 1 "$KEV_EVICT_S" || true
+    else
+        ustatus "$label-after.txt"
+    fi
     mv "$RDIR/$label-after.txt" "$CDIR/"
     cp "$SERVE_LOG" "$CDIR/$label-restart.log"
     KEV_ROUND=""
@@ -382,7 +444,6 @@ kev_course() {
     : > "$CDIR/rounds.tsv"
     ON_DAEMON_WRONG=kev_wrong
     ON_RIG_ERROR=cache_judged
-    AT_CLEANUP=kev_cleanup
     echo $((VDEV_MB << 20)) > "$CDIR/size.txt"
     if ! kev_hooks_known; then
         # begin() left the seed's volume served: end() stops it, and the

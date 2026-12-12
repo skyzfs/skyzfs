@@ -2,7 +2,8 @@
 """Tests of cache_kevict_check.py (the course ckevict): a recording that
 passes, then one fault planted a pin, each caught by its own line (FAILED
 for the daemon's, ERROR for the rig's), the control's CAUGHT, MISSED and
-ERROR, and the reader against a file. No kernel, no daemon.
+ERROR, and the reader and the seed's filler against a file. No kernel,
+no daemon.
 
 Run: python3 tests/kernel/test_cache_kevict_check.py -v
 """
@@ -86,6 +87,7 @@ class Recording:
         os.makedirs(self.k)
         w = self.write
         w('hooks.txt', 'ok\n')
+        w('seed-fill.tsv', 'F\t1\nF\t2\nend\t4194304\tok\n')
         w('verdicts.tsv', '')
         w('record.tsv', read_text(range(CHUNKS)))
         w('record.rc', '0\n')
@@ -106,6 +108,12 @@ class Recording:
 
     def round(self, label, point, plant=False):
         w = self.write
+        # The round's record: what its reads are held against.
+        w(f'{label}-fill.tsv', read_text(range(CHUNKS)))
+        w(f'{label}-fill.rc', '0\n')
+        w(f'{label}-record.tsv', read_text(range(CHUNKS)))
+        w(f'{label}-record.rc', '0\n')
+        w(f'status-{label}-record.txt', status(upload_eviction='not_told', cache_evicted=0))
         w(f'{label}-kill.tsv', '137\thook\t812\n')
         log = 'skyzfsd: serving device 0 (taken over)\n'
         if plant:
@@ -118,7 +126,6 @@ class Recording:
         w(f'{label}-read.tsv', read_text(range(CHUNKS)))
         w(f'{label}-read.rc', '0\n')
         w(f'{label}-after.txt', status())
-        w(f'{label}-trigger.rc', '0\n')
         w(f'{label}-prenamed.txt', status(cache_evicted=0))
         restart = 'skyzfsd: serving device 0 (taken over)\n'
         if plant:
@@ -172,8 +179,12 @@ class Check(unittest.TestCase):
             for pin in ('reached', 'ready', 'status_version', 'named', 'blocks', 'zeros', 'present', 'cover',
                         'evicted_after'):
                 self.assertEqual(got[f'{p}_{pin}'], 'ok', f'{p}_{pin}')
+        for p in kc.POINTS + ('ctl',):
+            for pin in ('fill', 'record'):
+                self.assertEqual(got[f'{p}_{pin}'], 'ok' if p != 'ctl' else 'INFO', f'{p}_{pin}')
         for k in ('hooks', 'record', 'base_not_zeros', 'pool_import', 'pool_clean', 'pool_files', 'ctl_planted'):
             self.assertEqual(got[k], 'ok', k)
+        self.assertEqual(got['seed_fill'], 'INFO')
         self.assertEqual(got['ctl_punch_first'], 'CAUGHT')
         self.assertEqual(got['ctl_named'], 'INFO')
 
@@ -192,7 +203,8 @@ class Check(unittest.TestCase):
         self.r.write('record.tsv', read_text(range(2), status='chunk 2: [Errno 5] Input/output error'))
         self.r.write('record.rc', '1\n')
         got, rc = self.assertLine('record', 'FAILED')
-        self.assertEqual(got['mark_blocks'], 'ERROR')
+        # The rounds are held against their own records.
+        self.assertEqual(got['mark_blocks'], 'ok')
 
     def test_a_record_short_of_the_device_fails(self):
         self.r.write('record.tsv', read_text(range(CHUNKS - 1)))
@@ -253,7 +265,7 @@ class Check(unittest.TestCase):
         self.assertLine('mark_named', 'FAILED')
 
     def test_a_named_chunk_of_zeros_in_the_record_is_the_rigs(self):
-        self.r.write('record.tsv', read_text(range(CHUNKS), zeros={2: FULL}))
+        self.r.write('punch-record.tsv', read_text(range(CHUNKS), zeros={2: FULL}))
         self.r.write('punch-named.tsv', read_text([2], zeros={2: FULL}))
         self.assertLine('punch_named', 'ERROR')
 
@@ -285,7 +297,7 @@ class Check(unittest.TestCase):
         self.assertEqual(got['mark_blocks'], 'FAILED')
 
     def test_zeros_where_the_record_has_zeros_pass(self):
-        self.r.write('record.tsv', read_text(range(CHUNKS), zeros={3: 1}))
+        self.r.write('mark-record.tsv', read_text(range(CHUNKS), zeros={3: 1}))
         self.r.write('mark-read.tsv', read_text(range(CHUNKS), zeros={3: 1}))
         self.assertLine('mark_zeros', 'ok')
 
@@ -465,8 +477,86 @@ class Check(unittest.TestCase):
         self.assertLine('course_daemon_stopped', 'FAILED')
 
     def test_the_expected_table_names_pins_a_round_has(self):
-        lines = kc.round_lines(kc.Files(self.r.k), None, 'ctl', 'punch', SIZE, [])
+        lines = kc.round_lines(kc.Files(self.r.k), 'ctl', 'punch', SIZE, [])
         self.assertTrue(set(kc.EXPECTED['ctl']) <= {p for p, _, _ in lines})
+
+    # --- The seed's fill. ---
+    def test_the_seeds_fill_is_counted(self):
+        lines, _ = self.r.judge()
+        self.assertEqual(lines['seed_fill'][0], 'INFO')
+        self.assertIn('2 chunks of zeros filled: 1 2', lines['seed_fill'][1])
+
+    def test_no_seed_fill_is_the_rigs(self):
+        self.r.remove('seed-fill.tsv')
+        self.assertLine('seed_fill', 'ERROR')
+
+    def test_a_seed_fill_that_stopped_is_the_rigs(self):
+        self.r.write('seed-fill.tsv', 'F\t1\nend\t1048576\tchunk 2: [Errno 5] Input/output error\n')
+        self.assertLine('seed_fill', 'ERROR')
+
+    def test_a_seed_fill_line_that_is_not_the_fillers_is_the_rigs(self):
+        self.r.write('seed-fill.tsv', 'F\tx\nend\t0\tok\n')
+        self.assertLine('rig_error', 'ERROR')
+
+    # --- A round's fill and record (the armed serve, before its eviction
+    # was allowed). ---
+    def test_a_fill_that_failed_fails(self):
+        self.r.write('mark-fill.tsv', read_text(range(2), status='chunk 2: [Errno 5] Input/output error'))
+        self.r.write('mark-fill.rc', '1\n')
+        self.assertLine('mark_fill', 'FAILED')
+
+    def test_a_fill_short_of_the_device_fails(self):
+        self.r.write('page-fill.tsv', read_text(range(CHUNKS - 1)))
+        self.assertLine('page_fill', 'FAILED')
+
+    def test_a_fill_cut_by_its_limit_or_missing_is_the_rigs(self):
+        self.r.write('sync-fill.rc', '124\n')
+        self.assertLine('sync_fill', 'ERROR')
+        self.r.remove('sync-fill.tsv')
+        self.assertLine('sync_fill', 'ERROR')
+
+    def test_a_round_record_that_failed_fails_and_its_reads_show_nothing(self):
+        self.r.write('punch-record.tsv', read_text(range(2), status='chunk 2: [Errno 5] Input/output error'))
+        self.r.write('punch-record.rc', '1\n')
+        got, _ = self.assertLine('punch_record', 'FAILED')
+        for pin in ('named', 'blocks', 'zeros'):
+            self.assertEqual(got[f'punch_{pin}'], 'ERROR', pin)
+
+    def test_a_round_record_missing_is_the_rigs(self):
+        self.r.remove('page-record.tsv')
+        got, _ = self.assertLine('page_record', 'ERROR')
+        self.assertEqual(got['page_blocks'], 'ERROR')
+
+    def test_a_round_record_of_zeros_is_the_rigs(self):
+        self.r.write('sync-record.tsv', read_text(range(CHUNKS), zeros={0: FULL, 1: FULL}))
+        got, _ = self.assertLine('sync_record', 'ERROR')
+        self.assertEqual(got['sync_blocks'], 'ERROR')
+
+    def test_a_round_is_held_against_its_own_record(self):
+        # The nudges wrote since the first record: a chunk that is the
+        # round's record and not the first one's passes ...
+        self.r.write('mark-record.tsv', read_text([0, 1, (2, sha(2, 'f')), 3]))
+        self.r.write('mark-read.tsv', read_text([0, 1, (2, sha(2, 'f')), 3]))
+        self.r.write('mark-named.tsv', read_text([(2, sha(2, 'f')), 3]))
+        got, _ = self.verdicts()
+        self.assertEqual((got['mark_blocks'], got['mark_named']), ('ok', 'ok'))
+        # ... and one that is the first record's and not the round's fails.
+        self.r.write('page-record.tsv', read_text([0, 1, (2, sha(2, 'f')), 3]))
+        self.assertLine('page_blocks', 'FAILED')
+
+    def test_told_says_the_status_at_the_record(self):
+        lines, _ = self.r.judge()
+        self.assertEqual(lines['sync_told'][0], 'INFO')
+        self.assertIn('upload_eviction not_told, cache_evicted 0', lines['sync_told'][1])
+
+    def test_a_control_whose_record_failed_is_the_rigs(self):
+        self.r.write('ctl-record.rc', '124\n')
+        got, code = self.assertLine('ctl_punch_first', 'ERROR')
+        self.assertEqual((got['ctl_record'], code), ('INFO', 2))
+
+    def test_a_control_whose_named_chunk_is_zeros_in_its_record_is_the_rigs(self):
+        self.r.write('ctl-record.tsv', read_text(range(CHUNKS), zeros={2: FULL}))
+        self.assertLine('ctl_punch_first', 'ERROR')
 
 
 class Named(unittest.TestCase):
@@ -528,6 +618,56 @@ class Reader(unittest.TestCase):
             kc.Read('C\t0\tnope\t0\nend\t0\tok\n', 'x')
         with self.assertRaises(cc.RigError):
             kc.Read(read_text([0])[:-len('end\t1048576\tok\n')], 'x')
+
+
+class Filler(unittest.TestCase):
+    """The seed's fill: all-zero chunks that hold no label, filled."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.dev = os.path.join(self.dir, 'dev')
+        # Six chunks: 0 and 5 hold the labels; 0, 1, 3 and 5 all zeros,
+        # 2 zeros but one block, 4 random.
+        data = bytearray(6 * kc.CHUNK)
+        data[2 * kc.CHUNK + kc.BLOCK:2 * kc.CHUNK + 2 * kc.BLOCK] = os.urandom(kc.BLOCK)
+        data[4 * kc.CHUNK:5 * kc.CHUNK] = os.urandom(kc.CHUNK)
+        self.data = bytes(data)
+        with open(self.dev, 'wb') as fh:
+            fh.write(self.data)
+        self.out = os.path.join(self.dir, 'fill.tsv')
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def chunk(self, data, i):
+        return data[i * kc.CHUNK:(i + 1) * kc.CHUNK]
+
+    def test_the_zero_chunks_without_a_label_are_filled(self):
+        self.assertEqual(kc.fill_zeros(self.dev, self.out, direct=False), 0)
+        with open(self.out) as fh:
+            self.assertEqual(fh.read(), f'F\t1\nF\t3\nend\t{6 * kc.CHUNK}\tok\n')
+        with open(self.dev, 'rb') as fh:
+            got = fh.read()
+        self.assertEqual(len(got), len(self.data))
+        for i in (1, 3):
+            self.assertNotIn(bytes(kc.BLOCK), [self.chunk(got, i)[j:j + kc.BLOCK]
+                                               for j in range(0, kc.CHUNK, kc.BLOCK)], i)
+        for i in (0, 2, 4, 5):
+            self.assertEqual(self.chunk(got, i), self.chunk(self.data, i), i)
+
+    def test_a_chunk_that_holds_a_label(self):
+        size = 6 * kc.CHUNK
+        self.assertEqual([i for i in range(6) if kc.holds_a_label(i, size)], [0, 5])
+        self.assertEqual(kc.LABEL, 512 << 10)
+
+    def test_the_label_bytes_are_the_daemons(self):
+        with open(os.path.join(HERE, '..', '..', 'crates', 'skyzfs-local', 'src', 'inplace', 'evict.rs')) as fh:
+            self.assertIn('const LABEL_BYTES: u64 = 512 << 10;', fh.read())
+
+    def test_a_device_that_cannot_be_opened(self):
+        self.assertEqual(kc.fill_zeros(os.path.join(self.dir, 'none'), self.out, direct=False), 1)
+        with open(self.out) as fh:
+            self.assertIn('open:', fh.read())
 
 
 class Wiring(unittest.TestCase):
