@@ -1120,6 +1120,12 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
                 serve.dir.display()
             ));
         }
+        if serve.read_ahead_cap_mib.is_some() {
+            return Err(format!(
+                "{} is not a cache volume: --read-ahead-cap-mib is for a cache volume",
+                serve.dir.display()
+            ));
+        }
         if serve.hooks.kill_at_evict.is_some() {
             return Err(format!(
                 "{} is not a cache volume: --kill-at-evict would never be reached",
@@ -1171,6 +1177,34 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
     )
     .map(Some)
     .map_err(|e| format!("the fetcher's runtime: {e}"))
+}
+
+/// The store's options from `serve`'s (M3.8, step 7): its I/O, the
+/// read-ahead and its cap, in bytes, where given, and a queue that takes
+/// as many requests as the deepest device (`MAX_DEPTH`): the device's
+/// depth, its tags, is then the only bound on the requests in flight,
+/// whatever depth a device taken over has, and writes held by the bound
+/// cannot take a queue of the store's own that is shallower than it.
+fn store_options(serve: &Serve) -> OpenOptions {
+    OpenOptions {
+        io: serve.in_place_io,
+        read_ahead: serve.read_ahead_kib.map(|kib| kib << 10),
+        read_ahead_cap: serve.read_ahead_cap_mib.map(|mib| mib << 20),
+        queue_depth: u32::from(crate::cli::MAX_DEPTH),
+        ..OpenOptions::default()
+    }
+}
+
+/// The depth of the queue of a device this serve adds (M3.8, item 5,
+/// Q4; [`crate::depth`]): `--depth` where given; else, on a `cache`
+/// volume whose file records a bound, sized from `zfs_vdev_max_active`
+/// (`vdev_max_active`, `None` where it cannot be read); else 64. A
+/// directory whose volume file cannot be read gets 64: the store's open
+/// then says why.
+fn depth_of(serve: &Serve, vdev_max_active: Option<u64>) -> u16 {
+    let bounded_cache = volume_of(serve)
+        .is_some_and(|volume| volume.policy == Policy::Cache && volume.bound.is_some());
+    crate::depth::depth_for(serve.depth, bounded_cache, vdev_max_active)
 }
 
 /// Why the channel answers `no-upload`: the volume has no place in
@@ -1372,11 +1406,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let wake = Wake::new().map_err(|e| format!("an event descriptor: {e}"))?;
     let flags = Arc::new(Flags::default());
 
-    let mut options = OpenOptions {
-        io: serve.in_place_io,
-        read_ahead: serve.read_ahead_kib.map(|kib| kib << 10),
-        ..OpenOptions::default()
-    };
+    let mut options = store_options(serve);
     // The held cuts' state, in the volume's run directory, which is
     // tmpfs where the run directory is `/run`: kept while the machine
     // is up, never written back, gone at a reboot (M2.2b). The store's
@@ -1400,7 +1430,10 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let mut kernel = TimedControl::new(Kernel::new().map_err(|e| e.to_string())?);
     let wanted = Wanted {
         queues: serve.queues,
-        depth: serve.depth,
+        depth: depth_of(
+            serve,
+            crate::depth::read_vdev_max_active(Path::new(crate::depth::VDEV_MAX_ACTIVE)),
+        ),
         flags: FLAGS,
         lock_retries: LOCK_RETRIES,
         live_retries: LIVE_RETRIES,
@@ -2952,6 +2985,11 @@ mod tests {
             .err()
             .expect("a complete volume");
         assert!(refused.contains("not a cache volume"), "{refused}");
+        let refused = fetch_of(&serving(dir, "--read-ahead-cap-mib 64"))
+            .err()
+            .expect("a complete volume");
+        assert!(refused.contains("not a cache volume"), "{refused}");
+        assert!(refused.contains("--read-ahead-cap-mib"), "{refused}");
         // A complete volume evicts nothing: the kill point inside an
         // eviction would never be reached.
         #[cfg(feature = "test-hooks")]
@@ -2990,15 +3028,101 @@ mod tests {
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
         crate::remote::write(dir, &remote).expect("written");
-        let fetcher = fetch_of(&serving(dir, "--read-ahead-kib 128"))
-            .expect("read")
-            .expect("a fetcher");
+        let fetcher = fetch_of(&serving(
+            dir,
+            "--read-ahead-kib 128 --read-ahead-cap-mib 64",
+        ))
+        .expect("read")
+        .expect("a fetcher");
         assert_eq!(
             fetcher.counters().now(),
             Default::default(),
             "nothing asked"
         );
         assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
+    }
+
+    /// The store's options from `serve` (M3.8, step 7): the read-ahead
+    /// and its cap in bytes where given (the store's defaults, 256 KiB
+    /// and 256 MiB, otherwise), and a queue that takes as many requests
+    /// as the deepest device, so that the device's depth, its tags, is
+    /// the only bound on the requests in flight, a taken-over device's
+    /// own included. The depth: 64 unless given, on a bounded `cache`
+    /// volume from `zfs_vdev_max_active`, a `--depth` given kept.
+    ///
+    /// Mutant: the store's queue left at its default of 64 (the held
+    /// writes would take it all at any depth), the cap given in KiB.
+    #[test]
+    fn the_store_takes_the_read_ahead_its_cap_and_the_deepest_queue() {
+        use skyzfs_local::inplace::{DEFAULT_READ_AHEAD, DEFAULT_READ_AHEAD_CAP};
+        use skyzfs_local::volume::{Bound, Volume};
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let options = store_options(&serving(dir, ""));
+        assert_eq!(
+            (
+                options.read_ahead,
+                options.read_ahead_cap,
+                options.queue_depth
+            ),
+            (None, None, u32::from(crate::cli::MAX_DEPTH))
+        );
+        let options = store_options(&serving(
+            dir,
+            "--read-ahead-kib 128 --read-ahead-cap-mib 64",
+        ));
+        assert_eq!(
+            (options.read_ahead, options.read_ahead_cap),
+            (Some(128 << 10), Some(64 << 20))
+        );
+        assert_eq!(
+            (DEFAULT_READ_AHEAD, DEFAULT_READ_AHEAD_CAP),
+            (256 << 10, 256 << 20)
+        );
+        // The depth: no volume file, a complete volume, a cache volume
+        // with no bound and one with a bound.
+        let depth = |extra: &str, active: Option<u64>| depth_of(&serving(dir, extra), active);
+        assert_eq!(depth("", Some(1000)), 64);
+        let volume = Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Complete,
+            bound: None,
+        };
+        let fs = FsDir::new(dir).expect("a directory");
+        volume.create(&fs).expect("a volume file");
+        assert_eq!(depth("", Some(1000)), 64);
+        for (policy, bound, sized) in [
+            (Policy::Cache, None, false),
+            (
+                Policy::Cache,
+                Some(Bound {
+                    bytes: 1 << 40,
+                    dirty_data_max: 1 << 20,
+                }),
+                true,
+            ),
+        ] {
+            let keep = tempfile::tempdir().expect("a directory");
+            let dir = keep.path();
+            Volume {
+                policy,
+                bound,
+                ..volume
+            }
+            .create(&FsDir::new(dir).expect("a directory"))
+            .expect("a volume file");
+            let depth = |extra: &str, active: Option<u64>| depth_of(&serving(dir, extra), active);
+            let want = |n: u16| if sized { n } else { 64 };
+            assert_eq!(depth("", Some(1000)), want(1024));
+            assert_eq!(depth("", None), want(1024));
+            assert_eq!(depth("", Some(5000)), want(4096));
+            assert_eq!(depth("--depth 16", Some(1000)), 16);
+            assert_eq!(depth("--depth 4096", None), 4096);
+        }
     }
 
     /// `serve --kill-at-evict` on a `cache` volume with no bound is
@@ -3435,6 +3559,11 @@ mod tests {
             past_bound: 17,
             evicted: 18,
             passes: 19,
+            // The read-ahead's figures are the tests' (M3.8, item 5):
+            // not in the status.
+            ahead_bytes: 27,
+            ahead_cap: 28,
+            ahead_dropped: 29,
         };
         assert_eq!(
             cache_shown_of(Some(figures), space),

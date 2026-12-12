@@ -283,7 +283,7 @@ pub use space::{Hold, SpaceFigures};
 pub use start::{
     create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
     identity_of, lock, CutRegion, HoldCuts, OpenError, OpenOptions, Opened, Under, VolumeConfig,
-    DEFAULT_READ_AHEAD, MAX_READ_AHEAD,
+    DEFAULT_READ_AHEAD, DEFAULT_READ_AHEAD_CAP, MAX_READ_AHEAD,
 };
 
 /// Defects, for the tests that show each rule is tested.
@@ -674,6 +674,17 @@ impl Mutants {
     /// by a release, an `allow_cache_eviction(true)` or a pass's punch
     /// (`serve --plant no-wake`, M3.8 step 4c).
     pub(crate) const HELD_WOKEN_BY_TIMER_ONLY: u128 = 1 << 121;
+    /// The read-ahead's cap is not applied: a miss is widened to its
+    /// window whatever the read-ahead under way (M3.8, step 7).
+    pub(crate) const CACHE_AHEAD_UNCAPPED: u128 = 1 << 122;
+    /// Where a miss's window would take the read-ahead past its cap,
+    /// the store's thread waits for the read-ahead under way to fall
+    /// (as [`Mutants::CACHE_WAITS_FOR_FETCH`] waits for a fetch), for up
+    /// to 10 s, instead of dropping it (M3.8, step 7).
+    pub(crate) const CACHE_AHEAD_WAITS: u128 = 1 << 123;
+    /// The read-ahead under way does not fall when a fetch ends: the
+    /// cap, once reached, drops every later read-ahead (M3.8, step 7).
+    pub(crate) const CACHE_AHEAD_KEPT: u128 = 1 << 124;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -1445,6 +1456,7 @@ impl<D: Dir> InPlace<D> {
                 start.file,
                 start.fetch,
                 start.read_ahead,
+                start.read_ahead_cap,
                 start.bound,
             ));
             store
