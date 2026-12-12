@@ -213,6 +213,10 @@ UNDER_NAMED="cunder"
 # the cache rig's workflow names them in its default list (since M3.8
 # step 4, #248).
 FULL_NAMED="cfull cfullb cfullu"
+# Eviction within the bound and its control (cache-evict-record.sh,
+# the cache rig, M3.8), by name only: not in the cache rig's default list
+# until it has run stable.
+EVICT_NAMED="cevict cevictne"
 # The bound's hold and the floor, with their controls (cache-hold-record.sh,
 # the cache rig, M3.8), by name only: not in the cache rig's default list
 # until they have run stable.
@@ -220,7 +224,7 @@ CHOLD_NAMED="chold choldhe choldnw cfloor cfloornf"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $CHOLD_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -258,6 +262,8 @@ fi
 . "$HERE/cache-under-record.sh"
 # shellcheck source=tests/kernel/cache-full-record.sh
 . "$HERE/cache-full-record.sh"
+# shellcheck source=tests/kernel/cache-evict-record.sh
+. "$HERE/cache-evict-record.sh"
 # shellcheck source=tests/kernel/cache-hold-record.sh
 . "$HERE/cache-hold-record.sh"
 
