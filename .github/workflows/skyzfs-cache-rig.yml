@@ -71,6 +71,21 @@ name: skyzfs-cache-rig
 # source) on this node with zfs_deadman_failmode continue and panic and
 # with kernel.hung_task_panic 1, each refused, and as it wants it.
 #
+# The course ckevict (M3.8, by name only until it has run stable;
+# tests/kernel/cache-kevict-record.sh, judged by
+# tests/kernel/cache_kevict_check.py): a cache volume with a bound a
+# little above the least the node allows (zfs_dirty_data_max lowered, as
+# cunder), on a base that is not zeros (the seed's free blocks hold zpool
+# initialize's pattern), its device read whole by O_DIRECT as the record.
+# Then for each point of an eviction (mark, page, sync, punch) serve is
+# killed by its own hook (`serve --kill-at-evict POINT:1`, test hooks)
+# while a reader's fills start a pass, served again, and the device read
+# whole: every block the record's, none zeros where the record has data,
+# the present map's figures consistent, the restart evicting again. The
+# pool imported read-only then reads its files back. The control serves
+# with `--plant punch-first` (a punch before the map's pages) and must be
+# CAUGHT: the restart reads zeros.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -85,7 +100,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu. Empty: the ten"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu ckevict. Empty: the ten"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -161,6 +176,8 @@ jobs:
       - run: bash tests/kernel/test_cache_under_record.sh
       - run: python3 tests/kernel/test_cache_full_check.py -v
       - run: bash tests/kernel/test_cache_full_record.sh
+      - run: python3 tests/kernel/test_cache_kevict_check.py -v
+      - run: bash tests/kernel/test_cache_kevict_record.sh
 
   plan:
     name: which jobs
