@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 use skyzfs_blk::{Base, Geometry, BLOCK_SIZE, BLOCK_USIZE, SIZE_UNIT};
 
-use super::present::{PresentMap, Shape, Unreadable};
+use super::present::{PresentMap, RebaseMark, RebaseMutants, Shape, Unreadable};
 use super::{InPlace, IoMode, MarkerWriter, Mutants, Parts, StartError};
 use crate::fetch::Fetch;
 use crate::io::{Dir, File};
@@ -264,6 +264,12 @@ pub enum OpenError {
     /// written, and the failure marker is still there.
     #[error("{0}")]
     Present(String),
+    /// A rebase of the volume has begun and not ended (M3.8 Q8): its
+    /// record ([`super::rebase::REBASE_NAME`]) is in the directory, or
+    /// the present map's header is marked begun. Nothing was written:
+    /// `skyzfsd rebase` run again finishes it.
+    #[error("a rebase of the volume has begun and not ended ({0}): run skyzfsd rebase again")]
+    RebaseBegun(String),
     /// The system's page is larger than the volume's write unit.
     /// Nothing was written.
     #[error(
@@ -674,7 +680,7 @@ fn write_distrust<F: File>(map: &mut PresentMap, file: &mut F, mutants: Mutants)
 /// newest copy of each page for a synced one, which a later write must
 /// never go over. A failed sync refuses the start with nothing written
 /// (F3 of #198's review).
-fn read_present<D: Dir>(
+pub(super) fn read_present<D: Dir>(
     dir: &D,
     volume: &Volume,
     mutants: Mutants,
@@ -787,7 +793,18 @@ impl<D: Dir> Opened<D> {
         options: OpenOptions,
         mutants: Mutants,
     ) -> Result<Self, (OpenError, D::Lock)> {
-        match Self::open_unlocked(&dir, &options, mutants) {
+        Self::open_rebase_with(dir, lock, options, mutants, RebaseMutants::default())
+    }
+
+    /// [`Opened::open_with`], with the rebase's defects planted too.
+    pub(crate) fn open_rebase_with(
+        dir: D,
+        lock: D::Lock,
+        options: OpenOptions,
+        mutants: Mutants,
+        rebase: RebaseMutants,
+    ) -> Result<Self, (OpenError, D::Lock)> {
+        match Self::open_unlocked(&dir, &options, mutants, rebase) {
             Ok((home, volume, geometry, acknowledged, cuts, present)) => Ok(Self {
                 dir,
                 home,
@@ -809,6 +826,7 @@ impl<D: Dir> Opened<D> {
         dir: &D,
         options: &OpenOptions,
         mutants: Mutants,
+        rebase: RebaseMutants,
     ) -> Result<OpenedParts<D>, OpenError> {
         let volume = Volume::read(dir)?;
         if read_ahead_blocks(options.read_ahead).is_none() {
@@ -853,6 +871,16 @@ impl<D: Dir> Opened<D> {
         if marked && !options.acknowledge_failure {
             return Err(OpenError::MarkedFailed);
         }
+        // A rebase begun and not ended (M3.8 Q8): its record, before
+        // anything is written, and the header's mark below.
+        if names.iter().any(|name| name == super::rebase::REBASE_NAME)
+            && !rebase.has(RebaseMutants::OPEN_IGNORES_RECORD)
+        {
+            return Err(OpenError::RebaseBegun(format!(
+                "its record, {}, is in the directory",
+                super::rebase::REBASE_NAME
+            )));
+        }
         // A new start token, written by every open before it changes
         // anything else, held cuts or not: a cut state is taken up only
         // under the token its instance served under, so that no open
@@ -882,6 +910,13 @@ impl<D: Dir> Opened<D> {
             crate::volume::Policy::Cache => {
                 let (mut map, mut file) = read_present(dir, &volume, mutants)
                     .map_err(|e| OpenError::Present(e.to_string()))?;
+                if matches!(map.rebase_mark(), Some(RebaseMark::Begun(_)))
+                    && !rebase.has(RebaseMutants::OPEN_IGNORES_BEGUN)
+                {
+                    return Err(OpenError::RebaseBegun(
+                        "the present map's header is marked begun".into(),
+                    ));
+                }
                 let mark_found = marked || !mutants.has(Mutants::CACHE_DISTRUST_IF_MARKED);
                 if options.acknowledge_failure
                     && mark_found
