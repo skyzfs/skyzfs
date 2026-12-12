@@ -258,6 +258,60 @@ fn a_failed_fetch_fails_its_reads_and_not_the_volume() {
     assert_eq!(control.asked(), vec![(20, 1), (20, 1)]);
 }
 
+/// A fill that meets a full file system (ENOSPC from its write of the
+/// image) fails its fetch, and not the volume (the lead's rule: a fetch
+/// that fails never fails the volume): the read that waited for it fails
+/// with ENOSPC's error, as for a fetch that ended in an error, and its
+/// block stays absent. Once there is room the volume goes on: a write
+/// is written, and a read of the block asks again and reads the base.
+fn fill_enospc(mutants: u128, io: IoMode) -> Result<(), String> {
+    let disk = cache_disk(7, 0);
+    let (mut store, control) = start_cache(&disk, mutants, io, BOOT, false)?;
+    disk.fill_up(HOME_NAME);
+    match content(&mut store, 20) {
+        Err(BlkError::Io(io::ErrorKind::StorageFull)) => {}
+        other => return Err(format!("the read whose fill met ENOSPC: {other:?}")),
+    }
+    if store.is_failed() {
+        return Err("the fill's ENOSPC failed the volume".into());
+    }
+    if store.cache_figures().map(|f| f.filled) != Some(0) {
+        return Err("a block counted as filled".into());
+    }
+    disk.make_room();
+    if write(&mut store, 21, 0x21).is_err() {
+        return Err("a write after the room came back".into());
+    }
+    if content(&mut store, 21) != Ok(vec![0x21; BLOCK_USIZE]) {
+        return Err("the write did not read back".into());
+    }
+    if content(&mut store, 20) != Ok(base_of(20)) {
+        return Err("the block was not fetched again".into());
+    }
+    if control.asked() != vec![(20, 1), (20, 1)] {
+        return Err(format!("asked: {:?}", control.asked()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fill_that_meets_enospc_fails_its_fetch_and_not_the_volume() {
+    for io in [IoMode::default()].into_iter().chain(OTHER_IO) {
+        fill_enospc(0, io).unwrap_or_else(|e| panic!("{io:?}: {e}"));
+    }
+}
+
+/// The defect: a fill's ENOSPC fails the volume, as before.
+#[test]
+fn the_fill_enospc_test_notices_a_fill_that_fails_the_volume() {
+    let e = fill_enospc(Mutants::FILL_ENOSPC_FAILS, IoMode::default())
+        .expect_err("the defect is noticed");
+    assert!(
+        e.contains("the read whose fill met ENOSPC: Err(Failed)"),
+        "{e}"
+    );
+}
+
 /// A failed volume fails the reads that wait for a fetch.
 #[test]
 fn a_failed_volume_fails_the_reads_that_wait_for_a_fetch() {

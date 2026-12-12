@@ -690,6 +690,9 @@ impl Mutants {
     /// read-ahead: they take the cap from the kernel's misses (M3.8,
     /// step 7; finding 3 of the review of #259).
     pub(crate) const CACHE_CHANNEL_AHEAD: u128 = 1 << 125;
+    /// ENOSPC from a fill's write of the image fails the volume, as
+    /// before (a fetch that fails must fail only its reads, M3.8).
+    pub(crate) const FILL_ENOSPC_FAILS: u128 = 1 << 126;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0

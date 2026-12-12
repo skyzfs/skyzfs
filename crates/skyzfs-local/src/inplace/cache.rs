@@ -690,8 +690,10 @@ impl<D: Dir> InPlace<D> {
                     Err(io::ErrorKind::InvalidData)
                 }
             });
-            match data {
-                Ok(data) => self.fill(first, count, &data),
+            // A fill that meets a full file system fails its fetch as
+            // an error would, and not the volume (M3.8).
+            match data.and_then(|data| self.fill(first, count, &data)) {
+                Ok(()) => {}
                 Err(kind) => self.fail_reads(first, count, kind),
             }
         }
@@ -751,12 +753,22 @@ impl<D: Dir> InPlace<D> {
     /// Write the base's blocks `first..first + count`, `data`, into the
     /// image where they are still absent and no write on the threads is
     /// writing them, and mark them present.
-    fn fill(&mut self, first: u64, count: u64, data: &Buf) {
+    ///
+    /// A write of the image that returns ENOSPC stops the fill with
+    /// `Err(StorageFull)`: the blocks it did not fill stay absent, and the
+    /// fetch fails as one that ended in an error does, its waiting reads
+    /// that still lack a block failed with that error, and a later read
+    /// of them fetching again. A fetch that fails never fails the volume
+    /// (M3.8, the lead's rule): a fill is no write of the volume's, and
+    /// there is nothing to hold and try again. Any other error of the
+    /// write, or of the map's pages, fails the volume as before (`Ok`:
+    /// the waiting reads then fail with it).
+    fn fill(&mut self, first: u64, count: u64, data: &Buf) -> Result<(), io::ErrorKind> {
         if self.failed {
-            return;
+            return Ok(());
         }
         let Some(cache) = &self.cache else {
-            return;
+            return Ok(());
         };
         let runs: Vec<(u64, u64)> = if self.mutants.has(Mutants::CACHE_FILL_OVER_PRESENT) {
             vec![(first, count)]
@@ -791,14 +803,22 @@ impl<D: Dir> InPlace<D> {
                 } else {
                     self.home.write_at(at * BLOCK_SIZE, bytes)
                 };
+                if let Err(e) = &written {
+                    if super::space::is_enospc(e) && !self.mutants.has(Mutants::FILL_ENOSPC_FAILS) {
+                        // What the write left of itself, in blocks still
+                        // absent, is a change all the same.
+                        self.unsynced = true;
+                        return Err(io::ErrorKind::StorageFull);
+                    }
+                }
                 if self.mutated(written).is_err() {
-                    return;
+                    return Ok(());
                 }
                 if self
                     .mark_present(at * BLOCK_SIZE, (to - at) * BLOCK_SIZE)
                     .is_err()
                 {
-                    return;
+                    return Ok(());
                 }
                 self.touch(
                     at * BLOCK_SIZE,
@@ -811,6 +831,7 @@ impl<D: Dir> InPlace<D> {
                 at = to;
             }
         }
+        Ok(())
     }
 
     /// Run, in order, the waiting reads whose blocks are all present and
