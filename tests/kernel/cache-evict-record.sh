@@ -78,8 +78,8 @@
 # linter here.
 # shellcheck disable=SC2034,SC2153,SC2329
 
-# --- The daemon's names: the plant's option (test-hooks build; coding
-# adds it), and each control's plant. Fix them here and in
+# --- The daemon's names: the plant's option (test-hooks build; #254
+# built it), and each control's plant. Fix them here and in
 # cache_evict_check.py together. ---
 EVICT_PLANT_OPT=--plant
 # COURSE -> its kind; the kind of a control is its plant's word.

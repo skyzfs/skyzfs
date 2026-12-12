@@ -63,8 +63,8 @@ judge here. They are moved, not weakened.
 
 - evicted, passes: cache_evicted above 0 and cache_passes at least 1 at
   rest. WAITING while no status of the course (s0, work, end, rest or a
-  poll) has the key (coding adds them); FAILED where the key is there
-  and wrong.
+  poll) has the key (a daemon from before status v25, #254); FAILED
+  where the key is there and wrong.
 - pass_90 (the lead's ruling on #250): a fall of the image's used bytes
   from above 90 % of the share to at or under 90 %, over a window in
   which cache_passes rose and at whose end cache_evicted is above 0. The
@@ -72,8 +72,7 @@ judge here. They are moved, not weakened.
   rise's first poll where there is none) to the poll of the fall. ERROR
   where the image was never above 90 % (the rig did not take it there);
   FAILED where it was and no fall had both counters. WAITING while the
-  counters are not in the status (status v25 adds both; v24 has
-  neither). The ERROR comes first: a run that never took the image above
+  counters are not in the poll (a daemon from before status v25, #254). The ERROR comes first: a run that never took the image above
   90 % reads ERROR whether or not the counters are there. A one-second
   poll does not see 95 %: the passes keep the image under it between
   polls. pass_end_95: at rest, at or under 95 % of the share, and
@@ -97,10 +96,10 @@ where none is and no pin is ERROR. A FAILED pin outside EXPECTED does not
 catch it. WAITING where the daemon's help offers no such plant
 (plant.txt `missing`).
 
-WAITING: as cache_under_check.py's. A pin in the table reads WAITING only
-while what it reads is not built (NOT_BUILT); built and wrong it is
-FAILED; met it reads FAILED, so that the table is flipped on purpose
-when coding builds it.
+WAITING (#254 built what the table names): a pin in the table reads
+WAITING only while what it reads is missing (NOT_BUILT: a status with no
+such key, a help with no such plant, as from a daemon_ref from before
+#254); built and wrong it is FAILED; met it is ok.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -124,12 +123,13 @@ CTL = {'no-evict': 'ctl_no_evict'}
 EXPECTED = {
     'no-evict': ('evicted', 'workload', 'course_workload', 'pass_90', 'pass_end_95', 'used_bound', 'overshoot_rest'),
 }
-# The pins whose daemon has not landed: KEY -> what builds it.
+# The pins that read what a daemon from before #254 does not have: KEY -> what has it. Such a pin is WAITING
+# only while that is missing (a daemon_ref from before #254); met it is ok, built and wrong FAILED.
 WAITING = {
-    'evicted': 'the status key cache_evicted (coding, M3.8)',
-    'passes': 'the status key cache_passes (coding, M3.8)',
-    'pass_90': 'the status keys cache_passes and cache_evicted (status v25, coding, M3.8)',
-    'ctl_no_evict': 'serve --plant no-evict (coding, M3.8)',
+    'evicted': 'the status key cache_evicted (status v25, #254)',
+    'passes': 'the status key cache_passes (status v25, #254)',
+    'pass_90': 'the status keys cache_passes and cache_evicted (status v25, #254)',
+    'ctl_no_evict': 'serve --plant no-evict (#254, a test-hooks build)',
 }
 NOT_BUILT = uc.NOT_BUILT
 
@@ -139,7 +139,9 @@ COUNT = ('cache_used_image', 'cache_used_copies', 'cache_used_state')
 
 
 class Waiting:
-    """A report that reads the pins of WAITING as the table says (cache_under_check.py's, for this file)."""
+    """A report that reads the pins of WAITING as the table says: WAITING where what the pin reads is missing
+    (NOT_BUILT), FAILED where it is there and wrong, ok where it is met. A pin outside the table that is
+    NOT_BUILT is FAILED."""
 
     def __init__(self, rep, waiting=None):
         self.rep, self.waiting = rep, dict(WAITING if waiting is None else waiting)
@@ -153,9 +155,6 @@ class Waiting:
                 verdict = 'FAILED'
         elif step is not None and verdict == 'FAILED':
             detail = f'built, and wrong (WAITING holds it only while not built: {step}) {cc.flat(detail)}'
-        elif step is not None and verdict == 'ok':
-            verdict, detail = 'FAILED', (f'met, while WAITING marks it as {step}\'s: take it out of WAITING in '
-                                         f'cache_evict_check.py ({cc.flat(detail)})')
         self.rep.put(key, verdict, detail)
 
 

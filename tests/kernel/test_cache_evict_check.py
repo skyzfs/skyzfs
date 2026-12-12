@@ -2,8 +2,8 @@
 """Tests of the course cevict's check and its control's
 (cache_evict_check.py): a course directory made here as
 cache-evict-record.sh leaves it, from a daemon that evicts as the M3.8
-design note and #248 say, passes every line (the keys coding has still
-to add read WAITING while absent); each pin is then shown to catch a
+design note and #248 say, passes every line (the keys of status v25, #254,
+read WAITING only while absent); each pin is then shown to catch a
 fault planted in what a daemon did (a poll past the bound, the
 fallback entered, the since-cut regions over the share, a hold for
 free space with room, a fall to 90 % with no pass counted or nothing
@@ -183,10 +183,25 @@ class Good(unittest.TestCase):
         self.assertEqual(rep.rc, 0)
         c.done()
 
-    def test_the_keys_met_while_waiting_fail_so_the_table_is_flipped(self):
+    def test_with_the_keys_every_line_ok_under_the_table(self):
+        # #254 built them: met, they read ok, and the course exits 0.
         c = Course(evict_keys=True)
+        got, rep = c.lines()
+        self.assertEqual((got['evicted'], got['passes'], got['pass_90']), ('ok', 'ok', 'ok'))
+        self.assertEqual({k: v for k, v in got.items() if v not in ('ok', 'INFO')}, {})
+        self.assertEqual(rep.rc, 0)
+        c.done()
+
+    def test_a_key_missing_from_one_serves_status_only_waits_where_no_status_has_it(self):
+        # The keys in the poll but not at rest (a rest status from a daemon that lacks them): read from the poll.
+        c = Course(evict_keys=True)
+        for label in ('rest', 'end'):
+            fn = 'end-status.txt' if label == 'end' else f'status-{label}.txt'
+            with open(os.path.join(c.e, fn)) as fh:
+                t = ''.join(ln for ln in fh if not ln.startswith(('cache_evicted ', 'cache_passes ')))
+            c.w(fn, t)
         got, _ = c.lines()
-        self.assertEqual((got['evicted'], got['passes'], got['pass_90']), ('FAILED', 'FAILED', 'FAILED'))
+        self.assertEqual((got['evicted'], got['passes']), ('ok', 'ok'))
         c.done()
 
     def test_the_pins_moved_to_chold_are_not_judged_here(self):
@@ -575,14 +590,36 @@ class Controls(unittest.TestCase):
         c.status('rest', image=SHARE * 99 // 100)
         return c
 
-    def test_no_evict_caught_once_the_table_is_flipped(self):
+    def test_no_evict_caught(self):
         c = self.no_evict()
-        got, rep = c.lines(waiting={})
-        self.assertEqual(got['ctl_no_evict'], 'ok')
-        self.assertEqual(rep.rc, 0)
-        self.assertTrue(all(v == 'INFO' for k, v in got.items() if k != 'ctl_no_evict'))
-        got, _ = c.lines()
-        self.assertEqual(got['ctl_no_evict'], 'FAILED')
+        for waiting in (None, {}):
+            got, rep = c.lines(waiting=waiting)
+            self.assertEqual(got['ctl_no_evict'], 'ok')
+            self.assertEqual(rep.rc, 0)
+            self.assertTrue(all(v == 'INFO' for k, v in got.items() if k != 'ctl_no_evict'))
+        _, rep = c.lines()
+        line = [ln for ln in rep.lines if ln.startswith('ctl_no_evict\t')][0]
+        for k in ('workload', 'evicted', 'pass_end_95'):
+            self.assertIn(k, line)
+        c.done()
+
+    def test_no_evict_with_the_writer_never_held_caught_by_the_count(self):
+        # The plant as #254 builds it, with the uploads committing: no pass, the image past the share and used
+        # past the bound by the fallback, cache_passes and cache_evicted 0; the writer ends by itself.
+        c = Course('cevictne', evict_keys=True)
+        c.evicted, c.passes = 0, 0
+        t = c.rows[2]['ms']
+        c.rows = c.rows[:3]
+        for k in range(1, 30):
+            c.rows.append(c.row(t + 1000 * k, image=SHARE + 2 * MIB * k, past=1 if k > 20 else 0))
+        c.write_poll()
+        c.status('rest', image=SHARE + 60 * MIB, past=1)
+        c.status('end', image=SHARE + 60 * MIB, past=1)
+        got, rep = c.lines()
+        self.assertEqual((got['ctl_no_evict'], rep.rc), ('ok', 0))
+        line = [ln for ln in rep.lines if ln.startswith('ctl_no_evict\t')][0]
+        for k in ('evicted', 'pass_end_95'):
+            self.assertIn(k, line)
         c.done()
 
     def test_the_rigs_writer_failing_is_no_catch(self):
@@ -608,10 +645,12 @@ class Controls(unittest.TestCase):
         c.done()
 
     def test_a_plant_not_caught(self):
+        # A daemon that evicts under the plant as without it: the control is FAILED, under the table as without.
         c = Course('cevictne', evict_keys=True)
-        got, rep = c.lines(waiting={})
-        self.assertEqual(got['ctl_no_evict'], 'FAILED')
-        self.assertEqual(rep.rc, 1)
+        for waiting in (None, {}):
+            got, rep = c.lines(waiting=waiting)
+            self.assertEqual(got['ctl_no_evict'], 'FAILED')
+            self.assertEqual(rep.rc, 1)
         c.done()
 
     def test_the_tables_name_known_pins(self):
