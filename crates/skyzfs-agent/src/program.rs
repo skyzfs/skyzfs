@@ -519,7 +519,9 @@ pub mod exit {
     pub const MOVED: i32 = 12;
     /// `zpool` (M3.8, step 6): the volume's daemon holds a write, or its
     /// status cannot be read, so the command was refused and not run;
-    /// ask again once the hold has ended.
+    /// ask again once the hold has ended. `restore`: the same of the
+    /// clone's daemon, for its `zpool add` of the log device
+    /// ([`crate::restore`], "Exit codes").
     pub const BARRED: i32 = 13;
 }
 
@@ -746,7 +748,9 @@ exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       zpool: 0 run, 1 error, 2 usage, 13 refused: the volume's daemon
       holds a write, or its status cannot be read (ask again once the
       hold has ended);
-      restore, browse: 0 done, 1 error, 5 refused";
+      restore, browse: 0 done, 1 error, 5 refused, 13 barred: the clone's
+      daemon holds a write, or its status cannot be read, so the
+      restore's zpool add was not run (what it made is undone)";
 
 /// Parse the arguments after the program's name. `hooks` says whether
 /// the build takes the test hooks.

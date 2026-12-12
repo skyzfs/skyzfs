@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 use super::plan::{no_space_limit, Dataset, Limit, Received, Snap, COUNT_LIMITS, LIMITS, SPACE};
 use super::run::{Clone, Error, Ops, Resolved};
 use super::undo::{state_word, State};
+use crate::hold::{Held, Shown};
 use crate::manifest::Kind;
 
 /// A dataset of the model.
@@ -132,6 +133,8 @@ pub struct Fake {
     pub kept: Vec<(State, u64)>,
     /// The counts the limits were grown with ([`Ops::scale`]), in order.
     pub scales: Vec<u64>,
+    /// The writes the clone's daemon holds ([`Ops::status`]).
+    pub writes_held: Option<Held>,
 }
 
 /// One slice of `zpool wait -t free` in the model, in ns of its clock.
@@ -373,6 +376,13 @@ impl Ops for Fake {
         self.readonly = readonly;
         self.altroot = altroot.to_path_buf();
         Ok(())
+    }
+
+    fn status(&mut self) -> std::io::Result<Option<Shown>> {
+        Ok(Some(Shown {
+            cache: true,
+            held: self.writes_held,
+        }))
     }
 
     fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error> {

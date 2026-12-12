@@ -59,8 +59,11 @@
 //! sync`, M3.8a), and prints [`held_line`].
 
 use std::fmt;
+use std::io;
+use std::path::Path;
 use std::time::Duration;
 
+use crate::host::Host;
 use crate::zfs::Barred;
 
 /// The file's name in the volume's run directory: the daemon's
@@ -215,9 +218,43 @@ fn older(magic: &[u8]) -> bool {
     }
 }
 
-/// Why `command` is not issued on `pool` now: `held` ([module
-/// docs](self)), or the status unread (`None`), in words for a person.
-pub fn why_barred(command: Barred, pool: &str, held: Option<&Held>) -> String {
+/// The status at `path` ([module docs](self), "The file"), read with
+/// `host`: no file is no status; a file the agent does not read is an
+/// error.
+pub fn read<H: Host>(host: &mut H, path: &Path) -> io::Result<Option<Shown>> {
+    let bytes = match host.read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    decode(&bytes).map_err(|why| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {why}", path.display()),
+        )
+    })
+}
+
+/// Why a barred command may not run now, from the status as read
+/// ([`read`]): `why` of the writes held, or of a status that could not
+/// be read (`None`, the error after it); `None` where no write is held
+/// ([`crate::engine::admin`], "The bar").
+pub fn bar(
+    status: io::Result<Option<Shown>>,
+    why: impl Fn(Option<&Held>) -> String,
+) -> Option<String> {
+    match status {
+        Ok(Some(Shown {
+            held: Some(held), ..
+        })) => Some(why(Some(&held))),
+        Ok(_) => None,
+        Err(e) => Some(format!("{} (its status: {e})", why(None))),
+    }
+}
+
+/// What is barred, `what`, why, `harm`, and the hold, `held`, or the
+/// status unread (`None`), in words for a person.
+fn barred_words(what: &str, harm: &str, held: Option<&Held>) -> String {
     let now = match held {
         Some(held) => held.to_string(),
         None => "the volume's daemon's status could not be read, so a held write cannot be \
@@ -226,9 +263,21 @@ pub fn why_barred(command: Barred, pool: &str, held: Option<&Held>) -> String {
     };
     let until = held.map_or("until it can be read", |held| held.hold.until());
     format!(
-        "`zpool {command}` on {pool} is barred: {now}; a `zpool {command}` that waits for the \
-         hold takes the pool's config lock and stalls its reads too (M3.8a). The hold lasts \
-         {until}; nothing has failed, and ZFS goes on once it ends"
+        "{what} is barred: {now}; {harm}. The hold lasts {until}; nothing has failed, and ZFS \
+         goes on once it ends"
+    )
+}
+
+/// Why `command` is not issued on `pool` now: `held` ([module
+/// docs](self)), or the status unread (`None`), in words for a person.
+pub fn why_barred(command: Barred, pool: &str, held: Option<&Held>) -> String {
+    barred_words(
+        &format!("`zpool {command}` on {pool}"),
+        &format!(
+            "a `zpool {command}` that waits for the hold takes the pool's config lock and \
+             stalls its reads too (M3.8a)"
+        ),
+        held,
     )
 }
 

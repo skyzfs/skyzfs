@@ -87,17 +87,7 @@ impl<H: Host> Daemon for DaemonSocket<H> {
     /// each call ([`crate::hold::decode`]).
     fn status(&mut self) -> io::Result<Option<crate::hold::Shown>> {
         let path = self.socket.with_file_name(crate::hold::STATUS);
-        let bytes = match self.host.read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        crate::hold::decode(&bytes).map_err(|why| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: {why}", path.display()),
-            )
-        })
+        crate::hold::read(&mut self.host, &path)
     }
 }
 

@@ -23,6 +23,12 @@
 //!   a held write cannot be ruled out. **No status** (no file, or one of
 //!   a daemon before the holds) is no hold: no daemon that could hold
 //!   one serves the volume.
+//! - A restore's `zpool add` of its log device is barred during a hold
+//!   of the clone's daemon the same way: the restore ends with the
+//!   reason ([`crate::restore::run::Error::Barred`], exit 13) before its
+//!   record says log-add, and what it made is undone. Its undo's `zpool
+//!   labelclear` is not barred: not among M3.8a's commands, it takes no
+//!   imported pool's config lock.
 //! - The agent's reopen of a lost volume's pool ([`Zfs::reopen`],
 //!   `engine::lost`) is not barred: the daemon that held is gone, the
 //!   writes it held are failed with its device, and the reopen is how the
@@ -92,16 +98,9 @@ pub const HOLD_EVERY: Duration = Duration::from_secs(1);
 /// Why a barred `command` on `pool` may not run now ([module
 /// docs](self), "The bar"); `None` where it may.
 fn barred_now<D: Daemon>(daemon: &mut D, command: Barred, pool: &str) -> Option<String> {
-    match daemon.status() {
-        Ok(Some(Shown {
-            held: Some(held), ..
-        })) => Some(hold::why_barred(command, pool, Some(&held))),
-        Ok(_) => None,
-        Err(e) => Some(format!(
-            "{} (its status: {e})",
-            hold::why_barred(command, pool, None)
-        )),
-    }
+    hold::bar(daemon.status(), |held| {
+        hold::why_barred(command, pool, held)
+    })
 }
 
 /// Whether `zpool scrub ARGS` starts a scrub: none of its options stops
