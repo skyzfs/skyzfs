@@ -471,6 +471,10 @@ pub struct Uploader<L, R, F, M> {
     publishing: Option<Publishing>,
     /// The retires asked and not yet taken ([`Control::Retire`]).
     retires: VecDeque<RetireAsk>,
+    /// Whether the driver, once made, makes its start check
+    /// ([`Uploader::skip_start_check`]).
+    #[cfg(feature = "test-hooks")]
+    start_check: bool,
 }
 
 impl<L, R, F, M> Uploader<L, R, F, M>
@@ -506,6 +510,20 @@ where
             turns: Turns::default(),
             publishing: Some(Publishing::default()),
             retires: VecDeque::new(),
+            #[cfg(feature = "test-hooks")]
+            start_check: true,
+        }
+    }
+
+    /// The test build's `skyzfsd serve --plant no-start-check`: the
+    /// driver, made now or at the first take of the lease, makes no start
+    /// check ([`Driver::skip_start_check`]). Only in a build with the
+    /// feature `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn skip_start_check(&mut self) {
+        self.start_check = false;
+        if let Some(driver) = self.driver.as_mut() {
+            driver.skip_start_check();
         }
     }
 
@@ -690,6 +708,12 @@ where
                     Driver::with_slices(local, remote, self.slice_blocks)
                         .with_publishing(publishing),
                 );
+                #[cfg(feature = "test-hooks")]
+                if !self.start_check {
+                    if let Some(driver) = self.driver.as_mut() {
+                        driver.skip_start_check();
+                    }
+                }
             }
         }
         let Some(driver) = self.driver.as_mut() else {

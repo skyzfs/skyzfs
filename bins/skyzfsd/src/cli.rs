@@ -195,7 +195,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--kill-at-upload pending:N|advance:N]
                  [--hold-read-in-store SECONDS:OFFSET]
                  [--kill-at-evict mark:N|page:N|sync:N|punch:N]
-                 [--plant hold-error|no-fallback|no-evict|no-wake|punch-first]";
+                 [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.
@@ -915,7 +915,8 @@ pub struct Hooks {
     /// `kill_at_evict`).
     pub kill_at_evict: Option<KillAtEvict>,
     /// The rule of the holds or of eviction the store breaks on purpose
-    /// (`crate::serve`'s `plant`).
+    /// (`crate::serve`'s `plant`), or the uploader's start check skipped
+    /// (`no-start-check`, `crate::serve`'s `plant_uploader`).
     pub plant: Option<Plant>,
 }
 
@@ -988,6 +989,8 @@ pub enum KillAtEvict {
 /// catches it (`skyzfs_local::inplace`'s `plant.rs`). `no-fallback`,
 /// `no-evict` and `punch-first` are refused but on a `cache` volume
 /// whose file records a bound: they would change nothing elsewhere.
+/// `no-start-check` is the uploader's, not the store's: refused but on
+/// a `cache` volume, and with `--serve-without-upload`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plant {
     /// `hold-error`: a write that a hold (the bound's, free space's,
@@ -1006,6 +1009,11 @@ pub enum Plant {
     /// `punch-first`: an eviction punches its chunks before the map's
     /// pages are written and synced.
     PunchFirst,
+    /// `no-start-check`: the uploader's driver makes no start check
+    /// (M3.8, `skyzfs_upload::driver`'s module documentation): a `cache`
+    /// volume restarted with no cut held keeps eviction not allowed, and
+    /// nothing is judged until a cut's check, as before the check came.
+    NoStartCheck,
 }
 
 /// `--refuse-one-fetch`: at which start tag 0's first fetch is sent with
@@ -1463,18 +1471,19 @@ fn kill_at_evict(text: &str) -> Result<KillAtEvict, UsageError> {
     }
 }
 
-/// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake` or
-/// `punch-first`.
+/// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake`,
+/// `no-start-check` or `punch-first`.
 fn plant(text: &str) -> Result<Plant, UsageError> {
     match text {
         "hold-error" => Ok(Plant::HoldError),
         "no-fallback" => Ok(Plant::NoFallback),
         "no-evict" => Ok(Plant::NoEvict),
         "no-wake" => Ok(Plant::NoWake),
+        "no-start-check" => Ok(Plant::NoStartCheck),
         "punch-first" => Ok(Plant::PunchFirst),
         _ => Err(UsageError::Value(
             "--plant".into(),
-            "expected hold-error, no-fallback, no-evict, no-wake or punch-first",
+            "expected hold-error, no-fallback, no-evict, no-wake, no-start-check or punch-first",
         )),
     }
 }

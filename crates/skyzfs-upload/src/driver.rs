@@ -111,7 +111,10 @@
 //! step does, and is made again at the next step. Once judged, by this
 //! check or a cut's, it is not made again: a later head is judged at
 //! the next cut's check, as before (M3.1c's Q3, "a restart judges
-//! again at its next cut").
+//! again at its next cut"). A build with the feature `test-hooks` can
+//! skip it (`Driver::skip_start_check`, `skyzfsd serve --plant
+//! no-start-check`), for testing's rigs that count on the state before
+//! it.
 //!
 //! **Whose swap it was** (S1 and S2 of #207's review, the lead's
 //! ruling). A copy of the volume's directory started elsewhere holds the
@@ -510,6 +513,18 @@ impl<L: Local, R: Remote> Driver<L, R> {
     pub fn with_publishing(mut self, publishing: Publishing) -> Self {
         self.publishing = publishing;
         self
+    }
+
+    /// The test build's `skyzfsd serve --plant no-start-check`: the start
+    /// check ([module docs](self)) is not made, as before M3.8 brought
+    /// it. A `cache` volume restarted with no cut held stays with
+    /// eviction not allowed, and the driver judges nothing until a cut's
+    /// check. Testing's rigs that restart a volume at its bound with no
+    /// cut, and count on that state, ask for it. Only in a build with
+    /// the feature `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn skip_start_check(&mut self) {
+        self.start_check = false;
     }
 
     /// The publishes: to ask for one, and to see how one stands.

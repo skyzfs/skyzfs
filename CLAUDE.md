@@ -421,7 +421,13 @@ there, and the user decides when it merges.
   timer; the punch before the map's pages and sync, so `--kill-at-evict
   punch:N` loses a block); the last three only on a `cache` volume whose
   file records a bound (refused on any other: they would change
-  nothing), and a default build refuses the option (exit 2).
+  nothing), and a default build refuses the option (exit 2). A sixth,
+  `--plant no-start-check`, is the uploader's: its driver skips the
+  start check (M3.8), so a `cache` volume restarted with no cut held
+  keeps eviction not allowed and judges nothing until a cut's check, as
+  before the check came (for testing's rigs that restart at the bound
+  with no cut); refused on a volume that is not `cache` and with
+  `--serve-without-upload` (exit 2).
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the

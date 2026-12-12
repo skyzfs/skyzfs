@@ -15,8 +15,11 @@ repository.workspace = true
 # The request log hashes each block a write covers whole (`sha2`).
 # `serve --kill-at-upload` wraps the uploader's objects (`async-trait`,
 # `bytes`) and kills the daemon (`rustix/process`).
+# `serve --plant no-start-check` skips the uploader's start check
+# (`skyzfs-upload/test-hooks`).
 test-hooks = [
     "skyzfs-local/test-hooks",
+    "skyzfs-upload/test-hooks",
     "rustix/time",
     "rustix/process",
     "skyzfs-ublk-sys/refuse-fetch",

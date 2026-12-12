@@ -861,8 +861,9 @@ fn the_kill_points_of_an_eviction_are_parsed() {
     assert!(HOOKS_USAGE.contains("[--kill-at-evict mark:N|page:N|sync:N|punch:N]"));
 }
 
-/// `--plant NAME` (M3.8, step 4c): each of the five plants; an unknown
-/// name is refused, naming them.
+/// `--plant NAME` (M3.8, step 4c): each of the six plants (the five of
+/// the store, and the uploader's `no-start-check`); an unknown name is
+/// refused, naming them.
 #[test]
 fn the_plants_are_parsed() {
     let planted = |name: &str| hooked(&format!("serve --dir /v/a --plant {name}"));
@@ -872,6 +873,7 @@ fn the_plants_are_parsed() {
         ("no-evict", Plant::NoEvict),
         ("no-wake", Plant::NoWake),
         ("punch-first", Plant::PunchFirst),
+        ("no-start-check", Plant::NoStartCheck),
     ] {
         let Ok(Command::Serve(serve)) = planted(name) else {
             panic!("{name:?}: {:?}", planted(name));
@@ -886,18 +888,22 @@ fn the_plants_are_parsed() {
         "no_evict",
         "punch-first,no-wake",
         "evict",
+        "no-start",
+        "start-check",
     ] {
         assert_eq!(
             planted(bad),
             Err(UsageError::Value(
                 "--plant".into(),
-                "expected hold-error, no-fallback, no-evict, no-wake or punch-first"
+                "expected hold-error, no-fallback, no-evict, no-wake, no-start-check or \
+                 punch-first"
             )),
             "{bad:?}"
         );
     }
     assert_eq!(serve("serve --dir /v/a").hooks.plant, None);
-    assert!(HOOKS_USAGE.contains("[--plant hold-error|no-fallback|no-evict|no-wake|punch-first]"));
+    assert!(HOOKS_USAGE
+        .contains("[--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]"));
 }
 
 /// The fault hooks are not in a default build: each is a usage error
@@ -921,6 +927,7 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --plant no-evict",
         "serve --dir /v/a --plant no-wake",
         "serve --dir /v/a --plant punch-first",
+        "serve --dir /v/a --plant no-start-check",
         "create --dir /v/a --size 1048576 --base-pattern 1",
         "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
         "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \
