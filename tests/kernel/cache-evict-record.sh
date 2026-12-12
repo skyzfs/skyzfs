@@ -42,7 +42,8 @@
 #    after each (EVICT_SYNC_EVERY) and EVICT_PACE_S between files, once
 #    the first commit has cleared the since-cut regions that a new state
 #    names (up to EVICT_FIRST_S; a verdict where it does not). Where the bytes written do not move for EVICT_STALL_S,
-#    the writer is held: serve is killed with -9 and serve 2 (no plant)
+#    the writer is held: serve is killed with -9 and serve 2 (no plant
+#    of the store's; in cevictne the start check's, where offered, #267)
 #    takes the device over, the held writes reissued to it (work.tsv
 #    says when); a writer not ended EVICT_WORK_S on is a verdict, and the
 #    course ends there with the pool left (POOL_LOST). In cevictne the
@@ -60,7 +61,8 @@
 # Its files are in DIR/e:
 # - kind.txt (plain or no-evict); plant.txt (none, the plant
 #   given, or `missing PLANT`: the daemon's help names no such plant);
-#   help.txt;
+#   help.txt; start-plant.txt (no-start-check, or `not offered`) and
+#   start-help.txt; rescue-args.txt (serve 2's args, where it ran);
 # - size.txt; dirty-0.txt and dirty.txt: zfs_dirty_data_max before and
 #   once lowered; probe.{out,err,rc}; least.txt; bound.txt;
 #   create.{out,err,rc}; fs.txt: the volume's file system's free bytes at
@@ -203,13 +205,19 @@ evict_volume() {
     import_pool
     evict_status s0
 }
-# The writer held: serve killed with -9 and serve 2, with no plant, takes
-# the device over; the kernel reissues the held writes to it.
+# The writer held: serve killed with -9 and serve 2, with no plant of the
+# store's, takes the device over; the kernel reissues the held writes to
+# it. In cevictne serve 2 restarts at the bound with no cut and must lift
+# the hold with eviction not allowed (takeover_lifts): it serves with the
+# start check's plant where the daemon offers it (START_PLANT, #267),
+# since the start check would allow eviction at once with the store up.
 evict_rescue() {
     log "$NAME: the writer has written nothing for $EVICT_STALL_S s: serve killed, serve 2 takes the device over"
     kill -9 "$SERVE_PID" 2>/dev/null || true
     serve_end 10 || rig_error "serve 1 did not end 10 s after SIGKILL"
     SERVE_ARGS=()
+    [ "$(cat "$CDIR/kind.txt")" = plain ] || SERVE_ARGS=("${START_PLANT[@]}")
+    echo "${SERVE_ARGS[*]}" > "$CDIR/rescue-args.txt"
     serve_start 2
 }
 # The image's share of the bound, from a status on stdin: the bound less
@@ -344,6 +352,9 @@ evict_course() {
         log "$NAME: this skyzfsd's help offers no $EVICT_PLANT_OPT $kind; the control waits for it"
         return 0
     fi
+    # Whether the daemon offers the start check's plant, for serve 2's
+    # take-over in cevictne (evict_rescue).
+    cache_start_plant start-plant.txt
     cat "$ZFS_PARAMS/$UNDER_PARAM" > "$CDIR/dirty-0.txt" || rig_error "reading $UNDER_PARAM failed"
     local plant=("${SERVE_ARGS[@]}")
     SERVE_ARGS=()

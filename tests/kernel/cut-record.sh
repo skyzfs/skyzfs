@@ -225,10 +225,14 @@ KEVICT_NAMED="ckevict"
 # (cache-tags-record.sh, the cache rig, M3.8), by name only: not in the
 # cache rig's default list until they have run stable.
 CTAGS_NAMED="chtags chtagsc"
+# A restart with no cut held and its start check, with its control
+# (cache-start-record.sh, the cache rig, M3.8, #267), by name only: not in
+# the cache rig's default list until they have run stable.
+CSTART_NAMED="cstart cstartc"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CSTART_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -272,6 +276,8 @@ fi
 . "$HERE/cache-tags-record.sh"
 # shellcheck source=tests/kernel/cache-kevict-record.sh
 . "$HERE/cache-kevict-record.sh"
+# shellcheck source=tests/kernel/cache-start-record.sh
+. "$HERE/cache-start-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file

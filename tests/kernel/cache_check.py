@@ -144,7 +144,8 @@ and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py,
 and cevict and cevictne (cache-evict-record.sh, M3.8) to
 cache_evict_check.py, and ckevict (cache-kevict-record.sh, M3.8) to
 cache_kevict_check.py, and chtags and chtagsc (cache-tags-record.sh, M3.8) to
-cache_tags_check.py.
+cache_tags_check.py, and cstart and cstartc (cache-start-record.sh, M3.8,
+#267) to cache_start_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -171,6 +172,8 @@ EVICT_COURSES = ('cevict', 'cevictne')
 KEVICT_COURSES = ('ckevict',)
 # cache-tags-record.sh's course and control (M3.8), which cache_tags_check.py judges.
 TAGS_COURSES = ('chtags', 'chtagsc')
+# cache-start-record.sh's course and control (M3.8, #267), which cache_start_check.py judges.
+START_COURSES = ('cstart', 'cstartc')
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -186,6 +189,17 @@ class RigError(Exception):
 
 def flat(text):
     return ' '.join(str(text).split())
+
+
+def start_plant_said(text):
+    """start-plant.txt (cache-record.sh's cache_start_plant) -> how a
+    course's restart with no cut was served, for a pin's detail."""
+    t = (text or '').strip()
+    if t == 'no-start-check':
+        return 'restart under --plant no-start-check (the state before the start check, #267)'
+    if t == 'not offered':
+        return 'restart with no start-check plant: this daemon offers none (from before #267, no start check)'
+    return f'start-plant.txt {"missing" if text is None else repr(t)}'
 
 
 class Report:
@@ -875,6 +889,10 @@ def main(node_b=real_node_b):
         # Writes held beyond the tag depth (M3.8): their check.
         import cache_tags_check
         return cache_tags_check.main()
+    if sys.argv[1] in START_COURSES:
+        # A restart with no cut held and its start check (M3.8, #267): their check.
+        import cache_start_check
+        return cache_start_check.main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     t0 = time.monotonic()
     rep = Report(name)

@@ -87,6 +87,7 @@ class Recording:
         os.makedirs(self.k)
         w = self.write
         w('hooks.txt', 'ok\n')
+        w('start-plant.txt', 'no-start-check\n')
         w('seed-fill.tsv', 'F\t1\nF\t2\nend\t4194304\tok\n')
         w('verdicts.tsv', '')
         w('record.tsv', read_text(range(CHUNKS)))
@@ -197,6 +198,18 @@ class Check(unittest.TestCase):
         got, rc = self.verdicts()
         self.assertEqual(got, {'hooks': 'WAITING'})
         self.assertEqual(rc, 0)
+
+    def test_the_hooks_line_says_how_the_points_armed_serves_were_served(self):
+        # #267: the armed serves restart with no cut, under --plant no-start-check where offered.
+        for text, want in (('no-start-check\n', 'under --plant no-start-check'),
+                           ('not offered\n', 'offers none (from before #267'), (None, 'start-plant.txt missing')):
+            if text is None:
+                self.r.remove('start-plant.txt')
+            else:
+                self.r.write('start-plant.txt', text)
+            lines, rc = self.r.judge()
+            self.assertEqual((lines['hooks'][0], rc), ('ok', 0), text)
+            self.assertIn(want, lines['hooks'][1], text)
 
     def test_no_hooks_file_is_the_rigs_error(self):
         self.r.remove('hooks.txt')

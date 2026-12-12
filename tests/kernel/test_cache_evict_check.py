@@ -654,6 +654,19 @@ class Controls(unittest.TestCase):
         self.assertIn('cache_writes_held 0', line)
         c.done()
 
+    def test_the_takeover_says_how_serve_2_was_served_against_the_start_check(self):
+        # #267: serve 2's restart at the bound with no cut, under --plant no-start-check where offered.
+        for text, want in (('no-start-check\n', 'under --plant no-start-check'),
+                           ('not offered\n', 'offers none (from before #267'), (None, 'start-plant.txt missing')):
+            c = self.no_evict()
+            if text is not None:
+                c.w('start-plant.txt', text)
+            got, rep = c.lines()
+            self.assertEqual(got['takeover_lifts'], 'ok', text)
+            line = [ln for ln in rep.lines if ln.startswith('takeover_lifts\t')][0]
+            self.assertIn(want, line, text)
+            c.done()
+
     def test_planted_serve_2_that_keeps_the_hold(self):
         # The fault: serve 2's status keeps the hold (2 writes held, nothing past the bound, not_told) to the end.
         c = self.no_evict()
