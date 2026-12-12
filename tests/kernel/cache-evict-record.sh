@@ -45,7 +45,10 @@
 #    the writer is held: serve is killed with -9 and serve 2 (no plant)
 #    takes the device over, the held writes reissued to it (work.tsv
 #    says when); a writer not ended EVICT_WORK_S on is a verdict, and the
-#    course ends there with the pool left (POOL_LOST).
+#    course ends there with the pool left (POOL_LOST). In cevictne the
+#    take-over comes at the bound, and serve 2 must lift the hold (M3.8
+#    step 5, #257): the check's takeover_lifts reads serve 2's polls from
+#    rescue_ms on (work.tsv).
 # 6. The read-back: a status, `zpool sync`, `zpool status -p`, the export
 #    and an import (nothing of the pool cached), every file the writer
 #    wrote read back against its last digest and the seed's last
@@ -67,7 +70,8 @@
 #   its content); writer.err; work.tsv (want, written, rc, ended yes or
 #   limit, seconds, stall: none or the second the writer was found held,
 #   rescued: no or yes, first: the seconds the first commit took or none,
-#   start_ms: the writer's start);
+#   start_ms: the writer's start, rescue_ms: when serve 2 came ready or
+#   none);
 # - pool-status.txt (after the work's sync), digests.tsv (NAME WANT GOT),
 #   seed-read.sha256 and seed-snap.txt, scrub.rc, scrub-status.txt (after
 #   the scrub);
@@ -241,7 +245,7 @@ evict_first_commit() {
 # has cleared the since-cut regions; work.tsv says how it ended. 1 where
 # it had not ended EVICT_WORK_S on (a verdict, lost.txt).
 evict_work() {
-    local want=$1 t0 deadline last=-1 last_t how=yes rc=0 stall=none rescued=no cur first start_ms
+    local want=$1 t0 deadline last=-1 last_t how=yes rc=0 stall=none rescued=no cur first start_ms rescue_ms=none
     rm -f "$CDIR/work-written.txt"
     : > "$CDIR/files.tsv"
     first=$(evict_first_commit)
@@ -270,15 +274,15 @@ evict_work() {
             last=$cur; last_t=$SECONDS
         elif [ "$stall" = none ] && [ $((SECONDS - last_t)) -ge "$EVICT_STALL_S" ]; then
             stall=$((SECONDS - t0))
-            evict_rescue
+            evict_rescue; rescue_ms=$(evict_now)
             rescued=yes; last_t=$SECONDS
         fi
         sleep 0.25
     done
     if kill -0 "$WRITER" 2>/dev/null; then how=limit; rc=none; else wait "$WRITER" || rc=$?; fi
-    printf 'want\t%s\nwritten\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstall\t%s\nrescued\t%s\nfirst\t%s\nstart_ms\t%s\n' \
+    printf 'want\t%s\nwritten\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstall\t%s\nrescued\t%s\nfirst\t%s\nstart_ms\t%s\nrescue_ms\t%s\n' \
         "$want" "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$stall" \
-        "$rescued" "$first" "$start_ms" > "$CDIR/work.tsv"
+        "$rescued" "$first" "$start_ms" "$rescue_ms" > "$CDIR/work.tsv"
     [ "$how" = limit ] || { WRITER=""; return 0; }
     echo "the writer had not ended $EVICT_WORK_S s on (held at $stall s, rescued $rescued)" > "$CDIR/lost.txt"
     cache_verdict workload "$(cat "$CDIR/lost.txt")"
