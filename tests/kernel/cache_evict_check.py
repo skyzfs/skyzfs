@@ -22,7 +22,10 @@ serve 1's start to the end.
   was made with, cache_under_floor 0 (the bound is above the floor).
 - workload: the writer wrote its bytes and ended 0 by itself, never held
   EVICT_STALL_S with nothing written (FAILED where it was, and the rig
-  rescued it with a serve with no plant, or where it never ended).
+  rescued it with a serve with no plant, or where it never ended). Its
+  exit 3 or 4 (a write or `zpool sync` failed) is FAILED; its exit 5 (the
+  rig's own temporary file could not be made) is ERROR, never a verdict
+  and never a control's catch.
 - digests: every file the writer wrote reads back, after an export and
   an import, with the last digest it was written with; seed_digests: the
   seed's last snapshot's files as the seed wrote them (their blocks come
@@ -30,7 +33,10 @@ serve 1's start to the end.
 - scrub: `zpool scrub -w` ended 0 and repaired nothing with 0 errors
   (every block of the pool read); pool_clean and pool_clean_read: `zpool
   status -p` after the work's sync and after the scrub.
-- used_bound: at every poll, used at or under the bound.
+- used_bound: at every poll, used at or under the bound the volume was
+  made with (bound.txt), and the poll's cache_bound that bound: a daemon
+  that reports a larger bound does not relax this pin. Every share below
+  is worked out from bound.txt too, never from a poll's cache_bound.
 - overshoot_rest: cache_overshoot 0 at rest (end-status.txt and
   status-rest.txt).
 - past_bound: cache_past_bound 0 at every poll and at rest: the fallback
@@ -56,8 +62,9 @@ the bound cannot hold a write: those pins would pass with nothing to
 judge here. They are moved, not weakened.
 
 - evicted, passes: cache_evicted above 0 and cache_passes at least 1 at
-  rest. WAITING while no status of the course has the key (coding adds
-  them); FAILED where the key is there and wrong.
+  rest. WAITING while no status of the course (s0, work, end, rest or a
+  poll) has the key (coding adds them); FAILED where the key is there
+  and wrong.
 - pass_90 (the lead's ruling on #250): a fall of the image's used bytes
   from above 90 % of the share to at or under 90 %, over a window in
   which cache_passes rose and at whose end cache_evicted is above 0. The
@@ -66,9 +73,14 @@ judge here. They are moved, not weakened.
   where the image was never above 90 % (the rig did not take it there);
   FAILED where it was and no fall had both counters. WAITING while the
   counters are not in the status (status v25 adds both; v24 has
-  neither). A one-second poll does not see 95 %: the passes keep the
-  image under it between polls. pass_end_95: at rest, at or under 95 %
-  of the share.
+  neither). The ERROR comes first: a run that never took the image above
+  90 % reads ERROR whether or not the counters are there. A one-second
+  poll does not see 95 %: the passes keep the image under it between
+  polls. pass_end_95: at rest, at or under 95 % of the share, and
+  cache_bound at rest the bound.
+- fell_90 (INFO): the first fall of the image's used bytes from above
+  90 % of the share to at or under it in the poll, with no counter read:
+  that eviction took place, before status v25 says how.
 - not_failed: no lost.txt, and every poll and status says serving.
 - bound_terms (INFO): the bound, the least bound, the copies' term, the
   state at s0 and the share, the figures every other line rests on.
@@ -77,10 +89,13 @@ judge here. They are moved, not weakened.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
 The control (cevictne: `serve --plant no-evict`): the same pins are
-judged and each is written as INFO; the line ctl_no_evict is CAUGHT
-where one of the pins EXPECTED names for it is FAILED, FAILED where none
-is. WAITING where the daemon's help offers no such plant (plant.txt
-`missing`).
+judged and each is written as INFO, but an ERROR stays ERROR (the
+rig's, under a plant as without); the line ctl_no_evict is CAUGHT where
+one of the pins EXPECTED names for it is FAILED, ERROR where none is and
+a pin is ERROR (the rig failed: nothing is shown either way), FAILED
+where none is and no pin is ERROR. A FAILED pin outside EXPECTED does not
+catch it. WAITING where the daemon's help offers no such plant
+(plant.txt `missing`).
 
 WAITING: as cache_under_check.py's. A pin in the table reads WAITING only
 while what it reads is not built (NOT_BUILT); built and wrong it is
@@ -224,6 +239,11 @@ def share_of(bound, state, size):
     return max(bound - uc.copies_bound(size) - state, 0)
 
 
+def share_at(bound, c, size):
+    """The share at a status counted as C, from BOUND (bound.txt), never from the status's own cache_bound."""
+    return share_of(bound, c[2], size)
+
+
 # --- At the start. ---
 
 def judge_start(f, bound):
@@ -252,6 +272,9 @@ def judge_workload(work):
         return 'workload', 'FAILED', (f'the writer was held {work.get("stall")} s in, with nothing written for the '
                                       f'rig\'s limit, and went on only once serve 2 took the device over '
                                       f'(rescued {work.get("rescued")}): {written} of {want} bytes')
+    if work.get('rc') == '5':
+        return 'workload', 'ERROR', (f'the writer ended 5 after {written} bytes: the rig\'s temporary file could not '
+                                     'be made (head of /dev/urandom), the rig\'s, not the daemon\'s')
     if work.get('rc') != '0':
         return 'workload', 'FAILED', f'the writer ended {work.get("rc")} after {written} bytes'
     if written < want:
@@ -328,22 +351,31 @@ def judge_scrub(f):
 # --- The poll. ---
 
 def judge_used_bound(rows, bound):
-    seen, over = 0, []
+    """Used at or under BOUND (bound.txt) at every poll, and every poll's cache_bound BOUND."""
+    seen, over, other = 0, [], []
     for r in rows:
         c = counted(r)
         if c is None:
             continue
         seen += 1
-        if c[0] > c[3]:
-            over.append((r['ms'], c[0], c[3]))
+        if c[3] != bound:
+            other.append((r['ms'], c[3]))
+        if c[0] > bound:
+            over.append((r['ms'], c[0]))
     if not seen:
         return 'used_bound', 'ERROR', 'no poll with the count\'s fields'
+    said = []
     if over:
-        most = max(over, key=lambda x: x[1] - x[2])
-        return 'used_bound', 'FAILED', (f'{len(over)} of {seen} polls with used over the bound; the most at '
-                                        f'{most[0]}: used {most[1]}, bound {most[2]}, {most[1] - most[2]} over')
+        most = max(over, key=lambda x: x[1])
+        said.append(f'{len(over)} of {seen} polls with used over the bound {bound} the volume was made with; the '
+                    f'most at {most[0]}: used {most[1]}, {most[1] - bound} over')
+    if other:
+        said.append(f'{len(other)} of {seen} polls with cache_bound not {bound}: '
+                    + ' '.join(f'{ms}:{b}' for ms, b in other[:4]))
+    if said:
+        return 'used_bound', 'FAILED', '; '.join(said)
     most = max(counted(r)[0] for r in rows if counted(r))
-    return 'used_bound', 'ok', f'{seen} polls, used at most {most} of {bound}'
+    return 'used_bound', 'ok', f'{seen} polls, used at most {most} of {bound}, cache_bound {bound} in each'
 
 
 def judge_overshoot_rest(f):
@@ -385,9 +417,9 @@ def judge_first_commit(work):
     return 'first_commit', 'ok', f'within the share {work["first"]} s after serve 1 came ready'
 
 
-def judge_since_cut(rows, size, start_ms=None):
-    """since_cut at every poll from START_MS (the writer's start; None: every poll)."""
-    seen, over = 0, []
+def judge_since_cut(rows, bound, size, start_ms=None):
+    """since_cut at every poll from START_MS (the writer's start; None: every poll), against the share of BOUND."""
+    seen, over, most = 0, [], 0
     for r in rows:
         if start_ms is not None and r['ms'] < start_ms:
             continue
@@ -395,7 +427,8 @@ def judge_since_cut(rows, size, start_ms=None):
         if c is None or s is None:
             continue
         seen += 1
-        share = share_of(c[3], c[2], size)
+        most = max(most, s)
+        share = share_at(bound, c, size)
         if s > share:
             over.append((r['ms'], s, share))
     if not seen:
@@ -403,9 +436,7 @@ def judge_since_cut(rows, size, start_ms=None):
     if over:
         return 'since_cut', 'FAILED', (f'{len(over)} of {seen} polls with cache_since_cut over the share: '
                                        + ' '.join(f'{ms}:{s}>{sh}' for ms, s, sh in over[:4]))
-    most = max(number(r.get('cache_since_cut')) for r in rows if number(r.get('cache_since_cut')) is not None)
-    return 'since_cut', 'ok', f'{seen} polls, at most {most}'
-
+    return 'since_cut', 'ok', f'{seen} polls from the writer\'s start, at most {most}'
 
 
 def fs_short(rows):
@@ -447,10 +478,9 @@ def judge_hold_held(rows):
     return 'hold_held', 'ok', f'{len(rows)} polls'
 
 
-
-
 def last_with(rows, f, key):
-    """The last read of KEY: at rest, else the poll's last; None where no read has it."""
+    """The last read of KEY: at rest, else the poll's last, else the work's or s0's status; None where no
+    read has it."""
     for label in ('rest', 'end'):
         st = f.status(label)
         if st is not None and key in st:
@@ -458,6 +488,10 @@ def last_with(rows, f, key):
     for r in reversed(rows):
         if key in r:
             return f'poll {r["ms"]}', r[key]
+    for label in ('work', 's0'):
+        st = f.status(label)
+        if st is not None and key in st:
+            return label, st[key]
     return None
 
 
@@ -471,20 +505,33 @@ def judge_counter(key, field, least, rows, f):
     return key, 'ok', f'{got[0]}: {field} {v}'
 
 
-def judge_pass_90(rows, size):
+def above_90(have, bound, size):
+    """The first poll (ms, image, share) with the image above 90 % of the share; None where there is none."""
+    for c, r in have:
+        share = share_at(bound, c, size)
+        if c[1] > pct(share, 90):
+            return r['ms'], c[1], share
+    return None
+
+
+def judge_pass_90(rows, bound, size):
     """pass_90: a fall from above 90 % of the share to at or under it, with cache_passes risen over its window
     and cache_evicted above 0 at its end."""
     have = [(counted(r), r) for r in rows if counted(r)]
     if not have:
         return 'pass_90', 'ERROR', 'no poll with the count'
+    above = above_90(have, bound, size)
+    if above is None:
+        most = max(have, key=lambda x: x[0][1])[0]
+        return 'pass_90', 'ERROR', (f'the image\'s used bytes were never above 90 % of the share: the rig did not take '
+                                    f'them there (most {most[1]} of a share of {share_at(bound, most, size)})')
     if not any('cache_passes' in r and 'cache_evicted' in r for _, r in have):
-        return 'pass_90', NOT_BUILT, 'no poll has cache_passes and cache_evicted'
-    low, start, above, bare = None, None, None, []
+        return 'pass_90', NOT_BUILT, (f'no poll has cache_passes and cache_evicted (the image above 90 % of the '
+                                      f'share at {above[0]}: {above[1]} of {above[2]})')
+    low, start, bare = None, None, []
     for c, r in have:
-        share = share_of(c[3], c[2], size)
+        share = share_at(bound, c, size)
         if c[1] > pct(share, 90):
-            if above is None:
-                above = (r['ms'], c[1], share)
             if start is None:
                 start = low or r
             continue
@@ -497,10 +544,6 @@ def judge_pass_90(rows, size):
                         f'evicted {r.get("cache_evicted", "-")}')
             start = None
         low = r
-    if above is None:
-        most = max(have, key=lambda x: x[0][1])[0]
-        return 'pass_90', 'ERROR', (f'the image\'s used bytes were never above 90 % of the share: the rig did not take '
-                                    f'them there (most {most[1]} of a share of {share_of(most[3], most[2], size)})')
     if bare:
         return 'pass_90', 'FAILED', (f'{len(bare)} falls to 90 % of the share with no pass counted or nothing '
                                      f'evicted: {"; ".join(bare[:3])}')
@@ -508,14 +551,39 @@ def judge_pass_90(rows, size):
                                  'and no later poll saw it at or under 90 %')
 
 
-def judge_pass_end_95(f, size):
+def fell_90(rows, bound, size):
+    """INFO: the first fall of the image from above 90 % of the share to at or under it, no counter read."""
+    have = [(counted(r), r) for r in rows if counted(r)]
+    above = above_90(have, bound, size) if have else None
+    if above is None:
+        return 'fell_90', 'INFO', 'the image was never above 90 % of the share in the poll'
+    top = None
+    for c, r in have:
+        if r['ms'] < above[0]:
+            continue
+        share = share_at(bound, c, size)
+        if c[1] > pct(share, 90):
+            if top is None or c[1] > top[1]:
+                top = (r['ms'], c[1])
+            continue
+        return 'fell_90', 'INFO', (f'the image fell from {top[1]} at {top[0]} ({top[1] * 100 // max(share, 1)} % of '
+                                   f'the share {share}) to {c[1]} at {r["ms"]} ({c[1] * 100 // max(share, 1)} %): '
+                                   f'eviction, read with no counter; above 90 % in '
+                                   f'{sum(1 for x, _ in have if x[1] > pct(share_at(bound, x, size), 90))} polls')
+    return 'fell_90', 'INFO', (f'the image was above 90 % of the share from {above[0]} ({above[1]} of {above[2]}) '
+                               'and no later poll saw it at or under 90 %')
+
+
+def judge_pass_end_95(f, bound, size):
     st = f.status('rest')
     if st is None:
         return 'pass_end_95', 'ERROR', 'no status-rest.txt'
     c = counted(st)
     if c is None:
         return 'pass_end_95', 'FAILED', 'status-rest.txt lacks the count\'s fields'
-    share = share_of(c[3], c[2], size)
+    if c[3] != bound:
+        return 'pass_end_95', 'FAILED', f'at rest cache_bound {c[3]}, not the bound {bound} the volume was made with'
+    share = share_at(bound, c, size)
     if c[1] > pct(share, 95):
         return 'pass_end_95', 'FAILED', f'at rest the image\'s used bytes {c[1]}, over 95 % of the share {share}'
     return 'pass_end_95', 'ok', f'at rest {c[1]} of a share of {share} ({c[1] * 100 // max(share, 1)} %)'
@@ -545,11 +613,11 @@ def bound_terms(f, bound, least, size):
     return 'bound_terms', 'INFO', said
 
 
-def figures(rows, size):
+def figures(rows, bound, size):
     c = [(counted(r), r) for r in rows if counted(r)]
     if not c:
         return 'figures', 'INFO', 'no poll with the count'
-    share = min(share_of(x[3], x[2], size) for x, _ in c)
+    share = min(share_at(bound, x, size) for x, _ in c)
     said = {
         'share': share,
         'used_max': max(x[0] for x, _ in c),
@@ -588,11 +656,12 @@ def judge_pins(f, rep):
     rep.put(*judge_used_bound(rows, bound))
     rep.put(*judge_past_bound(rows, f, f.text('lost.txt') is None))
     rep.put(*judge_first_commit(work))
-    rep.put(*judge_since_cut(rows, size, number((work or {}).get('start_ms'))))
+    rep.put(*judge_since_cut(rows, bound, size, number((work or {}).get('start_ms'))))
     rep.put(*judge_hold_words(rows))
     rep.put(*judge_hold_held(rows))
-    rep.put(*judge_pass_90(rows, size))
-    rep.put(*figures(rows, size))
+    rep.put(*judge_pass_90(rows, bound, size))
+    rep.put(*fell_90(rows, bound, size))
+    rep.put(*figures(rows, bound, size))
     if f.text('lost.txt') is not None:
         rep.put(*judge_counter('evicted', 'cache_evicted', 1, rows, f))
         rep.put(*judge_counter('passes', 'cache_passes', 1, rows, f))
@@ -604,7 +673,7 @@ def judge_pins(f, rep):
     rep.put(*judge_scrub(f))
     rep.put(*rename(uc.judge_pool(f.text('scrub-status.txt')), 'pool_clean_read'))
     rep.put(*judge_overshoot_rest(f))
-    rep.put(*judge_pass_end_95(f, size))
+    rep.put(*judge_pass_end_95(f, bound, size))
     rep.put(*judge_counter('evicted', 'cache_evicted', 1, rows, f))
     rep.put(*judge_counter('passes', 'cache_passes', 1, rows, f))
 
@@ -619,6 +688,10 @@ def judge_control(kind, lines):
     caught = [k for k, v, _ in lines.lines if v == 'FAILED' and k in EXPECTED[kind]]
     if caught:
         return key, 'ok', f'--plant {kind} caught by {" ".join(caught)}'
+    errors = [k for k, v, _ in lines.lines if v == 'ERROR']
+    if errors:
+        return key, 'ERROR', (f'--plant {kind} caught by none of {" ".join(EXPECTED[kind])}, and {" ".join(errors)} '
+                              'read ERROR: the rig failed, the control shows nothing either way')
     return key, 'FAILED', f'--plant {kind} caught by none of {" ".join(EXPECTED[kind])}: the course does not see it'
 
 
@@ -648,7 +721,7 @@ def judge(name, rdir, rep, waiting=None):
     lines = Lines()
     judge_pins(f, lines)
     for key, verdict, detail in lines.lines:
-        rep.put(key, 'INFO', f'(under --plant {kind}) {verdict}: {cc.flat(detail)}')
+        rep.put(key, 'ERROR' if verdict == 'ERROR' else 'INFO', f'(under --plant {kind}) {verdict}: {cc.flat(detail)}')
     out.put(*judge_control(kind, lines))
 
 

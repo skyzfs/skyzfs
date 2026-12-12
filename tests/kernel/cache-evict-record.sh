@@ -214,11 +214,16 @@ evict_share() {
 }
 # Up to EVICT_FIRST_S for cache_since_cut to be within the share: a new
 # state names every region until its first cut is committed. The second
-# it took, or none, goes to work.tsv (first).
+# it took, or none, goes to work.tsv (first). The limit is of the time
+# gone, not of the reads: each status is given at most the time left
+# (10 s at most), and a read that returns past the limit is not taken.
 evict_first_commit() {
-    local _i st share since t0=$SECONDS
-    for _i in $(seq 1 $((EVICT_FIRST_S * 2))); do
-        st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+    local st share since t0=$SECONDS left
+    while :; do
+        left=$((EVICT_FIRST_S - (SECONDS - t0)))
+        [ "$left" -gt 0 ] || break
+        st=$(timeout "$((left < 10 ? left : 10))" "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+        [ $((SECONDS - t0)) -lt "$EVICT_FIRST_S" ] || break
         share=$(evict_share <<< "$st")
         since=$(sed -n 's/^cache_since_cut //p' <<< "$st" | head -n 1)
         if [ -n "$share" ] && [ -n "$since" ] && [ "$since" -le "$share" ]; then

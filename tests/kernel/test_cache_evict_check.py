@@ -9,7 +9,9 @@ fallback entered, the since-cut regions over the share, a hold for
 free space with room, a fall to 90 % with no pass counted or nothing
 evicted, no fall at all, a file that reads back changed, a scrub with
 errors, a writer held), a file the course did not leave reads ERROR,
-and the control reads CAUGHT, missed or WAITING as it should. The pins
+and the control reads CAUGHT, missed, ERROR (a rig that failed under
+the plant) or WAITING as it should. Every share is bound.txt's: a poll
+or status that reports a larger bound relaxes no pin. The pins
 moved to chold (held_by_bound, the held write's age, the hold of the
 bound's length, the plant no-wake) are shown not to be judged here.
 No kernel, no daemon.
@@ -111,9 +113,9 @@ class Course:
         with open(os.path.join(self.e, fn), 'w') as fh:
             fh.write(text)
 
-    def fields(self, image, hold='none', held=0, age=0, past=0, since=None, state='serving'):
-        f = {'state': state, 'cache_bound': BOUND, 'cache_used_image': image, 'cache_used_copies': 0,
-             'cache_used_state': STATE, 'cache_overshoot': max(image + STATE - BOUND, 0),
+    def fields(self, image, hold='none', held=0, age=0, past=0, since=None, state='serving', bound=BOUND):
+        f = {'state': state, 'cache_bound': bound, 'cache_used_image': image, 'cache_used_copies': 0,
+             'cache_used_state': STATE, 'cache_overshoot': max(image + STATE - bound, 0),
              'cache_overshoot_max': 0, 'cache_past_bound': past, 'cache_hold': hold, 'cache_writes_held': held,
              'cache_writes_held_max': self.held_max, 'cache_held_oldest_ms': age,
              'cache_since_cut': SHARE // 3 if since is None else since, 'cache_evictable': 8 * MIB,
@@ -250,6 +252,18 @@ class Planted(unittest.TestCase):
                              'stall\tnone\nrescued\tno\n')
         self.assertEqual(self.verdict('workload'), 'FAILED')
 
+    def test_the_writer_could_not_make_its_file_is_the_rigs(self):
+        # Exit 5: `head -c ... /dev/urandom > tmp` failed, the rig's, never a verdict on the daemon.
+        self.c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t0\nrc\t5\nended\tyes\nseconds\t1\n'
+                             f'stall\tnone\nrescued\tno\nfirst\t4\nstart_ms\t{T0 + 500}\n')
+        got, rep = self.c.lines()
+        self.assertEqual(got['workload'], 'ERROR')
+        self.assertEqual(rep.rc, 2)
+        # Exit 4 (zpool sync failed) stays a verdict.
+        self.c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{BOUND}\nrc\t4\nended\tyes\nseconds\t1\n'
+                             f'stall\tnone\nrescued\tno\nfirst\t4\nstart_ms\t{T0 + 500}\n')
+        self.assertEqual(self.verdict('workload'), 'FAILED')
+
     def test_the_writer_wrote_less(self):
         self.c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{BOUND}\nrc\t0\nended\tyes\nseconds\t20\n'
                              'stall\tnone\nrescued\tno\n')
@@ -294,6 +308,21 @@ class Planted(unittest.TestCase):
         self.c.edit_rows(4, cache_used_copies=BOUND)
         self.assertEqual(self.verdict('used_bound'), 'FAILED')
 
+    def test_a_poll_past_the_bound_that_reports_a_larger_bound(self):
+        # The daemon reports twice the bound at one poll, and used there is 10 MiB over bound.txt: the poll's own
+        # cache_bound must not relax the pin.
+        self.c.edit_rows(4, cache_bound=2 * BOUND, cache_used_image=BOUND + 10 * MIB - STATE)
+        got, rep = self.c.lines()
+        self.assertEqual(got['used_bound'], 'FAILED')
+        line = [ln for ln in rep.lines if ln.startswith('used_bound\t')][0]
+        self.assertIn(f'used {BOUND + 10 * MIB}, {10 * MIB} over', line)
+
+    def test_a_poll_that_reports_another_bound(self):
+        self.c.edit_rows(2, cache_bound=BOUND + 4096)
+        got, rep = self.c.lines()
+        self.assertEqual(got['used_bound'], 'FAILED')
+        self.assertIn(f'cache_bound not {BOUND}', [ln for ln in rep.lines if ln.startswith('used_bound\t')][0])
+
     def test_the_overshoot_at_rest(self):
         self.c.status('rest', image=SHARE * 89 // 100)
         with open(os.path.join(self.c.e, 'status-rest.txt')) as fh:
@@ -305,13 +334,31 @@ class Planted(unittest.TestCase):
         self.c.edit_rows(6, cache_past_bound=1)
         self.assertEqual(self.verdict('past_bound'), 'FAILED')
 
+    def test_the_fallback_entered_seen_only_at_rest(self):
+        # cache_past_bound counts from serve's start: a fallback after the poll's last read shows only at rest.
+        for label in ('rest', 'end'):
+            c = Course()
+            c.status(label, image=SHARE * 89 // 100, past=1)
+            self.assertEqual(c.lines()[0]['past_bound'], 'FAILED', label)
+            c.done()
+
     def test_the_since_cut_regions_over_the_share(self):
         self.c.edit_rows(3, cache_since_cut=SHARE + 4 * MIB)
         self.assertEqual(self.verdict('since_cut'), 'FAILED')
 
+    def test_the_since_cut_regions_over_the_share_with_a_larger_bound_reported(self):
+        # Over the share of bound.txt, under the share of the doubled bound the poll reports.
+        self.c.edit_rows(3, cache_bound=2 * BOUND, cache_since_cut=SHARE + 4 * MIB)
+        self.assertEqual(self.verdict('since_cut'), 'FAILED')
+
     def test_the_since_cut_regions_over_the_share_before_the_writer_are_not_judged(self):
         self.assertEqual(self.c.pre['cache_since_cut'], SIZE)
-        self.assertEqual(self.verdict('since_cut'), 'ok')
+        got, rep = self.c.lines()
+        self.assertEqual(got['since_cut'], 'ok')
+        # The most it gives is of the polls it judged, not the pre-writer poll's SIZE.
+        line = [ln for ln in rep.lines if ln.startswith('since_cut\t')][0]
+        self.assertIn(f'at most {SHARE // 3}', line)
+        self.assertNotIn(str(SIZE), line)
 
     def test_no_first_commit(self):
         with open(os.path.join(self.c.e, 'work.tsv')) as fh:
@@ -349,6 +396,18 @@ class Planted(unittest.TestCase):
         self.c.edit_rows(5, cache_hold='bound')
         self.c.edit_rows(2, cache_hold='bound')
         self.assertEqual(self.verdict('hold_held'), 'FAILED')
+
+    def test_the_counters_seen_only_in_the_works_or_s0s_status_are_built(self):
+        # Zeroes in status-work.txt (or s0) and the keys nowhere else: built and wrong, not WAITING.
+        for label in ('work', 's0'):
+            c = Course()
+            with open(os.path.join(c.e, f'status-{label}.txt')) as fh:
+                t = fh.read()
+            c.w(f'status-{label}.txt', t + 'cache_evicted 0\ncache_passes 0\n')
+            got, rep = c.lines()
+            self.assertEqual((got['evicted'], got['passes']), ('FAILED', 'FAILED'), label)
+            self.assertEqual(rep.rc, 1)
+            c.done()
 
     def test_evicted_and_passes_built_and_wrong(self):
         c = Course(evict_keys=True)
@@ -415,12 +474,59 @@ class Planted(unittest.TestCase):
         self.c.write_poll()
         self.assertEqual(self.verdict('pass_90', {}), 'ERROR')
 
+    def test_a_fall_read_against_a_larger_bound_reported(self):
+        # From row 3 on the image stays at 96 % of bound.txt's share; row 4 reports twice the bound, under whose
+        # share 96 % would read as a fall with the pass counted. Against bound.txt there is no fall.
+        self.keyed()
+        for i in range(4, len(self.c.rows)):
+            self.c.rows[i]['cache_used_image'] = SHARE * 96 // 100
+        self.c.rows[4]['cache_bound'] = 2 * BOUND
+        self.c.write_poll()
+        self.assertEqual(self.verdict('pass_90', {}), 'FAILED')
+
     def test_without_the_counters_pass_90_waits_and_is_never_a_pass(self):
         self.assertEqual(self.verdict('pass_90'), 'WAITING')
         self.assertEqual(self.verdict('pass_90', {}), 'FAILED')
 
+    def test_without_the_counters_the_image_never_above_90_is_the_rigs(self):
+        # The ERROR comes before the wait: a run that never took the image near the share cannot read WAITING.
+        for r in self.c.rows:
+            r['cache_used_image'] = SHARE // 2
+        self.c.write_poll()
+        got, rep = self.c.lines()
+        self.assertEqual(got['pass_90'], 'ERROR')
+        self.assertEqual(rep.rc, 2)
+
+    def test_the_fall_from_above_90_is_said_with_no_counter(self):
+        got, rep = self.c.lines()
+        line = [ln for ln in rep.lines if ln.startswith('fell_90\t')][0]
+        self.assertEqual(got['fell_90'], 'INFO')
+        # Row 3 is at 96 %, row 4 at 88 %.
+        self.assertIn(f'fell from {SHARE * 96 // 100} at {self.c.rows[3]["ms"]}', line)
+        self.assertIn(f'to {SHARE * 88 // 100} at {self.c.rows[4]["ms"]}', line)
+        for i in range(4, len(self.c.rows)):
+            self.c.rows[i]['cache_used_image'] = SHARE * 96 // 100
+        self.c.write_poll()
+        _, rep = self.c.lines()
+        self.assertIn('no later poll saw it at or under 90 %',
+                      [ln for ln in rep.lines if ln.startswith('fell_90\t')][0])
+        for r in self.c.rows:
+            r['cache_used_image'] = SHARE // 2
+        self.c.write_poll()
+        _, rep = self.c.lines()
+        self.assertIn('never above 90 %', [ln for ln in rep.lines if ln.startswith('fell_90\t')][0])
+
     def test_at_rest_over_95(self):
         self.c.status('rest', image=SHARE * 97 // 100)
+        self.assertEqual(self.verdict('pass_end_95'), 'FAILED')
+
+    def test_at_rest_over_95_with_a_larger_bound_reported(self):
+        # 97 % of bound.txt's share is under 95 % of the share of the doubled bound the status reports.
+        self.c.status('rest', image=SHARE * 97 // 100, bound=2 * BOUND)
+        self.assertEqual(self.verdict('pass_end_95'), 'FAILED')
+
+    def test_at_rest_another_bound_reported(self):
+        self.c.status('rest', image=SHARE * 89 // 100, bound=BOUND + 4096)
         self.assertEqual(self.verdict('pass_end_95'), 'FAILED')
 
     def test_a_poll_that_says_failed(self):
@@ -465,7 +571,7 @@ class Controls(unittest.TestCase):
             c.rows.append(c.row(t + 1000 * k, image=SHARE * 99 // 100, hold='bound', held=5, age=1000 * k))
         c.write_poll()
         c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t{BOUND}\nrc\t0\nended\tyes\nseconds\t300\nstall\t60\n'
-                        'rescued\tyes\n')
+                        f'rescued\tyes\nfirst\t4\nstart_ms\t{T0 + 500}\n')
         c.status('rest', image=SHARE * 99 // 100)
         return c
 
@@ -477,6 +583,28 @@ class Controls(unittest.TestCase):
         self.assertTrue(all(v == 'INFO' for k, v in got.items() if k != 'ctl_no_evict'))
         got, _ = c.lines()
         self.assertEqual(got['ctl_no_evict'], 'FAILED')
+        c.done()
+
+    def test_the_rigs_writer_failing_is_no_catch(self):
+        # A planted run whose writer could not make its file (exit 5), nothing written, nothing held: not CAUGHT
+        # by workload but the rig's error, exit 2, and the pin's ERROR stays ERROR under the plant.
+        c = Course('cevictne', evict_keys=True)
+        c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t0\nrc\t5\nended\tyes\nseconds\t1\nstall\tnone\n'
+                        f'rescued\tno\nfirst\t4\nstart_ms\t{T0 + 500}\n')
+        got, rep = c.lines(waiting={})
+        self.assertEqual((got['ctl_no_evict'], got['workload'], rep.rc), ('ERROR', 'ERROR', 2))
+        got, rep = c.lines()
+        self.assertEqual((got['ctl_no_evict'], rep.rc), ('ERROR', 2))
+        c.done()
+
+    def test_a_plant_caught_only_by_a_pin_outside_expected_is_not_caught(self):
+        c = Course('cevictne', evict_keys=True)
+        c.w('scrub.rc', '1\n')
+        c.w('writer.err', 'cp: error writing: Input/output error\n')
+        got, rep = c.lines(waiting={})
+        for k in ('scrub', 'writer_err'):
+            self.assertNotIn(k, ec.EXPECTED['no-evict'])
+        self.assertEqual((got['ctl_no_evict'], rep.rc), ('FAILED', 1))
         c.done()
 
     def test_a_plant_not_caught(self):

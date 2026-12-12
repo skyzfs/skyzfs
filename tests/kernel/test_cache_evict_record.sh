@@ -146,19 +146,27 @@ is "... and the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $
 share=$( (src; CDIR=$T; echo $((512 << 20)) > "$T/size.txt"
           printf 'cache_bound %s\ncache_used_state %s\n' $((340 << 20)) $((3 << 20)) | evict_share) )
 is "the share: the bound less the copies' bound (256 MiB at least) and the state" "$share" $((81 << 20))
-first_with() { # READS-UNTIL-UNDER FIRST_S
+# The stub sleep moves the shell's clock on by 10 s (SECONDS), so that the
+# limit is of the time gone and a real second's tick changes nothing.
+first_with() { # READS-UNTIL-UNDER FIRST_S [STATUS-DELAY-S]
     rm -f "$T/reads"
     cat > "$T/st-skyzfsd" <<EOF2
 #!/bin/bash
 echo x >> "$T/reads"; n=\$(wc -l < "$T/reads")
+sleep ${3:-0}
 printf 'cache_bound %s\ncache_used_state %s\n' $((340 << 20)) $((3 << 20))
 if [ "\$n" -ge $1 ]; then echo "cache_since_cut 4194304"; else echo "cache_since_cut 536870912"; fi
 EOF2
     chmod +x "$T/st-skyzfsd"
-    (src; CDIR=$T; SKYZFSD=$T/st-skyzfsd; VOL=v; RUN=r; EVICT_FIRST_S=$2; sleep() { :; }; evict_first_commit)
+    (src; CDIR=$T; SKYZFSD=$T/st-skyzfsd; VOL=v; RUN=r; EVICT_FIRST_S=$2
+     sleep() { SECONDS=$((SECONDS + 10)); }; evict_first_commit)
 }
-is "the first commit seen once cache_since_cut is within the share" "$(first_with 3 10)|$(wc -l < "$T/reads")" "0|3"
-is "... none where it never is" "$(first_with 99 2)|$(wc -l < "$T/reads")" "none|4"
+is "the first commit seen once cache_since_cut is within the share" "$(first_with 3 100)|$(wc -l < "$T/reads")" "20|3"
+is "... none where it never is, the limit of the time gone" "$(first_with 99 25)|$(wc -l < "$T/reads")" "none|3"
+is "... a status slower than the time left is cut there, and its read not taken" \
+    "$(first_with 1 1 3)|$(wc -l < "$T/reads")" "none|1"
+is "... each status given the time left, 10 s at most" \
+    "$(body_of evict_first_commit | grep -c 'timeout "\$((left < 10 ? left : 10))" "\$SKYZFSD" status')" 1
 is "the writer waits for the first commit, and a missing one is a verdict" \
     "$(order_of evict_work '^    (first=\$\(evict_first_commit\)|\[ "\$first" != none \] \|\| cache_verdict first_commit|start_ms=|\( w=0)')" \
     'first=$(evict_first_commit) [ start_ms=$(evict_now) ( '
