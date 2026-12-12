@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -85,7 +86,7 @@ class Run:
         self.root = tempfile.mkdtemp()
         self.cdir = os.path.join(self.root, 't')
         os.mkdir(self.cdir)
-        status = {'state': 'serving', 'depth': '256' if kind == 'sized' else '4', 'cache_volume': '1',
+        status = {'state': 'serving', 'depth': '256' if kind == 'sized' else '1', 'cache_volume': '1',
                   'cache_bound': str(BOUND), 'cache_used_image': str(800 << 20), 'cache_used_state': str(STATE),
                   'cache_since_cut': str(64 << 20)}
         self.files = {
@@ -102,7 +103,6 @@ class Run:
                 f'{ms}\t1 {256 if ms >= HELD else 3}\t{iostat_row(2, 700 if ms >= HELD else 5)}\n'
                 for ms in range(DOWN, UP, 1000)),
             'reads.tsv': ''.join(f'{b}\t{e}\n' for b, e in steady_reads(DOWN - 1000, UP + 10000)),
-            'writers.txt': 'writers\t4\nio\tbuffered\ndirect\tstandard\n',
             'reader.rc': '0\n', 'reader.err': '', 'reader-stop.tsv': f'stop_ms\t{UP + 8000}\n',
             'work.tsv': 'rc\t0 0 0 0\nended\tyes\nseconds\t4\nwritten\t1073741824\n',
             'sync.tsv': 'rc\t0\nseconds\t1\nlimit\t300\n',
@@ -316,11 +316,6 @@ class TestPins(unittest.TestCase):
         r.set('queue.tsv', 'ms\tinflight\tiostat\n')
         self.assertEqual(verdict(r.judge(), 'reached'), 'INFO')
 
-    def test_the_figures_say_the_writers(self):
-        got = Run().judge()
-        self.assertIn('writers 4 buffered (direct standard)', got['figures'][1])
-        self.assertIn('writers unread', Run().drop('writers.txt').judge()['figures'][1])
-
     def test_no_reader_stop_is_the_rigs(self):
         got = Run().drop('reader-stop.tsv').judge()
         self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
@@ -424,7 +419,7 @@ class TestPins(unittest.TestCase):
 class TestControl(unittest.TestCase):
     def ctl_run(self):
         r = Run('forced')
-        r.polls(held_rows(n_held=4, depth='4'))
+        r.polls(held_rows(n_held=1, depth='1'))
         reads = [x for x in steady_reads(DOWN - 1000, UP + 10000) if not HELD <= x[0] < UP + 4000]
         reads.append((HELD + 100, UP + 4100))
         return r.reads(sorted(reads))
@@ -434,14 +429,14 @@ class TestControl(unittest.TestCase):
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ok')
         self.assertEqual(verdict(got, 'reads_go_on'), 'INFO')
         self.assertEqual(verdict(got, 'depth'), 'INFO')
-        self.assertIn('(under --depth 4) ok: depth 4', got['depth'][1])
+        self.assertIn('(under --depth 1) ok: depth 1', got['depth'][1])
 
     def test_the_control_not_caught_fails(self):
-        got = Run('forced').polls(held_rows(n_held=4, depth='4')).judge('chtagsc')
+        got = Run('forced').polls(held_rows(n_held=1, depth='1')).judge('chtagsc')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'FAILED')
 
     def test_the_control_with_the_rigs_error_shows_nothing(self):
-        got = Run('forced').polls(held_rows(n_held=4, depth='4')).set('reader.rc', '1\n').judge('chtagsc')
+        got = Run('forced').polls(held_rows(n_held=1, depth='1')).set('reader.rc', '1\n').judge('chtagsc')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
         self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
 
@@ -449,19 +444,33 @@ class TestControl(unittest.TestCase):
         """The control's run with the stall of ctl_run and the polls ROWS."""
         return self.ctl_run().polls(rows).set('queue.tsv', 'ms\tinflight\tiostat\n')
 
+    def at4(self, r):
+        """R served at depth 4: the rule for a control deeper than one tag (CTL_DEPTH patched to 4)."""
+        return r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 1', 'depth 4'))
+
+    @mock.patch.object(ct, 'CTL_DEPTH', 4)
     def test_a_stall_with_the_tags_not_all_held_is_no_catch(self):
-        # Review B1: held 2 at depth 4, a 3.5 s stall.
-        got = self.stalled(held_rows(n_held=2, depth='4')).judge('chtagsc')
+        # Review B1: held 2 at depth 4, a 3.5 s stall (runs 48977096125, 48992858259 held 2 at 4).
+        got = self.at4(self.stalled(held_rows(n_held=2, depth='4'))).judge('chtagsc')
+        self.assertEqual(verdict(got, 'depth'), 'INFO')
+        self.assertIn('ok: depth 4', got['depth'][1])
         self.assertEqual(verdict(got, 'reached'), 'INFO')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
         self.assertIn('never took every tag', got['ctl_small_depth'][1])
-        self.assertEqual(self.stalled(held_rows(n_held=2, depth='4')).main('chtagsc'), 2)
+
+    def test_a_hold_with_no_write_held_in_it_is_no_catch(self):
+        # At depth 1: the hold's own polls hold none, a stall.
+        def run():
+            return self.stalled(held_rows(n_held=0, depth='1'))
+        got = run().judge('chtagsc')
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
+        self.assertEqual(run().main('chtagsc'), 2)
 
     def test_a_stall_at_a_depth_the_daemon_chose_is_no_catch(self):
         # Review B1 and Codex r4897840846: the daemon ignored --depth, served at 256.
         def run():
             r = self.stalled(held_rows(n_held=256, depth='256'))
-            return r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 4', 'depth 256'))
+            return r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 1', 'depth 256'))
         got = run().judge('chtagsc')
         self.assertIn('FAILED', got['depth'][1])
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
@@ -470,30 +479,32 @@ class TestControl(unittest.TestCase):
 
     def test_a_stall_from_a_fetch_wait_is_no_catch(self):
         # Review B1: the reads waited for the store, not for a tag.
-        rows = held_rows(n_held=4, depth='4')
-        rows.insert(4, poll_row(HELD + 1000, depth='4', cache_reads_waiting='1', cache_hold='bound',
-                                cache_writes_held='4', cache_writes_held_max='4'))
+        rows = held_rows(n_held=1, depth='1')
+        rows.insert(4, poll_row(HELD + 1000, depth='1', cache_reads_waiting='1', cache_hold='bound',
+                                cache_writes_held='1', cache_writes_held_max='1'))
         got = self.stalled(rows).judge('chtagsc')
         self.assertEqual(verdict(got, 'reads_local'), 'ERROR')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
 
+    @mock.patch.object(ct, 'CTL_DEPTH', 4)
     def test_a_most_held_from_before_the_hold_is_not_the_holds(self):
         # Codex r4897840927: serve 1's or an earlier maximum at the depth, 2 held in the hold.
         rows = held_rows(n_held=2, depth='4')
         rows[0] = poll_row(DOWN - 5000, depth='4', cache_writes_held_max='4')
-        got = self.stalled(rows).judge('chtagsc')
+        got = self.at4(self.stalled(rows)).judge('chtagsc')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
 
+    @mock.patch.object(ct, 'CTL_DEPTH', 4)
     def test_a_most_held_after_the_release_is_not_the_holds(self):
         # Codex r4897840927: a maximum at the depth seven seconds after the release.
         rows = held_rows(n_held=2, depth='4') + [poll_row(UP + 12000, depth='4', cache_writes_held_max='4')]
-        got = self.stalled(rows).judge('chtagsc')
+        got = self.at4(self.stalled(rows)).judge('chtagsc')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
 
     def test_a_reader_stopped_before_the_release_is_no_catch(self):
         # Review B2 and Codex r4897840749: the reads end at UP + 1 s, the release poll is at UP + 5 s.
         def run():
-            r = Run('forced').polls(held_rows(n_held=4, depth='4'))
+            r = Run('forced').polls(held_rows(n_held=1, depth='1'))
             return r.reads(steady_reads(DOWN - 1000, UP + 1000)).set('reader-stop.tsv', f'stop_ms\t{UP + 1000}\n')
         got = run().judge('chtagsc')
         self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
@@ -516,22 +527,21 @@ class TestControl(unittest.TestCase):
         self.assertEqual(verdict(got, 'workload'), 'INFO')
         self.assertEqual(verdict(got, 'reads_go_on'), 'INFO')
 
+    @mock.patch.object(ct, 'CTL_DEPTH', 4)
     def test_the_controls_case_not_reached_and_no_stall_is_the_rigs(self):
-        def run():
-            return Run('forced').polls(held_rows(n_held=2, depth='4')).set('queue.tsv', 'ms\tinflight\tiostat\n')
-        got = run().judge('chtagsc')
+        r = Run('forced').polls(held_rows(n_held=2, depth='4')).set('queue.tsv', 'ms\tinflight\tiostat\n')
+        got = self.at4(r).judge('chtagsc')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
         self.assertIn('never took every tag', got['ctl_small_depth'][1])
-        self.assertEqual(run().main('chtagsc'), 2)
 
     def test_the_controls_case_reached_and_no_stall_fails(self):
-        r = Run('forced').polls(held_rows(n_held=4, depth='4')).set('queue.tsv', 'ms\tinflight\tiostat\n')
+        r = Run('forced').polls(held_rows(n_held=1, depth='1')).set('queue.tsv', 'ms\tinflight\tiostat\n')
         got = r.judge('chtagsc')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'FAILED')
 
-    def test_the_controls_depth_is_4(self):
+    def test_the_controls_depth_is_1(self):
         r = self.ctl_run()
-        r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 4', 'depth 256'))
+        r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 1', 'depth 256'))
         got = r.judge('chtagsc')
         self.assertIn('FAILED', got['depth'][1])
 

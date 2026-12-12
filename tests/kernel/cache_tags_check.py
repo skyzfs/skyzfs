@@ -70,9 +70,7 @@ in ms, the same clock) are judged in the hold.
   reads do not cover the hold, and a gap there is the rig's.
 - reads (INFO): the reads in the hold: count, p50, p99 and most latency,
   the longest gap, and the first stack reader-stack.txt kept.
-- figures (INFO): the writers (writers.txt: how many, buffered or
-  direct, the dataset's `direct`), the depth, the most writes held in the
-  hold, the most writes ZFS
+- figures (INFO): the depth, cache_writes_held_max, the most writes ZFS
   had active and pending in the hold, the device's most inflight writes,
   the hold's length, the bound, the share, the most used and since-cut.
 - workload: the writers ended within their limit after the store came
@@ -89,9 +87,9 @@ in ms, the same clock) are judged in the hold.
 - rescue (INFO, where the course was lost): the rescue's serve.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
-The control (chtagsc, `serve --depth CTL_DEPTH`, with cache-tags-record.sh's
-CT_CTL_WRITERS writers copying with O_DIRECT, so that every writer has a
-write held once the bound holds): the same pins are
+The control (chtagsc, `serve --depth CTL_DEPTH`, 1: one held write takes
+the only tag; deeper controls were never filled, see cache-tags-record.sh):
+the same pins are
 judged and each is written as INFO, but an ERROR stays ERROR, a WAITING
 stays WAITING, and a FAILED of the volume, the data or the pool
 (INTEGRITY, course_*) stays FAILED. The line ctl_small_depth (review of
@@ -136,7 +134,7 @@ CTL = {'forced': 'ctl_small_depth'}
 EXPECTED = {'forced': ('reads_go_on',)}
 # --- The daemon's figures (#259). Fix them here and in
 # cache-tags-record.sh together. ---
-CTL_DEPTH = 4
+CTL_DEPTH = 1
 # The pins whose FAILED the control keeps (judge_control's rewrite).
 INTEGRITY = ('not_failed', 'pool_clean', 'digests', 'scrub', 'pool_clean_read')
 DEPTH_FLOOR, DEPTH_CAP, MAX_ACTIVE_DEFAULT = 64, 256, 1000
@@ -549,9 +547,7 @@ def figures(rows, f, bound, size, depth):
     since = [number(r.get('cache_since_cut')) for r in rows if number(r.get('cache_since_cut')) is not None]
     st = f.status('s2') or {}
     share = share_of(bound, number(st.get('cache_used_state')) or 0, size)
-    w = f.table('writers.txt') or {}
     return 'figures', 'INFO', (
-        f'writers {w.get("writers", "unread")} {w.get("io", "unread")} (direct {w.get("direct", "unread")}); '
         f'depth {depth}; the most writes held in the hold {"unread" if held is None else held}; in the hold '
         f'ZFS\'s writes active '
         f'{most(2)}, pending {most(3)}, the device\'s inflight writes {most(1)}; the hold '

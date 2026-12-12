@@ -52,7 +52,7 @@ is "another course is not refused" \
          . "$SCRIPT" 2>/dev/null; echo ran))" "ran"
 is "the control's depth is the check's" "$( (src; echo "$CT_DEPTH_OPT $CT_CTL_DEPTH") )" \
     "--depth $(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_tags_check as c; print(c.CTL_DEPTH)' "$HERE")"
-is "the control's depth is 4 (the lead's ruling on #260: 16 held at most 6)" "$( (src; echo "$CT_CTL_DEPTH") )" 4
+is "the control's depth is 1: one held write takes every tag (#260: 16 held 6, 4 held 2)" "$( (src; echo "$CT_CTL_DEPTH") )" 1
 
 # The poller's row.
 row=$( (src; CT_KEYS="state cache_hold depth cache_bound"
@@ -206,17 +206,12 @@ release_with 100000
 is "no release in the time: none" "$(sed -n 's/^released_ms\t//p' "$T/l/release.tsv")" none
 
 # The writers: new files up to their share of CT_WRITE_MB, then their end.
-writers_with() { # WRITE_MB STOP-AT-ONCE [KIND]
+writers_with() { # WRITE_MB STOP-AT-ONCE
     rm -rf "${T:?}/w"; mkdir -p "$T/w/mnt" "$T/w/c"
     (
         src
         CDIR=$T/w/c; MNT=$T/w/mnt; WORK=$T/w; POOL=skzcut; CT_FILE_MB=1; CT_WRITE_MB=$1; CT_END_S=20
-        ct_writers_for "${3:-sized}"
         z() { local a=("$@"); [ "${a[1]} ${a[2]}" != "zfs create" ] || mkdir -p "$MNT/${a[-1]#skzcut/}"; }
-        # dd as the direct writers call it, logged, copying as cp would
-        # (O_DIRECT itself needs a file system that has it: the rig's).
-        dd() { local a i o; echo "$*" >> "$T/w/dd.log"
-               for a; do case $a in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; esac; done; cp "$i" "$o"; }
         cache_verdict() { echo "$1" > "$T/w/c/verdict"; }
         ct_writers_start
         if [ "$2" = yes ]; then
@@ -238,22 +233,6 @@ is "... work.tsv: each ended 0, the bytes written" \
     "$(sed -n 's/^rc\t//p; s/^ended\t//p; s/^written\t//p' "$T/w/c/work.tsv" | tr '\n' '|')" "0 0 0 0|yes|8388608|"
 is "... a digest is the file's" \
     "$(head -n 1 "$T/w/c/writers-files.tsv" | { IFS=$'\t' read -r n d; [ "$(sha256sum < "$T/w/mnt/$n" | cut -d' ' -f1)" = "$d" ] && echo same; })" same
-is "... buffered: no dd" "$([ -e "$T/w/dd.log" ] && echo dd || echo cp) $(tr '\n\t' '  ' < "$T/w/c/writers.txt")" \
-    "cp writers 4 io buffered direct - "
-writers_with 16 no forced
-is "the control's writers: eight, each 2 files of its 2 MiB share, all digested" \
-    "$(find "$T/w/mnt/w" -type f | wc -l) $(wc -l < "$T/w/c/writers-files.tsv") $(sed -n 's/^writers\t//p' "$T/w/c/writers.txt")" "16 16 8"
-is "... each file written with O_DIRECT, 1 MiB at a time" \
-    "$(grep -c 'bs=1M oflag=direct' "$T/w/dd.log") $(sed -n 's/^io\t//p' "$T/w/c/writers.txt")" "16 direct"
-is "... and read back as written" \
-    "$(while IFS=$'\t' read -r n d; do [ "$(sha256sum < "$T/w/mnt/$n" | cut -d' ' -f1)" = "$d" ] || echo bad; done < "$T/w/c/writers-files.tsv" | wc -l)" 0
-is "the writers by kind: the control's, then the sized course's again" \
-    "$( (src; CDIR=$T/w/c; ct_writers_for forced; echo "$CT_WRITERS $CT_WRITE_IO"; ct_writers_for sized; echo "$CT_WRITERS $CT_WRITE_IO") | tr '\n' ' ')" \
-    "8 direct 4 buffered "
-is "more direct writers than the control's tags" "$( (src; [ "$CT_CTL_WRITERS" -gt "$CT_CTL_DEPTH" ] && echo more) )" more
-is "only the writers' files may be direct (not cold.bin, not the ballast)" "$(grep -c 'ct_file .*"\$CT_WRITE_IO"' "$SCRIPT")" 1
-is "the course sets its writers by kind before serve 1" \
-    "$(order_of ct_course 'ct_writers_for "\$kind"|serve_start 1')" "ct_writers_for serve_start "
 writers_with 100000 yes
 is "writers asked to stop end" "$(cat "$T/w/c/end") $(sed -n 's/^ended\t//p' "$T/w/c/work.tsv")" "end 0 yes"
 # A writer held (cp that does not return) past CT_END_S: lost.

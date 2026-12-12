@@ -97,8 +97,8 @@ name: skyzfs-cache-rig
 # at the depth the daemon sizes (256), no read takes 2 s and no 2 s pass
 # with no read ending while writes are held. Whether ZFS had more writes
 # outstanding than the depth is said (`reached`, INFO when not), not
-# forced. chtagsc (`serve --depth 4`, eight writers with O_DIRECT so that
-# every tag is held) must be caught, and is the rig's
+# forced. chtagsc (`serve --depth 1`: one held write takes the only
+# tag) must be caught, and is the rig's
 # ERROR where its held writes never took every tag. Postgres under tpcb
 # is not here: that leg is in G2's exit run.
 #
