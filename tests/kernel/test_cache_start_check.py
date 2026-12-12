@@ -89,6 +89,12 @@ class Course:
         w('a-read.rc', '0\n')
         self.polls(['not_told'] * 10)
         w('c-moved.rc', '0\n')
+        w('status-w-start.txt', status(lease='none', upload_eviction='not_told'))
+        w('w.tsv', 'want_mb\t128\nrc\t0\nseconds\t9\n')
+        w('status-w-after.txt', status(lease='none', upload_eviction='not_told', cache_past_bound=7,
+                                       cache_overshoot_max=3 * MIB, cache_used_image=SHARE * 2, cache_bound=BOUND,
+                                       cache_reserve=48 * MIB, cache_writes_held=0, cache_writes_held_max=0,
+                                       cache_hold='none'))
 
     def w(self, fn, text):
         with open(os.path.join(self.s, fn), 'w') as fh:
@@ -320,6 +326,45 @@ class Control(Base):
         self.c.w('plant.txt', f'missing {sc.PLANT}\n')
         got, rc, _ = self.got()
         self.assertEqual((got, rc), ({sc.CTL_KEY: 'WAITING'}, 0))
+
+
+class NoLeaseWrites(unittest.TestCase):
+    """w_no_lease is said, INFO, and cannot FAIL or ERROR on its figures (the lead's ruling on #269)."""
+
+    def test_said_with_the_figures(self):
+        for name in sc.COURSES:
+            c = Course(name)
+            lines, rc = c.lines()
+            self.assertEqual(lines['w_no_lease'][0], 'INFO', name)
+            d = lines['w_no_lease'][1]
+            for want in ('wrote 128 MiB', 'cache_past_bound 7', f'cache_reserve {48 * MIB}', 'cache_writes_held_max 0',
+                         'lease none', 'not judged'):
+                self.assertIn(want, d, name)
+            self.assertEqual(rc, 0, name)
+            c.done()
+
+    def test_no_figures_can_fail_or_error_it(self):
+        cases = [('w.tsv', None), ('status-w-after.txt', None), ('status-w-start.txt', None),
+                 ('w.tsv', 'want_mb\t128\nrc\t124\nseconds\t300\n'),
+                 ('status-w-after.txt', status(cache_writes_held=40, cache_writes_held_max=40, cache_hold='bound',
+                                               cache_past_bound=0, upload_eviction='allowed', lease='held')),
+                 ('status-w-after.txt', 'garbage\n\x00\n'), ('w.tsv', 'not a table')]
+        for name in sc.COURSES:
+            for fn, text in cases:
+                with self.subTest(name=name, fn=fn, text=text):
+                    c = Course(name)
+                    if text is None:
+                        c.drop(fn)
+                    else:
+                        c.w(fn, text)
+                    lines, rc = c.lines()
+                    self.assertEqual(lines['w_no_lease'][0], 'INFO')
+                    self.assertEqual(rc, 0, lines)
+                    self.assertNotIn('rig_error', lines)
+                    c.done()
+
+    def test_not_among_the_controls_pins(self):
+        self.assertNotIn('w_no_lease', sc.EXPECTED)
 
 
 class Wiring(unittest.TestCase):

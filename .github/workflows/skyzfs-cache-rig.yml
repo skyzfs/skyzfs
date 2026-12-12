@@ -133,6 +133,9 @@ name: skyzfs-cache-rig
 # MinIO is back; after node B commits onto head the restart must say
 # no_descent with the reason "no cut held". cstartc serves the restarts
 # with `--plant no-start-check` and must be CAUGHT by each of those pins.
+# A last restart with MinIO stopped writes twice its share to the device:
+# with no lease there is no check to come, and what the daemon did with
+# those writes is recorded (w_no_lease, INFO), not judged.
 # chtags, chtagsc, cevictne's take-over and ckevict's armed serves restart
 # with no cut as well and serve with that plant where the daemon offers it.
 #

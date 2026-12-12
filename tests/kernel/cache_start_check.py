@@ -48,6 +48,15 @@ The pins:
   cut's. FAILED otherwise.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
+Recorded, not judged (the lead's ruling on #269):
+- w_no_lease (INFO, in the course and the control alike, never FAILED or
+  ERROR, whatever its files say or lack): serve 5, started with the
+  store down, wrote twice its share (w.tsv). With no lease there is no
+  driver and no check to come, so #257's rule sends writes over the
+  bound into the fallback and the reserve by design; the line says what
+  the daemon did (W_SAID of status-w-after.txt, beside the lease and
+  eviction at serve 5's start) and promises nothing more.
+
 The control (cstartc, `--plant no-start-check` on serves 2 to 4): its
 pins are written INFO with their verdict under the plant, and
 ctl_start_check reads them: ERROR where a line is ERROR (the rig failed,
@@ -85,6 +94,9 @@ NO_CUT_WHY = 'no cut held'
 SERVES = (2, 3, 4)
 MIN_POLLS = 5
 CTL_KEY = 'ctl_start_check'
+# What w_no_lease says of serve 5 after its writes.
+W_SAID = ('lease', 'upload_eviction', 'cache_past_bound', 'cache_overshoot_max', 'cache_used_image', 'cache_bound',
+          'cache_reserve', 'cache_writes_held', 'cache_writes_held_max', 'cache_hold')
 # The pins that must each catch the plant.
 EXPECTED = ('a_allowed', 'a_evicts', 'b_after', 'c_no_descent')
 
@@ -266,6 +278,30 @@ def judge_no_descent(f):
     return pin, 'ok', f'serve 4 said no_descent {s} s on: {what}'
 
 
+def no_lease_writes(f):
+    """w_no_lease: INFO only, whatever the files say or lack (the lead's ruling on #269)."""
+    try:
+        w = f.table('w.tsv')
+        start = f.status('status-w-start.txt')
+        after = f.status('status-w-after.txt')
+        parts = []
+        if w is None:
+            parts.append('no w.tsv: the writes were not made')
+        else:
+            parts.append(f'wrote {w.get("want_mb", "?")} MiB, the writer ended {w.get("rc", "?")} '
+                         f'in {w.get("seconds", "?")} s')
+        if start is not None:
+            parts.append(f'at serve 5\'s start {said(start, "lease", "upload_eviction")}')
+        if after is None:
+            parts.append('no status-w-after.txt')
+        else:
+            parts.append('after: ' + said(after, *W_SAID))
+        detail = '; '.join(parts)
+    except Exception as e:  # noqa: BLE001 -- a record, never a verdict
+        detail = f'not read: {type(e).__name__}: {e}'
+    return 'w_no_lease', 'INFO', f'(recorded, not judged: no lease, no check to come) {detail}'
+
+
 def judge_pins(f, size, verdicts):
     lines = [judge_drained(f), judge_start(f, 'a_start', 2, True)]
     lines.append(judge_allowed(f, 'a', 'a_allowed', 2, 'with the store up'))
@@ -313,6 +349,7 @@ def judge(name, rdir, size, rep):
     if kind == 'plain':
         for line in lines:
             rep.put(*line)
+        rep.put(*no_lease_writes(f))
         return
     for key, verdict, detail in lines:
         if key.startswith('course_') or verdict == 'ERROR':
@@ -320,6 +357,7 @@ def judge(name, rdir, size, rep):
         else:
             rep.put(key, 'INFO', f'(under --plant {PLANT}) {verdict}: {cc.flat(detail)}')
     rep.put(*judge_control(lines))
+    rep.put(*no_lease_writes(f))
 
 
 def main():

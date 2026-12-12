@@ -108,6 +108,30 @@ is "... the row moved twice: taken again" "$(move_with 2 "$ROW_OK")" "0|3||"
 is "... three times: the rig's error" "$(move_with 3 "$ROW_OK")" "6|3||rig_error"
 is "... a row with no cut: a verdict and the rig's error" "$(move_with 0 "$(printf 'head\tabc\nrow\tnone')")" "||c_row|rig_error"
 
+# Case w's writes, against a fake dd: twice the share from the status at
+# serve 5's start, in MiB, at most the device less 8 MiB; whole blocks by
+# O_DIRECT from 4 MiB on with one flush; under its limit; w.tsv kept.
+writes_with() { # image-share-status-bound vdev-mb dd-rc
+    rm -rf "${T:?}/x"; mkdir -p "$T/x"
+    ( src; CDIR=$T/x; VDEV_MB=$2; DEV=/dev/fake; CS_W_S=7; echo $((VDEV_MB << 20)) > "$CDIR/size.txt"
+      eval "$(sed -n '/^ct_share() {$/,/^}$/p' "$HERE/cache-tags-record.sh")"
+      printf 'cache_bound %s\ncache_used_state %s\n' "$1" $((3 << 20)) > "$CDIR/status-w-start.txt"
+      DD=fakedd; fakedd() { echo "$*" > "$T/x/dd"; return "$RC"; }; RC=$3
+      lim() { echo "lim $1" > "$T/x/lim"; shift; "$@"; }
+      cs_writes )
+    echo "$(cat "$T/x/lim")|$(cat "$T/x/dd")|$(tr '\t\n' ': ' < "$T/x/w.tsv" | cut -d' ' -f1,2)"
+}
+B=$(( (256 << 20) + (3 << 20) + (64 << 20) ))
+is "case w: twice the share of 64 MiB, whole blocks by O_DIRECT from 4 MiB, one flush, under its limit" \
+    "$(writes_with "$B" 512 0)" \
+    "lim 7|if=/dev/urandom of=/dev/fake bs=1M seek=4 count=128 oflag=direct conv=fsync,notrunc status=none|want_mb:128 rc:0"
+is "... at most the device less 8 MiB" "$(writes_with $(( (256 << 20) + (3 << 20) + (900 << 20) )) 512 0 | cut -d'|' -f3)" \
+    "want_mb:504 rc:0"
+is "... no share in the status: the most" "$(writes_with 0 512 0 | cut -d'|' -f3)" "want_mb:504 rc:0"
+is "... a writer past its limit is kept as it ended, not the rig's error" "$(writes_with "$B" 512 124 | cut -d'|' -f3)" \
+    "want_mb:128 rc:124"
+is "... through GNU dd" "$(grep -c '"\$DD" if=/dev/urandom of="\$DEV"' "$SCRIPT")" 1
+
 # The course's steps against fakes.
 course_with() { # course help-file
     rm -rf "${T:?}/c"; mkdir -p "$T/c"; : > "$T/c/calls"
@@ -131,28 +155,29 @@ course_with() { # course help-file
       under_store() { c "store $1"; }
       cs_down_polls() { c polls; }
       cs_move_head() { c move; }
+      cs_writes() { c writes; }
       "rec_$1" )
 }
 printf '%s\n' 'usage: skyzfsd serve ...' '  [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]' > "$T/help-267"
 printf '%s\n' 'usage: skyzfsd serve ...' '  [--plant hold-error|no-fallback|no-evict|no-wake|punch-first]' > "$T/help-old"
 course_with cstart "$T/help-267"
-is "cstart: seed, D lowered, the volume, serve 1 to rest, then a, b and c, each restart with no plant" \
+is "cstart: seed, D lowered, the volume, serve 1 to rest, then a, b, c and w (the store down, writes, the store back), each restart with no plant" \
     "$(tr '\n' '|' < "$T/c/calls")" \
-    "seed|tune 16777216|create 16777216|serve 1 |import|zpool sync skzcut|export|drain drain-1.txt idle 1|stop 1|serve 2 |wait a upload_eviction allowed 60|read a-read|status a-after|stop 2|store down|serve 3 |polls|store up|wait b upload_eviction allowed 240|stop 3|move|serve 4 |wait c upload_state no_descent 60|"
+    "seed|tune 16777216|create 16777216|serve 1 |import|zpool sync skzcut|export|drain drain-1.txt idle 1|stop 1|serve 2 |wait a upload_eviction allowed 60|read a-read|status a-after|stop 2|store down|serve 3 |polls|store up|wait b upload_eviction allowed 240|stop 3|move|serve 4 |wait c upload_state no_descent 60|stop 4|store down|serve 5 |status w-start|writes|status w-after|store up|"
 is "... kind and plant recorded, the start plant as the help offers it" \
     "$(cat "$T/c/s/kind.txt" "$T/c/s/plant.txt" "$T/c/s/start-plant.txt" | tr '\n' ' ')" "plain none no-start-check "
 course_with cstartc "$T/help-267"
-is "cstartc: serves 2 to 4 under --plant no-start-check, serve 1 with none" \
+is "cstartc: serves 2 to 5 under --plant no-start-check, serve 1 with none" \
     "$(grep -E '^serve ' "$T/c/calls" | tr '\n' '|')" \
-    "serve 1 |serve 2 --plant no-start-check|serve 3 --plant no-start-check|serve 4 --plant no-start-check|"
+    "serve 1 |serve 2 --plant no-start-check|serve 3 --plant no-start-check|serve 4 --plant no-start-check|serve 5 --plant no-start-check|"
 is "... kind and plant recorded" "$(cat "$T/c/s/kind.txt" "$T/c/s/plant.txt" | tr '\n' ' ')" "planted no-start-check "
 course_with cstartc "$T/help-old"
 is "cstartc on a daemon that offers no such plant: recorded, nothing run" \
     "$(cat "$T/c/s/plant.txt")|$(tr '\n' '|' < "$T/c/calls")" "missing no-start-check|"
 course_with cstart "$T/help-old"
-is "cstart on such a daemon runs: the start check is the daemon's to have" "$(grep -c '^serve 4 $' "$T/c/calls")" 1
+is "cstart on such a daemon runs: the start check is the daemon's to have" "$(grep -c '^serve 5 $' "$T/c/calls")" 1
 is "the serves' logs and statuses kept beside the course's files" \
-    "$(grep -cE '^    (cs_keep [234]|cp "\$RDIR/serve-[234].log" "\$CDIR/")$' "$SCRIPT")" 6
+    "$(grep -cE '^    (cs_keep [2345]|cp "\$RDIR/serve-[2345].log" "\$CDIR/")$' "$SCRIPT")" 8
 is "the seed is ckevict's (every chunk of the base holds data), the volume chtags' create" \
     "$(grep -c '^    kev_seed$' "$SCRIPT")$(grep -c '^    ct_create "\$CS_EXTRA"$' "$SCRIPT")" 11
 is "the whole read is ckevict's reader, by O_DIRECT" "$(grep -c '^    kev_read a-read$' "$SCRIPT")" 1

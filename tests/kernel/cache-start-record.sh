@@ -33,10 +33,11 @@
 # daemon's help offers no such plant, cstartc records it (plant.txt) and
 # runs nothing: its control line waits.
 #
-# Not here: writes at the bound after such a restart. With the pool
+# Not pinned: writes at the bound after such a restart. With the pool
 # imported its cuts are checked, and a cut's check allows eviction as
 # before #267; writes past the bound with no lease (the store down from
-# the start, no check to come) are #257's rule, not the start check's.
+# the start, no check to come) are #257's rule, not the start check's:
+# case w records them as INFO.
 #
 # Each course:
 # 1. The seed (kev_seed): a pool on the complete volume cut-NAME whose
@@ -62,7 +63,17 @@
 # 6. Case c. Node B's row (c-row.txt) and its commit onto head guarded by
 #    it (c-moved.txt, c-moved.rc); serve 4 (cstartc: the plant); up to
 #    CS_CHECK_S for upload_state no_descent (c-wait.tsv, c-status.txt).
-#    Serve 4 is left serving for end().
+#    Serve 4 stopped with SIGTERM.
+# 7. Case w, recorded and not judged (INFO, the lead's ruling on #269):
+#    the store down, serve 5 (cstartc: the plant) starts with no lease;
+#    its status (status-w-start.txt), twice the image's share written to
+#    the device whole blocks at a time (cs_writes, w.tsv, w.err), its
+#    status (status-w-after.txt), the store back. Serve 5 is left serving
+#    for end(). With no lease there is no driver and no check to come, so
+#    #257's rule (NoCheck) sends writes over the bound into the fallback
+#    and the reserve by design: the check says what the daemon did (past
+#    the bound, the figures of the image and the reserve, writes held) and
+#    promises nothing more than the design.
 #
 # Its files are in DIR/s:
 # - kind.txt (plain or planted); plant.txt (none, no-start-check, or
@@ -75,6 +86,8 @@
 # - store.log, store.tsv; b-polls.tsv (ms, upload_eviction, lease,
 #   upload_state, one a read), b-wait.tsv, b-status.txt;
 # - c-row.txt, c-moved.txt, c-moved.rc, c-wait.tsv, c-status.txt;
+# - status-start-5.txt, serve-5.log, status-w-start.txt, w.tsv, w.err,
+#   status-w-after.txt;
 # - verdicts.tsv. A wait's file: `seconds N` (or none) and `limit L`.
 #
 # The names this file uses that cut-record.sh, cache-record.sh,
@@ -95,6 +108,8 @@ CS_POLL_S=1
 CS_RETRY_S=${CUT_CS_RETRY_S:-240}
 # After the whole read of case a, before its status.
 CS_SETTLE_S=${CUT_CS_SETTLE_S:-5}
+# Case w's writes, at most.
+CS_W_S=${CUT_CS_W_S:-300}
 for r in $RECS; do
     [[ " $CSTART_NAMED " == *" $r "* ]] || continue
     [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
@@ -169,7 +184,26 @@ cs_move_head() {
     mv "$RDIR/c-row.txt" "$RDIR/c-moved.txt" "$CDIR/"
     [ "$rc" = 0 ] || rig_error "node B's commit found the row moved three times in a row"
 }
-# COURSE: the course, with the plant its kind names on serves 2 to 4.
+# Case w's writes: twice the image's share (from status-w-start.txt, the
+# share as ct_share works it out), at most the device less 8 MiB, in
+# whole 1 MiB blocks by O_DIRECT from 4 MiB on (past the front labels and
+# the boot region), with one flush at the end; for up to CS_W_S. A whole
+# block written where it is absent fetches nothing (cache.rs: a write
+# marks its absent blocks present), so the store down holds no write for
+# a fetch. The pool is not imported again after case c: what it holds is
+# not read. w.tsv: want_mb, rc (124: not ended in CS_W_S), seconds.
+cs_writes() {
+    local share mb most rc=0 t0=$SECONDS
+    share=$(ct_share < "$CDIR/status-w-start.txt")
+    most=$((VDEV_MB - 8))
+    mb=$(( ${share:-0} * 2 >> 20 ))
+    [ "$mb" -gt 0 ] || mb=$most
+    [ "$mb" -le "$most" ] || mb=$most
+    lim "$CS_W_S" "$DD" if=/dev/urandom of="$DEV" bs=1M seek=4 count="$mb" oflag=direct conv=fsync,notrunc \
+        status=none 2> "$CDIR/w.err" || rc=$?
+    printf 'want_mb\t%s\nrc\t%s\nseconds\t%s\n' "$mb" "$rc" "$((SECONDS - t0))" > "$CDIR/w.tsv"
+}
+# COURSE: the course, with the plant its kind names on serves 2 to 5.
 cs_course() {
     local kind plant=()
     CDIR=$RDIR/s
@@ -236,6 +270,18 @@ cs_course() {
     cs_keep 4
     cs_wait c upload_state no_descent "$CS_CHECK_S"
     cp "$RDIR/serve-4.log" "$CDIR/"
+    # Writes after a restart with no lease (INFO only, the lead's ruling
+    # on #269): serve 4 stopped, the store down, serve 5 (cstartc: the
+    # plant) starts with no lease, so no driver and no check to come.
+    cache_stop 4
+    under_store down
+    serve_start 5
+    cs_keep 5
+    cs_status w-start
+    cs_writes
+    cs_status w-after
+    under_store up
+    cp "$RDIR/serve-5.log" "$CDIR/"
 }
 rec_cstart() { cs_course cstart; }
 rec_cstartc() { cs_course cstartc; }
