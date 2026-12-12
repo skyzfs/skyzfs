@@ -282,14 +282,16 @@ pub fn why_barred(command: Barred, pool: &str, held: Option<&Held>) -> String {
 }
 
 /// When to report a hold ([`REPORT_AT`]), from successive reads of the
-/// status: each threshold once a hold, the hold's end, or a new hold
-/// (the oldest's age falls), starting them again.
+/// status: each threshold once a hold, a read that shows no write held
+/// starting them again. A fall of the oldest's age with writes still
+/// held is the same hold, its oldest write let go (review of #258,
+/// finding 3), so a long hold says each threshold once. A hold that ends
+/// and another that begins between two reads (about a second apart) are
+/// taken as one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reports {
     /// The thresholds told for the hold seen last.
     told: usize,
-    /// The oldest's age at the last read.
-    oldest_ms: u64,
 }
 
 impl Reports {
@@ -301,10 +303,6 @@ impl Reports {
             *self = Reports::default();
             return None;
         };
-        if held.oldest_ms < self.oldest_ms {
-            self.told = 0;
-        }
-        self.oldest_ms = held.oldest_ms;
         let passed = REPORT_AT
             .iter()
             .take_while(|at| u128::from(held.oldest_ms) >= at.as_millis())

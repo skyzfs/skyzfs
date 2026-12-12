@@ -149,9 +149,13 @@ fn held(oldest_ms: u64) -> Held {
     }
 }
 
-/// 60 s, then 240 s, once each a hold; a hold's end, or a new hold, start
-/// them again; a hold first seen past both tells 240 alone. Mutants: a
-/// threshold told twice, the reset dropped, 240 told before 60.
+/// 60 s, then 240 s, once each a hold; a hold's end starts them again;
+/// a hold first seen past both tells 240 alone. One hold whose oldest
+/// write is let go while others stay held (the oldest's age falls, and
+/// no read shows none held) is still one hold: nothing told again
+/// (review of #258, finding 3). Mutants: a threshold told twice, the
+/// reset dropped, 240 told before 60, a fall of the age taken as a new
+/// hold.
 #[test]
 fn a_hold_is_reported_at_60_and_240_seconds() {
     let mut reports = Reports::default();
@@ -163,10 +167,14 @@ fn a_hold_is_reported_at_60_and_240_seconds() {
         .map(|age| reports.see(age.map(held).as_ref()))
         .collect();
     assert_eq!(seen, [None, None, None, s60, None, None, s240, None, None]);
-    // A new hold, seen by the age falling with no read between.
+    // One hold, its oldest let go: the next oldest is younger.
     let mut reports = Reports::default();
     assert_eq!(reports.see(Some(&held(70_000))), s60);
     assert_eq!(reports.see(Some(&held(2_000))), None);
+    assert_eq!(reports.see(Some(&held(65_000))), None);
+    assert_eq!(reports.see(Some(&held(240_000))), s240);
+    // A new hold, after a read that shows none held.
+    assert_eq!(reports.see(None), None);
     assert_eq!(reports.see(Some(&held(65_000))), s60);
     // Past both at once.
     let mut reports = Reports::default();
