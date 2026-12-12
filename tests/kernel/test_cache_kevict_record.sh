@@ -214,17 +214,16 @@ is "a round: armed with the lease, the fill, the store down, the nudge, the reco
 is "the kill by the hook after the store came back: status 137, how hook; KEV_K counts three serves; the after, drain and evict statuses and both logs kept" \
     "$(cut -f1,2 "$T/w2/k/mark-kill.tsv" | tr '\t' ' ')|$(cat "$T/w2/k-after")|$(n=0; for x in after.txt drain.txt evict.txt restart.log evict.log; do [ -e "$T/w2/k/mark-$x" ] && n=$((n + 1)); done; echo "$n")" "137 hook|5|5"
 
-# The armed serve's args (#267): a point's round under the start check's
-# plant where offered, before its lease and hook; the control's under its
-# own plant alone (a serve takes one --plant until #267 makes it
-# repeatable).
+# The armed serve's args (#267): every round under the start check's
+# plant where offered, first; the control's own plant after it (--plant
+# again, #267's 5ffc4fcd), then the lease and the hook.
 for sp in "--plant no-start-check" ""; do
     for r in "sync sync" "ctl punch punch-first"; do
         got=$( (load; fakes; RDIR=$T/a; CDIR=$T/a/k; mkdir -p "$CDIR"; : > "$CDIR/rounds.tsv"; KEV_K=0
                read -r -a START_PLANT <<< "$sp"
                kev_serve_armed() { echo "armed ${*:2}"; exit 0; }
                read -r -a rr <<< "$r"; kev_round "${rr[@]}") )
-        if [ "${r%% *}" = ctl ]; then want="armed --plant punch-first --lease-ttl-s 900 --kill-at-evict punch:1"
+        if [ "${r%% *}" = ctl ]; then want="armed ${sp:+$sp }--plant punch-first --lease-ttl-s 900 --kill-at-evict punch:1"
         else want="armed ${sp:+$sp }--lease-ttl-s 900 --kill-at-evict sync:1"; fi
         is "the armed serve of ${r%% *}, the start plant '${sp:-not offered}'" "$got" "$want"
     done

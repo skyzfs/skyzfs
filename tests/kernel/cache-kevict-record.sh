@@ -80,9 +80,10 @@
 #    `zpool status -p`, the export.
 # 6. The control's round (ctl): as a round, with `--plant punch-first
 #    --kill-at-evict punch:1`, and no step g. Its restart is left serving
-#    for end(). Its armed serve has no start check's plant: a serve takes
-#    one --plant until #267 makes it repeatable, so on a daemon with the
-#    start check its fill can be evicted before the store goes down.
+#    for end(). Its armed serve has the start check's plant as well where
+#    offered: `--plant no-start-check --plant punch-first` (a test-hooks
+#    build takes --plant again since #267's 5ffc4fcd; a daemon that
+#    offers the plant but takes one --plant refuses that serve).
 #
 # Where the daemon's help offers no `--kill-at-evict` or no
 # `--plant punch-first` or `no-evict`, the course records it (hooks.txt)
@@ -349,10 +350,11 @@ kev_round() {
     printf '%s\t%s\t%s\n' "$label" "$point" "${plant:--}" >> "$CDIR/rounds.tsv"
     args=(--lease-ttl-s "$KEV_LEASE_S" "$KEV_KILL_OPT" "$point:1")
     # The armed serve restarts with no cut and must not evict before the
-    # store comes back: a point's round serves it with the start check's
-    # plant where offered (#267). The control's has its own plant, and a
-    # serve takes one --plant until #267 makes it repeatable.
-    if [ -n "$plant" ]; then args=("$KEV_PLANT_OPT" "$plant" "${args[@]}"); else args=("${START_PLANT[@]}" "${args[@]}"); fi
+    # store comes back: every round serves it with the start check's
+    # plant where offered (#267), the control's after its own (--plant
+    # may be given again since #267's 5ffc4fcd).
+    [ -z "$plant" ] || args=("$KEV_PLANT_OPT" "$plant" "${args[@]}")
+    args=("${START_PLANT[@]}" "${args[@]}")
     KEV_K=$((KEV_K + 1))
     kev_serve_armed "$KEV_K" "${args[@]}"
     t0=$(kev_now)
