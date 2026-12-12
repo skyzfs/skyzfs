@@ -148,7 +148,10 @@
 //! not allowed, once it is allowed or a release makes room. A volume
 //! that holds no cuts (no intent map) has no since-cut regions to tell
 //! and nothing it may evict (no upload allows it): its writes go past
-//! the bound as the fallback's. Fills are not checked (point 9).
+//! the bound as the fallback's. Fills are not checked (point 9). After a
+//! mismatch every region is named until the delta commits
+//! ([`InPlace::name_every_region_at_mismatch`], point 9), so writes past
+//! the bound go by the fallback meanwhile.
 
 use std::io;
 
@@ -233,6 +236,16 @@ impl EvictMutants {
     /// Whether the turn under way found a candidate is forgotten at each
     /// step: a turn walked over several steps ends as if it found none.
     pub(crate) const FOUND_RESET_EACH_STEP: u64 = 1 << 20;
+    /// A release of a cut wakes no pass (step 5).
+    pub(crate) const RELEASE_NO_WAKE: u64 = 1 << 21;
+    /// A write of the fallback is held by the bound instead (step 5).
+    pub(crate) const FALLBACK_HOLDS: u64 = 1 << 22;
+    /// While writes go by the fallback, a chunk whose intent region is
+    /// named is a candidate: the fallback evicts since-cut regions
+    /// (step 5).
+    pub(crate) const FALLBACK_EVICTS: u64 = 1 << 23;
+    /// A mismatch names no region in the intent map (step 5, point 9).
+    pub(crate) const MISMATCH_UNNAMED: u64 = 1 << 24;
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
@@ -532,7 +545,7 @@ impl<D: Dir> InPlace<D> {
             return BoundCheck::Fallback;
         };
         let share = self.image_and_share().map_or(0, |(_, share)| share);
-        if since_cut > share {
+        if since_cut > share && !cache.clock.mutants.has(EvictMutants::FALLBACK_HOLDS) {
             BoundCheck::Fallback
         } else {
             BoundCheck::Held
@@ -620,6 +633,36 @@ impl<D: Dir> InPlace<D> {
         }
     }
 
+    /// A release of a cut wakes the pass (point 3): the regions it
+    /// clears may hold candidates now.
+    pub(super) fn wake_pass_at_release(&mut self) {
+        if !self.evict_mutants().has(EvictMutants::RELEASE_NO_WAKE) {
+            self.wake_pass();
+        }
+    }
+
+    /// A mismatch (point 9; M3.1c's delta rule), from
+    /// [`InPlace::abandon_all_cuts`]: on a `cache` volume every region
+    /// of the intent map is named, in memory, the pages to be written
+    /// and synced before a write relies on them, as for any bit set
+    /// ([`super::intent::IntentMap::set`], [`InPlace::name_in_intent`]).
+    /// The row is not what the held cuts were made against, so no region
+    /// is taken to hold what a committed cut holds: no chunk is a
+    /// candidate, and a write past the bound goes on by the fallback
+    /// (check 4.2) and is not held, until the delta, the next cut, of
+    /// every present block, commits and its release clears the names.
+    /// Without this, the bound's hold could hold a write of the group
+    /// that the delta's cut waits for.
+    pub(super) fn name_every_region_at_mismatch(&mut self) {
+        if self.cache.is_none() || self.evict_mutants().has(EvictMutants::MISMATCH_UNNAMED) {
+            return;
+        }
+        let blocks = self.geometry.size_bytes() / BLOCK_SIZE;
+        if let Some(intent) = &mut self.intent {
+            intent.map.set(0, blocks);
+        }
+    }
+
     /// The free-space timer's turn wakes the pass while a write is held
     /// by the bound (point 3).
     pub(super) fn wake_pass_if_bound_held(&mut self) {
@@ -704,7 +747,9 @@ impl<D: Dir> InPlace<D> {
             if self.changed_since_newest_cut(first, count) {
                 return None;
             }
-        } else if !m.has(EvictMutants::NAMED_EVICTED) {
+        } else if !m.has(EvictMutants::NAMED_EVICTED)
+            && !(m.has(EvictMutants::FALLBACK_EVICTS) && cache.clock.in_fallback)
+        {
             let intent = self.intent.as_ref()?;
             let regions = intent.map.shape().regions_of(first, count).count() as u64;
             if intent.map.unnamed_of(first, count) != regions {
