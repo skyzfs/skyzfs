@@ -99,10 +99,10 @@
 # 4. chold (ch_hold): `zpool scrub -w`, a filler that brings the image to
 #    CH_COMMIT_PCT % of the share, synced and committed (ch_settled;
 #    fill.tsv); the export, the drain (no cut held, the uploader idle),
-#    serve 1 stopped (SIGTERM); serve 2 with the plant (chold's:
+#    serve 1 stopped (SIGTERM); serve 2 with the course's plant and
 #    `--plant no-start-check` where the help offers it, so that a start
-#    with no cut held leaves eviction not allowed; ch_s2_plant,
-#    start-check.txt) and --lease-ttl-s CH_HOLD_LEASE_S takes the device
+#    with no cut held leaves eviction not allowed (ch_s2_plant,
+#    start-check.txt), and --lease-ttl-s CH_HOLD_LEASE_S takes the device
 #    over, and up to 30 s for a status
 #    with upload_state idle (status-s2.txt: its uploader has stepped, with
 #    no cut to check); the bytes to write, WANT: the bound less the state
@@ -152,8 +152,7 @@
 #   hold.tsv (chold: serve 2's image, since-cut regions, state, share,
 #   upload_state and upload_eviction before the store went down, WANT, and
 #   the import's seconds with the store down);
-#   prescrub.rc; start-check.txt (planted, not offered, or not planted:
-#   the control's own plant);
+#   prescrub.rc; start-check.txt (planted or not offered);
 # - status-s0.txt, status-work.txt, status-rest.txt, end-status.txt;
 # - poll.tsv; files.tsv (NAME SHA-256 K, one a write); writer.err;
 #   work.tsv (want, written, rc, ended yes, limit or stall, seconds,
@@ -437,19 +436,18 @@ ch_want() {
 # volume restarted with no cut held allows eviction at its start where
 # the daemon has the uploader's start check (#267); `--plant
 # no-start-check` (test hooks) keeps it not allowed until a cut's check,
-# the case this course is for. chold: that plant where the help offers
-# it, none where it does not (a daemon with no start check needs none).
-# choldhe and choldnw: their own plant, since serve takes one --plant;
-# start-check.txt says the start check was not planted away.
+# the case this course is for. Where the help offers it, serve 2 has it:
+# chold alone, choldhe and choldnw after their own plant (--plant is
+# repeatable where no-start-check is offered, #267). Where it does not,
+# serve 2 has the course's own plant alone (a daemon with no start check
+# needs none). start-check.txt: planted or not offered.
 ch_s2_plant() {
-    if [ "$1" != plain ]; then
-        CH_S2_PLANT=("$CH_PLANT_OPT" "$1")
-        echo "not planted: $CH_PLANT_OPT $1" > "$CDIR/start-check.txt"
-    elif ch_plant_known no-start-check; then
-        CH_S2_PLANT=("$CH_PLANT_OPT" no-start-check)
+    CH_S2_PLANT=()
+    [ "$1" = plain ] || CH_S2_PLANT=("$CH_PLANT_OPT" "$1")
+    if ch_plant_known no-start-check; then
+        CH_S2_PLANT+=("$CH_PLANT_OPT" no-start-check)
         echo planted > "$CDIR/start-check.txt"
     else
-        CH_S2_PLANT=()
         echo "not offered" > "$CDIR/start-check.txt"
     fi
 }

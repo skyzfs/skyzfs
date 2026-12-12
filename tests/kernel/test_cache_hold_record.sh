@@ -172,9 +172,11 @@ is "chold's serve 2: --plant no-start-check where the help offers it" \
     "$(s2plant_with plain 'hold-error|no-wake|no-start-check|punch-first')" "--plant no-start-check|planted"
 is "... none where it does not (no start check to plant away)" \
     "$(s2plant_with plain 'hold-error|no-wake|punch-first')" "|not offered"
-is "... a control keeps its own plant (one --plant a serve)" \
+is "... a control: its own plant, then --plant no-start-check" \
     "$(s2plant_with no-wake 'no-wake|no-start-check') $(s2plant_with hold-error 'no-start-check|hold-error')" \
-    "--plant no-wake|not planted: --plant no-wake --plant hold-error|not planted: --plant hold-error"
+    "--plant no-wake --plant no-start-check|planted --plant hold-error --plant no-start-check|planted"
+is "... its own plant alone where the help does not offer it" \
+    "$(s2plant_with no-wake 'hold-error|no-wake')" "--plant no-wake|not offered"
 is "... and the course hands it to serve 2 (ch_hold, ch_restart), serve 1 none" \
     "$(body_of ch_course | grep -nE '^ +(ch_s2_plant "\$kind"|if ! ch_hold "\$\{CH_S2_PLANT\[@\]\}"; then ch_lost; return 0; fi|\[ "\$family" = hold \] \|\| SERVE_ARGS=)' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
     "[ ch_s2_plant if "

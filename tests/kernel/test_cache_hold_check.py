@@ -89,7 +89,7 @@ class Course:
             want = self.bound - STATE - self.committed + 64 * MIB
             w('fill.tsv', f'image_before\t{8 * MIB}\nshare\t{self.share}\nfill\t{self.committed - 8 * MIB}\n'
                           f'image\t{self.committed}\nsince_cut\t{4 * MIB}\npasses\t0\n')
-            w('start-check.txt', 'planted\n' if self.kind == 'plain' else f'not planted: --plant {self.kind}\n')
+            w('start-check.txt', 'planted\n')
             w('hold.tsv', f'image\t{self.committed}\nsince_cut\t{4 * MIB}\nstate\t{STATE}\nshare\t{self.share}\n'
                           f'upload_state\tidle\nupload_eviction\tnot_told\nwant\t{want}\nimport_s\t2\n')
         w('sync.tsv', 'rc\t0\nseconds\t2\nlimit\t300\n')

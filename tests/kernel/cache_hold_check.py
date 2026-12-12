@@ -96,9 +96,9 @@ held, cache-hold-record.sh's header says why):
   allow at serve 2's start names start-check.txt: a daemon with the
   uploader's start check (#267) allows eviction at a start with no cut
   held unless served with `--plant no-start-check`.
-- start_check (INFO): start-check.txt, serve 2's plant: planted, not
-  offered (a daemon with no start check), or not planted (a control,
-  whose own plant serve 2 takes: one --plant a serve).
+- start_check (INFO): start-check.txt: `--plant no-start-check` planted
+  in serve 2 (after a control's own plant), or not offered (a daemon
+  with no start check).
 - outage, fill, copies (INFO): the outage's uploader states and eviction
   words, cuts_held, cache_past_bound and the first held write; fill.tsv's
   figures; the most cache_used_copies against the copies' term.
