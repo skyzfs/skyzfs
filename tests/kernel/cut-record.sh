@@ -221,10 +221,14 @@ EVICT_NAMED="cevict cevictne"
 # (cache-kevict-record.sh, the cache rig, M3.8), by name only: not in the
 # cache rig's default list until it has run stable.
 KEVICT_NAMED="ckevict"
+# Writes held by the bound beyond the tag depth, and its control
+# (cache-tags-record.sh, the cache rig, M3.8), by name only: not in the
+# cache rig's default list until they have run stable.
+CTAGS_NAMED="chtags chtagsc"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $KEVICT_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -264,6 +268,8 @@ fi
 . "$HERE/cache-full-record.sh"
 # shellcheck source=tests/kernel/cache-evict-record.sh
 . "$HERE/cache-evict-record.sh"
+# shellcheck source=tests/kernel/cache-tags-record.sh
+. "$HERE/cache-tags-record.sh"
 # shellcheck source=tests/kernel/cache-kevict-record.sh
 . "$HERE/cache-kevict-record.sh"
 
@@ -2562,6 +2568,9 @@ record() {
         ulost) SERVE_ARGS=(--lease-ttl-s 3); DRAIN_STATE=lease_lost; DRAIN_HELD="" ;;
         busy) [ "$CHECK" = none ] || CHECK=busy_check ;;
         cfull|cfullb|cfullu) full_pre "$1" ;;
+        # A volume of CT_VDEV_MB: the ballast, the writers and the room the
+        # floor at CT_D takes (cache-tags-record.sh).
+        chtags|chtagsc) VDEV_MB=$CT_VDEV_MB ;;
     esac
     if [ "$1" = stray ]; then begin "$1" delay-end; else begin "$1"; fi
     "rec_$1"
