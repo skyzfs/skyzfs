@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::fetch::{BaseContent, FakeControl, FakeFetch};
 use crate::inplace::evict::EvictMutants;
-use crate::inplace::EvictPoint;
+use crate::inplace::{EvictPoint, Plant};
 use crate::sim::{BySector, Fate, KeepAll};
 
 /// The base's commit at the creation, and the commit cut 1 makes.
@@ -1237,6 +1237,69 @@ fn the_visit_test_notices_an_unbounded_step() {
     assert!(visits_bounded(EvictMutants::VISITS_UNBOUNDED).is_err());
 }
 
+/// Step `store`'s pass until it is off, by polls: the steps taken,
+/// `None` if it was still on after many.
+fn until_off(store: &mut InPlace<SimDisk>) -> Option<u64> {
+    let mut steps = 0;
+    while store.evict_figures().on {
+        if steps > 100 {
+            return None;
+        }
+        store.poll(&mut Vec::new());
+        steps += 1;
+    }
+    Some(steps)
+}
+
+/// The status's running totals (M3.8, step 4c): `cache_evicted`, the
+/// chunks evicted since the start, and `cache_passes`, the passes run,
+/// as the store gives them to the status ([`InPlace::cache_figures`]).
+/// Three slots a step and every bit clear: a pass that must evict four
+/// chunks takes several steps, a batch each; a second pass evicts one
+/// more. The totals grow by the chunks gone, five, and by the passes,
+/// two, however many steps and batches they took.
+fn running_totals(ev: u64) -> Result<(), String> {
+    let (rig, mut store, _control) = committed(1601, ev);
+    // The share far off: the pass this wakes stops at once.
+    store.allow_cache_eviction(true);
+    let clock = store.clock_mut().expect("a cache volume");
+    clock.set_visit_limit(3);
+    clock.clear_referenced();
+    let before = store.cache_figures().expect("a cache volume");
+    let mut steps = 0;
+    for k in [4, 1] {
+        let share = share_for(&store, k);
+        set_share(&mut store, share);
+        // The pass is woken, and takes its first step.
+        store.allow_cache_eviction(true);
+        steps += 1 + until_off(&mut store).ok_or("a pass that never ends")?;
+    }
+    let f = store.cache_figures().expect("a cache volume");
+    let gone = (WRITTEN.count() - present_of(&store, WRITTEN).len()) as u64;
+    let totals = (f.evicted - before.evicted, f.passes - before.passes);
+    if gone != 5 || totals != (gone, 2) || steps < 3 {
+        return Err(format!(
+            "evicted and passes {totals:?}, {gone} chunks gone in {steps} steps: {f:?}"
+        ));
+    }
+    rig.check(&mut store, "the running totals")
+}
+
+#[test]
+fn the_status_counts_the_chunks_evicted_and_the_passes_since_the_start() {
+    running_totals(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_totals_test_notices_a_batch_not_counted_and_a_pass_counted_per_step() {
+    for ev in [
+        EvictMutants::EVICTED_NOT_COUNTED,
+        EvictMutants::PASSES_PER_STEP,
+    ] {
+        assert!(running_totals(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
 /// A request busy on the threads covers its chunk (#248's review): on
 /// the I/O with threads, a read of chunk 2 served from the image, or a
 /// write into it, is held busy on a thread (the disk holds its direct
@@ -1387,6 +1450,234 @@ fn a_turn_walked_over_several_steps_keeps_what_it_found() {
 #[test]
 fn the_turn_test_notices_what_a_turn_found_forgotten_at_each_step() {
     assert!(turn_over_steps(EvictMutants::FOUND_RESET_EACH_STEP).is_err());
+}
+
+/// `serve --plant punch-first` (step 4c): an eviction killed at its
+/// first punch (`--kill-at-evict punch:1`, the kill a halt of the disk,
+/// then a death) and started again in the same boot. With the plant
+/// off, the map's pages and sync come before the punch, and every block
+/// reads back. With it on, the punch comes before the map's pages are
+/// written: the chunk is still present in the map and punched in the
+/// image, and a start in the same boot, with no power cut, reads a block
+/// of it as zeros.
+fn killed_at_first_punch(plant: bool) -> Result<(), String> {
+    let (rig, mut store, _control) = committed(1401, 0);
+    if plant && !store.plant(Plant::PunchFirst) {
+        return Err("not planted".into());
+    }
+    let fired: Arc<Mutex<Option<(String, Counts)>>> = Arc::default();
+    store.kill_at_evict(
+        EvictPoint::Punch,
+        1,
+        Box::new({
+            let (disk, fired) = (rig.disk.clone(), fired.clone());
+            move |said: &str| {
+                *fired.lock().expect("the record") = Some((said.to_owned(), counts(&disk)));
+                disk.halt_after(0);
+            }
+        }),
+    );
+    let before = counts(&rig.disk);
+    let share = share_for(&store, 2);
+    set_share(&mut store, share);
+    store.allow_cache_eviction(true);
+    let Some((said, at)) = fired.lock().expect("the record").clone() else {
+        return Err("the kill point was not reached".into());
+    };
+    // What the disk had had at the first punch: the map's pages and its
+    // sync, unless the plant punched first.
+    let want = (!plant, u64::from(!plant), CHUNK * BLOCK);
+    let got = (
+        at.map_writes > before.map_writes,
+        at.map_syncs - before.map_syncs,
+        at.punched - before.punched,
+    );
+    if got != want {
+        return Err(format!("at the punch {got:?}, not {want:?}: {said}"));
+    }
+    drop(store);
+    rig.disk.kill();
+    rig.disk.clear_faults();
+    let (mut store, _control) = rig.start(BOOT)?;
+    rig.check(&mut store, "the same boot")
+}
+
+#[test]
+fn the_plant_punch_first_loses_a_block_at_a_kill_after_its_first_punch() {
+    killed_at_first_punch(false).unwrap_or_else(|e| panic!("off: {e}"));
+    let lost = killed_at_first_punch(true).expect_err("the plant changes nothing");
+    assert!(lost.contains("is not what it held"), "{lost}");
+    // N1's own test notices it too.
+    let (_rig, mut store, _control) = committed(1402, 0);
+    assert!(store.plant(Plant::PunchFirst));
+    assert_eq!(store.planted(), [Plant::PunchFirst]);
+    let clock = store.clock_mut().expect("a cache volume");
+    assert!(clock.mutants.has(EvictMutants::PUNCH_BEFORE_PAGES));
+    assert!(evict_cut_short(EvictMutants::PUNCH_BEFORE_PAGES).is_err());
+}
+
+/// `serve --plant no-evict` (step 4c): with eviction allowed and the
+/// share two chunks under the image, a pass evicts two chunks; with
+/// the plant none starts, whatever wakes it (an `allow_cache_eviction`,
+/// the timer), and every chunk stays. The passes counted are those
+/// after the plant.
+fn no_evict(plant: bool) -> Result<(u64, u64, Vec<u64>), String> {
+    let (rig, mut store, _control) = committed(1411, 0);
+    if plant && !store.plant(Plant::NoEvict) {
+        return Err("not planted".into());
+    }
+    // The release's pass, before the plant.
+    let passes = store.evict_figures().passes;
+    let share = share_for(&store, 2);
+    set_share(&mut store, share);
+    store.allow_cache_eviction(true);
+    for _ in 0..3 {
+        store.space_timer();
+        store.wait(&mut Vec::new(), Duration::from_millis(5));
+    }
+    let f = store.evict_figures();
+    let present = present_of(&store, WRITTEN);
+    rig.check(&mut store, "no-evict")?;
+    Ok((f.evicted, f.passes - passes, present))
+}
+
+#[test]
+fn the_plant_no_evict_starts_no_pass() {
+    let (evicted, passes, present) = no_evict(false).unwrap_or_else(|e| panic!("off: {e}"));
+    assert_eq!((evicted, present), (2, vec![3, 4, 5, 6]));
+    assert!(passes >= 1);
+    let on = no_evict(true).unwrap_or_else(|e| panic!("on: {e}"));
+    assert_eq!(on, (0, 0, WRITTEN.collect::<Vec<_>>()));
+}
+
+/// `serve --plant no-fallback` (step 4c): the uplink gone, every
+/// candidate evicted and the share one chunk, a write of new blocks is
+/// of the fallback: it goes past the bound (`cache_past_bound` 1). With
+/// the plant it is held by the bound instead, through the timer's turns,
+/// and nothing goes past the bound.
+fn no_fallback(plant: bool) -> Result<bool, String> {
+    let (_rig, mut store, _control) = committed(1421, 0);
+    if plant && !store.plant(Plant::NoFallback) {
+        return Err("not planted".into());
+    }
+    set_share(&mut store, COUNTED);
+    store.allow_cache_eviction(true);
+    if store.evict_figures().evicted != 6 {
+        return Err(format!("the first pass: {:?}", store.evict_figures()));
+    }
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: write_op(3 * CHUNK + 64, 128, 0x33),
+        })
+        .expect("submitted");
+    for _ in 0..3 {
+        store.space_timer();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let gone_on = answered(&mut store, &mut done, 1);
+    let (f, past) = (store.space_figures(), store.evict_figures().past_bound);
+    let want = if gone_on {
+        (None, 0, 1)
+    } else {
+        (Some(Hold::Bound), 1, 0)
+    };
+    if (f.hold, f.writes_held, past) != want || done.iter().any(|c| c.result.is_err()) {
+        return Err(format!("{f:?}, past the bound {past}, {done:?}"));
+    }
+    Ok(gone_on)
+}
+
+#[test]
+fn the_plant_no_fallback_holds_a_write_that_would_go_past_the_bound() {
+    assert_eq!(no_fallback(false), Ok(true));
+    assert_eq!(no_fallback(true), Ok(false));
+}
+
+/// `serve --plant no-wake` (step 4c): a write held by the bound, with
+/// eviction allowed, wakes a pass that evicts two chunks; it goes on at
+/// the punch. With the plant the pass still evicts, but the held write
+/// is not run again by it, nor by an `allow_cache_eviction(true)`: it
+/// waits for the free-space timer's turn, and goes on then.
+fn no_wake(plant: bool) -> Result<bool, String> {
+    let (mut rig, mut store, _control) = committed(1431, 0);
+    if plant && !store.plant(Plant::NoWake) {
+        return Err("not planted".into());
+    }
+    store.allow_cache_eviction(true);
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.clock_mut().expect("a cache volume").stop_unarmed();
+    let first = 6 * CHUNK + 64;
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: write_op(first, 128, 0x66),
+        })
+        .expect("submitted");
+    let at_punch = answered(&mut store, &mut done, 1);
+    if !at_punch {
+        store.allow_cache_eviction(true);
+        if answered(&mut store, &mut done, 1) {
+            return Err("an allow_cache_eviction ran the held write".into());
+        }
+        if store.space_figures().hold != Some(Hold::Bound) {
+            return Err(format!("not held: {:?}", store.space_figures()));
+        }
+        store.space_timer();
+        if !answered(&mut store, &mut done, 1) {
+            return Err("the timer did not run the held write".into());
+        }
+    }
+    if store.evict_figures().evicted != 2 || done.iter().any(|c| c.result.is_err()) {
+        return Err(format!("{:?}, {done:?}", store.evict_figures()));
+    }
+    for block in first..first + 128 {
+        rig.model.insert(block, 0x66);
+    }
+    rig.check(&mut store, "no-wake")?;
+    Ok(at_punch)
+}
+
+#[test]
+fn the_plant_no_wake_leaves_a_held_write_to_the_timer() {
+    assert_eq!(no_wake(false), Ok(true));
+    assert_eq!(no_wake(true), Ok(false));
+}
+
+/// `serve --plant hold-error` (step 4c), the bound's hold: a write that
+/// the bound would hold, eviction not allowed, fails with the volume
+/// instead of being held.
+fn bound_hold_error(plant: bool) -> Result<Option<Result<(), BlkError>>, String> {
+    let (_rig, mut store, _control) = committed(1441, 0);
+    if plant && !store.plant(Plant::HoldError) {
+        return Err("not planted".into());
+    }
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: write_op(6 * CHUNK + 64, 128, 0x66),
+        })
+        .expect("submitted");
+    store.wait(&mut done, Duration::from_millis(5));
+    let f = store.space_figures();
+    let answer = done.iter().find(|c| c.id.0 == 1).map(|c| c.result);
+    let held = (f.hold, f.writes_held) == (Some(Hold::Bound), 1);
+    if held == answer.is_some() || store.is_failed() != answer.is_some() {
+        return Err(format!("{f:?}, {done:?}, failed {}", store.is_failed()));
+    }
+    Ok(answer)
+}
+
+#[test]
+fn the_plant_hold_error_fails_a_write_the_bound_would_hold() {
+    assert_eq!(bound_hold_error(false), Ok(None));
+    assert_eq!(bound_hold_error(true), Ok(Some(Err(BlkError::Failed))));
 }
 
 /// Submit a write of `count` blocks from `first` with `byte`, wait at

@@ -247,6 +247,14 @@ pub struct CacheFigures {
     /// Times the fallback was entered since the start (item 1, point
     /// 4.2).
     pub past_bound: u64,
+    /// Chunks evicted since the start: a running total, each batch's
+    /// chunks added at its eviction (the status's `cache_evicted`, M3.8
+    /// step 4c).
+    pub evicted: u64,
+    /// Passes of eviction run since the start, each counted once at its
+    /// start however many steps it takes (the status's `cache_passes`,
+    /// step 4c).
+    pub passes: u64,
 }
 
 /// What the start did with the marks it found.
@@ -1018,7 +1026,9 @@ impl<D: Dir> InPlace<D> {
         if allowed {
             self.wake_pass();
             self.run_pass();
-            self.run_held();
+            if !self.mutants.has(super::Mutants::HELD_WOKEN_BY_TIMER_ONLY) {
+                self.run_held();
+            }
         }
     }
 
@@ -1303,6 +1313,8 @@ impl<D: Dir> InPlace<D> {
                 reserve: floor,
                 evictable: evicted.evictable,
                 past_bound: evicted.past_bound,
+                evicted: evicted.evicted,
+                passes: evicted.passes,
                 ..cache.figures
             }
         })
