@@ -141,7 +141,9 @@ The clone courses (clplain, clkill, clrefuse; clone-record.sh) are
 handed to clone_check.py, which says their lines, cunder
 (cache-under-record.sh, M3.8) to cache_under_check.py, and cfull, cfullb
 and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py,
-and ckevict (cache-kevict-record.sh, M3.8) to cache_kevict_check.py.
+and cevict and cevictne (cache-evict-record.sh, M3.8) to
+cache_evict_check.py, and ckevict (cache-kevict-record.sh, M3.8) to
+cache_kevict_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -162,6 +164,8 @@ CLONE_COURSES = ('clplain', 'clkill', 'clrefuse')
 UNDER_COURSES = ('cunder',)
 # cache-full-record.sh's courses (M3.8 step 3), which cache_full_check.py judges.
 FULL_COURSES = ('cfull', 'cfullb', 'cfullu')
+# cache-evict-record.sh's course and its control (M3.8), which cache_evict_check.py judges.
+EVICT_COURSES = ('cevict', 'cevictne')
 # cache-kevict-record.sh's course (M3.8), which cache_kevict_check.py judges.
 KEVICT_COURSES = ('ckevict',)
 # The points at which no commit of serve 2's has landed, and those at
@@ -856,6 +860,10 @@ def main(node_b=real_node_b):
         # A file system filled to the brim (M3.8 step 3): its check.
         import cache_full_check
         return cache_full_check.main()
+    if sys.argv[1] in EVICT_COURSES:
+        # Eviction within the bound (M3.8): its check.
+        import cache_evict_check
+        return cache_evict_check.main()
     if sys.argv[1] in KEVICT_COURSES:
         # A restart in the middle of an eviction (M3.8): its check.
         import cache_kevict_check

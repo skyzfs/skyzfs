@@ -278,6 +278,6 @@ is "cache_check.py hands it to its check" \
 is "the workflow runs both tests" \
     "$(grep -c 'python3 tests/kernel/test_cache_kevict_check.py -v' "$WF")$(grep -c 'bash tests/kernel/test_cache_kevict_record.sh' "$WF")" 11
 is "the workflow names it by name and not in its default list" \
-    "$(grep -c 'Empty: the thirteen. By name: ckevict"$' "$WF")$(grep 'RECORDINGS:-' "$WF" | grep -c ckevict)" 10
+    "$(grep -c 'Empty: the thirteen. By name: [a-z ]*ckevict"$' "$WF")$(grep 'RECORDINGS:-' "$WF" | grep -c ckevict)" 10
 
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
