@@ -82,10 +82,14 @@ name: skyzfs-cache-rig
 # the since-cut regions within the share, the fallback never entered,
 # and the image's passes down to 90 % of the share. The control serves
 # with `serve --plant no-evict` (test hooks; WAITING while the daemon
-# offers no such plant), and must be caught. cache_evicted and
-# cache_passes wait while the daemon's status has no such key. A write
+# offers no such plant), and must be caught; its serve 2, which takes
+# the device over at the bound with no plant, must lift the hold
+# (takeover_lifts, #257: writes past the bound, none held). cache_evicted and
+# cache_passes wait while the daemon's status has no such key. In cevict
+# (no plant, uploads committing) the bound holds no write, so a write
 # held by the bound and the plant no-wake belong to the later course
-# chold (uploads stopped): with uploads committing, the bound holds none.
+# chold (uploads stopped); in cevictne the plant evicts nothing, the
+# bound holds the writer, and serve 2 takes that hold over.
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
