@@ -119,6 +119,17 @@ pub const MAX_READ_AHEAD_KIB: u64 = skyzfs_local::inplace::MAX_READ_AHEAD >> 10;
 /// The read-ahead of a `cache` volume unless `--read-ahead-kib` is
 /// given: the store's, 256 KiB.
 pub const DEFAULT_READ_AHEAD_KIB: u64 = skyzfs_local::inplace::DEFAULT_READ_AHEAD >> 10;
+/// The smallest cap `--read-ahead-cap-mib` takes: 1 MiB, a window of
+/// the largest read-ahead (M3.8, step 7).
+pub const MIN_READ_AHEAD_CAP_MIB: u64 = 1;
+/// The largest cap `--read-ahead-cap-mib` takes: 16 GiB, above the most
+/// the read-ahead could hold before it had a cap (about 3 x the largest
+/// depth x the largest window, 12 GiB).
+pub const MAX_READ_AHEAD_CAP_MIB: u64 = 16 << 10;
+/// The cap on a `cache` volume's read-ahead under way unless
+/// `--read-ahead-cap-mib` is given: the store's, 256 MiB (the lead's
+/// ruling on the review of #240).
+pub const DEFAULT_READ_AHEAD_CAP_MIB: u64 = skyzfs_local::inplace::DEFAULT_READ_AHEAD_CAP >> 20;
 /// How long a stop waits for the requests the store holds unless
 /// `--stop-limit-s` is given: 10 s (the lead's ruling on finding 8 of
 /// #203's review).
@@ -149,7 +160,8 @@ pub const USAGE: &str = "usage:
   skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-                 [--read-ahead-kib N] [--stop-limit-s N] [--kernel-has-async-delete]
+                 [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
+                 [--kernel-has-async-delete]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd status --dir DIR [--run-dir DIR]
@@ -375,7 +387,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
   skyzfsd serve --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-                [--read-ahead-kib N] [--stop-limit-s N] [--kernel-has-async-delete]
+                [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
+                [--kernel-has-async-delete]
       Serve the volume until SIGTERM. When the device serves, one line
       is printed: ready /dev/ublkbN.
       If another instance holds the volume, serve tries again for 2 s
@@ -405,11 +418,19 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --io-threads N (1 to 64, 8 unless given) does the reads and
       writes on N threads of their own, so that up to N reach the disk
       at once.
-      --depth N (1 to 4096, 64 unless given) is how many requests the
-      queue of a device this serve adds takes at once; a device taken
-      over keeps its own. On a cache volume it also bounds the memory
-      of the read-ahead: about 3 x depth x the read-ahead (below), with
-      the depth the device has, which after a take-over is its own.
+      --depth N (1 to 4096) is how many requests the queue of a device
+      this serve adds takes at once; a device taken over keeps its own.
+      Unless given it is 64, but on a cache volume with a bound (clone
+      --bound), whose writes the bound may hold, each keeping its
+      request: there it is the next power of two at or above
+      zfs_vdev_max_active (the most I/Os ZFS keeps in flight to one
+      leaf vdev), read from /sys/module/zfs/parameters/zfs_vdev_max_active
+      at the start, at least 64 and at most 256, and 256 where it
+      cannot be read. The depth costs memory: each request the queue
+      takes has two buffers of 1 MiB, so about 2 MiB of memory locked
+      per request while serve runs: 128 MiB at depth 64, 512 MiB at
+      256, 8 GiB at 4096. The read-ahead has a cap of its own
+      (--read-ahead-cap-mib, below).
       SIGTERM or SIGINT stops serve in order: nothing more is taken,
       what the store holds is completed and answered, and serve ends
       with status 0. A request the store holds may wait for long (a read
@@ -479,11 +500,14 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       commit, in its place in object storage (its file remote), and with
       it, as far as storage answers, the blocks around it: the aligned
       window of N KiB that holds the miss (--read-ahead-kib, 64 to 1024
-      and a multiple of 4, 256 unless given). The blocks read so are held
-      in memory, at most about 3 x depth x N KiB for the queue (the
-      device's depth: --depth, 64 unless given, or a device's own after
-      a take-over): 48 MiB at the defaults, and 12 GiB at --depth
-      4096 --read-ahead-kib 1024. A read waits while storage
+      and a multiple of 4, 256 unless given). The blocks read so beyond
+      the reads' own, the read-ahead under way, are capped for the
+      volume whatever the depth: --read-ahead-cap-mib N (1 to 16384,
+      256 unless given). A miss whose window would take the read-ahead
+      past the cap reads its own blocks only: its read-ahead is
+      dropped, never waited for, and no read or write waits for the
+      cap. A read's own blocks are held in memory while it waits, as
+      its request is. A read waits while storage
       is out of reach; one the commit cannot answer (a block not there,
       or a commit or tree node that fails its hash check) fails, and the
       volume is served on. A block around a miss that cannot be read
@@ -491,8 +515,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       as any volume: a cut of it holds only the blocks it holds, and
       goes onto head only where head descends from the commit it was
       made from; where head does not, uploads stop and status says why
-      (no_descent). --read-ahead-kib is refused (status 1) for a
-      volume that is not a cache volume, and a cache volume with no
+      (no_descent). --read-ahead-kib and --read-ahead-cap-mib are
+      refused (status 1) for a volume that is not a cache volume, and a cache volume with no
       file remote is refused (status 1).
 
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
@@ -805,8 +829,11 @@ pub struct Serve {
     /// milestone serves ([`MAX_QUEUES`]). A device that is taken over
     /// keeps its own.
     pub queues: u16,
-    /// Depth of each queue of a device this instance adds.
-    pub depth: u16,
+    /// `--depth`: the depth of each queue of a device this instance
+    /// adds, where given (1 to [`MAX_DEPTH`]). `None`: serve sizes it
+    /// (`crate::depth::depth_for`): [`DEFAULT_DEPTH`], or from
+    /// `zfs_vdev_max_active` on a bounded `cache` volume (M3.8, Q4).
+    pub depth: Option<u16>,
     /// `--io-threads`: how the store reads and writes (direct I/O on
     /// that many threads).
     pub in_place_io: skyzfs_local::inplace::IoMode,
@@ -838,6 +865,12 @@ pub struct Serve {
     /// [`DEFAULT_READ_AHEAD_KIB`] otherwise). Only for a `cache` volume:
     /// the serve refuses it for another.
     pub read_ahead_kib: Option<u64>,
+    /// `--read-ahead-cap-mib`: the cap on a `cache` volume's read-ahead
+    /// under way, in MiB, where given ([`MIN_READ_AHEAD_CAP_MIB`] to
+    /// [`MAX_READ_AHEAD_CAP_MIB`]; [`DEFAULT_READ_AHEAD_CAP_MIB`]
+    /// otherwise; M3.8, step 7). Only for a `cache` volume: the serve
+    /// refuses it for another.
+    pub read_ahead_cap_mib: Option<u64>,
     /// `--stop-limit-s`: how long a stop waits for the requests the
     /// store holds, in seconds, where given ([`MIN_STOP_LIMIT_S`] to
     /// [`MAX_STOP_LIMIT_S`]; [`DEFAULT_STOP_LIMIT_S`] otherwise).
@@ -1169,6 +1202,7 @@ const SERVE: &[Opt] = &[
     opt("--lease-ttl-s", true, false),
     opt("--serve-without-upload", false, false),
     opt("--read-ahead-kib", true, false),
+    opt("--read-ahead-cap-mib", true, false),
     opt("--stop-limit-s", true, false),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
@@ -1714,6 +1748,15 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             }) {
                 return Err(UsageError::Value("--read-ahead-kib".into(), "out of range"));
             }
+            let read_ahead_cap_mib = given.number("--read-ahead-cap-mib")?;
+            if read_ahead_cap_mib.is_some_and(|mib| {
+                !(MIN_READ_AHEAD_CAP_MIB..=MAX_READ_AHEAD_CAP_MIB).contains(&mib)
+            }) {
+                return Err(UsageError::Value(
+                    "--read-ahead-cap-mib".into(),
+                    "out of range",
+                ));
+            }
             let stop_limit_s = given.number("--stop-limit-s")?;
             if stop_limit_s.is_some_and(|s| !(MIN_STOP_LIMIT_S..=MAX_STOP_LIMIT_S).contains(&s)) {
                 return Err(UsageError::Value("--stop-limit-s".into(), "out of range"));
@@ -1724,7 +1767,10 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 acknowledge_failure: given.flag("--acknowledge-failure"),
                 async_delete_asserted: given.flag(ASYNC_DELETE_OPTION),
                 queues: small("--queues", 1, MAX_QUEUES)?,
-                depth: small("--depth", DEFAULT_DEPTH, MAX_DEPTH)?,
+                depth: given
+                    .get("--depth")
+                    .map(|_| small("--depth", DEFAULT_DEPTH, MAX_DEPTH))
+                    .transpose()?,
                 in_place_io,
                 hold_cuts,
                 intent_region_mib,
@@ -1733,6 +1779,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 lease_ttl_s,
                 serve_without_upload: given.flag("--serve-without-upload"),
                 read_ahead_kib,
+                read_ahead_cap_mib,
                 stop_limit_s,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),

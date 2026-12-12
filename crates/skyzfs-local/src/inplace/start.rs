@@ -100,6 +100,16 @@ pub struct OpenOptions {
     /// a distant origin; the store also takes a single block, which the
     /// tests use to see each read's own fetch.
     pub read_ahead: Option<u64>,
+    /// A `cache` volume's cap on its read-ahead under way, in bytes
+    /// (M3 notes, "M3.8: design note", item 5): the blocks fetches were
+    /// begun for because a miss was widened to its window, outside the
+    /// reads' own blocks, from the begin until the fetch's end is taken.
+    /// Where a miss's window would take them past the cap, the miss
+    /// fetches its own blocks only and the read-ahead is dropped, never
+    /// waited for; a read's own blocks are never held back by it.
+    /// `None`: [`DEFAULT_READ_AHEAD_CAP`]. Any figure is taken: one
+    /// under a window means no read-ahead.
+    pub read_ahead_cap: Option<u64>,
 }
 
 /// How a store holds cuts (design §5.2; `inplace/state.rs`).
@@ -137,6 +147,10 @@ pub const DEFAULT_READ_AHEAD: u64 = 256 * 1024;
 /// The longest read-ahead a store takes: 1 MiB.
 pub const MAX_READ_AHEAD: u64 = 1024 * 1024;
 
+/// The cap on a `cache` volume's read-ahead under way when none is
+/// asked for: 256 MiB (the lead's ruling on the review of #240).
+pub const DEFAULT_READ_AHEAD_CAP: u64 = 256 << 20;
+
 /// The read-ahead `asked` names, in blocks; `None` where the store does
 /// not take it.
 pub(crate) fn read_ahead_blocks(asked: Option<u64>) -> Option<u64> {
@@ -173,6 +187,7 @@ impl Default for OpenOptions {
             io: IoMode::default(),
             hold_cuts: None,
             read_ahead: None,
+            read_ahead_cap: None,
         }
     }
 }
@@ -988,6 +1003,10 @@ impl<D: Dir> Opened<D> {
                 fetch,
                 boot,
                 read_ahead: read_ahead_blocks(self.options.read_ahead).unwrap_or(1),
+                read_ahead_cap: self
+                    .options
+                    .read_ahead_cap
+                    .unwrap_or(DEFAULT_READ_AHEAD_CAP),
                 bound: self.volume.bound,
             }),
         };
