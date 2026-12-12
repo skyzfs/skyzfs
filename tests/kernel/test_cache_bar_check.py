@@ -259,6 +259,29 @@ class Waiting(unittest.TestCase):
     def test_a_daemon_that_refuses_scrub_waits_too(self):
         self.check(Course(v26=False), tell_line=True)
 
+    def test_v26_named_with_the_keys_missing_waits(self):
+        c = Course()
+        try:
+            for r in c.rows:
+                for k in ('cache_scrub', 'cache_passed', 'cache_scrub_expired'):
+                    r[k] = None
+            rc, got = c.lines()
+            for pin in ('told', 'passed', 'not_stored', 'expired', 'expiry_said', 'ctl_untold'):
+                self.assertEqual(got[pin][0], 'WAITING', (pin, got[pin]))
+        finally:
+            c.close()
+
+    def test_no_poll_of_serve_2_is_the_rigs_not_an_older_daemon(self):
+        c = Course()
+        try:
+            c.rows = [r for r in c.rows if r['pid'] != PID2]
+            rc, got = c.lines()
+            self.assertEqual(got['rig_error'][0], 'ERROR', got)
+            self.assertNotIn('WAITING', {v[0] for v in got.values()})
+            self.assertEqual(rc, 2)
+        finally:
+            c.close()
+
     def test_hooks_missing_wait_and_nothing_else(self):
         c = Course()
         try:
@@ -301,6 +324,11 @@ class TheBar(CourseCase):
         self.c.w('pool-after.txt', '  scan: scrub in progress since Sat Dec 12 10:00:00 2026\n')
         self.assertLine('nothing_run', 'FAILED', 1)
 
+    def test_planted_a_scrub_begun_and_ended_during_the_hold(self):
+        # A scrub of this pool ends within a second: begun, it reads `scrub repaired`, not `in progress`.
+        self.c.w('pool-after.txt', SCAN_OK)
+        self.assertLine('nothing_run', 'FAILED', 1)
+
     def test_a_pool_status_that_did_not_return_is_the_rigs(self):
         self.c.w('pool-after.rc', '124\n')
         self.assertLine('nothing_run', 'ERROR', 2)
@@ -335,6 +363,10 @@ class ThePassThrough(CourseCase):
         self.assertEqual(self.verdict('lifted'), 'FAILED')
         self.assertEqual(self.verdict('scrub_run'), 'ERROR')
         self.assertEqual(self.rc, 1)
+
+    def test_a_lift_seen_in_serve_1s_status_is_the_rigs(self):
+        self.c.w('lifted.tsv', f'ms\t{RESCUE_MS + 5000}\nseconds\t5\nanswered\t1\npid\t{PID1}\nheld\t0\n')
+        self.assertLine('lifted', 'ERROR')
 
     def test_serve_2_that_never_answered_is_the_rigs(self):
         for t in ('ms\tnone\nseconds\t300\nanswered\t0\npid\t\nheld\t\n',
@@ -374,6 +406,11 @@ class ThePassThrough(CourseCase):
         self.c.w('scrub-told.tsv', f'rc\t0\nstart_ms\t{A}\nend_ms\t{B}\nwait_rc\t124\nscrubbed_ms\t{A + 900_000}\n')
         self.assertLine('scrub_run', 'FAILED', 1)
 
+    def test_no_tell_to_judge_where_the_scrub_was_refused(self):
+        self.c.w('scrub-told.rc', '13\n')
+        self.c.w('scrub-told.err', REFUSAL + '\n')
+        self.assertLine('tell', 'ERROR')
+
     def test_planted_a_daemon_that_refuses_the_tell(self):
         self.c.w('scrub-told.err', 'skyzfs-agent: the daemon was not told that a scrub of tank runs (answered '
                                    '`no-answer`): its misses are read through the cache\n')
@@ -400,6 +437,34 @@ class ThePassThrough(CourseCase):
     def test_planted_a_miss_stored_during_the_pass_through(self):
         self.c.edit(A + 5000, EXPIRY_SEEN, filled=101)
         self.assertLine('not_stored', 'FAILED', 1)
+
+    def test_planted_misses_stored_before_the_first_poll_reading_1(self):
+        # #265's review, B1: a scrub that ends within a second stores every miss before the first poll that
+        # reads cache_scrub 1; every such poll then reads the same, higher cache_filled. Passed under the old
+        # check, which compared only polls reading 1 with each other.
+        self.c.edit(A + 1000, LAST, filled=100 + 18086)
+        self.c.status('expired', scrub=0, passed=500, filled=100 + 18086, expired=1)
+        self.assertLine('not_stored', 'FAILED', 1)
+
+    def test_planted_misses_stored_seen_only_after_the_expiry(self):
+        self.c.status('expired', scrub=0, passed=500, filled=150, expired=1)
+        self.assertLine('not_stored', 'FAILED', 1)
+
+    def test_a_scrub_past_its_90_s_holds_only_the_polls(self):
+        self.c.w('scrub-told.tsv', f'rc\t0\nstart_ms\t{A}\nend_ms\t{B}\nwait_rc\t0\nscrubbed_ms\t{A + 100_000}\n')
+        self.c.status('expired', scrub=0, passed=500, filled=150, expired=1)
+        self.assertLine('not_stored', 'ok', 0)
+
+    def test_fill_figures_missing_are_the_rigs(self):
+        self.c.status('pre-told', scrub=0, passed=0, filled=None)
+        self.assertLine('not_stored', 'ERROR', 2)
+        c = Course()
+        try:
+            c.edit(A + 5000, A + 6000, filled=None)
+            rc, got = c.lines()
+            self.assertEqual(got['not_stored'][0], 'ERROR', got['not_stored'])
+        finally:
+            c.close()
 
     def test_planted_nothing_passed(self):
         self.c.status('expired', scrub=0, passed=0, filled=100, expired=1)
@@ -432,6 +497,10 @@ class ThePassThrough(CourseCase):
 
     def test_planted_an_expiry_counted_and_not_said(self):
         self.c.serve_log('')
+        self.assertLine('expiry_said', 'FAILED', 1)
+
+    def test_planted_an_expiry_line_with_another_count(self):
+        self.c.serve_log(EXPIRY.replace('(cache_scrub_expired 1)', '(cache_scrub_expired 2)') + '\n')
         self.assertLine('expiry_said', 'FAILED', 1)
 
     def test_planted_an_expiry_said_twice(self):
@@ -469,6 +538,10 @@ class TheControl(CourseCase):
     def test_nothing_absent_shows_nothing(self):
         self.c.status('untold-after', scrub=0, passed=500, filled=300, expired=1)
         self.assertLine('ctl_untold', 'ERROR', 2)
+
+    def test_no_poll_during_the_untold_scrub_is_the_rigs(self):
+        self.c.rows = [r for r in self.c.rows if r['ms'] < C]
+        self.assertLine('ctl_untold', 'ERROR')
 
     def test_a_control_that_did_not_run_is_the_rigs(self):
         self.c.rm('scrub-untold.tsv')

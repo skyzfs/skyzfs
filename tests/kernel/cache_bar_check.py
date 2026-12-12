@@ -38,11 +38,13 @@ The lines:
   where it ran but the status read after it says no write was held then
   (the hold had ended).
 - nothing_run: `zpool status -p` after the refusal shows no scrub in
-  progress; FAILED where it does, ERROR where the status did not return
-  or one before the refusal already showed a scrub in progress.
+  progress and the same scan line as before it (a scrub of this pool
+  ends within a second, so one begun reads `scrub repaired ...`); FAILED
+  where either differs, ERROR where a status did not return or the one
+  before already showed a scrub in progress.
 - lifted: serve 2 (no plant), which took the device over at the bound,
   let the held writes go (#257): lifted.tsv names when no write was held
-  any more. FAILED where serve 2 answered (its pid, cache_writes_held a
+  any more, in an answer of serve 2's pid. FAILED where serve 2 answered (its pid, cache_writes_held a
   number) and still held writes at the limit; ERROR where it did not
   answer or the last answer was not its own (the lead's ruling on #265).
 - scrub_run: the same command once lifted ended 0, and `zpool wait -t
@@ -50,7 +52,8 @@ The lines:
   another way, or the scrub had not ended BAR_SCRUB_S on; ERROR where
   the hold was never lifted.
 - tell: the agent said nothing on standard error (NOT_TOLD: the daemon
-  did not take `scrub running=yes`).
+  did not take `scrub running=yes`); ERROR where the agent's scrub did
+  not end 0 (no tell to judge).
 - told: some poll of serve 2 from the tell's end to before the expiry
   can be (start_ms + EXPIRES_MS) reads cache_scrub 1, and every poll
   from LAG_MS after the tell's end to then reads cache_scrub 1 and
@@ -60,10 +63,14 @@ The lines:
   value before the tell (status-pre-told.txt): the scrub missed (the
   seed's blocks were never read through the volume) and each miss was
   passed through.
-- not_stored: across each two successive polls of serve 2 that both read
-  cache_scrub 1 and the same cache_scrub_expired, cache_filled does not
-  move: a miss during the pass-through is not filled; ERROR where fewer
-  than two polls read cache_scrub 1.
+- not_stored: cache_filled before the tell (status-pre-told.txt) is the
+  baseline; every poll of serve 2 from the tell on that reads cache_scrub
+  1 and cache_scrub_expired 0, and status-expired.txt where the scrub
+  ended before its 90 s (nothing reads between), read it: a miss during
+  the pass-through is not filled. The baseline is taken before the tell
+  because a scrub that ends within a second does all its I/O before the
+  first poll that reads 1 (#265's review, B1). ERROR where a figure is
+  missing or no poll reads cache_scrub 1.
 - expired: every poll of serve 2 from end_ms + EXPIRES_MS + LAG_MS +
   SLACK_MS on reads cache_scrub 0 and cache_scrub_expired 1, and the
   last status (rest, else end, else the last poll) cache_scrub_expired
@@ -80,7 +87,7 @@ The lines:
 - ctl_told, ctl_passed (INFO): told's and passed's tests over the
   control's scrub, issued directly and never told: from its start to
   LAG_MS + SLACK_MS after its end, a poll reading cache_scrub 1 (none
-  expected), and cache_passed's rise from status-pre-untold.txt to
+  expected; no poll with the key there is the premise's ERROR), and cache_passed's rise from status-pre-untold.txt to
   status-untold-after.txt (none expected).
 - ctl_untold: CAUGHT where each pin of EXPECTED['ctl'] reads FAILED
   under the control (a scrub not told is not passed through: the
@@ -94,7 +101,9 @@ The pins that read status v26's keys (cache_scrub, cache_passed,
 cache_scrub_expired; #264) are WAITING where no poll of serve 2 has
 them or serve 2's status_version is under 26 (a daemon_ref from before
 #264, whose `status` prints no such key; a reader of v26 prints them as
-0 for an older file, which is no evidence either way), never FAILED.
+0 for an older file, which is no evidence either way), never FAILED. A
+course with no poll of serve 2 at all is the rig's ERROR: no evidence
+is not an older daemon.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -242,22 +251,31 @@ def judge_refused(f, held):
 SCRUBBING = re.compile(r'scan:\s+scrub in progress')
 
 
+def scan_of(text):
+    m = re.search(r'scan:.*', text or '')
+    return m.group(0).strip() if m else None
+
+
 def judge_nothing_run(f, held):
+    """The scan line after the refusal: no scrub in progress, and none since the one before (a scrub of this
+    pool takes under a second, so one begun and ended reads `scrub repaired ...`; #265's review)."""
     if not held:
         return 'nothing_run', 'ERROR', 'no write was held: the bar was not exercised'
     before, rcb = f.text('pool-before.txt'), (f.text('pool-before.rc') or '').strip()
     after, rca = f.text('pool-after.txt'), (f.text('pool-after.rc') or '').strip()
-    if after is None or not rca:
-        return 'nothing_run', 'ERROR', 'no pool-after.txt or pool-after.rc'
-    if rca != '0':
-        return 'nothing_run', 'ERROR', f'zpool status after the refusal ended {rca}: {cc.flat(after)[:200]}'
-    if rcb == '0' and before is not None and SCRUBBING.search(before):
+    if after is None or not rca or before is None or not rcb:
+        return 'nothing_run', 'ERROR', 'no pool-before.txt, pool-before.rc, pool-after.txt or pool-after.rc'
+    if rcb != '0' or rca != '0':
+        return 'nothing_run', 'ERROR', (f'zpool status before and after the refusal ended {rcb} and {rca}: '
+                                        f'{cc.flat(after)[:200]}')
+    if SCRUBBING.search(before):
         return 'nothing_run', 'ERROR', 'a scrub was in progress before the refusal already: nothing to tell'
-    m = re.search(r'scan:.*', after)
-    scan = m.group(0).strip() if m else 'no scan line'
+    sb, sa = scan_of(before), scan_of(after)
     if SCRUBBING.search(after):
-        return 'nothing_run', 'FAILED', f'a scrub began during the hold: {scan}'
-    return 'nothing_run', 'ok', scan
+        return 'nothing_run', 'FAILED', f'a scrub began during the hold: {sa}'
+    if sa != sb:
+        return 'nothing_run', 'FAILED', f'the scan line changed over the refusal: {sb or "none"}, then {sa}'
+    return 'nothing_run', 'ok', f'the scan line as before: {sa or "none"}'
 
 
 # --- The pass-through. ---
@@ -269,12 +287,15 @@ def judge_lifted(f):
     t, work = f.tsv('lifted.tsv'), f.tsv('work.tsv')
     if t is None:
         return 'lifted', 'ERROR', 'no lifted.tsv: the course did not reach the take-over\'s end'
-    if (t.get('ms') or '').isdigit():
-        return 'lifted', 'ok', f'no write held {t.get("seconds")} s after serve 2 took the device over'
     pid2 = (work or {}).get('serve2_pid') or ''
     answered, pid, held = num(t.get('answered')), t.get('pid') or '', num(t.get('held'))
     if not pid2.isdigit():
         return 'lifted', 'ERROR', 'no serve2_pid in work.tsv: serve 2 was not reached'
+    if (t.get('ms') or '').isdigit():
+        if pid != pid2 or held != 0:
+            return 'lifted', 'ERROR', (f'lifted.tsv names a time, but its answer was pid {pid or "none"}\'s with '
+                                       f'{t.get("held")} held, not serve 2\'s ({pid2}) with 0')
+        return 'lifted', 'ok', f'no write held {t.get("seconds")} s after serve 2 (pid {pid2}) took the device over'
     if not answered or held is None:
         return 'lifted', 'ERROR', (f'serve 2 (pid {pid2}) gave no status with cache_writes_held in '
                                    f'{t.get("seconds")} s: it did not answer, the case was not reached')
@@ -309,9 +330,11 @@ def judge_scrub_run(f, lifted_ok):
 
 
 def judge_tell(f, v26):
-    err = f.text('scrub-told.err')
-    if err is None:
-        return 'tell', 'ERROR', 'no scrub-told.err'
+    err, rc = f.text('scrub-told.err'), (f.text('scrub-told.rc') or '').strip()
+    if err is None or not rc:
+        return 'tell', 'ERROR', 'no scrub-told.err or scrub-told.rc'
+    if rc != '0':
+        return 'tell', 'ERROR', f'the agent\'s scrub ended {rc}: no tell to judge (scrub_run says why)'
     said = [ln for ln in err.splitlines() if NOT_TOLD in ln]
     if not said:
         return 'tell', 'ok', 'the daemon took `scrub running=yes`'
@@ -358,25 +381,41 @@ def judge_passed(f, key='passed', before='pre-told', after='expired'):
     return key, 'ok', f'cache_passed {p0} before the scrub and {p1} after'
 
 
-def judge_not_stored(rows):
-    on = [r for r in rows if r.get('cache_scrub') == '1']
-    if len(on) < 2:
-        return 'not_stored', 'ERROR', f'{len(on)} polls of serve 2 read cache_scrub 1: nothing to judge'
-    pairs = 0
-    for x, y in zip(rows, rows[1:]):
-        if x.get('cache_scrub') != '1' or y.get('cache_scrub') != '1':
-            continue
-        if x.get('cache_scrub_expired') != y.get('cache_scrub_expired'):
-            continue
-        pairs += 1
-        if x.get('cache_filled') != y.get('cache_filled'):
-            return 'not_stored', 'FAILED', (f'cache_filled {x.get("cache_filled")} at {x["ms"]} and '
-                                            f'{y.get("cache_filled")} at {y["ms"]}, both reading cache_scrub 1: a '
-                                            'miss was stored during the pass-through')
-    if pairs == 0:
-        return 'not_stored', 'ERROR', 'no two successive polls of serve 2 read cache_scrub 1'
-    return 'not_stored', 'ok', (f'cache_filled {on[0].get("cache_filled")} through {pairs} pairs of polls reading '
-                                'cache_scrub 1')
+def judge_not_stored(f, rows, a):
+    """not_stored: cache_filled of the status before the tell (status-pre-told.txt) is the baseline; every
+    poll of serve 2 from the tell on that reads cache_scrub 1 and cache_scrub_expired 0, and the status after
+    the expiry (where the scrub ended before its 90 s: nothing reads between), must read it. A told scrub that
+    ends within a poll's second (run 49012771624) does all its I/O before the first poll that reads 1: the
+    baseline is taken before the tell for that (#265's review, B1)."""
+    st = f.status('pre-told')
+    base = None if st is None else num(st.get('cache_filled'))
+    if base is None:
+        return 'not_stored', 'ERROR', 'no cache_filled in status-pre-told.txt: no baseline'
+    on = [r for r in rows if r['ms'] >= a and r.get('cache_scrub') == '1' and r.get('cache_scrub_expired') == '0']
+    if not on:
+        return 'not_stored', 'ERROR', 'no poll of serve 2 from the tell on reads cache_scrub 1: nothing to judge'
+    bad = [r for r in on if num(r.get('cache_filled')) is None]
+    if bad:
+        return 'not_stored', 'ERROR', f'a poll reading cache_scrub 1 at {bad[0]["ms"]} has no cache_filled number'
+    moved = [r for r in on if num(r.get('cache_filled')) != base]
+    if moved:
+        r = moved[0]
+        return 'not_stored', 'FAILED', (f'cache_filled {base} before the tell and {r.get("cache_filled")} '
+                                        f'{(r["ms"] - a) / 1000:.1f} s after it, cache_scrub 1: a miss was stored '
+                                        'during the pass-through')
+    t = f.tsv('scrub-told.tsv') or {}
+    done = num(t.get('scrubbed_ms'))
+    said = f'cache_filled {base} before the tell and at {len(on)} polls reading cache_scrub 1'
+    if done is None or done + SLACK_MS >= a + EXPIRES_MS:
+        return 'not_stored', 'ok', f'{said} (the scrub ran past its 90 s: the status after the expiry not held)'
+    ex = f.status('expired')
+    after = None if ex is None else num(ex.get('cache_filled'))
+    if after is None:
+        return 'not_stored', 'ERROR', 'no cache_filled in status-expired.txt'
+    if after != base:
+        return 'not_stored', 'FAILED', (f'cache_filled {base} before the tell and {after} after the expiry, with '
+                                        'nothing read between the scrub\'s end and then: a miss was stored')
+    return 'not_stored', 'ok', f'{said}, and after the expiry'
 
 
 def last_status(f, rows):
@@ -468,7 +507,9 @@ def control_lines(f, rows):
     if f0 is None or f1 is None or f1 <= f0:
         return [], (f'cache_filled {f0} then {f1} over the untold scrub: nothing was absent, and the control shows '
                     'nothing either way')
-    window = [r for r in rows if a <= r['ms'] <= e + LAG_MS + SLACK_MS]
+    window = [r for r in rows if a <= r['ms'] <= e + LAG_MS + SLACK_MS and 'cache_scrub' in r]
+    if not window:
+        return [], 'no poll of serve 2 with cache_scrub from the untold scrub\'s start to its end and the lag'
     on = [r for r in window if r.get('cache_scrub') == '1']
     told = ('told', 'FAILED' if not on else 'ok',
             f'{len(on)} of {len(window)} polls of the untold scrub read cache_scrub 1')
@@ -518,6 +559,9 @@ def judge(rdir, rep):
         rows = serve2_rows(f)
         if rows is None:
             raise RigError('no poll.tsv or no serve2_pid in work.tsv')
+        if not rows:
+            raise RigError('no poll of serve 2 (its pid) in poll.tsv: the poller or the pid failed, and an older '
+                           'daemon cannot be told from no evidence')
         v26 = has_v26(rows)
         vers = sorted({r.get('status_version') for r in rows if r.get('status_version')})
         rep.put('status_version', 'INFO', f'serve 2: {" ".join(vers) or "none"} ({len(rows)} polls)')
@@ -533,7 +577,7 @@ def judge(rdir, rep):
         else:
             out.put(*judge_told(rows, a, b))
             out.put(*judge_passed(f))
-            out.put(*judge_not_stored(rows))
+            out.put(*judge_not_stored(f, rows, a))
             out.put(*judge_expired(f, rows, a, b))
             out.put(*judge_expiry_said(f))
         out.put(*judge_scrub_clean(f))

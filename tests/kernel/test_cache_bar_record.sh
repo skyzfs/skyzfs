@@ -175,14 +175,14 @@ is "a writer that never ends: a verdict and the course ends" "$(end_with 30 1)" 
 is "... lost.txt says why" "$(grep -c 'had not ended 1 s after serve 2' "$T/e/lost.txt")" 1
 
 # The hold's end awaited.
-lift_with() { # HELD-READS [the status of a held read: a key or none]
+lift_with() { # HELD-READS [the status of a held read: a key or none] [serve's pid, 77 by default]
     rm -rf "${T:?}/l"; mkdir -p "$T/l"
     local held='echo "pid 77"; echo "cache_writes_held 5"'
     [ "${2:-}" != none ] || held='exit 1'
     printf '#!/bin/bash\necho x >> %s/reads; n=$(wc -l < %s/reads)\nif [ "$n" -gt %s ]; then echo "pid 77"; echo "cache_writes_held 0"; else %s; fi\n' \
         "$T/l" "$T/l" "$1" "$held" > "$T/l/skyzfsd"
     chmod +x "$T/l/skyzfsd"
-    ( src; CDIR=$T/l; SKYZFSD=$T/l/skyzfsd; VOL=v; RUN=r; BAR_LIFT_S=3
+    ( src; CDIR=$T/l; SKYZFSD=$T/l/skyzfsd; VOL=v; RUN=r; BAR_LIFT_S=3; SERVE_PID=${3:-77}
       sleep() { SECONDS=$((SECONDS + 1)); }; bar_lifted )
     awk -F'\t' '$1 == "ms" { m = ($2 ~ /^[0-9]{13}$/ ? "N" : $2) } $1 == "answered" { a = $2 } $1 == "held" { h = $2 }
                 $1 == "pid" { p = $2 } END { print m, a, "pid=" p, "held=" h }' "$T/l/lifted.tsv"
@@ -190,6 +190,7 @@ lift_with() { # HELD-READS [the status of a held read: a key or none]
 is "the hold's end: when a status says no write held" "$(lift_with 1)" "N 2 pid=77 held=0"
 is "... none where it never does, with serve's answers and its last" "$(lift_with 99)" "none 3 pid=77 held=5"
 is "... a status that could not be read is no end, and no answer" "$(lift_with 99 none)" "none 0 pid= held="
+is "... a status of another pid saying no write held is no end" "$(lift_with 1 key 78)" "none 3 pid=77 held=0"
 
 # The scrubs: told through the agent, untold issued directly; each awaited.
 is "the told scrub goes through the agent, the untold one straight to zpool" \

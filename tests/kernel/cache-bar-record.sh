@@ -225,7 +225,9 @@ bar_lifted() {
         if [ -n "$held" ]; then
             answered=$((answered + 1)); last=$held; pid=$(bar_key pid <<< "$st")
         fi
-        if [ "$held" = 0 ]; then
+        # The end only in an answer of serve 2's own (its pid), not in a
+        # status serve 1 left (#265's review).
+        if [ "$held" = 0 ] && [ "$pid" = "$SERVE_PID" ]; then
             printf 'ms\t%s\nseconds\t%s\nanswered\t%s\npid\t%s\nheld\t0\n' "$(evict_now)" "$((SECONDS - t0))" \
                 "$answered" "$pid" > "$CDIR/lifted.tsv"
             return 0
