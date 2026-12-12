@@ -48,12 +48,16 @@ in ms, the same clock) are judged in the hold.
   cache_reads_waiting above 0: a read that waits for a fetch with the
   store down stalls for that and not for a tag, which is the rig's error
   (ERROR). WAITING where no poll has the key.
-- reached: the case the course is about: more writes outstanding than
-  the depth. In the hold, the most writes ZFS had active at the device
-  (`zpool iostat -q`'s syncq_write and asyncq_write activ, read by the
-  header in iostat-head.txt) above the depth, or cache_writes_held_max at
-  the depth (every tag held by a write). ERROR otherwise: a run that
-  never had more writes outstanding than tags shows nothing about them.
+- reached: whether the run had more writes outstanding than the depth.
+  In the hold, the most writes ZFS had active at the device (`zpool
+  iostat -q`'s syncq_write and asyncq_write activ, read by the header in
+  iostat-head.txt) above the depth, or cache_writes_held_max at the
+  depth (every tag held by a write): ok. INFO otherwise, with the
+  figures (the lead's ruling on #260: runs 48954246662 and 48969033425
+  never had more than a few tens outstanding at 256, even with the
+  allocation throttle off, and the course does not force more). ERROR
+  only where there is no hold or no depth. Under the control a run that
+  did not reach it shows nothing: ctl_small_depth is ERROR there.
 - reads_go_on (the pin): in the hold, no read took READ_LIMIT_MS or more
   and no READ_LIMIT_MS passed with no read ending (M3.8a's watcher's
   2 s), the hold's start and end counted as ends. FAILED otherwise.
@@ -82,7 +86,13 @@ The control (chtagsc, `serve --depth CTL_DEPTH`): the same pins are
 judged and each is written as INFO, but an ERROR stays ERROR and a
 WAITING stays WAITING; the line ctl_small_depth is ok (CAUGHT) where a
 pin EXPECTED names is FAILED; else WAITING where one of them is WAITING;
-else ERROR where a pin is ERROR; else FAILED.
+else ERROR where a pin is ERROR or reached says the held writes never
+took every tag; else FAILED.
+
+What the course does not do: postgres under tpcb. The design note's
+check names tpcb with M3.8a's writer and reader; the course drives four
+sequential writers and the reader, and the tpcb leg moves to G2's exit
+run (M3.9), which has postgres (the lead's ruling on #260).
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -113,7 +123,7 @@ CTL = {'forced': 'ctl_small_depth'}
 EXPECTED = {'forced': ('reads_go_on',)}
 # --- The daemon's figures (#259). Fix them here and in
 # cache-tags-record.sh together. ---
-CTL_DEPTH = 16
+CTL_DEPTH = 4
 DEPTH_FLOOR, DEPTH_CAP, MAX_ACTIVE_DEFAULT = 64, 256, 1000
 # The reads' limit: M3.8a's watcher's 2 s.
 READ_LIMIT_MS = 2000
@@ -432,7 +442,7 @@ def judge_reached(rows, f, depth):
             f'({len(act)} samples); cache_writes_held_max {held_max if held_max is not None else "unread"}')
     if (act_max is not None and act_max > depth) or (held_max is not None and held_max >= depth):
         return 'reached', 'ok', said
-    return 'reached', 'ERROR', f'not more writes outstanding than the depth: {said}'
+    return 'reached', 'INFO', f'not more writes outstanding than the depth: {said}'
 
 
 def read_figures(reads, win):
@@ -630,10 +640,12 @@ def judge_control(kind, lines):
         return key, 'ok', f'--depth {CTL_DEPTH} caught by {" ".join(caught)}'
     if any(v == 'WAITING' and k in EXPECTED[kind] for k, v, _ in lines.lines):
         return key, 'WAITING', f'--depth {CTL_DEPTH}: {" ".join(EXPECTED[kind])} WAITING'
-    errors = [k for k, v, _ in lines.lines if v == 'ERROR']
+    errors = [f'{k} read ERROR' for k, v, _ in lines.lines if v == 'ERROR']
+    errors += ['the held writes never took every tag (reached)' for k, v, _ in lines.lines
+               if k == 'reached' and v == 'INFO']
     if errors:
         return key, 'ERROR', (f'--depth {CTL_DEPTH} caught by none of {" ".join(EXPECTED[kind])}, and '
-                              f'{" ".join(errors)} read ERROR: the control shows nothing either way')
+                              f'{"; ".join(errors)}: the control shows nothing either way')
     return key, 'FAILED', (f'--depth {CTL_DEPTH} caught by none of {" ".join(EXPECTED[kind])}: the course does '
                            'not see it')
 

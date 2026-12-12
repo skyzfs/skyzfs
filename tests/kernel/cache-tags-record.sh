@@ -14,22 +14,34 @@
 # held device (dm-delay's count). The depth was ruled from
 # zfs_vdev_max_active and not from a measurement: a bounded cache volume
 # serves at the next power of two at or above it, at least 64 and at most
-# 256 (#259). This course holds writes by the bound on the real daemon
-# with more writes outstanding than that depth, and measures the reads of
-# present blocks meanwhile.
+# 256 (#259). This course holds writes by the bound on the real daemon,
+# takes ZFS as far towards more writes outstanding than that depth as
+# its parameters go, and measures the reads of present blocks meanwhile.
 #   chtags   serve 2 at the depth the daemon sizes (256 at the module's
 #            default zfs_vdev_max_active of 1000);
-#   chtagsc  the control: serve 2 forced to `--depth CT_CTL_DEPTH` (16),
+#   chtagsc  the control: serve 2 forced to `--depth CT_CTL_DEPTH` (4),
 #            so that the held writes take every tag; the reads' stall
-#            must be caught.
+#            must be caught. (16 was not enough: run 48954246662 held at
+#            most 6 there.)
+# Whether the run had more writes outstanding than 256 is said (the
+# check's `reached`) and not forced: runs 48954246662 and 48969033425
+# had a few tens (the lead's ruling on #260).
+#
+# Not here: postgres under tpcb. The design note's check names tpcb; this
+# course drives four sequential writers and a reader of present blocks,
+# and the tpcb leg is in G2's exit run (M3.9), which has postgres.
 #
 # More than 256 writes outstanding. At ZFS's own defaults the vdev queue
 # keeps at most zfs_vdev_async_write_max_active (10) of a group's writes
-# active, and a ublk request is up to 1 MiB, so ZFS never has more than a
-# few tens of writes at the device (M3.8a's 346 were dm-delay's bios,
-# not requests). zfs_vdev_max_active (1000) is the premise the depth was
-# sized from; the course takes ZFS there: zfs_vdev_async_write_max_active
-# and _min_active set to CT_ACTIVE (1000), zfs_dirty_data_max to CT_D
+# active, and a ublk request is up to 1 MiB, so ZFS has a few tens of
+# writes at the device. M3.8a's counts were dm-delay's bios above a loop
+# device, not requests: the 346 was one 24.04 machine (run 48454216958,
+# fresh pool with a log device, small writes each with a flush, not seen
+# again on a rerun; 11 in the other five), and with #238's later count
+# 595 to 689 on a 64 GiB or aged pool. zfs_vdev_max_active (1000) is the
+# premise the depth was sized from; the course takes ZFS there:
+# zfs_vdev_async_write_max_active and _min_active set to CT_ACTIVE
+# (1000), the allocation throttle off (CT_TUNE_OPT), zfs_dirty_data_max to CT_D
 # (128 MiB, also what the floor is made of) and zfs_dirty_data_sync_percent
 # to CT_SYNC_PCT (80), so that a group is about 100 MiB of 128 KiB
 # writes (the non-rotating aggregation limit), all issued at once. The
@@ -129,7 +141,7 @@
 # --- The daemon's names. Fix them here and in cache_tags_check.py
 # together. ---
 CT_DEPTH_OPT=--depth
-CT_CTL_DEPTH=16
+CT_CTL_DEPTH=4
 # COURSE -> its kind: sized (the depth the daemon sizes) or forced (the
 # control's).
 ct_kind() {

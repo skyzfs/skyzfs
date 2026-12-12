@@ -52,6 +52,7 @@ is "another course is not refused" \
          . "$SCRIPT" 2>/dev/null; echo ran))" "ran"
 is "the control's depth is the check's" "$( (src; echo "$CT_DEPTH_OPT $CT_CTL_DEPTH") )" \
     "--depth $(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_tags_check as c; print(c.CTL_DEPTH)' "$HERE")"
+is "the control's depth is 4 (the lead's ruling on #260: 16 held at most 6)" "$( (src; echo "$CT_CTL_DEPTH") )" 4
 
 # The poller's row.
 row=$( (src; CT_KEYS="state cache_hold depth cache_bound"
@@ -293,7 +294,7 @@ is "serve 2: the premise, then the store down, then the import, then the reader,
 is "the hold, then the store back, then the writers asked to end" \
     "$(order_of ct_course 'ct_wait_hold|sleep "\$CT_HOLD_S"|ct_store up|ct_writers_end')" \
     "if sleep ct_store if "
-is "the control serves 2 with --depth 16, the course with nothing" \
+is "the control serves 2 with --depth CT_CTL_DEPTH, the course with nothing" \
     "$(grep -c 'if \[ "\$kind" = forced \]; then SERVE_ARGS=("\$CT_DEPTH_OPT" "\$CT_CTL_DEPTH"); else SERVE_ARGS=(); fi' "$SCRIPT")" 1
 is "the courses by name" "$(grep -cE '^rec_chtags\(\) \{ ct_course chtags; \}$|^rec_chtagsc\(\) \{ ct_course chtagsc; \}$' "$SCRIPT")" 2
 

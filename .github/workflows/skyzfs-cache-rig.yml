@@ -95,9 +95,11 @@ name: skyzfs-cache-rig
 # writes outstanding than the device's depth (zfs_vdev_async_write_max
 # and min_active 1000), and a reader of present blocks meanwhile. The pin:
 # at the depth the daemon sizes (256), no read takes 2 s and no 2 s pass
-# with no read ending while writes are held; the case must be reached
-# (ZFS's active writes above the depth, or every tag held), else ERROR.
-# chtagsc (`serve --depth 16`) must be caught.
+# with no read ending while writes are held. Whether ZFS had more writes
+# outstanding than the depth is said (`reached`, INFO when not), not
+# forced. chtagsc (`serve --depth 4`) must be caught, and is the rig's
+# ERROR where its held writes never took every tag. Postgres under tpcb
+# is not here: that leg is in G2's exit run.
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not

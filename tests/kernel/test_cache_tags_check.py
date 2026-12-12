@@ -85,7 +85,7 @@ class Run:
         self.root = tempfile.mkdtemp()
         self.cdir = os.path.join(self.root, 't')
         os.mkdir(self.cdir)
-        status = {'state': 'serving', 'depth': '256' if kind == 'sized' else '16', 'cache_volume': '1',
+        status = {'state': 'serving', 'depth': '256' if kind == 'sized' else '4', 'cache_volume': '1',
                   'cache_bound': str(BOUND), 'cache_used_image': str(800 << 20), 'cache_used_state': str(STATE),
                   'cache_since_cut': str(64 << 20)}
         self.files = {
@@ -141,6 +141,16 @@ class Run:
         ct.judge(name, self.root, rep)
         shutil.rmtree(self.root)
         return rep.got
+
+    def main(self, name='chtags'):
+        """The check's exit for this run, as the rig calls it."""
+        for fn, t in self.files.items():
+            with open(os.path.join(self.cdir, fn), 'w') as fh:
+                fh.write(t)
+        p = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'cache_tags_check.py'), name, self.root, '-',
+                            '-', str(SIZE)], capture_output=True, text=True)
+        shutil.rmtree(self.root)
+        return p.returncode
 
 
 def verdict(got, key):
@@ -250,11 +260,24 @@ class TestPins(unittest.TestCase):
         got = Run().set('hold.tsv', 'held_ms\tnone\nwait_s\t300\n').polls(rows).judge()
         self.assertIn('cache_past_bound 2 to 2', got['hold_bound'][1])
 
-    def test_not_more_outstanding_than_the_depth_is_the_rigs(self):
+    def test_not_more_outstanding_than_the_depth_is_said_not_judged(self):
         r = Run().polls(held_rows(n_held=40)).set('queue.tsv', 'ms\tinflight\tiostat\n' + ''.join(
             f'{ms}\t1 40\t{iostat_row(2, 38)}\n' for ms in range(DOWN, UP, 1000)))
         got = r.judge()
-        self.assertEqual(verdict(got, 'reached'), 'ERROR')
+        self.assertEqual(verdict(got, 'reached'), 'INFO')
+        self.assertIn('most active writes in the hold 40', got['reached'][1])
+        self.assertIn('cache_writes_held_max 40', got['reached'][1])
+        self.assertEqual(verdict(got, 'reads_go_on'), 'ok')
+
+    def test_the_case_not_reached_is_no_error_of_the_run(self):
+        r = Run().polls(held_rows(n_held=40)).set('queue.tsv', 'ms\tinflight\tiostat\n' + ''.join(
+            f'{ms}\t1 40\t{iostat_row(2, 38)}\n' for ms in range(DOWN, UP, 1000)))
+        self.assertEqual(r.main(), 0)
+
+    def test_no_depth_is_the_rigs(self):
+        r = Run()
+        r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 256\n', ''))
+        self.assertEqual(verdict(r.judge(), 'reached'), 'ERROR')
 
     def test_every_tag_held_is_the_case_reached_without_the_queues(self):
         got = Run().set('queue.tsv', 'ms\tinflight\tiostat\n').judge()
@@ -267,7 +290,7 @@ class TestPins(unittest.TestCase):
     def test_queue_samples_outside_the_hold_do_not_count(self):
         r = Run().polls(held_rows(n_held=40)).set('queue.tsv', 'ms\tinflight\tiostat\n' + ''.join(
             f'{ms}\t1 40\t{iostat_row(2, 900 if ms < HELD else 30)}\n' for ms in range(DOWN, UP, 1000)))
-        self.assertEqual(verdict(r.judge(), 'reached'), 'ERROR')
+        self.assertEqual(verdict(r.judge(), 'reached'), 'INFO')
 
     def test_a_read_waiting_for_a_fetch_is_the_rigs(self):
         rows = held_rows()
@@ -368,7 +391,7 @@ class TestPins(unittest.TestCase):
 class TestControl(unittest.TestCase):
     def ctl_run(self):
         r = Run('forced')
-        r.polls(held_rows(n_held=16, depth='16'))
+        r.polls(held_rows(n_held=4, depth='4'))
         reads = [x for x in steady_reads(DOWN - 1000, UP + 10000) if not HELD <= x[0] < UP + 4000]
         reads.append((HELD + 100, UP + 4100))
         return r.reads(sorted(reads))
@@ -378,27 +401,39 @@ class TestControl(unittest.TestCase):
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ok')
         self.assertEqual(verdict(got, 'reads_go_on'), 'INFO')
         self.assertEqual(verdict(got, 'depth'), 'INFO')
-        self.assertIn('(under --depth 16) ok: depth 16', got['depth'][1])
+        self.assertIn('(under --depth 4) ok: depth 4', got['depth'][1])
 
     def test_the_control_not_caught_fails(self):
-        got = Run('forced').polls(held_rows(n_held=16, depth='16')).judge('chtagsc')
+        got = Run('forced').polls(held_rows(n_held=4, depth='4')).judge('chtagsc')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'FAILED')
 
     def test_the_control_with_the_rigs_error_shows_nothing(self):
-        got = Run('forced').polls(held_rows(n_held=16, depth='16')).set('reader.rc', '1\n').judge('chtagsc')
+        got = Run('forced').polls(held_rows(n_held=4, depth='4')).set('reader.rc', '1\n').judge('chtagsc')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
         self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
 
-    def test_the_controls_case_not_reached_is_the_rigs_not_a_catch(self):
-        r = self.ctl_run().polls(held_rows(n_held=4, depth='16')).set('queue.tsv', 'ms\tinflight\tiostat\n')
+    def test_the_controls_case_not_reached_still_lets_a_stall_be_caught(self):
+        r = self.ctl_run().polls(held_rows(n_held=2, depth='4')).set('queue.tsv', 'ms\tinflight\tiostat\n')
         got = r.judge('chtagsc')
-        self.assertEqual(verdict(got, 'reached'), 'ERROR')
-        # The stall is still a catch: a control's ERROR elsewhere does not hide it.
+        self.assertEqual(verdict(got, 'reached'), 'INFO')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ok')
 
-    def test_the_controls_depth_is_16(self):
+    def test_the_controls_case_not_reached_and_no_stall_is_the_rigs(self):
+        def run():
+            return Run('forced').polls(held_rows(n_held=2, depth='4')).set('queue.tsv', 'ms\tinflight\tiostat\n')
+        got = run().judge('chtagsc')
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
+        self.assertIn('never took every tag', got['ctl_small_depth'][1])
+        self.assertEqual(run().main('chtagsc'), 2)
+
+    def test_the_controls_case_reached_and_no_stall_fails(self):
+        r = Run('forced').polls(held_rows(n_held=4, depth='4')).set('queue.tsv', 'ms\tinflight\tiostat\n')
+        got = r.judge('chtagsc')
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'FAILED')
+
+    def test_the_controls_depth_is_4(self):
         r = self.ctl_run()
-        r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 16', 'depth 256'))
+        r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 4', 'depth 256'))
         got = r.judge('chtagsc')
         self.assertIn('FAILED', got['depth'][1])
 
