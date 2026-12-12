@@ -253,6 +253,13 @@ impl<D: Dir> InPlace<D> {
             let buf = buffer_of(op);
             return self.complete(id, Ok(()), buf);
         }
+        if self.mutants.has(Mutants::HOLD_FAILS) {
+            // The plant `hold-error`: the write fails with the volume,
+            // as an ENOSPC did before M3.8's step 3.
+            let result = self.mutated(Err(io::ErrorKind::StorageFull.into()));
+            let buf = buffer_of(op);
+            return self.complete(id, result, buf);
+        }
         if self.space.since.is_empty() {
             let said = self.hold_said(hold);
             self.space.say(said);
@@ -297,10 +304,12 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// Whether a write of the image that ended with `result` is held
-    /// for ENOSPC (point 4.5), and not failed: under the defect, it
-    /// fails the volume as before.
+    /// for ENOSPC (point 4.5), and not failed: under the defect, or the
+    /// plant `hold-error`, it fails the volume as before.
     pub(super) fn holds_enospc(&self, result: &io::Result<()>) -> bool {
-        matches!(result, Err(e) if is_enospc(e)) && !self.mutants.has(Mutants::ENOSPC_FAILS)
+        matches!(result, Err(e) if is_enospc(e))
+            && !self.mutants.has(Mutants::ENOSPC_FAILS)
+            && !self.mutants.has(Mutants::HOLD_FAILS)
     }
 
     /// Hold a write or a write-zeroes whose write of the image returned
@@ -386,8 +395,8 @@ impl<D: Dir> InPlace<D> {
     /// often never be posted. The word is shown from the last ENOSPC for
     /// at least [`ENOSPC_SHOWN`], and until every held write that met it
     /// is answered (its retry succeeded), whichever is later; it may so
-    /// be shown a while with no write held. The status's layout (v24)
-    /// does not change.
+    /// be shown a while with no write held. The status's layout (v24,
+    /// then) did not change.
     fn enospc_latched(&self) -> bool {
         let Some(at) = self.space.enospc_at else {
             return false;

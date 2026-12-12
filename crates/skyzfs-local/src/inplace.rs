@@ -275,6 +275,10 @@ pub use state::{
 };
 
 pub use evict::EvictFigures;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use evict::{EvictDie, EvictPoint};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use plant::Plant;
 pub use space::{Hold, SpaceFigures};
 pub use start::{
     create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
@@ -662,6 +666,14 @@ impl Mutants {
     /// What waits ahead of a request is looked at from the back
     /// (#245's review).
     pub(crate) const WAITS_BEHIND_REVERSED: u128 = 1 << 119;
+    /// A write that a hold would take (the bound's, free space's or
+    /// ENOSPC's) fails instead, with the volume, as an ENOSPC did before
+    /// M3.8's step 3 (`serve --plant hold-error`, step 4c).
+    pub(crate) const HOLD_FAILS: u128 = 1 << 120;
+    /// The held writes are run again by the free-space timer only: not
+    /// by a release, an `allow_cache_eviction(true)` or a pass's punch
+    /// (`serve --plant no-wake`, M3.8 step 4c).
+    pub(crate) const HELD_WOKEN_BY_TIMER_ONLY: u128 = 1 << 121;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -882,6 +894,9 @@ pub struct InPlace<D: Dir> {
     /// The test build's read held in the store (`hold.rs`).
     #[cfg(any(test, feature = "test-hooks"))]
     hold: hold::HoldRead,
+    /// The test build's kill point inside an eviction (`evict.rs`, "The
+    /// kill points"); empty in a default build.
+    evict_kill: evict::KillPoint,
 }
 
 /// Writes the failure marker, on whichever thread runs it.
@@ -1416,6 +1431,7 @@ impl<D: Dir> InPlace<D> {
             space: space::Space::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             hold: hold::HoldRead::Off,
+            evict_kill: evict::KillPoint::default(),
         };
         // What the instance before this one wrote by direct I/O may be
         // in the device's volatile cache only: this sync makes it
@@ -2650,6 +2666,8 @@ mod hold;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hold::OnHold;
 pub(crate) mod intent;
+#[cfg(any(test, feature = "test-hooks"))]
+mod plant;
 mod pool;
 pub(crate) mod present;
 mod space;
@@ -3962,7 +3980,9 @@ impl<D: Dir> InPlace<D> {
         // the timer (point 6).
         self.wake_pass();
         self.run_pass();
-        if !self.mutants.has(Mutants::RELEASE_NOT_RETRYING) {
+        if !self.mutants.has(Mutants::RELEASE_NOT_RETRYING)
+            && !self.mutants.has(Mutants::HELD_WOKEN_BY_TIMER_ONLY)
+        {
             self.run_held();
         }
         released
