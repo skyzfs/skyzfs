@@ -29,8 +29,10 @@
 # scrub -w`), a filler leaves the pool CH_WIDE_MB and a spare available
 # and is committed (evictable, not since-cut); then, with object storage
 # down, a wide range (a file of CH_WIDE_MB) is written and synced, so
-# that the cut that holds it cannot be committed; the store comes back
-# and at once the serve is stopped (SIGSTOP) until its lease has run out,
+# that no part of it is committed; the store comes back, and as soon as
+# the uploader has taken the cut that holds it (checking or reading it:
+# copies are made only for the cut being uploaded) the serve is stopped
+# (SIGSTOP) until its lease has run out,
 # node B takes the lease as another holder (CH_OTHER, ulost's way), and
 # the serve goes on with its uploader's lease lost (upload_state
 # lease_lost) for the rest of the course: no cut is committed or let go
@@ -136,7 +138,9 @@
 #   uplink.tsv and other-lease.txt (chold: when the uplink was gone, the
 #   uploader's state then, and node B's take of the lease); wide.tsv
 #   (chold: the pool's available bytes, the filler, the wide range, the
-#   uploaded count before the wide range and once the uplink was gone,
+#   uploader's state when the serve was stopped (taken: checking,
+#   reading, or none), the uploaded count before the wide range and once
+#   the uplink was gone,
 #   cuts_held, the copies, cache_since_cut and cache_evictable then);
 #   prescrub.rc;
 # - status-s0.txt, status-work.txt, status-rest.txt, end-status.txt;
@@ -377,15 +381,21 @@ ch_settled() {
 # and none released. The pool's blocks fetched (`zpool scrub -w`), a
 # filler that leaves the pool CH_WIDE_MB + CH_WIDE_SPARE_MB available,
 # committed (so that it is evictable and not since-cut); the store down;
-# the wide range (a file of CH_WIDE_MB) written and synced, so that the
-# cut that holds it cannot be committed; the store back after
-# CH_WIDE_DOWN_S and at once the uplink gone (ch_uplink_gone), so that
-# the cut is held for good; up to 30 s for a status with cuts_held above
-# 0; the wide file removed and synced. The writer then rewrites files in
+# the wide range (a file of CH_WIDE_MB) written and synced, so that no
+# part of it is committed (the uploader's check of head fails, and it
+# takes no cut); the store back after CH_WIDE_DOWN_S, and up to 60 s for
+# a status that says the uploader has taken the cut that holds the wide
+# range and is checking or reading it (a copy is made only for the cut
+# being uploaded: run 48953221575 on 26.04-arm, where the uplink went
+# with no cut taken, made 3 MiB of copies); at once the uplink gone
+# (ch_uplink_gone), so that its commit is refused and the cut is held
+# for good; up to 30 s for a status with cuts_held above 0; the wide
+# file removed and synced. The writer then rewrites files in
 # the freed range, the pool's only free space, so its writes overwrite
 # the held cut's blocks and each makes a copy. wide.tsv: the figures.
 ch_wide() {
     local avail fill wide=$((CH_WIDE_MB << 20)) spare=$((CH_WIDE_SPARE_MB << 20)) rc=0 up0 up1 held="" t0 _i
+    local st state cut taken=none
     lim 900 zpool scrub -w "$POOL" > "$CDIR/prescrub.out" 2>&1 || rc=$?
     echo "$rc" > "$CDIR/prescrub.rc"
     avail=$(zfs get -Hp -o value available "$POOL" 2>/dev/null) || avail=""
@@ -403,6 +413,14 @@ ch_wide() {
     if [ "$rc" != 0 ]; then ch_store up; rig_error "writing and syncing the wide range with the store down ended $rc"; fi
     while [ $((SECONDS - t0)) -lt "$CH_WIDE_DOWN_S" ]; do sleep 1; done
     ch_store up
+    t0=$SECONDS
+    while [ $((SECONDS - t0)) -lt 60 ]; do
+        st=$(timeout 5 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+        state=$(sed -n 's/^upload_state //p' <<< "$st" | head -n 1)
+        cut=$(sed -n 's/^upload_cut //p' <<< "$st" | head -n 1)
+        if [[ $state =~ ^(checking|reading)$ ]] && [[ $cut =~ ^[1-9][0-9]*$ ]]; then taken=$state; break; fi
+        sleep 0.05
+    done
     ch_uplink_gone
     up1=$(ch_get uploaded)
     for _i in $(seq 1 60); do
@@ -412,8 +430,8 @@ ch_wide() {
     done
     rm -f "$MNT/wide"
     lim 120 zpool sync "$POOL" > /dev/null 2>&1 || rig_error "zpool sync after the wide range's removal failed"
-    printf 'avail\t%s\nfill\t%s\nwide\t%s\nuploaded_before\t%s\nuploaded_gone\t%s\ncuts_held\t%s\ncopies\t%s\nsince_cut\t%s\nevictable\t%s\n' \
-        "$avail" "$((fill << 20))" "$wide" "${up0:-none}" "${up1:-none}" "${held:-none}" "$(ch_get cache_used_copies)" \
+    printf 'avail\t%s\nfill\t%s\nwide\t%s\ntaken\t%s\nuploaded_before\t%s\nuploaded_gone\t%s\ncuts_held\t%s\ncopies\t%s\nsince_cut\t%s\nevictable\t%s\n' \
+        "$avail" "$((fill << 20))" "$wide" "$taken" "${up0:-none}" "${up1:-none}" "${held:-none}" "$(ch_get cache_used_copies)" \
         "$(ch_get cache_since_cut)" "$(ch_get cache_evictable)" > "$CDIR/wide.tsv"
     CH_NFILES=$(( (CH_WIDE_MB - CH_WIDE_SPARE_MB) / CH_FILE_MB ))
     log "$NAME: the wide range of $CH_WIDE_MB MiB held (cuts_held ${held:-none}), the pool filled with $fill MiB"

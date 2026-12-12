@@ -71,9 +71,11 @@ chold (the wide range held, the uplink gone: node B holds the lease,
 nothing commits or is let go again, object storage up):
 - uplink: uplink.tsv says upload_state lease_lost once node B took the
   lease, no poll after it has `uploaded` above the first after it, and
-  wide.tsv says cuts_held above 0 and `uploaded` once the uplink was
-  gone what it was before the wide range (the wide range's cut was not
-  committed). ERROR otherwise (the rig's premise).
+  wide.tsv says the uploader had taken the wide range's cut when the
+  serve was stopped (taken checking or reading: copies are made only
+  for the cut being uploaded), cuts_held above 0, and `uploaded` once
+  the uplink was gone what it was before the wide range (the wide
+  range's cut was not committed). ERROR otherwise (the rig's premise).
 - copies, wide (INFO): the most cache_used_copies against the copies'
   term and the bound; wide.tsv's figures.
 - held_by_bound: a write held by the bound: the last read of
@@ -324,6 +326,9 @@ def judge_uplink(rows, f):
     if w is None:
         return 'uplink', 'ERROR', 'no wide.tsv: the wide range was not written'
     held, up0, up1 = number(w.get('cuts_held')), number(w.get('uploaded_before')), number(w.get('uploaded_gone'))
+    if w.get('taken') not in ('checking', 'reading'):
+        return 'uplink', 'ERROR', (f'wide.tsv: taken {w.get("taken")}: the serve was not stopped while the uploader '
+                                   'checked or read the wide range\'s cut, so no copy is made for it')
     if not held:
         return 'uplink', 'ERROR', f'wide.tsv: cuts_held {w.get("cuts_held")} once the uplink was gone: no cut held'
     if up0 is None or up1 is None or up1 != up0:
@@ -348,7 +353,7 @@ def judge_uplink(rows, f):
 def info_wide(f):
     w = f.table('wide.tsv') or {}
     return 'wide', 'INFO', ', '.join(f'{k} {w.get(k, "missing")}' for k in (
-        'avail', 'fill', 'wide', 'uploaded_before', 'uploaded_gone', 'cuts_held', 'copies', 'since_cut', 'evictable'))
+        'avail', 'fill', 'wide', 'taken', 'uploaded_before', 'uploaded_gone', 'cuts_held', 'copies', 'since_cut', 'evictable'))
 
 
 def info_copies(rows, size):

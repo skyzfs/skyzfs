@@ -163,10 +163,13 @@ is "chold's serve 1 has --hold-cuts and the lease of CH_LEASE_TTL_S, cfloor's no
 # and its spare, the filler committed, the store down, the wide range
 # written and synced, the store back after CH_WIDE_DOWN_S, the uplink
 # gone, cuts_held read, the wide file removed; wide.tsv.
-wide_with() { # AVAIL-MIB SETTLED(yes|no) HELD
+wide_with() { # AVAIL-MIB SETTLED(yes|no) HELD STATE-ONCE-UP
     rm -rf "${T:?}/x"; mkdir -p "$T/x/mnt"
-    printf '#!/bin/bash\nprintf "cache_since_cut %%s\\nupload_state idle\\nuploaded 7\\ncuts_held %s\\ncache_used_copies 9\\ncache_evictable 8\\n" %s\n' \
-        "$3" "$([ "$2" = yes ] && echo 1024 || echo 999999999)" > "$T/x/st"
+    cat > "$T/x/st" <<EOF2
+#!/bin/bash
+if [ -e "$T/x/up" ]; then echo "upload_state $4"; else echo "upload_state idle"; fi
+printf 'cache_since_cut %s\nuploaded 7\nupload_cut 5\ncuts_held $3\ncache_used_copies 9\ncache_evictable 8\n' $([ "$2" = yes ] && echo 1024 || echo 999999999)
+EOF2
     chmod +x "$T/x/st"
     (src; CDIR=$T/x; MNT=$T/x/mnt; POOL=p; SKYZFSD=$T/x/st; VOL=v; RUN=r; NAME=chold; CH_FIRST_S=1
      CH_WIDE_MB=3; CH_WIDE_SPARE_MB=1; CH_WIDE_DOWN_S=0
@@ -177,20 +180,23 @@ wide_with() { # AVAIL-MIB SETTLED(yes|no) HELD
      zpool() { echo "zpool $1" >> "$T/x/calls"; }
      lim() { shift; "$@"; }
      dd() { local a; for a in "$@"; do case $a in of=*) echo "dd ${a#of="$MNT"/}" >> "$T/x/calls" ;; count=*) echo "count ${a#count=}" >> "$T/x/calls" ;; esac; done; }
-     ch_store() { echo "store $1" >> "$T/x/calls"; }
+     ch_store() { echo "store $1" >> "$T/x/calls"; [ "$1" != up ] || touch "$T/x/up"; }
      ch_uplink_gone() { echo uplink >> "$T/x/calls"; }
      touch "$MNT/wide"
      ch_wide; echo "files $CH_NFILES" >> "$T/x/calls")
     printf '%s|%s|%s\n' "$(tr '\n' ' ' < "$T/x/calls")" "$(tr '\t\n' ': ' 2>/dev/null < "$T/x/wide.tsv")" \
         "$([ -e "$T/x/mnt/wide" ] && echo kept || echo removed)"
 }
-is "the wide range: filler, committed, store down, wide, store up, uplink gone, the file removed" \
-    "$(wide_with 10 yes 2)" \
-    "zpool scrub zfs get dd fill count 6 zpool sync store down dd wide count 3 zpool sync store up uplink zpool sync files 0 |avail:10485760 fill:6291456 wide:3145728 uploaded_before:7 uploaded_gone:7 cuts_held:2 copies:9 since_cut:1024 evictable:8 |removed"
-is "... a pool with no room for it: the rig's" "$(wide_with 3 yes 2 | cut -d'|' -f1)" "zpool scrub zfs get rig_error "
-is "... a filler never committed: the rig's" "$(wide_with 10 no 2 | cut -d'|' -f1)" \
+is "the wide range: filler, committed, store down, wide, store up, the cut taken, uplink gone, the file removed" \
+    "$(wide_with 10 yes 2 reading)" \
+    "zpool scrub zfs get dd fill count 6 zpool sync store down dd wide count 3 zpool sync store up uplink zpool sync files 0 |avail:10485760 fill:6291456 wide:3145728 taken:reading uploaded_before:7 uploaded_gone:7 cuts_held:2 copies:9 since_cut:1024 evictable:8 |removed"
+is "... checking is taken too" "$(wide_with 10 yes 2 checking | grep -o 'taken:[a-z]*')" "taken:checking"
+is "... a cut not taken in 60 s, or one already committing, is kept as none for the check" \
+    "$(wide_with 10 yes 2 idle | grep -o 'taken:[a-z]*') $(wide_with 10 yes 2 committing | grep -o 'taken:[a-z]*')" "taken:none taken:none"
+is "... a pool with no room for it: the rig's" "$(wide_with 3 yes 2 reading | cut -d'|' -f1)" "zpool scrub zfs get rig_error "
+is "... a filler never committed: the rig's" "$(wide_with 10 no 2 reading | cut -d'|' -f1)" \
     "zpool scrub zfs get dd fill count 6 zpool sync rig_error "
-is "... no cut held is kept for the check" "$(wide_with 10 yes 0 | cut -d'|' -f2 | grep -o 'cuts_held:[0-9]*')" "cuts_held:0"
+is "... no cut held is kept for the check" "$(wide_with 10 yes 0 reading | cut -d'|' -f2 | grep -o 'cuts_held:[0-9]*')" "cuts_held:0"
 is "... the writer's files in the wide range less its spare" "$( (src; CH_WIDE_MB=200; CH_WIDE_SPARE_MB=16; echo $(( (CH_WIDE_MB - CH_WIDE_SPARE_MB) / CH_FILE_MB ))) )" 46
 is "... and the writer rewrites that many" "$(grep -c 'n=h\$((k % \${CH_NFILES:-\$CH_FILES}))' "$SCRIPT")" 1
 

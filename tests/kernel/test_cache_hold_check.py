@@ -83,7 +83,7 @@ class Course:
         w('verdicts.tsv', '')
         if self.family == 'hold':
             w('uplink.tsv', f'gone_ms\t{T0 + 50}\nstate\tlease_lost\n')
-            w('wide.tsv', f'avail\t{300 * MIB}\nfill\t{84 * MIB}\nwide\t{200 * MIB}\nuploaded_before\t5\n'
+            w('wide.tsv', f'avail\t{300 * MIB}\nfill\t{84 * MIB}\nwide\t{200 * MIB}\ntaken\treading\nuploaded_before\t5\n'
                           f'uploaded_gone\t5\ncuts_held\t2\ncopies\t{MIB}\nsince_cut\t{204 * MIB}\n'
                           f'evictable\t{80 * MIB}\n')
         w('sync.tsv', 'rc\t0\nseconds\t2\nlimit\t300\n')
@@ -274,7 +274,12 @@ class TestHold(Base):
         self.assertEqual(self.verdict('uplink'), 'ERROR')
 
     def test_uplink_is_the_rigs_where_the_wide_range_was_committed_or_no_cut_held(self):
-        wide = f'avail\t1\nfill\t1\nwide\t{200 * MIB}\nuploaded_before\t5\nuploaded_gone\t%s\ncuts_held\t%s\n'
+        wide = f'avail\t1\nfill\t1\nwide\t{200 * MIB}\ntaken\t%s\nuploaded_before\t5\nuploaded_gone\t%s\ncuts_held\t%s\n'
+        self.c.w('wide.tsv', wide % ('none', 5, 2))
+        self.assertEqual(self.verdict('uplink'), 'ERROR')
+        self.c.w('wide.tsv', wide % ('checking', 5, 2))
+        self.assertEqual(self.verdict('uplink'), 'ok')
+        wide = wide.replace('taken\t%s', 'taken\treading')
         self.c.w('wide.tsv', wide % (6, 2))
         self.assertEqual(self.verdict('uplink'), 'ERROR')
         self.c.w('wide.tsv', wide % (5, 0))
