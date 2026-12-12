@@ -512,6 +512,32 @@ class Planted(unittest.TestCase):
         self.assertEqual(got['pass_90'], 'ERROR')
         self.assertEqual(rep.rc, 2)
 
+    def test_two_polls_with_one_time(self):
+        # Row 3 (the first above 90 %) carries row 2's time: fell_90 reads the poll in its order, and the check
+        # goes on (it raised TypeError, and the course was lost to rig_error).
+        self.c.edit_rows(3, ms=self.c.rows[2]['ms'])
+        got, rep = self.c.lines()
+        self.assertNotIn('rig_error', got)
+        self.assertIn(f'fell from {SHARE * 96 // 100}', [ln for ln in rep.lines if ln.startswith('fell_90\t')][0])
+        self.assertEqual(rep.rc, 0)
+
+    def test_the_counters_in_the_statuses_and_not_in_the_poll_is_the_rigs(self):
+        # A v25 daemon (its statuses have both counters) and a poll that kept neither column: not WAITING.
+        self.keyed()
+        for r in [self.c.pre] + self.c.rows:
+            r.pop('cache_passes')
+            r.pop('cache_evicted')
+        self.c.write_poll()
+        got, rep = self.c.lines()
+        self.assertEqual((got['pass_90'], rep.rc), ('ERROR', 2))
+        # With the keys in no status either (a daemon from before v25), it waits.
+        for label in ('s0', 'work', 'end', 'rest'):
+            fn = 'end-status.txt' if label == 'end' else f'status-{label}.txt'
+            with open(os.path.join(self.c.e, fn)) as fh:
+                t = ''.join(ln for ln in fh if not ln.startswith(('cache_evicted ', 'cache_passes ')))
+            self.c.w(fn, t)
+        self.assertEqual(self.verdict('pass_90'), 'WAITING')
+
     def test_the_fall_from_above_90_is_said_with_no_counter(self):
         got, rep = self.c.lines()
         line = [ln for ln in rep.lines if ln.startswith('fell_90\t')][0]
@@ -623,13 +649,23 @@ class Controls(unittest.TestCase):
         c.done()
 
     def test_the_rigs_writer_failing_is_no_catch(self):
-        # A planted run whose writer could not make its file (exit 5), nothing written, nothing held: not CAUGHT
-        # by workload but the rig's error, exit 2, and the pin's ERROR stays ERROR under the plant.
+        # A planted run whose writer could not make its file (exit 5): nothing written, so nothing evicted, no
+        # pass, the image low in every poll and status. evicted and passes are FAILED and evicted is in
+        # EXPECTED, but the plant was never exercised: the control is the rig's error, exit 2, and the pin's
+        # ERROR stays ERROR under the plant.
         c = Course('cevictne', evict_keys=True)
+        c.evicted = c.passes = 0
+        for i in range(len(c.rows)):
+            c.rows[i] = c.row(c.rows[i]['ms'], image=SHARE * 5 // 100)
+        c.write_poll()
+        for label in ('work', 'end', 'rest'):
+            c.status(label, image=SHARE * 5 // 100)
         c.w('work.tsv', f'want\t{3 * BOUND}\nwritten\t0\nrc\t5\nended\tyes\nseconds\t1\nstall\tnone\n'
                         f'rescued\tno\nfirst\t4\nstart_ms\t{T0 + 500}\n')
         got, rep = c.lines(waiting={})
         self.assertEqual((got['ctl_no_evict'], got['workload'], rep.rc), ('ERROR', 'ERROR', 2))
+        # evicted is FAILED under the plant (a catch, were the rig's error not first).
+        self.assertIn('(under --plant no-evict) FAILED', [ln for ln in rep.lines if ln.startswith('evicted\t')][0])
         got, rep = c.lines()
         self.assertEqual((got['ctl_no_evict'], rep.rc), ('ERROR', 2))
         c.done()

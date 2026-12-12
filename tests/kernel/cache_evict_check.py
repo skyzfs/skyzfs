@@ -72,7 +72,9 @@ judge here. They are moved, not weakened.
   rise's first poll where there is none) to the poll of the fall. ERROR
   where the image was never above 90 % (the rig did not take it there);
   FAILED where it was and no fall had both counters. WAITING while the
-  counters are not in the poll (a daemon from before status v25, #254). The ERROR comes first: a run that never took the image above
+  counters are in no status of the course, poll or s0, work, end and
+  rest (a daemon from before status v25, #254); ERROR where a status has
+  them and the poll does not (the recorder's). The ERROR comes first: a run that never took the image above
   90 % reads ERROR whether or not the counters are there. A one-second
   poll does not see 95 %: the passes keep the image under it between
   polls. pass_end_95: at rest, at or under 95 % of the share, and
@@ -89,11 +91,11 @@ judge here. They are moved, not weakened.
 
 The control (cevictne: `serve --plant no-evict`): the same pins are
 judged and each is written as INFO, but an ERROR stays ERROR (the
-rig's, under a plant as without); the line ctl_no_evict is CAUGHT where
-one of the pins EXPECTED names for it is FAILED, ERROR where none is and
-a pin is ERROR (the rig failed: nothing is shown either way), FAILED
-where none is and no pin is ERROR. A FAILED pin outside EXPECTED does not
-catch it. WAITING where the daemon's help offers no such plant
+rig's, under a plant as without); the line ctl_no_evict is ERROR where
+any pin is ERROR, whatever else FAILED (the rig failed, and the plant may
+never have been exercised: a writer that wrote nothing evicts nothing),
+else CAUGHT where one of the pins EXPECTED names for it is FAILED, and
+FAILED where none is. A FAILED pin outside EXPECTED does not catch it. WAITING where the daemon's help offers no such plant
 (plant.txt `missing`).
 
 WAITING (#254 built what the table names): a pin in the table reads
@@ -513,7 +515,7 @@ def above_90(have, bound, size):
     return None
 
 
-def judge_pass_90(rows, bound, size):
+def judge_pass_90(rows, f, bound, size):
     """pass_90: a fall from above 90 % of the share to at or under it, with cache_passes risen over its window
     and cache_evicted above 0 at its end."""
     have = [(counted(r), r) for r in rows if counted(r)]
@@ -525,8 +527,13 @@ def judge_pass_90(rows, bound, size):
         return 'pass_90', 'ERROR', (f'the image\'s used bytes were never above 90 % of the share: the rig did not take '
                                     f'them there (most {most[1]} of a share of {share_at(bound, most, size)})')
     if not any('cache_passes' in r and 'cache_evicted' in r for _, r in have):
-        return 'pass_90', NOT_BUILT, (f'no poll has cache_passes and cache_evicted (the image above 90 % of the '
-                                      f'share at {above[0]}: {above[1]} of {above[2]})')
+        said = [label for label in ('s0', 'work', 'end', 'rest')
+                if 'cache_passes' in (f.status(label) or {}) and 'cache_evicted' in (f.status(label) or {})]
+        if said:
+            return 'pass_90', 'ERROR', (f'no poll has cache_passes and cache_evicted, but the statuses {" ".join(said)} '
+                                        'have both: the daemon has them and the poll did not keep them (the rig\'s)')
+        return 'pass_90', NOT_BUILT, (f'no status of the course has cache_passes and cache_evicted (the image above '
+                                      f'90 % of the share at {above[0]}: {above[1]} of {above[2]})')
     low, start, bare = None, None, []
     for c, r in have:
         share = share_at(bound, c, size)
@@ -556,14 +563,15 @@ def fell_90(rows, bound, size):
     above = above_90(have, bound, size) if have else None
     if above is None:
         return 'fell_90', 'INFO', 'the image was never above 90 % of the share in the poll'
+    # In the poll's order, not by its times: two reads can carry the same ms.
     top = None
     for c, r in have:
-        if r['ms'] < above[0]:
-            continue
         share = share_at(bound, c, size)
         if c[1] > pct(share, 90):
             if top is None or c[1] > top[1]:
                 top = (r['ms'], c[1])
+            continue
+        if top is None:
             continue
         return 'fell_90', 'INFO', (f'the image fell from {top[1]} at {top[0]} ({top[1] * 100 // max(share, 1)} % of '
                                    f'the share {share}) to {c[1]} at {r["ms"]} ({c[1] * 100 // max(share, 1)} %): '
@@ -658,7 +666,7 @@ def judge_pins(f, rep):
     rep.put(*judge_since_cut(rows, bound, size, number((work or {}).get('start_ms'))))
     rep.put(*judge_hold_words(rows))
     rep.put(*judge_hold_held(rows))
-    rep.put(*judge_pass_90(rows, bound, size))
+    rep.put(*judge_pass_90(rows, f, bound, size))
     rep.put(*fell_90(rows, bound, size))
     rep.put(*figures(rows, bound, size))
     if f.text('lost.txt') is not None:
@@ -684,13 +692,16 @@ def rename(line, key):
 def judge_control(kind, lines):
     """The control's line from the pins judged under the plant."""
     key = CTL[kind]
+    # A pin that is the rig's error (a writer that could not make its file, a file the course did not leave)
+    # means the plant may never have been exercised: what FAILED beside it (nothing evicted by a writer that
+    # wrote nothing) is no catch. ERROR before the catches are counted.
+    errors = [k for k, v, _ in lines.lines if v == 'ERROR']
+    if errors:
+        return key, 'ERROR', (f'--plant {kind}: {" ".join(errors)} read ERROR, the rig failed and the plant may not '
+                              'have been exercised: the control shows nothing either way')
     caught = [k for k, v, _ in lines.lines if v == 'FAILED' and k in EXPECTED[kind]]
     if caught:
         return key, 'ok', f'--plant {kind} caught by {" ".join(caught)}'
-    errors = [k for k, v, _ in lines.lines if v == 'ERROR']
-    if errors:
-        return key, 'ERROR', (f'--plant {kind} caught by none of {" ".join(EXPECTED[kind])}, and {" ".join(errors)} '
-                              'read ERROR: the rig failed, the control shows nothing either way')
     return key, 'FAILED', f'--plant {kind} caught by none of {" ".join(EXPECTED[kind])}: the course does not see it'
 
 
