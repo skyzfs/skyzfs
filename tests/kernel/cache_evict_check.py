@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""The cache rig's course cevict and its controls cevictne and cevictnw
-(M3.8; docs/skyzfs-m3-notes.md, "M3.8: design note", item 1, points 2
+"""The cache rig's course cevict and its control cevictne (M3.8; docs/skyzfs-m3-notes.md, "M3.8: design note", item 1, points 2
 to 4, item 6, step 4 as built in #248, and the rig plan, item 7):
 eviction keeps a bounded `cache` volume within its bound while its
 uploads commit, and every block reads back as written.
 
 Usage: cache_evict_check.py NAME DIR LOG BASE DEV_BYTES
 
-Called by cache_check.py (the cache rig's CUT_CHECK) for the three. What
+Called by cache_check.py (the cache rig's CUT_CHECK) for the two. What
 the course recorded is in DIR/e (cache-evict-record.sh says each file).
 The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv. A file the
 course should have left and did not is ERROR (the rig's), never a pass;
@@ -42,39 +41,46 @@ serve 1's start to the end.
 - since_cut: cache_since_cut at or under the share at every poll from the
   writer's start (work.tsv's start_ms; before it the new state names
   every region).
-- held_by_bound: cache_writes_held_max above 0 (a write was held by the
-  bound, and the workload line says it went on). ERROR where it is 0:
-  the rig did not take the volume to its bound.
 - hold_words: every poll's cache_hold is `none` or `bound`; `free_space`
   or `enospc` is FAILED (the file system has room: ERROR where a poll saw
   cache_fs_free under cache_reserve). hold_held: `none` exactly where
   cache_writes_held is 0.
-- held_age: while writes are held, cache_held_oldest_ms is at most the
-  time since the last poll that saw none held, plus AGE_SLACK_MS; 0
-  where none is held.
-- bound_brief: no poll shows cache_hold `bound` with cache_held_oldest_ms
-  at HOLD_LIMIT_MS or more ("held only briefly, until a pass evicts").
-  bound_seen (INFO): how often the poll saw the word, which a one-second
-  poll catches only by chance.
+
+Not here (the lead's ruling on #250): a write held by the bound
+(held_by_bound), the oldest held write's age and the hold of the bound's
+length, and the plant no-wake belong to the later course chold, with
+the uplink gone (`--hold-cuts`, no release). The share is the bound less
+the state and the copies' term; with the uploads committing the copies
+stay drained, so used stays under the share plus the copies' term and
+the bound cannot hold a write: those pins would pass with nothing to
+judge here. They are moved, not weakened.
+
 - evicted, passes: cache_evicted above 0 and cache_passes at least 1 at
   rest. WAITING while no status of the course has the key (coding adds
   them); FAILED where the key is there and wrong.
-- pass_90: once the image's used bytes reached 95 % of the share, a later
-  poll saw them at or under 90 % (ERROR where they never reached 95 %:
-  the rig did not take them there). pass_end_95: at rest, at or under 95
-  % of the share.
+- pass_90 (the lead's ruling on #250): a fall of the image's used bytes
+  from above 90 % of the share to at or under 90 %, over a window in
+  which cache_passes rose and at whose end cache_evicted is above 0. The
+  window runs from the last poll at or under 90 % before the rise (the
+  rise's first poll where there is none) to the poll of the fall. ERROR
+  where the image was never above 90 % (the rig did not take it there);
+  FAILED where it was and no fall had both counters. WAITING while the
+  counters are not in the status (status v25 adds both; v24 has
+  neither). A one-second poll does not see 95 %: the passes keep the
+  image under it between polls. pass_end_95: at rest, at or under 95 %
+  of the share.
 - not_failed: no lost.txt, and every poll and status says serving.
 - bound_terms (INFO): the bound, the least bound, the copies' term, the
   state at s0 and the share, the figures every other line rests on.
-- figures (INFO): the most used, image, since-cut, overshoot, writes held.
+- figures (INFO): the least and most used, the most image, since-cut,
+  overshoot, writes held and the oldest held write's age.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
-The controls (cevictne: `serve --plant no-evict`, cevictnw: `--plant
-no-wake`): the same pins are judged and each is written as INFO; the
-line ctl_no_evict (ctl_no_wake) is CAUGHT where one of the pins EXPECTED
-names for it is FAILED, FAILED where none is, ERROR where the rig did not
-take the volume to its bound and nothing else caught it. WAITING where
-the daemon's help offers no such plant (plant.txt `missing`).
+The control (cevictne: `serve --plant no-evict`): the same pins are
+judged and each is written as INFO; the line ctl_no_evict is CAUGHT
+where one of the pins EXPECTED names for it is FAILED, FAILED where none
+is. WAITING where the daemon's help offers no such plant (plant.txt
+`missing`).
 
 WAITING: as cache_under_check.py's. A pin in the table reads WAITING only
 while what it reads is not built (NOT_BUILT); built and wrong it is
@@ -96,27 +102,22 @@ import cache_under_check as uc  # noqa: E402
 
 RigError = cc.RigError
 
-COURSES = {'cevict': 'plain', 'cevictne': 'no-evict', 'cevictnw': 'no-wake'}
+COURSES = {'cevict': 'plain', 'cevictne': 'no-evict'}
 # A control's line, by its kind.
-CTL = {'no-evict': 'ctl_no_evict', 'no-wake': 'ctl_no_wake'}
+CTL = {'no-evict': 'ctl_no_evict'}
 # The pins a control must make FAILED, any one of them.
 EXPECTED = {
-    'no-evict': ('evicted', 'workload', 'course_workload', 'bound_brief', 'held_age', 'pass_90', 'pass_end_95',
-                 'used_bound', 'overshoot_rest'),
-    'no-wake': ('workload', 'course_workload', 'bound_brief', 'held_age'),
+    'no-evict': ('evicted', 'workload', 'course_workload', 'pass_90', 'pass_end_95', 'used_bound', 'overshoot_rest'),
 }
 # The pins whose daemon has not landed: KEY -> what builds it.
 WAITING = {
     'evicted': 'the status key cache_evicted (coding, M3.8)',
     'passes': 'the status key cache_passes (coding, M3.8)',
+    'pass_90': 'the status keys cache_passes and cache_evicted (status v25, coding, M3.8)',
     'ctl_no_evict': 'serve --plant no-evict (coding, M3.8)',
-    'ctl_no_wake': 'serve --plant no-wake (coding, M3.8)',
 }
 NOT_BUILT = uc.NOT_BUILT
 
-# --- The course's figures (cache-evict-record.sh). ---
-HOLD_LIMIT_MS = 10_000
-AGE_SLACK_MS = 5_000
 WORDS_OK = ('none', 'bound')
 WORDS_SPACE = ('free_space', 'enospc')
 COUNT = ('cache_used_image', 'cache_used_copies', 'cache_used_state')
@@ -151,12 +152,6 @@ class Lines:
 
     def put(self, key, verdict, detail):
         self.lines.append((key, verdict, detail))
-
-    def verdict(self, key):
-        for k, v, _ in self.lines:
-            if k == key:
-                return v
-        return None
 
 
 def number(v):
@@ -412,25 +407,6 @@ def judge_since_cut(rows, size, start_ms=None):
     return 'since_cut', 'ok', f'{seen} polls, at most {most}'
 
 
-def most_held(rows, f):
-    vals = [number(r.get('cache_writes_held_max')) for r in rows]
-    for label in ('end', 'rest'):
-        st = f.status(label)
-        if st is not None:
-            vals.append(number(st.get('cache_writes_held_max')))
-    vals = [v for v in vals if v is not None]
-    return max(vals) if vals else None
-
-
-def judge_held_by_bound(rows, f):
-    m = most_held(rows, f)
-    if m is None:
-        return 'held_by_bound', 'ERROR', 'no read of cache_writes_held_max'
-    if m == 0:
-        return 'held_by_bound', 'ERROR', ('cache_writes_held_max 0: no write was held by the bound, the rig did not '
-                                          'take the volume to its bound')
-    return 'held_by_bound', 'ok', f'cache_writes_held_max {m}'
-
 
 def fs_short(rows):
     for r in rows:
@@ -471,38 +447,6 @@ def judge_hold_held(rows):
     return 'hold_held', 'ok', f'{len(rows)} polls'
 
 
-def judge_held_age(rows):
-    if not rows:
-        return 'held_age', 'ERROR', 'no poll'
-    bad, free_at, most = [], rows[0]['ms'], 0
-    for r in rows:
-        n, age = number(r.get('cache_writes_held')), number(r.get('cache_held_oldest_ms'))
-        if n is None or age is None:
-            bad.append(f'{r["ms"]}: writes held {r.get("cache_writes_held")}, age {r.get("cache_held_oldest_ms")}')
-            continue
-        if n == 0:
-            if age != 0:
-                bad.append(f'{r["ms"]}: none held, cache_held_oldest_ms {age}')
-            free_at = r['ms']
-            continue
-        most = max(most, age)
-        if age > r['ms'] - free_at + AGE_SLACK_MS:
-            bad.append(f'{r["ms"]}: cache_held_oldest_ms {age}, held at most {r["ms"] - free_at} ms by the poll')
-    if bad:
-        return 'held_age', 'FAILED', '; '.join(bad[:4])
-    return 'held_age', 'ok', f'the oldest held write\'s age at most {most} ms, within {AGE_SLACK_MS} ms of the poll\'s'
-
-
-def judge_bound_brief(rows):
-    bound = [(r['ms'], number(r.get('cache_held_oldest_ms'))) for r in rows if r.get('cache_hold') == 'bound']
-    long = [(ms, a) for ms, a in bound if a is None or a >= HOLD_LIMIT_MS]
-    most = max((a for _, a in bound if a is not None), default=0)
-    seen = ('bound_seen', 'INFO', f'cache_hold bound in {len(bound)} of {len(rows)} polls, the oldest held write at '
-                                  f'most {most} ms (the limit {HOLD_LIMIT_MS} ms)')
-    if long:
-        return [('bound_brief', 'FAILED', f'cache_hold bound with the oldest held write {long[0][1]} ms old at '
-                                          f'{long[0][0]}, past {HOLD_LIMIT_MS} ms ({len(long)} polls)'), seen]
-    return [('bound_brief', 'ok', f'no hold of the bound {HOLD_LIMIT_MS} ms old in {len(rows)} polls'), seen]
 
 
 def last_with(rows, f, key):
@@ -528,29 +472,40 @@ def judge_counter(key, field, least, rows, f):
 
 
 def judge_pass_90(rows, size):
-    reached, low = None, None
-    for r in rows:
-        c = counted(r)
-        if c is None:
-            continue
+    """pass_90: a fall from above 90 % of the share to at or under it, with cache_passes risen over its window
+    and cache_evicted above 0 at its end."""
+    have = [(counted(r), r) for r in rows if counted(r)]
+    if not have:
+        return 'pass_90', 'ERROR', 'no poll with the count'
+    if not any('cache_passes' in r and 'cache_evicted' in r for _, r in have):
+        return 'pass_90', NOT_BUILT, 'no poll has cache_passes and cache_evicted'
+    low, start, above, bare = None, None, None, []
+    for c, r in have:
         share = share_of(c[3], c[2], size)
-        if reached is None and c[1] >= pct(share, 95):
-            reached = (r['ms'], c[1], share)
-        elif reached is not None and c[1] <= pct(share, 90):
-            low = (r['ms'], c[1], share)
-            break
-    if reached is None:
-        most = max(((counted(r)[1], share_of(counted(r)[3], counted(r)[2], size)) for r in rows if counted(r)),
-                   default=None)
-        return 'pass_90', 'ERROR', ('the image\'s used bytes never reached 95 % of the share: the rig did not take '
-                                    f'them there (most {most[0]} of a share of {most[1]})' if most else
-                                    'no poll with the count')
-    if low is None:
-        return 'pass_90', 'FAILED', (f'the image reached {reached[1]} ({reached[1] * 100 // max(reached[2], 1)} % '
-                                     f'of the share {reached[2]}) at {reached[0]} and no later poll saw it at or under '
-                                     '90 %')
-    return 'pass_90', 'ok', (f'95 % at {reached[0]} ({reached[1]} of {reached[2]}), {low[1]} '
-                             f'({low[1] * 100 // max(low[2], 1)} %) at {low[0]}')
+        if c[1] > pct(share, 90):
+            if above is None:
+                above = (r['ms'], c[1], share)
+            if start is None:
+                start = low or r
+            continue
+        if start is not None:
+            p0, p1, ev = number(start.get('cache_passes')), number(r.get('cache_passes')), number(r.get('cache_evicted'))
+            if p0 is not None and p1 is not None and p1 > p0 and ev is not None and ev > 0:
+                return 'pass_90', 'ok', (f'{c[1]} ({c[1] * 100 // max(share, 1)} % of the share {share}) at {r["ms"]}, '
+                                         f'cache_passes {p0} at {start["ms"]} then {p1}, cache_evicted {ev}')
+            bare.append(f'{r["ms"]}: passes {start.get("cache_passes", "-")} then {r.get("cache_passes", "-")}, '
+                        f'evicted {r.get("cache_evicted", "-")}')
+            start = None
+        low = r
+    if above is None:
+        most = max(have, key=lambda x: x[0][1])[0]
+        return 'pass_90', 'ERROR', (f'the image\'s used bytes were never above 90 % of the share: the rig did not take '
+                                    f'them there (most {most[1]} of a share of {share_of(most[3], most[2], size)})')
+    if bare:
+        return 'pass_90', 'FAILED', (f'{len(bare)} falls to 90 % of the share with no pass counted or nothing '
+                                     f'evicted: {"; ".join(bare[:3])}')
+    return 'pass_90', 'FAILED', (f'the image was above 90 % of the share at {above[0]} ({above[1]} of {above[2]}) '
+                                 'and no later poll saw it at or under 90 %')
 
 
 def judge_pass_end_95(f, size):
@@ -634,12 +589,8 @@ def judge_pins(f, rep):
     rep.put(*judge_past_bound(rows, f, f.text('lost.txt') is None))
     rep.put(*judge_first_commit(work))
     rep.put(*judge_since_cut(rows, size, number((work or {}).get('start_ms'))))
-    rep.put(*judge_held_by_bound(rows, f))
     rep.put(*judge_hold_words(rows))
     rep.put(*judge_hold_held(rows))
-    rep.put(*judge_held_age(rows))
-    for line in judge_bound_brief(rows):
-        rep.put(*line)
     rep.put(*judge_pass_90(rows, size))
     rep.put(*figures(rows, size))
     if f.text('lost.txt') is not None:
@@ -668,9 +619,6 @@ def judge_control(kind, lines):
     caught = [k for k, v, _ in lines.lines if v == 'FAILED' and k in EXPECTED[kind]]
     if caught:
         return key, 'ok', f'--plant {kind} caught by {" ".join(caught)}'
-    if lines.verdict('held_by_bound') == 'ERROR':
-        return key, 'ERROR', (f'--plant {kind} caught by none of {" ".join(EXPECTED[kind])}, and no write was held '
-                              'by the bound: the rig did not take the volume to it')
     return key, 'FAILED', f'--plant {kind} caught by none of {" ".join(EXPECTED[kind])}: the course does not see it'
 
 

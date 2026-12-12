@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Tests of the course cevict's check and its controls'
+"""Tests of the course cevict's check and its control's
 (cache_evict_check.py): a course directory made here as
 cache-evict-record.sh leaves it, from a daemon that evicts as the M3.8
 design note and #248 say, passes every line (the keys coding has still
 to add read WAITING while absent); each pin is then shown to catch a
 fault planted in what a daemon did (a poll past the bound, the
 fallback entered, the since-cut regions over the share, a hold for
-free space with room, a hold of the bound that lasts, an age that runs
-ahead, no pass down to 90 %, a file that reads back changed, a scrub
-with errors, a writer held), a file the course did not leave reads
-ERROR, and the controls read CAUGHT, missed or WAITING as they should.
+free space with room, a fall to 90 % with no pass counted or nothing
+evicted, no fall at all, a file that reads back changed, a scrub with
+errors, a writer held), a file the course did not leave reads ERROR,
+and the control reads CAUGHT, missed or WAITING as it should. The pins
+moved to chold (held_by_bound, the held write's age, the hold of the
+bound's length, the plant no-wake) are shown not to be judged here.
 No kernel, no daemon.
 
 Run: python3 tests/kernel/test_cache_evict_check.py
@@ -168,7 +170,7 @@ class Good(unittest.TestCase):
         c = Course()
         got, rep = c.lines()
         bad = {k: v for k, v in got.items() if v not in ('ok', 'INFO')}
-        self.assertEqual(bad, {'evicted': 'WAITING', 'passes': 'WAITING'})
+        self.assertEqual(bad, {'evicted': 'WAITING', 'passes': 'WAITING', 'pass_90': 'WAITING'})
         self.assertEqual(rep.rc, 0)
         c.done()
 
@@ -182,7 +184,16 @@ class Good(unittest.TestCase):
     def test_the_keys_met_while_waiting_fail_so_the_table_is_flipped(self):
         c = Course(evict_keys=True)
         got, _ = c.lines()
-        self.assertEqual((got['evicted'], got['passes']), ('FAILED', 'FAILED'))
+        self.assertEqual((got['evicted'], got['passes'], got['pass_90']), ('FAILED', 'FAILED', 'FAILED'))
+        c.done()
+
+    def test_the_pins_moved_to_chold_are_not_judged_here(self):
+        c = Course(evict_keys=True)
+        got, _ = c.lines(waiting={})
+        for key in ('held_by_bound', 'held_age', 'bound_brief', 'bound_seen', 'ctl_no_wake'):
+            self.assertNotIn(key, got)
+        self.assertNotIn('cevictnw', ec.COURSES)
+        self.assertNotIn('no-wake', ec.CTL)
         c.done()
 
     def test_the_summary_states_the_bound_the_copies_term_and_the_share(self):
@@ -316,18 +327,6 @@ class Planted(unittest.TestCase):
         self.c.write_poll()
         self.assertEqual(self.verdict('since_cut'), 'FAILED')
 
-    def test_no_write_held_by_the_bound_is_the_rigs(self):
-        for i in range(len(self.c.rows)):
-            self.c.rows[i].update(cache_writes_held_max=0, cache_hold='none', cache_writes_held=0,
-                                  cache_held_oldest_ms=0)
-        self.c.write_poll()
-        for label in ('end', 'rest'):
-            self.c.held_max = 0
-            self.c.status(label, image=SHARE * 89 // 100, first='seconds 1\n' if label == 'end' else '')
-        got, rep = self.c.lines()
-        self.assertEqual(got['held_by_bound'], 'ERROR')
-        self.assertEqual(rep.rc, 2)
-
     def test_a_hold_for_free_space_with_room(self):
         self.c.edit_rows(5, cache_hold='free_space')
         self.assertEqual(self.verdict('hold_words'), 'FAILED')
@@ -351,24 +350,6 @@ class Planted(unittest.TestCase):
         self.c.edit_rows(2, cache_hold='bound')
         self.assertEqual(self.verdict('hold_held'), 'FAILED')
 
-    def test_the_age_runs_ahead_of_the_hold(self):
-        self.c.edit_rows(6, cache_held_oldest_ms=9000)
-        self.assertEqual(self.verdict('held_age'), 'FAILED')
-
-    def test_an_age_with_nothing_held(self):
-        self.c.edit_rows(2, cache_held_oldest_ms=500)
-        self.assertEqual(self.verdict('held_age'), 'FAILED')
-
-    def test_a_hold_of_the_bound_that_lasts(self):
-        t = self.c.rows[-1]['ms']
-        for k in range(1, 13):
-            self.c.rows.append(self.c.row(t + 1000 * k, image=SHARE * 96 // 100, hold='bound', held=4,
-                                          age=1000 * k - 500))
-        self.c.write_poll()
-        got, _ = self.c.lines()
-        self.assertEqual(got['bound_brief'], 'FAILED')
-        self.assertEqual(got['held_age'], 'ok')
-
     def test_evicted_and_passes_built_and_wrong(self):
         c = Course(evict_keys=True)
         c.evicted, c.passes = 0, 0
@@ -379,17 +360,64 @@ class Planted(unittest.TestCase):
         self.assertTrue(any('built, and wrong' in ln for ln in rep.lines if ln.startswith('evicted')))
         c.done()
 
-    def test_no_pass_down_to_90(self):
+    def keyed(self):
+        self.c.done()
+        self.c = Course(evict_keys=True)
+        self.assertEqual(self.verdict('pass_90', {}), 'ok')
+
+    def test_a_fall_to_90_with_a_pass_counted_and_chunks_evicted(self):
+        self.keyed()
+        got, rep = self.c.lines({})
+        line = [ln for ln in rep.lines if ln.startswith('pass_90\t')][0]
+        self.assertIn('cache_passes 0', line)
+
+    def test_no_fall_to_90(self):
+        self.keyed()
         for i in range(4, len(self.c.rows)):
             self.c.rows[i]['cache_used_image'] = SHARE * 96 // 100
         self.c.write_poll()
-        self.assertEqual(self.verdict('pass_90'), 'FAILED')
+        self.assertEqual(self.verdict('pass_90', {}), 'FAILED')
 
-    def test_the_image_never_reached_95_is_the_rigs(self):
+    def test_a_fall_with_no_pass_counted(self):
+        self.keyed()
+        for r in self.c.rows:
+            r['cache_passes'] = 0
+        self.c.write_poll()
+        self.assertEqual(self.verdict('pass_90', {}), 'FAILED')
+
+    def test_a_fall_with_the_pass_counted_before_the_rise(self):
+        # The count rose while the image was low (rows 0 to 2), not over the window of the fall.
+        self.keyed()
+        for r in self.c.rows:
+            r['cache_passes'] = 1 if r['ms'] > self.c.rows[1]['ms'] else 0
+        self.c.write_poll()
+        self.assertEqual(self.verdict('pass_90', {}), 'FAILED')
+
+    def test_a_fall_with_nothing_evicted(self):
+        self.keyed()
+        for r in self.c.rows:
+            r['cache_evicted'] = 0
+        self.c.write_poll()
+        self.assertEqual(self.verdict('pass_90', {}), 'FAILED')
+
+    def test_a_fall_that_is_not_one_from_above_90(self):
+        # From 90 % exactly to 88 %: nothing was above 90 %.
+        self.keyed()
+        for r in self.c.rows:
+            r['cache_used_image'] = min(r['cache_used_image'], ec.pct(SHARE, 90))
+        self.c.write_poll()
+        self.assertEqual(self.verdict('pass_90', {}), 'ERROR')
+
+    def test_the_image_never_above_90_is_the_rigs(self):
+        self.keyed()
         for r in self.c.rows:
             r['cache_used_image'] = SHARE // 2
         self.c.write_poll()
-        self.assertEqual(self.verdict('pass_90'), 'ERROR')
+        self.assertEqual(self.verdict('pass_90', {}), 'ERROR')
+
+    def test_without_the_counters_pass_90_waits_and_is_never_a_pass(self):
+        self.assertEqual(self.verdict('pass_90'), 'WAITING')
+        self.assertEqual(self.verdict('pass_90', {}), 'FAILED')
 
     def test_at_rest_over_95(self):
         self.c.status('rest', image=SHARE * 97 // 100)
@@ -419,7 +447,7 @@ class Planted(unittest.TestCase):
 
 class Controls(unittest.TestCase):
     def test_a_plant_the_daemon_does_not_offer_waits(self):
-        for name in ('cevictne', 'cevictnw'):
+        for name in ('cevictne',):
             c = Course(name, plant=f'missing {ec.COURSES[name]}')
             got, rep = c.lines()
             self.assertEqual(got, {ec.CTL[ec.COURSES[name]]: 'WAITING'})
@@ -452,22 +480,10 @@ class Controls(unittest.TestCase):
         c.done()
 
     def test_a_plant_not_caught(self):
-        c = Course('cevictnw')
+        c = Course('cevictne', evict_keys=True)
         got, rep = c.lines(waiting={})
-        self.assertEqual(got['ctl_no_wake'], 'FAILED')
+        self.assertEqual(got['ctl_no_evict'], 'FAILED')
         self.assertEqual(rep.rc, 1)
-        c.done()
-
-    def test_a_plant_not_caught_with_no_hold_of_the_bound_is_the_rigs(self):
-        c = Course('cevictnw')
-        for r in c.rows:
-            r.update(cache_writes_held_max=0, cache_hold='none', cache_writes_held=0, cache_held_oldest_ms=0)
-        c.write_poll()
-        c.held_max = 0
-        c.status('end', image=SHARE * 89 // 100, first='seconds 1\n')
-        c.status('rest', image=SHARE * 89 // 100)
-        got, _ = c.lines(waiting={})
-        self.assertEqual(got['ctl_no_wake'], 'ERROR')
         c.done()
 
     def test_the_tables_name_known_pins(self):

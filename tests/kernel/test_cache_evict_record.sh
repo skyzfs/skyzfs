@@ -27,7 +27,7 @@ trap 'rm -rf "${T:?}"' EXIT
 # The script sourced as cut-record.sh would, with cache-under-record.sh's
 # names it uses.
 src() {
-    RECS=""; UPLOAD=1; EVICT_NAMED="cevict cevictne cevictnw"
+    RECS=""; UPLOAD=1; EVICT_NAMED="cevict cevictne"
     UNDER_OPT=--bound; UNDER_PARAM=zfs_dirty_data_max
     UNDER_GIVE_SED='s/.*Give --bound \([0-9][0-9]*\) or more.*/\1/p'
     # shellcheck source=tests/kernel/cache-evict-record.sh
@@ -55,7 +55,7 @@ plant_with() { # HELP-LINE RC PLANT -> known, unknown or rig_error
     )
 }
 is "a help that offers the plant" "$(plant_with '[--plant no-evict|no-wake|hold-error]' 0 no-evict)" known
-is "... and the other" "$(plant_with '[--plant no-evict|no-wake]' 0 no-wake)" known
+is "... among others" "$(plant_with '[--plant hold-error|no-evict]' 0 no-evict)" known
 is "a help whose plants do not include it" "$(plant_with '[--plant no-evictx|hold-error]' 0 no-evict)" unknown
 is "a help with no --plant" "$(plant_with '[--kill-at-upload put:N] no-evict' 0 no-evict)" unknown
 is "a help that ends nonzero is the rig's" "$(plant_with '[--plant no-evict]' 1 no-evict)" rig_error
@@ -190,13 +190,13 @@ is "... the seed's last snapshot read, its sums kept beside" \
     evict_plant_known() { return 1; }
     cache_seed() { echo cache_seed >> "$T/c/calls"; }
     evict_volume() { echo evict_volume >> "$T/c/calls"; }
-    evict_course cevictnw
+    evict_course cevictne
 )
 is "a plant not offered: plant.txt says so and the course runs nothing" \
     "$(cat "$T/c/e/plant.txt" "$T/c/e/kind.txt" | tr '\n' ' ')$([ -e "$T/c/calls" ] && echo ran || echo nothing)" \
-    "missing no-wake no-wake nothing"
-is "the courses and their kinds" "$( (src; for c in cevict cevictne cevictnw; do evict_kind "$c"; done | tr '\n' ' ') )" \
-    "plain no-evict no-wake "
+    "missing no-evict no-evict nothing"
+is "the courses and their kinds; no-wake is chold's, not this course's" \
+    "$( (src; for c in cevict cevictne cevictnw; do evict_kind "$c" || echo none; done | tr '\n' ' ') )" "plain no-evict none "
 
 # The course's order.
 is "the course: the plant, the seed, the value lowered and read back, the volume, the poll, the work" \
@@ -216,17 +216,17 @@ is "the seed is served with no plant" \
     'SERVE_ARGS=() cache_seed SERVE_ARGS=("${plant[@]}") '
 
 # Wiring.
-is "cut-record.sh knows the three by name, with the uploads" \
-    "$(grep -c '^EVICT_NAMED="cevict cevictne cevictnw"$' "$CUT")$(grep -c 'KNOWN="\$ALL .* \$EVICT_NAMED[ \"]' "$CUT")" 11
+is "cut-record.sh knows the two by name, with the uploads" \
+    "$(grep -c '^EVICT_NAMED="cevict cevictne"$' "$CUT")$(grep -c 'KNOWN="\$ALL .* \$EVICT_NAMED[ \"]' "$CUT")" 11
 is "cut-record.sh sources the course after cache-full-record.sh" \
     "$(grep -nE '^\. "\$HERE/cache-(full|evict)-record.sh"$' "$CUT" | cut -d'"' -f2 | tr '\n' ' ')" \
     '$HERE/cache-full-record.sh $HERE/cache-evict-record.sh '
-is "cache_check.py hands the three to their check" \
+is "cache_check.py hands the two to their check" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c, cache_evict_check as e; print(c.EVICT_COURSES == tuple(e.COURSES))' "$HERE")" True
 is "the check's courses are the script's" \
     "$( (src; echo "$EVICT_NAMED") )" "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_evict_check as e; print(" ".join(e.COURSES))' "$HERE")"
 is "the check's plant words are the script's" \
-    "$( (src; for c in cevictne cevictnw; do evict_kind "$c"; done | tr '\n' ' ') )" \
+    "$( (src; evict_kind cevictne) ) " \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_evict_check as e; print(" ".join(e.CTL) + " ")' "$HERE")"
 is "the workflow runs both tests" \
     "$(grep -c 'test_cache_evict_check.py\|test_cache_evict_record.sh' "$WF")" 2

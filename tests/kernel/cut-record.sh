@@ -212,10 +212,10 @@ UNDER_NAMED="cunder"
 # rig, M3.8 step 3), by name only: not in the cache rig's default list
 # until M3.8 step 4.
 FULL_NAMED="cfull cfullb cfullu"
-# Eviction within the bound and its two controls (cache-evict-record.sh,
+# Eviction within the bound and its control (cache-evict-record.sh,
 # the cache rig, M3.8), by name only: not in the cache rig's default list
 # until it has run stable.
-EVICT_NAMED="cevict cevictne cevictnw"
+EVICT_NAMED="cevict cevictne"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"

@@ -1,24 +1,27 @@
 # shellcheck shell=bash
-# The cache rig's course cevict and its two controls cevictne and cevictnw
+# The cache rig's course cevict and its control cevictne
 # (M3.8; docs/skyzfs-m3-notes.md, "M3.8: design note", item 1, points 2
 # to 4, item 6, step 4 as built in #248, and the rig plan, item 7): a
 # bounded `cache` volume whose bound is a little above the least the node
 # allows, served with object storage up, a writer of about three times
 # the bound, then every block read back. Eviction must keep the volume
 # within its bound with the uploads committing: the passes run, the image
-# comes down to 90 % of its share, nothing goes past the bound, a write
-# held by the bound goes on, and every file reads back as written.
+# comes down to 90 % of its share, nothing goes past the bound, and every
+# file reads back as written. A write held by the bound, and the plant
+# no-wake, are the later course chold's (the uplink gone): with the
+# uploads committing the copies stay drained, and used cannot reach the
+# bound (the lead's ruling on #250).
 # cache_evict_check.py (handed the course by cache_check.py, the rig's
 # CUT_CHECK) judges what it leaves. Sourced by cut-record.sh after
 # cache-full-record.sh, whose helpers and cache-record.sh's,
 # cache-under-record.sh's and bound-record.sh's it uses; called by name
-# (rec_cevict, rec_cevictne, rec_cevictnw).
+# (rec_cevict, rec_cevictne).
 #
-# The controls serve the volume with a fault the daemon plants with
+# The control serves the volume with a fault the daemon plants with
 # `serve --plant PLANT` (a test-hooks build): cevictne with no-evict (a
-# pass evicts nothing), cevictnw with no-wake (a write held by the bound
-# wakes no pass). Where the daemon's help names no such plant, the course
-# records that (plant.txt) and runs nothing: its control line waits.
+# pass evicts nothing). Where the daemon's help names no such plant, the
+# course records that (plant.txt) and runs nothing: its control line
+# waits.
 #
 # The course:
 # 1. The seed (cache_seed): a pool on the complete volume cut-NAME, two
@@ -52,7 +55,7 @@
 #    EVICT_REST_S later (status-rest.txt); the poller stopped.
 #
 # Its files are in DIR/e:
-# - kind.txt (plain, no-evict or no-wake); plant.txt (none, the plant
+# - kind.txt (plain or no-evict); plant.txt (none, the plant
 #   given, or `missing PLANT`: the daemon's help names no such plant);
 #   help.txt;
 # - size.txt; dirty-0.txt and dirty.txt: zfs_dirty_data_max before and
@@ -84,7 +87,6 @@ evict_kind() {
     case $1 in
         cevict) echo plain ;;
         cevictne) echo no-evict ;;
-        cevictnw) echo no-wake ;;
         *) return 1 ;;
     esac
 }
@@ -360,4 +362,3 @@ evict_course() {
 }
 rec_cevict() { evict_course cevict; }
 rec_cevictne() { evict_course cevictne; }
-rec_cevictnw() { evict_course cevictnw; }

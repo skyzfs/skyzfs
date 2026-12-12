@@ -141,7 +141,7 @@ The clone courses (clplain, clkill, clrefuse; clone-record.sh) are
 handed to clone_check.py, which says their lines, cunder
 (cache-under-record.sh, M3.8) to cache_under_check.py, and cfull, cfullb
 and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py,
-and cevict, cevictne and cevictnw (cache-evict-record.sh, M3.8) to
+and cevict and cevictne (cache-evict-record.sh, M3.8) to
 cache_evict_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
@@ -163,8 +163,8 @@ CLONE_COURSES = ('clplain', 'clkill', 'clrefuse')
 UNDER_COURSES = ('cunder',)
 # cache-full-record.sh's courses (M3.8 step 3), which cache_full_check.py judges.
 FULL_COURSES = ('cfull', 'cfullb', 'cfullu')
-# cache-evict-record.sh's course and its controls (M3.8), which cache_evict_check.py judges.
-EVICT_COURSES = ('cevict', 'cevictne', 'cevictnw')
+# cache-evict-record.sh's course and its control (M3.8), which cache_evict_check.py judges.
+EVICT_COURSES = ('cevict', 'cevictne')
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')

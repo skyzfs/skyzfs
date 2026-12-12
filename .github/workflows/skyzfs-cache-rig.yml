@@ -71,19 +71,20 @@ name: skyzfs-cache-rig
 # source) on this node with zfs_deadman_failmode continue and panic and
 # with kernel.hung_task_panic 1, each refused, and as it wants it.
 #
-# The course cevict and its controls cevictne and cevictnw (M3.8, by
+# The course cevict and its control cevictne (M3.8, by
 # name only until it has run stable; tests/kernel/cache-evict-record.sh,
 # judged by tests/kernel/cache_evict_check.py): a cache volume with a
 # bound a little above the least the node allows (zfs_dirty_data_max
 # lowered, as cunder), MinIO up, a writer of three times the bound in
 # 4 MiB files rewritten in turn, then every file read back and the pool
 # scrubbed. Eviction must keep used at or under the bound at every poll,
-# the since-cut regions within the share, the fallback never entered, a
-# write held by the bound brief, and the image's passes down to 90 % of
-# the share. The controls serve with `serve --plant no-evict` and
-# `--plant no-wake` (test hooks; WAITING while the daemon offers no such
-# plant), and must be caught. cache_evicted and cache_passes wait while
-# the daemon's status has no such key.
+# the since-cut regions within the share, the fallback never entered,
+# and the image's passes down to 90 % of the share. The control serves
+# with `serve --plant no-evict` (test hooks; WAITING while the daemon
+# offers no such plant), and must be caught. cache_evicted and
+# cache_passes wait while the daemon's status has no such key. A write
+# held by the bound and the plant no-wake belong to the later course
+# chold (uploads stopped): with uploads committing, the bound holds none.
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
@@ -99,7 +100,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu cevict cevictne cevictnw. Empty: the ten"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu cevict cevictne. Empty: the ten"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
