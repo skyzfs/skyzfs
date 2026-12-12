@@ -47,6 +47,10 @@ is "a floor course with no store commands is refused at the start" \
     "$( (RECS=cfloor; UPLOAD=1; CHOLD_NAMED="chold choldhe choldnw cfloor cfloornf"; S3_DOWN=""; S3_UP=""
          # shellcheck source=tests/kernel/cache-hold-record.sh
          . "$SCRIPT" 2>/dev/null; echo ran) ; echo "rc $?")" "rc 64"
+is "... and a hold course too" \
+    "$( (RECS=chold; UPLOAD=1; CHOLD_NAMED="chold choldhe choldnw cfloor cfloornf"; S3_DOWN=""; S3_UP=""
+         # shellcheck source=tests/kernel/cache-hold-record.sh
+         . "$SCRIPT" 2>/dev/null; echo ran) ; echo "rc $?")" "rc 64"
 is "... and a course with no uploads" \
     "$( (RECS=chold; UPLOAD=0; CHOLD_NAMED="chold choldhe choldnw cfloor cfloornf"
          # shellcheck source=tests/kernel/cache-hold-record.sh
@@ -155,6 +159,41 @@ is "... a state never lost is kept for the check" \
 is "chold's serve 1 has --hold-cuts and the lease of CH_LEASE_TTL_S, cfloor's not" \
     "$(body_of ch_course | grep -c '\[ "\$family" = floor \] || SERVE_ARGS+=(--hold-cuts --lease-ttl-s "\$CH_LEASE_TTL_S")')$( (src; echo " $CH_LEASE_TTL_S") )" "1 3"
 
+# The wide range (chold): the scrub, the filler to leave the wide range
+# and its spare, the filler committed, the store down, the wide range
+# written and synced, the store back after CH_WIDE_DOWN_S, the uplink
+# gone, cuts_held read, the wide file removed; wide.tsv.
+wide_with() { # AVAIL-MIB SETTLED(yes|no) HELD
+    rm -rf "${T:?}/x"; mkdir -p "$T/x/mnt"
+    printf '#!/bin/bash\nprintf "cache_since_cut %%s\\nupload_state idle\\nuploaded 7\\ncuts_held %s\\ncache_used_copies 9\\ncache_evictable 8\\n" %s\n' \
+        "$3" "$([ "$2" = yes ] && echo 1024 || echo 999999999)" > "$T/x/st"
+    chmod +x "$T/x/st"
+    (src; CDIR=$T/x; MNT=$T/x/mnt; POOL=p; SKYZFSD=$T/x/st; VOL=v; RUN=r; NAME=chold; CH_FIRST_S=1
+     CH_WIDE_MB=3; CH_WIDE_SPARE_MB=1; CH_WIDE_DOWN_S=0
+     log() { :; }
+     rig_error() { echo "rig_error" >> "$T/x/calls"; exit 2; }
+     sleep() { SECONDS=$((SECONDS + 1)); }
+     eval "zfs() { echo \"zfs \$1\" >> '$T/x/calls'; echo $(( $1 << 20 )); }"
+     zpool() { echo "zpool $1" >> "$T/x/calls"; }
+     lim() { shift; "$@"; }
+     dd() { local a; for a in "$@"; do case $a in of=*) echo "dd ${a#of="$MNT"/}" >> "$T/x/calls" ;; count=*) echo "count ${a#count=}" >> "$T/x/calls" ;; esac; done; }
+     ch_store() { echo "store $1" >> "$T/x/calls"; }
+     ch_uplink_gone() { echo uplink >> "$T/x/calls"; }
+     touch "$MNT/wide"
+     ch_wide; echo "files $CH_NFILES" >> "$T/x/calls")
+    printf '%s|%s|%s\n' "$(tr '\n' ' ' < "$T/x/calls")" "$(tr '\t\n' ': ' 2>/dev/null < "$T/x/wide.tsv")" \
+        "$([ -e "$T/x/mnt/wide" ] && echo kept || echo removed)"
+}
+is "the wide range: filler, committed, store down, wide, store up, uplink gone, the file removed" \
+    "$(wide_with 10 yes 2)" \
+    "zpool scrub zfs get dd fill count 6 zpool sync store down dd wide count 3 zpool sync store up uplink zpool sync files 0 |avail:10485760 fill:6291456 wide:3145728 uploaded_before:7 uploaded_gone:7 cuts_held:2 copies:9 since_cut:1024 evictable:8 |removed"
+is "... a pool with no room for it: the rig's" "$(wide_with 3 yes 2 | cut -d'|' -f1)" "zpool scrub zfs get rig_error "
+is "... a filler never committed: the rig's" "$(wide_with 10 no 2 | cut -d'|' -f1)" \
+    "zpool scrub zfs get dd fill count 6 zpool sync rig_error "
+is "... no cut held is kept for the check" "$(wide_with 10 yes 0 | cut -d'|' -f2 | grep -o 'cuts_held:[0-9]*')" "cuts_held:0"
+is "... the writer's files in the wide range less its spare" "$( (src; CH_WIDE_MB=200; CH_WIDE_SPARE_MB=16; echo $(( (CH_WIDE_MB - CH_WIDE_SPARE_MB) / CH_FILE_MB ))) )" 46
+is "... and the writer rewrites that many" "$(grep -c 'n=h\$((k % \${CH_NFILES:-\$CH_FILES}))' "$SCRIPT")" 1
+
 # The time owes nothing to date(1) (#253).
 mkdir -p "$T/dbin"
 printf '#!/bin/sh\necho 1797029214691\n' > "$T/dbin/date"; chmod +x "$T/dbin/date"
@@ -187,7 +226,7 @@ EOF2
         lim() { shift; "$@"; }
         zpool() { echo "zpool $1" >> "$T/w/zpool"; }
         ch_first_commit() { echo 3; }
-        ch_uplink_gone() { echo uplink >> "$T/w/calls"; }
+        ch_wide() { echo wide >> "$T/w/calls"; }
         S3_DOWN="echo down >> '$T/w/calls'"; S3_UP="echo up >> '$T/w/calls'"
         [ "${8:-yes}" = no ] || S3_UP="$S3_UP; touch '$T/w/go'"
         eval "cp() {
@@ -196,6 +235,8 @@ EOF2
             command cp \"\$@\"
         }"
         rc=0; ch_work "$1" $((6 << 20)) || rc=$?
+        # A writer the watch gave up on (ch_lost kills it in a course).
+        [ -z "$WRITER" ] || { kill "$WRITER" 2>/dev/null; wait "$WRITER" 2>/dev/null; }
         [ -z "$S3_IS_DOWN" ] || echo still-down >> "$T/w/calls"
         echo "rc $rc" >> "$T/w/calls"
     ) > "$T/w/out" 2>&1
@@ -203,7 +244,7 @@ EOF2
     printf '%s|%s\n' "$(tr '\n' ' ' < "$T/w/calls" 2>/dev/null)" \
         "$(awk -F'\t' '$1 ~ /^(ended|rc|first)$/ { printf "%s=%s ", $1, $2 } $1 == "past_ms" { printf "past=%s ", ($2 == "none" ? "none" : "yes") }' "$T/w/h/work.tsv")"
 }
-is "chold: the uplink gone, then a writer that ends: work.tsv says so" "$(work_with hold 99 5 60 99 99 99)" "uplink rc 0 |rc=0 ended=yes first=3 past=none "
+is "chold: the wide range and the uplink gone, then a writer that ends: work.tsv says so" "$(work_with hold 99 5 60 99 99 99)" "wide rc 0 |rc=0 ended=yes first=3 past=none "
 is "... each write's digest kept, the files rewritten in turn" \
     "$(cut -f1,3 "$T/w/h/files.tsv" | tr '\t\n' ': ')" "h1:1 h2:2 h3:3 h4:4 h5:5 h6:6 "
 is "... and each digest is the file's" \
@@ -211,10 +252,10 @@ is "... and each digest is the file's" \
 is "... a sync after each file" "$(grep -c 'zpool sync' "$T/w/zpool")" 6
 is "... the store never down, no scrub before" "$(grep -c 'down\|scrub' "$T/w/calls" "$T/w/zpool" | cut -d: -f2 | tr '\n' ' ')" "0 0 "
 is "chold: a writer held with the store up: a verdict, lost.txt, and the course ends" "$(work_with hold 2 1 60 99 99 99)" \
-    "uplink verdict workload rc 1 |rc=none ended=stall first=3 past=none "
+    "wide verdict workload rc 1 |rc=none ended=stall first=3 past=none "
 is "... lost.txt says why" "$(grep -c 'wrote nothing for 1 s with the store up' "$T/w/h/lost.txt")" 1
 is "a writer not ended at the limit: a verdict" "$(work_with hold 2 99 2 99 99 99)" \
-    "uplink verdict workload rc 1 |rc=none ended=limit first=3 past=none "
+    "wide verdict workload rc 1 |rc=none ended=limit first=3 past=none "
 is "... and the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $2 ~ /^[0-9]{13}$/' "$T/w/h/work.tsv" | wc -l)" 1
 is "cfloor: the scrub, the store down, the writer until MORE_S past the fallback's entry, the store left down" \
     "$(work_with floor 99 5 60 99 1 3)" "down still-down rc 0 |rc=0 ended=yes first=3 past=yes "
@@ -359,9 +400,11 @@ is "the first commit waited for before the writer, a missing one a verdict" \
     "$(order_of ch_work '^    (first=\$\(ch_first_commit\)|\[ "\$first" != none \] \|\| cache_verdict first_commit|start_ms=|ch_writer)')" \
     'first=$(ch_first_commit) [ start_ms=$(ch_now) ch_writer '
 
-is "chold: the uplink gone after the first commit and before the writer; cfloor: the scrub, past_before, the store down" \
-    "$(body_of ch_work | grep -nE '^ +(first=\$\(ch_first_commit\)|ch_uplink_gone|rc=0; lim 900 zpool scrub|base=\$\(timeout|ch_store down|start_ms=|ch_writer)' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
-    'first=$(ch_first_commit) ch_uplink_gone rc=0; base=$(timeout ch_store start_ms=$(ch_now) ch_writer '
+is "chold: the wide range after the first commit and before the writer; cfloor: the scrub, past_before, the store down" \
+    "$(body_of ch_work | grep -nE '^ +(first=\$\(ch_first_commit\)|ch_wide|rc=0; lim 900 zpool scrub|base=\$\(timeout|ch_store down|start_ms=|ch_writer)' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    'first=$(ch_first_commit) ch_wide rc=0; base=$(timeout ch_store start_ms=$(ch_now) ch_writer '
+is "chold's writer: the wide range's size times the factor" \
+    "$(body_of ch_course | grep -c 'if \[ "\$family" = hold \]; then want=\$(((CH_WIDE_MB << 20) \* CH_WRITE_FACTOR)); else want=0; fi')" 1
 
 # Wiring.
 is "cut-record.sh knows the five by name, with the uploads" \

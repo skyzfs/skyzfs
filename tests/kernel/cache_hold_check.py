@@ -67,17 +67,20 @@ fall between two polls CH_POLL_S apart. A poll's sighting of it, or its
 absence, is therefore INFO, never ERROR, in every pin but the control
 no-wake's line, which needs a sighting to show anything.
 
-chold (the uplink gone: node B holds the lease, nothing commits or is
-let go again, object storage up):
+chold (the wide range held, the uplink gone: node B holds the lease,
+nothing commits or is let go again, object storage up):
 - uplink: uplink.tsv says upload_state lease_lost once node B took the
-  lease, and no poll after it has `uploaded` above the first after it.
-  ERROR otherwise (the rig's premise).
-- copies (INFO): the most cache_used_copies against the copies' term.
+  lease, no poll after it has `uploaded` above the first after it, and
+  wide.tsv says cuts_held above 0 and `uploaded` once the uplink was
+  gone what it was before the wide range (the wide range's cut was not
+  committed). ERROR otherwise (the rig's premise).
+- copies, wide (INFO): the most cache_used_copies against the copies'
+  term and the bound; wide.tsv's figures.
 - held_by_bound: a write held by the bound: the last read of
-  cache_writes_held_max above 0. None held and the volume failed (a poll
-  not serving, or lost.txt) is FAILED: the hold replaced by an error.
-  None held and the volume serving is ERROR (the rig did not take it to
-  a hold). held_seen (INFO): the polls that saw `bound` with a write held.
+  cache_writes_held_max above 0. None held is ERROR, whatever else the
+  pass shows (the rig did not reach the case): never FAILED, and the
+  controls hold-error and no-wake read ERROR on such a pass too.
+  held_seen (INFO): the polls that saw `bound` with a write held.
 - wake: a held write goes on at the punch or the release that makes
   room, well under the free-space timer's second: no poll with cache_hold
   `bound` has a cache_held_oldest_ms above WAKE_MS. INFO where no poll
@@ -115,7 +118,9 @@ before the up.
 The controls (`serve --plant PLANT`): the same pins are judged and each
 is written as INFO, but an ERROR stays ERROR (the rig's, under a plant
 as without) and a WAITING stays WAITING; the line CTL[PLANT] is ok
-(CAUGHT) where one of the pins EXPECTED names for it is FAILED; else
+(CAUGHT) where one of the pins EXPECTED names for it is FAILED, but for
+hold-error and no-wake only on a pass whose held_by_bound is ok (ERROR
+where it is not, WAITING where it waits); else
 WAITING where one of them is WAITING; else ERROR where a pin is ERROR
 (nothing is shown either way), or, for no-wake, where no poll saw the
 word (wake INFO: the control needs a sighting); else FAILED. A FAILED
@@ -144,7 +149,7 @@ FAMILY = {'chold': 'hold', 'choldhe': 'hold', 'choldnw': 'hold', 'cfloor': 'floo
 CTL = {'hold-error': 'ctl_hold_error', 'no-wake': 'ctl_no_wake', 'no-fallback': 'ctl_no_fallback'}
 # The pins a control must make FAILED, any one of them.
 EXPECTED = {
-    'hold-error': ('not_failed', 'held_by_bound', 'workload', 'course_workload', 'pool_clean', 'writer_err'),
+    'hold-error': ('not_failed', 'workload', 'course_workload', 'sync', 'pool_clean', 'writer_err'),
     'no-wake': ('wake',),
     'no-fallback': ('past_bound', 'workload', 'course_workload', 'overshoot', 'recovery'),
 }
@@ -315,6 +320,16 @@ def judge_start(f, bound, under):
 
 
 def judge_uplink(rows, f):
+    w = f.table('wide.tsv')
+    if w is None:
+        return 'uplink', 'ERROR', 'no wide.tsv: the wide range was not written'
+    held, up0, up1 = number(w.get('cuts_held')), number(w.get('uploaded_before')), number(w.get('uploaded_gone'))
+    if not held:
+        return 'uplink', 'ERROR', f'wide.tsv: cuts_held {w.get("cuts_held")} once the uplink was gone: no cut held'
+    if up0 is None or up1 is None or up1 != up0:
+        return 'uplink', 'ERROR', (f'wide.tsv: `uploaded` {w.get("uploaded_before")} before the wide range and '
+                                   f'{w.get("uploaded_gone")} once the uplink was gone: the wide range\'s cut may have '
+                                   'been committed')
     u = f.table('uplink.tsv')
     if u is None:
         return 'uplink', 'ERROR', 'no uplink.tsv: the uplink was not taken away'
@@ -327,7 +342,13 @@ def judge_uplink(rows, f):
         return 'uplink', 'ERROR', (f'`uploaded` rose from {after[0]} to {max(after)} after the uplink was gone: '
                                    'the rig\'s premise does not hold')
     return 'uplink', 'ok', (f'upload_state lease_lost from {gone} on, `uploaded` {after[0] if after else "unread"} '
-                            f'in every poll after it ({len(after)})')
+                            f'in every poll after it ({len(after)}) and before the wide range; cuts_held {held}')
+
+
+def info_wide(f):
+    w = f.table('wide.tsv') or {}
+    return 'wide', 'INFO', ', '.join(f'{k} {w.get(k, "missing")}' for k in (
+        'avail', 'fill', 'wide', 'uploaded_before', 'uploaded_gone', 'cuts_held', 'copies', 'since_cut', 'evictable'))
 
 
 def info_copies(rows, size):
@@ -616,11 +637,9 @@ def judge_held_by_bound(rows, f):
             return waiting('held_by_bound', ['cache_writes_held_max'])
         return 'held_by_bound', 'ERROR', 'no read of cache_writes_held_max'
     if got[1] == 0:
-        if failed_seen(rows, f):
-            return 'held_by_bound', 'FAILED', (f'{got[0]}: cache_writes_held_max 0, and the volume failed: a write the '
-                                               'bound would hold was not held')
-        return 'held_by_bound', 'ERROR', (f'{got[0]}: cache_writes_held_max 0 with the volume serving: the rig did not '
-                                          'take the volume to a hold')
+        said = ' (the volume failed)' if failed_seen(rows, f) else ''
+        return 'held_by_bound', 'ERROR', (f'{got[0]}: cache_writes_held_max 0{said}: the rig did not reach the case, '
+                                          'a write held by the bound')
     return 'held_by_bound', 'ok', f'{got[0]}: cache_writes_held_max {got[1]}'
 
 
@@ -945,6 +964,7 @@ def judge_pins(f, rep, name):
     if family == 'hold':
         rep.put(*judge_uplink(rows, f))
         rep.put(*info_copies(rows, size))
+        rep.put(*info_wide(f))
         rep.put(*judge_held_by_bound(rows, f))
         rep.put(*info_held_seen(rows))
         rep.put(*judge_wake(rows))
@@ -980,6 +1000,13 @@ def rename(line, key):
 def judge_control(kind, lines):
     """The control's line from the pins judged under the plant."""
     key = CTL[kind]
+    if kind in ('hold-error', 'no-wake'):
+        hb = next((v for k, v, _ in lines.lines if k == 'held_by_bound'), None)
+        if hb == 'WAITING':
+            return key, 'WAITING', f'--plant {kind}: held_by_bound WAITING, this daemon\'s status has not the key'
+        if hb != 'ok':
+            return key, 'ERROR', (f'--plant {kind}: held_by_bound {hb or "not judged"}: the pass reached no write held '
+                                  'by the bound, so the control shows nothing either way')
     caught = [k for k, v, _ in lines.lines if v == 'FAILED' and k in EXPECTED[kind]]
     if caught:
         return key, 'ok', f'--plant {kind} caught by {" ".join(caught)}'

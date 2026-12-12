@@ -21,29 +21,37 @@
 # pass the bound while the regions written since the last committed cut
 # are within the image's share (bound less the copies' term and the
 # state). The design note's premise is the uplink gone: the cuts held
-# with no release, so that overwrites of the held cut's regions fill the
-# copies towards their term. The course makes it so (the ruled variant):
-# serve 1 with --hold-cuts and a lease of CH_LEASE_TTL_S, and once the
-# first commit has cleared the since-cut regions a new state names, the
-# serve is stopped (SIGSTOP) until its lease has run out, node B takes
-# the lease as another holder (CH_OTHER, ulost's way), and the serve goes
-# on with its uploader's lease lost (upload_state lease_lost) for the
-# rest of the course: no cut is committed or let go again, and nothing
-# releases one (no cut_hold.py: a daemon that uploads refuses `release`,
-# and the variant releases nothing). Object storage stays up, so a read
-# of an evicted block is still served (with the store down it waits for
-# it, design 5.1: run 48906452431, cunder's writer did not end in the
-# 300 s the store was down).
+# with no release, and the held cut's blocks overwritten, so that the
+# copies fill the bound (the lead's ruling (b) on #256). The course makes
+# it so (ch_wide): serve 1 with --hold-cuts and a lease of
+# CH_LEASE_TTL_S; once the first commit has cleared the since-cut
+# regions a new state names, every block of the pool is fetched (`zpool
+# scrub -w`), a filler leaves the pool CH_WIDE_MB and a spare available
+# and is committed (evictable, not since-cut); then, with object storage
+# down, a wide range (a file of CH_WIDE_MB) is written and synced, so
+# that the cut that holds it cannot be committed; the store comes back
+# and at once the serve is stopped (SIGSTOP) until its lease has run out,
+# node B takes the lease as another holder (CH_OTHER, ulost's way), and
+# the serve goes on with its uploader's lease lost (upload_state
+# lease_lost) for the rest of the course: no cut is committed or let go
+# again, and nothing releases one (no cut_hold.py: a daemon that uploads
+# refuses `release`, and the variant releases nothing). The wide file is
+# removed, and the writer rewrites files in the freed range, the pool's
+# only free space: each write overwrites a block of the held cut and
+# makes a copy, while the since-cut regions stay about the wide range.
+# Object storage is up from then on, so a read of an evicted block is
+# served (with the store down it waits for it, design 5.1: run
+# 48906452431).
+# Run 48929132944 showed why: with the uplink gone and no wide range, the
+# held cut was the few MiB written before the lease went, the copies
+# stayed at 3 to 4 MiB, and nothing was held.
 # The bound is the least plus the copies' term (CH_EXTRA, by default the
-# term): the copies made for a held cut are of regions written since the
-# last committed cut, so they are within cache_since_cut, and a write is
-# held only while cache_since_cut is within the share. At the least
-# bound the share is far under the term (68 MiB in run 48915535615, the
-# term 256 MiB), so the copies could not reach their term before the
-# since-cut regions pass the share and the bound check takes the
-# fallback instead of a hold. With the term added the share can hold the
-# copies at their term. Once the since-cut regions pass the share the
-# writes go on by the fallback (cache_past_bound, INFO here).
+# term), so that the share (the bound less the term and the state) holds
+# the wide range's since-cut regions: a write is held only while
+# cache_since_cut is within the share, else the fallback takes it. With
+# the copies of the wide range on top of an image that fills the pool,
+# used passes the bound, a write is held, a pass evicts the filler's
+# committed regions, and the held write goes on.
 #
 # cfloor, the floor: object storage down, the bound at the least.
 #   cfloor    no plant, zfs_dirty_data_max kept low from the create to
@@ -85,11 +93,13 @@
 #    every CH_POLL_S into poll.tsv (a header naming the columns, then a
 #    row a read, its ms from bash's clock), and up to CH_FIRST_S for the
 #    first commit to clear the since-cut regions a new state names.
-#    chold: then the uplink gone (above; uplink.tsv), serve 1 having been
-#    served with --hold-cuts and --lease-ttl-s CH_LEASE_TTL_S.
-# 4. chold: a writer of CH_WRITE_FACTOR x the bound in 4 MiB files h0..h15
-#    rewritten in turn, a `zpool sync` after each and CH_PACE_S between
-#    them, the store up.
+#    chold: then the wide range and the uplink gone (above, ch_wide;
+#    wide.tsv, uplink.tsv), serve 1 having been served with --hold-cuts
+#    and --lease-ttl-s CH_LEASE_TTL_S.
+# 4. chold: a writer of CH_WRITE_FACTOR x CH_WIDE_MB in 4 MiB files
+#    h0.. (as many as the wide range holds less its spare) rewritten in
+#    turn, a `zpool sync` after each and CH_PACE_S between them, the
+#    store up.
 #    cfloor: `zpool scrub -w` (every block of the pool fetched before the
 #    store goes), cache_past_bound read (work.tsv's past_before), the
 #    store taken down (CUT_S3_DOWN), and a writer as fast as it can, no
@@ -124,7 +134,11 @@
 #   before, once lowered, and as serve 1 found it; tune.txt;
 #   probe.{out,err,rc}; least.txt; bound.txt; create.{out,err,rc};
 #   uplink.tsv and other-lease.txt (chold: when the uplink was gone, the
-#   uploader's state then, and node B's take of the lease);
+#   uploader's state then, and node B's take of the lease); wide.tsv
+#   (chold: the pool's available bytes, the filler, the wide range, the
+#   uploaded count before the wide range and once the uplink was gone,
+#   cuts_held, the copies, cache_since_cut and cache_evictable then);
+#   prescrub.rc;
 # - status-s0.txt, status-work.txt, status-rest.txt, end-status.txt;
 # - poll.tsv; files.tsv (NAME SHA-256 K, one a write); writer.err;
 #   work.tsv (want, written, rc, ended yes, limit or stall, seconds,
@@ -203,6 +217,17 @@ esac
 CH_DOWN_S=${CUT_CH_DOWN_S:-$CH_DOWN_DEFAULT}
 CH_MORE_S=${CUT_CH_MORE_S:-3}
 CH_BACK_S=${CUT_CH_BACK_S:-600}
+# chold's wide range (ch_wide): CH_WIDE_MB written with the store down,
+# held for good once the uplink is gone, then overwritten; the pool
+# filled to leave it CH_WIDE_SPARE_MB beside it; the store down at least
+# CH_WIDE_DOWN_S (the uploader's backoff then at 16 s, so that it does
+# not try again between the store's return and the stop that takes its
+# lease away); the filler committed once cache_since_cut is at or under
+# CH_SETTLED with the uploader idle.
+CH_WIDE_MB=${CUT_CH_WIDE_MB:-200}
+CH_WIDE_SPARE_MB=16
+CH_WIDE_DOWN_S=${CUT_CH_WIDE_DOWN_S:-20}
+CH_SETTLED=$((64 << 20))
 # The `zpool sync` after the writer (and the store's return): one that
 # has not ended by then is held (a verdict, the course lost).
 CH_SYNC_S=${CUT_CH_SYNC_S:-300}
@@ -214,7 +239,7 @@ CH_POLL=""
 for r in $RECS; do
     [[ " $CHOLD_NAMED " == *" $r "* ]] || continue
     [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
-    if [ "$(ch_family "$r")" = floor ] && { [ -z "$S3_DOWN" ] || [ -z "$S3_UP" ]; }; then
+    if [ -z "$S3_DOWN" ] || [ -z "$S3_UP" ]; then
         echo "$r needs CUT_S3_DOWN and CUT_S3_UP" >&2; exit 64
     fi
 done
@@ -328,6 +353,71 @@ ch_uplink_gone() {
     printf 'gone_ms\t%s\nstate\t%s\n' "$cont" "${state:-none}" > "$CDIR/uplink.tsv"
     log "$NAME: the uplink gone: node B holds the lease, the uploader's state ${state:-none}"
 }
+# KEY: its value in a status, or nothing.
+ch_get() {
+    local st
+    st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+    sed -n "s/^$1 //p" <<< "$st" | head -n 1
+}
+# Up to CH_FIRST_S for the writes before it to be committed: a status
+# with cache_since_cut at or under CH_SETTLED and the uploader idle. 1
+# where none came.
+ch_settled() {
+    local t0=$SECONDS st since state
+    while [ $((SECONDS - t0)) -lt "$CH_FIRST_S" ]; do
+        st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+        since=$(sed -n 's/^cache_since_cut //p' <<< "$st" | head -n 1)
+        state=$(sed -n 's/^upload_state //p' <<< "$st" | head -n 1)
+        if [[ $since =~ ^[0-9]+$ ]] && [ "$since" -le "$CH_SETTLED" ] && [ "$state" = idle ]; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+# chold, the lead's ruling (b): copies over the bound with the cuts held
+# and none released. The pool's blocks fetched (`zpool scrub -w`), a
+# filler that leaves the pool CH_WIDE_MB + CH_WIDE_SPARE_MB available,
+# committed (so that it is evictable and not since-cut); the store down;
+# the wide range (a file of CH_WIDE_MB) written and synced, so that the
+# cut that holds it cannot be committed; the store back after
+# CH_WIDE_DOWN_S and at once the uplink gone (ch_uplink_gone), so that
+# the cut is held for good; up to 30 s for a status with cuts_held above
+# 0; the wide file removed and synced. The writer then rewrites files in
+# the freed range, the pool's only free space, so its writes overwrite
+# the held cut's blocks and each makes a copy. wide.tsv: the figures.
+ch_wide() {
+    local avail fill wide=$((CH_WIDE_MB << 20)) spare=$((CH_WIDE_SPARE_MB << 20)) rc=0 up0 up1 held="" t0 _i
+    lim 900 zpool scrub -w "$POOL" > "$CDIR/prescrub.out" 2>&1 || rc=$?
+    echo "$rc" > "$CDIR/prescrub.rc"
+    avail=$(zfs get -Hp -o value available "$POOL" 2>/dev/null) || avail=""
+    [[ $avail =~ ^[0-9]+$ ]] || rig_error "no available space read of $POOL"
+    fill=$(( (avail - wide - spare) >> 20 ))
+    [ "$fill" -gt 0 ] || rig_error "$POOL has $avail bytes available, under the wide range $wide and the spare $spare"
+    dd if=/dev/urandom of="$MNT/fill" bs=1M count="$fill" status=none || rig_error "writing the filler failed"
+    lim 120 zpool sync "$POOL" > /dev/null 2>&1 || rig_error "zpool sync after the filler failed"
+    ch_settled || rig_error "the filler was not committed $CH_FIRST_S s on: cache_since_cut over $CH_SETTLED or the uploader not idle"
+    up0=$(ch_get uploaded)
+    ch_store down
+    t0=$SECONDS
+    rc=0
+    { dd if=/dev/urandom of="$MNT/wide" bs=1M count="$CH_WIDE_MB" status=none && lim 120 zpool sync "$POOL"; } > /dev/null 2>&1 || rc=$?
+    if [ "$rc" != 0 ]; then ch_store up; rig_error "writing and syncing the wide range with the store down ended $rc"; fi
+    while [ $((SECONDS - t0)) -lt "$CH_WIDE_DOWN_S" ]; do sleep 1; done
+    ch_store up
+    ch_uplink_gone
+    up1=$(ch_get uploaded)
+    for _i in $(seq 1 60); do
+        held=$(ch_get cuts_held)
+        [[ $held =~ ^[0-9]+$ ]] && [ "$held" -gt 0 ] && break
+        sleep 0.5
+    done
+    rm -f "$MNT/wide"
+    lim 120 zpool sync "$POOL" > /dev/null 2>&1 || rig_error "zpool sync after the wide range's removal failed"
+    printf 'avail\t%s\nfill\t%s\nwide\t%s\nuploaded_before\t%s\nuploaded_gone\t%s\ncuts_held\t%s\ncopies\t%s\nsince_cut\t%s\nevictable\t%s\n' \
+        "$avail" "$((fill << 20))" "$wide" "${up0:-none}" "${up1:-none}" "${held:-none}" "$(ch_get cache_used_copies)" \
+        "$(ch_get cache_since_cut)" "$(ch_get cache_evictable)" > "$CDIR/wide.tsv"
+    CH_NFILES=$(( (CH_WIDE_MB - CH_WIDE_SPARE_MB) / CH_FILE_MB ))
+    log "$NAME: the wide range of $CH_WIDE_MB MiB held (cuts_held ${held:-none}), the pool filled with $fill MiB"
+}
 # The image's share of the bound, from a status on stdin: the bound less
 # the copies' term and cache_used_state; nothing where a field is missing.
 ch_share() {
@@ -385,7 +475,7 @@ ch_writer() {
             [ "$SECONDS" -lt "$deadline" ] || break
             [ "$past" = 0 ] || [ $((SECONDS - past)) -lt "$CH_MORE_S" ] || break
         fi
-        k=$((k + 1)); n=h$((k % CH_FILES))
+        k=$((k + 1)); n=h$((k % ${CH_NFILES:-$CH_FILES}))
         head -c $((CH_FILE_MB << 20)) /dev/urandom > "$tmp" || exit 5
         s=$(sha256sum < "$tmp")
         cp "$tmp" "$MNT/$n" || { echo "writing $n failed" >&2; exit 3; }
@@ -412,7 +502,7 @@ ch_work() {
     first=$(ch_first_commit)
     [ "$first" != none ] || cache_verdict first_commit "cache_since_cut was not within the share $CH_FIRST_S s after serve 1 came ready, the store up: no first commit"
     if [ "$family" = hold ]; then
-        ch_uplink_gone
+        ch_wide
     else
         rc=0; lim 900 zpool scrub -w "$POOL" > "$CDIR/prescrub.out" 2>&1 || rc=$?
         echo "$rc" > "$CDIR/prescrub.rc"
@@ -561,7 +651,8 @@ ch_read_back() {
 }
 # COURSE: the course, with the plant its kind names.
 ch_course() {
-    local kind family extra=0 plant=()
+    local kind family extra=0 plant=() want
+    CH_NFILES=""
     CDIR=$RDIR/h
     mkdir -p "$CDIR"
     : > "$CDIR/verdicts.tsv"
@@ -607,7 +698,8 @@ ch_course() {
     import_pool
     ch_status s0
     ch_poll_start
-    if ! ch_work "$family" $(($(cat "$CDIR/bound.txt") * CH_WRITE_FACTOR)); then ch_lost; return 0; fi
+    if [ "$family" = hold ]; then want=$(((CH_WIDE_MB << 20) * CH_WRITE_FACTOR)); else want=0; fi
+    if ! ch_work "$family" "$want"; then ch_lost; return 0; fi
     ch_store up
     ch_status work
     if ! ch_sync; then ch_lost; return 0; fi

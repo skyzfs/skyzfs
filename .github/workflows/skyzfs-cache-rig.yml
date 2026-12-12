@@ -75,12 +75,16 @@ name: skyzfs-cache-rig
 # until they have run stable; tests/kernel/cache-hold-record.sh, judged
 # by tests/kernel/cache_hold_check.py). chold: a cache volume at the
 # least bound plus the copies' term, served with --hold-cuts; after the
-# first commit the uplink is gone (node B takes the lease while the
-# serve is stopped, ulost's way: no cut is committed or let go again,
-# MinIO up), and a writer of three times the bound: a write held by the
-# bound (cache_writes_held_max, its age), let go at the punch well under
-# a second, never held long, every file read back; choldhe (`serve
-# --plant hold-error`) and choldnw (`--plant no-wake`) must be caught.
+# first commit the pool is filled but for a wide range, which is written
+# with MinIO stopped so its cut cannot be committed; then the uplink is
+# gone (node B takes the lease while the serve is stopped, ulost's way:
+# no cut is committed or let go again, MinIO up), the wide file removed,
+# and a writer rewrites files in the freed range, so the held cut's
+# copies fill the bound: a write held by the bound
+# (cache_writes_held_max; a pass with none held is ERROR), let go at the
+# punch well under a second, never held long, every file read back;
+# choldhe (`serve --plant hold-error`) and choldnw (`--plant no-wake`)
+# must be caught on a pass that held.
 # cfloor: the bound at the least, MinIO stopped 12 s (24 s on arm64), a
 # writer as fast as it can: the fallback entered during the outage
 # (cache_past_bound), the overshoot under its most, the since-cut
