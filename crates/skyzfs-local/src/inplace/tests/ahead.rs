@@ -382,8 +382,11 @@ enum LetGo {
 /// more than the regions since the cut: the held write is the bound's
 /// and not the fallback's. Chunks 1 to 6 are written, 64 blocks each,
 /// taken as cut 1 and committed, which clears the regions the start
-/// named. With [`LetGo::Allowed`] cut 2 is taken and held, eviction not
-/// allowed. With [`LetGo::Released`] chunks 1 to 6 are written again
+/// named. Cut 2 is taken and held, and the store told that the driver's
+/// check of it is to come (`uploader_check_pending`), as in step 5's
+/// tests: with no check to come, a write the bound would hold while
+/// eviction is not allowed goes past it. With [`LetGo::Allowed`]
+/// eviction is not allowed. With [`LetGo::Released`] chunks 1 to 6 are written again
 /// before cut 2 is taken, and eviction is allowed: the pass the held
 /// write wakes finds no candidate until cut 2's release.
 fn cap_while_held(mutants: u128, let_go: LetGo) -> Result<(), String> {
@@ -418,6 +421,10 @@ fn cap_while_held(mutants: u128, let_go: LetGo) -> Result<(), String> {
         }
     }
     super::cuts::group(&mut store, 300, 8, 80);
+    // The driver's check of cut 2 is to come: without it, a write the
+    // bound would hold while eviction is not allowed goes past the bound
+    // (`BoundCheck::NoCheck`).
+    store.uploader_check_pending(true);
     if let_go == LetGo::Released {
         store.allow_cache_eviction(true);
     }
