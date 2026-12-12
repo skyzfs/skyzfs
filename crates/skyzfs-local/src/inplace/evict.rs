@@ -145,11 +145,17 @@
 //! exceed the share: it goes past the bound, and nothing since-cut is
 //! evicted. Otherwise it is held by **the bound's hold** and wakes a
 //! pass; it goes on at the punch that makes room, or, while eviction is
-//! not allowed, once it is allowed or a release makes room. A volume
-//! that holds no cuts (no intent map) has no since-cut regions to tell
-//! and nothing it may evict (no upload allows it): its writes go past
-//! the bound as the fallback's. Fills are not checked (point 9). After a
-//! mismatch every region is named until the delta commits
+//! not allowed, once it is allowed or a release makes room. While
+//! eviction is not allowed and no cut is held, nothing can free space
+//! and no check of the uploader will come to allow it, so such a write
+//! goes past the bound as the fallback's (`cache_past_bound`,
+//! `cache_overshoot`, the line), but is still held for free space under
+//! the reserve (the lead's ruling on #257's review); a release that
+//! leaves no cut held tries a held write again, and it goes on so. A
+//! volume that holds no cuts (no intent map) has no since-cut regions
+//! to tell and nothing it may evict (no upload allows it): its writes
+//! go past the bound as the fallback's. Fills are not checked (point
+//! 9). After a mismatch every region is named until the delta commits
 //! ([`InPlace::name_every_region_at_mismatch`], point 9), so writes past
 //! the bound go by the fallback meanwhile.
 
@@ -262,6 +268,21 @@ impl EvictMutants {
     pub(crate) const FALLBACK_EVICTS: u64 = 1 << 28;
     /// A mismatch names no region in the intent map (step 5, point 9).
     pub(crate) const MISMATCH_UNNAMED: u64 = 1 << 29;
+    /// With eviction not allowed and no cut held, a write that the
+    /// bound would hold is held all the same, though no check of the
+    /// uploader will come to let it go (step 5, the lead's ruling on
+    /// #257's review).
+    pub(crate) const UNCUT_HELD: u64 = 1 << 30;
+    /// With eviction not allowed, a write that the bound would hold
+    /// goes past the bound even where a cut is held for the uploader's
+    /// check (step 5).
+    pub(crate) const CUT_HELD_PAST_BOUND: u64 = 1 << 31;
+    /// A write past the bound with eviction not allowed and no cut held
+    /// goes into the reserve, as a write of the fallback does (step 5).
+    pub(crate) const UNCUT_INTO_RESERVE: u64 = 1 << 32;
+    /// A release while eviction is not allowed runs the held writes not
+    /// again (step 5).
+    pub(crate) const RELEASE_UNALLOWED_NO_RERUN: u64 = 1 << 33;
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
@@ -361,6 +382,13 @@ pub(super) enum BoundCheck {
     /// Over the bound, the since-cut regions within the share: the
     /// bound's hold.
     Held,
+    /// Over the bound, the since-cut regions within the share, but
+    /// eviction is not allowed and no cut is held: nothing can free
+    /// space and no check of the uploader will come to allow eviction,
+    /// so the write goes past the bound as the fallback's (counted and
+    /// said as it), and is still held for free space under the reserve
+    /// (the lead's ruling on #257's review).
+    NoCheck,
 }
 
 /// CLOCK's hand, its bits and its passes, kept by a `cache` volume's
@@ -566,9 +594,54 @@ impl<D: Dir> InPlace<D> {
         let share = self.image_and_share().map_or(0, |(_, share)| share);
         if since_cut > share && !cache.clock.mutants.has(EvictMutants::FALLBACK_HOLDS) {
             BoundCheck::Fallback
+        } else if self.no_check_to_come() {
+            BoundCheck::NoCheck
         } else {
             BoundCheck::Held
         }
+    }
+
+    /// Whether nothing will let a write held by the bound go: eviction
+    /// is not allowed, and no cut is held, so no check of the uploader
+    /// will come to allow it, and no release to try the write again (a
+    /// cut whose flush is under way counts as held: a flush does not
+    /// wait for a held write, and the cut is then uploaded). The
+    /// uploader turns eviction off and then lets go a `cache` cut whose
+    /// commit does not descend from the base; a start holds eviction
+    /// off until a check, and may hold no cut.
+    fn no_check_to_come(&self) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        if cache.eviction_allowed {
+            return false;
+        }
+        let m = cache.clock.mutants;
+        if m.has(EvictMutants::UNCUT_HELD) {
+            return false;
+        }
+        m.has(EvictMutants::CUT_HELD_PAST_BOUND) || self.held_cuts().is_empty()
+    }
+
+    /// Whether a write that `check` found goes into the reserve, not held
+    /// for free space (point 4.4, Q2): a write of the fallback does, and
+    /// one with no check to come does not.
+    pub(super) fn goes_into_reserve(&self, check: BoundCheck) -> bool {
+        match check {
+            BoundCheck::Fallback => true,
+            BoundCheck::NoCheck => self.evict_mutants().has(EvictMutants::UNCUT_INTO_RESERVE),
+            BoundCheck::Within | BoundCheck::Held => false,
+        }
+    }
+
+    /// Whether a release runs the held writes again (point 6): always,
+    /// but under the defect, which skips it while eviction is not
+    /// allowed.
+    pub(super) fn release_reruns_held(&self) -> bool {
+        !(self
+            .evict_mutants()
+            .has(EvictMutants::RELEASE_UNALLOWED_NO_RERUN)
+            && self.cache_eviction_allowed() == Some(false))
     }
 
     /// A write that allocates was checked (point 4): the fallback's
@@ -577,13 +650,13 @@ impl<D: Dir> InPlace<D> {
     /// wakes a pass.
     pub(super) fn bound_checked(&mut self, check: BoundCheck) {
         let said = match check {
-            BoundCheck::Fallback
+            BoundCheck::Fallback | BoundCheck::NoCheck
                 if self
                     .cache
                     .as_ref()
                     .is_some_and(|cache| !cache.clock.in_fallback) =>
             {
-                Some(self.fallback_said())
+                Some(self.fallback_said(check))
             }
             _ => None,
         };
@@ -592,7 +665,7 @@ impl<D: Dir> InPlace<D> {
         };
         match check {
             BoundCheck::Within => cache.clock.in_fallback = false,
-            BoundCheck::Fallback => {
+            BoundCheck::Fallback | BoundCheck::NoCheck => {
                 if !cache.clock.in_fallback {
                     cache.clock.in_fallback = true;
                     cache.clock.past_bound += 1;
@@ -610,8 +683,8 @@ impl<D: Dir> InPlace<D> {
         }
     }
 
-    /// The line said at entering the fallback (item 2).
-    fn fallback_said(&self) -> String {
+    /// The line said at entering the fallback (item 2), by `check`.
+    fn fallback_said(&self, check: BoundCheck) -> String {
         let bound = self
             .cache
             .as_ref()
@@ -619,6 +692,14 @@ impl<D: Dir> InPlace<D> {
             .map_or(0, |bound| bound.bytes);
         let share = self.image_and_share().map_or(0, |(_, share)| share);
         let since_cut = self.since_cut(0, 0);
+        if check == BoundCheck::NoCheck {
+            return format!(
+                "writes go past the bound of {bound} bytes on this cache volume: eviction is \
+                 not allowed and no cut is held, so no check of the uploader will come to allow \
+                 it (the fallback; cache_past_bound, cache_overshoot). Under the reserve they \
+                 are still held for free space"
+            );
+        }
         match since_cut {
             Some(since_cut) => format!(
                 "writes go past the bound of {bound} bytes on this cache volume: the regions \

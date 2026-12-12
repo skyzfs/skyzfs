@@ -10,8 +10,8 @@
 //!   space's or ENOSPC's) fails instead, with the volume, as an ENOSPC
 //!   did before step 3 (`Mutants::HOLD_FAILS`).
 //! - `no-fallback`: no write goes past the bound: a write of the
-//!   fallback (check 4.2, and a volume that holds no cuts) is held by
-//!   the bound instead, and `cache_past_bound` stays 0
+//!   fallback (check 4.2, a volume that holds no cuts, and a write with
+//!   eviction not allowed and no cut held) is held by the bound instead, and `cache_past_bound` stays 0
 //!   (`EvictMutants::NO_FALLBACK`). A `cache` volume only.
 //! - `no-evict`: no pass of eviction ever starts
 //!   (`EvictMutants::NO_PASS`). A `cache` volume only.

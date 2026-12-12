@@ -1914,7 +1914,7 @@ impl<D: Dir> InPlace<D> {
         if check == evict::BoundCheck::Held {
             return self.hold(id, op, space::Hold::Bound);
         }
-        if self.held_for_space(&op, check == evict::BoundCheck::Fallback) {
+        if self.held_for_space(&op, self.goes_into_reserve(check)) {
             self.held_for_space_wakes();
             return self.hold(id, op, space::Hold::FreeSpace);
         }
@@ -3980,11 +3980,14 @@ impl<D: Dir> InPlace<D> {
             .is_some_and(|state| state.release(number));
         // A release wakes the pass (M3.8, item 1, point 3): its regions
         // may be candidates now. It runs the held writes again, without
-        // the timer (point 6).
+        // the timer (point 6): where it leaves no cut held while eviction
+        // is not allowed, a write the bound held goes past the bound, for
+        // no check will come (`evict.rs`, `BoundCheck::NoCheck`).
         self.wake_pass_at_release();
         self.run_pass();
         if !self.mutants.has(Mutants::RELEASE_NOT_RETRYING)
             && !self.mutants.has(Mutants::HELD_WOKEN_BY_TIMER_ONLY)
+            && self.release_reruns_held()
         {
             self.run_held();
         }

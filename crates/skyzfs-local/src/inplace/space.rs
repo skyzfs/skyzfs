@@ -78,7 +78,8 @@ pub enum Hold {
     /// The bound's hold (point 4.3, `evict.rs`): over the bound, the
     /// since-cut regions within the share; it goes on at the punch that
     /// makes room, or, while eviction is not allowed, once it is allowed
-    /// or a release makes room.
+    /// or a release makes room or leaves no cut held (it then goes past
+    /// the bound: no check of the uploader will come).
     Bound,
     /// The free-space hold: the file system's free bytes under the
     /// reserve (point 4.4).
@@ -285,7 +286,8 @@ impl<D: Dir> InPlace<D> {
                  hold, cache_hold bound), and the regions written since the last committed cut \
                  are within the image's share, so eviction can make room. They go on, and \
                  nothing fails, as a pass of eviction punches room, or, while eviction is not \
-                 allowed, once it is allowed or a release makes room"
+                 allowed, once it is allowed, a release makes room, or a release leaves no cut \
+                 held"
             ),
             Hold::FreeSpace => format!(
                 "writes are held on this {policy} volume: its image's file system has {} \
