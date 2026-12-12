@@ -93,8 +93,9 @@
 #   status-record.txt;
 # - rounds.tsv: LABEL POINT PLANT (- for none), one a round begun;
 # - store.log, store.tsv (each `down` or `up` and the second);
-# - for each round L: L-fill.tsv and .rc, L-record.tsv and .rc,
-#   status-L-record.txt, L-kill.tsv (the armed serve's exit status, how
+# - for each round L: L-fill.tsv and .rc, status-L-fill.txt (after the
+#   fill), L-record.tsv and .rc, status-L-record.txt, status-L-rig.txt
+#   (where the rig killed the armed serve, just before), L-kill.tsv (the armed serve's exit status, how
 #   it ended: hook, early (before it was ready, by the hook) or rig, and
 #   the ms from the store's return to its end), L-armed.log (the armed
 #   serve's standard error), L-start.txt (the restart's status once
@@ -347,6 +348,9 @@ kev_round() {
     t0=$(kev_now)
     if [ "$KEV_READY" = yes ]; then
         kev_read "$label-fill"
+        # Whether eviction was allowed before the store went down: the
+        # premise of armed_alive (the review of d3caf91, N1).
+        kev_status "$label-fill"
         rc=$(cat "$CDIR/$label-fill.rc")
         [ "$rc" = 0 ] || rig_error "the round's fill ended $rc: $(tail -n 1 "$CDIR/$label-fill.tsv")"
         kev_alive "after the fill"
@@ -363,6 +367,9 @@ kev_round() {
         for _i in $(seq 1 $((KEV_KILL_S * 4))); do kill -0 "$SERVE_PID" 2>/dev/null || break; sleep 0.25; done
         if kill -0 "$SERVE_PID" 2>/dev/null; then
             how=rig
+            # Whether the uploader's check had allowed eviction by then:
+            # the premise of P_reached (the review of d3caf91, N1).
+            kev_status "$label-rig"
             log "$NAME: serve $KEV_K had not reached $point:1 $KEV_KILL_S s after the store came back: the rig kills it"
             kill -9 "$SERVE_PID" 2>/dev/null || true
         fi

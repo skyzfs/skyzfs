@@ -111,6 +111,7 @@ class Recording:
         # The round's record: what its reads are held against.
         w(f'{label}-fill.tsv', read_text(range(CHUNKS)))
         w(f'{label}-fill.rc', '0\n')
+        w(f'status-{label}-fill.txt', status(upload_eviction='not_told', cache_evicted=0))
         w(f'{label}-record.tsv', read_text(range(CHUNKS)))
         w(f'{label}-record.rc', '0\n')
         w(f'status-{label}-record.txt', status(upload_eviction='not_told', cache_evicted=0))
@@ -125,7 +126,9 @@ class Recording:
         w(f'{label}-named.rc', '0\n')
         w(f'{label}-read.tsv', read_text(range(CHUNKS)))
         w(f'{label}-read.rc', '0\n')
-        w(f'{label}-after.txt', status())
+        # The restart under no-evict: nothing evicted by the end of its
+        # reads (the review of d3caf91, B1); the plain serve after it evicts.
+        w(f'{label}-after.txt', status(cache_evicted=0))
         w(f'{label}-prenamed.txt', status(cache_evicted=0))
         # Every restart under no-evict until its reads are done.
         w(f'{label}-restart.log', 'skyzfsd: serving device 0 (taken over)\n'
@@ -220,9 +223,32 @@ class Check(unittest.TestCase):
         self.assertLine('base_not_zeros', 'ERROR')
 
     # --- A round. ---
-    def test_a_point_never_reached_fails(self):
+    def test_a_point_never_reached_with_eviction_allowed_fails(self):
         self.r.write('sync-kill.tsv', '137\trig\t180000\n')
+        self.r.write('status-sync-rig.txt', status(upload_eviction='allowed'))
         self.assertLine('sync_reached', 'FAILED')
+
+    # The review of d3caf91, N1: a kill by the rig where the check never
+    # allowed eviction is the rig's case not reached.
+    def test_a_point_never_reached_with_eviction_never_allowed_is_the_rigs(self):
+        self.r.write('sync-kill.tsv', '137\trig\t180000\n')
+        for st in (status(upload_eviction='not_told'), None):
+            if st is None:
+                self.r.remove('status-sync-rig.txt')
+            else:
+                self.r.write('status-sync-rig.txt', st)
+            self.assertLine('sync_reached', 'ERROR')
+
+    def test_a_hook_before_the_store_came_back_fails_where_eviction_was_not_told(self):
+        self.r.write('verdicts.tsv', 'page_armed_alive\tthe armed serve\'s hook fired with object storage down\n')
+        self.assertLine('course_page_armed_alive', 'FAILED')
+
+    def test_a_hook_before_the_store_came_back_is_the_rigs_where_eviction_was_told(self):
+        self.r.write('verdicts.tsv', 'page_armed_alive\tthe armed serve\'s hook fired with object storage down\n')
+        self.r.write('status-page-fill.txt', status(upload_eviction='allowed'))
+        got, rc = self.assertLine('course_page_armed_alive', 'ERROR')
+        self.r.remove('status-page-fill.txt')
+        self.assertLine('course_page_armed_alive', 'ERROR')
 
     def test_no_line_of_the_hook_fails(self):
         self.r.write('page-armed.log', 'skyzfsd: serving device 0 (taken over)\n')
@@ -349,6 +375,19 @@ class Check(unittest.TestCase):
     def test_a_restart_that_evicted_before_the_named_read_is_the_rigs(self):
         self.r.write('punch-prenamed.txt', status(cache_evicted=8))
         self.assertLine('punch_restart', 'ERROR')
+
+    # The review of d3caf91, B1 (Codex r4897770137): nothing evicted by the
+    # end of the restart's whole read either.
+    def test_a_restart_that_evicted_during_its_reads_is_the_rigs(self):
+        self.r.write('punch-after.txt', status(cache_evicted=3))
+        self.assertLine('punch_restart', 'ERROR')
+        self.r.write('punch-after.txt', status(cache_evicted='DROP'))
+        self.assertLine('punch_restart', 'ERROR')
+
+    def test_a_control_restart_that_evicted_during_its_reads_is_the_rigs(self):
+        self.r.write('ctl-after.txt', status(cache_evicted=1))
+        got, rc = self.assertLine('ctl_punch_first', 'ERROR')
+        self.assertEqual((got['ctl_restart'], rc), ('INFO', 2))
 
     def test_a_restart_not_under_no_evict_is_the_rigs(self):
         self.r.write('mark-restart.log', 'skyzfsd: serving device 0 (taken over)\n')

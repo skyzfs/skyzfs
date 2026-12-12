@@ -209,9 +209,21 @@ mkdir -p "$T/w2/k"
 )
 is "a round: armed with the lease, the fill, the store down, the nudge, the record and its status, the store back, the kill, the restart under no-evict, the named chunks, the whole device, its status, then a serve with no plant, a nudge, the drain, the eviction awaited" \
     "$(tr '\n' '|' < "$T/w2/calls")" \
-    "armed 3 --lease-ttl-s 900 --kill-at-evict mark:1|read mark-fill|store down|nudge mark|read mark-record|status mark-record|store up|start 4 --plant no-evict|read mark-named 5 9|read mark-read|ustatus mark-after.txt|stop 4|start 5 |nudge mark-r|drain mark-drain.txt idle 1|until mark-evict.txt cache_evicted 1 120|"
+    "armed 3 --lease-ttl-s 900 --kill-at-evict mark:1|read mark-fill|status mark-fill|store down|nudge mark|read mark-record|status mark-record|store up|start 4 --plant no-evict|read mark-named 5 9|read mark-read|ustatus mark-after.txt|stop 4|start 5 |nudge mark-r|drain mark-drain.txt idle 1|until mark-evict.txt cache_evicted 1 120|"
 is "the kill by the hook after the store came back: status 137, how hook; KEV_K counts three serves; the after, drain and evict statuses and both logs kept" \
     "$(cut -f1,2 "$T/w2/k/mark-kill.tsv" | tr '\t' ' ')|$(cat "$T/w2/k-after")|$(n=0; for x in after.txt drain.txt evict.txt restart.log evict.log; do [ -e "$T/w2/k/mark-$x" ] && n=$((n + 1)); done; echo "$n")" "137 hook|5|5"
+
+# An armed serve whose hook is never reached: its status taken before the
+# rig kills it (P_reached's premise, the review of d3caf91, N1).
+mkdir -p "$T/w4/k"
+(
+    load; fakes; RDIR=$T/w4; CDIR=$T/w4/k; VOL=$T/w4/vol; RUN=$T/w4/run; DEV=/dev/null; SKYZFSD=$T/r/bin/skyzfsd; KEV_K=2
+    CALLS=$T/w4/calls; : > "$CDIR/rounds.tsv"; : > "$CDIR/verdicts.tsv"; KEV_KILL_S=1
+    kev_serve_armed() { SERVE_LOG=$RDIR/serve-$1.log; : > "$SERVE_LOG"; sleep 30 & SERVE_PID=$!; KEV_READY=yes; }
+    kev_round sync sync
+) 2> /dev/null
+is "an armed serve the rig must kill: its status first, then the kill; how rig" \
+    "$(sed -n '/^store up$/,/^start /p' "$T/w4/calls" | tr '\n' '|')$(cut -f2 "$T/w4/k/sync-kill.tsv")" "store up|status sync-rig|start 4 --plant no-evict|rig"
 
 # An armed serve whose hook fires while the store is down: the round's
 # verdict armed_alive, and the rig's error.

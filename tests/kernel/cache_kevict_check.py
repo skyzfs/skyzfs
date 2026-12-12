@@ -59,15 +59,18 @@ For each round P of POINTS:
   holds, so that the store's return is what lets its eviction begin.
 - P_reached: the armed serve said the hook's line for `P:1` on standard
   error (HOOK_LINE) and ended with status 137 (SIGKILL); FAILED where the
-  rig had to kill it (P-kill.tsv `rig`) or the line or the status is
-  another.
+  line or the status is another, or the rig had to kill it (P-kill.tsv
+  `rig`) with eviction allowed (status-P-rig.txt `upload_eviction
+  allowed`); ERROR where the rig killed it and eviction was never
+  allowed: the premise did not hold.
 - P_ready: the restart came ready and its status says `state serving`;
   FAILED where the course recorded P_daemon_ready.
 - P_status_version: the restart's status_version is at least
   STATUS_VERSION (25: cache_evicted and cache_passes).
 - P_restart: the restart said the no-evict plant's line
   (RESTART_PLANT_LINE) and its cache_evicted just before the named read
-  (P-prenamed.txt) is 0; ERROR otherwise: a pass of its own could have
+  (P-prenamed.txt) and after the whole read (P-after.txt) is 0; ERROR
+  otherwise: a pass of its own could have
   evicted a chunk the kill left wrong and fetched it whole before the rig
   read it.
 - P_named: the chunks the hook's line names (mark's batch, punch's
@@ -122,7 +125,9 @@ The control (ctl, `--plant punch-first --kill-at-evict punch:1`):
   ok, or a pin ERROR (which comes before any catch). Otherwise CAUGHT where one of EXPECTED['ctl'] is FAILED under
   the plant, and FAILED where none is: the course does not see the
   defect.
-- course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
+- course_PIN: a verdict the course recorded (verdicts.tsv), FAILED; a
+  round's armed_alive (its hook fired before the store came back) is
+  ERROR where status-P-fill.txt does not say `upload_eviction not_told`.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -434,7 +439,18 @@ def judge_reached(f, label, point):
     rc, how = k[0], k[1]
     line = hook_line(log, point)
     if how == 'rig':
-        return 'reached', 'FAILED', f'{point}:1 was not reached: the rig killed the armed serve (status {rc})'
+        # The premise: the uploader's check had allowed eviction by the
+        # time the rig killed it (status-LABEL-rig.txt); else the rig's
+        # case was not reached (a backoff past KEV_KILL_S, say).
+        st = f.status(f'status-{label}-rig.txt')
+        told = None if st is None else st.get('upload_eviction')
+        if told != 'allowed':
+            return 'reached', 'ERROR', (f'{point}:1 was not reached and the rig killed the armed serve (status {rc}), '
+                                        f'but its upload_eviction was {told} then: the check never allowed eviction, '
+                                        'the premise did not hold')
+        return 'reached', 'FAILED', (f'{point}:1 was not reached with eviction allowed: the rig killed the armed '
+                                     f'serve (status {rc}), upload_state {st.get("upload_state")}, cache_evicted '
+                                     f'{st.get("cache_evicted")}')
     if line is None:
         return 'reached', 'FAILED', f'the armed serve ended ({how}, status {rc}) with no line of the hook at {point}:1'
     if rc != str(KILLED):
@@ -515,8 +531,11 @@ def judge_named(f, rec, label, point):
         return 'named', 'ERROR', f'the record is zeros in chunk {" ".join(map(str, empty))}: its read shows nothing'
     missing = [i for i in named if i not in got.chunks]
     if missing or got.status != 'ok' or rc != '0':
-        return 'named', 'ERROR' if label == 'ctl' else 'FAILED', (f'chunks {" ".join(map(str, missing))} of {" ".join(map(str, named))} not read '
-                                   f'whole after the restart (read {rc or "?"}: {got.status})')
+        # Under the plant a read that stopped is no catch: punch-first
+        # punches, it fails no read.
+        verdict = 'ERROR' if label == 'ctl' else 'FAILED'
+        return 'named', verdict, (f'chunks {" ".join(map(str, missing))} of {" ".join(map(str, named))} not read '
+                                  f'whole after the restart (read {rc or "?"}: {got.status})')
     differ, zeros = compare(rec, got, named)
     if differ:
         return 'named', 'FAILED', (f'chunk {" ".join(map(str, differ))} of those the hook named differs from the '
@@ -532,8 +551,9 @@ def judge_blocks(f, rec, label, size):
     if why:
         return 'blocks', 'ERROR', f'{why} ({got.bytes} bytes read)'
     if rc != '0' or not got.whole(size):
-        return 'blocks', 'ERROR' if label == 'ctl' else 'FAILED', (f'the read after the restart ended {rc or "?"}: {got.bytes} of {size} bytes, '
-                                    f'{got.status}')
+        verdict = 'ERROR' if label == 'ctl' else 'FAILED'
+        return 'blocks', verdict, (f'the read after the restart ended {rc or "?"}: {got.bytes} of {size} bytes, '
+                                   f'{got.status}')
     differ, zeros = compare(rec, got, sorted(rec.chunks))
     if differ:
         return 'blocks', 'FAILED', (f'{len(differ)} chunks differ from the record after the restart '
@@ -629,16 +649,23 @@ def judge_evicted(f, label):
 
 
 def judge_restart(f, label):
-    """The restart under no-evict, nothing evicted before its named read."""
+    """The restart under no-evict, nothing evicted before its named read
+    nor by the end of its whole read."""
     planted = said(f.text(f'{label}-restart.log'), RESTART_PLANT_LINE)
     evicted = evicted_before_named(f, label)
+    after = f.status(f'{label}-after.txt')
+    after = None if after is None else number(after, 'cache_evicted')
     if not planted:
         return 'restart', 'ERROR', (f'the restart said no `{RESTART_PLANT_LINE}...`: its own passes could evict a '
                                     'named chunk again before the rig read it')
     if evicted is None or evicted > 0:
         return 'restart', 'ERROR', (f'the restart\'s cache_evicted before the named read is {evicted}, not 0: a '
                                     'named chunk may have been evicted again and fetched whole')
-    return 'restart', 'ok', f'under --plant {RESTART_PLANT}, cache_evicted 0 before the named read'
+    if after is None or after > 0:
+        return 'restart', 'ERROR', (f'the restart\'s cache_evicted after its whole read is {after}, not 0: a pass '
+                                    'during the reads may have evicted a chunk the kill left wrong and fetched it '
+                                    'whole')
+    return 'restart', 'ok', f'under --plant {RESTART_PLANT}, cache_evicted 0 before the named read and after the reads'
 
 
 def round_lines(f, label, point, size, verdicts):
@@ -746,6 +773,22 @@ def judge_control(lines, planted, restart_planted, evicted):
                                'not see a chunk punched before the map knows it')
 
 
+def course_line(f, pin, what):
+    """A verdict the course recorded: FAILED, but a round's armed_alive
+    only where eviction was not allowed after the fill
+    (status-LABEL-fill.txt says not_told): a pass before the store came
+    back is then the daemon's; otherwise a check before it (a cut taken
+    at the start) may have allowed it, and it is the rig's case not
+    reached (ERROR)."""
+    if pin.endswith('_armed_alive'):
+        st = f.status(f'status-{pin.removesuffix("_armed_alive")}-fill.txt')
+        told = None if st is None else st.get('upload_eviction')
+        if told != 'not_told':
+            return (f'course_{pin}', 'ERROR', f'{what} (but upload_eviction after the fill was {told}, not '
+                                              'not_told: eviction may have been allowed before the store went down)')
+    return f'course_{pin}', 'FAILED', what
+
+
 def judge(rdir, size, rep):
     f = Files(os.path.join(rdir, 'k'))
     hooks = f.text('hooks.txt')
@@ -796,7 +839,7 @@ def judge(rdir, size, rep):
             rep.put(f'ctl_{pin}', 'INFO', f'{v} under the plant: {d}')
         rep.put(*judge_control(lines, planted, restart_planted, evicted))
     for pin, what in verdicts:
-        rep.put(f'course_{pin}', 'FAILED', what)
+        rep.put(*course_line(f, pin, what))
 
 
 def reader(argv):
