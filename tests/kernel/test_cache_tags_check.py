@@ -320,6 +320,13 @@ class TestPins(unittest.TestCase):
         rows.append(poll_row(UP + 8000, state='failed'))
         self.assertEqual(verdict(Run().polls(rows).judge(), 'not_failed'), 'FAILED')
 
+    def test_the_polls_between_the_serves_are_not_judged(self):
+        rows = [poll_row(DOWN - 9000, state='dead'), poll_row(DOWN - 8000, state='waiting for a server')]
+        self.assertEqual(verdict(Run().polls(rows + held_rows()).judge(), 'not_failed'), 'ok')
+        rows = held_rows()
+        rows.insert(4, poll_row(HELD + 500, state='waiting for a server'))
+        self.assertEqual(verdict(Run().polls(rows).judge(), 'not_failed'), 'FAILED')
+
     def test_a_lost_course_fails_and_judges_nothing_after_it(self):
         got = Run().set('lost.txt', 'the writers had not ended\n').set('rescue.tsv', 'ready\tyes\nexport\t0\n') \
             .drop('sync.tsv').drop('digests.tsv').judge()

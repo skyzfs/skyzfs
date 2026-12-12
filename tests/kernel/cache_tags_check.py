@@ -68,7 +68,9 @@ in ms, the same clock) are judged in the hold.
   back (work.tsv ended yes), each with 0. A writer's 3 (a write failed)
   or the limit is FAILED; 5 (the rig's temporary file) ERROR.
 - sync: the `zpool sync` after the writers ended 0 (sync.tsv).
-- not_failed: no lost.txt, every poll and status says serving.
+- not_failed: no lost.txt, every poll from the store's going down on
+  (serve 2) and every status says serving; the polls between serve 1's
+  stop and serve 2's start see no server and are not judged.
 - after the work (not where the course was lost): pool_clean (`zpool
   status -p` after the sync), digests (every file of files.tsv and
   writers-files.tsv read back with its digest), scrub (`zpool scrub -w`
@@ -523,14 +525,21 @@ def judge_sync(f):
 def judge_not_failed(rows, f):
     if f.text('lost.txt') is not None:
         return 'not_failed', 'FAILED', f'the course was lost: {cc.flat(f.text("lost.txt"))}'
-    bad = sorted({r['state'] for r in rows if r['state'] != 'serving'})
+    # From the store's going down on: serve 2 is ready then, and the polls
+    # between serve 1's stop and serve 2's start see no server (dead,
+    # detached, waiting for a server: run 48954246662).
+    down, _ = f.store()
+    if down is None:
+        return 'not_failed', 'ERROR', 'store.tsv: the store never went down'
+    serve2 = [r for r in rows if r['t'] >= down]
+    bad = sorted({r['state'] for r in serve2 if r['state'] != 'serving'})
     if bad:
-        return 'not_failed', 'FAILED', f'a poll said state {" ".join(bad)}'
+        return 'not_failed', 'FAILED', f'a poll of serve 2 said state {" ".join(bad)}'
     for x in ('s2', 'work'):
         st = f.status(x)
         if st is not None and st.get('state', 'serving') != 'serving':
             return 'not_failed', 'FAILED', f'status {x} says state {st.get("state")}'
-    return 'not_failed', 'ok', f'serving in every poll ({len(rows)}) and status'
+    return 'not_failed', 'ok', f'serving in every poll of serve 2 ({len(serve2)}) and status'
 
 
 def judge_digests(f):
