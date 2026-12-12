@@ -102,7 +102,7 @@ class Run:
                 f'{ms}\t1 {256 if ms >= HELD else 3}\t{iostat_row(2, 700 if ms >= HELD else 5)}\n'
                 for ms in range(DOWN, UP, 1000)),
             'reads.tsv': ''.join(f'{b}\t{e}\n' for b, e in steady_reads(DOWN - 1000, UP + 10000)),
-            'reader.rc': '0\n', 'reader.err': '',
+            'reader.rc': '0\n', 'reader.err': '', 'reader-stop.tsv': f'stop_ms\t{UP + 8000}\n',
             'work.tsv': 'rc\t0 0 0 0\nended\tyes\nseconds\t4\nwritten\t1073741824\n',
             'sync.tsv': 'rc\t0\nseconds\t1\nlimit\t300\n',
             'pool-status.txt': POOL_OK, 'scrub-status.txt': POOL_OK, 'scrub.rc': '0\n', 'scrub.out': '',
@@ -266,7 +266,7 @@ class TestPins(unittest.TestCase):
         got = r.judge()
         self.assertEqual(verdict(got, 'reached'), 'INFO')
         self.assertIn('most active writes in the hold 40', got['reached'][1])
-        self.assertIn('cache_writes_held_max 40', got['reached'][1])
+        self.assertIn('the most writes held in the hold 40', got['reached'][1])
         self.assertEqual(verdict(got, 'reads_go_on'), 'ok')
 
     def test_the_case_not_reached_is_no_error_of_the_run(self):
@@ -291,6 +291,33 @@ class TestPins(unittest.TestCase):
         r = Run().polls(held_rows(n_held=40)).set('queue.tsv', 'ms\tinflight\tiostat\n' + ''.join(
             f'{ms}\t1 40\t{iostat_row(2, 900 if ms < HELD else 30)}\n' for ms in range(DOWN, UP, 1000)))
         self.assertEqual(verdict(r.judge(), 'reached'), 'INFO')
+
+    def test_a_reader_stopped_before_the_release_is_the_rigs_not_a_stall(self):
+        # Review B2 and Codex r4897840749.
+        def run():
+            r = Run().reads(steady_reads(DOWN - 1000, UP + 1000))
+            return r.set('reader-stop.tsv', f'stop_ms\t{UP + 1000}\n')
+        got = run().judge()
+        self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
+        self.assertIn('do not cover the hold', got['reads_go_on'][1])
+        self.assertEqual(run().main(), 2)
+
+    def test_no_release_poll_is_the_rigs_not_the_last_poll(self):
+        rows = [r for r in held_rows() if '\tbound\t' in r or int(r.split('\t')[0]) < HELD]
+        rows.append(poll_row(UP + 300_000, cache_writes_held='1', cache_hold='bound', cache_writes_held_max='256'))
+        got = Run().polls(rows).judge()
+        self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
+        self.assertIn('end was not seen', got['reads_go_on'][1])
+
+    def test_a_most_held_after_the_release_does_not_reach(self):
+        # Codex r4897840927: four held in the hold, 256 seven seconds after the release.
+        r = Run().polls(held_rows(n_held=4) + [poll_row(UP + 12000, cache_writes_held_max='256')])
+        r.set('queue.tsv', 'ms\tinflight\tiostat\n')
+        self.assertEqual(verdict(r.judge(), 'reached'), 'INFO')
+
+    def test_no_reader_stop_is_the_rigs(self):
+        got = Run().drop('reader-stop.tsv').judge()
+        self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
 
     def test_a_read_waiting_for_a_fetch_is_the_rigs(self):
         rows = held_rows()
@@ -412,11 +439,76 @@ class TestControl(unittest.TestCase):
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
         self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
 
-    def test_the_controls_case_not_reached_still_lets_a_stall_be_caught(self):
-        r = self.ctl_run().polls(held_rows(n_held=2, depth='4')).set('queue.tsv', 'ms\tinflight\tiostat\n')
-        got = r.judge('chtagsc')
+    def stalled(self, rows):
+        """The control's run with the stall of ctl_run and the polls ROWS."""
+        return self.ctl_run().polls(rows).set('queue.tsv', 'ms\tinflight\tiostat\n')
+
+    def test_a_stall_with_the_tags_not_all_held_is_no_catch(self):
+        # Review B1: held 2 at depth 4, a 3.5 s stall.
+        got = self.stalled(held_rows(n_held=2, depth='4')).judge('chtagsc')
         self.assertEqual(verdict(got, 'reached'), 'INFO')
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
+        self.assertIn('never took every tag', got['ctl_small_depth'][1])
+        self.assertEqual(self.stalled(held_rows(n_held=2, depth='4')).main('chtagsc'), 2)
+
+    def test_a_stall_at_a_depth_the_daemon_chose_is_no_catch(self):
+        # Review B1 and Codex r4897840846: the daemon ignored --depth, served at 256.
+        def run():
+            r = self.stalled(held_rows(n_held=256, depth='256'))
+            return r.set('status-s2.txt', r.files['status-s2.txt'].replace('depth 4', 'depth 256'))
+        got = run().judge('chtagsc')
+        self.assertIn('FAILED', got['depth'][1])
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
+        self.assertIn('served at depth 256', got['ctl_small_depth'][1])
+        self.assertEqual(run().main('chtagsc'), 2)
+
+    def test_a_stall_from_a_fetch_wait_is_no_catch(self):
+        # Review B1: the reads waited for the store, not for a tag.
+        rows = held_rows(n_held=4, depth='4')
+        rows.insert(4, poll_row(HELD + 1000, depth='4', cache_reads_waiting='1', cache_hold='bound',
+                                cache_writes_held='4', cache_writes_held_max='4'))
+        got = self.stalled(rows).judge('chtagsc')
+        self.assertEqual(verdict(got, 'reads_local'), 'ERROR')
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
+
+    def test_a_most_held_from_before_the_hold_is_not_the_holds(self):
+        # Codex r4897840927: serve 1's or an earlier maximum at the depth, 2 held in the hold.
+        rows = held_rows(n_held=2, depth='4')
+        rows[0] = poll_row(DOWN - 5000, depth='4', cache_writes_held_max='4')
+        got = self.stalled(rows).judge('chtagsc')
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
+
+    def test_a_most_held_after_the_release_is_not_the_holds(self):
+        # Codex r4897840927: a maximum at the depth seven seconds after the release.
+        rows = held_rows(n_held=2, depth='4') + [poll_row(UP + 12000, depth='4', cache_writes_held_max='4')]
+        got = self.stalled(rows).judge('chtagsc')
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
+
+    def test_a_reader_stopped_before_the_release_is_no_catch(self):
+        # Review B2 and Codex r4897840749: the reads end at UP + 1 s, the release poll is at UP + 5 s.
+        def run():
+            r = Run('forced').polls(held_rows(n_held=4, depth='4'))
+            return r.reads(steady_reads(DOWN - 1000, UP + 1000)).set('reader-stop.tsv', f'stop_ms\t{UP + 1000}\n')
+        got = run().judge('chtagsc')
+        self.assertEqual(verdict(got, 'reads_go_on'), 'ERROR')
+        self.assertEqual(verdict(got, 'ctl_small_depth'), 'ERROR')
+        self.assertEqual(run().main('chtagsc'), 2)
+
+    def test_integrity_stays_failed_under_the_control(self):
+        r = self.ctl_run()
+        r.set('digests.tsv', f'cold/cold.bin\t{D1}\t{D2}\nw/w1-1\t{D2}\t{D2}\n')
+        got = r.judge('chtagsc')
+        self.assertEqual(verdict(got, 'digests'), 'FAILED')
         self.assertEqual(verdict(got, 'ctl_small_depth'), 'ok')
+        r = self.ctl_run()
+        r.set('digests.tsv', f'cold/cold.bin\t{D1}\t{D2}\nw/w1-1\t{D2}\t{D2}\n')
+        self.assertEqual(r.main('chtagsc'), 1)
+
+    def test_the_reads_and_the_writers_time_are_info_under_the_control(self):
+        r = self.ctl_run().set('work.tsv', 'rc\t0 0 0 0\nended\tlimit\nseconds\t600\nwritten\t1\n')
+        got = r.judge('chtagsc')
+        self.assertEqual(verdict(got, 'workload'), 'INFO')
+        self.assertEqual(verdict(got, 'reads_go_on'), 'INFO')
 
     def test_the_controls_case_not_reached_and_no_stall_is_the_rigs(self):
         def run():

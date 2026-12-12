@@ -108,7 +108,9 @@
 # 6. The writers asked to stop: they must end within CT_END_S of the
 #    store's return (work.tsv), else the course is lost (lost.txt: serve
 #    killed with -9, one with no option takes the device over to export
-#    the pool, rescue.tsv). The reader and the sampler stopped, `zpool
+#    the pool, rescue.tsv). Up to CT_RELEASE_S for a status with no
+#    write held (release.tsv), CT_RELEASE_PAD_S more, then the reader
+#    (its stop's ms in reader-stop.tsv) and the sampler stopped, `zpool
 #    sync` within CT_SYNC_S (sync.tsv), a status (work), `zpool status
 #    -p`, the export and an import, every file the writers wrote and
 #    cold.bin read back against their digests (digests.tsv), `zpool scrub
@@ -125,7 +127,7 @@
 # - premise.tsv (lease, upload_state, upload_eviction, seconds); vdev.txt
 #   (nr_requests, max_active, dev); store.tsv (down or up, the ms);
 # - poll.tsv; queue.tsv, iostat-head.txt; reads.tsv, reader.err,
-#   reader.rc, reader-stack.txt; hold.tsv (held_ms or none, wait_s,
+#   reader.rc, reader-stack.txt, reader-stop.tsv; release.tsv; hold.tsv (held_ms or none, wait_s,
 #   up_ms); files.tsv (NAME SHA-256), writer-K.err; work.tsv (rc of each
 #   writer, ended yes or limit, seconds after the store's return,
 #   written bytes);
@@ -181,6 +183,12 @@ CT_WRITE_MB=${CUT_CT_WRITE_MB:-1280}
 CT_HOLD_WAIT_S=${CUT_CT_HOLD_WAIT_S:-300}
 CT_HOLD_S=${CUT_CT_HOLD_S:-60}
 CT_END_S=${CUT_CT_END_S:-600}
+# After the writers end, up to CT_RELEASE_S for a status with
+# cache_writes_held 0 (the hold's end as the check reads it), then
+# CT_RELEASE_PAD_S more, before the reader is stopped: the reads must
+# cover the hold to its end (review of #260, B2).
+CT_RELEASE_S=${CUT_CT_RELEASE_S:-300}
+CT_RELEASE_PAD_S=${CUT_CT_RELEASE_PAD_S:-3}
 CT_SYNC_S=${CUT_CT_SYNC_S:-300}
 # The status's keys the poller keeps, in its columns' order after ms.
 CT_KEYS="state age_ms depth cache_bound cache_used_image cache_used_copies cache_used_state cache_hold cache_writes_held cache_writes_held_max cache_held_oldest_ms cache_since_cut cache_past_bound cache_overshoot cache_fetches cache_reads_waiting upload_state upload_eviction lease uploaded"
@@ -265,6 +273,7 @@ ct_reader_start() {
 ct_reader_stop() {
     local _i
     [ -n "$CT_READER" ] || return 0
+    printf 'stop_ms\t%s\n' "$(ct_now)" > "$CDIR/reader-stop.tsv"
     touch "$WORK/ct.reader.stop"
     for _i in $(seq 1 240); do kill -0 "$CT_READER" 2>/dev/null || break; sleep 0.25; done
     if kill -0 "$CT_READER" 2>/dev/null; then
@@ -458,6 +467,19 @@ ct_wait_hold() {
     printf 'held_ms\t%s\nwait_s\t%s\n' "$held" "$((SECONDS - t0))" > "$CDIR/hold.tsv"
     [ "$held" != none ]
 }
+# Up to CT_RELEASE_S for a status with cache_writes_held 0, then
+# CT_RELEASE_PAD_S: release.tsv (released_ms or none, wait_s). The reader
+# runs on meanwhile; a release never seen is the check's ERROR.
+ct_wait_release() {
+    local st t0=$SECONDS rel=none
+    while [ $((SECONDS - t0)) -lt "$CT_RELEASE_S" ]; do
+        st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+        if [ "$(ct_key cache_writes_held <<< "$st")" = 0 ]; then rel=$(ct_now); break; fi
+        sleep 0.2
+    done
+    printf 'released_ms\t%s\nwait_s\t%s\n' "$rel" "$((SECONDS - t0))" > "$CDIR/release.tsv"
+    sleep "$CT_RELEASE_PAD_S"
+}
 # The writers asked to stop: up to CT_END_S for them all to end; work.tsv.
 # 1 where one had not (a verdict, lost.txt): writes held with the store
 # back.
@@ -603,6 +625,7 @@ ct_course() {
     fi
     ct_store up
     if ! ct_writers_end; then ct_lost; return 0; fi
+    ct_wait_release
     ct_reader_stop
     ct_queue_stop
     if ! ct_sync; then ct_lost; return 0; fi

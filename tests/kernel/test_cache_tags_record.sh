@@ -188,6 +188,23 @@ is "the hold seen" "$(hold_with 4)" held
 is "... its ms kept" "$(sed -n 's/^held_ms\t//p' "$T/h/hold.tsv" | grep -cE '^[0-9]{13}$')" 1
 is "no hold in the time: none" "$(hold_with 100000) $(sed -n 's/^held_ms\t//p' "$T/h/hold.tsv")" "none none"
 
+# The wait for the release: a status with no write held (review of #260, B2).
+release_with() { # N
+    rm -rf "${T:?}/l"; mkdir -p "$T/l"
+    printf '#!/bin/bash\necho x >> %s/reads; n=$(wc -l < %s/reads)\nif [ "$n" -ge %s ]; then echo "cache_writes_held 0"; else echo "cache_writes_held 3"; fi\n' \
+        "$T/l" "$T/l" "$1" > "$T/l/st"
+    chmod +x "$T/l/st"
+    ( src; CDIR=$T/l; SKYZFSD=$T/l/st; VOL=v; RUN=r; CT_RELEASE_S=2
+      sleep() { echo "$1" >> "$T/l/slept"; }
+      ct_wait_release )
+}
+release_with 4
+is "the release seen: its ms, after 4 statuses" \
+    "$(sed -n 's/^released_ms\t//p' "$T/l/release.tsv" | grep -cE '^[0-9]{13}$') $(wc -l < "$T/l/reads")" "1 4"
+is "... then the pad before the reader stops" "$(tail -n 1 "$T/l/slept")" 3
+release_with 100000
+is "no release in the time: none" "$(sed -n 's/^released_ms\t//p' "$T/l/release.tsv")" none
+
 # The writers: new files up to their share of CT_WRITE_MB, then their end.
 writers_with() { # WRITE_MB STOP-AT-ONCE
     rm -rf "${T:?}/w"; mkdir -p "$T/w/mnt" "$T/w/c"
@@ -274,6 +291,9 @@ head -c $((1 << 20)) /dev/urandom > "$T/r/mnt/cold/cold.bin"
     ct_reader_start; sleep 0.5; ct_reader_stop
 )
 is "the reader read and ended 0 when asked" "$(cat "$T/r/c/reader.rc") $([ "$(wc -l < "$T/r/c/reads.tsv")" -gt 3 ] && echo reads)" "0 reads"
+is "... its stop's ms kept, among its reads (it reads until it sees the stop)" \
+    "$(awk -F '\t' 'NR == FNR { if ($1 == "stop_ms") s = $2; next } FNR == 1 { f = $1 } { e = $2 }
+        END { print (s ~ /^[0-9]{13}$/ && s >= f && s <= e + 1000) }' "$T/r/c/reader-stop.tsv" "$T/r/c/reads.tsv")" 1
 
 # The read-back: cold.bin and the writers' files, each against its digest.
 rm -rf "${T:?}/d"; mkdir -p "$T/d/mnt/w" "$T/d/c"
@@ -294,6 +314,8 @@ is "serve 2: the premise, then the store down, then the import, then the reader,
 is "the hold, then the store back, then the writers asked to end" \
     "$(order_of ct_course 'ct_wait_hold|sleep "\$CT_HOLD_S"|ct_store up|ct_writers_end')" \
     "if sleep ct_store if "
+is "the writers' end, then the release, then the reader stopped" \
+    "$(order_of ct_course 'ct_writers_end|ct_wait_release|ct_reader_stop')" "if ct_wait_release ct_reader_stop "
 is "the control serves 2 with --depth CT_CTL_DEPTH, the course with nothing" \
     "$(grep -c 'if \[ "\$kind" = forced \]; then SERVE_ARGS=("\$CT_DEPTH_OPT" "\$CT_CTL_DEPTH"); else SERVE_ARGS=(); fi' "$SCRIPT")" 1
 is "the courses by name" "$(grep -cE '^rec_chtags\(\) \{ ct_course chtags; \}$|^rec_chtagsc\(\) \{ ct_course chtagsc; \}$' "$SCRIPT")" 2

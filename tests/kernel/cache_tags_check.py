@@ -21,8 +21,11 @@ The times: the poll (poll.tsv) is a status every CT_POLL_S; a poll's t is
 its ms less the status's age_ms (when the daemon wrote it). The store's
 outage is store.tsv's down to its up. The hold is from hold.tsv's held_ms
 (the rig's first read of cache_hold `bound`) to the hold's end: the first
-poll written after the store's return with cache_writes_held 0, else the
-last poll. The reads (reads.tsv, the reader's: each read's begin and end
+poll written after the store's return with cache_writes_held 0 (the
+release poll). With no release poll the figures run to the last poll and
+reads_go_on is ERROR. The most writes held in the hold is read from the
+hold's own polls: cache_writes_held, and cache_writes_held_max where it
+rose above its value before the hold. The reads (reads.tsv, the reader's: each read's begin and end
 in ms, the same clock) are judged in the hold.
 
 - start: status s2 (serve 2, before the store went down) says
@@ -61,8 +64,10 @@ in ms, the same clock) are judged in the hold.
 - reads_go_on (the pin): in the hold, no read took READ_LIMIT_MS or more
   and no READ_LIMIT_MS passed with no read ending (M3.8a's watcher's
   2 s), the hold's start and end counted as ends. FAILED otherwise.
-  ERROR where there is no hold, or the reader failed (reader.rc neither
-  0 nor `limit`, its reads.tsv missing).
+  ERROR where there is no hold, the reader failed (reader.rc neither
+  0 nor `limit`, its reads.tsv missing), no release poll was seen, or
+  the reader was stopped (reader-stop.tsv) before the release poll: the
+  reads do not cover the hold, and a gap there is the rig's.
 - reads (INFO): the reads in the hold: count, p50, p99 and most latency,
   the longest gap, and the first stack reader-stack.txt kept.
 - figures (INFO): the depth, cache_writes_held_max, the most writes ZFS
@@ -83,11 +88,15 @@ in ms, the same clock) are judged in the hold.
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
 The control (chtagsc, `serve --depth CTL_DEPTH`): the same pins are
-judged and each is written as INFO, but an ERROR stays ERROR and a
-WAITING stays WAITING; the line ctl_small_depth is ok (CAUGHT) where a
-pin EXPECTED names is FAILED; else WAITING where one of them is WAITING;
-else ERROR where a pin is ERROR or reached says the held writes never
-took every tag; else FAILED.
+judged and each is written as INFO, but an ERROR stays ERROR, a WAITING
+stays WAITING, and a FAILED of the volume, the data or the pool
+(INTEGRITY, course_*) stays FAILED. The line ctl_small_depth (review of
+#260, B1): ERROR where any pin is ERROR (a read that waited for a fetch,
+reads that do not cover the hold), where `depth` is not ok (the daemon
+did not serve at CTL_DEPTH), or where the most writes held in the hold
+is under CTL_DEPTH (the held writes never took every tag); then ok
+(CAUGHT) where a pin EXPECTED names is FAILED; else WAITING where one of
+them is WAITING; else FAILED.
 
 What the course does not do: postgres under tpcb. The design note's
 check names tpcb with M3.8a's writer and reader; the course drives four
@@ -124,6 +133,8 @@ EXPECTED = {'forced': ('reads_go_on',)}
 # --- The daemon's figures (#259). Fix them here and in
 # cache-tags-record.sh together. ---
 CTL_DEPTH = 4
+# The pins whose FAILED the control keeps (judge_control's rewrite).
+INTEGRITY = ('not_failed', 'pool_clean', 'digests', 'scrub', 'pool_clean_read')
 DEPTH_FLOOR, DEPTH_CAP, MAX_ACTIVE_DEFAULT = 64, 256, 1000
 # The reads' limit: M3.8a's watcher's 2 s.
 READ_LIMIT_MS = 2000
@@ -300,19 +311,46 @@ def outage(rows, f):
     return [r for r in rows if r['t'] >= down and (up is None or r['t'] <= up)]
 
 
+def release_poll(rows, f):
+    """The t of the first poll after the store's return with cache_writes_held 0, or None."""
+    h = f.table('hold.tsv') or {}
+    start = number(h.get('held_ms'))
+    _, up = f.store()
+    if start is None or up is None:
+        return None
+    for r in rows:
+        if r['t'] >= up and r.get('cache_writes_held') == '0':
+            return max(r['t'], start)
+    return None
+
+
 def hold_window(rows, f):
-    """(start, end) of the hold in ms, or None where no hold was seen."""
+    """(start, end) of the hold in ms, or None where no hold was seen. The end is the release poll; where
+    there is none, the last poll (for the figures only: reads_go_on is the rig's ERROR then)."""
     h = f.table('hold.tsv') or {}
     start = number(h.get('held_ms'))
     if start is None:
         return None
-    _, up = f.store()
-    after = [r for r in rows if r['t'] >= (up if up is not None else start)]
-    for r in after:
-        if r.get('cache_writes_held') == '0':
-            return start, max(r['t'], start)
+    end = release_poll(rows, f)
+    if end is not None:
+        return start, end
     last = rows[-1]['t'] if rows else start
     return start, max(last, start)
+
+
+def held_in_hold(rows, win):
+    """The most writes held at once in the hold WIN, from its own polls: cache_writes_held, and
+    cache_writes_held_max where it rose above its value before the hold (serve 1's and an earlier
+    maximum are not the hold's). None where no poll of the hold has either key."""
+    s, e = win
+    before = [number(r.get('cache_writes_held_max')) for r in rows if r['t'] < s]
+    base = next((v for v in reversed(before) if v is not None), None)
+    inside = [r for r in rows if s <= r['t'] <= e]
+    vals = [number(r.get('cache_writes_held')) for r in inside]
+    vals += [v for v in (number(r.get('cache_writes_held_max')) for r in inside)
+             if v is not None and (base is None or v > base)]
+    vals = [v for v in vals if v is not None]
+    return max(vals) if vals else None
 
 
 def share_of(bound, state, size):
@@ -433,13 +471,13 @@ def judge_reached(rows, f, depth):
         return 'reached', 'ERROR', 'no hold: nothing outstanding to count'
     if depth is None:
         return 'reached', 'ERROR', 'no depth in status s2'
-    held = [number(r.get('cache_writes_held_max')) for r in rows if number(r.get('cache_writes_held_max')) is not None]
-    held_max = max(held) if held else None
+    held_max = held_in_hold(rows, win)
     q = queue_in(f, win) or []
     act = [x[2] for x in q if x[2] is not None]
     act_max = max(act) if act else None
     said = (f'depth {depth}; ZFS\'s most active writes in the hold {act_max if act_max is not None else "unread"} '
-            f'({len(act)} samples); cache_writes_held_max {held_max if held_max is not None else "unread"}')
+            f'({len(act)} samples); the most writes held in the hold '
+            f'{held_max if held_max is not None else "unread"}')
     if (act_max is not None and act_max > depth) or (held_max is not None and held_max >= depth):
         return 'reached', 'ok', said
     return 'reached', 'INFO', f'not more writes outstanding than the depth: {said}'
@@ -465,6 +503,15 @@ def judge_reads(rows, f):
     if reads is None or rc not in ('0', 'limit'):
         return 'reads_go_on', 'ERROR', (f'the reader: reads.tsv {"missing" if reads is None else "kept"}, reader.rc '
                                         f'{rc or "missing"}: {cc.flat(f.text("reader.err") or "")[:200]}')
+    if release_poll(rows, f) is None:
+        return 'reads_go_on', 'ERROR', ('no poll after the store\'s return said cache_writes_held 0: the hold\'s '
+                                        'end was not seen, so the reads cannot be judged to it')
+    stop = number((f.table('reader-stop.tsv') or {}).get('stop_ms'))
+    if stop is None:
+        return 'reads_go_on', 'ERROR', 'no reader-stop.tsv: when the reader was stopped is not known'
+    if stop < win[1]:
+        return 'reads_go_on', 'ERROR', (f'the reader was stopped at {stop}, {win[1] - stop} ms before the hold\'s '
+                                        f'end at {win[1]}: the reads do not cover the hold')
     n, _, most, gap = read_figures(reads, win)
     said = (f'{n} reads in the hold of {(win[1] - win[0]) / 1000:.1f} s: the longest {most} ms, the longest time '
             f'with no read ending {gap} ms (limit {READ_LIMIT_MS} ms)')
@@ -487,7 +534,7 @@ def info_reads(rows, f):
 def figures(rows, f, bound, size, depth):
     win = hold_window(rows, f)
     q = queue_in(f, win) if win else None
-    held = [number(r.get('cache_writes_held_max')) for r in rows if number(r.get('cache_writes_held_max')) is not None]
+    held = held_in_hold(rows, win) if win else None
 
     def most(i):
         v = [x[i] for x in (q or []) if x[i] is not None]
@@ -499,7 +546,8 @@ def figures(rows, f, bound, size, depth):
     st = f.status('s2') or {}
     share = share_of(bound, number(st.get('cache_used_state')) or 0, size)
     return 'figures', 'INFO', (
-        f'depth {depth}; cache_writes_held_max {max(held) if held else "unread"}; in the hold ZFS\'s writes active '
+        f'depth {depth}; the most writes held in the hold {"unread" if held is None else held}; in the hold '
+        f'ZFS\'s writes active '
         f'{most(2)}, pending {most(3)}, the device\'s inflight writes {most(1)}; the hold '
         f'{"none" if win is None else f"{(win[1] - win[0]) / 1000:.1f} s"}; bound {bound}, share {share}, the most '
         f'used {max(used) if used else "unread"}, since-cut {max(since) if since else "unread"}')
@@ -633,21 +681,41 @@ def judge_pins(f, lines, kind):
     lines.put(*rename(uc.judge_pool(f.text('scrub-status.txt')), 'pool_clean_read'))
 
 
-def judge_control(kind, lines):
+def integrity(key):
+    """A pin whose FAILED stays FAILED under the control: what a small depth must never cost (the volume,
+    the data, the pool), not what it is expected to (the reads, the writers' time)."""
+    return key in INTEGRITY or key.startswith('course_')
+
+
+def judge_control(kind, lines, rows, f):
+    """The control's line. In this order: a pin that is the rig's ERROR (a read that waited for a fetch, a
+    reader that did not cover the hold) means the stall may not be the tags': ERROR. Serve 2 not at
+    CTL_DEPTH (the daemon ignored --depth), or the held writes in the hold never all CTL_DEPTH tags at
+    once: the case the control is for was not made, ERROR. Then a pin EXPECTED names FAILED is the catch;
+    WAITING where one of them is WAITING; else FAILED."""
     key = CTL[kind]
+    verdicts = {k: v for k, v, _ in lines.lines}
+    errors = [k for k, v, _ in lines.lines if v == 'ERROR']
+    if errors:
+        return key, 'ERROR', (f'--depth {CTL_DEPTH}: {" ".join(errors)} read ERROR, the stall (if any) may not be '
+                              'the tags\': the control shows nothing either way')
+    if verdicts.get('depth') != 'ok':
+        got = (f.status('s2') or {}).get('depth', 'missing')
+        return key, 'ERROR', (f'serve 2 served at depth {got}, not --depth {CTL_DEPTH}: the control\'s case was not '
+                              'made')
+    win = hold_window(rows, f)
+    held = held_in_hold(rows, win) if win else None
+    if held is None or held < CTL_DEPTH:
+        return key, 'ERROR', (f'the most writes held in the hold {"unread" if held is None else held}, under '
+                              f'--depth {CTL_DEPTH}: the held writes never took every tag, the control\'s case was '
+                              'not made')
     caught = [k for k, v, _ in lines.lines if v == 'FAILED' and k in EXPECTED[kind]]
     if caught:
-        return key, 'ok', f'--depth {CTL_DEPTH} caught by {" ".join(caught)}'
+        return key, 'ok', f'--depth {CTL_DEPTH}, {held} writes held: caught by {" ".join(caught)}'
     if any(v == 'WAITING' and k in EXPECTED[kind] for k, v, _ in lines.lines):
         return key, 'WAITING', f'--depth {CTL_DEPTH}: {" ".join(EXPECTED[kind])} WAITING'
-    errors = [f'{k} read ERROR' for k, v, _ in lines.lines if v == 'ERROR']
-    errors += ['the held writes never took every tag (reached)' for k, v, _ in lines.lines
-               if k == 'reached' and v == 'INFO']
-    if errors:
-        return key, 'ERROR', (f'--depth {CTL_DEPTH} caught by none of {" ".join(EXPECTED[kind])}, and '
-                              f'{"; ".join(errors)}: the control shows nothing either way')
-    return key, 'FAILED', (f'--depth {CTL_DEPTH} caught by none of {" ".join(EXPECTED[kind])}: the course does '
-                           'not see it')
+    return key, 'FAILED', (f'--depth {CTL_DEPTH}, {held} writes held: caught by none of '
+                           f'{" ".join(EXPECTED[kind])}: the course does not see it')
 
 
 def judge(name, rdir, rep):
@@ -665,9 +733,9 @@ def judge(name, rdir, rep):
             rep.put(*line)
         return
     for key, verdict, detail in lines.lines:
-        rep.put(key, verdict if verdict in ('ERROR', 'WAITING') else 'INFO',
-                f'(under --depth {CTL_DEPTH}) {verdict}: {cc.flat(detail)}')
-    rep.put(*judge_control(kind, lines))
+        keep = verdict in ('ERROR', 'WAITING') or (verdict == 'FAILED' and integrity(key))
+        rep.put(key, verdict if keep else 'INFO', f'(under --depth {CTL_DEPTH}) {verdict}: {cc.flat(detail)}')
+    rep.put(*judge_control(kind, lines, f.poll() or [], f))
 
 
 def now_ms():
