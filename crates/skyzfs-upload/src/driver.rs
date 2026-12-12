@@ -716,9 +716,11 @@ impl<L: Local, R: Remote> Driver<L, R> {
                         return (Self::after(&step), Ok(step));
                     }
                     self.figures.bases_advanced += 1;
+                    // The advance cleared a rebase's mark (M3.8 Q8).
                     cut.cache = Some(CacheBase {
                         base: head,
                         pending: None,
+                        rebased: None,
                     });
                     self.allow_eviction(true).await;
                 }
