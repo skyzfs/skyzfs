@@ -19,23 +19,31 @@
 #             or a release.
 # The bound holds a write only where used (image + copies + state) would
 # pass the bound while the regions written since the last committed cut
-# are within the image's share, so where the copies are at their term:
-# below it the passes, which start at 95 % of the share, keep the image
-# under the share and used under the bound with the copies' term to
-# spare. The design note's premise is an uplink gone long enough that
-# the copies have filled their term. That is not made here by stopping
-# object storage, for two reasons: a cache volume's daemon always
-# uploads (its file remote), and the test build refuses the holder's
-# release in a daemon that uploads, so cut_hold.py cannot stand in for
-# the uploader; and with object storage down, a read of an absent block
-# waits for it (design §5.1), and the evicted chunks are absent (run
-# 48906452431, cunder: its writer did not end in the 300 s the store was
-# down). The count of the copies is copies.img's length (N3, #243: the
-# file's length as each start finds it, grown at each copy, never
-# shrunk), so the course extends copies.img, sparse, to the copies' term
-# before serve 1: the state an uplink gone long enough leaves, with the
-# uploads then committing and the reads served. The cuts are copied
-# into the file's first slots as ever.
+# are within the image's share (bound less the copies' term and the
+# state). The design note's premise is the uplink gone: the cuts held
+# with no release, so that overwrites of the held cut's regions fill the
+# copies towards their term. The course makes it so (the ruled variant):
+# serve 1 with --hold-cuts and a lease of CH_LEASE_TTL_S, and once the
+# first commit has cleared the since-cut regions a new state names, the
+# serve is stopped (SIGSTOP) until its lease has run out, node B takes
+# the lease as another holder (CH_OTHER, ulost's way), and the serve goes
+# on with its uploader's lease lost (upload_state lease_lost) for the
+# rest of the course: no cut is committed or let go again, and nothing
+# releases one (no cut_hold.py: a daemon that uploads refuses `release`,
+# and the variant releases nothing). Object storage stays up, so a read
+# of an evicted block is still served (with the store down it waits for
+# it, design 5.1: run 48906452431, cunder's writer did not end in the
+# 300 s the store was down).
+# The bound is the least plus the copies' term (CH_EXTRA, by default the
+# term): the copies made for a held cut are of regions written since the
+# last committed cut, so they are within cache_since_cut, and a write is
+# held only while cache_since_cut is within the share. At the least
+# bound the share is far under the term (68 MiB in run 48915535615, the
+# term 256 MiB), so the copies could not reach their term before the
+# since-cut regions pass the share and the bound check takes the
+# fallback instead of a hold. With the term added the share can hold the
+# copies at their term. Once the since-cut regions pass the share the
+# writes go on by the fallback (cache_past_bound, INFO here).
 #
 # cfloor, the floor: object storage down, the bound at the least.
 #   cfloor    no plant, zfs_dirty_data_max kept low from the create to
@@ -70,24 +78,30 @@
 #    down.
 # 3. A create with a bound far under any floor (the probe), whose words
 #    name the least bound M; the cache volume at VOL with the bound M +
-#    CH_EXTRA (chold) or M (cfloor). chold: copies.img extended to the
-#    copies' term (copies.txt). cfloornf: zfs_dirty_data_max put back to
+#    CH_EXTRA (chold, by default the copies' term) or M (cfloor).
+#    cfloornf: zfs_dirty_data_max put back to
 #    its value before the course (dirty-serve.txt). Serve 1, with the
 #    plant for a control, the pool imported, a status (s0), a poller
 #    every CH_POLL_S into poll.tsv (a header naming the columns, then a
 #    row a read, its ms from bash's clock), and up to CH_FIRST_S for the
 #    first commit to clear the since-cut regions a new state names.
+#    chold: then the uplink gone (above; uplink.tsv), serve 1 having been
+#    served with --hold-cuts and --lease-ttl-s CH_LEASE_TTL_S.
 # 4. chold: a writer of CH_WRITE_FACTOR x the bound in 4 MiB files h0..h15
 #    rewritten in turn, a `zpool sync` after each and CH_PACE_S between
 #    them, the store up.
 #    cfloor: `zpool scrub -w` (every block of the pool fetched before the
-#    store goes), the store taken down (CUT_S3_DOWN), and a writer as fast
-#    as it can, no sync, until CH_MORE_S after the status first says
-#    cache_past_bound 1 or more, or CH_DOWN_S after the store went down;
-#    the store is brought back at CH_DOWN_S if the writer is still going,
-#    else as it ends. Then `zpool sync`, and up to CH_BACK_S from the
-#    store's return for a status with no overshoot (back.tsv). In both,
-#    the `zpool sync` after the writer must end within CH_SYNC_S
+#    store goes), cache_past_bound read (work.tsv's past_before), the
+#    store taken down (CUT_S3_DOWN), and a writer as fast as it can, no
+#    sync, until CH_MORE_S after the status first says cache_past_bound
+#    above past_before, or CH_DOWN_S after the store went down; the store
+#    is brought back at CH_DOWN_S if the writer is still going, else as
+#    it ends. CH_DOWN_S is short (12 s, 24 s on arm64) so that the
+#    uploader's backoff, which doubles from 1 s while the store is down,
+#    has not grown past the recovery's limit when the store returns. Then
+#    `zpool sync`, and up to CH_BACK_S from the store's return for a
+#    status with no overshoot (back.tsv; the check reads the poll). In
+#    both, the `zpool sync` after the writer must end 0 within CH_SYNC_S
 #    (sync.tsv), else the course is lost as below.
 #    In both, a writer that writes nothing for CH_STALL_S while the store
 #    is up, or has not ended CH_WORK_S after it began, ends the course
@@ -109,13 +123,14 @@
 # - size.txt; dirty-0.txt, dirty.txt and dirty-serve.txt: the parameter
 #   before, once lowered, and as serve 1 found it; tune.txt;
 #   probe.{out,err,rc}; least.txt; bound.txt; create.{out,err,rc};
-#   copies.txt (chold: the term and copies.img's length before serve 1);
+#   uplink.tsv and other-lease.txt (chold: when the uplink was gone, the
+#   uploader's state then, and node B's take of the lease);
 # - status-s0.txt, status-work.txt, status-rest.txt, end-status.txt;
 # - poll.tsv; files.tsv (NAME SHA-256 K, one a write); writer.err;
 #   work.tsv (want, written, rc, ended yes, limit or stall, seconds,
 #   first: the seconds the first commit took or none, start_ms, and for
-#   cfloor past_ms: when the writer first read cache_past_bound 1 or
-#   more, or none); store.tsv (down or up, the ms); back.tsv (cfloor:
+#   cfloor past_before: cache_past_bound before the store went down, and
+#   past_ms: when the writer first read it above that, or none); store.tsv (down or up, the ms); back.tsv (cfloor:
 #   seconds from the store's return to no overshoot, or none, and the
 #   limit);
 # - pool-status.txt, zed.txt, digests.tsv, seed-want.sha256,
@@ -155,8 +170,12 @@ ch_family() {
 
 # --- The courses' own figures. ---
 CH_D_LOW=${CUT_CH_D_LOW:-$((16 << 20))}
-# chold's bound over the least (cfloor's is the least).
-CH_EXTRA=${CUT_CH_EXTRA:-0}
+# chold's bound over the least, by default the copies' term (above;
+# cfloor's is the least).
+CH_EXTRA=${CUT_CH_EXTRA:-}
+# chold: the lease of serve 1, and the holder node B takes it as.
+CH_LEASE_TTL_S=3
+CH_OTHER=other-node
 CH_FILES=16
 CH_FILE_MB=4
 CH_POLL_S=${CUT_CH_POLL_S:-0.1}
@@ -172,20 +191,25 @@ CH_WRITE_FACTOR=${CUT_CH_WRITE_FACTOR:-3}
 CH_PACE_S=${CUT_CH_PACE_S:-0.25}
 # cfloor: the store down CH_DOWN_S at most; the writer goes on CH_MORE_S
 # past the fallback's entry; the return to the bound waited for
-# CH_BACK_S from the store's return (the uploader's backoff doubles from
-# 1 s while the store is down: after 180 s down its next try may be
-# 128 s on).
-CH_DOWN_S=${CUT_CH_DOWN_S:-180}
-CH_MORE_S=${CUT_CH_MORE_S:-20}
+# CH_BACK_S from the store's return. The uploader's backoff doubles from
+# 1 s while the store is down (1, 2, 4, 8, 16 s ...: after 180 s down
+# its next try may be 128 s on), so the store is down no longer than
+# keeps its wait under the recovery's limit (cache_hold_check.py's
+# RECOVER_MS: 15 s, 30 s on arm64).
+case $(uname -m) in
+    aarch64|arm64) CH_DOWN_DEFAULT=24 ;;
+    *) CH_DOWN_DEFAULT=12 ;;
+esac
+CH_DOWN_S=${CUT_CH_DOWN_S:-$CH_DOWN_DEFAULT}
+CH_MORE_S=${CUT_CH_MORE_S:-3}
 CH_BACK_S=${CUT_CH_BACK_S:-600}
 # The `zpool sync` after the writer (and the store's return): one that
-# has not ended by then is held (a verdict, the course lost). Above the
-# uploader's longest backoff after CH_DOWN_S down.
+# has not ended by then is held (a verdict, the course lost).
 CH_SYNC_S=${CUT_CH_SYNC_S:-300}
 # The parameters that keep every metaslab loaded from the import on.
 CH_LOADED="metaslab_debug_load metaslab_debug_unload"
 # The status's keys the poller keeps, in its columns' order after ms.
-CH_KEYS="state age_ms cache_bound cache_floor cache_under_floor cache_used_image cache_used_copies cache_used_state cache_overshoot cache_overshoot_max cache_past_bound cache_hold cache_writes_held cache_writes_held_max cache_held_oldest_ms cache_since_cut cache_evictable cache_evicted cache_passes cache_fs_free cache_reserve cache_reads_waiting uploaded upload_state upload_eviction"
+CH_KEYS="state age_ms cache_bound cache_floor cache_under_floor cache_used_image cache_used_copies cache_used_state cache_overshoot cache_overshoot_max cache_past_bound cache_hold cache_writes_held cache_writes_held_max cache_held_oldest_ms cache_since_cut cache_evictable cache_evicted cache_passes cache_fs_free cache_reserve cache_reads_waiting uploaded upload_state upload_wait_ms upload_errors upload_eviction"
 CH_POLL=""
 for r in $RECS; do
     [[ " $CHOLD_NAMED " == *" $r "* ]] || continue
@@ -282,14 +306,27 @@ ch_create() {
     echo "$rc" > "$CDIR/create.rc"
     [ "$rc" = 0 ] || rig_error "skyzfsd create $UNDER_OPT $bound ended $rc: $(tail -n 2 "$CDIR/create.err")"
 }
-# chold: copies.img extended, sparse, to the copies' term (the course's
-# premise: the copies at their term, as an uplink gone long leaves them).
-ch_copies_at_term() {
-    local term
-    term=$(ch_term $((VDEV_MB << 20)))
-    [ -e "$VOL/copies.img" ] || : > "$VOL/copies.img"
-    [ "$(stat -c %s "$VOL/copies.img")" -ge "$term" ] || truncate -s "$term" "$VOL/copies.img"
-    printf 'term\t%s\nlength\t%s\n' "$term" "$(stat -c %s "$VOL/copies.img")" > "$CDIR/copies.txt"
+# chold: the uplink gone (the header): serve 1 stopped until its lease
+# of CH_LEASE_TTL_S has run out, node B's take of the lease as CH_OTHER
+# for an hour, serve 1 let go on, and up to 30 s for its status to say
+# upload_state lease_lost. uplink.tsv: when (ms), and the state then.
+ch_uplink_gone() {
+    local _i st="" state cont
+    kill -STOP "$SERVE_PID" || rig_error "SIGSTOP to serve 1 ($SERVE_PID) failed"
+    sleep $((CH_LEASE_TTL_S + 5))
+    nodeb lease --holder "$CH_OTHER" --ttl-s 3600 > "$CDIR/other-lease.txt" 2>&1 || true
+    kill -CONT "$SERVE_PID" || rig_error "SIGCONT to serve 1 ($SERVE_PID) failed"
+    cont=$(ch_now)
+    grep -q "^lease	acquired	" "$CDIR/other-lease.txt" \
+        || rig_error "node B did not take the lease $((CH_LEASE_TTL_S + 5)) s into the stop: $(tail -n 2 "$CDIR/other-lease.txt")"
+    for _i in $(seq 1 120); do
+        st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+        grep -qx 'upload_state lease_lost' <<< "$st" && break
+        sleep 0.25
+    done
+    state=$(sed -n 's/^upload_state //p' <<< "$st" | head -n 1)
+    printf 'gone_ms\t%s\nstate\t%s\n' "$cont" "${state:-none}" > "$CDIR/uplink.tsv"
+    log "$NAME: the uplink gone: node B holds the lease, the uploader's state ${state:-none}"
 }
 # The image's share of the bound, from a status on stdin: the bound less
 # the copies' term and cache_used_state; nothing where a field is missing.
@@ -335,12 +372,12 @@ ch_store() {
 }
 # The writer (in the background): 4 MiB files h0..h15 in turn, each
 # one's SHA-256 kept, until WANT bytes (chold) or until the status has
-# said cache_past_bound 1 or more CH_MORE_S before, or the time is DEADLINE
-# (cfloor). chold syncs after each file and waits CH_PACE_S; cfloor
+# said cache_past_bound above BASE (its read before the store went down)
+# CH_MORE_S before, or the time is DEADLINE (cfloor). chold syncs after each file and waits CH_PACE_S; cfloor
 # neither syncs nor waits. Its exit: 3 a write failed, 4 a sync, 5 the
 # rig's temporary file.
 ch_writer() {
-    local family=$1 want=$2 deadline=$3 w=0 k=0 n s tmp=$WORK/chold-w.tmp past=0 pb
+    local family=$1 want=$2 deadline=$3 base=${4:-0} w=0 k=0 n s tmp=$WORK/chold-w.tmp past=0 pb
     while :; do
         if [ "$family" = hold ]; then
             [ "$w" -lt "$want" ] || break
@@ -360,7 +397,7 @@ ch_writer() {
             sleep "$CH_PACE_S"
         elif [ "$past" = 0 ]; then
             pb=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null | sed -n 's/^cache_past_bound //p' | head -n 1) || pb=""
-            if [[ $pb =~ ^[0-9]+$ ]] && [ "$pb" -ge 1 ]; then past=$SECONDS; ch_now > "$CDIR/work-past.txt"; fi
+            if [[ $pb =~ ^[0-9]+$ ]] && [ "$pb" -gt "$base" ]; then past=$SECONDS; ch_now > "$CDIR/work-past.txt"; fi
         fi
     done
     rm -f "$tmp"
@@ -369,20 +406,24 @@ ch_writer() {
 # where it was held (nothing written CH_STALL_S with the store up) or had
 # not ended CH_WORK_S on: a verdict, lost.txt.
 ch_work() {
-    local family=$1 want=$2 t0 deadline last=-1 last_t how=yes rc=0 cur first start_ms store=up
+    local family=$1 want=$2 t0 deadline last=-1 last_t how=yes rc=0 cur first start_ms store=up base=none
     rm -f "$CDIR/work-written.txt" "$CDIR/work-past.txt"
     : > "$CDIR/files.tsv"
     first=$(ch_first_commit)
     [ "$first" != none ] || cache_verdict first_commit "cache_since_cut was not within the share $CH_FIRST_S s after serve 1 came ready, the store up: no first commit"
-    if [ "$family" = floor ]; then
+    if [ "$family" = hold ]; then
+        ch_uplink_gone
+    else
         rc=0; lim 900 zpool scrub -w "$POOL" > "$CDIR/prescrub.out" 2>&1 || rc=$?
         echo "$rc" > "$CDIR/prescrub.rc"
         rc=0
+        base=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null | sed -n 's/^cache_past_bound //p' | head -n 1) || base=""
+        [[ $base =~ ^[0-9]+$ ]] || rig_error "no cache_past_bound in a status before the store went down"
         ch_store down; store=down
     fi
     start_ms=$(ch_now)
     t0=$SECONDS; last_t=$t0; deadline=$((t0 + CH_WORK_S))
-    ch_writer "$family" "$want" $((t0 + CH_DOWN_S)) > "$CDIR/work.log" 2> "$CDIR/writer.err" &
+    ch_writer "$family" "$want" $((t0 + CH_DOWN_S)) "${base/none/0}" > "$CDIR/work.log" 2> "$CDIR/writer.err" &
     WRITER=$!
     while [ "$SECONDS" -lt "$deadline" ]; do
         kill -0 "$WRITER" 2>/dev/null || break
@@ -400,9 +441,9 @@ ch_work() {
     done
     if [ "$how" = yes ] && kill -0 "$WRITER" 2>/dev/null; then how=limit; fi
     if [ "$how" = yes ]; then wait "$WRITER" || rc=$?; else rc=none; fi
-    printf 'want\t%s\nwritten\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nfirst\t%s\nstart_ms\t%s\npast_ms\t%s\n' \
+    printf 'want\t%s\nwritten\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nfirst\t%s\nstart_ms\t%s\npast_before\t%s\npast_ms\t%s\n' \
         "$want" "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$first" \
-        "$start_ms" "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo none)" > "$CDIR/work.tsv"
+        "$start_ms" "$base" "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo none)" > "$CDIR/work.tsv"
     [ "$how" != yes ] || { WRITER=""; return 0; }
     if [ "$how" = stall ]; then
         echo "the writer wrote nothing for $CH_STALL_S s with the store up, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written: held" > "$CDIR/lost.txt"
@@ -413,14 +454,19 @@ ch_work() {
     return 1
 }
 # The writes the writer left, synced within CH_SYNC_S (sync.tsv): 1 where
-# the sync had not ended then (a verdict, lost.txt): a write held for
-# good, with the store up.
+# the sync did not end 0 then (a verdict, lost.txt): not ended, a write
+# held for good with the store up; ended nonzero, a pool that took an
+# error (a suspended pool, say). Either way the course ends there.
 ch_sync() {
     local rc=0 t0=$SECONDS
     lim "$CH_SYNC_S" zpool sync "$POOL" > /dev/null 2>&1 || rc=$?
     printf 'rc\t%s\nseconds\t%s\nlimit\t%s\n' "$rc" "$((SECONDS - t0))" "$CH_SYNC_S" > "$CDIR/sync.tsv"
-    [ "$rc" = 124 ] || return 0
-    echo "zpool sync had not ended $CH_SYNC_S s after the writer ended, the store up: writes held" > "$CDIR/lost.txt"
+    [ "$rc" != 0 ] || return 0
+    if [ "$rc" = 124 ]; then
+        echo "zpool sync had not ended $CH_SYNC_S s after the writer ended, the store up: writes held" > "$CDIR/lost.txt"
+    else
+        echo "zpool sync after the writer ended $rc" > "$CDIR/lost.txt"
+    fi
     cache_verdict workload "$(cat "$CDIR/lost.txt")"
     return 1
 }
@@ -457,13 +503,15 @@ ch_lost() {
     fi
     ch_rescue
 }
-# A serve with no plant takes the device over, the kernel hands it the
-# held writes, and the pool is synced and exported; rescue.tsv says how
+# A serve with no plant takes the device over (--serve-without-upload:
+# node B may hold the lease, chold), the kernel hands it the held
+# writes, and the pool is synced and exported; rescue.tsv says how
 # far it got. Nothing here is judged: the course was lost before it.
 ch_rescue() {
     local pid _i ready=no rc=none
     : > "$VOL.ready"
-    "$SKYZFSD" serve --dir "$VOL" --run-dir "$RUN" --request-log "$RDIR/requests.tsv" > "$VOL.ready" 2> "$CDIR/rescue.log" &
+    "$SKYZFSD" serve --dir "$VOL" --run-dir "$RUN" --serve-without-upload --request-log "$RDIR/requests.tsv" \
+        > "$VOL.ready" 2> "$CDIR/rescue.log" &
     pid=$!
     for _i in $(seq 1 240); do
         if grep -q '^ready /dev/ublkb' "$VOL.ready"; then ready=yes; break; fi
@@ -546,15 +594,15 @@ ch_course() {
     [ "$(cat "$CDIR/dirty.txt")" = "$CH_D_LOW" ] \
         || rig_error "$UNDER_PARAM reads $(cat "$CDIR/dirty.txt") after it was set to $CH_D_LOW"
     ch_tune_loaded
-    [ "$family" = floor ] || extra=$CH_EXTRA
+    [ "$family" = floor ] || extra=${CH_EXTRA:-$(ch_term $((VDEV_MB << 20)))}
     ch_create "$extra"
-    [ "$family" = floor ] || ch_copies_at_term
     if [ "$kind" = no-fallback ]; then
         # Under the floor: the node's own value again (cunder's raise).
         cat "$CDIR/dirty-0.txt" > "$ZFS_PARAMS/$UNDER_PARAM" || rig_error "putting $UNDER_PARAM back failed"
     fi
     cat "$ZFS_PARAMS/$UNDER_PARAM" > "$CDIR/dirty-serve.txt" || rig_error "reading $UNDER_PARAM failed"
     SERVE_ARGS=("${plant[@]}")
+    [ "$family" = floor ] || SERVE_ARGS+=(--hold-cuts --lease-ttl-s "$CH_LEASE_TTL_S")
     serve_start 1
     import_pool
     ch_status s0
@@ -574,7 +622,7 @@ ch_course() {
     echo "$rc" > "$CDIR/scrub.rc"
     lim 60 zpool status -p "$POOL" > "$CDIR/scrub-status.txt" 2>&1 || true
     export_pool
-    drain end-drain.txt idle 1
+    if [ "$family" = hold ]; then drain end-drain.txt lease_lost ""; else drain end-drain.txt idle 1; fi
     cp "$RDIR/end-drain.txt" "$CDIR/end-status.txt"
     sleep "$CH_REST_S"
     ch_status rest

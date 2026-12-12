@@ -6,12 +6,15 @@ as the M3.8 design note, #248 and #254 say, passes every line; each pin
 is then shown to catch a fault planted in what a daemon did (a hold of
 the bound that lasts, an age that runs ahead of the clock, a held write
 not let go at the punch, none held and the volume failed, the fallback
-never entered, an overshoot above its most, the since-cut regions
-falling with nothing committed, no return to the bound, a hold for free
-space with room, a file that reads back changed, a scrub with errors, a
-writer held), a file the course did not leave reads ERROR (never a
-pass), and each control reads CAUGHT, missed, ERROR or WAITING as it
-should. No kernel, no daemon.
+never entered in the outage, an overshoot above its most, the since-cut
+regions falling with nothing committed, no return to the bound within
+the limit from the store's return, a hold for free space with room, a
+file that reads back changed, a scrub with errors, a writer held, a sync
+that failed, an uplink that was not gone), a file the course did not
+leave reads ERROR (never a pass), a status key an older daemon lacks
+reads WAITING, the racy hold word is INFO, and each control reads
+CAUGHT (with the check's exit 0), missed, ERROR or WAITING as it should.
+No kernel, no daemon.
 
 Run: python3 tests/kernel/test_cache_hold_check.py
 """
@@ -41,7 +44,7 @@ COLS = ['ms'] + ('state age_ms cache_bound cache_floor cache_under_floor cache_u
                  'cache_used_state cache_overshoot cache_overshoot_max cache_past_bound cache_hold cache_writes_held '
                  'cache_writes_held_max cache_held_oldest_ms cache_since_cut cache_evictable cache_evicted '
                  'cache_passes cache_fs_free cache_reserve cache_reads_waiting uploaded upload_state '
-                 'upload_eviction').split()
+                 'upload_wait_ms upload_errors upload_eviction').split()
 
 
 def digest(n):
@@ -63,7 +66,7 @@ class Course:
         self.rdir = tempfile.mkdtemp()
         self.h = os.path.join(self.rdir, 'h')
         os.makedirs(self.h)
-        self.bound = LEAST if self.family == 'floor' else LEAST
+        self.bound = LEAST if self.family == 'floor' else LEAST + TERM
         self.copies = TERM if self.family == 'hold' else 2 * MIB
         self.share = self.bound - TERM - STATE
         self.under = '1' if self.kind == 'no-fallback' else '0'
@@ -79,7 +82,8 @@ class Course:
         w('bound.txt', f'{self.bound}\n')
         w('verdicts.tsv', '')
         if self.family == 'hold':
-            w('copies.txt', f'term\t{TERM}\nlength\t{TERM}\n')
+            w('uplink.tsv', f'gone_ms\t{T0 + 50}\nstate\tlease_lost\n')
+        w('sync.tsv', 'rc\t0\nseconds\t2\nlimit\t300\n')
         self.past = 0
         self.held_max = 0
         self.over_max = 0
@@ -92,7 +96,7 @@ class Course:
             self.plan_floor()
         self.write_poll()
         w('work.tsv', f'want\t{3 * self.bound}\nwritten\t{3 * self.bound + 3 * MIB}\nrc\t0\nended\tyes\n'
-                      f'seconds\t40\nfirst\t4\nstart_ms\t{T0 + 500}\npast_ms\tnone\n')
+                      f'seconds\t40\nfirst\t4\nstart_ms\t{T0 + 500}\npast_before\t0\npast_ms\tnone\n')
         w('writer.err', '')
         w('files.tsv', ''.join(f'h{k % 4}\t{digest(k)}\t{k}\n' for k in range(1, 13)))
         w('digests.tsv', ''.join(f'h{k % 4}\t{digest(k)}\t{digest(k)}\n' for k in range(9, 13)))
@@ -110,7 +114,7 @@ class Course:
         self.status('end', image=self.share * 89 // 100, first='seconds 1\n')
         self.status('rest', image=self.share * 89 // 100)
         if self.family == 'floor':
-            w('back.tsv', f'seconds\t40\nlimit\t600\nup_ms\t{self.up}\n')
+            w('back.tsv', f'seconds\t1\nlimit\t600\nup_ms\t{self.up}\n')
             w('prescrub.rc', '0\n')
 
     def plan_hold(self):
@@ -136,16 +140,19 @@ class Course:
                 (30, 80, 1, 5), (30, 80, 1, 5), (30, 80, 1, 5), (30, 80, 1, 5), (30, 80, 1, 5),
                 (20, 80, 1, 5), (5, 80, 1, 5),
                 (-8, 8, 1, 6), (-10, 8, 1, 7)]
-        for off, since_mib, past, up in plan:
+        for k, (off, since_mib, past, up) in enumerate(plan):
             self.t += 150
             self.past = past
-            self.rows.append(self.row(self.t, image=at + off * MIB, since=since_mib * MIB, uploaded=up))
+            ws, wait = ('backoff', 1000 * (1 << min(k, 3))) if 1 <= k <= 11 else ('idle', 0)
+            self.rows.append(self.row(self.t, image=at + off * MIB, since=since_mib * MIB, uploaded=up,
+                                      upload_state=ws, upload_wait_ms=wait))
 
     def w(self, fn, text):
         with open(os.path.join(self.h, fn), 'w') as fh:
             fh.write(text)
 
-    def fields(self, image, hold='none', held=0, age=0, since=None, state='serving', uploaded=5):
+    def fields(self, image, hold='none', held=0, age=0, since=None, state='serving', uploaded=5,
+               upload_state='idle', upload_wait_ms=0):
         over = max(image + self.copies + STATE - self.bound, 0)
         self.over_max = max(self.over_max, over)
         return {'state': state, 'age_ms': 10, 'cache_bound': self.bound, 'cache_floor': F,
@@ -155,7 +162,8 @@ class Course:
                 'cache_writes_held_max': self.held_max, 'cache_held_oldest_ms': age,
                 'cache_since_cut': 4 * MIB if since is None else since, 'cache_evictable': 8 * MIB,
                 'cache_evicted': 40, 'cache_passes': 3, 'cache_fs_free': 40 << 30, 'cache_reserve': F,
-                'cache_reads_waiting': 0, 'uploaded': uploaded, 'upload_state': 'idle', 'upload_eviction': 'allowed'}
+                'cache_reads_waiting': 0, 'uploaded': uploaded, 'upload_state': upload_state,
+                'upload_wait_ms': upload_wait_ms, 'upload_errors': 0, 'upload_eviction': 'allowed'}
 
     def row(self, t, **kw):
         f = self.fields(**kw)
@@ -199,6 +207,7 @@ class Course:
                 hc.judge(self.name, self.rdir, rep)
             except cc.RigError as e:
                 rep.put('rig_error', 'ERROR', str(e))
+        self.rc = rep.rc
         return {ln.split('\t')[0]: tuple(ln.split('\t')[1:]) for ln in rep.lines}
 
     def close(self):
@@ -223,19 +232,27 @@ class Base(unittest.TestCase):
                 r.update(changes)
         self.c.write_poll()
 
+    def drop(self, *keys):
+        for r in self.c.rows:
+            for k in keys:
+                r.pop(k, None)
+        self.c.write_poll()
+
 
 class TestHold(Base):
     def test_a_daemon_that_holds_as_built_passes(self):
         got = self.c.judge()
         bad = {k: v for k, v in got.items() if v[0] not in ('ok', 'INFO')}
         self.assertEqual(bad, {})
-        for k in ('start', 'copies_term', 'workload', 'not_failed', 'first_commit', 'hold_words', 'hold_held',
-                  'held_short', 'held_age', 'recovery', 'held_by_bound', 'wake', 'writer_err', 'pool_clean',
+        for k in ('start', 'uplink', 'workload', 'sync', 'not_failed', 'first_commit', 'hold_words', 'hold_held',
+                  'held_short', 'held_age', 'held_by_bound', 'wake', 'writer_err', 'pool_clean',
                   'digests', 'seed_digests', 'scrub', 'pool_clean_read', 'overshoot_rest'):
             self.assertEqual(got[k][0], 'ok', k)
-        for k in ('bound_terms', 'figures', 'zed', 'past_bound'):
+        for k in ('bound_terms', 'figures', 'zed', 'past_bound', 'copies', 'held_seen'):
             self.assertEqual(got[k][0], 'INFO', k)
-        self.assertNotIn('back_within', got)
+        self.assertIn('at the term', got['copies'][1])
+        self.assertNotIn('recovery', got)
+        self.assertEqual(self.c.rc, 0)
 
     def test_start_catches_a_bound_or_floor_other_than_made(self):
         self.c.edit_status('s0', 'cache_bound', LEAST + 4096)
@@ -244,14 +261,38 @@ class TestHold(Base):
         self.c.edit_status('s0', 'cache_under_floor', 1)
         self.assertEqual(self.verdict('start'), 'FAILED')
 
-    def test_copies_term_is_the_rigs_where_the_file_was_not_grown_and_a_verdict_where_not_counted(self):
-        self.c.w('copies.txt', f'term\t{TERM}\nlength\t{MIB}\n')
-        self.assertEqual(self.verdict('copies_term'), 'ERROR')
-        self.c.w('copies.txt', f'term\t{TERM}\nlength\t{TERM}\n')
-        self.c.edit_status('s0', 'cache_used_copies', MIB)
-        self.assertEqual(self.verdict('copies_term'), 'FAILED')
-        self.c.gone('copies.txt')
-        self.assertEqual(self.verdict('copies_term'), 'ERROR')
+    def test_uplink_is_the_rigs_where_the_lease_was_not_lost_or_uploads_went_on(self):
+        self.c.w('uplink.tsv', f'gone_ms\t{T0 + 50}\nstate\tidle\n')
+        self.assertEqual(self.verdict('uplink'), 'ERROR')
+        self.c.w('uplink.tsv', f'gone_ms\t{T0 + 50}\nstate\tlease_lost\n')
+        self.edit_rows(lambda i, r: i >= 6, uploaded=6)
+        self.assertEqual(self.verdict('uplink'), 'ERROR')
+        self.c.gone('uplink.tsv')
+        self.assertEqual(self.verdict('uplink'), 'ERROR')
+
+    def test_sync_catches_a_sync_that_failed_or_was_held(self):
+        self.c.w('sync.tsv', 'rc\t1\nseconds\t3\nlimit\t300\n')
+        self.assertEqual(self.verdict('sync'), 'FAILED')
+        self.assertEqual(self.c.rc, 1)
+        self.c.w('sync.tsv', 'rc\t124\nseconds\t300\nlimit\t300\n')
+        self.assertEqual(self.verdict('sync'), 'FAILED')
+        self.c.gone('sync.tsv')
+        self.assertEqual(self.verdict('sync'), 'ERROR')
+        self.c.w('lost.txt', 'the writer wrote nothing for 60 s with the store up\n')
+        self.assertEqual(self.verdict('sync'), 'INFO')
+
+    def test_a_key_the_daemons_status_lacks_waits(self):
+        self.drop('cache_hold', 'cache_held_oldest_ms')
+        got = self.c.judge()
+        for k in ('hold_words', 'hold_held', 'held_short', 'held_age', 'wake'):
+            self.assertEqual(got[k][0], 'WAITING', k)
+        self.assertEqual(self.c.rc, 0)
+
+    def test_copies_info_says_where_they_never_reached_the_term(self):
+        self.edit_rows(lambda i, r: True, cache_used_copies=MIB)
+        got = self.c.judge()
+        self.assertEqual(got['copies'][0], 'INFO')
+        self.assertIn('never at the term', got['copies'][1])
 
     def test_held_short_catches_a_hold_of_the_bound_that_lasts(self):
         # Every poll from the 4th on held by the bound: a run of 700 ms; with the limit at 500 ms it fails.
@@ -287,18 +328,6 @@ class TestHold(Base):
         self.edit_rows(lambda i, r: i == 3, cache_held_oldest_ms=9200)
         self.assertEqual(self.verdict('held_age'), 'ok')
 
-    def test_recovery_catches_a_hold_not_let_go(self):
-        self.edit_rows(lambda i, r: i >= 7, cache_hold='bound', cache_writes_held=1, cache_held_oldest_ms=10)
-        self.assertEqual(self.verdict('recovery'), 'FAILED')
-
-    def test_recovery_catches_a_hold_let_go_past_the_limit_and_the_arch_moves_it(self):
-        for r in self.c.rows[5:]:
-            r['ms'] += 20000
-        self.c.write_poll()
-        self.assertEqual(self.verdict('recovery'), 'FAILED')
-        self.c.w('arch.txt', 'aarch64\n')
-        self.assertEqual(self.verdict('recovery'), 'ok')
-
     def test_held_by_bound_none_held_and_failed_is_a_verdict_and_serving_the_rigs(self):
         self.edit_rows(lambda i, r: True, cache_hold='none', cache_writes_held=0, cache_writes_held_max=0,
                        cache_held_oldest_ms=0)
@@ -309,9 +338,19 @@ class TestHold(Base):
         self.assertEqual(self.verdict('held_by_bound'), 'FAILED')
         self.assertEqual(self.verdict('not_failed'), 'FAILED')
 
-    def test_held_by_bound_a_hold_no_poll_saw_is_the_rigs(self):
+    def test_a_hold_no_poll_saw_is_info_not_error(self):
+        # The word is racy: the running most pins the hold, a sighting is INFO either way.
         self.edit_rows(lambda i, r: True, cache_hold='none', cache_writes_held=0, cache_held_oldest_ms=0)
-        self.assertEqual(self.verdict('held_by_bound'), 'ERROR')
+        got = self.c.judge()
+        self.assertEqual(got['held_by_bound'][0], 'ok')
+        self.assertEqual(got['held_seen'][0], 'INFO')
+        self.assertEqual(got['wake'][0], 'INFO')
+        self.assertEqual(self.c.rc, 0)
+
+    def test_wake_a_sighting_with_no_age_is_the_rigs_and_catches_nothing(self):
+        self.drop()
+        del self.c.rows[3]['cache_held_oldest_ms']
+        self.c.write_poll()
         self.assertEqual(self.verdict('wake'), 'ERROR')
 
     def test_wake_catches_a_held_write_let_go_only_by_the_timer(self):
@@ -395,14 +434,16 @@ class TestFloor(Base):
         got = self.c.judge()
         bad = {k: v for k, v in got.items() if v[0] not in ('ok', 'INFO')}
         self.assertEqual(bad, {})
-        for k in ('start', 'workload', 'not_failed', 'first_commit', 'hold_words', 'hold_held', 'past_bound',
-                  'overshoot', 'since_cut_rises', 'back_within', 'writer_err', 'pool_clean', 'digests',
+        for k in ('start', 'workload', 'sync', 'not_failed', 'first_commit', 'hold_words', 'hold_held', 'past_bound',
+                  'overshoot', 'since_cut_rises', 'recovery', 'writer_err', 'pool_clean', 'digests',
                   'seed_digests', 'scrub', 'pool_clean_read', 'overshoot_rest'):
             self.assertEqual(got[k][0], 'ok', k)
-        for k in ('held_short', 'held_age', 'recovery', 'since_most'):
+        for k in ('held_short', 'held_age', 'since_most', 'backoff'):
             self.assertEqual(got[k][0], 'INFO', k)
-        self.assertNotIn('copies_term', got)
+        self.assertIn('the longest wait 8000 ms', got['backoff'][1])
+        self.assertNotIn('uplink', got)
         self.assertNotIn('wake', got)
+        self.assertEqual(self.c.rc, 0)
 
     def test_the_bound_must_be_the_least(self):
         self.c.w('bound.txt', f'{LEAST + 4096}\n')
@@ -425,10 +466,30 @@ class TestFloor(Base):
     def test_overshoot_catches_the_fallback_with_no_overshoot(self):
         self.edit_rows(lambda i, r: True, cache_overshoot=0)
         self.assertEqual(self.verdict('overshoot'), 'FAILED')
+        # No fallback and no overshoot with the since-cut regions above the share: no fallback, a verdict.
         self.edit_rows(lambda i, r: True, cache_past_bound=0)
-        for label in ('s0', 'work', 'end', 'rest'):
-            self.c.edit_status(label, 'cache_past_bound', 0)
+        self.assertEqual(self.verdict('overshoot'), 'FAILED')
+        # Neither: the rig's.
+        self.edit_rows(lambda i, r: True, cache_since_cut=4 * MIB)
         self.assertEqual(self.verdict('overshoot'), 'ERROR')
+
+    def test_past_bound_requires_the_fallback_in_the_outage(self):
+        # The store back at T0 + 500, before the fallback's entry at T0 + 600: not the outage's.
+        self.c.w('store.tsv', f'down\t{T0 + 250}\nup\t{T0 + 500}\n')
+        self.c.w('back.tsv', f'seconds\t2\nlimit\t600\nup_ms\t{T0 + 500}\n')
+        got = self.c.judge()
+        self.assertNotEqual(got['past_bound'][0], 'ok')
+        self.assertNotEqual(got['overshoot'][0], 'ok')
+        self.assertNotEqual(self.c.rc, 0)
+
+    def test_past_bound_a_count_already_up_before_the_outage_is_not_the_entry(self):
+        self.c.w('work.tsv', f'want\t1\nwritten\t{MIB}\nrc\t0\nended\tyes\nseconds\t6\nfirst\t4\n'
+                             'past_before\t1\npast_ms\tnone\n')
+        self.assertEqual(self.verdict('past_bound'), 'FAILED')
+        # Without past_before, the last poll before the down is the base.
+        self.c.w('work.tsv', f'want\t1\nwritten\t{MIB}\nrc\t0\nended\tyes\nseconds\t6\nfirst\t4\n')
+        self.edit_rows(lambda i, r: True, cache_past_bound=1)
+        self.assertEqual(self.verdict('past_bound'), 'FAILED')
 
     def test_since_cut_rises_catches_a_fall_with_nothing_committed(self):
         self.edit_rows(lambda i, r: i == 6, cache_since_cut=8 * MIB)
@@ -444,11 +505,34 @@ class TestFloor(Base):
         self.c.gone('store.tsv')
         self.assertEqual(self.verdict('since_cut_rises'), 'ERROR')
 
-    def test_back_within_catches_no_return_to_the_bound(self):
-        self.c.w('back.tsv', 'seconds\tnone\nlimit\t600\n')
-        self.assertEqual(self.verdict('back_within'), 'FAILED')
-        self.c.gone('back.tsv')
-        self.assertEqual(self.verdict('back_within'), 'ERROR')
+    def test_recovery_is_from_the_stores_return_within_the_limit(self):
+        # The return 20 s after the store's: past 15 s on amd64, within 30 s on arm64.
+        for r in self.c.rows[12:]:
+            r['ms'] += 20000
+        self.c.write_poll()
+        self.assertEqual(self.verdict('recovery'), 'FAILED')
+        self.c.w('arch.txt', 'aarch64\n')
+        self.assertEqual(self.verdict('recovery'), 'ok')
+
+    def test_recovery_catches_no_return_and_a_late_one_in_back_tsv(self):
+        self.edit_rows(lambda i, r: i >= 12, cache_overshoot=4096)
+        self.c.w('back.tsv', f'seconds\t730\nlimit\t600\nup_ms\t{self.c.up}\n')
+        self.assertEqual(self.verdict('recovery'), 'FAILED')
+        self.c.w('back.tsv', f'seconds\tnone\nlimit\t600\nup_ms\t{self.c.up}\n')
+        self.assertEqual(self.verdict('recovery'), 'FAILED')
+        self.c.w('back.tsv', f'seconds\t9\nlimit\t600\nup_ms\t{self.c.up}\n')
+        self.assertEqual(self.verdict('recovery'), 'ok')
+
+    def test_recovery_reads_used_against_the_bound(self):
+        self.edit_rows(lambda i, r: i >= 12, cache_used_image=LEAST)
+        self.c.w('back.tsv', f'seconds\tnone\nlimit\t600\nup_ms\t{self.c.up}\n')
+        self.assertEqual(self.verdict('recovery'), 'FAILED')
+
+    def test_a_key_the_daemons_status_lacks_waits(self):
+        self.drop('cache_past_bound', 'cache_overshoot', 'cache_since_cut')
+        got = self.c.judge()
+        for k in ('past_bound', 'overshoot', 'since_cut_rises', 'recovery'):
+            self.assertEqual(got[k][0], 'WAITING', k)
 
     def test_held_short_catches_a_bound_hold_that_stays(self):
         self.edit_rows(lambda i, r: 3 <= i <= 12, cache_hold='bound', cache_writes_held=1, cache_held_oldest_ms=50)
@@ -489,6 +573,21 @@ class TestControls(unittest.TestCase):
         self.assertEqual(got['ctl_hold_error'][0], 'ok')
         self.assertIn('not_failed', got['ctl_hold_error'][1])
         self.assertEqual(got['not_failed'][0], 'INFO')
+        # No poll saw the word, as the plant makes it: not ERROR, and the caught control exits 0.
+        self.assertEqual(got['wake'][0], 'INFO')
+        self.assertEqual(got['held_by_bound'][0], 'INFO')
+        self.assertEqual(c.rc, 0)
+
+    def test_hold_error_with_a_max_above_0_and_no_sighting_still_exits_0(self):
+        c = Course('choldhe')
+        for r in c.rows:
+            r.update(cache_hold='none', cache_writes_held=0, cache_held_oldest_ms=0)
+        for r in c.rows[4:]:
+            r['state'] = 'failed'
+        c.write_poll()
+        got = self.judged(c)
+        self.assertEqual(got['ctl_hold_error'][0], 'ok')
+        self.assertEqual(c.rc, 0)
 
     def test_hold_error_missed_where_nothing_fails(self):
         got = self.judged(Course('choldhe'))
@@ -502,7 +601,26 @@ class TestControls(unittest.TestCase):
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'ok')
         self.assertIn('wake', got['ctl_no_wake'][1])
+        self.assertEqual(c.rc, 0)
         self.assertEqual(self.judged(Course('choldnw'))['ctl_no_wake'][0], 'FAILED')
+
+    def test_no_wake_a_missing_age_does_not_catch(self):
+        c = Course('choldnw')
+        del c.rows[3]['cache_held_oldest_ms']
+        c.write_poll()
+        got = self.judged(c)
+        self.assertNotEqual(got['ctl_no_wake'][0], 'ok')
+        self.assertEqual(got['wake'][0], 'ERROR')
+        self.assertEqual(c.rc, 2)
+
+    def test_no_wake_waits_on_a_daemon_without_the_keys(self):
+        c = Course('choldnw')
+        for r in c.rows:
+            r.pop('cache_held_oldest_ms', None)
+        c.write_poll()
+        got = self.judged(c)
+        self.assertEqual(got['ctl_no_wake'][0], 'WAITING')
+        self.assertEqual(got['wake'][0], 'WAITING')
 
     def test_a_failed_pin_outside_expected_does_not_catch(self):
         c = Course('choldnw')
@@ -517,7 +635,8 @@ class TestControls(unittest.TestCase):
         c.write_poll()
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'ERROR')
-        self.assertEqual(got['wake'][0], 'ERROR')
+        self.assertEqual(got['wake'][0], 'INFO')
+        self.assertEqual(c.rc, 2)
 
     def test_no_fallback_caught_by_past_bound(self):
         c = Course('cfloornf')
@@ -529,6 +648,23 @@ class TestControls(unittest.TestCase):
         got = self.judged(c)
         self.assertEqual(got['ctl_no_fallback'][0], 'ok')
         self.assertIn('past_bound', got['ctl_no_fallback'][1])
+
+    def test_no_fallback_caught_with_no_overshoot_exits_0(self):
+        # The plant as it acts: no fallback and no overshoot, used under the bound, the since-cut regions above
+        # the share; the writes held instead.
+        c = Course('cfloornf')
+        for r in c.rows:
+            r.update(cache_past_bound=0, cache_overshoot=0, cache_overshoot_max=0)
+            r['cache_used_image'] = min(r['cache_used_image'], c.bound - c.copies - STATE)
+        c.write_poll()
+        for label in ('s0', 'work', 'end', 'rest'):
+            c.edit_status(label, 'cache_past_bound', 0)
+            c.edit_status(label, 'cache_overshoot_max', 0)
+        got = self.judged(c)
+        self.assertEqual(got['ctl_no_fallback'][0], 'ok')
+        self.assertEqual(got['overshoot'][0], 'INFO')
+        self.assertIn('FAILED', got['overshoot'][1])
+        self.assertEqual(c.rc, 0)
 
     def test_no_fallback_missed_where_the_fallback_entered(self):
         self.assertEqual(self.judged(Course('cfloornf'))['ctl_no_fallback'][0], 'FAILED')

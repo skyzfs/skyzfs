@@ -22,6 +22,9 @@ cache_used_state. The poll (poll.tsv) is a status every CH_POLL_S from
 serve 1's start to the end; a poll's time is its ms less the status's
 age_ms (when the daemon wrote it).
 
+A pin that reads a status key this daemon's status does not have (no
+poll has it: a daemon_ref from before the key) is WAITING, not FAILED.
+
 Both families:
 - start: status s0 says cache_volume 1, cache_bound the bound, and
   cache_under_floor 0 (1 for cfloornf, served under the floor).
@@ -29,6 +32,8 @@ Both families:
   written), never held CH_STALL_S with nothing written and the store up,
   never past CH_WORK_S. Its exit 3 or 4 (a write or a `zpool sync`
   failed) is FAILED; its exit 5 (the rig's temporary file) is ERROR.
+- sync: the `zpool sync` after the writer ended 0 within its limit
+  (sync.tsv): 124 (held) or any other status is FAILED.
 - not_failed: no lost.txt, and every poll and status says serving.
 - first_commit: before the writer, the first commit cleared the
   since-cut regions a new state names (work.tsv's first).
@@ -44,9 +49,6 @@ Both families:
   never above the time since the last poll with no write held, nor
   growing faster than the time between two polls. INFO where no poll saw
   a held write.
-- recovery: every run of polls with a write held ends (a poll with none)
-  within RECOVER_MS (15 s on amd64, 30 s on arm64: arch.txt). INFO where
-  there was none.
 - after the work (not where the course was lost): writer_err, pool_clean
   (`zpool status -p` after the work's sync), digests (every file read
   back with its last digest), seed_digests, scrub (`zpool scrub -w`
@@ -60,47 +62,65 @@ Both families:
   the vdev's state and its events (Q7).
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 
-chold (the copies at their term, the uploads committing):
-- copies_term: copies.img was extended to the copies' term before serve
-  1 (ERROR where copies.txt says otherwise: the rig's premise), and s0's
-  cache_used_copies is its length (N3's count: the file's length).
+The hold word (cache_hold `bound`) is racy: a hold of under WAKE_MS can
+fall between two polls CH_POLL_S apart. A poll's sighting of it, or its
+absence, is therefore INFO, never ERROR, in every pin but the control
+no-wake's line, which needs a sighting to show anything.
+
+chold (the uplink gone: node B holds the lease, nothing commits or is
+let go again, object storage up):
+- uplink: uplink.tsv says upload_state lease_lost once node B took the
+  lease, and no poll after it has `uploaded` above the first after it.
+  ERROR otherwise (the rig's premise).
+- copies (INFO): the most cache_used_copies against the copies' term.
 - held_by_bound: a write held by the bound: the last read of
-  cache_writes_held_max above 0 and a poll that saw cache_hold `bound`
-  with a write held. None held and the volume failed (a poll not serving,
-  or lost.txt) is FAILED: the hold replaced by an error. None held and
-  the volume serving is ERROR (the rig did not take it to a hold), and a
-  write held that no poll saw is ERROR too.
+  cache_writes_held_max above 0. None held and the volume failed (a poll
+  not serving, or lost.txt) is FAILED: the hold replaced by an error.
+  None held and the volume serving is ERROR (the rig did not take it to
+  a hold). held_seen (INFO): the polls that saw `bound` with a write held.
 - wake: a held write goes on at the punch or the release that makes
   room, well under the free-space timer's second: no poll with cache_hold
-  `bound` has cache_held_oldest_ms above WAKE_MS. ERROR where no poll saw
-  the word.
+  `bound` has a cache_held_oldest_ms above WAKE_MS. INFO where no poll
+  saw the word; ERROR where a poll saw it with no age.
 - past_bound (INFO): cache_past_bound at rest.
 
-cfloor (the store down, the bound at the least; cfloornf under it):
-- past_bound: cache_past_bound 1 or more in a read (the fallback
-  entered). Where it is 0 in every read: FAILED where a poll with the
-  store down saw cache_since_cut above the share (the fallback's
-  premise) or the writer or the sync after it was held (lost.txt); ERROR
-  otherwise (the rig did not take
-  the since-cut regions there).
-- overshoot: a poll with cache_overshoot above 0, every poll's
-  cache_overshoot at or under its cache_overshoot_max, and the most never
-  falling from one poll to the next. None above 0 with the fallback
-  entered is FAILED; none and no fallback, ERROR.
+cfloor (the store down, the bound at the least; cfloornf under it). The
+outage is the window from store.tsv's down to its up; a poll is in it
+where its status was written (its t) at or after the down and at or
+before the up.
+- past_bound: cache_past_bound in a poll of the outage above its last
+  read before it (work.tsv's past_before, else the last poll before the
+  down): the fallback entered while the store was down. Where it does
+  not rise: FAILED where a poll of the outage saw cache_since_cut above
+  the share (the fallback's premise) or the writer or the sync after it
+  was held (lost.txt); ERROR otherwise (the rig did not take the
+  since-cut regions there).
+- overshoot: a poll of the outage with cache_overshoot above 0, every
+  poll's cache_overshoot at or under its cache_overshoot_max, and the
+  most never falling from one poll to the next. None above 0 in the
+  outage where the fallback entered, or where the premise held, is
+  FAILED (under no-fallback that is the plant caught); with neither,
+  ERROR.
 - since_cut_rises: from the store's going down to its return, no poll's
   cache_since_cut under the one before (nothing commits, so nothing
   since-cut is let go), and `uploaded` not rising (ERROR where it does:
   the store was not down).
-- back_within: after the store's return, a status with no overshoot
-  within CH_BACK_S (back.tsv: the seconds, FAILED where none).
+- recovery: after the store's return, a poll with cache_overshoot 0 and
+  used at or under the bound within RECOVER_MS of the return (store.tsv's
+  up), 15 s on amd64 and 30 s on arm64 (arch.txt); FAILED where the
+  first such poll, or back.tsv's seconds where no poll has one, is later
+  or never. backoff (INFO): the uploader's states and its longest wait
+  (upload_wait_ms) from the down to the recovery.
 
 The controls (`serve --plant PLANT`): the same pins are judged and each
 is written as INFO, but an ERROR stays ERROR (the rig's, under a plant
-as without); the line CTL[PLANT] is ok (CAUGHT) where one of the pins
-EXPECTED names for it is FAILED, ERROR where none is and a pin is ERROR
-(nothing is shown either way), FAILED where none is and no pin is ERROR.
-A FAILED pin outside EXPECTED does not catch it. WAITING where the
-daemon's help offers no such plant (plant.txt `missing`).
+as without) and a WAITING stays WAITING; the line CTL[PLANT] is ok
+(CAUGHT) where one of the pins EXPECTED names for it is FAILED; else
+WAITING where one of them is WAITING; else ERROR where a pin is ERROR
+(nothing is shown either way), or, for no-wake, where no poll saw the
+word (wake INFO: the control needs a sighting); else FAILED. A FAILED
+pin outside EXPECTED does not catch it. WAITING where the daemon's help
+offers no such plant (plant.txt `missing`).
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -126,7 +146,7 @@ CTL = {'hold-error': 'ctl_hold_error', 'no-wake': 'ctl_no_wake', 'no-fallback': 
 EXPECTED = {
     'hold-error': ('not_failed', 'held_by_bound', 'workload', 'course_workload', 'pool_clean', 'writer_err'),
     'no-wake': ('wake',),
-    'no-fallback': ('past_bound', 'workload', 'course_workload', 'overshoot', 'back_within'),
+    'no-fallback': ('past_bound', 'workload', 'course_workload', 'overshoot', 'recovery'),
 }
 # The bound's hold no longer than a pass takes: the limit, to be lowered
 # once the runs have shown the figures.
@@ -135,7 +155,8 @@ HOLD_LIMIT_MS = 10000
 AGE_SLACK_MS = 5000
 # Well under the free-space timer's second.
 WAKE_MS = 500
-# A held write let go, by the machine's architecture (uname -m).
+# The return to the bound after the store's return, by the machine's
+# architecture (uname -m).
 RECOVER_MS = {'aarch64': 30000, 'arm64': 30000}
 RECOVER_DEFAULT_MS = 15000
 
@@ -261,6 +282,25 @@ def runs(rows, pred):
     return out
 
 
+def absent(rows, *keys):
+    """The keys no poll has (a daemon whose status does not have them), or an empty list."""
+    return [k for k in keys if not any(k in r for r in rows)]
+
+
+def waiting(key, missing):
+    return key, 'WAITING', (f'this daemon\'s status has no {" ".join(missing)} (a daemon from before the key): '
+                            'nothing to judge')
+
+
+def window(rows, f):
+    """The polls of the outage (written at or after store.tsv's down, at or before its up), or None where the
+    store never went down."""
+    down, up = f.store()
+    if down is None:
+        return None
+    return [r for r in rows if r['t'] >= down and (up is None or r['t'] <= up)]
+
+
 # --- At the start. ---
 
 def judge_start(f, bound, under):
@@ -274,23 +314,30 @@ def judge_start(f, bound, under):
     return 'start', 'ok', f'a cache volume, bound {bound}, cache_under_floor {under}'
 
 
-def judge_copies_term(f, size):
-    c = f.table('copies.txt')
-    if c is None:
-        return 'copies_term', 'ERROR', 'no copies.txt: copies.img was not extended to the term'
-    term, length = number(c.get('term')), number(c.get('length'))
-    want = uc.copies_bound(size)
-    if term != want or length is None or length < want:
-        return 'copies_term', 'ERROR', (f'copies.txt says term {c.get("term")} and length {c.get("length")}, the '
-                                        f'term being {want}: the rig did not put the copies at their term')
-    st = f.status('s0')
-    if st is None:
-        return 'copies_term', 'ERROR', 'no status-s0.txt'
-    got = number(st.get('cache_used_copies'))
-    if got != length:
-        return 'copies_term', 'FAILED', (f's0: cache_used_copies {st.get("cache_used_copies", "missing")}, not '
-                                         f'copies.img\'s length {length} (N3\'s count: the file\'s length)')
-    return 'copies_term', 'ok', f'copies.img {length} bytes, the term {want}, counted so at s0'
+def judge_uplink(rows, f):
+    u = f.table('uplink.tsv')
+    if u is None:
+        return 'uplink', 'ERROR', 'no uplink.tsv: the uplink was not taken away'
+    gone = number(u.get('gone_ms'))
+    if u.get('state') != 'lease_lost' or gone is None:
+        return 'uplink', 'ERROR', (f'uplink.tsv: upload_state {u.get("state")} once node B took the lease, not '
+                                   'lease_lost: the rig\'s premise, the uplink gone, does not hold')
+    after = [number(r.get('uploaded')) for r in rows if r['t'] >= gone and number(r.get('uploaded')) is not None]
+    if after and max(after) > after[0]:
+        return 'uplink', 'ERROR', (f'`uploaded` rose from {after[0]} to {max(after)} after the uplink was gone: '
+                                   'the rig\'s premise does not hold')
+    return 'uplink', 'ok', (f'upload_state lease_lost from {gone} on, `uploaded` {after[0] if after else "unread"} '
+                            f'in every poll after it ({len(after)})')
+
+
+def info_copies(rows, size):
+    vals = [number(r.get('cache_used_copies')) for r in rows if number(r.get('cache_used_copies')) is not None]
+    term = uc.copies_bound(size)
+    if not vals:
+        return 'copies', 'INFO', 'no poll with cache_used_copies'
+    first = next((r['ms'] for r in rows if (number(r.get('cache_used_copies')) or 0) >= term), None)
+    return 'copies', 'INFO', (f'cache_used_copies at most {max(vals)}, the term {term}: '
+                              + (f'at the term from {first}' if first is not None else 'never at the term'))
 
 
 # --- The work and the read-back. ---
@@ -317,6 +364,20 @@ def judge_workload(work, family):
     if family == 'floor' and written == 0:
         return 'workload', 'ERROR', 'the writer ended 0 with nothing written'
     return 'workload', 'ok', f'{written} bytes in {work.get("seconds", "?")} s, never held for the rig\'s limit'
+
+
+def judge_sync(f):
+    t = f.table('sync.tsv')
+    if t is None:
+        if f.text('lost.txt') is not None:
+            return 'sync', 'INFO', 'no sync.tsv: the course was lost before the sync'
+        return 'sync', 'ERROR', 'no sync.tsv'
+    rc = t.get('rc')
+    if rc == '0':
+        return 'sync', 'ok', f'zpool sync ended 0 in {t.get("seconds")} s (limit {t.get("limit")})'
+    if rc == '124':
+        return 'sync', 'FAILED', f'zpool sync had not ended {t.get("limit")} s after the writer: writes held'
+    return 'sync', 'FAILED', f'zpool sync after the writer ended {rc} in {t.get("seconds")} s'
 
 
 def judge_writer_err(f):
@@ -434,6 +495,8 @@ def fs_short(rows):
 def judge_hold_words(rows):
     if not rows:
         return 'hold_words', 'ERROR', 'no poll'
+    if absent(rows, 'cache_hold'):
+        return waiting('hold_words', absent(rows, 'cache_hold'))
     words = [(r['ms'], r.get('cache_hold')) for r in rows]
     other = [(ms, w) for ms, w in words if w not in WORDS_OK]
     if not other:
@@ -452,6 +515,9 @@ def judge_hold_words(rows):
 def judge_hold_held(rows):
     if not rows:
         return 'hold_held', 'ERROR', 'no poll'
+    miss = absent(rows, 'cache_hold', 'cache_writes_held', 'cache_held_oldest_ms')
+    if miss:
+        return waiting('hold_held', miss)
     bad = []
     for r in rows:
         w, n, age = r.get('cache_hold'), number(r.get('cache_writes_held')), number(r.get('cache_held_oldest_ms'))
@@ -472,6 +538,9 @@ def is_held(r):
 
 
 def judge_held_short(rows):
+    miss = absent(rows, 'cache_hold')
+    if miss:
+        return waiting('held_short', miss)
     rs = runs(rows, is_bound)
     if not rs:
         return 'held_short', 'INFO', 'no poll saw cache_hold bound'
@@ -496,6 +565,9 @@ def judge_held_short(rows):
 def judge_held_age(rows):
     """cache_held_oldest_ms within AGE_SLACK_MS of the real age: never above the time since the last poll with
     none held, nor growing faster than the time between two polls."""
+    miss = absent(rows, 'cache_writes_held', 'cache_held_oldest_ms')
+    if miss:
+        return waiting('held_age', miss)
     seen, bad = 0, []
     last_none = rows[0]['t'] if rows else 0
     prev = None
@@ -525,25 +597,6 @@ def recover_ms(f):
     return RECOVER_MS.get(f.word('arch.txt'), RECOVER_DEFAULT_MS)
 
 
-def judge_recovery(rows, f):
-    limit = recover_ms(f)
-    rs = runs(rows, is_held)
-    if not rs:
-        return 'recovery', 'INFO', 'no poll saw a held write'
-    bad, most = [], 0
-    for a, b in rs:
-        if b == len(rows) - 1:
-            bad.append(f'held from {rows[a]["ms"]} to the last poll ({rows[b]["t"] - rows[a]["t"]} ms)')
-            continue
-        d = rows[b + 1]['t'] - rows[a]['t']
-        most = max(most, d)
-        if d > limit:
-            bad.append(f'held from {rows[a]["ms"]}, let go {d} ms on')
-    if bad:
-        return 'recovery', 'FAILED', f'{len(bad)} of {len(rs)} holds not let go within {limit} ms: {"; ".join(bad[:4])}'
-    return 'recovery', 'ok', f'{len(rs)} holds, each let go within {most} ms (the limit {limit})'
-
-
 # --- chold. ---
 
 def judge_held_by_bound(rows, f):
@@ -559,31 +612,43 @@ def judge_held_by_bound(rows, f):
         if vals:
             got = ('poll', max(vals))
     if got is None:
+        if absent(rows, 'cache_writes_held_max'):
+            return waiting('held_by_bound', ['cache_writes_held_max'])
         return 'held_by_bound', 'ERROR', 'no read of cache_writes_held_max'
-    word = [r for r in rows if is_bound(r) and is_held(r)]
     if got[1] == 0:
         if failed_seen(rows, f):
             return 'held_by_bound', 'FAILED', (f'{got[0]}: cache_writes_held_max 0, and the volume failed: a write the '
                                                'bound would hold was not held')
         return 'held_by_bound', 'ERROR', (f'{got[0]}: cache_writes_held_max 0 with the volume serving: the rig did not '
                                           'take the volume to a hold')
+    return 'held_by_bound', 'ok', f'{got[0]}: cache_writes_held_max {got[1]}'
+
+
+def info_held_seen(rows):
+    word = [r for r in rows if is_bound(r) and is_held(r)]
     if not word:
-        return 'held_by_bound', 'ERROR', (f'{got[0]}: cache_writes_held_max {got[1]}, and no poll saw cache_hold bound '
-                                          'with a write held: the poll missed it')
-    return 'held_by_bound', 'ok', (f'{got[0]}: cache_writes_held_max {got[1]}; {len(word)} polls with cache_hold bound '
-                                   f'and a write held, the first at {word[0]["ms"]}')
+        return 'held_seen', 'INFO', 'no poll saw cache_hold bound with a write held (the word is racy)'
+    return 'held_seen', 'INFO', f'{len(word)} polls saw cache_hold bound with a write held, the first at {word[0]["ms"]}'
 
 
 def judge_wake(rows):
+    miss = absent(rows, 'cache_hold', 'cache_held_oldest_ms')
+    if miss:
+        return waiting('wake', miss)
     held = [(r['ms'], number(r.get('cache_held_oldest_ms'))) for r in rows if is_bound(r) and is_held(r)]
     if not held:
-        return 'wake', 'ERROR', 'no poll saw cache_hold bound with a write held: nothing to judge'
-    late = [(ms, a) for ms, a in held if a is None or a > WAKE_MS]
+        return 'wake', 'INFO', ('no poll saw cache_hold bound with a write held (the word is racy: a hold under '
+                                f'{WAKE_MS} ms falls between polls): nothing to judge')
+    late = [(ms, a) for ms, a in held if a is not None and a > WAKE_MS]
+    noage = [ms for ms, a in held if a is None]
     most = max((a or 0) for _, a in held)
     if late:
         return 'wake', 'FAILED', (f'{len(late)} of {len(held)} polls with a write held by the bound for more than '
                                   f'{WAKE_MS} ms (most {most}): not let go at the punch or the release that makes '
                                   f'room: ' + ' '.join(f'{ms}:{a}' for ms, a in late[:6]))
+    if noage:
+        return 'wake', 'ERROR', (f'{len(noage)} of {len(held)} polls with a write held by the bound and no '
+                                 f'cache_held_oldest_ms: ' + ' '.join(str(ms) for ms in noage[:6]))
     return 'wake', 'ok', f'{len(held)} polls with a write held by the bound, the oldest at most {most} ms (limit {WAKE_MS})'
 
 
@@ -605,23 +670,42 @@ def last_num(rows, f, key):
 
 
 def down_rows(rows, f):
-    down, up = f.store()
-    if down is None:
-        return None
-    return [r for r in rows if r['t'] >= down and (up is None or r['ms'] <= up)]
+    return window(rows, f)
+
+
+def premise(dr, bound, size):
+    """The polls of the outage with cache_since_cut above the share."""
+    return [r for r in dr if counted(r) and number(r.get('cache_since_cut')) is not None
+            and number(r.get('cache_since_cut')) > share_of(bound, counted(r)[2], size)]
+
+
+def past_base(rows, f, work):
+    """cache_past_bound before the outage: work.tsv's past_before, else the last poll before the down."""
+    v = number((work or {}).get('past_before'))
+    if v is not None:
+        return v
+    down, _ = f.store()
+    before = [number(r.get('cache_past_bound')) for r in rows
+              if down is not None and r['t'] < down and number(r.get('cache_past_bound')) is not None]
+    if before:
+        return before[-1]
+    return number((f.status('s0') or {}).get('cache_past_bound'))
 
 
 def judge_past_bound(rows, f, bound, size, work):
-    most = last_num(rows, f, 'cache_past_bound')
-    if most is None:
-        return 'past_bound', 'ERROR', 'no read of cache_past_bound'
-    if most >= 1:
-        return 'past_bound', 'ok', f'cache_past_bound {most}: the fallback entered'
+    if absent(rows, 'cache_past_bound'):
+        return waiting('past_bound', ['cache_past_bound'])
     dr = down_rows(rows, f)
     if dr is None:
         return 'past_bound', 'ERROR', 'store.tsv says the store never went down'
-    over = [r for r in dr if counted(r) and number(r.get('cache_since_cut')) is not None
-            and number(r.get('cache_since_cut')) > share_of(bound, counted(r)[2], size)]
+    base = past_base(rows, f, work)
+    if base is None:
+        return 'past_bound', 'ERROR', 'no read of cache_past_bound before the store went down'
+    rose = [r for r in dr if (number(r.get('cache_past_bound')) or 0) > base]
+    if rose:
+        return 'past_bound', 'ok', (f'cache_past_bound {rose[0]["cache_past_bound"]} at {rose[0]["ms"]}, {base} before '
+                                    f'the store went down: the fallback entered during the outage')
+    over = premise(dr, bound, size)
     held = (work or {}).get('ended') == 'stall' or f.text('lost.txt') is not None
     if over or held:
         why = []
@@ -629,21 +713,23 @@ def judge_past_bound(rows, f, bound, size, work):
             why.append(f'cache_since_cut {over[0]["cache_since_cut"]} above the share at {over[0]["ms"]}, the store down')
         if held:
             why.append('the writer was held')
-        return 'past_bound', 'FAILED', f'cache_past_bound 0 in every read, with {" and ".join(why)}'
-    return 'past_bound', 'ERROR', ('cache_past_bound 0 in every read, and no poll with the store down saw '
-                                   'cache_since_cut above the share: the rig did not take the regions there')
+        return 'past_bound', 'FAILED', (f'cache_past_bound never above {base} (its read before the outage) in the '
+                                        f'{len(dr)} polls of the outage, with {" and ".join(why)}')
+    return 'past_bound', 'ERROR', (f'cache_past_bound never above {base} in the {len(dr)} polls of the outage, and none '
+                                   'saw cache_since_cut above the share: the rig did not take the regions there')
 
 
-def judge_overshoot(rows, f):
+def judge_overshoot(rows, f, bound, size, work):
     if not rows:
         return 'overshoot', 'ERROR', 'no poll'
-    bad, prev_max, seen = [], None, 0
+    miss = absent(rows, 'cache_overshoot', 'cache_overshoot_max')
+    if miss:
+        return waiting('overshoot', miss)
+    bad, prev_max = [], None
     for r in rows:
         o, m = number(r.get('cache_overshoot')), number(r.get('cache_overshoot_max'))
         if o is None or m is None:
             continue
-        if o > 0:
-            seen += 1
         if o > m:
             bad.append(f'{r["ms"]}: overshoot {o} above its most {m}')
         if prev_max is not None and m < prev_max:
@@ -651,15 +737,28 @@ def judge_overshoot(rows, f):
         prev_max = m
     if bad:
         return 'overshoot', 'FAILED', f'{len(bad)} polls: {"; ".join(bad[:4])}'
+    dr = down_rows(rows, f)
+    if dr is None:
+        return 'overshoot', 'ERROR', 'store.tsv says the store never went down'
+    seen = [r for r in dr if (number(r.get('cache_overshoot')) or 0) > 0]
     most = last_num(rows, f, 'cache_overshoot_max') or 0
-    if not seen:
-        if (last_num(rows, f, 'cache_past_bound') or 0) >= 1:
-            return 'overshoot', 'FAILED', 'the fallback entered and no poll saw cache_overshoot above 0'
-        return 'overshoot', 'ERROR', 'no poll saw cache_overshoot above 0, and the fallback never entered'
-    return 'overshoot', 'ok', f'{seen} polls with cache_overshoot above 0, each under its most; the most {most}'
+    if seen:
+        return 'overshoot', 'ok', (f'{len(seen)} polls of the outage with cache_overshoot above 0, the first at '
+                                   f'{seen[0]["ms"]}; every poll under its most; the most {most}')
+    entered = judge_past_bound(rows, f, bound, size, work)[1] == 'ok'
+    over = premise(dr, bound, size)
+    if entered:
+        return 'overshoot', 'FAILED', 'the fallback entered in the outage and no poll of it saw cache_overshoot above 0'
+    if over:
+        return 'overshoot', 'FAILED', (f'no poll of the outage saw cache_overshoot above 0, with cache_since_cut '
+                                       f'{over[0]["cache_since_cut"]} above the share at {over[0]["ms"]}: no fallback')
+    return 'overshoot', 'ERROR', ('no poll of the outage saw cache_overshoot above 0 or cache_since_cut above the share: '
+                                  'the rig did not take the volume there')
 
 
 def judge_since_cut_rises(rows, f, bound, size):
+    if absent(rows, 'cache_since_cut'):
+        return waiting('since_cut_rises', ['cache_since_cut'])
     dr = down_rows(rows, f)
     if dr is None:
         return 'since_cut_rises', 'ERROR', 'store.tsv says the store never went down'
@@ -682,16 +781,65 @@ def judge_since_cut_rises(rows, f, bound, size):
                                      f'{above} above the share')
 
 
-def judge_back(f):
-    b = f.table('back.tsv')
-    if b is None:
-        return 'back_within', 'ERROR', 'no back.tsv'
-    if b.get('seconds') == 'none':
-        return 'back_within', 'FAILED', (f'no status with cache_overshoot 0 within {b.get("limit")} s of the store\'s '
-                                         'return')
-    if number(b.get('seconds')) is None:
-        return 'back_within', 'ERROR', f'back.tsv: seconds {b.get("seconds")}'
-    return 'back_within', 'ok', f'cache_overshoot 0 {b["seconds"]} s after the store\'s return (limit {b.get("limit")})'
+def back_poll(rows, f, bound):
+    """The first poll after the store's return with cache_overshoot 0 and used at or under the bound."""
+    _, up = f.store()
+    if up is None:
+        return None
+    for r in rows:
+        if r['t'] < up:
+            continue
+        c = counted(r)
+        if r.get('cache_overshoot') == '0' and (c is None or c[0] <= bound):
+            return r
+    return None
+
+
+def judge_recovery(rows, f, bound):
+    if absent(rows, 'cache_overshoot'):
+        return waiting('recovery', ['cache_overshoot'])
+    _, up = f.store()
+    if up is None:
+        return 'recovery', 'ERROR', 'store.tsv says the store never came back'
+    limit = recover_ms(f)
+    r = back_poll(rows, f, bound)
+    if r is not None:
+        d = r['t'] - up
+        if d > limit:
+            return 'recovery', 'FAILED', (f'used at or under the bound {d} ms after the store\'s return, past the limit '
+                                          f'of {limit} ms')
+        return 'recovery', 'ok', f'used at or under the bound {d} ms after the store\'s return (limit {limit} ms)'
+    b = f.table('back.tsv') or {}
+    sec = number(b.get('seconds'))
+    if sec is not None and sec * 1000 <= limit:
+        return 'recovery', 'ok', (f'no poll saw it, back.tsv: no overshoot {sec} s after the store\'s return '
+                                  f'(limit {limit} ms)')
+    return 'recovery', 'FAILED', (f'no poll with cache_overshoot 0 and used at or under the bound within {limit} ms of '
+                                  f'the store\'s return; back.tsv: {b.get("seconds", "missing")} s (its own limit '
+                                  f'{b.get("limit", "missing")} s)')
+
+
+def info_backoff(rows, f, bound):
+    down, up = f.store()
+    if down is None:
+        return 'backoff', 'INFO', 'the store never went down'
+    r = back_poll(rows, f, bound)
+    end = r['t'] if r is not None else None
+    rs = [x for x in rows if x['t'] >= down and (end is None or x['t'] <= end)]
+    states = []
+    for x in rs:
+        w = x.get('upload_state', '-')
+        if not states or states[-1] != w:
+            states.append(w)
+    waits = [number(x.get('upload_wait_ms')) for x in rs if number(x.get('upload_wait_ms')) is not None]
+    errs = [number(x.get('upload_errors')) for x in rs if number(x.get('upload_errors')) is not None]
+    at_up = [number(x.get('upload_wait_ms')) for x in rs if up is not None and x['t'] <= up
+             and x.get('upload_state') == 'backoff' and number(x.get('upload_wait_ms')) is not None]
+    return 'backoff', 'INFO', (f'from the down to the recovery: the uploader\'s states {" ".join(states[:12]) or "unread"}; '
+                               f'the longest wait {max(waits) if waits else "unread"} ms, the wait at the return '
+                               f'{at_up[-1] if at_up else "none"} ms; upload_errors '
+                               f'{(max(errs) - min(errs)) if errs else "unread"} in the window; the outage '
+                               f'{(up - down) if up is not None else "unended"} ms')
 
 
 def since_most(rows, f, bound, size):
@@ -781,32 +929,34 @@ def judge_pins(f, rep, name):
         raise RigError(f'cfloor\'s bound {bound} is not the least {least}')
     rep.put(*judge_start(f, bound, '1' if COURSES[name] == 'no-fallback' else '0'))
     rep.put(*bound_terms(f, bound, least, size))
-    if family == 'hold':
-        rep.put(*judge_copies_term(f, size))
     rows = f.poll()
     if rows is None:
         raise RigError('no poll.tsv')
     work = f.table('work.tsv')
     lost = f.text('lost.txt') is not None
     rep.put(*judge_workload(work, family))
+    rep.put(*judge_sync(f))
     rep.put(*judge_not_failed(rows, f))
     rep.put(*judge_first_commit(work))
     rep.put(*judge_hold_words(rows))
     rep.put(*judge_hold_held(rows))
     rep.put(*judge_held_short(rows))
     rep.put(*judge_held_age(rows))
-    rep.put(*judge_recovery(rows, f))
     if family == 'hold':
+        rep.put(*judge_uplink(rows, f))
+        rep.put(*info_copies(rows, size))
         rep.put(*judge_held_by_bound(rows, f))
+        rep.put(*info_held_seen(rows))
         rep.put(*judge_wake(rows))
         rep.put(*info_past(f))
     else:
         rep.put(*judge_past_bound(rows, f, bound, size, work))
-        rep.put(*judge_overshoot(rows, f))
+        rep.put(*judge_overshoot(rows, f, bound, size, work))
         rep.put(*judge_since_cut_rises(rows, f, bound, size))
         rep.put(*since_most(rows, f, bound, size))
         if not lost:
-            rep.put(*judge_back(f))
+            rep.put(*judge_recovery(rows, f, bound))
+        rep.put(*info_backoff(rows, f, bound))
     rep.put(*figures(rows, bound, size))
     if lost:
         r = f.table('rescue.tsv') or {}
@@ -833,6 +983,12 @@ def judge_control(kind, lines):
     caught = [k for k, v, _ in lines.lines if v == 'FAILED' and k in EXPECTED[kind]]
     if caught:
         return key, 'ok', f'--plant {kind} caught by {" ".join(caught)}'
+    wait = [k for k, v, _ in lines.lines if v == 'WAITING' and k in EXPECTED[kind]]
+    if wait:
+        return key, 'WAITING', f'--plant {kind}: {" ".join(wait)} WAITING, this daemon\'s status has not the keys'
+    if kind == 'no-wake' and any(k == 'wake' and v == 'INFO' for k, v, _ in lines.lines):
+        return key, 'ERROR', ('--plant no-wake: no poll saw cache_hold bound with a write held, so the control '
+                              'shows nothing either way (it needs a sighting)')
     errors = [k for k, v, _ in lines.lines if v == 'ERROR']
     if errors:
         return key, 'ERROR', (f'--plant {kind} caught by none of {" ".join(EXPECTED[kind])}, and {" ".join(errors)} '
@@ -868,7 +1024,8 @@ def judge(name, rdir, rep):
     lines = Lines()
     judge_pins(f, lines, name)
     for key, verdict, detail in lines.lines:
-        rep.put(key, 'ERROR' if verdict == 'ERROR' else 'INFO', f'(under --plant {kind}) {verdict}: {cc.flat(detail)}')
+        rep.put(key, verdict if verdict in ('ERROR', 'WAITING') else 'INFO',
+                f'(under --plant {kind}) {verdict}: {cc.flat(detail)}')
     rep.put(*judge_control(kind, lines))
 
 

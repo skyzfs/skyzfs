@@ -74,17 +74,19 @@ name: skyzfs-cache-rig
 # The courses chold and cfloor and their controls (M3.8, by name only
 # until they have run stable; tests/kernel/cache-hold-record.sh, judged
 # by tests/kernel/cache_hold_check.py). chold: a cache volume at the
-# least bound with copies.img at the copies' term (the count an uplink
-# gone long leaves), the uploads committing, a writer of three times the
-# bound: a write held by the bound (cache_hold bound, its age), let go at
-# the punch or the release well under a second, never held long, every
-# file read back; choldhe (`serve --plant hold-error`) and choldnw
-# (`--plant no-wake`) must be caught. cfloor: the bound at the least,
-# MinIO stopped, a writer as fast as it can: the fallback entered
+# least bound plus the copies' term, served with --hold-cuts; after the
+# first commit the uplink is gone (node B takes the lease while the
+# serve is stopped, ulost's way: no cut is committed or let go again,
+# MinIO up), and a writer of three times the bound: a write held by the
+# bound (cache_writes_held_max, its age), let go at the punch well under
+# a second, never held long, every file read back; choldhe (`serve
+# --plant hold-error`) and choldnw (`--plant no-wake`) must be caught.
+# cfloor: the bound at the least, MinIO stopped 12 s (24 s on arm64), a
+# writer as fast as it can: the fallback entered during the outage
 # (cache_past_bound), the overshoot under its most, the since-cut
-# regions never falling while nothing commits, and the return to the
-# bound once MinIO is back; cfloornf (`--plant no-fallback`, the bound
-# under the floor) must be caught.
+# regions never falling while nothing commits, and used back at the
+# bound within 15 s (30 s on arm64) of MinIO's return; cfloornf
+# (`--plant no-fallback`, the bound under the floor) must be caught.
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not

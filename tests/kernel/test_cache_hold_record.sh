@@ -2,8 +2,8 @@
 # Tests of the courses chold and cfloor and their controls
 # (cache-hold-record.sh): the courses' kinds and families, the poller's
 # row, the plant asked of the daemon's help, the copies' term, the probe
-# and the bound against a fake skyzfsd, the copies extended to the term,
-# the writer and its watch (one that ends, one held with the store up,
+# and the bound against a fake skyzfsd, the uplink gone (chold), the
+# writer and its watch (one that ends, one held with the store up,
 # the floor's writer that stops past the fallback's entry and the store
 # brought back at its limit), the return to the bound, the read-back's
 # last digest of each file, the order of the course's steps on which
@@ -114,7 +114,6 @@ create_with() { # EXTRA
         mkdir -p "$CDIR"
         rig_error() { echo "rig_error $*" >> "$T/calls"; exit 2; }
         ch_create "$1"
-        ch_copies_at_term
     )
 }
 create_with $((8 << 20))
@@ -122,11 +121,39 @@ is "the probe gives 4096 and the volume the least plus the extra" \
     "$(cut -d' ' -f1-2 "$T/calls" | tr '\n' ' ')" "create 4096 create $((M + (8 << 20))) "
 is "... the least and the bound kept" "$(cat "$T/v/least.txt") $(cat "$T/v/bound.txt")" "$M $((M + (8 << 20)))"
 is "... the probe's directory left behind by nothing" "$([ -e "$T/v/chold-probe" ] && echo left || echo gone)" gone
-is "copies.img extended to the term, sparse, and copies.txt says so" \
-    "$(stat -c %s "$T/v/vol/copies.img") $(du -k "$T/v/vol/copies.img" | cut -f1) $(tr '\t\n' ': ' < "$T/v/copies.txt")" \
-    "268435456 0 term:268435456 length:268435456 "
+is "... and no copies.img made by the rig" "$([ -e "$T/v/vol/copies.img" ] && echo made || echo none)" none
 create_with 0
 is "cfloor's: the least itself" "$(cat "$T/v/bound.txt")" "$M"
+
+# The uplink gone (chold): serve stopped past its lease, node B's take,
+# serve let go on, and its status read until lease_lost.
+uplink_with() { # NODEB-LINE LOST-FROM
+    rm -rf "${T:?}/u"; mkdir -p "$T/u"
+    printf '#!/bin/bash\necho x >> %s/reads; n=$(wc -l < %s/reads)\nif [ "$n" -ge %s ]; then echo "upload_state lease_lost"; else echo "upload_state idle"; fi\n' \
+        "$T/u" "$T/u" "$2" > "$T/u/st"
+    chmod +x "$T/u/st"
+    sleep 60 & local pid=$!
+    (src; CDIR=$T/u; SKYZFSD=$T/u/st; VOL=v; RUN=r; NAME=chold; SERVE_PID=$pid
+     log() { :; }
+     rig_error() { echo "rig_error" >> "$T/u/calls"; exit 2; }
+     sleep() { echo "sleep $1" >> "$T/u/calls"; }
+     kill() { echo "kill $1" >> "$T/u/calls"; command kill "$@"; }
+     eval "nodeb() { echo \"nodeb \$*\" >> '$T/u/calls'; printf '%s\n' '$1'; }"
+     ch_uplink_gone)
+    command kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    printf '%s|%s\n' "$(tr '\n' ' ' < "$T/u/calls" | sed 's/sleep 0.25 //g')" \
+        "$(awk -F'\t' '$1 == "state" { s = $2 } $1 == "gone_ms" { g = ($2 ~ /^[0-9]{13}$/) } END { print s, g }' "$T/u/uplink.tsv" 2>/dev/null)"
+}
+is "the uplink gone: stopped past the lease, node B takes it, let go on, lease_lost read" \
+    "$(uplink_with "$(printf 'lease\tacquired\t2')" 3)" \
+    "kill -STOP sleep 8 nodeb lease --holder other-node --ttl-s 3600 kill -CONT |lease_lost 1"
+is "... node B that did not take it: the rig's error" \
+    "$(uplink_with "$(printf 'lease\theld\tx')" 1)" \
+    "kill -STOP sleep 8 nodeb lease --holder other-node --ttl-s 3600 kill -CONT rig_error |"
+is "... a state never lost is kept for the check" \
+    "$(uplink_with "$(printf 'lease\tacquired\t2')" 999 | cut -d'|' -f2)" "idle 1"
+is "chold's serve 1 has --hold-cuts and the lease of CH_LEASE_TTL_S, cfloor's not" \
+    "$(body_of ch_course | grep -c '\[ "\$family" = floor \] || SERVE_ARGS+=(--hold-cuts --lease-ttl-s "\$CH_LEASE_TTL_S")')$( (src; echo " $CH_LEASE_TTL_S") )" "1 3"
 
 # The time owes nothing to date(1) (#253).
 mkdir -p "$T/dbin"
@@ -160,6 +187,7 @@ EOF2
         lim() { shift; "$@"; }
         zpool() { echo "zpool $1" >> "$T/w/zpool"; }
         ch_first_commit() { echo 3; }
+        ch_uplink_gone() { echo uplink >> "$T/w/calls"; }
         S3_DOWN="echo down >> '$T/w/calls'"; S3_UP="echo up >> '$T/w/calls'"
         [ "${8:-yes}" = no ] || S3_UP="$S3_UP; touch '$T/w/go'"
         eval "cp() {
@@ -175,7 +203,7 @@ EOF2
     printf '%s|%s\n' "$(tr '\n' ' ' < "$T/w/calls" 2>/dev/null)" \
         "$(awk -F'\t' '$1 ~ /^(ended|rc|first)$/ { printf "%s=%s ", $1, $2 } $1 == "past_ms" { printf "past=%s ", ($2 == "none" ? "none" : "yes") }' "$T/w/h/work.tsv")"
 }
-is "chold: a writer that ends: work.tsv says so" "$(work_with hold 99 5 60 99 99 99)" "rc 0 |rc=0 ended=yes first=3 past=none "
+is "chold: the uplink gone, then a writer that ends: work.tsv says so" "$(work_with hold 99 5 60 99 99 99)" "uplink rc 0 |rc=0 ended=yes first=3 past=none "
 is "... each write's digest kept, the files rewritten in turn" \
     "$(cut -f1,3 "$T/w/h/files.tsv" | tr '\t\n' ': ')" "h1:1 h2:2 h3:3 h4:4 h5:5 h6:6 "
 is "... and each digest is the file's" \
@@ -183,16 +211,20 @@ is "... and each digest is the file's" \
 is "... a sync after each file" "$(grep -c 'zpool sync' "$T/w/zpool")" 6
 is "... the store never down, no scrub before" "$(grep -c 'down\|scrub' "$T/w/calls" "$T/w/zpool" | cut -d: -f2 | tr '\n' ' ')" "0 0 "
 is "chold: a writer held with the store up: a verdict, lost.txt, and the course ends" "$(work_with hold 2 1 60 99 99 99)" \
-    "verdict workload rc 1 |rc=none ended=stall first=3 past=none "
+    "uplink verdict workload rc 1 |rc=none ended=stall first=3 past=none "
 is "... lost.txt says why" "$(grep -c 'wrote nothing for 1 s with the store up' "$T/w/h/lost.txt")" 1
 is "a writer not ended at the limit: a verdict" "$(work_with hold 2 99 2 99 99 99)" \
-    "verdict workload rc 1 |rc=none ended=limit first=3 past=none "
+    "uplink verdict workload rc 1 |rc=none ended=limit first=3 past=none "
 is "... and the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $2 ~ /^[0-9]{13}$/' "$T/w/h/work.tsv" | wc -l)" 1
 is "cfloor: the scrub, the store down, the writer until MORE_S past the fallback's entry, the store left down" \
     "$(work_with floor 99 5 60 99 1 3)" "down still-down rc 0 |rc=0 ended=yes first=3 past=yes "
 is "... no sync in the writer, the scrub before the store goes" "$(tr '\n' ' ' < "$T/w/zpool")" "zpool scrub "
-is "... the status read after each file until the fallback, none after" "$(wc -l < "$T/w/reads")" 3
+is "... the status read before the store goes (past_before), then after each file until the fallback, none after" \
+    "$(wc -l < "$T/w/reads") $(awk -F'\t' '$1 == "past_before" { print $2 }' "$T/w/h/work.tsv")" "3 0"
 is "... when it was first read in work.tsv" "$(awk -F'\t' '$1 == "past_ms" && $2 ~ /^[0-9]{13}$/' "$T/w/h/work.tsv" | wc -l)" 1
+is "cfloor: a cache_past_bound already above 0 before the store goes is not the fallback's entry" \
+    "$(work_with floor 99 5 60 2 1 1)" "down still-down rc 0 |rc=0 ended=yes first=3 past=none "
+is "... past_before says it" "$(awk -F'\t' '$1 == "past_before" { print $2 }' "$T/w/h/work.tsv")" 2
 is "cfloor: a writer held while down is not a stall; the store back at DOWN_S lets it go" \
     "$(work_with floor 2 2 60 2 99 99)" "down up rc 0 |rc=0 ended=yes first=3 past=none "
 is "cfloor: held still once the store is back: a verdict" \
@@ -228,7 +260,8 @@ sync_with() { # LIM-RC
     printf '%s|%s\n' "$(tr '\n' ' ' < "$T/s/calls")" "$(awk -F'\t' '$1 == "rc" { print $2 }' "$T/s/sync.tsv")"
 }
 is "the sync after the writer, within its limit" "$(sync_with 0)" "lim 7 zpool sync rc 0 |0"
-is "... one that fails is not held" "$(sync_with 1)" "lim 7 zpool sync rc 0 |1"
+is "... one that ends nonzero: a verdict, lost.txt, and the course ends" "$(sync_with 1)" "lim 7 zpool sync verdict workload rc 1 |1"
+is "... lost.txt says so" "$(grep -c 'zpool sync after the writer ended 1' "$T/s/lost.txt")" 1
 is "... one at the limit: a verdict, lost.txt, and the course ends" "$(sync_with 124)" "lim 7 zpool sync verdict workload rc 1 |124"
 is "... lost.txt says why" "$(grep -c 'had not ended 7 s after the writer ended' "$T/s/lost.txt")" 1
 
@@ -276,19 +309,21 @@ is "a plant not offered: plant.txt says so and the course runs nothing" \
     "missing no-wake no-wake hold nothing"
 
 # The course's order.
-is "the course: the plant, the seed, the value lowered and read back, the metaslabs, the volume, the copies, serve, the poll, the work" \
-    "$(order_of ch_course '^    (if \[ "\$kind" = plain|elif ch_plant_known|cache_seed|zfs_tune|cat "\$ZFS_PARAMS/\$UNDER_PARAM" > "\$CDIR/dirty.txt"|ch_tune_loaded|ch_create|\[ "\$family" = floor \] \|\| ch_copies_at_term|serve_start|import_pool|ch_poll_start|if ! ch_work)')" \
+is "the course: the plant, the seed, the value lowered and read back, the metaslabs, the volume, serve's arguments, serve, the poll, the work" \
+    "$(order_of ch_course '^    (if \[ "\$kind" = plain|elif ch_plant_known|cache_seed|zfs_tune|cat "\$ZFS_PARAMS/\$UNDER_PARAM" > "\$CDIR/dirty.txt"|ch_tune_loaded|ch_create|\[ "\$family" = floor \] \|\| SERVE_ARGS|serve_start|import_pool|ch_poll_start|if ! ch_work)')" \
     'if elif cache_seed zfs_tune cat ch_tune_loaded ch_create [ serve_start import_pool ch_poll_start if import_pool '
 is "cfloornf: the value put back after the create and before serve, read as serve finds it" \
     "$(order_of ch_course '^    (ch_create|if \[ "\$kind" = no-fallback \]|cat "\$ZFS_PARAMS/\$UNDER_PARAM" > "\$CDIR/dirty-serve.txt"|serve_start)')" \
     'ch_create if cat serve_start '
 is "... from dirty-0.txt, the node's value before the course" \
     "$(body_of ch_course | grep -c 'cat "\$CDIR/dirty-0.txt" > "\$ZFS_PARAMS/\$UNDER_PARAM"')" 1
-is "cfloor's bound is the least, chold's the least plus CH_EXTRA" \
-    "$(body_of ch_course | grep -c '\[ "\$family" = floor \] || extra=\$CH_EXTRA')" 1
+is "cfloor's bound is the least, chold's the least plus CH_EXTRA, the copies' term unless given" \
+    "$(body_of ch_course | grep -c '\[ "\$family" = floor \] || extra=\${CH_EXTRA:-\$(ch_term \$((VDEV_MB << 20)))}')$( (src; echo " ${CH_EXTRA:-unset}") )" "1 unset"
 is "after the work: the store back, a status, sync, the return (cfloor), zpool status, zed, export, import, read-back, scrub, status, export, drain, rest, the poll stopped" \
-    "$(order_of ch_course '^    (ch_store up|ch_status|if ! ch_sync; then ch_lost; return 0; fi|\[ "\$family" = hold \] \|\| ch_back|lim 60 zpool status|ch_zed|export_pool|import_pool|ch_read_back|lim 900 zpool scrub|drain|ch_poll_stop)')" \
-    "import_pool ch_status ch_store ch_status if [ lim ch_zed export_pool import_pool ch_read_back lim lim export_pool drain ch_status ch_poll_stop "
+    "$(order_of ch_course '^    (ch_store up|ch_status|if ! ch_sync; then ch_lost; return 0; fi|\[ "\$family" = hold \] \|\| ch_back|lim 60 zpool status|ch_zed|export_pool|import_pool|ch_read_back|lim 900 zpool scrub|if \[ "\$family" = hold \]; then drain|ch_poll_stop)')" \
+    "import_pool ch_status ch_store ch_status if [ lim ch_zed export_pool import_pool ch_read_back lim lim export_pool if ch_status ch_poll_stop "
+is "... the drain: chold's uploader at lease_lost, cfloor's idle with no cut held" \
+    "$(body_of ch_course | grep -c 'if \[ "\$family" = hold \]; then drain end-drain.txt lease_lost ""; else drain end-drain.txt idle 1; fi')" 1
 is "a writer held or never ended ends the course with the pool left" \
     "$(body_of ch_course | grep -c 'if ! ch_work .*; then ch_lost; return 0; fi')" 1
 is "the course lost: serve killed with -9, the pool left until the rescue" \
@@ -308,21 +343,25 @@ rescue_with() { # SERVE: ready|refused  EXPORT-RC
      eval "lim() { shift; echo \"\$*\" >> '$T/q/calls'; [ \"\$1 \$2\" != 'zpool export' ] || return $2; }"
      ch_rescue; echo "lost ${POOL_LOST:-no} pid ${SERVE_PID:+set}" >> "$T/q/calls"
      [ -z "$SERVE_PID" ] || kill "$SERVE_PID" 2>/dev/null)
-    printf '%s|%s|%s\n' "$(tr '\n' ' ' < "$T/q/calls")" "$(tr '\t\n' ': ' < "$T/q/rescue.tsv")" \
-        "$(grep -c -- '--plant\|--acknowledge-failure' "$T/q/args")"
+    printf '%s|%s|%s%s\n' "$(tr '\n' ' ' < "$T/q/calls")" "$(tr '\t\n' ': ' < "$T/q/rescue.tsv")" \
+        "$(grep -c -- '--plant\|--acknowledge-failure' "$T/q/args")" "$(grep -c -- '--serve-without-upload' "$T/q/args")"
 }
-is "the rescue: a serve with no plant, the pool cleared, synced and exported" "$(rescue_with ready 0)" \
-    "zpool clear p zpool sync p zpool export p lost no pid set |ready:yes export:0 |0"
+is "the rescue: a serve with no plant, served without upload (node B may hold the lease), the pool cleared, synced and exported" "$(rescue_with ready 0)" \
+    "zpool clear p zpool sync p zpool export p lost no pid set |ready:yes export:0 |01"
 is "... an export that fails leaves the pool lost" "$(rescue_with ready 1)" \
-    "zpool clear p zpool sync p zpool export p lost 1 pid set |ready:yes export:1 |0"
+    "zpool clear p zpool sync p zpool export p lost 1 pid set |ready:yes export:1 |01"
 is "... a serve refused (a volume failed with a client) leaves it, and no daemon" "$(rescue_with refused 0)" \
-    "lost 1 pid  |ready:no export:none |0"
+    "lost 1 pid  |ready:no export:none |01"
 is "the seed is served with no plant, serve 1 with it" \
     "$(body_of ch_course | grep -nE '^    (SERVE_ARGS=\(\)|cache_seed|SERVE_ARGS=\("\$\{plant)' | cut -d: -f2 | sed 's/^ *//' | tr '\n' ' ')" \
     'SERVE_ARGS=() cache_seed SERVE_ARGS=("${plant[@]}") '
 is "the first commit waited for before the writer, a missing one a verdict" \
     "$(order_of ch_work '^    (first=\$\(ch_first_commit\)|\[ "\$first" != none \] \|\| cache_verdict first_commit|start_ms=|ch_writer)')" \
     'first=$(ch_first_commit) [ start_ms=$(ch_now) ch_writer '
+
+is "chold: the uplink gone after the first commit and before the writer; cfloor: the scrub, past_before, the store down" \
+    "$(body_of ch_work | grep -nE '^ +(first=\$\(ch_first_commit\)|ch_uplink_gone|rc=0; lim 900 zpool scrub|base=\$\(timeout|ch_store down|start_ms=|ch_writer)' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    'first=$(ch_first_commit) ch_uplink_gone rc=0; base=$(timeout ch_store start_ms=$(ch_now) ch_writer '
 
 # Wiring.
 is "cut-record.sh knows the five by name, with the uploads" \
