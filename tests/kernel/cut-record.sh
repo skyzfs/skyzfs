@@ -209,13 +209,18 @@ CLONE_NAMED="clplain clkill clrefuse"
 # workflow names it in its default list (since M3.8 step 2, #243).
 UNDER_NAMED="cunder"
 # A small file system filled to the brim (cache-full-record.sh, the cache
-# rig, M3.8 step 3), by name only: not in the cache rig's default list
-# until M3.8 step 4.
+# rig, M3.8 step 3), by name only here, as the cache rig's other courses:
+# the cache rig's workflow names them in its default list (since M3.8
+# step 4, #248).
 FULL_NAMED="cfull cfullb cfullu"
+# Eviction within the bound and its control (cache-evict-record.sh,
+# the cache rig, M3.8), by name only: not in the cache rig's default list
+# until it has run stable.
+EVICT_NAMED="cevict cevictne"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -253,6 +258,8 @@ fi
 . "$HERE/cache-under-record.sh"
 # shellcheck source=tests/kernel/cache-full-record.sh
 . "$HERE/cache-full-record.sh"
+# shellcheck source=tests/kernel/cache-evict-record.sh
+. "$HERE/cache-evict-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file

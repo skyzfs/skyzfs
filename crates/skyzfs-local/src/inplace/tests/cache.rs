@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::fetch::{BaseContent, FakeControl, FakeFetch};
+use crate::inplace::cache::ScrubMutants;
 
 /// The base's commit, as the tests' volumes name it.
 const COMMIT: [u8; 32] = [0xc0; 32];
@@ -3051,8 +3052,10 @@ fn a_cache_write_under_the_reserve_is_held_and_one_of_the_fallback_goes_into_it(
 /// bound and under the reserve, a write of an absent block whose region
 /// is not named yet counts that region with the regions named since the
 /// cut; where they come to just over the share it is of the fallback
-/// and goes on, and where they come to the share or just under it, it
-/// is held for free space. The bound puts the share where each case
+/// and goes on into the reserve, and where they come to the share or
+/// just under it, it is held by the bound (eviction allowed: with none
+/// allowed and no cut held, no check would come, and it would go on
+/// past the bound and into the reserve too, M3.8 step 5). The bound puts the share where each case
 /// needs it; the copies' length is set over the bound, as copies of a
 /// volume larger than these tests' would make it, and the intent map
 /// names region 0 alone, as after a cut committed with nothing changed
@@ -3064,6 +3067,7 @@ fn fallback_edge(mutants: u128) -> Result<(), String> {
         let (disk, mut store) = bounded_cut_cache(107, bound, mutants);
         let intent = store.intent.as_mut().expect("holds cuts");
         intent.map.clear(|first, _| first == 0);
+        store.allow_cache_eviction(true);
         (disk, store)
     };
     let figures = |store: &InPlace<SimDisk>| {
@@ -3102,9 +3106,10 @@ fn fallback_edge(mutants: u128) -> Result<(), String> {
             Some(c) => return Err(format!("the write failed: {:?}", c.result)),
             None => true,
         };
-        if held != held_expected {
+        let hold = store.space_figures().hold;
+        if held != held_expected || (held && hold != Some(Hold::Bound)) {
             return Err(format!(
-                "share {share}, since-cut regions {since_cut}: held {held}"
+                "share {share}, since-cut regions {since_cut}: held {held}, {hold:?}"
             ));
         }
     }
@@ -3183,10 +3188,10 @@ fn a_write_held_for_space_starts_no_pass() {
 /// blocks together returns each as it is. With the scrub off again the
 /// next miss fills, widened to its window. Each check says what it found
 /// wrong, for the planted defects.
-fn scrub_misses(mutants: u128) -> Result<(), String> {
+fn scrub_misses(mutants: u8) -> Result<(), String> {
     let disk = cache_disk(21, 0);
-    let (mut store, control) =
-        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None)?;
+    let (mut store, control) = start_cache_with(&disk, 0, IoMode::default(), BOOT, false, None)?;
+    store.plant_scrub(mutants);
     let check = |store: &mut InPlace<SimDisk>, id: u64, first: u64, want: Vec<Vec<u8>>| {
         let done = run(store, id, read_op(first, want.len() as u64));
         let got = done.buf.ok_or("no buffer")?;
@@ -3260,7 +3265,7 @@ fn a_miss_during_a_scrub_is_returned_and_not_stored() {
 
 #[test]
 fn the_scrub_test_notices_a_miss_stored_or_widened() {
-    for mutant in [Mutants::PASS_THROUGH_STORES, Mutants::PASS_THROUGH_WIDENS] {
+    for mutant in [ScrubMutants::STORES, ScrubMutants::WIDENS] {
         assert!(scrub_misses(mutant).is_err(), "mutant {mutant:#x}");
     }
 }
@@ -3327,9 +3332,10 @@ fn a_write_beside_a_passed_through_miss_is_seen_and_kept() {
 /// blocks: the store asks for it and goes on, as without a scrub. The
 /// planted defect waits for it on the queue's thread while a scrub is
 /// passed through.
-fn a_slow_scrub_fetch_delays(mutants: u128) -> Result<(), String> {
+fn a_slow_scrub_fetch_delays(mutants: u8) -> Result<(), String> {
     let disk = cache_disk(23, 0);
-    let (mut store, control) = start_cache(&disk, mutants, IoMode::default(), BOOT, false)?;
+    let (mut store, control) = start_cache(&disk, 0, IoMode::default(), BOOT, false)?;
+    store.plant_scrub(mutants);
     for (id, block) in [(1, 10), (2, 11)] {
         if run(&mut store, id, write_op(block, 1, 0x77))
             .result
@@ -3369,7 +3375,7 @@ fn a_slow_fetch_during_a_scrub_delays_no_request_on_present_blocks() {
 #[test]
 fn the_slow_scrub_fetch_test_notices_a_wait_on_the_queues_thread() {
     assert_eq!(
-        a_slow_scrub_fetch_delays(Mutants::PASS_THROUGH_WAITS),
+        a_slow_scrub_fetch_delays(ScrubMutants::WAITS),
         Err("the present block's read and write ended after the fetch".to_owned())
     );
 }
@@ -3409,10 +3415,10 @@ fn the_channels_read_during_a_scrub_fills_as_before() {
 /// keeps it on well past 90 s, and its looks count none; `no` ends it
 /// with no expiry counted, and a look past 90 s after it counts none.
 /// Each check says what it found wrong, for the planted defects.
-fn scrub_expiry(mutants: u128) -> Result<(), String> {
+fn scrub_expiry(mutants: u8) -> Result<(), String> {
     let disk = cache_disk(23, 0);
-    let (mut store, _control) =
-        start_cache_with(&disk, mutants, IoMode::default(), BOOT, false, None)?;
+    let (mut store, _control) = start_cache_with(&disk, 0, IoMode::default(), BOOT, false, None)?;
+    store.plant_scrub(mutants);
     let figures = |store: &InPlace<SimDisk>| {
         let f = store.cache_figures().expect("a cache volume");
         (f.scrub, f.scrub_expired)
@@ -3476,15 +3482,15 @@ fn a_scrub_passed_through_ends_90_s_after_the_last_yes() {
 
 #[test]
 fn the_expiry_test_notices_no_expiry_or_a_yes_that_does_not_renew() {
-    for mutant in [Mutants::SCRUB_NEVER_EXPIRES, Mutants::SCRUB_YES_NOT_RENEWED] {
+    for mutant in [ScrubMutants::NEVER_EXPIRES, ScrubMutants::YES_NOT_RENEWED] {
         let found = scrub_expiry(mutant);
         assert!(found.is_err(), "mutant {mutant:#x}");
     }
     assert_eq!(
-        scrub_expiry(Mutants::SCRUB_NEVER_EXPIRES),
+        scrub_expiry(ScrubMutants::NEVER_EXPIRES),
         Err("not ended at 90 s with no `yes`".into())
     );
-    assert!(scrub_expiry(Mutants::SCRUB_YES_NOT_RENEWED)
+    assert!(scrub_expiry(ScrubMutants::YES_NOT_RENEWED)
         .is_err_and(|e| e.contains("with a `yes` every 30 s")));
 }
 

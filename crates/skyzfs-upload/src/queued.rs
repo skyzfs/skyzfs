@@ -102,6 +102,8 @@ pub enum Call {
     ChangeBase(BaseChange),
     /// [`Local::allow_eviction`].
     AllowEviction(bool),
+    /// [`Local::check_pending`].
+    CheckPending(bool),
 }
 
 /// The answer to a [`Call`].
@@ -123,6 +125,8 @@ pub enum Answer {
     ChangeBase(io::Result<()>),
     /// To [`Call::AllowEviction`].
     AllowEviction,
+    /// To [`Call::CheckPending`].
+    CheckPending,
 }
 
 /// A sync on a file's helper that an earlier turn began for the
@@ -187,6 +191,10 @@ pub fn answer_from(store: &mut impl Store, call: Call) -> Answer {
         Call::AllowEviction(allowed) => {
             store.allow_eviction(allowed);
             Answer::AllowEviction
+        }
+        Call::CheckPending(pending) => {
+            store.check_pending(pending);
+            Answer::CheckPending
         }
     }
 }
@@ -607,5 +615,9 @@ impl Local for Queued {
 
     async fn allow_eviction(&mut self, allowed: bool) {
         let _ = self.desk.ask(Call::AllowEviction(allowed)).await;
+    }
+
+    async fn check_pending(&mut self, pending: bool) {
+        let _ = self.desk.ask(Call::CheckPending(pending)).await;
     }
 }

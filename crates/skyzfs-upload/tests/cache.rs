@@ -39,13 +39,15 @@ fn told(steps: &[Step]) -> Vec<Step> {
 /// the volume as the cache holds it (the present blocks written, every
 /// other block the base's), and the base is advanced to the commit with
 /// no cut left pending. Eviction is allowed once the check found head
-/// to be the base.
+/// to be the base. The store takes no check to come until the driver's
+/// first step says one is (M3.8, step 5).
 #[tokio::test]
 async fn a_cache_volumes_cuts_go_up_onto_its_base_and_advance_it() {
     let mut fx = Fixture::cache(31).await;
     let base = fx.base.expect("a base");
     let mut store = fx.start();
     assert_eq!(store.cache_base(), Some(base));
+    assert_eq!(store.cache_check_pending(), Some(false), "at the start");
     fx.write(&mut store, 10, 0x10);
     fx.write(&mut store, 11, 0x00);
     fx.group(&mut store, 7);
@@ -59,6 +61,7 @@ async fn a_cache_volumes_cuts_go_up_onto_its_base_and_advance_it() {
     assert_eq!(up.local().cache_base(), Some(first.head));
     assert_eq!(up.local().cache_pending(), None);
     assert_eq!(up.local().cache_eviction_allowed(), Some(true));
+    assert_eq!(up.local().cache_check_pending(), Some(true));
 
     fx.write(up.local(), 12, 0x12);
     fx.group(up.local(), 8);
@@ -362,8 +365,9 @@ async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advan
 
 /// Head that does not descend from the base (another writer's commit
 /// onto it) stops uploads and eviction for the rest of the instance:
-/// nothing is committed, the store is told no eviction, and the driver
-/// comes to rest.
+/// nothing is committed, the store is told no eviction and no check to
+/// come (M3.8, step 5: the cut stays held, but its check will not
+/// come), and the driver comes to rest.
 #[tokio::test]
 async fn a_head_that_does_not_descend_from_the_base_stops_uploads_and_eviction() {
     let mut fx = Fixture::cache(34).await;
@@ -390,13 +394,16 @@ async fn a_head_that_does_not_descend_from_the_base_stops_uploads_and_eviction()
     assert_eq!(up.figures().checked, Checked::NoDescent);
     assert_eq!(up.figures().eviction, Some(false));
     assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert_eq!(up.local().cache_check_pending(), Some(false));
     assert_eq!(up.step().await, Ok(Step::Idle), "at rest for good");
+    assert_eq!(up.local().cache_check_pending(), Some(false));
     assert_eq!(fx.uploaded().await.head, moved, "nothing committed");
     assert_eq!(up.local().held_cuts().len(), 1, "the cut stays held");
 }
 
 /// A pending cut the present map cannot record fails the volume and
-/// stops the driver before the swap: head is still the base.
+/// stops the driver before the swap: head is still the base. The store
+/// is told no check is to come.
 #[tokio::test]
 async fn a_pending_cut_that_cannot_be_recorded_stops_the_driver_before_the_swap() {
     let mut fx = Fixture::cache(35).await;
@@ -406,6 +413,7 @@ async fn a_pending_cut_that_cannot_be_recorded_stops_the_driver_before_the_swap(
     fx.group(&mut store, 7);
     let mut up = fx.driver(store, 8);
     step_until(&mut up, Doing::Committing).await;
+    assert_eq!(up.local().cache_check_pending(), Some(true));
     fx.disk.fail_sync_of(PRESENT_NAME);
     let step = up.step().await.expect("a step");
     assert!(
@@ -413,6 +421,7 @@ async fn a_pending_cut_that_cannot_be_recorded_stops_the_driver_before_the_swap(
         "{step:?}"
     );
     assert_eq!(up.doing(), Doing::Stopped);
+    assert_eq!(up.local().cache_check_pending(), Some(false));
     assert_eq!(up.step().await, Ok(Step::Idle));
     assert!(up.local().is_failed());
     assert_eq!(fx.uploaded().await.head, base, "no swap was made");

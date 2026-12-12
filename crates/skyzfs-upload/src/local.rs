@@ -171,6 +171,20 @@ pub trait Local {
     async fn allow_eviction(&mut self, allowed: bool) {
         let _ = allowed;
     }
+
+    /// Whether the driver's check of a held cut is to come (M3.8, step
+    /// 5, the lead's ruling on #257's review): true while the driver can
+    /// run one, false once it rests for good (head not descending from
+    /// the base, [`crate::Step::NoDescent`]; a stop,
+    /// [`crate::Step::Kept`] or [`crate::Step::BaseNotSynced`]; the
+    /// lease lost). The store holds a write over a `cache` volume's
+    /// bound for that check only while one is to come
+    /// (`InPlace::uploader_check_pending`), and takes none to come until
+    /// it is told. By default nothing: a volume that is not `cache` has
+    /// no bound to hold at.
+    async fn check_pending(&mut self, pending: bool) {
+        let _ = pending;
+    }
 }
 
 /// [`Local`] answered where the store lives: the store's side of each
@@ -241,6 +255,11 @@ pub trait Store {
     fn allow_eviction(&mut self, allowed: bool) {
         let _ = allowed;
     }
+    /// [`Local::check_pending`]. By default nothing.
+    fn check_pending(&mut self, pending: bool) {
+        let _ = pending;
+    }
+
     /// Whether a scrub of the pool runs, as the agent says on the
     /// daemon's channel (`scrub running=yes|no`, M3.8 step 6b): not one
     /// of the uploader's calls, but asked at the desk beside them
@@ -301,6 +320,10 @@ impl<S: Store> Local for S {
 
     async fn allow_eviction(&mut self, allowed: bool) {
         Store::allow_eviction(self, allowed);
+    }
+
+    async fn check_pending(&mut self, pending: bool) {
+        Store::check_pending(self, pending);
     }
 }
 
@@ -376,6 +399,10 @@ impl<D: Dir> Store for InPlace<D> {
 
     fn allow_eviction(&mut self, allowed: bool) {
         self.allow_cache_eviction(allowed);
+    }
+
+    fn check_pending(&mut self, pending: bool) {
+        self.uploader_check_pending(pending);
     }
 
     fn pass_scrub_through(&mut self, running: bool) {

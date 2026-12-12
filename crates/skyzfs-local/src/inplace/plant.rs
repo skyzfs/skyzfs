@@ -10,14 +10,16 @@
 //!   space's or ENOSPC's) fails instead, with the volume, as an ENOSPC
 //!   did before step 3 (`Mutants::HOLD_FAILS`).
 //! - `no-fallback`: no write goes past the bound: a write of the
-//!   fallback (check 4.2, and a volume that holds no cuts) is held by
-//!   the bound instead, and `cache_past_bound` stays 0
+//!   fallback (check 4.2, a volume that holds no cuts, and a write with
+//!   eviction not allowed and no check of the uploader to come) is held
+//!   by the bound instead, and `cache_past_bound` stays 0
 //!   (`EvictMutants::NO_FALLBACK`). A `cache` volume only.
 //! - `no-evict`: no pass of eviction ever starts
 //!   (`EvictMutants::NO_PASS`). A `cache` volume only.
 //! - `no-wake`: the held writes are run again by the free-space timer
 //!   only, once a second while one is held: never by a release, an
-//!   `allow_cache_eviction(true)` or a pass's punch
+//!   `allow_cache_eviction(true)`, an `uploader_check_pending(false)` or
+//!   a pass's punch
 //!   (`Mutants::HELD_WOKEN_BY_TIMER_ONLY`). A held write still wakes a
 //!   pass, and the timer's turn still runs one.
 //! - `punch-first`: an eviction punches its chunks before the map's

@@ -880,6 +880,15 @@ class PlantedStarts(Base):
         self.assertEqual(lines['workload'][0], 'ok')
         self.assertIn('not past the bound at UNDER_PAST_S after 400 files, 25.0 passes', lines['workload'][1])
 
+    def test_the_writer_says_when_the_status_said_past(self):
+        """work.tsv's past_s and checks: the second and the status read at which the status said past."""
+        self.d.put('work.tsv', f'written\t{2 * M + (8 << 20)}\nrc\t0\nended\tyes\nseconds\t41\nstore\tdown\n'
+                               f'past\tyes\npast_s\t37\nchecks\t3\nfiles\t40\nlive_files\t16\n')
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['workload'], rc), ('ok', 0), lines)
+        self.assertIn('2.5 passes of 16 files, 37 s after the store went down, at the status read 3 from the bytes on',
+                      lines['workload'][1])
+
     def test_a_write_that_fails(self):
         self.d.put('work.tsv', f'written\t{M}\nrc\t3\nended\tyes\nseconds\t9\nstore\tdown\n')
         self.caught('workload')
