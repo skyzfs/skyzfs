@@ -87,7 +87,13 @@
 //! head is the base; after it, head is the pending cut's commit. A
 //! change the map cannot record has failed the volume, and stops the
 //! driver ([`Step::BaseNotSynced`]). Whether eviction may go on is told
-//! to the store at each check ([`Local::allow_eviction`]).
+//! to the store at each check ([`Local::allow_eviction`]). Whether a
+//! check is to come is told too ([`Local::check_pending`]): true at the
+//! first step that can run one, false once the driver rests for good
+//! ([`Doing::Stopped`], [`Doing::NoDescent`], or the uploader's lease
+//! lost, [`Driver::no_check_to_come`]), so that the store holds no write
+//! over the bound for a check that will not come (M3.8, step 5, the
+//! lead's ruling on #257's review).
 //!
 //! **Whose swap it was** (S1 and S2 of #207's review, the lead's
 //! ruling). A copy of the volume's directory started elsewhere holds the
@@ -420,6 +426,13 @@ enum Stage {
     NoDescent,
 }
 
+impl Stage {
+    /// Whether the driver rests here for good: no check will come.
+    fn rests(&self) -> bool {
+        matches!(self, Stage::Stopped | Stage::NoDescent)
+    }
+}
+
 /// The upload driver ([module docs](self)).
 pub struct Driver<L, R> {
     local: L,
@@ -430,6 +443,9 @@ pub struct Driver<L, R> {
     publishing: Publishing,
     /// The publish the last [`Driver::step_publish`] stepped, if any.
     stepped: Option<String>,
+    /// What the store was last told of a check to come
+    /// ([`Local::check_pending`]); `None` before the first step.
+    pending: Option<bool>,
 }
 
 impl<L: Local, R: Remote> Driver<L, R> {
@@ -448,6 +464,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
             figures: Figures::default(),
             publishing: Publishing::default(),
             stepped: None,
+            pending: None,
         }
     }
 
@@ -584,6 +601,9 @@ impl<L: Local, R: Remote> Driver<L, R> {
     /// again.
     pub async fn step_cut(&mut self) -> Result<Step, RemoteError> {
         let stage = std::mem::replace(&mut self.stage, Stage::Check);
+        if !stage.rests() {
+            self.check_pending(true).await;
+        }
         let (stage, result) = match stage {
             Stage::Check => self.check().await,
             Stage::Read(upload) => self.read(upload).await,
@@ -592,6 +612,9 @@ impl<L: Local, R: Remote> Driver<L, R> {
             Stage::Stopped => (Stage::Stopped, Ok(Step::Idle)),
             Stage::NoDescent => (Stage::NoDescent, Ok(Step::Idle)),
         };
+        if stage.rests() {
+            self.check_pending(false).await;
+        }
         self.stage = stage;
         self.counted(result)
     }
@@ -799,6 +822,21 @@ impl<L: Local, R: Remote> Driver<L, R> {
             Step::Kept { .. } | Step::BaseNotSynced { .. } => Stage::Stopped,
             Step::NoDescent { .. } => Stage::NoDescent,
             _ => Stage::Check,
+        }
+    }
+
+    /// Tell the store that no check will come, where it was told one
+    /// would: the uploader steps this driver no more (its lease is lost
+    /// for good). The driver's own rests tell it at their step.
+    pub async fn no_check_to_come(&mut self) {
+        self.check_pending(false).await;
+    }
+
+    /// Tell the store whether a check is to come, where that changes.
+    async fn check_pending(&mut self, pending: bool) {
+        if self.pending != Some(pending) {
+            self.local.check_pending(pending).await;
+            self.pending = Some(pending);
         }
     }
 
