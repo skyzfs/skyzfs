@@ -423,7 +423,7 @@ is "the workflow runs both tests" \
     "$(grep -c 'test_cache_hold_check.py\|test_cache_hold_record.sh' "$WF")" 2
 is "the workflow's default list does not name them" \
     "$(grep -E 'RECORDINGS:-' "$WF" | grep -cE 'chold|cfloor')" 0
-is "the workflow's input names them" \
-    "$(grep -cE 'description: "courses .*chold choldhe choldnw cfloor cfloornf' "$WF")" 1
+is "the workflow's comments name the five, by name only" \
+    "$(for c in chold choldhe choldnw cfloor cfloornf; do grep -qE "^#.*\b$c\b" "$WF" && printf 1 || printf 0; done)$(grep -c '^# The courses chold and cfloor and their controls (M3.8, by name only$' "$WF")" 111111
 
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
