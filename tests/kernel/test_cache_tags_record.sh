@@ -101,7 +101,8 @@ is "... the probe's directory gone" "$([ -e "$T/v/ct-probe" ] && echo left || ec
 # The parameters: set in order, read back, kept in tune.txt.
 tune_with() { # MISSING-PARAM
     rm -rf "${T:?}/z"; mkdir -p "$T/z/p" "$T/z/c"
-    for p in zfs_dirty_data_sync_percent zfs_vdev_async_write_max_active zfs_vdev_async_write_min_active; do
+    for p in zfs_dirty_data_sync_percent zfs_vdev_async_write_max_active zfs_vdev_async_write_min_active \
+        zio_dva_throttle_enabled; do
         [ "$p" = "$1" ] || echo 7 > "$T/z/p/$p"
     done
     (
@@ -113,9 +114,10 @@ tune_with() { # MISSING-PARAM
     )
 }
 tune_with none
-is "the parameters set in order" "$(tr '\n' ' ' < "$T/z/calls")" \
-    "zfs_dirty_data_sync_percent zfs_vdev_async_write_max_active zfs_vdev_async_write_min_active "
-is "... each with its value before and as set" "$(cut -f 2,3 "$T/z/c/tune.txt" | tr '\t\n' ': ')" "7:80 7:1000 7:1000 "
+is "the parameters set in order, then the throttle's where the module has them" "$(tr '\n' ' ' < "$T/z/calls")" \
+    "zfs_dirty_data_sync_percent zfs_vdev_async_write_max_active zfs_vdev_async_write_min_active zio_dva_throttle_enabled "
+is "... each with its value before and as set, the absent said so" "$(cut -f 2,3 "$T/z/c/tune.txt" | tr '\t\n' ': ')" \
+    "7:80 7:1000 7:1000 7:0 absent:- absent:- "
 tune_with zfs_vdev_async_write_min_active
 is "a parameter the module has not is the rig's error" "$(tail -n 1 "$T/z/calls")" rig_error
 

@@ -147,6 +147,11 @@ CT_SYNC_PCT=${CUT_CT_SYNC_PCT:-80}
 CT_ACTIVE=${CUT_CT_ACTIVE:-1000}
 # PARAM:VALUE, set in this order (the max before the min).
 CT_TUNE="zfs_dirty_data_sync_percent:$CT_SYNC_PCT zfs_vdev_async_write_max_active:$CT_ACTIVE zfs_vdev_async_write_min_active:$CT_ACTIVE"
+# The allocation throttle off (the lead's ruling, after run 48954246662
+# kept ZFS to 53 to 60 writes active with the class at 1000): set where
+# the module has the parameter, `absent` in tune.txt where it has not
+# (their names moved between OpenZFS releases).
+CT_TUNE_OPT=${CUT_CT_TUNE_OPT-zio_dva_throttle_enabled:0 zfs_vdev_queue_depth_pct:100000 zfs_vdev_def_queue_depth:1000}
 # The bound over the least: the share is then the least's share plus it.
 # Wide, because the hold needs the regions written since the last
 # committed cut within the share when the bound is reached, and ZFS's
@@ -263,7 +268,8 @@ ct_cleanup() {
     touch "$WORK/ct.poll.stop" "$WORK/ct.queue.stop" "$WORK/ct.reader.stop" "$WORK/ct.writer.stop"
     for p in $CT_POLL $CT_QUEUE $CT_READER $CT_WRITERS_PIDS; do kill "$p" 2>/dev/null; done
 }
-# The parameters (step 2): each of CT_TUNE set with zfs_tune, read back;
+# The parameters (step 2): each of CT_TUNE set with zfs_tune, read back,
+# then each of CT_TUNE_OPT where the module has it (else `absent`);
 # tune.txt keeps PARAM BEFORE SET. A parameter the module does not have,
 # or that does not read back as set, is the rig's error.
 ct_tune() {
@@ -272,6 +278,16 @@ ct_tune() {
     for pv in $CT_TUNE; do
         p=${pv%%:*}; v=${pv#*:}
         before=$(cat "$ZFS_PARAMS/$p" 2>/dev/null) || rig_error "no ZFS module parameter $p"
+        zfs_tune "$p" "$v"
+        [ "$(cat "$ZFS_PARAMS/$p")" = "$v" ] || rig_error "$p reads $(cat "$ZFS_PARAMS/$p") after it was set to $v"
+        printf '%s\t%s\t%s\n' "$p" "$before" "$v" >> "$CDIR/tune.txt"
+    done
+    for pv in $CT_TUNE_OPT; do
+        p=${pv%%:*}; v=${pv#*:}
+        if ! before=$(cat "$ZFS_PARAMS/$p" 2>/dev/null); then
+            printf '%s\tabsent\t-\n' "$p" >> "$CDIR/tune.txt"
+            continue
+        fi
         zfs_tune "$p" "$v"
         [ "$(cat "$ZFS_PARAMS/$p")" = "$v" ] || rig_error "$p reads $(cat "$ZFS_PARAMS/$p") after it was set to $v"
         printf '%s\t%s\t%s\n' "$p" "$before" "$v" >> "$CDIR/tune.txt"
