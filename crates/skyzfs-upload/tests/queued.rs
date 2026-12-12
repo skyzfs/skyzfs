@@ -951,3 +951,323 @@ async fn the_count_is_given_while_a_put_of_the_uploader_stalls() {
     desk.close();
     let _ = queue.join();
 }
+
+/// Ask `call` through `desk`, and answer it from `store` on the test's
+/// own thread, a turn at each yield, until the caller has its answer
+/// (at most ten seconds).
+async fn asked<T>(
+    desk: &Desk,
+    store: &mut impl Store,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    let mut call = std::pin::pin!(call);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                biased;
+                answer = &mut call => return answer,
+                () = tokio::task::yield_now() => {
+                    desk.answer(store);
+                }
+            }
+        }
+    })
+    .await
+    .expect("the call is answered")
+}
+
+/// What a [`Recording`] store was asked, with what.
+#[derive(Debug, PartialEq, Eq)]
+enum Heard {
+    Uploadable,
+    Read {
+        number: u64,
+        from: u64,
+        blocks: usize,
+    },
+    BeginSyncCopies(u64),
+    CopiesSynced(bool),
+    Release(u64),
+    NameCommitted {
+        number: u64,
+        group: u64,
+    },
+    AbandonAll,
+    BeginChangeBase(BaseChange),
+    BaseChanged(bool),
+    AllowEviction(bool),
+    CheckPending(bool),
+    Cuts,
+    ReadVolume,
+    ForgetRead,
+}
+
+/// The cut a [`Recording`] store offers.
+const OFFERED: Uploadable = Uploadable {
+    state: [0x5A; 16],
+    number: 6,
+    group: 9,
+    whole: true,
+    itself: true,
+    base: None,
+    cache: None,
+    rewound: 4,
+};
+
+/// A store that records each call it is asked, with what, and answers
+/// each with what a closed desk would not: so that a call the desk
+/// drops, or takes to another of the store's methods, or with another
+/// word, shows.
+#[derive(Default)]
+struct Recording {
+    heard: Vec<Heard>,
+}
+
+impl Recording {
+    /// What it heard since the last look.
+    fn heard(&mut self) -> Vec<Heard> {
+        std::mem::take(&mut self.heard)
+    }
+}
+
+impl Store for Recording {
+    fn uploadable(&mut self) -> Option<Uploadable> {
+        self.heard.push(Heard::Uploadable);
+        Some(OFFERED)
+    }
+
+    fn read(&mut self, number: u64, from: u64, buf: &mut Buf) -> std::io::Result<CutSlice> {
+        let blocks = buf.blocks();
+        self.heard.push(Heard::Read {
+            number,
+            from,
+            blocks,
+        });
+        Ok(CutSlice {
+            blocks: vec![number, from, blocks as u64],
+            zeroes: Vec::new(),
+            next: Some(from + 1),
+            copied: true,
+        })
+    }
+
+    fn begin_sync_copies(&mut self, number: u64) -> std::io::Result<()> {
+        self.heard.push(Heard::BeginSyncCopies(number));
+        Ok(())
+    }
+
+    fn copies_synced(&mut self, wait: bool) -> Option<std::io::Result<()>> {
+        self.heard.push(Heard::CopiesSynced(wait));
+        Some(Ok(()))
+    }
+
+    fn release(&mut self, number: u64) -> Released {
+        self.heard.push(Heard::Release(number));
+        Released::Kept
+    }
+
+    fn name_committed(&mut self, number: u64, group: u64) -> bool {
+        self.heard.push(Heard::NameCommitted { number, group });
+        true
+    }
+
+    fn abandon_all(&mut self) -> Vec<u64> {
+        self.heard.push(Heard::AbandonAll);
+        vec![3, 4]
+    }
+
+    fn cuts(&mut self) -> CutsNow {
+        self.heard.push(Heard::Cuts);
+        CutsNow::default()
+    }
+
+    fn read_volume(&mut self, _: u64, _: &mut Buf) -> std::io::Result<bool> {
+        self.heard.push(Heard::ReadVolume);
+        Err(std::io::Error::other("this store reads no volume"))
+    }
+
+    fn forget_read(&mut self, _: u64, _: u64) {
+        self.heard.push(Heard::ForgetRead);
+    }
+
+    fn begin_change_base(&mut self, change: BaseChange) -> std::io::Result<()> {
+        self.heard.push(Heard::BeginChangeBase(change));
+        Ok(())
+    }
+
+    fn base_changed(&mut self, wait: bool) -> Option<std::io::Result<()>> {
+        self.heard.push(Heard::BaseChanged(wait));
+        Some(Ok(()))
+    }
+
+    fn allow_eviction(&mut self, allowed: bool) {
+        self.heard.push(Heard::AllowEviction(allowed));
+    }
+
+    fn check_pending(&mut self, pending: bool) {
+        self.heard.push(Heard::CheckPending(pending));
+    }
+}
+
+/// Each of the uploader's calls through the desk reaches the store's
+/// method for it, once, with the caller's words, and the store's answer
+/// is what the caller gets back (the daemon's path, `Desk::answer` and
+/// `answer_from`). The driver's word that a check is to come and the
+/// eviction allowed are asked both ways, since each is a flag the store
+/// keeps: a call dropped leaves the store at its default, and no
+/// uploader's course through the desk shows that (non-blocking 1 of
+/// #257's re-review).
+///
+/// Mutants: `answer_from`'s `CheckPending` or `AllowEviction` arm
+/// drops the call, or takes it to the other's method, or with the other
+/// word; any other call dropped, or taken to another method.
+#[tokio::test]
+async fn every_call_through_the_desk_reaches_its_method_of_the_store() {
+    let desk = Desk::new(|| {});
+    let mut store = Recording::default();
+    let mut up = Queued::new(Arc::clone(&desk));
+
+    assert_eq!(
+        asked(&desk, &mut store, up.uploadable()).await,
+        Some(OFFERED)
+    );
+    assert_eq!(store.heard(), [Heard::Uploadable]);
+
+    let (buf, read) = asked(&desk, &mut store, up.read(6, 11, Buf::zeroed(3))).await;
+    assert_eq!(buf.blocks(), 3, "the buffer comes back");
+    assert_eq!(
+        read.expect("read"),
+        CutSlice {
+            blocks: vec![6, 11, 3],
+            zeroes: Vec::new(),
+            next: Some(12),
+            copied: true,
+        }
+    );
+    assert_eq!(
+        store.heard(),
+        [Heard::Read {
+            number: 6,
+            from: 11,
+            blocks: 3
+        }]
+    );
+
+    asked(&desk, &mut store, up.sync_copies(6))
+        .await
+        .expect("synced");
+    assert_eq!(
+        store.heard(),
+        [Heard::BeginSyncCopies(6), Heard::CopiesSynced(false)]
+    );
+
+    assert_eq!(
+        asked(&desk, &mut store, up.release(6)).await,
+        Released::Kept
+    );
+    assert_eq!(store.heard(), [Heard::Release(6)]);
+
+    assert!(asked(&desk, &mut store, up.name_committed(6, 9)).await);
+    assert_eq!(
+        store.heard(),
+        [Heard::NameCommitted {
+            number: 6,
+            group: 9
+        }]
+    );
+
+    assert_eq!(asked(&desk, &mut store, up.abandon_all()).await, [3, 4]);
+    assert_eq!(store.heard(), [Heard::AbandonAll]);
+
+    let change = BaseChange::Advance(ADVANCED);
+    asked(&desk, &mut store, up.change_base(change))
+        .await
+        .expect("changed");
+    assert_eq!(
+        store.heard(),
+        [Heard::BeginChangeBase(change), Heard::BaseChanged(false)]
+    );
+
+    for word in [true, false] {
+        asked(&desk, &mut store, up.allow_eviction(word)).await;
+        assert_eq!(
+            store.heard(),
+            [Heard::AllowEviction(word)],
+            "allowed {word}"
+        );
+        asked(&desk, &mut store, up.check_pending(word)).await;
+        assert_eq!(store.heard(), [Heard::CheckPending(word)], "pending {word}");
+    }
+    assert_eq!(desk.answered(), 11, "each call answered once");
+}
+
+/// The driver's word that a check is to come, and the eviction allowed,
+/// reach a `cache` volume's store through the desk (M3.8, step 5): each
+/// flag is the caller's last word, and neither call moves the other's
+/// flag. A store at its start holds both false, so each is asked true
+/// first (non-blocking 1 of #257's re-review: with the call dropped the
+/// store stays at false, and a write goes past the bound wherever
+/// eviction is not allowed).
+///
+/// Mutants: `answer_from`'s `CheckPending` or `AllowEviction` arm
+/// drops the call, or takes it to the other's method, or with the other
+/// word; `InPlace`'s `Store::check_pending` or `Store::allow_eviction`
+/// does nothing.
+#[tokio::test]
+async fn the_drivers_word_and_the_eviction_reach_a_cache_store_through_the_desk() {
+    let fx = Fixture::cache(58).await;
+    let mut store = fx.start();
+    let desk = Desk::new(|| {});
+    let mut up = Queued::new(Arc::clone(&desk));
+    let flags =
+        |store: &InPlace<SimDisk>| (store.cache_check_pending(), store.cache_eviction_allowed());
+    assert_eq!(flags(&store), (Some(false), Some(false)), "at the start");
+
+    asked(&desk, &mut store, up.check_pending(true)).await;
+    assert_eq!(flags(&store), (Some(true), Some(false)), "a check to come");
+    asked(&desk, &mut store, up.allow_eviction(true)).await;
+    assert_eq!(flags(&store), (Some(true), Some(true)), "eviction allowed");
+    asked(&desk, &mut store, up.check_pending(false)).await;
+    assert_eq!(flags(&store), (Some(false), Some(true)), "no check to come");
+    asked(&desk, &mut store, up.allow_eviction(false)).await;
+    assert_eq!(
+        flags(&store),
+        (Some(false), Some(false)),
+        "eviction stopped"
+    );
+    assert_eq!(desk.answered(), 4);
+}
+
+/// `answer_from` asked at once for a sync (of the copies, or of a base
+/// change) begins it and waits for its end, from the store's methods for
+/// it: the desk takes these two in two turns instead, so no course
+/// through the desk reaches these arms.
+///
+/// Mutants: either arm takes the other's methods, or does not wait.
+#[test]
+fn a_sync_answered_at_once_begins_it_and_waits_for_its_end() {
+    let mut store = Recording::default();
+    let synced =
+        skyzfs_upload::queued::answer_from(&mut store, skyzfs_upload::queued::Call::SyncCopies(6));
+    assert!(
+        matches!(synced, skyzfs_upload::queued::Answer::SyncCopies(Ok(()))),
+        "{synced:?}"
+    );
+    assert_eq!(
+        store.heard(),
+        [Heard::BeginSyncCopies(6), Heard::CopiesSynced(true)]
+    );
+    let change = BaseChange::Advance(ADVANCED);
+    let changed = skyzfs_upload::queued::answer_from(
+        &mut store,
+        skyzfs_upload::queued::Call::ChangeBase(change),
+    );
+    assert!(
+        matches!(changed, skyzfs_upload::queued::Answer::ChangeBase(Ok(()))),
+        "{changed:?}"
+    );
+    assert_eq!(
+        store.heard(),
+        [Heard::BeginChangeBase(change), Heard::BaseChanged(true)]
+    );
+}
