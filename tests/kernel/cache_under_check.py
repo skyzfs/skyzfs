@@ -621,7 +621,12 @@ def said_past(work):
     passes = ''
     if files.isdigit() and live.isdigit() and int(live):
         passes = f', {int(files) / int(live):.1f} passes of {live} files'
-    return f'; {PAST_SAID[past]} after {files or "?"} files{passes}'
+    when = ''
+    if work.get('past_s', '').isdigit():
+        when += f', {work["past_s"]} s after the store went down'
+    if work.get('checks', '').isdigit():
+        when += f', at the status read {work["checks"]} from the bytes on'
+    return f'; {PAST_SAID[past]} after {files or "?"} files{passes}{when}'
 
 
 def judge_pool(text):

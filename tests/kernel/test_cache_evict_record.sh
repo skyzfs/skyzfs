@@ -141,6 +141,20 @@ is "... lost.txt says why" "$(grep -c 'had not ended 4 s on' "$T/w/e/lost.txt")"
 
 is "... and the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $2 ~ /^[0-9]{13}$/' "$T/w/e/work.tsv" | wc -l)" 1
 
+# The time owes nothing to date(1): a date that prints the time as uutils'
+# date 0.9.0 to 0.12.0 does in the first 100 ms of a second (0.0691 s as
+# 691 ms) is not read, the time is bash's clock in ms, and it never goes
+# back.
+mkdir -p "$T/dbin"
+printf '#!/bin/sh\necho 1797029214691\n' > "$T/dbin/date"; chmod +x "$T/dbin/date"
+now=$( (src; PATH=$T/dbin:$PATH
+        a=$(evict_now); t=${EPOCHREALTIME/[^0-9]/}
+        prev=0; down=0
+        for _i in $(seq 1 300); do n=$(evict_now); [ "$n" -ge "$prev" ] || down=$((down + 1)); prev=$n; done
+        echo "$(( a - 10#$t / 1000 <= 0 && 10#$t / 1000 - a <= 100 )) $down $(grep -c '^[0-9]\{13\}$' <<< "$a")") )
+is "the time is bash's clock in ms, not a date that misprints it, and never goes back" "$now" "1 0 1"
+is "... and no date(1) in the course" "$(grep -c '\bdate\b *+' "$SCRIPT")" 0
+
 # The share from a status, and the wait for the first commit: a fake
 # status whose cache_since_cut falls under the share on its third read.
 share=$( (src; CDIR=$T; echo $((512 << 20)) > "$T/size.txt"

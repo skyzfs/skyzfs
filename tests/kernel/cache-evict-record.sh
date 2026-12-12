@@ -121,7 +121,11 @@ for r in $RECS; do
     [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
 done
 
-evict_now() { date +%s%3N; }
+# The time in ms since the epoch, from bash's clock and not date(1), as
+# cache-full-record.sh's full_now (#253): Ubuntu 26.04's uutils date
+# prints `%3N` with the nanoseconds' leading zeros dropped (0.0691 s as
+# 691 ms), so a poll before the writer could sort after start_ms.
+evict_now() { local t=${EPOCHREALTIME/[^0-9]/}; echo $((10#$t / 1000)); }
 # The free bytes of the file system that holds the volume's directory.
 evict_fs_free() { stat -f -c '%a %S' "$(dirname "$VOL")" | awk '{ print $1 * $2 }'; }
 # LABEL: a status into status-LABEL.txt.
