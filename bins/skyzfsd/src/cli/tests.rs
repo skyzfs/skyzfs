@@ -637,7 +637,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             kill_at: Some(KillAt::Put(3)),
             hold_in_store: None,
             kill_at_evict: None,
-            plant: None,
+            plants: Vec::new(),
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -878,7 +878,7 @@ fn the_plants_are_parsed() {
         let Ok(Command::Serve(serve)) = planted(name) else {
             panic!("{name:?}: {:?}", planted(name));
         };
-        assert_eq!(serve.hooks.plant, Some(want), "{name:?}");
+        assert_eq!(serve.hooks.plants, [want], "{name:?}");
         assert_eq!(serve.hooks.kill_at_evict, None, "{name:?}");
     }
     for bad in [
@@ -901,9 +901,162 @@ fn the_plants_are_parsed() {
             "{bad:?}"
         );
     }
-    assert_eq!(serve("serve --dir /v/a").hooks.plant, None);
-    assert!(HOOKS_USAGE
-        .contains("[--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]"));
+    assert_eq!(serve("serve --dir /v/a").hooks.plants, []);
+    assert!(HOOKS_USAGE.contains(
+        "[--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]..."
+    ));
+    // The rigs' edits of the usage (`|punch-first]` taken out, and
+    // `punch-first` on one line only) still hold.
+    assert_eq!(HOOKS_USAGE.matches("|punch-first]").count(), 1);
+    assert_eq!(
+        HOOKS_USAGE
+            .lines()
+            .filter(|line| line.contains("punch-first"))
+            .count(),
+        1
+    );
+}
+
+/// Every plant, in the order `--plant` lists them.
+const PLANTS: [Plant; 6] = [
+    Plant::HoldError,
+    Plant::NoFallback,
+    Plant::NoEvict,
+    Plant::NoWake,
+    Plant::NoStartCheck,
+    Plant::PunchFirst,
+];
+
+/// Whether `one` and `other` are a pair of [`REFUSED_PLANTS`], in either
+/// order.
+fn refused_together(one: Plant, other: Plant) -> bool {
+    REFUSED_PLANTS
+        .iter()
+        .any(|&(a, b, _)| (a, b) == (one, other) || (a, b) == (other, one))
+}
+
+/// `--plant` may be given more than once (a build with the test hooks):
+/// every pair of two plants not refused together is taken, in either
+/// order, and kept in the order given, inline (`--plant=NAME`) or not;
+/// so are three. Thirteen of the fifteen pairs are taken.
+///
+/// Mutants: the second `--plant` dropped, or given as the first;
+/// `--plant` refused twice as before.
+#[test]
+fn the_plant_may_be_given_more_than_once() {
+    let mut taken = 0;
+    for (i, &one) in PLANTS.iter().enumerate() {
+        for &other in &PLANTS[i + 1..] {
+            if refused_together(one, other) {
+                continue;
+            }
+            taken += 1;
+            for (first, second) in [(one, other), (other, one)] {
+                for line in [
+                    format!(
+                        "serve --dir /v/a --plant {} --plant {}",
+                        first.name(),
+                        second.name()
+                    ),
+                    format!(
+                        "serve --dir /v/a --plant={} --kill-at-evict punch:1 --plant {}",
+                        first.name(),
+                        second.name()
+                    ),
+                ] {
+                    assert_eq!(serve(&line).hooks.plants, [first, second], "{line}");
+                }
+            }
+        }
+    }
+    assert_eq!(taken, 13);
+    assert_eq!(
+        serve("serve --dir /v/a --plant no-wake --plant no-start-check --plant no-fallback")
+            .hooks
+            .plants,
+        [Plant::NoWake, Plant::NoStartCheck, Plant::NoFallback]
+    );
+    // Each name of a pair is still looked at.
+    assert!(matches!(
+        hooked("serve --dir /v/a --plant no-wake --plant nonsense"),
+        Err(UsageError::Value(..))
+    ));
+}
+
+/// The same plant twice is refused, naming it, inline or not, next to
+/// each other or not; another option given twice is refused as before.
+///
+/// Mutant: the refusal of the same value removed.
+#[test]
+fn the_same_plant_twice_is_refused() {
+    for plant in PLANTS {
+        let name = plant.name();
+        for line in [
+            format!("serve --dir /v/a --plant {name} --plant {name}"),
+            format!("serve --dir /v/a --plant={name} --plant {name}"),
+            format!("serve --dir /v/a --plant {name} --plant no-start-check --plant={name}"),
+        ] {
+            let got = hooked(&line);
+            assert_eq!(
+                got,
+                Err(UsageError::TwiceWith("--plant".into(), name.into())),
+                "{line}"
+            );
+            let said = got.expect_err(&line).to_string();
+            assert_eq!(said, format!("--plant {name}: given more than once"));
+        }
+    }
+    assert_eq!(
+        hooked("serve --dir /v/a --kill-at-evict mark:1 --kill-at-evict page:1"),
+        Err(UsageError::Twice("--kill-at-evict".into()))
+    );
+}
+
+/// The pairs of [`REFUSED_PLANTS`] are refused together, in either
+/// order and with a third plant, naming both and why: `hold-error` with
+/// `no-wake` (no write is ever held for `no-wake` to leave to the
+/// timer) and `no-evict` with `punch-first` (no eviction whose order
+/// could be broken). The refusal is a usage error, so exit 2.
+///
+/// Mutant: either pair taken.
+#[test]
+fn the_plants_that_change_nothing_together_are_refused() {
+    assert_eq!(
+        REFUSED_PLANTS.map(|(one, other, _)| (one, other)),
+        [
+            (Plant::HoldError, Plant::NoWake),
+            (Plant::NoEvict, Plant::PunchFirst)
+        ]
+    );
+    for (one, other, why) in [
+        (
+            "hold-error",
+            "no-wake",
+            "so no write is ever held for no-wake to leave to the timer",
+        ),
+        (
+            "no-evict",
+            "punch-first",
+            "so there is none whose punches punch-first could put before the map's pages",
+        ),
+    ] {
+        for line in [
+            format!("serve --dir /v/a --plant {one} --plant {other}"),
+            format!("serve --dir /v/a --plant {other} --plant {one}"),
+            format!("serve --dir /v/a --plant {other} --plant no-start-check --plant {one}"),
+        ] {
+            let Err(UsageError::Refused(said)) = hooked(&line) else {
+                panic!("{line}: {:?}", hooked(&line));
+            };
+            assert!(
+                said.starts_with(&format!(
+                    "--plant {one} with --plant {other}: refused together: "
+                )),
+                "{line}: {said}"
+            );
+            assert!(said.contains(why), "{line}: {said}");
+        }
+    }
 }
 
 /// The fault hooks are not in a default build: each is a usage error
@@ -939,11 +1092,20 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         );
         assert!(hooked(hook).is_ok(), "{hook}");
     }
-    // A default build refuses --plant before its name is looked at.
-    assert!(matches!(
-        plain("serve --dir /v/a --plant nonsense"),
-        Err(UsageError::TestOnly(_))
-    ));
+    // A default build refuses --plant before its name is looked at,
+    // given once or more, refused together or not.
+    for line in [
+        "serve --dir /v/a --plant nonsense",
+        "serve --dir /v/a --plant no-wake --plant no-start-check",
+        "serve --dir /v/a --plant no-wake --plant no-wake",
+        "serve --dir /v/a --plant hold-error --plant no-wake",
+    ] {
+        assert_eq!(
+            plain(line),
+            Err(UsageError::TestOnly("--plant".into())),
+            "{line}"
+        );
+    }
     // The build decides for the public entry point.
     let built = parse(args("serve --dir /v/a --commit-delay-ms 1"));
     assert_eq!(built.is_ok(), cfg!(feature = "test-hooks"));
