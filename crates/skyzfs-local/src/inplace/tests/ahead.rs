@@ -254,6 +254,78 @@ fn the_cap_test_notices_each_defect_of_the_cap() {
     }
 }
 
+/// The channel's reads ([`InPlace::read_volume`], M3.1c) ask for their
+/// own blocks only and count as no read-ahead (finding 3 of the review
+/// of #259): a channel read of a whole window, its fetch held, leaves
+/// `ahead_bytes` at 0, and a miss after it is still widened to its
+/// window (were the channel's 16 blocks counted, the miss's 15 would
+/// pass the cap of 30 and be dropped). Once the fetches end, the
+/// channel's read gives the base and the read-ahead under way is 0.
+fn the_channels_reads(mutants: u128) -> Result<(), String> {
+    let (mut store, control) = started(7003, mutants);
+    let mut done = Vec::new();
+    control.hold_block(FIRST + 1, true);
+    control.hold_block(SECOND + 1, true);
+    let mut buf = Buf::filled(WINDOW as usize, 0xEE);
+    if store
+        .read_volume(FIRST, &mut buf)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("the channel's read of absent blocks was answered at once".into());
+    }
+    let asked = control.asked();
+    if asked.last() != Some(&(FIRST, WINDOW)) {
+        return Err(format!("the channel's read asked {asked:?}"));
+    }
+    let f = figures(&store);
+    if (f.ahead_bytes, f.ahead_dropped) != (0, 0) {
+        return Err(format!("the channel's read under way: {f:?}"));
+    }
+    submit(&mut store, 1, read_op(SECOND, 1));
+    let asked = control.asked();
+    if asked.last() != Some(&(SECOND, WINDOW)) {
+        return Err(format!("the miss after the channel's read asked {asked:?}"));
+    }
+    let f = figures(&store);
+    if (f.ahead_bytes, f.ahead_dropped) != (AHEAD * BLOCK, 0) {
+        return Err(format!("the miss after the channel's read: {f:?}"));
+    }
+    control.hold_block(FIRST + 1, false);
+    control.hold_block(SECOND + 1, false);
+    if !answered(&mut store, &mut done, 1) {
+        return Err("the miss not answered once its fetch ended".into());
+    }
+    let began = Instant::now();
+    while !store
+        .read_volume(FIRST, &mut buf)
+        .map_err(|e| e.to_string())?
+    {
+        if began.elapsed() > AT_ONCE {
+            return Err("the channel's read not answered once its fetch ended".into());
+        }
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let base: Vec<u8> = (FIRST..FIRST + WINDOW).flat_map(base_of).collect();
+    if buf.to_vec() != base {
+        return Err("the channel's read read other than the base".into());
+    }
+    let f = figures(&store);
+    if (f.ahead_bytes, f.ahead_dropped) != (0, 0) {
+        return Err(format!("the end: {f:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_channels_reads_count_as_no_read_ahead() {
+    the_channels_reads(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_channels_reads_test_notices_their_blocks_counted_as_read_ahead() {
+    assert!(the_channels_reads(Mutants::CACHE_CHANNEL_AHEAD).is_err());
+}
+
 /// Set the image's share of the bound to `share`, white-box (as in the
 /// eviction's tests): the bound is the copies' bound, the state and the
 /// share, and the copies' length is their bound.

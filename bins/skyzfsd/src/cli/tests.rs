@@ -352,7 +352,8 @@ fn serve_takes_a_read_ahead_in_range() {
 /// lead's ruling on the review of #240). The help no longer bounds the
 /// read-ahead's memory by the depth, under `--depth` or in the `cache`
 /// volume's paragraph, and names the cap in both; `--depth`'s default
-/// names `zfs_vdev_max_active`.
+/// names `zfs_vdev_max_active`, its floor of 64 and its cap of 256, and
+/// the memory each tag locks (the lead's ruling on the review of #259).
 #[test]
 fn serve_takes_a_read_ahead_cap_in_range_and_the_help_names_it() {
     assert_eq!(serve("serve --dir /v/a").read_ahead_cap_mib, None);
@@ -386,13 +387,21 @@ fn serve_takes_a_read_ahead_cap_in_range_and_the_help_names_it() {
     );
     assert!(USAGE.contains("[--read-ahead-cap-mib N]"));
     let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
-    for gone in ["3 x depth", "bounds the memory of the read-ahead", "12 GiB"] {
+    for gone in [
+        "3 x depth",
+        "bounds the memory of the read-ahead",
+        "12 GiB",
+        "does not grow with the depth",
+        "1024 where it cannot be read",
+    ] {
         assert!(!help.contains(gone), "{gone}");
     }
     for named in [
         "--read-ahead-cap-mib N (1 to 16384, 256 unless given)",
         "zfs_vdev_max_active",
-        "1024 where it cannot be read",
+        "at least 64 and at most 256, and 256 where it cannot be read",
+        "about 2 MiB of memory locked per request",
+        "512 MiB at 256",
         "dropped, never waited for",
     ] {
         assert!(help.contains(named), "{named}");

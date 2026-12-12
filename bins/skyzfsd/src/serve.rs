@@ -3117,9 +3117,11 @@ mod tests {
             .expect("a volume file");
             let depth = |extra: &str, active: Option<u64>| depth_of(&serving(dir, extra), active);
             let want = |n: u16| if sized { n } else { 64 };
-            assert_eq!(depth("", Some(1000)), want(1024));
-            assert_eq!(depth("", None), want(1024));
-            assert_eq!(depth("", Some(5000)), want(4096));
+            assert_eq!(depth("", Some(1000)), want(256));
+            assert_eq!(depth("", None), want(256));
+            assert_eq!(depth("", Some(5000)), want(256));
+            assert_eq!(depth("", Some(100)), want(128));
+            assert_eq!(depth("", Some(8)), 64);
             assert_eq!(depth("--depth 16", Some(1000)), 16);
             assert_eq!(depth("--depth 4096", None), 4096);
         }

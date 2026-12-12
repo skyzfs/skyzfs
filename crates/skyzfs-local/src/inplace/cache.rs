@@ -1360,7 +1360,13 @@ impl<D: Dir> InPlace<D> {
             }
         }
         // The channel's read asks for its own blocks only: no read-ahead.
-        self.begin_fetches(absent, &[(first, first + count)]);
+        let own = if self.mutants.has(Mutants::CACHE_CHANNEL_AHEAD) {
+            // The defect: none of its blocks is its own.
+            Vec::new()
+        } else {
+            vec![(first, first + count)]
+        };
+        self.begin_fetches(absent, &own);
         Ok(true)
     }
 

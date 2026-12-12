@@ -685,6 +685,10 @@ impl Mutants {
     /// The read-ahead under way does not fall when a fetch ends: the
     /// cap, once reached, drops every later read-ahead (M3.8, step 7).
     pub(crate) const CACHE_AHEAD_KEPT: u128 = 1 << 124;
+    /// The channel's reads (`volume_read_waits`) count their blocks as
+    /// read-ahead: they take the cap from the kernel's misses (M3.8,
+    /// step 7; finding 3 of the review of #259).
+    pub(crate) const CACHE_CHANNEL_AHEAD: u128 = 1 << 125;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0

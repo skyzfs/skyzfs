@@ -425,9 +425,12 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       request: there it is the next power of two at or above
       zfs_vdev_max_active (the most I/Os ZFS keeps in flight to one
       leaf vdev), read from /sys/module/zfs/parameters/zfs_vdev_max_active
-      at the start, at most 4096, and 1024 where it cannot be read.
-      The read-ahead's memory does not grow with the depth: it has a cap
-      of its own (--read-ahead-cap-mib, below).
+      at the start, at least 64 and at most 256, and 256 where it
+      cannot be read. The depth costs memory: each request the queue
+      takes has two buffers of 1 MiB, so about 2 MiB of memory locked
+      per request while serve runs: 128 MiB at depth 64, 512 MiB at
+      256, 8 GiB at 4096. The read-ahead has a cap of its own
+      (--read-ahead-cap-mib, below).
       SIGTERM or SIGINT stops serve in order: nothing more is taken,
       what the store holds is completed and answered, and serve ends
       with status 0. A request the store holds may wait for long (a read
