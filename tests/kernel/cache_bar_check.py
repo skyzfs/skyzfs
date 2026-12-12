@@ -42,7 +42,9 @@ The lines:
   or one before the refusal already showed a scrub in progress.
 - lifted: serve 2 (no plant), which took the device over at the bound,
   let the held writes go (#257): lifted.tsv names when no write was held
-  any more; FAILED where none.
+  any more. FAILED where serve 2 answered (its pid, cache_writes_held a
+  number) and still held writes at the limit; ERROR where it did not
+  answer or the last answer was not its own (the lead's ruling on #265).
 - scrub_run: the same command once lifted ended 0, and `zpool wait -t
   scrub` ended 0; FAILED where it was refused with no write held, ended
   another way, or the scrub had not ended BAR_SCRUB_S on; ERROR where
@@ -261,13 +263,27 @@ def judge_nothing_run(f, held):
 # --- The pass-through. ---
 
 def judge_lifted(f):
-    t = f.tsv('lifted.tsv')
+    """lifted: FAILED only where serve 2 was reached and answered, and still held writes at the limit (a
+    verdict against the daemon); ERROR where serve 2 did not answer, or the answers were not serve 2's (the
+    case was not reached: the rig's). The lead's ruling on #265."""
+    t, work = f.tsv('lifted.tsv'), f.tsv('work.tsv')
     if t is None:
         return 'lifted', 'ERROR', 'no lifted.tsv: the course did not reach the take-over\'s end'
     if (t.get('ms') or '').isdigit():
         return 'lifted', 'ok', f'no write held {t.get("seconds")} s after serve 2 took the device over'
-    return 'lifted', 'FAILED', (f'serve 2 (no plant) still held writes {t.get("seconds")} s after it took the device '
-                                'over at the bound (#257: it lets them go past the bound)')
+    pid2 = (work or {}).get('serve2_pid') or ''
+    answered, pid, held = num(t.get('answered')), t.get('pid') or '', num(t.get('held'))
+    if not pid2.isdigit():
+        return 'lifted', 'ERROR', 'no serve2_pid in work.tsv: serve 2 was not reached'
+    if not answered or held is None:
+        return 'lifted', 'ERROR', (f'serve 2 (pid {pid2}) gave no status with cache_writes_held in '
+                                   f'{t.get("seconds")} s: it did not answer, the case was not reached')
+    if pid != pid2:
+        return 'lifted', 'ERROR', (f'the last status that answered was pid {pid or "none"}\'s, not serve 2\'s '
+                                   f'({pid2}): serve 2 did not answer, the case was not reached')
+    return 'lifted', 'FAILED', (f'serve 2 (no plant, pid {pid2}) answered {answered} times and still held {held} '
+                                f'writes {t.get("seconds")} s after it took the device over at the bound (#257: it '
+                                'lets them go past the bound)')
 
 
 def judge_scrub_run(f, lifted_ok):

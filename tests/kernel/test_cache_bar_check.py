@@ -79,7 +79,7 @@ class Course:
         w('pool-after.txt', '  scan: none requested\n')
         w('pool-after.rc', '0\n')
         w('work.tsv', f'rescue_ms\t{RESCUE_MS}\nserve2_pid\t{PID2}\nwriter_rc\t0\nwriter_s\t3\n')
-        w('lifted.tsv', f'ms\t{RESCUE_MS + 5000}\nseconds\t5\n')
+        w('lifted.tsv', f'ms\t{RESCUE_MS + 5000}\nseconds\t5\nanswered\t3\npid\t{PID2}\nheld\t0\n')
         w('scrub-told.tsv', f'rc\t0\nstart_ms\t{A}\nend_ms\t{B}\nwait_rc\t0\nscrubbed_ms\t{SCRUBBED}\n')
         w('scrub-told.rc', '0\n')
         w('scrub-told.err', '')
@@ -327,13 +327,43 @@ class TheBar(CourseCase):
 
 class ThePassThrough(CourseCase):
     def test_planted_a_hold_kept_by_serve_2(self):
-        self.c.w('lifted.tsv', 'ms\tnone\nseconds\t300\n')
+        # Serve 2 reached and answering, and still holding: a verdict against the daemon.
+        self.c.w('lifted.tsv', f'ms\tnone\nseconds\t300\nanswered\t290\npid\t{PID2}\nheld\t3\n')
         self.c.w('scrub-told.rc', '13\n')
         self.c.w('scrub-told.err', REFUSAL + '\n')
         self.run_it()
         self.assertEqual(self.verdict('lifted'), 'FAILED')
         self.assertEqual(self.verdict('scrub_run'), 'ERROR')
         self.assertEqual(self.rc, 1)
+
+    def test_serve_2_that_never_answered_is_the_rigs(self):
+        for t in ('ms\tnone\nseconds\t300\nanswered\t0\npid\t\nheld\t\n',
+                  # A lifted.tsv from before the ruling: no answers recorded.
+                  'ms\tnone\nseconds\t300\n',
+                  # Serve 2's pid, but no status of it with cache_writes_held.
+                  f'ms\tnone\nseconds\t300\nanswered\t0\npid\t{PID2}\nheld\t\n'):
+            c = Course()
+            try:
+                c.w('lifted.tsv', t)
+                c.w('scrub-told.rc', '13\n')
+                c.w('scrub-told.err', REFUSAL + '\n')
+                rc, got = c.lines()
+                self.assertEqual(got['lifted'][0], 'ERROR', got['lifted'])
+                self.assertEqual(got['scrub_run'][0], 'ERROR', got['scrub_run'])
+                self.assertEqual(rc, 2, got)
+            finally:
+                c.close()
+
+    def test_an_answer_that_was_not_serve_2s_is_the_rigs(self):
+        # serve 1's status file read after the kill, still saying its held writes.
+        self.c.w('lifted.tsv', f'ms\tnone\nseconds\t300\nanswered\t290\npid\t{PID1}\nheld\t3\n')
+        self.assertLine('lifted', 'ERROR')
+
+    def test_no_serve2_pid_with_the_hold_kept_is_the_rigs(self):
+        self.c.w('lifted.tsv', f'ms\tnone\nseconds\t300\nanswered\t290\npid\t{PID2}\nheld\t3\n')
+        self.c.w('work.tsv', f'rescue_ms\t{RESCUE_MS}\n')
+        self.run_it()
+        self.assertNotEqual(self.got.get('lifted', ('ERROR',))[0], 'FAILED')
 
     def test_planted_a_refusal_with_no_write_held(self):
         self.c.w('scrub-told.rc', '13\n')

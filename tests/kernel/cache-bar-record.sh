@@ -213,19 +213,27 @@ bar_writer_end() {
 # good (cevict's evict_lost).
 bar_lost() { evict_lost; }
 # Up to BAR_LIFT_S for the status to say no write is held (lifted.tsv:
-# when, or none).
+# when, or none). With none, lifted.tsv keeps how many reads answered
+# and the last answer's pid and cache_writes_held, so that the check
+# tells serve 2 answering and still holding (a verdict) from serve 2 not
+# answering (the rig's).
 bar_lifted() {
-    local t0=$SECONDS st held
+    local t0=$SECONDS st held pid="" last="" answered=0
     while [ $((SECONDS - t0)) -lt "$BAR_LIFT_S" ]; do
         st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
         held=$(bar_key cache_writes_held <<< "$st")
+        if [ -n "$held" ]; then
+            answered=$((answered + 1)); last=$held; pid=$(bar_key pid <<< "$st")
+        fi
         if [ "$held" = 0 ]; then
-            printf 'ms\t%s\nseconds\t%s\n' "$(evict_now)" "$((SECONDS - t0))" > "$CDIR/lifted.tsv"
+            printf 'ms\t%s\nseconds\t%s\nanswered\t%s\npid\t%s\nheld\t0\n' "$(evict_now)" "$((SECONDS - t0))" \
+                "$answered" "$pid" > "$CDIR/lifted.tsv"
             return 0
         fi
         sleep 1
     done
-    printf 'ms\tnone\nseconds\t%s\n' "$((SECONDS - t0))" > "$CDIR/lifted.tsv"
+    printf 'ms\tnone\nseconds\t%s\nanswered\t%s\npid\t%s\nheld\t%s\n' "$((SECONDS - t0))" "$answered" "$pid" "$last" \
+        > "$CDIR/lifted.tsv"
 }
 # KIND (told or untold): a scrub, through the agent (told) or issued
 # directly (untold), and its end awaited; scrub-KIND.tsv says when.
