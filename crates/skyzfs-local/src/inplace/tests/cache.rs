@@ -131,6 +131,34 @@ fn content(store: &mut InPlace<SimDisk>, block: u64) -> Result<Vec<u8>, BlkError
     Ok(done.buf.expect("a buffer").to_vec())
 }
 
+/// [`content`] with a limit: `Err` when the read is not answered within
+/// `limit`, else its result.
+fn content_within(
+    store: &mut InPlace<SimDisk>,
+    block: u64,
+    limit: Duration,
+) -> Result<Result<Vec<u8>, BlkError>, String> {
+    let id = 5000 + block;
+    store
+        .submit(Request {
+            id: RequestId(id),
+            op: read_op(block, 1),
+        })
+        .map_err(|e| format!("submit: {e:?}"))?;
+    let began = std::time::Instant::now();
+    let mut done = Vec::new();
+    while !done.iter().any(|c: &Completion| c.id.0 == id) {
+        if began.elapsed() > limit {
+            return Err(format!(
+                "the read of block {block} was not answered within {limit:?}"
+            ));
+        }
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let done = done.into_iter().find(|c| c.id.0 == id).expect("answered");
+    Ok(done.result.map(|()| done.buf.expect("a buffer").to_vec()))
+}
+
 /// A volume that no write has touched reads the base: the read waits
 /// for a fetch of its absent blocks, which fills them, and the next read
 /// of them asks nothing.
@@ -269,7 +297,11 @@ fn fill_enospc(mutants: u128, io: IoMode) -> Result<(), String> {
     let disk = cache_disk(7, 0);
     let (mut store, control) = start_cache(&disk, mutants, io, BOOT, false)?;
     disk.fill_up(HOME_NAME);
-    match content(&mut store, 20) {
+    // Bounded: a fill that swallowed its ENOSPC (no `fail_reads`, the
+    // block still absent) refetches without end and never answers the
+    // read; that must end the test with an error, not spin (the review
+    // of #267).
+    match content_within(&mut store, 20, Duration::from_secs(5))? {
         Err(BlkError::Io(io::ErrorKind::StorageFull)) => {}
         other => return Err(format!("the read whose fill met ENOSPC: {other:?}")),
     }
