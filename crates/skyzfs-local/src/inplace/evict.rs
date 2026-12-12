@@ -233,6 +233,22 @@ impl EvictMutants {
     /// Whether the turn under way found a candidate is forgotten at each
     /// step: a turn walked over several steps ends as if it found none.
     pub(crate) const FOUND_RESET_EACH_STEP: u64 = 1 << 20;
+    /// No write is of the fallback: one that would go past the bound is
+    /// held by the bound instead (`serve --plant no-fallback`, step 4c).
+    pub(crate) const NO_FALLBACK: u64 = 1 << 21;
+    /// No pass ever starts (`serve --plant no-evict`, step 4c).
+    pub(crate) const NO_PASS: u64 = 1 << 22;
+    /// The punches before the map's pages are written and synced: N1's
+    /// order broken so that a kill alone, at `--kill-at-evict punch:N`,
+    /// leaves a chunk present in the map and punched in the image
+    /// (`serve --plant punch-first`, step 4c).
+    pub(crate) const PUNCH_BEFORE_PAGES: u64 = 1 << 23;
+    /// An eviction's batch is not added to the chunks evicted since the
+    /// start (the status's `cache_evicted`, step 4c).
+    pub(crate) const EVICTED_NOT_COUNTED: u64 = 1 << 24;
+    /// The passes since the start (the status's `cache_passes`, step 4c)
+    /// count each step of a pass, not each pass.
+    pub(crate) const PASSES_PER_STEP: u64 = 1 << 25;
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
@@ -528,6 +544,9 @@ impl<D: Dir> InPlace<D> {
         if used <= bound.bytes {
             return BoundCheck::Within;
         }
+        if cache.clock.mutants.has(EvictMutants::NO_FALLBACK) {
+            return BoundCheck::Held;
+        }
         let Some(since_cut) = self.since_cut(first, count) else {
             return BoundCheck::Fallback;
         };
@@ -794,6 +813,9 @@ impl<D: Dir> InPlace<D> {
             return;
         };
         let clock = &mut cache.clock;
+        if clock.mutants.has(EvictMutants::NO_PASS) {
+            return;
+        }
         if image < start {
             clock.armed = true;
         }
@@ -808,6 +830,9 @@ impl<D: Dir> InPlace<D> {
                 clock.hand = 0;
             }
             clock.begin_turn();
+        } else if clock.mutants.has(EvictMutants::PASSES_PER_STEP) {
+            // The plant: a pass counted again at each of its later steps.
+            clock.passes += 1;
         }
         clock.woken = false;
         if clock.mutants.has(EvictMutants::FOUND_RESET_EACH_STEP) {
@@ -936,6 +961,8 @@ impl<D: Dir> InPlace<D> {
         let direct = self.io.direct;
         let size = self.geometry.size_bytes();
         let punch_first = self.evict_mutants().has(EvictMutants::PUNCH_BEFORE_SYNC);
+        let punch_before_pages = self.evict_mutants().has(EvictMutants::PUNCH_BEFORE_PAGES);
+        let timer_only = self.mutants.has(super::Mutants::HELD_WOKEN_BY_TIMER_ONLY);
         let Some(cache) = &mut self.cache else {
             return;
         };
@@ -946,7 +973,9 @@ impl<D: Dir> InPlace<D> {
                 chunks.push(chunk);
             }
         }
-        cache.clock.evicted += chunks.len() as u64;
+        if !cache.clock.mutants.has(EvictMutants::EVICTED_NOT_COUNTED) {
+            cache.clock.evicted += chunks.len() as u64;
+        }
         let kill = &mut self.evict_kill;
         kill.reached(EvictPoint::Mark, |e| {
             format!(
@@ -954,7 +983,13 @@ impl<D: Dir> InPlace<D> {
                  map's pages are written"
             )
         });
-        let written = super::cache::write_pages(cache, direct);
+        let written = if punch_before_pages {
+            // The plant: the punches before the map's pages.
+            punch(&mut self.home, &chunks, size, kill)
+                .and_then(|()| super::cache::write_pages(cache, direct))
+        } else {
+            super::cache::write_pages(cache, direct)
+        };
         if written.is_ok() {
             kill.reached(EvictPoint::Page, |e| {
                 format!("eviction {e} wrote the map's pages, before the map's sync")
@@ -978,7 +1013,7 @@ impl<D: Dir> InPlace<D> {
             }
             synced
         });
-        if done.is_ok() && !punch_first {
+        if done.is_ok() && !punch_first && !punch_before_pages {
             done = punch(&mut self.home, &chunks, size, &mut self.evict_kill);
         }
         if done.is_err() {
@@ -986,7 +1021,9 @@ impl<D: Dir> InPlace<D> {
             self.settle_failed();
             return;
         }
-        self.run_held();
+        if !timer_only {
+            self.run_held();
+        }
     }
 
     /// Eviction's figures (item 2).

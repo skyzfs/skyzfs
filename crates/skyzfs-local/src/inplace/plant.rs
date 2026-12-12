@@ -1,0 +1,130 @@
+//! The test build's plants (M3.8, step 4c): `skyzfsd serve --plant
+//! NAME` changes one rule of the holds or of eviction, so that a rig
+//! can show that its check catches the change. Each plant sets one or
+//! more of the store's planted defects (`Mutants`, `EvictMutants`),
+//! which the tests plant the same way; this module
+//! only names them. In a default build it is absent: nothing can set
+//! them, and the store's checks of them read bits that are always 0.
+//!
+//! - `hold-error`: a write that a hold would take (the bound's, free
+//!   space's or ENOSPC's) fails instead, with the volume, as an ENOSPC
+//!   did before step 3 (`Mutants::HOLD_FAILS`).
+//! - `no-fallback`: no write goes past the bound: a write of the
+//!   fallback (check 4.2, and a volume that holds no cuts) is held by
+//!   the bound instead, and `cache_past_bound` stays 0
+//!   (`EvictMutants::NO_FALLBACK`). A `cache` volume only.
+//! - `no-evict`: no pass of eviction ever starts
+//!   (`EvictMutants::NO_PASS`). A `cache` volume only.
+//! - `no-wake`: the held writes are run again by the free-space timer
+//!   only, once a second while one is held: never by a release, an
+//!   `allow_cache_eviction(true)` or a pass's punch
+//!   (`Mutants::HELD_WOKEN_BY_TIMER_ONLY`). A held write still wakes a
+//!   pass, and the timer's turn still runs one.
+//! - `punch-first`: an eviction punches its chunks before the map's
+//!   pages are written and synced (N1's order broken), so that a kill
+//!   at `--kill-at-evict punch:N` leaves the chunk present in the map
+//!   and punched in the image: a block reads as zeros
+//!   (`EvictMutants::PUNCH_BEFORE_PAGES`). A `cache` volume only. With
+//!   it the kill points come as `mark`, the punches, `page`, `sync`.
+//!
+//! `skyzfsd serve` also refuses the three of a `cache` volume on one
+//! whose file records no bound: no pass runs there and no write is held
+//! by a bound, so they would change nothing. `hold-error` and `no-wake`
+//! are taken there: the free-space and ENOSPC holds, and a release's
+//! run of the held writes, are there with no bound.
+
+use super::evict::EvictMutants;
+use super::{InPlace, Mutants};
+use crate::io::Dir;
+
+/// A plant of `serve --plant NAME`: see the documentation of
+/// `inplace/plant.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plant {
+    /// `hold-error`: a hold replaced by a failure.
+    HoldError,
+    /// `no-fallback`: no write past the bound.
+    NoFallback,
+    /// `no-evict`: no pass.
+    NoEvict,
+    /// `no-wake`: the held writes run again by the timer only.
+    NoWake,
+    /// `punch-first`: the punches before the map's pages and sync.
+    PunchFirst,
+}
+
+impl Plant {
+    /// Every plant, in the order `serve --plant` names them.
+    pub const ALL: [Plant; 5] = [
+        Plant::HoldError,
+        Plant::NoFallback,
+        Plant::NoEvict,
+        Plant::NoWake,
+        Plant::PunchFirst,
+    ];
+
+    /// The plant's name, as `serve --plant` takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Plant::HoldError => "hold-error",
+            Plant::NoFallback => "no-fallback",
+            Plant::NoEvict => "no-evict",
+            Plant::NoWake => "no-wake",
+            Plant::PunchFirst => "punch-first",
+        }
+    }
+
+    /// The plant named `name`.
+    pub fn named(name: &str) -> Option<Plant> {
+        Plant::ALL.into_iter().find(|plant| plant.name() == name)
+    }
+
+    /// Whether the plant changes only a `cache` volume: it has nothing
+    /// to change on a `complete` one.
+    pub fn cache_only(self) -> bool {
+        matches!(self, Plant::NoFallback | Plant::NoEvict | Plant::PunchFirst)
+    }
+
+    /// Its bits: the store's defects and eviction's.
+    fn bits(self) -> (u128, u64) {
+        match self {
+            Plant::HoldError => (Mutants::HOLD_FAILS, 0),
+            Plant::NoFallback => (0, EvictMutants::NO_FALLBACK),
+            Plant::NoEvict => (0, EvictMutants::NO_PASS),
+            Plant::NoWake => (Mutants::HELD_WOKEN_BY_TIMER_ONLY, 0),
+            Plant::PunchFirst => (0, EvictMutants::PUNCH_BEFORE_PAGES),
+        }
+    }
+}
+
+impl<D: Dir> InPlace<D> {
+    /// Plant `plant` (`serve --plant NAME`), from now on until the store
+    /// is dropped: see the documentation of `inplace/plant.rs`. False, and nothing planted, where it would
+    /// change nothing: a plant of a `cache` volume on a `complete` one.
+    pub fn plant(&mut self, plant: Plant) -> bool {
+        let (store, eviction) = plant.bits();
+        if eviction != 0 {
+            let Some(cache) = &mut self.cache else {
+                return false;
+            };
+            cache.clock.mutants.0 |= eviction;
+        }
+        self.mutants.0 |= store;
+        true
+    }
+
+    /// The plants planted, in [`Plant::ALL`]'s order.
+    pub fn planted(&self) -> Vec<Plant> {
+        let eviction = self
+            .cache
+            .as_ref()
+            .map_or(EvictMutants::default(), |cache| cache.clock.mutants);
+        Plant::ALL
+            .into_iter()
+            .filter(|plant| {
+                let (store, evict) = plant.bits();
+                (store != 0 && self.mutants.has(store)) || (evict != 0 && eviction.has(evict))
+            })
+            .collect()
+    }
+}
