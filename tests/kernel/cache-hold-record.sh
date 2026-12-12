@@ -157,7 +157,8 @@
 #   cfloor past_before: cache_past_bound before the store went down, and
 #   past_ms: when the writer first read it above that, or none; for
 #   chold held_ms: when a write was first seen held, or none); store.tsv
-#   (down or up, the ms); back.tsv (seconds from the store's return to no
+#   (down, up_begin or up, the ms); restart.tsv (chold: stop_ms,
+#   ready_ms); back.tsv (seconds from the store's return to no
 #   overshoot, or none, and the limit);
 # - pool-status.txt, zed.txt, digests.tsv, seed-want.sha256,
 #   seed-read.sha256, seed-snap.txt, scrub.rc, scrub.out,
@@ -384,7 +385,9 @@ ch_commit_fill() {
 }
 # chold: serve 1 let go with no cut held (the export, the drain, SIGTERM),
 # serve 2 with PLANT... and a lease of CH_HOLD_LEASE_S taking the device
-# over with the store up, and up to 30 s for a status (status-s2.txt)
+# over with the store up (restart.tsv: the ms before serve 1's stop and
+# after serve 2 came ready; the polls between see no server and the check
+# does not judge them), and up to 30 s for a status (status-s2.txt)
 # with upload_state idle: its uploader has taken the lease and stepped,
 # with no cut to check, so a check is to come and eviction is not allowed
 # (it is allowed only by a check of a cut).
@@ -393,9 +396,11 @@ ch_restart() {
     export_pool
     drain s1-drain.txt idle 1
     cp "$RDIR/s1-drain.txt" "$CDIR/s1-drain.txt"
+    printf 'stop_ms\t%s\n' "$(ch_now)" > "$CDIR/restart.tsv"
     cache_stop 1
     SERVE_ARGS=("$@" --lease-ttl-s "$CH_HOLD_LEASE_S")
     serve_start 2
+    printf 'ready_ms\t%s\n' "$(ch_now)" >> "$CDIR/restart.tsv"
     for _i in $(seq 1 120); do
         ch_status s2
         grep -qx 'upload_state idle' "$CDIR/status-s2.txt" && break
@@ -479,7 +484,10 @@ ch_first_commit() {
     echo none
 }
 # down|up: object storage taken down (CUT_S3_DOWN) or brought back
-# (CUT_S3_UP; nothing where it is not down); store.tsv has the ms.
+# (CUT_S3_UP; nothing where it is not down); store.tsv has the ms each
+# step ended, and up_begin the ms before CUT_S3_UP ran: MinIO answers
+# from some time after it, before up (CUT_S3_UP waits for its health
+# check), and the check ends the outage at up_begin.
 ch_store() {
     case $1 in
     down)
@@ -487,6 +495,7 @@ ch_store() {
         bash -c "$S3_DOWN" >> "$CDIR/store.log" 2>&1 || rig_error "CUT_S3_DOWN failed: $(tail -n 2 "$CDIR/store.log")" ;;
     up)
         [ -n "$S3_IS_DOWN" ] || return 0
+        printf 'up_begin\t%s\n' "$(ch_now)" >> "$CDIR/store.tsv"
         bash -c "$S3_UP" >> "$CDIR/store.log" 2>&1 || rig_error "CUT_S3_UP failed: $(tail -n 2 "$CDIR/store.log")"
         S3_IS_DOWN="" ;;
     *) rig_error "no store step $1" ;;

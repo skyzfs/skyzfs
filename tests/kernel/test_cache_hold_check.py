@@ -129,8 +129,11 @@ class Course:
         # image and the since-cut regions; from T0 + 500 two writes held by the bound, used over it, the hold
         # growing to 730 ms; the store back at T0 + 1150; at T0 + 1300 eviction allowed, none held, the image
         # evicted to 89 % of the share.
-        self.down, self.up = T0 + 250, T0 + 1150
-        self.w('store.tsv', f'down\t{self.down}\nup\t{self.up}\n')
+        # The return began at T0 + 1100 (up_begin), MinIO answered at T0 + 1150 (up); serve 1 stopped at
+        # T0 + 20 and serve 2 ready at T0 + 60, before the first poll.
+        self.down, self.up, self.up_begin = T0 + 250, T0 + 1150, T0 + 1100
+        self.w('store.tsv', f'down\t{self.down}\nup_begin\t{self.up_begin}\nup\t{self.up}\n')
+        self.w('restart.tsv', f'stop_ms\t{T0 + 20}\nready_ms\t{T0 + 60}\n')
         over = self.share + TERM
         plan = [(self.committed, 4, {}), (self.committed, 4, {}),
                 (self.committed + 40 * MIB, 40, {'up': 'backoff'}), (self.committed + 120 * MIB, 120, {'up': 'backoff'})]
@@ -301,6 +304,64 @@ class TestHold(Base):
         self.assertEqual(self.verdict('premise'), 'ERROR')
         self.c.w('store.tsv', f'down\tnone\nup\t{self.c.up}\n')
         self.assertEqual(self.verdict('premise'), 'ERROR')
+
+    def test_the_return_is_judged_from_its_start_less_the_margin(self):
+        # Run 48975881820 (24.04 chold): MinIO answered before the up stamp (taken after its health check);
+        # a status written then said allowed, with `uploaded` risen. Row 10 (t = T0 + 1090) is past the return's
+        # start less the margin (T0 + 1000): not the outage.
+        self.edit_rows(lambda i, r: i == 10, upload_eviction='allowed', uploaded=6)
+        self.edit_rows(lambda i, r: i >= 11, uploaded=6)
+        got = self.c.judge()
+        self.assertEqual(got['premise'][0], 'ok')
+        self.assertEqual(got['since_cut_rises'][0], 'ok')
+        # With no up_begin (an older store.tsv) the window ends at up less the margin: an up stamped at
+        # T0 + 1300 takes row 10 into the outage, and both are the rig's, as the old check read run 48975881820.
+        self.c.w('store.tsv', f'down\t{self.c.down}\nup\t{T0 + 1300}\n')
+        got = self.c.judge()
+        self.assertEqual(got['premise'][0], 'ERROR')
+        self.assertEqual(got['since_cut_rises'][0], 'ERROR')
+
+    def test_the_margin_is_100_ms_and_no_more(self):
+        # Row 9 (t = T0 + 990) is more than 100 ms before the return's start: still the outage.
+        self.assertEqual(hc.RETURN_MARGIN_MS, 100)
+        self.edit_rows(lambda i, r: i == 9, upload_eviction='allowed')
+        self.assertEqual(self.verdict('premise'), 'ERROR')
+        self.edit_rows(lambda i, r: i == 9, upload_eviction='not_told')
+        self.edit_rows(lambda i, r: i >= 9, uploaded=6)
+        self.assertEqual(self.verdict('since_cut_rises'), 'ERROR')
+
+    def test_wake_counts_from_the_first_allow_after_the_returns_start(self):
+        # Allowed from row 10 (before up), a write still held at row 12, 200 ms on: FAILED; the old check took
+        # row 12 itself as the first allow and saw nothing late.
+        self.edit_rows(lambda i, r: i == 10, upload_eviction='allowed')
+        self.edit_rows(lambda i, r: i == 12, cache_writes_held=1, cache_held_oldest_ms=800)
+        self.assertEqual(self.verdict('wake'), 'FAILED')
+
+    def test_not_failed_skips_the_polls_between_the_serves_only(self):
+        # Run 48975881820: polls between serve 1's stop and serve 2's ready say waiting for a server.
+        self.edit_rows(lambda i, r: i <= 1, state='waiting for a server')
+        self.assertEqual(self.verdict('not_failed'), 'FAILED')
+        self.c.w('restart.tsv', f'stop_ms\t{T0 + 20}\nready_ms\t{T0 + 200}\n')
+        got = self.c.judge()
+        self.assertEqual(got['not_failed'][0], 'ok')
+        self.assertIn('2 polls between the serves not judged', got['not_failed'][1])
+        self.assertEqual(self.c.rc, 0)
+        # A poll of serve 2 that is not serving still fails.
+        self.edit_rows(lambda i, r: i == 5, state='failed')
+        self.assertEqual(self.verdict('not_failed'), 'FAILED')
+        # With no restart.tsv the polls between are unknown: the rig's.
+        self.c.gone('restart.tsv')
+        self.assertEqual(self.verdict('not_failed'), 'ERROR')
+
+    def test_failed_seen_skips_the_polls_between_the_serves(self):
+        # None held and the gap's polls not serving: still the rig's ERROR, not a failure's INFO.
+        self.edit_rows(lambda i, r: True, cache_hold='none', cache_writes_held=0, cache_writes_held_max=0,
+                       cache_held_oldest_ms=0)
+        for label in ('work', 'end', 'rest'):
+            self.c.edit_status(label, 'cache_writes_held_max', 0)
+        self.edit_rows(lambda i, r: i <= 1, state='waiting for a server')
+        self.c.w('restart.tsv', f'stop_ms\t{T0 + 20}\nready_ms\t{T0 + 200}\n')
+        self.assertEqual(self.verdict('held_by_bound'), 'ERROR')
 
     def test_sync_catches_a_sync_that_failed_or_was_held(self):
         self.c.w('sync.tsv', 'rc\t1\nseconds\t3\nlimit\t300\n')

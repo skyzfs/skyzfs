@@ -34,7 +34,11 @@ Both families:
   failed) is FAILED; its exit 5 (the rig's temporary file) is ERROR.
 - sync: the `zpool sync` after the writer ended 0 within its limit
   (sync.tsv): 124 (held) or any other status is FAILED.
-- not_failed: no lost.txt, and every poll and status says serving.
+- not_failed: no lost.txt, and every poll and status says serving. For
+  chold, the polls begun between serve 1's stop (less RETURN_MARGIN_MS)
+  and serve 2's ready (restart.tsv's stop_ms and ready_ms) see no server
+  (waiting for a server, run 48975881820) and are not judged; failed_seen
+  skips them too. A chold course with no restart.tsv is ERROR.
 - first_commit: before the writer, the first commit cleared the
   since-cut regions a new state names (work.tsv's first).
 - hold_words: every poll's cache_hold is `none` or `bound` (free_space
@@ -107,9 +111,20 @@ held, cache-hold-record.sh's header says why):
 - past_bound (INFO): cache_past_bound at rest.
 
 cfloor (the store down, the bound at the least; cfloornf under it). The
-outage is the window from store.tsv's down to its up; a poll is in it
-where its status was written (its t) at or after the down and at or
-before the up.
+outage is the window from store.tsv's down to its up_begin (the ms
+before CUT_S3_UP ran; its up is stamped after MinIO answered its health
+check, up to half a second later); a poll is in it where its status was
+written (its t) at or after the down and more than RETURN_MARGIN_MS
+before up_begin. The poll's ms is taken before the status command runs,
+so t is earlier than the status's real write by the command's own run
+time (about 13 ms a poll in run 48975881820, polls 113 ms apart at
+CH_POLL_S 0.1); 100 ms covers it several times over, so no status
+written after the return began counts as the outage, while an eviction
+or an upload seconds inside the outage still does. Run 48975881820 saw
+the race on 24.04 chold and 26.04 choldnw: a status written 47 and 76
+ms before the up stamp, after MinIO answered, said allowed with
+`uploaded` risen. A store.tsv without up_begin (older runs) ends the
+window at its up. The same window serves chold.
 - past_bound: cache_past_bound in a poll of the outage above its last
   read before it (work.tsv's past_before, else the last poll before the
   down): the fallback entered while the store was down. Where it does
@@ -168,6 +183,9 @@ EXPECTED = {
 # The bound's hold no longer than a pass takes: the limit, to be lowered
 # once the runs have shown the figures.
 HOLD_LIMIT_MS = 10000
+# A poll is in the outage where its status was written more than this before the return began (the module's
+# docstring, cfloor).
+RETURN_MARGIN_MS = 100
 # cache_held_oldest_ms against the real age.
 AGE_SLACK_MS = 5000
 # Well under the free-space timer's second: a held write still held this
@@ -250,6 +268,23 @@ class Facts:
             return None
         return dict(ln.split('\t', 1) for ln in t.splitlines() if '\t' in ln)
 
+    def up_begin(self):
+        """store.tsv's up_begin (the ms before CUT_S3_UP ran) after the first down, else its up, else None."""
+        down, up = self.store()
+        if down is None:
+            return None
+        for ln in (self.text('store.tsv') or '').splitlines():
+            f = ln.split('\t')
+            if len(f) == 2 and f[0] == 'up_begin' and f[1].isdigit() and int(f[1]) >= down:
+                return int(f[1])
+        return up
+
+    def restart(self):
+        """restart.tsv -> (stop_ms, ready_ms): serve 1's stop and serve 2's ready (chold), None where absent."""
+        r = self.table('restart.tsv') or {}
+        a, b = number(r.get('stop_ms')), number(r.get('ready_ms'))
+        return (a, b) if a is not None and b is not None else None
+
     def store(self):
         """store.tsv -> (down ms or None, up ms or None): the first down and the up after it."""
         t = self.text('store.tsv') or ''
@@ -278,10 +313,10 @@ def share_of(bound, state, size):
 
 
 def failed_seen(rows, f):
-    """Whether the volume failed: lost.txt, or a poll or status not serving."""
+    """Whether the volume failed: lost.txt, or a poll (not between chold's serves) or status not serving."""
     if f.text('lost.txt') is not None:
         return True
-    if any(r['state'] != 'serving' for r in rows):
+    if any(r['state'] != 'serving' for r in served(rows, f)):
         return True
     return any((f.status(x) or {}).get('state', 'serving') != 'serving' for x in ('work', 'rest'))
 
@@ -312,12 +347,24 @@ def waiting(key, missing):
 
 
 def window(rows, f):
-    """The polls of the outage (written at or after store.tsv's down, at or before its up), or None where the
-    store never went down."""
-    down, up = f.store()
+    """The polls of the outage (written at or after store.tsv's down and more than RETURN_MARGIN_MS before its
+    up_begin), or None where the store never went down."""
+    down, _ = f.store()
     if down is None:
         return None
-    return [r for r in rows if r['t'] >= down and (up is None or r['t'] <= up)]
+    end = f.up_begin()
+    return [r for r in rows if r['t'] >= down and (end is None or r['t'] < end - RETURN_MARGIN_MS)]
+
+
+def served(rows, f):
+    """The polls not between chold's serve 1 stop and serve 2 ready (restart.tsv): those see no server. By the
+    poll's own ms (taken before its status command ran), not its t: a status that says waiting for a server
+    carries the age of serve 1's last write, from before the stop. A poll begun up to RETURN_MARGIN_MS before the
+    stop may read after it (the command's run time)."""
+    gap = f.restart()
+    if gap is None:
+        return rows
+    return [r for r in rows if not gap[0] - RETURN_MARGIN_MS <= r['ms'] <= gap[1]]
 
 
 # --- At the start. ---
@@ -462,18 +509,23 @@ def judge_overshoot_rest(f):
     return 'overshoot_rest', 'ok', ', '.join(said)
 
 
-def judge_not_failed(rows, f):
+def judge_not_failed(rows, f, family):
     lost = f.text('lost.txt')
     if lost is not None:
         return 'not_failed', 'FAILED', cc.flat(lost)
-    bad = [f'poll {r["ms"]}: {r["state"]}' for r in rows if r['state'] != 'serving']
+    if family == 'hold' and f.restart() is None:
+        return 'not_failed', 'ERROR', 'no restart.tsv (serve 1\'s stop and serve 2\'s ready): the polls between are unknown'
+    judged = served(rows, f)
+    bad = [f'poll {r["ms"]}: {r["state"]}' for r in judged if r['state'] != 'serving']
     for label in ('s0', 'work', 'rest'):
         st = f.status(label)
         if st is not None and st.get('state') != 'serving':
             bad.append(f'{label}: {st.get("state", "no state")}')
     if bad:
         return 'not_failed', 'FAILED', '; '.join(bad[:6])
-    return 'not_failed', 'ok', f'serving in {len(rows)} polls and the statuses'
+    return 'not_failed', 'ok', (f'serving in {len(judged)} polls and the statuses'
+                                + (f' ({len(rows) - len(judged)} polls between the serves not judged)'
+                                   if len(judged) < len(rows) else ''))
 
 
 def judge_first_commit(work):
@@ -503,8 +555,8 @@ def judge_hold_words(rows):
     words = [(r['ms'], r.get('cache_hold')) for r in rows]
     other = [(ms, w) for ms, w in words if w not in WORDS_OK]
     if not other:
-        return 'hold_words', 'ok', f'{len(rows)} polls: ' + ', '.join(f'{w} {sum(1 for _, x in words if x == w)}'
-                                                                     for w in WORDS_OK)
+        counts = ', '.join(f'{w} {sum(1 for _, x in words if x == w)}' for w in WORDS_OK)
+        return 'hold_words', 'ok', f'{len(rows)} polls: {counts}'
     space = [(ms, w) for ms, w in other if w in WORDS_SPACE]
     short = fs_short(rows)
     if space and len(space) == len(other) and short:
@@ -723,7 +775,9 @@ def judge_wake(rows, f):
     _, up = f.store()
     if up is None:
         return 'wake', 'ERROR', 'store.tsv says the store never came back'
-    first = next((r for r in rows if r['t'] >= up and r.get('upload_eviction') == 'allowed'), None)
+    # From the return's start (up_begin, less the window's margin): MinIO may answer before up is stamped.
+    begin = f.up_begin() - RETURN_MARGIN_MS
+    first = next((r for r in rows if r['t'] >= begin and r.get('upload_eviction') == 'allowed'), None)
     if first is None:
         return 'wake', 'ERROR', ('no poll after the store\'s return says upload_eviction allowed: the uploader\'s check '
                                  'that lets the held writes go never came')
@@ -734,7 +788,7 @@ def judge_wake(rows, f):
         return 'wake', 'FAILED', (f'{len(late)} polls with eviction allowed and a write held {WAKE_MS} ms or more after '
                                   f'the first that said allowed (at {first["ms"]}): not let go at the allow or the punch '
                                   'that makes room: ' + ' '.join(f'{r["ms"]}:+{r["t"] - ta}' for r in late[:6]))
-    return 'wake', 'ok', (f'eviction allowed from {first["ms"]}, {ta - up} ms after the store\'s return; '
+    return 'wake', 'ok', (f'eviction allowed from {first["ms"]}, {ta - up} ms from the store\'s return (up); '
                           f'{len(held)} polls with it allowed saw a write held, none {WAKE_MS} ms on')
 
 
@@ -860,7 +914,7 @@ def judge_since_cut_rises(rows, f, bound, size):
             if number(r['cache_since_cut']) < number(a['cache_since_cut'])]
     first, last = number(have[0]['cache_since_cut']), number(have[-1]['cache_since_cut'])
     if fell:
-        return 'since_cut_rises', 'FAILED', (f'cache_since_cut fell with nothing committed: '
+        return 'since_cut_rises', 'FAILED', ('cache_since_cut fell with nothing committed: '
                                              + ' '.join(f'{ms}:{a}>{b}' for ms, a, b in fell[:4]))
     above = sum(1 for r in have if counted(r) and number(r['cache_since_cut']) > share_of(bound, counted(r)[2], size))
     return 'since_cut_rises', 'ok', (f'{len(have)} polls with the store down, from {first} to {last}, never falling; '
@@ -903,8 +957,8 @@ def judge_recovery(rows, f, bound):
         return 'recovery', 'ok', (f'no poll saw it, back.tsv: no overshoot {sec} s after the store\'s return '
                                   f'(limit {limit} ms)')
     return 'recovery', 'FAILED', (f'no poll with cache_overshoot 0, used at or under the bound and no write held '
-                                  f'within {limit} ms of the store\'s return; back.tsv: {b.get("seconds", "missing")} s (its own limit '
-                                  f'{b.get("limit", "missing")} s)')
+                                  f'within {limit} ms of the store\'s return; back.tsv: {b.get("seconds", "missing")} s '
+                                  f'(its own limit {b.get("limit", "missing")} s)')
 
 
 def info_backoff(rows, f, bound):
@@ -1024,7 +1078,7 @@ def judge_pins(f, rep, name):
     lost = f.text('lost.txt') is not None
     rep.put(*judge_workload(work, family))
     rep.put(*judge_sync(f))
-    rep.put(*judge_not_failed(rows, f))
+    rep.put(*judge_not_failed(rows, f, family))
     rep.put(*judge_first_commit(work))
     rep.put(*judge_hold_words(rows))
     rep.put(*judge_hold_held(rows))

@@ -165,8 +165,8 @@ restart_with() { # IDLE-FROM
     (src; CDIR=$T/s2/h; RDIR=$T/s2; NAME=chold
      export_pool() { echo export >> "$T/s2/calls"; }
      drain() { echo "drain $*" >> "$T/s2/calls"; echo "seconds 1" > "$RDIR/$1"; }
-     cache_stop() { echo "stop $1" >> "$T/s2/calls"; }
-     serve_start() { echo "serve $1 ${SERVE_ARGS[*]}" >> "$T/s2/calls"; }
+     cache_stop() { echo "stop $1 [$(cut -f1 "$CDIR/restart.tsv" 2>/dev/null | tr '\n' ' ')]" >> "$T/s2/calls"; }
+     serve_start() { echo "serve $1 ${SERVE_ARGS[*]} [$(cut -f1 "$CDIR/restart.tsv" 2>/dev/null | tr '\n' ' ')]" >> "$T/s2/calls"; }
      sleep() { :; }
      eval "ch_status() { echo status >> '$T/s2/calls'; n=\$(grep -c status '$T/s2/calls')
          if [ \"\$n\" -ge $1 ]; then echo 'upload_state idle' > \"\$CDIR/status-\$1.txt\"; else echo 'upload_state reading' > \"\$CDIR/status-\$1.txt\"; fi; }"
@@ -174,11 +174,13 @@ restart_with() { # IDLE-FROM
     printf '%s|%s\n' "$(tr '\n' ' ' < "$T/s2/calls" | sed 's/\(status \)\{2,\}/statuses /')" "$(head -n 1 "$T/s2/h/s1-drain.txt" 2>/dev/null)"
 }
 is "serve 2: serve 1's pool exported and drained with no cut held, stopped, serve 2 with the plant and the lease, its uploader idle" \
-    "$(restart_with 3)" "export drain s1-drain.txt idle 1 stop 1 serve 2 --plant no-wake --lease-ttl-s 600 statuses |seconds 1"
+    "$(restart_with 3)" "export drain s1-drain.txt idle 1 stop 1 [stop_ms ] serve 2 --plant no-wake --lease-ttl-s 600 [stop_ms ] statuses |seconds 1"
+is "... restart.tsv: the ms before serve 1's stop and after serve 2 came ready" \
+    "$(awk -F'\t' '$2 ~ /^[0-9]{13}$/ { printf "%s ", $1; v[NR] = $2 } END { print (v[2] >= v[1]) }' "$T/s2/h/restart.tsv")" "stop_ms ready_ms 1"
 is "... the first idle status ends the wait" "$(restart_with 1 | cut -d'|' -f1)" \
-    "export drain s1-drain.txt idle 1 stop 1 serve 2 --plant no-wake --lease-ttl-s 600 status "
+    "export drain s1-drain.txt idle 1 stop 1 [stop_ms ] serve 2 --plant no-wake --lease-ttl-s 600 [stop_ms ] status "
 is "... and none in 120 reads leaves it to the check" "$(restart_with 999 | cut -d'|' -f1)" \
-    "export drain s1-drain.txt idle 1 stop 1 serve 2 --plant no-wake --lease-ttl-s 600 statuses "
+    "export drain s1-drain.txt idle 1 stop 1 [stop_ms ] serve 2 --plant no-wake --lease-ttl-s 600 [stop_ms ] statuses "
 
 # The bytes to write (ch_want): the bound less the state and the image,
 # CH_OVER_MB more, in whole files; the rig's error past the share. Size
@@ -224,6 +226,19 @@ is "... no first commit: a verdict, and on" "$(hold_with none | cut -d'|' -f1)" 
     "verdict first_commit fill restart --plant hold-error want store down import work hold 77 none "
 is "chold's volume: CH_HOLD_VDEV_MB, 1536 MiB unless given, set by record()" \
     "$( (src; echo "$CH_HOLD_VDEV_MB") ) $(grep -c '^        chold|choldhe|choldnw) VDEV_MB=\$CH_HOLD_VDEV_MB ;;$' "$CUT")" "1536 1"
+
+# The store's steps: up_begin stamped before CUT_S3_UP runs, up after it.
+store_with() {
+    rm -rf "${T:?}/sw"; mkdir -p "$T/sw"
+    (src; CDIR=$T/sw
+     rig_error() { echo rig_error; exit 2; }
+     S3_DOWN="echo down >> '$T/sw/calls'"
+     S3_UP="echo \"up \$(cut -f1 '$T/sw/store.tsv' | tr '\n' ' ')\" >> '$T/sw/calls'"
+     ch_store down; ch_store up; ch_store up)
+    printf '%s|%s\n' "$(tr '\n' ' ' < "$T/sw/calls")" "$(awk -F'\t' '$2 ~ /^[0-9]{13}$/ { printf "%s ", $1 }' "$T/sw/store.tsv")"
+}
+is "the store: down, then up_begin before CUT_S3_UP runs and up after it; up again does nothing" \
+    "$(store_with)" "down up down up_begin  |down up_begin up "
 
 # The time owes nothing to date(1) (#253).
 mkdir -p "$T/dbin"
