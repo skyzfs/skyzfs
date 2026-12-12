@@ -34,6 +34,14 @@
 //! - [`Ops::add_log`]: `zpool add POOL log DEVICE`, without `-f`: a
 //!   device that holds a label or a file system is refused by ZFS, and
 //!   a person decides.
+//! - [`Ops::status`]: no command; the clone's
+//!   daemon's status file ([`crate::hold::STATUS`]) in the volume's
+//!   directory under the run directory
+//!   ([`skyzfs_control::volume_run_dir`] of `WORK/vol`), read as the
+//!   agent reads its own volume's ([`crate::hold::read`]), just before
+//!   `zpool add`, which is barred while a write is held (M3.8, step 6).
+//!   The undo's `zpool labelclear` is not barred: it is not among the
+//!   commands of M3.8a, and it takes no imported pool's config lock.
 //! - [`Ops::inherit`]: `zfs inherit -S PROP DATASET`, back to a value
 //!   received with a send, or else inherited or the default (design
 //!   §5.4). Plain `zfs inherit` would hide a received value, and it
@@ -1476,6 +1484,10 @@ impl<H: Host> Ops for System<H> {
         self.must("zpool", &args, limit).map(drop)
     }
 
+    fn status(&mut self) -> io::Result<Option<crate::hold::Shown>> {
+        System::status(self)
+    }
+
     fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error> {
         let limit = self.change_limit();
         self.must("zpool", &["add", pool, "log", device], limit)
@@ -1859,6 +1871,19 @@ impl<H: Host> System<H> {
         pids.into_iter()
             .filter(|pid| fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| serves(&c, &vol)))
             .collect()
+    }
+
+    /// The status of the work directory's volume's daemon
+    /// ([`crate::hold::STATUS`] in the volume's directory under the run
+    /// directory, [`skyzfs_control::volume_run_dir`]): none where the
+    /// volume's directory is not there (no daemon serves it).
+    fn status(&mut self) -> io::Result<Option<crate::hold::Shown>> {
+        let dir = match skyzfs_control::volume_run_dir(&self.setup.run_dir, &self.setup.volume()) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        crate::hold::read(&mut self.host, &dir.join(crate::hold::STATUS))
     }
 
     /// Whether a process holds the lock of the work directory's volume.

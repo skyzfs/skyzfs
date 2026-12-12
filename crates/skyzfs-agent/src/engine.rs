@@ -225,6 +225,14 @@ pub trait Daemon {
     /// none, or it is of another boot. A file there that is not a whole
     /// note is [`Noted::NotWhole`]. An error is one of reading it.
     fn failure(&mut self) -> io::Result<Option<Noted>>;
+    /// What the daemon's status says of its holds ([`crate::hold`];
+    /// M3.8, step 6): `None` where there is no status, or one of a
+    /// version before the holds; an error where the file is there and
+    /// not read. A daemon that reads no status (the tests' that hold
+    /// nothing) shows none.
+    fn status(&mut self) -> io::Result<Option<crate::hold::Shown>> {
+        Ok(None)
+    }
 }
 
 /// A failure note of this boot, as [`Daemon::failure`] reads it (M2.7c).
@@ -472,6 +480,10 @@ pub enum Error {
     /// agent's directory (a mistyped `--dir`), and nothing is released
     /// (L4 of #149's review).
     Unmarked(Vec<String>),
+    /// A person's command barred while the volume's daemon holds a
+    /// write, or its status cannot be read ([`admin::person`]; M3.8):
+    /// nothing was run. Why, in words.
+    Held(String),
 }
 
 impl fmt::Display for Error {
@@ -497,6 +509,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "the record's directory: {e}"),
             Error::Unsettled(names) => write!(f, "still under way: {}", names.join(" ")),
             Error::NotUnderWay(name) => write!(f, "no publish {name} is under way"),
+            Error::Held(why) => write!(f, "{why}"),
             Error::Unmarked(names) => write!(
                 f,
                 "the record's directory holds no agent's marker (`{}`), so it may not be \
@@ -698,6 +711,11 @@ pub struct Agent<Z, D, K, C> {
     /// Retention's settings and what it told in this process
     /// ([`Agent::retain`]).
     retention: retain::Retention,
+    /// What the scrub's pass-through told in this process
+    /// ([`Agent::tend`]). Kept across [`Agent::restart`].
+    tending: admin::Tending,
+    /// The period of the agent's own scrub ([`Agent::with_scrub_every`]).
+    scrub_every: Option<Duration>,
 }
 
 impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
@@ -744,6 +762,8 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
             moved: None,
             watch: None,
             retention: retain::Retention::default(),
+            tending: admin::Tending::default(),
+            scrub_every: None,
         })
     }
 
@@ -844,6 +864,18 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
     pub fn with_assist_after(mut self, assist_after: Duration) -> Self {
         self.assist_after = assist_after;
         self
+    }
+
+    /// Scrub a pool on a `cache` volume at most every `every`
+    /// (`run --scrub-every-s`; [`Agent::tend`]).
+    pub fn with_scrub_every(mut self, every: Duration) -> Self {
+        self.scrub_every = Some(every);
+        self
+    }
+
+    /// The period of the agent's own scrub; `None` for none.
+    pub fn scrub_every(&self) -> Option<Duration> {
+        self.scrub_every
     }
 
     /// The volume's id.
@@ -2244,7 +2276,8 @@ fn may_pend(answer: &Reply) -> bool {
         | Reply::Retired
         | Reply::Gone
         | Reply::Data(_)
-        | Reply::Volume(_) => true,
+        | Reply::Volume(_)
+        | Reply::Scrub(_) => true,
     }
 }
 
@@ -2305,6 +2338,8 @@ fn minor(dev: u64) -> u64 {
     ((dev >> 12) & 0xffff_ff00) | (dev & 0x0000_00ff)
 }
 
+pub mod admin;
+pub use admin::{Periodic, Scrubbed, Tended, HOLD_EVERY};
 mod lost;
 pub use lost::{
     Failed, Note, Step, Verdict, LOOK_EVERY, LOOK_MAX, NOTE_EVERY, QUICK_RETRIES, QUICK_RETRY,
