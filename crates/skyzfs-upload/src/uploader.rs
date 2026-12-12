@@ -635,6 +635,14 @@ where
         if self.publishing().stopped() {
             self.refuse_retires();
         }
+        // The lease lost, whether a renewal or the fence found it: no
+        // check of a held cut will come from this instance, so the store
+        // holds no write over the bound for one (M3.8, step 5).
+        if matches!(self.state, State::LeaseLost { .. }) {
+            if let Some(driver) = self.driver.as_mut() {
+                driver.no_check_to_come().await;
+            }
+        }
         wait
     }
 

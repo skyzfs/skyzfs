@@ -698,6 +698,10 @@ impl Local for Racing {
     async fn allow_eviction(&mut self, allowed: bool) {
         Local::allow_eviction(&mut self.store, allowed).await
     }
+
+    async fn check_pending(&mut self, pending: bool) {
+        Local::check_pending(&mut self.store, pending).await
+    }
 }
 
 /// The blocks of data cut 2 holds in [`committed_unheard`]: more than the

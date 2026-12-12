@@ -675,6 +675,10 @@ impl<L: Local> Local for KillLocal<L> {
     async fn allow_eviction(&mut self, allowed: bool) {
         self.inner.allow_eviction(allowed).await
     }
+
+    async fn check_pending(&mut self, pending: bool) {
+        self.inner.check_pending(pending).await
+    }
 }
 
 /// Which PUTs a [`KillStore`] counts.
@@ -1070,6 +1074,10 @@ impl<L: Local> Local for BaseLocal<L> {
 
     async fn allow_eviction(&mut self, allowed: bool) {
         self.inner.allow_eviction(allowed).await
+    }
+
+    async fn check_pending(&mut self, pending: bool) {
+        self.inner.check_pending(pending).await
     }
 }
 

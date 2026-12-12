@@ -3051,8 +3051,10 @@ fn a_cache_write_under_the_reserve_is_held_and_one_of_the_fallback_goes_into_it(
 /// bound and under the reserve, a write of an absent block whose region
 /// is not named yet counts that region with the regions named since the
 /// cut; where they come to just over the share it is of the fallback
-/// and goes on, and where they come to the share or just under it, it
-/// is held for free space. The bound puts the share where each case
+/// and goes on into the reserve, and where they come to the share or
+/// just under it, it is held by the bound (eviction allowed: with none
+/// allowed and no cut held, no check would come, and it would go on
+/// past the bound and into the reserve too, M3.8 step 5). The bound puts the share where each case
 /// needs it; the copies' length is set over the bound, as copies of a
 /// volume larger than these tests' would make it, and the intent map
 /// names region 0 alone, as after a cut committed with nothing changed
@@ -3064,6 +3066,7 @@ fn fallback_edge(mutants: u128) -> Result<(), String> {
         let (disk, mut store) = bounded_cut_cache(107, bound, mutants);
         let intent = store.intent.as_mut().expect("holds cuts");
         intent.map.clear(|first, _| first == 0);
+        store.allow_cache_eviction(true);
         (disk, store)
     };
     let figures = |store: &InPlace<SimDisk>| {
@@ -3102,9 +3105,10 @@ fn fallback_edge(mutants: u128) -> Result<(), String> {
             Some(c) => return Err(format!("the write failed: {:?}", c.result)),
             None => true,
         };
-        if held != held_expected {
+        let hold = store.space_figures().hold;
+        if held != held_expected || (held && hold != Some(Hold::Bound)) {
             return Err(format!(
-                "share {share}, since-cut regions {since_cut}: held {held}"
+                "share {share}, since-cut regions {since_cut}: held {held}, {hold:?}"
             ));
         }
     }
