@@ -7,6 +7,11 @@
 //! ([`EvictMutants`]). The test build's kill points (step 4b, `serve
 //! --kill-at-evict`) each fire once, at their operation of the Nth
 //! eviction or punch, and a start after the kill keeps every block.
+//! Step 5 adds the bound's hold let go by a release, a half-written group
+//! over the share completed by the fallback, the writes after a
+//! mismatch (point 9), and, with eviction not allowed and no cut held
+//! (no check to come), writes past the bound and a release that lets a
+//! held write go so.
 //!
 //! The tests' volume is 8 MiB, eight chunks: chunks 0 and 7 hold the
 //! labels, and chunks 1 to 6 each have their first 64 blocks written
@@ -819,13 +824,14 @@ fn answered(store: &mut InPlace<SimDisk>, done: &mut Vec<Completion>, id: u64) -
     true
 }
 
-/// The bound's hold (point 4, check 4.3): the image just under 95 % of
-/// its share and no pass on, a write of 128 new blocks of chunk 6 would
+/// The bound's hold (point 4, check 4.3): cut 2 held for upload and
+/// the driver's check of it to come, the image just under 95 % of its
+/// share and no pass on, a write of 128 new blocks of chunk 6 would
 /// take used past the bound, and its two regions are within the share.
 /// With eviction allowed it is held, wakes a pass, and goes on at the
 /// punch that makes room. While eviction is not allowed it stays held,
-/// shown as the bound's, through the timer's turns, and goes on once it
-/// is allowed.
+/// shown as the bound's, through the timer's turns, for the uploader's
+/// check of cut 2 is to come, and goes on once it is allowed.
 fn bound_hold(ev: u64) -> Result<(), String> {
     let mut done = Vec::new();
     for allowed in [true, false] {
@@ -833,6 +839,8 @@ fn bound_hold(ev: u64) -> Result<(), String> {
         if allowed {
             store.allow_cache_eviction(true);
         }
+        super::cuts::group(&mut store, 10, 8, 80);
+        store.uploader_check_pending(true);
         let share = image(&store) + COUNTED / 2;
         set_share(&mut store, share);
         store.clock_mut().expect("a cache volume").stop_unarmed();
@@ -885,6 +893,256 @@ fn a_write_held_by_the_bound_wakes_a_pass_and_goes_on_at_its_punch() {
 #[test]
 fn the_bound_test_notices_a_held_write_that_wakes_no_pass() {
     assert!(bound_hold(EvictMutants::HELD_WRITE_NO_WAKE).is_err());
+}
+
+#[test]
+fn the_bound_test_notices_a_write_past_the_bound_with_a_check_to_come() {
+    assert!(bound_hold(EvictMutants::CUT_HELD_PAST_BOUND).is_err());
+}
+
+/// The bound's hold with a cut held and the driver's word on its check
+/// (point 4, check 4.3, and point 6; the lead's ruling on #257's
+/// re-review, B1): eviction not allowed and cut 2 held throughout, as
+/// on a `cache` volume whose head does not descend from its base. From
+/// the start until the driver says a check is to come, a write that the
+/// bound would hold goes past the bound. Once it says so, the next is
+/// held by the bound, through the timer's turns. When the driver rests
+/// for good (its check found head not descending from the base,
+/// `Step::NoDescent`), it says no check is to come: the held write goes
+/// on past the bound at once, with no timer turn, and cut 2 stays held.
+fn bound_with_no_check_pending(ev: u64) -> Result<(), String> {
+    let (mut rig, mut store, _control) = committed(731, ev);
+    super::cuts::group(&mut store, 10, 8, 80);
+    if store.held_cuts().is_empty() || store.cache_check_pending() != Some(false) {
+        return Err(format!(
+            "at the start: {:?}, {:?}",
+            store.held_cuts(),
+            store.cache_check_pending()
+        ));
+    }
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.clock_mut().expect("a cache volume").stop_unarmed();
+    if !write_answered(&mut rig, &mut store, 1, (6 * CHUNK + 64, 128), 0x66)? {
+        return Err(format!(
+            "held before the driver said a check is to come: {:?}",
+            store.space_figures()
+        ));
+    }
+    if store.evict_figures().past_bound != 1 {
+        return Err(format!("not past the bound: {:?}", store.evict_figures()));
+    }
+    // The share again just above the image, which write 1 grew.
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.uploader_check_pending(true);
+    let first = 5 * CHUNK + 64;
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(2),
+            op: write_op(first, 128, 0x55),
+        })
+        .expect("submitted");
+    for _ in 0..3 {
+        store.space_timer();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let f = store.space_figures();
+    if (f.hold, f.writes_held) != (Some(Hold::Bound), 1) || !done.is_empty() {
+        return Err(format!("not held with a check to come: {f:?}, {done:?}"));
+    }
+    // The driver's check: head does not descend from the base.
+    store.allow_cache_eviction(false);
+    store.uploader_check_pending(false);
+    if !answered(&mut store, &mut done, 2) || done.iter().any(|c| c.result.is_err()) {
+        return Err(format!(
+            "no check to come let the held write not go: {:?}, {done:?}",
+            store.space_figures()
+        ));
+    }
+    for block in first..first + 128 {
+        rig.model.insert(block, 0x55);
+    }
+    let e = store.evict_figures();
+    if e.past_bound != 2 || e.evicted != 0 || store.held_cuts().is_empty() {
+        return Err(format!("{e:?}, {:?}", store.held_cuts()));
+    }
+    rig.check(&mut store, "no check pending")
+}
+
+#[test]
+fn with_a_cut_held_and_no_check_to_come_a_write_goes_past_the_bound() {
+    bound_with_no_check_pending(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_no_check_pending_test_notices_each_defect_of_the_rule() {
+    for ev in [
+        EvictMutants::UNPENDING_HELD,
+        EvictMutants::CUT_HELD_PAST_BOUND,
+        EvictMutants::UNPENDING_NO_RERUN,
+    ] {
+        assert!(
+            bound_with_no_check_pending(ev).is_err(),
+            "mutant {ev:#x} not noticed"
+        );
+    }
+}
+
+/// The bound's hold with no check to come (point 4, check 4.3, and
+/// point 6; the lead's ruling on #257's review): eviction not allowed
+/// and no cut held, as at a start with none, or after the uploader let
+/// go a cut whose commit does not descend from the base. Nothing can
+/// free space and no check of the uploader will come, so a write that
+/// the bound would hold goes on past the bound as the fallback's, with
+/// no timer turn: the fallback entered once and said, the overshoot
+/// shown, no write held by the bound. Under the reserve the next goes
+/// on into it, as the fallback's (Q2; the lead's ruling on #257's
+/// re-review, B2): its group can finish. ENOSPC's hold still stops
+/// such a write.
+fn bound_with_no_cut(ev: u64) -> Result<(), String> {
+    let (mut rig, mut store, _control) = committed(711, ev);
+    if !store.held_cuts().is_empty() {
+        return Err("a cut held".into());
+    }
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.clock_mut().expect("a cache volume").stop_unarmed();
+    if !write_answered(&mut rig, &mut store, 1, (6 * CHUNK + 64, 128), 0x66)? {
+        return Err(format!(
+            "held with no check to come: {:?}, {:?}",
+            store.space_figures(),
+            store.evict_figures()
+        ));
+    }
+    let said = store.take_hold_said().ok_or("no line past the bound")?;
+    if !said.contains("past the bound") || !said.contains("no cut is held") {
+        return Err(format!("the line: {said}"));
+    }
+    let figures = store.cache_figures().expect("a cache volume");
+    let f = store.space_figures();
+    if store.evict_figures().past_bound != 1
+        || figures.past_bound != 1
+        || figures.overshoot == 0
+        || f.writes_held_max != 0
+        || store.evict_figures().evicted != 0
+    {
+        return Err(format!(
+            "past the bound: {figures:?}, {f:?}, {:?}",
+            store.evict_figures()
+        ));
+    }
+    // Under the reserve it goes on into it: its group can finish.
+    store.set_dirty_data_max(Some(1 << 20));
+    rig.disk.set_free(Some(0));
+    store.space_timer();
+    if !write_answered(&mut rig, &mut store, 2, (5 * CHUNK + 64, 128), 0x55)? {
+        return Err(format!(
+            "held under the reserve: {:?}",
+            store.space_figures()
+        ));
+    }
+    let f = store.space_figures();
+    if f.writes_held_max != 0 || store.evict_figures().past_bound != 1 {
+        return Err(format!(
+            "into the reserve: {f:?}, {:?}",
+            store.evict_figures()
+        ));
+    }
+    rig.check(&mut store, "no check to come")?;
+    // ENOSPC's hold still stops it: block 1848 of chunk 7 was never
+    // written nor punched, and its write allocates on the full file
+    // system.
+    rig.disk.fill_up(HOME_NAME);
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(3),
+            op: write_op(VOLUME_BLOCKS - 200, 1, 0x77),
+        })
+        .expect("submitted");
+    store.wait(&mut done, Duration::from_millis(5));
+    if store.space_figures().hold != Some(Hold::Enospc) || !done.is_empty() {
+        return Err(format!("the stop: {:?}, {done:?}", store.space_figures()));
+    }
+    Ok(())
+}
+
+#[test]
+fn with_eviction_not_allowed_and_no_cut_held_a_write_goes_past_the_bound() {
+    bound_with_no_cut(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_no_cut_test_notices_each_defect_of_the_rule() {
+    for ev in [
+        EvictMutants::UNCUT_HELD,
+        EvictMutants::NO_CHECK_OUT_OF_RESERVE,
+    ] {
+        assert!(bound_with_no_cut(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
+/// A release that leaves no cut held, with eviction not allowed (point
+/// 6; the lead's ruling on #257's review): as the uploader does where a
+/// `cache` cut's commit does not descend from the base, eviction stops
+/// and cut 2 is let go with the base as it was. The write the bound
+/// held while cut 2 was held for upload is tried again at the release,
+/// with no timer turn, and goes on past the bound: no check will come.
+fn release_leaves_no_cut(ev: u64) -> Result<(), String> {
+    let (mut rig, mut store, _control) = committed(721, ev);
+    super::cuts::group(&mut store, 10, 8, 80);
+    store.uploader_check_pending(true);
+    let number = store.held_cuts().first().ok_or("no cut held")?.number;
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.clock_mut().expect("a cache volume").stop_unarmed();
+    let first = 6 * CHUNK + 64;
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: write_op(first, 128, 0x66),
+        })
+        .expect("submitted");
+    for _ in 0..3 {
+        store.space_timer();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let f = store.space_figures();
+    if (f.hold, f.writes_held) != (Some(Hold::Bound), 1) || !done.is_empty() {
+        return Err(format!("not held by the bound: {f:?}, {done:?}"));
+    }
+    store.allow_cache_eviction(false);
+    if !store.release_cut(number) || !store.held_cuts().is_empty() {
+        return Err(format!("cut {number} not let go"));
+    }
+    if !answered(&mut store, &mut done, 1) || done.iter().any(|c| c.result.is_err()) {
+        return Err(format!(
+            "the release let the held write not go: {:?}, {:?}, {done:?}",
+            store.space_figures(),
+            store.evict_figures()
+        ));
+    }
+    for block in first..first + 128 {
+        rig.model.insert(block, 0x66);
+    }
+    let e = store.evict_figures();
+    if e.past_bound != 1 || e.evicted != 0 {
+        return Err(format!("{e:?}"));
+    }
+    rig.check(&mut store, "a release that leaves no cut")
+}
+
+#[test]
+fn a_release_that_leaves_no_cut_lets_a_write_held_by_the_bound_go() {
+    release_leaves_no_cut(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_no_cut_release_test_notices_a_release_that_runs_no_held_write() {
+    assert!(release_leaves_no_cut(EvictMutants::RELEASE_UNALLOWED_NO_RERUN).is_err());
 }
 
 /// The uplink gone (point 8): with the share at one chunk, a pass
@@ -1547,6 +1805,39 @@ fn the_plant_no_evict_starts_no_pass() {
     assert_eq!(on, (0, 0, WRITTEN.collect::<Vec<_>>()));
 }
 
+/// Whether a wake is still pending (`InPlace::evicting`, which makes
+/// `serve` turn the queue's thread again at once) after an
+/// `allow_cache_eviction(true)` and a poll, where no pass can run: the
+/// no-evict plant on a bounded volume (`plant`), or no bound
+/// (`!plant`). The wake must be consumed even so, or `serve` spins.
+fn wake_left_pending(plant: bool) -> Result<bool, String> {
+    let (_rig, mut store, _control) = committed(1412, 0);
+    if plant {
+        if !store.plant(Plant::NoEvict) {
+            return Err("not planted".into());
+        }
+        let share = share_for(&store, 2);
+        set_share(&mut store, share);
+    } else {
+        store.cache.as_mut().expect("a cache volume").bound = None;
+    }
+    store.allow_cache_eviction(true);
+    store.poll(&mut Vec::new());
+    let pending = store.evicting();
+    store.wake_pass();
+    store.poll(&mut Vec::new());
+    if store.evict_figures().evicted != 0 {
+        return Err(format!("a pass evicted: {:?}", store.evict_figures()));
+    }
+    Ok(pending || store.evicting())
+}
+
+#[test]
+fn a_wake_with_no_pass_to_run_is_consumed() {
+    assert_eq!(wake_left_pending(true), Ok(false), "the no-evict plant");
+    assert_eq!(wake_left_pending(false), Ok(false), "no bound");
+}
+
 /// `serve --plant no-fallback` (step 4c): the uplink gone, every
 /// candidate evicted and the share one chunk, a write of new blocks is
 /// of the fallback: it goes past the bound (`cache_past_bound` 1). With
@@ -1645,13 +1936,15 @@ fn the_plant_no_wake_leaves_a_held_write_to_the_timer() {
 }
 
 /// `serve --plant hold-error` (step 4c), the bound's hold: a write that
-/// the bound would hold, eviction not allowed, fails with the volume
-/// instead of being held.
+/// the bound would hold, eviction not allowed and cut 2 held for the
+/// uploader's check, fails with the volume instead of being held.
 fn bound_hold_error(plant: bool) -> Result<Option<Result<(), BlkError>>, String> {
     let (_rig, mut store, _control) = committed(1441, 0);
     if plant && !store.plant(Plant::HoldError) {
         return Err("not planted".into());
     }
+    super::cuts::group(&mut store, 10, 8, 80);
+    store.uploader_check_pending(true);
     let share = image(&store) + COUNTED / 2;
     set_share(&mut store, share);
     let mut done = Vec::new();
@@ -1675,4 +1968,271 @@ fn bound_hold_error(plant: bool) -> Result<Option<Result<(), BlkError>>, String>
 fn the_plant_hold_error_fails_a_write_the_bound_would_hold() {
     assert_eq!(bound_hold_error(false), Ok(None));
     assert_eq!(bound_hold_error(true), Ok(Some(Err(BlkError::Failed))));
+}
+
+/// Submit a write of `count` blocks from `first` with `byte`, wait at
+/// most a second for its answer, and note it in the rig: false where it
+/// is not answered (held), and the rig is left as it was.
+fn write_answered(
+    rig: &mut Rig,
+    store: &mut InPlace<SimDisk>,
+    id: u64,
+    (first, count): (u64, u64),
+    byte: u8,
+) -> Result<bool, String> {
+    store
+        .submit(Request {
+            id: RequestId(id),
+            op: write_op(first, count, byte),
+        })
+        .map_err(|e| format!("write {id}: {e:?}"))?;
+    let mut done = Vec::new();
+    if !answered(store, &mut done, id) {
+        return Ok(false);
+    }
+    for c in done {
+        if c.result.is_err() {
+            return Err(format!("request {}: {:?}", c.id.0, c.result));
+        }
+    }
+    for block in first..first + count {
+        rig.model.insert(block, byte);
+    }
+    Ok(true)
+}
+
+/// The bound's hold let go by a release (point 4, check 4.3, and point
+/// 6; step 5). Eviction is allowed, but no chunk is a candidate: chunks
+/// 1 to 5 are filled whole by reads and then have a block rewritten
+/// (nothing allocated), and chunk 6 has blocks 64 to 95 written, so
+/// every chunk present but the labels' has a region named since cut 1;
+/// cut 2 is taken. A write of blocks 96 to 127 of chunk 6, in its named
+/// region, takes used past the bound with the since-cut regions at the
+/// share: it is held by the bound (`cache_hold` 1), and neither the
+/// pass it wakes nor the timer's find anything to evict. Cut 2's commit
+/// and release clear the names: the release wakes a pass, which
+/// evicts, and the write goes on at its punch, with no timer turn after
+/// the release. The release does so by two ways, each enough alone: it
+/// wakes the pass, whose punch runs the held writes again, and it runs
+/// them again itself, where the write, held again, wakes the pass. The
+/// defect is a release that does neither (`mutants`, the store's).
+fn release_lets_go(ev: u64, mutants: u128) -> Result<(), String> {
+    const NEWER: [u8; 32] = [0xc2; 32];
+    let (mut rig, mut store, _control) = committed(1601, ev);
+    store.mutants = Mutants(mutants);
+    store.allow_cache_eviction(true);
+    for chunk in 1..=5u64 {
+        for part in 0..CHUNK / 64 {
+            let first = chunk * CHUNK + part * 64;
+            assert!(run(&mut store, 100 + first, read_op(first, 64))
+                .result
+                .is_ok());
+        }
+        rig.write(&mut store, chunk, chunk * CHUNK, 1, 0x20 + chunk as u8);
+    }
+    rig.write(&mut store, 6, 6 * CHUNK + 64, 32, 0x26);
+    super::cuts::group(&mut store, 10, 8, 80);
+    let region = super::cuts::TEST_INTENT_REGION;
+    let since_cut = store.intent_figures().ok_or("no intent map")?.named * region;
+    set_share(&mut store, since_cut);
+    store.clock_mut().expect("a cache volume").stop_unarmed();
+    let mut done = Vec::new();
+    let first = 6 * CHUNK + 96;
+    store
+        .submit(Request {
+            id: RequestId(20),
+            op: write_op(first, 32, 0x66),
+        })
+        .expect("submitted");
+    for _ in 0..3 {
+        store.space_timer();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let f = store.space_figures();
+    let e = store.evict_figures();
+    if (f.hold, f.writes_held) != (Some(Hold::Bound), 1)
+        || !done.is_empty()
+        || e.evicted != 0
+        || e.passes == 0
+    {
+        return Err(format!("not held by the bound: {f:?}, {e:?}, {done:?}"));
+    }
+    rig.remote.commit(&rig.model);
+    commit_as(&mut store, 2, 8, NEWER);
+    if !answered(&mut store, &mut done, 20) {
+        return Err(format!(
+            "the release let the held write not go: {:?}, {:?}",
+            store.space_figures(),
+            store.evict_figures()
+        ));
+    }
+    for block in first..first + 32 {
+        rig.model.insert(block, 0x66);
+    }
+    if store.evict_figures().evicted == 0 {
+        return Err(format!("no eviction: {:?}", store.evict_figures()));
+    }
+    rig.check(&mut store, "a release")
+}
+
+#[test]
+fn a_release_lets_a_write_held_by_the_bound_go() {
+    release_lets_go(0, 0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_release_test_notices_a_release_that_lets_no_held_write_go() {
+    // Each way alone is enough.
+    assert!(release_lets_go(EvictMutants::RELEASE_NO_WAKE, 0).is_ok());
+    assert!(release_lets_go(0, Mutants::RELEASE_NOT_RETRYING).is_ok());
+    assert!(release_lets_go(EvictMutants::RELEASE_NO_WAKE, Mutants::RELEASE_NOT_RETRYING).is_err());
+}
+
+/// A half-written group whose regions exceed the share completes with
+/// no release (point 4, check 4.2, the fallback; step 5): after cut 1's
+/// release, writes of blocks 64 to 255 of chunks 1 to 6, the open group
+/// (no cut taken, nothing released, no timer turn), name three regions
+/// of each chunk, above a share of two chunks' count. With eviction
+/// allowed or not, every write is answered and none is held; the
+/// fallback is entered once and said; the overshoot is shown. A pass
+/// after the group evicts nothing written since the cut: chunks 1 to 6
+/// stay present and read as written.
+fn half_written(ev: u64) -> Result<(), String> {
+    for allowed in [false, true] {
+        let (mut rig, mut store, _control) = committed(1701, ev);
+        if allowed {
+            store.allow_cache_eviction(true);
+        }
+        set_share(&mut store, 2 * COUNTED);
+        for chunk in WRITTEN {
+            let span = (chunk * CHUNK + 64, CHUNK - 64);
+            if !write_answered(&mut rig, &mut store, chunk, span, 0x30 + chunk as u8)? {
+                return Err(format!(
+                    "allowed {allowed}: write {chunk} held: {:?}, {:?}",
+                    store.space_figures(),
+                    store.evict_figures()
+                ));
+            }
+        }
+        let said = store.take_hold_said().ok_or("no line at the fallback")?;
+        if !said.contains("past the bound") {
+            return Err(format!("the line: {said}"));
+        }
+        if allowed {
+            // A pass, woken.
+            store.allow_cache_eviction(true);
+        }
+        let figures = store.cache_figures().expect("a cache volume");
+        let f = store.space_figures();
+        if store.evict_figures().past_bound != 1
+            || figures.past_bound != 1
+            || figures.overshoot == 0
+            || figures.overshoot_max < figures.overshoot
+            || f.writes_held_max != 0
+        {
+            return Err(format!(
+                "allowed {allowed}: {figures:?}, {f:?}, {:?}",
+                store.evict_figures()
+            ));
+        }
+        if present_of(&store, WRITTEN) != WRITTEN.collect::<Vec<_>>() {
+            return Err(format!(
+                "allowed {allowed}: since the cut evicted: present {:?}",
+                present_of(&store, WRITTEN)
+            ));
+        }
+        rig.check(&mut store, "a half-written group")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_half_written_group_over_the_share_completes_past_the_bound() {
+    half_written(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_group_test_notices_each_defect_of_the_fallback() {
+    for ev in [EvictMutants::FALLBACK_HOLDS, EvictMutants::FALLBACK_EVICTS] {
+        assert!(half_written(ev).is_err(), "mutant {ev:#x} not noticed");
+    }
+}
+
+/// After a mismatch (point 9; step 5): with cut 2 taken, the uploader's
+/// check finds a mismatch and every held cut is abandoned. Every region
+/// is named, so a write past the bound goes on by the fallback and is
+/// not held, and a pass evicts nothing, until the delta (the next cut,
+/// of every present block) commits and its release clears the names;
+/// a pass then evicts. A write after the delta's instant and before its
+/// release keeps its region named: with the share then at one chunk, a
+/// pass evicts every chunk written but that one (#257's review).
+fn after_mismatch(ev: u64) -> Result<(), String> {
+    const DELTA: [u8; 32] = [0xc3; 32];
+    let (mut rig, mut store, _control) = committed(1801, ev);
+    store.allow_cache_eviction(true);
+    rig.write(&mut store, 1, CHUNK, 1, 0x21);
+    super::cuts::group(&mut store, 10, 8, 80);
+    if store.abandon_all_cuts().is_empty() {
+        return Err("no cut abandoned".into());
+    }
+    let regions = VOLUME_BLOCKS * BLOCK / super::cuts::TEST_INTENT_REGION;
+    let named = store.intent_figures().ok_or("no intent map")?.named;
+    if named != regions {
+        return Err(format!("{named} regions named of {regions}"));
+    }
+    let share = image(&store);
+    set_share(&mut store, share);
+    let evicted = store.evict_figures().evicted;
+    if !write_answered(&mut rig, &mut store, 2, (2 * CHUNK + 64, 64), 0x62)? {
+        return Err(format!(
+            "the write after the mismatch held: {:?}, {:?}",
+            store.space_figures(),
+            store.evict_figures()
+        ));
+    }
+    store.allow_cache_eviction(true);
+    let e = store.evict_figures();
+    if e.past_bound == 0 || e.evicted != evicted || store.space_figures().writes_held_max != 0 {
+        return Err(format!(
+            "after the mismatch: {e:?}, {:?}",
+            store.space_figures()
+        ));
+    }
+    // The delta: cut 3, of every present block, committed and released.
+    super::cuts::group(&mut store, 20, 9, 90);
+    let number = store.held_cuts().last().ok_or("no cut held")?.number;
+    if !store.cut_is_whole(number) {
+        return Err(format!("cut {number} is not the delta"));
+    }
+    rig.remote.commit(&rig.model);
+    // After the delta's instant: a block of chunk 4 rewritten, present
+    // and allocating nothing.
+    rig.write(&mut store, 3, 4 * CHUNK + 1, 1, 0x64);
+    commit_as(&mut store, number, 9, DELTA);
+    let named = store.intent_figures().ok_or("no intent map")?.named;
+    if named == regions || store.evict_figures().evicted == evicted {
+        return Err(format!(
+            "after the delta: {named} named, {:?}",
+            store.evict_figures()
+        ));
+    }
+    set_share(&mut store, COUNTED);
+    store.allow_cache_eviction(true);
+    if present_of(&store, WRITTEN) != [4] {
+        return Err(format!(
+            "after the delta's release: present {:?}",
+            present_of(&store, WRITTEN)
+        ));
+    }
+    rig.check(&mut store, "after a mismatch")
+}
+
+#[test]
+fn after_a_mismatch_writes_go_past_the_bound_until_the_delta_commits() {
+    after_mismatch(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_mismatch_test_notices_a_mismatch_that_names_nothing() {
+    assert!(after_mismatch(EvictMutants::MISMATCH_UNNAMED).is_err());
 }

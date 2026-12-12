@@ -127,7 +127,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         acknowledge_failure: false,
         async_delete_asserted: false,
         queues: 1,
-        depth: 64,
+        depth: None,
         in_place_io: skyzfs_local::inplace::IoMode::default(),
         hold_cuts: false,
         intent_region_mib: None,
@@ -136,6 +136,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         lease_ttl_s: None,
         serve_without_upload: false,
         read_ahead_kib: None,
+        read_ahead_cap_mib: None,
         stop_limit_s: None,
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
@@ -157,7 +158,7 @@ fn serve_has_the_agreed_defaults_and_options() {
             acknowledge_failure: true,
             async_delete_asserted: true,
             queues: 1,
-            depth: 128,
+            depth: Some(128),
             hold_cuts: true,
             allow_unlocked_memory: true,
             allow_any_filesystem: true,
@@ -181,7 +182,8 @@ fn serve_has_the_agreed_defaults_and_options() {
             "{bad}"
         );
     }
-    assert_eq!(serve("serve --dir /v/a --depth 4096").depth, 4096);
+    assert_eq!(serve("serve --dir /v/a --depth 4096").depth, Some(4096));
+    assert_eq!(serve("serve --dir /v/a --depth 1").depth, Some(1));
 }
 
 /// `create --endpoint URL --bucket BUCKET --volume NAME`: all three or
@@ -343,6 +345,67 @@ fn serve_takes_a_read_ahead_in_range() {
     );
     assert!(USAGE.contains("[--read-ahead-kib N]"));
     assert!(HELP.contains("--read-ahead-kib"));
+}
+
+/// `serve --read-ahead-cap-mib N` (M3.8, step 7): the cap on a `cache`
+/// volume's read-ahead under way, 1 to 16384 MiB, 256 unless given (the
+/// lead's ruling on the review of #240). The help no longer bounds the
+/// read-ahead's memory by the depth, under `--depth` or in the `cache`
+/// volume's paragraph, and names the cap in both; `--depth`'s default
+/// names `zfs_vdev_max_active`, its floor of 64 and its cap of 256, and
+/// the memory each tag locks (the lead's ruling on the review of #259).
+#[test]
+fn serve_takes_a_read_ahead_cap_in_range_and_the_help_names_it() {
+    assert_eq!(serve("serve --dir /v/a").read_ahead_cap_mib, None);
+    for mib in [1, 256, 4096, 16384] {
+        assert_eq!(
+            serve(&format!("serve --dir /v/a --read-ahead-cap-mib {mib}")).read_ahead_cap_mib,
+            Some(mib),
+            "{mib}"
+        );
+    }
+    for mib in ["0", "16385", "65536", "x", "-1"] {
+        assert!(
+            matches!(
+                plain(&format!("serve --dir /v/a --read-ahead-cap-mib {mib}")),
+                Err(UsageError::Value(name, _)) if name == "--read-ahead-cap-mib"
+            ),
+            "{mib}"
+        );
+    }
+    assert_eq!(
+        (
+            MIN_READ_AHEAD_CAP_MIB,
+            DEFAULT_READ_AHEAD_CAP_MIB,
+            MAX_READ_AHEAD_CAP_MIB
+        ),
+        (1, 256, 16384)
+    );
+    assert_eq!(
+        DEFAULT_READ_AHEAD_CAP_MIB << 20,
+        skyzfs_local::inplace::DEFAULT_READ_AHEAD_CAP
+    );
+    assert!(USAGE.contains("[--read-ahead-cap-mib N]"));
+    let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+    for gone in [
+        "3 x depth",
+        "bounds the memory of the read-ahead",
+        "12 GiB",
+        "does not grow with the depth",
+        "1024 where it cannot be read",
+    ] {
+        assert!(!help.contains(gone), "{gone}");
+    }
+    for named in [
+        "--read-ahead-cap-mib N (1 to 16384, 256 unless given)",
+        "zfs_vdev_max_active",
+        "at least 64 and at most 256, and 256 where it cannot be read",
+        "about 2 MiB of memory locked per request",
+        "512 MiB at 256",
+        "dropped, never waited for",
+    ] {
+        assert!(help.contains(named), "{named}");
+    }
 }
 
 /// There is no choice of a store (M1.3t-d): `--store` is not an

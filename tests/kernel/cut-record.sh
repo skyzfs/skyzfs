@@ -209,8 +209,9 @@ CLONE_NAMED="clplain clkill clrefuse"
 # workflow names it in its default list (since M3.8 step 2, #243).
 UNDER_NAMED="cunder"
 # A small file system filled to the brim (cache-full-record.sh, the cache
-# rig, M3.8 step 3), by name only: not in the cache rig's default list
-# until M3.8 step 4.
+# rig, M3.8 step 3), by name only here, as the cache rig's other courses:
+# the cache rig's workflow names them in its default list (since M3.8
+# step 4, #248).
 FULL_NAMED="cfull cfullb cfullu"
 # The bound's hold and the floor, with their controls (cache-hold-record.sh,
 # the cache rig, M3.8), by name only: not in the cache rig's default list

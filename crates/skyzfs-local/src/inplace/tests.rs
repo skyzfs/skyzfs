@@ -2383,6 +2383,7 @@ fn a_create_with_zeros_makes_the_volume_only_once_they_are_written() {
     assert_eq!(read(&mut store, 9).unwrap(), vec![0u8; BLOCK_USIZE]);
 }
 
+mod ahead;
 mod cache;
 mod cuts;
 mod evict;

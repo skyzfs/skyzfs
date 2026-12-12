@@ -59,8 +59,9 @@ name: skyzfs-cache-rig
 # lengths and the reserve the floor) are required: a daemon from before
 # step 2 (daemon_ref) fails them.
 #
-# The courses cfull, cfullb and cfullu (M3.8 step 3, by name only until
-# step 4; tests/kernel/cache-full-record.sh, judged by
+# The courses cfull, cfullb and cfullu (M3.8 step 3; in the default list
+# since step 4's eviction and ENOSPC latch, #248;
+# tests/kernel/cache-full-record.sh, judged by
 # tests/kernel/cache_full_check.py): the volume's image on a small ext4
 # filled to the brim, a complete volume, a bounded clone and an
 # unbounded one. The free-space hold, then ENOSPC from a direct write,
@@ -106,7 +107,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu chold choldhe choldnw cfloor cfloornf. Empty: the ten"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name only: chold choldhe choldnw cfloor cfloornf"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -281,7 +282,7 @@ jobs:
           RECORDINGS: ${{ inputs.recordings || '' }}
           DAEMON_REF: ${{ inputs.daemon_ref || '' }}
         run: |
-          read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder}"
+          read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu}"
           # A daemon built from daemon_ref may be older than clone: only then
           # may the clone courses say WAITING (the review of #219, D2).
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
