@@ -1888,7 +1888,7 @@ fn the_plant_no_fallback_holds_a_write_that_would_go_past_the_bound() {
 /// the punch. With the plant the pass still evicts, but the held write
 /// is not run again by it, nor by an `allow_cache_eviction(true)`: it
 /// waits for the free-space timer's turn, and goes on then, but only
-/// at a turn 250 ms or more after the allow (a turn at once leaves it
+/// at a turn 600 ms or more after the allow (a turn at once leaves it
 /// held), so that a rig's check of the allow, looking every 100 to
 /// 200 ms, never takes the timer's run for the allow's. Without the
 /// plant no allow is recorded and the timer never waits.
@@ -1924,14 +1924,14 @@ fn no_wake(plant: bool) -> Result<bool, String> {
             return Err(format!("not held: {:?}", store.space_figures()));
         }
         // The timer's turn at once after an allow leaves it held; the
-        // wait ends 250 ms after the allow.
+        // wait ends 600 ms after the allow.
         store.allow_cache_eviction(true);
         let allowed = store.no_wake_allowed_at.ok_or("the allow not recorded")?;
         let waits =
-            [0, 249, 250, 1000].map(|ms| store.no_wake_waits(allowed + Duration::from_millis(ms)));
+            [0, 599, 600, 1000].map(|ms| store.no_wake_waits(allowed + Duration::from_millis(ms)));
         if waits != [true, true, false, false] {
             return Err(format!(
-                "the timer waits at 0, 249, 250, 1000 ms: {waits:?}"
+                "the timer waits at 0, 599, 600, 1000 ms: {waits:?}"
             ));
         }
         store.space_timer();
@@ -1939,8 +1939,8 @@ fn no_wake(plant: bool) -> Result<bool, String> {
             return Err("the timer ran the held write at once after the allow".into());
         }
         // `answered` gave up after a second: the wait is over.
-        if allowed.elapsed() < Duration::from_millis(250) {
-            return Err("less than 250 ms after the allow".into());
+        if allowed.elapsed() < Duration::from_millis(600) {
+            return Err("less than 600 ms after the allow".into());
         }
         store.space_timer();
         if !answered(&mut store, &mut done, 1) {

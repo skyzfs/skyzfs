@@ -911,7 +911,7 @@ pub struct InPlace<D: Dir> {
     #[cfg(any(test, feature = "test-hooks"))]
     hold: hold::HoldRead,
     /// The plant `no-wake`'s last `allow_cache_eviction(true)`, whose
-    /// timer waits 250 ms after it (`plant.rs`); `None` without the
+    /// timer waits 600 ms after it (`plant.rs`); `None` without the
     /// plant.
     #[cfg(any(test, feature = "test-hooks"))]
     no_wake_allowed_at: Option<std::time::Instant>,

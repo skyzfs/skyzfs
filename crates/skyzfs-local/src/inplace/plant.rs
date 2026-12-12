@@ -22,10 +22,11 @@
 //!   a pass's punch
 //!   (`Mutants::HELD_WOKEN_BY_TIMER_ONLY`). A held write still wakes a
 //!   pass, and the timer's turn still runs one. The timer's turn runs
-//!   the held writes only once [`NO_WAKE_WAIT`] (250 ms) has passed
+//!   the held writes only once [`NO_WAKE_WAIT`] (600 ms) has passed
 //!   since the last `allow_cache_eviction(true)`, so that a rig's check
 //!   that the allow lets a held write go at once, which looks every
-//!   100 to 200 ms, never takes the timer's run for the allow's.
+//!   100 to 200 ms for 200 ms from the first status showing `allowed`
+//!   (written up to about 100 ms after the allow), never takes the timer's run for the allow's.
 //! - `punch-first`: an eviction punches its chunks before the map's
 //!   pages are written and synced (N1's order broken), so that a kill
 //!   at `--kill-at-evict punch:N` leaves the chunk present in the map
@@ -47,7 +48,7 @@ use crate::io::Dir;
 
 /// How long the plant `no-wake`'s timer waits after an
 /// `allow_cache_eviction(true)` before it runs the held writes again.
-pub(super) const NO_WAKE_WAIT: Duration = Duration::from_millis(250);
+pub(super) const NO_WAKE_WAIT: Duration = Duration::from_millis(600);
 
 /// A plant of `serve --plant NAME`: see the documentation of
 /// `inplace/plant.rs`.
