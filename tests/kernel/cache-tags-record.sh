@@ -20,9 +20,11 @@
 #   chtags   serve 2 at the depth the daemon sizes (256 at the module's
 #            default zfs_vdev_max_active of 1000);
 #   chtagsc  the control: serve 2 forced to `--depth CT_CTL_DEPTH` (4),
-#            so that the held writes take every tag; the reads' stall
-#            must be caught. (16 was not enough: run 48954246662 held at
-#            most 6 there.)
+#            with CT_CTL_WRITERS direct-I/O writers, so that the held
+#            writes take every tag; the reads' stall must be caught.
+#            (16 was not enough: run 48954246662 held at most 6 there;
+#            nor 4 with the course's buffered writers: run 48977096125
+#            held 2.)
 # Whether the run had more writes outstanding than 256 is said (the
 # check's `reached`) and not forced: runs 48954246662 and 48969033425
 # had a few tens (the lead's ruling on #260).
@@ -101,7 +103,8 @@
 #    kernel's stack of the reading thread into reader-stack.txt), the
 #    queue sampler every CT_POLL_S (queue.tsv: ms, the device's inflight
 #    reads and writes, `zpool iostat -q -H -p`'s row; its header in
-#    iostat-head.txt), and CT_WRITERS writers of CT_FILE_MB files into
+#    iostat-head.txt), and CT_WRITERS writers (ct_writers_for: 4
+#    buffered, or for the control 8 with O_DIRECT) of CT_FILE_MB files into
 #    POOL/w, new files only, up to CT_WRITE_MB in all (files.tsv). Up to
 #    CT_HOLD_WAIT_S for a status with cache_hold `bound` (hold.tsv), then
 #    CT_HOLD_S more with the store down; the store back.
@@ -177,7 +180,21 @@ CT_BALLAST_MB=16
 CT_POLL_S=${CUT_CT_POLL_S:-0.2}
 CT_FIRST_S=${CUT_CT_FIRST_S:-300}
 CT_PREMISE_S=60
-CT_WRITERS=4
+# The writers: CT_SIZED_WRITERS buffered for chtags (unchanged since
+# run 48954246662); for the control CT_CTL_WRITERS, each copying with
+# O_DIRECT (dd oflag=direct, 1 MiB at a time; ZFS 2.3 and later write
+# such a write from the writer's own thread, outside the group, and the
+# writer waits for it). Run 48977096125's control, with four buffered
+# writers, held at most 2 writes at --depth 4 (ZFS had 5 active: the
+# group's few writes past the bound): the held writes never took every
+# tag. With direct writers each writer has a write outstanding once the
+# bound holds, so CT_CTL_WRITERS > CT_CTL_DEPTH fills the tags whatever
+# the group's size. ct_writers_for sets CT_WRITERS and CT_WRITE_IO by
+# kind; writers.txt says which.
+CT_SIZED_WRITERS=4
+CT_CTL_WRITERS=8
+CT_WRITERS=$CT_SIZED_WRITERS
+CT_WRITE_IO=buffered
 CT_FILE_MB=8
 CT_WRITE_MB=${CUT_CT_WRITE_MB:-1280}
 CT_HOLD_WAIT_S=${CUT_CT_HOLD_WAIT_S:-300}
@@ -368,8 +385,20 @@ ct_file() {
     local f=$1 mb=$2 tmp=$3 s
     head -c $((mb << 20)) /dev/urandom > "$tmp" || return 2
     s=$(sha256sum < "$tmp")
-    cp "$tmp" "$f" || return 1
+    if [ "${5:-buffered}" = direct ]; then
+        dd if="$tmp" of="$f" bs=1M oflag=direct status=none || return 1
+    else
+        cp "$tmp" "$f" || return 1
+    fi
     printf '%s\t%s\n' "${f#"$MNT"/}" "${s%% *}" >> "${4:-$CDIR/files.tsv}"
+}
+# KIND: CT_WRITERS and CT_WRITE_IO for its writers; writers.txt.
+ct_writers_for() {
+    case $1 in
+        forced) CT_WRITERS=$CT_CTL_WRITERS; CT_WRITE_IO=direct ;;
+        *) CT_WRITERS=$CT_SIZED_WRITERS; CT_WRITE_IO=buffered ;;
+    esac
+    printf 'writers\t%s\nio\t%s\n' "$CT_WRITERS" "$CT_WRITE_IO" > "$CDIR/writers.txt"
 }
 # Step 4: cold.bin, then the ballast until cache_used_image reaches
 # CT_FILL_PCT of the share; ballast.tsv.
@@ -437,7 +466,7 @@ ct_writer() {
     local k=$1 n=0 w=0 rc tmp=$WORK/ct-w$1.tmp
     while [ ! -e "$WORK/ct.writer.stop" ] && [ "$w" -lt $(( (CT_WRITE_MB << 20) / CT_WRITERS )) ]; do
         n=$((n + 1))
-        rc=0; ct_file "$MNT/w/w$k-$n" "$CT_FILE_MB" "$tmp" "$CDIR/files-$k.tsv" || rc=$?
+        rc=0; ct_file "$MNT/w/w$k-$n" "$CT_FILE_MB" "$tmp" "$CDIR/files-$k.tsv" "$CT_WRITE_IO" || rc=$?
         [ "$rc" = 0 ] || { rm -f "$tmp"; [ "$rc" = 1 ] && { echo "writing w$k-$n failed" >&2; exit 3; }; exit 5; }
         w=$((w + (CT_FILE_MB << 20)))
         echo "$w" > "$CDIR/written-$k.txt"
@@ -448,6 +477,7 @@ ct_writers_start() {
     local k
     rm -f "$WORK/ct.writer.stop"
     z 60 zfs create "$POOL/w"
+    printf 'direct\t%s\n' "$(timeout 10 zfs get -H -o value direct "$POOL/w" 2>/dev/null || echo -)" >> "$CDIR/writers.txt"
     CT_WRITERS_PIDS=""
     for k in $(seq 1 "$CT_WRITERS"); do
         : > "$CDIR/files-$k.tsv"; echo 0 > "$CDIR/written-$k.txt"
@@ -575,6 +605,7 @@ ct_course() {
     AT_CLEANUP=ct_cleanup
     kind=$(ct_kind "$1") || rig_error "no course $1"
     echo "$kind" > "$CDIR/kind.txt"
+    ct_writers_for "$kind"
     uname -m > "$CDIR/arch.txt"
     echo $((VDEV_MB << 20)) > "$CDIR/size.txt"
     cat "$ZFS_PARAMS/$UNDER_PARAM" > "$CDIR/dirty-0.txt" || rig_error "reading $UNDER_PARAM failed"

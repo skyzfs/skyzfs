@@ -102,6 +102,7 @@ class Run:
                 f'{ms}\t1 {256 if ms >= HELD else 3}\t{iostat_row(2, 700 if ms >= HELD else 5)}\n'
                 for ms in range(DOWN, UP, 1000)),
             'reads.tsv': ''.join(f'{b}\t{e}\n' for b, e in steady_reads(DOWN - 1000, UP + 10000)),
+            'writers.txt': 'writers\t4\nio\tbuffered\ndirect\tstandard\n',
             'reader.rc': '0\n', 'reader.err': '', 'reader-stop.tsv': f'stop_ms\t{UP + 8000}\n',
             'work.tsv': 'rc\t0 0 0 0\nended\tyes\nseconds\t4\nwritten\t1073741824\n',
             'sync.tsv': 'rc\t0\nseconds\t1\nlimit\t300\n',
@@ -314,6 +315,11 @@ class TestPins(unittest.TestCase):
         r = Run().polls(held_rows(n_held=4) + [poll_row(UP + 12000, cache_writes_held_max='256')])
         r.set('queue.tsv', 'ms\tinflight\tiostat\n')
         self.assertEqual(verdict(r.judge(), 'reached'), 'INFO')
+
+    def test_the_figures_say_the_writers(self):
+        got = Run().judge()
+        self.assertIn('writers 4 buffered (direct standard)', got['figures'][1])
+        self.assertIn('writers unread', Run().drop('writers.txt').judge()['figures'][1])
 
     def test_no_reader_stop_is_the_rigs(self):
         got = Run().drop('reader-stop.tsv').judge()
