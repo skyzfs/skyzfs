@@ -824,14 +824,14 @@ fn answered(store: &mut InPlace<SimDisk>, done: &mut Vec<Completion>, id: u64) -
     true
 }
 
-/// The bound's hold (point 4, check 4.3): cut 2 held for upload, the
-/// image just under 95 % of its share and no pass on, a write of 128
-/// new blocks of chunk 6 would take used past the bound, and its two
-/// regions are within the share. With eviction allowed it is held,
-/// wakes a pass, and goes on at the punch that makes room. While
-/// eviction is not allowed it stays held, shown as the bound's, through
-/// the timer's turns, for the uploader's check of cut 2 will come, and
-/// goes on once it is allowed.
+/// The bound's hold (point 4, check 4.3): cut 2 held for upload and
+/// the driver's check of it to come, the image just under 95 % of its
+/// share and no pass on, a write of 128 new blocks of chunk 6 would
+/// take used past the bound, and its two regions are within the share.
+/// With eviction allowed it is held, wakes a pass, and goes on at the
+/// punch that makes room. While eviction is not allowed it stays held,
+/// shown as the bound's, through the timer's turns, for the uploader's
+/// check of cut 2 is to come, and goes on once it is allowed.
 fn bound_hold(ev: u64) -> Result<(), String> {
     let mut done = Vec::new();
     for allowed in [true, false] {
@@ -840,6 +840,7 @@ fn bound_hold(ev: u64) -> Result<(), String> {
             store.allow_cache_eviction(true);
         }
         super::cuts::group(&mut store, 10, 8, 80);
+        store.uploader_check_pending(true);
         let share = image(&store) + COUNTED / 2;
         set_share(&mut store, share);
         store.clock_mut().expect("a cache volume").stop_unarmed();
@@ -895,8 +896,98 @@ fn the_bound_test_notices_a_held_write_that_wakes_no_pass() {
 }
 
 #[test]
-fn the_bound_test_notices_a_write_past_the_bound_with_a_cut_held() {
+fn the_bound_test_notices_a_write_past_the_bound_with_a_check_to_come() {
     assert!(bound_hold(EvictMutants::CUT_HELD_PAST_BOUND).is_err());
+}
+
+/// The bound's hold with a cut held and the driver's word on its check
+/// (point 4, check 4.3, and point 6; the lead's ruling on #257's
+/// re-review, B1): eviction not allowed and cut 2 held throughout, as
+/// on a `cache` volume whose head does not descend from its base. From
+/// the start until the driver says a check is to come, a write that the
+/// bound would hold goes past the bound. Once it says so, the next is
+/// held by the bound, through the timer's turns. When the driver rests
+/// for good (its check found head not descending from the base,
+/// `Step::NoDescent`), it says no check is to come: the held write goes
+/// on past the bound at once, with no timer turn, and cut 2 stays held.
+fn bound_with_no_check_pending(ev: u64) -> Result<(), String> {
+    let (mut rig, mut store, _control) = committed(731, ev);
+    super::cuts::group(&mut store, 10, 8, 80);
+    if store.held_cuts().is_empty() || store.cache_check_pending() != Some(false) {
+        return Err(format!(
+            "at the start: {:?}, {:?}",
+            store.held_cuts(),
+            store.cache_check_pending()
+        ));
+    }
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.clock_mut().expect("a cache volume").stop_unarmed();
+    if !write_answered(&mut rig, &mut store, 1, (6 * CHUNK + 64, 128), 0x66)? {
+        return Err(format!(
+            "held before the driver said a check is to come: {:?}",
+            store.space_figures()
+        ));
+    }
+    if store.evict_figures().past_bound != 1 {
+        return Err(format!("not past the bound: {:?}", store.evict_figures()));
+    }
+    // The share again just above the image, which write 1 grew.
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.uploader_check_pending(true);
+    let first = 5 * CHUNK + 64;
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(2),
+            op: write_op(first, 128, 0x55),
+        })
+        .expect("submitted");
+    for _ in 0..3 {
+        store.space_timer();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let f = store.space_figures();
+    if (f.hold, f.writes_held) != (Some(Hold::Bound), 1) || !done.is_empty() {
+        return Err(format!("not held with a check to come: {f:?}, {done:?}"));
+    }
+    // The driver's check: head does not descend from the base.
+    store.allow_cache_eviction(false);
+    store.uploader_check_pending(false);
+    if !answered(&mut store, &mut done, 2) || done.iter().any(|c| c.result.is_err()) {
+        return Err(format!(
+            "no check to come let the held write not go: {:?}, {done:?}",
+            store.space_figures()
+        ));
+    }
+    for block in first..first + 128 {
+        rig.model.insert(block, 0x55);
+    }
+    let e = store.evict_figures();
+    if e.past_bound != 2 || e.evicted != 0 || store.held_cuts().is_empty() {
+        return Err(format!("{e:?}, {:?}", store.held_cuts()));
+    }
+    rig.check(&mut store, "no check pending")
+}
+
+#[test]
+fn with_a_cut_held_and_no_check_to_come_a_write_goes_past_the_bound() {
+    bound_with_no_check_pending(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_no_check_pending_test_notices_each_defect_of_the_rule() {
+    for ev in [
+        EvictMutants::UNPENDING_HELD,
+        EvictMutants::CUT_HELD_PAST_BOUND,
+        EvictMutants::UNPENDING_NO_RERUN,
+    ] {
+        assert!(
+            bound_with_no_check_pending(ev).is_err(),
+            "mutant {ev:#x} not noticed"
+        );
+    }
 }
 
 /// The bound's hold with no check to come (point 4, check 4.3, and
@@ -906,9 +997,10 @@ fn the_bound_test_notices_a_write_past_the_bound_with_a_cut_held() {
 /// free space and no check of the uploader will come, so a write that
 /// the bound would hold goes on past the bound as the fallback's, with
 /// no timer turn: the fallback entered once and said, the overshoot
-/// shown, no write held by the bound. The free-space hold still stops
-/// such a write: under the reserve, the next is held for free space,
-/// and goes on at the timer's turn once there is room again.
+/// shown, no write held by the bound. Under the reserve the next goes
+/// on into it, as the fallback's (Q2; the lead's ruling on #257's
+/// re-review, B2): its group can finish. ENOSPC's hold still stops
+/// such a write.
 fn bound_with_no_cut(ev: u64) -> Result<(), String> {
     let (mut rig, mut store, _control) = committed(711, ev);
     if !store.held_cuts().is_empty() {
@@ -941,31 +1033,40 @@ fn bound_with_no_cut(ev: u64) -> Result<(), String> {
             store.evict_figures()
         ));
     }
-    // The free-space hold still applies.
+    // Under the reserve it goes on into it: its group can finish.
     store.set_dirty_data_max(Some(1 << 20));
     rig.disk.set_free(Some(0));
     store.space_timer();
+    if !write_answered(&mut rig, &mut store, 2, (5 * CHUNK + 64, 128), 0x55)? {
+        return Err(format!(
+            "held under the reserve: {:?}",
+            store.space_figures()
+        ));
+    }
+    let f = store.space_figures();
+    if f.writes_held_max != 0 || store.evict_figures().past_bound != 1 {
+        return Err(format!(
+            "into the reserve: {f:?}, {:?}",
+            store.evict_figures()
+        ));
+    }
+    rig.check(&mut store, "no check to come")?;
+    // ENOSPC's hold still stops it: block 1848 of chunk 7 was never
+    // written nor punched, and its write allocates on the full file
+    // system.
+    rig.disk.fill_up(HOME_NAME);
     let mut done = Vec::new();
     store
         .submit(Request {
-            id: RequestId(2),
-            op: write_op(5 * CHUNK + 64, 128, 0x55),
+            id: RequestId(3),
+            op: write_op(VOLUME_BLOCKS - 200, 1, 0x77),
         })
         .expect("submitted");
     store.wait(&mut done, Duration::from_millis(5));
-    let f = store.space_figures();
-    if (f.hold, f.writes_held) != (Some(Hold::FreeSpace), 1) || !done.is_empty() {
-        return Err(format!("not held for free space: {f:?}, {done:?}"));
+    if store.space_figures().hold != Some(Hold::Enospc) || !done.is_empty() {
+        return Err(format!("the stop: {:?}, {done:?}", store.space_figures()));
     }
-    rig.disk.set_free(None);
-    store.space_timer();
-    if !answered(&mut store, &mut done, 2) || done.iter().any(|c| c.result.is_err()) {
-        return Err(format!("not let go: {:?}, {done:?}", store.space_figures()));
-    }
-    for block in 5 * CHUNK + 64..5 * CHUNK + 192 {
-        rig.model.insert(block, 0x55);
-    }
-    rig.check(&mut store, "no check to come")
+    Ok(())
 }
 
 #[test]
@@ -975,7 +1076,10 @@ fn with_eviction_not_allowed_and_no_cut_held_a_write_goes_past_the_bound() {
 
 #[test]
 fn the_no_cut_test_notices_each_defect_of_the_rule() {
-    for ev in [EvictMutants::UNCUT_HELD, EvictMutants::UNCUT_INTO_RESERVE] {
+    for ev in [
+        EvictMutants::UNCUT_HELD,
+        EvictMutants::NO_CHECK_OUT_OF_RESERVE,
+    ] {
         assert!(bound_with_no_cut(ev).is_err(), "mutant {ev:#x} not noticed");
     }
 }
@@ -989,6 +1093,7 @@ fn the_no_cut_test_notices_each_defect_of_the_rule() {
 fn release_leaves_no_cut(ev: u64) -> Result<(), String> {
     let (mut rig, mut store, _control) = committed(721, ev);
     super::cuts::group(&mut store, 10, 8, 80);
+    store.uploader_check_pending(true);
     let number = store.held_cuts().first().ok_or("no cut held")?.number;
     let share = image(&store) + COUNTED / 2;
     set_share(&mut store, share);
@@ -1839,6 +1944,7 @@ fn bound_hold_error(plant: bool) -> Result<Option<Result<(), BlkError>>, String>
         return Err("not planted".into());
     }
     super::cuts::group(&mut store, 10, 8, 80);
+    store.uploader_check_pending(true);
     let share = image(&store) + COUNTED / 2;
     set_share(&mut store, share);
     let mut done = Vec::new();

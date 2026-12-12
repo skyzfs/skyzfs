@@ -671,8 +671,9 @@ impl Mutants {
     /// M3.8's step 3 (`serve --plant hold-error`, step 4c).
     pub(crate) const HOLD_FAILS: u128 = 1 << 120;
     /// The held writes are run again by the free-space timer only: not
-    /// by a release, an `allow_cache_eviction(true)` or a pass's punch
-    /// (`serve --plant no-wake`, M3.8 step 4c).
+    /// by a release, an `allow_cache_eviction(true)`, an
+    /// `uploader_check_pending(false)` or a pass's punch (`serve --plant
+    /// no-wake`, M3.8 step 4c).
     pub(crate) const HELD_WOKEN_BY_TIMER_ONLY: u128 = 1 << 121;
 
     pub(crate) fn has(self, flag: u128) -> bool {

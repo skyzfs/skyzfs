@@ -235,6 +235,55 @@ async fn a_commit_the_fence_refuses_loses_the_lease_and_lands_nothing() {
     assert!(matches!(up.shown().state, State::LeaseLost { .. }));
 }
 
+/// The lease lost on a `cache` volume (M3.8, step 5, the lead's ruling
+/// on #257's review): the uploader steps its driver no more, so the
+/// store is told that no check is to come, and holds no write over the
+/// bound for the held cut's check; it was told one was while the driver
+/// could run one.
+#[tokio::test(start_paused = true)]
+async fn the_lease_lost_on_a_cache_volume_tells_the_store_no_check_is_to_come() {
+    let mut fx = Fixture::cache(70).await;
+    let mut store = one_cut(&mut fx);
+    fx.write(&mut store, 20, 0x20);
+    fx.group(&mut store, 8);
+    assert_eq!(store.cache_check_pending(), Some(false), "at the start");
+    let clock = Clock::new();
+    let mut up = Uploader::with_slices(store, keeper(&fx, &clock), fenced(&fx, &clock), 16);
+    for _ in 0..100 {
+        up.turn().await;
+        if up.shown().figures.uploaded == 1 {
+            break;
+        }
+    }
+    assert_eq!(up.shown().figures.uploaded, 1);
+    assert_eq!(
+        up.driver().expect("a driver").local().cache_check_pending(),
+        Some(true),
+        "while it can run a check"
+    );
+    clock.pass(TTL + 1);
+    let other = clock
+        .refs(&fx)
+        .lease_acquire(fx.vol, "node-b", TTL)
+        .await
+        .unwrap();
+    assert!(matches!(other, LeaseOutcome::Acquired(l) if l.epoch == 2));
+    for _ in 0..100 {
+        up.turn().await;
+        if matches!(up.shown().state, State::LeaseLost { .. }) {
+            break;
+        }
+    }
+    assert!(
+        matches!(up.shown().state, State::LeaseLost { .. }),
+        "{:?}",
+        up.shown().state
+    );
+    let driver = up.driver().expect("a driver");
+    assert_eq!(driver.local().held_cuts().len(), 1, "cut 2 stays held");
+    assert_eq!(driver.local().cache_check_pending(), Some(false));
+}
+
 /// A conflict from the read after a refused commit, which no remote
 /// returns, is waited after as an error: the uploader never turns twice
 /// in a row without a wait for a conflict.

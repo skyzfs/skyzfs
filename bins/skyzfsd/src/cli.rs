@@ -967,7 +967,8 @@ pub enum Plant {
     /// `no-evict`: no pass of eviction starts.
     NoEvict,
     /// `no-wake`: a held write is run again by the free-space timer
-    /// only, never by a pass's punch, a release or eviction allowed.
+    /// only, never by a pass's punch, a release, eviction allowed or the
+    /// upload driver's word that no check is to come.
     NoWake,
     /// `punch-first`: an eviction punches its chunks before the map's
     /// pages are written and synced.

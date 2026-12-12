@@ -146,12 +146,16 @@
 //! evicted. Otherwise it is held by **the bound's hold** and wakes a
 //! pass; it goes on at the punch that makes room, or, while eviction is
 //! not allowed, once it is allowed or a release makes room. While
-//! eviction is not allowed and no cut is held, nothing can free space
-//! and no check of the uploader will come to allow it, so such a write
-//! goes past the bound as the fallback's (`cache_past_bound`,
-//! `cache_overshoot`, the line), but is still held for free space under
-//! the reserve (the lead's ruling on #257's review); a release that
-//! leaves no cut held tries a held write again, and it goes on so. A
+//! eviction is not allowed and no check of the uploader will come to
+//! allow it (no cut is held, or the upload driver has said that it has
+//! no check to come, [`InPlace::uploader_check_pending`]: from a start
+//! until it says one is, and once it rests for good), nothing can free
+//! space, so such a write goes past the bound as the fallback's
+//! (`cache_past_bound`, `cache_overshoot`, the line) and into the
+//! reserve as it, so that its group can finish; ENOSPC's hold still
+//! stops it (the lead's rulings on #257's reviews). A release that
+//! leaves no cut held, and the driver's word that no check is to come,
+//! try a held write again, and it goes on so. A
 //! volume that holds no cuts (no intent map) has no since-cut regions
 //! to tell and nothing it may evict (no upload allows it): its writes
 //! go past the bound as the fallback's. Fills are not checked (point
@@ -274,15 +278,23 @@ impl EvictMutants {
     /// #257's review).
     pub(crate) const UNCUT_HELD: u64 = 1 << 30;
     /// With eviction not allowed, a write that the bound would hold
-    /// goes past the bound even where a cut is held for the uploader's
-    /// check (step 5).
+    /// goes past the bound even where a cut is held and the uploader's
+    /// check of it is to come (step 5).
     pub(crate) const CUT_HELD_PAST_BOUND: u64 = 1 << 31;
-    /// A write past the bound with eviction not allowed and no cut held
-    /// goes into the reserve, as a write of the fallback does (step 5).
-    pub(crate) const UNCUT_INTO_RESERVE: u64 = 1 << 32;
+    /// A write past the bound with no check to come is held for free
+    /// space under the reserve, not let into it as a write of the
+    /// fallback is (step 5).
+    pub(crate) const NO_CHECK_OUT_OF_RESERVE: u64 = 1 << 32;
     /// A release while eviction is not allowed runs the held writes not
     /// again (step 5).
     pub(crate) const RELEASE_UNALLOWED_NO_RERUN: u64 = 1 << 33;
+    /// With eviction not allowed and a cut held, a write that the bound
+    /// would hold is held all the same though the driver said no check
+    /// is to come (step 5, the lead's ruling on #257's re-review).
+    pub(crate) const UNPENDING_HELD: u64 = 1 << 34;
+    /// The driver's word that no check is to come runs the held writes
+    /// not again (step 5).
+    pub(crate) const UNPENDING_NO_RERUN: u64 = 1 << 35;
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
@@ -383,11 +395,12 @@ pub(super) enum BoundCheck {
     /// bound's hold.
     Held,
     /// Over the bound, the since-cut regions within the share, but
-    /// eviction is not allowed and no cut is held: nothing can free
-    /// space and no check of the uploader will come to allow eviction,
-    /// so the write goes past the bound as the fallback's (counted and
-    /// said as it), and is still held for free space under the reserve
-    /// (the lead's ruling on #257's review).
+    /// eviction is not allowed and no check of the uploader will come
+    /// to allow it (no cut is held, or the driver said no check is to
+    /// come): nothing can free space, so the write goes past the bound
+    /// as the fallback's, counted and said as it, and into the reserve
+    /// as it, so that its group can finish (the lead's rulings on
+    /// #257's review).
     NoCheck,
 }
 
@@ -602,13 +615,16 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// Whether nothing will let a write held by the bound go: eviction
-    /// is not allowed, and no cut is held, so no check of the uploader
-    /// will come to allow it, and no release to try the write again (a
-    /// cut whose flush is under way counts as held: a flush does not
-    /// wait for a held write, and the cut is then uploaded). The
-    /// uploader turns eviction off and then lets go a `cache` cut whose
-    /// commit does not descend from the base; a start holds eviction
-    /// off until a check, and may hold no cut.
+    /// is not allowed, and no check of the uploader will come to allow
+    /// it. None comes where no cut is held (a cut whose flush is under
+    /// way counts as held: a flush does not wait for a held write, and
+    /// the cut is then uploaded), and none where the driver has not
+    /// said one is to come ([`InPlace::uploader_check_pending`]): from
+    /// a start until its first step, and once it rests for good, as
+    /// after a check that found head not descending from the base,
+    /// with the checked cut still held. The uploader also turns
+    /// eviction off and then lets go a `cache` cut whose commit does
+    /// not descend from the base.
     fn no_check_to_come(&self) -> bool {
         let Some(cache) = &self.cache else {
             return false;
@@ -617,21 +633,32 @@ impl<D: Dir> InPlace<D> {
             return false;
         }
         let m = cache.clock.mutants;
-        if m.has(EvictMutants::UNCUT_HELD) {
-            return false;
+        if self.held_cuts().is_empty() {
+            return !m.has(EvictMutants::UNCUT_HELD);
         }
-        m.has(EvictMutants::CUT_HELD_PAST_BOUND) || self.held_cuts().is_empty()
+        m.has(EvictMutants::CUT_HELD_PAST_BOUND)
+            || (!cache.check_pending && !m.has(EvictMutants::UNPENDING_HELD))
     }
 
     /// Whether a write that `check` found goes into the reserve, not held
     /// for free space (point 4.4, Q2): a write of the fallback does, and
-    /// one with no check to come does not.
+    /// so does one with no check to come, so that its group can finish
+    /// (the lead's ruling on #257's re-review, B2); ENOSPC's hold still
+    /// stops it.
     pub(super) fn goes_into_reserve(&self, check: BoundCheck) -> bool {
         match check {
             BoundCheck::Fallback => true,
-            BoundCheck::NoCheck => self.evict_mutants().has(EvictMutants::UNCUT_INTO_RESERVE),
+            BoundCheck::NoCheck => !self
+                .evict_mutants()
+                .has(EvictMutants::NO_CHECK_OUT_OF_RESERVE),
             BoundCheck::Within | BoundCheck::Held => false,
         }
+    }
+
+    /// Whether the driver's word that no check is to come runs the held
+    /// writes again: always, but under the defect.
+    pub(super) fn unpending_reruns_held(&self) -> bool {
+        !self.evict_mutants().has(EvictMutants::UNPENDING_NO_RERUN)
     }
 
     /// Whether a release runs the held writes again (point 6): always,
@@ -695,9 +722,9 @@ impl<D: Dir> InPlace<D> {
         if check == BoundCheck::NoCheck {
             return format!(
                 "writes go past the bound of {bound} bytes on this cache volume: eviction is \
-                 not allowed and no cut is held, so no check of the uploader will come to allow \
-                 it (the fallback; cache_past_bound, cache_overshoot). Under the reserve they \
-                 are still held for free space"
+                 not allowed, and no cut is held or the uploader has no check of one to come, \
+                 so no check will allow it (the fallback; cache_past_bound, cache_overshoot). \
+                 They go into the reserve, as the fallback's do"
             );
         }
         match since_cut {
