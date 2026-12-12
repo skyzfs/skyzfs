@@ -757,7 +757,9 @@ fn scrub_turn<D: skyzfs_local::io::Dir>(
     let said = store.scrub_timer(now).then(|| {
         let expired = store.cache_figures().map_or(0, |f| f.scrub_expired);
         format!(
-            "the scrub's pass-through ended: no `scrub running=yes` came for {} s (the agent              says it every 30 s while its scrub runs, so it is gone or no longer says it); a              miss is stored again (cache_scrub_expired {expired})",
+            "the scrub's pass-through ended: no `scrub running=yes` came for {} s (the agent \
+             says it every 30 s while its scrub runs, so it is gone or no longer says it); a \
+             miss is stored again (cache_scrub_expired {expired})",
             SCRUB_EXPIRES.as_secs()
         )
     });

@@ -2331,3 +2331,105 @@ fn a_scrubs_miss_leaves_a_write_held_by_the_bound_as_it_was() {
 fn the_held_write_test_notices_a_miss_that_waits_for_its_fetch() {
     assert!(scrub_beside_a_held_write(crate::inplace::cache::ScrubMutants::WAITS).is_err());
 }
+
+/// Content kept of a fetch passed through covers its chunks against
+/// eviction, as a fetch under way does (M3.8, step 6b; #264's review,
+/// B1), though no waiting read is on them: the kept content is a whole
+/// fetch, and can be wider than the waiting read that keeps it. A scrub
+/// passed through; a miss `R1` over blocks 1784..1800 (the last 8 of
+/// chunk 6, the first 8 of chunk 7, all absent) is fetched as one,
+/// passed through and answered from that content `K`, while a miss `R2`
+/// over 1799..1802 waits on a fetch of 1800..1802 that object storage
+/// holds back, and keeps `K`. Block 1788 (chunk 6, which no waiting read
+/// covers) is written, cut 2 taken, committed and released, its marks
+/// firm; a pass with the share at 0 must not evict chunk 6, for a read
+/// of 1788 after it would find the block absent and inside `K`, and be
+/// answered with the base `K` was fetched from, not the write
+/// acknowledged before it (R9). Block 1788 reads as written, before and
+/// after `R2` is answered. The planted defect leaves `K` out of
+/// [`Cache::fetches`](crate::inplace::cache).
+fn kept_content_covers(mutants: u8) -> Result<(), String> {
+    const NEWER: [u8; 32] = [0xc2; 32];
+    let mut done = Vec::new();
+    let (mut rig, mut store, control) = committed(1401, 0);
+    store.plant_scrub(mutants);
+    let (first, held, w) = (6 * CHUNK + CHUNK - 8, 7 * CHUNK + 9, 6 * CHUNK + CHUNK - 4);
+    if !store.present_runs(first, 18).is_empty() {
+        return Err(format!(
+            "blocks {first}..{} not all absent: {:?}",
+            first + 18,
+            store.present_runs(first, 18)
+        ));
+    }
+    store.pass_scrub_through(true);
+    control.hold(true);
+    control.hold_block(held, true);
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: read_op(first, 16),
+        })
+        .expect("submitted");
+    store
+        .submit(Request {
+            id: RequestId(2),
+            op: read_op(first + 15, 3),
+        })
+        .expect("submitted");
+    control.hold(false);
+    if !answered(&mut store, &mut done, 1) {
+        return Err(format!("R1 was not answered: {:?}", control.asked()));
+    }
+    if control.asked() != [(first, 16), (first + 16, 2)] || done.iter().any(|c| c.id.0 == 2) {
+        return Err(format!("the fetches: {:?}, {done:?}", control.asked()));
+    }
+    let figures = store.cache_figures().expect("a cache volume");
+    if figures.passed != 16 || present(&store, w) {
+        return Err(format!("R1's fetch was not passed through: {figures:?}"));
+    }
+    rig.write(&mut store, 3, w, 1, 0xAB);
+    super::cuts::group(&mut store, 10, 8, 80);
+    commit_as(&mut store, 2, 8, NEWER);
+    rig.remote.commit(&rig.model);
+    assert!(run(&mut store, 4, Op::Flush).result.is_ok());
+    set_share(&mut store, 0);
+    store.allow_cache_eviction(true);
+    for _ in 0..10 {
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    if done.iter().any(|c| c.id.0 == 2) {
+        return Err("R2 was answered before its fetch".into());
+    }
+    store
+        .submit(Request {
+            id: RequestId(5),
+            op: read_op(w, 1),
+        })
+        .expect("submitted");
+    if !answered(&mut store, &mut done, 5) {
+        return Err("the read of the written block was not answered".into());
+    }
+    let at = done.iter().position(|c| c.id.0 == 5).expect("there");
+    let read = done.remove(at);
+    if read.result.is_err() || read.buf.map(|b| b.to_vec()) != Some(vec![0xAB; BLOCK_USIZE]) {
+        return Err(format!(
+            "block {w} read other than written, chunk 6 present: {}",
+            !store.present_runs(6 * CHUNK, CHUNK).is_empty()
+        ));
+    }
+    control.hold_block(held, false);
+    if !answered(&mut store, &mut done, 2) {
+        return Err("R2 was not answered".into());
+    }
+    rig.check(&mut store, "kept content")
+}
+
+#[test]
+fn content_kept_of_a_fetch_passed_through_covers_its_chunks_against_eviction() {
+    kept_content_covers(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_kept_content_test_notices_a_chunk_evicted_under_it() {
+    assert!(kept_content_covers(crate::inplace::cache::ScrubMutants::EVICTS_KEPT).is_err());
+}

@@ -248,6 +248,10 @@ impl ScrubMutants {
     /// move its end: it expires 90 s after the first `yes` (M3.8, step
     /// 6b).
     pub(crate) const YES_NOT_RENEWED: u8 = 1 << 4;
+    /// [`Cache::fetches`] leaves out the content kept of a fetch passed
+    /// through, so eviction may take a chunk only that content covers
+    /// (M3.8, step 6b; #264's review, B1).
+    pub(crate) const EVICTS_KEPT: u8 = 1 << 5;
 
     pub(crate) fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -477,7 +481,12 @@ impl<F> Cache<F> {
         self.fetching
             .iter()
             .map(|(&first, &(count, _))| (first, count))
-            .chain(self.passed.iter().map(|kept| (kept.first, kept.count)))
+            .chain(
+                self.passed
+                    .iter()
+                    .filter(|_| !self.scrub_mutants.has(ScrubMutants::EVICTS_KEPT))
+                    .map(|kept| (kept.first, kept.count)),
+            )
     }
 
     /// Whether a sync of the image is under way that took the tentative

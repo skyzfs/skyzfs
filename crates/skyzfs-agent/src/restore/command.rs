@@ -344,7 +344,6 @@ pub fn execute<H: Host>(
     }
 }
 
-/// Refused where a pool of the name `pool` is imported on this node.
 /// The exit code of a restore or browse that ended with `e`: 5 refused,
 /// 1 an error, 13 barred during a hold (M3.8, step 6: restore's `zpool
 /// add` of its log device while the clone's daemon holds a write), as
@@ -357,6 +356,7 @@ fn exit_of(e: &Error) -> i32 {
     }
 }
 
+/// Refused where a pool of the name `pool` is imported on this node.
 fn no_pool_named<U: undo::Undo>(u: &mut U, pool: &str) -> Result<(), Error> {
     if u.pools()?.iter().any(|(name, _)| name == pool) {
         return Err(Error::Refused(format!(
