@@ -8,7 +8,8 @@
 //! miss is answered from its own blocks, a write that allocates nothing
 //! goes on, and an `allow_cache_eviction(true)` or a `release_cut` lets
 //! the held writes go at once, with the read-ahead's fetches still held.
-//! Each rule has a planted defect that fails its test.
+//! Each rule has a planted defect that fails its test. A scrub passed
+//! through (step 6b) takes no read-ahead: its misses are never widened.
 //!
 //! The volume is 16 MiB, sixteen chunks of 256 blocks: chunks 0 and 15
 //! hold the labels. The read-ahead window is 16 blocks, and the cap two
@@ -514,4 +515,87 @@ fn the_held_writes_test_notices_a_cap_that_waits_or_is_not_applied() {
             );
         }
     }
+}
+
+/// A scrub's misses take no read-ahead (M3.8, step 6b, with step 7's
+/// cap): a miss widened before the scrub, its fetch held, holds
+/// [`AHEAD`] blocks of read-ahead under way; while a scrub is passed
+/// through, two misses each ask for their own block only, so the
+/// read-ahead under way stays at what the first holds and nothing is
+/// dropped (widened, the second would reach the cap and the third pass
+/// it). The first fetch, ended during the scrub, is passed through and
+/// gives its read-ahead back as a fill would; every read gives the base
+/// and nothing is filled. With the scrub off, the next miss is widened
+/// again.
+fn scrub_takes_no_read_ahead(mutants: u128, scrub: u8) -> Result<(), String> {
+    let (mut store, control) = started(7005, mutants);
+    store.plant_scrub(scrub);
+    let mut done = Vec::new();
+    control.hold_block(FIRST + 1, true);
+    submit(&mut store, 1, read_op(FIRST, 1));
+    if figures(&store).ahead_bytes != AHEAD * BLOCK {
+        return Err(format!("before the scrub: {:?}", figures(&store)));
+    }
+    store.pass_scrub_through(true);
+    for (id, block) in [(2, SECOND), (3, PAST)] {
+        control.hold_block(block, true);
+        submit(&mut store, id, read_op(block, 1));
+        let asked = control.asked();
+        if asked.last() != Some(&(block, 1)) {
+            return Err(format!("miss {id} during the scrub asked {asked:?}"));
+        }
+        let f = figures(&store);
+        if (f.ahead_bytes, f.ahead_dropped) != (AHEAD * BLOCK, 0) {
+            return Err(format!("miss {id} during the scrub: {f:?}"));
+        }
+    }
+    let filled = figures(&store).filled;
+    control.hold_block(FIRST + 1, false);
+    if !answered(&mut store, &mut done, 1) {
+        return Err("the first miss not answered once its fetch ended".into());
+    }
+    let f = figures(&store);
+    if (f.ahead_bytes, f.passed) != (0, WINDOW) {
+        return Err(format!("the first fetch ended during the scrub: {f:?}"));
+    }
+    for block in [SECOND, PAST] {
+        control.hold_block(block, false);
+    }
+    for id in [2, 3] {
+        if !answered(&mut store, &mut done, id) {
+            return Err(format!("miss {id} not answered"));
+        }
+    }
+    for (id, block) in [(1, FIRST), (2, SECOND), (3, PAST)] {
+        let read = done.iter().find(|c| c.id.0 == id).expect("there");
+        if read.result.is_err() || read.buf.as_ref().map(|b| b.to_vec()) != Some(base_of(block)) {
+            return Err(format!("miss {id} read other than the base"));
+        }
+    }
+    let f = figures(&store);
+    if (f.ahead_bytes, f.ahead_dropped, f.passed, f.filled) != (0, 0, WINDOW + 2, filled) {
+        return Err(format!("after the scrub's misses: {f:?}"));
+    }
+    store.pass_scrub_through(false);
+    submit(&mut store, 4, read_op(AFTER, 1));
+    let asked = control.asked();
+    if asked.last() != Some(&(AFTER, WINDOW)) {
+        return Err(format!("the miss after the scrub asked {asked:?}"));
+    }
+    if !answered(&mut store, &mut done, 4) {
+        return Err("the miss after the scrub not answered".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scrubs_misses_take_no_read_ahead_and_a_passed_fetch_gives_it_back() {
+    scrub_takes_no_read_ahead(0, 0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_scrub_read_ahead_test_notices_a_widened_miss_or_read_ahead_kept() {
+    use crate::inplace::cache::ScrubMutants;
+    assert!(scrub_takes_no_read_ahead(0, ScrubMutants::WIDENS).is_err());
+    assert!(scrub_takes_no_read_ahead(Mutants::CACHE_AHEAD_KEPT, 0).is_err());
 }

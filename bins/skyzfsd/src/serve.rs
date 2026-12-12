@@ -206,7 +206,7 @@ use std::time::{Duration, Instant};
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::inplace::{
     CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, Hold, HoldCuts, InPlace,
-    IntentAtStart, IntentFigures, OpenOptions, Opened, SpaceFigures, StartError,
+    IntentAtStart, IntentFigures, OpenOptions, Opened, SpaceFigures, StartError, SCRUB_EXPIRES,
 };
 use skyzfs_local::store::{FailureObserver, Waker, Zeroes};
 use skyzfs_local::volume::{Policy, VolumeError, LEGACY_NAME, VOLUME_NAME};
@@ -550,10 +550,12 @@ struct Flags {
     /// (`cut_commands.rs`).
     command: AtomicBool,
     /// The store holds writes for space (M3.8, step 3), or its status
-    /// still shows the word `enospc` latched (skyzfs/skyzfs#246): the
-    /// main thread wakes the queue's thread once a second for the
-    /// free-space timer and the status's post, which an idle device
-    /// would not give (the queue's wait ends by itself only after 20 s).
+    /// still shows the word `enospc` latched (skyzfs/skyzfs#246), or a
+    /// scrub is passed through (M3.8, step 6b): the main thread wakes
+    /// the queue's thread once a second for the free-space timer, the
+    /// scrub's expiry ([`scrub_turn`]) and the status's post, which an
+    /// idle device would not give (the queue's wait ends by itself only
+    /// after 20 s).
     held: AtomicBool,
 }
 
@@ -641,7 +643,9 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
 /// `zfs_dirty_data_max` and the floor it comes from. A `complete`
 /// volume's other fields are zeros, eviction's and the fallback's among
 /// them (step 4): the candidates' bytes, the times past the bound, and
-/// the chunks evicted and the passes run (step 4c).
+/// the chunks evicted and the passes run (step 4c), and whether a scrub
+/// is passed through, the blocks passed and the pass-through's
+/// expiries (step 6b).
 fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheShown {
     let held = CacheShown {
         hold: match space.hold {
@@ -679,6 +683,9 @@ fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheSh
         past_bound: f.past_bound,
         evicted: f.evicted,
         passes: f.passes,
+        scrub: f.scrub,
+        passed: f.passed,
+        scrub_expired: f.scrub_expired,
         present_blocks: f.present_blocks,
         slots_used: f.slots_used,
         fetches: f.fetches,
@@ -732,6 +739,31 @@ fn after_space_turn<D: skyzfs_local::io::Dir>(
     let said = std::iter::from_fn(|| store.take_hold_said()).collect();
     let again = held < held_before || store.evicting();
     (said, store.hold_shown(), again)
+}
+
+/// The scrub's expiry (M3.8, step 6b, the lead's ruling), on the queue's
+/// thread at each turn, after the desk's asks (so that a `scrub
+/// running=yes` told in the turn counts first): the store's
+/// [`InPlace::scrub_timer`] at `now`, which ends the pass-through where
+/// no `yes` came for [`SCRUB_EXPIRES`] (90 s; the agent says it every
+/// 30 s while its scrub runs). The line to say where it ended now, and
+/// whether a scrub is still passed through, for the main thread's wakes
+/// ([`Flags::held`]), so that the expiry comes within a second of its
+/// time on an idle device.
+fn scrub_turn<D: skyzfs_local::io::Dir>(
+    store: &mut InPlace<D>,
+    now: Instant,
+) -> (Option<String>, bool) {
+    let said = store.scrub_timer(now).then(|| {
+        let expired = store.cache_figures().map_or(0, |f| f.scrub_expired);
+        format!(
+            "the scrub's pass-through ended: no `scrub running=yes` came for {} s (the agent \
+             says it every 30 s while its scrub runs, so it is gone or no longer says it); a \
+             miss is stored again (cache_scrub_expired {expired})",
+            SCRUB_EXPIRES.as_secs()
+        )
+    });
+    (said, store.scrub_passed_through() == Some(true))
 }
 
 /// The line a start says where a `cache` volume of `size` bytes with
@@ -1759,7 +1791,13 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 for said in said {
                     say(said);
                 }
-                flags.held.store(held, Ordering::SeqCst);
+                // The scrub's expiry (M3.8, step 6b), after the desk's
+                // asks.
+                let (expired, scrub) = scrub_turn(pump.target(), Instant::now());
+                if let Some(said) = expired {
+                    say(said);
+                }
+                flags.held.store(held || scrub, Ordering::SeqCst);
                 if went_on && !ended {
                     again.wake();
                 }
@@ -3561,6 +3599,9 @@ mod tests {
             past_bound: 17,
             evicted: 18,
             passes: 19,
+            scrub: true,
+            passed: 20,
+            scrub_expired: 30,
             // The read-ahead's figures are the tests' (M3.8, item 5):
             // not in the status.
             ahead_bytes: 27,
@@ -3596,6 +3637,9 @@ mod tests {
                 reads_waiting: 6,
                 evicted: 18,
                 passes: 19,
+                scrub: true,
+                passed: 20,
+                scrub_expired: 30,
             }
         );
         assert_eq!(
@@ -4485,6 +4529,82 @@ mod tests {
     /// limit and 5 s more rather than holding it (R2). Mutant: the main
     /// thread never wakes the wait, and the stop waits for the queue's
     /// idle time.
+    /// The scrub's expiry at the queue's turn (M3.8, step 6b, the lead's
+    /// ruling), on a fake clock: one `yes` and no more, and the turn at
+    /// 90 s ends the pass-through, says one line naming the 90 s and the
+    /// count, and the main thread's wakes stop; a turn just before says
+    /// nothing and keeps the wakes; a `yes` every 30 s keeps it past
+    /// 90 s with no line; `no` ends it with no line, then or later.
+    /// Mutant: the turn does not look at the expiry (the line never
+    /// said).
+    #[test]
+    fn the_queues_turn_ends_a_scrub_with_no_yes_for_90_s_and_says_so() {
+        use skyzfs_local::fetch::FakeFetch;
+        use skyzfs_local::inplace::{create_cache, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        let disk = SimDisk::new(3);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a cache volume..",
+            size_mib: 2,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        create_cache(&disk, &config, [0xc0; 32]).expect("the volume");
+        let mut opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("opens");
+        let (fetch, _control) = FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
+        opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
+        let mut served = opened.start(None).expect("started");
+        let secs = Duration::from_secs;
+        let t0 = Instant::now();
+        assert_eq!(SCRUB_EXPIRES, secs(90));
+        assert_eq!(scrub_turn(&mut served, t0), (None, false));
+        served.pass_scrub_through_at(true, t0);
+        assert_eq!(
+            scrub_turn(&mut served, t0 + secs(89)),
+            (None, true),
+            "before 90 s"
+        );
+        let (said, scrub) = scrub_turn(&mut served, t0 + secs(90));
+        let said = said.expect("the expiry said at 90 s");
+        assert!(!scrub);
+        assert!(
+            said.contains("pass-through ended")
+                && said.contains("for 90 s")
+                && said.contains("every 30 s")
+                && said.ends_with("(cache_scrub_expired 1)"),
+            "{said}"
+        );
+        assert_eq!(scrub_turn(&mut served, t0 + secs(200)), (None, false));
+        // A `yes` every 30 s.
+        let t1 = t0 + secs(300);
+        for k in 0..5 {
+            served.pass_scrub_through_at(true, t1 + secs(30 * k));
+            assert_eq!(
+                scrub_turn(&mut served, t1 + secs(30 * k + 29)),
+                (None, true),
+                "{k}"
+            );
+        }
+        served.pass_scrub_through_at(false, t1 + secs(150));
+        assert_eq!(scrub_turn(&mut served, t1 + secs(150)), (None, false));
+        assert_eq!(scrub_turn(&mut served, t1 + secs(1000)), (None, false));
+        let figures = served.cache_figures().expect("a cache volume");
+        assert_eq!((figures.scrub, figures.scrub_expired), (false, 1));
+        assert_eq!(
+            cache_shown_of(Some(figures), served.space_figures()).scrub_expired,
+            1
+        );
+    }
+
     #[test]
     fn a_stop_with_a_read_waiting_for_storage_ends_within_its_limit() {
         use skyzfs_local::fetch::FakeFetch;

@@ -1153,6 +1153,14 @@ mod uploader {
             NOW
         }
 
+        /// Kept in [`SCRUBS_TOLD`], for the test of `scrub`.
+        fn pass_scrub_through(&mut self, running: bool) {
+            SCRUBS_TOLD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(running);
+        }
+
         /// Each block reads as its number's low byte; block
         /// [`FAILING`] fails, as a disk would.
         fn read_volume(&mut self, first: u64, buf: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
@@ -1166,6 +1174,10 @@ mod uploader {
             Ok(true)
         }
     }
+
+    /// What [`Counting`] was told of a scrub, in order; only
+    /// [`a_scrub_is_told_the_store_and_echoed`] tells it.
+    static SCRUBS_TOLD: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
 
     /// The block [`Counting`] fails to read.
     const FAILING: u64 = 200;
@@ -1666,27 +1678,55 @@ mod uploader {
         );
     }
 
-    /// `scrub` (M3.8, step 6) is refused `malformed` by either handler,
-    /// as a daemon that does not know the verb refuses it: the store does
-    /// not pass a scrub's misses through, and the agent reads any refusal
-    /// so. Mutant: `scrub` answered as taken, or `no-upload` without an
-    /// uploader.
+    /// `scrub` (M3.8, steps 6 and 6b) is told the store at its desk by
+    /// either handler, and echoed once the store has it: in order, each
+    /// time. A closed desk is `ended`; a queue that takes no turn within
+    /// the limit is `no-answer`, and its next turn tells the store all
+    /// the same.
+    ///
+    /// Mutants: `scrub` refused as before step 6b; the answer not the
+    /// request's (`yes` for `no`); the store not told; `no-upload` without
+    /// an uploader.
     #[test]
-    fn a_scrub_is_refused_as_not_passed_through() {
+    fn a_scrub_is_told_the_store_and_echoed() {
         let (tx, _rx) = mpsc::channel(handler::INBOX);
         let uploading = handler::uploader(A, tx, served(answered_desk()), no_snapshots, LIMIT)
             .expect("a handler");
         let refusing = handler::no_upload("none".into(), served(answered_desk()), LIMIT);
         for mut handler in [uploading, refusing] {
             for running in [true, false] {
-                match handler(&Request::Scrub(running), Vec::new()) {
-                    Reply::Refused(Code::Malformed, why) => {
-                        assert!(why.contains("pass-through is not built"), "{why}")
-                    }
-                    other => panic!("{other:?}"),
-                }
+                assert_eq!(
+                    handler(&Request::Scrub(running), Vec::new()),
+                    Reply::Scrub(running)
+                );
             }
         }
+        assert_eq!(
+            *SCRUBS_TOLD.lock().unwrap_or_else(|e| e.into_inner()),
+            [true, false, true, false]
+        );
+        let desk = answered_desk();
+        let mut handler = handler::no_upload("none".into(), served(Arc::clone(&desk)), LIMIT);
+        desk.close();
+        let reply = handler(&Request::Scrub(true), Vec::new());
+        assert!(matches!(reply, Reply::Refused(Code::Ended, _)), "{reply:?}");
+        // A desk no queue answers.
+        let desk = Desk::new(|| {});
+        let mut handler = handler::no_upload(
+            "none".into(),
+            served(Arc::clone(&desk)),
+            Duration::from_millis(50),
+        );
+        let reply = handler(&Request::Scrub(true), Vec::new());
+        assert!(
+            matches!(reply, Reply::Refused(Code::NoAnswer, ref why) if why.contains("told at its next")),
+            "{reply:?}"
+        );
+        assert!(desk.answer(&mut Counting), "the store was not told");
+        assert_eq!(
+            SCRUBS_TOLD.lock().unwrap_or_else(|e| e.into_inner()).last(),
+            Some(&true)
+        );
     }
 
     /// `read` answers the store's bytes from the desk, on either handler;

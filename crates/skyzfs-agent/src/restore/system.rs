@@ -3381,6 +3381,61 @@ mod tests {
         System::new(host, setup, Limits::default(), None, Box::new(|_| {}))
     }
 
+    /// The clone's daemon's status (M3.8, step 6) is read beside its
+    /// socket, in the volume's directory under the run directory: none
+    /// where the clone's volume is not made yet or there is no file, the
+    /// holds where there is, an error where the file is not a status
+    /// (review of #258: never called by a test before). Mutants: the
+    /// status read under the work directory and not its volume; a file
+    /// that is not a status taken for none.
+    #[test]
+    fn the_clones_status_is_read_beside_its_socket() {
+        let d = tempfile::tempdir().expect("dir");
+        let work = d.path().join("work");
+        let run_dir = d.path().join("run");
+        let setup = |host| {
+            let mut system = quiet(host);
+            system.setup.work = work.clone();
+            system.setup.run_dir = run_dir.clone();
+            system
+        };
+        // No volume yet: no daemon serves it.
+        let mut system = setup(crate::host::fake::Fake::default());
+        assert!(matches!(System::status(&mut system), Ok(None)));
+        fs::create_dir_all(work.join("vol")).expect("vol");
+        let status = skyzfs_control::volume_run_dir(&run_dir, &work.join("vol"))
+            .expect("the volume's run directory")
+            .join(crate::hold::STATUS);
+        // No file.
+        let mut system = setup(crate::host::fake::Fake::default());
+        assert!(matches!(System::status(&mut system), Ok(None)));
+        // Four writes held by free space, the oldest 61 s.
+        let mut bytes = vec![0u8; 1704];
+        bytes[..8].copy_from_slice(b"SKYZST26");
+        bytes[1472] = 1;
+        bytes[1568] = 2;
+        bytes[1576] = 4;
+        bytes[1592..1600].copy_from_slice(&61_000u64.to_le_bytes());
+        let mut host = crate::host::fake::Fake::default();
+        host.files.insert(status.clone(), bytes);
+        let mut system = setup(host);
+        let shown = System::status(&mut system)
+            .expect("read")
+            .expect("a status");
+        assert!(shown.cache);
+        let held = shown.held.expect("a hold");
+        assert_eq!(
+            (held.writes, held.oldest_ms, held.hold),
+            (4, 61_000, crate::hold::Hold::FreeSpace)
+        );
+        // Not a status.
+        let mut host = crate::host::fake::Fake::default();
+        host.files.insert(status, b"not a status".to_vec());
+        let mut system = setup(host);
+        let e = System::status(&mut system).expect_err("not a status");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
     #[test]
     fn a_datasets_local_values_are_read_in_two_passes_or_one_by_one() {
         let pairs = "zfs get -H -p -s local -o name,property all new/a";

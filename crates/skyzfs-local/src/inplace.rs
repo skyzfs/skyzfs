@@ -2688,7 +2688,7 @@ mod plant;
 mod pool;
 pub(crate) mod present;
 mod space;
-pub use cache::{BaseChange, CacheFigures, TakenUp};
+pub use cache::{BaseChange, CacheFigures, TakenUp, SCRUB_EXPIRES};
 pub use present::{PendingCut, PRESENT_NAME};
 mod start;
 pub(crate) mod state;

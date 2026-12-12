@@ -10,9 +10,10 @@
 //! beside the channel's socket ([`skyzfs_control::volume_run_dir`]):
 //! the file `skyzfsd status` reads (`skyzfs_ublk::status`), replaced
 //! whole by a rename, never torn. The agent reads it in its
-//! twenty-fourth version (`SKYZST24`, 1664 bytes) and its twenty-fifth
-//! (`SKYZST25`, 1680 bytes), which keep these fields at the same places,
-//! each 8 bytes little endian:
+//! twenty-fourth version (`SKYZST24`, 1664 bytes), its twenty-fifth
+//! (`SKYZST25`, 1680 bytes) and its twenty-sixth (`SKYZST26`, 1704
+//! bytes, M3.8 step 6b: the scrub passed through, after these), which
+//! keep these fields at the same places, each 8 bytes little endian:
 //!
 //! | Offset | Field |
 //! |---|---|
@@ -29,7 +30,7 @@
 //!   `SKYZST10` to `SKYZST23`): a daemon before M3.8's step 3, which
 //!   holds no write. Read as no status.
 //! - **Any other file** (another length, a foreign magic, or a version
-//!   after the twenty-fifth): an error. The agent cannot tell whether a
+//!   after the twenty-sixth): an error. The agent cannot tell whether a
 //!   write is held, so a person's barred command is refused and the
 //!   agent's own waits, as during a hold ([`crate::engine::admin`]).
 //!   Agent and daemon are deployed together, and a later status
@@ -74,7 +75,11 @@ pub const STATUS: &str = "status";
 const MAGIC_STEM: &[u8; 6] = b"SKYZST";
 
 /// The versions read, by magic and length.
-const READ: [(&[u8; 8], usize); 2] = [(b"SKYZST24", 1664), (b"SKYZST25", 1680)];
+const READ: [(&[u8; 8], usize); 3] = [
+    (b"SKYZST24", 1664),
+    (b"SKYZST25", 1680),
+    (b"SKYZST26", 1704),
+];
 
 /// The places of the fields read ([module docs](self)).
 const CACHE_VOLUME_AT: usize = 1472;
@@ -198,7 +203,7 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Shown>, String> {
         return Ok(None);
     }
     Err(format!(
-        "its magic `{}` is not of a version this agent reads (24 or 25)",
+        "its magic `{}` is not of a version this agent reads (24 to 26)",
         String::from_utf8_lossy(magic)
     ))
 }
