@@ -89,6 +89,7 @@ class Course:
             want = self.bound - STATE - self.committed + 64 * MIB
             w('fill.tsv', f'image_before\t{8 * MIB}\nshare\t{self.share}\nfill\t{self.committed - 8 * MIB}\n'
                           f'image\t{self.committed}\nsince_cut\t{4 * MIB}\npasses\t0\n')
+            w('start-check.txt', 'planted\n' if self.kind == 'plain' else f'not planted: --plant {self.kind}\n')
             w('hold.tsv', f'image\t{self.committed}\nsince_cut\t{4 * MIB}\nstate\t{STATE}\nshare\t{self.share}\n'
                           f'upload_state\tidle\nupload_eviction\tnot_told\nwant\t{want}\nimport_s\t2\n')
         w('sync.tsv', 'rc\t0\nseconds\t2\nlimit\t300\n')
@@ -298,6 +299,20 @@ class TestHold(Base):
         self.assertEqual(self.verdict('premise'), 'ok')
         self.c.gone('hold.tsv')
         self.assertEqual(self.verdict('premise'), 'ERROR')
+
+    def test_premise_names_the_start_check_where_serve_2_began_allowed(self):
+        # Run 49018613924: a daemon with the start check, serve 2 with no cut held, eviction allowed at its start.
+        self.assertEqual(self.c.judge()['start_check'], ('INFO', 'planted'))
+        self.c.w('hold.tsv', (f'image\t1\nsince_cut\t{4 * MIB}\nstate\t1\nshare\t{self.c.share}\nupload_state\tidle\n'
+                              f'upload_eviction\tallowed\nwant\t{64 * MIB}\n'))
+        self.c.w('start-check.txt', 'not offered\n')
+        got = self.c.judge()
+        self.assertEqual(got['premise'][0], 'ERROR')
+        self.assertIn("serve 2's start check: not offered", got['premise'][1])
+        self.assertEqual(got['start_check'], ('INFO', 'not offered'))
+        self.assertEqual(self.c.rc, 2)
+        self.c.gone('start-check.txt')
+        self.assertIn('start check: missing', self.c.judge()['premise'][1])
 
     def test_premise_is_the_rigs_where_eviction_was_allowed_in_the_outage(self):
         self.edit_rows(lambda i, r: i == 6, upload_eviction='allowed')

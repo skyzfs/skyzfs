@@ -99,8 +99,11 @@
 # 4. chold (ch_hold): `zpool scrub -w`, a filler that brings the image to
 #    CH_COMMIT_PCT % of the share, synced and committed (ch_settled;
 #    fill.tsv); the export, the drain (no cut held, the uploader idle),
-#    serve 1 stopped (SIGTERM); serve 2 with the plant and --lease-ttl-s
-#    CH_HOLD_LEASE_S takes the device over, and up to 30 s for a status
+#    serve 1 stopped (SIGTERM); serve 2 with the plant (chold's:
+#    `--plant no-start-check` where the help offers it, so that a start
+#    with no cut held leaves eviction not allowed; ch_s2_plant,
+#    start-check.txt) and --lease-ttl-s CH_HOLD_LEASE_S takes the device
+#    over, and up to 30 s for a status
 #    with upload_state idle (status-s2.txt: its uploader has stepped, with
 #    no cut to check); the bytes to write, WANT: the bound less the state
 #    and serve 2's image, CH_OVER_MB more, in whole 4 MiB files, refused
@@ -149,7 +152,8 @@
 #   hold.tsv (chold: serve 2's image, since-cut regions, state, share,
 #   upload_state and upload_eviction before the store went down, WANT, and
 #   the import's seconds with the store down);
-#   prescrub.rc;
+#   prescrub.rc; start-check.txt (planted, not offered, or not planted:
+#   the control's own plant);
 # - status-s0.txt, status-work.txt, status-rest.txt, end-status.txt;
 # - poll.tsv; files.tsv (NAME SHA-256 K, one a write); writer.err;
 #   work.tsv (want, written, rc, ended yes, limit or stall, seconds,
@@ -428,6 +432,26 @@ ch_want() {
     [ $((since + want + (CH_OVER_MB << 20))) -le "$share" ] \
         || rig_error "serve 2's since-cut regions $since with $want bytes to write and $CH_OVER_MB MiB more pass the share $share: the bound's hold cannot be reached (image $image, state $state, bound $bound)"
     CH_WANT=$want
+}
+# KIND: serve 2's plant (CH_S2_PLANT) and start-check.txt. A cache
+# volume restarted with no cut held allows eviction at its start where
+# the daemon has the uploader's start check (#267); `--plant
+# no-start-check` (test hooks) keeps it not allowed until a cut's check,
+# the case this course is for. chold: that plant where the help offers
+# it, none where it does not (a daemon with no start check needs none).
+# choldhe and choldnw: their own plant, since serve takes one --plant;
+# start-check.txt says the start check was not planted away.
+ch_s2_plant() {
+    if [ "$1" != plain ]; then
+        CH_S2_PLANT=("$CH_PLANT_OPT" "$1")
+        echo "not planted: $CH_PLANT_OPT $1" > "$CDIR/start-check.txt"
+    elif ch_plant_known no-start-check; then
+        CH_S2_PLANT=("$CH_PLANT_OPT" no-start-check)
+        echo planted > "$CDIR/start-check.txt"
+    else
+        CH_S2_PLANT=()
+        echo "not offered" > "$CDIR/start-check.txt"
+    fi
 }
 # PLANT...: chold, the bound's hold (the header). Serve 1's first commit,
 # the committed image, serve 2 with PLANT, WANT, the store down, the
@@ -758,7 +782,8 @@ ch_course() {
     ch_status s0
     ch_poll_start
     if [ "$family" = hold ]; then
-        if ! ch_hold "${plant[@]}"; then ch_lost; return 0; fi
+        ch_s2_plant "$kind"
+        if ! ch_hold "${CH_S2_PLANT[@]}"; then ch_lost; return 0; fi
     elif ! ch_work floor 0; then
         ch_lost; return 0
     fi

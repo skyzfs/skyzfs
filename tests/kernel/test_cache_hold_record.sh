@@ -158,6 +158,27 @@ is "... the scrub's exit kept for the check" "$(cat "$T/f/prescrub.rc" 2>/dev/nu
 is "... committed: since-cut at most 64 MiB and the uploader idle" \
     "$( (src; printf '%s %s ' "$CH_SETTLED" "$CH_COMMIT_PCT"); body_of ch_settled | grep -c '\[ "\$since" -le "\$CH_SETTLED" \] && \[ "\$state" = idle \]')" "67108864 85 1"
 
+# Serve 2's plant (ch_s2_plant): chold's `--plant no-start-check` where
+# the help offers it, none where not; a control's own plant.
+s2plant_with() { # KIND HELP-PLANTS
+    rm -rf "${T:?}/sp"; mkdir -p "$T/sp"
+    printf '#!/bin/sh\nprintf "skyzfsd serve --dir D\\n  [--plant %%s]\\n" "%s"\n' "$2" > "$T/sp/skyzfsd"
+    chmod +x "$T/sp/skyzfsd"
+    (src; CDIR=$T/sp; SKYZFSD=$T/sp/skyzfsd
+     rig_error() { echo rig_error; exit 2; }
+     ch_s2_plant "$1"; echo "${CH_S2_PLANT[*]}|$(cat "$CDIR/start-check.txt")")
+}
+is "chold's serve 2: --plant no-start-check where the help offers it" \
+    "$(s2plant_with plain 'hold-error|no-wake|no-start-check|punch-first')" "--plant no-start-check|planted"
+is "... none where it does not (no start check to plant away)" \
+    "$(s2plant_with plain 'hold-error|no-wake|punch-first')" "|not offered"
+is "... a control keeps its own plant (one --plant a serve)" \
+    "$(s2plant_with no-wake 'no-wake|no-start-check') $(s2plant_with hold-error 'no-start-check|hold-error')" \
+    "--plant no-wake|not planted: --plant no-wake --plant hold-error|not planted: --plant hold-error"
+is "... and the course hands it to serve 2 (ch_hold, ch_restart), serve 1 none" \
+    "$(body_of ch_course | grep -nE '^ +(ch_s2_plant "\$kind"|if ! ch_hold "\$\{CH_S2_PLANT\[@\]\}"; then ch_lost; return 0; fi|\[ "\$family" = hold \] \|\| SERVE_ARGS=)' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "[ ch_s2_plant if "
+
 # chold's serve 2 (ch_restart): serve 1 let go with no cut held, serve 2
 # with the plant and a long lease, up to 30 s for its uploader idle.
 restart_with() { # IDLE-FROM
@@ -446,8 +467,8 @@ is "a plant not offered: plant.txt says so and the course runs nothing" \
 is "the course: the plant, the seed, the value lowered and read back, the metaslabs, the volume, serve's arguments, serve, the poll, the hold or the floor's work" \
     "$(order_of ch_course '^    (if \[ "\$kind" = plain|elif ch_plant_known|cache_seed|zfs_tune|cat "\$ZFS_PARAMS/\$UNDER_PARAM" > "\$CDIR/dirty.txt"|ch_tune_loaded|ch_create|\[ "\$family" = hold \] \|\| SERVE_ARGS|serve_start|import_pool|ch_poll_start|if \[ "\$family" = hold \]; then$|elif ! ch_work)')" \
     'if elif cache_seed zfs_tune cat ch_tune_loaded ch_create [ serve_start import_pool ch_poll_start if elif import_pool '
-is "... chold: the hold with the plant, a course lost ends there; cfloor: its work, the same" \
-    "$(body_of ch_course | grep -c '^        if ! ch_hold "\${plant\[@\]}"; then ch_lost; return 0; fi$')$(body_of ch_course | grep -c '^    elif ! ch_work floor 0; then$')" 11
+is "... chold: the hold with serve 2's plant, a course lost ends there; cfloor: its work, the same" \
+    "$(body_of ch_course | grep -c '^        if ! ch_hold "\${CH_S2_PLANT\[@\]}"; then ch_lost; return 0; fi$')$(body_of ch_course | grep -c '^    elif ! ch_work floor 0; then$')" 11
 is "cfloornf: the value put back after the create and before serve, read as serve finds it" \
     "$(order_of ch_course '^    (ch_create|if \[ "\$kind" = no-fallback \]|cat "\$ZFS_PARAMS/\$UNDER_PARAM" > "\$CDIR/dirty-serve.txt"|serve_start)')" \
     'ch_create if cat serve_start '

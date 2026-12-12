@@ -92,7 +92,13 @@ held, cache-hold-record.sh's header says why):
 - premise: hold.tsv (serve 2's figures before the store went down) says
   upload_eviction not `allowed`, and the since-cut regions with the bytes
   to write within the share; no poll of the outage says upload_eviction
-  `allowed`. ERROR otherwise (the rig did not set the case up).
+  `allowed`. ERROR otherwise (the rig did not set the case up); an
+  allow at serve 2's start names start-check.txt: a daemon with the
+  uploader's start check (#267) allows eviction at a start with no cut
+  held unless served with `--plant no-start-check`.
+- start_check (INFO): start-check.txt, serve 2's plant: planted, not
+  offered (a daemon with no start check), or not planted (a control,
+  whose own plant serve 2 takes: one --plant a serve).
 - outage, fill, copies (INFO): the outage's uploader states and eviction
   words, cuts_held, cache_past_bound and the first held write; fill.tsv's
   figures; the most cache_used_copies against the copies' term.
@@ -673,8 +679,11 @@ def judge_premise(rows, f):
         return 'premise', 'ERROR', 'no hold.tsv: serve 2 was not started with the store down'
     since, want, share = number(h.get('since_cut')), number(h.get('want')), number(h.get('share'))
     if h.get('upload_eviction') == 'allowed':
+        sc = (f.text('start-check.txt') or 'missing').strip()
         return 'premise', 'ERROR', ('hold.tsv: upload_eviction allowed at serve 2\'s start, before the store went down: '
-                                    'a check came, and the bound\'s hold with eviction not allowed is not reached')
+                                    'a check came, and the bound\'s hold with eviction not allowed is not reached '
+                                    f'(serve 2\'s start check: {sc}; `--plant no-start-check` keeps a start with no '
+                                    'cut held from allowing it)')
     if since is None or want is None or share is None:
         return 'premise', 'ERROR', f'hold.tsv: since_cut {h.get("since_cut")}, want {h.get("want")}, share {h.get("share")}'
     if since + want > share:
@@ -690,6 +699,11 @@ def judge_premise(rows, f):
     return 'premise', 'ok', (f'serve 2: upload_state {h.get("upload_state")}, upload_eviction {h.get("upload_eviction")}, '
                              f'since-cut {since} with {want} to write within the share {share}; no poll of the outage '
                              f'({len(dr)}) with eviction allowed')
+
+
+def info_start_check(f):
+    """start-check.txt: whether serve 2 was given `--plant no-start-check` (chold), or its control's own plant."""
+    return 'start_check', 'INFO', (f.text('start-check.txt') or 'missing (a rig from before #267)').strip()
 
 
 def info_fill(f):
@@ -1086,6 +1100,7 @@ def judge_pins(f, rep, name):
     rep.put(*judge_held_age(rows))
     if family == 'hold':
         rep.put(*judge_premise(rows, f))
+        rep.put(*info_start_check(f))
         rep.put(*info_fill(f))
         rep.put(*info_outage(rows, f))
         rep.put(*info_copies(rows, size))
