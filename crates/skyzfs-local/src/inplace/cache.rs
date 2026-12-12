@@ -1501,6 +1501,8 @@ impl<D: Dir> InPlace<D> {
             if !self.mutants.has(super::Mutants::HELD_WOKEN_BY_TIMER_ONLY) {
                 self.run_held();
             }
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.no_wake_allowed(Instant::now());
         }
     }
 
