@@ -448,7 +448,18 @@ there, and the user decides when it merges.
   `hydrate-overwrites`, on a usage line of their own (so the
   `|punch-first]` edit still holds), each with `--hydrate` only; a third
   refused pair is `no-evict` with `hydrate-evicts`. The M3 notes' "M3.7:
-  as built" has the rest.
+  as built" has the rest. Since M3.7 (PR 2) `skyzfsd demote --dir DIR
+  [--bound BYTES]` makes a stopped `complete` volume a `cache` one with
+  every block present, its base head: only where the last serve kept the
+  intent map naming no region and head is the committed cut's commit
+  (exit 2 otherwise; 1 with no `remote`; 4 marked failed; 5 held or a
+  device present); the volume is never served with the policy switched
+  and the map not durable. The test-hooks build adds `demote
+  --kill-at-demote token|map|synced|new|rename|sync` and the plants
+  `demote-switch-first`, `demote-block-absent` and `demote-named-taken`
+  (demote's own `--plant`, not serve's). The walk of `--hydrate` has
+  eight fetches in flight since PR 2. The M3 notes' "M3.7 PR 2: as
+  built" has the rest.
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the
