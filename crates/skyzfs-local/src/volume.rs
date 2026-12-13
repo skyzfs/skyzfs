@@ -9,7 +9,8 @@
 //! renamed, and the directory synced. Only a change of the volume's
 //! policy writes it again, by the same procedure over the file that is
 //! there (the M3 notes' "N2 additions"): the promotion of a hydrated
-//! `cache` volume to `complete` (M3.7, `inplace/hydrate.rs`). Nothing
+//! `cache` volume to `complete` (M3.7, `inplace/hydrate.rs`), and the
+//! demotion of a `complete` one to `cache` (`inplace/demote.rs`). Nothing
 //! else changes it; a death in the procedure leaves the old file or the
 //! new one, whole. Little endian.
 //!

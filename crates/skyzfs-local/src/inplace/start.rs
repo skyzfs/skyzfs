@@ -973,9 +973,12 @@ impl<D: Dir> Opened<D> {
         }
         // A `complete` volume with a present map: a promotion (M3.7) cut
         // short after its volume file said `complete` and before the
-        // map's removal was durable. Every block is in the image, which
-        // the promotion synced first; the map says nothing any more, and
-        // goes, durably, before anything is served.
+        // map's removal was durable, or a demotion (`demote.rs`) cut
+        // short before its volume file said `cache` durably, whose map
+        // may be half made. Every block is in the image, which the
+        // promotion synced first and the demotion never changed; the map
+        // says nothing of a `complete` volume, and goes, durably, before
+        // anything is served.
         let stale = volume.policy == crate::volume::Policy::Complete
             && names.iter().any(|name| name == super::PRESENT_NAME)
             && !mutants.has(Mutants::STALE_MAP_KEPT);
@@ -1004,7 +1007,8 @@ impl<D: Dir> Opened<D> {
 
     /// Whether this open removed the present map of a `complete`
     /// volume: a promotion (M3.7) cut short after the volume file said
-    /// `complete`, before the map's removal was durable.
+    /// `complete`, before the map's removal was durable, or a demotion
+    /// cut short before the volume file said `cache`.
     pub fn stale_map_removed(&self) -> bool {
         self.stale_map_removed
     }

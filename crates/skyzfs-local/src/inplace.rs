@@ -2694,6 +2694,7 @@ impl<D: Dir> InPlace<D> {
 pub mod bound;
 mod cache;
 mod cuts;
+pub mod demote;
 mod evict;
 #[cfg(test)]
 pub(crate) mod harness;

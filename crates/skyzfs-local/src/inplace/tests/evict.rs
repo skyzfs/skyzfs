@@ -194,7 +194,7 @@ fn write_op(block: u64, count: u64, byte: u8) -> Op {
 /// Set the image's share of the bound to `share`, white-box: the bound
 /// is the copies' bound, the state and the share, and the copies'
 /// length is their bound.
-fn set_share(store: &mut InPlace<SimDisk>, share: u64) {
+pub(super) fn set_share(store: &mut InPlace<SimDisk>, share: u64) {
     let copies = state::default_bound(store.geometry.size_bytes());
     let (_, _, state) = store.used_by_kind().expect("a cache volume");
     store.copies_len = copies;
