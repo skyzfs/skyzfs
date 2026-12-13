@@ -161,6 +161,9 @@ class Course:
         w(f'{L}-s1.log', 'skyzfsd: serving device 0 (added)\n')
         w(f'{L}-s2.log', 'skyzfsd: serving device 0 (taken over)\n' + self.plant_log(plant))
         w(f'{L}-s3.log', 'skyzfsd: serving device 0 (taken over)\n')
+        # Serve 2's first status: the walk had filled 64 blocks.
+        w(f'{L}-s2-start.txt', status(cache_hydrate='running', cache_hydrated=PRESENT_A + 64,
+                                      cache_hydrate_total=BLOCKS, cache_hydrate_filled=64))
         common = dict(cache_hydrate_total=BLOCKS, upload_eviction='allowed', cache_passes=0)
         if plant:
             # hydrate-evicts: passes evict, present falls, never promoted.
@@ -237,10 +240,13 @@ class Course:
             killed = vfile(files=FILES_CACHE.replace('copies.img ', ''))
         else:
             killed = vfile()
+        if plant:
+            # promote-map-first: the map removed before the volume file.
+            killed = vfile('SKYZVOL2', 'cache', FILES_CACHE.replace('present.map ', '') + ' volume.new')
         w(f'{L}-vfile-killed.txt', killed)
         if plant:
             w(f'{L}-restart.tsv', 'outcome\tended\nstatus\t1\n')
-            w(f'{L}-restart.log', 'skyzfsd: the volume is cache and has no present map\n')
+            w(f'{L}-restart.log', 'skyzfsd: opening the store: the present map is missing or short\n')
             return
         w(f'{L}-restart.tsv', 'outcome\tready\n')
         stale = 'skyzfsd: a promoted volume\'s stale present map was removed: a promotion ...\n'
@@ -330,6 +336,32 @@ class Plain(Base):
         rows = [dict(cache_hydrate='promoted', upload_eviction='allowed', cache_evicted=0, cache_present_blocks=1)]
         self.c.w('ext4-a-polls.tsv', poll_rows(rows))
         self.assertIn('running', self.assertPin('ext4_a_promoted', 'FAILED', 1))
+
+    def test_no_status_read_at_all_is_the_rigs_not_waiting(self):
+        self.c.w('ext4-a-polls.tsv', poll_rows([{}, {}]))
+        self.assertPin('ext4_a_promoted', 'ERROR', 2)
+        self.assertPin('ext4_a_kept', 'ERROR', 2)
+
+    def test_an_empty_status_is_the_rigs_not_waiting(self):
+        self.c.w('ext4-a-restart.txt', '')
+        self.assertPin('ext4_a_restart', 'ERROR', 2)
+
+    def test_present_at_the_walks_start_from_serve_2(self):
+        # Serve 1 evicted 128 blocks after its status at rest: the blocks
+        # absent at the walk's start are serve 2's, not serve 1's at rest.
+        self.status('ext4-a-rest.txt', cache_present_blocks=PRESENT_A + 128, cache_volume=1, cache_bound=BOUND_A,
+                    cache_used_state=STATE)
+        self.assertPin('ext4_a_fetched', 'ok', 0)
+        self.assertIn(str(PRESENT_A), self.assertPin('ext4_a_rest', 'ok', 0))
+
+    def test_more_present_at_serve_2s_start_than_at_rest_is_not_reached(self):
+        self.status('ext4-a-s2-start.txt', cache_hydrate='running', cache_hydrated=PRESENT_A + 100,
+                    cache_hydrate_total=BLOCKS, cache_hydrate_filled=0)
+        self.assertPin('ext4_a_rest', 'ERROR', 2)
+
+    def test_no_first_status_of_serve_2_is_the_rigs(self):
+        self.c.drop('xfs-a-s2-start.txt')
+        self.assertPin('xfs_a_rest', 'ERROR', 2)
 
     def test_no_hydrate_key_waits(self):
         self.c.w('ext4-a-polls.tsv', poll_rows([dict(cache_present_blocks=1), dict(cache_present_blocks=2)]))
@@ -635,6 +667,10 @@ class Kill(Base):
         self.c.w('ext4-new-vfile-restart.txt', vfile())
         self.assertPin('ext4_new_state', 'FAILED', 1)
 
+    def test_new_promoted_with_volume_new_left_fails(self):
+        self.c.w('ext4-new-vfile-promote.txt', vfile(files=FILES_COMPLETE + ' volume.new'))
+        self.assertIn('volume.new', self.assertPin('ext4_new_promote', 'FAILED', 1))
+
     def test_new_with_a_block_absent_fails(self):
         self.status('xfs-new-restart-status.txt', cache_volume=1, cache_present_blocks=BLOCKS - 1)
         self.assertPin('xfs_new_state', 'FAILED', 1)
@@ -742,6 +778,28 @@ class Control(Base):
     def test_a_plant_not_said_shows_nothing(self):
         self.c.w('ext4-c-s2.log', 'skyzfsd: serving device 0 (taken over)\n')
         self.assertPin('ctl_overwrites', 'ERROR', 2)
+
+    def test_overwrites_with_a_refused_write_is_not_caught(self):
+        self.c.w('ext4-c-write.rc', '1\n')
+        self.c.w('ext4-c-write.err', 'dd: error writing: Input/output error\n')
+        got, rc, lines = self.got()
+        self.assertEqual(got['ctl_overwrites'], 'ERROR', lines)
+        self.assertIn('refused', lines['ctl_overwrites'][1])
+
+    def test_overwrites_with_neither_bytes_is_not_caught(self):
+        self.c.wb('ext4-c-chunk.bin', with_block(BASE_CHUNK, hc.T_BLOCK, bytes(4096)))
+        self.c.wb('ext4-c-restart-chunk.bin', with_block(BASE_CHUNK, hc.T_BLOCK, bytes(4096)))
+        self.assertPin('ctl_overwrites', 'ERROR', 2)
+
+    def test_map_first_refused_for_another_reason_is_not_caught(self):
+        self.c.w('ext4-new-restart.log', 'skyzfsd: opening the store: the volume is locked by another serve\n')
+        got, rc, lines = self.got()
+        self.assertEqual(got['ctl_map_first'], 'ERROR', lines)
+        self.assertIn('missing or short', lines['ctl_map_first'][1])
+
+    def test_map_first_with_the_map_left_by_the_kill_is_not_caught(self):
+        self.c.w('ext4-new-vfile-killed.txt', vfile('SKYZVOL2', 'cache', FILES_CACHE + ' volume.new'))
+        self.assertPin('ctl_map_first', 'ERROR', 2)
 
     def test_a_plant_missing_from_the_help_waits(self):
         self.c.w('plant.txt', 'offered hydrate-evicts\nmissing hydrate-overwrites\noffered promote-map-first\n')
