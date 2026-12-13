@@ -19,7 +19,8 @@ or the agent; a control line is CAUGHT only by its own rule.
 `--header` is the course's reader of the present map's header (page 0,
 the newest whole copy of three; crates/skyzfs-local present.rs's table):
 `KEY VALUE` lines, version, mark (none, begun, rebased), base, pending
-(yes or no), approved_head, approved_row (none, or yes), versions (of
+(yes or no), approved_head, approved_row (none, or STATE:NUMBER:GROUP),
+approved_commit and approved_token (each none where not named), versions (of
 every copy that carries the magic), or one line `error WHY`.
 
 The refusals (REFUSALS: the exit wanted and the words its standard
@@ -31,7 +32,7 @@ reads before (L-pre0, L-pre) was not at rest: ERROR, not reached.
 
 The pins (EXPECTED, in order; each a function below):
 - premises, ERROR where they do not hold: fs (ext4 and XFS under the
-  volume), rest_1 (C at rest, head its base), ag1_enrolled (the agent's
+  volume, their size against the reserve in fs-size.tsv), rest_1 (C at rest, head its base), ag1_enrolled (the agent's
   first publish enrolled the pool's GUIDs), ag2_under_way (a publish
   left under way), a_moved (node B's commit landed), cb_rolled,
   cc_rebased, ce_killed, cd_ready, bz_detach (the device deleted and
@@ -44,7 +45,8 @@ The pins (EXPECTED, in order; each a function below):
 - C (a) and (b), with X ca or cb: X_rebased (exit 0, `rebased onto H`;
   (a) through the agent, exit 0 from `skyzfsd`'s 0), X_dropped (no
   rebase.record, no copies.img), X_header_rebased (version 4, rebased,
-  approved head H, base H, no pending cut), X_punched (the image's
+  approved head H, base H, no pending cut, the approved row node B's row
+  as read before the discard, cut, commit and token: X-approved-row.txt), X_punched (the image's
   allocated bytes at most NEAR_ZERO after, at least BEFORE_MIN before, on
   the file system X names), X_used_zero (at the start: cache_used_image,
   cache_present_blocks and cuts_held 0), X_reads_head (every chunk of the
@@ -219,9 +221,18 @@ def read_header(raw):
         'base': h[88:120].hex() if h[80] == 1 else 'none',
         'pending': 'yes' if h[81] == 1 else 'no',
         'approved_head': h[168:200].hex() if version == 4 else 'none',
-        'approved_row': ('yes' if h[84] == 1 else 'none') if version == 4 else 'none',
+        'approved_row': 'none',
+        'approved_commit': 'none',
+        'approved_token': 'none',
         'versions': ','.join(str(v) for v in versions) or 'none',
     }
+    if version == 4 and h[84] == 1:
+        n, g = struct.unpack_from('<QQ', h, 216)
+        out['approved_row'] = f'{h[200:216].hex()}:{n}:{g}'
+        if h[85] == 1:
+            out['approved_commit'] = h[232:264].hex()
+        if h[86] == 1:
+            out['approved_token'] = h[264:280].hex()
     return out
 
 
@@ -376,15 +387,16 @@ def dry_run_said(text):
     return out
 
 
-def judge_dry_run(f, moved):
+def judge_dry_run(f, moved, base):
     line = judge_refusal(f, 'b_dry_run')
     if line[1] != 'ok':
         return line
+    if base is None:
+        return 'b_dry_run', 'ERROR', 'C\'s base at the stop is not known (no a-row.txt): not reached'
     d = dry_run_said(f.text('b_dry_run.out'))
     wrong = []
     if moved is not None and d.get('head') != moved:
         wrong.append(f'head {d.get("head", "missing")}, not node B\'s {moved}')
-    base = (f.head('rest-1-row.txt') or '')
     if d.get('base') != base:
         wrong.append(f'base {d.get("base", "missing")}, not C\'s {base or "?"}')
     held = number(d.get('held_copies_bytes'))
@@ -407,7 +419,11 @@ def judge_fs(f):
         got[fs] = (t or '').split()[0] if (t or '').split() else None
     if got != {'ext4': 'ext4', 'xfs': 'xfs'}:
         return 'fs', 'ERROR', f'the file systems are {got}, not ext4 and xfs'
-    return 'fs', 'ok', 'the volume\'s directory on ext4, then on XFS'
+    size = f.table('fs-size.tsv')
+    if size is None or number(size.get('fs_mb')) is None:
+        return 'fs', 'ERROR', 'no fs-size.tsv: the loop file systems\' size against the reserve is not known'
+    return 'fs', 'ok', (f'the volume\'s directory on ext4, then on XFS, each {size["fs_mb"]} MiB (the reserve '
+                        f'{size.get("reserve_mb")} MiB, zfs_dirty_data_max {size.get("dirty_data_max")})')
 
 
 def judge_rest(f):
@@ -449,6 +465,8 @@ def judge_under_way(f):
 
 def judge_moved(f, label, key, was):
     rc, h = f.rc(f'{label}-moved.rc'), f.head(f'{label}-moved.txt')
+    if was is None:
+        return key, 'ERROR', f'no {label}-row.txt: node B\'s row before the commit ({label}) is not known'
     if rc != '0' or h is None or h == was:
         return key, 'ERROR', f'node B\'s commit ({label}) ended {rc}, head {h}: head was not moved'
     return key, 'ok', f'node B committed {h[:16]} onto head'
@@ -528,7 +546,7 @@ def judge_header(f, label, key, want):
     wrong = [f'{k} {hd.get(k, "missing")}, not {v}' for k, v in want.items() if hd.get(k) != v]
     if wrong:
         return key, 'FAILED', '; '.join(wrong)
-    return key, 'ok', said(hd, 'version', 'mark', 'base', 'pending', 'approved_head', 'versions')
+    return key, 'ok', said(hd, 'version', 'mark', 'base', 'pending', 'approved_head', 'approved_row', 'versions')
 
 
 def judge_punched(f, x, fs):
@@ -669,6 +687,15 @@ def judge_advanced(f, x):
     return key, 'ok', said(st, *keys)
 
 
+def approved_row_said(r):
+    """node B's row as read before the discard -> the header's approved row fields it must equal."""
+    state = r.get('state')
+    if state in (None, 'none'):
+        return {'approved_row': 'none', 'approved_commit': 'none', 'approved_token': 'none'}
+    return {'approved_row': f'{state}:{r.get("number")}:{r.get("group")}',
+            'approved_commit': r.get('commit', 'none'), 'approved_token': r.get('token', 'none')}
+
+
 def case_keys(x):
     return [k for k, _ in EXPECTED if (k.startswith(f'c{x}_') or k == f'ctl_c{x}_local') and k != 'cb_rolled']
 
@@ -678,11 +705,17 @@ def case_lines(f, x, h, fs, agent):
         return not_reached(case_keys(x), 'the approved head is not known')
     label = 'a_rebase' if x == 'a' else 'b_rebase'
     end_head = (f.row(f'{x}-end-row.txt') or {}).get('head', '?')
+    approved = f.row(f'{x}-approved-row.txt')
+    if approved is None:
+        rebased = (f'c{x}_header_rebased', 'ERROR', f'no {x}-approved-row.txt: the row approved is not known')
+    else:
+        rebased = judge_header(f, f'{x}-after', f'c{x}_header_rebased',
+                               {'version': '4', 'mark': 'rebased', 'approved_head': h, 'base': h, 'pending': 'no',
+                                **approved_row_said(approved)})
     return [
         judge_rebased(f, x, label, h, agent),
         judge_dropped(f, x),
-        judge_header(f, f'{x}-after', f'c{x}_header_rebased',
-                     {'version': '4', 'mark': 'rebased', 'approved_head': h, 'base': h, 'pending': 'no'}),
+        rebased,
         judge_punched(f, x, fs),
         judge_used_zero(f, x),
         judge_reads_head(f, x),
@@ -878,7 +911,9 @@ def judge_pins(f):
     lines = [judge_fs(f), judge_refusal(f, 'b_not_cache'), judge_rest(f), judge_enrolled(f), judge_under_way(f)]
     rest = lines[2]
     lines.append(judge_refusal(f, 'b_nostop_base', rest))
-    base = f.head('rest-1-row.txt')
+    # C's base at the stop: head in the row the guarded commit read last
+    # (a-row.txt), not at rest (serve 2's import may commit a cut first).
+    base = f.head('a-row.txt')
     moved_line = judge_moved(f, 'a', 'a_moved', base)
     lines.append(moved_line)
     moved = f.head('a-moved.txt') if moved_line[1] == 'ok' else None
@@ -892,7 +927,7 @@ def judge_pins(f):
     held = (f.text('b-lock-held.txt') or '').strip()
     lines.append(judge_refusal(f, 'b_lock', ('b_lock_taken', 'ok' if held == 'held' else 'ERROR')))
     lines.append(judge_refusal(f, 'b_onto', stop))
-    lines.append(judge_dry_run(f, moved))
+    lines.append(judge_dry_run(f, moved, base))
     unread = 'ok' if f.rc('b-unreadable-set.txt.rc') == '0' else 'ERROR'
     lines.append(judge_refusal(f, 'b_unreadable', ('b_unreadable_set', unread)))
     lines += case_lines(f, 'a', moved, 'ext4', True)

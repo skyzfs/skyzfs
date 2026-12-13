@@ -33,10 +33,11 @@ CHUNKS = SIZE // MIB
 
 
 def h(n):
-    return f'{n:064x}'
+    """A commit whose first 16 hex digits (what a reason names) differ from every other's."""
+    return f'{n:016x}' * 4
 
 
-H0, HA, HA2, HB2, C1, C2, CE1, D1, DK = (h(0x100 + i) for i in range(9))
+H0, HA, HA2, HB2, C1, C2, CE1, D1, DK, H1 = (h(0x100 + i) for i in range(10))
 STATE = '3c' * 16
 TOKEN = '7e' * 16
 LEASE = ('runner:abc', '4', '1765000000000')
@@ -54,7 +55,7 @@ def read_of(seed):
 
 def header(**kv):
     want = {'version': '3', 'seq': '7', 'mark': 'none', 'base': H0, 'pending': 'no', 'approved_head': 'none',
-            'approved_row': 'none', 'versions': '3,3,3'}
+            'approved_row': 'none', 'approved_commit': 'none', 'approved_token': 'none', 'versions': '3,3,3'}
     want.update(kv)
     return ''.join(f'{k} {v}\n' for k, v in want.items())
 
@@ -86,6 +87,7 @@ class Course:
             return
         w('fs-ext4.txt', 'ext4 /dev/loop3 rw,relatime\n')
         w('fs-xfs.txt', 'xfs /dev/loop4 rw,relatime\n')
+        w('fs-size.tsv', 'dirty_data_max\t1646960640\nreserve_mb\t4712\nfs_mb\t7784\n')
         for label, (code, words, ran) in rc.REFUSALS.items():
             self.refusal(label, code, words, ran)
         # 1: at rest, head the base; the agent's publishes.
@@ -97,21 +99,24 @@ class Course:
         w('ag2-publish.rc', '7\n')
         w('ag2-record.txt', f'enrolled skzcut pool_guid={POOL_GUID} leaf_guid=987\npublish crb2 phase=begun\n')
         # A: node B commits, the stop.
+        # Serve 2's import committed a cut first: C's base at the stop is H1, past rest-1's H0.
+        w('a-row.txt', row(H1, g=60))
         self.moved('a', HA)
         self.wait('a', 4, upload_state='no_descent', upload_eviction='stopped', cuts_held=1,
-                  upload_why=f'cut 2 waits: head {HA[:16]} not from base {H0[:16]}, pending none',
+                  upload_why=f'cut 2 waits: head {HA[:16]} not from base {H1[:16]}, pending none',
                   upload='stopped: head moved; the way out is `skyzfsd rebase` (or `skyzfs-agent rebase`)')
         w('b-lock-held.txt', 'held\n')
         w('b-unreadable-set.txt.rc', '0\n')
-        w('b_dry_run.out', f'head {HA}\nhead_parent {H0}\nbase {H0}\npending none\nrow {STATE}:4:50\nlease '
+        w('b_dry_run.out', f'head {HA}\nhead_parent {H1}\nbase {H1}\npending none\nrow {STATE}:4:50\nlease '
                            f'holder={LEASE[0]} epoch={LEASE[1]} expires_unix_ms={LEASE[2]}\nheld_copies_bytes 4194304\n'
                            f'present_bytes 8388608\napprove skyzfsd rebase --dir /v --run-dir /r --discard-local '
                            f'--pool-exported --onto {HA} --yes\n')
         # C (a) and (b).
-        self.case('a', HA, HA2, 'ext4', agent=True)
+        self.case('a', HA, HA2, 'ext4', agent=True,
+                  approved_row=(rc.FOREIGN_STATE, 1, 1060, HA, rc.FOREIGN_TOKEN))
         w('b-rolled.txt', f'head\t{H0}\n')
         w('b-rolled.txt.rc', '0\n')
-        self.case('b', H0, HB2, 'xfs', agent=False)
+        self.case('b', H0, HB2, 'xfs', agent=False, approved_row=(STATE, 9, 90, HA2, TOKEN))
         # C (c).
         self.moved('c1', C1)
         self.moved('c2', C2)
@@ -129,7 +134,7 @@ class Course:
         w('e-row.txt', row(CE1))
         w('e-log.txt', log((CE1, C2), (C2, C1), (C1, HB2)))
         w('header-e-before.tsv', header(version=4, mark='rebased', pending='yes', approved_head=C2, base=C2,
-                                        approved_row='yes'))
+                                        approved_row=f'{STATE}:4:50', approved_commit=C2, approved_token=TOKEN))
         self.wait('e', 2, upload_bases_advanced=1, upload_eviction='allowed', upload_found_committed=1,
                   upload_state='idle')
         w('header-e-end.tsv', header(base=CE1, versions='3,4,4'))
@@ -190,8 +195,10 @@ class Course:
         self.w(f'{label}-wait.tsv', f'seconds\t{seconds}\nlimit\t90\n')
         self.w(f'{label}-status.txt', status(**st))
 
-    def case(self, x, approved, end, fs, agent):
+    def case(self, x, approved, end, fs, agent, approved_row):
         w = self.w
+        st, n, g, commit, token = approved_row
+        w(f'{x}-approved-row.txt', row(approved, state=st, n=n, g=g, commit=commit, token=token))
         w(f'{x}_rebase.rc', '0\n')
         w(f'{x}_rebase.out', f'rebased onto {approved}: discarded 4194304 bytes of held cuts\' copies and 8388608 '
                              'present bytes\n')
@@ -199,7 +206,8 @@ class Course:
           if agent else '')
         w(f'files-{x}-after.txt', 'home.img\nlock\npresent.map\nremote\nvolume.start\n')
         w(f'header-{x}-after.tsv', header(version=4, mark='rebased', base=approved, approved_head=approved,
-                                          approved_row='yes', versions='4,3,3'))
+                                          approved_row=f'{st}:{n}:{g}', approved_commit=commit,
+                                          approved_token=token, versions='4,3,3'))
         w(f'alloc-{x}-before.tsv', f'fstype\t{fs}\nallocated\t{12 * MIB}\nlength\t{SIZE}\n')
         w(f'alloc-{x}-after.tsv', f'fstype\t{fs}\nallocated\t4096\nlength\t{SIZE}\n')
         w(f'{x}-start.txt', status(cuts_held=0, cache_used_image=0, cache_present_blocks=0, upload_eviction='not_told'))
@@ -396,6 +404,22 @@ class Stop(Base):
         self.c.w('b_dry_run.out', f'head {HA}\nbase {H0}\nheld_copies_bytes 0\napprove x --onto {HA} --yes\n')
         self.assertPin('b_dry_run', 'FAILED', 1)
 
+    def test_the_base_at_rest_before_serve_2_is_not_cs_base_at_the_stop(self):
+        """The reason and the dry run name the base the guarded commit read (a-row.txt), not rest-1's."""
+        self.c.w('a-status.txt', status(upload_state='no_descent', upload_eviction='stopped', cuts_held=1,
+                                        upload_why=f'cut 2 waits: head {HA[:16]} not from base {H0[:16]}',
+                                        upload='the way out is `skyzfsd rebase`'))
+        self.assertPin('a_why', 'FAILED', 1)
+
+    def test_the_dry_runs_base_must_be_cs_at_the_stop(self):
+        self.c.w('b_dry_run.out', f'head {HA}\nbase {H0}\nheld_copies_bytes 1\napprove x --onto {HA} --yes\n')
+        self.assertPin('b_dry_run', 'FAILED', 1)
+
+    def test_no_row_before_the_commit_is_not_reached(self):
+        self.c.drop('a-row.txt')
+        got, r, _ = self.got()
+        self.assertEqual((got['a_moved'], got['a_why'], got['b_dry_run'], r), ('ERROR', 'ERROR', 'ERROR', 2))
+
     def test_head_not_moved_is_not_reached(self):
         self.c.w('a-moved.rc', '6\n')
         got, r, _ = self.got()
@@ -438,6 +462,25 @@ class Discard(Base):
             self.c.w(f'header-{x}-after.tsv', header(version=4, mark='begun', base=appr, approved_head=appr))
             self.assertPin(f'c{x}_header_rebased', 'FAILED', 1)
         self.each(f)
+
+    def test_the_approved_row_not_kept_fails(self):
+        """Astra's third finding: the row approved at --yes must be in the v4 header, cut, commit and token."""
+        for x, approved in (('a', HA), ('b', H0)):
+            for change in ({'approved_row': 'none', 'approved_commit': 'none', 'approved_token': 'none'},
+                           {'approved_commit': h(0x555)}, {'approved_token': '00' * 16}):
+                with self.subTest(x=x, change=change):
+                    good = os.path.join(self.c.r, f'header-{x}-after.tsv')
+                    with open(good) as fh:
+                        keep = fh.read()
+                    hd = cc.read_status(keep)
+                    hd.update(change)
+                    self.c.w(f'header-{x}-after.tsv', ''.join(f'{k} {v}\n' for k, v in hd.items()))
+                    self.assertPin(f'c{x}_header_rebased', 'FAILED', 1)
+                    self.c.w(f'header-{x}-after.tsv', keep)
+
+    def test_no_approved_row_read_is_not_reached(self):
+        self.c.drop('b-approved-row.txt')
+        self.assertPin('cb_header_rebased', 'ERROR', 2)
 
     def test_the_old_base_kept_fails(self):
         self.c.w('header-a-after.tsv', header(version=4, mark='rebased', base=H0, approved_head=HA))
@@ -617,6 +660,10 @@ class Moved(Base):
 
 
 class Premises(Base):
+    def test_no_size_against_the_reserve_is_not_reached(self):
+        self.c.drop('fs-size.tsv')
+        self.assertPin('fs', 'ERROR', 2)
+
     def test_one_file_system_is_not_reached(self):
         self.c.w('fs-xfs.txt', 'ext4 /dev/loop4 rw\n')
         self.assertPin('fs', 'ERROR', 2)
@@ -719,9 +766,14 @@ def page(seq, version=3, mark=0, base=None, pending=False, approved=None, row_na
         p[82] = 1
     if version == 4:
         p[83] = mark
-        p[84] = 1 if row_named else 0
         if approved:
             p[168:200] = bytes.fromhex(approved)
+        if row_named:
+            p[84], p[85], p[86] = 1, 1, 1
+            p[200:216] = bytes.fromhex(STATE)
+            struct.pack_into('<QQ', p, 216, 12, 345)
+            p[232:264] = bytes.fromhex(C1)
+            p[264:280] = bytes.fromhex(TOKEN)
     if seal:
         struct.pack_into('<I', p, PAGE - 4, crc32c_ref(bytes(p[:PAGE - 4])))
     return bytes(p)
@@ -736,12 +788,17 @@ class Header(unittest.TestCase):
         raw = page(5, base=H0) + page(7, version=4, mark=2, base=HA, approved=HA, row_named=True) + page(6, base=H0)
         got = rc.read_header(raw + bytes(PAGE * 3))
         self.assertEqual(got, {'version': '4', 'seq': '7', 'mark': 'rebased', 'base': HA, 'pending': 'no',
-                               'approved_head': HA, 'approved_row': 'yes', 'versions': '3,4,3'})
+                               'approved_head': HA, 'approved_row': f'{STATE}:12:345', 'approved_commit': C1,
+                               'approved_token': TOKEN, 'versions': '3,4,3'})
 
     def test_a_torn_copy_is_passed_over(self):
         raw = page(5, base=H0) + page(9, version=4, mark=1, base=HA, seal=False) + page(6, base=C1)
         got = rc.read_header(raw)
         self.assertEqual((got['seq'], got['base'], got['version'], got['versions']), ('6', C1, '3', '3,4,3'))
+
+    def test_a_row_approved_absent(self):
+        got = rc.read_header(page(3, version=4, mark=2, base=C2, approved=C2) + page(1) + page(2))
+        self.assertEqual((got['approved_row'], got['approved_commit'], got['approved_token']), ('none',) * 3)
 
     def test_the_begun_mark_and_the_pending_cut(self):
         got = rc.read_header(page(3, version=4, mark=1, base=C2, pending=True, approved=C2) + page(1) + page(2))
