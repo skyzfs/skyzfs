@@ -26,6 +26,13 @@
 //! volume's newest commit, whose content is the image's. Nothing is
 //! written to object storage.
 //!
+//! With `--dry-run` (M3.9's preparation) every check above is made,
+//! object storage's included, and nothing is changed: no step is run,
+//! the lock is taken and let go. It prints the line the demotion would
+//! print, with "would demote" for "demoted", and a line that nothing
+//! was changed, exit 0; a refusal (2, 4 or 5 above) is said as above
+//! and ends with 2; where it cannot tell (1 above) it ends with 1.
+//!
 //! A demotion cut off after one of its steps leaves the volume whole:
 //! `complete` before the rename, and the command run again ends it;
 //! `cache` with every block present after. One cut off inside its first
@@ -65,6 +72,11 @@ impl Mutants {
     pub(crate) const HEAD_NOT_COMPARED: u8 = 1 << 1;
     /// A device under the recorded number is not looked for.
     pub(crate) const DEVICE_NOT_CHECKED: u8 = 1 << 2;
+    /// `--dry-run` demotes all the same.
+    pub(crate) const DRY_RUN_RUNS: u8 = 1 << 3;
+    /// `--dry-run` passes a refusal's own status on (4 or 5) instead of
+    /// 2.
+    pub(crate) const DRY_RUN_KEEPS_STATUS: u8 = 1 << 4;
 
     fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
@@ -94,8 +106,33 @@ pub(crate) fn demote_with(
     mutants: Mutants,
 ) -> Output {
     match demote_or(demoting, control, boot, look, reached, mutants) {
-        Ok(output) | Err(output) => output,
+        Ok(output) => output,
+        Err(output) if demoting.dry_run => dry_refused(output, mutants),
+        Err(output) => output,
     }
+}
+
+/// What `--dry-run` says of a refusal: the refusal as a demotion says
+/// it, then that nothing was changed; 2 for any refusal, 1 where it
+/// could not tell.
+fn dry_refused(mut output: Output, mutants: Mutants) -> Output {
+    let exit = output.exit;
+    let (verdict, ends) = match exit {
+        Exit::Error => (
+            "could not tell whether a demotion would succeed",
+            Exit::Error,
+        ),
+        _ => ("a demotion would be refused", Exit::Usage),
+    };
+    let _ = writeln!(
+        output.err,
+        "skyzfsd: demote: dry run: {verdict} (it would exit {}); nothing was changed",
+        exit.status()
+    );
+    if !mutants.has(Mutants::DRY_RUN_KEEPS_STATUS) {
+        output.exit = ends;
+    }
+    output
 }
 
 fn said(exit: Exit, err: impl std::fmt::Display) -> Output {
@@ -166,6 +203,16 @@ fn demote_or(
         base: looked.head,
         bound,
     };
+    if demoting.dry_run && !mutants.has(Mutants::DRY_RUN_RUNS) {
+        return Ok(Output {
+            exit: Exit::Done,
+            out: format!(
+                "would demote to cache: {}\ndry run: every check passed; nothing was changed\n",
+                demoted_line(&looked.head, &found, bound)
+            ),
+            err,
+        });
+    }
     let ended = run(&dir, &found, &demotion, reached, demoting)
         .map_err(|e| said(Exit::Error, format!("demoting the volume: {e}")))?;
     match ended {
@@ -181,26 +228,30 @@ fn demote_or(
             output.err.insert_str(0, &err);
             Ok(output)
         }
-        Demoted::Done => {
-            let mut out = format!(
-                "demoted to cache: base {}, {} blocks present",
-                hex(&looked.head),
-                found.blocks()
-            );
-            match bound {
-                Some(bound) => {
-                    let _ = write!(out, ", bound {} bytes", bound.bytes);
-                    out.push_str(&first_start_said(found.volume.size, bound));
-                }
-                None => out.push_str(", unbounded"),
-            }
-            Ok(Output {
-                exit: Exit::Done,
-                out: format!("{out}\n"),
-                err,
-            })
-        }
+        Demoted::Done => Ok(Output {
+            exit: Exit::Done,
+            out: format!(
+                "demoted to cache: {}\n",
+                demoted_line(&looked.head, &found, bound)
+            ),
+            err,
+        }),
     }
+}
+
+/// What the demotion's line says after "demoted to cache: ": the base,
+/// the blocks present and the bound, with a bound what the first start
+/// will find ([`first_start_said`]).
+fn demoted_line(base: &[u8; 32], found: &demote::Demotable, bound: Option<Bound>) -> String {
+    let mut out = format!("base {}, {} blocks present", hex(base), found.blocks());
+    match bound {
+        Some(bound) => {
+            let _ = write!(out, ", bound {} bytes", bound.bytes);
+            out.push_str(&first_start_said(found.volume.size, bound));
+        }
+        None => out.push_str(", unbounded"),
+    }
+    out
 }
 
 /// What the line of a bounded demotion says of its first start

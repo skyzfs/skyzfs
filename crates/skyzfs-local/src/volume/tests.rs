@@ -361,3 +361,35 @@ fn the_write_unit_is_the_larger_of_page_and_block() {
     assert_eq!(write_unit_for(131_072), None);
     assert_eq!(write_unit_for(3000), None);
 }
+
+/// The page-size audit (M3.9's preparation): on a system of 16 or
+/// 64 KiB pages a new volume's write unit is the page, or the file
+/// system's block where that is larger; a block above 64 KiB has no
+/// unit. Mutant: the page left out, 4 KiB put back.
+fn units_on_large_pages(unit: impl Fn(u32, u64) -> Option<u32>) -> Result<(), String> {
+    for (page, block, want) in [
+        (16 << 10, 4096, Some(16 << 10)),
+        (16 << 10, 512, Some(16 << 10)),
+        (16 << 10, 65536, Some(65536)),
+        (64 << 10, 4096, Some(64 << 10)),
+        (64 << 10, 16 << 10, Some(64 << 10)),
+        (64 << 10, 131_072, None),
+        (4096, 4096, Some(4096)),
+        // A page above what a volume can have is taken as its most.
+        (1 << 20, 4096, Some(MAX_WRITE_UNIT)),
+    ] {
+        let got = unit(page, block);
+        if got != want {
+            return Err(format!("page {page}, block {block}: {got:?}, not {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_write_unit_on_large_pages_is_the_page() {
+    units_on_large_pages(unit_for).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(unit_for(crate::fs::page_size(), 512), write_unit_for(512));
+    let said = units_on_large_pages(|_, block| unit_for(4096, block)).expect_err("caught");
+    assert!(said.contains("page 16384, block 4096"), "{said}");
+}

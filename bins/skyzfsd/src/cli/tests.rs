@@ -216,7 +216,22 @@ fn demote_takes_a_bound_and_its_hooks_by_name() {
     assert!(plain("demote --dir /v/a --bound x").is_err());
     assert!(plain("demote --bound 268435456").is_err());
     assert!(plain("demote --dir /v/a --hydrate").is_err());
-    assert!(USAGE.contains("skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR]"));
+    assert!(!bare.dry_run);
+    assert!(demoting("demote --dir /v/a --dry-run").dry_run);
+    assert!(matches!(
+        plain("demote --dry-run --dir /v/a --bound 268435456"),
+        Ok(Command::Demote(Demoting { dry_run: true, bound: Some(b), .. })) if b == 256 << 20
+    ));
+    assert!(plain("demote --dir /v/a --dry-run=yes").is_err());
+    assert_eq!(
+        hooked("demote --dir /v/a --dry-run --kill-at-demote map"),
+        Err(UsageError::Value(
+            "--dry-run".into(),
+            "runs no step, so there is none to kill at (--kill-at-demote)"
+        ))
+    );
+    assert!(USAGE.contains("skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]"));
+    assert!(HELP.contains("--dry-run checks every one of the above"));
     assert!(HELP.contains("Make a complete volume a cache volume (M3.7)"));
 
     use skyzfs_local::inplace::demote::{Plant, Step};

@@ -718,6 +718,7 @@ fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheSh
         writes_held: space.writes_held,
         writes_held_max: space.writes_held_max,
         held_oldest_ms: space.held_oldest_ms,
+        held_longest_ms: space.held_longest_ms,
         fs_free: space.fs_free,
         reserve: space.reserve,
         ..CacheShown::default()
@@ -753,6 +754,11 @@ fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheSh
         filled: f.filled,
         reads_waited: f.reads_waited,
         reads_waiting: f.reads_waiting,
+        enospc_passed: f.enospc_passed,
+        enospc_reads: f.enospc_reads,
+        enospc_channel_reads: f.enospc_channel_reads,
+        fetching_bytes: f.fetching_bytes,
+        fetching_bytes_max: f.fetching_bytes_max,
         ..held
     }
 }
@@ -3809,6 +3815,7 @@ mod tests {
             writes_held: 21,
             writes_held_max: 22,
             held_oldest_ms: 23,
+            held_longest_ms: 34,
             fs_free: 24,
             reserve: 25,
             dirty_data_max: 26,
@@ -3843,6 +3850,11 @@ mod tests {
             ahead_bytes: 27,
             ahead_cap: 28,
             ahead_dropped: 29,
+            enospc_passed: 31,
+            enospc_reads: 32,
+            enospc_channel_reads: 33,
+            fetching_bytes: 35,
+            fetching_bytes_max: 36,
         };
         assert_eq!(
             cache_shown_of(Some(figures), space),
@@ -3884,6 +3896,13 @@ mod tests {
                 hydrate_total: 0,
                 hydrate_fetched: 0,
                 hydrate_filled: 0,
+                // M3.9's preparation (version 28).
+                enospc_passed: 31,
+                enospc_reads: 32,
+                enospc_channel_reads: 33,
+                held_longest_ms: 34,
+                fetching_bytes: 35,
+                fetching_bytes_max: 36,
             }
         );
         assert_eq!(
@@ -3912,6 +3931,7 @@ mod tests {
                 writes_held: 21,
                 writes_held_max: 22,
                 held_oldest_ms: 23,
+                held_longest_ms: 34,
                 fs_free: 24,
                 reserve: 25,
                 ..status::CacheShown::default()

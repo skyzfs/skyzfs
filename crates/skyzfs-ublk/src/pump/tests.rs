@@ -510,6 +510,35 @@ fn the_target_is_never_handed_more_than_its_depth() {
     caught(scenario, Mutants::UNBOUNDED);
 }
 
+/// The most requests in flight at once (`held_max`, M3.9's preparation:
+/// G2's figures) is kept as the count falls: six fetched at once with a
+/// target of depth 2, then all committed, leave it at 6, and three more
+/// fetched later do not raise it. Mutant: the most is not kept.
+#[test]
+fn the_most_requests_in_flight_at_once_is_kept() {
+    fn scenario(mutants: u32) -> Outcome {
+        let mut rig = Rig::new(mutants, 8, 2);
+        let all: Vec<Fetched> = (0..6).map(|tag| write(tag, u64::from(tag))).collect();
+        if let Some(stopped) = rig.fetch(&all) {
+            return Err(format!("the pump ended: {stopped:?}"));
+        }
+        for id in 0..6 {
+            rig.complete(id);
+            if let Some(stopped) = rig.turn() {
+                return Err(format!("the pump ended: {stopped:?}"));
+            }
+        }
+        expect(rig.pump.counters().in_flight, 0, "in flight at the end")?;
+        expect(rig.pump.counters().in_flight_max, 6, "the most at once")?;
+        let more: Vec<Fetched> = (0..3).map(|tag| write(tag, u64::from(tag))).collect();
+        if let Some(stopped) = rig.fetch(&more) {
+            return Err(format!("the pump ended: {stopped:?}"));
+        }
+        expect(rig.pump.counters().in_flight_max, 6, "the most, later")
+    }
+    caught(scenario, Mutants::IN_FLIGHT_MAX_UNKEPT);
+}
+
 /// Held requests: a request the target has not completed is neither
 /// completed nor lost, however many turns pass; when the target
 /// completes it, it is committed, a read with the target's data in the

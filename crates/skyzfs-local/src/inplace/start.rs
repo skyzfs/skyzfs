@@ -789,6 +789,8 @@ pub struct Opened<D: Dir> {
     fetch: Option<(Box<dyn Fetch>, [u8; 16])>,
     /// Whether the open removed a promoted volume's stale present map.
     stale_map_removed: bool,
+    /// The defects planted for the start ([`Opened::plant_more`]).
+    more: super::MoreMutants,
 }
 
 impl<D: Dir> std::fmt::Debug for Opened<D> {
@@ -853,6 +855,7 @@ impl<D: Dir> Opened<D> {
                 present,
                 fetch: None,
                 stale_map_removed: stale,
+                more: super::MoreMutants::default(),
             }),
             Err(e) => Err((e, lock)),
         }
@@ -1043,6 +1046,13 @@ impl<D: Dir> Opened<D> {
         self.fetch = Some((fetch, boot));
     }
 
+    /// Plant `mutants` of [`super::MoreMutants`] for the start, for the
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn plant_more(&mut self, mutants: u32) {
+        self.more = super::MoreMutants(mutants);
+    }
+
     /// The second phase: sync the home image, drop the kernel's cache of
     /// it, and start the I/O threads. `waker`
     /// is called when a sync that a flush began ends on the file's
@@ -1090,6 +1100,14 @@ impl<D: Dir> Opened<D> {
                     .read_ahead_cap
                     .unwrap_or(DEFAULT_READ_AHEAD_CAP),
                 bound: self.volume.bound,
+                write_unit: if self
+                    .more
+                    .has(super::MoreMutants::TAKE_UP_PUNCHES_PARTIAL_UNITS)
+                {
+                    BLOCK_SIZE
+                } else {
+                    u64::from(self.volume.write_unit)
+                },
             }),
         };
         let marker: MarkerWriter = {

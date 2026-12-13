@@ -606,10 +606,13 @@ impl<D: Dir> InPlace<D> {
     /// fetches (so that no read asks for its blocks again and eviction
     /// takes no chunk under it), and none of it read-ahead.
     fn begin_hydration_fetch(&mut self, first: u64, count: u64, now: Instant) {
+        let counted = !self
+            .more
+            .has(super::MoreMutants::FETCHING_LEAVES_OUT_THE_WALK);
         let Some(cache) = &mut self.cache else {
             return;
         };
-        cache.begin_own_fetch(first, count);
+        cache.begin_own_fetch(first, count, counted);
         self.hydrate.fetching.insert(first, (count, now));
         self.hydrate.fetched += count;
     }

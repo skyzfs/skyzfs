@@ -13,7 +13,7 @@
 //!                [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
 //!                [--read-ahead-kib N] [--stop-limit-s N] [--hydrate[=MIB]]
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
-//! skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR]
+//! skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]
 //! skyzfsd status --dir DIR [--run-dir DIR]
 //! skyzfsd help
 //! ```
@@ -174,7 +174,7 @@ pub const USAGE: &str = "usage:
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
                  [--run-dir DIR]
-  skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR]
+  skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]
   skyzfsd status --dir DIR [--run-dir DIR]
   skyzfsd cuts   --dir DIR [--run-dir DIR]
   skyzfsd publish --dir DIR --name T --attachment HEX --state HEX --after C --group G
@@ -608,7 +608,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       the line printed says so. One line is printed: the head, and the
       bytes dropped.
 
-  skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR]
+  skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]
       Make a complete volume a cache volume (M3.7), every block still
       held here, so that a bound can later give blocks back to object
       storage. Offline only: refused with status 5 while a daemon holds
@@ -641,6 +641,13 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       volume starts: a bound under about the volume's size leaves it
       over its share until eviction, once allowed, brings it down. serve
       --hydrate promotes it to complete again, with no fetch.
+      --dry-run checks every one of the above, object storage included,
+      and changes nothing: it prints the line the demotion would print,
+      prefixed would demote, and a line that says nothing was changed,
+      and exits 0; where the demotion would be refused (2, 4 or 5) it
+      says why and exits 2; where it cannot tell (1: no file remote,
+      object storage not answering, zfs_dirty_data_max unreadable) it
+      exits 1. Not with --kill-at-demote.
 
   skyzfsd status --dir DIR [--run-dir DIR]
       Print the volume's state and the serving daemon's counters, one
@@ -1329,6 +1336,9 @@ pub struct Demoting {
     /// Test hook `--plant NAME`, again for more: rules of the demotion
     /// broken on purpose (`skyzfs_local::inplace::demote::Plant`).
     pub plants: Vec<skyzfs_local::inplace::demote::Plant>,
+    /// `--dry-run` (M3.9's preparation): every check, nothing changed
+    /// ([`crate::demote`]).
+    pub dry_run: bool,
 }
 
 /// A parsed command line.
@@ -1577,6 +1587,7 @@ const DEMOTE: &[Opt] = &[
     opt("--bound", true, false),
     opt("--kill-at-demote", true, true),
     repeated("--plant", true),
+    opt("--dry-run", false, false),
 ];
 
 const DETACH: &[Opt] = &[
@@ -2308,12 +2319,20 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     ))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let dry_run = given.flag("--dry-run");
+            if dry_run && kill_at.is_some() {
+                return Err(UsageError::Value(
+                    "--dry-run".into(),
+                    "runs no step, so there is none to kill at (--kill-at-demote)",
+                ));
+            }
             Ok(Command::Demote(Demoting {
                 volume: volume(&given)?,
                 bound: given.number("--bound")?,
                 dirty_data_max: PathBuf::from(crate::bound::DIRTY_DATA_MAX),
                 kill_at,
                 plants,
+                dry_run,
             }))
         }
         "status" => Ok(Command::Status(volume(&Given::collect(

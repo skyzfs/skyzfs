@@ -120,6 +120,10 @@ pub(super) struct Space {
     /// The held writes that met ENOSPC, until each is answered: the word
     /// stays while one is held, in whichever hold it is now.
     met_enospc: BTreeSet<RequestId>,
+    /// The longest a write answered since the start was held, from when
+    /// it was first held to its answer (M3.9's preparation: G2's
+    /// figures).
+    longest: Duration,
 }
 
 /// The held lane's figures, for the status (M3 notes, "M3.8: design
@@ -134,6 +138,12 @@ pub struct SpaceFigures {
     pub writes_held_max: u64,
     /// The oldest held write's age, in milliseconds.
     pub held_oldest_ms: u64,
+    /// The longest a write was held since the start, in milliseconds:
+    /// from when it was first held to its answer, or the oldest held
+    /// write's age now where that is longer (M3.9's preparation: G2's
+    /// figures). Unlike `held_oldest_ms` it does not fall when the hold
+    /// ends, so one read at the end of a run gives it.
+    pub held_longest_ms: u64,
     /// The file system's free bytes at the last `fstatfs`; 0 where it
     /// could not be read.
     pub fs_free: u64,
@@ -177,9 +187,15 @@ impl Space {
         self.said.push_back(said);
     }
 
-    /// Request `id` has completed: it is held no more.
-    pub(super) fn completed(&mut self, id: RequestId) {
-        self.since.remove(&id);
+    /// Request `id` has completed: it is held no more. Where it was
+    /// held, how long is kept for the longest unless `keep_longest` is
+    /// false (the defect [`super::MoreMutants::HELD_LONGEST_NOT_KEPT`]).
+    pub(super) fn completed(&mut self, id: RequestId, keep_longest: bool) {
+        if let Some(since) = self.since.remove(&id) {
+            if keep_longest {
+                self.longest = self.longest.max(since.elapsed());
+            }
+        }
         self.met_enospc.remove(&id);
     }
 }
@@ -453,11 +469,13 @@ impl<D: Dir> InPlace<D> {
         } else {
             oldest.map(|(_, hold)| hold)
         };
+        let oldest_ms = oldest.map_or(0, |(since, _)| since.elapsed().as_millis() as u64);
         SpaceFigures {
             hold,
             writes_held: self.space.held.len() as u64,
             writes_held_max: self.space.held_max,
-            held_oldest_ms: oldest.map_or(0, |(since, _)| since.elapsed().as_millis() as u64),
+            held_oldest_ms: oldest_ms,
+            held_longest_ms: (self.space.longest.as_millis() as u64).max(oldest_ms),
             fs_free: self.space.fs_free.unwrap_or(0),
             reserve: self.reserve(),
             dirty_data_max: self.dirty_data_max.unwrap_or(0),

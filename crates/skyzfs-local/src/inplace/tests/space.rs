@@ -1083,3 +1083,50 @@ fn the_plants_are_named_and_those_of_a_cache_volume_refused_on_a_complete_one() 
     }
     assert_eq!(store.planted(), [Plant::HoldError, Plant::NoWake]);
 }
+
+/// The longest a write was held (`cache_held_longest_ms`, G2's figure,
+/// M3.9's preparation) is kept once the write is answered, where the
+/// oldest held write's age (`cache_held_oldest_ms`) goes back to 0;
+/// while a write is held it is at least that age.
+fn held_longest(more: u32) -> Result<(), String> {
+    let disk = created(81, 0);
+    let mut store = start_io(&disk, 0, false, IoMode::default()).map_err(|e| e.to_string())?;
+    store.plant_more(more);
+    let mut done = Vec::new();
+    if store.space_figures().held_longest_ms != 0 {
+        return Err(format!("before a hold: {:?}", store.space_figures()));
+    }
+    disk.fill_up(HOME_NAME);
+    submit(&mut store, 1, write_op(5, 0x55));
+    until_held(&mut store, &mut done, 1);
+    std::thread::sleep(Duration::from_millis(30));
+    let f = store.space_figures();
+    if f.held_oldest_ms < 30 || f.held_longest_ms < f.held_oldest_ms {
+        return Err(format!("while held: {f:?}"));
+    }
+    disk.make_room();
+    store.space_timer();
+    if !answered(&mut store, &mut done, 1) {
+        return Err("not answered once there was room".into());
+    }
+    let f = store.space_figures();
+    if f.writes_held != 0 || f.held_oldest_ms != 0 {
+        return Err(format!("after the answer: {f:?}"));
+    }
+    if f.held_longest_ms < 30 {
+        return Err(format!("the longest hold not kept: {f:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_longest_a_write_was_held_is_kept_after_its_answer() {
+    held_longest(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Mutant: the hold's length not kept at the write's answer.
+#[test]
+fn the_longest_hold_test_notices_the_length_not_kept() {
+    let said = held_longest(MoreMutants::HELD_LONGEST_NOT_KEPT).expect_err("caught");
+    assert!(said.contains("the longest hold not kept"), "{said}");
+}
