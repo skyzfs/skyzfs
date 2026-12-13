@@ -204,8 +204,10 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--kill-at-upload pending:N|advance:N]
                  [--hold-read-in-store SECONDS:OFFSET]
                  [--kill-at-evict mark:N|page:N|sync:N|punch:N]
+                 [--kill-at-promote new|rename|sync|remove] (with --hydrate)
                  [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]...
-                 (--plant again for more than one, each name once; two pairs are refused)
+                 [--plant promote-map-first|hydrate-evicts|hydrate-overwrites]... (with --hydrate)
+                 (--plant again for more than one, each name once; three pairs are refused)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
@@ -1021,6 +1023,9 @@ pub struct Hooks {
     /// `--plant` given, in the order given, each once, none of
     /// [`REFUSED_PLANTS`]'s pairs. Empty with no `--plant`.
     pub plants: Vec<Plant>,
+    /// Where the promotion of a `cache` volume served with `--hydrate`
+    /// kills the daemon (M3.7, `crate::serve`'s `kill_at_promote`).
+    pub kill_at_promote: Option<skyzfs_local::inplace::PromotePoint>,
 }
 
 /// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
@@ -1120,6 +1125,17 @@ pub enum Plant {
     /// volume restarted with no cut held keeps eviction not allowed, and
     /// nothing is judged until a cut's check, as before the check came.
     NoStartCheck,
+    /// `promote-map-first` (M3.7): the promotion removes the present map
+    /// before the volume file says `complete`. With `--hydrate` only.
+    PromoteMapFirst,
+    /// `hydrate-evicts` (M3.7): eviction runs while the volume hydrates
+    /// and after its promotion. With `--hydrate` only, on a `cache`
+    /// volume whose file records a bound.
+    HydrateEvicts,
+    /// `hydrate-overwrites` (M3.7): the fill of a fetch of the walk's
+    /// goes over a write made while it was under way. With `--hydrate`
+    /// only.
+    HydrateOverwrites,
 }
 
 impl Plant {
@@ -1132,7 +1148,19 @@ impl Plant {
             Plant::NoWake => "no-wake",
             Plant::PunchFirst => "punch-first",
             Plant::NoStartCheck => "no-start-check",
+            Plant::PromoteMapFirst => "promote-map-first",
+            Plant::HydrateEvicts => "hydrate-evicts",
+            Plant::HydrateOverwrites => "hydrate-overwrites",
         }
+    }
+
+    /// Whether it is one of hydration's (M3.7): taken only with
+    /// `--hydrate`.
+    pub fn hydration(self) -> bool {
+        matches!(
+            self,
+            Plant::PromoteMapFirst | Plant::HydrateEvicts | Plant::HydrateOverwrites
+        )
     }
 }
 
@@ -1140,7 +1168,7 @@ impl Plant {
 /// the first planted the second changes nothing, so a rig would read
 /// its check's pass as the second plant caught. Every other pair is
 /// taken, and each plant of it planted as it would be alone.
-pub const REFUSED_PLANTS: [(Plant, Plant, &str); 2] = [
+pub const REFUSED_PLANTS: [(Plant, Plant, &str); 3] = [
     (
         Plant::HoldError,
         Plant::NoWake,
@@ -1152,6 +1180,12 @@ pub const REFUSED_PLANTS: [(Plant, Plant, &str); 2] = [
         Plant::PunchFirst,
         "no-evict starts no eviction, so there is none whose punches punch-first could \
          put before the map's pages",
+    ),
+    (
+        Plant::NoEvict,
+        Plant::HydrateEvicts,
+        "no-evict starts no eviction, so there is none for hydrate-evicts to let run while \
+         the volume hydrates",
     ),
 ];
 
@@ -1424,6 +1458,7 @@ const SERVE: &[Opt] = &[
     opt("--kill-at-upload", true, true),
     opt("--hold-read-in-store", true, true),
     opt("--kill-at-evict", true, true),
+    opt("--kill-at-promote", true, true),
     repeated("--plant", true),
 ];
 
@@ -1697,6 +1732,28 @@ fn kill_at_evict(text: &str) -> Result<KillAtEvict, UsageError> {
     }
 }
 
+/// `--kill-at-promote`: `new`, `rename`, `sync` or `remove` (M3.7),
+/// only with `--hydrate`.
+fn kill_at_promote(
+    given: &Given,
+) -> Result<Option<skyzfs_local::inplace::PromotePoint>, UsageError> {
+    let Some(text) = given.get("--kill-at-promote") else {
+        return Ok(None);
+    };
+    let point = skyzfs_local::inplace::PromotePoint::named(text).ok_or(UsageError::Value(
+        "--kill-at-promote".into(),
+        "expected new, rename, sync or remove",
+    ))?;
+    if given.get("--hydrate").is_none() {
+        return Err(UsageError::Refused(
+            "--kill-at-promote without --hydrate: no promotion is begun without it, so the \
+             kill point would never be reached"
+                .into(),
+        ));
+    }
+    Ok(Some(point))
+}
+
 /// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake`,
 /// `no-start-check` or `punch-first`.
 fn plant(text: &str) -> Result<Plant, UsageError> {
@@ -1707,21 +1764,34 @@ fn plant(text: &str) -> Result<Plant, UsageError> {
         "no-wake" => Ok(Plant::NoWake),
         "no-start-check" => Ok(Plant::NoStartCheck),
         "punch-first" => Ok(Plant::PunchFirst),
+        "promote-map-first" => Ok(Plant::PromoteMapFirst),
+        "hydrate-evicts" => Ok(Plant::HydrateEvicts),
+        "hydrate-overwrites" => Ok(Plant::HydrateOverwrites),
         _ => Err(UsageError::Value(
             "--plant".into(),
-            "expected hold-error, no-fallback, no-evict, no-wake, no-start-check or punch-first",
+            "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, punch-first, \
+             promote-map-first, hydrate-evicts or hydrate-overwrites",
         )),
     }
 }
 
 /// Each `--plant`, in the order given: each name once (the parse refuses
-/// a name given twice), and none of [`REFUSED_PLANTS`]'s pairs, in
-/// either order.
+/// a name given twice), none of [`REFUSED_PLANTS`]'s pairs, in either
+/// order, and one of hydration's ([`Plant::hydration`]) only with
+/// `--hydrate`.
 fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
     let plants = given
         .all("--plant")
         .map(plant)
         .collect::<Result<Vec<_>, _>>()?;
+    let hydrate = given.get("--hydrate").is_some();
+    if let Some(one) = plants.iter().find(|plant| plant.hydration() && !hydrate) {
+        return Err(UsageError::Refused(format!(
+            "--plant {} without --hydrate: it breaks a rule of hydration, which only \
+             --hydrate begins, so it would change nothing",
+            one.name()
+        )));
+    }
     for (one, other, why) in REFUSED_PLANTS {
         if plants.contains(&one) && plants.contains(&other) {
             return Err(UsageError::Refused(format!(
@@ -2083,6 +2153,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .map(kill_at_evict)
                         .transpose()?,
                     plants: plants(&given)?,
+                    kill_at_promote: kill_at_promote(&given)?,
                 },
             }))
         }

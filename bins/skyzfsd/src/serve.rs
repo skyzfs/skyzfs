@@ -1214,10 +1214,16 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
         .iter()
         .map(|plant| plant.name())
         .find(|name| !matches!(*name, "hold-error" | "no-wake"));
-    let bound_plant = plants
-        .iter()
-        .map(|plant| plant.name())
-        .find(|name| !matches!(*name, "hold-error" | "no-wake" | "no-start-check"));
+    let bound_plant = plants.iter().map(|plant| plant.name()).find(|name| {
+        !matches!(
+            *name,
+            "hold-error"
+                | "no-wake"
+                | "no-start-check"
+                | "promote-map-first"
+                | "hydrate-overwrites"
+        )
+    });
     let start_plant = plants.contains(&crate::cli::Plant::NoStartCheck);
     if volume.map(|volume| volume.policy) != Some(Policy::Cache) {
         if serve.read_ahead_kib.is_some() {
@@ -1235,6 +1241,13 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
         if serve.hooks.kill_at_evict.is_some() {
             return Err(format!(
                 "{} is not a cache volume: --kill-at-evict would never be reached",
+                serve.dir.display()
+            ));
+        }
+        if serve.hooks.kill_at_promote.is_some() {
+            return Err(format!(
+                "{} is not a cache volume: it is never promoted, so --kill-at-promote would \
+                 never be reached",
                 serve.dir.display()
             ));
         }
@@ -1787,6 +1800,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         hold_in_store(&mut served, serve, Box::new(said_held));
         // The kill point inside an eviction (`--kill-at-evict`).
         kill_at_evict(&mut served, serve, crate::kill::evict_sigkill());
+        // The kill point of the promotion (`--kill-at-promote`).
+        kill_at_promote(&mut served, serve, crate::kill::promote_sigkill());
         // The rule broken on purpose (`--plant`).
         plant(&mut served, serve)?;
         served
@@ -2407,6 +2422,21 @@ fn kill_at_evict<D: skyzfs_local::io::Dir>(
         Some(KillAtEvict::Punch(n)) => (EvictPoint::Punch, n),
     };
     served.kill_at_evict(point, n, die);
+}
+
+/// The test build's kill point of the promotion, as `--kill-at-promote
+/// STEP` asks, if it does: the store calls `die` once it reaches the
+/// step (`skyzfs_local::inplace`'s `hydrate.rs`, "The kill points").
+/// `run` arms it here with [`crate::kill::promote_sigkill`].
+#[cfg(feature = "test-hooks")]
+fn kill_at_promote<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+    die: skyzfs_local::inplace::PromoteDie,
+) {
+    if let Some(point) = serve.hooks.kill_at_promote {
+        served.kill_at_promote(point, die);
+    }
 }
 
 /// The test build's plants, as each `--plant NAME` asks, if any does:
@@ -5255,6 +5285,138 @@ mod tests {
             let mut served = opened.start(None).expect("the start");
             kill_at_evict(&mut served, &serve, Box::new(|_| {}));
             assert_eq!(served.kill_at_evict_armed(), want, "{extra:?}");
+        }
+    }
+
+    /// `--kill-at-promote STEP` (with `--hydrate`) arms the store's kill
+    /// point through `run`'s own [`kill_at_promote`], each of the four
+    /// steps as named; with none nothing is armed. The store's tests
+    /// (`skyzfs_local`'s `inplace/tests/hydrate.rs`) show each fires at
+    /// its step, and a start after it reads every block.
+    ///
+    /// Mutant: a step armed as another.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_kill_point_of_the_promotion_is_armed_as_asked() {
+        use skyzfs_local::inplace::PromotePoint;
+        let keep = tempfile::tempdir().expect("a directory");
+        for (extra, want) in [
+            ("--hydrate", None),
+            ("--hydrate --kill-at-promote new", Some(PromotePoint::New)),
+            (
+                "--hydrate --kill-at-promote rename",
+                Some(PromotePoint::Rename),
+            ),
+            ("--hydrate --kill-at-promote sync", Some(PromotePoint::Sync)),
+            (
+                "--hydrate --kill-at-promote remove",
+                Some(PromotePoint::Remove),
+            ),
+        ] {
+            let serve = serving(keep.path(), extra);
+            let mut served = a_store_to_plant(true);
+            kill_at_promote(&mut served, &serve, Box::new(|_| {}));
+            assert_eq!(served.kill_at_promote_armed(), want, "{extra:?}");
+        }
+    }
+
+    /// The hooks of hydration on a volume they would change nothing on
+    /// (M3.7): on a `complete` volume `--kill-at-promote` and each plant
+    /// of hydration are refused, naming them, and `--hydrate` alone is
+    /// taken; on a `cache` volume with no bound `hydrate-evicts` is
+    /// refused (no eviction runs there) and the other two taken; with a
+    /// bound all three and the kill point are taken.
+    ///
+    /// Mutants: each refusal removed; `promote-map-first` or
+    /// `hydrate-overwrites` refused with no bound.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_hooks_of_hydration_are_refused_where_they_change_nothing() {
+        use skyzfs_local::volume::Volume;
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let fs = FsDir::new(dir).expect("a directory");
+        Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Complete,
+            bound: None,
+        }
+        .create(&fs)
+        .expect("a volume file");
+        assert!(matches!(fetch_of(&serving(dir, "--hydrate")), Ok(None)));
+        let refused = fetch_of(&serving(dir, "--hydrate --kill-at-promote sync"))
+            .err()
+            .expect("refused");
+        assert!(
+            refused.contains("not a cache volume") && refused.contains("--kill-at-promote"),
+            "{refused}"
+        );
+        for name in ["promote-map-first", "hydrate-evicts", "hydrate-overwrites"] {
+            let refused = fetch_of(&serving(dir, &format!("--hydrate --plant {name}")))
+                .err()
+                .expect("refused");
+            assert!(
+                refused.contains("not a cache volume")
+                    && refused.contains(&format!("--plant {name}")),
+                "{refused}"
+            );
+        }
+        let refused = served_on_a_cache_volume("--hydrate --plant hydrate-evicts", None)
+            .err()
+            .expect("refused with no bound");
+        assert!(
+            refused.contains("cache volume with no bound")
+                && refused.contains("--plant hydrate-evicts"),
+            "{refused}"
+        );
+        for extra in [
+            "--hydrate --plant promote-map-first",
+            "--hydrate --plant hydrate-overwrites",
+            "--hydrate --kill-at-promote new",
+        ] {
+            for bound in [None, a_bound()] {
+                let served = served_on_a_cache_volume(extra, bound);
+                assert!(matches!(served, Ok(Some(_))), "{extra}, {bound:?}");
+            }
+        }
+        let served = served_on_a_cache_volume("--hydrate --plant hydrate-evicts", a_bound());
+        assert!(matches!(served, Ok(Some(_))));
+    }
+
+    /// `--plant` of hydration through `run`'s own [`plant`] (M3.7): each
+    /// planted in the store on a `cache` volume, with the others it is
+    /// given with; refused on a `complete` one, where nothing is
+    /// planted.
+    ///
+    /// Mutant: a plant of hydration skipped by `run`'s planting.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plants_of_hydration_are_planted_as_asked() {
+        use skyzfs_local::inplace::Plant;
+        for (extra, want) in [
+            (
+                "--hydrate --plant promote-map-first",
+                vec![Plant::PromoteMapFirst],
+            ),
+            (
+                "--hydrate --plant hydrate-evicts",
+                vec![Plant::HydrateEvicts],
+            ),
+            (
+                "--hydrate --plant hydrate-overwrites --plant no-wake",
+                vec![Plant::NoWake, Plant::HydrateOverwrites],
+            ),
+        ] {
+            let (planted, got, _) = planted_by_run(extra, true);
+            assert_eq!(planted, Ok(()), "{extra}");
+            assert_eq!(got, want, "{extra}");
+            let (planted, got, _) = planted_by_run(extra, false);
+            assert!(planted.is_err(), "{extra}");
+            assert_eq!(got, [], "{extra}");
         }
     }
 

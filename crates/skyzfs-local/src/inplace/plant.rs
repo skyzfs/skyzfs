@@ -40,6 +40,22 @@
 //! are taken there: the free-space and ENOSPC holds, and a release's
 //! run of the held writes, are there with no bound.
 //!
+//! Three more break a rule of hydration (M3.7, `hydrate.rs`), each on
+//! a `cache` volume served with `--hydrate` only:
+//!
+//! - `promote-map-first`: the promotion removes `present.map` before it
+//!   writes the volume file that says `complete`
+//!   (`HydrateMutants::MAP_REMOVED_FIRST`), so that `--kill-at-promote
+//!   new` leaves a `cache` volume with no map, which no start serves.
+//! - `hydrate-evicts`: eviction runs while the volume hydrates and
+//!   after its promotion (`HydrateMutants::EVICTS`); a bounded volume
+//!   only.
+//! - `hydrate-overwrites`: the fill of a fetch of the walk's goes over
+//!   the blocks a write reached while it was under way
+//!   (`HydrateMutants::OVERWRITES`): the write's data is lost (R5).
+//!
+//! They are in [`Plant::HYDRATION`], apart from [`Plant::ALL`].
+//!
 //! Each plant sets bits of its own, so that plants compose: `serve
 //! --plant` may be given more than once, and each plant then does what
 //! it does alone (`tests/evict.rs`, `the_plants_*_compose`). `skyzfsd`
@@ -50,6 +66,7 @@
 use std::time::{Duration, Instant};
 
 use super::evict::EvictMutants;
+use super::hydrate::HydrateMutants;
 use super::{InPlace, Mutants};
 use crate::io::Dir;
 
@@ -71,6 +88,13 @@ pub enum Plant {
     NoWake,
     /// `punch-first`: the punches before the map's pages and sync.
     PunchFirst,
+    /// `promote-map-first`: the map removed before the volume file
+    /// says `complete`.
+    PromoteMapFirst,
+    /// `hydrate-evicts`: eviction runs while the volume hydrates.
+    HydrateEvicts,
+    /// `hydrate-overwrites`: the walk's fill goes over a newer write.
+    HydrateOverwrites,
 }
 
 impl Plant {
@@ -83,6 +107,14 @@ impl Plant {
         Plant::PunchFirst,
     ];
 
+    /// The plants of hydration (M3.7), in the order `serve --plant`
+    /// names them.
+    pub const HYDRATION: [Plant; 3] = [
+        Plant::PromoteMapFirst,
+        Plant::HydrateEvicts,
+        Plant::HydrateOverwrites,
+    ];
+
     /// The plant's name, as `serve --plant` takes it.
     pub fn name(self) -> &'static str {
         match self {
@@ -91,28 +123,43 @@ impl Plant {
             Plant::NoEvict => "no-evict",
             Plant::NoWake => "no-wake",
             Plant::PunchFirst => "punch-first",
+            Plant::PromoteMapFirst => "promote-map-first",
+            Plant::HydrateEvicts => "hydrate-evicts",
+            Plant::HydrateOverwrites => "hydrate-overwrites",
         }
     }
 
     /// The plant named `name`.
     pub fn named(name: &str) -> Option<Plant> {
-        Plant::ALL.into_iter().find(|plant| plant.name() == name)
+        Plant::ALL
+            .into_iter()
+            .chain(Plant::HYDRATION)
+            .find(|plant| plant.name() == name)
     }
 
     /// Whether the plant changes only a `cache` volume: it has nothing
     /// to change on a `complete` one.
     pub fn cache_only(self) -> bool {
-        matches!(self, Plant::NoFallback | Plant::NoEvict | Plant::PunchFirst)
+        !matches!(self, Plant::HoldError | Plant::NoWake)
     }
 
-    /// Its bits: the store's defects and eviction's.
-    fn bits(self) -> (u128, u64) {
+    /// Whether the plant is one of hydration's ([`Plant::HYDRATION`]):
+    /// it changes only a volume served with `--hydrate`.
+    pub fn hydration(self) -> bool {
+        Plant::HYDRATION.contains(&self)
+    }
+
+    /// Its bits: the store's defects, eviction's and hydration's.
+    pub(crate) fn bits(self) -> (u128, u64, u32) {
         match self {
-            Plant::HoldError => (Mutants::HOLD_FAILS, 0),
-            Plant::NoFallback => (0, EvictMutants::NO_FALLBACK),
-            Plant::NoEvict => (0, EvictMutants::NO_PASS),
-            Plant::NoWake => (Mutants::HELD_WOKEN_BY_TIMER_ONLY, 0),
-            Plant::PunchFirst => (0, EvictMutants::PUNCH_BEFORE_PAGES),
+            Plant::HoldError => (Mutants::HOLD_FAILS, 0, 0),
+            Plant::NoFallback => (0, EvictMutants::NO_FALLBACK, 0),
+            Plant::NoEvict => (0, EvictMutants::NO_PASS, 0),
+            Plant::NoWake => (Mutants::HELD_WOKEN_BY_TIMER_ONLY, 0, 0),
+            Plant::PunchFirst => (0, EvictMutants::PUNCH_BEFORE_PAGES, 0),
+            Plant::PromoteMapFirst => (0, 0, HydrateMutants::MAP_REMOVED_FIRST),
+            Plant::HydrateEvicts => (0, 0, HydrateMutants::EVICTS),
+            Plant::HydrateOverwrites => (0, 0, HydrateMutants::OVERWRITES),
         }
     }
 }
@@ -122,13 +169,14 @@ impl<D: Dir> InPlace<D> {
     /// is dropped: see the documentation of `inplace/plant.rs`. False, and nothing planted, where it would
     /// change nothing: a plant of a `cache` volume on a `complete` one.
     pub fn plant(&mut self, plant: Plant) -> bool {
-        let (store, eviction) = plant.bits();
-        if eviction != 0 {
+        let (store, eviction, hydration) = plant.bits();
+        if eviction != 0 || hydration != 0 {
             let Some(cache) = &mut self.cache else {
                 return false;
             };
             cache.clock.mutants.0 |= eviction;
         }
+        self.hydrate.mutants.0 |= hydration;
         self.mutants.0 |= store;
         true
     }
@@ -152,17 +200,22 @@ impl<D: Dir> InPlace<D> {
                 .is_some_and(|at| now.saturating_duration_since(at) < NO_WAKE_WAIT)
     }
 
-    /// The plants planted, in [`Plant::ALL`]'s order.
+    /// The plants planted, in [`Plant::ALL`]'s order, then
+    /// [`Plant::HYDRATION`]'s.
     pub fn planted(&self) -> Vec<Plant> {
         let eviction = self
             .cache
             .as_ref()
             .map_or(EvictMutants::default(), |cache| cache.clock.mutants);
+        let hydration = self.hydrate.mutants;
         Plant::ALL
             .into_iter()
+            .chain(Plant::HYDRATION)
             .filter(|plant| {
-                let (store, evict) = plant.bits();
-                (store != 0 && self.mutants.has(store)) || (evict != 0 && eviction.has(evict))
+                let (store, evict, hydrate) = plant.bits();
+                (store != 0 && self.mutants.has(store))
+                    || (evict != 0 && eviction.has(evict))
+                    || (hydrate != 0 && hydration.has(hydrate))
             })
             .collect()
     }

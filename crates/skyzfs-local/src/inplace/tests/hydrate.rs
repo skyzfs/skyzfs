@@ -1027,3 +1027,72 @@ fn the_promote_points_are_named() {
     }
     assert_eq!(PromotePoint::named("punch"), None);
 }
+
+/// `serve --plant` of hydration (M3.7, `plant.rs`): the three are named
+/// apart from the others ([`Plant::HYDRATION`]), each plants only its
+/// own defect of [`HydrateMutants`], which the tests above show their
+/// checks catch, and they compose; on a `complete` volume none is
+/// planted.
+///
+/// Mutants: a plant setting another defect, or none; a plant taken on a
+/// `complete` volume; [`InPlace::planted`] blind to hydration's.
+#[test]
+fn the_plants_of_hydration_plant_their_defects() {
+    use crate::inplace::Plant;
+    let names: Vec<_> = Plant::HYDRATION.iter().map(|plant| plant.name()).collect();
+    assert_eq!(
+        names,
+        ["promote-map-first", "hydrate-evicts", "hydrate-overwrites"]
+    );
+    for plant in Plant::HYDRATION {
+        assert_eq!(Plant::named(plant.name()), Some(plant));
+        assert!(plant.cache_only() && plant.hydration(), "{plant:?}");
+        assert!(!Plant::ALL.contains(&plant), "{plant:?}");
+    }
+    assert!(Plant::ALL.iter().all(|plant| !plant.hydration()));
+    let disk = SimDisk::new(91);
+    disk.set_write_unit(4096);
+    disk.set_page_size(4096);
+    disk.set_block_size(Some(4096));
+    let config = VolumeConfig {
+        volume: *b"a whole volume..",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: 4096,
+    };
+    create(&disk, &config).expect("a volume");
+    let mut complete = start(&disk, 0, false).expect("started");
+    for plant in Plant::HYDRATION {
+        assert!(!complete.plant(plant), "{plant:?}");
+    }
+    assert_eq!(complete.planted(), []);
+    assert_eq!(complete.hydrate.mutants, HydrateMutants::default());
+    for (plant, bit) in [
+        (Plant::PromoteMapFirst, HydrateMutants::MAP_REMOVED_FIRST),
+        (Plant::HydrateEvicts, HydrateMutants::EVICTS),
+        (Plant::HydrateOverwrites, HydrateMutants::OVERWRITES),
+    ] {
+        let rig = Rig::new(92, ON_CALLER);
+        let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+        assert!(store.plant(plant), "{plant:?}");
+        assert_eq!(store.hydrate.mutants, HydrateMutants(bit), "{plant:?}");
+        assert_eq!(store.planted(), [plant]);
+    }
+    let rig = Rig::new(93, ON_CALLER);
+    let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+    assert!(store.plant(Plant::NoWake));
+    assert!(store.plant(Plant::HydrateOverwrites));
+    assert!(store.plant(Plant::PromoteMapFirst));
+    assert_eq!(
+        store.planted(),
+        [
+            Plant::NoWake,
+            Plant::PromoteMapFirst,
+            Plant::HydrateOverwrites
+        ]
+    );
+    assert_eq!(
+        store.hydrate.mutants,
+        HydrateMutants(HydrateMutants::MAP_REMOVED_FIRST | HydrateMutants::OVERWRITES)
+    );
+}
