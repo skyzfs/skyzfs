@@ -528,6 +528,12 @@ impl Mutants {
     pub(crate) const DELETE_BEFORE_NOTE: u32 = 1 << 13;
     /// A detach acts without the volume's lock.
     pub(crate) const DETACH_WITHOUT_LOCK: u32 = 1 << 14;
+    /// A detach removes the attachment record of a device it deleted
+    /// that is still held, as before Q8's fix.
+    pub(crate) const HELD_RECORD_REMOVED: u32 = 1 << 15;
+    /// A detach that finds no device under the recorded number leaves
+    /// the record.
+    pub(crate) const GONE_RECORD_KEPT: u32 = 1 << 8;
     /// A start that fails lets go of the lock before it deletes.
     pub(crate) const UNLOCK_BEFORE_FAILED: u32 = 1 << 16;
     /// A failed volume deletes by a record of another boot.
@@ -858,8 +864,8 @@ fn noted_failure<C: Control, R: Records>(
 /// - no record of this boot, or a record or a note that cannot be
 ///   read: there is no number to ask about. Held. (The design is
 ///   silent here; this is the conservative reading. A detach removes
-///   the record, so after a detach an unknown failure stays held for
-///   the boot.)
+///   the record once its device is gone, so after such a detach an
+///   unknown failure stays held for the boot.)
 fn settle<C: Control, R: Records>(
     control: &mut C,
     records: &mut R,
@@ -1708,10 +1714,15 @@ pub enum Detached {
 /// never started: the note is removed, the device is deleted without
 /// waiting, the device is looked at again until it is gone or
 /// `gone_retries` looks have found it still there, and the attachment
-/// record is removed. If the device is still there after the last
-/// look, the answer says that its number is still held: one look
-/// straight after the delete would say that of a device nobody holds,
-/// since the driver's delete returns before the device is gone. A kill between any two
+/// record is removed if the device is gone. If the device is still
+/// there after the last look, the answer says that its number is still
+/// held, and the record stays: it names the number, under which
+/// `skyzfsd rebase` refuses while the device is there (Q8). A later
+/// detach of a device still held says [`Detached::DeadNoNote`]; one
+/// that finds no device under the recorded number removes the record.
+/// One look straight after the delete would say "held" of a device
+/// nobody holds, since the driver's delete returns before the device is
+/// gone. A kill between any two
 /// steps leaves a state the next start or the next detach treats
 /// safely.
 ///
@@ -1783,6 +1794,11 @@ pub(crate) fn detach_with<C: Control, R: Records, V: Volume>(
         }
     }
     let Some(located) = locate(control, records)? else {
+        // The record names no device: one deleted while held has gone
+        // since, and the record goes with it.
+        if !mutants.has(Mutants::GONE_RECORD_KEPT) {
+            records.remove_attachment()?;
+        }
         return Ok(Detached::Nothing);
     };
     let number = located.number;
@@ -1803,7 +1819,12 @@ pub(crate) fn detach_with<C: Control, R: Records, V: Volume>(
                 gone_retries,
                 mutants,
             )?;
-            records.remove_attachment()?;
+            // A device still held keeps its number, and the record that
+            // names it stays: `skyzfsd rebase` refuses while any device
+            // stands under it (Q8).
+            if !held || mutants.has(Mutants::HELD_RECORD_REMOVED) {
+                records.remove_attachment()?;
+            }
             Ok(if held {
                 Detached::DeletedHeld(number)
             } else {
