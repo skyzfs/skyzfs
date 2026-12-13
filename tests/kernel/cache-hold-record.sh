@@ -561,9 +561,10 @@ ch_writer() {
 # brought back CH_HELD_S after the first status with a write held (its ms
 # is work.tsv's held_ms), at once where the status says the volume is not
 # serving (the plant hold-error), or CH_HOLD_WAIT_S after the writer
-# began with none held. 1 where the writer was held (nothing written
-# CH_STALL_S with the store up) or had not ended CH_WORK_S on: a verdict,
-# lost.txt.
+# began with none held, whether or not the writer has ended by then (its
+# writes are buffered: the hold can come after it). 1 where the writer
+# was held (nothing written CH_STALL_S with the store up) or had not
+# ended CH_WORK_S on: a verdict, lost.txt.
 ch_work() {
     local family=$1 want=$2 t0 deadline last=-1 last_t how=yes rc=0 cur first start_ms store=up base=none
     local held_ms=none held_t=0 st n state
@@ -586,7 +587,12 @@ ch_work() {
     ch_writer "$family" "$want" $((t0 + CH_DOWN_S)) "${base/none/0}" > "$CDIR/work.log" 2> "$CDIR/writer.err" &
     WRITER=$!
     while [ "$SECONDS" -lt "$deadline" ]; do
-        kill -0 "$WRITER" 2>/dev/null || break
+        # chold: a writer that ended (its writes buffered, not yet synced)
+        # with the store down leaves the watch on: the hold, its CH_HELD_S
+        # and the store's return as while it writes.
+        if ! kill -0 "$WRITER" 2>/dev/null; then
+            [ "$family" = hold ] && [ "$store" = down ] || break
+        fi
         if [ "$store" = down ] && [ "$family" = hold ]; then
             st=$(timeout 5 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
             n=$(sed -n 's/^cache_writes_held //p' <<< "$st" | head -n 1)

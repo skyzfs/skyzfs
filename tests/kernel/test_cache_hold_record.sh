@@ -376,6 +376,10 @@ is "... and each digest is the file's" \
     "$(cd "$T/hw/mnt" && sha256sum n3 | cut -d' ' -f1)" "$(awk -F'\t' '$1 == "n3" { print $2 }' "$T/hw/h/files.tsv")"
 is "... no sync, no scrub, no first commit of its own, the store not taken down here" \
     "$(grep -c 'zpool\|first\|down' "$T/hw/calls")" 0
+is "... a writer that ended before any hold: the watch goes on, the store back CH_HELD_S after the hold" \
+    "$(hwork_with 3 999 0 99 99 5 60)" "up rc 0 |rc=0 ended=yes first=3 held=yes "
+is "... and none held: the store back CH_HOLD_WAIT_S on" \
+    "$(hwork_with 999 999 99 1 99 5 60)" "up rc 0 |rc=0 ended=yes first=3 held=none "
 is "... a write held is kept CH_HELD_S before the store comes back: not before the limit" \
     "$(hwork_with 2 999 99 99 1 5 3)" "verdict workload still-down rc 1 |rc=none ended=limit first=3 held=yes "
 is "... a volume not serving: the store back at once, none held" \

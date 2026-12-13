@@ -38,7 +38,8 @@ Both families:
   chold, the polls begun between serve 1's stop (less RETURN_MARGIN_MS)
   and serve 2's ready (restart.tsv's stop_ms and ready_ms) see no server
   (waiting for a server, run 48975881820) and are not judged; failed_seen
-  skips them too. A chold course with no restart.tsv is ERROR.
+  skips them too, and hold_words and hold_held. A chold course with no
+  restart.tsv is ERROR.
 - first_commit: before the writer, the first commit cleared the
   since-cut regions a new state names (work.tsv's first).
 - hold_words: every poll's cache_hold is `none` or `bound` (free_space
@@ -102,12 +103,20 @@ held, cache-hold-record.sh's header says why):
 - outage, fill, copies (INFO): the outage's uploader states and eviction
   words, cuts_held, cache_past_bound and the first held write; fill.tsv's
   figures; the most cache_used_copies against the copies' term.
-- held_by_bound: a write held by the bound: the last read of
-  cache_writes_held_max above 0. None held and the volume failed (the
-  plant hold-error fails the write before it is counted) is INFO: the
-  failure is not_failed's and the writer's to say. None held and nothing
-  failed is ERROR (the rig did not reach the case), and says where
-  cache_past_bound rose in the outage (the writes went past the bound).
+- held_by_bound: a write held by the bound while eviction was not
+  allowed: a poll of the outage (window(), before the return began) with
+  a write held, or with cache_writes_held_max above its most before the
+  down; the last read of cache_writes_held_max above 0 with neither is
+  ERROR (a hold seen only before or after the outage does not show the
+  case). None held and the volume failed or the writer took an error
+  (the plant hold-error fails the write before it is counted) is INFO:
+  the failure is volume_failed's and writer_err's to say. None held and
+  nothing failed (a stall alone included) is ERROR (the rig did not reach
+  the case), and says where cache_past_bound rose in the outage (the
+  writes went past the bound).
+- volume_failed: no poll of serve 2 or status says other than serving,
+  and the sync after the writer ended 0 or 124 (124 is a sync held: a
+  stall, workload's and sync's to judge).
   held_seen (INFO): the polls that saw `bound` with a write held.
 - wake: once the uploader's check allows eviction after the store's
   return (the first poll after it with upload_eviction `allowed`), the
@@ -151,10 +160,10 @@ is written as INFO, but an ERROR stays ERROR (the rig's, under a plant
 as without) and a WAITING stays WAITING; the line CTL[PLANT] is ok
 (CAUGHT) where one of the pins EXPECTED names for it is FAILED; else
 WAITING where one of them is WAITING. hold-error is judged by what it
-does, a failure for a hold: caught by the volume's failure, the writer's
-error or a sync that fails; missed (FAILED) on a pass whose held_by_bound
-is ok (a write held, nothing failed); ERROR where the case was not
-reached (no write held, nothing failed). no-wake needs a pass that held
+does, a failure for a hold: caught by volume_failed or writer_err
+(EXPECTED), never by a stall alone (workload, lost.txt); missed (FAILED)
+on a pass whose held_by_bound is ok (a write held, nothing failed);
+ERROR where the case was not reached (no write held, nothing failed). no-wake needs a pass that held
 (held_by_bound ok; ERROR where it is not, WAITING where it waits). Else
 ERROR where a pin is ERROR (nothing is shown either way); else FAILED. A
 FAILED pin outside EXPECTED does not catch it. WAITING where the daemon's
@@ -182,7 +191,7 @@ FAMILY = {'chold': 'hold', 'choldhe': 'hold', 'choldnw': 'hold', 'cfloor': 'floo
 CTL = {'hold-error': 'ctl_hold_error', 'no-wake': 'ctl_no_wake', 'no-fallback': 'ctl_no_fallback'}
 # The pins a control must make FAILED, any one of them.
 EXPECTED = {
-    'hold-error': ('not_failed', 'workload', 'course_workload', 'sync', 'pool_clean', 'writer_err'),
+    'hold-error': ('volume_failed', 'writer_err'),
     'no-wake': ('wake',),
     'no-fallback': ('past_bound', 'workload', 'course_workload', 'overshoot', 'recovery'),
 }
@@ -318,13 +327,35 @@ def share_of(bound, state, size):
     return max(bound - uc.copies_bound(size) - state, 0)
 
 
+def volume_failures(rows, f):
+    """What says the volume failed: a poll (not between chold's serves) or a status not serving, or the sync
+    after the writer ending neither 0 nor 124 (124 is a sync held, not failed). A stall (lost.txt) is not one."""
+    out = []
+    bad = [r for r in served(rows, f) if r['state'] != 'serving']
+    if bad:
+        out.append(f'{len(bad)} polls not serving, the first at {bad[0]["ms"]}: {bad[0]["state"]}')
+    for x in ('work', 'end', 'rest'):
+        st = f.status(x)
+        if st is not None and st.get('state', 'serving') != 'serving':
+            out.append(f'status {x}: {st.get("state")}')
+    rc = (f.table('sync.tsv') or {}).get('rc')
+    if rc is not None and rc not in ('0', '124'):
+        out.append(f'zpool sync ended {rc}')
+    return out
+
+
 def failed_seen(rows, f):
-    """Whether the volume failed: lost.txt, or a poll (not between chold's serves) or status not serving."""
-    if f.text('lost.txt') is not None:
-        return True
-    if any(r['state'] != 'serving' for r in served(rows, f)):
-        return True
-    return any((f.status(x) or {}).get('state', 'serving') != 'serving' for x in ('work', 'rest'))
+    """Whether the volume failed or the writer took an error (writer.err): what the plant hold-error makes of a
+    hold. A stall alone is not."""
+    return bool(volume_failures(rows, f)) or bool((f.text('writer.err') or '').strip())
+
+
+def judge_volume_failed(rows, f):
+    """chold: the volume did not fail (volume_failures). Under hold-error, its catch with the writer's error."""
+    got = volume_failures(rows, f)
+    if got:
+        return 'volume_failed', 'FAILED', '; '.join(got[:4])
+    return 'volume_failed', 'ok', 'no poll of serve 2 or status said other than serving; the sync did not fail'
 
 
 def runs(rows, pred):
@@ -756,10 +787,20 @@ def judge_held_by_bound(rows, f):
         if absent(rows, 'cache_writes_held_max'):
             return waiting('held_by_bound', ['cache_writes_held_max'])
         return 'held_by_bound', 'ERROR', 'no read of cache_writes_held_max'
+    dr = window(rows, f) or []
+    before = [number(r.get('cache_writes_held_max')) for r in rows if dr and r['t'] < dr[0]['t']]
+    base = max([v for v in before if v is not None], default=0)
+    inside = [r for r in dr if is_held(r) or (number(r.get('cache_writes_held_max')) or 0) > base]
+    if got[1] > 0 and not inside:
+        return 'held_by_bound', 'ERROR', (f'{got[0]}: cache_writes_held_max {got[1]}, but no poll of the outage '
+                                          f'({len(dr)}, before the return began) had a write held or the most above '
+                                          f'its {base} before the down: no write was held while eviction was not '
+                                          'allowed, the case is not reached')
     if got[1] == 0:
         if failed_seen(rows, f):
-            return 'held_by_bound', 'INFO', (f'{got[0]}: cache_writes_held_max 0, the volume failed: no write was '
-                                             'counted held, the failure is not_failed\'s to judge')
+            return 'held_by_bound', 'INFO', (f'{got[0]}: cache_writes_held_max 0, the volume failed or the writer '
+                                             'took an error: no write was counted held, the failure is '
+                                             'volume_failed\'s and writer_err\'s to judge')
         dr = window(rows, f) or []
         past = [number(r.get('cache_past_bound')) for r in dr if number(r.get('cache_past_bound')) is not None]
         went = ''
@@ -770,7 +811,8 @@ def judge_held_by_bound(rows, f):
                     f'{r.get("cuts_held", "unread")}, cache_hold {r.get("cache_hold")}): the writes went past the bound')
         return 'held_by_bound', 'ERROR', (f'{got[0]}: cache_writes_held_max 0 and the volume did not fail: the rig did '
                                           f'not reach the case, a write held by the bound{went}')
-    return 'held_by_bound', 'ok', f'{got[0]}: cache_writes_held_max {got[1]}'
+    return 'held_by_bound', 'ok', (f'{got[0]}: cache_writes_held_max {got[1]}; {len(inside)} polls of the outage '
+                                   f'with a write held or the most above {base}, the first at {inside[0]["ms"]}')
 
 
 def info_held_seen(rows):
@@ -1094,8 +1136,8 @@ def judge_pins(f, rep, name):
     rep.put(*judge_sync(f))
     rep.put(*judge_not_failed(rows, f, family))
     rep.put(*judge_first_commit(work))
-    rep.put(*judge_hold_words(rows))
-    rep.put(*judge_hold_held(rows))
+    rep.put(*judge_hold_words(served(rows, f)))
+    rep.put(*judge_hold_held(served(rows, f)))
     rep.put(*judge_held_short(rows, hold_limit(f, family)))
     rep.put(*judge_held_age(rows))
     if family == 'hold':
@@ -1105,6 +1147,7 @@ def judge_pins(f, rep, name):
         rep.put(*info_outage(rows, f))
         rep.put(*info_copies(rows, size))
         rep.put(*judge_held_by_bound(rows, f))
+        rep.put(*judge_volume_failed(rows, f))
         rep.put(*info_held_seen(rows))
         if not lost:
             rep.put(*judge_wake(rows, f))

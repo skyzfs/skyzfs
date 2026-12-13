@@ -477,6 +477,34 @@ class TestHold(Base):
         self.assertEqual(got['held_by_bound'][0], 'INFO')
         self.assertEqual(got['not_failed'][0], 'FAILED')
 
+    def test_held_by_bound_needs_a_hold_in_the_outage(self):
+        # Review of 8b99f252: none held in any poll of the outage, one held after the return (row 11): the most
+        # is 1, but no write was held while eviction was not allowed.
+        self.edit_rows(lambda i, r: True, cache_hold='none', cache_writes_held=0, cache_writes_held_max=0,
+                       cache_held_oldest_ms=0)
+        self.edit_rows(lambda i, r: i == 11, cache_hold='bound', cache_writes_held=1, cache_held_oldest_ms=30)
+        self.edit_rows(lambda i, r: i >= 11, cache_writes_held_max=1)
+        for label in ('work', 'end', 'rest'):
+            self.c.edit_status(label, 'cache_writes_held_max', 1)
+        got = self.c.judge()
+        self.assertEqual(got['held_by_bound'][0], 'ERROR')
+        self.assertIn('no poll of the outage', got['held_by_bound'][1])
+        self.assertEqual(self.c.rc, 2)
+        # A most already 1 before the down, none held in the outage: the same.
+        self.edit_rows(lambda i, r: True, cache_writes_held_max=1)
+        self.assertEqual(self.verdict('held_by_bound'), 'ERROR')
+        # The most rising inside the outage with no poll seeing the write: a hold the polls missed, ok.
+        self.edit_rows(lambda i, r: i >= 6, cache_writes_held_max=2)
+        self.assertEqual(self.verdict('held_by_bound'), 'ok')
+
+    def test_hold_words_skip_a_poll_between_the_serves_with_no_cache_fields(self):
+        self.c.rows.insert(0, {'ms': T0 + 40, 'state': 'waiting for a server'})
+        self.c.write_poll()
+        got = self.c.judge()
+        for k in ('hold_words', 'hold_held', 'not_failed'):
+            self.assertEqual(got[k][0], 'ok', k)
+        self.assertEqual(self.c.rc, 0)
+
     def test_a_hold_no_poll_saw_is_info_not_error(self):
         # The word is racy: the running most pins the hold, a sighting is INFO either way.
         self.edit_rows(lambda i, r: True, cache_hold='none', cache_writes_held=0, cache_held_oldest_ms=0)
@@ -741,7 +769,7 @@ class TestControls(unittest.TestCase):
         self.failed_at(c, 4)
         got = self.judged(c)
         self.assertEqual(got['ctl_hold_error'][0], 'ok')
-        self.assertIn('not_failed', got['ctl_hold_error'][1])
+        self.assertIn('volume_failed', got['ctl_hold_error'][1])
         self.assertEqual(got['not_failed'][0], 'INFO')
         self.assertEqual(got['held_by_bound'][0], 'INFO')
         self.assertEqual(c.rc, 0)
@@ -754,6 +782,49 @@ class TestControls(unittest.TestCase):
         got = self.judged(c)
         self.assertEqual(got['ctl_hold_error'][0], 'ok')
         self.assertIn('writer_err', got['ctl_hold_error'][1])
+        # The control line and the exit agree: the writer's error makes none held INFO, not the rig's ERROR.
+        self.assertEqual(got['held_by_bound'][0], 'INFO')
+        self.assertEqual(c.rc, 0)
+
+    def stalled(self, c):
+        c.w('lost.txt', 'the writer wrote nothing for 60 s with the store up\n')
+        c.w('work.tsv', f'want\t{3 * LEAST}\nwritten\t{MIB}\nrc\tnone\nended\tstall\nseconds\t60\nfirst\t4\n')
+
+    def test_hold_error_a_stall_alone_does_not_catch(self):
+        # Review of 8b99f252: the writer stalled, every poll serving, nothing held: the case is not reached.
+        c = Course('choldhe')
+        self.none_held(c)
+        c.write_poll()
+        self.stalled(c)
+        got = self.judged(c)
+        self.assertEqual(got['ctl_hold_error'][0], 'ERROR')
+        self.assertEqual(got['held_by_bound'][0], 'ERROR')
+        self.assertEqual(c.rc, 2)
+
+    def test_hold_error_writes_held_for_good_with_a_stall_is_missed(self):
+        # The writes held to the end, every poll serving, the writer stalled: held, nothing failed.
+        c = Course('choldhe')
+        for r in c.rows[4:]:
+            r.update(cache_hold='bound', cache_writes_held=2, cache_held_oldest_ms=500)
+        c.write_poll()
+        self.stalled(c)
+        got = self.judged(c)
+        self.assertEqual(got['ctl_hold_error'][0], 'FAILED')
+        self.assertEqual(c.rc, 1)
+
+    def test_hold_error_caught_by_a_sync_that_failed_not_one_held(self):
+        c = Course('choldhe')
+        self.none_held(c)
+        c.write_poll()
+        c.w('sync.tsv', 'rc\t1\nseconds\t3\nlimit\t300\n')
+        got = self.judged(c)
+        self.assertEqual(got['ctl_hold_error'][0], 'ok')
+        self.assertIn('volume_failed', got['ctl_hold_error'][1])
+        c = Course('choldhe')
+        self.none_held(c)
+        c.write_poll()
+        c.w('sync.tsv', 'rc\t124\nseconds\t300\nlimit\t300\n')
+        self.assertEqual(self.judged(c)['ctl_hold_error'][0], 'ERROR')
 
     def test_hold_error_caught_on_a_pass_that_held_before_it_failed(self):
         c = Course('choldhe')
@@ -808,6 +879,23 @@ class TestControls(unittest.TestCase):
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'WAITING')
         self.assertEqual(got['wake'][0], 'WAITING')
+
+    def test_no_wake_is_caught_by_wake_alone(self):
+        # Review of 8b99f252: held_short FAILED (the hold past the outage and no time to recover), wake ok: missed.
+        c = Course('choldnw')
+        for r in c.rows[2:13]:
+            r.update(cache_hold='bound', cache_writes_held=1, cache_held_oldest_ms=40)
+        c.rows[12]['upload_eviction'] = 'not_told'
+        c.write_poll()
+        old = hc.RECOVER_DEFAULT_MS
+        try:
+            hc.RECOVER_DEFAULT_MS = 0
+            got = self.judged(c)
+        finally:
+            hc.RECOVER_DEFAULT_MS = old
+        self.assertIn('FAILED', got['held_short'][1])
+        self.assertIn('ok', got['wake'][1])
+        self.assertEqual(got['ctl_no_wake'][0], 'FAILED')
 
     def test_a_failed_pin_outside_expected_does_not_catch(self):
         c = Course('choldnw')
