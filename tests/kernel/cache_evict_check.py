@@ -99,7 +99,10 @@ FAILED where none is. A FAILED pin outside EXPECTED does not catch it. WAITING w
 (plant.txt `missing`).
 
 - takeover_lifts (cevictne only, a verdict and not INFO: serve 2 serves
-  with no plant): serve 2, which takes the device over at the bound
+  with no plant of the store's; since #267 with `--plant no-start-check`
+  where the daemon offers it, so that its restart at the bound with no
+  cut keeps eviction not allowed, the detail says which from
+  start-plant.txt): serve 2, which takes the device over at the bound
   (work.tsv's rescued yes) with eviction not allowed until its uploader's
   first check, lifts the hold, as #257 (M3.8 step 5) has it: with no
   check to come its writes go past the bound into the reserve (NoCheck),
@@ -768,14 +771,15 @@ def judge_takeover(rows, f, work):
     if lost is not None:
         wrong.append(f'the writer did not end: {cc.flat(lost)}')
     upload = last[1].get('upload_eviction', '-')
+    plant = cc.start_plant_said(f.text('start-plant.txt'))
     if wrong:
         shown = polls if len(polls) <= 8 else polls[:3] + polls[-5:]
         return key, 'FAILED', ('serve 2 took over at the bound and did not lift the hold: ' + '; '.join(wrong)
                                + f'; upload_eviction {upload} at the last read; serve 2\'s polls ({len(polls)}): '
-                               + ' | '.join(poll_line(r, rescue_ms) for r in shown))
+                               + ' | '.join(poll_line(r, rescue_ms) for r in shown) + f'; {plant}')
     return key, 'ok', (f'serve 2 lifted the hold: cache_past_bound {most} (past the bound into the reserve, no check '
                        f'to come), cache_writes_held 0 at {last[0]}, upload_eviction {upload}, '
-                       f'{len(polls)} polls of serve 2')
+                       f'{len(polls)} polls of serve 2; {plant}')
 
 
 def judge_control(kind, lines):

@@ -45,7 +45,10 @@
 #    is brought about, with a record of what it must keep:
 #    a. serve K with `--kill-at-evict P:1` and a lease of KEV_LEASE_S
 #       (the armed serve; the store is down below for longer than the
-#       default lease);
+#       default lease), and `--plant no-start-check` where the daemon
+#       offers it (#267: a restart with no cut held checks the recorded
+#       base at its start and, with the store up, allows eviction at
+#       once; the plant keeps the state before that check);
 #    b. the whole device read (P-fill.tsv): every chunk evicted before is
 #       fetched, and every block is then present; nothing is evicted yet
 #       (no cut, no check);
@@ -77,7 +80,10 @@
 #    `zpool status -p`, the export.
 # 6. The control's round (ctl): as a round, with `--plant punch-first
 #    --kill-at-evict punch:1`, and no step g. Its restart is left serving
-#    for end().
+#    for end(). Its armed serve has the start check's plant as well where
+#    offered: `--plant no-start-check --plant punch-first` (a test-hooks
+#    build takes --plant again since #267's 5ffc4fcd; a daemon that
+#    offers the plant but takes one --plant refuses that serve).
 #
 # Where the daemon's help offers no `--kill-at-evict` or no
 # `--plant punch-first` or `no-evict`, the course records it (hooks.txt)
@@ -85,6 +91,7 @@
 #
 # Its files are in DIR/k:
 # - hooks.txt (ok, or `missing WHAT`); help.txt; size.txt;
+#   start-plant.txt (no-start-check, or `not offered`), start-help.txt;
 # - seed-fill.tsv (`F INDEX` a chunk filled, then `end BYTES STATUS`),
 #   seed-fill.rc;
 # - dirty-0.txt, dirty.txt; probe.{out,err,rc}; least.txt; bound.txt;
@@ -342,7 +349,12 @@ kev_round() {
     KEV_ROUND=$label
     printf '%s\t%s\t%s\n' "$label" "$point" "${plant:--}" >> "$CDIR/rounds.tsv"
     args=(--lease-ttl-s "$KEV_LEASE_S" "$KEV_KILL_OPT" "$point:1")
+    # The armed serve restarts with no cut and must not evict before the
+    # store comes back: every round serves it with the start check's
+    # plant where offered (#267), the control's after its own (--plant
+    # may be given again since #267's 5ffc4fcd).
     [ -z "$plant" ] || args=("$KEV_PLANT_OPT" "$plant" "${args[@]}")
+    args=("${START_PLANT[@]}" "${args[@]}")
     KEV_K=$((KEV_K + 1))
     kev_serve_armed "$KEV_K" "${args[@]}"
     t0=$(kev_now)
@@ -464,6 +476,7 @@ kev_course() {
         log "$NAME: this skyzfsd's help offers no $(cut -d' ' -f2- "$CDIR/hooks.txt"); the course waits for it"
         return 0
     fi
+    cache_start_plant start-plant.txt
     cat "$ZFS_PARAMS/$UNDER_PARAM" > "$CDIR/dirty-0.txt" || rig_error "reading $UNDER_PARAM failed"
     SERVE_ARGS=()
     kev_seed
