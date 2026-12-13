@@ -34,6 +34,13 @@ CHUNKS = SIZE // MIB
 BLOCKS = SIZE // 4096
 T = CHUNKS // 2
 HEAD = 'ab' * 32
+# Head after round a's cut, and what the cut changed: chunk 1.
+HEAD_A = 'cd' * 32
+CUT = {1: 'c'}
+# Round a's bound: the default bound of a small volume (256 MiB), the
+# volume and the state, so that the image's share is the volume's size.
+STATE = 4096
+BOUND_A = (256 << 20) + 8 * (1 << 20) + STATE
 PRESENT_A = 600
 # The base's zero blocks: chunk 0's first eight.
 ZEROS = {0: 0xff}
@@ -137,9 +144,14 @@ class Course:
         absent = BLOCKS - PRESENT_A
         w(f'{L}-bound.tsv', 'least\t300000000\nneeded\t580000000\nbound\t580000000\n')
         w(f'{L}-volume.txt', f'volume id=00 size={SIZE} block=4096 uploads=yes base={HEAD}\n')
+        w(f'{L}-drain.txt', 'seconds 4\nupload_state idle\ncuts_held 0\n')
+        w(f'{L}-row.txt', f'head\t{HEAD_A}\t4\nrow\t0a0c\t7\t43\n')
+        w(f'{L}-base.tsv', read_tsv(salt=CUT))
+        w(f'{L}-base.rc', '0\n')
         w(f'{L}-part.tsv', read_tsv(range(2)))
         w(f'{L}-part.rc', '0\n')
-        w(f'{L}-rest.txt', status(cache_present_blocks=PRESENT_A, cache_volume=1))
+        w(f'{L}-rest.txt', status(cache_present_blocks=PRESENT_A, cache_volume=1, cache_bound=BOUND_A,
+                                  cache_used_state=STATE))
         w(f'{L}-s1.log', 'skyzfsd: serving device 0 (added)\n')
         w(f'{L}-s2.log', 'skyzfsd: serving device 0 (taken over)\n' + self.plant_log(plant))
         w(f'{L}-s3.log', 'skyzfsd: serving device 0 (taken over)\n')
@@ -147,9 +159,10 @@ class Course:
         if plant:
             # hydrate-evicts: passes evict, present falls, never promoted.
             rows = [dict(common, cache_hydrate='running', cache_hydrated=PRESENT_A + 100 * k,
-                         cache_present_blocks=PRESENT_A + 100 * k, cache_evicted=0) for k in range(5)]
+                         cache_present_blocks=PRESENT_A + 100 * k, cache_evicted=0,
+                         cache_used_image=SIZE * (90 + 2 * k) // 100) for k in range(5)]
             rows += [dict(common, cache_hydrate='running', cache_hydrated=PRESENT_A + 200,
-                          cache_present_blocks=PRESENT_A + 200, cache_evicted=2)]
+                          cache_present_blocks=PRESENT_A + 200, cache_evicted=2, cache_used_image=SIZE * 90 // 100)]
             w(f'{L}-polls.tsv', poll_rows(rows))
             w(f'{L}-wait.tsv', 'seconds\tnone\nword\trunning\nlimit\t300\n')
             w(f'{L}-status.txt', status(cache_hydrate='running', cache_hydrate_total=BLOCKS,
@@ -161,9 +174,10 @@ class Course:
             w(f'{L}-vfile-restart.txt', vfile('SKYZVOL3', 'cache', FILES_CACHE))
         else:
             rows = [dict(common, cache_hydrate='running', cache_hydrated=PRESENT_A + 300 * k,
-                         cache_present_blocks=PRESENT_A + 300 * k, cache_evicted=0) for k in range(4)]
+                         cache_present_blocks=PRESENT_A + 300 * k, cache_evicted=0,
+                         cache_used_image=SIZE * (90 + 3 * k) // 100) for k in range(4)]
             rows.append(dict(common, cache_hydrate='promoted', cache_hydrated=BLOCKS, cache_present_blocks=BLOCKS,
-                             cache_evicted=0))
+                             cache_evicted=0, cache_used_image=SIZE))
             w(f'{L}-polls.tsv', poll_rows(rows))
             w(f'{L}-wait.tsv', 'seconds\t64\nword\tpromoted\nlimit\t300\n')
             w(f'{L}-status.txt', status(cache_hydrate='promoted', cache_hydrate_total=BLOCKS, cache_hydrated=BLOCKS,
@@ -174,7 +188,7 @@ class Course:
             w(f'{L}-restart.txt', status(cache_volume=0))
             w(f'{L}-vfile-restart.txt', vfile())
         for part in ('read', 'restart-read'):
-            w(f'{L}-{part}.tsv', read_tsv())
+            w(f'{L}-{part}.tsv', read_tsv(salt=CUT))
             w(f'{L}-{part}.rc', '0\n')
         w(f'{L}-holes.tsv', f'length\t{SIZE}\nallocated\t{SIZE}\n')
 
@@ -287,9 +301,9 @@ class Plain(Base):
         bad = {k: v for k, v in got.items() if v not in ('ok', 'INFO')}
         self.assertEqual(bad, {}, lines)
         for fs in hc.FSES:
-            for pin in ('base', 'a_planted', 'a_vbase', 'a_rest', 'a_promoted', 'a_fetched', 'a_file', 'a_blocks',
-                        'a_kept', 'a_restart', 'a_restart_blocks', 'a_zeros', 'c_planted', 'c_vbase', 'c_rest',
-                        'c_waiting', 'c_promoted', 'c_write_wins', 'c_blocks', 'c_restart'):
+            for pin in ('base', 'a_planted', 'a_vbase', 'a_cut', 'a_rest', 'a_promoted', 'a_fetched', 'a_file',
+                        'a_blocks', 'a_kept', 'a_restart', 'a_restart_blocks', 'a_zeros', 'c_planted', 'c_vbase',
+                        'c_rest', 'c_waiting', 'c_promoted', 'c_write_wins', 'c_blocks', 'c_restart'):
                 self.assertEqual(got[f'{fs}_{pin}'], 'ok', (fs, pin, lines))
             self.assertEqual(got[f'{fs}_a_holes'], 'INFO')
             self.assertEqual(got[f'{fs}_a_bound'], 'INFO')
@@ -404,6 +418,45 @@ class Plain(Base):
         self.c.w('ext4-a-polls.tsv', poll_rows(rows))
         self.assertPin('ext4_a_kept', 'ERROR', 2)
 
+    def test_no_cut_committed_is_not_reached(self):
+        self.c.w('ext4-a-drain.txt', 'seconds 300\nupload_state uploading\ncuts_held 1\n')
+        self.assertIn('upload_state', self.assertPin('ext4_a_cut', 'ERROR', 2))
+        self.assertIn('no cut', self.assertPin('ext4_a_kept', 'ERROR', 2))
+
+    def test_a_cut_held_at_the_drain_is_not_reached(self):
+        self.c.w('xfs-a-drain.txt', 'seconds 300\nupload_state idle\ncuts_held 1\n')
+        self.assertPin('xfs_a_cut', 'ERROR', 2)
+
+    def test_head_not_moved_by_the_cut_is_not_reached(self):
+        self.c.w('ext4-a-row.txt', f'head\t{HEAD}\t3\nrow\t0a0b\t7\t42\n')
+        self.assertIn('did not move', self.assertPin('ext4_a_cut', 'ERROR', 2))
+
+    def test_no_drain_is_the_rigs(self):
+        self.c.drop('ext4-a-drain.txt')
+        self.assertPin('ext4_a_cut', 'ERROR', 2)
+
+    def test_round_a_held_to_its_own_base(self):
+        # The device as the phase's base, from before the cut: chunk 1 differs.
+        self.c.w('ext4-a-read.tsv', read_tsv())
+        self.assertIn('(1)', self.assertPin('ext4_a_blocks', 'FAILED', 1))
+
+    def test_round_as_base_not_read_is_the_rigs(self):
+        self.c.drop('xfs-a-base.tsv')
+        self.assertPin('xfs_a_blocks', 'ERROR', 2)
+        self.assertPin('xfs_a_zeros', 'ERROR', 2)
+
+    def test_the_image_never_where_a_pass_begins_is_not_reached(self):
+        rows = [dict(cache_hydrate='running', upload_eviction='allowed', cache_evicted=0, cache_present_blocks=900,
+                     cache_used_image=SIZE * 94 // 100),
+                dict(cache_hydrate='promoted', upload_eviction='allowed', cache_evicted=0,
+                     cache_present_blocks=BLOCKS, cache_used_image=SIZE)]
+        self.c.w('ext4-a-polls.tsv', poll_rows(rows))
+        self.assertIn('95 %', self.assertPin('ext4_a_kept', 'ERROR', 2))
+
+    def test_a_rest_with_no_bound_is_the_rigs(self):
+        self.status('ext4-a-rest.txt', cache_present_blocks=PRESENT_A, cache_volume=1)
+        self.assertPin('ext4_a_kept', 'ERROR', 2)
+
     def test_a_restart_served_as_cache_fails(self):
         self.status('ext4-a-restart.txt', cache_volume=1)
         self.assertPin('ext4_a_restart', 'FAILED', 1)
@@ -422,13 +475,13 @@ class Plain(Base):
 
     def test_a_zero_block_that_reads_data_fails(self):
         # Chunk 0's sha left as the base's: only the zero blocks tell.
-        self.c.w('ext4-a-restart-read.tsv', read_tsv(zeros={0: 0x0f}))
+        self.c.w('ext4-a-restart-read.tsv', read_tsv(zeros={0: 0x0f}, salt=CUT))
         detail = self.assertPin('ext4_a_zeros', 'FAILED', 1)
         self.assertIn('4 in the restart', detail)
         self.assertEqual(self.got()[0]['ext4_a_restart_blocks'], 'ok')
 
     def test_zeros_where_the_base_has_data_fail_the_blocks(self):
-        self.c.w('ext4-a-read.tsv', read_tsv(zeros={0: 0xff, 2: 0x1}, salt={2: 'd'}))
+        self.c.w('ext4-a-read.tsv', read_tsv(zeros={0: 0xff, 2: 0x1}, salt={**CUT, 2: 'd'}))
         self.assertIn('1 blocks zeros', self.assertPin('ext4_a_blocks', 'FAILED', 1))
 
     def test_holes_are_reported(self):
@@ -626,9 +679,10 @@ class Control(Base):
         self.assertTrue(lines['ext4_a_kept'][1].startswith('(under --plant hydrate-evicts) FAILED'))
 
     def test_evicts_not_seen_by_kept_is_failed(self):
-        rows = [dict(cache_hydrate='running', upload_eviction='allowed', cache_evicted=0, cache_present_blocks=900),
+        rows = [dict(cache_hydrate='running', upload_eviction='allowed', cache_evicted=0, cache_present_blocks=900,
+                     cache_used_image=SIZE * 96 // 100),
                 dict(cache_hydrate='promoted', upload_eviction='allowed', cache_evicted=0,
-                     cache_present_blocks=BLOCKS)]
+                     cache_present_blocks=BLOCKS, cache_used_image=SIZE)]
         self.c.w('ext4-a-polls.tsv', poll_rows(rows))
         self.status('ext4-a-after.txt', cache_evicted=0)
         self.assertPin('ctl_evicts', 'FAILED', 1)
@@ -636,6 +690,10 @@ class Control(Base):
     def test_evicts_with_eviction_never_allowed_shows_nothing(self):
         rows = [dict(cache_hydrate='running', upload_eviction='not_told', cache_evicted=0, cache_present_blocks=900)]
         self.c.w('ext4-a-polls.tsv', poll_rows(rows))
+        self.assertPin('ctl_evicts', 'ERROR', 2)
+
+    def test_evicts_with_no_cut_shows_nothing(self):
+        self.c.w('ext4-a-drain.txt', 'seconds 300\nupload_state uploading\ncuts_held 1\n')
         self.assertPin('ctl_evicts', 'ERROR', 2)
 
     def test_overwrites_not_seen_is_failed(self):

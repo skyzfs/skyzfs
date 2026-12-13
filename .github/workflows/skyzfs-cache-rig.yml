@@ -202,8 +202,8 @@ name: skyzfs-cache-rig
 # tests/kernel/cache_hyd_check.py), each on a base whose zero chunks are
 # filled (ckevict's seed) and on cache volumes in ext4 and then XFS
 # directories (loop file systems of the rig's own). chyd: `serve
-# --hydrate` on a volume bounded at what hydration needs, with eviction
-# allowed: running to promoted, the blocks the walk fills are those absent
+# --hydrate` on a volume bounded at what hydration needs, with a cut of
+# its own committed and eviction allowed: running to promoted, the blocks the walk fills are those absent
 # at its start, the volume file complete and present.map gone, nothing
 # evicted, the device read whole as the base after the promotion and in a
 # restart served complete, the base's zero blocks read as zeros (the

@@ -173,6 +173,9 @@ round_with() { # function args...
       hy_status() { c "status $1"; }
       hy_wait() { c "wait $1 $2 $3"; }
       hy_poll() { c "poll $1 $2"; }
+      hy_base() { c "base $1"; }
+      kev_nudge() { c "nudge $1"; }
+      drain() { c "drain $*"; echo "upload_state idle" > "$RDIR/$1"; }
       under_store() { c "store $1"; }
       udevadm() { :; }
       python3() { c "python3 ${*:3:1}"; }
@@ -182,14 +185,15 @@ round_with() { # function args...
       "$@" )
     tr '\n' '|' < "$T/r/calls"
 }
-is "round a: bounded, serve 1 reads every chunk but the last HY_ABSENT_MB and rests, serve 2 hydrates until promoted, its reads, the restart's" \
+is "round a: bounded, serve 1 commits a cut, reads every chunk but the last HY_ABSENT_MB and rests, head read again, serve 2 hydrates until promoted, its reads, the restart's" \
     "$(round_with hy_round_a xfs)" \
-    "bounded xfs-a|serve xfs-a-s1|volume xfs-a-volume|read xfs-a-part 5|status xfs-a-rest.txt|stop xfs-a-s1|serve xfs-a-s2 --hydrate=1|poll xfs-a 300|vfile xfs-a-vfile|read xfs-a-read 0|status xfs-a-after.txt|stop xfs-a-s2|serve xfs-a-s3|status xfs-a-restart.txt|vfile xfs-a-vfile-restart|read xfs-a-restart-read 0|python3 --holes|stop xfs-a-s3|drop xfs-a|"
+    "bounded xfs-a|serve xfs-a-s1|volume xfs-a-volume|nudge xfs-a|drain xfs-a-drain.txt idle 1|read xfs-a-part 5|status xfs-a-rest.txt|stop xfs-a-s1|base xfs-a|serve xfs-a-s2 --hydrate=1|poll xfs-a 300|vfile xfs-a-vfile|read xfs-a-read 0|status xfs-a-after.txt|stop xfs-a-s2|serve xfs-a-s3|status xfs-a-restart.txt|vfile xfs-a-vfile-restart|read xfs-a-restart-read 0|python3 --holes|stop xfs-a-s3|drop xfs-a|"
 is "... under a plant: on serve 2 alone, the round recorded with it" \
     "$(round_with hy_round_a ext4 hydrate-evicts | tr '|' '\n' | grep '^serve' | tr '\n' '|')$(cat "$T/r/h/rounds.tsv")" \
     "serve ext4-a-s1|serve ext4-a-s2 --hydrate=1 --plant hydrate-evicts|serve ext4-a-s3|ext4-a	hydrate-evicts"
-is "... by default under 5 % of the course's 512 MiB volume left absent, so a pass would begin at once" \
+is "... by default under 5 % of the course's 512 MiB volume left absent: the walk begins near the share" \
     "$( (src; echo $((HY_ABSENT_MB * 100 < 512 * 5)) "$HY_RATE_A") )" "1 1"
+is "... the drain's record kept with the round's files" "$(cat "$T/r/h/ext4-a-drain.txt" 2>&1)" "upload_state idle"
 is "... its volume in the phase's file system" "$(grep -c '^    VOL=\$(hy_fsdir "\$f")/a$' "$SCRIPT")" 1
 is "round c: serve 1 reads every chunk but T, the store down, serve 2 hydrates, waiting, the write, the store back, promoted" \
     "$(round_with hy_round_c ext4)" \
@@ -234,8 +238,8 @@ printf '%s\n' 'usage: skyzfsd serve [--hydrate[=MIB]]' '  [--kill-at-promote new
     '  [--plant hydrate-overwrites]...' > "$T/help-one"
 printf '%s\n' 'usage: skyzfsd serve [--read-ahead-kib N]' > "$T/help-old"
 course_with chyd "$T/help-271"
-is "chyd: the seed, D lowered, the file systems, then rounds a and c on ext4 and on xfs" \
-    "$(tr '\n' '|' < "$T/c/calls")" "seed|tune 16777216|fs|base ext4|a ext4|c ext4|base xfs|a xfs|c xfs|gone 1|"
+is "chyd: the seed, D lowered, the file systems, then rounds c and a (whose cut moves head: last) on ext4 and on xfs" \
+    "$(tr '\n' '|' < "$T/c/calls")" "seed|tune 16777216|fs|base ext4|c ext4|a ext4|base xfs|c xfs|a xfs|gone 1|"
 is "... kind, hooks, the size and D before and after" \
     "$(cat "$T/c/h/kind.txt" "$T/c/h/hooks.txt" "$T/c/h/size.txt" "$T/c/h/dirty-0.txt" "$T/c/h/dirty.txt" | tr '\n' ' ')" \
     "plain ok 536870912 1073741824 16777216 "
@@ -243,9 +247,9 @@ course_with chydk "$T/help-271"
 is "chydk: each point on ext4 and on xfs" "$(tr '\n' '|' < "$T/c/calls")" \
     "seed|tune 16777216|fs|base ext4|k ext4 new|k ext4 rename|k ext4 sync|k ext4 remove|base xfs|k xfs new|k xfs rename|k xfs sync|k xfs remove|gone 1|"
 course_with chydc "$T/help-271"
-is "chydc: on ext4, a under hydrate-evicts, c under hydrate-overwrites, the kill at new under promote-map-first" \
+is "chydc: on ext4, c under hydrate-overwrites, the kill at new under promote-map-first, a (last) under hydrate-evicts" \
     "$(tr '\n' '|' < "$T/c/calls")" \
-    "seed|tune 16777216|fs|base ext4|a ext4 hydrate-evicts|c ext4 hydrate-overwrites|k ext4 new promote-map-first|gone 1|"
+    "seed|tune 16777216|fs|base ext4|c ext4 hydrate-overwrites|k ext4 new promote-map-first|a ext4 hydrate-evicts|gone 1|"
 course_with chydc "$T/help-one"
 is "... with one plant offered: its round alone" "$(tr '\n' '|' < "$T/c/calls")" \
     "seed|tune 16777216|fs|base ext4|c ext4 hydrate-overwrites|gone 1|"

@@ -30,10 +30,14 @@
 #      least bound, probed with --bound 4096; then a serve --hydrate at
 #      that bound is refused and names what it needs: the volume is made
 #      again at the larger), so that eviction, were it on, would evict.
-#      Serve 1 (no --hydrate) reads every chunk but the last HY_ABSENT_MB
-#      and comes to rest (F-a-rest.txt: cache_present_blocks P); it stops:
-#      the image is then over 95 % of its share of the bound, where a pass
-#      would begin, and holds chunks a pass could evict. Serve 2
+#      Serve 1 (no --hydrate) imports the pool, writes a file and exports
+#      it, and waits for the uploader to be idle with no cut held
+#      (F-a-drain.txt): a cut committed, without which no chunk may be
+#      evicted. It reads every chunk but the last HY_ABSENT_MB and comes to
+#      rest (F-a-rest.txt: cache_present_blocks P); it stops: the image is
+#      then near its share of the bound, and holds chunks a pass could
+#      evict. Head, moved by the cut, is read again (F-a-row.txt,
+#      F-a-base.tsv): the round's base. The round is its phase's last. Serve 2
 #      `--hydrate=HY_RATE_A` takes the device over; its status every
 #      0.5 s until `cache_hydrate promoted` (F-a-polls.tsv), the volume
 #      file and the directory (F-a-vfile.txt), the device read whole
@@ -61,9 +65,9 @@
 #   serve 3 `--hydrate`: the status until promoted (F-new-promote-*), the
 #   volume file (F-new-vfile-promote.txt).
 # chydc (planted), phase ext4 only, one round a plant (`serve --plant
-#   NAME`, test hooks), each on the serve that hydrates: round a under
-#   hydrate-evicts, round c under hydrate-overwrites, the round of new
-#   under promote-map-first (on the armed serve). A plant this skyzfsd's
+#   NAME`, test hooks), each on the serve that hydrates: round c under
+#   hydrate-overwrites, the round of new under promote-map-first (on the
+#   armed serve), round a under hydrate-evicts. A plant this skyzfsd's
 #   help does not offer is recorded (`missing NAME` in plant.txt) and its
 #   round not run.
 #
@@ -94,13 +98,12 @@ HY_NEEDS_SED='s/.*hydrating it needs \([0-9][0-9]*\) bytes.*/\1/p'
 # --- The course's own figures. ---
 HY_D_LOW=${CUT_HY_D_LOW:-$((16 << 20))}
 # Round a: the chunks at the end that serve 1 leaves absent (16 of 512:
-# the image starts at 97 % of its share, which is the volume's size at a
-# bound of what hydration needs, so that eviction, were it on, would run
-# from the uploader's start check on and find candidates; with 64 chunks
-# read, the image reached 95 % only in the walk's last seconds, and
-# `--plant hydrate-evicts` evicted nothing), and the walk's rate (MiB a
-# second): slow enough that the uploader's start check allows eviction
-# while the walk is under way.
+# the image comes to 97 % of its share, which is the volume's size at a
+# bound of what hydration needs, and serve 1's own passes take it to
+# 90 % and no lower, so that the walk soon takes it past the 95 % where a
+# pass begins; with 64 chunks read it reached 95 % only in the walk's last
+# seconds), and the walk's rate (MiB a second): slow enough that the
+# uploader's start check allows eviction while the walk is under way.
 HY_ABSENT_MB=${CUT_HY_ABSENT_MB:-16}
 HY_RATE_A=${CUT_HY_RATE_A:-1}
 # The kill rounds' rate.
@@ -400,12 +403,20 @@ hy_round_a() {
     hy_bounded "$l"
     hy_serve "$l-s1"
     hy_volume "$l-volume"
+    # A cut committed: until a volume's first commit its intent map names
+    # every region, and no chunk of it may be evicted (run 49108673940:
+    # cache_evictable 0, nothing evicted under hydrate-evicts).
+    kev_nudge "$l"
+    drain "$l-drain.txt" idle 1
+    mv "$RDIR/$l-drain.txt" "$CDIR/"
     mapfile -t part < <(seq 0 $((VDEV_MB - HY_ABSENT_MB - 1)))
     hy_read "$l-part" "${part[@]}"
     lim 30 udevadm settle > /dev/null 2>&1 || true
     sleep 2
     hy_status "$l-rest.txt"
     hy_stop "$l-s1"
+    # Head moved with the cut: the round's base is read again.
+    hy_base "$l"
     hy_serve "$l-s2" --hydrate="$HY_RATE_A" "${plant[@]}"
     hy_poll "$l" "$HY_PROMOTE_S"
     hy_vfile "$l-vfile"
@@ -541,14 +552,15 @@ hy_course() {
     mkdir -p "$RUN"
     case $kind in
     plain)
-        for f in ext4 xfs; do hy_base "$f"; hy_round_a "$f"; hy_round_c "$f"; done ;;
+        # Round a commits a cut, which moves head: it is each phase's last.
+        for f in ext4 xfs; do hy_base "$f"; hy_round_c "$f"; hy_round_a "$f"; done ;;
     kill)
         for f in ext4 xfs; do hy_base "$f"; for p in $HY_POINTS; do hy_round_k "$f" "$p"; done; done ;;
     planted)
         hy_base ext4
-        if hy_offered hydrate-evicts; then hy_round_a ext4 hydrate-evicts; fi
         if hy_offered hydrate-overwrites; then hy_round_c ext4 hydrate-overwrites; fi
-        if hy_offered promote-map-first; then hy_round_k ext4 new promote-map-first; fi ;;
+        if hy_offered promote-map-first; then hy_round_k ext4 new promote-map-first; fi
+        if hy_offered hydrate-evicts; then hy_round_a ext4 hydrate-evicts; fi ;;
     esac
     # Every round stopped its serves and deleted its device: no daemon is
     # left for end() to stop.

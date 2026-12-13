@@ -45,7 +45,13 @@ The lines:
 
 Round a (R = F_a), the walk on a volume bounded at what hydration needs:
 - R_bound (INFO): the least bound, what hydration needs, the bound made.
-- R_rest: serve 1's read of the first chunks was whole and its status at
+- R_cut: serve 1 committed a cut and let it go (R-drain.txt: upload_state
+  idle, cuts_held 0), and head moved from the phase's row (R-row.txt):
+  until a volume's first commit its intent map names every region and no
+  chunk may be evicted. ERROR otherwise (the case of R_kept not reached).
+  The round's reads are held against head read again after the cut
+  (R-base.tsv), not the phase's base: the round is its phase's last.
+- R_rest: serve 1's read of the chunks but the last few was whole and its status at
   rest has cache_present_blocks (P): the blocks absent at the walk's
   start are cache_hydrate_total less P. ERROR otherwise.
 - R_promoted: the status said cache_hydrate running, and then promoted
@@ -59,12 +65,15 @@ Round a (R = F_a), the walk on a volume bounded at what hydration needs:
   GETs of the fetcher's. FAILED otherwise.
 - R_file: after the promotion the volume file is version 1 (`complete`),
   present.map and volume.new are gone. FAILED otherwise.
-- R_blocks: the device read whole after the promotion is the base, chunk
-  for chunk. FAILED otherwise.
-- R_kept: eviction was allowed during the walk (upload_eviction allowed
-  in a poll; ERROR otherwise: the case was not reached), and nothing was
-  evicted: cache_evicted 0 in every poll and HY_SETTLE_S after the
-  promotion, cache_present_blocks never fell. FAILED otherwise.
+- R_blocks: the device read whole after the promotion is the round's
+  base, chunk for chunk. FAILED otherwise.
+- R_kept: nothing was evicted: cache_evicted 0 in every poll and
+  HY_SETTLE_S after the promotion, cache_present_blocks never fell;
+  FAILED otherwise. Where nothing was, the case must have been reached:
+  eviction allowed during the walk (upload_eviction allowed in a poll),
+  R_cut ok, and the image at 95 % of its share at a poll of the walk
+  (cache_used_image against the bound less the default bound and the
+  state, from R-rest.txt), where a pass begins; ERROR otherwise.
 - R_restart: the restart serves the volume as complete (cache_volume 0,
   the volume file version 1, no present.map). FAILED otherwise.
 - R_restart_blocks: the device read whole in the restart is the base.
@@ -153,7 +162,7 @@ VOLUME_NEW = 'volume.new'
 # Each plant: its control's line, its round, the pin that must catch it,
 # and the round's pins that must be ok before a catch counts.
 CONTROLS = {
-    'hydrate-evicts': ('ctl_evicts', 'a', 'kept', ('planted', 'vbase', 'rest')),
+    'hydrate-evicts': ('ctl_evicts', 'a', 'kept', ('planted', 'vbase', 'cut', 'rest')),
     'hydrate-overwrites': ('ctl_overwrites', 'c', 'write_wins', ('planted', 'vbase', 'rest', 'waiting')),
     'promote-map-first': ('ctl_map_first', 'new', 'restart', ('planted', 'reached')),
 }
@@ -502,7 +511,13 @@ def judge_file(f, label):
     return 'ok', f'after the promotion the volume file is SKYZVOL1, no {PRESENT}, no {VOLUME_NEW}'
 
 
-def judge_kept(f, label):
+def default_bound(size):
+    """The daemon's default bound of a volume of SIZE bytes (state.rs): what a
+    bounded volume's share leaves out for the copies."""
+    return max(size // 256, 256 << 20)
+
+
+def judge_kept(f, label, size, cut):
     rows = f.polls(label)
     what = f'{label}-polls.tsv'
     words_of(rows, what)
@@ -524,8 +539,46 @@ def judge_kept(f, label):
     if wrong:
         return 'FAILED', (f'{" and ".join(wrong)} on a volume that hydrates or was promoted: a block evicted that the '
                           'promotion needs')
-    return 'ok', (f'eviction allowed, nothing evicted in {len(rows)} polls and after the promotion, present blocks '
-                  f'never fell (cache_passes {after.get("cache_passes", "missing")})')
+    if cut != 'ok':
+        raise Missing('no cut of the volume\'s was committed before the walk (R_cut): until one is, no chunk may be '
+                      'evicted, the case was not reached')
+    rest = f.status(f'{label}-rest.txt')
+    bound, state = number(rest.get('cache_bound')), number(rest.get('cache_used_state'))
+    if bound is None or state is None:
+        raise Missing(f'{label}-rest.txt has no cache_bound or cache_used_state: the image\'s share is not known')
+    share = max(bound - default_bound(size) - state, 0)
+    start = share * 95 // 100
+    used = [number(r.get('cache_used_image')) for r in rows if r.get('cache_hydrate') != 'promoted']
+    used = [u for u in used if u is not None]
+    if not used:
+        raise Waiting(f'{what}\'s status has no cache_used_image')
+    if max(used) < start:
+        raise Missing(f'the image never reached 95 % of its share during the walk (at most {max(used)} of {share} '
+                      'bytes): no pass would have begun, the case was not reached')
+    return 'ok', (f'eviction allowed, the image at {max(used) * 100 // max(share, 1)} % of its share at most, '
+                  f'nothing evicted in {len(rows)} polls and after the promotion, present blocks never fell '
+                  f'(cache_passes {after.get("cache_passes", "missing")})')
+
+
+def judge_cut(f, label, fs):
+    d = f.status(f'{label}-drain.txt')
+    if d.get('upload_state') != 'idle' or d.get('cuts_held') != '0':
+        raise Missing(f'{label}-drain.txt: upload_state {d.get("upload_state", "missing")}, cuts_held '
+                      f'{d.get("cuts_held", "missing")} after {d.get("seconds", "?")} s: no cut of the volume\'s '
+                      'committed and let go')
+    before, after = head_of(f, fs), cc.read_head(f.need(f'{label}-row.txt'))
+    if after == before:
+        raise Missing(f'head did not move ({before[:16]}): no cut of the volume\'s was committed')
+    return 'ok', f'a cut committed and let go: head {before[:16]} to {after[:16]}, the round\'s base'
+
+
+def round_base(f, label, size):
+    """Round a's own base: head read again after its cut (LABEL-base)."""
+    rec = f.read(f'{label}-base')
+    if not rec.whole(size):
+        raise Missing(f'node B\'s image of head after the cut was not read whole: {rec.bytes} of {size} bytes, '
+                      f'{rec.status}')
+    return rec
 
 
 def judge_restart_complete(f, status_fn, vfile_fn):
@@ -582,6 +635,7 @@ def round_a(f, fs, base, size, plant):
         t = f.table(f'{label}-bound.tsv')
         return 'INFO', f'least {t.get("least")}, needed {t.get("needed")}, bound {t.get("bound")}'
     r.put('bound', bound)
+    r.put('cut', lambda: judge_cut(f, label, fs))
     present = []
 
     def rest():
@@ -592,12 +646,14 @@ def round_a(f, fs, base, size, plant):
     r.put('fetched', lambda: (judge_fetched(f, label, size, present[0]) if present
                               else ('INFO', 'not judged: the blocks absent at the start are not known')))
     r.put('file', lambda: judge_file(f, label))
-    r.put('blocks', lambda: held_to_base(f, f'{label}-read', base, size, 'after the promotion'))
-    r.put('kept', lambda: judge_kept(f, label))
+    # Held against head as the round's cut left it, not the phase's base.
+    r.put('blocks', lambda: held_to_base(f, f'{label}-read', round_base(f, label, size), size, 'after the promotion'))
+    r.put('kept', lambda: judge_kept(f, label, size, r.verdict('cut')))
     r.put('restart', lambda: judge_restart_complete(f, f'{label}-restart.txt', f'{label}-vfile-restart.txt'))
-    r.put('restart_blocks', lambda: held_to_base(f, f'{label}-restart-read', base, size, 'in the restart'))
-    r.put('zeros', lambda: judge_zeros(f, label, base, size))
-    r.put('holes', lambda: judge_holes(f, label, base))
+    r.put('restart_blocks', lambda: held_to_base(f, f'{label}-restart-read', round_base(f, label, size), size,
+                                                 'in the restart'))
+    r.put('zeros', lambda: judge_zeros(f, label, round_base(f, label, size), size))
+    r.put('holes', lambda: judge_holes(f, label, round_base(f, label, size)))
     return r
 
 
