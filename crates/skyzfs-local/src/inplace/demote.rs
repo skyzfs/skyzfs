@@ -41,10 +41,26 @@
 //!    up all the same, so the next serve's first cut holds only what is
 //!    written after the demotion, and eviction may begin at once. The
 //!    re-stamp is sound: nothing wrote the image since the last start
-//!    that kept the map, and nothing does here. A death between the two
-//!    writes leaves the two tokens apart: the next start trusts neither
-//!    the map nor the state, and its first cut holds every block, which
-//!    costs an upload and no block.
+//!    that kept the map, and nothing does here.
+//!
+//!    A death inside this step, between its two writes (the kill point
+//!    is after both), leaves the map under the new token and
+//!    `volume.start` under the old one, and the volume `complete`.
+//!    [`demotable`] then refuses, the map not kept by the last start
+//!    (`Distrust::Token` of `intent.rs`, exit 2 in `skyzfsd demote`), and
+//!    changes nothing: `demote` run again does not end such a demotion.
+//!    The next start serves the volume `complete`, every block as
+//!    before. It distrusts the map and begins it anew, every region
+//!    named and no committed cut. In the same boot it takes up the held
+//!    cuts' state, which names the old token and was made for this
+//!    `complete` volume, so its first cut is a delta; in a later boot it
+//!    begins the state anew and its first cut is whole, an upload of
+//!    every block. No block is lost either way. `demote` is then
+//!    refused until a cut taken since that start is committed and let
+//!    go, as for any volume served after its last upload. A power cut
+//!    before the map's sync leaves its header as it was (nothing
+//!    changed), re-stamped (as above) or torn, which is distrusted and
+//!    refused the same way.
 //! 2. **Map**: `present.map` written with every block present and firm,
 //!    in no boot, its base the head given; a map left by an earlier
 //!    demotion cut short is removed first.
@@ -60,7 +76,10 @@
 //! is never read as a live one: the volume file says `cache` only once
 //! the map is whole and durable. A death after it leaves a `cache`
 //! volume with every block present. Either is whole, and every block
-//! reads as before.
+//! reads as before. A demotion stopped after a step, while the volume
+//! is still `complete`, is ended by [`demote`] run again: both tokens
+//! were written, so [`demotable`] finds the map kept by the last start.
+//! One cut off inside step 1 is not (above).
 
 use std::io;
 use std::ops::ControlFlow;

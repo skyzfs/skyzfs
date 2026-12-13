@@ -25,6 +25,18 @@
 //! names as committed and head is the row's commit: head is then this
 //! volume's newest commit, whose content is the image's. Nothing is
 //! written to object storage.
+//!
+//! A demotion cut off after one of its steps leaves the volume whole:
+//! `complete` before the rename, and the command run again ends it;
+//! `cache` with every block present after. One cut off inside its first
+//! step, `token` (the intent map re-stamped under a new start token, the
+//! token not yet in `volume.start`), leaves the volume `complete` and
+//! the map not kept by the last start: the command run again refuses
+//! with 2 and changes nothing, the next serve begins the map anew (in
+//! the same boot it takes up the held cuts, so its first cut is a delta;
+//! in a later boot that cut is whole), and the command demotes once a
+//! cut taken since that serve has been uploaded (`intent_named 0`). The
+//! store's module docs say why each is safe.
 
 use std::fmt::Write as _;
 

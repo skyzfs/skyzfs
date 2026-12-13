@@ -629,8 +629,12 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       volume file rewritten to say cache (a new file, synced, renamed,
       the directory synced). Cut off before the rename is durable the
       volume is complete, and its next start removes the half-made map;
-      after, it is cache with every block present. One line is printed:
-      the base, the blocks and the bound. serve --hydrate promotes it to
+      after, it is cache with every block present. Cut off after a step
+      while complete, demote run again ends it; cut off inside the first
+      step (the intent map renewed, the token not yet), demote is refused
+      with status 2 until the volume has been served and a cut taken
+      since has been uploaded (intent_named 0). One line is printed: the
+      base, the blocks and the bound. serve --hydrate promotes it to
       complete again, with no fetch.
 
   skyzfsd status --dir DIR [--run-dir DIR]

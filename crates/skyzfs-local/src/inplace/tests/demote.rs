@@ -24,7 +24,7 @@ use crate::inplace::demote::{
     demotable_with, demote_with, DemoteMutants, Demoted, Demotion, NotDemotable, Plant, Step,
 };
 use crate::sim::{KeepAll, LoseAll, SeededCut};
-use crate::volume::{Bound, Policy, Volume};
+use crate::volume::{start_token, Bound, Policy, Volume, START_NAME};
 
 /// Head: the commit of cut 1, which the demotion takes as its base.
 const HEAD: [u8; 32] = [0xc1; 32];
@@ -415,6 +415,110 @@ fn the_stop_test_notices_the_switch_before_the_map_is_synced() {
     caught(
         "SWITCH_FIRST at sync",
         stopped_at(Step::Sync, DemoteMutants::SWITCH_FIRST),
+    );
+}
+
+/// A death inside step `token`, between its two writes: the intent map
+/// re-stamped under the new token and synced, and the new token never
+/// written to `volume.start` (here a write of `volume.start` that fails,
+/// then the death). `volume.start` holds the old token, so:
+///
+/// - `demote` run again is refused, the intent map not kept by the last
+///   start (`Distrust::Token`), and changes nothing;
+/// - the next start serves the volume `complete`, every block as
+///   before, distrusts the intent map (begun anew, no committed cut)
+///   and, in the same boot, takes up the held cuts' state, which names
+///   the old token: its first cut is a delta. In a later boot the state
+///   is begun anew and the first cut is whole;
+/// - `demote` is still refused after that start (the map names no
+///   committed cut), and runs to the end once a cut taken since it is
+///   committed and let go.
+fn died_inside_token(mutants: u8) -> Result<(), String> {
+    for later in [false, true] {
+        let what = if later {
+            "a later boot"
+        } else {
+            "the same boot"
+        };
+        let rig = Rig::uploaded(81 + u64::from(later), false);
+        let old = start_token(&rig.disk);
+        rig.disk.fail_write_of(START_NAME);
+        if let Ok(ended) = rig.demote(None, mutants, &mut go_on) {
+            return Err(format!(
+                "{what}: volume.start failing, the demotion {ended:?}"
+            ));
+        }
+        rig.disk.kill();
+        rig.disk.clear_faults();
+        if old.is_none() || start_token(&rig.disk) != old {
+            return Err(format!("{what}: volume.start is not the old token"));
+        }
+        let before = rig.disk.image();
+        match demotable_with(&rig.disk, DemoteMutants(mutants)) {
+            Err(NotDemotable::NotUploaded(why)) if why == intent::Distrust::Token.to_string() => {}
+            other => return Err(format!("{what}: run again: {other:?}")),
+        }
+        if rig.disk.image() != before {
+            return Err(format!("{what}: the refusal changed the directory"));
+        }
+        if later {
+            rig.disk.power_cut(KeepAll);
+        }
+        let boot = if later { LATER } else { BOOT };
+        let (mut store, _, _) = rig.start(boot, true)?;
+        if store.cache_figures().is_some() {
+            return Err(format!("{what}: started as a cache volume"));
+        }
+        match (store.cuts_at_start(), later) {
+            (Some(CutsTakenUp::TakenUp), false) | (Some(CutsTakenUp::Begun(_)), true) => {}
+            (other, _) => return Err(format!("{what}: the held cuts' state: {other:?}")),
+        }
+        match store.intent_at_start() {
+            Some(IntentAtStart::Begun(why)) if *why == intent::Distrust::Token.to_string() => {}
+            other => return Err(format!("{what}: the intent map: {other:?}")),
+        }
+        rig.check(&mut store, what)?;
+        super::cuts::group(&mut store, 300, 8, 80);
+        let Some(first) = store.held_cuts().last().map(|cut| cut.number) else {
+            return Err(format!("{what}: no cut taken"));
+        };
+        if store.cut_is_whole(first) != later {
+            return Err(format!(
+                "{what}: the first cut whole: {}",
+                store.cut_is_whole(first)
+            ));
+        }
+        drop(store);
+        rig.disk.kill();
+        match demotable_with(&rig.disk, DemoteMutants(mutants)) {
+            Err(NotDemotable::NotUploaded(why)) if why == intent::Distrust::NoBase.to_string() => {}
+            other => return Err(format!("{what}: a cut not committed: {other:?}")),
+        }
+        let (mut store, _, _) = rig.start(boot, true)?;
+        if !store.release_cut(first) {
+            return Err(format!("{what}: cut {first} not let go"));
+        }
+        drop(store);
+        rig.disk.kill();
+        let ended = rig.demote(None, mutants, &mut go_on)?;
+        if ended != Demoted::Done {
+            return Err(format!("{what}: after the cut committed: {ended:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_death_inside_the_token_step_leaves_demote_refused_until_a_cut_commits() {
+    died_inside_token(0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The intent map's token not checked: the rerun is not refused.
+#[test]
+fn the_token_death_test_notices_the_token_not_checked() {
+    caught(
+        "UNTRUSTED_TAKEN",
+        died_inside_token(DemoteMutants::UNTRUSTED_TAKEN),
     );
 }
 
