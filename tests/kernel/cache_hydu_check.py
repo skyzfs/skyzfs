@@ -24,7 +24,9 @@ and u2, the upload after the restart):
 - R_file: after the promotion the volume file is version 1 (`complete`),
   no present.map, no volume.new. FAILED otherwise.
 - R_blocks: the device read whole after the promotion is head's, chunk
-  for chunk. FAILED otherwise.
+  for chunk. FAILED otherwise, a read that stopped on the device's
+  answer included; ERROR where the read is no evidence, as R_U_nodeb
+  says.
 - R_U_cut: the nudge (the pool imported, a file written and synced, the
   pool exported) took a cut (`cuts` rose), the uploader then drained to
   idle with no cut held, `uploaded` rose, and node B's head moved from
@@ -38,9 +40,17 @@ and u2, the upload after the restart):
   the last LABEL bytes of the device) is the device's. The labels
   themselves are said, not judged here: the export writes them after
   its last cut, which no cut holds; R_U_import judges what they lead to.
-  FAILED where a chunk or a byte differs, or the device's read stopped
-  or read its label chunk twice two ways; ERROR where node B's image
-  was not read whole or a copy of its chunk is not the chunk read.
+  FAILED where a chunk or a byte differs, where the device's label
+  chunk, read twice after the drain (in the whole read and alone),
+  reads two ways, and where a read of the device after the drain
+  stopped on the device's answer: the volume is complete and drained,
+  so an error (EIO), a short read or an end before the device's size is
+  the daemon's wrong answer to a case that was built. ERROR where a read
+  is no evidence: node B's image was not read whole; a read of the
+  device recorded no end (no end line, no status, or a label chunk's
+  `dd` that wrote no "error reading" line), could not open the device,
+  or did not end in its limit (124, from lim); or a copy of node B's
+  chunk is not the chunk read.
 - R_U_import: node B's image of the new head, on a read-only loop
   device, imports read-only (`zpool import -o readonly=on -f`), and each
   nudge file written so far (nudge-R-u1, and for u2 nudge-R-u2 too)
@@ -135,6 +145,31 @@ def outside(data, ranges):
     return b''.join(keep)
 
 
+def device_chunk(f, fn):
+    """FN, a chunk of the device read alone by `dd` under lim (FN's .rc and
+    .err beside it) -> (its bytes, None), or (None, what the device
+    answered) where the read stopped on the device's answer: dd's "error
+    reading" (rc 1) or fewer bytes than a chunk. Missing where the read is
+    no evidence: no status, the limit (124), the device not opened, or an
+    end that dd did not explain."""
+    stem = fn[:-len('.bin')] if fn.endswith('.bin') else fn
+    rc = f.text(f'{stem}.rc')
+    if rc is None:
+        raise Missing(f'no {stem}.rc: the read\'s end was not recorded')
+    rc = rc.strip()
+    err = cc.flat(f.text(f'{stem}.err') or '')[:200]
+    if rc == '124':
+        raise Missing(f'{fn}\'s read did not end in its limit')
+    if rc != '0':
+        if rc == '1' and 'failed to open' not in err and 'error reading' in err:
+            return None, f'the read ended 1: {err}'
+        raise Missing(f'{fn}\'s read ended {rc!r} with no read error said: {err or "no message"}')
+    b = f.raw(fn)
+    if len(b) != CHUNK:
+        return None, f'the read ended 0 with {len(b)} bytes of {CHUNK}'
+    return b, None
+
+
 def judge_nodeb(f, label, u, size):
     what = f'{label}-{u}'
     nb = f.read(f'{what}-nodeb')
@@ -150,7 +185,10 @@ def judge_nodeb(f, label, u, size):
         nbc = mc.chunk_of(f, f'{what}-nodeb-chunk-{i}.bin', rc=False)
         if hashlib.sha256(nbc).hexdigest() != nb.chunks[i][0]:
             raise Missing(f'{what}-nodeb-chunk-{i}.bin is not chunk {i} of node B\'s image as read')
-        dvc = mc.chunk_of(f, f'{what}-dev-chunk-{i}.bin')
+        dvc, why = device_chunk(f, f'{what}-dev-chunk-{i}.bin')
+        if dvc is None:
+            wrong.append(f'the device\'s label chunk {i} after the drain: {why}')
+            continue
         if hashlib.sha256(dvc).hexdigest() != dev.chunks[i][0]:
             wrong.append(f'the device\'s label chunk {i} read twice after the drain, two ways')
             continue
