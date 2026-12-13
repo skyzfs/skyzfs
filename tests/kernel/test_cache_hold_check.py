@@ -122,7 +122,7 @@ class Course:
         self.status('work', image=self.share * 89 // 100)
         self.status('end', image=self.share * 89 // 100, first='seconds 1\n')
         self.status('rest', image=self.share * 89 // 100)
-        w('back.tsv', f'seconds\t1\nlimit\t600\nup_ms\t{self.up}\n')
+        w('back.tsv', f'seconds\t1\nms\t1200\nused\t{self.bound - MIB}\nlimit\t600\nup_ms\t{self.up}\n')
         w('prescrub.rc', '0\n')
 
     def plan_hold(self):
@@ -218,6 +218,16 @@ class Course:
         with open(p, 'w') as fh:
             fh.write('\n'.join(lines) + '\n')
 
+    def drop_status(self, *keys):
+        """KEYS gone from every status file: a daemon whose status has none of them."""
+        for fn in os.listdir(self.h):
+            if fn.startswith('status-') or fn == 'end-status.txt':
+                p = os.path.join(self.h, fn)
+                with open(p) as fh:
+                    lines = [ln for ln in fh.read().splitlines() if ln.split(' ', 1)[0] not in keys]
+                with open(p, 'w') as fh:
+                    fh.write('\n'.join(lines) + '\n')
+
     def gone(self, fn):
         os.remove(os.path.join(self.h, fn))
 
@@ -253,11 +263,15 @@ class Base(unittest.TestCase):
                 r.update(changes)
         self.c.write_poll()
 
-    def drop(self, *keys):
+    def drop(self, *keys, statuses=True):
+        """A daemon whose status has none of KEYS: from every poll and (unless statuses is False, a poll that
+        dropped them) from every status file."""
         for r in self.c.rows:
             for k in keys:
                 r.pop(k, None)
         self.c.write_poll()
+        if statuses:
+            self.c.drop_status(*keys)
 
 
 class TestHold(Base):
@@ -377,6 +391,14 @@ class TestHold(Base):
         self.edit_rows(lambda i, r: i <= 1, state='waiting for a server')
         self.c.w('restart.tsv', f'stop_ms\t{T0 + 20}\nready_ms\t{T0 + 200}\n')
         self.assertEqual(self.verdict('held_by_bound'), 'ERROR')
+
+    def test_a_key_the_poll_dropped_and_the_statuses_have_is_the_rigs(self):
+        # Astra on 8b99f252: a column gone from every poll while the statuses have it is not an older daemon.
+        self.drop('cache_held_oldest_ms', statuses=False)
+        got = self.c.judge()
+        self.assertEqual(got['held_age'][0], 'ERROR')
+        self.assertIn('the poll dropped', got['held_age'][1])
+        self.assertEqual(self.c.rc, 2)
 
     def test_sync_catches_a_sync_that_failed_or_was_held(self):
         self.c.w('sync.tsv', 'rc\t1\nseconds\t3\nlimit\t300\n')
@@ -704,12 +726,21 @@ class TestFloor(Base):
 
     def test_recovery_catches_no_return_and_a_late_one_in_back_tsv(self):
         self.edit_rows(lambda i, r: i >= 12, cache_overshoot=4096)
-        self.c.w('back.tsv', f'seconds\t730\nlimit\t600\nup_ms\t{self.c.up}\n')
+        back = 'seconds\t%s\nms\t%s\nused\t%s\nlimit\t600\nup_ms\t' + str(self.c.up) + '\n'
+        self.c.w('back.tsv', back % (730, 730000, LEAST))
         self.assertEqual(self.verdict('recovery'), 'FAILED')
-        self.c.w('back.tsv', f'seconds\tnone\nlimit\t600\nup_ms\t{self.c.up}\n')
+        self.c.w('back.tsv', back % ('none', 'none', LEAST + MIB))
         self.assertEqual(self.verdict('recovery'), 'FAILED')
-        self.c.w('back.tsv', f'seconds\t9\nlimit\t600\nup_ms\t{self.c.up}\n')
+        self.c.w('back.tsv', back % (9, 9400, LEAST))
         self.assertEqual(self.verdict('recovery'), 'ok')
+        # Astra on 8b99f252: no overshoot read with used over the bound (copies and state) is no return.
+        self.c.w('back.tsv', back % (1, 1000, LEAST + MIB))
+        self.assertEqual(self.verdict('recovery'), 'FAILED')
+        # Nor is a back.tsv with no used (a rig from before), nor one past the limit by its ms.
+        self.c.w('back.tsv', f'seconds\t1\nlimit\t600\nup_ms\t{self.c.up}\n')
+        self.assertEqual(self.verdict('recovery'), 'FAILED')
+        self.c.w('back.tsv', back % (15, 15001, LEAST))
+        self.assertEqual(self.verdict('recovery'), 'FAILED')
 
     def test_recovery_reads_used_against_the_bound(self):
         self.edit_rows(lambda i, r: i >= 12, cache_used_image=LEAST)
@@ -851,8 +882,7 @@ class TestControls(unittest.TestCase):
         for r in c.rows:
             r.pop('cache_writes_held_max', None)
         c.write_poll()
-        for label in ('work', 'end', 'rest'):
-            c.edit_status(label, 'cache_writes_held_max', '')
+        c.drop_status('cache_writes_held_max')
         got = self.judged(c)
         self.assertEqual(got['ctl_hold_error'][0], 'WAITING')
 
@@ -876,6 +906,7 @@ class TestControls(unittest.TestCase):
         for r in c.rows:
             r.pop('upload_eviction', None)
         c.write_poll()
+        c.drop_status('upload_eviction')
         got = self.judged(c)
         self.assertEqual(got['ctl_no_wake'][0], 'WAITING')
         self.assertEqual(got['wake'][0], 'WAITING')

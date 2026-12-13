@@ -646,19 +646,25 @@ ch_sync() {
     cache_verdict workload "$(cat "$CDIR/lost.txt")"
     return 1
 }
-# Up to CH_BACK_S from the store's return for a status with no overshoot
-# (used at or under the bound) and no write held; back.tsv.
+# Up to CH_BACK_S from the store's return for a status with no overshoot,
+# no write held, and used (image, copies and state) at or under the
+# bound; back.tsv: the ms from the store's return (up) to that read, its
+# used, or none.
 ch_back() {
-    local up st over held t0=$SECONDS got=none
+    local up st over held used t0=$SECONDS got=none ms=none bound
     up=$(awk -F '\t' '$1 == "up" { v = $2 } END { print v }' "$CDIR/store.tsv" 2>/dev/null)
+    bound=$(cat "$CDIR/bound.txt" 2>/dev/null)
     while [ $((SECONDS - t0)) -lt "$CH_BACK_S" ]; do
         st=$(timeout 10 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
         over=$(sed -n 's/^cache_overshoot //p' <<< "$st" | head -n 1)
         held=$(sed -n 's/^cache_writes_held //p' <<< "$st" | head -n 1)
-        if [ "$over" = 0 ] && [ "${held:-0}" = 0 ]; then got=$(( ($(ch_now) - ${up:-0}) / 1000 )); break; fi
+        used=$(awk '$1 ~ /^cache_used_(image|copies|state)$/ { n++; u += $2 } END { if (n == 3) print u }' <<< "$st")
+        if [ "$over" = 0 ] && [ "${held:-0}" = 0 ] && [ -n "$used" ] && [[ $bound =~ ^[0-9]+$ ]] && [ "$used" -le "$bound" ]; then
+            ms=$(( $(ch_now) - ${up:-0} )); got=$((ms / 1000)); break
+        fi
         sleep 0.5
     done
-    printf 'seconds\t%s\nlimit\t%s\nup_ms\t%s\n' "$got" "$CH_BACK_S" "${up:-none}" > "$CDIR/back.tsv"
+    printf 'seconds\t%s\nms\t%s\nused\t%s\nlimit\t%s\nup_ms\t%s\n' "$got" "$ms" "${used:-none}" "$CH_BACK_S" "${up:-none}" > "$CDIR/back.tsv"
 }
 # The course ends where the writer was held or did not end: serve is
 # killed with -9 and end() stops no daemon. A serve with no plant then

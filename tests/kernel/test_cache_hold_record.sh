@@ -391,24 +391,31 @@ is "... a writer held with the store back: a verdict, lost.txt, and the course e
 is "... lost.txt says why" "$(grep -c 'wrote nothing for 1 s with the store up' "$T/hw/h/lost.txt")" 1
 is "... the writer's start in work.tsv" "$(awk -F'\t' '$1 == "start_ms" && $2 ~ /^[0-9]{13}$/' "$T/hw/h/work.tsv" | wc -l)" 1
 
-# The return to the bound: a fake status with overshoot from the third read.
-back_with() { # READS-UNTIL-ZERO BACK_S
+# The return to the bound: a fake status with overshoot until the
+# READS-UNTIL-ZEROth read, its used (image, copies, state) USED-MIB, the
+# bound 100 MiB.
+back_with() { # READS-UNTIL-ZERO BACK_S [USED-MIB] [HELD]
     rm -f "$T/reads"
     cat > "$T/st-skyzfsd" <<EOF2
 #!/bin/bash
 echo x >> "$T/reads"; n=\$(wc -l < "$T/reads")
 if [ "\$n" -ge $1 ]; then echo "cache_overshoot 0"; else echo "cache_overshoot 4096"; fi
 echo "cache_overshoot_max 4096"
+echo "cache_writes_held ${4:-0}"
+printf 'cache_used_image %s\ncache_used_copies 1048576\ncache_used_state 1048576\n' \$(( (${3:-90} - 2) << 20 ))
 EOF2
     chmod +x "$T/st-skyzfsd"
-    mkdir -p "$T/b"; rm -f "$T/b/back.tsv"
+    mkdir -p "$T/b"; rm -f "$T/b/back.tsv"; echo $((100 << 20)) > "$T/b/bound.txt"
     printf 'down\t1\nup\t%s\n' "$(( ${EPOCHREALTIME/[^0-9]/} / 1000 ))" > "$T/b/store.tsv"
     (src; CDIR=$T/b; SKYZFSD=$T/st-skyzfsd; VOL=v; RUN=r; CH_BACK_S=$2
      sleep() { SECONDS=$((SECONDS + 1)); }; ch_back)
-    awk -F'\t' '$1 == "seconds" { s = ($2 == "none" ? "none" : "n") } $1 == "limit" { l = $2 } END { print s, l }' "$T/b/back.tsv"
+    awk -F'\t' '$1 == "seconds" { s = ($2 == "none" ? "none" : "n") } $1 == "ms" { m = ($2 ~ /^[0-9]+$/ ? "ms" : $2) }
+        $1 == "used" { u = $2 } $1 == "limit" { l = $2 } END { print s, m, u, l }' "$T/b/back.tsv"
 }
-is "the return to the bound: the seconds from the store's return" "$(back_with 3 100)" "n 100"
-is "... none where the overshoot stays" "$(back_with 999 3)" "none 3"
+is "the return to the bound: the ms from the store's return, its used" "$(back_with 3 100)" "n ms $((90 << 20)) 100"
+is "... none where the overshoot stays" "$(back_with 999 3)" "none none $((90 << 20)) 3"
+is "... none where used stays over the bound with no overshoot" "$(back_with 1 3 101)" "none none $((101 << 20)) 3"
+is "... none where a write stays held" "$(back_with 1 3 90 1)" "none none $((90 << 20)) 3"
 is "... cache_overshoot read, not its most" "$(body_of ch_back | grep -c "s/^cache_overshoot //p")" 1
 
 # The sync after the writer: within its limit, or the course lost.

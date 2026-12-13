@@ -63,8 +63,10 @@ Both families:
 - recovery: after the store's return, a poll with cache_overshoot 0, used
   at or under the bound and no write held within RECOVER_MS of the return
   (store.tsv's up), 15 s on amd64 and 30 s on arm64 (arch.txt); FAILED
-  where the first such poll, or back.tsv's seconds where no poll has one,
-  is later or never. backoff (INFO): the uploader's states and its
+  where the first such poll, or back.tsv's (ch_back's read with no
+  overshoot, no write held and its used, image, copies and state at or
+  under the bound; its ms from up) where no poll has one, is later or
+  never. backoff (INFO): the uploader's states and its
   longest wait (upload_wait_ms) from the down to the recovery.
 - after the work (not where the course was lost): writer_err, pool_clean
   (`zpool status -p` after the work's sync), digests (every file read
@@ -378,7 +380,16 @@ def absent(rows, *keys):
     return [k for k in keys if not any(k in r for r in rows)]
 
 
+# The keys of the course's statuses (s0, s2, work, end, rest), set by judge_pins: a key one of them has and no
+# poll has was dropped by the poll, not lacked by the daemon.
+STATUS_KEYS = set()
+
+
 def waiting(key, missing):
+    dropped = [k for k in missing if k in STATUS_KEYS]
+    if dropped:
+        return key, 'ERROR', (f'no poll has {" ".join(dropped)}, but the course\'s statuses have it: the poll dropped '
+                              'a key this daemon has, the rig\'s')
     return key, 'WAITING', (f'this daemon\'s status has no {" ".join(missing)} (a daemon from before the key): '
                             'nothing to judge')
 
@@ -1008,10 +1019,10 @@ def judge_recovery(rows, f, bound):
         return 'recovery', 'ok', (f'used at or under the bound with no write held {d} ms after the store\'s return '
                                   f'(limit {limit} ms)')
     b = f.table('back.tsv') or {}
-    sec = number(b.get('seconds'))
-    if sec is not None and sec * 1000 <= limit:
-        return 'recovery', 'ok', (f'no poll saw it, back.tsv: no overshoot {sec} s after the store\'s return '
-                                  f'(limit {limit} ms)')
+    ms, used = number(b.get('ms')), number(b.get('used'))
+    if ms is not None and used is not None and used <= bound and ms <= limit:
+        return 'recovery', 'ok', (f'no poll saw it, back.tsv: no overshoot, used {used} at or under the bound and no '
+                                  f'write held {ms} ms after the store\'s return (limit {limit} ms)')
     return 'recovery', 'FAILED', (f'no poll with cache_overshoot 0, used at or under the bound and no write held '
                                   f'within {limit} ms of the store\'s return; back.tsv: {b.get("seconds", "missing")} s '
                                   f'(its own limit {b.get("limit", "missing")} s)')
@@ -1115,6 +1126,9 @@ def zed_info(f):
 
 def judge_pins(f, rep, name):
     family = FAMILY[name]
+    STATUS_KEYS.clear()
+    for label in ('s0', 's2', 'work', 'end', 'rest'):
+        STATUS_KEYS.update((f.status(label) or {}).keys())
     for pin, why in cc.read_verdicts(f.text('verdicts.tsv') or ''):
         rep.put(f'course_{pin}', 'FAILED', why)
     size = f.num('size.txt')
