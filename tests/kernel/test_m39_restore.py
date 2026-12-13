@@ -213,7 +213,7 @@ class HH(Base):
 
     def plan(self):
         tsv(os.path.join(self.out, self.course, 'plan.tsv'),
-            {'size_gib': 64, 'asked_gib': 64, 'why': 'fits', 'rate': 256,
+            {'size_gib': 64, 'asked_gib': 64, 'why': 'fits', 'rate': 128,
              'delay_ms': 10})
 
     def ref(self, label, tps, rc='0', failed=0):
@@ -311,6 +311,25 @@ class Chhalf(HH):
                   + [(float(t), 900.0) for t in range(290, 431)])
         v, why, _fig = self.hh()
         self.assertEqual(v, 'FAILED', why)
+        self.assertTrue(why[0].startswith('hyd: no 30 s mean'), why)
+
+    def test_the_half_time_counts_from_the_restore(self):
+        # pgbench begins at t=285 at 1100 tps: half (500) is reached in
+        # the window ending at t=299 from the restore's start (14 s from
+        # pgbench's). Planted: t taken from pgbench's start.
+        self.good()
+        self.cold('hyd', self.steady(286, 1100.0, end=700), begin=285.0)
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'PASS', why)
+        self.assertIn('at t=299 s', why[0])
+
+    def test_fallen_back_with_brackets_apart_is_no_verdict(self):
+        # A throughput FAILED is not an application error. Planted: the
+        # fall-back at t=300 s read as one (FAILED whatever the brackets).
+        self.good(a=1000.0, b=1500.0)
+        self.cold('hyd', [(float(t), 800.0) for t in range(11, 200)]
+                  + [(float(t), 400.0) for t in range(200, 431)])
+        self.assertEqual(self.hh()[0], 'NO VERDICT')
 
     def test_t0_is_the_restore_not_pgbench(self):
         # pgbench begins at t=285; from its own start the window would
@@ -379,10 +398,48 @@ class Chhalf(HH):
             self.cold('hyd', self.steady(11, 600.0), **kw)
             self.assertEqual(self.hh()[0], 'ERROR', kw)
 
-    def test_progress_ended_early_but_reached_passes(self):
+    def test_progress_ended_early_is_error_even_if_half_was_reached(self):
+        # The mean at t=300 s is part of the rule: a leg not measured to
+        # 300 s cannot pass. Planted: a pass once half was reached.
         self.good()
         self.cold('hyd', self.steady(11, 600.0, end=120))
+        self.assertEqual(self.hh()[0], 'ERROR')
+
+    def test_fallen_back_under_half_at_300s_fails(self):
+        # Half reached early, then under half in the window ending at
+        # t=300 s. Planted: no rule on the mean at t=300 s.
+        self.good()
+        self.cold('hyd', [(float(t), 800.0) for t in range(11, 200)]
+                  + [(float(t), 400.0) for t in range(200, 431)])
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'FAILED', why)
+        self.assertIn('at t=300 s is 400', why[0])
+
+    def test_at_300s_exactly_half_passes(self):
+        # Planted: a strict 'over half'.
+        self.good()
+        self.cold('hyd', [(float(t), 800.0) for t in range(11, 200)]
+                  + [(float(t), 500.0) for t in range(200, 431)])
         self.assertEqual(self.hh()[0], 'PASS')
+
+    def test_judged_at_128_only(self):
+        # Planted: the rate not looked at (a run at 256 or 32 judged).
+        for rate in (256, 32):
+            self.good()
+            tsv(os.path.join(self.out, 'chhalf', 'plan.tsv'),
+                {'size_gib': 64, 'rate': rate, 'delay_ms': 10})
+            self.cold('hyd', self.steady(11, 100.0))
+            v, why, _fig = self.hh()
+            self.assertEqual(v, 'INFO', why)
+            self.assertIn('would read FAILED', why[0])
+
+    def test_an_application_error_at_another_rate_still_fails(self):
+        # Planted: INFO taken before the application error.
+        self.good()
+        tsv(os.path.join(self.out, 'chhalf', 'plan.tsv'),
+            {'size_gib': 64, 'rate': 256, 'delay_ms': 10})
+        self.cold('hyd', self.steady(11, 600.0), failed=2)
+        self.assertEqual(self.hh()[0], 'FAILED')
 
     def test_nohyd_is_info(self):
         # Planted: the leg without --hydrate judged too.

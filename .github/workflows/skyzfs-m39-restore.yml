@@ -11,9 +11,11 @@ name: skyzfs-m39-restore
 #  - chhalf: half the hydrated tpcb throughput within 5 min at 10 ms. The
 #    reference is tpcb on the source served complete at 0 ms, a bracket
 #    before and one after the cold legs (no verdict where they differ by
-#    more than 10%); the cold leg restores with --hydrate=256 and passes
+#    more than 10%); the cold leg restores with --hydrate=128 and passes
 #    where a 30 s rolling mean of its tps reaches half the reference by
-#    t=300 s from the restore's start. The leg with no --hydrate is INFO.
+#    t=300 s from the restore's start and the mean at t=300 s is still at
+#    least half. The leg with no --hydrate is INFO; other rates are
+#    chsweep's (INFO).
 #    On a 64 GiB volume, or 16 GiB where the disk cannot hold a promoted
 #    64 GiB image (the summary says so, with the free bytes).
 #  - chsweep (env M39R_COURSES=chsweep; INFO, no verdict): chhalf's

@@ -20,22 +20,29 @@ fetched and the import's time are INFO.
 chhalf, half the hydrated tpcb throughput within 5 min at a 10 ms origin.
 The reference is the mean tps of two brackets of tpcb on the source
 served complete at 0 ms, one before and one after the cold legs. The
-cold leg `hyd` restores at 10 ms with --hydrate and runs tpcb with a
-progress line a second; t=0 is the restore's start. It passes where some
-30 s rolling mean of its tps, the window ending at or before t=300 s, is
-at least half the reference. A progress line's tps covers the time since
-the line before (pgbench's own rule); time that no line covers counts 0
+cold leg `hyd` restores at 10 ms with --hydrate=128 (the lead's ruling:
+the criterion is judged at 128 MiB/s) and runs tpcb with a progress line
+a second; t=0 is the restore's start. It passes where some 30 s rolling
+mean of its tps, the window ending at or before t=300 s, is at least half
+the reference, and the 30 s mean ending at t=300 s is too (it has not
+fallen back). A progress line's tps covers the time since the line
+before (pgbench's own rule); time that no line covers counts 0
 transactions. The course is
   FAILED     where the cold leg's restore ended non-zero, the restored
              file could not be read, pgbench failed (rc, failed
-             transactions or an error line), or no window reached half;
+             transactions or an error line), no window reached half by
+             t=300 s, or the mean at t=300 s is under half;
   ERROR      where a bracket did not measure, postgres did not start on
              the restored pool, the disk guard ended the leg, or the
-             progress did not reach t=300 s before half was reached;
+             progress did not reach t=300 s;
   NO VERDICT where the brackets differ by more than 10% of their mean;
+  INFO       where the leg ran at another rate than 128 (an application
+             error is still FAILED);
   PASS       otherwise.
 An application error on the cold leg is FAILED whatever the brackets.
-The leg `nohyd` (no --hydrate) is INFO.
+The leg `nohyd` (no --hydrate) is INFO. --hydrate=256 is INFO (chsweep):
+on a slow arm64 runner its walk took the local disk the foreground needed
+and half was reached only at t=369 s (run 49162345555).
 
 The judge exits 1 where a course is FAILED, else 2 where one is ERROR,
 else 0 (PASS or NO VERDICT).
@@ -55,6 +62,11 @@ HALF = 0.5
 BY_S = 300.0
 WINDOW_S = 30.0
 BRACKET_SPREAD = 0.10
+# The rate chhalf is judged at (MiB/s, the lead's ruling).
+JUDGED_RATE = '128'
+# The reasons of a cold leg's FAILED that are about throughput (not an
+# application error).
+THROUGHPUT = ('no 30 s mean', 'the 30 s mean at t=300')
 
 
 def median(vals):
@@ -387,16 +399,21 @@ def cold_word(r, ref):
     if ref is None:
         return None, 'no reference'
     goal = HALF * ref
-    hit = [t for t, m in r['roll'] if m >= goal]
-    if hit:
-        return 'PASS', (f'a 30 s mean reached {goal:.0f} tps at '
-                        f't={hit[0]:.0f} s')
     if r['last_t'] is None or r['last_t'] < BY_S:
         return 'ERROR', (f"the progress ended at t="
                          f"{mp.fmt(r['last_t'], 0)} s, before {BY_S:.0f} s")
-    best = max((m for _t, m in r['roll']), default=0.0)
-    return 'FAILED', (f'no 30 s mean reached {goal:.0f} tps by '
-                      f't={BY_S:.0f} s (best {best:.0f})')
+    hit = [t for t, m in r['roll'] if m >= goal]
+    if not hit:
+        best = max((m for _t, m in r['roll']), default=0.0)
+        return 'FAILED', (f'no 30 s mean reached {goal:.0f} tps by '
+                          f't={BY_S:.0f} s (best {best:.0f})')
+    at300 = window_mean(r['ivs'], r['t0'] + BY_S)
+    if at300 < goal:
+        return 'FAILED', (f'the 30 s mean at t={BY_S:.0f} s is {at300:.0f}'
+                          f', under {goal:.0f} (half reached at '
+                          f't={hit[0]:.0f} s)')
+    return 'PASS', (f'a 30 s mean reached {goal:.0f} tps at '
+                    f't={hit[0]:.0f} s; {at300:.0f} at t={BY_S:.0f} s')
 
 
 def chhalf_judge(out):
@@ -420,8 +437,12 @@ def chhalf_judge(out):
     nw, nwhy = cold_word(nohyd, ref if ref and ref > 0 else None)
     fig['hyd_word'], fig['hyd_why'] = hw, hwhy
     fig['nohyd_word'], fig['nohyd_why'] = nw, nwhy
-    if hw == 'FAILED' and not hwhy.startswith('no 30 s mean'):
+    if hw == 'FAILED' and not hwhy.startswith(THROUGHPUT):
         return 'FAILED', [f'hyd: {hwhy}'] + why, fig
+    if plan.get('rate') != JUDGED_RATE:
+        return 'INFO', [f"hyd ran at --hydrate={plan.get('rate')}: chhalf "
+                        f'is judged at {JUDGED_RATE} only; it would read '
+                        f'{hw}: {hwhy}'] + why, fig
     if ref is None or ref <= 0:
         return 'ERROR', why or ['no reference tps'], fig
     if hw == 'ERROR':
@@ -559,7 +580,9 @@ def chhalf_md(verdict, why, fig):
           f"{plan.get('delay_ms', '?')} ms: **{verdict}**", '',
           f"Volume {plan.get('size_gib', '?')} GiB "
           f"(asked {plan.get('asked_gib', '?')}: {plan.get('why', '')}); "
-          f"--hydrate={plan.get('rate', '?')}.", '',
+          f"--hydrate={plan.get('rate', '?')} (judged at {JUDGED_RATE} "
+          f"only; 256 is INFO: on a slow arm64 runner its walk took the "
+          f"local disk the foreground needed).", '',
           f"Reference (the source served complete, 0 ms): bracket a "
           f"{mp.fmt(fig.get('a'), 0)} tps, bracket b "
           f"{mp.fmt(fig.get('b'), 0)} tps, mean {mp.fmt(fig.get('ref'), 0)}"

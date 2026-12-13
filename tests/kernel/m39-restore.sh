@@ -27,7 +27,8 @@
 #    source volume served complete (no cache) at 0 ms, its pool imported,
 #    postgres started, M39R_REF_WARM_S of tpcb not counted, then
 #    M39R_REF_S of tpcb (its tps is the bracket's figure).
-#  - hyd: `skyzfs-agent restore --hydrate=M39R_HH_RATE` at 10 ms on a cold
+#  - hyd: `skyzfs-agent restore --hydrate=M39R_HH_RATE` (128, the rate the
+#    criterion is judged at; another rate reads INFO) at 10 ms on a cold
 #    cache, postgres started on the restored pool, tpcb for M39R_COLD_S
 #    with a progress line a second (epoch times). t=0 is the restore's
 #    start.
@@ -82,7 +83,7 @@ SHARED_BUFFERS=${M39R_SHARED_BUFFERS:-256MB}
 HH_GB=${M39R_HH_GB:-64}
 HH_FALLBACK_GB=${M39R_HH_FALLBACK_GB:-16}
 HH_MARGIN_GB=${M39R_HH_MARGIN_GB:-12}
-HH_RATE=${M39R_HH_RATE:-256}
+HH_RATE=${M39R_HH_RATE:-128}
 HH_DELAY=${M39R_HH_DELAY:-10}
 REF_WARM_S=${M39R_REF_WARM_S:-60}
 REF_S=${M39R_REF_S:-120}
