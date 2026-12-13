@@ -89,6 +89,11 @@ is "a refusal: its status, its words, its line" \
 is "... the directory read three times, each file by name, alike" \
     "$(cut -d' ' -f3 "$T/r/c/q-pre0.sha256" | tr '\n' ' ')|$(cmp -s "$T/r/c/q-pre0.sha256" "$T/r/c/q-pre.sha256" && cmp -s "$T/r/c/q-pre.sha256" "$T/r/c/q-post.sha256" && echo same)" \
     "home.img present.map sub/x |same"
+rm -f "$T/r/n"
+settling() { n=$(cat "$T/r/n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$T/r/n"; [ "$n" -gt 3 ] || echo "$n" >> "$T/r/vol/home.img"; }
+( src; CDIR=$T/r/c; VOL=$T/r/vol; RB_QUIET_S=0; rb_hash() { settling; (cd "$VOL" && sha256sum home.img) > "$CDIR/$1.sha256"; }; rb_refuse s quiet )
+is "... a directory still settling: read again until two reads agree (four before, one after)" \
+    "$(cat "$T/r/n")|$(cmp -s "$T/r/c/s-pre0.sha256" "$T/r/c/s-pre.sha256" && echo same)" "5|same"
 refuse t touches
 is "... a command that writes a file: the read after differs in that file alone" \
     "$(diff "$T/r/c/t-pre.sha256" "$T/r/c/t-post.sha256" | grep -c '^[<>]')|$(diff "$T/r/c/t-pre.sha256" "$T/r/c/t-post.sha256" | grep -c 'present.map$')|$(cat "$T/r/c/t.rc")" \

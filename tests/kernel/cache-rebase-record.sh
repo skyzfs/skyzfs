@@ -189,16 +189,23 @@ rb_hash() {
     (cd "$VOL" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -r sha256sum --) > "$CDIR/$1.sha256" 2>&1 \
         || echo "rb_hash failed" >> "$CDIR/$1.sha256"
 }
-# LABEL COMMAND...: a refusal. The directory read twice RB_QUIET_S apart
-# (LABEL-pre0, LABEL-pre), the command (its line in LABEL.cmd, its
-# output in LABEL.out and LABEL.err, its status in LABEL.rc; 124: not
-# ended in 900 s), the directory read again (LABEL-post).
+# LABEL COMMAND...: a refusal. The directory read until two reads
+# RB_QUIET_S apart are the same, at most ten times (the last two kept,
+# LABEL-pre0 and LABEL-pre: a fetch's or a pool's last writes may still
+# land just after a read or an import), the command (its line in
+# LABEL.cmd, its output in LABEL.out and LABEL.err, its status in
+# LABEL.rc; 124: not ended in 900 s), the directory read again
+# (LABEL-post).
 rb_refuse() {
-    local label=$1 rc=0
+    local label=$1 rc=0 _i
     shift
-    rb_hash "$label-pre0"
-    sleep "$RB_QUIET_S"
     rb_hash "$label-pre"
+    for _i in 1 2 3 4 5 6 7 8 9 10; do
+        mv "$CDIR/$label-pre.sha256" "$CDIR/$label-pre0.sha256"
+        sleep "$RB_QUIET_S"
+        rb_hash "$label-pre"
+        cmp -s "$CDIR/$label-pre0.sha256" "$CDIR/$label-pre.sha256" && break
+    done
     printf '%s\n' "$*" > "$CDIR/$label.cmd"
     lim 900 "$@" > "$CDIR/$label.out" 2> "$CDIR/$label.err" || rc=$?
     echo "$rc" > "$CDIR/$label.rc"
