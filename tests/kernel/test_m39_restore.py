@@ -9,6 +9,7 @@ daemon's, half the mean of the brackets, the 10% spread, t=0 at the
 restore's start, the window ending by 300 s, uncovered time counted 0,
 an application error FAILED whatever the brackets, and the exit codes.
 """
+import gzip
 import io
 import json
 import os
@@ -206,22 +207,25 @@ class Window(unittest.TestCase):
         self.assertAlmostEqual(mr.window_mean(ivs, T0 + 35), 10.0)
 
 
-class Chhalf(Base):
+class HH(Base):
+    """The fixtures of chhalf and chsweep (no tests of its own)."""
+    course = 'chhalf'
+
     def plan(self):
-        tsv(os.path.join(self.out, 'chhalf', 'plan.tsv'),
+        tsv(os.path.join(self.out, self.course, 'plan.tsv'),
             {'size_gib': 64, 'asked_gib': 64, 'why': 'fits', 'rate': 256,
              'delay_ms': 10})
 
     def ref(self, label, tps, rc='0', failed=0):
-        d = os.path.join(self.out, 'chhalf', f'ref-{label}')
+        d = os.path.join(self.out, self.course, f'ref-{label}')
         tsv(os.path.join(d, 'leg.tsv'), {'pgbench_rc': rc})
         write(os.path.join(d, 'tpcb.pgbench'),
               pgbench_text([], tps=tps, failed=failed))
 
     def cold(self, label, lines, begin=10.0, rc='0', read_ok='1',
              pg_start='ok', pgbench_rc='0', guard='0', failed=0,
-             promote_at=None, extra=''):
-        d = os.path.join(self.out, 'chhalf', label)
+             promote_at=None, extra='', held_at=(), tx=None):
+        d = os.path.join(self.out, self.course, label)
         tsv(os.path.join(d, 'leg.tsv'), {
             'rc': rc, 'read_ok': read_ok, 't0_ms': int(T0 * 1000),
             'pg_start': pg_start, 'pgbench_begin_ms':
@@ -233,13 +237,18 @@ class Chhalf(Base):
         rows = []
         for i in range(0, 400, 10):
             w = ('promoted' if promote_at is not None and i >= promote_at
-                 else 'running')
+                 else 'held' if i in held_at else 'running')
             rows.append({'ms': int((T0 + i) * 1000),
                          's': {'cache_hydrate': w,
                                'cache_hydrated': str(i * 65536),
-                               'cache_hydrate_total': '16777216'}})
+                               'cache_hydrate_total': '16777216',
+                               'cache_reads_waiting': str(i % 7),
+                               'cache_reads_waited': str(100 + i * 2)}})
         write(os.path.join(d, 'polls.jsonl'),
               ''.join(json.dumps(r) + '\n' for r in rows))
+        if tx is not None:
+            with gzip.open(os.path.join(d, 'txlog.gz'), 'wt') as f:
+                f.write(tx)
 
     @staticmethod
     def steady(start, tps, end=430):
@@ -254,6 +263,8 @@ class Chhalf(Base):
     def hh(self):
         return mr.chhalf_judge(self.out)
 
+
+class Chhalf(HH):
     def test_half_reached_passes(self):
         self.good()
         self.cold('hyd', self.steady(11, 600.0), promote_at=260)
@@ -384,6 +395,121 @@ class Chhalf(Base):
         self.assertEqual(self.hh()[0], 'ERROR')
 
 
+def txline(t, lat_ms, client=0, n=1):
+    """A pgbench -l line of a transaction ending at T0 + t."""
+    e = T0 + t
+    return (f'{client} {n} {int(lat_ms * 1000)} 0 {int(e)} '
+            f'{int(round((e - int(e)) * 1e6))}\n')
+
+
+class Latency(unittest.TestCase):
+    def test_pct_nearest_rank(self):
+        # Planted: the median, or an index off by one.
+        self.assertEqual(mr.pct(list(range(1, 101)), 99), 99)
+        self.assertEqual(mr.pct(list(range(1, 1001)), 99), 990)
+        self.assertEqual(mr.pct([5], 99), 5)
+        self.assertIsNone(mr.pct([], 99))
+
+    def test_read_txlog(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, 'txlog.gz')
+            with gzip.open(p, 'wt') as f:
+                f.write(txline(10.5, 2.5) + '3 9 failed 0 1800000010 0\n'
+                        + 'garbage\n' + txline(20.25, 40.0, n=2))
+            tx = mr.read_txlog(p)
+            # Planted: the latency read in ms, or the time without its us.
+            self.assertEqual(len(tx), 2)
+            self.assertAlmostEqual(tx[0][0], T0 + 10.5, places=3)
+            self.assertAlmostEqual(tx[0][1], 2.5)
+            self.assertAlmostEqual(tx[1][1], 40.0)
+            self.assertIsNone(mr.read_txlog(os.path.join(t, 'none.gz')))
+
+    def test_split_at_the_promotion(self):
+        # Planted: the cut at pgbench's start, or the after part taken
+        # from the walk's.
+        tx = [(T0 + t, 50.0) for t in range(10, 100)] + \
+             [(T0 + t, 2.0) for t in range(100, 200)]
+        r = mr.lat_split(tx, T0 + 10, T0 + 100, T0 + 200)
+        self.assertEqual(r['walk'], (90, 50.0, 50.0))
+        self.assertEqual(r['after'], (100, 2.0, 2.0))
+
+    def test_no_promotion_is_all_walk(self):
+        tx = [(T0 + t, float(t)) for t in range(1, 101)]
+        r = mr.lat_split(tx, T0, None, T0 + 200)
+        self.assertEqual(r['walk'], (100, 50.0, 99.0))
+        self.assertEqual(r['after'][0], 0)
+
+
+class Sweep(HH):
+    course = 'chsweep'
+
+    def sweep(self):
+        return mr.sweep_judge(self.out)
+
+    def three(self):
+        self.plan()
+        self.ref('a', 1000.0)
+        self.ref('b', 1000.0)
+        self.cold('sw64', self.steady(11, 900.0), promote_at=None)
+        self.cold('sw128', self.steady(11, 700.0), promote_at=350)
+        self.cold('sw256', [(float(t), 300.0) for t in range(11, 340)]
+                  + [(float(t), 900.0) for t in range(340, 431)],
+                  promote_at=270, held_at=(100, 110),
+                  tx=''.join(txline(t, 30.0, n=t) for t in range(11, 270))
+                  + ''.join(txline(t, 3.0, n=t) for t in range(270, 430)))
+
+    def test_ordered_by_rate(self):
+        # Planted: the names sorted as text (128, 256, 64).
+        self.three()
+        _w, _why, fig = self.sweep()
+        self.assertEqual([r['rate'] for r in fig['legs']], [64, 128, 256])
+
+    def test_half_time_past_300_is_reported(self):
+        # Planted: the half-time looked for only by t=300 s.
+        self.three()
+        legs = {r['rate']: r for r in self.sweep()[2]['legs']}
+        self.assertAlmostEqual(legs[64]['half_t'], 30.0)
+        self.assertAlmostEqual(legs[256]['half_t'], 349.0)
+        self.assertAlmostEqual(legs[256]['at300'], 300.0)
+        self.assertEqual(legs[256]['word'], 'FAILED')
+
+    def test_the_walks_yield_and_latency(self):
+        # Planted: the looks after the promotion counted.
+        self.three()
+        r = {r['rate']: r for r in self.sweep()[2]['legs']}[256]
+        self.assertEqual(r['yield']['held'], 2)
+        self.assertEqual(r['yield']['looks'], 28)
+        self.assertEqual(r['yield']['waited'], 540)
+        self.assertEqual(r['lat']['walk'][2], 30.0)
+        self.assertEqual(r['lat']['after'][2], 3.0)
+        self.assertAlmostEqual(r['walk'], 256.0, places=0)
+
+    def test_brackets_of_its_own(self):
+        # Planted: chhalf's brackets read for the sweep.
+        self.three()
+        tsv(os.path.join(self.out, 'chhalf', 'ref-a', 'leg.tsv'),
+            {'pgbench_rc': '0'})
+        write(os.path.join(self.out, 'chhalf', 'ref-a', 'tpcb.pgbench'),
+              pgbench_text([], tps=5.0))
+        self.assertAlmostEqual(self.sweep()[2]['ref'], 1000.0)
+
+    def test_the_sweep_is_info_and_ends_0(self):
+        # Planted: a sweep leg's FAILED taken into the exit code, or the
+        # courses not asked for judged (crst, chhalf: ERROR).
+        self.three()
+        write(os.path.join(self.out, 'courses.txt'), 'chsweep\n')
+        rc, v, text = self.judge()
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(v, {'crst': 'NOT RUN', 'chhalf': 'NOT RUN',
+                             'chsweep': 'INFO'})
+        self.assertIn('| 256 | 349 |', text)
+
+    def test_no_plan_is_error(self):
+        write(os.path.join(self.out, 'courses.txt'), 'chsweep\n')
+        rc, v, _text = self.judge()
+        self.assertEqual((rc, v['chsweep']), (2, 'ERROR'))
+
+
 class Exit(Base):
     def test_codes(self):
         self.assertEqual(mr.exit_code(['PASS', 'FAILED', 'ERROR']), 1)
@@ -394,7 +520,8 @@ class Exit(Base):
     def test_an_empty_out(self):
         rc, v, text = self.judge()
         self.assertEqual(rc, 2)
-        self.assertEqual(v, {'crst': 'ERROR', 'chhalf': 'ERROR'})
+        self.assertEqual(v, {'crst': 'ERROR', 'chhalf': 'ERROR',
+                             'chsweep': 'NOT RUN'})
         self.assertIn('crst', text)
 
 

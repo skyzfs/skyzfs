@@ -41,6 +41,8 @@ The judge exits 1 where a course is FAILED, else 2 where one is ERROR,
 else 0 (PASS or NO VERDICT).
 """
 import argparse
+import gzip
+import math
 import os
 import sys
 
@@ -223,9 +225,9 @@ def rolling(ivs, t0, by=BY_S, width=WINDOW_S):
     return res
 
 
-def bracket(out, label):
+def bracket(out, label, course='chhalf'):
     """(tps, why): a bracket's tps, or None and why not."""
-    d = os.path.join(out, 'chhalf', f'ref-{label}')
+    d = os.path.join(out, course, f'ref-{label}')
     leg = mp.read_tsv(os.path.join(d, 'leg.tsv'))
     if not leg:
         return None, f'bracket {label} did not run'
@@ -241,9 +243,9 @@ def bracket(out, label):
     return pg['tps'], ''
 
 
-def cold_leg(out, label):
+def cold_leg(out, label, course='chhalf'):
     """What the cold leg LABEL measured, and its word against ref."""
-    d = os.path.join(out, 'chhalf', label)
+    d = os.path.join(out, course, label)
     leg = mp.read_tsv(os.path.join(d, 'leg.tsv'))
     r = {'label': label, 'ran': bool(leg), 'leg': leg}
     if not leg:
@@ -282,7 +284,80 @@ def cold_leg(out, label):
     r['hydrated'] = mp.last_num(polls, 'cache_hydrated')
     r['total'] = mp.last_num(polls, 'cache_hydrate_total')
     r['filled'] = mp.last_num(polls, 'cache_filled')
+    r['all_roll'] = (rolling(ivs, r['t0'], by=float('inf'))
+                     if r['t0'] is not None else [])
+    end = mp.num(leg.get('pgbench_end_ms'))
+    r['yield'] = walk_yield(upto if prom is not None else polls)
+    r['lat'] = lat_split(read_txlog(os.path.join(d, 'txlog.gz')),
+                         begin / 1000 if begin is not None else None,
+                         prom, end / 1000 if end is not None else None)
     return r
+
+
+def read_txlog(path):
+    """[(end_s, latency_ms)] of pgbench -l's lines (client, transaction,
+    latency us, script, epoch s, us; a failed transaction's latency is
+    the word `failed`, and is left out)."""
+    out = []
+    try:
+        with gzip.open(path, 'rt', encoding='utf-8', errors='replace') as f:
+            for ln in f:
+                w = ln.split()
+                if len(w) < 6 or not all(x.isdigit() for x in w[2:6]):
+                    continue
+                out.append((int(w[4]) + int(w[5]) / 1e6, int(w[2]) / 1000))
+    except (OSError, EOFError):
+        return None
+    return out
+
+
+def pct(vals, q):
+    """The q-th percentile by nearest rank, or None."""
+    v = sorted(vals)
+    if not v:
+        return None
+    k = max(0, math.ceil(q / 100 * len(v)) - 1)
+    return v[k]
+
+
+def lat_split(tx, begin, prom, end):
+    """The transactions' latency while the walk ran (from pgbench's
+    start to the promotion, or to the end where none) and after the
+    promotion: {'walk': (n, p50, p99), 'after': (n, p50, p99)}."""
+    if tx is None:
+        return None
+    lo = begin if begin is not None else float('-inf')
+    hi = end if end is not None else float('inf')
+    cut = prom if prom is not None else hi
+    walk = [ms for t, ms in tx if lo <= t < cut]
+    after = [ms for t, ms in tx if prom is not None and cut <= t <= hi]
+    return {k: (len(v), pct(v, 50), pct(v, 99))
+            for k, v in (('walk', walk), ('after', after))}
+
+
+def walk_yield(polls):
+    """While the walk ran: the looks that said `held` of all, the most
+    reads waiting for a fetch seen, and the reads that waited
+    (cache_reads_waited's growth)."""
+    run = [p.get('s', {}) for p in polls
+           if p.get('s', {}).get('cache_hydrate')]
+    held = sum(1 for s in run if s.get('cache_hydrate', '').startswith(
+        'held'))
+    waiting = [mp.num(s.get('cache_reads_waiting')) for s in run]
+    waiting = [w for w in waiting if w is not None]
+    waited = [mp.num(s.get('cache_reads_waited')) for s in run]
+    waited = [w for w in waited if w is not None]
+    return {'looks': len(run), 'held': held,
+            'waiting_max': max(waiting) if waiting else None,
+            'waited': waited[-1] - waited[0] if len(waited) > 1 else None}
+
+
+def half_time(roll, goal):
+    """The first t whose 30 s mean is at least goal, or None."""
+    for t, m in roll:
+        if m >= goal:
+            return t
+    return None
 
 
 def cold_word(r, ref):
@@ -359,6 +434,84 @@ def chhalf_judge(out):
     return hw, [f'hyd: {hwhy}'], fig
 
 
+def sweep_judge(out):
+    """chsweep: INFO only. (word, reasons, figures); the word is INFO,
+    or ERROR where the course left no plan."""
+    plan = mp.read_tsv(os.path.join(out, 'chsweep', 'plan.tsv'))
+    if not plan:
+        return 'ERROR', ['no chsweep/plan.tsv: the course did not run'], {}
+    a, wa = bracket(out, 'a', 'chsweep')
+    b, wb = bracket(out, 'b', 'chsweep')
+    ref = (a + b) / 2 if a is not None and b is not None else None
+    spread = abs(a - b) / ref if ref else None
+    d = os.path.join(out, 'chsweep')
+    names = sorted((x for x in os.listdir(d)
+                    if x.startswith('sw') and x[2:].isdigit()),
+                   key=lambda x: int(x[2:]))
+    legs = []
+    for name in names:
+        r = cold_leg(out, name, 'chsweep')
+        r['rate'] = int(name[2:])
+        word, why = cold_word(r, ref)
+        r['word'] = word
+        r['why'] = why
+        r['half_t'] = half_time(r.get('all_roll', []), HALF * ref) \
+            if ref else None
+        r['at300'] = (window_mean(r['ivs'], r['t0'] + BY_S)
+                      if r.get('ivs') and r.get('t0') is not None else None)
+        legs.append(r)
+    fig = {'plan': plan, 'a': a, 'b': b, 'ref': ref, 'spread': spread,
+           'legs': legs}
+    return 'INFO', [w for w in (wa, wb) if w], fig
+
+
+def lat_cell(lat, k):
+    if not lat or not lat.get(k) or not lat[k][0]:
+        return 'n/a'
+    n, p50, p99 = lat[k]
+    return f'{mp.fmt(p50, 1)} / {mp.fmt(p99, 1)} ({n})'
+
+
+def sweep_md(word, why, fig):
+    plan = fig.get('plan', {})
+    md = [f'### chsweep: the walk\'s rate (INFO, no verdict): **{word}**',
+          '']
+    if not fig:
+        return md + [f'- {w}' for w in why] + ['']
+    apart = (' (over 10%: the brackets disagree)'
+             if (fig['spread'] or 0) > BRACKET_SPREAD else '')
+    md += [f"Volume {plan.get('size_gib', '?')} GiB ({plan.get('why', '')})"
+           f"; {plan.get('delay_ms', '?')} ms origin. Reference: bracket a "
+           f"{mp.fmt(fig['a'], 0)}, b {mp.fmt(fig['b'], 0)}, mean "
+           f"{mp.fmt(fig['ref'], 0)} tps, spread "
+           f"{mp.fmt((fig['spread'] or 0) * 100)}%{apart}"
+           f"; half {mp.fmt(fig['ref'] * HALF if fig['ref'] else None, 0)}.",
+           '', '| --hydrate | half reached at t (s) | 30 s mean at t=300 s '
+           '| promoted at t (s) | walk MiB/s | tx latency ms p50 / p99 (n) '
+           'while walking | after promotion | looks held / all | reads '
+           'waiting max | reads waited while walking | note |',
+           '|---|---|---|---|---|---|---|---|---|---|---|']
+    for r in fig['legs']:
+        y = r.get('yield') or {}
+        md.append(
+            f"| {r['rate']} | {mp.fmt(r.get('half_t'), 0)} | "
+            f"{mp.fmt(r.get('at300'), 0)} | {mp.fmt(r.get('promoted_t'), 0)}"
+            f" | {mp.fmt(r.get('walk'), 1)} | "
+            f"{lat_cell(r.get('lat'), 'walk')} | "
+            f"{lat_cell(r.get('lat'), 'after')} | "
+            f"{mp.fmt(y.get('held'))} / {mp.fmt(y.get('looks'))} | "
+            f"{mp.fmt(y.get('waiting_max'))} | {mp.fmt(y.get('waited'))} | "
+            f"{r['word'] or ''} {r['why']} |")
+    md += [f'- {w}' for w in why]
+    md += ['', 'Half: the first 30 s rolling mean, t from the restore\'s '
+           'start, at least half the brackets\' mean, at any t. Latency: '
+           'a sample of the transactions (pgbench -l), by end time. The '
+           'status (version 28) has no fetch-wait time and no read '
+           'latency: held looks, reads waiting and reads waited are its '
+           'only counters of the walk yielding.', '']
+    return md
+
+
 # -------------------------------------------------------------- summary
 
 def crst_md(verdict, why, rows):
@@ -428,13 +581,29 @@ def chhalf_md(verdict, why, fig):
     return md
 
 
+def asked(out):
+    """The courses the run asked for (courses.txt), or the script's
+    default, crst and chhalf, where the file is missing."""
+    lines = mp.read_lines(os.path.join(out, 'courses.txt'))
+    if lines is None:
+        return {'crst', 'chhalf'}
+    return set(' '.join(lines).replace(',', ' ').split())
+
+
 def judge(a):
     out = a.out
-    cv, cwhy, crows = crst_judge(out)
-    hv, hwhy, hfig = chhalf_judge(out)
+    want = asked(out)
     md = ['## M3.9 restore courses', '']
-    md += crst_md(cv, cwhy, crows)
-    md += chhalf_md(hv, hwhy, hfig)
+    cv = hv = sv = 'NOT RUN'
+    if 'crst' in want:
+        cv, cwhy, crows = crst_judge(out)
+        md += crst_md(cv, cwhy, crows)
+    if 'chhalf' in want:
+        hv, hwhy, hfig = chhalf_judge(out)
+        md += chhalf_md(hv, hwhy, hfig)
+    if 'chsweep' in want:
+        sv, swhy, sfig = sweep_judge(out)
+        md += sweep_md(sv, swhy, sfig)
     errs = [e for e in mp.read_lines(
         os.path.join(out, 'phase-errors.tsv')) or [] if e.strip()]
     if errs:
@@ -443,12 +612,12 @@ def judge(a):
     text = '\n'.join(md) + '\n'
     with open(os.path.join(out, 'verdicts.tsv'), 'w',
               encoding='utf-8') as f:
-        f.write(f'crst\t{cv}\nchhalf\t{hv}\n')
+        f.write(f'crst\t{cv}\nchhalf\t{hv}\nchsweep\t{sv}\n')
     if a.summary:
         with open(a.summary, 'a', encoding='utf-8') as f:
             f.write(text)
     sys.stdout.write(text)
-    return exit_code([cv, hv])
+    return exit_code([cv, hv, sv])
 
 
 def exit_code(words):

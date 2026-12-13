@@ -16,28 +16,25 @@ name: skyzfs-m39-restore
 #    t=300 s from the restore's start. The leg with no --hydrate is INFO.
 #    On a 64 GiB volume, or 16 GiB where the disk cannot hold a promoted
 #    64 GiB image (the summary says so, with the free bytes).
+#  - chsweep (env M39R_COURSES=chsweep; INFO, no verdict): chhalf's
+#    method with one cold leg per rate of M39R_SWEEP_RATES (64,128,256 by
+#    default): the half-time, the 30 s mean at t=300 s, the promotion,
+#    the walk's rate, the transactions' latency while the walk runs and
+#    after, and the status's counters of the walk held and reads waiting.
 # Exit 1 is a verdict against the daemon, exit 2 the rig's own error;
 # NO VERDICT ends 0: read the summary's tables, not the colour.
 #
-# Dispatch, and a push of these files to skyzfs-testing-m39-restore (a
-# workflow that has never run needs a run from a push before it can be
-# dispatched from a branch). Nothing cancels a run: each is a group of
-# its own.
+# Dispatch only (its first runs came from a push, which a workflow that
+# has never run needs before it can be dispatched from a branch).
+# Nothing cancels a run: each is a group of its own.
 on:
-  push:
-    branches: [skyzfs-testing-m39-restore]
-    paths:
-      - .github/workflows/skyzfs-m39-restore.yml
-      - tests/kernel/m39-restore.sh
-      - tests/kernel/m39_restore.py
-      - tests/kernel/test_m39_restore.py
   workflow_dispatch:
     inputs:
       images:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       env:
-        description: "variables for the script, NAME=VALUE separated by spaces (M39R_COURSES=crst M39R_REPS=5 M39R_HH_GB=64 ...)"
+        description: "variables for the script, NAME=VALUE separated by spaces (M39R_COURSES=crst,chhalf,chsweep M39R_SWEEP_RATES=64,128,256 M39R_HH_GB=64 ...)"
         default: ""
 
 concurrency:
