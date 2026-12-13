@@ -9,8 +9,10 @@ that does not move, node B's head not the volume's, its label chunks not
 the volume's outside the labels, node B's head that does not import or
 whose nudge files read back wrong, a restart served as cache); the labels
 themselves are said and not judged, a status key missing is WAITING, a
-file missing or a read that failed or stopped is ERROR, and a label
-chunk the device read two ways is FAILED. No kernel, no daemon.
+file missing or a read that is no evidence (no end recorded, the device
+not opened, the limit) is ERROR, and a read of the device that stopped
+on its answer (EIO, short, its end) or a label chunk it read two ways is
+FAILED. No kernel, no daemon.
 
 Run: python3 tests/kernel/test_cache_hydu_check.py
 """
@@ -305,24 +307,102 @@ class Pins(Base):
         self.c.w('ext4-u-u1-nodeb.tsv', read_tsv(U1).replace(f'end\t{SIZE}\tok', f'end\t{SIZE - MIB}\tshort'))
         self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2)
 
-    def test_a_device_read_that_stops_is_an_error(self):
-        # A read that stopped proves nothing about node B's head.
-        self.c.w('ext4-u-u2-dev.tsv', read_tsv(U2).replace(f'end\t{SIZE}\tok', f'end\t{SIZE}\tchunk 7: EIO'))
-        self.c.w('ext4-u-u2-dev.rc', '1\n')
-        self.assertIn('not read whole', self.assertPin('ext4_u_u2_nodeb', 'ERROR', 2))
+    def stopped(self, u, salt, status, keep=CHUNKS, rc='1'):
+        """The device's whole read after U's drain, ended by itself on
+        STATUS after KEEP chunks."""
+        lines = read_tsv(salt).splitlines()[:keep]
+        self.c.w(f'ext4-u-{u}-dev.tsv', '\n'.join(lines) + f'\nend\t{keep * MIB}\t{status}\n')
+        self.c.w(f'ext4-u-{u}-dev.rc', f'{rc}\n')
 
-    def test_a_device_read_short_of_the_size_is_an_error(self):
-        self.c.w('ext4-u-u1-dev.tsv', read_tsv(U1).replace(f'end\t{SIZE}\tok', f'end\t{SIZE - MIB}\tok'))
-        self.assertIn('not read whole', self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2))
+    # A read of the complete, drained volume that stops on the device's
+    # answer is the daemon's wrong answer: FAILED. A read that recorded
+    # no end, could not open the device or did not end in its limit is
+    # no evidence: ERROR.
 
-    def test_a_device_label_chunk_read_that_failed_is_an_error(self):
-        # The O_DIRECT read of the label chunk alone ended 1: no evidence.
-        self.c.w(f'ext4-u-u1-dev-chunk-{CHUNKS - 1}.rc', '1\n')
-        self.assertIn('ended 1', self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2))
+    def test_a_device_read_that_stops_on_eio_fails(self):
+        self.stopped('u2', {**U2, **LABELS}, 'chunk 7: [Errno 5] Input/output error', keep=7)
+        self.assertIn('chunk 7: [Errno 5]', self.assertPin('ext4_u_u2_nodeb', 'FAILED', 1))
 
-    def test_a_device_label_chunk_read_short_is_an_error(self):
+    def test_a_device_read_short_fails(self):
+        self.stopped('u1', {**U1, **LABELS}, f'chunk 4: 4096 bytes of {MIB}', keep=4)
+        self.assertIn('4096 bytes of', self.assertPin('ext4_u_u1_nodeb', 'FAILED', 1))
+
+    def test_a_device_that_ends_early_fails(self):
+        self.stopped('u1', {**U1, **LABELS}, f'chunk 6 is past the device\'s end ({6 * MIB} bytes)', keep=6)
+        self.assertIn('past the device', self.assertPin('ext4_u_u1_nodeb', 'FAILED', 1))
+
+    def test_a_device_read_that_could_not_open_is_an_error(self):
+        self.c.w('ext4-u-u1-dev.tsv', "end\t0\topen: [Errno 2] No such file or directory: '/dev/ublkb0'\n")
+        self.c.w('ext4-u-u1-dev.rc', '1\n')
+        self.assertIn('could not open', self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2))
+
+    def test_a_device_read_with_no_end_line_is_an_error(self):
+        self.c.w('ext4-u-u2-dev.tsv', ''.join(read_tsv(U2).splitlines(True)[:3]))
+        self.c.w('ext4-u-u2-dev.rc', '124\n')
+        self.assertIn('no end line', self.assertPin('ext4_u_u2_nodeb', 'ERROR', 2))
+
+    def test_a_device_read_past_its_limit_is_an_error(self):
+        self.stopped('u1', {**U1, **LABELS}, 'chunk 2: [Errno 5] Input/output error', keep=2, rc='124')
+        self.assertIn('limit', self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2))
+
+    def test_a_device_read_with_no_status_is_an_error(self):
+        self.c.drop('ext4-u-u1-dev.rc')
+        self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2)
+
+    def label_read(self, u, i, rc, err=None):
+        self.c.w(f'ext4-u-{u}-dev-chunk-{i}.rc', f'{rc}\n')
+        if err is not None:
+            self.c.w(f'ext4-u-{u}-dev-chunk-{i}.err', err)
+
+    def test_a_device_label_chunk_read_on_eio_fails(self):
+        self.label_read('u1', CHUNKS - 1, 1, "dd: error reading '/dev/ublkb0': Input/output error\n")
+        self.assertIn(f'label chunk {CHUNKS - 1} after the drain: the read ended 1: dd: error reading',
+                      self.assertPin('ext4_u_u1_nodeb', 'FAILED', 1))
+
+    def test_a_device_label_chunk_read_short_fails(self):
         self.c.wb('ext4-u-u2-dev-chunk-0.bin', label_chunk(0, b'\x02')[:MIB // 2])
-        self.assertPin('ext4_u_u2_nodeb', 'ERROR', 2)
+        self.assertIn(f'{MIB // 2} bytes of {MIB}', self.assertPin('ext4_u_u2_nodeb', 'FAILED', 1))
+
+    def test_a_device_label_chunk_read_that_could_not_open_is_an_error(self):
+        self.label_read('u1', 0, 1, "dd: failed to open '/dev/ublkb0': No such file or directory\n")
+        self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2)
+
+    def test_a_device_label_chunk_read_past_its_limit_is_an_error(self):
+        self.label_read('u2', CHUNKS - 1, 124)
+        self.assertIn('limit', self.assertPin('ext4_u_u2_nodeb', 'ERROR', 2))
+
+    def test_a_device_label_chunk_read_that_said_nothing_is_an_error(self):
+        self.label_read('u1', 0, 1)
+        self.assertIn('no read error said', self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2))
+
+    def test_a_device_label_chunk_read_with_no_status_is_an_error(self):
+        self.c.drop('ext4-u-u1-dev-chunk-0.rc')
+        self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2)
+
+    # R_blocks (hc.held_to_base) judges the same events the same way.
+
+    def read_after_promotion(self, tsv, rc):
+        self.c.w('ext4-u-read.tsv', tsv)
+        self.c.w('ext4-u-read.rc', f'{rc}\n')
+
+    def test_blocks_a_read_that_stops_on_eio_fails(self):
+        lines = read_tsv().splitlines()[:5]
+        self.read_after_promotion('\n'.join(lines) + f'\nend\t{5 * MIB}\tchunk 5: [Errno 5] Input/output error\n', 1)
+        self.assertIn('chunk 5: [Errno 5]', self.assertPin('ext4_u_blocks', 'FAILED', 1))
+
+    def test_blocks_a_read_that_could_not_open_is_an_error(self):
+        self.read_after_promotion("end\t0\topen: [Errno 2] No such file or directory: '/dev/ublkb0'\n", 1)
+        self.assertPin('ext4_u_blocks', 'ERROR', 2)
+
+    def test_blocks_a_read_with_no_end_line_is_an_error(self):
+        self.read_after_promotion(''.join(read_tsv().splitlines(True)[:3]), 124)
+        self.assertPin('ext4_u_blocks', 'ERROR', 2)
+
+    def test_blocks_a_read_past_its_limit_is_an_error(self):
+        lines = read_tsv().splitlines()[:5]
+        self.read_after_promotion('\n'.join(lines) + f'\nend\t{5 * MIB}\tchunk 5: [Errno 5] Input/output error\n',
+                                  124)
+        self.assertPin('ext4_u_blocks', 'ERROR', 2)
 
     def test_a_restart_served_as_cache_fails(self):
         self.c.w('ext4-u-restart.txt', status(cache_volume=1))
