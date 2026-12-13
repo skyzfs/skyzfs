@@ -364,7 +364,12 @@ def compare(base, got, skip=()):
 
 
 def whole(f, label, size):
-    """LABEL's read, whole; FAILED-worthy text where it stopped on the device's error."""
+    """LABEL's read -> (the read, None) where it is whole, else (None,
+    FAILED-worthy text): the reader ended by itself and its end line says
+    what the device answered (an error such as EIO, fewer bytes than a
+    chunk, the device's end before SIZE). A read that is no evidence (no
+    end line, no status, the limit 124, the device not opened) raises
+    Missing in f.read before this, and its pin is ERROR."""
     rec = f.read(label)
     rc = (f.text(f'{label}.rc') or '').strip()
     if rc != '0' or not rec.whole(size):
