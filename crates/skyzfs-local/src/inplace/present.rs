@@ -1173,7 +1173,6 @@ impl PresentMap {
     }
 
     /// Whether a tentative mark waits to be made firm.
-    #[cfg(test)]
     pub(crate) fn has_tentative(&self) -> bool {
         !self.tentative.is_empty()
     }

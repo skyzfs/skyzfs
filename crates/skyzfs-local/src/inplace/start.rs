@@ -765,6 +765,7 @@ type OpenedParts<D> = (
     bool,
     Option<super::state::Taken>,
     Option<(PresentMap, <D as Dir>::File)>,
+    bool,
 );
 
 /// A volume opened under its lock, and not yet started: the first
@@ -786,6 +787,8 @@ pub struct Opened<D: Dir> {
     /// A `cache` volume's fetch and this boot's id
     /// ([`Opened::serve_cache`]).
     fetch: Option<(Box<dyn Fetch>, [u8; 16])>,
+    /// Whether the open removed a promoted volume's stale present map.
+    stale_map_removed: bool,
 }
 
 impl<D: Dir> std::fmt::Debug for Opened<D> {
@@ -810,8 +813,10 @@ impl<D: Dir> Opened<D> {
     /// the volume unless `options` acknowledge it, and is then removed
     /// and the directory synced; the home image must be of the volume's
     /// size; a new start token is written ([`crate::volume::START_NAME`]),
-    /// before the marker goes. Nothing else is written, and no refusal
-    /// fails the volume.
+    /// before the marker goes; on a `complete` volume, a present map left
+    /// by a promotion cut short (M3.7) is removed and the directory
+    /// synced ([`Opened::stale_map_removed`]). Nothing else is written,
+    /// and no refusal fails the volume.
     pub fn open(dir: D, lock: D::Lock, options: OpenOptions) -> Result<Self, (OpenError, D::Lock)> {
         Self::open_with(dir, lock, options, Mutants::default())
     }
@@ -835,7 +840,7 @@ impl<D: Dir> Opened<D> {
         rebase: RebaseMutants,
     ) -> Result<Self, (OpenError, D::Lock)> {
         match Self::open_unlocked(&dir, &options, mutants, rebase) {
-            Ok((home, volume, geometry, acknowledged, cuts, present)) => Ok(Self {
+            Ok((home, volume, geometry, acknowledged, cuts, present, stale)) => Ok(Self {
                 dir,
                 home,
                 lock,
@@ -847,6 +852,7 @@ impl<D: Dir> Opened<D> {
                 taken_over: false,
                 present,
                 fetch: None,
+                stale_map_removed: stale,
             }),
             Err(e) => Err((e, lock)),
         }
@@ -965,7 +971,20 @@ impl<D: Dir> Opened<D> {
             crate::volume::write_start_token(dir, start)
                 .map_err(io_error("writing the start token"))?;
         }
-        Ok((home, volume, geometry, marked, cuts, present))
+        // A `complete` volume with a present map: a promotion (M3.7) cut
+        // short after its volume file said `complete` and before the
+        // map's removal was durable. Every block is in the image, which
+        // the promotion synced first; the map says nothing any more, and
+        // goes, durably, before anything is served.
+        let stale = volume.policy == crate::volume::Policy::Complete
+            && names.iter().any(|name| name == super::PRESENT_NAME)
+            && !mutants.has(Mutants::STALE_MAP_KEPT);
+        if stale {
+            dir.remove(super::PRESENT_NAME)
+                .and_then(|()| dir.sync())
+                .map_err(io_error("removing a promoted volume's stale present map"))?;
+        }
+        Ok((home, volume, geometry, marked, cuts, present, stale))
     }
 
     /// The volume as its file says.
@@ -981,6 +1000,13 @@ impl<D: Dir> Opened<D> {
     /// The device the volume is served as.
     pub fn geometry(&self) -> Geometry {
         self.geometry
+    }
+
+    /// Whether this open removed the present map of a `complete`
+    /// volume: a promotion (M3.7) cut short after the volume file said
+    /// `complete`, before the map's removal was durable.
+    pub fn stale_map_removed(&self) -> bool {
+        self.stale_map_removed
     }
 
     /// Whether this open found the volume marked as failed and removed

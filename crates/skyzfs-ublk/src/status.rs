@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1704
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1760
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,7 +18,21 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-sixth version (M3.8, step 6b). It adds,
+//! This is the file's twenty-seventh version (M3.7, hydration). It
+//! adds, after the twenty-sixth's fields, at the end of a `cache`
+//! volume's part, hydration and promotion (`serve --hydrate`): where it
+//! stands (`cache_hydrate`, offset 1704), what holds the walk
+//! (`cache_hydrate_hold`, 1712), its rate (`cache_hydrate_rate`, 1720),
+//! the blocks local of the volume's (`cache_hydrated`, 1728, of
+//! `cache_hydrate_total`, 1736), and the blocks the walk asked for and
+//! filled since this daemon started serving (`cache_hydrate_fetched`,
+//! 1744, `cache_hydrate_filled`, 1752). Nothing is dropped or moved. The
+//! twenty-sixth (`SKYZST26`, 1704 bytes), the twenty-fifth and the
+//! twenty-fourth are still read, with the seven as 0 (`idle`, `none`),
+//! and `status` prints the seven lines so for them. A reader of an
+//! earlier version refuses this file by its magic.
+//!
+//! The twenty-sixth version (M3.8, step 6b) added,
 //! after the twenty-fifth's fields, at the end of a `cache` volume's
 //! part, N3's "whether a scrub is passed through": 1 while the agent
 //! has said that a scrub runs (`cache_scrub`, offset 1680), and the
@@ -29,8 +43,7 @@
 //! The design note's status table had no slot for it, so it takes a
 //! new version. Nothing is dropped or moved. The twenty-fifth
 //! (`SKYZST25`, 1680 bytes) and the twenty-fourth are still read, with
-//! the three as 0, and `status` prints the three lines as 0 for them. A reader of an earlier version
-//! refuses this file by its magic.
+//! the three as 0, and `status` prints the three lines as 0 for them.
 //!
 //! The twenty-fifth version (M3.8, step 4c) added,
 //! after the twenty-fourth's fields, at the end of a `cache` volume's
@@ -176,7 +189,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST26` |
+//! | 0 | 8 | magic `SKYZST27` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -266,6 +279,13 @@
 //! | 1680 | 8 | `cache_scrub`: 1 while a scrub is passed through, the agent having said `scrub running=yes` on the channel within the last 90 s and not `no` since (M3.8, step 6b; N3); 0 otherwise. Kept in memory, 0 at each start. 0 for a `complete` volume and in a file of the twenty-fifth version or before |
 //! | 1688 | 8 | `cache_passed`: the blocks fetched while a scrub was passed through, and not stored, since this daemon started serving, a running total (M3.8, step 6b). 0 for a `complete` volume and in a file of the twenty-fifth version or before |
 //! | 1696 | 8 | `cache_scrub_expired`: the times the pass-through ended because no `scrub running=yes` came for 90 s (the agent says it every 30 s while its scrub runs), since this daemon started serving, a running total (M3.8, step 6b, the lead's ruling). 0 for a `complete` volume and in a file of the twenty-fifth version or before |
+//! | 1704 | 8 | `cache_hydrate`: where hydration stands (M3.7, `serve --hydrate`): 0 `idle` (not asked for), 1 `running`, 2 `held` (`cache_hydrate_hold` says by what), 3 `waiting` (object storage out of reach: a fetch of the walk's under way for 5 s or more, or one ended with an error and the walk not begun again), 4 `promoted` (every block local and the volume file says `complete`: promoted by this daemon, or a `complete` volume served with `--hydrate`), 5 `stopped` (the promotion failed: the volume is served on as `cache`). Any other value is read as "not said". 0 in a file of the twenty-sixth version or before |
+//! | 1712 | 8 | `cache_hydrate_hold`: what holds the walk while `cache_hydrate` is 2, coded as `cache_hold`: 1 a write held by the bound, 2 a write held for free space or the file system's free bytes under the reserve and the walk's headroom, 3 ENOSPC (a held write's, or a fill of the walk's that met it); 0 otherwise |
+//! | 1720 | 8 | `cache_hydrate_rate`: the walk's rate, bytes of blocks asked for a second; 0 unlimited, or not hydrating |
+//! | 1728 | 8 | `cache_hydrated`: the volume's blocks local now (present in the map; every block once promoted); 0 not hydrating |
+//! | 1736 | 8 | `cache_hydrate_total`: the volume's blocks; 0 not hydrating |
+//! | 1744 | 8 | `cache_hydrate_fetched`: the blocks the walk asked object storage for since this daemon started serving, a running total |
+//! | 1752 | 8 | `cache_hydrate_filled`: the blocks the walk's fetches filled since this daemon started serving, a running total (a block a write reached first is not filled) |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -317,10 +337,18 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST26";
+const MAGIC: &[u8; 8] = b"SKYZST27";
 /// The version this crate writes.
-pub const VERSION: u32 = 26;
-const LEN: usize = 1704;
+pub const VERSION: u32 = 27;
+const LEN: usize = 1760;
+
+/// The twenty-sixth version, still read: up to hydration, at the same
+/// places; its `cache` part has [`TWENTY_SIXTH_CACHE_FIELDS`] fields,
+/// and hydration's are read as 0.
+const TWENTY_SIXTH_MAGIC: &[u8; 8] = b"SKYZST26";
+const TWENTY_SIXTH_LEN: usize = 1704;
+/// The fields of the twenty-sixth version's `cache` part.
+const TWENTY_SIXTH_CACHE_FIELDS: usize = 29;
 
 /// The twenty-fifth version, still read: up to the scrub passed
 /// through, at the same places; its `cache` part has
@@ -348,7 +376,7 @@ const TWENTY_THIRD_LEN: usize = 1472;
 /// of 8 bytes, in the order of [`cache_fields`].
 const CACHE_AT: usize = 1472;
 /// The fields of a `cache` volume's part.
-const CACHE_FIELDS: usize = 29;
+const CACHE_FIELDS: usize = 36;
 
 /// The twenty-second version, still read: up to the stop's requests
 /// left, at the same places.
@@ -721,6 +749,26 @@ coded! {
     }
 }
 
+coded! {
+    /// Where hydration of a `cache` volume stands (M3.7, `serve
+    /// --hydrate`).
+    HydrateShown {
+        /// Not asked for.
+        #[default]
+        Idle = 0, "idle";
+        /// The walk goes on.
+        Running = 1, "running";
+        /// The walk is held (`cache_hydrate_hold` says by what).
+        Held = 2, "held";
+        /// Object storage is out of reach.
+        Waiting = 3, "waiting";
+        /// Every block is local and the volume file says `complete`.
+        Promoted = 4, "promoted";
+        /// The promotion failed: the volume is served on as `cache`.
+        Stopped = 5, "stopped";
+    }
+}
+
 /// A `cache` volume's count, bound and holds, as the status file says
 /// them (M3 notes, "M3.8: design note", item 2). A daemon serving a
 /// `complete` volume ([`CacheShown::volume`] false) writes as zeros all
@@ -734,6 +782,9 @@ coded! {
 /// through, `scrub`, the blocks passed through, `passed`, and the
 /// pass-through's expiries, `scrub_expired`, are the twenty-sixth
 /// version's (step 6b): a file of an earlier one reads them as 0.
+/// Hydration's, `hydrate` to `hydrate_filled`, are the twenty-seventh
+/// version's (M3.7): a file of an earlier one reads them as 0, `idle`
+/// and `none`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheShown {
     /// Whether the volume is a `cache` volume.
@@ -802,6 +853,21 @@ pub struct CacheShown {
     /// came for 90 s, since the start (0 in a file of the twenty-fifth
     /// version or before).
     pub scrub_expired: u64,
+    /// Where hydration stands (`idle` in a file of the twenty-sixth
+    /// version or before).
+    pub hydrate: HydrateShown,
+    /// What holds the walk, while `hydrate` is `held`.
+    pub hydrate_hold: HoldShown,
+    /// The walk's rate, bytes a second; 0 unlimited or not hydrating.
+    pub hydrate_rate: u64,
+    /// The volume's blocks local now; 0 not hydrating.
+    pub hydrated: u64,
+    /// The volume's blocks; 0 not hydrating.
+    pub hydrate_total: u64,
+    /// Blocks the walk asked for since the start.
+    pub hydrate_fetched: u64,
+    /// Blocks the walk's fetches filled since the start.
+    pub hydrate_filled: u64,
 }
 
 coded! {
@@ -1559,6 +1625,13 @@ fn cache_fields(cache: &CacheShown) -> [u64; CACHE_FIELDS] {
         u64::from(cache.scrub),
         cache.passed,
         cache.scrub_expired,
+        cache.hydrate.code(),
+        cache.hydrate_hold.code(),
+        cache.hydrate_rate,
+        cache.hydrated,
+        cache.hydrate_total,
+        cache.hydrate_fetched,
+        cache.hydrate_filled,
     ]
 }
 
@@ -1595,6 +1668,13 @@ fn cache_of(fields: &[u64; CACHE_FIELDS]) -> CacheShown {
         scrub: fields[26] == 1,
         passed: fields[27],
         scrub_expired: fields[28],
+        hydrate: HydrateShown::of(fields[29]),
+        hydrate_hold: HoldShown::of(fields[30]),
+        hydrate_rate: fields[31],
+        hydrated: fields[32],
+        hydrate_total: fields[33],
+        hydrate_fetched: fields[34],
+        hydrate_filled: fields[35],
     }
 }
 
@@ -1629,6 +1709,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        27
+    } else if is(TWENTY_SIXTH_LEN, TWENTY_SIXTH_MAGIC) {
         26
     } else if is(TWENTY_FIFTH_LEN, TWENTY_FIFTH_MAGIC) {
         25
@@ -1807,11 +1889,13 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             // The twenty-fourth version's part ends before the chunks
             // evicted: they and the passes read as 0; the twenty-fifth's
             // before the scrub: it, the blocks passed and the expiries
+            // read as 0; the twenty-sixth's before hydration: its seven
             // read as 0.
             cache: (version >= 24).then(|| {
                 let fields = match version {
                     24 => TWENTY_FOURTH_CACHE_FIELDS,
                     25 => TWENTY_FIFTH_CACHE_FIELDS,
+                    26 => TWENTY_SIXTH_CACHE_FIELDS,
                     _ => CACHE_FIELDS,
                 };
                 cache_of(&std::array::from_fn(|i| {
@@ -2363,6 +2447,13 @@ const CACHE_KEYS: [&str; CACHE_FIELDS] = [
     "cache_scrub",
     "cache_passed",
     "cache_scrub_expired",
+    "cache_hydrate",
+    "cache_hydrate_hold",
+    "cache_hydrate_rate",
+    "cache_hydrated",
+    "cache_hydrate_total",
+    "cache_hydrate_fetched",
+    "cache_hydrate_filled",
 ];
 
 /// What `status` prints: keys and values, in order.
@@ -2669,16 +2760,18 @@ pub fn report(
         // version on (M3.8; the chunks evicted and the passes from the
         // twenty-fifth, 0 for the twenty-fourth; the scrub, the
         // blocks passed through and the expiries from the
-        // twenty-sixth, 0 before): every key, whatever the volume, and
+        // twenty-sixth, 0 before; hydration's from the twenty-seventh,
+        // `idle`, `none` and 0 before): every key, whatever the volume, and
         // the bytes of the regions written since the last cut on a `cache`
         // volume.
         if let Some(cache) = shown.cache {
             let fields = cache_fields(&cache);
             for (i, key) in CACHE_KEYS.iter().enumerate() {
-                let said = if *key == "cache_hold" {
-                    cache.hold.said().to_string()
-                } else {
-                    fields[i].to_string()
+                let said = match *key {
+                    "cache_hold" => cache.hold.said().to_string(),
+                    "cache_hydrate" => cache.hydrate.said().to_string(),
+                    "cache_hydrate_hold" => cache.hydrate_hold.said().to_string(),
+                    _ => fields[i].to_string(),
                 };
                 lines.push((key, said));
             }

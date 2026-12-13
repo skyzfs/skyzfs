@@ -287,7 +287,7 @@ pub const SCRUB_EXPIRES: Duration = Duration::from_secs(90);
 
 /// A fill's write of the image met a full file system (ENOSPC;
 /// [`InPlace::fill`]).
-struct NoRoom;
+pub(super) struct NoRoom;
 
 /// A fetch's content kept for the reads that wait for it while a scrub
 /// is passed through, or after its fill met ENOSPC ([module
@@ -524,7 +524,7 @@ impl<F> Cache<F> {
     /// Whether blocks `first..first + count` all lie in a fetch under
     /// way, or in the kept content of one that ended while a scrub was
     /// passed through.
-    fn fetched(&self, first: u64, count: u64) -> bool {
+    pub(super) fn fetched(&self, first: u64, count: u64) -> bool {
         let end = first + count;
         let mut at = first;
         while at < end {
@@ -543,6 +543,16 @@ impl<F> Cache<F> {
             }
         }
         true
+    }
+
+    /// Begin a fetch of `count` blocks from `first` that no read asked
+    /// for (hydration's, `hydrate.rs`): under way among the others, so
+    /// that no read asks for its blocks again and eviction takes no
+    /// chunk under it, and none of it read-ahead.
+    pub(super) fn begin_own_fetch(&mut self, first: u64, count: u64) {
+        self.fetching.insert(first, (count, 0));
+        self.figures.fetches += 1;
+        self.fetch.begin(first, count);
     }
 }
 
@@ -821,7 +831,7 @@ impl<D: Dir> InPlace<D> {
 
     /// The blocks the writes on the threads are writing, as
     /// `(first, end)`.
-    fn writing_blocks(&self) -> Vec<(u64, u64)> {
+    pub(super) fn writing_blocks(&self) -> Vec<(u64, u64)> {
         self.busy
             .values()
             .filter(|&&(_, _, write)| write)
@@ -871,14 +881,28 @@ impl<D: Dir> InPlace<D> {
             // through as a scrub's is, and fails neither its reads nor
             // the volume (M3.8). A fetch passed through writes nothing,
             // so it never meets one.
+            // A fetch of hydration's walk (`hydrate.rs`) is filled
+            // whether or not a scrub is passed through: the volume is
+            // being made whole.
+            let hydration = self.hydration_fetch_ended(first);
             match data {
-                Ok(data) if self.passes_through(first, count) => self.pass(first, count, data),
+                Ok(data) if hydration && !self.hydration_passes() => {
+                    self.hydration_filled(first, count, data)
+                }
+                Ok(data) if hydration || self.passes_through(first, count) => {
+                    self.pass(first, count, data)
+                }
                 Ok(data) => {
                     if let Err(NoRoom) = self.fill(first, count, &data) {
                         self.pass_at_enospc(first, count, data);
                     }
                 }
-                Err(kind) => self.fail_reads(first, count, kind),
+                Err(kind) => {
+                    if hydration {
+                        self.hydration_failed();
+                    }
+                    self.fail_reads(first, count, kind)
+                }
             }
         }
         self.run_reads();
@@ -922,7 +946,7 @@ impl<D: Dir> InPlace<D> {
     /// wait for the blocks are answered from the image only, so they
     /// fail with ENOSPC's error, once, and a read asked again fetches
     /// again.
-    fn pass_at_enospc(&mut self, first: u64, count: u64, data: Buf) {
+    pub(super) fn pass_at_enospc(&mut self, first: u64, count: u64, data: Buf) {
         let mutants = self.cache.as_ref().map(|cache| cache.scrub_mutants);
         if mutants.is_some_and(|m| m.has(ScrubMutants::ENOSPC_FAILS_READS)) {
             // The defect: the fetch fails as one that ended in an error.
@@ -1174,23 +1198,36 @@ impl<D: Dir> InPlace<D> {
     /// error of the write, or of the map's pages, fails the volume as
     /// before (`Ok`: the waiting reads then fail with it).
     fn fill(&mut self, first: u64, count: u64, data: &Buf) -> Result<(), NoRoom> {
+        self.fill_from(first, count, data, false)
+    }
+
+    /// [`InPlace::fill`]; with `over_present`, a defect's, every block
+    /// of the fetch is written, present ones too.
+    pub(super) fn fill_from(
+        &mut self,
+        first: u64,
+        count: u64,
+        data: &Buf,
+        over_present: bool,
+    ) -> Result<(), NoRoom> {
         if self.failed {
             return Ok(());
         }
         let Some(cache) = &self.cache else {
             return Ok(());
         };
-        let runs: Vec<(u64, u64)> = if self.mutants.has(Mutants::CACHE_FILL_OVER_PRESENT) {
-            vec![(first, count)]
-        } else {
-            cache
-                .map
-                .runs(first, count)
-                .into_iter()
-                .filter(|&(_, _, present)| !present)
-                .map(|(first, count, _)| (first, count))
-                .collect()
-        };
+        let runs: Vec<(u64, u64)> =
+            if over_present || self.mutants.has(Mutants::CACHE_FILL_OVER_PRESENT) {
+                vec![(first, count)]
+            } else {
+                cache
+                    .map
+                    .runs(first, count)
+                    .into_iter()
+                    .filter(|&(_, _, present)| !present)
+                    .map(|(first, count, _)| (first, count))
+                    .collect()
+            };
         let writing = self.writing_blocks();
         for (run_first, run_count) in runs {
             let mut at = run_first;

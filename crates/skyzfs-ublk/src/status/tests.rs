@@ -140,6 +140,13 @@ fn sample_cache() -> CacheShown {
         scrub: true,
         passed: 118,
         scrub_expired: 119,
+        hydrate: HydrateShown::Held,
+        hydrate_hold: HoldShown::FreeSpace,
+        hydrate_rate: 120,
+        hydrated: 121,
+        hydrate_total: 122,
+        hydrate_fetched: 123,
+        hydrate_filled: 124,
     }
 }
 
@@ -197,8 +204,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1704);
-    assert_eq!(&bytes[..8], b"SKYZST26");
+    assert_eq!(bytes.len(), 1760);
+    assert_eq!(&bytes[..8], b"SKYZST27");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -321,6 +328,14 @@ fn the_file_has_the_documented_layout() {
         (1680, 1),
         (1688, 118),
         (1696, 119),
+        // The twenty-seventh version's (M3.7).
+        (1704, 2),
+        (1712, 2),
+        (1720, 120),
+        (1728, 121),
+        (1736, 122),
+        (1744, 123),
+        (1752, 124),
     ]);
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
@@ -516,7 +531,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 19] = [
+    let versions: [(&[u8; 8], usize); 20] = [
+        (b"SKYZST27", 1760),
         (b"SKYZST26", 1704),
         (b"SKYZST25", 1680),
         (b"SKYZST24", 1664),
@@ -735,10 +751,113 @@ fn without_evictions(status: &mut Status) {
 /// 0: whether a scrub is passed through, the blocks passed and the
 /// pass-through's expiries (M3.8, step 6b).
 fn without_scrub(status: &mut Status) {
+    without_hydration(status);
     if let Some(cache) = &mut status.shown.cache {
         cache.scrub = false;
         cache.passed = 0;
         cache.scrub_expired = 0;
+    }
+}
+
+/// What a file of the twenty-sixth version does not say, and reads as
+/// 0: hydration's fields (M3.7), `idle` and `none`.
+fn without_hydration(status: &mut Status) {
+    if let Some(cache) = &mut status.shown.cache {
+        cache.hydrate = HydrateShown::Idle;
+        cache.hydrate_hold = HoldShown::None;
+        cache.hydrate_rate = 0;
+        cache.hydrated = 0;
+        cache.hydrate_total = 0;
+        cache.hydrate_fetched = 0;
+        cache.hydrate_filled = 0;
+    }
+}
+
+/// A file of the twenty-sixth version (1704 bytes, `SKYZST26`): this
+/// version's fields up to hydration, at the same places.
+fn twenty_sixth_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..1704].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST26");
+    bytes
+}
+
+/// A file of the twenty-sixth version is still read, every field of its
+/// `cache` part at its place, with hydration's seven as 0 (`idle`,
+/// `none`), and `status` prints the seven lines so for it, after
+/// `cache_scrub_expired`; the twenty-seventh (M3.7) carries them at 1704
+/// to 1752 and `status` prints them, the state and the hold as words.
+///
+/// Mutants: the seven fields read from past a file of the twenty-sixth
+/// version; a key written at another place; the version written as 26;
+/// a code the version does not know read as one it does.
+#[test]
+fn a_file_of_the_twenty_sixth_version_is_read_with_no_hydration() {
+    let read = decode(&twenty_sixth_file()).expect("a status");
+    let mut expected = sample();
+    expected.version = 26;
+    without_hydration(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "status_version"), Some("26"));
+    assert_eq!(value(&lines, "cache_scrub_expired"), Some("119"));
+    for (key, said) in [
+        ("cache_hydrate", "idle"),
+        ("cache_hydrate_hold", "none"),
+        ("cache_hydrate_rate", "0"),
+        ("cache_hydrated", "0"),
+        ("cache_hydrate_total", "0"),
+        ("cache_hydrate_fetched", "0"),
+        ("cache_hydrate_filled", "0"),
+    ] {
+        assert_eq!(value(&lines, key), Some(said), "{key}");
+    }
+
+    let mut bytes = encode(&sample());
+    assert_eq!((bytes.len(), &bytes[..8]), (1760, &b"SKYZST27"[..]));
+    let twenty_seventh = decode(&bytes).expect("a status");
+    assert_eq!(twenty_seventh, sample());
+    let lines = lines_of(&twenty_seventh);
+    assert_eq!(value(&lines, "status_version"), Some("27"));
+    let keys = [
+        ("cache_hydrate", "held"),
+        ("cache_hydrate_hold", "free_space"),
+        ("cache_hydrate_rate", "120"),
+        ("cache_hydrated", "121"),
+        ("cache_hydrate_total", "122"),
+        ("cache_hydrate_fetched", "123"),
+        ("cache_hydrate_filled", "124"),
+    ];
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    let mut before = at("cache_scrub_expired");
+    for (key, said) in keys {
+        assert_eq!(value(&lines, key), Some(said), "{key}");
+        assert_eq!(at(key), before + 1, "{key}");
+        before = at(key);
+    }
+    for (code, said) in [
+        (0, "idle"),
+        (1, "running"),
+        (3, "waiting"),
+        (4, "promoted"),
+        (5, "stopped"),
+        (6, "unsaid"),
+    ] {
+        bytes[1704..1712].copy_from_slice(&(code as u64).to_le_bytes());
+        let read = decode(&bytes).expect("a status");
+        assert_eq!(
+            value(&lines_of(&read), "cache_hydrate"),
+            Some(said),
+            "{code}"
+        );
     }
 }
 
@@ -782,13 +901,16 @@ fn a_file_of_the_twenty_fifth_version_is_read_with_no_scrub_passed() {
     assert_eq!(value(&lines, "cache_passed"), Some("0"));
     assert_eq!(value(&lines, "cache_scrub_expired"), Some("0"));
 
-    let mut bytes = encode(&sample());
+    let mut bytes = twenty_sixth_file();
     assert_eq!((bytes.len(), &bytes[..8]), (1704, &b"SKYZST26"[..]));
     assert_eq!(u64_at(&bytes, 1680), 1, "cache_scrub");
     assert_eq!(u64_at(&bytes, 1688), 118, "cache_passed");
     assert_eq!(u64_at(&bytes, 1696), 119, "cache_scrub_expired");
     let twenty_sixth = decode(&bytes).expect("a status");
-    assert_eq!(twenty_sixth, sample());
+    let mut expected = sample();
+    expected.version = 26;
+    without_hydration(&mut expected);
+    assert_eq!(twenty_sixth, expected);
     let lines = lines_of(&twenty_sixth);
     assert_eq!(value(&lines, "status_version"), Some("26"));
     assert_eq!(value(&lines, "cache_scrub"), Some("1"));
@@ -900,9 +1022,9 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
         "{lines:?}"
     );
 
-    let twenty_sixth = decode(&encode(&sample())).expect("a status");
-    assert_eq!(twenty_sixth.version, 26);
-    let lines = lines_of(&twenty_sixth);
+    let twenty_seventh = decode(&encode(&sample())).expect("a status");
+    assert_eq!(twenty_seventh.version, 27);
+    let lines = lines_of(&twenty_seventh);
     let keys: Vec<&str> = lines
         .iter()
         .map(|(key, _)| *key)
@@ -940,6 +1062,13 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
             "cache_scrub",
             "cache_passed",
             "cache_scrub_expired",
+            "cache_hydrate",
+            "cache_hydrate_hold",
+            "cache_hydrate_rate",
+            "cache_hydrated",
+            "cache_hydrate_total",
+            "cache_hydrate_fetched",
+            "cache_hydrate_filled",
             "cache_since_cut",
         ]
     );
@@ -973,6 +1102,13 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
         ("cache_scrub", "1"),
         ("cache_passed", "118"),
         ("cache_scrub_expired", "119"),
+        ("cache_hydrate", "held"),
+        ("cache_hydrate_hold", "free_space"),
+        ("cache_hydrate_rate", "120"),
+        ("cache_hydrated", "121"),
+        ("cache_hydrate_total", "122"),
+        ("cache_hydrate_fetched", "123"),
+        ("cache_hydrate_filled", "124"),
         // The intent map's 36 regions named, of 34 bytes each.
         ("cache_since_cut", "1224"),
     ] {
@@ -2603,6 +2739,13 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "cache_scrub",
             "cache_passed",
             "cache_scrub_expired",
+            "cache_hydrate",
+            "cache_hydrate_hold",
+            "cache_hydrate_rate",
+            "cache_hydrated",
+            "cache_hydrate_total",
+            "cache_hydrate_fetched",
+            "cache_hydrate_filled",
             "cache_since_cut",
             "pid",
             "counters"
@@ -3014,7 +3157,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twenty_sixth = encode(&sample()).to_vec();
+    let mut twenty_seventh = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -3035,6 +3178,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("24", b"SKYZST24"),
         ("25", b"SKYZST25"),
         ("26", b"SKYZST26"),
+        ("27", b"SKYZST27"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -3055,7 +3199,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "23" => twenty_third_file(),
             "24" => twenty_fourth_file(),
             "25" => twenty_fifth_file(),
-            _ => std::mem::take(&mut twenty_sixth),
+            "26" => twenty_sixth_file(),
+            _ => std::mem::take(&mut twenty_seventh),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -3070,7 +3215,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 26);
+    assert_eq!(VERSION, 27);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.
