@@ -2,15 +2,21 @@
 """M3.9's exit course "wonly" (tests/kernel/m39-course-wonly.sh): held
 writes under a writer that never reads. The writer, and the judge.
 
-    python3 -I m39_course_wonly.py prep --dir D --rand-mb N
-    python3 -I m39_course_wonly.py writer --dir D --out FILE --stop FILE
-        [--rand-mb N] [--keep-gb N] [--file-mb N]
+    python3 -I m39_course_wonly.py prep --dir D [--mode files|over] --rand-mb N [--over-mb M]
+    python3 -I m39_course_wonly.py warm --dir D
+    python3 -I m39_course_wonly.py writer --dir D --out FILE --stop FILE [--mode files|over]
+        [--rand-mb N] [--keep-gb N] [--file-mb N] [--over-mb M]
 
 `prep` writes D/rand, N MiB in order, and syncs it. `writer` then writes,
 beside each other and until the file --stop is there: new files
 D/seq-NNNNNN of --file-mb MiB in order (the oldest unlinked once those
 kept pass --keep-gb), and 128 KiB at random 128 KiB places of D/rand.
-It opens nothing for reading and reads nothing back. Every second it
+With --mode over it writes D/over instead, which prep wrote (M MiB), in
+place from its start to its end and again, 4 MiB at a time at 4 MiB
+places (whole records of 1M), never truncating it. `warm` reads the
+metadata of D/over and nothing of its data: a stat, and a walk of its
+block tree by lseek SEEK_DATA and SEEK_HOLE.
+The writer opens nothing for reading and reads nothing back. Every second it
 appends a line to --out: ms since the epoch, bytes written in order,
 bytes overwritten, files written, files unlinked, write errors, the last
 error. A write that fails is counted and tried again a second later.
@@ -29,6 +35,12 @@ in order (each has its test in test_m39_course_wonly.py):
   wrote nothing after the store's return, or did not stop within 600 s
   when told, or the final `zpool sync` failed; a write error other than
   ENOSPC; serve not ending 0 at its SIGTERM.
+- INFO "not reached: reads stall first": the case not reached (below) at
+  a depth other than 64, where reads waited for the store while it was
+  down (cache_reads_waiting above 0 between down_ms and up_ms) and
+  nothing above is ERROR or FAILED: the pool stalled on a read before a
+  write was held. Neither a pass nor an error. At depth 64 the case not
+  reached stays ERROR whatever waited.
 - ERROR "case not reached": cache_writes_held_max or cache_past_bound
   did not grow while the store was down (from the last status read at
   or before down_ms to the last at or before up_ms): a run that held no
@@ -73,14 +85,15 @@ def write_all(fd, buf, off=None):
 def prep(a):
     os.makedirs(a.dir, exist_ok=True)
     buf = os.urandom(CHUNK)
-    fd = os.open(os.path.join(a.dir, 'rand'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    name, mb = ('over', a.over_mb) if a.mode == 'over' else ('rand', a.rand_mb)
+    fd = os.open(os.path.join(a.dir, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
-        for _ in range(a.rand_mb * (1 << 20) // CHUNK):
+        for _ in range(mb * (1 << 20) // CHUNK):
             write_all(fd, buf)
         os.fsync(fd)
     finally:
         os.close(fd)
-    print(f'rand {a.rand_mb} MiB')
+    print(f'{name} {mb} MiB')
     return 0
 
 
@@ -152,13 +165,42 @@ def rand_writer(a, c, stop, buf):
         os.close(fd)
 
 
+def over_writer(a, c, stop, buf):
+    """D/over overwritten in place, round and round; a pass counts as a
+    file."""
+    size = a.over_mb * (1 << 20) // CHUNK * CHUNK
+    try:
+        fd = os.open(os.path.join(a.dir, 'over'), os.O_WRONLY)
+    except OSError as e:
+        c.error(e)
+        return
+    try:
+        off = 0
+        while not stop.is_set():
+            try:
+                c.add(seq=write_all(fd, buf, off))
+            except OSError as e:
+                c.error(e)
+                time.sleep(1)
+                continue
+            off += CHUNK
+            if off >= size:
+                off = 0
+                c.add(files=1)
+    finally:
+        os.close(fd)
+
+
 def writer(a):
     os.makedirs(a.dir, exist_ok=True)
     buf = os.urandom(CHUNK)
     c = Counts()
     stop = threading.Event()
-    ts = [threading.Thread(target=seq_writer, args=(a, c, stop, buf), daemon=True)]
-    if a.rand_mb:
+    if a.mode == 'over':
+        ts = [threading.Thread(target=over_writer, args=(a, c, stop, buf), daemon=True)]
+    else:
+        ts = [threading.Thread(target=seq_writer, args=(a, c, stop, buf), daemon=True)]
+    if a.mode != 'over' and a.rand_mb:
         ts.append(threading.Thread(target=rand_writer, args=(a, c, stop, buf), daemon=True))
     with open(a.out, 'a', encoding='utf-8') as out:
         out.write(c.line())
@@ -176,6 +218,31 @@ def writer(a):
             out.write(c.line())
             out.flush()
         out.write(c.line())
+    return 0
+
+
+# ---------------------------------------------------------------- warm
+
+def warm(a):
+    """D/over's metadata into the ARC: a stat, and its block tree walked
+    by SEEK_DATA and SEEK_HOLE (which read indirect blocks, not data)."""
+    path = os.path.join(a.dir, 'over')
+    st = os.stat(path)
+    fd = os.open(path, os.O_RDONLY)
+    extents = 0
+    try:
+        off = 0
+        while off < st.st_size:
+            try:
+                start = os.lseek(fd, off, os.SEEK_DATA)
+            except OSError:
+                break
+            end = os.lseek(fd, start, os.SEEK_HOLE)
+            extents += 1
+            off = end
+    finally:
+        os.close(fd)
+    print(f'over {st.st_size} bytes, {st.st_blocks * 512} allocated, {extents} data extents')
     return 0
 
 
@@ -254,6 +321,8 @@ def facts(leg, polls, rows):
         'wh': mp.last_num(polls, 'cache_writes_held_max'),
         'pb': mp.last_num(polls, 'cache_past_bound'),
         'hm': mp.last_num(polls, 'held_max'),
+        'rw_down': mp.max_num([r for r in polls if down is not None and up is not None
+                               and down < r.get('ms', 0) <= up], 'cache_reads_waiting'),
         'wh_down': grew(polls, 'cache_writes_held_max', down, up),
         'pb_down': grew(polls, 'cache_past_bound', down, up),
         'writer': bool(rows),
@@ -324,6 +393,9 @@ def verdict(f):
         return mp.verdict_words(errors, failures)
     if errors or failures:
         return mp.verdict_words(errors, failures) + '; and ' + missed
+    if f['depth'] != 64 and f['rw_down']:
+        return (f"INFO not reached: reads stall first ({f['rw_down']} reads waited for the store while it "
+                f"was down; {missed})")
     return 'ERROR ' + missed
 
 
@@ -368,9 +440,7 @@ def runs(out):
             'writes_held_max': mp.fmt(f['wh']),
             'past_bound': mp.fmt(f['pb']),
             'held / past bound with the store down': f"+{mp.fmt(f['wh_down'])} / +{mp.fmt(f['pb_down'])}",
-            'reads waiting (max, store down)': mp.fmt(mp.max_num(
-                [r for r in polls if down is not None and up is not None and down < r.get('ms', 0) <= up],
-                'cache_reads_waiting')),
+            'reads waiting (max, store down)': mp.fmt(f['rw_down']),
             'holds seen': ','.join(holds) or 'none',
             'oldest hold ms (seen / longest)': f"{mp.fmt(mp.max_num(polls, 'cache_held_oldest_ms'))} / "
                                                f"{mp.fmt(mp.last_num(polls, 'cache_held_longest_ms'))}",
@@ -385,7 +455,9 @@ def runs(out):
                         f"{mp.fmt(f['after_back'] / mp.MIB if f['after_back'] is not None else None, 0)} MiB after"),
             'pool': f"{leg.get('pool_health', 'n/a')}; {leg.get('pool_scan', 'n/a')}",
             'verdict': verdict(f),
-            'notes': f"writer rc {leg.get('writer_rc', '?')}, {f['errors']} write errors"
+            'notes': f"writer {leg.get('writer', 'files')} rc {leg.get('writer_rc', '?')}, freeing at the start "
+                     f"{leg.get('freeing_start', 'n/a')} and at the stop {leg.get('freeing_down', 'n/a')}, "
+                     f"{f['errors']} write errors"
                      f"{' (last: ' + f['last_error'] + ')' if f['last_error'] else ''}; least free of the "
                      f"small file system {mp.fmt(min(frees) / mp.MIB if frees else None, 0)} MiB; since-cut max "
                      f"{mp.fmt(mp.max_num(polls, 'cache_since_cut'))}; serve {leg.get('serve_rc', '?')}, "
@@ -400,6 +472,10 @@ def main(argv=None):
     q = sub.add_parser('prep')
     q.add_argument('--dir', required=True)
     q.add_argument('--rand-mb', type=int, required=True)
+    q.add_argument('--mode', choices=('files', 'over'), default='files')
+    q.add_argument('--over-mb', type=int, default=4096)
+    m = sub.add_parser('warm')
+    m.add_argument('--dir', required=True)
     w = sub.add_parser('writer')
     w.add_argument('--dir', required=True)
     w.add_argument('--out', required=True)
@@ -407,9 +483,13 @@ def main(argv=None):
     w.add_argument('--rand-mb', type=int, default=1024)
     w.add_argument('--keep-gb', type=int, default=24)
     w.add_argument('--file-mb', type=int, default=64)
+    w.add_argument('--mode', choices=('files', 'over'), default='files')
+    w.add_argument('--over-mb', type=int, default=4096)
     a = p.parse_args(argv)
     if a.cmd == 'prep':
         return prep(a)
+    if a.cmd == 'warm':
+        return warm(a)
     return writer(a)
 
 

@@ -48,6 +48,18 @@
 # bytes (`free`). leg.tsv holds the times and results; rig_error a
 # rig's own error.
 #
+# M39_WONLY_WRITER=over runs the other writer, in OUT/wonly-over-DEPTH:
+# the dataset has recordsize 1M and primarycache all; step 2 writes one
+# file of M39_WONLY_OVER_MB in order instead, syncs and drains it, then
+# warms the ARC with the file's metadata (`m39_course_wonly.py warm`: a
+# stat and a walk of its block tree by SEEK_DATA and SEEK_HOLE, which
+# reads no data) and waits for the pool's frees (`zpool wait -t free`),
+# so that the writer, which overwrites that file in place in whole
+# records, round and round, needs nothing read from the store. Either
+# writer, a leg's end waits for the frees of the destroyed dataset
+# before the export, and leg.tsv has the pool's `freeing` at the start
+# and at the stop (freeing_start, freeing_down).
+#
 # The names m39-pilot.sh sets are not visible to the linter here.
 # shellcheck disable=SC2153
 
@@ -60,7 +72,10 @@ WONLY_BACK_S=${M39_WONLY_BACK_S:-60}
 WONLY_MARGIN_MB=${M39_WONLY_MARGIN_MB:-1024}
 WONLY_RAND_MB=${M39_WONLY_RAND_MB:-1024}
 WONLY_KEEP_GB=${M39_WONLY_KEEP_GB:-24}
-whole WONLY_UP_S WONLY_OUTAGE_S WONLY_RESUME_S WONLY_BACK_S WONLY_MARGIN_MB WONLY_RAND_MB WONLY_KEEP_GB
+WONLY_WRITER=${M39_WONLY_WRITER:-files}
+WONLY_OVER_MB=${M39_WONLY_OVER_MB:-4096}
+case $WONLY_WRITER in files|over) ;; *) echo "M39_WONLY_WRITER is files or over: '$WONLY_WRITER'" >&2; exit 64 ;; esac
+whole WONLY_OVER_MB WONLY_UP_S WONLY_OUTAGE_S WONLY_RESUME_S WONLY_BACK_S WONLY_MARGIN_MB WONLY_RAND_MB WONLY_KEEP_GB
 for v in $WONLY_DEPTHS; do [[ $v =~ ^[1-9][0-9]*$ ]] || { echo "M39_WONLY_DEPTHS: '$v'" >&2; exit 64; }; done
 WONLY_PY=$HERE/m39_course_wonly.py
 WONLY_IMG=$WORK/wonly-fs.img
@@ -132,10 +147,12 @@ wonly_writer_stop() {
 }
 # DEPTH LEAST FS FLOOR
 wonly_leg() {
-    local depth=$1 least=$2 fs=$3 d=$OUT/wonly-$1 cvol=$WONLY_MNT/vol t0 rc xrc
-    local leg=$d/leg.tsv label=wonly-$1
+    local depth=$1 least=$2 fs=$3 cvol=$WONLY_MNT/vol t0 rc xrc label=wonly-$1 props
+    [ "$WONLY_WRITER" = files ] || label=wonly-$WONLY_WRITER-$1
+    local d=$OUT/$label
+    local leg=$d/leg.tsv
     mkdir -p "$d"
-    printf '%s\t%s\n' kind wonly depth "$depth" least "$least" bound "$least" fs_bytes "$fs" floor "$4" \
+    printf '%s\t%s\n' kind wonly writer "$WONLY_WRITER" depth "$depth" least "$least" bound "$least" fs_bytes "$fs" floor "$4" \
         outage_s "$WONLY_OUTAGE_S" resume_limit_s "$WONLY_RESUME_S" \
         dirty_data_max "$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)" > "$leg"
     # The disk: the small file system's file grows to its size.
@@ -166,8 +183,11 @@ wonly_leg() {
         poll_stop; serve_down; cleanup_wonly
         phase_fail "$label" "import: $(tail -n 2 "$d/import.txt")"; return 1
     fi
+    printf 'freeing_start\t%s\n' "$(lim 30 zpool get -Hp -o value freeing m39 2>&1 | head -n 1)" >> "$leg"
     lim 120 zfs destroy -r m39/wonly > /dev/null 2>&1 || true
-    if ! lim 120 zfs create -o mountpoint="$WONLY_DATA" -o recordsize=128k -o compression=off m39/wonly \
+    props=(-o recordsize=128k)
+    [ "$WONLY_WRITER" = files ] || props=(-o recordsize=1M -o primarycache=all)
+    if ! lim 120 zfs create -o mountpoint="$WONLY_DATA" "${props[@]}" -o compression=off m39/wonly \
         > "$d/zfs-create.txt" 2>&1; then
         printf 'rig_error\tzfs create: %s\n' "$(tail -n 1 "$d/zfs-create.txt")" >> "$leg"
         wonly_abandon "$label" "$cvol" "$leg"; phase_fail "$label" "zfs create m39/wonly"; return 1
@@ -175,7 +195,8 @@ wonly_leg() {
     # The overwrites' file, written and uploaded before the leg's clock.
     t0=$(now_ms)
     rc=0
-    lim 1200 python3 -I "$WONLY_PY" prep --dir "$WONLY_DATA" --rand-mb "$WONLY_RAND_MB" > "$d/prep.txt" 2>&1 || rc=$?
+    lim 1200 python3 -I "$WONLY_PY" prep --dir "$WONLY_DATA" --mode "$WONLY_WRITER" --rand-mb "$WONLY_RAND_MB" \
+        --over-mb "$WONLY_OVER_MB" > "$d/prep.txt" 2>&1 || rc=$?
     lim 300 zpool sync m39 > /dev/null 2>&1 || true
     printf 'prep_rc\t%s\nprep_ms\t%s\n' "$rc" $(($(now_ms) - t0)) >> "$leg"
     if [ "$rc" != 0 ]; then
@@ -183,10 +204,20 @@ wonly_leg() {
         wonly_abandon "$label" "$cvol" "$leg"; phase_fail "$label" "the writer's file"; return 1
     fi
     drain "$cvol" "$RUN" "$d/drain-prep.txt" 900 || log "$label: not drained before the writer in 900 s"
+    if [ "$WONLY_WRITER" = over ]; then
+        rc=0
+        lim 600 python3 -I "$WONLY_PY" warm --dir "$WONLY_DATA" > "$d/warm.txt" 2>&1 || rc=$?
+        printf 'warm_rc\t%s\n' "$rc" >> "$leg"
+        rc=0
+        lim 600 zpool wait -t free m39 > "$d/wait-free.txt" 2>&1 || rc=$?
+        printf 'wait_free_rc\t%s\n' "$rc" >> "$leg"
+    fi
     status "$cvol" "$RUN" > "$d/status-before.txt" 2>&1 || true
     printf 'writer_ms\t%s\n' "$(now_ms)" >> "$leg"
-    wonly_writer "$d" --rand-mb "$WONLY_RAND_MB" --keep-gb "$WONLY_KEEP_GB"
+    wonly_writer "$d" --mode "$WONLY_WRITER" --rand-mb "$WONLY_RAND_MB" --keep-gb "$WONLY_KEEP_GB" \
+        --over-mb "$WONLY_OVER_MB"
     sleep "$WONLY_UP_S"
+    printf 'freeing_down\t%s\n' "$(lim 30 zpool get -Hp -o value freeing m39 2>&1 | head -n 1)" >> "$leg"
     printf 'down_ms\t%s\n' "$(now_ms)" >> "$leg"
     store_down || log "docker stop minio failed"
     sleep "$WONLY_OUTAGE_S"
@@ -211,6 +242,11 @@ wonly_leg() {
     pool_facts m39 "$leg"
     status "$cvol" "$RUN" > "$d/status-after.txt" 2>&1 || true
     lim 300 zfs destroy -r m39/wonly > "$d/destroy.txt" 2>&1 || log "$label: zfs destroy ended $?"
+    # The next leg's cache volume would otherwise read the destroyed
+    # dataset's blocks from the store to free them.
+    rc=0
+    lim 900 zpool wait -t free m39 > /dev/null 2>&1 || rc=$?
+    printf 'end_wait_free_rc\t%s\n' "$rc" >> "$leg"
     xrc=$(pool_export m39)
     printf 'export_rc\t%s\n' "$xrc" >> "$leg"
     rc=0

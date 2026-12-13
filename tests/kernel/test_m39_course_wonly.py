@@ -119,11 +119,47 @@ class Judge(unittest.TestCase):
         self.run_(hold_at=DOWN - 1000)
         self.assertTrue(self.verdict().startswith('ERROR case not reached'), self.verdict())
 
-    def polls_at(self, rows):
-        """Replace the run's statuses: (ms, writes_held_max, past_bound)."""
-        write(os.path.join(self.out, 'wonly-64', 'polls.jsonl'), ''.join(json.dumps(
-            {'ms': ms, 's': {'cache_writes_held_max': str(wh), 'cache_past_bound': str(pb), 'held_max': '9'}}) + '\n'
-            for ms, wh, pb in rows))
+    def polls_at(self, rows, depth=64):
+        """Replace the run's statuses: (ms, writes_held_max, past_bound[,
+        reads waiting])."""
+        write(os.path.join(self.out, f'wonly-{depth}', 'polls.jsonl'), ''.join(json.dumps(
+            {'ms': r[0], 's': {'cache_writes_held_max': str(r[1]), 'cache_past_bound': str(r[2]), 'held_max': '9',
+                               'cache_reads_waiting': str(r[3] if len(r) > 3 else 0)}}) + '\n'
+            for r in rows))
+
+    # -- the INFO "not reached: reads stall first" (depth other than 64)
+
+    def stalled(self, depth, reads_at=DOWN + 30_000, leg=None):
+        self.run_(depth=depth, leg=leg)
+        self.polls_at([(T0, 0, 0), (reads_at, 0, 0, 1), (UP - 1000, 0, 0), (END, 2, 5)], depth=depth)
+
+    def test_reads_stalling_first_at_256_is_info(self):
+        self.stalled(256)
+        v = self.verdict(256)
+        self.assertTrue(v.startswith('INFO not reached: reads stall first (1 reads waited'), v)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 0)
+
+    def test_reads_stalling_first_at_64_stays_an_error(self):
+        self.stalled(64)
+        self.assertTrue(self.verdict(64).startswith('ERROR case not reached'), self.verdict(64))
+
+    def test_not_reached_at_256_with_no_read_waiting_is_an_error(self):
+        self.run_(depth=256)
+        self.polls_at([(T0, 0, 0), (UP - 1000, 0, 0), (END, 2, 5)], depth=256)
+        self.assertTrue(self.verdict(256).startswith('ERROR case not reached'), self.verdict(256))
+
+    def test_a_read_waiting_before_the_outage_is_no_stall(self):
+        self.stalled(256, reads_at=DOWN - 1000)
+        self.assertTrue(self.verdict(256).startswith('ERROR case not reached'), self.verdict(256))
+
+    def test_a_failure_with_reads_stalling_stays_failed(self):
+        self.stalled(256, leg={'serve_rc': 11})
+        self.assertTrue(self.verdict(256).startswith('FAILED serve ended 11'), self.verdict(256))
+
+    def test_an_error_with_reads_stalling_stays_an_error(self):
+        self.stalled(256, leg={'depth_ok': 0})
+        self.assertTrue(self.verdict(256).startswith('ERROR wrong depth'), self.verdict(256))
 
     def test_a_write_held_before_the_outage_does_not_count(self):
         self.run_()
@@ -244,7 +280,8 @@ class Judge(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as o:
             self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 0)
         self.assertIn('| 64 |', o.getvalue())
-        self.run_(depth=256, held=(0, 0, 3))
+        self.run_(depth=256)
+        self.polls_at([(T0, 0, 0), (END, 0, 0)], depth=256)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 2)
 
@@ -274,15 +311,45 @@ class Writer(unittest.TestCase):
                               os.path.getsize(os.path.join(data, f)) == 8 * MIB], [])
             self.assertEqual(os.path.getsize(os.path.join(data, 'rand')), 8 * MIB)
 
+    def test_the_overwriter_writes_its_file_in_place_round_and_round(self):
+        with tempfile.TemporaryDirectory() as t:
+            data = os.path.join(t, 'data')
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cw.main(['prep', '--dir', data, '--mode', 'over', '--rand-mb', '0',
+                                          '--over-mb', '8']), 0)
+            with redirect_stdout(io.StringIO()) as o:
+                self.assertEqual(cw.main(['warm', '--dir', data]), 0)
+            self.assertIn(f'over {8 * MIB} bytes', o.getvalue())
+            self.assertIn('1 data extents', o.getvalue())
+            ino = os.stat(os.path.join(data, 'over')).st_ino
+            out, stop = os.path.join(t, 'writer.tsv'), os.path.join(t, 'stop')
+            p = subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'm39_course_wonly.py'), 'writer',
+                                  '--dir', data, '--out', out, '--stop', stop, '--mode', 'over', '--over-mb', '8'])
+            time.sleep(2.5)
+            write(stop, '')
+            self.assertEqual(p.wait(30), 0)
+            _ms, total, passes, errs, _ = cw.read_writer(out)[-1]
+            self.assertGreater(total, 16 * MIB)
+            self.assertGreaterEqual(passes, 2)
+            self.assertEqual(errs, 0)
+            # The one file, the same file, its size kept; nothing else.
+            self.assertEqual(sorted(os.listdir(data)), ['over'])
+            self.assertEqual(os.stat(os.path.join(data, 'over')).st_ino, ino)
+            self.assertEqual(os.path.getsize(os.path.join(data, 'over')), 8 * MIB)
+
     def test_the_writer_opens_nothing_for_reading(self):
         with open(os.path.join(HERE, 'm39_course_wonly.py'), encoding='utf-8') as f:
             src = f.read()
         body = src[src.index('# -------------------------------------------------------------- writer'):
-                   src.index('# --------------------------------------------------------------- judge')]
+                   src.index('# ---------------------------------------------------------------- warm')]
         self.assertNotIn('O_RDONLY', body)
         self.assertNotIn('O_RDWR', body)
         self.assertNotIn('os.read(', body)
         self.assertNotIn('pread', body)
+        # Only the new files are truncated: the overwriter's file never.
+        over = body[body.index('def over_writer'):body.index('def writer')]
+        self.assertNotIn('O_TRUNC', over)
+        self.assertIn('os.O_WRONLY)', over)
 
 
 if __name__ == '__main__':
