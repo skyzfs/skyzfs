@@ -742,6 +742,35 @@ class TestFloor(Base):
         self.c.w('back.tsv', back % (15, 15001, LEAST))
         self.assertEqual(self.verdict('recovery'), 'FAILED')
 
+    def test_recovery_skips_a_poll_without_the_whole_count(self):
+        # Astra on 307aa4a6: the image alone over the bound after the return, row 12 without cache_used_copies:
+        # not a recovery.
+        for name in ('cfloor', 'chold'):
+            c = Course(name)
+            try:
+                for r in c.rows[12:]:
+                    r['cache_used_image'] = 2 * c.bound
+                del c.rows[12]['cache_used_copies']
+                c.write_poll()
+                c.w('back.tsv', f'seconds\tnone\nms\tnone\nused\tnone\nlimit\t600\nup_ms\t{c.up}\n')
+                self.assertEqual(c.judge()['recovery'][0], 'FAILED', name)
+                # No poll after the return with the whole count: nothing to judge on, the rig's.
+                for r in c.rows:
+                    if r['ms'] >= c.up:
+                        r.pop('cache_used_copies', None)
+                c.write_poll()
+                self.assertEqual(c.judge()['recovery'][0], 'ERROR', name)
+                # Nor one with cache_writes_held.
+                c = Course(name)
+                for r in c.rows:
+                    if r['ms'] >= c.up:
+                        r.pop('cache_writes_held', None)
+                c.write_poll()
+                c.w('back.tsv', f'seconds\tnone\nms\tnone\nused\tnone\nlimit\t600\nup_ms\t{c.up}\n')
+                self.assertEqual(c.judge()['recovery'][0], 'ERROR', name)
+            finally:
+                c.close()
+
     def test_recovery_reads_used_against_the_bound(self):
         self.edit_rows(lambda i, r: i >= 12, cache_used_image=LEAST)
         self.c.w('back.tsv', f'seconds\tnone\nlimit\t600\nup_ms\t{self.c.up}\n')

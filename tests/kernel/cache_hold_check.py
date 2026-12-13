@@ -66,7 +66,9 @@ Both families:
   where the first such poll, or back.tsv's (ch_back's read with no
   overshoot, no write held and its used, image, copies and state at or
   under the bound; its ms from up) where no poll has one, is later or
-  never. backoff (INFO): the uploader's states and its
+  never. A poll without the whole count (image, copies, state) or
+  cache_writes_held shows nothing and is skipped; with no such poll after
+  the return and no return in back.tsv, ERROR. backoff (INFO): the uploader's states and its
   longest wait (upload_wait_ms) from the down to the recovery.
 - after the work (not where the course was lost): writer_err, pool_clean
   (`zpool status -p` after the work's sync), digests (every file read
@@ -988,17 +990,21 @@ def judge_since_cut_rises(rows, f, bound, size):
                                      f'{above} above the share')
 
 
+def complete(r):
+    """A poll with the whole count (image, copies, state) and cache_writes_held: one that can show a recovery."""
+    return counted(r) is not None and number(r.get('cache_writes_held')) is not None
+
+
 def back_poll(rows, f, bound):
     """The first poll after the store's return with cache_overshoot 0, used at or under the bound and no write
-    held."""
+    held. A poll without the whole count or the held count shows nothing and is skipped."""
     _, up = f.store()
     if up is None:
         return None
     for r in rows:
-        if r['t'] < up:
+        if r['t'] < up or not complete(r):
             continue
-        c = counted(r)
-        if r.get('cache_overshoot') == '0' and (c is None or c[0] <= bound) and not is_held(r):
+        if r.get('cache_overshoot') == '0' and counted(r)[0] <= bound and not is_held(r):
             return r
     return None
 
@@ -1023,6 +1029,10 @@ def judge_recovery(rows, f, bound):
     if ms is not None and used is not None and used <= bound and ms <= limit:
         return 'recovery', 'ok', (f'no poll saw it, back.tsv: no overshoot, used {used} at or under the bound and no '
                                   f'write held {ms} ms after the store\'s return (limit {limit} ms)')
+    if not any(r['t'] >= up and complete(r) for r in rows):
+        return 'recovery', 'ERROR', ('no poll after the store\'s return has the whole count (cache_used_image, '
+                                     'cache_used_copies, cache_used_state) and cache_writes_held, and back.tsv shows no '
+                                     'return: nothing to judge the recovery on')
     return 'recovery', 'FAILED', (f'no poll with cache_overshoot 0, used at or under the bound and no write held '
                                   f'within {limit} ms of the store\'s return; back.tsv: {b.get("seconds", "missing")} s '
                                   f'(its own limit {b.get("limit", "missing")} s)')
