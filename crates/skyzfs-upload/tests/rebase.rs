@@ -183,6 +183,70 @@ async fn after_a_discard_the_first_cut_goes_up_whole_onto_the_approved_head() {
     assert_eq!(header_version(&fx.disk), 3);
 }
 
+/// The start check (#267) after a complete discard: a restart with no
+/// cut held judges head against the base the map records, which is the
+/// approved head with no pending cut, so descent is `Base` and the
+/// check changes nothing in the map. It allows eviction, advances no
+/// base, and the "rebased" mark and the approved row stay (header
+/// version 4), at this start and at the next. The first cut, made after
+/// the checks, then goes up whole onto the approved head under the
+/// narrow rule, and its advance ends the mark.
+///
+/// Plant: the start check records an advance to head where it finds
+/// head the base (which clears the mark): caught at the first start.
+#[tokio::test]
+async fn a_start_check_after_a_discard_keeps_the_mark_for_the_first_cut() {
+    let (mut fx, head) = stopped(97).await;
+    discard(&fx.disk, fx.base.expect("a base"), approved(&head));
+    let mut store = Some(started(&mut fx, &head));
+    let mut up = None;
+    for restart in [false, true] {
+        let store = match store.take() {
+            Some(store) => store,
+            None => {
+                fx.died(up.take().expect("the first start's driver"));
+                fx.start_serving(head.content.clone()).0
+            }
+        };
+        assert_eq!(store.cache_rebased(), Some(approved(&head)));
+        assert_eq!(store.cache_eviction_allowed(), Some(false));
+        let mut driver = fx.driver(store, 8);
+        assert_eq!(driver.step().await, Ok(Step::Idle), "the start check");
+        assert_eq!(
+            driver.local().cache_eviction_allowed(),
+            Some(true),
+            "restart {restart}: the start check judged head the base"
+        );
+        assert_eq!(driver.figures().bases_advanced, 0, "restart {restart}");
+        assert_eq!(driver.local().cache_base(), Some(head.head));
+        assert_eq!(driver.local().cache_pending(), None);
+        assert_eq!(
+            driver.local().cache_rebased(),
+            Some(approved(&head)),
+            "restart {restart}: the start check kept the mark"
+        );
+        assert_eq!(header_version(&fx.disk), 4, "restart {restart}");
+        assert_eq!(driver.step().await, Ok(Step::Idle), "judged once");
+        up = Some(driver);
+    }
+    let mut up = up.expect("the restart's driver");
+    fx.write(up.local(), 12, 0x12);
+    fx.group(up.local(), 9);
+    let steps = up.run().await.expect("the first cut after the checks");
+    assert!(
+        told(&steps).contains(&Step::Began {
+            number: 1,
+            rule: Rule::Whole
+        }),
+        "{steps:?}"
+    );
+    let uploaded = fx.assert_uploaded(9, "the first cut").await;
+    assert_eq!(uploaded.parent, Some(head.head), "onto the approved head");
+    assert_eq!(up.local().cache_rebased(), None, "the advance cleared it");
+    fx.died(up);
+    assert_eq!(header_version(&fx.disk), 3);
+}
+
 /// Head moved after the approval: no descent again, and nothing goes
 /// onto a head nobody approved.
 #[tokio::test]
