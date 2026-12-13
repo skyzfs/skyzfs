@@ -265,6 +265,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         read_ahead_kib: None,
         read_ahead_cap_mib: None,
         stop_limit_s: None,
+        hydrate: None,
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
         hooks: Hooks::default(),
@@ -472,6 +473,65 @@ fn serve_takes_a_read_ahead_in_range() {
     );
     assert!(USAGE.contains("[--read-ahead-kib N]"));
     assert!(HELP.contains("--read-ahead-kib"));
+}
+
+/// `serve --hydrate[=MIB]` (M3.7): bare, the store's rate, 32 MiB a
+/// second; with a value, 1 to 4096 MiB a second, given inline only (a
+/// word after a bare `--hydrate` is no value of it); in bytes a second.
+/// The usage and the help name it.
+///
+/// Mutants: the rate kept in MiB; the bare default 0; the range's ends
+/// off by one; `--hydrate N` taken as its value.
+#[test]
+fn serve_takes_hydrate_bare_or_with_a_rate_in_range() {
+    assert_eq!(serve("serve --dir /v/a").hydrate, None);
+    assert_eq!(serve("serve --dir /v/a --hydrate").hydrate, Some(32 << 20));
+    for mib in [1u64, 32, 100, 4096] {
+        assert_eq!(
+            serve(&format!("serve --dir /v/a --hydrate={mib}")).hydrate,
+            Some(mib << 20),
+            "{mib}"
+        );
+    }
+    for mib in ["0", "4097", "x", "-1", "1.5"] {
+        assert!(
+            matches!(
+                plain(&format!("serve --dir /v/a --hydrate={mib}")),
+                Err(UsageError::Value(name, _)) if name == "--hydrate"
+            ),
+            "{mib}"
+        );
+    }
+    assert!(plain("serve --dir /v/a --hydrate 64").is_err());
+    assert_eq!(
+        plain("serve --dir /v/a --hydrate --hydrate=2"),
+        Err(UsageError::Twice("--hydrate".into()))
+    );
+    assert_eq!(
+        (MIN_HYDRATE_MIB, DEFAULT_HYDRATE_MIB, MAX_HYDRATE_MIB),
+        (1, 32, 4096)
+    );
+    assert_eq!(
+        DEFAULT_HYDRATE_MIB << 20,
+        skyzfs_local::inplace::DEFAULT_HYDRATE_RATE
+    );
+    // Taken with --serve-without-upload: it reads, and uploads nothing.
+    let both = serve("serve --dir /v/a --hydrate=8 --serve-without-upload");
+    assert_eq!(
+        (both.hydrate, both.serve_without_upload),
+        (Some(8 << 20), true)
+    );
+    assert!(USAGE.contains("[--hydrate[=MIB]]"));
+    let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+    for said in [
+        "--hydrate[=MIB] hydrates a cache volume in the background and promotes it",
+        "(1 to 4096, 32 unless given)",
+        "Eviction is off while it hydrates",
+        "the volume file is rewritten to say complete",
+        "--hydrate is taken there and does nothing",
+    ] {
+        assert!(help.contains(said), "{said}");
+    }
 }
 
 /// `serve --read-ahead-cap-mib N` (M3.8, step 7): the cap on a `cache`
@@ -765,6 +825,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             hold_in_store: None,
             kill_at_evict: None,
             plants: Vec::new(),
+            kill_at_promote: None,
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -990,7 +1051,8 @@ fn the_kill_points_of_an_eviction_are_parsed() {
 
 /// `--plant NAME` (M3.8, step 4c): each of the six plants (the five of
 /// the store, and the uploader's `no-start-check`); an unknown name is
-/// refused, naming them.
+/// refused, naming them and M3.7's three of hydration (which are taken
+/// with `--hydrate` only).
 #[test]
 fn the_plants_are_parsed() {
     let planted = |name: &str| hooked(&format!("serve --dir /v/a --plant {name}"));
@@ -1022,8 +1084,8 @@ fn the_plants_are_parsed() {
             planted(bad),
             Err(UsageError::Value(
                 "--plant".into(),
-                "expected hold-error, no-fallback, no-evict, no-wake, no-start-check or \
-                 punch-first"
+                "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, \
+                 punch-first, promote-map-first, hydrate-evicts or hydrate-overwrites"
             )),
             "{bad:?}"
         );
@@ -1042,6 +1104,122 @@ fn the_plants_are_parsed() {
             .count(),
         1
     );
+}
+
+/// `--kill-at-promote STEP` (M3.7): each of the four steps of the
+/// promotion, with `--hydrate` only (a usage error without it, which
+/// begins no promotion); anything else is refused naming the steps.
+///
+/// Mutants: a step parsed as another; the refusal without `--hydrate`
+/// removed.
+#[test]
+fn the_kill_points_of_the_promotion_are_parsed_with_hydrate_only() {
+    use skyzfs_local::inplace::PromotePoint;
+    let kill = |extra: &str| hooked(&format!("serve --dir /v/a {extra}"));
+    for (spec, want) in [
+        ("new", PromotePoint::New),
+        ("rename", PromotePoint::Rename),
+        ("sync", PromotePoint::Sync),
+        ("remove", PromotePoint::Remove),
+    ] {
+        for extra in [
+            format!("--hydrate --kill-at-promote {spec}"),
+            format!("--kill-at-promote={spec} --hydrate=8"),
+        ] {
+            let Ok(Command::Serve(serve)) = kill(&extra) else {
+                panic!("{extra:?}: {:?}", kill(&extra));
+            };
+            assert_eq!(serve.hooks.kill_at_promote, Some(want), "{extra:?}");
+            assert_eq!(serve.hooks.kill_at_evict, None, "{extra:?}");
+        }
+        assert!(
+            matches!(
+                kill(&format!("--kill-at-promote {spec}")),
+                Err(UsageError::Refused(why)) if why.contains("without --hydrate")
+            ),
+            "{spec}"
+        );
+    }
+    for bad in ["New", "promote", "new:1", "rename,sync", "map", "1"] {
+        assert_eq!(
+            kill(&format!("--hydrate --kill-at-promote={bad}")),
+            Err(UsageError::Value(
+                "--kill-at-promote".into(),
+                "expected new, rename, sync or remove"
+            )),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        serve("serve --dir /v/a --hydrate").hooks.kill_at_promote,
+        None
+    );
+    assert!(HOOKS_USAGE.contains("[--kill-at-promote new|rename|sync|remove] (with --hydrate)"));
+}
+
+/// The three plants of hydration (M3.7): parsed with `--hydrate` only
+/// (refused without it, naming the plant), alone, together and with the
+/// others; `no-evict` with `hydrate-evicts` refused together. Their
+/// line of the usage is a line of its own, so that the rigs' edits of
+/// the first (`|punch-first]`) still hold.
+///
+/// Mutants: a name parsed as another plant; the refusal without
+/// `--hydrate` removed; the pair taken.
+#[test]
+fn the_plants_of_hydration_are_taken_with_hydrate_only() {
+    let planted = |extra: &str| hooked(&format!("serve --dir /v/a {extra}"));
+    let hydration = [
+        ("promote-map-first", Plant::PromoteMapFirst),
+        ("hydrate-evicts", Plant::HydrateEvicts),
+        ("hydrate-overwrites", Plant::HydrateOverwrites),
+    ];
+    for (name, want) in hydration {
+        let Ok(Command::Serve(serve)) = planted(&format!("--hydrate --plant {name}")) else {
+            panic!("{name}");
+        };
+        assert_eq!(serve.hooks.plants, [want], "{name}");
+        assert!(want.hydration() && want.name() == name);
+        let refused = planted(&format!("--plant {name}"));
+        assert!(
+            matches!(&refused, Err(UsageError::Refused(why))
+                if why.contains(&format!("--plant {name} without --hydrate"))),
+            "{name}: {refused:?}"
+        );
+        // With each of the six others, but the pair refused.
+        for other in PLANTS {
+            let line = format!("--hydrate=4 --plant {} --plant={name}", other.name());
+            let got = planted(&line);
+            if (other, want) == (Plant::NoEvict, Plant::HydrateEvicts) {
+                assert!(
+                    matches!(&got, Err(UsageError::Refused(why)) if why.contains("refused together")),
+                    "{line}: {got:?}"
+                );
+            } else {
+                let Ok(Command::Serve(serve)) = got else {
+                    panic!("{line}: {got:?}");
+                };
+                assert_eq!(serve.hooks.plants, [other, want], "{line}");
+            }
+        }
+    }
+    let Ok(Command::Serve(serve)) = planted(
+        "--hydrate --plant hydrate-overwrites --plant promote-map-first --plant hydrate-evicts",
+    ) else {
+        panic!("the three");
+    };
+    assert_eq!(
+        serve.hooks.plants,
+        [
+            Plant::HydrateOverwrites,
+            Plant::PromoteMapFirst,
+            Plant::HydrateEvicts
+        ]
+    );
+    assert!(PLANTS.iter().all(|plant| !plant.hydration()));
+    assert!(HOOKS_USAGE.contains(
+        "[--plant promote-map-first|hydrate-evicts|hydrate-overwrites]... (with --hydrate)"
+    ));
+    assert_eq!(HOOKS_USAGE.matches("|punch-first]").count(), 1);
 }
 
 /// Every plant, in the order `--plant` lists them.
@@ -1142,35 +1320,48 @@ fn the_same_plant_twice_is_refused() {
 /// The pairs of [`REFUSED_PLANTS`] are refused together, in either
 /// order and with a third plant, naming both and why: `hold-error` with
 /// `no-wake` (no write is ever held for `no-wake` to leave to the
-/// timer) and `no-evict` with `punch-first` (no eviction whose order
-/// could be broken). The refusal is a usage error, so exit 2.
+/// timer), `no-evict` with `punch-first` (no eviction whose order
+/// could be broken) and `no-evict` with `hydrate-evicts` (M3.7, given
+/// with `--hydrate`: no eviction to let run). The refusal is a usage
+/// error, so exit 2.
 ///
-/// Mutant: either pair taken.
+/// Mutant: any pair taken.
 #[test]
 fn the_plants_that_change_nothing_together_are_refused() {
     assert_eq!(
         REFUSED_PLANTS.map(|(one, other, _)| (one, other)),
         [
             (Plant::HoldError, Plant::NoWake),
-            (Plant::NoEvict, Plant::PunchFirst)
+            (Plant::NoEvict, Plant::PunchFirst),
+            (Plant::NoEvict, Plant::HydrateEvicts)
         ]
     );
-    for (one, other, why) in [
+    for (one, other, why, hydrate) in [
         (
             "hold-error",
             "no-wake",
             "so no write is ever held for no-wake to leave to the timer",
+            "",
         ),
         (
             "no-evict",
             "punch-first",
             "so there is none whose punches punch-first could put before the map's pages",
+            "",
+        ),
+        (
+            "no-evict",
+            "hydrate-evicts",
+            "so there is none for hydrate-evicts to let run while the volume hydrates",
+            " --hydrate",
         ),
     ] {
         for line in [
-            format!("serve --dir /v/a --plant {one} --plant {other}"),
-            format!("serve --dir /v/a --plant {other} --plant {one}"),
-            format!("serve --dir /v/a --plant {other} --plant no-start-check --plant {one}"),
+            format!("serve --dir /v/a{hydrate} --plant {one} --plant {other}"),
+            format!("serve --dir /v/a{hydrate} --plant {other} --plant {one}"),
+            format!(
+                "serve --dir /v/a{hydrate} --plant {other} --plant no-start-check --plant {one}"
+            ),
         ] {
             let Err(UsageError::Refused(said)) = hooked(&line) else {
                 panic!("{line}: {:?}", hooked(&line));
@@ -1208,6 +1399,11 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --plant no-wake",
         "serve --dir /v/a --plant punch-first",
         "serve --dir /v/a --plant no-start-check",
+        "serve --dir /v/a --hydrate --kill-at-promote new",
+        "serve --dir /v/a --hydrate --kill-at-promote remove",
+        "serve --dir /v/a --hydrate --plant promote-map-first",
+        "serve --dir /v/a --hydrate --plant hydrate-evicts",
+        "serve --dir /v/a --hydrate --plant hydrate-overwrites",
         "create --dir /v/a --size 1048576 --base-pattern 1",
         "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
         "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \

@@ -2388,6 +2388,7 @@ mod cache;
 mod cuts;
 mod evict;
 mod hold;
+mod hydrate;
 mod ported;
 mod rebase;
 mod recorded;

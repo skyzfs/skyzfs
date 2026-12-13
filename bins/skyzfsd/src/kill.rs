@@ -129,6 +129,15 @@
 //! `serve` refuses the option for a volume that never evicts: one that
 //! is not a `cache` volume, and a `cache` volume with no bound (step
 //! 4c).
+//!
+//! # `serve --kill-at-promote`
+//!
+//! The kill points of the promotion of a `cache` volume served with
+//! `--hydrate` (M3.7) are the store's own (`skyzfs_local::inplace`'s
+//! `hydrate.rs`, "The kill points"), reached on the queue's thread; this
+//! module gives only their hook, [`promote_sigkill`], which kills as the
+//! others do and says `test hook --kill-at-promote`. `serve` refuses the
+//! option without `--hydrate` and on a volume that is not `cache`.
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -176,6 +185,13 @@ pub fn sigkill() -> Die {
 /// [`sigkill`], one line on standard error, then SIGKILL.
 pub fn evict_sigkill() -> skyzfs_local::inplace::EvictDie {
     Box::new(|reached: &str| killed("--kill-at-evict", reached))
+}
+
+/// The daemon's hook of `serve --kill-at-promote STEP` (M3.7), which
+/// the store calls on the queue's thread at the step of the promotion
+/// named: as [`sigkill`], one line on standard error, then SIGKILL.
+pub fn promote_sigkill() -> skyzfs_local::inplace::PromoteDie {
+    Box::new(|reached: &str| killed("--kill-at-promote", reached))
 }
 
 /// The daemon's hook of `rebase --kill-at-rebase STEP` (M3.8 Q8), right

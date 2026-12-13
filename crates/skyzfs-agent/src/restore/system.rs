@@ -13,8 +13,9 @@
 //!   `WORK/vol` ([`clone_line`] reads its line, which names the cut's
 //!   group). The agent has no reader of object storage of its own.
 //! - [`Ops::clone_volume`]: `skyzfsd serve --dir WORK/vol --run-dir
-//!   RUN`, started in a process group of its own with its output in
-//!   `WORK/serve.out` and `WORK/serve.err`, and left running: the
+//!   RUN`, with `--hydrate[=MIB]` where the restore was given it
+//!   ([`serve_args`]), started in a process group of its own with its
+//!   output in `WORK/serve.out` and `WORK/serve.err`, and left running: the
 //!   restored pool's device is the one it serves. Its first line,
 //!   `ready /dev/ublkbN` ([`ready_line`]), is waited for, at most
 //!   [`Limits::serve`]; its pid is written to `WORK/serve.pid`. The
@@ -189,6 +190,30 @@ pub struct Setup {
     pub run_dir: PathBuf,
     /// The restore's own directory, missing or empty at the start.
     pub work: PathBuf,
+    /// `--hydrate[=MIB]` (M3.7): passed to the daemon's `serve`, which
+    /// hydrates the clone's volume in the background and promotes it;
+    /// `Some(None)` bare (the daemon's rate), `Some(Some(MIB))` with a
+    /// rate. `None`: not given.
+    pub hydrate: Option<Option<u64>>,
+}
+
+/// The arguments of the `skyzfsd serve` of a restore
+/// ([`Ops::clone_volume`]): `serve --dir VOL --run-dir RUN`, and
+/// `--hydrate` or `--hydrate=MIB` where the restore was given it.
+pub fn serve_args(s: &Setup) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "serve".into(),
+        "--dir".into(),
+        s.volume().into(),
+        "--run-dir".into(),
+        s.run_dir.clone().into(),
+    ];
+    match s.hydrate {
+        None => {}
+        Some(None) => args.push("--hydrate".into()),
+        Some(Some(mib)) => args.push(format!("--hydrate={mib}").into()),
+    }
+    args
 }
 
 impl Setup {
@@ -1314,11 +1339,7 @@ impl<H: Host> Ops for System<H> {
         };
         let (stdout, stderr) = (file(&out_path)?, file(&err_path)?);
         let child = Command::new(&s.skyzfsd)
-            .arg("serve")
-            .arg("--dir")
-            .arg(s.volume())
-            .arg("--run-dir")
-            .arg(&s.run_dir)
+            .args(serve_args(&s))
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
@@ -3006,6 +3027,56 @@ mod tests {
         );
     }
 
+    /// The `skyzfsd serve` a restore starts (M3.7): `serve --dir VOL
+    /// --run-dir RUN`, with `--hydrate` or `--hydrate=MIB` where the
+    /// restore was given it and nothing more where not; the undo still
+    /// finds it by its first arguments.
+    ///
+    /// Mutants: `--hydrate` passed with no restore's; the rate dropped;
+    /// `--hydrate MIB` as two words (which the daemon takes for no
+    /// value).
+    #[test]
+    fn the_serve_of_a_restore_passes_hydrate_as_given() {
+        let mut setup = Setup {
+            skyzfsd: "skyzfsd".into(),
+            launcher: "/l".into(),
+            tool: "/t".into(),
+            tool_ids: (64000, 64001),
+            endpoint: "http://e".into(),
+            bucket: "b".into(),
+            source: "pg".into(),
+            clone: "c".into(),
+            run_dir: "/run/s".into(),
+            work: PathBuf::from("/w/r1"),
+            hydrate: None,
+        };
+        let line = |setup: &Setup| {
+            serve_args(setup)
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(line(&setup), "serve --dir /w/r1/vol --run-dir /run/s");
+        setup.hydrate = Some(None);
+        assert_eq!(
+            line(&setup),
+            "serve --dir /w/r1/vol --run-dir /run/s --hydrate"
+        );
+        setup.hydrate = Some(Some(64));
+        assert_eq!(
+            line(&setup),
+            "serve --dir /w/r1/vol --run-dir /run/s --hydrate=64"
+        );
+        let mut cmdline = b"skyzfsd\0".to_vec();
+        for arg in serve_args(&setup) {
+            use std::os::unix::ffi::OsStrExt as _;
+            cmdline.extend_from_slice(arg.as_bytes());
+            cmdline.push(0);
+        }
+        assert!(serves(&cmdline, Path::new("/w/r1/vol")));
+    }
+
     /// The undo's readings: the pools with their GUIDs, the serve of the
     /// work directory's volume by its arguments, and the mounts in the
     /// work directory.
@@ -3377,6 +3448,7 @@ mod tests {
             clone: "c".into(),
             run_dir: "/run/skyzfsd".into(),
             work: PathBuf::from("/w"),
+            hydrate: None,
         };
         System::new(host, setup, Limits::default(), None, Box::new(|_| {}))
     }
@@ -3545,6 +3617,7 @@ mod tests {
             clone: "c".into(),
             run_dir: "/run/skyzfsd".into(),
             work,
+            hydrate: None,
         };
         let mut host = crate::host::fake::Fake::default();
         let given = [
