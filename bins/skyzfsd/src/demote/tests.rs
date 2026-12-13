@@ -192,6 +192,7 @@ impl Setup {
                 dirty_data_max: dirty,
                 kill_at: None,
                 plants: Vec::new(),
+                dry_run: false,
             },
             keep,
             kernel: Kernel::default(),
@@ -515,6 +516,105 @@ fn a_volume_not_known_to_be_uploaded_or_with_no_place_is_refused() {
         ..setup.demoting.clone()
     };
     refused(&mut setup, &demoting, Exit::Error, "zfs_dirty_data_max");
+}
+
+/// `--dry-run` (M3.9's preparation): where the demotion would succeed,
+/// unbounded and bounded, the line it would print with "would demote",
+/// a line that nothing was changed, exit 0, and every file as it was;
+/// the demotion run after it prints the same line with "demoted". A
+/// refusal is said as the demotion says it and ends with 2 (5, 4 and 2
+/// alike), nothing changed; where it cannot tell, 1.
+///
+/// Mutants: the dry run demotes all the same; a refusal's own status
+/// passed on.
+#[test]
+fn a_dry_run_says_what_a_demotion_would_do_and_changes_nothing() {
+    let dry = |setup: &Setup| Demoting {
+        dry_run: true,
+        ..setup.demoting.clone()
+    };
+    for bounded in [false, true] {
+        let mut setup = Setup::new(false);
+        let bound =
+            bounded.then(|| skyzfs_local::inplace::bound::least(SIZE_MIB << 20, 1 << 20).total());
+        let demoting = Demoting {
+            bound,
+            ..dry(&setup)
+        };
+        let before = setup.files();
+        let output = setup.run_with(&demoting, None, Mutants::default());
+        assert_eq!(output.exit, Exit::Done, "{output:?}");
+        assert!(setup.files() == before, "the dry run changed a file");
+        let (line, rest) = output.out.split_once('\n').expect("two lines");
+        assert_eq!(rest, "dry run: every check passed; nothing was changed\n");
+        let said = line.strip_prefix("would demote to cache: ").expect(line);
+        assert_eq!(setup.volume_file().policy, Policy::Complete);
+        let real = Demoting {
+            dry_run: false,
+            ..demoting.clone()
+        };
+        let demoted = setup.run_with(&real, None, Mutants::default());
+        assert_eq!(demoted.exit, Exit::Done, "{demoted:?}");
+        assert_eq!(demoted.out, format!("demoted to cache: {said}\n"));
+        assert_eq!(said.contains(", bound "), bounded, "{said}");
+        // The mutant demotes.
+        let mut planted = Setup::new(false);
+        let demoting = Demoting {
+            bound,
+            ..dry(&planted)
+        };
+        planted.run_with(&demoting, None, Mutants(Mutants::DRY_RUN_RUNS));
+        assert_eq!(planted.volume_file().policy, Policy::Cache, "the mutant");
+    }
+
+    // Refusals: held (5), failed (4), not a committed cut's head (2).
+    let mut held = Setup::new(false);
+    held.attached(DeviceState::Live);
+    let mut failed = Setup::new(false);
+    std::fs::write(failed.demoting.volume.dir.join(MARKER_NAME), b"").expect("marked");
+    let mut unnamed = Setup::new(false);
+    unnamed.looked.row = None;
+    for (setup, would, says) in [
+        (&mut held, Exit::RefusedHeld, "a server is live"),
+        (&mut failed, Exit::RefusedFailed, "marked failed"),
+        (&mut unnamed, Exit::Usage, "head has no row"),
+    ] {
+        let demoting = dry(setup);
+        let before = setup.files();
+        let output = setup.run_with(&demoting, None, Mutants::default());
+        assert_eq!(output.exit, Exit::Usage, "{says}: {output:?}");
+        assert!(output.err.contains(says), "{says}: {output:?}");
+        assert!(
+            output.err.contains(&format!(
+                "dry run: a demotion would be refused (it would exit {}); nothing was changed",
+                would.status()
+            )),
+            "{output:?}"
+        );
+        assert!(output.out.is_empty(), "{output:?}");
+        assert!(setup.files() == before, "{says}: a file changed");
+        let planted = setup.run_with(&demoting, None, Mutants(Mutants::DRY_RUN_KEEPS_STATUS));
+        assert_eq!(
+            planted.exit == Exit::Usage,
+            would == Exit::Usage,
+            "the mutant: {planted:?}"
+        );
+    }
+
+    // It cannot tell: no place in object storage.
+    let mut setup = Setup::new(false);
+    std::fs::remove_file(setup.demoting.volume.dir.join("remote")).expect("removed");
+    let demoting = dry(&setup);
+    let before = setup.files();
+    let output = setup.run_with(&demoting, None, Mutants::default());
+    assert_eq!(output.exit, Exit::Error, "{output:?}");
+    assert!(
+        output
+            .err
+            .contains("dry run: could not tell whether a demotion would succeed"),
+        "{output:?}"
+    );
+    assert!(setup.files() == before, "a file changed");
 }
 
 /// Cut off after each step: exit 1 and the step named; before the
