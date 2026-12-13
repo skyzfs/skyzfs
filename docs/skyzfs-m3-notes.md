@@ -747,12 +747,12 @@ After step 8 and before M3.9 begins: the stop's operator exit (Q8), a package of
 
 | | Ubuntu 26.04 | Ubuntu 24.04 | 26.04 arm64 |
 |---|---|---|---|
-| floor (bytes) | 5028970496 | 5028970496 | 5016387584 |
-| least bound (bytes) | 5298675712 | 5298675712 | 5286092800 |
-| overshoot after the work (bytes) | 95440896 | 101093376 | 87691264 |
+| floor (bytes) | 5028970496 | 4940890112 | 5016387584 |
+| least bound (bytes) | 5298675712 | 5210595328 | 5286092800 |
+| overshoot after the work (bytes) | 153325568 | 155836416 | 151203840 |
 | `cache_hold` | none | none | none |
 
-The state counted on 26.04 was 221184 bytes: `present.map` 147456 + `intent.map` 8192 + 64 KiB for the small files; `cache_reserve` equalled the floor. The rig's work ends 1.27 to 1.46 times over the bound, which is why `count` treats an overshoot of 0 as the rig's own error. `cache_fs_free` reads 0 until step 3's timer; it is not judged.
+The state counted on 26.04 was 221184 bytes: `present.map` 147456 + `intent.map` 8192 + 64 KiB for the small files; `cache_reserve` equalled the floor. The rig's work ends 1.47 to 1.49 times over the bound, which is why `count` treats an overshoot of 0 as the rig's own error. `cache_fs_free` reads 0 until step 3's timer; it is not judged.
 
 ## M3.8 Q8: the operator exit of the stop (plan, coding, 2026-12-12; revised after the review's vet, commit comment 214912232 on cc5d80fb, and its re-vet, comment 214913168 on cee379cf; for the lead's vet before code)
 
