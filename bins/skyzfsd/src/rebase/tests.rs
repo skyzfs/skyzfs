@@ -48,6 +48,12 @@ const SHAPE: Shape = Shape {
 #[derive(Default)]
 struct Kernel {
     devices: BTreeMap<u32, DeviceInfo>,
+    /// Whether a delete is done: only for a `skyzfsd detach` before the
+    /// rebase, which deletes nothing.
+    deletes: bool,
+    /// Devices that someone has open: deleted, they stay, dead, under
+    /// their number.
+    held: Vec<u32>,
 }
 
 impl Control for Kernel {
@@ -64,8 +70,18 @@ impl Control for Kernel {
         Err(AddError::Other(io::Error::other("not in these tests")))
     }
     fn disown(&mut self, _number: u32) {}
-    fn delete(&mut self, _number: u32) -> io::Result<()> {
-        Err(io::Error::other("rebase deletes nothing"))
+    fn delete(&mut self, number: u32) -> io::Result<()> {
+        if !self.deletes {
+            return Err(io::Error::other("rebase deletes nothing"));
+        }
+        if self.held.contains(&number) {
+            if let Some(device) = self.devices.get_mut(&number) {
+                device.state = DeviceState::Dead;
+            }
+        } else {
+            self.devices.remove(&number);
+        }
+        Ok(())
     }
     fn begin_recovery(&mut self, _number: u32) -> io::Result<()> {
         Err(io::Error::other("not in these tests"))
@@ -526,6 +542,84 @@ fn a_device_under_the_recorded_number_is_refused_with_5() {
         let output = setup.run_with(&setup.rebasing(Some(HEAD), true), None, planted);
         assert_eq!(output.exit, Exit::Done, "{state:?}: {output:?}");
     }
+}
+
+/// `skyzfsd detach` on the device, then nothing more deleted.
+fn detach(setup: &mut Setup) -> Output {
+    setup.kernel.deletes = true;
+    let output = crate::commands::detach(&setup.volume, true, &mut setup.kernel, BOOT);
+    setup.kernel.deletes = false;
+    output
+}
+
+/// Q8: a detach that exits 6 (the device deleted, and held open by a
+/// pool that was not exported) says what it said before, and leaves
+/// the device under the recorded number, so a rebase then refuses with
+/// 5 and changes nothing (the `b_deleted` pin of the kernel run). The
+/// defect that does not look discards under the held device; the
+/// record dropped at the detach, as before the fix, is caught by
+/// `a_detach_that_says_held_keeps_the_record_until_the_device_is_gone`
+/// in `skyzfs-ublk`.
+#[test]
+fn a_rebase_after_a_detach_that_exited_6_is_refused_with_5() {
+    let mut setup = Setup::new(false).attached(DeviceState::Waiting);
+    setup.kernel.held.push(4);
+    let detached = detach(&mut setup);
+    assert_eq!(detached.exit, Exit::DeletedHeld);
+    assert_eq!(detached.exit.status(), 6);
+    assert_eq!(detached.out, "");
+    assert_eq!(
+        detached.err,
+        "skyzfsd: deleted /dev/ublkb4; something still holds it open, and it keeps its number \
+         until that lets go (a pool that was not exported stays suspended)\n"
+    );
+    assert_eq!(
+        setup.kernel.devices.get(&4).map(|d| d.state),
+        Some(DeviceState::Dead)
+    );
+    for yes in [false, true] {
+        let rebasing = setup.rebasing(Some(HEAD), yes);
+        refused(
+            &mut setup,
+            &rebasing,
+            Exit::RefusedHeld,
+            "device 4 is still under this boot's recorded number (deleted, and held open by a \
+             pool that was not exported?)",
+        );
+    }
+    let planted = Mutants(Mutants::DEVICE_NOT_CHECKED);
+    let output = setup.run_with(&setup.rebasing(Some(HEAD), true), None, planted);
+    assert_eq!(output.exit, Exit::Done, "the defect: {output:?}");
+}
+
+/// A detach that exits 0 leaves no record, and a rebase then is not
+/// refused for the device: the device nobody held, and the held one
+/// once its holder let go and a detach found it gone.
+#[test]
+fn a_rebase_after_a_detach_that_exited_0_is_not_refused_for_the_device() {
+    // Nobody held it.
+    let mut setup = Setup::new(false).attached(DeviceState::Waiting);
+    let detached = detach(&mut setup);
+    assert_eq!(detached.exit, Exit::Done, "{detached:?}");
+    assert_eq!(detached.out, "deleted /dev/ublkb4\n");
+    assert_eq!(setup.records().attachment().expect("read"), None);
+    assert_eq!(setup.approve().exit, Exit::Done);
+
+    // Held at the first detach (6), then let go: the next detach finds
+    // nothing under the number (0) and removes the record.
+    let mut setup = Setup::new(false).attached(DeviceState::Waiting);
+    setup.kernel.held.push(4);
+    assert_eq!(detach(&mut setup).exit, Exit::DeletedHeld);
+    setup.kernel.held.clear();
+    setup.kernel.devices.remove(&4);
+    let detached = detach(&mut setup);
+    assert_eq!(detached.exit, Exit::Done, "{detached:?}");
+    assert!(
+        detached.out.starts_with("nothing to detach"),
+        "{detached:?}"
+    );
+    assert_eq!(setup.records().attachment().expect("read"), None);
+    assert_eq!(setup.approve().exit, Exit::Done);
 }
 
 /// A daemon holds the volume: 5 after 2 s, nothing changed.
