@@ -83,10 +83,15 @@ is "a name inside another is not offered" \
 # not taken from the wait's start shows), and each sleep moves it on by
 # TICK s; it moves nowhere else. Bash's own SECONDS counts whole seconds of
 # the wall clock, so a wait that read the word at once could still say 1 s
-# where a second began between its start and its read.
+# where a second began between its start and its read. Past the 100th
+# sleep the clock jumps on by 10^6 s, past any limit: a wait or poll that
+# would never end on TICK 0 ends there, and fails, instead of hanging.
 fake_clock() { # TICK
-    unset SECONDS; SECONDS=1000
-    eval "sleep() { SECONDS=\$((SECONDS + $1)); }"
+    unset SECONDS; SECONDS=1000; FAKE_SLEEPS=0
+    eval "sleep() {
+        FAKE_SLEEPS=\$((FAKE_SLEEPS + 1))
+        if [ \"\$FAKE_SLEEPS\" -gt 100 ]; then SECONDS=\$((SECONDS + 1000000)); else SECONDS=\$((SECONDS + $1)); fi
+    }"
 }
 mkdir -p "$T/w"
 cat > "$T/w/skyzfsd" <<EOF

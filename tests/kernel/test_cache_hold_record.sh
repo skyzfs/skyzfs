@@ -279,13 +279,16 @@ is "... and no date(1) in the courses" "$(grep -c '\bdate\b *+' "$SCRIPT")" 0
 # cache_past_bound PAST from the PAST_FROMth read on. CLOCK says how the
 # watch's time goes:
 #   real    bash's SECONDS and a real sleep, as in a course;
-#   writer  the same, but each of the watch's sleeps lasts until the
-#           writer has ended, 30 s at most: the writer's DOWN_S deadline
-#           and the watch's DOWN_S for the store's return fall on the same
-#           second, and which of them a run saw first was the scheduler's
-#           choice. A writer that has not ended 30 s on (one not given
-#           DOWN_S as its deadline) still meets the store's return, before
-#           WORK_S;
+#   writer  the same, but a sleep of the watch after which its next look
+#           would count DOWN_S lasts until the writer has ended, 30 s at
+#           most: the writer's DOWN_S deadline and the watch's DOWN_S for
+#           the store's return fall on the same second, and which of them
+#           a run saw first was the scheduler's choice. Every sleep before
+#           that is a real one, so a store brought back before DOWN_S is
+#           still seen, and none ends in the last 0.1 s of a second, so the
+#           watch's next look counts the second the sleep counted. A
+#           writer that has not ended 30 s on (one not given DOWN_S as its
+#           deadline) still meets the store's return, before WORK_S;
 #   fake    SECONDS a plain variable that only the watch's sleeps move on,
 #           1 s each, and the writer's never: a writer can end only by its
 #           files or by a hold, never by its deadline. Bash's SECONDS
@@ -319,8 +322,11 @@ EOF2
         case ${9:-real} in
         real) ;;
         writer)
-            sleep() {
+            sleep() { # t0 is ch_work's
                 local i
+                command sleep "$@"
+                while [ "${EPOCHREALTIME#*[^0-9]}" -ge 900000 ]; do command sleep 0.02; done
+                [ $((SECONDS - t0)) -ge "$CH_DOWN_S" ] || return 0
                 for ((i = 0; i < 300; i++)); do kill -0 "$WRITER" 2>/dev/null || return 0; command sleep 0.1; done
             } ;;
         fake)
