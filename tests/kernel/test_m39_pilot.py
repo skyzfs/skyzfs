@@ -50,7 +50,7 @@ class Figures(unittest.TestCase):
     def test_an_empty_out_reads_not_reached_and_never_a_number(self):
         rows = self.rows()
         self.assertEqual(self.find(rows, '1 machine')[1], 'ERROR')
-        for p in ('2 seed', '3 tpcb', '7 mount', '6 hold at depth 256', '6 hold at depth 64',
+        for p in ('2 seed', '3 tpcb', '7 mount', '6 hold',
                   '4 hydration hyd32', '4 hydration hydmax'):
             self.assertEqual(self.find(rows, p)[1], 'NOT REACHED', p)
 
@@ -89,32 +89,49 @@ class Figures(unittest.TestCase):
         self.assertEqual(self.find(rows, '3 tpcb tps')[1], '1000')
         self.assertEqual(self.find(rows, '3 tpcb write rate')[1], '50.0')
 
-    def hold(self, depth, held, past):
-        d = os.path.join(self.out, f'hold-{depth}')
-        tsv(os.path.join(d, 'leg.tsv'), {'depth': depth, 'pg_start_ms': 0, 'down_ms': 10000, 'up_ms': 20000,
-                                         'pgbench_rc': 0})
+    def hold(self, label, depth, held, past, held_max=9, kind='warm', depth_status=None):
+        d = os.path.join(self.out, f'hold-{label}')
+        tsv(os.path.join(d, 'leg.tsv'), {'kind': kind, 'depth': depth, 'bound': 8 << 30,
+                                         'depth_status': depth_status or depth,
+                                         'depth_ok': 1 if (depth_status or depth) == depth else 0,
+                                         'warm': 'settled', 'warm_s': 120, 'warm_rounds': 2,
+                                         'pg_start_ms': 0, 'down_ms': 10000, 'up_ms': 20000, 'pgbench_rc': 0})
         polls(os.path.join(d, 'polls.jsonl'), [
             {'ms': 0, 's': {'cache_writes_held_max': '0', 'cache_past_bound': '0', 'held_max': '3',
                             'depth': str(depth), 'cache_held_oldest_ms': '0'}},
-            {'ms': 1, 's': {'cache_writes_held_max': str(held), 'cache_past_bound': str(past), 'held_max': '9',
-                            'depth': str(depth), 'cache_held_oldest_ms': '700', 'cache_held_longest_ms': '900',
-                            'cache_fetching_bytes_max': '4096'}},
-            {'ms': 2, 's': {'cache_writes_held_max': str(held), 'cache_past_bound': str(past), 'held_max': '9',
-                            'depth': str(depth), 'cache_held_oldest_ms': '0', 'cache_held_longest_ms': '900',
-                            'cache_fetching_bytes_max': '4096'}},
+            {'ms': 1, 's': {'cache_writes_held_max': str(held), 'cache_past_bound': str(past),
+                            'held_max': str(held_max), 'depth': str(depth), 'cache_held_oldest_ms': '700',
+                            'cache_held_longest_ms': '900', 'cache_fetching_bytes_max': '4096'}},
+            {'ms': 2, 's': {'cache_writes_held_max': str(held), 'cache_past_bound': str(past),
+                            'held_max': str(held_max), 'depth': str(depth), 'cache_held_oldest_ms': '0',
+                            'cache_held_longest_ms': '900', 'cache_fetching_bytes_max': '4096'}},
         ])
         write(os.path.join(d, 'hold.pgbench'), 'progress: 5.0 s, 100.0 tps\nprogress: 15.0 s, 0.0 tps\n'
               'progress: 20.0 s, 50.0 tps\nprogress: 25.0 s, 90.0 tps\ntps = 60.0 (without initial connection time)\n')
 
-    def test_both_zero_is_hold_not_reached_never_a_pass(self):
-        self.hold(256, 0, 0)
-        self.hold(64, 2, 1)
+    def test_hold_verdicts(self):
+        self.hold('info', 256, 0, 0, kind='info')
+        self.hold('warm-64', 64, 2, 1)
+        self.hold('warm-256', 256, 0, 0)
+        self.hold('warm-128', 128, 5, 0, held_max=128)
+        self.hold('warm-32', 32, 5, 0, depth_status=256)
         rows = self.rows()
-        self.assertIn('hold not reached', self.find(rows, '6 depth 256: hold')[0])
-        self.assertIn('hold reached', self.find(rows, '6 depth 64: hold')[0])
-        self.assertEqual(self.find(rows, '6 depth 64: hold')[1], 'held_max 9 of depth 64')
-        self.assertEqual(self.find(rows, '6 depth 64: oldest hold')[1], '700 / 900')
-        self.assertIn('min 0, mean 25, 1 of 2 intervals at 0 tps', self.find(rows, '6 depth 64: tpcb')[3])
+        self.assertEqual(self.find(rows, '6 hold info')[1], 'INFO')
+        self.assertEqual(self.find(rows, '6 hold warm-64')[1], 'PASS')
+        # both 0: the case was not reached, never a pass
+        self.assertEqual(self.find(rows, '6 hold warm-256')[1], 'ERROR case not reached')
+        self.assertEqual(self.find(rows, '6 hold warm-128')[1], 'FAILED held_max reached the depth')
+        self.assertEqual(self.find(rows, '6 hold warm-32')[1], 'ERROR wrong depth')
+        how = self.find(rows, '6 hold warm-64')[3]
+        self.assertIn('store-down tps mean 25, min 0, 1/2 at 0', how)
+        self.assertIn('oldest hold ms (seen / longest) 700 / 900', how)
+        self.assertIn('warm-up settled in 120 s (2 rounds)', how)
+
+    def test_hold_table(self):
+        self.hold('warm-64', 64, 2, 1)
+        md = '\n'.join(mp.hold_table(self.out))
+        self.assertIn('| warm-64 | 8589934592 (8.00 GiB) | 64 / 64 | settled', md)
+        self.assertTrue(md.rstrip().endswith('| PASS |'))
 
     def test_mount_time_and_steps(self):
         d = os.path.join(self.out, 'm10a')

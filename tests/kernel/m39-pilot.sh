@@ -18,13 +18,12 @@
 #  7. mount time: `skyzfs-agent restore` (the product restore path:
 #     clone, GUID tool, import, mount) of that snapshot on a cold cache,
 #     at a 10 ms origin and at 0 ms, M39_MOUNT_REPS times each (mNNx/);
-#  6. the held-write figures: a cache volume of the source's head
-#     (`create --cache-of-head --bound`, the least bound at the stock
-#     zfs_dirty_data_max plus M39_HOLD_EXTRA_MB), served --depth 256 and
-#     then, the daemon restarted, --depth 64; each: the pool imported,
-#     `zpool scrub -w` (every block fetched), tpcb for M39_HOLD_UP_S with
-#     the store up, M39_OUTAGE_S with it stopped, M39_HOLD_BACK_S after
-#     (hold-256/, hold-64/);
+#  6. the held-write figures under tpcb with the store stopped, on cache
+#     volumes of the source's head (`create --cache-of-head --bound`):
+#     one at the least bound, depth 256, no warm-up (hold-info/, not
+#     judged), and one at M39_HOLD_BOUND_GB served at each depth of
+#     M39_HOLD_DEPTHS with a warm-up and `skyzfsd detach` between
+#     (hold-warm-DEPTH/); hold() says how;
 #  4. hydration at a 10 ms origin: a restore with --hydrate (the rate not
 #     given) for M39_HYD_DEFAULT_S, and one with --hydrate=4096 until it
 #     promotes or M39_HYD_MAX_S (hyd32/, hydmax/);
@@ -75,12 +74,16 @@ HYD_FALLBACK_GB=${M39_HYD_FALLBACK_GB:-16}
 GUARD_GB=${M39_GUARD_GB:-6}
 # Lists separated by commas or spaces (the workflow's env input has no
 # spaces in a value).
-HOLD_DEPTHS=${M39_HOLD_DEPTHS:-256 64}
+HOLD_DEPTHS=${M39_HOLD_DEPTHS:-64 256}
 HOLD_DEPTHS=${HOLD_DEPTHS//,/ }
 HOLD_UP_S=${M39_HOLD_UP_S:-120}
 OUTAGE_S=${M39_OUTAGE_S:-600}
 HOLD_BACK_S=${M39_HOLD_BACK_S:-120}
-HOLD_EXTRA_MB=${M39_HOLD_EXTRA_MB:-0}
+HOLD_BOUND_GB=${M39_HOLD_BOUND_GB:-8}
+HOLD_INFO=${M39_HOLD_INFO:-1}
+WARM_ROUND_S=${M39_WARM_ROUND_S:-60}
+WARM_MAX_S=${M39_WARM_MAX_S:-1200}
+WARM_FETCHES=${M39_WARM_FETCHES:-10}
 LEASE_TTL_S=${M39_LEASE_TTL_S:-1200}
 SEED_LIMIT_S=${M39_SEED_LIMIT_S:-3600}
 # MinIO's data directory, for `minio.sh usage` (empty: not read).
@@ -88,7 +91,8 @@ MINIO_DIR=${M39_MINIO_DIR:-}
 PHASES=${M39_PHASES:-seed tpcb publish mount hold hydrate}
 PHASES=${PHASES//,/ }
 for v in SIZE_GB SCALE CLIENTS JOBS TPCB_S MOUNT_REPS HYD_DEFAULT_S HYD_MAX_S HYD_FALLBACK_GB GUARD_GB \
-    HOLD_UP_S OUTAGE_S HOLD_BACK_S HOLD_EXTRA_MB LEASE_TTL_S SEED_LIMIT_S; do
+    HOLD_UP_S OUTAGE_S HOLD_BACK_S HOLD_BOUND_GB HOLD_INFO WARM_ROUND_S WARM_MAX_S WARM_FETCHES LEASE_TTL_S \
+    SEED_LIMIT_S; do
     [[ ${!v} =~ ^[0-9]+$ ]] || { echo "$v is a whole number: '${!v}'" >&2; exit 64; }
 done
 for v in $HOLD_DEPTHS; do [[ $v =~ ^[1-9][0-9]*$ ]] || { echo "M39_HOLD_DEPTHS: '$v'" >&2; exit 64; }; done
@@ -587,8 +591,22 @@ hyd_leg() {
 }
 
 # ----------------------------------------------------------------- hold
+# The held-write figures (figure 6), each run a cache volume of the
+# source's head (`create --cache-of-head --bound`) made just before it:
+# - info (M39_HOLD_INFO=1): the least bound, depth 256, no warm-up: the
+#   first pilot's stall (reads of blocks evicted before the outage wait
+#   for the store), recorded and not judged;
+# - warm: the bound M39_HOLD_BOUND_GB (at least the least), one volume
+#   served at each depth of M39_HOLD_DEPTHS in turn, the daemon stopped
+#   and the device deleted (`skyzfsd detach`) between, each with a
+#   warm-up: tpcb with the store up in rounds of M39_WARM_ROUND_S until
+#   a round evicts nothing and fetches at most M39_WARM_FETCHES, up to
+#   M39_WARM_MAX_S (warm.tsv).
+# Then each run: tpcb for M39_HOLD_UP_S with the store up, M39_OUTAGE_S
+# with it stopped, M39_HOLD_BACK_S after. A serve whose status does not
+# say the depth asked ends its run (depth_ok 0 in leg.tsv).
 hold() {
-    local cvol=$WORK/m39-cvol d=$OUT/hold rc=0 least bound depth
+    local d=$OUT/hold rc=0 least bound depth
     mkdir -p "$d"
     store_delay 0 > /dev/null 2>&1 || true
     rm -rf -- "$WORK/m39-probe"
@@ -598,36 +616,86 @@ hold() {
     rm -rf -- "$WORK/m39-probe"
     least=$(tr -s ' \t\n' ' ' < "$d/probe.out" | sed -n 's/.*Give --bound \([0-9][0-9]*\) or more.*/\1/p' | head -n 1)
     [ -n "$least" ] || { phase_fail hold "the probe (rc $rc) named no least bound: $(tail -n 2 "$d/probe.out")"; return 1; }
-    bound=$((least + (HOLD_EXTRA_MB << 20)))
-    printf '%s\t%s\n' least "$least" bound "$bound" dirty_data_max "$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)" \
+    bound=$((HOLD_BOUND_GB << 30))
+    [ "$bound" -ge "$least" ] || bound=$least
+    printf '%s\t%s\n' least "$least" warm_bound "$bound" dirty_data_max "$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)" \
         > "$d/bound.tsv"
-    lim 180 "$SKYZFSD" create --dir "$cvol" --size $((SIZE_GB << 30)) --run-dir "$RUN" \
-        --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume m39-src --cache-of-head --bound "$bound" \
-        > "$d/create.out" 2>&1 || { phase_fail hold "create --cache-of-head --bound $bound: $(tail -n 2 "$d/create.out")"; return 1; }
+    if [ "$HOLD_INFO" = 1 ]; then
+        hold_volume info "$least" || true
+        hold_leg info 256 "$WORK/m39-cv-info" "$least" "$least" 0 || true
+    fi
+    hold_volume warm "$bound" || return 1
     for depth in $HOLD_DEPTHS; do
-        hold_leg "$depth" "$cvol" "$least" "$bound" || true
+        hold_leg "warm-$depth" "$depth" "$WORK/m39-cv-warm" "$least" "$bound" 1 || true
     done
 }
-# DEPTH CVOL LEAST BOUND
+# KIND BOUND: the cache volume WORK/m39-cv-KIND of the source's head now.
+hold_volume() {
+    rm -rf -- "${WORK:?}/m39-cv-$1"
+    lim 180 "$SKYZFSD" create --dir "$WORK/m39-cv-$1" --size $((SIZE_GB << 30)) --run-dir "$RUN" \
+        --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume m39-src --cache-of-head --bound "$2" \
+        > "$OUT/hold/create-$1.out" 2>&1 \
+        || { phase_fail "hold-$1" "create --cache-of-head --bound $2: $(tail -n 2 "$OUT/hold/create-$1.out")"; return 1; }
+}
+# VOL KEY: one key of a status of VOL, or nothing.
+skey() {
+    local st
+    st=$(status "$1" "$RUN" 2> /dev/null) || st=""
+    sget "$2" "$st"
+}
+# LABEL VOL DIR: tpcb with the store up in rounds until a round evicts
+# nothing and fetches at most WARM_FETCHES (warm.tsv); `settled` or
+# `not-settled` in DIR/leg.tsv.
+warm_up() {
+    local vol=$2 d=$3 n=0 t0=$SECONDS e0 f0 e1 f1 res=not-settled
+    printf 'round\tseconds\tevicted\tfetches\tpresent_blocks\tused_image\ttps\n' > "$d/warm.tsv"
+    e0=$(skey "$vol" cache_evicted); f0=$(skey "$vol" cache_fetches)
+    while [ $((SECONDS - t0)) -lt "$WARM_MAX_S" ]; do
+        n=$((n + 1))
+        pgb "$d/warm-$n" "$WARM_ROUND_S" 10 || log "$1: the warm-up's round $n ended $?"
+        e1=$(skey "$vol" cache_evicted); f1=$(skey "$vol" cache_fetches)
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" $((SECONDS - t0)) "$e1" "$f1" "$(skey "$vol" cache_present_blocks)" \
+            "$(skey "$vol" cache_used_image)" "$(sed -n 's/^tps = \([0-9.]*\) (without.*/\1/p' "$d/warm-$n.pgbench")" \
+            >> "$d/warm.tsv"
+        if [[ $e0$e1$f0$f1 =~ ^[0-9]+$ ]] && [ "$e1" = "$e0" ] && [ $((f1 - f0)) -le "$WARM_FETCHES" ]; then
+            res=settled; break
+        fi
+        e0=$e1; f0=$f1
+    done
+    printf 'warm\t%s\nwarm_s\t%s\nwarm_rounds\t%s\n' "$res" $((SECONDS - t0)) "$n" >> "$d/leg.tsv"
+}
+# LABEL DEPTH CVOL LEAST BOUND WARM
 hold_leg() {
-    local depth=$1 cvol=$2 d=$OUT/hold-$1 pgpid rc=0 _i t0 xrc
+    local label=$1 depth=$2 cvol=$3 d=$OUT/hold-$1 pgpid rc=0 _i t0 xrc got
     mkdir -p "$d"
-    printf '%s\t%s\n' depth "$depth" least "$3" bound "$4" clients "$CLIENTS" \
+    printf '%s\t%s\n' kind "${label%%-*}" depth "$depth" least "$4" bound "$5" clients "$CLIENTS" \
         dirty_data_max "$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)" > "$d/leg.tsv"
-    serve_up "hold-$depth" "$cvol" --depth "$depth" --lease-ttl-s "$LEASE_TTL_S" \
-        || { phase_fail "hold-$depth" "serve: $(tail -n 2 "$OUT/serve-hold-$depth.err")"; return 1; }
+    serve_up "hold-$label" "$cvol" --depth "$depth" --lease-ttl-s "$LEASE_TTL_S" \
+        || { phase_fail "hold-$label" "serve: $(tail -n 2 "$OUT/serve-hold-$label.err")"; return 1; }
+    grep -o 'serving device [0-9]* ([a-z ]*)' "$OUT/serve-hold-$label.err" | head -n 1 \
+        | sed 's/^/device\t/' >> "$d/leg.tsv"
+    got=$(skey "$cvol" depth)
+    printf 'depth_status\t%s\n' "$got" >> "$d/leg.tsv"
+    if [ "$got" != "$depth" ]; then
+        printf 'depth_ok\t0\n' >> "$d/leg.tsv"
+        serve_down
+        lim 60 "$SKYZFSD" detach --dir "$cvol" --run-dir "$RUN" > "$d/detach.txt" 2>&1 || true
+        phase_fail "hold-$label" "serve --depth $depth: the status says depth '$got'"; return 1
+    fi
+    printf 'depth_ok\t1\n' >> "$d/leg.tsv"
     poll_start "$d/polls.jsonl" "$cvol" "$RUN" 2 "$cvol/home.img"
     devlinks m39
     if ! lim 600 zpool import -d "$WORK/m39-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
         poll_stop; serve_down
-        phase_fail "hold-$depth" "import: $(tail -n 2 "$d/import.txt")"; return 1
+        phase_fail "hold-$label" "import: $(tail -n 2 "$d/import.txt")"; return 1
     fi
     t0=$(now_ms)
-    lim 1800 zpool scrub -w m39 > "$d/scrub.txt" 2>&1 || log "hold $depth: the scrub ended $? or passed 1800 s"
+    lim 1800 zpool scrub -w m39 > "$d/scrub.txt" 2>&1 || log "hold $label: the scrub ended $? or passed 1800 s"
     printf 'scrub_ms\t%s\n' $(($(now_ms) - t0)) >> "$d/leg.tsv"
-    status "$cvol" "$RUN" > "$d/status-before.txt" 2>&1 || true
     PGDATA=$WORK/m39-pg/data
-    pg_start || { poll_stop; phase_fail "hold-$depth" "postgres did not start"; return 1; }
+    pg_start || { poll_stop; phase_fail "hold-$label" "postgres did not start"; return 1; }
+    if [ "$6" = 1 ]; then warm_up "$label" "$cvol" "$d"; else printf 'warm\tnone\n' >> "$d/leg.tsv"; fi
+    status "$cvol" "$RUN" > "$d/status-before.txt" 2>&1 || true
     printf 'pg_start_ms\t%s\n' "$(now_ms)" >> "$d/leg.tsv"
     pgb "$d/hold" $((HOLD_UP_S + OUTAGE_S + HOLD_BACK_S)) 5 &
     pgpid=$!
@@ -639,7 +707,7 @@ hold_leg() {
     store_up || log "MinIO did not answer 60 s after docker start"
     for _i in $(seq 1 $(((HOLD_BACK_S + 600) * 4))); do kill -0 "$pgpid" 2> /dev/null || break; sleep 0.25; done
     if kill -0 "$pgpid" 2> /dev/null; then
-        log "hold $depth: pgbench had not ended ${HOLD_BACK_S} + 600 s after the store came back"
+        log "hold $label: pgbench had not ended ${HOLD_BACK_S} + 600 s after the store came back"
         printf 'pgbench_overran\t1\n' >> "$d/leg.tsv"
         pkill -9 -f "$PGBENCH" || true
     fi
@@ -651,12 +719,18 @@ hold_leg() {
     status "$cvol" "$RUN" > "$d/status-after.txt" 2>&1 || true
     xrc=$(pool_export m39)
     printf 'export_rc\t%s\n' "$xrc" >> "$d/leg.tsv"
-    drain "$cvol" "$RUN" "$d/drain.txt" 600 || log "hold $depth: not drained in 600 s"
+    drain "$cvol" "$RUN" "$d/drain.txt" 600 || log "hold $label: not drained in 600 s"
     poll_stop
     serve_down
-    printf 'serve_rc\t%s\n' "$(cat "$OUT/serve-hold-$depth.rc")" >> "$d/leg.tsv"
-    dfline "after-hold-$depth"
-    [ "$xrc" = 0 ] || { phase_fail "hold-$depth" "the export ended $xrc"; return 1; }
+    printf 'serve_rc\t%s\n' "$(cat "$OUT/serve-hold-$label.rc")" >> "$d/leg.tsv"
+    # The device is kept by a SIGTERM and a later serve would take it
+    # over at its own depth: delete it.
+    rc=0
+    lim 60 "$SKYZFSD" detach --dir "$cvol" --run-dir "$RUN" > "$d/detach.txt" 2>&1 || rc=$?
+    printf 'detach_rc\t%s\n' "$rc" >> "$d/leg.tsv"
+    dfline "after-hold-$label"
+    [ "$xrc" = 0 ] || { phase_fail "hold-$label" "the export ended $xrc"; return 1; }
+    [ "$rc" = 0 ] || { phase_fail "hold-$label" "skyzfsd detach ended $rc: $(tail -n 2 "$d/detach.txt")"; return 1; }
 }
 
 # ---------------------------------------------------------------- cleanup

@@ -371,54 +371,91 @@ def fig_hydrate(out):
     return rows
 
 
-def fig_hold(out):
-    rows = []
-    for depth in ('256', '64'):
-        d = os.path.join(out, f'hold-{depth}')
+HOLD_COLS = ('run', 'bound', 'depth asked / status', 'warm-up', 'store-down tps', 'writes_held_max',
+             'past_bound', 'held_max', 'oldest hold ms (seen / longest)', 'fetching_bytes_max', 'verdict')
+
+
+def hold_verdict(kind, depth, depth_ok, wh, pb, hm):
+    """The run's word: INFO for the least bound with no warm-up; ERROR
+    for a serve at another depth than asked, or a status never read, or
+    no hold reached ("case not reached", never a pass); FAILED where
+    held_max reached the depth (every tag taken: the pin held_max <
+    depth); PASS otherwise."""
+    if kind == 'info':
+        return 'INFO'
+    if depth_ok != '1':
+        return 'ERROR wrong depth'
+    if wh is None or pb is None or hm is None:
+        return 'ERROR no status read'
+    if wh == 0 and pb == 0:
+        return 'ERROR case not reached'
+    if depth is not None and hm >= depth:
+        return 'FAILED held_max reached the depth'
+    return 'PASS'
+
+
+def hold_runs(out):
+    """One dict a run of figure 6 (the directories hold-LABEL)."""
+    runs = []
+    names = sorted(x for x in os.listdir(out) if x.startswith('hold-')) if os.path.isdir(out) else []
+    for name in names:
+        d = os.path.join(out, name)
         leg = read_tsv(os.path.join(d, 'leg.tsv'))
         if not leg:
-            rows.append((f'6 hold at depth {depth}', 'NOT REACHED', '', 'no such leg (see phase-errors.tsv)'))
             continue
         polls = read_polls(os.path.join(d, 'polls.jsonl'))
+        depth = num(leg.get('depth'))
         wh = last_num(polls, 'cache_writes_held_max')
         pb = last_num(polls, 'cache_past_bound')
         hm = last_num(polls, 'held_max')
-        dep = last_num(polls, 'depth')
-        old = max_num(polls, 'cache_held_oldest_ms')
-        longest = last_num(polls, 'cache_held_longest_ms')
-        fbm = last_num(polls, 'cache_fetching_bytes_max')
-        omax = last_num(polls, 'cache_overshoot_max')
         pg = pgbench(os.path.join(d, 'hold.pgbench'))
-        down, up = num(leg.get('down_ms')), num(leg.get('up_ms'))
-        outage = fmt((up - down) / 1000, 0) if None not in (down, up) else 'n/a'
-        reached = 'hold not reached' if (wh == 0 and pb == 0) else 'hold reached'
-        if wh is None or pb is None:
-            reached = 'no status read'
-        tps_out = None
-        t0 = num(leg.get('pg_start_ms'))
-        if pg and down is not None and t0 is not None:
-            lo, hi = (down - t0) / 1000, (up - t0) / 1000 if up else None
-            v = [tps for t, tps in pg['progress'] if t > lo and (hi is None or t <= hi)]
-            tps_out = (min(v), sum(v) / len(v), sum(1 for x in v if x == 0), len(v)) if v else None
-        how = (f"tpcb (-c {leg.get('clients')}) on the cache volume (create --cache-of-head --bound {leg.get('bound')}, "
-               f"least {leg.get('least')}), served --depth {depth}; the store stopped {outage} s; "
-               f"zfs_dirty_data_max {leg.get('dirty_data_max')}; daemon restarted between depths")
-        rows.append((f'6 depth {depth}: {reached}', f'held_max {fmt(hm)} of depth {fmt(dep)}', '', how))
-        rows.append((f'6 depth {depth}: cache_writes_held_max', fmt(wh), 'writes', 'status, a running most'))
-        rows.append((f'6 depth {depth}: cache_past_bound', fmt(pb), 'times', 'status, since the start'))
-        rows.append((f'6 depth {depth}: oldest hold', f'{fmt(old)} / {fmt(longest)}', 'ms',
-                     'the most cache_held_oldest_ms seen (looks 2 s apart) / cache_held_longest_ms at the end'))
-        rows.append((f'6 depth {depth}: cache_fetching_bytes_max', fmt(fbm), 'bytes', 'status, a running most'))
-        rows.append((f'6 depth {depth}: cache_overshoot_max', fmt(omax), 'bytes', 'status'))
-        if pg:
-            rows.append((f'6 depth {depth}: tpcb', fmt(pg['tps'], 0), 'tps',
-                         f"pgbench rc {leg.get('pgbench_rc')}, failed {fmt(pg['failed'])}, error lines "
-                         f"{len(pg['errors'])}; during the outage (5 s progress): "
-                         + (f'min {fmt(tps_out[0], 0)}, mean {fmt(tps_out[1], 0)}, {tps_out[2]} of {tps_out[3]} '
-                            f'intervals at 0 tps' if tps_out else 'n/a')))
-        rows.append((f'6 depth {depth}: pool after', leg.get('pool_state', 'n/a'), '',
-                     f"`zpool status -x`; serve ended {leg.get('serve_rc', '?')}; export {leg.get('export_rc', '?')}"))
-    return rows
+        down, up, t0 = num(leg.get('down_ms')), num(leg.get('up_ms')), num(leg.get('pg_start_ms'))
+        tps_out = 'n/a'
+        if pg and None not in (down, up, t0):
+            lo, hi = (down - t0) / 1000, (up - t0) / 1000
+            v = [tps for t, tps in pg['progress'] if lo < t <= hi]
+            if v:
+                tps_out = (f'mean {sum(v) / len(v):.0f}, min {min(v):.0f}, '
+                           f'{sum(1 for x in v if x == 0)}/{len(v)} at 0')
+        warm = leg.get('warm', 'n/a')
+        if leg.get('warm_s'):
+            warm += f" in {leg['warm_s']} s ({leg.get('warm_rounds')} rounds)"
+        bound = num(leg.get('bound'))
+        runs.append({
+            'run': name[len('hold-'):],
+            'bound': f'{bound} ({bound / GIB:.2f} GiB)' if bound else 'n/a',
+            'depth asked / status': f"{leg.get('depth')} / {leg.get('depth_status', 'n/a')}",
+            'warm-up': warm,
+            'store-down tps': tps_out,
+            'writes_held_max': fmt(wh), 'past_bound': fmt(pb), 'held_max': fmt(hm),
+            'oldest hold ms (seen / longest)': f"{fmt(max_num(polls, 'cache_held_oldest_ms'))} / "
+                                               f"{fmt(last_num(polls, 'cache_held_longest_ms'))}",
+            'fetching_bytes_max': fmt(last_num(polls, 'cache_fetching_bytes_max')),
+            'verdict': hold_verdict(leg.get('kind'), depth, leg.get('depth_ok'), wh, pb, hm),
+            'pgbench': f"rc {leg.get('pgbench_rc', '?')}, failed {fmt(pg['failed']) if pg else 'n/a'}, "
+                       f"{len(pg['errors']) if pg else 'n/a'} error lines, {fmt(pg['tps'], 0) if pg else 'n/a'} tps "
+                       f"overall; pool: {leg.get('pool_state', 'n/a')}; serve {leg.get('serve_rc', '?')}, "
+                       f"detach {leg.get('detach_rc', '?')}",
+        })
+    return runs
+
+
+def fig_hold(out):
+    runs = hold_runs(out)
+    if not runs:
+        return [('6 hold', 'NOT REACHED', '', 'no hold run (see phase-errors.tsv)')]
+    return [(f"6 hold {r['run']}", r['verdict'], '',
+             '; '.join(f'{k} {r[k]}' for k in HOLD_COLS[1:-1]) + '; ' + r['pgbench']) for r in runs]
+
+
+def hold_table(out):
+    runs = hold_runs(out)
+    if not runs:
+        return []
+    md = ['', '### Figure 6, one row a run', '', '| ' + ' | '.join(HOLD_COLS) + ' |',
+          '|' + '---|' * len(HOLD_COLS)]
+    md += ['| ' + ' | '.join(str(r[c]).replace('|', '/') for c in HOLD_COLS) + ' |' for r in runs]
+    return md
 
 
 def fig_ahead(out):
@@ -454,6 +491,7 @@ def figures(a):
           '| figure | value | unit | how |', '|---|---|---|---|']
     for r in rows:
         md.append('| ' + ' | '.join(str(x).replace('|', '/') for x in r) + ' |')
+    md += hold_table(out)
     if errs:
         md += ['', 'Phases that failed (the rig\'s own error, not a verdict):', '']
         md += [f'- `{e}`' for e in errs if e.strip()]
