@@ -197,7 +197,7 @@ is "a start with no hold goes on, its status kept" "$(serve_with none)" "went-on
 is "... under the free-space hold: the rig's error, with the daemon's words" "$(serve_with free_space)" \
     "|rig_error: serve 3 started with cache_hold free_space: skyzfsd|2"
 is "every serve of the course is started so (serves 3 and 5 by rb_after's)" \
-    "$(grep -cE '^    serve_start ' "$SCRIPT") $(grep -cE '^    rb_serve ' "$SCRIPT")" "1 9"
+    "$(grep -cE '^    serve_start ' "$SCRIPT") $(grep -cE '^    rb_serve ' "$SCRIPT")" "1 10"
 
 # The armed serve after a discard: read whole with the store up, then the
 # store down, the pool imported, written and exported, the store back.
@@ -224,16 +224,18 @@ plants_with() { # skyzfsd-help agent-help
     ( src; CDIR=$T/p; SKYZFSD=$T/p/skyzfsd; CUT_AGENT=$T/p/agent; rb_plants )
     echo "$(cat "$T/p/plant.txt" 2>/dev/null | tr '\n' ' ')|$(head -c 9 "$T/rig-error.txt")"
 }
+# Case D's, none offered by a binary either.
+NEW_MISSING=" missing rebase-open-ignores-record missing rebase-open-ignores-begun missing rebase-no-new-token missing rebase-header-before-slots missing rebase-punch-before-map missing rebase-record-head-not-compared"
 OLD_SKZ='usage: skyzfsd serve [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]'
 is "this package's binaries offer no plant for the rebase" \
     "$(plants_with "$OLD_SKZ" 'usage: skyzfs-agent rebase')" \
-    "missing rebase-no-punch missing rebase-keep-mark missing rebase-pass-held |"
+    "missing rebase-no-punch missing rebase-keep-mark missing rebase-pass-held$NEW_MISSING |"
 is "... a daemon that offers one: offered" \
     "$(plants_with 'usage: skyzfsd serve [--plant no-wake|rebase-no-punch]' 'usage: skyzfs-agent rebase [--plant rebase-pass-held]')" \
-    "offered rebase-no-punch missing rebase-keep-mark offered rebase-pass-held |"
+    "offered rebase-no-punch missing rebase-keep-mark offered rebase-pass-held$NEW_MISSING |"
 is "... a name that is only a part of one is not offered" \
     "$(plants_with 'usage: skyzfsd serve [--plant rebase-no-punch-x]' 'usage: skyzfs-agent')" \
-    "missing rebase-no-punch missing rebase-keep-mark missing rebase-pass-held |"
+    "missing rebase-no-punch missing rebase-keep-mark missing rebase-pass-held$NEW_MISSING |"
 is "... a help with no usage is the rig's error" "$(plants_with 'nothing' 'usage: skyzfs-agent' | cut -d'|' -f2)" rig_error
 
 # The refusals of case B, in order, against fakes; the lock held by the
@@ -268,12 +270,12 @@ course_with() { # course
       c() { echo "$*" >> "$T/k/calls"; }
       rb_plants() { c plants; echo "missing rebase-no-punch" > "$CDIR/plant.txt"; }
       for f in rb_fs_up rb_not_cache cache_seed rb_begin rb_stop rb_refusals rb_case_a rb_case_b rb_case_c rb_case_e \
-          rb_case_d rb_end; do eval "$f() { c $f; }"; done
+          rb_case_kills rb_case_d rb_end; do eval "$f() { c $f; }"; done
       "rec_$1"; echo "rc $?" >> "$T/k/calls" )
 }
 course_with crebase
-is "crebase: the plants read, then 0, 1, A, B, C (a) (b) (c) (e) (d) and the end, in order" "$(tr '\n' '|' < "$T/k/calls")" \
-    "plants|rb_fs_up|rb_not_cache|cache_seed|rb_begin|rb_stop|rb_refusals|rb_case_a|rb_case_b|rb_case_c|rb_case_e|rb_case_d|rb_end|rc 0|"
+is "crebase: the plants read, then 0, 1, A, B, C (a) (b) (c) (e), D, C (d) and the end, in order" "$(tr '\n' '|' < "$T/k/calls")" \
+    "plants|rb_fs_up|rb_not_cache|cache_seed|rb_begin|rb_stop|rb_refusals|rb_case_a|rb_case_b|rb_case_c|rb_case_e|rb_case_kills|rb_case_d|rb_end|rc 0|"
 is "... its kind, its size and its hooks" \
     "$(cat "$T/k/r/kind.txt" "$T/k/r/size.txt" | tr '\n' ' ')$(grep -cE '^    ON_DAEMON_WRONG=cache_verdict$|^    ON_RIG_ERROR=rb_judged$' "$SCRIPT")" \
     "plain 536870912 2"
@@ -311,6 +313,89 @@ is "the first upload waited for after the writes" \
     "rb_write rb_wait_at_least "
 is "the pool over the deleted device read with lim only, its outputs in files" \
     "$(sed -n '/^rb_end() {$/,/^}$/p' "$SCRIPT" | grep -E 'zpool (list|status|reopen)|/state' | grep -vc '^ *\(lim \|st=\$(lim \)')" 0
+# Case D against fakes: a start that must refuse, run in the foreground
+# with serve_start's options, the devices read before and after it.
+rm -rf "${T:?}/d"; mkdir -p "$T/d/c" "$T/d/vol"
+printf '#!/bin/sh\necho "$*" > %s\necho "skyzfsd: a rebase of the volume has begun" >&2\nexit 13\n' "$T/d/args" > "$T/d/skyzfsd"
+chmod +x "$T/d/skyzfsd"
+( src; CDIR=$T/d/c; VOL=$T/d/vol; RUN=$T/d/run; SKYZFSD=$T/d/skyzfsd; HOLD=1; SERVE_ARGS=(--lease-ttl-s 300)
+  rb_start_refused dk_x_start 2>/dev/null; echo "rc $?" > "$T/d/rc" )
+is "the start that must refuse: its options, its status, the devices before and after" \
+    "$(cat "$T/d/args")|$(cat "$T/d/rc")|$(find "$T/d/c" -type f -printf '%f\n' | LC_ALL=C sort | tr '\n' ' ')" \
+    "serve --dir $T/d/vol --run-dir $T/d/run --hold-cuts --lease-ttl-s 300 --request-log $T/d/c/dk_x_start-requests.tsv|rc 13|dk_x_start-dev-post.txt dk_x_start-dev-pre.txt "
+start13_with() { # rc
+    rm -rf "${T:?}/d13"; mkdir -p "$T/d13/c"; : > "$T/d13/calls"
+    ( src; CDIR=$T/d13/c
+      rb_refuse() { echo "$*" >> "$T/d13/calls"; echo "$RC" > "$CDIR/$1.rc"; }
+      rb_detach() { echo "detach $*" >> "$T/d13/calls"; }
+      RC=$1; rb_start_13 dk_y_start )
+    tr '\n' '|' < "$T/d13/calls"
+}
+is "... refused with 13: nothing detached" "$(start13_with 13)" "dk_y_start rb_start_refused dk_y_start|"
+is "... one that served: its device detached, the course goes on" "$(start13_with 137)" \
+    "dk_y_start rb_start_refused dk_y_start|detach dk_y_start held|"
+# The steps of a kill point, in order, against fakes.
+kill_with() { # point
+    rm -rf "${T:?}/ka"; mkdir -p "$T/ka/c" "$T/ka/vol" "$T/work"; : > "$T/ka/calls"
+    echo rec > "$T/ka/vol/rebase.record"
+    ( src; CDIR=$T/ka/c; VOL=$T/ka/vol
+      c() { echo "$*" >> "$T/ka/calls"; }
+      rb_refuse() { c "refuse $*"; [ "$1" != dk_begun_header ] || c "record there: $(find "$VOL" -name rebase.record | grep -c .)"; }
+      rb_start_13() { rb_refuse "$1" rb_start_refused "$1"; }
+      rb_header() { c "header $1"; }
+      rb_alloc() { c "alloc $1"; }
+      rb_files() { c "files $1"; }
+      rb_head() { case $1 in *-moved.txt) echo hP ;; *-row.txt) echo hB ;; esac; }
+      rb_kill_at "$1" )
+    tr '\n' '|' < "$T/ka/calls"
+    echo
+    echo "$(cat "$T/ka/c/dk_begun_header-aside.txt" 2>/dev/null)$(find "$T/ka/vol" -type f -printf '%f\n')"
+}
+is "the kill at begun: the kill, a start, a start with the record set aside and put back, another --onto, the re-run, 12" \
+    "$(kill_with begun)" \
+    "refuse dk_begun_kill rb_skz --pool-exported --onto hP --yes --kill-at-rebase begun|header dk_begun-kill|alloc dk_begun-kill|refuse dk_begun_start rb_start_refused dk_begun_start|refuse dk_begun_header rb_start_refused dk_begun_header|record there: 0|refuse dk_begun_onto rb_skz --pool-exported --onto hB --yes|refuse dk_begun_rerun rb_skz --pool-exported --onto hP --yes|header dk_begun-end|alloc dk_begun-end|files dk_begun-end|refuse dk_begun_again rb_skz --pool-exported --onto hP --yes|
+movedrebase.record"
+is "the kill at removed: the kill, what it left, then 12 at once" \
+    "$(kill_with removed | head -n 1)" \
+    "refuse dk_removed_kill rb_skz --pool-exported --onto hP --yes --kill-at-rebase removed|header dk_removed-kill|alloc dk_removed-kill|refuse dk_removed_again rb_skz --pool-exported --onto hP --yes|"
+is "the kill at token: no start with the record set aside" \
+    "$(kill_with token | head -n 1 | grep -c dk_begun_header)" 0
+# Every point in turn, each on C in the stop again; serve 20 after the
+# slots' re-run where it ended 0.
+kills_with() { # rerun-rc
+    rm -rf "${T:?}/ks"; mkdir -p "$T/ks/c"; : > "$T/ks/calls"
+    ( src; CDIR=$T/ks/c
+      c() { echo "$*" >> "$T/ks/calls"; }
+      rb_kill_ready() { c "ready $1 $2"; }
+      rb_kill_at() { c "kill $1"; echo "$RC" > "$CDIR/dk_$1_rerun.rc"; }
+      rb_after() { c "after $1 $2"; }
+      RC=$1; rb_case_kills )
+    tr '\n' '|' < "$T/ks/calls"
+}
+is "case D: each point on serves 11 to 17, serve 20 after the slots' re-run" "$(kills_with 0)" \
+    "ready record 11|kill record|ready begun 12|kill begun|ready token 13|kill token|ready slots 14|kill slots|after dk 20|ready map 15|kill map|ready punch 16|kill punch|ready removed 17|kill removed|"
+is "... no start where that re-run did not end 0" "$(kills_with 1 | grep -c after)" 0
+ready_with() { # point
+    rm -rf "${T:?}/kr"; mkdir -p "$T/kr/c"; : > "$T/kr/calls"
+    ( src; CDIR=$T/kr/c; SERVE_LOG=$T/kr/serve.log
+      c() { echo "$*" >> "$T/kr/calls"; }
+      rb_move() { c "move $*"; }
+      rb_serve() { c "serve $1 ${SERVE_ARGS[*]}"; }
+      rb_read() { c "read $1"; echo 0 > "$CDIR/$1.rc"; }
+      cache_stop() { c "stop $1"; }
+      rb_detach() { c "detach $1"; }
+      rb_header() { c "header $1"; }
+      rb_alloc() { c "alloc $1"; }
+      rb_nb() { c "nb $1 $2"; }
+      rb_kill_ready "$1" 14 )
+    tr '\n' '|' < "$T/kr/calls"
+}
+is "a point's stop: node B's commit, the serve, the whole read, the stop, the detach, what the kill starts from" \
+    "$(ready_with map)" \
+    "move dk_map 0|serve 14 --lease-ttl-s 300|read dk_map-warm|stop 14|detach 14|header dk_map-pre|alloc dk_map-pre|nb dk_map-approved-row.txt row|"
+is "... before the start, node B's commit writes its own block" "$(ready_with slots | cut -d'|' -f1)" "move dk_slots 4096"
+is "the slots read through the check" "$(sed -n 's/^slots_used //p; s/^present_blocks //p' "$T/h/c/header-x.tsv" | tr '\n' ' ')" "0 0 "
+
 is "the check's figures are the course's" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_rebase_check as c; print(c.ALT_POOL, c.FOREIGN_TOKEN)' "$HERE")" \
     "$(sed -n 's/^RB_ALT_POOL=//p' "$SCRIPT") $(sed -n 's/^RB_FOREIGN_TOKEN=//p' "$SCRIPT")"
