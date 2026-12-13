@@ -87,7 +87,7 @@ use std::ops::ControlFlow;
 use skyzfs_blk::BLOCK_SIZE;
 
 use super::intent::{self, IntentMap};
-use super::present::{PresentMap, Shape};
+use super::present::{PresentMap, Shape, CHUNK_BLOCKS};
 use super::{CommittedCut, Mutants, PRESENT_NAME};
 use crate::io::{Dir, File};
 use crate::volume::{
@@ -267,6 +267,54 @@ pub struct Demotion {
     pub base: [u8; 32],
     /// The `cache` volume's bound; `None`: unbounded.
     pub bound: Option<Bound>,
+}
+
+/// What a bounded volume made by a demotion holds against its bound at
+/// its first start ([`first_start`]): every block is present, so the
+/// image can be over its share of the bound at once, where the bound is
+/// under about the volume's size. Passes of eviction bring it down once
+/// eviction is allowed (by the uploader's check at the start, where
+/// head is still the base).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstStart {
+    /// N3's count of the image: every chunk whole, so the volume's
+    /// bytes (a last chunk in part counts at least `CHUNK_COUNTED`).
+    pub image: u64,
+    /// The image's share of the bound: the bound less the copies' bound
+    /// and the state, as the store counts them at a start
+    /// (`evict.rs`, `image_and_share`), with the intent map in regions
+    /// of 4 MiB, the default and the only region a bounded volume is
+    /// counted with ([`super::bound::least`]).
+    pub share: u64,
+}
+
+impl FirstStart {
+    /// How far the image is over its share, 0 where within it.
+    pub fn over(&self) -> u64 {
+        self.image.saturating_sub(self.share)
+    }
+}
+
+/// What a `cache` volume of `size` bytes with every block present holds
+/// against `bound` at its first start ([`FirstStart`]).
+pub fn first_start(size: u64, bound: Bound) -> FirstStart {
+    let blocks = size / BLOCK_SIZE;
+    let whole = blocks / CHUNK_BLOCKS * CHUNK_BLOCKS * BLOCK_SIZE;
+    let rest = blocks % CHUNK_BLOCKS;
+    let image = whole
+        + if rest > 0 {
+            (rest * BLOCK_SIZE).max(super::bound::CHUNK_COUNTED)
+        } else {
+            0
+        };
+    let least = super::bound::least(size, bound.dirty_data_max);
+    FirstStart {
+        image,
+        share: bound
+            .bytes
+            .saturating_sub(least.copies)
+            .saturating_sub(least.state),
+    }
 }
 
 /// How the demotion ended.

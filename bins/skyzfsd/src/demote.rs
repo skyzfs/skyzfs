@@ -190,6 +190,7 @@ fn demote_or(
             match bound {
                 Some(bound) => {
                     let _ = write!(out, ", bound {} bytes", bound.bytes);
+                    out.push_str(&first_start_said(found.volume.size, bound));
                 }
                 None => out.push_str(", unbounded"),
             }
@@ -199,6 +200,25 @@ fn demote_or(
                 err,
             })
         }
+    }
+}
+
+/// What the line of a bounded demotion says of its first start
+/// ([`demote::first_start`]): every block is present, so where the
+/// bound is under about the volume's size the image starts over its
+/// share of the bound, which eviction brings down once it is allowed.
+fn first_start_said(size: u64, bound: Bound) -> String {
+    let first = demote::first_start(size, bound);
+    let head = format!(
+        "; the image {} bytes against its share of the bound {} bytes",
+        first.image, first.share
+    );
+    match first.over() {
+        0 => format!("{head}: within it"),
+        over => format!(
+            "{head}: {over} bytes over its share at the first start, until eviction, once \
+             allowed, brings it down"
+        ),
     }
 }
 

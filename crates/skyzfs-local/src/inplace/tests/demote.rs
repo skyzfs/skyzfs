@@ -21,7 +21,8 @@ use std::time::Instant;
 use super::*;
 use crate::fetch::{BaseContent, FakeControl, FakeFetch};
 use crate::inplace::demote::{
-    demotable_with, demote_with, DemoteMutants, Demoted, Demotion, NotDemotable, Plant, Step,
+    demotable_with, demote_with, first_start, DemoteMutants, Demoted, Demotion, NotDemotable,
+    Plant, Step,
 };
 use crate::sim::{KeepAll, LoseAll, SeededCut};
 use crate::volume::{start_token, Bound, Policy, Volume, START_NAME};
@@ -123,6 +124,23 @@ impl Rig {
         hold: bool,
         acknowledge: bool,
     ) -> Result<(InPlace<SimDisk>, FakeControl, bool), String> {
+        self.start_in(
+            boot,
+            hold,
+            acknowledge,
+            Some(super::cuts::TEST_INTENT_REGION),
+        )
+    }
+
+    /// [`Rig::start_once`] with the intent map's region `intent_region`
+    /// (`None`: the default, 4 MiB).
+    fn start_in(
+        &self,
+        boot: [u8; 16],
+        hold: bool,
+        acknowledge: bool,
+        intent_region: Option<u64>,
+    ) -> Result<(InPlace<SimDisk>, FakeControl, bool), String> {
         let options = OpenOptions {
             acknowledge_failure: acknowledge,
             io: ON_CALLER,
@@ -131,7 +149,7 @@ impl Rig {
                 region: CutRegion::Memory(self.region.clone()),
                 boot,
                 bound: Some(CUT_BOUND),
-                intent_region: Some(super::cuts::TEST_INTENT_REGION),
+                intent_region,
                 intent_header_sync: false,
             }),
             ..OpenOptions::default()
@@ -314,6 +332,82 @@ fn the_eviction_test_notices_the_intent_map_not_stamped() {
         "INTENT_NOT_STAMPED",
         demoted_evicts(DemoteMutants::INTENT_NOT_STAMPED),
     );
+}
+
+/// A demotion with a bound under the volume's size, then a start with
+/// the intent map in its default region: the image, every block
+/// present, and its share of the bound are what [`first_start`] says,
+/// as the store counts them (the bound less the copies' bound and the
+/// state, `evict.rs`), and the image is over its share by what it says.
+fn first_start_counted(size_mib: u64, bound_bytes: Option<u64>) -> Result<(), String> {
+    let rig = Rig::uploaded(91, false);
+    let size = VOLUME_MIB << 20;
+    let least = crate::inplace::bound::least(size, 0).total();
+    let bound = Bound {
+        bytes: bound_bytes.unwrap_or(least),
+        dirty_data_max: 0,
+    };
+    rig.demote(Some(bound), 0, &mut go_on)?;
+    let (store, _, _) = rig.start_in(BOOT, true, false, None)?;
+    let (image, _, state) = store.used_by_kind().ok_or("not a cache volume")?;
+    let share = bound
+        .bytes
+        .checked_sub(state::default_bound(size) + state)
+        .ok_or("the bound is under the copies' bound and the state")?;
+    let said = first_start(size_mib << 20, bound);
+    if (said.image, said.share) != (image, share) {
+        return Err(format!(
+            "first_start says {said:?}, the store counts the image {image}, the share {share}"
+        ));
+    }
+    if said.over() != image.saturating_sub(share) {
+        return Err(format!("over: {}", said.over()));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_start_of_a_bounded_demotion_is_counted_as_the_store_counts_it() {
+    // At the least with no dirty data: the share is the labels', 1 MiB,
+    // and the 8 MiB image is 7 MiB over it.
+    first_start_counted(VOLUME_MIB, None).unwrap_or_else(|e| panic!("{e}"));
+    let said = first_start(
+        VOLUME_MIB << 20,
+        Bound {
+            bytes: crate::inplace::bound::least(VOLUME_MIB << 20, 0).total(),
+            dirty_data_max: 0,
+        },
+    );
+    assert_eq!(
+        (said.image, said.share, said.over()),
+        (8 << 20, 1 << 20, 7 << 20)
+    );
+    // 16 MiB over the least: the share 17 MiB, within it.
+    let over_least = crate::inplace::bound::least(VOLUME_MIB << 20, 0).total() + (16 << 20);
+    first_start_counted(VOLUME_MIB, Some(over_least)).unwrap_or_else(|e| panic!("{e}"));
+    let said = first_start(
+        VOLUME_MIB << 20,
+        Bound {
+            bytes: over_least,
+            dirty_data_max: 0,
+        },
+    );
+    assert_eq!((said.share, said.over()), (17 << 20, 0));
+    // A last chunk in part counts at least a quarter of a chunk.
+    let part = first_start(
+        (1 << 20) + 4096,
+        Bound {
+            bytes: 0,
+            dirty_data_max: 0,
+        },
+    );
+    assert_eq!(part.image, (1 << 20) + (256 << 10));
+}
+
+/// The size given another than the volume's: the test notices.
+#[test]
+fn the_first_start_test_notices_another_size() {
+    caught("9 MiB", first_start_counted(VOLUME_MIB + 1, None));
 }
 
 /// What a loss of power does after a demotion is stopped.

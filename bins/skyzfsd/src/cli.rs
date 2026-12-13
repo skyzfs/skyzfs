@@ -634,8 +634,12 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       step (the intent map renewed, the token not yet), demote is refused
       with status 2 until the volume has been served and a cut taken
       since has been uploaded (intent_named 0). One line is printed: the
-      base, the blocks and the bound. serve --hydrate promotes it to
-      complete again, with no fetch.
+      base, the blocks and the bound, and with a bound the image's bytes
+      (every block present) against its share of the bound (the bound
+      less the copies' bound and the state) and how far over it the
+      volume starts: a bound under about the volume's size leaves it
+      over its share until eviction, once allowed, brings it down. serve
+      --hydrate promotes it to complete again, with no fetch.
 
   skyzfsd status --dir DIR [--run-dir DIR]
       Print the volume's state and the serving daemon's counters, one

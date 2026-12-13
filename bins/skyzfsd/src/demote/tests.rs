@@ -344,15 +344,53 @@ fn demote_makes_a_cache_volume_of_head() {
     };
     let output = setup.run_with(&demoting, None, Mutants::default());
     assert_eq!(output.exit, Exit::Done, "{output:?}");
-    assert!(
-        output.out.ends_with(&format!(", bound {least} bytes\n")),
-        "{output:?}"
+    assert_eq!(
+        output.out,
+        format!(
+            "demoted to cache: base {}, 512 blocks present, bound {least} bytes; the image \
+             2097152 bytes against its share of the bound 5242880 bytes: within it\n",
+            "4e".repeat(32)
+        )
     );
     assert_eq!(
         setup.volume_file().bound,
         Some(Bound {
             bytes: least,
             dirty_data_max: 1 << 20
+        })
+    );
+}
+
+/// A bound under about the volume's size: the line says how far over
+/// its share of the bound the image starts, every block present. With
+/// `zfs_dirty_data_max` 0 the least bound has no floor, and the share
+/// at the least is the labels' 1 MiB: the 2 MiB image is 1 MiB over it.
+/// Exit 0 as for any demotion.
+#[test]
+fn the_line_says_how_far_over_its_share_the_volume_starts() {
+    let mut setup = Setup::new(false);
+    std::fs::write(&setup.demoting.dirty_data_max, b"0\n").expect("the parameter");
+    let least = skyzfs_local::inplace::bound::least(SIZE_MIB << 20, 0).total();
+    let demoting = Demoting {
+        bound: Some(least),
+        ..setup.demoting.clone()
+    };
+    let output = setup.run_with(&demoting, None, Mutants::default());
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert_eq!(
+        output.out,
+        format!(
+            "demoted to cache: base {}, 512 blocks present, bound {least} bytes; the image \
+             2097152 bytes against its share of the bound 1048576 bytes: 1048576 bytes over its \
+             share at the first start, until eviction, once allowed, brings it down\n",
+            "4e".repeat(32)
+        )
+    );
+    assert_eq!(
+        setup.volume_file().bound,
+        Some(Bound {
+            bytes: least,
+            dirty_data_max: 0
         })
     );
 }
