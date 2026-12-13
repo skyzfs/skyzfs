@@ -38,9 +38,13 @@ and u2, the upload after the restart):
   the last LABEL bytes of the device) is the device's. The labels
   themselves are said, not judged here: the export writes them after
   its last cut, which no cut holds; R_U_import judges what they lead to.
-  FAILED where a chunk or a byte differs, or the device's read stopped
-  or read its label chunk twice two ways; ERROR where node B's image
-  was not read whole or a copy of its chunk is not the chunk read.
+  FAILED where a chunk or a byte differs, or the device's label chunk,
+  read twice after the drain (in the whole read and alone), reads two
+  ways: two reads of one chunk that disagree are evidence. ERROR where
+  a read failed or stopped, which is no evidence: node B's image was not
+  read whole, the device's whole read after the drain stopped or did not
+  end by itself, a label chunk's own read ended other than 0; and where
+  a copy of node B's chunk is not the chunk read.
 - R_U_import: node B's image of the new head, on a read-only loop
   device, imports read-only (`zpool import -o readonly=on -f`), and each
   nudge file written so far (nudge-R-u1, and for u2 nudge-R-u2 too)
@@ -142,7 +146,7 @@ def judge_nodeb(f, label, u, size):
         raise Missing(f'node B\'s image of head was not read whole: {nb.bytes} of {size} bytes, {nb.status}')
     dev, why = hc.whole(f, f'{what}-dev', size)
     if dev is None:
-        return 'FAILED', f'the device after the drain: {why}'
+        raise Missing(f'the device after the drain was not read whole, which is no verdict: {why}')
     labels = [i for i in sorted(nb.chunks) if kc.holds_a_label(i, size)]
     differ = [i for i in sorted(nb.chunks) if i not in labels and nb.chunks[i][0] != dev.chunks[i][0]]
     wrong, notes = [], []

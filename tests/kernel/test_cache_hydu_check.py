@@ -9,7 +9,8 @@ that does not move, node B's head not the volume's, its label chunks not
 the volume's outside the labels, node B's head that does not import or
 whose nudge files read back wrong, a restart served as cache); the labels
 themselves are said and not judged, a status key missing is WAITING, a
-file missing is ERROR. No kernel, no daemon.
+file missing or a read that failed or stopped is ERROR, and a label
+chunk the device read two ways is FAILED. No kernel, no daemon.
 
 Run: python3 tests/kernel/test_cache_hydu_check.py
 """
@@ -304,10 +305,24 @@ class Pins(Base):
         self.c.w('ext4-u-u1-nodeb.tsv', read_tsv(U1).replace(f'end\t{SIZE}\tok', f'end\t{SIZE - MIB}\tshort'))
         self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2)
 
-    def test_a_device_read_that_stops_fails(self):
+    def test_a_device_read_that_stops_is_an_error(self):
+        # A read that stopped proves nothing about node B's head.
         self.c.w('ext4-u-u2-dev.tsv', read_tsv(U2).replace(f'end\t{SIZE}\tok', f'end\t{SIZE}\tchunk 7: EIO'))
         self.c.w('ext4-u-u2-dev.rc', '1\n')
-        self.assertPin('ext4_u_u2_nodeb', 'FAILED', 1)
+        self.assertIn('not read whole', self.assertPin('ext4_u_u2_nodeb', 'ERROR', 2))
+
+    def test_a_device_read_short_of_the_size_is_an_error(self):
+        self.c.w('ext4-u-u1-dev.tsv', read_tsv(U1).replace(f'end\t{SIZE}\tok', f'end\t{SIZE - MIB}\tok'))
+        self.assertIn('not read whole', self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2))
+
+    def test_a_device_label_chunk_read_that_failed_is_an_error(self):
+        # The O_DIRECT read of the label chunk alone ended 1: no evidence.
+        self.c.w(f'ext4-u-u1-dev-chunk-{CHUNKS - 1}.rc', '1\n')
+        self.assertIn('ended 1', self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2))
+
+    def test_a_device_label_chunk_read_short_is_an_error(self):
+        self.c.wb('ext4-u-u2-dev-chunk-0.bin', label_chunk(0, b'\x02')[:MIB // 2])
+        self.assertPin('ext4_u_u2_nodeb', 'ERROR', 2)
 
     def test_a_restart_served_as_cache_fails(self):
         self.c.w('ext4-u-restart.txt', status(cache_volume=1))
