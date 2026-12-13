@@ -533,7 +533,7 @@ impl Mutants {
     pub(crate) const HELD_RECORD_REMOVED: u32 = 1 << 15;
     /// A detach that finds no device under the recorded number leaves
     /// the record.
-    pub(crate) const GONE_RECORD_KEPT: u32 = 1 << 31;
+    pub(crate) const GONE_RECORD_KEPT: u32 = 1 << 8;
     /// A start that fails lets go of the lock before it deletes.
     pub(crate) const UNLOCK_BEFORE_FAILED: u32 = 1 << 16;
     /// A failed volume deletes by a record of another boot.
