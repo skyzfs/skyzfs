@@ -460,6 +460,18 @@ there, and the user decides when it merges.
   (demote's own `--plant`, not serve's). The walk of `--hydrate` has
   eight fetches in flight since PR 2. The M3 notes' "M3.7 PR 2: as
   built" has the rest.
+  Since M3.9's preparation status is version 28 (`SKYZST28`, 1816
+  bytes; 24 to 27 still read): the counts of fills passed through at
+  ENOSPC and of the reads answered from them (`cache_enospc_passed`,
+  `cache_enospc_reads`, `cache_enospc_channel_reads`, none of them in
+  `cache_passed`), `cache_held_longest_ms`, `cache_fetching_bytes` and
+  its `_max`, and `held_max` after `held`; the agent's reads (the
+  channel's `read`) that wait for a fill at ENOSPC are answered from the
+  fetched content; a start in another boot deallocates dropped blocks in
+  whole write units only; and `demote --dry-run` checks everything and
+  changes nothing (exit 0, 2 refused, 1 cannot tell). The M3 notes'
+  "M3.9 prep: as built" has the rest, the G2 reading table and the
+  page-size audit.
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the

@@ -13,8 +13,9 @@ Called by cache_check.py (the cache rig's CUT_CHECK) for chyd, chydk and
 chydc. What the course recorded is in DIR/h (cache-hyd-record.sh says
 each file). The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv. A
 file the course should have left and did not is ERROR (the rig's), never
-a pass. A status that lacks a key the pin reads is WAITING (a daemon from
-before status version 27), never a pass. A pin whose case rests on one
+a pass. A status that was read and lacks a key the pin reads is WAITING
+(a daemon from before status version 27), never a pass; no status read
+at all (an empty status file, polls with no value) is ERROR. A pin whose case rests on one
 that FAILED (a count at a promotion that never came, the reads of a
 restart that was refused) is INFO, `not judged`, and not ERROR: the
 verdict is the pin it rests on.
@@ -53,7 +54,10 @@ Round a (R = F_a), the walk on a volume bounded at what hydration needs:
   (R-base.tsv), not the phase's base (the round is its phase's last),
   and serve 1's read where it read.
 - R_rest: serve 1's read of the first chunks and the last was whole and
-  its status at rest has cache_present_blocks (P): the blocks absent at
+  its status at rest has cache_present_blocks. P, the blocks present at
+  the walk's start, is serve 2's first status's cache_hydrated less its
+  cache_hydrate_filled (R-s2-start.txt; serve 1's passes can evict after
+  its status at rest), and not more than at rest: the blocks absent at
   the walk's start are cache_hydrate_total less P. ERROR otherwise.
 - R_promoted: the status said cache_hydrate running, and then promoted
   within the limit; FAILED where it did not, or said stopped.
@@ -116,17 +120,21 @@ A kill round (R = F_P, P each of new, rename, sync, remove):
 - R_blocks: the device read whole in the restart is the base.
 - R_promote (new only): a serve --hydrate then promotes it with no fetch
   (cache_hydrate promoted, cache_hydrate_fetched 0), the volume file
-  version 1, no present.map. FAILED otherwise.
+  version 1, no present.map, no volume.new. FAILED otherwise.
 
 The controls (chydc, phase ext4, each round under one plant): the
 round's lines are written INFO with their verdict under the plant, and
 the control's line reads them: WAITING where the help offers no such
 plant (plant.txt `missing NAME`); ERROR where a premise of its round is
-not ok or its pin is ERROR; CAUGHT where its pin is FAILED; FAILED where
+not ok or its pin is ERROR; CAUGHT where its pin is FAILED by the plant's
+own rule; ERROR where its pin is FAILED for another reason; FAILED where
 it is not (that pin does not see the plant):
 - ctl_evicts (hydrate-evicts, round a): R_kept.
-- ctl_overwrites (hydrate-overwrites, round c): R_write_wins.
-- ctl_map_first (promote-map-first, the kill at new): R_restart.
+- ctl_overwrites (hydrate-overwrites, round c): R_write_wins, with the
+  write ended 0 and block T_BLOCK of chunk T holding the base's bytes.
+- ctl_map_first (promote-map-first, the kill at new): R_restart, refused
+  with `the present map is missing or short`, and the kill having left
+  no present.map.
 
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 - rig_error: the course's own error (rig-error.txt), ERROR.
@@ -159,6 +167,8 @@ T_BLOCK = 1
 # cache-hyd-record.sh together. ---
 HOOK_LINE = 'skyzfsd: test hook --kill-at-promote: killed '
 STALE_LINE = 'a promoted volume\'s stale present map was removed'
+# The refusal of a start whose `cache` volume has no map (present.rs).
+MAP_REFUSAL = 'the present map is missing or short'
 PLANT_PREFIX = 'skyzfsd: test hook --plant '
 PRESENT = 'present.map'
 VOLUME_NEW = 'volume.new'
@@ -302,7 +312,10 @@ class Facts:
 
 
 def key(st, k, what):
-    """ST's K as a string; Waiting where the status has no such key."""
+    """ST's K as a string; Waiting where the status was read and has no such
+    key, ERROR (Missing) where no status was read at all."""
+    if not st:
+        raise Missing(f'{what}: no status was read')
     if k not in st:
         raise Waiting(f'{what} has no {k}')
     return st[k]
@@ -438,10 +451,18 @@ def judge_planted(f, logs, plant):
 
 # --- Round a. ---
 
+def read_polls(rows, what):
+    """Missing where no poll read a status at all (every value empty): only
+    a status that was read and lacks a key is WAITING."""
+    if not any(v for r in rows for k, v in r.items() if k != 'ms'):
+        raise Missing(f'{what}: no poll of the status read one')
+
+
 def words_of(rows, what):
     words = [r.get('cache_hydrate', '') for r in rows]
     if not rows:
         raise Missing(f'{what}: no poll of the status')
+    read_polls(rows, what)
     if not any(words):
         raise Waiting(f'{what}\'s status')
     return words
@@ -658,8 +679,20 @@ def round_a(f, fs, base, size, plant):
     present = []
 
     def rest():
-        present.append(judge_rest(f, label, size=size))
-        return 'ok', f'serve 1 at rest with {present[0]} blocks present'
+        # Serve 1's passes can evict after its status at rest: the blocks
+        # present at the walk's start are serve 2's first status's,
+        # cache_hydrated less what the walk had filled by then.
+        at_rest = judge_rest(f, label, size=size)
+        what = f'{label}-s2-start.txt'
+        st = f.status(what)
+        start = nkey(st, 'cache_hydrated', what) - nkey(st, 'cache_hydrate_filled', what)
+        if start > at_rest:
+            raise Missing(f'{start} blocks present at the walk\'s start ({what}: cache_hydrated less '
+                          f'cache_hydrate_filled), more than the {at_rest} at serve 1\'s rest: the blocks absent at '
+                          'the walk\'s start are not known')
+        present.append(start)
+        return 'ok', (f'serve 1 at rest with {at_rest} blocks present, {start} at the walk\'s start (serve 2\'s '
+                      'first status)')
     r.put('rest', rest)
     r.put('promoted', lambda: judge_promoted(f, label, True))
     r.put('fetched', lambda: (judge_fetched(f, label, size, present[0]) if present
@@ -890,6 +923,8 @@ def judge_promote(f, label):
         wrong.append(f'{fetched} blocks fetched')
     if why:
         wrong.append(why)
+    if VOLUME_NEW in vread(f, f'{label}-vfile-promote.txt')['files']:
+        wrong.append(f'{VOLUME_NEW} is there')
     if wrong:
         return 'FAILED', f'serve --hydrate after the kill at new: {"; ".join(wrong)}'
     return 'ok', f'serve --hydrate promoted it {w["seconds"]} s on with no fetch'
@@ -925,7 +960,30 @@ def planned(kind, plants):
     return [('ext4', CONTROLS[p][1], p) for p in plants]
 
 
-def judge_control(plant, r):
+def own_rule(plant, f, r):
+    """Why the pin's FAILED under PLANT is not the plant's own fault, or
+    None where it is: a fill over a write that ended 0 (the block holds the
+    base's bytes), a restart refused for no map where the kill left none."""
+    label, fs = r.label, r.label.split('-')[0]
+    if plant == 'hydrate-overwrites':
+        rc = (f.text(f'{label}-write.rc') or 'missing').strip()
+        if rc != '0':
+            return f'the write ended {rc}: refused, not gone under the fill'
+        _, base_chunk = round_c_inputs(f, fs)
+        got = blocks_of(f.raw(f'{label}-chunk.bin'))
+        if len(got) <= T_BLOCK or got[T_BLOCK] != blocks_of(base_chunk)[T_BLOCK]:
+            return f'block {T_BLOCK} of chunk T does not hold the base\'s bytes: not the fill over the write'
+    if plant == 'promote-map-first':
+        if f.table(f'{label}-restart.tsv').get('outcome') == 'ready':
+            return 'the restart was served'
+        if not f.log_has(f'{label}-restart.log', MAP_REFUSAL):
+            return f'the restart was refused, but not with `{MAP_REFUSAL}`'
+        if PRESENT in vread(f, f'{label}-vfile-killed.txt')['files']:
+            return f'the kill at new left {PRESENT}: the map was not removed first'
+    return None
+
+
+def judge_control(plant, r, f):
     key_, _, pin, premise = CONTROLS[plant]
     bad = [p for p in premise if r.verdict(p) != 'ok']
     if bad:
@@ -933,6 +991,13 @@ def judge_control(plant, r):
                                'shows nothing either way')
     v = r.verdict(pin)
     if v == 'FAILED':
+        try:
+            why = own_rule(plant, f, r)
+        except (Missing, RigError) as e:
+            why = str(e)
+        if why:
+            return key_, 'ERROR', (f'{r.prefix}_{pin} failed under the plant, but not by the plant\'s rule: {why}: '
+                                   'the control shows nothing either way')
         return key_, 'CAUGHT', f'--plant {plant} caught by {r.prefix}_{pin}'
     if v in ('ERROR', 'WAITING', None):
         return key_, 'ERROR', f'{r.prefix}_{pin} read {v} under the plant: the control shows nothing either way'
@@ -994,7 +1059,7 @@ def judge(name, rdir, size, rep):
                 rep.put(key_, verdict, f'(under --plant {plant}) {detail}')
             else:
                 rep.put(key_, 'INFO', f'(under --plant {plant}) {verdict}: {cc.flat(detail)}')
-        rep.put(*judge_control(plant, r))
+        rep.put(*judge_control(plant, r, f))
     for p, what in cc.read_verdicts(f.text('verdicts.tsv') or ''):
         rep.put(f'course_{p}', 'FAILED', what)
     err = f.text('rig-error.txt')

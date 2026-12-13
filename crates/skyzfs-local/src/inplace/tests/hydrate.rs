@@ -1100,3 +1100,80 @@ fn the_plants_of_hydration_plant_their_defects() {
         HydrateMutants(HydrateMutants::MAP_REMOVED_FIRST | HydrateMutants::OVERWRITES)
     );
 }
+
+/// The bytes of the fetches under way (`cache_fetching_bytes`, G2's
+/// figure, M3.9's preparation) count the walk's fetches and a read's,
+/// go back to 0 once they end, and the most at once
+/// (`cache_fetching_bytes_max`) is kept.
+fn fetching_counted(more: u32) -> Result<(), String> {
+    let rig = Rig::new(13, ON_CALLER);
+    let (mut store, control, _) = rig.start(BOOT, 0)?;
+    store.plant_more(more);
+    let figures = |store: &InPlace<SimDisk>| {
+        store
+            .cache_figures()
+            .map(|f| (f.fetching_bytes, f.fetching_bytes_max))
+    };
+    if figures(&store) != Some((0, 0)) {
+        return Err(format!("before a fetch: {:?}", figures(&store)));
+    }
+    store
+        .hydrate(2 * HYDRATE_FETCH_BLOCKS * BLOCK)
+        .map_err(|e| e.to_string())?;
+    control.hold(true);
+    let at = Instant::now();
+    store.hydrate_turn(at);
+    let walk: u64 = store
+        .hydrate
+        .fetching
+        .values()
+        .map(|&(count, _)| count)
+        .sum();
+    if walk == 0 {
+        return Err("the walk began nothing".into());
+    }
+    if figures(&store) != Some((walk * BLOCK, walk * BLOCK)) {
+        return Err(format!(
+            "the walk's {walk} blocks under way: {:?}",
+            figures(&store)
+        ));
+    }
+    // A read past the walk's fetches begins one of its own, held too.
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: read_op(400, 1),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let Some((now, max)) = figures(&store) else {
+        return Err("no figures".into());
+    };
+    if now <= walk * BLOCK || max != now {
+        return Err(format!("with the read's fetch: {now} now, {max} at most"));
+    }
+    control.hold(false);
+    let mut done = Vec::new();
+    if !until_done(&mut store, &mut done, 1) {
+        return Err("the read did not end".into());
+    }
+    let began = Instant::now();
+    while !store.hydrate.fetching.is_empty() || figures(&store).map(|f| f.0) != Some(0) {
+        if began.elapsed() > Duration::from_secs(5) {
+            return Err(format!("the fetches did not end: {:?}", figures(&store)));
+        }
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    if figures(&store) != Some((0, max)) {
+        return Err(format!("after the fetches: {:?}", figures(&store)));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fetches_under_way_are_counted_in_bytes() {
+    fetching_counted(0).unwrap_or_else(|e| panic!("{e}"));
+    caught(
+        "fetching_counted(MoreMutants::FETCHING_LEAVES_OUT_THE_WALK)",
+        fetching_counted(MoreMutants::FETCHING_LEAVES_OUT_THE_WALK),
+    );
+}

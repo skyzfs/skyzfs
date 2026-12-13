@@ -379,6 +379,11 @@ pub struct Counters {
     pub refused: u64,
     /// Requests fetched and not committed yet.
     pub in_flight: u64,
+    /// The most requests fetched and not committed at once since the
+    /// pump began: at most the device's depth, its tags; at the depth,
+    /// every tag was taken at some instant (M3.9's preparation: G2's
+    /// figures).
+    pub in_flight_max: u64,
     /// Commands the driver ended with its abort ([`ABORTED`]): the queue
     /// is being stopped. Each tag's last command ends so.
     pub commands_aborted: u64,
@@ -477,6 +482,8 @@ impl Mutants {
     /// Told that the volume failed, the pump answers nothing and goes
     /// on as before.
     pub(crate) const FAILED_HOLDS: u32 = 1 << 17;
+    /// The most requests in flight at once is not kept.
+    pub(crate) const IN_FLIGHT_MAX_UNKEPT: u32 = 1 << 30;
     /// Told that the volume failed, the pump answers what it holds and
     /// then serves on: it submits to the target and takes its
     /// completions.
@@ -819,6 +826,10 @@ impl<Q: Queue, T: PumpTarget> Pump<Q, T> {
                 return Some(stopped);
             }
             self.counters.in_flight += fetched.len() as u64;
+            if !self.mutants.has(Mutants::IN_FLIGHT_MAX_UNKEPT) {
+                self.counters.in_flight_max =
+                    self.counters.in_flight_max.max(self.counters.in_flight);
+            }
             if !fetched.is_empty() {
                 let now = Instant::now();
                 for request in &fetched {

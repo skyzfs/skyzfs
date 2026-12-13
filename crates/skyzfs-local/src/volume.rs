@@ -223,7 +223,13 @@ pub enum VolumeError {
 /// The write unit of the system the daemon runs on: its page, within
 /// what a volume can have.
 pub fn system_write_unit() -> u32 {
-    crate::fs::page_size().clamp(MIN_WRITE_UNIT, MAX_WRITE_UNIT)
+    page_unit(crate::fs::page_size())
+}
+
+/// The write unit of a system whose page is `page` bytes: the page,
+/// within what a volume can have.
+fn page_unit(page: u32) -> u32 {
+    page.clamp(MIN_WRITE_UNIT, MAX_WRITE_UNIT)
 }
 
 /// The write unit to give a new volume in a directory whose file system
@@ -233,8 +239,13 @@ pub fn system_write_unit() -> u32 {
 /// far a write reaches. `None` if that is no unit a volume can have: a
 /// block that is not a power of two, or one above [`MAX_WRITE_UNIT`].
 pub fn write_unit_for(block: u64) -> Option<u32> {
+    unit_for(crate::fs::page_size(), block)
+}
+
+/// [`write_unit_for`] on a system whose page is `page` bytes.
+fn unit_for(page: u32, block: u64) -> Option<u32> {
     let block = u32::try_from(block).ok().filter(|b| b.is_power_of_two())?;
-    let unit = block.max(system_write_unit());
+    let unit = block.max(page_unit(page));
     (unit <= MAX_WRITE_UNIT).then_some(unit)
 }
 

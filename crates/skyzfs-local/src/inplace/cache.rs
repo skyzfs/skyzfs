@@ -38,8 +38,19 @@
 //! answered from it. A read fails only if its fetch does, and the volume
 //! goes on (M3.8, the lead's ruling on the cache rig's ENOSPC run). A
 //! later read of the blocks fetches again, and fills them once there is
-//! room. The channel's reads are answered from the image only: one that
-//! waits for such a fill fails with ENOSPC's error, once.
+//! room. The channel's reads (the agent's `read`) that wait for such a
+//! fill are answered from the content too, when they are asked again
+//! (M3.9's preparation): the content is kept while a channel's read
+//! waits for it as while a kernel's does, and let go once that read is
+//! answered, dropped by the channel's desk
+//! ([`InPlace::forget_volume_read`]), or pushed out by
+//! [`AWAITED_KEPT`] newer ones; its memory is so bounded by the fetches
+//! that overlap at most [`AWAITED_KEPT`] ranges of at most the
+//! channel's largest read (1 MiB). Such a read fails only if its fetch
+//! does. Nothing is marked present. The blocks passed through at
+//! ENOSPC and the reads answered from them are counted
+//! ([`CacheFigures::enospc_passed`], [`CacheFigures::enospc_reads`],
+//! [`CacheFigures::enospc_channel_reads`]), apart from a scrub's.
 //!
 //! # A scrub passed through
 //!
@@ -99,7 +110,9 @@
 //! image the marks are taken up in this boot
 //! ([`super::present::PresentMap::take_up`]): in another boot than the
 //! one that wrote them, the tentative ones are dropped and their blocks
-//! deallocated where the file system can, which that sync then covers.
+//! deallocated where the file system can, in whole write units only
+//! (a block that shares its unit with one kept stays allocated), which
+//! that sync then covers.
 //! Once it has succeeded, in the boot that wrote them, the tentative
 //! marks' blocks are durable and the marks are made firm. The map is
 //! then written and synced before the store serves, in two steps: the
@@ -127,7 +140,7 @@ use std::time::{Duration, Instant};
 use skyzfs_blk::{BlkError, Buf, Op, Request, RequestId, BLOCK_SIZE};
 
 use super::present::{Approved, Firming, PendingCut, PresentMap, RebaseMark, TakeUp, NO_BOOT};
-use super::{InPlace, Mutants, NotBegun};
+use super::{InPlace, MoreMutants, Mutants, NotBegun};
 use crate::fetch::Fetch;
 use crate::io::{Dir, File};
 
@@ -145,6 +158,8 @@ pub(crate) struct CacheStart<F> {
     pub(crate) read_ahead_cap: u64,
     /// The bound the volume file records (M3.8); `None`: unbounded.
     pub(crate) bound: Option<crate::volume::Bound>,
+    /// The volume's write unit, in bytes ([`crate::volume::Volume::write_unit`]).
+    pub(crate) write_unit: u64,
 }
 
 /// The channel's reads kept waiting for absent blocks, at most.
@@ -165,6 +180,10 @@ pub(crate) struct Cache<F> {
     pub(crate) map: PresentMap,
     pub(crate) file: F,
     pub(crate) fetch: Box<dyn Fetch>,
+    /// The volume's write unit, in bytes, at least a block: the start
+    /// in another boot deallocates the dropped blocks in whole units
+    /// only ([`InPlace::take_up_marks`]).
+    write_unit: u64,
     /// The read-ahead window, in blocks: at least one.
     read_ahead: u64,
     /// The cap on the read-ahead under way, in bytes (M3 notes, "M3.8:
@@ -179,6 +198,11 @@ pub(crate) struct Cache<F> {
     /// blocks of it that are read-ahead: outside the waiting reads' own
     /// blocks when it was begun).
     fetching: BTreeMap<u64, (u64, u64)>,
+    /// The blocks of the fetches under way (the first figures of
+    /// [`Cache::fetching`]), and the most at once since the start
+    /// (M3.9's preparation: G2's figures).
+    fetching_blocks: u64,
+    fetching_blocks_max: u64,
     /// The ranges the channel's reads wait for, oldest first, at most
     /// [`AWAITED_KEPT`]. A failed fetch answers only the channel's reads
     /// that were waiting for its blocks when it ended, as it fails only
@@ -289,6 +313,20 @@ pub const SCRUB_EXPIRES: Duration = Duration::from_secs(90);
 /// [`InPlace::fill`]).
 pub(super) struct NoRoom;
 
+/// What the channel's read of a range does now
+/// ([`InPlace::volume_read_waits`]).
+pub(super) enum ChannelRead {
+    /// Read the image: every block is present (or the volume is
+    /// `complete`).
+    Image,
+    /// Wait: a fetch of an absent block is under way or begun.
+    Wait,
+    /// Read the image, and copy every absent block from the content
+    /// kept of a fetch passed through
+    /// ([`InPlace::answer_channel_passed`]).
+    Passed,
+}
+
 /// A fetch's content kept for the reads that wait for it while a scrub
 /// is passed through, or after its fill met ENOSPC ([module
 /// docs](self)).
@@ -296,6 +334,8 @@ struct Passed {
     first: u64,
     count: u64,
     data: Buf,
+    /// Whether it is a fill's that met ENOSPC, not a scrub's.
+    enospc: bool,
 }
 
 impl Passed {
@@ -433,6 +473,25 @@ pub struct CacheFigures {
     /// came for [`SCRUB_EXPIRES`], since the start: a running total
     /// (M3.8, step 6b, the lead's ruling).
     pub scrub_expired: u64,
+    /// Blocks passed through at ENOSPC since the start, a running
+    /// total: blocks of a fetch whose fill met a full file system and
+    /// that it left absent (M3.8, item 9; counted from M3.9's
+    /// preparation). Not in [`CacheFigures::passed`], a scrub's.
+    pub enospc_passed: u64,
+    /// The kernel's reads answered from content passed through at
+    /// ENOSPC (a block of it at least), since the start.
+    pub enospc_reads: u64,
+    /// The channel's reads (the agent's `read`) answered from content
+    /// passed through at ENOSPC (a block of it at least), since the
+    /// start.
+    pub enospc_channel_reads: u64,
+    /// The bytes of the fetches under way now: a read's miss, its
+    /// read-ahead, a channel's read, hydration's walk. Each becomes a
+    /// fill of at most as many bytes when it ends (M3.9's preparation:
+    /// G2's figures).
+    pub fetching_bytes: u64,
+    /// The most bytes of fetches under way at once since the start.
+    pub fetching_bytes_max: u64,
 }
 
 /// What the start did with the marks it found.
@@ -457,8 +516,10 @@ impl<F> Cache<F> {
         read_ahead: u64,
         ahead_cap: u64,
         bound: Option<crate::volume::Bound>,
+        write_unit: u64,
     ) -> Self {
         Self {
+            write_unit: write_unit.max(BLOCK_SIZE),
             map,
             file,
             fetch,
@@ -466,6 +527,8 @@ impl<F> Cache<F> {
             ahead_cap,
             ahead: 0,
             fetching: BTreeMap::new(),
+            fetching_blocks: 0,
+            fetching_blocks_max: 0,
             awaited: VecDeque::new(),
             reads: VecDeque::new(),
             firming: None,
@@ -548,11 +611,22 @@ impl<F> Cache<F> {
     /// Begin a fetch of `count` blocks from `first` that no read asked
     /// for (hydration's, `hydrate.rs`): under way among the others, so
     /// that no read asks for its blocks again and eviction takes no
-    /// chunk under it, and none of it read-ahead.
-    pub(super) fn begin_own_fetch(&mut self, first: u64, count: u64) {
+    /// chunk under it, and none of it read-ahead. Counted among the
+    /// fetches' bytes under way unless `counted` is false (a defect's).
+    pub(super) fn begin_own_fetch(&mut self, first: u64, count: u64, counted: bool) {
         self.fetching.insert(first, (count, 0));
+        if counted {
+            self.fetching_began(count);
+        }
         self.figures.fetches += 1;
         self.fetch.begin(first, count);
+    }
+
+    /// A fetch of `count` blocks began: the blocks under way, and the
+    /// most at once.
+    fn fetching_began(&mut self, count: u64) {
+        self.fetching_blocks += count;
+        self.fetching_blocks_max = self.fetching_blocks_max.max(self.fetching_blocks);
     }
 }
 
@@ -821,6 +895,7 @@ impl<D: Dir> InPlace<D> {
                 }
                 let ahead = (at..end).filter(|&b| !owned(b)).count() as u64;
                 cache.fetching.insert(at, (end - at, ahead));
+                cache.fetching_began(end - at);
                 cache.ahead += ahead;
                 cache.figures.fetches += 1;
                 cache.fetch.begin(at, end - at);
@@ -862,6 +937,7 @@ impl<D: Dir> InPlace<D> {
             let kept = self.mutants.has(Mutants::CACHE_AHEAD_KEPT);
             let Some(count) = self.cache.as_mut().and_then(|cache| {
                 let (count, ahead) = cache.fetching.remove(&first)?;
+                cache.fetching_blocks = cache.fetching_blocks.saturating_sub(count);
                 // The read-ahead under way falls here alone.
                 if !kept {
                     cache.ahead -= ahead;
@@ -930,7 +1006,7 @@ impl<D: Dir> InPlace<D> {
         if let Some(cache) = &mut self.cache {
             cache.figures.passed += count;
         }
-        self.keep_passed(first, count, data);
+        self.keep_passed(first, count, data, false);
     }
 
     /// The fill of the fetch of `first..first + count` met a full file
@@ -941,11 +1017,12 @@ impl<D: Dir> InPlace<D> {
     /// ([`InPlace::answer_passed`]); the blocks the fill did not write
     /// stay absent, and a later read of them fetches again. Neither the
     /// reads nor the volume fail (M3.8, the lead's ruling on the cache
-    /// rig's ENOSPC run): a read fails only if its fetch does. Not
-    /// counted in `passed`, a scrub's figure. The channel's reads that
-    /// wait for the blocks are answered from the image only, so they
-    /// fail with ENOSPC's error, once, and a read asked again fetches
-    /// again.
+    /// rig's ENOSPC run): a read fails only if its fetch does. The
+    /// channel's reads that wait for the blocks are answered from the
+    /// content too, when they are asked again (M3.9's preparation;
+    /// [`InPlace::volume_read_waits`]). The blocks the fill left absent
+    /// are counted in `enospc_passed`, not in `passed`, a scrub's
+    /// figure.
     pub(super) fn pass_at_enospc(&mut self, first: u64, count: u64, data: Buf) {
         let mutants = self.cache.as_ref().map(|cache| cache.scrub_mutants);
         if mutants.is_some_and(|m| m.has(ScrubMutants::ENOSPC_FAILS_READS)) {
@@ -959,13 +1036,35 @@ impl<D: Dir> InPlace<D> {
             let _ = self.mark_present(first * BLOCK_SIZE, count * BLOCK_SIZE);
             return;
         }
-        self.fail_awaited(first, count, io::ErrorKind::StorageFull);
-        self.keep_passed(first, count, data);
+        let more = self.more;
+        if more.has(MoreMutants::CHANNEL_ENOSPC_FAILS) {
+            // The defect: the channel's reads fail, as before M3.9's
+            // preparation.
+            self.fail_awaited(first, count, io::ErrorKind::StorageFull);
+        }
+        if let Some(cache) = &mut self.cache {
+            let left = cache
+                .map
+                .runs(first, count)
+                .into_iter()
+                .filter(|&(_, _, present)| !present)
+                .map(|(_, n, _)| n)
+                .sum::<u64>();
+            if more.has(MoreMutants::ENOSPC_COUNTED_AS_SCRUB) {
+                cache.figures.passed += left;
+            } else {
+                cache.figures.enospc_passed += left;
+            }
+        }
+        self.keep_passed(first, count, data, true);
     }
 
     /// Keep `data`, the content of the fetch of `first..first + count`
-    /// passed through, if a waiting read overlaps it.
-    fn keep_passed(&mut self, first: u64, count: u64, data: Buf) {
+    /// passed through (`enospc`: a fill's that met ENOSPC, else a
+    /// scrub's), if a waiting read overlaps it: the kernel's, or the
+    /// channel's (M3.9's preparation).
+    fn keep_passed(&mut self, first: u64, count: u64, data: Buf, enospc: bool) {
+        let channel = !self.more.has(MoreMutants::CHANNEL_CONTENT_DROPPED);
         let Some(cache) = &mut self.cache else {
             return;
         };
@@ -975,10 +1074,98 @@ impl<D: Dir> InPlace<D> {
                 from < first + count && first < from + n
             }
             _ => false,
-        });
+        }) || (channel
+            && cache
+                .awaited
+                .iter()
+                .any(|read| read.first < first + count && first < read.first + read.count));
         if wanted {
-            cache.passed.push(Passed { first, count, data });
+            cache.passed.push(Passed {
+                first,
+                count,
+                data,
+                enospc,
+            });
         }
+    }
+
+    /// Let go the content passed through that no waiting read overlaps,
+    /// the kernel's nor the channel's.
+    fn let_go_passed(&mut self) {
+        let channel = !self.more.has(MoreMutants::CHANNEL_CONTENT_DROPPED);
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        let Cache {
+            reads,
+            awaited,
+            passed,
+            ..
+        } = cache;
+        passed.retain(|kept| {
+            reads.iter().any(|request| match &request.op {
+                Op::Read { offset, buf } => {
+                    let (from, n) = blocks(*offset, buf.len() as u64);
+                    kept.overlaps(from, n)
+                }
+                _ => false,
+            }) || (channel
+                && awaited
+                    .iter()
+                    .any(|read| kept.overlaps(read.first, read.count)))
+        });
+    }
+
+    /// The content passed through kept now, for the tests.
+    #[cfg(test)]
+    pub(crate) fn passed_kept(&self) -> usize {
+        self.cache.as_ref().map_or(0, |cache| cache.passed.len())
+    }
+
+    /// Plant `mutants` of [`MoreMutants`], for the tests.
+    #[cfg(test)]
+    pub(crate) fn plant_more(&mut self, mutants: u32) {
+        self.more = MoreMutants(mutants);
+    }
+
+    /// Copy into `buf`, the channel's read of blocks from `first` as the
+    /// image holds them, the absent blocks from the content kept of
+    /// fetches passed through, which covers every one of them
+    /// ([`InPlace::volume_read_waits`]); then the read is answered: its
+    /// range goes, and the content no waiting read overlaps is let go.
+    pub(super) fn answer_channel_passed(&mut self, first: u64, buf: &mut Buf) {
+        let count = buf.blocks() as u64;
+        let counted = !self.more.has(MoreMutants::ENOSPC_READS_UNCOUNTED);
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        let mut enospc = false;
+        for (from, n, present) in cache.map.runs(first, count) {
+            if present {
+                continue;
+            }
+            for block in from..from + n {
+                let Some(kept) = cache.passed.iter().find(|kept| kept.holds(block)) else {
+                    continue;
+                };
+                enospc |= kept.enospc;
+                let at = ((block - first) * BLOCK_SIZE) as usize;
+                let from = ((block - kept.first) * BLOCK_SIZE) as usize;
+                buf[at..at + BLOCK_SIZE as usize]
+                    .copy_from_slice(&kept.data[from..from + BLOCK_SIZE as usize]);
+            }
+        }
+        if enospc && counted {
+            cache.figures.enospc_channel_reads += 1;
+        }
+        if self.more.has(MoreMutants::CHANNEL_CONTENT_KEPT) {
+            // The defect: the read's range stays, and the content with it.
+            return;
+        }
+        cache
+            .awaited
+            .retain(|read| !(read.first == first && read.count == count));
+        self.let_go_passed();
     }
 
     /// Whether every absent block of `len` bytes at `offset` is in the
@@ -1012,6 +1199,7 @@ impl<D: Dir> InPlace<D> {
         };
         let (first, count) = blocks(offset, len);
         let mut result = Ok(());
+        let mut enospc = false;
         for (from, n, present) in cache.map.runs(first, count) {
             let lo = ((from - first) * BLOCK_SIZE) as usize;
             let hi = lo + (n * BLOCK_SIZE) as usize;
@@ -1036,9 +1224,15 @@ impl<D: Dir> InPlace<D> {
                     result = Err(BlkError::Io(io::ErrorKind::Other));
                     break;
                 };
+                enospc |= kept.enospc;
                 let from = ((block - kept.first) * BLOCK_SIZE) as usize;
                 buf[at..at + BLOCK_SIZE as usize]
                     .copy_from_slice(&kept.data[from..from + BLOCK_SIZE as usize]);
+            }
+        }
+        if enospc && result.is_ok() && !self.more.has(MoreMutants::ENOSPC_READS_UNCOUNTED) {
+            if let Some(cache) = &mut self.cache {
+                cache.figures.enospc_reads += 1;
             }
         }
         self.complete(id, result, Some(buf));
@@ -1290,9 +1484,10 @@ impl<D: Dir> InPlace<D> {
             return;
         };
         if cache.reads.is_empty() {
-            // Content kept for reads that wait (a scrub passed through)
-            // is let go with the last of them.
-            cache.passed.clear();
+            // Content kept for reads that wait (a scrub passed through,
+            // a fill at ENOSPC) is let go with the last of them, but
+            // what a channel's read waits for (M3.9's preparation).
+            self.let_go_passed();
             return;
         }
         let waiting = std::mem::take(&mut cache.reads);
@@ -1333,18 +1528,9 @@ impl<D: Dir> InPlace<D> {
         if let Some(cache) = &mut self.cache {
             kept.append(&mut cache.reads);
             cache.reads = kept;
-            // Content no waiting read overlaps is let go.
-            let Cache { reads, passed, .. } = cache;
-            passed.retain(|kept| {
-                reads.iter().any(|request| match &request.op {
-                    Op::Read { offset, buf } => {
-                        let (from, n) = blocks(*offset, buf.len() as u64);
-                        kept.overlaps(from, n)
-                    }
-                    _ => false,
-                })
-            });
         }
+        // Content no waiting read overlaps is let go.
+        self.let_go_passed();
         self.ask_fetches(false);
     }
 
@@ -1737,8 +1923,10 @@ impl<D: Dir> InPlace<D> {
 
     /// Take the marks up in this boot, before the start's sync of the
     /// image: in another boot the blocks that held only tentative marks
-    /// are deallocated where the file system can, and that sync covers
-    /// it. Only space is at stake: an absent block is never read from
+    /// are deallocated where the file system can, in whole write units
+    /// ([`Cache::write_unit`]: a unit punched in part would be rewritten
+    /// whole below, its firm blocks with it, unsynced until that sync),
+    /// and that sync covers it. Only space is at stake: an absent block is never read from
     /// the image, and a fill or a write replaces it. A file system that
     /// cannot deallocate keeps them; another failure refuses the start
     /// (the conservative reading), with nothing of the map written,
@@ -1794,7 +1982,18 @@ impl<D: Dir> InPlace<D> {
                         // The defect: the blocks stay allocated.
                         continue;
                     }
-                    match self.home.deallocate(first * BLOCK_SIZE, count * BLOCK_SIZE) {
+                    // Whole write units only (M3.9's preparation, the
+                    // page-size audit): a unit punched in part is
+                    // rewritten whole below, a firm neighbour's bytes
+                    // with it, and not synced until the start's sync. A
+                    // dropped block left allocated costs only space.
+                    let unit = cache.write_unit;
+                    let at = (first * BLOCK_SIZE).div_ceil(unit) * unit;
+                    let end = (first + count) * BLOCK_SIZE / unit * unit;
+                    if at >= end {
+                        continue;
+                    }
+                    match self.home.deallocate(at, end - at) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
                         Err(e) => return Err(format!("deallocating dropped blocks: {e}")),
@@ -1873,9 +2072,14 @@ impl<D: Dir> InPlace<D> {
     /// its blocks answers none (nit 1 of #198's review; its next look's
     /// answer (4)). The read is the same one when it is asked again for
     /// the same range: the channel asks again with what it asked first.
-    pub(super) fn volume_read_waits(&mut self, first: u64, count: u64) -> io::Result<bool> {
+    /// Where every absent block is in content kept of a fetch passed
+    /// through (a fill's that met ENOSPC, or a scrub's), the read is
+    /// answered from it ([`ChannelRead::Passed`]; M3.9's preparation),
+    /// as a kernel's read is ([`InPlace::answer_passed`]).
+    pub(super) fn volume_read_waits(&mut self, first: u64, count: u64) -> io::Result<ChannelRead> {
+        let covered = self.passed_covers(first * BLOCK_SIZE, count * BLOCK_SIZE);
         let Some(cache) = &mut self.cache else {
-            return Ok(false);
+            return Ok(ChannelRead::Image);
         };
         let absent: Vec<(u64, u64)> = cache
             .map
@@ -1891,17 +2095,22 @@ impl<D: Dir> InPlace<D> {
         if absent.is_empty() {
             if let Some(at) = at {
                 cache.awaited.remove(at);
+                self.let_go_passed();
             }
-            return Ok(false);
+            return Ok(ChannelRead::Image);
         }
         match at.map(|at| (at, cache.awaited.get(at).and_then(|read| read.failed))) {
             Some((at, Some(kind))) => {
                 cache.awaited.remove(at);
+                self.let_go_passed();
                 return Err(io::Error::new(kind, "a fetch of the base's blocks failed"));
             }
+            _ if covered => return Ok(ChannelRead::Passed),
             Some((_, None)) => {}
             None => {
                 if cache.awaited.len() == AWAITED_KEPT {
+                    // The oldest goes, and the content kept for it with
+                    // it, at the next let-go (`run_reads`).
                     cache.awaited.pop_front();
                 }
                 cache.awaited.push_back(Awaited {
@@ -1919,7 +2128,7 @@ impl<D: Dir> InPlace<D> {
             vec![(first, first + count)]
         };
         self.begin_fetches(absent, &own);
-        Ok(true)
+        Ok(ChannelRead::Wait)
     }
 
     /// The channel's read of `count` blocks from block `first` is no
@@ -1937,6 +2146,7 @@ impl<D: Dir> InPlace<D> {
                 .awaited
                 .retain(|read| !(read.first == first && read.count == count));
         }
+        self.let_go_passed();
     }
 
     /// The base commit a `cache` volume's map names: the committed cut
@@ -1992,6 +2202,8 @@ impl<D: Dir> InPlace<D> {
                 passes: evicted.passes,
                 scrub: cache.scrub,
                 ahead_bytes: cache.ahead.saturating_mul(BLOCK_SIZE),
+                fetching_bytes: cache.fetching_blocks.saturating_mul(BLOCK_SIZE),
+                fetching_bytes_max: cache.fetching_blocks_max.saturating_mul(BLOCK_SIZE),
                 ahead_cap: cache.ahead_cap,
                 ..cache.figures
             }
