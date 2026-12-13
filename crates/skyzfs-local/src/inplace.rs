@@ -691,7 +691,8 @@ impl Mutants {
     /// step 7; finding 3 of the review of #259).
     pub(crate) const CACHE_CHANNEL_AHEAD: u128 = 1 << 125;
     /// ENOSPC from a fill's write of the image fails the volume, as
-    /// before (a fetch that fails must fail only its reads, M3.8).
+    /// before (M3.8: such a fill is passed through, and fails neither
+    /// its reads nor the volume).
     pub(crate) const FILL_ENOSPC_FAILS: u128 = 1 << 126;
 
     pub(crate) fn has(self, flag: u128) -> bool {

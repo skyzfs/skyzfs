@@ -138,11 +138,21 @@ fn content_within(
     block: u64,
     limit: Duration,
 ) -> Result<Result<Vec<u8>, BlkError>, String> {
+    read_within(store, block, 1, limit)
+}
+
+/// [`content_within`] for `count` blocks from `block`.
+fn read_within(
+    store: &mut InPlace<SimDisk>,
+    block: u64,
+    count: u64,
+    limit: Duration,
+) -> Result<Result<Vec<u8>, BlkError>, String> {
     let id = 5000 + block;
     store
         .submit(Request {
             id: RequestId(id),
-            op: read_op(block, 1),
+            op: read_op(block, count),
         })
         .map_err(|e| format!("submit: {e:?}"))?;
     let began = std::time::Instant::now();
@@ -288,59 +298,148 @@ fn a_failed_fetch_fails_its_reads_and_not_the_volume() {
 }
 
 /// A fill that meets a full file system (ENOSPC from its write of the
-/// image) fails its fetch, and not the volume (the lead's rule: a fetch
-/// that fails never fails the volume): the read that waited for it fails
-/// with ENOSPC's error, as for a fetch that ended in an error, and its
-/// block stays absent. Once there is room the volume goes on: a write
-/// is written, and a read of the block asks again and reads the base.
-fn fill_enospc(mutants: u128, io: IoMode) -> Result<(), String> {
+/// image) passes its fetch through, as a scrub's is (M3.8, the lead's
+/// ruling on the cache rig's ENOSPC run): the read that waited for it is
+/// answered with the right bytes, its absent blocks from the fetched
+/// content and its present one from the image; nothing is stored nor
+/// marked, and the volume goes on. A read while there is still no room
+/// fetches again and is answered again. Once there is room the volume
+/// goes on as before: a write is written, a read fetches and fills, and
+/// the next read of the block asks nothing. The channel's read that
+/// waited for such a fill fails with ENOSPC's error, once.
+fn fill_enospc(mutants: u128, scrub_mutants: u8, io: IoMode) -> Result<(), String> {
     let disk = cache_disk(7, 0);
     let (mut store, control) = start_cache(&disk, mutants, io, BOOT, false)?;
+    store.plant_scrub(scrub_mutants);
+    let limit = Duration::from_secs(5);
+    if write(&mut store, 21, 0x21).is_err() {
+        return Err("a write before the file system filled up".into());
+    }
     disk.fill_up(HOME_NAME);
-    // Bounded: a fill that swallowed its ENOSPC (no `fail_reads`, the
-    // block still absent) refetches without end and never answers the
+    // Bounded: a fill that swallowed its ENOSPC (nothing kept, the
+    // blocks still absent) refetches without end and never answers the
     // read; that must end the test with an error, not spin (the review
     // of #267).
-    match content_within(&mut store, 20, Duration::from_secs(5))? {
-        Err(BlkError::Io(io::ErrorKind::StorageFull)) => {}
+    let mut want = base_of(20);
+    want.extend_from_slice(&[0x21; BLOCK_USIZE]);
+    want.extend_from_slice(&base_of(22));
+    match read_within(&mut store, 20, 3, limit)? {
+        Ok(got) if got == want => {}
+        Ok(_) => return Err("the read whose fill met ENOSPC read wrong bytes".into()),
         other => return Err(format!("the read whose fill met ENOSPC: {other:?}")),
     }
     if store.is_failed() {
         return Err("the fill's ENOSPC failed the volume".into());
     }
-    if store.cache_figures().map(|f| f.filled) != Some(0) {
-        return Err("a block counted as filled".into());
+    let figures = store.cache_figures().ok_or("a cache volume")?;
+    if (figures.present_blocks, figures.filled, figures.passed) != (1, 0, 0) {
+        return Err(format!(
+            "present {}, filled {}, passed {}: the fill stored or counted a block",
+            figures.present_blocks, figures.filled, figures.passed
+        ));
+    }
+    let asked = control.asked().len();
+    match content_within(&mut store, 20, limit)? {
+        Ok(got) if got == base_of(20) => {}
+        other => return Err(format!("a second read with no room: {other:?}")),
+    }
+    if control.asked().len() != asked + 1 {
+        return Err(format!(
+            "not fetched again with no room: {:?}",
+            control.asked()
+        ));
+    }
+    // The channel's read is answered from the image only.
+    let mut buf = Buf::zeroed(1);
+    let mut done = Vec::new();
+    if store.read_volume(22, &mut buf).ok() != Some(false) {
+        return Err("the channel's read did not wait".into());
+    }
+    let began = std::time::Instant::now();
+    let failed = loop {
+        store.poll(&mut done);
+        match store.read_volume(22, &mut buf).map_err(|e| e.kind()) {
+            Ok(false) if began.elapsed() < limit => continue,
+            other => break other,
+        }
+    };
+    if failed != Err(io::ErrorKind::StorageFull) {
+        return Err(format!(
+            "the channel's read whose fill met ENOSPC: {failed:?}"
+        ));
+    }
+    if store.is_failed() {
+        return Err("the channel's read failed the volume".into());
     }
     disk.make_room();
-    if write(&mut store, 21, 0x21).is_err() {
+    if write(&mut store, 23, 0x23).is_err() {
         return Err("a write after the room came back".into());
     }
-    if content(&mut store, 21) != Ok(vec![0x21; BLOCK_USIZE]) {
+    if content(&mut store, 23) != Ok(vec![0x23; BLOCK_USIZE]) {
         return Err("the write did not read back".into());
     }
-    if content(&mut store, 20) != Ok(base_of(20)) {
-        return Err("the block was not fetched again".into());
+    match read_within(&mut store, 20, 3, limit)? {
+        Ok(got) if got == want => {}
+        other => return Err(format!("the read once there was room: {other:?}")),
     }
-    if control.asked() != vec![(20, 1), (20, 1)] {
-        return Err(format!("asked: {:?}", control.asked()));
+    let figures = store.cache_figures().ok_or("a cache volume")?;
+    if (figures.present_blocks, figures.filled) != (4, 2) {
+        return Err(format!(
+            "present {}, filled {}: the fill once there was room",
+            figures.present_blocks, figures.filled
+        ));
+    }
+    let asked = control.asked().len();
+    if figures.fetches != asked as u64 {
+        return Err(format!("fetches {} for {asked} asked", figures.fetches));
+    }
+    if content(&mut store, 22) != Ok(base_of(22)) || control.asked().len() != asked {
+        return Err(format!(
+            "the filled block was fetched again: {:?}",
+            control.asked()
+        ));
     }
     Ok(())
 }
 
 #[test]
-fn a_fill_that_meets_enospc_fails_its_fetch_and_not_the_volume() {
+fn a_fill_that_meets_enospc_passes_its_fetch_through() {
     for io in [IoMode::default()].into_iter().chain(OTHER_IO) {
-        fill_enospc(0, io).unwrap_or_else(|e| panic!("{io:?}: {e}"));
+        fill_enospc(0, 0, io).unwrap_or_else(|e| panic!("{io:?}: {e}"));
     }
 }
 
 /// The defect: a fill's ENOSPC fails the volume, as before.
 #[test]
 fn the_fill_enospc_test_notices_a_fill_that_fails_the_volume() {
-    let e = fill_enospc(Mutants::FILL_ENOSPC_FAILS, IoMode::default())
+    let e = fill_enospc(Mutants::FILL_ENOSPC_FAILS, 0, IoMode::default())
         .expect_err("the defect is noticed");
     assert!(
         e.contains("the read whose fill met ENOSPC: Err(Failed)"),
+        "{e}"
+    );
+}
+
+/// The defect: a fill's ENOSPC fails its fetch's waiting reads (the
+/// kernel's EIO; the cache rig's ENOSPC run).
+#[test]
+fn the_fill_enospc_test_notices_a_read_failed_for_a_full_disk() {
+    let e = fill_enospc(0, ScrubMutants::ENOSPC_FAILS_READS, IoMode::default())
+        .expect_err("the defect is noticed");
+    assert!(
+        e.contains("the read whose fill met ENOSPC: Err(Io(StorageFull))"),
+        "{e}"
+    );
+}
+
+/// The defect: a fill's ENOSPC marks its blocks present though it stored
+/// none of them.
+#[test]
+fn the_fill_enospc_test_notices_blocks_marked_and_not_stored() {
+    let e = fill_enospc(0, ScrubMutants::ENOSPC_MARKS, IoMode::default())
+        .expect_err("the defect is noticed");
+    assert!(
+        e.contains("the read whose fill met ENOSPC read wrong bytes"),
         "{e}"
     );
 }
