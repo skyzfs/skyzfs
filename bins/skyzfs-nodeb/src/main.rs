@@ -3333,6 +3333,27 @@ mod tests {
         assert!(!about_content(&EngineError::Conflict));
     }
 
+    /// `rollback`'s line and exit for each outcome: the rig reads 6 (head
+    /// moved under the swap) as an answer to retry or report, 3 as no
+    /// snapshot, 0 with head's new commit. `Raced` comes from
+    /// `Engine::rollback`'s `Conflict`, which a test cannot time.
+    #[test]
+    fn rollback_said_gives_each_outcome_its_line_and_exit() {
+        let head = [0xab; 32];
+        assert_eq!(
+            rollback_said("t", &RolledBack::To(head)),
+            (format!("head\t{}", "ab".repeat(32)), 0)
+        );
+        assert_eq!(
+            rollback_said("t", &RolledBack::Absent),
+            ("snap\tnone\tt".to_string(), 3)
+        );
+        assert_eq!(
+            rollback_said("t", &RolledBack::Raced),
+            ("head\tmoved".to_string(), 6)
+        );
+    }
+
     /// `rollback` (M3.8 Q8, the cache rig's crebase): head goes back to
     /// the commit `snap/T` names, as `Engine::rollback` puts it, and the
     /// row is left naming the cut it named; a snapshot that is not there
