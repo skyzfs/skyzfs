@@ -78,7 +78,21 @@ is "a name inside another is not offered" \
     "missing hydrate-evicts missing hydrate-overwrites missing promote-map-first "
 
 # The wait for a status word, and the polls until the promotion, against a
-# fake daemon whose status says the word from its Nth read on.
+# fake daemon whose status says the word from its Nth read on. The clock is
+# a fake: SECONDS unset is a plain variable, set to 1000 (so that a count
+# not taken from the wait's start shows), and each sleep moves it on by
+# TICK s; it moves nowhere else. Bash's own SECONDS counts whole seconds of
+# the wall clock, so a wait that read the word at once could still say 1 s
+# where a second began between its start and its read. Past the 100th
+# sleep the clock jumps on by 10^6 s, past any limit: a wait or poll that
+# would never end on TICK 0 ends there, and fails, instead of hanging.
+fake_clock() { # TICK
+    unset SECONDS; SECONDS=1000; FAKE_SLEEPS=0
+    eval "sleep() {
+        FAKE_SLEEPS=\$((FAKE_SLEEPS + 1))
+        if [ \"\$FAKE_SLEEPS\" -gt 100 ]; then SECONDS=\$((SECONDS + 1000000)); else SECONDS=\$((SECONDS + $1)); fi
+    }"
+}
 mkdir -p "$T/w"
 cat > "$T/w/skyzfsd" <<EOF
 #!/bin/bash
@@ -91,22 +105,22 @@ EOF
 chmod +x "$T/w/skyzfsd"
 wait_with() { # at word limit
     rm -f "$T/w/n"; echo "$1" > "$T/w/at"; echo "$2" > "$T/w/word"
-    ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd; hy_wait x cache_hydrate waiting "$3" )
+    ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd; fake_clock 1; hy_wait x cache_hydrate waiting "$3" )
     echo "$(tr '\n' ' ' < "$T/w/x-wait.tsv")|$(head -n 1 "$T/w/x-status.txt")"
 }
 is "the wait: the word come at the first read, the seconds it took, the status kept" "$(wait_with 1 waiting 10)" \
     "seconds	0 limit	10 |cache_hydrate waiting"
 is "the wait: the word not come in its limit, none, the last status kept" "$(wait_with 100000 waiting 1)" \
     "seconds	none limit	1 |cache_hydrate running"
-poll_with() { # at word limit
+poll_with() { # at word limit tick
     rm -f "$T/w/n"; echo "$1" > "$T/w/at"; echo "$2" > "$T/w/word"
-    ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd; sleep() { :; }; hy_poll p "$3" )
+    ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd; fake_clock "$4"; hy_poll p "$3" )
     echo "$(tr '\n' ' ' < "$T/w/p-wait.tsv")|$(($(wc -l < "$T/w/p-polls.tsv") - 1))|$(head -n 1 "$T/w/p-status.txt")"
 }
-is "the polls: until promoted, a row each, the word and the status kept" "$(poll_with 3 promoted 10)" \
+is "the polls: until promoted, a row each, the word and the status kept" "$(poll_with 3 promoted 10 0)" \
     "seconds	0 word	promoted limit	10 |3|cache_hydrate promoted"
-is "... a stop ends them too" "$(poll_with 2 stopped 10 | cut -d'|' -f1,2)" "seconds	0 word	stopped limit	10 |2"
-is "... none in the limit: none, the last word" "$(poll_with 100000 promoted 1 | cut -d'|' -f1)" \
+is "... a stop ends them too" "$(poll_with 2 stopped 10 0 | cut -d'|' -f1,2)" "seconds	0 word	stopped limit	10 |2"
+is "... none in the limit: none, the last word" "$(poll_with 100000 promoted 1 1 | cut -d'|' -f1)" \
     "seconds	none word	running limit	1 "
 is "... the columns are the keys, each row its values" \
     "$(head -n 1 "$T/w/p-polls.tsv" | cut -f 1-3) $(sed -n 2p "$T/w/p-polls.tsv" | cut -f 2,3,9,11)" \
