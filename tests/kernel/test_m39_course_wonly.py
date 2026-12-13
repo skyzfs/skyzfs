@@ -40,7 +40,7 @@ class Judge(unittest.TestCase):
     def tearDown(self):
         self.t.cleanup()
 
-    def run_(self, depth=64, leg=None, held=(5, 1, 30), polls=True, writer=None):
+    def run_(self, depth=64, leg=None, held=(5, 1, 30), polls=True, writer=None, hold_at=DOWN + 120_000):
         """A run that passes, changed by the arguments: held is
         (writes_held_max, past_bound, held_max); the writer writes
         100 MiB/s up to DOWN + 100 s, nothing until BACK + 60 s, then
@@ -60,20 +60,21 @@ class Judge(unittest.TestCase):
             wh, pb, hm = held
             base = {'cache_used_image': str(5 << 30), 'cache_used_copies': '0', 'cache_used_state': '0'}
             rows = [{'ms': T0, 'free': 10 << 30, 's': dict(base, cache_writes_held_max='0', cache_past_bound='0',
-                                                            held_max='3', cache_writes_held='0', cache_hold='0')},
-                    {'ms': DOWN + 40_000, 'free': 6 << 30,
+                                                            held_max='3', cache_writes_held='0', cache_hold='none')},
+                    {'ms': hold_at - 1000, 'free': 6 << 30,
                      's': dict(base, cache_writes_held_max='0', cache_past_bound=str(pb), held_max='9',
-                               cache_writes_held='0', cache_hold='0', cache_overshoot_max='0',
+                               cache_writes_held='0', cache_hold='none', cache_overshoot_max='0',
                                cache_used_image=str(6 << 30))},
-                    {'ms': DOWN + 120_000, 'free': 0,
+                    {'ms': hold_at, 'free': 0,
                      's': dict(base, cache_writes_held_max=str(wh), cache_past_bound=str(pb), held_max=str(hm),
-                               cache_writes_held=str(wh), cache_hold='3' if wh else '0',
+                               cache_writes_held=str(wh), cache_hold='enospc' if wh else 'none',
+                               cache_reads_waiting='2',
                                cache_held_oldest_ms='500000', cache_held_longest_ms='500000',
                                cache_fetching_bytes_max='0', cache_overshoot_max=str(5 << 30),
                                cache_used_image=str(10 << 30), cache_since_cut=str(9 << 30))},
                     {'ms': END, 'free': 5 << 30,
                      's': dict(base, cache_writes_held_max=str(wh), cache_past_bound=str(pb), held_max=str(hm),
-                               cache_writes_held='0', cache_hold='0', cache_held_oldest_ms='0',
+                               cache_writes_held='0', cache_hold='none', cache_held_oldest_ms='0',
                                cache_held_longest_ms='740000', cache_fetching_bytes_max='0',
                                cache_overshoot_max=str(5 << 30))}]
             write(os.path.join(d, 'polls.jsonl'), ''.join(json.dumps(r) + '\n' for r in rows))
@@ -98,16 +99,56 @@ class Judge(unittest.TestCase):
 
     def test_no_held_write_is_case_not_reached(self):
         self.run_(held=(0, 1, 30))
-        self.assertEqual(self.verdict(), 'ERROR case not reached (writes_held_max 0, past_bound 1)')
+        self.assertEqual(self.verdict(), 'ERROR case not reached (with the store down writes_held_max grew 0 '
+                                         'and past_bound 1; at the end 0 and 1)')
 
     def test_no_fallback_is_case_not_reached(self):
         self.run_(held=(5, 0, 30))
-        self.assertEqual(self.verdict(), 'ERROR case not reached (writes_held_max 5, past_bound 0)')
+        self.assertEqual(self.verdict(), 'ERROR case not reached (with the store down writes_held_max grew 5 '
+                                         'and past_bound 0; at the end 5 and 0)')
+
+    def test_holds_only_after_the_store_came_back_are_case_not_reached(self):
+        # The pool stalled on a read with the store down, and held its
+        # writes past the bound only once the store answered again.
+        self.run_(hold_at=BACK + 10_000)
+        self.assertTrue(self.verdict().startswith('ERROR case not reached (with the store down '
+                                                  'writes_held_max grew 0 and past_bound 0; at the end 5 and 1)'),
+                        self.verdict())
+
+    def test_holds_from_before_the_outage_do_not_count(self):
+        self.run_(hold_at=DOWN - 1000)
+        self.assertTrue(self.verdict().startswith('ERROR case not reached'), self.verdict())
+
+    def polls_at(self, rows):
+        """Replace the run's statuses: (ms, writes_held_max, past_bound)."""
+        write(os.path.join(self.out, 'wonly-64', 'polls.jsonl'), ''.join(json.dumps(
+            {'ms': ms, 's': {'cache_writes_held_max': str(wh), 'cache_past_bound': str(pb), 'held_max': '9'}}) + '\n'
+            for ms, wh, pb in rows))
+
+    def test_a_write_held_before_the_outage_does_not_count(self):
+        self.run_()
+        self.polls_at([(T0, 0, 0), (DOWN - 1000, 4, 0), (DOWN + 60_000, 4, 2), (END, 4, 2)])
+        self.assertTrue(self.verdict().startswith('ERROR case not reached (with the store down writes_held_max '
+                                                  'grew 0 and past_bound 2'), self.verdict())
+
+    def test_the_fallback_after_the_store_started_does_not_count(self):
+        # past_bound grows between up_ms (docker start) and back_ms.
+        self.run_()
+        self.polls_at([(T0, 0, 0), (DOWN + 60_000, 4, 0), (UP + 1000, 4, 1), (END, 4, 1)])
+        self.assertTrue(self.verdict().startswith('ERROR case not reached (with the store down writes_held_max '
+                                                  'grew 4 and past_bound 0'), self.verdict())
+
+    def test_grew(self):
+        polls = [{'ms': 1, 's': {'k': '2'}}, {'ms': 5, 's': {'k': '3'}}, {'ms': 9, 's': {'k': '7'}}]
+        self.assertEqual(cw.grew(polls, 'k', 5, 8), 0)
+        self.assertEqual(cw.grew(polls, 'k', 4, 9), 5)
+        self.assertEqual(cw.grew(polls, 'k', 0, 9), 7)
+        self.assertIsNone(cw.grew(polls, 'k', None, 9))
 
     def test_case_not_reached_is_said_after_a_failure(self):
         self.run_(held=(0, 0, 30), leg={'pool_health': 'SUSPENDED'})
-        self.assertEqual(self.verdict(), 'FAILED the pool is SUSPENDED; and case not reached '
-                                         '(writes_held_max 0, past_bound 0)')
+        self.assertEqual(self.verdict(), 'FAILED the pool is SUSPENDED; and case not reached (with the store '
+                                         'down writes_held_max grew 0 and past_bound 0; at the end 0 and 0)')
 
     def test_a_wrong_depth_is_an_error(self):
         self.run_(leg={'depth_status': 256, 'depth_ok': 0})
@@ -189,7 +230,9 @@ class Judge(unittest.TestCase):
         self.run_()
         r = cw.runs(self.out)[0]
         self.assertEqual(r['write MiB/s (up / down / back)'], '100.0 / 16.7 / 40.0')
-        self.assertEqual(r['holds seen'], 'ENOSPC')
+        self.assertEqual(r['holds seen'], 'enospc')
+        self.assertEqual(r['held / past bound with the store down'], '+5 / +1')
+        self.assertEqual(r['reads waiting (max, store down)'], '2')
         self.assertEqual(r['first hold after the stop'], '120 s')
         self.assertEqual(r['oldest hold ms (seen / longest)'], '500000 / 740000')
         self.assertTrue(r['past the bound (max)'].startswith('5.00 GiB used over'), r['past the bound (max)'])

@@ -29,9 +29,12 @@ in order (each has its test in test_m39_course_wonly.py):
   wrote nothing after the store's return, or did not stop within 600 s
   when told, or the final `zpool sync` failed; a write error other than
   ENOSPC; serve not ending 0 at its SIGTERM.
-- ERROR "case not reached": cache_writes_held_max or cache_past_bound 0
-  (a run that never held a write past the bound shows nothing of the
-  course, never a pass; after an ERROR or FAILED it is said too).
+- ERROR "case not reached": cache_writes_held_max or cache_past_bound
+  did not grow while the store was down (from the last status read at
+  or before down_ms to the last at or before up_ms): a run that held no
+  write past the bound with the store down shows nothing of the course,
+  never a pass, even where it held writes after the store came back;
+  after an ERROR or FAILED it is said too.
 - PASS otherwise.
 """
 import argparse
@@ -47,7 +50,7 @@ import m39_pilot as mp  # noqa: E402
 COURSE = 'wonly'
 TITLE = 'a writer that never reads, at the least bound (wonly), one row a run'
 COLS = ('run', 'bound / file system', 'depth asked / status', 'held_max', 'writes_held_max', 'past_bound',
-        'holds seen', 'oldest hold ms (seen / longest)', 'fetching_bytes_max', 'past the bound (max)',
+        'held / past bound with the store down', 'reads waiting (max, store down)', 'holds seen', 'oldest hold ms (seen / longest)', 'fetching_bytes_max', 'past the bound (max)',
         'write MiB/s (up / down / back)', 'first hold after the stop', 'resumed', 'pool', 'verdict')
 CHUNK = 4 << 20
 RAND_IO = 128 << 10
@@ -194,12 +197,34 @@ def read_writer(path):
 
 
 def at(rows, ms):
-    """Bytes written by ms (the last line at or before it)."""
-    v = None
+    """Bytes written by ms (the last line at or before it; the first
+    line where ms comes before it, as the writer's start does)."""
+    if not rows:
+        return None
+    v = rows[0][1]
     for r in rows:
         if r[0] <= ms:
             v = r[1]
     return v
+
+
+def grew(polls, key, lo, hi):
+    """How much KEY grew from the last status at or before lo to the
+    last at or before hi; None where either is missing."""
+    if lo is None or hi is None:
+        return None
+    a = b = None
+    for r in polls:
+        v = mp.num(r.get('s', {}).get(key))
+        if v is None:
+            continue
+        if r.get('ms', 0) <= lo:
+            a = v
+        if r.get('ms', 0) <= hi:
+            b = v
+    if b is None:
+        return None
+    return b - (a or 0)
 
 
 def rate(rows, lo, hi):
@@ -214,6 +239,7 @@ def rate(rows, lo, hi):
 
 def facts(leg, polls, rows):
     down, back = mp.num(leg.get('down_ms')), mp.num(leg.get('back_ms'))
+    up = mp.num(leg.get('up_ms'))
     end = mp.num(leg.get('writer_end_ms'))
     last = rows[-1] if rows else None
     after = None
@@ -228,6 +254,8 @@ def facts(leg, polls, rows):
         'wh': mp.last_num(polls, 'cache_writes_held_max'),
         'pb': mp.last_num(polls, 'cache_past_bound'),
         'hm': mp.last_num(polls, 'held_max'),
+        'wh_down': grew(polls, 'cache_writes_held_max', down, up),
+        'pb_down': grew(polls, 'cache_past_bound', down, up),
         'writer': bool(rows),
         'writer_rc': leg.get('writer_rc'),
         'errors': last[3] if last else 0,
@@ -284,13 +312,14 @@ def rules(f):
         failures.append(f"{f['errors']} write errors (last: {f['last_error']})")
     if f['serve_rc'] != '0':
         failures.append(f"serve ended {f['serve_rc'] or 'n/a'} at its SIGTERM")
-    reached = bool(f['wh']) and bool(f['pb'])
+    reached = bool(f['wh_down']) and bool(f['pb_down'])
     return errors, failures, reached
 
 
 def verdict(f):
     errors, failures, reached = rules(f)
-    missed = f"case not reached (writes_held_max {mp.fmt(f['wh'])}, past_bound {mp.fmt(f['pb'])})"
+    missed = (f"case not reached (with the store down writes_held_max grew {mp.fmt(f['wh_down'])} and "
+              f"past_bound {mp.fmt(f['pb_down'])}; at the end {mp.fmt(f['wh'])} and {mp.fmt(f['pb'])})")
     if reached:
         return mp.verdict_words(errors, failures)
     if errors or failures:
@@ -326,7 +355,8 @@ def runs(out):
         f = facts(leg, polls, rows)
         bound, fs = mp.num(leg.get('bound')), mp.num(leg.get('fs_bytes'))
         start, down, up, back = (mp.num(leg.get(k)) for k in ('writer_ms', 'down_ms', 'up_ms', 'back_ms'))
-        holds = sorted({mp.num(r.get('s', {}).get('cache_hold')) for r in polls} - {None, 0})
+        # cache_hold as the status prints it (`none`, `enospc`, ...).
+        holds = sorted({str(r.get('s', {}).get('cache_hold')) for r in polls} - {'None', 'none', '0'})
         us = [u for u in (used(r) for r in polls) if u is not None]
         frees = [r['free'] for r in polls if isinstance(r.get('free'), int)]
         fh = first_hold_s(polls, down)
@@ -337,8 +367,11 @@ def runs(out):
             'held_max': mp.fmt(f['hm']),
             'writes_held_max': mp.fmt(f['wh']),
             'past_bound': mp.fmt(f['pb']),
-            'holds seen': ','.join({1: 'bound', 2: 'free space', 3: 'ENOSPC'}.get(h, str(h)) for h in holds)
-                          or 'none',
+            'held / past bound with the store down': f"+{mp.fmt(f['wh_down'])} / +{mp.fmt(f['pb_down'])}",
+            'reads waiting (max, store down)': mp.fmt(mp.max_num(
+                [r for r in polls if down is not None and up is not None and down < r.get('ms', 0) <= up],
+                'cache_reads_waiting')),
+            'holds seen': ','.join(holds) or 'none',
             'oldest hold ms (seen / longest)': f"{mp.fmt(mp.max_num(polls, 'cache_held_oldest_ms'))} / "
                                                f"{mp.fmt(mp.last_num(polls, 'cache_held_longest_ms'))}",
             'fetching_bytes_max': mp.fmt(mp.last_num(polls, 'cache_fetching_bytes_max')),
