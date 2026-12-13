@@ -432,7 +432,23 @@ there, and the user decides when it merges.
   it does alone and is refused as it would be alone; the same name
   twice is refused, and so are two pairs where the second changes
   nothing, `hold-error` with `no-wake` and `no-evict` with
-  `punch-first` (all exit 2).
+  `punch-first` (all exit 2). Since M3.7 (PR 1) `serve --hydrate[=MIB]`
+  (1 to 4096 MiB a second, 32 bare; any build) fetches a `cache`
+  volume's absent blocks in the background, below the foreground and
+  never past a hold or the free space a foreground write needs, with
+  eviction off, and then promotes it to `complete` (the volume file
+  rewritten by a new file, sync, rename and directory sync, and only
+  then `present.map` removed); on a `complete` volume it does nothing;
+  a bound that cannot hold every block is refused (exit 1). Status is
+  version 27 (`SKYZST27`, 1760 bytes: `cache_hydrate` and six more
+  after version 26's keys; 24 to 26 still read), and `skyzfs-agent
+  restore --hydrate[=MIB]` passes the flag to its serve. The
+  test-hooks build adds `serve --kill-at-promote new|rename|sync|remove`
+  and three plants, `promote-map-first`, `hydrate-evicts` and
+  `hydrate-overwrites`, on a usage line of their own (so the
+  `|punch-first]` edit still holds), each with `--hydrate` only; a third
+  refused pair is `no-evict` with `hydrate-evicts`. The M3 notes' "M3.7:
+  as built" has the rest.
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the
