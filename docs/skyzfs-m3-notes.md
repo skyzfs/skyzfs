@@ -1062,3 +1062,26 @@ Unproven without a real run on a kernel with 16 or 64 KiB pages: that a direct w
 - **A G2 course on the 64 GiB pool**: tpcb with MinIO stopped for 10 minutes, at device depth 64 and at 256 (a daemon restart between them: the maxima are never reset in a serve): read `held_max` against `depth`, `cache_writes_held_max`, `cache_held_oldest_ms` over time and `cache_held_longest_ms` at the end, `cache_fetching_bytes_max`, the hold's word and `upload_state`; as figures for the lead.
 - **The import's cold cache** on the 64 GiB pool (a `cache` volume with nothing present, the base in MinIO): the blocks fetched by `zpool import` and its time, also at an origin delay of 10 ms, as INFO; and a pin that the mount completes within 30 s at 64 GiB.
 - **`demote --dry-run` on a kernel**: before a demotion, exit 0 and the directory byte-identical; with a daemon serving, 2 and the "would exit 5" line.
+
+## M3.9 exit runs: what the rigs measured (testing's runs 49144597596, 49151490085, 49163784070, 49166788387, 49171607923, 49171610723, 49174223788; the lead, 2026-12-13)
+
+These are testing's figures as sent to the lead, on GitHub-hosted 26.04 runners (4 vCPU, 15.6 GiB, 10 ms origin unless said). The courses are on branches `skyzfs-testing-m39-pilot` and `skyzfs-testing-m39-restore` and come in by pull request. Runner noise applies: two arm64 runners differed by 2.4 to 2.5 times in tpcb.
+
+**Cold restore (G2, design line 549).** Restore to the first read of `PG_VERSION` at 10 ms, five cold repetitions each, 4, 16 and 64 GiB, two runs per image: 3.4 to 5.2 s worst case, median 3.3 to 4.6 s, and it does not grow with size (1280 to 1740 blocks, 19 to 38 fetches; import 0.07 to 0.19 s, GUID rewrite 1.2 to 1.8 s). At 0 ms the worst case is 2.4 to 3.4 s. The pin is 30 s: passed everywhere.
+
+**Hydration at a given rate (64 GiB, tpcb, 10 ms).** The criterion is "the 30 s mean tpcb reaches half the same pool served complete (brackets on one runner) by t=300 s", t=0 being the restore's start. Half is reached at t=34 to 39 s at every rate on amd64 and at 64 and 128 MiB/s on arm64 (35 to 37 s). At `--hydrate=256`: amd64 half at 38 to 39 s, promoted at about 266 s, walk 248 MiB/s (four runs); arm64 half at 257 to 369 s, one run FAILED (brackets 2537 tps, mean 760 at t=300 s, walk 185 MiB/s, local disk about 200 MB/s, tpcb 600 to 750 until promotion), and p99 rose from 14.5 to 25.9 ms (37.4 against 11.1 ms after promotion on the slow runner). At 64 and 128 MiB/s a 64 GiB volume is not promoted within 420 s. The default (32 MiB/s) reaches 15% in 300 s. One arm64 leg of the sweep ended on the rig's disk guard (the legs' uploads fill the runner's MinIO), an ERROR and no verdict on the daemon.
+
+**What the walk yields to.** `hydrate.rs` yields on a read waiting for a fetch, a deferred request, a held write and free-space headroom; nothing in it watches local disk or CPU. In every 256 leg the first three never fired, yet foreground p99 rises with the rate. Status v28 has no fetch-wait time or latency percentile (the latency figures are pgbench's). Decisions (lead): the criterion is judged at `--hydrate=128`; 256 is INFO with this finding; the default's own point is measured as INFO; a throttle on local I/O is an M4 item, not M3.
+
+**Held writes and the depth (G2's second reading).** tpcb with the store down never meets a held write: it writes over blocks the database holds (never held), the image reaches the eviction threshold, eviction drops committed chunks that still hold live blocks, and reads wait on the stopped store until the database stops (4 to 11 reads waiting, tps 14 to 70, `writes_held_max` 0, `held_max` 13 to 18). That is "a read that misses waits and nothing fails": pools healthy, no pgbench failure, tpcb back in 0.2 to 7.3 s of the store's return. A bound bigger than the 4.7 GB working set plus 17 MB/s for 720 s (about 18 to 20 GiB) would hold no write either. The write-only course (a writer that never reads, in-place overwrite of a 4 GiB file, recordsize 1M, ARC warm, bound 5.3 GB, store down about 10 minutes):
+
+| image, depth | `held_max`/depth | `writes_held_max` (+down) | `past_bound` (+down) | oldest hold | resume | verdict |
+|---|---|---|---|---|---|---|
+| amd64 64 | 10/64 | 2 (+2) | 180 (+80) | 885 s | 315 s | PASS |
+| amd64 256 | 13/256 | 10 (+0) | 94 (+9) | 205 s | 6.1 s | INFO, reads stall first |
+| arm64 64 | 10/64 | 2 (+2) | 157 (+62) | 927 s | 365 s | PASS |
+| arm64 256 | 13/256 | 9 (+0) | 113 (+25) | 204 s | 6.9 s | INFO, reads stall first |
+
+`held_max` stayed at 10 to 18 in every run, at depth 64 and 256 alike: the depth is never the limit. The depth cap 256 is still not shown safe (a hold at 256 was not reached; 256 always ran second on a fresh volume, so one run with it first is owed), and nothing here raises the cap or the floor of 64. The wrong-write-only judge counted holds after the store returned; fixed in `aa1f1bb5`.
+
+**Cost.** One full-length job is 30 to 77 runner-minutes by course; the pilot's 137 runner-minutes included the CI the push starts.
