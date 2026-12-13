@@ -15,6 +15,7 @@
 //! skyzfs-nodeb set-row --endpoint URL --bucket B --volume NAME --row ROW [--expect-row ROW]
 //! skyzfs-nodeb snap-row --endpoint URL --bucket B --volume NAME --snapshot T [--out FILE]
 //! skyzfs-nodeb move-snap --endpoint URL --bucket B --volume NAME --snapshot T --to REF
+//! skyzfs-nodeb rollback --endpoint URL --bucket B --volume NAME --snapshot T
 //! skyzfs-nodeb log  --endpoint URL --bucket B --volume NAME
 //! skyzfs-nodeb copy-ref --endpoint URL --bucket B --volume NAME --ref REF --to NAME2
 //! skyzfs-nodeb pins --endpoint URL --bucket B --volume NAME --ref REF
@@ -106,6 +107,13 @@
 //!   with 3; where `snap/T` changed after the read, `snap raced` and 6;
 //!   where REF names FROM already, it is a usage error.
 //!
+//! - `rollback` (M3.8 Q8, the cache rig's crebase): head goes back to
+//!   the commit the ref `snap/T` names, by `Engine::rollback`, in one
+//!   compare-and-swap of head; the row and every other ref are left as
+//!   they are, so the row names the cut it named (an operator's rollback
+//!   of a `cache` volume's head). Prints `head HEX`; where `snap/T` is
+//!   not there, `snap none T` and 3; where head moved under it, `head
+//!   moved` and 6. `copy-ref --to snap/T` names a commit for it first.
 //! - `log` (M3.1c, the cache-volume course): head and its ancestors,
 //!   one line each from head down, `commit HEX PARENT GROUP EPOCH`
 //!   (`none` for a parent or a group not there), read through the
@@ -146,9 +154,10 @@
 //! on what it finds (the review of #119, G2).
 //!
 //! Exit 0: done. Exit 6: `--expect-row` did not hold, `snap/T`
-//! moved under `move-snap`, or `copy-ref`'s NAME2 is there. Exit 3:
-//! `get`, `move-snap` or `copy-ref` found no such ref. Exit 4: `log`
-//! could not read a commit, or `get` found
+//! moved under `move-snap`, head moved under `rollback`, or
+//! `copy-ref`'s NAME2 is there. Exit 3: `get`, `move-snap`, `rollback`
+//! or `copy-ref` found no such ref. Exit 4: `log` could not read a
+//! commit, or `get` found
 //! the ref and the bucket does not hold its content: an object it needs
 //! is not there, does not decode, or is corrupt. For the rig that is a
 //! verdict against what put the volume there, not its own error. Exit
@@ -240,6 +249,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         "set-row" => &[("--row", &a.row)],
         "snap-row" => &[("--snapshot", &a.snapshot)],
         "move-snap" => &[("--snapshot", &a.snapshot), ("--to", &a.to)],
+        "rollback" => &[("--snapshot", &a.snapshot)],
         "log" => &[],
         "copy-ref" => &[("--ref", &a.reference), ("--to", &a.to)],
         "pins" => &[("--ref", &a.reference)],
@@ -1050,6 +1060,55 @@ enum SnapMove {
     Raced,
 }
 
+/// What `rollback` did to head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RolledBack {
+    /// Head now names the snapshot's commit.
+    To([u8; 32]),
+    /// No `snap/T`.
+    Absent,
+    /// Head changed between the engine's open and its swap.
+    Raced,
+}
+
+async fn rollback(a: &Args) -> Result<u8, String> {
+    let (store, refs) = open(a).await?;
+    let done = rollback_on(store, refs, volume_id(&a.volume), &a.snapshot).await?;
+    let (line, code) = rollback_said(&a.snapshot, &done);
+    println!("{line}");
+    Ok(code)
+}
+
+/// `rollback`'s line and exit status: 0 rolled back (`head HEX`), 3 no
+/// such snapshot, 6 head moved under it.
+fn rollback_said(snapshot: &str, done: &RolledBack) -> (String, u8) {
+    match done {
+        RolledBack::To(head) => (format!("head\t{}", hex(head)), 0),
+        RolledBack::Absent => (format!("snap\tnone\t{snapshot}"), 3),
+        RolledBack::Raced => ("head\tmoved".to_string(), 6),
+    }
+}
+
+/// `Engine::rollback` to `snap/<snapshot>` on a volume's store and refs:
+/// head swapped to the snapshot's commit, the row and every other ref
+/// left as they are.
+async fn rollback_on<S: ObjectStore + Clone + 'static>(
+    store: S,
+    refs: Arc<ObjectRefStore<S>>,
+    vol: VolumeId,
+    snapshot: &str,
+) -> Result<RolledBack, String> {
+    let mut eng = Engine::open(store, refs, vol, EngineConfig::default())
+        .await
+        .map_err(|e| format!("open the volume: {e}"))?;
+    match eng.rollback(snapshot).await {
+        Ok(head) => Ok(RolledBack::To(head)),
+        Err(EngineError::SnapshotNotFound(_)) => Ok(RolledBack::Absent),
+        Err(EngineError::Conflict) => Ok(RolledBack::Raced),
+        Err(e) => Err(format!("rollback to snap/{snapshot}: {e}")),
+    }
+}
+
 async fn move_snap(a: &Args) -> Result<u8, String> {
     let (_, refs) = open(a).await?;
     let done = move_snap_on(&refs, volume_id(&a.volume), &a.snapshot, &a.to).await?;
@@ -1504,7 +1563,7 @@ async fn main() -> ExitCode {
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|log|copy-ref|pins|clone-of|put-manifest (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest (see the source's header)");
             return ExitCode::from(2);
         }
     };
@@ -1519,6 +1578,7 @@ async fn main() -> ExitCode {
         "set-row" => set_row(&a).await,
         "snap-row" => snap_row(&a).await.map(|()| 0),
         "move-snap" => move_snap(&a).await,
+        "rollback" => rollback(&a).await,
         "log" => log(&a).await,
         "copy-ref" => copy_ref(&a).await,
         "pins" => pins(&a).await.map(|()| 0),
@@ -3271,6 +3331,66 @@ mod tests {
             "timeout".into()
         ))));
         assert!(!about_content(&EngineError::Conflict));
+    }
+
+    /// `rollback` (M3.8 Q8, the cache rig's crebase): head goes back to
+    /// the commit `snap/T` names, as `Engine::rollback` puts it, and the
+    /// row is left naming the cut it named; a snapshot that is not there
+    /// is 3 and moves nothing.
+    #[tokio::test]
+    async fn rollback_moves_head_to_the_snapshot_and_leaves_the_row() {
+        let (store, refs, vol, _) = put_small("rollback").await;
+        let at_t = refs
+            .get(vol, "snap/t")
+            .await
+            .expect("get")
+            .expect("snap/t")
+            .commit;
+        let s = "cd".repeat(16);
+        let moved = move_head_on(
+            store.clone(),
+            Arc::clone(&refs),
+            vol,
+            0,
+            Some(9),
+            None,
+            None,
+        )
+        .await
+        .expect("move-head")
+        .expect("moved");
+        let row = row_value(&row_spec(&format!("{s}:3:9")).unwrap(), Some(moved)).unwrap();
+        assert_eq!(set_row_on(&refs, vol, row.clone(), None).await, Ok(true));
+        assert_ne!(moved, at_t);
+        let back = rollback_on(store.clone(), Arc::clone(&refs), vol, "t")
+            .await
+            .expect("rollback");
+        assert_eq!(
+            rollback_said("t", &back),
+            (format!("head\t{}", hex(&at_t)), 0)
+        );
+        let head = refs
+            .get(vol, "head")
+            .await
+            .expect("get")
+            .expect("head")
+            .commit;
+        assert_eq!(head, at_t);
+        assert_eq!(refs.meta_get(vol, ROW_KEY).await.expect("meta_get"), row);
+        let none = rollback_on(store, Arc::clone(&refs), vol, "absent")
+            .await
+            .expect("rollback to no snapshot");
+        assert_eq!(
+            rollback_said("absent", &none),
+            ("snap\tnone\tabsent".to_string(), 3)
+        );
+        let head = refs
+            .get(vol, "head")
+            .await
+            .expect("get")
+            .expect("head")
+            .commit;
+        assert_eq!(head, at_t);
     }
 
     #[test]
