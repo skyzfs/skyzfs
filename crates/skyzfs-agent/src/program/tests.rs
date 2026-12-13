@@ -4720,6 +4720,58 @@ fn restore_and_browse_are_parsed_with_their_options() {
     assert_eq!(b.setup.run_dir, PathBuf::from("/run/x"));
 }
 
+/// `restore --hydrate[=MIB]` (M3.7): bare, the daemon's rate (no value
+/// passed); with a value, 1 to 4096 MiB a second; absent, no hydration.
+/// `browse` takes no `--hydrate`: a browse is let go, not kept.
+///
+/// Mutants: the value dropped; bare taken as absent; the range's ends
+/// off by one; browse taking it.
+#[test]
+fn restore_takes_hydrate_bare_or_with_a_rate() {
+    let r = restore_of(&format!("restore {RESTORE} --log /l"), false);
+    assert_eq!(r.setup.hydrate, None);
+    let r = restore_of(&format!("restore {RESTORE} --log /l --hydrate"), false);
+    assert_eq!(r.setup.hydrate, Some(None));
+    for mib in [1u64, 64, 4096] {
+        let r = restore_of(
+            &format!("restore {RESTORE} --hydrate={mib} --log /l"),
+            false,
+        );
+        assert_eq!(r.setup.hydrate, Some(Some(mib)), "{mib}");
+    }
+    for (line, why) in [
+        (
+            format!("restore {RESTORE} --log /l --hydrate=0"),
+            "--hydrate: \"0\" is not a whole number of MiB a second from 1 to 4096",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --hydrate=4097"),
+            "--hydrate",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --hydrate=+5"),
+            "--hydrate",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --hydrate=x"),
+            "--hydrate",
+        ),
+        (
+            format!("browse {RESTORE} --hydrate"),
+            "browse takes no option --hydrate",
+        ),
+        (
+            format!("restore {RESTORE} --log /l --hydrate --hydrate=2"),
+            "--hydrate is given twice",
+        ),
+    ] {
+        let got = refused(&line, false);
+        assert!(got.contains(why), "{line:?}: {got:?}");
+    }
+    assert!(USAGE.contains("[--skyzfsd PATH] [--run-dir RUN] [--hydrate[=MIB]]"));
+    assert!(USAGE.contains("the agent promotes nothing"));
+}
+
 #[test]
 fn restore_and_browse_refuse_what_they_do_not_take() {
     for (line, why) in [

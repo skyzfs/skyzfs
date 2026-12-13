@@ -694,6 +694,11 @@ impl Mutants {
     /// before (M3.8: such a fill is passed through, and fails neither
     /// its reads nor the volume).
     pub(crate) const FILL_ENOSPC_FAILS: u128 = 1 << 126;
+    /// A start of a `complete` volume leaves a `present.map` it finds,
+    /// the stale map of a promotion cut short after the volume file said
+    /// `complete` (M3.7). The last bit: hydration's defects are in
+    /// [`hydrate::HydrateMutants`].
+    pub(crate) const STALE_MAP_KEPT: u128 = 1 << 127;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -922,6 +927,8 @@ pub struct InPlace<D: Dir> {
     /// The test build's kill point inside an eviction (`evict.rs`, "The
     /// kill points"); empty in a default build.
     evict_kill: evict::KillPoint,
+    /// Hydration and promotion (`hydrate.rs`, M3.7): off unless asked.
+    hydrate: hydrate::Hydrate,
 }
 
 /// Writes the failure marker, on whichever thread runs it.
@@ -1459,6 +1466,7 @@ impl<D: Dir> InPlace<D> {
             #[cfg(any(test, feature = "test-hooks"))]
             no_wake_allowed_at: None,
             evict_kill: evict::KillPoint::default(),
+            hydrate: hydrate::Hydrate::default(),
         };
         // What the instance before this one wrote by direct I/O may be
         // in the device's volatile cache only: this sync makes it
@@ -2693,6 +2701,13 @@ pub(crate) mod harness;
 mod hold;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hold::OnHold;
+mod hydrate;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hydrate::PromoteDie;
+pub use hydrate::{
+    HydrateFigures, HydrateState, Hydrating, PromotePoint, DEFAULT_HYDRATE_RATE,
+    HYDRATE_FETCH_BLOCKS, HYDRATE_HEADROOM, HYDRATE_IN_FLIGHT, HYDRATE_RETRY, HYDRATE_WAITS,
+};
 pub(crate) mod intent;
 #[cfg(any(test, feature = "test-hooks"))]
 mod plant;

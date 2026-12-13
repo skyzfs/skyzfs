@@ -205,8 +205,9 @@ use std::time::{Duration, Instant};
 
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::inplace::{
-    CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, Hold, HoldCuts, InPlace,
-    IntentAtStart, IntentFigures, OpenOptions, Opened, SpaceFigures, StartError, SCRUB_EXPIRES,
+    CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, Hold, HoldCuts, HydrateFigures,
+    HydrateState, Hydrating, InPlace, IntentAtStart, IntentFigures, OpenOptions, Opened,
+    SpaceFigures, StartError, SCRUB_EXPIRES,
 };
 use skyzfs_local::store::{FailureObserver, Waker, Zeroes};
 use skyzfs_local::volume::{Policy, VolumeError, LEGACY_NAME, VOLUME_NAME};
@@ -215,8 +216,8 @@ use skyzfs_ublk::pump::{Pump, Stopped, STOP_LOOK};
 use skyzfs_ublk::records::{self, Files};
 use skyzfs_ublk::status::{
     self, Board, CacheShown, ChannelShown, ChannelStateShown, CutHolesShown, CutStateShown,
-    HeaderSyncShown, HeldShown, HoldShown, HolesShown, IntentShown, Pace, Status, StoreShown,
-    ZeroesShown,
+    HeaderSyncShown, HeldShown, HoldShown, HolesShown, HydrateShown, IntentShown, Pace, Status,
+    StoreShown, ZeroesShown,
 };
 use skyzfs_ublk::volume::StoreVolume;
 use skyzfs_ublk_sys::control::{block_device, Kernel};
@@ -632,7 +633,72 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
         // board keeps.
         upload: None,
         channel: None,
-        cache: Some(cache_shown_of(store.cache_figures(), store.space_figures())),
+        cache: Some(hydration_shown(
+            cache_shown_of(store.cache_figures(), store.space_figures()),
+            store.hydrate_figures(),
+        )),
+    }
+}
+
+/// Hydration's fields of the status (M3.7, version 27) from the store's
+/// figures, onto the rest of the part (`shown`): where it stands, what
+/// holds the walk while it is held, the rate, the blocks local of the
+/// volume's, and the blocks the walk asked for and filled. `idle` and
+/// zeros where `--hydrate` was not given.
+fn hydration_shown(shown: CacheShown, figures: HydrateFigures) -> CacheShown {
+    let (hydrate, hydrate_hold) = match figures.state {
+        HydrateState::Idle => (HydrateShown::Idle, HoldShown::None),
+        HydrateState::Running => (HydrateShown::Running, HoldShown::None),
+        HydrateState::Held(hold) => (HydrateShown::Held, hold_shown(Some(hold))),
+        HydrateState::Waiting => (HydrateShown::Waiting, HoldShown::None),
+        HydrateState::Promoted => (HydrateShown::Promoted, HoldShown::None),
+        HydrateState::Stopped => (HydrateShown::Stopped, HoldShown::None),
+    };
+    CacheShown {
+        hydrate,
+        hydrate_hold,
+        hydrate_rate: figures.rate,
+        hydrated: figures.hydrated,
+        hydrate_total: figures.total,
+        hydrate_fetched: figures.fetched,
+        hydrate_filled: figures.filled,
+        ..shown
+    }
+}
+
+/// A hold as the status codes it.
+fn hold_shown(hold: Option<Hold>) -> HoldShown {
+    match hold {
+        None => HoldShown::None,
+        Some(Hold::Bound) => HoldShown::Bound,
+        Some(Hold::FreeSpace) => HoldShown::FreeSpace,
+        Some(Hold::Enospc) => HoldShown::Enospc,
+    }
+}
+
+/// Hydration asked for at `rate` bytes a second (`serve --hydrate`,
+/// M3.7): begun, with a line that says so; on a `complete` volume
+/// nothing, with a line; refused where the bound cannot hold every
+/// block, before a device is touched.
+fn hydrate_begun<D: skyzfs_local::io::Dir>(
+    store: &mut InPlace<D>,
+    rate: u64,
+) -> Result<String, String> {
+    match store.hydrate(rate) {
+        Ok(Hydrating::Begun) => {
+            let f = store.hydrate_figures();
+            Ok(format!(
+                "hydration: begun at {} MiB a second, {} of {} blocks local; the volume is \
+                 promoted to complete once every block is",
+                rate >> 20,
+                f.hydrated,
+                f.total
+            ))
+        }
+        Ok(Hydrating::Complete) => Ok(
+            "hydration: the volume is complete, every block local: nothing to hydrate".to_string(),
+        ),
+        Err(why) => Err(format!("--hydrate is refused: {why}")),
     }
 }
 
@@ -648,12 +714,7 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
 /// expiries (step 6b).
 fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheShown {
     let held = CacheShown {
-        hold: match space.hold {
-            None => HoldShown::None,
-            Some(Hold::Bound) => HoldShown::Bound,
-            Some(Hold::FreeSpace) => HoldShown::FreeSpace,
-            Some(Hold::Enospc) => HoldShown::Enospc,
-        },
+        hold: hold_shown(space.hold),
         writes_held: space.writes_held,
         writes_held_max: space.writes_held_max,
         held_oldest_ms: space.held_oldest_ms,
@@ -1153,10 +1214,16 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
         .iter()
         .map(|plant| plant.name())
         .find(|name| !matches!(*name, "hold-error" | "no-wake"));
-    let bound_plant = plants
-        .iter()
-        .map(|plant| plant.name())
-        .find(|name| !matches!(*name, "hold-error" | "no-wake" | "no-start-check"));
+    let bound_plant = plants.iter().map(|plant| plant.name()).find(|name| {
+        !matches!(
+            *name,
+            "hold-error"
+                | "no-wake"
+                | "no-start-check"
+                | "promote-map-first"
+                | "hydrate-overwrites"
+        )
+    });
     let start_plant = plants.contains(&crate::cli::Plant::NoStartCheck);
     if volume.map(|volume| volume.policy) != Some(Policy::Cache) {
         if serve.read_ahead_kib.is_some() {
@@ -1174,6 +1241,13 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
         if serve.hooks.kill_at_evict.is_some() {
             return Err(format!(
                 "{} is not a cache volume: --kill-at-evict would never be reached",
+                serve.dir.display()
+            ));
+        }
+        if serve.hooks.kill_at_promote.is_some() {
+            return Err(format!(
+                "{} is not a cache volume: it is never promoted, so --kill-at-promote would \
+                 never be reached",
                 serve.dir.display()
             ));
         }
@@ -1553,6 +1627,14 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     // What the channel's `volume` answers (protocol 4, M3.3): a `cache`
     // volume's base is the commit its present map names (M3.1b).
     let volume_file = ready.store.volume();
+    // A promotion cut short between its rename and the removal of the
+    // map (M3.7): the open removed the stale map.
+    if ready.store.stale_map_removed() {
+        say(
+            "a promoted volume's stale present map was removed: a promotion to complete was \
+             cut short after the volume file said complete; the volume is complete",
+        );
+    }
     let volume_shown = control::VolumeReply {
         id: volume_file.id,
         size: volume_file.size,
@@ -1660,6 +1742,11 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             say(said);
         }
     }
+    // Hydration (M3.7), before a device is touched: a refusal leaves
+    // nothing to undo.
+    if let Some(rate) = serve.hydrate {
+        say(hydrate_begun(&mut served, rate)?);
+    }
 
     match served.cuts_at_start() {
         None => {}
@@ -1713,6 +1800,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         hold_in_store(&mut served, serve, Box::new(said_held));
         // The kill point inside an eviction (`--kill-at-evict`).
         kill_at_evict(&mut served, serve, crate::kill::evict_sigkill());
+        // The kill point of the promotion (`--kill-at-promote`).
+        kill_at_promote(&mut served, serve, crate::kill::promote_sigkill());
         // The rule broken on purpose (`--plant`).
         plant(&mut served, serve)?;
         served
@@ -1809,6 +1898,13 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 } else {
                     desk.answer(pump.target());
                 }
+                // Hydration's turn (M3.7), after the desk's asks: it
+                // begins nothing while a read waits or a write is held,
+                // and its lines are said with the holds'. While it goes
+                // on, the main thread wakes the queue's thread each
+                // second ([`Flags::held`]), so that the walk goes on
+                // on an idle device.
+                let hydrating = pump.target().hydrate_turn(Instant::now());
                 // A release that the desk answered runs the held writes
                 // again too.
                 let (said, held, went_on) = after_space_turn(pump.target(), held_before);
@@ -1821,7 +1917,9 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 if let Some(said) = expired {
                     say(said);
                 }
-                flags.held.store(held || scrub, Ordering::SeqCst);
+                flags
+                    .held
+                    .store(held || scrub || hydrating, Ordering::SeqCst);
                 if went_on && !ended {
                     again.wake();
                 }
@@ -2324,6 +2422,21 @@ fn kill_at_evict<D: skyzfs_local::io::Dir>(
         Some(KillAtEvict::Punch(n)) => (EvictPoint::Punch, n),
     };
     served.kill_at_evict(point, n, die);
+}
+
+/// The test build's kill point of the promotion, as `--kill-at-promote
+/// STEP` asks, if it does: the store calls `die` once it reaches the
+/// step (`skyzfs_local::inplace`'s `hydrate.rs`, "The kill points").
+/// `run` arms it here with [`crate::kill::promote_sigkill`].
+#[cfg(feature = "test-hooks")]
+fn kill_at_promote<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+    die: skyzfs_local::inplace::PromoteDie,
+) {
+    if let Some(point) = serve.hooks.kill_at_promote {
+        served.kill_at_promote(point, die);
+    }
 }
 
 /// The test build's plants, as each `--plant NAME` asks, if any does:
@@ -3763,6 +3876,14 @@ mod tests {
                 scrub: true,
                 passed: 20,
                 scrub_expired: 30,
+                // Hydration's part is `hydration_shown`'s (M3.7).
+                hydrate: status::HydrateShown::Idle,
+                hydrate_hold: status::HoldShown::None,
+                hydrate_rate: 0,
+                hydrated: 0,
+                hydrate_total: 0,
+                hydrate_fetched: 0,
+                hydrate_filled: 0,
             }
         );
         assert_eq!(
@@ -4931,6 +5052,199 @@ mod tests {
         assert!(flushed.load(Ordering::SeqCst));
     }
 
+    /// Hydration's fields of the status (M3.7) from the store's figures:
+    /// each state as the status codes it, the hold only while held, the
+    /// counts as they are; the rest of the part as it was.
+    ///
+    /// Mutants: a state mapped to another; the hold shown while not
+    /// held; a count taken from another figure; the rest of the part
+    /// dropped.
+    #[test]
+    fn the_status_shows_hydration_as_the_store_says() {
+        use skyzfs_local::inplace::{HydrateFigures, HydrateState};
+        let rest = CacheShown {
+            volume: true,
+            writes_held_max: 7,
+            ..CacheShown::default()
+        };
+        for (state, hydrate, hold) in [
+            (HydrateState::Idle, HydrateShown::Idle, HoldShown::None),
+            (
+                HydrateState::Running,
+                HydrateShown::Running,
+                HoldShown::None,
+            ),
+            (
+                HydrateState::Held(Hold::Bound),
+                HydrateShown::Held,
+                HoldShown::Bound,
+            ),
+            (
+                HydrateState::Held(Hold::FreeSpace),
+                HydrateShown::Held,
+                HoldShown::FreeSpace,
+            ),
+            (
+                HydrateState::Held(Hold::Enospc),
+                HydrateShown::Held,
+                HoldShown::Enospc,
+            ),
+            (
+                HydrateState::Waiting,
+                HydrateShown::Waiting,
+                HoldShown::None,
+            ),
+            (
+                HydrateState::Promoted,
+                HydrateShown::Promoted,
+                HoldShown::None,
+            ),
+            (
+                HydrateState::Stopped,
+                HydrateShown::Stopped,
+                HoldShown::None,
+            ),
+        ] {
+            let figures = HydrateFigures {
+                state,
+                rate: 11,
+                hydrated: 12,
+                total: 13,
+                fetched: 14,
+                filled: 15,
+            };
+            assert_eq!(
+                hydration_shown(rest, figures),
+                CacheShown {
+                    hydrate,
+                    hydrate_hold: hold,
+                    hydrate_rate: 11,
+                    hydrated: 12,
+                    hydrate_total: 13,
+                    hydrate_fetched: 14,
+                    hydrate_filled: 15,
+                    ..rest
+                },
+                "{state:?}"
+            );
+        }
+    }
+
+    /// `serve --hydrate` through `run`'s own [`hydrate_begun`]: on a
+    /// `cache` volume the walk is begun and said, the status then shows
+    /// it running at the rate, and the walk goes on to the promotion; on
+    /// a `complete` volume nothing is begun, the line says so and the
+    /// status says `promoted`; a bounded `cache` volume whose bound cannot
+    /// hold every block is refused, naming `--hydrate`, and nothing is
+    /// begun.
+    ///
+    /// Mutants: the refusal taken; the line on a `complete` volume the
+    /// `cache` one's; the rate said in bytes.
+    #[test]
+    fn hydration_is_begun_said_or_refused_at_the_start() {
+        use skyzfs_blk::BlockTarget;
+        use skyzfs_local::fetch::FakeFetch;
+        use skyzfs_local::inplace::{
+            create, create_cache, create_cache_bounded, lock, HydrateState, VolumeConfig,
+        };
+        use skyzfs_local::sim::SimDisk;
+        use skyzfs_local::volume::Bound;
+        const MIB: u64 = 1 << 20;
+        // The status's part as `store_shown` makes it.
+        let shown_of = |served: &skyzfs_local::inplace::InPlace<SimDisk>| {
+            hydration_shown(
+                cache_shown_of(served.cache_figures(), served.space_figures()),
+                served.hydrate_figures(),
+            )
+        };
+        let started = |kind: u8| {
+            let disk = SimDisk::new(1);
+            disk.set_write_unit(4096);
+            disk.set_page_size(4096);
+            disk.set_block_size(Some(4096));
+            let config = VolumeConfig {
+                volume: *b"a cache volume..",
+                // The bounded one is large beside the least bound, which
+                // then cannot hold every block.
+                size_mib: if kind == 2 { 1024 } else { 2 },
+                base: skyzfs_blk::Base::Empty,
+                write_unit: 4096,
+            };
+            match kind {
+                0 => create(&disk, &config).expect("a volume"),
+                1 => create_cache(&disk, &config, [0xc0; 32]).expect("a cache volume"),
+                _ => {
+                    let bound = Bound {
+                        bytes: skyzfs_local::inplace::bound::least(1024 * MIB, 64 * MIB).total(),
+                        dirty_data_max: 64 * MIB,
+                    };
+                    create_cache_bounded(&disk, &config, [0xc0; 32], &[], &|_| false, Some(bound))
+                        .expect("a bounded cache volume")
+                }
+            };
+            let mut opened = Opened::open(
+                disk.clone(),
+                lock(&disk).expect("the lock"),
+                OpenOptions::default(),
+            )
+            .map_err(|(e, _)| e)
+            .expect("opens");
+            if kind != 0 {
+                let (fetch, _control) =
+                    FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
+                opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
+            }
+            opened.start(None).expect("started")
+        };
+        // A `cache` volume: begun, at 8 MiB a second.
+        let mut served = started(1);
+        let said = hydrate_begun(&mut served, 8 * MIB).expect("begun");
+        assert!(
+            said.starts_with("hydration: begun at 8 MiB a second, 0 of 512 blocks local"),
+            "{said}"
+        );
+        let shown = shown_of(&served);
+        assert_eq!(
+            (shown.hydrate, shown.hydrate_rate, shown.hydrate_total),
+            (HydrateShown::Running, 8 * MIB, 512)
+        );
+        let mut at = Instant::now();
+        for _ in 0..2000 {
+            if !served.hydrate_turn(at) {
+                break;
+            }
+            served.wait(&mut Vec::new(), Duration::from_millis(1));
+            at += Duration::from_millis(100);
+        }
+        assert_eq!(served.hydrate_figures().state, HydrateState::Promoted);
+        let shown = shown_of(&served);
+        assert_eq!(
+            (shown.hydrate, shown.hydrated, shown.hydrate_fetched),
+            (HydrateShown::Promoted, 512, 512)
+        );
+        // A `complete` volume: nothing to hydrate.
+        let mut served = started(0);
+        assert_eq!(
+            hydrate_begun(&mut served, 8 * MIB),
+            Ok(
+                "hydration: the volume is complete, every block local: nothing to hydrate"
+                    .to_string()
+            )
+        );
+        assert!(!served.hydrating());
+        let shown = shown_of(&served);
+        assert_eq!(shown.hydrate, HydrateShown::Promoted);
+        // A bound that cannot hold every block: refused.
+        let mut served = started(2);
+        let refused = hydrate_begun(&mut served, 8 * MIB).expect_err("refused");
+        assert!(
+            refused.starts_with("--hydrate is refused: the bound")
+                && refused.contains("cannot hold every block"),
+            "{refused}"
+        );
+        assert!(!served.hydrating());
+    }
+
     /// `--kill-at-evict POINT:N` arms the store's kill point through
     /// `run`'s own [`kill_at_evict`], each of the four points as named
     /// and with its N; with no `--kill-at-evict` nothing is armed. The store's tests
@@ -4971,6 +5285,138 @@ mod tests {
             let mut served = opened.start(None).expect("the start");
             kill_at_evict(&mut served, &serve, Box::new(|_| {}));
             assert_eq!(served.kill_at_evict_armed(), want, "{extra:?}");
+        }
+    }
+
+    /// `--kill-at-promote STEP` (with `--hydrate`) arms the store's kill
+    /// point through `run`'s own [`kill_at_promote`], each of the four
+    /// steps as named; with none nothing is armed. The store's tests
+    /// (`skyzfs_local`'s `inplace/tests/hydrate.rs`) show each fires at
+    /// its step, and a start after it reads every block.
+    ///
+    /// Mutant: a step armed as another.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_kill_point_of_the_promotion_is_armed_as_asked() {
+        use skyzfs_local::inplace::PromotePoint;
+        let keep = tempfile::tempdir().expect("a directory");
+        for (extra, want) in [
+            ("--hydrate", None),
+            ("--hydrate --kill-at-promote new", Some(PromotePoint::New)),
+            (
+                "--hydrate --kill-at-promote rename",
+                Some(PromotePoint::Rename),
+            ),
+            ("--hydrate --kill-at-promote sync", Some(PromotePoint::Sync)),
+            (
+                "--hydrate --kill-at-promote remove",
+                Some(PromotePoint::Remove),
+            ),
+        ] {
+            let serve = serving(keep.path(), extra);
+            let mut served = a_store_to_plant(true);
+            kill_at_promote(&mut served, &serve, Box::new(|_| {}));
+            assert_eq!(served.kill_at_promote_armed(), want, "{extra:?}");
+        }
+    }
+
+    /// The hooks of hydration on a volume they would change nothing on
+    /// (M3.7): on a `complete` volume `--kill-at-promote` and each plant
+    /// of hydration are refused, naming them, and `--hydrate` alone is
+    /// taken; on a `cache` volume with no bound `hydrate-evicts` is
+    /// refused (no eviction runs there) and the other two taken; with a
+    /// bound all three and the kill point are taken.
+    ///
+    /// Mutants: each refusal removed; `promote-map-first` or
+    /// `hydrate-overwrites` refused with no bound.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_hooks_of_hydration_are_refused_where_they_change_nothing() {
+        use skyzfs_local::volume::Volume;
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let fs = FsDir::new(dir).expect("a directory");
+        Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Complete,
+            bound: None,
+        }
+        .create(&fs)
+        .expect("a volume file");
+        assert!(matches!(fetch_of(&serving(dir, "--hydrate")), Ok(None)));
+        let refused = fetch_of(&serving(dir, "--hydrate --kill-at-promote sync"))
+            .err()
+            .expect("refused");
+        assert!(
+            refused.contains("not a cache volume") && refused.contains("--kill-at-promote"),
+            "{refused}"
+        );
+        for name in ["promote-map-first", "hydrate-evicts", "hydrate-overwrites"] {
+            let refused = fetch_of(&serving(dir, &format!("--hydrate --plant {name}")))
+                .err()
+                .expect("refused");
+            assert!(
+                refused.contains("not a cache volume")
+                    && refused.contains(&format!("--plant {name}")),
+                "{refused}"
+            );
+        }
+        let refused = served_on_a_cache_volume("--hydrate --plant hydrate-evicts", None)
+            .err()
+            .expect("refused with no bound");
+        assert!(
+            refused.contains("cache volume with no bound")
+                && refused.contains("--plant hydrate-evicts"),
+            "{refused}"
+        );
+        for extra in [
+            "--hydrate --plant promote-map-first",
+            "--hydrate --plant hydrate-overwrites",
+            "--hydrate --kill-at-promote new",
+        ] {
+            for bound in [None, a_bound()] {
+                let served = served_on_a_cache_volume(extra, bound);
+                assert!(matches!(served, Ok(Some(_))), "{extra}, {bound:?}");
+            }
+        }
+        let served = served_on_a_cache_volume("--hydrate --plant hydrate-evicts", a_bound());
+        assert!(matches!(served, Ok(Some(_))));
+    }
+
+    /// `--plant` of hydration through `run`'s own [`plant`] (M3.7): each
+    /// planted in the store on a `cache` volume, with the others it is
+    /// given with; refused on a `complete` one, where nothing is
+    /// planted.
+    ///
+    /// Mutant: a plant of hydration skipped by `run`'s planting.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plants_of_hydration_are_planted_as_asked() {
+        use skyzfs_local::inplace::Plant;
+        for (extra, want) in [
+            (
+                "--hydrate --plant promote-map-first",
+                vec![Plant::PromoteMapFirst],
+            ),
+            (
+                "--hydrate --plant hydrate-evicts",
+                vec![Plant::HydrateEvicts],
+            ),
+            (
+                "--hydrate --plant hydrate-overwrites --plant no-wake",
+                vec![Plant::NoWake, Plant::HydrateOverwrites],
+            ),
+        ] {
+            let (planted, got, _) = planted_by_run(extra, true);
+            assert_eq!(planted, Ok(()), "{extra}");
+            assert_eq!(got, want, "{extra}");
+            let (planted, got, _) = planted_by_run(extra, false);
+            assert!(planted.is_err(), "{extra}");
+            assert_eq!(got, [], "{extra}");
         }
     }
 

@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::fetch::{BaseContent, FakeControl, FakeFetch};
 use crate::inplace::evict::EvictMutants;
+use crate::inplace::hydrate::HydrateMutants;
 use crate::inplace::{EvictPoint, Plant};
 use crate::sim::{BySector, Fate, KeepAll};
 
@@ -2574,4 +2575,87 @@ fn content_kept_of_a_fetch_passed_through_covers_its_chunks_against_eviction() {
 #[test]
 fn the_kept_content_test_notices_a_chunk_evicted_under_it() {
     assert!(kept_content_covers(crate::inplace::cache::ScrubMutants::EVICTS_KEPT).is_err());
+}
+
+/// Hydration of a bounded volume (M3.7): eviction is off while the
+/// walk goes on, though the image is over its share and eviction is
+/// allowed; once promoted, nothing is fetched and nothing evicted, and
+/// every block reads as it was.
+fn hydration_holds_eviction(mutants: u32) -> Result<(), String> {
+    let (rig, mut store, control) = committed(1301, 0);
+    store.plant_hydration(mutants);
+    let before = store.evict_figures();
+    store.hydrate(0).map_err(|e| format!("refused: {e}"))?;
+    let share = share_for(&store, 2);
+    set_share(&mut store, share);
+    store.allow_cache_eviction(true);
+    let mut at = std::time::Instant::now();
+    let mut turns = 0;
+    while store.hydrating() {
+        let f = store.evict_figures();
+        if (f.evicted, f.passes) != (before.evicted, before.passes) {
+            return Err(format!("evicted while hydrating: {f:?}, before {before:?}"));
+        }
+        if turns > 4000 {
+            return Err(format!("not promoted: {:?}", store.hydrate_figures()));
+        }
+        store.hydrate_turn(at);
+        store.poll(&mut Vec::new());
+        store.space_timer();
+        at += Duration::from_millis(10);
+        turns += 1;
+    }
+    let f = store.hydrate_figures();
+    if f.state != HydrateState::Promoted || f.hydrated != VOLUME_BLOCKS {
+        return Err(format!("{f:?}"));
+    }
+    let asked = control.asked().len();
+    store.allow_cache_eviction(true);
+    store.space_timer();
+    rig.check(&mut store, "promoted")?;
+    let e = store.evict_figures();
+    if (e.evicted, e.passes) != (before.evicted, before.passes) || control.asked().len() != asked {
+        return Err(format!(
+            "after the promotion: {e:?}, fetched {:?}",
+            &control.asked()[asked..]
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn eviction_is_off_while_a_bounded_volume_hydrates_and_after_its_promotion() {
+    hydration_holds_eviction(0).unwrap_or_else(|e| panic!("{e}"));
+    let e = hydration_holds_eviction(HydrateMutants::EVICTS).expect_err("evicted, unnoticed");
+    eprintln!("caught: {e}");
+}
+
+/// A bound too small to hold every block refuses hydration: the walk
+/// would hold the foreground's writes with eviction off, and never
+/// promote.
+fn hydration_of_a_small_bound(mutants: u32) -> Result<(), String> {
+    let (_rig, mut store, control) = committed(1302, 0);
+    store.plant_hydration(mutants);
+    let share = share_for(&store, 2);
+    set_share(&mut store, share);
+    match store.hydrate(0) {
+        Err(e) if e.contains("cannot hold every block") => {}
+        other => return Err(format!("taken: {other:?}")),
+    }
+    let asked = control.asked().len();
+    if store.hydrating() || store.hydrate_turn(std::time::Instant::now()) {
+        return Err("hydrating".into());
+    }
+    if control.asked().len() != asked {
+        return Err("fetched".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bound_too_small_for_every_block_refuses_hydration() {
+    hydration_of_a_small_bound(0).unwrap_or_else(|e| panic!("{e}"));
+    let e = hydration_of_a_small_bound(HydrateMutants::BOUND_UNCHECKED)
+        .expect_err("a small bound taken, unnoticed");
+    eprintln!("caught: {e}");
 }

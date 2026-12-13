@@ -269,7 +269,7 @@ impl Volume {
 
     /// The file's bytes: version 1 for a `complete` volume, version 2
     /// for an unbounded `cache` one, version 3 for a bounded one.
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let (magic, len) = match (self.policy, self.bound) {
             (Policy::Complete, _) => (MAGIC, LEN),
             (Policy::Cache, None) => (MAGIC_2, LEN_2),

@@ -955,6 +955,16 @@ impl<D: Dir> InPlace<D> {
         if self.failed {
             return;
         }
+        if self.hydrate.holds_eviction() {
+            // Hydration (M3.7): a volume being promoted loses no block,
+            // and a promoted one has none to lose. The pass and its wake
+            // end, or `serve` would turn the queue's thread for good.
+            if let Some(cache) = &mut self.cache {
+                cache.clock.on = false;
+                cache.clock.woken = false;
+            }
+            return;
+        }
         let Some((image, share)) = self.image_and_share() else {
             // No bound: no pass, but the wake is consumed, or `serve`
             // would turn the queue's thread again for good.

@@ -11,7 +11,7 @@
 //!                [--queues 1] [--depth N] [--io-threads N] [--hold-cuts]
 //!                [--intent-region-mib N] [--no-intent-header-sync]
 //!                [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-//!                [--read-ahead-kib N] [--stop-limit-s N]
+//!                [--read-ahead-kib N] [--stop-limit-s N] [--hydrate[=MIB]]
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
 //! skyzfsd status --dir DIR [--run-dir DIR]
 //! skyzfsd help
@@ -126,6 +126,13 @@ pub const MIN_READ_AHEAD_CAP_MIB: u64 = 1;
 /// the read-ahead could hold before it had a cap (about 3 x the largest
 /// depth x the largest window, 12 GiB).
 pub const MAX_READ_AHEAD_CAP_MIB: u64 = 16 << 10;
+/// The least rate `--hydrate=MIB` takes: 1 MiB of blocks a second.
+pub const MIN_HYDRATE_MIB: u64 = 1;
+/// The largest rate `--hydrate=MIB` takes: 4 GiB of blocks a second.
+pub const MAX_HYDRATE_MIB: u64 = 4096;
+/// The rate of a bare `--hydrate`: the store's, 32 MiB a second
+/// (`skyzfs_local::inplace::DEFAULT_HYDRATE_RATE`).
+pub const DEFAULT_HYDRATE_MIB: u64 = skyzfs_local::inplace::DEFAULT_HYDRATE_RATE >> 20;
 /// The cap on a `cache` volume's read-ahead under way unless
 /// `--read-ahead-cap-mib` is given: the store's, 256 MiB (the lead's
 /// ruling on the review of #240).
@@ -161,7 +168,7 @@ pub const USAGE: &str = "usage:
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                  [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
-                 [--kernel-has-async-delete]
+                 [--hydrate[=MIB]] [--kernel-has-async-delete]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
@@ -197,8 +204,10 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--kill-at-upload pending:N|advance:N]
                  [--hold-read-in-store SECONDS:OFFSET]
                  [--kill-at-evict mark:N|page:N|sync:N|punch:N]
+                 [--kill-at-promote new|rename|sync|remove] (with --hydrate)
                  [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]...
-                 (--plant again for more than one, each name once; two pairs are refused)
+                 [--plant promote-map-first|hydrate-evicts|hydrate-overwrites]... (with --hydrate)
+                 (--plant again for more than one, each name once; three pairs are refused)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
@@ -392,7 +401,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                 [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
-                [--kernel-has-async-delete]
+                [--hydrate[=MIB]] [--kernel-has-async-delete]
       Serve the volume until SIGTERM. When the device serves, one line
       is printed: ready /dev/ublkbN.
       If another instance holds the volume, serve tries again for 2 s
@@ -522,6 +531,24 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       (no_descent). --read-ahead-kib and --read-ahead-cap-mib are
       refused (status 1) for a volume that is not a cache volume, and a cache volume with no
       file remote is refused (status 1).
+      --hydrate[=MIB] hydrates a cache volume in the background and
+      promotes it: the blocks it does not hold are read from object
+      storage in order, at MIB MiB a second at most (1 to 4096, 32
+      unless given), below the reads and writes of the device: nothing
+      is asked while a read waits for storage or a write is held, nor
+      while the file system's free bytes are under the reserve and a
+      headroom (the reserve again, at least 64 MiB). A write to a block
+      keeps its data: what the walk reads never goes over it. Eviction
+      is off while it hydrates. Once every block is held, the volume
+      file is rewritten to say complete (a new file, synced, renamed,
+      the directory synced), then the present map is removed: from the
+      next start the volume is a complete volume, and nothing is
+      fetched or evicted from then on. status shows it (cache_hydrate:
+      idle, running, held, waiting while storage is out of reach,
+      promoted, stopped). A complete volume has nothing to hydrate:
+      --hydrate is taken there and does nothing. A bounded cache volume
+      whose bound cannot hold every block is refused (status 1). It is
+      taken with --serve-without-upload: it reads, and uploads nothing.
 
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
       Delete the volume's device if no server serves it. It never stops
@@ -944,6 +971,13 @@ pub struct Serve {
     /// store holds, in seconds, where given ([`MIN_STOP_LIMIT_S`] to
     /// [`MAX_STOP_LIMIT_S`]; [`DEFAULT_STOP_LIMIT_S`] otherwise).
     pub stop_limit_s: Option<u64>,
+    /// `--hydrate[=MIB]`: hydrate a `cache` volume in the background and
+    /// promote it once every block is local (M3.7,
+    /// `skyzfs_local::inplace`'s `hydrate.rs`), at so many bytes of
+    /// blocks a second ([`MIN_HYDRATE_MIB`] to [`MAX_HYDRATE_MIB`] MiB;
+    /// [`DEFAULT_HYDRATE_MIB`] bare). `None`: not asked for. Taken on a
+    /// `complete` volume, where it does nothing.
+    pub hydrate: Option<u64>,
     /// Run although the memory cannot be locked. For tests.
     pub allow_unlocked_memory: bool,
     /// Take a volume directory on any file system. For tests.
@@ -989,6 +1023,9 @@ pub struct Hooks {
     /// `--plant` given, in the order given, each once, none of
     /// [`REFUSED_PLANTS`]'s pairs. Empty with no `--plant`.
     pub plants: Vec<Plant>,
+    /// Where the promotion of a `cache` volume served with `--hydrate`
+    /// kills the daemon (M3.7, `crate::serve`'s `kill_at_promote`).
+    pub kill_at_promote: Option<skyzfs_local::inplace::PromotePoint>,
 }
 
 /// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
@@ -1088,6 +1125,17 @@ pub enum Plant {
     /// volume restarted with no cut held keeps eviction not allowed, and
     /// nothing is judged until a cut's check, as before the check came.
     NoStartCheck,
+    /// `promote-map-first` (M3.7): the promotion removes the present map
+    /// before the volume file says `complete`. With `--hydrate` only.
+    PromoteMapFirst,
+    /// `hydrate-evicts` (M3.7): eviction runs while the volume hydrates
+    /// and after its promotion. With `--hydrate` only, on a `cache`
+    /// volume whose file records a bound.
+    HydrateEvicts,
+    /// `hydrate-overwrites` (M3.7): the fill of a fetch of the walk's
+    /// goes over a write made while it was under way. With `--hydrate`
+    /// only.
+    HydrateOverwrites,
 }
 
 impl Plant {
@@ -1100,7 +1148,19 @@ impl Plant {
             Plant::NoWake => "no-wake",
             Plant::PunchFirst => "punch-first",
             Plant::NoStartCheck => "no-start-check",
+            Plant::PromoteMapFirst => "promote-map-first",
+            Plant::HydrateEvicts => "hydrate-evicts",
+            Plant::HydrateOverwrites => "hydrate-overwrites",
         }
+    }
+
+    /// Whether it is one of hydration's (M3.7): taken only with
+    /// `--hydrate`.
+    pub fn hydration(self) -> bool {
+        matches!(
+            self,
+            Plant::PromoteMapFirst | Plant::HydrateEvicts | Plant::HydrateOverwrites
+        )
     }
 }
 
@@ -1108,7 +1168,7 @@ impl Plant {
 /// the first planted the second changes nothing, so a rig would read
 /// its check's pass as the second plant caught. Every other pair is
 /// taken, and each plant of it planted as it would be alone.
-pub const REFUSED_PLANTS: [(Plant, Plant, &str); 2] = [
+pub const REFUSED_PLANTS: [(Plant, Plant, &str); 3] = [
     (
         Plant::HoldError,
         Plant::NoWake,
@@ -1120,6 +1180,12 @@ pub const REFUSED_PLANTS: [(Plant, Plant, &str); 2] = [
         Plant::PunchFirst,
         "no-evict starts no eviction, so there is none whose punches punch-first could \
          put before the map's pages",
+    ),
+    (
+        Plant::NoEvict,
+        Plant::HydrateEvicts,
+        "no-evict starts no eviction, so there is none for hydrate-evicts to let run while \
+         the volume hydrates",
     ),
 ];
 
@@ -1378,6 +1444,7 @@ const SERVE: &[Opt] = &[
     opt("--read-ahead-kib", true, false),
     opt("--read-ahead-cap-mib", true, false),
     opt("--stop-limit-s", true, false),
+    flag_with_value("--hydrate"),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
     opt("--fail-log-after", true, true),
@@ -1391,6 +1458,7 @@ const SERVE: &[Opt] = &[
     opt("--kill-at-upload", true, true),
     opt("--hold-read-in-store", true, true),
     opt("--kill-at-evict", true, true),
+    opt("--kill-at-promote", true, true),
     repeated("--plant", true),
 ];
 
@@ -1664,6 +1732,28 @@ fn kill_at_evict(text: &str) -> Result<KillAtEvict, UsageError> {
     }
 }
 
+/// `--kill-at-promote`: `new`, `rename`, `sync` or `remove` (M3.7),
+/// only with `--hydrate`.
+fn kill_at_promote(
+    given: &Given,
+) -> Result<Option<skyzfs_local::inplace::PromotePoint>, UsageError> {
+    let Some(text) = given.get("--kill-at-promote") else {
+        return Ok(None);
+    };
+    let point = skyzfs_local::inplace::PromotePoint::named(text).ok_or(UsageError::Value(
+        "--kill-at-promote".into(),
+        "expected new, rename, sync or remove",
+    ))?;
+    if given.get("--hydrate").is_none() {
+        return Err(UsageError::Refused(
+            "--kill-at-promote without --hydrate: no promotion is begun without it, so the \
+             kill point would never be reached"
+                .into(),
+        ));
+    }
+    Ok(Some(point))
+}
+
 /// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake`,
 /// `no-start-check` or `punch-first`.
 fn plant(text: &str) -> Result<Plant, UsageError> {
@@ -1674,21 +1764,34 @@ fn plant(text: &str) -> Result<Plant, UsageError> {
         "no-wake" => Ok(Plant::NoWake),
         "no-start-check" => Ok(Plant::NoStartCheck),
         "punch-first" => Ok(Plant::PunchFirst),
+        "promote-map-first" => Ok(Plant::PromoteMapFirst),
+        "hydrate-evicts" => Ok(Plant::HydrateEvicts),
+        "hydrate-overwrites" => Ok(Plant::HydrateOverwrites),
         _ => Err(UsageError::Value(
             "--plant".into(),
-            "expected hold-error, no-fallback, no-evict, no-wake, no-start-check or punch-first",
+            "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, punch-first, \
+             promote-map-first, hydrate-evicts or hydrate-overwrites",
         )),
     }
 }
 
 /// Each `--plant`, in the order given: each name once (the parse refuses
-/// a name given twice), and none of [`REFUSED_PLANTS`]'s pairs, in
-/// either order.
+/// a name given twice), none of [`REFUSED_PLANTS`]'s pairs, in either
+/// order, and one of hydration's ([`Plant::hydration`]) only with
+/// `--hydrate`.
 fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
     let plants = given
         .all("--plant")
         .map(plant)
         .collect::<Result<Vec<_>, _>>()?;
+    let hydrate = given.get("--hydrate").is_some();
+    if let Some(one) = plants.iter().find(|plant| plant.hydration() && !hydrate) {
+        return Err(UsageError::Refused(format!(
+            "--plant {} without --hydrate: it breaks a rule of hydration, which only \
+             --hydrate begins, so it would change nothing",
+            one.name()
+        )));
+    }
     for (one, other, why) in REFUSED_PLANTS {
         if plants.contains(&one) && plants.contains(&other) {
             return Err(UsageError::Refused(format!(
@@ -1699,6 +1802,26 @@ fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
         }
     }
     Ok(plants)
+}
+
+/// `--hydrate[=MIB]`: bare, [`DEFAULT_HYDRATE_MIB`]; with a value, a
+/// whole number of MiB a second, [`MIN_HYDRATE_MIB`] to
+/// [`MAX_HYDRATE_MIB`]. In bytes a second; `None` not given.
+fn hydrate_of(given: &Given) -> Result<Option<u64>, UsageError> {
+    let Some(text) = given.get("--hydrate") else {
+        return Ok(None);
+    };
+    if text.is_empty() {
+        return Ok(Some(DEFAULT_HYDRATE_MIB << 20));
+    }
+    let mib = number("--hydrate", text)?;
+    if !(MIN_HYDRATE_MIB..=MAX_HYDRATE_MIB).contains(&mib) {
+        return Err(UsageError::Value(
+            "--hydrate".into(),
+            "MiB a second, 1 to 4096",
+        ));
+    }
+    Ok(Some(mib << 20))
 }
 
 /// `--endpoint --bucket --volume`: all three or none.
@@ -1984,6 +2107,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             if stop_limit_s.is_some_and(|s| !(MIN_STOP_LIMIT_S..=MAX_STOP_LIMIT_S).contains(&s)) {
                 return Err(UsageError::Value("--stop-limit-s".into(), "out of range"));
             }
+            let hydrate = hydrate_of(&given)?;
             Ok(Command::Serve(Serve {
                 dir,
                 run_dir,
@@ -2004,6 +2128,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 read_ahead_kib,
                 read_ahead_cap_mib,
                 stop_limit_s,
+                hydrate,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),
                 hooks: Hooks {
@@ -2028,6 +2153,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .map(kill_at_evict)
                         .transpose()?,
                     plants: plants(&given)?,
+                    kill_at_promote: kill_at_promote(&given)?,
                 },
             }))
         }
