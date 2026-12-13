@@ -197,12 +197,12 @@ class Course:
         for k in ('pre0', 'pre', 'post'):
             self.sums(f'{label}-{k}')
 
-    def resum(self, label, **changed):
-        """LABEL.sha256 again, with CHANGED (None: the file gone)."""
-        with open(os.path.join(self.r, f'{label}.sha256')) as fh:
+    def resum(self, out, label=None, **changed):
+        """OUT.sha256 as LABEL.sha256 (OUT's own by default), with CHANGED (None: the file gone)."""
+        with open(os.path.join(self.r, f'{label or out}.sha256')) as fh:
             files = {k: v[:2] for k, v in cc.read_sums(fh.read()).items()}
         files.update(changed)
-        self.sums(label, **files)
+        self.sums(out, **files)
 
     def kills(self):
         """Case D as a daemon whose steps are inplace/rebase.rs's leaves it."""
@@ -233,6 +233,14 @@ class Course:
                 w(f'{lab}_rerun.out', f'rebased onto {hp}: discarded 0 bytes of held cuts\' copies and {SIZE} present '
                                       'bytes\n')
                 w(f'{lab}_rerun.err', '')
+                # The re-run's directory: it ran each step again, R3's new
+                # start token included (run 49088469044: a new token at
+                # every point).
+                self.resum(f'{lab}_rerun-pre0', label=f'{lab}_kill-post')
+                self.resum(f'{lab}_rerun-pre', label=f'{lab}_kill-post')
+                self.resum(f'{lab}_rerun-post', label=f'{lab}_kill-post',
+                           **{'rebase.record': None, 'copies.img': None, 'volume.start': '0e',
+                              'present.map': 'a9', 'home.img': '91'})
                 w(f'header-{lab}-end.tsv', self.kill_header('rebased', hp, hp, ob, empty=True))
                 w(f'alloc-{lab}-end.tsv', f'fstype\txfs\nallocated\t0\nlength\t{SIZE}\n')
                 w(f'files-{lab}-end.txt', 'home.img\nintent.map\nlock\npresent.map\nremote\nvolume\nvolume.start\n')
@@ -920,6 +928,41 @@ class Kills(Base):
         """Blocks of the image gone before R5, its bytes read the same (zeros where they were)."""
         self.c.w('alloc-dk_map-kill.tsv', f'fstype\txfs\nallocated\t0\nlength\t{SIZE}\n')
         self.assertPin('dk_map_state', 'FAILED', 1)
+
+    def test_the_image_truncated_at_r5_fails(self):
+        """A home.img cut to length 0 has nothing allocated either: its length tells it from one punched."""
+        for p in ('punch', 'removed'):
+            self.c.w(f'alloc-dk_{p}-kill.tsv', 'fstype\txfs\nallocated\t0\nlength\t0\n')
+        got, r, lines = self.got()
+        self.assertEqual((got['dk_punch_state'], got['dk_removed_state'], r), ('FAILED', 'FAILED', 1))
+        self.assertIn(f'length 0, not {SIZE}', lines['dk_punch_state'][1])
+
+    def test_the_image_of_another_length_before_r5_fails(self):
+        self.c.w('alloc-dk_token-kill.tsv', f'fstype\txfs\nallocated\t{SIZE}\nlength\t{2 * SIZE}\n')
+        self.assertPin('dk_token_state', 'FAILED', 1)
+
+    def test_a_rerun_that_truncates_the_image_fails(self):
+        for p in ('record', 'punch'):
+            self.c.w(f'alloc-dk_{p}-end.tsv', 'fstype\txfs\nallocated\t0\nlength\t0\n')
+        got, r, lines = self.got()
+        self.assertEqual((got['dk_record_rerun'], got['dk_punch_rerun'], r), ('FAILED', 'FAILED', 1))
+        self.assertIn(f'length 0, not {SIZE}', lines['dk_record_rerun'][1])
+
+    def test_a_rerun_that_skips_r3_after_an_early_kill_fails(self):
+        """Killed before R3, a re-run that writes no start token keeps the held cuts' state: FAILED."""
+        for p in ('record', 'begun'):
+            self.c.resum(f'dk_{p}_rerun-post', **{'volume.start': 'e5'})
+        got, r, lines = self.got()
+        self.assertEqual((got['dk_record_rerun'], got['dk_begun_rerun'], r), ('FAILED', 'FAILED', 1))
+        self.assertIn('no new start token', lines['dk_begun_rerun'][1])
+
+    def test_a_rerun_that_leaves_no_start_token_fails(self):
+        self.c.resum('dk_map_rerun-post', **{'volume.start': None})
+        self.assertPin('dk_map_rerun', 'FAILED', 1)
+
+    def test_a_rerun_whose_directory_is_not_read_is_error(self):
+        self.c.drop('dk_slots_rerun-post.sha256')
+        self.assertPin('dk_slots_rerun', 'ERROR', 2)
 
     def test_the_record_left_after_r6_fails(self):
         self.c.resum('dk_removed_kill-post', **{'rebase.record': '0d'})

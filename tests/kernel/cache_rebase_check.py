@@ -90,12 +90,14 @@ The pins (EXPECTED, in order; each a function below):
   FAILED where it died at another step), dk_P_state (what the steps up to
   P write and nothing else: the record, the header's mark, base and
   approved head and row, the start token, copies.img, the slots, the
-  image, each file of the directory against its read before), before R6
+  image and its length, each file of the directory against its read
+  before), before R6
   dk_P_start (13, the directory unchanged, no device added; and at begun
   dk_begun_header, the record set aside: 13 by the header alone),
   dk_P_onto (another --onto: 2, unchanged), dk_P_rerun (exit 0, `rebased
   onto H`, the header version 4 rebased onto H with node B's row, every
-  slot empty, the image punched, no record, no copies), then dk_P_again
+  slot empty, the image punched to its length, a start token that is not
+  the one before the kill, no record, no copies), then dk_P_again
   (12, unchanged). After the re-run of START_AFTER: dk_used_zero,
   dk_reads_head, ctl_dk_local (the device in the stop before that kill
   differs from head) and dk_first_whole, as C's.
@@ -1109,7 +1111,8 @@ def judge_kill_state(f, p, approved, killed):
     (inplace/rebase.rs): the record from R1 to R6, the header begun from
     R2 and rebased onto the approved head from R4's header, a new start
     token and no copies from R3, every slot empty from R4's slot pages,
-    the image punched from R5; no other file changed."""
+    the image punched from R5 and of the volume's length throughout; no
+    other file changed."""
     key, lab = f'dk_{p}_state', f'dk_{p}'
     if killed[1] != 'ok':
         return key, 'ERROR', f'not reached: {killed[0]} reads {killed[1]}'
@@ -1153,6 +1156,8 @@ def judge_kill_state(f, p, approved, killed):
             wrong.append('no new start token')
         if 'copies.img' in s1:
             wrong.append('copies.img left')
+    if number(alloc.get('length')) != f.size:
+        wrong.append(f'the image\'s length {alloc.get("length")}, not {f.size}')
     a = number(alloc.get('allocated'))
     if at < i('punch'):
         if s1.get('home.img') != s0.get('home.img') or a is None or a < BEFORE_MIN:
@@ -1168,7 +1173,7 @@ def judge_kill_state(f, p, approved, killed):
     if wrong:
         return key, 'FAILED', f'after the kill at {p} ({SPEC_STEP[p]}): {"; ".join(wrong)}'
     return key, 'ok', (f'as {SPEC_STEP[p]} leaves it: {said(hd, "version", "mark", "present_blocks", "slots_used")}, '
-                       f'record {"there" if "rebase.record" in s1 else "removed"}, allocated {a}')
+                       f'record {"there" if "rebase.record" in s1 else "removed"}, allocated {a} of length {f.size}')
 
 
 def judge_start(f, label, premise):
@@ -1195,9 +1200,13 @@ def judge_rerun(f, p, approved, killed):
     rc, out, err = f.rc(f'{label}.rc'), f.text(f'{label}.out'), f.text(f'{label}.err')
     hd, alloc, files = f.header(f'{lab}-end'), f.table(f'alloc-{lab}-end.tsv'), f.text(f'files-{lab}-end.txt')
     ar = f.row(f'{lab}-approved-row.txt')
-    if None in (rc, out, err, hd, alloc, files, ar):
-        return key, 'ERROR', (f'no {label}.rc, .out, .err, header-{lab}-end.tsv, alloc-{lab}-end.tsv or '
-                              f'files-{lab}-end.txt')
+    k0 = f.sums(f'{lab}_kill-pre')
+    pre0, pre, post = (f.sums(f'{label}-{k}') for k in ('pre0', 'pre', 'post'))
+    if None in (rc, out, err, hd, alloc, files, ar, k0, pre0, pre, post):
+        return key, 'ERROR', (f'no {label}.rc, .out, .err, header-{lab}-end.tsv, alloc-{lab}-end.tsv, '
+                              f'files-{lab}-end.txt or the directory\'s reads around the kill and the re-run')
+    if pre0 != pre:
+        return key, 'ERROR', f'the directory was not at rest before the re-run after the kill at {p}: not reached'
     wrong = []
     if rc != '0':
         wrong.append(f'exit {rc}')
@@ -1209,12 +1218,22 @@ def judge_rerun(f, p, approved, killed):
     a = number(alloc.get('allocated'))
     if a is None or a > NEAR_ZERO:
         wrong.append(f'{alloc.get("allocated")} bytes allocated, over {NEAR_ZERO}')
+    if number(alloc.get('length')) != f.size:
+        wrong.append(f'the image\'s length {alloc.get("length")}, not {f.size}')
+    # R3 ends the held cuts' state: whether the kill came before it or not,
+    # the volume after the re-run has a start token the one before the kill
+    # was not.
+    if 'volume.start' not in post:
+        wrong.append('no start token')
+    elif post['volume.start'] == k0.get('volume.start'):
+        wrong.append('no new start token: volume.start as it was before the kill')
     left = sorted(set(files.split()) & {'rebase.record', 'rebase.record.new', 'copies.img'})
     if left:
         wrong.append(f'left: {" ".join(left)}')
     if wrong:
         return key, 'FAILED', f'the re-run after the kill at {p}: {"; ".join(wrong)}: {cc.flat(err)[-300:]}'
-    return key, 'ok', f'exit 0, {said(hd, "mark", "present_blocks")}, allocated {a}: {cc.flat(out)}'
+    return key, 'ok', (f'exit 0, {said(hd, "mark", "present_blocks")}, allocated {a} of length {f.size}, a new '
+                       f'start token: {cc.flat(out)}')
 
 
 def judge_kills(f):
