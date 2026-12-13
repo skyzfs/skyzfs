@@ -318,6 +318,20 @@ is "the writers' end, then the release, then the reader stopped" \
     "$(order_of ct_course 'ct_writers_end|ct_wait_release|ct_reader_stop')" "if ct_wait_release ct_reader_stop "
 is "the control serves 2 with --depth CT_CTL_DEPTH, the course with nothing" \
     "$(grep -c 'if \[ "\$kind" = forced \]; then SERVE_ARGS=("\$CT_DEPTH_OPT" "\$CT_CTL_DEPTH"); else SERVE_ARGS=(); fi' "$SCRIPT")" 1
+is "serve 2 restarts at the bound with no cut: the start check's plant asked of the help, then added to both kinds' args, before serve-args.txt and serve 2 (#267)" \
+    "$(order_from ct_course 'cache_start_plant' 'cache_start_plant start-plant.txt|if \[ "\$kind" = forced \]|SERVE_ARGS\+=\("\$\{START_PLANT\[@\]\}"\)$|serve-args.txt|serve_start 2' | cut -d' ' -f1-5)" \
+    "cache_start_plant if SERVE_ARGS+=(\"\${START_PLANT[@]}\") echo serve_start"
+# Serve 2's args as the course makes them, for each kind, with the plant
+# offered and not.
+for kind in sized forced; do
+    for sp in "--plant no-start-check" ""; do
+        got=$( (src; CDIR=$T; read -r -a START_PLANT <<< "$sp"
+               eval "$(sed -n "/^ct_course() {\$/,/^}\$/p" "$SCRIPT" | grep -E '^    (if \[ "\$kind" = forced \]|SERVE_ARGS\+=)')"
+               echo "${SERVE_ARGS[*]}") )
+        is "serve 2's args, $kind, plant '${sp:-none}'" "$got" \
+            "$(if [ "$kind" = forced ]; then echo "--depth 1${sp:+ $sp}"; else echo "$sp"; fi)"
+    done
+done
 is "the courses by name" "$(grep -cE '^rec_chtags\(\) \{ ct_course chtags; \}$|^rec_chtagsc\(\) \{ ct_course chtagsc; \}$' "$SCRIPT")" 2
 
 # The wiring.

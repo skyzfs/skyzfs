@@ -116,6 +116,7 @@ is "the fill goes through the check's filler, with no --no-direct" \
     : > "$T/c/order"
     kev_hooks_known() { echo ok > "$CDIR/hooks.txt"; }
     kev_seed() { echo seed >> "$T/c/order"; }
+    cache_start_plant() { echo "start-plant $1" >> "$T/c/order"; }
     zfs_tune() { echo "tune $2" >> "$T/c/order"; }
     kev_volume() { echo volume >> "$T/c/order"; }
     kev_write() { echo write >> "$T/c/order"; }
@@ -126,9 +127,9 @@ is "the fill goes through the check's filler, with no --no-direct" \
     kev_pool() { echo pool >> "$T/c/order"; }
     kev_course
 )
-is "the course: seed, D lowered, the volume, its files, the record, then each point after a stop, the pool, a stop, the control" \
+is "the course: the start check's plant asked of the help, seed, D lowered, the volume, its files, the record, then each point after a stop, the pool, a stop, the control" \
     "$(tr '\n' '|' < "$T/c/order")" \
-    "seed|tune 16777216|volume|write|read record|status record|stop 1|round mark mark|stop 3|round page page|stop 5|round sync sync|stop 7|round punch punch|pool|stop 9|round ctl punch punch-first|"
+    "start-plant start-plant.txt|seed|tune 16777216|volume|write|read record|status record|stop 1|round mark mark|stop 3|round page page|stop 5|round sync sync|stop 7|round punch punch|pool|stop 9|round ctl punch punch-first|"
 (
     load; RDIR=$T/c2; mkdir -p "$T/c2"; VDEV_MB=4; : > "$T/c2/order"
     SKYZFSD=$T/h/skyzfsd-noplant
@@ -212,6 +213,21 @@ is "a round: armed with the lease, the fill, the store down, the nudge, the reco
     "armed 3 --lease-ttl-s 900 --kill-at-evict mark:1|read mark-fill|status mark-fill|store down|nudge mark|read mark-record|status mark-record|store up|start 4 --plant no-evict|read mark-named 5 9|read mark-read|ustatus mark-after.txt|stop 4|start 5 |nudge mark-r|drain mark-drain.txt idle 1|until mark-evict.txt cache_evicted 1 120|"
 is "the kill by the hook after the store came back: status 137, how hook; KEV_K counts three serves; the after, drain and evict statuses and both logs kept" \
     "$(cut -f1,2 "$T/w2/k/mark-kill.tsv" | tr '\t' ' ')|$(cat "$T/w2/k-after")|$(n=0; for x in after.txt drain.txt evict.txt restart.log evict.log; do [ -e "$T/w2/k/mark-$x" ] && n=$((n + 1)); done; echo "$n")" "137 hook|5|5"
+
+# The armed serve's args (#267): every round under the start check's
+# plant where offered, first; the control's own plant after it (--plant
+# again, #267's 5ffc4fcd), then the lease and the hook.
+for sp in "--plant no-start-check" ""; do
+    for r in "sync sync" "ctl punch punch-first"; do
+        got=$( (load; fakes; RDIR=$T/a; CDIR=$T/a/k; mkdir -p "$CDIR"; : > "$CDIR/rounds.tsv"; KEV_K=0
+               read -r -a START_PLANT <<< "$sp"
+               kev_serve_armed() { echo "armed ${*:2}"; exit 0; }
+               read -r -a rr <<< "$r"; kev_round "${rr[@]}") )
+        if [ "${r%% *}" = ctl ]; then want="armed ${sp:+$sp }--plant punch-first --lease-ttl-s 900 --kill-at-evict punch:1"
+        else want="armed ${sp:+$sp }--lease-ttl-s 900 --kill-at-evict sync:1"; fi
+        is "the armed serve of ${r%% *}, the start plant '${sp:-not offered}'" "$got" "$want"
+    done
+done
 
 # An armed serve whose hook is never reached: its status taken before the
 # rig kills it (P_reached's premise, the review of d3caf91, N1).

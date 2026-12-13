@@ -48,7 +48,13 @@ async fn stopped(seed: u64) -> (Fixture, Uploaded) {
     fx.move_head().await;
     let steps = up.run().await.expect("the check");
     assert!(
-        matches!(told(&steps)[..], [Step::NoDescent { number: 2, .. }]),
+        matches!(
+            told(&steps)[..],
+            [Step::NoDescent {
+                number: Some(2),
+                ..
+            }]
+        ),
         "{steps:?}"
     );
     assert_eq!(up.doing(), Doing::NoDescent);

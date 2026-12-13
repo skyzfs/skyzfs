@@ -690,6 +690,10 @@ impl Mutants {
     /// read-ahead: they take the cap from the kernel's misses (M3.8,
     /// step 7; finding 3 of the review of #259).
     pub(crate) const CACHE_CHANNEL_AHEAD: u128 = 1 << 125;
+    /// ENOSPC from a fill's write of the image fails the volume, as
+    /// before (M3.8: such a fill is passed through, and fails neither
+    /// its reads nor the volume).
+    pub(crate) const FILL_ENOSPC_FAILS: u128 = 1 << 126;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -910,6 +914,11 @@ pub struct InPlace<D: Dir> {
     /// The test build's read held in the store (`hold.rs`).
     #[cfg(any(test, feature = "test-hooks"))]
     hold: hold::HoldRead,
+    /// The plant `no-wake`'s last `allow_cache_eviction(true)`, whose
+    /// timer waits 600 ms after it (`plant.rs`); `None` without the
+    /// plant.
+    #[cfg(any(test, feature = "test-hooks"))]
+    no_wake_allowed_at: Option<std::time::Instant>,
     /// The test build's kill point inside an eviction (`evict.rs`, "The
     /// kill points"); empty in a default build.
     evict_kill: evict::KillPoint,
@@ -1447,6 +1456,8 @@ impl<D: Dir> InPlace<D> {
             space: space::Space::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             hold: hold::HoldRead::Off,
+            #[cfg(any(test, feature = "test-hooks"))]
+            no_wake_allowed_at: None,
             evict_kill: evict::KillPoint::default(),
         };
         // What the instance before this one wrote by direct I/O may be

@@ -87,6 +87,34 @@ for r in $RECS; do
     [[ " $CACHE_NAMED " == *" $r "* ]] || continue
     [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
 done
+# The start check's plant (M3.8, #267, a test-hooks build): the uploader
+# makes no start check, so that a `cache` volume restarted with no cut
+# held keeps eviction not allowed until a cut's check, as before #267.
+# The courses that restart at the bound with no cut and count on that
+# state (chtags, chtagsc, cevictne, ckevict) serve that restart with it.
+# Fix it here and in cache_start_check.py together.
+CACHE_START_PLANT=no-start-check
+
+# FILE: whether this skyzfsd's help offers `--plant CACHE_START_PLANT`:
+# START_PLANT the option and its word, and the word in DIR/FILE, where it
+# does; else START_PLANT empty and `not offered` (a daemon from before
+# #267, which makes no start check, so that the restart needs no plant).
+# The help is kept in DIR/start-help.txt; one that ends nonzero is the
+# rig's error.
+cache_start_plant() {
+    local rc=0
+    timeout 30 "$SKYZFSD" help > "$CDIR/start-help.txt" 2>&1 || rc=$?
+    if [ "$rc" != 0 ] || ! grep -q 'skyzfsd' "$CDIR/start-help.txt"; then
+        rig_error "skyzfsd help ended $rc, or with no usage: $(tail -n 2 "$CDIR/start-help.txt")"
+    fi
+    if grep -qE -- "--plant[^]]*(^|[^a-z-])${CACHE_START_PLANT}([^a-z-]|\$)" "$CDIR/start-help.txt"; then
+        START_PLANT=(--plant "$CACHE_START_PLANT")
+        echo "$CACHE_START_PLANT" > "$CDIR/$1"
+    else
+        START_PLANT=()
+        echo "not offered" > "$CDIR/$1"
+    fi
+}
 
 # PIN TEXT: a verdict of the course, for the check.
 cache_verdict() {

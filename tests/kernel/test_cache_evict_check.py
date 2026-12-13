@@ -192,6 +192,26 @@ class Good(unittest.TestCase):
         self.assertEqual(rep.rc, 0)
         c.done()
 
+    def with_version(self, c, version, keys):
+        """Every status of the course given status_version VERSION and KEYS."""
+        n = 0
+        for fn in os.listdir(c.e):
+            if fn.startswith('status-') or fn == 'end-status.txt':
+                with open(os.path.join(c.e, fn), 'a') as fh:
+                    fh.write(f'status_version {version}\n' + ''.join(f'{k} {v}\n' for k, v in keys.items()))
+                n += 1
+        self.assertGreater(n, 2)
+
+    def test_statuses_of_v26_read_as_v25s(self):
+        # #264's status adds cache_scrub, cache_passed and cache_scrub_expired after cache_passes, nothing moved.
+        for version, keys in ((26, {'cache_scrub': 1, 'cache_passed': 7, 'cache_scrub_expired': 1}), (25, {})):
+            c = Course(evict_keys=True)
+            self.with_version(c, version, keys)
+            got, rep = c.lines()
+            self.assertEqual({k: v for k, v in got.items() if v not in ('ok', 'INFO')}, {}, version)
+            self.assertEqual(rep.rc, 0, version)
+            c.done()
+
     def test_a_key_missing_from_one_serves_status_only_waits_where_no_status_has_it(self):
         # The keys in the poll but not at rest (a rest status from a daemon that lacks them): read from the poll.
         c = Course(evict_keys=True)
@@ -653,6 +673,19 @@ class Controls(unittest.TestCase):
         self.assertIn('cache_past_bound 1', line)
         self.assertIn('cache_writes_held 0', line)
         c.done()
+
+    def test_the_takeover_says_how_serve_2_was_served_against_the_start_check(self):
+        # #267: serve 2's restart at the bound with no cut, under --plant no-start-check where offered.
+        for text, want in (('no-start-check\n', 'under --plant no-start-check'),
+                           ('not offered\n', 'offers none (from before #267'), (None, 'start-plant.txt missing')):
+            c = self.no_evict()
+            if text is not None:
+                c.w('start-plant.txt', text)
+            got, rep = c.lines()
+            self.assertEqual(got['takeover_lifts'], 'ok', text)
+            line = [ln for ln in rep.lines if ln.startswith('takeover_lifts\t')][0]
+            self.assertIn(want, line, text)
+            c.done()
 
     def test_planted_serve_2_that_keeps_the_hold(self):
         # The fault: serve 2's status keeps the hold (2 writes held, nothing past the bound, not_told) to the end.

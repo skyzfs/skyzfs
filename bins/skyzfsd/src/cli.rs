@@ -197,7 +197,8 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--kill-at-upload pending:N|advance:N]
                  [--hold-read-in-store SECONDS:OFFSET]
                  [--kill-at-evict mark:N|page:N|sync:N|punch:N]
-                 [--plant hold-error|no-fallback|no-evict|no-wake|punch-first]
+                 [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]...
+                 (--plant again for more than one, each name once; two pairs are refused)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
@@ -788,6 +789,10 @@ pub enum UsageError {
     /// An option given twice.
     #[error("{0}: given more than once")]
     Twice(String),
+    /// An option that may be given more than once given twice with the
+    /// same value: the option, the value.
+    #[error("{0} {1}: given more than once")]
+    TwiceWith(String, String),
     /// An option without its value, or a flag with one.
     #[error("{0}: {1}")]
     Value(String, &'static str),
@@ -978,9 +983,12 @@ pub struct Hooks {
     /// Where an eviction kills the daemon (`crate::serve`'s
     /// `kill_at_evict`).
     pub kill_at_evict: Option<KillAtEvict>,
-    /// The rule of the holds or of eviction the store breaks on purpose
-    /// (`crate::serve`'s `plant`).
-    pub plant: Option<Plant>,
+    /// The rules of the holds or of eviction the store breaks on purpose
+    /// (`crate::serve`'s `plant`), and the uploader's start check skipped
+    /// (`no-start-check`, `crate::serve`'s `plant_uploader`): each
+    /// `--plant` given, in the order given, each once, none of
+    /// [`REFUSED_PLANTS`]'s pairs. Empty with no `--plant`.
+    pub plants: Vec<Plant>,
 }
 
 /// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
@@ -1052,6 +1060,11 @@ pub enum KillAtEvict {
 /// catches it (`skyzfs_local::inplace`'s `plant.rs`). `no-fallback`,
 /// `no-evict` and `punch-first` are refused but on a `cache` volume
 /// whose file records a bound: they would change nothing elsewhere.
+/// `no-start-check` is the uploader's, not the store's: refused but on
+/// a `cache` volume, and with `--serve-without-upload`. The option may
+/// be given more than once, each name once, to plant more than one;
+/// each is refused as it would be alone, and the pairs of
+/// [`REFUSED_PLANTS`] are refused together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plant {
     /// `hold-error`: a write that a hold (the bound's, free space's,
@@ -1070,7 +1083,45 @@ pub enum Plant {
     /// `punch-first`: an eviction punches its chunks before the map's
     /// pages are written and synced.
     PunchFirst,
+    /// `no-start-check`: the uploader's driver makes no start check
+    /// (M3.8, `skyzfs_upload::driver`'s module documentation): a `cache`
+    /// volume restarted with no cut held keeps eviction not allowed, and
+    /// nothing is judged until a cut's check, as before the check came.
+    NoStartCheck,
 }
+
+impl Plant {
+    /// The plant's name, as `--plant` takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Plant::HoldError => "hold-error",
+            Plant::NoFallback => "no-fallback",
+            Plant::NoEvict => "no-evict",
+            Plant::NoWake => "no-wake",
+            Plant::PunchFirst => "punch-first",
+            Plant::NoStartCheck => "no-start-check",
+        }
+    }
+}
+
+/// The pairs of plants refused together (a usage error, exit 2): with
+/// the first planted the second changes nothing, so a rig would read
+/// its check's pass as the second plant caught. Every other pair is
+/// taken, and each plant of it planted as it would be alone.
+pub const REFUSED_PLANTS: [(Plant, Plant, &str); 2] = [
+    (
+        Plant::HoldError,
+        Plant::NoWake,
+        "hold-error fails each write a hold would take, so no write is ever held for \
+         no-wake to leave to the timer",
+    ),
+    (
+        Plant::NoEvict,
+        Plant::PunchFirst,
+        "no-evict starts no eviction, so there is none whose punches punch-first could \
+         put before the map's pages",
+    ),
+];
 
 /// `--refuse-one-fetch`: at which start tag 0's first fetch is sent with
 /// no buffer. Whether a serve adds its device or takes it over is known
@@ -1227,8 +1278,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, UsageErr
     parse_with(args, cfg!(feature = "test-hooks"))
 }
 
-/// An option of a command: its name, whether it takes a value, and
-/// whether it is a test hook.
+/// An option of a command: its name, whether it takes a value, whether
+/// it is a test hook, and whether it may be given more than once (with
+/// a different value each time).
 struct Opt {
     name: &'static str,
     value: bool,
@@ -1236,6 +1288,7 @@ struct Opt {
     /// A flag that may carry a value of its own, given as `NAME=VALUE`
     /// only (`--pool-exported=agent`); bare, its value is empty.
     inline: bool,
+    many: bool,
 }
 
 const fn opt(name: &'static str, value: bool, hook: bool) -> Opt {
@@ -1244,6 +1297,7 @@ const fn opt(name: &'static str, value: bool, hook: bool) -> Opt {
         value,
         hook,
         inline: false,
+        many: false,
     }
 }
 
@@ -1254,6 +1308,19 @@ const fn flag_with_value(name: &'static str) -> Opt {
         value: false,
         hook: false,
         inline: true,
+        many: false,
+    }
+}
+
+/// An option with a value that may be given more than once, each time
+/// with another value.
+const fn repeated(name: &'static str, hook: bool) -> Opt {
+    Opt {
+        name,
+        value: true,
+        hook,
+        inline: false,
+        many: true,
     }
 }
 
@@ -1324,7 +1391,7 @@ const SERVE: &[Opt] = &[
     opt("--kill-at-upload", true, true),
     opt("--hold-read-in-store", true, true),
     opt("--kill-at-evict", true, true),
-    opt("--plant", true, true),
+    repeated("--plant", true),
 ];
 
 const VOLUME: &[Opt] = &[opt("--dir", true, false), opt("--run-dir", true, false)];
@@ -1400,7 +1467,7 @@ impl Given {
             if opt.hook && !hooks {
                 return Err(UsageError::TestOnly(opt.name.into()));
             }
-            if given.iter().any(|(n, _)| *n == opt.name) {
+            if !opt.many && given.iter().any(|(n, _)| *n == opt.name) {
                 return Err(UsageError::Twice(opt.name.into()));
             }
             let value = match (opt.value, inline) {
@@ -1422,9 +1489,21 @@ impl Given {
             if opt.value && value.is_empty() {
                 return Err(UsageError::Value(opt.name.into(), "needs a value"));
             }
+            if opt.many && given.iter().any(|(n, v)| *n == opt.name && *v == value) {
+                return Err(UsageError::TwiceWith(opt.name.into(), value));
+            }
             given.push((opt.name, value));
         }
         Ok(Self(given))
+    }
+
+    /// Each value of an option that may be given more than once, in the
+    /// order given.
+    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.0
+            .iter()
+            .filter(move |(n, _)| *n == name)
+            .map(|(_, value)| value.as_str())
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -1585,20 +1664,41 @@ fn kill_at_evict(text: &str) -> Result<KillAtEvict, UsageError> {
     }
 }
 
-/// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake` or
-/// `punch-first`.
+/// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake`,
+/// `no-start-check` or `punch-first`.
 fn plant(text: &str) -> Result<Plant, UsageError> {
     match text {
         "hold-error" => Ok(Plant::HoldError),
         "no-fallback" => Ok(Plant::NoFallback),
         "no-evict" => Ok(Plant::NoEvict),
         "no-wake" => Ok(Plant::NoWake),
+        "no-start-check" => Ok(Plant::NoStartCheck),
         "punch-first" => Ok(Plant::PunchFirst),
         _ => Err(UsageError::Value(
             "--plant".into(),
-            "expected hold-error, no-fallback, no-evict, no-wake or punch-first",
+            "expected hold-error, no-fallback, no-evict, no-wake, no-start-check or punch-first",
         )),
     }
+}
+
+/// Each `--plant`, in the order given: each name once (the parse refuses
+/// a name given twice), and none of [`REFUSED_PLANTS`]'s pairs, in
+/// either order.
+fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
+    let plants = given
+        .all("--plant")
+        .map(plant)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (one, other, why) in REFUSED_PLANTS {
+        if plants.contains(&one) && plants.contains(&other) {
+            return Err(UsageError::Refused(format!(
+                "--plant {} with --plant {}: refused together: {why}",
+                one.name(),
+                other.name()
+            )));
+        }
+    }
+    Ok(plants)
 }
 
 /// `--endpoint --bucket --volume`: all three or none.
@@ -1927,7 +2027,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .get("--kill-at-evict")
                         .map(kill_at_evict)
                         .transpose()?,
-                    plant: given.get("--plant").map(plant).transpose()?,
+                    plants: plants(&given)?,
                 },
             }))
         }

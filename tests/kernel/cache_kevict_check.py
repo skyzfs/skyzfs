@@ -33,7 +33,9 @@ compressed form of it, and the seed's pool writes random files.
 
 The lines:
 - hooks: WAITING where the daemon's help offers no --kill-at-evict or no
-  --plant punch-first (hooks.txt), and then no other line.
+  --plant punch-first (hooks.txt), and then no other line. Its detail
+  says whether the armed serves, the control's beside punch-first, ran
+  under --plant no-start-check (start-plant.txt, #267).
 - seed_fill (INFO): the seed's chunks filled (seed-fill.tsv); ERROR
   where it is missing or did not end ok.
 - record: the first record was read whole (every chunk of DEV_BYTES,
@@ -66,7 +68,8 @@ For each round P of POINTS:
 - P_ready: the restart came ready and its status says `state serving`;
   FAILED where the course recorded P_daemon_ready.
 - P_status_version: the restart's status_version is at least
-  STATUS_VERSION (25: cache_evicted and cache_passes).
+  STATUS_VERSION (25: cache_evicted and cache_passes; 26, #264, read the
+  same).
 - P_restart: the restart said the no-evict plant's line
   (RESTART_PLANT_LINE) and its cache_evicted just before the named read
   (P-prenamed.txt) and after the whole read (P-after.txt) is 0; ERROR
@@ -798,7 +801,9 @@ def judge(rdir, size, rep):
         rep.put('hooks', 'WAITING', f'this daemon\'s help offers no {hooks.strip().removeprefix("missing ")}: '
                                     'the course waits for it')
         return
-    rep.put('hooks', 'ok', '--kill-at-evict and --plant punch-first offered')
+    rep.put('hooks', 'ok', '--kill-at-evict and --plant punch-first offered; the armed serves, the control\'s '
+                           'beside punch-first: '
+                           + cc.start_plant_said(f.text('start-plant.txt')))
     rep.put(*judge_seed_fill(f))
     verdicts = cc.read_verdicts(f.text('verdicts.tsv') or '')
     rec, line = judge_record(f, size)
