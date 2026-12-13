@@ -9,10 +9,9 @@
 # record.sh's store (under_store) and agent-record.sh's AGENT; called by
 # name (rec_crebase, rec_crebasec).
 #
-# This is the first of two parts: cases A to C below. Case D (a kill at
-# each step R1 to R6 and between R4's slots and its header, then a start
-# that refuses with 13 and re-runs that converge) is the second part's;
-# the course's steps are functions, so that it adds its own after C.
+# Cases A to C, then D (a kill at each step R1 to R6 and between R4's
+# slot pages and its header, then a start that refuses with 13 and re-runs
+# that converge), between C (e) and C (d).
 #
 # A cache volume C (`create --cache-of-head`, unbounded) of the seed's
 # head, its directory first on an ext4 file system of the rig's own
@@ -76,6 +75,23 @@
 #    detached; node B rolls head back to crb-d (the row names serve 9's
 #    cut). Serve 10: the check judges head_moved and uploads nothing,
 #    and head stays.
+# D. Run after C (e), on XFS, before C (d). For each kill point P of
+#    RB_KILLS (`skyzfsd rebase --kill-at-rebase P`, a test-hooks build;
+#    R1 record, R2 begun, R3 token, R4 slots then map, R5 punch, R6
+#    removed), with serve 11 to 17: node B commits onto head, C is served
+#    in the stop and its device read whole (every block present, the image
+#    allocated), stopped and detached; the header with its slots, the
+#    allocated size and node B's row (the one approved). Then the rebase
+#    onto that head, killed at P, and what it left; before R6, a start
+#    that must refuse with 13 and add no device (and at begun, a second
+#    one with the record set aside, refused by the header alone, the
+#    record put back), the rebase with another --onto (the base before
+#    the commit: 2), the same rebase again (it converges) and what it
+#    left; then the rebase run once more (12). After the re-run that ends
+#    the kill at RB_START_AFTER (the gap between R4's slot pages and its
+#    header), serve 20 as a discard's after-part (rb_after dk), node B's
+#    commit before that kill on a block of its own (RB_START_AT) so that
+#    the dropped history differs from head.
 # B (end). The pool imported under another name (RB_ALT_POOL) with an
 #    altroot; serve 10 stopped and its device detached (6: still held
 #    open by the pool); the real `zpool list -H -o name,guid`, `zpool
@@ -87,7 +103,10 @@
 #    (POOL_LOST): run this course last in a job.
 #
 # crebasec: the controls. No skyzfsd or skyzfs-agent of this package
-# offers a plant for the rebase. The course reads each binary's help for
+# offers a plant for the rebase (case D's planned ones are the defects
+# the daemon's own tests plant: the start ignoring the record or the
+# begun header, no new token, the header before the slots, the punch
+# before the map, the record's head not compared). The course reads each binary's help for
 # the planned ones (RB_PLANNED) and records what it found (plant.txt);
 # it runs nothing, and the check says WAITING while none is offered.
 # The check's own tests plant each fault in the course's files.
@@ -101,7 +120,14 @@
 # the allocated sizes (alloc-*.tsv); the reads (*-read.tsv, *-head.tsv
 # and their .rc); the agent's records (ag1-record.txt, ag2-record.txt)
 # and publishes (ag1-publish.*, ag2-publish.*); the kills (e-kill.tsv,
-# d-kill.tsv); the pool's reads at the end (z-*.txt); verdicts.tsv.
+# d-kill.tsv); the pool's reads at the end (z-*.txt); case D's, by
+# point P: dk_P-moved.txt, dk_P-row.txt, dk_P-warm.tsv,
+# dk_P-approved-row.txt, header-dk_P-{pre,kill,end}.tsv,
+# alloc-dk_P-{pre,kill,end}.tsv, files-dk_P-end.txt, the runs as
+# refusals (dk_P_kill, dk_P_start, dk_P_onto, dk_P_rerun, dk_P_again,
+# dk_begun_header and its -aside.txt; a start's devices in
+# LABEL-dev-pre.txt and LABEL-dev-post.txt), and serve 20's as rb_after's
+# with the label dk; verdicts.tsv.
 #
 # The names this file uses that cut-record.sh, cache-record.sh,
 # cache-under-record.sh and agent-record.sh set are not visible to the
@@ -134,7 +160,20 @@ RB_ALT_POOL=skzrb
 RB_FOREIGN_TOKEN=a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
 # The controls planned, as `BINARY:PLANT` (cache_rebase_check.py's
 # CONTROLS names the pins each must catch); none is offered yet.
-RB_PLANNED="skyzfsd:rebase-no-punch skyzfsd:rebase-keep-mark skyzfs-agent:rebase-pass-held"
+RB_PLANNED="skyzfsd:rebase-no-punch skyzfsd:rebase-keep-mark skyzfs-agent:rebase-pass-held
+ skyzfsd:rebase-open-ignores-record skyzfsd:rebase-open-ignores-begun skyzfsd:rebase-no-new-token
+ skyzfsd:rebase-header-before-slots skyzfsd:rebase-punch-before-map skyzfsd:rebase-record-head-not-compared"
+# Case D: the kill points of `skyzfsd rebase --kill-at-rebase`, in the
+# order the discard reaches them (R1 record, R2 begun, R3 token, R4's slot
+# pages slots and its header map, R5 punch, R6 removed); the point after
+# whose converged re-run C is started (serve 20), and where node B's
+# commit before that point writes (a block of the label's blank first
+# 8 KiB that no other commit writes, so that the dropped history and head
+# differ there). A start that must refuse is killed after RB_REFUSED_S.
+RB_KILLS="record begun token slots map punch removed"
+RB_START_AFTER=slots
+RB_START_AT=4096
+RB_REFUSED_S=${CUT_RB_REFUSED_S:-60}
 RB_EXT4=$WORK/crebase-ext4
 RB_XFS=$WORK/crebase-xfs
 RB_FS_UP=""
@@ -247,19 +286,19 @@ rb_nb() {
 rb_head() { awk -F '\t' '$1 == "head" && $2 ~ /^[0-9a-f]{64}$/ { print $2; exit }' "$CDIR/$1"; }
 # FILE -> the cut node B's row in DIR/r/FILE names, `STATE:NUMBER:GROUP`.
 rb_rowcut() { awk -F '\t' '$1 == "row" && NF == 4 && $3 ~ /^[0-9]+$/ { print $2 ":" $3 ":" $4; exit }' "$CDIR/$1"; }
-# LABEL: node B's commit onto head, guarded by the row it read
-# (LABEL-row.txt), taken again where C cut between: LABEL-moved.txt and
-# LABEL-moved.rc; a row with no cut, or one that moved five times, is
-# the rig's error.
+# LABEL [AT]: node B's commit onto head (its block at AT, 0 by default),
+# guarded by the row it read (LABEL-row.txt), taken again where C cut
+# between: LABEL-moved.txt and LABEL-moved.rc; a row with no cut, or one
+# that moved five times, is the rig's error.
 rb_move() {
-    local label=$1 cut g _i rc=6
+    local label=$1 at=${2:-0} cut g _i rc=6
     for _i in 1 2 3 4 5; do
         rb_nb "$label-row.txt" row
         cut=$(rb_rowcut "$label-row.txt")
         [ -n "$cut" ] || rig_error "node B's row before $label names no cut: $(tr '\t\n' '  ' < "$CDIR/$label-row.txt")"
         g=${cut##*:}
         rc=0
-        rb_nb "$label-moved.txt" move-head --at 0 --group $((g + 1000)) --expect-row "$cut" || rc=$?
+        rb_nb "$label-moved.txt" move-head --at "$at" --group $((g + 1000)) --expect-row "$cut" || rc=$?
         [ "$rc" = 6 ] || break
     done
     echo "$rc" > "$CDIR/$label-moved.rc"
@@ -683,6 +722,100 @@ rb_end() {
     printf '%s\n' "${st:-none}" > "$CDIR/z-state.txt"
     rb_refuse b_agent_suspended rb_agent 1
 }
+# D: a kill at each step of the discard.
+
+# LABEL: the ublk devices, by name, into DIR/r/LABEL.txt.
+rb_devices() { (find /dev -maxdepth 1 -name 'ublk[bc]*' -printf '%f\n' 2>/dev/null | LC_ALL=C sort) > "$CDIR/$1.txt"; }
+# LABEL: a start of C as serve_start makes one (its request log in
+# DIR/r/LABEL-requests.tsv), in the foreground, which must refuse with 13
+# before it writes anything; the devices before and after it
+# (LABEL-dev-pre.txt, LABEL-dev-post.txt). A start that serves instead is
+# killed with -9 after RB_REFUSED_S.
+rb_start_refused() {
+    local label=$1 rc=0 hold=()
+    [ "$HOLD" != 1 ] || hold=(--hold-cuts)
+    rb_devices "$label-dev-pre"
+    timeout -s KILL "$RB_REFUSED_S" "$SKYZFSD" serve --dir "$VOL" --run-dir "$RUN" "${hold[@]}" "${SERVE_ARGS[@]}" \
+        --request-log "$CDIR/$label-requests.tsv" || rc=$?
+    rb_devices "$label-dev-post"
+    return "$rc"
+}
+# LABEL: the start LABEL, a refusal (rb_refuse); one that did not refuse
+# with 13 has its device, if it left one, detached, so that the course
+# goes on (the check fails the start).
+rb_start_13() {
+    rb_refuse "$1" rb_start_refused "$1"
+    [ "$(cat "$CDIR/$1.rc")" = 13 ] || rb_detach "$1" held
+}
+# P K: C in the stop for the kill at P: node B's commit onto head
+# (dk_P-moved.txt), serve K, the device read whole (dk_P-warm.tsv: every
+# block present, the image allocated; for RB_START_AFTER, the device as
+# the stop serves it), serve K stopped, its device detached; the header
+# with its slots, the image's allocated size and node B's row, the one
+# the rebase approves (dk_P-approved-row.txt), before the kill.
+rb_kill_ready() {
+    local l=dk_$1 at=0
+    [ "$1" != "$RB_START_AFTER" ] || at=$RB_START_AT
+    rb_move "$l" "$at"
+    SERVE_ARGS=(--lease-ttl-s 300)
+    rb_serve "$2"
+    rb_read "$l-warm"
+    [ "$(cat "$CDIR/$l-warm.rc")" = 0 ] || rig_error "serve $2's whole read before the kill at $1 ended $(cat "$CDIR/$l-warm.rc")"
+    cache_stop "$2"
+    cp "$SERVE_LOG" "$CDIR/serve-$2.log" 2>/dev/null || true
+    rb_detach "$2"
+    rb_header "$l-pre"
+    rb_alloc "$l-pre"
+    rb_nb "$l-approved-row.txt" row
+}
+# P: the kill at P (dk_P_kill), then what it left (header-dk_P-kill.tsv,
+# alloc-dk_P-kill.tsv); before R6, a start (dk_P_start, 13), at begun a
+# start with the record set aside (dk_begun_header, 13 by the header
+# alone; dk_begun_header-aside.txt), another --onto (dk_P_onto, 2: the
+# base before node B's commit), the re-run (dk_P_rerun) and what it left
+# (header-dk_P-end.tsv, alloc-dk_P-end.tsv, files-dk_P-end.txt); then the
+# rebase run again after the complete one (dk_P_again, 12).
+rb_kill_at() {
+    local p=$1 l=dk_$1 h base aside=$WORK/crebase-record.aside
+    h=$(rb_head "$l-moved.txt")
+    base=$(rb_head "$l-row.txt")
+    rb_refuse "${l}_kill" rb_skz --pool-exported --onto "$h" --yes --kill-at-rebase "$p"
+    rb_header "$l-kill"
+    rb_alloc "$l-kill"
+    if [ "$p" != removed ]; then
+        rb_start_13 "${l}_start"
+        if [ "$p" = begun ]; then
+            rm -f "$aside"
+            if mv "$VOL/rebase.record" "$aside" 2>/dev/null; then
+                echo moved > "$CDIR/dk_begun_header-aside.txt"
+                rb_start_13 dk_begun_header
+                mv "$aside" "$VOL/rebase.record" || rig_error "the record set aside could not be put back"
+            else
+                echo "no record" > "$CDIR/dk_begun_header-aside.txt"
+            fi
+        fi
+        rb_refuse "${l}_onto" rb_skz --pool-exported --onto "$base" --yes
+        rb_refuse "${l}_rerun" rb_skz --pool-exported --onto "$h" --yes
+        rb_header "$l-end"
+        rb_alloc "$l-end"
+        rb_files "$l-end"
+    fi
+    rb_refuse "${l}_again" rb_skz --pool-exported --onto "$h" --yes
+}
+# D: each point in turn, each on C in the stop again (serves 11 to 17);
+# after RB_START_AFTER's re-run, serve 20 as a discard's after-part
+# (rb_after dk), where that re-run ended 0.
+rb_case_kills() {
+    local p k=10
+    for p in $RB_KILLS; do
+        k=$((k + 1))
+        rb_kill_ready "$p" "$k"
+        rb_kill_at "$p"
+        if [ "$p" = "$RB_START_AFTER" ] && [ "$(cat "$CDIR/dk_${p}_rerun.rc")" = 0 ]; then
+            rb_after dk 20
+        fi
+    done
+}
 # MESSAGE: the rig failed in a case (cut-record.sh's ON_RIG_ERROR): the
 # message in DIR/r/rig-error.txt, and the check judges what was done, so
 # that each case not reached reads ERROR and each verdict found so far is
@@ -724,6 +857,7 @@ rb_course() {
     rb_case_b
     rb_case_c
     rb_case_e
+    rb_case_kills
     rb_case_d
     rb_end
 }

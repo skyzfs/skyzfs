@@ -38,6 +38,12 @@ def h(n):
 
 
 H0, HA, HA2, HB2, C1, C2, CE1, D1, DK, H1, CE2 = (h(0x100 + i) for i in range(11))
+# Case D: the head node B commits before each kill, and C's base before it.
+KH = tuple(h(0x200 + i) for i in range(len(rc.KILLS)))
+KB = tuple(h(0x300 + i) for i in range(len(rc.KILLS)))
+SLOTS_FULL = {'slots': 8, 'slots_used': 8, 'present_blocks': 2048}
+SLOTS_EMPTY = {'slots': 8, 'slots_used': 0, 'present_blocks': 0}
+DK_FILES = {'copies.img': 'f6', 'intent.map': '17', 'volume': '28'}
 STATE = '3c' * 16
 TOKEN = '7e' * 16
 LEASE = ('runner:abc', '4', '1765000000000')
@@ -140,6 +146,8 @@ class Course:
         # Serve 8 advanced to CE1, then committed a cut of its own (run 49071575213): head CE2.
         w('e-end-row.txt', row(CE2))
         w('header-e-end.tsv', header(base=CE2, versions='3,4,4'))
+        # D: a kill at each point, the start, other --onto, the re-run, 12.
+        self.kills()
         # C (d).
         self.moved('d1', D1)
         w('d_rebase.rc', '0\n')
@@ -167,9 +175,9 @@ class Course:
         os.remove(os.path.join(self.r, fn))
 
     def sums(self, label, **changed):
-        files = {'home.img': 'a1', 'present.map': 'b2', 'remote': 'c3', 'lock': 'd4'}
+        files = {'home.img': 'a1', 'present.map': 'b2', 'remote': 'c3', 'lock': 'd4', 'volume.start': 'e5'}
         files.update(changed)
-        self.w(f'{label}.sha256', ''.join(f'{(v * 32)[:64]}  {k}\n' for k, v in sorted(files.items())))
+        self.w(f'{label}.sha256', ''.join(f'{(v * 32)[:64]}  {k}\n' for k, v in sorted(files.items()) if v))
 
     def refusal(self, label, code, words, ran):
         self.w(f'{label}.rc', f'{code}\n')
@@ -188,6 +196,101 @@ class Course:
             self.w(f'{label}.out', '')
         for k in ('pre0', 'pre', 'post'):
             self.sums(f'{label}-{k}')
+
+    def resum(self, out, label=None, **changed):
+        """OUT.sha256 as LABEL.sha256 (OUT's own by default), with CHANGED (None: the file gone)."""
+        with open(os.path.join(self.r, f'{label or out}.sha256')) as fh:
+            files = {k: v[:2] for k, v in cc.read_sums(fh.read()).items()}
+        files.update(changed)
+        self.sums(out, **files)
+
+    def kills(self):
+        """Case D as a daemon whose steps are inplace/rebase.rs's leaves it."""
+        w = self.w
+        for i, p in enumerate(rc.KILLS):
+            lab, hp, ob = f'dk_{p}', KH[i], KB[i]
+            self.moved(lab, hp)
+            w(f'{lab}-row.txt', row(ob))
+            w(f'{lab}-approved-row.txt', row(hp, commit=ob))
+            # The serve in the stop advances no base: after the last point's
+            # re-run the map is still version 4, marked rebased onto ob (run
+            # 49088469044); before record (after C (e)) and map (after serve
+            # 20's advance) it is version 3.
+            if p in ('record', 'map'):
+                w(f'header-{lab}-pre.tsv', header(base=ob, **SLOTS_FULL))
+            else:
+                w(f'header-{lab}-pre.tsv', self.kill_header('rebased', ob, ob, ob, empty=False))
+            w(f'alloc-{lab}-pre.tsv', f'fstype\txfs\nallocated\t{SIZE}\nlength\t{SIZE}\n')
+            self.kill_state(p, hp, ob)
+            w(f'{lab}_kill.rc', '137\n')
+            w(f'{lab}_kill.err', f'skyzfsd: test hook --kill-at-rebase: killed {p}\n')
+            w(f'{lab}_kill.out', '')
+            if p != 'removed':
+                for label in (f'{lab}_start', 'dk_begun_header') if p == 'begun' else (f'{lab}_start',):
+                    w(f'{label}-dev-pre.txt', '')
+                    w(f'{label}-dev-post.txt', '')
+                w(f'{lab}_rerun.rc', '0\n')
+                w(f'{lab}_rerun.out', f'rebased onto {hp}: discarded 0 bytes of held cuts\' copies and {SIZE} present '
+                                      'bytes\n')
+                w(f'{lab}_rerun.err', '')
+                # The re-run's directory: it ran each step again, R3's new
+                # start token included (run 49088469044: a new token at
+                # every point).
+                self.resum(f'{lab}_rerun-pre0', label=f'{lab}_kill-post')
+                self.resum(f'{lab}_rerun-pre', label=f'{lab}_kill-post')
+                self.resum(f'{lab}_rerun-post', label=f'{lab}_kill-post',
+                           **{'rebase.record': None, 'copies.img': None, 'volume.start': '0e',
+                              'present.map': 'a9', 'home.img': '91'})
+                w(f'header-{lab}-end.tsv', self.kill_header('rebased', hp, hp, ob, empty=True))
+                w(f'alloc-{lab}-end.tsv', f'fstype\txfs\nallocated\t0\nlength\t{SIZE}\n')
+                w(f'files-{lab}-end.txt', 'home.img\nintent.map\nlock\npresent.map\nremote\nvolume\nvolume.start\n')
+        w('dk_begun_header-aside.txt', 'moved\n')
+        # The start after the slots' re-run (serve 20).
+        w('dk-start.txt', status(cuts_held=0, writes=0, cache_used_image=640 * 4096, cache_present_blocks=640,
+                                 cache_filled=640, cache_slots_used=6, cache_fetches=10, upload_eviction='not_told'))
+        w('dk-read.tsv', read_of(3))
+        w('dk-read.rc', '0\n')
+        w('dk-head.tsv', read_of(3))
+        w('dk-head.rc', '0\n')
+        w(f'dk_{rc.START_AFTER}-warm.tsv', read_of(4))
+        w(f'dk_{rc.START_AFTER}-warm.rc', '0\n')
+        self.wait('dk-first', 5, uploaded=1, uploaded_whole=1, upload_rule='whole', upload_mismatches=0,
+                  upload_checked='matched', upload_state='idle', upload_why='-')
+
+    def kill_header(self, mark, base, approved, ob, empty):
+        kv = SLOTS_EMPTY if empty else SLOTS_FULL
+        if mark == 'none':
+            return header(base=base, **kv)
+        return header(version=4, mark=mark, base=base, approved_head=approved, approved_row=f'{STATE}:4:50',
+                      approved_commit=ob, approved_token=TOKEN, versions='4,3,3', **kv)
+
+    def kill_state(self, p, hp, ob):
+        """The files after the kill at P: each step up to P done."""
+        at, i = rc.KILLS.index(p), rc.KILLS.index
+        pre = dict(DK_FILES)
+        post = dict(pre)
+        if at < i('removed'):
+            post['rebase.record'] = '0d'
+        if at >= i('begun'):
+            post['present.map'] = '9b'
+        if at >= i('token'):
+            post['volume.start'], post['copies.img'] = '9e', None
+        if at >= i('punch'):
+            post['home.img'] = '91'
+        lab = f'dk_{p}'
+        self.sums(f'{lab}_kill-pre0', **pre)
+        self.sums(f'{lab}_kill-pre', **pre)
+        self.sums(f'{lab}_kill-post', **post)
+        mark = 'none' if at < i('begun') else 'begun' if at < i('map') else 'rebased'
+        base = ob if at < i('map') else hp
+        if mark == 'none':
+            # R1 writes no map: the header as it was before the kill.
+            with open(os.path.join(self.r, f'header-{lab}-pre.tsv')) as fh:
+                self.w(f'header-{lab}-kill.tsv', fh.read())
+        else:
+            self.w(f'header-{lab}-kill.tsv', self.kill_header(mark, base, hp, ob, empty=at >= i('slots')))
+        allocated = SIZE if at < i('punch') else 0
+        self.w(f'alloc-{lab}-kill.tsv', f'fstype\txfs\nallocated\t{allocated}\nlength\t{SIZE}\n')
 
     def moved(self, label, head):
         self.w(f'{label}-moved.rc', '0\n')
@@ -726,6 +829,255 @@ class Moved(Base):
         self.assertEqual((got['cd_ready'], got['cd_head_moved'], got['cd_head_kept'], r), ('ERROR',) * 3 + (2,))
 
 
+class Kills(Base):
+    """Case D: each kill point's pins against a fault planted in what the daemon left."""
+
+    def kill_keys(self, p):
+        return [k for k in rc.kill_keys(p) if k.startswith(f'dk_{p}_') or k == 'dk_begun_header']
+
+    def test_the_points_are_the_daemons_and_the_courses(self):
+        with open(os.path.join(HERE, '..', '..', 'bins', 'skyzfsd', 'src', 'cli.rs')) as fh:
+            cli = fh.read()
+        self.assertIn(f'--kill-at-rebase {"|".join(rc.KILLS)}]', cli)
+        with open(os.path.join(HERE, 'cache-rebase-record.sh')) as fh:
+            sh = fh.read()
+        self.assertIn(f'RB_KILLS="{" ".join(rc.KILLS)}"\n', sh)
+        self.assertIn(f'RB_START_AFTER={rc.START_AFTER}\n', sh)
+
+    def test_a_point_not_reached_is_error_and_its_case_too(self):
+        for p in rc.KILLS:
+            with self.subTest(p):
+                self.tearDown()
+                self.setUp()
+                self.c.w(f'dk_{p}_kill.rc', '2\n')
+                self.c.w(f'dk_{p}_kill.err', 'skyzfsd: rebase: refused\n')
+                got, r, lines = self.got()
+                self.assertEqual(r, 2, lines)
+                for k in self.kill_keys(p):
+                    self.assertEqual(got[k], 'ERROR', (k, lines[k]))
+
+    def test_a_build_without_the_hook_is_not_reached(self):
+        self.c.w('dk_map_kill.rc', '0\n')
+        self.c.w('dk_map_kill.err', '')
+        self.c.w('dk_map_kill.out', f'rebased onto {KH[4]}\n')
+        self.assertPin('dk_map_killed', 'ERROR', 2)
+
+    def test_killed_at_another_step_fails(self):
+        self.c.w('dk_slots_kill.err', 'skyzfsd: test hook --kill-at-rebase: killed map\n')
+        self.assertPin('dk_slots_killed', 'FAILED', 1)
+
+    def test_a_volume_with_nothing_present_before_the_kill_is_not_reached(self):
+        self.c.w('header-dk_slots-pre.tsv', header(base=KB[3], **SLOTS_EMPTY))
+        got, r, _ = self.got()
+        self.assertEqual({got[k] for k in self.kill_keys('slots')}, {'ERROR'})
+        self.assertEqual(r, 2)
+
+    def test_a_volume_marked_begun_before_the_kill_is_not_reached(self):
+        self.c.w('header-dk_punch-pre.tsv', self.c.kill_header('begun', KB[5], KB[5], KB[5], empty=False))
+        self.assertPin('dk_punch_killed', 'ERROR', 2)
+
+    def test_r1_changing_the_header_of_a_rebased_map_fails(self):
+        """Before the kill at record the map is still marked rebased onto the last point's head: R1 keeps it."""
+        self.c.w('header-dk_record-pre.tsv', self.c.kill_header('rebased', KB[0], KB[0], KB[0], empty=False))
+        self.c.w('header-dk_record-kill.tsv', header(base=KB[0], **SLOTS_FULL))
+        self.assertPin('dk_record_state', 'FAILED', 1)
+
+    def test_node_bs_commit_not_landed_is_not_reached(self):
+        self.c.w('dk_token-moved.rc', '6\n')
+        self.assertPin('dk_token_killed', 'ERROR', 2)
+
+    def test_not_at_rest_before_the_kill_is_not_reached(self):
+        self.c.sums('dk_punch_kill-pre0', **dict(DK_FILES, **{'home.img': '55'}))
+        self.assertPin('dk_punch_killed', 'ERROR', 2)
+
+    def test_control_no_new_token(self):
+        """The planted rebase-no-new-token: R3 leaves the start token."""
+        for p in rc.KILLS[rc.KILLS.index('token'):]:
+            self.c.resum(f'dk_{p}_kill-post', **{'volume.start': 'e5'})
+        for pin in rc.CONTROLS['rebase-no-new-token']:
+            self.assertPin(pin, 'FAILED', 1)
+
+    def test_control_header_before_slots(self):
+        """The planted rebase-header-before-slots: at the gap, the header already rebased."""
+        self.c.w('header-dk_slots-kill.tsv', self.c.kill_header('rebased', KH[3], KH[3], KB[3], empty=False))
+        for pin in rc.CONTROLS['rebase-header-before-slots']:
+            self.assertPin(pin, 'FAILED', 1)
+
+    def test_the_slots_not_emptied_at_the_gap_fail(self):
+        self.c.w('header-dk_slots-kill.tsv', self.c.kill_header('begun', KB[3], KH[3], KB[3], empty=False))
+        lines = self.assertPin('dk_slots_state', 'FAILED', 1)
+        self.assertIn('present_blocks 2048, not 0', lines['dk_slots_state'][1])
+
+    def test_control_punch_before_map(self):
+        """The planted rebase-punch-before-map: the image goes at R2, before the map says it is absent."""
+        for p in rc.KILLS[rc.KILLS.index('begun'):rc.KILLS.index('punch')]:
+            self.c.w(f'alloc-dk_{p}-kill.tsv', f'fstype\txfs\nallocated\t0\nlength\t{SIZE}\n')
+            self.c.resum(f'dk_{p}_kill-post', **{'home.img': '91'})
+        for pin in rc.CONTROLS['rebase-punch-before-map']:
+            self.assertPin(pin, 'FAILED', 1)
+
+    def test_the_image_not_punched_at_r5_fails(self):
+        """The image's blocks kept past R5: its allocated size alone says so (home.img's bytes read the same)."""
+        for p in ('punch', 'removed'):
+            self.c.w(f'alloc-dk_{p}-kill.tsv', f'fstype\txfs\nallocated\t{SIZE}\nlength\t{SIZE}\n')
+            self.c.resum(f'dk_{p}_kill-post', **{'home.img': 'a1'})
+        got, r, _ = self.got()
+        self.assertEqual((got['dk_punch_state'], got['dk_removed_state'], r), ('FAILED', 'FAILED', 1))
+
+    def test_the_image_deallocated_before_r5_fails(self):
+        """Blocks of the image gone before R5, its bytes read the same (zeros where they were)."""
+        self.c.w('alloc-dk_map-kill.tsv', f'fstype\txfs\nallocated\t0\nlength\t{SIZE}\n')
+        self.assertPin('dk_map_state', 'FAILED', 1)
+
+    def test_the_image_truncated_at_r5_fails(self):
+        """A home.img cut to length 0 has nothing allocated either: its length tells it from one punched."""
+        for p in ('punch', 'removed'):
+            self.c.w(f'alloc-dk_{p}-kill.tsv', 'fstype\txfs\nallocated\t0\nlength\t0\n')
+        got, r, lines = self.got()
+        self.assertEqual((got['dk_punch_state'], got['dk_removed_state'], r), ('FAILED', 'FAILED', 1))
+        self.assertIn(f'length 0, not {SIZE}', lines['dk_punch_state'][1])
+
+    def test_the_image_of_another_length_before_r5_fails(self):
+        self.c.w('alloc-dk_token-kill.tsv', f'fstype\txfs\nallocated\t{SIZE}\nlength\t{2 * SIZE}\n')
+        self.assertPin('dk_token_state', 'FAILED', 1)
+
+    def test_a_rerun_that_truncates_the_image_fails(self):
+        for p in ('record', 'punch'):
+            self.c.w(f'alloc-dk_{p}-end.tsv', 'fstype\txfs\nallocated\t0\nlength\t0\n')
+        got, r, lines = self.got()
+        self.assertEqual((got['dk_record_rerun'], got['dk_punch_rerun'], r), ('FAILED', 'FAILED', 1))
+        self.assertIn(f'length 0, not {SIZE}', lines['dk_record_rerun'][1])
+
+    def test_a_rerun_that_skips_r3_after_an_early_kill_fails(self):
+        """Killed before R3, a re-run that writes no start token keeps the held cuts' state: FAILED."""
+        for p in ('record', 'begun'):
+            self.c.resum(f'dk_{p}_rerun-post', **{'volume.start': 'e5'})
+        got, r, lines = self.got()
+        self.assertEqual((got['dk_record_rerun'], got['dk_begun_rerun'], r), ('FAILED', 'FAILED', 1))
+        self.assertIn('no new start token', lines['dk_begun_rerun'][1])
+
+    def test_a_rerun_that_leaves_no_start_token_fails(self):
+        self.c.resum('dk_map_rerun-post', **{'volume.start': None})
+        self.assertPin('dk_map_rerun', 'FAILED', 1)
+
+    def test_a_rerun_whose_directory_is_not_read_is_error(self):
+        self.c.drop('dk_slots_rerun-post.sha256')
+        self.assertPin('dk_slots_rerun', 'ERROR', 2)
+
+    def test_the_record_left_after_r6_fails(self):
+        self.c.resum('dk_removed_kill-post', **{'rebase.record': '0d'})
+        self.assertPin('dk_removed_state', 'FAILED', 1)
+
+    def test_no_record_after_r1_fails(self):
+        self.c.resum('dk_record_kill-post', **{'rebase.record': None})
+        self.assertPin('dk_record_state', 'FAILED', 1)
+
+    def test_a_file_no_step_writes_changed_fails(self):
+        self.c.resum('dk_begun_kill-post', **{'intent.map': '99'})
+        lines = self.assertPin('dk_begun_state', 'FAILED', 1)
+        self.assertIn('intent.map', lines['dk_begun_state'][1])
+
+    def test_the_header_marked_before_r2_fails(self):
+        self.c.w('header-dk_record-kill.tsv', self.c.kill_header('begun', KB[0], KH[0], KB[0], empty=False))
+        self.assertPin('dk_record_state', 'FAILED', 1)
+
+    def test_another_approved_row_fails(self):
+        self.c.w('dk_map-approved-row.txt', row(KH[4], commit=KB[4], g=51))
+        self.assertPin('dk_map_state', 'FAILED', 1)
+
+    def test_control_open_ignores_the_record(self):
+        """The planted rebase-open-ignores-record: the start serves (its token, its device), killed at its limit."""
+        for pin in rc.CONTROLS['rebase-open-ignores-record']:
+            self.c.w(f'{pin}.rc', '137\n')
+            self.c.w(f'{pin}.err', '')
+            self.c.w(f'{pin}.out', 'ready /dev/ublkb0\n')
+            self.c.sums(f'{pin}-post', **{'volume.start': '77'})
+            self.c.w(f'{pin}-dev-post.txt', 'ublkb0\nublkc0\n')
+        for pin in rc.CONTROLS['rebase-open-ignores-record']:
+            self.assertPin(pin, 'FAILED', 1)
+
+    def test_control_open_ignores_the_begun_header(self):
+        self.c.w('dk_begun_header.rc', '137\n')
+        self.c.w('dk_begun_header.err', '')
+        for pin in rc.CONTROLS['rebase-open-ignores-begun']:
+            self.assertPin(pin, 'FAILED', 1)
+
+    def test_a_refusal_that_adds_a_device_fails(self):
+        self.c.w('dk_token_start-dev-post.txt', 'ublkc3\n')
+        self.assertPin('dk_token_start', 'FAILED', 1)
+
+    def test_the_devices_not_read_is_not_reached(self):
+        self.c.drop('dk_map_start-dev-pre.txt')
+        self.assertPin('dk_map_start', 'ERROR', 2)
+
+    def test_the_record_not_set_aside_is_not_reached(self):
+        self.c.w('dk_begun_header-aside.txt', 'no record\n')
+        self.assertPin('dk_begun_header', 'ERROR', 2)
+        self.c.w('dk_begun_header-aside.txt', 'moved\n')
+        self.c.sums('dk_begun_header-pre', **{'rebase.record': '0d'})
+        self.assertPin('dk_begun_header', 'ERROR', 2)
+
+    def test_control_record_head_not_compared(self):
+        """The planted rebase-record-head-not-compared: another --onto ends the rebase onto it."""
+        for pin in rc.CONTROLS['rebase-record-head-not-compared']:
+            self.c.w(f'{pin}.rc', '0\n')
+            self.c.w(f'{pin}.err', '')
+            self.c.w(f'{pin}.out', f'rebased onto {H0}\n')
+            self.c.sums(f'{pin}-post', **{'present.map': '42'})
+        for pin in rc.CONTROLS['rebase-record-head-not-compared']:
+            self.assertPin(pin, 'FAILED', 1)
+
+    def test_a_rerun_that_does_not_end_fails(self):
+        self.c.w('dk_token_rerun.rc', '1\n')
+        self.assertPin('dk_token_rerun', 'FAILED', 1)
+
+    def test_a_rerun_that_leaves_slots_fails(self):
+        self.c.w('header-dk_map-end.tsv', self.c.kill_header('rebased', KH[4], KH[4], KB[4], empty=False))
+        self.assertPin('dk_map_rerun', 'FAILED', 1)
+
+    def test_a_rerun_that_leaves_the_record_or_the_image_fails(self):
+        self.c.w('files-dk_begun-end.txt', 'home.img\nrebase.record\n')
+        self.c.w('alloc-dk_punch-end.tsv', f'fstype\txfs\nallocated\t{SIZE}\nlength\t{SIZE}\n')
+        got, r, _ = self.got()
+        self.assertEqual((got['dk_begun_rerun'], got['dk_punch_rerun'], r), ('FAILED', 'FAILED', 1))
+
+    def test_a_rerun_onto_another_head_fails(self):
+        self.c.w('header-dk_record-end.tsv', self.c.kill_header('rebased', KB[0], KB[0], KB[0], empty=True))
+        self.assertPin('dk_record_rerun', 'FAILED', 1)
+
+    def test_again_after_a_failed_rerun_is_not_reached(self):
+        self.c.w('dk_slots_rerun.rc', '1\n')
+        got, r, _ = self.got()
+        self.assertEqual(got['dk_slots_again'], 'ERROR')
+        for k in ('dk_used_zero', 'dk_reads_head', 'ctl_dk_local', 'dk_first_whole'):
+            self.assertEqual(got[k], 'ERROR', k)
+        self.assertEqual(r, 1)
+
+    def test_a_complete_rebase_run_again_must_exit_12(self):
+        for p in rc.KILLS:
+            with self.subTest(p):
+                self.c.w(f'dk_{p}_again.rc', '0\n')
+                self.assertPin(f'dk_{p}_again', 'FAILED', 1)
+                self.c.w(f'dk_{p}_again.rc', '12\n')
+
+    def test_the_start_after_reads_the_dropped_history(self):
+        self.c.w('dk-read.tsv', read_of(4))
+        self.assertPin('dk_reads_head', 'FAILED', 1)
+
+    def test_the_local_control_needs_a_difference(self):
+        self.c.w(f'dk_{rc.START_AFTER}-warm.tsv', read_of(3))
+        self.assertPin('ctl_dk_local', 'FAILED', 1)
+
+    def test_the_start_after_uploads_a_delta_first(self):
+        self.c.w('dk-first-status.txt', status(uploaded=1, uploaded_whole=0, upload_rule='delta', upload_mismatches=0))
+        self.assertPin('dk_first_whole', 'FAILED', 1)
+
+    def test_the_start_after_used_before_its_reads(self):
+        self.c.w('dk-start.txt', status(cuts_held=0, writes=0, cache_used_image=2048 * 4096, cache_present_blocks=2048,
+                                        cache_filled=640, cache_slots_used=8, cache_fetches=10))
+        self.assertPin('dk_used_zero', 'FAILED', 1)
+
+
 class Premises(Base):
     def test_no_size_against_the_reserve_is_not_reached(self):
         self.c.drop('fs-size.tsv')
@@ -806,7 +1158,8 @@ class Control(Base):
         self.assertEqual(r, 0)
 
     def test_an_offered_plant_is_an_error_until_the_course_runs_it(self):
-        self.c.w('plant.txt', 'offered rebase-no-punch\nmissing rebase-keep-mark\nmissing rebase-pass-held\n')
+        self.c.w('plant.txt', ''.join(f'{"offered" if p == "rebase-no-punch" else "missing"} {p}\n'
+                                      for p in rc.CONTROLS))
         got, r, _ = self.got()
         self.assertEqual((got, r), ({rc.CTL_KEY: 'ERROR'}, 2))
 
@@ -865,6 +1218,89 @@ def page(seq, version=3, mark=0, base=None, pending=False, approved=None, row_na
     if seal:
         struct.pack_into('<I', p, PAGE - 4, crc32c_ref(bytes(p[:PAGE - 4])))
     return bytes(p)
+
+
+def slot_page(p, seq, slots, seal=True):
+    """Logical page P's copy: SLOTS {index in the page: (chunk, firm words, tentative words)}, the rest
+    zero, as present.rs writes a slot (chunk, 4 + 4 words, flags)."""
+    b = bytearray(PAGE)
+    struct.pack_into('<QQ', b, 0, p, seq)
+    for j, (chunk, firm, tent) in slots.items():
+        struct.pack_into('<Q8QQ', b, 16 + j * 80, chunk, *firm, *tent, 0)
+    if seal:
+        struct.pack_into('<I', b, PAGE - 4, crc32c_ref(bytes(b[:PAGE - 4])))
+    return bytes(b)
+
+
+FREE_SLOT = (rc.FREE, (0,) * 4, (0,) * 4)
+
+
+def table(n, used):
+    """A map of N slots, USED {slot: (chunk, firm, tentative)}, each page's three copies (the newest last)."""
+    h = bytearray(page(3, base=H0))
+    struct.pack_into('<Q', h, 56, n)
+    struct.pack_into('<I', h, PAGE - 4, crc32c_ref(bytes(h[:PAGE - 4])))
+    raw = bytes(h) + page(1) + page(2)
+    for p in range(1, (n + rc.SLOTS_PER_PAGE - 1) // rc.SLOTS_PER_PAGE + 1):
+        first = (p - 1) * rc.SLOTS_PER_PAGE
+        slots = {i - first: used.get(i, FREE_SLOT) for i in range(first, min(n, first + rc.SLOTS_PER_PAGE))}
+        raw += slot_page(p, 1, {}) + slot_page(p, 2, {}) + slot_page(p, 5, slots)
+    return raw
+
+
+class Slots(unittest.TestCase):
+    def test_fifty_slots_a_page(self):
+        self.assertEqual(rc.SLOTS_PER_PAGE, 50)
+
+    def test_the_slots_used_and_the_blocks_present(self):
+        used = {0: (3, (1, 0, 0, 0), (2, 0, 0, 0)), 51: (7, (0xff,) * 4, (0,) * 4),
+                59: (9, (0,) * 4, (1 << 63,) + (0,) * 3)}
+        got = rc.read_slots(table(60, used))
+        self.assertEqual(got, {'slots': '60', 'slots_used': '3', 'present_blocks': str(2 + 32 + 1)})
+
+    def test_firm_and_tentative_on_one_block_count_once(self):
+        got = rc.read_slots(table(8, {2: (4, (5, 0, 0, 0), (4, 0, 0, 0))}))
+        self.assertEqual(got['present_blocks'], '2')
+
+    def test_an_empty_table(self):
+        self.assertEqual(rc.read_slots(table(60, {})), {'slots': '60', 'slots_used': '0', 'present_blocks': '0'})
+
+    def test_the_newest_whole_copy_of_a_page_is_read(self):
+        raw = bytearray(table(8, {}))
+        at = 3 * PAGE * 1 + 2 * PAGE
+        raw[at:at + PAGE] = slot_page(1, 9, {0: (1, (1, 0, 0, 0), (0,) * 4)}, seal=False)
+        slots = {0: (1, (3, 0, 0, 0), (0,) * 4), **{j: FREE_SLOT for j in range(1, 8)}}
+        raw[3 * PAGE:4 * PAGE] = slot_page(1, 7, slots)
+        self.assertEqual(rc.read_slots(bytes(raw))['present_blocks'], '2')
+
+    def test_a_page_with_no_whole_copy_or_a_free_slot_with_marks_is_an_error(self):
+        raw = bytearray(table(8, {}))
+        for c in range(3):
+            raw[(3 + c) * PAGE:(4 + c) * PAGE] = slot_page(1, 1, {}, seal=False)
+        with self.assertRaises(ValueError):
+            rc.read_slots(bytes(raw))
+        with self.assertRaises(ValueError):
+            rc.read_slots(table(8, {1: (rc.FREE, (1, 0, 0, 0), (0,) * 4)}))
+
+    def test_the_command_says_the_slots_or_why_not(self):
+        d = tempfile.mkdtemp()
+        try:
+            pm, out = os.path.join(d, 'present.map'), os.path.join(d, 'h.tsv')
+            with open(pm, 'wb') as fh:
+                fh.write(table(8, {1: (2, (1, 0, 0, 0), (0,) * 4)}))
+            rc.header_main(pm, out)
+            with open(out) as fh:
+                got = cc.read_status(fh.read())
+            self.assertEqual((got['slots_used'], got['present_blocks'], got['base']), ('1', '1', H0))
+            with open(pm, 'wb') as fh:
+                fh.write(table(8, {})[:3 * PAGE])
+            rc.header_main(pm, out)
+            with open(out) as fh:
+                got = cc.read_status(fh.read())
+            self.assertIn('slots_error', got)
+            self.assertEqual(got['base'], H0)
+        finally:
+            shutil.rmtree(d)
 
 
 class Header(unittest.TestCase):

@@ -3,8 +3,7 @@
 operator exit of the stop; docs/skyzfs-m3-notes.md, "M3.8 Q8: the
 operator exit of the stop", "What the rigs must pin", and the review of
 #268, comment 7660552242): `skyzfsd rebase --discard-local` and
-`skyzfs-agent rebase` on a real `cache` volume, cases A to C. Case D (a
-kill at each step of the discard) is the second part's.
+`skyzfs-agent rebase` on a real `cache` volume, cases A to D.
 
 Usage: cache_rebase_check.py NAME DIR LOG BASE DEV_BYTES
        cache_rebase_check.py --header PRESENT_MAP OUT
@@ -21,7 +20,10 @@ the newest whole copy of three; crates/skyzfs-local present.rs's table):
 `KEY VALUE` lines, version, mark (none, begun, rebased), base, pending
 (yes or no), approved_head, approved_row (none, or STATE:NUMBER:GROUP),
 approved_commit and approved_token (each none where not named), versions (of
-every copy that carries the magic), or one line `error WHY`.
+every copy that carries the magic), then the slots (each from its page's
+newest whole copy): slots (the table's size), slots_used and
+present_blocks (firm or tentative), or slots_error WHY; or one line `error
+WHY`.
 
 The refusals (REFUSALS: the exit wanted and the words its standard
 error or output must hold; the agent's refusals before `skyzfsd` must
@@ -81,6 +83,24 @@ The pins (EXPECTED, in order; each a function below):
   advance: e-end-row.txt).
 - C (d): cd_head_moved (head_moved, nothing uploaded), cd_head_kept
   (head is still the approved head, 20 s on).
+- D, for each kill point P of KILLS (R1 record, R2 begun, R3 token, R4
+  slots then map, R5 punch, R6 removed): dk_P_killed (ERROR where the
+  volume before was not in the stop with blocks present and its image
+  allocated, or the hook did not kill the rebase: the point not reached;
+  FAILED where it died at another step), dk_P_state (what the steps up to
+  P write and nothing else: the record, the header's mark, base and
+  approved head and row, the start token, copies.img, the slots, the
+  image and its length, each file of the directory against its read
+  before), before R6
+  dk_P_start (13, the directory unchanged, no device added; and at begun
+  dk_begun_header, the record set aside: 13 by the header alone),
+  dk_P_onto (another --onto: 2, unchanged), dk_P_rerun (exit 0, `rebased
+  onto H`, the header version 4 rebased onto H with node B's row, every
+  slot empty, the image punched to its length, a start token that is not
+  the one before the kill, no record, no copies), then dk_P_again
+  (12, unchanged). After the re-run of START_AFTER: dk_used_zero,
+  dk_reads_head, ctl_dk_local (the device in the stop before that kill
+  differs from head) and dk_first_whole, as C's.
 - the end: bz_zpool (INFO: what zpool list, status -P and status -P -g
   said of the pool over the deleted device), b_deleted, b_no_flag,
   b_agent_guid, b_agent_suspended (INFO beside it: whether the agent
@@ -93,10 +113,12 @@ for the rebase (CONTROLS: what each planned plant must be caught by).
 ctl_rebase is WAITING while none is offered (plant.txt), and ERROR
 where one is: the course must then run it. The faults the controls are
 for are planted in the tests of this check instead
-(test_cache_rebase_check.py). Not pinned here at all: a token not
-compared (no row of the course has the approved cut and commit with
-another token), the slots not rewritten on a re-run and a begun header
-ignored by serve (case D's).
+(test_cache_rebase_check.py), case D's among them. Not pinned here at
+all: a token not compared (no row of the course has the approved cut and
+commit with another token), the slots not rewritten on a re-run under a
+header already marked rebased (a kill leaves no such header over slots
+that are not empty: the daemon's unit test pins it), and the directory
+sync R1 repeats before R2 (only a power cut shows it).
 
 Exit 1: a line FAILED. Exit 2: a line ERROR, none FAILED. Exit 0
 otherwise.
@@ -157,6 +179,44 @@ REFUSALS = {
     'b_agent_guid': (14, f'pool {ALT_POOL} ', False),
     'b_agent_suspended': (14, "skyzfs-agent: rebase: the ", False),
 }
+
+# --- D: the kills. ---
+# The points of `skyzfsd rebase --kill-at-rebase` (cache-rebase-record.sh's
+# RB_KILLS), in the order the discard reaches them, and the step of the
+# spec each ends: R4 is two points, its slot pages (slots) and then its
+# header (map).
+KILLS = ('record', 'begun', 'token', 'slots', 'map', 'punch', 'removed')
+SPEC_STEP = {'record': 'R1', 'begun': 'R2', 'token': 'R3', 'slots': "R4's slot pages", 'map': "R4's header",
+             'punch': 'R5', 'removed': 'R6'}
+# The point after whose converged re-run the course starts C (serve 20).
+START_AFTER = 'slots'
+KILL_HOOK = re.compile(r'test hook --kill-at-rebase: killed (\S+)')
+START_WORDS = 'its record, rebase.record, is in the directory'
+BEGUN_WORDS = "the present map's header is marked begun"
+for _p in KILLS:
+    if _p != 'removed':
+        REFUSALS[f'dk_{_p}_start'] = (13, START_WORDS, None)
+        REFUSALS[f'dk_{_p}_onto'] = (2, 'has begun and not ended: run it again with --onto', None)
+    REFUSALS[f'dk_{_p}_again'] = (12, 'nothing to rebase', None)
+REFUSALS['dk_begun_header'] = (13, BEGUN_WORDS, None)
+# The starts that must refuse, and touch no device.
+STARTS = tuple(k for k in REFUSALS if k.startswith('dk_') and REFUSALS[k][0] == 13)
+
+
+def kill_keys(p):
+    """The pins of the kill at P, in the course's order."""
+    keys = [f'dk_{p}_killed', f'dk_{p}_state']
+    if p != 'removed':
+        keys.append(f'dk_{p}_start')
+        if p == 'begun':
+            keys.append('dk_begun_header')
+        keys += [f'dk_{p}_onto', f'dk_{p}_rerun']
+    keys.append(f'dk_{p}_again')
+    if p == START_AFTER:
+        keys += ['dk_used_zero', 'dk_reads_head', 'ctl_dk_local', 'dk_first_whole']
+    return keys
+
+
 # The pins of crebase, in order, and the verdict each must read.
 EXPECTED = (
     ('fs', 'ok'), ('b_not_cache', 'ok'), ('rest_1', 'ok'), ('ag1_enrolled', 'ok'), ('ag2_under_way', 'ok'),
@@ -168,6 +228,7 @@ EXPECTED = (
     'parent', 'row', 'advanced', 'header_v3')) + (
     ('cb_rolled', 'ok'), ('cc_rebased', 'ok'), ('cc_stops_again', 'ok'), ('cc_lease', 'ok'), ('ce_killed', 'ok'),
     ('ce_header_pending', 'ok'), ('b_nostop_pending', 'ok'), ('ce_advance', 'ok'), ('ce_header_v3', 'ok'),
+) + tuple((k, 'CAUGHT' if k.startswith('ctl_') else 'ok') for p in KILLS for k in kill_keys(p)) + (
     ('cd_ready', 'ok'), ('cd_head_moved', 'ok'), ('cd_head_kept', 'ok'), ('bz_detach', 'ok'), ('bz_zpool', 'INFO'),
     ('b_deleted', 'ok'), ('b_no_flag', 'ok'), ('b_agent_guid', 'ok'), ('bz_suspended', 'ok'),
     ('b_agent_suspended', 'ok'), ('bz_suspended_read', 'INFO'),
@@ -179,6 +240,15 @@ CONTROLS = {
     'rebase-no-punch': ('ca_punched', 'cb_punched'),
     'rebase-keep-mark': ('ca_header_v3', 'cb_header_v3', 'ce_header_v3'),
     'rebase-pass-held': ('b_agent_held',),
+    # Case D's, each a defect the daemon's own tests plant
+    # (skyzfs-local's RebaseMutants, skyzfsd's rebase Mutants), none
+    # offered as a --plant by a binary.
+    'rebase-open-ignores-record': tuple(f'dk_{p}_start' for p in KILLS if p != 'removed'),
+    'rebase-open-ignores-begun': ('dk_begun_header',),
+    'rebase-no-new-token': tuple(f'dk_{p}_state' for p in KILLS[KILLS.index('token'):]),
+    'rebase-header-before-slots': ('dk_slots_state',),
+    'rebase-punch-before-map': tuple(f'dk_{p}_state' for p in KILLS[KILLS.index('begun'):KILLS.index('punch')]),
+    'rebase-record-head-not-compared': tuple(f'dk_{p}_onto' for p in KILLS if p != 'removed'),
 }
 CTL_KEY = 'ctl_rebase'
 
@@ -257,10 +327,68 @@ def read_header(raw):
     return out
 
 
+SLOT_BYTES = 80
+BODY_AT = 16
+SLOTS_PER_PAGE = (SUM_AT - BODY_AT) // SLOT_BYTES
+FREE = (1 << 64) - 1
+
+
+def newest(raw, p):
+    """Logical page P's newest whole copy in the map's bytes, or None."""
+    best = None
+    for c in range(COPIES):
+        at = (p * COPIES + c) * PAGE
+        page = raw[at:at + PAGE]
+        if len(page) < PAGE or crc32c(page[:SUM_AT]) != struct.unpack_from('<I', page, SUM_AT)[0]:
+            continue
+        number, seq = struct.unpack_from('<QQ', page, 0)
+        if number == p and (best is None or seq > best[0]):
+            best = (seq, page)
+    return None if best is None else best[1]
+
+
+def read_slots(raw):
+    """The map's bytes -> {slots, slots_used, present_blocks}: the table's
+    size (the header's bytes 56..64), the slots that name a chunk and the
+    blocks they mark present (firm or tentative), each slot read from its
+    page's newest whole copy (present.rs: slot = chunk, 4 words firm, 4
+    tentative, flags)."""
+    h = newest(raw, 0)
+    if h is None:
+        raise ValueError('no whole copy of the header')
+    slots = struct.unpack_from('<Q', h, 56)[0]
+    used = present = 0
+    for i in range(slots):
+        p = i // SLOTS_PER_PAGE + 1
+        page = newest(raw, p)
+        if page is None:
+            raise ValueError(f'no whole copy of page {p}')
+        at = BODY_AT + (i % SLOTS_PER_PAGE) * SLOT_BYTES
+        chunk = struct.unpack_from('<Q', page, at)[0]
+        words = struct.unpack_from('<8Q', page, at + 8)
+        if chunk == FREE:
+            if any(words):
+                raise ValueError(f'free slot {i} has marks')
+            continue
+        used += 1
+        present += sum(bin(a | b).count('1') for a, b in zip(words[:4], words[4:]))
+    return {'slots': str(slots), 'slots_used': str(used), 'present_blocks': str(present)}
+
+
+def read_map(raw):
+    """read_header's lines and read_slots's, or slots_error WHY where the slots do not read."""
+    out = read_header(raw)
+    try:
+        out.update(read_slots(raw))
+    except ValueError as e:
+        out['slots_error'] = cc.flat(e)
+    return out
+
+
 def header_main(path, out):
     try:
         with open(path, 'rb') as fh:
-            text = ''.join(f'{k} {v}\n' for k, v in read_header(fh.read()).items())
+            text = ''.join(f'{k} {v}\n' for k, v in read_map(fh.read()).items())
     except (OSError, ValueError) as e:
         text = f'error {cc.flat(e)}\n'
     with open(out, 'w') as fh:
@@ -608,8 +736,8 @@ def judge_punched(f, x, fs):
     return key, 'ok', f'on {fs}: {b} bytes allocated before, {a} after, length {after.get("length")}'
 
 
-def judge_used_zero(f, x):
-    key = f'c{x}_used_zero'
+def judge_used_zero(f, x, key=None):
+    key = key or f'c{x}_used_zero'
     st = f.status(f'{x}-start.txt')
     if st is None:
         return key, 'ERROR', f'no {x}-start.txt'
@@ -661,8 +789,8 @@ def differ(a, b):
     return sorted(i for i in set(a.chunks) | set(b.chunks) if sha(a, i) != sha(b, i))
 
 
-def judge_reads_head(f, x):
-    key = f'c{x}_reads_head'
+def judge_reads_head(f, x, key=None):
+    key = key or f'c{x}_reads_head'
     head, bad = whole_read(f, f'{x}-head', key, 'node B\'s read of head', False)
     if bad:
         return bad
@@ -676,12 +804,12 @@ def judge_reads_head(f, x):
     return key, 'ok', f'every one of {len(head.chunks)} chunks as node B reads head'
 
 
-def judge_local(f, x):
-    key = f'ctl_c{x}_local'
+def judge_local(f, x, key=None, stop=None):
+    key = key or f'ctl_c{x}_local'
     head, bad = whole_read(f, f'{x}-head', key, 'node B\'s read of head', False)
     if bad:
         return key, 'ERROR', bad[2]
-    stop, bad = whole_read(f, f'{x}-stop-read', key, 'the device\'s read in the stop', False)
+    stop, bad = whole_read(f, stop or f'{x}-stop-read', key, 'the device\'s read in the stop', False)
     if bad:
         return key, 'ERROR', bad[2]
     d = differ(stop, head)
@@ -690,8 +818,8 @@ def judge_local(f, x):
     return key, 'CAUGHT', f'{len(d)} chunks of the device in the stop differ from head'
 
 
-def judge_first_whole(f, x):
-    key = f'c{x}_first_whole'
+def judge_first_whole(f, x, key=None):
+    key = key or f'c{x}_first_whole'
     w = waited(f, f'{x}-first')
     if w is None:
         return key, 'ERROR', f'no {x}-first-wait.tsv'
@@ -934,6 +1062,213 @@ def judge_d(f):
     return lines
 
 
+# --- D: a kill at each step, then a start, a re-run, another --onto. ---
+
+def kill_premise(f, p):
+    """The volume before the kill at P (node B's commit landed, the map not
+    marked begun and blocks present, the image allocated) -> an ERROR line
+    of dk_P_killed, or None where it holds. The map may still be marked
+    rebased: the serve in the stop before the kill advances no base, so the
+    mark the last point's re-run left stays (run 49088469044)."""
+    key, lab = f'dk_{p}_killed', f'dk_{p}'
+    moved = judge_moved(f, lab, key, f.head(f'{lab}-row.txt'))
+    if moved[1] != 'ok':
+        return moved
+    hd, alloc = f.header(f'{lab}-pre'), f.table(f'alloc-{lab}-pre.tsv')
+    if hd is None or alloc is None:
+        return key, 'ERROR', f'no header-{lab}-pre.tsv or alloc-{lab}-pre.tsv'
+    a = number(alloc.get('allocated'))
+    if (hd.get('mark') not in ('none', 'rebased') or number(hd.get('present_blocks')) in (None, 0)
+            or a is None or a < BEFORE_MIN):
+        return key, 'ERROR', (f'the volume before the kill is not one with blocks present and its image allocated '
+                              f'({said(hd, "version", "mark", "present_blocks", "slots_error")}, allocated '
+                              f'{alloc.get("allocated")}): the kill at {p} is not reached')
+    return None
+
+
+def judge_killed(f, p):
+    key, label = f'dk_{p}_killed', f'dk_{p}_kill'
+    bad = kill_premise(f, p)
+    if bad:
+        return bad
+    rc, err, out = f.rc(f'{label}.rc'), f.text(f'{label}.err'), f.text(f'{label}.out')
+    pre0, pre, post = (f.sums(f'{label}-{k}') for k in ('pre0', 'pre', 'post'))
+    if rc is None or err is None or out is None or None in (pre0, pre, post):
+        return key, 'ERROR', f'no {label}.rc, .err, .out or the directory\'s reads: not reached'
+    if pre0 != pre:
+        return key, 'ERROR', f'the directory was not at rest before the kill at {p}: not reached'
+    m = KILL_HOOK.search(err)
+    said_ = cc.flat(err.strip().splitlines()[-1] if err.strip() else out.strip()[-200:])
+    if m is None:
+        return key, 'ERROR', f'the hook did not kill the rebase at {p} (exit {rc}): the point is not reached: {said_}'
+    if m.group(1) != p or rc != '137':
+        return key, 'FAILED', f'asked to die at {p}, the rebase said it was killed {m.group(1)}, exit {rc}: {said_}'
+    return key, 'ok', f'killed at {p} ({SPEC_STEP[p]}), exit 137: {m.group(0)}'
+
+
+def judge_kill_state(f, p, approved, killed):
+    """What the kill at P left, against what the steps up to P write
+    (inplace/rebase.rs): the record from R1 to R6, the header begun from
+    R2 and rebased onto the approved head from R4's header, a new start
+    token and no copies from R3, every slot empty from R4's slot pages,
+    the image punched from R5 and of the volume's length throughout; no
+    other file changed."""
+    key, lab = f'dk_{p}_state', f'dk_{p}'
+    if killed[1] != 'ok':
+        return key, 'ERROR', f'not reached: {killed[0]} reads {killed[1]}'
+    pre_hd, hd = f.header(f'{lab}-pre'), f.header(f'{lab}-kill')
+    alloc, ar = f.table(f'alloc-{lab}-kill.tsv'), f.row(f'{lab}-approved-row.txt')
+    s0, s1 = f.sums(f'{lab}_kill-pre'), f.sums(f'{lab}_kill-post')
+    if hd is None or alloc is None or ar is None:
+        return key, 'ERROR', f'no header-{lab}-kill.tsv, alloc-{lab}-kill.tsv or {lab}-approved-row.txt'
+    if 'error' in hd or 'slots_error' in hd:
+        return key, 'FAILED', f'the present map does not read after the kill: {hd.get("error") or hd["slots_error"]}'
+    i = KILLS.index
+    at = i(p)
+    wrong = []
+    mark = 'none' if at < i('begun') else 'begun' if at < i('map') else 'rebased'
+    if mark == 'none':
+        # R1 writes no map: the header as it was, a rebased mark included.
+        kept = ('version', 'mark', 'base', 'pending', 'approved_head', 'approved_row', 'approved_commit',
+                'approved_token')
+        want = {k: pre_hd.get(k) for k in kept}
+    else:
+        want = {'version': '4', 'mark': mark, 'base': pre_hd.get('base') if at < i('map') else approved,
+                'approved_head': approved, **approved_row_said(ar)}
+    if at >= i('map'):
+        want['pending'] = 'no'
+    if at < i('slots'):
+        want['present_blocks'] = pre_hd.get('present_blocks')
+    else:
+        want.update({'present_blocks': '0', 'slots_used': '0'})
+    wrong += [f'{k} {hd.get(k, "missing")}, not {v}' for k, v in want.items() if hd.get(k) != v]
+    if ('rebase.record' in s1) != (at < i('removed')):
+        wrong.append('rebase.record ' + ('there' if 'rebase.record' in s1 else 'not there'))
+    if 'rebase.record.new' in s1:
+        wrong.append('rebase.record.new left')
+    if at < i('token'):
+        if s1.get('volume.start') != s0.get('volume.start'):
+            wrong.append('a new start token before R3')
+        if s1.get('copies.img') != s0.get('copies.img'):
+            wrong.append('copies.img changed before R3')
+    else:
+        if 'volume.start' not in s1 or s1.get('volume.start') == s0.get('volume.start'):
+            wrong.append('no new start token')
+        if 'copies.img' in s1:
+            wrong.append('copies.img left')
+    if number(alloc.get('length')) != f.size:
+        wrong.append(f'the image\'s length {alloc.get("length")}, not {f.size}')
+    a = number(alloc.get('allocated'))
+    if at < i('punch'):
+        if s1.get('home.img') != s0.get('home.img') or a is None or a < BEFORE_MIN:
+            wrong.append(f'the image changed before R5 (allocated {alloc.get("allocated")})')
+    elif a is None or a > NEAR_ZERO:
+        wrong.append(f'the image not punched: {alloc.get("allocated")} bytes allocated')
+    may = {'rebase.record'} | ({'present.map'} if at >= i('begun') else set())
+    may |= {'volume.start', 'copies.img'} if at >= i('token') else set()
+    may |= {'home.img'} if at >= i('punch') else set()
+    other = sorted(k for k in set(s0) | set(s1) if s0.get(k) != s1.get(k) and k not in may)
+    if other:
+        wrong.append(f'changed, which no step up to {p} writes: {" ".join(other)}')
+    if wrong:
+        return key, 'FAILED', f'after the kill at {p} ({SPEC_STEP[p]}): {"; ".join(wrong)}'
+    return key, 'ok', (f'as {SPEC_STEP[p]} leaves it: {said(hd, "version", "mark", "present_blocks", "slots_used")}, '
+                       f'record {"there" if "rebase.record" in s1 else "removed"}, allocated {a} of length {f.size}')
+
+
+def judge_start(f, label, premise):
+    """A start that must refuse with 13: judge_refusal's, and no device added."""
+    line = judge_refusal(f, label, premise)
+    if line[1] != 'ok':
+        return line
+    pre, post = f.text(f'{label}-dev-pre.txt'), f.text(f'{label}-dev-post.txt')
+    if pre is None or post is None:
+        return label, 'ERROR', f'no {label}-dev-pre.txt or {label}-dev-post.txt: the devices are not known'
+    new = sorted(set(post.split()) - set(pre.split()))
+    if new:
+        return label, 'FAILED', f'exit 13, but a device was added: {" ".join(new)}'
+    if 'volume.start' not in f.sums(f'{label}-post'):
+        return label, 'ERROR', 'no volume.start in the directory: the start token cannot be told unwritten'
+    return label, 'ok', f'{line[2]}; no device added, volume.start as it was'
+
+
+def judge_rerun(f, p, approved, killed):
+    key = label = f'dk_{p}_rerun'
+    lab = f'dk_{p}'
+    if killed[1] != 'ok':
+        return key, 'ERROR', f'not reached: {killed[0]} reads {killed[1]}'
+    rc, out, err = f.rc(f'{label}.rc'), f.text(f'{label}.out'), f.text(f'{label}.err')
+    hd, alloc, files = f.header(f'{lab}-end'), f.table(f'alloc-{lab}-end.tsv'), f.text(f'files-{lab}-end.txt')
+    ar = f.row(f'{lab}-approved-row.txt')
+    k0 = f.sums(f'{lab}_kill-pre')
+    pre0, pre, post = (f.sums(f'{label}-{k}') for k in ('pre0', 'pre', 'post'))
+    if None in (rc, out, err, hd, alloc, files, ar, k0, pre0, pre, post):
+        return key, 'ERROR', (f'no {label}.rc, .out, .err, header-{lab}-end.tsv, alloc-{lab}-end.tsv, '
+                              f'files-{lab}-end.txt or the directory\'s reads around the kill and the re-run')
+    if pre0 != pre:
+        return key, 'ERROR', f'the directory was not at rest before the re-run after the kill at {p}: not reached'
+    wrong = []
+    if rc != '0':
+        wrong.append(f'exit {rc}')
+    if f'rebased onto {approved}' not in out:
+        wrong.append(f'no `rebased onto {approved[:16]}...`')
+    want = {'version': '4', 'mark': 'rebased', 'base': approved, 'approved_head': approved, 'pending': 'no',
+            'present_blocks': '0', 'slots_used': '0', **approved_row_said(ar)}
+    wrong += [f'{k} {hd.get(k, "missing")}, not {v}' for k, v in want.items() if hd.get(k) != v]
+    a = number(alloc.get('allocated'))
+    if a is None or a > NEAR_ZERO:
+        wrong.append(f'{alloc.get("allocated")} bytes allocated, over {NEAR_ZERO}')
+    if number(alloc.get('length')) != f.size:
+        wrong.append(f'the image\'s length {alloc.get("length")}, not {f.size}')
+    # R3 ends the held cuts' state: whether the kill came before it or not,
+    # the volume after the re-run has a start token the one before the kill
+    # was not.
+    if 'volume.start' not in post:
+        wrong.append('no start token')
+    elif post['volume.start'] == k0.get('volume.start'):
+        wrong.append('no new start token: volume.start as it was before the kill')
+    left = sorted(set(files.split()) & {'rebase.record', 'rebase.record.new', 'copies.img'})
+    if left:
+        wrong.append(f'left: {" ".join(left)}')
+    if wrong:
+        return key, 'FAILED', f'the re-run after the kill at {p}: {"; ".join(wrong)}: {cc.flat(err)[-300:]}'
+    return key, 'ok', (f'exit 0, {said(hd, "mark", "present_blocks")}, allocated {a} of length {f.size}, a new '
+                       f'start token: {cc.flat(out)}')
+
+
+def judge_kills(f):
+    lines = []
+    for p in KILLS:
+        approved = f.head(f'dk_{p}-moved.txt')
+        killed = judge_killed(f, p)
+        lines += [killed, judge_kill_state(f, p, approved, killed)]
+        if p != 'removed':
+            lines.append(judge_start(f, f'dk_{p}_start', killed))
+            if p == 'begun':
+                aside = (f.text('dk_begun_header-aside.txt') or '').strip()
+                pre = f.sums('dk_begun_header-pre')
+                if aside != 'moved' or (pre is not None and 'rebase.record' in pre):
+                    lines.append(('dk_begun_header', 'ERROR', f'the record was not set aside ({aside or "no word"}): '
+                                                              'not reached'))
+                else:
+                    lines.append(judge_start(f, 'dk_begun_header', killed))
+            lines.append(judge_refusal(f, f'dk_{p}_onto', killed))
+            rerun = judge_rerun(f, p, approved, killed)
+            lines += [rerun, judge_refusal(f, f'dk_{p}_again', rerun)]
+        else:
+            lines.append(judge_refusal(f, 'dk_removed_again', first_bad(killed, lines[-1])))
+        if p == START_AFTER:
+            rerun = next(x for x in lines if x[0] == f'dk_{p}_rerun')
+            keys = ('dk_used_zero', 'dk_reads_head', 'ctl_dk_local', 'dk_first_whole')
+            if rerun[1] != 'ok':
+                lines += not_reached(keys, f'dk_{p}_rerun')
+            else:
+                lines += [judge_used_zero(f, 'dk', 'dk_used_zero'), judge_reads_head(f, 'dk', 'dk_reads_head'),
+                          judge_local(f, 'dk', 'ctl_dk_local', f'dk_{p}-warm'),
+                          judge_first_whole(f, 'dk', 'dk_first_whole')]
+    return lines
+
+
 # --- The end: the pool over a deleted device. ---
 
 def first_bad(*lines):
@@ -1020,6 +1355,7 @@ def judge_pins(f):
     lines.append(rolled)
     lines += judge_c(f)
     lines += judge_e(f)
+    lines += judge_kills(f)
     lines += judge_d(f)
     lines += judge_end(f, ag1)
     return lines

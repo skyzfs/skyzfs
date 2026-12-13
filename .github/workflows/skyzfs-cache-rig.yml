@@ -191,8 +191,12 @@ name: skyzfs-cache-rig
 # instance's swap and by the operator after node B's rollback, each read
 # back as head with nothing used and the image punched, its first cut whole
 # onto the approved head; head moved after the approval; a kill after the
-# first swap with and without a rollback (C). Case D (a kill at each step
-# of the discard) is not in it yet. crebase leaves a suspended pool, so it
+# first swap with and without a rollback (C); `skyzfsd rebase` killed at
+# each of its seven points (R1 to R6, R4 in two), each followed by a start
+# refused with 13 and no device added, another --onto refused, the re-run
+# converging and a run after it refused with 12, and C started after the
+# re-run of the kill between R4's slot pages and its header (D). crebase
+# leaves a suspended pool, so it
 # runs last in its job: dispatch `crebasec crebase`. crebasec runs nothing:
 # no daemon or agent offers a plant for the rebase, and it reads WAITING
 # while none does; the faults are planted in the check's tests.
