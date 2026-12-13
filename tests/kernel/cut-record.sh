@@ -242,10 +242,14 @@ CSTART_NAMED="cstart cstartc"
 # Q8), by name only: crebase leaves a suspended pool, so it runs last in
 # its job, and neither is in the cache rig's default list.
 CREBASE_NAMED="crebase crebasec"
+# Hydration and promotion of a cache volume, the kills at the promotion's
+# steps and the controls (cache-hyd-record.sh, the cache rig, M3.7), by
+# name only: not in the cache rig's default list until they have run stable.
+CHYD_NAMED="chyd chydk chydc"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CHYD_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -297,6 +301,8 @@ fi
 . "$HERE/cache-start-record.sh"
 # shellcheck source=tests/kernel/cache-rebase-record.sh
 . "$HERE/cache-rebase-record.sh"
+# shellcheck source=tests/kernel/cache-hyd-record.sh
+. "$HERE/cache-hyd-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file

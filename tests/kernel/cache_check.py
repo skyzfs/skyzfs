@@ -149,7 +149,8 @@ cache_evict_check.py, chold, choldhe, choldnw, cfloor and cfloornf
 (cache-bar-record.sh, M3.8 steps 6 and 6b) to cache_bar_check.py, and cstart
 and cstartc (cache-start-record.sh, M3.8, #267) to cache_start_check.py,
 and crebase and crebasec (cache-rebase-record.sh, M3.8 Q8) to
-cache_rebase_check.py.
+cache_rebase_check.py, and chyd, chydk and chydc (cache-hyd-record.sh,
+M3.7) to cache_hyd_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -184,6 +185,8 @@ BAR_COURSES = ('cbar',)
 START_COURSES = ('cstart', 'cstartc')
 # cache-rebase-record.sh's course and control (M3.8 Q8), which cache_rebase_check.py judges.
 REBASE_COURSES = ('crebase', 'crebasec')
+# cache-hyd-record.sh's courses and controls (M3.7), which cache_hyd_check.py judges.
+HYD_COURSES = ('chyd', 'chydk', 'chydc')
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -915,6 +918,10 @@ def main(node_b=real_node_b):
         # The operator's exit of the stop (M3.8 Q8): its check.
         import cache_rebase_check
         return cache_rebase_check.main()
+    if sys.argv[1] in HYD_COURSES:
+        # Hydration and promotion of a cache volume (M3.7): their check.
+        import cache_hyd_check
+        return cache_hyd_check.main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     t0 = time.monotonic()
     rep = Report(name)

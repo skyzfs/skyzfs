@@ -197,6 +197,27 @@ name: skyzfs-cache-rig
 # no daemon or agent offers a plant for the rebase, and it reads WAITING
 # while none does; the faults are planted in the check's tests.
 #
+# The courses chyd, chydk and chydc (M3.7, hydration and promotion, by name
+# only; tests/kernel/cache-hyd-record.sh, judged by
+# tests/kernel/cache_hyd_check.py), each on a base whose zero chunks are
+# filled (ckevict's seed) and on cache volumes in ext4 and then XFS
+# directories (loop file systems of the rig's own). chyd: `serve
+# --hydrate` on a volume bounded at what hydration needs, with eviction
+# allowed: running to promoted, the blocks the walk fills are those absent
+# at its start, the volume file complete and present.map gone, nothing
+# evicted, the device read whole as the base after the promotion and in a
+# restart served complete, the base's zero blocks read as zeros (the
+# image's holes reported); and a write into a block while the walk's fetch
+# of it waits on a stopped MinIO keeps the written bytes. chydk: `serve
+# --hydrate --kill-at-promote new|rename|sync|remove`: the restart in the
+# same boot serves the volume, every block as the base (new: still cache,
+# every block present, promoted by --hydrate with no fetch; rename and
+# sync: complete, the stale map's line; remove: complete). chydc: on ext4,
+# the walk under `--plant hydrate-evicts`, the write under `--plant
+# hydrate-overwrites` and the kill at new under `--plant
+# promote-map-first`, each CAUGHT only by its own pin (WAITING while the
+# daemon offers no such plant).
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -211,7 +232,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne cbar cstart cstartc crebasec crebase ckevict"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne cbar cstart cstartc chyd chydk chydc crebasec crebase ckevict"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -301,6 +322,8 @@ jobs:
       - run: bash tests/kernel/test_cache_start_record.sh
       - run: python3 tests/kernel/test_cache_rebase_check.py -v
       - run: bash tests/kernel/test_cache_rebase_record.sh
+      - run: python3 tests/kernel/test_cache_hyd_check.py -v
+      - run: bash tests/kernel/test_cache_hyd_record.sh
 
   plan:
     name: which jobs
