@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Tests of m39_restore.py's judge, on a made-up OUT (no kernel).
+
+Each rule of the judge has a test that a planted wrong rule fails: the
+pin's 30 s and its origin delay, the time taken to the file's read and
+not the agent's return, every repetition and not a median, a missing
+leg, a 0 ms leg kept INFO, the rig's errors kept apart from the
+daemon's, half the mean of the brackets, the 10% spread, t=0 at the
+restore's start, the window ending by 300 s, uncovered time counted 0,
+an application error FAILED whatever the brackets, and the exit codes.
+"""
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import m39_restore as mr  # noqa: E402
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
+
+
+def tsv(path, kv):
+    write(path, ''.join(f'{k}\t{v}\n' for k, v in kv.items()))
+
+
+def pgbench_text(lines, tps=None, failed=0, extra=''):
+    """A pgbench output: progress lines (epoch t, tps) and a summary."""
+    body = ''.join(f'progress: {t:.3f} s, {v:.1f} tps, lat 2.0 ms '
+                   f'stddev 1.0, 0 failed\n' for t, v in lines)
+    body += extra
+    if tps is not None:
+        body += (f'number of failed transactions: {failed} (0.000%)\n'
+                 f'tps = {tps:.6f} (without initial connection time)\n')
+    return body
+
+
+T0 = 1_800_000_000.0
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.out = self.t.name
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def judge(self):
+        with redirect_stdout(io.StringIO()) as s:
+            rc = mr.main(['judge', self.out])
+        with open(os.path.join(self.out, 'verdicts.tsv'),
+                  encoding='utf-8') as f:
+            v = dict(ln.split('\t') for ln in f.read().splitlines())
+        return rc, v, s.getvalue()
+
+
+class Crst(Base):
+    def plan(self, sizes='4 16 64', reps=5, delays='10 0'):
+        tsv(os.path.join(self.out, 'crst', 'plan.tsv'),
+            {'sizes': sizes, 'reps': reps, 'delays': delays})
+
+    def leg(self, size, rep, delay, mount_s=5.0, rc='0', read_ok='1',
+            wall_s=None, filled=3000):
+        name = f'c{size}{"abcdefghi"[rep - 1]}{delay}'
+        d = os.path.join(self.out, 'crst', name)
+        kv = {'size_gib': size, 'rep': rep, 'rc': rc,
+              'wall_ns': int((wall_s or mount_s) * 1e9),
+              'mount_ns': int(mount_s * 1e9), 'read_ok': read_ok,
+              'delay_ms': delay, 'err': 'e'}
+        tsv(os.path.join(d, 'leg.tsv'), kv)
+        write(os.path.join(d, 'status-after.txt'),
+              f'cache_filled {filled}\ncache_fetches 40\n')
+        write(os.path.join(d, 'restore.out'),
+              'step rewrite 1000000000 2500000000\n'
+              'step import 2500000000 2600000000\n')
+
+    def full(self, **over):
+        self.plan()
+        for size in (4, 16, 64):
+            for rep in range(1, 6):
+                for delay in ('10', '0'):
+                    self.leg(size, rep, delay, **over)
+
+    def crst(self):
+        return mr.crst_judge(self.out)
+
+    def test_all_within_30s_passes(self):
+        self.full()
+        v, why, rows = self.crst()
+        self.assertEqual(v, 'PASS', why)
+        self.assertEqual(len(rows), 3)
+
+    def test_one_repetition_over_30s_fails(self):
+        # Planted wrong rule: judging the median, or the pin at 31 s.
+        self.full()
+        self.leg(64, 3, '10', mount_s=30.5)
+        v, why, rows = self.crst()
+        self.assertEqual(v, 'FAILED')
+        self.assertTrue(any('c64c10' in w for w in why))
+        r64 = [r for r in rows if r['size'] == 64][0]
+        self.assertAlmostEqual(r64['10']['max'], 30.5)
+        self.assertAlmostEqual(r64['10']['median'], 5.0)
+
+    def test_exactly_30s_passes(self):
+        self.full()
+        self.leg(4, 1, '10', mount_s=30.0)
+        self.assertEqual(self.crst()[0], 'PASS')
+
+    def test_time_is_to_the_read_not_the_agents_return(self):
+        # Planted: wall_ns (the agent's return) in place of mount_ns.
+        self.full()
+        self.leg(16, 2, '10', mount_s=30.2, wall_s=29.0)
+        self.assertEqual(self.crst()[0], 'FAILED')
+
+    def test_a_slow_0ms_leg_is_info(self):
+        # Planted: the pin applied at 0 ms too.
+        self.full()
+        self.leg(64, 1, '0', mount_s=45.0)
+        v, _why, rows = self.crst()
+        self.assertEqual(v, 'PASS')
+        r64 = [r for r in rows if r['size'] == 64][0]
+        self.assertAlmostEqual(r64['0']['max'], 45.0)
+
+    def test_the_pin_is_at_10ms(self):
+        # Planted: the pin at 0 ms. A slow 10 ms leg must fail although
+        # every 0 ms leg is fast.
+        self.full()
+        self.leg(4, 5, '10', mount_s=31.0)
+        self.assertEqual(self.crst()[0], 'FAILED')
+
+    def test_a_failed_restore_fails(self):
+        self.full()
+        self.leg(4, 1, '10', rc='1')
+        self.assertEqual(self.crst()[0], 'FAILED')
+
+    def test_an_unread_file_fails(self):
+        self.full()
+        self.leg(4, 1, '10', read_ok='0')
+        self.assertEqual(self.crst()[0], 'FAILED')
+
+    def test_a_rig_fault_is_error_not_failed(self):
+        self.full()
+        self.leg(16, 1, '10', rc='delay')
+        self.assertEqual(self.crst()[0], 'ERROR')
+
+    def test_a_missing_repetition_is_error(self):
+        # Planted: judging only the legs that ran.
+        self.full()
+        os.remove(os.path.join(self.out, 'crst', 'c16e10', 'leg.tsv'))
+        v, why, _rows = self.crst()
+        self.assertEqual(v, 'ERROR')
+        self.assertTrue(any('4 of 5' in w for w in why), why)
+
+    def test_failed_beats_error(self):
+        self.full()
+        self.leg(16, 1, '10', rc='delay')
+        self.leg(64, 1, '10', mount_s=40.0)
+        self.assertEqual(self.crst()[0], 'FAILED')
+
+    def test_no_plan_is_error(self):
+        self.assertEqual(self.crst()[0], 'ERROR')
+
+    def test_no_10ms_in_the_plan_is_error(self):
+        self.plan(delays='0')
+        for rep in range(1, 6):
+            for size in (4, 16, 64):
+                self.leg(size, rep, '0')
+        self.assertEqual(self.crst()[0], 'ERROR')
+
+    def test_blocks_fetched_and_import(self):
+        self.full(filled=2880)
+        _v, _why, rows = self.crst()
+        f = rows[0]['10']
+        self.assertEqual(f['filled'], 2880)
+        self.assertAlmostEqual(f['import'], 0.1)
+        self.assertAlmostEqual(f['rewrite'], 1.5)
+
+
+class Window(unittest.TestCase):
+    def test_uniform(self):
+        ivs = mr.intervals([(T0 + i, 100.0) for i in range(1, 61)], T0)
+        self.assertAlmostEqual(mr.window_mean(ivs, T0 + 60), 100.0)
+
+    def test_uncovered_time_counts_zero(self):
+        # Planted: the mean over the lines present only.
+        ivs = mr.intervals([(T0 + i, 100.0) for i in range(1, 16)], T0)
+        self.assertAlmostEqual(mr.window_mean(ivs, T0 + 30), 50.0)
+
+    def test_a_late_line_covers_its_gap(self):
+        # pgbench's tps of a late line is over the time since the last.
+        ivs = mr.intervals([(T0 + 1, 100.0), (T0 + 31, 100.0)], T0)
+        self.assertAlmostEqual(mr.window_mean(ivs, T0 + 31), 100.0)
+
+    def test_a_share_of_an_interval(self):
+        ivs = mr.intervals([(T0 + 10, 60.0)], T0)
+        # 600 transactions over (T0, T0+10]; the window (T0+5, T0+35]
+        # holds half of them.
+        self.assertAlmostEqual(mr.window_mean(ivs, T0 + 35), 10.0)
+
+
+class Chhalf(Base):
+    def plan(self):
+        tsv(os.path.join(self.out, 'chhalf', 'plan.tsv'),
+            {'size_gib': 64, 'asked_gib': 64, 'why': 'fits', 'rate': 256,
+             'delay_ms': 10})
+
+    def ref(self, label, tps, rc='0', failed=0):
+        d = os.path.join(self.out, 'chhalf', f'ref-{label}')
+        tsv(os.path.join(d, 'leg.tsv'), {'pgbench_rc': rc})
+        write(os.path.join(d, 'tpcb.pgbench'),
+              pgbench_text([], tps=tps, failed=failed))
+
+    def cold(self, label, lines, begin=10.0, rc='0', read_ok='1',
+             pg_start='ok', pgbench_rc='0', guard='0', failed=0,
+             promote_at=None, extra=''):
+        d = os.path.join(self.out, 'chhalf', label)
+        tsv(os.path.join(d, 'leg.tsv'), {
+            'rc': rc, 'read_ok': read_ok, 't0_ms': int(T0 * 1000),
+            'pg_start': pg_start, 'pgbench_begin_ms':
+            int((T0 + begin) * 1000), 'pgbench_rc': pgbench_rc,
+            'guard': guard, 'err': 'e'})
+        write(os.path.join(d, 'tpcb.pgbench'),
+              pgbench_text([(T0 + t, v) for t, v in lines], tps=1.0,
+                           failed=failed, extra=extra))
+        rows = []
+        for i in range(0, 400, 10):
+            w = ('promoted' if promote_at is not None and i >= promote_at
+                 else 'running')
+            rows.append({'ms': int((T0 + i) * 1000),
+                         's': {'cache_hydrate': w,
+                               'cache_hydrated': str(i * 65536),
+                               'cache_hydrate_total': '16777216'}})
+        write(os.path.join(d, 'polls.jsonl'),
+              ''.join(json.dumps(r) + '\n' for r in rows))
+
+    @staticmethod
+    def steady(start, tps, end=430):
+        return [(float(t), tps) for t in range(start, end + 1)]
+
+    def good(self, a=1000.0, b=1000.0):
+        self.plan()
+        self.ref('a', a)
+        self.ref('b', b)
+        self.cold('nohyd', self.steady(11, 100.0))
+
+    def hh(self):
+        return mr.chhalf_judge(self.out)
+
+    def test_half_reached_passes(self):
+        self.good()
+        self.cold('hyd', self.steady(11, 600.0), promote_at=260)
+        v, why, fig = self.hh()
+        self.assertEqual(v, 'PASS', why)
+        self.assertAlmostEqual(fig['ref'], 1000.0)
+        self.assertAlmostEqual(fig['hyd']['promoted_t'], 260.0)
+        self.assertAlmostEqual(fig['hyd']['walk'], 256.0, places=0)
+
+    def test_below_half_fails(self):
+        # Planted: a third, not a half.
+        self.good()
+        self.cold('hyd', self.steady(11, 450.0))
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'FAILED', why)
+
+    def test_half_of_the_mean_of_the_brackets(self):
+        # Planted: half of the lower bracket only (b = 950: half 475);
+        # the mean is 975, half 487.5.
+        self.good(a=1000.0, b=950.0)
+        self.cold('hyd', self.steady(11, 480.0))
+        self.assertEqual(self.hh()[0], 'FAILED')
+
+    def test_reached_only_after_300s_fails(self):
+        # Planted: the window may end after 300 s.
+        self.good()
+        self.cold('hyd', [(float(t), 100.0) for t in range(11, 290)]
+                  + [(float(t), 900.0) for t in range(290, 431)])
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'FAILED', why)
+
+    def test_t0_is_the_restore_not_pgbench(self):
+        # pgbench begins at t=285; from its own start the window would
+        # hold 30 s of 1000 tps by its t=300; from the restore's start
+        # only 15 s by t=300: a mean of 500... make it 980 tps: 490 <
+        # 500. Planted: t=0 at pgbench's start would pass.
+        self.good()
+        self.cold('hyd', self.steady(286, 980.0, end=700), begin=285.0)
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'FAILED', why)
+
+    def test_progress_ended_before_300s_unreached_is_error(self):
+        # The lines stop at t=19 (pgbench gone): nothing covers the
+        # rest, no window by 300 s holds half, and the leg was not
+        # measured to 300 s. Planted: read as a pass or a FAILED.
+        self.good()
+        self.cold('hyd', [(float(t), 600.0) for t in range(11, 20)])
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'ERROR', why)
+
+    def test_brackets_apart_is_no_verdict(self):
+        # Planted: 20% allowed.
+        self.good(a=1000.0, b=1150.0)
+        self.cold('hyd', self.steady(11, 600.0))
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'NO VERDICT', why)
+
+    def test_brackets_within_10_percent_judge(self):
+        self.good(a=1000.0, b=1090.0)
+        self.cold('hyd', self.steady(11, 600.0))
+        self.assertEqual(self.hh()[0], 'PASS')
+
+    def test_a_missing_bracket_is_error(self):
+        self.plan()
+        self.ref('a', 1000.0)
+        self.cold('hyd', self.steady(11, 600.0))
+        self.assertEqual(self.hh()[0], 'ERROR')
+
+    def test_a_bracket_with_failed_transactions_is_error(self):
+        self.good()
+        self.ref('b', 1000.0, failed=3)
+        self.cold('hyd', self.steady(11, 600.0))
+        self.assertEqual(self.hh()[0], 'ERROR')
+
+    def test_application_error_fails_whatever_the_brackets(self):
+        # Planted: an application error read as no verdict.
+        self.good(a=1000.0, b=2000.0)
+        self.cold('hyd', self.steady(11, 600.0), pgbench_rc='2')
+        self.assertEqual(self.hh()[0], 'FAILED')
+        self.good(a=1000.0, b=2000.0)
+        self.cold('hyd', self.steady(11, 600.0), failed=4)
+        self.assertEqual(self.hh()[0], 'FAILED')
+        self.cold('hyd', self.steady(11, 600.0),
+                  extra='pgbench: error: client 3 aborted\n')
+        self.assertEqual(self.hh()[0], 'FAILED')
+
+    def test_a_failed_restore_fails(self):
+        self.good()
+        self.cold('hyd', [], rc='1')
+        self.assertEqual(self.hh()[0], 'FAILED')
+
+    def test_rig_faults_are_error(self):
+        for kw in ({'rc': 'delay'}, {'pg_start': 'failed'},
+                   {'guard': '1'}):
+            self.good()
+            self.cold('hyd', self.steady(11, 600.0), **kw)
+            self.assertEqual(self.hh()[0], 'ERROR', kw)
+
+    def test_progress_ended_early_but_reached_passes(self):
+        self.good()
+        self.cold('hyd', self.steady(11, 600.0, end=120))
+        self.assertEqual(self.hh()[0], 'PASS')
+
+    def test_nohyd_is_info(self):
+        # Planted: the leg without --hydrate judged too.
+        self.good()
+        self.cold('nohyd', self.steady(11, 10.0), pgbench_rc='1')
+        self.cold('hyd', self.steady(11, 600.0))
+        self.assertEqual(self.hh()[0], 'PASS')
+
+    def test_no_plan_is_error(self):
+        self.assertEqual(self.hh()[0], 'ERROR')
+
+
+class Exit(Base):
+    def test_codes(self):
+        self.assertEqual(mr.exit_code(['PASS', 'FAILED', 'ERROR']), 1)
+        self.assertEqual(mr.exit_code(['PASS', 'ERROR']), 2)
+        self.assertEqual(mr.exit_code(['PASS', 'NO VERDICT']), 0)
+        self.assertEqual(mr.exit_code(['PASS', 'PASS']), 0)
+
+    def test_an_empty_out(self):
+        rc, v, text = self.judge()
+        self.assertEqual(rc, 2)
+        self.assertEqual(v, {'crst': 'ERROR', 'chhalf': 'ERROR'})
+        self.assertIn('crst', text)
+
+
+if __name__ == '__main__':
+    unittest.main()
