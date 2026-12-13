@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::*;
 use crate::fetch::{BaseContent, FakeControl, FakeFetch};
 use crate::inplace::cache::ScrubMutants;
+use crate::inplace::MoreMutants;
 
 /// The base's commit, as the tests' volumes name it.
 const COMMIT: [u8; 32] = [0xc0; 32];
@@ -306,11 +307,21 @@ fn a_failed_fetch_fails_its_reads_and_not_the_volume() {
 /// fetches again and is answered again. Once there is room the volume
 /// goes on as before: a write is written, a read fetches and fills, and
 /// the next read of the block asks nothing. The channel's read that
-/// waited for such a fill fails with ENOSPC's error, once.
+/// waited for such a fill is answered from the fetched content too, its
+/// present block from the image (M3.9's preparation), and the content
+/// is let go once it is answered; a channel's read fails only if its
+/// fetch does. The blocks passed through at ENOSPC and the reads
+/// answered from them are counted apart from a scrub's.
 fn fill_enospc(mutants: u128, scrub_mutants: u8, io: IoMode) -> Result<(), String> {
+    fill_enospc_more(mutants, scrub_mutants, 0, io)
+}
+
+/// [`fill_enospc`] with `more` planted ([`MoreMutants`]).
+fn fill_enospc_more(mutants: u128, scrub_mutants: u8, more: u32, io: IoMode) -> Result<(), String> {
     let disk = cache_disk(7, 0);
     let (mut store, control) = start_cache(&disk, mutants, io, BOOT, false)?;
     store.plant_scrub(scrub_mutants);
+    store.plant_more(more);
     let limit = Duration::from_secs(5);
     if write(&mut store, 21, 0x21).is_err() {
         return Err("a write before the file system filled up".into());
@@ -338,6 +349,15 @@ fn fill_enospc(mutants: u128, scrub_mutants: u8, io: IoMode) -> Result<(), Strin
             figures.present_blocks, figures.filled, figures.passed
         ));
     }
+    // Blocks 20 and 22, each its own fetch, passed through at ENOSPC;
+    // the read answered from them.
+    if (figures.enospc_passed, figures.enospc_reads) != (2, 1) {
+        return Err(format!(
+            "enospc_passed {}, enospc_reads {}: the blocks passed at ENOSPC or the read \
+             answered from them not counted",
+            figures.enospc_passed, figures.enospc_reads
+        ));
+    }
     let asked = control.asked().len();
     match content_within(&mut store, 20, limit)? {
         Ok(got) if got == base_of(20) => {}
@@ -349,28 +369,76 @@ fn fill_enospc(mutants: u128, scrub_mutants: u8, io: IoMode) -> Result<(), Strin
             control.asked()
         ));
     }
-    // The channel's read is answered from the image only.
-    let mut buf = Buf::zeroed(1);
+    // The channel's read of 21 (present) and 22 (absent) waits for its
+    // fetch, whose fill meets ENOSPC, and is answered from its content
+    // when asked again (M3.9's preparation).
+    let mut buf = Buf::zeroed(2);
     let mut done = Vec::new();
-    if store.read_volume(22, &mut buf).ok() != Some(false) {
+    if store.read_volume(21, &mut buf).ok() != Some(false) {
         return Err("the channel's read did not wait".into());
     }
     let began = std::time::Instant::now();
-    let failed = loop {
+    let answered = loop {
         store.poll(&mut done);
-        match store.read_volume(22, &mut buf).map_err(|e| e.kind()) {
+        match store.read_volume(21, &mut buf).map_err(|e| e.kind()) {
             Ok(false) if began.elapsed() < limit => continue,
             other => break other,
         }
     };
-    if failed != Err(io::ErrorKind::StorageFull) {
+    if answered != Ok(true) {
         return Err(format!(
-            "the channel's read whose fill met ENOSPC: {failed:?}"
+            "the channel's read whose fill met ENOSPC: {answered:?}"
         ));
+    }
+    let mut channel_want = vec![0x21; BLOCK_USIZE];
+    channel_want.extend_from_slice(&base_of(22));
+    if buf.to_vec() != channel_want {
+        return Err("the channel's read whose fill met ENOSPC read wrong bytes".into());
     }
     if store.is_failed() {
         return Err("the channel's read failed the volume".into());
     }
+    if store.passed_kept() != 0 {
+        return Err(format!(
+            "{} fetches' content kept after the channel's read was answered",
+            store.passed_kept()
+        ));
+    }
+    let figures = store.cache_figures().ok_or("a cache volume")?;
+    if (
+        figures.present_blocks,
+        figures.enospc_passed,
+        figures.enospc_reads,
+        figures.enospc_channel_reads,
+        figures.passed,
+    ) != (1, 4, 2, 1, 0)
+    {
+        return Err(format!(
+            "present {}, enospc_passed {}, enospc_reads {}, enospc_channel_reads {}, passed \
+             {}: after the channel's read",
+            figures.present_blocks,
+            figures.enospc_passed,
+            figures.enospc_reads,
+            figures.enospc_channel_reads,
+            figures.passed
+        ));
+    }
+    // A channel's read fails only if its fetch does: the disk still
+    // full, the fetch of block 24 fails, and the read answers its error.
+    control.fail(24, Some(io::ErrorKind::InvalidData));
+    let mut buf = Buf::zeroed(1);
+    let began = std::time::Instant::now();
+    let failed = loop {
+        store.poll(&mut done);
+        match store.read_volume(24, &mut buf).map_err(|e| e.kind()) {
+            Ok(false) if began.elapsed() < limit => continue,
+            other => break other,
+        }
+    };
+    if failed != Err(io::ErrorKind::InvalidData) {
+        return Err(format!("the channel's read whose fetch failed: {failed:?}"));
+    }
+    control.fail(24, None);
     disk.make_room();
     if write(&mut store, 23, 0x23).is_err() {
         return Err("a write after the room came back".into());
@@ -442,6 +510,107 @@ fn the_fill_enospc_test_notices_blocks_marked_and_not_stored() {
         e.contains("the read whose fill met ENOSPC read wrong bytes"),
         "{e}"
     );
+}
+
+/// The defect: the channel's read that waits for a fill at ENOSPC fails
+/// with ENOSPC's error, as before M3.9's preparation.
+#[test]
+fn the_fill_enospc_test_notices_a_channel_read_failed_for_a_full_disk() {
+    let e = fill_enospc_more(0, 0, MoreMutants::CHANNEL_ENOSPC_FAILS, IoMode::default())
+        .expect_err("the defect is noticed");
+    assert!(
+        e.contains("the channel's read whose fill met ENOSPC: Err(StorageFull)"),
+        "{e}"
+    );
+}
+
+/// The defect: the content is kept only for the kernel's reads, so the
+/// channel's read asked again fetches again, meets ENOSPC again, and is
+/// never answered.
+#[test]
+fn the_fill_enospc_test_notices_the_channels_content_dropped() {
+    let e = fill_enospc_more(
+        0,
+        0,
+        MoreMutants::CHANNEL_CONTENT_DROPPED,
+        IoMode::default(),
+    )
+    .expect_err("the defect is noticed");
+    assert!(
+        e.contains("the channel's read whose fill met ENOSPC: Ok(false)"),
+        "{e}"
+    );
+}
+
+/// The defect: the content kept for the channel's read is not let go
+/// once it is answered.
+#[test]
+fn the_fill_enospc_test_notices_the_channels_content_kept() {
+    let e = fill_enospc_more(0, 0, MoreMutants::CHANNEL_CONTENT_KEPT, IoMode::default())
+        .expect_err("the defect is noticed");
+    assert!(
+        e.contains("content kept after the channel's read was answered"),
+        "{e}"
+    );
+}
+
+/// The defect: the blocks passed at ENOSPC are counted as a scrub's.
+#[test]
+fn the_fill_enospc_test_notices_the_blocks_counted_as_a_scrubs() {
+    let e = fill_enospc_more(
+        0,
+        0,
+        MoreMutants::ENOSPC_COUNTED_AS_SCRUB,
+        IoMode::default(),
+    )
+    .expect_err("the defect is noticed");
+    assert!(e.contains("the fill stored or counted a block"), "{e}");
+}
+
+/// The defect: a read answered from content passed at ENOSPC is not
+/// counted.
+#[test]
+fn the_fill_enospc_test_notices_the_reads_uncounted() {
+    let e = fill_enospc_more(0, 0, MoreMutants::ENOSPC_READS_UNCOUNTED, IoMode::default())
+        .expect_err("the defect is noticed");
+    assert!(e.contains("enospc_reads 0"), "{e}");
+}
+
+/// The content a fill at ENOSPC passed through, kept while a channel's
+/// read waits for it, is let go when the channel's desk forgets that
+/// read (its asker stopped waiting; M3.9's preparation), so that it is
+/// not kept for a read nobody asks again. Planted: the range not
+/// forgotten (`CACHE_READ_NOT_FORGOTTEN`), and the content stays.
+fn forgotten_read_lets_go(mutants: u128) -> Result<(), String> {
+    let disk = cache_disk(8, 0);
+    let (mut store, _control) = start_cache(&disk, mutants, IoMode::default(), BOOT, false)?;
+    disk.fill_up(HOME_NAME);
+    let mut buf = Buf::zeroed(1);
+    let mut done = Vec::new();
+    if store.read_volume(30, &mut buf).ok() != Some(false) {
+        return Err("the channel's read did not wait".into());
+    }
+    let began = std::time::Instant::now();
+    while store.passed_kept() == 0 {
+        if began.elapsed() > Duration::from_secs(5) {
+            return Err("no content kept for the channel's read".into());
+        }
+        store.poll(&mut done);
+    }
+    store.forget_volume_read(30, 1);
+    store.poll(&mut done);
+    if store.passed_kept() != 0 {
+        return Err("the content stayed after the channel's read was forgotten".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_content_kept_for_a_forgotten_channel_read_is_let_go() {
+    forgotten_read_lets_go(0).unwrap_or_else(|e| panic!("{e}"));
+    let e = forgotten_read_lets_go(Mutants::CACHE_READ_NOT_FORGOTTEN)
+        .expect_err("the defect is noticed");
+    assert!(e.contains("the content stayed"), "{e}");
 }
 
 /// A failed volume fails the reads that wait for a fetch.

@@ -705,6 +705,36 @@ impl Mutants {
     }
 }
 
+/// More defects, for the tests, beyond [`Mutants`], whose 128 bits are
+/// all taken (M3.9's preparation and after). Planted by
+/// [`InPlace::plant_more`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MoreMutants(pub(crate) u32);
+
+impl MoreMutants {
+    /// A channel's read that waits for a fill that meets ENOSPC fails
+    /// with ENOSPC's error, once, as before M3.9's preparation, instead
+    /// of being answered from the fetched content.
+    pub(crate) const CHANNEL_ENOSPC_FAILS: u32 = 1 << 0;
+    /// The content of a fetch passed through is kept only while a
+    /// kernel's read waits for it, not while a channel's read does: the
+    /// channel's read asked again fetches again, and meets ENOSPC again.
+    pub(crate) const CHANNEL_CONTENT_DROPPED: u32 = 1 << 1;
+    /// A channel's read answered from content passed through keeps its
+    /// range, and the content with it, once it is answered.
+    pub(crate) const CHANNEL_CONTENT_KEPT: u32 = 1 << 2;
+    /// The blocks passed through at ENOSPC are counted as a scrub's
+    /// (`passed`) and not as `enospc_passed`.
+    pub(crate) const ENOSPC_COUNTED_AS_SCRUB: u32 = 1 << 3;
+    /// A read answered from content passed through at ENOSPC is not
+    /// counted, the kernel's nor the channel's.
+    pub(crate) const ENOSPC_READS_UNCOUNTED: u32 = 1 << 4;
+
+    pub(crate) fn has(self, flag: u32) -> bool {
+        self.0 & flag != 0
+    }
+}
+
 /// Why the second phase of a start ([`Opened::start`]) did not give
 /// an in-place store.
 #[derive(Debug, thiserror::Error)]
@@ -929,6 +959,8 @@ pub struct InPlace<D: Dir> {
     evict_kill: evict::KillPoint,
     /// Hydration and promotion (`hydrate.rs`, M3.7): off unless asked.
     hydrate: hydrate::Hydrate,
+    /// The defects planted beyond [`Mutants`], for the tests.
+    more: MoreMutants,
 }
 
 /// Writes the failure marker, on whichever thread runs it.
@@ -1467,6 +1499,7 @@ impl<D: Dir> InPlace<D> {
             no_wake_allowed_at: None,
             evict_kill: evict::KillPoint::default(),
             hydrate: hydrate::Hydrate::default(),
+            more: MoreMutants::default(),
         };
         // What the instance before this one wrote by direct I/O may be
         // in the device's volatile cache only: this sync makes it
@@ -3846,13 +3879,19 @@ impl<D: Dir> InPlace<D> {
         // On a `cache` volume, absent blocks go through the fetch: it
         // begins, and the read is asked again once they are filled (N2,
         // row 12).
-        if self.volume_read_waits(first, len)? {
+        let read = self.volume_read_waits(first, len)?;
+        if matches!(read, cache::ChannelRead::Wait) {
             return Ok(false);
         }
         if self.io.direct {
             self.home.read_direct_at(at, buf)?;
         } else {
             self.home.read_at(at, buf)?;
+        }
+        if matches!(read, cache::ChannelRead::Passed) {
+            // Its absent blocks from the content a fetch passed through
+            // (a fill's that met ENOSPC; M3.9's preparation).
+            self.answer_channel_passed(first, buf);
         }
         Ok(true)
     }

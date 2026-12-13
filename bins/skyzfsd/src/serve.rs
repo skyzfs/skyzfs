@@ -3843,6 +3843,9 @@ mod tests {
             ahead_bytes: 27,
             ahead_cap: 28,
             ahead_dropped: 29,
+            enospc_passed: 31,
+            enospc_reads: 32,
+            enospc_channel_reads: 33,
         };
         assert_eq!(
             cache_shown_of(Some(figures), space),
