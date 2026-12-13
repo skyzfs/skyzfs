@@ -6,6 +6,12 @@ edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
 
+[features]
+# For test rigs only: `skyzfsd serve --plant no-start-check` makes the
+# driver skip its start check (`Uploader::skip_start_check`). Never on in
+# a build that serves data.
+test-hooks = []
+
 [dependencies]
 blake3 = { workspace = true }
 getrandom = { workspace = true }

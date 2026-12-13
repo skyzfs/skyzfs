@@ -1611,7 +1611,8 @@ fn pending_n_and_advance_n_fall_once_the_nth_change_of_their_kind_is_synced() {
 }
 
 /// A store that writes down each word of the eviction and of the
-/// driver's check it is told, for the hooks' wrappers.
+/// driver's check it is told, and each ask of its recorded base, for the
+/// hooks' wrappers.
 #[derive(Default)]
 struct Flags {
     told: Vec<(&'static str, bool)>,
@@ -1639,6 +1640,10 @@ impl Local for Flags {
     async fn abandon_all(&mut self) -> Vec<u64> {
         Vec::new()
     }
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        self.told.push(("recorded", true));
+        Some(RECORDED)
+    }
     async fn allow_eviction(&mut self, allowed: bool) {
         self.told.push(("evict", allowed));
     }
@@ -1647,43 +1652,55 @@ impl Local for Flags {
     }
 }
 
+/// The base a [`Flags`] store records.
+const RECORDED: CacheBase = CacheBase {
+    base: [0xB5; 32],
+    pending: None,
+};
+
 /// Tell `local` each word of the eviction and of the driver's check,
-/// true then false.
-fn tell(local: &mut impl Local) {
+/// true then false, then ask it its recorded base: its answer.
+fn tell(local: &mut impl Local) -> Option<CacheBase> {
     block_on(async {
         for word in [true, false] {
             local.allow_eviction(word).await;
             local.check_pending(word).await;
         }
-    });
+        local.base_recorded().await
+    })
 }
 
-/// The words told every way.
-const TOLD: [(&str, bool); 4] = [
+/// The words told every way, and the ask of the base.
+const TOLD: [(&str, bool); 5] = [
     ("evict", true),
     ("pending", true),
     ("evict", false),
     ("pending", false),
+    ("recorded", true),
 ];
 
 /// The hooks' wrappers of the uploader's store pass on the eviction
 /// allowed and the driver's word that a check is to come (M3.8, step 5)
 /// as they were told: a word dropped leaves a `cache` volume's store at
-/// false under the hooks (non-blocking 1 of #257's re-review).
+/// false under the hooks (non-blocking 1 of #257's re-review). They pass
+/// on the ask of the recorded base too, and its answer (M3.8, the start
+/// check): one that answers the trait's default `None` leaves a `cache`
+/// volume restarted with no cut never allowed to evict under the hooks.
 ///
 /// Mutants: [`KillLocal`]'s or [`BaseLocal`]'s `allow_eviction` or
-/// `check_pending` drops the word, or passes it to the other.
+/// `check_pending` drops the word, or passes it to the other; their
+/// `base_recorded` is the trait's default.
 #[test]
 fn the_hooks_wrappers_pass_on_the_eviction_and_the_drivers_word() {
     let said = Said::default();
     let carry =
         Carry::new(Some(KillAt::CarryPut(1)), noted(&said), heard(&said)).expect("a carry hook");
     let mut local = KillLocal::new(Flags::default(), carry);
-    tell(&mut local);
+    assert_eq!(tell(&mut local), Some(RECORDED));
     assert_eq!(local.inner_mut().told, TOLD);
     let hook = KillBases::new(Some(KillAt::Pending(1)), noted(&said)).expect("a hook");
     let mut local = BaseLocal::new(Flags::default(), hook);
-    tell(&mut local);
+    assert_eq!(tell(&mut local), Some(RECORDED));
     assert_eq!(local.inner.told, TOLD);
     assert!(taken(&said).is_empty(), "nothing fell");
 }

@@ -1707,6 +1707,17 @@ fn the_turn_test_notices_what_a_turn_found_forgotten_at_each_step() {
     assert!(turn_over_steps(EvictMutants::FOUND_RESET_EACH_STEP).is_err());
 }
 
+/// Plant each of `plants` (`serve --plant` given more than once): an
+/// error where one is not planted.
+fn plant_all(store: &mut InPlace<SimDisk>, plants: &[Plant]) -> Result<(), String> {
+    for &plant in plants {
+        if !store.plant(plant) {
+            return Err(format!("{plant:?} not planted"));
+        }
+    }
+    Ok(())
+}
+
 /// `serve --plant punch-first` (step 4c): an eviction killed at its
 /// first punch (`--kill-at-evict punch:1`, the kill a halt of the disk,
 /// then a death) and started again in the same boot. With the plant
@@ -1714,9 +1725,11 @@ fn the_turn_test_notices_what_a_turn_found_forgotten_at_each_step() {
 /// reads back. With it on, the punch comes before the map's pages are
 /// written: the chunk is still present in the map and punched in the
 /// image, and a start in the same boot, with no power cut, reads a block
-/// of it as zeros.
-fn killed_at_first_punch(plant: bool) -> Result<(), String> {
+/// of it as zeros. `with`: planted too, before (`serve --plant` given
+/// more than once).
+fn killed_at_first_punch(plant: bool, with: &[Plant]) -> Result<(), String> {
     let (rig, mut store, _control) = committed(1401, 0);
+    plant_all(&mut store, with)?;
     if plant && !store.plant(Plant::PunchFirst) {
         return Err("not planted".into());
     }
@@ -1759,8 +1772,8 @@ fn killed_at_first_punch(plant: bool) -> Result<(), String> {
 
 #[test]
 fn the_plant_punch_first_loses_a_block_at_a_kill_after_its_first_punch() {
-    killed_at_first_punch(false).unwrap_or_else(|e| panic!("off: {e}"));
-    let lost = killed_at_first_punch(true).expect_err("the plant changes nothing");
+    killed_at_first_punch(false, &[]).unwrap_or_else(|e| panic!("off: {e}"));
+    let lost = killed_at_first_punch(true, &[]).expect_err("the plant changes nothing");
     assert!(lost.contains("is not what it held"), "{lost}");
     // N1's own test notices it too.
     let (_rig, mut store, _control) = committed(1402, 0);
@@ -1775,9 +1788,10 @@ fn the_plant_punch_first_loses_a_block_at_a_kill_after_its_first_punch() {
 /// share two chunks under the image, a pass evicts two chunks; with
 /// the plant none starts, whatever wakes it (an `allow_cache_eviction`,
 /// the timer), and every chunk stays. The passes counted are those
-/// after the plant.
-fn no_evict(plant: bool) -> Result<(u64, u64, Vec<u64>), String> {
+/// after the plant. `with`: planted too, before.
+fn no_evict(plant: bool, with: &[Plant]) -> Result<(u64, u64, Vec<u64>), String> {
     let (rig, mut store, _control) = committed(1411, 0);
+    plant_all(&mut store, with)?;
     if plant && !store.plant(Plant::NoEvict) {
         return Err("not planted".into());
     }
@@ -1798,10 +1812,10 @@ fn no_evict(plant: bool) -> Result<(u64, u64, Vec<u64>), String> {
 
 #[test]
 fn the_plant_no_evict_starts_no_pass() {
-    let (evicted, passes, present) = no_evict(false).unwrap_or_else(|e| panic!("off: {e}"));
+    let (evicted, passes, present) = no_evict(false, &[]).unwrap_or_else(|e| panic!("off: {e}"));
     assert_eq!((evicted, present), (2, vec![3, 4, 5, 6]));
     assert!(passes >= 1);
-    let on = no_evict(true).unwrap_or_else(|e| panic!("on: {e}"));
+    let on = no_evict(true, &[]).unwrap_or_else(|e| panic!("on: {e}"));
     assert_eq!(on, (0, 0, WRITTEN.collect::<Vec<_>>()));
 }
 
@@ -1842,9 +1856,10 @@ fn a_wake_with_no_pass_to_run_is_consumed() {
 /// candidate evicted and the share one chunk, a write of new blocks is
 /// of the fallback: it goes past the bound (`cache_past_bound` 1). With
 /// the plant it is held by the bound instead, through the timer's turns,
-/// and nothing goes past the bound.
-fn no_fallback(plant: bool) -> Result<bool, String> {
+/// and nothing goes past the bound. `with`: planted too, before.
+fn no_fallback(plant: bool, with: &[Plant]) -> Result<bool, String> {
     let (_rig, mut store, _control) = committed(1421, 0);
+    plant_all(&mut store, with)?;
     if plant && !store.plant(Plant::NoFallback) {
         return Err("not planted".into());
     }
@@ -1879,8 +1894,107 @@ fn no_fallback(plant: bool) -> Result<bool, String> {
 
 #[test]
 fn the_plant_no_fallback_holds_a_write_that_would_go_past_the_bound() {
-    assert_eq!(no_fallback(false), Ok(true));
-    assert_eq!(no_fallback(true), Ok(false));
+    assert_eq!(no_fallback(false, &[]), Ok(true));
+    assert_eq!(no_fallback(true, &[]), Ok(false));
+}
+
+/// The fallback with no pass: eviction not allowed, cut 2 held and the
+/// driver having said nothing of a check to come, a write that the bound
+/// would hold goes past the bound instead (`BoundCheck::NoCheck`,
+/// `cache_past_bound` 1). With `no-fallback` it is held by the bound,
+/// through the timer's turns, and nothing goes past the bound. No pass
+/// runs here, planted or not, so `no-evict` changes none of it.
+/// `plants` planted first. True where the write went on.
+fn fallback_with_no_pass(plants: &[Plant]) -> Result<bool, String> {
+    let (_rig, mut store, _control) = committed(1451, 0);
+    plant_all(&mut store, plants)?;
+    super::cuts::group(&mut store, 10, 8, 80);
+    let share = image(&store) + COUNTED / 2;
+    set_share(&mut store, share);
+    store.clock_mut().expect("a cache volume").stop_unarmed();
+    let mut done = Vec::new();
+    store
+        .submit(Request {
+            id: RequestId(1),
+            op: write_op(6 * CHUNK + 64, 128, 0x66),
+        })
+        .expect("submitted");
+    for _ in 0..3 {
+        store.space_timer();
+        store.wait(&mut done, Duration::from_millis(5));
+    }
+    let gone_on = answered(&mut store, &mut done, 1);
+    let (f, e) = (store.space_figures(), store.evict_figures());
+    let want = if gone_on {
+        (None, 0, 1)
+    } else {
+        (Some(Hold::Bound), 1, 0)
+    };
+    if (f.hold, f.writes_held, e.past_bound) != want
+        || e.evicted != 0
+        || done.iter().any(|c| c.result.is_err())
+    {
+        return Err(format!("{f:?}, {e:?}, {done:?}"));
+    }
+    Ok(gone_on)
+}
+
+/// `serve --plant no-evict --plant no-fallback` (step 4c, the option
+/// given more than once): each plant does with the other what it does
+/// alone. No pass starts, whatever wakes it, and every chunk stays
+/// ([`no_evict`] with `no-fallback` planted too); the write of the
+/// fallback with no pass is held by the bound and nothing goes past it
+/// ([`fallback_with_no_pass`]), where `no-evict` alone lets it go past.
+///
+/// Mutant: either plant not planted (the second of a pair dropped).
+#[test]
+fn the_plants_no_evict_and_no_fallback_compose() {
+    use Plant::{NoEvict, NoFallback};
+    let on = no_evict(true, &[NoFallback]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(on, (0, 0, WRITTEN.collect::<Vec<_>>()));
+    assert_eq!(fallback_with_no_pass(&[]), Ok(true), "no plant");
+    assert_eq!(
+        fallback_with_no_pass(&[NoEvict]),
+        Ok(true),
+        "no-evict alone"
+    );
+    assert_eq!(
+        fallback_with_no_pass(&[NoFallback]),
+        Ok(false),
+        "no-fallback alone"
+    );
+    for plants in [[NoEvict, NoFallback], [NoFallback, NoEvict]] {
+        assert_eq!(fallback_with_no_pass(&plants), Ok(false), "{plants:?}");
+    }
+}
+
+/// `serve --plant no-fallback --plant punch-first` (step 4c, the option
+/// given more than once): each plant does with the other what it does
+/// alone. An eviction killed at its first punch loses a block
+/// ([`killed_at_first_punch`] with `no-fallback` planted too), and the
+/// write of the fallback is held by the bound, nothing past it
+/// ([`no_fallback`] and [`fallback_with_no_pass`] with `punch-first`
+/// planted too), where `punch-first` alone lets it go past.
+///
+/// Mutant: either plant not planted (the second of a pair dropped).
+#[test]
+fn the_plants_no_fallback_and_punch_first_compose() {
+    use Plant::{NoFallback, PunchFirst};
+    killed_at_first_punch(false, &[NoFallback]).unwrap_or_else(|e| panic!("off: {e}"));
+    let lost = killed_at_first_punch(true, &[NoFallback]).expect_err("punch-first changes nothing");
+    assert!(lost.contains("is not what it held"), "{lost}");
+    assert_eq!(
+        no_fallback(false, &[PunchFirst]),
+        Ok(true),
+        "punch-first alone"
+    );
+    assert_eq!(no_fallback(true, &[PunchFirst]), Ok(false));
+    assert_eq!(
+        fallback_with_no_pass(&[PunchFirst]),
+        Ok(true),
+        "punch-first alone"
+    );
+    assert_eq!(fallback_with_no_pass(&[PunchFirst, NoFallback]), Ok(false));
 }
 
 /// `serve --plant no-wake` (step 4c): a write held by the bound, with

@@ -144,8 +144,8 @@ use skyzfs_blk::Buf;
 use skyzfs_local::inplace::{BaseChange, CommittedCut, CutSlice, PendingCut};
 use skyzfs_upload::publish::{Found, Progress, Request, Snapshot};
 use skyzfs_upload::{
-    Answer, Control, EngineRemote, Landed, Local, Observed, Queued, Released, Remote, RemoteError,
-    Retired, Token, Uploadable,
+    Answer, CacheBase, Control, EngineRemote, Landed, Local, Observed, Queued, Released, Remote,
+    RemoteError, Retired, Token, Uploadable,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -672,6 +672,10 @@ impl<L: Local> Local for KillLocal<L> {
         self.inner.change_base(change).await
     }
 
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        self.inner.base_recorded().await
+    }
+
     async fn allow_eviction(&mut self, allowed: bool) {
         self.inner.allow_eviction(allowed).await
     }
@@ -1070,6 +1074,10 @@ impl<L: Local> Local for BaseLocal<L> {
         self.inner.change_base(change).await?;
         self.kill.changed(&change);
         Ok(())
+    }
+
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        self.inner.base_recorded().await
     }
 
     async fn allow_eviction(&mut self, allowed: bool) {

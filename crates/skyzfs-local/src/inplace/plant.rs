@@ -39,6 +39,13 @@
 //! by a bound, so they would change nothing. `hold-error` and `no-wake`
 //! are taken there: the free-space and ENOSPC holds, and a release's
 //! run of the held writes, are there with no bound.
+//!
+//! Each plant sets bits of its own, so that plants compose: `serve
+//! --plant` may be given more than once, and each plant then does what
+//! it does alone (`tests/evict.rs`, `the_plants_*_compose`). `skyzfsd`
+//! refuses the pairs where the second would change nothing: `hold-error`
+//! with `no-wake` (no write is ever held) and `no-evict` with
+//! `punch-first` (no eviction runs).
 
 use std::time::{Duration, Instant};
 

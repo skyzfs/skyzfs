@@ -31,6 +31,16 @@
 //! A fetch that ends with an error fails the reads that wait for its
 //! blocks, with that error; the volume goes on.
 //!
+//! A fill whose write of the image meets a full file system (ENOSPC)
+//! stops, and its fetch is passed through as a scrub's is (below): the
+//! blocks it did not write stay absent and unmarked, the content is kept
+//! in memory while a kernel's read waits for it, and those reads are
+//! answered from it. A read fails only if its fetch does, and the volume
+//! goes on (M3.8, the lead's ruling on the cache rig's ENOSPC run). A
+//! later read of the blocks fetches again, and fills them once there is
+//! room. The channel's reads are answered from the image only: one that
+//! waits for such a fill fails with ENOSPC's error, once.
+//!
 //! # A scrub passed through
 //!
 //! While the agent says a scrub of the pool runs
@@ -217,16 +227,18 @@ pub(crate) struct Cache<F> {
     /// through.
     scrub_until: Option<Instant>,
     /// The content of fetches that ended while a scrub was passed
-    /// through, kept, not stored, while a waiting read overlaps it.
+    /// through, or whose fill met ENOSPC, kept, not stored, while a
+    /// waiting read overlaps it.
     passed: Vec<Passed>,
     /// The pass-through's planted defects, for the tests.
     scrub_mutants: ScrubMutants,
 }
 
-/// Defects of a scrub's pass-through, for the tests that show each rule
-/// is tested (kept apart from [`super::Mutants`], whose bits are all
-/// taken, as [`super::evict::EvictMutants`] is). Planted by
-/// [`InPlace::plant_scrub`].
+/// Defects of the pass-through, a scrub's and a fill's at ENOSPC, for
+/// the tests that show each rule is tested (kept apart from
+/// [`super::Mutants`], whose bits are nearly all taken, as
+/// [`super::evict::EvictMutants`] is). Planted by
+/// [`InPlace::plant_scrub`]. Its bits are all taken.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ScrubMutants(pub(crate) u8);
 
@@ -252,6 +264,13 @@ impl ScrubMutants {
     /// through, so eviction may take a chunk only that content covers
     /// (M3.8, step 6b; #264's review, B1).
     pub(crate) const EVICTS_KEPT: u8 = 1 << 5;
+    /// A fill that meets ENOSPC fails its fetch's waiting reads with
+    /// ENOSPC's error (the kernel's EIO) instead of answering them from
+    /// the fetched content (M3.8; the cache rig's ENOSPC run).
+    pub(crate) const ENOSPC_FAILS_READS: u8 = 1 << 6;
+    /// A fill that meets ENOSPC marks its fetch's blocks present though
+    /// it stored none of them (M3.8).
+    pub(crate) const ENOSPC_MARKS: u8 = 1 << 7;
 
     pub(crate) fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -266,8 +285,13 @@ impl ScrubMutants {
 /// lost end nothing.
 pub const SCRUB_EXPIRES: Duration = Duration::from_secs(90);
 
+/// A fill's write of the image met a full file system (ENOSPC;
+/// [`InPlace::fill`]).
+struct NoRoom;
+
 /// A fetch's content kept for the reads that wait for it while a scrub
-/// is passed through ([module docs](self)).
+/// is passed through, or after its fill met ENOSPC ([module
+/// docs](self)).
 struct Passed {
     first: u64,
     count: u64,
@@ -473,7 +497,8 @@ impl<F> Cache<F> {
     /// eviction takes no chunk one covers, for its fill would write the
     /// base it was begun on into the blocks the eviction made absent
     /// (M3.8, step 4). The content of a fetch that ended while a scrub
-    /// was passed through, kept for the reads that wait for it, counts
+    /// was passed through, or whose fill met ENOSPC, kept for the reads
+    /// that wait for it, counts
     /// as a fetch under way: it holds the base it was begun on, and a
     /// read answered from it after its chunk's eviction would see that
     /// base where a write since may have been committed (step 6b).
@@ -804,9 +829,11 @@ impl<D: Dir> InPlace<D> {
             .collect()
     }
 
-    /// Take the fetches that have ended: fill their blocks, fail the
-    /// reads a failed one leaves without content, and run the reads
-    /// whose blocks are all present now.
+    /// Take the fetches that have ended: fill their blocks (or pass them
+    /// through: a scrub's, or a fill's that met ENOSPC), fail the reads
+    /// a failed one leaves without content, and run the reads whose
+    /// blocks are all present now, or answered by content passed
+    /// through.
     pub(super) fn take_fetches(&mut self) {
         let Some(cache) = &mut self.cache else {
             return;
@@ -840,9 +867,17 @@ impl<D: Dir> InPlace<D> {
                     Err(io::ErrorKind::InvalidData)
                 }
             });
+            // A fill that meets a full file system passes its fetch
+            // through as a scrub's is, and fails neither its reads nor
+            // the volume (M3.8). A fetch passed through writes nothing,
+            // so it never meets one.
             match data {
                 Ok(data) if self.passes_through(first, count) => self.pass(first, count, data),
-                Ok(data) => self.fill(first, count, &data),
+                Ok(data) => {
+                    if let Err(NoRoom) = self.fill(first, count, &data) {
+                        self.pass_at_enospc(first, count, data);
+                    }
+                }
                 Err(kind) => self.fail_reads(first, count, kind),
             }
         }
@@ -868,10 +903,48 @@ impl<D: Dir> InPlace<D> {
     /// scrub is passed through: nothing is written nor marked, and the
     /// content is kept only if a waiting read overlaps it.
     fn pass(&mut self, first: u64, count: u64, data: Buf) {
+        if let Some(cache) = &mut self.cache {
+            cache.figures.passed += count;
+        }
+        self.keep_passed(first, count, data);
+    }
+
+    /// The fill of the fetch of `first..first + count` met a full file
+    /// system (ENOSPC from its write of the image; [`InPlace::fill`]):
+    /// the fetch is passed through as a scrub's is ([`InPlace::pass`]),
+    /// the content kept, not stored, for the kernel's reads that wait
+    /// for it, which are answered from it as a scrub's are
+    /// ([`InPlace::answer_passed`]); the blocks the fill did not write
+    /// stay absent, and a later read of them fetches again. Neither the
+    /// reads nor the volume fail (M3.8, the lead's ruling on the cache
+    /// rig's ENOSPC run): a read fails only if its fetch does. Not
+    /// counted in `passed`, a scrub's figure. The channel's reads that
+    /// wait for the blocks are answered from the image only, so they
+    /// fail with ENOSPC's error, once, and a read asked again fetches
+    /// again.
+    fn pass_at_enospc(&mut self, first: u64, count: u64, data: Buf) {
+        let mutants = self.cache.as_ref().map(|cache| cache.scrub_mutants);
+        if mutants.is_some_and(|m| m.has(ScrubMutants::ENOSPC_FAILS_READS)) {
+            // The defect: the fetch fails as one that ended in an error.
+            self.fail_reads(first, count, io::ErrorKind::StorageFull);
+            return;
+        }
+        if mutants.is_some_and(|m| m.has(ScrubMutants::ENOSPC_MARKS)) {
+            // The defect: the blocks are marked present though the fill
+            // wrote none of them.
+            let _ = self.mark_present(first * BLOCK_SIZE, count * BLOCK_SIZE);
+            return;
+        }
+        self.fail_awaited(first, count, io::ErrorKind::StorageFull);
+        self.keep_passed(first, count, data);
+    }
+
+    /// Keep `data`, the content of the fetch of `first..first + count`
+    /// passed through, if a waiting read overlaps it.
+    fn keep_passed(&mut self, first: u64, count: u64, data: Buf) {
         let Some(cache) = &mut self.cache else {
             return;
         };
-        cache.figures.passed += count;
         let wanted = cache.reads.iter().any(|request| match &request.op {
             Op::Read { offset, buf } => {
                 let (from, n) = blocks(*offset, buf.len() as u64);
@@ -1029,22 +1102,11 @@ impl<D: Dir> InPlace<D> {
     /// #203's review), so a block that fails fails only the reads of
     /// it.
     fn fail_reads(&mut self, first: u64, count: u64, kind: io::ErrorKind) {
-        let overlap_only = self.mutants.has(Mutants::CACHE_FAIL_ON_WINDOW);
+        self.fail_awaited(first, count, kind);
+        let fails = self.fails(first, count);
         let Some(cache) = &mut self.cache else {
             return;
         };
-        let end = first + count;
-        let fails = |map: &PresentMap, from: u64, n: u64| {
-            let lo = from.max(first);
-            let hi = (from + n).min(end);
-            let within = overlap_only || (from <= first && end <= from + n);
-            within && lo < hi && !map.all_present(lo, hi - lo)
-        };
-        for read in &mut cache.awaited {
-            if read.failed.is_none() && fails(&cache.map, read.first, read.count) {
-                read.failed = Some(kind);
-            }
-        }
         let mut failed = Vec::new();
         let mut kept = VecDeque::new();
         for request in std::mem::take(&mut cache.reads) {
@@ -1068,15 +1130,55 @@ impl<D: Dir> InPlace<D> {
         }
     }
 
+    /// The channel's reads that a failed fetch of `first..first + count`
+    /// fails with `kind`, when they are asked again
+    /// ([`InPlace::fail_reads`]).
+    fn fail_awaited(&mut self, first: u64, count: u64, kind: io::ErrorKind) {
+        let fails = self.fails(first, count);
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        for read in &mut cache.awaited {
+            if read.failed.is_none() && fails(&cache.map, read.first, read.count) {
+                read.failed = Some(kind);
+            }
+        }
+    }
+
+    /// Whether a failed fetch of `first..first + count` fails a read of
+    /// blocks `from..from + n`, given the map
+    /// ([`InPlace::fail_reads`]).
+    fn fails(&self, first: u64, count: u64) -> impl Fn(&PresentMap, u64, u64) -> bool {
+        let overlap_only = self.mutants.has(Mutants::CACHE_FAIL_ON_WINDOW);
+        let end = first + count;
+        move |map: &PresentMap, from: u64, n: u64| {
+            let lo = from.max(first);
+            let hi = (from + n).min(end);
+            let within = overlap_only || (from <= first && end <= from + n);
+            within && lo < hi && !map.all_present(lo, hi - lo)
+        }
+    }
+
     /// Write the base's blocks `first..first + count`, `data`, into the
     /// image where they are still absent and no write on the threads is
     /// writing them, and mark them present.
-    fn fill(&mut self, first: u64, count: u64, data: &Buf) {
+    ///
+    /// A write of the image that returns ENOSPC stops the fill with
+    /// `Err(NoRoom)`: the blocks it did not fill stay absent, nothing of
+    /// them is marked, and the fetch is passed through
+    /// ([`InPlace::pass_at_enospc`]): its waiting reads are answered from
+    /// its content, and a later read of the blocks fetches again. A
+    /// full file system fails neither a read whose fetch succeeded nor
+    /// the volume (M3.8, the lead's rulings): a fill is no write of the
+    /// volume's, and there is nothing to hold and try again. Any other
+    /// error of the write, or of the map's pages, fails the volume as
+    /// before (`Ok`: the waiting reads then fail with it).
+    fn fill(&mut self, first: u64, count: u64, data: &Buf) -> Result<(), NoRoom> {
         if self.failed {
-            return;
+            return Ok(());
         }
         let Some(cache) = &self.cache else {
-            return;
+            return Ok(());
         };
         let runs: Vec<(u64, u64)> = if self.mutants.has(Mutants::CACHE_FILL_OVER_PRESENT) {
             vec![(first, count)]
@@ -1111,14 +1213,22 @@ impl<D: Dir> InPlace<D> {
                 } else {
                     self.home.write_at(at * BLOCK_SIZE, bytes)
                 };
+                if let Err(e) = &written {
+                    if super::space::is_enospc(e) && !self.mutants.has(Mutants::FILL_ENOSPC_FAILS) {
+                        // What the write left of itself, in blocks still
+                        // absent, is a change all the same.
+                        self.unsynced = true;
+                        return Err(NoRoom);
+                    }
+                }
                 if self.mutated(written).is_err() {
-                    return;
+                    return Ok(());
                 }
                 if self
                     .mark_present(at * BLOCK_SIZE, (to - at) * BLOCK_SIZE)
                     .is_err()
                 {
-                    return;
+                    return Ok(());
                 }
                 self.touch(
                     at * BLOCK_SIZE,
@@ -1131,6 +1241,7 @@ impl<D: Dir> InPlace<D> {
                 at = to;
             }
         }
+        Ok(())
     }
 
     /// Run, in order, the waiting reads whose blocks are all present and

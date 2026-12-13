@@ -14,7 +14,7 @@ use skyzfs_local::inplace::{BaseChange, Cut, CutSlice, InPlace, PRESENT_NAME};
 use skyzfs_local::sim::SimDisk;
 use skyzfs_upload::lease::Keeper;
 use skyzfs_upload::uploader::{State, Uploader};
-use skyzfs_upload::{CutsNow, Desk, Local, Queued, Released, Store, Uploadable};
+use skyzfs_upload::{CacheBase, CutsNow, Desk, Local, Queued, Released, Store, Uploadable};
 
 use common::*;
 
@@ -84,6 +84,50 @@ async fn a_cut_goes_up_through_the_desk_answered_on_the_stores_thread() {
     up.turn().await;
     assert_eq!(up.shown().state, State::Idle);
     assert_eq!(desk.answered(), answered);
+}
+
+/// The start check (M3.8) through the desk: a `cache` volume started
+/// with no cut held has its recorded base read on the store's thread,
+/// and its eviction allowed at the uploader's first step, where head is
+/// that base.
+///
+/// Plant: `Queued` that answers no recorded base (the trait's default),
+/// so that eviction is never allowed.
+#[tokio::test]
+async fn the_start_check_goes_through_the_desk() {
+    let fx = Fixture::cache(95).await;
+    let store = fx.start();
+    let base = fx.base.expect("a base");
+    assert!(store.held_cuts().is_empty());
+    assert_eq!(store.cache_eviction_allowed(), Some(false), "at the start");
+
+    let (wake, woken) = std::sync::mpsc::channel();
+    let desk = Desk::new(move || {
+        let _ = wake.send(());
+    });
+    let queue = queue_thread(Arc::clone(&desk), store, woken);
+    let mut queued = Queued::new(Arc::clone(&desk));
+    let recorded = queued.base_recorded().await.expect("a recorded base");
+    assert_eq!((recorded.base, recorded.pending), (base, None));
+
+    let refs = Arc::new(ObjectRefStore::new(fx.store.clone()));
+    let lease = Keeper::new(refs, fx.vol, "node-a", 30_000);
+    let mut remote = Some(fx.remote());
+    let make = move |_epoch| remote.take().expect("made once");
+    let mut up = Uploader::with_slices(queued, lease, make, 16);
+    for _ in 0..200 {
+        up.turn().await;
+        if up.shown().figures.eviction.is_some() {
+            break;
+        }
+    }
+    assert_eq!(up.shown().figures.eviction, Some(true));
+    assert_eq!(up.shown().state, State::Idle);
+
+    desk.close();
+    let store = queue.join().expect("the queue's thread");
+    assert_eq!(store.cache_eviction_allowed(), Some(true));
+    assert_eq!(store.cache_check_pending(), Some(true));
 }
 
 /// The queue's thread, counting its turns and timing the longest answer.
@@ -476,6 +520,7 @@ async fn a_closed_desk_answers_as_a_store_that_holds_nothing() {
     assert_eq!(after.release(1).await, Released::Gone);
     assert!(!after.name_committed(1, 7).await);
     assert!(after.abandon_all().await.is_empty());
+    assert!(after.base_recorded().await.is_none(), "no base recorded");
     let count = tokio::time::timeout(Duration::from_secs(5), desk.cuts_now()).await;
     assert_eq!(
         count,
@@ -995,6 +1040,7 @@ enum Heard {
     AbandonAll,
     BeginChangeBase(BaseChange),
     BaseChanged(bool),
+    BaseRecorded,
     AllowEviction(bool),
     CheckPending(bool),
     Cuts,
@@ -1012,6 +1058,12 @@ const OFFERED: Uploadable = Uploadable {
     base: None,
     cache: None,
     rewound: 4,
+};
+
+/// The base a [`Recording`] store records.
+const RECORDED: CacheBase = CacheBase {
+    base: ADVANCED,
+    pending: None,
 };
 
 /// A store that records each call it is asked, with what, and answers
@@ -1100,6 +1152,11 @@ impl Store for Recording {
         Some(Ok(()))
     }
 
+    fn base_recorded(&mut self) -> Option<CacheBase> {
+        self.heard.push(Heard::BaseRecorded);
+        Some(RECORDED)
+    }
+
     fn allow_eviction(&mut self, allowed: bool) {
         self.heard.push(Heard::AllowEviction(allowed));
     }
@@ -1120,7 +1177,9 @@ impl Store for Recording {
 ///
 /// Mutants: `answer_from`'s `CheckPending` or `AllowEviction` arm
 /// drops the call, or takes it to the other's method, or with the other
-/// word; any other call dropped, or taken to another method.
+/// word; `answer_from`'s `BaseRecorded` arm answers `None` without asking
+/// the store, or `Queued::base_recorded` is the trait's default (M3.8,
+/// the start check); any other call dropped, or taken to another method.
 #[tokio::test]
 async fn every_call_through_the_desk_reaches_its_method_of_the_store() {
     let desk = Desk::new(|| {});
@@ -1188,6 +1247,12 @@ async fn every_call_through_the_desk_reaches_its_method_of_the_store() {
         [Heard::BeginChangeBase(change), Heard::BaseChanged(false)]
     );
 
+    assert_eq!(
+        asked(&desk, &mut store, up.base_recorded()).await,
+        Some(RECORDED)
+    );
+    assert_eq!(store.heard(), [Heard::BaseRecorded]);
+
     for word in [true, false] {
         asked(&desk, &mut store, up.allow_eviction(word)).await;
         assert_eq!(
@@ -1198,7 +1263,7 @@ async fn every_call_through_the_desk_reaches_its_method_of_the_store() {
         asked(&desk, &mut store, up.check_pending(word)).await;
         assert_eq!(store.heard(), [Heard::CheckPending(word)], "pending {word}");
     }
-    assert_eq!(desk.answered(), 11, "each call answered once");
+    assert_eq!(desk.answered(), 12, "each call answered once");
 }
 
 /// The driver's word that a check is to come, and the eviction allowed,
