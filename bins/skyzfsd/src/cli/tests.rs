@@ -265,6 +265,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         read_ahead_kib: None,
         read_ahead_cap_mib: None,
         stop_limit_s: None,
+        hydrate: None,
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
         hooks: Hooks::default(),
@@ -472,6 +473,65 @@ fn serve_takes_a_read_ahead_in_range() {
     );
     assert!(USAGE.contains("[--read-ahead-kib N]"));
     assert!(HELP.contains("--read-ahead-kib"));
+}
+
+/// `serve --hydrate[=MIB]` (M3.7): bare, the store's rate, 32 MiB a
+/// second; with a value, 1 to 4096 MiB a second, given inline only (a
+/// word after a bare `--hydrate` is no value of it); in bytes a second.
+/// The usage and the help name it.
+///
+/// Mutants: the rate kept in MiB; the bare default 0; the range's ends
+/// off by one; `--hydrate N` taken as its value.
+#[test]
+fn serve_takes_hydrate_bare_or_with_a_rate_in_range() {
+    assert_eq!(serve("serve --dir /v/a").hydrate, None);
+    assert_eq!(serve("serve --dir /v/a --hydrate").hydrate, Some(32 << 20));
+    for mib in [1u64, 32, 100, 4096] {
+        assert_eq!(
+            serve(&format!("serve --dir /v/a --hydrate={mib}")).hydrate,
+            Some(mib << 20),
+            "{mib}"
+        );
+    }
+    for mib in ["0", "4097", "x", "-1", "1.5"] {
+        assert!(
+            matches!(
+                plain(&format!("serve --dir /v/a --hydrate={mib}")),
+                Err(UsageError::Value(name, _)) if name == "--hydrate"
+            ),
+            "{mib}"
+        );
+    }
+    assert!(plain("serve --dir /v/a --hydrate 64").is_err());
+    assert_eq!(
+        plain("serve --dir /v/a --hydrate --hydrate=2"),
+        Err(UsageError::Twice("--hydrate".into()))
+    );
+    assert_eq!(
+        (MIN_HYDRATE_MIB, DEFAULT_HYDRATE_MIB, MAX_HYDRATE_MIB),
+        (1, 32, 4096)
+    );
+    assert_eq!(
+        DEFAULT_HYDRATE_MIB << 20,
+        skyzfs_local::inplace::DEFAULT_HYDRATE_RATE
+    );
+    // Taken with --serve-without-upload: it reads, and uploads nothing.
+    let both = serve("serve --dir /v/a --hydrate=8 --serve-without-upload");
+    assert_eq!(
+        (both.hydrate, both.serve_without_upload),
+        (Some(8 << 20), true)
+    );
+    assert!(USAGE.contains("[--hydrate[=MIB]]"));
+    let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+    for said in [
+        "--hydrate[=MIB] hydrates a cache volume in the background and promotes it",
+        "(1 to 4096, 32 unless given)",
+        "Eviction is off while it hydrates",
+        "the volume file is rewritten to say complete",
+        "--hydrate is taken there and does nothing",
+    ] {
+        assert!(help.contains(said), "{said}");
+    }
 }
 
 /// `serve --read-ahead-cap-mib N` (M3.8, step 7): the cap on a `cache`

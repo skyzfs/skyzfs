@@ -11,7 +11,7 @@
 //!                [--queues 1] [--depth N] [--io-threads N] [--hold-cuts]
 //!                [--intent-region-mib N] [--no-intent-header-sync]
 //!                [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-//!                [--read-ahead-kib N] [--stop-limit-s N]
+//!                [--read-ahead-kib N] [--stop-limit-s N] [--hydrate[=MIB]]
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
 //! skyzfsd status --dir DIR [--run-dir DIR]
 //! skyzfsd help
@@ -126,6 +126,13 @@ pub const MIN_READ_AHEAD_CAP_MIB: u64 = 1;
 /// the read-ahead could hold before it had a cap (about 3 x the largest
 /// depth x the largest window, 12 GiB).
 pub const MAX_READ_AHEAD_CAP_MIB: u64 = 16 << 10;
+/// The least rate `--hydrate=MIB` takes: 1 MiB of blocks a second.
+pub const MIN_HYDRATE_MIB: u64 = 1;
+/// The largest rate `--hydrate=MIB` takes: 4 GiB of blocks a second.
+pub const MAX_HYDRATE_MIB: u64 = 4096;
+/// The rate of a bare `--hydrate`: the store's, 32 MiB a second
+/// (`skyzfs_local::inplace::DEFAULT_HYDRATE_RATE`).
+pub const DEFAULT_HYDRATE_MIB: u64 = skyzfs_local::inplace::DEFAULT_HYDRATE_RATE >> 20;
 /// The cap on a `cache` volume's read-ahead under way unless
 /// `--read-ahead-cap-mib` is given: the store's, 256 MiB (the lead's
 /// ruling on the review of #240).
@@ -161,7 +168,7 @@ pub const USAGE: &str = "usage:
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                  [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
-                 [--kernel-has-async-delete]
+                 [--hydrate[=MIB]] [--kernel-has-async-delete]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
@@ -392,7 +399,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                 [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
-                [--kernel-has-async-delete]
+                [--hydrate[=MIB]] [--kernel-has-async-delete]
       Serve the volume until SIGTERM. When the device serves, one line
       is printed: ready /dev/ublkbN.
       If another instance holds the volume, serve tries again for 2 s
@@ -522,6 +529,24 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       (no_descent). --read-ahead-kib and --read-ahead-cap-mib are
       refused (status 1) for a volume that is not a cache volume, and a cache volume with no
       file remote is refused (status 1).
+      --hydrate[=MIB] hydrates a cache volume in the background and
+      promotes it: the blocks it does not hold are read from object
+      storage in order, at MIB MiB a second at most (1 to 4096, 32
+      unless given), below the reads and writes of the device: nothing
+      is asked while a read waits for storage or a write is held, nor
+      while the file system's free bytes are under the reserve and a
+      headroom (the reserve again, at least 64 MiB). A write to a block
+      keeps its data: what the walk reads never goes over it. Eviction
+      is off while it hydrates. Once every block is held, the volume
+      file is rewritten to say complete (a new file, synced, renamed,
+      the directory synced), then the present map is removed: from the
+      next start the volume is a complete volume, and nothing is
+      fetched or evicted from then on. status shows it (cache_hydrate:
+      idle, running, held, waiting while storage is out of reach,
+      promoted, stopped). A complete volume has nothing to hydrate:
+      --hydrate is taken there and does nothing. A bounded cache volume
+      whose bound cannot hold every block is refused (status 1). It is
+      taken with --serve-without-upload: it reads, and uploads nothing.
 
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
       Delete the volume's device if no server serves it. It never stops
@@ -944,6 +969,13 @@ pub struct Serve {
     /// store holds, in seconds, where given ([`MIN_STOP_LIMIT_S`] to
     /// [`MAX_STOP_LIMIT_S`]; [`DEFAULT_STOP_LIMIT_S`] otherwise).
     pub stop_limit_s: Option<u64>,
+    /// `--hydrate[=MIB]`: hydrate a `cache` volume in the background and
+    /// promote it once every block is local (M3.7,
+    /// `skyzfs_local::inplace`'s `hydrate.rs`), at so many bytes of
+    /// blocks a second ([`MIN_HYDRATE_MIB`] to [`MAX_HYDRATE_MIB`] MiB;
+    /// [`DEFAULT_HYDRATE_MIB`] bare). `None`: not asked for. Taken on a
+    /// `complete` volume, where it does nothing.
+    pub hydrate: Option<u64>,
     /// Run although the memory cannot be locked. For tests.
     pub allow_unlocked_memory: bool,
     /// Take a volume directory on any file system. For tests.
@@ -1378,6 +1410,7 @@ const SERVE: &[Opt] = &[
     opt("--read-ahead-kib", true, false),
     opt("--read-ahead-cap-mib", true, false),
     opt("--stop-limit-s", true, false),
+    flag_with_value("--hydrate"),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
     opt("--fail-log-after", true, true),
@@ -1701,6 +1734,26 @@ fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
     Ok(plants)
 }
 
+/// `--hydrate[=MIB]`: bare, [`DEFAULT_HYDRATE_MIB`]; with a value, a
+/// whole number of MiB a second, [`MIN_HYDRATE_MIB`] to
+/// [`MAX_HYDRATE_MIB`]. In bytes a second; `None` not given.
+fn hydrate_of(given: &Given) -> Result<Option<u64>, UsageError> {
+    let Some(text) = given.get("--hydrate") else {
+        return Ok(None);
+    };
+    if text.is_empty() {
+        return Ok(Some(DEFAULT_HYDRATE_MIB << 20));
+    }
+    let mib = number("--hydrate", text)?;
+    if !(MIN_HYDRATE_MIB..=MAX_HYDRATE_MIB).contains(&mib) {
+        return Err(UsageError::Value(
+            "--hydrate".into(),
+            "MiB a second, 1 to 4096",
+        ));
+    }
+    Ok(Some(mib << 20))
+}
+
 /// `--endpoint --bucket --volume`: all three or none.
 fn remote(given: &Given) -> Result<Option<Remote>, UsageError> {
     match (
@@ -1984,6 +2037,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             if stop_limit_s.is_some_and(|s| !(MIN_STOP_LIMIT_S..=MAX_STOP_LIMIT_S).contains(&s)) {
                 return Err(UsageError::Value("--stop-limit-s".into(), "out of range"));
             }
+            let hydrate = hydrate_of(&given)?;
             Ok(Command::Serve(Serve {
                 dir,
                 run_dir,
@@ -2004,6 +2058,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 read_ahead_kib,
                 read_ahead_cap_mib,
                 stop_limit_s,
+                hydrate,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),
                 hooks: Hooks {
