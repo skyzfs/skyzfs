@@ -416,6 +416,12 @@ pub fn status(volume: &Volume, control: &mut dyn Control, now: &Now) -> Output {
 /// still holds it under its number; with 1 the device was left as it
 /// is because whose it is cannot be told; with 5 nothing was done.
 ///
+/// After 6 the attachment record stays, naming the number the held
+/// device keeps (Q8): `rebase` refuses with 5 while a device stands
+/// under it, and a detach again while it is held says 1 (no server and
+/// no note). The detach that finds no device under the number says 0
+/// and removes the record.
+///
 /// The driver's delete does not wait, so "still held" is said only of
 /// a device that is still there 5 s after the delete
 /// ([`GONE_RETRIES`]): a detach of a held device takes that much

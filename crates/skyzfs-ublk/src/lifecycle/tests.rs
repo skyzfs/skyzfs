@@ -1714,7 +1714,12 @@ fn detach_says_held_only_of_a_device_that_stays(mutants: u32) -> Result<(), Stri
                 check(world.devices.is_empty(), &format!("{what}: gone"))?;
             }
             check(world.notes.is_empty(), "the note is gone")?;
-            check(world.attachment.is_none(), "the record is gone")?;
+            // The record goes with a device that is gone; a held one
+            // keeps its number, and the record that names it (Q8).
+            check(
+                world.attachment.is_some() == (going == Going::Held),
+                &format!("{what}: the record kept only while held"),
+            )?;
             // The kernel's features, then the note, one delete, the looks,
             // the record last.
             let mut want = vec![
@@ -1727,7 +1732,9 @@ fn detach_says_held_only_of_a_device_that_stays(mutants: u32) -> Result<(), Stri
             for _ in 0..looks {
                 want.extend([Event::Pause, Event::Info(4)]);
             }
-            want.push(Event::RemoveAttachment);
+            if going != Going::Held {
+                want.push(Event::RemoveAttachment);
+            }
             check(
                 world.events == want,
                 &format!("{what}: the steps were {:?}", world.events),
@@ -1741,10 +1748,94 @@ fn detach_says_held_only_of_a_device_that_stays(mutants: u32) -> Result<(), Stri
 fn detach_deletes_this_volumes_unserved_device_without_waiting_and_says_if_it_is_held() {
     holds(
         detach_says_held_only_of_a_device_that_stays,
-        &[(
-            "held decided by the first look after the delete",
-            Mutants::HELD_AT_FIRST_LOOK,
-        )],
+        &[
+            (
+                "held decided by the first look after the delete",
+                Mutants::HELD_AT_FIRST_LOOK,
+            ),
+            (
+                "the record of a held device removed",
+                Mutants::HELD_RECORD_REMOVED,
+            ),
+        ],
+    );
+}
+
+/// After a detach that says held (`skyzfsd detach`'s exit 6) the
+/// record stays, so the device is still found under the recorded
+/// number (what `skyzfsd rebase` refuses on, Q8). A second detach
+/// while it is held says so and leaves the record; once the holder
+/// lets go, a detach finds nothing and removes the record, and nothing
+/// is found under it. Mutants: the record of the held device removed at
+/// its detach (nothing found, as before Q8's fix); the record of a gone
+/// device kept.
+fn a_held_device_keeps_its_record_until_it_is_gone(mutants: u32) -> Result<(), String> {
+    let mut world = World::new().attached(4, DeviceState::Waiting, EARLIER);
+    world.held.push(4);
+    let (mut control, mut records, shared) = fakes(world);
+    let detach_once = |control: &mut Fake, records: &mut Fake| {
+        detach_with(
+            control,
+            records,
+            &mut Fake(shared.clone()),
+            (3, GONE, false),
+            Mutants(mutants),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let detached = detach_once(&mut control, &mut records)?;
+    check(
+        detached == Detached::DeletedHeld(4),
+        &format!("first: {detached:?}"),
+    )?;
+    let located = locate(&mut control, &mut records).map_err(|e| e.to_string())?;
+    check(
+        matches!(located, Some(l) if l.number == 4 && l.state == DeviceState::Dead),
+        &format!("the held device is found under the record: {located:?}"),
+    )?;
+    // Held still: whose it is cannot be told, and nothing is done.
+    let detached = detach_once(&mut control, &mut records)?;
+    check(
+        detached == Detached::DeadNoNote(4),
+        &format!("again while held: {detached:?}"),
+    )?;
+    check(
+        shared.borrow().attachment.is_some(),
+        "the record stays while held",
+    )?;
+    // The holder lets go: the device is gone.
+    {
+        let mut w = shared.borrow_mut();
+        w.held.clear();
+        w.devices.remove(&4);
+    }
+    let detached = detach_once(&mut control, &mut records)?;
+    check(
+        detached == Detached::Nothing,
+        &format!("once gone: {detached:?}"),
+    )?;
+    check(
+        shared.borrow().attachment.is_none(),
+        "the record is gone with the device",
+    )?;
+    let located = locate(&mut control, &mut records).map_err(|e| e.to_string())?;
+    check(located.is_none(), &format!("nothing is found: {located:?}"))
+}
+
+#[test]
+fn a_detach_that_says_held_keeps_the_record_until_the_device_is_gone() {
+    holds(
+        a_held_device_keeps_its_record_until_it_is_gone,
+        &[
+            (
+                "the record of a held device removed",
+                Mutants::HELD_RECORD_REMOVED,
+            ),
+            (
+                "the record of a gone device kept",
+                Mutants::GONE_RECORD_KEPT,
+            ),
+        ],
     );
 }
 
@@ -1862,7 +1953,10 @@ fn detach_is_not_held_by_another_volumes_device(mutants: u32) -> Result<(), Stri
                 == 1,
             &format!("{what}: one delete"),
         )?;
-        check(world.attachment.is_none(), "the record is gone")?;
+        check(
+            world.attachment.is_some() == stays,
+            &format!("{what}: the record kept only while held"),
+        )?;
     }
     Ok(())
 }
