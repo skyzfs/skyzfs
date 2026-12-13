@@ -56,7 +56,10 @@ The pins (EXPECTED, in order; each a function below):
   no cut held, and every present block one this serve fetched since its
   start, cache_present_blocks = cache_filled, with cache_used_image N3's
   count of them: between the larger of their bytes and 256 KiB per slot
-  used, and the sum of both. The notes say cache_used is 0; it is not on
+  used, and the most the count gives these blocks in these slots (the
+  blocks packed 256 to a chunk: full chunks at 1 MiB, one with the rest
+  at its bytes or 256 KiB, the others at 256 KiB; more blocks than 256
+  per slot is FAILED). The notes say cache_used is 0; it is not on
   a kernel, as udev's probe reads the device as it is added and each
   block it reads is fetched from the base (640 blocks in run 49071575213),
   so the pin holds that nothing present is of the dropped history.
@@ -117,6 +120,8 @@ MIB = 1 << 20
 BLOCK = 4096
 # bound.rs's CHUNK_COUNTED: the least a chunk with a slot counts in N3's count of the image.
 CHUNK_COUNTED = 256 << 10
+# present.rs's CHUNK_BLOCKS: the blocks of a chunk, the most a slot holds present.
+CHUNK_BLOCKS = 256
 # The image's allocated bytes after the punch, at most; before, at least.
 NEAR_ZERO = MIB
 BEFORE_MIN = 4 * MIB
@@ -619,10 +624,19 @@ def judge_used_zero(f, x):
         return key, 'ERROR', f'no cache_slots_used in the status: {what}'
     if st.get('cuts_held') != '0' or present is None or present != filled:
         return key, 'FAILED', f'at the start after the discard, something present was not fetched since: {what}'
-    # N3's count (present.rs slot_count): each chunk with a slot counts its
-    # present bytes and at least CHUNK_COUNTED, so the image's count is
-    # between both lower terms and their sum.
-    low, high = max(present * BLOCK, slots * CHUNK_COUNTED), present * BLOCK + slots * CHUNK_COUNTED
+    # N3's count (present.rs slot_count): each chunk with a slot counts
+    # max(its present blocks x BLOCK, CHUNK_COUNTED), and a slot holds at
+    # most CHUNK_BLOCKS present. The least is the larger of the present
+    # bytes and CHUNK_COUNTED per slot. The sum of a convex term is at its
+    # most with the blocks packed into as few chunks as can hold them: full
+    # chunks, one with the rest, the others empty at CHUNK_COUNTED each.
+    if present > slots * CHUNK_BLOCKS:
+        return key, 'FAILED', (f'{present} present blocks do not fit in {slots} chunks of {CHUNK_BLOCKS} '
+                               f'blocks: {what}')
+    full, rest = divmod(present, CHUNK_BLOCKS)
+    least = CHUNK_COUNTED // BLOCK
+    low = max(present * BLOCK, slots * CHUNK_COUNTED)
+    high = (slots * least + full * (CHUNK_BLOCKS - least) + max(0, rest - least)) * BLOCK
     if used is None or not low <= used <= high:
         return key, 'FAILED', (f'cache_used_image {st.get("cache_used_image")} is not the count of {present} '
                                f'present blocks in {slots} chunks ({low} to {high}): {what}')

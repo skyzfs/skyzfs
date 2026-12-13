@@ -544,6 +544,13 @@ class Discard(Base):
                                        cache_filled=16, cache_slots_used=1))
         self.assertPin('ca_used_zero', 'FAILED', 1)
 
+    def test_a_chunk_counted_twice_fails(self):
+        """Codex's P3 (r4903110300): one slot with 64 blocks counts exactly 256 KiB. A daemon that charges
+        the chunk twice (its bytes plus the minimum, 512 KiB) gave the old upper bound, the sum, and passed."""
+        self.c.w('a-start.txt', status(cuts_held=0, writes=0, cache_used_image=2 * (256 << 10),
+                                       cache_present_blocks=64, cache_filled=64, cache_slots_used=1))
+        self.assertPin('ca_used_zero', 'FAILED', 1)
+
     def test_no_slots_count_is_not_reached(self):
         self.c.w('b-start.txt', status(cuts_held=0, writes=0, cache_used_image=0, cache_present_blocks=0,
                                        cache_filled=0))
