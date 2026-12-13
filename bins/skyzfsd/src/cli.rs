@@ -212,7 +212,8 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  (--plant again for more than one, each name once; three pairs are refused)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]
   skyzfsd demote ... [--kill-at-demote token|map|synced|new|rename|sync]
-                 [--plant demote-switch-first|demote-block-absent|demote-named-taken]...";
+                 [--plant demote-switch-first|demote-block-absent|demote-named-taken]...
+                 (--plant again for more than one, each name once)";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.

@@ -1388,6 +1388,43 @@ fn the_same_plant_twice_is_refused() {
     );
 }
 
+/// `demote` refuses the same plant twice as `serve` does (a usage error,
+/// exit 2), naming it, inline or not, next to each other or not; two
+/// different plants are taken.
+///
+/// Mutants: the refusal of the same value removed; `--plant` of
+/// `demote` taken once only (refused as `Twice`, without the name).
+#[test]
+fn demote_refuses_the_same_plant_twice() {
+    use skyzfs_local::inplace::demote::Plant;
+    for plant in Plant::ALL {
+        let name = plant.name();
+        let other = Plant::ALL
+            .into_iter()
+            .find(|&o| o != plant)
+            .expect("another plant")
+            .name();
+        for line in [
+            format!("demote --dir /v/a --plant {name} --plant {name}"),
+            format!("demote --dir /v/a --plant={name} --plant {name}"),
+            format!("demote --dir /v/a --plant {name} --plant {other} --plant={name}"),
+        ] {
+            let got = hooked(&line);
+            assert_eq!(
+                got,
+                Err(UsageError::TwiceWith("--plant".into(), name.into())),
+                "{line}"
+            );
+            let said = got.expect_err(&line).to_string();
+            assert_eq!(said, format!("--plant {name}: given more than once"));
+        }
+        assert!(matches!(
+            hooked(&format!("demote --dir /v/a --plant {name} --plant {other}")),
+            Ok(Command::Demote(_))
+        ));
+    }
+}
+
 /// The pairs of [`REFUSED_PLANTS`] are refused together, in either
 /// order and with a third plant, naming both and why: `hold-error` with
 /// `no-wake` (no write is ever held for `no-wake` to leave to the
