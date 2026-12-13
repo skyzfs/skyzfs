@@ -707,7 +707,7 @@ impl Mutants {
 
 /// More defects, for the tests, beyond [`Mutants`], whose 128 bits are
 /// all taken (M3.9's preparation and after). Planted by
-/// [`InPlace::plant_more`].
+/// [`InPlace::plant_more`], or [`Opened::plant_more`] for the start's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MoreMutants(pub(crate) u32);
 
@@ -735,6 +735,12 @@ impl MoreMutants {
     /// The fetches under way leave out hydration's walk's own, in their
     /// bytes and in the most at once.
     pub(crate) const FETCHING_LEAVES_OUT_THE_WALK: u32 = 1 << 6;
+    /// The start in another boot deallocates the dropped blocks a block
+    /// at a time, 4 KiB, whatever the volume's write unit: a part of a
+    /// unit is punched, and the layers below rewrite the rest of it, a
+    /// firm block's included. Planted by [`Opened::plant_more`], since
+    /// the take-up is in the start.
+    pub(crate) const TAKE_UP_PUNCHES_PARTIAL_UNITS: u32 = 1 << 7;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -1521,6 +1527,7 @@ impl<D: Dir> InPlace<D> {
                 start.read_ahead,
                 start.read_ahead_cap,
                 start.bound,
+                start.write_unit,
             ));
             store
                 .take_up_marks(start.boot)

@@ -1880,6 +1880,215 @@ fn a_start_in_another_boot_deallocates_the_blocks_it_drops() {
     }
 }
 
+/// A `cache` volume of 2 MiB on a system whose page is `page` bytes:
+/// the disk's write unit, the page and the volume's write unit; the
+/// file system's blocks are 4 KiB (the page-size audit, M3.9's
+/// preparation).
+fn cache_disk_at(seed: u64, page: u64) -> SimDisk {
+    let disk = SimDisk::new(seed);
+    disk.set_write_unit(page);
+    disk.set_page_size(page);
+    disk.set_block_size(Some(4096));
+    let config = VolumeConfig {
+        volume: *b"a cache volume..",
+        size_mib: 2,
+        base: Base::Empty,
+        write_unit: u32::try_from(page).expect("a unit"),
+    };
+    create_cache(&disk, &config, COMMIT).expect("a cache volume");
+    disk
+}
+
+/// [`start_cache`] with `more` planted for the start, acknowledging a
+/// failure where the start without refuses.
+fn start_cache_planted(
+    disk: &SimDisk,
+    boot: [u8; 16],
+    more: u32,
+) -> Result<(InPlace<SimDisk>, FakeControl), String> {
+    start_cache_planted_io(disk, boot, more, IoMode::default())
+}
+
+/// [`start_cache_planted`] with I/O `io`.
+fn start_cache_planted_io(
+    disk: &SimDisk,
+    boot: [u8; 16],
+    more: u32,
+    io: IoMode,
+) -> Result<(InPlace<SimDisk>, FakeControl), String> {
+    let once = |acknowledge: bool| {
+        let options = OpenOptions {
+            acknowledge_failure: acknowledge,
+            io,
+            read_ahead: Some(BLOCK),
+            ..OpenOptions::default()
+        };
+        let lock = lock(disk).map_err(|e| e.to_string())?;
+        let mut opened = Opened::open_with(disk.clone(), lock, options, Mutants(0))
+            .map_err(|(e, _)| e.to_string())?;
+        opened.plant_more(more);
+        let (fetch, control) = FakeFetch::new(base());
+        opened.serve_cache(Box::new(fetch), boot);
+        let store = opened
+            .start_with(None, Mutants(0))
+            .map_err(|e| e.to_string())?;
+        Ok((store, control))
+    };
+    once(false).or_else(|_: String| once(true))
+}
+
+/// The page-size audit (M3.9's preparation): on a system of 16 or
+/// 64 KiB pages, a start in another boot deallocates the dropped blocks
+/// in whole write units only. Block 40 is written and flushed, firm;
+/// block 41, in the same unit, and blocks 48 to 63, a whole unit of
+/// either size, are written with no flush, and kept as the power goes,
+/// their marks tentative. The start in a later boot is cut short by a
+/// power cut that leaves garbage where a write was not synced, after
+/// each of its first writes, and once not at all: the start after it
+/// reads block 40 as written, 41 and 48 as the base. A whole start
+/// deallocates the 16 blocks, 64 KiB, and leaves block 41's unit.
+///
+/// Mutant: the deallocation a block at a time, 4 KiB put back
+/// ([`MoreMutants::TAKE_UP_PUNCHES_PARTIAL_UNITS`]): block 41 punched
+/// alone, its unit rewritten below, and block 40 garbage after a cut.
+fn take_up_in_units(page: u64, more: u32) -> Result<(), String> {
+    let range = |first: u64, count: u64, byte: u8| Op::Write {
+        offset: first * BLOCK,
+        data: Buf::filled(count as usize, byte),
+    };
+    for halt in (0..8).map(Some).chain([None]) {
+        for seed in 0..8 {
+            let at = format!("page {page}, seed {seed}, halt {halt:?}");
+            let disk = cache_disk_at(300 + seed, page);
+            let (mut store, _control) = start_cache_planted(&disk, BOOT, more)?;
+            write(&mut store, 40, 0x40).map_err(|e| format!("{at}: {e:?}"))?;
+            if run(&mut store, 10, Op::Flush).result.is_err() {
+                return Err(format!("{at}: the flush"));
+            }
+            write(&mut store, 41, 0x41).map_err(|e| format!("{at}: {e:?}"))?;
+            if run(&mut store, 11, range(48, 16, 0x48)).result.is_err() {
+                return Err(format!("{at}: the write of 48 to 63"));
+            }
+            drop(store);
+            disk.power_cut(crate::sim::KeepAll);
+            let before = disk.stats().deallocated;
+            if let Some(halt) = halt {
+                disk.halt_after(halt);
+            }
+            let started = start_cache_planted(&disk, LATER, more);
+            if halt.is_none() {
+                let (store, _control) = started.map_err(|e| format!("{at}: {e}"))?;
+                if store.cache_figures().map(|f| f.taken_up) != Some(TakenUp::OtherBoot(17)) {
+                    return Err(format!("{at}: taken up {:?}", store.cache_figures()));
+                }
+                let deallocated = disk.stats().deallocated - before;
+                if deallocated != 16 * BLOCK {
+                    return Err(format!("{at}: {deallocated} bytes deallocated"));
+                }
+            } else {
+                drop(started);
+            }
+            disk.power_cut(SeededCut::with_garbage(seed));
+            let (mut store, _control) = start_cache_planted(&disk, THIRD, more)?;
+            let got = content(&mut store, 40).map_err(|e| format!("{at}: {e:?}"))?;
+            if got != vec![0x40; BLOCK_USIZE] {
+                return Err(format!("{at}: block 40 lost what was written"));
+            }
+            for block in [41, 48, 63] {
+                if content(&mut store, block).map_err(|e| format!("{at}: {e:?}"))? != base_of(block)
+                {
+                    return Err(format!("{at}: block {block} is not the base"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The page-size audit (M3.9's preparation): on a system of 16 or
+/// 64 KiB pages, a `cache` volume's fills, writes and flushes keep what
+/// was promised across a power cut that leaves garbage where nothing
+/// was synced. Block 40 is written and flushed; block 41, in its unit,
+/// is filled by a read; block 42 is written, block 43 filled, and the
+/// power cut before or after a flush: after it, 40 to 43 read as
+/// written or as the base, 40 always as written, and 42 as written
+/// where the flush was answered. It rests on direct I/O, as a
+/// `complete` volume's durability does on large pages (decision D6).
+///
+/// Mutant: the I/O through the page cache, which the store does only
+/// in tests: a fill's write rewrites its page, block 40's bytes with
+/// it, and a cut with garbage reaches them.
+fn cache_on_large_pages(page: u64, seed: u64, flushed: bool, io: IoMode) -> Result<(), String> {
+    let at = format!("page {page}, seed {seed}, flushed {flushed}");
+    let disk = cache_disk_at(400 + seed, page);
+    let (mut store, _control) = start_cache_planted_io(&disk, BOOT, 0, io)?;
+    write(&mut store, 40, 0x40).map_err(|e| format!("{at}: {e:?}"))?;
+    if run(&mut store, 10, Op::Flush).result.is_err() {
+        return Err(format!("{at}: the flush"));
+    }
+    if content(&mut store, 41).map_err(|e| format!("{at}: {e:?}"))? != base_of(41) {
+        return Err(format!("{at}: the fill of 41"));
+    }
+    write(&mut store, 42, 0x42).map_err(|e| format!("{at}: {e:?}"))?;
+    if content(&mut store, 43).map_err(|e| format!("{at}: {e:?}"))? != base_of(43) {
+        return Err(format!("{at}: the fill of 43"));
+    }
+    if flushed && run(&mut store, 11, Op::Flush).result.is_err() {
+        return Err(format!("{at}: the second flush"));
+    }
+    drop(store);
+    disk.power_cut(SeededCut::with_garbage(seed));
+    let (mut store, _control) = start_cache_planted_io(&disk, LATER, 0, io)?;
+    for (block, written) in [(40, Some(0x40)), (41, None), (42, Some(0x42)), (43, None)] {
+        let got = content(&mut store, block).map_err(|e| format!("{at}: {e:?}"))?;
+        let base = base_of(block);
+        let ok = match written {
+            Some(byte) if block == 40 || flushed => got == vec![byte; BLOCK_USIZE],
+            Some(byte) => got == vec![byte; BLOCK_USIZE] || got == base,
+            None => got == base,
+        };
+        if !ok {
+            return Err(format!(
+                "{at}: block {block} is neither written nor the base"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cache_volume_on_large_pages_keeps_what_was_flushed() {
+    for page in [16 << 10, 64 << 10] {
+        let mut caught = Vec::new();
+        for seed in 0..24 {
+            for flushed in [false, true] {
+                for io in [IoMode::default(), OTHER_IO[0], OTHER_IO[1]] {
+                    cache_on_large_pages(page, seed, flushed, io)
+                        .unwrap_or_else(|e| panic!("{io:?}: {e}"));
+                }
+                let buffered = cache_on_large_pages(page, seed, flushed, OTHER_IO[2]);
+                caught.extend(buffered.err());
+            }
+        }
+        // Through the page cache the map's own pages can be lost too,
+        // and the start refuses; block 40 lost is the one asked for.
+        assert!(
+            caught.iter().any(|said| said.contains("block 40")),
+            "page {page}: the page cache not caught: {caught:?}"
+        );
+    }
+}
+
+#[test]
+fn a_start_in_another_boot_deallocates_whole_write_units_only() {
+    for page in [16 << 10, 64 << 10] {
+        take_up_in_units(page, 0).unwrap_or_else(|e| panic!("{e}"));
+        let said = take_up_in_units(page, MoreMutants::TAKE_UP_PUNCHES_PARTIAL_UNITS)
+            .expect_err("the mutant caught");
+        assert!(said.contains("block 40 lost"), "page {page}: {said}");
+    }
+}
+
 /// A block is marked present only after its write has returned: a
 /// death between the two leaves the block absent, and the start in the
 /// same boot, which trusts the tentative marks, reads the base there.

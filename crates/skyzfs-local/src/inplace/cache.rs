@@ -110,7 +110,9 @@
 //! image the marks are taken up in this boot
 //! ([`super::present::PresentMap::take_up`]): in another boot than the
 //! one that wrote them, the tentative ones are dropped and their blocks
-//! deallocated where the file system can, which that sync then covers.
+//! deallocated where the file system can, in whole write units only
+//! (a block that shares its unit with one kept stays allocated), which
+//! that sync then covers.
 //! Once it has succeeded, in the boot that wrote them, the tentative
 //! marks' blocks are durable and the marks are made firm. The map is
 //! then written and synced before the store serves, in two steps: the
@@ -156,6 +158,8 @@ pub(crate) struct CacheStart<F> {
     pub(crate) read_ahead_cap: u64,
     /// The bound the volume file records (M3.8); `None`: unbounded.
     pub(crate) bound: Option<crate::volume::Bound>,
+    /// The volume's write unit, in bytes ([`crate::volume::Volume::write_unit`]).
+    pub(crate) write_unit: u64,
 }
 
 /// The channel's reads kept waiting for absent blocks, at most.
@@ -176,6 +180,10 @@ pub(crate) struct Cache<F> {
     pub(crate) map: PresentMap,
     pub(crate) file: F,
     pub(crate) fetch: Box<dyn Fetch>,
+    /// The volume's write unit, in bytes, at least a block: the start
+    /// in another boot deallocates the dropped blocks in whole units
+    /// only ([`InPlace::take_up_marks`]).
+    write_unit: u64,
     /// The read-ahead window, in blocks: at least one.
     read_ahead: u64,
     /// The cap on the read-ahead under way, in bytes (M3 notes, "M3.8:
@@ -508,8 +516,10 @@ impl<F> Cache<F> {
         read_ahead: u64,
         ahead_cap: u64,
         bound: Option<crate::volume::Bound>,
+        write_unit: u64,
     ) -> Self {
         Self {
+            write_unit: write_unit.max(BLOCK_SIZE),
             map,
             file,
             fetch,
@@ -1913,8 +1923,10 @@ impl<D: Dir> InPlace<D> {
 
     /// Take the marks up in this boot, before the start's sync of the
     /// image: in another boot the blocks that held only tentative marks
-    /// are deallocated where the file system can, and that sync covers
-    /// it. Only space is at stake: an absent block is never read from
+    /// are deallocated where the file system can, in whole write units
+    /// ([`Cache::write_unit`]: a unit punched in part would be rewritten
+    /// whole below, its firm blocks with it, unsynced until that sync),
+    /// and that sync covers it. Only space is at stake: an absent block is never read from
     /// the image, and a fill or a write replaces it. A file system that
     /// cannot deallocate keeps them; another failure refuses the start
     /// (the conservative reading), with nothing of the map written,
@@ -1970,7 +1982,18 @@ impl<D: Dir> InPlace<D> {
                         // The defect: the blocks stay allocated.
                         continue;
                     }
-                    match self.home.deallocate(first * BLOCK_SIZE, count * BLOCK_SIZE) {
+                    // Whole write units only (M3.9's preparation, the
+                    // page-size audit): a unit punched in part is
+                    // rewritten whole below, a firm neighbour's bytes
+                    // with it, and not synced until the start's sync. A
+                    // dropped block left allocated costs only space.
+                    let unit = cache.write_unit;
+                    let at = (first * BLOCK_SIZE).div_ceil(unit) * unit;
+                    let end = (first + count) * BLOCK_SIZE / unit * unit;
+                    if at >= end {
+                        continue;
+                    }
+                    match self.home.deallocate(at, end - at) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
                         Err(e) => return Err(format!("deallocating dropped blocks: {e}")),
