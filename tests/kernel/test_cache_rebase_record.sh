@@ -295,6 +295,13 @@ is "a rig error with no verdict found: 2" "$(judged_with 2)" \
 is "... with one: 1" "$(judged_with 1 | cut -d'|' -f4)" "rc 1"
 is "... the check's 0 is still the rig's error" "$(judged_with 0 | cut -d'|' -f4)" "rc 2"
 
+is "the first publish's limit is 900 s, its timeout 300 s past it; AG2's stays short" \
+    "$(sed -n 's/^RB_PUBLISH_S=//p' "$SCRIPT") $(grep -c '^    rb_publish 1 "\$RB_PUBLISH_S"$' "$SCRIPT") $(grep -c 'timeout \$((\$2 + 300)) "\$AGENT" publish' "$SCRIPT") $(grep -c '^    rb_publish 2 "\$RB_UNDER_WAY_S"$' "$SCRIPT")" \
+    '${CUT_RB_PUBLISH_S:-900} 1 1 1'
+is "case (e): node B's head read after serve 8, which may cut after its advance" \
+    "$(sed -n '/^rb_case_e() {$/,/^}$/p' "$SCRIPT" | grep -nE '^    (cache_stop 8|rb_nb e-end-row.txt row|rb_header e-end)$' | cut -d: -f2 | tr '\n' '|')" \
+    "    cache_stop 8|    rb_nb e-end-row.txt row|    rb_header e-end|"
+
 # What the course leaves for the check: the end row and the reads named as
 # the check reads them.
 is "the end row and log of a discard's after-part" \

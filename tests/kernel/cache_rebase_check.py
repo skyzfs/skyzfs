@@ -32,8 +32,11 @@ reads before (L-pre0, L-pre) was not at rest: ERROR, not reached.
 
 The pins (EXPECTED, in order; each a function below):
 - premises, ERROR where they do not hold: fs (ext4 and XFS under the
-  volume, their size against the reserve in fs-size.tsv), rest_1 (C at rest, head its base), ag1_enrolled (the agent's
-  first publish enrolled the pool's GUIDs), ag2_under_way (a publish
+  volume, their size against the reserve in fs-size.tsv), rest_1 (C at
+  rest, head its base), ag1_enrolled (the agent's first publish ended 0,
+  enrolled the pool's GUIDs and left none under way: the agent's cases
+  in AG1, case (a) among them, are not reached without it),
+  ag2_under_way (a publish
   left under way), a_moved (node B's commit landed), cb_rolled,
   cc_rebased, ce_killed, cd_ready, bz_detach (the device deleted and
   still held open), bz_suspended (the pool's kstat said SUSPENDED).
@@ -48,8 +51,11 @@ The pins (EXPECTED, in order; each a function below):
   approved head H, base H, no pending cut, the approved row node B's row
   as read before the discard, cut, commit and token: X-approved-row.txt), X_punched (the image's
   allocated bytes at most NEAR_ZERO after, at least BEFORE_MIN before, on
-  the file system X names), X_used_zero (at the start: cache_used_image,
-  cache_present_blocks and cuts_held 0), X_reads_head (every chunk of the
+  the file system X names), X_used_zero (at the start, before any write:
+  no cut held, and every present block one this serve fetched since its
+  start, cache_present_blocks = cache_filled and cache_used_image their
+  bytes: udev's probe reads the device as it is added, so not 0; ERROR
+  where a write came first), X_reads_head (every chunk of the
   device as node B reads head), ctl_X_local (the device as it was in the
   stop differs from head: CAUGHT, so X_reads_head can tell the dropped
   history from head), X_first_whole (the first upload: whole, no
@@ -62,7 +68,9 @@ The pins (EXPECTED, in order; each a function below):
   lease line is node B's, with a lease held).
 - C (e): ce_header_pending (the mark kept with the pending cut),
   b_nostop_pending (12), ce_advance (the start's advance: a base advanced,
-  eviction allowed), ce_header_v3.
+  eviction allowed), ce_header_v3 (version 3, no mark, base node B's
+  head after serve 8, which may commit cuts of its own after the
+  advance: e-end-row.txt).
 - C (d): cd_head_moved (head_moved, nothing uploaded), cd_head_kept
   (head is still the approved head, 20 s on).
 - the end: bz_zpool (INFO: what zpool list, status -P and status -P -g
@@ -101,6 +109,7 @@ RigError = cc.RigError
 COURSES = {'crebase': 'plain', 'crebasec': 'planted'}
 HEX64 = re.compile(r'[0-9a-f]{64}')
 MIB = 1 << 20
+BLOCK = 4096
 # The image's allocated bytes after the punch, at most; before, at least.
 NEAR_ZERO = MIB
 BEFORE_MIN = 4 * MIB
@@ -443,7 +452,12 @@ def judge_enrolled(f):
     m = re.search(r'^enrolled (\S+) pool_guid=(\d+) leaf_guid=(\d+)$', rec, re.M)
     if rc != '0' or not m:
         return 'ag1_enrolled', 'ERROR', (f'the agent\'s first publish ended {rc}, record: '
-                                         f'{cc.flat(rec)[:200]}: its GUIDs are not known')
+                                         f'{cc.flat(rec)[:300]}: its GUIDs are not known, or a publish is '
+                                         'under way in AG1 and every agent case after it is refused for that')
+    under = re.findall(r'^publish (\S+) ', rec, re.M)
+    if under:
+        return 'ag1_enrolled', 'ERROR', (f'a publish is under way in AG1 ({" ".join(under)}): the agent\'s cases '
+                                         'with AG1 would be refused for that')
     return 'ag1_enrolled', 'ok', f'enrolled {m.group(1)} pool_guid={m.group(2)} leaf_guid={m.group(3)}'
 
 
@@ -571,11 +585,15 @@ def judge_used_zero(f, x):
     st = f.status(f'{x}-start.txt')
     if st is None:
         return key, 'ERROR', f'no {x}-start.txt'
-    keys = ('cuts_held', 'cache_used_image', 'cache_present_blocks')
-    wrong = [k for k in keys if st.get(k) != '0']
-    if wrong:
-        return key, 'FAILED', f'at the start after the discard: {said(st, *keys)}'
-    return key, 'ok', said(st, *keys, 'upload_eviction')
+    keys = ('cuts_held', 'writes', 'cache_used_image', 'cache_present_blocks', 'cache_filled', 'cache_fetches')
+    what = said(st, *keys)
+    if st.get('writes') != '0':
+        return key, 'ERROR', f'a write before the first status: what is present cannot be told from it: {what}'
+    present, filled, used = (number(st.get(k)) for k in ('cache_present_blocks', 'cache_filled', 'cache_used_image'))
+    if (st.get('cuts_held') != '0' or present is None or present != filled or used is None
+            or used != present * BLOCK):
+        return key, 'FAILED', f'at the start after the discard, something present was not fetched since: {what}'
+    return key, 'ok', f'nothing present but what this serve fetched (udev\'s probe, at most): {what}'
 
 
 def whole_read(f, label, key, what, fails):
@@ -823,8 +841,12 @@ def judge_e(f):
             lines.append(('ce_advance', 'FAILED', f'no base advanced and eviction allowed in {limit} s: {what}'))
         else:
             lines.append(('ce_advance', 'ok', f'{s} s on: {what}'))
-    lines.append(judge_header(f, 'e-end', 'ce_header_v3',
-                              {'version': '3', 'mark': 'none', 'base': ce1, 'pending': 'no'}))
+    end = f.head('e-end-row.txt')
+    if end is None:
+        lines.append(('ce_header_v3', 'ERROR', 'no e-end-row.txt: head after serve 8 is not known'))
+    else:
+        lines.append(judge_header(f, 'e-end', 'ce_header_v3',
+                                  {'version': '3', 'mark': 'none', 'base': end, 'pending': 'no'}))
     return lines
 
 
@@ -867,7 +889,12 @@ def judge_d(f):
 
 # --- The end: the pool over a deleted device. ---
 
-def judge_end(f):
+def first_bad(*lines):
+    """The first premise line that is not ok (or INFO), else the first: a refusal's premises in one."""
+    return next((x for x in lines if x[1] not in ('ok', 'INFO')), lines[0])
+
+
+def judge_end(f, ag1):
     rc = f.rc('detach-10.rc')
     if rc == '6':
         detach = ('bz_detach', 'ok', 'detach 6: the device deleted and still held open by the pool')
@@ -883,7 +910,7 @@ def judge_end(f):
     lines.append(('bz_zpool', 'ERROR' if missing else 'INFO', '; '.join(parts)))
     lines.append(judge_refusal(f, 'b_deleted', detach))
     lines.append(judge_refusal(f, 'b_no_flag', detach))
-    guid = judge_refusal(f, 'b_agent_guid', detach)
+    guid = judge_refusal(f, 'b_agent_guid', first_bad(detach, ag1))
     g = enrolled_guid(f)
     if guid[1] == 'ok' and g is None:
         guid = ('b_agent_guid', 'ERROR', 'the enrolled pool GUID is not known (ag1_enrolled): not reached')
@@ -897,7 +924,7 @@ def judge_end(f):
     else:
         susp = ('bz_suspended', 'ERROR', f'the pool\'s kstat says {state or "nothing"}, not SUSPENDED')
     lines.append(susp)
-    lines.append(judge_refusal(f, 'b_agent_suspended', susp))
+    lines.append(judge_refusal(f, 'b_agent_suspended', first_bad(susp, ag1)))
     err = f.text('b_agent_suspended.err') or ''
     how = ('a read failed or passed its limit' if 'could not be read' in err
            else 'the pools were read' if 'is imported' in err else 'neither said')
@@ -919,10 +946,11 @@ def judge_pins(f):
     moved = f.head('a-moved.txt') if moved_line[1] == 'ok' else None
     lines += judge_stop(f, moved, base)
     stop = next(x for x in lines if x[0] == 'a_stop')
-    for label in ('b_serving', 'b_agent_held'):
-        lines.append(judge_refusal(f, label, stop))
+    ag1 = lines[3]
+    lines.append(judge_refusal(f, 'b_serving', stop))
+    lines.append(judge_refusal(f, 'b_agent_held', first_bad(stop, ag1)))
     lines.append(judge_refusal(f, 'b_agent_under_way', next(x for x in lines if x[0] == 'ag2_under_way')))
-    lines.append(judge_refusal(f, 'b_agent_imported', stop))
+    lines.append(judge_refusal(f, 'b_agent_imported', first_bad(stop, ag1)))
     lines.append(judge_refusal(f, 'b_waiting', stop))
     held = (f.text('b-lock-held.txt') or '').strip()
     lines.append(judge_refusal(f, 'b_lock', ('b_lock_taken', 'ok' if held == 'held' else 'ERROR')))
@@ -930,7 +958,10 @@ def judge_pins(f):
     lines.append(judge_dry_run(f, moved, base))
     unread = 'ok' if f.rc('b-unreadable-set.txt.rc') == '0' else 'ERROR'
     lines.append(judge_refusal(f, 'b_unreadable', ('b_unreadable_set', unread)))
-    lines += case_lines(f, 'a', moved, 'ext4', True)
+    if ag1[1] == 'ok':
+        lines += case_lines(f, 'a', moved, 'ext4', True)
+    else:
+        lines += not_reached(case_keys('a'), 'ag1_enrolled (the agent\'s discard runs in AG1)')
     rolled = judge_rolled(f, 'b-rolled.txt', 'cb_rolled', None)
     if rolled[1] == 'ok':
         lines += case_lines(f, 'b', f.head('b-rolled.txt'), 'xfs', False)
@@ -940,7 +971,7 @@ def judge_pins(f):
     lines += judge_c(f)
     lines += judge_e(f)
     lines += judge_d(f)
-    lines += judge_end(f)
+    lines += judge_end(f, ag1)
     return lines
 
 

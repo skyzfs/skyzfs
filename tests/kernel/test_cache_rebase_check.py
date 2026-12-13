@@ -37,7 +37,7 @@ def h(n):
     return f'{n:016x}' * 4
 
 
-H0, HA, HA2, HB2, C1, C2, CE1, D1, DK, H1 = (h(0x100 + i) for i in range(10))
+H0, HA, HA2, HB2, C1, C2, CE1, D1, DK, H1, CE2 = (h(0x100 + i) for i in range(11))
 STATE = '3c' * 16
 TOKEN = '7e' * 16
 LEASE = ('runner:abc', '4', '1765000000000')
@@ -137,7 +137,9 @@ class Course:
                                         approved_row=f'{STATE}:4:50', approved_commit=C2, approved_token=TOKEN))
         self.wait('e', 2, upload_bases_advanced=1, upload_eviction='allowed', upload_found_committed=1,
                   upload_state='idle')
-        w('header-e-end.tsv', header(base=CE1, versions='3,4,4'))
+        # Serve 8 advanced to CE1, then committed a cut of its own (run 49071575213): head CE2.
+        w('e-end-row.txt', row(CE2))
+        w('header-e-end.tsv', header(base=CE2, versions='3,4,4'))
         # C (d).
         self.moved('d1', D1)
         w('d_rebase.rc', '0\n')
@@ -210,7 +212,9 @@ class Course:
                                           approved_token=token, versions='4,3,3'))
         w(f'alloc-{x}-before.tsv', f'fstype\t{fs}\nallocated\t{12 * MIB}\nlength\t{SIZE}\n')
         w(f'alloc-{x}-after.tsv', f'fstype\t{fs}\nallocated\t4096\nlength\t{SIZE}\n')
-        w(f'{x}-start.txt', status(cuts_held=0, cache_used_image=0, cache_present_blocks=0, upload_eviction='not_told'))
+        # udev's probe as the device is added: 640 blocks fetched before the first status (run 49071575213).
+        w(f'{x}-start.txt', status(cuts_held=0, writes=0, cache_used_image=640 * 4096, cache_present_blocks=640,
+                                   cache_filled=640, cache_fetches=10, upload_eviction='not_told'))
         w(f'{x}-read.tsv', read_of(1))
         w(f'{x}-read.rc', '0\n')
         w(f'{x}-head.tsv', read_of(1))
@@ -509,10 +513,27 @@ class Discard(Base):
         self.assertPin('cb_punched', 'ERROR', 2)
 
     def test_used_at_the_start_fails(self):
+        """A block present that this serve did not fetch is the dropped history kept."""
         def f(x):
-            self.c.w(f'{x}-start.txt', status(cuts_held=0, cache_used_image=4096, cache_present_blocks=1))
+            self.c.w(f'{x}-start.txt', status(cuts_held=0, writes=0, cache_used_image=641 * 4096,
+                                              cache_present_blocks=641, cache_filled=640))
             self.assertPin(f'c{x}_used_zero', 'FAILED', 1)
         self.each(f)
+
+    def test_image_bytes_past_the_present_blocks_fail(self):
+        self.c.w('a-start.txt', status(cuts_held=0, writes=0, cache_used_image=MIB * 64, cache_present_blocks=640,
+                                       cache_filled=640))
+        self.assertPin('ca_used_zero', 'FAILED', 1)
+
+    def test_a_cut_held_at_the_start_fails(self):
+        self.c.w('b-start.txt', status(cuts_held=1, writes=0, cache_used_image=0, cache_present_blocks=0,
+                                       cache_filled=0))
+        self.assertPin('cb_used_zero', 'FAILED', 1)
+
+    def test_a_write_before_the_first_status_is_not_reached(self):
+        self.c.w('a-start.txt', status(cuts_held=0, writes=3, cache_used_image=0, cache_present_blocks=0,
+                                       cache_filled=0))
+        self.assertPin('ca_used_zero', 'ERROR', 2)
 
     def test_a_block_of_the_dropped_history_fails(self):
         def f(x):
@@ -580,7 +601,7 @@ class Discard(Base):
         """The planted rebase-keep-mark: the header stays version 4 with its mark after a base advanced."""
         for x, end in (('a', HA2), ('b', HB2)):
             self.c.w(f'header-{x}-end.tsv', header(version=4, mark='rebased', base=end, approved_head=end))
-        self.c.w('header-e-end.tsv', header(version=4, mark='rebased', base=CE1, approved_head=C2))
+        self.c.w('header-e-end.tsv', header(version=4, mark='rebased', base=CE2, approved_head=C2))
         got, r, _ = self.got()
         for pin in rc.CONTROLS['rebase-keep-mark']:
             self.assertEqual(got[pin], 'FAILED', pin)
@@ -633,6 +654,14 @@ class Moved(Base):
             self.assertEqual(got[k], 'ERROR', k)
         self.assertEqual(r, 2)
 
+    def test_the_base_at_serve_8s_end_is_node_bs_head_then(self):
+        self.c.w('header-e-end.tsv', header(base=CE1))
+        self.assertPin('ce_header_v3', 'FAILED', 1)
+
+    def test_no_head_after_serve_8_is_not_reached(self):
+        self.c.drop('e-end-row.txt')
+        self.assertPin('ce_header_v3', 'ERROR', 2)
+
     def test_no_advance_at_the_start_fails(self):
         self.c.w('e-wait.tsv', 'seconds\tnone\nlimit\t90\n')
         self.assertPin('ce_advance', 'FAILED', 1)
@@ -672,6 +701,27 @@ class Premises(Base):
         self.c.w('header-rest-1.tsv', header(base=HA))
         got, r, _ = self.got()
         self.assertEqual((got['rest_1'], got['b_nostop_base'], r), ('ERROR', 'ERROR', 2))
+
+    def test_a_publish_left_under_way_in_ag1_leaves_its_cases_not_reached(self):
+        """Run 49071575213 on amd64: AG1's publish ran out its limit; the agent then rightly refused every case
+        with AG1 for the publish under way. Those are not verdicts."""
+        self.c.w('ag1-publish.rc', '7\n')
+        self.c.w('ag1-record.txt', f'enrolled skzcut pool_guid={POOL_GUID} leaf_guid=987\npublish skz-1 phase=asked\n')
+        for label in ('b_agent_held', 'b_agent_imported', 'b_agent_guid', 'b_agent_suspended'):
+            self.c.w(f'{label}.rc', '1\n')
+            self.c.w(f'{label}.err', 'skyzfs-agent: rebase: publishes under way: skz-1. Nothing was done\n')
+        self.c.w('a_rebase.rc', '1\n')
+        got, r, _ = self.got()
+        self.assertEqual(got['ag1_enrolled'], 'ERROR')
+        for k in ('b_agent_held', 'b_agent_imported', 'b_agent_guid', 'b_agent_suspended', 'ca_rebased', 'ca_punched',
+                  'ctl_ca_local', 'ca_header_v3'):
+            self.assertEqual(got[k], 'ERROR', k)
+        self.assertEqual(got['b_serving'], 'ok')
+        self.assertEqual(r, 2)
+
+    def test_settled_but_a_publish_under_way_is_not_reached(self):
+        self.c.w('ag1-record.txt', f'enrolled skzcut pool_guid={POOL_GUID} leaf_guid=987\npublish skz-1 phase=asked\n')
+        self.assertPin('ag1_enrolled', 'ERROR', 2)
 
     def test_no_enrolment_is_not_reached(self):
         self.c.w('ag1-record.txt', 'enrolled -\n')

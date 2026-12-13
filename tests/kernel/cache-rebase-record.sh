@@ -122,6 +122,8 @@ RB_KILL_S=${CUT_RB_KILL_S:-300}
 # parameter (RB_DIRTY_PARAM), so that no serve starts under the reserve.
 RB_FS_MARGIN_MB=${CUT_RB_FS_MARGIN_MB:-1024}
 RB_DIRTY_PARAM=${CUT_RB_DIRTY_PARAM:-/sys/module/zfs/parameters/zfs_dirty_data_max}
+# The agent's first publish, which must settle: its limit.
+RB_PUBLISH_S=${CUT_RB_PUBLISH_S:-900}
 # The agent's publish left under way: its limit.
 RB_UNDER_WAY_S=${CUT_RB_UNDER_WAY_S:-15}
 # The whole reads, each.
@@ -450,7 +452,10 @@ rb_begin() {
     import_pool
     rb_write c1 16
     z 60 zpool sync "$POOL"
-    rb_publish 1 300
+    # The first publish waits for its cut's commit, behind the first
+    # upload after a start, which is whole: about 4 min on arm64 in run
+    # 49071575213, and past 300 s on amd64.
+    rb_publish 1 "$RB_PUBLISH_S"
     under_store down
     rb_publish 2 "$RB_UNDER_WAY_S"
     under_store up
@@ -468,7 +473,7 @@ rb_begin() {
 # its record after.
 rb_publish() {
     local rc=0
-    timeout 900 "$AGENT" publish --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$WORK/crebase-ag$1" \
+    timeout $(($2 + 300)) "$AGENT" publish --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$WORK/crebase-ag$1" \
         --limit-s "$2" > "$CDIR/ag$1-publish.out" 2> "$CDIR/ag$1-publish.err" || rc=$?
     echo "$rc" > "$CDIR/ag$1-publish.rc"
     timeout 60 "$AGENT" record --dir "$WORK/crebase-ag$1" > "$CDIR/ag$1-record.txt" 2>&1 || true
@@ -614,6 +619,9 @@ rb_case_e() {
     rb_serve 8
     rb_wait_at_least e upload_bases_advanced 1 "$RB_WAIT_S"
     cache_stop 8
+    # Serve 8 may commit cuts of its own after the advance: the base at
+    # its end is node B's head then.
+    rb_nb e-end-row.txt row
     cp "$RDIR/serve-8.log" "$CDIR/" 2>/dev/null || true
     rb_header e-end
     rb_detach 8
