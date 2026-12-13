@@ -741,6 +741,19 @@ After step 8 and before M3.9 begins: the stop's operator exit (Q8), a package of
 - **Q7. zed's `vdev_fault`.** The agent cannot stop zed. Recommend relying on M3.8a (zed left the vdev ONLINE through 900 s), pinned in `chold`, with no change to zed's configuration in M3.8. **Decided by the lead 2026-12-10:** as recommended, and `chold` records zed's slow-I/O settings beside its events.
 - **Q8. Defaults and scope.** A `clone` with no `--bound` stays unbounded (no eviction, the free-space hold only); a `cache` `create` with an empty base and a change of the bound after create are not M3.8's; the stop's operator exit (N-5 of the M3.1c vet, named for M3.8) is a package of its own. Recommend as listed. **Decided by the lead 2026-12-10:** as listed, with the operator exit built after step 8 of item 6 and before M3.9 begins.
 
+## M3.8 step 2 and `cunder`: what the rig measured (#243, #244)
+
+`cunder` (cache rig, run 48736993678, merged #244) after step 2 (the count in the store, status v24): `cache_under_floor` 0 at the start and 1 after `zfs_dirty_data_max` is raised between two serves, on all three images; the start line says the value now, the value at create, the least bound and the floor, each pinned separately.
+
+| | Ubuntu 26.04 | Ubuntu 24.04 | 26.04 arm64 |
+|---|---|---|---|
+| floor (bytes) | 5028970496 | 4940890112 | 5016387584 |
+| least bound (bytes) | 5298675712 | 5210595328 | 5286092800 |
+| overshoot after the work (bytes) | 153325568 | 155836416 | 151203840 |
+| `cache_hold` | none | none | none |
+
+The state counted on 26.04 was 221184 bytes: `present.map` 147456 + `intent.map` 8192 + 64 KiB for the small files; `cache_reserve` equalled the floor. The rig's work ends 1.47 to 1.49 times over the bound, which is why `count` treats an overshoot of 0 as the rig's own error. `cache_fs_free` reads 0 until step 3's timer; it is not judged.
+
 ## M3.8 Q8: the operator exit of the stop (plan, coding, 2026-12-12; revised after the review's vet, commit comment 214912232 on cc5d80fb, and its re-vet, comment 214913168 on cee379cf; for the lead's vet before code)
 
 **The lead's rulings on the vet.** On the re-vet: the pool check is the agent's, the new whole rule is narrow, and the codes are `skyzfsd` 12 and 13 and agent 14, with the agent mapping `skyzfsd rebase`'s status rather than passing it through (below). The first package is `--discard-local` only, offline only. `--keep-local` is a later package of its own (it rewrites history and needs the old base readable); its design is the last paragraph, not built now. The command is built around `no_descent` alone: `Stopped` (the base's advance not synced) is `--acknowledge-failure`'s, and the forced stop (exit 11) needs no exit, since the next start serves.
