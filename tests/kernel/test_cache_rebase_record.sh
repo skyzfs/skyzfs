@@ -168,6 +168,54 @@ is "a sparse image: nothing allocated, its length, a file system named" \
     "$(sed -n 's/^allocated\t//p; s/^length\t//p' "$T/a/c/alloc-x.tsv" | tr '\n' ' ')|$(sed -n 's/^fstype\t//p' "$T/a/c/alloc-x.tsv" | grep -c .)" \
     "0 67108864 |1"
 
+# The loop file systems' size: past the daemon's reserve (3 x
+# zfs_dirty_data_max in 4 MiB regions), four times the volume and the
+# margin; a parameter that cannot be read is the rig's error.
+size_with() { # dirty
+    rm -rf "${T:?}/z"; mkdir -p "$T/z"; : > "$T/rig-error.txt"
+    [ -z "$1" ] || echo "$1" > "$T/z/dirty"
+    ( src; CDIR=$T/z; VDEV_MB=512; RB_DIRTY_PARAM=$T/z/dirty; rb_fs_size )
+    echo "$(cut -f2 "$T/z/fs-size.tsv" 2>/dev/null | tr '\n' ' ')|$(head -c 9 "$T/rig-error.txt")"
+}
+is "the size: the reserve of the runner's 1646960640 bytes (4712 MiB), 4 x 512 MiB, 1024 MiB" \
+    "$(size_with 1646960640)" "1646960640 4712 7784 |"
+is "... the reserve rounded up to whole 4 MiB regions: one region, and one byte past it two" "$(size_with 1398101 | cut -d" " -f2) $(size_with 1398102 | cut -d" " -f2)" "4 8"
+is "... no parameter: the rig's error" "$(size_with "" | cut -d'|' -f2)" rig_error
+is "... the run that failed under the reserve (2048 MiB) is below it" \
+    "$([ "$(size_with 1646960640 | cut -d' ' -f3)" -gt $((4940890112 >> 20)) ] && echo past)" past
+
+# A serve that starts under a hold is the rig's error; one with none goes on.
+serve_with() { # cache_hold
+    rm -rf "${T:?}/s"; mkdir -p "$T/s/c"; : > "$T/rig-error.txt"
+    ( src; RDIR=$T/s; CDIR=$T/s/c; SERVE_LOG=$T/s/serve.log
+      echo "skyzfsd: the image's file system has 1 bytes free, under the reserve of 2 bytes" > "$SERVE_LOG"
+      serve_start() { printf 'state serving\ncache_hold %s\n' "$HOLD" > "$RDIR/status-start-$1.txt"; }
+      HOLD=$1; rb_serve 3; echo went-on > "$T/s/on" )
+    echo "$(cat "$T/s/on" 2>/dev/null)|$(cut -c1-62 "$T/rig-error.txt")|$(grep -c . "$T/s/c/status-start-3.txt")"
+}
+is "a start with no hold goes on, its status kept" "$(serve_with none)" "went-on||2"
+is "... under the free-space hold: the rig's error, with the daemon's words" "$(serve_with free_space)" \
+    "|rig_error: serve 3 started with cache_hold free_space: skyzfsd|2"
+is "every serve of the course is started so (serves 3 and 5 by rb_after's)" \
+    "$(grep -cE '^    serve_start ' "$SCRIPT") $(grep -cE '^    rb_serve ' "$SCRIPT")" "1 9"
+
+# The armed serve after a discard: read whole with the store up, then the
+# store down, the pool imported, written and exported, the store back.
+rm -rf "${T:?}/k9"; mkdir -p "$T/k9/c"; : > "$T/k9/calls"
+( src; CDIR=$T/k9/c; RB_KILL_S=1; SERVE_PID=999999999; SERVE_LOG=$T/k9/serve.log; : > "$SERVE_LOG"; POOL=skzcut
+  c() { echo "$*" >> "$T/k9/calls"; }
+  rb_read() { c "read $1"; echo 0 > "$CDIR/$1.rc"; }
+  under_store() { c "store $1"; }
+  import_pool() { c import; }
+  export_pool() { c export; }
+  rb_write() { c "write $1"; }
+  z() { shift; c "$*"; }
+  serve_end() { SERVE_RC=137; }
+  rb_swap_kill e 7 )
+is "the armed serve: the whole read before the store goes down, the import after" "$(tr '\n' '|' < "$T/k9/calls")" \
+    "read e-warm|store down|import|write e-1|zpool sync skzcut|export|store up|"
+is "... its status and how it ended kept" "$(tr '\t\n' ': ' < "$T/k9/c/e-kill.tsv")" "status:137 how:hook "
+
 # The plants, from each binary's help.
 plants_with() { # skyzfsd-help agent-help
     rm -rf "${T:?}/p"; mkdir -p "$T/p"; : > "$T/rig-error.txt"

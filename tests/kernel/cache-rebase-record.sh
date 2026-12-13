@@ -17,7 +17,9 @@
 # A cache volume C (`create --cache-of-head`, unbounded) of the seed's
 # head, its directory first on an ext4 file system of the rig's own
 # (CDIR/fs-*.txt say which), then, for case b on, on an XFS one, both
-# on loop devices of files under WORK. The cases, in the order run:
+# on loop devices of files under WORK, each sized past the daemon's
+# free-space reserve (CDIR/fs-size.tsv), so that no serve starts under a
+# hold (a start under one is the rig's error). The cases, in the order run:
 #
 # 0. A complete volume (no `cache` policy): `skyzfsd rebase` refuses with
 #    2 (b_not_cache).
@@ -60,8 +62,10 @@
 #    again; serve 6 must stop again (no_descent, "no cut held"); killed
 #    with -9 (the lease kept), detached, the dry run's lease line against
 #    node B's; then the rebase onto the head as it is.
-# C (e). Serve 7 with `--kill-at-upload swap:1`: MinIO stopped, the pool
-#    imported, written, exported, MinIO back: the first cut's swap lands
+# C (e). Serve 7 with `--kill-at-upload swap:1`: the device read whole
+#    with MinIO up (the discard emptied the map, and the import needs its
+#    labels), then MinIO stopped, the pool imported, written, exported,
+#    MinIO back: the first cut's swap lands
 #    and the daemon kills itself before the base advances. Detached; the
 #    header (the mark kept with the pending cut); `skyzfsd rebase`
 #    refuses with 12 (b_nostop_pending). Serve 8: the start's check finds
@@ -105,13 +109,19 @@
 # shellcheck disable=SC2034,SC2153,SC2329
 
 # --- The course's figures. ---
-# How long the directory must stay the same before a refusal.
-RB_QUIET_S=${CUT_RB_QUIET_S:-2}
+# How long the directory must stay the same before a refusal: past
+# zfs_txg_timeout (5 s), so that a pool imported does not sync between
+# the reads and the command.
+RB_QUIET_S=${CUT_RB_QUIET_S:-6}
 # The waits for a status word, a drain, an upload, a kill.
 RB_WAIT_S=${CUT_RB_WAIT_S:-90}
 RB_KILL_S=${CUT_RB_KILL_S:-300}
-# The size of each loop file system.
-RB_FS_MB=${CUT_RB_FS_MB:-2048}
+# Each loop file system's room past the daemon's free-space reserve
+# (3 x zfs_dirty_data_max in 4 MiB regions, bound.rs's floor) and four
+# times the volume: its size is worked out in rb_fs_up from the
+# parameter (RB_DIRTY_PARAM), so that no serve starts under the reserve.
+RB_FS_MARGIN_MB=${CUT_RB_FS_MARGIN_MB:-1024}
+RB_DIRTY_PARAM=${CUT_RB_DIRTY_PARAM:-/sys/module/zfs/parameters/zfs_dirty_data_max}
 # The agent's publish left under way: its limit.
 RB_UNDER_WAY_S=${CUT_RB_UNDER_WAY_S:-15}
 # The whole reads, each.
@@ -306,11 +316,17 @@ rb_kill9() {
     serve_end 30 || rig_error "serve $1 did not end 30 s after SIGKILL"
 }
 # LABEL K: serve K is armed (--kill-at-upload swap:1) and the pool on
-# it: MinIO stopped, the pool imported, written and exported (its cuts
-# held), MinIO back; up to RB_KILL_S for serve K to end by its hook.
-# LABEL-kill.tsv: its status and whether its log has the hook's line.
+# it. Serve K follows a discard, so its present map is empty: the device
+# is read whole first with MinIO up (LABEL-warm.tsv; the cache volume is
+# unbounded, so every block stays present), then MinIO stopped, the pool
+# imported, written and exported (its cuts held, so no write before the
+# export reaches the hook), MinIO back; up to RB_KILL_S for serve K to
+# end by its hook. LABEL-kill.tsv: its status and whether its log has the
+# hook's line.
 rb_swap_kill() {
     local label=$1 k=$2 _i how=hook
+    rb_read "$label-warm"
+    [ "$(cat "$CDIR/$label-warm.rc")" = 0 ] || rig_error "serve $k's whole read before the store went down ended $(cat "$CDIR/$label-warm.rc")"
     under_store down
     import_pool
     rb_write "$label-1" 4
@@ -327,6 +343,17 @@ rb_swap_kill() {
     printf 'status\t%s\nhow\t%s\n' "$SERVE_RC" "$how" > "$CDIR/$label-kill.tsv"
     cp "$SERVE_LOG" "$CDIR/serve-$k.log"
 }
+# K: serve K started (cut-record.sh's serve_start), its first status kept
+# as DIR/r/status-start-K.txt; a start under a hold (cache_hold not none:
+# the file system under the reserve, most likely) is the rig's error, as
+# the course is sized to stay clear of every hold.
+rb_serve() {
+    local hold
+    serve_start "$1"
+    cp "$RDIR/status-start-$1.txt" "$CDIR/status-start-$1.txt" 2>/dev/null || true
+    hold=$(sed -n 's/^cache_hold //p' "$CDIR/status-start-$1.txt" 2>/dev/null | head -n 1)
+    [ "$hold" = none ] || rig_error "serve $1 started with cache_hold ${hold:-missing}: $(grep -m 1 'reserve' "$SERVE_LOG" || tail -n 1 "$SERVE_LOG")"
+}
 # The two file systems, on loop devices of files under WORK, and
 # anything left of an earlier run taken down first.
 rb_fs_down() {
@@ -340,13 +367,27 @@ rb_fs_down() {
         rm -f "$d.img"
     done
 }
+# Each loop file system's size in MiB: the daemon's reserve (3 x
+# zfs_dirty_data_max in whole 4 MiB regions, rounded up), four times the
+# volume and RB_FS_MARGIN_MB; the figures in DIR/r/fs-size.tsv.
+rb_fs_size() {
+    local dirty reserve_mb fs_mb
+    dirty=$(cat "$RB_DIRTY_PARAM" 2>/dev/null) || dirty=""
+    [[ $dirty =~ ^[0-9]+$ ]] || rig_error "zfs_dirty_data_max cannot be read at $RB_DIRTY_PARAM: the loop file systems cannot be sized past the reserve"
+    reserve_mb=$(( (3 * dirty + (4 << 20) - 1) / (4 << 20) ))
+    reserve_mb=$((reserve_mb * 4))
+    fs_mb=$((reserve_mb + 4 * VDEV_MB + RB_FS_MARGIN_MB))
+    printf 'dirty_data_max\t%s\nreserve_mb\t%s\nfs_mb\t%s\n' "$dirty" "$reserve_mb" "$fs_mb" > "$CDIR/fs-size.tsv"
+}
 rb_fs_up() {
-    local d mkfs loop
+    local d mkfs loop fs_mb
+    rb_fs_size
+    fs_mb=$(sed -n 's/^fs_mb\t//p' "$CDIR/fs-size.tsv")
     rb_fs_down
     AFTER_DETACH=rb_fs_down
     for d in "$RB_EXT4" "$RB_XFS"; do
         if [ "$d" = "$RB_EXT4" ]; then mkfs=(mkfs.ext4 -q -F); else mkfs=(mkfs.xfs -q -f); fi
-        truncate -s "${RB_FS_MB}M" "$d.img"
+        truncate -s "${fs_mb}M" "$d.img"
         loop=$(losetup --find --show "$d.img") || rig_error "no loop device for $d.img"
         "${mkfs[@]}" "$loop" > /dev/null 2>&1 || rig_error "${mkfs[0]} of $loop failed"
         mkdir -p "$d"
@@ -405,7 +446,7 @@ rb_begin() {
         || rig_error "skyzfsd create of the cache volume failed: $(tail -n 2 "$CDIR/create-cache.log")"
     # A lease long enough for MinIO's stops.
     SERVE_ARGS=(--lease-ttl-s 300)
-    serve_start 1
+    rb_serve 1
     import_pool
     rb_write c1 16
     z 60 zpool sync "$POOL"
@@ -435,8 +476,7 @@ rb_publish() {
 # A: the stop.
 rb_stop() {
     SERVE_ARGS=(--lease-ttl-s 300)
-    serve_start 2
-    cp "$RDIR/status-start-2.txt" "$CDIR/" 2>/dev/null || true
+    rb_serve 2
     import_pool
     rb_move a
     rb_write a1 16
@@ -486,8 +526,8 @@ rb_after() {
     rb_alloc "$label-after"
     rb_files "$label-after"
     SERVE_ARGS=(--lease-ttl-s 300)
-    serve_start "$k"
-    cp "$RDIR/status-start-$k.txt" "$CDIR/$label-start.txt" 2>/dev/null || true
+    rb_serve "$k"
+    cp "$CDIR/status-start-$k.txt" "$CDIR/$label-start.txt" 2>/dev/null || true
     rb_read "$label-read"
     rb_read_head "$label-head"
     import_pool
@@ -527,8 +567,7 @@ rb_case_b() {
     rb_nb b-snap.txt copy-ref --ref rig-base --to snap/crb-seed || rig_error "node B could not copy rig-base"
     rb_nb b-rolled.txt rollback --snapshot crb-seed || rig_error "node B's rollback to crb-seed ended $(cat "$CDIR/b-rolled.txt.rc")"
     SERVE_ARGS=(--lease-ttl-s 300)
-    serve_start 4
-    cp "$RDIR/status-start-4.txt" "$CDIR/" 2>/dev/null || true
+    rb_serve 4
     import_pool
     rb_write b1 16
     z 60 zpool sync "$POOL"
@@ -551,8 +590,7 @@ rb_case_c() {
     rb_refuse c_rebase rb_skz --pool-exported --onto "$(rb_head c1-moved.txt)" --yes
     rb_move c2
     SERVE_ARGS=(--lease-ttl-s 300)
-    serve_start 6
-    cp "$RDIR/status-start-6.txt" "$CDIR/" 2>/dev/null || true
+    rb_serve 6
     rb_wait c upload_state no_descent "$RB_WAIT_S"
     rb_kill9 6
     cp "$RDIR/serve-6.log" "$CDIR/" 2>/dev/null || true
@@ -565,7 +603,7 @@ rb_case_c() {
 # start's advance.
 rb_case_e() {
     SERVE_ARGS=(--lease-ttl-s 300 --kill-at-upload swap:1)
-    serve_start 7
+    rb_serve 7
     rb_swap_kill e 7
     rb_detach 7
     rb_nb e-row.txt row
@@ -573,8 +611,7 @@ rb_case_e() {
     rb_header e-before
     rb_refuse b_nostop_pending rb_skz --pool-exported
     SERVE_ARGS=(--lease-ttl-s 300)
-    serve_start 8
-    cp "$RDIR/status-start-8.txt" "$CDIR/" 2>/dev/null || true
+    rb_serve 8
     rb_wait_at_least e upload_bases_advanced 1 "$RB_WAIT_S"
     cache_stop 8
     cp "$RDIR/serve-8.log" "$CDIR/" 2>/dev/null || true
@@ -587,14 +624,13 @@ rb_case_d() {
     rb_refuse d_rebase rb_skz --pool-exported --onto "$(rb_head d1-moved.txt)" --yes
     rb_nb d-snap.txt copy-ref --ref head --to snap/crb-d || rig_error "node B could not copy head to snap/crb-d"
     SERVE_ARGS=(--lease-ttl-s 300 --kill-at-upload swap:1)
-    serve_start 9
+    rb_serve 9
     rb_swap_kill d 9
     rb_detach 9
     rb_nb d-killed-row.txt row
     rb_nb d-rolled.txt rollback --snapshot crb-d || rig_error "node B's rollback to crb-d ended $(cat "$CDIR/d-rolled.txt.rc")"
     SERVE_ARGS=(--lease-ttl-s 300)
-    serve_start 10
-    cp "$RDIR/status-start-10.txt" "$CDIR/" 2>/dev/null || true
+    rb_serve 10
     rb_wait d-first upload_checked head_moved 20
     if [ "$(sed -n 's/^seconds\t//p' "$CDIR/d-first-wait.tsv")" = none ]; then
         # No cut held at the start: one is made.
