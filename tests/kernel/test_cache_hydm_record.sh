@@ -79,15 +79,20 @@ echo "cache_hydrate \$(cat "$T/w/word")"
 echo "cache_hydrated \$((n * 100))"
 EOF
 chmod +x "$T/w/skyzfsd"
-until_with() { # word min limit
+# The clock is the test's: SECONDS a plain variable from 1000 that each
+# sleep moves by TICK, so that a wall-clock second starting between two
+# reads does not move it.
+until_with() { # word min limit tick
     rm -f "$T/w/n"; echo "$1" > "$T/w/word"
-    ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd; sleep() { :; }; hb_until x cache_hydrated "$2" "$3" )
+    ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd
+      unset SECONDS; SECONDS=1000; eval "sleep() { SECONDS=\$((SECONDS + $4)); }"
+      hb_until x cache_hydrated "$2" "$3" )
     echo "$(tr '\n' ' ' < "$T/w/x-wait.tsv")|$(sed -n 2p "$T/w/x-status.txt")"
 }
-is "the wait for a count: it comes, the status kept" "$(until_with running 300 10)" \
+is "the wait for a count: it comes, the status kept" "$(until_with running 300 10 0)" \
     "seconds	0 limit	10 |cache_hydrated 300"
-is "... a walk no longer running ends it, none" "$(until_with promoted 300 10)" "seconds	none limit	10 |cache_hydrated 100"
-is "... not in the limit: none" "$(until_with running 100000000 1 | cut -d'|' -f1)" "seconds	none limit	1 "
+is "... a walk no longer running ends it, none" "$(until_with promoted 300 10 0)" "seconds	none limit	10 |cache_hydrated 100"
+is "... not in the limit: none" "$(until_with running 100000000 1 1 | cut -d'|' -f1)" "seconds	none limit	1 "
 
 # A write's record, against a fake dd.
 write_with() { # rc
