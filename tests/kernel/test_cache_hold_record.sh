@@ -276,8 +276,22 @@ is "... and no date(1) in the courses" "$(grep -c '\bdate\b *+' "$SCRIPT")" 0
 
 # The writer and its watch. CP_HANG_FROM makes the fake cp of the Kth file
 # and after hang until WORK/go exists; the fake status says
-# cache_past_bound PAST from the PAST_FROMth read on.
-work_with() { # FAMILY HANG_FROM STALL_S WORK_S DOWN_S MORE_S PAST_FROM [GO_ON_UP: yes|no]
+# cache_past_bound PAST from the PAST_FROMth read on. CLOCK says how the
+# watch's time goes:
+#   real    bash's SECONDS and a real sleep, as in a course;
+#   writer  the same, but each of the watch's sleeps lasts until the
+#           writer has ended, 30 s at most: the writer's DOWN_S deadline
+#           and the watch's DOWN_S for the store's return fall on the same
+#           second, and which of them a run saw first was the scheduler's
+#           choice. A writer that has not ended 30 s on (one not given
+#           DOWN_S as its deadline) still meets the store's return, before
+#           WORK_S;
+#   fake    SECONDS a plain variable that only the watch's sleeps move on,
+#           1 s each, and the writer's never: a writer can end only by its
+#           files or by a hold, never by its deadline. Bash's SECONDS
+#           counts whole seconds of the wall clock, so a deadline of 1 s
+#           could fall a few ms after the writer started.
+work_with() { # FAMILY HANG_FROM STALL_S WORK_S DOWN_S MORE_S PAST_FROM [GO_ON_UP: yes|no] [CLOCK: real|writer|fake]
     rm -rf "${T:?}/w"; mkdir -p "$T/w/h" "$T/w/mnt"
     cat > "$T/w/st" <<EOF2
 #!/bin/bash
@@ -299,9 +313,20 @@ EOF2
         [ "${8:-yes}" = no ] || S3_UP="$S3_UP; touch '$T/w/go'"
         eval "cp() {
             local n; n=\$(ls '$T/w/mnt' | wc -l)
-            if [ \"\$n\" -ge $2 ]; then while [ ! -e '$T/w/go' ]; do sleep 0.2; done; fi
+            if [ \"\$n\" -ge $2 ]; then while [ ! -e '$T/w/go' ]; do command sleep 0.2; done; fi
             command cp \"\$@\"
         }"
+        case ${9:-real} in
+        real) ;;
+        writer)
+            sleep() {
+                local i
+                for ((i = 0; i < 300; i++)); do kill -0 "$WRITER" 2>/dev/null || return 0; command sleep 0.1; done
+            } ;;
+        fake)
+            unset SECONDS; SECONDS=1000
+            sleep() { command sleep 0.05; SECONDS=$((SECONDS + 1)); } ;;
+        esac
         rc=0; ch_work "$1" $((6 << 20)) || rc=$?
         # A writer the watch gave up on (ch_lost kills it in a course).
         [ -z "$WRITER" ] || { kill "$WRITER" 2>/dev/null; wait "$WRITER" 2>/dev/null; }
@@ -319,12 +344,12 @@ is "... the status read before the store goes (past_before), then after each fil
     "$(wc -l < "$T/w/reads") $(awk -F'\t' '$1 == "past_before" { print $2 }' "$T/w/h/work.tsv")" "3 0"
 is "... when it was first read in work.tsv" "$(awk -F'\t' '$1 == "past_ms" && $2 ~ /^[0-9]{13}$/' "$T/w/h/work.tsv" | wc -l)" 1
 is "cfloor: a cache_past_bound already above 0 before the store goes is not the fallback's entry" \
-    "$(work_with floor 99 5 60 2 1 1)" "down still-down rc 0 |rc=0 ended=yes first=3 past=none "
+    "$(work_with floor 99 5 60 2 1 1 yes writer)" "down still-down rc 0 |rc=0 ended=yes first=3 past=none "
 is "... past_before says it" "$(awk -F'\t' '$1 == "past_before" { print $2 }' "$T/w/h/work.tsv")" 2
 is "cfloor: a writer held while down is not a stall; the store back at DOWN_S lets it go" \
     "$(work_with floor 2 2 60 2 99 99)" "down up rc 0 |rc=0 ended=yes first=3 past=none "
 is "cfloor: held still once the store is back: a verdict" \
-    "$( (work_with floor 2 1 60 1 99 99 no) | sed 's/ up / UP /')" "down UP verdict workload rc 1 |rc=none ended=stall first=3 past=none "
+    "$( (work_with floor 2 1 60 1 99 99 no fake) | sed 's/ up / UP /')" "down UP verdict workload rc 1 |rc=none ended=stall first=3 past=none "
 
 # chold's writer and its watch (ch_work hold): the store down already
 # (ch_hold), new files n1.. none written twice and no sync, the store
