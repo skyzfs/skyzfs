@@ -34,6 +34,7 @@ fn sample() -> Status {
             write_zeroes: 6,
             refused: 7,
             in_flight: 8,
+            in_flight_max: 125,
             commands_aborted: 26,
             commands_failed: 27,
             last_command_failure: -28,
@@ -147,6 +148,12 @@ fn sample_cache() -> CacheShown {
         hydrate_total: 122,
         hydrate_fetched: 123,
         hydrate_filled: 124,
+        enospc_passed: 126,
+        enospc_reads: 127,
+        enospc_channel_reads: 128,
+        held_longest_ms: 129,
+        fetching_bytes: 130,
+        fetching_bytes_max: 131,
     }
 }
 
@@ -204,8 +211,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1760);
-    assert_eq!(&bytes[..8], b"SKYZST27");
+    assert_eq!(bytes.len(), 1816);
+    assert_eq!(&bytes[..8], b"SKYZST28");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -336,6 +343,14 @@ fn the_file_has_the_documented_layout() {
         (1736, 122),
         (1744, 123),
         (1752, 124),
+        // The twenty-eighth version's (M3.9's preparation).
+        (1760, 126),
+        (1768, 127),
+        (1776, 128),
+        (1784, 129),
+        (1792, 130),
+        (1800, 131),
+        (1808, 125),
     ]);
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
@@ -445,6 +460,7 @@ fn as_of(version: u32) -> Status {
     status.shown.channel = None;
     status.shown.cache = None;
     status.counters.stop_left = 0;
+    status.counters.in_flight_max = 0;
     if version < 10 {
         status.counters.commands_aborted = 0;
         status.counters.commands_failed = 0;
@@ -531,7 +547,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 20] = [
+    let versions: [(&[u8; 8], usize); 21] = [
+        (b"SKYZST28", 1816),
         (b"SKYZST27", 1760),
         (b"SKYZST26", 1704),
         (b"SKYZST25", 1680),
@@ -733,6 +750,7 @@ fn a_file_of_the_fourteenth_version_is_read_without_the_uploader() {
 /// What a file before the twenty-fourth version does not say: a
 /// `cache` volume's count, bound and holds (M3.8).
 fn without_cache(status: &mut Status) {
+    without_m39_prep(status);
     status.shown.cache = None;
 }
 
@@ -760,8 +778,10 @@ fn without_scrub(status: &mut Status) {
 }
 
 /// What a file of the twenty-sixth version does not say, and reads as
-/// 0: hydration's fields (M3.7), `idle` and `none`.
+/// 0: hydration's fields (M3.7), `idle` and `none`, and what the
+/// twenty-seventh does not say either.
 fn without_hydration(status: &mut Status) {
+    without_m39_prep(status);
     if let Some(cache) = &mut status.shown.cache {
         cache.hydrate = HydrateShown::Idle;
         cache.hydrate_hold = HoldShown::None;
@@ -771,6 +791,96 @@ fn without_hydration(status: &mut Status) {
         cache.hydrate_fetched = 0;
         cache.hydrate_filled = 0;
     }
+}
+
+/// What a file of the twenty-seventh version does not say, and reads as
+/// 0: the counts of a fill passed at ENOSPC, the longest hold, the
+/// fetches' bytes (M3.9's preparation) and the most requests held at
+/// once.
+fn without_m39_prep(status: &mut Status) {
+    status.counters.in_flight_max = 0;
+    if let Some(cache) = &mut status.shown.cache {
+        cache.enospc_passed = 0;
+        cache.enospc_reads = 0;
+        cache.enospc_channel_reads = 0;
+        cache.held_longest_ms = 0;
+        cache.fetching_bytes = 0;
+        cache.fetching_bytes_max = 0;
+    }
+}
+
+/// A file of the twenty-seventh version (1760 bytes, `SKYZST27`): this
+/// version's fields up to hydration's, at the same places.
+fn twenty_seventh_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..1760].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST27");
+    bytes
+}
+
+/// A file of the twenty-seventh version is still read, every field at
+/// its place, with the six cache fields of the twenty-eighth and the
+/// most requests held at once as 0, and `status` prints the six as 0
+/// after `cache_hydrate_filled` and no `held_max`; the twenty-eighth
+/// carries them at 1760 to 1808 and `status` prints them, `held_max`
+/// right after `held`.
+///
+/// Mutants: the fields read from past a file of the twenty-seventh
+/// version; `held_max` printed for it; a key written at another place;
+/// the version written as 27.
+#[test]
+fn a_file_of_the_twenty_seventh_version_is_read_with_no_m39_fields() {
+    let read = decode(&twenty_seventh_file()).expect("a status");
+    let mut expected = sample();
+    expected.version = 27;
+    without_m39_prep(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "status_version"), Some("27"));
+    assert_eq!(value(&lines, "cache_hydrate_filled"), Some("124"));
+    assert_eq!(value(&lines, "held"), Some("8"));
+    assert_eq!(value(&lines, "held_max"), None);
+    for key in [
+        "cache_enospc_passed",
+        "cache_enospc_reads",
+        "cache_enospc_channel_reads",
+        "cache_held_longest_ms",
+        "cache_fetching_bytes",
+        "cache_fetching_bytes_max",
+    ] {
+        assert_eq!(value(&lines, key), Some("0"), "{key}");
+    }
+
+    let bytes = encode(&sample());
+    assert_eq!((bytes.len(), &bytes[..8]), (1816, &b"SKYZST28"[..]));
+    let twenty_eighth = decode(&bytes).expect("a status");
+    assert_eq!(twenty_eighth, sample());
+    let lines = lines_of(&twenty_eighth);
+    assert_eq!(value(&lines, "status_version"), Some("28"));
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    let mut before = at("cache_hydrate_filled");
+    for (key, said) in [
+        ("cache_enospc_passed", "126"),
+        ("cache_enospc_reads", "127"),
+        ("cache_enospc_channel_reads", "128"),
+        ("cache_held_longest_ms", "129"),
+        ("cache_fetching_bytes", "130"),
+        ("cache_fetching_bytes_max", "131"),
+    ] {
+        assert_eq!(value(&lines, key), Some(said), "{key}");
+        assert_eq!(at(key), before + 1, "{key}");
+        before = at(key);
+    }
+    assert_eq!(value(&lines, "held_max"), Some("125"));
+    assert_eq!(at("held_max"), at("held") + 1);
 }
 
 /// A file of the twenty-sixth version (1704 bytes, `SKYZST26`): this
@@ -821,10 +931,12 @@ fn a_file_of_the_twenty_sixth_version_is_read_with_no_hydration() {
         assert_eq!(value(&lines, key), Some(said), "{key}");
     }
 
-    let mut bytes = encode(&sample());
-    assert_eq!((bytes.len(), &bytes[..8]), (1760, &b"SKYZST27"[..]));
+    let mut bytes = twenty_seventh_file();
     let twenty_seventh = decode(&bytes).expect("a status");
-    assert_eq!(twenty_seventh, sample());
+    let mut expected = sample();
+    expected.version = 27;
+    without_m39_prep(&mut expected);
+    assert_eq!(twenty_seventh, expected);
     let lines = lines_of(&twenty_seventh);
     assert_eq!(value(&lines, "status_version"), Some("27"));
     let keys = [
@@ -1022,9 +1134,9 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
         "{lines:?}"
     );
 
-    let twenty_seventh = decode(&encode(&sample())).expect("a status");
-    assert_eq!(twenty_seventh.version, 27);
-    let lines = lines_of(&twenty_seventh);
+    let current = decode(&encode(&sample())).expect("a status");
+    assert_eq!(current.version, 28);
+    let lines = lines_of(&current);
     let keys: Vec<&str> = lines
         .iter()
         .map(|(key, _)| *key)
@@ -1069,6 +1181,12 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
             "cache_hydrate_total",
             "cache_hydrate_fetched",
             "cache_hydrate_filled",
+            "cache_enospc_passed",
+            "cache_enospc_reads",
+            "cache_enospc_channel_reads",
+            "cache_held_longest_ms",
+            "cache_fetching_bytes",
+            "cache_fetching_bytes_max",
             "cache_since_cut",
         ]
     );
@@ -1109,6 +1227,12 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
         ("cache_hydrate_total", "122"),
         ("cache_hydrate_fetched", "123"),
         ("cache_hydrate_filled", "124"),
+        ("cache_enospc_passed", "126"),
+        ("cache_enospc_reads", "127"),
+        ("cache_enospc_channel_reads", "128"),
+        ("cache_held_longest_ms", "129"),
+        ("cache_fetching_bytes", "130"),
+        ("cache_fetching_bytes_max", "131"),
         // The intent map's 36 regions named, of 34 bytes each.
         ("cache_since_cut", "1224"),
     ] {
@@ -2080,6 +2204,7 @@ fn a_file_of_the_twelfth_version_is_read_without_held_cuts() {
     expected.shown.intent = None;
     expected.shown.cache = None;
     expected.counters.stop_left = 0;
+    expected.counters.in_flight_max = 0;
     assert_eq!(read, expected);
     let lines = report(
         Some(&located(DeviceState::Live, Whose::Ours)),
@@ -2195,6 +2320,7 @@ fn a_file_of_the_eleventh_version_is_read_without_whether_the_cut_opens_as_itsel
     expected.shown.intent = None;
     expected.shown.cache = None;
     expected.counters.stop_left = 0;
+    expected.counters.in_flight_max = 0;
     if let Some(CutsShown {
         newest: Some(cut), ..
     }) = expected.shown.cuts.as_mut()
@@ -2619,6 +2745,7 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "write_zeroes",
             "refused",
             "held",
+            "held_max",
             "commands_aborted",
             "commands_failed",
             "last_command_failure",
@@ -2746,6 +2873,12 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "cache_hydrate_total",
             "cache_hydrate_fetched",
             "cache_hydrate_filled",
+            "cache_enospc_passed",
+            "cache_enospc_reads",
+            "cache_enospc_channel_reads",
+            "cache_held_longest_ms",
+            "cache_fetching_bytes",
+            "cache_fetching_bytes_max",
             "cache_since_cut",
             "pid",
             "counters"
@@ -3157,7 +3290,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twenty_seventh = encode(&sample()).to_vec();
+    let mut twenty_eighth = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -3179,6 +3312,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("25", b"SKYZST25"),
         ("26", b"SKYZST26"),
         ("27", b"SKYZST27"),
+        ("28", b"SKYZST28"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -3200,7 +3334,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "24" => twenty_fourth_file(),
             "25" => twenty_fifth_file(),
             "26" => twenty_sixth_file(),
-            _ => std::mem::take(&mut twenty_seventh),
+            "27" => twenty_seventh_file(),
+            _ => std::mem::take(&mut twenty_eighth),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -3215,7 +3350,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 27);
+    assert_eq!(VERSION, 28);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.

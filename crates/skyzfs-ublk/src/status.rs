@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1760
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1816
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,19 +18,36 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-seventh version (M3.7, hydration). It
-//! adds, after the twenty-sixth's fields, at the end of a `cache`
+//! This is the file's twenty-eighth version (M3.9's preparation). It
+//! adds, after the twenty-seventh's fields, at the end of a `cache`
+//! volume's part, the blocks a fill that met ENOSPC passed through
+//! (`cache_enospc_passed`, offset 1760) and the reads answered from
+//! them, the kernel's (`cache_enospc_reads`, 1768) and the channel's
+//! (`cache_enospc_channel_reads`, 1776), none of them in the scrub's
+//! `cache_passed`; and G2's figures: the longest a write was held
+//! (`cache_held_longest_ms`, 1784), the bytes of the fetches under way
+//! now and the most at once (`cache_fetching_bytes`, 1792,
+//! `cache_fetching_bytes_max`, 1800); and after the part, the most
+//! requests fetched and not committed at once (`held_max`, 1808, the
+//! pump's, beside `held` at 104). Nothing is dropped or moved. The
+//! twenty-seventh (`SKYZST27`, 1760 bytes), the twenty-sixth, the
+//! twenty-fifth and the twenty-fourth are still read, with the seven
+//! as 0, and `status` prints the six `cache_` lines as 0 for them and
+//! no `held_max` line.
+//!
+//! The twenty-seventh version (M3.7, hydration) added,
+//! after the twenty-sixth's fields, at the end of a `cache`
 //! volume's part, hydration and promotion (`serve --hydrate`): where it
 //! stands (`cache_hydrate`, offset 1704), what holds the walk
 //! (`cache_hydrate_hold`, 1712), its rate (`cache_hydrate_rate`, 1720),
 //! the blocks local of the volume's (`cache_hydrated`, 1728, of
 //! `cache_hydrate_total`, 1736), and the blocks the walk asked for and
 //! filled since this daemon started serving (`cache_hydrate_fetched`,
-//! 1744, `cache_hydrate_filled`, 1752). Nothing is dropped or moved. The
-//! twenty-sixth (`SKYZST26`, 1704 bytes), the twenty-fifth and the
+//! 1744, `cache_hydrate_filled`, 1752). Nothing was dropped or moved.
+//! The twenty-sixth (`SKYZST26`, 1704 bytes), the twenty-fifth and the
 //! twenty-fourth are still read, with the seven as 0 (`idle`, `none`),
 //! and `status` prints the seven lines so for them. A reader of an
-//! earlier version refuses this file by its magic.
+//! earlier version refuses a file of a later one by its magic.
 //!
 //! The twenty-sixth version (M3.8, step 6b) added,
 //! after the twenty-fifth's fields, at the end of a `cache` volume's
@@ -189,7 +206,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST27` |
+//! | 0 | 8 | magic `SKYZST28` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -286,6 +303,13 @@
 //! | 1736 | 8 | `cache_hydrate_total`: the volume's blocks; 0 not hydrating |
 //! | 1744 | 8 | `cache_hydrate_fetched`: the blocks the walk asked object storage for since this daemon started serving, a running total |
 //! | 1752 | 8 | `cache_hydrate_filled`: the blocks the walk's fetches filled since this daemon started serving, a running total (a block a write reached first is not filled) |
+//! | 1760 | 8 | `cache_enospc_passed`: the blocks of fetches whose fill met a full file system (ENOSPC) and left them absent, passed through to the reads that waited for them and not stored, since this daemon started serving, a running total (M3.8, item 9; counted from M3.9's preparation). Not in `cache_passed`, a scrub's. 0 in a file of the twenty-seventh version or before |
+//! | 1768 | 8 | `cache_enospc_reads`: the kernel's reads answered (a block at least) from such content, since this daemon started serving |
+//! | 1776 | 8 | `cache_enospc_channel_reads`: the channel's reads (the agent's `read`) answered (a block at least) from such content, since this daemon started serving |
+//! | 1784 | 8 | `cache_held_longest_ms`: the longest a write was held since this daemon started serving, in milliseconds, from when it was first held to its answer, or the oldest held write's age now where that is longer (G2's figure; `cache_held_oldest_ms` is the oldest's age now, 0 once nothing is held). Both policies, as the held writes' |
+//! | 1792 | 8 | `cache_fetching_bytes`: the bytes of the fetches under way now (a read's miss and its read-ahead, a channel's read, hydration's walk); each becomes a fill of at most as many bytes when it ends |
+//! | 1800 | 8 | `cache_fetching_bytes_max`: the most bytes of fetches under way at once since this daemon started serving |
+//! | 1808 | 8 | `held_max`: the most requests fetched and not committed at once since this daemon started serving (`held` is the count now): at most the depth (offset 14), and at the depth every tag was taken at some instant. 0 in a file of the twenty-seventh version or before, which has no such line |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -337,10 +361,23 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST27";
+const MAGIC: &[u8; 8] = b"SKYZST28";
 /// The version this crate writes.
-pub const VERSION: u32 = 27;
-const LEN: usize = 1760;
+pub const VERSION: u32 = 28;
+const LEN: usize = 1816;
+
+/// Where the most requests in flight at once lies (version 28): after
+/// the `cache` part.
+const HELD_MAX_AT: usize = 1808;
+
+/// The twenty-seventh version, still read: up to hydration's last, at
+/// the same places; its `cache` part has
+/// [`TWENTY_SEVENTH_CACHE_FIELDS`] fields, and the twenty-eighth's are
+/// read as 0.
+const TWENTY_SEVENTH_MAGIC: &[u8; 8] = b"SKYZST27";
+const TWENTY_SEVENTH_LEN: usize = 1760;
+/// The fields of the twenty-seventh version's `cache` part.
+const TWENTY_SEVENTH_CACHE_FIELDS: usize = 36;
 
 /// The twenty-sixth version, still read: up to hydration, at the same
 /// places; its `cache` part has [`TWENTY_SIXTH_CACHE_FIELDS`] fields,
@@ -376,7 +413,7 @@ const TWENTY_THIRD_LEN: usize = 1472;
 /// of 8 bytes, in the order of [`cache_fields`].
 const CACHE_AT: usize = 1472;
 /// The fields of a `cache` volume's part.
-const CACHE_FIELDS: usize = 36;
+const CACHE_FIELDS: usize = 42;
 
 /// The twenty-second version, still read: up to the stop's requests
 /// left, at the same places.
@@ -784,7 +821,10 @@ coded! {
 /// version's (step 6b): a file of an earlier one reads them as 0.
 /// Hydration's, `hydrate` to `hydrate_filled`, are the twenty-seventh
 /// version's (M3.7): a file of an earlier one reads them as 0, `idle`
-/// and `none`.
+/// and `none`. The blocks passed through at ENOSPC and the reads
+/// answered from them, the longest a write was held and the fetches'
+/// bytes under way are the twenty-eighth's (M3.9's preparation): a
+/// file of an earlier one reads them as 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheShown {
     /// Whether the volume is a `cache` volume.
@@ -868,6 +908,18 @@ pub struct CacheShown {
     pub hydrate_fetched: u64,
     /// Blocks the walk's fetches filled since the start.
     pub hydrate_filled: u64,
+    /// Blocks a fill that met ENOSPC passed through, since the start.
+    pub enospc_passed: u64,
+    /// The kernel's reads answered from them, since the start.
+    pub enospc_reads: u64,
+    /// The channel's reads answered from them, since the start.
+    pub enospc_channel_reads: u64,
+    /// The longest a write was held since the start, in milliseconds.
+    pub held_longest_ms: u64,
+    /// The bytes of the fetches under way now.
+    pub fetching_bytes: u64,
+    /// The most bytes of fetches under way at once since the start.
+    pub fetching_bytes_max: u64,
 }
 
 coded! {
@@ -1590,6 +1642,7 @@ fn encode(status: &Status) -> [u8; LEN] {
         let at = CACHE_AT + 8 * i;
         bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
     }
+    bytes[HELD_MAX_AT..HELD_MAX_AT + 8].copy_from_slice(&c.in_flight_max.to_le_bytes());
     bytes
 }
 
@@ -1632,6 +1685,12 @@ fn cache_fields(cache: &CacheShown) -> [u64; CACHE_FIELDS] {
         cache.hydrate_total,
         cache.hydrate_fetched,
         cache.hydrate_filled,
+        cache.enospc_passed,
+        cache.enospc_reads,
+        cache.enospc_channel_reads,
+        cache.held_longest_ms,
+        cache.fetching_bytes,
+        cache.fetching_bytes_max,
     ]
 }
 
@@ -1675,6 +1734,12 @@ fn cache_of(fields: &[u64; CACHE_FIELDS]) -> CacheShown {
         hydrate_total: fields[33],
         hydrate_fetched: fields[34],
         hydrate_filled: fields[35],
+        enospc_passed: fields[36],
+        enospc_reads: fields[37],
+        enospc_channel_reads: fields[38],
+        held_longest_ms: fields[39],
+        fetching_bytes: fields[40],
+        fetching_bytes_max: fields[41],
     }
 }
 
@@ -1709,6 +1774,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        28
+    } else if is(TWENTY_SEVENTH_LEN, TWENTY_SEVENTH_MAGIC) {
         27
     } else if is(TWENTY_SIXTH_LEN, TWENTY_SIXTH_MAGIC) {
         26
@@ -1784,6 +1851,9 @@ fn decode(bytes: &[u8]) -> Option<Status> {
         counters.last_command_failure = failure_at(after(280));
         if version >= 22 {
             counters.stop_left = field(1448);
+        }
+        if version >= 28 {
+            counters.in_flight_max = field(HELD_MAX_AT);
         }
         let count = field(after(288));
         let cuts = CutsShown {
@@ -1890,12 +1960,14 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             // evicted: they and the passes read as 0; the twenty-fifth's
             // before the scrub: it, the blocks passed and the expiries
             // read as 0; the twenty-sixth's before hydration: its seven
-            // read as 0.
+            // read as 0; the twenty-seventh's before the ENOSPC
+            // pass-through's counts and G2's figures: they read as 0.
             cache: (version >= 24).then(|| {
                 let fields = match version {
                     24 => TWENTY_FOURTH_CACHE_FIELDS,
                     25 => TWENTY_FIFTH_CACHE_FIELDS,
                     26 => TWENTY_SIXTH_CACHE_FIELDS,
+                    27 => TWENTY_SEVENTH_CACHE_FIELDS,
                     _ => CACHE_FIELDS,
                 };
                 cache_of(&std::array::from_fn(|i| {
@@ -2454,6 +2526,12 @@ const CACHE_KEYS: [&str; CACHE_FIELDS] = [
     "cache_hydrate_total",
     "cache_hydrate_fetched",
     "cache_hydrate_filled",
+    "cache_enospc_passed",
+    "cache_enospc_reads",
+    "cache_enospc_channel_reads",
+    "cache_held_longest_ms",
+    "cache_fetching_bytes",
+    "cache_fetching_bytes_max",
 ];
 
 /// What `status` prints: keys and values, in order.
@@ -2551,6 +2629,10 @@ pub fn report(
             ("held", c.in_flight),
         ] {
             lines.push((key, value.to_string()));
+        }
+        // The most held at once: only from a file that holds it.
+        if s.version >= 28 {
+            lines.push(("held_max", c.in_flight_max.to_string()));
         }
         // The commands the driver ended otherwise than OK: only from a
         // file that holds them, so that a file of an older version
@@ -2761,7 +2843,9 @@ pub fn report(
         // twenty-fifth, 0 for the twenty-fourth; the scrub, the
         // blocks passed through and the expiries from the
         // twenty-sixth, 0 before; hydration's from the twenty-seventh,
-        // `idle`, `none` and 0 before): every key, whatever the volume, and
+        // `idle`, `none` and 0 before; the ENOSPC pass-through's counts
+        // and G2's figures from the twenty-eighth, 0 before): every key,
+        // whatever the volume, and
         // the bytes of the regions written since the last cut on a `cache`
         // volume.
         if let Some(cache) = shown.cache {

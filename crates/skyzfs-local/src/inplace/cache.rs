@@ -190,6 +190,11 @@ pub(crate) struct Cache<F> {
     /// blocks of it that are read-ahead: outside the waiting reads' own
     /// blocks when it was begun).
     fetching: BTreeMap<u64, (u64, u64)>,
+    /// The blocks of the fetches under way (the first figures of
+    /// [`Cache::fetching`]), and the most at once since the start
+    /// (M3.9's preparation: G2's figures).
+    fetching_blocks: u64,
+    fetching_blocks_max: u64,
     /// The ranges the channel's reads wait for, oldest first, at most
     /// [`AWAITED_KEPT`]. A failed fetch answers only the channel's reads
     /// that were waiting for its blocks when it ended, as it fails only
@@ -472,6 +477,13 @@ pub struct CacheFigures {
     /// passed through at ENOSPC (a block of it at least), since the
     /// start.
     pub enospc_channel_reads: u64,
+    /// The bytes of the fetches under way now: a read's miss, its
+    /// read-ahead, a channel's read, hydration's walk. Each becomes a
+    /// fill of at most as many bytes when it ends (M3.9's preparation:
+    /// G2's figures).
+    pub fetching_bytes: u64,
+    /// The most bytes of fetches under way at once since the start.
+    pub fetching_bytes_max: u64,
 }
 
 /// What the start did with the marks it found.
@@ -505,6 +517,8 @@ impl<F> Cache<F> {
             ahead_cap,
             ahead: 0,
             fetching: BTreeMap::new(),
+            fetching_blocks: 0,
+            fetching_blocks_max: 0,
             awaited: VecDeque::new(),
             reads: VecDeque::new(),
             firming: None,
@@ -587,11 +601,22 @@ impl<F> Cache<F> {
     /// Begin a fetch of `count` blocks from `first` that no read asked
     /// for (hydration's, `hydrate.rs`): under way among the others, so
     /// that no read asks for its blocks again and eviction takes no
-    /// chunk under it, and none of it read-ahead.
-    pub(super) fn begin_own_fetch(&mut self, first: u64, count: u64) {
+    /// chunk under it, and none of it read-ahead. Counted among the
+    /// fetches' bytes under way unless `counted` is false (a defect's).
+    pub(super) fn begin_own_fetch(&mut self, first: u64, count: u64, counted: bool) {
         self.fetching.insert(first, (count, 0));
+        if counted {
+            self.fetching_began(count);
+        }
         self.figures.fetches += 1;
         self.fetch.begin(first, count);
+    }
+
+    /// A fetch of `count` blocks began: the blocks under way, and the
+    /// most at once.
+    fn fetching_began(&mut self, count: u64) {
+        self.fetching_blocks += count;
+        self.fetching_blocks_max = self.fetching_blocks_max.max(self.fetching_blocks);
     }
 }
 
@@ -860,6 +885,7 @@ impl<D: Dir> InPlace<D> {
                 }
                 let ahead = (at..end).filter(|&b| !owned(b)).count() as u64;
                 cache.fetching.insert(at, (end - at, ahead));
+                cache.fetching_began(end - at);
                 cache.ahead += ahead;
                 cache.figures.fetches += 1;
                 cache.fetch.begin(at, end - at);
@@ -901,6 +927,7 @@ impl<D: Dir> InPlace<D> {
             let kept = self.mutants.has(Mutants::CACHE_AHEAD_KEPT);
             let Some(count) = self.cache.as_mut().and_then(|cache| {
                 let (count, ahead) = cache.fetching.remove(&first)?;
+                cache.fetching_blocks = cache.fetching_blocks.saturating_sub(count);
                 // The read-ahead under way falls here alone.
                 if !kept {
                     cache.ahead -= ahead;
@@ -2152,6 +2179,8 @@ impl<D: Dir> InPlace<D> {
                 passes: evicted.passes,
                 scrub: cache.scrub,
                 ahead_bytes: cache.ahead.saturating_mul(BLOCK_SIZE),
+                fetching_bytes: cache.fetching_blocks.saturating_mul(BLOCK_SIZE),
+                fetching_bytes_max: cache.fetching_blocks_max.saturating_mul(BLOCK_SIZE),
                 ahead_cap: cache.ahead_cap,
                 ..cache.figures
             }

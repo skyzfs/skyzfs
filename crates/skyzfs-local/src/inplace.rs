@@ -729,6 +729,12 @@ impl MoreMutants {
     /// A read answered from content passed through at ENOSPC is not
     /// counted, the kernel's nor the channel's.
     pub(crate) const ENOSPC_READS_UNCOUNTED: u32 = 1 << 4;
+    /// The longest a write was held is the oldest held write's age now
+    /// only: not kept once that write is answered.
+    pub(crate) const HELD_LONGEST_NOT_KEPT: u32 = 1 << 5;
+    /// The fetches under way leave out hydration's walk's own, in their
+    /// bytes and in the most at once.
+    pub(crate) const FETCHING_LEAVES_OUT_THE_WALK: u32 = 1 << 6;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -1864,7 +1870,8 @@ impl<D: Dir> InPlace<D> {
 
     fn complete(&mut self, id: RequestId, result: Result<(), BlkError>, buf: Option<Buf>) {
         self.cuts.ended(id);
-        self.space.completed(id);
+        let keep_longest = !self.more.has(MoreMutants::HELD_LONGEST_NOT_KEPT);
+        self.space.completed(id, keep_longest);
         if let Some(number) = self.flushing.remove(&id) {
             if let Some(state) = &mut self.state {
                 if result.is_ok() {

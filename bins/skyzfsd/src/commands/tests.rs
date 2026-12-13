@@ -182,6 +182,7 @@ fn sample() -> Status {
             write_zeroes: 9,
             refused: 0,
             in_flight: 2,
+            in_flight_max: 2,
             commands_aborted: 0,
             commands_failed: 0,
             last_command_failure: 0,
