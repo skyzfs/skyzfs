@@ -259,12 +259,16 @@ def cold_leg(out, label):
     r['ivs'] = ivs
     r['roll'] = rolling(ivs, r['t0']) if r['t0'] is not None else []
     r['last_t'] = (ivs[-1][1] - r['t0']) if ivs and r['t0'] else None
-    r['walk'], r['walk_fetched'] = mp.hydrate_rate(polls)
     prom = None
-    for p in polls:
+    upto = polls
+    for i, p in enumerate(polls):
         if p.get('s', {}).get('cache_hydrate', '').startswith('promoted'):
             prom = p['ms'] / 1000
+            upto = polls[:i + 1]
             break
+    # The walk's rate to its first look as promoted: the looks after it
+    # would dilute it.
+    r['walk'], r['walk_fetched'] = mp.hydrate_rate(upto)
     r['promoted_t'] = prom - r['t0'] if prom and r['t0'] else None
     after = [n / (b - a) for a, b, n in ivs
              if prom is not None and a >= prom and b > a]

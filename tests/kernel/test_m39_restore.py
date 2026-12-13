@@ -263,6 +263,22 @@ class Chhalf(Base):
         self.assertAlmostEqual(fig['hyd']['promoted_t'], 260.0)
         self.assertAlmostEqual(fig['hyd']['walk'], 256.0, places=0)
 
+    def test_the_walk_rate_ends_at_the_promotion(self):
+        # Planted: the looks after the promotion counted (the rate
+        # diluted). The fixture grows cache_hydrated 256 MiB/s up to the
+        # promotion at t=200 and stays there after.
+        self.good()
+        self.cold('hyd', self.steady(11, 600.0), promote_at=200)
+        d = os.path.join(self.out, 'chhalf', 'hyd', 'polls.jsonl')
+        with open(d, encoding='utf-8') as f:
+            rows = [json.loads(ln) for ln in f]
+        for r in rows:
+            if r['s']['cache_hydrate'] == 'promoted':
+                r['s']['cache_hydrated'] = str(200 * 65536)
+        write(d, ''.join(json.dumps(r) + '\n' for r in rows))
+        fig = self.hh()[2]
+        self.assertAlmostEqual(fig['hyd']['walk'], 256.0, places=0)
+
     def test_below_half_fails(self):
         # Planted: a third, not a half.
         self.good()
