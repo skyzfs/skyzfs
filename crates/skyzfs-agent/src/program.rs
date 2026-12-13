@@ -718,8 +718,8 @@ usage:
   skyzfs-agent restore --endpoint URL --bucket B --source SRC --snapshot T --clone NAME
                        --pool POOL --altroot ALT --work WORK --log LOG
                        --launcher PATH --reguid PATH [--reguid-ids UID:GID]
-                       [--skyzfsd PATH] [--run-dir RUN]
-  skyzfs-agent browse  as restore, without --log
+                       [--skyzfsd PATH] [--run-dir RUN] [--hydrate[=MIB]]
+  skyzfs-agent browse  as restore, without --log and --hydrate
   skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
                        --discard-local [--onto HEAD --yes] [--skyzfsd PATH]
 where:
@@ -756,7 +756,12 @@ where:
        LOG a local device or a preallocated file for the pool's log;
        PATH skyzfs-reguid-launch and the GUID tool skyzfs-reguid; UID:GID
        the ids the tool runs under, its own (65533:65533 by default);
-       two restores at once on one node need different ids
+       two restores at once on one node need different ids; --hydrate
+       passes --hydrate[=MIB] to the skyzfsd serve it starts, which reads
+       the blocks the clone does not hold in the background, MIB MiB a
+       second at most (1 to 4096; skyzfsd's 32 bare), and promotes the
+       volume to complete once it holds every block: the restore still
+       starts on the cache volume, and the agent promotes nothing
   rebase: the way out of a cache volume's stop for want of a descent
        (status no_descent), offline: stop run (it holds DIR) and give up
        each publish under way first, while the volume still serves and
@@ -914,7 +919,7 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 10] = [
+const FLAGS: [&str; 11] = [
     "give-up",
     "retry",
     "mount-early",
@@ -925,6 +930,7 @@ const FLAGS: [&str; 10] = [
     "discard-local",
     "yes",
     "pool-exported",
+    "hydrate",
 ];
 
 /// The options not yet taken.
@@ -1041,6 +1047,7 @@ impl Options {
             ("mount-early", true),
             ("unguarded", true),
             ("log", true),
+            ("hydrate", true),
             ("head", false),
         ] {
             if only != restore && self.options.iter().any(|(k, _)| k == key) {
@@ -1104,6 +1111,11 @@ impl Options {
             Some(ids) => command::tool_ids(&ids).map_err(Usage)?,
             None => command::TOOL_IDS,
         };
+        let hydrate = match self.take("hydrate") {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(mib)) => Some(Some(command::hydrate_mib(&mib).map_err(Usage)?)),
+        };
         Ok(Restore {
             setup: Setup {
                 skyzfsd: self
@@ -1120,6 +1132,7 @@ impl Options {
                     .absolute("run-dir")?
                     .unwrap_or_else(|| PathBuf::from(command::RUN_DIR)),
                 work: self.required_absolute("work")?,
+                hydrate,
             },
             options: Options {
                 snapshot,

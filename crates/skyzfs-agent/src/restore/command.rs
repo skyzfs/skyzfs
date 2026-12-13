@@ -111,6 +111,17 @@ pub fn kill_points() -> Vec<String> {
         .collect()
 }
 
+/// `--hydrate=MIB`: a whole number of MiB a second, 1 to 4096, as
+/// `skyzfsd serve --hydrate=MIB` takes it (M3.7).
+pub fn hydrate_mib(mib: &str) -> Result<u64, String> {
+    match mib.parse::<u64>() {
+        Ok(n) if (1..=4096).contains(&n) && !mib.starts_with('+') => Ok(n),
+        _ => Err(format!(
+            "--hydrate: {mib:?} is not a whole number of MiB a second from 1 to 4096"
+        )),
+    }
+}
+
 /// A snapshot's name as `skyzfsd clone` takes it: 1 to 128 of `A-Z`,
 /// `a-z`, `0-9`, `.`, `-` and `_`.
 pub fn snapshot_name(t: &str) -> Result<(), String> {
@@ -525,6 +536,7 @@ mod tests {
                 clone: "c".into(),
                 run_dir: "/run/skyzfsd".into(),
                 work: work.to_path_buf(),
+                hydrate: None,
             },
             options: Options {
                 snapshot: "t".into(),
