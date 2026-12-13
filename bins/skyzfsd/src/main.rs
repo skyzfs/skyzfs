@@ -49,6 +49,16 @@ fn run(command: &Command) -> Output {
             ),
             Err(e) => failed(format!("reading the boot id: {e}")),
         },
+        Command::Rebase(rebasing) => match Now::read() {
+            Ok(now) => skyzfsd::rebase::rebase(
+                rebasing,
+                &mut kernel(),
+                now.boot,
+                skyzfsd::rebase::look_within,
+                &mut skyzfsd::rebase::reached(rebasing.kill_at),
+            ),
+            Err(e) => failed(format!("reading the boot id: {e}")),
+        },
         Command::Clone(cloning) => {
             let id = match random_id() {
                 Ok(id) => id,

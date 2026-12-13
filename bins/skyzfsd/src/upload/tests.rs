@@ -1060,7 +1060,7 @@ fn the_status_shows_why_a_cache_volumes_cut_waits_whole() {
         (None, None, "no cut pending"),
     ] {
         let why = skyzfs_upload::no_descent_why(
-            4_000_000_000,
+            Some(4_000_000_000),
             &[0xab; 32],
             &[0xcd; 32],
             pending,
@@ -1210,11 +1210,20 @@ fn the_status_shows_the_uploader_as_it_is() {
         ),
         (
             skyzfs_upload::Step::BaseNotSynced {
-                number: 4,
+                number: Some(4),
                 why: "the store is no longer served".into(),
             },
             "stopped: cut 4: the base not recorded: the store is no longer served, and \
              nothing more is uploaded by this instance",
+        ),
+        // At the start check, with no cut held (M3.8).
+        (
+            skyzfs_upload::Step::BaseNotSynced {
+                number: None,
+                why: "the store is no longer served".into(),
+            },
+            "stopped: the start check: the base not recorded: the store is no longer served, \
+             and nothing more is uploaded by this instance",
         ),
     ] {
         let said = skyzfs_upload::stopped_why(&step).expect("a stop");
@@ -1363,17 +1372,19 @@ impl Store for Empty {
     }
 }
 
-/// The queue's thread: answers after each wake until the desk closes.
-fn queue_thread(desk: Arc<Desk>, woken: mpsc::Receiver<()>) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut store = Empty;
-        loop {
-            let _ = woken.recv_timeout(Duration::from_millis(5));
-            if desk.closed() {
-                return;
-            }
-            desk.answer(&mut store);
+/// The queue's thread: answers from `store` after each wake until the
+/// desk closes.
+fn queue_thread(
+    desk: Arc<Desk>,
+    woken: mpsc::Receiver<()>,
+    mut store: impl Store + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || loop {
+        let _ = woken.recv_timeout(Duration::from_millis(5));
+        if desk.closed() {
+            return;
         }
+        desk.answer(&mut store);
     })
 }
 
@@ -1424,6 +1435,18 @@ fn uploading_around(
     publishes: Publishes,
     around: impl Around,
 ) -> Up {
+    uploading_over(world, take, before, publishes, around, Empty)
+}
+
+/// [`uploading_around`], the queue's thread answering from `store`.
+fn uploading_over(
+    world: &World,
+    take: bool,
+    before: impl FnOnce(&Runtime),
+    publishes: Publishes,
+    around: impl Around,
+    store: impl Store + Send + 'static,
+) -> Up {
     world.place(SIZE).expect("made");
     let mut at = start(world.keeper("node-a"), false);
     if take {
@@ -1435,7 +1458,7 @@ fn uploading_around(
     let desk = Desk::new(move || {
         let _ = wake.send(());
     });
-    let queue = queue_thread(Arc::clone(&desk), woken);
+    let queue = queue_thread(Arc::clone(&desk), woken, store);
     let asked = Arc::clone(&desk);
     let make = maker(
         Arc::clone(&world.store),
@@ -1919,4 +1942,150 @@ fn the_carry_hook_passes_the_channel_on_and_counts_the_publishes_accepted() {
     assert_eq!(carry.accepted(), 1);
     assert_eq!(up.end(false, END_LIMIT), Ended::Kept);
     queue.join().expect("the queue's thread");
+}
+
+/// A `cache` volume's store restarted with a recorded base and no cut
+/// held (M3.8, the start check), that writes down each ask of the cuts
+/// and of its base, and each word of eviction it is told.
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[derive(Clone, Default)]
+struct Restarted {
+    said: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+impl Restarted {
+    fn say(&self, word: &'static str) {
+        self.said.lock().expect("the words").push(word);
+    }
+
+    fn said(&self) -> Vec<&'static str> {
+        self.said.lock().expect("the words").clone()
+    }
+
+    fn count(&self, word: &str) -> usize {
+        self.said().iter().filter(|said| **said == word).count()
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+impl Store for Restarted {
+    fn uploadable(&mut self) -> Option<Uploadable> {
+        self.say("uploadable");
+        None
+    }
+    fn read(&mut self, _: u64, _: u64, _: &mut Buf) -> std::io::Result<CutSlice> {
+        Err(std::io::Error::other("no cut"))
+    }
+    fn begin_sync_copies(&mut self, _: u64) -> std::io::Result<()> {
+        Err(std::io::Error::other("no cut"))
+    }
+    fn copies_synced(&mut self, _: bool) -> Option<std::io::Result<()>> {
+        None
+    }
+    fn release(&mut self, _: u64) -> Released {
+        Released::Gone
+    }
+    fn name_committed(&mut self, _: u64, _: u64) -> bool {
+        false
+    }
+    fn abandon_all(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+    fn cuts(&mut self) -> skyzfs_upload::CutsNow {
+        skyzfs_upload::CutsNow::default()
+    }
+    fn read_volume(&mut self, _: u64, _: &mut skyzfs_blk::Buf) -> std::io::Result<bool> {
+        Err(std::io::Error::other("this store reads no volume"))
+    }
+    fn base_recorded(&mut self) -> Option<skyzfs_upload::CacheBase> {
+        self.say("recorded");
+        // Not head: the start check finds no descent.
+        Some(skyzfs_upload::CacheBase {
+            base: [0xB5; 32],
+            pending: None,
+            rebased: None,
+        })
+    }
+    fn allow_eviction(&mut self, allowed: bool) {
+        self.say(if allowed { "allowed" } else { "stopped" });
+    }
+}
+
+/// `serve --plant no-start-check` (a build with the test hooks): the
+/// uploader's driver makes no start check (M3.8). A `cache` volume
+/// restarted with a recorded base and no cut held starts as before the
+/// check came: its base is never asked for, eviction is never told
+/// (the status's `upload_eviction not_told`, the store's eviction not
+/// allowed as at its start), and the driver idles, judging nothing,
+/// step after step. Without the plant, the same start judges at its
+/// first step: the base asked once, and here, head not from it, eviction
+/// stopped and uploads with it (the start check's own tests are
+/// `skyzfs-upload`'s `tests/cache.rs`).
+///
+/// Mutants: [`Planted`]'s `start_check` true whatever it was given;
+/// the uploader's thread, or `Uploader::skip_start_check`, does not skip
+/// the check.
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[test]
+fn the_plant_no_start_check_makes_no_start_check() {
+    use skyzfs_ublk::status::EvictionShown;
+    for start_check in [false, true] {
+        let world = World::new();
+        let store = Restarted::default();
+        let (_, inbox) = tokio::sync::mpsc::channel(1);
+        let publishes = Publishes {
+            attachment: None,
+            state: None,
+            rewound: 0,
+            inbox,
+            told: Box::new(|_, _| {}),
+        };
+        let around = Planted::new(Plain, start_check);
+        let (up, posts, queue, _) =
+            uploading_over(&world, true, |_| {}, publishes, around, store.clone());
+        let began = std::time::Instant::now();
+        // Planted: three steps with no cut held (one every IDLE), each a
+        // chance for the check. Not: the check's word of eviction.
+        while if start_check {
+            store.count("stopped") == 0
+        } else {
+            store.count("uploadable") < 3
+        } {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "start check {start_check}: {:?}",
+                store.said()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let shown = loop {
+            let shown = posts
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a post within 10 s");
+            let eviction = shown.figures.eviction;
+            if !start_check || eviction == Some(EvictionShown::Stopped) {
+                break shown;
+            }
+        };
+        let said = store.said();
+        if start_check {
+            assert_eq!(store.count("recorded"), 1, "{said:?}");
+            assert_eq!(store.count("allowed"), 0, "{said:?}");
+        } else {
+            assert_eq!(store.count("recorded"), 0, "{said:?}");
+            assert_eq!(
+                store.count("allowed") + store.count("stopped"),
+                0,
+                "{said:?}"
+            );
+            assert_eq!(shown.figures.eviction, Some(EvictionShown::NotTold));
+            assert_eq!(shown.state, UploadStateShown::Idle);
+            for shown in posts.try_iter() {
+                assert_eq!(shown.figures.eviction, Some(EvictionShown::NotTold));
+            }
+        }
+        assert_eq!(up.end(true, RELEASE_LIMIT), Ended::Released);
+        queue.join().expect("the queue's thread ended at the close");
+    }
 }

@@ -364,8 +364,11 @@ fn hex(bytes: &[u8]) -> String {
 /// another live instance's swap of the same cut (S-2 of #212's review),
 /// and the reason says so in place of the pending cut's group, to stay
 /// within the 128 bytes.
+///
+/// At the start check, with no cut held (`number` `None`, M3.8), the
+/// reason begins "no cut held" in place of the cut that waits.
 pub fn no_descent_why(
-    number: u64,
+    number: Option<u64>,
     head: &CommitHash,
     base: &CommitHash,
     pending: Option<PendingCut>,
@@ -386,8 +389,12 @@ pub fn no_descent_why(
         }
         None => "no cut pending".to_string(),
     };
+    let who = match number {
+        Some(number) => format!("cut {number} waits"),
+        None => "no cut held".to_string(),
+    };
     format!(
-        "cut {number} waits: head {} not from base {}, {pending}",
+        "{who}: head {} not from base {}, {pending}",
         hex(&head[..8]),
         hex(&base[..8])
     )
@@ -399,8 +406,12 @@ pub fn no_descent_why(
 pub fn stopped_why(step: &Step) -> Option<String> {
     match step {
         Step::Kept { number } => Some(format!("the store kept cut {number}")),
-        Step::BaseNotSynced { number, why } => {
-            Some(format!("cut {number}: the base not recorded: {why}"))
+        Step::BaseNotSynced {
+            number: Some(number),
+            why,
+        } => Some(format!("cut {number}: the base not recorded: {why}")),
+        Step::BaseNotSynced { number: None, why } => {
+            Some(format!("the start check: the base not recorded: {why}"))
         }
         _ => None,
     }
@@ -460,6 +471,10 @@ pub struct Uploader<L, R, F, M> {
     publishing: Option<Publishing>,
     /// The retires asked and not yet taken ([`Control::Retire`]).
     retires: VecDeque<RetireAsk>,
+    /// Whether the driver, once made, makes its start check
+    /// ([`Uploader::skip_start_check`]).
+    #[cfg(feature = "test-hooks")]
+    start_check: bool,
 }
 
 impl<L, R, F, M> Uploader<L, R, F, M>
@@ -495,6 +510,20 @@ where
             turns: Turns::default(),
             publishing: Some(Publishing::default()),
             retires: VecDeque::new(),
+            #[cfg(feature = "test-hooks")]
+            start_check: true,
+        }
+    }
+
+    /// The test build's `skyzfsd serve --plant no-start-check`: the
+    /// driver, made now or at the first take of the lease, makes no start
+    /// check ([`Driver::skip_start_check`]). Only in a build with the
+    /// feature `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn skip_start_check(&mut self) {
+        self.start_check = false;
+        if let Some(driver) = self.driver.as_mut() {
+            driver.skip_start_check();
         }
     }
 
@@ -635,6 +664,14 @@ where
         if self.publishing().stopped() {
             self.refuse_retires();
         }
+        // The lease lost, whether a renewal or the fence found it: no
+        // check of a held cut will come from this instance, so the store
+        // holds no write over the bound for one (M3.8, step 5).
+        if matches!(self.state, State::LeaseLost { .. }) {
+            if let Some(driver) = self.driver.as_mut() {
+                driver.no_check_to_come().await;
+            }
+        }
         wait
     }
 
@@ -671,6 +708,12 @@ where
                     Driver::with_slices(local, remote, self.slice_blocks)
                         .with_publishing(publishing),
                 );
+                #[cfg(feature = "test-hooks")]
+                if !self.start_check {
+                    if let Some(driver) = self.driver.as_mut() {
+                        driver.skip_start_check();
+                    }
+                }
             }
         }
         let Some(driver) = self.driver.as_mut() else {

@@ -119,6 +119,17 @@ pub const MAX_READ_AHEAD_KIB: u64 = skyzfs_local::inplace::MAX_READ_AHEAD >> 10;
 /// The read-ahead of a `cache` volume unless `--read-ahead-kib` is
 /// given: the store's, 256 KiB.
 pub const DEFAULT_READ_AHEAD_KIB: u64 = skyzfs_local::inplace::DEFAULT_READ_AHEAD >> 10;
+/// The smallest cap `--read-ahead-cap-mib` takes: 1 MiB, a window of
+/// the largest read-ahead (M3.8, step 7).
+pub const MIN_READ_AHEAD_CAP_MIB: u64 = 1;
+/// The largest cap `--read-ahead-cap-mib` takes: 16 GiB, above the most
+/// the read-ahead could hold before it had a cap (about 3 x the largest
+/// depth x the largest window, 12 GiB).
+pub const MAX_READ_AHEAD_CAP_MIB: u64 = 16 << 10;
+/// The cap on a `cache` volume's read-ahead under way unless
+/// `--read-ahead-cap-mib` is given: the store's, 256 MiB (the lead's
+/// ruling on the review of #240).
+pub const DEFAULT_READ_AHEAD_CAP_MIB: u64 = skyzfs_local::inplace::DEFAULT_READ_AHEAD_CAP >> 20;
 /// How long a stop waits for the requests the store holds unless
 /// `--stop-limit-s` is given: 10 s (the lead's ruling on finding 8 of
 /// #203's review).
@@ -149,9 +160,12 @@ pub const USAGE: &str = "usage:
   skyzfsd serve  --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-                 [--read-ahead-kib N] [--stop-limit-s N] [--kernel-has-async-delete]
+                 [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
+                 [--kernel-has-async-delete]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
+  skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
+                 [--run-dir DIR]
   skyzfsd status --dir DIR [--run-dir DIR]
   skyzfsd cuts   --dir DIR [--run-dir DIR]
   skyzfsd publish --dir DIR --name T --attachment HEX --state HEX --after C --group G
@@ -183,7 +197,9 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--kill-at-upload pending:N|advance:N]
                  [--hold-read-in-store SECONDS:OFFSET]
                  [--kill-at-evict mark:N|page:N|sync:N|punch:N]
-                 [--plant hold-error|no-fallback|no-evict|no-wake|punch-first]";
+                 [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]...
+                 (--plant again for more than one, each name once; two pairs are refused)
+  skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.
@@ -375,7 +391,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
   skyzfsd serve --dir DIR [--run-dir DIR] [--acknowledge-failure] [--queues 1] [--depth N]
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
-                [--read-ahead-kib N] [--stop-limit-s N] [--kernel-has-async-delete]
+                [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
+                [--kernel-has-async-delete]
       Serve the volume until SIGTERM. When the device serves, one line
       is printed: ready /dev/ublkbN.
       If another instance holds the volume, serve tries again for 2 s
@@ -405,11 +422,19 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --io-threads N (1 to 64, 8 unless given) does the reads and
       writes on N threads of their own, so that up to N reach the disk
       at once.
-      --depth N (1 to 4096, 64 unless given) is how many requests the
-      queue of a device this serve adds takes at once; a device taken
-      over keeps its own. On a cache volume it also bounds the memory
-      of the read-ahead: about 3 x depth x the read-ahead (below), with
-      the depth the device has, which after a take-over is its own.
+      --depth N (1 to 4096) is how many requests the queue of a device
+      this serve adds takes at once; a device taken over keeps its own.
+      Unless given it is 64, but on a cache volume with a bound (clone
+      --bound), whose writes the bound may hold, each keeping its
+      request: there it is the next power of two at or above
+      zfs_vdev_max_active (the most I/Os ZFS keeps in flight to one
+      leaf vdev), read from /sys/module/zfs/parameters/zfs_vdev_max_active
+      at the start, at least 64 and at most 256, and 256 where it
+      cannot be read. The depth costs memory: each request the queue
+      takes has two buffers of 1 MiB, so about 2 MiB of memory locked
+      per request while serve runs: 128 MiB at depth 64, 512 MiB at
+      256, 8 GiB at 4096. The read-ahead has a cap of its own
+      (--read-ahead-cap-mib, below).
       SIGTERM or SIGINT stops serve in order: nothing more is taken,
       what the store holds is completed and answered, and serve ends
       with status 0. A request the store holds may wait for long (a read
@@ -479,11 +504,14 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       commit, in its place in object storage (its file remote), and with
       it, as far as storage answers, the blocks around it: the aligned
       window of N KiB that holds the miss (--read-ahead-kib, 64 to 1024
-      and a multiple of 4, 256 unless given). The blocks read so are held
-      in memory, at most about 3 x depth x N KiB for the queue (the
-      device's depth: --depth, 64 unless given, or a device's own after
-      a take-over): 48 MiB at the defaults, and 12 GiB at --depth
-      4096 --read-ahead-kib 1024. A read waits while storage
+      and a multiple of 4, 256 unless given). The blocks read so beyond
+      the reads' own, the read-ahead under way, are capped for the
+      volume whatever the depth: --read-ahead-cap-mib N (1 to 16384,
+      256 unless given). A miss whose window would take the read-ahead
+      past the cap reads its own blocks only: its read-ahead is
+      dropped, never waited for, and no read or write waits for the
+      cap. A read's own blocks are held in memory while it waits, as
+      its request is. A read waits while storage
       is out of reach; one the commit cannot answer (a block not there,
       or a commit or tree node that fails its hash check) fails, and the
       volume is served on. A block around a miss that cannot be read
@@ -491,8 +519,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       as any volume: a cut of it holds only the blocks it holds, and
       goes onto head only where head descends from the commit it was
       made from; where head does not, uploads stop and status says why
-      (no_descent). --read-ahead-kib is refused (status 1) for a
-      volume that is not a cache volume, and a cache volume with no
+      (no_descent). --read-ahead-kib and --read-ahead-cap-mib are
+      refused (status 1) for a volume that is not a cache volume, and a cache volume with no
       file remote is refused (status 1).
 
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
@@ -502,6 +530,51 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       stays suspended, and the device keeps its number for as long as
       the pool holds it: detach then waits up to 5 s for the number to
       come free before it says so, with exit status 6.
+
+  skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
+                 [--run-dir DIR]
+      The way out of a cache volume's stop for want of a descent
+      (status no_descent: head is neither the volume's base nor the
+      commit of its pending cut). Offline only: refused with status 5
+      while a daemon holds the volume or any device of this boot sits
+      under its recorded number (a server is live, a device waits for
+      one, or a deleted device is still held open by a pool that was
+      not exported): stop the daemon, export the pool and detach first.
+      --discard-local is the only kind in this version: what this node
+      holds of the volume and object storage does not is given up, the
+      held cuts and every present block, and the volume becomes a cache
+      volume of head as it is now: its base is head, no block is held,
+      and the next serve's first cut goes up whole onto head. In this
+      version, mine-wins is done by hand: while no_descent holds the
+      volume still serves, so copy out of the live pool what is to be
+      kept, give up the agent's publishes under way, then export,
+      detach and discard. Nothing is written to object storage.
+      --pool-exported is the caller's statement that the pool on the
+      volume's device is exported, and is not checked: given by hand
+      (bare) it is the operator's; the agent's form,
+      --pool-exported=agent, which skyzfs-agent passes after it checked
+      the pool, is the supported one. The record of the rebase says
+      which was given.
+      Without --yes it only reads and prints, one `key value` per line:
+      head and its parent, the base and the pending cut as the stored
+      present map has them, head's row, the lease in object storage,
+      the bytes of the held cuts and the present bytes that a discard
+      drops, and the command that approves it; then exits 2. Head is
+      read without the lease. With --yes, --onto HEAD must name head as
+      it is read again then (64 hexadecimal digits): where head moved
+      since, it refuses with status 2 and changes nothing. The row read
+      with head then is approved with it: a row that cannot be read is
+      refused with status 2. Refused with status 12 where head descends
+      from the base, or is its pending cut's commit (the next serve
+      advances to it): nothing to rebase.
+      The discard is recorded first (rebase.record in DIR), and every
+      step of it can be run again: a rebase cut off is ended by the
+      same command run again with --onto the recorded head and --yes
+      (another --onto is refused, status 2), and serve refuses the
+      volume until then (status 13). The image's blocks are deallocated
+      at the end; a file system that cannot deallocate keeps them, and
+      the line printed says so. One line is printed: the head, and the
+      bytes dropped.
 
   skyzfsd status --dir DIR [--run-dir DIR]
       Print the volume's state and the serving daemon's counters, one
@@ -597,7 +670,12 @@ volume;
 11 a stop waited for the requests the store held for its limit
 (--stop-limit-s) and ended without answering them, as after a kill:
 the volume is not failed, and the device waits for the next server,
-which is handed those requests again.
+which is handed those requests again;
+12 rebase refused: head descends from the volume's base, or is its
+pending cut's commit, and there is nothing to rebase;
+13 serve refused: a rebase of the volume has begun and not ended (run
+rebase again): nothing was written, no device was touched, and the
+volume is not failed.
 After a detach only 0 says that nothing of the volume is left attached
 on this node.";
 
@@ -655,6 +733,15 @@ pub enum Exit {
     /// the next server, which the kernel hands them again. The lease in
     /// object storage is kept, as at every end but 0.
     StopForced,
+    /// 12: `rebase` refused: head descends from the volume's base, or is
+    /// the commit of its pending cut, which the next start advances to
+    /// (M3.8 Q8). Uploads are not stopped for want of a descent: there
+    /// is nothing to rebase, and nothing was changed.
+    NoStop,
+    /// 13: `serve` refused: an operator's rebase of the volume has begun
+    /// and not ended (M3.8 Q8). The store wrote nothing, no device was
+    /// touched, and the volume is not failed: run `rebase` again.
+    RebaseBegun,
 }
 
 impl Exit {
@@ -673,6 +760,8 @@ impl Exit {
             Exit::NotStarted => 9,
             Exit::LeaseHeld => 10,
             Exit::StopForced => 11,
+            Exit::NoStop => 12,
+            Exit::RebaseBegun => 13,
         }
     }
 
@@ -687,8 +776,8 @@ impl Exit {
 pub enum UsageError {
     /// No command, or one that does not exist.
     #[error(
-        "expected a command: create, serve, detach, status, cuts, publish, publish-progress, \
-         withdraw, look or retire"
+        "expected a command: create, serve, detach, rebase, status, cuts, publish, \
+         publish-progress, withdraw, look or retire"
     )]
     Command,
     /// An argument that is not an option of the command.
@@ -700,6 +789,10 @@ pub enum UsageError {
     /// An option given twice.
     #[error("{0}: given more than once")]
     Twice(String),
+    /// An option that may be given more than once given twice with the
+    /// same value: the option, the value.
+    #[error("{0} {1}: given more than once")]
+    TwiceWith(String, String),
     /// An option without its value, or a flag with one.
     #[error("{0}: {1}")]
     Value(String, &'static str),
@@ -805,8 +898,11 @@ pub struct Serve {
     /// milestone serves ([`MAX_QUEUES`]). A device that is taken over
     /// keeps its own.
     pub queues: u16,
-    /// Depth of each queue of a device this instance adds.
-    pub depth: u16,
+    /// `--depth`: the depth of each queue of a device this instance
+    /// adds, where given (1 to [`MAX_DEPTH`]). `None`: serve sizes it
+    /// (`crate::depth::depth_for`): [`DEFAULT_DEPTH`], or from
+    /// `zfs_vdev_max_active` on a bounded `cache` volume (M3.8, Q4).
+    pub depth: Option<u16>,
     /// `--io-threads`: how the store reads and writes (direct I/O on
     /// that many threads).
     pub in_place_io: skyzfs_local::inplace::IoMode,
@@ -838,6 +934,12 @@ pub struct Serve {
     /// [`DEFAULT_READ_AHEAD_KIB`] otherwise). Only for a `cache` volume:
     /// the serve refuses it for another.
     pub read_ahead_kib: Option<u64>,
+    /// `--read-ahead-cap-mib`: the cap on a `cache` volume's read-ahead
+    /// under way, in MiB, where given ([`MIN_READ_AHEAD_CAP_MIB`] to
+    /// [`MAX_READ_AHEAD_CAP_MIB`]; [`DEFAULT_READ_AHEAD_CAP_MIB`]
+    /// otherwise; M3.8, step 7). Only for a `cache` volume: the serve
+    /// refuses it for another.
+    pub read_ahead_cap_mib: Option<u64>,
     /// `--stop-limit-s`: how long a stop waits for the requests the
     /// store holds, in seconds, where given ([`MIN_STOP_LIMIT_S`] to
     /// [`MAX_STOP_LIMIT_S`]; [`DEFAULT_STOP_LIMIT_S`] otherwise).
@@ -881,9 +983,12 @@ pub struct Hooks {
     /// Where an eviction kills the daemon (`crate::serve`'s
     /// `kill_at_evict`).
     pub kill_at_evict: Option<KillAtEvict>,
-    /// The rule of the holds or of eviction the store breaks on purpose
-    /// (`crate::serve`'s `plant`).
-    pub plant: Option<Plant>,
+    /// The rules of the holds or of eviction the store breaks on purpose
+    /// (`crate::serve`'s `plant`), and the uploader's start check skipped
+    /// (`no-start-check`, `crate::serve`'s `plant_uploader`): each
+    /// `--plant` given, in the order given, each once, none of
+    /// [`REFUSED_PLANTS`]'s pairs. Empty with no `--plant`.
+    pub plants: Vec<Plant>,
 }
 
 /// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
@@ -955,6 +1060,11 @@ pub enum KillAtEvict {
 /// catches it (`skyzfs_local::inplace`'s `plant.rs`). `no-fallback`,
 /// `no-evict` and `punch-first` are refused but on a `cache` volume
 /// whose file records a bound: they would change nothing elsewhere.
+/// `no-start-check` is the uploader's, not the store's: refused but on
+/// a `cache` volume, and with `--serve-without-upload`. The option may
+/// be given more than once, each name once, to plant more than one;
+/// each is refused as it would be alone, and the pairs of
+/// [`REFUSED_PLANTS`] are refused together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plant {
     /// `hold-error`: a write that a hold (the bound's, free space's,
@@ -967,12 +1077,51 @@ pub enum Plant {
     /// `no-evict`: no pass of eviction starts.
     NoEvict,
     /// `no-wake`: a held write is run again by the free-space timer
-    /// only, never by a pass's punch, a release or eviction allowed.
+    /// only, never by a pass's punch, a release, eviction allowed or the
+    /// upload driver's word that no check is to come.
     NoWake,
     /// `punch-first`: an eviction punches its chunks before the map's
     /// pages are written and synced.
     PunchFirst,
+    /// `no-start-check`: the uploader's driver makes no start check
+    /// (M3.8, `skyzfs_upload::driver`'s module documentation): a `cache`
+    /// volume restarted with no cut held keeps eviction not allowed, and
+    /// nothing is judged until a cut's check, as before the check came.
+    NoStartCheck,
 }
+
+impl Plant {
+    /// The plant's name, as `--plant` takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Plant::HoldError => "hold-error",
+            Plant::NoFallback => "no-fallback",
+            Plant::NoEvict => "no-evict",
+            Plant::NoWake => "no-wake",
+            Plant::PunchFirst => "punch-first",
+            Plant::NoStartCheck => "no-start-check",
+        }
+    }
+}
+
+/// The pairs of plants refused together (a usage error, exit 2): with
+/// the first planted the second changes nothing, so a rig would read
+/// its check's pass as the second plant caught. Every other pair is
+/// taken, and each plant of it planted as it would be alone.
+pub const REFUSED_PLANTS: [(Plant, Plant, &str); 2] = [
+    (
+        Plant::HoldError,
+        Plant::NoWake,
+        "hold-error fails each write a hold would take, so no write is ever held for \
+         no-wake to leave to the timer",
+    ),
+    (
+        Plant::NoEvict,
+        Plant::PunchFirst,
+        "no-evict starts no eviction, so there is none whose punches punch-first could \
+         put before the map's pages",
+    ),
+];
 
 /// `--refuse-one-fetch`: at which start tag 0's first fetch is sent with
 /// no buffer. Whether a serve adds its device or takes it over is known
@@ -1034,6 +1183,27 @@ pub struct Detach {
     pub async_delete_asserted: bool,
 }
 
+/// Who stated that the pool is exported (`rebase --pool-exported`).
+pub use skyzfs_local::inplace::rebase::Stated;
+
+/// `rebase`: the way out of a cache volume's stop for want of a
+/// descent (M3.8 Q8, [`crate::rebase`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebasing {
+    /// The volume.
+    pub volume: Volume,
+    /// `--pool-exported` (the operator's) or `--pool-exported=agent`.
+    pub stated: Stated,
+    /// `--onto HEAD`: the head approved, with `--yes`.
+    pub onto: Option<[u8; 32]>,
+    /// `--yes`: discard; without it, only read and print.
+    pub yes: bool,
+    /// Test hook `--kill-at-rebase STEP`: the step of the discard right
+    /// after which the daemon kills itself, as `kill -9` would
+    /// ([`crate::rebase::reached`]).
+    pub kill_at: Option<skyzfs_local::inplace::rebase::Step>,
+}
+
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -1047,6 +1217,8 @@ pub enum Command {
     Serve(Serve),
     /// `detach`.
     Detach(Detach),
+    /// `rebase`.
+    Rebase(Rebasing),
     /// `status`.
     Status(Volume),
     /// `cuts`, `publish`, `publish-progress`, `withdraw`, `look` or
@@ -1082,6 +1254,7 @@ impl Command {
             Command::Delete(_) => "delete",
             Command::Serve(_) => "serve",
             Command::Detach(_) => "detach",
+            Command::Rebase(_) => "rebase",
             Command::Status(_) => "status",
             Command::Ask(ask) => match ask.request {
                 crate::control::Request::Cuts => "cuts",
@@ -1092,6 +1265,7 @@ impl Command {
                 crate::control::Request::Retire(_) => "retire",
                 crate::control::Request::Read(_) => "read",
                 crate::control::Request::Volume => "volume",
+                crate::control::Request::Scrub(_) => "scrub",
             },
             Command::Help => "help",
         }
@@ -1104,16 +1278,50 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, UsageErr
     parse_with(args, cfg!(feature = "test-hooks"))
 }
 
-/// An option of a command: its name, whether it takes a value, and
-/// whether it is a test hook.
+/// An option of a command: its name, whether it takes a value, whether
+/// it is a test hook, and whether it may be given more than once (with
+/// a different value each time).
 struct Opt {
     name: &'static str,
     value: bool,
     hook: bool,
+    /// A flag that may carry a value of its own, given as `NAME=VALUE`
+    /// only (`--pool-exported=agent`); bare, its value is empty.
+    inline: bool,
+    many: bool,
 }
 
 const fn opt(name: &'static str, value: bool, hook: bool) -> Opt {
-    Opt { name, value, hook }
+    Opt {
+        name,
+        value,
+        hook,
+        inline: false,
+        many: false,
+    }
+}
+
+/// A flag that takes a value only as `NAME=VALUE` ([`Opt::inline`]).
+const fn flag_with_value(name: &'static str) -> Opt {
+    Opt {
+        name,
+        value: false,
+        hook: false,
+        inline: true,
+        many: false,
+    }
+}
+
+/// An option with a value that may be given more than once, each time
+/// with another value.
+const fn repeated(name: &'static str, hook: bool) -> Opt {
+    Opt {
+        name,
+        value: true,
+        hook,
+        inline: false,
+        many: true,
+    }
 }
 
 const CREATE: &[Opt] = &[
@@ -1168,6 +1376,7 @@ const SERVE: &[Opt] = &[
     opt("--lease-ttl-s", true, false),
     opt("--serve-without-upload", false, false),
     opt("--read-ahead-kib", true, false),
+    opt("--read-ahead-cap-mib", true, false),
     opt("--stop-limit-s", true, false),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
@@ -1182,7 +1391,7 @@ const SERVE: &[Opt] = &[
     opt("--kill-at-upload", true, true),
     opt("--hold-read-in-store", true, true),
     opt("--kill-at-evict", true, true),
-    opt("--plant", true, true),
+    repeated("--plant", true),
 ];
 
 const VOLUME: &[Opt] = &[opt("--dir", true, false), opt("--run-dir", true, false)];
@@ -1220,6 +1429,16 @@ const PUBLISH: &[Opt] = &[
     opt("--expiry-s", true, false),
 ];
 
+const REBASE: &[Opt] = &[
+    opt("--dir", true, false),
+    opt("--run-dir", true, false),
+    opt("--discard-local", false, false),
+    flag_with_value("--pool-exported"),
+    opt("--onto", true, false),
+    opt("--yes", false, false),
+    opt("--kill-at-rebase", true, true),
+];
+
 const DETACH: &[Opt] = &[
     opt("--dir", true, false),
     opt("--run-dir", true, false),
@@ -1248,10 +1467,16 @@ impl Given {
             if opt.hook && !hooks {
                 return Err(UsageError::TestOnly(opt.name.into()));
             }
-            if given.iter().any(|(n, _)| *n == opt.name) {
+            if !opt.many && given.iter().any(|(n, _)| *n == opt.name) {
                 return Err(UsageError::Twice(opt.name.into()));
             }
             let value = match (opt.value, inline) {
+                (false, Some(value)) if opt.inline => {
+                    if value.is_empty() {
+                        return Err(UsageError::Value(opt.name.into(), "an empty value"));
+                    }
+                    value
+                }
                 (true, Some(value)) => value,
                 (true, None) => args
                     .next()
@@ -1264,9 +1489,21 @@ impl Given {
             if opt.value && value.is_empty() {
                 return Err(UsageError::Value(opt.name.into(), "needs a value"));
             }
+            if opt.many && given.iter().any(|(n, v)| *n == opt.name && *v == value) {
+                return Err(UsageError::TwiceWith(opt.name.into(), value));
+            }
             given.push((opt.name, value));
         }
         Ok(Self(given))
+    }
+
+    /// Each value of an option that may be given more than once, in the
+    /// order given.
+    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.0
+            .iter()
+            .filter(move |(n, _)| *n == name)
+            .map(|(_, value)| value.as_str())
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -1427,20 +1664,41 @@ fn kill_at_evict(text: &str) -> Result<KillAtEvict, UsageError> {
     }
 }
 
-/// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake` or
-/// `punch-first`.
+/// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake`,
+/// `no-start-check` or `punch-first`.
 fn plant(text: &str) -> Result<Plant, UsageError> {
     match text {
         "hold-error" => Ok(Plant::HoldError),
         "no-fallback" => Ok(Plant::NoFallback),
         "no-evict" => Ok(Plant::NoEvict),
         "no-wake" => Ok(Plant::NoWake),
+        "no-start-check" => Ok(Plant::NoStartCheck),
         "punch-first" => Ok(Plant::PunchFirst),
         _ => Err(UsageError::Value(
             "--plant".into(),
-            "expected hold-error, no-fallback, no-evict, no-wake or punch-first",
+            "expected hold-error, no-fallback, no-evict, no-wake, no-start-check or punch-first",
         )),
     }
+}
+
+/// Each `--plant`, in the order given: each name once (the parse refuses
+/// a name given twice), and none of [`REFUSED_PLANTS`]'s pairs, in
+/// either order.
+fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
+    let plants = given
+        .all("--plant")
+        .map(plant)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (one, other, why) in REFUSED_PLANTS {
+        if plants.contains(&one) && plants.contains(&other) {
+            return Err(UsageError::Refused(format!(
+                "--plant {} with --plant {}: refused together: {why}",
+                one.name(),
+                other.name()
+            )));
+        }
+    }
+    Ok(plants)
 }
 
 /// `--endpoint --bucket --volume`: all three or none.
@@ -1713,6 +1971,15 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             }) {
                 return Err(UsageError::Value("--read-ahead-kib".into(), "out of range"));
             }
+            let read_ahead_cap_mib = given.number("--read-ahead-cap-mib")?;
+            if read_ahead_cap_mib.is_some_and(|mib| {
+                !(MIN_READ_AHEAD_CAP_MIB..=MAX_READ_AHEAD_CAP_MIB).contains(&mib)
+            }) {
+                return Err(UsageError::Value(
+                    "--read-ahead-cap-mib".into(),
+                    "out of range",
+                ));
+            }
             let stop_limit_s = given.number("--stop-limit-s")?;
             if stop_limit_s.is_some_and(|s| !(MIN_STOP_LIMIT_S..=MAX_STOP_LIMIT_S).contains(&s)) {
                 return Err(UsageError::Value("--stop-limit-s".into(), "out of range"));
@@ -1723,7 +1990,10 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 acknowledge_failure: given.flag("--acknowledge-failure"),
                 async_delete_asserted: given.flag(ASYNC_DELETE_OPTION),
                 queues: small("--queues", 1, MAX_QUEUES)?,
-                depth: small("--depth", DEFAULT_DEPTH, MAX_DEPTH)?,
+                depth: given
+                    .get("--depth")
+                    .map(|_| small("--depth", DEFAULT_DEPTH, MAX_DEPTH))
+                    .transpose()?,
                 in_place_io,
                 hold_cuts,
                 intent_region_mib,
@@ -1732,6 +2002,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 lease_ttl_s,
                 serve_without_upload: given.flag("--serve-without-upload"),
                 read_ahead_kib,
+                read_ahead_cap_mib,
                 stop_limit_s,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),
@@ -1756,7 +2027,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .get("--kill-at-evict")
                         .map(kill_at_evict)
                         .transpose()?,
-                    plant: given.get("--plant").map(plant).transpose()?,
+                    plants: plants(&given)?,
                 },
             }))
         }
@@ -1765,6 +2036,57 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             Ok(Command::Detach(Detach {
                 volume: volume(&given)?,
                 async_delete_asserted: given.flag(ASYNC_DELETE_OPTION),
+            }))
+        }
+        "rebase" => {
+            let given = Given::collect(REBASE, args, hooks)?;
+            // The only kind in this version: it is named, so that a
+            // later kind (--keep-local) is not taken for it.
+            if !given.flag("--discard-local") {
+                return Err(UsageError::Missing("--discard-local"));
+            }
+            let stated = match given.get("--pool-exported") {
+                None => return Err(UsageError::Missing("--pool-exported")),
+                Some("") => Stated::Operator,
+                Some("agent") => Stated::Agent,
+                Some(_) => {
+                    return Err(UsageError::Value(
+                        "--pool-exported".into(),
+                        "bare, or =agent",
+                    ))
+                }
+            };
+            let onto = given
+                .get("--onto")
+                .map(|head| {
+                    crate::control::unhex::<32>(head).ok_or(UsageError::Value(
+                        "--onto".into(),
+                        "not 64 hexadecimal digits",
+                    ))
+                })
+                .transpose()?;
+            let yes = given.flag("--yes");
+            if yes && onto.is_none() {
+                return Err(UsageError::Value(
+                    "--yes".into(),
+                    "needs --onto HEAD, the head the dry run printed",
+                ));
+            }
+            let kill_at = given
+                .get("--kill-at-rebase")
+                .map(|step| {
+                    skyzfs_local::inplace::rebase::Step::named(step).ok_or(UsageError::Value(
+                        "--kill-at-rebase".into(),
+                        "not record, begun, token, slots, map, punch or removed",
+                    ))
+                })
+                .transpose()?;
+            Ok(Command::Rebase(Rebasing {
+                volume: volume(&given)?,
+                stated,
+                onto,
+                yes,
+                kill_at,
             }))
         }
         "status" => Ok(Command::Status(volume(&Given::collect(

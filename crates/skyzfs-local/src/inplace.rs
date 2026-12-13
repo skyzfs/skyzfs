@@ -283,7 +283,7 @@ pub use space::{Hold, SpaceFigures};
 pub use start::{
     create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
     identity_of, lock, CutRegion, HoldCuts, OpenError, OpenOptions, Opened, Under, VolumeConfig,
-    DEFAULT_READ_AHEAD, MAX_READ_AHEAD,
+    DEFAULT_READ_AHEAD, DEFAULT_READ_AHEAD_CAP, MAX_READ_AHEAD,
 };
 
 /// Defects, for the tests that show each rule is tested.
@@ -671,9 +671,29 @@ impl Mutants {
     /// M3.8's step 3 (`serve --plant hold-error`, step 4c).
     pub(crate) const HOLD_FAILS: u128 = 1 << 120;
     /// The held writes are run again by the free-space timer only: not
-    /// by a release, an `allow_cache_eviction(true)` or a pass's punch
-    /// (`serve --plant no-wake`, M3.8 step 4c).
+    /// by a release, an `allow_cache_eviction(true)`, an
+    /// `uploader_check_pending(false)` or a pass's punch (`serve --plant
+    /// no-wake`, M3.8 step 4c).
     pub(crate) const HELD_WOKEN_BY_TIMER_ONLY: u128 = 1 << 121;
+    /// The read-ahead's cap is not applied: a miss is widened to its
+    /// window whatever the read-ahead under way (M3.8, step 7).
+    pub(crate) const CACHE_AHEAD_UNCAPPED: u128 = 1 << 122;
+    /// Where a miss's window would take the read-ahead past its cap,
+    /// the store's thread waits for the read-ahead under way to fall
+    /// (as [`Mutants::CACHE_WAITS_FOR_FETCH`] waits for a fetch), for up
+    /// to 10 s, instead of dropping it (M3.8, step 7).
+    pub(crate) const CACHE_AHEAD_WAITS: u128 = 1 << 123;
+    /// The read-ahead under way does not fall when a fetch ends: the
+    /// cap, once reached, drops every later read-ahead (M3.8, step 7).
+    pub(crate) const CACHE_AHEAD_KEPT: u128 = 1 << 124;
+    /// The channel's reads (`volume_read_waits`) count their blocks as
+    /// read-ahead: they take the cap from the kernel's misses (M3.8,
+    /// step 7; finding 3 of the review of #259).
+    pub(crate) const CACHE_CHANNEL_AHEAD: u128 = 1 << 125;
+    /// ENOSPC from a fill's write of the image fails the volume, as
+    /// before (M3.8: such a fill is passed through, and fails neither
+    /// its reads nor the volume).
+    pub(crate) const FILL_ENOSPC_FAILS: u128 = 1 << 126;
 
     pub(crate) fn has(self, flag: u128) -> bool {
         self.0 & flag != 0
@@ -894,6 +914,11 @@ pub struct InPlace<D: Dir> {
     /// The test build's read held in the store (`hold.rs`).
     #[cfg(any(test, feature = "test-hooks"))]
     hold: hold::HoldRead,
+    /// The plant `no-wake`'s last `allow_cache_eviction(true)`, whose
+    /// timer waits 600 ms after it (`plant.rs`); `None` without the
+    /// plant.
+    #[cfg(any(test, feature = "test-hooks"))]
+    no_wake_allowed_at: Option<std::time::Instant>,
     /// The test build's kill point inside an eviction (`evict.rs`, "The
     /// kill points"); empty in a default build.
     evict_kill: evict::KillPoint,
@@ -1431,6 +1456,8 @@ impl<D: Dir> InPlace<D> {
             space: space::Space::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             hold: hold::HoldRead::Off,
+            #[cfg(any(test, feature = "test-hooks"))]
+            no_wake_allowed_at: None,
             evict_kill: evict::KillPoint::default(),
         };
         // What the instance before this one wrote by direct I/O may be
@@ -1445,6 +1472,7 @@ impl<D: Dir> InPlace<D> {
                 start.file,
                 start.fetch,
                 start.read_ahead,
+                start.read_ahead_cap,
                 start.bound,
             ));
             store
@@ -1914,7 +1942,7 @@ impl<D: Dir> InPlace<D> {
         if check == evict::BoundCheck::Held {
             return self.hold(id, op, space::Hold::Bound);
         }
-        if self.held_for_space(&op, check == evict::BoundCheck::Fallback) {
+        if self.held_for_space(&op, self.goes_into_reserve(check)) {
             self.held_for_space_wakes();
             return self.hold(id, op, space::Hold::FreeSpace);
         }
@@ -2671,8 +2699,9 @@ mod plant;
 mod pool;
 pub(crate) mod present;
 mod space;
-pub use cache::{BaseChange, CacheFigures, TakenUp};
-pub use present::{PendingCut, PRESENT_NAME};
+pub use cache::{BaseChange, CacheFigures, TakenUp, SCRUB_EXPIRES};
+pub use present::{Approved, ApprovedRow, PendingCut, RebaseMark, PRESENT_NAME};
+pub mod rebase;
 mod start;
 pub(crate) mod state;
 /// The copies file: what the cut state keeps of a block a held cut
@@ -3539,17 +3568,20 @@ impl<D: Dir> InPlace<D> {
     /// against (M2.4, the uploader's check): every held cut is
     /// abandoned, each counted among the cuts abandoned, their copies
     /// let go, and the next cut holds the whole volume. The numbers of
-    /// the cuts abandoned, oldest first. The intent map is left as it
-    /// is: nothing new was committed, and a start that does not take up
-    /// the cut state counts what the map names against a base the
+    /// the cuts abandoned, oldest first. The intent map's base is left as
+    /// it is: nothing new was committed, and a start that does not take
+    /// up the cut state counts what the map names against a base the
     /// uploader's check will find again that the row does not match.
     ///
     /// On a `cache` volume (M3.1c, the delta rule) the next cut counts
     /// every present block and no absent one: a delta of them onto the
     /// present map's base ([`InPlace::cache_base`]), the counterpart of a
     /// whole cut. An absent block holds the base's content, so no cut
-    /// holds one.
+    /// holds one. Every region of the intent map is named until that
+    /// delta commits (M3.8, item 1, point 9:
+    /// `name_every_region_at_mismatch`, in `inplace/evict.rs`).
     pub fn abandon_all_cuts(&mut self) -> Vec<u64> {
+        self.name_every_region_at_mismatch();
         if self.cache.is_some() && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT) {
             let blocks = self.geometry.size_bytes() / skyzfs_blk::BLOCK_SIZE;
             let present = self.present_runs(0, blocks);
@@ -3977,11 +4009,14 @@ impl<D: Dir> InPlace<D> {
             .is_some_and(|state| state.release(number));
         // A release wakes the pass (M3.8, item 1, point 3): its regions
         // may be candidates now. It runs the held writes again, without
-        // the timer (point 6).
-        self.wake_pass();
+        // the timer (point 6): where it leaves no cut held while eviction
+        // is not allowed, a write the bound held goes past the bound, for
+        // no check will come (`evict.rs`, `BoundCheck::NoCheck`).
+        self.wake_pass_at_release();
         self.run_pass();
         if !self.mutants.has(Mutants::RELEASE_NOT_RETRYING)
             && !self.mutants.has(Mutants::HELD_WOKEN_BY_TIMER_ONLY)
+            && self.release_reruns_held()
         {
             self.run_held();
         }

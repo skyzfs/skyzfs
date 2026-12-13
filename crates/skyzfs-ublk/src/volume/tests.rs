@@ -138,6 +138,16 @@ fn the_stores_errors_are_sorted_into_their_kinds() {
             other => panic!("{other:?}"),
         }
     }
+    // M3.8 Q8: a rebase begun and not ended is its own refusal.
+    match classify(&E::RebaseBegun("a record".into())) {
+        OpenError::RebaseBegun(why) => assert!(
+            why.contains("a rebase of the volume has begun")
+                && why.contains("run skyzfsd rebase again")
+                && why.contains("the volume is not failed"),
+            "{why}"
+        ),
+        other => panic!("{other:?}"),
+    }
     for passing in [
         E::Locked,
         E::Io {

@@ -39,13 +39,15 @@ fn told(steps: &[Step]) -> Vec<Step> {
 /// the volume as the cache holds it (the present blocks written, every
 /// other block the base's), and the base is advanced to the commit with
 /// no cut left pending. Eviction is allowed once the check found head
-/// to be the base.
+/// to be the base. The store takes no check to come until the driver's
+/// first step says one is (M3.8, step 5).
 #[tokio::test]
 async fn a_cache_volumes_cuts_go_up_onto_its_base_and_advance_it() {
     let mut fx = Fixture::cache(31).await;
     let base = fx.base.expect("a base");
     let mut store = fx.start();
     assert_eq!(store.cache_base(), Some(base));
+    assert_eq!(store.cache_check_pending(), Some(false), "at the start");
     fx.write(&mut store, 10, 0x10);
     fx.write(&mut store, 11, 0x00);
     fx.group(&mut store, 7);
@@ -59,6 +61,7 @@ async fn a_cache_volumes_cuts_go_up_onto_its_base_and_advance_it() {
     assert_eq!(up.local().cache_base(), Some(first.head));
     assert_eq!(up.local().cache_pending(), None);
     assert_eq!(up.local().cache_eviction_allowed(), Some(true));
+    assert_eq!(up.local().cache_check_pending(), Some(true));
 
     fx.write(up.local(), 12, 0x12);
     fx.group(up.local(), 8);
@@ -362,8 +365,9 @@ async fn a_cut_found_named_on_a_head_whose_parent_is_not_the_base_does_not_advan
 
 /// Head that does not descend from the base (another writer's commit
 /// onto it) stops uploads and eviction for the rest of the instance:
-/// nothing is committed, the store is told no eviction, and the driver
-/// comes to rest.
+/// nothing is committed, the store is told no eviction and no check to
+/// come (M3.8, step 5: the cut stays held, but its check will not
+/// come), and the driver comes to rest.
 #[tokio::test]
 async fn a_head_that_does_not_descend_from_the_base_stops_uploads_and_eviction() {
     let mut fx = Fixture::cache(34).await;
@@ -376,7 +380,7 @@ async fn a_head_that_does_not_descend_from_the_base_stops_uploads_and_eviction()
     let steps = up.run().await.expect("the check");
     let base = fx.base.expect("a base");
     let [Step::NoDescent {
-        number: 1,
+        number: Some(1),
         head,
         base: recorded,
         pending: None,
@@ -390,13 +394,16 @@ async fn a_head_that_does_not_descend_from_the_base_stops_uploads_and_eviction()
     assert_eq!(up.figures().checked, Checked::NoDescent);
     assert_eq!(up.figures().eviction, Some(false));
     assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert_eq!(up.local().cache_check_pending(), Some(false));
     assert_eq!(up.step().await, Ok(Step::Idle), "at rest for good");
+    assert_eq!(up.local().cache_check_pending(), Some(false));
     assert_eq!(fx.uploaded().await.head, moved, "nothing committed");
     assert_eq!(up.local().held_cuts().len(), 1, "the cut stays held");
 }
 
 /// A pending cut the present map cannot record fails the volume and
-/// stops the driver before the swap: head is still the base.
+/// stops the driver before the swap: head is still the base. The store
+/// is told no check is to come.
 #[tokio::test]
 async fn a_pending_cut_that_cannot_be_recorded_stops_the_driver_before_the_swap() {
     let mut fx = Fixture::cache(35).await;
@@ -406,13 +413,21 @@ async fn a_pending_cut_that_cannot_be_recorded_stops_the_driver_before_the_swap(
     fx.group(&mut store, 7);
     let mut up = fx.driver(store, 8);
     step_until(&mut up, Doing::Committing).await;
+    assert_eq!(up.local().cache_check_pending(), Some(true));
     fx.disk.fail_sync_of(PRESENT_NAME);
     let step = up.step().await.expect("a step");
     assert!(
-        matches!(step, Step::BaseNotSynced { number: 1, .. }),
+        matches!(
+            step,
+            Step::BaseNotSynced {
+                number: Some(1),
+                ..
+            }
+        ),
         "{step:?}"
     );
     assert_eq!(up.doing(), Doing::Stopped);
+    assert_eq!(up.local().cache_check_pending(), Some(false));
     assert_eq!(up.step().await, Ok(Step::Idle));
     assert!(up.local().is_failed());
     assert_eq!(fx.uploaded().await.head, base, "no swap was made");
@@ -420,12 +435,77 @@ async fn a_pending_cut_that_cannot_be_recorded_stops_the_driver_before_the_swap(
 
 /// A base the present map cannot advance after the swap landed fails
 /// the volume and stops the driver with the cut held; the next
-/// instance, started once the operator acknowledged the failure, finds
-/// head to be the pending cut's commit and advances the base to it
-/// before anything else.
+/// instance, started once the operator acknowledged the failure, holds
+/// no cut, and its start check (M3.8) finds head to be the pending cut's
+/// commit and advances the base to it before anything else, and allows
+/// eviction.
+///
+/// Plant: the start check takes head as not descending where it is the
+/// pending cut's commit (no advance, eviction stopped).
 #[tokio::test]
 async fn a_base_that_cannot_be_advanced_after_the_swap_is_advanced_by_the_next_instance() {
     let mut fx = Fixture::cache(36).await;
+    let (base, landed, store) = a_swap_landed_and_the_base_not_advanced(&mut fx).await;
+    let mut up = fx.driver(store, 8);
+    assert_eq!(up.step().await, Ok(Step::Idle), "no cut held");
+    assert_eq!(up.local().cache_base(), Some(landed), "advanced at start");
+    assert_eq!(up.local().cache_pending(), None);
+    assert_eq!(up.figures().bases_advanced, 1);
+    assert_eq!(up.local().cache_eviction_allowed(), Some(true));
+    assert_ne!(landed, base);
+    // The acknowledged start begins a state of its own: the next cut is
+    // of group 8, and goes up onto the advanced base.
+    fx.write(up.local(), 61, 0x61);
+    fx.group(up.local(), 8);
+    let steps = up.run().await.expect("the next instance");
+    assert!(
+        matches!(told(&steps).last(), Some(Step::Uploaded { .. })),
+        "{steps:?}"
+    );
+    let next = fx.assert_uploaded(8, "the next cut").await;
+    assert_eq!(next.parent, Some(landed), "onto the advanced base");
+    assert_eq!(up.local().cache_base(), Some(next.head));
+    assert_eq!(up.local().cache_pending(), None);
+    assert_eq!(
+        up.figures().bases_advanced,
+        2,
+        "to the landed commit at the start check, then to the next"
+    );
+}
+
+/// The start check (M3.8) that finds head to be the pending cut's commit
+/// and cannot record the advance stops the driver as a cut's check
+/// does ([`Step::BaseNotSynced`], with no cut named): eviction is not
+/// allowed, and the store is told no check is to come.
+#[tokio::test]
+async fn a_start_check_that_cannot_advance_the_base_stops_the_driver() {
+    let mut fx = Fixture::cache(46).await;
+    let (_, _, store) = a_swap_landed_and_the_base_not_advanced(&mut fx).await;
+    let mut up = fx.driver(store, 8);
+    fx.disk.fail_write_of(PRESENT_NAME);
+    let step = up.step().await.expect("the start check");
+    assert!(
+        matches!(step, Step::BaseNotSynced { number: None, .. }),
+        "{step:?}"
+    );
+    assert_eq!(up.doing(), Doing::Stopped);
+    assert_eq!(up.figures().eviction, Some(false));
+    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert_eq!(up.local().cache_check_pending(), Some(false));
+    assert!(up.local().is_failed(), "the advance failed the volume");
+    assert_eq!(up.step().await, Ok(Step::Idle), "at rest for good");
+}
+
+/// A swap that landed whose base advance failed the volume, and the
+/// next start, acknowledged, with no cut held: the recorded base, the
+/// commit that landed (head), and the store.
+async fn a_swap_landed_and_the_base_not_advanced(
+    fx: &mut Fixture,
+) -> (
+    skynbd_types::CommitHash,
+    skynbd_types::CommitHash,
+    skyzfs_local::inplace::InPlace<skyzfs_local::sim::SimDisk>,
+) {
     let base = fx.base.expect("a base");
     let mut store = fx.start();
     fx.write(&mut store, 60, 0x60);
@@ -443,7 +523,13 @@ async fn a_base_that_cannot_be_advanced_after_the_swap_is_advanced_by_the_next_i
     fx.disk.fail_write_of(PRESENT_NAME);
     let step = up.step().await.expect("a step");
     assert!(
-        matches!(step, Step::BaseNotSynced { number: 1, .. }),
+        matches!(
+            step,
+            Step::BaseNotSynced {
+                number: Some(1),
+                ..
+            }
+        ),
         "{step:?}"
     );
     assert_eq!(up.doing(), Doing::Stopped);
@@ -455,26 +541,120 @@ async fn a_base_that_cannot_be_advanced_after_the_swap_is_advanced_by_the_next_i
     let store = fx.start_acknowledging(true);
     assert_eq!(store.cache_base(), Some(base), "not advanced");
     assert!(store.cache_pending().is_some(), "the cut still pending");
-    // The acknowledged start begins a state of its own: the next cut is
-    // of group 8, and its check advances the base first.
+    assert!(store.held_cuts().is_empty(), "no cut held");
+    assert_eq!(store.cache_eviction_allowed(), Some(false), "at the start");
+    (base, landed.head, store)
+}
+
+/// A start with a recorded base and no cut held (M3.8, the start
+/// check): the driver's first step judges head against the base once,
+/// as a cut's check does, and allows eviction where head is the base.
+/// Before it, a `cache` volume restarted with no cut to come (its pool
+/// exported, or read only) never allowed eviction, while its fills,
+/// which are not checked (the M3.8 note, item 1, point 9), grew its
+/// image. The check is made once: a later step with no cut judges
+/// nothing, and the next cut's check judges again ("a restart judges
+/// again at its next cut", Q3 of M3.1c).
+///
+/// Plant: the driver never checks at start (eviction stays not
+/// allowed).
+#[tokio::test]
+async fn a_start_with_no_cut_allows_eviction_where_head_is_the_base() {
+    let mut fx = Fixture::cache(91).await;
+    let store = fx.start();
+    assert!(store.held_cuts().is_empty());
+    assert_eq!(store.cache_eviction_allowed(), Some(false), "at the start");
     let mut up = fx.driver(store, 8);
     assert_eq!(up.step().await, Ok(Step::Idle), "no cut held");
-    fx.write(up.local(), 61, 0x61);
-    fx.group(up.local(), 8);
-    let steps = up.run().await.expect("the next instance");
+    assert_eq!(up.local().cache_eviction_allowed(), Some(true));
+    assert_eq!(up.figures().eviction, Some(true));
+    assert_eq!(up.figures().checked, Checked::Unchecked, "no cut checked");
+    assert_eq!(up.figures().bases_advanced, 0);
+    assert_eq!(up.local().cache_check_pending(), Some(true));
+    assert_eq!(up.doing(), Doing::Checking);
+
+    // Judged once: head moved since, with no cut held, is judged at the
+    // next cut's check.
+    fx.move_head().await;
+    let moved = fx.uploaded().await.head;
+    assert_eq!(up.step().await, Ok(Step::Idle));
+    assert_eq!(up.local().cache_eviction_allowed(), Some(true));
+    fx.write(up.local(), 40, 0x40);
+    fx.group(up.local(), 7);
+    let steps = up.run().await.expect("the cut's check");
     assert!(
-        matches!(told(&steps).last(), Some(Step::Uploaded { .. })),
+        matches!(
+            told(&steps)[..],
+            [Step::NoDescent { number: Some(1), head, .. }] if head == moved
+        ),
         "{steps:?}"
     );
-    let next = fx.assert_uploaded(8, "the next cut").await;
-    assert_eq!(up.local().cache_base(), Some(next.head));
-    assert_eq!(up.local().cache_pending(), None);
-    assert_eq!(
-        up.figures().bases_advanced,
-        2,
-        "to the landed commit at the check, then to the next"
-    );
-    assert_ne!(next.head, landed.head);
+    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+}
+
+/// A start with a recorded base and no cut held, where head does not
+/// descend from the base (another writer's commit onto it): the start
+/// check stops uploads and eviction for the rest of the instance as a
+/// cut's check does ([`Step::NoDescent`], with no cut named, and the
+/// status's reason says so), the store is told no eviction and no check
+/// to come, and a cut held later stays held with nothing committed.
+///
+/// Plant: the start check allows eviction without checking.
+#[tokio::test]
+async fn a_start_with_no_cut_stops_eviction_where_head_does_not_descend() {
+    let mut fx = Fixture::cache(92).await;
+    let base = fx.base.expect("a base");
+    fx.move_head().await;
+    let moved = fx.uploaded().await.head;
+    let mut up = fx.driver(fx.start(), 8);
+    let step = up.step().await.expect("the start check");
+    let Step::NoDescent {
+        number: None,
+        head,
+        base: recorded,
+        pending: None,
+        on_head: None,
+    } = step
+    else {
+        panic!("{step:?}");
+    };
+    assert_eq!((head, recorded), (moved, base), "what disagrees is named");
+    let why = why_waits(&[step]);
+    assert!(why.starts_with("no cut held: head "), "{why}");
+    assert_eq!(up.doing(), Doing::NoDescent);
+    assert_eq!(up.figures().checked, Checked::NoDescent);
+    assert_eq!(up.figures().eviction, Some(false));
+    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert_eq!(up.local().cache_check_pending(), Some(false));
+    fx.write(up.local(), 40, 0x40);
+    fx.group(up.local(), 7);
+    assert_eq!(up.step().await, Ok(Step::Idle), "at rest for good");
+    assert_eq!(up.local().cache_check_pending(), Some(false));
+    assert_eq!(up.local().held_cuts().len(), 1, "the cut stays held");
+    assert_eq!(fx.uploaded().await.head, moved, "nothing committed");
+}
+
+/// A start check that cannot reach object storage fails as a step does:
+/// eviction stays not allowed, the volume goes on, and the next step
+/// checks again (the uploader's wait after an error comes between them).
+///
+/// Plant: the start check given up at its first error (eviction never
+/// allowed).
+#[tokio::test]
+async fn a_start_check_that_cannot_reach_object_storage_is_made_again() {
+    let fx = Fixture::cache(93).await;
+    let mut up = fx.driver(fx.start(), 8);
+    fx.store.arm(FaultOp::Any, "", 0).await;
+    assert!(up.step().await.is_err(), "no uplink");
+    assert!(up.step().await.is_err(), "still none");
+    assert_eq!(up.figures().eviction, None);
+    assert_eq!(up.local().cache_eviction_allowed(), Some(false));
+    assert_eq!(up.local().cache_check_pending(), Some(true));
+    assert_eq!(up.doing(), Doing::Checking);
+    assert!(!up.local().is_failed());
+    fx.store.disarm().await;
+    assert_eq!(up.step().await, Ok(Step::Idle));
+    assert_eq!(up.local().cache_eviction_allowed(), Some(true));
 }
 
 /// A clone (M3.2, B4 of the M3 notes' amendments): its volume in object

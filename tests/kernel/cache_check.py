@@ -140,7 +140,14 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
 The clone courses (clplain, clkill, clrefuse; clone-record.sh) are
 handed to clone_check.py, which says their lines, cunder
 (cache-under-record.sh, M3.8) to cache_under_check.py, and cfull, cfullb
-and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py.
+and cfullu (cache-full-record.sh, M3.8 step 3) to cache_full_check.py,
+and cevict and cevictne (cache-evict-record.sh, M3.8) to
+cache_evict_check.py, chold, choldhe, choldnw, cfloor and cfloornf
+(cache-hold-record.sh, M3.8) to cache_hold_check.py, ckevict
+(cache-kevict-record.sh, M3.8) to cache_kevict_check.py, chtags and chtagsc
+(cache-tags-record.sh, M3.8) to cache_tags_check.py, cbar
+(cache-bar-record.sh, M3.8 steps 6 and 6b) to cache_bar_check.py, and cstart
+and cstartc (cache-start-record.sh, M3.8, #267) to cache_start_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -161,6 +168,18 @@ CLONE_COURSES = ('clplain', 'clkill', 'clrefuse')
 UNDER_COURSES = ('cunder',)
 # cache-full-record.sh's courses (M3.8 step 3), which cache_full_check.py judges.
 FULL_COURSES = ('cfull', 'cfullb', 'cfullu')
+# cache-evict-record.sh's course and its control (M3.8), which cache_evict_check.py judges.
+EVICT_COURSES = ('cevict', 'cevictne')
+# cache-hold-record.sh's courses and controls (M3.8), which cache_hold_check.py judges.
+HOLD_COURSES = ('chold', 'choldhe', 'choldnw', 'cfloor', 'cfloornf')
+# cache-kevict-record.sh's course (M3.8), which cache_kevict_check.py judges.
+KEVICT_COURSES = ('ckevict',)
+# cache-tags-record.sh's course and control (M3.8), which cache_tags_check.py judges.
+TAGS_COURSES = ('chtags', 'chtagsc')
+# cache-bar-record.sh's course (M3.8 steps 6 and 6b), which cache_bar_check.py judges.
+BAR_COURSES = ('cbar',)
+# cache-start-record.sh's course and control (M3.8, #267), which cache_start_check.py judges.
+START_COURSES = ('cstart', 'cstartc')
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -176,6 +195,17 @@ class RigError(Exception):
 
 def flat(text):
     return ' '.join(str(text).split())
+
+
+def start_plant_said(text):
+    """start-plant.txt (cache-record.sh's cache_start_plant) -> how a
+    course's restart with no cut was served, for a pin's detail."""
+    t = (text or '').strip()
+    if t == 'no-start-check':
+        return 'restart under --plant no-start-check (the state before the start check, #267)'
+    if t == 'not offered':
+        return 'restart with no start-check plant: this daemon offers none (from before #267, no start check)'
+    return f'start-plant.txt {"missing" if text is None else repr(t)}'
 
 
 class Report:
@@ -853,6 +883,30 @@ def main(node_b=real_node_b):
         # A file system filled to the brim (M3.8 step 3): its check.
         import cache_full_check
         return cache_full_check.main()
+    if sys.argv[1] in EVICT_COURSES:
+        # Eviction within the bound (M3.8): its check.
+        import cache_evict_check
+        return cache_evict_check.main()
+    if sys.argv[1] in HOLD_COURSES:
+        # The bound's hold and the floor (M3.8): their check.
+        import cache_hold_check
+        return cache_hold_check.main()
+    if sys.argv[1] in KEVICT_COURSES:
+        # A restart in the middle of an eviction (M3.8): its check.
+        import cache_kevict_check
+        return cache_kevict_check.main()
+    if sys.argv[1] in TAGS_COURSES:
+        # Writes held beyond the tag depth (M3.8): their check.
+        import cache_tags_check
+        return cache_tags_check.main()
+    if sys.argv[1] in BAR_COURSES:
+        # The bar during a hold and the scrub's pass-through (M3.8 steps 6 and 6b): its check.
+        import cache_bar_check
+        return cache_bar_check.main()
+    if sys.argv[1] in START_COURSES:
+        # A restart with no cut held and its start check (M3.8, #267): their check.
+        import cache_start_check
+        return cache_start_check.main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     t0 = time.monotonic()
     rep = Report(name)

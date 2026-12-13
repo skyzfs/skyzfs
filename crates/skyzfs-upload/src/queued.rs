@@ -53,6 +53,14 @@
 //! the dead instance applied in part stays so until the kernel issues it
 //! again, and a read in that window may see it in part (the store's
 //! [`Store::read_volume`]); M3 reads a pool that nothing imports.
+//!
+//! **A scrub's pass-through** (M3.8, step 6b) is told at the desk the
+//! same way, by the channel's `scrub running=yes|no`
+//! ([`Desk::scrub_now`]): a slot of its own, answered at the next turn
+//! after the counts and before the reads and the uploader's call, from
+//! the store ([`Store::pass_scrub_through`]). It sets a flag in memory
+//! and waits on nothing, so it holds no write and waits for none; a
+//! closed desk answers it with nothing.
 
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -61,7 +69,7 @@ use skyzfs_blk::Buf;
 use skyzfs_local::inplace::{BaseChange, CutSlice};
 use tokio::sync::oneshot;
 
-use crate::local::{not_ended, CutsNow, Local, Released, Store, Uploadable};
+use crate::local::{not_ended, CacheBase, CutsNow, Local, Released, Store, Uploadable};
 
 /// A call of [`Local`], as it travels.
 #[derive(Debug)]
@@ -92,8 +100,12 @@ pub enum Call {
     AbandonAll,
     /// [`Local::change_base`].
     ChangeBase(BaseChange),
+    /// [`Local::base_recorded`].
+    BaseRecorded,
     /// [`Local::allow_eviction`].
     AllowEviction(bool),
+    /// [`Local::check_pending`].
+    CheckPending(bool),
 }
 
 /// The answer to a [`Call`].
@@ -113,8 +125,12 @@ pub enum Answer {
     AbandonAll(Vec<u64>),
     /// To [`Call::ChangeBase`].
     ChangeBase(io::Result<()>),
+    /// To [`Call::BaseRecorded`].
+    BaseRecorded(Option<CacheBase>),
     /// To [`Call::AllowEviction`].
     AllowEviction,
+    /// To [`Call::CheckPending`].
+    CheckPending,
 }
 
 /// A sync on a file's helper that an earlier turn began for the
@@ -176,9 +192,14 @@ pub fn answer_from(store: &mut impl Store, call: Call) -> Answer {
                 .begin_change_base(change)
                 .and_then(|()| store.base_changed(true).unwrap_or_else(|| Err(not_ended()))),
         ),
+        Call::BaseRecorded => Answer::BaseRecorded(store.base_recorded()),
         Call::AllowEviction(allowed) => {
             store.allow_eviction(allowed);
             Answer::AllowEviction
+        }
+        Call::CheckPending(pending) => {
+            store.check_pending(pending);
+            Answer::CheckPending
         }
     }
 }
@@ -210,6 +231,9 @@ struct Slot {
     /// The asks of a read of the volume ([`Desk::read_now`]), answered
     /// at the next turn after the counts.
     reads: Vec<Reading>,
+    /// What the channel said of a scrub ([`Desk::scrub_now`]), told the
+    /// store in order at the next turn, after the counts.
+    scrubs: Vec<(bool, oneshot::Sender<bool>)>,
     /// The ranges `(first, count)` of reads dropped because their asker
     /// stopped waiting, which the next turn tells the store to forget
     /// (`Store::forget_read`, M3.1c).
@@ -225,6 +249,7 @@ impl Slot {
         self.call.is_none()
             && self.syncing.is_none()
             && self.counts.is_empty()
+            && self.scrubs.is_empty()
             && self.reads.is_empty()
             && self.dropped.is_empty()
     }
@@ -283,6 +308,13 @@ impl Desk {
                 // An ask whose asker stopped waiting is not wanted.
                 let _ = reply.send(now);
             }
+        }
+        let scrubs = std::mem::take(&mut self.slot().scrubs);
+        for (running, reply) in scrubs {
+            done = true;
+            store.pass_scrub_through(running);
+            // An ask whose asker stopped waiting was told all the same.
+            let _ = reply.send(running);
         }
         let (reads, mut dropped) = {
             let mut slot = self.slot();
@@ -402,6 +434,7 @@ impl Desk {
         slot.call = None;
         slot.syncing = None;
         slot.counts.clear();
+        slot.scrubs.clear();
         slot.reads.clear();
     }
 
@@ -461,6 +494,28 @@ impl Desk {
             }
             slot.drop_unwanted_reads();
             slot.reads.push(Reading { first, buf, reply });
+        }
+        (self.wake)();
+        answer.await.ok()
+    }
+
+    /// Tell the store whether a scrub of the pool runs
+    /// ([`Store::pass_scrub_through`]), for the daemon's channel
+    /// (`scrub running=yes|no`, M3.8 step 6b): left at the desk, the
+    /// queue's thread woken, and told at its next turn, after the counts
+    /// and before the reads and the uploader's call ([module
+    /// docs](self)). The answer is what was told, once the store has
+    /// it. `None` where the desk is closed, or closes before the answer.
+    /// The caller bounds the wait; an ask it stops waiting for is told
+    /// the store all the same, at the next turn.
+    pub async fn scrub_now(&self, running: bool) -> Option<bool> {
+        let (reply, answer) = oneshot::channel();
+        {
+            let mut slot = self.slot();
+            if slot.closed {
+                return None;
+            }
+            slot.scrubs.push((running, reply));
         }
         (self.wake)();
         answer.await.ok()
@@ -563,7 +618,18 @@ impl Local for Queued {
         }
     }
 
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        match self.desk.ask(Call::BaseRecorded).await {
+            Some(Answer::BaseRecorded(recorded)) => recorded,
+            _ => None,
+        }
+    }
+
     async fn allow_eviction(&mut self, allowed: bool) {
         let _ = self.desk.ask(Call::AllowEviction(allowed)).await;
+    }
+
+    async fn check_pending(&mut self, pending: bool) {
+        let _ = self.desk.ask(Call::CheckPending(pending)).await;
     }
 }

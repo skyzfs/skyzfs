@@ -732,3 +732,152 @@ fn a_sync_covers_only_the_pages_handed_out_before_it() {
         assert_eq!(next, Some(expected), "slots first {slots_first}");
     }
 }
+
+const APPROVED: Approved = Approved {
+    head: [0x4e; 32],
+    row: Some(ApprovedRow {
+        cut: CommittedCut {
+            state: [0x77; 16],
+            number: 9,
+            group: 90,
+        },
+        commit: Some([0x99; 32]),
+        token: Some(*b"another's token."),
+    }),
+};
+
+/// The newest copy of the header in `bytes`.
+fn newest_header(bytes: &[u8]) -> &[u8] {
+    (0..COPIES as usize)
+        .map(|c| &bytes[c * PAGE..(c + 1) * PAGE])
+        .max_by_key(|copy| u64::from_le_bytes(copy[8..16].try_into().unwrap()))
+        .unwrap()
+}
+
+/// M3.8 Q8: a rebase's mark is written as version 4, laid out as the
+/// module docs say, and read back with its approved head and row; with
+/// the mark cleared the header is version 3 again.
+#[test]
+fn a_rebase_mark_is_version_4_and_laid_out_as_documented() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    map.set_base([0xab; 32]);
+    let mut bytes = file(shape, &map.write_begin());
+    for mark in [RebaseMark::Begun(APPROVED), RebaseMark::Rebased(APPROVED)] {
+        map.set_rebase_mark(Some(mark));
+        put(&mut bytes, &map.write_begin_header());
+        let header = newest_header(&bytes);
+        assert_eq!(&header[24..28], &4u32.to_le_bytes());
+        assert_eq!(header[83], mark.code());
+        assert_eq!((header[84], header[85], header[86]), (1, 1, 1));
+        assert_eq!(&header[168..200], &[0x4e; 32]);
+        assert_eq!(&header[200..216], &[0x77; 16]);
+        assert_eq!(&header[216..224], &9u64.to_le_bytes());
+        assert_eq!(&header[224..232], &90u64.to_le_bytes());
+        assert_eq!(&header[232..264], &[0x99; 32]);
+        assert_eq!(&header[264..280], b"another's token.");
+        assert!(header[280..SUM_AT].iter().all(|&b| b == 0));
+        let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+        assert_eq!(read.rebase_mark(), Some(mark));
+    }
+    // A row with no commit and no token, and no row.
+    for row in [
+        APPROVED.row.map(|row| ApprovedRow {
+            commit: None,
+            token: None,
+            ..row
+        }),
+        None,
+    ] {
+        let mark = RebaseMark::Rebased(Approved { row, ..APPROVED });
+        map.set_rebase_mark(Some(mark));
+        put(&mut bytes, &map.write_begin_header());
+        let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+        assert_eq!(read.rebase_mark(), Some(mark));
+    }
+    map.advance([0xef; 32]);
+    put(&mut bytes, &map.write_begin_header());
+    assert_eq!(&newest_header(&bytes)[24..28], &3u32.to_le_bytes());
+    let read = PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(read.rebase_mark(), None);
+}
+
+/// A version 4 header with no mark, a mark of another value, a flag that
+/// is not 0 or 1, and bytes past what the mark names, are refused; and
+/// a mark's byte in version 3.
+#[test]
+fn a_rebase_mark_no_write_makes_is_refused() {
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    map.set_base([0xab; 32]);
+    let plain = file(shape, &map.write_begin());
+    map.set_rebase_mark(Some(RebaseMark::Rebased(Approved {
+        row: None,
+        ..APPROVED
+    })));
+    let mut marked = plain.clone();
+    put(&mut marked, &map.write_begin_header());
+    PresentMap::read(&marked, shape, Mutants::default()).unwrap();
+    let refused = |bytes: &[u8], what: &str| {
+        assert!(
+            matches!(
+                PresentMap::read(bytes, shape, Mutants::default()),
+                Err(Unreadable::Format(_))
+            ),
+            "{what}"
+        );
+    };
+    let damaged = |base: &[u8], at: usize, value: u8| {
+        let mut bytes = base.to_vec();
+        damage_header(&mut bytes, at, &[value]);
+        bytes
+    };
+    refused(&damaged(&marked, 83, 0), "version 4 with no mark");
+    refused(&damaged(&marked, 83, 3), "a mark of 3");
+    refused(&damaged(&marked, 84, 2), "a row flag of 2");
+    refused(&damaged(&marked, 85, 1), "a commit with no row");
+    refused(&damaged(&marked, 87, 1), "byte 87");
+    refused(&damaged(&marked, 210, 1), "row bytes with no row");
+    refused(&damaged(&marked, 300, 1), "past the mark");
+    refused(&damaged(&plain, 83, 1), "a mark in version 3");
+    refused(&damaged(&plain, 170, 1), "a head in version 3");
+}
+
+/// A daemon from before M3.8 Q8 reads versions 1 to 3 only, and refuses
+/// a version 4 header found on any copy of page 0, not only the newest
+/// (`read`'s first loop): so the older copies keep it out for about two
+/// header writes after the mark is cleared. This errs safe and is kept
+/// on purpose; this test pins it, so that nobody "fixes" it.
+#[test]
+fn a_reader_of_versions_1_to_3_refuses_a_version_4_header_on_any_copy() {
+    let old = [VERSION_NO_PENDING, VERSION_NO_TOKEN, VERSION];
+    let shape = shape();
+    let mut map = PresentMap::new(shape, BOOT, Mutants::default());
+    map.set_base([0xab; 32]);
+    let mut bytes = file(shape, &map.write_begin());
+    PresentMap::read_versions(&bytes, shape, Mutants::default(), &old).unwrap();
+    map.set_rebase_mark(Some(RebaseMark::Rebased(APPROVED)));
+    put(&mut bytes, &map.write_begin_header());
+    assert_eq!(
+        PresentMap::read_versions(&bytes, shape, Mutants::default(), &old).unwrap_err(),
+        Unreadable::Version(4),
+        "the newest copy is version 4"
+    );
+    // The advance clears the mark: the newest copy is version 3, an
+    // older one still version 4.
+    map.advance([0xef; 32]);
+    put(&mut bytes, &map.write_begin_header());
+    assert_eq!(&newest_header(&bytes)[24..28], &3u32.to_le_bytes());
+    PresentMap::read(&bytes, shape, Mutants::default()).unwrap();
+    assert_eq!(
+        PresentMap::read_versions(&bytes, shape, Mutants::default(), &old).unwrap_err(),
+        Unreadable::Version(4),
+        "an older copy is version 4"
+    );
+    // Two more writes of the header, and none is.
+    for _ in 0..2 {
+        map.set_base([0xef; 32]);
+        put(&mut bytes, &map.write_begin_header());
+    }
+    PresentMap::read_versions(&bytes, shape, Mutants::default(), &old).unwrap();
+}

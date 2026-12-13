@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 use skyzfs_blk::{Base, Geometry, BLOCK_SIZE, BLOCK_USIZE, SIZE_UNIT};
 
-use super::present::{PresentMap, Shape, Unreadable};
+use super::present::{PresentMap, RebaseMark, RebaseMutants, Shape, Unreadable};
 use super::{InPlace, IoMode, MarkerWriter, Mutants, Parts, StartError};
 use crate::fetch::Fetch;
 use crate::io::{Dir, File};
@@ -100,6 +100,16 @@ pub struct OpenOptions {
     /// a distant origin; the store also takes a single block, which the
     /// tests use to see each read's own fetch.
     pub read_ahead: Option<u64>,
+    /// A `cache` volume's cap on its read-ahead under way, in bytes
+    /// (M3 notes, "M3.8: design note", item 5): the blocks fetches were
+    /// begun for because a miss was widened to its window, outside the
+    /// reads' own blocks, from the begin until the fetch's end is taken.
+    /// Where a miss's window would take them past the cap, the miss
+    /// fetches its own blocks only and the read-ahead is dropped, never
+    /// waited for; a read's own blocks are never held back by it.
+    /// `None`: [`DEFAULT_READ_AHEAD_CAP`]. Any figure is taken: one
+    /// under a window means no read-ahead.
+    pub read_ahead_cap: Option<u64>,
 }
 
 /// How a store holds cuts (design §5.2; `inplace/state.rs`).
@@ -137,6 +147,10 @@ pub const DEFAULT_READ_AHEAD: u64 = 256 * 1024;
 /// The longest read-ahead a store takes: 1 MiB.
 pub const MAX_READ_AHEAD: u64 = 1024 * 1024;
 
+/// The cap on a `cache` volume's read-ahead under way when none is
+/// asked for: 256 MiB (the lead's ruling on the review of #240).
+pub const DEFAULT_READ_AHEAD_CAP: u64 = 256 << 20;
+
 /// The read-ahead `asked` names, in blocks; `None` where the store does
 /// not take it.
 pub(crate) fn read_ahead_blocks(asked: Option<u64>) -> Option<u64> {
@@ -173,6 +187,7 @@ impl Default for OpenOptions {
             io: IoMode::default(),
             hold_cuts: None,
             read_ahead: None,
+            read_ahead_cap: None,
         }
     }
 }
@@ -249,6 +264,12 @@ pub enum OpenError {
     /// written, and the failure marker is still there.
     #[error("{0}")]
     Present(String),
+    /// A rebase of the volume has begun and not ended (M3.8 Q8): its
+    /// record ([`super::rebase::REBASE_NAME`]) is in the directory, or
+    /// the present map's header is marked begun. Nothing was written:
+    /// `skyzfsd rebase` run again finishes it.
+    #[error("a rebase of the volume has begun and not ended ({0}): run skyzfsd rebase again")]
+    RebaseBegun(String),
     /// The system's page is larger than the volume's write unit.
     /// Nothing was written.
     #[error(
@@ -321,6 +342,36 @@ fn within_unit(what: Under, block: io::Result<u64>, unit: u64) -> Result<(), Ope
             kind: e.kind(),
         }),
     }
+}
+
+/// `volume`'s home image in `dir`, opened and checked as every open
+/// checks it: there, its block within the write unit where `blocks`,
+/// and of the volume's size. A rebase checks it the same way before it
+/// changes anything ([`super::rebase::stored`]). Nothing is written.
+pub(super) fn open_home<D: Dir>(
+    dir: &D,
+    volume: &Volume,
+    blocks: bool,
+) -> Result<D::File, OpenError> {
+    let home = match dir.open(HOME_NAME) {
+        Ok(home) => home,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(OpenError::Damaged("there is no home image"))
+        }
+        Err(e) => return Err(io_error("opening the home image")(e)),
+    };
+    // The image is checked for itself: it can lie on another file
+    // system than its directory (a mount point, a link elsewhere).
+    if blocks {
+        within_unit(Under::Home, home.block_size(), u64::from(volume.write_unit))?;
+    }
+    let size = home.len().map_err(io_error("reading the home image"))?;
+    if size != volume.size {
+        return Err(OpenError::Damaged(
+            "the home image is not of the volume's size",
+        ));
+    }
+    Ok(home)
 }
 
 /// Take the lock of the volume in `dir` and nothing else: nothing is
@@ -659,7 +710,7 @@ fn write_distrust<F: File>(map: &mut PresentMap, file: &mut F, mutants: Mutants)
 /// newest copy of each page for a synced one, which a later write must
 /// never go over. A failed sync refuses the start with nothing written
 /// (F3 of #198's review).
-fn read_present<D: Dir>(
+pub(super) fn read_present<D: Dir>(
     dir: &D,
     volume: &Volume,
     mutants: Mutants,
@@ -772,7 +823,18 @@ impl<D: Dir> Opened<D> {
         options: OpenOptions,
         mutants: Mutants,
     ) -> Result<Self, (OpenError, D::Lock)> {
-        match Self::open_unlocked(&dir, &options, mutants) {
+        Self::open_rebase_with(dir, lock, options, mutants, RebaseMutants::default())
+    }
+
+    /// [`Opened::open_with`], with the rebase's defects planted too.
+    pub(crate) fn open_rebase_with(
+        dir: D,
+        lock: D::Lock,
+        options: OpenOptions,
+        mutants: Mutants,
+        rebase: RebaseMutants,
+    ) -> Result<Self, (OpenError, D::Lock)> {
+        match Self::open_unlocked(&dir, &options, mutants, rebase) {
             Ok((home, volume, geometry, acknowledged, cuts, present)) => Ok(Self {
                 dir,
                 home,
@@ -794,6 +856,7 @@ impl<D: Dir> Opened<D> {
         dir: &D,
         options: &OpenOptions,
         mutants: Mutants,
+        rebase: RebaseMutants,
     ) -> Result<OpenedParts<D>, OpenError> {
         let volume = Volume::read(dir)?;
         if read_ahead_blocks(options.read_ahead).is_none() {
@@ -807,24 +870,11 @@ impl<D: Dir> Opened<D> {
         if blocks {
             within_unit(Under::Directory, dir.block_size(), unit)?;
         }
-        let home = match dir.open(HOME_NAME) {
-            Ok(home) => home,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(OpenError::Damaged("there is no home image"))
-            }
-            Err(e) => return Err(io_error("opening the home image")(e)),
-        };
-        // The image is checked for itself: it can lie on another file
-        // system than its directory (a mount point, a link elsewhere).
-        if blocks && !mutants.has(Mutants::HOME_ANY_BLOCKS) {
-            within_unit(Under::Home, home.block_size(), unit)?;
-        }
-        let size = home.len().map_err(io_error("reading the home image"))?;
-        if size != volume.size {
-            return Err(OpenError::Damaged(
-                "the home image is not of the volume's size",
-            ));
-        }
+        let home = open_home(
+            dir,
+            &volume,
+            blocks && !mutants.has(Mutants::HOME_ANY_BLOCKS),
+        )?;
         let geometry = Geometry::new(
             volume.size / SIZE_UNIT,
             options.queue_depth,
@@ -837,6 +887,16 @@ impl<D: Dir> Opened<D> {
         let marked = names.iter().any(|name| name == MARKER_NAME);
         if marked && !options.acknowledge_failure {
             return Err(OpenError::MarkedFailed);
+        }
+        // A rebase begun and not ended (M3.8 Q8): its record, before
+        // anything is written, and the header's mark below.
+        if names.iter().any(|name| name == super::rebase::REBASE_NAME)
+            && !rebase.has(RebaseMutants::OPEN_IGNORES_RECORD)
+        {
+            return Err(OpenError::RebaseBegun(format!(
+                "its record, {}, is in the directory",
+                super::rebase::REBASE_NAME
+            )));
         }
         // A new start token, written by every open before it changes
         // anything else, held cuts or not: a cut state is taken up only
@@ -867,6 +927,13 @@ impl<D: Dir> Opened<D> {
             crate::volume::Policy::Cache => {
                 let (mut map, mut file) = read_present(dir, &volume, mutants)
                     .map_err(|e| OpenError::Present(e.to_string()))?;
+                if matches!(map.rebase_mark(), Some(RebaseMark::Begun(_)))
+                    && !rebase.has(RebaseMutants::OPEN_IGNORES_BEGUN)
+                {
+                    return Err(OpenError::RebaseBegun(
+                        "the present map's header is marked begun".into(),
+                    ));
+                }
                 let mark_found = marked || !mutants.has(Mutants::CACHE_DISTRUST_IF_MARKED);
                 if options.acknowledge_failure
                     && mark_found
@@ -988,6 +1055,10 @@ impl<D: Dir> Opened<D> {
                 fetch,
                 boot,
                 read_ahead: read_ahead_blocks(self.options.read_ahead).unwrap_or(1),
+                read_ahead_cap: self
+                    .options
+                    .read_ahead_cap
+                    .unwrap_or(DEFAULT_READ_AHEAD_CAP),
                 bound: self.volume.bound,
             }),
         };

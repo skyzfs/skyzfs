@@ -3647,3 +3647,177 @@ fn only_the_commands_own_pool_is_looked_for() {
         "{read:?}"
     );
 }
+
+/// Each barred command is `zpool WORD ARGS...` as given, within the
+/// limit of a change, and its failure is ZFS's words (M3.8, step 6).
+/// Mutants: the word or an argument dropped, the read limit.
+#[test]
+fn a_barred_command_runs_as_given() {
+    for command in Barred::ALL {
+        let words = format!("zpool {} -f tank sdb", command.word());
+        let mut fake = Fake::default();
+        fake.ok(&words, "");
+        let mut zfs = cli(fake);
+        let args = ["-f", "tank", "sdb"].map(String::from);
+        assert_eq!(zfs.barred(command, &args), Ok(()), "{command}");
+        assert_eq!(zfs.host().words(), std::slice::from_ref(&words));
+        assert_eq!(zfs.host().ran[0].limit, Limits::default().change);
+        let mut fake = Fake::default();
+        fake.fails(&words, 1, "cannot do it: pool is busy\n");
+        let mut zfs = cli(fake);
+        match zfs.barred(command, &args) {
+            Err(ZfsError::Other(why)) => assert!(why.contains("pool is busy"), "{why}"),
+            other => panic!("{command}: {other:?}"),
+        }
+    }
+}
+
+/// A user property set locally on the pool's root is read as its value,
+/// one not set as none; a value is set with `zfs set`, none with `zfs
+/// inherit`. Mutants: the source not limited to local; the line feed
+/// kept; `none` set as a value.
+#[test]
+fn a_local_user_property_is_read_set_and_inherited() {
+    let get = "zfs get -H -p -s local -o value org.debian:periodic-scrub tank";
+    let mut fake = Fake::default();
+    fake.ok(get, "auto\n");
+    assert_eq!(
+        cli(fake).local("tank", "org.debian:periodic-scrub"),
+        Ok(Some("auto".into()))
+    );
+    let mut fake = Fake::default();
+    fake.ok(get, "");
+    assert_eq!(
+        cli(fake).local("tank", "org.debian:periodic-scrub"),
+        Ok(None)
+    );
+    let mut fake = Fake::default();
+    fake.ok("zfs set org.debian:periodic-scrub=disable tank", "")
+        .ok("zfs inherit org.debian:periodic-scrub tank", "");
+    let mut zfs = cli(fake);
+    assert_eq!(
+        zfs.set_local("tank", "org.debian:periodic-scrub", Some("disable")),
+        Ok(())
+    );
+    assert_eq!(
+        zfs.set_local("tank", "org.debian:periodic-scrub", None),
+        Ok(())
+    );
+    assert_eq!(
+        zfs.host().words(),
+        [
+            "zfs set org.debian:periodic-scrub=disable tank",
+            "zfs inherit org.debian:periodic-scrub tank"
+        ]
+    );
+    assert!(zfs
+        .host()
+        .ran
+        .iter()
+        .all(|r| r.limit == Limits::default().change));
+}
+
+/// `rebase`'s read of the imported pools (M3.8 Q8): `zpool list -H -p -o
+/// name,guid`, then each pool's two status reads, every vdev with its
+/// GUID, of every class. A pool exported between the list and its
+/// status is left out. Mutants: a class or a child left out, a GUID not
+/// taken from `-g`.
+#[test]
+fn the_imported_pools_are_read_with_every_vdev() {
+    const LIST: &str = "zpool list -H -p -o name,guid";
+    let mut fake = Fake::default();
+    fake.ok(LIST, "tank\t9001\nbusy\t-5\ngone\t7\n")
+        .ok("zpool status -P tank", RIG)
+        .ok("zpool status -P -g tank", RIG_GUIDS)
+        .ok(
+            "zpool status -P busy",
+            &BUSY
+                .replace("pool: tank", "pool: busy")
+                .replace("\ttank ", "\tbusy "),
+        )
+        .ok(
+            "zpool status -P -g busy",
+            &guided(BUSY)
+                .replace("pool: tank", "pool: busy")
+                .replace("\ttank ", "\tbusy "),
+        )
+        .fails(
+            "zpool status -P gone",
+            1,
+            "cannot open 'gone': no such pool",
+        )
+        .ok(POOLS, "tank\nbusy\n");
+    let mut zfs = cli(fake);
+    let pools = zfs.imported().expect("read");
+    let seen = |name: &str, guid: u64| VdevSeen {
+        name: name.into(),
+        guid,
+    };
+    assert_eq!(pools.len(), 2, "{pools:?}");
+    assert_eq!(
+        pools[0],
+        Imported {
+            name: "tank".into(),
+            guid: 9001,
+            vdevs: vec![
+                seen("/dev/ublkb0", 13_451_239_785_512_345_678),
+                seen("/dev/ublkb1", 775)
+            ],
+        }
+    );
+    assert_eq!(
+        (pools[1].name.as_str(), pools[1].guid),
+        ("busy", (-5i64) as u64)
+    );
+    let names: Vec<&str> = pools[1].vdevs.iter().map(|v| v.name.as_str()).collect();
+    assert!(names.contains(&"/dev/sdd"), "a child: {names:?}");
+    assert!(
+        names.contains(&"4022"),
+        "a leaf named by its GUID: {names:?}"
+    );
+    assert!(names.contains(&"/dev/sdg"), "the cache class: {names:?}");
+    assert!(pools[1].vdevs.iter().all(|v| v.guid > 1000));
+    assert_eq!(
+        zfs.host().ran[0].limit,
+        Limits::default().read,
+        "zpool list within a read's limit"
+    );
+    assert!(zfs
+        .host()
+        .ran
+        .iter()
+        .all(|r| r.limit == Limits::default().read));
+}
+
+/// A `zpool list` past its limit, or that fails, or whose output cannot
+/// be read, and a status that fails, fail the read: the caller counts
+/// each as a pool that may be imported.
+#[test]
+fn imported_pools_that_cannot_be_read_fail_the_read() {
+    const LIST: &str = "zpool list -H -p -o name,guid";
+    let mut fake = Fake::default();
+    fake.hangs.insert(LIST.into(), 0);
+    let mut zfs = cli(fake);
+    assert!(matches!(zfs.imported(), Err(ZfsError::NotRun(_))));
+    assert_eq!(zfs.host().given_up, [(LIST.to_string(), None)]);
+
+    let mut fake = Fake::default();
+    fake.fails(LIST, 1, "something");
+    assert!(matches!(cli(fake).imported(), Err(ZfsError::Other(_))));
+
+    let mut fake = Fake::default();
+    fake.ok(LIST, "tank 9001\n");
+    assert!(matches!(cli(fake).imported(), Err(ZfsError::Other(_))));
+
+    let mut fake = Fake::default();
+    fake.ok(LIST, "tank\t9001\n");
+    fake.hangs.insert("zpool status -P tank".into(), 0);
+    assert!(matches!(cli(fake).imported(), Err(ZfsError::NotRun(_))));
+
+    // No pool: nothing listed, nothing more asked.
+    let mut fake = Fake::default();
+    fake.ok(LIST, "");
+    let mut zfs = cli(fake);
+    assert_eq!(zfs.imported(), Ok(Vec::new()));
+    assert_eq!(zfs.host().words(), [LIST]);
+}

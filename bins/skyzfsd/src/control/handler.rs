@@ -21,7 +21,15 @@
 //! answers with or without an uploader ([`Served`]): `read` is asked at
 //! the store's desk as `cuts` is ([`Desk::read_now`]), and `volume` is
 //! what the daemon serves, known at its start. A daemon with no uploader
-//! refuses every other request `no-upload`.
+//! refuses every other request `no-upload`, but `scrub`.
+//!
+//! Nor is `scrub` (M3.8, steps 6 and 6b), which a daemon answers with or
+//! without an uploader: the agent's word that a scrub of the pool runs
+//! is told the store at its desk ([`Desk::scrub_now`]), as `cuts` is
+//! asked, and the answer echoes it once the store has it. A `cache`
+//! volume's store then passes its misses through (the M3 notes' N3,
+//! "Scrub": fetched, returned, not stored); a `complete` volume has no
+//! miss, and the answer echoes all the same.
 
 use std::future::Future;
 use std::io;
@@ -70,14 +78,18 @@ pub fn no_upload(why: String, served: Served, limit: Duration) -> Handler {
     let runtime = crate::upload::runtime().map_err(|e| format!("the channel's runtime: {e}"));
     Box::new(move |request: &Request, _: Vec<u8>| match request {
         Request::Volume => Reply::Volume(volume),
-        Request::Read(range) => match &runtime {
+        Request::Read(_) | Request::Scrub(_) => match &runtime {
             Ok(runtime) => {
                 let waiter = Waiter {
                     runtime,
                     limit,
                     began: std::time::Instant::now(),
                 };
-                match read(&waiter, &desk, &volume, *range) {
+                let answered = match request {
+                    Request::Read(range) => read(&waiter, &desk, &volume, *range),
+                    _ => scrub(&waiter, &desk, matches!(request, Request::Scrub(true))),
+                };
+                match answered {
                     Ok(reply) | Err(reply) => reply,
                 }
             }
@@ -259,7 +271,31 @@ fn answer<R: RefStore>(
         }
         Request::Read(range) => read(waiter, desk, volume, *range)?,
         Request::Volume => Reply::Volume(*volume),
+        Request::Scrub(running) => scrub(waiter, desk, *running)?,
     })
+}
+
+/// The answer to `scrub` (M3.8, steps 6 and 6b), with or without an
+/// uploader: `running` told the store at the desk and waited for at most
+/// the waiter's limit, then echoed. A closed desk is `ended`, as for
+/// `cuts`; a queue that takes no turn within the limit is `no-answer`,
+/// and the store is told at its next turn all the same.
+fn scrub(waiter: &Waiter<'_>, desk: &Desk, running: bool) -> Result<Reply, Reply> {
+    match waiter.within(desk.scrub_now(running))? {
+        Some(Some(now)) => Ok(Reply::Scrub(now)),
+        Some(None) => Err(Reply::Refused(
+            Code::Ended,
+            "the store is no longer served".into(),
+        )),
+        None => Err(Reply::Refused(
+            Code::NoAnswer,
+            format!(
+                "the store was not told within what was left of the request's {} s: its \
+                 queue takes no turn; it is told at its next",
+                waiter.limit.as_secs_f64()
+            ),
+        )),
+    }
 }
 
 /// The volume's bytes in `range`, read at the desk on the store's queue

@@ -368,7 +368,8 @@ pub fn channel(mut handler: Handler, mut lines: Lines) -> Handler {
             | Request::Progress(_)
             | Request::Look(_)
             | Request::Read(_)
-            | Request::Volume => {}
+            | Request::Volume
+            | Request::Scrub(_) => {}
         }
         reply
     })

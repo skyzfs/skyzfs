@@ -15,15 +15,20 @@
 //!                      --name T (--give-up | --retry) [--limit-s S]
 //! skyzfs-agent run     --volume VOL --run RUN --device DEV --pool POOL --dir DIR
 //!                      [--every-s S] [--expiry-s E] [--keep N]
-//!                      [--abandoned-keep-s S]
+//!                      [--abandoned-keep-s S] [--scrub-every-s S]
 //! skyzfs-agent record  --dir DIR
 //! skyzfs-agent forget  --name T --dir DIR
+//! skyzfs-agent zpool   --volume VOL --run RUN --pool POOL -- COMMAND ARG...
 //! skyzfs-agent restore ...
 //! skyzfs-agent browse  ...
+//! skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
+//!                      --discard-local [--onto HEAD --yes] [--skyzfsd PATH]
 //! ```
 //!
 //! `restore` and `browse` (M3.5) are [`crate::restore`]'s: their options,
-//! output, exit codes and test hooks are documented there.
+//! output, exit codes and test hooks are documented there. `rebase`
+//! (M3.8 Q8) is [`rebase`]'s: the pool's check, then `skyzfsd rebase`,
+//! whose status it maps onto its own codes.
 //!
 //! - `VOL` is the volume's directory, as `skyzfsd create` made it: the
 //!   agent reads the volume's id from its file `remote` ([`volume_id`]).
@@ -454,12 +459,14 @@ use std::time::Duration;
 use skyzfs_control::{hex, EXPIRY_MAX};
 
 use crate::engine::{
-    Agent, Choice, Clock, Daemon, Effect, Error, Failed, Note, Outcome, Past, Point, Points, Step,
-    Stuck, Verdict, QUICK_RETRIES, QUICK_RETRY, REOPEN_CAP,
+    Agent, Choice, Clock, Daemon, Effect, Error, Failed, Note, Outcome, Past, Periodic, Point,
+    Points, Scrubbed, Step, Stuck, Verdict, QUICK_RETRIES, QUICK_RETRY, REOPEN_CAP,
 };
+pub use crate::hold::Reports;
+use crate::hold::{self, Shown};
 use crate::plan::Report;
 use crate::record::{Keep, Left, Loaded, OpenError, Person, Phase, Retire, SaveError, Store, Why};
-use crate::zfs::Zfs;
+use crate::zfs::{Barred, Zfs};
 
 /// How long `publish`, `settle` and `recover` settle where `--limit-s`
 /// is not given: three hours, past a publish's age bound
@@ -478,14 +485,21 @@ pub const WAKE: Duration = Duration::from_millis(250);
 /// The program's exit codes.
 pub mod exit {
     /// Published (`publish`, `recover`), or every publish published or
-    /// none under way (`settle`).
+    /// none under way (`settle`); `rebase`: done, or a rebase begun
+    /// ended (`skyzfsd rebase`'s 0).
     pub const PUBLISHED: i32 = 0;
     /// Any other error: ZFS, the daemon at `begin`, the file system, the
     /// record not saved, [`crate::record::UNDER_WAY_MAX`] publishes
     /// under way, a name `recover` does not find under way, a name
-    /// `forget` does not find stopped `other`, no record for `forget`.
+    /// `forget` does not find stopped `other`, no record for `forget`;
+    /// `rebase`: a publish under way in the record, `skyzfsd rebase`'s
+    /// error (its 1), or a status of it that is none of its own
+    /// ([`super::rebase`]).
     pub const ERROR: i32 = 1;
-    /// The command line is not one the program takes.
+    /// The command line is not one the program takes; or refused by
+    /// `skyzfsd rebase` (its 2: a dry run, an `--onto` that is not head,
+    /// an unreadable row, a volume that is not `cache`, a rebase begun
+    /// onto another head; [`super::rebase`]).
     pub const USAGE: i32 = 2;
     /// Given up.
     pub const ABANDONED: i32 = 3;
@@ -514,6 +528,28 @@ pub mod exit {
     /// to be started again, on the device as it is now (the lead's D4
     /// on #167). 12 and not 10, as for [`LOST`].
     pub const MOVED: i32 = 12;
+    /// `zpool` (M3.8, step 6): the volume's daemon holds a write, or its
+    /// status cannot be read, so the command was refused and not run;
+    /// ask again once the hold has ended. `restore`: the same of the
+    /// clone's daemon, for its `zpool add` of the log device
+    /// ([`crate::restore`], "Exit codes").
+    pub const BARRED: i32 = 13;
+    /// `rebase` (M3.8 Q8): the volume's pool is imported, or whether it
+    /// is could not be read (a `zpool` command failed or passed its
+    /// limit): nothing was done, and `skyzfsd rebase` was not run.
+    /// Export the pool and ask again ([`super::rebase`], "What it checks").
+    pub const IMPORTED: i32 = 14;
+    /// `rebase`: `skyzfsd rebase` refused with its 5: a daemon holds the
+    /// volume, a server is live, or a device sits under this boot's
+    /// recorded number. Nothing was done. Not passed through as 5, which
+    /// is [`PREMISE`] here (the lead's ruling on F5 of the review of
+    /// #173, kept for `rebase` by the Q8 plan's re-vet).
+    pub const DAEMON_HELD: i32 = 15;
+    /// `rebase`: `skyzfsd rebase` refused with its 12 (`NoStop`): head
+    /// descends from the volume's base, or is its pending cut's commit,
+    /// so there is nothing to rebase. Nothing was done. Not passed
+    /// through as 12, which is [`MOVED`] here.
+    pub const NO_STOP: i32 = 16;
 }
 
 /// What the program is asked to do.
@@ -555,11 +591,18 @@ pub enum Command {
         /// The name.
         name: String,
     },
+    /// A person's `zpool` command of those barred during a hold, through
+    /// the agent ([`zpool`]; M3.8, step 6).
+    Zpool(Zpool),
     /// Restore a published snapshot into a pool of this node (design
     /// §5.4; [`crate::restore`]).
     Restore(Box<crate::restore::command::Restore>),
     /// Show a published snapshot read-only (design §5.4).
     Browse(Box<crate::restore::command::Restore>),
+    /// The operator's way out of a `cache` volume's stop for want of a
+    /// descent, through `skyzfsd rebase` once the pool is checked
+    /// exported (M3.8 Q8; [`rebase`]).
+    Rebase(rebase::Rebase),
     /// Print the usage.
     Help,
 }
@@ -582,8 +625,27 @@ pub struct Run {
     /// The request's expiry (`publish`); `None` for the protocol's
     /// default.
     pub expiry: Option<Duration>,
+    /// `run --scrub-every-s`: the period of the agent's own scrub of a
+    /// pool on a `cache` volume ([`crate::engine::admin`]); `None` for
+    /// none, and for every other command.
+    pub scrub_every: Option<Duration>,
     /// The test hooks.
     pub hooks: Hooks,
+}
+
+/// `skyzfs-agent zpool` ([`zpool`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Zpool {
+    /// The volume's directory.
+    pub volume: PathBuf,
+    /// The daemon's directory of its run.
+    pub run: PathBuf,
+    /// The pool, which `args` name.
+    pub pool: String,
+    /// The command.
+    pub command: Barred,
+    /// Its arguments, as given.
+    pub args: Vec<String>,
 }
 
 /// What `run`'s retention keeps ([`crate::engine::Agent::retain`]).
@@ -649,14 +711,17 @@ usage:
                        --name T (--give-up | --retry) [--limit-s S]
   skyzfs-agent run     --volume VOL --run RUN --device DEV --pool POOL --dir DIR
                        [--every-s S] [--expiry-s E] [--keep N]
-                       [--abandoned-keep-s S]
+                       [--abandoned-keep-s S] [--scrub-every-s S]
   skyzfs-agent record  --dir DIR
   skyzfs-agent forget  --name T --dir DIR
+  skyzfs-agent zpool   --volume VOL --run RUN --pool POOL -- COMMAND ARG...
   skyzfs-agent restore --endpoint URL --bucket B --source SRC --snapshot T --clone NAME
                        --pool POOL --altroot ALT --work WORK --log LOG
                        --launcher PATH --reguid PATH [--reguid-ids UID:GID]
                        [--skyzfsd PATH] [--run-dir RUN]
   skyzfs-agent browse  as restore, without --log
+  skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
+                       --discard-local [--onto HEAD --yes] [--skyzfsd PATH]
 where:
   VOL  the volume's directory, as skyzfsd create made it
   RUN  the run directory of skyzfsd serve (its --run-dir, /run/skyzfsd by
@@ -671,6 +736,12 @@ where:
        touches no ref: before it, a person keeps snap/T or deletes it,
        and either way destroys pool@T and every member's @T, which the
        agent does not report again
+  run --scrub-every-s S: on a cache volume, the agent's own scrub of
+       POOL at most every S seconds, in place of the distribution's
+       periodic scrub, which run turns off for it; none unless given
+  zpool: `zpool COMMAND ARG...` for COMMAND one of scrub, clear, online,
+       offline, attach, detach, remove, add, reopen, split, whose ARGs
+       name POOL; refused while the volume's daemon holds a write
   restore, browse: SRC the volume that published snap/T at URL in B; NAME
        the clone skyzfsd clone makes of it there; POOL the pool's name on
        this node; ALT its altroot, not / and with no . or .. and no
@@ -686,6 +757,28 @@ where:
        PATH skyzfs-reguid-launch and the GUID tool skyzfs-reguid; UID:GID
        the ids the tool runs under, its own (65533:65533 by default);
        two restores at once on one node need different ids
+  rebase: the way out of a cache volume's stop for want of a descent
+       (status no_descent), offline: stop run (it holds DIR) and give up
+       each publish under way first, while the volume still serves and
+       POOL is imported (recover --name T --give-up; the stop refuses each
+       request, so it ends at once), copying out of the live pool what is
+       to be kept; then export POOL, stop the daemon and detach. rebase
+       refuses while DIR holds a publish under way, and while any
+       imported pool is named POOL, has the pool GUID or the leaf GUID
+       the agent enrolled, or has DEV as a vdev (zpool list and zpool
+       status, each within a time limit: a read that fails or passes it
+       refuses too). Only then does it run skyzfsd rebase --dir VOL
+       --run-dir RUN --discard-local --pool-exported=agent: the
+       agent's statement that the pool is exported, which skyzfsd
+       records (the bare --pool-exported, given to skyzfsd by hand, is
+       the operator's). --discard-local gives up what this node holds
+       of the volume and object storage does not. Without --yes it is a
+       dry run: what skyzfsd read and what would be lost (head, the base,
+       the pending cut, the row, the lease, held_copies_bytes,
+       present_bytes) and the command that approves it, exit 2. --yes
+       with --onto HEAD, the head the dry run printed, is the operator's
+       statement that it is to be done, onto exactly that head. PATH is
+       the skyzfsd program (skyzfsd by default)
 test hooks (a build with the feature test-hooks):
   --kill-at EFFECT:before|after[:N]  --trace-points FILE
   --assist-after-s S  --age-max-s S
@@ -707,7 +800,18 @@ exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       skyzfsd's codes);
       forget: 0 forgotten, 1 not (the name not stopped other, or no
       record), 6 record corrupt, 8 as above;
-      restore, browse: 0 done, 1 error, 5 refused";
+      zpool: 0 run, 1 error, 2 usage, 13 refused: the volume's daemon
+      holds a write, or its status cannot be read (ask again once the
+      hold has ended);
+      restore, browse: 0 done, 1 error, 5 refused, 13 barred: the clone's
+      daemon holds a write, or its status cannot be read, so the
+      restore's zpool add was not run (what it made is undone);
+      rebase: 0 done, 1 error or a publish under way, 2 usage, a dry
+      run, or refused by skyzfsd rebase, 6 record corrupt or another
+      volume's, 8 as above, 14 the pool imported, or not read,
+      15 skyzfsd rebase refused as held (its 5: a daemon or a device of
+      the volume), 16 nothing to rebase (its 12); skyzfsd rebase's
+      status is printed, and nothing was done on 2, 6, 8, 14, 15, 16";
 
 /// Parse the arguments after the program's name. `hooks` says whether
 /// the build takes the test hooks.
@@ -719,6 +823,11 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
     if matches!(verb.as_str(), "--help" | "-h" | "help") {
         return Ok(Command::Help);
     }
+    // `zpool`'s command and its arguments follow `--`, as given.
+    let (rest, tail) = match (verb.as_str(), rest.iter().position(|w| w == "--")) {
+        ("zpool", Some(at)) => (&rest[..at], &rest[at + 1..]),
+        _ => (rest, &[][..]),
+    };
     let mut options: Vec<(String, Option<String>)> = Vec::new();
     let mut words = rest.iter();
     while let Some(word) = words.next() {
@@ -772,6 +881,7 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
             run.expiry = take.expiry()?;
             let every = take.seconds("every-s")?.unwrap_or(EVERY_DEFAULT);
             let kept = take.kept()?;
+            run.scrub_every = take.seconds("scrub-every-s")?;
             Command::Run { run, every, kept }
         }
         "recover" => {
@@ -791,8 +901,10 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
             name: take.required("name")?,
             dir: take.required("dir")?.into(),
         },
+        "zpool" => Command::Zpool(take.zpool(tail)?),
         "restore" => Command::Restore(Box::new(take.restore(true)?)),
         "browse" => Command::Browse(Box::new(take.restore(false)?)),
+        "rebase" => Command::Rebase(take.rebase()?),
         other => return usage(format!("no command {other:?}")),
     };
     match take.options.first() {
@@ -802,7 +914,7 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 7] = [
+const FLAGS: [&str; 10] = [
     "give-up",
     "retry",
     "mount-early",
@@ -810,6 +922,9 @@ const FLAGS: [&str; 7] = [
     "head",
     "keep-on-failure",
     "undo-done",
+    "discard-local",
+    "yes",
+    "pool-exported",
 ];
 
 /// The options not yet taken.
@@ -1067,7 +1182,84 @@ impl Options {
             dir: self.required("dir")?.into(),
             limit: self.seconds("limit-s")?.unwrap_or(LIMIT_DEFAULT),
             expiry: None,
+            scrub_every: None,
             hooks,
+        })
+    }
+
+    /// `rebase`'s options ([`rebase::Rebase`]).
+    fn rebase(&mut self) -> Result<rebase::Rebase, Usage> {
+        if self.options.iter().any(|(k, _)| k == "pool-exported") {
+            return Err(Usage(
+                "rebase takes no option --pool-exported: the agent checks that the pool is \
+                 exported, and states it to skyzfsd itself"
+                    .into(),
+            ));
+        }
+        // The only kind in this version, named so that a later kind
+        // (--keep-local) is not taken for it.
+        if !self.flag("discard-local")? {
+            return Err(Usage(
+                "rebase needs --discard-local, the only kind in this version".into(),
+            ));
+        }
+        let onto =
+            match self.optional("onto")? {
+                Some(head) => Some(skyzfs_control::unhex::<32>(&head).ok_or_else(|| {
+                    Usage(format!("--onto: {head:?} is not 64 hexadecimal digits"))
+                })?),
+                None => None,
+            };
+        let yes = self.flag("yes")?;
+        if yes && onto.is_none() {
+            return Err(Usage(
+                "--yes needs --onto HEAD, the head the dry run printed".into(),
+            ));
+        }
+        Ok(rebase::Rebase {
+            volume: self.required("volume")?.into(),
+            run: self.required("run")?.into(),
+            device: self.required("device")?,
+            pool: self.required("pool")?,
+            dir: self.required("dir")?.into(),
+            onto,
+            yes,
+            skyzfsd: self
+                .optional("skyzfsd")?
+                .unwrap_or_else(|| "skyzfsd".into()),
+        })
+    }
+
+    /// `zpool`'s options, and its command and arguments after `--`
+    /// (`tail`): a command barred during a hold, with arguments that
+    /// name the pool, so that the hold read is the pool's volume's.
+    fn zpool(&mut self, tail: &[String]) -> Result<Zpool, Usage> {
+        let volume = self.required("volume")?.into();
+        let run = self.required("run")?.into();
+        let pool = self.required("pool")?;
+        let Some((word, args)) = tail.split_first() else {
+            return Err(Usage(
+                "zpool needs `-- COMMAND ARG...` after its options".into(),
+            ));
+        };
+        let command = Barred::from_word(word).ok_or_else(|| {
+            Usage(format!(
+                "zpool: {word:?} is not one of the commands barred during a hold ({}); \
+                 run any other with zpool itself",
+                Barred::ALL.map(Barred::word).join(", ")
+            ))
+        })?;
+        if !args.contains(&pool) {
+            return Err(Usage(format!(
+                "zpool {word}: its arguments do not name the pool {pool:?} (--pool)"
+            )));
+        }
+        Ok(Zpool {
+            volume,
+            run,
+            pool,
+            command,
+            args: args.to_vec(),
         })
     }
 }
@@ -1404,6 +1596,7 @@ pub fn exit_of_error(e: &Error) -> i32 {
         Error::Corrupt(_) | Error::Volume(_) | Error::Unmarked(_) => exit::RECORD,
         Error::Premise(_) => exit::PREMISE,
         Error::Unsettled(_) => exit::UNSETTLED,
+        Error::Held(_) => exit::BARRED,
         Error::Stopped
         | Error::Full(_)
         | Error::Daemon(_)
@@ -1634,7 +1827,13 @@ fn failed(e: &Error, err: &mut dyn Write) -> i32 {
 /// The volume's id from its file `remote`, in the volume's directory
 /// ([`volume_id`]), or what is wrong, naming the file.
 pub fn volume_of(run: &Run) -> Result<[u8; 16], String> {
-    let remote = run.volume.join("remote");
+    volume_in(&run.volume)
+}
+
+/// The id of the volume in the directory `volume`, from its file
+/// `remote` ([`volume_id`]), or what is wrong, naming the file.
+pub fn volume_in(volume: &Path) -> Result<[u8; 16], String> {
+    let remote = volume.join("remote");
     match std::fs::read(&remote) {
         Ok(bytes) => volume_id(&bytes).map_err(|why| format!("{}: {why}", remote.display())),
         Err(e) => Err(format!(
@@ -1970,6 +2169,20 @@ pub fn schedule<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
                     Err(e) => failed.push(e),
                 }
             }
+            // The pool's care on its volume (M3.8, step 6): the periodic
+            // scrub, the scrub's pass-through and the agent's own scrub,
+            // which waits for a hold to end. It changes nothing the engine
+            // saves, so its error fails the round and restarts nothing.
+            if !restart {
+                let every = agent.scrub_every();
+                let mut say = |line: &str| {
+                    let _ = writeln!(err, "skyzfs-agent: round {n}: {line}");
+                };
+                match agent.tend(every, go, &mut say) {
+                    Ok(tended) => tended_said(n, agent.pool(), &tended, err),
+                    Err(e) => failed.push(e),
+                }
+            }
             // The pool synced past the groups of a history a rewind import
             // abandoned (M2.7d), and nothing begun while the daemon's newest
             // cut still does not open as itself: no cut could carry it.
@@ -2145,6 +2358,39 @@ pub fn schedule<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
         }
     }
     exit::PUBLISHED
+}
+
+/// Say on `err` what a round's care of the pool did ([`Agent::tend`]).
+fn tended_said(n: u64, pool: &str, tended: &crate::engine::Tended, err: &mut dyn Write) {
+    let mut say = |line: String| {
+        let _ = writeln!(err, "skyzfs-agent: round {n}: {line}");
+    };
+    match &tended.periodic {
+        Some(Periodic::Off { was }) => say(format!(
+            "the periodic scrub of {pool} is off on this cache volume \
+             ({}={}; it was {}); run scrubs it with --scrub-every-s",
+            crate::zfs::PERIODIC_SCRUB,
+            crate::zfs::PERIODIC_SCRUB_OFF,
+            was.as_deref().unwrap_or("not set")
+        )),
+        Some(Periodic::Restored { to }) => say(format!(
+            "the periodic scrub of {pool} is restored on this complete volume ({} {})",
+            crate::zfs::PERIODIC_SCRUB,
+            to.as_deref()
+                .map_or("inherited".to_string(), |v| format!("={v}"))
+        )),
+        None => {}
+    }
+    match tended.scrubbed {
+        Some(Scrubbed::Begun { waited_ms }) => say(format!(
+            "the agent's own scrub of {pool} begun (waited_ms={waited_ms})"
+        )),
+        Some(Scrubbed::Waiting) => say(format!(
+            "the agent's own scrub of {pool} still waits for the hold's end: asked again at the \
+             next round"
+        )),
+        Some(Scrubbed::Running) | None => {}
+    }
 }
 
 /// `d` in milliseconds.
@@ -2334,8 +2580,52 @@ pub fn configured<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
     if let Some(age_max) = run.hooks.age_max {
         agent = agent.with_age_max(age_max);
     }
+    if let Some(every) = run.scrub_every {
+        agent = agent.with_scrub_every(every);
+    }
     agent
 }
+
+/// `skyzfs-agent zpool` (M3.8, step 6; [`crate::engine::admin`], "The
+/// bar"): the person's barred command on `zfs`, unless the daemon holds
+/// a write, as its status read through `daemon` says. What is said, and
+/// errors, on `err`; the exit code: 0 run, [`exit::BARRED`] refused, and
+/// [`exit::ERROR`] where ZFS failed it.
+pub fn zpool<Z: Zfs, D: Daemon>(
+    zfs: &mut Z,
+    daemon: &mut D,
+    asked: &Zpool,
+    err: &mut dyn Write,
+) -> i32 {
+    match crate::engine::admin::person(zfs, daemon, &asked.pool, asked.command, &asked.args) {
+        Ok(said) => {
+            if let Some(said) = said {
+                let _ = writeln!(err, "skyzfs-agent: {said}");
+            }
+            exit::PUBLISHED
+        }
+        Err(e) => failed(&e, err),
+    }
+}
+
+/// One look of `run`'s watch on the holds ([`crate::hold`], "The
+/// reports"): the line to say, where `shown`, the status read now,
+/// passes a threshold not told for its hold. An unread status changes
+/// nothing. `run`'s thread of its own looks about once a second.
+pub fn held_report(
+    pool: &str,
+    shown: std::io::Result<Option<Shown>>,
+    reports: &mut Reports,
+) -> Option<String> {
+    let held = match shown {
+        Ok(shown) => shown.and_then(|s| s.held),
+        Err(_) => return None,
+    };
+    let after = reports.see(held.as_ref())?;
+    held.map(|held| hold::held_line(pool, &held, after))
+}
+
+pub mod rebase;
 
 #[cfg(test)]
 mod tests;

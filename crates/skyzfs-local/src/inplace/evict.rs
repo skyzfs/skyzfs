@@ -145,10 +145,23 @@
 //! exceed the share: it goes past the bound, and nothing since-cut is
 //! evicted. Otherwise it is held by **the bound's hold** and wakes a
 //! pass; it goes on at the punch that makes room, or, while eviction is
-//! not allowed, once it is allowed or a release makes room. A volume
-//! that holds no cuts (no intent map) has no since-cut regions to tell
-//! and nothing it may evict (no upload allows it): its writes go past
-//! the bound as the fallback's. Fills are not checked (point 9).
+//! not allowed, once it is allowed or a release makes room. While
+//! eviction is not allowed and no check of the uploader will come to
+//! allow it (no cut is held, or the upload driver has said that it has
+//! no check to come, [`InPlace::uploader_check_pending`]: from a start
+//! until it says one is, and once it rests for good), nothing can free
+//! space, so such a write goes past the bound as the fallback's
+//! (`cache_past_bound`, `cache_overshoot`, the line) and into the
+//! reserve as it, so that its group can finish; ENOSPC's hold still
+//! stops it (the lead's rulings on #257's reviews). A release that
+//! leaves no cut held, and the driver's word that no check is to come,
+//! try a held write again, and it goes on so. A
+//! volume that holds no cuts (no intent map) has no since-cut regions
+//! to tell and nothing it may evict (no upload allows it): its writes
+//! go past the bound as the fallback's. Fills are not checked (point
+//! 9). After a mismatch every region is named until the delta commits
+//! ([`InPlace::name_every_region_at_mismatch`], point 9), so writes past
+//! the bound go by the fallback meanwhile.
 
 use std::io;
 
@@ -249,6 +262,39 @@ impl EvictMutants {
     /// The passes since the start (the status's `cache_passes`, step 4c)
     /// count each step of a pass, not each pass.
     pub(crate) const PASSES_PER_STEP: u64 = 1 << 25;
+    /// A release of a cut wakes no pass (step 5).
+    pub(crate) const RELEASE_NO_WAKE: u64 = 1 << 26;
+    /// A write of the fallback is held by the bound instead (step 5).
+    pub(crate) const FALLBACK_HOLDS: u64 = 1 << 27;
+    /// While writes go by the fallback, a chunk whose intent region is
+    /// named is a candidate: the fallback evicts since-cut regions
+    /// (step 5).
+    pub(crate) const FALLBACK_EVICTS: u64 = 1 << 28;
+    /// A mismatch names no region in the intent map (step 5, point 9).
+    pub(crate) const MISMATCH_UNNAMED: u64 = 1 << 29;
+    /// With eviction not allowed and no cut held, a write that the
+    /// bound would hold is held all the same, though no check of the
+    /// uploader will come to let it go (step 5, the lead's ruling on
+    /// #257's review).
+    pub(crate) const UNCUT_HELD: u64 = 1 << 30;
+    /// With eviction not allowed, a write that the bound would hold
+    /// goes past the bound even where a cut is held and the uploader's
+    /// check of it is to come (step 5).
+    pub(crate) const CUT_HELD_PAST_BOUND: u64 = 1 << 31;
+    /// A write past the bound with no check to come is held for free
+    /// space under the reserve, not let into it as a write of the
+    /// fallback is (step 5).
+    pub(crate) const NO_CHECK_OUT_OF_RESERVE: u64 = 1 << 32;
+    /// A release while eviction is not allowed runs the held writes not
+    /// again (step 5).
+    pub(crate) const RELEASE_UNALLOWED_NO_RERUN: u64 = 1 << 33;
+    /// With eviction not allowed and a cut held, a write that the bound
+    /// would hold is held all the same though the driver said no check
+    /// is to come (step 5, the lead's ruling on #257's re-review).
+    pub(crate) const UNPENDING_HELD: u64 = 1 << 34;
+    /// The driver's word that no check is to come runs the held writes
+    /// not again (step 5).
+    pub(crate) const UNPENDING_NO_RERUN: u64 = 1 << 35;
 
     pub(crate) fn has(self, flag: u64) -> bool {
         self.0 & flag != 0
@@ -348,6 +394,14 @@ pub(super) enum BoundCheck {
     /// Over the bound, the since-cut regions within the share: the
     /// bound's hold.
     Held,
+    /// Over the bound, the since-cut regions within the share, but
+    /// eviction is not allowed and no check of the uploader will come
+    /// to allow it (no cut is held, or the driver said no check is to
+    /// come): nothing can free space, so the write goes past the bound
+    /// as the fallback's, counted and said as it, and into the reserve
+    /// as it, so that its group can finish (the lead's rulings on
+    /// #257's review).
+    NoCheck,
 }
 
 /// CLOCK's hand, its bits and its passes, kept by a `cache` volume's
@@ -551,11 +605,70 @@ impl<D: Dir> InPlace<D> {
             return BoundCheck::Fallback;
         };
         let share = self.image_and_share().map_or(0, |(_, share)| share);
-        if since_cut > share {
+        if since_cut > share && !cache.clock.mutants.has(EvictMutants::FALLBACK_HOLDS) {
             BoundCheck::Fallback
+        } else if self.no_check_to_come() {
+            BoundCheck::NoCheck
         } else {
             BoundCheck::Held
         }
+    }
+
+    /// Whether nothing will let a write held by the bound go: eviction
+    /// is not allowed, and no check of the uploader will come to allow
+    /// it. None comes where no cut is held (a cut whose flush is under
+    /// way counts as held: a flush does not wait for a held write, and
+    /// the cut is then uploaded), and none where the driver has not
+    /// said one is to come ([`InPlace::uploader_check_pending`]): from
+    /// a start until its first step, and once it rests for good, as
+    /// after a check that found head not descending from the base,
+    /// with the checked cut still held. The uploader also turns
+    /// eviction off and then lets go a `cache` cut whose commit does
+    /// not descend from the base.
+    fn no_check_to_come(&self) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        if cache.eviction_allowed {
+            return false;
+        }
+        let m = cache.clock.mutants;
+        if self.held_cuts().is_empty() {
+            return !m.has(EvictMutants::UNCUT_HELD);
+        }
+        m.has(EvictMutants::CUT_HELD_PAST_BOUND)
+            || (!cache.check_pending && !m.has(EvictMutants::UNPENDING_HELD))
+    }
+
+    /// Whether a write that `check` found goes into the reserve, not held
+    /// for free space (point 4.4, Q2): a write of the fallback does, and
+    /// so does one with no check to come, so that its group can finish
+    /// (the lead's ruling on #257's re-review, B2); ENOSPC's hold still
+    /// stops it.
+    pub(super) fn goes_into_reserve(&self, check: BoundCheck) -> bool {
+        match check {
+            BoundCheck::Fallback => true,
+            BoundCheck::NoCheck => !self
+                .evict_mutants()
+                .has(EvictMutants::NO_CHECK_OUT_OF_RESERVE),
+            BoundCheck::Within | BoundCheck::Held => false,
+        }
+    }
+
+    /// Whether the driver's word that no check is to come runs the held
+    /// writes again: always, but under the defect.
+    pub(super) fn unpending_reruns_held(&self) -> bool {
+        !self.evict_mutants().has(EvictMutants::UNPENDING_NO_RERUN)
+    }
+
+    /// Whether a release runs the held writes again (point 6): always,
+    /// but under the defect, which skips it while eviction is not
+    /// allowed.
+    pub(super) fn release_reruns_held(&self) -> bool {
+        !(self
+            .evict_mutants()
+            .has(EvictMutants::RELEASE_UNALLOWED_NO_RERUN)
+            && self.cache_eviction_allowed() == Some(false))
     }
 
     /// A write that allocates was checked (point 4): the fallback's
@@ -564,13 +677,13 @@ impl<D: Dir> InPlace<D> {
     /// wakes a pass.
     pub(super) fn bound_checked(&mut self, check: BoundCheck) {
         let said = match check {
-            BoundCheck::Fallback
+            BoundCheck::Fallback | BoundCheck::NoCheck
                 if self
                     .cache
                     .as_ref()
                     .is_some_and(|cache| !cache.clock.in_fallback) =>
             {
-                Some(self.fallback_said())
+                Some(self.fallback_said(check))
             }
             _ => None,
         };
@@ -579,7 +692,7 @@ impl<D: Dir> InPlace<D> {
         };
         match check {
             BoundCheck::Within => cache.clock.in_fallback = false,
-            BoundCheck::Fallback => {
+            BoundCheck::Fallback | BoundCheck::NoCheck => {
                 if !cache.clock.in_fallback {
                     cache.clock.in_fallback = true;
                     cache.clock.past_bound += 1;
@@ -597,8 +710,8 @@ impl<D: Dir> InPlace<D> {
         }
     }
 
-    /// The line said at entering the fallback (item 2).
-    fn fallback_said(&self) -> String {
+    /// The line said at entering the fallback (item 2), by `check`.
+    fn fallback_said(&self, check: BoundCheck) -> String {
         let bound = self
             .cache
             .as_ref()
@@ -606,6 +719,14 @@ impl<D: Dir> InPlace<D> {
             .map_or(0, |bound| bound.bytes);
         let share = self.image_and_share().map_or(0, |(_, share)| share);
         let since_cut = self.since_cut(0, 0);
+        if check == BoundCheck::NoCheck {
+            return format!(
+                "writes go past the bound of {bound} bytes on this cache volume: eviction is \
+                 not allowed, and no cut is held or the uploader has no check of one to come, \
+                 so no check will allow it (the fallback; cache_past_bound, cache_overshoot). \
+                 They go into the reserve, as the fallback's do"
+            );
+        }
         match since_cut {
             Some(since_cut) => format!(
                 "writes go past the bound of {bound} bytes on this cache volume: the regions \
@@ -636,6 +757,36 @@ impl<D: Dir> InPlace<D> {
     pub(super) fn wake_pass(&mut self) {
         if let Some(cache) = &mut self.cache {
             cache.clock.woken = true;
+        }
+    }
+
+    /// A release of a cut wakes the pass (point 3): the regions it
+    /// clears may hold candidates now.
+    pub(super) fn wake_pass_at_release(&mut self) {
+        if !self.evict_mutants().has(EvictMutants::RELEASE_NO_WAKE) {
+            self.wake_pass();
+        }
+    }
+
+    /// A mismatch (point 9; M3.1c's delta rule), from
+    /// [`InPlace::abandon_all_cuts`]: on a `cache` volume every region
+    /// of the intent map is named, in memory, the pages to be written
+    /// and synced before a write relies on them, as for any bit set
+    /// ([`super::intent::IntentMap::set`], [`InPlace::name_in_intent`]).
+    /// The row is not what the held cuts were made against, so no region
+    /// is taken to hold what a committed cut holds: no chunk is a
+    /// candidate, and a write past the bound goes on by the fallback
+    /// (check 4.2) and is not held, until the delta, the next cut, of
+    /// every present block, commits and its release clears the names.
+    /// Without this, the bound's hold could hold a write of the group
+    /// that the delta's cut waits for.
+    pub(super) fn name_every_region_at_mismatch(&mut self) {
+        if self.cache.is_none() || self.evict_mutants().has(EvictMutants::MISMATCH_UNNAMED) {
+            return;
+        }
+        let blocks = self.geometry.size_bytes() / BLOCK_SIZE;
+        if let Some(intent) = &mut self.intent {
+            intent.map.set(0, blocks);
         }
     }
 
@@ -723,7 +874,9 @@ impl<D: Dir> InPlace<D> {
             if self.changed_since_newest_cut(first, count) {
                 return None;
             }
-        } else if !m.has(EvictMutants::NAMED_EVICTED) {
+        } else if !m.has(EvictMutants::NAMED_EVICTED)
+            && !(m.has(EvictMutants::FALLBACK_EVICTS) && cache.clock.in_fallback)
+        {
             let intent = self.intent.as_ref()?;
             let regions = intent.map.shape().regions_of(first, count).count() as u64;
             if intent.map.unnamed_of(first, count) != regions {
@@ -803,6 +956,11 @@ impl<D: Dir> InPlace<D> {
             return;
         }
         let Some((image, share)) = self.image_and_share() else {
+            // No bound: no pass, but the wake is consumed, or `serve`
+            // would turn the queue's thread again for good.
+            if let Some(cache) = &mut self.cache {
+                cache.clock.woken = false;
+            }
             return;
         };
         let start = share / 100 * 95 + share % 100 * 95 / 100;
@@ -814,6 +972,9 @@ impl<D: Dir> InPlace<D> {
         };
         let clock = &mut cache.clock;
         if clock.mutants.has(EvictMutants::NO_PASS) {
+            // The plant: no pass, but the wake is consumed, or `serve`
+            // would turn the queue's thread again for good.
+            clock.woken = false;
             return;
         }
         if image < start {

@@ -44,6 +44,8 @@ fn the_exit_statuses_are_the_agreed_numbers() {
         (Exit::NotStarted, 9),
         (Exit::LeaseHeld, 10),
         (Exit::StopForced, 11),
+        (Exit::NoStop, 12),
+        (Exit::RebaseBegun, 13),
     ];
     let table = HELP
         .split_once("Exit statuses:")
@@ -61,6 +63,131 @@ fn the_exit_statuses_are_the_agreed_numbers() {
     assert!(HELP.contains("9 serve gave the device's start up"));
     assert!(HELP.contains("retry the serve once; a second 9 is for a person"));
     assert!(HELP.contains("10 refused, another holder has the volume's lease"));
+    assert!(HELP.contains("12 rebase refused: head descends from the volume's base"));
+    assert!(HELP.contains("13 serve refused: a rebase of the volume has begun"));
+}
+
+/// `rebase` (M3.8 Q8): `--discard-local` and `--pool-exported` are
+/// required, the latter bare (the operator's statement) or `=agent`;
+/// `--yes` needs `--onto`, 64 hexadecimal digits; the dry run is
+/// `rebase` without `--yes`.
+#[test]
+fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
+    let head = "4e".repeat(32);
+    let rebasing = |line: &str| match plain(line) {
+        Ok(Command::Rebase(rebasing)) => rebasing,
+        other => panic!("{line}: {other:?}"),
+    };
+    let volume = Volume {
+        dir: "/v/a".into(),
+        run_dir: DEFAULT_RUN_DIR.into(),
+    };
+    assert_eq!(
+        rebasing("rebase --dir /v/a --discard-local --pool-exported"),
+        Rebasing {
+            volume: volume.clone(),
+            stated: Stated::Operator,
+            onto: None,
+            yes: false,
+            kill_at: None,
+        }
+    );
+    assert_eq!(
+        rebasing(&format!(
+            "rebase --pool-exported=agent --onto {head} --yes --discard-local --dir /v/a \
+             --run-dir /r"
+        )),
+        Rebasing {
+            volume: Volume {
+                run_dir: "/r".into(),
+                ..volume.clone()
+            },
+            stated: Stated::Agent,
+            onto: Some([0x4e; 32]),
+            yes: true,
+            kill_at: None,
+        }
+    );
+    assert_eq!(
+        rebasing(&format!(
+            "rebase --dir /v/a --discard-local --pool-exported --onto {head}"
+        ))
+        .onto,
+        Some([0x4e; 32]),
+        "a dry run may name the head"
+    );
+    for (line, error) in [
+        (
+            "rebase --dir /v/a --pool-exported".to_string(),
+            UsageError::Missing("--discard-local"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local".to_string(),
+            UsageError::Missing("--pool-exported"),
+        ),
+        (
+            "rebase --discard-local --pool-exported".to_string(),
+            UsageError::Missing("--dir"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported=operator".to_string(),
+            UsageError::Value("--pool-exported".into(), "bare, or =agent"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported=".to_string(),
+            UsageError::Value("--pool-exported".into(), "an empty value"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported --yes".to_string(),
+            UsageError::Value(
+                "--yes".into(),
+                "needs --onto HEAD, the head the dry run printed",
+            ),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported --onto 4e4e --yes".to_string(),
+            UsageError::Value("--onto".into(), "not 64 hexadecimal digits"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local=yes --pool-exported".to_string(),
+            UsageError::Value("--discard-local".into(), "takes no value"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported --keep-local".to_string(),
+            UsageError::Unknown("--keep-local".into()),
+        ),
+    ] {
+        assert_eq!(plain(&line), Err(error), "{line}");
+    }
+    assert!(USAGE.contains("skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent]"));
+    // The test hook: each step of the discard by name, in a build with
+    // the hooks only.
+    use skyzfs_local::inplace::rebase::Step;
+    let line = format!("rebase --dir /v/a --discard-local --pool-exported --onto {head} --yes");
+    for step in Step::ALL {
+        let hooked_line = format!("{line} --kill-at-rebase {}", step.name());
+        match hooked(&hooked_line) {
+            Ok(Command::Rebase(rebasing)) => assert_eq!(rebasing.kill_at, Some(step)),
+            other => panic!("{hooked_line}: {other:?}"),
+        }
+        assert_eq!(
+            plain(&hooked_line),
+            Err(UsageError::TestOnly("--kill-at-rebase".into()))
+        );
+        assert!(
+            HOOKS_USAGE.contains(&format!("|{}", step.name()))
+                || HOOKS_USAGE.contains(&format!("--kill-at-rebase {}|", step.name())),
+            "{step:?}"
+        );
+    }
+    assert_eq!(
+        hooked(&format!("{line} --kill-at-rebase pin")),
+        Err(UsageError::Value(
+            "--kill-at-rebase".into(),
+            "not record, begun, token, slots, map, punch or removed"
+        ))
+    );
+    assert!(HELP.contains("--pool-exported=agent, which skyzfs-agent passes"));
 }
 
 /// `create --dir DIR --size BYTES`: the size is in bytes, decimal, a
@@ -127,7 +254,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         acknowledge_failure: false,
         async_delete_asserted: false,
         queues: 1,
-        depth: 64,
+        depth: None,
         in_place_io: skyzfs_local::inplace::IoMode::default(),
         hold_cuts: false,
         intent_region_mib: None,
@@ -136,6 +263,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         lease_ttl_s: None,
         serve_without_upload: false,
         read_ahead_kib: None,
+        read_ahead_cap_mib: None,
         stop_limit_s: None,
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
@@ -157,7 +285,7 @@ fn serve_has_the_agreed_defaults_and_options() {
             acknowledge_failure: true,
             async_delete_asserted: true,
             queues: 1,
-            depth: 128,
+            depth: Some(128),
             hold_cuts: true,
             allow_unlocked_memory: true,
             allow_any_filesystem: true,
@@ -181,7 +309,8 @@ fn serve_has_the_agreed_defaults_and_options() {
             "{bad}"
         );
     }
-    assert_eq!(serve("serve --dir /v/a --depth 4096").depth, 4096);
+    assert_eq!(serve("serve --dir /v/a --depth 4096").depth, Some(4096));
+    assert_eq!(serve("serve --dir /v/a --depth 1").depth, Some(1));
 }
 
 /// `create --endpoint URL --bucket BUCKET --volume NAME`: all three or
@@ -343,6 +472,67 @@ fn serve_takes_a_read_ahead_in_range() {
     );
     assert!(USAGE.contains("[--read-ahead-kib N]"));
     assert!(HELP.contains("--read-ahead-kib"));
+}
+
+/// `serve --read-ahead-cap-mib N` (M3.8, step 7): the cap on a `cache`
+/// volume's read-ahead under way, 1 to 16384 MiB, 256 unless given (the
+/// lead's ruling on the review of #240). The help no longer bounds the
+/// read-ahead's memory by the depth, under `--depth` or in the `cache`
+/// volume's paragraph, and names the cap in both; `--depth`'s default
+/// names `zfs_vdev_max_active`, its floor of 64 and its cap of 256, and
+/// the memory each tag locks (the lead's ruling on the review of #259).
+#[test]
+fn serve_takes_a_read_ahead_cap_in_range_and_the_help_names_it() {
+    assert_eq!(serve("serve --dir /v/a").read_ahead_cap_mib, None);
+    for mib in [1, 256, 4096, 16384] {
+        assert_eq!(
+            serve(&format!("serve --dir /v/a --read-ahead-cap-mib {mib}")).read_ahead_cap_mib,
+            Some(mib),
+            "{mib}"
+        );
+    }
+    for mib in ["0", "16385", "65536", "x", "-1"] {
+        assert!(
+            matches!(
+                plain(&format!("serve --dir /v/a --read-ahead-cap-mib {mib}")),
+                Err(UsageError::Value(name, _)) if name == "--read-ahead-cap-mib"
+            ),
+            "{mib}"
+        );
+    }
+    assert_eq!(
+        (
+            MIN_READ_AHEAD_CAP_MIB,
+            DEFAULT_READ_AHEAD_CAP_MIB,
+            MAX_READ_AHEAD_CAP_MIB
+        ),
+        (1, 256, 16384)
+    );
+    assert_eq!(
+        DEFAULT_READ_AHEAD_CAP_MIB << 20,
+        skyzfs_local::inplace::DEFAULT_READ_AHEAD_CAP
+    );
+    assert!(USAGE.contains("[--read-ahead-cap-mib N]"));
+    let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+    for gone in [
+        "3 x depth",
+        "bounds the memory of the read-ahead",
+        "12 GiB",
+        "does not grow with the depth",
+        "1024 where it cannot be read",
+    ] {
+        assert!(!help.contains(gone), "{gone}");
+    }
+    for named in [
+        "--read-ahead-cap-mib N (1 to 16384, 256 unless given)",
+        "zfs_vdev_max_active",
+        "at least 64 and at most 256, and 256 where it cannot be read",
+        "about 2 MiB of memory locked per request",
+        "512 MiB at 256",
+        "dropped, never waited for",
+    ] {
+        assert!(help.contains(named), "{named}");
+    }
 }
 
 /// There is no choice of a store (M1.3t-d): `--store` is not an
@@ -574,7 +764,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             kill_at: Some(KillAt::Put(3)),
             hold_in_store: None,
             kill_at_evict: None,
-            plant: None,
+            plants: Vec::new(),
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -798,8 +988,9 @@ fn the_kill_points_of_an_eviction_are_parsed() {
     assert!(HOOKS_USAGE.contains("[--kill-at-evict mark:N|page:N|sync:N|punch:N]"));
 }
 
-/// `--plant NAME` (M3.8, step 4c): each of the five plants; an unknown
-/// name is refused, naming them.
+/// `--plant NAME` (M3.8, step 4c): each of the six plants (the five of
+/// the store, and the uploader's `no-start-check`); an unknown name is
+/// refused, naming them.
 #[test]
 fn the_plants_are_parsed() {
     let planted = |name: &str| hooked(&format!("serve --dir /v/a --plant {name}"));
@@ -809,11 +1000,12 @@ fn the_plants_are_parsed() {
         ("no-evict", Plant::NoEvict),
         ("no-wake", Plant::NoWake),
         ("punch-first", Plant::PunchFirst),
+        ("no-start-check", Plant::NoStartCheck),
     ] {
         let Ok(Command::Serve(serve)) = planted(name) else {
             panic!("{name:?}: {:?}", planted(name));
         };
-        assert_eq!(serve.hooks.plant, Some(want), "{name:?}");
+        assert_eq!(serve.hooks.plants, [want], "{name:?}");
         assert_eq!(serve.hooks.kill_at_evict, None, "{name:?}");
     }
     for bad in [
@@ -823,18 +1015,175 @@ fn the_plants_are_parsed() {
         "no_evict",
         "punch-first,no-wake",
         "evict",
+        "no-start",
+        "start-check",
     ] {
         assert_eq!(
             planted(bad),
             Err(UsageError::Value(
                 "--plant".into(),
-                "expected hold-error, no-fallback, no-evict, no-wake or punch-first"
+                "expected hold-error, no-fallback, no-evict, no-wake, no-start-check or \
+                 punch-first"
             )),
             "{bad:?}"
         );
     }
-    assert_eq!(serve("serve --dir /v/a").hooks.plant, None);
-    assert!(HOOKS_USAGE.contains("[--plant hold-error|no-fallback|no-evict|no-wake|punch-first]"));
+    assert_eq!(serve("serve --dir /v/a").hooks.plants, []);
+    assert!(HOOKS_USAGE.contains(
+        "[--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]..."
+    ));
+    // The rigs' edits of the usage (`|punch-first]` taken out, and
+    // `punch-first` on one line only) still hold.
+    assert_eq!(HOOKS_USAGE.matches("|punch-first]").count(), 1);
+    assert_eq!(
+        HOOKS_USAGE
+            .lines()
+            .filter(|line| line.contains("punch-first"))
+            .count(),
+        1
+    );
+}
+
+/// Every plant, in the order `--plant` lists them.
+const PLANTS: [Plant; 6] = [
+    Plant::HoldError,
+    Plant::NoFallback,
+    Plant::NoEvict,
+    Plant::NoWake,
+    Plant::NoStartCheck,
+    Plant::PunchFirst,
+];
+
+/// Whether `one` and `other` are a pair of [`REFUSED_PLANTS`], in either
+/// order.
+fn refused_together(one: Plant, other: Plant) -> bool {
+    REFUSED_PLANTS
+        .iter()
+        .any(|&(a, b, _)| (a, b) == (one, other) || (a, b) == (other, one))
+}
+
+/// `--plant` may be given more than once (a build with the test hooks):
+/// every pair of two plants not refused together is taken, in either
+/// order, and kept in the order given, inline (`--plant=NAME`) or not;
+/// so are three. Thirteen of the fifteen pairs are taken.
+///
+/// Mutants: the second `--plant` dropped, or given as the first;
+/// `--plant` refused twice as before.
+#[test]
+fn the_plant_may_be_given_more_than_once() {
+    let mut taken = 0;
+    for (i, &one) in PLANTS.iter().enumerate() {
+        for &other in &PLANTS[i + 1..] {
+            if refused_together(one, other) {
+                continue;
+            }
+            taken += 1;
+            for (first, second) in [(one, other), (other, one)] {
+                for line in [
+                    format!(
+                        "serve --dir /v/a --plant {} --plant {}",
+                        first.name(),
+                        second.name()
+                    ),
+                    format!(
+                        "serve --dir /v/a --plant={} --kill-at-evict punch:1 --plant {}",
+                        first.name(),
+                        second.name()
+                    ),
+                ] {
+                    assert_eq!(serve(&line).hooks.plants, [first, second], "{line}");
+                }
+            }
+        }
+    }
+    assert_eq!(taken, 13);
+    assert_eq!(
+        serve("serve --dir /v/a --plant no-wake --plant no-start-check --plant no-fallback")
+            .hooks
+            .plants,
+        [Plant::NoWake, Plant::NoStartCheck, Plant::NoFallback]
+    );
+    // Each name of a pair is still looked at.
+    assert!(matches!(
+        hooked("serve --dir /v/a --plant no-wake --plant nonsense"),
+        Err(UsageError::Value(..))
+    ));
+}
+
+/// The same plant twice is refused, naming it, inline or not, next to
+/// each other or not; another option given twice is refused as before.
+///
+/// Mutant: the refusal of the same value removed.
+#[test]
+fn the_same_plant_twice_is_refused() {
+    for plant in PLANTS {
+        let name = plant.name();
+        for line in [
+            format!("serve --dir /v/a --plant {name} --plant {name}"),
+            format!("serve --dir /v/a --plant={name} --plant {name}"),
+            format!("serve --dir /v/a --plant {name} --plant no-start-check --plant={name}"),
+        ] {
+            let got = hooked(&line);
+            assert_eq!(
+                got,
+                Err(UsageError::TwiceWith("--plant".into(), name.into())),
+                "{line}"
+            );
+            let said = got.expect_err(&line).to_string();
+            assert_eq!(said, format!("--plant {name}: given more than once"));
+        }
+    }
+    assert_eq!(
+        hooked("serve --dir /v/a --kill-at-evict mark:1 --kill-at-evict page:1"),
+        Err(UsageError::Twice("--kill-at-evict".into()))
+    );
+}
+
+/// The pairs of [`REFUSED_PLANTS`] are refused together, in either
+/// order and with a third plant, naming both and why: `hold-error` with
+/// `no-wake` (no write is ever held for `no-wake` to leave to the
+/// timer) and `no-evict` with `punch-first` (no eviction whose order
+/// could be broken). The refusal is a usage error, so exit 2.
+///
+/// Mutant: either pair taken.
+#[test]
+fn the_plants_that_change_nothing_together_are_refused() {
+    assert_eq!(
+        REFUSED_PLANTS.map(|(one, other, _)| (one, other)),
+        [
+            (Plant::HoldError, Plant::NoWake),
+            (Plant::NoEvict, Plant::PunchFirst)
+        ]
+    );
+    for (one, other, why) in [
+        (
+            "hold-error",
+            "no-wake",
+            "so no write is ever held for no-wake to leave to the timer",
+        ),
+        (
+            "no-evict",
+            "punch-first",
+            "so there is none whose punches punch-first could put before the map's pages",
+        ),
+    ] {
+        for line in [
+            format!("serve --dir /v/a --plant {one} --plant {other}"),
+            format!("serve --dir /v/a --plant {other} --plant {one}"),
+            format!("serve --dir /v/a --plant {other} --plant no-start-check --plant {one}"),
+        ] {
+            let Err(UsageError::Refused(said)) = hooked(&line) else {
+                panic!("{line}: {:?}", hooked(&line));
+            };
+            assert!(
+                said.starts_with(&format!(
+                    "--plant {one} with --plant {other}: refused together: "
+                )),
+                "{line}: {said}"
+            );
+            assert!(said.contains(why), "{line}: {said}");
+        }
+    }
 }
 
 /// The fault hooks are not in a default build: each is a usage error
@@ -858,6 +1207,7 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --plant no-evict",
         "serve --dir /v/a --plant no-wake",
         "serve --dir /v/a --plant punch-first",
+        "serve --dir /v/a --plant no-start-check",
         "create --dir /v/a --size 1048576 --base-pattern 1",
         "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
         "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \
@@ -869,11 +1219,20 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         );
         assert!(hooked(hook).is_ok(), "{hook}");
     }
-    // A default build refuses --plant before its name is looked at.
-    assert!(matches!(
-        plain("serve --dir /v/a --plant nonsense"),
-        Err(UsageError::TestOnly(_))
-    ));
+    // A default build refuses --plant before its name is looked at,
+    // given once or more, refused together or not.
+    for line in [
+        "serve --dir /v/a --plant nonsense",
+        "serve --dir /v/a --plant no-wake --plant no-start-check",
+        "serve --dir /v/a --plant no-wake --plant no-wake",
+        "serve --dir /v/a --plant hold-error --plant no-wake",
+    ] {
+        assert_eq!(
+            plain(line),
+            Err(UsageError::TestOnly("--plant".into())),
+            "{line}"
+        );
+    }
     // The build decides for the public entry point.
     let built = parse(args("serve --dir /v/a --commit-delay-ms 1"));
     assert_eq!(built.is_ok(), cfg!(feature = "test-hooks"));

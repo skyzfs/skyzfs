@@ -4215,6 +4215,7 @@ dependencies = [
  "skyzfs-control",
  "skyzfs-nvlist",
  "skyzfs-uberblock",
+ "skyzfs-ublk",
  "tempfile",
  "thiserror 2.0.19",
 ]

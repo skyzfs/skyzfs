@@ -15,7 +15,7 @@ use std::io;
 use skynbd_types::CommitHash;
 use skyzfs_blk::Buf;
 use skyzfs_local::inplace::{
-    BaseChange, CommittedCut, Cut, CutPhase, CutSlice, InPlace, PendingCut,
+    Approved, BaseChange, CommittedCut, Cut, CutPhase, CutSlice, InPlace, PendingCut,
 };
 use skyzfs_local::io::Dir;
 
@@ -60,6 +60,12 @@ pub struct CacheBase {
     /// before its head swap; `None` where none is (none was recorded
     /// since the base last advanced).
     pub pending: Option<PendingCut>,
+    /// What an operator's `skyzfsd rebase` approved, while the present
+    /// map's header is marked "rebased" (M3.8 Q8): the head the base was
+    /// set to and head's row as it was read with it. The narrow whole
+    /// rule ([`crate::check::judge`]) holds only under it; the first
+    /// advance of the base clears it.
+    pub rebased: Option<Approved>,
 }
 
 impl Uploadable {
@@ -164,12 +170,35 @@ pub trait Local {
         Err(not_cache())
     }
 
+    /// A `cache` volume's base and pending cut, as its present map
+    /// records them now, whether a cut is held or not (M3.8, the start
+    /// check): what the driver judges head against at its first step
+    /// where no cut is held. By default `None`: a volume that is not
+    /// `cache` has none.
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        None
+    }
+
     /// Whether a `cache` volume's eviction may go on (M3.1c): true once
     /// a check found head descending from the base, false when one did
     /// not. M3.8's eviction reads it; nothing else does yet. By default
     /// nothing: a volume that is not `cache` evicts nothing.
     async fn allow_eviction(&mut self, allowed: bool) {
         let _ = allowed;
+    }
+
+    /// Whether the driver's check of a held cut is to come (M3.8, step
+    /// 5, the lead's ruling on #257's review): true while the driver can
+    /// run one, false once it rests for good (head not descending from
+    /// the base, [`crate::Step::NoDescent`]; a stop,
+    /// [`crate::Step::Kept`] or [`crate::Step::BaseNotSynced`]; the
+    /// lease lost). The store holds a write over a `cache` volume's
+    /// bound for that check only while one is to come
+    /// (`InPlace::uploader_check_pending`), and takes none to come until
+    /// it is told. By default nothing: a volume that is not `cache` has
+    /// no bound to hold at.
+    async fn check_pending(&mut self, pending: bool) {
+        let _ = pending;
     }
 }
 
@@ -236,10 +265,30 @@ pub trait Store {
         let _ = wait;
         None
     }
+    /// [`Local::base_recorded`]. By default `None`.
+    fn base_recorded(&mut self) -> Option<CacheBase> {
+        None
+    }
     /// [`Local::allow_eviction`]. By default nothing: a volume that is
     /// not `cache` evicts nothing.
     fn allow_eviction(&mut self, allowed: bool) {
         let _ = allowed;
+    }
+    /// [`Local::check_pending`]. By default nothing.
+    fn check_pending(&mut self, pending: bool) {
+        let _ = pending;
+    }
+
+    /// Whether a scrub of the pool runs, as the agent says on the
+    /// daemon's channel (`scrub running=yes|no`, M3.8 step 6b): not one
+    /// of the uploader's calls, but asked at the desk beside them
+    /// (`Desk::scrub_now`). While one runs a `cache` volume passes its
+    /// misses through: fetched, returned, not stored
+    /// (`InPlace::pass_scrub_through`). In memory only, and waits on
+    /// nothing. By default nothing: a volume that is not `cache` has no
+    /// miss.
+    fn pass_scrub_through(&mut self, running: bool) {
+        let _ = running;
     }
 }
 
@@ -288,8 +337,16 @@ impl<S: Store> Local for S {
         Store::base_changed(self, true).unwrap_or_else(|| Err(not_ended()))
     }
 
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        Store::base_recorded(self)
+    }
+
     async fn allow_eviction(&mut self, allowed: bool) {
         Store::allow_eviction(self, allowed);
+    }
+
+    async fn check_pending(&mut self, pending: bool) {
+        Store::check_pending(self, pending);
     }
 }
 
@@ -306,10 +363,7 @@ impl<D: Dir> Store for InPlace<D> {
             whole: self.cut_is_whole(first.number),
             itself: first.itself,
             base: self.committed_cut(),
-            cache: self.cache_base().map(|base| CacheBase {
-                base,
-                pending: self.cache_pending(),
-            }),
+            cache: Store::base_recorded(self),
             rewound: InPlace::cuts(self).rewound,
         })
     }
@@ -363,8 +417,24 @@ impl<D: Dir> Store for InPlace<D> {
         self.cache_base_changed(wait)
     }
 
+    fn base_recorded(&mut self) -> Option<CacheBase> {
+        self.cache_base().map(|base| CacheBase {
+            base,
+            pending: self.cache_pending(),
+            rebased: self.cache_rebased(),
+        })
+    }
+
     fn allow_eviction(&mut self, allowed: bool) {
         self.allow_cache_eviction(allowed);
+    }
+
+    fn check_pending(&mut self, pending: bool) {
+        self.uploader_check_pending(pending);
+    }
+
+    fn pass_scrub_through(&mut self, running: bool) {
+        InPlace::pass_scrub_through(self, running);
     }
 
     fn cuts(&mut self) -> CutsNow {

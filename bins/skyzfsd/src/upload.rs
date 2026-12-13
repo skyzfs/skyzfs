@@ -824,6 +824,10 @@ pub struct Uploads {
     objects: Objects,
     refs: Refs,
     start: Start<Refs>,
+    /// Whether the uploader's driver makes its start check: false under
+    /// the test build's `--plant no-start-check` ([`Uploads::skip_start_check`]).
+    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+    start_check: bool,
 }
 
 impl Uploads {
@@ -852,7 +856,26 @@ impl Uploads {
             objects,
             refs,
             start: Start::new(runtime, keeper, serve_without_upload),
+            #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+            start_check: true,
         })
+    }
+
+    /// The test build's `serve --plant no-start-check`: the uploader's
+    /// driver makes no start check (`skyzfs_upload::Driver`'s
+    /// `skip_start_check`), so a `cache` volume restarted with no cut
+    /// held starts as it did before M3.8 brought the check: eviction not
+    /// allowed, and nothing judged until a cut's check.
+    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+    pub fn skip_start_check(&mut self) {
+        self.start_check = false;
+    }
+
+    /// Whether the uploader's driver is to make its start check: false
+    /// once [`Uploads::skip_start_check`] asked it not to.
+    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+    pub fn makes_start_check(&self) -> bool {
+        self.start_check
     }
 
     /// The lease at the start.
@@ -877,6 +900,9 @@ impl Uploads {
     ///
     /// `kill` is `serve --kill-at-upload`, which only a build with the
     /// test hooks takes (`crate::kill`); a default build has none.
+    /// A build with the test hooks also puts `serve --plant
+    /// no-start-check` around the uploader (`Planted`), as
+    /// `Uploads::skip_start_check` asked.
     pub fn begin(
         self,
         desk: Arc<Desk>,
@@ -888,19 +914,23 @@ impl Uploads {
         let (objects, refs, holder, vol) = (self.objects, self.refs, self.holder, self.vol);
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         {
+            let start_check = self.start_check;
             let die = crate::kill::sigkill();
             let carry = crate::kill::Carry::new(kill, Arc::clone(&die), crate::kill::said());
             let bases = crate::kill::KillBases::new(kill, Arc::clone(&die));
             let make = crate::kill::maker(objects, refs, holder, vol, kill, die, carry.clone());
             match (carry, bases) {
                 (Some(carry), _) => {
-                    Uploading::start(runtime, keeper, make, desk, publishes, publish, carry)
+                    let around = Planted::new(carry, start_check);
+                    Uploading::start(runtime, keeper, make, desk, publishes, publish, around)
                 }
                 (None, Some(bases)) => {
-                    Uploading::start(runtime, keeper, make, desk, publishes, publish, bases)
+                    let around = Planted::new(bases, start_check);
+                    Uploading::start(runtime, keeper, make, desk, publishes, publish, around)
                 }
                 (None, None) => {
-                    Uploading::start(runtime, keeper, make, desk, publishes, publish, Plain)
+                    let around = Planted::new(Plain, start_check);
+                    Uploading::start(runtime, keeper, make, desk, publishes, publish, around)
                 }
             }
         }
@@ -917,7 +947,9 @@ impl Uploads {
 /// default build ([`Plain`]). A build with the test hooks puts the hook of
 /// `--kill-at-upload carry-put:N` and `carry-swap:N` there
 /// (`crate::kill::Carry`), which must see the store's cuts offered and
-/// read, and the channel's publishes and the uploader's answers to them.
+/// read, and the channel's publishes and the uploader's answers to them,
+/// and says whether the driver makes its start check, which `--plant
+/// no-start-check` skips (`Planted`).
 pub trait Around: Send + 'static {
     /// The uploader's store.
     type Local: skyzfs_upload::Local;
@@ -932,6 +964,57 @@ pub trait Around: Send + 'static {
     /// After each post of the uploader, which follows each request it
     /// answered, on its thread, with the publishes that ended in it.
     fn posted(&self, ended: &[(String, Progress)]);
+    /// Whether the uploader's driver makes its start check: true but
+    /// under the test build's `--plant no-start-check` ([`Planted`]).
+    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+    fn start_check(&self) -> bool {
+        true
+    }
+}
+
+/// What a build with the test hooks puts around the uploader: `around`,
+/// and whether the uploader's driver makes its start check, which `serve
+/// --plant no-start-check` skips (`skyzfs_upload::Driver`'s
+/// `skip_start_check`).
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+pub struct Planted<A> {
+    around: A,
+    start_check: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+impl<A> Planted<A> {
+    /// `around`, its driver making its start check only if `start_check`.
+    pub fn new(around: A, start_check: bool) -> Self {
+        Self {
+            around,
+            start_check,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+impl<A: Around> Around for Planted<A> {
+    type Local = A::Local;
+
+    fn local(&self, queued: Queued) -> A::Local {
+        self.around.local(queued)
+    }
+
+    fn inbox(
+        &self,
+        inbox: tokio::sync::mpsc::Receiver<Control>,
+    ) -> tokio::sync::mpsc::Receiver<Control> {
+        self.around.inbox(inbox)
+    }
+
+    fn posted(&self, ended: &[(String, Progress)]) {
+        self.around.posted(ended)
+    }
+
+    fn start_check(&self) -> bool {
+        self.start_check && self.around.start_check()
+    }
 }
 
 /// Nothing around the uploader.
@@ -1260,6 +1343,11 @@ impl Uploading {
             .name("skyzfsd-upload".into())
             .spawn(move || {
                 let mut uploader = Uploader::new(around.local(queued), keeper, make);
+                // The test build's `--plant no-start-check`.
+                #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+                if !around.start_check() {
+                    uploader.skip_start_check();
+                }
                 if let Some(attachment) = publishes.attachment {
                     uploader.publishing().set_attachment(attachment);
                 }

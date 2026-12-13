@@ -206,7 +206,7 @@ use std::time::{Duration, Instant};
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::inplace::{
     CacheFigures, CutFigures, CutHoles, CutRegion, CutsTakenUp, Hold, HoldCuts, InPlace,
-    IntentAtStart, IntentFigures, OpenOptions, Opened, SpaceFigures, StartError,
+    IntentAtStart, IntentFigures, OpenOptions, Opened, SpaceFigures, StartError, SCRUB_EXPIRES,
 };
 use skyzfs_local::store::{FailureObserver, Waker, Zeroes};
 use skyzfs_local::volume::{Policy, VolumeError, LEGACY_NAME, VOLUME_NAME};
@@ -550,10 +550,12 @@ struct Flags {
     /// (`cut_commands.rs`).
     command: AtomicBool,
     /// The store holds writes for space (M3.8, step 3), or its status
-    /// still shows the word `enospc` latched (skyzfs/skyzfs#246): the
-    /// main thread wakes the queue's thread once a second for the
-    /// free-space timer and the status's post, which an idle device
-    /// would not give (the queue's wait ends by itself only after 20 s).
+    /// still shows the word `enospc` latched (skyzfs/skyzfs#246), or a
+    /// scrub is passed through (M3.8, step 6b): the main thread wakes
+    /// the queue's thread once a second for the free-space timer, the
+    /// scrub's expiry ([`scrub_turn`]) and the status's post, which an
+    /// idle device would not give (the queue's wait ends by itself only
+    /// after 20 s).
     held: AtomicBool,
 }
 
@@ -641,7 +643,9 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
 /// `zfs_dirty_data_max` and the floor it comes from. A `complete`
 /// volume's other fields are zeros, eviction's and the fallback's among
 /// them (step 4): the candidates' bytes, the times past the bound, and
-/// the chunks evicted and the passes run (step 4c).
+/// the chunks evicted and the passes run (step 4c), and whether a scrub
+/// is passed through, the blocks passed and the pass-through's
+/// expiries (step 6b).
 fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheShown {
     let held = CacheShown {
         hold: match space.hold {
@@ -679,6 +683,9 @@ fn cache_shown_of(figures: Option<CacheFigures>, space: SpaceFigures) -> CacheSh
         past_bound: f.past_bound,
         evicted: f.evicted,
         passes: f.passes,
+        scrub: f.scrub,
+        passed: f.passed,
+        scrub_expired: f.scrub_expired,
         present_blocks: f.present_blocks,
         slots_used: f.slots_used,
         fetches: f.fetches,
@@ -732,6 +739,31 @@ fn after_space_turn<D: skyzfs_local::io::Dir>(
     let said = std::iter::from_fn(|| store.take_hold_said()).collect();
     let again = held < held_before || store.evicting();
     (said, store.hold_shown(), again)
+}
+
+/// The scrub's expiry (M3.8, step 6b, the lead's ruling), on the queue's
+/// thread at each turn, after the desk's asks (so that a `scrub
+/// running=yes` told in the turn counts first): the store's
+/// [`InPlace::scrub_timer`] at `now`, which ends the pass-through where
+/// no `yes` came for [`SCRUB_EXPIRES`] (90 s; the agent says it every
+/// 30 s while its scrub runs). The line to say where it ended now, and
+/// whether a scrub is still passed through, for the main thread's wakes
+/// ([`Flags::held`]), so that the expiry comes within a second of its
+/// time on an idle device.
+fn scrub_turn<D: skyzfs_local::io::Dir>(
+    store: &mut InPlace<D>,
+    now: Instant,
+) -> (Option<String>, bool) {
+    let said = store.scrub_timer(now).then(|| {
+        let expired = store.cache_figures().map_or(0, |f| f.scrub_expired);
+        format!(
+            "the scrub's pass-through ended: no `scrub running=yes` came for {} s (the agent \
+             says it every 30 s while its scrub runs, so it is gone or no longer says it); a \
+             miss is stored again (cache_scrub_expired {expired})",
+            SCRUB_EXPIRES.as_secs()
+        )
+    });
+    (said, store.scrub_passed_through() == Some(true))
 }
 
 /// The line a start says where a `cache` volume of `size` bytes with
@@ -1095,6 +1127,12 @@ fn volume_of(serve: &Serve) -> Option<skyzfs_local::volume::Volume> {
 /// its `--plant` of eviction or the bound (`no-evict`, `punch-first`,
 /// `no-fallback`): it would change nothing there, and a rig would read
 /// a pass of its check as a catch; the plants of the holds are taken.
+/// The plant of the uploader's start check (`no-start-check`) is
+/// refused on a volume that is not `cache`, which makes no such check,
+/// and with `--serve-without-upload`, which may serve with no uploader
+/// at all; it is taken with a bound or without. With more than one
+/// `--plant`, each is refused as it would be alone: the first that
+/// would change nothing is named.
 /// All are refused before the store is opened or a device touched.
 ///
 /// Where the base is read: the volume's own place (its file `remote`),
@@ -1108,15 +1146,28 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
     // bound is, a `complete` volume or a `cache` one whose file records
     // none. Those of the holds (`hold-error`, `no-wake`) change the
     // free-space and ENOSPC holds too, which any volume takes.
-    let bound_plant = serve
-        .hooks
-        .plant
-        .map(plant_name)
-        .filter(|name| !matches!(*name, "hold-error" | "no-wake"));
+    // The plant of the uploader's start check is a `cache` volume's
+    // too, with a bound or without.
+    let plants = &serve.hooks.plants;
+    let cache_plant = plants
+        .iter()
+        .map(|plant| plant.name())
+        .find(|name| !matches!(*name, "hold-error" | "no-wake"));
+    let bound_plant = plants
+        .iter()
+        .map(|plant| plant.name())
+        .find(|name| !matches!(*name, "hold-error" | "no-wake" | "no-start-check"));
+    let start_plant = plants.contains(&crate::cli::Plant::NoStartCheck);
     if volume.map(|volume| volume.policy) != Some(Policy::Cache) {
         if serve.read_ahead_kib.is_some() {
             return Err(format!(
                 "{} is not a cache volume: --read-ahead-kib is for a cache volume",
+                serve.dir.display()
+            ));
+        }
+        if serve.read_ahead_cap_mib.is_some() {
+            return Err(format!(
+                "{} is not a cache volume: --read-ahead-cap-mib is for a cache volume",
                 serve.dir.display()
             ));
         }
@@ -1126,13 +1177,20 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
                 serve.dir.display()
             ));
         }
-        if let Some(name) = bound_plant {
+        if let Some(name) = cache_plant {
             return Err(format!(
                 "{} is not a cache volume: --plant {name} would change nothing",
                 serve.dir.display()
             ));
         }
         return Ok(None);
+    }
+    if start_plant && serve.serve_without_upload {
+        return Err(format!(
+            "{} is served with --serve-without-upload: it may have no uploader to make \
+             the start check, so --plant no-start-check would change nothing",
+            serve.dir.display()
+        ));
     }
     if volume.is_some_and(|volume| volume.bound.is_none()) {
         if serve.hooks.kill_at_evict.is_some() {
@@ -1171,6 +1229,34 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
     )
     .map(Some)
     .map_err(|e| format!("the fetcher's runtime: {e}"))
+}
+
+/// The store's options from `serve`'s (M3.8, step 7): its I/O, the
+/// read-ahead and its cap, in bytes, where given, and a queue that takes
+/// as many requests as the deepest device (`MAX_DEPTH`): the device's
+/// depth, its tags, is then the only bound on the requests in flight,
+/// whatever depth a device taken over has, and writes held by the bound
+/// cannot take a queue of the store's own that is shallower than it.
+fn store_options(serve: &Serve) -> OpenOptions {
+    OpenOptions {
+        io: serve.in_place_io,
+        read_ahead: serve.read_ahead_kib.map(|kib| kib << 10),
+        read_ahead_cap: serve.read_ahead_cap_mib.map(|mib| mib << 20),
+        queue_depth: u32::from(crate::cli::MAX_DEPTH),
+        ..OpenOptions::default()
+    }
+}
+
+/// The depth of the queue of a device this serve adds (M3.8, item 5,
+/// Q4; [`crate::depth`]): `--depth` where given; else, on a `cache`
+/// volume whose file records a bound, sized from `zfs_vdev_max_active`
+/// (`vdev_max_active`, `None` where it cannot be read); else 64. A
+/// directory whose volume file cannot be read gets 64: the store's open
+/// then says why.
+fn depth_of(serve: &Serve, vdev_max_active: Option<u64>) -> u16 {
+    let bounded_cache = volume_of(serve)
+        .is_some_and(|volume| volume.policy == Policy::Cache && volume.bound.is_some());
+    crate::depth::depth_for(serve.depth, bounded_cache, vdev_max_active)
 }
 
 /// Why the channel answers `no-upload`: the volume has no place in
@@ -1372,11 +1458,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let wake = Wake::new().map_err(|e| format!("an event descriptor: {e}"))?;
     let flags = Arc::new(Flags::default());
 
-    let mut options = OpenOptions {
-        io: serve.in_place_io,
-        read_ahead: serve.read_ahead_kib.map(|kib| kib << 10),
-        ..OpenOptions::default()
-    };
+    let mut options = store_options(serve);
     // The held cuts' state, in the volume's run directory, which is
     // tmpfs where the run directory is `/run`: kept while the machine
     // is up, never written back, gone at a reboot (M2.2b). The store's
@@ -1400,7 +1482,10 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     let mut kernel = TimedControl::new(Kernel::new().map_err(|e| e.to_string())?);
     let wanted = Wanted {
         queues: serve.queues,
-        depth: serve.depth,
+        depth: depth_of(
+            serve,
+            crate::depth::read_vdev_max_active(Path::new(crate::depth::VDEV_MAX_ACTIVE)),
+        ),
         flags: FLAGS,
         lock_retries: LOCK_RETRIES,
         live_retries: LIVE_RETRIES,
@@ -1425,6 +1510,10 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             return Ok(Exit::LeaseHeld);
         }
         Err(Stop::Unsupported(why)) => return Err(not_served(&why)),
+        Err(Stop::RebaseBegun(why)) => {
+            say(why);
+            return Ok(Exit::RebaseBegun);
+        }
         Err(Stop::Held) => {
             say("another instance or a live server holds the volume");
             return Ok(Exit::RefusedHeld);
@@ -1726,7 +1815,13 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 for said in said {
                     say(said);
                 }
-                flags.held.store(held, Ordering::SeqCst);
+                // The scrub's expiry (M3.8, step 6b), after the desk's
+                // asks.
+                let (expired, scrub) = scrub_turn(pump.target(), Instant::now());
+                if let Some(said) = expired {
+                    say(said);
+                }
+                flags.held.store(held || scrub, Ordering::SeqCst);
                 if went_on && !ended {
                     again.wake();
                 }
@@ -1903,6 +1998,13 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         let (requests, inbox) = tokio::sync::mpsc::channel(handler::INBOX);
         let mut answers = Err(no_upload);
         if let Some(begun) = uploads.take() {
+            // The uploader's plant (`--plant no-start-check`).
+            #[cfg(feature = "test-hooks")]
+            let begun = {
+                let mut begun = begun;
+                plant_uploader(&mut begun, serve);
+                begun
+            };
             let board = board.clone();
             let kill = serve.hooks.kill_at;
             #[cfg(feature = "test-hooks")]
@@ -2224,45 +2326,72 @@ fn kill_at_evict<D: skyzfs_local::io::Dir>(
     served.kill_at_evict(point, n, die);
 }
 
-/// `--plant NAME`'s name, as the command line takes it.
-fn plant_name(plant: crate::cli::Plant) -> &'static str {
-    use crate::cli::Plant;
-    match plant {
-        Plant::HoldError => "hold-error",
-        Plant::NoFallback => "no-fallback",
-        Plant::NoEvict => "no-evict",
-        Plant::NoWake => "no-wake",
-        Plant::PunchFirst => "punch-first",
-    }
-}
-
-/// The test build's plant, as `--plant NAME` asks, if it does: the store
-/// breaks one rule of the holds or of eviction on purpose, from the
-/// start of serving (`skyzfs_local::inplace`'s `plant.rs`), and the
-/// daemon says so on standard error. A plant of a `cache` volume on a
-/// `complete` one is refused (`fetch_of` refuses it first).
+/// The test build's plants, as each `--plant NAME` asks, if any does:
+/// the store breaks each rule of the holds or of eviction named on
+/// purpose, from the start of serving (`skyzfs_local::inplace`'s
+/// `plant.rs`, whose switches are bits of their own, so that the plants
+/// compose), and the daemon says so on standard error, a line for each.
+/// A plant of a `cache` volume on a `complete` one is refused, and then
+/// none is planted (`fetch_of` refuses it first). The plant of the
+/// uploader (`no-start-check`) plants nothing in the store: it is
+/// [`plant_uploader`]'s.
 #[cfg(feature = "test-hooks")]
 fn plant<D: skyzfs_local::io::Dir>(
     served: &mut skyzfs_local::inplace::InPlace<D>,
     serve: &Serve,
 ) -> Result<(), String> {
     use skyzfs_local::inplace::Plant;
-    let Some(name) = serve.hooks.plant.map(plant_name) else {
-        return Ok(());
-    };
-    let Some(plant) = Plant::named(name) else {
-        return Err(format!("--plant {name}: no such plant in the store"));
-    };
-    if !served.plant(plant) {
-        return Err(format!(
-            "{} is not a cache volume: --plant {name} would change nothing",
-            serve.dir.display()
+    let mut store = Vec::new();
+    for name in serve.hooks.plants.iter().map(|plant| plant.name()) {
+        if name == crate::cli::Plant::NoStartCheck.name() {
+            continue;
+        }
+        let Some(plant) = Plant::named(name) else {
+            return Err(format!("--plant {name}: no such plant in the store"));
+        };
+        // Looked at for every plant before any is planted, so that a
+        // refusal plants none; `None`: a `complete` volume.
+        if plant.cache_only() && served.cache_eviction_allowed().is_none() {
+            return Err(format!(
+                "{} is not a cache volume: --plant {name} would change nothing",
+                serve.dir.display()
+            ));
+        }
+        store.push((name, plant));
+    }
+    for (name, plant) in store {
+        if !served.plant(plant) {
+            return Err(format!(
+                "{} is not a cache volume: --plant {name} would change nothing",
+                serve.dir.display()
+            ));
+        }
+        crate::to_stderr(&format!(
+            "skyzfsd: test hook --plant {name}: planted, the store breaks this rule on purpose\n"
         ));
     }
-    crate::to_stderr(&format!(
-        "skyzfsd: test hook --plant {name}: planted, the store breaks this rule on purpose\n"
-    ));
     Ok(())
+}
+
+/// The test build's plant of the uploader, as `--plant no-start-check`
+/// asks, if it does, whatever other `--plant` is given with it: the
+/// uploader's driver makes no start check (`Uploads::skip_start_check`),
+/// and the daemon says so on standard error. `fetch_of` has refused it
+/// on a volume that is not `cache` and with `--serve-without-upload`.
+#[cfg(feature = "test-hooks")]
+fn plant_uploader(begun: &mut Uploads, serve: &Serve) {
+    if !serve
+        .hooks
+        .plants
+        .contains(&crate::cli::Plant::NoStartCheck)
+    {
+        return;
+    }
+    begun.skip_start_check();
+    crate::to_stderr(
+        "skyzfsd: test hook --plant no-start-check: planted, the uploader breaks this rule \
+         on purpose\n",
+    );
 }
 
 /// What the daemon says when the store begins to hold the read of
@@ -2952,6 +3081,11 @@ mod tests {
             .err()
             .expect("a complete volume");
         assert!(refused.contains("not a cache volume"), "{refused}");
+        let refused = fetch_of(&serving(dir, "--read-ahead-cap-mib 64"))
+            .err()
+            .expect("a complete volume");
+        assert!(refused.contains("not a cache volume"), "{refused}");
+        assert!(refused.contains("--read-ahead-cap-mib"), "{refused}");
         // A complete volume evicts nothing: the kill point inside an
         // eviction would never be reached.
         #[cfg(feature = "test-hooks")]
@@ -2963,7 +3097,7 @@ mod tests {
             assert!(refused.contains("not a cache volume"), "{refused}");
             // The plants of eviction and the bound would change nothing
             // there; those of the holds are served.
-            for name in ["no-fallback", "no-evict", "punch-first"] {
+            for name in ["no-fallback", "no-evict", "punch-first", "no-start-check"] {
                 let refused = fetch_of(&serving(dir, &format!("--plant {name}")))
                     .err()
                     .expect("a plant that changes nothing");
@@ -2990,15 +3124,103 @@ mod tests {
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
         crate::remote::write(dir, &remote).expect("written");
-        let fetcher = fetch_of(&serving(dir, "--read-ahead-kib 128"))
-            .expect("read")
-            .expect("a fetcher");
+        let fetcher = fetch_of(&serving(
+            dir,
+            "--read-ahead-kib 128 --read-ahead-cap-mib 64",
+        ))
+        .expect("read")
+        .expect("a fetcher");
         assert_eq!(
             fetcher.counters().now(),
             Default::default(),
             "nothing asked"
         );
         assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
+    }
+
+    /// The store's options from `serve` (M3.8, step 7): the read-ahead
+    /// and its cap in bytes where given (the store's defaults, 256 KiB
+    /// and 256 MiB, otherwise), and a queue that takes as many requests
+    /// as the deepest device, so that the device's depth, its tags, is
+    /// the only bound on the requests in flight, a taken-over device's
+    /// own included. The depth: 64 unless given, on a bounded `cache`
+    /// volume from `zfs_vdev_max_active`, a `--depth` given kept.
+    ///
+    /// Mutant: the store's queue left at its default of 64 (the held
+    /// writes would take it all at any depth), the cap given in KiB.
+    #[test]
+    fn the_store_takes_the_read_ahead_its_cap_and_the_deepest_queue() {
+        use skyzfs_local::inplace::{DEFAULT_READ_AHEAD, DEFAULT_READ_AHEAD_CAP};
+        use skyzfs_local::volume::{Bound, Volume};
+        let keep = tempfile::tempdir().expect("a directory");
+        let dir = keep.path();
+        let options = store_options(&serving(dir, ""));
+        assert_eq!(
+            (
+                options.read_ahead,
+                options.read_ahead_cap,
+                options.queue_depth
+            ),
+            (None, None, u32::from(crate::cli::MAX_DEPTH))
+        );
+        let options = store_options(&serving(
+            dir,
+            "--read-ahead-kib 128 --read-ahead-cap-mib 64",
+        ));
+        assert_eq!(
+            (options.read_ahead, options.read_ahead_cap),
+            (Some(128 << 10), Some(64 << 20))
+        );
+        assert_eq!(
+            (DEFAULT_READ_AHEAD, DEFAULT_READ_AHEAD_CAP),
+            (256 << 10, 256 << 20)
+        );
+        // The depth: no volume file, a complete volume, a cache volume
+        // with no bound and one with a bound.
+        let depth = |extra: &str, active: Option<u64>| depth_of(&serving(dir, extra), active);
+        assert_eq!(depth("", Some(1000)), 64);
+        let volume = Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Complete,
+            bound: None,
+        };
+        let fs = FsDir::new(dir).expect("a directory");
+        volume.create(&fs).expect("a volume file");
+        assert_eq!(depth("", Some(1000)), 64);
+        for (policy, bound, sized) in [
+            (Policy::Cache, None, false),
+            (
+                Policy::Cache,
+                Some(Bound {
+                    bytes: 1 << 40,
+                    dirty_data_max: 1 << 20,
+                }),
+                true,
+            ),
+        ] {
+            let keep = tempfile::tempdir().expect("a directory");
+            let dir = keep.path();
+            Volume {
+                policy,
+                bound,
+                ..volume
+            }
+            .create(&FsDir::new(dir).expect("a directory"))
+            .expect("a volume file");
+            let depth = |extra: &str, active: Option<u64>| depth_of(&serving(dir, extra), active);
+            let want = |n: u16| if sized { n } else { 64 };
+            assert_eq!(depth("", Some(1000)), want(256));
+            assert_eq!(depth("", None), want(256));
+            assert_eq!(depth("", Some(5000)), want(256));
+            assert_eq!(depth("", Some(100)), want(128));
+            assert_eq!(depth("", Some(8)), 64);
+            assert_eq!(depth("--depth 16", Some(1000)), 16);
+            assert_eq!(depth("--depth 4096", None), 4096);
+        }
     }
 
     /// `serve --kill-at-evict` on a `cache` volume with no bound is
@@ -3055,6 +3277,16 @@ mod tests {
         name: &str,
         bound: Option<skyzfs_local::volume::Bound>,
     ) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
+        served_on_a_cache_volume(&format!("--plant {name}"), bound)
+    }
+
+    /// The fetch of `serve` with `extra` on a `cache` volume with a
+    /// place, whose file records `bound`.
+    #[cfg(feature = "test-hooks")]
+    fn served_on_a_cache_volume(
+        extra: &str,
+        bound: Option<skyzfs_local::volume::Bound>,
+    ) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
         use skyzfs_local::volume::Volume;
         let volume = Volume {
             id: [1; 16],
@@ -3072,7 +3304,7 @@ mod tests {
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
         crate::remote::write(dir, &remote).expect("written");
-        fetch_of(&serving(dir, &format!("--plant {name}")))
+        fetch_of(&serving(dir, extra))
     }
 
     /// A bound for [`planted_on_a_cache_volume`].
@@ -3162,6 +3394,61 @@ mod tests {
     #[test]
     fn the_plant_no_wake_is_taken_on_a_volume_with_no_bound() {
         taken_with_or_without_a_bound("no-wake");
+    }
+
+    /// `serve --plant no-start-check` (M3.8, the uploader's start check
+    /// skipped) is taken on a `cache` volume with a bound or without: the
+    /// start check judges the base the present map records, which a
+    /// `cache` volume has either way. With `--serve-without-upload` it is
+    /// refused, naming both: such a serve may have no uploader to make
+    /// the check, so a rig would read the state with no check as the
+    /// plant's. Its refusal on a `complete` volume is in
+    /// [`a_cache_volume_is_fetched_from_its_place_and_the_read_ahead_is_its_alone`].
+    ///
+    /// Mutants: the plant refused with those of eviction where no bound
+    /// is; the refusal with `--serve-without-upload` removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_start_check_is_taken_on_a_cache_volume_that_uploads() {
+        taken_with_or_without_a_bound("no-start-check");
+        for bound in [None, a_bound()] {
+            let refused =
+                served_on_a_cache_volume("--plant no-start-check --serve-without-upload", bound)
+                    .err()
+                    .expect("a plant with no uploader");
+            assert!(refused.contains("--plant no-start-check"), "{refused}");
+            assert!(refused.contains("--serve-without-upload"), "{refused}");
+            assert!(refused.contains("would change nothing"), "{refused}");
+            // The other plants are taken with it.
+            let served = served_on_a_cache_volume("--plant no-wake --serve-without-upload", bound);
+            assert!(matches!(served, Ok(Some(_))), "bound {bound:?}");
+        }
+    }
+
+    /// `serve --plant no-start-check` makes the uploader's driver skip
+    /// its start check, through `run`'s own [`plant_uploader`]; with no
+    /// plant, or another, the check is made. The uploader's own test
+    /// (`upload/tests.rs`, `the_plant_no_start_check_makes_no_start_check`)
+    /// shows what it changes.
+    ///
+    /// Mutant: [`plant_uploader`] does not skip the check.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_start_check_is_the_uploaders() {
+        let keep = tempfile::tempdir().expect("a directory");
+        let remote =
+            crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
+        for (extra, want) in [
+            ("", true),
+            ("--plant no-evict", true),
+            ("--plant no-start-check", false),
+        ] {
+            let serve = serving(keep.path(), extra);
+            let mut uploads =
+                Uploads::new(&remote, "node-a".into(), 5, false).expect("the uploads");
+            plant_uploader(&mut uploads, &serve);
+            assert_eq!(uploads.makes_start_check(), want, "{extra:?}");
+        }
     }
 
     /// Since M3.1c, a `cache` volume with a place in object storage is
@@ -3435,6 +3722,14 @@ mod tests {
             past_bound: 17,
             evicted: 18,
             passes: 19,
+            scrub: true,
+            passed: 20,
+            scrub_expired: 30,
+            // The read-ahead's figures are the tests' (M3.8, item 5):
+            // not in the status.
+            ahead_bytes: 27,
+            ahead_cap: 28,
+            ahead_dropped: 29,
         };
         assert_eq!(
             cache_shown_of(Some(figures), space),
@@ -3465,6 +3760,9 @@ mod tests {
                 reads_waiting: 6,
                 evicted: 18,
                 passes: 19,
+                scrub: true,
+                passed: 20,
+                scrub_expired: 30,
             }
         );
         assert_eq!(
@@ -4354,6 +4652,82 @@ mod tests {
     /// limit and 5 s more rather than holding it (R2). Mutant: the main
     /// thread never wakes the wait, and the stop waits for the queue's
     /// idle time.
+    /// The scrub's expiry at the queue's turn (M3.8, step 6b, the lead's
+    /// ruling), on a fake clock: one `yes` and no more, and the turn at
+    /// 90 s ends the pass-through, says one line naming the 90 s and the
+    /// count, and the main thread's wakes stop; a turn just before says
+    /// nothing and keeps the wakes; a `yes` every 30 s keeps it past
+    /// 90 s with no line; `no` ends it with no line, then or later.
+    /// Mutant: the turn does not look at the expiry (the line never
+    /// said).
+    #[test]
+    fn the_queues_turn_ends_a_scrub_with_no_yes_for_90_s_and_says_so() {
+        use skyzfs_local::fetch::FakeFetch;
+        use skyzfs_local::inplace::{create_cache, lock, OpenOptions, Opened, VolumeConfig};
+        use skyzfs_local::sim::SimDisk;
+        let disk = SimDisk::new(3);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"a cache volume..",
+            size_mib: 2,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        create_cache(&disk, &config, [0xc0; 32]).expect("the volume");
+        let mut opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("opens");
+        let (fetch, _control) = FakeFetch::new(Arc::new(|_, into: &mut [u8]| into.fill(0x5a)));
+        opened.serve_cache(Box::new(fetch), *b"the tests' boot.");
+        let mut served = opened.start(None).expect("started");
+        let secs = Duration::from_secs;
+        let t0 = Instant::now();
+        assert_eq!(SCRUB_EXPIRES, secs(90));
+        assert_eq!(scrub_turn(&mut served, t0), (None, false));
+        served.pass_scrub_through_at(true, t0);
+        assert_eq!(
+            scrub_turn(&mut served, t0 + secs(89)),
+            (None, true),
+            "before 90 s"
+        );
+        let (said, scrub) = scrub_turn(&mut served, t0 + secs(90));
+        let said = said.expect("the expiry said at 90 s");
+        assert!(!scrub);
+        assert!(
+            said.contains("pass-through ended")
+                && said.contains("for 90 s")
+                && said.contains("every 30 s")
+                && said.ends_with("(cache_scrub_expired 1)"),
+            "{said}"
+        );
+        assert_eq!(scrub_turn(&mut served, t0 + secs(200)), (None, false));
+        // A `yes` every 30 s.
+        let t1 = t0 + secs(300);
+        for k in 0..5 {
+            served.pass_scrub_through_at(true, t1 + secs(30 * k));
+            assert_eq!(
+                scrub_turn(&mut served, t1 + secs(30 * k + 29)),
+                (None, true),
+                "{k}"
+            );
+        }
+        served.pass_scrub_through_at(false, t1 + secs(150));
+        assert_eq!(scrub_turn(&mut served, t1 + secs(150)), (None, false));
+        assert_eq!(scrub_turn(&mut served, t1 + secs(1000)), (None, false));
+        let figures = served.cache_figures().expect("a cache volume");
+        assert_eq!((figures.scrub, figures.scrub_expired), (false, 1));
+        assert_eq!(
+            cache_shown_of(Some(figures), served.space_figures()).scrub_expired,
+            1
+        );
+    }
+
     #[test]
     fn a_stop_with_a_read_waiting_for_storage_ends_within_its_limit() {
         use skyzfs_local::fetch::FakeFetch;
@@ -4600,9 +4974,69 @@ mod tests {
         }
     }
 
+    /// A store started on a fresh volume, `cache` (with a fake fetch) or
+    /// `complete`, for [`plant`].
+    #[cfg(feature = "test-hooks")]
+    fn a_store_to_plant(cache: bool) -> skyzfs_local::inplace::InPlace<skyzfs_local::sim::SimDisk> {
+        use skyzfs_local::inplace::{
+            create, create_cache, lock, OpenOptions, Opened, VolumeConfig,
+        };
+        use skyzfs_local::sim::SimDisk;
+        let disk = SimDisk::new(1);
+        disk.set_write_unit(4096);
+        disk.set_page_size(4096);
+        disk.set_block_size(Some(4096));
+        let config = VolumeConfig {
+            volume: *b"in-place volume.",
+            size_mib: 1,
+            base: skyzfs_blk::Base::Empty,
+            write_unit: 4096,
+        };
+        if cache {
+            create_cache(&disk, &config, [0xc0; 32]).expect("the volume");
+        } else {
+            create(&disk, &config).expect("the volume");
+        }
+        let mut opened = Opened::open(
+            disk.clone(),
+            lock(&disk).expect("the lock"),
+            OpenOptions::default(),
+        )
+        .map_err(|(e, _)| e)
+        .expect("the open");
+        if cache {
+            let content: skyzfs_local::fetch::BaseContent =
+                std::sync::Arc::new(|_, into: &mut [u8]| into.fill(0));
+            let (fetch, _control) = skyzfs_local::fetch::FakeFetch::new(content);
+            opened.serve_cache(Box::new(fetch), *b"the plants boot.");
+        }
+        opened.start(None).expect("the start")
+    }
+
+    /// What `run`'s own [`plant`] and [`plant_uploader`] plant for
+    /// `serve extra` on a fresh store, `cache` or `complete`: [`plant`]'s
+    /// answer, the store's plants, and whether the uploader makes its
+    /// start check.
+    #[cfg(feature = "test-hooks")]
+    fn planted_by_run(
+        extra: &str,
+        cache: bool,
+    ) -> (Result<(), String>, Vec<skyzfs_local::inplace::Plant>, bool) {
+        let keep = tempfile::tempdir().expect("a directory");
+        let serve = serving(keep.path(), extra);
+        let mut served = a_store_to_plant(cache);
+        let planted = plant(&mut served, &serve);
+        let remote =
+            crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
+        let mut uploads = Uploads::new(&remote, "node-a".into(), 5, false).expect("the uploads");
+        plant_uploader(&mut uploads, &serve);
+        (planted, served.planted(), uploads.makes_start_check())
+    }
+
     /// `--plant NAME` plants the store's plant through `run`'s own
     /// [`plant`], each of the five as named, on a `cache` volume; with
-    /// no `--plant` nothing is planted. On a `complete` volume the two
+    /// no `--plant`, or the uploader's `no-start-check`, nothing is
+    /// planted in the store. On a `complete` volume the two
     /// of the holds are planted and the three of a `cache` volume
     /// refused. The store's tests (`skyzfs_local`'s
     /// `inplace/tests/evict.rs` and `space.rs`, `the_plant_*`) show
@@ -4610,11 +5044,7 @@ mod tests {
     #[cfg(feature = "test-hooks")]
     #[test]
     fn the_plant_is_planted_as_asked() {
-        use skyzfs_local::inplace::{
-            create, create_cache, lock, OpenOptions, Opened, Plant, VolumeConfig,
-        };
-        use skyzfs_local::sim::SimDisk;
-        let keep = tempfile::tempdir().expect("a directory");
+        use skyzfs_local::inplace::Plant;
         for cache in [true, false] {
             for (extra, want) in [
                 ("", None),
@@ -4623,51 +5053,250 @@ mod tests {
                 ("--plant no-evict", Some(Plant::NoEvict)),
                 ("--plant no-wake", Some(Plant::NoWake)),
                 ("--plant punch-first", Some(Plant::PunchFirst)),
+                // The uploader's: nothing in the store.
+                ("--plant no-start-check", None),
             ] {
-                let serve = serving(keep.path(), extra);
-                let disk = SimDisk::new(1);
-                disk.set_write_unit(4096);
-                disk.set_page_size(4096);
-                disk.set_block_size(Some(4096));
-                let config = VolumeConfig {
-                    volume: *b"in-place volume.",
-                    size_mib: 1,
-                    base: skyzfs_blk::Base::Empty,
-                    write_unit: 4096,
-                };
-                if cache {
-                    create_cache(&disk, &config, [0xc0; 32]).expect("the volume");
-                } else {
-                    create(&disk, &config).expect("the volume");
-                }
-                let mut opened = Opened::open(
-                    disk.clone(),
-                    lock(&disk).expect("the lock"),
-                    OpenOptions::default(),
-                )
-                .map_err(|(e, _)| e)
-                .expect("the open");
-                if cache {
-                    let content: skyzfs_local::fetch::BaseContent =
-                        std::sync::Arc::new(|_, into: &mut [u8]| into.fill(0));
-                    let (fetch, _control) = skyzfs_local::fetch::FakeFetch::new(content);
-                    opened.serve_cache(Box::new(fetch), *b"the plants boot.");
-                }
-                let mut served = opened.start(None).expect("the start");
-                let planted = plant(&mut served, &serve);
+                let (planted, got, _) = planted_by_run(extra, cache);
                 let what = format!("{extra:?}, cache {cache}");
                 match want {
                     Some(p) if !cache && p.cache_only() => {
                         let refused = planted.expect_err(&what);
                         assert!(refused.contains("not a cache volume"), "{what}: {refused}");
-                        assert_eq!(served.planted(), [], "{what}");
+                        assert_eq!(got, [], "{what}");
                     }
                     want => {
                         planted.expect(&what);
-                        assert_eq!(served.planted(), Vec::from_iter(want), "{what}");
+                        assert_eq!(got, Vec::from_iter(want), "{what}");
                     }
                 }
             }
+        }
+    }
+
+    /// Every pair of plants taken together (`cli`'s `REFUSED_PLANTS`
+    /// are not) plants both through `run`'s own [`plant`] and
+    /// [`plant_uploader`], in either order, as each would alone: the
+    /// store's plants of both, and the uploader's start check skipped
+    /// where one is `no-start-check`. On a `complete` volume a pair with
+    /// a plant of a `cache` volume is refused, naming it, and none of
+    /// the pair is planted.
+    ///
+    /// Mutants: the second `--plant` not planted (in the store or the
+    /// uploader); a plant of the pair planted before the other is
+    /// refused.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn each_plant_of_a_pair_is_planted_as_alone() {
+        use crate::cli::{Plant, REFUSED_PLANTS};
+        let all = [
+            Plant::HoldError,
+            Plant::NoFallback,
+            Plant::NoEvict,
+            Plant::NoWake,
+            Plant::NoStartCheck,
+            Plant::PunchFirst,
+        ];
+        let store = |plant: Plant| skyzfs_local::inplace::Plant::named(plant.name());
+        let mut pairs = 0;
+        for (i, &one) in all.iter().enumerate() {
+            for &other in &all[i + 1..] {
+                let refused = REFUSED_PLANTS
+                    .iter()
+                    .any(|&(a, b, _)| (a, b) == (one, other) || (a, b) == (other, one));
+                if refused {
+                    continue;
+                }
+                pairs += 1;
+                for (first, second) in [(one, other), (other, one)] {
+                    let extra = format!("--plant {} --plant {}", first.name(), second.name());
+                    // The store's, in its own order.
+                    let want: Vec<_> = skyzfs_local::inplace::Plant::ALL
+                        .into_iter()
+                        .filter(|p| [store(first), store(second)].contains(&Some(*p)))
+                        .collect();
+                    let checks = ![first, second].contains(&Plant::NoStartCheck);
+                    let (planted, got, made) = planted_by_run(&extra, true);
+                    planted.unwrap_or_else(|e| panic!("{extra}: {e}"));
+                    assert_eq!((got, made), (want.clone(), checks), "{extra}, cache");
+                    let (planted, got, _) = planted_by_run(&extra, false);
+                    let cache_only = [first, second]
+                        .into_iter()
+                        .filter_map(store)
+                        .find(|p| p.cache_only());
+                    match cache_only {
+                        Some(p) => {
+                            let refused = planted.expect_err(&extra);
+                            assert!(
+                                refused.contains(&format!("--plant {}", p.name())),
+                                "{extra}: {refused}"
+                            );
+                            assert_eq!(got, [], "{extra}, complete");
+                        }
+                        None => {
+                            planted.unwrap_or_else(|e| panic!("{extra}: {e}"));
+                            assert_eq!(got, want, "{extra}, complete");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(pairs, 13);
+    }
+
+    /// `--plant no-wake --plant no-start-check` (the pair a rig that
+    /// restarts at the bound with no cut needs to see a held write's
+    /// wake): the store's `no-wake` planted, and the uploader's start
+    /// check skipped, either order. Taken on a `cache` volume with a
+    /// bound or without; each plant's refusal holds as alone: on a
+    /// `complete` volume `no-start-check` is refused, and with
+    /// `--serve-without-upload` too. What each changes: the store's
+    /// `the_plant_no_wake_*` and the uploader's
+    /// `the_plant_no_start_check_makes_no_start_check`.
+    ///
+    /// Mutant: either plant dropped.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plants_no_wake_and_no_start_check_compose() {
+        use skyzfs_local::inplace::Plant;
+        plants_with_no_start_check("no-wake", Plant::NoWake);
+    }
+
+    /// `--plant hold-error --plant no-start-check`: the store's
+    /// `hold-error` planted, and the uploader's start check skipped, as
+    /// [`the_plants_no_wake_and_no_start_check_compose`] for `no-wake`.
+    ///
+    /// Mutant: either plant dropped.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plants_hold_error_and_no_start_check_compose() {
+        use skyzfs_local::inplace::Plant;
+        plants_with_no_start_check("hold-error", Plant::HoldError);
+    }
+
+    /// `--plant name --plant no-start-check`, `name` a plant of the
+    /// holds (`store` in the store), in either order: see
+    /// [`the_plants_no_wake_and_no_start_check_compose`].
+    #[cfg(feature = "test-hooks")]
+    fn plants_with_no_start_check(name: &str, store: skyzfs_local::inplace::Plant) {
+        for extra in [
+            format!("--plant {name} --plant no-start-check"),
+            format!("--plant no-start-check --plant {name}"),
+        ] {
+            let (planted, got, checks) = planted_by_run(&extra, true);
+            planted.unwrap_or_else(|e| panic!("{extra}: {e}"));
+            assert_eq!((got, checks), (vec![store], false), "{extra}");
+            for bound in [None, a_bound()] {
+                let served = served_on_a_cache_volume(&extra, bound);
+                assert!(matches!(served, Ok(Some(_))), "{extra}, bound {bound:?}");
+                let refused =
+                    served_on_a_cache_volume(&format!("{extra} --serve-without-upload"), bound)
+                        .err()
+                        .expect("a plant with no uploader");
+                assert!(refused.contains("--plant no-start-check"), "{refused}");
+                assert!(refused.contains("--serve-without-upload"), "{refused}");
+            }
+            let keep = tempfile::tempdir().expect("a directory");
+            let refused = fetch_of(&serving(&complete_volume(keep.path()), &extra))
+                .err()
+                .expect("not a cache volume");
+            assert!(refused.contains("--plant no-start-check"), "{refused}");
+            assert!(refused.contains("not a cache volume"), "{refused}");
+        }
+    }
+
+    /// A `complete` volume's file in `dir`; `dir` back.
+    #[cfg(feature = "test-hooks")]
+    fn complete_volume(dir: &Path) -> std::path::PathBuf {
+        use skyzfs_local::volume::Volume;
+        let fs = FsDir::new(dir).expect("a directory");
+        Volume {
+            id: [1; 16],
+            size: 1 << 20,
+            block_size: 4096,
+            write_unit: 4096,
+            identity: [2; 16],
+            policy: Policy::Complete,
+            bound: None,
+        }
+        .create(&fs)
+        .expect("a volume file");
+        dir.to_path_buf()
+    }
+
+    /// The three plants of a `cache` volume (`no-evict`, `punch-first`,
+    /// `no-fallback`) given together where they mean something: with
+    /// `no-fallback`, each of the other two (`no-evict` with
+    /// `punch-first` is refused: `cli`'s `REFUSED_PLANTS`). Both are
+    /// planted, either order; taken on a `cache` volume with a bound;
+    /// with no bound, or on a `complete` volume, refused as each would
+    /// be alone, naming the first given. What the pairs change together:
+    /// the store's `the_plants_*_compose` (`inplace/tests/evict.rs`).
+    ///
+    /// Mutants: either plant dropped; only the first plant looked at for
+    /// the refusals.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plants_of_a_cache_volume_compose_with_no_fallback() {
+        use skyzfs_local::inplace::Plant;
+        for (other, store) in [
+            ("no-evict", Plant::NoEvict),
+            ("punch-first", Plant::PunchFirst),
+        ] {
+            for (first, second) in [("no-fallback", other), (other, "no-fallback")] {
+                let extra = format!("--plant {first} --plant {second}");
+                let (planted, got, checks) = planted_by_run(&extra, true);
+                planted.unwrap_or_else(|e| panic!("{extra}: {e}"));
+                assert_eq!(
+                    (got, checks),
+                    (vec![Plant::NoFallback, store], true),
+                    "{extra}"
+                );
+                let served = served_on_a_cache_volume(&extra, a_bound());
+                assert!(matches!(served, Ok(Some(_))), "{extra}");
+                let refused = served_on_a_cache_volume(&extra, None)
+                    .err()
+                    .expect("a cache volume with no bound");
+                assert!(refused.contains(&format!("--plant {first} ")), "{refused}");
+                assert!(refused.contains("cache volume with no bound"), "{refused}");
+                let keep = tempfile::tempdir().expect("a directory");
+                let refused = fetch_of(&serving(&complete_volume(keep.path()), &extra))
+                    .err()
+                    .expect("not a cache volume");
+                assert!(refused.contains(&format!("--plant {first} ")), "{refused}");
+                assert!(refused.contains("not a cache volume"), "{refused}");
+            }
+        }
+    }
+
+    /// Each plant's refusal holds when it is given second, after one
+    /// that is taken: a plant of a `cache` volume after a plant of the
+    /// holds, on a `complete` volume or a `cache` one with no bound; and
+    /// `no-start-check` after a plant of the holds with
+    /// `--serve-without-upload`.
+    ///
+    /// Mutant: only the first `--plant` looked at.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_plant_given_second_is_refused_as_alone() {
+        for held in ["hold-error", "no-wake"] {
+            for name in ["no-fallback", "no-evict", "punch-first"] {
+                let extra = format!("--plant {held} --plant {name}");
+                let refused = served_on_a_cache_volume(&extra, None)
+                    .err()
+                    .expect("a cache volume with no bound");
+                assert!(refused.contains(&format!("--plant {name} ")), "{refused}");
+                assert!(refused.contains("cache volume with no bound"), "{refused}");
+                let keep = tempfile::tempdir().expect("a directory");
+                let refused = fetch_of(&serving(&complete_volume(keep.path()), &extra))
+                    .err()
+                    .expect("not a cache volume");
+                assert!(refused.contains(&format!("--plant {name} ")), "{refused}");
+            }
+            let extra = format!("--plant {held} --plant no-start-check --serve-without-upload");
+            let refused = served_on_a_cache_volume(&extra, a_bound())
+                .err()
+                .expect("a plant with no uploader");
+            assert!(refused.contains("--plant no-start-check"), "{refused}");
         }
     }
 

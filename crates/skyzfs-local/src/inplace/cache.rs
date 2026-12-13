@@ -31,6 +31,52 @@
 //! A fetch that ends with an error fails the reads that wait for its
 //! blocks, with that error; the volume goes on.
 //!
+//! A fill whose write of the image meets a full file system (ENOSPC)
+//! stops, and its fetch is passed through as a scrub's is (below): the
+//! blocks it did not write stay absent and unmarked, the content is kept
+//! in memory while a kernel's read waits for it, and those reads are
+//! answered from it. A read fails only if its fetch does, and the volume
+//! goes on (M3.8, the lead's ruling on the cache rig's ENOSPC run). A
+//! later read of the blocks fetches again, and fills them once there is
+//! room. The channel's reads are answered from the image only: one that
+//! waits for such a fill fails with ENOSPC's error, once.
+//!
+//! # A scrub passed through
+//!
+//! While the agent says a scrub of the pool runs
+//! ([`InPlace::pass_scrub_through`], M3.8 step 6b; the M3 notes' N3,
+//! "Scrub"), a miss is passed through: fetched, returned, not stored. A
+//! read with a block absent waits in the read lane as before, and asks
+//! for its own absent blocks only (no read-ahead). A fetch that ends
+//! while a scrub is passed through is not filled: its blocks stay
+//! absent, take no slot and add nothing to N3's count, and its content
+//! is kept in memory (`Cache::passed`) only while a waiting read
+//! overlaps it. A waiting read whose absent blocks such content all
+//! covers is answered on the store's thread once no write on the
+//! threads overlaps it (as any waiting read): its present blocks are
+//! read from the image then, and its absent ones copied from the
+//! fetched content, so that a write acknowledged before it is seen
+//! (R9) and nothing it returns was stored. A fetch whose blocks a
+//! channel's read waits for is filled as before: the agent's `read` is
+//! not a scrub's. Nothing of this waits: the content is taken at the
+//! fetch's end, as a fill is, and a held write neither waits for it nor
+//! is waited for (item 5 of the note's reasons for the read-ahead's cap
+//! hold here too). Eviction takes no chunk that kept content covers, as
+//! it takes none a fetch under way covers. The flag is in memory only,
+//! false at each start.
+//!
+//! **What ends it** is the agent's `scrub running=no`, or
+//! [`SCRUB_EXPIRES`] (90 s) with no `scrub running=yes` (the lead's
+//! ruling on step 6b): the agent says `yes` again every 30 s while its
+//! scrub runs (`skyzfs-agent`'s `SCRUB_TOLD_EVERY`), so that an agent
+//! that dies mid-scrub leaves the pass-through on for 90 s at most, not
+//! until the next agent's round or the daemon's restart. Each `yes`
+//! sets the end 90 s from it; the store's thread looks at it with
+//! [`InPlace::scrub_timer`], arithmetic on the time it is given and
+//! nothing that waits, and counts each expiry (`scrub_expired`, the
+//! status's `cache_scrub_expired`); the daemon says each on standard
+//! error. An expiry ends it as `no` does.
+//!
 //! # Writes and flushes
 //!
 //! A write or a write-zeroes marks its absent blocks once its data
@@ -76,10 +122,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::time::{Duration, Instant};
 
-use skyzfs_blk::{BlkError, Buf, Op, Request, BLOCK_SIZE};
+use skyzfs_blk::{BlkError, Buf, Op, Request, RequestId, BLOCK_SIZE};
 
-use super::present::{Firming, PendingCut, PresentMap, TakeUp, NO_BOOT};
+use super::present::{Approved, Firming, PendingCut, PresentMap, RebaseMark, TakeUp, NO_BOOT};
 use super::{InPlace, Mutants, NotBegun};
 use crate::fetch::Fetch;
 use crate::io::{Dir, File};
@@ -93,6 +140,9 @@ pub(crate) struct CacheStart<F> {
     pub(crate) boot: [u8; 16],
     /// The read-ahead window, in blocks ([`super::OpenOptions::read_ahead`]).
     pub(crate) read_ahead: u64,
+    /// The cap on the read-ahead under way, in bytes
+    /// ([`super::OpenOptions::read_ahead_cap`]).
+    pub(crate) read_ahead_cap: u64,
     /// The bound the volume file records (M3.8); `None`: unbounded.
     pub(crate) bound: Option<crate::volume::Bound>,
 }
@@ -117,8 +167,18 @@ pub(crate) struct Cache<F> {
     pub(crate) fetch: Box<dyn Fetch>,
     /// The read-ahead window, in blocks: at least one.
     read_ahead: u64,
-    /// The fetches begun and not ended: first block → count.
-    fetching: BTreeMap<u64, u64>,
+    /// The cap on the read-ahead under way, in bytes (M3 notes, "M3.8:
+    /// design note", item 5).
+    ahead_cap: u64,
+    /// The read-ahead under way, in blocks (`ahead_bytes` of item 5):
+    /// the sum of the second figure of [`Cache::fetching`]. It rises
+    /// only in [`InPlace::begin_fetches`] and falls only in
+    /// [`InPlace::take_fetches`].
+    ahead: u64,
+    /// The fetches begun and not ended: first block → (count, the
+    /// blocks of it that are read-ahead: outside the waiting reads' own
+    /// blocks when it was begun).
+    fetching: BTreeMap<u64, (u64, u64)>,
     /// The ranges the channel's reads wait for, oldest first, at most
     /// [`AWAITED_KEPT`]. A failed fetch answers only the channel's reads
     /// that were waiting for its blocks when it ended, as it fails only
@@ -147,11 +207,107 @@ pub(crate) struct Cache<F> {
     /// false until a check found head descending from the base. M3.8's
     /// eviction reads it.
     pub(super) eviction_allowed: bool,
+    /// Whether the uploader's check of a held cut is to come (M3.8,
+    /// step 5, the lead's ruling on #257's review): told by the upload
+    /// driver, false until it says so, and false again once it rests
+    /// for good (head not descending from the base, a base it could not
+    /// record, the lease lost). Check 4.3 reads it (`evict.rs`).
+    pub(super) check_pending: bool,
     /// The bound the volume file records (M3.8); `None`: unbounded.
     pub(super) bound: Option<crate::volume::Bound>,
     pub(crate) figures: CacheFigures,
     /// Eviction's hand, bits and passes (M3.8, step 4; `evict.rs`).
     pub(crate) clock: super::evict::Clock,
+    /// Whether a scrub is passed through (M3.8, step 6b): set by the
+    /// agent's `scrub running=yes|no`, in memory only, false at the
+    /// start.
+    scrub: bool,
+    /// When the scrub's pass-through ends with no further `yes`: the
+    /// last `yes` plus [`SCRUB_EXPIRES`]; `None` while none is passed
+    /// through.
+    scrub_until: Option<Instant>,
+    /// The content of fetches that ended while a scrub was passed
+    /// through, or whose fill met ENOSPC, kept, not stored, while a
+    /// waiting read overlaps it.
+    passed: Vec<Passed>,
+    /// The pass-through's planted defects, for the tests.
+    scrub_mutants: ScrubMutants,
+}
+
+/// Defects of the pass-through, a scrub's and a fill's at ENOSPC, for
+/// the tests that show each rule is tested (kept apart from
+/// [`super::Mutants`], whose bits are nearly all taken, as
+/// [`super::evict::EvictMutants`] is). Planted by
+/// [`InPlace::plant_scrub`]. Its bits are all taken.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ScrubMutants(pub(crate) u8);
+
+impl ScrubMutants {
+    /// While a scrub is passed through, a miss's fetch is filled into
+    /// the image all the same (M3.8, step 6b; N3's "not stored").
+    pub(crate) const STORES: u8 = 1 << 0;
+    /// While a scrub is passed through, a miss waits on the queue's
+    /// thread for its fetch to end, as [`Mutants::CACHE_WAITS_FOR_FETCH`]
+    /// does (M3.8, step 6b).
+    pub(crate) const WAITS: u8 = 1 << 1;
+    /// While a scrub is passed through, a miss is widened to its
+    /// read-ahead window all the same (M3.8, step 6b).
+    pub(crate) const WIDENS: u8 = 1 << 2;
+    /// A scrub's pass-through never expires: only `scrub running=no`
+    /// ends it (M3.8, step 6b, the lead's ruling).
+    pub(crate) const NEVER_EXPIRES: u8 = 1 << 3;
+    /// A `scrub running=yes` while a scrub is passed through does not
+    /// move its end: it expires 90 s after the first `yes` (M3.8, step
+    /// 6b).
+    pub(crate) const YES_NOT_RENEWED: u8 = 1 << 4;
+    /// [`Cache::fetches`] leaves out the content kept of a fetch passed
+    /// through, so eviction may take a chunk only that content covers
+    /// (M3.8, step 6b; #264's review, B1).
+    pub(crate) const EVICTS_KEPT: u8 = 1 << 5;
+    /// A fill that meets ENOSPC fails its fetch's waiting reads with
+    /// ENOSPC's error (the kernel's EIO) instead of answering them from
+    /// the fetched content (M3.8; the cache rig's ENOSPC run).
+    pub(crate) const ENOSPC_FAILS_READS: u8 = 1 << 6;
+    /// A fill that meets ENOSPC marks its fetch's blocks present though
+    /// it stored none of them (M3.8).
+    pub(crate) const ENOSPC_MARKS: u8 = 1 << 7;
+
+    pub(crate) fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+}
+
+/// How long a scrub stays passed through after the agent's last
+/// `scrub running=yes` (the cache's module docs, "A scrub passed
+/// through"; [`InPlace::scrub_timer`]):
+/// 90 s, three of the agent's periods of 30 s between its `yes`
+/// (`skyzfs-agent`'s `SCRUB_TOLD_EVERY`), so that two told late or
+/// lost end nothing.
+pub const SCRUB_EXPIRES: Duration = Duration::from_secs(90);
+
+/// A fill's write of the image met a full file system (ENOSPC;
+/// [`InPlace::fill`]).
+struct NoRoom;
+
+/// A fetch's content kept for the reads that wait for it while a scrub
+/// is passed through, or after its fill met ENOSPC ([module
+/// docs](self)).
+struct Passed {
+    first: u64,
+    count: u64,
+    data: Buf,
+}
+
+impl Passed {
+    /// Whether it holds block `block`.
+    fn holds(&self, block: u64) -> bool {
+        self.first <= block && block < self.first + self.count
+    }
+
+    /// Whether it overlaps blocks `first..first + count`.
+    fn overlaps(&self, first: u64, count: u64) -> bool {
+        self.first < first + count && first < self.first + self.count
+    }
 }
 
 /// A change of a `cache` volume's base, which the uploader asks for
@@ -255,6 +411,28 @@ pub struct CacheFigures {
     /// start however many steps it takes (the status's `cache_passes`,
     /// step 4c).
     pub passes: u64,
+    /// The read-ahead under way, in bytes (M3 notes, "M3.8: design
+    /// note", item 5): the blocks fetches under way were begun for
+    /// outside the waiting reads' own, because a miss was widened to
+    /// its window.
+    pub ahead_bytes: u64,
+    /// The cap on it ([`super::OpenOptions::read_ahead_cap`]).
+    pub ahead_cap: u64,
+    /// Misses whose read-ahead was dropped since the start: their
+    /// window's blocks outside their own would have taken the
+    /// read-ahead under way past the cap, so they fetched their own
+    /// blocks only.
+    pub ahead_dropped: u64,
+    /// Whether a scrub is passed through now (M3.8, step 6b; N3's
+    /// "whether a scrub is passed through").
+    pub scrub: bool,
+    /// Blocks fetched while a scrub was passed through, and not stored,
+    /// since the start: a running total (M3.8, step 6b).
+    pub passed: u64,
+    /// Times the pass-through ended because no `scrub running=yes`
+    /// came for [`SCRUB_EXPIRES`], since the start: a running total
+    /// (M3.8, step 6b, the lead's ruling).
+    pub scrub_expired: u64,
 }
 
 /// What the start did with the marks it found.
@@ -277,6 +455,7 @@ impl<F> Cache<F> {
         file: F,
         fetch: Box<dyn Fetch>,
         read_ahead: u64,
+        ahead_cap: u64,
         bound: Option<crate::volume::Bound>,
     ) -> Self {
         Self {
@@ -284,6 +463,8 @@ impl<F> Cache<F> {
             file,
             fetch,
             read_ahead: read_ahead.max(1),
+            ahead_cap,
+            ahead: 0,
             fetching: BTreeMap::new(),
             awaited: VecDeque::new(),
             reads: VecDeque::new(),
@@ -292,9 +473,14 @@ impl<F> Cache<F> {
             header: HeaderJob::Idle,
             flush_waits: false,
             eviction_allowed: false,
+            check_pending: false,
             bound,
             figures: CacheFigures::default(),
             clock: super::evict::Clock::new(),
+            scrub: false,
+            scrub_until: None,
+            scrub_mutants: ScrubMutants::default(),
+            passed: Vec::new(),
         }
     }
 
@@ -310,9 +496,22 @@ impl<F> Cache<F> {
     /// The fetches begun and not ended, as `(first, count)` in blocks:
     /// eviction takes no chunk one covers, for its fill would write the
     /// base it was begun on into the blocks the eviction made absent
-    /// (M3.8, step 4).
+    /// (M3.8, step 4). The content of a fetch that ended while a scrub
+    /// was passed through, or whose fill met ENOSPC, kept for the reads
+    /// that wait for it, counts
+    /// as a fetch under way: it holds the base it was begun on, and a
+    /// read answered from it after its chunk's eviction would see that
+    /// base where a write since may have been committed (step 6b).
     pub(super) fn fetches(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.fetching.iter().map(|(&first, &count)| (first, count))
+        self.fetching
+            .iter()
+            .map(|(&first, &(count, _))| (first, count))
+            .chain(
+                self.passed
+                    .iter()
+                    .filter(|_| !self.scrub_mutants.has(ScrubMutants::EVICTS_KEPT))
+                    .map(|kept| (kept.first, kept.count)),
+            )
     }
 
     /// Whether a sync of the image is under way that took the tentative
@@ -323,18 +522,23 @@ impl<F> Cache<F> {
     }
 
     /// Whether blocks `first..first + count` all lie in a fetch under
-    /// way.
+    /// way, or in the kept content of one that ended while a scrub was
+    /// passed through.
     fn fetched(&self, first: u64, count: u64) -> bool {
         let end = first + count;
         let mut at = first;
         while at < end {
+            if let Some(kept) = self.passed.iter().find(|kept| kept.holds(at)) {
+                at = kept.first + kept.count;
+                continue;
+            }
             let covering = self
                 .fetching
                 .range(..=at)
                 .next_back()
-                .filter(|(&from, &n)| from <= at && at < from + n);
+                .filter(|(&from, &(n, _))| from <= at && at < from + n);
             match covering {
-                Some((&from, &n)) => at = from + n,
+                Some((&from, &(n, _))) => at = from + n,
                 None => return false,
             }
         }
@@ -434,7 +638,11 @@ impl<D: Dir> InPlace<D> {
         cache.reads.push_back(request);
         cache.figures.reads_waited += 1;
         self.ask_fetches(true);
-        if self.mutants.has(Mutants::CACHE_WAITS_FOR_FETCH) {
+        let scrub_waits = self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.scrub && cache.scrub_mutants.has(ScrubMutants::WAITS));
+        if self.mutants.has(Mutants::CACHE_WAITS_FOR_FETCH) || scrub_waits {
             let began = std::time::Instant::now();
             while self.cache.as_ref().is_some_and(|c| !c.fetching.is_empty())
                 && began.elapsed() < std::time::Duration::from_secs(10)
@@ -459,53 +667,137 @@ impl<D: Dir> InPlace<D> {
     /// blocks no read waits for, and a read whose own blocks a failed
     /// window held asks for those alone (B1 and B2 of #203's review).
     /// The channel's read ([`InPlace::volume_read_waits`]) asks for its
-    /// own blocks only.
+    /// own blocks only, and so does every read while a scrub is passed
+    /// through: what it fetches is not stored, so a window would only
+    /// cost GETs (M3.8, step 6b), and it takes no read-ahead under way.
+    ///
+    /// The read-ahead's cap (M3 notes, "M3.8: design note", item 5) is
+    /// checked here alone, where a read is widened: where the blocks its
+    /// window would begin fetches for outside the waiting reads' own
+    /// would take the read-ahead under way past the cap, the read is not
+    /// widened and asks for its own absent blocks only, and the
+    /// read-ahead is dropped, not deferred (a read is widened once, when
+    /// it comes), and counted (`ahead_dropped`). The check is arithmetic
+    /// on the store's thread: it does not sleep, park a request or wait
+    /// for a fetch, and a read's own blocks are begun whatever the
+    /// read-ahead under way. A write's path never comes here.
     fn ask_fetches(&mut self, widen_last: bool) {
         let volume_blocks = self.geometry.size_bytes() / BLOCK_SIZE;
-        let Some(cache) = &self.cache else {
+        let writing = self.writing_blocks();
+        let uncapped = self.mutants.has(Mutants::CACHE_AHEAD_UNCAPPED);
+        let Some(cache) = &mut self.cache else {
             return;
         };
+        let scrub = cache.scrub && !cache.scrub_mutants.has(ScrubMutants::WIDENS);
+        let widen_last = widen_last && !scrub;
         let window = cache.read_ahead;
         let widen_every = self.mutants.has(Mutants::CACHE_WIDEN_EVERY_ASK);
         let widen_all_at_arrival = self.mutants.has(Mutants::CACHE_WIDEN_ON_ARRIVAL);
         let last = cache.reads.len().saturating_sub(1);
+        // The waiting reads' own blocks, as `(first, end)`: no block of
+        // them is read-ahead.
+        let own: Vec<(u64, u64)> = cache
+            .reads
+            .iter()
+            .filter_map(|request| match &request.op {
+                Op::Read { offset, buf } => {
+                    let (first, count) = blocks(*offset, buf.len() as u64);
+                    Some((first, first + count))
+                }
+                _ => None,
+            })
+            .collect();
+        let busy = |b: u64| writing.iter().any(|&(lo, hi)| lo <= b && b < hi);
         let mut wanted = Vec::new();
+        // The read-ahead the widenings of this ask will begin, in blocks.
+        let mut widened = 0;
+        let mut dropped = 0;
+        let mut waits = false;
         for (at, request) in cache.reads.iter().enumerate() {
             if let Op::Read { offset, buf } = &request.op {
                 let (first, count) = blocks(*offset, buf.len() as u64);
-                let widen = widen_every || (widen_last && (at == last || widen_all_at_arrival));
-                let window = if widen { window } else { 1 };
-                let from = first - first % window;
-                let to = (first + count)
-                    .div_ceil(window)
-                    .saturating_mul(window)
-                    .min(volume_blocks)
-                    .max(first + count);
-                let (first, count) = (from, to - from);
-                wanted.extend(
+                let absent = |from: u64, to: u64| {
                     cache
                         .map
-                        .runs(first, count)
+                        .runs(from, to - from)
                         .into_iter()
                         .filter(|&(_, _, present)| !present)
-                        .map(|(first, count, _)| (first, count)),
-                );
+                        .map(|(first, count, _)| (first, count))
+                        .collect::<Vec<_>>()
+                };
+                let widen = widen_every || (widen_last && (at == last || widen_all_at_arrival));
+                if widen && window > 1 {
+                    let from = first - first % window;
+                    let to = (first + count)
+                        .div_ceil(window)
+                        .saturating_mul(window)
+                        .min(volume_blocks)
+                        .max(first + count);
+                    let runs = absent(from, to);
+                    // The blocks of the window a fetch would begin for
+                    // that are no read's own: the read-ahead it adds.
+                    let ahead = runs
+                        .iter()
+                        .flat_map(|&(first, count)| first..first + count)
+                        .filter(|&b| {
+                            !own.iter().any(|&(lo, hi)| lo <= b && b < hi)
+                                && !cache.fetched(b, 1)
+                                && !busy(b)
+                        })
+                        .count() as u64;
+                    let past = (cache.ahead + widened + ahead).saturating_mul(BLOCK_SIZE)
+                        > cache.ahead_cap;
+                    if ahead > 0 && past && !uncapped {
+                        dropped += 1;
+                        waits = self.mutants.has(Mutants::CACHE_AHEAD_WAITS);
+                        wanted.extend(absent(first, first + count));
+                    } else {
+                        widened += ahead;
+                        wanted.extend(runs);
+                    }
+                } else {
+                    wanted.extend(absent(first, first + count));
+                }
             }
         }
-        self.begin_fetches(wanted);
+        cache.figures.ahead_dropped += dropped;
+        if waits {
+            self.wait_for_ahead();
+        }
+        self.begin_fetches(wanted, &own);
+    }
+
+    /// The planted defect [`Mutants::CACHE_AHEAD_WAITS`]: the store's
+    /// thread waits, for up to 10 s, for the read-ahead under way to
+    /// fall, as [`Mutants::CACHE_WAITS_FOR_FETCH`] waits for a fetch.
+    fn wait_for_ahead(&mut self) {
+        let began = std::time::Instant::now();
+        let full = |store: &Self| {
+            store.cache.as_ref().is_some_and(|c| {
+                c.ahead.saturating_mul(BLOCK_SIZE) >= c.ahead_cap && !c.fetching.is_empty()
+            })
+        };
+        while full(self) && began.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.take_fetches();
+        }
     }
 
     /// Begin a fetch of each part of the runs `wanted` that no fetch
     /// under way covers, a block at a time where one covers some of it.
     /// A block a write on the threads is writing is left out: that write
     /// marks it present when it ends, and a read of it waits for the
-    /// write anyway (nit 3 of #198's review).
-    fn begin_fetches(&mut self, wanted: Vec<(u64, u64)>) {
+    /// write anyway (nit 3 of #198's review). A fetch's blocks outside
+    /// `own`, the waiting reads' own blocks as `(first, end)`, are
+    /// read-ahead: kept with the fetch and added to the read-ahead under
+    /// way until its end is taken ([`InPlace::take_fetches`]).
+    fn begin_fetches(&mut self, wanted: Vec<(u64, u64)>, own: &[(u64, u64)]) {
         let writing = self.writing_blocks();
         let Some(cache) = &mut self.cache else {
             return;
         };
         let busy = |b: u64| writing.iter().any(|&(lo, hi)| lo <= b && b < hi);
+        let owned = |b: u64| own.iter().any(|&(lo, hi)| lo <= b && b < hi);
         for (first, count) in wanted {
             let mut at = first;
             while at < first + count {
@@ -517,7 +809,9 @@ impl<D: Dir> InPlace<D> {
                 while end < first + count && !cache.fetched(end, 1) && !busy(end) {
                     end += 1;
                 }
-                cache.fetching.insert(at, end - at);
+                let ahead = (at..end).filter(|&b| !owned(b)).count() as u64;
+                cache.fetching.insert(at, (end - at, ahead));
+                cache.ahead += ahead;
                 cache.figures.fetches += 1;
                 cache.fetch.begin(at, end - at);
                 at = end;
@@ -535,9 +829,11 @@ impl<D: Dir> InPlace<D> {
             .collect()
     }
 
-    /// Take the fetches that have ended: fill their blocks, fail the
-    /// reads a failed one leaves without content, and run the reads
-    /// whose blocks are all present now.
+    /// Take the fetches that have ended: fill their blocks (or pass them
+    /// through: a scrub's, or a fill's that met ENOSPC), fail the reads
+    /// a failed one leaves without content, and run the reads whose
+    /// blocks are all present now, or answered by content passed
+    /// through.
     pub(super) fn take_fetches(&mut self) {
         let Some(cache) = &mut self.cache else {
             return;
@@ -553,11 +849,15 @@ impl<D: Dir> InPlace<D> {
             // another count, or with another length than it was asked
             // for, fills nothing and fails the whole span as an error
             // would (nit 2 of #198's review; Gemini on #198 at 3ec215c).
-            let Some(count) = self
-                .cache
-                .as_mut()
-                .and_then(|cache| cache.fetching.remove(&first))
-            else {
+            let kept = self.mutants.has(Mutants::CACHE_AHEAD_KEPT);
+            let Some(count) = self.cache.as_mut().and_then(|cache| {
+                let (count, ahead) = cache.fetching.remove(&first)?;
+                // The read-ahead under way falls here alone.
+                if !kept {
+                    cache.ahead -= ahead;
+                }
+                Some(count)
+            }) else {
                 continue;
             };
             let data = fetched.data.and_then(|data| {
@@ -567,12 +867,228 @@ impl<D: Dir> InPlace<D> {
                     Err(io::ErrorKind::InvalidData)
                 }
             });
+            // A fill that meets a full file system passes its fetch
+            // through as a scrub's is, and fails neither its reads nor
+            // the volume (M3.8). A fetch passed through writes nothing,
+            // so it never meets one.
             match data {
-                Ok(data) => self.fill(first, count, &data),
+                Ok(data) if self.passes_through(first, count) => self.pass(first, count, data),
+                Ok(data) => {
+                    if let Err(NoRoom) = self.fill(first, count, &data) {
+                        self.pass_at_enospc(first, count, data);
+                    }
+                }
                 Err(kind) => self.fail_reads(first, count, kind),
             }
         }
         self.run_reads();
+    }
+
+    /// Whether the fetch of `first..first + count`, ended now, is passed
+    /// through rather than filled: a scrub is passed through, and no
+    /// channel's read waits for its blocks ([module docs](self)).
+    fn passes_through(&self, first: u64, count: u64) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        cache.scrub
+            && !cache.scrub_mutants.has(ScrubMutants::STORES)
+            && !cache
+                .awaited
+                .iter()
+                .any(|read| read.first < first + count && first < read.first + read.count)
+    }
+
+    /// The fetch of `first..first + count` has ended with `data` while a
+    /// scrub is passed through: nothing is written nor marked, and the
+    /// content is kept only if a waiting read overlaps it.
+    fn pass(&mut self, first: u64, count: u64, data: Buf) {
+        if let Some(cache) = &mut self.cache {
+            cache.figures.passed += count;
+        }
+        self.keep_passed(first, count, data);
+    }
+
+    /// The fill of the fetch of `first..first + count` met a full file
+    /// system (ENOSPC from its write of the image; [`InPlace::fill`]):
+    /// the fetch is passed through as a scrub's is ([`InPlace::pass`]),
+    /// the content kept, not stored, for the kernel's reads that wait
+    /// for it, which are answered from it as a scrub's are
+    /// ([`InPlace::answer_passed`]); the blocks the fill did not write
+    /// stay absent, and a later read of them fetches again. Neither the
+    /// reads nor the volume fail (M3.8, the lead's ruling on the cache
+    /// rig's ENOSPC run): a read fails only if its fetch does. Not
+    /// counted in `passed`, a scrub's figure. The channel's reads that
+    /// wait for the blocks are answered from the image only, so they
+    /// fail with ENOSPC's error, once, and a read asked again fetches
+    /// again.
+    fn pass_at_enospc(&mut self, first: u64, count: u64, data: Buf) {
+        let mutants = self.cache.as_ref().map(|cache| cache.scrub_mutants);
+        if mutants.is_some_and(|m| m.has(ScrubMutants::ENOSPC_FAILS_READS)) {
+            // The defect: the fetch fails as one that ended in an error.
+            self.fail_reads(first, count, io::ErrorKind::StorageFull);
+            return;
+        }
+        if mutants.is_some_and(|m| m.has(ScrubMutants::ENOSPC_MARKS)) {
+            // The defect: the blocks are marked present though the fill
+            // wrote none of them.
+            let _ = self.mark_present(first * BLOCK_SIZE, count * BLOCK_SIZE);
+            return;
+        }
+        self.fail_awaited(first, count, io::ErrorKind::StorageFull);
+        self.keep_passed(first, count, data);
+    }
+
+    /// Keep `data`, the content of the fetch of `first..first + count`
+    /// passed through, if a waiting read overlaps it.
+    fn keep_passed(&mut self, first: u64, count: u64, data: Buf) {
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        let wanted = cache.reads.iter().any(|request| match &request.op {
+            Op::Read { offset, buf } => {
+                let (from, n) = blocks(*offset, buf.len() as u64);
+                from < first + count && first < from + n
+            }
+            _ => false,
+        });
+        if wanted {
+            cache.passed.push(Passed { first, count, data });
+        }
+    }
+
+    /// Whether every absent block of `len` bytes at `offset` is in the
+    /// content kept of a fetch passed through.
+    fn passed_covers(&self, offset: u64, len: u64) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        if cache.passed.is_empty() {
+            return false;
+        }
+        let (first, count) = blocks(offset, len);
+        cache
+            .map
+            .runs(first, count)
+            .into_iter()
+            .filter(|&(_, _, present)| !present)
+            .all(|(from, n, _)| (from..from + n).all(|b| cache.passed.iter().any(|k| k.holds(b))))
+    }
+
+    /// Answer the read `id` of `buf` at `offset` from what a scrub's
+    /// fetches passed through, on the store's thread: its present blocks
+    /// read from the image now, its absent ones copied from the kept
+    /// content ([module docs](self)). Nothing is stored. A failed read
+    /// of the image fails only this request, as on the threads.
+    fn answer_passed(&mut self, id: RequestId, offset: u64, mut buf: Buf) {
+        let len = buf.len() as u64;
+        self.touch(offset, len, super::evict::Touch::Read);
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let (first, count) = blocks(offset, len);
+        let mut result = Ok(());
+        for (from, n, present) in cache.map.runs(first, count) {
+            let lo = ((from - first) * BLOCK_SIZE) as usize;
+            let hi = lo + (n * BLOCK_SIZE) as usize;
+            if present {
+                let read = if self.io.direct {
+                    self.home
+                        .read_direct_at(from * BLOCK_SIZE, &mut buf[lo..hi])
+                } else {
+                    self.home.read_at(from * BLOCK_SIZE, &mut buf[lo..hi])
+                };
+                if let Err(e) = read {
+                    result = Err(BlkError::Io(e.kind()));
+                    break;
+                }
+                continue;
+            }
+            for block in from..from + n {
+                let at = ((block - first) * BLOCK_SIZE) as usize;
+                let Some(kept) = cache.passed.iter().find(|kept| kept.holds(block)) else {
+                    // Not reached: the read runs only once every absent
+                    // block is covered ([`InPlace::passed_covers`]).
+                    result = Err(BlkError::Io(io::ErrorKind::Other));
+                    break;
+                };
+                let from = ((block - kept.first) * BLOCK_SIZE) as usize;
+                buf[at..at + BLOCK_SIZE as usize]
+                    .copy_from_slice(&kept.data[from..from + BLOCK_SIZE as usize]);
+            }
+        }
+        self.complete(id, result, Some(buf));
+    }
+
+    /// Let a scrub's misses pass through, or stop (M3.8, step 6b; the
+    /// M3 notes' N3, "Scrub"): the agent says whether a scrub of the
+    /// pool runs (`scrub running=yes|no` on the daemon's channel).
+    /// While one does, a miss is fetched, returned and not stored: it
+    /// asks for its own absent blocks only, and the fetch's content is
+    /// kept in memory, never written to the image, only while a waiting
+    /// read overlaps it. Kept in memory only, false at each start;
+    /// nothing on a `complete` volume. Turning it off changes no read
+    /// waiting: content kept for one still answers it, and a fetch
+    /// that ends from then on is filled. Each `yes` ends it
+    /// [`SCRUB_EXPIRES`] from now unless another comes
+    /// ([`InPlace::scrub_timer`]); told now, on the monotonic clock
+    /// ([`InPlace::pass_scrub_through_at`]).
+    pub fn pass_scrub_through(&mut self, running: bool) {
+        self.pass_scrub_through_at(running, Instant::now());
+    }
+
+    /// [`InPlace::pass_scrub_through`], told at `now`: a `yes` sets the
+    /// end at `now` plus [`SCRUB_EXPIRES`], a `no` clears it.
+    pub fn pass_scrub_through_at(&mut self, running: bool, now: Instant) {
+        if let Some(cache) = &mut self.cache {
+            let renews = !cache.scrub_mutants.has(ScrubMutants::YES_NOT_RENEWED);
+            let until = match (running, cache.scrub_until) {
+                (false, _) => None,
+                (true, Some(until)) if cache.scrub && !renews => Some(until),
+                (true, _) => now.checked_add(SCRUB_EXPIRES),
+            };
+            cache.scrub = running;
+            cache.scrub_until = until;
+        }
+    }
+
+    /// The scrub's expiry (the cache's module docs, "A scrub passed
+    /// through"), looked at `now` by the store's thread: where a scrub
+    /// is passed through and no `scrub running=yes` came in the last
+    /// [`SCRUB_EXPIRES`], the pass-through ends, as at `no`, and the
+    /// expiry is counted (`scrub_expired`). Whether it ended now, for
+    /// the daemon's line. Arithmetic only: nothing waits or sleeps.
+    /// Nothing on a `complete` volume.
+    pub fn scrub_timer(&mut self, now: Instant) -> bool {
+        let Some(cache) = &mut self.cache else {
+            return false;
+        };
+        if cache.scrub_mutants.has(ScrubMutants::NEVER_EXPIRES) {
+            return false;
+        }
+        match cache.scrub_until {
+            Some(until) if cache.scrub && now >= until => {
+                cache.scrub = false;
+                cache.scrub_until = None;
+                cache.figures.scrub_expired += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Plant `mutants` of the scrub's pass-through, for the tests.
+    #[cfg(test)]
+    pub(crate) fn plant_scrub(&mut self, mutants: u8) {
+        if let Some(cache) = &mut self.cache {
+            cache.scrub_mutants = ScrubMutants(mutants);
+        }
+    }
+
+    /// Whether a `cache` volume passes a scrub's misses through; `None`
+    /// for a `complete` one.
+    pub fn scrub_passed_through(&self) -> Option<bool> {
+        self.cache.as_ref().map(|cache| cache.scrub)
     }
 
     /// The reads that a failed fetch of `first..first + count` fails
@@ -586,22 +1102,11 @@ impl<D: Dir> InPlace<D> {
     /// #203's review), so a block that fails fails only the reads of
     /// it.
     fn fail_reads(&mut self, first: u64, count: u64, kind: io::ErrorKind) {
-        let overlap_only = self.mutants.has(Mutants::CACHE_FAIL_ON_WINDOW);
+        self.fail_awaited(first, count, kind);
+        let fails = self.fails(first, count);
         let Some(cache) = &mut self.cache else {
             return;
         };
-        let end = first + count;
-        let fails = |map: &PresentMap, from: u64, n: u64| {
-            let lo = from.max(first);
-            let hi = (from + n).min(end);
-            let within = overlap_only || (from <= first && end <= from + n);
-            within && lo < hi && !map.all_present(lo, hi - lo)
-        };
-        for read in &mut cache.awaited {
-            if read.failed.is_none() && fails(&cache.map, read.first, read.count) {
-                read.failed = Some(kind);
-            }
-        }
         let mut failed = Vec::new();
         let mut kept = VecDeque::new();
         for request in std::mem::take(&mut cache.reads) {
@@ -625,15 +1130,55 @@ impl<D: Dir> InPlace<D> {
         }
     }
 
+    /// The channel's reads that a failed fetch of `first..first + count`
+    /// fails with `kind`, when they are asked again
+    /// ([`InPlace::fail_reads`]).
+    fn fail_awaited(&mut self, first: u64, count: u64, kind: io::ErrorKind) {
+        let fails = self.fails(first, count);
+        let Some(cache) = &mut self.cache else {
+            return;
+        };
+        for read in &mut cache.awaited {
+            if read.failed.is_none() && fails(&cache.map, read.first, read.count) {
+                read.failed = Some(kind);
+            }
+        }
+    }
+
+    /// Whether a failed fetch of `first..first + count` fails a read of
+    /// blocks `from..from + n`, given the map
+    /// ([`InPlace::fail_reads`]).
+    fn fails(&self, first: u64, count: u64) -> impl Fn(&PresentMap, u64, u64) -> bool {
+        let overlap_only = self.mutants.has(Mutants::CACHE_FAIL_ON_WINDOW);
+        let end = first + count;
+        move |map: &PresentMap, from: u64, n: u64| {
+            let lo = from.max(first);
+            let hi = (from + n).min(end);
+            let within = overlap_only || (from <= first && end <= from + n);
+            within && lo < hi && !map.all_present(lo, hi - lo)
+        }
+    }
+
     /// Write the base's blocks `first..first + count`, `data`, into the
     /// image where they are still absent and no write on the threads is
     /// writing them, and mark them present.
-    fn fill(&mut self, first: u64, count: u64, data: &Buf) {
+    ///
+    /// A write of the image that returns ENOSPC stops the fill with
+    /// `Err(NoRoom)`: the blocks it did not fill stay absent, nothing of
+    /// them is marked, and the fetch is passed through
+    /// ([`InPlace::pass_at_enospc`]): its waiting reads are answered from
+    /// its content, and a later read of the blocks fetches again. A
+    /// full file system fails neither a read whose fetch succeeded nor
+    /// the volume (M3.8, the lead's rulings): a fill is no write of the
+    /// volume's, and there is nothing to hold and try again. Any other
+    /// error of the write, or of the map's pages, fails the volume as
+    /// before (`Ok`: the waiting reads then fail with it).
+    fn fill(&mut self, first: u64, count: u64, data: &Buf) -> Result<(), NoRoom> {
         if self.failed {
-            return;
+            return Ok(());
         }
         let Some(cache) = &self.cache else {
-            return;
+            return Ok(());
         };
         let runs: Vec<(u64, u64)> = if self.mutants.has(Mutants::CACHE_FILL_OVER_PRESENT) {
             vec![(first, count)]
@@ -668,14 +1213,22 @@ impl<D: Dir> InPlace<D> {
                 } else {
                     self.home.write_at(at * BLOCK_SIZE, bytes)
                 };
+                if let Err(e) = &written {
+                    if super::space::is_enospc(e) && !self.mutants.has(Mutants::FILL_ENOSPC_FAILS) {
+                        // What the write left of itself, in blocks still
+                        // absent, is a change all the same.
+                        self.unsynced = true;
+                        return Err(NoRoom);
+                    }
+                }
                 if self.mutated(written).is_err() {
-                    return;
+                    return Ok(());
                 }
                 if self
                     .mark_present(at * BLOCK_SIZE, (to - at) * BLOCK_SIZE)
                     .is_err()
                 {
-                    return;
+                    return Ok(());
                 }
                 self.touch(
                     at * BLOCK_SIZE,
@@ -688,6 +1241,7 @@ impl<D: Dir> InPlace<D> {
                 at = to;
             }
         }
+        Ok(())
     }
 
     /// Run, in order, the waiting reads whose blocks are all present and
@@ -699,10 +1253,14 @@ impl<D: Dir> InPlace<D> {
             return;
         };
         if cache.reads.is_empty() {
+            // Content kept for reads that wait (a scrub passed through)
+            // is let go with the last of them.
+            cache.passed.clear();
             return;
         }
         let waiting = std::mem::take(&mut cache.reads);
         if self.failed {
+            cache.passed.clear();
             for Request { id, op } in waiting {
                 let buf = super::buffer_of(op);
                 self.complete(id, Err(BlkError::Failed), buf);
@@ -711,12 +1269,26 @@ impl<D: Dir> InPlace<D> {
         }
         let mut kept = VecDeque::new();
         for request in waiting {
-            let ready = match &request.op {
-                Op::Read { offset, buf } => !self.absent(*offset, buf.len() as u64),
-                _ => true,
+            // Ready: every block present, or every absent one in what a
+            // scrub's fetches passed through (step 6b).
+            let (ready, passed) = match &request.op {
+                Op::Read { offset, buf } => {
+                    let len = buf.len() as u64;
+                    if !self.absent(*offset, len) {
+                        (true, false)
+                    } else {
+                        (self.passed_covers(*offset, len), true)
+                    }
+                }
+                _ => (true, false),
             };
             if ready && !self.must_wait(&request.op) {
-                self.execute(request.id, request.op);
+                match request.op {
+                    Op::Read { offset, buf } if passed => {
+                        self.answer_passed(request.id, offset, buf);
+                    }
+                    op => self.execute(request.id, op),
+                }
             } else {
                 kept.push_back(request);
             }
@@ -724,6 +1296,17 @@ impl<D: Dir> InPlace<D> {
         if let Some(cache) = &mut self.cache {
             kept.append(&mut cache.reads);
             cache.reads = kept;
+            // Content no waiting read overlaps is let go.
+            let Cache { reads, passed, .. } = cache;
+            passed.retain(|kept| {
+                reads.iter().any(|request| match &request.op {
+                    Op::Read { offset, buf } => {
+                        let (from, n) = blocks(*offset, buf.len() as u64);
+                        kept.overlaps(from, n)
+                    }
+                    _ => false,
+                })
+            });
         }
         self.ask_fetches(false);
     }
@@ -1014,6 +1597,28 @@ impl<D: Dir> InPlace<D> {
         self.cache.as_ref().and_then(|cache| cache.map.pending())
     }
 
+    /// What a rebase approved, where a `cache` volume's map is marked
+    /// rebased (M3.8 Q8): kept from the rebase until the next advance of
+    /// the base. A store is never started under a mark of a rebase begun
+    /// (the open refuses it).
+    pub fn cache_rebased(&self) -> Option<Approved> {
+        match self.cache.as_ref()?.map.rebase_mark()? {
+            RebaseMark::Rebased(approved) => Some(approved),
+            RebaseMark::Begun(_) => None,
+        }
+    }
+
+    /// Plant the rebase's `mutants` in a `cache` volume's map, for the
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn plant_rebase(&mut self, mutants: u16) {
+        if let Some(cache) = &mut self.cache {
+            cache
+                .map
+                .plant_rebase(super::present::RebaseMutants(mutants));
+        }
+    }
+
     /// Let a `cache` volume's eviction go on, or stop it (M3.1c): the
     /// uploader's check says whether head descends from the base. Kept
     /// in memory only, and false at each start until a check.
@@ -1029,7 +1634,33 @@ impl<D: Dir> InPlace<D> {
             if !self.mutants.has(super::Mutants::HELD_WOKEN_BY_TIMER_ONLY) {
                 self.run_held();
             }
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.no_wake_allowed(Instant::now());
         }
+    }
+
+    /// Whether the uploader's check of a held cut is to come (M3.8,
+    /// step 5): the upload driver says so while it can run a check, and
+    /// says not once it rests for good. Kept in memory only, and false
+    /// at each start until the driver says so. Told it is not, the
+    /// writes held by the bound are tried again: with eviction not
+    /// allowed they go past the bound (`evict.rs`, `BoundCheck::NoCheck`).
+    pub fn uploader_check_pending(&mut self, pending: bool) {
+        if let Some(cache) = &mut self.cache {
+            cache.check_pending = pending;
+        }
+        if !pending
+            && self.unpending_reruns_held()
+            && !self.mutants.has(super::Mutants::HELD_WOKEN_BY_TIMER_ONLY)
+        {
+            self.run_held();
+        }
+    }
+
+    /// Whether the uploader's check is to come, as the driver last said;
+    /// `None` for a `complete` volume.
+    pub fn cache_check_pending(&self) -> Option<bool> {
+        self.cache.as_ref().map(|cache| cache.check_pending)
     }
 
     /// Whether a `cache` volume's eviction may go on; `None` for a
@@ -1243,7 +1874,14 @@ impl<D: Dir> InPlace<D> {
                 });
             }
         }
-        self.begin_fetches(absent);
+        // The channel's read asks for its own blocks only: no read-ahead.
+        let own = if self.mutants.has(Mutants::CACHE_CHANNEL_AHEAD) {
+            // The defect: none of its blocks is its own.
+            Vec::new()
+        } else {
+            vec![(first, first + count)]
+        };
+        self.begin_fetches(absent, &own);
         Ok(true)
     }
 
@@ -1315,6 +1953,9 @@ impl<D: Dir> InPlace<D> {
                 past_bound: evicted.past_bound,
                 evicted: evicted.evicted,
                 passes: evicted.passes,
+                scrub: cache.scrub,
+                ahead_bytes: cache.ahead.saturating_mul(BLOCK_SIZE),
+                ahead_cap: cache.ahead_cap,
                 ..cache.figures
             }
         })

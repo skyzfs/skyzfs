@@ -38,8 +38,9 @@
 #    taken down (CUT_S3_DOWN), and a writer writes UNDER_WRITE_FACTOR x M
 #    in 4 MiB files rewritten in turn (UNDER_FILES of them, so the pool
 #    does not fill), and goes on, a `zpool sync` and a status after each
-#    file, until the status says the volume went past its bound
-#    (cache_overshoot_max above 0 or cache_past_bound 1 or more), or
+#    file, until the status says the volume went past its bound by the
+#    count (cache_overshoot_max above 0: what the count's pin needs; a
+#    cache_past_bound with no overshoot is not that), or
 #    UNDER_PAST_S after the store went down (then work.tsv says `past
 #    no` and the count's pin is the rig's ERROR): ZFS uses again the
 #    blocks it freed, so 2 x M written is not M of the image (run
@@ -82,8 +83,10 @@
 #   where the writer ended with the store down, `back N` where it was
 #   brought back N s into the work; past: yes where the status said the
 #   volume went past its bound, no where UNDER_PAST_S came first, - where
-#   the writer did not get to ask; files: the files written, of
-#   live_files rewritten in turn), work-status.txt (the figures of the
+#   the writer did not get to ask; past_s: the second, from the store's
+#   going down, at which the status said past, - where it did not;
+#   checks: the statuses the writer read from BYTES on; files: the files
+#   written, of live_files rewritten in turn), work-status.txt (the figures of the
 #   last status the writer read), work.log, store.tsv (down or up and
 #   the course's second, one a line) and store.log, status-work.txt,
 #   pool-status.txt, end-status.txt (the drain);
@@ -290,18 +293,20 @@ under_store() {
     esac
     printf '%s\t%s\n' "$1" "$SECONDS" >> "$CDIR/store.tsv"
 }
-# Whether the status says the volume went past its bound: cache_overshoot_max
-# above 0 or cache_past_bound 1 or more. The figures it read in
-# work-status.txt; 1 where the status could not be read.
+# Whether the status says the volume went past its bound by the count:
+# cache_overshoot_max above 0, the condition of the count's pin
+# (cache_under_check.py's judge_count). cache_past_bound alone is not:
+# the fallback can be entered with the count back under the bound, and a
+# writer stopped there leaves the count's pin an ERROR. The figures it
+# read in work-status.txt; 1 where the status could not be read.
 under_past() {
-    local st over n
+    local st over
     st=$(timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || return 1
     over=$(sed -n 's/^cache_overshoot_max //p' <<< "$st" | head -n 1)
-    n=$(sed -n 's/^cache_past_bound //p' <<< "$st" | head -n 1)
     grep -E '^(cache_used_(image|copies|state)|cache_bound|cache_overshoot(_max)?|cache_past_bound) ' <<< "$st" \
         | tr '\n' ' ' > "$CDIR/work-status.txt"
-    [[ $over =~ ^[0-9]+$ && $n =~ ^[0-9]+$ ]] || return 1
-    [ "$over" -gt 0 ] || [ "$n" -ge 1 ]
+    [[ $over =~ ^[0-9]+$ ]] || return 1
+    [ "$over" -gt 0 ]
 }
 # BYTES: object storage taken down, then a writer on the pool that writes
 # at least BYTES, in 4 MiB files rewritten in turn and a sync every
@@ -318,12 +323,13 @@ under_past() {
 under_work() {
     local want=$1 t0 deadline past_until how=yes rc=0 store=down
     [ "$UNDER_PAST_S" -lt "$UNDER_WORK_S" ] || rig_error "UNDER_PAST_S $UNDER_PAST_S is not under UNDER_WORK_S $UNDER_WORK_S"
-    rm -f "$CDIR/work-written.txt" "$CDIR/work-files.txt" "$CDIR/work-past.txt" "$CDIR/work-status.txt"
+    rm -f "$CDIR/work-written.txt" "$CDIR/work-files.txt" "$CDIR/work-past.txt" "$CDIR/work-status.txt" \
+        "$CDIR/work-past-s.txt" "$CDIR/work-checks.txt"
     under_store down
     t0=$SECONDS
     deadline=$((t0 + UNDER_WORK_S))
     past_until=$((t0 + UNDER_PAST_S))
-    ( w=0; k=0
+    ( w=0; k=0; checks=0
       while :; do
           k=$((k + 1))
           dd if=/dev/urandom of="$MNT/u$((k % UNDER_FILES))" bs=64K count=64 status=none || exit 3
@@ -335,7 +341,8 @@ under_work() {
               continue
           fi
           zpool sync "$POOL" || exit 4
-          if under_past; then echo yes > "$CDIR/work-past.txt"; break; fi
+          checks=$((checks + 1)); echo "$checks" > "$CDIR/work-checks.txt"
+          if under_past; then echo yes > "$CDIR/work-past.txt"; echo $((SECONDS - t0)) > "$CDIR/work-past-s.txt"; break; fi
           if [ "$SECONDS" -ge "$past_until" ]; then echo no > "$CDIR/work-past.txt"; break; fi
       done
       zpool sync "$POOL" || exit 4 ) > "$CDIR/work.log" 2>&1 &
@@ -350,9 +357,10 @@ under_work() {
         sleep 0.25
     done
     if kill -0 "$WRITER" 2>/dev/null; then how=limit; else wait "$WRITER" || rc=$?; fi
-    printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\nfiles\t%s\nlive_files\t%s\n' \
+    printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\n' \
         "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$store" \
-        "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo -)" "$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)" \
+        "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo -)" "$(cat "$CDIR/work-past-s.txt" 2>/dev/null || echo -)" \
+        "$(cat "$CDIR/work-checks.txt" 2>/dev/null || echo 0)" "$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)" \
         "$UNDER_FILES" > "$CDIR/work.tsv"
     if [ "$how" = limit ]; then
         kill -9 "$WRITER" 2>/dev/null

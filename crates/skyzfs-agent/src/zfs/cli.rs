@@ -52,6 +52,12 @@
 //!   one (S1).
 //! - [`Zfs::assist`]: `zfs set skyzfs:assist=V POOL`, then `zpool sync
 //!   POOL`.
+//! - [`Zfs::imported`]: `zpool list -H -p -o name,guid`, then for each
+//!   pool it lists the two reads of [`Zfs::layout`], whose trees give
+//!   every vdev's name and GUID. A pool whose status says it is not
+//!   there (and `zpool list` agrees) was exported between, and is left
+//!   out. Each read within a read's limit; one past it, or that fails,
+//!   fails the call.
 //!
 //! Every command runs in the locale `C`, so that its messages can be
 //! read; `no such pool` gives [`ZfsError::NoPool`], `dataset does not
@@ -190,8 +196,9 @@
 //!   on a snapshot only the properties set on the snapshot itself
 //!   (`dsl_prop_get_ds` reads any other through the dataset's directory).
 //!   Only those set locally are carried, not received ones.
-//! - `skyzfs:assist`, the agent's own ([`ASSIST_PROPERTY`]), is left out,
-//!   and so are `filesystem_count` and `snapshot_count`, which libzfs
+//! - `skyzfs:assist` and `skyzfs:scrubbed`, the agent's own
+//!   ([`ASSIST_PROPERTY`], [`SCRUBBED`]), are left out, and so are
+//!   `filesystem_count` and `snapshot_count`, which libzfs
 //!   calls local though they are counters, and which no read alone
 //!   fetches ([`COUNTERS`]).
 //! - A dataset that (2) or (3) names and (1) did not list was created
@@ -363,8 +370,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{
-    Dataset, Held, Layout, PoolState, Props, Snap, Vdev, VdevKind, Zfs, ZfsError, ASSIST_PROPERTY,
-    COUNTERS,
+    Barred, Dataset, Held, Imported, Layout, PoolState, Props, Snap, Vdev, VdevKind, VdevSeen, Zfs,
+    ZfsError, ASSIST_PROPERTY, COUNTERS, SCRUBBED,
 };
 use crate::host::{Host, Node, Output};
 use crate::manifest::Kind;
@@ -1759,6 +1766,126 @@ impl<H: Host> Zfs for ZfsCli<H> {
         let path = state_path(pool)?;
         read_state(&mut self.host, &path)
     }
+
+    /// `zpool WORD ARGS...`, within the limit of a change: a scrub, as
+    /// the others, returns once it has begun (without `-w`), and each
+    /// waits for its own sync task.
+    fn barred(&mut self, command: Barred, args: &[String]) -> Result<(), ZfsError> {
+        let mut words = vec![command.word()];
+        words.extend(args.iter().map(String::as_str));
+        let output = self.exec("zpool", &words, &[], self.change_limit())?;
+        if output.code == Some(0) {
+            return Ok(());
+        }
+        Err(failure("zpool", &words, &output, false))
+    }
+
+    /// From `zpool status -P POOL`, the command [`Zfs::layout`] reads
+    /// first: `scrub in progress` on its `scan:` line (recorded: a scrub
+    /// under way, paused, cancelled).
+    fn scrubbing(&mut self, pool: &str) -> Result<bool, ZfsError> {
+        Ok(self.status(pool, false)?.scrubbing)
+    }
+
+    /// `zfs get -H -p -s local -o value NAME POOL`: nothing where the
+    /// property is not set locally on the pool's root.
+    fn local(&mut self, pool: &str, name: &str) -> Result<Option<String>, ZfsError> {
+        let args = ["get", "-H", "-p", "-s", "local", "-o", "value", name, pool];
+        let out = self.zfs(&args, self.read_limit(), false, pool)?;
+        let value = out.strip_suffix('\n').unwrap_or(&out);
+        Ok((!value.is_empty()).then(|| value.to_string()))
+    }
+
+    fn set_local(&mut self, pool: &str, name: &str, value: Option<&str>) -> Result<(), ZfsError> {
+        match value {
+            Some(value) => {
+                let set = format!("{name}={value}");
+                self.zfs(&["set", &set, pool], self.change_limit(), false, pool)?;
+            }
+            None => {
+                self.zfs(&["inherit", name, pool], self.change_limit(), false, pool)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn imported(&mut self) -> Result<Vec<Imported>, ZfsError> {
+        let args = ["list", "-H", "-p", "-o", "name,guid"];
+        let output = self.exec("zpool", &args, &[], self.read_limit())?;
+        if output.code != Some(0) {
+            // Not a pool's error: no pool is named.
+            return Err(match failure("zpool", &args, &output, false) {
+                ZfsError::NoPool(said) => ZfsError::Other(format!("{said}: no such pool")),
+                e => e,
+            });
+        }
+        let text = String::from_utf8(output.stdout).map_err(|_| {
+            ZfsError::Other(format!(
+                "{}: its output is not UTF-8",
+                command("zpool", &args)
+            ))
+        })?;
+        let listed = parse_pools(&text)
+            .map_err(|why| ZfsError::Other(format!("{}: {why}", command("zpool", &args))))?;
+        let mut pools = Vec::with_capacity(listed.len());
+        for (name, guid) in listed {
+            let read = match self.status(&name, false) {
+                Ok(named) => self.status(&name, true).map(|guided| (named, guided)),
+                Err(e) => Err(e),
+            };
+            let (named, guided) = match read {
+                Ok(both) => both,
+                Err(ZfsError::NoPool(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if !named.same_shape(&guided) {
+                return Err(ZfsError::Other(format!(
+                    "zpool status: the vdevs of `{name}` changed between two reads"
+                )));
+            }
+            let mut vdevs = Vec::new();
+            for ((_, named), (_, guided)) in named.classes.iter().zip(&guided.classes) {
+                seen_vdevs(named, guided, &mut vdevs)?;
+            }
+            pools.push(Imported { name, guid, vdevs });
+        }
+        Ok(pools)
+    }
+}
+
+/// `zpool list -H -p -o name,guid`'s text: each pool's name and GUID.
+pub(crate) fn parse_pools(text: &str) -> Result<Vec<(String, u64)>, String> {
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (name, guid) = line
+                .split_once('\t')
+                .ok_or_else(|| format!("a line that is not NAME<tab>GUID: `{line}`"))?;
+            let guid = parse_guid(guid.trim())
+                .ok_or_else(|| format!("a GUID that is not a number: `{line}`"))?;
+            Ok((name.to_string(), guid))
+        })
+        .collect()
+}
+
+/// Each vdev of the `-P` tree `named`, depth first, with its GUID from
+/// the `-g` tree `guided` in the same place ([`Zfs::imported`]).
+fn seen_vdevs(
+    named: &[Entry],
+    guided: &[Entry],
+    vdevs: &mut Vec<VdevSeen>,
+) -> Result<(), ZfsError> {
+    for (n, g) in named.iter().zip(guided) {
+        let guid = parse_guid(&g.name).ok_or_else(|| {
+            ZfsError::Other(format!("zpool status -g: `{}` is not a GUID", g.name))
+        })?;
+        vdevs.push(VdevSeen {
+            name: n.name.clone(),
+            guid,
+        });
+        seen_vdevs(&n.children, &g.children, vdevs)?;
+    }
+    Ok(())
 }
 
 /// The file of `pool`'s state as the kernel keeps it.
@@ -1877,6 +2004,8 @@ pub(crate) struct Status {
     pub(crate) busy: Option<String>,
     /// The `remove:` line, under way or done.
     pub(crate) removed: Option<String>,
+    /// A scrub under way: `scrub in progress` on a `scan:` line.
+    pub(crate) scrubbing: bool,
 }
 
 impl Status {
@@ -1921,12 +2050,14 @@ pub(crate) fn parse_status(text: &str, pool: &str) -> Result<Status, String> {
     let mut named = None;
     let mut busy = None;
     let mut removed = None;
+    let mut scrubbing = false;
     for line in lines.by_ref() {
         let trimmed = line.trim_start();
         if let Some(name) = trimmed.strip_prefix("pool:") {
             named = Some(name.trim().to_string());
         } else if let Some(scan) = trimmed.strip_prefix("scan:") {
             let scan = scan.trim();
+            scrubbing |= scan.starts_with("scrub in progress");
             if scan.contains("in progress")
                 && (scan.contains("resilver") || scan.contains("rebuild"))
             {
@@ -2008,6 +2139,7 @@ pub(crate) fn parse_status(text: &str, pool: &str) -> Result<Status, String> {
         classes,
         busy,
         removed,
+        scrubbing,
     })
 }
 
@@ -2100,7 +2232,7 @@ pub const VALUE_MOST: usize = 8191;
 /// Whether the manifest carries a property that `zfs get -s local`
 /// lists: not the agent's own (it is not the pool's), not a counter.
 fn carried(property: &str) -> bool {
-    property != ASSIST_PROPERTY && !COUNTERS.contains(&property)
+    property != ASSIST_PROPERTY && property != SCRUBBED && !COUNTERS.contains(&property)
 }
 
 /// The columns of `zfs get` that list the local properties.

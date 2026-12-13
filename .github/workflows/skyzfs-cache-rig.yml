@@ -59,8 +59,9 @@ name: skyzfs-cache-rig
 # lengths and the reserve the floor) are required: a daemon from before
 # step 2 (daemon_ref) fails them.
 #
-# The courses cfull, cfullb and cfullu (M3.8 step 3, by name only until
-# step 4; tests/kernel/cache-full-record.sh, judged by
+# The courses cfull, cfullb and cfullu (M3.8 step 3; in the default list
+# since step 4's eviction and ENOSPC latch, #248;
+# tests/kernel/cache-full-record.sh, judged by
 # tests/kernel/cache_full_check.py): the volume's image on a small ext4
 # filled to the brim, a complete volume, a bounded clone and an
 # unbounded one. The free-space hold, then ENOSPC from a direct write,
@@ -70,6 +71,114 @@ name: skyzfs-cache-rig
 # cfull also runs the agent (bins/skyzfs-agent, built from the daemon's
 # source) on this node with zfs_deadman_failmode continue and panic and
 # with kernel.hung_task_panic 1, each refused, and as it wants it.
+#
+# The course cevict and its control cevictne (M3.8, by
+# name only until it has run stable; tests/kernel/cache-evict-record.sh,
+# judged by tests/kernel/cache_evict_check.py): a cache volume with a
+# bound a little above the least the node allows (zfs_dirty_data_max
+# lowered, as cunder), MinIO up, a writer of three times the bound in
+# 4 MiB files rewritten in turn, then every file read back and the pool
+# scrubbed. Eviction must keep used at or under the bound at every poll,
+# the since-cut regions within the share, the fallback never entered,
+# and the image's passes down to 90 % of the share. The control serves
+# with `serve --plant no-evict` (test hooks; WAITING while the daemon
+# offers no such plant), and must be caught; its serve 2, which takes
+# the device over at the bound with no plant, must lift the hold
+# (takeover_lifts, #257: writes past the bound, none held). cache_evicted and
+# cache_passes wait while the daemon's status has no such key. In cevict
+# (no plant, uploads committing) the bound holds no write, so a write
+# held by the bound and the plant no-wake belong to the later course
+# chold (uploads stopped); in cevictne the plant evicts nothing, the
+# bound holds the writer, and serve 2 takes that hold over.
+#
+# The courses chold and cfloor and their controls (M3.8, by name only
+# until they have run stable; tests/kernel/cache-hold-record.sh, judged
+# by tests/kernel/cache_hold_check.py). chold: the hold with eviction
+# not allowed (design note item 5.1). A cache volume of 1536 MiB at the
+# least bound plus two copies' terms; serve 1 fills and commits the image
+# to 85 % of the share; serve 2 (with the course's plant) takes the
+# device over with MinIO up, so its uploader holds the lease and a check
+# is to come; MinIO is stopped and a writer writes new files until the
+# image is over the bound: a write held by the bound
+# (cache_writes_held_max; a pass with none held and nothing failed is
+# ERROR, and names cache_past_bound where the writes went past the bound
+# instead), MinIO back 2 s after the first held write, every held write
+# let go within 200 ms of the first status that says eviction allowed,
+# the hold no longer than the outage and 15 s (30 s on arm64), used back
+# at the bound with none held within that, every file read back.
+# Rewrites into present blocks never hold (they allocate nothing), so
+# the case needs new blocks. choldhe (`serve --plant hold-error`) is
+# caught by the writer's error or the volume's failure, and is ERROR
+# only where no write was held and nothing failed; choldnw (`--plant
+# no-wake`) is caught by wake on a pass that held.
+# cfloor: the bound at the least, MinIO stopped 12 s (24 s on arm64), a
+# writer as fast as it can: the fallback entered during the outage
+# (cache_past_bound), the overshoot under its most, the since-cut
+# regions never falling while nothing commits, and used back at the
+# bound within 15 s (30 s on arm64) of MinIO's return; cfloornf
+# (`--plant no-fallback`, the bound under the floor) must be caught.
+#
+# The course ckevict (M3.8, by name only until it has run stable;
+# tests/kernel/cache-kevict-record.sh, judged by
+# tests/kernel/cache_kevict_check.py): a cache volume with a bound a
+# little above the least the node allows (zfs_dirty_data_max lowered, as
+# cunder), on a base that is not zeros (the seed's free blocks hold zpool
+# initialize's pattern, its zero chunks are filled). Then for each point
+# of an eviction (mark, page, sync, punch) serve is armed with its own
+# hook (`serve --kill-at-evict POINT:1`, test hooks), its device read
+# whole so that every block is present, a cut made with MinIO stopped,
+# the device read whole by O_DIRECT as the round's record, and MinIO
+# started again: the uploader's check allows eviction, a pass begins and
+# the hook kills serve. Served again, the device is read whole: every
+# block the record's, none zeros where the record has data,
+# the present map's figures consistent, the restart evicting again. The
+# pool imported read-only then reads its files back. The control serves
+# with `--plant punch-first` (a punch before the map's pages) and must be
+# CAUGHT: the restart reads zeros.
+#
+# The course cbar (M3.8 steps 6 and 6b, by name only until it has run
+# stable; tests/kernel/cache-bar-record.sh, judged by
+# tests/kernel/cache_bar_check.py): a cache volume held at its bound as
+# cevictne holds it (`serve --plant no-evict`); a person's `zpool scrub`
+# through the agent (`skyzfs-agent zpool ... -- scrub POOL`) must be
+# refused with exit 13 and the reason, and no scrub begun. Serve 2 (no
+# plant) takes the device over and lets the writes go; the same command
+# then tells the daemon `scrub running=yes` and scrubs: its misses are
+# passed through (cache_scrub 1, cache_passed rising, cache_filled
+# still), every block checked; with no `yes` again the pass-through ends
+# 90 s on (cache_scrub_expired 1, serve's line; the status may say it up
+# to 20 s late). The control, a scrub issued directly and not told, must
+# be CAUGHT: its misses are stored. The keys of status v26 (#264) wait
+# while the daemon's status has none.
+# The course chtags and its control chtagsc (M3.8 item 5, by name only
+# until they have run stable; tests/kernel/cache-tags-record.sh, judged by
+# tests/kernel/cache_tags_check.py): writes held by the bound (serve 2
+# takes the lease, MinIO is stopped, then the pool is imported, so that
+# eviction is not allowed and a check is to come) with ZFS taken to more
+# writes outstanding than the device's depth (zfs_vdev_async_write_max
+# and min_active 1000), and a reader of present blocks meanwhile. The pin:
+# at the depth the daemon sizes (256), no read takes 2 s and no 2 s pass
+# with no read ending while writes are held. Whether ZFS had more writes
+# outstanding than the depth is said (`reached`, INFO when not), not
+# forced. chtagsc (`serve --depth 1`: one held write takes the only
+# tag) must be caught, and is the rig's
+# ERROR where its held writes never took every tag. Postgres under tpcb
+# is not here: that leg is in G2's exit run.
+#
+# The course cstart and its control cstartc (M3.8, #267's start check, by
+# name only until they have run stable; tests/kernel/cache-start-record.sh,
+# judged by tests/kernel/cache_start_check.py): a bounded cache volume
+# restarted with no cut held, three times. With MinIO up eviction must be
+# allowed and a whole read of the device met by passes that evict; with
+# MinIO stopped from the start eviction stays not_told, and is allowed once
+# MinIO is back; after node B commits onto head the restart must say
+# no_descent with the reason "no cut held". cstartc serves the restarts
+# with `--plant no-start-check` and must be CAUGHT by each of those pins.
+# A last restart with MinIO stopped writes twice its share to the device:
+# with no lease there is no check to come, and what the daemon did with
+# those writes is recorded (w_no_lease, INFO), not judged.
+# chtags, chtagsc, cevictne's take-over and ckevict's armed serves restart
+# with no cut as well and serve with that plant where the daemon offers it.
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
@@ -85,7 +194,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder, and by name cfull cfullb cfullu. Empty: the ten"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne cbar cstart cstartc ckevict"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -161,6 +270,18 @@ jobs:
       - run: bash tests/kernel/test_cache_under_record.sh
       - run: python3 tests/kernel/test_cache_full_check.py -v
       - run: bash tests/kernel/test_cache_full_record.sh
+      - run: python3 tests/kernel/test_cache_hold_check.py -v
+      - run: bash tests/kernel/test_cache_hold_record.sh
+      - run: python3 tests/kernel/test_cache_evict_check.py -v
+      - run: bash tests/kernel/test_cache_evict_record.sh
+      - run: python3 tests/kernel/test_cache_kevict_check.py -v
+      - run: bash tests/kernel/test_cache_kevict_record.sh
+      - run: python3 tests/kernel/test_cache_bar_check.py -v
+      - run: bash tests/kernel/test_cache_bar_record.sh
+      - run: python3 tests/kernel/test_cache_tags_check.py -v
+      - run: bash tests/kernel/test_cache_tags_record.sh
+      - run: python3 tests/kernel/test_cache_start_check.py -v
+      - run: bash tests/kernel/test_cache_start_record.sh
 
   plan:
     name: which jobs
@@ -258,7 +379,7 @@ jobs:
           RECORDINGS: ${{ inputs.recordings || '' }}
           DAEMON_REF: ${{ inputs.daemon_ref || '' }}
         run: |
-          read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder}"
+          read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu}"
           # A daemon built from daemon_ref may be older than clone: only then
           # may the clone courses say WAITING (the review of #219, D2).
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \

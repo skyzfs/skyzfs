@@ -34,6 +34,14 @@
 //! - [`Ops::add_log`]: `zpool add POOL log DEVICE`, without `-f`: a
 //!   device that holds a label or a file system is refused by ZFS, and
 //!   a person decides.
+//! - [`Ops::status`]: no command; the clone's
+//!   daemon's status file ([`crate::hold::STATUS`]) in the volume's
+//!   directory under the run directory
+//!   ([`skyzfs_control::volume_run_dir`] of `WORK/vol`), read as the
+//!   agent reads its own volume's ([`crate::hold::read`]), just before
+//!   `zpool add`, which is barred while a write is held (M3.8, step 6).
+//!   The undo's `zpool labelclear` is not barred: it is not among the
+//!   commands of M3.8a, and it takes no imported pool's config lock.
 //! - [`Ops::inherit`]: `zfs inherit -S PROP DATASET`, back to a value
 //!   received with a send, or else inherited or the default (design
 //!   §5.4). Plain `zfs inherit` would hide a received value, and it
@@ -1476,6 +1484,10 @@ impl<H: Host> Ops for System<H> {
         self.must("zpool", &args, limit).map(drop)
     }
 
+    fn status(&mut self) -> io::Result<Option<crate::hold::Shown>> {
+        System::status(self)
+    }
+
     fn add_log(&mut self, pool: &str, device: &str) -> Result<(), Error> {
         let limit = self.change_limit();
         self.must("zpool", &["add", pool, "log", device], limit)
@@ -1859,6 +1871,19 @@ impl<H: Host> System<H> {
         pids.into_iter()
             .filter(|pid| fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| serves(&c, &vol)))
             .collect()
+    }
+
+    /// The status of the work directory's volume's daemon
+    /// ([`crate::hold::STATUS`] in the volume's directory under the run
+    /// directory, [`skyzfs_control::volume_run_dir`]): none where the
+    /// volume's directory is not there (no daemon serves it).
+    fn status(&mut self) -> io::Result<Option<crate::hold::Shown>> {
+        let dir = match skyzfs_control::volume_run_dir(&self.setup.run_dir, &self.setup.volume()) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        crate::hold::read(&mut self.host, &dir.join(crate::hold::STATUS))
     }
 
     /// Whether a process holds the lock of the work directory's volume.
@@ -3354,6 +3379,61 @@ mod tests {
             work: PathBuf::from("/w"),
         };
         System::new(host, setup, Limits::default(), None, Box::new(|_| {}))
+    }
+
+    /// The clone's daemon's status (M3.8, step 6) is read beside its
+    /// socket, in the volume's directory under the run directory: none
+    /// where the clone's volume is not made yet or there is no file, the
+    /// holds where there is, an error where the file is not a status
+    /// (review of #258: never called by a test before). Mutants: the
+    /// status read under the work directory and not its volume; a file
+    /// that is not a status taken for none.
+    #[test]
+    fn the_clones_status_is_read_beside_its_socket() {
+        let d = tempfile::tempdir().expect("dir");
+        let work = d.path().join("work");
+        let run_dir = d.path().join("run");
+        let setup = |host| {
+            let mut system = quiet(host);
+            system.setup.work = work.clone();
+            system.setup.run_dir = run_dir.clone();
+            system
+        };
+        // No volume yet: no daemon serves it.
+        let mut system = setup(crate::host::fake::Fake::default());
+        assert!(matches!(System::status(&mut system), Ok(None)));
+        fs::create_dir_all(work.join("vol")).expect("vol");
+        let status = skyzfs_control::volume_run_dir(&run_dir, &work.join("vol"))
+            .expect("the volume's run directory")
+            .join(crate::hold::STATUS);
+        // No file.
+        let mut system = setup(crate::host::fake::Fake::default());
+        assert!(matches!(System::status(&mut system), Ok(None)));
+        // Four writes held by free space, the oldest 61 s.
+        let mut bytes = vec![0u8; 1704];
+        bytes[..8].copy_from_slice(b"SKYZST26");
+        bytes[1472] = 1;
+        bytes[1568] = 2;
+        bytes[1576] = 4;
+        bytes[1592..1600].copy_from_slice(&61_000u64.to_le_bytes());
+        let mut host = crate::host::fake::Fake::default();
+        host.files.insert(status.clone(), bytes);
+        let mut system = setup(host);
+        let shown = System::status(&mut system)
+            .expect("read")
+            .expect("a status");
+        assert!(shown.cache);
+        let held = shown.held.expect("a hold");
+        assert_eq!(
+            (held.writes, held.oldest_ms, held.hold),
+            (4, 61_000, crate::hold::Hold::FreeSpace)
+        );
+        // Not a status.
+        let mut host = crate::host::fake::Fake::default();
+        host.files.insert(status, b"not a status".to_vec());
+        let mut system = setup(host);
+        let e = System::status(&mut system).expect_err("not a status");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

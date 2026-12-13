@@ -144,8 +144,8 @@ use skyzfs_blk::Buf;
 use skyzfs_local::inplace::{BaseChange, CommittedCut, CutSlice, PendingCut};
 use skyzfs_upload::publish::{Found, Progress, Request, Snapshot};
 use skyzfs_upload::{
-    Answer, Control, EngineRemote, Landed, Local, Observed, Queued, Released, Remote, RemoteError,
-    Retired, Token, Uploadable,
+    Answer, CacheBase, Control, EngineRemote, Landed, Local, Observed, Queued, Released, Remote,
+    RemoteError, Retired, Token, Uploadable,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -176,6 +176,14 @@ pub fn sigkill() -> Die {
 /// [`sigkill`], one line on standard error, then SIGKILL.
 pub fn evict_sigkill() -> skyzfs_local::inplace::EvictDie {
     Box::new(|reached: &str| killed("--kill-at-evict", reached))
+}
+
+/// The daemon's hook of `rebase --kill-at-rebase STEP` (M3.8 Q8), right
+/// after the discard's step named `reached` (`skyzfs_local`'s
+/// `inplace::rebase::Step`): as [`sigkill`], one line on standard
+/// error, then SIGKILL.
+pub fn rebase_killed(reached: &str) -> ! {
+    killed("--kill-at-rebase", reached)
 }
 
 /// Say on standard error that `hook` killed the daemon at `reached`,
@@ -672,8 +680,16 @@ impl<L: Local> Local for KillLocal<L> {
         self.inner.change_base(change).await
     }
 
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        self.inner.base_recorded().await
+    }
+
     async fn allow_eviction(&mut self, allowed: bool) {
         self.inner.allow_eviction(allowed).await
+    }
+
+    async fn check_pending(&mut self, pending: bool) {
+        self.inner.check_pending(pending).await
     }
 }
 
@@ -1068,8 +1084,16 @@ impl<L: Local> Local for BaseLocal<L> {
         Ok(())
     }
 
+    async fn base_recorded(&mut self) -> Option<CacheBase> {
+        self.inner.base_recorded().await
+    }
+
     async fn allow_eviction(&mut self, allowed: bool) {
         self.inner.allow_eviction(allowed).await
+    }
+
+    async fn check_pending(&mut self, pending: bool) {
+        self.inner.check_pending(pending).await
     }
 }
 

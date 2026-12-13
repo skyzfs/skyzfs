@@ -311,10 +311,18 @@ is "the writer goes on past its bytes until the status says past the bound" \
 is "... with the figures of the status it read last" "$(cat "$T/wk/u/work-status.txt")" \
     "cache_bound 9 cache_overshoot 4096 cache_overshoot_max 4096 cache_past_bound 0 "
 is "... and work.tsv says the files of how many in turn" "$(work_key live_files)" 16
-# A status with cache_past_bound 1 and no overshoot (the count went over
-# and came back) is past too.
-is "a status with cache_past_bound 1 and no overshoot is past" \
-    "$(work_with 0 30 60 0 bound > /dev/null; work_key past) $(work_key files)" "yes 2"
+is "... and the status read that said past (the fourth from the bytes on), and its second" \
+    "$(work_key checks) $(work_key past_s | grep -cE '^[0-9]+$')" "4 1"
+# A status with cache_past_bound 1 and no overshoot is not past: the
+# count's pin needs cache_overshoot_max above 0, and a writer stopped
+# there leaves it an ERROR. The writer goes on to UNDER_PAST_S (2 s,
+# files of 0.2 s) and says past no.
+bound_course() { # [WSCRIPT]
+    WSCRIPT=$1 work_with 0.2 30 6 0 bound 2 > /dev/null
+    printf '%s %s %s' "$(work_key past)" "$(work_key past_s)" "$(( $(work_key checks) > 1 ))"
+}
+is "a status with cache_past_bound 1 and no overshoot is not past: the writer asks on to UNDER_PAST_S" \
+    "$(bound_course)" "no - 1"
 # The status never past: the writer stops asking at UNDER_PAST_S (2 s,
 # files of 0.2 s), ends 0 before UNDER_WORK_S (6 s), and work.tsv says
 # past no: no verdict, no error of the course; the count's pin is the
@@ -333,6 +341,10 @@ is "UNDER_PAST_S under UNDER_WORK_S, or the course's own error" \
 sed 's/^          if under_past; then echo yes/          if true; then echo yes/' "$SCRIPT" > "$T/early.sh"
 is "planted: a writer that stops at its bytes is caught" \
     "$(grep -c 'if true; then echo yes' "$T/early.sh") $([ "$(past_course "$T/early.sh")" = "yes 5 $((5 << 22)) yes 0" ] && echo missed || echo caught)" \
+    "1 caught"
+sed 's/^    \[ "\$over" -gt 0 \]$/    [ "$over" -gt 0 ] || [ "$(sed -n "s\/^cache_past_bound \/\/p" <<< "$st")" -ge 1 ]/' "$SCRIPT" > "$T/pastbound.sh"
+is "planted: a writer that stops on cache_past_bound with no overshoot is caught" \
+    "$(grep -c 'cache_past_bound /' "$T/pastbound.sh") $([ "$(bound_course "$T/pastbound.sh")" = "no - 1" ] && echo missed || echo caught)" \
     "1 caught"
 sed '/^          if \[ "\$SECONDS" -ge "\$past_until" \]/d' "$SCRIPT" > "$T/nodeadline.sh"
 is "planted: a writer that asks until UNDER_WORK_S is caught" \

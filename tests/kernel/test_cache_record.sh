@@ -275,4 +275,31 @@ is "the check knows the same courses and points" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(" ".join(f"{k}={v}" for k, v in c.COURSES.items()))' "$HERE")" \
     "cput=put:1 cpend=pending:1 cswap=swap:1 cadv=advance:1 ckill=kill cnodesc=none"
 
+# The start check's plant (#267): offered where the daemon's help names it
+# among --plant's words, its option and word then in START_PLANT and the
+# file; not offered by a daemon from before #267; a help that fails is the
+# rig's error. The usages are the daemon's before and at #267's head.
+mkdir -p "$T/sp"
+printf '%s\n' 'usage: skyzfsd serve ...' '                 [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]' > "$T/sp/help-267"
+printf '%s\n' 'usage: skyzfsd serve ...' '                 [--plant hold-error|no-fallback|no-evict|no-wake|punch-first]' > "$T/sp/help-old"
+printf '%s\n' 'usage: skyzfsd serve ...' '                 [--plant hold-error|no-no-start-check|no-start-checks]' > "$T/sp/help-elsewhere"
+for v in 267 old elsewhere fails; do
+    if [ "$v" = fails ]; then printf '#!/bin/sh\necho broken >&2; exit 3\n' > "$T/sp/skyzfsd-$v"
+    else printf '#!/bin/sh\ncat %s\n' "$T/sp/help-$v" > "$T/sp/skyzfsd-$v"; fi
+    chmod +x "$T/sp/skyzfsd-$v"
+    ( RECS=""; CACHE_NAMED=""; UPLOAD=1
+      # shellcheck source=tests/kernel/cache-record.sh
+      . "$SCRIPT"
+      rig_error() { echo "rig_error $*"; exit 2; }
+      CDIR=$T/sp; SKYZFSD=$T/sp/skyzfsd-$v; START_PLANT=(stale)
+      cache_start_plant "plant-$v.txt"
+      echo "${#START_PLANT[@]} ${START_PLANT[*]}|$(cat "$CDIR/plant-$v.txt")" ) > "$T/sp/got-$v" 2>&1
+done
+is "the start check's plant offered (#267): its option and word, and the file says it" "$(cat "$T/sp/got-267")" "2 --plant no-start-check|no-start-check"
+is "... not offered by a daemon from before #267: none, and the file says so" "$(cat "$T/sp/got-old")" "0 |not offered"
+is "... not taken from a longer word that holds it" "$(cat "$T/sp/got-elsewhere")" "0 |not offered"
+is "... a help that fails is the rig's error" "$(head -c 22 "$T/sp/got-fails")" "rig_error skyzfsd help"
+is "the plant's word is the check's" "$(sed -n 's/^CACHE_START_PLANT=//p' "$SCRIPT")" \
+    "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_start_check as c; print(c.PLANT)' "$HERE")"
+
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

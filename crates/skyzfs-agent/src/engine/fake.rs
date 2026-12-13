@@ -38,11 +38,12 @@ use std::time::Duration;
 use skyzfs_control::{Code, CutsReply, Publish as PublishRequest, Reply, Request, SnapReply};
 
 use super::{Clock, Daemon, Noted};
+use crate::hold::Shown;
 use crate::manifest::{self, Kind, Manifest};
 use crate::record::{self, Keep, Loaded, Record, SaveError};
 use crate::zfs::{
-    Dataset, Held, Layout, PoolState, Program, Props, Snap as SnapRead, Vdev, VdevKind, Zfs,
-    ZfsError, HOLD_TAG,
+    Barred, Dataset, Held, Imported, Layout, PoolState, Program, Props, Snap as SnapRead, Vdev,
+    VdevKind, VdevSeen, Zfs, ZfsError, HOLD_TAG,
 };
 
 /// The pool's name.
@@ -51,6 +52,11 @@ pub const POOL: &str = "tank";
 pub const DEVICE: u64 = 0x10_0003;
 /// The volume.
 pub const VOLUME: [u8; 16] = [0x0f; 16];
+
+/// The path of the world's leaf, as `zpool status -P` would show it
+/// ([`Zfs::imported`]).
+pub const FAKE_DEVICE_PATH: &str = "/dev/ublkb0";
+
 /// When the world begins: 2026-11-25T01:00:00Z.
 pub const EPOCH_MS: u64 = 1_795_568_400_000;
 /// A busy pool's group interval.
@@ -551,6 +557,39 @@ pub struct World {
     /// `kernel.hung_task_panic` ([`Zfs::hung_task_panic`]): unset unless
     /// a test sets it.
     pub hung_task_panic: bool,
+    /// The daemon's status ([`Daemon::status`]; M3.8): none unless a
+    /// test sets one.
+    pub status: Option<Shown>,
+    /// When the status's hold ends: from then on it shows no write held.
+    pub hold_ends_at: Option<u64>,
+    /// Whether the status cannot be read (a file that is not one).
+    pub status_fails: bool,
+    /// The reads of the status.
+    pub status_reads: u32,
+    /// What each `scrub` request told the daemon.
+    pub scrub_told: Vec<bool>,
+    /// The same, each at its time on the clock that does not step
+    /// ([`Clock::mono_ms`]).
+    pub scrub_told_at: Vec<(u64, bool)>,
+    /// Whether the daemon refuses `scrub` (`malformed`, as `skyzfsd`
+    /// before M3.8's step 6b).
+    pub scrub_refused: bool,
+    /// Each barred command run ([`Zfs::barred`]), at its time, as a line.
+    pub barred: Vec<(u64, String)>,
+    /// Whether a scrub is under way ([`Zfs::scrubbing`]): set by a
+    /// scrub begun, and by a test.
+    pub scrubbing: bool,
+    /// The user properties set locally on the pool's root
+    /// ([`Zfs::local`]).
+    pub user_props: BTreeMap<String, String>,
+    /// The pools imported beside the world's own ([`Zfs::imported`];
+    /// M3.8 Q8).
+    pub others: Vec<Imported>,
+    /// Where set, [`Zfs::imported`] fails with it: a `zpool list` past
+    /// its limit, say.
+    pub imported_fails: Option<ZfsError>,
+    /// How many times the imported pools were read.
+    pub imported_reads: u32,
     abandon_next: bool,
     err_low_next: bool,
     erred_low: bool,
@@ -567,6 +606,19 @@ impl World {
             pool: None,
             failmode: "wait".into(),
             hung_task_panic: false,
+            status: None,
+            hold_ends_at: None,
+            status_fails: false,
+            status_reads: 0,
+            scrub_told: Vec::new(),
+            scrub_told_at: Vec::new(),
+            scrub_refused: false,
+            barred: Vec::new(),
+            scrubbing: false,
+            user_props: BTreeMap::new(),
+            others: Vec::new(),
+            imported_fails: None,
+            imported_reads: 0,
             daemon: FakeDaemonState::new([0xa1; 16], [0x5e; 16], 0, Vec::new()),
             refs: BTreeMap::new(),
             commits: BTreeMap::new(),
@@ -1356,6 +1408,7 @@ impl World {
             Request::Retire(_) => "retire",
             Request::Read(_) => "read",
             Request::Volume => "volume",
+            Request::Scrub(_) => "scrub",
         });
         if *request == Request::Cuts {
             let k = self.cuts_read;
@@ -1445,6 +1498,19 @@ impl World {
                 };
                 self.daemon.ended.remove(&r.name);
                 reply
+            }
+            Request::Scrub(running) => {
+                self.scrub_told.push(*running);
+                self.scrub_told_at.push((self.now_ms - EPOCH_MS, *running));
+                self.log.push(format!(
+                    "scrub running={}",
+                    if *running { "yes" } else { "no" }
+                ));
+                if self.scrub_refused {
+                    Reply::Refused(Code::Malformed, "`scrub` is not taken".into())
+                } else {
+                    Reply::Scrub(*running)
+                }
             }
             // The agent asks neither; the fake reads no volume.
             Request::Read(_) | Request::Volume => {
@@ -1854,6 +1920,80 @@ impl Zfs for FakeZfs {
         Ok(Some(PoolState(word.to_string())))
     }
 
+    fn barred(&mut self, command: Barred, args: &[String]) -> Result<(), ZfsError> {
+        let mut world = self.0.borrow_mut();
+        let line = format!("zpool {command} {}", args.join(" "));
+        let now = world.now_ms;
+        world.log.push(line.clone());
+        world.barred.push((now, line));
+        if super::admin::starts_scrub(command, args) {
+            world.scrubbing = true;
+        }
+        Ok(())
+    }
+
+    fn scrubbing(&mut self, pool: &str) -> Result<bool, ZfsError> {
+        self.pool(pool, |_| ())?;
+        Ok(self.0.borrow().scrubbing)
+    }
+
+    /// The world's pool, while imported, as [`POOL`] on the leaf
+    /// [`FAKE_DEVICE_PATH`], then [`World::others`].
+    fn imported(&mut self) -> Result<Vec<Imported>, ZfsError> {
+        let mut world = self.0.borrow_mut();
+        world.imported_reads += 1;
+        if let Some(e) = &world.imported_fails {
+            return Err(e.clone());
+        }
+        let mut pools = Vec::new();
+        if let Some(pool) = &world.pool {
+            fn seen(vdev: &Vdev, out: &mut Vec<VdevSeen>) {
+                out.push(VdevSeen {
+                    name: match vdev.rdev {
+                        Some(_) => FAKE_DEVICE_PATH.to_string(),
+                        None => vdev.guid.to_string(),
+                    },
+                    guid: vdev.guid,
+                });
+                for child in &vdev.children {
+                    seen(child, out);
+                }
+            }
+            let mut vdevs = Vec::new();
+            for vdev in &pool.layout.data {
+                seen(vdev, &mut vdevs);
+            }
+            pools.push(Imported {
+                name: POOL.to_string(),
+                guid: pool.guid,
+                vdevs,
+            });
+        }
+        pools.extend(world.others.iter().cloned());
+        Ok(pools)
+    }
+
+    fn local(&mut self, pool: &str, name: &str) -> Result<Option<String>, ZfsError> {
+        self.pool(pool, |_| ())?;
+        Ok(self.0.borrow().user_props.get(name).cloned())
+    }
+
+    fn set_local(&mut self, pool: &str, name: &str, value: Option<&str>) -> Result<(), ZfsError> {
+        self.pool(pool, |_| ())?;
+        let mut world = self.0.borrow_mut();
+        match value {
+            Some(value) => {
+                world.log.push(format!("zfs set {name}={value} {pool}"));
+                world.user_props.insert(name.to_string(), value.to_string());
+            }
+            None => {
+                world.log.push(format!("zfs inherit {name} {pool}"));
+                world.user_props.remove(name);
+            }
+        }
+        Ok(())
+    }
+
     fn assist(&mut self, pool: &str, value: u64) -> Result<(), ZfsError> {
         self.pool(pool, |_| ())?;
         let mut world = self.0.borrow_mut();
@@ -1919,6 +2059,24 @@ impl Daemon for FakeDaemon {
             return Ok(None);
         }
         Ok(world.noted)
+    }
+
+    fn status(&mut self) -> io::Result<Option<Shown>> {
+        let mut world = self.0.borrow_mut();
+        world.status_reads += 1;
+        if world.status_fails {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "status: not a status file",
+            ));
+        }
+        let mut shown = world.status;
+        if let (Some(shown), Some(end)) = (shown.as_mut(), world.hold_ends_at) {
+            if world.now_ms >= end {
+                shown.held = None;
+            }
+        }
+        Ok(shown)
     }
 }
 

@@ -37,8 +37,10 @@ pub mod control;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod cut_commands;
 pub mod delay;
+pub mod depth;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod kill;
+pub mod rebase;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod record;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
