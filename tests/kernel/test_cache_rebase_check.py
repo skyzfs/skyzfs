@@ -212,7 +212,14 @@ class Course:
             self.moved(lab, hp)
             w(f'{lab}-row.txt', row(ob))
             w(f'{lab}-approved-row.txt', row(hp, commit=ob))
-            w(f'header-{lab}-pre.tsv', header(base=ob, **SLOTS_FULL))
+            # The serve in the stop advances no base: after the last point's
+            # re-run the map is still version 4, marked rebased onto ob (run
+            # 49088469044); before record (after C (e)) and map (after serve
+            # 20's advance) it is version 3.
+            if p in ('record', 'map'):
+                w(f'header-{lab}-pre.tsv', header(base=ob, **SLOTS_FULL))
+            else:
+                w(f'header-{lab}-pre.tsv', self.kill_header('rebased', ob, ob, ob, empty=False))
             w(f'alloc-{lab}-pre.tsv', f'fstype\txfs\nallocated\t{SIZE}\nlength\t{SIZE}\n')
             self.kill_state(p, hp, ob)
             w(f'{lab}_kill.rc', '137\n')
@@ -268,7 +275,12 @@ class Course:
         self.sums(f'{lab}_kill-post', **post)
         mark = 'none' if at < i('begun') else 'begun' if at < i('map') else 'rebased'
         base = ob if at < i('map') else hp
-        self.w(f'header-{lab}-kill.tsv', self.kill_header(mark, base, hp, ob, empty=at >= i('slots')))
+        if mark == 'none':
+            # R1 writes no map: the header as it was before the kill.
+            with open(os.path.join(self.r, f'header-{lab}-pre.tsv')) as fh:
+                self.w(f'header-{lab}-kill.tsv', fh.read())
+        else:
+            self.w(f'header-{lab}-kill.tsv', self.kill_header(mark, base, hp, ob, empty=at >= i('slots')))
         allocated = SIZE if at < i('punch') else 0
         self.w(f'alloc-{lab}-kill.tsv', f'fstype\txfs\nallocated\t{allocated}\nlength\t{SIZE}\n')
 
@@ -851,6 +863,16 @@ class Kills(Base):
         got, r, _ = self.got()
         self.assertEqual({got[k] for k in self.kill_keys('slots')}, {'ERROR'})
         self.assertEqual(r, 2)
+
+    def test_a_volume_marked_begun_before_the_kill_is_not_reached(self):
+        self.c.w('header-dk_punch-pre.tsv', self.c.kill_header('begun', KB[5], KB[5], KB[5], empty=False))
+        self.assertPin('dk_punch_killed', 'ERROR', 2)
+
+    def test_r1_changing_the_header_of_a_rebased_map_fails(self):
+        """Before the kill at record the map is still marked rebased onto the last point's head: R1 keeps it."""
+        self.c.w('header-dk_record-pre.tsv', self.c.kill_header('rebased', KB[0], KB[0], KB[0], empty=False))
+        self.c.w('header-dk_record-kill.tsv', header(base=KB[0], **SLOTS_FULL))
+        self.assertPin('dk_record_state', 'FAILED', 1)
 
     def test_node_bs_commit_not_landed_is_not_reached(self):
         self.c.w('dk_token-moved.rc', '6\n')

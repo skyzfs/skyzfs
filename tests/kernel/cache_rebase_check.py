@@ -1063,9 +1063,11 @@ def judge_d(f):
 # --- D: a kill at each step, then a start, a re-run, another --onto. ---
 
 def kill_premise(f, p):
-    """The volume before the kill at P (node B's commit landed, the map
-    version 3 with no mark and blocks present, the image allocated) -> an
-    ERROR line of dk_P_killed, or None where it holds."""
+    """The volume before the kill at P (node B's commit landed, the map not
+    marked begun and blocks present, the image allocated) -> an ERROR line
+    of dk_P_killed, or None where it holds. The map may still be marked
+    rebased: the serve in the stop before the kill advances no base, so the
+    mark the last point's re-run left stays (run 49088469044)."""
     key, lab = f'dk_{p}_killed', f'dk_{p}'
     moved = judge_moved(f, lab, key, f.head(f'{lab}-row.txt'))
     if moved[1] != 'ok':
@@ -1074,7 +1076,7 @@ def kill_premise(f, p):
     if hd is None or alloc is None:
         return key, 'ERROR', f'no header-{lab}-pre.tsv or alloc-{lab}-pre.tsv'
     a = number(alloc.get('allocated'))
-    if (hd.get('version') != '3' or hd.get('mark') != 'none' or number(hd.get('present_blocks')) in (None, 0)
+    if (hd.get('mark') not in ('none', 'rebased') or number(hd.get('present_blocks')) in (None, 0)
             or a is None or a < BEFORE_MIN):
         return key, 'ERROR', (f'the volume before the kill is not one with blocks present and its image allocated '
                               f'({said(hd, "version", "mark", "present_blocks", "slots_error")}, allocated '
@@ -1099,7 +1101,7 @@ def judge_killed(f, p):
         return key, 'ERROR', f'the hook did not kill the rebase at {p} (exit {rc}): the point is not reached: {said_}'
     if m.group(1) != p or rc != '137':
         return key, 'FAILED', f'asked to die at {p}, the rebase said it was killed {m.group(1)}, exit {rc}: {said_}'
-    return key, 'ok', f'killed at {p} ({SPEC_STEP[p]}), exit 137: {said_}'
+    return key, 'ok', f'killed at {p} ({SPEC_STEP[p]}), exit 137: {m.group(0)}'
 
 
 def judge_kill_state(f, p, approved, killed):
@@ -1122,10 +1124,14 @@ def judge_kill_state(f, p, approved, killed):
     at = i(p)
     wrong = []
     mark = 'none' if at < i('begun') else 'begun' if at < i('map') else 'rebased'
-    want = {'version': '3' if mark == 'none' else '4', 'mark': mark,
-            'base': pre_hd.get('base') if at < i('map') else approved}
-    if mark != 'none':
-        want.update({'approved_head': approved, **approved_row_said(ar)})
+    if mark == 'none':
+        # R1 writes no map: the header as it was, a rebased mark included.
+        kept = ('version', 'mark', 'base', 'pending', 'approved_head', 'approved_row', 'approved_commit',
+                'approved_token')
+        want = {k: pre_hd.get(k) for k in kept}
+    else:
+        want = {'version': '4', 'mark': mark, 'base': pre_hd.get('base') if at < i('map') else approved,
+                'approved_head': approved, **approved_row_said(ar)}
     if at >= i('map'):
         want['pending'] = 'no'
     if at < i('slots'):
