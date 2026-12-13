@@ -246,10 +246,15 @@ CREBASE_NAMED="crebase crebasec"
 # steps and the controls (cache-hyd-record.sh, the cache rig, M3.7), by
 # name only: not in the cache rig's default list until they have run stable.
 CHYD_NAMED="chyd chydk chydc"
+# Hydration with object storage out of reach mid-walk, the foreground
+# during the walk, and an upload across the promotion (cache-hydm-record.sh,
+# cache-hydl-record.sh, cache-hydu-record.sh, the cache rig, M3.7), by name
+# only, as chyd's.
+CHYDB_NAMED="chydm chydl chydu"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CHYD_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CHYD_NAMED $CHYDB_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -303,6 +308,12 @@ fi
 . "$HERE/cache-rebase-record.sh"
 # shellcheck source=tests/kernel/cache-hyd-record.sh
 . "$HERE/cache-hyd-record.sh"
+# shellcheck source=tests/kernel/cache-hydm-record.sh
+. "$HERE/cache-hydm-record.sh"
+# shellcheck source=tests/kernel/cache-hydl-record.sh
+. "$HERE/cache-hydl-record.sh"
+# shellcheck source=tests/kernel/cache-hydu-record.sh
+. "$HERE/cache-hydu-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file
