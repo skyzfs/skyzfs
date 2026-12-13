@@ -147,7 +147,9 @@ cache_evict_check.py, chold, choldhe, choldnw, cfloor and cfloornf
 (cache-kevict-record.sh, M3.8) to cache_kevict_check.py, chtags and chtagsc
 (cache-tags-record.sh, M3.8) to cache_tags_check.py, cbar
 (cache-bar-record.sh, M3.8 steps 6 and 6b) to cache_bar_check.py, and cstart
-and cstartc (cache-start-record.sh, M3.8, #267) to cache_start_check.py.
+and cstartc (cache-start-record.sh, M3.8, #267) to cache_start_check.py,
+and crebase and crebasec (cache-rebase-record.sh, M3.8 Q8) to
+cache_rebase_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -180,6 +182,8 @@ TAGS_COURSES = ('chtags', 'chtagsc')
 BAR_COURSES = ('cbar',)
 # cache-start-record.sh's course and control (M3.8, #267), which cache_start_check.py judges.
 START_COURSES = ('cstart', 'cstartc')
+# cache-rebase-record.sh's course and control (M3.8 Q8), which cache_rebase_check.py judges.
+REBASE_COURSES = ('crebase', 'crebasec')
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -907,6 +911,10 @@ def main(node_b=real_node_b):
         # A restart with no cut held and its start check (M3.8, #267): their check.
         import cache_start_check
         return cache_start_check.main()
+    if sys.argv[1] in REBASE_COURSES:
+        # The operator's exit of the stop (M3.8 Q8): its check.
+        import cache_rebase_check
+        return cache_rebase_check.main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
     t0 = time.monotonic()
     rep = Report(name)

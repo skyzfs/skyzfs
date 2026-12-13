@@ -180,6 +180,23 @@ name: skyzfs-cache-rig
 # chtags, chtagsc, cevictne's take-over and ckevict's armed serves restart
 # with no cut as well and serve with that plant where the daemon offers it.
 #
+# The course crebase and its control crebasec (M3.8 Q8, the operator's exit
+# of the stop, by name only; tests/kernel/cache-rebase-record.sh, judged by
+# tests/kernel/cache_rebase_check.py): a cache volume on ext4 and then on
+# XFS (loop file systems of the rig's own) stopped by a commit of node B's
+# (A); `skyzfsd rebase` and `skyzfs-agent rebase` refused with every file
+# of the volume's directory unchanged, serving, locked, detached, with the
+# pool imported (also under another name, by its GUID), suspended or over a
+# deleted device (B); the discard through the agent after a second
+# instance's swap and by the operator after node B's rollback, each read
+# back as head with nothing used and the image punched, its first cut whole
+# onto the approved head; head moved after the approval; a kill after the
+# first swap with and without a rollback (C). Case D (a kill at each step
+# of the discard) is not in it yet. crebase leaves a suspended pool, so it
+# runs last in its job: dispatch `crebasec crebase`. crebasec runs nothing:
+# no daemon or agent offers a plant for the rebase, and it reads WAITING
+# while none does; the faults are planted in the check's tests.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -194,7 +211,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne cbar cstart cstartc ckevict"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne cbar cstart cstartc crebasec crebase ckevict"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -282,6 +299,8 @@ jobs:
       - run: bash tests/kernel/test_cache_tags_record.sh
       - run: python3 tests/kernel/test_cache_start_check.py -v
       - run: bash tests/kernel/test_cache_start_record.sh
+      - run: python3 tests/kernel/test_cache_rebase_check.py -v
+      - run: bash tests/kernel/test_cache_rebase_record.sh
 
   plan:
     name: which jobs
@@ -321,7 +340,7 @@ jobs:
         run: |
           . tests/lib/net-try.sh
           mkdir -p cache-out
-          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup python3-numpy libdevmapper-dev libudev-dev libclang-dev' > cache-out/setup-apt.log 2>&1; then
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup python3-numpy xfsprogs libdevmapper-dev libudev-dev libclang-dev' > cache-out/setup-apt.log 2>&1; then
             tail -n 40 cache-out/setup-apt.log
             { echo "## Cache rig: the rig's own error, not a verdict"; echo
               echo "Installing the packages failed in $NET_TRIES tries: $(net_why cache-out/setup-apt.log)"; } > cache-out/summary.md

@@ -237,10 +237,15 @@ CTAGS_NAMED="chtags chtagsc"
 # (cache-start-record.sh, the cache rig, M3.8, #267), by name only: not in
 # the cache rig's default list until they have run stable.
 CSTART_NAMED="cstart cstartc"
+# The operator's exit of the stop, `skyzfsd rebase` and `skyzfs-agent
+# rebase`, with its control (cache-rebase-record.sh, the cache rig, M3.8
+# Q8), by name only: crebase leaves a suspended pool, so it runs last in
+# its job, and neither is in the cache rig's default list.
+CREBASE_NAMED="crebase crebasec"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -290,6 +295,8 @@ fi
 . "$HERE/cache-bar-record.sh"
 # shellcheck source=tests/kernel/cache-start-record.sh
 . "$HERE/cache-start-record.sh"
+# shellcheck source=tests/kernel/cache-rebase-record.sh
+. "$HERE/cache-rebase-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file
