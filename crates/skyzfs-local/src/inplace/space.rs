@@ -384,6 +384,13 @@ impl<D: Dir> InPlace<D> {
         (reserve > 0 && free < reserve).then_some((free, reserve))
     }
 
+    /// The file system's free bytes, read now (`fstatfs`) and kept as
+    /// the timer keeps them; `None` where they cannot be read.
+    pub(super) fn read_free_space(&mut self) -> Option<u64> {
+        self.space.fs_free = self.home.free_space().ok();
+        self.space.fs_free
+    }
+
     /// Writes held now.
     pub fn writes_held(&self) -> usize {
         self.space.held.len()
