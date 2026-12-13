@@ -17,7 +17,8 @@ that is not there is WAITING.
 `--load` is the course's load on a device, by O_DIRECT: the hot chunks 1
 to HOT_MB read once (the warm read, not measured), then for SECONDS 4 KiB
 requests at random blocks of them, seven reads to three writes of random
-bytes, and every MISS_MS ms a read of block 0 of the next CHUNK. OUT:
+bytes, and from the start every MISS_MS ms a read of block 0 of the next
+CHUNK. OUT:
 `window T0 T1` (ms since the epoch), `warm MS`, for each kind R and W
 `KIND COUNT P50 P99 MAX` (microseconds), for each miss `M CHUNK AT LAT
 SHA256` (AT the ms since the epoch it was asked, LAT its microseconds, the
@@ -146,7 +147,7 @@ def run_load(fd, lines, lat, rng, seconds, hot_mb, miss_ms, misses):
         lines.append(f'warm\t{int((time.monotonic() - t) * 1000)}')
         hot = hot_mb * BLOCKS
         t0, w0 = time.monotonic(), int(time.time() * 1000)
-        nxt, mi = t0 + miss_ms / 1000, 0
+        nxt, mi = t0, 0
         while time.monotonic() - t0 < seconds:
             if mi < len(misses) and time.monotonic() >= nxt:
                 c = misses[mi]

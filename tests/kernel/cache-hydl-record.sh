@@ -16,9 +16,9 @@
 # --load) runs on the device at once: a warm read of the hot chunks 1 to
 # HL_HOT_MB, then HL_LOAD_S seconds of 4 KiB requests by O_DIRECT at
 # random blocks of them, seven reads to three writes of random bytes, and
-# every HL_MISS_MS a read of block 0 of the next miss chunk (from the
-# volume's last but one down: the walk goes from block 0, so it reaches
-# them last). Its output is R-load.tsv (each kind's count and latencies,
+# from its start every HL_MISS_MS a read of block 0 of the next miss
+# chunk (from the volume's last but one down: the walk goes from block 0,
+# so it reaches them last). Its output is R-load.tsv (each kind's count and latencies,
 # each miss's time, latency and digest), its status R-load.rc (124: not
 # done in HL_LOAD_S + HL_LOAD_SLACK_S). Beside it the status every 0.5 s
 # (hy_poll, R-polls.tsv) until promoted or, without --hydrate, for the
@@ -38,8 +38,11 @@ HL_RATE_HIGH=${CUT_HL_RATE_HIGH:-512}
 HL_HOT_MB=${CUT_HL_HOT_MB:-32}
 HL_LOAD_S=${CUT_HL_LOAD_S:-12}
 HL_LOAD_SLACK_S=${CUT_HL_LOAD_SLACK_S:-180}
-HL_MISS_MS=${CUT_HL_MISS_MS:-500}
-HL_MISSES=${CUT_HL_MISSES:-40}
+# A miss every HL_MISS_MS from the load's start: at HL_RATE_HIGH the walk
+# is done in about two seconds (183 MiB/s in run 49118419300), and a miss
+# counts for the pin only where a poll after it finds the walk short of it.
+HL_MISS_MS=${CUT_HL_MISS_MS:-100}
+HL_MISSES=${CUT_HL_MISSES:-120}
 HL_MODES=${CUT_HL_MODES:-none def high}
 
 # The miss chunks, the volume's last but one down (HL_MISSES of them).

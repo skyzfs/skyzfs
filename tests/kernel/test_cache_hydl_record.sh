@@ -53,7 +53,7 @@ round_with() { # mode [load-rc]
 # The polls run in the background beside the load: their line is apart.
 is "none: a serve without --hydrate, the load, the status at the end once the polls are done" \
     "$(round_with none | tr '|' '\n' | grep -v '^poll' | tr '\n' '|')" \
-    "create ext4-l-none|serve ext4-l-none-s|volume ext4-l-none-volume|lim 192|load --load /dev/fake $T/r/h/ext4-l-none-load.tsv 12 32 500 6 5|status ext4-l-none-end.txt|stop ext4-l-none-s|drop ext4-l-none|"
+    "create ext4-l-none|serve ext4-l-none-s|volume ext4-l-none-volume|lim 192|load --load /dev/fake $T/r/h/ext4-l-none-load.tsv 12 32 100 6 5|status ext4-l-none-end.txt|stop ext4-l-none-s|drop ext4-l-none|"
 is "... the polls for the load's time, begun before the status at the end" \
     "$(tr '|' '\n' < <(tr '\n' '|' < "$T/r/calls") | grep -n -e '^poll' -e '^status' | cut -d: -f2 | tr '\n' '|')" \
     "poll ext4-l-none 22|status ext4-l-none-end.txt|"
