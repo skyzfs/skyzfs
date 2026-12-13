@@ -95,6 +95,7 @@ class Run:
             'status-work.txt': 'state serving\n',
             'vdev.txt': 'dev\tublkb1\nnr_requests\t256\nmax_active\t1000\n',
             'premise.tsv': 'lease\theld\nupload_state\tidle\nupload_eviction\tnot_told\nseconds\t1\n',
+            'start-plant.txt': 'no-start-check\n',
             'store.tsv': f'down\t{DOWN}\nup\t{UP}\n',
             'hold.tsv': f'held_ms\t{HELD}\nwait_s\t10\n',
             'poll.tsv': '\t'.join(COLS) + '\n' + ''.join(r + '\n' for r in held_rows()),
@@ -336,6 +337,20 @@ class TestPins(unittest.TestCase):
         got = Run().set('premise.tsv', 'lease\theld\nupload_state\tchecking\nupload_eviction\tallowed\n').judge()
         self.assertEqual(verdict(got, 'premise'), 'ERROR')
         self.assertEqual(verdict(Run().drop('premise.tsv').judge(), 'premise'), 'ERROR')
+
+    def test_the_premise_says_how_serve_2_was_served_against_the_start_check(self):
+        # #267: serve 2 restarts at the bound with no cut under --plant no-start-check where offered.
+        for text, want in (('no-start-check\n', 'under --plant no-start-check'),
+                           ('not offered\n', 'offers none (from before #267'),
+                           (None, 'start-plant.txt missing')):
+            run = Run()
+            if text is None:
+                run.drop('start-plant.txt')
+            else:
+                run.set('start-plant.txt', text)
+            got = run.judge()
+            self.assertEqual(verdict(got, 'premise'), 'ok', text)
+            self.assertIn(want, got['premise'][1], text)
 
     def test_a_depth_not_the_sized_one_fails(self):
         r = Run()

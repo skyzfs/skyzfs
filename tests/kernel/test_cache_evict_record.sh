@@ -237,6 +237,21 @@ is "a writer never ended ends the course with the pool left" \
     "$(body_of evict_course | grep -c 'if ! evict_work .*; then evict_lost; return 0; fi')" 1
 is "the rescue kills serve with -9 before serve 2 takes over, with no plant" \
     "$(order_of evict_rescue '^    (kill -9|serve_end|SERVE_ARGS=\(\)|serve_start 2)')" "kill serve_end SERVE_ARGS=() serve_start "
+# Serve 2's take-over (#267): cevictne's restarts at the bound with no
+# cut under the start check's plant where offered; cevict's never.
+for kind in plain no-evict; do
+    for sp in "--plant no-start-check" ""; do
+        got=$( (src; CDIR=$T/rs; mkdir -p "$CDIR"; echo "$kind" > "$CDIR/kind.txt"; read -r -a START_PLANT <<< "$sp"
+               SERVE_PID=""; log() { :; }; serve_end() { :; }
+               serve_start() { echo "serve_start $1 ${SERVE_ARGS[*]}"; }
+               evict_rescue; echo "|$(cat "$CDIR/rescue-args.txt")") | tr -d '\n')
+        want=""; [ "$kind" = plain ] || want=$sp
+        is "serve 2's take-over, $kind, the plant '${sp:-not offered}'" "$got" "serve_start 2 $want|$want"
+    done
+done
+is "the start check's plant is asked of the help after the store's plant, before the seed" \
+    "$(order_of evict_course '^    (elif evict_plant_known|cache_start_plant start-plant.txt|cache_seed)')" \
+    "elif cache_start_plant cache_seed "
 is "the seed is served with no plant" \
     "$(body_of evict_course | grep -nE '^    (SERVE_ARGS=\(\)|cache_seed|SERVE_ARGS=\("\$\{plant)' | cut -d: -f2 | sed 's/^ *//' | tail -n 3 | tr '\n' ' ')" \
     'SERVE_ARGS=() cache_seed SERVE_ARGS=("${plant[@]}") '

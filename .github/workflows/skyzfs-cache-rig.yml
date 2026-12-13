@@ -165,6 +165,21 @@ name: skyzfs-cache-rig
 # ERROR where its held writes never took every tag. Postgres under tpcb
 # is not here: that leg is in G2's exit run.
 #
+# The course cstart and its control cstartc (M3.8, #267's start check, by
+# name only until they have run stable; tests/kernel/cache-start-record.sh,
+# judged by tests/kernel/cache_start_check.py): a bounded cache volume
+# restarted with no cut held, three times. With MinIO up eviction must be
+# allowed and a whole read of the device met by passes that evict; with
+# MinIO stopped from the start eviction stays not_told, and is allowed once
+# MinIO is back; after node B commits onto head the restart must say
+# no_descent with the reason "no cut held". cstartc serves the restarts
+# with `--plant no-start-check` and must be CAUGHT by each of those pins.
+# A last restart with MinIO stopped writes twice its share to the device:
+# with no lease there is no check to come, and what the daemon did with
+# those writes is recorded (w_no_lease, INFO), not judged.
+# chtags, chtagsc, cevictne's take-over and ckevict's armed serves restart
+# with no cut as well and serve with that plant where the daemon offers it.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -179,7 +194,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne cbar ckevict"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne cbar cstart cstartc ckevict"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -265,6 +280,8 @@ jobs:
       - run: bash tests/kernel/test_cache_bar_record.sh
       - run: python3 tests/kernel/test_cache_tags_check.py -v
       - run: bash tests/kernel/test_cache_tags_record.sh
+      - run: python3 tests/kernel/test_cache_start_check.py -v
+      - run: bash tests/kernel/test_cache_start_record.sh
 
   plan:
     name: which jobs

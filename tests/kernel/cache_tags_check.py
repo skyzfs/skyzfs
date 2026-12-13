@@ -400,12 +400,14 @@ def judge_premise(f):
     p = f.table('premise.tsv')
     if p is None:
         return 'premise', 'ERROR', 'no premise.tsv'
+    plant = cc.start_plant_said(f.text('start-plant.txt'))
     want = {'lease': 'held', 'upload_state': 'idle', 'upload_eviction': 'not_told'}
     wrong = [f'{k} {p.get(k) or "missing"}' for k, v in want.items() if p.get(k) != v]
     if wrong:
         return 'premise', 'ERROR', (f'before the store went down serve 2 said {", ".join(wrong)}, not the lease held, '
-                                    'idle, eviction not told: the hold would not last')
-    return 'premise', 'ok', f'lease held, idle, eviction not told {p.get("seconds", "?")} s after serve 2 came ready'
+                                    f'idle, eviction not told: the hold would not last ({plant})')
+    return 'premise', 'ok', (f'lease held, idle, eviction not told {p.get("seconds", "?")} s after serve 2 came ready '
+                             f'({plant})')
 
 
 def judge_eviction_off(rows, f):

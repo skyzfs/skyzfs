@@ -65,7 +65,12 @@
 # eviction not allowed and a check to come. After a start eviction is not
 # allowed until the uploader's first check (upload_eviction not_told),
 # and the driver says a check is to come at its first step, before it
-# has a cut. So: serve 2 is started with object storage up, takes the
+# has a cut. Since #267 a restart with no cut held makes a start check
+# of the recorded base, which allows eviction with the store up: serve 2
+# is served with `--plant no-start-check` (a test-hooks build;
+# cache_start_plant, start-plant.txt), which keeps the state before
+# that check, where the daemon offers it (a daemon from before #267
+# makes no start check). So: serve 2 is started with object storage up, takes the
 # lease and steps (lease held, upload_state idle, upload_eviction
 # not_told: premise.tsv), then the store is taken down (CUT_S3_DOWN) and
 # only then is the pool imported. The import's groups are cut and held,
@@ -102,7 +107,8 @@
 #    drain (fill-drain.txt: every cut uploaded and let go), serve 1
 #    stopped with SIGTERM (exit 0) and its device detached, so that
 #    serve 2 adds a device of its own depth.
-# 5. Serve 2: chtags with no option, chtagsc with --depth CT_CTL_DEPTH.
+# 5. Serve 2: chtags with no option, chtagsc with --depth CT_CTL_DEPTH,
+#    each with the start check's plant where the daemon offers it.
 #    Up to CT_PREMISE_S for the premise (above; premise.tsv, else the
 #    rig's error), a status (s2), the device's nr_requests and
 #    zfs_vdev_max_active (vdev.txt). The store down (store.tsv), the pool
@@ -130,6 +136,7 @@
 #
 # Its files are in DIR/t:
 # - kind.txt (sized or forced); arch.txt; size.txt; serve-args.txt;
+#   start-plant.txt (no-start-check, or `not offered`), start-help.txt;
 # - dirty-0.txt, dirty.txt: zfs_dirty_data_max before and as set;
 #   tune.txt: PARAM BEFORE SET for each of CT_TUNE; probe.{out,err,rc},
 #   least.txt, bound.txt, create.{out,err,rc}; first.txt;
@@ -615,7 +622,12 @@ ct_course() {
         || rig_error "skyzfsd detach after serve 1 failed: $(tail -n 2 "$CDIR/detach-1.log")"
     # Serve 2: a device of its own depth, the premise, the store down,
     # then the import.
+    # Serve 2 restarts at the bound with no cut and counts on the state
+    # before the start check (#267): where the daemon offers its plant, it
+    # serves with it (start-plant.txt says which).
+    cache_start_plant start-plant.txt
     if [ "$kind" = forced ]; then SERVE_ARGS=("$CT_DEPTH_OPT" "$CT_CTL_DEPTH"); else SERVE_ARGS=(); fi
+    SERVE_ARGS+=("${START_PLANT[@]}")
     echo "${SERVE_ARGS[*]}" > "$CDIR/serve-args.txt"
     serve_start 2
     ct_premise
