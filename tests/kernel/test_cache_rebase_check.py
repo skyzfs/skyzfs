@@ -214,7 +214,7 @@ class Course:
         w(f'alloc-{x}-after.tsv', f'fstype\t{fs}\nallocated\t4096\nlength\t{SIZE}\n')
         # udev's probe as the device is added: 640 blocks fetched before the first status (run 49071575213).
         w(f'{x}-start.txt', status(cuts_held=0, writes=0, cache_used_image=640 * 4096, cache_present_blocks=640,
-                                   cache_filled=640, cache_fetches=10, upload_eviction='not_told'))
+                                   cache_filled=640, cache_slots_used=6, cache_fetches=10, upload_eviction='not_told'))
         w(f'{x}-read.tsv', read_of(1))
         w(f'{x}-read.rc', '0\n')
         w(f'{x}-head.tsv', read_of(1))
@@ -415,6 +415,13 @@ class Stop(Base):
                                         upload='the way out is `skyzfsd rebase`'))
         self.assertPin('a_why', 'FAILED', 1)
 
+    def test_a_commit_between_node_bs_head_and_row_reads(self):
+        """Astra's P2 (r4902658966): `nodeb row` reads head (H0) and then the row, which C's commit in between
+        made name H1; the move held to that row, so C's base is H1. The old check took head and read FAILED."""
+        self.c.w('a-row.txt', row(H0, g=60, commit=H1))
+        got, r, lines = self.got()
+        self.assertEqual((got['a_moved'], got['a_why'], got['b_dry_run'], r), ('ok', 'ok', 'ok', 0), lines)
+
     def test_the_dry_runs_base_must_be_cs_at_the_stop(self):
         self.c.w('b_dry_run.out', f'head {HA}\nbase {H0}\nheld_copies_bytes 1\napprove x --onto {HA} --yes\n')
         self.assertPin('b_dry_run', 'FAILED', 1)
@@ -516,18 +523,35 @@ class Discard(Base):
         """A block present that this serve did not fetch is the dropped history kept."""
         def f(x):
             self.c.w(f'{x}-start.txt', status(cuts_held=0, writes=0, cache_used_image=641 * 4096,
-                                              cache_present_blocks=641, cache_filled=640))
+                                              cache_present_blocks=641, cache_filled=640, cache_slots_used=6))
             self.assertPin(f'c{x}_used_zero', 'FAILED', 1)
         self.each(f)
 
     def test_image_bytes_past_the_present_blocks_fail(self):
         self.c.w('a-start.txt', status(cuts_held=0, writes=0, cache_used_image=MIB * 64, cache_present_blocks=640,
-                                       cache_filled=640))
+                                       cache_filled=640, cache_slots_used=6))
         self.assertPin('ca_used_zero', 'FAILED', 1)
+
+    def test_a_chunk_present_in_part_counts_its_256_kib(self):
+        """Astra's P3 (r4902766599): a 64 KiB read-ahead leaves one chunk with 16 blocks, counted 256 KiB
+        (present.rs slot_count). The old pin (used == present x 4096) read FAILED on this correct daemon."""
+        self.c.w('a-start.txt', status(cuts_held=0, writes=0, cache_used_image=256 << 10, cache_present_blocks=16,
+                                       cache_filled=16, cache_slots_used=1))
+        self.assertPin('ca_used_zero', 'ok', 0)
+
+    def test_bytes_under_the_slots_minimum_fail(self):
+        self.c.w('a-start.txt', status(cuts_held=0, writes=0, cache_used_image=16 * 4096, cache_present_blocks=16,
+                                       cache_filled=16, cache_slots_used=1))
+        self.assertPin('ca_used_zero', 'FAILED', 1)
+
+    def test_no_slots_count_is_not_reached(self):
+        self.c.w('b-start.txt', status(cuts_held=0, writes=0, cache_used_image=0, cache_present_blocks=0,
+                                       cache_filled=0))
+        self.assertPin('cb_used_zero', 'ERROR', 2)
 
     def test_a_cut_held_at_the_start_fails(self):
         self.c.w('b-start.txt', status(cuts_held=1, writes=0, cache_used_image=0, cache_present_blocks=0,
-                                       cache_filled=0))
+                                       cache_filled=0, cache_slots_used=0))
         self.assertPin('cb_used_zero', 'FAILED', 1)
 
     def test_a_write_before_the_first_status_is_not_reached(self):
@@ -561,6 +585,13 @@ class Discard(Base):
             self.c.w(f'{x}-first-status.txt', status(uploaded=1, uploaded_whole=0, upload_mismatches=0))
             self.assertPin(f'c{x}_first_whole', 'FAILED', 1)
         self.each(f)
+
+    def test_a_match_after_the_limit_is_not_come(self):
+        """Astra's P2 (r4902659066): the course records the seconds it took; past the limit is not in time."""
+        self.c.w('a-first-wait.tsv', 'seconds\t99\nlimit\t90\n')
+        self.assertPin('ca_first_whole', 'FAILED', 1)
+        self.c.w('a-first-wait.tsv', 'seconds\t90\nlimit\t90\n')
+        self.assertPin('ca_first_whole', 'ok', 0)
 
     def test_no_upload_fails(self):
         self.c.w('b-first-wait.tsv', 'seconds\tnone\nlimit\t90\n')

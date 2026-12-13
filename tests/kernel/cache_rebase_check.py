@@ -41,7 +41,8 @@ The pins (EXPECTED, in order; each a function below):
   cc_rebased, ce_killed, cd_ready, bz_detach (the device deleted and
   still held open), bz_suspended (the pool's kstat said SUSPENDED).
 - A: a_stop (no_descent, eviction stopped, a cut held), a_why (the
-  reason names head and the base, 16 hex digits each), a_text (the
+  reason names head and the base, 16 hex digits each; the base is the
+  commit of the row the guarded commit held to), a_text (the
   status's text names `skyzfsd rebase`).
 - B: the refusals of REFUSALS, and b_dry_run (head as node B read it,
   the base, the held copies' bytes above 0, the approve line).
@@ -53,9 +54,13 @@ The pins (EXPECTED, in order; each a function below):
   allocated bytes at most NEAR_ZERO after, at least BEFORE_MIN before, on
   the file system X names), X_used_zero (at the start, before any write:
   no cut held, and every present block one this serve fetched since its
-  start, cache_present_blocks = cache_filled and cache_used_image their
-  bytes: udev's probe reads the device as it is added, so not 0; ERROR
-  where a write came first), X_reads_head (every chunk of the
+  start, cache_present_blocks = cache_filled, with cache_used_image N3's
+  count of them: between the larger of their bytes and 256 KiB per slot
+  used, and the sum of both. The notes say cache_used is 0; it is not on
+  a kernel, as udev's probe reads the device as it is added and each
+  block it reads is fetched from the base (640 blocks in run 49071575213),
+  so the pin holds that nothing present is of the dropped history.
+  ERROR where a write came first), X_reads_head (every chunk of the
   device as node B reads head), ctl_X_local (the device as it was in the
   stop differs from head: CAUGHT, so X_reads_head can tell the dropped
   history from head), X_first_whole (the first upload: whole, no
@@ -110,6 +115,8 @@ COURSES = {'crebase': 'plain', 'crebasec': 'planted'}
 HEX64 = re.compile(r'[0-9a-f]{64}')
 MIB = 1 << 20
 BLOCK = 4096
+# bound.rs's CHUNK_COUNTED: the least a chunk with a slot counts in N3's count of the image.
+CHUNK_COUNTED = 256 << 10
 # The image's allocated bytes after the punch, at most; before, at least.
 NEAR_ZERO = MIB
 BEFORE_MIN = 4 * MIB
@@ -341,11 +348,27 @@ def number(v):
 
 
 def waited(f, label):
-    """LABEL-wait.tsv -> (seconds or None, limit, the last status) or None where missing."""
+    """LABEL-wait.tsv -> (seconds or None, limit, the last status) or None where missing. A match the course
+    found after its limit (a status read begun in time, or a nudge's sync, can end past it) reads as not come."""
     w, st = f.table(f'{label}-wait.tsv'), f.status(f'{label}-status.txt')
     if w is None or 'seconds' not in w or st is None:
         return None
-    return number(w.get('seconds')), w.get('limit', '?'), st
+    s, limit = number(w.get('seconds')), number(w.get('limit'))
+    if s is not None and limit is not None and s > limit:
+        s = None
+    return s, w.get('limit', '?'), st
+
+
+def guarded_base(f):
+    """C's base at the stop: the commit a-row.txt's row names (its head where the row names none), or None."""
+    r = f.row('a-row.txt')
+    if r is None:
+        return None
+    commit = r.get('commit')
+    if commit and HEX64.fullmatch(commit):
+        return commit
+    head = r.get('head')
+    return head if head and HEX64.fullmatch(head) else None
 
 
 # --- The refusals. ---
@@ -585,14 +608,24 @@ def judge_used_zero(f, x):
     st = f.status(f'{x}-start.txt')
     if st is None:
         return key, 'ERROR', f'no {x}-start.txt'
-    keys = ('cuts_held', 'writes', 'cache_used_image', 'cache_present_blocks', 'cache_filled', 'cache_fetches')
+    keys = ('cuts_held', 'writes', 'cache_used_image', 'cache_present_blocks', 'cache_filled', 'cache_slots_used',
+            'cache_fetches')
     what = said(st, *keys)
     if st.get('writes') != '0':
         return key, 'ERROR', f'a write before the first status: what is present cannot be told from it: {what}'
-    present, filled, used = (number(st.get(k)) for k in ('cache_present_blocks', 'cache_filled', 'cache_used_image'))
-    if (st.get('cuts_held') != '0' or present is None or present != filled or used is None
-            or used != present * BLOCK):
+    present, filled, used, slots = (number(st.get(k)) for k in
+                                    ('cache_present_blocks', 'cache_filled', 'cache_used_image', 'cache_slots_used'))
+    if slots is None:
+        return key, 'ERROR', f'no cache_slots_used in the status: {what}'
+    if st.get('cuts_held') != '0' or present is None or present != filled:
         return key, 'FAILED', f'at the start after the discard, something present was not fetched since: {what}'
+    # N3's count (present.rs slot_count): each chunk with a slot counts its
+    # present bytes and at least CHUNK_COUNTED, so the image's count is
+    # between both lower terms and their sum.
+    low, high = max(present * BLOCK, slots * CHUNK_COUNTED), present * BLOCK + slots * CHUNK_COUNTED
+    if used is None or not low <= used <= high:
+        return key, 'FAILED', (f'cache_used_image {st.get("cache_used_image")} is not the count of {present} '
+                               f'present blocks in {slots} chunks ({low} to {high}): {what}')
     return key, 'ok', f'nothing present but what this serve fetched (udev\'s probe, at most): {what}'
 
 
@@ -938,9 +971,12 @@ def judge_pins(f):
     lines = [judge_fs(f), judge_refusal(f, 'b_not_cache'), judge_rest(f), judge_enrolled(f), judge_under_way(f)]
     rest = lines[2]
     lines.append(judge_refusal(f, 'b_nostop_base', rest))
-    # C's base at the stop: head in the row the guarded commit read last
-    # (a-row.txt), not at rest (serve 2's import may commit a cut first).
-    base = f.head('a-row.txt')
+    # C's base at the stop: the commit of the row the guarded commit read
+    # last (a-row.txt), not head at rest (serve 2's import may commit a cut
+    # first), and not that file's head line: `nodeb row` reads head and the
+    # row in two requests, and C may commit between them. The move held to
+    # that row, so C's last committed cut, and its base, is the row's commit.
+    base = guarded_base(f)
     moved_line = judge_moved(f, 'a', 'a_moved', base)
     lines.append(moved_line)
     moved = f.head('a-moved.txt') if moved_line[1] == 'ok' else None
