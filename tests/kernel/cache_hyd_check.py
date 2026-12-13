@@ -50,10 +50,11 @@ Round a (R = F_a), the walk on a volume bounded at what hydration needs:
   until a volume's first commit its intent map names every region and no
   chunk may be evicted. ERROR otherwise (the case of R_kept not reached).
   The round's reads are held against head read again after the cut
-  (R-base.tsv), not the phase's base: the round is its phase's last.
-- R_rest: serve 1's read of the chunks but the last few was whole and its status at
-  rest has cache_present_blocks (P): the blocks absent at the walk's
-  start are cache_hydrate_total less P. ERROR otherwise.
+  (R-base.tsv), not the phase's base (the round is its phase's last),
+  and serve 1's read where it read.
+- R_rest: serve 1's read of the first chunks and the last was whole and
+  its status at rest has cache_present_blocks (P): the blocks absent at
+  the walk's start are cache_hydrate_total less P. ERROR otherwise.
 - R_promoted: the status said cache_hydrate running, and then promoted
   within the limit; FAILED where it did not, or said stopped.
 - R_fetched: at the promotion, cache_hydrate_total is the volume's blocks
@@ -65,8 +66,10 @@ Round a (R = F_a), the walk on a volume bounded at what hydration needs:
   GETs of the fetcher's. FAILED otherwise.
 - R_file: after the promotion the volume file is version 1 (`complete`),
   present.map and volume.new are gone. FAILED otherwise.
-- R_blocks: the device read whole after the promotion is the round's
-  base, chunk for chunk. FAILED otherwise.
+- R_blocks: the device read whole after the promotion is, chunk for
+  chunk, serve 1's read where it read (serve 1 wrote the export's labels
+  after the cut, which no cut holds) and the round's base elsewhere.
+  FAILED otherwise; ERROR where R_rest is not ok.
 - R_kept: nothing was evicted: cache_evicted 0 in every poll and
   HY_SETTLE_S after the promotion, cache_present_blocks never fell;
   FAILED otherwise. Where nothing was, the case must have been reached:
@@ -459,12 +462,16 @@ def judge_promoted(f, label, need_running):
     return 'ok', f'cache_hydrate went {seen}, promoted {w["seconds"]} s on'
 
 
-def judge_rest(f, label, chunks=None):
-    """Serve 1's read whole (CHUNKS, or the first chunks of the device, at
-    least one) and its status at rest -> P, its cache_present_blocks."""
+def judge_rest(f, label, chunks=None, size=None):
+    """Serve 1's read whole (CHUNKS, or, given the device's SIZE, the first
+    chunks of the device and its last, at least two) and its status at rest
+    -> P, its cache_present_blocks."""
     rec = f.read(f'{label}-part')
     rc = (f.text(f'{label}-part.rc') or '').strip()
-    want = chunks if chunks is not None else list(range(max(len(rec.chunks), 1)))
+    if chunks is None:
+        n = (size + CHUNK - 1) // CHUNK
+        chunks = list(range(max(len(rec.chunks) - 1, 1))) + [n - 1]
+    want = chunks
     if rc != '0' or rec.status != 'ok' or sorted(rec.chunks) != sorted(want):
         raise Missing(f'serve 1\'s read ended {rc}: {len(rec.chunks)} of {len(want)} chunks, {rec.status}: '
                       'the blocks absent at the walk\'s start are not known')
@@ -572,13 +579,25 @@ def judge_cut(f, label, fs):
     return 'ok', f'a cut committed and let go: head {before[:16]} to {after[:16]}, the round\'s base'
 
 
+class Expected:
+    """What a round's device must read: chunks {index: (sha, zeros)}."""
+
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+
 def round_base(f, label, size):
-    """Round a's own base: head read again after its cut (LABEL-base)."""
+    """Round a's own base: head read again after its cut (LABEL-base), and
+    where serve 1 read the device (LABEL-part), its read: serve 1 wrote
+    after the cut (the export's labels), which no cut holds."""
     rec = f.read(f'{label}-base')
     if not rec.whole(size):
         raise Missing(f'node B\'s image of head after the cut was not read whole: {rec.bytes} of {size} bytes, '
                       f'{rec.status}')
-    return rec
+    part = f.read(f'{label}-part')
+    if part.status != 'ok':
+        raise Missing(f'serve 1\'s read ended {part.status}')
+    return Expected({**rec.chunks, **part.chunks})
 
 
 def judge_restart_complete(f, status_fn, vfile_fn):
@@ -639,21 +658,27 @@ def round_a(f, fs, base, size, plant):
     present = []
 
     def rest():
-        present.append(judge_rest(f, label))
+        present.append(judge_rest(f, label, size=size))
         return 'ok', f'serve 1 at rest with {present[0]} blocks present'
     r.put('rest', rest)
     r.put('promoted', lambda: judge_promoted(f, label, True))
     r.put('fetched', lambda: (judge_fetched(f, label, size, present[0]) if present
                               else ('INFO', 'not judged: the blocks absent at the start are not known')))
     r.put('file', lambda: judge_file(f, label))
-    # Held against head as the round's cut left it, not the phase's base.
-    r.put('blocks', lambda: held_to_base(f, f'{label}-read', round_base(f, label, size), size, 'after the promotion'))
+    # Held against head as the round's cut left it, not the phase's base,
+    # and serve 1's read where it read: known only where R_rest is ok.
+
+    def base_a():
+        if r.verdict('rest') != 'ok':
+            raise Missing('serve 1\'s read is not known (R_rest): what the device must read is not known')
+        return round_base(f, label, size)
+
+    r.put('blocks', lambda: held_to_base(f, f'{label}-read', base_a(), size, 'after the promotion'))
     r.put('kept', lambda: judge_kept(f, label, size, r.verdict('cut')))
     r.put('restart', lambda: judge_restart_complete(f, f'{label}-restart.txt', f'{label}-vfile-restart.txt'))
-    r.put('restart_blocks', lambda: held_to_base(f, f'{label}-restart-read', round_base(f, label, size), size,
-                                                 'in the restart'))
-    r.put('zeros', lambda: judge_zeros(f, label, round_base(f, label, size), size))
-    r.put('holes', lambda: judge_holes(f, label, round_base(f, label, size)))
+    r.put('restart_blocks', lambda: held_to_base(f, f'{label}-restart-read', base_a(), size, 'in the restart'))
+    r.put('zeros', lambda: judge_zeros(f, label, base_a(), size))
+    r.put('holes', lambda: judge_holes(f, label, base_a()))
     return r
 
 

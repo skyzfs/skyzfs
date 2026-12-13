@@ -37,6 +37,12 @@ HEAD = 'ab' * 32
 # Head after round a's cut, and what the cut changed: chunk 1.
 HEAD_A = 'cd' * 32
 CUT = {1: 'c'}
+# Round a: what serve 1 wrote after its cut (the export's labels, chunks
+# 0 and the last): on the device, not in head; and the chunks serve 1
+# reads, every one but the two before the last.
+LABELS = {0: 'f', CHUNKS - 1: 'f'}
+DEVICE_A = {**CUT, **LABELS}
+PART_A = [i for i in range(CHUNKS - 3)] + [CHUNKS - 1]
 # Round a's bound: the default bound of a small volume (256 MiB), the
 # volume and the state, so that the image's share is the volume's size.
 STATE = 4096
@@ -148,7 +154,7 @@ class Course:
         w(f'{L}-row.txt', f'head\t{HEAD_A}\t4\nrow\t0a0c\t7\t43\n')
         w(f'{L}-base.tsv', read_tsv(salt=CUT))
         w(f'{L}-base.rc', '0\n')
-        w(f'{L}-part.tsv', read_tsv(range(2)))
+        w(f'{L}-part.tsv', read_tsv(PART_A, salt=DEVICE_A))
         w(f'{L}-part.rc', '0\n')
         w(f'{L}-rest.txt', status(cache_present_blocks=PRESENT_A, cache_volume=1, cache_bound=BOUND_A,
                                   cache_used_state=STATE))
@@ -188,7 +194,7 @@ class Course:
             w(f'{L}-restart.txt', status(cache_volume=0))
             w(f'{L}-vfile-restart.txt', vfile())
         for part in ('read', 'restart-read'):
-            w(f'{L}-{part}.tsv', read_tsv(salt=CUT))
+            w(f'{L}-{part}.tsv', read_tsv(salt=DEVICE_A))
             w(f'{L}-{part}.rc', '0\n')
         w(f'{L}-holes.tsv', f'length\t{SIZE}\nallocated\t{SIZE}\n')
 
@@ -437,8 +443,21 @@ class Plain(Base):
 
     def test_round_a_held_to_its_own_base(self):
         # The device as the phase's base, from before the cut: chunk 1 differs.
-        self.c.w('ext4-a-read.tsv', read_tsv())
+        self.c.w('ext4-a-read.tsv', read_tsv(salt=LABELS))
         self.assertIn('(1)', self.assertPin('ext4_a_blocks', 'FAILED', 1))
+
+    def test_round_a_held_to_serve_1s_read_where_it_read(self):
+        # Head where serve 1 read: the labels it wrote after the cut differ.
+        self.c.w('ext4-a-read.tsv', read_tsv(salt=CUT))
+        self.assertIn(f'(0 {CHUNKS - 1})', self.assertPin('ext4_a_blocks', 'FAILED', 1))
+
+    def test_an_absent_chunk_not_as_head_fails(self):
+        self.c.w('xfs-a-restart-read.tsv', read_tsv(salt={**DEVICE_A, CHUNKS - 2: 'e'}))
+        self.assertIn(f'({CHUNKS - 2})', self.assertPin('xfs_a_restart_blocks', 'FAILED', 1))
+
+    def test_serve_1_not_reading_the_last_chunk_is_not_reached(self):
+        self.c.w('ext4-a-part.tsv', read_tsv(range(CHUNKS - 2), salt=DEVICE_A))
+        self.assertPin('ext4_a_rest', 'ERROR', 2)
 
     def test_round_as_base_not_read_is_the_rigs(self):
         self.c.drop('xfs-a-base.tsv')
@@ -475,13 +494,13 @@ class Plain(Base):
 
     def test_a_zero_block_that_reads_data_fails(self):
         # Chunk 0's sha left as the base's: only the zero blocks tell.
-        self.c.w('ext4-a-restart-read.tsv', read_tsv(zeros={0: 0x0f}, salt=CUT))
+        self.c.w('ext4-a-restart-read.tsv', read_tsv(zeros={0: 0x0f}, salt=DEVICE_A))
         detail = self.assertPin('ext4_a_zeros', 'FAILED', 1)
         self.assertIn('4 in the restart', detail)
         self.assertEqual(self.got()[0]['ext4_a_restart_blocks'], 'ok')
 
     def test_zeros_where_the_base_has_data_fail_the_blocks(self):
-        self.c.w('ext4-a-read.tsv', read_tsv(zeros={0: 0xff, 2: 0x1}, salt={**CUT, 2: 'd'}))
+        self.c.w('ext4-a-read.tsv', read_tsv(zeros={0: 0xff, 2: 0x1}, salt={**DEVICE_A, 2: 'd'}))
         self.assertIn('1 blocks zeros', self.assertPin('ext4_a_blocks', 'FAILED', 1))
 
     def test_holes_are_reported(self):

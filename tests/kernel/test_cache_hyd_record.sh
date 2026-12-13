@@ -167,7 +167,7 @@ round_with() { # function args...
       hy_stop() { c "stop $1"; }
       hy_drop() { c "drop $1"; }
       hy_volume() { c "volume $1"; }
-      hy_read() { c "read $1 $(($# - 1))"; }
+      hy_read() { c "read $1 $(($# - 1))"; [ "$1" != "${READ_ARGS:-}" ] || echo "${*:2}" > "$T/r/read-args"; }
       hy_chunk() { c "chunk $1"; }
       hy_vfile() { c "vfile $1"; }
       hy_status() { c "status $1"; }
@@ -185,7 +185,7 @@ round_with() { # function args...
       "$@" )
     tr '\n' '|' < "$T/r/calls"
 }
-is "round a: bounded, serve 1 commits a cut, reads every chunk but the last HY_ABSENT_MB and rests, head read again, serve 2 hydrates until promoted, its reads, the restart's" \
+is "round a: bounded, serve 1 commits a cut, reads every chunk but HY_ABSENT_MB and rests, head read again, serve 2 hydrates until promoted, its reads, the restart's" \
     "$(round_with hy_round_a xfs)" \
     "bounded xfs-a|serve xfs-a-s1|volume xfs-a-volume|nudge xfs-a|drain xfs-a-drain.txt idle 1|read xfs-a-part 5|status xfs-a-rest.txt|stop xfs-a-s1|base xfs-a|serve xfs-a-s2 --hydrate=1|poll xfs-a 300|vfile xfs-a-vfile|read xfs-a-read 0|status xfs-a-after.txt|stop xfs-a-s2|serve xfs-a-s3|status xfs-a-restart.txt|vfile xfs-a-vfile-restart|read xfs-a-restart-read 0|python3 --holes|stop xfs-a-s3|drop xfs-a|"
 is "... under a plant: on serve 2 alone, the round recorded with it" \
@@ -194,6 +194,8 @@ is "... under a plant: on serve 2 alone, the round recorded with it" \
 is "... by default under 5 % of the course's 512 MiB volume left absent: the walk begins near the share" \
     "$( (src; echo $((HY_ABSENT_MB * 100 < 512 * 5)) "$HY_RATE_A") )" "1 1"
 is "... the drain's record kept with the round's files" "$(cat "$T/r/h/ext4-a-drain.txt" 2>&1)" "upload_state idle"
+is "... serve 1 reads the first chunks and the last, not the HY_ABSENT_MB before it" \
+    "$(READ_ARGS=xfs-a-part round_with hy_round_a xfs > /dev/null; cat "$T/r/read-args")" "0 1 2 3 7"
 is "... its volume in the phase's file system" "$(grep -c '^    VOL=\$(hy_fsdir "\$f")/a$' "$SCRIPT")" 1
 is "round c: serve 1 reads every chunk but T, the store down, serve 2 hydrates, waiting, the write, the store back, promoted" \
     "$(round_with hy_round_c ext4)" \

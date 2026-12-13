@@ -33,7 +33,8 @@
 #      Serve 1 (no --hydrate) imports the pool, writes a file and exports
 #      it, and waits for the uploader to be idle with no cut held
 #      (F-a-drain.txt): a cut committed, without which no chunk may be
-#      evicted. It reads every chunk but the last HY_ABSENT_MB and comes to
+#      evicted. It reads every chunk but the HY_ABSENT_MB before the last
+#      (F-a-part.tsv: what the device must read there) and comes to
 #      rest (F-a-rest.txt: cache_present_blocks P); it stops: the image is
 #      then near its share of the bound, and holds chunks a pass could
 #      evict. Head, moved by the cut, is read again (F-a-row.txt,
@@ -409,7 +410,11 @@ hy_round_a() {
     kev_nudge "$l"
     drain "$l-drain.txt" idle 1
     mv "$RDIR/$l-drain.txt" "$CDIR/"
-    mapfile -t part < <(seq 0 $((VDEV_MB - HY_ABSENT_MB - 1)))
+    # Every chunk but the HY_ABSENT_MB before the last: the last holds the
+    # labels the export wrote after the cut, which the check takes from
+    # this read and not from head.
+    mapfile -t part < <(seq 0 $((VDEV_MB - HY_ABSENT_MB - 2)))
+    part+=("$((VDEV_MB - 1))")
     hy_read "$l-part" "${part[@]}"
     lim 30 udevadm settle > /dev/null 2>&1 || true
     sleep 2
