@@ -78,6 +78,12 @@ pub fn classify(error: &inplace::OpenError) -> OpenError {
              device of this volume that waits for a server is left as it is; `skyzfsd detach` \
              removes it"
         )),
+        // M3.8 Q8: the start refuses before it writes anything; the
+        // rebase run again ends it.
+        begun @ E::RebaseBegun(_) => OpenError::RebaseBegun(format!(
+            "{begun}. Nothing was written and the volume is not failed. A device of this volume \
+             that waits for a server is left as it is"
+        )),
         other => OpenError::Other(other.to_string()),
     }
 }

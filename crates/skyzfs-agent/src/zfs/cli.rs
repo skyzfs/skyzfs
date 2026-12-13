@@ -52,6 +52,12 @@
 //!   one (S1).
 //! - [`Zfs::assist`]: `zfs set skyzfs:assist=V POOL`, then `zpool sync
 //!   POOL`.
+//! - [`Zfs::imported`]: `zpool list -H -p -o name,guid`, then for each
+//!   pool it lists the two reads of [`Zfs::layout`], whose trees give
+//!   every vdev's name and GUID. A pool whose status says it is not
+//!   there (and `zpool list` agrees) was exported between, and is left
+//!   out. Each read within a read's limit; one past it, or that fails,
+//!   fails the call.
 //!
 //! Every command runs in the locale `C`, so that its messages can be
 //! read; `no such pool` gives [`ZfsError::NoPool`], `dataset does not
@@ -364,8 +370,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{
-    Barred, Dataset, Held, Layout, PoolState, Props, Snap, Vdev, VdevKind, Zfs, ZfsError,
-    ASSIST_PROPERTY, COUNTERS, SCRUBBED,
+    Barred, Dataset, Held, Imported, Layout, PoolState, Props, Snap, Vdev, VdevKind, VdevSeen, Zfs,
+    ZfsError, ASSIST_PROPERTY, COUNTERS, SCRUBBED,
 };
 use crate::host::{Host, Node, Output};
 use crate::manifest::Kind;
@@ -1802,6 +1808,84 @@ impl<H: Host> Zfs for ZfsCli<H> {
         }
         Ok(())
     }
+
+    fn imported(&mut self) -> Result<Vec<Imported>, ZfsError> {
+        let args = ["list", "-H", "-p", "-o", "name,guid"];
+        let output = self.exec("zpool", &args, &[], self.read_limit())?;
+        if output.code != Some(0) {
+            // Not a pool's error: no pool is named.
+            return Err(match failure("zpool", &args, &output, false) {
+                ZfsError::NoPool(said) => ZfsError::Other(format!("{said}: no such pool")),
+                e => e,
+            });
+        }
+        let text = String::from_utf8(output.stdout).map_err(|_| {
+            ZfsError::Other(format!(
+                "{}: its output is not UTF-8",
+                command("zpool", &args)
+            ))
+        })?;
+        let listed = parse_pools(&text)
+            .map_err(|why| ZfsError::Other(format!("{}: {why}", command("zpool", &args))))?;
+        let mut pools = Vec::with_capacity(listed.len());
+        for (name, guid) in listed {
+            let read = match self.status(&name, false) {
+                Ok(named) => self.status(&name, true).map(|guided| (named, guided)),
+                Err(e) => Err(e),
+            };
+            let (named, guided) = match read {
+                Ok(both) => both,
+                Err(ZfsError::NoPool(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if !named.same_shape(&guided) {
+                return Err(ZfsError::Other(format!(
+                    "zpool status: the vdevs of `{name}` changed between two reads"
+                )));
+            }
+            let mut vdevs = Vec::new();
+            for ((_, named), (_, guided)) in named.classes.iter().zip(&guided.classes) {
+                seen_vdevs(named, guided, &mut vdevs)?;
+            }
+            pools.push(Imported { name, guid, vdevs });
+        }
+        Ok(pools)
+    }
+}
+
+/// `zpool list -H -p -o name,guid`'s text: each pool's name and GUID.
+pub(crate) fn parse_pools(text: &str) -> Result<Vec<(String, u64)>, String> {
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (name, guid) = line
+                .split_once('\t')
+                .ok_or_else(|| format!("a line that is not NAME<tab>GUID: `{line}`"))?;
+            let guid = parse_guid(guid.trim())
+                .ok_or_else(|| format!("a GUID that is not a number: `{line}`"))?;
+            Ok((name.to_string(), guid))
+        })
+        .collect()
+}
+
+/// Each vdev of the `-P` tree `named`, depth first, with its GUID from
+/// the `-g` tree `guided` in the same place ([`Zfs::imported`]).
+fn seen_vdevs(
+    named: &[Entry],
+    guided: &[Entry],
+    vdevs: &mut Vec<VdevSeen>,
+) -> Result<(), ZfsError> {
+    for (n, g) in named.iter().zip(guided) {
+        let guid = parse_guid(&g.name).ok_or_else(|| {
+            ZfsError::Other(format!("zpool status -g: `{}` is not a GUID", g.name))
+        })?;
+        vdevs.push(VdevSeen {
+            name: n.name.clone(),
+            guid,
+        });
+        seen_vdevs(&n.children, &g.children, vdevs)?;
+    }
+    Ok(())
 }
 
 /// The file of `pool`'s state as the kernel keeps it.

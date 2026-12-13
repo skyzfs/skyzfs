@@ -15,7 +15,7 @@ use std::io;
 use skynbd_types::CommitHash;
 use skyzfs_blk::Buf;
 use skyzfs_local::inplace::{
-    BaseChange, CommittedCut, Cut, CutPhase, CutSlice, InPlace, PendingCut,
+    Approved, BaseChange, CommittedCut, Cut, CutPhase, CutSlice, InPlace, PendingCut,
 };
 use skyzfs_local::io::Dir;
 
@@ -60,6 +60,12 @@ pub struct CacheBase {
     /// before its head swap; `None` where none is (none was recorded
     /// since the base last advanced).
     pub pending: Option<PendingCut>,
+    /// What an operator's `skyzfsd rebase` approved, while the present
+    /// map's header is marked "rebased" (M3.8 Q8): the head the base was
+    /// set to and head's row as it was read with it. The narrow whole
+    /// rule ([`crate::check::judge`]) holds only under it; the first
+    /// advance of the base clears it.
+    pub rebased: Option<Approved>,
 }
 
 impl Uploadable {
@@ -415,6 +421,7 @@ impl<D: Dir> Store for InPlace<D> {
         self.cache_base().map(|base| CacheBase {
             base,
             pending: self.cache_pending(),
+            rebased: self.cache_rebased(),
         })
     }
 

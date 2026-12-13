@@ -44,6 +44,8 @@ fn the_exit_statuses_are_the_agreed_numbers() {
         (Exit::NotStarted, 9),
         (Exit::LeaseHeld, 10),
         (Exit::StopForced, 11),
+        (Exit::NoStop, 12),
+        (Exit::RebaseBegun, 13),
     ];
     let table = HELP
         .split_once("Exit statuses:")
@@ -61,6 +63,131 @@ fn the_exit_statuses_are_the_agreed_numbers() {
     assert!(HELP.contains("9 serve gave the device's start up"));
     assert!(HELP.contains("retry the serve once; a second 9 is for a person"));
     assert!(HELP.contains("10 refused, another holder has the volume's lease"));
+    assert!(HELP.contains("12 rebase refused: head descends from the volume's base"));
+    assert!(HELP.contains("13 serve refused: a rebase of the volume has begun"));
+}
+
+/// `rebase` (M3.8 Q8): `--discard-local` and `--pool-exported` are
+/// required, the latter bare (the operator's statement) or `=agent`;
+/// `--yes` needs `--onto`, 64 hexadecimal digits; the dry run is
+/// `rebase` without `--yes`.
+#[test]
+fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
+    let head = "4e".repeat(32);
+    let rebasing = |line: &str| match plain(line) {
+        Ok(Command::Rebase(rebasing)) => rebasing,
+        other => panic!("{line}: {other:?}"),
+    };
+    let volume = Volume {
+        dir: "/v/a".into(),
+        run_dir: DEFAULT_RUN_DIR.into(),
+    };
+    assert_eq!(
+        rebasing("rebase --dir /v/a --discard-local --pool-exported"),
+        Rebasing {
+            volume: volume.clone(),
+            stated: Stated::Operator,
+            onto: None,
+            yes: false,
+            kill_at: None,
+        }
+    );
+    assert_eq!(
+        rebasing(&format!(
+            "rebase --pool-exported=agent --onto {head} --yes --discard-local --dir /v/a \
+             --run-dir /r"
+        )),
+        Rebasing {
+            volume: Volume {
+                run_dir: "/r".into(),
+                ..volume.clone()
+            },
+            stated: Stated::Agent,
+            onto: Some([0x4e; 32]),
+            yes: true,
+            kill_at: None,
+        }
+    );
+    assert_eq!(
+        rebasing(&format!(
+            "rebase --dir /v/a --discard-local --pool-exported --onto {head}"
+        ))
+        .onto,
+        Some([0x4e; 32]),
+        "a dry run may name the head"
+    );
+    for (line, error) in [
+        (
+            "rebase --dir /v/a --pool-exported".to_string(),
+            UsageError::Missing("--discard-local"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local".to_string(),
+            UsageError::Missing("--pool-exported"),
+        ),
+        (
+            "rebase --discard-local --pool-exported".to_string(),
+            UsageError::Missing("--dir"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported=operator".to_string(),
+            UsageError::Value("--pool-exported".into(), "bare, or =agent"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported=".to_string(),
+            UsageError::Value("--pool-exported".into(), "an empty value"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported --yes".to_string(),
+            UsageError::Value(
+                "--yes".into(),
+                "needs --onto HEAD, the head the dry run printed",
+            ),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported --onto 4e4e --yes".to_string(),
+            UsageError::Value("--onto".into(), "not 64 hexadecimal digits"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local=yes --pool-exported".to_string(),
+            UsageError::Value("--discard-local".into(), "takes no value"),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported --keep-local".to_string(),
+            UsageError::Unknown("--keep-local".into()),
+        ),
+    ] {
+        assert_eq!(plain(&line), Err(error), "{line}");
+    }
+    assert!(USAGE.contains("skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent]"));
+    // The test hook: each step of the discard by name, in a build with
+    // the hooks only.
+    use skyzfs_local::inplace::rebase::Step;
+    let line = format!("rebase --dir /v/a --discard-local --pool-exported --onto {head} --yes");
+    for step in Step::ALL {
+        let hooked_line = format!("{line} --kill-at-rebase {}", step.name());
+        match hooked(&hooked_line) {
+            Ok(Command::Rebase(rebasing)) => assert_eq!(rebasing.kill_at, Some(step)),
+            other => panic!("{hooked_line}: {other:?}"),
+        }
+        assert_eq!(
+            plain(&hooked_line),
+            Err(UsageError::TestOnly("--kill-at-rebase".into()))
+        );
+        assert!(
+            HOOKS_USAGE.contains(&format!("|{}", step.name()))
+                || HOOKS_USAGE.contains(&format!("--kill-at-rebase {}|", step.name())),
+            "{step:?}"
+        );
+    }
+    assert_eq!(
+        hooked(&format!("{line} --kill-at-rebase pin")),
+        Err(UsageError::Value(
+            "--kill-at-rebase".into(),
+            "not record, begun, token, slots, map, punch or removed"
+        ))
+    );
+    assert!(HELP.contains("--pool-exported=agent, which skyzfs-agent passes"));
 }
 
 /// `create --dir DIR --size BYTES`: the size is in bytes, decimal, a

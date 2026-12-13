@@ -583,6 +583,40 @@ pub trait Zfs {
             value.unwrap_or("-")
         )))
     }
+    /// Every pool imported on the node, with every vdev of its
+    /// configuration: `zpool list -H -p -o name,guid`, then each pool's
+    /// `zpool status -P` and `zpool status -P -g`, each within a read's
+    /// limit. A pool listed and then not found (exported between the
+    /// two reads) is left out. Only `rebase`'s check that the volume's
+    /// pool is exported asks it (M3.8 Q8; [`crate::program::rebase`]).
+    fn imported(&mut self) -> Result<Vec<Imported>, ZfsError> {
+        Err(ZfsError::Other(
+            "zpool list: not offered by this adapter".into(),
+        ))
+    }
+}
+
+/// A pool imported on the node ([`Zfs::imported`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    /// Its name.
+    pub name: String,
+    /// Its GUID.
+    pub guid: u64,
+    /// Every vdev of its configuration, of every class, interior ones
+    /// included, in the order `zpool status` shows them.
+    pub vdevs: Vec<VdevSeen>,
+}
+
+/// A vdev of an imported pool ([`Imported`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VdevSeen {
+    /// Its name as `zpool status -P` shows it: a leaf's path, an
+    /// interior vdev's name (`mirror-0`), or, for a leaf ZFS cannot
+    /// open, its GUID.
+    pub name: String,
+    /// Its GUID, from `zpool status -g`.
+    pub guid: u64,
 }
 
 /// The `zpool` commands the agent issues none of while the volume's

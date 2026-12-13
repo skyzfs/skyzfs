@@ -79,8 +79,11 @@
 //! commit of the cut the map records as pending, with the base as its
 //! parent, and then the base is advanced to head before anything else.
 //! Anything else stops uploads and eviction for this instance, with the
-//! reason ([`Step::NoDescent`], [`Doing::NoDescent`]); an operator's way
-//! out is M3.8's. Around each head swap the map records the change and
+//! reason ([`Step::NoDescent`], [`Doing::NoDescent`]); the operator's way
+//! out is `skyzfsd rebase` (M3.8 Q8), with the volume stopped and its
+//! pool exported, after which the first whole cut goes up onto the head
+//! approved under the narrow rule of [`crate::check::judge`]. Around
+//! each head swap the map records the change and
 //! syncs it, in this order: the cut as pending, the swap, the base
 //! advanced to the commit, and only then the cut let go. A death
 //! anywhere in it leaves the next check able to tell: before the swap
@@ -857,9 +860,11 @@ impl<L: Local, R: Remote> Driver<L, R> {
                 }
                 self.figures.bases_advanced += 1;
                 self.allow_eviction(true).await;
+                // The advance cleared a rebase's mark (M3.8 Q8).
                 Judged::Descends(CacheBase {
                     base: head,
                     pending: None,
+                    rebased: None,
                 })
             }
             Descent::None => {

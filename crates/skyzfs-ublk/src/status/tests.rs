@@ -1110,7 +1110,10 @@ fn a_file_of_the_twenty_second_version_is_read_without_the_base_or_the_eviction(
     assert_eq!(value(&lines, "upload_checked"), Some("no_descent"));
     assert_eq!(
         value(&lines, "upload"),
-        Some("no descent: head does not descend from the base; an operator's way out is M3.8's")
+        Some(
+            "no descent: head does not descend from the base; the way out is `skyzfsd rebase` \
+             (or `skyzfs-agent rebase`), with the volume stopped and its pool exported"
+        )
     );
 }
 

@@ -164,6 +164,8 @@ pub const USAGE: &str = "usage:
                  [--kernel-has-async-delete]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
+  skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
+                 [--run-dir DIR]
   skyzfsd status --dir DIR [--run-dir DIR]
   skyzfsd cuts   --dir DIR [--run-dir DIR]
   skyzfsd publish --dir DIR --name T --attachment HEX --state HEX --after C --group G
@@ -196,7 +198,8 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--hold-read-in-store SECONDS:OFFSET]
                  [--kill-at-evict mark:N|page:N|sync:N|punch:N]
                  [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]...
-                 (--plant again for more than one, each name once; two pairs are refused)";
+                 (--plant again for more than one, each name once; two pairs are refused)
+  skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.
@@ -528,6 +531,51 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       the pool holds it: detach then waits up to 5 s for the number to
       come free before it says so, with exit status 6.
 
+  skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
+                 [--run-dir DIR]
+      The way out of a cache volume's stop for want of a descent
+      (status no_descent: head is neither the volume's base nor the
+      commit of its pending cut). Offline only: refused with status 5
+      while a daemon holds the volume or any device of this boot sits
+      under its recorded number (a server is live, a device waits for
+      one, or a deleted device is still held open by a pool that was
+      not exported): stop the daemon, export the pool and detach first.
+      --discard-local is the only kind in this version: what this node
+      holds of the volume and object storage does not is given up, the
+      held cuts and every present block, and the volume becomes a cache
+      volume of head as it is now: its base is head, no block is held,
+      and the next serve's first cut goes up whole onto head. In this
+      version, mine-wins is done by hand: while no_descent holds the
+      volume still serves, so copy out of the live pool what is to be
+      kept, give up the agent's publishes under way, then export,
+      detach and discard. Nothing is written to object storage.
+      --pool-exported is the caller's statement that the pool on the
+      volume's device is exported, and is not checked: given by hand
+      (bare) it is the operator's; the agent's form,
+      --pool-exported=agent, which skyzfs-agent passes after it checked
+      the pool, is the supported one. The record of the rebase says
+      which was given.
+      Without --yes it only reads and prints, one `key value` per line:
+      head and its parent, the base and the pending cut as the stored
+      present map has them, head's row, the lease in object storage,
+      the bytes of the held cuts and the present bytes that a discard
+      drops, and the command that approves it; then exits 2. Head is
+      read without the lease. With --yes, --onto HEAD must name head as
+      it is read again then (64 hexadecimal digits): where head moved
+      since, it refuses with status 2 and changes nothing. The row read
+      with head then is approved with it: a row that cannot be read is
+      refused with status 2. Refused with status 12 where head descends
+      from the base, or is its pending cut's commit (the next serve
+      advances to it): nothing to rebase.
+      The discard is recorded first (rebase.record in DIR), and every
+      step of it can be run again: a rebase cut off is ended by the
+      same command run again with --onto the recorded head and --yes
+      (another --onto is refused, status 2), and serve refuses the
+      volume until then (status 13). The image's blocks are deallocated
+      at the end; a file system that cannot deallocate keeps them, and
+      the line printed says so. One line is printed: the head, and the
+      bytes dropped.
+
   skyzfsd status --dir DIR [--run-dir DIR]
       Print the volume's state and the serving daemon's counters, one
       `key value` per line. It opens no store and asks no daemon.
@@ -622,7 +670,12 @@ volume;
 11 a stop waited for the requests the store held for its limit
 (--stop-limit-s) and ended without answering them, as after a kill:
 the volume is not failed, and the device waits for the next server,
-which is handed those requests again.
+which is handed those requests again;
+12 rebase refused: head descends from the volume's base, or is its
+pending cut's commit, and there is nothing to rebase;
+13 serve refused: a rebase of the volume has begun and not ended (run
+rebase again): nothing was written, no device was touched, and the
+volume is not failed.
 After a detach only 0 says that nothing of the volume is left attached
 on this node.";
 
@@ -680,6 +733,15 @@ pub enum Exit {
     /// the next server, which the kernel hands them again. The lease in
     /// object storage is kept, as at every end but 0.
     StopForced,
+    /// 12: `rebase` refused: head descends from the volume's base, or is
+    /// the commit of its pending cut, which the next start advances to
+    /// (M3.8 Q8). Uploads are not stopped for want of a descent: there
+    /// is nothing to rebase, and nothing was changed.
+    NoStop,
+    /// 13: `serve` refused: an operator's rebase of the volume has begun
+    /// and not ended (M3.8 Q8). The store wrote nothing, no device was
+    /// touched, and the volume is not failed: run `rebase` again.
+    RebaseBegun,
 }
 
 impl Exit {
@@ -698,6 +760,8 @@ impl Exit {
             Exit::NotStarted => 9,
             Exit::LeaseHeld => 10,
             Exit::StopForced => 11,
+            Exit::NoStop => 12,
+            Exit::RebaseBegun => 13,
         }
     }
 
@@ -712,8 +776,8 @@ impl Exit {
 pub enum UsageError {
     /// No command, or one that does not exist.
     #[error(
-        "expected a command: create, serve, detach, status, cuts, publish, publish-progress, \
-         withdraw, look or retire"
+        "expected a command: create, serve, detach, rebase, status, cuts, publish, \
+         publish-progress, withdraw, look or retire"
     )]
     Command,
     /// An argument that is not an option of the command.
@@ -1119,6 +1183,27 @@ pub struct Detach {
     pub async_delete_asserted: bool,
 }
 
+/// Who stated that the pool is exported (`rebase --pool-exported`).
+pub use skyzfs_local::inplace::rebase::Stated;
+
+/// `rebase`: the way out of a cache volume's stop for want of a
+/// descent (M3.8 Q8, [`crate::rebase`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebasing {
+    /// The volume.
+    pub volume: Volume,
+    /// `--pool-exported` (the operator's) or `--pool-exported=agent`.
+    pub stated: Stated,
+    /// `--onto HEAD`: the head approved, with `--yes`.
+    pub onto: Option<[u8; 32]>,
+    /// `--yes`: discard; without it, only read and print.
+    pub yes: bool,
+    /// Test hook `--kill-at-rebase STEP`: the step of the discard right
+    /// after which the daemon kills itself, as `kill -9` would
+    /// ([`crate::rebase::reached`]).
+    pub kill_at: Option<skyzfs_local::inplace::rebase::Step>,
+}
+
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -1132,6 +1217,8 @@ pub enum Command {
     Serve(Serve),
     /// `detach`.
     Detach(Detach),
+    /// `rebase`.
+    Rebase(Rebasing),
     /// `status`.
     Status(Volume),
     /// `cuts`, `publish`, `publish-progress`, `withdraw`, `look` or
@@ -1167,6 +1254,7 @@ impl Command {
             Command::Delete(_) => "delete",
             Command::Serve(_) => "serve",
             Command::Detach(_) => "detach",
+            Command::Rebase(_) => "rebase",
             Command::Status(_) => "status",
             Command::Ask(ask) => match ask.request {
                 crate::control::Request::Cuts => "cuts",
@@ -1197,6 +1285,9 @@ struct Opt {
     name: &'static str,
     value: bool,
     hook: bool,
+    /// A flag that may carry a value of its own, given as `NAME=VALUE`
+    /// only (`--pool-exported=agent`); bare, its value is empty.
+    inline: bool,
     many: bool,
 }
 
@@ -1205,6 +1296,18 @@ const fn opt(name: &'static str, value: bool, hook: bool) -> Opt {
         name,
         value,
         hook,
+        inline: false,
+        many: false,
+    }
+}
+
+/// A flag that takes a value only as `NAME=VALUE` ([`Opt::inline`]).
+const fn flag_with_value(name: &'static str) -> Opt {
+    Opt {
+        name,
+        value: false,
+        hook: false,
+        inline: true,
         many: false,
     }
 }
@@ -1216,6 +1319,7 @@ const fn repeated(name: &'static str, hook: bool) -> Opt {
         name,
         value: true,
         hook,
+        inline: false,
         many: true,
     }
 }
@@ -1325,6 +1429,16 @@ const PUBLISH: &[Opt] = &[
     opt("--expiry-s", true, false),
 ];
 
+const REBASE: &[Opt] = &[
+    opt("--dir", true, false),
+    opt("--run-dir", true, false),
+    opt("--discard-local", false, false),
+    flag_with_value("--pool-exported"),
+    opt("--onto", true, false),
+    opt("--yes", false, false),
+    opt("--kill-at-rebase", true, true),
+];
+
 const DETACH: &[Opt] = &[
     opt("--dir", true, false),
     opt("--run-dir", true, false),
@@ -1357,6 +1471,12 @@ impl Given {
                 return Err(UsageError::Twice(opt.name.into()));
             }
             let value = match (opt.value, inline) {
+                (false, Some(value)) if opt.inline => {
+                    if value.is_empty() {
+                        return Err(UsageError::Value(opt.name.into(), "an empty value"));
+                    }
+                    value
+                }
                 (true, Some(value)) => value,
                 (true, None) => args
                     .next()
@@ -1916,6 +2036,57 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             Ok(Command::Detach(Detach {
                 volume: volume(&given)?,
                 async_delete_asserted: given.flag(ASYNC_DELETE_OPTION),
+            }))
+        }
+        "rebase" => {
+            let given = Given::collect(REBASE, args, hooks)?;
+            // The only kind in this version: it is named, so that a
+            // later kind (--keep-local) is not taken for it.
+            if !given.flag("--discard-local") {
+                return Err(UsageError::Missing("--discard-local"));
+            }
+            let stated = match given.get("--pool-exported") {
+                None => return Err(UsageError::Missing("--pool-exported")),
+                Some("") => Stated::Operator,
+                Some("agent") => Stated::Agent,
+                Some(_) => {
+                    return Err(UsageError::Value(
+                        "--pool-exported".into(),
+                        "bare, or =agent",
+                    ))
+                }
+            };
+            let onto = given
+                .get("--onto")
+                .map(|head| {
+                    crate::control::unhex::<32>(head).ok_or(UsageError::Value(
+                        "--onto".into(),
+                        "not 64 hexadecimal digits",
+                    ))
+                })
+                .transpose()?;
+            let yes = given.flag("--yes");
+            if yes && onto.is_none() {
+                return Err(UsageError::Value(
+                    "--yes".into(),
+                    "needs --onto HEAD, the head the dry run printed",
+                ));
+            }
+            let kill_at = given
+                .get("--kill-at-rebase")
+                .map(|step| {
+                    skyzfs_local::inplace::rebase::Step::named(step).ok_or(UsageError::Value(
+                        "--kill-at-rebase".into(),
+                        "not record, begun, token, slots, map, punch or removed",
+                    ))
+                })
+                .transpose()?;
+            Ok(Command::Rebase(Rebasing {
+                volume: volume(&given)?,
+                stated,
+                onto,
+                yes,
+                kill_at,
             }))
         }
         "status" => Ok(Command::Status(volume(&Given::collect(

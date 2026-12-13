@@ -1064,6 +1064,7 @@ const OFFERED: Uploadable = Uploadable {
 const RECORDED: CacheBase = CacheBase {
     base: ADVANCED,
     pending: None,
+    rebased: None,
 };
 
 /// A store that records each call it is asked, with what, and answers

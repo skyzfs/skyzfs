@@ -42,8 +42,8 @@ use crate::hold::Shown;
 use crate::manifest::{self, Kind, Manifest};
 use crate::record::{self, Keep, Loaded, Record, SaveError};
 use crate::zfs::{
-    Barred, Dataset, Held, Layout, PoolState, Program, Props, Snap as SnapRead, Vdev, VdevKind,
-    Zfs, ZfsError, HOLD_TAG,
+    Barred, Dataset, Held, Imported, Layout, PoolState, Program, Props, Snap as SnapRead, Vdev,
+    VdevKind, VdevSeen, Zfs, ZfsError, HOLD_TAG,
 };
 
 /// The pool's name.
@@ -52,6 +52,11 @@ pub const POOL: &str = "tank";
 pub const DEVICE: u64 = 0x10_0003;
 /// The volume.
 pub const VOLUME: [u8; 16] = [0x0f; 16];
+
+/// The path of the world's leaf, as `zpool status -P` would show it
+/// ([`Zfs::imported`]).
+pub const FAKE_DEVICE_PATH: &str = "/dev/ublkb0";
+
 /// When the world begins: 2026-11-25T01:00:00Z.
 pub const EPOCH_MS: u64 = 1_795_568_400_000;
 /// A busy pool's group interval.
@@ -577,6 +582,14 @@ pub struct World {
     /// The user properties set locally on the pool's root
     /// ([`Zfs::local`]).
     pub user_props: BTreeMap<String, String>,
+    /// The pools imported beside the world's own ([`Zfs::imported`];
+    /// M3.8 Q8).
+    pub others: Vec<Imported>,
+    /// Where set, [`Zfs::imported`] fails with it: a `zpool list` past
+    /// its limit, say.
+    pub imported_fails: Option<ZfsError>,
+    /// How many times the imported pools were read.
+    pub imported_reads: u32,
     abandon_next: bool,
     err_low_next: bool,
     erred_low: bool,
@@ -603,6 +616,9 @@ impl World {
             barred: Vec::new(),
             scrubbing: false,
             user_props: BTreeMap::new(),
+            others: Vec::new(),
+            imported_fails: None,
+            imported_reads: 0,
             daemon: FakeDaemonState::new([0xa1; 16], [0x5e; 16], 0, Vec::new()),
             refs: BTreeMap::new(),
             commits: BTreeMap::new(),
@@ -1919,6 +1935,42 @@ impl Zfs for FakeZfs {
     fn scrubbing(&mut self, pool: &str) -> Result<bool, ZfsError> {
         self.pool(pool, |_| ())?;
         Ok(self.0.borrow().scrubbing)
+    }
+
+    /// The world's pool, while imported, as [`POOL`] on the leaf
+    /// [`FAKE_DEVICE_PATH`], then [`World::others`].
+    fn imported(&mut self) -> Result<Vec<Imported>, ZfsError> {
+        let mut world = self.0.borrow_mut();
+        world.imported_reads += 1;
+        if let Some(e) = &world.imported_fails {
+            return Err(e.clone());
+        }
+        let mut pools = Vec::new();
+        if let Some(pool) = &world.pool {
+            fn seen(vdev: &Vdev, out: &mut Vec<VdevSeen>) {
+                out.push(VdevSeen {
+                    name: match vdev.rdev {
+                        Some(_) => FAKE_DEVICE_PATH.to_string(),
+                        None => vdev.guid.to_string(),
+                    },
+                    guid: vdev.guid,
+                });
+                for child in &vdev.children {
+                    seen(child, out);
+                }
+            }
+            let mut vdevs = Vec::new();
+            for vdev in &pool.layout.data {
+                seen(vdev, &mut vdevs);
+            }
+            pools.push(Imported {
+                name: POOL.to_string(),
+                guid: pool.guid,
+                vdevs,
+            });
+        }
+        pools.extend(world.others.iter().cloned());
+        Ok(pools)
     }
 
     fn local(&mut self, pool: &str, name: &str) -> Result<Option<String>, ZfsError> {

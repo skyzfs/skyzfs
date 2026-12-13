@@ -2700,7 +2700,8 @@ mod pool;
 pub(crate) mod present;
 mod space;
 pub use cache::{BaseChange, CacheFigures, TakenUp, SCRUB_EXPIRES};
-pub use present::{PendingCut, PRESENT_NAME};
+pub use present::{Approved, ApprovedRow, PendingCut, RebaseMark, PRESENT_NAME};
+pub mod rebase;
 mod start;
 pub(crate) mod state;
 /// The copies file: what the cut state keeps of a block a held cut

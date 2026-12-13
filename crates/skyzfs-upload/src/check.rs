@@ -3,6 +3,7 @@
 //! uploaded.
 
 use skynbd_types::CommitHash;
+use skyzfs_local::inplace::Approved;
 
 use crate::local::{CacheBase, Uploadable};
 use crate::row::Row;
@@ -86,7 +87,10 @@ pub enum Verdict {
 ///    committed, whatever commit the row names;
 /// 2. a cut that holds the whole volume is uploaded when head's commit is
 ///    the row's, whatever cut the row names, or, with no row, when head's
-///    commit has no group;
+///    commit has no group; or, on a `cache` volume an operator rebased
+///    (M3.8 Q8), when head is the base and the head the operator approved,
+///    and the row is the row approved with it ([`approved_row`]), whatever
+///    cut it names;
 /// 3. a cut that holds part of the volume is uploaded when the row names
 ///    the cut the intent map names as committed, and head's commit is the
 ///    row's;
@@ -103,6 +107,68 @@ pub enum Verdict {
 /// group is the row's, [`Mismatch::HeadMoved`] where it is not), and the
 /// held cuts are abandoned so that the next goes up whole.
 pub fn judge(cut: &Uploadable, row: &Row, head: CommitHash, head_group: Option<u64>) -> Verdict {
+    judge_with(cut, row, head, head_group, JudgeMutants::default())
+}
+
+/// Defects [`judge`]'s rebase rule is not to have, each a bit a test
+/// plants to see that some test catches it (M3.8 Q8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct JudgeMutants(pub(crate) u8);
+
+impl JudgeMutants {
+    /// The row read is not compared with the approved row.
+    pub(crate) const ROW_NOT_COMPARED: u8 = 1 << 0;
+    /// Head is not compared with the approved head.
+    pub(crate) const HEAD_NOT_COMPARED: u8 = 1 << 1;
+    /// Head need not be the base (the descent `Base`).
+    pub(crate) const BASE_NOT_REQUIRED: u8 = 1 << 2;
+    /// The rule takes a cut of part of the volume too.
+    pub(crate) const ANY_CUT: u8 = 1 << 3;
+
+    fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+/// Whether `row`, as read, is the row an operator's rebase approved,
+/// `approved` (M3.8 Q8): both absent, or both naming the same cut, the
+/// same commit and the same token. An unreadable row is no row approved.
+pub fn approved_row(row: &Row, approved: &Approved) -> bool {
+    match (row, approved.row) {
+        (Row::Absent, None) => true,
+        (Row::Named(named), Some(approved)) => {
+            named.cut == approved.cut
+                && named.commit == approved.commit
+                && named.token == approved.token
+        }
+        _ => false,
+    }
+}
+
+/// Whether the rebase's narrow whole rule takes `cut` (M3.8 Q8, finding
+/// 2): a `cache` volume whose header is marked "rebased", head its base
+/// and the approved head, and the row the approved row.
+fn rebase_rule(cut: &Uploadable, row: &Row, head: CommitHash, mutants: JudgeMutants) -> bool {
+    let Some(cache) = cut.cache else {
+        return false;
+    };
+    let Some(approved) = cache.rebased else {
+        return false;
+    };
+    (cut.whole || mutants.has(JudgeMutants::ANY_CUT))
+        && (head == cache.base || mutants.has(JudgeMutants::BASE_NOT_REQUIRED))
+        && (head == approved.head || mutants.has(JudgeMutants::HEAD_NOT_COMPARED))
+        && (approved_row(row, &approved) || mutants.has(JudgeMutants::ROW_NOT_COMPARED))
+}
+
+/// [`judge`], with `mutants` planted.
+pub(crate) fn judge_with(
+    cut: &Uploadable,
+    row: &Row,
+    head: CommitHash,
+    head_group: Option<u64>,
+    mutants: JudgeMutants,
+) -> Verdict {
     let named = match row {
         Row::Unreadable(_) => return Verdict::Mismatch(Mismatch::Unreadable),
         Row::Absent => None,
@@ -120,6 +186,9 @@ pub fn judge(cut: &Uploadable, row: &Row, head: CommitHash, head_group: Option<u
             None => head_group == Some(named.cut.group),
         },
     };
+    if rebase_rule(cut, row, head, mutants) {
+        return Verdict::Upload(Rule::Whole);
+    }
     if cut.whole {
         return if head_is_the_rows {
             Verdict::Upload(Rule::Whole)
@@ -203,7 +272,7 @@ pub fn descent(
 
 #[cfg(test)]
 mod tests {
-    use skyzfs_local::inplace::{CommittedCut, PendingCut};
+    use skyzfs_local::inplace::{ApprovedRow, CommittedCut, PendingCut};
 
     use super::*;
     use crate::row::{Named, RowError};
@@ -473,10 +542,12 @@ mod tests {
                 cut: pending,
                 token: Some(TOKEN),
             }),
+            rebased: None,
         };
         let without = CacheBase {
             base,
             pending: None,
+            rebased: None,
         };
         let row_with = |cut: CommittedCut, commit: Option<CommitHash>, token: Option<[u8; 16]>| {
             Row::Named(Named { cut, commit, token })
@@ -543,6 +614,7 @@ mod tests {
                 cut: pending,
                 token: None,
             }),
+            rebased: None,
         };
         assert_eq!(
             descent(
@@ -557,5 +629,139 @@ mod tests {
             descent(&untokened, &row(pending, Some(next)), next, Some(base)),
             Descent::None
         );
+    }
+
+    /// M3.8 Q8's narrow whole rule: the first whole cut after a discard
+    /// goes up where head is the base and the approved head, and the row
+    /// is the approved row, whatever cut it names; with another row,
+    /// another head, a cut of part of the volume, or no mark, the rules
+    /// are as before. Each of the rule's three conditions, and its
+    /// limit to a whole cut, is held by a test that its mutant fails.
+    #[test]
+    fn a_rebased_volume_uploads_its_whole_cut_onto_the_approved_head_and_row_only() {
+        // Head H, which an operator's rollback made of an older cut's
+        // snapshot: its group is 30, and the row still names cut 4 with
+        // its commit (not H).
+        let h: CommitHash = [0x4e; 32];
+        let h_group = Some(30);
+        let r = Named {
+            cut: BASE,
+            commit: Some(commit_of(40)),
+            token: Some(*b"the old token..."),
+        };
+        let approved_r = Approved {
+            head: h,
+            row: Some(ApprovedRow {
+                cut: r.cut,
+                commit: r.commit,
+                token: r.token,
+            }),
+        };
+        let cache = |base: CommitHash, rebased: Option<Approved>| {
+            Some(CacheBase {
+                base,
+                pending: None,
+                rebased,
+            })
+        };
+        // The first cut of a new state: whole, onto nothing.
+        let first = |c| Uploadable {
+            base: None,
+            cache: c,
+            ..whole()
+        };
+        let rebased = first(cache(h, Some(approved_r)));
+        let row_r = Row::Named(r);
+        let all = JudgeMutants::default();
+        let verdict = |cut: &Uploadable, row: &Row, head, mutants| {
+            judge_with(cut, row, head, h_group, mutants)
+        };
+        let upload = Verdict::Upload(Rule::Whole);
+        let moved = Verdict::Mismatch(Mismatch::HeadMoved);
+        // With the mark and the row R.
+        assert_eq!(verdict(&rebased, &row_r, h, all), upload);
+        // Absent where the approval read none, with head's group.
+        let approved_none = Approved { head: h, row: None };
+        let absent = first(cache(h, Some(approved_none)));
+        assert_eq!(verdict(&absent, &Row::Absent, h, all), upload);
+        assert_eq!(verdict(&absent, &row_r, h, all), moved);
+        assert_eq!(verdict(&rebased, &Row::Absent, h, all), moved);
+        // Without the mark, today's rule: head is not the row's commit.
+        let unmarked = first(cache(h, None));
+        assert_eq!(verdict(&unmarked, &row_r, h, all), moved);
+        // Another row: the first commit landed (the re-vet's sequence:
+        // its advance lost, head rolled back to H), or a row that differs
+        // from R in its cut, its commit or its token.
+        let landed = Named {
+            cut: CommittedCut {
+                state: STATE,
+                number: 1,
+                group: 50,
+            },
+            commit: Some(commit_of(50)),
+            token: Some(*b"the first token."),
+        };
+        let others = [
+            landed,
+            Named {
+                cut: CommittedCut { number: 3, ..r.cut },
+                ..r
+            },
+            Named {
+                commit: Some(commit_of(41)),
+                ..r
+            },
+            Named { token: None, ..r },
+        ];
+        for other in others {
+            let row = Row::Named(other);
+            assert_eq!(verdict(&rebased, &row, h, all), moved, "{other:?}");
+            let caught = JudgeMutants(JudgeMutants::ROW_NOT_COMPARED);
+            assert_eq!(verdict(&rebased, &row, h, caught), upload, "{other:?}");
+        }
+        // An unreadable row stays a mismatch, mutant or not.
+        let unreadable = Row::Unreadable(RowError::Version(4));
+        for mutants in [all, JudgeMutants(JudgeMutants::ROW_NOT_COMPARED)] {
+            assert_eq!(
+                verdict(&rebased, &unreadable, h, mutants),
+                Verdict::Mismatch(Mismatch::Unreadable)
+            );
+        }
+        // Head is not the base: it moved after the approval (which the
+        // driver stops at, as no descent, before it judges).
+        let elsewhere = [0x51; 32];
+        assert_eq!(verdict(&rebased, &row_r, elsewhere, all), moved);
+        let caught =
+            JudgeMutants(JudgeMutants::BASE_NOT_REQUIRED | JudgeMutants::HEAD_NOT_COMPARED);
+        assert_eq!(verdict(&rebased, &row_r, elsewhere, caught), upload);
+        // Head is the base and not the approved head: a map whose base
+        // moved on and kept the mark.
+        let moved_on = first(cache(elsewhere, Some(approved_r)));
+        assert_eq!(verdict(&moved_on, &row_r, elsewhere, all), moved);
+        let caught = JudgeMutants(JudgeMutants::HEAD_NOT_COMPARED);
+        assert_eq!(verdict(&moved_on, &row_r, elsewhere, caught), upload);
+        // The approved head and not the base: an approval the base never
+        // took.
+        let not_taken = first(cache(elsewhere, Some(approved_r)));
+        assert_eq!(verdict(&not_taken, &row_r, h, all), moved);
+        let caught = JudgeMutants(JudgeMutants::BASE_NOT_REQUIRED);
+        assert_eq!(verdict(&not_taken, &row_r, h, caught), upload);
+        // A cut of part of the volume keeps today's rules.
+        let part = Uploadable {
+            whole: false,
+            ..rebased
+        };
+        assert_eq!(
+            verdict(&part, &row_r, h, all),
+            Verdict::Mismatch(Mismatch::NotTheBase)
+        );
+        let caught = JudgeMutants(JudgeMutants::ANY_CUT);
+        assert_eq!(verdict(&part, &row_r, h, caught), upload);
+        // A row naming the cut is still its commit first.
+        let named_cut = Row::Named(Named {
+            cut: rebased.row(),
+            ..r
+        });
+        assert_eq!(verdict(&rebased, &named_cut, h, all), Verdict::Committed);
     }
 }

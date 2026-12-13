@@ -126,7 +126,7 @@ use std::time::{Duration, Instant};
 
 use skyzfs_blk::{BlkError, Buf, Op, Request, RequestId, BLOCK_SIZE};
 
-use super::present::{Firming, PendingCut, PresentMap, TakeUp, NO_BOOT};
+use super::present::{Approved, Firming, PendingCut, PresentMap, RebaseMark, TakeUp, NO_BOOT};
 use super::{InPlace, Mutants, NotBegun};
 use crate::fetch::Fetch;
 use crate::io::{Dir, File};
@@ -1595,6 +1595,28 @@ impl<D: Dir> InPlace<D> {
     /// The pending cut a `cache` volume's map records (M3.1c).
     pub fn cache_pending(&self) -> Option<PendingCut> {
         self.cache.as_ref().and_then(|cache| cache.map.pending())
+    }
+
+    /// What a rebase approved, where a `cache` volume's map is marked
+    /// rebased (M3.8 Q8): kept from the rebase until the next advance of
+    /// the base. A store is never started under a mark of a rebase begun
+    /// (the open refuses it).
+    pub fn cache_rebased(&self) -> Option<Approved> {
+        match self.cache.as_ref()?.map.rebase_mark()? {
+            RebaseMark::Rebased(approved) => Some(approved),
+            RebaseMark::Begun(_) => None,
+        }
+    }
+
+    /// Plant the rebase's `mutants` in a `cache` volume's map, for the
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn plant_rebase(&mut self, mutants: u16) {
+        if let Some(cache) = &mut self.cache {
+            cache
+                .map
+                .plant_rebase(super::present::RebaseMutants(mutants));
+        }
     }
 
     /// Let a `cache` volume's eviction go on, or stop it (M3.1c): the

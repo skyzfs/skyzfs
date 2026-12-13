@@ -31,7 +31,7 @@ use skynbd_store::{
 };
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_blk::{Base, BlockTarget, Buf, Op, Request, RequestId};
-use skyzfs_local::fetch::{BaseContent, FakeFetch};
+use skyzfs_local::fetch::{BaseContent, FakeControl, FakeFetch};
 use skyzfs_local::inplace::{
     create, create_cache, lock, records_for, words_for, BaseChange, CommittedCut, CutRegion,
     CutSlice, HoldCuts, InPlace, Lost, MemRegion, OpenOptions, Opened, VolumeConfig,
@@ -213,6 +213,29 @@ impl Fixture {
     /// that a failed volume is to be served again
     /// (`OpenOptions::acknowledge_failure`).
     pub fn start_acknowledging(&self, acknowledge: bool) -> InPlace<SimDisk> {
+        let base: BaseContent = Arc::new(|block, into: &mut [u8]| into.fill(old_byte(block)));
+        self.start_on(acknowledge, base).0
+    }
+
+    /// [`Fixture::start`], with a `cache` volume's absent blocks fetched
+    /// from `content`, the whole volume (a base other than the first:
+    /// what an operator's rebase approved, M3.8 Q8), and the fetch's
+    /// control.
+    pub fn start_serving(&self, content: Vec<u8>) -> (InPlace<SimDisk>, FakeControl) {
+        let content = Arc::new(content);
+        let base: BaseContent = Arc::new(move |block, into: &mut [u8]| {
+            let at = (block * BLOCK) as usize;
+            into.copy_from_slice(&content[at..at + into.len()]);
+        });
+        let (store, control) = self.start_on(false, base);
+        (store, control.expect("a cache volume"))
+    }
+
+    fn start_on(
+        &self,
+        acknowledge: bool,
+        base: BaseContent,
+    ) -> (InPlace<SimDisk>, Option<FakeControl>) {
         let options = OpenOptions {
             acknowledge_failure: acknowledge,
             hold_cuts: Some(HoldCuts {
@@ -233,12 +256,37 @@ impl Fixture {
         )
         .map_err(|(e, _)| e)
         .expect("opens");
+        let mut control = None;
         if self.base.is_some() {
-            let base: BaseContent = Arc::new(|block, into: &mut [u8]| into.fill(old_byte(block)));
-            opened.serve_cache(Box::new(FakeFetch::new(base).0), BOOT);
+            let (fetch, fake) = FakeFetch::new(base);
+            opened.serve_cache(Box::new(fetch), BOOT);
+            control = Some(fake);
         }
         opened.device_taken_over();
-        opened.start(None).expect("the in-place store")
+        (opened.start(None).expect("the in-place store"), control)
+    }
+
+    /// The whole volume as `store` reads it, a request at a time.
+    pub fn read_all(&mut self, store: &mut InPlace<SimDisk>) -> Vec<u8> {
+        const AT_ONCE: u64 = 16;
+        let mut volume = Vec::with_capacity(SIZE as usize);
+        for first in (0..BLOCKS).step_by(AT_ONCE as usize) {
+            let id = RequestId(self.next_id);
+            self.next_id += 1;
+            let op = Op::Read {
+                offset: first * BLOCK,
+                buf: Buf::zeroed(AT_ONCE as usize),
+            };
+            store.submit(Request { id, op }).expect("submitted");
+            let mut done = Vec::new();
+            while done.is_empty() {
+                store.wait(&mut done, WAIT);
+            }
+            let done = done.pop().expect("a completion");
+            done.result.expect("the read");
+            volume.extend_from_slice(&done.buf.expect("the read's buffer"));
+        }
+        volume
     }
 
     /// Object storage, through a refs object of its own over the store.

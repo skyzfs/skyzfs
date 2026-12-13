@@ -2004,6 +2004,7 @@ impl Store for Restarted {
         Some(skyzfs_upload::CacheBase {
             base: [0xB5; 32],
             pending: None,
+            rebased: None,
         })
     }
     fn allow_eviction(&mut self, allowed: bool) {

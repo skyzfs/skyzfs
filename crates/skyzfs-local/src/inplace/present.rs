@@ -91,7 +91,7 @@
 //! | bytes | what |
 //! |---|---|
 //! | 16..24 | the magic, `SKZPRSNT` |
-//! | 24..28 | the version, 3 |
+//! | 24..28 | the version, 3, or 4 while a rebase's mark is set |
 //! | 32..48 | the volume's identity |
 //! | 48..56 | the volume's blocks |
 //! | 56..64 | the table's slots |
@@ -99,17 +99,48 @@
 //! | 80 | 1 where a base is named, else 0 |
 //! | 81 | 1 where a pending cut is named, else 0 (version 2) |
 //! | 82 | 1 where the pending cut's token is named, else 0 (version 3) |
+//! | 83 | the rebase's mark: 1 begun, 2 rebased (version 4 only) |
+//! | 84 | 1 where the approved row is named, else 0 (version 4) |
+//! | 85 | 1 where the approved row names a commit, else 0 (version 4) |
+//! | 86 | 1 where the approved row names a token, else 0 (version 4) |
 //! | 88..120 | the base commit, where named |
 //! | 120..136 | the pending cut's state, where named (version 2) |
 //! | 136..144 | its number |
 //! | 144..152 | its transaction group |
 //! | 152..168 | its token, where named (version 3) |
+//! | 168..200 | the approved head (version 4) |
+//! | 200..216 | the approved row's cut state, where named (version 4) |
+//! | 216..224 | its number |
+//! | 224..232 | its transaction group |
+//! | 232..264 | its commit, where named |
+//! | 264..280 | its token, where named |
 //!
 //! Every other byte up to the checksum is zero, and a header with one
 //! that is not is refused: a later version may give it a meaning (nit
 //! 4 of #198's review). Version 2 is version 3 with no token, and
 //! version 1 is version 2 with no pending cut; both are read so. A token
 //! is named only with a pending cut.
+//!
+//! **The rebase's mark** (M3.8 Q8, `skyzfsd rebase --discard-local`;
+//! [`super::rebase`]). Version 4 is version 3 with a mark, and is
+//! written only while the mark is set; a header with no mark is written
+//! as version 3, and a version 4 header with no mark is refused. The
+//! mark is "begun" (the rebase's step R2: a start refuses the volume)
+//! or "rebased" (step R4: the map was emptied onto the approved head),
+//! with the head and the row the operator approved: head's row as read
+//! with head at `--yes`, absent or the cut, commit and token it named.
+//! The rebased mark is what lets the first whole cut after the rebase
+//! go up onto that head under that row (`skyzfs_upload::check::judge`).
+//! Every advance of the base clears it ([`PresentMap::advance`]), and
+//! the header goes back to version 3; a pending cut keeps it
+//! ([`PresentMap::set_pending`]).
+//!
+//! A reader of versions 1 to 3 (a daemon from before M3.8 Q8) refuses a
+//! version 4 header at the open, on *any* copy of page 0 that carries
+//! the magic, not only the newest: so the two older copies of the
+//! header keep such a daemon out for about two header writes after the
+//! mark is cleared. This errs safe and is kept on purpose (a unit test
+//! pins it).
 //!
 //! **The pending cut** (M3.1c, the lead's ruling after the review's vet
 //! of comment 213052078 on b557b740). A `cache` volume's cut holds its
@@ -177,6 +208,102 @@ pub(crate) const VERSION_NO_TOKEN: u32 = 2;
 
 /// The version before M3.1c, whose header has no pending cut.
 pub(crate) const VERSION_NO_PENDING: u32 = 1;
+
+/// The version of a header that carries a rebase's mark (M3.8 Q8): only
+/// while the mark is set, version 3 otherwise.
+pub(crate) const VERSION_REBASE: u32 = 4;
+
+/// The versions this daemon reads.
+pub(crate) const VERSIONS_READ: [u32; 4] = [
+    VERSION_NO_PENDING,
+    VERSION_NO_TOKEN,
+    VERSION,
+    VERSION_REBASE,
+];
+
+/// The row as an operator approved it at `skyzfsd rebase --yes` (M3.8
+/// Q8): what head's row named when it was read with head, a cut, the
+/// commit it named (none in a row of version 1) and its token (none in
+/// a row of version 1 or 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovedRow {
+    /// The cut, by its identity.
+    pub cut: CommittedCut,
+    /// The commit the row named.
+    pub commit: Option<[u8; 32]>,
+    /// The token the row named.
+    pub token: Option<[u8; 16]>,
+}
+
+/// What an operator's rebase approved (M3.8 Q8): head as it was read
+/// and printed, and head's row read with it (`None`: no row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Approved {
+    /// The approved head: the base the rebase gives the volume.
+    pub head: [u8; 32],
+    /// The approved row.
+    pub row: Option<ApprovedRow>,
+}
+
+/// A rebase's mark in the present map's header (version 4; M3.8 Q8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebaseMark {
+    /// Step R2: the rebase has begun. A start refuses the volume.
+    Begun(Approved),
+    /// Step R4: the map is emptied onto the approved head, which is the
+    /// base. Cleared by the next advance of the base.
+    Rebased(Approved),
+}
+
+impl RebaseMark {
+    /// What the rebase approved.
+    pub fn approved(&self) -> Approved {
+        match *self {
+            RebaseMark::Begun(approved) | RebaseMark::Rebased(approved) => approved,
+        }
+    }
+
+    fn code(&self) -> u8 {
+        match self {
+            RebaseMark::Begun(_) => 1,
+            RebaseMark::Rebased(_) => 2,
+        }
+    }
+}
+
+/// Defects of the rebase (M3.8 Q8), for the tests that show each rule
+/// is tested (kept apart from [`Mutants`], whose bits are nearly all
+/// taken, as `ScrubMutants` and `EvictMutants` are).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RebaseMutants(pub(crate) u16);
+
+impl RebaseMutants {
+    /// An advance of the base keeps the rebase's mark.
+    pub(crate) const ADVANCE_KEEPS_MARK: u16 = 1 << 0;
+    /// A pending cut clears the rebase's mark.
+    pub(crate) const PENDING_CLEARS_MARK: u16 = 1 << 1;
+    /// Step R4 writes and syncs the header before the slots' pages.
+    pub(crate) const HEADER_BEFORE_SLOTS: u16 = 1 << 2;
+    /// A re-run's step R4 leaves the slots alone where the header is
+    /// marked rebased already.
+    pub(crate) const RERUN_SKIPS_SLOTS: u16 = 1 << 3;
+    /// The image is punched before step R4 (N1's order broken).
+    pub(crate) const PUNCH_BEFORE_MAP: u16 = 1 << 4;
+    /// Step R3 writes no new start token.
+    pub(crate) const NO_NEW_TOKEN: u16 = 1 << 5;
+    /// A start takes no notice of the rebase's record.
+    pub(crate) const OPEN_IGNORES_RECORD: u16 = 1 << 6;
+    /// A start takes no notice of a header marked begun.
+    pub(crate) const OPEN_IGNORES_BEGUN: u16 = 1 << 7;
+    /// Steps R2 to R6 start without syncing the directory: a record a
+    /// run before renamed in, and did not make durable, stays so under
+    /// the header marked begun.
+    pub(crate) const RERUN_SKIPS_DIR_SYNC: u16 = 1 << 8;
+
+    pub(crate) fn has(self, flag: u16) -> bool {
+        self.0 & flag != 0
+    }
+}
 
 /// A cut recorded as pending onto a `cache` volume's base (M3.1c), with
 /// the token drawn for it (S1 of #207's review; the module docs of
@@ -271,7 +398,7 @@ pub enum Unreadable {
     #[error("the present map is not of this format: {0}")]
     Format(String),
     /// Another version of the format, read before the checksum.
-    #[error("the present map is of version {0}, and this daemon reads version {VERSION}")]
+    #[error("the present map is of version {0}, and this daemon reads versions 1 to 4")]
     Version(u32),
     /// Another volume's.
     #[error("the present map is another volume's")]
@@ -378,6 +505,8 @@ pub(crate) struct PresentMap {
     /// The cut recorded as about to be committed onto `base` (M3.1c),
     /// by its identity and not by a commit (see `BaseChange::Pending`).
     pending: Option<PendingCut>,
+    /// A rebase's mark (M3.8 Q8; [module docs](self)).
+    rebase: Option<RebaseMark>,
     slots: Vec<Slot>,
     /// The slot of each chunk that has one.
     by_chunk: BTreeMap<u64, usize>,
@@ -398,6 +527,7 @@ pub(crate) struct PresentMap {
     /// ([`PresentMap::used`]).
     used: u64,
     mutants: Mutants,
+    rebase_mutants: RebaseMutants,
 }
 
 impl PresentMap {
@@ -419,6 +549,7 @@ impl PresentMap {
             header_written: None,
             header_syncing: None,
             pending: None,
+            rebase: None,
             slots: vec![Slot::EMPTY; shape.slots as usize],
             by_chunk: BTreeMap::new(),
             tentative: BTreeSet::new(),
@@ -429,6 +560,7 @@ impl PresentMap {
             present: 0,
             used: 0,
             mutants,
+            rebase_mutants: RebaseMutants::default(),
         }
     }
 
@@ -469,6 +601,18 @@ impl PresentMap {
     /// instance wrote by direct I/O can still be in the device's
     /// cache).
     pub(crate) fn read(bytes: &[u8], shape: Shape, mutants: Mutants) -> Result<Self, Unreadable> {
+        Self::read_versions(bytes, shape, mutants, &VERSIONS_READ)
+    }
+
+    /// [`PresentMap::read`], by a reader of the versions `known` only:
+    /// the tests read so as a daemon from before M3.8 Q8 does (versions 1
+    /// to 3), which the rigs cannot hold.
+    pub(crate) fn read_versions(
+        bytes: &[u8],
+        shape: Shape,
+        mutants: Mutants,
+        known: &[u32],
+    ) -> Result<Self, Unreadable> {
         if (bytes.len() as u64) < shape.file_len() {
             return Err(Unreadable::Missing);
         }
@@ -486,7 +630,7 @@ impl PresentMap {
             let page = copy_of(0, c);
             if page[BODY_AT..BODY_AT + 8] == MAGIC {
                 let version = u32_at(page, BODY_AT + 8);
-                if ![VERSION, VERSION_NO_TOKEN, VERSION_NO_PENDING].contains(&version) {
+                if !known.contains(&version) {
                     return Err(Unreadable::Version(version));
                 }
             }
@@ -537,10 +681,10 @@ impl PresentMap {
             other => return Err(Unreadable::Format(format!("base flag {other}"))),
         };
         // Version 1 has no pending cut and version 2 no token, and each
-        // leaves its flag zero.
+        // leaves its flag zero; version 4 is version 3 with a mark.
         let version = u32_at(header, BODY_AT + 8);
         let with_pending = version != VERSION_NO_PENDING;
-        let with_token = version == VERSION;
+        let with_token = version == VERSION || version == VERSION_REBASE;
         let cut = match header[81] {
             0 => None,
             1 if with_pending => Some(CommittedCut {
@@ -559,10 +703,15 @@ impl PresentMap {
         };
         map.pending = cut.map(|cut| PendingCut { cut, token });
         map.synced_base = map.base;
+        map.rebase = if version == VERSION_REBASE {
+            Some(rebase_mark(header)?)
+        } else {
+            None
+        };
         // Nothing else is written: bytes this version leaves zero and
         // are not are refused, which keeps them for a later version (nit
         // 4 of #198's review).
-        let mut zero = vec![(28, 32), (83, 88), (168, SUM_AT)];
+        let mut zero = vec![(28, 32)];
         if map.base.is_none() {
             zero.push((88, 120));
         }
@@ -571,6 +720,23 @@ impl PresentMap {
         }
         if token.is_none() {
             zero.push((152, 168));
+        }
+        match map.rebase.map(|mark| mark.approved().row) {
+            None => zero.extend([(83, 88), (168, SUM_AT)]),
+            Some(row) => {
+                zero.extend([(87, 88), (280, SUM_AT)]);
+                match row {
+                    None => zero.push((200, 280)),
+                    Some(row) => {
+                        if row.commit.is_none() {
+                            zero.push((232, 264));
+                        }
+                        if row.token.is_none() {
+                            zero.push((264, 280));
+                        }
+                    }
+                }
+            }
         }
         for (from, to) in zero {
             if header[from..to].iter().any(|&b| b != 0) {
@@ -677,18 +843,65 @@ impl PresentMap {
 
     /// Name `cut` as the one about to be committed onto the base, before
     /// its head swap (M3.1c; [module docs](self)). The header is to be
-    /// written.
+    /// written. A rebase's mark stays (M3.8 Q8): a death between this and
+    /// the swap finds head and the row as approved still.
     pub(crate) fn set_pending(&mut self, cut: PendingCut) {
         self.pending = Some(cut);
+        if self.rebase_mutants.has(RebaseMutants::PENDING_CLEARS_MARK) {
+            // The defect: the mark goes with the record of the cut.
+            self.rebase = None;
+        }
         self.dirty.insert(0);
     }
 
     /// The pending cut's commit, `commit`, has landed: it is the base
-    /// now, and no cut is pending (M3.1c). The header is to be written.
+    /// now, and no cut is pending (M3.1c). A rebase's mark is cleared
+    /// with it, in the same header (M3.8 Q8), which is written as version
+    /// 3 again. The header is to be written.
     pub(crate) fn advance(&mut self, commit: [u8; 32]) {
         self.base = Some(commit);
         self.pending = None;
+        if !self.rebase_mutants.has(RebaseMutants::ADVANCE_KEEPS_MARK) {
+            self.rebase = None;
+        }
         self.dirty.insert(0);
+    }
+
+    /// A rebase's mark (M3.8 Q8).
+    pub(crate) fn rebase_mark(&self) -> Option<RebaseMark> {
+        self.rebase
+    }
+
+    /// Set or clear a rebase's mark (M3.8 Q8): the header is to be
+    /// written, as version 4 while a mark is set.
+    pub(crate) fn set_rebase_mark(&mut self, mark: Option<RebaseMark>) {
+        self.rebase = mark;
+        self.dirty.insert(0);
+    }
+
+    /// Drop the pending cut, for a rebase's step R4: the header is to be
+    /// written.
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending = None;
+        self.dirty.insert(0);
+    }
+
+    /// Empty every slot, for a rebase's step R4 (M3.8 Q8): every page of
+    /// slots is to be written, also one that held no mark, so that a
+    /// re-run of the step writes every slot again whatever the header
+    /// says.
+    pub(crate) fn empty_all(&mut self) {
+        self.slots.fill(Slot::EMPTY);
+        self.by_chunk.clear();
+        self.tentative.clear();
+        self.present = 0;
+        self.used = 0;
+        self.dirty.extend(1..self.shape.pages());
+    }
+
+    /// Plant the rebase's `mutants`, for the tests.
+    pub(crate) fn plant_rebase(&mut self, mutants: RebaseMutants) {
+        self.rebase_mutants = mutants;
     }
 
     /// Trust no tentative mark from here on, in any boot: the header is
@@ -1102,7 +1315,12 @@ impl PresentMap {
 
     fn header_into(&self, image: &mut [u8]) {
         image[BODY_AT..BODY_AT + 8].copy_from_slice(&MAGIC);
-        image[24..28].copy_from_slice(&VERSION.to_le_bytes());
+        let version = if self.rebase.is_some() {
+            VERSION_REBASE
+        } else {
+            VERSION
+        };
+        image[24..28].copy_from_slice(&version.to_le_bytes());
         image[32..48].copy_from_slice(&self.shape.identity);
         image[48..56].copy_from_slice(&self.shape.blocks.to_le_bytes());
         image[56..64].copy_from_slice(&self.shape.slots.to_le_bytes());
@@ -1119,6 +1337,25 @@ impl PresentMap {
             if let Some(token) = token {
                 image[82] = 1;
                 image[152..168].copy_from_slice(&token);
+            }
+        }
+        if let Some(mark) = self.rebase {
+            image[83] = mark.code();
+            let approved = mark.approved();
+            image[168..200].copy_from_slice(&approved.head);
+            if let Some(row) = approved.row {
+                image[84] = 1;
+                image[200..216].copy_from_slice(&row.cut.state);
+                image[216..224].copy_from_slice(&row.cut.number.to_le_bytes());
+                image[224..232].copy_from_slice(&row.cut.group.to_le_bytes());
+                if let Some(commit) = row.commit {
+                    image[85] = 1;
+                    image[232..264].copy_from_slice(&commit);
+                }
+                if let Some(token) = row.token {
+                    image[86] = 1;
+                    image[264..280].copy_from_slice(&token);
+                }
             }
         }
     }
@@ -1154,6 +1391,46 @@ impl PresentMap {
         for (page, copy) in covered {
             self.copies[page as usize].synced = Some(copy);
         }
+    }
+}
+
+/// A version 4 header's mark ([module docs](self)).
+fn rebase_mark(header: &[u8]) -> Result<RebaseMark, Unreadable> {
+    let flag = |at: usize, what: &str| match header[at] {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(Unreadable::Format(format!("{what} flag {other}"))),
+    };
+    let row = if flag(84, "approved row")? {
+        Some(ApprovedRow {
+            cut: CommittedCut {
+                state: header[200..216].try_into().unwrap_or([0; 16]),
+                number: u64_at(header, 216),
+                group: u64_at(header, 224),
+            },
+            commit: flag(85, "approved commit")?
+                .then(|| header[232..264].try_into().unwrap_or([0; 32])),
+            token: flag(86, "approved token")?
+                .then(|| header[264..280].try_into().unwrap_or([0; 16])),
+        })
+    } else {
+        if header[85] != 0 || header[86] != 0 {
+            return Err(Unreadable::Format(
+                "an approved commit or token with no approved row".into(),
+            ));
+        }
+        None
+    };
+    let approved = Approved {
+        head: header[168..200].try_into().unwrap_or([0; 32]),
+        row,
+    };
+    match header[83] {
+        1 => Ok(RebaseMark::Begun(approved)),
+        2 => Ok(RebaseMark::Rebased(approved)),
+        other => Err(Unreadable::Format(format!(
+            "a header of version 4 with rebase mark {other}"
+        ))),
     }
 }
 

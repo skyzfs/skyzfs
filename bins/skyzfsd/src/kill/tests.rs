@@ -1656,6 +1656,7 @@ impl Local for Flags {
 const RECORDED: CacheBase = CacheBase {
     base: [0xB5; 32],
     pending: None,
+    rebased: None,
 };
 
 /// Tell `local` each word of the eviction and of the driver's check,

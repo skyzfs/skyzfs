@@ -1063,7 +1063,8 @@ impl UploadShown {
                 self.why.said()
             ),
             UploadStateShown::NoDescent => format!(
-                "no descent: {}; an operator's way out is M3.8's",
+                "no descent: {}; the way out is `skyzfsd rebase` (or `skyzfs-agent rebase`), \
+                 with the volume stopped and its pool exported",
                 self.why.said()
             ),
             UploadStateShown::WholeLost => format!(
