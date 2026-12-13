@@ -78,8 +78,11 @@ HM_P=${CUT_HM_P:-}
 HM_RATE=${CUT_HM_RATE:-8}
 HM_LEAD=${CUT_HM_LEAD:-2048}
 HM_LEAD_S=${CUT_HM_LEAD_S:-120}
-# How long the status has to say waiting (the fetcher's first tries may
-# take a while: chyd's round c took 29 s, run 49113274520); the read of
+# How long the script waits for the status to say waiting (the check
+# passes it within WAITS_S of cache_hydm_check.py, 10 s, with fetches
+# under way when storage stops; the script waits longer so that a late
+# word is recorded with its seconds: chyd's round c, whose serve starts
+# with storage already down, took 29 s, run 49113274520); the read of
 # the present chunks while storage is down; the polls of the outage.
 HM_WAIT_S=${CUT_HM_WAIT_S:-90}
 HM_OUTAGE_READ_S=${CUT_HM_OUTAGE_READ_S:-120}

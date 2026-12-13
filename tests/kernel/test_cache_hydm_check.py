@@ -230,7 +230,9 @@ class Working(Base):
         _, _, lines = self.got()
         self.assertIn('6 s', lines['ext4_m_waits'][1])
         self.assertIn('3 writes among the blocks asked', lines['xfs_m_asked'][1])
-        self.assertIn('caught by ext4_mc_writes_kept', lines['ctl_overwrites'][1])
+        self.assertIn('caught by ext4_mc_writes_kept: 3 writes into blocks the walk had asked for',
+                      lines['ctl_overwrites'][1])
+        self.assertIn('at most 10 s', lines['ext4_m_waits'][1])
 
 
 class Outage(Base):
@@ -240,6 +242,15 @@ class Outage(Base):
                 cache_hydrate_filled=FILLED)
         self.assertPin('ext4_m_waits', 'FAILED', 1)
         self.assertEqual(self.got()[0]['ext4_m_outage'], 'INFO')
+
+    def test_waiting_past_the_bound_fails(self):
+        # The daemon says waiting once a fetch is 5 s old: 30 s is not that.
+        self.c.w('ext4-m-waiting-wait.tsv', 'seconds\t30\nlimit\t90\n')
+        self.assertIn('past 10 s', self.assertPin('ext4_m_waits', 'FAILED', 1))
+
+    def test_waiting_at_the_bound_passes(self):
+        self.c.w('xfs-m-waiting-wait.tsv', f'seconds\t{mc.WAITS_S}\nlimit\t90\n')
+        self.assertPin('xfs_m_waits', 'ok', 0)
 
     def test_a_walk_not_under_way_is_not_reached(self):
         self.st('xfs-m-lead-status.txt', cache_hydrate='promoted', cache_hydrated=BLOCKS, cache_hydrate_total=BLOCKS)
@@ -326,6 +337,12 @@ class AfterIt(Base):
         self.assertPin('ext4_m_promoted', 'FAILED', 1)
         self.assertPin('ext4_m_fetched', 'INFO')
 
+    def test_promoted_with_no_running_after_storage_came_back_fails(self):
+        # Storage back, and the walk never said running before promoted.
+        rows = [dict(cache_hydrate='waiting'), dict(cache_hydrate='promoted')]
+        self.c.w('xfs-m-polls.tsv', poll_rows(rows))
+        self.assertIn('no poll saying running', self.assertPin('xfs_m_promoted', 'FAILED', 1))
+
     def test_a_block_filled_twice_fails(self):
         self.final(cache_filled=BLOCKS - PRESENT + 1)
         self.assertIn('more blocks filled', self.assertPin('ext4_m_fetched', 'FAILED', 1))
@@ -397,6 +414,33 @@ class Control(Base):
         for c in WCHUNKS:
             self.c.wb(f'ext4-mc-chunk-{c}.bin', with_writes(c, WRITES))
         self.assertIn('not caught', self.assertPin('ctl_overwrites', 'FAILED', 1))
+
+    def test_the_pin_an_error_under_the_plant_is_not_caught(self):
+        # A chunk read that failed makes writes_kept ERROR: the control
+        # shows nothing, it is not CAUGHT.
+        c = [b for b, k in WRITES if k == 'asked'][0] // 256
+        self.c.w(f'ext4-mc-chunk-{c}.rc', '1\n')
+        self.assertIn('(under --plant hydrate-overwrites)', self.assertPin('ext4_mc_writes_kept', 'ERROR'))
+        self.assertIn('read ERROR under the plant', self.assertPin('ctl_overwrites', 'ERROR', 2))
+
+    def test_a_loss_that_is_not_the_plants_is_not_caught(self):
+        # Under the plant the asked writes were kept and a present write
+        # was lost: writes_kept FAILED, but not by the fill over a write
+        # the walk had asked for.
+        for c in WCHUNKS:
+            self.c.wb(f'ext4-mc-chunk-{c}.bin', with_writes(c, [x for x in WRITES if x[1] != 'present']))
+        self.assertIn('(under --plant hydrate-overwrites) FAILED', self.assertPin('ext4_mc_writes_kept', 'INFO'))
+        self.assertIn('not caught by its own fault', self.assertPin('ctl_overwrites', 'FAILED', 1))
+
+    def test_an_asked_write_holding_neither_is_not_caught(self):
+        # An asked write lost to bytes that are not head's is not the fill.
+        for c in WCHUNKS:
+            data = bytearray(with_writes(c, WRITES))
+            for b, k in WRITES:
+                if k == 'asked' and b // 256 == c:
+                    data[(b % 256) * 4096] ^= 1
+            self.c.wb(f'ext4-mc-chunk-{c}.bin', bytes(data))
+        self.assertPin('ctl_overwrites', 'FAILED', 1)
 
     def test_the_plant_not_said_is_an_error(self):
         self.c.w('ext4-mc-s2.log', 'skyzfsd: serving device 0 (taken over)\n')

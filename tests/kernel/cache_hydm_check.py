@@ -37,8 +37,11 @@ A round (R = F_m, and ext4_mc under the plant):
 - R_walking: when object storage was stopped the walk was under way:
   cache_hydrate running, cache_hydrated past A0 and below
   cache_hydrate_total. ERROR otherwise (the case was not reached).
-- R_waits: the status said cache_hydrate waiting within the limit after
-  storage stopped (the seconds said). FAILED otherwise.
+- R_waits: the status said cache_hydrate waiting within WAITS_S after
+  storage stopped (the seconds said; the daemon says it once a fetch is
+  5 s old, and the bound leaves room for the 1 s resolution of the
+  script's clock and its poll; the script waits up to HM_WAIT_S, so a
+  later word is said with its seconds). FAILED otherwise.
 - R_present: the first P chunks, read by O_DIRECT while storage was down
   and before any write, ended (not at the limit: a read that hangs there
   is FAILED, a daemon that does not serve what is local) and are head's,
@@ -57,8 +60,9 @@ A round (R = F_m, and ext4_mc under the plant):
   cache_hydrate_total; and the blocks asked and not filled were at most
   the walk's eight fetches of 64 (the walk begins no more than its
   eight). FAILED otherwise.
-- R_promoted: once storage was back, promoted within the limit. FAILED
-  otherwise.
+- R_promoted: once storage was back, the walk went running again (a
+  poll said running before the first that said promoted) and was
+  promoted within the limit. FAILED otherwise.
 - R_fetched: at the promotion every block is local (cache_hydrated =
   cache_hydrate_total = the volume's blocks); cache_filled is at most the
   blocks absent at serve 1's rest (none filled twice) and at least that
@@ -81,8 +85,13 @@ The control (ext4_mc, under --plant hydrate-overwrites, where the help
 offers it): the round's lines are INFO with their verdict under the
 plant, and its line reads them: WAITING where the help offers no such
 plant (plant.txt); ERROR where a premise of the round is not ok or the
-pin is ERROR; CAUGHT where its pin is FAILED; FAILED where it is not:
-- ctl_overwrites (hydrate-overwrites): R_writes_kept.
+pin is not ok or FAILED; CAUGHT where its pin is FAILED by the plant's
+own fault; FAILED where it is not:
+- ctl_overwrites (hydrate-overwrites): R_writes_kept FAILED with at
+  least one `asked` write (a write into a block the walk had asked for)
+  holding head's bytes: the fill went over it. A pin FAILED only by
+  another loss (a `present` write lost, bytes that are neither) is not
+  the plant's and reads FAILED, not caught.
 
 - course_PIN: a verdict the course recorded (verdicts.tsv), FAILED.
 - rig_error: the course's own error (rig-error.txt), ERROR.
@@ -120,6 +129,10 @@ FETCH_BLOCKS = 64
 IN_FLIGHT = 8
 # What the status says while storage is down, once it has said waiting.
 OUTAGE_WORDS = ('waiting', 'held')
+# The most seconds from storage stopped to the status saying waiting: the
+# daemon says it once a fetch is 5 s old (HYDRATE_WAITS in hydrate.rs);
+# the script's clock counts whole seconds and polls.
+WAITS_S = 10
 # The control: its line, its round, the pin that must catch it, and the
 # round's pins that must be ok before a catch counts.
 CONTROLS = {
@@ -267,9 +280,14 @@ def taken(ws):
     return [(b, k) for b, k, rc in ws if rc == '0']
 
 
+HEADS = 'head\'s bytes: the fill went over the write'
+NEITHER = 'neither'
+
+
 def kept_in(f, label, fs, prefix):
-    """The taken writes against the chunks PREFIX-C.bin -> (lost, other
-    blocks not the base's: [(chunk, block)])."""
+    """The taken writes against the chunks PREFIX-C.bin -> (lost: [(block,
+    kind, HEADS or NEITHER)], other blocks not the base's: [(chunk,
+    block)], the writes taken)."""
     ws = taken(writes(f, label))
     by_chunk = {}
     for b, k in ws:
@@ -282,8 +300,7 @@ def kept_in(f, label, fs, prefix):
         for b, k in items:
             j = b % BLOCKS
             if got[j] != written(f, label, b):
-                how = 'head\'s bytes: the fill went over the write' if got[j] == base[j] else 'neither'
-                lost.append(f'{b} ({k}): {how}')
+                lost.append((b, k, HEADS if got[j] == base[j] else NEITHER))
         others += [(c, j) for j in range(BLOCKS) if j not in mine and got[j] != base[j]]
     return lost, others, len(ws)
 
@@ -329,10 +346,14 @@ def judge_waits(f, label):
     w = f.table(f'{label}-waiting-wait.tsv')
     st = f.status(f'{label}-waiting-status.txt')
     word = hc.key(st, 'cache_hydrate', f'{label}-waiting-status.txt')
-    if number(w.get('seconds')) is None:
+    s = number(w.get('seconds'))
+    if s is None:
         return 'FAILED', (f'storage stopped mid-walk and the status did not say waiting in {w.get("limit", "?")} s '
                           f'(cache_hydrate {word})')
-    return 'ok', f'cache_hydrate waiting {w["seconds"]} s after storage stopped'
+    if s > WAITS_S:
+        return 'FAILED', (f'cache_hydrate waiting only {w["seconds"]} s after storage stopped, past {WAITS_S} s '
+                          '(the daemon says it once a fetch is 5 s old)')
+    return 'ok', f'cache_hydrate waiting {w["seconds"]} s after storage stopped (at most {WAITS_S} s)'
 
 
 def judge_present(f, label, base, n):
@@ -434,7 +455,8 @@ def judge_fetched(f, label, size, present):
 def judge_kept(f, label, fs, prefix, what):
     lost, _, n = kept_in(f, label, fs, prefix)
     if lost:
-        return 'FAILED', f'{what}: {len(lost)} of {n} written blocks lost: {"; ".join(lost[:8])}'
+        said = '; '.join(f'{b} ({k}): {how}' for b, k, how in lost[:8])
+        return 'FAILED', f'{what}: {len(lost)} of {n} written blocks lost: {said}'
     return 'ok', f'{what}: the {n} written blocks hold the written bytes'
 
 
@@ -498,7 +520,7 @@ def round_m(f, fs, label, base, size, plant):
     r.put('asked', lambda: judge_asked(f, label, a0()))
     r.put('outage', lambda: judge_outage(f, label) if r.verdict('waits') == 'ok'
           else ('INFO', 'not judged: the status never said waiting'))
-    r.put('promoted', lambda: hc.judge_promoted(f, label, False))
+    r.put('promoted', lambda: hc.judge_promoted(f, label, True))
     r.put('fetched', lambda: judge_fetched(f, label, size, rest[0][1]) if rest
           else ('INFO', 'not judged: the blocks absent at the start are not known'))
     r.put('file', lambda: hc.judge_file(f, label))
@@ -508,18 +530,35 @@ def round_m(f, fs, label, base, size, plant):
     return r
 
 
-def judge_control(plant, r):
+def overwritten(f, label, fs):
+    """The `asked` writes that read head's bytes after the promotion: the
+    fill went over them (hydrate-overwrites' own fault)."""
+    lost, _, _ = kept_in(f, label, fs, 'chunk')
+    return [b for b, k, how in lost if k == 'asked' and how == HEADS]
+
+
+def judge_control(plant, r, own):
+    """The control's line: OWN() -> the blocks its pin lost by the plant's
+    own fault, read only where the pin is FAILED."""
     key_, _, pin, premise = CONTROLS[plant]
     bad = [p for p in premise if r.verdict(p) != 'ok']
     if bad:
         return key_, 'ERROR', (f'{" ".join(f"{r.prefix}_{p}" for p in bad)} not ok under the plant: the control '
                                'shows nothing either way')
     v = r.verdict(pin)
-    if v == 'FAILED':
-        return key_, 'CAUGHT', f'--plant {plant} caught by {r.prefix}_{pin}'
     if v in ('ERROR', 'WAITING', None):
         return key_, 'ERROR', f'{r.prefix}_{pin} read {v} under the plant: the control shows nothing either way'
-    return key_, 'FAILED', f'--plant {plant} not caught by {r.prefix}_{pin}, which reads {v}'
+    if v != 'FAILED':
+        return key_, 'FAILED', f'--plant {plant} not caught by {r.prefix}_{pin}, which reads {v}'
+    try:
+        mine = own()
+    except (Missing, Waiting) as e:
+        return key_, 'ERROR', f'{r.prefix}_{pin} FAILED, but what it lost is not known: {e}'
+    if not mine:
+        return key_, 'FAILED', (f'--plant {plant} not caught by its own fault: {r.prefix}_{pin} FAILED, but no '
+                                'write into a block the walk had asked for holds head\'s bytes')
+    return key_, 'CAUGHT', (f'--plant {plant} caught by {r.prefix}_{pin}: {len(mine)} writes into blocks the walk '
+                            f'had asked for hold head\'s bytes ({" ".join(map(str, mine[:8]))})')
 
 
 def judge(name, rdir, size, rep):
@@ -540,7 +579,7 @@ def judge(name, rdir, size, rep):
         r = round_m(f, fs, label, base, size, p)
         put_round(rep, r, p)
         if p:
-            rep.put(*judge_control(p, r))
+            rep.put(*judge_control(p, r, lambda: overwritten(f, label, fs)))
     finish(f, rep)
 
 
