@@ -59,6 +59,16 @@ fn run(command: &Command) -> Output {
             ),
             Err(e) => failed(format!("reading the boot id: {e}")),
         },
+        Command::Demote(demoting) => match Now::read() {
+            Ok(now) => skyzfsd::demote::demote(
+                demoting,
+                &mut kernel(),
+                now.boot,
+                skyzfsd::rebase::look_within,
+                &mut skyzfsd::demote::reached(demoting.kill_at),
+            ),
+            Err(e) => failed(format!("reading the boot id: {e}")),
+        },
         Command::Clone(cloning) => {
             let id = match random_id() {
                 Ok(id) => id,
