@@ -145,31 +145,6 @@ def outside(data, ranges):
     return b''.join(keep)
 
 
-def device_chunk(f, fn):
-    """FN, a chunk of the device read alone by `dd` under lim (FN's .rc and
-    .err beside it) -> (its bytes, None), or (None, what the device
-    answered) where the read stopped on the device's answer: dd's "error
-    reading" (rc 1) or fewer bytes than a chunk. Missing where the read is
-    no evidence: no status, the limit (124), the device not opened, or an
-    end that dd did not explain."""
-    stem = fn[:-len('.bin')] if fn.endswith('.bin') else fn
-    rc = f.text(f'{stem}.rc')
-    if rc is None:
-        raise Missing(f'no {stem}.rc: the read\'s end was not recorded')
-    rc = rc.strip()
-    err = cc.flat(f.text(f'{stem}.err') or '')[:200]
-    if rc == '124':
-        raise Missing(f'{fn}\'s read did not end in its limit')
-    if rc != '0':
-        if rc == '1' and 'failed to open' not in err and 'error reading' in err:
-            return None, f'the read ended 1: {err}'
-        raise Missing(f'{fn}\'s read ended {rc!r} with no read error said: {err or "no message"}')
-    b = f.raw(fn)
-    if len(b) != CHUNK:
-        return None, f'the read ended 0 with {len(b)} bytes of {CHUNK}'
-    return b, None
-
-
 def judge_nodeb(f, label, u, size):
     what = f'{label}-{u}'
     nb = f.read(f'{what}-nodeb')
@@ -185,7 +160,7 @@ def judge_nodeb(f, label, u, size):
         nbc = mc.chunk_of(f, f'{what}-nodeb-chunk-{i}.bin', rc=False)
         if hashlib.sha256(nbc).hexdigest() != nb.chunks[i][0]:
             raise Missing(f'{what}-nodeb-chunk-{i}.bin is not chunk {i} of node B\'s image as read')
-        dvc, why = device_chunk(f, f'{what}-dev-chunk-{i}.bin')
+        dvc, why = mc.device_chunk(f, f'{what}-dev-chunk-{i}.bin')
         if dvc is None:
             wrong.append(f'the device\'s label chunk {i} after the drain: {why}')
             continue

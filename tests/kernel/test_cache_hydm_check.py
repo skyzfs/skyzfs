@@ -409,6 +409,88 @@ class AfterIt(Base):
         self.assertPin('xfs_m_restart', 'FAILED', 1)
 
 
+class ChunkRead(Base):
+    """A written chunk read alone by dd (kept_in): the device's answer
+    (dd's "error reading" with rc 1, or a short chunk) is FAILED; a read
+    that is no evidence (no .rc, the limit's 124, "failed to open", rc 1
+    with no read error said) is ERROR."""
+
+    EIO = "dd: error reading '/dev/ublkb0': Input/output error\n"
+
+    def chunk_read(self, label, c, rc, err=None):
+        self.c.w(f'{label}-{c}.rc', f'{rc}\n')
+        if err is not None:
+            self.c.w(f'{label}-{c}.err', err)
+
+    def test_a_written_chunk_read_on_eio_fails(self):
+        c = WRITES[0][0] // 256
+        self.chunk_read('ext4-m-chunk', c, 1, self.EIO)
+        d = self.assertPin('ext4_m_writes_kept', 'FAILED', 1)
+        self.assertIn(f'chunk {c} (1 writes in it): the read ended 1: dd: error reading', d)
+
+    def test_a_written_chunk_read_short_fails(self):
+        c = WRITES[1][0] // 256
+        self.c.wb(f'xfs-m-chunk-{c}.bin', with_writes(c, WRITES)[:MIB // 2])
+        d = self.assertPin('xfs_m_writes_kept', 'FAILED', 1)
+        self.assertIn(f'the read ended 0 with {MIB // 2} bytes of {MIB}', d)
+
+    def test_blocks_a_written_chunk_read_on_eio_fails(self):
+        c = WRITES[1][0] // 256
+        self.chunk_read('xfs-m-chunk', c, 1, self.EIO)
+        self.assertIn('written chunks not read back', self.assertPin('xfs_m_blocks', 'FAILED', 1))
+
+    def test_blocks_a_written_chunk_read_short_fails(self):
+        c = WRITES[0][0] // 256
+        self.c.wb(f'ext4-m-chunk-{c}.bin', b'')
+        self.assertIn(f'the read ended 0 with 0 bytes of {MIB}', self.assertPin('ext4_m_blocks', 'FAILED', 1))
+
+    def test_a_restart_chunk_read_on_eio_fails(self):
+        c = WRITES[2][0] // 256
+        self.chunk_read('ext4-m-restart-chunk', c, 1, self.EIO)
+        self.assertIn('dd: error reading', self.assertPin('ext4_m_restart', 'FAILED', 1))
+
+    def test_a_restart_chunk_read_short_fails(self):
+        c = WRITES[1][0] // 256
+        self.c.wb(f'xfs-m-restart-chunk-{c}.bin', with_writes(c, WRITES)[:4096])
+        self.assertIn(f'4096 bytes of {MIB}', self.assertPin('xfs_m_restart', 'FAILED', 1))
+
+    def test_a_written_chunk_read_with_no_status_is_an_error(self):
+        c = WRITES[0][0] // 256
+        self.c.drop(f'ext4-m-chunk-{c}.rc')
+        d = self.assertPin('ext4_m_writes_kept', 'ERROR', 2)
+        self.assertIn(f'no ext4-m-chunk-{c}.rc', d)
+        self.assertIn(f'no ext4-m-chunk-{c}.rc', self.assertPin('ext4_m_blocks', 'ERROR', 2))
+
+    def test_a_written_chunk_read_past_its_limit_is_an_error(self):
+        c = WRITES[1][0] // 256
+        self.chunk_read('xfs-m-chunk', c, 124, self.EIO)
+        self.assertIn('did not end in its limit', self.assertPin('xfs_m_writes_kept', 'ERROR', 2))
+
+    def test_a_written_chunk_read_that_could_not_open_is_an_error(self):
+        c = WRITES[0][0] // 256
+        self.chunk_read('ext4-m-chunk', c, 1, "dd: failed to open '/dev/ublkb0': No such file or directory\n")
+        self.assertIn('no read error said: dd: failed to open', self.assertPin('ext4_m_writes_kept', 'ERROR', 2))
+
+    def test_a_written_chunk_read_that_said_nothing_is_an_error(self):
+        c = WRITES[1][0] // 256
+        self.chunk_read('xfs-m-chunk', c, 1)
+        self.assertIn('no read error said: no message', self.assertPin('xfs_m_writes_kept', 'ERROR', 2))
+
+    def test_a_restart_chunk_read_past_its_limit_is_an_error(self):
+        c = WRITES[0][0] // 256
+        self.chunk_read('xfs-m-restart-chunk', c, 124)
+        self.assertIn('did not end in its limit', self.assertPin('xfs_m_restart', 'ERROR', 2))
+
+    def test_an_asked_chunk_read_on_eio_under_the_plant_is_not_known(self):
+        # writes_kept FAILED on the device's answer, but what the fill did
+        # to the asked writes is not known: the control is ERROR, not
+        # CAUGHT and not FAILED.
+        c = [b for b, k in WRITES if k == 'asked'][0] // 256
+        self.chunk_read('ext4-mc-chunk', c, 1, self.EIO)
+        self.assertIn('(under --plant hydrate-overwrites) FAILED', self.assertPin('ext4_mc_writes_kept', 'INFO'))
+        self.assertIn('what it lost is not known', self.assertPin('ctl_overwrites', 'ERROR', 2))
+
+
 class Control(Base):
     def test_the_control_not_caught_fails(self):
         for c in WCHUNKS:
