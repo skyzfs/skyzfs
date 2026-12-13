@@ -30,8 +30,10 @@
 #      least bound, probed with --bound 4096; then a serve --hydrate at
 #      that bound is refused and names what it needs: the volume is made
 #      again at the larger), so that eviction, were it on, would evict.
-#      Serve 1 (no --hydrate) reads the first HY_PART_MB chunks and comes
-#      to rest (F-a-rest.txt: cache_present_blocks P); it stops. Serve 2
+#      Serve 1 (no --hydrate) reads every chunk but the last HY_ABSENT_MB
+#      and comes to rest (F-a-rest.txt: cache_present_blocks P); it stops:
+#      the image is then over 95 % of its share of the bound, where a pass
+#      would begin, and holds chunks a pass could evict. Serve 2
 #      `--hydrate=HY_RATE_A` takes the device over; its status every
 #      0.5 s until `cache_hydrate promoted` (F-a-polls.tsv), the volume
 #      file and the directory (F-a-vfile.txt), the device read whole
@@ -91,11 +93,16 @@ HY_NEEDS_SED='s/.*hydrating it needs \([0-9][0-9]*\) bytes.*/\1/p'
 
 # --- The course's own figures. ---
 HY_D_LOW=${CUT_HY_D_LOW:-$((16 << 20))}
-# Round a: the chunks serve 1 reads, and the walk's rate (MiB a second):
-# slow enough that the uploader's start check allows eviction while the
-# walk is under way.
-HY_PART_MB=${CUT_HY_PART_MB:-64}
-HY_RATE_A=${CUT_HY_RATE_A:-8}
+# Round a: the chunks at the end that serve 1 leaves absent (16 of 512:
+# the image starts at 97 % of its share, which is the volume's size at a
+# bound of what hydration needs, so that eviction, were it on, would run
+# from the uploader's start check on and find candidates; with 64 chunks
+# read, the image reached 95 % only in the walk's last seconds, and
+# `--plant hydrate-evicts` evicted nothing), and the walk's rate (MiB a
+# second): slow enough that the uploader's start check allows eviction
+# while the walk is under way.
+HY_ABSENT_MB=${CUT_HY_ABSENT_MB:-16}
+HY_RATE_A=${CUT_HY_RATE_A:-1}
 # The kill rounds' rate.
 HY_RATE_K=${CUT_HY_RATE_K:-64}
 # The chunk round c writes into, and its block there.
@@ -393,7 +400,7 @@ hy_round_a() {
     hy_bounded "$l"
     hy_serve "$l-s1"
     hy_volume "$l-volume"
-    mapfile -t part < <(seq 0 $((HY_PART_MB - 1)))
+    mapfile -t part < <(seq 0 $((VDEV_MB - HY_ABSENT_MB - 1)))
     hy_read "$l-part" "${part[@]}"
     lim 30 udevadm settle > /dev/null 2>&1 || true
     sleep 2

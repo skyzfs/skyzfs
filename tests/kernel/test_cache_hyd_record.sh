@@ -156,7 +156,7 @@ is "... a need under the least: the least" "$(bound_with 900000000 700000000 | c
 # The rounds against fakes: their steps in order.
 round_with() { # function args...
     rm -rf "${T:?}/r"; mkdir -p "$T/r/h"; : > "$T/r/calls"
-    ( src; RDIR=$T/r; CDIR=$T/r/h; VDEV_MB=8; HY_T=4; DEV=/dev/fake; DD=fakedd; : > "$CDIR/rounds.tsv"
+    ( src; RDIR=$T/r; CDIR=$T/r/h; VDEV_MB=8; HY_T=4; HY_ABSENT_MB=3; DEV=/dev/fake; DD=fakedd; : > "$CDIR/rounds.tsv"
       SERVE_LOG=$T/r/serve.log; : > "$SERVE_LOG"
       c() { echo "$*" >> "$T/r/calls"; }
       fakedd() { c "dd $*"; }
@@ -182,12 +182,14 @@ round_with() { # function args...
       "$@" )
     tr '\n' '|' < "$T/r/calls"
 }
-is "round a: bounded, serve 1 reads the first chunks and rests, serve 2 hydrates until promoted, its reads, the restart's" \
+is "round a: bounded, serve 1 reads every chunk but the last HY_ABSENT_MB and rests, serve 2 hydrates until promoted, its reads, the restart's" \
     "$(round_with hy_round_a xfs)" \
-    "bounded xfs-a|serve xfs-a-s1|volume xfs-a-volume|read xfs-a-part 64|status xfs-a-rest.txt|stop xfs-a-s1|serve xfs-a-s2 --hydrate=8|poll xfs-a 300|vfile xfs-a-vfile|read xfs-a-read 0|status xfs-a-after.txt|stop xfs-a-s2|serve xfs-a-s3|status xfs-a-restart.txt|vfile xfs-a-vfile-restart|read xfs-a-restart-read 0|python3 --holes|stop xfs-a-s3|drop xfs-a|"
+    "bounded xfs-a|serve xfs-a-s1|volume xfs-a-volume|read xfs-a-part 5|status xfs-a-rest.txt|stop xfs-a-s1|serve xfs-a-s2 --hydrate=1|poll xfs-a 300|vfile xfs-a-vfile|read xfs-a-read 0|status xfs-a-after.txt|stop xfs-a-s2|serve xfs-a-s3|status xfs-a-restart.txt|vfile xfs-a-vfile-restart|read xfs-a-restart-read 0|python3 --holes|stop xfs-a-s3|drop xfs-a|"
 is "... under a plant: on serve 2 alone, the round recorded with it" \
     "$(round_with hy_round_a ext4 hydrate-evicts | tr '|' '\n' | grep '^serve' | tr '\n' '|')$(cat "$T/r/h/rounds.tsv")" \
-    "serve ext4-a-s1|serve ext4-a-s2 --hydrate=8 --plant hydrate-evicts|serve ext4-a-s3|ext4-a	hydrate-evicts"
+    "serve ext4-a-s1|serve ext4-a-s2 --hydrate=1 --plant hydrate-evicts|serve ext4-a-s3|ext4-a	hydrate-evicts"
+is "... by default under 5 % of the course's 512 MiB volume left absent, so a pass would begin at once" \
+    "$( (src; echo $((HY_ABSENT_MB * 100 < 512 * 5)) "$HY_RATE_A") )" "1 1"
 is "... its volume in the phase's file system" "$(grep -c '^    VOL=\$(hy_fsdir "\$f")/a$' "$SCRIPT")" 1
 is "round c: serve 1 reads every chunk but T, the store down, serve 2 hydrates, waiting, the write, the store back, promoted" \
     "$(round_with hy_round_c ext4)" \
