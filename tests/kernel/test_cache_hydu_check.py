@@ -3,15 +3,17 @@
 directory made here as cache-hydu-record.sh leaves it, from a daemon that
 uploads across the promotion, reads as EXPECTED says; each pin is then
 shown to catch a fault planted in what the daemon did (never promoted, the
-volume file not complete, a block not head's after the promotion, an
-uploader that stops or never uploads, a head that does not move, node B's
-head not the volume's, a restart served as cache); a nudge that took no
-cut is ERROR (not reached), a label chunk that differs is said and not
-judged, a status key missing is WAITING, a file missing is ERROR. No
-kernel, no daemon.
+volume file not complete, a block not head's after the promotion, a
+nudge that took no cut, an uploader that stops or never uploads, a head
+that does not move, node B's head not the volume's, its label chunks not
+the volume's outside the labels, node B's head that does not import or
+whose nudge files read back wrong, a restart served as cache); the labels
+themselves are said and not judged, a status key missing is WAITING, a
+file missing is ERROR. No kernel, no daemon.
 
 Run: python3 tests/kernel/test_cache_hydu_check.py
 """
+import hashlib
 import io
 import os
 import shutil
@@ -29,11 +31,33 @@ MIB = 1 << 20
 SIZE = 8 * MIB
 CHUNKS = SIZE // MIB
 HEAD, HEAD1, HEAD2 = 'ab' * 32, 'cd' * 32, 'ef' * 32
-# What each upload's nudge changed (chunk 3, then chunk 5), and the
-# labels the export wrote after the cut (chunks 0 and the last).
+# What each upload's nudge changed (chunk 3, then chunk 5).
 U1 = {3: 'c' * 64}
 U2 = {**U1, 5: 'd' * 64}
-LABELS = {0: 'f' * 64, CHUNKS - 1: 'f' * 64}
+LCHUNKS = (0, CHUNKS - 1)
+# The nudges' files and their digests.
+NUDGES = {'u1': 'a1' * 32, 'u2': 'a2' * 32}
+
+
+def label_chunk(i, label=b'\x01', flip=None):
+    """Label chunk I: its own bytes, LABEL in the labels' ranges, the
+    byte at FLIP changed."""
+    data = bytearray(bytes([i % 251 + 1]) * MIB)
+    for a, b in uc.label_ranges(i, SIZE):
+        data[a:b] = label * (b - a)
+    if flip is not None:
+        data[flip] ^= 1
+    return bytes(data)
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+# Node B holds the labels of the last cut; the device the export's, which
+# no cut holds.
+NB_LABELS = {i: sha(label_chunk(i)) for i in LCHUNKS}
+LABELS = {i: sha(label_chunk(i, b'\x02')) for i in LCHUNKS}
 
 
 def status(**kv):
@@ -89,12 +113,25 @@ class Course:
             w(f'{L}-{u}-row.txt', f'head\t{head}\t9\nrow\t0a0c\t9\t44\n')
             w(f'{L}-{u}-dev.tsv', read_tsv({**salt, **LABELS}))
             w(f'{L}-{u}-dev.rc', '0\n')
-            w(f'{L}-{u}-nodeb.tsv', read_tsv(salt))
+            w(f'{L}-{u}-nodeb.tsv', read_tsv({**salt, **NB_LABELS}))
             w(f'{L}-{u}-nodeb.rc', '0\n')
+            for i in LCHUNKS:
+                self.wb(f'{L}-{u}-nodeb-chunk-{i}.bin', label_chunk(i))
+                self.wb(f'{L}-{u}-dev-chunk-{i}.bin', label_chunk(i, b'\x02'))
+                w(f'{L}-{u}-dev-chunk-{i}.rc', '0\n')
+            w(f'{L}-{u}-import.rc', '0\n')
+            w(f'{L}-{u}-import.out', '')
+            upto = uc.UPLOADS[:uc.UPLOADS.index(u) + 1]
+            w(f'{L}-{u}-digests.tsv', ''.join(f'nudge-{L}-{v}\t{NUDGES[v]}\t{NUDGES[v]}\n' for v in upto))
+        w(f'{L}-nudges.tsv', ''.join(f'nudge-{L}-{v}\t{NUDGES[v]}\n' for v in uc.UPLOADS))
 
     def w(self, fn, text):
         with open(os.path.join(self.h, fn), 'w') as fh:
             fh.write(text)
+
+    def wb(self, fn, data):
+        with open(os.path.join(self.h, fn), 'wb') as fh:
+            fh.write(data)
 
     def drop(self, fn):
         os.remove(os.path.join(self.h, fn))
@@ -146,9 +183,12 @@ class Working(Base):
         _, _, lines = self.got()
         self.assertIn('uploaded 0 to 2', lines['ext4_u_u1_cut'][1])
         self.assertIn(f'head {HEAD1[:16]} to {HEAD2[:16]}', lines['ext4_u_u2_cut'][1])
-        self.assertIn('2 differ, as the export', lines['ext4_u_u1_nodeb'][1])
-        self.assertIn('1 chunks of the new head', lines['ext4_u_u1_changed'][1])
-        self.assertIn('2 chunks of the new head', lines['ext4_u_u2_changed'][1])
+        self.assertIn(f'0: 128 label blocks differ; {CHUNKS - 1}: 128 label blocks differ: the export',
+                      lines['ext4_u_u1_nodeb'][1])
+        self.assertIn('nudge-ext4-u-u1 nudge-ext4-u-u2 read back', lines['ext4_u_u2_import'][1])
+        self.assertIn(f'3 chunks of the new head not the phase\'s head\'s (0 3 {CHUNKS - 1})',
+                      lines['ext4_u_u1_changed'][1])
+        self.assertIn('4 chunks of the new head', lines['ext4_u_u2_changed'][1])
 
 
 class Pins(Base):
@@ -179,22 +219,86 @@ class Pins(Base):
         self.c.w('ext4-u-u2-row.txt', f'head\t{HEAD1}\t9\nrow\t0a0c\t9\t44\n')
         self.assertIn('did not move', self.assertPin('ext4_u_u2_cut', 'FAILED', 1))
 
-    def test_a_nudge_with_no_cut_is_not_reached(self):
-        self.c.w('ext4-u-u1-drain.txt', 'seconds 3\n' + status(cuts=5, uploaded=0, upload_state='idle', cuts_held=0))
-        self.assertPin('ext4_u_u1_cut', 'ERROR', 2)
+    def test_a_nudge_with_no_cut_fails(self):
+        # The promoted volume took no cut for the nudge: the regression
+        # this course is for, the daemon's, not the rig's.
+        self.c.w('ext4-u-u1-before.txt', status(cuts=8, uploaded=0, upload_state='idle'))
+        self.assertIn('the nudge took no cut', self.assertPin('ext4_u_u1_cut', 'FAILED', 1))
 
     def test_node_bs_head_not_the_volumes_fails(self):
-        self.c.w('ext4-u-u1-nodeb.tsv', read_tsv({3: 'e' * 64}))
+        self.c.w('ext4-u-u1-nodeb.tsv', read_tsv({3: 'e' * 64, **NB_LABELS}))
         self.assertPin('ext4_u_u1_nodeb', 'FAILED', 1)
 
     def test_node_bs_head_with_the_base_where_the_volume_was_written_fails(self):
         # The upload went up from the base's map, not the promoted volume's.
-        self.c.w('ext4-u-u2-nodeb.tsv', read_tsv(U1))
+        self.c.w('ext4-u-u2-nodeb.tsv', read_tsv({**U1, **NB_LABELS}))
         self.assertPin('ext4_u_u2_nodeb', 'FAILED', 1)
 
-    def test_label_chunks_are_said_not_judged(self):
+    def test_labels_the_same_pass(self):
+        for i in LCHUNKS:
+            self.c.wb(f'ext4-u-u1-nodeb-chunk-{i}.bin', label_chunk(i, b'\x02'))
         self.c.w('ext4-u-u1-nodeb.tsv', read_tsv({**U1, **LABELS}))
-        self.assertIn('0 differ', self.assertPin('ext4_u_u1_nodeb', 'ok', 0))
+        self.assertIn('0: 0 label blocks differ', self.assertPin('ext4_u_u1_nodeb', 'ok', 0))
+
+    def label_chunk_flipped(self, i, at):
+        data = label_chunk(i, flip=at)
+        self.c.wb(f'ext4-u-u2-nodeb-chunk-{i}.bin', data)
+        self.c.w('ext4-u-u2-nodeb.tsv', read_tsv({**U2, **NB_LABELS, i: sha(data)}))
+
+    def test_the_first_chunk_not_the_volumes_outside_the_labels_fails(self):
+        # A byte past the first labels (512 KiB) in chunk 0.
+        self.label_chunk_flipped(0, (512 << 10) + 7)
+        self.assertIn('chunk 0 of node B', self.assertPin('ext4_u_u2_nodeb', 'FAILED', 1))
+
+    def test_the_last_chunk_not_the_volumes_outside_the_labels_fails(self):
+        # A byte before the last labels in the last chunk.
+        self.label_chunk_flipped(CHUNKS - 1, 4096)
+        self.assertIn(f'chunk {CHUNKS - 1} of node B', self.assertPin('ext4_u_u2_nodeb', 'FAILED', 1))
+
+    def test_a_byte_inside_the_labels_is_said(self):
+        self.label_chunk_flipped(0, 100)
+        self.assertPin('ext4_u_u2_nodeb', 'ok', 0)
+
+    def test_a_copy_of_node_bs_chunk_not_the_chunk_read_is_the_rigs(self):
+        self.c.wb('ext4-u-u1-nodeb-chunk-0.bin', label_chunk(0, flip=MIB - 1))
+        self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2)
+
+    def test_the_devices_label_chunk_read_two_ways_fails(self):
+        self.c.wb(f'ext4-u-u1-dev-chunk-{CHUNKS - 1}.bin', label_chunk(CHUNKS - 1, b'\x02', flip=5))
+        self.assertIn('two ways', self.assertPin('ext4_u_u1_nodeb', 'FAILED', 1))
+
+    def test_a_label_chunk_not_copied_is_an_error(self):
+        self.c.drop('ext4-u-u1-nodeb-chunk-0.bin')
+        self.assertPin('ext4_u_u1_nodeb', 'ERROR', 2)
+
+    def test_an_import_refused_fails(self):
+        self.c.w('ext4-u-u1-import.rc', '1\n')
+        self.c.w('ext4-u-u1-import.out', "cannot import 'skzcut': I/O error\n")
+        self.assertIn('ended 1: cannot import', self.assertPin('ext4_u_u1_import', 'FAILED', 1))
+
+    def test_an_import_that_hangs_fails(self):
+        self.c.w('ext4-u-u2-import.rc', '124\n')
+        self.assertIn('did not end', self.assertPin('ext4_u_u2_import', 'FAILED', 1))
+
+    def test_a_nudge_with_another_digest_fails(self):
+        L = 'ext4-u'
+        self.c.w(f'{L}-u2-digests.tsv', f'nudge-{L}-u1\t{NUDGES["u1"]}\t{NUDGES["u1"]}\n'
+                                        f'nudge-{L}-u2\t{NUDGES["u2"]}\t{"0" * 64}\n')
+        self.assertIn('nudge-ext4-u-u2 another digest', self.assertPin('ext4_u_u2_import', 'FAILED', 1))
+
+    def test_a_nudge_unreadable_fails(self):
+        L = 'ext4-u'
+        self.c.w(f'{L}-u1-digests.tsv', f'nudge-{L}-u1\t{NUDGES["u1"]}\tunreadable\n')
+        self.assertIn('unreadable', self.assertPin('ext4_u_u1_import', 'FAILED', 1))
+
+    def test_u2_without_u1s_nudge_is_the_rigs(self):
+        L = 'ext4-u'
+        self.c.w(f'{L}-u2-digests.tsv', f'nudge-{L}-u2\t{NUDGES["u2"]}\t{NUDGES["u2"]}\n')
+        self.assertIn('not each nudge so far', self.assertPin('ext4_u_u2_import', 'ERROR', 2))
+
+    def test_no_import_recorded_is_an_error(self):
+        self.c.drop('ext4-u-u1-import.rc')
+        self.assertPin('ext4_u_u1_import', 'ERROR', 2)
 
     def test_node_bs_image_not_whole_is_the_rigs(self):
         self.c.w('ext4-u-u1-nodeb.tsv', read_tsv(U1).replace(f'end\t{SIZE}\tok', f'end\t{SIZE - MIB}\tshort'))

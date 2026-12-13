@@ -226,19 +226,23 @@ name: skyzfs-cache-rig
 # tests/kernel/cache-hydm-record.sh, cache-hydl-record.sh,
 # cache-hydu-record.sh, judged by cache_hydm_check.py, cache_hydl_check.py
 # and cache_hydu_check.py), on chyd's base and loop file systems. chydm:
-# MinIO stopped mid-walk (ext4, XFS): the status says waiting, the local
-# chunks read as head while it is down, writes are taken, the walk asks
-# no more than its eight fetches; MinIO back: promoted, every block filled
-# once, the written blocks kept, the rest head's, in a restart too; on
-# ext4 the same under `--plant hydrate-overwrites`, CAUGHT by the written
-# blocks' pin. chydl: one load (cache_hydl_check.py --load) without
-# --hydrate, at the default rate and at a high one: cache_writes_held_max
-# not higher with the walk, a read miss answered with head's bytes while
-# the walk runs ahead of it, a serve without --hydrate idle; the load's
-# p50/p99 and the walk's own rate are measurements (INFO), never a
-# verdict. chydu: promoted by --hydrate, a cut uploaded in the serve that
-# promoted and another after the restart (complete), node B's image of
-# each head the volume's chunk for chunk (the label chunks said).
+# MinIO stopped mid-walk (ext4, XFS): the status says waiting within 10 s,
+# the local chunks read as head while it is down, writes are taken, the
+# walk asks no more than its eight fetches; MinIO back: running again,
+# promoted, every block filled once, the written blocks kept, the rest
+# head's, in a restart too; on ext4 the same under `--plant
+# hydrate-overwrites`, CAUGHT by the written blocks' pin where an asked
+# write holds head's bytes. chydl: one load (cache_hydl_check.py --load)
+# without --hydrate, at the default rate and at a high one:
+# cache_writes_held_max not higher with the walk, a read miss answered
+# with head's bytes while the walk runs ahead of it, a serve without
+# --hydrate idle; the load's p50/p99 and the walk's own rate are
+# measurements (INFO), never a verdict. chydu: promoted by --hydrate, a
+# cut uploaded in the serve that promoted and another after the restart
+# (complete), each nudge's cut taken (FAILED where none), node B's image
+# of each head the volume's chunk for chunk and, in the label chunks, byte
+# for byte outside the labels, and imported read-only with each nudge
+# file's digest.
 #
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
