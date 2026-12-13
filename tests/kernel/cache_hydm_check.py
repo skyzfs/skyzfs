@@ -73,10 +73,16 @@ A round (R = F_m, and ext4_mc under the plant):
   volume.new. FAILED otherwise.
 - R_writes_kept: after the promotion each written block (a write that
   was taken) holds the written bytes. FAILED otherwise; the detail says
-  where the base's bytes are back (a fill over the write).
+  where the base's bytes are back (a fill over the write). A written
+  chunk is read alone by dd (R-chunk-N.bin, .rc, .err): a read that the
+  device stopped (dd's "error reading" with rc 1) or that came back
+  short is the daemon's answer, FAILED; one with no status, at the
+  limit (124), that could not open the device, or that ended 1 with no
+  read error said is no evidence, ERROR.
 - R_blocks: the device read whole after the promotion is head's, chunk
   for chunk, but for the written chunks, whose other blocks are head's.
-  FAILED otherwise.
+  FAILED otherwise; a written chunk's read is judged as in
+  R_writes_kept.
 - R_restart: the restart serves it complete (cache_volume 0, version 1,
   no present.map), the written blocks hold the written bytes and every
   other block is head's. FAILED otherwise.
@@ -276,6 +282,31 @@ def chunk_of(f, fn, rc=True):
     return b
 
 
+def device_chunk(f, fn):
+    """FN, a chunk of the device read alone by `dd` under lim (FN's .rc and
+    .err beside it) -> (its bytes, None), or (None, what the device
+    answered) where the read stopped on the device's answer: dd's "error
+    reading" (rc 1) or fewer bytes than a chunk. Missing where the read is
+    no evidence: no status, the limit (124), the device not opened, or an
+    end that dd did not explain."""
+    stem = fn[:-len('.bin')] if fn.endswith('.bin') else fn
+    rc = f.text(f'{stem}.rc')
+    if rc is None:
+        raise Missing(f'no {stem}.rc: the read\'s end was not recorded')
+    rc = rc.strip()
+    err = cc.flat(f.text(f'{stem}.err') or '')[:200]
+    if rc == '124':
+        raise Missing(f'{fn}\'s read did not end in its limit')
+    if rc != '0':
+        if rc == '1' and 'failed to open' not in err and 'error reading' in err:
+            return None, f'the read ended 1: {err}'
+        raise Missing(f'{fn}\'s read ended {rc!r} with no read error said: {err or "no message"}')
+    b = f.raw(fn)
+    if len(b) != CHUNK:
+        return None, f'the read ended 0 with {len(b)} bytes of {CHUNK}'
+    return b, None
+
+
 def taken(ws):
     return [(b, k) for b, k, rc in ws if rc == '0']
 
@@ -285,16 +316,28 @@ NEITHER = 'neither'
 
 
 def kept_in(f, label, fs, prefix):
-    """The taken writes against the chunks PREFIX-C.bin -> (lost: [(block,
-    kind, HEADS or NEITHER)], other blocks not the base's: [(chunk,
-    block)], the writes taken)."""
+    """The taken writes against the chunks PREFIX-C.bin, each read alone
+    by dd from the device (device_chunk) -> (lost: [(block, kind, HEADS or
+    NEITHER)], other blocks not the base's: [(chunk, block)], unread:
+    [(chunk, what the device answered, [(block, kind)] written in it)],
+    the writes taken).
+
+    A chunk whose read stopped on the device's answer (dd's "error
+    reading" with rc 1, or fewer bytes than a chunk) is the daemon's
+    answer and goes in unread, for a verdict. A read that is no evidence
+    (no .rc, the limit's 124, "failed to open", rc 1 with no read error
+    said) raises Missing: ERROR."""
     ws = taken(writes(f, label))
     by_chunk = {}
     for b, k in ws:
         by_chunk.setdefault(b // BLOCKS, []).append((b, k))
-    lost, others = [], []
+    lost, others, unread = [], [], []
     for c, items in sorted(by_chunk.items()):
-        got = hc.blocks_of(chunk_of(f, f'{label}-{prefix}-{c}.bin'))
+        dev, why = device_chunk(f, f'{label}-{prefix}-{c}.bin')
+        if dev is None:
+            unread.append((c, why, items))
+            continue
+        got = hc.blocks_of(dev)
         base = hc.blocks_of(chunk_of(f, f'{fs}-base-chunk-{c}.bin', rc=False))
         mine = {b % BLOCKS for b, _ in items}
         for b, k in items:
@@ -302,7 +345,11 @@ def kept_in(f, label, fs, prefix):
             if got[j] != written(f, label, b):
                 lost.append((b, k, HEADS if got[j] == base[j] else NEITHER))
         others += [(c, j) for j in range(BLOCKS) if j not in mine and got[j] != base[j]]
-    return lost, others, len(ws)
+    return lost, others, unread, len(ws)
+
+
+def unread_said(unread):
+    return '; '.join(f'chunk {c} ({len(items)} writes in it): {why}' for c, why, items in unread[:8])
 
 
 def written_chunks(f, label):
@@ -453,10 +500,15 @@ def judge_fetched(f, label, size, present):
 
 
 def judge_kept(f, label, fs, prefix, what):
-    lost, _, n = kept_in(f, label, fs, prefix)
+    lost, _, unread, n = kept_in(f, label, fs, prefix)
+    wrong = []
+    if unread:
+        wrong.append(f'{len(unread)} written chunks not read back: {unread_said(unread)}')
     if lost:
         said = '; '.join(f'{b} ({k}): {how}' for b, k, how in lost[:8])
-        return 'FAILED', f'{what}: {len(lost)} of {n} written blocks lost: {said}'
+        wrong.append(f'{len(lost)} of {n} written blocks lost: {said}')
+    if wrong:
+        return 'FAILED', f'{what}: {"; ".join(wrong)}'
     return 'ok', f'{what}: the {n} written blocks hold the written bytes'
 
 
@@ -465,10 +517,15 @@ def judge_dev(f, label, fs, base, size, read, prefix, what):
     (PREFIX-C.bin) are head's -> (verdict, detail)."""
     skip = written_chunks(f, label)
     v, d = hc.held_to_base(f, read, base, size, what, skip=skip)
-    _, others, _ = kept_in(f, label, fs, prefix)
+    _, others, unread, _ = kept_in(f, label, fs, prefix)
+    wrong = []
+    if unread:
+        wrong.append(f'{len(unread)} written chunks not read back: {unread_said(unread)}')
     if others:
-        return 'FAILED', (f'{len(others)} blocks of the written chunks are not head\'s '
-                          f'({" ".join(f"{c}:{j}" for c, j in others[:12])}); {d}')
+        wrong.append(f'{len(others)} blocks of the written chunks are not head\'s '
+                     f'({" ".join(f"{c}:{j}" for c, j in others[:12])})')
+    if wrong:
+        return 'FAILED', f'{"; ".join(wrong)}; {d}'
     return v, f'{d}; the written chunks\' other blocks head\'s'
 
 
@@ -532,9 +589,15 @@ def round_m(f, fs, label, base, size, plant):
 
 def overwritten(f, label, fs):
     """The `asked` writes that read head's bytes after the promotion: the
-    fill went over them (hydrate-overwrites' own fault)."""
-    lost, _, _ = kept_in(f, label, fs, 'chunk')
-    return [b for b, k, how in lost if k == 'asked' and how == HEADS]
+    fill went over them (hydrate-overwrites' own fault). Missing where
+    none is found and an `asked` write is in a chunk not read back: what
+    it holds is not known."""
+    lost, _, unread, _ = kept_in(f, label, fs, 'chunk')
+    mine = [b for b, k, how in lost if k == 'asked' and how == HEADS]
+    blind = [c for c, _, items in unread if any(k == 'asked' for _, k in items)]
+    if not mine and blind:
+        raise Missing(f'chunks {" ".join(map(str, blind))}, which hold `asked` writes, were not read back')
+    return mine
 
 
 def judge_control(plant, r, own):
