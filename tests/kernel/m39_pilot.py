@@ -4,6 +4,7 @@
     python3 -I tests/kernel/m39_pilot.py poll --skyzfsd BIN --dir VOL --run-dir RUN
         --out FILE --every S --stop FILE [--image FILE] [--df DIR]
     python3 -I tests/kernel/m39_pilot.py figures OUT [--summary FILE]
+    python3 -I tests/kernel/m39_pilot.py judge OUT --course NAME [--summary FILE]
 
 `poll` runs `skyzfsd status` every S seconds until the file --stop is
 there, and writes one JSON line a look: `ms` (wall clock, ms), `s` (the
@@ -14,13 +15,22 @@ user as df shows them).
 
 `figures` reads what tests/kernel/m39-pilot.sh left in OUT and writes
 OUT/figures.tsv (figure, value, unit, how it was measured) and a
-Markdown table. The pilot judges nothing: every line is a measurement,
-`NOT REACHED` (with the reason) where the pilot did not get to it, or
-`ERROR` where the rig failed on the way. A hold figure with
-cache_writes_held_max and cache_past_bound both 0 reads "hold not
-reached", never a pass.
+Markdown table. The pilot's figures judge nothing: every line is a
+measurement, `NOT REACHED` (with the reason) where the pilot did not get
+to it, or `ERROR` where the rig failed on the way.
+
+The exit courses are judged, each by its own module beside this one,
+m39_course_NAME.py (loaded by its file name, so a course added in
+another branch touches nothing here). A module has COURSE, TITLE, COLS
+(the table's columns, `run` first and `verdict` last) and runs(OUT), one
+dict a run with those keys and `notes`. A verdict begins with PASS,
+INFO, FAILED (a verdict against the daemon) or ERROR (the rig's own).
+`judge` writes the course's table and ends 1 where a run FAILED, else 2
+where a run is ERROR, no run was found, or a phase of the course failed
+(OUT/phase-errors.tsv), else 0. `figures` adds every course's table.
 """
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -371,91 +381,117 @@ def fig_hydrate(out):
     return rows
 
 
-HOLD_COLS = ('run', 'bound', 'depth asked / status', 'warm-up', 'store-down tps', 'writes_held_max',
-             'past_bound', 'held_max', 'oldest hold ms (seen / longest)', 'fetching_bytes_max', 'verdict')
+def pool_problem(leg):
+    """What is wrong with the pool as leg.tsv's pool_* lines (pool_facts
+    in m39-pilot.sh) say, or None: it is ONLINE, `zpool status -x` says
+    healthy, no data errors, and a scrub that ran repaired nothing and
+    found no error."""
+    health = leg.get('pool_health', '')
+    if health != 'ONLINE':
+        return f"the pool is {health or 'not read'}"
+    state = leg.get('pool_state', '')
+    if 'is healthy' not in state:
+        return f"zpool status -x: {state or 'not read'}"
+    errs = leg.get('pool_errors', '')
+    if errs != 'errors: No known data errors':
+        return errs or 'no errors line in zpool status'
+    scan = leg.get('pool_scan', '')
+    if 'scrub' in scan and not re.search(r'scrub repaired 0B? .*with 0 errors', scan):
+        return f'scrub: {scan}'
+    return None
 
 
-def hold_verdict(kind, depth, depth_ok, wh, pb, hm):
-    """The run's word: INFO for the least bound with no warm-up; ERROR
-    for a serve at another depth than asked, or a status never read, or
-    no hold reached ("case not reached", never a pass); FAILED where
-    held_max reached the depth (every tag taken: the pin held_max <
-    depth); PASS otherwise."""
-    if kind == 'info':
-        return 'INFO'
-    if depth_ok != '1':
-        return 'ERROR wrong depth'
-    if wh is None or pb is None or hm is None:
-        return 'ERROR no status read'
-    if wh == 0 and pb == 0:
-        return 'ERROR case not reached'
-    if depth is not None and hm >= depth:
-        return 'FAILED held_max reached the depth'
-    return 'PASS'
+def outage_short(leg, least_s=600):
+    """The rig's own error where the store was not down least_s seconds
+    (down_ms to up_ms), or None."""
+    down, up = num(leg.get('down_ms')), num(leg.get('up_ms'))
+    if down is None or up is None:
+        return 'the outage was not recorded'
+    if up - down < least_s * 1000:
+        return f'the store was down {(up - down) / 1000:.0f} s, under {least_s}'
+    return None
 
 
-def hold_runs(out):
-    """One dict a run of figure 6 (the directories hold-LABEL)."""
-    runs = []
-    names = sorted(x for x in os.listdir(out) if x.startswith('hold-')) if os.path.isdir(out) else []
-    for name in names:
-        d = os.path.join(out, name)
-        leg = read_tsv(os.path.join(d, 'leg.tsv'))
-        if not leg:
+def verdict_words(errors, failures, passed='PASS'):
+    """ERROR before FAILED before passed; the reasons after the word."""
+    if errors:
+        return 'ERROR ' + '; '.join(errors)
+    if failures:
+        return 'FAILED ' + '; '.join(failures)
+    return passed
+
+
+# ------------------------------------------------------------- courses
+
+def course_modules():
+    """{NAME: module} of every m39_course_NAME.py beside this file."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    mods = {}
+    for f in sorted(os.listdir(here)):
+        m = re.fullmatch(r'm39_course_([a-z0-9]+)\.py', f)
+        if not m:
             continue
-        polls = read_polls(os.path.join(d, 'polls.jsonl'))
-        depth = num(leg.get('depth'))
-        wh = last_num(polls, 'cache_writes_held_max')
-        pb = last_num(polls, 'cache_past_bound')
-        hm = last_num(polls, 'held_max')
-        pg = pgbench(os.path.join(d, 'hold.pgbench'))
-        down, up, t0 = num(leg.get('down_ms')), num(leg.get('up_ms')), num(leg.get('pg_start_ms'))
-        tps_out = 'n/a'
-        if pg and None not in (down, up, t0):
-            lo, hi = (down - t0) / 1000, (up - t0) / 1000
-            v = [tps for t, tps in pg['progress'] if lo < t <= hi]
-            if v:
-                tps_out = (f'mean {sum(v) / len(v):.0f}, min {min(v):.0f}, '
-                           f'{sum(1 for x in v if x == 0)}/{len(v)} at 0')
-        warm = leg.get('warm', 'n/a')
-        if leg.get('warm_s'):
-            warm += f" in {leg['warm_s']} s ({leg.get('warm_rounds')} rounds)"
-        bound = num(leg.get('bound'))
-        runs.append({
-            'run': name[len('hold-'):],
-            'bound': f'{bound} ({bound / GIB:.2f} GiB)' if bound else 'n/a',
-            'depth asked / status': f"{leg.get('depth')} / {leg.get('depth_status', 'n/a')}",
-            'warm-up': warm,
-            'store-down tps': tps_out,
-            'writes_held_max': fmt(wh), 'past_bound': fmt(pb), 'held_max': fmt(hm),
-            'oldest hold ms (seen / longest)': f"{fmt(max_num(polls, 'cache_held_oldest_ms'))} / "
-                                               f"{fmt(last_num(polls, 'cache_held_longest_ms'))}",
-            'fetching_bytes_max': fmt(last_num(polls, 'cache_fetching_bytes_max')),
-            'verdict': hold_verdict(leg.get('kind'), depth, leg.get('depth_ok'), wh, pb, hm),
-            'pgbench': f"rc {leg.get('pgbench_rc', '?')}, failed {fmt(pg['failed']) if pg else 'n/a'}, "
-                       f"{len(pg['errors']) if pg else 'n/a'} error lines, {fmt(pg['tps'], 0) if pg else 'n/a'} tps "
-                       f"overall; pool: {leg.get('pool_state', 'n/a')}; serve {leg.get('serve_rc', '?')}, "
-                       f"detach {leg.get('detach_rc', '?')}",
-        })
-    return runs
+        spec = importlib.util.spec_from_file_location(f[:-3], os.path.join(here, f))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mods[m.group(1)] = mod
+    return mods
 
 
-def fig_hold(out):
-    runs = hold_runs(out)
-    if not runs:
-        return [('6 hold', 'NOT REACHED', '', 'no hold run (see phase-errors.tsv)')]
-    return [(f"6 hold {r['run']}", r['verdict'], '',
-             '; '.join(f'{k} {r[k]}' for k in HOLD_COLS[1:-1]) + '; ' + r['pgbench']) for r in runs]
-
-
-def hold_table(out):
-    runs = hold_runs(out)
-    if not runs:
-        return []
-    md = ['', '### Figure 6, one row a run', '', '| ' + ' | '.join(HOLD_COLS) + ' |',
-          '|' + '---|' * len(HOLD_COLS)]
-    md += ['| ' + ' | '.join(str(r[c]).replace('|', '/') for c in HOLD_COLS) + ' |' for r in runs]
+def course_table(mod, runs):
+    cols = mod.COLS
+    md = ['', f'### {mod.TITLE}', '', '| ' + ' | '.join(cols) + ' |', '|' + '---|' * len(cols)]
+    md += ['| ' + ' | '.join(str(r.get(c, 'n/a')).replace('|', '/') for c in cols) + ' |' for r in runs]
+    notes = [f"- {r['run']}: {r['notes']}" for r in runs if r.get('notes')]
+    if notes:
+        md += [''] + notes
     return md
+
+
+def phase_errors(out, course=None):
+    """phase-errors.tsv's lines, those of one course where named (its
+    phase and its legs, NAME and NAME-...)."""
+    lines = [ln for ln in read_lines(os.path.join(out, 'phase-errors.tsv')) or [] if ln.strip()]
+    if course is None:
+        return lines
+    keep = []
+    for ln in lines:
+        ph = ln.split('\t', 1)[0]
+        if ph == course or ph.startswith(course + '-') or ph.startswith('seed') or ph == 'setup':
+            keep.append(ln)
+    return keep
+
+
+def judge_code(verdicts, errs):
+    if any(v.startswith('FAILED') for v in verdicts):
+        return 1
+    if errs or not verdicts or any(v.startswith('ERROR') for v in verdicts):
+        return 2
+    return 0
+
+
+def judge(a):
+    mods = course_modules()
+    mod = mods.get(a.course)
+    if mod is None:
+        sys.stderr.write(f"no course {a.course} (m39_course_{a.course}.py); there are: {' '.join(mods)}\n")
+        return 64
+    runs = mod.runs(a.out)
+    errs = phase_errors(a.out, a.course)
+    verdicts = [r['verdict'] for r in runs]
+    code = judge_code(verdicts, errs)
+    md = [f'## M3.9 exit course {a.course}: {mod.TITLE}', '']
+    md += [ln for r in fig_machine(a.out) for ln in [f'- {r[0]}: {r[1]} {r[2]} ({r[3]})']]
+    md += course_table(mod, runs) if runs else ['', 'No run of the course was recorded.']
+    if errs:
+        md += ['', 'Phases that failed (the rig\'s own error):', ''] + [f'- `{e}`' for e in errs]
+    md += ['', f"**Exit {code}**: {('a run FAILED (a verdict against the daemon)', 'a run is ERROR or the rig failed (not a verdict)')[code - 1] if code else 'every run PASS or INFO'}."]
+    text = '\n'.join(md) + '\n'
+    if a.summary:
+        with open(a.summary, 'a', encoding='utf-8') as f:
+            f.write(text)
+    sys.stdout.write(text)
+    return code
 
 
 def fig_ahead(out):
@@ -478,7 +514,7 @@ def fig_ahead(out):
 def figures(a):
     out = a.out
     rows = []
-    for f in (fig_machine, fig_seed, fig_tpcb, fig_hydrate, fig_hold, fig_mount, fig_ahead):
+    for f in (fig_machine, fig_seed, fig_tpcb, fig_hydrate, fig_mount, fig_ahead):
         try:
             rows += f(out)
         except Exception as e:  # noqa: BLE001 - one figure's failure must not lose the others
@@ -487,11 +523,18 @@ def figures(a):
     with open(os.path.join(out, 'figures.tsv'), 'w', encoding='utf-8') as f:
         for r in rows:
             f.write('\t'.join(str(x).replace('\t', ' ') for x in r) + '\n')
-    md = ['## M3.9 pilot: calibration figures (no verdicts)', '',
+    md = ['## M3.9 pilot: calibration figures', '',
           '| figure | value | unit | how |', '|---|---|---|---|']
     for r in rows:
         md.append('| ' + ' | '.join(str(x).replace('|', '/') for x in r) + ' |')
-    md += hold_table(out)
+    for name, mod in course_modules().items():
+        try:
+            runs = mod.runs(out)
+        except Exception as e:  # noqa: BLE001 - one course's failure must not lose the rest
+            md += ['', f'Course {name}: the judge failed: {e!r}']
+            continue
+        if runs:
+            md += course_table(mod, runs)
     if errs:
         md += ['', 'Phases that failed (the rig\'s own error, not a verdict):', '']
         md += [f'- `{e}`' for e in errs if e.strip()]
@@ -518,10 +561,16 @@ def main(argv=None):
     g = sub.add_parser('figures')
     g.add_argument('out')
     g.add_argument('--summary')
+    j = sub.add_parser('judge')
+    j.add_argument('out')
+    j.add_argument('--course', required=True)
+    j.add_argument('--summary')
     a = p.parse_args(argv)
     if a.cmd == 'poll':
         poll(a)
         return 0
+    if a.cmd == 'judge':
+        return judge(a)
     return figures(a)
 
 

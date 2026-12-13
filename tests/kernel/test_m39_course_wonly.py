@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Tests of the wonly course's judge and writer (m39_course_wonly.py),
+on made-up runs and a temporary directory (no kernel). Each rule has a
+test that a wrong rule fails: a run that passes, then one fact changed
+at a time."""
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import m39_course_wonly as cw  # noqa: E402
+import m39_pilot as mp  # noqa: E402
+
+T0 = 1_765_000_000_000
+DOWN = T0 + 15_000
+UP = DOWN + 600_000
+BACK = UP + 2_000
+END = BACK + 300_000
+MIB = 1 << 20
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
+
+
+class Judge(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.out = self.t.name
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def run_(self, depth=64, leg=None, held=(5, 1, 30), polls=True, writer=None):
+        """A run that passes, changed by the arguments: held is
+        (writes_held_max, past_bound, held_max); the writer writes
+        100 MiB/s up to DOWN + 100 s, nothing until BACK + 60 s, then
+        50 MiB/s."""
+        d = os.path.join(self.out, f'wonly-{depth}')
+        kv = {'kind': 'wonly', 'depth': depth, 'least': 5 << 30, 'bound': 5 << 30, 'fs_bytes': 11 << 30,
+              'outage_s': 600, 'resume_limit_s': 900, 'depth_status': depth, 'depth_ok': 1, 'writer_ms': T0,
+              'down_ms': DOWN, 'up_ms': UP, 'back_ms': BACK, 'sync_rc': 0, 'sync_ms': 240_000,
+              'writer_rc': 0, 'writer_end_ms': END, 'final_sync_rc': 0, 'scrub_rc': 0,
+              'pool_health': 'ONLINE', 'pool_state': "pool 'm39' is healthy",
+              'pool_errors': 'errors: No known data errors',
+              'pool_scan': 'scrub repaired 0B in 00:03:10 with 0 errors on Sun Dec 13 10:00:00 2026',
+              'serve_rc': 0, 'detach_rc': 0, 'export_rc': 0}
+        kv.update(leg or {})
+        write(os.path.join(d, 'leg.tsv'), ''.join(f'{k}\t{v}\n' for k, v in kv.items() if v is not None))
+        if polls:
+            wh, pb, hm = held
+            base = {'cache_used_image': str(5 << 30), 'cache_used_copies': '0', 'cache_used_state': '0'}
+            rows = [{'ms': T0, 'free': 10 << 30, 's': dict(base, cache_writes_held_max='0', cache_past_bound='0',
+                                                            held_max='3', cache_writes_held='0', cache_hold='0')},
+                    {'ms': DOWN + 40_000, 'free': 6 << 30,
+                     's': dict(base, cache_writes_held_max='0', cache_past_bound=str(pb), held_max='9',
+                               cache_writes_held='0', cache_hold='0', cache_overshoot_max='0',
+                               cache_used_image=str(6 << 30))},
+                    {'ms': DOWN + 120_000, 'free': 0,
+                     's': dict(base, cache_writes_held_max=str(wh), cache_past_bound=str(pb), held_max=str(hm),
+                               cache_writes_held=str(wh), cache_hold='3' if wh else '0',
+                               cache_held_oldest_ms='500000', cache_held_longest_ms='500000',
+                               cache_fetching_bytes_max='0', cache_overshoot_max=str(5 << 30),
+                               cache_used_image=str(10 << 30), cache_since_cut=str(9 << 30))},
+                    {'ms': END, 'free': 5 << 30,
+                     's': dict(base, cache_writes_held_max=str(wh), cache_past_bound=str(pb), held_max=str(hm),
+                               cache_writes_held='0', cache_hold='0', cache_held_oldest_ms='0',
+                               cache_held_longest_ms='740000', cache_fetching_bytes_max='0',
+                               cache_overshoot_max=str(5 << 30))}]
+            write(os.path.join(d, 'polls.jsonl'), ''.join(json.dumps(r) + '\n' for r in rows))
+        if writer is None:
+            writer = []
+            total = 0
+            for t in range(T0, END + 1, 1000):
+                if t <= DOWN + 100_000:
+                    total = (t - T0) // 1000 * 100 * MIB
+                elif t > BACK + 60_000:
+                    total += 50 * MIB
+                writer.append(f'{t}\t{total}\t0\t{total // (64 * MIB)}\t0\t0\t')
+        write(os.path.join(d, 'writer.tsv'), ''.join(ln + '\n' for ln in writer))
+        return depth
+
+    def verdict(self, depth=64):
+        return {r['run']: r for r in cw.runs(self.out)}[str(depth)]['verdict']
+
+    def test_a_run_that_holds_every_pin_passes(self):
+        self.run_()
+        self.assertEqual(self.verdict(), 'PASS')
+
+    def test_no_held_write_is_case_not_reached(self):
+        self.run_(held=(0, 1, 30))
+        self.assertEqual(self.verdict(), 'ERROR case not reached (writes_held_max 0, past_bound 1)')
+
+    def test_no_fallback_is_case_not_reached(self):
+        self.run_(held=(5, 0, 30))
+        self.assertEqual(self.verdict(), 'ERROR case not reached (writes_held_max 5, past_bound 0)')
+
+    def test_case_not_reached_is_said_after_a_failure(self):
+        self.run_(held=(0, 0, 30), leg={'pool_health': 'SUSPENDED'})
+        self.assertEqual(self.verdict(), 'FAILED the pool is SUSPENDED; and case not reached '
+                                         '(writes_held_max 0, past_bound 0)')
+
+    def test_a_wrong_depth_is_an_error(self):
+        self.run_(leg={'depth_status': 256, 'depth_ok': 0})
+        self.assertTrue(self.verdict().startswith('ERROR wrong depth'), self.verdict())
+
+    def test_the_rigs_own_error_is_an_error(self):
+        self.run_(leg={'rig_error': 'the small file system could not be made'})
+        self.assertEqual(self.verdict(), 'ERROR the small file system could not be made')
+
+    def test_an_outage_under_600_s_is_an_error(self):
+        self.run_(leg={'up_ms': DOWN + 599_000})
+        self.assertTrue(self.verdict().startswith('ERROR the store was down 599 s'), self.verdict())
+
+    def test_no_status_read_is_an_error(self):
+        self.run_(polls=False)
+        self.assertIn('no status read', self.verdict())
+        self.assertTrue(self.verdict().startswith('ERROR'))
+
+    def test_no_writer_counts_is_an_error(self):
+        self.run_(writer=[])
+        self.assertTrue(self.verdict().startswith('ERROR no writer counts'), self.verdict())
+
+    def test_a_writer_that_crashed_is_an_error(self):
+        self.run_(leg={'writer_rc': 1})
+        self.assertEqual(self.verdict(), 'ERROR the writer ended 1')
+
+    def test_a_full_pool_is_the_rigs_error_and_another_write_error_fails(self):
+        rows = [f'{T0}\t0\t0\t0\t0\t0\t', f'{BACK + 1000}\t{MIB}\t0\t0\t0\t2\tOSError 28 [Errno 28] No space left on device',
+                f'{END}\t{2 * MIB}\t0\t0\t0\t2\tOSError 28 [Errno 28] No space left on device']
+        self.run_(depth=64, writer=rows)
+        self.assertTrue(self.verdict(64).startswith('ERROR the pool was full'), self.verdict(64))
+        rows = [r.replace('OSError 28 [Errno 28] No space left on device', 'OSError 5 [Errno 5] Input/output error')
+                for r in rows]
+        self.run_(depth=256, writer=rows)
+        self.assertEqual(self.verdict(256), 'FAILED 2 write errors (last: OSError 5 [Errno 5] Input/output error)')
+
+    def test_held_max_at_the_depth_fails_and_under_it_passes(self):
+        self.run_(depth=64, held=(5, 1, 64))
+        self.run_(depth=256, held=(5, 1, 255))
+        self.assertEqual(self.verdict(64), 'FAILED held_max reached the depth (64 of 64)')
+        self.assertEqual(self.verdict(256), 'PASS')
+
+    def test_a_pool_not_healthy_after_the_scrub_fails(self):
+        self.run_(leg={'pool_scan': 'scrub repaired 0B in 00:03:10 with 4 errors on Sun Dec 13 10:00:00 2026'})
+        self.assertTrue(self.verdict().startswith('FAILED scrub:'), self.verdict())
+
+    def test_a_sync_that_did_not_return_fails(self):
+        self.run_(leg={'sync_rc': 124, 'sync_ms': 900_000})
+        self.assertEqual(self.verdict(), "FAILED the zpool sync begun at the store's return ended 124 "
+                                         "(124: not returned in 900 s)")
+
+    def test_a_sync_over_the_limit_fails(self):
+        self.run_(leg={'sync_ms': 900_001})
+        self.assertEqual(self.verdict(), "FAILED the zpool sync begun at the store's return took 900001 ms, "
+                                         "over 900 s")
+
+    def test_a_writer_that_wrote_nothing_after_the_store_fails(self):
+        rows = [f'{t}\t{min(t - T0, 100_000) * MIB}\t0\t0\t0\t0\t' for t in range(T0, END + 1, 1000)]
+        self.run_(writer=rows)
+        self.assertEqual(self.verdict(), 'FAILED the writer wrote nothing after the store came back')
+
+    def test_a_writer_that_did_not_stop_fails(self):
+        self.run_(leg={'writer_rc': 'stuck'})
+        self.assertEqual(self.verdict(), 'FAILED the writer had not stopped 600 s after it was told')
+
+    def test_a_final_sync_that_failed_fails(self):
+        self.run_(leg={'final_sync_rc': 124})
+        self.assertEqual(self.verdict(), 'FAILED the final zpool sync ended 124')
+
+    def test_a_serve_not_ending_0_fails(self):
+        self.run_(leg={'serve_rc': 11})
+        self.assertEqual(self.verdict(), 'FAILED serve ended 11 at its SIGTERM')
+
+    def test_an_error_comes_before_a_failure(self):
+        self.run_(leg={'depth_ok': 0, 'serve_rc': 11})
+        self.assertTrue(self.verdict().startswith('ERROR'), self.verdict())
+
+    def test_the_figures(self):
+        self.run_()
+        r = cw.runs(self.out)[0]
+        self.assertEqual(r['write MiB/s (up / down / back)'], '100.0 / 16.7 / 40.0')
+        self.assertEqual(r['holds seen'], 'ENOSPC')
+        self.assertEqual(r['first hold after the stop'], '120 s')
+        self.assertEqual(r['oldest hold ms (seen / longest)'], '500000 / 740000')
+        self.assertTrue(r['past the bound (max)'].startswith('5.00 GiB used over'), r['past the bound (max)'])
+        self.assertEqual(r['bound / file system'], '5.00 / 11.00 GiB')
+        self.assertIn('least free of the small file system 0 MiB', r['notes'])
+
+    def test_judge_exit_codes(self):
+        self.run_()
+        with redirect_stdout(io.StringIO()) as o:
+            self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 0)
+        self.assertIn('| 64 |', o.getvalue())
+        self.run_(depth=256, held=(0, 0, 3))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 2)
+
+
+class Writer(unittest.TestCase):
+    def test_the_writer_writes_files_and_overwrites_and_stops(self):
+        with tempfile.TemporaryDirectory() as t:
+            data = os.path.join(t, 'data')
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cw.main(['prep', '--dir', data, '--rand-mb', '8']), 0)
+            self.assertEqual(os.path.getsize(os.path.join(data, 'rand')), 8 * MIB)
+            out, stop = os.path.join(t, 'writer.tsv'), os.path.join(t, 'stop')
+            p = subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'm39_course_wonly.py'), 'writer',
+                                  '--dir', data, '--out', out, '--stop', stop, '--rand-mb', '8', '--keep-gb', '0',
+                                  '--file-mb', '8'])
+            time.sleep(2.5)
+            write(stop, '')
+            self.assertEqual(p.wait(30), 0)
+            rows = cw.read_writer(out)
+            self.assertGreaterEqual(len(rows), 3)
+            ms, total, files, errs, _ = rows[-1]
+            self.assertGreater(total, 8 * MIB)
+            self.assertGreater(files, 0)
+            self.assertEqual(errs, 0)
+            # --keep-gb 0: each file is unlinked once written.
+            self.assertEqual([f for f in os.listdir(data) if f.startswith('seq-') and
+                              os.path.getsize(os.path.join(data, f)) == 8 * MIB], [])
+            self.assertEqual(os.path.getsize(os.path.join(data, 'rand')), 8 * MIB)
+
+    def test_the_writer_opens_nothing_for_reading(self):
+        with open(os.path.join(HERE, 'm39_course_wonly.py'), encoding='utf-8') as f:
+            src = f.read()
+        body = src[src.index('# -------------------------------------------------------------- writer'):
+                   src.index('# --------------------------------------------------------------- judge')]
+        self.assertNotIn('O_RDONLY', body)
+        self.assertNotIn('O_RDWR', body)
+        self.assertNotIn('os.read(', body)
+        self.assertNotIn('pread', body)
+
+
+if __name__ == '__main__':
+    unittest.main()

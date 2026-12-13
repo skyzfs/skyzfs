@@ -50,7 +50,7 @@ class Figures(unittest.TestCase):
     def test_an_empty_out_reads_not_reached_and_never_a_number(self):
         rows = self.rows()
         self.assertEqual(self.find(rows, '1 machine')[1], 'ERROR')
-        for p in ('2 seed', '3 tpcb', '7 mount', '6 hold',
+        for p in ('2 seed', '3 tpcb', '7 mount',
                   '4 hydration hyd32', '4 hydration hydmax'):
             self.assertEqual(self.find(rows, p)[1], 'NOT REACHED', p)
 
@@ -88,50 +88,6 @@ class Figures(unittest.TestCase):
         rows = self.rows()
         self.assertEqual(self.find(rows, '3 tpcb tps')[1], '1000')
         self.assertEqual(self.find(rows, '3 tpcb write rate')[1], '50.0')
-
-    def hold(self, label, depth, held, past, held_max=9, kind='warm', depth_status=None):
-        d = os.path.join(self.out, f'hold-{label}')
-        tsv(os.path.join(d, 'leg.tsv'), {'kind': kind, 'depth': depth, 'bound': 8 << 30,
-                                         'depth_status': depth_status or depth,
-                                         'depth_ok': 1 if (depth_status or depth) == depth else 0,
-                                         'warm': 'settled', 'warm_s': 120, 'warm_rounds': 2,
-                                         'pg_start_ms': 0, 'down_ms': 10000, 'up_ms': 20000, 'pgbench_rc': 0})
-        polls(os.path.join(d, 'polls.jsonl'), [
-            {'ms': 0, 's': {'cache_writes_held_max': '0', 'cache_past_bound': '0', 'held_max': '3',
-                            'depth': str(depth), 'cache_held_oldest_ms': '0'}},
-            {'ms': 1, 's': {'cache_writes_held_max': str(held), 'cache_past_bound': str(past),
-                            'held_max': str(held_max), 'depth': str(depth), 'cache_held_oldest_ms': '700',
-                            'cache_held_longest_ms': '900', 'cache_fetching_bytes_max': '4096'}},
-            {'ms': 2, 's': {'cache_writes_held_max': str(held), 'cache_past_bound': str(past),
-                            'held_max': str(held_max), 'depth': str(depth), 'cache_held_oldest_ms': '0',
-                            'cache_held_longest_ms': '900', 'cache_fetching_bytes_max': '4096'}},
-        ])
-        write(os.path.join(d, 'hold.pgbench'), 'progress: 5.0 s, 100.0 tps\nprogress: 15.0 s, 0.0 tps\n'
-              'progress: 20.0 s, 50.0 tps\nprogress: 25.0 s, 90.0 tps\ntps = 60.0 (without initial connection time)\n')
-
-    def test_hold_verdicts(self):
-        self.hold('info', 256, 0, 0, kind='info')
-        self.hold('warm-64', 64, 2, 1)
-        self.hold('warm-256', 256, 0, 0)
-        self.hold('warm-128', 128, 5, 0, held_max=128)
-        self.hold('warm-32', 32, 5, 0, depth_status=256)
-        rows = self.rows()
-        self.assertEqual(self.find(rows, '6 hold info')[1], 'INFO')
-        self.assertEqual(self.find(rows, '6 hold warm-64')[1], 'PASS')
-        # both 0: the case was not reached, never a pass
-        self.assertEqual(self.find(rows, '6 hold warm-256')[1], 'ERROR case not reached')
-        self.assertEqual(self.find(rows, '6 hold warm-128')[1], 'FAILED held_max reached the depth')
-        self.assertEqual(self.find(rows, '6 hold warm-32')[1], 'ERROR wrong depth')
-        how = self.find(rows, '6 hold warm-64')[3]
-        self.assertIn('store-down tps mean 25, min 0, 1/2 at 0', how)
-        self.assertIn('oldest hold ms (seen / longest) 700 / 900', how)
-        self.assertIn('warm-up settled in 120 s (2 rounds)', how)
-
-    def test_hold_table(self):
-        self.hold('warm-64', 64, 2, 1)
-        md = '\n'.join(mp.hold_table(self.out))
-        self.assertIn('| warm-64 | 8589934592 (8.00 GiB) | 64 / 64 | settled', md)
-        self.assertTrue(md.rstrip().endswith('| PASS |'))
 
     def test_mount_time_and_steps(self):
         d = os.path.join(self.out, 'm10a')
@@ -183,6 +139,74 @@ class Figures(unittest.TestCase):
         write(os.path.join(self.out, 'ahead-dropped.txt'), 'status.rs none\n')
         polls(os.path.join(self.out, 'x', 'polls.jsonl'), [{'ms': 0, 's': {'ahead_dropped': '3'}}])
         self.assertEqual(self.find(self.rows(), '8 ahead_dropped')[1], 'yes')
+
+    # -- the helpers the courses' judges share
+
+    def healthy(self, **kw):
+        leg = {'pool_health': 'ONLINE', 'pool_state': "pool 'm39' is healthy",
+               'pool_errors': 'errors: No known data errors',
+               'pool_scan': 'scrub repaired 0B in 00:01:02 with 0 errors on Sun Dec 13 10:00:00 2026'}
+        leg.update(kw)
+        return leg
+
+    def test_a_healthy_pool_has_no_problem(self):
+        self.assertIsNone(mp.pool_problem(self.healthy()))
+        self.assertIsNone(mp.pool_problem(self.healthy(pool_scan='none requested')))
+
+    def test_a_pool_not_online_is_a_problem(self):
+        self.assertIn('SUSPENDED', mp.pool_problem(self.healthy(pool_health='SUSPENDED')))
+        self.assertIn('not read', mp.pool_problem(self.healthy(pool_health='')))
+
+    def test_a_pool_status_x_not_healthy_is_a_problem(self):
+        self.assertIn('zpool status -x', mp.pool_problem(self.healthy(pool_state="pool: m39 state: ONLINE status: One or more devices has experienced an error")))
+
+    def test_data_errors_are_a_problem(self):
+        self.assertIn('2 data errors', mp.pool_problem(self.healthy(pool_errors='errors: 2 data errors, use -v')))
+        self.assertIsNotNone(mp.pool_problem(self.healthy(pool_errors='')))
+
+    def test_a_scrub_that_repaired_or_erred_is_a_problem(self):
+        self.assertIn('scrub', mp.pool_problem(self.healthy(
+            pool_scan='scrub repaired 128K in 00:01:02 with 0 errors on Sun Dec 13 10:00:00 2026')))
+        self.assertIn('scrub', mp.pool_problem(self.healthy(
+            pool_scan='scrub repaired 0B in 00:01:02 with 3 errors on Sun Dec 13 10:00:00 2026')))
+        self.assertIn('scrub', mp.pool_problem(self.healthy(pool_scan='scrub in progress since Sun Dec 13')))
+
+    def test_an_outage_under_600_s_is_the_rigs_error(self):
+        self.assertIsNone(mp.outage_short({'down_ms': '0', 'up_ms': '600000'}))
+        self.assertIn('599 s', mp.outage_short({'down_ms': '0', 'up_ms': '599000'}))
+        self.assertIn('not recorded', mp.outage_short({'down_ms': '0'}))
+
+    def test_verdict_words_error_before_failed_before_pass(self):
+        self.assertEqual(mp.verdict_words(['e'], ['f']), 'ERROR e')
+        self.assertEqual(mp.verdict_words([], ['f', 'g']), 'FAILED f; g')
+        self.assertEqual(mp.verdict_words([], [], 'PASS x'), 'PASS x')
+
+    def test_judge_code(self):
+        self.assertEqual(mp.judge_code(['PASS', 'INFO (x)'], []), 0)
+        self.assertEqual(mp.judge_code(['PASS', 'ERROR x'], []), 2)
+        self.assertEqual(mp.judge_code(['FAILED x', 'ERROR y'], []), 1)
+        self.assertEqual(mp.judge_code(['PASS'], ['stall-warm-64\tserve']), 2)
+        self.assertEqual(mp.judge_code([], []), 2)
+
+    def test_the_courses_are_found_by_their_files(self):
+        mods = mp.course_modules()
+        for name in ('stall', 'wonly'):
+            self.assertIn(name, mods)
+            self.assertEqual(mods[name].COURSE, name)
+            self.assertEqual(mods[name].COLS[0], 'run')
+            self.assertEqual(mods[name].COLS[-1], 'verdict')
+
+    def test_a_courses_phase_errors_are_its_own_and_the_seeds(self):
+        write(os.path.join(self.out, 'phase-errors.tsv'),
+              'seed-m39\tx\nstall-warm-64\ty\nwonly-64\tz\nstallx\tw\nhydmax\tv\n')
+        self.assertEqual(mp.phase_errors(self.out, 'stall'), ['seed-m39\tx', 'stall-warm-64\ty'])
+
+    def test_judge_with_no_run_is_an_error(self):
+        with redirect_stdout(io.StringIO()) as o:
+            self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 2)
+        self.assertIn('No run of the course', o.getvalue())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(mp.main(['judge', self.out, '--course', 'nosuch']), 64)
 
     def test_parse_status(self):
         self.assertEqual(mp.parse_status('upload_state idle (no cut)\ndepth 64\nNot a key\n'),
