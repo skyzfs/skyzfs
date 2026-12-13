@@ -232,7 +232,7 @@ class Course:
         w('dk_begun_header-aside.txt', 'moved\n')
         # The start after the slots' re-run (serve 20).
         w('dk-start.txt', status(cuts_held=0, writes=0, cache_used_image=640 * 4096, cache_present_blocks=640,
-                                 cache_filled=640, cache_fetches=10, upload_eviction='not_told'))
+                                 cache_filled=640, cache_slots_used=6, cache_fetches=10, upload_eviction='not_told'))
         w('dk-read.tsv', read_of(3))
         w('dk-read.rc', '0\n')
         w('dk-head.tsv', read_of(3))
@@ -1009,7 +1009,7 @@ class Kills(Base):
 
     def test_the_start_after_used_before_its_reads(self):
         self.c.w('dk-start.txt', status(cuts_held=0, writes=0, cache_used_image=2048 * 4096, cache_present_blocks=2048,
-                                        cache_filled=640, cache_fetches=10))
+                                        cache_filled=640, cache_slots_used=8, cache_fetches=10))
         self.assertPin('dk_used_zero', 'FAILED', 1)
 
 
