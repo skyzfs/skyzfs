@@ -108,8 +108,19 @@ pub const DEFAULT_HYDRATE_RATE: u64 = 32 << 20;
 /// requests waiting no longer than a read-ahead window's does.
 pub const HYDRATE_FETCH_BLOCKS: u64 = 64;
 
-/// The most fetches of the walk's own under way at once.
-pub const HYDRATE_IN_FLIGHT: usize = 2;
+/// The most fetches of the walk's own under way at once: eight, 2 MiB
+/// of blocks asked for at a time. The walk moves at most
+/// `HYDRATE_IN_FLIGHT` × [`HYDRATE_FETCH_BLOCKS`] blocks a round trip to
+/// object storage, so this is what makes [`DEFAULT_HYDRATE_RATE`]
+/// reachable: 2 MiB a round trip is 32 MiB a second up to a GET of
+/// 62.5 ms (40 MiB a second at 50 ms), where two fetches (512 KiB)
+/// reached it only up to 16 ms (10 MiB a second at 50 ms; the third
+/// point of #271's review). Where each of its fetches is one GET, it
+/// leaves at least half of the fetcher's data GETs (16 by default) to
+/// the foreground's misses; and the walk's
+/// fills under way, 2 MiB at most, are a small part of the headroom it
+/// leaves above the reserve ([`HYDRATE_HEADROOM`], 64 MiB at least).
+pub const HYDRATE_IN_FLIGHT: usize = 8;
 
 /// A fetch of the walk's under way for this long shows `waiting`: object
 /// storage is out of reach, or slow.

@@ -13,6 +13,7 @@
 //!                [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
 //!                [--read-ahead-kib N] [--stop-limit-s N] [--hydrate[=MIB]]
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
+//! skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR]
 //! skyzfsd status --dir DIR [--run-dir DIR]
 //! skyzfsd help
 //! ```
@@ -173,6 +174,7 @@ pub const USAGE: &str = "usage:
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
                  [--run-dir DIR]
+  skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR]
   skyzfsd status --dir DIR [--run-dir DIR]
   skyzfsd cuts   --dir DIR [--run-dir DIR]
   skyzfsd publish --dir DIR --name T --attachment HEX --state HEX --after C --group G
@@ -208,7 +210,10 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]...
                  [--plant promote-map-first|hydrate-evicts|hydrate-overwrites]... (with --hydrate)
                  (--plant again for more than one, each name once; three pairs are refused)
-  skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]";
+  skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]
+  skyzfsd demote ... [--kill-at-demote token|map|synced|new|rename|sync]
+                 [--plant demote-switch-first|demote-block-absent|demote-named-taken]...
+                 (--plant again for more than one, each name once)";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
 /// hooks [`HOOKS_USAGE`] after it.
@@ -603,6 +608,40 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       the line printed says so. One line is printed: the head, and the
       bytes dropped.
 
+  skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR]
+      Make a complete volume a cache volume (M3.7), every block still
+      held here, so that a bound can later give blocks back to object
+      storage. Offline only: refused with status 5 while a daemon holds
+      the volume or any device of this boot sits under its recorded
+      number, as rebase is. The volume must be a committed cut's: its
+      intent map kept by the last serve, naming a committed cut and no
+      region (serve it with its uploads until every cut is up and status
+      says intent_named 0, then stop it); head in object storage, read
+      without the lease, must be that cut's commit, its row naming the
+      cut. Head becomes the base, which what is evicted is read back
+      from. Refused with status 2 where any of that does not hold, 4 on
+      a volume marked failed, 1 with no file remote; a refusal changes
+      nothing. --bound BYTES is the cache volume's bound, as clone takes
+      it (zfs_dirty_data_max is read, and a bound under the least is
+      refused with status 2); without it the volume is unbounded and
+      nothing is evicted. The steps: the intent map and the start token
+      renewed (the next serve takes up the map, not the held cuts), the
+      present map written with every block present and synced, then the
+      volume file rewritten to say cache (a new file, synced, renamed,
+      the directory synced). Cut off before the rename is durable the
+      volume is complete, and its next start removes the half-made map;
+      after, it is cache with every block present. Cut off after a step
+      while complete, demote run again ends it; cut off inside the first
+      step (the intent map renewed, the token not yet), demote is refused
+      with status 2 until the volume has been served and a cut taken
+      since has been uploaded (intent_named 0). One line is printed: the
+      base, the blocks and the bound, and with a bound the image's bytes
+      (every block present) against its share of the bound (the bound
+      less the copies' bound and the state) and how far over it the
+      volume starts: a bound under about the volume's size leaves it
+      over its share until eviction, once allowed, brings it down. serve
+      --hydrate promotes it to complete again, with no fetch.
+
   skyzfsd status --dir DIR [--run-dir DIR]
       Print the volume's state and the serving daemon's counters, one
       `key value` per line. It opens no store and asks no daemon.
@@ -803,7 +842,7 @@ impl Exit {
 pub enum UsageError {
     /// No command, or one that does not exist.
     #[error(
-        "expected a command: create, serve, detach, rebase, status, cuts, publish, \
+        "expected a command: create, serve, detach, rebase, demote, status, cuts, publish, \
          publish-progress, withdraw, look or retire"
     )]
     Command,
@@ -1270,6 +1309,28 @@ pub struct Rebasing {
     pub kill_at: Option<skyzfs_local::inplace::rebase::Step>,
 }
 
+/// `demote`: a `complete` volume made a `cache` volume with every
+/// block present (M3.7, [`crate::demote`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Demoting {
+    /// The volume.
+    pub volume: Volume,
+    /// `--bound BYTES`: the `cache` volume's bound, checked against the
+    /// least with `zfs_dirty_data_max` as [`Cloning::bound`] is; `None`:
+    /// unbounded.
+    pub bound: Option<u64>,
+    /// Where `zfs_dirty_data_max` is read, where `--bound` is given:
+    /// [`crate::bound::DIRTY_DATA_MAX`] (the tests give another file).
+    pub dirty_data_max: PathBuf,
+    /// Test hook `--kill-at-demote STEP`: the step of the demotion right
+    /// after which the daemon kills itself, as `kill -9` would
+    /// ([`crate::demote::reached`]).
+    pub kill_at: Option<skyzfs_local::inplace::demote::Step>,
+    /// Test hook `--plant NAME`, again for more: rules of the demotion
+    /// broken on purpose (`skyzfs_local::inplace::demote::Plant`).
+    pub plants: Vec<skyzfs_local::inplace::demote::Plant>,
+}
+
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -1285,6 +1346,8 @@ pub enum Command {
     Detach(Detach),
     /// `rebase`.
     Rebase(Rebasing),
+    /// `demote`.
+    Demote(Demoting),
     /// `status`.
     Status(Volume),
     /// `cuts`, `publish`, `publish-progress`, `withdraw`, `look` or
@@ -1321,6 +1384,7 @@ impl Command {
             Command::Serve(_) => "serve",
             Command::Detach(_) => "detach",
             Command::Rebase(_) => "rebase",
+            Command::Demote(_) => "demote",
             Command::Status(_) => "status",
             Command::Ask(ask) => match ask.request {
                 crate::control::Request::Cuts => "cuts",
@@ -1505,6 +1569,14 @@ const REBASE: &[Opt] = &[
     opt("--onto", true, false),
     opt("--yes", false, false),
     opt("--kill-at-rebase", true, true),
+];
+
+const DEMOTE: &[Opt] = &[
+    opt("--dir", true, false),
+    opt("--run-dir", true, false),
+    opt("--bound", true, false),
+    opt("--kill-at-demote", true, true),
+    repeated("--plant", true),
 ];
 
 const DETACH: &[Opt] = &[
@@ -2213,6 +2285,35 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 onto,
                 yes,
                 kill_at,
+            }))
+        }
+        "demote" => {
+            let given = Given::collect(DEMOTE, args, hooks)?;
+            let kill_at = given
+                .get("--kill-at-demote")
+                .map(|step| {
+                    skyzfs_local::inplace::demote::Step::named(step).ok_or(UsageError::Value(
+                        "--kill-at-demote".into(),
+                        "not token, map, synced, new, rename or sync",
+                    ))
+                })
+                .transpose()?;
+            let plants = given
+                .all("--plant")
+                .map(|name| {
+                    skyzfs_local::inplace::demote::Plant::named(name).ok_or(UsageError::Value(
+                        "--plant".into(),
+                        "expected demote-switch-first, demote-block-absent or \
+                         demote-named-taken",
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Command::Demote(Demoting {
+                volume: volume(&given)?,
+                bound: given.number("--bound")?,
+                dirty_data_max: PathBuf::from(crate::bound::DIRTY_DATA_MAX),
+                kill_at,
+                plants,
             }))
         }
         "status" => Ok(Command::Status(volume(&Given::collect(

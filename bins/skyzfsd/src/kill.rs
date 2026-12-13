@@ -202,6 +202,14 @@ pub fn rebase_killed(reached: &str) -> ! {
     killed("--kill-at-rebase", reached)
 }
 
+/// The test hook `--kill-at-demote STEP`: the daemon is killed right
+/// after the demotion's step named `reached` (`skyzfs_local`'s
+/// `inplace::demote::Step`): as [`sigkill`], one line on standard error,
+/// then SIGKILL.
+pub fn demote_killed(reached: &str) -> ! {
+    killed("--kill-at-demote", reached)
+}
+
 /// Say on standard error that `hook` killed the daemon at `reached`,
 /// then SIGKILL to the daemon itself.
 fn killed(hook: &str, reached: &str) -> ! {

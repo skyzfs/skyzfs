@@ -315,7 +315,11 @@ fn foreground_first(mutants: u32) -> Result<(), String> {
     let rig = Rig::new(11, ON_CALLER);
     let (mut store, control, _) = rig.start(BOOT, 0)?;
     store.plant_hydration(mutants);
-    store.hydrate(0).map_err(|e| e.to_string())?;
+    // Two fetches' worth a second: the walk begins two at a turn, far
+    // from block 400 (unlimited, its eight would cover the volume).
+    store
+        .hydrate(2 * HYDRATE_FETCH_BLOCKS * BLOCK)
+        .map_err(|e| e.to_string())?;
     // A read of block 100 waits for its fetch, held.
     control.hold_block(100, true);
     store

@@ -190,6 +190,77 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
     assert!(HELP.contains("--pool-exported=agent, which skyzfs-agent passes"));
 }
 
+/// `demote` (M3.7): the directory, a bound in bytes and the run
+/// directory; its kill points and plants by name in a build with the
+/// hooks only. Mutants: a step or a plant parsed as another; a hook
+/// taken by the default build; a bound dropped.
+#[test]
+fn demote_takes_a_bound_and_its_hooks_by_name() {
+    let demoting = |line: &str| match hooked(line) {
+        Ok(Command::Demote(demoting)) => demoting,
+        other => panic!("{line}: {other:?}"),
+    };
+    let bare = demoting("demote --dir /v/a");
+    assert_eq!(bare.volume.dir, Path::new("/v/a"));
+    assert_eq!(
+        (bare.bound, bare.kill_at, bare.plants.len()),
+        (None, None, 0)
+    );
+    assert_eq!(bare.dirty_data_max, Path::new(crate::bound::DIRTY_DATA_MAX));
+    let bounded = demoting("demote --bound=268435456 --run-dir /r --dir /v/a");
+    assert_eq!(bounded.bound, Some(256 << 20));
+    assert_eq!(
+        plain("demote --dir /v/a --bound 268435456").map(|_| ()),
+        Ok(())
+    );
+    assert!(plain("demote --dir /v/a --bound x").is_err());
+    assert!(plain("demote --bound 268435456").is_err());
+    assert!(plain("demote --dir /v/a --hydrate").is_err());
+    assert!(USAGE.contains("skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR]"));
+    assert!(HELP.contains("Make a complete volume a cache volume (M3.7)"));
+
+    use skyzfs_local::inplace::demote::{Plant, Step};
+    for step in Step::ALL {
+        let line = format!("demote --dir /v/a --kill-at-demote {}", step.name());
+        assert_eq!(demoting(&line).kill_at, Some(step), "{line}");
+        assert_eq!(
+            plain(&line),
+            Err(UsageError::TestOnly("--kill-at-demote".into()))
+        );
+        assert!(
+            HOOKS_USAGE.contains(&format!("|{}", step.name()))
+                || HOOKS_USAGE.contains(&format!("--kill-at-demote {}|", step.name())),
+            "{step:?}"
+        );
+    }
+    assert_eq!(
+        hooked("demote --dir /v/a --kill-at-demote remove"),
+        Err(UsageError::Value(
+            "--kill-at-demote".into(),
+            "not token, map, synced, new, rename or sync"
+        ))
+    );
+    for plant in Plant::ALL {
+        let line = format!("demote --dir /v/a --plant {}", plant.name());
+        assert_eq!(demoting(&line).plants, vec![plant], "{line}");
+        assert_eq!(plain(&line), Err(UsageError::TestOnly("--plant".into())));
+        assert!(HOOKS_USAGE.contains(plant.name()), "{plant:?}");
+    }
+    let all = demoting(
+        "demote --dir /v/a --plant demote-named-taken --plant=demote-switch-first \
+         --plant demote-block-absent",
+    );
+    assert_eq!(
+        all.plants,
+        vec![Plant::NamedTaken, Plant::SwitchFirst, Plant::BlockAbsent]
+    );
+    // The serve's plants are not the demotion's.
+    assert!(matches!(
+        hooked("demote --dir /v/a --plant punch-first"),
+        Err(UsageError::Value(name, _)) if name == "--plant"
+    ));
+}
+
 /// `create --dir DIR --size BYTES`: the size is in bytes, decimal, a
 /// multiple of 1 MiB above zero; both options are required, in either
 /// order and in either spelling.
@@ -1315,6 +1386,43 @@ fn the_same_plant_twice_is_refused() {
         hooked("serve --dir /v/a --kill-at-evict mark:1 --kill-at-evict page:1"),
         Err(UsageError::Twice("--kill-at-evict".into()))
     );
+}
+
+/// `demote` refuses the same plant twice as `serve` does (a usage error,
+/// exit 2), naming it, inline or not, next to each other or not; two
+/// different plants are taken.
+///
+/// Mutants: the refusal of the same value removed; `--plant` of
+/// `demote` taken once only (refused as `Twice`, without the name).
+#[test]
+fn demote_refuses_the_same_plant_twice() {
+    use skyzfs_local::inplace::demote::Plant;
+    for plant in Plant::ALL {
+        let name = plant.name();
+        let other = Plant::ALL
+            .into_iter()
+            .find(|&o| o != plant)
+            .expect("another plant")
+            .name();
+        for line in [
+            format!("demote --dir /v/a --plant {name} --plant {name}"),
+            format!("demote --dir /v/a --plant={name} --plant {name}"),
+            format!("demote --dir /v/a --plant {name} --plant {other} --plant={name}"),
+        ] {
+            let got = hooked(&line);
+            assert_eq!(
+                got,
+                Err(UsageError::TwiceWith("--plant".into(), name.into())),
+                "{line}"
+            );
+            let said = got.expect_err(&line).to_string();
+            assert_eq!(said, format!("--plant {name}: given more than once"));
+        }
+        assert!(matches!(
+            hooked(&format!("demote --dir /v/a --plant {name} --plant {other}")),
+            Ok(Command::Demote(_))
+        ));
+    }
 }
 
 /// The pairs of [`REFUSED_PLANTS`] are refused together, in either
